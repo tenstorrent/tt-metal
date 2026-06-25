@@ -23,6 +23,7 @@
 #include <tt_stl/concepts.hpp>
 #include "ttnn/graph/graph_processor.hpp"
 #include "ttnn/graph/graph_serialization.hpp"  // serialize_tracked_arg<T> definitions, used via track_function_start
+#include "ttnn/up_front_compile.hpp"           // up-front parallel precompile collect hook
 #include "ttnn/distributed/api.hpp"
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/allocation_context.hpp>
@@ -489,6 +490,21 @@ void create_and_cache_mesh_workload(
     const UseWorkload& use_workload) {
     auto created = create_mesh_workload<mesh_device_operation_t>(
         operation_attributes, tensor_args, tensor_return_value, mesh_device);
+
+    // Up-front parallel precompile: in collect mode, move the freshly
+    // built — but not-yet-compiled — workload into the collector keyed by its
+    // program hash, and skip caching + dispatch. The kernels are JIT-compiled
+    // later, in parallel, by ttnn::up_front_compile::parallel_compile (warming
+    // the on-disk cache). Collect runs under NO_DISPATCH so buffers are mocked
+    // (addr 0); that is fine because compilation is address-independent. See
+    // ttnn/up_front_compile.hpp.
+    if (auto* collector = ttnn::up_front_compile::ProgramCollector::active()) {
+        collector->collect(
+            static_cast<std::uint64_t>(program_key.hash),
+            std::move(get_cached_workload<mesh_device_operation_t>(created)));
+        return;
+    }
+
     // Cached only after this use returns, so a use that throws leaves the cache unchanged.
     visit_cached_workload<mesh_device_operation_t>(created, use_workload);
 
