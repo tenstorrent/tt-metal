@@ -507,7 +507,7 @@ void create_and_cache_mesh_workload(
     // ttnn/up_front_compile.hpp.
     if (auto* collector = ttnn::up_front_compile::ProgramCollector::active()) {
         collector->collect(
-            static_cast<std::uint64_t>(program_hash),
+            static_cast<std::uint64_t>(program_key.hash),
             std::move(get_cached_workload<mesh_device_operation_t>(created)));
         return;
     }
