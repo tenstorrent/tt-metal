@@ -46,6 +46,7 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/experimental/device.hpp
     api/tt-metalium/experimental/disaggregation/kv_chunk_address_table.hpp
     api/tt-metalium/experimental/dispatch_context.hpp
+    api/tt-metalium/experimental/fabric/fabric_dataflow_buffer.hpp
     api/tt-metalium/experimental/fabric/fabric.hpp
     api/tt-metalium/experimental/fabric/fabric_edm_types.hpp
     api/tt-metalium/experimental/fabric/fabric_types.hpp
@@ -316,6 +317,7 @@ set(TT_METAL_SOURCES
 
 set(JITAPI_FILES
     api/tt-metalium/experimental/fabric/fabric_edm_types.hpp
+    api/tt-metalium/experimental/fabric/fabric_dataflow_buffer.hpp
     core_descriptors/blackhole_140_arch.yaml
     core_descriptors/blackhole_140_arch_eth_dispatch.yaml
     core_descriptors/blackhole_140_arch_fabric_mux.yaml
