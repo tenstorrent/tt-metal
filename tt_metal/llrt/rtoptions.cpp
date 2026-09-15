@@ -59,6 +59,8 @@ enum class EnvVarID {
     TT_METAL_KERNEL_PATH,                     // Path to kernel source files
     TT_METAL_LOGS_PATH,                       // Path for generated logs and debug output
     TT_METAL_SIMULATOR,                       // Path to simulator executable
+    TT_METAL_EMU_SERVER,                      // Chippy emu_axi endpoint (host:port)
+    TT_METAL_EMU_SOC_DESC,                    // SoC descriptor for the emulated package
     TT_METAL_MOCK_CLUSTER_DESC_PATH,          // Mock cluster descriptor path
     TT_METAL_CLUSTER_ID,                      // Cluster id to stamp on the discovered cluster descriptor
     TT_METAL_EMULE_MODE,                      // Enable emulated mode (SWEmuleChip with real memory I/O)
@@ -460,8 +462,10 @@ RunTimeOptions::RunTimeOptions() : system_kernel_dir("/usr/share/tenstorrent/ker
     // acts on the flag). The simulator runs silicon's 2-erisc mode too; emule cannot model it, so it is forced off
     // there. ttsim exits on any access to the ECC registers, so the L1 ECC halt is forced off for both.
     if (this->runtime_target_device_ == tt::TargetDevice::Simulator ||
-        this->runtime_target_device_ == tt::TargetDevice::Emule) {
-        if (this->runtime_target_device_ == tt::TargetDevice::Emule) {
+        this->runtime_target_device_ == tt::TargetDevice::Emule ||
+        this->runtime_target_device_ == tt::TargetDevice::EmuAxi) {
+        if (this->runtime_target_device_ == tt::TargetDevice::Emule ||
+            this->runtime_target_device_ == tt::TargetDevice::EmuAxi) {
             log_info(tt::LogMetal, "Disabling multi-erisc mode with emule target device");
             this->enable_2_erisc_mode = false;
         }
@@ -628,6 +632,15 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
             // Simulator takes precedence over Mock (will be set even if Mock was set first)
             this->runtime_target_device_ = tt::TargetDevice::Simulator;
             break;
+
+        case EnvVarID::TT_METAL_EMU_SERVER:
+            this->emu_server = std::string(value);
+            this->runtime_target_device_ = tt::TargetDevice::EmuAxi;
+            this->using_slow_dispatch = true;
+            this->fast_dispatch = false;
+            break;
+
+        case EnvVarID::TT_METAL_EMU_SOC_DESC: this->emu_soc_desc_path = std::string(value); break;
 
         // TT_METAL_MOCK_CLUSTER_DESC_PATH
         // Path to mock cluster descriptor for testing without hardware.
@@ -2466,6 +2479,9 @@ void RunTimeOptions::InitializeFromEnvVars() {
     // Validate emulated mode configuration
     if (this->runtime_target_device_ == tt::TargetDevice::Emule && this->mock_cluster_desc_path.empty()) {
         TT_THROW("TT_METAL_EMULE_MODE=1 requires TT_METAL_MOCK_CLUSTER_DESC_PATH to be set");
+    }
+    if (this->runtime_target_device_ == tt::TargetDevice::EmuAxi && this->emu_soc_desc_path.empty()) {
+        TT_THROW("TT_METAL_EMU_SERVER requires TT_METAL_EMU_SOC_DESC to be set");
     }
 
     // On a simulator TT_METAL_SIMULATOR_DRAM_UNCAPPED and the quasar_aether_2x3_uncapped map imply each

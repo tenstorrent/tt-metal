@@ -334,6 +334,8 @@ class RunTimeOptions {
     bool noc_att_specified_ = false;
 
     std::filesystem::path simulator_path = "";
+    std::string emu_server;
+    std::string emu_soc_desc_path;
 
     bool fast_dispatch = true;
 
@@ -960,6 +962,8 @@ public:
         return get_simulator_enabled() && (simulator_path.extension() == ".so" || simulation_backend_is_ttsim);
     }
     void set_simulation_backend_is_ttsim(bool ttsim) { simulation_backend_is_ttsim = ttsim; }
+    const std::string& get_emu_server() const { return emu_server; }
+    const std::string& get_emu_soc_desc_path() const { return emu_soc_desc_path; }
 
     bool get_erisc_iram_enabled() const {
         // Disabled when debug tools are enabled due to IRAM size
