@@ -225,6 +225,20 @@ void default_quasar_noc_att_from_path(llrt::RunTimeOptions& rtoptions) {
         rtoptions.get_simulator_name());
 }
 
+// Quasar CCE / DRAM-core firmware is opt-in per dram_view.programmable in the SoC YAML.
+// Missing programmable means false so today's Tensix Quasar chips stay GDDR-only; a future
+// default of true requires every non-CCE descriptor to set programmable: false first.
+bool should_enable_cce_programmable_cores(const Cluster& cluster) {
+    if (cluster.arch() != tt::ARCH::QUASAR) {
+        return false;
+    }
+    for (ChipId chip_id : cluster.all_chip_ids()) {
+        if (cluster.get_soc_desc(chip_id).has_programmable_dram_views()) {
+            return true;
+        }
+    }
+    return false;
+}
 }  // namespace
 
 void MetalEnvImpl::initialize_base_objects() {
@@ -276,7 +290,11 @@ void MetalEnvImpl::initialize_base_objects() {
             "19.12.0.0, or TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0");
         reserve_dram_kernel_seats(*this->cluster_, this->rtoptions_->get_dram_kernel_seats());
     }
-    if (!enable_dram_cores) {
+    if (platform_arch == tt::ARCH::QUASAR) {
+        if (!should_enable_cce_programmable_cores(*this->cluster_)) {
+            dram_cores_off_reason_ = "the SoC descriptor marks no DRAM view programmable";
+        }
+    } else if (!enable_dram_cores) {
         dram_cores_off_reason_ = dram_cores_override.has_value()
                                      ? "TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0"
                                      : "they auto-enable on Blackhole with firmware >= 19.12.0.0";
@@ -307,7 +325,8 @@ void MetalEnvImpl::initialize_base_objects() {
         enable_dram_cores,
         this->rtoptions_->get_eth_ptp_trace(),
         // just take the descriptor of the first device
-        this->cluster_->get_quasar_ip_variant());
+        this->cluster_->get_quasar_ip_variant(),
+        should_enable_cce_programmable_cores(*this->cluster_));
     if (!this->hal_->has_programmable_core_type(HalProgrammableCoreType::DRAM) && dram_cores_off_reason_.empty()) {
         dram_cores_off_reason_ =
             platform_arch == tt::ARCH::BLACKHOLE ? "the simulator does not support them" : "only Blackhole has them";
