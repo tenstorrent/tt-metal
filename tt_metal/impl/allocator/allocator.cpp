@@ -83,7 +83,8 @@ void AllocatorImpl::set_region(BufferType buffer_type, BankedRegion banked_regio
 void AllocatorImpl::validate_bank_assignments() const {
     TT_ASSERT(region(BufferType::DRAM).layout.num_nodes() > 0);
     TT_ASSERT(region(BufferType::DRAM).layout.num_nodes() == config_->num_dram_channels);
-    TT_ASSERT(region(BufferType::L1).layout.num_nodes() > 0);
+    // A package with no Tensix cores has no worker L1 and therefore no L1 banks to assign.
+    TT_ASSERT(config_->worker_grid.empty() or region(BufferType::L1).layout.num_nodes() > 0);
 }
 
 void AllocatorImpl::init_one_bank_per_channel() {
