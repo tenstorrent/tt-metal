@@ -83,9 +83,13 @@ void SingleHostContext::broadcast(ttsl::Span<std::byte> buf [[maybe_unused]], Ra
     check_root(root, "broadcast");
 }
 
+// With a single rank there is nothing to combine, so the operator never applies and the result is
+// this rank's own contribution. Same reasoning as all_gather below.
 void SingleHostContext::all_reduce(
-    ttsl::Span<std::byte> send_buf, ttsl::Span<std::byte> recv_buf, ReduceOp op [[maybe_unused]], DType dtype) const {
-    // MPI defines a reduction over a one-rank communicator as that rank's input for every operator, so op is
+    ttsl::Span<std::byte> send_buf,
+    ttsl::Span<std::byte> recv_buf,
+    ReduceOp op [[maybe_unused]],
+    DType dtype [[maybe_unused]]) const {    // MPI defines a reduction over a one-rank communicator as that rank's input for every operator, so op is
     // not consulted.
     TT_FATAL(
         recv_buf.size() == send_buf.size(),
