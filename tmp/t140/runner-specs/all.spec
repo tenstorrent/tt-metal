@@ -1,0 +1,7 @@
+ID=t140-all-r1
+TASK=t140
+CONFIG=t140-all
+TIMEOUT=2400
+WORKDIR=/home/smarton/fasth3/tt-metal
+ENV=/home/smarton/fasth3/runner/env.yaml
+CMD=bash /var/tmp/fasth3/t140/src/tmp/t140/run_cfg.sh all LTX_VAE_EXACT_SHARD=1 LTX_VAE_CONV_FIDELITY=LoFi LTX_FUSE_GATE_ON_DEVICE=1 LTX_FUSE_NORM_ADALN=1 LTX_AGMM_K2048=1 LTX_PROMPT_HOST_COPY=1 LTX_LATENT_STATS=0
