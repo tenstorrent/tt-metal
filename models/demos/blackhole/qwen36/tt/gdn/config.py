@@ -19,6 +19,10 @@ class GDNConfig:
 
     @classmethod
     def from_args(cls, args) -> "GDNConfig":
+        # gated_deltanet_forward_ttnn hard-codes the SiLU output gate; only the TP path (gdn/tp.py) has sigmoid.
+        gate = getattr(args, "gdn_output_gate", "silu")
+        if gate != "silu":
+            raise NotImplementedError(f"Single-device GDN supports only the SiLU output gate, got {gate!r}")
         return cls(
             num_heads=args.linear_num_key_heads,
             num_v_heads=args.linear_num_value_heads,

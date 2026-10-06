@@ -71,6 +71,13 @@ class Qwen36ModelArgs(ModelArgs):
         self.linear_key_head_dim = getattr(text_config, "linear_key_head_dim", 128)
         self.linear_value_head_dim = getattr(text_config, "linear_value_head_dim", 128)
         self.linear_conv_kernel_dim = getattr(text_config, "linear_conv_kernel_dim", 4)
+        # GDN output gate: out * act(z). Qwen3.5/3.6 use "swish" (SiLU); Qwen3.8-Flash-Next (qwen4_exp)
+        # uses "sigmoid". Weight shapes are identical, so a wrong choice silently corrupts every GDN layer.
+        gate_type = getattr(text_config, "output_gate_type", None) or "swish"
+        gdn_gate_by_type = {"swish": "silu", "silu": "silu", "sigmoid": "sigmoid"}
+        if gate_type not in gdn_gate_by_type:
+            raise ValueError(f"Unsupported GDN output_gate_type {gate_type!r}")
+        self.gdn_output_gate = gdn_gate_by_type[gate_type]
 
         # Full layer_types list for DeltaNet vs full-attn dispatch.
         self.attention_type_list = getattr(text_config, "layer_types", None) or (
