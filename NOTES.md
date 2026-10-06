@@ -43,3 +43,18 @@ one spec per config, CONFIG t140-<cfg>-5seed).
 - 2026-10-06 05:05:17 UTC: blx03 job 296 (smarton, t140 baseline, OUR job) killed -9 ~90 s in; chips 8-15 (tray 2) left
   PCIe. Bridge-resets 298/299 failed, health-gate 300 (glx_reset) failed, broker power-cycle job 302 at 05:11 UTC, recovered
   05:13 (startup 304, fabric-check 305 OK). Baseline drop #1.
+
+Run 5 (2026-10-06 06:40 UTC, standard wake): light wake fired on t140-baseline-r1.done = skipped.
+- 2026-10-06 05:22:39 UTC: blx03 job 311 (smarton, t140-baseline-r1, OUR job) killed by broker recovery; chips 8-15 (tray 2)
+  left PCIe. Baseline drop #2 (after 296) -> runner skipped baseline at 06:00 (two in a row). Power-cycle job 327 at 05:58.
+- 2026-10-06 06:01:32 UTC: blx03 job 331 (smarton, t140-exact_shard-r1, OUR job) killed by broker recovery; chips 8-15
+  (tray 2) left PCIe. exact_shard drop #1. Broker upgrade 06:09, blx03 rebooted 06:34; runner restarted 06:37 (pid 9160).
+- Runner bug: on restart it re-recorded job 331 as a second drop (broker-kill, chips unknown), so configs/t140-exact_shard
+  had "331 331" and would have skipped exact_shard after one real drop (baseline's list was also "296 311 311"). I deduped
+  configs/t140-exact_shard to one line at 06:39 UTC. record_drop should ignore a job id already in drops.seen (followup).
+- Baseline reference, since the in-pack baseline was skipped: #138 job 099 (same default flags, ~/fasth3/t48 c4409b1fa2,
+  perf-equal to bf7db12a14 per #156), output tt-project/t-e2e/t138/ltx_av_fast_1920x1088_1.mp4, e2e 6.238 s. post.py must
+  take that run as the baseline. A same-tree baseline rerun goes at the end as t140-baseline-r2 if tray 2 allows.
+- Every full-mesh job since 02:17 (ours 212/224/246/296/311/331) has dropped tray 2 within ~2-20 min. Expect more skips.
+Queue state 06:39: running t140-exact_shard-r1 (waiting for broker), queued lofi, gate, adaln, agmm, hostcopy, all (-r1).
+Wake: same retry_when on t140-all-r1.
