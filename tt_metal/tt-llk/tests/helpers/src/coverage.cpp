@@ -46,31 +46,42 @@ extern "C"
         return a / b;
     }
 
-    static void write_data(const void* _data, unsigned int length, void*)
+    // The cursor lives on gcov_dump's stack, not in the L1 length word: write_data runs once per dumped word,
+    // and an L1 round trip per call dominated the simulated cycles of every coverage test.
+    struct dump_state
     {
-        const std::uint8_t* data = static_cast<const std::uint8_t*>(_data);
-        auto* written            = reinterpret_cast<std::uint32_t*>(__coverage_start);
+        std::uint8_t* cursor;
+        const std::uint8_t* end;
+        bool overflow;
+    };
 
-        std::uint8_t* mem = __coverage_start + *written;
-
-        for (unsigned int i = 0; i < length; i++)
+    static void write_data(const void* data, unsigned int length, void* arg)
+    {
+        auto* state = static_cast<dump_state*>(arg);
+        if (state->overflow || length > static_cast<std::size_t>(state->end - state->cursor))
         {
-            mem[i] = data[i];
+            state->overflow = true;
+            return;
         }
 
-        *written += length;
+        const std::uint8_t* src = static_cast<const std::uint8_t*>(data);
+        for (unsigned int i = 0; i < length; i++)
+        {
+            state->cursor[i] = src[i];
+        }
+        state->cursor += length;
     }
 
-    void filename_dump(const char* f, void*)
+    void filename_dump(const char* f, void* arg)
     {
-        __gcov_filename_to_gcfn(f, write_data, NULL);
+        __gcov_filename_to_gcfn(f, write_data, arg);
     }
 
     // The first value in the coverage segment is the number of bytes written to it.
     void gcov_dump(void)
     {
         // First word is for file length, start writing past that.
-        *reinterpret_cast<std::uint32_t*>(__coverage_start) = 4;
+        dump_state state {__coverage_start + sizeof(std::uint32_t), __coverage_end, false};
 
         const struct gcov_info* const* info = __gcov_info_start;
         asm volatile("" : "+r"(info)); // Prevent optimizations.
@@ -78,7 +89,10 @@ extern "C"
 
         for (std::uint16_t ind = 0; ind < compilation_units; ind++)
         {
-            __gcov_info_to_gcda(info[ind], filename_dump, write_data, NULL, NULL);
+            __gcov_info_to_gcda(info[ind], filename_dump, write_data, NULL, &state);
         }
+
+        // UINT32_MAX is the sticky overflow sentinel, consumed by the host.
+        *reinterpret_cast<std::uint32_t*>(__coverage_start) = state.overflow ? UINT32_MAX : static_cast<std::uint32_t>(state.cursor - __coverage_start);
     }
 }

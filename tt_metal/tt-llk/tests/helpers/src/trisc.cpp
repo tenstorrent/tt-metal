@@ -35,7 +35,7 @@ extern "C"
 {
     extern void gcov_dump(void);
 }
-constexpr std::uint32_t mailboxes_start = 0x6DFB8;
+constexpr std::uint32_t mailboxes_start = 0x8DFB8;
 #else
 constexpr std::uint32_t mailboxes_start = 0x1FFB8;
 #endif
@@ -122,10 +122,12 @@ int main(void)
 
     llk_perf::read_last_zone();
 
-#if (defined(ARCH_WORMHOLE) || defined(ARCH_BLACKHOLE)) && !(defined(TT_METAL_TTSIM) && defined(COVERAGE))
+#ifdef COVERAGE
+    gcov_dump(); // before the completion signal: the host (and BRISC's core reset) must not see it until the dump is in L1
+#endif
+
+#if defined(ARCH_WORMHOLE) || defined(ARCH_BLACKHOLE)
     ckernel::store_blocking(mailbox, ckernel::KERNEL_COMPLETE); // landed before BRISC can reset this core (_start)
-#elif defined(ARCH_WORMHOLE) || defined(ARCH_BLACKHOLE)
-    // ttsim BRISC resets this core once the mailbox reads complete: _start publishes it after the coverage dump
 #else
     *mailbox = ckernel::KERNEL_COMPLETE; // kept in L1 too: ttsim's only signal, and what trisc_hangs and llk_triage.py read
     asm volatile("fence" ::: "memory"); // the L1 results land before the flag the host polls
@@ -138,14 +140,6 @@ extern "C" __attribute__((section(".init"), naked, noreturn, no_profile_instrume
     do_crt0();
 
     main();
-
-#ifdef COVERAGE
-    gcov_dump();
-#endif
-
-#if (defined(ARCH_WORMHOLE) || defined(ARCH_BLACKHOLE)) && defined(TT_METAL_TTSIM) && defined(COVERAGE)
-    ckernel::store_blocking(reinterpret_cast<mailbox_t>(mailboxes_start + mailbox_offset), ckernel::KERNEL_COMPLETE);
-#endif
 
 #if (defined(ARCH_WORMHOLE) || defined(ARCH_BLACKHOLE)) && !defined(TT_METAL_TTSIM) // BRISC waits on L1 on ttsim
     // Park on this TRISC's own PC buffer, which nothing fills: that ends BRISC's wait on it (brisc.cpp), and BRISC then
