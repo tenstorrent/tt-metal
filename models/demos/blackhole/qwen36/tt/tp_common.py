@@ -231,6 +231,42 @@ def create_prefill_mlp_matmul_program_config(m, k, n, fused_activation=None, max
 
 
 # Mesh tensor helpers
+def is_2d_mesh(mesh):
+    """Galaxy-style 2D mesh: TP along axis 1 (columns), data parallel along axis 0 (rows)."""
+    return mesh.shape[0] > 1
+
+
+def tp_mapper(mesh, dim):
+    """Shard tensor dim `dim` across one TP group. 1D (1, tp) mesh: across all devices (unchanged);
+    2D mesh: across the columns of each row, replicated over the rows."""
+    if is_2d_mesh(mesh):
+        return ttnn.ShardTensor2dMesh(mesh, mesh_shape=tuple(mesh.shape), dims=(None, dim))
+    return ttnn.ShardTensorToMesh(mesh, dim=dim)
+
+
+def tp_all_reduce(partial, mesh, tt_ccl, args):
+    """Sum the row-parallel partials of a TP group (after o_proj / out_proj / w2).
+
+    1D (1, tp) mesh: reduce-scatter on the hidden dim -> output fractured dim/tp (the qwen36 residual).
+    2D mesh: full all-reduce over the TP axis -> output replicated on the row's tp devices (Galaxy;
+    the Flash-Next hyper-connection residual needs the full hidden vector on every device)."""
+    if is_2d_mesh(mesh):
+        out = ttnn.all_reduce(partial, cluster_axis=args.tp_axis, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(partial)
+        return out
+    from models.tt_transformers.tt.ccl import tt_all_reduce
+
+    return tt_all_reduce(
+        partial,
+        mesh,
+        tt_ccl,
+        cluster_axis=0,
+        dim=3,
+        topology=args.ccl_topology(),
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+
 def shard_w(torch_tensor, mesh, dim, memory_config, cache_path, dtype=ttnn.bfloat8_b):
     """Torch weight [out,in] -> sharded mesh tensor. Transpose to [in,out]; dim=-1 column, dim=0 row."""
     w = torch_tensor.to(torch.bfloat16).T.contiguous()
@@ -238,7 +274,7 @@ def shard_w(torch_tensor, mesh, dim, memory_config, cache_path, dtype=ttnn.bfloa
         w,
         dtype=dtype,
         device=mesh,
-        mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=dim),
+        mesh_mapper=tp_mapper(mesh, dim),
         layout=ttnn.TILE_LAYOUT,
         memory_config=memory_config,
         cache_file_name=cache_path,
@@ -544,7 +580,7 @@ def shard_small(torch_tensor, mesh, cache_path, dim=-1, dtype=ttnn.bfloat16):
         torch_tensor.to(torch.bfloat16),
         dtype=dtype,
         device=mesh,
-        mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=dim),
+        mesh_mapper=tp_mapper(mesh, dim),
         layout=ttnn.TILE_LAYOUT,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
         cache_file_name=cache_path,

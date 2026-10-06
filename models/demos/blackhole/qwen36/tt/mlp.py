@@ -214,7 +214,6 @@ class Qwen36MLP:
     def _forward_tp(self, x):
         """TP forward: replicated input; reduce-scatter output fractured on hidden dim."""
         from models.demos.blackhole.qwen36.tt import tp_common as tpc
-        from models.tt_transformers.tt.ccl import tt_all_reduce
 
         w = self.weights
         args = self.args
@@ -330,13 +329,7 @@ class Qwen36MLP:
         ttnn.deallocate(hidden)
 
         # tt_all_reduce on (1,4) mesh reduce-scatters to hidden dim (dim=3).
-        out = tt_all_reduce(
-            partial,
-            self.device,
-            self.tt_ccl,
-            cluster_axis=0,
-            dim=3,
-            topology=args.ccl_topology(),
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
+        from models.demos.blackhole.qwen36.tt import tp_common as tpc
+
+        out = tpc.tp_all_reduce(partial, self.device, self.tt_ccl, args)
         return out
