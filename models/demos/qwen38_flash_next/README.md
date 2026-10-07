@@ -23,6 +23,7 @@ No CI configuration yet. The block tests below pass on a 32-chip Blackhole Galax
 | GDN prefill (128 tokens), 2D TP | 8×4 | PCC ≥ 0.99 vs HF |
 | MoE router (64 experts, 32 tokens) | 8×4 | same experts and weights as HF |
 | Full MoE block (64 experts, 32 tokens) | 8×4 | PCC ≥ 0.99 vs a torch transcription of the HF block |
+| Hyper-connections + final mixer (17, 32, 100, 128 tokens) | 8×4 | PCC ≥ 0.999 vs HF |
 | Attention prefill, 2D TP | 8×4 | not run yet |
 
 ## Code Support Matrix
@@ -37,7 +38,7 @@ Legend: 🟢 fully supported · 🟡 supported with known issues / limitations �
 | Gated DeltaNet (sigmoid gate), 2D TP | 🟢 |
 | Gated full attention, 2D TP | 🟡 [^qsa] [^attn] |
 | Expert-parallel MoE + shared expert | 🟢 |
-| Hyper-connections | 🔴 |
+| Hyper-connections | 🟢 |
 | N-gram embedding + PLE | 🔴 |
 | YaRN 1M context | 🔴 |
 | Full model / demo / vLLM serving | 🔴 |
