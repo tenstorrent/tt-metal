@@ -1,0 +1,23 @@
+# t188 notes
+
+Code commit: ad1e9269471 (code only, host tests pass). Changes:
+- LTX_LATENT_STATS now defaults to 0 (opt in with =1).
+- Per-step trace replays and the Euler tail no longer block (tracer_blocking_execution=False).
+  LTX_STEP_SYNC=1 brings back the blocking. Without it, step logs say ENQUEUE_MS, not STEP_MS.
+- S1->S2 transition replay is non-blocking unless LTX_STEP_SYNC=1.
+- New log line "S1->S2 hand-off: X ms [stats, upsampler prep, upsample]".
+
+Device run not done yet. On 2026-10-07: blx01 ssh "No route to host", blx03 ssh timeout,
+g15blx02 paused. Exabox needs the Mac tunnel.
+
+Next step (blx01, all under /var/tmp/fasth3):
+1. mkdir /var/tmp/fasth3/t188/{files,tree,res}. Build tree like tt-project/t171/mkoverlay.sh: a hardlinked copy of
+   /var/tmp/fasth3/t171/tree (t48 f6b806516cc). Replace pipeline_ltx_distilled.py and ltx_euler.py with copies
+   (not hardlinks) of the files from ad1e9269471.
+2. run_cfg.sh as in t171, env: LTX_FRESH_PROMPTS=0 LTX_E2E_SEEDS=0,1,2,3,4 LTX_E2E_EXTRA_REPLAYS=0, PYTEST_S about 230.
+3. Check health (tt-device-mcp status; queue), then tt-device-mcp run-bg ... -w /var/tmp/fasth3/t48
+   -e /var/tmp/fasth3/t159/env.yaml -t 240.
+4. Compare: cmp seeds 0-4 against tt-project/data/g15/ref_t48_f6b8/seed*.mp4. Reference warm E2E is
+   5.719 5.666 5.669 5.619 5.683 (mean 5.671). Its S1 steps take about 260 ms and its S2 steps about 716 ms.
+5. If outputs are identical and E2E is faster: cherry-pick ad1e9269471 onto a -land branch from
+   origin/ttp/t48-ltx25-integrated, then ttp push --detach.
