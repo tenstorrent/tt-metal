@@ -21,3 +21,8 @@ Next step (blx01, all under /var/tmp/fasth3):
    5.719 5.666 5.669 5.619 5.683 (mean 5.671). Its S1 steps take about 260 ms and its S2 steps about 716 ms.
 5. If outputs are identical and E2E is faster: cherry-pick ad1e9269471 onto a -land branch from
    origin/ttp/t48-ltx25-integrated, then ttp push --detach.
+
+## 2026-10-07 run 2
+blx01 is reachable as `blx01` (not g14blx01). Overlay built at /var/tmp/fasth3/t188/tree (py ad1e9269471).
+blx01 broker job 732 submitted (-t 240): run_cfg.sh s5, seeds 0-4, results /var/tmp/fasth3/t188/res/s5.
+Next: on T188_EXIT in res/s5/run.log, cmp mp4s vs ref_t48_f6b8, compare E2E, land if identical+faster.
