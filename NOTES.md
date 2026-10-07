@@ -40,3 +40,11 @@ clear res/s5 first). If it drops again: skip blx01, use blx03 runner (needs over
 blx01 recovered (hold ended 22:35 PDT). Resubmitted as broker job 755 (same cmd, -t 240), res/s5 cleared.
 Next: when job 755 ends, check res/s5/run.log for T188_EXIT; cmp seeds vs ref_t48_f6b8; compare E2E; land if identical+faster.
 If 755 drops: 2nd drop on blx01 -> skip blx01, move to blx03 runner or exabox.
+
+## 2026-10-07 run 5: result
+blx01 job 755 completed (exit 0, 161.6 s, 0 JIT compiles). Files _1.._5 = seeds 0-4 (_0 = cold gen of seed 0).
+Identity: all 5 mp4s md5-identical to ref_t48_f6b8 seed0-4 (cold _0 also identical to seed0).
+Warm E2E: 5.534 5.487 5.551 5.514 5.514, mean 5.520 s vs ref 5.671 s (same box, blx01): -151 ms (-2.7%).
+gen#5 split: S1 (incl. hand-off) 2.087 s vs ref 2.246 s (-159 ms); S2 2.657 vs 2.676 s; VAE 0.50-0.53 s both.
+S1->S2 hand-off: 133-146 ms, all upsample (stats 0.0, prep 0.0).
+Next: land ad1e9269471 on ttp/t48-ltx25-integrated via t188-land branch + ttp push --detach.
