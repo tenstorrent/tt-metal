@@ -71,6 +71,13 @@ class Qwen36ModelArgs(ModelArgs):
         self.linear_key_head_dim = getattr(text_config, "linear_key_head_dim", 128)
         self.linear_value_head_dim = getattr(text_config, "linear_value_head_dim", 128)
         self.linear_conv_kernel_dim = getattr(text_config, "linear_conv_kernel_dim", 4)
+        # GDN output gate: out * act(z). Qwen3.5/3.6 use "swish" (SiLU); Qwen3.8-Flash-Next (qwen4_exp)
+        # uses "sigmoid". Weight shapes are identical, so a wrong choice silently corrupts every GDN layer.
+        gate_type = getattr(text_config, "output_gate_type", None) or "swish"
+        gdn_gate_by_type = {"swish": "silu", "silu": "silu", "sigmoid": "sigmoid"}
+        if gate_type not in gdn_gate_by_type:
+            raise ValueError(f"Unsupported GDN output_gate_type {gate_type!r}")
+        self.gdn_output_gate = gdn_gate_by_type[gate_type]
 
         # Full layer_types list for DeltaNet vs full-attn dispatch.
         self.attention_type_list = getattr(text_config, "layer_types", None) or (
@@ -102,8 +109,14 @@ class Qwen36ModelArgs(ModelArgs):
         import ttnn
         from models.demos.blackhole.qwen36.tt import tp_common as tpc
 
-        tp = self.num_devices
         self.cluster_shape = list(mesh_device.shape)
+        # 1D (1, tp) mesh: TP over every device. 2D mesh (Blackhole Galaxy (8, 4)): TP along axis 1
+        # (each row is one TP group of 4), data parallel along axis 0 (each row serves its own users;
+        # max_batch_size counts users per row).
+        self.is_2d_tp = tpc.is_2d_mesh(mesh_device)
+        self.tp_axis = 1
+        tp = self.cluster_shape[self.tp_axis] if self.is_2d_tp else self.num_devices
+        self.tp = tp
 
         # GDN dims (match qwen35_27b reference names).
         self.gdn_nk = self.linear_num_key_heads
@@ -235,6 +248,15 @@ class Qwen36ModelArgs(ModelArgs):
         self.act_shard_hidden = tpc.create_activation_shard_config(self.dim)
         self.act_shard_gdn_value = tpc.create_activation_shard_config(self.gdn_value_dim_tp)
         self.act_shard_attn_out = tpc.create_activation_shard_config(self.attn_out_dim_tp)
+
+        if self.is_2d_tp:
+            # Galaxy: plain interleaved weights and matmuls, full all-reduce per TP group (tp_all_reduce).
+            # The DRAM-sharded / fused all-gather-matmul / matmul-reduce-scatter paths are tuned for the
+            # 1D fractured residual and are not wired for the 2D layout.
+            for name in [n for n in vars(self) if n.endswith("_weight_memcfg")]:
+                setattr(self, name, None)
+            self.proj_1d_decode = False
+            self.mlp_1d_decode = False
 
         # KV-cache height shard for paged_update_cache (one user per core).
         _B = max(1, self.max_batch_size)

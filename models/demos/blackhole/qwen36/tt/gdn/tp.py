@@ -4,7 +4,7 @@
 
 Recurrence is per value-head (no cross-device comms inside); all-reduce after row-parallel out.
 Reuses `recurrent_gated_delta_rule_decode_ttnn`; weights interleaved. GDN norm uses raw weight
-(no +1) + SiLU(z) gate — distinct from QK/layer norms.
+(no +1) + SiLU(z) or sigmoid(z) gate (args.gdn_output_gate) — distinct from QK/layer norms.
 """
 import os
 
@@ -20,7 +20,6 @@ from models.experimental.gated_attention_gated_deltanet.tt.ttnn_delta_rule_seq i
     create_chunk_masks_seq,
 )
 from models.experimental.gated_attention_gated_deltanet.tt.ttnn_gated_deltanet import _causal_conv1d_fir
-from models.tt_transformers.tt.ccl import tt_all_reduce
 
 
 def _softplus_add(a, bias):
@@ -28,15 +27,17 @@ def _softplus_add(a, bias):
     return ttnn.add(a, bias, activations=[ttnn.UnaryWithParam(ttnn.UnaryOpType.SOFTPLUS, 1.0, 20.0)])
 
 
-def _silu_mul(x, z, memory_config):
-    """out-gate: x * silu(z). NOT fused into one op: fusing silu via input_tensor_b_activations
-    overflows to NaN in the real layer for large-magnitude z (op-level PCC hid it — small inputs)."""
-    return ttnn.multiply(x, ttnn.silu(z, memory_config=memory_config), memory_config=memory_config)
+def _gate_mul(x, z, memory_config, gate="silu"):
+    """out-gate: x * act(z), act = silu (Qwen3.5/3.6) or sigmoid (Qwen3.8-Flash-Next, args.gdn_output_gate).
+    NOT fused into one op: fusing silu via input_tensor_b_activations overflows to NaN in the real
+    layer for large-magnitude z (op-level PCC hid it — small inputs)."""
+    act = ttnn.sigmoid if gate == "sigmoid" else ttnn.silu
+    return ttnn.multiply(x, act(z, memory_config=memory_config), memory_config=memory_config)
 
 
 def load_gdn_weights_tp(mesh, sd, args, cache_dir=None):
     """Shard one GDN layer's linear_attn.* weights across the mesh."""
-    tp = args.num_devices
+    tp = args.tp
     nk, dk, nv, dv = args.gdn_nk, args.gdn_dk, args.gdn_nv, args.gdn_dv
     key_dim, value_dim = args.gdn_key_dim, args.gdn_value_dim
     qkv_per = args.gdn_qkv_dim_tp
@@ -153,7 +154,7 @@ def load_gdn_weights_tp(mesh, sd, args, cache_dir=None):
         W1d,
         dtype=ttnn.bfloat16,
         layout=ttnn.ROW_MAJOR_LAYOUT,
-        mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0),
+        mesh_mapper=tpc.tp_mapper(mesh, dim=0),
     )
     return tw
 
@@ -166,6 +167,8 @@ class TPGatedDeltaNet:
         self.args = args
         self.tw = tw
         self.tt_ccl = tt_ccl
+        # Output-gate activation (silu | sigmoid), from the HF config's output_gate_type.
+        self.out_gate = getattr(args, "gdn_output_gate", "silu")
         # DRAM-shard the row-parallel out projection (decode tput win; matches loader gate).
         self._out_sharded = getattr(self.args, "gdn_out_weight_memcfg", None) is not None
         self.B = args.max_batch_size
@@ -193,7 +196,7 @@ class TPGatedDeltaNet:
         # PREFILL out-proj fusion (matmul_reduce_scatter, (8,8) grid). Slight TTFT cost at small ISL
         # (~13k crossover from a fixed warmup/compile overhead) but a large win at long ISL (e.g.
         # 128k ~-2s); overlaps the fp32 GDN-out reduce-scatter with the matmul.
-        self._fuse_out_mmrs_prefill = not self._out_sharded and args.num_devices > 1
+        self._fuse_out_mmrs_prefill = not self._out_sharded and args.num_devices > 1 and not tpc.is_2d_mesh(mesh)
         # Pre-build chunk masks once (trace-safe; avoids from_torch inside captured trace)
         self.chunk_seq_masks = create_chunk_masks_seq(args.gdn_chunk_size, mesh)
         # Prefill fused-op constant tiles, owned by this layer (avoids process-lifetime C++ cache vs device lifetime).
@@ -430,7 +433,7 @@ class TPGatedDeltaNet:
             else:
                 qkvzab = self._col_proj(x, self.tw["qkvz"], self.args.gdn_qkvzab_progcfg, out_memory_config=_proj_mc)
             qkv = ttnn.slice(qkvzab, (0, 0, 0), (1, S, qz), memory_config=out_mc)
-            # z (output gate) lives across the chunk kernel (gated = out_f * silu(z)); L1 z (6MB@S=2048)
+            # z (output gate) lives across the chunk kernel (gated = out_f * act(z)); L1 z (6MB@S=2048)
             # clashes with the scan kernel CBs -> keep DRAM in chunk-prefill; decode (small S) keeps out_mc.
             _z_mc = ttnn.DRAM_MEMORY_CONFIG if (self._fuse_agmm and S > tpc.TILE_SIZE) else out_mc
             z = ttnn.slice(qkvzab, (0, 0, qz), (1, S, az), memory_config=_z_mc)
@@ -594,7 +597,7 @@ class TPGatedDeltaNet:
                     src = ttnn.reshape(ttnn.slice(conv_new_state, (0, j, 0), (1, j + 1, D)), (1, B, D))
                     ttnn.copy(src, self.conv_states[j + 1])
             ttnn.deallocate(conv_new_state)
-        # Gated RMSNorm + SiLU(z); norm/flatten in L1, gated output in DRAM for out-proj
+        # Gated RMSNorm + act(z) gate; norm/flatten in L1, gated output in DRAM for out-proj
         _L1 = ttnn.L1_MEMORY_CONFIG
         if self._gdn_fuse_out:
             # Fuse adapter relayout with per-head rms_norm + head-flatten.
@@ -611,7 +614,7 @@ class TPGatedDeltaNet:
             ttnn.deallocate(o)
             out_f = ttnn.reshape(out_n, (1, T, self.value_dim_tp), memory_config=_L1)
             ttnn.deallocate(out_n)
-        gated = _silu_mul(out_f, z, ttnn.DRAM_MEMORY_CONFIG)
+        gated = _gate_mul(out_f, z, ttnn.DRAM_MEMORY_CONFIG, gate=self.out_gate)
         ttnn.deallocate(out_f)
         ttnn.deallocate(z)
         # Prefill: fused out-proj matmul + reduce-scatter (matmul_reduce_scatter_async), flag-gated.
@@ -620,7 +623,7 @@ class TPGatedDeltaNet:
             # fp32 output is load-bearing: o_proj is row-parallel, so the RS SUMS 4 per-device partials
             # across devices — bf16 there tanks PCC to ~0.69 even at ISL 2048 (test_oproj_dtype_isl). Keep fp32.
             out = tpc.matmul_reduce_scatter_prefill(
-                x_out, tw["out"], self.tt_ccl, self.cfg, self.args.ccl_topology(), self.args.num_devices, ttnn.float32
+                x_out, tw["out"], self.tt_ccl, self.cfg, self.args.ccl_topology(), self.args.tp, ttnn.float32
             )
             ttnn.deallocate(gated)
             if return_state:
@@ -629,15 +632,7 @@ class TPGatedDeltaNet:
         partial = self._row_proj(gated, tw["out"])
         ttnn.deallocate(gated)
         partial = ttnn.reshape(partial, (1, 1, T, partial.shape[-1]))
-        out = tt_all_reduce(
-            partial,
-            self.mesh,
-            self.tt_ccl,
-            cluster_axis=0,
-            dim=3,
-            topology=self.args.ccl_topology(),
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
+        out = tpc.tp_all_reduce(partial, self.mesh, self.tt_ccl, self.args)
         if return_state:
             return out, captured[0], captured[1]
         return out
@@ -949,26 +944,18 @@ class TPGatedDeltaNet:
         else:
             self.conv_states = new_conv
 
-        # ---- output (gated RMSNorm + SiLU(z) gate + row-parallel out proj + all-reduce) ----
+        # ---- output (gated RMSNorm + act(z) gate + row-parallel out proj + all-reduce) ----
         out_n = ttnn.rms_norm(o, weight=tw["norm_w"], epsilon=1e-6)
         ttnn.deallocate(o)
         out_f = ttnn.reshape(out_n, (B, T, self.value_dim_tp))
         ttnn.deallocate(out_n)
-        gated = ttnn.multiply(out_f, ttnn.silu(z))
+        gated = _gate_mul(out_f, z, None, gate=self.out_gate)
         ttnn.deallocate(out_f)
         ttnn.deallocate(z)
         partial = ttnn.linear(gated, tw["out"], compute_kernel_config=self.cfg, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(gated)
         partial = ttnn.reshape(partial, (1, B, T, partial.shape[-1]))
-        return tt_all_reduce(
-            partial,
-            self.mesh,
-            self.tt_ccl,
-            cluster_axis=0,
-            dim=3,
-            topology=self.args.ccl_topology(),
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
+        return tpc.tp_all_reduce(partial, self.mesh, self.tt_ccl, self.args)
 
     def forward_decode(self, x):
         tw, B, Nk, Nv, Dk, Dv = self.tw, self.B, self.Nk, self.Nv, self.Dk, self.Dv
@@ -1038,19 +1025,11 @@ class TPGatedDeltaNet:
         ttnn.deallocate(out_r)
         out_f = ttnn.reshape(out_n, (1, B, self.value_dim_tp))
         ttnn.deallocate(out_n)
-        gated = _silu_mul(out_f, z, _L1)
+        gated = _gate_mul(out_f, z, _L1, gate=self.out_gate)
         ttnn.deallocate(out_f)
         ttnn.deallocate(z)
 
         partial = self._row_proj(gated, tw["out"])
         ttnn.deallocate(gated)
         partial = ttnn.reshape(partial, (1, 1, B, partial.shape[-1]))
-        return tt_all_reduce(
-            partial,
-            self.mesh,
-            self.tt_ccl,
-            cluster_axis=0,
-            dim=3,
-            topology=self.args.ccl_topology(),
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
+        return tpc.tp_all_reduce(partial, self.mesh, self.tt_ccl, self.args)

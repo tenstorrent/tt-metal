@@ -1,0 +1,195 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Read Qwen3.8-Flash-Next (qwen4_exp) text weights from raw safetensors without holding the model in RAM.
+
+The bf16 checkpoint is ~360 GB (routed experts ~242 GB, the layers.1 n-gram table ~102 GB), so the HF
+model path (whole state dict in host RAM) is not an option:
+
+- ``Qwen4ExpCheckpoint.layer(i)`` gives one decoder layer as a lazy mapping: a tensor is read from disk
+  only when it is looked up, so a module whose device weights are already cached never reads them.
+- ``Qwen4ExpCheckpoint.globals()`` gives the embedding, the final hyper-connection mixer and lm_head.
+- ``Qwen4ExpCheckpoint.ngram_table()`` reads rows of the n-gram table through a memory map.
+
+Shard files of a weight-less hub snapshot are downloaded on first use.
+
+Key scheme matches ``load_qwen36_state_dict_fp8``: prefix stripped, embed_tokens -> tok_embeddings,
+lm_head -> output, GDN ``linear_attn.*`` kept RAW for the TP loaders. Flash-Next-only tensors
+(``*_hyper_connection.*``, ``hyper_connection_mixer.*``, ``ple.*``, ``self_attn.indexer.*``) keep their
+names. Vision and MTP weights are not exposed.
+"""
+import json
+import re
+import struct
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Dict
+
+import numpy as np
+import torch
+
+NGRAM_SHARD_RE = re.compile(r"\.ngram_embedding\.shard_(\d+)\.weight$")
+
+
+def _hub_snapshot_ids(model_path: Path):
+    """(repo_id, revision) for an HF-cache snapshot dir (.../models--Org--Name/snapshots/<sha>), else (None, None)."""
+    if model_path.parent.name == "snapshots" and model_path.parent.parent.name.startswith("models--"):
+        return model_path.parent.parent.name[len("models--") :].replace("--", "/"), model_path.name
+    return None, None
+
+
+def _short_key(key):
+    for prefix in ("model.language_model.", "model."):
+        if key.startswith(prefix):
+            key = key[len(prefix) :]
+            break
+    if key == "embed_tokens.weight":
+        return "tok_embeddings.weight"
+    if key == "lm_head.weight":
+        return "output.weight"
+    return key
+
+
+class LazyStateDict(Mapping):
+    """Read-only {short key: tensor} whose tensors are read from safetensors on lookup (not cached)."""
+
+    def __init__(self, checkpoint, keys):
+        self._ckpt = checkpoint
+        self._keys = dict(keys)  # short key -> original checkpoint key
+
+    def __getitem__(self, short_key):
+        return self._ckpt.read(self._keys[short_key])
+
+    def __iter__(self):
+        return iter(self._keys)
+
+    def __len__(self):
+        return len(self._keys)
+
+    def sub(self, prefix):
+        """Lazy view of the keys starting with prefix, with the prefix stripped (e.g. "layers.0.mlp.")."""
+        return LazyStateDict(self._ckpt, {k[len(prefix) :]: v for k, v in self._keys.items() if k.startswith(prefix)})
+
+    def materialize(self):
+        """Plain dict with every tensor read."""
+        return {k: self[k] for k in self}
+
+
+class Qwen4ExpCheckpoint:
+    """A Flash-Next safetensors checkpoint: local dir or weight-less HF-cache snapshot."""
+
+    def __init__(self, model_path, repo_id=None):
+        self.path = Path(model_path)
+        with open(self.path / "model.safetensors.index.json") as f:
+            weight_map = json.load(f)["weight_map"]
+        derived_repo, self.revision = _hub_snapshot_ids(self.path)
+        self.repo_id = repo_id or derived_repo
+        self._file_of = {}  # original key -> shard file
+        self._layers: Dict[int, Dict[str, str]] = {}  # layer -> {short key: original key}
+        self._globals: Dict[str, str] = {}
+        self._ngram: Dict[int, str] = {}  # n-gram shard index -> original key
+        for key, filename in weight_map.items():
+            if "visual" in key or key.startswith("mtp"):
+                continue
+            self._file_of[key] = filename
+            short = _short_key(key)
+            m = NGRAM_SHARD_RE.search(short)
+            if m:
+                self._ngram[int(m.group(1))] = key
+            elif short.startswith("layers."):
+                self._layers.setdefault(int(short.split(".")[1]), {})[short] = key
+            else:
+                self._globals[short] = key
+
+    @property
+    def num_layers(self):
+        return len(self._layers)
+
+    def local_file(self, filename):
+        """Path of a shard file, downloading it first when the snapshot lacks it."""
+        path = self.path / filename
+        if path.is_file():
+            return path
+        assert self.repo_id is not None, f"{path} missing and no hub repo id to fetch it from"
+        from huggingface_hub import hf_hub_download
+
+        return Path(hf_hub_download(self.repo_id, filename, revision=self.revision))
+
+    def read(self, key):
+        from safetensors import safe_open
+
+        with safe_open(str(self.local_file(self._file_of[key])), framework="pt") as sf:
+            return sf.get_tensor(key)
+
+    def layer(self, idx):
+        """Lazy state dict of decoder layer idx (keys ``layers.<idx>.*``), n-gram table excluded."""
+        return LazyStateDict(self, self._layers[idx])
+
+    def globals(self):
+        """Lazy state dict of the non-layer weights: tok_embeddings, hyper_connection_mixer.*, output."""
+        return LazyStateDict(self, self._globals)
+
+    def ngram_table(self):
+        """The PLE n-gram embedding table, read row-wise through a memory map."""
+        assert self._ngram, "checkpoint has no n-gram table"
+        files = [self.local_file(self._file_of[self._ngram[i]]) for i in range(len(self._ngram))]
+        return NgramTable([(path, self._ngram[i]) for i, path in enumerate(files)])
+
+
+class NgramTable:
+    """Rows of the n-gram embedding table without loading it.
+
+    HF concatenates ``ngram_embedding.shard_0..N-1`` along rows into one ``nn.Embedding``
+    (conversion_mapping ``qwen4_exp_text``), so global row r is row r % rows_per_shard of shard
+    r // rows_per_shard. Each shard is memory-mapped from its safetensors file; a lookup touches only
+    the pages holding the requested rows (~16 rows x 320 B per token).
+    """
+
+    def __init__(self, shards):
+        self._maps = [_memmap_bf16(path, key) for path, key in shards]
+        self.rows_per_shard = self._maps[0].shape[0]
+        self.dim = self._maps[0].shape[1]
+        assert all(m.shape == self._maps[0].shape for m in self._maps), "n-gram shards differ in shape"
+        self.num_rows = self.rows_per_shard * len(self._maps)
+
+    def __getitem__(self, ids):
+        """ids: integer tensor of global row indices, any shape -> bf16 tensor [*ids.shape, dim]."""
+        flat = ids.reshape(-1).long()
+        assert int(flat.min()) >= 0 and int(flat.max()) < self.num_rows, "n-gram row index out of range"
+        shard, row = flat // self.rows_per_shard, flat % self.rows_per_shard
+        out = np.empty((flat.numel(), self.dim), dtype=np.uint16)
+        for s in torch.unique(shard).tolist():
+            sel = (shard == s).nonzero().flatten()
+            out[sel.numpy()] = self._maps[s][row[sel].numpy()]
+        return torch.from_numpy(out).view(torch.bfloat16).reshape(*ids.shape, self.dim)
+
+
+def _memmap_bf16(path, key):
+    """Read-only [rows, cols] uint16 memmap of one BF16 tensor in a safetensors file."""
+    with open(path, "rb") as f:
+        header_len = struct.unpack("<Q", f.read(8))[0]
+        meta = json.loads(f.read(header_len))[key]
+    assert meta["dtype"] == "BF16", f"{key}: expected BF16, got {meta['dtype']}"
+    start, end = meta["data_offsets"]
+    shape = tuple(meta["shape"])
+    assert end - start == 2 * int(np.prod(shape))
+    return np.memmap(path, dtype=np.uint16, mode="r", offset=8 + header_len + start, shape=shape)
+
+
+def load_qwen4_exp_state_dict(model_path, n_layers=None, repo_id=None, include_ngram_table=False):
+    """Eager state dict of the first n_layers (all when None) plus the non-layer weights.
+
+    For tests and small runs. A full model should stream ``Qwen4ExpCheckpoint.layer(i)`` instead.
+    include_ngram_table=True adds the raw ``ple.ple_embedding.ngram_embedding.shard_*`` tensors.
+    """
+    ckpt = Qwen4ExpCheckpoint(model_path, repo_id=repo_id)
+    layers = sorted(ckpt._layers) if n_layers is None else [i for i in sorted(ckpt._layers) if i < n_layers]
+    state_dict = ckpt.globals().materialize()
+    for i in layers:
+        state_dict.update(ckpt.layer(i).materialize())
+    if include_ngram_table:
+        for key in ckpt._ngram.values():
+            short = _short_key(key)
+            if n_layers is None or int(short.split(".")[1]) < n_layers:
+                state_dict[short] = ckpt.read(key)
+    return state_dict

@@ -13,7 +13,6 @@ import torch
 import ttnn
 from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.demos.blackhole.qwen36.tt.attention.rope_tp import apply_partial_rope_decode, apply_partial_rope_prefill
-from models.tt_transformers.tt.ccl import tt_all_reduce
 
 
 def load_attention_weights_tp(mesh, state_dict, args, cache_dir=None):
@@ -25,6 +24,11 @@ def load_attention_weights_tp(mesh, state_dict, args, cache_dir=None):
         return str(cache_dir / n) if cache_dir is not None else None
 
     tw = {}
+    # Fewer KV heads than TP devices (Flash-Next: 2 KV heads, TP=4): give every device a full copy of the
+    # KV head its query heads use (device d -> head d*n_kv//tp, the HF GQA grouping). No-op when tp <= n_kv.
+    state_dict = dict(state_dict)
+    for name in ("k_proj.weight", "v_proj.weight"):
+        state_dict[name] = tpc.replicate_kv_weight(state_dict[name], args.n_kv_heads, args.tp, args.head_dim)
     # Column-parallel q/k/v: fused [q+gate|k|v] per device, or separate DRAM-sharded weights.
     # Distinct cache names — as_tensor reload ignores requested memcfg.
     fused_qkv = getattr(args, "attn_qkv_fused_weight_memcfg", None) is not None
@@ -39,7 +43,7 @@ def load_attention_weights_tp(mesh, state_dict, args, cache_dir=None):
                 args.n_local_heads,
                 args.head_dim,
                 args.n_local_kv_heads * args.head_dim,
-                args.num_devices,
+                args.tp,
             )
         else:
             fused = tpc.prepare_attn_qkv(
@@ -48,7 +52,7 @@ def load_attention_weights_tp(mesh, state_dict, args, cache_dir=None):
                 state_dict["v_proj.weight"],
                 args.n_local_heads * args.head_dim * 2,
                 args.n_local_kv_heads * args.head_dim,
-                args.num_devices,
+                args.tp,
             )
         # proj_1d_decode: interleaved weight (fast small-grid 1D decode matmul; prefill AGMM verified
         # bit-identical on interleaved — test_agmm_accepts_interleaved_weight). Distinct cache suffix.
@@ -457,15 +461,7 @@ class TPAttention:
         ttnn.deallocate(gate_flat)
         partial = self._wo_proj(gated, tw["wo"])
         ttnn.deallocate(gated)
-        return tt_all_reduce(
-            partial,
-            self.mesh,
-            self.tt_ccl,
-            cluster_axis=0,
-            dim=3,
-            topology=self.args.ccl_topology(),
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
+        return tpc.tp_all_reduce(partial, self.mesh, self.tt_ccl, self.args)
 
     def forward_decode(self, x, cur_pos_tt, cos_tt, sin_tt, page_table=None):
         tw, B, NH, NKV, HD = self.tw, self.B, self.NH, self.NKV, self.HD
@@ -618,15 +614,7 @@ class TPAttention:
         wo_partial = self._wo_proj(gated_flat, tw["wo"])
         ttnn.deallocate(gated_flat)
         wo_partial = ttnn.reshape(wo_partial, (1, 1, B, wo_partial.shape[-1]))
-        return tt_all_reduce(
-            wo_partial,
-            self.mesh,
-            self.tt_ccl,
-            cluster_axis=0,
-            dim=3,
-            topology=self.args.ccl_topology(),
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
+        return tpc.tp_all_reduce(wo_partial, self.mesh, self.tt_ccl, self.args)
 
     def forward_prefill_paged(
         self,
@@ -769,12 +757,4 @@ class TPAttention:
         ttnn.deallocate(gate_flat)
         partial = self._wo_proj(gated, tw["wo"])
         ttnn.deallocate(gated)
-        return tt_all_reduce(
-            partial,
-            self.mesh,
-            self.tt_ccl,
-            cluster_axis=0,
-            dim=3,
-            topology=self.args.ccl_topology(),
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
+        return tpc.tp_all_reduce(partial, self.mesh, self.tt_ccl, self.args)

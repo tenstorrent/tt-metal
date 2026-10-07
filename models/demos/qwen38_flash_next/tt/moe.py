@@ -1,0 +1,279 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Expert-parallel sparse MoE for Qwen3.8-Flash-Next on Blackhole Galaxy (mesh (8, 4)).
+
+Reference: HF Qwen4ExpTextSparseMoeBlock -- softmax router, top-k (10 of 512), renormalised weights,
+SwiGLU experts (fused gate_up_proj [E, 2I, H], gate first), plus a shared SwiGLU expert scaled by
+sigmoid(shared_expert_gate(x)).
+
+Layout (same scheme as models/demos/gpt_oss/tt/experts_throughput):
+- Activations: each mesh row holds its own tokens, replicated over the row's 4 columns (TP group).
+- Routed experts: spread over all 32 chips, experts_per_device = E / 32, in row-major device order.
+  all_to_all_dispatch / combine run along axis 0, so the 8 chips of a column exchange tokens and each
+  column serves the experts placed on it; a token's top-k experts are spread over the 4 columns.
+- Shared expert: tensor parallel over the TP axis (columns), intermediate split 4 ways.
+- One all_reduce over the TP axis sums [routed partial of this column + shared partial of this column],
+  leaving the full MoE output replicated on the row.
+
+forward(x): x [1, 1, N, H] TILE (N tokens of this row) -> [1, 1, N, H] TILE, replicated on the row.
+"""
+import functools
+from dataclasses import dataclass
+from pathlib import Path
+
+import torch
+
+import ttnn
+
+COMPUTE_HIFI2 = ttnn.WormholeComputeKernelConfig(
+    math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True
+)
+# Router logits decide the expert selection: keep them as exact as the matmul allows.
+COMPUTE_HIFI4 = ttnn.WormholeComputeKernelConfig(
+    math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True
+)
+
+# Router weights: exact exp, fp32 accumulation.
+COMPUTE_SOFTMAX_FP32 = ttnn.WormholeComputeKernelConfig(
+    math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
+)
+
+
+@dataclass(frozen=True)
+class MoEConfig:
+    hidden: int
+    n_experts: int
+    top_k: int
+    inter: int  # routed expert intermediate size
+    shared_inter: int
+    norm_topk_prob: bool = True
+    expert_dtype: object = ttnn.bfloat8_b
+    tp_axis: int = 1  # shared-expert TP / final all_reduce axis
+    ep_axis: int = 0  # dispatch / combine axis
+
+    @classmethod
+    def from_args(cls, args, **overrides):
+        kw = dict(
+            hidden=args.dim,
+            n_experts=args.moe_num_experts,
+            top_k=args.moe_top_k,
+            inter=args.moe_intermediate_size,
+            shared_inter=args.moe_shared_intermediate_size,
+            norm_topk_prob=args.moe_norm_topk_prob,
+            tp_axis=getattr(args, "tp_axis", 1),
+        )
+        kw.update(overrides)
+        return cls(**kw)
+
+
+def expert_mapping(mesh, n_experts):
+    """[1, 1, E, D] one-hot expert -> device (row-major device ids), replicated, as all_to_all expects."""
+    nd = mesh.get_num_devices()
+    mapping = torch.eye(nd, dtype=torch.int32).repeat_interleave(n_experts // nd, dim=0)[None, None]
+    return ttnn.from_torch(
+        mapping,
+        device=mesh,
+        dtype=ttnn.uint16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )
+
+
+class Qwen38MoE:
+    def __init__(self, mesh, cfg: MoEConfig, sd, cache_dir=None):
+        """sd: one layer's MoE weights with HF names relative to `mlp.` (gate.weight, experts.gate_up_proj, ...);
+        a lazy mapping (Qwen4ExpCheckpoint.layer(i).sub(f"layers.{i}.mlp.")) is read only for uncached weights.
+        cache_dir: device-weight cache directory (e.g. args.layer_cache_dir(i) / "mlp")."""
+        self.mesh = mesh
+        self.cfg = cfg
+        rows, cols = mesh.shape
+        nd = rows * cols
+        if cfg.n_experts % nd != 0:
+            raise ValueError(f"{cfg.n_experts} experts do not split over {nd} devices")
+        if cfg.shared_inter % (cols * ttnn.TILE_SIZE) != 0:
+            raise ValueError(
+                f"shared expert intermediate {cfg.shared_inter} does not split into {cols} tile-aligned TP shards"
+            )
+        self.experts_per_device = cfg.n_experts // nd
+        self.ep_size = mesh.shape[cfg.ep_axis]
+
+        def cached(name, dtype, layout):
+            """True when ttnn.as_tensor will load this weight from its device cache file."""
+            if cache_dir is None:
+                return False
+            return Path(f"{cache_dir / name}_dtype_{dtype.name}_layout_{layout.name}.tensorbin").is_file()
+
+        def put(make, mapper, name, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT):
+            # make() builds the host tensor from the checkpoint. With a cached device tensor it is not
+            # called, so a lazy state dict never reads the (~5 GB per layer) expert weights from disk.
+            t = None if cached(name, dtype, layout) else make().contiguous()
+            return ttnn.as_tensor(
+                t,
+                dtype=dtype,
+                layout=layout,
+                device=mesh,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=mapper,
+                cache_file_name=None if cache_dir is None else str(cache_dir / name),
+            )
+
+        replicate = ttnn.ReplicateTensorToMesh(mesh)
+        tp_dims = lambda d: (None, d) if cfg.tp_axis == 1 else (d, None)
+        tp_shard = lambda d: ttnn.ShardTensor2dMesh(mesh, mesh_shape=(rows, cols), dims=tp_dims(d))
+        expert_shard = ttnn.ShardTensorToMesh(mesh, dim=1)  # expert dim over all devices, row-major
+        gate_up = functools.lru_cache(maxsize=1)(lambda: sd["experts.gate_up_proj"])  # [E, 2I, H], read once
+        inter = cfg.inter
+
+        # Router (replicated; every device routes its row's tokens).
+        self.w_router = put(lambda: sd["gate.weight"].float().T[None, None], replicate, "router")  # [1,1,H,E]
+
+        # Routed experts: [E, 2I, H] -> gate/up [1, E, H, I]; down [E, H, I] -> [1, E, I, H].
+        self.w_gate = put(
+            lambda: gate_up()[:, :inter].transpose(1, 2)[None], expert_shard, "experts_gate", cfg.expert_dtype
+        )
+        self.w_up = put(
+            lambda: gate_up()[:, inter:].transpose(1, 2)[None], expert_shard, "experts_up", cfg.expert_dtype
+        )
+        gate_up.cache_clear()
+        self.w_down = put(
+            lambda: sd["experts.down_proj"].transpose(1, 2)[None], expert_shard, "experts_down", cfg.expert_dtype
+        )
+
+        # Shared expert: column-parallel gate/up, row-parallel down over the TP axis.
+        self.w_sh_gate = put(
+            lambda: sd["shared_expert.gate_proj.weight"].T[None, None], tp_shard(-1), "shared_gate", ttnn.bfloat8_b
+        )
+        self.w_sh_up = put(
+            lambda: sd["shared_expert.up_proj.weight"].T[None, None], tp_shard(-1), "shared_up", ttnn.bfloat8_b
+        )
+        self.w_sh_down = put(
+            lambda: sd["shared_expert.down_proj.weight"].T[None, None], tp_shard(-2), "shared_down", ttnn.bfloat8_b
+        )
+        self.w_sh_scale = put(
+            lambda: sd["shared_expert_gate.weight"].float().T[None, None], replicate, "shared_scale"
+        )  # [1,1,H,1]
+
+        self.mapping = expert_mapping(mesh, cfg.n_experts)
+
+    # ------------------------------------------------------------------------------------------ router
+    def route(self, x):
+        """x [1,1,N,H] -> (indices [1,1,N,k] uint16, weights [1,1,N,k] bf16), HF softmax/top-k/renorm."""
+        cfg = self.cfg
+        logits = ttnn.linear(x, self.w_router, compute_kernel_config=COMPUTE_HIFI4, dtype=ttnn.float32)
+        if cfg.norm_topk_prob:
+            # softmax -> top-k -> renormalise == top-k on the logits -> softmax over the k kept logits
+            # (the full-softmax denominator cancels); avoids a softmax over all E experts.
+            # topk only takes bf16, so it picks the experts; the weights come from the fp32 logits of the
+            # picked experts (bf16 logits of magnitude ~4-8 are off by up to ~0.016, i.e. ~3% in a weight).
+            logits_bf16 = ttnn.typecast(logits, ttnn.bfloat16)
+            values, indices = ttnn.topk(logits_bf16, k=cfg.top_k, dim=-1, largest=True, sorted=True)
+            ttnn.deallocate(logits_bf16)
+            ttnn.deallocate(values)
+            kept = ttnn.gather(logits, dim=-1, index=indices)
+            ttnn.deallocate(logits)
+            weights_fp32 = ttnn.softmax(kept, dim=-1, numeric_stable=True, compute_kernel_config=COMPUTE_SOFTMAX_FP32)
+            ttnn.deallocate(kept)
+            weights = ttnn.typecast(weights_fp32, ttnn.bfloat16)
+            ttnn.deallocate(weights_fp32)
+        else:
+            probs_fp32 = ttnn.softmax(logits, dim=-1, numeric_stable=True, compute_kernel_config=COMPUTE_SOFTMAX_FP32)
+            ttnn.deallocate(logits)
+            probs = ttnn.typecast(probs_fp32, ttnn.bfloat16)
+            ttnn.deallocate(probs_fp32)
+            weights, indices = ttnn.topk(probs, k=cfg.top_k, dim=-1, largest=True, sorted=True)
+            ttnn.deallocate(probs)
+        return indices, weights
+
+    # ----------------------------------------------------------------------------------------- experts
+    def _routed_partial(self, x, indices, weights):
+        """Routed experts of this column for the row's N tokens -> [1,1,N,H] partial (sum over columns = output)."""
+        cfg = self.cfg
+        n = x.shape[-2]
+        k = cfg.top_k
+        epd = self.experts_per_device
+
+        x_rm = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
+        # topk already returns uint16 indices [1, 1, N, k], the dtype and shape all_to_all_dispatch expects.
+        idx_rm = ttnn.to_layout(ttnn.reshape(indices, (1, 1, n, k)), ttnn.ROW_MAJOR_LAYOUT)
+
+        # Tokens of all ep_size rows of this column, gathered to the chips holding their experts.
+        dispatched, metadata = ttnn.all_to_all_dispatch(
+            x_rm,
+            idx_rm,
+            self.mapping,
+            cluster_axis=cfg.ep_axis,
+            output_concat_dim=2,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        ttnn.deallocate(x_rm)
+        ttnn.deallocate(idx_rm)
+
+        m = n * self.ep_size
+        h = ttnn.to_layout(ttnn.reshape(dispatched, (1, 1, m, cfg.hidden)), ttnn.TILE_LAYOUT)
+        ttnn.deallocate(dispatched)
+        # Every local expert runs on every dispatched token (dense batched matmul); combine keeps only
+        # the outputs of the experts each token actually selected.
+        h = ttnn.repeat(h, ttnn.Shape((1, epd, 1, 1)))
+        gate = ttnn.matmul(h, self.w_gate, compute_kernel_config=COMPUTE_HIFI2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        up = ttnn.matmul(h, self.w_up, compute_kernel_config=COMPUTE_HIFI2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(h)
+        act = ttnn.mul(
+            gate, up, input_tensor_a_activations=[ttnn.UnaryOpType.SILU], memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        ttnn.deallocate(gate)
+        ttnn.deallocate(up)
+        out = ttnn.matmul(act, self.w_down, compute_kernel_config=COMPUTE_HIFI2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(act)
+        out = ttnn.to_layout(ttnn.reshape(out, (epd, 1, m, cfg.hidden)), ttnn.ROW_MAJOR_LAYOUT)
+
+        combined = ttnn.all_to_all_combine(
+            out,
+            metadata,
+            self.mapping,
+            cluster_axis=cfg.ep_axis,
+            output_shard_dim=2,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )  # [k, 1, N, H]: slot j holds expert idx[j]'s output if that expert lives on this column, else 0
+        ttnn.deallocate(out)
+        ttnn.deallocate(metadata)
+        combined = ttnn.to_layout(combined, ttnn.TILE_LAYOUT)
+
+        w = ttnn.to_layout(weights, ttnn.ROW_MAJOR_LAYOUT)
+        w = ttnn.permute(ttnn.reshape(w, (1, 1, n, k)), (3, 1, 2, 0))  # [k, 1, N, 1]
+        w = ttnn.to_layout(w, ttnn.TILE_LAYOUT)
+        weighted = ttnn.mul(combined, w, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(combined)
+        ttnn.deallocate(w)
+        partial = ttnn.sum(weighted, dim=0, keepdim=True)
+        ttnn.deallocate(weighted)
+        return partial
+
+    def _shared_partial(self, x):
+        """This column's slice of the gated shared expert -> [1,1,N,H] partial."""
+        gate = ttnn.linear(x, self.w_sh_gate, compute_kernel_config=COMPUTE_HIFI2)
+        up = ttnn.linear(x, self.w_sh_up, compute_kernel_config=COMPUTE_HIFI2)
+        act = ttnn.mul(gate, up, input_tensor_a_activations=[ttnn.UnaryOpType.SILU])
+        ttnn.deallocate(gate)
+        ttnn.deallocate(up)
+        down = ttnn.linear(act, self.w_sh_down, compute_kernel_config=COMPUTE_HIFI2)
+        ttnn.deallocate(act)
+        # sigmoid(x . w) is a per-token scalar; scaling each column's partial by it commutes with the sum.
+        scale = ttnn.sigmoid(ttnn.linear(x, self.w_sh_scale, compute_kernel_config=COMPUTE_HIFI4))
+        out = ttnn.mul(down, scale)
+        ttnn.deallocate(down)
+        ttnn.deallocate(scale)
+        return out
+
+    def forward(self, x):
+        indices, weights = self.route(x)
+        routed = self._routed_partial(x, indices, weights)
+        ttnn.deallocate(indices)
+        ttnn.deallocate(weights)
+        shared = self._shared_partial(x)
+        partial = ttnn.add(routed, shared, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(routed)
+        ttnn.deallocate(shared)
+        out = ttnn.all_reduce(partial, cluster_axis=self.cfg.tp_axis, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(partial)
+        return out
