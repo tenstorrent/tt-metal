@@ -1,0 +1,118 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Qwen3.8-Flash-Next (qwen4_exp) ModelArgs, built on the Qwen3.6 ones.
+
+Flash-Next keeps the Qwen3.5-MoE skeleton (GDN, gated full attention, MoE, M-RoPE), so everything that
+Qwen36ModelArgs parses applies unchanged. On top of it this class:
+- registers the qwen4_exp AutoConfig shim (released transformers has no qwen4_exp),
+- snapshots a hub id WITHOUT weights (~360 GB bf16); shards are fetched per layer by load_state_dict,
+- loads weights from raw safetensors, bounded to the first n_layers, instead of through an HF model class.
+"""
+import os
+from pathlib import Path
+
+from models.demos.blackhole.qwen36.tt.model_config import Qwen36ModelArgs
+from models.demos.qwen38_flash_next.tt.qwen4_exp_config import QWEN4_EXP_MODEL_TYPES, register_qwen4_exp_config
+
+DEFAULT_HF_MODEL = "Qwen/Qwen3.8-Flash-Next"
+# Everything in the repo except the safetensors shards.
+SNAPSHOT_ALLOW_PATTERNS = ["*.json", "*.txt", "*.jinja", "*.model", "*.tiktoken"]
+
+
+class Qwen38FlashNextModelArgs(Qwen36ModelArgs):
+    """ModelArgs for Qwen3.8-Flash-Next; target Blackhole Galaxy (BHGLX, (8, 4) mesh)."""
+
+    def __init__(self, mesh_device=None, max_batch_size=1, max_seq_len=2048, **kwargs):
+        hf_model = os.environ.setdefault("HF_MODEL", DEFAULT_HF_MODEL)
+        # Hub id behind a weight-less snapshot; load_state_dict fetches missing shards from it.
+        self.hf_repo_id = None
+        if not os.path.isfile(os.path.join(hf_model, "config.json")):
+            from huggingface_hub import snapshot_download
+
+            offline = os.getenv("HF_HUB_OFFLINE") == "1" or os.getenv("CI") == "true"
+            # Resolved before Qwen36ModelArgs sees HF_MODEL, so its full-repo snapshot is skipped.
+            os.environ["HF_MODEL"] = snapshot_download(
+                hf_model, local_files_only=offline, allow_patterns=SNAPSHOT_ALLOW_PATTERNS
+            )
+            self.hf_repo_id = hf_model
+        # The base tt_transformers ModelArgs builds Llama/TG-shaped device configs when given a mesh (they
+        # assert n_kv_heads % cols == 0 and divide by zero for hidden 2560 on 32 devices) that the Flash-Next
+        # path never uses. Initialise host-only, then attach the mesh and build only the qwen36 TP config.
+        super().__init__(None, max_batch_size=max_batch_size, max_seq_len=max_seq_len, **kwargs)
+        if mesh_device is not None:
+            self._attach_mesh(mesh_device)
+        assert (
+            self.hf_config.model_type in QWEN4_EXP_MODEL_TYPES
+        ), f"HF_MODEL={os.environ['HF_MODEL']} is {self.hf_config.model_type!r}, not a qwen4_exp checkpoint"
+
+        text_config = self.hf_config.get_text_config()
+        # Flash-Next-only modules (see the Task 1 report, Section 5).
+        self.hc_count = text_config.hc_count  # parallel residual streams
+        self.hc_lowrank = text_config.hc_lowrank  # rank of the stream-mixing projection
+        self.ple_layer_ids = [i - 1 for i in text_config.ple_layer_ids]  # config is 1-indexed
+        self.indexer_budget = text_config.indexer_budget  # QSA keeps all tokens up to this context
+
+        # MoE (every layer is sparse: 512 routed experts, top-10, plus a gated shared expert).
+        self.moe_num_experts = getattr(text_config, "num_experts", 0) or 0
+        self.moe_top_k = getattr(text_config, "num_experts_per_tok", 0) or 0
+        self.moe_intermediate_size = getattr(text_config, "moe_intermediate_size", 0) or 0
+        self.moe_shared_intermediate_size = getattr(text_config, "shared_expert_intermediate_size", None)
+        self.moe_norm_topk_prob = bool(getattr(text_config, "norm_topk_prob", True))
+        self.moe_decoder_sparse_step = getattr(text_config, "decoder_sparse_step", 1) or 1
+        self.mlp_only_layers = set(getattr(text_config, "mlp_only_layers", None) or [])
+
+    def _set_hf_params(self, checkpoint_dir):
+        register_qwen4_exp_config()
+        super()._set_hf_params(checkpoint_dir)
+
+    def _set_params_from_dict(self, config):
+        # Flash-Next has no dense `intermediate_size`, but the base ModelArgs needs it (or
+        # ffn_dim_multiplier) to derive the dense `hidden_dim`. That hidden_dim is unused for an all-MoE
+        # model, so the per-expert intermediate stands in.
+        if not config.get("intermediate_size") and config.get("moe_intermediate_size"):
+            config = {**config, "intermediate_size": config["moe_intermediate_size"]}
+        super()._set_params_from_dict(config)
+
+    def is_moe_layer(self, layer_idx: int) -> bool:
+        """HF Qwen3-Next / Qwen3.5-MoE rule: MoE when there are experts, the layer is not forced dense
+        (mlp_only_layers) and it falls on the decoder_sparse_step cadence."""
+        if self.moe_num_experts <= 0:
+            return False
+        if layer_idx in self.mlp_only_layers:
+            return False
+        return (layer_idx + 1) % self.moe_decoder_sparse_step == 0
+
+    def _attach_mesh(self, mesh_device):
+        """Device-dependent state of Qwen36ModelArgs.__init__, without the base model's device configs."""
+        import ttnn
+        from models.tt_transformers.tt.model_config import determine_device_name
+
+        self.mesh_device = mesh_device
+        # Device-qualified cache root, as the base ModelArgs builds it when given a device:
+        # $TT_CACHE_PATH/<device> (or model_cache/<HF_MODEL>/<device>).
+        self.device_name = determine_device_name(mesh_device)
+        cache_root = os.getenv("TT_CACHE_PATH") or os.path.join("model_cache", os.environ["HF_MODEL"])
+        self.CACHE_PATH = os.path.join(cache_root, self.device_name)
+        self.model_cache_path = Path(self.CACHE_PATH)
+        self.cluster_shape = list(mesh_device.shape)
+        self.num_devices = mesh_device.get_num_devices()
+        self.weight_dtype = ttnn.bfloat8_b
+        self.act_dtype = ttnn.bfloat16
+        if self.num_devices > 1:
+            self._init_tp_config(mesh_device)
+
+    def checkpoint(self):
+        """The safetensors checkpoint, for streaming weights layer by layer (Qwen4ExpCheckpoint)."""
+        from models.demos.qwen38_flash_next.tt.weight_mapping import Qwen4ExpCheckpoint
+
+        return Qwen4ExpCheckpoint(self.CKPT_DIR, repo_id=self.hf_repo_id)
+
+    def layer_cache_dir(self, layer_idx):
+        """Device-weight cache dir of one decoder layer: <weight_cache_path>/layers.<idx> (mesh-qualified)."""
+        return self.weight_cache_path() / f"layers.{layer_idx}"
+
+    def load_state_dict(self):
+        """Raw-safetensors load of the first n_layers (+ embedding, final mixer, lm_head); no n-gram table."""
+        from models.demos.qwen38_flash_next.tt.weight_mapping import load_qwen4_exp_state_dict
+
+        return load_qwen4_exp_state_dict(self.CKPT_DIR, n_layers=self.n_layers, repo_id=self.hf_repo_id)
