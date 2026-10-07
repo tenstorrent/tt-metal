@@ -26,3 +26,12 @@ Next step (blx01, all under /var/tmp/fasth3):
 blx01 is reachable as `blx01` (not g14blx01). Overlay built at /var/tmp/fasth3/t188/tree (py ad1e9269471).
 blx01 broker job 732 submitted (-t 240): run_cfg.sh s5, seeds 0-4, results /var/tmp/fasth3/t188/res/s5.
 Next: on T188_EXIT in res/s5/run.log, cmp mp4s vs ref_t48_f6b8, compare E2E, land if identical+faster.
+
+## 2026-10-07 run 3
+Job 732 killed by the broker: blx01 tray 4 (chips 16-23, PCIe c1-c8) left the bus at ~05:02:21 UTC, our job,
+during S2 (after S1 finished; gen#0 was done, E2E 33.2 s cold). Not a code failure: the box power-cycled for the
+same tray at ~04:52 UTC just before, and tray chips 16-23 also dropped in jobs 625/640. Only gen#0 mp4 written.
+Drop 1 of this config on blx01. Next: when tmp/t188/blx01_ready.sh exits 0, resubmit the same job once
+(cmd in job 732: bash /var/tmp/fasth3/t188/run_cfg.sh s5 LTX_FRESH_PROMPTS=0 LTX_E2E_SEEDS=0,1,2,3,4
+LTX_E2E_EXTRA_REPLAYS=0 PYTEST_S=230; -w /var/tmp/fasth3/t48 -e /var/tmp/fasth3/t159/env.yaml -t 240;
+clear res/s5 first). If it drops again: skip blx01, use blx03 runner (needs overlay there) or exabox.
