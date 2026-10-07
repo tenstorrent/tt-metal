@@ -1,0 +1,6 @@
+# transformers with qwen4_exp (Qwen3.8-Flash-Next). It is only on transformers main, not in a release,
+# and tt-metal itself pins 5.12.1 (tt_metal/python_env/requirements-dev.txt).
+# The tests compare against the official HF qwen4_exp modules (tests/hf_reference.py) and need it.
+# The model code also runs on 5.12.1, through the config shim in tt/qwen4_exp_config.py.
+# Install with uv, not plain pip:  uv pip install -r models/demos/qwen38_flash_next/requirements.txt
+transformers @ git+https://github.com/huggingface/transformers.git@492f24043292ef2d9bb6103b00d9c6e245c51a20

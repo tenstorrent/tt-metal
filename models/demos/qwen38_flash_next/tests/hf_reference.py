@@ -1,0 +1,115 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Official HF qwen4_exp sub-layers (transformers main) as references for the device tests.
+
+Modules are built from the real Qwen/Qwen3.8-Flash-Next text config with seeded random weights, rounded
+to bf16 so the reference and the device use identical weights. Decode references are the causal outputs
+at the new positions of one full-sequence pass (equal to incremental decode for causal layers).
+"""
+import copy
+import os
+
+import torch
+from huggingface_hub import snapshot_download
+from transformers import AutoConfig
+from transformers.models.qwen4_exp import modeling_qwen4_exp as hf
+
+
+def text_config(**overrides):
+    """Flash-Next text config (config files only, no weights), eager attention, optional field overrides."""
+    path = os.environ.get("HF_MODEL", "Qwen/Qwen3.8-Flash-Next")
+    if not os.path.isfile(os.path.join(path, "config.json")):
+        path = snapshot_download(path, allow_patterns=["*.json"])
+    cfg = copy.deepcopy(AutoConfig.from_pretrained(path).get_text_config())
+    cfg._attn_implementation = "eager"
+    for k, v in overrides.items():
+        setattr(cfg, k, v)
+    return cfg
+
+
+def _bf16_weights(module):
+    with torch.no_grad():
+        for p in module.parameters():
+            p.copy_(p.to(torch.bfloat16).float())
+    return module.eval()
+
+
+def state_dict(module):
+    """bf16 HF-named weights for the TT loaders."""
+    return {k: v.to(torch.bfloat16) for k, v in module.state_dict().items()}
+
+
+# ---------------------------------------------------------------------------------------------- GDN
+def gdn(cfg, seed=0, layer_idx=0):
+    torch.manual_seed(seed)
+    m = hf.Qwen4ExpTextGatedDeltaNet(cfg, layer_idx=layer_idx)
+    with torch.no_grad():  # defaults are ones / constant: perturb so a wrong per-head layout cannot hide
+        m.dt_bias.uniform_(-1, 1)
+        m.norm.weight.normal_(1.0, 0.1)
+    return _bf16_weights(m)
+
+
+@torch.no_grad()
+def run_gdn(m, x):
+    """x [B, T, H] -> [B, T, H] (fp32)."""
+    return m(x.float())
+
+
+# ---------------------------------------------------------------------------------------- attention
+def attention(cfg, seed=0, layer_idx=3):
+    torch.manual_seed(seed)
+    m = hf.Qwen4ExpTextAttention(cfg, layer_idx=layer_idx)
+    with torch.no_grad():  # zero-centred (1 + w) norms start at 0: perturb them
+        m.q_norm.weight.normal_(0, 0.1)
+        m.k_norm.weight.normal_(0, 0.1)
+    return _bf16_weights(m)
+
+
+@torch.no_grad()
+def run_attention(m, cfg, x):
+    """Causal gated attention over x [B, T, H] at positions 0..T-1 (text-only M-RoPE) -> [B, T, H]."""
+    B, T, _ = x.shape
+    x = x.float()
+    pos = torch.arange(T)[None, None].expand(3, B, T)
+    cos, sin = hf.Qwen4ExpTextRotaryEmbedding(cfg)(x, pos)
+    mask = torch.full((T, T), float("-inf")).triu(1)[None, None].expand(B, 1, T, T)
+    out, _ = m(x, (cos, sin), mask)
+    return out
+
+
+# ---------------------------------------------------------------------------------------------- MoE
+def moe(cfg, seed=0):
+    torch.manual_seed(seed)
+    m = hf.Qwen4ExpTextSparseMoeBlock(cfg)
+    h, i = cfg.hidden_size, cfg.moe_intermediate_size
+    with torch.no_grad():  # router starts at zeros and experts uninitialised (torch.empty)
+        # Router logits spread over a few units, so the top-k choice is not decided by rounding noise.
+        m.gate.weight.normal_(0, 4 * h**-0.5)
+        m.experts.gate_up_proj.normal_(0, h**-0.5)
+        m.experts.down_proj.normal_(0, i**-0.5)
+    return _bf16_weights(m)
+
+
+@torch.no_grad()
+def router(m, x):
+    """x [N, H] -> (logits [N, E], weights [N, k], indices [N, k]) from the HF router."""
+    logits, weights, indices = m.gate(x.float())
+    return logits, weights, indices
+
+
+@torch.no_grad()
+def run_moe(m, x, indices=None):
+    """x [N, H] -> [N, H]. indices [N, k]: route to these experts (weights still from the HF router
+    logits) instead of the router's own choice -- for checking the rest of the block when bf16 rounding
+    legitimately swaps near-tied experts."""
+    x = x.float()
+    if indices is None:
+        return m(x[None])[0]
+    logits, _, _ = router(m, x)
+    idx = indices.long()
+    w = logits.softmax(-1).gather(-1, idx)
+    if m.gate.norm_topk_prob:
+        w = w / w.sum(-1, keepdim=True)
+    routed = m.experts(x, idx, w)
+    shared = torch.sigmoid(m.shared_expert_gate(x)) * m.shared_expert(x)
+    return routed + shared
