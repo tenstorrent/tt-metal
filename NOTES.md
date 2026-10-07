@@ -35,3 +35,8 @@ Drop 1 of this config on blx01. Next: when tmp/t188/blx01_ready.sh exits 0, resu
 (cmd in job 732: bash /var/tmp/fasth3/t188/run_cfg.sh s5 LTX_FRESH_PROMPTS=0 LTX_E2E_SEEDS=0,1,2,3,4
 LTX_E2E_EXTRA_REPLAYS=0 PYTEST_S=230; -w /var/tmp/fasth3/t48 -e /var/tmp/fasth3/t159/env.yaml -t 240;
 clear res/s5 first). If it drops again: skip blx01, use blx03 runner (needs overlay there) or exabox.
+
+## 2026-10-07 run 4
+blx01 recovered (hold ended 22:35 PDT). Resubmitted as broker job 755 (same cmd, -t 240), res/s5 cleared.
+Next: when job 755 ends, check res/s5/run.log for T188_EXIT; cmp seeds vs ref_t48_f6b8; compare E2E; land if identical+faster.
+If 755 drops: 2nd drop on blx01 -> skip blx01, move to blx03 runner or exabox.
