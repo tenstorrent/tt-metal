@@ -16,7 +16,7 @@
 - Order: main prewarm job (fills JIT cache; may time out, that is fine), then BEST timed, then MAIN timed, back to back.
   -t 600 each (unmeasured at 8+3; #283's jobs took ~170-250 s).
 
-## Status 2026-10-08 ~19:10 UTC (run 1165)
+## Status 2026-10-08 18:56 UTC (run 1165)
 - blx03 (g14blx03): ssh "No route to host" (also down in run 1136, ~15:00 UTC). No blx03.READY marker.
 - blx01 (g15blx01): ssh "Connection refused" (likely rebooting). Has the full #283 setup (t48 build, venv, LTX-2.3 ckpt,
   Gemma, warm bf16 DiT cache), so the test runs there as soon as it is back. Box switch from blx03 -> blx01 is a
