@@ -1,10 +1,12 @@
 #!/bin/bash
 # t293: the repo's standard LTX e2e test, unmodified, at 8+3 (8 stage-1 + 3 stage-2 steps), one arm per process.
 #   best: t48 tip Python (ttp/t48-ltx25-integrated) on the t48 build, production defaults (bf16, gate fold on,
-#         3 stage-2 steps since f6547442b30, so no sigma override).
+#         3 stage-2 steps since f6547442b30, so no sigma override). TT_DIT_CACHE_DIR unset like main: the fold-on
+#         cold cache save fails ('parameter has no data', #283 job 060, t293 job 145) and the old bf16 cache is gone.
 #         Warm table = gen #1 (pure replay, seed 10, default prompt).
 #   main: origin/main tree + its own lean build. Its default is already 8+3. TT_DIT_CACHE_DIR is unset, so main
 #         loads straight from the checkpoint and writes no 50 GB DiT cache. Warm table = gen #2 (pure replay).
+#         JIT cache t293/jit-main = reflink copy of t301/jit-main (same main build, filled by t301 job 126).
 # Both: LTX-2.3 22B distilled 1.1, 1088x1920, 145 frames, seed 10, 4x8 bh_4x8sp1tp0_ring, RUN_VBENCH=0 RUN_CLIP=0.
 #   Test ids: ltx-rt/t48 'bh_4x8sp1tp0_ring' = main '4x8sp1tp0nl2_ring_is_fsdp0' (same (4,8) sp1 tp0 nl2 ring fsdp0).
 # Usage (broker -e env.yaml -t 600): run293.sh best|main
@@ -12,7 +14,8 @@ set -o pipefail
 A=${1:?best|main}; F=/var/tmp/fasth3; D=$F/t293; OUT=$D/out_$A
 case $A in
   best) W=$F/t48; O=$D/t48tree; PP=$O:$W:$W/ttnn:$W/tools; K=bh_4x8sp1tp0_ring
-        export TT_DIT_CACHE_DIR=$F/t220/cache/dit-ltx23 TT_METAL_CACHE=$F/cache/tt-metal-cache;;
+        unset TT_DIT_CACHE_DIR
+        export TT_METAL_CACHE=$F/cache/tt-metal-cache;;
   main) W=$D/main; O=$W; PP=$W:$W/ttnn:$W/tools; K=4x8sp1tp0nl2_ring_is_fsdp0
         unset TT_DIT_CACHE_DIR
         export TT_METAL_CACHE=$D/jit-main;;

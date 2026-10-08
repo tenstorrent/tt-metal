@@ -74,3 +74,16 @@ Cleanup at end: rm -rf t293/{main,jit-main,t48tree,tmp,out_*} (keep logs + still
 - Next: when 145 is done, quote gen #2 table from t301/out_main/run.log and gen #1 table from t293/out_best/run.log,
   stills via ffmpeg from both mp4s, check no leftover processes, cleanup (t293/main only after t301 is done with it: t301
   uses it for its main arm; t48tree, tmp, out_best videos after copying stills).
+
+## Status 2026-10-08 20:55 UTC (run 1208, after g15blx02 reboot 20:42)
+- Job 126 (t301 main, 80b1cd689d0): timed out at 595 s (exit 120). Device open 20:26, weights from checkpoint until
+  pipeline init 20:29:25, then cold JIT compile of the warmup until the cap. No timing table. Not a drop.
+- Job 145 (t293 best, f6547442b30): failed at 101 s: the bf16 transformer cache under t220/cache/dit-ltx23 is gone
+  (transformer/ empty; key c40269372929a never existed), and the fold-on cold save raises 'parameter has no data'
+  (same as #283 job 060). Not a drop. Fix: best arm now runs with TT_DIT_CACHE_DIR unset (loads from the checkpoint,
+  writes nothing), same as main. Judgment call: no new 24 GB cache, and both arms load weights the same way.
+- Main JIT: t293/jit-main = reflink copy of t301/jit-main (4.5 GB, same build, warmed by 126).
+- blx01 rebooted again ~20:42 (13:41 PT reboot job 152): 31/32 chips in sysfs, broker HELD (degraded), ltx-host 146 queued.
+  Not our job's drop (no project job running). blx03 still "No route to host".
+- Next (when blx01 broker is out of HELD): submit MAIN then BEST via `tt-device-mcp run-bg 'bash /var/tmp/fasth3/t293/run293.sh <arm>'
+  -w /var/tmp/fasth3/t293 -e /var/tmp/fasth3/t293/env.yaml -t 600`. If MAIN times out again (JIT still cold), rerun MAIN right after BEST.
