@@ -51,3 +51,8 @@ Cleanup at end: rm -rf t293/{main,jit-main,t48tree,tmp,out_*} (keep logs + still
 - MAIN is origin/main 80b1cd689d0 (2026-10-08 18:20 UTC).
 - Setup started 19:31 UTC: `setsid nohup bash setup293.sh f6547442b30 80b1cd689d0` in /var/tmp/fasth3/t293 (log setup.log, rc in setup.rc).
 - Next: when setup.rc = 0, submit main prewarm (JIT), then BEST timed, then MAIN timed, via blx01 broker, -t 600, one at a time.
+- 19:37 UTC: prewarm293.sh started on blx01 (setsid). It waits for setup.rc, then queues ONE main prewarm job via
+  `tt-device-mcp run-bg -w /var/tmp/fasth3/t293 -t 600 "bash run293.sh main"`; job id -> t293/prewarm.jobid (or prewarm.err).
+- Next wake: read prewarm.jobid, `tt-device-mcp status -j <id>` until done (log tail: did gen #0 finish in 600 s?).
+  Then submit BEST (`bash run293.sh best`), poll to done, then MAIN (`bash run293.sh main`), poll, grab both warm tables
+  from out_<arm>/run.log, stills via ffmpeg, then cleanup (main, jit-main, t48tree, tmp, out_* videos after copying).
