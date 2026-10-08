@@ -6,13 +6,14 @@
 #   main: origin/main tree + its own lean build. Its default is already 8+3. TT_DIT_CACHE_DIR is unset, so main
 #         loads straight from the checkpoint and writes no 50 GB DiT cache. Warm table = gen #2 (pure replay).
 # Both: LTX-2.3 22B distilled 1.1, 1088x1920, 145 frames, seed 10, 4x8 bh_4x8sp1tp0_ring, RUN_VBENCH=0 RUN_CLIP=0.
-# Usage (broker -w <tree> -t 600): run293.sh best|main
+#   Test ids: ltx-rt/t48 'bh_4x8sp1tp0_ring' = main '4x8sp1tp0nl2_ring_is_fsdp0' (same (4,8) sp1 tp0 nl2 ring fsdp0).
+# Usage (broker -e env.yaml -t 600): run293.sh best|main
 set -o pipefail
 A=${1:?best|main}; F=/var/tmp/fasth3; D=$F/t293; OUT=$D/out_$A
 case $A in
-  best) W=$F/t48; O=$D/t48tree; PP=$O:$W:$W/ttnn:$W/tools
+  best) W=$F/t48; O=$D/t48tree; PP=$O:$W:$W/ttnn:$W/tools; K=bh_4x8sp1tp0_ring
         export TT_DIT_CACHE_DIR=$F/t220/cache/dit-ltx23 TT_METAL_CACHE=$F/cache/tt-metal-cache;;
-  main) W=$D/main; O=$W; PP=$W:$W/ttnn:$W/tools
+  main) W=$D/main; O=$W; PP=$W:$W/ttnn:$W/tools; K=4x8sp1tp0nl2_ring_is_fsdp0
         unset TT_DIT_CACHE_DIR
         export TT_METAL_CACHE=$D/jit-main;;
   *) echo "bad arm $A"; exit 2;;
@@ -34,8 +35,13 @@ for f in $W/ttnn/ttnn/_ttnn.so $LTX_CHECKPOINT $GEMMA_PATH $T ${TT_DIT_CACHE_DIR
   [ -e $f ] || { echo "missing $f" | tee -a run.log; exit 3; }
 done
 T0=$(date +%s)
-python -u -m pytest -c $O/pytest.ini --rootdir=$O -sv -p no:cacheprovider --timeout=570 "$T::test_pipeline_distilled" -k bh_4x8sp1tp0_ring 2>&1 | tee -a run.log
-rc=${PIPESTATUS[0]}
+# pytest runs in its own process group; any exit or broker kill takes the whole group (no orphan holds the device).
+export O T K
+setsid bash -c 'python -u -m pytest -c $O/pytest.ini --rootdir=$O -sv -p no:cacheprovider --timeout=570 "$T::test_pipeline_distilled" -k $K 2>&1 | tee -a run.log; exit ${PIPESTATUS[0]}' &
+PG=$!
+trap 'kill -TERM -- -$PG 2>/dev/null; sleep 5; kill -KILL -- -$PG 2>/dev/null' EXIT
+trap 'exit 143' TERM INT
+wait $PG; rc=$?
 echo "[t293] process wall $(( $(date +%s) - T0 )) s" | tee -a run.log
 echo "T293_EXIT=$rc" | tee -a run.log
 exit $rc

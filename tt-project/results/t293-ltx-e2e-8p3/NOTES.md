@@ -56,3 +56,21 @@ Cleanup at end: rm -rf t293/{main,jit-main,t48tree,tmp,out_*} (keep logs + still
 - Next wake: read prewarm.jobid, `tt-device-mcp status -j <id>` until done (log tail: did gen #0 finish in 600 s?).
   Then submit BEST (`bash run293.sh best`), poll to done, then MAIN (`bash run293.sh main`), poll, grab both warm tables
   from out_<arm>/run.log, stills via ffmpeg, then cleanup (main, jit-main, t48tree, tmp, out_* videos after copying).
+
+## Status 2026-10-08 20:30 UTC (run 1205)
+- blx01 rebooted ~19:5x-20:22 UTC (uptime 5 min at 20:27). Setup had finished before it: setup.rc=0, main build
+  80b1cd689d0 (6.8G) and t48tree f6547442b30 in place. The 19:37 prewarm submit was refused by the broker ('Python env
+  not found'); prewarm.jobid '3' was junk from that error. No t293 job ever ran before this run.
+- Main test id is '4x8sp1tp0nl2_ring_is_fsdp0' (t301 found this); run293.sh's main arm used the ltx-rt id and would
+  have deselected everything. Fixed. run293.sh now runs pytest under setsid with an EXIT/TERM trap killing the group
+  (update rule after job 086). Submit with -e env.yaml (PYTHON_ENV_DIR = t48 venv).
+- MAIN arm (judgment call): reuse t301's job 126 = origin/main 80b1cd689d0 (t293's own main build), the unmodified test,
+  8+3 default, bf16, seed 10, same box, 4x8sp1tp0nl2_ring_is_fsdp0, RUN_VBENCH=0 RUN_CLIP=0, cold JIT -> warm table is
+  gen #2. Identical to what run293.sh main would run; a second main run would only spend ~400 s more on a shared box.
+  Log: /var/tmp/fasth3/t301/out_main/run.log. If 126 fails or drops, run `run293.sh main` here right after BEST.
+- BEST arm: broker job 145 (blx01), queued 20:28:25 UTC directly behind 126 -> back to back with MAIN.
+  `tt-device-mcp run-bg 'bash /var/tmp/fasth3/t293/run293.sh best' -w /var/tmp/fasth3/t293 -e .../env.yaml -t 600`.
+  Log /var/tmp/fasth3/t293/out_best/run.log; warm table = gen #1.
+- Next: when 145 is done, quote gen #2 table from t301/out_main/run.log and gen #1 table from t293/out_best/run.log,
+  stills via ffmpeg from both mp4s, check no leftover processes, cleanup (t293/main only after t301 is done with it: t301
+  uses it for its main arm; t48tree, tmp, out_best videos after copying stills).
