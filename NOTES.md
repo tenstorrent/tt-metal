@@ -17,3 +17,9 @@ Read driver.log (job ids, P/T/D lines, MD5 lines, any DROP lines). Check outP/ru
 `entries ==` assert failing (not another error). Then: ttp checks; land c94a7de97e6 via a -land branch off
 origin/ttp/t48-ltx25-integrated + ttp push --detach; remove /var/tmp/fasth3/t252/b
 (`git -C /var/tmp/fasth3/t48 worktree remove --force /var/tmp/fasth3/t252/b`); write result.json.
+
+## 2026-10-08 light wake
+Driver finished rc=14 at md5 stage. Jobs P:903, T:906, D:910 all exit 127 in 0 s: driver calls
+/var/tmp/fasth3/t252/drv/run247.sh (missing) instead of run252.sh. No device evidence yet; builds at
+both revs exist (t252/b, logs build_*.log). Next: fix the script name in driver252.sh, skip rebuilds
+if possible, relaunch, wait. No drops.
