@@ -23,3 +23,8 @@ Driver finished rc=14 at md5 stage. Jobs P:903, T:906, D:910 all exit 127 in 0 s
 /var/tmp/fasth3/t252/drv/run247.sh (missing) instead of run252.sh. No device evidence yet; builds at
 both revs exist (t252/b, logs build_*.log). Next: fix the script name in driver252.sh, skip rebuilds
 if possible, relaunch, wait. No drops.
+
+## 2026-10-08 03:09 UTC relaunch
+Fixed run247 -> run252 in driver252.sh, relaunched (driver pid 1670390; old marker kept as driver.marker.run1).
+Rebuild at be5d1bc045a done 03:10 (incremental); waiting for blx01 broker (another smarton job running).
+Wake when /var/tmp/fasth3/t252/drv/driver.marker exists, then follow "Next step on wake" above.

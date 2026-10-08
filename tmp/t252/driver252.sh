@@ -39,7 +39,7 @@ job() {
     wait_health $need || { log "broker never healthy"; exit 8; }
     STAGE=$tag.job$a
     inc0=$(ls $INC 2> /dev/null | sort | tail -1); t0=$(date -u '+%F %T')
-    out=$(timeout 120 tt-device-mcp run-bg "bash $T/drv/run247.sh '$arms' $O" -w $W -e $T/drv/env.yaml -t $tmo 2>&1)
+    out=$(timeout 120 tt-device-mcp run-bg "bash $T/drv/run252.sh '$arms' $O" -w $W -e $T/drv/env.yaml -t $tmo 2>&1)
     JOB=$(echo "$out" | sed -n 's/^Job \([0-9]*\) queued.*/\1/p' | head -1)
     log "$tag attempt $a submit: $(echo "$out" | tr '\n' ' ' | cut -c1-200) JOB=$JOB"
     [ -n "$JOB" ] || exit 7
