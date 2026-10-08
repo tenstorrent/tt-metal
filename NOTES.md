@@ -28,3 +28,8 @@ if possible, relaunch, wait. No drops.
 Fixed run247 -> run252 in driver252.sh, relaunched (driver pid 1670390; old marker kept as driver.marker.run1).
 Rebuild at be5d1bc045a done 03:10 (incremental); waiting for blx01 broker (another smarton job running).
 Wake when /var/tmp/fasth3/t252/drv/driver.marker exists, then follow "Next step on wake" above.
+
+## 2026-10-08 09:12 UTC relaunch2
+blx01 rebooted (tray-4 drop, ~05:00 UTC); driver died at 03:18 while waiting on fsm=recovering, before any
+P/T/D submit (no marker, nothing re-queued). Relaunched on g15blx01 (pgid 1040190). P = broker job 979 queued
+behind ltx-host 978. Wake on /var/tmp/fasth3/t252/drv/driver.marker (host g15blx01).
