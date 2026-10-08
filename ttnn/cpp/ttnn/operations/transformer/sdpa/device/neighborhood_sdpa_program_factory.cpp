@@ -195,7 +195,7 @@ tt::tt_metal::ProgramDescriptor NeighborhoodSDPAOperation::NeighborhoodSDPAProgr
         const uint32_t ring_bytes =
             plan.gather_bricks.time() * plan.gather_bricks.height() * ring_columns * head_dim_tiles * tile_bytes;
         const uint64_t l1_base = device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
-        const uint64_t l1_end = device->lowest_occupied_compute_l1_address().value_or(device->l1_size_per_core());
+        const uint64_t l1_end = NeighborhoodSDPAOperation::kv_ring_l1_end(tensors);
         const uint64_t free_bytes =
             l1_end > l1_base + circular_buffer_bytes ? l1_end - l1_base - circular_buffer_bytes : 0;
         // Each CB is aligned on its own; keep some slack for that.

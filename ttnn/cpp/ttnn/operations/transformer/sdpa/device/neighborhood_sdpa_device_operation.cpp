@@ -163,6 +163,11 @@ bool NeighborhoodSDPAOperation::kv_ring_requested() {
     return value == nullptr || std::string_view(value) != "0";
 }
 
+uint64_t NeighborhoodSDPAOperation::kv_ring_l1_end(const NeighborhoodSDPAInputs& tensors) {
+    const auto* device = tensors.query_tensor.device();
+    return device->lowest_occupied_compute_l1_address().value_or(device->l1_size_per_core());
+}
+
 ttsl::hash::hash_t NeighborhoodSDPAOperation::compute_program_hash(
     const NeighborhoodSDPAParams& attributes, const NeighborhoodSDPAInputs& tensors) {
     // The eight stage-5 blocks share one geometry, so they must share one compiled program.
@@ -207,7 +212,8 @@ ttsl::hash::hash_t NeighborhoodSDPAOperation::compute_program_hash(
             ? std::optional<tt::tt_metal::MemoryConfig>(tensors.interior_mask->memory_config())
             : std::nullopt,
         tensors.output_tensor.has_value() ? tensors.output_tensor->memory_config() : attributes.output_memory_config,
-        kv_ring_requested());
+        kv_ring_requested(),
+        kv_ring_requested() ? kv_ring_l1_end(tensors) : 0);
 }
 
 Tensor neighborhood_sdpa(

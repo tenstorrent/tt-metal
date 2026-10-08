@@ -9,6 +9,7 @@ failure here is the OP rather than the ordering.
 """
 
 import math
+import os
 
 import pytest
 import torch
@@ -292,7 +293,26 @@ def test_program_cache_keys_on_compile_time_inputs(mesh_device):
             shard_origin=origin,
         )
         entries.append(device.num_program_cache_entries())
-    assert entries == [entries[0] + step for step in (0, 1, 2, 3, 3, 4, 5, 6)], f"program cache entries {entries}"
+
+    # The K/V ring takes as many buffers as fit below the lowest occupied L1 address, so a program
+    # built with L1 free must not be reused once a buffer sits there (its ring could overlap it).
+    # Freeing the buffer restores the first call's key.
+    l1_buffer = ttnn.from_torch(
+        torch.zeros(1, 1, 32, 32 * 64),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+    )
+    outputs["high_l1_occupied"] = run(high)
+    entries.append(device.num_program_cache_entries())
+    ttnn.deallocate(l1_buffer)
+    run(high)
+    entries.append(device.num_program_cache_entries())
+    ring_steps = (7, 7) if os.environ.get("DIFFVAE_NA_KV_RING", "1") != "0" else (6, 6)
+    assert entries == [
+        entries[0] + step for step in (0, 1, 2, 3, 3, 4, 5, 6, *ring_steps)
+    ], f"program cache entries {entries}"
 
     def unbrick(device_tensor):
         bricked = ttnn.to_torch(ttnn.get_device_tensors(device_tensor)[0]).float().reshape(1, -1, head_count, head_dim)

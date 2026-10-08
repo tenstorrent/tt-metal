@@ -43,6 +43,10 @@ struct NeighborhoodSDPAOperation {
     // DIFFVAE_NA_KV_RING=0 turns it off). Read from the environment on every call, so it is part
     // of the program hash.
     static bool kv_ring_requested();
+
+    // Where free L1 ends on the query tensor's device: the ring takes as many buffers as fit
+    // below it, so a program built for one value must not serve another. Hashed for that reason.
+    static uint64_t kv_ring_l1_end(const tensor_args_t& tensor_args);
 };
 
 Tensor neighborhood_sdpa(
