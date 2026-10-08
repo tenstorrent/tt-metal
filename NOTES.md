@@ -1,0 +1,19 @@
+# t252 — neighborhood_sdpa: hash query_chunk_bricks and shard_origin
+
+Fix: c94a7de97e6 (on be5d1bc045a = origin/ttp/t48-ltx25-integrated). Test extended in the same commit.
+
+## Device evidence (blx01, driver started 2026-10-08 02:44 UTC, pgid 1430168)
+Driver: /var/tmp/fasth3/t252/drv/driver252.sh (copy in tmp/t252/). Log: drv/driver.log. Marker: drv/driver.marker
+("T252_DRIVER_DONE stage=done rc=0 jobs=..." on success). Steps, one broker job at a time:
+1. build /var/tmp/fasth3/t252/b (worktree of /var/tmp/fasth3/t48) at be5d1bc045a (pre-fix)
+2. job P: fixed test file against the pre-fix build -> expect PRE_FIX_RC=1 (cache-entry assert)
+3. checkout c94a7de97e6, incremental rebuild
+4. job T: test on the fixed build -> POST_FIX_RC=0
+5. job D: default DiffVAE decode seed 0 -> md5 vs t246 approx arm (host-noise yuv 6bb1b3ca..., device-noise
+   13802b012e19cf652be8d9c88cdd9316, 3.381 s)
+
+## Next step on wake
+Read driver.log (job ids, P/T/D lines, MD5 lines, any DROP lines). Check outP/run.log shows the
+`entries ==` assert failing (not another error). Then: ttp checks; land c94a7de97e6 via a -land branch off
+origin/ttp/t48-ltx25-integrated + ttp push --detach; remove /var/tmp/fasth3/t252/b
+(`git -C /var/tmp/fasth3/t48 worktree remove --force /var/tmp/fasth3/t252/b`); write result.json.
