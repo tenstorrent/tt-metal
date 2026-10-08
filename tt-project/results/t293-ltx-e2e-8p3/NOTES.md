@@ -29,3 +29,16 @@ check the dit-ltx23 cache and models/ symlinks are present, copy run293.sh/setup
 start `setsid nohup bash setup293.sh 9e20d905481 <origin/main sha> > setup.log 2>&1 &`, then submit the jobs above
 through blx01's broker after its health check (`tt-device-mcp status`), polling job status in-run.
 Cleanup at end: rm -rf t293/{main,jit-main,t48tree,tmp,out_*} (keep logs + stills here); `git -C t48 worktree prune`.
+
+## Status 2026-10-08 19:15 UTC (run 1173)
+- blx01 came up at ~19:05 (uptime 4 min, load 239), then went "Connection timed out" and "No route to host" again by 19:13.
+  blx03 still "No route to host". Nothing submitted, nothing written on either box.
+- Run 1171 (19:08) saw blx01 root fs 54% (416G free), /var/tmp/fasth3 at 159 GB (cap 150 GB). Dirs: cache diffvae home
+  models t159 t208 t209 t220 t272 t275 t283 t284 t286 t289 t48 tmp uvboot.
+- origin/main is now c398f2b6178 (not b3e88960ac7): fetch and use the current origin/main tip at setup time.
+- Disk decision (judgment call): free room by deleting scratch of FINISHED project tasks only: t159, t208, t209, t289,
+  tmp, and t283 output dirs (keep t283 logs/stills if small). Measure with du first; target <= ~135 GB before the
+  main build (+~10 GB) and JIT cache. Keep t220/cache/dit-ltx23 (best arm needs it), cache/dit-h3hf + t284 + t286 (#286
+  queued), t272/t275 (blocked, on hold, ~3 GB each), t48 (build), models, home, uvboot, diffvae unless du shows it big
+  and only used by on-hold tasks.
+- CONFLICT: queued #290 deletes t220/cache/dit-ltx23 after #286. It must not run before #293's best arm finishes.
