@@ -7,7 +7,7 @@ trap 'echo $? > $D/setup.rc' EXIT
 mkdir -p $D; rm -f $D/setup.rc
 echo "[setup] $(date -u '+%F %T') UTC df /: $(df -h / | tail -1)"
 R=$F/t48
-git -C $R fetch -q origin "$T48" main
+git -C $R fetch -q origin ttp/t48-ltx25-integrated main
 # Python tree for the best arm: t48 tip, models/ + pytest config only (C++ comes from the t48 build).
 rm -rf $D/t48tree; mkdir -p $D/t48tree
 git -C $R archive "$T48" models pytest.ini conftest.py | tar -x -C $D/t48tree

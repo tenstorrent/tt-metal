@@ -42,3 +42,12 @@ Cleanup at end: rm -rf t293/{main,jit-main,t48tree,tmp,out_*} (keep logs + still
   queued), t272/t275 (blocked, on hold, ~3 GB each), t48 (build), models, home, uvboot, diffvae unless du shows it big
   and only used by on-hold tasks.
 - CONFLICT: queued #290 deletes t220/cache/dit-ltx23 after #286. It must not run before #293's best arm finishes.
+
+## Status 2026-10-08 19:35 UTC (run 1187)
+- Box: blx01 (blx03 still "No route to host"). blx01 broker recovered 12:25 PT (job 114 hold ended, ready); ltx-host job 115 running.
+- Disk: deleted t220/cache/dit-ltx23/ltx-2.3-22b-distilled-1.1.q-all_bf8_lofi (45 GB, project-made by #283, bf8 quality
+  never accepted, no open task uses it; #290 deletes the whole dit-ltx23 later anyway). /var/tmp/fasth3 158 -> 115 GB.
+- BEST is now t48 tip f6547442b30 (#295 restored the 3-step S2 default), so run293.sh no longer sets LTX_S2_SIGMAS.
+- MAIN is origin/main 80b1cd689d0 (2026-10-08 18:20 UTC).
+- Setup started 19:31 UTC: `setsid nohup bash setup293.sh f6547442b30 80b1cd689d0` in /var/tmp/fasth3/t293 (log setup.log, rc in setup.rc).
+- Next: when setup.rc = 0, submit main prewarm (JIT), then BEST timed, then MAIN timed, via blx01 broker, -t 600, one at a time.

@@ -1,7 +1,7 @@
 #!/bin/bash
 # t293: the repo's standard LTX e2e test, unmodified, at 8+3 (8 stage-1 + 3 stage-2 steps), one arm per process.
-#   best: t48 tip Python (ttp/t48-ltx25-integrated) on the t48 build, production defaults (bf16, gate fold on),
-#         plus LTX_S2_SIGMAS=0.909375,0.725,0.421875,0.0 (t48's own default is 2 stage-2 steps).
+#   best: t48 tip Python (ttp/t48-ltx25-integrated) on the t48 build, production defaults (bf16, gate fold on,
+#         3 stage-2 steps since f6547442b30, so no sigma override).
 #         Warm table = gen #1 (pure replay, seed 10, default prompt).
 #   main: origin/main tree + its own lean build. Its default is already 8+3. TT_DIT_CACHE_DIR is unset, so main
 #         loads straight from the checkpoint and writes no 50 GB DiT cache. Warm table = gen #2 (pure replay).
@@ -11,10 +11,9 @@ set -o pipefail
 A=${1:?best|main}; F=/var/tmp/fasth3; D=$F/t293; OUT=$D/out_$A
 case $A in
   best) W=$F/t48; O=$D/t48tree; PP=$O:$W:$W/ttnn:$W/tools
-        export LTX_S2_SIGMAS=0.909375,0.725,0.421875,0.0
         export TT_DIT_CACHE_DIR=$F/t220/cache/dit-ltx23 TT_METAL_CACHE=$F/cache/tt-metal-cache;;
   main) W=$D/main; O=$W; PP=$W:$W/ttnn:$W/tools
-        unset TT_DIT_CACHE_DIR LTX_S2_SIGMAS
+        unset TT_DIT_CACHE_DIR
         export TT_METAL_CACHE=$D/jit-main;;
   *) echo "bad arm $A"; exit 2;;
 esac
@@ -25,7 +24,7 @@ export TT_METAL_HOME=$W PYTHONPATH=$PP HF_HUB_OFFLINE=1
 export LTX_CHECKPOINT=$F/models/ltx-checkpoints/ltx-2.3-22b-distilled-1.1.safetensors
 export GEMMA_PATH=$F/models/gemma-3-12b-it-qat-q4_0-unquantized
 export RUN_VBENCH=0 RUN_CLIP=0 LTX_OUT_DIR=$OUT
-unset LTX_FUSE_GATE_ON_DEVICE LTX_QUANT LTX_QUANT_ACTIVATIONS LTX_QUALITY LTX_FAST LTX_S1_SIGMAS LTX_TRACED LTX_VERSION \
+unset LTX_FUSE_GATE_ON_DEVICE LTX_QUANT LTX_QUANT_ACTIVATIONS LTX_QUALITY LTX_FAST LTX_S1_SIGMAS LTX_S2_SIGMAS LTX_TRACED LTX_VERSION \
   LTX_ITER_ENV NO_PROMPT SEED RUN_WARMUP PROMPT OUTPUT_PATH LTX_E2E_SEEDS LTX_E2E_EXTRA_REPLAYS LTX_FRESH_PROMPTS
 cd $OUT || exit 3
 T=$O/models/tt_dit/tests/models/ltx/test_pipeline_ltx_distilled.py
