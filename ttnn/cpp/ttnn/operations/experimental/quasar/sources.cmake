@@ -40,6 +40,8 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_API_HEADERS
     # transformer
     transformer/sdpa_decode/sdpa_decode.hpp
     transformer/sdpa/sdpa.hpp
+    transformer/nlp_concat_heads/nlp_concat_heads.hpp
+    transformer/nlp_create_qkv_heads/nlp_create_qkv_heads.hpp
 )
 
 set(TTNN_OP_EXPERIMENTAL_QUASAR_SRCS
@@ -230,6 +232,14 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_SRCS
     transformer/sdpa/device/sdpa_program_factory.cpp
     transformer/sdpa/device/joint_sdpa_device_operation.cpp
     transformer/sdpa/device/joint_sdpa_program_factory.cpp
+    # transformer/nlp_concat_heads (top-level ttnn.experimental.quasar.nlp_concat_heads; isolated in ttnn::prim::qsr)
+    transformer/nlp_concat_heads/nlp_concat_heads.cpp
+    transformer/nlp_concat_heads/device/nlp_concat_heads_device_operation.cpp
+    transformer/nlp_concat_heads/device/nlp_concat_heads_program_factory.cpp
+    # transformer/nlp_create_qkv_heads (top-level ttnn.experimental.quasar.nlp_create_qkv_heads; isolated in ttnn::prim::qsr)
+    transformer/nlp_create_qkv_heads/nlp_create_qkv_heads.cpp
+    transformer/nlp_create_qkv_heads/device/nlp_create_qkv_heads_device_operation.cpp
+    transformer/nlp_create_qkv_heads/device/nlp_create_qkv_heads_program_factory.cpp
 )
 
 # Registered on the shared `ttnn` Python module target from
@@ -267,4 +277,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_NANOBIND_SRCS
     transformer/transformer_nanobind.cpp
     transformer/sdpa_decode/sdpa_decode_nanobind.cpp
     transformer/sdpa/sdpa_nanobind.cpp
+    transformer/nlp_concat_heads/nlp_concat_heads_nanobind.cpp
+    transformer/nlp_create_qkv_heads/nlp_create_qkv_heads_nanobind.cpp
 )

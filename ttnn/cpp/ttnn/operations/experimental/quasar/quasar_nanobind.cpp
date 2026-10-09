@@ -31,6 +31,8 @@
 #include "ttnn/operations/experimental/quasar/sharded_to_interleaved/sharded_to_interleaved_nanobind.hpp"
 #include "ttnn/operations/experimental/quasar/interleaved_to_sharded/interleaved_to_sharded_nanobind.hpp"
 #include "ttnn/operations/experimental/quasar/transformer/transformer_nanobind.hpp"
+#include "ttnn/operations/experimental/quasar/transformer/nlp_concat_heads/nlp_concat_heads_nanobind.hpp"
+#include "ttnn/operations/experimental/quasar/transformer/nlp_create_qkv_heads/nlp_create_qkv_heads_nanobind.hpp"
 
 namespace ttnn::operations::experimental::quasar {
 
@@ -98,6 +100,12 @@ void bind_quasar(nb::module_& mod) {
 
     // transformer (nested ttnn.experimental.quasar.transformer submodule; sdpa_decode for now).
     transformer::bind_transformer(m_quasar);
+
+    // nlp_concat_heads (top-level, matching mainline ttnn.experimental.nlp_concat_heads).
+    detail::bind_nlp_concat_heads(m_quasar);
+
+    // nlp_create_qkv_heads (top-level, matching mainline ttnn.experimental.nlp_create_qkv_heads).
+    detail::bind_nlp_create_qkv_heads(m_quasar);
 
     // NOTE: halo has no python binding (internal device backend). The binary_ng device op is exposed through the
     // binary front-end (binary::py_module -> add/subtract/multiply/...), not a direct binary_ng binding.
