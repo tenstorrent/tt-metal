@@ -1,0 +1,38 @@
+=== y0_job504 (commit d2c3d298f96, blx01, 900 MHz clamp)
+┌──────────────────────────────────────────────────────────────────────────┐
+│                       LTX DISTILLED — PERFORMANCE                        │
+│ Resolution   1088x1920 · 145 frames                                      │
+│ Mesh         (4, 8) · sp=8 tp=4 · Ring                                   │
+│ Output       /var/tmp/fasth3/t366/out_y0/ltx_av_fast_1920x1088_1.mp4     │
+│ Prompt       A confident rapper in a black leather jacket and gold cha...│
+├─────────────────────────────────────────────────────────────────┬────────┤
+│ Stage                                                           │   Time │
+├─────────────────────────────────────────────────────────────────┼────────┤
+│ Encoder                                                         │ 0.26 s │
+│ Stage 1 denoise                                                 │ 2.79 s │
+│ Latent upsample                                                 │ 0.18 s │
+│ Stage 2 denoise                                                 │ 3.03 s │
+│ VAE decode                                                      │ 0.55 s │
+│ Audio decode                                                    │ 0.47 s │
+├─────────────────────────────────────────────────────────────────┼────────┤
+│ Total                                                           │ 7.28 s │
+└─────────────────────────────────────────────────────────────────┴────────┘
+=== y1_job510 (commit d2c3d298f96, blx01, 900 MHz clamp)
+┌──────────────────────────────────────────────────────────────────────────┐
+│                       LTX DISTILLED — PERFORMANCE                        │
+│ Resolution   1088x1920 · 145 frames                                      │
+│ Mesh         (4, 8) · sp=8 tp=4 · Ring                                   │
+│ Output       /var/tmp/fasth3/t366/out_y1/ltx_av_fast_1920x1088_1.mp4     │
+│ Prompt       A confident rapper in a black leather jacket and gold cha...│
+├─────────────────────────────────────────────────────────────────┬────────┤
+│ Stage                                                           │   Time │
+├─────────────────────────────────────────────────────────────────┼────────┤
+│ Encoder                                                         │ 0.26 s │
+│ Stage 1 denoise                                                 │ 2.79 s │
+│ Latent upsample                                                 │ 0.18 s │
+│ Stage 2 denoise                                                 │ 3.04 s │
+│ VAE decode                                                      │ 0.51 s │
+│ Audio decode                                                    │ 0.48 s │
+├─────────────────────────────────────────────────────────────────┼────────┤
+│ Total                                                           │ 7.26 s │
+└─────────────────────────────────────────────────────────────────┴────────┘
