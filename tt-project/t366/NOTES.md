@@ -23,3 +23,16 @@ Side effects (code read of d2c3d298f96):
 Next on wake: read drv366.done + drv366.log; for each job quote timing table verbatim, VAE decode y0 vs y1, md5 of
 mp4s (y0 vs y1 identical?), copy logs/mp4/png to tt-project/t366/results, then delete /var/tmp/fasth3/t366
 (git -C /var/tmp/fasth3/t48 worktree remove --force t366/b; rm -rf t366).
+
+## Run 1430 (2026-10-10 13:31 PDT)
+- Job 483 (w, fused, cold JIT): pytest-timeout 540 s in warmup stage 2 (JIT cache 0/2741 hits, stage-1 step 1 took
+  95 s compiling). T366_EXIT=1 at 20:07:45Z, before the drop. Our own cold-JIT timeout, not the drop. JIT cache t366/jit
+  now 4 GB (partial).
+- Drop: blx01 chip 14 left the PCIe bus at about 20:08Z, right after 483 ended (the broker named chip 14
+  (bridge-reset 486/488/490); the trays relay said chip 11). Health gates 489/491 failed, BMC reboot 492 at 20:25Z, device
+  recovered: startup 494 (32/32 ARC), health-gate 497 ok, fabric-check 498 ok, hold 499 ended 20:29:50Z. Whose job:
+  ours (483) had just ended. The broker kept the queued job 487 (y0) and started it at 20:29:50Z, so it was not
+  resubmitted. drv366b died in the reboot.
+- drv366c (ttp detach --remote g15blx01, pid 13358, 20:30:54Z) adopts 487 (y0), then y1. An arm without T366_EXIT=0
+  is rerun once. Marker t366/drv366c.done; mp4/png copied to keep_<tag>_job<id>/.
+- retry_when: ttp detach --check --host g15blx01 /var/tmp/fasth3/t366/drv366c
