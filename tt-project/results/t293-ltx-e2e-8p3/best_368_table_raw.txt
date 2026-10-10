@@ -1,0 +1,31 @@
+┌──────────────────────────────────────────────────────────────────────────┐
+│                       LTX DISTILLED — PERFORMANCE                        │
+│ Resolution   1088x1920 · 145 frames                                      │
+│ Mesh         (4, 8) · sp=8 tp=4 · Ring                                   │
+│ Output       /var/tmp/fasth3/t293/out_best/ltx_av_fast_1920x1088_1.mp4   │
+│ Prompt       A confident rapper in a black leather jacket and gold cha...│
+├─────────────────────────────────────────────────────────────────┬────────┤
+│ Stage                                                           │   Time │
+├─────────────────────────────────────────────────────────────────┼────────┤
+│ Encoder                                                         │ 0.19 s │
+│ Stage 1 denoise                                                 │ 1.99 s │
+│ Latent upsample                                                 │ 0.14 s │
+│ Stage 2 denoise                                                 │ 2.34 s │
+│ VAE decode                                                      │ 0.51 s │
+│ Audio decode                                                    │ 0.37 s │
+├─────────────────────────────────────────────────────────────────┼────────┤
+│ Total                                                           │ 5.55 s │
+└─────────────────────────────────────────────────────────────────┴────────┘
+===
+denoise_no_guidance:1557 -   Step 3/3: σ 0.4219 → 0.0000 ENQUEUE_MS=1.2
+denoise_no_guidance:1557 -   Step 1/8: σ 1.0000 → 0.9937 ENQUEUE_MS=1.6
+denoise_no_guidance:1557 -   Step 2/8: σ 0.9937 → 0.9875 ENQUEUE_MS=1.2
+denoise_no_guidance:1557 -   Step 3/8: σ 0.9875 → 0.9812 ENQUEUE_MS=1.1
+denoise_no_guidance:1557 -   Step 4/8: σ 0.9812 → 0.9750 ENQUEUE_MS=1.1
+denoise_no_guidance:1557 -   Step 5/8: σ 0.9750 → 0.9094 ENQUEUE_MS=1.1
+denoise_no_guidance:1557 -   Step 6/8: σ 0.9094 → 0.7250 ENQUEUE_MS=1.1
+denoise_no_guidance:1557 -   Step 7/8: σ 0.7250 → 0.4219 ENQUEUE_MS=1.1
+denoise_no_guidance:1557 -   Step 8/8: σ 0.4219 → 0.0000 ENQUEUE_MS=1.1
+denoise_no_guidance:1557 -   Step 1/3: σ 0.9094 → 0.7250 ENQUEUE_MS=1.6
+denoise_no_guidance:1557 -   Step 2/3: σ 0.7250 → 0.4219 ENQUEUE_MS=1.3
+denoise_no_guidance:1557 -   Step 3/3: σ 0.4219 → 0.0000 ENQUEUE_MS=1.1

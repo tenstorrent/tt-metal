@@ -100,3 +100,17 @@ Cleanup at end: rm -rf t293/{main,jit-main,t48tree,tmp,out_*} (keep logs + still
 - Next: when both are done, read out_main/run.log (gen #2 table) and out_best/run.log (gen #1 table), check AICLK lines,
   stills via ffmpeg, no leftover processes. If MAIN timed out (JIT still cold), resubmit MAIN once right after (JIT now warmer).
   Cleanup: t293/{main,jit-main,t48tree,tmp} and videos after copying stills/logs.
+
+## Status 2026-10-10 05:01 UTC (run 1282)
+- Job 367 MAIN (80b1cd689d0): FAILED, pytest-timeout 540 s, still JIT-compiling in warmup audio decode (227 kernel
+  compiles; warmup s1/s2 done 04:49:53). Not a hang, not a drop. Log overwritten by 370; broker log copied to
+  t293/keep_367_broker.log.
+- Job 368 BEST (f6547442b30, build bf7db12a149): PASSED, 8+3 confirmed (Step x/8, Step x/3). Warm table (gen #1):
+  Total 5.55 s (S1 1.99, S2 2.34, VAE 0.51, audio 0.37, enc 0.19, upsample 0.14). Saved in best_368_table_raw.txt
+  and blx01 t293/keep_368/ (run.log, mp4, json).
+- CLOCK MISMATCH: 368's log has 0 AICLK clamp warnings; 367 (04:42) and 370 (05:00) have 32 (900 MHz). Same build
+  warned at 03:57 (t313 job 363, 7.32 s). So 368 likely ran at full clock, the clamp is intermittent.
+- Queued: job 370 MAIN (05:00, -t 570, JIT warmer now) then job 371 BEST right behind it.
+- Next: read 370 out_main/run.log (warm table) and 371 out_best/run.log; count AICLK warnings in each
+  (`grep -ci aiclk`). Headline = the back-to-back pair whose clock state matches (370+371 if both clamped).
+  368 (unclamped) vs #305 job 214 main unclamped 6.19 s is a secondary reference. Then stills, leftover check, cleanup.
