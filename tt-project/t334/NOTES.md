@@ -22,6 +22,12 @@
   with `--process-logs-only` (tracy's own capture path setsid's the test and launches a WASM server into TT_METAL_HOME).
 - Clock: whatever blx03 has (not changed); numbers are relative only.
 
+## Drop log
+- 2026-10-10 06:33-06:44 UTC, blx03: broker job 860 (t288-on-c, smarton/t288, not ours) DROP, chips 8 and 12 dead,
+  chips 8-15 off PCIe; broker reset failed, power-cycled; box rebooted ~06:44, broker 'ready for tenants'.
+  Our job t334-prof4x8-r1 was still queued (never ran); runner died with the reboot, restarted 06:47 UTC (pid 10155).
+  Queue ahead of us: t288-on-c rerun handling, t288-off-b.
+
 ## Next step (on wake)
 1. `ssh g14blx03 cat /var/tmp/fasth3/runner/done/t334-prof4x8-r1.done`; on failure quote the last 20 lines and the first error line of the log.
 2. Copy back `/var/tmp/fasth3/t334/{ops_perf_4x8.csv.gz,t334_4x8_ops.csv,t334_4x8_conv3d.csv,t334_4x8_table.txt}` to `results/`.
