@@ -9,9 +9,12 @@
 #         JIT cache t293/jit-main = reflink copy of t301/jit-main (same main build, filled by t301 job 126).
 # Both: LTX-2.3 22B distilled 1.1, 1088x1920, 145 frames, seed 10, 4x8 bh_4x8sp1tp0_ring, RUN_VBENCH=0 RUN_CLIP=0.
 #   Test ids: ltx-rt/t48 'bh_4x8sp1tp0_ring' = main '4x8sp1tp0nl2_ring_is_fsdp0' (same (4,8) sp1 tp0 nl2 ring fsdp0).
-# Usage (broker -e env.yaml -t 600): run293.sh best|main
+# Usage (broker -e env.yaml -t 570): run293.sh best|main
 set -o pipefail
 A=${1:?best|main}; F=/var/tmp/fasth3; D=$F/t293; OUT=$D/out_$A
+# blx01 caps: / at most 70% used, project data under /var/tmp/fasth3 at most 150G.
+use=$(df --output=pcent / | tail -1 | tr -dc 0-9); [ "$use" -le 70 ] || { echo "df / $use% > 70%"; exit 5; }
+gb=$(timeout 120 du -sxBG $F | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 150 ] || { echo "$F ${gb}G > 150G"; exit 5; }
 case $A in
   best) W=$F/t48; O=$D/t48tree; PP=$O:$W:$W/ttnn:$W/tools; K=bh_4x8sp1tp0_ring
         unset TT_DIT_CACHE_DIR
@@ -40,7 +43,7 @@ done
 T0=$(date +%s)
 # pytest runs in its own process group; any exit or broker kill takes the whole group (no orphan holds the device).
 export O T K
-setsid bash -c 'python -u -m pytest -c $O/pytest.ini --rootdir=$O -sv -p no:cacheprovider --timeout=570 "$T::test_pipeline_distilled" -k $K 2>&1 | tee -a run.log; exit ${PIPESTATUS[0]}' &
+setsid bash -c 'python -u -m pytest -c $O/pytest.ini --rootdir=$O -sv -p no:cacheprovider --timeout=540 "$T::test_pipeline_distilled" -k $K 2>&1 | tee -a run.log; exit ${PIPESTATUS[0]}' &
 PG=$!
 trap 'kill -TERM -- -$PG 2>/dev/null; sleep 5; kill -KILL -- -$PG 2>/dev/null' EXIT
 trap 'exit 143' TERM INT
