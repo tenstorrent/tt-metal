@@ -1,5 +1,13 @@
 # t339 notes (conv VAE lever 4: residual add in the conv3d epilogue)
 
+## Result (blx01 broker job 390, 07:23-07:27 UTC, no drops)
+- Unit: residual C_in=128 and C_in=256 (reducer, C_in_block=128) exact=1.000000, max_abs=0.
+- 4x8 1088x1920/145f, 5 seeds: md5 identical on all 5 (PCC 1.000000, PSNR inf). fused_resnets=18.
+- decode_s (relative only, clock clamp): r0 (LTX_VAE_FUSE_RESIDUAL=0) min 0.5715 s; r1 (fused) min 0.5537 s;
+  -17.8 ms (-3.1%), vs the 21.5 ms estimate.
+- blx01 cleanup done: t339/b worktree removed, jit/ out/ deleted; only small logs remain in /var/tmp/fasth3/t339.
+- Landing: cherry-pick f7794b9dac7 onto origin/ttp/t48-ltx25-integrated (09a77e41d58), ttp push --detach.
+
 ## State (2026-10-10 07:00 UTC)
 - Code commit f7794b9dac7 on ttp/t339 (base 09a77e41d58, ttp/t48-ltx25-integrated): conv3d `residual_tensor`
   (bf16 RM DRAM interleaved, output-shaped); reducer writer stages residual rows per block, compute untilizes
