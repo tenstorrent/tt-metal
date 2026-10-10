@@ -18,6 +18,18 @@
   Log t343/drv343.done.log; marker t343/drv343.done; arm logs t343/run_<arm>_job<id>.log.
 - Scripts copied in tmp/t343/.
 
+## A/B run 1 (drv343.sh, done 12:41 UTC), all at the 900 MHz clamp (32 AICLK warnings each)
+- main jobs 410, 413: FAILED, pytest-timeout >540 s before gen #0 (410 in audio-decode warmup, cold JIT;
+  413 in image-encoder warmup, JIT 2698/4226 hits). Not a drop. TT_DIT_CACHE_DIR unset -> ~200 s weight conversion per run.
+- pr job 417: FAILED same timeout (cold JIT). pr job 427: PASSED 535 s, gen #2 Total 8.16 s (tables: tmp/t343/pr_job427_tables.txt).
+- Drop: 12:26 UTC blx01 chip 13 left PCIe right after our job 417 timed out; broker fabric-check failed (418),
+  bridge-reset failed, pci-rescan recovered chip 13, health-gate + fabric-check passed, hold ended 12:30 UTC. We reset nothing.
+- No room for a DiT weight cache: /var/tmp/fasth3 on blx01 is 148G (cap 150G).
+## A/B run 2: drv343b.sh (main attempt 3 only, JIT warm), broker job 429, marker t343/drv343b.done,
+  detached via ttp detach --remote g15blx01 t343-main3 (run 1386). Note: ttp detach --remote writes ~/.ttp-detach on blx01 /home (tiny).
+- Rebased shas: e2efcea16a1 RoPE fuse, 0a6f0ebccf3 noise, f26872c2664 S2 prompt, 3eb94707517 V2A pad, 533c60ffa5d AAC,
+  2ddbdbc5788 mel trace (reverted by 2981ef5d2a9), be3d6b2dc03 x264 ultrafast.
+
 ## Next
 1. Read drv343.done(.log); quote gen #2 PERFORMANCE table (third box) of both arms verbatim; PCC/PSNR of the
    two mp4s (cmp301.py in /var/tmp/fasth3/t301).
