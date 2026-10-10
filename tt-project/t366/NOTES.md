@@ -36,3 +36,25 @@ mp4s (y0 vs y1 identical?), copy logs/mp4/png to tt-project/t366/results, then d
 - drv366c (ttp detach --remote g15blx01, pid 13358, 20:30:54Z) adopts 487 (y0), then y1. An arm without T366_EXIT=0
   is rerun once. Marker t366/drv366c.done; mp4/png copied to keep_<tag>_job<id>/.
 - retry_when: ttp detach --check --host g15blx01 /var/tmp/fasth3/t366/drv366c
+
+## Run 1432 (2026-10-10 14:10 PDT): result, task done
+- drv366c ran to the end before the 13:45 PDT update reached me: 487 (y0) broker timeout at 575 s, then 504 (y0 rerun,
+  T366_EXIT=0) and 510 (y1 fused default, T366_EXIT=0). 504 could not be withdrawn: it ran 20:51-20:56Z. 510 was
+  submitted by the detached driver at 20:56:49Z, after the update (no live session to stop it). No drop after 504 or
+  510: fabric-check 511 passed between them and ltx-host job 512 runs normally after 510.
+- Why 487 ran past 575 s: cold JIT, not a hang. 483 died at the stage-2 warm-up, so 487 compiled everything after
+  that: warm-up took 399.8 s (audio-decode eager warm-up alone 20:35:31->20:38:58, 207 s), on top of ~100 s weight
+  load; the broker killed it at 575 s right after warm-up ended (20:39:08). 487 was y0 (unfused), so the fused path
+  was not involved. Warm runs (JIT 99.6-99.8% hits): warm-up 124-126 s, process wall 290 s (504) / 319 s (510),
+  about half of -t 570. Both drops (20:08Z, 20:40Z) followed a job that was killed by a timeout; the two clean exits
+  (504, 510) had none.
+- Warm gen#1 VAE decode (table): y0 0.55 s, y1 0.51 s (-0.04 s, -7%); gen#0: 1.76 s vs 0.50 s. 900 MHz clamp,
+  relative only. Total gen#1 7.28 vs 7.26 s.
+- Output: all four mp4s (y0/y1, gen 0/1) md5 1340be4d394e1a37575d6cc275a4a113, t=3 s stills byte-identical.
+- Side effects: warm-up decode uses yuv on the fused path: in 510 the yuv kernels compile at 21:02:36, inside the
+  warm-up (done 21:03:02); in 504 (y0, warm-up float) they compile at 20:55:56, during gen#0, which is why y0 gen#0
+  decode is 1.76 s. defer_yuv: the fused branch of vae_ltx.py forward returns before the code that reads defer_yuv,
+  so LTX_AUDIO_OVERLAP=1 gets no deferred host assembly there (code read; overlap is off in the standard run).
+- Broker job 507 (a galaxy reset, owner smarton, 20:49:46Z) did not come from t366 scripts (none issue a reset).
+- Kept: results/ (y1_job510.mp4, stills, logs 504/510, gz 483/487, drv366.log). blx01 /var/tmp/fasth3/t366 and its
+  worktree deleted (6.2 GB JIT cache included).
