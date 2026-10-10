@@ -19,6 +19,15 @@
   timing: `AB arm=d0|d1 decode_s=... min=...` (relative only, same box and clock).
 - JIT cache: tt-project/data/g15/t336-cache (delete when done).
 
+## Result (broker job 995, g15blx02, 2026-10-10 06:35 UTC)
+- md5 MATCH on all 5 seeds (d0 = old path, d1 = 4 upsamplers folded). Lever (a) is bit-exact.
+- decode min of 3: d0 582.1 ms, d1 570.7 ms -> 11.4 ms saved (2.0%), clock-relative. Well below the
+  45.5 ms/chip FINDINGS estimate for 5 permutes+reshapes (conv_out not folded; writer scatter costs some).
+- 2.5 conv VAE (t48 63e54d98036) is byte-identical to the 2.3 VAE weights, same architecture: no
+  separate 2.5-weight confirmation needed.
+- Job data (yuv 4.3 GB) and JIT cache (900 MB) deleted.
+- Landing: branch ...-land, cherry-pick 09a77e41d58, `ttp push --detach`
+  marker tt-project/state/pushes/t336-20261010-064111-1010797.json
+
 ## Next
-1. When DRIVER.done exists: read run.log. MATCH x5 -> land 7af55ab36fc on ttp/t48-ltx25-integrated
-   (-land branch cherry-pick, `ttp push --detach`). Timeout -> rerun with the warm cache.
+- Lever (b) (residual add in the conv3d epilogue) is a follow-up task.
