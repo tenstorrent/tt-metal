@@ -544,7 +544,10 @@ Program::Program(distributed::MeshDevice& mesh_device, const ProgramDescriptor& 
 
 void Program::populate_from_descriptor(const ProgramDescriptor& descriptor) {
     ScopedBusyClock build_busy(kProgramBuildBusy);
+    append(descriptor);
+}
 
+void Program::append(const ProgramDescriptor& descriptor) {
     if (descriptor.reload_table.has_value()) {
         internal_->set_reload_table(descriptor.reload_table->address, descriptor.reload_table->cores);
     }
