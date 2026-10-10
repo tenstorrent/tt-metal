@@ -87,3 +87,16 @@ Cleanup at end: rm -rf t293/{main,jit-main,t48tree,tmp,out_*} (keep logs + still
   Not our job's drop (no project job running). blx03 still "No route to host".
 - Next (when blx01 broker is out of HELD): submit MAIN then BEST via `tt-device-mcp run-bg 'bash /var/tmp/fasth3/t293/run293.sh <arm>'
   -w /var/tmp/fasth3/t293 -e /var/tmp/fasth3/t293/env.yaml -t 600`. If MAIN times out again (JIT still cold), rerun MAIN right after BEST.
+
+## Status 2026-10-10 04:42 UTC (run 1277)
+- blx03: up, broker active, but its serial runner is busy with #286 jobs and it has no LTX-2.3 checkpoint/builds. Not used.
+- blx01: broker up (not HELD), 32 chips, but still AICLK clamped at 900 MHz (UMD warnings in t313 job 363 at 03:57 UTC).
+  Judgment call: run the pair now on blx01 clamped; both arms see the same clamp, so the delta is fair, absolute numbers
+  are relative only. Unclamped main reference from #305: job 214 Total 6.19 s (main 80b1cd689d0, 1350 MHz).
+- run293.sh: added blx01 disk guards (device-lint), pytest --timeout 540 for broker -t 570. Lint passed for both arms.
+- Queued 04:41:58 UTC behind ltx-host 366: job 367 = MAIN (80b1cd689d0, t293/main, JIT t293/jit-main from job 126),
+  job 368 = BEST (f6547442b30 Python on t48 build, JIT cache/tt-metal-cache, warm from #313).
+  `tt-device-mcp run-bg 'bash /var/tmp/fasth3/t293/run293.sh <arm>' -w /var/tmp/fasth3/t293 -e /var/tmp/fasth3/t293/env.yaml -t 570`
+- Next: when both are done, read out_main/run.log (gen #2 table) and out_best/run.log (gen #1 table), check AICLK lines,
+  stills via ffmpeg, no leftover processes. If MAIN timed out (JIT still cold), resubmit MAIN once right after (JIT now warmer).
+  Cleanup: t293/{main,jit-main,t48tree,tmp} and videos after copying stills/logs.
