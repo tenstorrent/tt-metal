@@ -12,6 +12,12 @@
   latent `diffvae/latents/seed0.pt` (1x128x19x34x60), `LTX_FUSE_YUV_OUTPUT=1`.
 - df / before: 54% (418G free); /var/tmp/fasth3 141G before (b copy is reflinked).
 
+## Restart (2026-10-10 11:15 PDT, run 1401)
+- First driver hung 6 h: it waited for `t345/drv345.done`, but #345 had already cleaned up `t345/`, so the gate
+  could never clear. Killed its process group (pgid 1240559, nothing left), removed the gate, restarted via
+  `ttp detach --remote` at 18:14 UTC. Old log kept as `t349/drv349.log.run1`.
+- Broker job 448 (run349.sh, -t 600) submitted 18:14:51 UTC, running at once (no other smarton job; LTX service job 447 done).
+
 ## Check
 `ttp detach --check --host g15blx01 /var/tmp/fasth3/t349/detach/drv349` exits 0 when done.
 Marker `t349/drv349.done` (`DONE job=<id>:<status> ok=1`), log `t349/drv349.log`, job log `t349/run_job<id>.log`.
