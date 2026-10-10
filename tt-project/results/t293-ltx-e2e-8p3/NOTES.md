@@ -114,3 +114,15 @@ Cleanup at end: rm -rf t293/{main,jit-main,t48tree,tmp,out_*} (keep logs + still
 - Next: read 370 out_main/run.log (warm table) and 371 out_best/run.log; count AICLK warnings in each
   (`grep -ci aiclk`). Headline = the back-to-back pair whose clock state matches (370+371 if both clamped).
   368 (unclamped) vs #305 job 214 main unclamped 6.19 s is a secondary reference. Then stills, leftover check, cleanup.
+
+## Result 2026-10-10 05:20 UTC (run 1283) — DONE
+Headline pair, blx01 (g15blx01), back to back, both 900 MHz AICLK-clamped (32 UMD clamp warnings in each log), 8+3, 1088x1920x145:
+- MAIN job 370: origin/main 80b1cd689d0, unmodified test (md5 0ee93e51...), test id 4x8sp1tp0nl2_ring_is_fsdp0. PASSED 501 s.
+  Warm gen #2 (pure replay) Total 8.37 s (enc 0.51, S1 2.93, ups 0.15, S2 3.36, VAE 0.94, audio 0.48). gen #1: 10.68 s.
+- BEST job 371: t48 f6547442b30 (build bf7db12a149), production bf16 defaults, test id bh_4x8sp1tp0_ring. PASSED 275 s.
+  Warm gen #1 (pure replay) Total 7.33 s (enc 0.25, S1 2.79, ups 0.18, S2 3.04, VAE 0.60, audio 0.47).
+- Delta: -1.04 s (-12.4%) at 900 MHz. Relative only. Unclamped: best 368 5.55 s vs main #305 job 214 6.19 s (-0.64 s), different runs.
+- Caveat: the two standard tests use different prompts (main: 3 fixed prompts per gen; t48: one prompt, seed 10). Shapes are equal,
+  so denoise/VAE/audio times do not depend on prompt; encoder may differ slightly.
+- Tables verbatim: tables_370_371_raw.txt. Artifacts (gitignored): tt-project/artifacts/t293_ltx_e2e_8p3/.
+- No drops. No leftover processes. blx01 /var/tmp/fasth3/t293 deleted (13 GB); / at 51%.
