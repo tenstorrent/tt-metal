@@ -1,0 +1,62 @@
+[2mtest_pipeline_ltx_distilled.py[0m  [1mtest_pipeline_distilled[0m  [2m(blackhole, 4x8sp1tp0nl2_ring_is_fsdp0, True)[0m
+
+
+┌──────────────────────────────────────────────────────────────────────────┐
+│                       LTX DISTILLED — PERFORMANCE                        │
+│ Resolution   1088x1920 · 145 frames                                      │
+│ Mesh         (4, 8) · sp=8 tp=4 · Ring                                   │
+│ Output       ltx_av_fast_1920x1088_0.mp4                                 │
+│ Prompt       A young woman with shoulder-length wavy brown hair sits o...│
+├────────────────────────────────────────────────────────────────┬─────────┤
+│ Stage                                                          │    Time │
+├────────────────────────────────────────────────────────────────┼─────────┤
+│ Encoder                                                        │  0.23 s │
+│ Stage 1 denoise                                                │ 17.51 s │
+│ Latent upsample                                                │  0.14 s │
+│ Stage 2 denoise                                                │ 16.46 s │
+│ VAE decode                                                     │  2.39 s │
+│ Audio decode                                                   │ 12.28 s │
+├────────────────────────────────────────────────────────────────┼─────────┤
+│ Total                                                          │ 49.02 s │
+└────────────────────────────────────────────────────────────────┴─────────┘
+
+┌──────────────────────────────────────────────────────────────────────────┐
+│                       LTX DISTILLED — PERFORMANCE                        │
+│ Resolution   1088x1920 · 145 frames                                      │
+│ Mesh         (4, 8) · sp=8 tp=4 · Ring                                   │
+│ Output       ltx_av_fast_1920x1088_1.mp4                                 │
+│ Prompt       A grey tabby cat sits on a windowsill in afternoon light,...│
+├────────────────────────────────────────────────────────────────┬─────────┤
+│ Stage                                                          │    Time │
+├────────────────────────────────────────────────────────────────┼─────────┤
+│ Encoder                                                        │  2.32 s │
+│ Stage 1 denoise                                                │  2.91 s │
+│ Latent upsample                                                │  0.14 s │
+│ Stage 2 denoise                                                │  3.35 s │
+│ VAE decode                                                     │  1.24 s │
+│ Audio decode                                                   │  0.82 s │
+├────────────────────────────────────────────────────────────────┼─────────┤
+│ Total                                                          │ 10.78 s │
+└────────────────────────────────────────────────────────────────┴─────────┘
+
+┌──────────────────────────────────────────────────────────────────────────┐
+│                       LTX DISTILLED — PERFORMANCE                        │
+│ Resolution   1088x1920 · 145 frames                                      │
+│ Mesh         (4, 8) · sp=8 tp=4 · Ring                                   │
+│ Output       ltx_av_fast_1920x1088_2.mp4                                 │
+│ Prompt       A red paper boat drifts across a still pond at dusk, ripp...│
+├─────────────────────────────────────────────────────────────────┬────────┤
+│ Stage                                                           │   Time │
+├─────────────────────────────────────────────────────────────────┼────────┤
+│ Encoder                                                         │ 0.55 s │
+│ Stage 1 denoise                                                 │ 2.93 s │
+│ Latent upsample                                                 │ 0.13 s │
+│ Stage 2 denoise                                                 │ 3.38 s │
+│ VAE decode                                                      │ 0.95 s │
+│ Audio decode                                                    │ 0.48 s │
+├─────────────────────────────────────────────────────────────────┼────────┤
+│ Total                                                           │ 8.41 s │
+└─────────────────────────────────────────────────────────────────┴────────┘
+PASSED
+
+6315:T343_EXIT=0

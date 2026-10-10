@@ -30,15 +30,16 @@
 - Rebased shas: e2efcea16a1 RoPE fuse, 0a6f0ebccf3 noise, f26872c2664 S2 prompt, 3eb94707517 V2A pad, 533c60ffa5d AAC,
   2ddbdbc5788 mel trace (reverted by 2981ef5d2a9), be3d6b2dc03 x264 ultrafast.
 
-## Next
-1. Read drv343.done(.log); quote gen #2 PERFORMANCE table (third box) of both arms verbatim; PCC/PSNR of the
-   two mp4s (cmp301.py in /var/tmp/fasth3/t301).
-2. Update PR 60209 body (/tmp/t343_body.md): new shas in Gains table, new tables (clamped -> relative only).
-3. Publish code-only head 2981ef5d2a9 to ttp/ltx23-main-pr (non-ff rebase: check ttp push --own allows it).
-4. Clean blx01 /var/tmp/fasth3/t343 builds and jit caches.
+## A/B result (done 12:51 UTC)
+- main job 429 PASSED (297 s pytest), gen #2 Total 8.41 s (S1 2.93, S2 3.38, VAE 0.95, audio 0.48, enc 0.55).
+- pr job 427 PASSED, gen #2 Total 8.16 s (S1 2.82, S2 3.24, VAE 0.94, audio 0.48, enc 0.55). Both at 900 MHz clamp.
+- Video main vs pr (decoded frames): gen0 PCC 0.998823 PSNR 39.56, gen1 0.998802/38.97, gen2 0.998321/38.03 dB:
+  identical to t301's pre-rebase numbers. Tables: tmp/t343/{main_job429,pr_job427}_tables.txt, tmp/t343/cmp.txt, still png.
+- New PR body ready: tmp/t343/body_new.md (not posted: it cites shas not yet on the PR branch).
+- blx01 cleanup done 13:0x UTC: builds and jit caches removed; logs/mp4s kept in /var/tmp/fasth3/t343.
 
-## Delivery caveat (found 07:55 UTC)
-`ttp push --own` publishes onto ttp/ltx23-main-pr as a fast-forward only (batch.py pushes without --force);
-the rebased head is not a fast-forward of ae3469d0a26, so expect a refusal. Before pushing, take the notes
-commit off the tip (code head must be 2981ef5d2a9). If refused: hand off blocked asking for a force-push of
-ttp/ltx23-main-pr (PR 60209 head); do not work around it.
+## Blocked: delivery
+ttp/ltx23-main-pr is at ae3469d0a26, not an ancestor of 2981ef5d2a9; `ttp push --own` never force-pushes.
+Needs a user/coordinator decision: force-push 2981ef5d2a9 to ttp/ltx23-main-pr, e.g.
+  git push --force-with-lease=ttp/ltx23-main-pr:ae3469d0a26 origin 2981ef5d2a9:refs/heads/ttp/ltx23-main-pr
+then: gh pr edit 60209 --repo tenstorrent/tt-metal --body-file tmp/t343/body_new.md
