@@ -59,3 +59,27 @@ from 1.31 to 0.18 s with a vocoder rewrite that t48 does not have.
 - Quality gate vs the unoptimized conv VAE decode of the same latents: bit-identical changes need equal
   output md5 (or PCC 1.0 / max abs diff 0); others need PCC >= 0.9999 and PSNR >= 45 dB on 5 seeds,
   then VBench + a still frame per seed when in doubt. Show the user a video path and still at a milestone.
+
+## Norm+SiLU fold into conv3d after the #374 row ring was rejected (#378, 2026-10-10, CPU-only)
+#375 allowed the fold only inside the vol2col reuse work (item 5). #374 rejected that reuse, so without
+the ring each input stick is still gathered ~3.6x per output voxel (t374 DESIGN.md @2044b745d5f), and
+x2 again for layers whose shard is rebuilt per c_out block (res512b, res128).
+
+Inputs: #375 job 527, V0 weighted 41.66 ms (res128 x9, res256 x12, res512b x8; 900 MHz, relative).
+#375 has no per-layer split, so it is split by elements per call (res128 76.8M, res256 38.4M,
+res512b 39.2M): res128 ~19.7 ms, res256 ~13.1, res512b ~8.9.
+
+Model (rough): the norm is RMSNorm over all C, but conv3d gathers C_in_blk slices (64/128 of up to 512),
+so a stats pass stays as its own op (~half of today's time). The fold removes only the apply+write half
+(-0.5T) and adds the scale+SiLU (~0.25T of work) on every gathered copy, k times, on compute (the reader
+RISC has no SFPU): net = -0.5T + 0.25T*k.
+
+| layer | T (ms) | k | net (ms, + = slower) |
+| res512b | 8.9 | 3.6 x2 = 7.2 | +11.6 |
+| res256 | 13.1 | 3.6 | +5.2 |
+| res128 | 19.7 | 7.2 (3.6 if one c_out pass) | +25.6 (+7.9) |
+| total | 41.7 | | about +25 to +42 ms slower |
+
+Even at k = 1 the best case is -0.25T = ~-10 ms, under the 15% bar, and it needs a new conv3d input
+path plus a separate stats op. Verdict: rejected, no task. Reopen only if a future conv3d reads each
+input stick once (k ~ 1) and gets the RMS stats from its producer.
