@@ -18,6 +18,22 @@
   `ttp detach --remote` at 18:14 UTC. Old log kept as `t349/drv349.log.run1`.
 - Broker job 448 (run349.sh, -t 600) submitted 18:14:51 UTC, running at once (no other smarton job; LTX service job 447 done).
 
+## Second try (2026-10-10 11:32 PDT)
+- Job 448 (18:14:51-18:17:22 UTC, 127.5 s, T349_EXIT=0, test PASSED, clock clamped at 900 MHz, out 145x1632x1920)
+  was useless: run349.sh lacked tracy `-r`, so TTNN_OP_PROFILER was off, no host op data, and the report fell back
+  to the device-only CSV (no OP CODE / DEVICE ID; conv_table KeyError 'OP TYPE'). drv349 then deleted b.
+  Job 448 outputs kept on blx01 in t349/res_job448 (not committed; device-only, no use).
+- Fix: run349.sh now runs `tracy -p -r -v` (as run334.sh did), inner timeouts 220/200 s, broker -t 240
+  (127.5 s measured cold + op logging).
+- drv349b.sh (started 18:32 UTC, `ttp detach --remote g15blx01 --dir t349/detach drv349b`): reflink copy of
+  t48 -> b, checkout ba3636df5ee (submodules unchanged vs t48's bf7db12), copies the test in, fresh
+  `build_metal.sh --build-type Release` (Tracy on, no ccache, log t349/build.log), then ONE broker job, report,
+  conv_table, cleanup. Marker t349/drv349b.done, log t349/drv349b.log, results t349/res2/.
+
+## Check (second try)
+`ttp detach --check --host g15blx01 /var/tmp/fasth3/t349/detach/drv349b` exits 0 when done.
+Then `scp -r g15blx01:/var/tmp/fasth3/t349/res2 tt-project/t334/results/t349` (skip files > 500 KB in git).
+
 ## Check
 `ttp detach --check --host g15blx01 /var/tmp/fasth3/t349/detach/drv349` exits 0 when done.
 Marker `t349/drv349.done` (`DONE job=<id>:<status> ok=1`), log `t349/drv349.log`, job log `t349/run_job<id>.log`.

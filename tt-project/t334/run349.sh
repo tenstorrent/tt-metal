@@ -1,7 +1,7 @@
 #!/bin/bash
 # t349 broker job on blx01 (4x8): one profiled LTX-2.5 conv VAE decode, 1080p 145 frames (latent 128x19x34x60,
 # diffvae/latents/seed0.pt), real 2.5 conv VAE weights. Device part only: tracy-capture + the test; the report is
-# built off-device by drv349.sh. Build: t349/b = copy of t345/b (ttp/t48-ltx25-integrated ba3636df5ee, has #337/#339).
+# built off-device by drv349.sh. Build: t349/b, built by drv349b.sh at ttp/t48-ltx25-integrated ba3636df5ee (has #337/#339).
 if [ -z "$INNER" ]; then
   INNER=1 setsid bash "$0" "$@" & PG=$!
   trap 'kill -TERM -- -$PG 2>/dev/null; sleep 5; kill -KILL -- -$PG 2>/dev/null' EXIT
@@ -31,8 +31,9 @@ PORT=$(python -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); pri
 $B/build/bin/tracy-capture -o $LOGS/tracy_profile_log_host.tracy -f -p $PORT &
 CAP=$!
 T0=$(date +%s)
-TRACY_PORT=$PORT timeout 540 python -m tracy -p -v --no-capture-tool -o $V/prof \
-  -m pytest -c $B/pytest.ini --rootdir=$B -sv -p no:cacheprovider --timeout=520 $TF
+# -r sets TTNN_OP_PROFILER: without it no host op data is recorded and the report is device-only (job 448).
+TRACY_PORT=$PORT timeout 220 python -m tracy -p -r -v --no-capture-tool -o $V/prof \
+  -m pytest -c $B/pytest.ini --rootdir=$B -sv -p no:cacheprovider --timeout=200 $TF
 rc=$?
 echo "[t349] test rc=$rc wall $(( $(date +%s) - T0 )) s $(date -u +%FT%TZ)"
 for _ in $(seq 30); do kill -0 $CAP 2>/dev/null || break; sleep 1; done
