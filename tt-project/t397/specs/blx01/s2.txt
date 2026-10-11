@@ -1,0 +1,8 @@
+ID=t397-t2va-s2-v10
+TASK=t397
+WORKDIR=/var/tmp/fasth3/t397
+ENV=/var/tmp/fasth3/t397/env397.yaml
+CONFIG=h3turbo-5s-t2va-seed2-lora-v1.0
+TIMEOUT=360
+CMD=env T394_SEED=2 T286_WARM_DEADLINE_S=250 T286_RUNGS=38912 T286_WARM_LATE_S=280 T397_PY_TIMEOUT=330 T286_SKIP_VAE_WARM=1 bash /var/tmp/fasth3/t397/run397.sh t2va_s2_v10 5 t2va
+NEEDS=/var/tmp/fasth3/models/MiniMax-H3/READ_OK,/var/tmp/fasth3/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors,/var/tmp/fasth3/t288/b/ttnn/ttnn/_ttnn.so,/var/tmp/fasth3/t286/t286_skipvaewarm.py,/var/tmp/fasth3/t397/t394_seed.py
