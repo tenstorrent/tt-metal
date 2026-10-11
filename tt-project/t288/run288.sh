@@ -14,7 +14,7 @@ case $(hostname -s) in
             ROOT_MAX=${T288_ROOT_MAX:-85}; FOOT_MAX=${T288_FOOT_MAX:-200}; FOOT="$T $F/cache/dit-h3hf $F/cache/tt-metal-cache-h3hf" ;;
 esac
 # Run the work in its own process group and kill the whole group on exit or signal, so no pytest
-# child outlives the broker job.
+# child outlives the broker job (device-lint requires it). Inside, pytest runs under timeout --foreground.
 if [ -z "$T288_INNER" ]; then
   T288_INNER=1 setsid bash "$0" "$@" & PG=$!
   trap 'kill -TERM -- -$PG 2>/dev/null; sleep 5; kill -KILL -- -$PG 2>/dev/null' EXIT
@@ -37,7 +37,8 @@ export MINIMAX_H3_MODEL_PATH=$F/models/MiniMax-H3
 [ -e $MINIMAX_H3_MODEL_PATH/READ_OK ] || { echo "[t288] no READ_OK in $MINIMAX_H3_MODEL_PATH"; exit 4; }
 [ -e $F/models/hyperflow/READ_OK ] || { echo "[t288] no READ_OK in $F/models/hyperflow"; exit 4; }
 export MINIMAX_H3_TURBO_LORA_PATH=$F/models/hyperflow/minimax_h3_hyperflow_8step_v1.0.safetensors
-export MINIMAX_H3_TURBO_KEYFRAME=$F/t209/kf_first.png MINIMAX_H3_TURBO_TASK=fl2va MINIMAX_H3_TURBO_POINT=hyperflow MINIMAX_H3_TURBO_NFE=8
+# Matched FastH3 baseline inputs (#330/#394): keyframe kf_t2va_f0.png; the test fixes CALIBRATED_FOX_PROMPT, seed 0.
+export MINIMAX_H3_TURBO_KEYFRAME=${T288_KEYFRAME:-$T/kf_t2va_f0.png} MINIMAX_H3_TURBO_TASK=fl2va MINIMAX_H3_TURBO_POINT=hyperflow MINIMAX_H3_TURBO_NFE=8
 for p in $MINIMAX_H3_MODEL_PATH $MINIMAX_H3_TURBO_LORA_PATH $MINIMAX_H3_TURBO_KEYFRAME; do
   r=$(readlink -f "$p"); fs=$(findmnt -n -o FSTYPE -T "$r" 2>/dev/null)
   case "$r" in /mnt/*) echo "[t288] $p resolves to $r under /mnt"; exit 4;; esac
