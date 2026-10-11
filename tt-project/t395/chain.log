@@ -1,0 +1,9 @@
+blx01: broker up, device not held
+Job 652 queued (position: 1)
+Log: /var/log/tt-device-broker/2026-10-11_062950_652.log
+job=652
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 652 | grep -q ^Status: && ! tt-device-mcp status -j 652 | grep -qiE "^Status: +(running|queued|pending)"'
+[chain 06:29:50] seed 4 attempt 1: blx01 job 652
+[chain 06:36:25] job 652: completed
+[chain 06:36:30] seed 4 done (job 652), outputs copied and deleted on blx01
+T395_CHAIN_DONE 0 06:36:30

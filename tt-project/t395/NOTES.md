@@ -19,3 +19,15 @@ transformer_resident_adaln entry (dit_fsdp=False), so no cold conversion.
 Read chain.log. If PASS: make sheet_s4_base.jpg (2x2 of 1.5/2.5/3.5/4.5 s), compare with
 tt-project/t394/stills/sheet_s4.jpg. One fox in base -> adapter (or its application); double fox in base ->
 model/port, not the adapter. Then delete /var/tmp/fasth3/t395 on blx01 (scripts only after outputs).
+
+## Result (2026-10-10 23:40 PDT)
+blx01 job 652 PASSED (process wall 247 s; steady 1220 ms/step at the 900 MHz clamp, relative only). No drops.
+Base pipeline, seed 4, no adapter: one clean fox, side view, in every still (0/1.5/2.5/3.5/4.5 s),
+stills/sheet_s4_base.jpg. Turbo seed 4 (#394, tt-project/t394/stills/sheet_s4.jpg): two overlapping foxes.
+
+Verdict: the double fox comes with the Turbo 4-step adapter path (the adapter itself or how it is applied:
+weights merge, shift 6/3, 4-step schedule), not the base model or the TT port's DiT, which runs the same
+blocks and produces a clean fox from the same noise draw. Caveat: base and Turbo give a different scene
+from that noise (side view vs frontal), so this is a per-sampler verdict, not a pixel-level match; a port bug
+that only shows under the Turbo weights is not strictly excluded. Non-TT reference skipped (no GPU).
+blx01 cleanup done: /var/tmp/fasth3/t395 and the empty h3_t395_artifacts dir removed.
