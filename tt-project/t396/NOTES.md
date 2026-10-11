@@ -30,3 +30,13 @@ Next: when chain.log has T396_CHAIN_DONE, build stills/sheet_s4_v10.jpg (2x2 of 
 with t394/stills/sheet_s4.jpg (v1.2, double fox) and t395/stills/sheet_s4_base.jpg (base, one fox).
 Delete /var/tmp/fasth3/t396 and the v1.0 adapter on blx01 when done (v1.0 is 1.4 GB).
 ref/ holds copies of the LightX2V sources and configs (the .py files were reformatted by the repo's black hook).
+
+## Result (2026-10-10 23:55 PDT)
+blx01 job 654, completed exit 0, PASSED, no drops (log: logs/run_t2va_s4_v10.log, which shows the v1.0 file bound with 208 targets, strength 1, shift 6/3).
+Process wall 207 s (900 MHz clamp, relative only). mp4/t2va_s4_v10.mp4, sheet stills/sheet_s4_v10.jpg (1.5/2.5/3.5/4.5 s),
+and stills/scan_s4_v10.jpg (20 frames, every 0.25 s).
+Verdict: with v1.0 there is one fox in every sampled frame. With v1.2 (t394/stills/sheet_s4.jpg) there were two overlapping foxes. The scene changes a lot
+(front-on walk past backlit brush instead of side-on on open snow); that is expected from a different adapter and is not a defect.
+Small orange puffs (lit breath or snow spray) show near the fox in some frames; they look plausible, not like a ghost.
+Limit: one seed. Seed 0 also had a ghost fox with v1.2 and was not rerun here.
+Cleanup: /var/tmp/fasth3/t396 and the v1.0 adapter (plus its HF .cache metadata) deleted on blx01; v1.2 kept.

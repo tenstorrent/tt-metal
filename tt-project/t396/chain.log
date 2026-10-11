@@ -1,0 +1,10 @@
+[chain 06:47:22] staged job files in /var/tmp/fasth3/t396
+blx01: broker up, device not held
+Job 654 queued (position: 1)
+Log: /var/log/tt-device-broker/2026-10-11_064727_654.log
+job=654
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 654 | grep -q ^Status: && ! tt-device-mcp status -j 654 | grep -qiE "^Status: +(running|queued|pending)"'
+[chain 06:47:27] seed 4 attempt 1: blx01 job 654
+[chain 06:51:30] job 654: completed
+[chain 06:51:35] seed 4 done (job 654), outputs copied and deleted on blx01
+T396_CHAIN_DONE 0 06:51:35
