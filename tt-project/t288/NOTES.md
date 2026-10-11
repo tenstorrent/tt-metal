@@ -108,3 +108,16 @@ Then requeue off then on (on needs its precomputed-AdaLN cache: a cache-only job
 - Chain: tt-project/t288/chain288.sh off on-cache on (ttp detach chain288, run 1510); log tt-project/t288/chain.log,
   ends "T288_DONE <rc>". Next: read out_off/out_on run.log perf tables (blx01 /var/tmp/fasth3/t288), PSNR/PCC of the
   two mp4s, still frame, then clean blx01 outputs.
+
+## 2026-10-11 14:20 PDT (run 1514): chain finished, on arm failed
+- off (blx01 job 715, e8a0cee3bfb, 900 MHz clamp): PASS. Denoise 11.6093 s total, 1.4512 s/step, VAE 1.0288 s,
+  audio 0.0940 s, Total 13.4673 s; process wall 232 s. mp4 md5 8b70a831...; copy in mp4/off_seed0.mp4, still mp4/off_seed0_2.5s.png.
+- on-cache (job 717): completed, 131 s.
+- on (job 721): FAILED at 21:10:36 UTC, process wall 225 s. Not a drop (post-job health gate all OK).
+  First error: TT_FATAL fd_mesh_command_queue.cpp:830 "Writes are not supported during trace capture",
+  in "Capturing audio decode traces 0/12": vocoder_ltx._forward_device -> _set_tail -> audio_ops._set_tpad_tail ->
+  _tpad_mask -> ttnn.from_torch (lazy mask built inside capture; tracer prep_run=False assumes the eager warm filled it).
+  Off arm captured the same 12 traces fine. Only visible difference before capture: on arm transformer load 39 s
+  (428 tensors, transformer_precomputed_adaln) vs 21 s, and a 41 s gap inside the audio decoder build (0 s in off).
+  Cause of the missing mask key not found. Log: mp4/on_run721.log.
+- Not resubmitted: a deterministic-looking code failure, not a drop; rerunning unchanged would waste a 590 s slot.
