@@ -46,3 +46,12 @@ models/lightx2v-h3-turbo,cache/dit-h3hf,cache/tt-metal-cache-h3hf,t288,t330,t286
   Chain tt-project/t388/chain388b.sh (ttp detach chain388b, run 1485) waits for the broker's recovery to
   clear, submits, waits; log tt-project/t388/chainb.log, ends "T388B_DONE <rc>".
 - JIT cache 7.8G after fill 2; blx01 / 86% (129G free).
+
+## 2026-10-10 22:35 PDT (run 1486)
+- Broker recovered by itself after the 05:17:58 UTC incident (chain saw it clear 05:23:34 UTC).
+- Fill 3 = blx01 job 635 (05:23-05:29 UTC, 340 s): exit 1 on our own guard, clean:
+  "RuntimeError: [t286] warm deadline 300 s passed in Warming vision merge sequence lengths".
+  Audio lengths all cached (47 s), keyframe layouts 3/3 compiled (3:32). Post-job gate: all OK, fabric healthy.
+  JIT cache 9.4G; blx01 / 86% (127G free).
+- Fill 4 = same spec, chain388b.sh run as `ttp detach chain388c` (run 1486); log chainb.log, ends T388B_DONE <rc>.
+  Next: completed -> hand off done. Guard again in a later stage -> fill 5 (same spec).
