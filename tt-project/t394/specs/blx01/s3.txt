@@ -1,0 +1,8 @@
+ID=t394-t2va-s3
+TASK=t394
+WORKDIR=/var/tmp/fasth3/t394
+ENV=/var/tmp/fasth3/t394/env394.yaml
+CONFIG=h3turbo-5s-t2va-seed3
+TIMEOUT=360
+CMD=env T394_SEED=3 T286_WARM_DEADLINE_S=250 T286_RUNGS=38912 T286_WARM_LATE_S=280 T394_PY_TIMEOUT=330 T286_SKIP_VAE_WARM=1 bash /var/tmp/fasth3/t394/run394.sh t2va_s3 5 t2va
+NEEDS=/var/tmp/fasth3/models/MiniMax-H3/READ_OK,/var/tmp/fasth3/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16.safetensors,/var/tmp/fasth3/t288/b/ttnn/ttnn/_ttnn.so,/var/tmp/fasth3/t286/t286_skipvaewarm.py,/var/tmp/fasth3/t394/t394_seed.py
