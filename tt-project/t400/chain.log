@@ -1,0 +1,219 @@
+blx01: broker up, device not held
+Job 741 queued (position: 0)
+Log: /var/log/tt-device-broker/2026-10-11_214131_741.log
+job=741
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 741 | grep -q ^Status: && ! tt-device-mcp status -j 741 | grep -qiE "^Status: +(running|queued|pending)"'
+2026-10-11T21:41:31Z on-cache: job 741 submitted
+Job:     741
+Owner:   smarton
+Status:  completed
+Command: env T288_ONCE=1 T288_PY_TIMEOUT=570 bash /var/tmp/fasth3/t400/run400.sh on-cache on cache
+Exit:    0
+Runtime: 197.2s
+Log:     /var/log/tt-device-broker/2026-10-11_214131_741.log
+2026-10-11T21:45:05Z on-cache: job 741 status: completed
+blx01: broker up, device not held
+Job 743 queued (position: 1)
+Log: /var/log/tt-device-broker/2026-10-11_214610_743.log
+job=743
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 743 | grep -q ^Status: && ! tt-device-mcp status -j 743 | grep -qiE "^Status: +(running|queued|pending)"'
+2026-10-11T21:46:10Z off-s0: job 743 submitted
+Job:     743
+Owner:   smarton
+Status:  failed
+Command: env T288_ONCE=1 T400_SEED=0 T400_REPLAYS=2 T288_PY_TIMEOUT=370 T286_WARM_DEADLINE_S=300 T286_WARM_LATE_S=300 T286_SKIP_VAE_WARM=1 bash /var/tmp/fasth3/t400/run400.sh off-s0 off
+Exit:    1
+Runtime: 374.4s
+Log:     /var/log/tt-device-broker/2026-10-11_214610_743.log
+2026-10-11T21:53:45Z off-s0: job 743 status: failed
+2026-10-11T21:53:45Z off-s0: try 1 ended 'failed'
+E               RuntimeError: [t286] warm deadline 300 s passed in Warming audio decode lengths
+
+../../t286/t286_skipvaewarm.py:121: RuntimeError
+- generated xml file: /var/tmp/fasth3/t400/b/generated/test_reports/most_recent_tests.xml -
+============================= slowest 25 durations =============================
+348.93s call     models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py::test_turbo_end_to_end[blackhole-4x8-5s]
+8.48s setup    models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py::test_turbo_end_to_end[blackhole-4x8-5s]
+0.03s teardown models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py::test_turbo_end_to_end[blackhole-4x8-5s]
+=========================== short test summary info ============================
+FAILED models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py::test_turbo_end_to_end[blackhole-4x8-5s] - RuntimeError: [t286] warm deadline 300 s passed in Warming audio decode lengths
+================= 1 failed, 8 deselected in 357.60s (0:05:57) ==================
+2026-10-11 21:53:31.823 | info     |    BuildKernels | JIT cache stats: 168/1374 hits (12.2%) [168 cached, 23650 build-once dedup, 0 merged artifacts, 0 merged genfiles] (build_cache_telemetry.cpp:268)
+2026-10-11 21:53:31.823 | info     |    BuildKernels | JIT telemetry: 43 registered TelemetryTokens (build_cache_telemetry.cpp:325)
+2026-10-11 21:53:32.099 | info     |          Device | Closing user mode device drivers (tt_cluster.cpp:519)
+2026-10-11 21:53:32.099 | info     |             UMD | Closing devices in cluster (cluster.cpp:1319)
+2026-10-11 21:53:33.498 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1329)
+2026-10-11 21:53:33.499 | info     |             UMD | Cluster destructor started. (cluster.cpp:1050)
+2026-10-11 21:53:33.499 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1063)
+[t288] process wall 366 s
+T288_EXIT=1
+blx01: broker up, device not held
+Job 747 queued (position: 0)
+Log: /var/log/tt-device-broker/2026-10-11_215752_747.log
+job=747
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 747 | grep -q ^Status: && ! tt-device-mcp status -j 747 | grep -qiE "^Status: +(running|queued|pending)"'
+2026-10-11T21:57:52Z off-s0: job 747 submitted
+Job:     747
+Owner:   smarton
+Status:  failed
+Command: env T288_ONCE=1 T400_SEED=0 T400_REPLAYS=2 T288_PY_TIMEOUT=370 T286_WARM_DEADLINE_S=300 T286_WARM_LATE_S=300 T286_SKIP_VAE_WARM=1 bash /var/tmp/fasth3/t400/run400.sh off-s0 off
+Exit:    1
+Runtime: 376.5s
+Log:     /var/log/tt-device-broker/2026-10-11_215752_747.log
+2026-10-11T22:04:26Z off-s0: job 747 status: failed
+2026-10-11T22:04:26Z off-s0: try 2 ended 'failed'
+E               RuntimeError: [t286] warm deadline 300 s passed in Warming audio decode lengths
+
+../../t286/t286_skipvaewarm.py:121: RuntimeError
+- generated xml file: /var/tmp/fasth3/t400/b/generated/test_reports/most_recent_tests.xml -
+============================= slowest 25 durations =============================
+350.08s call     models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py::test_turbo_end_to_end[blackhole-4x8-5s]
+8.09s setup    models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py::test_turbo_end_to_end[blackhole-4x8-5s]
+0.03s teardown models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py::test_turbo_end_to_end[blackhole-4x8-5s]
+=========================== short test summary info ============================
+FAILED models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py::test_turbo_end_to_end[blackhole-4x8-5s] - RuntimeError: [t286] warm deadline 300 s passed in Warming audio decode lengths
+================= 1 failed, 8 deselected in 358.35s (0:05:58) ==================
+2026-10-11 22:04:01.617 | info     |    BuildKernels | JIT cache stats: 1374/2676 hits (51.3%) [1374 cached, 59940 build-once dedup, 0 merged artifacts, 0 merged genfiles] (build_cache_telemetry.cpp:268)
+2026-10-11 22:04:01.617 | info     |    BuildKernels | JIT telemetry: 43 registered TelemetryTokens (build_cache_telemetry.cpp:325)
+2026-10-11 22:04:01.927 | info     |          Device | Closing user mode device drivers (tt_cluster.cpp:519)
+2026-10-11 22:04:01.927 | info     |             UMD | Closing devices in cluster (cluster.cpp:1319)
+2026-10-11 22:04:03.341 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1329)
+2026-10-11 22:04:03.342 | info     |             UMD | Cluster destructor started. (cluster.cpp:1050)
+2026-10-11 22:04:03.342 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1063)
+[t288] process wall 368 s
+T288_EXIT=1
+2026-10-11T22:04:26Z off-s0: SKIP after 2 tries
+blx01: broker up, device not held
+Job 751 queued (position: 0)
+Log: /var/log/tt-device-broker/2026-10-11_220835_751.log
+job=751
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 751 | grep -q ^Status: && ! tt-device-mcp status -j 751 | grep -qiE "^Status: +(running|queued|pending)"'
+2026-10-11T22:08:35Z on-s0: job 751 submitted
+Job:     751
+Owner:   smarton
+Status:  failed
+Command: env T288_ONCE=1 T400_SEED=0 T400_REPLAYS=2 T288_PY_TIMEOUT=370 T286_WARM_DEADLINE_S=300 T286_WARM_LATE_S=300 T286_SKIP_VAE_WARM=1 bash /var/tmp/fasth3/t400/run400.sh on-s0 on
+Exit:    124
+Runtime: 379.6s
+Log:     /var/log/tt-device-broker/2026-10-11_220835_751.log
+2026-10-11T22:15:09Z on-s0: job 751 status: failed
+2026-10-11T22:15:09Z on-s0: try 1 ended 'failed'
+2026-10-11 22:14:46.828 | info     |    BuildKernels | compiled compute_metal2/9327899201997541205/ in 581 ms (build.cpp:1113)
+2026-10-11 22:14:46.995 | info     |    BuildKernels | compiled compute_metal2/9327899201997541205/ in 748 ms (build.cpp:1113)
+2026-10-11 22:14:47.516 | info     |    BuildKernels | compiled ring_reduce_scatter_minimal_async_reader/8790025947049359276/ in 473 ms (build.cpp:1113)
+2026-10-11 22:14:47.521 | info     |    BuildKernels | compiled ring_reduce_scatter_minimal_async_reader/4062997851782845825/ in 479 ms (build.cpp:1113)
+2026-10-11 22:14:47.522 | info     |    BuildKernels | compiled ring_reduce_scatter_minimal_async_reader/17527871622940641164/ in 475 ms (build.cpp:1113)
+2026-10-11 22:14:47.532 | info     |    BuildKernels | compiled ring_reduce_scatter_minimal_async_reader/11864796641147592096/ in 488 ms (build.cpp:1113)
+2026-10-11 22:14:48.133 | info     |    BuildKernels | compiled ring_reduce_scatter_minimal_async_writer/11649715731182393577/ in 1090 ms (build.cpp:1113)
+2026-10-11 22:14:48.135 | info     |    BuildKernels | compiled ring_reduce_scatter_minimal_async_writer/14980348925352706725/ in 1091 ms (build.cpp:1113)
+2026-10-11 22:14:48.150 | info     |    BuildKernels | compiled ring_reduce_scatter_minimal_async_writer/16153157924631103582/ in 1102 ms (build.cpp:1113)
+2026-10-11 22:14:48.157 | info     |    BuildKernels | compiled ring_reduce_scatter_minimal_async_writer/1430450604897665552/ in 1114 ms (build.cpp:1113)
+2026-10-11 22:14:48.906 | info     |    BuildKernels | compiled minimal_default_reader/8296338964639936384/ in 374 ms (build.cpp:1113)
+2026-10-11 22:14:48.913 | info     |    BuildKernels | compiled minimal_default_reader/15537054661766941449/ in 381 ms (build.cpp:1113)
+2026-10-11 22:14:48.913 | info     |    BuildKernels | compiled minimal_default_reader/1911194011598333133/ in 380 ms (build.cpp:1113)
+2026-10-11 22:14:48.913 | info     |    BuildKernels | compiled minimal_default_reader/13456355377114842087/ in 379 ms (build.cpp:1113)
+2026-10-11 22:14:48.913 | info     |    BuildKernels | compiled minimal_default_reader/4989771214894169284/ in 381 ms (build.cpp:1113)
+2026-10-11 22:14:48.914 | info     |    BuildKernels | compiled minimal_default_reader/8522351254533740296/ in 383 ms (build.cpp:1113)
+2026-10-11 22:14:48.919 | info     |    BuildKernels | compiled minimal_default_reader/8295748470826760602/ in 386 ms (build.cpp:1113)
+2026-10-11 22:14:48.921 | info     |    BuildKernels | compiled minimal_default_reader/3617964163155623360/ in 389 ms (build.cpp:1113)
+[t288] process wall 370 s
+T288_EXIT=124
+blx01: broker up, device not held
+Job 758 queued (position: 1)
+Log: /var/log/tt-device-broker/2026-10-11_222217_758.log
+job=758
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 758 | grep -q ^Status: && ! tt-device-mcp status -j 758 | grep -qiE "^Status: +(running|queued|pending)"'
+2026-10-11T22:22:17Z on-s0: job 758 submitted
+Job:     758
+Owner:   smarton
+Status:  failed
+Command: env T288_ONCE=1 T400_SEED=0 T400_REPLAYS=2 T288_PY_TIMEOUT=370 T286_WARM_DEADLINE_S=300 T286_WARM_LATE_S=300 T286_SKIP_VAE_WARM=1 bash /var/tmp/fasth3/t400/run400.sh on-s0 on
+Exit:    1
+Runtime: 338.0s
+Log:     /var/log/tt-device-broker/2026-10-11_222217_758.log
+2026-10-11T22:29:21Z on-s0: job 758 status: failed
+2026-10-11T22:29:21Z on-s0: try 2 ended 'failed'
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+- generated xml file: /var/tmp/fasth3/t400/b/generated/test_reports/most_recent_tests.xml -
+============================= slowest 25 durations =============================
+308.92s call     models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py::test_turbo_end_to_end[blackhole-4x8-5s]
+8.13s setup    models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py::test_turbo_end_to_end[blackhole-4x8-5s]
+0.03s teardown models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py::test_turbo_end_to_end[blackhole-4x8-5s]
+=========================== short test summary info ============================
+FAILED models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py::test_turbo_end_to_end[blackhole-4x8-5s] - RuntimeError: [t286] warm deadline 300 s passed in Warming vision merge sequence lengths
+=========== 1 failed, 8 deselected, 2 warnings in 317.31s (0:05:17) ============
+sys:1: DeprecationWarning: builtin type swigvarlink has no __module__ attribute
+2026-10-11 22:28:52.454 | info     |    BuildKernels | JIT cache stats: 4182/5357 hits (78.1%) [4182 cached, 104047 build-once dedup, 0 merged artifacts, 0 merged genfiles] (build_cache_telemetry.cpp:268)
+2026-10-11 22:28:52.454 | info     |    BuildKernels | JIT telemetry: 43 registered TelemetryTokens (build_cache_telemetry.cpp:325)
+2026-10-11 22:28:52.809 | info     |          Device | Closing user mode device drivers (tt_cluster.cpp:519)
+2026-10-11 22:28:52.809 | info     |             UMD | Closing devices in cluster (cluster.cpp:1319)
+2026-10-11 22:28:55.589 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1329)
+2026-10-11 22:28:55.590 | info     |             UMD | Cluster destructor started. (cluster.cpp:1050)
+2026-10-11 22:28:55.590 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1063)
+[t288] process wall 330 s
+T288_EXIT=1
+2026-10-11T22:29:21Z on-s0: SKIP after 2 tries
+blx01: broker up, device not held
+Job 760 queued (position: 0)
+Log: /var/log/tt-device-broker/2026-10-11_223128_760.log
+job=760
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 760 | grep -q ^Status: && ! tt-device-mcp status -j 760 | grep -qiE "^Status: +(running|queued|pending)"'
+2026-10-11T22:31:28Z off-s1: job 760 submitted
+Job:     760
+Owner:   smarton
+Status:  failed
+Command: env T288_ONCE=1 T400_SEED=1 T400_REPLAYS=2 T288_PY_TIMEOUT=370 T286_WARM_DEADLINE_S=300 T286_WARM_LATE_S=300 T286_SKIP_VAE_WARM=1 bash /var/tmp/fasth3/t400/run400.sh off-s1 off
+Exit:    1
+Runtime: 325.0s
+Log:     /var/log/tt-device-broker/2026-10-11_223128_760.log
+2026-10-11T22:37:02Z off-s1: job 760 status: failed
+2026-10-11T22:37:02Z off-s1: try 1 ended 'failed'
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+- generated xml file: /var/tmp/fasth3/t400/b/generated/test_reports/most_recent_tests.xml -
+============================= slowest 25 durations =============================
+292.02s call     models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py::test_turbo_end_to_end[blackhole-4x8-5s]
+8.60s setup    models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py::test_turbo_end_to_end[blackhole-4x8-5s]
+0.52s teardown models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py::test_turbo_end_to_end[blackhole-4x8-5s]
+=========================== short test summary info ============================
+FAILED models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py::test_turbo_end_to_end[blackhole-4x8-5s] - RuntimeError: [t286] warm deadline 300 s passed in Denoising
+=========== 1 failed, 8 deselected, 2 warnings in 301.31s (0:05:01) ============
+sys:1: DeprecationWarning: builtin type swigvarlink has no __module__ attribute
+2026-10-11 22:36:44.556 | info     |    BuildKernels | JIT cache stats: 5369/6322 hits (84.9%) [5369 cached, 108894 build-once dedup, 0 merged artifacts, 0 merged genfiles] (build_cache_telemetry.cpp:268)
+2026-10-11 22:36:44.556 | info     |    BuildKernels | JIT telemetry: 43 registered TelemetryTokens (build_cache_telemetry.cpp:325)
+2026-10-11 22:36:44.957 | info     |          Device | Closing user mode device drivers (tt_cluster.cpp:519)
+2026-10-11 22:36:44.957 | info     |             UMD | Closing devices in cluster (cluster.cpp:1319)
+2026-10-11 22:36:47.422 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1329)
+2026-10-11 22:36:47.423 | info     |             UMD | Cluster destructor started. (cluster.cpp:1050)
+2026-10-11 22:36:47.423 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1063)
+[t288] process wall 316 s
+T288_EXIT=1
+blx01: broker up, device not held
+lint: ERROR / on g15blx01 is 89% used (cap 88%): free space before any device job
+lint: refused; fix the problems above before launching
+2026-10-11T22:39:07Z off-s1: try 2 ended 'submit-rc2'
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+- generated xml file: /var/tmp/fasth3/t400/b/generated/test_reports/most_recent_tests.xml -
+============================= slowest 25 durations =============================
+292.02s call     models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py::test_turbo_end_to_end[blackhole-4x8-5s]
+8.60s setup    models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py::test_turbo_end_to_end[blackhole-4x8-5s]
+0.52s teardown models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py::test_turbo_end_to_end[blackhole-4x8-5s]
+=========================== short test summary info ============================
+FAILED models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py::test_turbo_end_to_end[blackhole-4x8-5s] - RuntimeError: [t286] warm deadline 300 s passed in Denoising
+=========== 1 failed, 8 deselected, 2 warnings in 301.31s (0:05:01) ============
+sys:1: DeprecationWarning: builtin type swigvarlink has no __module__ attribute
+2026-10-11 22:36:44.556 | info     |    BuildKernels | JIT cache stats: 5369/6322 hits (84.9%) [5369 cached, 108894 build-once dedup, 0 merged artifacts, 0 merged genfiles] (build_cache_telemetry.cpp:268)
+2026-10-11 22:36:44.556 | info     |    BuildKernels | JIT telemetry: 43 registered TelemetryTokens (build_cache_telemetry.cpp:325)
+2026-10-11 22:36:44.957 | info     |          Device | Closing user mode device drivers (tt_cluster.cpp:519)
+2026-10-11 22:36:44.957 | info     |             UMD | Closing devices in cluster (cluster.cpp:1319)
+2026-10-11 22:36:47.422 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1329)
+2026-10-11 22:36:47.423 | info     |             UMD | Cluster destructor started. (cluster.cpp:1050)
+2026-10-11 22:36:47.423 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1063)
+[t288] process wall 316 s
+T288_EXIT=1
+2026-10-11T22:39:07Z off-s1: SKIP after 2 tries
+2026-10-11T22:39:07Z 3 specs skipped in a row: stop
+2026-10-11T22:39:07Z T400_DONE 8
+===== 2026-10-11T22:47:55Z run 1534 restart: freed blx01 / (t272 tree, stale LTX JIT cache); off-s0/on-s0 cold warm-up 520 s, -t 600 =====
