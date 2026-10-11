@@ -25,7 +25,9 @@ export MINIMAX_H3_MODEL_PATH=${T286_MODEL:-$F/models/MiniMax-H3}
 case "$(readlink -f $MINIMAX_H3_MODEL_PATH)" in /mnt/*) echo "[t286] refusing network-fs weights"; exit 4;; esac
 [ -e $MINIMAX_H3_MODEL_PATH/READ_OK ] || { echo "[t286] no READ_OK in $MINIMAX_H3_MODEL_PATH"; exit 4; }
 export MINIMAX_H3_TURBO_LORA_PATH=$F/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16.safetensors
-export MINIMAX_H3_TURBO_KEYFRAME=$F/t209/kf_first.png MINIMAX_H3_TURBO_TASK=fl2va MINIMAX_H3_TURBO_POINT=768p MINIMAX_H3_TURBO_NFE=4
+# FastH3 baseline keyframe (#330/#394): frame 0 of the seed-0 t2va fox clip, matched to CALIBRATED_FOX_PROMPT.
+# The old t209/kf_first.png lake-house frame fought the fox prompt and caused the #314 white swirls.
+export MINIMAX_H3_TURBO_KEYFRAME=${T286_KEYFRAME:-$F/baseline/kf_fox_f0.png} MINIMAX_H3_TURBO_TASK=fl2va MINIMAX_H3_TURBO_POINT=768p MINIMAX_H3_TURBO_NFE=4
 export TT_METAL_CACHE=$F/cache/tt-metal-cache-h3hf TT_DIT_CACHE_DIR=$F/cache/dit-h3hf
 mkdir -p $TT_METAL_CACHE $TT_DIT_CACHE_DIR
 cd $W || exit 3

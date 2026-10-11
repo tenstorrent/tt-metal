@@ -165,3 +165,18 @@ log_pipeline_perf table + "[t286] construction warmup done" from out_{t5,t10}/ru
 ffmpeg still; copy stills+logs to tt-project/baselines/fasth3/. If no PASS: read how far warmup got
 in the last job (it should advance each job) and queue more dl jobs, or trim warmups if a fully warm
 warmup alone exceeds ~330 s.
+
+## Baseline keyframe switched (#394, 2026-10-10 23:10 PDT)
+- run286.sh now uses MINIMAX_H3_TURBO_KEYFRAME=${T286_KEYFRAME:-/var/tmp/fasth3/baseline/kf_fox_f0.png}
+  (fl2va, CALIBRATED_FOX_PROMPT, seed 0 unchanged). Specs' NEEDS point at the same file.
+- kf_fox_f0.png = frame 0 of the #330 seed-0 t2va fox clip (blx01 job 642), 1344x768,
+  md5 6c1be34bbf9d3e4cc1932b2cbca88357. Staged on blx03 and blx01 at /var/tmp/fasth3/baseline/,
+  kept locally at tt-project/baselines/keyframes/kf_fox_f0.png (untracked, >500 KB).
+- Why: t209/kf_first.png (lake house) fought the fox prompt; that caused the white swirls in the
+  #314 baseline (jobs 850/851), not the device (#330).
+- Deployed to blx03 /var/tmp/fasth3/t286/run286.sh (md5 301f2dab...). blx01's
+  /var/tmp/fasth3/t286/run286.sh is a different, older copy and was left alone.
+- Old #314 timings/stills (baselines/fasth3/still_t{5,10}.jpg in worktree t286) used the old keyframe:
+  compare new runs against a fresh run with the new keyframe, not against those stills.
+- tt-project/t288 (HyperFlow adaLN A/B, run288.sh) still uses kf_first.png; left as is so its arms
+  stay comparable. Switch it when that A/B is done.
