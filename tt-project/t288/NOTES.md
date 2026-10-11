@@ -94,3 +94,17 @@ Then requeue off then on (on needs its precomputed-AdaLN cache: a cache-only job
    specs/off.txt (t288-off), specs/on-cache.txt (t288-on-cache), specs/on.txt (t288-on). Wait on t288-on.
 3. Results: out_off/run.log and out_on/run.log "MINIMAX-H3 PERFORMANCE RESULTS" tables, plus
    "outside warm_rungs" lines (there should be none); PSNR/PCC of out_on vs out_off mp4; still frames.
+
+## 2026-10-11 13:55 PDT (run 1510): A/B queued on blx01
+- blx01 /var/tmp/fasth3/t288/b synced to e8a0cee3bfb (warm-pass fix 931b486dce + v1.0 adapter default; python only).
+- Keyframe now the matched baseline: /var/tmp/fasth3/t288/kf_t2va_f0.png (md5 6c1be34b..., = tt-project/t330/mp4).
+  Prompt CALIBRATED_FOX_PROMPT and seed 0 are fixed in the test. HyperFlow 8-step adapter stays set
+  (MINIMAX_H3_TURBO_LORA_PATH), so #397's v1.0 4-step check does not apply to these arms.
+- off/on: -t 590, pytest timeout 560 (fill 4: warmup 287 s + 8 steps at 1.42 s/it; now 3 generations, est ~380 s).
+- setsid wrapper kept: device-lint refuses a job script without it (conflicts with the "no setsid re-exec" update;
+  pytest itself runs under timeout --foreground -k 10, as #376 asked). No per-step 90 s watchdog: the pipeline's
+  between-item warm deadline (360 s) is the only inner guard.
+- Both caches (transformer_precomputed_adaln 38G, minimax-h3-adaln table) were already copied to blx01.
+- Chain: tt-project/t288/chain288.sh off on-cache on (ttp detach chain288, run 1510); log tt-project/t288/chain.log,
+  ends "T288_DONE <rc>". Next: read out_off/out_on run.log perf tables (blx01 /var/tmp/fasth3/t288), PSNR/PCC of the
+  two mp4s, still frame, then clean blx01 outputs.
