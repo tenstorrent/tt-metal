@@ -30,3 +30,19 @@ models/lightx2v-h3-turbo,cache/dit-h3hf,cache/tt-metal-cache-h3hf,t288,t330,t286
   JIT cache /var/tmp/fasth3/cache/tt-metal-cache-h3hf now 3.8G (persists).
 - Fill 2 = blx01 job 628 (same spec), submitted 05:06 UTC. Expect the 7 cached lengths fast, 5 cold (~300 s).
   If it hits the deadline again in a later stage, run fill 3 (each fill keeps its compiled kernels).
+
+## 2026-10-10 22:30 PDT (run 1485)
+- Fill 2 = blx01 job 628 (05:06-05:16 UTC, 579 s): exit 124, killed by run288's own pytest timeout (570 s).
+  Audio decode lengths all 12 warmed (+2180 programs, 5:53, 7 cached ones ~4 s each, 5 cold ~60 s).
+  Then "Warming prompt encoder keyframe layouts 0/3" from 05:13:31 (~394 s in, under the 500 s deadline);
+  its first item was still compiling at 570 s, so the between-items guard never fired.
+- INCIDENT (log): 2026-10-11 05:17:58 UTC, blx01, after our job 628 (smarton). Post-job gate: host-pci,
+  ARC heartbeat, snapshot and eth OK, 0/32 chips off the bus; fabric check UNHEALTHY ("links fine, mesh
+  cannot run a program", job 630). Broker hold 631 + its own recovery; live LTX job 629 queued behind it.
+  Likely cause: the timeout killed python with the mesh open (fill 1, which ended on the clean guard
+  exception, left the box healthy). Evidence dir on blx01: /var/lib/tt-device-broker/health/incidents/20261011T051758Z_unhealthy_none.
+  Lesson: the warm deadline must leave a whole cold item's time (~250 s) before the 570 s kill.
+- Fill 3 spec tt-project/t288/specs/blx01/fill-d300.txt: same as fill but T286_WARM_DEADLINE_S=300.
+  Chain tt-project/t388/chain388b.sh (ttp detach chain388b, run 1485) waits for the broker's recovery to
+  clear, submits, waits; log tt-project/t388/chainb.log, ends "T388B_DONE <rc>".
+- JIT cache 7.8G after fill 2; blx01 / 86% (129G free).
