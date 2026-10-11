@@ -20,3 +20,13 @@ timed out -> one more fill (same spec). Failed -> quote the job log's last 20 li
 
 Cleanup once #288/#330 are done: blx01 /var/tmp/fasth3/{models/MiniMax-H3,models/hyperflow,
 models/lightx2v-h3-turbo,cache/dit-h3hf,cache/tt-metal-cache-h3hf,t288,t330,t286}; blx03 /var/tmp/fasth3/t388.
+
+## 2026-10-10 22:10 PDT (run 1481)
+- Copy done 04:53 UTC, sizes verified equal on both ends (bytes): MiniMax-H3 144051204702, hyperflow 2795360203,
+  lightx2v-h3-turbo 1383677916, dit-h3hf 163070689760. blx01 / after copy 83% (160G free); 22:07 PDT 86% (133G free).
+- Fill 1 = blx01 job 626 (04:53-05:03 UTC, 535 s): failed on our own guard, not a device fault:
+  "RuntimeError: [t286] warm deadline 500 s passed in Warming audio decode lengths". Startup to audio warm 113 s
+  (caches loaded fine, VAE warm 28 s); audio decode lengths cold JIT ~60 s each, 7/12 done. Post-job health OK.
+  JIT cache /var/tmp/fasth3/cache/tt-metal-cache-h3hf now 3.8G (persists).
+- Fill 2 = blx01 job 628 (same spec), submitted 05:06 UTC. Expect the 7 cached lengths fast, 5 cold (~300 s).
+  If it hits the deadline again in a later stage, run fill 3 (each fill keeps its compiled kernels).
