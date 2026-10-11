@@ -15,6 +15,7 @@ from ..wan2_2.bruteforce_conv3d_sweep import (
     prefetch_shard_fits,
     valid_cin,
     valid_cout,
+    vol2col_ring_safe,
 )
 from .bruteforce_conv3d_sweep_ltx import (
     _SWEEP_LAYERS_LTX25_544P_145F_HALO,
@@ -127,3 +128,29 @@ def test_ltx_portrait_upsampler_encoder_layers_key_into_table(name, C_in, C_out,
     assert valid_cin(C_in_block, aligned_channels(C_in), kernel) and valid_cout(C_out_block, C_out)
     assert H_out_block * W_out_block in ((hw_product,) if isinstance(hw_product, int) else hw_product)
     assert T_out_block <= max(1, T - (kT - 1))
+
+
+@pytest.mark.parametrize(
+    "blocking, safe",
+    [
+        ((5, 2, 8), False),
+        ((5, 4, 4), False),
+        ((7, 2, 8), False),
+        ((5, 4, 8), True),
+        ((7, 2, 4), True),
+        ((1, 1, 1), True),
+        ((3, 2, 16), True),
+    ],
+)
+def test_vol2col_ring_safe(blocking, safe):
+    assert vol2col_ring_safe(*blocking) == safe
+
+
+def test_table_blockings_are_ring_safe():
+    assert [k for k, v in _BLOCKINGS.items() if not vol2col_ring_safe(*v[2:])] == []
+
+
+@pytest.mark.parametrize("name, C_in, C_out, T, H, W, key, logical_hw", _SWEEP_LAYERS_LTX25_544P_145F_HALO)
+def test_ltx25_halo_sweep_blockings_are_ring_safe(name, C_in, C_out, T, H, W, key, logical_hw):
+    combos = build_all_blockings(C_in, C_out, (3, 3, 3), H, W, T, max_t_block=8, hw_product=(16, 32, 64))
+    assert combos and all(vol2col_ring_safe(*c[2:]) for c in combos)
