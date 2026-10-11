@@ -1,0 +1,62 @@
+blx01: broker up, device not held
+Job 644 queued (position: 0)
+Log: /var/log/tt-device-broker/2026-10-11_060057_644.log
+job=644
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 644 | grep -q ^Status: && ! tt-device-mcp status -j 644 | grep -qiE "^Status: +(running|queued|pending)"'
+[chain 06:00:57] seed 1 attempt 1: blx01 job 644
+[chain 06:05:30] job 644: failed
+[chain 06:05:31] seed 1 attempt 1 (job 644) did not pass
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+- generated xml file: /var/tmp/fasth3/t288/b/generated/test_reports/most_recent_tests.xml -
+============================= slowest 25 durations =============================
+241.82s call     models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py::test_turbo_end_to_end[blackhole-4x8-5s]
+8.56s setup    models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py::test_turbo_end_to_end[blackhole-4x8-5s]
+0.55s teardown models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py::test_turbo_end_to_end[blackhole-4x8-5s]
+=========================== short test summary info ============================
+FAILED models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py::test_turbo_end_to_end[blackhole-4x8-5s] - RuntimeError: [t286] warm deadline 250 s passed in Denoising
+=========== 1 failed, 8 deselected, 2 warnings in 251.29s (0:04:11) ============
+sys:1: DeprecationWarning: builtin type swigvarlink has no __module__ attribute
+2026-10-11 06:05:21.786 | info     |    BuildKernels | JIT cache stats: 6321/6321 hits (100.0%) [6321 cached, 108914 build-once dedup, 0 merged artifacts, 0 merged genfiles] (build_cache_telemetry.cpp:268)
+2026-10-11 06:05:21.786 | info     |    BuildKernels | JIT telemetry: 33 registered TelemetryTokens (build_cache_telemetry.cpp:325)
+2026-10-11 06:05:22.175 | info     |          Device | Closing user mode device drivers (tt_cluster.cpp:519)
+2026-10-11 06:05:22.175 | info     |             UMD | Closing devices in cluster (cluster.cpp:1319)
+2026-10-11 06:05:24.125 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1329)
+2026-10-11 06:05:24.125 | info     |             UMD | Cluster destructor started. (cluster.cpp:1050)
+2026-10-11 06:05:24.125 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1063)
+[t394] process wall 265 s
+T394_EXIT=1
+blx01 busy: broker gate/recovery in progress:   --          🔧 broker  0s       health-gate/post-job: health check: fabric traffic pass across all links (~45s)
+ttp-heal-key: blx01-broker-gate
+Job 647 queued (position: 2)
+Log: /var/log/tt-device-broker/2026-10-11_060536_647.log
+job=647
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 647 | grep -q ^Status: && ! tt-device-mcp status -j 647 | grep -qiE "^Status: +(running|queued|pending)"'
+[chain 06:05:36] seed 1 attempt 2: blx01 job 647
+[chain 06:10:40] job 647: completed
+[chain 06:10:45] seed 1 done (job 647), outputs copied and deleted on blx01
+blx01: broker up, device not held
+Job 648 queued (position: 0)
+Log: /var/log/tt-device-broker/2026-10-11_061049_648.log
+job=648
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 648 | grep -q ^Status: && ! tt-device-mcp status -j 648 | grep -qiE "^Status: +(running|queued|pending)"'
+[chain 06:10:49] seed 2 attempt 1: blx01 job 648
+[chain 06:14:22] job 648: completed
+[chain 06:14:26] seed 2 done (job 648), outputs copied and deleted on blx01
+blx01: broker up, device not held
+Job 649 queued (position: 0)
+Log: /var/log/tt-device-broker/2026-10-11_061431_649.log
+job=649
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 649 | grep -q ^Status: && ! tt-device-mcp status -j 649 | grep -qiE "^Status: +(running|queued|pending)"'
+[chain 06:14:31] seed 3 attempt 1: blx01 job 649
+[chain 06:18:35] job 649: completed
+[chain 06:18:39] seed 3 done (job 649), outputs copied and deleted on blx01
+blx01: broker up, device not held
+Job 650 queued (position: 0)
+Log: /var/log/tt-device-broker/2026-10-11_061844_650.log
+job=650
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 650 | grep -q ^Status: && ! tt-device-mcp status -j 650 | grep -qiE "^Status: +(running|queued|pending)"'
+[chain 06:18:44] seed 4 attempt 1: blx01 job 650
+[chain 06:22:47] job 650: completed
+[chain 06:22:51] seed 4 done (job 650), outputs copied and deleted on blx01
+T394_CHAIN_DONE 0 06:22:51
