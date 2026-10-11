@@ -1,0 +1,8 @@
+ID=t395-t2va-s4-base
+TASK=t395
+WORKDIR=/var/tmp/fasth3/t395
+ENV=/var/tmp/fasth3/t395/env395.yaml
+CONFIG=h3base-5s-t2va-seed4-50steps
+TIMEOUT=480
+CMD=env T395_SEED=4 T395_STEPS=50 T286_WARM_DEADLINE_S=250 T286_RUNGS=38912 T286_WARM_LATE_S=280 T395_PY_TIMEOUT=450 T286_SKIP_VAE_WARM=1 bash /var/tmp/fasth3/t395/run395.sh t2va_s4_base
+NEEDS=/var/tmp/fasth3/models/MiniMax-H3/READ_OK,/var/tmp/fasth3/t288/b/ttnn/ttnn/_ttnn.so,/var/tmp/fasth3/t286/t286_skipvaewarm.py,/var/tmp/fasth3/t395/test_t395_base_seed.py
