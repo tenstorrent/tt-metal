@@ -55,3 +55,17 @@ models/lightx2v-h3-turbo,cache/dit-h3hf,cache/tt-metal-cache-h3hf,t288,t330,t286
   JIT cache 9.4G; blx01 / 86% (127G free).
 - Fill 4 = same spec, chain388b.sh run as `ttp detach chain388c` (run 1486); log chainb.log, ends T388B_DONE <rc>.
   Next: completed -> hand off done. Guard again in a later stage -> fill 5 (same spec).
+
+## 2026-10-10 22:50 PDT (run 1487) — staging done
+- Fill 4 = blx01 job 639 (05:31-05:38 UTC, 324 s), exit 1. Cold warmup is now complete: audio lengths 47 s
+  (cached), keyframe layouts 36 s, vision merge 2 s, bucket buffers 120320/41984, 12 audio traces;
+  "[t286] construction warmup done at 287 s", then an 8-step denoise at 1.42 s/it (clamped clock, relative).
+  It then failed in the test, not the device: first error line
+  "E ValueError: this adapter samples a fixed 9-point grid (8 forwards); num_inference_steps=3 cannot be honoured".
+  Cause: common_av.run_warm_generation (ba23bc2e27, line 492) forces num_inference_steps=3 for its quiet
+  warm pass; the hyperflow adapter (MiniMaxH3HyperFlow.assert_forwards, pipeline_minimax_h3_turbo.py:237)
+  refuses any count but 9. Every #288 arm (POINT=hyperflow, NFE=8) hits this; it is a bug on
+  ttp/t288-adaln-ab, not a staging issue. #330 uses the lightx2v 4-step adapter (NFE=4), likely unaffected.
+- Post-job gate all OK, fabric healthy. JIT cache 11G; blx01 / 86% (126G free).
+- No more fills needed. Fix the warm-pass step count on ttp/t288-adaln-ab (pass the caller's steps, or None
+  for fixed-grid adapters), pull it into /var/tmp/fasth3/t288/b, then run the #288 arms.
