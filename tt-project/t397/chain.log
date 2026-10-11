@@ -1,0 +1,34 @@
+[chain 06:54:54] staged job files in /var/tmp/fasth3/t397
+blx01: broker up, device not held
+Job 655 queued (position: 0)
+Log: /var/log/tt-device-broker/2026-10-11_065458_655.log
+job=655
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 655 | grep -q ^Status: && ! tt-device-mcp status -j 655 | grep -qiE "^Status: +(running|queued|pending)"'
+[chain 06:54:59] seed 0 attempt 1: blx01 job 655
+[chain 06:59:02] job 655: completed
+[chain 06:59:06] seed 0 done (job 655), outputs copied and deleted on blx01
+blx01: broker up, device not held
+Job 656 queued (position: 0)
+Log: /var/log/tt-device-broker/2026-10-11_065911_656.log
+job=656
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 656 | grep -q ^Status: && ! tt-device-mcp status -j 656 | grep -qiE "^Status: +(running|queued|pending)"'
+[chain 06:59:11] seed 1 attempt 1: blx01 job 656
+[chain 07:03:14] job 656: completed
+[chain 07:03:19] seed 1 done (job 656), outputs copied and deleted on blx01
+blx01: broker up, device not held
+Job 657 queued (position: 0)
+Log: /var/log/tt-device-broker/2026-10-11_070323_657.log
+job=657
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 657 | grep -q ^Status: && ! tt-device-mcp status -j 657 | grep -qiE "^Status: +(running|queued|pending)"'
+[chain 07:03:23] seed 2 attempt 1: blx01 job 657
+[chain 07:07:26] job 657: completed
+[chain 07:07:31] seed 2 done (job 657), outputs copied and deleted on blx01
+blx01: broker up, device not held
+Job 658 queued (position: 0)
+Log: /var/log/tt-device-broker/2026-10-11_070735_658.log
+job=658
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 658 | grep -q ^Status: && ! tt-device-mcp status -j 658 | grep -qiE "^Status: +(running|queued|pending)"'
+[chain 07:07:35] seed 3 attempt 1: blx01 job 658
+[chain 07:11:39] job 658: completed
+[chain 07:11:44] seed 3 done (job 658), outputs copied and deleted on blx01
+T397_CHAIN_DONE 0 07:11:44

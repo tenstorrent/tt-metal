@@ -15,3 +15,21 @@ the build on blx01) test_pipeline_turbo_minimax_h3.py:148 skips when MINIMAX_H3_
 Local ttp/t288-adaln-ab (f7266236d90) is behind origin (fast-forward). ttp/t286-fasth3-baseline (0b22be8499c) is not an
 ancestor of 931b486dce7. Plan: a fresh worktree from origin/ttp/t288-adaln-ab; when the env is unset, fall back to the v1.0
 file name (repo lightx2v/Minimax-h3-Turbo) and log which adapter was bound.
+
+## Result (2026-10-11 00:25 PDT)
+Chain done, rc 0, no drops, no retries. blx01 jobs: seed 0 = 655, seed 1 = 656, seed 2 = 657, seed 3 = 658
+(each completed, PASSED, about 4 min; log shows the v1.0 file bound, 208 targets, strength 1, shift 6/3).
+Denoise 5.18 s / pipeline 6.72 s on seed 0 (900 MHz clamp, relative only).
+Verdict, all four seeds: one fox in every sampled frame, no ghost or double.
+- Seed 0: no translucent ghost at 2.5 s or 4.5 s; stills/scan_s0_v10.jpg covers every frame-step in 2.2-2.8 s and 4.2-4.8 s.
+- Seeds 1-3 vs v1.2 (t394): stills/cmp_s{1,2,3}_v12_top_v10_bottom.jpg (top v1.2, bottom v1.0). v1.0 changes the scene
+  (front-on walk past backlit brush or pines, instead of side-on on open snow) as on seed 4; no defects seen.
+  Small orange puffs (lit breath or snow spray) appear near the fox in some frames, as in t396 seed 4.
+Sheets: stills/sheet_s{0..3}_v10.jpg (0/1.5/2.5/3.5/4.5 s). mp4s in mp4/ (git-ignored).
+Default change: e8a0cee3bfb on ttp/t288-adaln-ab (fast-forward from 931b486dce7, pushed) and ttp/t397-turbo-v10-default
+(worktree tt-project/worktrees/t397). The 768p Turbo test now resolves TURBO_DEFAULT_ADAPTER (v1.0) from the HF cache
+when MINIMAX_H3_TURBO_LORA_PATH is unset; host unit tests 10/10 pass. Device run of the new default path not done
+(behaviour with the env var set is unchanged, which is how all jobs above ran).
+Cleanup: v1.0 copied to g15blx02 ~/fasth3/models/lightx2v-h3-turbo/ (md5 8055a4c2... matches), then deleted on blx01 with
+its HF .cache metadata; /var/tmp/fasth3/t397 deleted; per-seed outputs were deleted by the chain after md5-checked copies.
+v1.2 is still on blx01 (not ours to drop in this task).
