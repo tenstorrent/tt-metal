@@ -1,11 +1,18 @@
 #!/bin/bash
 # t288: one broker job running the Turbo e2e test (test_pipeline_turbo_minimax_h3.py) under the
 # HyperFlow 8-step adapter, fl2va, 5 s, 4x8, with AdaLN precomputed (arm on) or on device (arm off).
-# Args: <tag> <on|off> [cache]. Code: ~/fasth3/t286 at ttp/t288-adaln-ab (python-only on the t286 build).
+# Args: <tag> <on|off> [cache]. Code: ttp/t288-adaln-ab (python-only on the t286 build): blx03 ~/fasth3/t286,
+# blx01 /var/tmp/fasth3/t288/b (its /home is full, so everything lives under /var/tmp/fasth3 there).
 # "cache" (or T288_CACHE_ONLY=1) builds the pipeline without warmup or generation: it writes the
 # arm's transformer weight cache (and, for on, the precomputed AdaLN table) so the timed job is warm.
 set -o pipefail
-F=/var/tmp/fasth3; T=$F/t288; W=${T288_W:-/home/smarton/fasth3/t286}
+F=/var/tmp/fasth3; T=$F/t288
+case $(hostname -s) in
+  g15blx01) W=${T288_W:-$F/t288/b}; VENV=${T288_VENV:-$F/t48/python_env}
+            ROOT_MAX=${T288_ROOT_MAX:-88}; FOOT_MAX=${T288_FOOT_MAX:-450}; FOOT="$F" ;;
+  *)        W=${T288_W:-/home/smarton/fasth3/t286}; VENV=${T288_VENV:-/home/smarton/fasth3/tt-metal/python_env}
+            ROOT_MAX=${T288_ROOT_MAX:-85}; FOOT_MAX=${T288_FOOT_MAX:-200}; FOOT="$T $F/cache/dit-h3hf $F/cache/tt-metal-cache-h3hf" ;;
+esac
 # Run the work in its own process group and kill the whole group on exit or signal, so no pytest
 # child outlives the broker job.
 if [ -z "$T288_INNER" ]; then
@@ -19,10 +26,10 @@ case $ARM in on) PRE=1;; off) PRE=0;; *) echo "[t288] arm must be on or off"; ex
 case $MODE in cache) CACHE_ONLY=1;; "") CACHE_ONLY=${T288_CACHE_ONLY:-0};; *) echo "[t288] mode must be cache or empty"; exit 2;; esac
 # T288_ONCE=1: this tag already passed in an earlier job, so a queued repeat exits before the device.
 [ "${T288_ONCE:-0}" = 1 ] && [ -e $T/out_$TAG/PASS ] && { echo "[t288] $TAG already passed"; exit 0; }
-# Stop before any large write if / is too full (blx03 cap 85%) or our outputs and caches have grown
-# past T288_FOOT_MAX GB (the on arm adds a precomputed-AdaLN transformer cache).
-use=$(df --output=pcent / | tail -1 | tr -dc 0-9); [ "$use" -le ${T288_ROOT_MAX:-85} ] || { echo "[t288] / at $use%"; exit 5; }
-gb=$(timeout 60 du -csxBG $T $F/cache/dit-h3hf $F/cache/tt-metal-cache-h3hf 2>/dev/null | tail -1 | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le ${T288_FOOT_MAX:-200} ] || { echo "[t288] footprint ${gb}G"; exit 5; }
+# Stop before any large write if / is too full or our outputs and caches have grown past the box's cap
+# (the on arm adds a precomputed-AdaLN transformer cache).
+use=$(df --output=pcent / | tail -1 | tr -dc 0-9); [ "$use" -le $ROOT_MAX ] || { echo "[t288] / at $use%"; exit 5; }
+gb=$(timeout 120 du -csxBG $FOOT 2>/dev/null | tail -1 | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le $FOOT_MAX ] || { echo "[t288] footprint ${gb}G"; exit 5; }
 OUT=$T/out_$TAG; mkdir -p $OUT $F/tmp
 export HOME=$F/home XDG_CACHE_HOME=$F/home/.cache TMPDIR=$F/tmp TORCH_HOME=$F/home/.cache/torch HF_HOME=$F/home/.cache/huggingface HF_HUB_OFFLINE=1
 # Weights must be on local disk, checked readable before submit (never /mnt or other network fs).
@@ -47,12 +54,13 @@ cd $W || exit 3
 # Without the warm-scope flags (ttp/t288-adaln-ab 22fcacb6b19) the warm walks 26 rungs and 28 layouts
 # and passes 400 s at the 900 MHz clamp (jobs 853/855/857), so refuse older code before the device.
 grep -q MINIMAX_H3_TURBO_WARM_RUNGS models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py || { echo "[t288] $W lacks the warm-scope flags"; exit 3; }
-source ${T288_VENV:-/home/smarton/fasth3/tt-metal/python_env}/bin/activate || exit 3
+source $VENV/bin/activate || exit 3
 # t286_skipvaewarm.py (in $F/t286): warm only this test's VAE canvases, with a warmup deadline.
 export TT_METAL_HOME=$W PYTHONPATH=$W:$W/ttnn:$W/tools:$F/t286
 P=""; [ "${T286_SKIP_VAE_WARM:-0}" = 1 ] && P="-p t286_skipvaewarm"
 MP4=$HOME/h3_turbo_artifacts/fl2va_turbo_1344x768_5s_8fwd.mp4; rm -f $MP4
-CMD="python -u -m pytest -sv -p no:cacheprovider $P models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py -k '5s and 4x8 and not 15s and not 4x32 and not WH'"
+# Ends pytest before the broker's -t (default for -t 450; pass -t minus 30 for longer jobs).
+CMD="timeout --foreground -k 10 ${T288_PY_TIMEOUT:-420} python -u -m pytest -sv -p no:cacheprovider $P models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py -k '5s and 4x8 and not 15s and not 4x32 and not WH'"
 echo "[t288] host=$(hostname) commit=$(git -C $W rev-parse HEAD) tag=$TAG arm=$ARM cache_only=$CACHE_ONLY job=${TTP_RUNNER_JOB:-} $(date -u '+%F %T') UTC" | tee $OUT/run.log
 echo "[t288] cmd: $CMD" | tee -a $OUT/run.log
 env | grep -E '^(MINIMAX|TT_|T286_)' | sort >> $OUT/run.log

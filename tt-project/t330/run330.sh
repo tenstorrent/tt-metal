@@ -2,7 +2,14 @@
 # t330: one broker job running the unmodified Turbo e2e test (test_pipeline_turbo_minimax_h3.py) on
 # the t286 build, 4x8, 4-step, seed 0, fox prompt. Args: <tag> <duration 5|10> <task t2va|fl2va> [keyframe png].
 set -o pipefail
-F=/var/tmp/fasth3; T=$F/t286; O=$F/t330; W=${T286_W:-/home/smarton/fasth3/t286}
+F=/var/tmp/fasth3; T=$F/t286; O=$F/t330
+# blx01's /home is full, so its tree (t286 build plus the Python-only t288 commits) lives under /var/tmp/fasth3.
+case $(hostname -s) in
+  g15blx01) W=${T286_W:-$F/t288/b}; VENV=${T286_VENV:-$F/t48/python_env}
+            ROOT_MAX=${T286_ROOT_MAX:-88}; FOOT_MAX=${T286_FOOT_MAX:-450}; FOOT="$F" ;;
+  *)        W=${T286_W:-/home/smarton/fasth3/t286}; VENV=${T286_VENV:-/home/smarton/fasth3/tt-metal/python_env}
+            ROOT_MAX=${T286_ROOT_MAX:-85}; FOOT_MAX=${T286_FOOT_MAX:-140}; FOOT="$T $O $F/cache/dit-h3hf $F/cache/tt-metal-cache-h3hf" ;;
+esac
 # Run the work in its own process group and kill the whole group on exit or signal, so no pytest
 # child outlives the broker job.
 if [ -z "$T330_INNER" ]; then
@@ -16,8 +23,8 @@ TAG=${1:?tag}; DUR=${2:?duration}; TASK=${3:?task}; KF=${4:-}
 OUT=$O/out_$TAG
 [ -e $OUT/PASS ] && { echo "[t330] $TAG already passed"; exit 0; }
 # Stop before any large write if / is too full or our outputs and caches have grown too large.
-use=$(df --output=pcent / | tail -1 | tr -dc 0-9); [ "$use" -le ${T286_ROOT_MAX:-85} ] || { echo "[t330] / at $use%"; exit 5; }
-gb=$(timeout 60 du -csxBG $T $O $F/cache/dit-h3hf $F/cache/tt-metal-cache-h3hf 2>/dev/null | tail -1 | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le ${T286_FOOT_MAX:-140} ] || { echo "[t330] footprint ${gb}G"; exit 5; }
+use=$(df --output=pcent / | tail -1 | tr -dc 0-9); [ "$use" -le $ROOT_MAX ] || { echo "[t330] / at $use%"; exit 5; }
+gb=$(timeout 120 du -csxBG $FOOT 2>/dev/null | tail -1 | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le $FOOT_MAX ] || { echo "[t330] footprint ${gb}G"; exit 5; }
 mkdir -p $OUT $F/tmp
 export HOME=$F/home XDG_CACHE_HOME=$F/home/.cache TMPDIR=$F/tmp TORCH_HOME=$F/home/.cache/torch HF_HOME=$F/home/.cache/huggingface HF_HUB_OFFLINE=1
 # Weights must be on local disk, checked readable before submit (never /mnt or other network fs).
@@ -31,10 +38,11 @@ unset MINIMAX_H3_TURBO_KEYFRAME; [ -n "$KF" ] && export MINIMAX_H3_TURBO_KEYFRAM
 export TT_METAL_CACHE=$F/cache/tt-metal-cache-h3hf TT_DIT_CACHE_DIR=$F/cache/dit-h3hf
 mkdir -p $TT_METAL_CACHE $TT_DIT_CACHE_DIR
 cd $W || exit 3
-source ${T286_VENV:-/home/smarton/fasth3/tt-metal/python_env}/bin/activate
+source $VENV/bin/activate || exit 3
 export TT_METAL_HOME=$W PYTHONPATH=$W:$W/ttnn:$W/tools:$T
 K="${DUR}s and 4x8 and not 15s and not 4x32 and not WH"
-CMD="python -u -m pytest -sv -p no:cacheprovider -p t286_skipvaewarm models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py -k '$K'"
+# Ends pytest before the broker's -t (default for -t 450).
+CMD="timeout --foreground -k 10 ${T330_PY_TIMEOUT:-420} python -u -m pytest -sv -p no:cacheprovider -p t286_skipvaewarm models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py -k '$K'"
 echo "[t330] host=$(hostname) commit=$(git -C $W rev-parse HEAD) tag=$TAG dur=$DUR task=$TASK kf=${KF:-none} job=${TTP_RUNNER_JOB:-} $(date -u '+%F %T') UTC" | tee $OUT/run.log
 echo "[t330] cmd: $CMD" | tee -a $OUT/run.log
 env | grep -E '^(MINIMAX|TT_)' | sort >> $OUT/run.log
