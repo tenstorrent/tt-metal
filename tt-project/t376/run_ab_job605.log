@@ -1,0 +1,901 @@
+[t376] start ab {(4, 8, 128, 48, (3, 3, 3), 147, 68, 60): (128, 64, 5, 2, 16), (4, 8, 128, 128, (3, 3, 3), 147, 68, 60): (128, 64, 5, 4, 8)} 2026-10-11T00:27:57Z host g15blx01
+2026-10-11 00:28:00.873 | DEBUG    | ttnn:<module>:45 - Initial ttnn.CONFIG:
+Config{cache_path=/var/tmp/fasth3/home/.cache/ttnn,model_cache_path=/var/tmp/fasth3/home/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_graph_python_stack_traces=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,std::nullopt}
+2026-10-11 00:28:02.150 | INFO     | models.tt_dit.tests.conftest:<module>:196 - Setting torch num_threads to 64
+============================= test session starts ==============================
+platform linux -- Python 3.10.19, pytest-9.0.3, pluggy-1.6.0 -- /var/tmp/fasth3/t48/python_env/bin/python
+benchmark: 5.2.3 (defaults: timer=time.perf_counter disable_gc=False min_rounds=5 min_time=0.000005 max_time=1.0 calibration_precision=10 warmup=False warmup_iterations=100000)
+rootdir: /var/tmp/fasth3/t376/b
+configfile: pytest.ini
+plugins: timeout-2.4.0, split-0.11.0, repeat-0.9.4, cov-7.0.0, anyio-4.15.1, github-actions-annotate-failures-0.3.0, benchmark-5.2.3, dash-2.15.0
+timeout: 540.0s
+timeout method: signal
+timeout func_only: False
+collecting ... collected 1 item
+
+models/tt_dit/tests/models/ltx/test_vae_ltx_blk_ab_4x8.py::test_vae_ltx_blk_ab_4x8[blackhole-mesh_device0-device_params0] 2026-10-11 00:28:02.452 | info     |          Device | Opening user mode device driver (tt_cluster.cpp:223)
+2026-10-11 00:28:02.452 | info     |             UMD | Cluster constructor started. (cluster.cpp:405)
+2026-10-11 00:28:02.474 | info     |             UMD | Creating TopologyDiscovery for architecture: blackhole (topology_discovery.cpp:131)
+2026-10-11 00:28:02.474 | info     |             UMD | Starting topology discovery. (topology_discovery.cpp:150)
+2026-10-11 00:28:02.605 | info     |             UMD | Established firmware bundle version: 19.15.0 (topology_discovery.cpp:654)
+2026-10-11 00:28:02.611 | info     |             UMD | Completed topology discovery. (topology_discovery.cpp:154)
+2026-10-11 00:28:02.723 | info     |             UMD | Opening local chip ids/PCIe ids: {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31}/[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31, 16, 17, 18, 19, 20, 21, 22, 23] and remote chip ids {} (cluster.cpp:172)
+2026-10-11 00:28:02.723 | info     |             UMD | IOMMU: disabled (cluster.cpp:146)
+2026-10-11 00:28:02.723 | info     |             UMD | KMD version: 2.11.0 (cluster.cpp:149)
+2026-10-11 00:28:02.723 | info     |             UMD | Cluster constructor completed. (cluster.cpp:719)
+2026-10-11 00:28:02.757 | info     |             UMD | Starting devices in cluster (cluster.cpp:1305)
+2026-10-11 00:28:03.004 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 49.892974853515625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-11 00:28:03.204 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 52.520538330078125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-11 00:28:03.405 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 48.739410400390625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-11 00:28:03.605 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 52.712799072265625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-11 00:28:03.805 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 51.174713134765625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-11 00:28:04.006 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 48.675323486328125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-11 00:28:04.206 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 53.738189697265625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-11 00:28:04.406 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 52.456451416015625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-11 00:28:04.606 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 49.572540283203125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-11 00:28:04.807 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 51.559234619140625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-11 00:28:05.007 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 49.572540283203125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-11 00:28:05.207 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 49.380279541015625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-11 00:28:05.407 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 53.097320556640625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-11 00:28:05.608 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 49.059844970703125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-11 00:28:05.808 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 52.071929931640625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-11 00:28:06.008 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 53.674102783203125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-11 00:28:06.208 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 51.751495361328125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-11 00:28:06.409 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 49.764801025390625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-11 00:28:06.609 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 49.059844970703125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-11 00:28:06.809 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 51.623321533203125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-11 00:28:07.009 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 47.009063720703125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-11 00:28:07.209 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 48.675323486328125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-11 00:28:07.410 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 52.969146728515625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-11 00:28:07.610 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 48.354888916015625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-11 00:28:07.811 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 50.662017822265625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-11 00:28:08.011 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 51.495147705078125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-11 00:28:08.211 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 49.188018798828125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-11 00:28:08.412 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 50.918365478515625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-11 00:28:08.613 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 50.277496337890625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-11 00:28:08.813 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 51.110626220703125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-11 00:28:09.013 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 52.520538330078125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-11 00:28:09.214 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 50.854278564453125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-11 00:28:09.214 | info     |             UMD | Starting devices in cluster completed. (cluster.cpp:1314)
+2026-10-11 00:28:09.309 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:439)
+2026-10-11 00:28:09.309 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:501)
+2026-10-11 00:28:09.348 | info     |          Fabric | Logical multi-mesh adjacency: intermesh degree histogram {0:1}; intra-mesh degree histograms mesh0 {2:4, 3:16, 4:12} (topology_mapper_utils.cpp:3190)
+2026-10-11 00:28:09.348 | info     |          Fabric | Physical multi-mesh adjacency: intermesh degree histogram {0:1}; intra-mesh degree histograms mesh0 {4:32} (topology_mapper_utils.cpp:3198)
+2026-10-11 00:28:09.354 | INFO     | conftest:mesh_device:650 - No trace region size for (4, 8)
+2026-10-11 00:28:09.355 | info     |           Metal | Fabric config changed from FabricConfig::DISABLED to FabricConfig::FABRIC_1D, reinitializing control plane (metal_env.cpp:335)
+2026-10-11 00:28:09.355 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:439)
+2026-10-11 00:28:09.355 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:501)
+2026-10-11 00:28:09.382 | info     |          Fabric | Logical multi-mesh adjacency: intermesh degree histogram {0:1}; intra-mesh degree histograms mesh0 {2:4, 3:16, 4:12} (topology_mapper_utils.cpp:3190)
+2026-10-11 00:28:09.382 | info     |          Fabric | Physical multi-mesh adjacency: intermesh degree histogram {0:1}; intra-mesh degree histograms mesh0 {4:32} (topology_mapper_utils.cpp:3198)
+2026-10-11 00:28:10.193 | warning  |           Metal | Failed to create shared memory /tt_device_7987323219243235790_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-11 00:28:10.194 | warning  |           Metal | Failed to create shared memory /tt_device_5852850894824359047_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-11 00:28:10.194 | warning  |           Metal | Failed to create shared memory /tt_device_5289323809530442173_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-11 00:28:10.194 | warning  |           Metal | Failed to create shared memory /tt_device_2140361422826815101_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-11 00:28:10.194 | warning  |           Metal | Failed to create shared memory /tt_device_2490318166664904631_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-11 00:28:10.195 | warning  |           Metal | Failed to create shared memory /tt_device_2337385936412545560_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-11 00:28:10.195 | warning  |           Metal | Failed to create shared memory /tt_device_2693824347736688345_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-11 00:28:10.195 | warning  |           Metal | Failed to create shared memory /tt_device_13061284983621005418_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-11 00:28:10.195 | warning  |           Metal | Failed to create shared memory /tt_device_17516611957009563041_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-11 00:28:10.196 | warning  |           Metal | Failed to create shared memory /tt_device_7691932081090118572_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-11 00:28:10.196 | warning  |           Metal | Failed to create shared memory /tt_device_15328992972022447826_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-11 00:28:10.196 | warning  |           Metal | Failed to create shared memory /tt_device_17871450125770813819_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-11 00:28:10.196 | warning  |           Metal | Failed to create shared memory /tt_device_10590000977558091718_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-11 00:28:10.196 | warning  |           Metal | Failed to create shared memory /tt_device_17309516618834576542_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-11 00:28:10.197 | warning  |           Metal | Failed to create shared memory /tt_device_3712418579317434306_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-11 00:28:10.197 | warning  |           Metal | Failed to create shared memory /tt_device_8532089653804000921_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-11 00:28:10.197 | warning  |           Metal | Failed to create shared memory /tt_device_13805777771611706594_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-11 00:28:10.197 | warning  |           Metal | Failed to create shared memory /tt_device_1376518536784308788_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-11 00:28:10.197 | warning  |           Metal | Failed to create shared memory /tt_device_6164447563418800190_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-11 00:28:10.198 | warning  |           Metal | Failed to create shared memory /tt_device_8602280185256423817_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-11 00:28:10.198 | warning  |           Metal | Failed to create shared memory /tt_device_1264434834976107325_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-11 00:28:10.198 | warning  |           Metal | Failed to create shared memory /tt_device_14473282280201691324_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-11 00:28:10.199 | warning  |           Metal | Failed to create shared memory /tt_device_8096580279616919496_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-11 00:28:10.199 | warning  |           Metal | Failed to create shared memory /tt_device_244971260684719129_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-11 00:28:10.200 | warning  |           Metal | Failed to create shared memory /tt_device_12873465740093535752_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-11 00:28:10.200 | warning  |           Metal | Failed to create shared memory /tt_device_11286909251055038287_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-11 00:28:10.201 | warning  |           Metal | Failed to create shared memory /tt_device_18392966922360723107_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-11 00:28:10.201 | warning  |           Metal | Failed to create shared memory /tt_device_13067805327561268112_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-11 00:28:10.202 | warning  |           Metal | Failed to create shared memory /tt_device_1651813602821454919_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-11 00:28:10.202 | warning  |           Metal | Failed to create shared memory /tt_device_1871540970055882014_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-11 00:28:10.202 | warning  |           Metal | Failed to create shared memory /tt_device_7084529680144901978_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-11 00:28:10.203 | warning  |           Metal | Failed to create shared memory /tt_device_7666123230497465830_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-11 00:28:10.333 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:320)
+2026-10-11 00:28:10.754 | info     |           Metal | Fabric initialized on 32 devices (fabric_firmware_initializer.cpp:467)
+2026-10-11 00:28:10.754 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_1D (fabric_firmware_initializer.cpp:337)
+2026-10-11 00:28:10.961 | DEBUG    | conftest:mesh_device:668 - multidevice with 32 devices is created
+2026-10-11 00:28:12.044 | info     |    BuildKernels | compiled reader_permute_interleaved_rm_blocked_generic/6502066218657508671/ in 535 ms (build.cpp:1113)
+2026-10-11 00:28:12.065 | info     |    BuildKernels | compiled writer_permute_interleaved_rm_blocked_generic/3080880265564077844/ in 557 ms (build.cpp:1113)
+2026-10-11 00:28:12.144 | info     |    BuildKernels | compiled transpose_xw_rm_single_tile_size/6648824533813314365/ in 635 ms (build.cpp:1113)
+2026-10-11 00:28:12.179 | info     |    BuildKernels | compiled transpose_xw_rm_single_tile_size/6648824533813314365/ in 670 ms (build.cpp:1113)
+2026-10-11 00:28:12.209 | info     |    BuildKernels | compiled transpose_xw_rm_single_tile_size/6648824533813314365/ in 700 ms (build.cpp:1113)
+2026-10-11 00:28:12.569 | info     |    BuildKernels | compiled reader_permute_interleaved_rm_row_invariant/18396117601642025706/ in 353 ms (build.cpp:1113)
+2026-10-11 00:28:12.572 | info     |    BuildKernels | compiled writer_permute_interleaved_rm_row_invariant/5753215228165030846/ in 355 ms (build.cpp:1113)
+2026-10-11 00:28:12.972 | info     |    BuildKernels | compiled reader_unary_stick_layout_split_rows_multicore/7254232590902718577/ in 373 ms (build.cpp:1113)
+2026-10-11 00:28:13.032 | info     |    BuildKernels | compiled writer_unary_interleaved_start_id_metal2/6649217652155282204/ in 434 ms (build.cpp:1113)
+2026-10-11 00:28:13.115 | info     |    BuildKernels | compiled tilize_metal2/16285539690964512818/ in 516 ms (build.cpp:1113)
+2026-10-11 00:28:13.148 | info     |    BuildKernels | compiled tilize_metal2/16285539690964512818/ in 549 ms (build.cpp:1113)
+2026-10-11 00:28:13.200 | info     |    BuildKernels | compiled tilize_metal2/16285539690964512818/ in 601 ms (build.cpp:1113)
+2026-10-11 00:28:13.654 | info     |    BuildKernels | compiled reader_unary_pad_dims_split_rows_multicore/10214235707823307192/ in 443 ms (build.cpp:1113)
+2026-10-11 00:28:14.415 | info     |    BuildKernels | compiled reader_permute_interleaved_rm_blocked_generic/17187780603052923814/ in 362 ms (build.cpp:1113)
+2026-10-11 00:28:14.557 | info     |    BuildKernels | compiled writer_permute_interleaved_rm_blocked_generic/7760703327117097354/ in 504 ms (build.cpp:1113)
+2026-10-11 00:28:15.070 | info     |    BuildKernels | compiled writer_permute_interleaved_rm_row_invariant/1074974192847635338/ in 504 ms (build.cpp:1113)
+2026-10-11 00:28:15.078 | info     |    BuildKernels | compiled reader_permute_interleaved_rm_row_invariant/6537349385052629993/ in 512 ms (build.cpp:1113)
+2026-10-11 00:28:15.670 | info     |    BuildKernels | compiled tilize_metal2/16639075239304570510/ in 461 ms (build.cpp:1113)
+2026-10-11 00:28:15.740 | info     |    BuildKernels | compiled tilize_metal2/16639075239304570510/ in 531 ms (build.cpp:1113)
+2026-10-11 00:28:15.817 | info     |    BuildKernels | compiled tilize_metal2/16639075239304570510/ in 608 ms (build.cpp:1113)
+2026-10-11 00:28:16.450 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 5/86 tensors (6%), 5s
+2026-10-11 00:28:19.890 | info     |    BuildKernels | compiled reader_permute_interleaved_rm_blocked_generic/14366893291270554107/ in 498 ms (build.cpp:1113)
+2026-10-11 00:28:19.891 | info     |    BuildKernels | compiled writer_permute_interleaved_rm_blocked_generic/17441922799163061224/ in 498 ms (build.cpp:1113)
+2026-10-11 00:28:20.237 | info     |    BuildKernels | compiled reader_permute_interleaved_rm_row_invariant/18403549267779425211/ in 338 ms (build.cpp:1113)
+2026-10-11 00:28:20.384 | info     |    BuildKernels | compiled writer_permute_interleaved_rm_row_invariant/13825382423563532573/ in 485 ms (build.cpp:1113)
+2026-10-11 00:28:21.427 | info     |    BuildKernels | compiled reader_unary_stick_layout_split_rows_multicore/7979877953448342096/ in 504 ms (build.cpp:1113)
+2026-10-11 00:28:21.494 | info     |    BuildKernels | compiled tilize_metal2/14483754971364693006/ in 570 ms (build.cpp:1113)
+2026-10-11 00:28:21.501 | info     |    BuildKernels | compiled tilize_metal2/14483754971364693006/ in 578 ms (build.cpp:1113)
+2026-10-11 00:28:21.505 | info     |    BuildKernels | compiled tilize_metal2/14483754971364693006/ in 581 ms (build.cpp:1113)
+2026-10-11 00:28:21.537 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 11/86 tensors (13%), 10s
+2026-10-11 00:28:21.923 | info     |    BuildKernels | compiled writer_unary_interleaved_start_id_wh/11664798605210686806/ in 384 ms (build.cpp:1113)
+2026-10-11 00:28:22.051 | info     |    BuildKernels | compiled tilize_wh/15361175538455495303/ in 512 ms (build.cpp:1113)
+2026-10-11 00:28:22.084 | info     |    BuildKernels | compiled tilize_wh/15361175538455495303/ in 545 ms (build.cpp:1113)
+2026-10-11 00:28:22.092 | info     |    BuildKernels | compiled tilize_wh/15361175538455495303/ in 553 ms (build.cpp:1113)
+2026-10-11 00:28:22.190 | info     |    BuildKernels | compiled reader_unary_pad_multicore_both_dims/12299213206813552370/ in 652 ms (build.cpp:1113)
+2026-10-11 00:28:22.683 | info     |    BuildKernels | compiled writer_permute_interleaved_rm_blocked_generic/6172885241900674080/ in 383 ms (build.cpp:1113)
+2026-10-11 00:28:22.720 | info     |    BuildKernels | compiled reader_permute_interleaved_rm_blocked_generic/13723271869722038080/ in 421 ms (build.cpp:1113)
+2026-10-11 00:28:23.158 | info     |    BuildKernels | compiled reader_permute_interleaved_rm_row_invariant/10211470129272895521/ in 429 ms (build.cpp:1113)
+2026-10-11 00:28:23.192 | info     |    BuildKernels | compiled writer_permute_interleaved_rm_row_invariant/5529344140125298812/ in 463 ms (build.cpp:1113)
+2026-10-11 00:28:23.716 | info     |    BuildKernels | compiled reader_unary_stick_layout_split_rows_multicore/2063697597178479242/ in 483 ms (build.cpp:1113)
+2026-10-11 00:28:23.809 | info     |    BuildKernels | compiled tilize_metal2/5627625694821566851/ in 575 ms (build.cpp:1113)
+2026-10-11 00:28:23.847 | info     |    BuildKernels | compiled tilize_metal2/5627625694821566851/ in 613 ms (build.cpp:1113)
+2026-10-11 00:28:23.858 | info     |    BuildKernels | compiled tilize_metal2/5627625694821566851/ in 624 ms (build.cpp:1113)
+2026-10-11 00:28:24.290 | info     |    BuildKernels | compiled reader_unary_pad_dims_split_rows_multicore/3951426925045836043/ in 419 ms (build.cpp:1113)
+2026-10-11 00:28:24.298 | info     |    BuildKernels | compiled tilize_metal2/8858937155173123979/ in 428 ms (build.cpp:1113)
+2026-10-11 00:28:24.389 | info     |    BuildKernels | compiled tilize_metal2/8858937155173123979/ in 519 ms (build.cpp:1113)
+2026-10-11 00:28:24.453 | info     |    BuildKernels | compiled tilize_metal2/8858937155173123979/ in 583 ms (build.cpp:1113)
+2026-10-11 00:28:26.150 | info     |    BuildKernels | compiled reader_permute_interleaved_rm_blocked_generic/10082129675789228622/ in 372 ms (build.cpp:1113)
+2026-10-11 00:28:26.178 | info     |    BuildKernels | compiled writer_permute_interleaved_rm_blocked_generic/11551470864066404659/ in 400 ms (build.cpp:1113)
+2026-10-11 00:28:26.541 | info     |    BuildKernels | compiled reader_permute_interleaved_rm_row_invariant/16962492672081843855/ in 355 ms (build.cpp:1113)
+2026-10-11 00:28:26.583 | info     |    BuildKernels | compiled writer_permute_interleaved_rm_row_invariant/11749925810334705422/ in 397 ms (build.cpp:1113)
+2026-10-11 00:28:27.359 | info     |    BuildKernels | compiled writer_unary_interleaved_start_id_wh/2782748441369853376/ in 476 ms (build.cpp:1113)
+2026-10-11 00:28:27.406 | info     |    BuildKernels | compiled tilize_wh/13003995416009039425/ in 522 ms (build.cpp:1113)
+2026-10-11 00:28:27.467 | info     |    BuildKernels | compiled tilize_wh/2168269990414909538/ in 583 ms (build.cpp:1113)
+2026-10-11 00:28:27.479 | info     |    BuildKernels | compiled tilize_wh/14092852363345336133/ in 596 ms (build.cpp:1113)
+2026-10-11 00:28:27.481 | info     |    BuildKernels | compiled tilize_wh/15582837264805654513/ in 597 ms (build.cpp:1113)
+2026-10-11 00:28:27.490 | info     |    BuildKernels | compiled tilize_wh/15582837264805654513/ in 606 ms (build.cpp:1113)
+2026-10-11 00:28:27.500 | info     |    BuildKernels | compiled tilize_wh/13003995416009039425/ in 616 ms (build.cpp:1113)
+2026-10-11 00:28:27.512 | info     |    BuildKernels | compiled tilize_wh/15582837264805654513/ in 627 ms (build.cpp:1113)
+2026-10-11 00:28:27.514 | info     |    BuildKernels | compiled tilize_wh/2168269990414909538/ in 630 ms (build.cpp:1113)
+2026-10-11 00:28:27.516 | info     |    BuildKernels | compiled tilize_wh/13003995416009039425/ in 632 ms (build.cpp:1113)
+2026-10-11 00:28:27.523 | info     |    BuildKernels | compiled reader_unary_pad_multicore_both_dims/381737935384689376/ in 640 ms (build.cpp:1113)
+2026-10-11 00:28:27.525 | info     |    BuildKernels | compiled tilize_wh/14092852363345336133/ in 641 ms (build.cpp:1113)
+2026-10-11 00:28:27.526 | info     |    BuildKernels | compiled tilize_wh/2168269990414909538/ in 642 ms (build.cpp:1113)
+2026-10-11 00:28:27.552 | info     |    BuildKernels | compiled tilize_wh/14092852363345336133/ in 669 ms (build.cpp:1113)
+2026-10-11 00:28:27.581 | info     |    BuildKernels | compiled reader_unary_pad_multicore_both_dims/3376401867197172935/ in 697 ms (build.cpp:1113)
+2026-10-11 00:28:27.605 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 21/86 tensors (24%), 16s
+2026-10-11 00:28:29.519 | info     |    BuildKernels | compiled reader_permute_interleaved_rm_blocked_generic/17948752107117311140/ in 394 ms (build.cpp:1113)
+2026-10-11 00:28:29.528 | info     |    BuildKernels | compiled writer_permute_interleaved_rm_blocked_generic/10223543928091575526/ in 403 ms (build.cpp:1113)
+2026-10-11 00:28:29.908 | info     |    BuildKernels | compiled writer_permute_interleaved_rm_row_invariant/1576956090208426884/ in 375 ms (build.cpp:1113)
+2026-10-11 00:28:29.917 | info     |    BuildKernels | compiled reader_permute_interleaved_rm_row_invariant/16896973081245237784/ in 384 ms (build.cpp:1113)
+2026-10-11 00:28:30.350 | info     |    BuildKernels | compiled reader_unary_stick_layout_split_rows_multicore/11235194515866945861/ in 418 ms (build.cpp:1113)
+2026-10-11 00:28:30.423 | info     |    BuildKernels | compiled tilize_metal2/1038510070245692856/ in 491 ms (build.cpp:1113)
+2026-10-11 00:28:30.429 | info     |    BuildKernels | compiled tilize_metal2/1038510070245692856/ in 496 ms (build.cpp:1113)
+2026-10-11 00:28:30.495 | info     |    BuildKernels | compiled tilize_metal2/1038510070245692856/ in 562 ms (build.cpp:1113)
+2026-10-11 00:28:31.008 | info     |    BuildKernels | compiled reader_unary_pad_dims_split_rows_multicore/4743751837327281854/ in 502 ms (build.cpp:1113)
+2026-10-11 00:28:31.038 | info     |    BuildKernels | compiled tilize_metal2/11472751693034476148/ in 532 ms (build.cpp:1113)
+2026-10-11 00:28:31.039 | info     |    BuildKernels | compiled tilize_metal2/11472751693034476148/ in 533 ms (build.cpp:1113)
+2026-10-11 00:28:31.048 | info     |    BuildKernels | compiled tilize_metal2/11472751693034476148/ in 542 ms (build.cpp:1113)
+2026-10-11 00:28:31.453 | INFO     | models.tt_dit.utils.progress:_run:51 - convert LTXVideoDecoder: still working, 20s elapsed
+2026-10-11 00:28:31.935 | info     |    BuildKernels | compiled reader_permute_interleaved_rm_blocked_generic/11946974759156208119/ in 375 ms (build.cpp:1113)
+2026-10-11 00:28:31.952 | info     |    BuildKernels | compiled writer_permute_interleaved_rm_blocked_generic/15485838027113101846/ in 392 ms (build.cpp:1113)
+2026-10-11 00:28:32.334 | info     |    BuildKernels | compiled reader_permute_interleaved_rm_row_invariant/4350302994809128622/ in 375 ms (build.cpp:1113)
+2026-10-11 00:28:32.369 | info     |    BuildKernels | compiled writer_permute_interleaved_rm_row_invariant/7325163725971211240/ in 410 ms (build.cpp:1113)
+2026-10-11 00:28:32.807 | info     |    BuildKernels | compiled tilize_metal2/8278887025064392531/ in 407 ms (build.cpp:1113)
+2026-10-11 00:28:32.828 | info     |    BuildKernels | compiled tilize_metal2/8278887025064392531/ in 427 ms (build.cpp:1113)
+2026-10-11 00:28:32.842 | info     |    BuildKernels | compiled tilize_metal2/8278887025064392531/ in 442 ms (build.cpp:1113)
+2026-10-11 00:28:32.849 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 65/86 tensors (76%), 21s
+2026-10-11 00:28:33.205 | info     |    BuildKernels | compiled reader_permute_interleaved_rm_blocked_generic/5376278983652574169/ in 345 ms (build.cpp:1113)
+2026-10-11 00:28:33.262 | info     |    BuildKernels | compiled writer_permute_interleaved_rm_blocked_generic/5216029887527388113/ in 403 ms (build.cpp:1113)
+2026-10-11 00:28:33.710 | info     |    BuildKernels | compiled reader_permute_interleaved_rm_row_invariant/15066600778578935085/ in 440 ms (build.cpp:1113)
+2026-10-11 00:28:33.729 | info     |    BuildKernels | compiled writer_permute_interleaved_rm_row_invariant/6514165948795209476/ in 459 ms (build.cpp:1113)
+2026-10-11 00:28:34.111 | info     |    BuildKernels | compiled reader_unary_stick_layout_split_rows_multicore/15601974712600490150/ in 375 ms (build.cpp:1113)
+2026-10-11 00:28:34.178 | info     |    BuildKernels | compiled tilize_metal2/12406341150639003024/ in 442 ms (build.cpp:1113)
+2026-10-11 00:28:34.186 | info     |    BuildKernels | compiled tilize_metal2/12406341150639003024/ in 450 ms (build.cpp:1113)
+2026-10-11 00:28:34.198 | info     |    BuildKernels | compiled tilize_metal2/12406341150639003024/ in 462 ms (build.cpp:1113)
+2026-10-11 00:28:34.657 | info     |    BuildKernels | compiled reader_unary_pad_dims_split_rows_multicore/7704748531946741037/ in 451 ms (build.cpp:1113)
+2026-10-11 00:28:35.213 | info     |    BuildKernels | compiled reader_permute_interleaved_rm_blocked_generic/4725573835166716062/ in 444 ms (build.cpp:1113)
+2026-10-11 00:28:35.217 | info     |    BuildKernels | compiled writer_permute_interleaved_rm_blocked_generic/5155306033369809370/ in 448 ms (build.cpp:1113)
+2026-10-11 00:28:35.722 | info     |    BuildKernels | compiled writer_permute_interleaved_rm_row_invariant/3293725633596932940/ in 497 ms (build.cpp:1113)
+2026-10-11 00:28:35.748 | info     |    BuildKernels | compiled reader_permute_interleaved_rm_row_invariant/18176326096806018886/ in 523 ms (build.cpp:1113)
+2026-10-11 00:28:36.296 | info     |    BuildKernels | compiled tilize_metal2/13595891714930976368/ in 537 ms (build.cpp:1113)
+2026-10-11 00:28:36.310 | info     |    BuildKernels | compiled reader_unary_pad_dims_split_rows_multicore/408006667323514557/ in 551 ms (build.cpp:1113)
+2026-10-11 00:28:36.322 | info     |    BuildKernels | compiled tilize_metal2/13595891714930976368/ in 563 ms (build.cpp:1113)
+2026-10-11 00:28:36.355 | info     |    BuildKernels | compiled tilize_metal2/13595891714930976368/ in 596 ms (build.cpp:1113)
+2026-10-11 00:28:36.688 | info     |    BuildKernels | compiled reader_unary_interleaved_start_id_metal2/3620820511677745363/ in 321 ms (build.cpp:1113)
+2026-10-11 00:28:36.708 | info     |    BuildKernels | compiled writer_unary_interleaved_start_id_metal2/17631572727658404375/ in 342 ms (build.cpp:1113)
+2026-10-11 00:28:36.943 | info     |    BuildKernels | compiled eltwise_typecast/8582036968781727461/ in 576 ms (build.cpp:1113)
+2026-10-11 00:28:37.038 | info     |    BuildKernels | compiled eltwise_typecast/8582036968781727461/ in 671 ms (build.cpp:1113)
+2026-10-11 00:28:37.050 | info     |    BuildKernels | compiled eltwise_typecast/8582036968781727461/ in 684 ms (build.cpp:1113)
+2026-10-11 00:28:37.053 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 86/86 tensors (100%), 26s
+2026-10-11 00:28:37.053 | INFO     | models.tt_dit.utils.progress:__exit__:62 - convert LTXVideoDecoder: done in 26s
+2026-10-11 00:28:37.650 | info     |    BuildKernels | compiled tilize_metal2/16919030573539990410/ in 537 ms (build.cpp:1113)
+2026-10-11 00:28:37.693 | info     |    BuildKernels | compiled tilize_metal2/16919030573539990410/ in 580 ms (build.cpp:1113)
+2026-10-11 00:28:37.700 | info     |    BuildKernels | compiled tilize_metal2/16919030573539990410/ in 587 ms (build.cpp:1113)
+2026-10-11 00:28:38.327 | info     |    BuildKernels | compiled eltwise_typecast/5289499653363348193/ in 614 ms (build.cpp:1113)
+2026-10-11 00:28:38.334 | info     |    BuildKernels | compiled eltwise_typecast/5289499653363348193/ in 621 ms (build.cpp:1113)
+2026-10-11 00:28:38.580 | info     |    BuildKernels | compiled eltwise_typecast/5289499653363348193/ in 867 ms (build.cpp:1113)
+2026-10-11 00:28:39.008 | info     |    BuildKernels | compiled untilize_metal2/4510251679449668717/ in 417 ms (build.cpp:1113)
+2026-10-11 00:28:39.017 | info     |    BuildKernels | compiled untilize_metal2/3286740665685825923/ in 427 ms (build.cpp:1113)
+2026-10-11 00:28:39.040 | info     |    BuildKernels | compiled untilize_metal2/4510251679449668717/ in 449 ms (build.cpp:1113)
+2026-10-11 00:28:39.046 | info     |    BuildKernels | compiled untilize_metal2/3286740665685825923/ in 456 ms (build.cpp:1113)
+2026-10-11 00:28:39.048 | info     |    BuildKernels | compiled untilize_metal2/4510251679449668717/ in 457 ms (build.cpp:1113)
+2026-10-11 00:28:39.088 | info     |    BuildKernels | compiled untilize_metal2/3286740665685825923/ in 498 ms (build.cpp:1113)
+2026-10-11 00:28:39.613 | info     |    BuildKernels | compiled tilize_metal2/6843667150094046263/ in 518 ms (build.cpp:1113)
+2026-10-11 00:28:39.625 | info     |    BuildKernels | compiled tilize_metal2/6843667150094046263/ in 530 ms (build.cpp:1113)
+2026-10-11 00:28:39.660 | info     |    BuildKernels | compiled tilize_metal2/6843667150094046263/ in 565 ms (build.cpp:1113)
+2026-10-11 00:28:40.084 | info     |    BuildKernels | compiled writer_interleaved_no_bcast/4314409273839482106/ in 411 ms (build.cpp:1113)
+2026-10-11 00:28:40.127 | info     |    BuildKernels | compiled eltwise_binary_sfpu_no_bcast/9415059616435277800/ in 456 ms (build.cpp:1113)
+2026-10-11 00:28:40.141 | info     |    BuildKernels | compiled eltwise_binary_sfpu_no_bcast/9415059616435277800/ in 470 ms (build.cpp:1113)
+2026-10-11 00:28:40.157 | info     |    BuildKernels | compiled reader_interleaved_row_bcast/3871190194799653884/ in 484 ms (build.cpp:1113)
+2026-10-11 00:28:40.461 | info     |    BuildKernels | compiled eltwise_binary_sfpu_no_bcast/9415059616435277800/ in 791 ms (build.cpp:1113)
+2026-10-11 00:28:40.914 | info     |    BuildKernels | compiled eltwise_binary_no_bcast/823058683093432426/ in 446 ms (build.cpp:1113)
+2026-10-11 00:28:40.927 | info     |    BuildKernels | compiled eltwise_binary_no_bcast/823058683093432426/ in 458 ms (build.cpp:1113)
+2026-10-11 00:28:40.970 | info     |    BuildKernels | compiled eltwise_binary_no_bcast/823058683093432426/ in 501 ms (build.cpp:1113)
+Building ncrisc, compile step:
+/var/tmp/fasth3/t376/b/runtime/sfpi/compiler/bin/riscv-tt-elf-g++ -O2 -std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -fno-use-cxa-atexit -g -MMD -Wall -Werror -Wno-error=deprecated-declarations -Wno-error=multistatement-macros -Wno-error=parentheses -Wno-error=unused-but-set-variable -Wno-unused-variable -Wno-unused-function --param=min-pagesize=0 -mcpu=tt-bh -fno-tree-loop-distribute-patterns -Winvalid-pch -Wno-error=invalid-pch -I. -I.. -I/var/tmp/fasth3/t376/b/ -I/var/tmp/fasth3/t376/b/ttnn -I/var/tmp/fasth3/t376/b/ttnn/cpp -I/var/tmp/fasth3/t376/b/tt_metal -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/common -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tools/include -I/var/tmp/fasth3/t376/b/tt_metal/hostdevcommon/api -I/var/tmp/fasth3/t376/b/tt_metal/api/ -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/common -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/llk_io -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/blackhole_defines -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/noc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/common/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/hal -I/var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx -I/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels -include /var/tmp/fasth3/t376/jit/tt-metal-cache/pch/ab4f2afdadf39749/pch.h -DIS_NOT_POW2_NUM_L1_BANKS=1 -DLOG_BASE_2_OF_NUM_DRAM_BANKS=3 -DNUM_DRAM_BANKS=8 -DNUM_L1_BANKS=120 -DPCIE_NOC_X=19 -DPCIE_NOC_Y=24 -DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 -DPROCESSOR_INDEX=1 -DCOMPILE_FOR_NCRISC -DPROGRAMMABLE_CORE_TYPE=0 -DARCH_BLACKHOLE -DDISPATCH_MESSAGE_ADDR=4290184248 -DKERNEL_BUILD -DFABRIC_1D_PKT_HDR_EXTENSION_WORDS=0 -DROUTING_MODE=137 -DNOC_INDEX=0 -DNOC_MODE=0 -DFULL_KERNEL_NAME="np_phase2_w_reader/16258669417184286276/" -DKERNEL_COMPILE_TIME_ARGS=0,1,256,2,256,2,256,0,0,17,1 -c -o /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_phase2_w_reader/16258669417184286276/ncrisc/ncrisck.8639003875793996594_2211703.o /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc -MF /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_phase2_w_reader/16258669417184286276/ncrisc/ncrisck.8639003875793996594_2211703.d
+In file included from ../kernel_includes.hpp:2,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc:23:
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_phase2_w_reader.cpp: In function 'void kernel_main()':
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_phase2_w_reader.cpp:145:56: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  145 |                             noc_async_read(get_noc_addr(page, input_accessor), l1_addr, stick_size);
+      |                                            ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~
+In file included from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/api/dataflow/dataflow_api.h:15,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/firmware_common.h:23,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc:17:
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_phase2_w_reader.cpp:155:56: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  155 |                             noc_async_read(get_noc_addr(halo_page, dst_accessor), l1_addr, stick_size);
+      |                                            ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_phase2_w_reader.cpp:234:48: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  234 |                     noc_async_read(get_noc_addr(page, input_accessor), dst_l1_addr, stick_size);
+      |                                    ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_phase2_w_reader.cpp:245:48: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  245 |                     noc_async_read(get_noc_addr(halo_page, dst_accessor), dst_l1_addr, stick_size);
+      |                                    ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_phase2_w_reader.cpp:270:48: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  270 |                     noc_async_read(get_noc_addr(page, input_accessor), dst_l1_addr, stick_size);
+      |                                    ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_phase2_w_reader.cpp:281:48: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  281 |                     noc_async_read(get_noc_addr(halo_page, dst_accessor), dst_l1_addr, stick_size);
+      |                                    ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+Building ncrisc, compile step:
+/var/tmp/fasth3/t376/b/runtime/sfpi/compiler/bin/riscv-tt-elf-g++ -O2 -std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -fno-use-cxa-atexit -g -MMD -Wall -Werror -Wno-error=deprecated-declarations -Wno-error=multistatement-macros -Wno-error=parentheses -Wno-error=unused-but-set-variable -Wno-unused-variable -Wno-unused-function --param=min-pagesize=0 -mcpu=tt-bh -fno-tree-loop-distribute-patterns -Winvalid-pch -Wno-error=invalid-pch -I. -I.. -I/var/tmp/fasth3/t376/b/ -I/var/tmp/fasth3/t376/b/ttnn -I/var/tmp/fasth3/t376/b/ttnn/cpp -I/var/tmp/fasth3/t376/b/tt_metal -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/common -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tools/include -I/var/tmp/fasth3/t376/b/tt_metal/hostdevcommon/api -I/var/tmp/fasth3/t376/b/tt_metal/api/ -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/common -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/llk_io -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/blackhole_defines -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/noc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/common/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/hal -I/var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx -I/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels -include /var/tmp/fasth3/t376/jit/tt-metal-cache/pch/ab4f2afdadf39749/pch.h -DIS_NOT_POW2_NUM_L1_BANKS=1 -DLOG_BASE_2_OF_NUM_DRAM_BANKS=3 -DNUM_DRAM_BANKS=8 -DNUM_L1_BANKS=120 -DPCIE_NOC_X=19 -DPCIE_NOC_Y=24 -DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 -DPROCESSOR_INDEX=1 -DCOMPILE_FOR_NCRISC -DPROGRAMMABLE_CORE_TYPE=0 -DARCH_BLACKHOLE -DDISPATCH_MESSAGE_ADDR=4290184248 -DKERNEL_BUILD -DFABRIC_1D_PKT_HDR_EXTENSION_WORDS=0 -DROUTING_MODE=137 -DNOC_INDEX=0 -DNOC_MODE=0 -DFULL_KERNEL_NAME="np_h_reader/12005393456264952884/" -DKERNEL_COMPILE_TIME_ARGS=0,1,256,2,256,0,1,2,17,1 -c -o /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_h_reader/12005393456264952884/ncrisc/ncrisck.8639003875793996594_2211703.o /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc -MF /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_h_reader/12005393456264952884/ncrisc/ncrisck.8639003875793996594_2211703.d
+In file included from ../kernel_includes.hpp:2,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc:23:
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_reader.cpp: In function 'void kernel_main()':
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_reader.cpp:91:57: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+   91 |                     uint64_t src_noc_addr = get_noc_addr(src_stick_id, src_accessor);
+      |                                             ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~
+In file included from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/api/dataflow/dataflow_api.h:15,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/firmware_common.h:23,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc:17:
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_reader.cpp:125:45: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  125 |                                 get_noc_addr(src_stick_id + w, src_accessor),
+      |                                 ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_reader.cpp:133:61: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  133 |                         uint64_t src_noc_addr = get_noc_addr(src_stick_id + iter, src_accessor);
+      |                                                 ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+2026-10-11 00:28:41.423 | info     |    BuildKernels | compiled np_phase2_w_reader/16258669417184286276/ in 389 ms (build.cpp:1113)
+2026-10-11 00:28:41.455 | info     |    BuildKernels | compiled np_h_reader/12005393456264952884/ in 420 ms (build.cpp:1113)
+Building brisc, compile step:
+/var/tmp/fasth3/t376/b/runtime/sfpi/compiler/bin/riscv-tt-elf-g++ -O2 -std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -fno-use-cxa-atexit -g -MMD -Wall -Werror -Wno-error=deprecated-declarations -Wno-error=multistatement-macros -Wno-error=parentheses -Wno-error=unused-but-set-variable -Wno-unused-variable -Wno-unused-function --param=min-pagesize=0 -mcpu=tt-bh -fno-tree-loop-distribute-patterns -Winvalid-pch -Wno-error=invalid-pch -I. -I.. -I/var/tmp/fasth3/t376/b/ -I/var/tmp/fasth3/t376/b/ttnn -I/var/tmp/fasth3/t376/b/ttnn/cpp -I/var/tmp/fasth3/t376/b/tt_metal -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/common -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tools/include -I/var/tmp/fasth3/t376/b/tt_metal/hostdevcommon/api -I/var/tmp/fasth3/t376/b/tt_metal/api/ -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/common -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/llk_io -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/blackhole_defines -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/noc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/common/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/hal -I/var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx -I/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels -include /var/tmp/fasth3/t376/jit/tt-metal-cache/pch/ab4f2afdadf39749/pch.h -DIS_NOT_POW2_NUM_L1_BANKS=1 -DLOG_BASE_2_OF_NUM_DRAM_BANKS=3 -DNUM_DRAM_BANKS=8 -DNUM_L1_BANKS=120 -DPCIE_NOC_X=19 -DPCIE_NOC_Y=24 -DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 -DPROCESSOR_INDEX=0 -DCOMPILE_FOR_BRISC -DPROGRAMMABLE_CORE_TYPE=0 -DARCH_BLACKHOLE -DDISPATCH_MESSAGE_ADDR=4290184248 -DKERNEL_BUILD -DFABRIC_1D_PKT_HDR_EXTENSION_WORDS=0 -DROUTING_MODE=137 -DNOC_INDEX=1 -DNOC_MODE=0 -DFULL_KERNEL_NAME="np_h_mux_writer/10085756398994700036/" -DKERNEL_COMPILE_TIME_ARGS=1,0,2,256,2,256,17,4,4400,111616,111648,2 -c -o /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_h_mux_writer/10085756398994700036/brisc/brisck.8639003875793996594_2211703.o /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/brisck.cc -MF /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_h_mux_writer/10085756398994700036/brisc/brisck.8639003875793996594_2211703.d
+In file included from ../kernel_includes.hpp:2,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/brisck.cc:21:
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_mux_writer.cpp: In function 'void kernel_main()':
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_mux_writer.cpp:129:45: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  129 |                             l1, get_noc_addr(frame_base + pad_id * num_sticks_per_halo_dim + col, dst_accessor),
+      |                                 ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+In file included from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/api/dataflow/dataflow_api.h:15,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/firmware_common.h:23,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/brisck.cc:16:
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_mux_writer.cpp:141:45: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  141 |                             l1, get_noc_addr(frame_base + pad_id * num_sticks_per_halo_dim + col, dst_accessor),
+      |                                 ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_mux_writer.cpp:166:80: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  166 |                             tt::tt_fabric::NocUnicastCommandHeader{get_noc_addr(base_row + w, dst_accessor)},
+      |                                                                    ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+Building brisc, compile step:
+/var/tmp/fasth3/t376/b/runtime/sfpi/compiler/bin/riscv-tt-elf-g++ -O2 -std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -fno-use-cxa-atexit -g -MMD -Wall -Werror -Wno-error=deprecated-declarations -Wno-error=multistatement-macros -Wno-error=parentheses -Wno-error=unused-but-set-variable -Wno-unused-variable -Wno-unused-function --param=min-pagesize=0 -mcpu=tt-bh -fno-tree-loop-distribute-patterns -Winvalid-pch -Wno-error=invalid-pch -I. -I.. -I/var/tmp/fasth3/t376/b/ -I/var/tmp/fasth3/t376/b/ttnn -I/var/tmp/fasth3/t376/b/ttnn/cpp -I/var/tmp/fasth3/t376/b/tt_metal -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/common -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tools/include -I/var/tmp/fasth3/t376/b/tt_metal/hostdevcommon/api -I/var/tmp/fasth3/t376/b/tt_metal/api/ -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/common -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/llk_io -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/blackhole_defines -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/noc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/common/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/hal -I/var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx -I/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels -include /var/tmp/fasth3/t376/jit/tt-metal-cache/pch/ab4f2afdadf39749/pch.h -DIS_NOT_POW2_NUM_L1_BANKS=1 -DLOG_BASE_2_OF_NUM_DRAM_BANKS=3 -DNUM_DRAM_BANKS=8 -DNUM_L1_BANKS=120 -DPCIE_NOC_X=19 -DPCIE_NOC_Y=24 -DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 -DPROCESSOR_INDEX=0 -DCOMPILE_FOR_BRISC -DPROGRAMMABLE_CORE_TYPE=0 -DARCH_BLACKHOLE -DDISPATCH_MESSAGE_ADDR=4290184248 -DKERNEL_BUILD -DFABRIC_1D_PKT_HDR_EXTENSION_WORDS=0 -DROUTING_MODE=137 -DNOC_INDEX=1 -DNOC_MODE=0 -DFULL_KERNEL_NAME="np_w_mux_writer/12414093160990977995/" -DKERNEL_COMPILE_TIME_ARGS=0,256,2,256,17,4,4400,111616,111648,2 -c -o /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_w_mux_writer/12414093160990977995/brisc/brisck.8639003875793996594_2211703.o /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/brisck.cc -MF /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_w_mux_writer/12414093160990977995/brisc/brisck.8639003875793996594_2211703.d
+In file included from ../kernel_includes.hpp:2,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/brisck.cc:21:
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_w_mux_writer.cpp: In function 'void kernel_main()':
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_w_mux_writer.cpp:139:59: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  139 |                 const uint64_t dst_noc_addr = get_noc_addr(base + r, dst_accessor);
+      |                                               ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~
+In file included from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/api/dataflow/dataflow_api.h:15,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/firmware_common.h:23,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/brisck.cc:16:
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+2026-10-11 00:28:41.755 | info     |    BuildKernels | compiled tt_fabric_mux/4417712436798826196/ in 720 ms (build.cpp:1113)
+2026-10-11 00:28:41.823 | info     |    BuildKernels | compiled np_w_mux_writer/12414093160990977995/ in 789 ms (build.cpp:1113)
+2026-10-11 00:28:41.851 | info     |    BuildKernels | compiled np_h_mux_writer/10085756398994700036/ in 816 ms (build.cpp:1113)
+2026-10-11 00:28:42.505 | info     |    BuildKernels | compiled reader_vol2col/13798471666719287840/ in 590 ms (build.cpp:1113)
+2026-10-11 00:28:42.505 | info     |    BuildKernels | compiled writer/12896599539414592980/ in 591 ms (build.cpp:1113)
+2026-10-11 00:28:42.811 | info     |    BuildKernels | compiled compute/6775639969038811375/ in 895 ms (build.cpp:1113)
+2026-10-11 00:28:42.837 | info     |    BuildKernels | compiled compute/6775639969038811375/ in 922 ms (build.cpp:1113)
+2026-10-11 00:28:42.877 | info     |    BuildKernels | compiled compute/6775639969038811375/ in 962 ms (build.cpp:1113)
+2026-10-11 00:28:43.383 | info     |    BuildKernels | compiled writer_unary_interleaved_start_id_blocked_rm_output/1284639332376625763/ in 496 ms (build.cpp:1113)
+2026-10-11 00:28:43.470 | info     |    BuildKernels | compiled reader_unary_interleaved_ln/1665685087837274892/ in 583 ms (build.cpp:1113)
+2026-10-11 00:28:44.076 | info     |    BuildKernels | compiled layernorm/10590807528321949446/ in 1188 ms (build.cpp:1113)
+2026-10-11 00:28:44.160 | info     |    BuildKernels | compiled layernorm/10590807528321949446/ in 1273 ms (build.cpp:1113)
+2026-10-11 00:28:44.926 | info     |    BuildKernels | compiled layernorm/10590807528321949446/ in 2039 ms (build.cpp:1113)
+Building ncrisc, compile step:
+/var/tmp/fasth3/t376/b/runtime/sfpi/compiler/bin/riscv-tt-elf-g++ -O2 -std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -fno-use-cxa-atexit -g -MMD -Wall -Werror -Wno-error=deprecated-declarations -Wno-error=multistatement-macros -Wno-error=parentheses -Wno-error=unused-but-set-variable -Wno-unused-variable -Wno-unused-function --param=min-pagesize=0 -mcpu=tt-bh -fno-tree-loop-distribute-patterns -Winvalid-pch -Wno-error=invalid-pch -I. -I.. -I/var/tmp/fasth3/t376/b/ -I/var/tmp/fasth3/t376/b/ttnn -I/var/tmp/fasth3/t376/b/ttnn/cpp -I/var/tmp/fasth3/t376/b/tt_metal -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/common -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tools/include -I/var/tmp/fasth3/t376/b/tt_metal/hostdevcommon/api -I/var/tmp/fasth3/t376/b/tt_metal/api/ -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/common -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/llk_io -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/blackhole_defines -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/noc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/common/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/hal -I/var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx -I/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels -include /var/tmp/fasth3/t376/jit/tt-metal-cache/pch/ab4f2afdadf39749/pch.h -DIS_NOT_POW2_NUM_L1_BANKS=1 -DLOG_BASE_2_OF_NUM_DRAM_BANKS=3 -DNUM_DRAM_BANKS=8 -DNUM_L1_BANKS=120 -DPCIE_NOC_X=19 -DPCIE_NOC_Y=24 -DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 -DPROCESSOR_INDEX=1 -DCOMPILE_FOR_NCRISC -DPROGRAMMABLE_CORE_TYPE=0 -DARCH_BLACKHOLE -DDISPATCH_MESSAGE_ADDR=4290184248 -DKERNEL_BUILD -DFABRIC_1D_PKT_HDR_EXTENSION_WORDS=0 -DROUTING_MODE=137 -DNOC_INDEX=0 -DNOC_MODE=0 -DFULL_KERNEL_NAME="np_phase2_w_reader/4835659403838158810/" -DKERNEL_COMPILE_TIME_ARGS=0,1,2048,2,2048,2,2048,0,0,2,1 -c -o /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_phase2_w_reader/4835659403838158810/ncrisc/ncrisck.8639003875793996594_2211703.o /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc -MF /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_phase2_w_reader/4835659403838158810/ncrisc/ncrisck.8639003875793996594_2211703.d
+In file included from ../kernel_includes.hpp:2,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc:23:
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_phase2_w_reader.cpp: In function 'void kernel_main()':
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_phase2_w_reader.cpp:145:56: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  145 |                             noc_async_read(get_noc_addr(page, input_accessor), l1_addr, stick_size);
+      |                                            ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~
+In file included from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/api/dataflow/dataflow_api.h:15,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/firmware_common.h:23,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc:17:
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_phase2_w_reader.cpp:155:56: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  155 |                             noc_async_read(get_noc_addr(halo_page, dst_accessor), l1_addr, stick_size);
+      |                                            ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_phase2_w_reader.cpp:234:48: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  234 |                     noc_async_read(get_noc_addr(page, input_accessor), dst_l1_addr, stick_size);
+      |                                    ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_phase2_w_reader.cpp:245:48: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  245 |                     noc_async_read(get_noc_addr(halo_page, dst_accessor), dst_l1_addr, stick_size);
+      |                                    ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_phase2_w_reader.cpp:270:48: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  270 |                     noc_async_read(get_noc_addr(page, input_accessor), dst_l1_addr, stick_size);
+      |                                    ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_phase2_w_reader.cpp:281:48: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  281 |                     noc_async_read(get_noc_addr(halo_page, dst_accessor), dst_l1_addr, stick_size);
+      |                                    ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+Building ncrisc, compile step:
+/var/tmp/fasth3/t376/b/runtime/sfpi/compiler/bin/riscv-tt-elf-g++ -O2 -std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -fno-use-cxa-atexit -g -MMD -Wall -Werror -Wno-error=deprecated-declarations -Wno-error=multistatement-macros -Wno-error=parentheses -Wno-error=unused-but-set-variable -Wno-unused-variable -Wno-unused-function --param=min-pagesize=0 -mcpu=tt-bh -fno-tree-loop-distribute-patterns -Winvalid-pch -Wno-error=invalid-pch -I. -I.. -I/var/tmp/fasth3/t376/b/ -I/var/tmp/fasth3/t376/b/ttnn -I/var/tmp/fasth3/t376/b/ttnn/cpp -I/var/tmp/fasth3/t376/b/tt_metal -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/common -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tools/include -I/var/tmp/fasth3/t376/b/tt_metal/hostdevcommon/api -I/var/tmp/fasth3/t376/b/tt_metal/api/ -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/common -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/llk_io -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/blackhole_defines -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/noc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/common/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/hal -I/var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx -I/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels -include /var/tmp/fasth3/t376/jit/tt-metal-cache/pch/ab4f2afdadf39749/pch.h -DIS_NOT_POW2_NUM_L1_BANKS=1 -DLOG_BASE_2_OF_NUM_DRAM_BANKS=3 -DNUM_DRAM_BANKS=8 -DNUM_L1_BANKS=120 -DPCIE_NOC_X=19 -DPCIE_NOC_Y=24 -DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 -DPROCESSOR_INDEX=1 -DCOMPILE_FOR_NCRISC -DPROGRAMMABLE_CORE_TYPE=0 -DARCH_BLACKHOLE -DDISPATCH_MESSAGE_ADDR=4290184248 -DKERNEL_BUILD -DFABRIC_1D_PKT_HDR_EXTENSION_WORDS=0 -DROUTING_MODE=137 -DNOC_INDEX=0 -DNOC_MODE=0 -DFULL_KERNEL_NAME="np_h_reader/1839955917342827732/" -DKERNEL_COMPILE_TIME_ARGS=0,1,2048,2,2048,0,1,2,2,1 -c -o /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_h_reader/1839955917342827732/ncrisc/ncrisck.8639003875793996594_2211703.o /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc -MF /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_h_reader/1839955917342827732/ncrisc/ncrisck.8639003875793996594_2211703.d
+In file included from ../kernel_includes.hpp:2,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc:23:
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_reader.cpp: In function 'void kernel_main()':
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_reader.cpp:91:57: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+   91 |                     uint64_t src_noc_addr = get_noc_addr(src_stick_id, src_accessor);
+      |                                             ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~
+In file included from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/api/dataflow/dataflow_api.h:15,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/firmware_common.h:23,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc:17:
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_reader.cpp:125:45: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  125 |                                 get_noc_addr(src_stick_id + w, src_accessor),
+      |                                 ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_reader.cpp:133:61: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  133 |                         uint64_t src_noc_addr = get_noc_addr(src_stick_id + iter, src_accessor);
+      |                                                 ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+2026-10-11 00:28:45.343 | info     |    BuildKernels | compiled np_phase2_w_reader/4835659403838158810/ in 352 ms (build.cpp:1113)
+2026-10-11 00:28:45.379 | info     |    BuildKernels | compiled np_h_reader/1839955917342827732/ in 388 ms (build.cpp:1113)
+Building brisc, compile step:
+/var/tmp/fasth3/t376/b/runtime/sfpi/compiler/bin/riscv-tt-elf-g++ -O2 -std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -fno-use-cxa-atexit -g -MMD -Wall -Werror -Wno-error=deprecated-declarations -Wno-error=multistatement-macros -Wno-error=parentheses -Wno-error=unused-but-set-variable -Wno-unused-variable -Wno-unused-function --param=min-pagesize=0 -mcpu=tt-bh -fno-tree-loop-distribute-patterns -Winvalid-pch -Wno-error=invalid-pch -I. -I.. -I/var/tmp/fasth3/t376/b/ -I/var/tmp/fasth3/t376/b/ttnn -I/var/tmp/fasth3/t376/b/ttnn/cpp -I/var/tmp/fasth3/t376/b/tt_metal -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/common -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tools/include -I/var/tmp/fasth3/t376/b/tt_metal/hostdevcommon/api -I/var/tmp/fasth3/t376/b/tt_metal/api/ -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/common -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/llk_io -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/blackhole_defines -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/noc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/common/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/hal -I/var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx -I/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels -include /var/tmp/fasth3/t376/jit/tt-metal-cache/pch/ab4f2afdadf39749/pch.h -DIS_NOT_POW2_NUM_L1_BANKS=1 -DLOG_BASE_2_OF_NUM_DRAM_BANKS=3 -DNUM_DRAM_BANKS=8 -DNUM_L1_BANKS=120 -DPCIE_NOC_X=19 -DPCIE_NOC_Y=24 -DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 -DPROCESSOR_INDEX=0 -DCOMPILE_FOR_BRISC -DPROGRAMMABLE_CORE_TYPE=0 -DARCH_BLACKHOLE -DDISPATCH_MESSAGE_ADDR=4290184248 -DKERNEL_BUILD -DFABRIC_1D_PKT_HDR_EXTENSION_WORDS=0 -DROUTING_MODE=137 -DNOC_INDEX=1 -DNOC_MODE=0 -DFULL_KERNEL_NAME="np_h_mux_writer/13374125391803082889/" -DKERNEL_COMPILE_TIME_ARGS=1,0,2,2048,2,2048,2,4,4400,111616,111648,2 -c -o /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_h_mux_writer/13374125391803082889/brisc/brisck.8639003875793996594_2211703.o /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/brisck.cc -MF /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_h_mux_writer/13374125391803082889/brisc/brisck.8639003875793996594_2211703.d
+In file included from ../kernel_includes.hpp:2,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/brisck.cc:21:
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_mux_writer.cpp: In function 'void kernel_main()':
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_mux_writer.cpp:129:45: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  129 |                             l1, get_noc_addr(frame_base + pad_id * num_sticks_per_halo_dim + col, dst_accessor),
+      |                                 ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+In file included from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/api/dataflow/dataflow_api.h:15,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/firmware_common.h:23,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/brisck.cc:16:
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_mux_writer.cpp:141:45: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  141 |                             l1, get_noc_addr(frame_base + pad_id * num_sticks_per_halo_dim + col, dst_accessor),
+      |                                 ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_mux_writer.cpp:166:80: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  166 |                             tt::tt_fabric::NocUnicastCommandHeader{get_noc_addr(base_row + w, dst_accessor)},
+      |                                                                    ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+Building brisc, compile step:
+/var/tmp/fasth3/t376/b/runtime/sfpi/compiler/bin/riscv-tt-elf-g++ -O2 -std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -fno-use-cxa-atexit -g -MMD -Wall -Werror -Wno-error=deprecated-declarations -Wno-error=multistatement-macros -Wno-error=parentheses -Wno-error=unused-but-set-variable -Wno-unused-variable -Wno-unused-function --param=min-pagesize=0 -mcpu=tt-bh -fno-tree-loop-distribute-patterns -Winvalid-pch -Wno-error=invalid-pch -I. -I.. -I/var/tmp/fasth3/t376/b/ -I/var/tmp/fasth3/t376/b/ttnn -I/var/tmp/fasth3/t376/b/ttnn/cpp -I/var/tmp/fasth3/t376/b/tt_metal -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/common -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tools/include -I/var/tmp/fasth3/t376/b/tt_metal/hostdevcommon/api -I/var/tmp/fasth3/t376/b/tt_metal/api/ -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/common -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/llk_io -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/blackhole_defines -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/noc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/common/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/hal -I/var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx -I/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels -include /var/tmp/fasth3/t376/jit/tt-metal-cache/pch/ab4f2afdadf39749/pch.h -DIS_NOT_POW2_NUM_L1_BANKS=1 -DLOG_BASE_2_OF_NUM_DRAM_BANKS=3 -DNUM_DRAM_BANKS=8 -DNUM_L1_BANKS=120 -DPCIE_NOC_X=19 -DPCIE_NOC_Y=24 -DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 -DPROCESSOR_INDEX=0 -DCOMPILE_FOR_BRISC -DPROGRAMMABLE_CORE_TYPE=0 -DARCH_BLACKHOLE -DDISPATCH_MESSAGE_ADDR=4290184248 -DKERNEL_BUILD -DFABRIC_1D_PKT_HDR_EXTENSION_WORDS=0 -DROUTING_MODE=137 -DNOC_INDEX=1 -DNOC_MODE=0 -DFULL_KERNEL_NAME="np_w_mux_writer/16898113985004325179/" -DKERNEL_COMPILE_TIME_ARGS=0,2048,2,2048,2,4,4400,111616,111648,2 -c -o /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_w_mux_writer/16898113985004325179/brisc/brisck.8639003875793996594_2211703.o /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/brisck.cc -MF /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_w_mux_writer/16898113985004325179/brisc/brisck.8639003875793996594_2211703.d
+In file included from ../kernel_includes.hpp:2,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/brisck.cc:21:
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_w_mux_writer.cpp: In function 'void kernel_main()':
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_w_mux_writer.cpp:139:59: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  139 |                 const uint64_t dst_noc_addr = get_noc_addr(base + r, dst_accessor);
+      |                                               ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~
+In file included from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/api/dataflow/dataflow_api.h:15,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/firmware_common.h:23,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/brisck.cc:16:
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+2026-10-11 00:28:45.723 | info     |    BuildKernels | compiled np_w_mux_writer/16898113985004325179/ in 732 ms (build.cpp:1113)
+2026-10-11 00:28:45.751 | info     |    BuildKernels | compiled np_h_mux_writer/13374125391803082889/ in 760 ms (build.cpp:1113)
+2026-10-11 00:28:46.484 | info     |    BuildKernels | compiled reader_vol2col/9633122567342423770/ in 667 ms (build.cpp:1113)
+2026-10-11 00:28:47.003 | info     |    BuildKernels | compiled writer/4165026740554099245/ in 509 ms (build.cpp:1113)
+2026-10-11 00:28:47.118 | info     |    BuildKernels | compiled reader_vol2col/15187524474318430549/ in 623 ms (build.cpp:1113)
+2026-10-11 00:28:47.250 | info     |    BuildKernels | compiled compute/3228929658943303430/ in 756 ms (build.cpp:1113)
+2026-10-11 00:28:47.269 | info     |    BuildKernels | compiled compute/3228929658943303430/ in 775 ms (build.cpp:1113)
+2026-10-11 00:28:47.308 | info     |    BuildKernels | compiled compute/3228929658943303430/ in 814 ms (build.cpp:1113)
+2026-10-11 00:28:47.783 | info     |    BuildKernels | compiled writer/16833763045748061378/ in 462 ms (build.cpp:1113)
+2026-10-11 00:28:47.849 | info     |    BuildKernels | compiled reader_vol2col/3853962273973878437/ in 527 ms (build.cpp:1113)
+2026-10-11 00:28:48.161 | info     |    BuildKernels | compiled broadcast_rm_reader/6353877791815719866/ in 289 ms (build.cpp:1113)
+2026-10-11 00:28:48.731 | info     |    BuildKernels | compiled broadcast_rm_writer/428185647497391231/ in 859 ms (build.cpp:1113)
+2026-10-11 00:28:48.735 | info     |    BuildKernels | compiled broadcast_rm_writer/11717969607145737676/ in 863 ms (build.cpp:1113)
+2026-10-11 00:28:48.748 | info     |    BuildKernels | compiled broadcast_rm_writer/3427319416533045093/ in 876 ms (build.cpp:1113)
+2026-10-11 00:28:48.752 | info     |    BuildKernels | compiled broadcast_rm_writer/13131840306413952951/ in 880 ms (build.cpp:1113)
+2026-10-11 00:28:49.033 | info     |    BuildKernels | compiled writer_unary_stick_layout_interleaved_start_id_metal2/1615281554707367193/ in 268 ms (build.cpp:1113)
+2026-10-11 00:28:49.096 | info     |    BuildKernels | compiled reader_concat_stick_layout_interleaved_start_id/16992000542569600992/ in 331 ms (build.cpp:1113)
+2026-10-11 00:28:49.446 | info     |    BuildKernels | compiled slice_writer_unary_stick_layout_interleaved_start_id/8473396826698875178/ in 341 ms (build.cpp:1113)
+2026-10-11 00:28:49.505 | info     |    BuildKernels | compiled slice_reader_unary_unpad_dims_rm_interleaved_start_id/6647806677561522601/ in 401 ms (build.cpp:1113)
+2026-10-11 00:28:50.495 | info     |    BuildKernels | compiled broadcast_rm_writer/7196806269399289634/ in 865 ms (build.cpp:1113)
+2026-10-11 00:28:50.495 | info     |    BuildKernels | compiled broadcast_rm_writer/6699093281741663235/ in 864 ms (build.cpp:1113)
+2026-10-11 00:28:50.497 | info     |    BuildKernels | compiled broadcast_rm_writer/9933185839318579470/ in 866 ms (build.cpp:1113)
+2026-10-11 00:28:50.498 | info     |    BuildKernels | compiled broadcast_rm_writer/12920172512892814953/ in 868 ms (build.cpp:1113)
+2026-10-11 00:28:50.499 | info     |    BuildKernels | compiled broadcast_rm_writer/908841672961932894/ in 869 ms (build.cpp:1113)
+2026-10-11 00:28:50.501 | info     |    BuildKernels | compiled broadcast_rm_writer/8574453060892044599/ in 870 ms (build.cpp:1113)
+2026-10-11 00:28:50.502 | info     |    BuildKernels | compiled broadcast_rm_writer/4133518803505141617/ in 871 ms (build.cpp:1113)
+2026-10-11 00:28:50.509 | info     |    BuildKernels | compiled broadcast_rm_writer/1929214860238188614/ in 880 ms (build.cpp:1113)
+2026-10-11 00:28:50.897 | info     |    BuildKernels | compiled reader_concat_stick_layout_interleaved_start_id/11020101726300470610/ in 381 ms (build.cpp:1113)
+2026-10-11 00:28:51.285 | info     |    BuildKernels | compiled writer_unary_interleaved_start_id_blocked_rm_output/6873757588521357286/ in 316 ms (build.cpp:1113)
+2026-10-11 00:28:51.377 | info     |    BuildKernels | compiled reader_unary_interleaved_ln/3714304128829880522/ in 409 ms (build.cpp:1113)
+2026-10-11 00:28:51.820 | info     |    BuildKernels | compiled layernorm/10196110390452433278/ in 851 ms (build.cpp:1113)
+2026-10-11 00:28:51.845 | info     |    BuildKernels | compiled layernorm/10196110390452433278/ in 876 ms (build.cpp:1113)
+2026-10-11 00:28:52.345 | info     |    BuildKernels | compiled layernorm/10196110390452433278/ in 1376 ms (build.cpp:1113)
+Building ncrisc, compile step:
+/var/tmp/fasth3/t376/b/runtime/sfpi/compiler/bin/riscv-tt-elf-g++ -O2 -std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -fno-use-cxa-atexit -g -MMD -Wall -Werror -Wno-error=deprecated-declarations -Wno-error=multistatement-macros -Wno-error=parentheses -Wno-error=unused-but-set-variable -Wno-unused-variable -Wno-unused-function --param=min-pagesize=0 -mcpu=tt-bh -fno-tree-loop-distribute-patterns -Winvalid-pch -Wno-error=invalid-pch -I. -I.. -I/var/tmp/fasth3/t376/b/ -I/var/tmp/fasth3/t376/b/ttnn -I/var/tmp/fasth3/t376/b/ttnn/cpp -I/var/tmp/fasth3/t376/b/tt_metal -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/common -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tools/include -I/var/tmp/fasth3/t376/b/tt_metal/hostdevcommon/api -I/var/tmp/fasth3/t376/b/tt_metal/api/ -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/common -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/llk_io -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/blackhole_defines -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/noc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/common/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/hal -I/var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx -I/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels -include /var/tmp/fasth3/t376/jit/tt-metal-cache/pch/ab4f2afdadf39749/pch.h -DIS_NOT_POW2_NUM_L1_BANKS=1 -DLOG_BASE_2_OF_NUM_DRAM_BANKS=3 -DNUM_DRAM_BANKS=8 -DNUM_L1_BANKS=120 -DPCIE_NOC_X=19 -DPCIE_NOC_Y=24 -DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 -DPROCESSOR_INDEX=1 -DCOMPILE_FOR_NCRISC -DPROGRAMMABLE_CORE_TYPE=0 -DARCH_BLACKHOLE -DDISPATCH_MESSAGE_ADDR=4290184248 -DKERNEL_BUILD -DFABRIC_1D_PKT_HDR_EXTENSION_WORDS=0 -DROUTING_MODE=137 -DNOC_INDEX=0 -DNOC_MODE=0 -DFULL_KERNEL_NAME="np_phase2_w_reader/16838407891769419061/" -DKERNEL_COMPILE_TIME_ARGS=0,1,1024,2,1024,2,1024,0,0,4,1 -c -o /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_phase2_w_reader/16838407891769419061/ncrisc/ncrisck.8639003875793996594_2211703.o /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc -MF /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_phase2_w_reader/16838407891769419061/ncrisc/ncrisck.8639003875793996594_2211703.d
+In file included from ../kernel_includes.hpp:2,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc:23:
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_phase2_w_reader.cpp: In function 'void kernel_main()':
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_phase2_w_reader.cpp:145:56: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  145 |                             noc_async_read(get_noc_addr(page, input_accessor), l1_addr, stick_size);
+      |                                            ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~
+In file included from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/api/dataflow/dataflow_api.h:15,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/firmware_common.h:23,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc:17:
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_phase2_w_reader.cpp:155:56: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  155 |                             noc_async_read(get_noc_addr(halo_page, dst_accessor), l1_addr, stick_size);
+      |                                            ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_phase2_w_reader.cpp:234:48: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  234 |                     noc_async_read(get_noc_addr(page, input_accessor), dst_l1_addr, stick_size);
+      |                                    ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_phase2_w_reader.cpp:245:48: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  245 |                     noc_async_read(get_noc_addr(halo_page, dst_accessor), dst_l1_addr, stick_size);
+      |                                    ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_phase2_w_reader.cpp:270:48: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  270 |                     noc_async_read(get_noc_addr(page, input_accessor), dst_l1_addr, stick_size);
+      |                                    ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_phase2_w_reader.cpp:281:48: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  281 |                     noc_async_read(get_noc_addr(halo_page, dst_accessor), dst_l1_addr, stick_size);
+      |                                    ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+Building ncrisc, compile step:
+/var/tmp/fasth3/t376/b/runtime/sfpi/compiler/bin/riscv-tt-elf-g++ -O2 -std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -fno-use-cxa-atexit -g -MMD -Wall -Werror -Wno-error=deprecated-declarations -Wno-error=multistatement-macros -Wno-error=parentheses -Wno-error=unused-but-set-variable -Wno-unused-variable -Wno-unused-function --param=min-pagesize=0 -mcpu=tt-bh -fno-tree-loop-distribute-patterns -Winvalid-pch -Wno-error=invalid-pch -I. -I.. -I/var/tmp/fasth3/t376/b/ -I/var/tmp/fasth3/t376/b/ttnn -I/var/tmp/fasth3/t376/b/ttnn/cpp -I/var/tmp/fasth3/t376/b/tt_metal -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/common -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tools/include -I/var/tmp/fasth3/t376/b/tt_metal/hostdevcommon/api -I/var/tmp/fasth3/t376/b/tt_metal/api/ -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/common -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/llk_io -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/blackhole_defines -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/noc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/common/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/hal -I/var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx -I/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels -include /var/tmp/fasth3/t376/jit/tt-metal-cache/pch/ab4f2afdadf39749/pch.h -DIS_NOT_POW2_NUM_L1_BANKS=1 -DLOG_BASE_2_OF_NUM_DRAM_BANKS=3 -DNUM_DRAM_BANKS=8 -DNUM_L1_BANKS=120 -DPCIE_NOC_X=19 -DPCIE_NOC_Y=24 -DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 -DPROCESSOR_INDEX=1 -DCOMPILE_FOR_NCRISC -DPROGRAMMABLE_CORE_TYPE=0 -DARCH_BLACKHOLE -DDISPATCH_MESSAGE_ADDR=4290184248 -DKERNEL_BUILD -DFABRIC_1D_PKT_HDR_EXTENSION_WORDS=0 -DROUTING_MODE=137 -DNOC_INDEX=0 -DNOC_MODE=0 -DFULL_KERNEL_NAME="np_h_reader/3658499146225899782/" -DKERNEL_COMPILE_TIME_ARGS=0,1,1024,2,1024,0,1,2,4,1 -c -o /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_h_reader/3658499146225899782/ncrisc/ncrisck.8639003875793996594_2211703.o /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc -MF /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_h_reader/3658499146225899782/ncrisc/ncrisck.8639003875793996594_2211703.d
+In file included from ../kernel_includes.hpp:2,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc:23:
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_reader.cpp: In function 'void kernel_main()':
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_reader.cpp:91:57: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+   91 |                     uint64_t src_noc_addr = get_noc_addr(src_stick_id, src_accessor);
+      |                                             ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~
+In file included from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/api/dataflow/dataflow_api.h:15,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/firmware_common.h:23,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc:17:
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_reader.cpp:125:45: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  125 |                                 get_noc_addr(src_stick_id + w, src_accessor),
+      |                                 ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_reader.cpp:133:61: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  133 |                         uint64_t src_noc_addr = get_noc_addr(src_stick_id + iter, src_accessor);
+      |                                                 ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+2026-10-11 00:28:52.677 | info     |    BuildKernels | compiled np_phase2_w_reader/16838407891769419061/ in 270 ms (build.cpp:1113)
+2026-10-11 00:28:52.697 | info     |    BuildKernels | compiled np_h_reader/3658499146225899782/ in 290 ms (build.cpp:1113)
+Building brisc, compile step:
+/var/tmp/fasth3/t376/b/runtime/sfpi/compiler/bin/riscv-tt-elf-g++ -O2 -std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -fno-use-cxa-atexit -g -MMD -Wall -Werror -Wno-error=deprecated-declarations -Wno-error=multistatement-macros -Wno-error=parentheses -Wno-error=unused-but-set-variable -Wno-unused-variable -Wno-unused-function --param=min-pagesize=0 -mcpu=tt-bh -fno-tree-loop-distribute-patterns -Winvalid-pch -Wno-error=invalid-pch -I. -I.. -I/var/tmp/fasth3/t376/b/ -I/var/tmp/fasth3/t376/b/ttnn -I/var/tmp/fasth3/t376/b/ttnn/cpp -I/var/tmp/fasth3/t376/b/tt_metal -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/common -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tools/include -I/var/tmp/fasth3/t376/b/tt_metal/hostdevcommon/api -I/var/tmp/fasth3/t376/b/tt_metal/api/ -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/common -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/llk_io -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/blackhole_defines -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/noc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/common/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/hal -I/var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx -I/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels -include /var/tmp/fasth3/t376/jit/tt-metal-cache/pch/ab4f2afdadf39749/pch.h -DIS_NOT_POW2_NUM_L1_BANKS=1 -DLOG_BASE_2_OF_NUM_DRAM_BANKS=3 -DNUM_DRAM_BANKS=8 -DNUM_L1_BANKS=120 -DPCIE_NOC_X=19 -DPCIE_NOC_Y=24 -DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 -DPROCESSOR_INDEX=0 -DCOMPILE_FOR_BRISC -DPROGRAMMABLE_CORE_TYPE=0 -DARCH_BLACKHOLE -DDISPATCH_MESSAGE_ADDR=4290184248 -DKERNEL_BUILD -DFABRIC_1D_PKT_HDR_EXTENSION_WORDS=0 -DROUTING_MODE=137 -DNOC_INDEX=1 -DNOC_MODE=0 -DFULL_KERNEL_NAME="np_w_mux_writer/10174012709647838633/" -DKERNEL_COMPILE_TIME_ARGS=0,1024,2,1024,4,4,4400,111616,111648,4 -c -o /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_w_mux_writer/10174012709647838633/brisc/brisck.8639003875793996594_2211703.o /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/brisck.cc -MF /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_w_mux_writer/10174012709647838633/brisc/brisck.8639003875793996594_2211703.d
+In file included from ../kernel_includes.hpp:2,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/brisck.cc:21:
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_w_mux_writer.cpp: In function 'void kernel_main()':
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_w_mux_writer.cpp:139:59: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  139 |                 const uint64_t dst_noc_addr = get_noc_addr(base + r, dst_accessor);
+      |                                               ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~
+In file included from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/api/dataflow/dataflow_api.h:15,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/firmware_common.h:23,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/brisck.cc:16:
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+Building brisc, compile step:
+/var/tmp/fasth3/t376/b/runtime/sfpi/compiler/bin/riscv-tt-elf-g++ -O2 -std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -fno-use-cxa-atexit -g -MMD -Wall -Werror -Wno-error=deprecated-declarations -Wno-error=multistatement-macros -Wno-error=parentheses -Wno-error=unused-but-set-variable -Wno-unused-variable -Wno-unused-function --param=min-pagesize=0 -mcpu=tt-bh -fno-tree-loop-distribute-patterns -Winvalid-pch -Wno-error=invalid-pch -I. -I.. -I/var/tmp/fasth3/t376/b/ -I/var/tmp/fasth3/t376/b/ttnn -I/var/tmp/fasth3/t376/b/ttnn/cpp -I/var/tmp/fasth3/t376/b/tt_metal -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/common -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tools/include -I/var/tmp/fasth3/t376/b/tt_metal/hostdevcommon/api -I/var/tmp/fasth3/t376/b/tt_metal/api/ -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/common -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/llk_io -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/blackhole_defines -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/noc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/common/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/hal -I/var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx -I/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels -include /var/tmp/fasth3/t376/jit/tt-metal-cache/pch/ab4f2afdadf39749/pch.h -DIS_NOT_POW2_NUM_L1_BANKS=1 -DLOG_BASE_2_OF_NUM_DRAM_BANKS=3 -DNUM_DRAM_BANKS=8 -DNUM_L1_BANKS=120 -DPCIE_NOC_X=19 -DPCIE_NOC_Y=24 -DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 -DPROCESSOR_INDEX=0 -DCOMPILE_FOR_BRISC -DPROGRAMMABLE_CORE_TYPE=0 -DARCH_BLACKHOLE -DDISPATCH_MESSAGE_ADDR=4290184248 -DKERNEL_BUILD -DFABRIC_1D_PKT_HDR_EXTENSION_WORDS=0 -DROUTING_MODE=137 -DNOC_INDEX=1 -DNOC_MODE=0 -DFULL_KERNEL_NAME="np_h_mux_writer/18417464824767632587/" -DKERNEL_COMPILE_TIME_ARGS=1,0,2,1024,2,1024,4,4,4400,111616,111648,4 -c -o /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_h_mux_writer/18417464824767632587/brisc/brisck.8639003875793996594_2211703.o /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/brisck.cc -MF /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_h_mux_writer/18417464824767632587/brisc/brisck.8639003875793996594_2211703.d
+In file included from ../kernel_includes.hpp:2,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/brisck.cc:21:
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_mux_writer.cpp: In function 'void kernel_main()':
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_mux_writer.cpp:129:45: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  129 |                             l1, get_noc_addr(frame_base + pad_id * num_sticks_per_halo_dim + col, dst_accessor),
+      |                                 ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+In file included from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/api/dataflow/dataflow_api.h:15,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/firmware_common.h:23,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/brisck.cc:16:
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_mux_writer.cpp:141:45: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  141 |                             l1, get_noc_addr(frame_base + pad_id * num_sticks_per_halo_dim + col, dst_accessor),
+      |                                 ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_mux_writer.cpp:166:80: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  166 |                             tt::tt_fabric::NocUnicastCommandHeader{get_noc_addr(base_row + w, dst_accessor)},
+      |                                                                    ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+2026-10-11 00:28:52.959 | info     |    BuildKernels | compiled tt_fabric_mux/9856426168385189176/ in 551 ms (build.cpp:1113)
+2026-10-11 00:28:52.997 | info     |    BuildKernels | compiled np_w_mux_writer/10174012709647838633/ in 589 ms (build.cpp:1113)
+2026-10-11 00:28:53.049 | info     |    BuildKernels | compiled np_h_mux_writer/18417464824767632587/ in 641 ms (build.cpp:1113)
+2026-10-11 00:28:53.637 | info     |    BuildKernels | compiled reader_vol2col/121350609156236219/ in 485 ms (build.cpp:1113)
+2026-10-11 00:28:53.674 | info     |    BuildKernels | compiled writer/15253222655510934991/ in 521 ms (build.cpp:1113)
+2026-10-11 00:28:53.839 | info     |    BuildKernels | compiled compute/16862434550477092315/ in 686 ms (build.cpp:1113)
+2026-10-11 00:28:53.890 | info     |    BuildKernels | compiled compute/16862434550477092315/ in 737 ms (build.cpp:1113)
+2026-10-11 00:28:53.909 | info     |    BuildKernels | compiled compute/16862434550477092315/ in 756 ms (build.cpp:1113)
+2026-10-11 00:28:54.404 | info     |    BuildKernels | compiled reader_vol2col/15815593137301754121/ in 486 ms (build.cpp:1113)
+2026-10-11 00:28:54.470 | info     |    BuildKernels | compiled writer/444026243316852471/ in 552 ms (build.cpp:1113)
+2026-10-11 00:28:54.628 | info     |    BuildKernels | compiled compute/9423357575350197456/ in 711 ms (build.cpp:1113)
+2026-10-11 00:28:54.692 | info     |    BuildKernels | compiled compute/9423357575350197456/ in 774 ms (build.cpp:1113)
+2026-10-11 00:28:54.693 | info     |    BuildKernels | compiled compute/9423357575350197456/ in 776 ms (build.cpp:1113)
+2026-10-11 00:28:55.170 | info     |    BuildKernels | compiled writer/14545910516778527818/ in 469 ms (build.cpp:1113)
+2026-10-11 00:28:55.191 | info     |    BuildKernels | compiled reader_vol2col/17620650223654958738/ in 489 ms (build.cpp:1113)
+2026-10-11 00:28:55.839 | info     |    BuildKernels | compiled reader_vol2col/5180775591563095668/ in 494 ms (build.cpp:1113)
+2026-10-11 00:28:55.871 | info     |    BuildKernels | compiled writer/4373530106967961393/ in 526 ms (build.cpp:1113)
+2026-10-11 00:28:56.019 | info     |    BuildKernels | compiled compute/6430703252782304697/ in 673 ms (build.cpp:1113)
+2026-10-11 00:28:56.086 | info     |    BuildKernels | compiled compute/6430703252782304697/ in 740 ms (build.cpp:1113)
+2026-10-11 00:28:56.101 | info     |    BuildKernels | compiled compute/6430703252782304697/ in 755 ms (build.cpp:1113)
+2026-10-11 00:28:56.592 | info     |    BuildKernels | compiled reader_vol2col/13117068749300472456/ in 482 ms (build.cpp:1113)
+2026-10-11 00:28:56.652 | info     |    BuildKernels | compiled writer/851989646457383924/ in 542 ms (build.cpp:1113)
+2026-10-11 00:28:56.836 | info     |    BuildKernels | compiled compute/12038632447964200095/ in 726 ms (build.cpp:1113)
+2026-10-11 00:28:56.873 | info     |    BuildKernels | compiled compute/12038632447964200095/ in 764 ms (build.cpp:1113)
+2026-10-11 00:28:56.884 | info     |    BuildKernels | compiled compute/12038632447964200095/ in 774 ms (build.cpp:1113)
+2026-10-11 00:28:57.385 | info     |    BuildKernels | compiled reader_vol2col/7557024305509398564/ in 490 ms (build.cpp:1113)
+2026-10-11 00:28:57.421 | info     |    BuildKernels | compiled writer/5197909595514967636/ in 527 ms (build.cpp:1113)
+2026-10-11 00:28:57.752 | info     |    BuildKernels | compiled writer_unary_interleaved_start_id_blocked_rm_output/7514986244280584977/ in 325 ms (build.cpp:1113)
+2026-10-11 00:28:57.834 | info     |    BuildKernels | compiled reader_unary_interleaved_ln/9989450575681690527/ in 407 ms (build.cpp:1113)
+2026-10-11 00:28:58.273 | info     |    BuildKernels | compiled layernorm/4621422071867338974/ in 846 ms (build.cpp:1113)
+2026-10-11 00:28:58.297 | info     |    BuildKernels | compiled layernorm/4621422071867338974/ in 869 ms (build.cpp:1113)
+2026-10-11 00:28:58.768 | info     |    BuildKernels | compiled layernorm/4621422071867338974/ in 1340 ms (build.cpp:1113)
+Building ncrisc, compile step:
+/var/tmp/fasth3/t376/b/runtime/sfpi/compiler/bin/riscv-tt-elf-g++ -O2 -std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -fno-use-cxa-atexit -g -MMD -Wall -Werror -Wno-error=deprecated-declarations -Wno-error=multistatement-macros -Wno-error=parentheses -Wno-error=unused-but-set-variable -Wno-unused-variable -Wno-unused-function --param=min-pagesize=0 -mcpu=tt-bh -fno-tree-loop-distribute-patterns -Winvalid-pch -Wno-error=invalid-pch -I. -I.. -I/var/tmp/fasth3/t376/b/ -I/var/tmp/fasth3/t376/b/ttnn -I/var/tmp/fasth3/t376/b/ttnn/cpp -I/var/tmp/fasth3/t376/b/tt_metal -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/common -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tools/include -I/var/tmp/fasth3/t376/b/tt_metal/hostdevcommon/api -I/var/tmp/fasth3/t376/b/tt_metal/api/ -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/common -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/llk_io -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/blackhole_defines -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/noc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/common/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/hal -I/var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx -I/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels -include /var/tmp/fasth3/t376/jit/tt-metal-cache/pch/ab4f2afdadf39749/pch.h -DIS_NOT_POW2_NUM_L1_BANKS=1 -DLOG_BASE_2_OF_NUM_DRAM_BANKS=3 -DNUM_DRAM_BANKS=8 -DNUM_L1_BANKS=120 -DPCIE_NOC_X=19 -DPCIE_NOC_Y=24 -DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 -DPROCESSOR_INDEX=1 -DCOMPILE_FOR_NCRISC -DPROGRAMMABLE_CORE_TYPE=0 -DARCH_BLACKHOLE -DDISPATCH_MESSAGE_ADDR=4290184248 -DKERNEL_BUILD -DFABRIC_1D_PKT_HDR_EXTENSION_WORDS=0 -DROUTING_MODE=137 -DNOC_INDEX=0 -DNOC_MODE=0 -DFULL_KERNEL_NAME="np_phase2_w_reader/5749085587809464148/" -DKERNEL_COMPILE_TIME_ARGS=0,1,512,2,512,2,512,0,0,8,1 -c -o /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_phase2_w_reader/5749085587809464148/ncrisc/ncrisck.8639003875793996594_2211703.o /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc -MF /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_phase2_w_reader/5749085587809464148/ncrisc/ncrisck.8639003875793996594_2211703.d
+In file included from ../kernel_includes.hpp:2,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc:23:
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_phase2_w_reader.cpp: In function 'void kernel_main()':
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_phase2_w_reader.cpp:145:56: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  145 |                             noc_async_read(get_noc_addr(page, input_accessor), l1_addr, stick_size);
+      |                                            ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~
+In file included from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/api/dataflow/dataflow_api.h:15,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/firmware_common.h:23,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc:17:
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_phase2_w_reader.cpp:155:56: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  155 |                             noc_async_read(get_noc_addr(halo_page, dst_accessor), l1_addr, stick_size);
+      |                                            ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_phase2_w_reader.cpp:234:48: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  234 |                     noc_async_read(get_noc_addr(page, input_accessor), dst_l1_addr, stick_size);
+      |                                    ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_phase2_w_reader.cpp:245:48: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  245 |                     noc_async_read(get_noc_addr(halo_page, dst_accessor), dst_l1_addr, stick_size);
+      |                                    ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_phase2_w_reader.cpp:270:48: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  270 |                     noc_async_read(get_noc_addr(page, input_accessor), dst_l1_addr, stick_size);
+      |                                    ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_phase2_w_reader.cpp:281:48: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  281 |                     noc_async_read(get_noc_addr(halo_page, dst_accessor), dst_l1_addr, stick_size);
+      |                                    ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+Building ncrisc, compile step:
+/var/tmp/fasth3/t376/b/runtime/sfpi/compiler/bin/riscv-tt-elf-g++ -O2 -std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -fno-use-cxa-atexit -g -MMD -Wall -Werror -Wno-error=deprecated-declarations -Wno-error=multistatement-macros -Wno-error=parentheses -Wno-error=unused-but-set-variable -Wno-unused-variable -Wno-unused-function --param=min-pagesize=0 -mcpu=tt-bh -fno-tree-loop-distribute-patterns -Winvalid-pch -Wno-error=invalid-pch -I. -I.. -I/var/tmp/fasth3/t376/b/ -I/var/tmp/fasth3/t376/b/ttnn -I/var/tmp/fasth3/t376/b/ttnn/cpp -I/var/tmp/fasth3/t376/b/tt_metal -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/common -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tools/include -I/var/tmp/fasth3/t376/b/tt_metal/hostdevcommon/api -I/var/tmp/fasth3/t376/b/tt_metal/api/ -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/common -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/llk_io -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/blackhole_defines -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/noc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/common/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/hal -I/var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx -I/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels -include /var/tmp/fasth3/t376/jit/tt-metal-cache/pch/ab4f2afdadf39749/pch.h -DIS_NOT_POW2_NUM_L1_BANKS=1 -DLOG_BASE_2_OF_NUM_DRAM_BANKS=3 -DNUM_DRAM_BANKS=8 -DNUM_L1_BANKS=120 -DPCIE_NOC_X=19 -DPCIE_NOC_Y=24 -DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 -DPROCESSOR_INDEX=1 -DCOMPILE_FOR_NCRISC -DPROGRAMMABLE_CORE_TYPE=0 -DARCH_BLACKHOLE -DDISPATCH_MESSAGE_ADDR=4290184248 -DKERNEL_BUILD -DFABRIC_1D_PKT_HDR_EXTENSION_WORDS=0 -DROUTING_MODE=137 -DNOC_INDEX=0 -DNOC_MODE=0 -DFULL_KERNEL_NAME="np_h_reader/5439120074172901906/" -DKERNEL_COMPILE_TIME_ARGS=0,1,512,2,512,0,1,2,8,1 -c -o /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_h_reader/5439120074172901906/ncrisc/ncrisck.8639003875793996594_2211703.o /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc -MF /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_h_reader/5439120074172901906/ncrisc/ncrisck.8639003875793996594_2211703.d
+In file included from ../kernel_includes.hpp:2,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc:23:
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_reader.cpp: In function 'void kernel_main()':
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_reader.cpp:91:57: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+   91 |                     uint64_t src_noc_addr = get_noc_addr(src_stick_id, src_accessor);
+      |                                             ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~
+In file included from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/api/dataflow/dataflow_api.h:15,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/firmware_common.h:23,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc:17:
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_reader.cpp:125:45: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  125 |                                 get_noc_addr(src_stick_id + w, src_accessor),
+      |                                 ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_reader.cpp:133:61: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  133 |                         uint64_t src_noc_addr = get_noc_addr(src_stick_id + iter, src_accessor);
+      |                                                 ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+2026-10-11 00:28:59.128 | info     |    BuildKernels | compiled np_phase2_w_reader/5749085587809464148/ in 279 ms (build.cpp:1113)
+2026-10-11 00:28:59.148 | info     |    BuildKernels | compiled np_h_reader/5439120074172901906/ in 299 ms (build.cpp:1113)
+Building brisc, compile step:
+/var/tmp/fasth3/t376/b/runtime/sfpi/compiler/bin/riscv-tt-elf-g++ -O2 -std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -fno-use-cxa-atexit -g -MMD -Wall -Werror -Wno-error=deprecated-declarations -Wno-error=multistatement-macros -Wno-error=parentheses -Wno-error=unused-but-set-variable -Wno-unused-variable -Wno-unused-function --param=min-pagesize=0 -mcpu=tt-bh -fno-tree-loop-distribute-patterns -Winvalid-pch -Wno-error=invalid-pch -I. -I.. -I/var/tmp/fasth3/t376/b/ -I/var/tmp/fasth3/t376/b/ttnn -I/var/tmp/fasth3/t376/b/ttnn/cpp -I/var/tmp/fasth3/t376/b/tt_metal -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/common -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tools/include -I/var/tmp/fasth3/t376/b/tt_metal/hostdevcommon/api -I/var/tmp/fasth3/t376/b/tt_metal/api/ -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/common -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/llk_io -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/blackhole_defines -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/noc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/common/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/hal -I/var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx -I/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels -include /var/tmp/fasth3/t376/jit/tt-metal-cache/pch/ab4f2afdadf39749/pch.h -DIS_NOT_POW2_NUM_L1_BANKS=1 -DLOG_BASE_2_OF_NUM_DRAM_BANKS=3 -DNUM_DRAM_BANKS=8 -DNUM_L1_BANKS=120 -DPCIE_NOC_X=19 -DPCIE_NOC_Y=24 -DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 -DPROCESSOR_INDEX=0 -DCOMPILE_FOR_BRISC -DPROGRAMMABLE_CORE_TYPE=0 -DARCH_BLACKHOLE -DDISPATCH_MESSAGE_ADDR=4290184248 -DKERNEL_BUILD -DFABRIC_1D_PKT_HDR_EXTENSION_WORDS=0 -DROUTING_MODE=137 -DNOC_INDEX=1 -DNOC_MODE=0 -DFULL_KERNEL_NAME="np_w_mux_writer/9322533728593962748/" -DKERNEL_COMPILE_TIME_ARGS=0,512,2,512,8,4,4400,111616,111648,4 -c -o /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_w_mux_writer/9322533728593962748/brisc/brisck.8639003875793996594_2211703.o /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/brisck.cc -MF /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_w_mux_writer/9322533728593962748/brisc/brisck.8639003875793996594_2211703.d
+In file included from ../kernel_includes.hpp:2,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/brisck.cc:21:
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_w_mux_writer.cpp: In function 'void kernel_main()':
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_w_mux_writer.cpp:139:59: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  139 |                 const uint64_t dst_noc_addr = get_noc_addr(base + r, dst_accessor);
+      |                                               ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~
+In file included from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/api/dataflow/dataflow_api.h:15,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/firmware_common.h:23,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/brisck.cc:16:
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+Building brisc, compile step:
+/var/tmp/fasth3/t376/b/runtime/sfpi/compiler/bin/riscv-tt-elf-g++ -O2 -std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -fno-use-cxa-atexit -g -MMD -Wall -Werror -Wno-error=deprecated-declarations -Wno-error=multistatement-macros -Wno-error=parentheses -Wno-error=unused-but-set-variable -Wno-unused-variable -Wno-unused-function --param=min-pagesize=0 -mcpu=tt-bh -fno-tree-loop-distribute-patterns -Winvalid-pch -Wno-error=invalid-pch -I. -I.. -I/var/tmp/fasth3/t376/b/ -I/var/tmp/fasth3/t376/b/ttnn -I/var/tmp/fasth3/t376/b/ttnn/cpp -I/var/tmp/fasth3/t376/b/tt_metal -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/common -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tools/include -I/var/tmp/fasth3/t376/b/tt_metal/hostdevcommon/api -I/var/tmp/fasth3/t376/b/tt_metal/api/ -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/common -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/llk_io -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/blackhole_defines -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/noc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/common/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/hal -I/var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx -I/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels -include /var/tmp/fasth3/t376/jit/tt-metal-cache/pch/ab4f2afdadf39749/pch.h -DIS_NOT_POW2_NUM_L1_BANKS=1 -DLOG_BASE_2_OF_NUM_DRAM_BANKS=3 -DNUM_DRAM_BANKS=8 -DNUM_L1_BANKS=120 -DPCIE_NOC_X=19 -DPCIE_NOC_Y=24 -DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 -DPROCESSOR_INDEX=0 -DCOMPILE_FOR_BRISC -DPROGRAMMABLE_CORE_TYPE=0 -DARCH_BLACKHOLE -DDISPATCH_MESSAGE_ADDR=4290184248 -DKERNEL_BUILD -DFABRIC_1D_PKT_HDR_EXTENSION_WORDS=0 -DROUTING_MODE=137 -DNOC_INDEX=1 -DNOC_MODE=0 -DFULL_KERNEL_NAME="np_h_mux_writer/5021589443583502140/" -DKERNEL_COMPILE_TIME_ARGS=1,0,2,512,2,512,8,4,4400,111616,111648,4 -c -o /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_h_mux_writer/5021589443583502140/brisc/brisck.8639003875793996594_2211703.o /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/brisck.cc -MF /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_h_mux_writer/5021589443583502140/brisc/brisck.8639003875793996594_2211703.d
+In file included from ../kernel_includes.hpp:2,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/brisck.cc:21:
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_mux_writer.cpp: In function 'void kernel_main()':
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_mux_writer.cpp:129:45: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  129 |                             l1, get_noc_addr(frame_base + pad_id * num_sticks_per_halo_dim + col, dst_accessor),
+      |                                 ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+In file included from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/api/dataflow/dataflow_api.h:15,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/firmware_common.h:23,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/brisck.cc:16:
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_mux_writer.cpp:141:45: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  141 |                             l1, get_noc_addr(frame_base + pad_id * num_sticks_per_halo_dim + col, dst_accessor),
+      |                                 ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_mux_writer.cpp:166:80: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  166 |                             tt::tt_fabric::NocUnicastCommandHeader{get_noc_addr(base_row + w, dst_accessor)},
+      |                                                                    ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+2026-10-11 00:28:59.436 | info     |    BuildKernels | compiled np_w_mux_writer/9322533728593962748/ in 587 ms (build.cpp:1113)
+2026-10-11 00:28:59.471 | info     |    BuildKernels | compiled np_h_mux_writer/5021589443583502140/ in 622 ms (build.cpp:1113)
+2026-10-11 00:29:00.056 | info     |    BuildKernels | compiled reader_vol2col/14262861534886233330/ in 484 ms (build.cpp:1113)
+2026-10-11 00:29:00.093 | info     |    BuildKernels | compiled writer/15485830527585816618/ in 520 ms (build.cpp:1113)
+2026-10-11 00:29:00.235 | info     |    BuildKernels | compiled compute/6801268378919955370/ in 661 ms (build.cpp:1113)
+2026-10-11 00:29:00.311 | info     |    BuildKernels | compiled compute/6801268378919955370/ in 738 ms (build.cpp:1113)
+2026-10-11 00:29:00.338 | info     |    BuildKernels | compiled compute/6801268378919955370/ in 764 ms (build.cpp:1113)
+2026-10-11 00:29:00.837 | info     |    BuildKernels | compiled reader_vol2col/9501331774056711937/ in 492 ms (build.cpp:1113)
+2026-10-11 00:29:00.903 | info     |    BuildKernels | compiled writer/9754074815573876893/ in 557 ms (build.cpp:1113)
+2026-10-11 00:29:01.054 | info     |    BuildKernels | compiled compute/17195557412114372918/ in 708 ms (build.cpp:1113)
+2026-10-11 00:29:01.119 | info     |    BuildKernels | compiled compute/17195557412114372918/ in 773 ms (build.cpp:1113)
+2026-10-11 00:29:01.122 | info     |    BuildKernels | compiled compute/17195557412114372918/ in 776 ms (build.cpp:1113)
+2026-10-11 00:29:01.619 | info     |    BuildKernels | compiled reader_vol2col/14061054581848868023/ in 486 ms (build.cpp:1113)
+2026-10-11 00:29:01.658 | info     |    BuildKernels | compiled writer/17810693441686168693/ in 525 ms (build.cpp:1113)
+2026-10-11 00:29:01.804 | info     |    BuildKernels | compiled compute/16738704753909169234/ in 670 ms (build.cpp:1113)
+2026-10-11 00:29:01.871 | info     |    BuildKernels | compiled compute/16738704753909169234/ in 738 ms (build.cpp:1113)
+2026-10-11 00:29:01.889 | info     |    BuildKernels | compiled compute/16738704753909169234/ in 756 ms (build.cpp:1113)
+2026-10-11 00:29:02.213 | info     |    BuildKernels | compiled writer_unary_interleaved_start_id_blocked_rm_output/10562964131505746697/ in 314 ms (build.cpp:1113)
+2026-10-11 00:29:02.307 | info     |    BuildKernels | compiled reader_unary_interleaved_ln/15708997050641717689/ in 408 ms (build.cpp:1113)
+2026-10-11 00:29:02.716 | info     |    BuildKernels | compiled layernorm/2999014285331543378/ in 816 ms (build.cpp:1113)
+2026-10-11 00:29:02.743 | info     |    BuildKernels | compiled layernorm/2999014285331543378/ in 844 ms (build.cpp:1113)
+2026-10-11 00:29:03.229 | info     |    BuildKernels | compiled layernorm/2999014285331543378/ in 1330 ms (build.cpp:1113)
+Building brisc, compile step:
+/var/tmp/fasth3/t376/b/runtime/sfpi/compiler/bin/riscv-tt-elf-g++ -O2 -std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -fno-use-cxa-atexit -g -MMD -Wall -Werror -Wno-error=deprecated-declarations -Wno-error=multistatement-macros -Wno-error=parentheses -Wno-error=unused-but-set-variable -Wno-unused-variable -Wno-unused-function --param=min-pagesize=0 -mcpu=tt-bh -fno-tree-loop-distribute-patterns -Winvalid-pch -Wno-error=invalid-pch -I. -I.. -I/var/tmp/fasth3/t376/b/ -I/var/tmp/fasth3/t376/b/ttnn -I/var/tmp/fasth3/t376/b/ttnn/cpp -I/var/tmp/fasth3/t376/b/tt_metal -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/common -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tools/include -I/var/tmp/fasth3/t376/b/tt_metal/hostdevcommon/api -I/var/tmp/fasth3/t376/b/tt_metal/api/ -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/common -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/llk_io -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/blackhole_defines -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/noc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/common/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/hal -I/var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx -I/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels -include /var/tmp/fasth3/t376/jit/tt-metal-cache/pch/ab4f2afdadf39749/pch.h -DIS_NOT_POW2_NUM_L1_BANKS=1 -DLOG_BASE_2_OF_NUM_DRAM_BANKS=3 -DNUM_DRAM_BANKS=8 -DNUM_L1_BANKS=120 -DPCIE_NOC_X=19 -DPCIE_NOC_Y=24 -DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 -DPROCESSOR_INDEX=0 -DCOMPILE_FOR_BRISC -DPROGRAMMABLE_CORE_TYPE=0 -DARCH_BLACKHOLE -DDISPATCH_MESSAGE_ADDR=4290184248 -DKERNEL_BUILD -DFABRIC_1D_PKT_HDR_EXTENSION_WORDS=0 -DROUTING_MODE=137 -DNOC_INDEX=1 -DNOC_MODE=0 -DFULL_KERNEL_NAME="np_w_mux_writer/13440346684647796296/" -DKERNEL_COMPILE_TIME_ARGS=0,256,2,256,17,4,4400,111616,111648,4 -c -o /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_w_mux_writer/13440346684647796296/brisc/brisck.8639003875793996594_2211703.o /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/brisck.cc -MF /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_w_mux_writer/13440346684647796296/brisc/brisck.8639003875793996594_2211703.d
+In file included from ../kernel_includes.hpp:2,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/brisck.cc:21:
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_w_mux_writer.cpp: In function 'void kernel_main()':
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_w_mux_writer.cpp:139:59: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  139 |                 const uint64_t dst_noc_addr = get_noc_addr(base + r, dst_accessor);
+      |                                               ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~
+In file included from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/api/dataflow/dataflow_api.h:15,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/firmware_common.h:23,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/brisck.cc:16:
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+Building brisc, compile step:
+/var/tmp/fasth3/t376/b/runtime/sfpi/compiler/bin/riscv-tt-elf-g++ -O2 -std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -fno-use-cxa-atexit -g -MMD -Wall -Werror -Wno-error=deprecated-declarations -Wno-error=multistatement-macros -Wno-error=parentheses -Wno-error=unused-but-set-variable -Wno-unused-variable -Wno-unused-function --param=min-pagesize=0 -mcpu=tt-bh -fno-tree-loop-distribute-patterns -Winvalid-pch -Wno-error=invalid-pch -I. -I.. -I/var/tmp/fasth3/t376/b/ -I/var/tmp/fasth3/t376/b/ttnn -I/var/tmp/fasth3/t376/b/ttnn/cpp -I/var/tmp/fasth3/t376/b/tt_metal -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/common -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tools/include -I/var/tmp/fasth3/t376/b/tt_metal/hostdevcommon/api -I/var/tmp/fasth3/t376/b/tt_metal/api/ -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/common -I/var/tmp/fasth3/t376/b/tt_metal/hw/ckernels/blackhole/metal/llk_io -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/blackhole_defines -I/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/tt-1xx/blackhole/noc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/common/inc -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib -I/var/tmp/fasth3/t376/b/tt_metal/tt-llk/tt_llk_blackhole/llk_lib/hal -I/var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx -I/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels -include /var/tmp/fasth3/t376/jit/tt-metal-cache/pch/ab4f2afdadf39749/pch.h -DIS_NOT_POW2_NUM_L1_BANKS=1 -DLOG_BASE_2_OF_NUM_DRAM_BANKS=3 -DNUM_DRAM_BANKS=8 -DNUM_L1_BANKS=120 -DPCIE_NOC_X=19 -DPCIE_NOC_Y=24 -DTENSIX_FIRMWARE -DLOCAL_MEM_EN=0 -DPROCESSOR_INDEX=0 -DCOMPILE_FOR_BRISC -DPROGRAMMABLE_CORE_TYPE=0 -DARCH_BLACKHOLE -DDISPATCH_MESSAGE_ADDR=4290184248 -DKERNEL_BUILD -DFABRIC_1D_PKT_HDR_EXTENSION_WORDS=0 -DROUTING_MODE=137 -DNOC_INDEX=1 -DNOC_MODE=0 -DFULL_KERNEL_NAME="np_h_mux_writer/12409209643597459794/" -DKERNEL_COMPILE_TIME_ARGS=1,0,2,256,2,256,17,4,4400,111616,111648,4 -c -o /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_h_mux_writer/12409209643597459794/brisc/brisck.8639003875793996594_2211703.o /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/brisck.cc -MF /var/tmp/fasth3/t376/jit/tt-metal-cache9268051462127607463/kernels/np_h_mux_writer/12409209643597459794/brisc/brisck.8639003875793996594_2211703.d
+In file included from ../kernel_includes.hpp:2,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/brisck.cc:21:
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_mux_writer.cpp: In function 'void kernel_main()':
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_mux_writer.cpp:129:45: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  129 |                             l1, get_noc_addr(frame_base + pad_id * num_sticks_per_halo_dim + col, dst_accessor),
+      |                                 ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+In file included from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/api/dataflow/dataflow_api.h:15,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/firmware_common.h:23,
+                 from /var/tmp/fasth3/t376/b/tt_metal/hw/firmware/src/tt-1xx/brisck.cc:16:
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_mux_writer.cpp:141:45: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  141 |                             l1, get_noc_addr(frame_base + pad_id * num_sticks_per_halo_dim + col, dst_accessor),
+      |                                 ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_halo/device/kernels/np_h_mux_writer.cpp:166:80: warning: 'uint64_t get_noc_addr(uint32_t, const InterleavedAddrGen<DRAM>&, uint32_t, uint8_t) [with bool DRAM = true; uint64_t = long long unsigned int; uint32_t = long unsigned int; uint8_t = unsigned char]' is deprecated: Use <typename AddrGen> get_noc_addr instead. [-Wdeprecated-declarations]
+  166 |                             tt::tt_fabric::NocUnicastCommandHeader{get_noc_addr(base_row + w, dst_accessor)},
+      |                                                                    ~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/var/tmp/fasth3/t376/b/tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:439:1: note: declared here
+  439 | get_noc_addr(const uint32_t id, const InterleavedAddrGen<DRAM>& addrgen, uint32_t offset = 0, uint8_t noc = noc_index) {
+      | ^~~~~~~~~~~~
+2026-10-11 00:29:03.887 | info     |    BuildKernels | compiled np_w_mux_writer/13440346684647796296/ in 600 ms (build.cpp:1113)
+2026-10-11 00:29:03.933 | info     |    BuildKernels | compiled np_h_mux_writer/12409209643597459794/ in 646 ms (build.cpp:1113)
+2026-10-11 00:29:04.534 | info     |    BuildKernels | compiled reader_vol2col/12909245076968690818/ in 486 ms (build.cpp:1113)
+2026-10-11 00:29:04.594 | info     |    BuildKernels | compiled writer/18134600867327874840/ in 547 ms (build.cpp:1113)
+2026-10-11 00:29:04.739 | info     |    BuildKernels | compiled compute/3820883063769990776/ in 691 ms (build.cpp:1113)
+2026-10-11 00:29:04.791 | info     |    BuildKernels | compiled compute/3820883063769990776/ in 743 ms (build.cpp:1113)
+2026-10-11 00:29:04.813 | info     |    BuildKernels | compiled compute/3820883063769990776/ in 765 ms (build.cpp:1113)
+2026-10-11 00:29:05.117 | info     |    BuildKernels | compiled reader_unary/2464000524047144114/ in 274 ms (build.cpp:1113)
+2026-10-11 00:29:05.125 | info     |    BuildKernels | compiled writer_unary/897289589561095348/ in 282 ms (build.cpp:1113)
+2026-10-11 00:29:05.160 | info     |    BuildKernels | compiled eltwise_sfpu/9765250962437954525/ in 316 ms (build.cpp:1113)
+2026-10-11 00:29:05.163 | info     |    BuildKernels | compiled eltwise_sfpu/9765250962437954525/ in 320 ms (build.cpp:1113)
+2026-10-11 00:29:05.265 | info     |    BuildKernels | compiled eltwise_sfpu/9765250962437954525/ in 422 ms (build.cpp:1113)
+2026-10-11 00:29:05.580 | info     |    BuildKernels | compiled writer_yuv_planes/6190773255676423512/ in 308 ms (build.cpp:1113)
+2026-10-11 00:29:05.666 | info     |    BuildKernels | compiled reader_yuv_chwt/6138470885853794101/ in 395 ms (build.cpp:1113)
+2026-10-11 00:29:06.060 | info     |    BuildKernels | compiled yuv_compute/17117866676965139215/ in 788 ms (build.cpp:1113)
+2026-10-11 00:29:06.121 | info     |    BuildKernels | compiled yuv_compute/17117866676965139215/ in 849 ms (build.cpp:1113)
+2026-10-11 00:29:06.131 | info     |    BuildKernels | compiled yuv_compute/17117866676965139215/ in 859 ms (build.cpp:1113)
+2026-10-11 00:29:08.249 | info     |    BuildKernels | compiled rm_reshape_interleaved/662647123313054091/ in 411 ms (build.cpp:1113)
+2026-10-11 00:29:08.587 | info     |    BuildKernels | compiled reader_permute_interleaved_rm_blocked_generic/12296803039970614946/ in 334 ms (build.cpp:1113)
+2026-10-11 00:29:08.592 | info     |    BuildKernels | compiled writer_permute_interleaved_rm_blocked_generic/15391643571558755969/ in 339 ms (build.cpp:1113)
+2026-10-11 00:29:09.004 | info     |    BuildKernels | compiled rm_reshape_interleaved/11518781339338402179/ in 408 ms (build.cpp:1113)
+2026-10-11 00:29:09.014 | info     |    BuildKernels | compiled rm_reshape_interleaved/224824527642499771/ in 417 ms (build.cpp:1113)
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_vae_ltx_blk_ab_4x8.py[0m  [1mtest_vae_ltx_blk_ab_4x8[0m  [2m(blackhole, mesh_device0, device_params0)[0m
+
+AB decoder_blocks metadata: [['res_x', {'num_layers': 4}], ['compress_space', {'multiplier': 2}], ['res_x', {'num_layers': 6}], ['compress_time', {'multiplier': 2}], ['res_x', {'num_layers': 4}], ['compress_all', {'multiplier': 1}], ['res_x', {'num_layers': 2}], ['compress_all', {'multiplier': 2}], ['res_x', {'num_layers': 2}]]
+AB old={(4, 8, 128, 48, (3, 3, 3), 147, 68, 60): (128, 64, 6, 2, 16), (4, 8, 128, 128, (3, 3, 3), 147, 68, 60): (128, 64, 6, 4, 8)}
+AB new={(4, 8, 128, 48, (3, 3, 3), 147, 68, 60): (128, 64, 5, 2, 16), (4, 8, 128, 128, (3, 3, 3), 147, 68, 60): (128, 64, 5, 4, 8)}
+AB arm=A_old yuv_s=[0.5202, 0.5086, 0.5178] median=0.5178
+2026-10-11 00:29:14.877 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 19/86 tensors (22%), 5s
+2026-10-11 00:29:17.781 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 86/86 tensors (100%), 8s
+2026-10-11 00:29:17.781 | INFO     | models.tt_dit.utils.progress:__exit__:62 - convert LTXVideoDecoder: done in 8s
+2026-10-11 00:29:18.363 | info     |    BuildKernels | compiled reader_vol2col/556740780005416959/ in 486 ms (build.cpp:1113)
+2026-10-11 00:29:18.432 | info     |    BuildKernels | compiled writer/9434085452461340595/ in 556 ms (build.cpp:1113)
+2026-10-11 00:29:18.569 | info     |    BuildKernels | compiled compute/2792249578666022472/ in 693 ms (build.cpp:1113)
+2026-10-11 00:29:18.641 | info     |    BuildKernels | compiled compute/2792249578666022472/ in 764 ms (build.cpp:1113)
+2026-10-11 00:29:18.659 | info     |    BuildKernels | compiled compute/2792249578666022472/ in 782 ms (build.cpp:1113)
+AB arm=B_new yuv_s=[0.5214, 0.519, 0.5261] median=0.5214
+AB RESULT median_old_s=0.5178 median_new_s=0.5214 new/old=1.0069 identical=True pcc=1.000000 psnr_db=inf maxabs=0
+PASSED
+==========================================================================
+WALL-TIME LEDGER · models/tt_dit/tests/models/ltx/test_vae_ltx_blk_ab_4x8.py::test_vae_ltx_blk_ab_4x8[blackhole-mesh_device0-device_params0]
+--------------------------------------------------------------------------
+category             seconds   %wall   count   notes
+untracked               71.8  100.0%
+--------------------------------------------------------------------------
+TOTAL (tracked)          0.0    0.0%
+TOTAL (wall)            71.8  100.0%
+
+ANOMALIES: none
+==========================================================================
+
+
+==================================== PASSES ====================================
+- generated xml file: /var/tmp/fasth3/t376/b/generated/test_reports/most_recent_tests.xml -
+============================= slowest 25 durations =============================
+71.83s call     models/tt_dit/tests/models/ltx/test_vae_ltx_blk_ab_4x8.py::test_vae_ltx_blk_ab_4x8[blackhole-mesh_device0-device_params0]
+8.74s setup    models/tt_dit/tests/models/ltx/test_vae_ltx_blk_ab_4x8.py::test_vae_ltx_blk_ab_4x8[blackhole-mesh_device0-device_params0]
+0.03s teardown models/tt_dit/tests/models/ltx/test_vae_ltx_blk_ab_4x8.py::test_vae_ltx_blk_ab_4x8[blackhole-mesh_device0-device_params0]
+=========================== short test summary info ============================
+PASSED models/tt_dit/tests/models/ltx/test_vae_ltx_blk_ab_4x8.py::test_vae_ltx_blk_ab_4x8[blackhole-mesh_device0-device_params0]
+========================= 1 passed in 80.65s (0:01:20) =========================
+2026-10-11 00:29:24.270 | info     |    BuildKernels | JIT cache stats: 168/431 hits (39.0%) [168 cached, 1835 build-once dedup, 0 merged artifacts, 0 merged genfiles] (build_cache_telemetry.cpp:268)
+2026-10-11 00:29:24.270 | info     |    BuildKernels | JIT telemetry: 43 registered TelemetryTokens (build_cache_telemetry.cpp:325)
+2026-10-11 00:29:24.514 | info     |          Device | Closing user mode device drivers (tt_cluster.cpp:519)
+2026-10-11 00:29:24.514 | info     |             UMD | Closing devices in cluster (cluster.cpp:1319)
+2026-10-11 00:29:26.881 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1329)
+2026-10-11 00:29:26.882 | info     |             UMD | Cluster destructor started. (cluster.cpp:1050)
+2026-10-11 00:29:26.882 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1063)
+[t376] rc=0 wall 90 s 2026-10-11T00:29:27Z
+T376_EXIT=0

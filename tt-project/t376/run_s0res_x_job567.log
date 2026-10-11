@@ -1,0 +1,131 @@
+[t376] start sweep s0res_x 128,64,5,4,8;128,64,4,4,8;128,64,6,4,8;128,32,5,4,8;128,64,3,4,8;128,64,5,8,4;128,64,7,4,8;128,32,4,4,8;128,32,6,4,8;128,64,2,4,8;128,64,4,8,4;128,64,5,2,8;128,64,5,4,4;128,64,5,8,2;128,64,6,8,4;128,32,3,4,8;128,32,5,8,4;128,32,7,4,8;128,64,1,4,8;128,64,3,8,4;128,64,4,2,8;128,64,4,4,4;128,64,4,8,2;128,64,4,8,8;128,64,6,2,8;128,64,6,4,4;128,64,6,8,2;128,64,7,8,4;128,32,2,4,8;128,32,4,8,4;128,32,5,2,8;128,32,5,4,4;128,32,5,8,2;128,32,5,8,8;128,32,6,8,4;128,64,2,8,4;128,64,3,2,8;128,64,3,4,4;128,64,3,8,2;128,64,3,8,8 2026-10-10T23:15:49Z host g15blx01
+2026-10-10 23:15:53.113 | DEBUG    | ttnn:<module>:45 - Initial ttnn.CONFIG:
+Config{cache_path=/var/tmp/fasth3/home/.cache/ttnn,model_cache_path=/var/tmp/fasth3/home/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_graph_python_stack_traces=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,std::nullopt}
+2026-10-10 23:15:54.174 | INFO     | models.tt_dit.tests.conftest:<module>:196 - Setting torch num_threads to 64
+============================= test session starts ==============================
+platform linux -- Python 3.10.19, pytest-9.0.3, pluggy-1.6.0 -- /var/tmp/fasth3/t48/python_env/bin/python
+benchmark: 5.2.3 (defaults: timer=time.perf_counter disable_gc=False min_rounds=5 min_time=0.000005 max_time=1.0 calibration_precision=10 warmup=False warmup_iterations=100000)
+rootdir: /var/tmp/fasth3/t376/b
+configfile: pytest.ini
+plugins: timeout-2.4.0, split-0.11.0, repeat-0.9.4, cov-7.0.0, anyio-4.15.1, github-actions-annotate-failures-0.3.0, benchmark-5.2.3, dash-2.15.0
+timeout: 540.0s
+timeout method: signal
+timeout func_only: False
+collecting ... collected 26 items / 25 deselected / 1 selected
+
+models/tt_dit/tests/models/ltx/bruteforce_conv3d_sweep_ltx.py::test_bruteforce_sweep_ltx25_544p_145f_halo[blackhole-s0res_x-mesh_device0-device_params0] 2026-10-10 23:15:54.535 | info     |          Device | Opening user mode device driver (tt_cluster.cpp:223)
+2026-10-10 23:15:54.535 | info     |             UMD | Cluster constructor started. (cluster.cpp:405)
+2026-10-10 23:15:54.553 | info     |             UMD | Creating TopologyDiscovery for architecture: blackhole (topology_discovery.cpp:131)
+2026-10-10 23:15:54.553 | info     |             UMD | Starting topology discovery. (topology_discovery.cpp:150)
+2026-10-10 23:15:54.675 | info     |             UMD | Established firmware bundle version: 19.15.0 (topology_discovery.cpp:654)
+2026-10-10 23:15:54.680 | info     |             UMD | Completed topology discovery. (topology_discovery.cpp:154)
+2026-10-10 23:15:54.796 | info     |             UMD | Opening local chip ids/PCIe ids: {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31}/[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31, 16, 17, 18, 19, 20, 21, 22, 23] and remote chip ids {} (cluster.cpp:172)
+2026-10-10 23:15:54.796 | info     |             UMD | IOMMU: disabled (cluster.cpp:146)
+2026-10-10 23:15:54.796 | info     |             UMD | KMD version: 2.11.0 (cluster.cpp:149)
+2026-10-10 23:15:54.796 | info     |             UMD | Cluster constructor completed. (cluster.cpp:719)
+2026-10-10 23:15:54.831 | info     |             UMD | Starting devices in cluster (cluster.cpp:1305)
+2026-10-10 23:15:55.079 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 50.149322509765625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-10 23:15:55.279 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 52.905059814453125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-10 23:15:55.479 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 48.739410400390625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-10 23:15:55.679 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 53.353668212890625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-10 23:15:55.880 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 51.687408447265625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-10 23:15:56.080 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 48.803497314453125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-10 23:15:56.281 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 54.122711181640625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-10 23:15:56.481 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 53.097320556640625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-10 23:15:56.681 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 49.828887939453125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-10 23:15:56.881 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 51.815582275390625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-10 23:15:57.082 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 49.957061767578125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-10 23:15:57.282 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 50.277496337890625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-10 23:15:57.482 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 53.225494384765625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-10 23:15:57.683 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 49.188018798828125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-10 23:15:57.883 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 52.584625244140625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-10 23:15:58.083 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 54.443145751953125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-10 23:15:58.283 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 52.007843017578125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-10 23:15:58.483 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 50.021148681640625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-10 23:15:58.683 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 49.188018798828125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-10 23:15:58.884 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 51.879669189453125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-10 23:15:59.084 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 47.265411376953125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-10 23:15:59.285 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 49.188018798828125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-10 23:15:59.485 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 53.225494384765625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-10 23:15:59.686 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 48.739410400390625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-10 23:15:59.886 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 50.662017822265625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-10 23:16:00.086 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 51.751495361328125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-10 23:16:00.286 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 49.316192626953125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-10 23:16:00.487 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 51.302886962890625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-10 23:16:00.687 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 50.918365478515625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-10 23:16:00.887 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 51.366973876953125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-10 23:16:01.087 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 53.161407470703125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-10 23:16:01.288 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 51.366973876953125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-10 23:16:01.288 | info     |             UMD | Starting devices in cluster completed. (cluster.cpp:1314)
+2026-10-10 23:16:01.363 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:439)
+2026-10-10 23:16:01.363 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:501)
+2026-10-10 23:16:01.401 | info     |          Fabric | Logical multi-mesh adjacency: intermesh degree histogram {0:1}; intra-mesh degree histograms mesh0 {2:4, 3:16, 4:12} (topology_mapper_utils.cpp:3190)
+2026-10-10 23:16:01.401 | info     |          Fabric | Physical multi-mesh adjacency: intermesh degree histogram {0:1}; intra-mesh degree histograms mesh0 {4:32} (topology_mapper_utils.cpp:3198)
+2026-10-10 23:16:01.405 | INFO     | conftest:mesh_device:638 - Keeping trace_region_size=67108864 from device_params (already set)
+2026-10-10 23:16:01.406 | info     |           Metal | Fabric config changed from FabricConfig::DISABLED to FabricConfig::FABRIC_1D, reinitializing control plane (metal_env.cpp:335)
+2026-10-10 23:16:01.406 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:439)
+2026-10-10 23:16:01.406 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:501)
+2026-10-10 23:16:01.435 | info     |          Fabric | Logical multi-mesh adjacency: intermesh degree histogram {0:1}; intra-mesh degree histograms mesh0 {2:4, 3:16, 4:12} (topology_mapper_utils.cpp:3190)
+2026-10-10 23:16:01.435 | info     |          Fabric | Physical multi-mesh adjacency: intermesh degree histogram {0:1}; intra-mesh degree histograms mesh0 {4:32} (topology_mapper_utils.cpp:3198)
+2026-10-10 23:16:02.250 | warning  |           Metal | Failed to create shared memory /tt_device_7987323219243235790_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-10 23:16:02.251 | warning  |           Metal | Failed to create shared memory /tt_device_5852850894824359047_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-10 23:16:02.251 | warning  |           Metal | Failed to create shared memory /tt_device_5289323809530442173_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-10 23:16:02.252 | warning  |           Metal | Failed to create shared memory /tt_device_2140361422826815101_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-10 23:16:02.252 | warning  |           Metal | Failed to create shared memory /tt_device_2490318166664904631_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-10 23:16:02.253 | warning  |           Metal | Failed to create shared memory /tt_device_2337385936412545560_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-10 23:16:02.253 | warning  |           Metal | Failed to create shared memory /tt_device_2693824347736688345_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-10 23:16:02.254 | warning  |           Metal | Failed to create shared memory /tt_device_13061284983621005418_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-10 23:16:02.254 | warning  |           Metal | Failed to create shared memory /tt_device_17516611957009563041_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-10 23:16:02.254 | warning  |           Metal | Failed to create shared memory /tt_device_7691932081090118572_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-10 23:16:02.255 | warning  |           Metal | Failed to create shared memory /tt_device_15328992972022447826_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-10 23:16:02.255 | warning  |           Metal | Failed to create shared memory /tt_device_17871450125770813819_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-10 23:16:02.256 | warning  |           Metal | Failed to create shared memory /tt_device_10590000977558091718_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-10 23:16:02.256 | warning  |           Metal | Failed to create shared memory /tt_device_17309516618834576542_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-10 23:16:02.256 | warning  |           Metal | Failed to create shared memory /tt_device_3712418579317434306_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-10 23:16:02.257 | warning  |           Metal | Failed to create shared memory /tt_device_8532089653804000921_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-10 23:16:02.257 | warning  |           Metal | Failed to create shared memory /tt_device_13805777771611706594_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-10 23:16:02.258 | warning  |           Metal | Failed to create shared memory /tt_device_1376518536784308788_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-10 23:16:02.258 | warning  |           Metal | Failed to create shared memory /tt_device_6164447563418800190_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-10 23:16:02.259 | warning  |           Metal | Failed to create shared memory /tt_device_8602280185256423817_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-10 23:16:02.259 | warning  |           Metal | Failed to create shared memory /tt_device_1264434834976107325_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-10 23:16:02.260 | warning  |           Metal | Failed to create shared memory /tt_device_14473282280201691324_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-10 23:16:02.261 | warning  |           Metal | Failed to create shared memory /tt_device_8096580279616919496_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-10 23:16:02.261 | warning  |           Metal | Failed to create shared memory /tt_device_244971260684719129_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-10 23:16:02.262 | warning  |           Metal | Failed to create shared memory /tt_device_12873465740093535752_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-10 23:16:02.263 | warning  |           Metal | Failed to create shared memory /tt_device_11286909251055038287_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-10 23:16:02.263 | warning  |           Metal | Failed to create shared memory /tt_device_18392966922360723107_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-10 23:16:02.264 | warning  |           Metal | Failed to create shared memory /tt_device_13067805327561268112_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-10 23:16:02.265 | warning  |           Metal | Failed to create shared memory /tt_device_1651813602821454919_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-10 23:16:02.265 | warning  |           Metal | Failed to create shared memory /tt_device_1871540970055882014_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-10 23:16:02.266 | warning  |           Metal | Failed to create shared memory /tt_device_7084529680144901978_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-10 23:16:02.266 | warning  |           Metal | Failed to create shared memory /tt_device_7666123230497465830_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-10 23:16:02.383 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:320)
+2026-10-10 23:16:02.858 | info     |           Metal | Fabric initialized on 32 devices (fabric_firmware_initializer.cpp:467)
+2026-10-10 23:16:02.859 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_1D (fabric_firmware_initializer.cpp:337)
+2026-10-10 23:16:03.117 | DEBUG    | conftest:mesh_device:668 - multidevice with 32 devices is created
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mbruteforce_conv3d_sweep_ltx.py[0m  [1mtest_bruteforce_sweep_ltx25_544p_145f_halo[0m  [2m(blackhole, s0res_x, mesh_device0, device_params0)[0m
+
+Skipped 1110 combos for estimated L1 OOM
+Shape: C_in=1024 C_out=1024 kernel=(3, 3, 3) T=21 H=11 W=10
+stride=(1, 1, 1) padding=(0, 0, 0) h_factor=4 w_factor=8
+Total valid combos: 40
+halo mode: input (1, 19, 9, 8, 1024) padding=(1, 1, 1) masks=(h=17, w=30)
+Table blocking (128,64,5,4,8) = 2885us (seeding best)
+Table blocking on pre-padded zeros input = 2667us
+  launching (128,64,5,4,8)
+  [  1/40] (128, 64,5, 4, 8)     2883us ** BEST
+  launching (128,64,4,4,8)
+  launching (128,64,6,4,8)
+  launching (128,32,5,4,8)
+  launching (128,64,3,4,8)
+  launching (128,64,5,8,4)
+  launching (128,64,7,4,8)
+  launching (128,32,4,4,8)
+  launching (128,32,6,4,8)
+  launching (128,64,2,4,8)
+  [ 10/40] (128, 64,2, 4, 8)     4018us
+  launching (128,64,4,8,4)
+  launching (128,64,5,2,8)
