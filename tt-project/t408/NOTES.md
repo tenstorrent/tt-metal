@@ -72,7 +72,66 @@ Denoise breakdown: preamble 0.2s | first step 1.9s | steady 5.6s over 3 steps (1
 VAE decode profile: 1.16 s over 8 waves / 252 units.
 
 ## 6 s timed job (2 replays): broker job 864
-T6_PENDING
+Each replay's perf block, verbatim:
+```
+================================================================================
+MINIMAX-H3 PERFORMANCE RESULTS
+================================================================================
+Task: fl2va-turbo
+Image Size: 1344x768
+Num Frames: 158 @ 24 fps (6.58 s)
+Inference Steps: 5 (4 denoise steps)
+sequence_length:49965, bucket:52736, waste:5.3%
+DiT Configuration: sp=8 axis 1, tp=4 axis 0
+Mesh Shape: (4, 8)
+Topology: Ring, 2 links
+adapter minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors
+video shift 6.0, audio shift 3.0
+--------------------------------------------------------------------------------
+Text Encoding             |   0.6059s
+VAE Encode                |   0.1887s
+Denoising (total)         |   7.6981s
+Denoising (per step)      |   1.9245s
+VAE Decoding              |   1.1773s
+Audio Decoding            |   0.0896s
+Total Pipeline            |   9.7887s
+================================================================================
+
+================================================================================
+MINIMAX-H3 PERFORMANCE RESULTS
+================================================================================
+Task: fl2va-turbo
+Image Size: 1344x768
+Num Frames: 158 @ 24 fps (6.58 s)
+Inference Steps: 5 (4 denoise steps)
+sequence_length:49965, bucket:52736, waste:5.3%
+DiT Configuration: sp=8 axis 1, tp=4 axis 0
+Mesh Shape: (4, 8)
+Topology: Ring, 2 links
+adapter minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors
+video shift 6.0, audio shift 3.0
+--------------------------------------------------------------------------------
+Text Encoding             |   0.6079s
+VAE Encode                |   0.1023s
+Denoising (total)         |   7.7529s
+Denoising (per step)      |   1.9382s
+VAE Decoding              |   1.1656s
+Audio Decoding            |   0.0800s
+Total Pipeline            |   9.7459s
+================================================================================
+```
+Other log lines:
+```
+VAE decode profile: 0.84 s over 1 waves / 28 units (32 devices, 28.0 units/wave)
+[t286] construction warmup done at 186 s
+denoise breakdown: preamble 0.2s (rope 0.0s) | first step 1.9s | steady 5.6s over 3 steps (1871 ms/step)
+VAE decode profile: 1.16 s over 8 waves / 252 units (32 devices, 31.5 units/wave)
+program cache misses: {'encoder': 0, 'vae_encode': 0, 'denoising': 0, 'vae': 0, 'audio': 0}
+denoise breakdown: preamble 0.2s (rope 0.0s) | first step 1.9s | steady 5.6s over 3 steps (1870 ms/step)
+VAE decode profile: 1.16 s over 8 waves / 252 units (32 devices, 31.5 units/wave)
+program cache misses: {'encoder': 0, 'vae_encode': 0, 'denoising': 0, 'vae': 0, 'audio': 0}
+[t408] process wall 240 s
+```
 
 ## Videos and stills (g15blx02, tt-project/state/t408/mp4/)
 - t10_seed0.mp4 (10.16 s), stills t10_seed0_tiles.png (frames 0, 72, 144, 241)
