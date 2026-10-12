@@ -28,3 +28,8 @@ Cause: cold JIT cache (8/3096 hits, new tree path jit-pr) on top of uncached wei
 Log tail: "Failed: Timeout (>550.0s) from pytest-timeout" after "audio decode (mel-VAE + vocoder): done in 71s".
 Retry (JIT now partly warm, 4.6 G): ttp detach t447-e2e3 (run 1669) = chain447.sh e2e cmp -> blx01 job 963.
 Chain retries once more on timeout. Marker: chain.log last line T447_CHAIN_DONE <rc>; rc file state/runs/1669/t447-e2e3.rc.
+
+## 2026-10-12 06:20 PDT: DONE. blx01 job 963 passed (exit 0, 499 s). Gen #2 (warm): VAE decode 0.72 s on vs 0.94 s off
+(job 950), total 7.91 vs 7.88 s (encoder 0.54 vs 0.26 s noise). Seed 0 on vs off: PSNR 54.81 dB (Y 54.66, worst frame 54.52);
+on vs t446 on: identical (99). Stills tt-project/t447/out/vs_{off,on}/. ttp checks passed on fc0a937ef6b.
+blx01 cleaned (jit-pr, pr worktree, outputs); kept /var/tmp/fasth3/t447/keep/seed0_on_t447.mp4.
