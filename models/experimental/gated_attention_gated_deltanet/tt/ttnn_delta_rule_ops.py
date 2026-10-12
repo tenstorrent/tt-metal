@@ -12,6 +12,9 @@ import math
 import torch
 import ttnn
 
+# Off under TT_METAL_SIMULATOR: ttsim does not model packer L1 accumulation.
+from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
+
 # Wormhole tile size
 _TILE_H = 32
 _TILE_W = 32
@@ -325,7 +328,7 @@ def recurrent_delta_rule_step_ttnn(
         math_fidelity=ttnn.MathFidelity.HiFi2,
         math_approx_mode=False,
         fp32_dest_acc_en=True,
-        packer_l1_acc=True,
+        packer_l1_acc=PACKER_L1_ACC,
     )
 
     read_query_prog_cfg = None
@@ -440,7 +443,7 @@ def recurrent_gated_delta_rule_decode_ttnn(
         math_fidelity=ttnn.MathFidelity.HiFi2,
         math_approx_mode=False,
         fp32_dest_acc_en=True,
-        packer_l1_acc=True,
+        packer_l1_acc=PACKER_L1_ACC,
     )
 
     read_query_prog_cfg = None
