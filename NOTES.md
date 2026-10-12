@@ -22,3 +22,9 @@ clean blx01 /var/tmp/fasth3/t447/{pr,jit-pr,tmp,out_*,ref_*,stills_*} + `git -C 
 ## 2026-10-12 05:56 PDT: first resume driver (run 1665) died at once (rc 127: relative script path). Restarted as
 ttp detach t447-resume2 (run 1667) with absolute path; job 961 still running (cold JIT compile at 12:54 UTC).
 Marker: tt-project/t447/resume.done; rc file state/runs/1667/t447-resume2.rc.
+
+## 2026-10-12 06:02 PDT: job 961 timed out (pytest-timeout 550 s, T447_EXIT=124) in gen #1 audio decode.
+Cause: cold JIT cache (8/3096 hits, new tree path jit-pr) on top of uncached weight conversion (~235 s). Not a drop.
+Log tail: "Failed: Timeout (>550.0s) from pytest-timeout" after "audio decode (mel-VAE + vocoder): done in 71s".
+Retry (JIT now partly warm, 4.6 G): ttp detach t447-e2e3 (run 1669) = chain447.sh e2e cmp -> blx01 job 963.
+Chain retries once more on timeout. Marker: chain.log last line T447_CHAIN_DONE <rc>; rc file state/runs/1669/t447-e2e3.rc.
