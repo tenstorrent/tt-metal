@@ -2,8 +2,8 @@
 # t408: one broker job running the Turbo e2e test (test_pipeline_turbo_minimax_h3.py), 768p, fl2va, seed 0,
 # v1.0 4-step adapter, 4x8, at one duration. Args: <tag> <duration 6|10>.
 # T408_REPLAYS (default 1) timed replays; T408_SAVE=1 saves the latents and decoded video in the out dir.
-# pytest runs in its own process group (setsid, no re-exec of this script) under timeout --foreground; the
-# traps kill that whole group, and a 90 s no-progress watchdog (log output or new cache files) ends it early.
+# pytest stays in the broker's process group under timeout --foreground -k 10; the traps signal timeout (which
+# forwards to pytest), and a 90 s no-progress watchdog (log output or new cache files) ends it early.
 set -o pipefail
 F=/var/tmp/fasth3; T=$F/t408; W=${T408_W:-$T/b}; VENV=$F/t48/python_env
 TAG=${1:?tag}; DUR=${2:?duration}
@@ -41,14 +41,15 @@ export TT_METAL_HOME=$W PYTHONPATH=$W:$W/ttnn:$W/tools:$F/t286
 # (mesh closed) once that many seconds pass inside any progress loop, warmup or denoise.
 export T286_WARM_DEADLINE_S=${T286_WARM_DEADLINE_S:-400} T286_WARM_LATE_S=${T286_WARM_LATE_S:-400} T286_SKIP_VAE_WARM=1
 MP4=$HOME/h3_turbo_artifacts/fl2va_turbo_1344x768_${DUR}s_4fwd.mp4; rm -f $MP4
-CMD="timeout --foreground -k 10 ${T408_PY_TIMEOUT:-570} python -u -m pytest -sv -p no:cacheprovider -p t286_skipvaewarm models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py -k '${DUR}s and 4x8 and not 15s and not 4x32 and not WH'"
+CMD=(timeout --foreground -k 10 ${T408_PY_TIMEOUT:-570} python -u -m pytest -sv -p no:cacheprovider -p t286_skipvaewarm
+  models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py -k "${DUR}s and 4x8 and not 15s and not 4x32 and not WH")
 L=$OUT/run.log
 echo "[t408] host=$(hostname) commit=$(git -C $W rev-parse HEAD) tag=$TAG dur=$DUR rung=$MINIMAX_H3_TURBO_WARM_RUNGS replays=$MINIMAX_H3_TURBO_REPLAYS save=${T408_SAVE:-0} job=${TTP_RUNNER_JOB:-} $(date -u '+%F %T') UTC" | tee $L
-echo "[t408] cmd: $CMD" | tee -a $L
+echo "[t408] cmd: ${CMD[*]}" | tee -a $L
 env | grep -E '^(MINIMAX|TT_|T286_)' | sort >> $L
 T0=$(date +%s)
-setsid bash -c "$CMD" >> $L 2>&1 < /dev/null & PG=$!
-trap 'kill -TERM -- -$PG 2>/dev/null; sleep 5; kill -KILL -- -$PG 2>/dev/null' EXIT
+"${CMD[@]}" >> $L 2>&1 < /dev/null & PG=$!
+trap 'kill -0 $PG 2>/dev/null && { kill -TERM $PG; sleep 12; kill -KILL $PG 2>/dev/null; }' EXIT
 trap 'exit 143' TERM; trap 'exit 130' INT
 tail -n +1 -f --pid=$PG $L & TAILPID=$!
 STAMP=$T/.wd_$TAG; touch $STAMP; last=$(stat -c %s $L); idle=0
@@ -61,7 +62,7 @@ while kill -0 $PG 2>/dev/null; do
   idle=$((idle + 15))
   if [ $idle -ge 90 ]; then
     echo "[t408] watchdog: no output and no new cache files for $idle s, ending the job" | tee -a $L
-    kill -TERM -- -$PG 2>/dev/null; sleep 10; kill -KILL -- -$PG 2>/dev/null; break
+    kill -TERM $PG 2>/dev/null; break
   fi
 done
 wait $PG; rc=$?
