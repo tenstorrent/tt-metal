@@ -39,3 +39,17 @@ Next: when chain.log has T435_CHAIN_DONE, quote both gen #2 tables, build deltas
   bf8nf (full tier + DISABLE_FABRIC_AGMM=1), bf16nf (bf16 + DISABLE_FABRIC_AGMM=1, matched arm). Log t435/chain.log.
 - Next: quote gen #2 tables of bf8w, bf8nf, bf16nf; deltas bf16 vs bf8w and bf16nf vs bf8nf; cmp (t221/cmp221.py with
   python_env/bin/python) on gen #2 mp4 (_2) bf8 vs bf16 per pair; still frame.
+
+## Results (run 1644, 2026-10-12 02:45 PDT)
+All 3 chain-3 jobs OK on blx01 (900 bf8w 381 s, 901 bf8nf 380 s, 904 bf16nf 319 s). No drops. Verbatim tables: TIMINGS.md.
+Gen #2 (warm), s:      enc   S1    up    S2    VAE   audio total | S1+S2
+ bf16   (894)         0.52  2.92  0.14  3.34  0.97  0.47  8.37  | 6.26
+ bf8w   (900)         0.24  2.87  0.14  3.37  1.01  0.48  8.12  | 6.24  (weight-only: denoise -0.3%)
+ bf16nf (904)         0.24  2.97  0.14  3.43  0.95  0.46  8.19  | 6.40
+ bf8nf  (901)         0.30  2.67  0.14  3.05  0.96  0.48  7.60  | 5.72  (full tier vs bf16nf: S1 -10.1%, S2 -11.1%, total -7.2%)
+Encoder 0.24-0.52 swings are noise (text encode, different jobs), not dtype.
+PR 50361 expected: S1 -11.3%, S2 -14.0%, total -9.9% (full); -3.5% weight-only. Full tier matches within ~1-3 pts; weight-only
+no longer gains on main (current main already lands at ~0).
+Quality first pass (cmp435.py, gen #2, frame 72 stills in out/): bf8nf vs bf16nf PCC 0.790 PSNR 16.9 dB; bf8w vs bf16 PCC 0.873
+PSNR 19.4 dB; control bf16nf vs bf16 (bf16 both, only AGMM path differs) PCC 0.962 PSNR 24.5 dB. Stills: same scene and boat,
+composition drifts; full bf8 adds a stick across the boat. One seed only: needs the 5-seed check before calling it neutral.
