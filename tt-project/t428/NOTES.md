@@ -58,3 +58,14 @@ If non-zero: read the failing job's log in t428/logs (last 20 lines, first error
   Judgment: no second main fill. The warmup covered every stage, so main's JIT cache is filled; the timed gen #2 table is a
   pure replay either way.
 - Chain pair1e (run 1635, `ttp detach t428-chain-pair1e`): fill-t48 A1-main B1-t48, behind #435's job 894.
+- Pair 1 DONE (chain pair1e, rc 0): A1-main job 903 (319 s), B1-t48 job 905 (304 s), both 900 MHz clamp.
+  Warm totals 8.12 s (main) vs 7.18 s (t48), B/A 0.884. Report: t428/report/pair1.md (tables verbatim, ratios, notes).
+  fill-t48 took jobs 897 and 899. Chain log copy: t428/chain-pair1e.log.
+- PR 60209 head still 2981ef5d2a9 and draft (checked 09:48 UTC).
+- Chain pair2 (run 1648, `ttp detach t428-chain-pair2`, started 09:49 UTC): setup:pair2 (removes t48 tree + jit-t48,
+  builds pr) fill-pr A2-main B2-pr. Same chain.log (appended).
+
+## Next step (pair 2)
+When chain.log ends with a second T428_CHAIN_DONE: if 0, write report/pair2.md like pair1.md (pr test id is
+4x8sp1tp0nl2_ring_is_fsdp0, warm table = gen #2, third box), commit logs, then delete /var/tmp/fasth3/t428/{main,pr}
+trees and jit caches on blx01 (keep out_* and logs). If non-zero: read the failing job log first.

@@ -1,0 +1,153 @@
+Log: /var/log/tt-device-broker/2026-10-12_081155_884.log
+job=884
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 884 | grep -q ^Status: && ! tt-device-mcp status -j 884 | grep -qiE "^Status: +(running|queued|pending)"'
+[chain 2026-10-12 08:11:55] fill-main: submitted blx01 job 884
+Job:     884
+Owner:   smarton
+Status:  hung
+Cause:   du: cannot access '/var/tmp/fasth3/cache/tt-metal-cache-h3hf/tt-metal-cache9268051462127607463/kernels/minimal_default_reader/3995572849503301078': No such file or directory
+
+[HUNG: no output for 300s]
+Command: bash /var/tmp/fasth3/t428/run428.sh main fill fill-main
+Exit:    130
+Runtime: 315.0s
+Log:     /var/log/tt-device-broker/2026-10-12_081155_884.log
+[chain 2026-10-12 08:19:01] fill-main: job 884 status 'hung' T428_EXIT=none
+T428_CHAIN_DONE 99 2026-10-12 08:19:01 UTC
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+Log: /var/log/tt-device-broker/2026-10-12_083155_892.log
+job=892
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 892 | grep -q ^Status: && ! tt-device-mcp status -j 892 | grep -qiE "^Status: +(running|queued|pending)"'
+[chain 2026-10-12 08:31:55] fill-main: submitted blx01 job 892
+Job:     892
+Owner:   smarton
+Status:  failed
+Command: bash /var/tmp/fasth3/t428/run428.sh main fill fill-main
+Exit:    1
+Runtime: 559.0s
+Log:     /var/log/tt-device-broker/2026-10-12_083155_892.log
+[chain 2026-10-12 08:41:32] fill-main: job 892 status 'failed' T428_EXIT=1
+T428_CHAIN_DONE 1 2026-10-12 08:41:32 UTC
+=== chain pair1e 2026-10-12 08:45:00 UTC
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+Log: /var/log/tt-device-broker/2026-10-12_085412_897.log
+job=897
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 897 | grep -q ^Status: && ! tt-device-mcp status -j 897 | grep -qiE "^Status: +(running|queued|pending)"'
+[chain 2026-10-12 08:54:12] fill-t48: submitted blx01 job 897
+Job:     897
+Owner:   smarton
+Status:  failed
+Command: bash /var/tmp/fasth3/t428/run428.sh t48 fill fill-t48
+Exit:    1
+Runtime: 560.1s
+Log:     /var/log/tt-device-broker/2026-10-12_085412_897.log
+[chain 2026-10-12 09:04:19] fill-t48: job 897 status 'failed' T428_EXIT=1
+[chain 2026-10-12 09:04:19] fill-t48: out of time (rc 1), one retry
+Log: /var/log/tt-device-broker/2026-10-12_090425_899.log
+job=899
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 899 | grep -q ^Status: && ! tt-device-mcp status -j 899 | grep -qiE "^Status: +(running|queued|pending)"'
+[chain 2026-10-12 09:04:25] fill-t48: submitted blx01 job 899
+Job:     899
+Owner:   smarton
+Status:  completed
+Command: bash /var/tmp/fasth3/t428/run428.sh t48 fill fill-t48
+Exit:    0
+Runtime: 514.3s
+Log:     /var/log/tt-device-broker/2026-10-12_090425_899.log
+[chain 2026-10-12 09:14:01] fill-t48: job 899 status 'completed' T428_EXIT=0
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+Log: /var/log/tt-device-broker/2026-10-12_092719_903.log
+job=903
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 903 | grep -q ^Status: && ! tt-device-mcp status -j 903 | grep -qiE "^Status: +(running|queued|pending)"'
+[chain 2026-10-12 09:27:19] A1-main: submitted blx01 job 903
+Job:     903
+Owner:   smarton
+Status:  completed
+Command: bash /var/tmp/fasth3/t428/run428.sh main timed A1-main
+Exit:    0
+Runtime: 319.4s
+Log:     /var/log/tt-device-broker/2026-10-12_092719_903.log
+[chain 2026-10-12 09:35:26] A1-main: job 903 status 'completed' T428_EXIT=0
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+Log: /var/log/tt-device-broker/2026-10-12_094036_905.log
+job=905
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 905 | grep -q ^Status: && ! tt-device-mcp status -j 905 | grep -qiE "^Status: +(running|queued|pending)"'
+[chain 2026-10-12 09:40:36] B1-t48: submitted blx01 job 905
+Job:     905
+Owner:   smarton
+Status:  completed
+Command: bash /var/tmp/fasth3/t428/run428.sh t48 timed B1-t48
+Exit:    0
+Runtime: 304.4s
+Log:     /var/log/tt-device-broker/2026-10-12_094036_905.log
+[chain 2026-10-12 09:46:11] B1-t48: job 905 status 'completed' T428_EXIT=0
+[chain 2026-10-12 09:46:11] all done
+T428_CHAIN_DONE 0 2026-10-12 09:46:11 UTC
