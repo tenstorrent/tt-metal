@@ -1,0 +1,8 @@
+ID=t446-off
+TASK=t446
+WORKDIR=/var/tmp/fasth3/t446
+ENV=/var/tmp/fasth3/t446/env446.yaml
+CONFIG=ltx23-e2e-8p3-pr60209-yuv-off-timed
+TIMEOUT=570
+CMD=bash /var/tmp/fasth3/t446/run446.sh off timed off
+NEEDS=/var/tmp/fasth3/t446/pr/ttnn/ttnn/_ttnn.so,/var/tmp/fasth3/models/ltx-checkpoints/ltx-2.3-22b-distilled-1.1.safetensors

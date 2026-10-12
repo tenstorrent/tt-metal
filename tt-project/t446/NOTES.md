@@ -1,0 +1,13 @@
+# t446 — LTX-2.3 YUV export A/B on PR 60209 head (blx01)
+
+Tree: PR 60209 head 2981ef5d2a9 (has LTX_YUV_EXPORT as opt-in, default 0), fresh lean build on blx01 at
+/var/tmp/fasth3/t446/pr (t428 deleted its pr tree), JIT cache /var/tmp/fasth3/t446/jit-pr.
+Test: unmodified test_pipeline_ltx_distilled.py::test_pipeline_distilled -k 4x8sp1tp0nl2_ring_is_fsdp0, 8+3, 1088x1920, 145 f.
+Arms: off = LTX_YUV_EXPORT=0 (float path), on = LTX_YUV_EXPORT=1 (device yuv420p). One arm per job (5-seed arm ~340-380 s,
+a pair does not fit 600 s). Timed jobs: SEED=0 RUN_VBENCH=1 VBENCH_EXPORT_DIR -> gen #2 (seed 0) + seeds 1-4 (_1001.._1004).
+Warm table = gen #2 (third PERFORMANCE box).
+Quality: hook/sitecustomize.py (T446_LOSSLESS=1, timed jobs only) sets X264_OPTIONS to ultrafast qp 0 at import, so each mp4
+decodes to the exact pre-encode yuv420p (checked locally: round trip exact, profile High 4:4:4 Predictive). The test and the
+tree stay unmodified; export is not in the timing table. cmp446.py: per-seed PSNR (all/Y/U/V), max LSB diff per plane,
+share > 1 LSB, worst-frame Y PSNR; stills seed 0 frame 72 (off, on, Y diff x16).
+Chain: chain446.sh setup fill off on cmp (log chain.log, job logs logs/, cmp + stills out/).
