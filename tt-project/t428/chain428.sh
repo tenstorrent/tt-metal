@@ -47,11 +47,13 @@ run() {  # run <spec name>; returns the job's T428_EXIT (99 when absent)
 for N in "$@"; do
   case $N in
     setup:*) setup ${N#setup:};;
-    fill-*)
-      set +e; run $N; rc=$?; set -e
-      if [ $rc = 124 ] || [ $rc = 137 ] || { [ $rc != 0 ] && grep -q 'Timeout' $(ls -t $D/logs/${N}_job*.log | head -1); }; then
-        log "$N: out of time (rc $rc), one retry"; run $N
-      elif [ $rc != 0 ]; then exit $rc; fi;;
+    fill-*)  # job 892: the old set +e / if form exited 1 instead of retrying
+      rc=0; run $N || rc=$?
+      if [ $rc != 0 ]; then
+        f=$(ls -t $D/logs/${N}_job*.log | head -1)
+        if [ $rc = 124 ] || grep -q 'from pytest-timeout' "$f"; then log "$N: out of time (rc $rc), one retry"; run $N
+        else exit $rc; fi
+      fi;;
     *) run $N;;
   esac
 done

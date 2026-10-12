@@ -51,3 +51,10 @@ env428.yaml, specs/*.txt, chain428.sh (g15blx02 driver: builds, then submits eac
 When chain.log ends with T428_CHAIN_DONE: if 0, write the pair-1 report (tables verbatim, B/A ratios), then start
 `ttp detach t428-chain-pair2 -- bash t428/chain428.sh setup:pair2 fill-pr A2-main B2-pr`.
 If non-zero: read the failing job's log in t428/logs (last 20 lines, first error line) before deciding.
+- fill-main job 892 (08:31:55-08:41:12 UTC, 559 s): pytest-timeout 540 s hit right after the warmup finished (s1, upsample,
+  s2, VAE decode 32 s, eager audio decode 178 s of first-time program builds; warm audio decode is 0.37 s per t305).
+  Weights load from the state dict (TT_DIT_CACHE_DIR unset, ~150 s). No drop, no hang. The chain should have retried once
+  but exited 1 (old set +e/if form); fixed to `run $N || rc=$?` and retry only on rc 124 or 'from pytest-timeout'.
+  Judgment: no second main fill. The warmup covered every stage, so main's JIT cache is filled; the timed gen #2 table is a
+  pure replay either way.
+- Chain pair1e (run 1635, `ttp detach t428-chain-pair1e`): fill-t48 A1-main B1-t48, behind #435's job 894.
