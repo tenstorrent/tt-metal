@@ -21,3 +21,10 @@ bf16 vs bf16nf (files _2 = seed 0, _1001.._1004 = seeds 1-4); VBench on g15blx02
   and per-clip VBench on g15blx02 CPU (vb444.py, nice 15) -> t444/RESULTS.txt, last line T444_POST_DONE <rc>.
 - vb444.py smoke test on #435's bf16nf seed-10 clip: run folder 1646 vbtest.log.
 - Next on wake: read RESULTS.txt, view stills out/still_bf8nf_vs_bf16nf_s*_f72.png, verdict.
+
+## Run 1656 (2026-10-12 04:47 PDT, after host reboot)
+- Chain done (906/909/923 all exit 0, no drops). PCC/PSNR + stills in RESULTS.txt / out/.
+- VBench: bf8nf done (5/5); bf16nf/bf16 cut off by the reboot. Rerun detached: vbrest444.sh (run 1656 t444vb.rc).
+- Visual: bf8 drifts content far past the bf16 noise floor (s4 whole background swapped, s1 reeds/boat moved,
+  s3 torn boat rim); bf16 vs bf16nf keeps composition. Verdict: not quality-neutral.
+- on_pass: final444.py writes the hand-off (VBench means in VBENCH.txt).

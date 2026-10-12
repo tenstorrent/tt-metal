@@ -1,0 +1,42 @@
+chain rc 0
+out/bf16/:
+ltx_av_fast_1920x1088_0.mp4
+ltx_av_fast_1920x1088_1001.mp4
+ltx_av_fast_1920x1088_1002.mp4
+ltx_av_fast_1920x1088_1003.mp4
+ltx_av_fast_1920x1088_1004.mp4
+ltx_av_fast_1920x1088_1.mp4
+ltx_av_fast_1920x1088_2.mp4
+
+out/bf16nf/:
+ltx_av_fast_1920x1088_0.mp4
+ltx_av_fast_1920x1088_1001.mp4
+ltx_av_fast_1920x1088_1002.mp4
+ltx_av_fast_1920x1088_1003.mp4
+ltx_av_fast_1920x1088_1004.mp4
+ltx_av_fast_1920x1088_1.mp4
+ltx_av_fast_1920x1088_2.mp4
+
+out/bf8nf/:
+ltx_av_fast_1920x1088_0.mp4
+ltx_av_fast_1920x1088_1001.mp4
+ltx_av_fast_1920x1088_1002.mp4
+ltx_av_fast_1920x1088_1003.mp4
+ltx_av_fast_1920x1088_1004.mp4
+ltx_av_fast_1920x1088_1.mp4
+ltx_av_fast_1920x1088_2.mp4
+bf8nf_vs_bf16nf_s0: frames=145 shape=(1088, 1920, 3) PCC=0.95873 PSNR=25.74 dB per-frame min=25.12 max=26.08
+bf16_vs_bf16nf_s0: frames=145 shape=(1088, 1920, 3) PCC=0.97806 PSNR=28.70 dB per-frame min=27.63 max=29.34
+bf8nf_vs_bf16_s0: frames=145 shape=(1088, 1920, 3) PCC=0.95940 PSNR=25.71 dB per-frame min=25.35 max=26.18
+bf8nf_vs_bf16nf_s1: frames=145 shape=(1088, 1920, 3) PCC=0.81769 PSNR=15.82 dB per-frame min=15.07 max=16.55
+bf16_vs_bf16nf_s1: frames=145 shape=(1088, 1920, 3) PCC=0.95691 PSNR=22.00 dB per-frame min=20.11 max=22.67
+bf8nf_vs_bf16_s1: frames=145 shape=(1088, 1920, 3) PCC=0.83073 PSNR=16.14 dB per-frame min=15.44 max=16.93
+bf8nf_vs_bf16nf_s2: frames=145 shape=(1088, 1920, 3) PCC=0.94092 PSNR=22.73 dB per-frame min=16.83 max=26.59
+bf16_vs_bf16nf_s2: frames=145 shape=(1088, 1920, 3) PCC=0.97551 PSNR=26.72 dB per-frame min=21.79 max=29.75
+bf8nf_vs_bf16_s2: frames=145 shape=(1088, 1920, 3) PCC=0.95712 PSNR=24.09 dB per-frame min=19.06 max=27.00
+bf8nf_vs_bf16nf_s3: frames=145 shape=(1088, 1920, 3) PCC=0.92186 PSNR=19.57 dB per-frame min=18.79 max=21.05
+bf16_vs_bf16nf_s3: frames=145 shape=(1088, 1920, 3) PCC=0.99076 PSNR=28.92 dB per-frame min=26.81 max=31.33
+bf8nf_vs_bf16_s3: frames=145 shape=(1088, 1920, 3) PCC=0.91358 PSNR=19.16 dB per-frame min=18.29 max=20.45
+bf8nf_vs_bf16nf_s4: frames=145 shape=(1088, 1920, 3) PCC=0.68430 PSNR=17.04 dB per-frame min=16.52 max=17.80
+bf16_vs_bf16nf_s4: frames=145 shape=(1088, 1920, 3) PCC=0.92678 PSNR=24.27 dB per-frame min=23.82 max=24.94
+bf8nf_vs_bf16_s4: frames=145 shape=(1088, 1920, 3) PCC=0.71345 PSNR=17.46 dB per-frame min=16.93 max=18.25
