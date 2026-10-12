@@ -11,3 +11,10 @@ decodes to the exact pre-encode yuv420p (checked locally: round trip exact, prof
 tree stay unmodified; export is not in the timing table. cmp446.py: per-seed PSNR (all/Y/U/V), max LSB diff per plane,
 share > 1 LSB, worst-frame Y PSNR; stills seed 0 frame 72 (off, on, Y diff x16).
 Chain: chain446.sh setup fill off on cmp (log chain.log, job logs logs/, cmp + stills out/).
+
+## Run 1654 (2026-10-12 04:28 PDT)
+- Chain detached: `ttp detach t446-chain` (run folder 1654: t446-chain.log/.rc); build started on blx01 11:28 UTC.
+- Next on wake: read t446/chain.log (T446_CHAIN_DONE rc). If 0: quote gen #2 tables (third PERFORMANCE box) from
+  logs/off_job*.log and logs/on_job*.log verbatim, read out/cmp.txt, view out/seed0_f72_{off,on,ydiff_x16}.png, verdict.
+  If non-zero: last 20 lines + first error line of the failing log before diagnosing. Then clean /var/tmp/fasth3/t446/{pr,jit-pr,tmp}
+  and the pr worktree entry in /var/tmp/fasth3/t48 (keep out_off/out_on/stills until verdict is written).
