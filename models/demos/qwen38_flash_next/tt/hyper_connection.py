@@ -29,12 +29,13 @@ from pathlib import Path
 import torch
 
 import ttnn
+from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
 
 TILE = ttnn.TILE_SIZE
 
 # The down projection contracts over 4H = 10240: fp32 accumulation, full fidelity.
 COMPUTE_HIFI4 = ttnn.WormholeComputeKernelConfig(
-    math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True
+    math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=PACKER_L1_ACC
 )
 
 
