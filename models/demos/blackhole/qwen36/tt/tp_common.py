@@ -11,6 +11,7 @@ import torch
 
 import ttnn
 from models.common.utility_functions import is_blackhole
+from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
 
 # Hardware constants
 TILE_SIZE = 32
@@ -18,12 +19,12 @@ DRAM_CORES = 8
 DRAM_GRID = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(DRAM_CORES - 1, 0))})
 
 
-# Compute kernel configs
+# Compute kernel configs (PACKER_L1_ACC: off under TT_METAL_SIMULATOR, ttsim does not model it)
 COMPUTE_HIFI2 = ttnn.WormholeComputeKernelConfig(
     math_fidelity=ttnn.MathFidelity.HiFi2,
     math_approx_mode=True,
     fp32_dest_acc_en=True,
-    packer_l1_acc=True,
+    packer_l1_acc=PACKER_L1_ACC,
 )
 
 

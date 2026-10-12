@@ -311,7 +311,7 @@ class TPGatedDeltaNet:
         xin = ttnn.to_layout(xin, ttnn.ROW_MAJOR_LAYOUT, memory_config=_dram)
         xin = ttnn.reshape(xin, (1, Lin, 1, C))
         cc = ttnn.init_device_compute_kernel_config(
-            dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True
+            dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=tpc.PACKER_L1_ACC
         )
         # Needs l1_small_size on the device (prefill/demo set 24576); matches the validated A/B config.
         conv_cfg = ttnn.Conv1dConfig(

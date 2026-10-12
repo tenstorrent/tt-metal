@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Blackhole Galaxy test helpers: (8, 4) mesh, TP along axis 1 (columns), DP along axis 0 (rows).
 
-Layout used by every Galaxy test:
+Runs on hardware or on the 32-chip simulator (sim/run_sim.sh). Layout used by every Galaxy test:
 - activations: row r holds its own users/sequence; the 4 columns of a row hold identical copies,
 - outputs: read back per device as [rows, cols, ...] and compared chip by chip against the row's reference.
 """
