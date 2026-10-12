@@ -23,15 +23,23 @@ export LTX_CHECKPOINT=$F/models/ltx-checkpoints/ltx-2.3-22b-distilled-1.1.safete
 export GEMMA_PATH=$F/models/gemma-3-12b-it-qat-q4_0-unquantized
 export RUN_VBENCH=0 RUN_CLIP=0 LTX_OUT_DIR=$OUT
 unset TT_DIT_CACHE_DIR LTX_FUSE_GATE_ON_DEVICE LTX_QUANT LTX_QUANT_ACTIVATIONS LTX_QUALITY LTX_FAST LTX_S1_SIGMAS LTX_S2_SIGMAS \
-  LTX_TRACED LTX_VERSION LTX_ITER_ENV NO_PROMPT SEED RUN_WARMUP PROMPT OUTPUT_PATH LTX_E2E_SEEDS LTX_E2E_EXTRA_REPLAYS LTX_FRESH_PROMPTS
+  LTX_TRACED LTX_VERSION DISABLE_FABRIC_AGMM LTX_ITER_ENV NO_PROMPT SEED RUN_WARMUP PROMPT OUTPUT_PATH LTX_E2E_SEEDS LTX_E2E_EXTRA_REPLAYS LTX_FRESH_PROMPTS
 # bf8w = PR 50361's weight-only variant (bf8 weights + LoFi, bf16 activations): main's full tier crashes (job 895).
-case $Q in bf16) ;; bf8w) export LTX_QUANT=all_bf8_lofi LTX_QUANT_ACTIVATIONS=0;; *) export LTX_QUANT=$Q;; esac
+# *nf = DISABLE_FABRIC_AGMM=1: to_out leaves the strided AG-matmul, which ignores the bf16 output pin, so the
+# full bf8 tier can run; bf16nf is its matched 16-bit arm.
+case $Q in
+  bf16) ;;
+  bf8w) export LTX_QUANT=all_bf8_lofi LTX_QUANT_ACTIVATIONS=0;;
+  bf16nf) export DISABLE_FABRIC_AGMM=1;;
+  bf8nf) export LTX_QUANT=all_bf8_lofi DISABLE_FABRIC_AGMM=1;;
+  *) export LTX_QUANT=$Q;;
+esac
 cd $OUT || exit 3
 T=$W/models/tt_dit/tests/models/ltx/test_pipeline_ltx_distilled.py
 HEAD=$(git -C $W rev-parse HEAD 2>/dev/null)
 { echo "[t435] arm=$A mode=$M host=$(hostname) commit=$HEAD dirty=$(git -C $W status --porcelain -uno | wc -l) test_md5=$(md5sum < $T | cut -c1-32) $(date -u '+%F %T') UTC"
   echo "[t435] cmd: python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider --timeout=$PTO $T::test_pipeline_distilled -k $ID"
-  env | grep -E '^(LTX_|TT_|HF_|GEMMA|NUM_FRAMES|HEIGHT|WIDTH|FPS|SEED|RUN_|NO_PROMPT|PYTHONPATH)' | sort; } | tee run.log
+  env | grep -E '^(DISABLE_|LTX_|TT_|HF_|GEMMA|NUM_FRAMES|HEIGHT|WIDTH|FPS|SEED|RUN_|NO_PROMPT|PYTHONPATH)' | sort; } | tee run.log
 [ "$HEAD" = $WANT ] || { echo "wrong commit $HEAD != $WANT" | tee -a run.log; exit 3; }
 [ ! -e $W/tmp/ltx_env_prewarm.yaml ] || { echo "local iter env present: $W/tmp/ltx_env_prewarm.yaml" | tee -a run.log; exit 3; }
 for f in $W/ttnn/ttnn/_ttnn.so $LTX_CHECKPOINT $GEMMA_PATH $T; do

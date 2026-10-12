@@ -22,3 +22,20 @@ Reaped by the broker's 300 s no-stdout rule: run428.sh sends pytest output only 
 ## Run
 Driver: tt-project/t435/chain435.sh bf16 bf8 (detached, run folder 1619). Log: t435/chain.log; per-job logs t435/logs/, clips t435/out/<arm>/.
 Next: when chain.log has T435_CHAIN_DONE, quote both gen #2 tables, build deltas, PCC/PSNR (t221/cmp221.py adapted), still frame.
+
+## Run 1643 (2026-10-12 ~02:10 PDT)
+- bf16 job 894: OK (409 s). Gen #2 (warm replay) table: enc 0.52, S1 2.92, up 0.14, S2 3.34, VAE 0.97, audio 0.47, total 8.37 s.
+  Gen #1: total 10.72 (S1 2.93, S2 3.37). Note: each gen uses a different prompt (test default), so compare gen #2 vs gen #2.
+  Weights: transformer_fusedgate (bf16) loaded. 900 MHz AICLK clamp (32 lines): relative numbers only.
+- bf8 job 895 (LTX_QUANT=all_bf8_lofi, full tier) CRASHED on main, same as t48 job 078:
+  TT_FATAL dit_fused_distributed_rmsnorm_device_operation.cpp:76 "Input dtype must be BFLOAT16 or FLOAT32, got BFLOAT8_B",
+  at transformer_ltx.py:396 (norm2 of the residual right after attn1). Likely cause: attention_ltx._to_out_fused_addcmul's
+  strided_all_gather_minimal_matmul_async branch (added by #52730, 2 days after PR 50361) passes no dtype, so the
+  bf16 output pin is ignored and the residual stream becomes bf8. DISABLE_FABRIC_AGMM=1 skips that branch.
+  Excerpt: logs/bf8_job895.excerpt.txt (full log logs/bf8_job895.log, untracked: >500 KB).
+- Prior measured bf8 difference exists: #221/#251 (2026-10-08, t220 tree d791f4e9497, 6+1 medium schedule): S1 step
+  275 -> 247 ms, S2 814 -> 722 ms (-10..-11%), total warm 5.672 -> 5.451 s (-3.9%). Not 8+3, so not the headline.
+- Chain 3 (run folder 1643, chain435c): bf8w (LTX_QUANT=all_bf8_lofi LTX_QUANT_ACTIVATIONS=0, default fabric AGMM),
+  bf8nf (full tier + DISABLE_FABRIC_AGMM=1), bf16nf (bf16 + DISABLE_FABRIC_AGMM=1, matched arm). Log t435/chain.log.
+- Next: quote gen #2 tables of bf8w, bf8nf, bf16nf; deltas bf16 vs bf8w and bf16nf vs bf8nf; cmp (t221/cmp221.py with
+  python_env/bin/python) on gen #2 mp4 (_2) bf8 vs bf16 per pair; still frame.
