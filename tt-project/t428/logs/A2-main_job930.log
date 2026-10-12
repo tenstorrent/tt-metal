@@ -1,0 +1,616 @@
+[t428] arm=main mode=timed host=g15blx01 commit=3ba039aee20b946489dd863e5f04f808d072f8a9 dirty=0 test_md5=0ee93e51893115bf7d2c8ad53c0abe10 2026-10-12 10:57:16 UTC
+[t428] cmd: python -u -m pytest -c /var/tmp/fasth3/t428/main/pytest.ini --rootdir=/var/tmp/fasth3/t428/main -sv -p no:cacheprovider --timeout=390 /var/tmp/fasth3/t428/main/models/tt_dit/tests/models/ltx/test_pipeline_ltx_distilled.py::test_pipeline_distilled -k 4x8sp1tp0nl2_ring_is_fsdp0
+GEMMA_PATH=/var/tmp/fasth3/models/gemma-3-12b-it-qat-q4_0-unquantized
+HF_HOME=/home/sulphur/hf
+HF_HUB_OFFLINE=1
+LTX_CHECKPOINT=/var/tmp/fasth3/models/ltx-checkpoints/ltx-2.3-22b-distilled-1.1.safetensors
+LTX_OUT_DIR=/var/tmp/fasth3/t428/out_main_A2-main
+PYTHONPATH=/var/tmp/fasth3/t428/main:/var/tmp/fasth3/t428/main/ttnn:/var/tmp/fasth3/t428/main/tools
+RUN_CLIP=0
+RUN_VBENCH=0
+TT_DEVICE_MCP_AICLK_CEILING_MHZ=900
+TT_DEVICE_MCP_EXPECTED_CHIPS=32
+TT_DEVICE_MCP_FABRIC_CHECK_CMD=/opt/tt-device-broker/fabric-check.sh
+TT_DEVICE_MCP_JOB_TAG=930-5be88799d708
+TT_DEVICE_MCP_PRIVSEP=1
+TT_DEVICE_MCP_RESET_MODE=galaxy
+TT_METAL_CACHE=/var/tmp/fasth3/t428/jit-main
+TT_METAL_HOME=/var/tmp/fasth3/t428/main
+2026-10-12 10:57:18.635 | DEBUG    | ttnn:<module>:45 - Initial ttnn.CONFIG:
+Config{cache_path=/var/tmp/fasth3/home/.cache/ttnn,model_cache_path=/var/tmp/fasth3/home/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_graph_python_stack_traces=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,std::nullopt}
+2026-10-12 10:57:19.541 | INFO     | models.tt_dit.tests.conftest:<module>:54 - Setting torch num_threads to 64
+2026-10-12 10:57:19.551 | INFO     | models.tt_dit.utils.host_affinity:reexec_pinned_before_torch:106 - host affinity: LTX tests (pytest_cmdline_main): re-exec pinned to 32 cores [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] (was 64 CPUs); torch/ttnn will inherit this mask (LTX_PIN_CORES=0 disables)
+2026-10-12 10:57:21.481 | DEBUG    | ttnn:<module>:45 - Initial ttnn.CONFIG:
+Config{cache_path=/var/tmp/fasth3/home/.cache/ttnn,model_cache_path=/var/tmp/fasth3/home/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_graph_python_stack_traces=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,std::nullopt}
+2026-10-12 10:57:22.386 | INFO     | models.tt_dit.tests.conftest:<module>:54 - Setting torch num_threads to 64
+============================= test session starts ==============================
+platform linux -- Python 3.10.19, pytest-9.0.3, pluggy-1.6.0 -- /var/tmp/fasth3/t48/python_env/bin/python
+benchmark: 5.2.3 (defaults: timer=time.perf_counter disable_gc=False min_rounds=5 min_time=0.000005 max_time=1.0 calibration_precision=10 warmup=False warmup_iterations=100000)
+rootdir: /var/tmp/fasth3/t428/main
+configfile: pytest.ini
+plugins: timeout-2.4.0, split-0.11.0, repeat-0.9.4, cov-7.0.0, anyio-4.15.1, github-actions-annotate-failures-0.3.0, benchmark-5.2.3, dash-2.15.0
+timeout: 390.0s
+timeout method: signal
+timeout func_only: False
+collecting ... collected 7 items / 6 deselected / 1 selected
+
+../main/models/tt_dit/tests/models/ltx/test_pipeline_ltx_distilled.py::test_pipeline_distilled[blackhole-4x8sp1tp0nl2_ring_is_fsdp0-True] 2026-10-12 10:57:23.778 | info     |          Device | Opening user mode device driver (tt_cluster.cpp:234)
+2026-10-12 10:57:23.778 | info     |             UMD | Cluster constructor started. (cluster.cpp:409)
+2026-10-12 10:57:23.792 | info     |             UMD | Creating TopologyDiscovery for architecture: blackhole (topology_discovery.cpp:131)
+2026-10-12 10:57:23.792 | info     |             UMD | Starting topology discovery. (topology_discovery.cpp:150)
+2026-10-12 10:57:23.882 | info     |             UMD | Established firmware bundle version: 19.15.0 (topology_discovery.cpp:654)
+2026-10-12 10:57:23.886 | info     |             UMD | Completed topology discovery. (topology_discovery.cpp:154)
+2026-10-12 10:57:23.947 | info     |             UMD | Opening local chip ids/PCIe ids: {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31}/[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31, 16, 17, 18, 19, 20, 21, 22, 23] and remote chip ids {} (cluster.cpp:176)
+2026-10-12 10:57:23.947 | info     |             UMD | IOMMU: disabled (cluster.cpp:150)
+2026-10-12 10:57:23.947 | info     |             UMD | KMD version: 2.11.0 (cluster.cpp:153)
+2026-10-12 10:57:23.947 | info     |             UMD | Cluster constructor completed. (cluster.cpp:880)
+2026-10-12 10:57:23.965 | info     |             UMD | Starting devices in cluster (cluster.cpp:1466)
+2026-10-12 10:57:24.197 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 50.662017822265625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:206)
+2026-10-12 10:57:24.398 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 53.674102783203125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:206)
+2026-10-12 10:57:24.598 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 49.252105712890625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:206)
+2026-10-12 10:57:24.798 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 53.866363525390625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:206)
+2026-10-12 10:57:24.998 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 52.328277587890625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:206)
+2026-10-12 10:57:25.198 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 49.316192626953125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:206)
+2026-10-12 10:57:25.398 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 55.019927978515625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:206)
+2026-10-12 10:57:25.599 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 53.738189697265625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:206)
+2026-10-12 10:57:25.799 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 50.469757080078125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:206)
+2026-10-12 10:57:25.999 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 52.712799072265625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:206)
+2026-10-12 10:57:26.199 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 50.341583251953125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:206)
+2026-10-12 10:57:26.399 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 50.405670166015625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:206)
+2026-10-12 10:57:26.599 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 54.122711181640625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:206)
+2026-10-12 10:57:26.800 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 49.700714111328125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:206)
+2026-10-12 10:57:27.000 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 52.840972900390625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:206)
+2026-10-12 10:57:27.200 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 55.212188720703125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:206)
+2026-10-12 10:57:27.400 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 52.905059814453125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:206)
+2026-10-12 10:57:27.601 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 50.405670166015625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:206)
+2026-10-12 10:57:27.801 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 49.828887939453125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:206)
+2026-10-12 10:57:28.001 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 52.648712158203125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:206)
+2026-10-12 10:57:28.201 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 47.649932861328125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:206)
+2026-10-12 10:57:28.402 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 49.572540283203125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:206)
+2026-10-12 10:57:28.602 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 54.250885009765625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:206)
+2026-10-12 10:57:28.802 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 48.995758056640625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:206)
+2026-10-12 10:57:29.002 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 51.174713134765625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:206)
+2026-10-12 10:57:29.202 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 52.520538330078125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:206)
+2026-10-12 10:57:29.402 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 49.700714111328125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:206)
+2026-10-12 10:57:29.602 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 52.328277587890625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:206)
+2026-10-12 10:57:29.803 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 51.431060791015625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:206)
+2026-10-12 10:57:30.003 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 52.007843017578125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:206)
+2026-10-12 10:57:30.203 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 53.545928955078125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:206)
+2026-10-12 10:57:30.403 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 51.879669189453125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:206)
+2026-10-12 10:57:30.403 | info     |             UMD | Starting devices in cluster completed. (cluster.cpp:1475)
+2026-10-12 10:57:30.482 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:529)
+2026-10-12 10:57:30.482 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:591)
+2026-10-12 10:57:30.502 | info     |          Fabric | Loaded physical groupings from: /var/tmp/fasth3/t428/main/tests/tt_metal/tt_fabric/physical_groupings/bh_galaxy_rev_ab_physical_grouping_descriptor.textproto (physical_grouping_descriptor_core.cpp:813)
+2026-10-12 10:57:30.539 | info     |          Fabric | Matching MESH mgd groupings to MESH groupings (physical_grouping_descriptor_matching.cpp:1428)
+2026-10-12 10:57:30.539 | info     |          Fabric | Grouping valid candidates by node difference (physical_grouping_descriptor_matching.cpp:1522)
+2026-10-12 10:57:30.543 | info     |          Fabric | Physical groupings: Mesh graph descriptor 'M0': 4 topology match(es), committed: 4x8_Mesh_flat (MESH), 4x8_Mesh_flat_torus_x (TORUSX), 4x8_Mesh_flat_torus_y (TORUSY), 4x8_Mesh_flat_torus_xy (TORUSXY) (physical_grouping_descriptor_matching.cpp:1731)
+2026-10-12 10:57:30.546 | info     |          Fabric | Physical groupings: Mesh graph descriptor 'M0': MGD placement fallback M0 (MESH) embeds on PSD (physical_grouping_descriptor_matching.cpp:1848)
+2026-10-12 10:57:30.550 | INFO     | conftest:mesh_device:638 - Keeping trace_region_size=500000000 from device_params (already set)
+2026-10-12 10:57:30.550 | info     |           Metal | Fabric config changed from FabricConfig::DISABLED to FabricConfig::FABRIC_1D_RING, reinitializing control plane (metal_env.cpp:429)
+2026-10-12 10:57:30.550 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:529)
+2026-10-12 10:57:30.550 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:591)
+2026-10-12 10:57:30.567 | info     |          Fabric | Loaded physical groupings from: /var/tmp/fasth3/t428/main/tests/tt_metal/tt_fabric/physical_groupings/bh_galaxy_rev_ab_physical_grouping_descriptor.textproto (physical_grouping_descriptor_core.cpp:813)
+2026-10-12 10:57:30.600 | info     |          Fabric | Matching MESH mgd groupings to MESH groupings (physical_grouping_descriptor_matching.cpp:1428)
+2026-10-12 10:57:30.600 | info     |          Fabric | Grouping valid candidates by node difference (physical_grouping_descriptor_matching.cpp:1522)
+2026-10-12 10:57:30.602 | info     |          Fabric | Physical groupings: Mesh graph descriptor 'M0': 1 topology match(es), committed: 4x8_Mesh_flat_torus_xy (TORUSXY) (physical_grouping_descriptor_matching.cpp:1731)
+2026-10-12 10:57:30.605 | info     |          Fabric | Physical groupings: Mesh graph descriptor 'M0': MGD placement fallback M0 (MESH) embeds on PSD (physical_grouping_descriptor_matching.cpp:1848)
+2026-10-12 10:57:31.275 | warning  |           Metal | Failed to create shared memory /tt_device_7987323219243235790_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 10:57:31.275 | warning  |           Metal | Failed to create shared memory /tt_device_5852850894824359047_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 10:57:31.275 | warning  |           Metal | Failed to create shared memory /tt_device_5289323809530442173_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 10:57:31.276 | warning  |           Metal | Failed to create shared memory /tt_device_2140361422826815101_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 10:57:31.276 | warning  |           Metal | Failed to create shared memory /tt_device_2490318166664904631_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 10:57:31.276 | warning  |           Metal | Failed to create shared memory /tt_device_2337385936412545560_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 10:57:31.276 | warning  |           Metal | Failed to create shared memory /tt_device_2693824347736688345_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 10:57:31.276 | warning  |           Metal | Failed to create shared memory /tt_device_13061284983621005418_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 10:57:31.277 | warning  |           Metal | Failed to create shared memory /tt_device_17516611957009563041_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 10:57:31.277 | warning  |           Metal | Failed to create shared memory /tt_device_7691932081090118572_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 10:57:31.277 | warning  |           Metal | Failed to create shared memory /tt_device_15328992972022447826_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 10:57:31.277 | warning  |           Metal | Failed to create shared memory /tt_device_17871450125770813819_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 10:57:31.278 | warning  |           Metal | Failed to create shared memory /tt_device_10590000977558091718_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 10:57:31.278 | warning  |           Metal | Failed to create shared memory /tt_device_17309516618834576542_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 10:57:31.278 | warning  |           Metal | Failed to create shared memory /tt_device_3712418579317434306_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 10:57:31.278 | warning  |           Metal | Failed to create shared memory /tt_device_8532089653804000921_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 10:57:31.278 | warning  |           Metal | Failed to create shared memory /tt_device_13805777771611706594_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 10:57:31.279 | warning  |           Metal | Failed to create shared memory /tt_device_1376518536784308788_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 10:57:31.279 | warning  |           Metal | Failed to create shared memory /tt_device_6164447563418800190_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 10:57:31.279 | warning  |           Metal | Failed to create shared memory /tt_device_8602280185256423817_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 10:57:31.279 | warning  |           Metal | Failed to create shared memory /tt_device_1264434834976107325_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 10:57:31.280 | warning  |           Metal | Failed to create shared memory /tt_device_14473282280201691324_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 10:57:31.280 | warning  |           Metal | Failed to create shared memory /tt_device_8096580279616919496_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 10:57:31.280 | warning  |           Metal | Failed to create shared memory /tt_device_244971260684719129_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 10:57:31.280 | warning  |           Metal | Failed to create shared memory /tt_device_12873465740093535752_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 10:57:31.280 | warning  |           Metal | Failed to create shared memory /tt_device_11286909251055038287_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 10:57:31.281 | warning  |           Metal | Failed to create shared memory /tt_device_18392966922360723107_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 10:57:31.281 | warning  |           Metal | Failed to create shared memory /tt_device_13067805327561268112_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 10:57:31.282 | warning  |           Metal | Failed to create shared memory /tt_device_1651813602821454919_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 10:57:31.282 | warning  |           Metal | Failed to create shared memory /tt_device_1871540970055882014_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 10:57:31.283 | warning  |           Metal | Failed to create shared memory /tt_device_7084529680144901978_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 10:57:31.283 | warning  |           Metal | Failed to create shared memory /tt_device_7666123230497465830_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 10:57:31.372 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:319)
+2026-10-12 10:57:31.647 | info     |           Metal | Fabric initialized on 32 devices (fabric_firmware_initializer.cpp:466)
+2026-10-12 10:57:31.647 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_1D_RING (fabric_firmware_initializer.cpp:336)
+2026-10-12 10:57:31.839 | DEBUG    | conftest:mesh_device:668 - multidevice with 32 devices is created
+2026-10-12 10:57:32.259 | INFO     | models.tt_dit.models.vae.vae_ltx:__init__:1575 - VAE config: 9 blocks, causal=False
+2026-10-12 10:57:32.259 | INFO     | models.tt_dit.models.vae.vae_ltx:__init__:1577 - VAE encoder config: 9 blocks
+2026-10-12 10:57:32.263 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 64, 128, (3, 3, 3), 3, 68, 60) -> channel_key=(64, 128, (3, 3, 3)) -> Cin=64 Cout=128 T=1 H=2 W=2
+2026-10-12 10:57:32.263 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 128, 128, (3, 3, 3), 3, 68, 60) -> channel_key=(128, 128, (3, 3, 3)) -> Cin=128 Cout=32 T=1 H=8 W=8
+2026-10-12 10:57:32.264 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 128, 128, (3, 3, 3), 3, 68, 60) -> channel_key=(128, 128, (3, 3, 3)) -> Cin=128 Cout=32 T=1 H=8 W=8
+2026-10-12 10:57:32.264 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 128, 128, (3, 3, 3), 3, 68, 60) -> channel_key=(128, 128, (3, 3, 3)) -> Cin=128 Cout=32 T=1 H=8 W=8
+2026-10-12 10:57:32.264 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 128, 128, (3, 3, 3), 3, 68, 60) -> channel_key=(128, 128, (3, 3, 3)) -> Cin=128 Cout=32 T=1 H=8 W=8
+2026-10-12 10:57:32.264 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 128, 128, (3, 3, 3), 3, 68, 60) -> channel_key=(128, 128, (3, 3, 3)) -> Cin=128 Cout=32 T=1 H=8 W=8
+2026-10-12 10:57:32.264 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 128, 128, (3, 3, 3), 3, 68, 60) -> channel_key=(128, 128, (3, 3, 3)) -> Cin=128 Cout=32 T=1 H=8 W=8
+2026-10-12 10:57:32.264 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 128, 128, (3, 3, 3), 3, 68, 60) -> channel_key=(128, 128, (3, 3, 3)) -> Cin=128 Cout=32 T=1 H=8 W=8
+2026-10-12 10:57:32.264 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 128, 128, (3, 3, 3), 3, 68, 60) -> channel_key=(128, 128, (3, 3, 3)) -> Cin=128 Cout=32 T=1 H=8 W=8
+2026-10-12 10:57:32.264 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 128, 64, (3, 3, 3), 3, 68, 60) -> channel_key=(128, 64, (3, 3, 3)) -> Cin=128 Cout=64 T=1 H=2 W=2
+2026-10-12 10:57:32.265 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 256, 256, (3, 3, 3), 3, 34, 30) -> channel_key=(256, 256, (3, 3, 3)) -> Cin=128 Cout=32 T=1 H=2 W=2
+2026-10-12 10:57:32.265 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 256, 256, (3, 3, 3), 3, 34, 30) -> channel_key=(256, 256, (3, 3, 3)) -> Cin=128 Cout=32 T=1 H=2 W=2
+2026-10-12 10:57:32.265 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 256, 256, (3, 3, 3), 3, 34, 30) -> channel_key=(256, 256, (3, 3, 3)) -> Cin=128 Cout=32 T=1 H=2 W=2
+2026-10-12 10:57:32.265 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 256, 256, (3, 3, 3), 3, 34, 30) -> channel_key=(256, 256, (3, 3, 3)) -> Cin=128 Cout=32 T=1 H=2 W=2
+2026-10-12 10:57:32.265 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 256, 256, (3, 3, 3), 3, 34, 30) -> channel_key=(256, 256, (3, 3, 3)) -> Cin=128 Cout=32 T=1 H=2 W=2
+2026-10-12 10:57:32.265 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 256, 256, (3, 3, 3), 3, 34, 30) -> channel_key=(256, 256, (3, 3, 3)) -> Cin=128 Cout=32 T=1 H=2 W=2
+2026-10-12 10:57:32.265 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 256, 256, (3, 3, 3), 3, 34, 30) -> channel_key=(256, 256, (3, 3, 3)) -> Cin=128 Cout=32 T=1 H=2 W=2
+2026-10-12 10:57:32.265 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 256, 256, (3, 3, 3), 3, 34, 30) -> channel_key=(256, 256, (3, 3, 3)) -> Cin=128 Cout=32 T=1 H=2 W=2
+2026-10-12 10:57:32.266 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 256, 256, (3, 3, 3), 3, 34, 30) -> channel_key=(256, 256, (3, 3, 3)) -> Cin=128 Cout=32 T=1 H=2 W=2
+2026-10-12 10:57:32.266 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 256, 256, (3, 3, 3), 3, 34, 30) -> channel_key=(256, 256, (3, 3, 3)) -> Cin=128 Cout=32 T=1 H=2 W=2
+2026-10-12 10:57:32.266 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 256, 256, (3, 3, 3), 3, 34, 30) -> channel_key=(256, 256, (3, 3, 3)) -> Cin=128 Cout=32 T=1 H=2 W=2
+2026-10-12 10:57:32.266 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 256, 256, (3, 3, 3), 3, 34, 30) -> channel_key=(256, 256, (3, 3, 3)) -> Cin=128 Cout=32 T=1 H=2 W=2
+2026-10-12 10:57:32.266 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 256, 256, (3, 3, 3), 4, 34, 30) -> channel_key=(256, 256, (3, 3, 3)) -> Cin=128 Cout=32 T=1 H=2 W=2
+2026-10-12 10:57:32.266 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 512, 512, (3, 3, 3), 3, 34, 30) -> channel_key=(512, 512, (3, 3, 3)) -> Cin=256 Cout=32 T=1 H=1 W=1
+2026-10-12 10:57:32.266 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 512, 512, (3, 3, 3), 3, 34, 30) -> channel_key=(512, 512, (3, 3, 3)) -> Cin=256 Cout=32 T=1 H=1 W=1
+2026-10-12 10:57:32.266 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 512, 512, (3, 3, 3), 3, 34, 30) -> channel_key=(512, 512, (3, 3, 3)) -> Cin=256 Cout=32 T=1 H=1 W=1
+2026-10-12 10:57:32.266 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 512, 512, (3, 3, 3), 3, 34, 30) -> channel_key=(512, 512, (3, 3, 3)) -> Cin=256 Cout=32 T=1 H=1 W=1
+2026-10-12 10:57:32.267 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 512, 512, (3, 3, 3), 3, 34, 30) -> channel_key=(512, 512, (3, 3, 3)) -> Cin=256 Cout=32 T=1 H=1 W=1
+2026-10-12 10:57:32.267 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 512, 512, (3, 3, 3), 3, 34, 30) -> channel_key=(512, 512, (3, 3, 3)) -> Cin=256 Cout=32 T=1 H=1 W=1
+2026-10-12 10:57:32.267 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 512, 512, (3, 3, 3), 3, 34, 30) -> channel_key=(512, 512, (3, 3, 3)) -> Cin=256 Cout=32 T=1 H=1 W=1
+2026-10-12 10:57:32.267 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 512, 512, (3, 3, 3), 3, 34, 30) -> channel_key=(512, 512, (3, 3, 3)) -> Cin=256 Cout=32 T=1 H=1 W=1
+2026-10-12 10:57:32.267 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 512, 128, (3, 3, 3), 4, 34, 30) -> channel_key=(512, 128, (3, 3, 3)) -> Cin=256 Cout=32 T=1 H=1 W=1
+2026-10-12 10:57:32.267 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 1024, 1024, (3, 3, 3), 3, 17, 15) -> channel_key=(1024, 1024, (3, 3, 3)) -> Cin=256 Cout=32 T=1 H=1 W=1
+2026-10-12 10:57:32.267 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 1024, 1024, (3, 3, 3), 3, 17, 15) -> channel_key=(1024, 1024, (3, 3, 3)) -> Cin=256 Cout=32 T=1 H=1 W=1
+2026-10-12 10:57:32.267 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 1024, 1024, (3, 3, 3), 3, 17, 15) -> channel_key=(1024, 1024, (3, 3, 3)) -> Cin=256 Cout=32 T=1 H=1 W=1
+2026-10-12 10:57:32.267 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 1024, 1024, (3, 3, 3), 3, 17, 15) -> channel_key=(1024, 1024, (3, 3, 3)) -> Cin=256 Cout=32 T=1 H=1 W=1
+2026-10-12 10:57:32.268 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 1024, 128, (3, 3, 3), 4, 17, 15) -> channel_key=(1024, 128, (3, 3, 3)) -> Cin=256 Cout=32 T=1 H=1 W=1
+2026-10-12 10:57:32.268 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 1024, 1024, (3, 3, 3), 3, 9, 8) -> channel_key=(1024, 1024, (3, 3, 3)) -> Cin=256 Cout=32 T=1 H=1 W=1
+2026-10-12 10:57:32.268 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 1024, 1024, (3, 3, 3), 3, 9, 8) -> channel_key=(1024, 1024, (3, 3, 3)) -> Cin=256 Cout=32 T=1 H=1 W=1
+2026-10-12 10:57:32.268 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 1024, 1024, (3, 3, 3), 3, 9, 8) -> channel_key=(1024, 1024, (3, 3, 3)) -> Cin=256 Cout=32 T=1 H=1 W=1
+2026-10-12 10:57:32.268 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 1024, 1024, (3, 3, 3), 3, 9, 8) -> channel_key=(1024, 1024, (3, 3, 3)) -> Cin=256 Cout=32 T=1 H=1 W=1
+2026-10-12 10:57:32.268 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (4, 8, 1024, 128, (3, 3, 3), 3, 9, 8) -> channel_key=(1024, 128, (3, 3, 3)) -> Cin=256 Cout=32 T=1 H=1 W=1
+2026-10-12 10:57:32.276 | INFO     | models.tt_dit.models.transformers.ltx.transformer_ltx:__init__:1161 - Detected: has_gate=True, cross_attention_adaln=True
+2026-10-12 10:57:32.399 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx:_resolve_checkpoint_file:401 - Resolving HuggingFace checkpoint Lightricks/LTX-2.3:ltx-2.3-spatial-upscaler-x2-1.1.safetensors (auto-download if missing)
+2026-10-12 10:57:32.415 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (1, 1, 32, 512, (1, 3, 3), 0, 0, 0) -> channel_key=(32, 512, (1, 3, 3)) -> Cin=32 Cout=32 T=1 H=8 W=16
+2026-10-12 10:57:32.415 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (1, 1, 512, 512, (1, 3, 3), 0, 0, 0) -> channel_key=(512, 512, (1, 3, 3)) -> Cin=512 Cout=32 T=1 H=8 W=16
+2026-10-12 10:57:32.415 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (1, 1, 512, 512, (1, 3, 3), 0, 0, 0) -> channel_key=(512, 512, (1, 3, 3)) -> Cin=512 Cout=32 T=1 H=8 W=16
+2026-10-12 10:57:32.415 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (1, 1, 512, 512, (1, 3, 3), 0, 0, 0) -> channel_key=(512, 512, (1, 3, 3)) -> Cin=512 Cout=32 T=1 H=8 W=16
+2026-10-12 10:57:32.415 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (1, 1, 512, 512, (1, 3, 3), 0, 0, 0) -> channel_key=(512, 512, (1, 3, 3)) -> Cin=512 Cout=32 T=1 H=8 W=16
+2026-10-12 10:57:32.415 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (1, 1, 512, 512, (1, 3, 3), 0, 0, 0) -> channel_key=(512, 512, (1, 3, 3)) -> Cin=512 Cout=32 T=1 H=8 W=16
+2026-10-12 10:57:32.415 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (1, 1, 512, 512, (1, 3, 3), 0, 0, 0) -> channel_key=(512, 512, (1, 3, 3)) -> Cin=512 Cout=32 T=1 H=8 W=16
+2026-10-12 10:57:32.416 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (1, 1, 512, 512, (1, 3, 3), 0, 0, 0) -> channel_key=(512, 512, (1, 3, 3)) -> Cin=512 Cout=32 T=1 H=8 W=16
+2026-10-12 10:57:32.416 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (1, 1, 512, 512, (1, 3, 3), 0, 0, 0) -> channel_key=(512, 512, (1, 3, 3)) -> Cin=512 Cout=32 T=1 H=8 W=16
+2026-10-12 10:57:32.416 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (1, 1, 512, 512, (1, 3, 3), 0, 0, 0) -> channel_key=(512, 512, (1, 3, 3)) -> Cin=512 Cout=32 T=1 H=8 W=16
+2026-10-12 10:57:32.416 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (1, 1, 512, 512, (1, 3, 3), 0, 0, 0) -> channel_key=(512, 512, (1, 3, 3)) -> Cin=512 Cout=32 T=1 H=8 W=16
+2026-10-12 10:57:32.416 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (1, 1, 512, 512, (1, 3, 3), 0, 0, 0) -> channel_key=(512, 512, (1, 3, 3)) -> Cin=512 Cout=32 T=1 H=8 W=16
+2026-10-12 10:57:32.416 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (1, 1, 512, 256, (1, 3, 3), 0, 0, 0) -> channel_key=(512, 256, (1, 3, 3)) -> Cin=512 Cout=32 T=1 H=8 W=16
+2026-10-12 10:57:32.416 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (1, 1, 256, 256, (1, 3, 3), 0, 0, 0) -> channel_key=(256, 256, (1, 3, 3)) -> Cin=256 Cout=32 T=1 H=8 W=16
+2026-10-12 10:57:32.416 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:671 - conv3d blocking [NONE] (1, 1, 512, 256, (1, 1, 1), 0, 0, 0) -> no match in any table, using hardcoded default: Cin=512 Cout=32 T=1 H=1 W=1
+2026-10-12 10:57:32.416 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (1, 1, 256, 256, (1, 3, 3), 0, 0, 0) -> channel_key=(256, 256, (1, 3, 3)) -> Cin=256 Cout=32 T=1 H=8 W=16
+2026-10-12 10:57:32.417 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (1, 1, 256, 256, (1, 3, 3), 0, 0, 0) -> channel_key=(256, 256, (1, 3, 3)) -> Cin=256 Cout=32 T=1 H=8 W=16
+2026-10-12 10:57:32.417 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (1, 1, 256, 256, (1, 3, 3), 0, 0, 0) -> channel_key=(256, 256, (1, 3, 3)) -> Cin=256 Cout=32 T=1 H=8 W=16
+2026-10-12 10:57:32.417 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (1, 1, 256, 256, (1, 3, 3), 0, 0, 0) -> channel_key=(256, 256, (1, 3, 3)) -> Cin=256 Cout=32 T=1 H=8 W=16
+2026-10-12 10:57:32.417 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (1, 1, 256, 256, (1, 3, 3), 0, 0, 0) -> channel_key=(256, 256, (1, 3, 3)) -> Cin=256 Cout=32 T=1 H=8 W=16
+2026-10-12 10:57:32.417 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (1, 1, 256, 128, (1, 3, 3), 0, 0, 0) -> channel_key=(256, 128, (1, 3, 3)) -> Cin=256 Cout=32 T=1 H=8 W=16
+2026-10-12 10:57:32.417 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (1, 1, 128, 128, (1, 3, 3), 0, 0, 0) -> channel_key=(128, 128, (1, 3, 3)) -> Cin=128 Cout=32 T=1 H=8 W=16
+2026-10-12 10:57:32.417 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:671 - conv3d blocking [NONE] (1, 1, 256, 128, (1, 1, 1), 0, 0, 0) -> no match in any table, using hardcoded default: Cin=256 Cout=32 T=1 H=1 W=1
+2026-10-12 10:57:32.417 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (1, 1, 128, 128, (1, 3, 3), 0, 0, 0) -> channel_key=(128, 128, (1, 3, 3)) -> Cin=128 Cout=32 T=1 H=8 W=16
+2026-10-12 10:57:32.417 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (1, 1, 128, 128, (1, 3, 3), 0, 0, 0) -> channel_key=(128, 128, (1, 3, 3)) -> Cin=128 Cout=32 T=1 H=8 W=16
+2026-10-12 10:57:32.417 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (1, 1, 128, 128, (1, 3, 3), 0, 0, 0) -> channel_key=(128, 128, (1, 3, 3)) -> Cin=128 Cout=32 T=1 H=8 W=16
+2026-10-12 10:57:32.417 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (1, 1, 128, 128, (1, 3, 3), 0, 0, 0) -> channel_key=(128, 128, (1, 3, 3)) -> Cin=128 Cout=32 T=1 H=8 W=16
+2026-10-12 10:57:32.418 | WARNING  | models.tt_dit.layers.audio_ops:_warn_once:340 - Padding out_channels from 2 to 32
+2026-10-12 10:57:32.418 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:665 - conv3d blocking [fallback] (1, 1, 128, 32, (1, 3, 3), 0, 0, 0) -> channel_key=(128, 32, (1, 3, 3)) -> Cin=128 Cout=32 T=1 H=8 W=16
+2026-10-12 10:57:32.418 | WARNING  | models.tt_dit.layers.audio_ops:_warn_once:340 - Padding out_channels from 48 to 64
+2026-10-12 10:57:32.418 | WARNING  | models.tt_dit.layers.audio_ops:_warn_once:340 - Padding out_channels from 24 to 32
+2026-10-12 10:57:32.440 | WARNING  | models.tt_dit.layers.audio_ops:_warn_once:340 - Padding out_channels from 16 to 32
+2026-10-12 10:57:32.458 | INFO     | models.tt_dit.models.audio_vae.audio_decoder_ltx:_build:194 - Constructed audio decoder shells (mesh (4, 8), vocoder T-shard=8 axis1 (single-axis))
+2026-10-12 10:57:32.458 | INFO     | models.tt_dit.utils.cache:load_model:99 - Loading transformer weights from PyTorch state dict. To use caching, set the TT_DIT_CACHE_DIR environment variable.
+2026-10-12 10:57:32.458 | INFO     | models.tt_dit.models.vae.vae_ltx:_state_provider:1630 - VAE cache miss — loading safetensors: /var/tmp/fasth3/models/ltx-checkpoints/ltx-2.3-22b-distilled-1.1.safetensors
+2026-10-12 10:57:37.640 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 17/86 tensors (20%), 5s
+2026-10-12 10:57:40.984 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 86/86 tensors (100%), 8s
+2026-10-12 10:57:40.985 | INFO     | models.tt_dit.utils.progress:__exit__:62 - convert LTXVideoDecoder: done in 8s
+2026-10-12 10:57:41.027 | INFO     | models.tt_dit.models.vae.vae_ltx:reload_decoder:1653 - Loaded TTNN VAE decoder (9 blocks)
+2026-10-12 10:57:41.027 | INFO     | models.tt_dit.utils.cache:load_model:99 - Loading transformer weights from PyTorch state dict. To use caching, set the TT_DIT_CACHE_DIR environment variable.
+2026-10-12 10:57:41.027 | INFO     | models.tt_dit.models.upsampler.latent_upsampler_ltx:_state_provider:319 - Upsampler cache miss — loading safetensors: /home/sulphur/hf/hub/models--Lightricks--LTX-2.3/snapshots/4229404625088d21c4f112eb640fb04a0900ee25/ltx-2.3-spatial-upscaler-x2-1.1.safetensors
+2026-10-12 10:57:46.629 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 37/72 tensors (51%), 6s
+2026-10-12 10:57:51.381 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 72/72 tensors (100%), 10s
+2026-10-12 10:57:51.381 | INFO     | models.tt_dit.utils.progress:__exit__:62 - convert LTXLatentUpsampler: done in 10s
+2026-10-12 10:57:51.430 | INFO     | models.tt_dit.models.upsampler.latent_upsampler_ltx:reload_weights:333 - Loaded TTNN latent upsampler
+2026-10-12 10:57:51.431 | INFO     | models.tt_dit.utils.cache:load_model:99 - Loading transformer weights from PyTorch state dict. To use caching, set the TT_DIT_CACHE_DIR environment variable.
+2026-10-12 10:57:51.431 | INFO     | models.tt_dit.models.audio_vae.audio_decoder_ltx:_audio_decoder_state_provider:220 - Audio decoder cache miss — loading from checkpoint
+2026-10-12 10:57:52.380 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 56/56 tensors (100%), 1s
+2026-10-12 10:57:52.380 | INFO     | models.tt_dit.utils.progress:__exit__:62 - convert MelDecoder: done in 1s
+2026-10-12 10:57:52.380 | INFO     | models.tt_dit.utils.cache:load_model:99 - Loading transformer weights from PyTorch state dict. To use caching, set the TT_DIT_CACHE_DIR environment variable.
+2026-10-12 10:57:52.381 | INFO     | models.tt_dit.models.audio_vae.audio_decoder_ltx:_vocoder_state_provider:232 - Audio vocoder cache miss — loading from checkpoint
+2026-10-12 10:57:57.863 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 71/826 tensors (9%), 5s
+2026-10-12 10:58:01.383 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 826/826 tensors (100%), 9s
+2026-10-12 10:58:01.383 | INFO     | models.tt_dit.utils.progress:__exit__:62 - convert VocoderWithBWE: done in 9s
+2026-10-12 10:58:01.418 | INFO     | models.tt_dit.models.audio_vae.audio_decoder_ltx:reload_weights:286 - Loaded TTNN audio decoder + vocoder
+2026-10-12 10:58:01.418 | INFO     | models.tt_dit.utils.cache:load_model:99 - Loading transformer weights from PyTorch state dict. To use caching, set the TT_DIT_CACHE_DIR environment variable.
+2026-10-12 10:58:01.418 | INFO     | models.tt_dit.models.transformers.ltx.transformer_ltx:state_dict:1166 - Transformer cache miss — loading safetensors: /var/tmp/fasth3/models/ltx-checkpoints/ltx-2.3-22b-distilled-1.1.safetensors
+2026-10-12 10:58:06.682 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 187/2842 tensors (7%), 5s
+2026-10-12 10:58:11.714 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 405/2842 tensors (14%), 10s
+2026-10-12 10:58:16.942 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 593/2842 tensors (21%), 15s
+2026-10-12 10:58:21.492 | INFO     | models.tt_dit.utils.progress:_run:51 - convert LTXTransformerModel: still working, 20s elapsed
+2026-10-12 10:58:21.958 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 797/2842 tensors (28%), 20s
+2026-10-12 10:58:26.963 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 993/2842 tensors (35%), 25s
+2026-10-12 10:58:31.977 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 1179/2842 tensors (41%), 30s
+2026-10-12 10:58:36.977 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 1391/2842 tensors (49%), 35s
+2026-10-12 10:58:41.595 | INFO     | models.tt_dit.utils.progress:_run:51 - convert LTXTransformerModel: still working, 40s elapsed
+2026-10-12 10:58:41.977 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 1578/2842 tensors (56%), 40s
+2026-10-12 10:58:46.978 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 1765/2842 tensors (62%), 45s
+2026-10-12 10:58:52.101 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 1973/2842 tensors (69%), 51s
+2026-10-12 10:58:57.274 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 2159/2842 tensors (76%), 56s
+2026-10-12 10:59:01.751 | INFO     | models.tt_dit.utils.progress:_run:51 - convert LTXTransformerModel: still working, 60s elapsed
+2026-10-12 10:59:02.288 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 2363/2842 tensors (83%), 61s
+2026-10-12 10:59:07.320 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 2557/2842 tensors (90%), 66s
+2026-10-12 10:59:12.431 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 2741/2842 tensors (96%), 71s
+2026-10-12 10:59:14.373 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 2842/2842 tensors (100%), 73s
+2026-10-12 10:59:14.373 | INFO     | models.tt_dit.utils.progress:__exit__:62 - convert LTXTransformerModel: done in 73s
+2026-10-12 10:59:15.930 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx:__init__:345 - traced=True: forcing warmup (trace capture requires precompiled kernels)
+2026-10-12 10:59:15.930 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:warmup_buffers:131 - warmup (distilled 2-stage): 145f@1088x1920, stages=('s1', 's2'), 2 steps/stage
+2026-10-12 10:59:21.304 | INFO     | models.tt_dit.utils.cache:load_model:99 - Loading transformer weights from PyTorch state dict. To use caching, set the TT_DIT_CACHE_DIR environment variable.
+2026-10-12 10:59:26.460 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 53/530 tensors (10%), 5s
+2026-10-12 10:59:31.543 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 120/530 tensors (23%), 10s
+2026-10-12 10:59:36.731 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 189/530 tensors (36%), 15s
+2026-10-12 10:59:41.408 | INFO     | models.tt_dit.utils.progress:_run:51 - convert GemmaEncoder: still working, 20s elapsed
+2026-10-12 10:59:41.777 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 256/530 tensors (48%), 20s
+2026-10-12 10:59:46.810 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 322/530 tensors (61%), 25s
+2026-10-12 10:59:51.815 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 388/530 tensors (73%), 30s
+2026-10-12 10:59:56.831 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 454/530 tensors (86%), 36s
+2026-10-12 11:00:01.487 | INFO     | models.tt_dit.utils.progress:_run:51 - convert GemmaEncoder: still working, 40s elapsed
+2026-10-12 11:00:01.854 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 520/530 tensors (98%), 41s
+2026-10-12 11:00:02.439 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 530/530 tensors (100%), 41s
+2026-10-12 11:00:02.439 | INFO     | models.tt_dit.utils.progress:__exit__:62 - convert GemmaEncoder: done in 41s
+2026-10-12 11:00:03.253 | INFO     | models.tt_dit.encoders.gemma.encoder_pair:load_gemma_encoder:241 - Loaded TTNN Gemma encoder (48L) in 42s
+2026-10-12 11:00:03.253 | INFO     | models.tt_dit.utils.cache:load_model:99 - Loading transformer weights from PyTorch state dict. To use caching, set the TT_DIT_CACHE_DIR environment variable.
+2026-10-12 11:00:08.574 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 3/4 tensors (75%), 5s
+2026-10-12 11:00:08.575 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 4/4 tensors (100%), 5s
+2026-10-12 11:00:08.576 | INFO     | models.tt_dit.utils.progress:__exit__:62 - convert GemmaFeatureExtractor: done in 5s
+2026-10-12 11:00:08.779 | INFO     | models.tt_dit.utils.cache:load_model:99 - Loading transformer weights from PyTorch state dict. To use caching, set the TT_DIT_CACHE_DIR environment variable.
+2026-10-12 11:00:13.865 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 109/129 tensors (84%), 5s
+2026-10-12 11:00:16.841 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 129/129 tensors (100%), 8s
+2026-10-12 11:00:16.842 | INFO     | models.tt_dit.utils.progress:__exit__:62 - convert EmbeddingsConnector: done in 8s
+2026-10-12 11:00:16.842 | INFO     | models.tt_dit.encoders.gemma.encoder_pair:_load_connector:321 - Loaded video embeddings connector (8 blocks, dim=4096)
+2026-10-12 11:00:16.846 | INFO     | models.tt_dit.utils.cache:load_model:99 - Loading transformer weights from PyTorch state dict. To use caching, set the TT_DIT_CACHE_DIR environment variable.
+2026-10-12 11:00:18.390 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 129/129 tensors (100%), 2s
+2026-10-12 11:00:18.390 | INFO     | models.tt_dit.utils.progress:__exit__:62 - convert EmbeddingsConnector: done in 2s
+2026-10-12 11:00:18.390 | INFO     | models.tt_dit.encoders.gemma.encoder_pair:_load_connector:321 - Loaded audio embeddings connector (8 blocks, dim=2048)
+2026-10-12 11:00:19.211 | WARNING  | models.tt_dit.utils.matmul:log_warning:50 - No known best blocking for (M, K, N) = (1024, 188160, 256) on 11x10 core grid; using default 8x8x8
+2026-10-12 11:00:20.157 | INFO     | models.tt_dit.utils.progress:__exit__:62 - gemma text-encode: done in 2s
+2026-10-12 11:00:20.157 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:warmup_buffers:158 - warmup stage 1: 544x960, σ=[1.0, 0.99375, 0.0]
+2026-10-12 11:00:20.158 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:391 -   shapes: vN=9728(real=9690), aN=256(real=151) [sp=8]
+2026-10-12 11:00:21.499 | WARNING  | models.tt_dit.utils.matmul:log_warning:50 - No known best blocking for (M, K, N) = (1216, 128, 1024) on 11x10 core grid; using default 8x8x8
+2026-10-12 11:00:21.620 | INFO     | models.tt_dit.utils.matmul:log_info:55 - No exact blocking for (M, K, N) = (1216, 4096, 3104) on 12x9; using the entry swept at M=1280, which has the same M_per_core (4 M tiles per core)
+2026-10-12 11:00:22.134 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:22.139 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:22.144 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:22.149 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:22.155 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:22.160 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:22.165 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:22.170 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:22.175 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:22.180 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:22.185 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:22.190 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:22.195 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:22.200 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:22.205 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:22.210 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:22.215 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:22.220 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:22.225 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:22.230 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:22.235 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:22.240 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:22.245 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:22.250 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:22.255 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:22.260 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:22.265 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:22.270 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:22.275 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:22.280 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:22.285 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:22.290 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:22.494 | INFO     | models.tt_dit.utils.matmul:log_info:55 - AGMM v3 rule config for (M, K, N) = (1216, 4096, 1056) on 12x9 transposed: (1216, 4096, 1056): (4, 8, 4, (2, 2))  # paste into grid config table after sweeping to override
+2026-10-12 11:00:23.733 | INFO     | models.tt_dit.utils.matmul:log_info:55 - AGMM v3 rule config for (M, K, N) = (1216, 4096, 544) on 12x9 transposed: (1216, 4096, 544): (4, 8, 2, (2, 2))  # paste into grid config table after sweeping to override
+2026-10-12 11:00:25.525 | INFO     | models.tt_dit.utils.matmul:log_info:55 - MMRS v2.3 rule config for (M, K, N) = (32, 2048, 2048): FusedMMRSConfig(ttnn.CoreCoord(12, 8), 2, 4, 6, 2, 2, None, 1)  # paste into fused_mmrs_configs after sweeping to override
+2026-10-12 11:00:27.141 | WARNING  | models.tt_dit.utils.matmul:log_warning:50 - No known best blocking for (M, K, N) = (1216, 4096, 128) on 11x10 core grid; using default 8x8x2
+2026-10-12 11:00:27.299 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 1/2: σ 1.0000 → 0.9937
+2026-10-12 11:00:28.541 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 2/2: σ 0.9937 → 0.0000
+2026-10-12 11:00:28.660 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:warmup_buffers:171 - warmup upsample → 1088x1920
+2026-10-12 11:00:29.679 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:warmup_buffers:182 - warmup stage 2: 1088x1920, σ=[0.909375, 0.725, 0.0]
+2026-10-12 11:00:29.679 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:391 -   shapes: vN=38912(real=38760), aN=256(real=151) [sp=8]
+2026-10-12 11:00:32.603 | WARNING  | models.tt_dit.utils.matmul:log_warning:50 - No known best blocking for (M, K, N) = (4864, 128, 1024) on 11x10 core grid; using default 8x8x8
+2026-10-12 11:00:32.710 | INFO     | models.tt_dit.utils.matmul:log_info:55 - AGMM v3 rule config for (M, K, N) = (4864, 4096, 3104) on 12x9 transposed: (4864, 4096, 3104): (8, 8, 11, (4, 1))  # paste into grid config table after sweeping to override
+2026-10-12 11:00:33.149 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:33.154 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:33.159 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:33.164 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:33.169 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:33.174 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:33.179 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:33.184 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:33.189 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:33.194 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:33.199 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:33.204 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:33.209 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:33.214 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:33.219 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:33.223 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:33.228 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:33.233 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:33.238 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:33.243 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:33.248 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:33.253 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:33.258 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:33.263 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:33.268 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:33.273 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:33.278 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:33.283 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:33.288 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:33.293 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:33.298 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:33.303 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:448)
+2026-10-12 11:00:33.422 | INFO     | models.tt_dit.utils.matmul:log_info:55 - AGMM v3 rule config for (M, K, N) = (4864, 4096, 1056) on 12x9 transposed: (4864, 4096, 1056): (8, 8, 4, (2, 2))  # paste into grid config table after sweeping to override
+2026-10-12 11:00:33.660 | INFO     | models.tt_dit.utils.matmul:log_info:55 - AGMM v3 rule config for (M, K, N) = (4864, 4096, 544) on 12x9 transposed: (4864, 4096, 544): (8, 8, 2, (2, 2))  # paste into grid config table after sweeping to override
+2026-10-12 11:00:36.332 | WARNING  | models.tt_dit.utils.matmul:log_warning:50 - No known best blocking for (M, K, N) = (4864, 4096, 128) on 11x10 core grid; using default 8x8x2
+2026-10-12 11:00:36.351 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 1/2: σ 0.9094 → 0.7250
+2026-10-12 11:00:37.630 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 2/2: σ 0.7250 → 0.0000
+2026-10-12 11:00:40.369 | INFO     | models.tt_dit.utils.progress:__exit__:62 - vae decode: done in 3s
+2026-10-12 11:00:40.511 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:warmup_buffers:205 - warmup audio decode (on-device, eager)
+2026-10-12 11:00:55.626 | INFO     | models.tt_dit.utils.progress:__exit__:62 - audio decode (mel-VAE + vocoder): done in 15s
+2026-10-12 11:00:55.626 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx:decode_audio:1398 - Audio decoded on device: (2, 288480) (6.01s @ 48000Hz)
+2026-10-12 11:00:55.627 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:warmup_buffers:215 - warmup image encoder: 544x960 + 1088x1920
+2026-10-12 11:00:55.627 | INFO     | models.tt_dit.utils.cache:load_model:99 - Loading transformer weights from PyTorch state dict. To use caching, set the TT_DIT_CACHE_DIR environment variable.
+2026-10-12 11:00:55.627 | INFO     | models.tt_dit.models.vae.vae_ltx:_state_provider:1662 - VAE encoder cache miss — loading safetensors: /var/tmp/fasth3/models/ltx-checkpoints/ltx-2.3-22b-distilled-1.1.safetensors
+2026-10-12 11:01:01.042 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 77/86 tensors (90%), 5s
+2026-10-12 11:01:02.280 | INFO     | models.tt_dit.layers.module:tick:55 - converting weights to device: 86/86 tensors (100%), 7s
+2026-10-12 11:01:02.281 | INFO     | models.tt_dit.utils.progress:__exit__:62 - convert LTXVideoEncoder: done in 7s
+2026-10-12 11:01:02.318 | INFO     | models.tt_dit.models.vae.vae_ltx:reload_encoder:1685 - Loaded TTNN VAE encoder (9 blocks)
+2026-10-12 11:01:06.162 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:warmup_buffers:225 - warmup (distilled 2-stage) done in 110.2s
+2026-10-12 11:01:06.162 | INFO     | models.tt_dit.tests.models.ltx.test_pipeline_ltx_distilled:run:160 - Running LTX AV Fast: 'A young woman with shoulder-length wavy brown hair sits on a wooden stool, cradl...'
+2026-10-12 11:01:06.163 | INFO     | models.tt_dit.tests.models.ltx.test_pipeline_ltx_distilled:run:161 - Config: 1088x1920, 145 frames @ 24.0fps (6.0417s)
+2026-10-12 11:01:06.391 | INFO     | models.tt_dit.utils.progress:__exit__:62 - gemma text-encode: done in 0s
+2026-10-12 11:01:06.392 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:694 - Encoding (device): 0.2s
+2026-10-12 11:01:06.392 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:729 - Stage 1: 544x960, 8 steps
+2026-10-12 11:01:06.392 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:391 -   shapes: vN=9728(real=9690), aN=256(real=151) [sp=8]
+2026-10-12 11:01:06.483 | DEBUG    | models.tt_dit.utils.tracing:_capture:257 - capturing trace...
+2026-10-12 11:01:20.736 | warning  |           Metal | Allocating device buffers is potentially unsafe due to the existence of an active trace. These buffers may be corrupted once a trace is executed if they are not released before then. Use the trace allocation tracker to verify. (allocator.cpp:140)
+2026-10-12 11:01:20.738 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 1/8: σ 1.0000 → 0.9937
+2026-10-12 11:01:21.089 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 2/8: σ 0.9937 → 0.9875
+2026-10-12 11:01:21.440 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 3/8: σ 0.9875 → 0.9812
+2026-10-12 11:01:21.792 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 4/8: σ 0.9812 → 0.9750
+2026-10-12 11:01:22.144 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 5/8: σ 0.9750 → 0.9094
+2026-10-12 11:01:22.496 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 6/8: σ 0.9094 → 0.7250
+2026-10-12 11:01:22.848 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 7/8: σ 0.7250 → 0.4219
+2026-10-12 11:01:23.200 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 8/8: σ 0.4219 → 0.0000
+2026-10-12 11:01:23.206 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:746 - Stage 1 denoise: 16.8s
+2026-10-12 11:01:23.216 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_log_latent_stats:628 -   latent[s1/video]: mean=+0.001 std=1.018 whiteness=0.59 zeros=0.07% nonfinite=0
+2026-10-12 11:01:23.217 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_log_latent_stats:628 -   latent[s1/audio]: mean=+0.232 std=0.950 whiteness=0.42 zeros=0.06% nonfinite=0
+2026-10-12 11:01:23.361 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:757 - Latent upsample: 0.1s
+2026-10-12 11:01:23.361 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:762 - Stage 2: 1088x1920, 3 steps
+2026-10-12 11:01:23.361 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:391 -   shapes: vN=38912(real=38760), aN=256(real=151) [sp=8]
+2026-10-12 11:01:23.516 | DEBUG    | models.tt_dit.utils.tracing:_capture:257 - capturing trace...
+2026-10-12 11:01:37.404 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 1/3: σ 0.9094 → 0.7250
+2026-10-12 11:01:38.473 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 2/3: σ 0.7250 → 0.4219
+2026-10-12 11:01:39.543 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 3/3: σ 0.4219 → 0.0000
+2026-10-12 11:01:39.558 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:781 - Stage 2 denoise: 16.2s
+2026-10-12 11:01:39.581 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_log_latent_stats:628 -   latent[s2/video]: mean=-0.011 std=0.947 whiteness=0.47 zeros=0.09% nonfinite=0
+2026-10-12 11:01:39.582 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_log_latent_stats:628 -   latent[s2/audio]: mean=+0.254 std=0.934 whiteness=0.45 zeros=0.04% nonfinite=0
+2026-10-12 11:01:39.674 | DEBUG    | models.tt_dit.utils.tracing:_capture:257 - capturing trace...
+2026-10-12 11:01:41.648 | INFO     | models.tt_dit.utils.progress:__exit__:62 - vae decode: done in 2s
+2026-10-12 11:01:41.648 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:800 - VAE decode (forward): 2.1s — (1, 3, 145, 1088, 1920)
+2026-10-12 11:01:42.239 | DEBUG    | models.tt_dit.utils.tracing:_capture:257 - capturing trace...
+2026-10-12 11:01:48.320 | DEBUG    | models.tt_dit.utils.tracing:_capture:257 - capturing trace...
+2026-10-12 11:01:53.549 | INFO     | models.tt_dit.utils.progress:__exit__:62 - audio decode (mel-VAE + vocoder): done in 12s
+2026-10-12 11:01:53.550 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx:decode_audio:1398 - Audio decoded on device: (2, 288480) (6.01s @ 48000Hz)
+2026-10-12 11:01:53.550 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:806 - Audio decode: 11.9s
+2026-10-12 11:01:55.113 | INFO     | models.tt_dit.utils.video:export_video_audio:245 - Saved: ltx_av_fast_1920x1088_0.mp4 (145f @ 24.0fps)
+2026-10-12 11:01:55.445 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:818 - Video export: 1.9s
+2026-10-12 11:01:55.446 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:819 - Total (compute): 47.4s | Output: ltx_av_fast_1920x1088_0.mp4
+2026-10-12 11:01:55.564 | INFO     | models.tt_dit.tests.models.ltx.test_pipeline_ltx_distilled:run:179 - Saved video to: ltx_av_fast_1920x1088_0.mp4
+2026-10-12 11:01:55.564 | INFO     | models.tt_dit.tests.models.ltx.test_pipeline_ltx_distilled:test_pipeline_distilled:332 - === gen #1: encode trace capture ===
+2026-10-12 11:01:55.564 | INFO     | models.tt_dit.tests.models.ltx.test_pipeline_ltx_distilled:run:160 - Running LTX AV Fast: 'A grey tabby cat sits on a windowsill in afternoon light, tail curled around its...'
+2026-10-12 11:01:55.564 | INFO     | models.tt_dit.tests.models.ltx.test_pipeline_ltx_distilled:run:161 - Config: 1088x1920, 145 frames @ 24.0fps (6.0417s)
+2026-10-12 11:01:55.775 | DEBUG    | models.tt_dit.utils.tracing:_capture:257 - capturing trace...
+2026-10-12 11:01:57.876 | INFO     | models.tt_dit.utils.progress:__exit__:62 - gemma text-encode: done in 2s
+2026-10-12 11:01:57.876 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:694 - Encoding (device): 2.3s
+2026-10-12 11:01:57.877 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:729 - Stage 1: 544x960, 8 steps
+2026-10-12 11:01:57.877 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:391 -   shapes: vN=9728(real=9690), aN=256(real=151) [sp=8]
+2026-10-12 11:01:58.360 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 1/8: σ 1.0000 → 0.9937
+2026-10-12 11:01:58.712 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 2/8: σ 0.9937 → 0.9875
+2026-10-12 11:01:59.065 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 3/8: σ 0.9875 → 0.9812
+2026-10-12 11:01:59.417 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 4/8: σ 0.9812 → 0.9750
+2026-10-12 11:01:59.769 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 5/8: σ 0.9750 → 0.9094
+2026-10-12 11:02:00.121 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 6/8: σ 0.9094 → 0.7250
+2026-10-12 11:02:00.472 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 7/8: σ 0.7250 → 0.4219
+2026-10-12 11:02:00.825 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 8/8: σ 0.4219 → 0.0000
+2026-10-12 11:02:00.831 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:746 - Stage 1 denoise: 3.0s
+2026-10-12 11:02:00.836 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_log_latent_stats:628 -   latent[s1/video]: mean=-0.005 std=0.993 whiteness=0.55 zeros=0.08% nonfinite=0
+2026-10-12 11:02:00.837 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_log_latent_stats:628 -   latent[s1/audio]: mean=-0.530 std=1.056 whiteness=0.18 zeros=0.02% nonfinite=0
+2026-10-12 11:02:00.974 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:757 - Latent upsample: 0.1s
+2026-10-12 11:02:00.974 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:762 - Stage 2: 1088x1920, 3 steps
+2026-10-12 11:02:00.974 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:391 -   shapes: vN=38912(real=38760), aN=256(real=151) [sp=8]
+2026-10-12 11:02:02.183 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 1/3: σ 0.9094 → 0.7250
+2026-10-12 11:02:03.253 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 2/3: σ 0.7250 → 0.4219
+2026-10-12 11:02:04.322 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 3/3: σ 0.4219 → 0.0000
+2026-10-12 11:02:04.332 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:781 - Stage 2 denoise: 3.4s
+2026-10-12 11:02:04.342 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_log_latent_stats:628 -   latent[s2/video]: mean=-0.019 std=0.883 whiteness=0.49 zeros=0.09% nonfinite=0
+2026-10-12 11:02:04.342 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_log_latent_stats:628 -   latent[s2/audio]: mean=-0.464 std=0.973 whiteness=0.19 zeros=0.02% nonfinite=0
+2026-10-12 11:02:05.320 | INFO     | models.tt_dit.utils.progress:__exit__:62 - vae decode: done in 1s
+2026-10-12 11:02:05.320 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:800 - VAE decode (forward): 1.0s — (1, 3, 145, 1088, 1920)
+2026-10-12 11:02:05.812 | INFO     | models.tt_dit.utils.progress:__exit__:62 - audio decode (mel-VAE + vocoder): done in 0s
+2026-10-12 11:02:05.813 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx:decode_audio:1398 - Audio decoded on device: (2, 288480) (6.01s @ 48000Hz)
+2026-10-12 11:02:05.813 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:806 - Audio decode: 0.5s
+2026-10-12 11:02:07.283 | INFO     | models.tt_dit.utils.video:export_video_audio:245 - Saved: ltx_av_fast_1920x1088_1.mp4 (145f @ 24.0fps)
+2026-10-12 11:02:07.602 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:818 - Video export: 1.8s
+2026-10-12 11:02:07.603 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:819 - Total (compute): 10.2s | Output: ltx_av_fast_1920x1088_1.mp4
+2026-10-12 11:02:07.725 | INFO     | models.tt_dit.tests.models.ltx.test_pipeline_ltx_distilled:run:179 - Saved video to: ltx_av_fast_1920x1088_1.mp4
+2026-10-12 11:02:07.725 | INFO     | models.tt_dit.tests.models.ltx.test_pipeline_ltx_distilled:test_pipeline_distilled:334 - === traced steady-state pass (gen #2, pure replay) ===
+2026-10-12 11:02:07.726 | INFO     | models.tt_dit.tests.models.ltx.test_pipeline_ltx_distilled:run:160 - Running LTX AV Fast: 'A red paper boat drifts across a still pond at dusk, ripples spreading behind it...'
+2026-10-12 11:02:07.726 | INFO     | models.tt_dit.tests.models.ltx.test_pipeline_ltx_distilled:run:161 - Config: 1088x1920, 145 frames @ 24.0fps (6.0417s)
+2026-10-12 11:02:07.966 | INFO     | models.tt_dit.utils.progress:__exit__:62 - gemma text-encode: done in 0s
+2026-10-12 11:02:07.966 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:694 - Encoding (device): 0.2s
+2026-10-12 11:02:07.967 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:729 - Stage 1: 544x960, 8 steps
+2026-10-12 11:02:07.967 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:391 -   shapes: vN=9728(real=9690), aN=256(real=151) [sp=8]
+2026-10-12 11:02:08.401 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 1/8: σ 1.0000 → 0.9937
+2026-10-12 11:02:08.752 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 2/8: σ 0.9937 → 0.9875
+2026-10-12 11:02:09.104 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 3/8: σ 0.9875 → 0.9812
+2026-10-12 11:02:09.457 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 4/8: σ 0.9812 → 0.9750
+2026-10-12 11:02:09.809 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 5/8: σ 0.9750 → 0.9094
+2026-10-12 11:02:10.162 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 6/8: σ 0.9094 → 0.7250
+2026-10-12 11:02:10.514 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 7/8: σ 0.7250 → 0.4219
+2026-10-12 11:02:10.866 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 8/8: σ 0.4219 → 0.0000
+2026-10-12 11:02:10.871 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:746 - Stage 1 denoise: 2.9s
+2026-10-12 11:02:10.878 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_log_latent_stats:628 -   latent[s1/video]: mean=+0.003 std=1.021 whiteness=0.42 zeros=0.08% nonfinite=0
+2026-10-12 11:02:10.878 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_log_latent_stats:628 -   latent[s1/audio]: mean=-0.264 std=0.616 whiteness=0.33 zeros=0.03% nonfinite=0
+2026-10-12 11:02:11.019 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:757 - Latent upsample: 0.1s
+2026-10-12 11:02:11.020 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:762 - Stage 2: 1088x1920, 3 steps
+2026-10-12 11:02:11.020 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:391 -   shapes: vN=38912(real=38760), aN=256(real=151) [sp=8]
+2026-10-12 11:02:12.228 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 1/3: σ 0.9094 → 0.7250
+2026-10-12 11:02:13.296 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 2/3: σ 0.7250 → 0.4219
+2026-10-12 11:02:14.365 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:565 -   Step 3/3: σ 0.4219 → 0.0000
+2026-10-12 11:02:14.376 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:781 - Stage 2 denoise: 3.4s
+2026-10-12 11:02:14.387 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_log_latent_stats:628 -   latent[s2/video]: mean=-0.005 std=0.925 whiteness=0.38 zeros=0.09% nonfinite=0
+2026-10-12 11:02:14.388 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_log_latent_stats:628 -   latent[s2/audio]: mean=-0.227 std=0.600 whiteness=0.34 zeros=0.03% nonfinite=0
+2026-10-12 11:02:15.345 | INFO     | models.tt_dit.utils.progress:__exit__:62 - vae decode: done in 1s
+2026-10-12 11:02:15.345 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:800 - VAE decode (forward): 1.0s — (1, 3, 145, 1088, 1920)
+2026-10-12 11:02:15.827 | INFO     | models.tt_dit.utils.progress:__exit__:62 - audio decode (mel-VAE + vocoder): done in 0s
+2026-10-12 11:02:15.827 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx:decode_audio:1398 - Audio decoded on device: (2, 288480) (6.01s @ 48000Hz)
+2026-10-12 11:02:15.827 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:806 - Audio decode: 0.5s
+2026-10-12 11:02:17.354 | INFO     | models.tt_dit.utils.video:export_video_audio:245 - Saved: ltx_av_fast_1920x1088_2.mp4 (145f @ 24.0fps)
+2026-10-12 11:02:17.682 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:818 - Video export: 1.9s
+2026-10-12 11:02:17.683 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:819 - Total (compute): 8.1s | Output: ltx_av_fast_1920x1088_2.mp4
+2026-10-12 11:02:17.807 | INFO     | models.tt_dit.tests.models.ltx.test_pipeline_ltx_distilled:run:179 - Saved video to: ltx_av_fast_1920x1088_2.mp4
+2026-10-12 11:02:17.807 | INFO     | models.tt_dit.tests.models.ltx.test_pipeline_ltx_distilled:check_output_with_clip:284 - RUN_CLIP=0, skipping CLIP score check
+2026-10-12 11:02:17.807 | INFO     | models.tt_dit.tests.models.ltx.test_pipeline_ltx_distilled:check_output_with_vbench:225 - RUN_VBENCH=0, skipping VBench quality gate
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_pipeline_ltx_distilled.py[0m  [1mtest_pipeline_distilled[0m  [2m(blackhole, 4x8sp1tp0nl2_ring_is_fsdp0, True)[0m
+
+
+┌──────────────────────────────────────────────────────────────────────────┐
+│                       LTX DISTILLED — PERFORMANCE                        │
+│ Resolution   1088x1920 · 145 frames                                      │
+│ Mesh         (4, 8) · sp=8 tp=4 · Ring                                   │
+│ Output       ltx_av_fast_1920x1088_0.mp4                                 │
+│ Prompt       A young woman with shoulder-length wavy brown hair sits o...│
+├────────────────────────────────────────────────────────────────┬─────────┤
+│ Stage                                                          │    Time │
+├────────────────────────────────────────────────────────────────┼─────────┤
+│ Encoder                                                        │  0.23 s │
+│ Stage 1 denoise                                                │ 16.81 s │
+│ Latent upsample                                                │  0.14 s │
+│ Stage 2 denoise                                                │ 16.20 s │
+│ VAE decode                                                     │  2.07 s │
+│ Audio decode                                                   │ 11.90 s │
+├────────────────────────────────────────────────────────────────┼─────────┤
+│ Total                                                          │ 47.35 s │
+└────────────────────────────────────────────────────────────────┴─────────┘
+
+┌──────────────────────────────────────────────────────────────────────────┐
+│                       LTX DISTILLED — PERFORMANCE                        │
+│ Resolution   1088x1920 · 145 frames                                      │
+│ Mesh         (4, 8) · sp=8 tp=4 · Ring                                   │
+│ Output       ltx_av_fast_1920x1088_1.mp4                                 │
+│ Prompt       A grey tabby cat sits on a windowsill in afternoon light,...│
+├────────────────────────────────────────────────────────────────┬─────────┤
+│ Stage                                                          │    Time │
+├────────────────────────────────────────────────────────────────┼─────────┤
+│ Encoder                                                        │  2.31 s │
+│ Stage 1 denoise                                                │  2.95 s │
+│ Latent upsample                                                │  0.14 s │
+│ Stage 2 denoise                                                │  3.36 s │
+│ VAE decode                                                     │  0.98 s │
+│ Audio decode                                                   │  0.49 s │
+├────────────────────────────────────────────────────────────────┼─────────┤
+│ Total                                                          │ 10.23 s │
+└────────────────────────────────────────────────────────────────┴─────────┘
+
+┌──────────────────────────────────────────────────────────────────────────┐
+│                       LTX DISTILLED — PERFORMANCE                        │
+│ Resolution   1088x1920 · 145 frames                                      │
+│ Mesh         (4, 8) · sp=8 tp=4 · Ring                                   │
+│ Output       ltx_av_fast_1920x1088_2.mp4                                 │
+│ Prompt       A red paper boat drifts across a still pond at dusk, ripp...│
+├─────────────────────────────────────────────────────────────────┬────────┤
+│ Stage                                                           │   Time │
+├─────────────────────────────────────────────────────────────────┼────────┤
+│ Encoder                                                         │ 0.24 s │
+│ Stage 1 denoise                                                 │ 2.90 s │
+│ Latent upsample                                                 │ 0.14 s │
+│ Stage 2 denoise                                                 │ 3.36 s │
+│ VAE decode                                                      │ 0.96 s │
+│ Audio decode                                                    │ 0.48 s │
+├─────────────────────────────────────────────────────────────────┼────────┤
+│ Total                                                           │ 8.08 s │
+└─────────────────────────────────────────────────────────────────┴────────┘
+PASSED
+
+=============================== warnings summary ===============================
+<frozen importlib._bootstrap>:241
+  <frozen importlib._bootstrap>:241: DeprecationWarning: builtin type SwigPyPacked has no __module__ attribute
+
+<frozen importlib._bootstrap>:241
+  <frozen importlib._bootstrap>:241: DeprecationWarning: builtin type SwigPyObject has no __module__ attribute
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+==================================== PASSES ====================================
+- generated xml file: /var/tmp/fasth3/t428/out_main_A2-main/generated/test_reports/most_recent_tests.xml -
+============================= slowest 25 durations =============================
+286.55s call     models/tt_dit/tests/models/ltx/test_pipeline_ltx_distilled.py::test_pipeline_distilled[blackhole-4x8sp1tp0nl2_ring_is_fsdp0-True]
+8.23s setup    models/tt_dit/tests/models/ltx/test_pipeline_ltx_distilled.py::test_pipeline_distilled[blackhole-4x8sp1tp0nl2_ring_is_fsdp0-True]
+0.04s teardown models/tt_dit/tests/models/ltx/test_pipeline_ltx_distilled.py::test_pipeline_distilled[blackhole-4x8sp1tp0nl2_ring_is_fsdp0-True]
+=========================== short test summary info ============================
+PASSED ../main/models/tt_dit/tests/models/ltx/test_pipeline_ltx_distilled.py::test_pipeline_distilled[blackhole-4x8sp1tp0nl2_ring_is_fsdp0-True]
+=========== 1 passed, 6 deselected, 2 warnings in 296.00s (0:04:55) ============
+
+==========================================================================
+WALL-TIME LEDGER · end of run
+--------------------------------------------------------------------------
+category             seconds   %wall   count   notes
+weight_load            167.2   56.3%      10   0 HIT / 10 MISS
+phase                   38.9   13.1%      12
+untracked               90.7   30.6%
+--------------------------------------------------------------------------
+TOTAL (tracked)        206.2   69.4%
+TOTAL (wall)           296.9  100.0%
+
+ANOMALIES:
+  - CACHE MISS: weight_load ltx-2.3-22b-distilled-1.1/vae_cin16490e3a (8.6s) — TT_DIT_CACHE_DIR unset or blocking key changed
+  - CACHE MISS: weight_load ltx-2.3-spatial-upscaler-x2-1.1/upsampler_cin7d332088 (10.4s) — TT_DIT_CACHE_DIR unset or blocking key changed
+  - CACHE MISS: weight_load ltx-2.3-22b-distilled-1.1/audio_dec_cin55f0111e (0.9s) — TT_DIT_CACHE_DIR unset or blocking key changed
+  - CACHE MISS: weight_load ltx-2.3-22b-distilled-1.1/audio_voc_cin55f0111e (9.0s) — TT_DIT_CACHE_DIR unset or blocking key changed
+  - CACHE MISS: weight_load ltx-2.3-22b-distilled-1.1/transformer_fusedgate (74.5s) — TT_DIT_CACHE_DIR unset or blocking key changed
+  - CACHE MISS: weight_load gemma-3-12b-it-qat-q4_0-unquantized/text_encoder (41.9s) — TT_DIT_CACHE_DIR unset or blocking key changed
+  - CACHE MISS: weight_load ltx-2.3-22b-distilled-1.1/feature_extractor (5.5s) — TT_DIT_CACHE_DIR unset or blocking key changed
+  - CACHE MISS: weight_load ltx-2.3-22b-distilled-1.1/video_connector (8.1s) — TT_DIT_CACHE_DIR unset or blocking key changed
+  - CACHE MISS: weight_load ltx-2.3-22b-distilled-1.1/audio_connector (1.5s) — TT_DIT_CACHE_DIR unset or blocking key changed
+  - CACHE MISS: weight_load ltx-2.3-22b-distilled-1.1/vae_enc_cinb30b2ab5 (6.7s) — TT_DIT_CACHE_DIR unset or blocking key changed
+==========================================================================
+sys:1: DeprecationWarning: builtin type swigvarlink has no __module__ attribute
+2026-10-12 11:02:21.394 | info     |    BuildKernels | JIT cache stats: 4264/4264 hits (100.0%) [4264 cached, 37384 build-once dedup, 0 merged artifacts, 0 merged genfiles] (build_cache_telemetry.cpp:268)
+2026-10-12 11:02:21.394 | info     |    BuildKernels | JIT telemetry: 33 registered TelemetryTokens (build_cache_telemetry.cpp:325)
+2026-10-12 11:02:21.748 | info     |          Device | Closing user mode device drivers (tt_cluster.cpp:532)
+2026-10-12 11:02:21.748 | info     |             UMD | Closing devices in cluster (cluster.cpp:1480)
+2026-10-12 11:02:23.654 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1490)
+2026-10-12 11:02:23.655 | info     |             UMD | Cluster destructor started. (cluster.cpp:1211)
+2026-10-12 11:02:23.655 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1224)
+[t428] process wall 308 s
+[t428] aiclk clamp lines: 32
+a073f33367bbf63185274be206ea2640  ltx_av_fast_1920x1088_0.mp4
+ffd86d6da1d8d1e9da15aefe6e6fcad4  ltx_av_fast_1920x1088_1.mp4
+898a4c51ec33efb266efe1b549e03428  ltx_av_fast_1920x1088_2.mp4
+T428_EXIT=0

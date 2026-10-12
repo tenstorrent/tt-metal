@@ -69,3 +69,9 @@ If non-zero: read the failing job's log in t428/logs (last 20 lines, first error
 When chain.log ends with a second T428_CHAIN_DONE: if 0, write report/pair2.md like pair1.md (pr test id is
 4x8sp1tp0nl2_ring_is_fsdp0, warm table = gen #2, third box), commit logs, then delete /var/tmp/fasth3/t428/{main,pr}
 trees and jit caches on blx01 (keep out_* and logs). If non-zero: read the failing job log first.
+- Pair 2 DONE (chain pair2, rc 0): fill-pr jobs 910 (pytest-timeout 540 s in warmup, expected) and 925; A2-main job 930
+  (319.6 s), B2-pr job 933 (319.7 s), both 900 MHz clamp, same test file (md5 0ee93e51) and prompts.
+  Warm totals 8.08 s (main) vs 7.86 s (PR 60209), B/A 0.973; stage 2 0.95, others within noise (main 903 vs 930: 8.12/8.08).
+  Report: t428/report/pair2.md. PR 60209 still draft at 2981ef5d2a9.
+- Cleanup (run 1650): removed /var/tmp/fasth3/t428/{main,pr,jit-main,jit-pr,tmp} on blx01 and pruned their worktree entries
+  in /var/tmp/fasth3/t48. Kept out_* dirs, scripts and setup logs (417 MB). Task complete.

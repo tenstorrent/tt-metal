@@ -151,3 +151,75 @@ Log:     /var/log/tt-device-broker/2026-10-12_094036_905.log
 [chain 2026-10-12 09:46:11] B1-t48: job 905 status 'completed' T428_EXIT=0
 [chain 2026-10-12 09:46:11] all done
 T428_CHAIN_DONE 0 2026-10-12 09:46:11 UTC
+[chain 2026-10-12 09:49:29] started setup pair2
+-- Set non-toolchain portion of runtime path of "/var/tmp/fasth3/t428/pr/build_Release/lib/_ttnncpp.so" to "$ORIGIN/build/lib:$ORIGIN"
+-- Set non-toolchain portion of runtime path of "/var/tmp/fasth3/t428/pr/build_Release/lib/_ttnn.so" to "$ORIGIN/build/lib:$ORIGIN/../../build/lib:$ORIGIN"
+-- Set non-toolchain portion of runtime path of "/var/tmp/fasth3/t428/pr/ttnn/ttnn/_ttnn.so" to "$ORIGIN/build/lib:$ORIGIN/../../build/lib:$ORIGIN"
+[setup] pr 2981ef5d2a9a41394689f68197d90e6ddea711c4 2.9G
+[setup] pair2 done 2026-10-12 09:57:13 UTC df /: /dev/mapper/ubuntu--vg-ubuntu--lv  894G  737G  155G  83% /
+[chain 2026-10-12 09:57:31] setup pair2 rc=0
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+Log: /var/log/tt-device-broker/2026-10-12_100441_910.log
+job=910
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 910 | grep -q ^Status: && ! tt-device-mcp status -j 910 | grep -qiE "^Status: +(running|queued|pending)"'
+[chain 2026-10-12 10:04:41] fill-pr: submitted blx01 job 910
+Job:     910
+Owner:   smarton
+Status:  failed
+Command: bash /var/tmp/fasth3/t428/run428.sh pr fill fill-pr
+Exit:    1
+Runtime: 559.5s
+Log:     /var/log/tt-device-broker/2026-10-12_100441_910.log
+[chain 2026-10-12 10:29:59] fill-pr: job 910 status 'failed' T428_EXIT=1
+[chain 2026-10-12 10:29:59] fill-pr: out of time (rc 1), one retry
+Log: /var/log/tt-device-broker/2026-10-12_103008_925.log
+job=925
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 925 | grep -q ^Status: && ! tt-device-mcp status -j 925 | grep -qiE "^Status: +(running|queued|pending)"'
+[chain 2026-10-12 10:30:08] fill-pr: submitted blx01 job 925
+Job:     925
+Owner:   smarton
+Status:  completed
+Command: bash /var/tmp/fasth3/t428/run428.sh pr fill fill-pr
+Exit:    0
+Runtime: 529.7s
+Log:     /var/log/tt-device-broker/2026-10-12_103008_925.log
+[chain 2026-10-12 10:51:51] fill-pr: job 925 status 'completed' T428_EXIT=0
+Log: /var/log/tt-device-broker/2026-10-12_105159_930.log
+job=930
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 930 | grep -q ^Status: && ! tt-device-mcp status -j 930 | grep -qiE "^Status: +(running|queued|pending)"'
+[chain 2026-10-12 10:51:59] A2-main: submitted blx01 job 930
+Job:     930
+Owner:   smarton
+Status:  completed
+Command: bash /var/tmp/fasth3/t428/run428.sh main timed A2-main
+Exit:    0
+Runtime: 319.6s
+Log:     /var/log/tt-device-broker/2026-10-12_105159_930.log
+[chain 2026-10-12 11:02:36] A2-main: job 930 status 'completed' T428_EXIT=0
+Log: /var/log/tt-device-broker/2026-10-12_110242_933.log
+job=933
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 933 | grep -q ^Status: && ! tt-device-mcp status -j 933 | grep -qiE "^Status: +(running|queued|pending)"'
+[chain 2026-10-12 11:02:42] B2-pr: submitted blx01 job 933
+Job:     933
+Owner:   smarton
+Status:  completed
+Command: bash /var/tmp/fasth3/t428/run428.sh pr timed B2-pr
+Exit:    0
+Runtime: 319.7s
+Log:     /var/log/tt-device-broker/2026-10-12_110242_933.log
+[chain 2026-10-12 11:12:18] B2-pr: job 933 status 'completed' T428_EXIT=0
+[chain 2026-10-12 11:12:18] all done
+T428_CHAIN_DONE 0 2026-10-12 11:12:18 UTC
