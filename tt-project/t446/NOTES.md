@@ -18,3 +18,9 @@ Chain: chain446.sh setup fill off on cmp (log chain.log, job logs logs/, cmp + s
   logs/off_job*.log and logs/on_job*.log verbatim, read out/cmp.txt, view out/seed0_f72_{off,on,ydiff_x16}.png, verdict.
   If non-zero: last 20 lines + first error line of the failing log before diagnosing. Then clean /var/tmp/fasth3/t446/{pr,jit-pr,tmp}
   and the pr worktree entry in /var/tmp/fasth3/t48 (keep out_off/out_on/stills until verdict is written).
+
+## Run 1657 (2026-10-12 04:50 PDT)
+- g15blx02 rebooted 11:44 UTC and killed the chain. Fill job 943 had already failed: pytest timeout 540 s on a cold JIT
+  (0/3028 hits; reached stage-2 of the warmup gen). Not a drop. JIT cache now 4.5 GB, partly filled.
+- Chain restarted: `ttp detach t446-chain` (run folder 1657) with steps fill off on cmp; fill retry = blx01 job 945.
+- Next on wake: same as run 1654.
