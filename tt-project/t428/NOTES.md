@@ -28,6 +28,18 @@ env428.yaml, specs/*.txt, chain428.sh (g15blx02 driver: builds, then submits eac
 - First chain attempt (06:38-06:39 UTC) was stopped by me: its ssh launch line held the session open. Fixed with
   `ssh -n` and `cd; ...&`; the build it started kept running (no duplicate).
 
+- Chain pair1b (run 1587) died with the host reboot (2026-10-12 ~08:06 UTC). Setup pair1 had finished 06:51 UTC (rc 0);
+  no device job was ever submitted: every submit was refused by device-lint (setsid re-exec in run428.sh, and
+  /var/tmp/fasth3 at 453 GB > 450 cap) or waited behind another smarton job. Its log: t428/chain-pair1b.log.
+- 2026-10-12 08:1x UTC (run 1614): removed the setsid _INNER block from run428.sh (pytest runs in the background
+  under timeout --foreground -k 10; the 240 s stall watchdog TERMs that timeout pid). Deleted t428/{main,t48}/.cpmcache
+  (build-only, 6.8 GB; t420/b, t421/b run without one): /var/tmp/fasth3 447 GB. setup428.sh now drops .cpmcache after
+  each build, and pair2 checks the cap at 446 GB after removing the t48 tree. Lint passes for all four pair-1 specs.
+- Chain pair1c (run 1614, `ttp detach t428-chain-pair1c`): fill-main fill-t48 A1-main B1-t48.
+  fill-main = blx01 job 884, submitted 08:11:55 UTC.
+- Pair 2 caveat: PR 60209 head 2981ef5d2a9 is based on main 14565689d1e (merge-base), not on 3ba039aee20, so pair 2's
+  B also lacks/has main changes between those commits. Say so in the report.
+
 ## Next step
 When chain.log ends with T428_CHAIN_DONE: if 0, write the pair-1 report (tables verbatim, B/A ratios), then start
 `ttp detach t428-chain-pair2 -- bash t428/chain428.sh setup:pair2 fill-pr A2-main B2-pr`.

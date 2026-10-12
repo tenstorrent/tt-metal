@@ -1,0 +1,164 @@
+-- Set non-toolchain portion of runtime path of "/var/tmp/fasth3/t428/t48/build_Release/lib/_ttnncpp.so" to "$ORIGIN/build/lib:$ORIGIN"
+-- Set non-toolchain portion of runtime path of "/var/tmp/fasth3/t428/t48/build_Release/lib/_ttnn.so" to "$ORIGIN/build/lib:$ORIGIN/../../build/lib:$ORIGIN"
+-- Set non-toolchain portion of runtime path of "/var/tmp/fasth3/t428/t48/ttnn/ttnn/_ttnn.so" to "$ORIGIN/build/lib:$ORIGIN/../../build/lib:$ORIGIN"
+[setup] t48 1c5a2127400ecf94c95c5dcf5f35e9307efa9ebf 6.3G
+[setup] pair1 done 2026-10-12 06:51:28 UTC df /: /dev/mapper/ubuntu--vg-ubuntu--lv  894G  744G  149G  84% /
+[chain 2026-10-12 06:52:05] setup pair1 rc=0
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+lint: ERROR /var/tmp/fasth3/t428/run428.sh uses setsid: INNER=1 setsid bash "$0" "$@" & PG=$!  (it leaves the broker's process group, so a timeout or reap does not reach the work; run376.sh's setsid re-exec hung blx01 8 times. Run the work directly in the job script, pytest under timeout --foreground -k 10 <s>. Only if setsid is needed, add a comment '# lint: allow-setsid <why it is safe>')
+lint: refused; fix the problems above before launching
+blx01: broker up, device not held
+lint: ERROR /var/tmp/fasth3/t428/run428.sh uses setsid: INNER=1 setsid bash "$0" "$@" & PG=$!  (it leaves the broker's process group, so a timeout or reap does not reach the work; run376.sh's setsid re-exec hung blx01 8 times. Run the work directly in the job script, pytest under timeout --foreground -k 10 <s>. Only if setsid is needed, add a comment '# lint: allow-setsid <why it is safe>')
+lint: refused; fix the problems above before launching
+blx01: broker up, device not held
+lint: ERROR /var/tmp/fasth3/t428/run428.sh uses setsid: INNER=1 setsid bash "$0" "$@" & PG=$!  (it leaves the broker's process group, so a timeout or reap does not reach the work; run376.sh's setsid re-exec hung blx01 8 times. Run the work directly in the job script, pytest under timeout --foreground -k 10 <s>. Only if setsid is needed, add a comment '# lint: allow-setsid <why it is safe>')
+lint: refused; fix the problems above before launching
+blx01: broker up, device not held
+lint: ERROR /var/tmp/fasth3/t428/run428.sh uses setsid: INNER=1 setsid bash "$0" "$@" & PG=$!  (it leaves the broker's process group, so a timeout or reap does not reach the work; run376.sh's setsid re-exec hung blx01 8 times. Run the work directly in the job script, pytest under timeout --foreground -k 10 <s>. Only if setsid is needed, add a comment '# lint: allow-setsid <why it is safe>')
+lint: refused; fix the problems above before launching
+blx01: broker up, device not held
+lint: ERROR /var/tmp/fasth3/t428/run428.sh uses setsid: INNER=1 setsid bash "$0" "$@" & PG=$!  (it leaves the broker's process group, so a timeout or reap does not reach the work; run376.sh's setsid re-exec hung blx01 8 times. Run the work directly in the job script, pytest under timeout --foreground -k 10 <s>. Only if setsid is needed, add a comment '# lint: allow-setsid <why it is safe>')
+lint: refused; fix the problems above before launching
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+ttp-heal-key: blx01-broker-gate
+lint: ERROR /var/tmp/fasth3/t428/run428.sh uses setsid: INNER=1 setsid bash "$0" "$@" & PG=$!  (it leaves the broker's process group, so a timeout or reap does not reach the work; run376.sh's setsid re-exec hung blx01 8 times. Run the work directly in the job script, pytest under timeout --foreground -k 10 <s>. Only if setsid is needed, add a comment '# lint: allow-setsid <why it is safe>')
+lint: refused; fix the problems above before launching
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01 busy: broker gate/recovery in progress:   --          🔧 broker   9s       health-gate/post-job: health check: fabric traffic pass across all links (~45s)
+ttp-heal-key: blx01-broker-gate
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker holds the device:   --          🔧 broker  7s       device HELD (degraded): device unverified: gate/post-job: 1/32 chip(s) off the b
+ttp-heal-key: blx01-degraded-hold
+blx01: broker holds the device:   --          🔧 broker  1m7s     device HELD (degraded): device unverified: gate/post-job: 1/32 chip(s) off the b
+ttp-heal-key: blx01-degraded-hold
+lint: ERROR /var/tmp/fasth3/t428/run428.sh uses setsid: INNER=1 setsid bash "$0" "$@" & PG=$!  (it leaves the broker's process group, so a timeout or reap does not reach the work; run376.sh's setsid re-exec hung blx01 8 times. Run the work directly in the job script, pytest under timeout --foreground -k 10 <s>. Only if setsid is needed, add a comment '# lint: allow-setsid <why it is safe>')
+lint: ERROR /var/tmp/fasth3 on g15blx01 is 453 GB, over its 450 GB cap: delete our outputs and caches first
+lint: refused; fix the problems above before launching
+lint: ERROR /var/tmp/fasth3/t428/run428.sh uses setsid: INNER=1 setsid bash "$0" "$@" & PG=$!  (it leaves the broker's process group, so a timeout or reap does not reach the work; run376.sh's setsid re-exec hung blx01 8 times. Run the work directly in the job script, pytest under timeout --foreground -k 10 <s>. Only if setsid is needed, add a comment '# lint: allow-setsid <why it is safe>')
+lint: ERROR /var/tmp/fasth3 on g15blx01 is 453 GB, over its 450 GB cap: delete our outputs and caches first
+lint: refused; fix the problems above before launching
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker holds the device:   --          🔧 broker   6m22s    device HELD (degraded): device unverified: gate/post-job: 1/32 chip(s) off the b
+ttp-heal-key: blx01-degraded-hold
+blx01: broker holds the device:   --          🔧 broker   7m22s    device HELD (degraded): device unverified: gate/post-job: 1/32 chip(s) off the b
+ttp-heal-key: blx01-degraded-hold
+blx01: broker holds the device:   --          🔧 broker   8m23s    device HELD (degraded): device unverified: gate/post-job: 1/32 chip(s) off the b
+ttp-heal-key: blx01-degraded-hold
+blx01: broker holds the device:   --          🔧 broker   9m23s    device HELD (degraded): device unverified: gate/post-job: 1/32 chip(s) off the b
+ttp-heal-key: blx01-degraded-hold
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+lint: ERROR /var/tmp/fasth3/t428/run428.sh uses setsid: INNER=1 setsid bash "$0" "$@" & PG=$!  (it leaves the broker's process group, so a timeout or reap does not reach the work; run376.sh's setsid re-exec hung blx01 8 times. Run the work directly in the job script, pytest under timeout --foreground -k 10 <s>. Only if setsid is needed, add a comment '# lint: allow-setsid <why it is safe>')
+lint: ERROR /var/tmp/fasth3 on g15blx01 is 455 GB, over its 450 GB cap: delete our outputs and caches first
+lint: refused; fix the problems above before launching
+lint: ERROR /var/tmp/fasth3/t428/run428.sh uses setsid: INNER=1 setsid bash "$0" "$@" & PG=$!  (it leaves the broker's process group, so a timeout or reap does not reach the work; run376.sh's setsid re-exec hung blx01 8 times. Run the work directly in the job script, pytest under timeout --foreground -k 10 <s>. Only if setsid is needed, add a comment '# lint: allow-setsid <why it is safe>')
+lint: ERROR /var/tmp/fasth3 on g15blx01 is 455 GB, over its 450 GB cap: delete our outputs and caches first
+lint: refused; fix the problems above before launching
+lint: ERROR /var/tmp/fasth3/t428/run428.sh uses setsid: INNER=1 setsid bash "$0" "$@" & PG=$!  (it leaves the broker's process group, so a timeout or reap does not reach the work; run376.sh's setsid re-exec hung blx01 8 times. Run the work directly in the job script, pytest under timeout --foreground -k 10 <s>. Only if setsid is needed, add a comment '# lint: allow-setsid <why it is safe>')
+lint: ERROR /var/tmp/fasth3 on g15blx01 is 455 GB, over its 450 GB cap: delete our outputs and caches first
+lint: refused; fix the problems above before launching
+lint: ERROR /var/tmp/fasth3/t428/run428.sh uses setsid: INNER=1 setsid bash "$0" "$@" & PG=$!  (it leaves the broker's process group, so a timeout or reap does not reach the work; run376.sh's setsid re-exec hung blx01 8 times. Run the work directly in the job script, pytest under timeout --foreground -k 10 <s>. Only if setsid is needed, add a comment '# lint: allow-setsid <why it is safe>')
+lint: ERROR /var/tmp/fasth3 on g15blx01 is 455 GB, over its 450 GB cap: delete our outputs and caches first
+lint: refused; fix the problems above before launching
+lint: ERROR /var/tmp/fasth3/t428/run428.sh uses setsid: INNER=1 setsid bash "$0" "$@" & PG=$!  (it leaves the broker's process group, so a timeout or reap does not reach the work; run376.sh's setsid re-exec hung blx01 8 times. Run the work directly in the job script, pytest under timeout --foreground -k 10 <s>. Only if setsid is needed, add a comment '# lint: allow-setsid <why it is safe>')
+lint: ERROR /var/tmp/fasth3 on g15blx01 is 455 GB, over its 450 GB cap: delete our outputs and caches first
+lint: refused; fix the problems above before launching
+lint: ERROR /var/tmp/fasth3/t428/run428.sh uses setsid: INNER=1 setsid bash "$0" "$@" & PG=$!  (it leaves the broker's process group, so a timeout or reap does not reach the work; run376.sh's setsid re-exec hung blx01 8 times. Run the work directly in the job script, pytest under timeout --foreground -k 10 <s>. Only if setsid is needed, add a comment '# lint: allow-setsid <why it is safe>')
+lint: ERROR /var/tmp/fasth3 on g15blx01 is 455 GB, over its 450 GB cap: delete our outputs and caches first
+lint: refused; fix the problems above before launching
+lint: ERROR /var/tmp/fasth3/t428/run428.sh uses setsid: INNER=1 setsid bash "$0" "$@" & PG=$!  (it leaves the broker's process group, so a timeout or reap does not reach the work; run376.sh's setsid re-exec hung blx01 8 times. Run the work directly in the job script, pytest under timeout --foreground -k 10 <s>. Only if setsid is needed, add a comment '# lint: allow-setsid <why it is safe>')
+lint: ERROR /var/tmp/fasth3 on g15blx01 is 455 GB, over its 450 GB cap: delete our outputs and caches first
+lint: refused; fix the problems above before launching
+lint: ERROR /var/tmp/fasth3/t428/run428.sh uses setsid: INNER=1 setsid bash "$0" "$@" & PG=$!  (it leaves the broker's process group, so a timeout or reap does not reach the work; run376.sh's setsid re-exec hung blx01 8 times. Run the work directly in the job script, pytest under timeout --foreground -k 10 <s>. Only if setsid is needed, add a comment '# lint: allow-setsid <why it is safe>')
+lint: ERROR /var/tmp/fasth3 on g15blx01 is 455 GB, over its 450 GB cap: delete our outputs and caches first
+lint: refused; fix the problems above before launching
+lint: ERROR /var/tmp/fasth3/t428/run428.sh uses setsid: INNER=1 setsid bash "$0" "$@" & PG=$!  (it leaves the broker's process group, so a timeout or reap does not reach the work; run376.sh's setsid re-exec hung blx01 8 times. Run the work directly in the job script, pytest under timeout --foreground -k 10 <s>. Only if setsid is needed, add a comment '# lint: allow-setsid <why it is safe>')
+lint: ERROR /var/tmp/fasth3 on g15blx01 is 453 GB, over its 450 GB cap: delete our outputs and caches first
+lint: refused; fix the problems above before launching
+lint: ERROR /var/tmp/fasth3/t428/run428.sh uses setsid: INNER=1 setsid bash "$0" "$@" & PG=$!  (it leaves the broker's process group, so a timeout or reap does not reach the work; run376.sh's setsid re-exec hung blx01 8 times. Run the work directly in the job script, pytest under timeout --foreground -k 10 <s>. Only if setsid is needed, add a comment '# lint: allow-setsid <why it is safe>')
+lint: ERROR /var/tmp/fasth3 on g15blx01 is 453 GB, over its 450 GB cap: delete our outputs and caches first
+lint: refused; fix the problems above before launching
+lint: ERROR /var/tmp/fasth3/t428/run428.sh uses setsid: INNER=1 setsid bash "$0" "$@" & PG=$!  (it leaves the broker's process group, so a timeout or reap does not reach the work; run376.sh's setsid re-exec hung blx01 8 times. Run the work directly in the job script, pytest under timeout --foreground -k 10 <s>. Only if setsid is needed, add a comment '# lint: allow-setsid <why it is safe>')
+lint: ERROR /var/tmp/fasth3 on g15blx01 is 453 GB, over its 450 GB cap: delete our outputs and caches first
+lint: refused; fix the problems above before launching

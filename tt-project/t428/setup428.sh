@@ -11,7 +11,7 @@ export HOME=$F/home XDG_CACHE_HOME=$F/home/.cache TMPDIR=$D/tmp
 cap() {  # / at most 88% used, project data under /var/tmp/fasth3 at most 450G
   use=$(df --output=pcent / | tail -1 | tr -dc 0-9); [ "$use" -le 88 ] || { echo "df / $use% > 88%"; exit 5; }
   gb=$(timeout 300 du -sxBG $F | cut -f1 | tr -dc 0-9); echo "[setup] $F ${gb}G, / $use%"
-  [ "${gb:-0}" -le 440 ] || { echo "$F ${gb}G > 440G"; exit 5; }
+  [ "${gb:-0}" -le ${CAPG:-440} ] || { echo "$F ${gb}G > ${CAPG:-440}G"; exit 5; }
 }
 build() {  # build <name> <full sha>
   local W=$D/$1 C=$2
@@ -23,6 +23,7 @@ build() {  # build <name> <full sha>
     source $R/python_env/bin/activate
     ionice -c3 nice -n 10 ./build_metal.sh --release
     find $W/build_Release -name '*.o' -delete
+    rm -rf $W/.cpmcache  # build-only sources (3.4G); lean trees t420/b, t421/b run without it
     deactivate
   fi
   test -e $W/ttnn/ttnn/_ttnn.so
@@ -37,7 +38,7 @@ case $S in
   pair2)
     if [ -d $D/t48 ]; then git -C $R worktree remove --force $D/t48; fi
     rm -rf $D/jit-t48
-    build pr 2981ef5d2a9a41394689f68197d90e6ddea711c4;;
+    CAPG=446 build pr 2981ef5d2a9a41394689f68197d90e6ddea711c4;;
   *) echo "bad stage $S"; exit 2;;
 esac
 echo "[setup] $S done $(date -u '+%F %T') UTC df /: $(df -h / | tail -1)"
