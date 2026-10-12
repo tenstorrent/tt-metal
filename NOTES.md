@@ -18,3 +18,7 @@ clean blx01 /var/tmp/fasth3/t447/{pr,jit-pr,tmp,out_*,ref_*,stills_*} + `git -C 
 - unit job 960 PASSED: YUVEXPORT (1088,1920,145) whole 85.6 ms vs 32-frame chunks 146.2 ms, byte-identical -> keep wide_rows=(T<=32).
 - Resume driver tt-project/t447/resume447.sh (ttp detach t447-resume, run 1665): waits job 961, copies log to
   tt-project/t447/logs/e2e_job961.log, runs chain447.sh cmp. Marker tt-project/t447/resume.done (rc).
+
+## 2026-10-12 05:56 PDT: first resume driver (run 1665) died at once (rc 127: relative script path). Restarted as
+ttp detach t447-resume2 (run 1667) with absolute path; job 961 still running (cold JIT compile at 12:54 UTC).
+Marker: tt-project/t447/resume.done; rc file state/runs/1667/t447-resume2.rc.
