@@ -24,7 +24,8 @@ export GEMMA_PATH=$F/models/gemma-3-12b-it-qat-q4_0-unquantized
 export RUN_VBENCH=0 RUN_CLIP=0 LTX_OUT_DIR=$OUT
 unset TT_DIT_CACHE_DIR LTX_FUSE_GATE_ON_DEVICE LTX_QUANT LTX_QUANT_ACTIVATIONS LTX_QUALITY LTX_FAST LTX_S1_SIGMAS LTX_S2_SIGMAS \
   LTX_TRACED LTX_VERSION LTX_ITER_ENV NO_PROMPT SEED RUN_WARMUP PROMPT OUTPUT_PATH LTX_E2E_SEEDS LTX_E2E_EXTRA_REPLAYS LTX_FRESH_PROMPTS
-[ "$Q" = bf16 ] || export LTX_QUANT=$Q
+# bf8w = PR 50361's weight-only variant (bf8 weights + LoFi, bf16 activations): main's full tier crashes (job 895).
+case $Q in bf16) ;; bf8w) export LTX_QUANT=all_bf8_lofi LTX_QUANT_ACTIVATIONS=0;; *) export LTX_QUANT=$Q;; esac
 cd $OUT || exit 3
 T=$W/models/tt_dit/tests/models/ltx/test_pipeline_ltx_distilled.py
 HEAD=$(git -C $W rev-parse HEAD 2>/dev/null)

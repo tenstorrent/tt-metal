@@ -1,0 +1,64 @@
+blx01: broker holds the device:   --          🔧 broker   1m6s     device HELD (degraded): device unverified: gate/post-job: eth/fabric fault on a
+ttp-heal-key: blx01-degraded-hold
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+Log: /var/log/tt-device-broker/2026-10-12_084120_894.log
+job=894
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 894 | grep -q ^Status: && ! tt-device-mcp status -j 894 | grep -qiE "^Status: +(running|queued|pending)"'
+[chain 2026-10-12 08:41:20] bf16: submitted blx01 job 894
+Job:     894
+Owner:   smarton
+Status:  completed
+Command: bash /var/tmp/fasth3/t435/run435.sh main fill bf16 bf16
+Exit:    0
+Runtime: 409.2s
+Log:     /var/log/tt-device-broker/2026-10-12_084120_894.log
+[chain 2026-10-12 08:49:26] bf16: job 894 status 'completed' T435_EXIT=0
+Log: /var/log/tt-device-broker/2026-10-12_084931_895.log
+job=895
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 895 | grep -q ^Status: && ! tt-device-mcp status -j 895 | grep -qiE "^Status: +(running|queued|pending)"'
+[chain 2026-10-12 08:49:31] bf8: submitted blx01 job 895
+Job:     895
+Owner:   smarton
+Status:  failed
+Command: bash /var/tmp/fasth3/t435/run435.sh main fill bf8 all_bf8_lofi
+Exit:    1
+Runtime: 244.1s
+Log:     /var/log/tt-device-broker/2026-10-12_084931_895.log
+[chain 2026-10-12 08:54:05] bf8: no mp4
+[chain 2026-10-12 08:54:05] bf8: job 895 status 'failed' T435_EXIT=1
+T435_CHAIN_DONE 1 2026-10-12 08:54:05 UTC

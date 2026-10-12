@@ -1,0 +1,26 @@
+[t435] arm=main mode=fill host=g15blx01 commit=3ba039aee20b946489dd863e5f04f808d072f8a9 dirty=0 test_md5=0ee93e51893115bf7d2c8ad53c0abe10 2026-10-12 08:49:35 UTC
+[t435] cmd: python -u -m pytest -c /var/tmp/fasth3/t428/main/pytest.ini --rootdir=/var/tmp/fasth3/t428/main -sv -p no:cacheprovider --timeout=540 /var/tmp/fasth3/t428/main/models/tt_dit/tests/models/ltx/test_pipeline_ltx_distilled.py::test_pipeline_distilled -k 4x8sp1tp0nl2_ring_is_fsdp0
+2026-10-12 08:53:27.775 | critical |          Always | TT_FATAL: Input dtype must be BFLOAT16 or FLOAT32, got DataType::BFLOAT8_B (assert.hpp:104)
+E               RuntimeError: TT_FATAL @ /var/tmp/fasth3/t428/main/ttnn/cpp/ttnn/operations/experimental/ccl/dit_fused_distributed_rmsnorm/device/dit_fused_distributed_rmsnorm_device_operation.cpp:76: input.dtype() == DataType::BFLOAT16 || input.dtype() == DataType::FLOAT32
+E               info:
+E               Input dtype must be BFLOAT16 or FLOAT32, got DataType::BFLOAT8_B
+  - CACHE MISS: weight_load ltx-2.3-spatial-upscaler-x2-1.1/upsampler_cin7d332088 (10.4s) — TT_DIT_CACHE_DIR unset or blocking key changed
+  - CACHE MISS: weight_load ltx-2.3-22b-distilled-1.1/audio_dec_cin55f0111e (1.0s) — TT_DIT_CACHE_DIR unset or blocking key changed
+  - CACHE MISS: weight_load ltx-2.3-22b-distilled-1.1/audio_voc_cin55f0111e (9.1s) — TT_DIT_CACHE_DIR unset or blocking key changed
+  - CACHE MISS: weight_load ltx-2.3-22b-distilled-1.1.q-all_bf8_lofi/transformer (115.0s) — TT_DIT_CACHE_DIR unset or blocking key changed
+  - CACHE MISS: weight_load gemma-3-12b-it-qat-q4_0-unquantized/text_encoder (39.5s) — TT_DIT_CACHE_DIR unset or blocking key changed
+  - CACHE MISS: weight_load ltx-2.3-22b-distilled-1.1/feature_extractor (5.4s) — TT_DIT_CACHE_DIR unset or blocking key changed
+  - CACHE MISS: weight_load ltx-2.3-22b-distilled-1.1/video_connector (5.6s) — TT_DIT_CACHE_DIR unset or blocking key changed
+  - CACHE MISS: weight_load ltx-2.3-22b-distilled-1.1/audio_connector (1.5s) — TT_DIT_CACHE_DIR unset or blocking key changed
+==========================================================================
+sys:1: DeprecationWarning: builtin type swigvarlink has no __module__ attribute
+2026-10-12 08:53:29.996 | info     |    BuildKernels | JIT cache stats: 1367/1543 hits (88.6%) [1367 cached, 3800 build-once dedup, 0 merged artifacts, 0 merged genfiles] (build_cache_telemetry.cpp:268)
+2026-10-12 08:53:29.996 | info     |    BuildKernels | JIT telemetry: 43 registered TelemetryTokens (build_cache_telemetry.cpp:325)
+2026-10-12 08:53:30.251 | info     |          Device | Closing user mode device drivers (tt_cluster.cpp:532)
+2026-10-12 08:53:30.251 | info     |             UMD | Closing devices in cluster (cluster.cpp:1480)
+2026-10-12 08:53:32.213 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1490)
+2026-10-12 08:53:32.214 | info     |             UMD | Cluster destructor started. (cluster.cpp:1211)
+2026-10-12 08:53:32.214 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1224)
+[t435] process wall 239 s
+[t435] aiclk clamp lines: 32
+T435_EXIT=1
