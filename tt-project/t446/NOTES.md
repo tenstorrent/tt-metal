@@ -38,3 +38,16 @@ Chain: chain446.sh setup fill off on cmp (log chain.log, job logs logs/, cmp + s
 - Chain restarted: `ttp detach t446-chain` (run folder 1659), steps fill off on cmp. blx01 had t421 job 947 running;
   blx01-submit.sh waits for it.
 - Next on wake: same as run 1654. Check fill log for '[t446] rgb_to_yuv: T=145 > 32, wide_rows=False'.
+
+## Run 1660 (2026-10-12 05:30 PDT) — results, verdict
+- Chain done rc 0: fill job 948 ok (shim line `[t446] rgb_to_yuv: T=145 > 32, wide_rows=False` seen), off job 950
+  (349 s, 1 passed), on job 951 (334 s, 1 passed). No drops. Both arms AICLK clamped at 900 MHz: relative only.
+- Gen #2 warm table: off VAE decode 0.94 s, total 7.88 s; on VAE decode 0.70 s, total 7.59 s (-0.24 s VAE, -0.29 s total).
+  Stage 1 2.88 vs 2.82 s is run-to-run noise.
+- Quality (lossless clips, yuv420p planes, 145 frames each): PSNR all 53.4-55.0 dB, worst-frame Y PSNR >= 52.5 dB,
+  share of samples off by > 1 LSB <= 0.14 %; max |diff| Y 6-29, U 2-14, V 1-12 LSB (isolated pixels). Stills
+  out/seed0_f72_{off,on}.png look identical; Y diff x16 is near black. Verdict: quality-neutral, passes (>= 45 dB).
+- Blocker for the PR: on PR 60209 head LTX_YUV_EXPORT=1 crashes at T=145 (wide_rows TT_FATAL); it needs wide_rows=False
+  for T > 32 (or chunking) before the default can go in. On-arm timing here = narrow writer path.
+- Cleaned blx01: pr worktree, jit-pr (6.1 G), out_* clips. Kept /var/tmp/fasth3/t446/keep/seed0_{off,on}.mp4 (lossless,
+  ~200 MB) and stills.

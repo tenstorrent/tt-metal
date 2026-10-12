@@ -26,3 +26,50 @@ T446_CHAIN_DONE 1 2026-10-12 11:57:31 UTC
 [chain 2026-10-12 12:01:19] fill job 945 failed: TT_FATAL rgb_to_yuv 'wide_rows needs T <= 32, got T=145' (PR head yuv_d2h). Added T446_YUV_NARROW shim. Restarting: fill off on cmp
 blx01: broker up, device not held
 a smarton job is already running or queued on blx01
+Log: /var/log/tt-device-broker/2026-10-12_120225_948.log
+job=948
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 948 | grep -q ^Status: && ! tt-device-mcp status -j 948 | grep -qiE "^Status: +(running|queued|pending)"'
+[chain 2026-10-12 12:02:25] fill: submitted blx01 job 948
+Job:     948
+Owner:   smarton
+Status:  completed
+Command: bash /var/tmp/fasth3/t446/run446.sh on fill fill
+Exit:    0
+Runtime: 304.1s
+Log:     /var/log/tt-device-broker/2026-10-12_120225_948.log
+[chain 2026-10-12 12:07:59] fill: job 948 status 'completed' T446_EXIT=0
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01
+Log: /var/log/tt-device-broker/2026-10-12_121208_950.log
+job=950
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 950 | grep -q ^Status: && ! tt-device-mcp status -j 950 | grep -qiE "^Status: +(running|queued|pending)"'
+[chain 2026-10-12 12:12:08] off: submitted blx01 job 950
+Job:     950
+Owner:   smarton
+Status:  completed
+Command: bash /var/tmp/fasth3/t446/run446.sh off timed off
+Exit:    0
+Runtime: 349.1s
+Log:     /var/log/tt-device-broker/2026-10-12_121208_950.log
+[chain 2026-10-12 12:18:12] off: job 950 status 'completed' T446_EXIT=0
+Log: /var/log/tt-device-broker/2026-10-12_121818_951.log
+job=951
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 951 | grep -q ^Status: && ! tt-device-mcp status -j 951 | grep -qiE "^Status: +(running|queued|pending)"'
+[chain 2026-10-12 12:18:18] on: submitted blx01 job 951
+Job:     951
+Owner:   smarton
+Status:  completed
+Command: bash /var/tmp/fasth3/t446/run446.sh on timed on
+Exit:    0
+Runtime: 334.1s
+Log:     /var/log/tt-device-broker/2026-10-12_121818_951.log
+[chain 2026-10-12 12:24:22] on: job 951 status 'completed' T446_EXIT=0
+[chain 2026-10-12 12:24:59] cmp done: T446_CMP_DONE
+[chain 2026-10-12 12:24:59] all done
+T446_CHAIN_DONE 0 2026-10-12 12:24:59 UTC

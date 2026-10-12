@@ -1,0 +1,7 @@
+seed frames profile_off profile_on psnr_all psnr_y psnr_u psnr_v worst_frame_psnr_y maxdiff_y maxdiff_u maxdiff_v share_gt1lsb
+0 145 'High 4:4:4 Predictive' 'High 4:4:4 Predictive' 54.81 54.66 55.40 54.90 54.52 23 5 7 0.00018
+1 145 'High 4:4:4 Predictive' 'High 4:4:4 Predictive' 53.37 52.65 55.37 55.30 52.49 16 4 5 0.00136
+2 145 'High 4:4:4 Predictive' 'High 4:4:4 Predictive' 54.54 54.37 55.02 54.79 53.61 29 14 12 0.00016
+3 145 'High 4:4:4 Predictive' 'High 4:4:4 Predictive' 53.43 52.64 55.65 55.59 52.47 6 4 1 0.00023
+4 145 'High 4:4:4 Predictive' 'High 4:4:4 Predictive' 55.02 55.05 54.83 55.07 54.91 10 2 2 0.00000
+T446_CMP_DONE
