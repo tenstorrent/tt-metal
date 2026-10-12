@@ -1,0 +1,34 @@
+# t428 — LTX-2.3 8+3 e2e A/B on blx01 (standard test, unmodified)
+
+Pinned commits:
+- main  = 3ba039aee20b946489dd863e5f04f808d072f8a9 (origin/main, 2026-10-11)
+- t48   = 1c5a2127400ecf94c95c5dcf5f35e9307efa9ebf (origin/ttp/t48-ltx25-integrated)
+- PR 60209 head = 2981ef5d2a9a41394689f68197d90e6ddea711c4 (ttp/ltx23-main-pr, draft; not touched)
+
+Test: models/tt_dit/tests/models/ltx/test_pipeline_ltx_distilled.py::test_pipeline_distilled.
+- main and PR have the same file (md5 0ee93e51893115bf7d2c8ad53c0abe10), id 4x8sp1tp0nl2_ring_is_fsdp0;
+  warm table = gen #2 (third PERFORMANCE box, pure replay).
+- t48 has its own file (md5 d9a26aaf32952f1190b8be9ab97939c6), id bh_4x8sp1tp0_ring; warm table = gen #1 (replay).
+  So each arm runs its own copy, unmodified.
+
+Why one arm per broker job: warm main arm took ~311 s process wall in #305; two arms ~620 s > 600 s cap.
+So A then B run as back-to-back jobs (-t 480 each, step limit 400 s), at blx01's current clock (900 MHz clamp).
+
+No existing blx01 build matches any arm (>=47 host files differ), so all three are fresh lean builds under
+/var/tmp/fasth3/t428/{main,t48,pr}, each with its own JIT cache jit-<arm>. Disk: /var/tmp/fasth3 was 429G of the
+450G cap, so the PR tree is built only after pair 1, after deleting the t48 tree and jit-t48 (setup428.sh pair2).
+
+Files: setup428.sh (blx01 builds, ionice/nice), run428.sh (job script, lint-clean, stall watchdog 240 s),
+env428.yaml, specs/*.txt, chain428.sh (g15blx02 driver: builds, then submits each spec via t288/blx01-submit.sh).
+
+## Progress
+- 2026-10-12 06:38 UTC: setup pair1 started on blx01 (log /var/tmp/fasth3/t428/setup-pair1.log).
+- chain428.sh started detached on g15blx02 (run 1587, name t428-chain-pair1b):
+  setup:pair1 fill-main fill-t48 A1-main B1-t48. Log: tt-project/t428/chain.log; run logs: t428/logs/<spec>_job<N>.log.
+- First chain attempt (06:38-06:39 UTC) was stopped by me: its ssh launch line held the session open. Fixed with
+  `ssh -n` and `cd; ...&`; the build it started kept running (no duplicate).
+
+## Next step
+When chain.log ends with T428_CHAIN_DONE: if 0, write the pair-1 report (tables verbatim, B/A ratios), then start
+`ttp detach t428-chain-pair2 -- bash t428/chain428.sh setup:pair2 fill-pr A2-main B2-pr`.
+If non-zero: read the failing job's log in t428/logs (last 20 lines, first error line) before deciding.

@@ -1,0 +1,8 @@
+ID=t428-fill-main
+TASK=t428
+WORKDIR=/var/tmp/fasth3/t428
+ENV=/var/tmp/fasth3/t428/env428.yaml
+CONFIG=ltx23-e2e-8p3-main-fill
+TIMEOUT=600
+CMD=bash /var/tmp/fasth3/t428/run428.sh main fill fill-main
+NEEDS=/var/tmp/fasth3/t428/main/ttnn/ttnn/_ttnn.so,/var/tmp/fasth3/models/ltx-checkpoints/ltx-2.3-22b-distilled-1.1.safetensors
