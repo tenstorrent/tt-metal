@@ -1,0 +1,28 @@
+[chain 2026-10-12 11:28:40] started setup
+-- Set non-toolchain portion of runtime path of "/var/tmp/fasth3/t446/pr/build_Release/lib/_ttnncpp.so" to "$ORIGIN/build/lib:$ORIGIN"
+-- Set non-toolchain portion of runtime path of "/var/tmp/fasth3/t446/pr/build_Release/lib/_ttnn.so" to "$ORIGIN/build/lib:$ORIGIN/../../build/lib:$ORIGIN"
+-- Set non-toolchain portion of runtime path of "/var/tmp/fasth3/t446/pr/ttnn/ttnn/_ttnn.so" to "$ORIGIN/build/lib:$ORIGIN/../../build/lib:$ORIGIN"
+[setup] pr 2981ef5d2a9a41394689f68197d90e6ddea711c4 2.9G
+[setup] done 2026-10-12 11:35:16 UTC df /: /dev/mapper/ubuntu--vg-ubuntu--lv  894G  733G  159G  83% /
+[chain 2026-10-12 11:35:43] setup rc=0
+Log: /var/log/tt-device-broker/2026-10-12_113548_943.log
+job=943
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 943 | grep -q ^Status: && ! tt-device-mcp status -j 943 | grep -qiE "^Status: +(running|queued|pending)"'
+[chain 2026-10-12 11:35:48] fill: submitted blx01 job 943
+[chain 2026-10-12 11:49:07] g15blx02 rebooted 11:44 UTC; fill job 943 hit its 540 s pytest timeout (cold JIT, reached stage-2 warmup). Restarting: fill off on cmp
+Log: /var/log/tt-device-broker/2026-10-12_114913_945.log
+job=945
+retry_when: ssh -o BatchMode=yes -o ConnectTimeout=20 g15blx01 'tt-device-mcp status -j 945 | grep -q ^Status: && ! tt-device-mcp status -j 945 | grep -qiE "^Status: +(running|queued|pending)"'
+[chain 2026-10-12 11:49:13] fill: submitted blx01 job 945
+Job:     945
+Owner:   smarton
+Status:  failed
+Command: bash /var/tmp/fasth3/t446/run446.sh on fill fill
+Exit:    1
+Runtime: 484.1s
+Log:     /var/log/tt-device-broker/2026-10-12_114913_945.log
+[chain 2026-10-12 11:57:31] fill: job 945 status 'failed' T446_EXIT=1
+T446_CHAIN_DONE 1 2026-10-12 11:57:31 UTC
+[chain 2026-10-12 12:01:19] fill job 945 failed: TT_FATAL rgb_to_yuv 'wide_rows needs T <= 32, got T=145' (PR head yuv_d2h). Added T446_YUV_NARROW shim. Restarting: fill off on cmp
+blx01: broker up, device not held
+a smarton job is already running or queued on blx01

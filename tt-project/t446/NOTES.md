@@ -24,3 +24,17 @@ Chain: chain446.sh setup fill off on cmp (log chain.log, job logs logs/, cmp + s
   (0/3028 hits; reached stage-2 of the warmup gen). Not a drop. JIT cache now 4.5 GB, partly filled.
 - Chain restarted: `ttp detach t446-chain` (run folder 1657) with steps fill off on cmp; fill retry = blx01 job 945.
 - Next on wake: same as run 1654.
+
+## Run 1659 (2026-10-12 05:05 PDT)
+- Fill job 945 (blx01) failed for real, not a drop or timeout: first error
+  `RuntimeError: TT_FATAL @ .../rgb_to_yuv_device_op.cpp:59: !attrs.wide_rows || shape[3] <= 32` /
+  `wide_rows needs T <= 32 (one T tile per unit), got T=145`, from models/tt_dit/utils/yuv_d2h.py:474
+  (vae_ltx.py:1009 forward, output_type yuv). Main's MiniMax-H3 commit ad2792e70b0 (#56922) made yuv_d2h call
+  rgb_to_yuv(wide_rows=True); t48's op has no wide_rows. So LTX_YUV_EXPORT=1 crashes on PR 60209 head for 145 frames:
+  porting c13ec5ab231 into the PR needs a fix (wide_rows=False or chunk T to <= 32).
+- wide_rows only changes the writer's row buffering (program factory: rowbuf CB + writer ct args; compute kernel
+  unchanged), so pixels are the same. Harness shim T446_YUV_NARROW=1 (hook/sitecustomize.py, on arm only) sends
+  T > 32 calls with wide_rows=False. Tree and test stay unmodified. On-arm timing therefore = narrow writer path.
+- Chain restarted: `ttp detach t446-chain` (run folder 1659), steps fill off on cmp. blx01 had t421 job 947 running;
+  blx01-submit.sh waits for it.
+- Next on wake: same as run 1654. Check fill log for '[t446] rgb_to_yuv: T=145 > 32, wide_rows=False'.
