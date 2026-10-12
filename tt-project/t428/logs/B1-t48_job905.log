@@ -1,0 +1,771 @@
+[t428] arm=t48 mode=timed host=g15blx01 commit=1c5a2127400ecf94c95c5dcf5f35e9307efa9ebf dirty=0 test_md5=d9a26aaf32952f1190b8be9ab97939c6 2026-10-12 09:40:40 UTC
+[t428] cmd: python -u -m pytest -c /var/tmp/fasth3/t428/t48/pytest.ini --rootdir=/var/tmp/fasth3/t428/t48 -sv -p no:cacheprovider --timeout=390 /var/tmp/fasth3/t428/t48/models/tt_dit/tests/models/ltx/test_pipeline_ltx_distilled.py::test_pipeline_distilled -k bh_4x8sp1tp0_ring
+GEMMA_PATH=/var/tmp/fasth3/models/gemma-3-12b-it-qat-q4_0-unquantized
+HF_HOME=/home/sulphur/hf
+HF_HUB_OFFLINE=1
+LTX_CHECKPOINT=/var/tmp/fasth3/models/ltx-checkpoints/ltx-2.3-22b-distilled-1.1.safetensors
+LTX_OUT_DIR=/var/tmp/fasth3/t428/out_t48_B1-t48
+PYTHONPATH=/var/tmp/fasth3/t428/t48:/var/tmp/fasth3/t428/t48/ttnn:/var/tmp/fasth3/t428/t48/tools
+RUN_CLIP=0
+RUN_VBENCH=0
+TT_DEVICE_MCP_EXPECTED_CHIPS=32
+TT_DEVICE_MCP_FABRIC_CHECK_CMD=/opt/tt-device-broker/fabric-check.sh
+TT_DEVICE_MCP_POLLER_SERVICES=tt-telemetry.service,tt-metrics-exporter.service,tt-fmax-cap.service
+TT_DEVICE_MCP_PRIVSEP=1
+TT_DEVICE_MCP_RESET_MODE=galaxy
+TT_METAL_CACHE=/var/tmp/fasth3/t428/jit-t48
+TT_METAL_HOME=/var/tmp/fasth3/t428/t48
+2026-10-12 09:40:43.185 | DEBUG    | ttnn:<module>:45 - Initial ttnn.CONFIG:
+Config{cache_path=/var/tmp/fasth3/home/.cache/ttnn,model_cache_path=/var/tmp/fasth3/home/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_graph_python_stack_traces=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,std::nullopt}
+2026-10-12 09:40:44.024 | INFO     | models.tt_dit.tests.conftest:<module>:196 - Setting torch num_threads to 64
+2026-10-12 09:40:44.036 | INFO     | models.tt_dit.utils.host_affinity:reexec_pinned_before_torch:106 - host affinity: LTX tests (pytest_cmdline_main): re-exec pinned to 32 cores [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] (was 64 CPUs); torch/ttnn will inherit this mask (LTX_PIN_CORES=0 disables)
+2026-10-12 09:40:46.588 | DEBUG    | ttnn:<module>:45 - Initial ttnn.CONFIG:
+Config{cache_path=/var/tmp/fasth3/home/.cache/ttnn,model_cache_path=/var/tmp/fasth3/home/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_graph_python_stack_traces=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,std::nullopt}
+2026-10-12 09:40:47.446 | INFO     | models.tt_dit.tests.conftest:<module>:196 - Setting torch num_threads to 64
+============================= test session starts ==============================
+platform linux -- Python 3.10.19, pytest-9.0.3, pluggy-1.6.0 -- /var/tmp/fasth3/t48/python_env/bin/python
+benchmark: 5.2.3 (defaults: timer=time.perf_counter disable_gc=False min_rounds=5 min_time=0.000005 max_time=1.0 calibration_precision=10 warmup=False warmup_iterations=100000)
+rootdir: /var/tmp/fasth3/t428/t48
+configfile: pytest.ini
+plugins: timeout-2.4.0, split-0.11.0, repeat-0.9.4, cov-7.0.0, anyio-4.15.1, github-actions-annotate-failures-0.3.0, benchmark-5.2.3, dash-2.15.0
+timeout: 390.0s
+timeout method: signal
+timeout func_only: False
+collecting ... collected 8 items / 7 deselected / 1 selected
+
+../t48/models/tt_dit/tests/models/ltx/test_pipeline_ltx_distilled.py::test_pipeline_distilled[blackhole-bh_4x8sp1tp0_ring-True] 2026-10-12 09:40:48.690 | info     |          Device | Opening user mode device driver (tt_cluster.cpp:223)
+2026-10-12 09:40:48.690 | info     |             UMD | Cluster constructor started. (cluster.cpp:405)
+2026-10-12 09:40:48.704 | info     |             UMD | Creating TopologyDiscovery for architecture: blackhole (topology_discovery.cpp:131)
+2026-10-12 09:40:48.704 | info     |             UMD | Starting topology discovery. (topology_discovery.cpp:150)
+2026-10-12 09:40:48.795 | info     |             UMD | Established firmware bundle version: 19.15.0 (topology_discovery.cpp:654)
+2026-10-12 09:40:48.799 | info     |             UMD | Completed topology discovery. (topology_discovery.cpp:154)
+2026-10-12 09:40:48.858 | info     |             UMD | Opening local chip ids/PCIe ids: {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31}/[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31, 16, 17, 18, 19, 20, 21, 22, 23] and remote chip ids {} (cluster.cpp:172)
+2026-10-12 09:40:48.858 | info     |             UMD | IOMMU: disabled (cluster.cpp:146)
+2026-10-12 09:40:48.858 | info     |             UMD | KMD version: 2.11.0 (cluster.cpp:149)
+2026-10-12 09:40:48.858 | info     |             UMD | Cluster constructor completed. (cluster.cpp:719)
+2026-10-12 09:40:48.877 | info     |             UMD | Starting devices in cluster (cluster.cpp:1305)
+2026-10-12 09:40:49.106 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 51.046539306640625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-12 09:40:49.306 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 53.802276611328125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-12 09:40:49.506 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 49.764801025390625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-12 09:40:49.706 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 54.379058837890625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-12 09:40:49.907 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 52.840972900390625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-12 09:40:50.107 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 49.957061767578125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-12 09:40:50.307 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 55.019927978515625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-12 09:40:50.507 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 54.379058837890625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-12 09:40:50.707 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 50.982452392578125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-12 09:40:50.908 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 52.840972900390625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-12 09:40:51.108 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 51.238800048828125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-12 09:40:51.308 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 50.662017822265625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-12 09:40:51.508 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 54.635406494140625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-12 09:40:51.709 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 50.341583251953125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-12 09:40:51.909 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 53.481842041015625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-12 09:40:52.109 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 55.468536376953125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-12 09:40:52.309 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 53.289581298828125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-12 09:40:52.509 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 50.790191650390625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-12 09:40:52.710 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 50.085235595703125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-12 09:40:52.910 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 53.033233642578125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-12 09:40:53.110 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 47.906280517578125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-12 09:40:53.310 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 50.213409423828125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-12 09:40:53.510 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 54.379058837890625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-12 09:40:53.710 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 49.764801025390625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-12 09:40:53.911 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 51.687408447265625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-12 09:40:54.111 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 53.033233642578125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-12 09:40:54.311 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 50.213409423828125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-12 09:40:54.511 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 52.712799072265625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-12 09:40:54.712 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 51.687408447265625, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-12 09:40:54.912 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 52.392364501953125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-12 09:40:55.112 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 54.058624267578125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-12 09:40:55.312 | warning  |             UMD | AICLK failed to settle after 200 ms. Expected 1350, observed 900. ASIC temperature: 52.264190673828125, AICLK clamped by max-arbiter index 10 at 900 MHz (blackhole_device_firmware.cpp:205)
+2026-10-12 09:40:55.312 | info     |             UMD | Starting devices in cluster completed. (cluster.cpp:1314)
+2026-10-12 09:40:55.390 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:439)
+2026-10-12 09:40:55.390 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:501)
+2026-10-12 09:40:55.409 | info     |          Fabric | Logical multi-mesh adjacency: intermesh degree histogram {0:1}; intra-mesh degree histograms mesh0 {2:4, 3:16, 4:12} (topology_mapper_utils.cpp:3190)
+2026-10-12 09:40:55.409 | info     |          Fabric | Physical multi-mesh adjacency: intermesh degree histogram {0:1}; intra-mesh degree histograms mesh0 {4:32} (topology_mapper_utils.cpp:3198)
+2026-10-12 09:40:55.411 | INFO     | conftest:mesh_device:638 - Keeping trace_region_size=500000000 from device_params (already set)
+2026-10-12 09:40:55.412 | info     |           Metal | Fabric config changed from FabricConfig::DISABLED to FabricConfig::FABRIC_1D_RING, reinitializing control plane (metal_env.cpp:335)
+2026-10-12 09:40:55.412 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:439)
+2026-10-12 09:40:55.412 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:501)
+2026-10-12 09:40:55.428 | info     |          Fabric | Logical multi-mesh adjacency: intermesh degree histogram {0:1}; intra-mesh degree histograms mesh0 {4:32} (topology_mapper_utils.cpp:3190)
+2026-10-12 09:40:55.428 | info     |          Fabric | Physical multi-mesh adjacency: intermesh degree histogram {0:1}; intra-mesh degree histograms mesh0 {4:32} (topology_mapper_utils.cpp:3198)
+2026-10-12 09:40:56.095 | warning  |           Metal | Failed to create shared memory /tt_device_7987323219243235790_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 09:40:56.095 | warning  |           Metal | Failed to create shared memory /tt_device_5852850894824359047_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 09:40:56.095 | warning  |           Metal | Failed to create shared memory /tt_device_5289323809530442173_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 09:40:56.095 | warning  |           Metal | Failed to create shared memory /tt_device_2140361422826815101_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 09:40:56.096 | warning  |           Metal | Failed to create shared memory /tt_device_2490318166664904631_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 09:40:56.096 | warning  |           Metal | Failed to create shared memory /tt_device_2337385936412545560_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 09:40:56.096 | warning  |           Metal | Failed to create shared memory /tt_device_2693824347736688345_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 09:40:56.096 | warning  |           Metal | Failed to create shared memory /tt_device_13061284983621005418_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 09:40:56.097 | warning  |           Metal | Failed to create shared memory /tt_device_17516611957009563041_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 09:40:56.097 | warning  |           Metal | Failed to create shared memory /tt_device_7691932081090118572_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 09:40:56.097 | warning  |           Metal | Failed to create shared memory /tt_device_15328992972022447826_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 09:40:56.097 | warning  |           Metal | Failed to create shared memory /tt_device_17871450125770813819_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 09:40:56.097 | warning  |           Metal | Failed to create shared memory /tt_device_10590000977558091718_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 09:40:56.098 | warning  |           Metal | Failed to create shared memory /tt_device_17309516618834576542_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 09:40:56.098 | warning  |           Metal | Failed to create shared memory /tt_device_3712418579317434306_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 09:40:56.098 | warning  |           Metal | Failed to create shared memory /tt_device_8532089653804000921_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 09:40:56.098 | warning  |           Metal | Failed to create shared memory /tt_device_13805777771611706594_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 09:40:56.099 | warning  |           Metal | Failed to create shared memory /tt_device_1376518536784308788_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 09:40:56.099 | warning  |           Metal | Failed to create shared memory /tt_device_6164447563418800190_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 09:40:56.099 | warning  |           Metal | Failed to create shared memory /tt_device_8602280185256423817_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 09:40:56.099 | warning  |           Metal | Failed to create shared memory /tt_device_1264434834976107325_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 09:40:56.100 | warning  |           Metal | Failed to create shared memory /tt_device_14473282280201691324_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 09:40:56.100 | warning  |           Metal | Failed to create shared memory /tt_device_8096580279616919496_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 09:40:56.100 | warning  |           Metal | Failed to create shared memory /tt_device_244971260684719129_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 09:40:56.101 | warning  |           Metal | Failed to create shared memory /tt_device_12873465740093535752_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 09:40:56.101 | warning  |           Metal | Failed to create shared memory /tt_device_11286909251055038287_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 09:40:56.102 | warning  |           Metal | Failed to create shared memory /tt_device_18392966922360723107_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 09:40:56.102 | warning  |           Metal | Failed to create shared memory /tt_device_13067805327561268112_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 09:40:56.103 | warning  |           Metal | Failed to create shared memory /tt_device_1651813602821454919_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 09:40:56.103 | warning  |           Metal | Failed to create shared memory /tt_device_1871540970055882014_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 09:40:56.104 | warning  |           Metal | Failed to create shared memory /tt_device_7084529680144901978_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 09:40:56.104 | warning  |           Metal | Failed to create shared memory /tt_device_7666123230497465830_memory: Permission denied (memory_stats_shm.cpp:57)
+2026-10-12 09:40:56.192 | info     |           Metal | Initializing Fabric (fabric_firmware_initializer.cpp:320)
+2026-10-12 09:40:56.438 | info     |           Metal | Fabric initialized on 32 devices (fabric_firmware_initializer.cpp:467)
+2026-10-12 09:40:56.438 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_1D_RING (fabric_firmware_initializer.cpp:337)
+2026-10-12 09:40:56.629 | DEBUG    | conftest:mesh_device:668 - multidevice with 32 devices is created
+2026-10-12 09:40:56.959 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx:_load_config_from_checkpoint:709 - Detected: has_gate=True, cross_attention_adaln=True
+2026-10-12 09:40:56.967 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx:_load_config_from_checkpoint:732 - VAE config: 9 blocks, causal=False
+2026-10-12 09:40:56.967 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx:_load_config_from_checkpoint:734 - VAE encoder config: 9 blocks
+2026-10-12 09:40:57.113 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (4, 8, 64, 128, (3, 3, 3), 3, 68, 60) -> channel_key=(64, 128, (3, 3, 3)) -> Cin=64 Cout=128 T=1 H=2 W=2
+2026-10-12 09:40:57.113 | INFO     | models.tt_dit.utils.conv3d:get_conv3d_config:787 - conv3d blocking [T-relaxed] (4, 8, 128, 128, (3, 3, 3), 3, 68, 60) -> reuse swept T=147 -> Cin=128 Cout=64 T=1 H=4 W=8
+2026-10-12 09:40:57.114 | INFO     | models.tt_dit.utils.conv3d:get_conv3d_config:787 - conv3d blocking [T-relaxed] (4, 8, 128, 128, (3, 3, 3), 3, 68, 60) -> reuse swept T=147 -> Cin=128 Cout=64 T=1 H=4 W=8
+2026-10-12 09:40:57.114 | INFO     | models.tt_dit.utils.conv3d:get_conv3d_config:787 - conv3d blocking [T-relaxed] (4, 8, 128, 128, (3, 3, 3), 3, 68, 60) -> reuse swept T=147 -> Cin=128 Cout=64 T=1 H=4 W=8
+2026-10-12 09:40:57.114 | INFO     | models.tt_dit.utils.conv3d:get_conv3d_config:787 - conv3d blocking [T-relaxed] (4, 8, 128, 128, (3, 3, 3), 3, 68, 60) -> reuse swept T=147 -> Cin=128 Cout=64 T=1 H=4 W=8
+2026-10-12 09:40:57.114 | INFO     | models.tt_dit.utils.conv3d:get_conv3d_config:787 - conv3d blocking [T-relaxed] (4, 8, 128, 128, (3, 3, 3), 3, 68, 60) -> reuse swept T=147 -> Cin=128 Cout=64 T=1 H=4 W=8
+2026-10-12 09:40:57.114 | INFO     | models.tt_dit.utils.conv3d:get_conv3d_config:787 - conv3d blocking [T-relaxed] (4, 8, 128, 128, (3, 3, 3), 3, 68, 60) -> reuse swept T=147 -> Cin=128 Cout=64 T=1 H=4 W=8
+2026-10-12 09:40:57.114 | INFO     | models.tt_dit.utils.conv3d:get_conv3d_config:787 - conv3d blocking [T-relaxed] (4, 8, 128, 128, (3, 3, 3), 3, 68, 60) -> reuse swept T=147 -> Cin=128 Cout=64 T=1 H=4 W=8
+2026-10-12 09:40:57.114 | INFO     | models.tt_dit.utils.conv3d:get_conv3d_config:787 - conv3d blocking [T-relaxed] (4, 8, 128, 128, (3, 3, 3), 3, 68, 60) -> reuse swept T=147 -> Cin=128 Cout=64 T=1 H=4 W=8
+2026-10-12 09:40:57.115 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (4, 8, 128, 64, (3, 3, 3), 3, 68, 60) -> channel_key=(128, 64, (3, 3, 3)) -> Cin=128 Cout=64 T=1 H=2 W=2
+2026-10-12 09:40:57.115 | INFO     | models.tt_dit.utils.conv3d:get_conv3d_config:787 - conv3d blocking [T-relaxed] (4, 8, 256, 256, (3, 3, 3), 3, 34, 30) -> reuse swept T=147 -> Cin=64 Cout=256 T=1 H=4 W=4
+2026-10-12 09:40:57.115 | INFO     | models.tt_dit.utils.conv3d:get_conv3d_config:787 - conv3d blocking [T-relaxed] (4, 8, 256, 256, (3, 3, 3), 3, 34, 30) -> reuse swept T=147 -> Cin=64 Cout=256 T=1 H=4 W=4
+2026-10-12 09:40:57.115 | INFO     | models.tt_dit.utils.conv3d:get_conv3d_config:787 - conv3d blocking [T-relaxed] (4, 8, 256, 256, (3, 3, 3), 3, 34, 30) -> reuse swept T=147 -> Cin=64 Cout=256 T=1 H=4 W=4
+2026-10-12 09:40:57.115 | INFO     | models.tt_dit.utils.conv3d:get_conv3d_config:787 - conv3d blocking [T-relaxed] (4, 8, 256, 256, (3, 3, 3), 3, 34, 30) -> reuse swept T=147 -> Cin=64 Cout=256 T=1 H=4 W=4
+2026-10-12 09:40:57.115 | INFO     | models.tt_dit.utils.conv3d:get_conv3d_config:787 - conv3d blocking [T-relaxed] (4, 8, 256, 256, (3, 3, 3), 3, 34, 30) -> reuse swept T=147 -> Cin=64 Cout=256 T=1 H=4 W=4
+2026-10-12 09:40:57.115 | INFO     | models.tt_dit.utils.conv3d:get_conv3d_config:787 - conv3d blocking [T-relaxed] (4, 8, 256, 256, (3, 3, 3), 3, 34, 30) -> reuse swept T=147 -> Cin=64 Cout=256 T=1 H=4 W=4
+2026-10-12 09:40:57.115 | INFO     | models.tt_dit.utils.conv3d:get_conv3d_config:787 - conv3d blocking [T-relaxed] (4, 8, 256, 256, (3, 3, 3), 3, 34, 30) -> reuse swept T=147 -> Cin=64 Cout=256 T=1 H=4 W=4
+2026-10-12 09:40:57.115 | INFO     | models.tt_dit.utils.conv3d:get_conv3d_config:787 - conv3d blocking [T-relaxed] (4, 8, 256, 256, (3, 3, 3), 3, 34, 30) -> reuse swept T=147 -> Cin=64 Cout=256 T=1 H=4 W=4
+2026-10-12 09:40:57.116 | INFO     | models.tt_dit.utils.conv3d:get_conv3d_config:787 - conv3d blocking [T-relaxed] (4, 8, 256, 256, (3, 3, 3), 3, 34, 30) -> reuse swept T=147 -> Cin=64 Cout=256 T=1 H=4 W=4
+2026-10-12 09:40:57.116 | INFO     | models.tt_dit.utils.conv3d:get_conv3d_config:787 - conv3d blocking [T-relaxed] (4, 8, 256, 256, (3, 3, 3), 3, 34, 30) -> reuse swept T=147 -> Cin=64 Cout=256 T=1 H=4 W=4
+2026-10-12 09:40:57.116 | INFO     | models.tt_dit.utils.conv3d:get_conv3d_config:787 - conv3d blocking [T-relaxed] (4, 8, 256, 256, (3, 3, 3), 3, 34, 30) -> reuse swept T=147 -> Cin=64 Cout=256 T=1 H=4 W=4
+2026-10-12 09:40:57.116 | INFO     | models.tt_dit.utils.conv3d:get_conv3d_config:787 - conv3d blocking [T-relaxed] (4, 8, 256, 256, (3, 3, 3), 3, 34, 30) -> reuse swept T=147 -> Cin=64 Cout=256 T=1 H=4 W=4
+2026-10-12 09:40:57.116 | INFO     | models.tt_dit.utils.conv3d:get_conv3d_config:787 - conv3d blocking [T-relaxed] (4, 8, 256, 256, (3, 3, 3), 4, 34, 30) -> reuse swept T=147 -> Cin=64 Cout=256 T=2 H=4 W=4
+2026-10-12 09:40:57.116 | INFO     | models.tt_dit.utils.conv3d:get_conv3d_config:787 - conv3d blocking [T-relaxed] (4, 8, 512, 512, (3, 3, 3), 3, 34, 30) -> reuse swept T=75 -> Cin=64 Cout=256 T=1 H=4 W=4
+2026-10-12 09:40:57.116 | INFO     | models.tt_dit.utils.conv3d:get_conv3d_config:787 - conv3d blocking [T-relaxed] (4, 8, 512, 512, (3, 3, 3), 3, 34, 30) -> reuse swept T=75 -> Cin=64 Cout=256 T=1 H=4 W=4
+2026-10-12 09:40:57.116 | INFO     | models.tt_dit.utils.conv3d:get_conv3d_config:787 - conv3d blocking [T-relaxed] (4, 8, 512, 512, (3, 3, 3), 3, 34, 30) -> reuse swept T=75 -> Cin=64 Cout=256 T=1 H=4 W=4
+2026-10-12 09:40:57.117 | INFO     | models.tt_dit.utils.conv3d:get_conv3d_config:787 - conv3d blocking [T-relaxed] (4, 8, 512, 512, (3, 3, 3), 3, 34, 30) -> reuse swept T=75 -> Cin=64 Cout=256 T=1 H=4 W=4
+2026-10-12 09:40:57.117 | INFO     | models.tt_dit.utils.conv3d:get_conv3d_config:787 - conv3d blocking [T-relaxed] (4, 8, 512, 512, (3, 3, 3), 3, 34, 30) -> reuse swept T=75 -> Cin=64 Cout=256 T=1 H=4 W=4
+2026-10-12 09:40:57.117 | INFO     | models.tt_dit.utils.conv3d:get_conv3d_config:787 - conv3d blocking [T-relaxed] (4, 8, 512, 512, (3, 3, 3), 3, 34, 30) -> reuse swept T=75 -> Cin=64 Cout=256 T=1 H=4 W=4
+2026-10-12 09:40:57.117 | INFO     | models.tt_dit.utils.conv3d:get_conv3d_config:787 - conv3d blocking [T-relaxed] (4, 8, 512, 512, (3, 3, 3), 3, 34, 30) -> reuse swept T=75 -> Cin=64 Cout=256 T=1 H=4 W=4
+2026-10-12 09:40:57.117 | INFO     | models.tt_dit.utils.conv3d:get_conv3d_config:787 - conv3d blocking [T-relaxed] (4, 8, 512, 512, (3, 3, 3), 3, 34, 30) -> reuse swept T=75 -> Cin=64 Cout=256 T=1 H=4 W=4
+2026-10-12 09:40:57.117 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (4, 8, 512, 128, (3, 3, 3), 4, 34, 30) -> channel_key=(512, 128, (3, 3, 3)) -> Cin=256 Cout=32 T=1 H=1 W=1
+2026-10-12 09:40:57.117 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (4, 8, 1024, 1024, (3, 3, 3), 3, 17, 15) -> channel_key=(1024, 1024, (3, 3, 3)) -> Cin=256 Cout=32 T=1 H=1 W=1
+2026-10-12 09:40:57.117 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (4, 8, 1024, 1024, (3, 3, 3), 3, 17, 15) -> channel_key=(1024, 1024, (3, 3, 3)) -> Cin=256 Cout=32 T=1 H=1 W=1
+2026-10-12 09:40:57.117 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (4, 8, 1024, 1024, (3, 3, 3), 3, 17, 15) -> channel_key=(1024, 1024, (3, 3, 3)) -> Cin=256 Cout=32 T=1 H=1 W=1
+2026-10-12 09:40:57.118 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (4, 8, 1024, 1024, (3, 3, 3), 3, 17, 15) -> channel_key=(1024, 1024, (3, 3, 3)) -> Cin=256 Cout=32 T=1 H=1 W=1
+2026-10-12 09:40:57.118 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (4, 8, 1024, 128, (3, 3, 3), 4, 17, 15) -> channel_key=(1024, 128, (3, 3, 3)) -> Cin=256 Cout=32 T=1 H=1 W=1
+2026-10-12 09:40:57.118 | INFO     | models.tt_dit.utils.conv3d:get_conv3d_config:787 - conv3d blocking [T-relaxed] (4, 8, 1024, 1024, (3, 3, 3), 3, 9, 8) -> reuse swept T=21 -> Cin=128 Cout=64 T=1 H=4 W=8
+2026-10-12 09:40:57.118 | INFO     | models.tt_dit.utils.conv3d:get_conv3d_config:787 - conv3d blocking [T-relaxed] (4, 8, 1024, 1024, (3, 3, 3), 3, 9, 8) -> reuse swept T=21 -> Cin=128 Cout=64 T=1 H=4 W=8
+2026-10-12 09:40:57.118 | INFO     | models.tt_dit.utils.conv3d:get_conv3d_config:787 - conv3d blocking [T-relaxed] (4, 8, 1024, 1024, (3, 3, 3), 3, 9, 8) -> reuse swept T=21 -> Cin=128 Cout=64 T=1 H=4 W=8
+2026-10-12 09:40:57.118 | INFO     | models.tt_dit.utils.conv3d:get_conv3d_config:787 - conv3d blocking [T-relaxed] (4, 8, 1024, 1024, (3, 3, 3), 3, 9, 8) -> reuse swept T=21 -> Cin=128 Cout=64 T=1 H=4 W=8
+2026-10-12 09:40:57.118 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (4, 8, 1024, 128, (3, 3, 3), 3, 9, 8) -> channel_key=(1024, 128, (3, 3, 3)) -> Cin=256 Cout=32 T=1 H=1 W=1
+2026-10-12 09:40:57.118 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx:_resolve_checkpoint_file:567 - Resolving HuggingFace checkpoint Lightricks/LTX-2.3:ltx-2.3-spatial-upscaler-x2-1.1.safetensors (auto-download if missing)
+2026-10-12 09:40:57.134 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (1, 1, 32, 512, (1, 3, 3), 0, 0, 0) -> channel_key=(32, 512, (1, 3, 3)) -> Cin=32 Cout=32 T=1 H=8 W=16
+2026-10-12 09:40:57.135 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (1, 1, 512, 512, (1, 3, 3), 0, 0, 0) -> channel_key=(512, 512, (1, 3, 3)) -> Cin=512 Cout=32 T=1 H=8 W=16
+2026-10-12 09:40:57.135 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (1, 1, 512, 512, (1, 3, 3), 0, 0, 0) -> channel_key=(512, 512, (1, 3, 3)) -> Cin=512 Cout=32 T=1 H=8 W=16
+2026-10-12 09:40:57.135 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (1, 1, 512, 512, (1, 3, 3), 0, 0, 0) -> channel_key=(512, 512, (1, 3, 3)) -> Cin=512 Cout=32 T=1 H=8 W=16
+2026-10-12 09:40:57.135 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (1, 1, 512, 512, (1, 3, 3), 0, 0, 0) -> channel_key=(512, 512, (1, 3, 3)) -> Cin=512 Cout=32 T=1 H=8 W=16
+2026-10-12 09:40:57.135 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (1, 1, 512, 512, (1, 3, 3), 0, 0, 0) -> channel_key=(512, 512, (1, 3, 3)) -> Cin=512 Cout=32 T=1 H=8 W=16
+2026-10-12 09:40:57.135 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (1, 1, 512, 512, (1, 3, 3), 0, 0, 0) -> channel_key=(512, 512, (1, 3, 3)) -> Cin=512 Cout=32 T=1 H=8 W=16
+2026-10-12 09:40:57.135 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (1, 1, 512, 512, (1, 3, 3), 0, 0, 0) -> channel_key=(512, 512, (1, 3, 3)) -> Cin=512 Cout=32 T=1 H=8 W=16
+2026-10-12 09:40:57.136 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (1, 1, 512, 512, (1, 3, 3), 0, 0, 0) -> channel_key=(512, 512, (1, 3, 3)) -> Cin=512 Cout=32 T=1 H=8 W=16
+2026-10-12 09:40:57.136 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (1, 1, 512, 512, (1, 3, 3), 0, 0, 0) -> channel_key=(512, 512, (1, 3, 3)) -> Cin=512 Cout=32 T=1 H=8 W=16
+2026-10-12 09:40:57.136 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (1, 1, 512, 512, (1, 3, 3), 0, 0, 0) -> channel_key=(512, 512, (1, 3, 3)) -> Cin=512 Cout=32 T=1 H=8 W=16
+2026-10-12 09:40:57.136 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (1, 1, 512, 512, (1, 3, 3), 0, 0, 0) -> channel_key=(512, 512, (1, 3, 3)) -> Cin=512 Cout=32 T=1 H=8 W=16
+2026-10-12 09:40:57.136 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (1, 1, 512, 256, (1, 3, 3), 0, 0, 0) -> channel_key=(512, 256, (1, 3, 3)) -> Cin=512 Cout=32 T=1 H=8 W=16
+2026-10-12 09:40:57.136 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (1, 1, 256, 256, (1, 3, 3), 0, 0, 0) -> channel_key=(256, 256, (1, 3, 3)) -> Cin=256 Cout=32 T=1 H=8 W=16
+2026-10-12 09:40:57.136 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:801 - conv3d blocking [NONE] (1, 1, 512, 256, (1, 1, 1), 0, 0, 0) -> no match in any table, using hardcoded default: Cin=512 Cout=32 T=1 H=1 W=1
+2026-10-12 09:40:57.136 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (1, 1, 256, 256, (1, 3, 3), 0, 0, 0) -> channel_key=(256, 256, (1, 3, 3)) -> Cin=256 Cout=32 T=1 H=8 W=16
+2026-10-12 09:40:57.136 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (1, 1, 256, 256, (1, 3, 3), 0, 0, 0) -> channel_key=(256, 256, (1, 3, 3)) -> Cin=256 Cout=32 T=1 H=8 W=16
+2026-10-12 09:40:57.136 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (1, 1, 256, 256, (1, 3, 3), 0, 0, 0) -> channel_key=(256, 256, (1, 3, 3)) -> Cin=256 Cout=32 T=1 H=8 W=16
+2026-10-12 09:40:57.137 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (1, 1, 256, 256, (1, 3, 3), 0, 0, 0) -> channel_key=(256, 256, (1, 3, 3)) -> Cin=256 Cout=32 T=1 H=8 W=16
+2026-10-12 09:40:57.137 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (1, 1, 256, 256, (1, 3, 3), 0, 0, 0) -> channel_key=(256, 256, (1, 3, 3)) -> Cin=256 Cout=32 T=1 H=8 W=16
+2026-10-12 09:40:57.137 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (1, 1, 256, 128, (1, 3, 3), 0, 0, 0) -> channel_key=(256, 128, (1, 3, 3)) -> Cin=256 Cout=32 T=1 H=8 W=16
+2026-10-12 09:40:57.137 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (1, 1, 128, 128, (1, 3, 3), 0, 0, 0) -> channel_key=(128, 128, (1, 3, 3)) -> Cin=128 Cout=32 T=1 H=8 W=16
+2026-10-12 09:40:57.137 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:801 - conv3d blocking [NONE] (1, 1, 256, 128, (1, 1, 1), 0, 0, 0) -> no match in any table, using hardcoded default: Cin=256 Cout=32 T=1 H=1 W=1
+2026-10-12 09:40:57.137 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (1, 1, 128, 128, (1, 3, 3), 0, 0, 0) -> channel_key=(128, 128, (1, 3, 3)) -> Cin=128 Cout=32 T=1 H=8 W=16
+2026-10-12 09:40:57.137 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (1, 1, 128, 128, (1, 3, 3), 0, 0, 0) -> channel_key=(128, 128, (1, 3, 3)) -> Cin=128 Cout=32 T=1 H=8 W=16
+2026-10-12 09:40:57.137 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (1, 1, 128, 128, (1, 3, 3), 0, 0, 0) -> channel_key=(128, 128, (1, 3, 3)) -> Cin=128 Cout=32 T=1 H=8 W=16
+2026-10-12 09:40:57.137 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (1, 1, 128, 128, (1, 3, 3), 0, 0, 0) -> channel_key=(128, 128, (1, 3, 3)) -> Cin=128 Cout=32 T=1 H=8 W=16
+2026-10-12 09:40:57.137 | WARNING  | models.tt_dit.layers.audio_ops:_warn_once:310 - Padding out_channels from 2 to 32
+2026-10-12 09:40:57.138 | WARNING  | models.tt_dit.utils.conv3d:get_conv3d_config:795 - conv3d blocking [fallback] (1, 1, 128, 32, (1, 3, 3), 0, 0, 0) -> channel_key=(128, 32, (1, 3, 3)) -> Cin=128 Cout=32 T=1 H=8 W=16
+2026-10-12 09:40:57.138 | WARNING  | models.tt_dit.layers.audio_ops:_warn_once:310 - Padding out_channels from 48 to 64
+2026-10-12 09:40:57.138 | WARNING  | models.tt_dit.layers.audio_ops:_warn_once:310 - Padding out_channels from 24 to 32
+2026-10-12 09:40:57.159 | WARNING  | models.tt_dit.layers.audio_ops:_warn_once:310 - Padding out_channels from 16 to 32
+2026-10-12 09:40:57.178 | INFO     | models.tt_dit.models.audio_vae.audio_decoder_ltx:_build:198 - Constructed audio decoder shells (mesh (4, 8), vocoder T-shard=8 axis1 (single-axis))
+2026-10-12 09:40:57.178 | INFO     | models.tt_dit.utils.cache:load_model:182 - Loading transformer weights from PyTorch state dict. To use caching, set the TT_DIT_CACHE_DIR environment variable.
+2026-10-12 09:40:57.178 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx:_vae_state_provider:1214 - VAE cache miss — loading safetensors: /var/tmp/fasth3/models/ltx-checkpoints/ltx-2.3-22b-distilled-1.1.safetensors
+2026-10-12 09:41:02.314 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 17/86 tensors (20%), 5s
+2026-10-12 09:41:05.668 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 86/86 tensors (100%), 8s
+2026-10-12 09:41:05.668 | INFO     | models.tt_dit.utils.progress:__exit__:62 - convert LTXVideoDecoder: done in 8s
+2026-10-12 09:41:05.712 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx:_prepare_vae:1230 - Loaded TTNN VAE decoder (9 blocks)
+2026-10-12 09:41:05.712 | INFO     | models.tt_dit.utils.cache:load_model:182 - Loading transformer weights from PyTorch state dict. To use caching, set the TT_DIT_CACHE_DIR environment variable.
+2026-10-12 09:41:05.712 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx:_upsampler_state_provider:1490 - Upsampler cache miss — loading safetensors: /home/sulphur/hf/hub/models--Lightricks--LTX-2.3/snapshots/4229404625088d21c4f112eb640fb04a0900ee25/ltx-2.3-spatial-upscaler-x2-1.1.safetensors
+2026-10-12 09:41:11.233 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 37/72 tensors (51%), 6s
+2026-10-12 09:41:16.057 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 72/72 tensors (100%), 10s
+2026-10-12 09:41:16.057 | INFO     | models.tt_dit.utils.progress:__exit__:62 - convert LTXLatentUpsampler: done in 10s
+2026-10-12 09:41:16.106 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx:_prepare_upsampler:1503 - Loaded TTNN latent upsampler
+2026-10-12 09:41:16.107 | INFO     | models.tt_dit.utils.cache:load_model:182 - Loading transformer weights from PyTorch state dict. To use caching, set the TT_DIT_CACHE_DIR environment variable.
+2026-10-12 09:41:16.107 | INFO     | models.tt_dit.models.audio_vae.audio_decoder_ltx:_audio_decoder_state_provider:224 - Audio decoder cache miss — loading from checkpoint
+2026-10-12 09:41:17.009 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 56/56 tensors (100%), 1s
+2026-10-12 09:41:17.009 | INFO     | models.tt_dit.utils.progress:__exit__:62 - convert MelDecoder: done in 1s
+2026-10-12 09:41:17.013 | INFO     | models.tt_dit.utils.cache:load_model:182 - Loading transformer weights from PyTorch state dict. To use caching, set the TT_DIT_CACHE_DIR environment variable.
+2026-10-12 09:41:17.013 | INFO     | models.tt_dit.models.audio_vae.audio_decoder_ltx:_vocoder_state_provider:236 - Audio vocoder cache miss — loading from checkpoint
+2026-10-12 09:41:22.377 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 71/826 tensors (9%), 5s
+2026-10-12 09:41:25.746 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 826/826 tensors (100%), 9s
+2026-10-12 09:41:25.746 | INFO     | models.tt_dit.utils.progress:__exit__:62 - convert VocoderWithBWE: done in 9s
+2026-10-12 09:41:25.780 | INFO     | models.tt_dit.models.audio_vae.audio_decoder_ltx:reload_weights:292 - Loaded TTNN audio decoder + vocoder
+2026-10-12 09:41:25.793 | INFO     | models.tt_dit.utils.cache:load_model:182 - Loading transformer weights from PyTorch state dict. To use caching, set the TT_DIT_CACHE_DIR environment variable.
+2026-10-12 09:41:25.793 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx:_build_transformer_state_dict:740 - Transformer cache miss — loading safetensors: /var/tmp/fasth3/models/ltx-checkpoints/ltx-2.3-22b-distilled-1.1.safetensors
+2026-10-12 09:41:30.889 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 215/3418 tensors (6%), 5s
+2026-10-12 09:41:35.910 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 467/3418 tensors (14%), 10s
+2026-10-12 09:41:40.976 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 701/3418 tensors (21%), 15s
+2026-10-12 09:41:45.868 | INFO     | models.tt_dit.utils.progress:_run:51 - convert LTXTransformerModel: still working, 20s elapsed
+2026-10-12 09:41:46.004 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 931/3418 tensors (27%), 20s
+2026-10-12 09:41:51.009 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 1177/3418 tensors (34%), 25s
+2026-10-12 09:41:56.253 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 1405/3418 tensors (41%), 30s
+2026-10-12 09:42:01.294 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 1647/3418 tensors (48%), 35s
+2026-10-12 09:42:05.869 | INFO     | models.tt_dit.utils.progress:_run:51 - convert LTXTransformerModel: still working, 40s elapsed
+2026-10-12 09:42:06.320 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 1887/3418 tensors (55%), 40s
+2026-10-12 09:42:11.395 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 2107/3418 tensors (62%), 46s
+2026-10-12 09:42:16.461 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 2367/3418 tensors (69%), 51s
+2026-10-12 09:42:21.612 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 2595/3418 tensors (76%), 56s
+2026-10-12 09:42:25.869 | INFO     | models.tt_dit.utils.progress:_run:51 - convert LTXTransformerModel: still working, 60s elapsed
+2026-10-12 09:42:26.629 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 2841/3418 tensors (83%), 61s
+2026-10-12 09:42:31.671 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 3079/3418 tensors (90%), 66s
+2026-10-12 09:42:36.678 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 3303/3418 tensors (97%), 71s
+2026-10-12 09:42:38.608 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 3418/3418 tensors (100%), 73s
+2026-10-12 09:42:38.608 | INFO     | models.tt_dit.utils.progress:__exit__:62 - convert LTXTransformerModel: done in 73s
+2026-10-12 09:42:40.294 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx:__init__:425 - traced=True: forcing warmup (trace capture requires precompiled kernels)
+2026-10-12 09:42:40.294 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:warmup_buffers:459 - warmup (distilled 2-stage): 145f@1088x1920, stages=('s1', 's2'), ref_num_frames=None, 2 steps/stage
+2026-10-12 09:42:47.429 | INFO     | models.tt_dit.utils.cache:load_model:182 - Loading transformer weights from PyTorch state dict. To use caching, set the TT_DIT_CACHE_DIR environment variable.
+2026-10-12 09:42:52.513 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 57/530 tensors (11%), 5s
+2026-10-12 09:42:57.610 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 131/530 tensors (25%), 10s
+2026-10-12 09:43:02.618 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 206/530 tensors (39%), 15s
+2026-10-12 09:43:07.444 | INFO     | models.tt_dit.utils.progress:_run:51 - convert GemmaEncoder: still working, 20s elapsed
+2026-10-12 09:43:07.660 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 277/530 tensors (52%), 20s
+2026-10-12 09:43:12.683 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 350/530 tensors (66%), 25s
+2026-10-12 09:43:17.880 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 426/530 tensors (80%), 30s
+2026-10-12 09:43:22.965 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 497/530 tensors (94%), 36s
+2026-10-12 09:43:25.078 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 530/530 tensors (100%), 38s
+2026-10-12 09:43:25.079 | INFO     | models.tt_dit.utils.progress:__exit__:62 - convert GemmaEncoder: done in 38s
+2026-10-12 09:43:25.883 | INFO     | models.tt_dit.encoders.gemma3.encoder_pair:load_gemma_encoder:328 - Loaded TTNN Gemma encoder (48L) in 38s
+2026-10-12 09:43:25.884 | INFO     | models.tt_dit.utils.cache:load_model:182 - Loading transformer weights from PyTorch state dict. To use caching, set the TT_DIT_CACHE_DIR environment variable.
+2026-10-12 09:43:31.213 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 3/4 tensors (75%), 5s
+2026-10-12 09:43:31.214 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 4/4 tensors (100%), 5s
+2026-10-12 09:43:31.214 | INFO     | models.tt_dit.utils.progress:__exit__:62 - convert GemmaFeatureExtractor: done in 5s
+2026-10-12 09:43:31.411 | INFO     | models.tt_dit.utils.cache:load_model:182 - Loading transformer weights from PyTorch state dict. To use caching, set the TT_DIT_CACHE_DIR environment variable.
+2026-10-12 09:43:36.422 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 115/129 tensors (89%), 5s
+2026-10-12 09:43:36.947 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 129/129 tensors (100%), 6s
+2026-10-12 09:43:36.948 | INFO     | models.tt_dit.utils.progress:__exit__:62 - convert EmbeddingsConnector: done in 6s
+2026-10-12 09:43:36.948 | INFO     | models.tt_dit.encoders.gemma3.encoder_pair:_load_connector:413 - Loaded video embeddings connector (8 blocks, dim=4096)
+2026-10-12 09:43:36.950 | INFO     | models.tt_dit.utils.cache:load_model:182 - Loading transformer weights from PyTorch state dict. To use caching, set the TT_DIT_CACHE_DIR environment variable.
+2026-10-12 09:43:38.435 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 129/129 tensors (100%), 1s
+2026-10-12 09:43:38.436 | INFO     | models.tt_dit.utils.progress:__exit__:62 - convert EmbeddingsConnector: done in 1s
+2026-10-12 09:43:38.436 | INFO     | models.tt_dit.encoders.gemma3.encoder_pair:_load_connector:413 - Loaded audio embeddings connector (8 blocks, dim=2048)
+2026-10-12 09:43:39.288 | WARNING  | models.tt_dit.utils.matmul:log_warning:50 - No known best blocking for (M, K, N) = (1024, 188160, 256) on 11x10 core grid; using default 8x8x8
+2026-10-12 09:43:40.312 | INFO     | models.tt_dit.utils.progress:__exit__:62 - gemma text-encode: done in 2s
+2026-10-12 09:43:40.312 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:warmup_buffers:548 - warmup image encoder (before capture): 544x960 + 1088x1920
+2026-10-12 09:43:40.313 | INFO     | models.tt_dit.utils.cache:load_model:182 - Loading transformer weights from PyTorch state dict. To use caching, set the TT_DIT_CACHE_DIR environment variable.
+2026-10-12 09:43:40.313 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx:_vae_encoder_state_provider:1241 - VAE encoder cache miss — loading safetensors: /var/tmp/fasth3/models/ltx-checkpoints/ltx-2.3-22b-distilled-1.1.safetensors
+2026-10-12 09:43:45.686 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 77/86 tensors (90%), 5s
+2026-10-12 09:43:46.951 | INFO     | models.tt_dit.layers.module:tick:62 - converting weights to device: 86/86 tensors (100%), 7s
+2026-10-12 09:43:46.951 | INFO     | models.tt_dit.utils.progress:__exit__:62 - convert LTXVideoEncoder: done in 7s
+2026-10-12 09:43:46.989 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx:_prepare_vae_encoder:1257 - Loaded TTNN VAE encoder (9 blocks)
+2026-10-12 09:43:48.440 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx:_prepare_vae_encoder:1257 - Loaded TTNN VAE encoder (9 blocks)
+2026-10-12 09:43:49.382 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:warmup_buffers:572 - warmup stage 1: 544x960, σ=[1.0, 0.99375, 0.0]
+2026-10-12 09:43:49.382 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1218 -   conditioning path: scalar (trace family s1)
+2026-10-12 09:43:49.382 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1267 -   shapes: vN=9728(real=9690 grid=9690 decode=9690 kv_logical=9690 ref=0), aN=256(real=151) [sp=8]
+2026-10-12 09:43:50.134 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1393 -   denoise init (latent/prompt/mask uploads): 753 ms [cond 0, statics 701, prompt 23, noise 27, upload 2 ms]
+2026-10-12 09:43:50.623 | WARNING  | models.tt_dit.utils.matmul:log_warning:50 - No known best blocking for (M, K, N) = (1216, 128, 1024) on 11x10 core grid; using default 8x4x8
+2026-10-12 09:43:50.726 | INFO     | models.tt_dit.utils.matmul:log_info:55 - No exact blocking for (M, K, N) = (1216, 4096, 3104) on 12x9; using the entry swept at M=1280, which has the same M_per_core (4 M tiles per core)
+2026-10-12 09:43:51.013 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=104 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:51.014 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=104 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:51.015 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=104 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:51.016 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=104 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:51.018 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=104 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:51.019 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=104 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:51.020 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=104 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:51.021 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=104 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:51.022 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=104 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:51.023 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=104 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:51.024 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=104 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:51.025 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=104 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:51.026 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=104 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:51.028 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=104 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:51.029 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=104 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:51.030 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=104 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:51.031 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=104 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:51.032 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=104 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:51.033 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=104 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:51.034 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=104 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:51.035 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=104 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:51.036 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=104 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:51.037 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=104 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:51.038 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=104 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:51.040 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=104 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:51.041 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=104 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:51.042 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=104 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:51.043 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=104 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:51.044 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=104 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:51.045 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=104 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:51.046 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=104 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:51.047 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=104 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:51.247 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:51.255 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:51.262 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:51.270 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:51.275 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:51.280 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:51.285 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:51.289 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:51.294 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:51.299 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:51.304 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:51.309 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:51.314 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:51.319 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:51.324 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:51.329 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:51.334 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:51.339 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:51.344 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:51.349 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:51.354 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:51.359 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:51.364 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:51.369 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:51.374 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:51.379 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:51.384 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:51.389 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:51.394 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:51.399 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:51.404 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:51.409 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:51.573 | INFO     | models.tt_dit.utils.matmul:log_info:55 - AGMM v3 rule config for (M, K, N) = (1216, 4096, 1056) on 12x9 transposed: (1216, 4096, 1056): (4, 8, 4, (2, 2))  # paste into grid config table after sweeping to override
+2026-10-12 09:43:53.053 | INFO     | models.tt_dit.utils.matmul:log_info:55 - AGMM v3 rule config for (M, K, N) = (1216, 4096, 544) on 12x9 transposed: (1216, 4096, 544): (4, 8, 2, (2, 2))  # paste into grid config table after sweeping to override
+2026-10-12 09:43:54.122 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:54.124 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:54.125 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:54.126 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:54.127 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:54.128 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:54.129 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:54.130 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:54.132 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:54.133 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:54.134 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:54.135 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:54.136 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:54.137 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:54.138 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:54.139 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:54.140 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:54.141 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:54.143 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:54.144 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:54.145 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:54.146 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:54.147 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:54.148 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:54.149 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:54.150 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:54.151 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:54.152 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:54.153 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:54.154 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:54.156 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:54.157 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:43:54.918 | INFO     | models.tt_dit.utils.matmul:log_info:55 - MMRS v2.3 rule config for (M, K, N) = (32, 2048, 2048): FusedMMRSConfig(ttnn.CoreCoord(12, 8), 2, 4, 6, 2, 2, None, 1)  # paste into fused_mmrs_configs after sweeping to override
+2026-10-12 09:43:56.726 | WARNING  | models.tt_dit.utils.matmul:log_warning:50 - No known best blocking for (M, K, N) = (1216, 4096, 128) on 11x10 core grid; using default 8x8x2
+2026-10-12 09:43:56.892 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1557 -   Step 1/2: σ 1.0000 → 0.9937 STEP_MS=6757.0
+2026-10-12 09:43:58.306 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1557 -   Step 2/2: σ 0.9937 → 0.0000 STEP_MS=1413.8
+2026-10-12 09:43:58.436 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:warmup_buffers:589 - warmup stage 1 (per-token family): 544x960, frame-0 pin
+2026-10-12 09:43:58.436 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1218 -   conditioning path: per-token (trace family s1_i2v)
+2026-10-12 09:43:58.437 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_build_i2v_conditioning:369 - I2V: pinning 510 tokens across 1 frame(s) at latent indices [0] (strength≈1.0; appended anchors at [])
+2026-10-12 09:43:58.437 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1267 -   shapes: vN=9728(real=9690 grid=9690 decode=9690 kv_logical=9690 ref=0), aN=256(real=151) [sp=8]
+2026-10-12 09:43:59.202 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1393 -   denoise init (latent/prompt/mask uploads): 765 ms [cond 1, statics 709, prompt 24, noise 26, upload 4 ms]
+2026-10-12 09:43:59.433 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:59.440 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:59.445 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:59.450 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:59.455 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:59.460 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:59.465 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:59.470 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:59.475 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:59.480 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:59.485 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:59.490 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:59.495 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:59.500 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:59.505 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:59.510 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:59.515 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:59.521 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:59.526 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:59.531 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:59.536 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:59.541 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:59.546 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:59.551 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:59.556 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:59.561 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:59.566 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:59.571 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:59.576 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:59.581 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:59.586 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:43:59.591 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:01.498 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1557 -   Step 1/2: σ 1.0000 → 0.9937 STEP_MS=2294.9
+2026-10-12 09:44:02.914 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1557 -   Step 2/2: σ 0.9937 → 0.0000 STEP_MS=1414.9
+2026-10-12 09:44:02.920 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:warmup_buffers:637 - warmup upsample → 1088x1920
+2026-10-12 09:44:03.789 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:warmup_buffers:651 - warmup stage 2: 1088x1920, σ=[0.909375, 0.725, 0.0]
+2026-10-12 09:44:03.790 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1218 -   conditioning path: scalar (trace family s2)
+2026-10-12 09:44:03.790 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1267 -   shapes: vN=38912(real=38760 grid=38760 decode=38760 kv_logical=38760 ref=0), aN=256(real=151) [sp=8]
+2026-10-12 09:44:05.920 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1393 -   denoise init (latent/prompt/mask uploads): 2130 ms [cond 0, statics 2005, prompt 23, noise 96, upload 6 ms]
+2026-10-12 09:44:05.929 | WARNING  | models.tt_dit.utils.matmul:log_warning:50 - No known best blocking for (M, K, N) = (4864, 128, 1024) on 11x10 core grid; using default 8x4x8
+2026-10-12 09:44:06.038 | INFO     | models.tt_dit.utils.matmul:log_info:55 - AGMM v3 rule config for (M, K, N) = (4864, 4096, 3104) on 12x9 transposed: (4864, 4096, 3104): (8, 8, 11, (4, 1))  # paste into grid config table after sweeping to override
+2026-10-12 09:44:06.340 | info     |              Op | Ring joint rotated Q split declined: base=1 floats=98 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:06.341 | info     |              Op | Ring joint rotated Q split declined: base=1 floats=98 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:06.342 | info     |              Op | Ring joint rotated Q split declined: base=1 floats=98 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:06.343 | info     |              Op | Ring joint rotated Q split declined: base=1 floats=98 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:06.345 | info     |              Op | Ring joint rotated Q split declined: base=1 floats=98 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:06.346 | info     |              Op | Ring joint rotated Q split declined: base=1 floats=98 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:06.347 | info     |              Op | Ring joint rotated Q split declined: base=1 floats=98 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:06.348 | info     |              Op | Ring joint rotated Q split declined: base=1 floats=98 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:06.350 | info     |              Op | Ring joint rotated Q split declined: base=1 floats=98 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:06.351 | info     |              Op | Ring joint rotated Q split declined: base=1 floats=98 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:06.352 | info     |              Op | Ring joint rotated Q split declined: base=1 floats=98 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:06.353 | info     |              Op | Ring joint rotated Q split declined: base=1 floats=98 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:06.354 | info     |              Op | Ring joint rotated Q split declined: base=1 floats=98 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:06.356 | info     |              Op | Ring joint rotated Q split declined: base=1 floats=98 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:06.357 | info     |              Op | Ring joint rotated Q split declined: base=1 floats=98 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:06.358 | info     |              Op | Ring joint rotated Q split declined: base=1 floats=98 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:06.359 | info     |              Op | Ring joint rotated Q split declined: base=1 floats=98 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:06.360 | info     |              Op | Ring joint rotated Q split declined: base=1 floats=98 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:06.362 | info     |              Op | Ring joint rotated Q split declined: base=1 floats=98 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:06.363 | info     |              Op | Ring joint rotated Q split declined: base=1 floats=98 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:06.364 | info     |              Op | Ring joint rotated Q split declined: base=1 floats=98 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:06.365 | info     |              Op | Ring joint rotated Q split declined: base=1 floats=98 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:06.367 | info     |              Op | Ring joint rotated Q split declined: base=1 floats=98 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:06.368 | info     |              Op | Ring joint rotated Q split declined: base=1 floats=98 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:06.369 | info     |              Op | Ring joint rotated Q split declined: base=1 floats=98 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:06.370 | info     |              Op | Ring joint rotated Q split declined: base=1 floats=98 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:06.371 | info     |              Op | Ring joint rotated Q split declined: base=1 floats=98 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:06.373 | info     |              Op | Ring joint rotated Q split declined: base=1 floats=98 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:06.374 | info     |              Op | Ring joint rotated Q split declined: base=1 floats=98 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:06.375 | info     |              Op | Ring joint rotated Q split declined: base=1 floats=98 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:06.376 | info     |              Op | Ring joint rotated Q split declined: base=1 floats=98 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:06.378 | info     |              Op | Ring joint rotated Q split declined: base=1 floats=98 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:06.465 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:06.470 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:06.475 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:06.480 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:06.485 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:06.490 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:06.495 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:06.500 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:06.505 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:06.510 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:06.515 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:06.520 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:06.525 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:06.530 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:06.535 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:06.541 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:06.546 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:06.551 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:06.556 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:06.561 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:06.566 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:06.571 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:06.576 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:06.581 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:06.586 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:06.591 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:06.596 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:06.601 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:06.606 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:06.611 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:06.616 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:06.621 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:06.740 | INFO     | models.tt_dit.utils.matmul:log_info:55 - AGMM v3 rule config for (M, K, N) = (4864, 4096, 1056) on 12x9 transposed: (4864, 4096, 1056): (8, 8, 4, (2, 2))  # paste into grid config table after sweeping to override
+2026-10-12 09:44:07.121 | INFO     | models.tt_dit.utils.matmul:log_info:55 - AGMM v3 rule config for (M, K, N) = (4864, 4096, 544) on 12x9 transposed: (4864, 4096, 544): (8, 8, 2, (2, 2))  # paste into grid config table after sweeping to override
+2026-10-12 09:44:07.890 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:07.892 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:07.893 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:07.894 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:07.895 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:07.896 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:07.897 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:07.899 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:07.900 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:07.901 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:07.902 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:07.903 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:07.904 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:07.905 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:07.906 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:07.907 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:07.908 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:07.909 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:07.910 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:07.912 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:07.913 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:07.914 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:07.915 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:07.916 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:07.917 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:07.918 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:07.919 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:07.920 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:07.921 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:07.922 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:07.923 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:07.924 | info     |              Op | Ring joint rotated Q split declined: base=0 floats=8 groups_needed=0 of 0 groups, balanced=false head_chain=true streaming=true attention_sink=false kv_chains=true groups="no row-wide mcast family is live"; using the static flat split. (ring_joint_sdpa_program_factory.cpp:2558)
+2026-10-12 09:44:09.966 | WARNING  | models.tt_dit.utils.matmul:log_warning:50 - No known best blocking for (M, K, N) = (4864, 4096, 128) on 11x10 core grid; using default 8x8x2
+2026-10-12 09:44:09.987 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1557 -   Step 1/2: σ 0.9094 → 0.7250 STEP_MS=4066.9
+2026-10-12 09:44:11.380 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1557 -   Step 2/2: σ 0.7250 → 0.0000 STEP_MS=1392.2
+2026-10-12 09:44:11.443 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:warmup_buffers:670 - warmup stage 2 (per-token family): 1088x1920, frame-0 pin
+2026-10-12 09:44:11.444 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1218 -   conditioning path: per-token (trace family s2_i2v)
+2026-10-12 09:44:11.446 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_build_i2v_conditioning:369 - I2V: pinning 2040 tokens across 1 frame(s) at latent indices [0] (strength≈1.0; appended anchors at [])
+2026-10-12 09:44:11.446 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1267 -   shapes: vN=38912(real=38760 grid=38760 decode=38760 kv_logical=38760 ref=0), aN=256(real=151) [sp=8]
+2026-10-12 09:44:13.587 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1393 -   denoise init (latent/prompt/mask uploads): 2144 ms [cond 2, statics 2012, prompt 23, noise 96, upload 10 ms]
+2026-10-12 09:44:13.659 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:13.664 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:13.669 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:13.674 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:13.680 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:13.685 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:13.690 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:13.695 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:13.700 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:13.705 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:13.711 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:13.716 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:13.721 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:13.726 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:13.731 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:13.736 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:13.741 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:13.747 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:13.752 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:13.757 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:13.762 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:13.767 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:13.773 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:13.778 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:13.783 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:13.788 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:13.793 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:13.798 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:13.804 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:13.809 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:13.814 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:13.819 | info     |              Op | strided AG: num_tiles_to_write_per_packet=4 (cap=4, pages_per_packet=4) (strided_all_gather_async_program.cpp:447)
+2026-10-12 09:44:15.757 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1557 -   Step 1/2: σ 0.9094 → 0.7250 STEP_MS=2167.8
+2026-10-12 09:44:17.211 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1557 -   Step 2/2: σ 0.7250 → 0.0000 STEP_MS=1451.1
+2026-10-12 09:44:18.699 | INFO     | models.tt_dit.utils.progress:__exit__:62 - vae decode: done in 1s
+2026-10-12 09:44:18.699 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:warmup_buffers:752 - warmup audio decode (on-device, eager)
+2026-10-12 09:44:34.797 | INFO     | models.tt_dit.utils.progress:__exit__:62 - audio decode (mel-VAE + vocoder): done in 16s
+2026-10-12 09:44:34.798 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx:decode_audio:2102 - Audio decoded on device: (2, 288480) (6.01s @ 48000Hz)
+2026-10-12 09:44:34.798 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:warmup_buffers:755 - warmup audio decode (capture pass)
+2026-10-12 09:44:34.800 | DEBUG    | models.tt_dit.utils.tracing:_capture:279 - capturing trace...
+2026-10-12 09:44:34.904 | warning  |           Metal | Allocating device buffers is potentially unsafe due to the existence of an active trace. These buffers may be corrupted once a trace is executed if they are not released before then. Use the trace allocation tracker to verify. (allocator.cpp:140)
+2026-10-12 09:44:34.905 | DEBUG    | models.tt_dit.utils.tracing:_capture:279 - capturing trace...
+2026-10-12 09:44:40.371 | DEBUG    | models.tt_dit.utils.tracing:_capture:279 - capturing trace...
+2026-10-12 09:44:45.541 | INFO     | models.tt_dit.utils.progress:__exit__:62 - audio decode (mel-VAE + vocoder): done in 11s
+2026-10-12 09:44:45.542 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx:decode_audio:2102 - Audio decoded on device: (2, 288480) (6.01s @ 48000Hz)
+2026-10-12 09:44:45.542 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:warmup_buffers:805 - warmup (distilled 2-stage) done in 125.2s
+2026-10-12 09:44:45.547 | INFO     | models.tt_dit.tests.models.ltx.test_pipeline_ltx_distilled:run:218 - Running LTX AV Fast: 'A confident rapper in a black leather jacket and gold chain leans toward camera ...'
+2026-10-12 09:44:45.547 | INFO     | models.tt_dit.tests.models.ltx.test_pipeline_ltx_distilled:run:219 - Config: 1088x1920, 145 frames @ 24.0fps (6.0417s)
+2026-10-12 09:44:45.811 | INFO     | models.tt_dit.utils.progress:__exit__:62 - gemma text-encode: done in 0s
+2026-10-12 09:44:45.811 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:1997 - Encoding (device): 0.3s
+2026-10-12 09:44:45.811 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:2117 - Stage 1: 544x960, 8 steps
+2026-10-12 09:44:45.811 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1218 -   conditioning path: scalar (trace family s1)
+2026-10-12 09:44:45.811 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1267 -   shapes: vN=9728(real=9690 grid=9690 decode=9690 kv_logical=9690 ref=0), aN=256(real=151) [sp=8]
+2026-10-12 09:44:45.856 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1393 -   denoise init (latent/prompt/mask uploads): 45 ms [cond 0, statics 0, prompt 25, noise 4, upload 17 ms]
+2026-10-12 09:44:45.857 | DEBUG    | models.tt_dit.utils.tracing:_capture:279 - capturing trace...
+2026-10-12 09:44:58.418 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1557 -   Step 1/8: σ 1.0000 → 0.9937 ENQUEUE_MS=12561.1
+2026-10-12 09:44:58.421 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1557 -   Step 2/8: σ 0.9937 → 0.9875 ENQUEUE_MS=1.3
+2026-10-12 09:44:58.423 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1557 -   Step 3/8: σ 0.9875 → 0.9812 ENQUEUE_MS=1.1
+2026-10-12 09:44:58.424 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1557 -   Step 4/8: σ 0.9812 → 0.9750 ENQUEUE_MS=1.1
+2026-10-12 09:44:58.426 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1557 -   Step 5/8: σ 0.9750 → 0.9094 ENQUEUE_MS=1.1
+2026-10-12 09:44:58.427 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1557 -   Step 6/8: σ 0.9094 → 0.7250 ENQUEUE_MS=1.1
+2026-10-12 09:44:58.429 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1557 -   Step 7/8: σ 0.7250 → 0.4219 ENQUEUE_MS=1.1
+2026-10-12 09:44:58.430 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1557 -   Step 8/8: σ 0.4219 → 0.0000 ENQUEUE_MS=1.0
+2026-10-12 09:45:01.146 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:2149 - Stage 1 denoise: 15.3s
+2026-10-12 09:45:01.330 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:2191 - Latent upsample: 0.2s
+2026-10-12 09:45:01.330 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:2195 - S1->S2 hand-off: 184.1 ms [stats 0.0, upsampler prep 0.0, upsample 184.0]
+2026-10-12 09:45:01.330 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:2201 - Stage 2: 1088x1920, 3 steps
+2026-10-12 09:45:01.330 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1218 -   conditioning path: scalar (trace family s2)
+2026-10-12 09:45:01.330 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1267 -   shapes: vN=38912(real=38760 grid=38760 decode=38760 kv_logical=38760 ref=0), aN=256(real=151) [sp=8]
+2026-10-12 09:45:01.342 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1393 -   denoise init (latent/prompt/mask uploads): 12 ms [cond 0, statics 0, prompt 0, noise 3, upload 9 ms]
+2026-10-12 09:45:01.343 | DEBUG    | models.tt_dit.utils.tracing:_capture:279 - capturing trace...
+2026-10-12 09:45:13.628 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1557 -   Step 1/3: σ 0.9094 → 0.7250 ENQUEUE_MS=12285.0
+2026-10-12 09:45:13.630 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1557 -   Step 2/3: σ 0.7250 → 0.4219 ENQUEUE_MS=1.4
+2026-10-12 09:45:13.632 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1557 -   Step 3/3: σ 0.4219 → 0.0000 ENQUEUE_MS=1.2
+2026-10-12 09:45:16.652 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:2226 - Stage 2 denoise: 15.3s
+2026-10-12 09:45:17.122 | INFO     | models.tt_dit.utils.progress:__exit__:62 - vae decode: done in 0s
+2026-10-12 09:45:17.122 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:2319 - VAE decode (forward): 0.5s — (145, 1632, 1920)
+2026-10-12 09:45:17.670 | INFO     | models.tt_dit.utils.progress:__exit__:62 - audio decode (mel-VAE + vocoder): done in 1s
+2026-10-12 09:45:17.671 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx:decode_audio:2102 - Audio decoded on device: (2, 288480) (6.01s @ 48000Hz)
+2026-10-12 09:45:17.671 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:2358 - Audio decode: 0.5s
+2026-10-12 09:45:17.796 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /var/tmp/fasth3/t428/out_t48_B1-t48/ltx_av_fast_1920x1088_0.mp4 (145f @ 24.0fps, yuv420p fast path)
+2026-10-12 09:45:17.796 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:2377 - Video export: 0.1s
+2026-10-12 09:45:17.796 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:2378 - Total (compute): 32.1s | Output: /var/tmp/fasth3/t428/out_t48_B1-t48/ltx_av_fast_1920x1088_0.mp4
+2026-10-12 09:45:18.017 | DEBUG    | models.tt_dit.utils.tracing:_capture:279 - capturing trace...
+2026-10-12 09:45:19.716 | INFO     | models.tt_dit.tests.models.ltx.test_pipeline_ltx_distilled:run:240 - E2E_WALL_S gen#0: 34.169
+2026-10-12 09:45:19.716 | INFO     | models.tt_dit.tests.models.ltx.test_pipeline_ltx_distilled:run:241 - Saved video to: /var/tmp/fasth3/t428/out_t48_B1-t48/ltx_av_fast_1920x1088_0.mp4
+2026-10-12 09:45:19.717 | INFO     | models.tt_dit.tests.models.ltx.test_pipeline_ltx_distilled:test_pipeline_distilled:456 - === traced steady-state pass (gen #1, seed 10, pure replay) ===
+2026-10-12 09:45:19.717 | INFO     | models.tt_dit.tests.models.ltx.test_pipeline_ltx_distilled:run:218 - Running LTX AV Fast: 'A confident rapper in a black leather jacket and gold chain leans toward camera ...'
+2026-10-12 09:45:19.717 | INFO     | models.tt_dit.tests.models.ltx.test_pipeline_ltx_distilled:run:219 - Config: 1088x1920, 145 frames @ 24.0fps (6.0417s)
+2026-10-12 09:45:19.961 | INFO     | models.tt_dit.utils.progress:__exit__:62 - gemma text-encode: done in 0s
+2026-10-12 09:45:19.962 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:1997 - Encoding (device): 0.2s
+2026-10-12 09:45:19.962 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:2117 - Stage 1: 544x960, 8 steps
+2026-10-12 09:45:19.962 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1218 -   conditioning path: scalar (trace family s1)
+2026-10-12 09:45:19.962 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1267 -   shapes: vN=9728(real=9690 grid=9690 decode=9690 kv_logical=9690 ref=0), aN=256(real=151) [sp=8]
+2026-10-12 09:45:20.013 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1393 -   denoise init (latent/prompt/mask uploads): 51 ms [cond 0, statics 0, prompt 45, noise 3, upload 3 ms]
+2026-10-12 09:45:20.015 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1557 -   Step 1/8: σ 1.0000 → 0.9937 ENQUEUE_MS=1.5
+2026-10-12 09:45:20.018 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1557 -   Step 2/8: σ 0.9937 → 0.9875 ENQUEUE_MS=1.2
+2026-10-12 09:45:20.019 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1557 -   Step 3/8: σ 0.9875 → 0.9812 ENQUEUE_MS=1.1
+2026-10-12 09:45:20.021 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1557 -   Step 4/8: σ 0.9812 → 0.9750 ENQUEUE_MS=1.1
+2026-10-12 09:45:20.022 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1557 -   Step 5/8: σ 0.9750 → 0.9094 ENQUEUE_MS=1.1
+2026-10-12 09:45:20.024 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1557 -   Step 6/8: σ 0.9094 → 0.7250 ENQUEUE_MS=1.1
+2026-10-12 09:45:20.025 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1557 -   Step 7/8: σ 0.7250 → 0.4219 ENQUEUE_MS=1.1
+2026-10-12 09:45:20.027 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1557 -   Step 8/8: σ 0.4219 → 0.0000 ENQUEUE_MS=1.1
+2026-10-12 09:45:22.744 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:2149 - Stage 1 denoise: 2.8s
+2026-10-12 09:45:22.928 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:2191 - Latent upsample: 0.2s
+2026-10-12 09:45:22.928 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:2195 - S1->S2 hand-off: 184.0 ms [stats 0.0, upsampler prep 0.0, upsample 184.0]
+2026-10-12 09:45:22.928 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:2201 - Stage 2: 1088x1920, 3 steps
+2026-10-12 09:45:22.928 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1218 -   conditioning path: scalar (trace family s2)
+2026-10-12 09:45:22.928 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1267 -   shapes: vN=38912(real=38760 grid=38760 decode=38760 kv_logical=38760 ref=0), aN=256(real=151) [sp=8]
+2026-10-12 09:45:22.937 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1393 -   denoise init (latent/prompt/mask uploads): 9 ms [cond 0, statics 0, prompt 0, noise 3, upload 5 ms]
+2026-10-12 09:45:22.939 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1557 -   Step 1/3: σ 0.9094 → 0.7250 ENQUEUE_MS=1.7
+2026-10-12 09:45:22.941 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1557 -   Step 2/3: σ 0.7250 → 0.4219 ENQUEUE_MS=1.4
+2026-10-12 09:45:22.942 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:_denoise_no_guidance:1557 -   Step 3/3: σ 0.4219 → 0.0000 ENQUEUE_MS=1.2
+2026-10-12 09:45:25.963 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:2226 - Stage 2 denoise: 3.0s
+2026-10-12 09:45:26.432 | INFO     | models.tt_dit.utils.progress:__exit__:62 - vae decode: done in 0s
+2026-10-12 09:45:26.433 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:2319 - VAE decode (forward): 0.5s — (145, 1632, 1920)
+2026-10-12 09:45:26.903 | INFO     | models.tt_dit.utils.progress:__exit__:62 - audio decode (mel-VAE + vocoder): done in 0s
+2026-10-12 09:45:26.903 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx:decode_audio:2102 - Audio decoded on device: (2, 288480) (6.01s @ 48000Hz)
+2026-10-12 09:45:26.904 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:2358 - Audio decode: 0.5s
+2026-10-12 09:45:27.052 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /var/tmp/fasth3/t428/out_t48_B1-t48/ltx_av_fast_1920x1088_1.mp4 (145f @ 24.0fps, yuv420p fast path)
+2026-10-12 09:45:27.052 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:2377 - Video export: 0.1s
+2026-10-12 09:45:27.052 | INFO     | models.tt_dit.pipelines.ltx.pipeline_ltx_distilled:generate:2378 - Total (compute): 7.2s | Output: /var/tmp/fasth3/t428/out_t48_B1-t48/ltx_av_fast_1920x1088_1.mp4
+2026-10-12 09:45:27.053 | INFO     | models.tt_dit.tests.models.ltx.test_pipeline_ltx_distilled:run:240 - E2E_WALL_S gen#1: 7.336
+2026-10-12 09:45:27.053 | INFO     | models.tt_dit.tests.models.ltx.test_pipeline_ltx_distilled:run:241 - Saved video to: /var/tmp/fasth3/t428/out_t48_B1-t48/ltx_av_fast_1920x1088_1.mp4
+2026-10-12 09:45:27.053 | INFO     | models.tt_dit.tests.models.ltx.test_pipeline_ltx_distilled:check_output_with_clip:386 - RUN_CLIP=0, skipping CLIP score check
+2026-10-12 09:45:27.053 | INFO     | models.tt_dit.tests.models.ltx.test_pipeline_ltx_distilled:check_output_with_vbench:323 - RUN_VBENCH=0, skipping VBench quality gate
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_pipeline_ltx_distilled.py[0m  [1mtest_pipeline_distilled[0m  [2m(blackhole, bh_4x8sp1tp0_ring, True)[0m
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                         LTX DISTILLED — PERFORMANCE                         │
+│ Resolution   1088x1920 · 145 frames                                         │
+│ Mesh         (4, 8) · sp=8 tp=4 · Ring                                      │
+│ Output       /var/tmp/fasth3/t428/out_t48_B1-t48/ltx_av_fast_1920x1088_0.mp4│
+│ Prompt       A confident rapper in a black leather jacket and gold cha...   │
+├───────────────────────────────────────────────────────────────────┬─────────┤
+│ Stage                                                             │    Time │
+├───────────────────────────────────────────────────────────────────┼─────────┤
+│ Encoder                                                           │  0.26 s │
+│ Stage 1 denoise                                                   │ 15.33 s │
+│ Latent upsample                                                   │  0.18 s │
+│ Stage 2 denoise                                                   │ 15.32 s │
+│ VAE decode                                                        │  0.47 s │
+│ Audio decode                                                      │  0.51 s │
+├───────────────────────────────────────────────────────────────────┼─────────┤
+│ Total                                                             │ 32.08 s │
+└───────────────────────────────────────────────────────────────────┴─────────┘
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                         LTX DISTILLED — PERFORMANCE                         │
+│ Resolution   1088x1920 · 145 frames                                         │
+│ Mesh         (4, 8) · sp=8 tp=4 · Ring                                      │
+│ Output       /var/tmp/fasth3/t428/out_t48_B1-t48/ltx_av_fast_1920x1088_1.mp4│
+│ Prompt       A confident rapper in a black leather jacket and gold cha...   │
+├────────────────────────────────────────────────────────────────────┬────────┤
+│ Stage                                                              │   Time │
+├────────────────────────────────────────────────────────────────────┼────────┤
+│ Encoder                                                            │ 0.24 s │
+│ Stage 1 denoise                                                    │ 2.78 s │
+│ Latent upsample                                                    │ 0.18 s │
+│ Stage 2 denoise                                                    │ 3.04 s │
+│ VAE decode                                                         │ 0.47 s │
+│ Audio decode                                                       │ 0.47 s │
+├────────────────────────────────────────────────────────────────────┼────────┤
+│ Total                                                              │ 7.18 s │
+└────────────────────────────────────────────────────────────────────┴────────┘
+PASSED
+==========================================================================
+WALL-TIME LEDGER · models/tt_dit/tests/models/ltx/test_pipeline_ltx_distilled.py::test_pipeline_distilled[blackhole-bh_4x8sp1tp0_ring-True]
+--------------------------------------------------------------------------
+category             seconds   %wall   count   notes
+weight_load            160.6   59.3%      10   0 HIT / 10 MISS
+phase                   32.3   11.9%      10
+warmup                  27.0   10.0%       4
+gen                     36.5   13.5%       4
+untracked               14.6    5.4%
+--------------------------------------------------------------------------
+TOTAL (tracked)        256.4   94.6%
+TOTAL (wall)           271.0  100.0%
+
+ANOMALIES:
+  - CACHE MISS: weight_load ltx-2.3-22b-distilled-1.1/vae_cin16490e3a (8.5s) — TT_DIT_CACHE_DIR unset
+  - CACHE MISS: weight_load ltx-2.3-spatial-upscaler-x2-1.1/upsampler_cin7d332088 (10.4s) — TT_DIT_CACHE_DIR unset
+  - CACHE MISS: weight_load ltx-2.3-22b-distilled-1.1/audio_dec_cin55f0111e (0.9s) — TT_DIT_CACHE_DIR unset
+  - CACHE MISS: weight_load ltx-2.3-22b-distilled-1.1/audio_voc_cin55f0111e (8.8s) — TT_DIT_CACHE_DIR unset
+  - CACHE MISS: weight_load ltx-2.3-22b-distilled-1.1/transformer (74.4s) — TT_DIT_CACHE_DIR unset
+  - CACHE MISS: weight_load gemma-3-12b-it-qat-q4_0-unquantized/text_encoder (38.5s) — TT_DIT_CACHE_DIR unset
+  - CACHE MISS: weight_load ltx-2.3-22b-distilled-1.1/feature_extractor (5.5s) — TT_DIT_CACHE_DIR unset
+  - CACHE MISS: weight_load ltx-2.3-22b-distilled-1.1/video_connector (5.5s) — TT_DIT_CACHE_DIR unset
+  - CACHE MISS: weight_load ltx-2.3-22b-distilled-1.1/audio_connector (1.5s) — TT_DIT_CACHE_DIR unset
+  - CACHE MISS: weight_load ltx-2.3-22b-distilled-1.1/vae_enc_cin0f1402da (6.7s) — TT_DIT_CACHE_DIR unset
+==========================================================================
+
+
+=============================== warnings summary ===============================
+<frozen importlib._bootstrap>:241
+  <frozen importlib._bootstrap>:241: DeprecationWarning: builtin type SwigPyPacked has no __module__ attribute
+
+<frozen importlib._bootstrap>:241
+  <frozen importlib._bootstrap>:241: DeprecationWarning: builtin type SwigPyObject has no __module__ attribute
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+==================================== PASSES ====================================
+- generated xml file: /var/tmp/fasth3/t428/out_t48_B1-t48/generated/test_reports/most_recent_tests.xml -
+============================= slowest 25 durations =============================
+271.01s call     models/tt_dit/tests/models/ltx/test_pipeline_ltx_distilled.py::test_pipeline_distilled[blackhole-bh_4x8sp1tp0_ring-True]
+8.12s setup    models/tt_dit/tests/models/ltx/test_pipeline_ltx_distilled.py::test_pipeline_distilled[blackhole-bh_4x8sp1tp0_ring-True]
+0.04s teardown models/tt_dit/tests/models/ltx/test_pipeline_ltx_distilled.py::test_pipeline_distilled[blackhole-bh_4x8sp1tp0_ring-True]
+=========================== short test summary info ============================
+PASSED ../t48/models/tt_dit/tests/models/ltx/test_pipeline_ltx_distilled.py::test_pipeline_distilled[blackhole-bh_4x8sp1tp0_ring-True]
+=========== 1 passed, 7 deselected, 2 warnings in 280.19s (0:04:40) ============
+sys:1: DeprecationWarning: builtin type swigvarlink has no __module__ attribute
+2026-10-12 09:45:30.679 | info     |    BuildKernels | JIT cache stats: 4326/4326 hits (100.0%) [4326 cached, 37150 build-once dedup, 0 merged artifacts, 0 merged genfiles] (build_cache_telemetry.cpp:268)
+2026-10-12 09:45:30.679 | info     |    BuildKernels | JIT telemetry: 33 registered TelemetryTokens (build_cache_telemetry.cpp:325)
+2026-10-12 09:45:31.021 | info     |          Device | Closing user mode device drivers (tt_cluster.cpp:519)
+2026-10-12 09:45:31.021 | info     |             UMD | Closing devices in cluster (cluster.cpp:1319)
+2026-10-12 09:45:32.827 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1329)
+2026-10-12 09:45:32.827 | info     |             UMD | Cluster destructor started. (cluster.cpp:1050)
+2026-10-12 09:45:32.827 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1063)
+[t428] process wall 293 s
+[t428] aiclk clamp lines: 32
+df83c3e0ec9b42e76ce0a3c129382a5f  ltx_av_fast_1920x1088_0.mp4
+df83c3e0ec9b42e76ce0a3c129382a5f  ltx_av_fast_1920x1088_1.mp4
+T428_EXIT=0
