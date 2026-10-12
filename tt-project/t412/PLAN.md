@@ -114,19 +114,40 @@ on seeds 0-4 when in doubt. Timings at the 900 MHz clamp are relative only.
 - Acceptance: written budget table and config check; if the A/B runs, output bit-identical and first
   step time quoted.
 
+### Upstream ports from #413 (tt-project/t413/UPSTREAM.md), added 2026-10-12 per coordinator
+
+Build each from `ttp/t408-turbo-10s-6s-baseline` (builds are not device jobs); each new build gets its own
+cold-JIT fill job first. Workload: Turbo v1.0, 768p fl2va 5 s, seed 0, 4 steps. One 5 s arm is ~220 s wall
+(t330 jobs 642/643), so a pair is ~440 s: keep one warm run per arm and -t 600; split nothing further.
+
+- U1. Port #58676 (fbd0af7e10f): tile-row AdaLN, one-hot gathers instead of ttnn.embedding, norm-weight fold.
+  Manual port (16 files, 19 hunks; clashes with the precomputed-AdaLN path, which stays opt-in).
+  Both arms in one build behind the env flag. Gain: upstream -4.4%/step, est. -0.25 s per 5 s clip.
+  Accept: bit-identical to off arm, else PCC/PSNR then seeds 0-4. Depends on: none (coordinate file overlap with #411).
+- U2. Cherry-pick #56023 (27cecf3f7c1): Blackhole NoC MID-register write skip. Full rebuild; check ltx-rt
+  custom kernels that call raw NoC APIs. Two builds, both arms in one job, each its own process and
+  TT_METAL_HOME. Gain: est. 1-2%/step (ring SDPA ~2.5%). Accept: bit-identical outputs. Depends on: none.
+- U3. Cherry-pick #59325 (d5461453b44) + #58517 + #58343 + #55792: minimal_matmul writer deferral and host
+  dispatch caching. Same two-build setup as U2. Gain: est. 0-3% of matmul time plus tens of ms of host
+  dispatch per clip. Accept: bit-identical outputs; denoise s/step and host time per step quoted.
+  Depends on: none (stack on U2's build if U2 passes, to save a rebuild).
+
 ## blx01 device order
 
 1. #408 jobs (baseline 10 s / 6 s), already queued.
-2. #409 VSA A/B at 10 s.
-3. T1 profile at 5 s (can go before 2 if #409 is not ready), then T1 at 10 s.
-4. #410 A/B.
-5. T2 text-encoder trace A/B.
-6. T4 VAE compute A/B (after #410).
-7. T3 device upscale A/B (after #410).
-8. T7 optional CCL-buffer A/B.
-9. T6 VSA tuning jobs, one per setting.
-10. T5 bf8 subset A/B, last (needs T1 and #409).
-Any job on a fresh tree is preceded by its own cold-JIT fill job.
+2. #409 VSA continuation A/B at 10 s (already queued).
+3. U1 #58676 AdaLN port A/B (cold-JIT fill first).
+4. U2 #56023 NoC A/B (cold-JIT fill per build first).
+5. U3 #59325 + host-dispatch A/B (cold-JIT fill per build first).
+6. T1 profile at 5 s, on the tree with the passing ports; then T1 at 10 s.
+7. #410 A/B.
+8. T2 text-encoder trace A/B.
+9. T4 VAE compute A/B (after #410).
+10. T3 device upscale A/B (after #410).
+11. T7 optional CCL-buffer A/B.
+12. T6 VSA tuning jobs, one per setting.
+13. T5 bf8 subset A/B, last (needs T1 and #409).
+Ports go first: they are bit-identical, cheap to gate, and the profile should see the ported tree.
 
 ## Plugins worth enabling
 
