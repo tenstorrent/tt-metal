@@ -6,11 +6,12 @@
 #   (main/pr id 4x8sp1tp0nl2_ring_is_fsdp0 = t48 id bh_4x8sp1tp0_ring); TT_DIT_CACHE_DIR unset, RUN_VBENCH=0 RUN_CLIP=0.
 # Usage: run428.sh <main|t48|pr> <fill|timed> [tag]. fill = cold run that fills the arm's JIT cache (step 560 s);
 # timed = warm run (step 400 s). A stall watchdog TERMs pytest's timeout when the log has not grown for 240 s.
+# pytest output also goes to stdout: the broker kills a job with no stdout for 300 s (job 884).
 # Everything stays in the broker's process group.
 set -o pipefail
 A=${1:?main|t48|pr}; M=${2:?fill|timed}; TAG=${3:-$M}; F=/var/tmp/fasth3; D=$F/t428; OUT=$D/out_${A}_$TAG
 use=$(df --output=pcent / | tail -1 | tr -dc 0-9); [ "$use" -le 88 ] || { echo "df / $use% > 88%"; exit 5; }
-gb=$(timeout 30 du -sxBG $F | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 450 ] || { echo "$F ${gb}G > 450G"; exit 5; }
+gb=$(timeout 30 du -sxBG $F 2>/dev/null | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 450 ] || { echo "$F ${gb}G > 450G"; exit 5; }
 case $A in
   main) WANT=3ba039aee20b946489dd863e5f04f808d072f8a9; ID=4x8sp1tp0nl2_ring_is_fsdp0;;
   pr)   WANT=2981ef5d2a9a41394689f68197d90e6ddea711c4; ID=4x8sp1tp0nl2_ring_is_fsdp0;;
@@ -41,7 +42,7 @@ for f in $W/ttnn/ttnn/_ttnn.so $LTX_CHECKPOINT $GEMMA_PATH $T; do
 done
 T0=$(date +%s)
 timeout --foreground -k 10 $LIM python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider --timeout=$PTO \
-  "$T::test_pipeline_distilled" -k $ID >> run.log 2>&1 & TP=$!
+  "$T::test_pipeline_distilled" -k $ID > >(tee -a run.log) 2>&1 & TP=$!
 # Stall watchdog: TERM the timeout (it forwards to pytest, KILL 10 s later) when run.log has not grown for 240 s.
 ( last=-1; idle=0
   while sleep 15; do
@@ -52,7 +53,6 @@ timeout --foreground -k 10 $LIM python -u -m pytest -c $W/pytest.ini --rootdir=$
 trap 'kill $WD $TP 2>/dev/null' EXIT
 wait $TP; rc=$?
 kill $WD 2>/dev/null
-tail -60 run.log
 echo "[t428] process wall $(( $(date +%s) - T0 )) s" | tee -a run.log
 echo "[t428] aiclk clamp lines: $(grep -c 'AICLK failed to settle' run.log)" | tee -a run.log
 md5sum *.mp4 2>/dev/null | tee -a run.log

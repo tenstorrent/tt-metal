@@ -39,6 +39,13 @@ env428.yaml, specs/*.txt, chain428.sh (g15blx02 driver: builds, then submits eac
   fill-main = blx01 job 884, submitted 08:11:55 UTC.
 - Pair 2 caveat: PR 60209 head 2981ef5d2a9 is based on main 14565689d1e (merge-base), not on 3ba039aee20, so pair 2's
   B also lacks/has main changes between those commits. Say so in the report.
+- fill-main job 884 (08:13:27-08:19:01 UTC): broker status 'hung' (exit 130, "no output for 300s"). Not a device hang:
+  run428.sh sent pytest output only to run.log, so the broker saw no stdout during the JIT compile (log shows kernels
+  compiling until 08:18:42). Broker's post-job fabric check 885 then failed (08:18:45 UTC) and the device went HELD
+  (degraded), job 888 hold; the live LTX worker's jobs 881-883 ran fine just before. Fix (run 1620): pytest output goes
+  to stdout via tee as well; du stderr silenced (it printed a vanishing file in another task's cache). Lint passes.
+- Chain pair1d (run 1620, `ttp detach t428-chain-pair1d`): fill-main fill-t48 A1-main B1-t48, queued behind smarton
+  jobs 886/887 (other FastH3 tasks) and the broker's recovery.
 
 ## Next step
 When chain.log ends with T428_CHAIN_DONE: if 0, write the pair-1 report (tables verbatim, B/A ratios), then start
