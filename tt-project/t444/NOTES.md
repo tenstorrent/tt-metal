@@ -14,3 +14,10 @@
 ## Next
 When chain.log has T444_CHAIN_DONE: cmp (../t435/cmp435.py, python_env python) per seed bf8nf vs bf16nf and
 bf16 vs bf16nf (files _2 = seed 0, _1001.._1004 = seeds 1-4); VBench on g15blx02 per arm; stills; judge visually.
+
+## Run 1646 (2026-10-12 02:50 PDT)
+- Chain detached (run folder 1646, t444chain.rc). bf8nf = blx01 job 906 (started 09:47Z).
+- Post driver detached (t444post.rc): waits for the chain, then cmp per seed (bf8nf vs bf16nf, bf16 vs bf16nf, bf8nf vs bf16)
+  and per-clip VBench on g15blx02 CPU (vb444.py, nice 15) -> t444/RESULTS.txt, last line T444_POST_DONE <rc>.
+- vb444.py smoke test on #435's bf16nf seed-10 clip: run folder 1646 vbtest.log.
+- Next on wake: read RESULTS.txt, view stills out/still_bf8nf_vs_bf16nf_s*_f72.png, verdict.
