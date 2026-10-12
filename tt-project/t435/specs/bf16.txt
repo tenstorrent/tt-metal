@@ -1,0 +1,8 @@
+ID=t435-bf16
+TASK=t435
+WORKDIR=/var/tmp/fasth3/t435
+ENV=/var/tmp/fasth3/t435/env435.yaml
+CONFIG=ltx23-e2e-8p3-main-bf16
+TIMEOUT=600
+CMD=bash /var/tmp/fasth3/t435/run435.sh main fill bf16 bf16
+NEEDS=/var/tmp/fasth3/t428/main/ttnn/ttnn/_ttnn.so,/var/tmp/fasth3/models/ltx-checkpoints/ltx-2.3-22b-distilled-1.1.safetensors
