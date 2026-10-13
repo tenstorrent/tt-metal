@@ -83,6 +83,28 @@ def run_attention(m, cfg, x):
     return out
 
 
+# -------------------------------------------------------------------------------------- QSA indexer
+def qsa_indexer(cfg, seed=0, layer_idx=3):
+    torch.manual_seed(seed)
+    m = hf.Qwen4ExpTextQSAIndexer(cfg, layer_idx=layer_idx)
+    with torch.no_grad():  # zero-centred (1 + w) norms start at 0: perturb them
+        m.q_layernorm.weight.normal_(0, 0.1)
+        m.k_layernorm.weight.normal_(0, 0.1)
+    return _bf16_weights(m)
+
+
+@torch.no_grad()
+def run_qsa_indexer(m, cfg, x):
+    """QSA selection over x [B, T, H] at positions 0..T-1 -> bool mask [B, 1, T, T] (True = visible).
+    Equals the causal mask while every query sees at most indexer_budget // indexer_compress_ratio blocks."""
+    B, T, _ = x.shape
+    x = x.float()
+    pos = torch.arange(T)[None, None].expand(3, B, T)
+    cos, sin = hf.Qwen4ExpTextRotaryEmbedding(cfg)(x, pos)
+    causal = torch.ones(T, T, dtype=torch.bool).tril()[None, None].expand(B, 1, T, T)
+    return m(x, (cos, sin), causal, None)
+
+
 # ---------------------------------------------------------------------------------------------- MoE
 def moe(cfg, seed=0):
     torch.manual_seed(seed)
