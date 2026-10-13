@@ -1,0 +1,143 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Flash-Next decoder layer on Galaxy (8, 4) vs the official HF Qwen4ExpTextDecoderLayer
+(random weights, real Flash-Next dims except 64 experts).
+
+Two layers: 0 (GDN) and 3 (gated attention). Each test checks a prefill, then QWEN38_DECODE_STEPS single-token
+decode steps from its state (0: prefill only). Each mesh row gets its own residual streams; every chip must match
+its row's reference, for the new residual and for the layer's update alone (new - old residual): the update is a
+few percent of the residual, so the residual PCC on its own would hide a broken block.
+
+Reference vs device: the HF reference is ONE causal pass over the whole sequence (prefill + decode tokens) with no
+cache, while the TT layer runs stateful: a prefill, then one token per decode step from the state the previous
+step left (GDN recurrent and conv state or the attention KV cache). Causality makes the full-pass output at
+position t the exact target for decode step t, so every decode step checks the carried state; with
+QWEN38_DECODE_STEPS >= 2 that includes state written by the decode path itself, not only by the prefill.
+
+The reference is computed when the test runs (no golden files).
+"""
+
+import os
+
+import pytest
+import torch
+
+import ttnn
+from models.demos.blackhole.qwen36.tt.attention.rope_tp import rot_mats_decode, rot_mats_prefill
+from models.demos.qwen38_flash_next.sim import ON_SIMULATOR
+from models.demos.qwen38_flash_next.tests import hf_reference as ref
+from models.demos.qwen38_flash_next.tests.galaxy import assert_rows_match, parametrize_galaxy, per_device, to_rows
+from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecoderLayer
+from models.demos.qwen38_flash_next.tt.model_config import Qwen38FlashNextModelArgs
+from models.tt_transformers.tt.ccl import TT_CCL
+
+PCC = 0.99
+N_EXPERTS = 64
+STREAM_SCALES = (0.5, 1.0, 2.0, 4.0)
+# Decoder layer per variant and its prefill length (GDN prefill runs in chunks of 128).
+LAYERS = {"gdn": (0, 128), "attention": (3, 64)}
+# Consecutive decode steps checked after the prefill (QWEN38_DECODE_STEPS; 0 checks the prefill only). The default
+# runs several, so the state each decode step writes is read by the next one.
+DECODE_STEPS = int(os.environ.get("QWEN38_DECODE_STEPS", "3"))
+# The SDPA kernel packs with L1 accumulation in its softmax row reductions regardless of the compute config, and
+# ttsim does not model it (Disable_pack_zero_flags): the attention layer runs on hardware only.
+VARIANTS = [
+    "gdn",
+    pytest.param(
+        "attention",
+        marks=pytest.mark.skipif(ON_SIMULATOR, reason="SDPA uses packer L1 accumulation, which ttsim does not model"),
+    ),
+]
+
+
+def _args(mesh_device):
+    os.environ.setdefault("HF_MODEL", "Qwen/Qwen3.8-Flash-Next")
+    args = Qwen38FlashNextModelArgs(mesh_device, max_batch_size=1, max_seq_len=256)
+    assert (args.tp, args.tp_axis, args.is_2d_tp) == (4, 1, True)
+    args.moe_num_experts = N_EXPERTS
+    return args
+
+
+def _inputs(rows, tokens, cfg, seed):
+    g = torch.Generator().manual_seed(seed)
+    scales = torch.tensor(STREAM_SCALES).repeat_interleave(cfg.hidden_size)
+    return (torch.randn(rows, tokens, cfg.hc_count * cfg.hidden_size, generator=g) * scales).to(torch.bfloat16)
+
+
+def _assert_same_bf16_weights(hf_layer, sd):
+    """Every HF parameter (attention / GDN, both hyper-connections, the whole MoE, the PLE) is bf16-rounded and
+    handed to the TT layer unchanged: sd holds exactly the values the HF reference runs with."""
+    for name, p in hf_layer.named_parameters():
+        assert name in sd, f"{name} is not passed to the TT layer"
+        assert sd[name].dtype == torch.bfloat16, f"{name}: passed as {sd[name].dtype}, expected bf16"
+        assert torch.equal(sd[name].float(), p.float()), f"{name}: HF runs with values that are not bf16-rounded"
+
+
+def _upload_rows(mesh_device, x):
+    """Upload x [rows, 1, N, 4H], one row per mesh row; check the rows differ and every chip holds its own row."""
+    for r in range(x.shape[0]):
+        for s in range(r + 1, x.shape[0]):
+            assert not torch.equal(x[r], x[s]), f"input rows {r} and {s} are identical"
+    x_tt = to_rows(mesh_device, x)
+    on_chip = per_device(mesh_device, x_tt)
+    for r in range(mesh_device.shape[0]):
+        for c in range(mesh_device.shape[1]):
+            assert torch.equal(on_chip[r, c], x[r, 0].float()), f"chip (row {r}, col {c}) does not hold row {r}'s input"
+    return x_tt
+
+
+def _check(mesh_device, out_tt, h, reference, what):
+    """New residual and the update alone, every chip vs its own row's reference."""
+    out = per_device(mesh_device, out_tt)
+    ttnn.deallocate(out_tt)
+    assert out.shape[-1] == h.shape[-1], f"{what}: residual width {out.shape[-1]} != {h.shape[-1]}"
+    full = assert_rows_match(out, reference, PCC, f"{what} residual")
+    update = assert_rows_match(out - h.float()[:, None], reference - h.float(), PCC, f"{what} update")
+    print(f"{what}: PCC residual {full:.6f}, update {update:.6f}")
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+# A whole layer takes ~55 min on the simulator (the GDN layer prefill), over run_sim.sh's default 30 min.
+@pytest.mark.timeout(5400)
+@pytest.mark.parametrize("variant", VARIANTS)
+def test_decoder_layer_matches_hf(mesh_device, variant):
+    layer_idx, seq_len = LAYERS[variant]
+    args = _args(mesh_device)
+    cfg = ref.text_config(num_experts=N_EXPERTS)
+    assert args.attention_type_list[layer_idx] == cfg.layer_types[layer_idx]
+    hf_layer = ref.decoder_layer(cfg, layer_idx)
+    sd = ref.state_dict(hf_layer)
+    _assert_same_bf16_weights(hf_layer, sd)
+    layer = Qwen38FlashNextDecoderLayer(mesh_device, args, sd, layer_idx, TT_CCL(mesh_device))
+    layer.reset_state()
+
+    h = _inputs(mesh_device.shape[0], seq_len + DECODE_STEPS, cfg, seed=layer_idx + 1)
+    # One causal pass gives the target of the prefill and of every decode step (see the module docstring).
+    reference = ref.run_decoder_layer(hf_layer, cfg, h)
+
+    rope = {}
+    if not layer.is_linear:
+        rope["cos"], rope["sin"] = rot_mats_prefill(mesh_device, args.rope_head_dim, seq_len, args.rope_theta)
+    h_tt = _upload_rows(mesh_device, h[:, None, :seq_len])
+    out = layer.forward(h_tt, mode="prefill", **rope)
+    ttnn.deallocate(h_tt)
+    _check(mesh_device, out, h[:, :seq_len], reference[:, :seq_len], f"layer {layer_idx} ({variant}) S={seq_len}")
+
+    for step in range(DECODE_STEPS):
+        t = seq_len + step
+        if not layer.is_linear:
+            pos = torch.tensor([t], dtype=torch.int32)
+            rope["cos"], rope["sin"] = rot_mats_decode(
+                mesh_device, args.rope_head_dim, args.max_seq_len, args.rope_theta, pos
+            )
+            rope["position_tensor"] = ttnn.from_torch(
+                pos, dtype=ttnn.int32, device=mesh_device, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device)
+            )
+        h_tt = _upload_rows(mesh_device, h[:, None, t : t + 1])
+        out = layer.forward(h_tt, mode="decode", **rope)
+        ttnn.deallocate(h_tt)
+        _check(
+            mesh_device, out, h[:, t : t + 1], reference[:, t : t + 1], f"layer {layer_idx} ({variant}) decode {step}"
+        )
+    print(f"layer {layer_idx} ({variant}): prefill S={seq_len} + {DECODE_STEPS} decode step(s) checked")
