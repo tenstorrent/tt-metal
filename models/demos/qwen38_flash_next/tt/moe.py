@@ -26,16 +26,16 @@ import torch
 import ttnn
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
 
-COMPUTE_HIFI2 = ttnn.WormholeComputeKernelConfig(
+COMPUTE_HIFI2 = ttnn.types.BlackholeComputeKernelConfig(
     math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=PACKER_L1_ACC
 )
 # Router logits decide the expert selection: keep them as exact as the matmul allows.
-COMPUTE_HIFI4 = ttnn.WormholeComputeKernelConfig(
+COMPUTE_HIFI4 = ttnn.types.BlackholeComputeKernelConfig(
     math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=PACKER_L1_ACC
 )
 
 # Router weights: exact exp, fp32 accumulation.
-COMPUTE_SOFTMAX_FP32 = ttnn.WormholeComputeKernelConfig(
+COMPUTE_SOFTMAX_FP32 = ttnn.types.BlackholeComputeKernelConfig(
     math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
 )
 
