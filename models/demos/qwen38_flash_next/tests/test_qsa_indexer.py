@@ -1,14 +1,27 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Host-only checks of the HF QSA indexer reference (tests/hf_reference.py) with Flash-Next dims.
+"""QSA indexer with Flash-Next dims (random weights) against the official HF Qwen4ExpTextQSAIndexer.
 
-Pins down what the device indexer must reproduce: the dense causal mask while a query sees at most
+Host tests pin down what the device indexer must reproduce: the dense causal mask while a query sees at most
 indexer_budget // indexer_compress_ratio complete blocks, and above that the top blocks plus the partial tail.
+Device tests (single chip) compare tt/qsa_indexer.py against that reference mask.
 """
+import os
+
 import pytest
 import torch
 
+import ttnn
+from models.demos.blackhole.qwen36.tt.attention.rope_tp import rot_mats_prefill
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
+from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy, per_device, to_rows
+from models.demos.qwen38_flash_next.tt.model_config import Qwen38FlashNextModelArgs
+from models.demos.qwen38_flash_next.tt.qsa_indexer import IndexerConfig, Qwen38QSAIndexer
+
+# A block selection is only defined up to ties: relu zeroes many scores, and when the top-k boundary falls on
+# tied (often zero) scores, HF and the device may keep different tied blocks, both correct. The device scores
+# are bf16, so blocks within SCORE_TOL (relative to the query's top score) of the boundary may also swap.
+SCORE_TOL = 0.01
 
 
 def _mask(seq_len, seed=0):
@@ -16,6 +29,25 @@ def _mask(seq_len, seed=0):
     torch.manual_seed(seed + 1)
     x = torch.randn(1, seq_len, cfg.hidden_size).to(torch.bfloat16)
     return cfg, ref.run_qsa_indexer(ref.qsa_indexer(cfg, seed), cfg, x)[0, 0]
+
+
+def _blocks(mask, ratio):
+    """Token mask [T, T] -> block mask [T, T / ratio] (a block is kept or dropped whole)."""
+    T = mask.shape[-1]
+    return mask[:, : T // ratio * ratio].view(T, T // ratio, ratio)[..., 0]
+
+
+def _selection_errors(kept_blocks, scores, k, tol=0.0):
+    """Blocks wrongly kept or dropped by a top-k selection, given the reference scores [T, n_blocks] (-inf =
+    not visible as a complete block). Per query, with s_k = its k-th largest score: every block above
+    s_k + tol must be kept, and no block below s_k - tol may be; tol is relative to the query's top score."""
+    sparse = torch.isfinite(scores).sum(-1) > k  # queries that drop blocks
+    s = scores[sparse]
+    kept = kept_blocks[sparse] & torch.isfinite(s)  # the partial tail block is always kept, it is not a choice
+    s_k = s.topk(k, dim=-1).values[:, -1:]
+    margin = tol * s.max(-1, keepdim=True).values
+    must, may = s > s_k + margin, s >= s_k - margin
+    return int(((must & ~kept) | (kept & ~may)).sum()), int(sparse.sum())
 
 
 def test_hf_qsa_indexer_is_causal_below_budget():
@@ -40,3 +72,101 @@ def test_hf_qsa_indexer_selects_top_blocks_and_tail(seq_len):
         assert row[blocks * ratio : visible].all(), f"query {t}: partial tail block not kept"
         per_block = row[: blocks * ratio].view(blocks, ratio)
         assert (per_block.all(-1) | ~per_block.any(-1)).all(), f"query {t}: a block is only partly selected"
+
+
+def test_hf_qsa_block_scores_reproduce_the_hf_selection():
+    """ref.qsa_block_scores (vectorised, used to judge the device selection) agrees with the HF per-query loop."""
+    seq_len = 2176
+    cfg = ref.text_config()
+    torch.manual_seed(1)
+    x = torch.randn(1, seq_len, cfg.hidden_size).to(torch.bfloat16)
+    m = ref.qsa_indexer(cfg)
+    hf_blocks = _blocks(ref.run_qsa_indexer(m, cfg, x)[0, 0], cfg.indexer_compress_ratio)
+    scores = ref.qsa_block_scores(m, cfg, x)[0]
+    errors, queries = _selection_errors(hf_blocks, scores, cfg.indexer_budget // cfg.indexer_compress_ratio)
+    assert queries > 0 and errors == 0, f"{errors} blocks differ from the HF selection beyond ties"
+
+
+# ------------------------------------------------------------------------------------------- device
+def _device_indexer(mesh_device, seq_len):
+    os.environ.setdefault("HF_MODEL", "Qwen/Qwen3.8-Flash-Next")
+    args = Qwen38FlashNextModelArgs(mesh_device, max_batch_size=1, max_seq_len=seq_len)
+    cfg = ref.text_config()
+    hf_indexer = ref.qsa_indexer(cfg)
+    indexer = Qwen38QSAIndexer(mesh_device, IndexerConfig.from_args(args), ref.state_dict(hf_indexer))
+    return args, cfg, hf_indexer, indexer
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("mesh_device", [(1, 1)], ids=["1x1"], indirect=True)
+# 2051: the longest T at the budget (last query: 512 complete blocks + 3 tail tokens).
+@pytest.mark.parametrize("seq_len", [128, 2048, 2051])
+def test_qsa_indexer_is_off_below_budget(mesh_device, seq_len):
+    args, _, _, indexer = _device_indexer(mesh_device, seq_len)
+    x = ttnn.from_torch(
+        torch.zeros(1, 1, seq_len, args.dim), device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT
+    )
+    assert indexer.forward_prefill(x, None, None) is None
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("mesh_device", [(1, 1)], ids=["1x1"], indirect=True)
+# 2176: the smallest T above the budget whose blocks fill whole tiles (544 blocks); 4096: 1024 blocks;
+# 2070: not tile aligned, padded to 2176 inside the indexer.
+@pytest.mark.parametrize("seq_len", [2176, 4096, 2070])
+def test_qsa_indexer_prefill_matches_hf(mesh_device, seq_len):
+    args, cfg, hf_indexer, indexer = _device_indexer(mesh_device, seq_len)
+    ratio = cfg.indexer_compress_ratio
+
+    torch.manual_seed(1)
+    x = torch.randn(1, seq_len, args.dim).to(torch.bfloat16)
+    reference = ref.run_qsa_indexer(hf_indexer, cfg, x)[0, 0]  # bool [T, T]
+
+    cos, sin = rot_mats_prefill(mesh_device, args.rope_head_dim, seq_len, args.rope_theta)
+    x_tt = ttnn.from_torch(x[None], device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+    mask = indexer.forward_prefill(x_tt, cos, sin)
+    kept = ttnn.to_torch(mask, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))[0, 0] == 0
+    _assert_selection_matches_hf(kept, reference, ref.qsa_block_scores(hf_indexer, cfg, x)[0], cfg, f"T={seq_len}")
+
+
+def _assert_selection_matches_hf(kept, reference, scores, cfg, what):
+    """kept / reference: bool token masks [T, T] (device / HF); scores: fp32 HF block scores [T, T / ratio]."""
+    T = kept.shape[-1]
+    ratio = cfg.indexer_compress_ratio
+    causal = torch.ones(T, T, dtype=torch.bool).tril()
+    assert not (kept & ~causal).any(), f"{what}: a query sees a future token"
+    assert torch.equal(kept.sum(-1), reference.sum(-1)), f"{what}: a query keeps a different number of tokens"
+
+    # Block selection, judged against the fp32 HF scores (a selection is only defined up to ties).
+    k = cfg.indexer_budget // ratio
+    kept_blocks, ref_blocks = _blocks(kept, ratio), _blocks(reference, ratio)
+    differ = int((kept_blocks != ref_blocks).sum())  # blocks kept by one side only (each swap counts twice)
+    exact_errors, queries = _selection_errors(kept_blocks, scores, k)
+    errors, _ = _selection_errors(kept_blocks, scores, k, SCORE_TOL)
+    print(
+        f"QSA indexer {what}, {queries} queries above the budget: {differ} blocks differ from HF, "
+        f"{exact_errors} of them not exact ties, {errors} beyond {SCORE_TOL:.0%} of the top score"
+    )
+    assert errors == 0, f"{what}: {errors} blocks kept/dropped against the HF scores beyond the bf16 tolerance"
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize("seq_len", [2176])
+def test_qsa_indexer_galaxy_prefill_matches_hf(mesh_device, seq_len):
+    """(8, 4) mesh: replicated indexer, each mesh row prefills its own sequence; every chip's mask must match
+    its row's HF selection. The indexer has no CCL, so the 4 chips of a row compute identical masks."""
+    args, cfg, hf_indexer, indexer = _device_indexer(mesh_device, seq_len)
+    rows = mesh_device.shape[0]
+
+    g = torch.Generator().manual_seed(1)
+    x = torch.randn(rows, seq_len, args.dim, generator=g).to(torch.bfloat16)
+    cos, sin = rot_mats_prefill(mesh_device, args.rope_head_dim, seq_len, args.rope_theta)
+    mask = indexer.forward_prefill(to_rows(mesh_device, x[:, None]), cos, sin)
+    kept = per_device(mesh_device, mask) == 0  # [rows, cols, T, T]
+
+    for r in range(rows):
+        reference = ref.run_qsa_indexer(hf_indexer, cfg, x[r : r + 1])[0, 0]
+        scores = ref.qsa_block_scores(hf_indexer, cfg, x[r : r + 1])[0]
+        for c in range(mesh_device.shape[1]):
+            _assert_selection_matches_hf(kept[r, c], reference, scores, cfg, f"T={seq_len} chip ({r}, {c})")

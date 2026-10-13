@@ -9,6 +9,7 @@ at the new positions of one full-sequence pass (equal to incremental decode for 
 
 import copy
 import functools
+import math
 import os
 from unittest import mock
 
@@ -82,7 +83,6 @@ def run_attention(m, cfg, x):
     out, _ = m(x, (cos, sin), mask)
     return out
 
-
 # -------------------------------------------------------------------------------------- QSA indexer
 def qsa_indexer(cfg, seed=0, layer_idx=3):
     torch.manual_seed(seed)
@@ -103,6 +103,27 @@ def run_qsa_indexer(m, cfg, x):
     cos, sin = hf.Qwen4ExpTextRotaryEmbedding(cfg)(x, pos)
     causal = torch.ones(T, T, dtype=torch.bool).tril()[None, None].expand(B, 1, T, T)
     return m(x, (cos, sin), causal, None)
+
+
+@torch.no_grad()
+def qsa_block_scores(m, cfg, x):
+    """fp32 block scores [B, T, T / ratio] of a causal prefill, vectorised from the HF indexer's per-query loop
+    (blocks are the same for every query: tokens ratio*b .. ratio*b + ratio-1). Entries of blocks a query
+    does not see complete are -inf, so top-k over a row is the HF block selection."""
+    B, T, _ = x.shape
+    x = x.float()
+    r, d = m.compress_ratio, m.index_head_dim
+    pos = torch.arange(T)[None, None].expand(3, B, T)
+    cos, sin = hf.Qwen4ExpTextRotaryEmbedding(cfg)(x, pos)
+    q, k = torch.split(m.index_qk_proj(x), [m.index_n_heads * d, d], dim=-1)
+    q = hf.apply_rotary_pos_emb(m.q_layernorm(q.reshape(B, T, -1, d)), cos=cos, sin=sin, unsqueeze_dim=2)
+    n = T // r * r  # tokens in complete blocks; a partial last block is never scored
+    blocks = m.k_layernorm(k[:, :n].reshape(B, T // r, r, d).mean(dim=2))  # [B, T / r, d]
+    cos, sin = cos[:, :n:r], sin[:, :n:r]  # each block's first position
+    blocks = hf.apply_rotary_pos_emb(blocks[:, :, None], cos=cos, sin=sin, unsqueeze_dim=2)[:, :, 0]
+    scores = torch.relu(torch.einsum("bthd,bnd->btnh", q, blocks)).sum(-1) / math.sqrt(d)
+    complete = r * torch.arange(T // r)[None] + (r - 1) <= torch.arange(T)[:, None]
+    return scores.masked_fill(~complete, float("-inf"))
 
 
 # ---------------------------------------------------------------------------------------------- MoE
