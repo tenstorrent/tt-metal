@@ -46,7 +46,7 @@ Legend: 🟢 fully supported · 🟡 supported with known issues / limitations �
 | YaRN 1M context | 🔴 |
 | Full model / demo / vLLM serving | 🔴 |
 
-[^attn]: Implemented; not testable on the simulator: the SDPA kernel packs with L1 accumulation in its softmax row reductions regardless of the compute config, which ttsim does not model (`Disable_pack_zero_flags`). `test_galaxy_decoder_layer.py` skips the attention layer there; `test_galaxy_gdn_attention.py::test_gated_attention_2d_tp_matches_hf` aborts the simulator.
+[^attn]: Implemented; not testable on the simulator: the SDPA kernel packs with L1 accumulation in its softmax row reductions regardless of the compute config, which ttsim does not model (`Disable_pack_zero_flags`). The attention tests are skipped there.
 [^layer]: `tt/decoder_layer.py` (`Qwen38FlashNextDecoderLayer`). Its decode steps and the attention layer have not run yet.
 [^qsa]: Without the QSA indexer, which is exact for contexts up to 2048 tokens (the indexer keeps every token below its budget).
 
