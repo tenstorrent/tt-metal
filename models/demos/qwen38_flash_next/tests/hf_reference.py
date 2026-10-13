@@ -113,3 +113,23 @@ def run_moe(m, x, indices=None):
     routed = m.experts(x, idx, w)
     shared = torch.sigmoid(m.shared_expert_gate(x)) * m.shared_expert(x)
     return routed + shared
+
+
+# ---------------------------------------------------------------------------------- hyper-connections
+def hyper_connection(cfg, seed=0, combine=True):
+    torch.manual_seed(seed)
+    m = hf.Qwen4ExpTextGatedResidual(cfg, use_combine=combine)
+    with torch.no_grad():  # zero-centred (1 + w) norm starts at 0: perturb it, per stream
+        m.hc_norm.weight.normal_(0, 0.1)
+    return _bf16_weights(m)
+
+
+@torch.no_grad()
+def run_hyper_connection(m, h, y=None):
+    """h [B, T, 4H], block output y [B, T, H] -> (block input [B, T, H], stream gains [B, T, 4], new residual
+    [B, T, 4H]); the final mixer (no injection) returns (block input, None, None)."""
+    if m.block_inject_weight is None:
+        return m(h.float()), None, None
+    x, hyper_input, inj = m(h.float())
+    post = hyper_input + (y.float().unsqueeze(-2) * inj.unsqueeze(-1)).flatten(-2)
+    return x, inj, post

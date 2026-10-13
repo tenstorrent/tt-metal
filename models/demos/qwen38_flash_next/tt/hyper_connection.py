@@ -1,0 +1,197 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Hyper-connections of Qwen3.8-Flash-Next on Blackhole Galaxy (mesh (8, 4)).
+
+Reference: HF Qwen4ExpTextGatedResidual. The residual stream is hc_count (4) parallel streams of hidden size H,
+kept concatenated as h [1, 1, N, 4H]. Every attention / MoE block is wrapped by one module:
+
+  pre:  x^ = per-stream RMSNorm(h) * (1 + w)
+        g  = sigmoid(W_up silu(W_down x^ / 4))           (W_down 4H -> 320, W_up 320 -> 4H)
+        x  = mean_s(g_s * x^_s)                           -> block input [N, H]
+        inj = 2 sigmoid(W_inj x^ / 4)                     (W_inj 4H -> 4: one gain per stream and token)
+  post: h_s = h_s + y * inj_s                              (y = block output [N, H]; h is the un-normed input)
+
+The final hyper_connection_mixer is the same module without W_inj; its x feeds lm_head. These modules replace
+the input / post-attention / final RMSNorms of the Qwen3.5 skeleton.
+
+Device form (exact rewrites of the above, all scale factors are powers of two):
+- The norm scale is (1 + w) / 4, which absorbs both "/ 4" and the mean (a sum of the scaled streams).
+- W_down and W_inj share one matmul: W_di [4H, 352] = [W_down^T | W_inj^T | 0], split at tile boundaries.
+- The per-stream gains are expanded to [N, 4H] by a matmul with E [32, 4H] (E[s, sH:(s+1)H] = 2, other rows 0),
+  which also applies the factor 2; the zero-padded inject columns hit zero rows of E.
+
+Layout: activations replicated on the 4 columns of a mesh row (each row holds its own tokens), as for the
+GDN / attention / MoE blocks; weights replicated on all 32 chips. Same code for prefill (N = S) and decode
+(N = users).
+"""
+from pathlib import Path
+
+import torch
+
+import ttnn
+from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
+
+TILE = ttnn.TILE_SIZE
+
+# The down projection contracts over 4H = 10240: fp32 accumulation, full fidelity.
+COMPUTE_HIFI4 = ttnn.types.BlackholeComputeKernelConfig(
+    math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=PACKER_L1_ACC
+)
+
+
+def expand_streams(x, hc_count):
+    """Embedding output [1, 1, N, H] -> initial residual [1, 1, N, hc_count * H] (every stream a copy)."""
+    return ttnn.repeat(x, ttnn.Shape((1, 1, 1, hc_count)))
+
+
+class HyperConnection:
+    def __init__(self, mesh, hidden, hc_count, hc_lowrank, sd, eps=1e-6, combine=True, cache_dir=None):
+        """sd: HF weights relative to the module (hc_norm.weight, input_mix_weight_down.weight,
+        input_mix_weight_up.weight and, with combine, block_inject_weight.weight); a lazy mapping is read only
+        for uncached weights. combine=False builds the final hyper_connection_mixer (no injection).
+        cache_dir: device-weight cache directory (e.g. args.layer_cache_dir(i) / "attn_hyper_connection")."""
+        self.mesh = mesh
+        self.hidden = hidden
+        self.hc_count = hc_count
+        self.lowrank = hc_lowrank
+        self.eps = eps
+        self.combine = combine
+        if hidden % TILE != 0 or hc_lowrank % TILE != 0:
+            raise ValueError(f"hidden {hidden} and hc_lowrank {hc_lowrank} must be tile multiples")
+        if hc_count > TILE:
+            raise ValueError(f"hc_count {hc_count} does not fit one tile of inject columns")
+        width = hc_count * hidden
+        self.di_width = hc_lowrank + (TILE if combine else 0)
+        replicate = ttnn.ReplicateTensorToMesh(mesh)
+        cache_dir = None if cache_dir is None else Path(cache_dir)
+
+        def cached(name, dtype):
+            if cache_dir is None:
+                return False
+            return Path(f"{cache_dir / name}_dtype_{dtype.name}_layout_TILE.tensorbin").is_file()
+
+        def put(make, name, dtype=ttnn.bfloat16):
+            # make() builds the host tensor from the checkpoint; it is not called when the device cache exists.
+            def as_tensor(t):
+                return ttnn.as_tensor(
+                    t,
+                    dtype=dtype,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=mesh,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    mesh_mapper=replicate,
+                    cache_file_name=None if cache_dir is None else str(cache_dir / name),
+                )
+
+            if cached(name, dtype):
+                try:
+                    return as_tensor(None)
+                except Exception:  # unreadable cache file: as_tensor falls back to dumping None, rebuild below
+                    pass
+            return as_tensor(make().contiguous())
+
+        def norm_scale(s):
+            w = sd["hc_norm.weight"].float().view(hc_count, hidden)[s]
+            return ((1.0 + w) / hc_count)[None, None, None]  # [1, 1, 1, H]
+
+        # fp32: 1 + w needs more mantissa bits than bf16 has (HF computes it in fp32 from the bf16 weight).
+        self.norm_scale = [put(lambda s=s: norm_scale(s), f"hc_norm_{s}", dtype=ttnn.float32) for s in range(hc_count)]
+
+        def w_di():
+            w = torch.zeros(width, self.di_width)
+            w[:, :hc_lowrank] = sd["input_mix_weight_down.weight"].float().T
+            if combine:
+                w[:, hc_lowrank : hc_lowrank + hc_count] = sd["block_inject_weight.weight"].float().T
+            return w[None, None]
+
+        # The width differs with combine: separate cache names, so a mixer never loads a combine cache.
+        self.w_di = put(w_di, "mix_down_inject" if combine else "mix_down")  # [1, 1, 4H, 320 (+32)]
+        self.w_up = put(lambda: sd["input_mix_weight_up.weight"].float().T[None, None], "mix_up")  # [1, 1, 320, 4H]
+
+        if combine:
+
+            def expand():
+                e = torch.zeros(TILE, width)
+                for s in range(hc_count):
+                    e[s, s * hidden : (s + 1) * hidden] = 2.0
+                return e[None, None]
+
+            self.inject_expand = put(expand, "inject_expand")  # [1, 1, 32, 4H]
+
+    def _stream(self, t, s):
+        n = t.shape[-2]
+        return ttnn.slice(t, (0, 0, 0, s * self.hidden), (1, 1, n, (s + 1) * self.hidden))
+
+    def _mix(self, h):
+        """h [1, 1, N, 4H] -> (block input x [1, 1, N, H], down/inject projection [1, 1, N, 320 (+32)])."""
+        normed = []
+        for s in range(self.hc_count):
+            hs = self._stream(h, s)
+            ns = ttnn.rms_norm(hs, epsilon=self.eps, compute_kernel_config=COMPUTE_HIFI4)
+            ttnn.deallocate(hs)
+            normed.append(ttnn.multiply(ns, self.norm_scale[s], dtype=ttnn.bfloat16))
+            ttnn.deallocate(ns)
+        xn = ttnn.concat(normed, dim=-1)
+        for t in normed:
+            ttnn.deallocate(t)
+
+        di = ttnn.linear(xn, self.w_di, compute_kernel_config=COMPUTE_HIFI4, dtype=ttnn.float32)
+        n = di.shape[-2]
+        down = ttnn.slice(di, (0, 0, 0, 0), (1, 1, n, self.lowrank)) if self.combine else di
+        act_fp32 = ttnn.silu(down)
+        if self.combine:
+            ttnn.deallocate(down)
+        act = ttnn.typecast(act_fp32, ttnn.bfloat16)
+        ttnn.deallocate(act_fp32)
+        up = ttnn.linear(act, self.w_up, compute_kernel_config=COMPUTE_HIFI4)
+        ttnn.deallocate(act)
+        gate = ttnn.sigmoid(up)
+        ttnn.deallocate(up)
+        gated = ttnn.multiply(gate, xn)
+        ttnn.deallocate(gate)
+        ttnn.deallocate(xn)
+
+        # Sum of the streams accumulated in fp32 (HF takes the mean in fp32), rounded to bf16 once.
+        x = self._stream(gated, 0)
+        for s in range(1, self.hc_count):
+            xs = self._stream(gated, s)
+            x_next = ttnn.add(x, xs, dtype=ttnn.float32)
+            ttnn.deallocate(x)
+            ttnn.deallocate(xs)
+            x = x_next
+        ttnn.deallocate(gated)
+        x_bf16 = ttnn.typecast(x, ttnn.bfloat16)
+        ttnn.deallocate(x)
+        return x_bf16, di
+
+    def forward_pre(self, h):
+        """h [1, 1, N, 4H] -> (block input x [1, 1, N, H], gains [1, 1, N, 32]: sigmoid of the inject logits in
+        columns 0..hc_count-1, padding after; forward_post applies the factor 2)."""
+        assert self.combine, "the final mixer has no injection: use mix()"
+        x, di = self._mix(h)
+        n = di.shape[-2]
+        inj = ttnn.slice(di, (0, 0, 0, self.lowrank), (1, 1, n, self.di_width))
+        ttnn.deallocate(di)
+        gains_fp32 = ttnn.sigmoid(inj)
+        ttnn.deallocate(inj)
+        gains = ttnn.typecast(gains_fp32, ttnn.bfloat16)
+        ttnn.deallocate(gains_fp32)
+        return x, gains
+
+    def forward_post(self, h, y, gains):
+        """h [1, 1, N, 4H], block output y [1, 1, N, H], gains from forward_pre -> new residual [1, 1, N, 4H]."""
+        assert self.combine, "the final mixer has no injection: use mix()"
+        inj = ttnn.linear(gains, self.inject_expand, compute_kernel_config=COMPUTE_HIFI4)  # 2 sigmoid(.) per stream
+        y_streams = ttnn.repeat(y, ttnn.Shape((1, 1, 1, self.hc_count)))
+        update = ttnn.multiply(y_streams, inj)
+        ttnn.deallocate(y_streams)
+        ttnn.deallocate(inj)
+        out = ttnn.add(h, update)
+        ttnn.deallocate(update)
+        return out
+
+    def mix(self, h):
+        """Final hyper_connection_mixer: h [1, 1, N, 4H] -> [1, 1, N, H] (the lm_head input)."""
+        x, di = self._mix(h)
+        ttnn.deallocate(di)
+        return x
