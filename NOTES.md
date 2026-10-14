@@ -88,3 +88,17 @@ gated on one standard e2e per push (user update 2026-10-14). Requires: every t48
 - Next step: when chain496b ends, read t496/chain496.log and run_try2.log.
   - On pass: check the md5 against df83c3e0 and quote the timing table. Then cherry-pick 0b015d1a794 onto 1c5a2127400 to get X. Fetch, check that origin/ltx-rt is still f6547442b30, then `git push origin X:refs/heads/ltx-rt` and push X to ttp/ltx-rt-next-496.
   - If 632 also dies the same way, that is the second drop in a row for this config on g15blx02: skip the box and hand off.
+
+# Run 1860 (2026-10-14 03:43 PDT)
+- Job 632 was NOT a drop: it died 0.1 s in on run496.sh's own guard ('[t496] tree differs from 1c5a2127400'), because
+  the worktree carries the test-only fix 0b015d1a794. Drop count for this config on g15blx02 stays at 1 (job 630).
+  After 632 the broker again held the device degraded (gate/post-job fabric), recovery hold job 645.
+- Push head built: local branch ttp/ltx-rt-next-496 = 762cb541151 = 1c5a2127400 + 0b015d1a794 (same tree change,
+  made with commit-tree; author kept). Code tree of worktree HEAD == 762cb541151 (notes excluded). No rebuild needed
+  (only a Python test file differs from the built tree).
+- origin/ltx-rt still f6547442b30; origin ttp/t48-ltx25-integrated still 1c5a2127400 (local t48 ref is stale at a9898c4c850).
+- run496.sh WANT=762cb541151; chain496.sh now one try, step smoke.3 (a second drop = skip the box per the rule).
+  Relaunched: ttp detach chain496c (run 1860). Waits for fasth3-box-health g15blx02 before submitting.
+- NEXT: when chain496c ends, read t496/chain496.log and t496/run_job<ID>.log. On PASS + md5 df83c3e0...: quote timing,
+  extract a still (frame 72), git fetch; if origin/ltx-rt == f6547442b30: git push origin 762cb541151:refs/heads/ltx-rt
+  and 762cb541151:refs/heads/ttp/ltx-rt-next-496. On a second drop: hand off (skip g15blx02; blx01/blx03 down to ~10-17).
