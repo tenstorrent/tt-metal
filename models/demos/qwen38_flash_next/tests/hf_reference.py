@@ -133,3 +133,31 @@ def run_hyper_connection(m, h, y=None):
     x, hyper_input, inj = m(h.float())
     post = hyper_input + (y.float().unsqueeze(-2) * inj.unsqueeze(-1)).flatten(-2)
     return x, inj, post
+
+
+# ---------------------------------------------------------------------------------------------- PLE
+def ple(cfg, seed=0, layer_idx=None, ple_layer_index=0):
+    """Build the official HF Qwen3.8 Flash-Next PLE reference."""
+    if layer_idx is None:
+        # HF configuration stores PLE layer IDs as 1-based indices.
+        layer_idx = cfg.ple_layer_ids[ple_layer_index] - 1
+
+    torch.manual_seed(seed)
+    m = hf.Qwen4ExpTextPLELayer(
+        cfg,
+        layer_idx=layer_idx,
+        ple_layer_index=ple_layer_index,
+    )
+    return _bf16_weights(m)
+
+
+# -------------------------------------------------------------------------------------------- n-gram
+def ngram(cfg, seed=0, layer_idx=0):
+    """Build the official HF Qwen3.8 Flash-Next n-gram embedding reference."""
+    torch.manual_seed(seed)
+    m = hf.Qwen4ExpTextNGramEmbedding(
+        cfg,
+        embedding_dim=cfg.ple_embed_dim,
+        layer_idx=layer_idx,
+    )
+    return _bf16_weights(m)
