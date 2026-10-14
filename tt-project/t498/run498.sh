@@ -17,6 +17,8 @@ export LD_LIBRARY_PATH=$B/build_Release/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 export TT_METAL_HOME=$B PYTHONPATH=$W:$B/ttnn:$B/tools:$D/plug PYTHONDONTWRITEBYTECODE=1 TT_METAL_CACHE=$D/jit
 export LTX_VERSION=2.5 LTX25_DIFFVAE=0 RUN_VBENCH=0 RUN_CLIP=0 LTX_OUT_DIR=$OUT
 export LTX25_VIDEO_VAE=/home/sulphur/hf/hub/models--Lightricks--LTX-2.3/snapshots/76730e634e70a28f4e8d51f5e29c08e40e2d8e74/ltx-2.3-22b-distilled-1.1.safetensors
+# the test's skip gate checks the 2.3 checkpoint even for LTX_VERSION=2.5 (the 2.5 branch does not read it)
+export LTX_CHECKPOINT=$LTX25_VIDEO_VAE
 unset TT_DIT_CACHE_DIR LTX25_ROOT LTX25_TEXT_ENCODER_PATH LTX_FUSE_GATE_ON_DEVICE LTX_QUANT LTX_QUANT_ACTIVATIONS LTX_QUALITY \
   LTX_FAST LTX_S1_SIGMAS LTX_S2_SIGMAS LTX_TRACED LTX_ITER_ENV NO_PROMPT SEED RUN_WARMUP PROMPT OUTPUT_PATH LTX_E2E_SEEDS \
   LTX_E2E_EXTRA_REPLAYS LTX_FRESH_PROMPTS LTX25_TEXT_STACK NUM_FRAMES HEIGHT WIDTH FPS DIFFVAE_SLAB_FRAMES
@@ -33,5 +35,6 @@ timeout --foreground -k 10 580 python -u -m pytest -c $W/pytest.ini --rootdir=$W
 echo "[t498] process wall $(( $(date +%s) - T0 )) s" | tee -a run.log
 for mp4 in ltx_av_fast_*.mp4; do [ -e "$mp4" ] && ffmpeg -loglevel error -y -ss 3 -i "$mp4" -frames:v 1 "${mp4%.mp4}_t3s.png"; done
 md5sum ltx_av_fast_*.mp4 2>/dev/null | tee -a run.log
+[ "$rc" = 0 ] && ! grep -qE "^=+ 1 passed" run.log && { echo "[t498] test did not pass (skipped?)" | tee -a run.log; rc=6; }
 echo "T498_EXIT=$rc" | tee -a run.log
 exit $rc

@@ -64,3 +64,13 @@ State at 2026-10-14 03:33 PDT (run 1858, split for context size):
 - g15blx02 broker mid-recovery (fabric unverified, ledger change #53 open by trays).
 - chain498 relaunched resumable (run 1882 chain498.rc/log); it adopts 672, then runs arm new.
 - Next on wake: same as "Next (on wake)" above (cmp498.py, stills, then land).
+
+## State at 2026-10-14 09:40 PDT (run 1883)
+- Jobs 672 (old) and 771 (new) "completed" but the test SKIPPED: its skip gate checks the 2.3 checkpoint
+  (default_ltx_checkpoint) even for LTX_VERSION=2.5, and run498.sh did not set LTX_CHECKPOINT. No A/B data.
+- Fix: run498.sh exports LTX_CHECKPOINT=$LTX25_VIDEO_VAE (gate only; the 2.5 branch does not read it) and
+  exits 6 unless pytest prints "1 passed". chain498 treats 6 as no-retry.
+- Old state/log kept as t498/chain498.{state,log}.skip1. Chain relaunched (run 1883, resumable): old.1 = job 773, then new.
+- Cold JIT (t498/jit empty) and no weight cache: first arm may hit 600 s; chain gives 3 tries per arm.
+- Next on wake: cmp498.py with the python_env python (system python3 has no torch):
+  /home/smarton/fasth3/tt-metal/python_env/bin/python tt-project/t498/cmp498.py

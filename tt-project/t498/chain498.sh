@@ -19,7 +19,7 @@ for arm in old new; do
     for _ in $(seq 120); do timeout 120 fasth3-box-health g15blx02 >> $CHAIN_LOG 2>&1 && break; sleep 60; done
     chain_job $arm.$t tt-device-mcp run-bg -w $D -e $D/env498.yaml -t 600 "bash $D/run498.sh $arm" && break || true
     cp $D/out_$arm/run.log $D/run_${arm}_try$t.log 2>/dev/null || true
-    grep -qE 'T498_EXIT=(3|5)$' $D/out_$arm/run.log 2>/dev/null && break  # our guard: no retry (a cold-JIT timeout gets one warm rerun)
+    grep -qE 'T498_EXIT=(3|5|6)$' $D/out_$arm/run.log 2>/dev/null && break  # our guard: no retry (a cold-JIT timeout gets one warm rerun)
   done
   [ "$CHAIN_JOB_EXIT" = 0 ]
 done
