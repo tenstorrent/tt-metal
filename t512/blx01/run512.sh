@@ -1,5 +1,5 @@
 #!/bin/bash
-# t512 on blx01, PR 60209 head 2981ef5d2a9 + t512 commits (tree in want_tree), 4x8 mesh.
+# t512 on blx01, 73feec17564 (PR 60209 head 2981ef5d2a9 + t509 code commits), git-archive build, 4x8 mesh.
 # Usage: run512.sh <unit|e2e> <tag>.
 #   unit = models/tt_dit/tests/models/ltx/test_yuv_export_ltx.py (T=145 export vs 32-frame chunks: bytes + timing).
 #   e2e  = the repo's standard LTX-2.3 e2e test, unmodified: test_pipeline_ltx_distilled.py::test_pipeline_distilled
@@ -19,7 +19,7 @@ esac
 PTO=$((LIM - 10))
 rm -rf $OUT; mkdir -p $OUT $D/tmp
 export HOME=$F/home XDG_CACHE_HOME=$F/home/.cache TMPDIR=$D/tmp TORCH_HOME=$F/home/.cache/torch HF_HOME=/home/sulphur/hf
-source $F/t48/python_env/bin/activate
+source $F/t460/python_env/bin/activate
 export TT_METAL_HOME=$W PYTHONPATH=$W:$W/ttnn:$W/tools HF_HUB_OFFLINE=1 TT_METAL_CACHE=$D/jit-pr
 export LTX_CHECKPOINT=$F/models/ltx-checkpoints/ltx-2.3-22b-distilled-1.1.safetensors
 export GEMMA_PATH=$F/models/gemma-3-12b-it-qat-q4_0-unquantized
@@ -30,12 +30,11 @@ unset TT_DIT_CACHE_DIR LTX_FUSE_GATE_ON_DEVICE LTX_QUANT LTX_QUANT_ACTIVATIONS L
 export RUN_CLIP=0 RUN_VBENCH=0 LTX_OUT_DIR=$OUT
 [ $M = e2e ] && export SEED=0
 cd $OUT || exit 3
-TREE=$(git -C $W rev-parse HEAD^{tree} 2>/dev/null)
-{ echo "[t512] mode=$M host=$(hostname) commit=$(git -C $W rev-parse HEAD) tree=$TREE dirty=$(git -C $W status --porcelain -uno | wc -l) $(date -u '+%F %T') UTC"
-  git -C $W log --oneline -3
+TREE=$(cat $W/COMMIT 2>/dev/null)
+{ echo "[t512] mode=$M host=$(hostname) commit=$TREE (git archive build) $(date -u '+%F %T') UTC"
   echo "[t512] cmd: python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider --timeout=$PTO $SEL"
   env | grep -E '^(T446_|VBENCH_|LTX_|TT_|HF_|GEMMA|NUM_FRAMES|HEIGHT|WIDTH|FPS|SEED|RUN_|NO_PROMPT|PYTHONPATH)' | sort; } | tee run.log
-[ "$TREE" = "$(cat $D/want_tree)" ] || { echo "wrong tree $TREE" | tee -a run.log; exit 3; }
+[ "$TREE" = 73feec175647b27a10818c4d8efd4b1212e9b092 ] || { echo "wrong commit $TREE" | tee -a run.log; exit 3; }
 for f in $W/ttnn/ttnn/_ttnn.so $LTX_CHECKPOINT $GEMMA_PATH $T; do
   [ -r $f ] || { echo "missing $f" | tee -a run.log; exit 3; }
 done
