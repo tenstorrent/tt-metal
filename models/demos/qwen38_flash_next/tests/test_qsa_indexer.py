@@ -4,7 +4,7 @@
 
 Host tests pin down what the device indexer must reproduce: the dense causal mask while a query sees at most
 indexer_budget // indexer_compress_ratio complete blocks, and above that the top blocks plus the partial tail.
-Device tests (single chip) compare tt/qsa_indexer.py against that reference mask.
+Device tests (single chip, then the 8x4 Galaxy) compare tt/qsa_indexer.py against that reference mask.
 """
 import os
 
@@ -50,13 +50,14 @@ def _selection_errors(kept_blocks, scores, k, tol=0.0):
     return int(((must & ~kept) | (kept & ~may)).sum()), int(sparse.sum())
 
 
-def test_hf_qsa_indexer_is_causal_below_budget():
-    seq_len = 2051  # last query: 512 complete blocks + 3 tail tokens
+# 2051: the longest T at the budget (last query: 512 complete blocks + 3 tail tokens).
+@pytest.mark.parametrize("seq_len", [128, 2048, 2051])
+def test_hf_qsa_indexer_is_causal_below_budget(seq_len):
     _, mask = _mask(seq_len)
     assert torch.equal(mask, torch.ones(seq_len, seq_len, dtype=torch.bool).tril())
 
 
-@pytest.mark.parametrize("seq_len", [4096])
+@pytest.mark.parametrize("seq_len", [2070, 2176, 4096])
 def test_hf_qsa_indexer_selects_top_blocks_and_tail(seq_len):
     cfg, mask = _mask(seq_len)
     ratio = cfg.indexer_compress_ratio
@@ -152,7 +153,16 @@ def _assert_selection_matches_hf(kept, reference, scores, cfg, what):
 
 @torch.no_grad()
 @parametrize_galaxy()
-@pytest.mark.parametrize("seq_len", [2176])
+@pytest.mark.parametrize("seq_len", [128, 2048, 2051])
+def test_qsa_indexer_galaxy_is_off_below_budget(mesh_device, seq_len):
+    args, _, _, indexer = _device_indexer(mesh_device, seq_len)
+    x = torch.zeros(mesh_device.shape[0], 1, seq_len, args.dim)
+    assert indexer.forward_prefill(to_rows(mesh_device, x), None, None) is None
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize("seq_len", [2176, 2070, 4096])
 def test_qsa_indexer_galaxy_prefill_matches_hf(mesh_device, seq_len):
     """(8, 4) mesh: replicated indexer, each mesh row prefills its own sequence; every chip's mask must match
     its row's HF selection. The indexer has no CCL, so the 4 chips of a row compute identical masks."""
