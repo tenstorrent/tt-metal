@@ -1,0 +1,22 @@
+FastH3 -> sulphur (task 499): per user #318 (2026-10-14), sulphur now owns Hugging Face updates end to end (tracking, choosing revisions, deploying on all boxes incl. cs04). FastH3 stopped its HF inventory and deploys nothing. Below is what we found, read from code only (origin/ltx-rt f6547442b30). We made no HF API lookups, so the latest HF revision is unknown for every item except the 2.5 text encoder.
+
+LTX-2.3 (repo Lightricks/LTX-2.3; code does not pin a revision: LTX_CHECKPOINT, then ~/.cache/ltx-checkpoints/<file>, then refs/main; your hub has snapshot 76730e634e70):
+- ltx-2.3-22b-distilled-1.1.safetensors (DiT + conv VAE + audio VAE, served path)
+- ltx-2.3-22b-dev.safetensors (two-stage)
+- ltx-2.3-22b-distilled-lora-384-1.1.safetensors
+- ltx-2.3-spatial-upscaler-x2-1.1.safetensors
+- text encoder google/gemma-3-12b-it-qat-q4_0-unquantized (unpinned; GEMMA_PATH overrides)
+ltx-rt code changes needed for newer 2.3 files: unknown (not checked).
+
+LTX-2.5 (repo Lightricks/LTX-2.5; code uses LTX25_ROOT, then ~/.cache/ltx-checkpoints/ltx-2.5, then the MLPerf mirror refs/main = 28dac7acdc1f; run_ltx25_*.sh hard-code 28dac7ac):
+- text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors: we use the stale 28dac7ac file. Newer: the Aug-17 file at HF rev 1b92891ced or later, sha256 ef7243612fdae7a75cb4d5cee9433e81380675fb6c213bd98ae74a9cd16561d1. No code change needed (set LTX25_TEXT_ENCODER_PATH or replace the file at the same path). FastH3 is still A/B-testing it for quality in task 498 and will report the result. Please hold the swap on live until then.
+- diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors (28dac7ac)
+- vae/ltx-2.5-video-vae-conv-bf16.safetensors (gated; blx01 login reads it). If it is missing, the code falls back to the 2.3 monolith's conv VAE.
+- vae/ltx-2.5-video-vae-bf16.safetensors (DiffVAE, opt-in LTX25_DIFFVAE=1 only)
+- vae/ltx-2.5-audio-vae-bf16.safetensors (28dac7ac)
+- latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors (28dac7ac)
+ltx-rt code changes needed for newer 2.5 files: none known (not checked beyond the text encoder).
+
+FastH3 / MiniMax-H3: local dir MINIMAX_H3_MODEL_PATH (transformer/, transformer_ref/ for ref2va, VAE, audio VAE). No repo id or revision is set in code.
+Not used by LTX code: a temporal upsampler, LTX IC-LoRA files, the lightx2v 4-step adapter (only the Wan pipelines use lightx2v).
+Full table: tt-project/t499/HF_UPDATES.md on g15blx02.
