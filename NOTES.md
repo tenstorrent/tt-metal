@@ -102,3 +102,12 @@ gated on one standard e2e per push (user update 2026-10-14). Requires: every t48
 - NEXT: when chain496c ends, read t496/chain496.log and t496/run_job<ID>.log. On PASS + md5 df83c3e0...: quote timing,
   extract a still (frame 72), git fetch; if origin/ltx-rt == f6547442b30: git push origin 762cb541151:refs/heads/ltx-rt
   and 762cb541151:refs/heads/ttp/ltx-rt-next-496. On a second drop: hand off (skip g15blx02; blx01/blx03 down to ~10-17).
+
+# Run 1871 (2026-10-14 04:25 PDT, after host reboot 04:22 PDT)
+- Broker job 657 (smoke.3, run496.sh at 762cb541151) survived the reboot, still queued (#1) behind a broker
+  degraded hold (gate/startup, fabric unverified; #536 recovery). Not a drop: it never started.
+- chain496c died with the reboot; relaunched the same driver as chain496d (run 1871): it adopts job 657 from
+  chain496.state, no duplicate submitted.
+- origin/ltx-rt still f6547442b30, origin t48 still 1c5a2127400. 63e54d98036 (conv-VAE loader, sulphur #923) is an
+  ancestor of 762cb541151, so it is in the push.
+- NEXT unchanged (see run 1860).
