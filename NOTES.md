@@ -124,3 +124,17 @@ gated on one standard e2e per push (user update 2026-10-14). Requires: every t48
   (1/32 chips off the bus), blx03 out until tray 2 is replaced. Nothing pushed; origin/ltx-rt still f6547442b30.
 - NEXT (when blx01 or blx03 passes fasth3-box-health): port run496.sh to that box (build 762cb541151 there under
   ~/fasth3 or /var/tmp/fasth3, weights from that box's cache), one broker job via chainlib, then push per run 1860 NEXT.
+
+## Run 1887 (2026-10-14, ~10:50 PDT): smoke moved to exabox
+- All three blx boxes in known outages (coordinator 10:34 PDT); g15blx02 skipped for this config after 2 drops.
+- Drivers in tt-project/t496x/ (copied to exabox-login:/data/smarton/fasth3/t496/): stage496.sh (worktree of 762cb541151
+  at t496/src from t496.bundle, submodules, graphviz into t496/pydeps), build496.sbatch (no device),
+  run496x.sbatch + e2e496.sh (weights copied from /mnt/models NFS to node-local /home/smarton/fasth3/t496 inside the job,
+  node-side device lint, then the standard test test_pipeline_distilled -k bh_4x8sp1tp0_ring, pytest timeout 560, outer 580),
+  submit496.sh (qualify.sh: dit node idle >=2 h; refuses while any job of ours is queued; cancels if pending >60 s),
+  chain496x.sh (chainlib, slurm backend; stage -> build b1 -> smoke.1/smoke.2; marker chain496x.rc / chain496x.done).
+- Login-node lint refuses only "/ on slurm-login-01 92%" (login-node artifact, same as #482); the job runs lint on the node, exit 5 if refused.
+- Chain started: ttp detach --remote exabox-login chain496x (pid 3605198). It first waits for the hand-started stage (pid 3586198).
+- Next: on wake read /data/smarton/fasth3/t496/chain496x.log and out-<jobid>/run.log; quote timing section verbatim,
+  md5 of mp4 vs df83c3e0 (#313 job 356), still frame 72; if pass, push 762cb541151 to origin ltx-rt (only if origin/ltx-rt is
+  still f6547442b30) and origin ttp/ltx-rt-next-496, then the sulphur notes; clean up t496/src, out-*, pydeps on exabox.
