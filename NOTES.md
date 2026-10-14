@@ -55,3 +55,24 @@ t48 is today an exact fast-forward of ltx-rt (17 ahead, 0 behind). If nothing el
 delivery.fast_forward_also (or mirror_remotes origin:ltx-rt) so each reviewed t48 landing also FF-pushes ltx-rt,
 gated on one standard e2e per push (user update 2026-10-14). Requires: every t48 landing reviewed BEFORE ttp push
 (#336/#365/#373 landed unreviewed; #341 called this a process slip).
+
+# Run 1856 (2026-10-14 03:20-03:30 PDT)
+- Build of 1c5a2127400 done (rc 0). origin/ltx-rt still f6547442b30, t48 still 1c5a2127400 at 03:20 PDT.
+- Review (this run, independent of the authors) of the 5 unreviewed commits: PASS, no defects.
+  09a77e41d58: d2s validation + per-device scatter correct (groups nest with C_out_block, trim on t_d, padded mode refused,
+  new Conv3dParams fields hashed by reflection); only nit: >8 groups per block is a kernel static_assert, not a TT_FATAL
+  (Python can_fold_depth_to_space guards it). d2c3d298f96: flag default flip only. ad29a34c459: spans only.
+  5cf825b01ea: defer flag threaded to the fused path; DeferredYuvPlanar has shape/reshape/slice; _stats skips non-tensors;
+  YuvVideoExport resolves .result(). 7f7497e0de2: LTX_AUDIO_OVERLAP default on, only when async export on.
+- CPU checks (TT_VISIBLE_DEVICES empty): t313 cpu_tests.txt + test_yuv_d2h_timing.py + test_ltx25_conv_vae.py:
+  204 passed, 4 skipped, 3 FAILED = test_unpatch_yuv_layout.py (stand-in lacked fuse_unpatch since 8bf9dfab414, #362).
+  Fixed test-only in 0b015d1a794 (code commit); file now 3 passed. Log state/runs/1856/out/clip-1.log.
+- Smoke test: tt-project/t496/run496.sh via chain496.sh (ttp detach chain496b, run 1856). g15blx02 broker job 630,
+  started 03:23 PDT, -t 600 (cold JIT, unmeasured). Out: tt-project/t496/out (run.log, mp4), copy run_job630.log.
+  Chain state t496/chain496.state; marker t496/chain496.done. No drops so far.
+- NEXT: (1) read t496/run_job630.log: PASSED, timing table (quote verbatim), md5 vs df83c3e0 (#313 job 356).
+  If md5 differs: extract a still (frame 72) and judge; compare content to tmp/t313 vis still.
+  (2) Build push head: git switch -c ttp/ltx-rt-next-496 1c5a2127400 (or detached), cherry-pick 0b015d1a794 -> new sha X.
+  (3) git fetch; if origin/ltx-rt still f6547442b30: git push origin X:refs/heads/ltx-rt (plain FF). Also push X to
+  origin ttp/ltx-rt-next-496 (old ttp/ltx-rt-next would need a force: do not).
+  (4) Report; mechanism recommendation below. Clean build_Release/build dirs in this worktree and t496/jit afterwards.
