@@ -12,6 +12,13 @@ State at 2026-10-14 03:33 PDT (run 1858, split for context size):
 - Deleted the project-made stale cache g15blx02 ~/fasth3/data/g15/dit-ltx25/gemma4-12b-with-proj-ltx-2.5-bf16
   (25 GB, built from the stale file by t158). ~/fasth3 footprint now ~54 GB.
 
+## State at 2026-10-14 04:45 PDT (run 1872, after host reboot)
+- Job 656 (arm old, try 1) failed in 2 s: `ImportError: _ttnncpp.so: cannot open shared object file` -- worktrees/t313 has no
+  `build` symlink, so _ttnn.so's RUNPATH ($ORIGIN/../../build/lib) missed. Fix: run498.sh exports
+  LD_LIBRARY_PATH=$B/build_Release/lib (CPU `import ttnn` verified). No C++ diff between f6547442b30 and t313 head.
+- Job 672 (old.2) was queued before the reboot and survived it; chain498 relaunched (run 1872) adopts it, then arm new.
+  Chain now allows 3 tries per arm.
+
 ## State at 2026-10-14 04:05 PDT (run 1861)
 - blx01 download done: dl.rc 0, sha256 ef7243612fdae7a75cb4d5cee9433e81380675fb6c213bd98ae74a9cd16561d1 (matches), 26263858182 B.
 - Copy to g15blx02 ~/fasth3/data/t498/text_encoders/ (rsync --bwlimit=100M, ionice both sides): run 1861 t498copy.

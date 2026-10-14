@@ -13,6 +13,7 @@ gb=$(timeout 120 du -sxBG $D | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 20 ] || {
 rm -rf $OUT; mkdir -p $OUT $D/tmp
 export TMPDIR=$D/tmp HF_HUB_OFFLINE=1 T498_EMB_DIR=$OUT
 source /home/smarton/fasth3/tt-metal/python_env/bin/activate
+export LD_LIBRARY_PATH=$B/build_Release/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 export TT_METAL_HOME=$B PYTHONPATH=$W:$B/ttnn:$B/tools:$D/plug PYTHONDONTWRITEBYTECODE=1 TT_METAL_CACHE=$D/jit
 export LTX_VERSION=2.5 LTX25_DIFFVAE=0 RUN_VBENCH=0 RUN_CLIP=0 LTX_OUT_DIR=$OUT
 export LTX25_VIDEO_VAE=/home/sulphur/hf/hub/models--Lightricks--LTX-2.3/snapshots/76730e634e70a28f4e8d51f5e29c08e40e2d8e74/ltx-2.3-22b-distilled-1.1.safetensors
@@ -23,9 +24,9 @@ case $ARM in old) ;; new) export LTX25_TEXT_ENCODER_PATH=$NEW;; *) echo "[t498] 
 cd $OUT || exit 3
 T=$W/models/tt_dit/tests/models/ltx/test_pipeline_ltx_distilled.py
 { echo "[t498] arm=$ARM host=$(hostname) commit=$(git -C $W rev-parse --short=11 $WANT) $(date -u '+%F %T') UTC"
-  env | grep -E '^(LTX|TT_|HF_|PYTHONPATH|RUN_|T498)' | sort; } | tee run.log
+  env | grep -E '^(LTX|TT_|HF_|PYTHONPATH|LD_LIBRARY_PATH|RUN_|T498)' | sort; } | tee run.log
 [ "$(git -C $W diff --stat $WANT HEAD -- . ':!tt-project' ':!NOTES.md' ':!tmp' | wc -l)" = 0 ] || { echo "[t498] tree differs from $WANT" | tee -a run.log; exit 3; }
-for f in $B/ttnn/ttnn/_ttnn.so $LTX25_VIDEO_VAE $T $NEW; do [ -r $f ] || { echo "[t498] missing $f" | tee -a run.log; exit 3; }; done
+for f in $B/ttnn/ttnn/_ttnn.so $B/build_Release/lib/_ttnncpp.so $LTX25_VIDEO_VAE $T $NEW; do [ -r $f ] || { echo "[t498] missing $f" | tee -a run.log; exit 3; }; done
 T0=$(date +%s)
 timeout --foreground -k 10 580 python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider -p plug498 --timeout=560 \
   "$T::test_pipeline_distilled[blackhole-bh_4x8sp1tp0_ring-True]" 2>&1 | tee -a run.log; rc=${PIPESTATUS[0]}

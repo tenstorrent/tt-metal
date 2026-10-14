@@ -15,7 +15,7 @@ if ! grep -q ef7243612fdae7a75cb4d5cee9433e81380675fb6c213bd98ae74a9cd16561d1 $D
   grep -q ef7243612fdae7a75cb4d5cee9433e81380675fb6c213bd98ae74a9cd16561d1 $D/new.sha256 || { echo "[t498] sha mismatch" >> $CHAIN_LOG; exit 7; }
 fi
 for arm in old new; do
-  for t in 1 2; do
+  for t in 1 2 3; do  # old.1 was lost to a missing-library env bug (job 656)
     for _ in $(seq 120); do timeout 120 fasth3-box-health g15blx02 >> $CHAIN_LOG 2>&1 && break; sleep 60; done
     chain_job $arm.$t tt-device-mcp run-bg -w $D -e $D/env498.yaml -t 600 "bash $D/run498.sh $arm" && break || true
     cp $D/out_$arm/run.log $D/run_${arm}_try$t.log 2>/dev/null || true
