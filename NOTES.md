@@ -111,3 +111,16 @@ gated on one standard e2e per push (user update 2026-10-14). Requires: every t48
 - origin/ltx-rt still f6547442b30, origin t48 still 1c5a2127400. 63e54d98036 (conv-VAE loader, sulphur #923) is an
   ancestor of 762cb541151, so it is in the push.
 - NEXT unchanged (see run 1860).
+
+# Run 1875 (2026-10-14 04:32 PDT): second drop, g15blx02 skipped for this config
+- Job 657 (smoke.3, 762cb541151) started 11:30:26 UTC after hold 687 ended (device RECOVERED), was SIGKILLed 32 s in
+  (11:30:58 UTC) while loading the upsampler safetensors. No Python error, no [t496] guard; broker cause:
+  'run496.sh: line 31: 273059 Killed timeout ... pytest'. Post-job gate: eth-heartbeat FROZEN (active-eth core),
+  incident /var/lib/tt-device-broker/health/incidents/20261014T113107Z_unhealthy_657, broker hold 688. Kill sender unknown
+  (only jobs 630 and 657 had exit 137 in today's broker log).
+- Drop log: (1) 2026-10-14 10:24:45 UTC, g15blx02, job 630, chips none off bus / fabric unhealthy, smarton (t496);
+  (2) 2026-10-14 11:30:58 UTC, g15blx02, job 657, active-eth core frozen, 0 chips off bus, smarton (t496).
+- Same config dropped twice in a row on g15blx02 -> skipped there (charter drop rule, spec step 4). blx01 held degraded
+  (1/32 chips off the bus), blx03 out until tray 2 is replaced. Nothing pushed; origin/ltx-rt still f6547442b30.
+- NEXT (when blx01 or blx03 passes fasth3-box-health): port run496.sh to that box (build 762cb541151 there under
+  ~/fasth3 or /var/tmp/fasth3, weights from that box's cache), one broker job via chainlib, then push per run 1860 NEXT.
