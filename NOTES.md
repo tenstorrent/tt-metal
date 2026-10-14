@@ -76,3 +76,15 @@ gated on one standard e2e per push (user update 2026-10-14). Requires: every t48
   (3) git fetch; if origin/ltx-rt still f6547442b30: git push origin X:refs/heads/ltx-rt (plain FF). Also push X to
   origin ttp/ltx-rt-next-496 (old ttp/ltx-rt-next would need a force: do not).
   (4) Report; mechanism recommendation below. Clean build_Release/build dirs in this worktree and t496/jit afterwards.
+
+## Job 630 incident (14 Oct 2026, 10:24:45 UTC, g15blx02, smarton's job, chips: none off the bus)
+- pytest was SIGKILLed 86 s into the run, during JIT kernel compile (BuildKernels lines). There was no Python error line, and run496.sh's own guards did not trip.
+  - The broker log shows `run496.sh: line 31: 1425002 Killed timeout ... pytest`.
+- The kernel journal has no OOM-kill, and the host has 501 GB of RAM available. The timeout was 580 s, so the timeout did not fire.
+  - The kill came from outside our job. The sender is unknown.
+- Post-job health gate: fabric was UNHEALTHY ("bus and links fine, mesh cannot run a program"). 0 of 32 chips were off the bus. The broker held the mesh degraded and did not reset it.
+  - Incident evidence is saved at /var/lib/tt-device-broker/health/incidents/20261014T102618Z_unhealthy_630.
+- Treated as a drop. chain496b auto-submitted the retry, job 632 (smoke.2), at 10:25:07 UTC. It is queued behind the broker recovery.
+- Next step: when chain496b ends, read t496/chain496.log and run_try2.log.
+  - On pass: check the md5 against df83c3e0 and quote the timing table. Then cherry-pick 0b015d1a794 onto 1c5a2127400 to get X. Fetch, check that origin/ltx-rt is still f6547442b30, then `git push origin X:refs/heads/ltx-rt` and push X to ttp/ltx-rt-next-496.
+  - If 632 also dies the same way, that is the second drop in a row for this config on g15blx02: skip the box and hand off.
