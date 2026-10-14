@@ -1,0 +1,8 @@
+ID=t512-e2e
+TASK=t512
+WORKDIR=/var/tmp/fasth3/t512
+ENV=/var/tmp/fasth3/t512/env512.yaml
+CONFIG=ltx23-pr60209-yuv-default-gated-e2e
+TIMEOUT=600
+CMD=bash /var/tmp/fasth3/t512/run512.sh e2e e2e
+NEEDS=/var/tmp/fasth3/t512/pr/ttnn/ttnn/_ttnn.so,/var/tmp/fasth3/models/ltx-checkpoints/ltx-2.3-22b-distilled-1.1.safetensors
