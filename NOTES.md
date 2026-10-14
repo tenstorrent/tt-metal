@@ -14,3 +14,14 @@ Deliver t509 code commits 84538e83ee6 + 73feec17564 (review #510 PASSED) to draf
   origin/ttp/ltx23-main-pr == 2981ef5d2a9, branch at 73feec17564, `ttp push --own --detach` (pr_branch ttp/ltx23-main-pr).
   Step 3: gh pr edit 60209 body. Clean blx01: rm -rf /var/tmp/fasth3/t512 (pr build, tars, jit-pr, out_*).
   Relaunched as ttp detach --resumable t512-chain2 (run 1914).
+
+## 2026-10-14 15:47 PDT (run 1922)
+- g15blx02 rebooted again at 15:42 PDT (22:42 UTC); run 1917's chain3 was lost before any submit.
+- blx01 health passed at 15:45 PDT; relaunched as `ttp detach --resumable t512-chain4` (run 1922). It submitted
+  e2e.1 = blx01 broker job 608 at 15:46 PDT (state file has it; a relaunch adopts it, no duplicate).
+- origin/ttp/ltx23-main-pr still 2981ef5d2a9 at 15:46 PDT; PR 60209 still draft.
+- Next: quote job 608 timing table (log t512/logs/e2e_job608.log), then step 2 (ff push to 73feec17564), step 3 (PR body:
+  add a Gains row for 84538e83ee6+73feec17564, YUV gate text, PSNR 53.4-55.0 dB 5 seeds, VAE 0.94->0.72 s @900 MHz,
+  job 960 byte-identical, and replace the timing section's "this PR" table with job 608's).
+- Drops seen on blx01 while waiting (not our jobs): chip 12 fell off at 21:30 UTC (broker gate/startup), bridge-reset
+  job 581 failed 22:15 UTC; trays owned recovery.
