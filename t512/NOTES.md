@@ -7,3 +7,5 @@
 - Relaunched as run 1917 t512-chain3 (resumable); chainlib retries a refused submit every 300 s, 40 times.
 - Next: when chain512.done exists, read logs/e2e_job<ID>.log timing section; if ok, step 2 (cherry-pick
   84538e83ee6 + 73feec17564 onto origin/ttp/ltx23-main-pr if still 2981ef5d2a9, ttp push --own --detach), step 3 PR body.
+- 2026-10-14 16:29 PDT: g15blx02 rebooted again (third time), chain5 lost while waiting on e2e.2 (never submitted).
+  Relaunched as run 1924 t512-chain6 (resumable). blx01 at 16:29 PDT: broker holds device, chip 22 off PCIe (not our job).
