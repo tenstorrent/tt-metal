@@ -58,3 +58,9 @@ State at 2026-10-14 03:33 PDT (run 1858, split for context size):
 4. Compare embedding PCC, stills (ffmpeg -ss 3), timings; VBench 5 seeds only if in doubt.
 5. If not worse: cherry-pick the 2 code commits onto origin/ltx-rt, standard e2e, ttp push --detach (ff-only).
 6. Coordinator: recommend asking vtang to refresh the MLPerf LTX-2.5 snapshot (28dac7ac still has the stale encoder).
+
+## State at 2026-10-14 09:36 PDT (run 1882, after 09:29 reboot)
+- Job 656 (old.1) failed (missing lib path, fixed in run498.sh). Job 672 (old.2) still queued on g15blx02 broker.
+- g15blx02 broker mid-recovery (fabric unverified, ledger change #53 open by trays).
+- chain498 relaunched resumable (run 1882 chain498.rc/log); it adopts 672, then runs arm new.
+- Next on wake: same as "Next (on wake)" above (cmp498.py, stills, then land).
