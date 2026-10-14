@@ -10,5 +10,5 @@ git fetch $T/t496.bundle "+refs/heads/t496-push:refs/remotes/t496/push"
 [ -e $W/.git ] || git worktree add --detach $W $REV
 cd $W; git checkout --detach $REV
 for n in tracy umd tt-cluster-descriptors; do git submodule update --init --depth 1 -- tt_metal/third_party/$n; done
-[ -d $T/pydeps/graphviz ] || $F/python_env/bin/python -m pip install -q --no-deps --target $T/pydeps graphviz==0.21
+[ -d $T/pydeps/graphviz ] || uv pip install -q --no-deps --python $F/python_env/bin/python --target $T/pydeps graphviz==0.21
 echo "[s496] source at $(git rev-parse HEAD)"

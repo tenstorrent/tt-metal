@@ -138,3 +138,12 @@ gated on one standard e2e per push (user update 2026-10-14). Requires: every t48
 - Next: on wake read /data/smarton/fasth3/t496/chain496x.log and out-<jobid>/run.log; quote timing section verbatim,
   md5 of mp4 vs df83c3e0 (#313 job 356), still frame 72; if pass, push 762cb541151 to origin ltx-rt (only if origin/ltx-rt is
   still f6547442b30) and origin ttp/ltx-rt-next-496, then the sulphur notes; clean up t496/src, out-*, pydeps on exabox.
+
+## Run 1888 (2026-10-14 10:50 PDT)
+- chain496x (try 1) ended rc 1 in stage: python_env has no pip ('No module named pip'). No Slurm job was submitted.
+- Fix: stage496.sh installs graphviz with `uv pip install --python python_env/bin/python --target t496/pydeps`;
+  removed the stale wait on pid 3586198 from chain496x.sh. Stage rerun by hand: STAGE496_RC=0 at 762cb541151.
+- Relaunched: ttp detach --remote exabox-login --dir /data/smarton/fasth3/t496 chain496x (pid 3629815). Old log kept
+  as chain496x.try1.log. At 10:50 PDT, b1 (build) was refused because no dit node had been idle for 2 h. chainlib retries.
+- origin/ltx-rt still f6547442b30.
+- NEXT unchanged (run 1887).

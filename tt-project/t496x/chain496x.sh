@@ -19,8 +19,6 @@ _chain_status() {
   rc=$(sed -n 's/^JOB_RC=\([0-9]*\).*/\1/p' $T/job-$id.rc 2>/dev/null)
   if [ -n "$rc" ]; then echo "ended DONE $rc"; else echo unknown; fi
 }
-# wait for the stage started by hand in run 1887 (pid 3586198 on exabox-login), never run two at once
-while grep -qs stage496 /proc/3586198/cmdline; do sleep 60; done
 if ! grep -q '^STAGE496_RC=0' $T/stage496.done 2>/dev/null; then bash $T/stage496.sh >> $CHAIN_LOG 2>&1; fi
 _chain_log "stage ok: $(git -C $T/src rev-parse HEAD)"
 if [ ! -f $T/src/ttnn/ttnn/_ttnn.so ]; then
