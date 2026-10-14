@@ -82,3 +82,14 @@ State at 2026-10-14 03:33 PDT (run 1858, split for context size):
 - Host rebooted ~10:28 PDT; chain498 lost. Relaunched resumable in run 1885; it waits on the g15blx02 broker
   recovery (trays outage, eth_frozen) and adopts job 775.
 - Next on wake: same as before (cmp498.py, stills, then land).
+
+## State at 2026-10-14 11:45 PDT (run 1891)
+- Arm old try 2 (g15blx02 job 775) SIGKILLed (exit 137) after 11 s at "Starting devices in cluster" (17:39:32 UTC);
+  log /var/log/tt-device-broker/2026-10-14_164559_775.log. Broker then reported "all 32 chips off the bus" (HELD degraded),
+  and g15blx02 rebooted again at 18:37 UTC (11:37 PDT).
+- That is the second drop in a row of the same config (old arm) on g15blx02 (773, 775). Charter: skip it there.
+  Cancelled my queued try 3 (job 801). Disabled chain498 auto-resume (run 1885 chain498.resume.json renamed *.disabled-t498-skip).
+- Waiting for blx03 or blx01 (back about 10-17): probe tt-project/t498/probe_box.sh.
+- Next: run the A/B pair as ONE job on the ready box (memory decision: both arms in one job on blx01; on blx03 via
+  harness/templates/blx03-runner/blx03-enqueue.sh). Encoder copy must be on that box: blx01 has it at /var/tmp/fasth3
+  (downloaded there, sha ef724361...); blx03 needs a throttled copy to /var/tmp/fasth3. Then cmp498.py, stills, land.
