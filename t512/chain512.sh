@@ -32,6 +32,8 @@ for t in 1 2; do
   log "e2e.$t job $CHAIN_JOB_ID status=$CHAIN_JOB_STATUS exit=$CHAIN_JOB_EXIT T512_EXIT=${ex:-none} chain_job=$jr"
   ttp note "t512: e2e.$t blx01 job $CHAIN_JOB_ID ${CHAIN_JOB_STATUS} T512_EXIT=${ex:-none}" >/dev/null 2>&1 || true
   [ "$jr" = 0 ] && break
-  grep -qE 'Timeout|T512_EXIT=124' $D/logs/e2e_job$CHAIN_JOB_ID.log 2>/dev/null || break  # retry only a cold-JIT timeout
+  # retry a cold-JIT timeout or a broker device-recovery kill (chip drop); a second drop in a row ends it (charter)
+  [ "$CHAIN_JOB_STATUS" = killed ] && continue
+  grep -qE 'Timeout|T512_EXIT=124' $D/logs/e2e_job$CHAIN_JOB_ID.log 2>/dev/null || break
 done
 [ "$CHAIN_JOB_EXIT" = 0 ]

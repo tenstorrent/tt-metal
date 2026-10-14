@@ -25,3 +25,10 @@ Deliver t509 code commits 84538e83ee6 + 73feec17564 (review #510 PASSED) to draf
   job 960 byte-identical, and replace the timing section's "this PR" table with job 608's).
 - Drops seen on blx01 while waiting (not our jobs): chip 12 fell off at 21:30 UTC (broker gate/startup), bridge-reset
   job 581 failed 22:15 UTC; trays owned recovery.
+
+## 2026-10-14 15:58 PDT (run 1923)
+- DROP: blx01 broker job 608 (ours, e2e.1 on 73feec17564) SIGKILLed by broker device recovery at 15:52 PDT (22:52 UTC)
+  after 333 s (still in cold JIT / gemma encode, no timing yet): chip 18 (tray 3) left PCIe; tray-3 BMC re-power then
+  took 24 chips off; broker glx_reset (health-gate job 612) running at 15:54 PDT. Trays own the recovery.
+- chain512.sh now also retries a broker kill (once: e2e.2; a second drop in a row stops it per the charter).
+  Relaunched as `ttp detach --resumable t512-chain5`; blx01-submit.sh waits for the health check.
