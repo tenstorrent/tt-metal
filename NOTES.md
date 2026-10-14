@@ -12,6 +12,22 @@ State at 2026-10-14 03:33 PDT (run 1858, split for context size):
 - Deleted the project-made stale cache g15blx02 ~/fasth3/data/g15/dit-ltx25/gemma4-12b-with-proj-ltx-2.5-bf16
   (25 GB, built from the stale file by t158). ~/fasth3 footprint now ~54 GB.
 
+## State at 2026-10-14 04:05 PDT (run 1861)
+- blx01 download done: dl.rc 0, sha256 ef7243612fdae7a75cb4d5cee9433e81380675fb6c213bd98ae74a9cd16561d1 (matches), 26263858182 B.
+- Copy to g15blx02 ~/fasth3/data/t498/text_encoders/ (rsync --bwlimit=100M, ionice both sides): run 1861 t498copy.
+- A/B chain launched: `ttp detach chain498` (run 1861 chain498.rc/log), drivers in tt-project/t498/ (copies under
+  tt-project/t498 in this branch). Chain re-checks sha on g15blx02 (t498/new.sha256), waits for fasth3-box-health
+  g15blx02, then broker jobs: arm old (stale MLPerf encoder, default path) then arm new (LTX25_TEXT_ENCODER_PATH),
+  -t 600 each, one rerun per arm. State: t498/chain498.state, log t498/chain498.log, marker t498/chain498.done.
+- Video VAE in both arms: local 2.3 distilled-1.1 conv VAE (the 2.5 conv file is on no box now; t373 copy is gone).
+- Old arm log must show the "STALE LTX-2.5 TEXT ENCODER" warning; new arm must not.
+
+## Next (on wake)
+1. `python3 tt-project/t498/cmp498.py` (from project root t498 dir): embedding PCC + timing lines. Stills: t498/out_*/ltx_av_fast_*_t3s.png.
+2. If PCC well below 1 (expected: weights changed), judge stills; VBench 5 seeds only if in doubt.
+3. Then steps 5-6 below.
+
+## Older
 ## Running
 - blx01 download (setsid, pid 598943 / curl 598947), 20.3 of 26.26 GB at 10:32 UTC:
   /var/tmp/fasth3/models/ltx-2.5-te-0817/text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors(.part)
