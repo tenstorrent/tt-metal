@@ -74,3 +74,11 @@ State at 2026-10-14 03:33 PDT (run 1858, split for context size):
 - Cold JIT (t498/jit empty) and no weight cache: first arm may hit 600 s; chain gives 3 tries per arm.
 - Next on wake: cmp498.py with the python_env python (system python3 has no torch):
   /home/smarton/fasth3/tt-metal/python_env/bin/python tt-project/t498/cmp498.py
+
+## State at 2026-10-14 10:35 PDT (run 1885)
+- Job 773 (old.1) killed (SIGKILL, exit 137) after 85 s during weight conversion (13/826 tensors), no timeout
+  message; cause unknown (host rebooted ~10:28 PDT, dmesg lost). Broker post-job fabric check then UNHEALTHY (incident
+  20261014T164712Z_unhealthy_773). Chain submitted old.2 = job 775 (still queued after reboot).
+- Host rebooted ~10:28 PDT; chain498 lost. Relaunched resumable in run 1885; it waits on the g15blx02 broker
+  recovery (trays outage, eth_frozen) and adopts job 775.
+- Next on wake: same as before (cmp498.py, stills, then land).
