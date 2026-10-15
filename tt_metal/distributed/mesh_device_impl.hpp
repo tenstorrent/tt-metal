@@ -159,6 +159,10 @@ private:
     // Submesh keeps the parent mesh alive. Parent_mesh_ is null if the current mesh is the parent mesh.
     std::shared_ptr<MeshDevice> parent_mesh_;
     std::vector<std::weak_ptr<MeshDevice>> submeshes_;
+    // Set when TT_METAL_SUBMESH_SHARE_PARENT_ALLOCATOR=1 at create_submesh time: this submesh allocates
+    // through its parent's allocator (one ledger for L1 and DRAM over the same physical banks), so a
+    // submesh carved for part of a stage cannot hand out addresses the stage mesh already owns.
+    MeshDevice* allocator_owner_ = nullptr;
 
     ttsl::SmallVector<std::unique_ptr<MeshCommandQueueBase>> mesh_command_queues_;
 

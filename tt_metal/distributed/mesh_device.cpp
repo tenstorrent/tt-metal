@@ -769,6 +769,12 @@ std::shared_ptr<MeshDevice> MeshDeviceImpl::create_submesh(
         allocator_config.trace_region_size,
         allocator_config.worker_l1_size,
         allocator_config.l1_bank_remap);
+    if (const char* share = std::getenv("TT_METAL_SUBMESH_SHARE_PARENT_ALLOCATOR");
+        share != nullptr && share[0] == '1') {
+        submesh->pimpl_->allocator_owner_ = parent_mesh.get();
+        log_info(
+            LogMetal, "Submesh {} shares the allocator of parent mesh {}", submesh->pimpl_->id(), parent_mesh->id());
+    }
 
     // TODO #20966: Remove these calls
     if (!submesh->pimpl_->get_view().get_devices().empty()) {
@@ -1980,17 +1986,26 @@ void MeshDeviceImpl::quiesce_devices() {
 
 // Allocator methods
 std::optional<DeviceAddr> MeshDeviceImpl::lowest_occupied_compute_l1_address() const {
+    if (allocator_owner_ != nullptr) {
+        return allocator_owner_->lowest_occupied_compute_l1_address();
+    }
     validate_sub_device_manager_tracker();
     return sub_device_manager_tracker_->lowest_occupied_compute_l1_address();
 }
 
 std::optional<DeviceAddr> MeshDeviceImpl::lowest_occupied_compute_l1_address(
     ttsl::Span<const SubDeviceId> sub_device_ids) const {
+    if (allocator_owner_ != nullptr) {
+        return allocator_owner_->lowest_occupied_compute_l1_address(sub_device_ids);
+    }
     validate_sub_device_manager_tracker();
     return sub_device_manager_tracker_->lowest_occupied_compute_l1_address(sub_device_ids);
 }
 
 const std::unique_ptr<AllocatorImpl>& MeshDeviceImpl::allocator_impl() const {
+    if (allocator_owner_ != nullptr) {
+        return allocator_owner_->allocator_impl();
+    }
     validate_sub_device_manager_tracker();
     return sub_device_manager_tracker_->get_default_sub_device_manager()->allocator(SubDeviceId{0});
 }
@@ -1998,6 +2013,9 @@ const std::unique_ptr<AllocatorImpl>& MeshDeviceImpl::allocator_impl() const {
 const std::unique_ptr<Allocator>& MeshDeviceImpl::allocator() const { return this->allocator_impl()->view(); }
 
 const std::unique_ptr<AllocatorImpl>& MeshDeviceImpl::allocator_impl(SubDeviceId sub_device_id) const {
+    if (allocator_owner_ != nullptr) {
+        return allocator_owner_->allocator_impl(sub_device_id);
+    }
     validate_sub_device_manager_tracker();
     return sub_device_manager_tracker_->get_active_sub_device_manager()->allocator(sub_device_id);
 }
