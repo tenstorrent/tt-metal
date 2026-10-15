@@ -50,3 +50,11 @@
 - Probe: runner/done/t503-ab-r4.done. Then follow "Next on wake" above.
 - Diffs for the ltx-rt #327 peer request: /home/smarton/fasth3/tt-metal/tt-project/state/runs/1959/diffs/<sha>.diff (or git -C /home/smarton/fasth3/tt-metal show <sha>) (61284950f0d/24ca98f193b are the same
   patches as t498's 94825eb729e/df0b2742038 by patch-id).
+
+## 2026-10-15 06:10 PDT (run 1962)
+- r3/r4 never ran either: broker jobs 452 (12:54 UTC) and 453 (12:57 UTC) exited 9 in 1.5 s from run503.sh's own guard
+  ("[t503] earlier attempt failed fast: arm=old rc=139 wall=26s"): $R/last_fail from the job-250 crash was still there.
+  The runner counted these as 2 drops and skipped the config. Not drops: the device was never touched, health gate green.
+- Fix: removed /var/tmp/fasth3/t503/last_fail, configs/t503-ltx25-te-ab and the partial JIT cache (jit/tt-metal-cache*,
+  106 MB, from the failed fabric link). Queued t503-ab-r5 and t503-ab-r6 (same spec) behind t511's jobs.
+- Probe: runner/done/t503-ab-r6.done. Then follow "Next on wake" above.
