@@ -83,6 +83,17 @@ def run_attention(m, cfg, x):
     out, _ = m(x, (cos, sin), mask)
     return out
 
+
+@torch.no_grad()
+def run_attention_with_selection(m, cfg, x, selection):
+    """run_attention with the given token selection (bool [T, T], True = visible) in place of the layer's own
+    QSA indexer, e.g. to run the HF attention with the device indexer's selection."""
+    T = x.shape[1]
+    selected = torch.zeros(T, T).masked_fill(~selection, float("-inf"))[None, None]
+    with mock.patch.object(m.indexer, "forward", lambda *args, **kwargs: selected):
+        return run_attention(m, cfg, x)
+
+
 # -------------------------------------------------------------------------------------- QSA indexer
 def qsa_indexer(cfg, seed=0, layer_idx=3):
     torch.manual_seed(seed)
