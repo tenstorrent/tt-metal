@@ -58,3 +58,11 @@
 - Fix: removed /var/tmp/fasth3/t503/last_fail, configs/t503-ltx25-te-ab and the partial JIT cache (jit/tt-metal-cache*,
   106 MB, from the failed fabric link). Queued t503-ab-r5 and t503-ab-r6 (same spec) behind t511's jobs.
 - Probe: runner/done/t503-ab-r6.done. Then follow "Next on wake" above.
+
+## 2026-10-15 08:40 PDT (run 1967)
+- r5/r6 have not run yet. Probe woke because blx03 rebooted (~15:35 UTC, 08:35 PDT) and the runner died with it.
+- Before that: t511-ab-r2 (broker job 482, t511's job, not ours) dropped 15:30 UTC, chips 8-15 / tray 2; broker held
+  degraded and reset. Earlier 14:24-14:36 UTC broker hold + escalate reset, 15:09 UTC broker upgrade.
+- Restarted runner (pid 12726, 15:39 UTC). r5/r6 still in queue/. Peer note 19032b3029081a22 was already answered
+  in run 1959 (bf0b3b5e9fc83e47).
+- Probe unchanged: runner/done/t503-ab-r6.done.
