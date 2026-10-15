@@ -448,6 +448,8 @@ void DispatchCompiledProgram(
 
 namespace experimental {
 
+void CompileProgram(IDevice* device, Program& program) { program.impl().compile(device); }
+
 void ConfigureProgramWithoutLaunch(IDevice* device, Program& program) {
     slow_dispatch::ConfigureProgramWithoutLaunch(device, program, /*kernel_config_buffer=*/nullptr);
 }
