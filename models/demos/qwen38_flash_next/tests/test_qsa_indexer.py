@@ -130,6 +130,56 @@ def test_qsa_indexer_prefill_matches_hf(mesh_device, seq_len):
     _assert_selection_matches_hf(kept, reference, ref.qsa_block_scores(hf_indexer, cfg, x)[0], cfg, f"T={seq_len}")
 
 
+@torch.no_grad()
+@pytest.mark.parametrize("mesh_device", [(1, 1)], ids=["1x1"], indirect=True)
+# 128 + 4: short, the indexer stays off. 2048 + 5: the indexer turns on during decode (position 2051 is the first to
+# see 513 complete blocks), and position 2051 completes a block. 2176 + 4: sparse from the first step; position 2179
+# completes a block. 2070 + 4: the prefill is padded to 2176, so decode overwrites cached padding; position 2071
+# completes a block.
+@pytest.mark.parametrize(
+    "prefill_len, steps", [(128, 4), (2048, 5), (2176, 4), (2070, 4)], ids=["128+4", "2048+5", "2176+4", "2070+4"]
+)
+def test_qsa_indexer_decode_matches_hf(mesh_device, prefill_len, steps):
+    """Prefill, then decode one token at a time. The HF reference is the full-sequence pass: the indexer is causal,
+    so decode position t selects what row t of the full prefill selects."""
+    total = prefill_len + steps
+    args, cfg, hf_indexer, indexer = _device_indexer(mesh_device, total)
+    indexer.reset_state(total)
+    ratio = cfg.indexer_compress_ratio
+    k = cfg.indexer_budget // ratio
+
+    torch.manual_seed(1)
+    x = torch.randn(1, total, args.dim).to(torch.bfloat16)
+    reference = ref.run_qsa_indexer(hf_indexer, cfg, x)[0, 0]  # bool [total, total]
+    scores = ref.qsa_block_scores(hf_indexer, cfg, x)[0]  # [total, total / ratio]
+
+    def upload(t):
+        return ttnn.from_torch(t[None], device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+
+    cos, sin = rot_mats_prefill(mesh_device, args.rope_head_dim, prefill_len, args.rope_theta)
+    indexer.forward_prefill(upload(x[:, :prefill_len]), cos, sin)
+
+    for t in range(prefill_len, total):
+        mask = indexer.forward_decode(upload(x[:, t : t + 1]))
+        what = f"decode position {t}"
+        if (t + 1) // ratio <= k:
+            assert mask is None, f"{what}: the indexer should be off below the budget"
+            continue
+        assert mask is not None, f"{what}: the indexer should be on above the budget"
+        row = ttnn.to_torch(mask, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))[0, 0, 0]
+        assert (row[t + 1 :] != 0).all(), f"{what}: a future or unused cache position is visible"
+        kept = row[: t + 1] == 0
+        assert kept.sum() == reference[t, : t + 1].sum(), f"{what}: keeps a different number of tokens than HF"
+        n = (t + 1) // ratio
+        assert kept[n * ratio :].all(), f"{what}: the partial tail block is not kept"
+        kept_blocks = torch.zeros(1, scores.shape[-1], dtype=torch.bool)
+        kept_blocks[0, :n] = kept[: n * ratio].view(n, ratio)[:, 0]
+        errors, _ = _selection_errors(kept_blocks, scores[t : t + 1], k, SCORE_TOL)
+        differ = int((kept_blocks[0, :n] != reference[t, : n * ratio].view(n, ratio)[:, 0]).sum())
+        print(f"QSA indexer {what}: {differ} blocks differ from HF, {errors} beyond {SCORE_TOL:.0%} of the top score")
+        assert errors == 0, f"{what}: {errors} blocks kept/dropped against the HF scores beyond the bf16 tolerance"
+
+
 def _assert_selection_matches_hf(kept, reference, scores, cfg, what):
     """kept / reference: bool token masks [T, T] (device / HF); scores: fp32 HF block scores [T, T / ratio]."""
     T = kept.shape[-1]

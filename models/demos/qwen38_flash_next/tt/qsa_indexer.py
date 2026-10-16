@@ -14,6 +14,10 @@ Layout: the indexer is small (2560 -> 640 projection), so its weights are replic
 computes the mask of its own row's sequence; no CCL.
 
 forward_prefill(x, cos, sin): x [1, 1, T, H] TILE -> additive mask [1, 1, T, T] (0 kept, -inf dropped) or None.
+
+Decode (after reset_state): forward_prefill also fills a cache of the raw token keys and of the pooled block keys;
+forward_decode(x) then takes one new token, pools a block when the token completes it, scores the cached blocks and
+returns one mask row over the cache positions (or None below the budget).
 """
 from dataclasses import dataclass
 
@@ -81,8 +85,41 @@ class Qwen38QSAIndexer:
         # Zero-centred RMSNorm: x * (1 + w).
         self.q_norm = put(sd["q_layernorm.weight"].float().add(1.0).reshape(1, 1, 1, -1))
         self.k_norm = put(sd["k_layernorm.weight"].float().add(1.0).reshape(1, 1, 1, -1))
-        self._block_rope = {}  # T -> (cos, sin) at the block start positions 0, ratio, 2 * ratio, ...
+        self._rope = {}  # positions -> (cos, sin), see _rope_at
         self._masks = {}  # T -> (complete-block bias, complete-block 0/1, tail 0/1), see _host_masks
+        # Decode state (reset_state): raw token keys [1, 1, S, head_dim] and pooled block keys
+        # [1, 1, S / ratio, head_dim] of the sequence so far, and the next position.
+        self._key_cache = self._block_cache = None
+        self._pos = 0
+
+    def reset_state(self, max_seq_len):
+        """New sequence with decode: allocate the key caches for up to max_seq_len tokens. Without it the indexer
+        is prefill-only (no caches are kept)."""
+        c = self.cfg
+        align = c.compress_ratio * ttnn.TILE_SIZE
+        S = -(-max_seq_len // align) * align
+
+        def zeros(rows):
+            return ttnn.from_torch(
+                torch.zeros(1, 1, rows, c.head_dim),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.mesh,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+            )
+
+        self._key_cache = zeros(S)
+        self._block_cache = zeros(S // c.compress_ratio)
+        self._pos = 0
+
+    def _rope_at(self, positions):
+        """Replicated (cos, sin) [1, 1, len(positions), rope_dim] at the given positions (cached)."""
+        key = tuple(positions)
+        if key not in self._rope:
+            ids = torch.tensor(positions).view(1, -1)
+            self._rope[key] = rot_mats_prefill(self.mesh, self.cfg.rope_dim, len(positions), self.cfg.rope_theta, ids)
+        return self._rope[key]
 
     def _norm(self, x, weight):
         return ttnn.multiply(ttnn.rms_norm(x, epsilon=self.cfg.eps), weight)
@@ -107,9 +144,9 @@ class Qwen38QSAIndexer:
         q = self._norm(q, self.q_norm)
         return apply_partial_rope_prefill(q, cos, sin, self.cfg.n_heads, self.cfg.rope_dim)
 
-    def _block_keys(self, k):
+    def _block_keys(self, k, start=0):
         """HF lines: mean of each block's token keys, k_layernorm, then RoPE at the block's first position.
-        k [1, 1, T, head_dim] -> [1, 1, T / ratio, head_dim]."""
+        k [1, 1, T, head_dim] (the tokens from position `start`) -> [1, 1, T / ratio, head_dim]."""
         c = self.cfg
         T = k.shape[-2]
         n_blocks = T // c.compress_ratio
@@ -128,10 +165,7 @@ class Qwen38QSAIndexer:
         pooled = ttnn.multiply(pooled, 1.0 / c.compress_ratio)
 
         pooled = self._norm(pooled, self.k_norm)
-        if T not in self._block_rope:
-            starts = torch.arange(0, T, c.compress_ratio).view(1, -1)
-            self._block_rope[T] = rot_mats_prefill(self.mesh, c.rope_dim, n_blocks, c.rope_theta, position_ids=starts)
-        cos, sin = self._block_rope[T]
+        cos, sin = self._rope_at(range(start, start + T, c.compress_ratio))
         return apply_partial_rope_prefill(pooled, cos, sin, 1, c.rope_dim)
 
     def _block_scores(self, q, block_k):
@@ -191,10 +225,13 @@ class Qwen38QSAIndexer:
 
     def forward_prefill(self, x, cos, sin):
         """x [1, 1, T, H] TILE, cos/sin [1, 1, T, rope_dim] (the attention's prefill tables)
-        -> additive mask [1, 1, T, T], or None when no query sees more than block_topk complete blocks."""
+        -> additive mask [1, 1, T, T], or None when no query sees more than block_topk complete blocks.
+        After reset_state it also fills the key caches for decode, below the budget too."""
         c = self.cfg
         T = x.shape[-2]
-        if T // c.compress_ratio <= c.block_topk:
+        sparse = T // c.compress_ratio > c.block_topk
+        self._pos = T
+        if not sparse and self._key_cache is None:
             return None  # every visible token is kept: plain causal attention
 
         # The blocks must fill whole tiles: pad T up to a multiple of ratio * TILE_SIZE. Queries never see later
@@ -203,15 +240,23 @@ class Qwen38QSAIndexer:
         T_pad = -(-T // align) * align
         if T_pad != T:
             x, cos, sin = (ttnn.pad(t, ((0, 0), (0, 0), (0, T_pad - T), (0, 0)), value=0.0) for t in (x, cos, sin))
-            mask = self._forward_aligned(x, cos, sin)
-            return ttnn.slice(mask, (0, 0, 0, 0), (1, 1, T, T))
-        return self._forward_aligned(x, cos, sin)
+        mask = self._forward_aligned(x, cos, sin, sparse)
+        if mask is None or T_pad == T:
+            return mask
+        return ttnn.slice(mask, (0, 0, 0, 0), (1, 1, T, T))
 
-    def _forward_aligned(self, x, cos, sin):
+    def _forward_aligned(self, x, cos, sin, sparse):
         T = x.shape[-2]
         q, k = self._project(x)
-        q = self._queries(q, cos, sin)
         block_k = self._block_keys(k)
+        if self._key_cache is not None:
+            # Padding rows past the real tokens are overwritten by decode before any query sees them.
+            assert T <= self._key_cache.shape[-2], f"prefill of {T} tokens exceeds the reset_state length"
+            ttnn.fill_cache(self._key_cache, k, 0)
+            ttnn.fill_cache(self._block_cache, block_k, 0)
+        if not sparse:
+            return None
+        q = self._queries(q, cos, sin)
         scores = self._block_scores(q, block_k)
         ttnn.deallocate(q)
         ttnn.deallocate(block_k)
@@ -220,3 +265,60 @@ class Qwen38QSAIndexer:
         kept_blocks = self._select_blocks(scores, bias, complete)
         ttnn.deallocate(scores)
         return self._token_mask(kept_blocks, tail)
+
+    def forward_decode(self, x):
+        """One new token per call, at the next position p (after forward_prefill or earlier decode steps).
+        x [1, 1, 1, H] TILE -> additive mask row [1, 1, 1, S] over the key-cache positions (S from reset_state:
+        0 for the tokens p may see, -inf otherwise), or None while p sees at most block_topk complete blocks.
+
+        HF keeps every raw token key and re-pools all blocks at each step; here the pooled block keys are cached,
+        and a block is pooled once, when its last token arrives."""
+        c = self.cfg
+        r = c.compress_ratio
+        p = self._pos
+        assert self._key_cache is not None, "forward_decode needs reset_state"
+        S = self._key_cache.shape[-2]
+        assert p < S, f"position {p} exceeds the reset_state length {S}"
+
+        q, k = self._project(x)
+        ttnn.update_cache(self._key_cache, k, p, compute_kernel_config=COMPUTE_HIFI4)
+        if (p + 1) % r == 0:  # p completes block p // r: pool its keys once
+            keys = ttnn.slice(self._key_cache, (0, 0, p + 1 - r, 0), (1, 1, p + 1, c.head_dim))
+            block = self._block_keys(keys, start=p + 1 - r)
+            ttnn.update_cache(self._block_cache, block, p // r, compute_kernel_config=COMPUTE_HIFI4)
+        self._pos = p + 1
+
+        n_blocks = (p + 1) // r  # complete blocks p sees
+        if n_blocks <= c.block_topk:
+            return None
+        cos, sin = self._rope_at([p])
+        q = self._queries(q, cos, sin)
+        width = -(-n_blocks // ttnn.TILE_SIZE) * ttnn.TILE_SIZE
+        blocks = ttnn.slice(self._block_cache, (0, 0, 0, 0), (1, 1, width, c.head_dim))
+        scores = self._block_scores(q, blocks)  # [1, 1, 1, width]
+        ttnn.deallocate(q)
+
+        # Host rows for this position: blocks past n_blocks (cache padding / not complete yet) are not candidates,
+        # and the tail p // r * r .. p is always kept.
+        complete = torch.arange(width) < n_blocks
+        bias = torch.zeros(width).masked_fill(~complete, float("-inf"))
+        j = torch.arange(S)
+        tail = (j >= n_blocks * r) & (j <= p)
+
+        def put(row, dtype=ttnn.bfloat16):
+            return ttnn.from_torch(
+                row.view(1, 1, 1, -1),
+                dtype=dtype,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.mesh,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+            )
+
+        kept_blocks = self._select_blocks(scores, put(bias, ttnn.float32), put(complete.float()))
+        ttnn.deallocate(scores)
+        kept = ttnn.repeat_interleave(kept_blocks, r, dim=-1)  # [1, 1, 1, width * r]
+        if width * r < S:
+            kept = ttnn.pad(kept, ((0, 0), (0, 0), (0, 0), (0, S - width * r)), value=0.0)
+        kept = ttnn.add(kept, put(tail.float()))
+        return ttnn.where(kept, 0.0, float("-inf"))
