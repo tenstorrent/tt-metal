@@ -269,7 +269,7 @@ std::shared_ptr<MeshBuffer> MeshBuffer::create(
         auto mesh_buffer = std::shared_ptr<MeshBuffer>(
             new MeshBuffer(mesh_buffer_config, device_local_config, 0, device_local_size, mesh_device));
         mesh_buffer->initialize_device_buffers();
-        Inspector::mesh_buffer_allocated(mesh_buffer.get());
+        Inspector::mesh_buffer_allocated(mesh_buffer.get(), mesh_device);
         return mesh_buffer;
     }
 
@@ -351,7 +351,7 @@ std::shared_ptr<MeshBuffer> MeshBuffer::create(
         mesh_buffer->initialize_device_buffers();
     }
 
-    Inspector::mesh_buffer_allocated(mesh_buffer.get());
+    Inspector::mesh_buffer_allocated(mesh_buffer.get(), mesh_device);
     return mesh_buffer;
 }
 
@@ -405,7 +405,7 @@ bool MeshBuffer::is_allocated() const {
 MeshBuffer::~MeshBuffer() { deallocate(); }
 
 MeshBuffer::MeshBuffer(MeshBuffer&& other) noexcept :
-    config_((Inspector::mesh_buffer_deallocated(&other), other.config_)),
+    config_((Inspector::mesh_buffer_deallocated(&other, other.mesh_device_.lock().get()), other.config_)),
     device_local_config_(std::move(other.device_local_config_)),
     mesh_device_(std::move(other.mesh_device_)),
     devices_lifetime_(std::move(other.devices_lifetime_)),
@@ -419,13 +419,13 @@ MeshBuffer::MeshBuffer(MeshBuffer&& other) noexcept :
     other.state_ = DeallocatedState{};
     other.address_ = 0;
     other.device_local_size_ = 0;
-    Inspector::mesh_buffer_allocated(this);
+    Inspector::mesh_buffer_allocated(this, mesh_device_.lock().get());
 }
 
 MeshBuffer& MeshBuffer::operator=(MeshBuffer&& other) noexcept {
     if (this != &other) {
         deallocate();
-        Inspector::mesh_buffer_deallocated(&other);
+        Inspector::mesh_buffer_deallocated(&other, other.mesh_device_.lock().get());
         config_ = other.config_;
         device_local_config_ = std::move(other.device_local_config_);
         mesh_device_ = std::move(other.mesh_device_);
@@ -441,7 +441,7 @@ MeshBuffer& MeshBuffer::operator=(MeshBuffer&& other) noexcept {
         other.state_ = DeallocatedState{};
         other.address_ = 0;
         other.device_local_size_ = 0;
-        Inspector::mesh_buffer_allocated(this);
+        Inspector::mesh_buffer_allocated(this, mesh_device_.lock().get());
     }
     return *this;
 }
@@ -450,7 +450,7 @@ void MeshBuffer::deallocate() {
     // Guard against double reporting to Inspector if deallocate() was called explicitly and then again in the
     // destructor.
     if (!std::holds_alternative<DeallocatedState>(state_)) {
-        Inspector::mesh_buffer_deallocated(this);
+        Inspector::mesh_buffer_deallocated(this, mesh_device_.lock().get());
     }
 
     // get_device_buffer() checks state_ and builds device buffers under this lock, so it cannot build a device buffer
