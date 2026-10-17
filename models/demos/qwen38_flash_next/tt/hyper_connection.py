@@ -37,6 +37,53 @@ TILE = ttnn.TILE_SIZE
 COMPUTE_HIFI4 = ttnn.types.BlackholeComputeKernelConfig(
     math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=PACKER_L1_ACC
 )
+# W_di has only 11 (mixer: 10) output tiles, so its matmul gets 11 core columns whatever the program; the default
+# program also steps over K = 4H in blocks of 2 tiles and is bound by those 160 steps. Wide K blocks cut it ~4x at
+# decode and ~5x at 128 tokens (Blackhole, one chip).
+DI_MAX_IN0_BLOCK_W = 40  # 8 K steps over 4H = 320 tiles; wider blocks gain < 1 us
+DI_MAX_IN0_BLOCK_TILES = 128  # per_core_M * in0_block_w: double-buffered bf16 in0 blocks <= 512 KB of L1
+# Beyond 16 tile rows per core the L1 cap narrows K blocks to <= 8 tiles and the default program is as fast
+# (8192 tokens: 26 rows per core, 1297 us vs 1220 us default).
+DI_MAX_PER_CORE_M = 16
+MAX_FP32_DEST_TILES = 4  # fp32 dest accumulation halves the 8-tile dest
+
+
+def _largest_divisor(n, at_most):
+    return max(d for d in range(1, at_most + 1) if n % d == 0)
+
+
+def di_program_config(grid, n, k):
+    """Program config of the W_di projection [n, k] x [k, di_width] on a compute grid (CoreCoord): one output tile
+    column per core column; one tile row (decode) multicasts in0 along a row of cores, more rows spread over the
+    core rows (2D). None (the default program) for long prefill."""
+    m_tiles = -(-n // TILE)
+    k_tiles = k // TILE
+    if m_tiles == 1:
+        return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+            compute_with_storage_grid_size=grid,
+            in0_block_w=_largest_divisor(k_tiles, DI_MAX_IN0_BLOCK_W),
+            out_subblock_h=1,
+            out_subblock_w=1,
+            per_core_M=1,
+            per_core_N=1,
+            fuse_batch=True,
+            fused_activation=None,
+            mcast_in0=True,
+        )
+    per_core_m = -(-m_tiles // grid.y)
+    if per_core_m > DI_MAX_PER_CORE_M:
+        return None
+    return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+        compute_with_storage_grid_size=grid,
+        in0_block_w=_largest_divisor(k_tiles, min(DI_MAX_IN0_BLOCK_W, max(1, DI_MAX_IN0_BLOCK_TILES // per_core_m))),
+        out_subblock_h=_largest_divisor(per_core_m, MAX_FP32_DEST_TILES),
+        out_subblock_w=1,
+        per_core_M=per_core_m,
+        per_core_N=1,
+        transpose_mcast=False,
+        fused_activation=None,
+        fuse_batch=True,
+    )
 
 
 def expand_streams(x, hc_count):
@@ -63,8 +110,8 @@ class HyperConnection:
         width = hc_count * hidden
         self.di_width = hc_lowrank + (TILE if combine else 0)
         replicate = ttnn.ReplicateTensorToMesh(mesh)
-        grid = mesh.compute_with_storage_grid_size()
-        self.core_grid = ttnn.CoreGrid(y=grid.y, x=grid.x)
+        self.grid = mesh.compute_with_storage_grid_size()
+        self.core_grid = ttnn.CoreGrid(y=self.grid.y, x=self.grid.x)
         cache_dir = None if cache_dir is None else Path(cache_dir)
 
         def cached(name, dtype):
@@ -137,7 +184,13 @@ class HyperConnection:
         for t in normed:
             ttnn.deallocate(t)
 
-        di = ttnn.linear(xn, self.w_di, compute_kernel_config=COMPUTE_HIFI4, dtype=ttnn.float32)
+        di = ttnn.linear(
+            xn,
+            self.w_di,
+            program_config=di_program_config(self.grid, xn.shape[-2], xn.shape[-1]),
+            compute_kernel_config=COMPUTE_HIFI4,
+            dtype=ttnn.float32,
+        )
         n = di.shape[-2]
         down = ttnn.slice(di, (0, 0, 0, 0), (1, 1, n, self.lowrank)) if self.combine else di
         act_fp32 = ttnn.silu(down)
