@@ -648,12 +648,12 @@ std::optional<tt::tt_metal::distributed::MeshTraceId> GetCurrentMeshTraceId(
 }
 
 std::optional<tt::tt_metal::distributed::MeshTraceId> GetCurrentMeshTraceId(
-    tt::tt_metal::distributed::MeshDevice* mesh_device, uint8_t cq_id) {
+    const tt::tt_metal::distributed::MeshDevice& mesh_device, uint8_t cq_id) {
     // The queue is only looked up with fast dispatch (trace_id() is not supported otherwise).
-    if (!mesh_device->impl().metal_env().get_rtoptions().get_fast_dispatch()) {
+    if (!mesh_device.impl().metal_env().get_rtoptions().get_fast_dispatch()) {
         return std::nullopt;
     }
-    return GetCurrentMeshTraceId(mesh_device->mesh_command_queue(cq_id));
+    return GetCurrentMeshTraceId(mesh_device.mesh_command_queue(cq_id));
 }
 
 void EmitMeshWorkloadDebugEntry(

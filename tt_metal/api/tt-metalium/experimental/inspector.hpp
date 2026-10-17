@@ -34,7 +34,7 @@ std::optional<tt::tt_metal::distributed::MeshTraceId> GetCurrentMeshTraceId(
 // Same as above for command queue `cq_id` of `mesh_device`. The queue is only looked up with fast dispatch, so
 // `cq_id` is not validated on slow dispatch.
 std::optional<tt::tt_metal::distributed::MeshTraceId> GetCurrentMeshTraceId(
-    tt::tt_metal::distributed::MeshDevice* mesh_device, uint8_t cq_id);
+    const tt::tt_metal::distributed::MeshDevice& mesh_device, uint8_t cq_id);
 
 // Emit a debug entry for a mesh workload execution on `mesh_device`, capturing the operation name and tensor specs.
 void EmitMeshWorkloadDebugEntry(
