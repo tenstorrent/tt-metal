@@ -18,6 +18,7 @@ lm_head -> output, GDN ``linear_attn.*`` kept RAW for the TP loaders. Flash-Next
 (``*_hyper_connection.*``, ``hyper_connection_mixer.*``, ``ple.*``, ``self_attn.indexer.*``) keep their
 names. Vision and MTP weights are not exposed.
 """
+
 import json
 import re
 import struct
@@ -105,6 +106,10 @@ class Qwen4ExpCheckpoint:
     def num_layers(self):
         return len(self._layers)
 
+    @property
+    def layer_indices(self):
+        return sorted(self._layers)
+
     def local_file(self, filename):
         """Path of a shard file, downloading it first when the snapshot lacks it."""
         path = self.path / filename
@@ -183,7 +188,7 @@ def load_qwen4_exp_state_dict(model_path, n_layers=None, repo_id=None, include_n
     include_ngram_table=True adds the raw ``ple.ple_embedding.ngram_embedding.shard_*`` tensors.
     """
     ckpt = Qwen4ExpCheckpoint(model_path, repo_id=repo_id)
-    layers = sorted(ckpt._layers) if n_layers is None else [i for i in sorted(ckpt._layers) if i < n_layers]
+    layers = ckpt.layer_indices if n_layers is None else [i for i in ckpt.layer_indices if i < n_layers]
     state_dict = ckpt.globals().materialize()
     for i in layers:
         state_dict.update(ckpt.layer(i).materialize())
@@ -193,3 +198,98 @@ def load_qwen4_exp_state_dict(model_path, n_layers=None, repo_id=None, include_n
             if n_layers is None or int(short.split(".")[1]) < n_layers:
                 state_dict[short] = ckpt.read(key)
     return state_dict
+
+
+class StateDictCheckpoint:
+    """The Qwen4ExpCheckpoint interface over an in-memory state dict (HF or short key names), for tests.
+
+    The n-gram table is the single ``layers.<i>.ple.ple_embedding.ngram_embedding.weight`` of an HF module, or the
+    raw ``shard_*`` tensors of a checkpoint concatenated along rows (as HF does).
+    """
+
+    def __init__(self, state_dict):
+        self._sd = {}
+        self._layers: Dict[int, Dict[str, str]] = {}
+        self._globals: Dict[str, str] = {}
+        ngram = {}
+        for key, tensor in state_dict.items():
+            if "visual" in key or key.startswith("mtp"):
+                continue
+            short = _short_key(key)
+            m = NGRAM_SHARD_RE.search(short)
+            if m or short.endswith(".ngram_embedding.weight"):
+                ngram[int(m.group(1)) if m else 0] = tensor
+                continue
+            self._sd[short] = tensor
+            if short.startswith("layers."):
+                self._layers.setdefault(int(short.split(".")[1]), {})[short] = short
+            else:
+                self._globals[short] = short
+        self._ngram = torch.cat([ngram[i] for i in sorted(ngram)]) if ngram else None
+
+    @property
+    def num_layers(self):
+        return len(self._layers)
+
+    @property
+    def layer_indices(self):
+        return sorted(self._layers)
+
+    def read(self, key):
+        return self._sd[key]
+
+    def layer(self, idx):
+        return LazyStateDict(self, self._layers[idx])
+
+    def globals(self):
+        return LazyStateDict(self, self._globals)
+
+    def ngram_table(self):
+        assert self._ngram is not None, "state dict has no n-gram table"
+        return self._ngram
+
+
+# Every checkpoint tensor the TT model reads, and every one it leaves out on purpose. check_weight_coverage
+# fails on any other name, so a renamed or new checkpoint tensor cannot be dropped silently.
+LAYER_TENSORS = {
+    "hyper-connections": r"(attn|mlp)_hyper_connection\.(hc_norm|input_mix_weight_down|input_mix_weight_up"
+    r"|block_inject_weight)\.weight",
+    "GDN": r"linear_attn\.(A_log|dt_bias|(conv1d|in_proj_a|in_proj_b|in_proj_qkv|in_proj_z|norm|out_proj)\.weight)",
+    "attention": r"self_attn\.(q_proj|k_proj|v_proj|o_proj|q_norm|k_norm)\.weight",
+    "MoE": r"mlp\.(gate\.weight|experts\.(gate_up_proj|down_proj)|shared_expert\.(gate_proj|up_proj|down_proj)\.weight"
+    r"|shared_expert_gate\.weight)",
+    "PLE": r"ple\.(key_proj|value_proj|conv1d|norm_key|norm_query|norm_conv)\.weight",
+}
+LAYER_TENSORS_IGNORED = {
+    # QSA selects every token up to indexer_budget, where it is dense attention (the decoder layer refuses
+    # max_seq_len > indexer_budget), so its indexer is not needed yet.
+    "QSA indexer (dense up to indexer_budget)": r"self_attn\.indexer\..+",
+    # Hash constants that hash_indices derives from the config.
+    "n-gram hash constants (recomputed on host)": r"ple\.ple_embedding\.(layer_multipliers|ngram_heads_offsets"
+    r"|ngram_heads_vocab_sizes)",
+}
+GLOBAL_TENSORS = {
+    "embedding": r"tok_embeddings\.weight",
+    "final mixer": r"hyper_connection_mixer\.(hc_norm|input_mix_weight_down|input_mix_weight_up)\.weight",
+    "lm_head": r"output\.weight",
+}
+
+
+def unmapped_tensors(checkpoint, layers=None):
+    """Checkpoint tensor names (short keys) of the given layers (all when None) and the globals that neither the TT
+    model reads nor are listed as ignored."""
+    layer_re = re.compile("|".join(f"(?:{p})" for p in (*LAYER_TENSORS.values(), *LAYER_TENSORS_IGNORED.values())))
+    global_re = re.compile("|".join(f"(?:{p})" for p in GLOBAL_TENSORS.values()))
+    unmapped = [k for k in checkpoint.globals() if not global_re.fullmatch(k)]
+    for i in checkpoint.layer_indices if layers is None else layers:
+        prefix = f"layers.{i}."
+        unmapped += [prefix + k for k in checkpoint.layer(i).sub(prefix) if not layer_re.fullmatch(k)]
+    return unmapped
+
+
+def check_weight_coverage(checkpoint, layers=None):
+    """Raise on checkpoint tensors (MTP and vision excluded) that the TT model would silently drop."""
+    unmapped = unmapped_tensors(checkpoint, layers)
+    if unmapped:
+        shown = ", ".join(unmapped[:20]) + (f" (+{len(unmapped) - 20} more)" if len(unmapped) > 20 else "")
+        raise ValueError(f"{len(unmapped)} checkpoint tensors are not mapped to the TT model: {shown}")
