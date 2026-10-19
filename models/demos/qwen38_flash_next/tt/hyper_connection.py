@@ -63,6 +63,8 @@ class HyperConnection:
         width = hc_count * hidden
         self.di_width = hc_lowrank + (TILE if combine else 0)
         replicate = ttnn.ReplicateTensorToMesh(mesh)
+        grid = mesh.compute_with_storage_grid_size()
+        self.core_grid = ttnn.CoreGrid(y=grid.y, x=grid.x)
         cache_dir = None if cache_dir is None else Path(cache_dir)
 
         def cached(name, dtype):
@@ -143,10 +145,12 @@ class HyperConnection:
             ttnn.deallocate(down)
         act = ttnn.typecast(act_fp32, ttnn.bfloat16)
         ttnn.deallocate(act_fp32)
-        up = ttnn.linear(act, self.w_up, compute_kernel_config=COMPUTE_HIFI4)
+        # core_grid makes the matmul program apply the sigmoid before packing; without it, linear runs the
+        # activation as a separate unary op on the bf16 output.
+        gate = ttnn.linear(
+            act, self.w_up, activation="sigmoid", compute_kernel_config=COMPUTE_HIFI4, core_grid=self.core_grid
+        )
         ttnn.deallocate(act)
-        gate = ttnn.sigmoid(up)
-        ttnn.deallocate(up)
         gated = ttnn.multiply(gate, xn)
         ttnn.deallocate(gate)
         ttnn.deallocate(xn)
