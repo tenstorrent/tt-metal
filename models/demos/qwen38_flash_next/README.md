@@ -14,7 +14,7 @@ Qwen3.8-Flash-Next (`model_type: qwen4_exp`) is a hybrid Gated DeltaNet / gated 
 
 ## Tested Configurations
 
-No CI configuration yet. The block tests below pass on a 32-chip Blackhole Galaxy simulator (ttsim v1.10.9) with random weights:
+No CI configuration yet. The tests below pass with random weights, the block tests on a 32-chip Blackhole Galaxy simulator (ttsim v1.10.9) and the decoder layer tests on a 32-chip Blackhole Galaxy:
 
 | Test | Mesh | Result |
 |---|---|---|
@@ -25,8 +25,9 @@ No CI configuration yet. The block tests below pass on a 32-chip Blackhole Galax
 | Full MoE block (64 experts, 32 tokens) | 8×4 | PCC ≥ 0.99 vs a torch transcription of the HF block |
 | Hyper-connections + final mixer (17, 32, 100, 128 tokens) | 8×4 | PCC ≥ 0.999 vs HF |
 | Attention prefill, 2D TP | 8×4 | hardware only [^attn] |
-| Decoder layer 0: GDN + hyper-connections + MoE (64 experts), prefill 128 tokens | 8×4 | PCC ≥ 0.99 vs HF (residual 0.999997, update 0.993) |
-| Decoder layer 3: gated attention + hyper-connections + MoE | 8×4 | hardware only [^attn] |
+| Decoder layer 0: GDN + hyper-connections + MoE (64 experts), prefill 128 tokens + 3 decode steps | 8×4 | PCC ≥ 0.99 vs HF (residual 0.999997, GDN ≥ 0.9997, MoE ≥ 0.9998) |
+| Decoder layer 3: gated attention + hyper-connections + MoE (64 experts), prefill 64 tokens + 3 decode steps | 8×4 | PCC ≥ 0.99 vs HF (residual ≥ 0.999997, attention ≥ 0.9994, MoE ≥ 0.9998); hardware only [^attn] |
+| Decoder layer 1: PLE + GDN + hyper-connections + MoE (64 experts), prefill 128 tokens + 3 decode steps | 8×4 | PCC ≥ 0.99 vs HF (residual ≥ 0.99997, GDN ≥ 0.9996, MoE ≥ 0.9996) |
 
 ## Code Support Matrix
 
@@ -41,13 +42,14 @@ Legend: 🟢 fully supported · 🟡 supported with known issues / limitations �
 | Gated full attention, 2D TP | 🟡 [^qsa] [^attn] |
 | Expert-parallel MoE + shared expert | 🟢 |
 | Hyper-connections | 🟢 |
-| N-gram embedding + PLE | 🔴 |
-| Decoder layer (hyper-connections + GDN / attention + MoE) | 🟡 [^layer] |
+| N-gram embedding + PLE | 🟡 [^ple] |
+| Decoder layer (PLE + hyper-connections + GDN / attention + MoE) | 🟡 [^layer] |
 | YaRN 1M context | 🔴 |
 | Full model / demo / vLLM serving | 🔴 |
 
 [^attn]: Implemented; not testable on the simulator: the SDPA kernel packs with L1 accumulation in its softmax row reductions regardless of the compute config, which ttsim does not model (`Disable_pack_zero_flags`). The attention tests are skipped there.
-[^layer]: `tt/decoder_layer.py` (`Qwen38FlashNextDecoderLayer`). Its decode steps and the attention layer have not run yet.
+[^layer]: `tt/decoder_layer.py` (`Qwen38FlashNextDecoderLayer`). Attention layers need `max_seq_len` ≤ the QSA indexer budget [^qsa].
+[^ple]: One user per mesh row (`max_batch_size` 1). Tested inside the decoder layer (layer 1), with a small random n-gram table instead of the real one.
 [^qsa]: Without the QSA indexer, which is exact for contexts up to 2048 tokens (the indexer keeps every token below its budget).
 
 ## Prerequisites

@@ -5,9 +5,15 @@
 
 Three layers: 0 (GDN), 3 (gated attention) and 1 (GDN + PLE). Each test checks a prefill, then
 QWEN38_DECODE_STEPS single-token decode steps from its state (0: prefill only). Each mesh row gets its own
-residual streams and tokens; every chip must match its row's reference, for the new residual and for the layer's
-update alone (new - old residual): the update is a few percent of the residual, so the residual PCC on its own
-would hide a broken block.
+residual streams and tokens; every chip must match its row's reference, for the new residual and for the outputs
+of the layer's two blocks (the GDN / attention mixer and the MoE): the blocks add a few percent to the residual, so
+the residual PCC on its own would hide a broken block.
+
+The blocks are checked on their outputs, not on the update new - old residual: the residual is bf16 with streams
+scaled up to 4x, whose rounding step (~0.016 at 4) is as large as an attention update, so the update PCC stays
+below 0.99 even for an exact device (bf16-rounding the HF output alone gives ~0.98 in prefill, ~0.965 in decode).
+The MoE reference is routed to the experts the device picked, as in test_galaxy_moe.py: bf16 router logits may
+legitimately swap experts whose logits tie within rounding.
 
 Reference vs device: the HF reference is ONE causal pass over the whole sequence (prefill + decode tokens) with no
 cache, while the TT layer runs stateful: a prefill, then one token per decode step from the state the previous
@@ -21,6 +27,7 @@ lookup (here from the HF layer's small random table), one token stream per mesh 
 """
 
 import os
+from functools import partial
 
 import pytest
 import torch
@@ -118,14 +125,75 @@ def _upload_rows(mesh_device, x):
     return x_tt
 
 
-def _check(mesh_device, out_tt, h, reference, what):
-    """New residual and the update alone, every chip vs its own row's reference."""
+def _per_chip(mesh_device, t):
+    """t read back as [rows, cols, N, H]; also takes the [1, N, H] output some GDN paths return."""
+    rows, cols = mesh_device.shape
+    out = ttnn.to_torch(
+        t, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=(0, 1))
+    )
+    return out.reshape(rows, cols, -1, t.shape[-1]).float()
+
+
+def _record_blocks(mesh_device, layer):
+    """Wrap the layer's mixer (GDN / attention) and MoE so each forward records, per chip, the mixer output, the
+    MoE output and the experts the device router picked, read back before the layer frees them."""
+    got = {}
+
+    def record(fn, key, read):
+        def wrapped(*args, **kwargs):
+            out = fn(*args, **kwargs)
+            got[key] = read(out)
+            return out
+
+        return wrapped
+
+    def read_indices(routed):
+        idx = ttnn.typecast(routed[0], ttnn.uint32)
+        out = per_device(mesh_device, idx).long()  # [rows, cols, N, k]
+        ttnn.deallocate(idx)
+        return out
+
+    for name in ("forward_prefill", "forward_decode"):
+        setattr(layer.attention, name, record(getattr(layer.attention, name), "mixer", partial(_per_chip, mesh_device)))
+    layer.moe.route = record(layer.moe.route, "experts", read_indices)
+    layer.moe.forward = record(layer.moe.forward, "moe", partial(_per_chip, mesh_device))
+    return got
+
+
+def _hf_blocks(hf_layer, cfg, h, ids):
+    """One causal pass of the HF layer -> (new residual [B, T, 4H], mixer output [B, T, H], MoE input [B, T, H])."""
+    mixer = hf_layer.linear_attn if hf_layer.layer_type == "linear_attention" else hf_layer.self_attn
+    got = {}
+
+    def keep_mixer_out(module, args, out):
+        got["mixer"] = (out[0] if isinstance(out, tuple) else out).detach().clone()
+
+    def keep_moe_in(module, args):
+        got["moe_in"] = args[0].detach().clone()
+
+    hooks = [mixer.register_forward_hook(keep_mixer_out), hf_layer.mlp.register_forward_pre_hook(keep_moe_in)]
+    try:
+        out = ref.run_decoder_layer(hf_layer, cfg, h, ids)
+    finally:
+        for hook in hooks:
+            hook.remove()
+    return out, got["mixer"], got["moe_in"]
+
+
+def _check(mesh_device, layer, hf_layer, out_tt, dev, reference, mixer_ref, moe_in, what):
+    """New residual, mixer output and MoE output, every chip vs its own row's reference. The MoE reference runs
+    on the HF MoE input, routed to the experts the device picked (columns of a row route identically: column 0)."""
     out = per_device(mesh_device, out_tt)
     ttnn.deallocate(out_tt)
-    assert out.shape[-1] == h.shape[-1], f"{what}: residual width {out.shape[-1]} != {h.shape[-1]}"
+    assert out.shape[-1] == reference.shape[-1], f"{what}: residual width {out.shape[-1]} != {reference.shape[-1]}"
     full = assert_rows_match(out, reference, PCC, f"{what} residual")
-    update = assert_rows_match(out - h.float()[:, None], reference - h.float(), PCC, f"{what} update")
-    print(f"{what}: PCC residual {full:.6f}, update {update:.6f}")
+    mixer_name = "GDN" if layer.is_linear else "attention"
+    mixer = assert_rows_match(dev["mixer"], mixer_ref, PCC, f"{what} {mixer_name} output")
+    moe_ref = torch.stack(
+        [ref.run_moe(hf_layer.mlp, moe_in[r], indices=dev["experts"][r, 0]) for r in range(moe_in.shape[0])]
+    )
+    moe = assert_rows_match(dev["moe"], moe_ref, PCC, f"{what} MoE output")
+    print(f"{what}: PCC residual {full:.6f}, {mixer_name} {mixer:.6f}, MoE {moe:.6f}")
 
 
 @torch.no_grad()
@@ -145,10 +213,12 @@ def test_decoder_layer_matches_hf(mesh_device, variant):
     _assert_same_bf16_weights(hf_layer, sd)
     layer = Qwen38FlashNextDecoderLayer(mesh_device, args, sd, layer_idx, TT_CCL(mesh_device), ngram=ngram)
     layer.reset_state()
+    dev = _record_blocks(mesh_device, layer)
 
     h, ids = _inputs(mesh_device.shape[0], seq_len + DECODE_STEPS, cfg, seed=layer_idx + 1)
     # One causal pass gives the target of the prefill and of every decode step (see the module docstring).
-    reference = ref.run_decoder_layer(hf_layer, cfg, h, ids if variant == "ple" else None)
+    reference, mixer_ref, moe_in = _hf_blocks(hf_layer, cfg, h, ids if variant == "ple" else None)
+    check = partial(_check, mesh_device, layer, hf_layer)
 
     rope = {}
     if not layer.is_linear:
@@ -156,7 +226,15 @@ def test_decoder_layer_matches_hf(mesh_device, variant):
     h_tt = _upload_rows(mesh_device, h[:, None, :seq_len])
     out = layer.forward(h_tt, mode="prefill", ple_input_ids=ids[:, :seq_len], **rope)
     ttnn.deallocate(h_tt)
-    _check(mesh_device, out, h[:, :seq_len], reference[:, :seq_len], f"layer {layer_idx} ({variant}) S={seq_len}")
+    prefill = slice(0, seq_len)
+    check(
+        out,
+        dev,
+        reference[:, prefill],
+        mixer_ref[:, prefill],
+        moe_in[:, prefill],
+        f"layer {layer_idx} ({variant}) S={seq_len}",
+    )
 
     for step in range(DECODE_STEPS):
         t = seq_len + step
@@ -171,7 +249,13 @@ def test_decoder_layer_matches_hf(mesh_device, variant):
         h_tt = _upload_rows(mesh_device, h[:, None, t : t + 1])
         out = layer.forward(h_tt, mode="decode", ple_input_ids=ids[:, t : t + 1], **rope)
         ttnn.deallocate(h_tt)
-        _check(
-            mesh_device, out, h[:, t : t + 1], reference[:, t : t + 1], f"layer {layer_idx} ({variant}) decode {step}"
+        token = slice(t, t + 1)
+        check(
+            out,
+            dev,
+            reference[:, token],
+            mixer_ref[:, token],
+            moe_in[:, token],
+            f"layer {layer_idx} ({variant}) decode {step}",
         )
     print(f"layer {layer_idx} ({variant}): prefill S={seq_len} + {DECODE_STEPS} decode step(s) checked")
