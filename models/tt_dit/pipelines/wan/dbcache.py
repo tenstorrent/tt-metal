@@ -22,6 +22,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.tt_dit.pipelines.wan.dbcache_cfg_batching import CfgBatchedStepMixin
 from models.tt_dit.utils.dbcache import DBCacheConfig, DBCacheContext
 from models.tt_dit.utils.dbcache_runner import ResidualForecaster
 from models.tt_dit.utils.tensor import from_torch
@@ -96,7 +97,7 @@ class WanDBCacheConfig:
         return (self.high_noise, self.low_noise)[idx]
 
 
-class ExpertCacheRunner:
+class ExpertCacheRunner(CfgBatchedStepMixin):
     """Buffers, tracers and decision context for one Wan expert (transformer)."""
 
     NUM_BRANCHES = 2  # 0 = conditional, 1 = unconditional
@@ -292,6 +293,9 @@ class ExpertCacheRunner:
         unconditional one. Returned tensors are this runner's persistent buffers when more than one
         branch runs (the tracers reuse their output tensors between calls). ``valid_11N1`` masks
         the sequence padding out of the residual diff (see ``cache_head``).
+
+        With the transformer's CFG batching, an untraced step runs both branches together (see
+        `CfgBatchedStepMixin`) and returns new tensors rather than the persistent buffers.
         """
         cfg = self.config
         ctx = self.context
@@ -300,6 +304,16 @@ class ExpertCacheRunner:
 
         rope = {"rope_cos_1HND": rope_cos_1HND, "rope_sin_1HND": rope_sin_1HND, "trans_mat": trans_mat}
         multi_branch = len(prompts_1BLP) > 1
+        if multi_branch and self.model.cfg_batch and not traced:
+            return self._run_step_cfg_batched(
+                spatial_1BNI=spatial_1BNI,
+                prompts_1BLP=prompts_1BLP,
+                rope=rope,
+                N=N,
+                timestep=timestep,
+                gather_output=gather_output,
+                valid_11N1=valid_11N1,
+            )
         outputs: list[ttnn.Tensor] = []
 
         assert self.spatial_in is not None and self.prompt_in is not None and self.prev_fn_in is not None

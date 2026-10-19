@@ -27,12 +27,29 @@ from ....layers.normalization import DistributedLayerNorm
 from ....parallel.config import DiTParallelConfig
 from ....parallel.manager import CCLManager
 from ....utils import cache
-from ....utils.matmul import resolves_fused_mmrs_config
+from ....utils.matmul import (
+    FusedMMRSConfig,
+    register_fused_mmrs_configs,
+    register_matmul_configs,
+    resolves_fused_mmrs_config,
+)
 from ....utils.mochi import get_rot_transformation_mat
 from ....utils.padding import pad_vision_seq_parallel, torch_pad
 from ....utils.substate import pop_substate, rename_substate
 from ....utils.tensor import bf16_tensor, from_torch, unflatten
 from .attention_wan import WanAttention
+from .cfg_batching import WanCfgBatchingMixin
+
+# Optimal FFN blockings for the CFG-batched rows on WH Galaxy 4x8: ff1 at 720p, and ff2 fused with its reduce-scatter
+# and the residual addcmul at 480p and 720p (matmul on 8x7, reduce-scatter on the rows below it).
+register_matmul_configs({"8x8": {(18944, 5120, 3456): (8, 10, 8, (2, 2))}})  # ff1 + GELU
+register_fused_mmrs_configs(
+    {
+        ttnn.CoreCoord(8, 9): {
+            (m, 3456, 5120): FusedMMRSConfig(ttnn.CoreCoord(8, 7), 6, 4, 10, 2, 2, None, 1) for m in (8192, 18944)
+        }
+    }
+)
 
 
 class WanTransformerBlock(Module):
@@ -171,6 +188,7 @@ class WanTransformerBlock(Module):
         rope_sin: ttnn.Tensor,
         trans_mat: ttnn.Tensor,
         cross_attn_mask: ttnn.Tensor | None = None,
+        negative_prompt_1BLP: ttnn.Tensor | None = None,
     ) -> ttnn.Tensor:
         """
         spatial_1BND: fractured N on SP, fractured D on TP
@@ -180,12 +198,14 @@ class WanTransformerBlock(Module):
         rope_cos_BANH: fractured N on SP, A (num_heads) on TP
         rope_sin_BANH: fractured N on SP, A (num_heads) on TP
         trans_mat: replicated on SP, replicated D on TP
+        negative_prompt_1BLP: (CFG batching, see cfg_batching) the uncond prompt; prompt_1BLP is then the cond one
 
         Outputs:
         spatial_1BND: fractured N on SP, fractured D on TP
         """
 
         assert temb_1BTD.shape[2] == 6, "wan2.2 14b expects 6 chunks in timestep embedding"
+        cfg_batched = negative_prompt_1BLP is not None
 
         shifted_temb_1BTD = self.scale_shift_table.data + temb_1BTD
         shift_msa_1B1D, scale_msa_1B1D, gate_msa_1B1D, c_shift_msa_1B1D, c_scale_msa_1B1D, c_gate_msa_1B1D = ttnn.chunk(
@@ -210,6 +230,7 @@ class WanTransformerBlock(Module):
             trans_mat=trans_mat,
             addcmul_residual=spatial_1BND,
             addcmul_gate=gate_msa_1B1D,
+            cfg_batched=cfg_batched,
         )
 
         # Cross attention on prompt
@@ -219,7 +240,9 @@ class WanTransformerBlock(Module):
             spatial_1BND=spatial_normed_1BND,
             N=N,
             prompt_1BLP=prompt_1BLP,
+            negative_prompt_1BLP=negative_prompt_1BLP,
             cross_attn_mask=cross_attn_mask,
+            cfg_batched=cfg_batched,
         )
         spatial_1BND = spatial_1BND + attn_output_1BND
 
@@ -266,7 +289,7 @@ class WanTransformerBlock(Module):
         return spatial_1BND
 
 
-class WanTransformer3DModel(Module):
+class WanTransformer3DModel(WanCfgBatchingMixin, Module):
     def __init__(
         self,
         *,
@@ -289,6 +312,7 @@ class WanTransformer3DModel(Module):
         model_type: str = "t2v",
         output_dtype: ttnn.DataType = ttnn.float32,
         lora_enabled: bool = False,
+        cfg_batch: bool = False,
     ) -> None:
         super().__init__()
 
@@ -297,6 +321,8 @@ class WanTransformer3DModel(Module):
         self.parallel_config = parallel_config
         self.is_fsdp = is_fsdp
         self.lora_enabled = lora_enabled
+        # Run the cond and uncond passes of classifier-free guidance as one forward (see cfg_batching).
+        self.cfg_batch = cfg_batch
         self.fsdp_mesh_axis = self.parallel_config.sequence_parallel.mesh_axis if is_fsdp else None
         self.model_type = model_type
         self.cached_rope_features = {}
@@ -693,6 +719,20 @@ class WanTransformer3DModel(Module):
         *,
         gather_output: bool = True,
     ) -> ttnn.Tensor:
+        if do_classifier_free_guidance and self.cfg_batch:
+            cond, uncond = self.inner_step_cfg_batched(
+                spatial_1BNI,
+                prompt_1BLP,
+                negative_prompt_1BLP,
+                rope_cos_1HND,
+                rope_sin_1HND,
+                trans_mat,
+                N,
+                timestep,
+                gather_output=gather_output,
+            )
+            return ttnn.lerp(uncond, cond, guidance_scale)
+
         cond = self.inner_step(
             spatial_1BNI,
             prompt_1BLP,
@@ -735,7 +775,7 @@ class WanTransformer3DModel(Module):
     #   cache_tail: last Bn blocks + output norm/projection (+ optional SP gather).
     #
     # Each piece only takes/returns ttnn tensors and Python scalars so it can be wrapped in a
-    # `Tracer` independently.
+    # `Tracer` independently. With CFG batching, `cache_body` takes the uncond prompt as well (see cfg_batching).
     # ------------------------------------------------------------------------------------------
     def _run_blocks(
         self,
@@ -747,11 +787,13 @@ class WanTransformer3DModel(Module):
         rope_cos_1HND: ttnn.Tensor,
         rope_sin_1HND: ttnn.Tensor,
         trans_mat: ttnn.Tensor,
+        negative_prompt_1BLP: ttnn.Tensor | None = None,
     ) -> ttnn.Tensor:
         for block in blocks:
             spatial_1BND = block(
                 spatial_1BND=spatial_1BND,
                 prompt_1BLP=prompt_1BLP,
+                negative_prompt_1BLP=negative_prompt_1BLP,
                 temb_1BTD=timestep_proj_1BTD,
                 N=N,
                 rope_cos=rope_cos_1HND,
@@ -840,10 +882,12 @@ class WanTransformer3DModel(Module):
         *,
         num_fn_blocks: int,
         num_bn_blocks: int,
+        negative_prompt_1BLP: ttnn.Tensor | None = None,
     ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         """Middle blocks ``[num_fn_blocks, num_layers - num_bn_blocks)``.
 
-        Returns ``(spatial_1BND, bn_residual_1BND)`` with ``bn_residual = output - input``.
+        Returns ``(spatial_1BND, bn_residual_1BND)`` with ``bn_residual = output - input``. With
+        ``negative_prompt_1BLP``, ``spatial_1BND`` holds the rows of both CFG passes (see cfg_batching).
         """
         end = len(self.blocks) - num_bn_blocks
         out_1BND = self._run_blocks(
@@ -855,6 +899,7 @@ class WanTransformer3DModel(Module):
             rope_cos_1HND,
             rope_sin_1HND,
             trans_mat,
+            negative_prompt_1BLP=negative_prompt_1BLP,
         )
         bn_residual_1BND = ttnn.subtract(out_1BND, spatial_1BND)
         return out_1BND, bn_residual_1BND
@@ -872,6 +917,7 @@ class WanTransformer3DModel(Module):
         *,
         num_bn_blocks: int,
         gather_output: bool = True,
+        negative_prompt_1BLP: ttnn.Tensor | None = None,
     ) -> ttnn.Tensor:
         """Last ``num_bn_blocks`` blocks followed by the output norm / projection of `inner_step`."""
         if num_bn_blocks > 0:
@@ -884,6 +930,7 @@ class WanTransformer3DModel(Module):
                 rope_cos_1HND,
                 rope_sin_1HND,
                 trans_mat,
+                negative_prompt_1BLP=negative_prompt_1BLP,
             )
 
         return self._project_out(spatial_1BND, temb_11BD, gather_output=gather_output)
@@ -922,6 +969,7 @@ class WanCheckpoint:
         is_fsdp: bool,
         model_type: str,
         lora_enabled: bool = False,
+        cfg_batch: bool = False,
     ) -> WanTransformer3DModel:
         """Construct a ``WanTransformer3DModel`` for this checkpoint (weights NOT loaded).
 
@@ -946,6 +994,7 @@ class WanCheckpoint:
             is_fsdp=is_fsdp,
             model_type=model_type,
             lora_enabled=lora_enabled,
+            cfg_batch=cfg_batch,
         )
 
     def load(
