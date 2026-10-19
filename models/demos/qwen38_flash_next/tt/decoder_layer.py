@@ -5,6 +5,7 @@
 Reference: HF Qwen4ExpTextDecoderLayer. The residual is hc_count (4) streams kept concatenated as
 h [1, 1, N, 4H] (4 x 2560 = 10240), carried into and out of the layer at full width:
 
+  [PLE layer only] h = h + PLE(h, ngram(ids))            (a [N, 4H] term added to all four streams)
   x, g = attn_hyper_connection.pre(h)                     -> block input [N, H], per-stream gains
   y    = GDN(x) or gated attention(x)                     (by layer_types)
   h    = attn_hyper_connection.post(h, y, g)              h_s += y * 2 g_s
@@ -13,7 +14,10 @@ h [1, 1, N, 4H] (4 x 2560 = 10240), carried into and out of the layer at full wi
 
 Layout: each mesh row holds its own tokens, replicated over the row's 4 columns. The GDN / attention / MoE
 blocks end in an all-reduce over the TP axis, so their outputs are full-width and replicated on the row, and the
-hyper-connections run locally on every chip: the layer adds no collective of its own.
+hyper-connections and the PLE run locally on every chip: the layer adds no collective of its own.
+
+PLE state (one user per mesh row): the n-gram token context of every row stays on the host (PLEUserState with
+batch = mesh rows), the PLE conv history on the device (row-sharded, each row its own).
 
 Qwen36DecoderLayer (models/demos/blackhole/qwen36/tt/layer.py) is the structural analogue; its RMSNorms are
 replaced here by the hyper-connections.
@@ -27,6 +31,8 @@ from models.demos.blackhole.qwen36.tt.gdn.tp import TPGatedDeltaNet, load_gdn_we
 from models.demos.blackhole.qwen36.utils.substate import substate
 from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection
 from models.demos.qwen38_flash_next.tt.moe import MoEConfig, Qwen38MoE
+from models.demos.qwen38_flash_next.tt.ple import PLEConfig, Qwen38PLE
+from models.demos.qwen38_flash_next.tt.ple_state import PLEUserState
 
 # GDN, and QSA attention run as full attention (see the indexer_budget check below).
 SUPPORTED_LAYER_TYPES = ("linear_attention", "indexed_attention")
@@ -38,12 +44,15 @@ def _sub(sd, name):
 
 
 class Qwen38FlashNextDecoderLayer:
-    def __init__(self, mesh, args, sd, layer_idx, tt_ccl, cache_dir=None):
+    def __init__(self, mesh, args, sd, layer_idx, tt_ccl, ngram=None, cache_dir=None):
         """sd: this layer's HF weights relative to the layer (linear_attn.* or self_attn.*, mlp.*,
-        attn_hyper_connection.*, mlp_hyper_connection.*), e.g. args.checkpoint().layer(i).sub(f"layers.{i}.").
+        attn_hyper_connection.*, mlp_hyper_connection.*, ple.*), e.g. args.checkpoint().layer(i).sub(f"layers.{i}.").
+        ngram: the n-gram embedding (Qwen38NGramEmbedding) of a layer in args.ple_layer_ids, None elsewhere.
         cache_dir: device-weight cache directory of the layer (args.layer_cache_dir(i))."""
-        if layer_idx in args.ple_layer_ids:
-            raise NotImplementedError(f"layer {layer_idx} adds the per-layer n-gram embedding, not supported yet")
+        if (layer_idx in args.ple_layer_ids) != (ngram is not None):
+            raise ValueError(
+                f"layer {layer_idx}: PLE layers are {args.ple_layer_ids}, n-gram embedding {'given' if ngram else 'missing'}"
+            )
         self.mesh = mesh
         self.args = args
         self.layer_idx = layer_idx
@@ -63,6 +72,21 @@ class Qwen38FlashNextDecoderLayer:
                 "sparse QSA attention is not implemented"
             )
         cache_dir = None if cache_dir is None else Path(cache_dir)
+
+        self.ngram = ngram
+        self.ple = self.ple_state = None
+        if ngram is not None:
+            # The PLE keeps one conv history per mesh row, i.e. one user per row.
+            assert args.max_batch_size == 1, "the PLE decode state holds one user per mesh row"
+            self.ple = Qwen38PLE(
+                mesh,
+                PLEConfig.from_args(args),
+                _sub(sd, "ple"),
+                cache_dir=None if cache_dir is None else cache_dir / "ple",
+            )
+            self.ple_state = PLEUserState.empty(
+                ngram.cfg.eos_token_id, batch_size=mesh.shape[0], ngram_size=ngram.cfg.ngram_size
+            )
 
         def hc(name):
             return HyperConnection(
@@ -91,8 +115,18 @@ class Qwen38FlashNextDecoderLayer:
         )
 
     def reset_state(self):
-        """New sequence: clear the GDN recurrent / conv state or the attention KV caches."""
+        """New sequence: clear the GDN recurrent / conv state or the attention KV caches, and the PLE n-gram
+        context and conv history."""
         self.attention.reset_state()
+        if self.ple_state is not None:
+            self.ple_state.reset(self.ngram.cfg.eos_token_id)
+
+    def _ple(self, h, ple_input_ids):
+        """PLE term [1, 1, N, 4H] of the host token ids [mesh rows, N], one row of ids per mesh row."""
+        emb = self.ple_state.ngram_forward(self.ngram, ple_input_ids)
+        out = self.ple_state.ple_forward(self.ple, h, emb)
+        ttnn.deallocate(emb)
+        return out
 
     def _attend(self, x, mode, cos, sin, position_tensor, chunk_size, valid_len):
         if self.is_linear:
@@ -103,14 +137,32 @@ class Qwen38FlashNextDecoderLayer:
             return self.attention.forward_prefill(x, cos, sin)
         return self.attention.forward_decode(x, position_tensor, cos, sin)
 
-    def forward(self, h, mode="decode", cos=None, sin=None, position_tensor=None, chunk_size=128, valid_len=None):
+    def forward(
+        self,
+        h,
+        mode="decode",
+        cos=None,
+        sin=None,
+        position_tensor=None,
+        ple_input_ids=None,
+        chunk_size=128,
+        valid_len=None,
+    ):
         """h [1, 1, N, 4H] (N = sequence length in prefill, users in decode) -> new residual [1, 1, N, 4H].
         cos / sin / position_tensor: rope_tp tables and decode positions (attention layers only).
-        The caller keeps ownership of h."""
+        ple_input_ids: host token ids [mesh rows, N] (PLE layer only). The caller keeps ownership of h."""
         assert mode in ("prefill", "decode"), mode
         # The layer carries the full four-stream residual in and out.
         residual = (1, 1, h.shape[-2], self.args.hc_count * self.args.dim)
         assert tuple(h.shape) == residual, f"layer {self.layer_idx}: residual {tuple(h.shape)}, expected {residual}"
+        h_in = h
+        if self.ple is not None:
+            if ple_input_ids is None:
+                raise ValueError(f"layer {self.layer_idx} is a PLE layer: ple_input_ids is required")
+            ple_out = self._ple(h, ple_input_ids)
+            h = ttnn.add(h, ple_out)
+            ttnn.deallocate(ple_out)
+
         x, gains = self.attn_hc.forward_pre(h)
         y = self._attend(x, mode, cos, sin, position_tensor, chunk_size, valid_len)
         ttnn.deallocate(x)
@@ -122,6 +174,8 @@ class Qwen38FlashNextDecoderLayer:
         h_attn = self.attn_hc.forward_post(h, y, gains)
         ttnn.deallocate(y)
         ttnn.deallocate(gains)
+        if h is not h_in:
+            ttnn.deallocate(h)
 
         x, gains = self.mlp_hc.forward_pre(h_attn)
         y = self.moe.forward(x)

@@ -1,20 +1,23 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 """Flash-Next decoder layer on Galaxy (8, 4) vs the official HF Qwen4ExpTextDecoderLayer
-(random weights, real Flash-Next dims except 64 experts).
+(random weights, real Flash-Next dims except 64 experts and a small n-gram vocabulary).
 
-Two layers: 0 (GDN) and 3 (gated attention). Each test checks a prefill, then QWEN38_DECODE_STEPS single-token
-decode steps from its state (0: prefill only). Each mesh row gets its own residual streams; every chip must match
-its row's reference, for the new residual and for the layer's update alone (new - old residual): the update is a
-few percent of the residual, so the residual PCC on its own would hide a broken block.
+Three layers: 0 (GDN), 3 (gated attention) and 1 (GDN + PLE). Each test checks a prefill, then
+QWEN38_DECODE_STEPS single-token decode steps from its state (0: prefill only). Each mesh row gets its own
+residual streams and tokens; every chip must match its row's reference, for the new residual and for the layer's
+update alone (new - old residual): the update is a few percent of the residual, so the residual PCC on its own
+would hide a broken block.
 
 Reference vs device: the HF reference is ONE causal pass over the whole sequence (prefill + decode tokens) with no
 cache, while the TT layer runs stateful: a prefill, then one token per decode step from the state the previous
-step left (GDN recurrent and conv state or the attention KV cache). Causality makes the full-pass output at
-position t the exact target for decode step t, so every decode step checks the carried state; with
-QWEN38_DECODE_STEPS >= 2 that includes state written by the decode path itself, not only by the prefill.
+step left (GDN recurrent and conv state or the attention KV cache, and the PLE n-gram context and conv history).
+Causality makes the full-pass output at position t the exact target for decode step t, so every decode step checks
+the carried state; with QWEN38_DECODE_STEPS >= 2 that includes state written by the decode path itself, not only
+by the prefill.
 
-The reference is computed when the test runs (no golden files).
+The reference is computed when the test runs (no golden files). The PLE layer runs host n-gram hashing and
+lookup (here from the HF layer's small random table), one token stream per mesh row, and the device PLE.
 """
 
 import os
@@ -29,13 +32,14 @@ from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tests.galaxy import assert_rows_match, parametrize_galaxy, per_device, to_rows
 from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecoderLayer
 from models.demos.qwen38_flash_next.tt.model_config import Qwen38FlashNextModelArgs
+from models.demos.qwen38_flash_next.tt.ngram_embedding import NGramConfig, Qwen38NGramEmbedding
 from models.tt_transformers.tt.ccl import TT_CCL
 
 PCC = 0.99
 N_EXPERTS = 64
 STREAM_SCALES = (0.5, 1.0, 2.0, 4.0)
 # Decoder layer per variant and its prefill length (GDN prefill runs in chunks of 128).
-LAYERS = {"gdn": (0, 128), "attention": (3, 64)}
+LAYERS = {"gdn": (0, 128), "attention": (3, 64), "ple": (1, 128)}
 # Consecutive decode steps checked after the prefill (QWEN38_DECODE_STEPS; 0 checks the prefill only). The default
 # runs several, so the state each decode step writes is read by the next one.
 DECODE_STEPS = int(os.environ.get("QWEN38_DECODE_STEPS", "3"))
@@ -47,7 +51,33 @@ VARIANTS = [
         "attention",
         marks=pytest.mark.skipif(ON_SIMULATOR, reason="SDPA uses packer L1 accumulation, which ttsim does not model"),
     ),
+    "ple",
 ]
+
+
+class _HFNgramTable:
+    """Checkpoint stand-in for Qwen38NGramEmbedding: rows of the HF layer's (small, random) n-gram table."""
+
+    def __init__(self, hf_layer):
+        self.weight = hf_layer.ple.ple_embedding.ngram_embedding.weight.detach().to(torch.bfloat16)
+
+    def ngram_table(self):
+        return lambda rows: self.weight[torch.as_tensor(rows, dtype=torch.long)]
+
+
+def _ngram(mesh_device, cfg, hf_layer):
+    e = hf_layer.ple.ple_embedding
+    ngram_cfg = NGramConfig(
+        vocab_size=e.unigram_vocab_size,
+        ngram_vocab_size_base=e.ngram_vocab_size_base,
+        seed=e.seed,
+        eos_token_id=e.eos_token_id,
+        ngram_size=e.ngram_size,
+        heads_per_ngram=e.heads_per_ngram,
+        embed_dim=cfg.ple_embed_dim,
+        ple_layer_index=e.ple_layer_index,
+    )
+    return Qwen38NGramEmbedding(mesh_device, ngram_cfg, _HFNgramTable(hf_layer))
 
 
 def _args(mesh_device):
@@ -61,7 +91,9 @@ def _args(mesh_device):
 def _inputs(rows, tokens, cfg, seed):
     g = torch.Generator().manual_seed(seed)
     scales = torch.tensor(STREAM_SCALES).repeat_interleave(cfg.hidden_size)
-    return (torch.randn(rows, tokens, cfg.hc_count * cfg.hidden_size, generator=g) * scales).to(torch.bfloat16)
+    h = (torch.randn(rows, tokens, cfg.hc_count * cfg.hidden_size, generator=g) * scales).to(torch.bfloat16)
+    ids = torch.randint(0, cfg.vocab_size, (rows, tokens), generator=g)
+    return h, ids
 
 
 def _assert_same_bf16_weights(hf_layer, sd):
@@ -104,23 +136,25 @@ def _check(mesh_device, out_tt, h, reference, what):
 def test_decoder_layer_matches_hf(mesh_device, variant):
     layer_idx, seq_len = LAYERS[variant]
     args = _args(mesh_device)
-    cfg = ref.text_config(num_experts=N_EXPERTS)
+    cfg = ref.text_config(num_experts=N_EXPERTS, ngram_vocab_size_base=ref.TEST_NGRAM_VOCAB_BASE)
     assert args.attention_type_list[layer_idx] == cfg.layer_types[layer_idx]
+    assert (layer_idx in args.ple_layer_ids) == (variant == "ple")
     hf_layer = ref.decoder_layer(cfg, layer_idx)
+    ngram = _ngram(mesh_device, cfg, hf_layer) if variant == "ple" else None
     sd = ref.state_dict(hf_layer)
     _assert_same_bf16_weights(hf_layer, sd)
-    layer = Qwen38FlashNextDecoderLayer(mesh_device, args, sd, layer_idx, TT_CCL(mesh_device))
+    layer = Qwen38FlashNextDecoderLayer(mesh_device, args, sd, layer_idx, TT_CCL(mesh_device), ngram=ngram)
     layer.reset_state()
 
-    h = _inputs(mesh_device.shape[0], seq_len + DECODE_STEPS, cfg, seed=layer_idx + 1)
+    h, ids = _inputs(mesh_device.shape[0], seq_len + DECODE_STEPS, cfg, seed=layer_idx + 1)
     # One causal pass gives the target of the prefill and of every decode step (see the module docstring).
-    reference = ref.run_decoder_layer(hf_layer, cfg, h)
+    reference = ref.run_decoder_layer(hf_layer, cfg, h, ids if variant == "ple" else None)
 
     rope = {}
     if not layer.is_linear:
         rope["cos"], rope["sin"] = rot_mats_prefill(mesh_device, args.rope_head_dim, seq_len, args.rope_theta)
     h_tt = _upload_rows(mesh_device, h[:, None, :seq_len])
-    out = layer.forward(h_tt, mode="prefill", **rope)
+    out = layer.forward(h_tt, mode="prefill", ple_input_ids=ids[:, :seq_len], **rope)
     ttnn.deallocate(h_tt)
     _check(mesh_device, out, h[:, :seq_len], reference[:, :seq_len], f"layer {layer_idx} ({variant}) S={seq_len}")
 
@@ -135,7 +169,7 @@ def test_decoder_layer_matches_hf(mesh_device, variant):
                 pos, dtype=ttnn.int32, device=mesh_device, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device)
             )
         h_tt = _upload_rows(mesh_device, h[:, None, t : t + 1])
-        out = layer.forward(h_tt, mode="decode", **rope)
+        out = layer.forward(h_tt, mode="decode", ple_input_ids=ids[:, t : t + 1], **rope)
         ttnn.deallocate(h_tt)
         _check(
             mesh_device, out, h[:, t : t + 1], reference[:, t : t + 1], f"layer {layer_idx} ({variant}) decode {step}"
