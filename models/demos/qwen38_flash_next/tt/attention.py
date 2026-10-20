@@ -18,7 +18,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen36.tt import tp_common as tpc
-from models.demos.blackhole.qwen36.tt.attention.rope_tp import apply_partial_rope_prefill
+from models.demos.blackhole.qwen36.tt.attention.rope_tp import apply_partial_rope_decode, apply_partial_rope_prefill
 from models.demos.blackhole.qwen36.tt.attention.tp import TPAttention, load_attention_weights_tp
 from models.demos.blackhole.qwen36.utils.substate import substate
 from models.demos.qwen38_flash_next.sim import ON_SIMULATOR
@@ -80,6 +80,112 @@ class Qwen38Attention(TPAttention):
         partial = self._wo_proj(gated, tw["wo"])
         ttnn.deallocate(gated)
         return tpc.tp_all_reduce(partial, self.mesh, self.tt_ccl, self.args)
+
+    def reset_state(self):
+        """New sequence: clear the KV caches and the indexer's key caches."""
+        super().reset_state()
+        self.indexer.reset_state(self.args.max_seq_len)
+
+    def forward_decode(self, x, cur_pos_tt, cos_tt, sin_tt, page_table=None):
+        """One decode step with QSA. x [1,1,B,dim] replicated on the row; cur_pos_tt / cos / sin as for
+        TPAttention.forward_decode. Same as TPAttention's internal-cache decode path, except for the mask: the
+        indexer's mask row above the budget, causal below. One user per mesh row (B = 1): the indexer keeps one
+        sequence."""
+        assert page_table is None and not self.use_paged, "QSA decode supports the internal KV caches only"
+        assert self.B == 1, "QSA decode keeps one sequence per mesh row (max_batch_size=1)"
+        tw, B, NH, NKV, HD = self.tw, self.B, self.NH, self.NKV, self.HD
+        L1 = ttnn.L1_MEMORY_CONFIG
+        if self.k_caches is None:
+            self.reset_state()
+        mask = self.indexer.forward_decode(x)  # mask row [1,1,1,S] or None at or below the budget
+        pos = self.indexer._pos - 1  # this token's position
+
+        qg, kp, vp = self._qkv(x)
+        q, gate, k, v = self._make_heads_decode(qg, kp, vp, B)
+        q = ttnn.multiply(ttnn.rms_norm(q, epsilon=1e-6, memory_config=L1), tw["q_norm"], memory_config=L1)
+        k = ttnn.multiply(ttnn.rms_norm(k, epsilon=1e-6, memory_config=L1), tw["k_norm"], memory_config=L1)
+        q = apply_partial_rope_decode(q, cos_tt, sin_tt, NH, B, self.rope_dim)
+        k = apply_partial_rope_decode(k, cos_tt, sin_tt, NKV, B, self.rope_dim)
+
+        # Internal per-head KV caches; pad NKV head dim to 32 for tile-aligned update
+        for h in range(NKV):
+            k_h = ttnn.pad(ttnn.slice(k, (0, 0, h, 0), (1, B, h + 1, HD)), [1, B, 32, HD], [0, 0, 0, 0], 0.0)
+            v_h = ttnn.pad(ttnn.slice(v, (0, 0, h, 0), (1, B, h + 1, HD)), [1, B, 32, HD], [0, 0, 0, 0], 0.0)
+            k_sh = ttnn.to_memory_config(k_h, self.args.kv_update_shard_cfg)
+            v_sh = ttnn.to_memory_config(v_h, self.args.kv_update_shard_cfg)
+            ttnn.deallocate(k_h)
+            ttnn.deallocate(v_h)
+            ttnn.experimental.paged_update_cache(self.k_caches[h], k_sh, update_idxs_tensor=cur_pos_tt)
+            ttnn.experimental.paged_update_cache(self.v_caches[h], v_sh, update_idxs_tensor=cur_pos_tt)
+            ttnn.deallocate(k_sh)
+            ttnn.deallocate(v_sh)
+        ttnn.deallocate(k)
+        ttnn.deallocate(v)
+        if NKV == 1:
+            k_full, v_full = self.k_caches[0], self.v_caches[0]
+        else:
+            k_full = ttnn.concat(self.k_caches, dim=1)
+            v_full = ttnn.concat(self.v_caches, dim=1)
+
+        if not ON_SIMULATOR:
+            attn_out = self._sdpa_decode(q, k_full, v_full, cur_pos_tt, mask)
+        else:  # ttsim cannot run the SDPA kernel (Disable_pack_zero_flags): the same math from plain ops
+            attn_out = self._attention_decode_from_ops(q, k_full, v_full, mask, pos)
+        ttnn.deallocate(q)
+        if mask is not None:
+            ttnn.deallocate(mask)
+
+        gated = ttnn.multiply(attn_out, ttnn.sigmoid(gate, memory_config=L1), memory_config=L1)
+        ttnn.deallocate(attn_out)
+        ttnn.deallocate(gate)
+        gated_flat = self._concat_heads_decode(gated, B)  # consumes + deallocates gated
+        wo_partial = self._wo_proj(gated_flat, tw["wo"])
+        ttnn.deallocate(gated_flat)
+        wo_partial = ttnn.reshape(wo_partial, (1, 1, B, wo_partial.shape[-1]))
+        return tpc.tp_all_reduce(wo_partial, self.mesh, self.tt_ccl, self.args)
+
+    def _sdpa_decode(self, q, k, v, cur_pos_tt, mask):
+        """SDPA decode over the full KV cache (TPAttention's non-paged config); the QSA mask row, repeated per
+        query head, replaces the causal cur_pos bound when given."""
+        # TODO: validate on Galaxy hardware; only the simulator path (_attention_decode_from_ops) has run so far.
+        cfg = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=(8, 8), exp_approx_mode=False, q_chunk_size=0, k_chunk_size=128
+        )
+        if mask is None:
+            return ttnn.transformer.scaled_dot_product_attention_decode(
+                q, k, v, cur_pos_tensor=cur_pos_tt, scale=self.scale, program_config=cfg
+            )
+        return ttnn.transformer.scaled_dot_product_attention_decode(
+            q,
+            k,
+            v,
+            is_causal=False,
+            attn_mask=ttnn.repeat(mask, (1, 1, self.NH, 1)),  # [1, 1, NH, S]
+            scale=self.scale,
+            program_config=cfg,
+        )
+
+    def _attention_decode_from_ops(self, q, k, v, mask, pos):
+        """Simulator stand-in for SDPA decode: softmax(q k^T * scale + mask) v over the full KV cache, from plain ops
+        without L1 accumulation. q [1, 1, NH, HD] (one user), k / v [1, 1, S, HD] -> [1, 1, NH, HD] (as SDPA decode).
+        mask: the QSA row [1, 1, 1, S], or None for causal (positions <= pos)."""
+        assert self.NKV == 1, "simulator decode path: one KV head per device"
+        S = k.shape[-2]
+        if mask is None:
+            row = torch.zeros(1, 1, 1, S).masked_fill(torch.arange(S) > pos, float("-inf"))
+            mask = ttnn.from_torch(
+                row,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.mesh,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+            )
+        scores = ttnn.matmul(q, k, transpose_b=True, compute_kernel_config=COMPUTE_NO_L1_ACC)  # [1, 1, NH, S]
+        scores = ttnn.add(ttnn.multiply(scores, self.scale), ttnn.repeat(mask, (1, 1, self.NH, 1)))
+        probs = ttnn.softmax(scores, dim=-1, compute_kernel_config=COMPUTE_NO_L1_ACC)
+        ttnn.deallocate(scores)
+        return ttnn.matmul(probs, v, compute_kernel_config=COMPUTE_NO_L1_ACC, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
     def _sdpa(self, q, k, v, mask):
         """Flash attention (TPAttention's program config); the QSA mask replaces is_causal when given."""

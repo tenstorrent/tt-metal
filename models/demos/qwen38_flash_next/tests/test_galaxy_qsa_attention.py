@@ -13,21 +13,26 @@ real budget (T > 2051) does not finish within hours on the 32-chip simulator, so
 indexer budget on both sides (HF and device) to 256 tokens: the same code paths at T = 384. The real-budget case
 (budget 2048, T = 2176) is kept for hardware or a long simulator run.
 """
+
 import os
 from dataclasses import replace
 
 import pytest
 import torch
 
-from models.demos.blackhole.qwen36.tt.attention.rope_tp import rot_mats_prefill
+import ttnn
+from models.demos.blackhole.qwen36.tt.attention.rope_tp import rot_mats_decode, rot_mats_prefill
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tests.galaxy import assert_rows_match, parametrize_galaxy, pcc, per_device, to_rows
 from models.demos.qwen38_flash_next.tt.attention import Qwen38Attention
 from models.demos.qwen38_flash_next.tt.model_config import Qwen38FlashNextModelArgs
-from models.demos.qwen38_flash_next.tt.qsa_indexer import IndexerConfig
+from models.demos.qwen38_flash_next.tt.qsa_indexer import IndexerConfig, Qwen38QSAIndexer
 from models.tt_transformers.tt.ccl import TT_CCL
 
 PCC = 0.99
+# Block scores closer than this (relative to the query's top score) are treated as tied: the bf16 device scores
+# cannot order them reliably. The same tolerance as in test_qsa_indexer.py.
+SCORE_TOL = 0.01
 
 
 @torch.no_grad()
@@ -77,3 +82,89 @@ def test_qsa_attention_prefill_matches_hf(mesh_device, budget, seq_len):
         dense_pcc = pcc(same[0], dense[0])
         print(f"QSA attention {what}: HF dense vs HF sparse PCC {dense_pcc:.6f} (row 0, what ignoring the mask gives)")
         assert worst > dense_pcc, f"{what}: device ({worst:.6f}) is no closer to sparse attention than dense is"
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize(
+    "budget, prefill_len, steps",
+    [
+        (256, 256, 5),  # the indexer turns on during decode: position 259 is the first to see 65 > 64 complete blocks
+        (256, 384, 4),  # above the budget from the first step; position 387 completes a block
+        # TODO: run on Galaxy hardware (SDPA decode with the QSA mask); too slow for the 32-chip simulator.
+        (2048, 2048, 5),  # the real budget: the indexer turns on at position 2051
+    ],
+    ids=["budget256-256+5", "budget256-384+4", "budget2048-2048+5"],
+)
+def test_qsa_attention_decode_matches_hf(mesh_device, budget, prefill_len, steps):
+    """Prefill, then decode one token at a time (the indexer budget is lowered on both sides for the simulator, as in
+    the prefill test). Attention is causal, so the reference for decode position t is row t of one full-sequence HF
+    pass. A second, standalone device indexer with the same weights and inputs gives the selection the attention
+    used, for the same-selection reference (row t of the HF attention depends only on row t of the selection)."""
+    total = prefill_len + steps
+    max_seq_len = -(-total // 128) * 128
+    os.environ.setdefault("HF_MODEL", "Qwen/Qwen3.8-Flash-Next")
+    args = Qwen38FlashNextModelArgs(mesh_device, max_batch_size=1, max_seq_len=max_seq_len)
+    cfg = ref.text_config(indexer_budget=budget)
+    hf_attn = ref.attention(cfg)
+    sd = ref.state_dict(hf_attn)
+    indexer_cfg = replace(IndexerConfig.from_args(args), budget=budget)
+    attn = Qwen38Attention(mesh_device, args, sd, TT_CCL(mesh_device), indexer_cfg=indexer_cfg)
+    attn.reset_state()
+    indexer_sd = {name.removeprefix("indexer."): w for name, w in sd.items() if name.startswith("indexer.")}
+    probe = Qwen38QSAIndexer(mesh_device, indexer_cfg, indexer_sd)
+    probe.reset_state(max_seq_len)
+
+    rows = mesh_device.shape[0]
+    g = torch.Generator().manual_seed(3)
+    x = torch.randn(rows, total, args.dim, generator=g).to(torch.bfloat16)
+    hf = ref.run_attention(hf_attn, cfg, x)  # [rows, total, H]
+
+    cos, sin = rot_mats_prefill(mesh_device, args.rope_head_dim, prefill_len, args.rope_theta)
+    prompt = to_rows(mesh_device, x[:, None, :prefill_len])
+    attn.forward_prefill(prompt, cos, sin)
+    probe.forward_prefill(prompt, cos, sin)
+
+    causal = torch.ones(total, total).tril().bool()
+    block_scores = torch.stack([ref.qsa_block_scores(hf_attn.indexer, cfg, x[r : r + 1])[0] for r in range(rows)])
+    for t in range(prefill_len, total):
+        what = f"budget={budget} decode position {t}"
+        pos = torch.tensor([t], dtype=torch.int32)
+        cos_d, sin_d = rot_mats_decode(mesh_device, args.rope_head_dim, args.max_seq_len, args.rope_theta, pos)
+        cur = ttnn.from_torch(
+            pos, dtype=ttnn.int32, device=mesh_device, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device)
+        )
+        x_t = to_rows(mesh_device, x[:, None, t : t + 1])
+        out = per_device(mesh_device, attn.forward_decode(x_t, cur, cos_d, sin_d))  # [rows, cols, 1, H]
+        mask = probe.forward_decode(x_t)
+
+        if mask is None:  # indexer off: plain causal attention on both sides
+            worst = assert_rows_match(out, hf[:, t : t + 1], PCC, f"attention vs HF {what}")
+            print(f"QSA attention {what}: device vs HF, worst chip PCC {worst:.6f}")
+            continue
+
+        # 1. Same selection on both sides: checks that the block applies the mask (ties cannot matter here).
+        kept = per_device(mesh_device, mask)[:, 0, 0, : t + 1] == 0  # [rows, t + 1], one chip per row
+        same = []
+        for r in range(rows):
+            selection = causal.clone()
+            selection[t, : t + 1] = kept[r]
+            same.append(ref.run_attention_with_selection(hf_attn, cfg, x[r : r + 1], selection)[0, t : t + 1])
+        worst = assert_rows_match(out, torch.stack(same), PCC, f"attention vs HF with the device selection {what}")
+        print(f"QSA attention {what}: device vs HF with the device selection, worst chip PCC {worst:.6f}")
+
+        # 2. HF's own selection. A single decode row is sensitive to which block is dropped, and when the top-k
+        # boundary falls on tied or near-tied scores (relu zeroes many with random weights; the device scores are
+        # bf16) HF and the device may legitimately drop different blocks. As in the indexer tests, scores within
+        # SCORE_TOL of the query's top score count as tied: such rows are reported, the others must match.
+        k = indexer_cfg.block_topk
+        for r in range(rows):
+            s = block_scores[r, t][torch.isfinite(block_scores[r, t])].sort(descending=True).values
+            tied = bool(s[k - 1] - s[k] <= SCORE_TOL * s[0])
+            for c in range(out.shape[1]):
+                p = pcc(out[r, c], hf[r, t : t + 1])
+                if tied:
+                    if c == 0:
+                        print(f"QSA attention {what}: row {r} has tied blocks at the boundary, PCC vs HF {p:.6f}")
+                    continue
+                assert p >= PCC, f"attention vs HF {what}: PCC {p:.6f} < {PCC} on chip (row {r}, col {c})"
