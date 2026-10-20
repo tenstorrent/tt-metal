@@ -15,8 +15,12 @@ from models.demos.qwen38_flash_next.tests.galaxy import assert_rows_match, param
 from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection, expand_streams
 
 PCC = 0.999
-# Tokens per row: decode batches of 17 and 32 users, prefills of 100 and 128 tokens (17 and 100 leave tile padding).
-TOKENS, TOKEN_IDS = [17, 32, 100, 128], ["decode17", "decode32", "prefill100", "prefill128"]
+# Tokens per row: decode batches of 17 and 32 users, prefills of 100 and 128 tokens (17 and 100 leave tile padding),
+# then both sides of each stream-norm path switch (NORM_SHARD_GRIDS): 64 | 65 is the 16- | 40-core grid, 256 | 257 the
+# 40-core grid | interleaved norm, and 512 stays interleaved.
+TOKENS = [17, 32, 100, 128, 64, 65, 256, 257, 512]
+TOKEN_IDS = ["decode17", "decode32", "prefill100", "prefill128"]
+TOKEN_IDS += ["prefill64", "prefill65", "prefill256", "prefill257", "prefill512"]
 STREAM_SCALES = (0.5, 1.0, 2.0, 4.0)
 
 

@@ -15,7 +15,8 @@ The final hyper_connection_mixer is the same module without W_inj; its x feeds l
 the input / post-attention / final RMSNorms of the Qwen3.5 skeleton.
 
 Device form (exact rewrites of the above, all scale factors are powers of two):
-- The norm scale is (1 + w) / 4, which absorbs both "/ 4" and the mean (a sum of the scaled streams).
+- The norm scale is (1 + w) / 4, which absorbs both "/ 4" and the mean (a sum of the scaled streams). It is the
+  RMSNorm weight, so the scaled norm is rounded to bf16 once.
 - W_down and W_inj share one matmul: W_di [4H, 352] = [W_down^T | W_inj^T | 0], split at tile boundaries.
 - The per-stream gains are expanded to [N, 4H] by a matmul with E [32, 4H] (E[s, sH:(s+1)H] = 2, other rows 0),
   which also applies the factor 2; the zero-padded inject columns hit zero rows of E.
@@ -46,6 +47,11 @@ DI_MAX_IN0_BLOCK_TILES = 128  # per_core_M * in0_block_w: double-buffered bf16 i
 # (8192 tokens: 26 rows per core, 1297 us vs 1220 us default).
 DI_MAX_PER_CORE_M = 16
 MAX_FP32_DEST_TILES = 4  # fp32 dest accumulation halves the 8-tile dest
+# The interleaved RMSNorm parallelises over tile rows only (one core per stream at decode). For few rows each stream
+# is sliced straight into width-sharded L1 and normed on a core grid instead: (max M tiles, (x, y) core grid), the
+# smallest fitting entry wins. Beyond the last entry the interleaved norm is as fast (512 tokens: 247 us both, all
+# 4 streams on Blackhole) and the sharded one runs out of L1 on narrow grids.
+NORM_SHARD_GRIDS = ((2, (8, 2)), (8, (10, 4)))
 
 
 def _largest_divisor(n, at_most):
@@ -84,6 +90,33 @@ def di_program_config(grid, n, k):
         fused_activation=None,
         fuse_batch=True,
     )
+
+
+def norm_sharding(grid, n, hidden):
+    """(memory config, program config) of the width-sharded per-stream RMSNorm of [n, hidden] on a compute grid
+    (CoreCoord), or None for the interleaved norm."""
+    m_tiles = -(-n // TILE)
+    width_tiles = hidden // TILE
+    for max_m_tiles, (gx, gy) in NORM_SHARD_GRIDS:
+        if m_tiles <= max_m_tiles:
+            break
+    else:
+        return None
+    cores = gx * gy
+    if gx > grid.x or gy > grid.y or width_tiles % cores:
+        return None
+    block_w = width_tiles // cores
+    core_range = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))})
+    shard = ttnn.ShardSpec(core_range, (m_tiles * TILE, block_w * TILE), ttnn.ShardOrientation.ROW_MAJOR)
+    memory_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, shard)
+    program_config = ttnn.LayerNormShardedMultiCoreProgramConfig(
+        compute_with_storage_grid_size=[gx, gy],
+        subblock_w=_largest_divisor(block_w, MAX_FP32_DEST_TILES),
+        block_h=m_tiles,
+        block_w=block_w,
+        inplace=False,
+    )
+    return memory_config, program_config
 
 
 def expand_streams(x, hc_count):
@@ -144,6 +177,7 @@ class HyperConnection:
             return ((1.0 + w) / hc_count)[None, None, None]  # [1, 1, 1, H]
 
         # fp32: 1 + w needs more mantissa bits than bf16 has (HF computes it in fp32 from the bf16 weight).
+        # [1, 1, 1, H] in TILE layout is the RMSNorm weight format (one tile row, padded).
         self.norm_scale = [put(lambda s=s: norm_scale(s), f"hc_norm_{s}", dtype=ttnn.float32) for s in range(hc_count)]
 
         def w_di():
@@ -167,20 +201,28 @@ class HyperConnection:
 
             self.inject_expand = put(expand, "inject_expand")  # [1, 1, 32, 4H]
 
-    def _stream(self, t, s):
+    def _stream(self, t, s, memory_config=None):
         n = t.shape[-2]
-        return ttnn.slice(t, (0, 0, 0, s * self.hidden), (1, 1, n, (s + 1) * self.hidden))
+        return ttnn.slice(t, (0, 0, 0, s * self.hidden), (1, 1, n, (s + 1) * self.hidden), memory_config=memory_config)
 
     def _mix(self, h):
         """h [1, 1, N, 4H] -> (block input x [1, 1, N, H], down/inject projection [1, 1, N, 320 (+32)])."""
+        memory_config, program_config = norm_sharding(self.grid, h.shape[-2], self.hidden) or (None, None)
         normed = []
         for s in range(self.hc_count):
-            hs = self._stream(h, s)
-            ns = ttnn.rms_norm(hs, epsilon=self.eps, compute_kernel_config=COMPUTE_HIFI4)
+            hs = self._stream(h, s, memory_config)
+            normed.append(
+                ttnn.rms_norm(
+                    hs,
+                    epsilon=self.eps,
+                    weight=self.norm_scale[s],
+                    program_config=program_config,
+                    memory_config=memory_config,
+                    compute_kernel_config=COMPUTE_HIFI4,
+                )
+            )
             ttnn.deallocate(hs)
-            normed.append(ttnn.multiply(ns, self.norm_scale[s], dtype=ttnn.bfloat16))
-            ttnn.deallocate(ns)
-        xn = ttnn.concat(normed, dim=-1)
+        xn = ttnn.concat(normed, dim=-1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         for t in normed:
             ttnn.deallocate(t)
 
