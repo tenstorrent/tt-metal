@@ -57,3 +57,4 @@ All of it is gated on `TT_METAL_SIMULATOR`; hardware runs are unaffected.
 
 - **Ordered deallocate.** The 32-chip ttsim can return from a TTNN op while its device work is still queued, so a forced free may release a buffer that queued work still reads (silently wrong results). The tests call `install_ordered_deallocate()` (`tests/conftest.py`), which makes every `ttnn.deallocate` synchronize its device first.
 - **Packer L1 accumulation off.** ttsim does not model it and aborts on the packer zero-flag setting. Compute kernel configs use `PACKER_L1_ACC` from this package (on for hardware, off under `TT_METAL_SIMULATOR`); new configs must use it instead of `packer_l1_acc=True`.
+- **No attention.** The SDPA kernel uses packer L1 accumulation in its softmax row reductions whatever the compute config, so the attention tests need hardware and are skipped under `TT_METAL_SIMULATOR`.

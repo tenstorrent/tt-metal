@@ -6,6 +6,7 @@ Modules are built from the real Qwen/Qwen3.8-Flash-Next text config with seeded 
 to bf16 so the reference and the device use identical weights. Decode references are the causal outputs
 at the new positions of one full-sequence pass (equal to incremental decode for causal layers).
 """
+
 import copy
 import os
 
@@ -215,3 +216,49 @@ def ngram(cfg, seed=0, layer_idx=0):
         layer_idx=layer_idx,
     )
     return _bf16_weights(m)
+
+
+# -------------------------------------------------------------------------------------- decoder layer
+# The PLE n-gram table has ~16 x 20M rows at the real ngram_vocab_size_base (~200 GB in fp32): tests shrink it.
+TEST_NGRAM_VOCAB_BASE = 1000
+
+
+def decoder_layer(cfg, layer_idx, seed=0):
+    """Qwen4ExpTextDecoderLayer layer_idx (GDN or gated attention by layer_types, PLE when in ple_layer_ids),
+    with the same perturbations as the per-block references above."""
+    torch.manual_seed(seed)
+    m = hf.Qwen4ExpTextDecoderLayer(cfg, layer_idx)
+    h, i = cfg.hidden_size, cfg.moe_intermediate_size
+    with torch.no_grad():
+        if m.layer_type == "linear_attention":
+            m.linear_attn.dt_bias.uniform_(-1, 1)
+            m.linear_attn.norm.weight.normal_(1.0, 0.1)
+        else:
+            m.self_attn.q_norm.weight.normal_(0, 0.1)
+            m.self_attn.k_norm.weight.normal_(0, 0.1)
+        m.mlp.gate.weight.normal_(0, 4 * h**-0.5)
+        m.mlp.experts.gate_up_proj.normal_(0, h**-0.5)
+        m.mlp.experts.down_proj.normal_(0, i**-0.5)
+        # Zero-centred (1 + w) norms start at 0: perturb them.
+        norms = [m.attn_hyper_connection.hc_norm, m.mlp_hyper_connection.hc_norm]
+        if m.ple is not None:
+            norms += [m.ple.norm_key, m.ple.norm_query, m.ple.norm_conv]
+        for norm in norms:
+            norm.weight.normal_(0, 0.1)
+    return _bf16_weights(m)
+
+
+@torch.no_grad()
+def run_decoder_layer(m, cfg, h, ple_input_ids=None):
+    """Causal pass of the layer over the residual h [B, T, 4H] at positions 0..T-1 (text-only M-RoPE), no cache;
+    ple_input_ids [B, T] for the PLE layer -> new residual [B, T, 4H] (fp32)."""
+    width = cfg.hc_count * cfg.hidden_size
+    assert h.dim() == 3 and h.shape[-1] == width, f"residual {tuple(h.shape)}, expected [B, T, {width}]"
+    B, T, _ = h.shape
+    h = h.float()
+    pos = torch.arange(T)[None, None].expand(3, B, T)
+    cos, sin = hf.Qwen4ExpTextRotaryEmbedding(cfg)(h, pos)
+    mask = torch.full((T, T), float("-inf")).triu(1)[None, None].expand(B, 1, T, T)
+    out = m(h, (cos, sin), attention_mask=mask, ple_input_ids=ple_input_ids)
+    assert tuple(out.shape) == (B, T, width), f"new residual {tuple(out.shape)}, expected {(B, T, width)}"
+    return out

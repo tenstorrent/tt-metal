@@ -15,6 +15,7 @@ import ttnn
 from models.demos.blackhole.qwen36.tt.attention.rope_tp import rot_mats_decode, rot_mats_prefill
 from models.demos.blackhole.qwen36.tt.attention.tp import TPAttention, load_attention_weights_tp
 from models.demos.blackhole.qwen36.tt.gdn.tp import TPGatedDeltaNet, load_gdn_weights_tp
+from models.demos.qwen38_flash_next.sim import ON_SIMULATOR
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tests.galaxy import assert_rows_match, parametrize_galaxy, per_device, to_rows
 from models.demos.qwen38_flash_next.tt.model_config import Qwen38FlashNextModelArgs
@@ -63,6 +64,8 @@ def test_gdn_2d_tp_matches_hf(mesh_device, seq_len):
 
 @torch.no_grad()
 @parametrize_galaxy()
+# SDPA uses packer L1 accumulation in its softmax row reductions whatever the compute config; ttsim aborts on it.
+@pytest.mark.skipif(ON_SIMULATOR, reason="SDPA uses packer L1 accumulation, which ttsim does not model")
 @pytest.mark.parametrize("seq_len", [64])
 def test_gated_attention_2d_tp_matches_hf(mesh_device, seq_len):
     args = _args(mesh_device)

@@ -282,7 +282,11 @@ class HyperConnection:
         """h [1, 1, N, 4H], block output y [1, 1, N, H], gains from forward_pre -> new residual [1, 1, N, 4H]."""
         assert self.combine, "the final mixer has no injection: use mix()"
         inj = ttnn.linear(gains, self.inject_expand, compute_kernel_config=COMPUTE_HIFI4)  # 2 sigmoid(.) per stream
-        y_streams = ttnn.concat([y] * self.hc_count, dim=-1)  # see expand_streams
+        # addcmul needs one dtype on all inputs; the GDN prefill block returns its all-reduced output in fp32.
+        y_cast = ttnn.typecast(y, h.dtype) if y.dtype != h.dtype else y
+        y_streams = ttnn.concat([y_cast] * self.hc_count, dim=-1)  # see expand_streams
+        if y_cast is not y:
+            ttnn.deallocate(y_cast)
         out = ttnn.addcmul(h, y_streams, inj)  # h + y * inj in one op, rounded to bf16 once
         ttnn.deallocate(y_streams)
         ttnn.deallocate(inj)

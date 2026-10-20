@@ -10,6 +10,7 @@ a norm over the wrong group cannot pass.
 import pytest
 import torch
 
+import ttnn
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tests.galaxy import assert_rows_match, parametrize_galaxy, per_device, to_rows
 from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection, expand_streams
@@ -50,10 +51,7 @@ def _reference(hf_module, h, y=None):
     return [None if o[0] is None else torch.stack(o) for o in zip(*outs)]
 
 
-@torch.no_grad()
-@parametrize_galaxy()
-@pytest.mark.parametrize("tokens", TOKENS, ids=TOKEN_IDS)
-def test_hyper_connection_matches_hf(mesh_device, tokens):
+def _check_hyper_connection(mesh_device, tokens, y_dtype):
     cfg = ref.text_config()
     hf_hc = ref.hyper_connection(cfg)
     hc = _hc(mesh_device, cfg, hf_hc)
@@ -67,10 +65,25 @@ def test_hyper_connection_matches_hf(mesh_device, tokens):
     for c in range(mesh_device.shape[1]):
         torch.testing.assert_close(gains[:, c], inj_ref, atol=2e-2, rtol=0)
 
-    post = per_device(mesh_device, hc.forward_post(h_tt, to_rows(mesh_device, y[:, None]), gains_tt))
+    post = per_device(mesh_device, hc.forward_post(h_tt, to_rows(mesh_device, y[:, None], dtype=y_dtype), gains_tt))
     assert_rows_match(post, post_ref, PCC, f"residual update N={tokens}")
     # The update alone (post - h): bf16 rounding of h dominates its error, so a looser bound.
     assert_rows_match(post - h.float()[:, None], post_ref - h.float(), 0.99, f"injection N={tokens}")
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize("tokens", TOKENS, ids=TOKEN_IDS)
+def test_hyper_connection_matches_hf(mesh_device, tokens):
+    _check_hyper_connection(mesh_device, tokens, ttnn.bfloat16)
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize("tokens", [32, 128], ids=["decode32", "prefill128"])
+def test_hyper_connection_takes_fp32_block_output(mesh_device, tokens):
+    """The GDN prefill block returns its all-reduced output in fp32; forward_post must accept it."""
+    _check_hyper_connection(mesh_device, tokens, ttnn.float32)
 
 
 @torch.no_grad()
