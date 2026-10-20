@@ -477,13 +477,13 @@ inline __attribute__((always_inline)) void setup_isr_csrs() {
 
 // mie bit n gates the interrupt whose mcause code is n, which is also its vectored table slot.
 inline __attribute__((always_inline)) void enable_machine_interrupt(uint32_t interrupt_index) {
-    asm volatile("csrrs zero, mie, %0" : : "r"(uint32_t{1} << interrupt_index));
-    asm volatile("csrrs zero, mstatus, %0" : : "r"(MSTATUS_MIE));
+    asm volatile("csrrs zero, mie, %0" : : "r"(uint32_t{1} << interrupt_index) : "memory");
+    asm volatile("csrrs zero, mstatus, %0" : : "r"(MSTATUS_MIE) : "memory");
 }
 
 // mstatus.MIE stays set: other interrupts may still be enabled in mie.
 inline __attribute__((always_inline)) void disable_machine_interrupt(uint32_t interrupt_index) {
-    asm volatile("csrrc zero, mie, %0" : : "r"(uint32_t{1} << interrupt_index));
+    asm volatile("csrrc zero, mie, %0" : : "r"(uint32_t{1} << interrupt_index) : "memory");
 }
 
 inline __attribute__((always_inline)) void enable_dfb_tile_isr() { enable_machine_interrupt(ROCC_INTERRUPT_INDEX); }
