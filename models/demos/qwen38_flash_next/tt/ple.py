@@ -17,6 +17,14 @@ from pathlib import Path
 import torch
 
 import ttnn
+from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
+
+COMPUTE_HIFI4 = ttnn.types.BlackholeComputeKernelConfig(
+    math_fidelity=ttnn.MathFidelity.HiFi4,
+    math_approx_mode=False,
+    fp32_dest_acc_en=True,
+    packer_l1_acc=PACKER_L1_ACC,
+)
 
 
 @dataclass(frozen=True)
@@ -51,7 +59,9 @@ class PLEConfig:
 class Qwen38PLE:
     """Device-side PLE. `sd` maps HF relative weight names to torch tensors.
 
-    The optional `history` is a TTNN tensor [1,1,history_len,C] in ROW_MAJOR.
+    The optional `history` is a row-sharded TTNN tensor with local
+    shape [1,1,history_len,C] in ROW_MAJOR. Each DP row has independent
+    history, replicated across its TP columns.
     `forward` returns (injection, next_history), where injection is added to
     the four-stream residual *before* attention hyper-connection.
     """
@@ -88,14 +98,30 @@ class Qwen38PLE:
         self.conv_taps = [put(f"conv_tap_{i}", conv[:, 0, i].reshape(1, 1, 1, c)) for i in range(cfg.conv_kernel_size)]
 
     def _group_rms(self, x, weight):
-        """RMSNorm independently per residual stream, matching HF grouped norm."""
+        """RMSNorm per residual stream, preserving input precision."""
         cfg = self.cfg
         n = x.shape[-2]
-        grouped = ttnn.reshape(x, (1, 1, n * cfg.hc_count, cfg.hidden))
-        # HF calculates variance in float32. TTNN kernel precision depends on
-        # architecture/compute configuration; validate PCC against HF.
-        normalized = ttnn.rms_norm(grouped, epsilon=cfg.eps)
-        out = ttnn.reshape(normalized, (1, 1, n, cfg.channels))
+
+        grouped = ttnn.reshape(
+            x,
+            (x.shape[0], 1, n * cfg.hc_count, cfg.hidden),
+        )
+
+        normalized = ttnn.rms_norm(
+            grouped,
+            epsilon=cfg.eps,
+            compute_kernel_config=COMPUTE_HIFI4,
+        )
+
+        out = ttnn.reshape(
+            normalized,
+            (x.shape[0], 1, n, cfg.channels),
+        )
+
+        # Match the norm weight dtype to the normalized activation.
+        if out.dtype != weight.dtype:
+            weight = ttnn.typecast(weight, out.dtype)
+
         return ttnn.mul(out, weight)
 
     def _conv(self, x, history=None):
@@ -108,33 +134,58 @@ class Qwen38PLE:
         n, c, l = x.shape[-2], cfg.channels, cfg.history_len
         x_rm = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
         if history is None:
-            zeros = torch.zeros((1, 1, l, c), dtype=torch.bfloat16)
+            # Independent convolution history for each DP row.
+            # Replicated only across the TP columns within that row.
+            dp_size = self.mesh.shape[0]
+            zeros = torch.zeros((dp_size, 1, l, c), dtype=torch.bfloat16)
             history = ttnn.from_torch(
                 zeros,
                 device=self.mesh,
                 dtype=ttnn.bfloat16,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+                mesh_mapper=ttnn.ShardTensor2dMesh(
+                    self.mesh,
+                    dims=(0, None),
+                    mesh_shape=tuple(self.mesh.shape),
+                ),
             )
-        if tuple(history.shape) != (1, 1, l, c):
-            raise ValueError(f"Expected history [1,1,{l},{c}], got {tuple(history.shape)}")
+        # DP sharding distributes the global [DP, 1, L, C] history
+        # into local [1, 1, L, C] tensors, replicated across TP columns.
+        expected_local_shape = (1, 1, l, c)
+        if tuple(history.shape) != expected_local_shape:
+            raise ValueError(f"Expected local history {expected_local_shape}, " f"got {tuple(history.shape)}")
         joined = ttnn.concat([history, x_rm], dim=2)
         accum = None
-        # Kernel tap i samples time t-(K-1-i)*dilation.
+
+        # Experimental FP32 convolution accumulation to reduce BF16 rounding.
         for i, tap in enumerate(self.conv_taps):
             start = i * cfg.conv_dilation
-            segment = ttnn.slice(joined, (0, 0, start, 0), (1, 1, start + n, c))
+
+            segment = ttnn.slice(
+                joined,
+                (0, 0, start, 0),
+                (1, 1, start + n, c),
+            )
             segment = ttnn.to_layout(segment, ttnn.TILE_LAYOUT)
-            term = ttnn.mul(segment, tap)
-            ttnn.deallocate(segment)
+
+            segment_fp32 = ttnn.typecast(segment, ttnn.float32)
+            tap_fp32 = ttnn.typecast(tap, ttnn.float32)
+
+            term = ttnn.mul(segment_fp32, tap_fp32)
+
             if accum is None:
                 accum = term
             else:
-                summed = ttnn.add(accum, term)
+                updated = ttnn.add(accum, term)
                 ttnn.deallocate(accum)
                 ttnn.deallocate(term)
-                accum = summed
+                accum = updated
+
+            ttnn.deallocate(segment_fp32)
+            ttnn.deallocate(tap_fp32)
+            ttnn.deallocate(segment)
+
         result = ttnn.silu(accum)
         ttnn.deallocate(accum)
         next_history = ttnn.slice(joined, (0, 0, n, 0), (1, 1, n + l, c))
@@ -154,29 +205,66 @@ class Qwen38PLE:
             raise ValueError(f"Expected {cfg.channels} residual channels")
         if (ngram_embeddings.shape[-2], ngram_embeddings.shape[-1]) != (n, cfg.embed_dim):
             raise ValueError(f"Expected embedding trailing shape {(n,cfg.embed_dim)}")
-        key = ttnn.linear(ngram_embeddings, self.w_key)
-        value = ttnn.linear(ngram_embeddings, self.w_value)
-        key = self._group_rms(key, self.norm_key)
-        query = self._group_rms(hyper_input, self.norm_query)
+        key = ttnn.linear(ngram_embeddings, self.w_key, compute_kernel_config=COMPUTE_HIFI4)
+        value = ttnn.linear(ngram_embeddings, self.w_value, compute_kernel_config=COMPUTE_HIFI4)
+        # Preserve FP32 precision before normalization and gating.
+        key = self._group_rms(
+            ttnn.typecast(key, ttnn.float32),
+            self.norm_key,
+        )
+        query = self._group_rms(
+            ttnn.typecast(hyper_input, ttnn.float32),
+            self.norm_query,
+        )
+
         # [1,1,N,4,H] -> per-stream scalar gate [1,1,N,4,1]
-        k = ttnn.reshape(key, (1, 1, n * cfg.hc_count, cfg.hidden))
-        q = ttnn.reshape(query, (1, 1, n * cfg.hc_count, cfg.hidden))
+        k = ttnn.reshape(
+            key,
+            (key.shape[0], 1, n * cfg.hc_count, cfg.hidden),
+        )
+        q = ttnn.reshape(
+            query,
+            (query.shape[0], 1, n * cfg.hc_count, cfg.hidden),
+        )
+
+        # Keep the entire dot-product and gate path in FP32.
         prod = ttnn.mul(k, q)
         dot = ttnn.sum(prod, dim=-1, keepdim=True)
         ttnn.deallocate(prod)
-        dot = ttnn.multiply(dot, 1.0 / (cfg.hidden**0.5))
+
+        scaled_dot = ttnn.multiply(
+            dot,
+            1.0 / (cfg.hidden**0.5),
+        )
+        ttnn.deallocate(dot)
+
         # signed_sqrt(z) = sign(z) * sqrt(max(abs(z), 1e-6))
-        abs_dot = ttnn.abs(dot)
-        magnitude = ttnn.sqrt(ttnn.maximum(abs_dot, 1e-6))
-        sign = ttnn.sign(dot)
-        gate = ttnn.sigmoid(ttnn.mul(magnitude, sign))
+        abs_dot = ttnn.abs(scaled_dot)
+        clamped = ttnn.maximum(abs_dot, 1e-6)
+        magnitude = ttnn.sqrt(clamped)
+        sign = ttnn.sign(scaled_dot)
+        signed_magnitude = ttnn.mul(magnitude, sign)
+
+        gate_fp32 = ttnn.sigmoid(signed_magnitude)
+
+        # Convert only the final gate to BF16 for the value branch.
+        gate = ttnn.typecast(gate_fp32, ttnn.bfloat16)
+
+        ttnn.deallocate(abs_dot)
+        ttnn.deallocate(clamped)
+        ttnn.deallocate(magnitude)
+        ttnn.deallocate(sign)
+        ttnn.deallocate(signed_magnitude)
+        ttnn.deallocate(scaled_dot)
+        ttnn.deallocate(gate_fp32)
+
         v = ttnn.repeat(value, ttnn.Shape((1, 1, cfg.hc_count, 1)))
         # Repeat along sequence then rearrange to per-token stream order.
-        v = ttnn.reshape(v, (1, 1, cfg.hc_count, n, cfg.hidden))
+        v = ttnn.reshape(v, (value.shape[0], 1, cfg.hc_count, n, cfg.hidden))
         v = ttnn.permute(v, (0, 1, 3, 2, 4))
-        v = ttnn.reshape(v, (1, 1, n * cfg.hc_count, cfg.hidden))
+        v = ttnn.reshape(v, (value.shape[0], 1, n * cfg.hc_count, cfg.hidden))
         gated = ttnn.mul(v, gate)
-        gated = ttnn.reshape(gated, (1, 1, n, cfg.channels))
+        gated = ttnn.reshape(gated, (value.shape[0], 1, n, cfg.channels))
         normed = self._group_rms(gated, self.norm_conv)
         if conv_mask is not None:
             gated = ttnn.mul(gated, conv_mask)
