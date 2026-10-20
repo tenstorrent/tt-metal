@@ -1,0 +1,4 @@
+PYTHON_ENV_DIR: /home/smarton/fasth3/tt-metal/python_env
+HF_HUB_OFFLINE: "1"
+# trays' validated galaxy LTX setting (note ee44673e, carried in #503/#511 updates): stock clock, matmul throttle 4
+TT_MM_THROTTLE_PERF: "4"

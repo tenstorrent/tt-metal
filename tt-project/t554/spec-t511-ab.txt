@@ -1,0 +1,8 @@
+ID=t511-ab-b4
+TASK=t511
+CONFIG=t511-ltx25-ab
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t511
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t554/env554.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t554/run511.sh ab
+NEEDS=/home/smarton/fasth3/data/ltx25/diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors,/home/smarton/fasth3/data/ltx25/text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors,/home/smarton/fasth3/data/ltx25/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors,/home/smarton/fasth3/data/t511/vae/ltx-2.5-video-vae-conv-bf16-vaeprefix.safetensors,/home/smarton/fasth3/data/t511/jit

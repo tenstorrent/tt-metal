@@ -1,0 +1,8 @@
+ID=t503-ab-b4
+TASK=t503
+CONFIG=t503-ltx25-te-ab
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t503
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t554/env554.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t554/run503.sh
+NEEDS=/home/smarton/fasth3/data/ltx25/diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors,/home/smarton/fasth3/data/ltx25/text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors,/home/smarton/fasth3/data/te0817/text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors,/home/smarton/fasth3/data/ltx25/vae/ltx-2.5-video-vae-conv-bf16.safetensors,/home/smarton/fasth3/data/t503/plug/plug498.py,/home/smarton/fasth3/data/t503/cache,/home/smarton/fasth3/data/t503/jit
