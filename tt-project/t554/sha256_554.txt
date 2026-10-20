@@ -1,0 +1,13 @@
+4847447e92599833e8dbaa3067cd201c3bb5c052efa91f11ba891e43234f7832  gemma-3-12b-it/model-00001-of-00005.safetensors
+891bd54eed03cba9ee1e705533a02a8217fcc29f356e4a1f53e5fd0d178883ad  gemma-3-12b-it/model-00002-of-00005.safetensors
+7cee411d9d57324e50ce064a192cc5a858276d508611b12fc599e0c9767112e0  gemma-3-12b-it/model-00003-of-00005.safetensors
+8bc75a29a730c9e743cad013feda3b0991a913fafe787c58a1c6e20afad97723  gemma-3-12b-it/model-00004-of-00005.safetensors
+ed14bd4908c98fed9f61e8cd410167e0846de9abd78e0452ab092072e5d9252d  gemma-3-12b-it/model-00005-of-00005.safetensors
+bfe25c2735e395407beb78456ea9a6984a1f00d8c16fa04a8b75f2a614cf53e1  gemma-3-12b-it/tokenizer_config.json
+4667f2089529e8e7657cfb6d1c19910ae71ff5f28aa7ab2ff2763330affad795  gemma-3-12b-it/tokenizer.json
+1299c11d7cf632ef3b4e11937501358ada021bbdf7c47638d13c0ee982f2e79c  gemma-3-12b-it/tokenizer.model
+31eb3cad89b9e54e99dd3baf286f70825ac4f6c660a70d9184d895be76d7bff4  ltx25/diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors
+eb5a71fe4068ee87ccdb1c3aa635e547ca76bd2d30ae20ae889f2c325c0677e8  ltx25/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors
+1c647a94c0e902fb87f9a403cbca36a8b6d8e5867094442df1b41ae557cfd1c6  ltx25/text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors
+c52733d37f6a7fb7949c3dc0fb468c6cb2169e4d836983a73babb9f0d54837a5  ltx25/vae/ltx-2.5-audio-vae-bf16.safetensors
+ef7243612fdae7a75cb4d5cee9433e81380675fb6c213bd98ae74a9cd16561d1  te0817/text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors

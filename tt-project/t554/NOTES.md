@@ -15,3 +15,12 @@ Run dir: tt-project/state/runs/2066 (build554.log/.rc, weights554.log/.rc, sha25
   env554.yaml (TT_MM_THROTTLE_PERF=4), blx04-submit.sh (refuses without state/user-backup-done, health, lint),
   chain503.sh / chain511.sh [ab|e2e]. device-lint (g15blx04) refuses only for the missing conv VAE (+ cold-cache warning).
 - exabox-login: reachable from blx04 over ssh (127.0.0.1:22788 tunnel, slurm-login-01).
+
+## Run 2070 (2026-10-20 14:15 PDT): results
+- build554 rc=0: root ~/fasth3/tt-metal Release (build -> build_Release) + python_env; t503 and t511 trees built; `import ttnn` ok in both.
+- weights554 rc=0: 113 GB under ~/fasth3/data (ltx25 65G, te0817 25G, gemma-3-12b-it 23G); /home has 14 TB free.
+- Checksums: HF masks lfs sha256 for unauthenticated gated listings, so ptrcheck554.py rebuilds each LFS pointer from our
+  sha256+size and compares its git sha1 with the tree `oid`. All 12 LFS files MATCH HF (sizes too); tokenizer_config.json
+  git blob matches. ltx25/text_encoders matches the OLD (pre-08-17) HF encoder revision, te0817 matches current HF. See checksums554.txt.
+- Still missing: conv VAE (HF size 1452269922, git oid 2905ee1b0e1c63ea00687989c5e5d27b5d15b8b6, sha256 685b06ee...). Not on
+  /mnt/MLPerf or ~/fasth3; no HF login on blx04 or exabox-login. Once copied in: run stage554.sh, then device-lint again.
