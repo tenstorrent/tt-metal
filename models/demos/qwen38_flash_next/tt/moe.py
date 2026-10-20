@@ -129,13 +129,21 @@ class Qwen38MoE:
         # Router (replicated; every device routes its row's tokens).
         self.w_router = put(lambda: sd["gate.weight"].float().T[None, None], replicate, "router")  # [1,1,H,E]
 
-        # Routed experts: [E, 2I, H] -> gate/up [1, E, H, I]; down [E, H, I] -> [1, E, I, H].
-        self.w_gate = put(
-            lambda: gate_up()[:, :inter].transpose(1, 2)[None], expert_shard, "experts_gate", cfg.expert_dtype
-        )
-        self.w_up = put(
-            lambda: gate_up()[:, inter:].transpose(1, 2)[None], expert_shard, "experts_up", cfg.expert_dtype
-        )
+        # Routed experts: [E, 2I, H] -> gate/up packed per device [1, nd, H, epd * I] (a device's experts side by
+        # side, expert j in columns j*I:(j+1)*I), so one 2D matmul serves all local experts; down [E, H, I] ->
+        # [1, E, I, H]. I is tile-aligned, so packing keeps every bf8_b block of the per-expert layout.
+        epd = self.experts_per_device
+
+        def packed(w):  # [E, I, H] -> [1, nd, H, epd * I]
+            return (
+                w.transpose(1, 2)
+                .reshape(nd, epd, cfg.hidden, inter)
+                .permute(0, 2, 1, 3)
+                .reshape(1, nd, cfg.hidden, epd * inter)
+            )
+
+        self.w_gate = put(lambda: packed(gate_up()[:, :inter]), expert_shard, "experts_gate_packed", cfg.expert_dtype)
+        self.w_up = put(lambda: packed(gate_up()[:, inter:]), expert_shard, "experts_up_packed", cfg.expert_dtype)
         gate_up.cache_clear()
         self.w_down = put(
             lambda: sd["experts.down_proj"].transpose(1, 2)[None], expert_shard, "experts_down", cfg.expert_dtype
@@ -213,9 +221,8 @@ class Qwen38MoE:
         m = n * self.ep_size
         h = ttnn.to_layout(ttnn.reshape(dispatched, (1, 1, m, cfg.hidden)), ttnn.TILE_LAYOUT)
         ttnn.deallocate(dispatched)
-        # Every local expert runs on every dispatched token (dense batched matmul); combine keeps only
-        # the outputs of the experts each token actually selected.
-        h = ttnn.repeat(h, ttnn.Shape((1, epd, 1, 1)))
+        # Every local expert runs on every dispatched token; combine keeps only the outputs of the experts each
+        # token actually selected. Gate/up of all local experts are one 2D matmul each ([m, H] x [H, epd*I]).
         gate = ttnn.matmul(h, self.w_gate, compute_kernel_config=COMPUTE_HIFI2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         up = ttnn.matmul(h, self.w_up, compute_kernel_config=COMPUTE_HIFI2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(h)
@@ -224,6 +231,13 @@ class Qwen38MoE:
         )
         ttnn.deallocate(gate)
         ttnn.deallocate(up)
+        # [1, 1, m, epd*I] -> [1, epd, m, I] for the batched down projection. Tile-aligned column slices + concat;
+        # reshape + permute pads the expert dim to a tile and was ~5x slower on hardware (decode, Galaxy).
+        per_expert = [ttnn.slice(act, (0, 0, 0, j * cfg.inter), (1, 1, m, (j + 1) * cfg.inter)) for j in range(epd)]
+        ttnn.deallocate(act)
+        act = ttnn.concat(per_expert, dim=1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        for t in per_expert:
+            ttnn.deallocate(t)
         out = ttnn.matmul(act, self.w_down, compute_kernel_config=COMPUTE_HIFI2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(act)
         out = ttnn.to_layout(ttnn.reshape(out, (epd, 1, m, cfg.hidden)), ttnn.ROW_MAJOR_LAYOUT)
