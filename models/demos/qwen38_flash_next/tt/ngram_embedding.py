@@ -227,8 +227,10 @@ class Qwen38NGramEmbedding:
     Raw uint16 BF16 storage must be viewed as torch.bfloat16 before lookup.
     The full table is never materialized.
 
-    `forward(input_ids)` returns a replicated TTNN tensor [1,1,T,embed_dim]
-    and updated CPU token context. Batch size 1 matches the PLE device path.
+    `forward(input_ids)` accepts [DP,T] token IDs and returns embeddings
+    sharded across DP rows and replicated across TP columns.
+    Each device receives [1,1,T,embed_dim].
+    CPU token context is [DP,ngram_size-1].
     Caller owns the context and passes it to the next decode call.
     """
 
@@ -281,16 +283,25 @@ class Qwen38NGramEmbedding:
         import ttnn  # Optional for host-only hash/lookup tests.
 
         host, next_context = self.forward_host(input_ids, previous_context)
-        if host.shape[0] != 1:
-            raise ValueError("Current TTNN PLE adapter supports batch size 1")
-        # PLE expects [1,1,N,embed_dim], with identical token data on all chips.
-        host = host.reshape(1, 1, host.shape[1], self.cfg.embed_dim).contiguous()
+        dp_size = self.mesh.shape[0]
+        batch_size, seq_len, embed_dim = host.shape
+
+        if batch_size != dp_size:
+            raise ValueError(f"Expected {dp_size} token streams (one per DP row), " f"got {batch_size}")
+
+        # Shard across DP rows, replicate across TP columns.
+        # Global [DP,1,T,E] -> local [1,1,T,E] per chip.
+        host = host.reshape(batch_size, 1, seq_len, embed_dim).contiguous()
         embedding = ttnn.as_tensor(
             host,
             device=self.mesh,
             dtype=self.dtype if self.dtype is not None else ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+            mesh_mapper=ttnn.ShardTensor2dMesh(
+                self.mesh,
+                dims=(0, None),
+                mesh_shape=tuple(self.mesh.shape),
+            ),
         )
         return embedding, next_context

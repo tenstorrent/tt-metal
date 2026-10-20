@@ -136,19 +136,73 @@ def run_hyper_connection(m, h, y=None):
 
 
 # ---------------------------------------------------------------------------------------------- PLE
-def ple(cfg, seed=0, layer_idx=None, ple_layer_index=0):
-    """Build the official HF Qwen3.8 Flash-Next PLE reference."""
+class _PrecomputedPLEEmbedding(torch.nn.Module):
+    """Lightweight replacement for the large HF N-gram embedding table."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__()
+        self.embeddings = None
+
+    def forward(self, input_ids, past_key_values=None):
+        if self.embeddings is None:
+            raise RuntimeError("Set precomputed PLE embeddings before forward")
+        return self.embeddings
+
+
+def ple(cfg, seed=0, layer_idx=None, ple_layer_index=0, lightweight=False):
+    """Build HF PLE, optionally without allocating the N-gram table."""
     if layer_idx is None:
-        # HF configuration stores PLE layer IDs as 1-based indices.
         layer_idx = cfg.ple_layer_ids[ple_layer_index] - 1
 
     torch.manual_seed(seed)
-    m = hf.Qwen4ExpTextPLELayer(
-        cfg,
-        layer_idx=layer_idx,
-        ple_layer_index=ple_layer_index,
-    )
+
+    if lightweight:
+        from unittest.mock import patch
+
+        # Replace only the embedding constructor while building the layer.
+        with patch.object(
+            hf,
+            "Qwen4ExpTextNGramEmbedding",
+            _PrecomputedPLEEmbedding,
+        ):
+            m = hf.Qwen4ExpTextPLELayer(
+                cfg,
+                layer_idx=layer_idx,
+                ple_layer_index=ple_layer_index,
+            )
+    else:
+        m = hf.Qwen4ExpTextPLELayer(
+            cfg,
+            layer_idx=layer_idx,
+            ple_layer_index=ple_layer_index,
+        )
+
     return _bf16_weights(m)
+
+
+@torch.no_grad()
+def run_ple_with_embeddings(m, hidden_states, embeddings, past_key_values=None, conv_mask=None):
+    """Run the original HF PLE forward with precomputed N-gram embeddings."""
+    if not isinstance(m.ple_embedding, _PrecomputedPLEEmbedding):
+        raise TypeError("PLE reference must be initialized with lightweight=True")
+
+    m.ple_embedding.embeddings = embeddings
+
+    try:
+        batch, seq_len = embeddings.shape[:2]
+        dummy_ids = torch.zeros(
+            (batch, seq_len),
+            dtype=torch.long,
+            device=embeddings.device,
+        )
+        return m(
+            hidden_states,
+            dummy_ids,
+            past_key_values,
+            conv_mask=conv_mask,
+        )
+    finally:
+        m.ple_embedding.embeddings = None
 
 
 # -------------------------------------------------------------------------------------------- n-gram

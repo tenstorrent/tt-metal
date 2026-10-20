@@ -46,17 +46,21 @@ def _make_embedding(mesh_device):
     return Qwen38NGramEmbedding(mesh_device, cfg, checkpoint), checkpoint
 
 
-def _assert_all_chips_equal(mesh_device, device_tensor, expected, *, atol=0.0):
+def _assert_dp_rows_match_host(mesh_device, device_tensor, expected, *, atol=0.0):
+    """Check independent DP rows and replicated TP columns."""
     actual = per_device(mesh_device, device_tensor)
-    rows, cols = mesh_device.shape
+    dp, tp = mesh_device.shape
 
-    # per_device() removes leading singleton tensor dimensions.
-    # Normalize the reference to the returned per-device tensor shape.
-    expected = expected.squeeze(0).squeeze(0)
-    assert actual.shape == (rows, cols, *expected.shape), (actual.shape, expected.shape)
-    for r in range(rows):
-        for c in range(cols):
-            torch.testing.assert_close(actual[r, c], expected.float(), rtol=0, atol=atol)
+    # Host reference: [DP,T,E]; device output: [DP,TP,T,E].
+    assert expected.ndim == 3
+    assert expected.shape[0] == dp
+    assert actual.shape == (dp, tp, *expected.shape[1:])
+
+    for row in range(dp):
+        want = expected[row].float()
+        for col in range(tp):
+            torch.testing.assert_close(actual[row, col], want, rtol=0, atol=atol)
+            torch.testing.assert_close(actual[row, col], actual[row, 0], rtol=0, atol=0)
 
 
 @torch.no_grad()
@@ -64,16 +68,19 @@ def _assert_all_chips_equal(mesh_device, device_tensor, expected, *, atol=0.0):
 @pytest.mark.parametrize("tokens", [1, 32], ids=["decode", "prefill32"])
 def test_ngram_embedding_galaxy_matches_host(mesh_device, tokens):
     embedding, checkpoint = _make_embedding(mesh_device)
-    ids = (torch.arange(tokens).reshape(1, tokens) * 13 + 7) % 151936
+    dp, _ = mesh_device.shape
+
+    # Independent token streams for each DP row.
+    ids = (torch.arange(dp * tokens, dtype=torch.long).reshape(dp, tokens) * 13 + 7) % embedding.cfg.vocab_size
+
     if tokens > 2:
-        ids[0, tokens // 2] = 2  # EOS segment boundary
+        ids[:, tokens // 2] = 2  # EOS boundary in every DP stream.
 
     host, expected_context = embedding.forward_host(ids)
     result, actual_context = embedding.forward(ids)
 
     assert torch.equal(actual_context, expected_context)
-    expected = host.reshape(1, 1, tokens, embedding.cfg.embed_dim)
-    _assert_all_chips_equal(mesh_device, result, expected)
+    _assert_dp_rows_match_host(mesh_device, result, host)
     assert checkpoint.requested, "checkpoint was not queried"
 
 
@@ -81,23 +88,36 @@ def test_ngram_embedding_galaxy_matches_host(mesh_device, tokens):
 @parametrize_galaxy()
 def test_ngram_embedding_galaxy_incremental_context(mesh_device):
     embedding, _ = _make_embedding(mesh_device)
-    ids = torch.tensor([[11, 12, 2, 21, 22, 23, 24, 25]], dtype=torch.long)
+    dp, tp = mesh_device.shape
+
+    # Each DP row has an independent sequence, including an EOS boundary.
+    base = torch.tensor([11, 12, 2, 21, 22, 23, 24, 25], dtype=torch.long)
+    ids = base.unsqueeze(0).repeat(dp, 1)
+    ids += torch.arange(dp, dtype=torch.long).unsqueeze(1) * 100
+    ids[:, 2] = 2
+
     full, full_context = embedding.forward_host(ids)
 
     chunks = [ids[:, :3], ids[:, 3:6], ids[:, 6:]]
     context = None
     device_outputs = []
+
     for chunk in chunks:
         result, context = embedding.forward(chunk, previous_context=context)
         actual = per_device(mesh_device, result)
-        assert actual.shape == (*mesh_device.shape, chunk.shape[1], embedding.cfg.embed_dim)
-        device_outputs.append(actual[0, 0])
-        # All devices must receive the same replicated embedding.
-        for r in range(mesh_device.shape[0]):
-            for c in range(mesh_device.shape[1]):
-                torch.testing.assert_close(actual[r, c], actual[0, 0], rtol=0, atol=0)
 
-    reconstructed = torch.cat(device_outputs, dim=0).unsqueeze(0)
+        assert actual.shape == (dp, tp, chunk.shape[1], embedding.cfg.embed_dim)
+
+        # Each DP row must match its own host reference.
+        for row in range(dp):
+            for col in range(tp):
+                torch.testing.assert_close(actual[row, col], actual[row, 0], rtol=0, atol=0)
+
+        device_outputs.append(actual[:, 0])
+
+    # Concatenate chunks along the token dimension for every DP row.
+    reconstructed = torch.cat(device_outputs, dim=1)
+
     torch.testing.assert_close(reconstructed, full.float(), rtol=0, atol=0)
     assert torch.equal(context, full_context)
 
