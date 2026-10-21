@@ -111,6 +111,7 @@ class Qwen38QSAIndexer:
 
         self._key_cache = zeros(S)
         self._block_cache = zeros(S // c.compress_ratio)
+        self._max_seq_len = max_seq_len  # the sequence limit; the caches are rounded up to whole tiles of blocks
         self._pos = 0
 
     def _rope_at(self, positions):
@@ -245,6 +246,8 @@ class Qwen38QSAIndexer:
         c = self.cfg
         T = x.shape[-2]
         sparse = T // c.compress_ratio > c.block_topk
+        if self._key_cache is not None:
+            assert T <= self._max_seq_len, f"prefill of {T} tokens exceeds max_seq_len {self._max_seq_len}"
         self._pos = T
         if not sparse and self._key_cache is None:
             return None  # every visible token is kept: plain causal attention
@@ -296,8 +299,8 @@ class Qwen38QSAIndexer:
         r = c.compress_ratio
         p = self._pos
         assert self._key_cache is not None, "forward_decode needs reset_state"
-        S = self._key_cache.shape[-2]
-        assert p < S, f"position {p} exceeds the reset_state length {S}"
+        S = self._key_cache.shape[-2]  # cache capacity, >= max_seq_len
+        assert p < self._max_seq_len, f"position {p} exceeds max_seq_len {self._max_seq_len}"
 
         q_raw, k = self._project(x)
         ttnn.update_cache(self._key_cache, k, p, compute_kernel_config=COMPUTE_HIFI4)

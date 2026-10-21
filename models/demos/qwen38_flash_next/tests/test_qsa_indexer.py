@@ -138,15 +138,21 @@ def test_qsa_indexer_prefill_matches_hf(mesh_device, seq_len):
 # see 513 complete blocks), and position 2051 completes a block. 2176 + 4: sparse from the first step; position 2179
 # completes a block. 2070 + 4: the prefill is padded to 2176, so decode overwrites cached padding; position 2071
 # completes a block.
+# With max_seq_len (default: prefill + steps) the limit is the max_seq_len given to reset_state, not the cache
+# capacity (2074 is rounded up to 2176 rows): 2070 + 5 over 2074 must fail at position 2074, and a 2080-token prefill
+# over 2074 must fail, although its padded length fits the cache.
 @pytest.mark.parametrize(
-    "prefill_len, steps", [(128, 4), (2048, 5), (2176, 4), (2070, 4)], ids=["128+4", "2048+5", "2176+4", "2070+4"]
+    "prefill_len, steps, max_seq_len",
+    [(128, 4, None), (2048, 5, None), (2176, 4, None), (2070, 4, None), (2070, 5, 2074), (2080, 0, 2074)],
+    ids=["128+4", "2048+5", "2176+4", "2070+4", "2070+5-over-2074", "2080-over-2074"],
 )
-def test_qsa_indexer_decode_matches_hf(mesh_device, prefill_len, steps):
+def test_qsa_indexer_decode_matches_hf(mesh_device, expect_error, prefill_len, steps, max_seq_len):
     """Prefill, then decode one token at a time. The HF reference is the full-sequence pass: the indexer is causal,
     so decode position t selects what row t of the full prefill selects."""
     total = prefill_len + steps
+    limit = max_seq_len or total
     args, cfg, hf_indexer, indexer = _device_indexer(mesh_device, total)
-    indexer.reset_state(total)
+    indexer.reset_state(limit)
     ratio = cfg.indexer_compress_ratio
     k = cfg.indexer_budget // ratio
 
@@ -159,9 +165,17 @@ def test_qsa_indexer_decode_matches_hf(mesh_device, prefill_len, steps):
         return ttnn.from_torch(t[None], device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
 
     cos, sin = rot_mats_prefill(mesh_device, args.rope_head_dim, prefill_len, args.rope_theta)
+    if prefill_len > limit:
+        with expect_error(AssertionError, f"prefill of {prefill_len} tokens exceeds max_seq_len {limit}"):
+            indexer.forward_prefill(upload(x[:, :prefill_len]), cos, sin)
+        return
     indexer.forward_prefill(upload(x[:, :prefill_len]), cos, sin)
 
     for t in range(prefill_len, total):
+        if t >= limit:
+            with expect_error(AssertionError, f"position {t} exceeds max_seq_len {limit}"):
+                indexer.forward_decode(upload(x[:, t : t + 1]))
+            return
         mask = indexer.forward_decode(upload(x[:, t : t + 1]))
         what = f"decode position {t}"
         if (t + 1) // ratio <= k:
