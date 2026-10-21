@@ -1133,6 +1133,46 @@ class USE_RUNTIME(TemplateParameter):
 
 
 @dataclass
+class SFPU_WALK_FACE_R_DIM(TemplateParameter):
+    """face_r_dim of the region a unary SFPU walk is handed, independent of the tile's own geometry."""
+
+    face_r_dim: int = 16
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr std::uint8_t WALK_FACE_R_DIM = {self.face_r_dim};"
+
+
+@dataclass
+class SFPU_ELTWISE_ARITY(TemplateParameter):
+    """Number of input operands of the elementwise SFPU call: 1 unary, 2 binary, 3 ternary."""
+
+    arity: int = 1
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr int ELTWISE_ARITY = {self.arity};"
+
+
+@dataclass
+class SFPU_ELTWISE_COPY(TemplateParameter):
+    """Elementwise SFPU span copy of tile 0 into tile 1: 0 off, 1 through vSpan::load, 2 through the vArray constructor."""
+
+    copy: int = 0
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr int ELTWISE_COPY = {self.copy};"
+
+
+@dataclass
+class SFPU_ELTWISE_SPAN_SIZE(TemplateParameter):
+    """Dest vectors per elementwise SFPU functor call: 1 passes vectors, more pass vSpans of that many."""
+
+    span_size: int = 1
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr std::size_t ELTWISE_SPAN_SIZE = {self.span_size};"
+
+
+@dataclass
 class REINIT_MODE(TemplateParameter):
     """Selects the reduce_block_max_row re-arm path: 0=none, 1=short (MOP + addrmods),
     2=minimal (ADDR_MOD_1/2/6), 3=addrmod-only reinit (ADDR_MOD_1/2/3/6)."""
