@@ -116,11 +116,9 @@ def run_qsa_indexer(m, cfg, x):
     return m(x, (cos, sin), causal, None)
 
 
-@torch.no_grad()
-def qsa_block_scores(m, cfg, x):
-    """fp32 block scores [B, T, T / ratio] of a causal prefill, vectorised from the HF indexer's per-query loop
-    (blocks are the same for every query: tokens ratio*b .. ratio*b + ratio-1). Entries of blocks a query
-    does not see complete are -inf, so top-k over a row is the HF block selection."""
+def _qsa_queries_and_block_keys(m, cfg, x):
+    """HF indexer math of a causal prefill over x [B, T, H]: queries [B, T, n_heads, d] (normed, RoPE) and the
+    pooled block keys [B, T / ratio, d] (mean of each complete block's keys, k_layernorm, RoPE at its first token)."""
     B, T, _ = x.shape
     x = x.float()
     r, d = m.compress_ratio, m.index_head_dim
@@ -128,10 +126,27 @@ def qsa_block_scores(m, cfg, x):
     cos, sin = hf.Qwen4ExpTextRotaryEmbedding(cfg)(x, pos)
     q, k = torch.split(m.index_qk_proj(x), [m.index_n_heads * d, d], dim=-1)
     q = hf.apply_rotary_pos_emb(m.q_layernorm(q.reshape(B, T, -1, d)), cos=cos, sin=sin, unsqueeze_dim=2)
-    n = T // r * r  # tokens in complete blocks; a partial last block is never scored
+    n = T // r * r  # tokens in complete blocks; a partial last block is never pooled
     blocks = m.k_layernorm(k[:, :n].reshape(B, T // r, r, d).mean(dim=2))  # [B, T / r, d]
     cos, sin = cos[:, :n:r], sin[:, :n:r]  # each block's first position
     blocks = hf.apply_rotary_pos_emb(blocks[:, :, None], cos=cos, sin=sin, unsqueeze_dim=2)[:, :, 0]
+    return q, blocks
+
+
+@torch.no_grad()
+def qsa_block_keys(m, cfg, x):
+    """Pooled block keys [B, T / ratio, d] of the complete blocks of x [B, T, H]: what the device indexer caches."""
+    return _qsa_queries_and_block_keys(m, cfg, x)[1]
+
+
+@torch.no_grad()
+def qsa_block_scores(m, cfg, x):
+    """fp32 block scores [B, T, T / ratio] of a causal prefill, vectorised from the HF indexer's per-query loop
+    (blocks are the same for every query: tokens ratio*b .. ratio*b + ratio-1). Entries of blocks a query
+    does not see complete are -inf, so top-k over a row is the HF block selection."""
+    T = x.shape[1]
+    r, d = m.compress_ratio, m.index_head_dim
+    q, blocks = _qsa_queries_and_block_keys(m, cfg, x)
     scores = torch.relu(torch.einsum("bthd,bnd->btnh", q, blocks)).sum(-1) / math.sqrt(d)
     complete = r * torch.arange(T // r)[None] + (r - 1) <= torch.arange(T)[:, None]
     return scores.masked_fill(~complete, float("-inf"))

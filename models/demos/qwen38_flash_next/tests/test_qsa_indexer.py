@@ -14,7 +14,7 @@ import torch
 import ttnn
 from models.demos.blackhole.qwen36.tt.attention.rope_tp import rot_mats_prefill
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
-from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy, per_device, to_rows
+from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy, pcc, per_device, to_rows
 from models.demos.qwen38_flash_next.tt.model_config import Qwen38FlashNextModelArgs
 from models.demos.qwen38_flash_next.tt.qsa_indexer import IndexerConfig, Qwen38QSAIndexer
 
@@ -22,6 +22,8 @@ from models.demos.qwen38_flash_next.tt.qsa_indexer import IndexerConfig, Qwen38Q
 # tied (often zero) scores, HF and the device may keep different tied blocks, both correct. The device scores
 # are bf16, so blocks within SCORE_TOL (relative to the query's top score) of the boundary may also swap.
 SCORE_TOL = 0.01
+# Cached pooled block keys (bf16) vs the fp32 HF ones.
+BLOCK_KEY_PCC = 0.99
 
 
 def _mask(seq_len, seed=0):
@@ -178,6 +180,16 @@ def test_qsa_indexer_decode_matches_hf(mesh_device, prefill_len, steps):
         differ = int((kept_blocks[0, :n] != reference[t, : n * ratio].view(n, ratio)[:, 0]).sum())
         print(f"QSA indexer {what}: {differ} blocks differ from HF, {errors} beyond {SCORE_TOL:.0%} of the top score")
         assert errors == 0, f"{what}: {errors} blocks kept/dropped against the HF scores beyond the bf16 tolerance"
+
+    # The block cache itself, block by block: blocks pooled in prefill (including padding) and in decode must equal
+    # the HF pooled keys. This also catches a wrongly pooled block that happens not to change the selection, e.g.
+    # the prefill's partially padded last block, which decode pools again once it is complete.
+    n = total // ratio
+    cached = ttnn.to_torch(indexer._block_cache, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))[0, 0, :n]
+    expected = ref.qsa_block_keys(hf_indexer, cfg, x)[0, :n]
+    worst = min((pcc(cached[b], expected[b]), b) for b in range(n))
+    print(f"QSA indexer {prefill_len}+{steps}: block cache vs HF pooled keys, worst block PCC {worst[0]:.6f}")
+    assert worst[0] >= BLOCK_KEY_PCC, f"cached block {worst[1]} does not match HF: PCC {worst[0]:.6f}"
 
 
 def _assert_selection_matches_hf(kept, reference, scores, cfg, what):
