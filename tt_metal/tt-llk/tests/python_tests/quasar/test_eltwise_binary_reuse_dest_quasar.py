@@ -11,7 +11,7 @@ from helpers.constraints import (
 )
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generator.heavyweight.mismatch import describe_mismatch
-from helpers.golden_generator.heavyweight.operations.quasar_operations import (
+from helpers.golden_generator.heavyweight.operations import (
     QuasarEltwiseBinaryReuseDestGolden,
 )
 from helpers.llk_params import (
