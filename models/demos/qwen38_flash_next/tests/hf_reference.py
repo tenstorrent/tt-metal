@@ -89,6 +89,10 @@ def run_attention_with_selection(m, cfg, x, selection):
     """run_attention with the given token selection (bool [T, T], True = visible) in place of the layer's own
     QSA indexer, e.g. to run the HF attention with the device indexer's selection."""
     T = x.shape[1]
+    # This is the reference the device attention is judged against: reject a malformed selection up front.
+    assert selection.dtype == torch.bool, f"selection must be a bool mask, got {selection.dtype}"
+    assert selection.shape == (T, T), f"selection must be [T, T] = [{T}, {T}], got {list(selection.shape)}"
+    assert not selection.triu(1).any(), "selection exposes future tokens"
     selected = torch.zeros(T, T).masked_fill(~selection, float("-inf"))[None, None]
     with mock.patch.object(m.indexer, "forward", lambda *args, **kwargs: selected):
         return run_attention(m, cfg, x)
