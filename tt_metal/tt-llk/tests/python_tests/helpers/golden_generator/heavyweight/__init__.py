@@ -21,7 +21,7 @@ packed result. Use it with ``passed_test``, which prints the failing tiles.
 Writing a test only involves the first one. Pick the golden for your
 architecture and hand it tensors::
 
-    from helpers.golden_generator.heavyweight.operations.quasar_operations import (
+    from helpers.golden_generator.heavyweight.operations import (
         QuasarDataCopyGolden,
     )
 
