@@ -122,7 +122,10 @@ class Qwen38QSAIndexer:
         return self._rope[key]
 
     def _norm(self, x, weight):
-        return ttnn.multiply(ttnn.rms_norm(x, epsilon=self.cfg.eps), weight)
+        normed = ttnn.rms_norm(x, epsilon=self.cfg.eps)
+        out = ttnn.multiply(normed, weight)
+        ttnn.deallocate(normed)
+        return out
 
     def _project(self, x):
         """x [1, 1, T, H] -> queries [1, n_heads, T, head_dim], token keys [1, 1, T, head_dim] (both un-normed)."""
@@ -140,9 +143,11 @@ class Qwen38QSAIndexer:
         return q, heads[-1]
 
     def _queries(self, q, cos, sin):
-        """HF lines: q_layernorm, then RoPE at the query positions 0..T-1."""
-        q = self._norm(q, self.q_norm)
-        return apply_partial_rope_prefill(q, cos, sin, self.cfg.n_heads, self.cfg.rope_dim)
+        """HF lines: q_layernorm, then RoPE at the query positions 0..T-1. The caller keeps ownership of q."""
+        normed = self._norm(q, self.q_norm)
+        out = apply_partial_rope_prefill(normed, cos, sin, self.cfg.n_heads, self.cfg.rope_dim)
+        ttnn.deallocate(normed)
+        return out
 
     def _block_keys(self, k, start=0):
         """HF lines: mean of each block's token keys, k_layernorm, then RoPE at the block's first position.
@@ -151,22 +156,32 @@ class Qwen38QSAIndexer:
         T = k.shape[-2]
         n_blocks = T // c.compress_ratio
         # A row-major reshape puts each block's keys side by side: row b = tokens ratio*b .. ratio*b + ratio-1.
-        k = ttnn.to_layout(k, ttnn.ROW_MAJOR_LAYOUT)
-        k = ttnn.reshape(k, (1, 1, n_blocks, c.compress_ratio * c.head_dim))
-        k = ttnn.to_layout(k, ttnn.TILE_LAYOUT)
+        k_rm = ttnn.to_layout(k, ttnn.ROW_MAJOR_LAYOUT)
+        side_by_side = ttnn.to_layout(
+            ttnn.reshape(k_rm, (1, 1, n_blocks, c.compress_ratio * c.head_dim)), ttnn.TILE_LAYOUT
+        )
+        ttnn.deallocate(k_rm)
         parts = [
-            ttnn.slice(k, (0, 0, 0, i * c.head_dim), (1, 1, n_blocks, (i + 1) * c.head_dim))
+            ttnn.slice(side_by_side, (0, 0, 0, i * c.head_dim), (1, 1, n_blocks, (i + 1) * c.head_dim))
             for i in range(c.compress_ratio)
         ]
-        ttnn.deallocate(k)
-        pooled = parts[0]
-        for p in parts[1:]:
-            pooled = ttnn.add(pooled, p)
-        pooled = ttnn.multiply(pooled, 1.0 / c.compress_ratio)
+        ttnn.deallocate(side_by_side)
+        summed = ttnn.add(parts[0], parts[1])
+        for p in parts[2:]:
+            partial = summed
+            summed = ttnn.add(partial, p)
+            ttnn.deallocate(partial)
+        for p in parts:
+            ttnn.deallocate(p)
+        pooled = ttnn.multiply(summed, 1.0 / c.compress_ratio)
+        ttnn.deallocate(summed)
 
-        pooled = self._norm(pooled, self.k_norm)
+        normed = self._norm(pooled, self.k_norm)
+        ttnn.deallocate(pooled)
         cos, sin = self._rope_at(range(start, start + T, c.compress_ratio))
-        return apply_partial_rope_prefill(pooled, cos, sin, 1, c.rope_dim)
+        out = apply_partial_rope_prefill(normed, cos, sin, 1, c.rope_dim)
+        ttnn.deallocate(normed)
+        return out
 
     def _block_scores(self, q, block_k):
         """HF lines: relu(q . block_k) summed over the query heads, / sqrt(head_dim).
@@ -247,16 +262,20 @@ class Qwen38QSAIndexer:
 
     def _forward_aligned(self, x, cos, sin, sparse):
         T = x.shape[-2]
-        q, k = self._project(x)
+        q_raw, k = self._project(x)
         block_k = self._block_keys(k)
         if self._key_cache is not None:
             # Padding rows past the real tokens are overwritten by decode before any query sees them.
             assert T <= self._key_cache.shape[-2], f"prefill of {T} tokens exceeds the reset_state length"
             ttnn.fill_cache(self._key_cache, k, 0)
             ttnn.fill_cache(self._block_cache, block_k, 0)
+        ttnn.deallocate(k)
         if not sparse:
+            ttnn.deallocate(q_raw)
+            ttnn.deallocate(block_k)
             return None
-        q = self._queries(q, cos, sin)
+        q = self._queries(q_raw, cos, sin)
+        ttnn.deallocate(q_raw)
         scores = self._block_scores(q, block_k)
         ttnn.deallocate(q)
         ttnn.deallocate(block_k)
@@ -280,23 +299,30 @@ class Qwen38QSAIndexer:
         S = self._key_cache.shape[-2]
         assert p < S, f"position {p} exceeds the reset_state length {S}"
 
-        q, k = self._project(x)
+        q_raw, k = self._project(x)
         ttnn.update_cache(self._key_cache, k, p, compute_kernel_config=COMPUTE_HIFI4)
+        ttnn.deallocate(k)
         if (p + 1) % r == 0:  # p completes block p // r: pool its keys once
             keys = ttnn.slice(self._key_cache, (0, 0, p + 1 - r, 0), (1, 1, p + 1, c.head_dim))
             block = self._block_keys(keys, start=p + 1 - r)
+            ttnn.deallocate(keys)
             ttnn.update_cache(self._block_cache, block, p // r, compute_kernel_config=COMPUTE_HIFI4)
+            ttnn.deallocate(block)
         self._pos = p + 1
 
         n_blocks = (p + 1) // r  # complete blocks p sees
         if n_blocks <= c.block_topk:
+            ttnn.deallocate(q_raw)
             return None
         cos, sin = self._rope_at([p])
-        q = self._queries(q, cos, sin)
+        q = self._queries(q_raw, cos, sin)
+        ttnn.deallocate(q_raw)
         width = -(-n_blocks // ttnn.TILE_SIZE) * ttnn.TILE_SIZE
         blocks = ttnn.slice(self._block_cache, (0, 0, 0, 0), (1, 1, width, c.head_dim))
         scores = self._block_scores(q, blocks)  # [1, 1, 1, width]
         ttnn.deallocate(q)
+        if width < self._block_cache.shape[-2]:  # a full-size slice may alias the cache itself: keep it then
+            ttnn.deallocate(blocks)
 
         # Host rows for this position: blocks past n_blocks (cache padding / not complete yet) are not candidates,
         # and the tail p // r * r .. p is always kept.
