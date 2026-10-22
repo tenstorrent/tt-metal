@@ -8,6 +8,8 @@ import os
 
 import pytest
 
+import pytest
+
 from models.demos.common.prefill.runners import layer_completion_ring_writer as writer_mod
 
 
@@ -108,3 +110,12 @@ def test_sink_shutdown_drops_the_message_and_returns():
     producer = FakeProducer(fail_first=10**9)
     make(producer, is_shutdown=lambda: len(producer.attempts) >= 3).layers_completed(**EVENT)
     assert len(producer.attempts) == 3
+
+
+@pytest.mark.parametrize(
+    "make_sink", [lambda: make(FakeProducer()), writer_mod.NullLayerCompletionSink], ids=["ring", "null"]
+)
+def test_sink_rejects_positional_fields(make_sink):
+    sink = make_sink()
+    with pytest.raises(TypeError):  # allow-pytest.raises: host-only, no device error
+        sink.layers_completed(14, 15, 5, 5120, 10213)

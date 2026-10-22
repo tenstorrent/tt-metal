@@ -256,7 +256,9 @@ class MistralLarge4PrefillRuntime:
         ttnn.synchronize_device(self.mesh_device)  # the KV Manager reads DRAM out of band
         layer = self.first + k
         if hasattr(self.sink, "layers_completed"):
-            self.sink.layers_completed(layer, layer + 1, slot_id, start, end)
+            self.sink.layers_completed(
+                layer_start=layer, layer_end=layer + 1, slot_id=slot_id, pos_start=start, pos_end=end
+            )
         else:
             self.sink(layer, request_id)
 
@@ -346,7 +348,9 @@ class MistralLarge4PrefillRuntime:
             for k in range(len(self.geo.layers)):
                 layer = self.first + k
                 if hasattr(self.sink, "layers_completed"):
-                    self.sink.layers_completed(layer, layer + 1, slot, start, end)
+                    self.sink.layers_completed(
+                        layer_start=layer, layer_end=layer + 1, slot_id=slot, pos_start=start, pos_end=end
+                    )
                 else:
                     self.sink(layer, request_id)
 
