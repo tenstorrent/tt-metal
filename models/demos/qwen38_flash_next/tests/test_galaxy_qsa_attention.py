@@ -9,9 +9,9 @@ reference. Below the budget the indexer is off and attention is plain causal. Ab
 - the HF attention with its own indexer: the end-to-end result (the two indexers may keep different tied blocks).
 
 On the simulator the attention core runs from plain ops instead of SDPA (see tt/attention.py). Attention over the
-real budget (T > 2051) does not finish within hours on the 32-chip simulator, so the default cases shrink the
-indexer budget on both sides (HF and device) to 256 tokens: the same code paths at T = 384. The real-budget case
-(budget 2048, T = 2176) is kept for hardware or a long simulator run.
+real budget (T > 2051) does not finish within hours on the 32-chip simulator, so the budget-256 cases shrink the
+indexer budget on both sides (HF and device): the same code paths at a few hundred tokens. The real-budget cases
+(budget 2048) run on hardware only.
 """
 
 import os
@@ -22,6 +22,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen36.tt.attention.rope_tp import rot_mats_decode, rot_mats_prefill
+from models.demos.qwen38_flash_next.sim import ON_SIMULATOR
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tests.galaxy import assert_rows_match, parametrize_galaxy, pcc, per_device, to_rows
 from models.demos.qwen38_flash_next.tt.attention import Qwen38Attention
@@ -35,21 +36,29 @@ PCC = 0.99
 SCORE_TOL = 0.01
 
 
+def _real_budget(*values, id):
+    """A case at the real 2048-token budget: hardware only, it does not finish on the 32-chip simulator."""
+    reason = "attention over the real QSA budget takes hours on the 32-chip simulator"
+    return pytest.param(*values, id=id, marks=pytest.mark.skipif(ON_SIMULATOR, reason=reason))
+
+
 @torch.no_grad()
 @parametrize_galaxy()
 @pytest.mark.parametrize(
     "budget, seq_len",
     [
-        (256, 64),  # below the budget: indexer off
-        (256, 384),  # above it: 96 blocks, 64 kept per query (as 544 / 512 at the real budget)
-        # TODO: run on Galaxy hardware (SDPA with the QSA mask); on the 32-chip simulator it times out after 3 h.
-        (2048, 2176),  # the real budget
+        pytest.param(256, 64, id="budget256-64"),  # below the budget: indexer off
+        pytest.param(256, 384, id="budget256-384"),  # above it: 96 blocks, 64 kept per query
+        # The real budget, at the lengths of the single-chip indexer tests: padded (2070), just above it (2176: 544
+        # blocks, 512 kept), and half of the blocks dropped (4096).
+        _real_budget(2048, 2070, id="budget2048-2070"),
+        _real_budget(2048, 2176, id="budget2048-2176"),
+        _real_budget(2048, 4096, id="budget2048-4096"),
     ],
-    ids=["budget256-64", "budget256-384", "budget2048-2176"],
 )
 def test_qsa_attention_prefill_matches_hf(mesh_device, budget, seq_len):
     os.environ.setdefault("HF_MODEL", "Qwen/Qwen3.8-Flash-Next")
-    args = Qwen38FlashNextModelArgs(mesh_device, max_batch_size=1, max_seq_len=seq_len)
+    args = Qwen38FlashNextModelArgs(mesh_device, max_batch_size=1, max_seq_len=-(-seq_len // 128) * 128)
     cfg = ref.text_config(indexer_budget=budget)
     hf_attn = ref.attention(cfg)
     indexer_cfg = replace(IndexerConfig.from_args(args), budget=budget)
@@ -76,12 +85,22 @@ def test_qsa_attention_prefill_matches_hf(mesh_device, budget, seq_len):
         )
         worst = assert_rows_match(out, same, PCC, f"attention vs HF with the device selection {what}")
         print(f"QSA attention {what}: device vs HF with the device selection, worst chip PCC {worst:.6f}")
-        # With random weights, dense attention is itself close to the sparse result (PCC ~0.99), so the PCC gate
-        # alone would not notice an ignored mask: the device must also be clearly closer to sparse than dense is.
+        # With random weights, dense attention is itself close to the sparse result, so the PCC gate alone would not
+        # notice an ignored mask: on the queries that drop blocks, the device must also be clearly closer to sparse
+        # than dense is. (Over all queries the mask changes too little at the real budget: at T=2176 only 125 of
+        # 2176 queries drop 32 of their blocks.)
+        sparse = (torch.arange(seq_len) + 1) // indexer_cfg.compress_ratio > indexer_cfg.block_topk
         dense = ref.run_attention_with_selection(hf_attn, cfg, x[:1], torch.ones(seq_len, seq_len).tril().bool())
-        dense_pcc = pcc(same[0], dense[0])
-        print(f"QSA attention {what}: HF dense vs HF sparse PCC {dense_pcc:.6f} (row 0, what ignoring the mask gives)")
-        assert worst > dense_pcc, f"{what}: device ({worst:.6f}) is no closer to sparse attention than dense is"
+        dense_pcc = pcc(same[0][sparse], dense[0][sparse])
+        worst_sparse = min(pcc(out[r, c][sparse], same[r][sparse]) for r in range(rows) for c in range(out.shape[1]))
+        print(
+            f"QSA attention {what}, the {int(sparse.sum())} queries that drop blocks: device vs HF with the device "
+            f"selection {worst_sparse:.6f} (worst chip), HF dense vs HF sparse {dense_pcc:.6f} (row 0)"
+        )
+        assert worst_sparse > dense_pcc, (
+            f"{what}: on the sparse queries the device ({worst_sparse:.6f}) is no closer to sparse attention than "
+            f"dense is ({dense_pcc:.6f})"
+        )
 
 
 @torch.no_grad()
@@ -89,12 +108,18 @@ def test_qsa_attention_prefill_matches_hf(mesh_device, budget, seq_len):
 @pytest.mark.parametrize(
     "budget, prefill_len, steps",
     [
-        (256, 256, 5),  # the indexer turns on during decode: position 259 is the first to see 65 > 64 complete blocks
-        (256, 384, 4),  # above the budget from the first step; position 387 completes a block
-        # TODO: run on Galaxy hardware (SDPA decode with the QSA mask); too slow for the 32-chip simulator.
-        (2048, 2048, 5),  # the real budget: the indexer turns on at position 2051
+        # The indexer turns on during decode: position 259 is the first to see 65 > 64 complete blocks.
+        pytest.param(256, 256, 5, id="budget256-256+5"),
+        # Above the budget from the first step; position 387 completes a block.
+        pytest.param(256, 384, 4, id="budget256-384+4"),
+        # The real budget, as in the single-chip indexer decode tests: the indexer turns on at position 2051; sparse
+        # from the first step (2179 completes a block); padded prefill (2071 completes the half-padded block).
+        _real_budget(2048, 2048, 5, id="budget2048-2048+5"),
+        _real_budget(2048, 2176, 4, id="budget2048-2176+4"),
+        _real_budget(2048, 2070, 4, id="budget2048-2070+4"),
+        # A long prompt where half of the blocks are dropped; position 4099 completes a block.
+        _real_budget(2048, 4096, 4, id="budget2048-4096+4"),
     ],
-    ids=["budget256-256+5", "budget256-384+4", "budget2048-2048+5"],
 )
 def test_qsa_attention_decode_matches_hf(mesh_device, budget, prefill_len, steps):
     """Prefill, then decode one token at a time (the indexer budget is lowered on both sides for the simulator, as in
