@@ -8,19 +8,24 @@ at the new positions of one full-sequence pass (equal to incremental decode for 
 """
 
 import copy
+import functools
 import os
+from unittest import mock
 
 import torch
 from huggingface_hub import snapshot_download
 from transformers import AutoConfig
 from transformers.models.qwen4_exp import modeling_qwen4_exp as hf
 
+from models.demos.qwen38_flash_next.tt.weight_mapping import Qwen4ExpCheckpoint, load_qwen4_exp_state_dict
+
 
 def text_config(**overrides):
     """Flash-Next text config (config files only, no weights), eager attention, optional field overrides."""
     path = os.environ.get("HF_MODEL", "Qwen/Qwen3.8-Flash-Next")
     if not os.path.isfile(os.path.join(path, "config.json")):
-        path = snapshot_download(path, allow_patterns=["*.json"])
+        offline = os.getenv("HF_HUB_OFFLINE") == "1" or os.getenv("CI") == "true"
+        path = snapshot_download(path, allow_patterns=["*.json"], local_files_only=offline)
     cfg = copy.deepcopy(AutoConfig.from_pretrained(path).get_text_config())
     cfg._attn_implementation = "eager"
     for k, v in overrides.items():
@@ -262,3 +267,64 @@ def run_decoder_layer(m, cfg, h, ple_input_ids=None):
     out = m(h, (cos, sin), attention_mask=mask, ple_input_ids=ple_input_ids)
     assert tuple(out.shape) == (B, T, width), f"new residual {tuple(out.shape)}, expected {(B, T, width)}"
     return out
+
+
+# ------------------------------------------------------------------------------------------- full model
+def causal_lm(cfg, n_layers, seed=0):
+    """Qwen4ExpForCausalLM cut to its first n_layers. Every decoder layer is built as decoder_layer() builds it
+    (post_init would zero the PLE conv), the final mixer norm is perturbed like the layer norms."""
+    cfg = copy.deepcopy(cfg)
+    cfg.num_hidden_layers = n_layers
+    cfg.layer_types = cfg.layer_types[:n_layers]
+    torch.manual_seed(seed)
+    m = hf.Qwen4ExpForCausalLM(cfg)
+    m.model.layers = torch.nn.ModuleList(decoder_layer(cfg, i, seed=seed + 1 + i) for i in range(n_layers))
+    with torch.no_grad():
+        m.model.hyper_connection_mixer.hc_norm.weight.normal_(0, 0.1)
+    return _bf16_weights(m)
+
+
+class _LazyNgramEmbedding(torch.nn.Module):
+    """Stands in for the n-gram nn.Embedding (~100 GB bf16): rows read on demand from the memory-mapped checkpoint."""
+
+    def __init__(self, table):
+        super().__init__()
+        self.table = table
+        self.weight = torch.empty(0, device="meta")  # the HF forward reads only weight.device
+
+    def forward(self, ids):
+        return self.table[ids].float()
+
+
+def real_causal_lm(model_path, n_layers, repo_id=None):
+    """Qwen4ExpForCausalLM cut to its first n_layers with the checkpoint's weights (fp32 holding bf16 values). The
+    n-gram table is not allocated: its nn.Embedding is created on the meta device and replaced by a reader of the
+    memory-mapped shards, so the model needs host memory only for the layer and global weights."""
+    cfg = copy.deepcopy(text_config())
+    cfg.num_hidden_layers = n_layers
+    cfg.layer_types = cfg.layer_types[:n_layers]
+    init = hf.Qwen4ExpTextNGramEmbedding.__init__
+
+    def init_meta_table(self, *args, **kwargs):
+        with mock.patch.object(torch.nn, "Embedding", functools.partial(torch.nn.Embedding, device="meta")):
+            init(self, *args, **kwargs)
+
+    with mock.patch.object(hf.Qwen4ExpTextNGramEmbedding, "__init__", init_meta_table):
+        m = hf.Qwen4ExpForCausalLM(cfg)
+    names = {"tok_embeddings.weight": "model.embed_tokens.weight", "output.weight": "lm_head.weight"}
+    sd = {names.get(k, f"model.{k}"): v for k, v in load_qwen4_exp_state_dict(model_path, n_layers, repo_id).items()}
+    missing, unexpected = m.load_state_dict(sd, strict=False)
+    buffers = {name for name, _ in m.named_buffers()}
+    missing = [k for k in missing if k not in buffers and not k.endswith("ngram_embedding.weight")]
+    assert not missing and not unexpected, f"missing {missing}, unexpected {unexpected}"
+    table = Qwen4ExpCheckpoint(model_path, repo_id=repo_id).ngram_table()
+    for layer in m.model.layers:
+        if getattr(layer, "ple", None) is not None:
+            layer.ple.ple_embedding.ngram_embedding = _LazyNgramEmbedding(table)
+    return m.eval()
+
+
+@torch.no_grad()
+def run_causal_lm(m, input_ids):
+    """Causal pass over input_ids [B, T] at positions 0..T-1, no cache -> logits [B, T, vocab] (fp32)."""
+    return m(input_ids=input_ids, use_cache=False).logits.float()

@@ -23,6 +23,10 @@ class Qwen38FlashNextModelArgs(Qwen36ModelArgs):
     """ModelArgs for Qwen3.8-Flash-Next; target Blackhole Galaxy (BHGLX, (8, 4) mesh)."""
 
     def __init__(self, mesh_device=None, max_batch_size=1, max_seq_len=2048, **kwargs):
+        # max_batch_size is the batch per device, i.e. users per mesh row: the qwen36 blocks size the KV cache and
+        # the GDN / conv state as [max_batch_size, ...] replicated buffers, one copy per device, and the data-parallel
+        # layout gives every row its own user. The total batch is mesh rows x max_batch_size; only 1 is supported.
+        assert max_batch_size == 1, f"max_batch_size={max_batch_size}: Flash-Next runs one user per mesh row"
         hf_model = os.environ.setdefault("HF_MODEL", DEFAULT_HF_MODEL)
         # Hub id behind a weight-less snapshot; load_state_dict fetches missing shards from it.
         self.hf_repo_id = None

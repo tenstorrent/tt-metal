@@ -1,0 +1,241 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Qwen3.8-Flash-Next text model on Blackhole Galaxy (mesh (8, 4)).
+
+Reference: HF Qwen4ExpForCausalLM (Qwen4ExpTextModel + lm_head):
+
+  x = embed_tokens(ids)                                    [N, H]
+  h = x repeated over the hc_count (4) streams             [N, 4H]
+  h = layer_i(h) for the n_layers decoder layers           (layer 1 adds the PLE term)
+  x = hyper_connection_mixer(h)                            [N, H]  (its hc_norm is the model's final norm)
+  logits = lm_head(x)                                      [N, vocab]
+
+HF has no separate final RMSNorm: the mixer's zero-centred per-stream norm plays that role, and the checkpoint
+has no norm.weight.
+
+Layout (data parallel over the 8 mesh rows, TP 4 over the columns):
+- each mesh row serves one user (its own tokens); activations are replicated over the row's 4 columns,
+- the embedding table is sharded over the columns on the hidden dim (an all-gather over the row rebuilds the
+  full hidden vector), lm_head on the vocab dim (each column returns a quarter of the logits, composed on the
+  host),
+- the decoder layers are the Task 13 Qwen38FlashNextDecoderLayer, the final mixer a HyperConnection without
+  injection.
+
+Bring-up limits: every row prefills the same number of tokens (a multiple of the GDN chunk, 128) and then decodes
+in lockstep, so all rows share one position; max_seq_len <= indexer_budget (QSA is dense there).
+"""
+
+from pathlib import Path
+
+import torch
+
+import ttnn
+from models.demos.blackhole.qwen36.tt.attention.rope_tp import rot_mats_decode, rot_mats_prefill
+from models.demos.blackhole.qwen36.tt.tp_common import tp_mapper
+from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
+from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecoderLayer
+from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection, expand_streams
+from models.demos.qwen38_flash_next.tt.ngram_embedding import NGramConfig, Qwen38NGramEmbedding
+from models.demos.qwen38_flash_next.tt.weight_mapping import check_weight_coverage
+from models.tt_transformers.tt.ccl import TT_CCL
+
+# GDN prefill runs in chunks of this many tokens.
+PREFILL_CHUNK = 128
+
+# lm_head: bfp8 weights, fp32 accumulation over the hidden dim.
+COMPUTE_LM_HEAD = ttnn.types.BlackholeComputeKernelConfig(
+    math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=PACKER_L1_ACC
+)
+
+
+class Qwen38FlashNextModel:
+    def __init__(self, mesh, args, checkpoint, n_layers=None, cache_dir=None, text_config=None):
+        """checkpoint: Qwen4ExpCheckpoint (lazy safetensors) or StateDictCheckpoint (tests), read through
+        .layer(i), .globals() and .ngram_table(). n_layers: the first n decoder layers (all when None).
+        cache_dir: device-weight cache root (args.weight_cache_path()), None to always convert from the
+        checkpoint (random-weight tests). text_config: HF text config for the n-gram hashing (default: the
+        checkpoint's; tests pass their shrunk n-gram vocabulary)."""
+        self.mesh = mesh
+        self.args = args
+        self.rows, self.cols = mesh.shape
+        self.n_layers = checkpoint.num_layers if n_layers is None else n_layers
+        assert (
+            0 < self.n_layers <= checkpoint.num_layers
+        ), f"n_layers {n_layers}, checkpoint has {checkpoint.num_layers}"
+        layers = range(self.n_layers)
+        check_weight_coverage(checkpoint, layers)
+        cache_dir = None if cache_dir is None else Path(cache_dir)
+        self.tt_ccl = TT_CCL(mesh)
+        g = checkpoint.globals()
+
+        def cache(name):
+            return None if cache_dir is None else str(cache_dir / name)
+
+        # Embedding [1, 1, vocab, H/cols] per chip (row-major for ttnn.embedding).
+        self.embedding = ttnn.as_tensor(
+            g["tok_embeddings.weight"].to(torch.bfloat16)[None, None],
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=tp_mapper(mesh, 3),
+            cache_file_name=cache("tok_embeddings.weight.hshard"),
+        )
+
+        text_cfg = args.hf_config.get_text_config() if text_config is None else text_config
+        self.layers = []
+        for i in layers:
+            ngram = None
+            if i in args.ple_layer_ids:
+                ngram_cfg = NGramConfig.from_args(text_cfg, ple_layer_index=args.ple_layer_ids.index(i))
+                ngram = Qwen38NGramEmbedding(mesh, ngram_cfg, checkpoint)
+            self.layers.append(
+                Qwen38FlashNextDecoderLayer(
+                    mesh,
+                    args,
+                    checkpoint.layer(i).sub(f"layers.{i}."),
+                    i,
+                    self.tt_ccl,
+                    ngram=ngram,
+                    cache_dir=None if cache_dir is None else cache_dir / f"layers.{i}",
+                )
+            )
+        self.has_attention = any(not layer.is_linear for layer in self.layers)
+
+        self.mixer = HyperConnection(
+            mesh,
+            args.dim,
+            args.hc_count,
+            args.hc_lowrank,
+            g.sub("hyper_connection_mixer."),
+            eps=args.norm_eps,
+            combine=False,
+            cache_dir=None if cache_dir is None else cache_dir / "hyper_connection_mixer",
+        )
+
+        # lm_head [1, 1, H, vocab/cols] per chip.
+        self.vocab = g["output.weight"].shape[0]
+        assert self.vocab % (self.cols * ttnn.TILE_SIZE) == 0, f"vocab {self.vocab} does not split into tiles"
+        self.lm_head = ttnn.as_tensor(
+            g["output.weight"].to(torch.bfloat16).T.contiguous()[None, None],
+            dtype=ttnn.bfloat8_b,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=tp_mapper(mesh, 3),
+            cache_file_name=cache("output.weight.vshard"),
+        )
+        self.position = 0
+
+    def reset_state(self):
+        """New sequences on every row: clear the GDN / attention / PLE state of every layer."""
+        for layer in self.layers:
+            layer.reset_state()
+        self.position = 0
+
+    def _check_tokens(self, tokens, what):
+        """Host ids must be integers inside the embedding table: ttnn.embedding does not bound-check them."""
+        assert not tokens.is_floating_point() and not tokens.is_complex(), f"{what}: token ids are {tokens.dtype}"
+        vocab = self.embedding.shape[-2]
+        if tokens.numel() and (tokens.min() < 0 or tokens.max() >= vocab):
+            raise ValueError(f"{what}: token ids must be in [0, {vocab}), got [{tokens.min()}, {tokens.max()}]")
+
+    def _embed(self, tokens):
+        """Host token ids [rows, N] -> initial residual [1, 1, N, 4H], row r's tokens on mesh row r."""
+        n = tokens.shape[1]
+        ids = ttnn.from_torch(
+            tokens.to(torch.int32),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.mesh,
+            mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, None)),
+        )
+        x = ttnn.embedding(ids, self.embedding, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(ids)
+        x = ttnn.reshape(x, (1, 1, n, x.shape[-1]))
+        full = ttnn.all_gather(x, dim=3, cluster_axis=self.args.tp_axis, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(x)
+        h = expand_streams(full, self.args.hc_count)
+        ttnn.deallocate(full)
+        return h
+
+    def _logits(self, h):
+        """Residual [1, 1, N, 4H] -> host logits [rows, N, vocab] (fp32)."""
+        x = self.mixer.mix(h)
+        logits = ttnn.linear(x, self.lm_head, dtype=ttnn.float32, compute_kernel_config=COMPUTE_LM_HEAD)
+        ttnn.deallocate(x)
+        out = ttnn.to_torch(
+            logits, mesh_composer=ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 3))
+        )
+        ttnn.deallocate(logits)
+        return out.reshape(self.rows, -1, self.vocab).float()
+
+    def _run_layers(self, h, mode, tokens, **rope):
+        for layer in self.layers:
+            ple_ids = tokens if layer.ple is not None else None
+            out = layer.forward(h, mode=mode, ple_input_ids=ple_ids, chunk_size=PREFILL_CHUNK, **rope)
+            ttnn.deallocate(h)
+            h = out
+        return h
+
+    def prefill(self, tokens, last_only=True):
+        """Prefill a new sequence on every row. tokens [rows, T] host ids, T a multiple of PREFILL_CHUNK
+        -> host logits [rows, vocab] of the last token, or [rows, T, vocab] with last_only=False."""
+        tokens = torch.as_tensor(tokens)
+        assert tokens.dim() == 2, f"prefill tokens must be [rows, T], got shape {tuple(tokens.shape)}"
+        assert tokens.shape[0] == self.rows, f"one prompt per mesh row: {tokens.shape[0]} != {self.rows}"
+        self._check_tokens(tokens, "prefill")
+        t = tokens.shape[1]
+        assert t % PREFILL_CHUNK == 0, f"prompt length {t} is not a multiple of {PREFILL_CHUNK}"
+        assert t < self.args.max_seq_len, f"prompt length {t} >= max_seq_len {self.args.max_seq_len}"
+        # Clears every layer and sets position 0: until this pass completes, decode refuses to run.
+        self.reset_state()
+        rope = {}
+        if self.has_attention:
+            rope["cos"], rope["sin"] = rot_mats_prefill(self.mesh, self.args.rope_head_dim, t, self.args.rope_theta)
+        try:
+            h = self._run_layers(self._embed(tokens), "prefill", tokens, **rope)
+        finally:
+            for r in rope.values():
+                ttnn.deallocate(r)
+        if last_only:
+            last = ttnn.slice(h, (0, 0, t - 1, 0), (1, 1, t, h.shape[-1]))
+            ttnn.deallocate(h)
+            h = last
+        logits = self._logits(h)
+        ttnn.deallocate(h)
+        self.position = t
+        return logits[:, -1] if last_only else logits
+
+    def decode(self, tokens):
+        """One decode step on every row. tokens [rows] host ids (the token at self.position)
+        -> host logits [rows, vocab]."""
+        tokens = torch.as_tensor(tokens)
+        shape = tuple(tokens.shape)
+        assert shape in ((self.rows,), (self.rows, 1)), f"decode tokens must be [{self.rows}], got shape {shape}"
+        self._check_tokens(tokens, "decode")
+        tokens = tokens.reshape(self.rows, 1)
+        position = self.position
+        assert position > 0, "decode needs a prefill first (none yet, or the last prefill / decode failed)"
+        assert position < self.args.max_seq_len, f"position {position} reached max_seq_len"
+        # The layers update their GDN / attention / PLE state in place: invalidate the sequence until the step
+        # completes, so a failure part way requires a new prefill (which resets every layer).
+        self.position = 0
+        rope = {}
+        if self.has_attention:
+            pos = torch.tensor([position], dtype=torch.int32)
+            rope["cos"], rope["sin"] = rot_mats_decode(
+                self.mesh, self.args.rope_head_dim, self.args.max_seq_len, self.args.rope_theta, pos
+            )
+            rope["position_tensor"] = ttnn.from_torch(
+                pos, dtype=ttnn.int32, device=self.mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh)
+            )
+        try:
+            h = self._run_layers(self._embed(tokens), "decode", tokens, **rope)
+        finally:
+            for r in rope.values():
+                ttnn.deallocate(r)
+        logits = self._logits(h)
+        ttnn.deallocate(h)
+        self.position = position + 1
+        return logits[:, -1]
