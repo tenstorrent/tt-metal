@@ -134,6 +134,9 @@ class Qwen38Attention(TPAttention):
         ttnn.deallocate(q)
         if mask is not None:
             ttnn.deallocate(mask)
+        if NKV > 1:  # temporary concatenated copies; with one KV head k_full / v_full are the caches themselves
+            ttnn.deallocate(k_full)
+            ttnn.deallocate(v_full)
 
         gated = ttnn.multiply(attn_out, ttnn.sigmoid(gate, memory_config=L1), memory_config=L1)
         ttnn.deallocate(attn_out)
@@ -155,15 +158,12 @@ class Qwen38Attention(TPAttention):
             return ttnn.transformer.scaled_dot_product_attention_decode(
                 q, k, v, cur_pos_tensor=cur_pos_tt, scale=self.scale, program_config=cfg
             )
-        return ttnn.transformer.scaled_dot_product_attention_decode(
-            q,
-            k,
-            v,
-            is_causal=False,
-            attn_mask=ttnn.repeat(mask, (1, 1, self.NH, 1)),  # [1, 1, NH, S]
-            scale=self.scale,
-            program_config=cfg,
+        per_head = ttnn.repeat(mask, (1, 1, self.NH, 1))  # [1, 1, NH, S]
+        out = ttnn.transformer.scaled_dot_product_attention_decode(
+            q, k, v, is_causal=False, attn_mask=per_head, scale=self.scale, program_config=cfg
         )
+        ttnn.deallocate(per_head)
+        return out
 
     def _attention_decode_from_ops(self, q, k, v, mask, pos):
         """Simulator stand-in for SDPA decode: softmax(q k^T * scale + mask) v over the full KV cache, from plain ops
@@ -171,9 +171,10 @@ class Qwen38Attention(TPAttention):
         mask: the QSA row [1, 1, 1, S], or None for causal (positions <= pos)."""
         assert self.NKV == 1, "simulator decode path: one KV head per device"
         S = k.shape[-2]
+        causal_row = None
         if mask is None:
             row = torch.zeros(1, 1, 1, S).masked_fill(torch.arange(S) > pos, float("-inf"))
-            mask = ttnn.from_torch(
+            mask = causal_row = ttnn.from_torch(
                 row,
                 dtype=ttnn.bfloat16,
                 layout=ttnn.TILE_LAYOUT,
@@ -181,11 +182,12 @@ class Qwen38Attention(TPAttention):
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
             )
-        scores = ttnn.matmul(q, k, transpose_b=True, compute_kernel_config=COMPUTE_NO_L1_ACC)  # [1, 1, NH, S]
-        scores = ttnn.add(ttnn.multiply(scores, self.scale), ttnn.repeat(mask, (1, 1, self.NH, 1)))
-        probs = ttnn.softmax(scores, dim=-1, compute_kernel_config=COMPUTE_NO_L1_ACC)
-        ttnn.deallocate(scores)
-        return ttnn.matmul(probs, v, compute_kernel_config=COMPUTE_NO_L1_ACC, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        per_head = ttnn.repeat(mask, (1, 1, self.NH, 1))  # [1, 1, NH, S]
+        out = self._masked_softmax_attention(q, k, v, per_head)  # [1, 1, NH, HD]
+        ttnn.deallocate(per_head)
+        if causal_row is not None:  # built here; a QSA mask belongs to the caller
+            ttnn.deallocate(causal_row)
+        return out
 
     def _sdpa(self, q, k, v, mask):
         """Flash attention (TPAttention's program config); the QSA mask replaces is_causal when given."""
@@ -211,16 +213,30 @@ class Qwen38Attention(TPAttention):
         """Simulator stand-in for SDPA: softmax(q k^T * scale + mask) v from plain ops, no L1 accumulation.
         q [1, NH, S, HD], k / v [1, NKV, S, HD] -> [1, NH, S, HD] (as SDPA)."""
         S = q.shape[-2]
-        if self.NH != self.NKV:  # GQA: every query head uses its group's KV head
-            k = ttnn.repeat_interleave(k, self.NH // self.NKV, dim=1)
-            v = ttnn.repeat_interleave(v, self.NH // self.NKV, dim=1)
+        grouped = self.NH != self.NKV  # GQA: every query head uses its group's KV head
+        k_rep = ttnn.repeat_interleave(k, self.NH // self.NKV, dim=1) if grouped else k
+        v_rep = ttnn.repeat_interleave(v, self.NH // self.NKV, dim=1) if grouped else v
         if mask is None:
-            mask = self._causal_mask(S)
-        scores = ttnn.matmul(q, k, transpose_b=True, compute_kernel_config=COMPUTE_NO_L1_ACC)
-        scores = ttnn.add(ttnn.multiply(scores, self.scale), mask)
+            mask = self._causal_mask(S)  # cached, not freed here
+        out = self._masked_softmax_attention(q, k_rep, v_rep, mask)
+        if grouped:  # the repeated copies; k / v belong to the caller
+            ttnn.deallocate(k_rep)
+            ttnn.deallocate(v_rep)
+        return out
+
+    def _masked_softmax_attention(self, q, k, v, mask):
+        """softmax(q k^T * scale + mask) v from plain ops without L1 accumulation; every intermediate (each the size
+        of the full attention matrix) is freed after its last use. The caller keeps ownership of q, k, v and mask."""
+        raw = ttnn.matmul(q, k, transpose_b=True, compute_kernel_config=COMPUTE_NO_L1_ACC)
+        scaled = ttnn.multiply(raw, self.scale)
+        ttnn.deallocate(raw)
+        scores = ttnn.add(scaled, mask)
+        ttnn.deallocate(scaled)
         probs = ttnn.softmax(scores, dim=-1, compute_kernel_config=COMPUTE_NO_L1_ACC)
         ttnn.deallocate(scores)
-        return ttnn.matmul(probs, v, compute_kernel_config=COMPUTE_NO_L1_ACC, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        out = ttnn.matmul(probs, v, compute_kernel_config=COMPUTE_NO_L1_ACC, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(probs)
+        return out
 
     def _causal_mask(self, S):
         if S not in self._causal_masks:
