@@ -99,25 +99,21 @@ inline void send_completion_credits(
 }  // namespace detail
 
 void kernel_main() {
-    constexpr uint32_t metadata_cb_id = get_compile_time_arg_val(0);
-    constexpr uint32_t local_experts_cb_id = get_compile_time_arg_val(1);
-    constexpr uint32_t packet_header_cb_id = get_compile_time_arg_val(2);
-    constexpr uint32_t data_cb_id = get_compile_time_arg_val(3);
-    constexpr uint32_t batch_size = get_compile_time_arg_val(4);
-    constexpr uint32_t seq_size = get_compile_time_arg_val(5);
-    constexpr uint32_t selected_experts_k = get_compile_time_arg_val(6);
-    constexpr uint32_t num_local_experts = get_compile_time_arg_val(7);
-    constexpr uint32_t num_devices = get_compile_time_arg_val(8);
-    constexpr uint32_t src_chip_id = get_compile_time_arg_val(9);
-    constexpr uint32_t data_size_bytes = get_compile_time_arg_val(10);  // hidden dim * datum size
-    constexpr uint32_t alignment = get_compile_time_arg_val(11);
-    constexpr uint32_t mesh_rows = get_compile_time_arg_val(12);
-    constexpr uint32_t mesh_cols = get_compile_time_arg_val(13);  // ew_dim
-    constexpr uint32_t fabric_max_packet_size_bytes = get_compile_time_arg_val(14);
-    constexpr uint32_t linearized_mesh_coord = get_compile_time_arg_val(15);
-    constexpr tt::tt_fabric::Topology topology = tt::tt_fabric::Topology(get_compile_time_arg_val(16));
-    constexpr uint32_t locally_reduced = get_compile_time_arg_val(17);
-    constexpr auto output_args = TensorAccessorArgs<18>();
+    constexpr uint32_t hits_cb_id = get_compile_time_arg_val(0);
+    constexpr uint32_t packet_header_cb_id = get_compile_time_arg_val(1);
+    constexpr uint32_t data_cb_id = get_compile_time_arg_val(2);
+    constexpr uint32_t batch_size = get_compile_time_arg_val(3);
+    constexpr uint32_t seq_size = get_compile_time_arg_val(4);
+    constexpr uint32_t num_devices = get_compile_time_arg_val(5);
+    constexpr uint32_t src_chip_id = get_compile_time_arg_val(6);
+    constexpr uint32_t data_size_bytes = get_compile_time_arg_val(7);  // hidden dim * datum size
+    constexpr uint32_t alignment = get_compile_time_arg_val(8);
+    constexpr uint32_t mesh_rows = get_compile_time_arg_val(9);
+    constexpr uint32_t mesh_cols = get_compile_time_arg_val(10);  // ew_dim
+    constexpr uint32_t fabric_max_packet_size_bytes = get_compile_time_arg_val(11);
+    constexpr uint32_t linearized_mesh_coord = get_compile_time_arg_val(12);
+    constexpr tt::tt_fabric::Topology topology = tt::tt_fabric::Topology(get_compile_time_arg_val(13));
+    constexpr auto output_args = TensorAccessorArgs<14>();
 
 #ifdef REPLICATE_GROUP_AXIS
     constexpr ReplicateGroup replicate_axis = ReplicateGroup(REPLICATE_GROUP_AXIS);
@@ -156,8 +152,6 @@ void kernel_main() {
     const auto output_base_addr = get_arg_val<uint32_t>(rt_arg_count++);
     const auto global_semaphore_addr = get_arg_val<uint32_t>(rt_arg_count++);
     const auto init_semaphore_addr = get_arg_val<uint32_t>(rt_arg_count++);
-    const uint32_t token_start_idx = get_arg_val<uint32_t>(rt_arg_count++);
-    const uint32_t token_end_idx = get_arg_val<uint32_t>(rt_arg_count++);
 
     std::array<WorkerToFabricEdmSender, Num_Directions> fabric_connections;
     open_direction_connections_async(directions, fabric_connections, rt_arg_count);
@@ -187,88 +181,76 @@ void kernel_main() {
         replicate_axis,
         num_devices>(fabric_connections, packet_headers[1], dest_chip_ids, dest_mesh_ids, init_noc_semaphore_addr);
 
-    cb_wait_front(local_experts_cb_id, 1);
-    auto local_experts_ptr = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_read_ptr(local_experts_cb_id));
     bool needs_barrier = false;
     noc_semaphore_wait((uint32_t*)init_semaphore_addr, replicate_group_devices - 1);
     noc_semaphore_set((uint32_t*)init_semaphore_addr, 0);
 
-    for (uint32_t t = token_start_idx; t < token_end_idx; ++t) {
-        cb_wait_front(metadata_cb_id, 1);
-        // Consumer: read the front page via get_read_ptr (get_write_ptr only coincides while depth==1).
-        const uint32_t metadata_l1_addr = get_read_ptr(metadata_cb_id);
-        auto metadata_ptr = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(metadata_l1_addr);
-
-        for (uint32_t e = 0; e < num_local_experts; ++e) {
-            const auto& expert_idx = local_experts_ptr[e];
-            const auto [found, k] = find_if<uint16_t, selected_experts_k, true>(metadata_ptr, expert_idx);
-
-            if (found) {
-                cb_wait_front(data_cb_id, 1);
-                const uint32_t src_data_l1_ptr = get_read_ptr(data_cb_id);
-
-                // figure out output page index, noc address.
-                const uint32_t output_page_idx = detail::get_output_page_idx<tokens_per_device>(t, k);
-                const uint64_t output_noc_addr = output_addrgen.get_noc_addr(output_page_idx);
-
-                // figure out which device to send data to and routing
-                const auto dest_device_idx = detail::get_device_idx_from_global_token_idx<
-                    linearized_mesh_coord,
-                    tokens_per_device,
-                    mesh_rows,
-                    mesh_cols,
-                    replicate_axis>(t);
-                const auto& dest_chip_id = dest_chip_ids[dest_device_idx];
-
-                if (dest_device_idx == linearized_mesh_coord) {
-                    noc_async_write(src_data_l1_ptr, output_noc_addr, data_size_bytes);
-                    needs_barrier = true;
-                    noc_async_writes_flushed();
-                } else {
-                    if constexpr (is_1d_topology<topology>()) {
-                        fabric_send_chip_unicast_noc_unicast_1d<
-                            linearized_mesh_coord,
-                            topology,
-                            mesh_rows,
-                            mesh_cols,
-                            fabric_max_packet_size_bytes>(
-                            output_addrgen,
-                            fabric_connections,
-                            packet_headers[0],
-                            dest_device_idx,
-                            src_data_l1_ptr,
-                            output_page_idx,
-                            data_size_bytes,
-                            alignment);
-                    } else {
-                        const auto& dest_mesh_id = dest_mesh_ids[dest_device_idx];
-                        fabric_send_chip_unicast_noc_unicast<
-                            src_chip_id,
-                            mesh_rows,
-                            mesh_cols,
-                            fabric_max_packet_size_bytes>(
-                            output_addrgen,
-                            fabric_connections,
-                            packet_headers[0],
-                            dest_chip_id,
-                            dest_mesh_id,
-                            src_data_l1_ptr,
-                            output_page_idx,
-                            data_size_bytes,
-                            alignment);
-                    }
-                }
-                cb_pop_front(data_cb_id, 1);
-
-                if constexpr (locally_reduced) {
-                    break;
-                }
-            }
+    // The reader matched the metadata against this device's experts; each hit record is the (token, k) of the
+    // expert-output row waiting at the front of data_cb, until the END_OF_HITS record.
+    constexpr uint32_t end_of_hits = 0xFFFFFFFF;
+    while (true) {
+        cb_wait_front(hits_cb_id, 1);
+        invalidate_l1_cache();
+        auto hit_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(hits_cb_id));
+        const uint32_t t = hit_ptr[0];
+        const uint32_t k = hit_ptr[1];
+        cb_pop_front(hits_cb_id, 1);
+        if (t == end_of_hits) {
+            break;
         }
 
-        cb_pop_front(metadata_cb_id, 1);
+        cb_wait_front(data_cb_id, 1);
+        const uint32_t src_data_l1_ptr = get_read_ptr(data_cb_id);
+
+        // figure out output page index, noc address.
+        const uint32_t output_page_idx = detail::get_output_page_idx<tokens_per_device>(t, k);
+        const uint64_t output_noc_addr = output_addrgen.get_noc_addr(output_page_idx);
+
+        // figure out which device to send data to and routing
+        const auto dest_device_idx = detail::get_device_idx_from_global_token_idx<
+            linearized_mesh_coord,
+            tokens_per_device,
+            mesh_rows,
+            mesh_cols,
+            replicate_axis>(t);
+        const auto& dest_chip_id = dest_chip_ids[dest_device_idx];
+
+        if (dest_device_idx == linearized_mesh_coord) {
+            noc_async_write(src_data_l1_ptr, output_noc_addr, data_size_bytes);
+            needs_barrier = true;
+            noc_async_writes_flushed();
+        } else {
+            if constexpr (is_1d_topology<topology>()) {
+                fabric_send_chip_unicast_noc_unicast_1d<
+                    linearized_mesh_coord,
+                    topology,
+                    mesh_rows,
+                    mesh_cols,
+                    fabric_max_packet_size_bytes>(
+                    output_addrgen,
+                    fabric_connections,
+                    packet_headers[0],
+                    dest_device_idx,
+                    src_data_l1_ptr,
+                    output_page_idx,
+                    data_size_bytes,
+                    alignment);
+            } else {
+                const auto& dest_mesh_id = dest_mesh_ids[dest_device_idx];
+                fabric_send_chip_unicast_noc_unicast<src_chip_id, mesh_rows, mesh_cols, fabric_max_packet_size_bytes>(
+                    output_addrgen,
+                    fabric_connections,
+                    packet_headers[0],
+                    dest_chip_id,
+                    dest_mesh_id,
+                    src_data_l1_ptr,
+                    output_page_idx,
+                    data_size_bytes,
+                    alignment);
+            }
+        }
+        cb_pop_front(data_cb_id, 1);
     }
-    cb_pop_front(local_experts_cb_id, 1);
     if (needs_barrier) {
         noc_async_write_barrier();
     }
