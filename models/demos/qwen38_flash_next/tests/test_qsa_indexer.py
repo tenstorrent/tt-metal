@@ -170,13 +170,16 @@ def test_qsa_indexer_decode_matches_hf(mesh_device, expect_error, prefill_len, s
             indexer.forward_prefill(upload(x[:, :prefill_len]), cos, sin)
         return
     indexer.forward_prefill(upload(x[:, :prefill_len]), cos, sin)
+    # A caller at a different position than the indexer (e.g. a skipped step) must fail before anything changes.
+    with expect_error(AssertionError, f"decode position {prefill_len + 1} does not match the indexer's position"):
+        indexer.forward_decode(upload(x[:, prefill_len : prefill_len + 1]), pos=prefill_len + 1)
 
     for t in range(prefill_len, total):
         if t >= limit:
             with expect_error(AssertionError, f"position {t} exceeds max_seq_len {limit}"):
-                indexer.forward_decode(upload(x[:, t : t + 1]))
+                indexer.forward_decode(upload(x[:, t : t + 1]), pos=t)
             return
-        mask = indexer.forward_decode(upload(x[:, t : t + 1]))
+        mask = indexer.forward_decode(upload(x[:, t : t + 1]), pos=t)
         what = f"decode position {t}"
         if (t + 1) // ratio <= k:
             assert mask is None, f"{what}: the indexer should be off below the budget"

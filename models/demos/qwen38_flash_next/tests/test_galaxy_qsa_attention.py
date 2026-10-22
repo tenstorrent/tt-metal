@@ -135,8 +135,8 @@ def test_qsa_attention_decode_matches_hf(mesh_device, budget, prefill_len, steps
             pos, dtype=ttnn.int32, device=mesh_device, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device)
         )
         x_t = to_rows(mesh_device, x[:, None, t : t + 1])
-        out = per_device(mesh_device, attn.forward_decode(x_t, cur, cos_d, sin_d))  # [rows, cols, 1, H]
-        mask = probe.forward_decode(x_t)
+        out = per_device(mesh_device, attn.forward_decode(x_t, cur, cos_d, sin_d, pos=t))  # [rows, cols, 1, H]
+        mask = probe.forward_decode(x_t, pos=t)
 
         if mask is None:  # indexer off: plain causal attention on both sides
             worst = assert_rows_match(out, hf[:, t : t + 1], PCC, f"attention vs HF {what}")

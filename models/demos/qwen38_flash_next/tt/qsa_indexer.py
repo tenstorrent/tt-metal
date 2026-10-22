@@ -288,10 +288,12 @@ class Qwen38QSAIndexer:
         ttnn.deallocate(scores)
         return self._token_mask(kept_blocks, tail)
 
-    def forward_decode(self, x):
+    def forward_decode(self, x, pos=None):
         """One new token per call, at the next position p (after forward_prefill or earlier decode steps).
         x [1, 1, 1, H] TILE -> additive mask row [1, 1, 1, S] over the key-cache positions (S from reset_state:
         0 for the tokens p may see, -inf otherwise), or None while p sees at most block_topk complete blocks.
+        pos: the caller's position for this token (e.g. the one it writes the attention KV cache at); it must equal p,
+        so that the selection and the KV cache never refer to different positions.
 
         HF keeps every raw token key and re-pools all blocks at each step; here the pooled block keys are cached,
         and a block is pooled once, when its last token arrives."""
@@ -299,6 +301,7 @@ class Qwen38QSAIndexer:
         r = c.compress_ratio
         p = self._pos
         assert self._key_cache is not None, "forward_decode needs reset_state"
+        assert pos is None or pos == p, f"decode position {pos} does not match the indexer's position {p}"
         S = self._key_cache.shape[-2]  # cache capacity, >= max_seq_len
         assert p < self._max_seq_len, f"position {p} exceeds max_seq_len {self._max_seq_len}"
 

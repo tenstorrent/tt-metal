@@ -86,18 +86,20 @@ class Qwen38Attention(TPAttention):
         super().reset_state()
         self.indexer.reset_state(self.args.max_seq_len)
 
-    def forward_decode(self, x, cur_pos_tt, cos_tt, sin_tt, page_table=None):
+    def forward_decode(self, x, cur_pos_tt, cos_tt, sin_tt, page_table=None, pos=None):
         """One decode step with QSA. x [1,1,B,dim] replicated on the row; cur_pos_tt / cos / sin as for
         TPAttention.forward_decode. Same as TPAttention's internal-cache decode path, except for the mask: the
         indexer's mask row above the budget, causal below. One user per mesh row (B = 1): the indexer keeps one
-        sequence."""
+        sequence.
+        pos: the host value of cur_pos_tt. The indexer counts positions itself; pass pos so that it checks they
+        agree (reading cur_pos_tt back from the device would add a sync to every step)."""
         assert page_table is None and not self.use_paged, "QSA decode supports the internal KV caches only"
         assert self.B == 1, "QSA decode keeps one sequence per mesh row (max_batch_size=1)"
         tw, B, NH, NKV, HD = self.tw, self.B, self.NH, self.NKV, self.HD
         L1 = ttnn.L1_MEMORY_CONFIG
         if self.k_caches is None:
             self.reset_state()
-        mask = self.indexer.forward_decode(x)  # mask row [1,1,1,S] or None at or below the budget
+        mask = self.indexer.forward_decode(x, pos)  # mask row [1,1,1,S] or None at or below the budget
         pos = self.indexer._pos - 1  # this token's position
 
         qg, kp, vp = self._qkv(x)
