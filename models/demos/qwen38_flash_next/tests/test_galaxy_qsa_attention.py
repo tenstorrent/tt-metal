@@ -88,19 +88,22 @@ def test_qsa_attention_prefill_matches_hf(mesh_device, budget, seq_len):
         # With random weights, dense attention is itself close to the sparse result, so the PCC gate alone would not
         # notice an ignored mask: on the queries that drop blocks, the device must also be clearly closer to sparse
         # than dense is. (Over all queries the mask changes too little at the real budget: at T=2176 only 125 of
-        # 2176 queries drop 32 of their blocks.)
+        # 2176 queries drop 32 of their blocks.) Each mesh row has its own sequence, so each row is compared with its
+        # own dense reference.
         sparse = (torch.arange(seq_len) + 1) // indexer_cfg.compress_ratio > indexer_cfg.block_topk
-        dense = ref.run_attention_with_selection(hf_attn, cfg, x[:1], torch.ones(seq_len, seq_len).tril().bool())
-        dense_pcc = pcc(same[0][sparse], dense[0][sparse])
-        worst_sparse = min(pcc(out[r, c][sparse], same[r][sparse]) for r in range(rows) for c in range(out.shape[1]))
-        print(
-            f"QSA attention {what}, the {int(sparse.sum())} queries that drop blocks: device vs HF with the device "
-            f"selection {worst_sparse:.6f} (worst chip), HF dense vs HF sparse {dense_pcc:.6f} (row 0)"
-        )
-        assert worst_sparse > dense_pcc, (
-            f"{what}: on the sparse queries the device ({worst_sparse:.6f}) is no closer to sparse attention than "
-            f"dense is ({dense_pcc:.6f})"
-        )
+        causal = torch.ones(seq_len, seq_len).tril().bool()
+        for r in range(rows):
+            dense = ref.run_attention_with_selection(hf_attn, cfg, x[r : r + 1], causal)[0]
+            dense_pcc = pcc(same[r][sparse], dense[sparse])
+            device_pcc = min(pcc(out[r, c][sparse], same[r][sparse]) for c in range(out.shape[1]))
+            print(
+                f"QSA attention {what}, row {r}, the {int(sparse.sum())} queries that drop blocks: device vs HF with "
+                f"the device selection {device_pcc:.6f} (worst chip), HF dense vs HF sparse {dense_pcc:.6f}"
+            )
+            assert device_pcc > dense_pcc, (
+                f"{what}, row {r}: on the sparse queries the device ({device_pcc:.6f}) is no closer to sparse "
+                f"attention than dense is ({dense_pcc:.6f})"
+            )
 
 
 @torch.no_grad()
