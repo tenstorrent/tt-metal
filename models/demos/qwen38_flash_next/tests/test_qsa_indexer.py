@@ -6,6 +6,7 @@ Host tests pin down what the device indexer must reproduce: the dense causal mas
 indexer_budget // indexer_compress_ratio complete blocks, and above that the top blocks plus the partial tail.
 Device tests (single chip, then the 8x4 Galaxy) compare tt/qsa_indexer.py against that reference mask.
 """
+
 import os
 
 import pytest
@@ -153,8 +154,6 @@ def test_qsa_indexer_decode_matches_hf(mesh_device, expect_error, prefill_len, s
     limit = max_seq_len or total
     args, cfg, hf_indexer, indexer = _device_indexer(mesh_device, total)
     indexer.reset_state(limit)
-    ratio = cfg.indexer_compress_ratio
-    k = cfg.indexer_budget // ratio
 
     torch.manual_seed(1)
     x = torch.randn(1, total, args.dim).to(torch.bfloat16)
@@ -180,33 +179,82 @@ def test_qsa_indexer_decode_matches_hf(mesh_device, expect_error, prefill_len, s
                 indexer.forward_decode(upload(x[:, t : t + 1]), pos=t)
             return
         mask = indexer.forward_decode(upload(x[:, t : t + 1]), pos=t)
-        what = f"decode position {t}"
-        if (t + 1) // ratio <= k:
-            assert mask is None, f"{what}: the indexer should be off below the budget"
-            continue
-        assert mask is not None, f"{what}: the indexer should be on above the budget"
-        row = ttnn.to_torch(mask, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))[0, 0, 0]
-        assert (row[t + 1 :] != 0).all(), f"{what}: a future or unused cache position is visible"
-        kept = row[: t + 1] == 0
-        assert kept.sum() == reference[t, : t + 1].sum(), f"{what}: keeps a different number of tokens than HF"
-        n = (t + 1) // ratio
-        assert kept[n * ratio :].all(), f"{what}: the partial tail block is not kept"
-        kept_blocks = torch.zeros(1, scores.shape[-1], dtype=torch.bool)
-        kept_blocks[0, :n] = kept[: n * ratio].view(n, ratio)[:, 0]
-        errors, _ = _selection_errors(kept_blocks, scores[t : t + 1], k, SCORE_TOL)
-        differ = int((kept_blocks[0, :n] != reference[t, : n * ratio].view(n, ratio)[:, 0]).sum())
-        print(f"QSA indexer {what}: {differ} blocks differ from HF, {errors} beyond {SCORE_TOL:.0%} of the top score")
-        assert errors == 0, f"{what}: {errors} blocks kept/dropped against the HF scores beyond the bf16 tolerance"
+        row = None if mask is None else ttnn.to_torch(mask, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))
+        row = None if row is None else row[0, 0, 0]
+        differ = _assert_decode_step(row, t, reference, scores, cfg, f"position {t}")
+        if (prefill_len, steps) == (2048, 5):
+            _assert_budget_boundary(row, t, reference, cfg, f"position {t}")
+        if row is not None:
+            print(f"QSA indexer decode position {t}: {differ} blocks differ from HF, none beyond the tolerance")
 
-    # The block cache itself, block by block: blocks pooled in prefill (including padding) and in decode must equal
-    # the HF pooled keys. This also catches a wrongly pooled block that happens not to change the selection, e.g.
-    # the prefill's partially padded last block, which decode pools again once it is complete.
-    n = total // ratio
-    cached = ttnn.to_torch(indexer._block_cache, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))[0, 0, :n]
-    expected = ref.qsa_block_keys(hf_indexer, cfg, x)[0, :n]
-    worst = min((pcc(cached[b], expected[b]), b) for b in range(n))
-    print(f"QSA indexer {prefill_len}+{steps}: block cache vs HF pooled keys, worst block PCC {worst[0]:.6f}")
-    assert worst[0] >= BLOCK_KEY_PCC, f"cached block {worst[1]} does not match HF: PCC {worst[0]:.6f}"
+    cached = ttnn.to_torch(indexer._block_cache, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))[0, 0]
+    worst = _assert_block_cache(cached, ref.qsa_block_keys(hf_indexer, cfg, x)[0], f"{prefill_len}+{steps}")
+    print(f"QSA indexer {prefill_len}+{steps}: block cache vs HF pooled keys, worst block PCC {worst:.6f}")
+
+
+def _assert_decode_step(row, t, reference, scores, cfg, what):
+    """One decode step of one sequence. row: the device mask row over the cache positions (0 = visible), or None when
+    the indexer is off; reference: the HF bool mask [T, T]; scores: the fp32 HF block scores [T, T / ratio].
+    Returns how many blocks differ from the HF selection (ties and near-ties only, or it fails)."""
+    ratio = cfg.indexer_compress_ratio
+    k = cfg.indexer_budget // ratio
+    n, tail = divmod(t + 1, ratio)  # complete blocks and partial-tail tokens this query sees
+    if n <= k:
+        # At most k complete blocks (up to position k * ratio + ratio - 2, i.e. 2050 at the real budget): every
+        # visible token is kept, so the indexer is off and attention stays causal, as in HF.
+        assert row is None, f"{what}: the indexer should be off below the budget"
+        assert reference[t, : t + 1].all(), f"{what}: HF should keep every visible token below the budget"
+        return 0
+    assert row is not None, f"{what}: the indexer should be on above the budget"
+    assert (row[t + 1 :] != 0).all(), f"{what}: a future or unused cache position is visible"
+    kept = row[: t + 1] == 0
+    # Each complete block is kept or dropped whole; exactly k of them are kept, plus the whole partial tail.
+    per_block = kept[: n * ratio].view(n, ratio)
+    assert (per_block.all(-1) | ~per_block.any(-1)).all(), f"{what}: a complete block is only partly kept"
+    assert int(per_block.all(-1).sum()) == k, f"{what}: keeps {int(per_block.all(-1).sum())} blocks, not {k}"
+    assert kept[n * ratio :].all(), f"{what}: the partial tail block ({tail} tokens) is not kept"
+    assert kept.sum() == k * ratio + tail == reference[t, : t + 1].sum(), f"{what}: keeps a wrong number of tokens"
+    kept_blocks = torch.zeros(1, scores.shape[-1], dtype=torch.bool)
+    kept_blocks[0, :n] = per_block[:, 0]
+    errors, _ = _selection_errors(kept_blocks, scores[t : t + 1], k, SCORE_TOL)
+    assert errors == 0, f"{what}: {errors} blocks kept/dropped against the HF scores beyond the bf16 tolerance"
+    return int((kept_blocks[0, :n] != reference[t, : n * ratio].view(n, ratio)[:, 0]).sum())
+
+
+def _assert_budget_boundary(row, t, reference, cfg, what):
+    """2048 + 5 only: the QSA turn-on at the real budget, with the numbers spelled out. Positions 2048..2050 see 512
+    complete blocks (dense causal attention); 2051 and 2052 see 513, of which exactly 512 are kept, plus the tail."""
+    ratio = cfg.indexer_compress_ratio
+    k = cfg.indexer_budget // ratio
+    assert (cfg.indexer_budget, ratio, k) == (2048, 4, 512)
+    complete_blocks, tail = divmod(t + 1, ratio)
+
+    if t in (2048, 2049, 2050):
+        assert complete_blocks == k
+        assert row is None, f"{what}: the indexer should be off"
+        assert reference[t, : t + 1].all(), f"{what}: expected dense causal attention"
+        assert not reference[t, t + 1 :].any(), f"{what}: future tokens visible in reference"
+        return
+
+    assert t in (2051, 2052)
+    assert complete_blocks == 513
+    assert tail == t - 2051
+    kept = row[: t + 1] == 0
+    complete = kept[: complete_blocks * ratio].view(complete_blocks, ratio)
+    assert int(complete.all(-1).sum()) == k, f"{what}: expected {k} selected complete blocks"
+    assert (complete.all(-1) | ~complete.any(-1)).all(), f"{what}: partial selection of a complete block"
+    assert kept[complete_blocks * ratio : t + 1].all(), f"{what}: partial tail is masked"
+    assert (row[t + 1 :] != 0).all(), f"{what}: causal masking violation"
+    assert int(kept.sum()) == k * ratio + tail, f"{what}: incorrect visible token count"
+
+
+def _assert_block_cache(cached, expected, what):
+    """The block cache itself, block by block: blocks pooled in prefill (including padding) and in decode must equal
+    the HF pooled keys. This also catches a wrongly pooled block that happens not to change the selection, e.g. the
+    prefill's partially padded last block, which decode pools again once it is complete. Returns the worst PCC."""
+    worst = min((pcc(cached[b], expected[b]), b) for b in range(expected.shape[0]))
+    assert worst[0] >= BLOCK_KEY_PCC, f"{what}: cached block {worst[1]} does not match HF: PCC {worst[0]:.6f}"
+    return worst[0]
 
 
 def _assert_selection_matches_hf(kept, reference, scores, cfg, what):
@@ -259,3 +307,63 @@ def test_qsa_indexer_galaxy_prefill_matches_hf(mesh_device, seq_len):
         scores = ref.qsa_block_scores(hf_indexer, cfg, x[r : r + 1])[0]
         for c in range(mesh_device.shape[1]):
             _assert_selection_matches_hf(kept[r, c], reference, scores, cfg, f"T={seq_len} chip ({r}, {c})")
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+# The single-chip decode cases on every chip of the Galaxy, with a different sequence per mesh row; 4096 + 4: a long
+# prompt where half of the blocks are dropped (position 4099 completes a block).
+@pytest.mark.parametrize(
+    "prefill_len, steps",
+    [(128, 4), (2048, 5), (2176, 4), (2070, 4), (4096, 4)],
+    ids=["128+4", "2048+5", "2176+4", "2070+4", "4096+4"],
+)
+def test_qsa_indexer_galaxy_decode_matches_hf(mesh_device, prefill_len, steps):
+    """(8, 4) mesh: prefill, then decode one token at a time; every chip's mask row and block cache must match its
+    row's HF reference, with the same checks as the single-chip decode test."""
+    total = prefill_len + steps
+    args, cfg, hf_indexer, indexer = _device_indexer(mesh_device, total)
+    indexer.reset_state(total)
+    rows, cols = mesh_device.shape
+
+    g = torch.Generator().manual_seed(1)
+    x = torch.randn(rows, total, args.dim, generator=g).to(torch.bfloat16)
+    references = [ref.run_qsa_indexer(hf_indexer, cfg, x[r : r + 1])[0, 0] for r in range(rows)]
+    scores = [ref.qsa_block_scores(hf_indexer, cfg, x[r : r + 1])[0] for r in range(rows)]
+
+    cos, sin = rot_mats_prefill(mesh_device, args.rope_head_dim, prefill_len, args.rope_theta)
+    indexer.forward_prefill(to_rows(mesh_device, x[:, None, :prefill_len]), cos, sin)
+    for t in range(prefill_len, total):
+        mask = indexer.forward_decode(to_rows(mesh_device, x[:, None, t : t + 1]), pos=t)
+        masks = None if mask is None else per_device(mesh_device, mask)  # [rows, cols, 1, S]
+        if (prefill_len, steps) == (2048, 5):
+            for r in range(rows):
+                for c in range(cols):
+                    row = None if masks is None else masks[r, c, 0]
+                    _assert_budget_boundary(row, t, references[r], cfg, f"position {t} chip ({r}, {c})")
+        differ = max(
+            _assert_decode_step(
+                None if masks is None else masks[r, c, 0],
+                t,
+                references[r],
+                scores[r],
+                cfg,
+                f"position {t} chip ({r}, {c})",
+            )
+            for r in range(rows)
+            for c in range(cols)
+        )
+        if masks is not None:
+            print(
+                f"QSA indexer decode position {t}, all 32 chips: at most {differ} blocks differ from HF, none beyond the tolerance"
+            )
+
+    cached = per_device(mesh_device, indexer._block_cache)  # [rows, cols, S / ratio, head_dim]
+    worst = min(
+        _assert_block_cache(cached[r, c], ref.qsa_block_keys(hf_indexer, cfg, x[r : r + 1])[0], f"chip ({r}, {c})")
+        for r in range(rows)
+        for c in range(cols)
+    )
+    print(
+        f"QSA indexer {prefill_len}+{steps}, all 32 chips: block cache vs HF pooled keys, worst block PCC {worst:.6f}"
+    )

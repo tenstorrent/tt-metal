@@ -152,7 +152,6 @@ class Qwen38Attention(TPAttention):
     def _sdpa_decode(self, q, k, v, cur_pos_tt, mask):
         """SDPA decode over the full KV cache (TPAttention's non-paged config); the QSA mask row, repeated per
         query head, replaces the causal cur_pos bound when given."""
-        # TODO: validate on Galaxy hardware; only the simulator path (_attention_decode_from_ops) has run so far.
         cfg = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=(8, 8), exp_approx_mode=False, q_chunk_size=0, k_chunk_size=128
         )
@@ -193,8 +192,6 @@ class Qwen38Attention(TPAttention):
 
     def _sdpa(self, q, k, v, mask):
         """Flash attention (TPAttention's program config); the QSA mask replaces is_causal when given."""
-        # TODO: validate on Galaxy hardware. Only the simulator path (_attention_from_ops) has run so far; SDPA
-        # with an attn_mask, and S > 2048 here (TPAttention notes L1 pressure above 2048), are untested.
         S = q.shape[-2]
         ch = min(128 if S >= 2048 else 64, max(32, -(-S // 32) * 32))
         cfg = ttnn.SDPAProgramConfig(
