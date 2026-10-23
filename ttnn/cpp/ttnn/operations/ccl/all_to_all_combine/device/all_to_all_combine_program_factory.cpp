@@ -95,9 +95,14 @@ tt::tt_metal::ProgramDescriptor build_combine_program_descriptor(
 
     // Expert-output rows in flight from the reader to the writer (one per (token, k) hit).
     const uint32_t buffering_factor = experts_per_device;
-    // Mapping and metadata pages the reader fetches per NOC read barrier.
-    constexpr uint32_t mapping_pages_per_read = 64;
-    constexpr uint32_t metadata_pages_per_read = 64;
+    // Mapping and metadata pages the reader fetches per NOC read barrier, fewer for pages over 256 B to bound L1 use.
+    constexpr uint32_t max_pages_per_read = 64;
+    constexpr uint32_t read_batch_budget_bytes = max_pages_per_read * 256;
+    const auto pages_per_read = [&](uint32_t aligned_page_size_bytes) {
+        return std::clamp<uint32_t>(read_batch_budget_bytes / aligned_page_size_bytes, 1, max_pages_per_read);
+    };
+    const uint32_t mapping_pages_per_read = pages_per_read(aligned_mapping_page_size_bytes);
+    const uint32_t metadata_pages_per_read = pages_per_read(aligned_metadata_page_size_bytes);
 
     const auto subdevice_cores = corerange_to_cores(operation_attributes.worker_core_range_set);
 

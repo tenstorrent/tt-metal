@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <stdint.h>
+#include <algorithm>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
@@ -10,13 +11,12 @@
 #include "api/tensor/noc_traits.h"
 #include "ttnn/operations/data_movement/common/kernels/common.hpp"
 #include "ttnn/operations/ccl/common/kernels/moe_utils.hpp"
+#include "ttnn/operations/ccl/all_to_all_combine/device/kernels/dataflow/all_to_all_combine_hits.hpp"
 
 namespace detail{
 
 // Slot value in the expert lookup table for experts that do not live on this device.
 constexpr uint8_t NOT_LOCAL = 0xFF;
-// Token index of the hit record that tells the writer no more hits follow.
-constexpr uint32_t END_OF_HITS = 0xFFFFFFFF;
 
 // (experts // devices, batch, seq, hidden_size)
 template <uint32_t Batch, uint32_t Seq, bool LocallyReduced>

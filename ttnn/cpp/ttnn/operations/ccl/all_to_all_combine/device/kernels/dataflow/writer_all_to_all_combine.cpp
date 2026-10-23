@@ -6,6 +6,7 @@
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 #include "ttnn/operations/ccl/common/kernels/moe_utils.hpp"
+#include "ttnn/operations/ccl/all_to_all_combine/device/kernels/dataflow/all_to_all_combine_hits.hpp"
 
 using tt::tt_fabric::NocUnicastAtomicIncCommandHeader;
 using tt::tt_fabric::NocUnicastCommandHeader;
@@ -187,7 +188,6 @@ void kernel_main() {
 
     // The reader matched the metadata against this device's experts; each hit record is the (token, k) of the
     // expert-output row waiting at the front of data_cb, until the END_OF_HITS record.
-    constexpr uint32_t end_of_hits = 0xFFFFFFFF;
     while (true) {
         cb_wait_front(hits_cb_id, 1);
         invalidate_l1_cache();
@@ -195,7 +195,7 @@ void kernel_main() {
         const uint32_t t = hit_ptr[0];
         const uint32_t k = hit_ptr[1];
         cb_pop_front(hits_cb_id, 1);
-        if (t == end_of_hits) {
+        if (t == detail::END_OF_HITS) {
             break;
         }
 
