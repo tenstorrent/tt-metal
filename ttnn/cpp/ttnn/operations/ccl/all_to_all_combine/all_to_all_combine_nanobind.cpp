@@ -12,6 +12,7 @@
 
 #include "ttnn-nanobind/bind_function.hpp"
 #include "all_to_all_combine.hpp"
+#include "all_to_all_combine_untilize.hpp"
 #include <tt-metalium/sub_device_types.hpp>
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 
@@ -44,6 +45,17 @@ ttnn::Tensor all_to_all_combine_impl(
         subdevice_id,
         output_tensor,
         fast_metadata_scan);
+}
+
+ttnn::Tensor all_to_all_combine_untilize_impl(
+    const ttnn::Tensor& input_tensor,
+    const ttnn::Tensor& expert_metadata_tensor,
+    const ttnn::Tensor& expert_mapping_tensor,
+    const std::optional<uint32_t> num_width_chunks,
+    const std::optional<ttnn::MemoryConfig>& memory_config,
+    const std::optional<tt::tt_metal::SubDeviceId>& subdevice_id) {
+    return ttnn::all_to_all_combine_untilize(
+        input_tensor, expert_mapping_tensor, expert_metadata_tensor, num_width_chunks, memory_config, subdevice_id);
 }
 
 }  // namespace
@@ -129,6 +141,51 @@ void bind_all_to_all_combine(nb::module_& mod) {
         nb::arg("num_links") = nb::none(),
         nb::arg("topology").noconvert() = nb::none(),
         nb::arg("fast_metadata_scan") = false);
+}
+
+void bind_all_to_all_combine_untilize(nb::module_& mod) {
+    const auto* doc =
+        R"doc(
+        Untilizes the parts of a TILE expert output that :func:`ttnn.all_to_all_combine` (without ``local_reduce``) will
+        read, in place of a full untilize before the combine. A 32-row tile block is untilized if at least one of its
+        rows is a (token, local expert) pair that some top-k slot of the token selected; all other rows of the output
+        are left unwritten and must not be read by anything but the combine.
+
+        A few planner cores per device each read the expert mapping and a slice of the tokens' metadata, find the hit
+        blocks of that slice and multicast them to the other worker cores; the hit blocks (split into ``num_width_chunks`` chunks of the hidden dim) are dealt to the
+        cores round-robin.
+
+        Args:
+            input_tensor (ttnn.Tensor): expert outputs, [E/D, B, S, H] per device, BFLOAT16, TILE, interleaved. Row
+                ``e * B * S + token`` is local expert ``e``'s output for dispatched token ``token``, as all_to_all_combine
+                reads it. S must be a multiple of 32 unless B is 1.
+            expert_metadata_tensor (ttnn.Tensor): the metadata from :func:`ttnn.all_to_all_dispatch`, [1, B, S, K] per
+                device, UINT16, ROW_MAJOR.
+            expert_mapping_tensor (ttnn.Tensor): the expert to device mapping, [1, 1, E, D] per device, UINT16,
+                ROW_MAJOR.
+
+        Keyword Args:
+            num_width_chunks (int, optional): pieces each block row is split into for work distribution; must divide
+                H / 32. Defaults to about two blocks per core before the hit filter.
+            memory_config (ttnn.MemoryConfig, optional): output memory configuration (interleaved). Defaults to the
+                input's.
+            subdevice_id (ttnn.SubDeviceId, optional): sub-device whose worker cores (one rectangle) run the op.
+
+        Returns:
+            ttnn.Tensor: [E/D, B, S, H] per device, BFLOAT16, ROW_MAJOR; only the rows of hit blocks are written.
+        )doc";
+
+    ttnn::bind_function<"all_to_all_combine_untilize">(
+        mod,
+        doc,
+        all_to_all_combine_untilize_impl,
+        nb::arg("input_tensor").noconvert(),
+        nb::arg("expert_metadata_tensor").noconvert(),
+        nb::arg("expert_mapping_tensor").noconvert(),
+        nb::kw_only(),
+        nb::arg("num_width_chunks") = nb::none(),
+        nb::arg("memory_config") = nb::none(),
+        nb::arg("subdevice_id") = nb::none());
 }
 
 }  // namespace ttnn::operations::ccl

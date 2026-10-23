@@ -322,7 +322,11 @@ class Qwen38MoE:
             ttnn.deallocate(t)
         out = ttnn.matmul(act, self.w_down, compute_kernel_config=COMPUTE_HIFI2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(act)
-        out = ttnn.to_layout(ttnn.reshape(out, (epd, 1, m, cfg.hidden)), ttnn.ROW_MAJOR_LAYOUT)
+        # Untilize only the 32-row blocks the combine reads (rows of experts some token selected), not the whole
+        # expert output; the other rows stay unwritten.
+        out_tiled = ttnn.reshape(out, (epd, 1, m, cfg.hidden))
+        out = ttnn.all_to_all_combine_untilize(out_tiled, metadata, self.mapping)
+        ttnn.deallocate(out_tiled)
 
         combined = ttnn.all_to_all_combine(
             out,

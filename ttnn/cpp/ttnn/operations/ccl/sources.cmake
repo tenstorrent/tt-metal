@@ -24,6 +24,9 @@ set(TTNN_OP_CCL_SRCS
     all_to_all_combine/all_to_all_combine.cpp
     all_to_all_combine/device/all_to_all_combine_device_operation.cpp
     all_to_all_combine/device/all_to_all_combine_program_factory.cpp
+    all_to_all_combine/all_to_all_combine_untilize.cpp
+    all_to_all_combine/device/all_to_all_combine_untilize_device_operation.cpp
+    all_to_all_combine/device/all_to_all_combine_untilize_program_factory.cpp
     all_to_all_dispatch/all_to_all_dispatch.cpp
     all_to_all_dispatch/device/all_to_all_dispatch_device_operation.cpp
     all_to_all_dispatch/device/all_to_all_dispatch_program_factory.cpp
