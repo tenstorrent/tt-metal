@@ -7,7 +7,7 @@ h [1, 1, N, 4H] (4 x 2560 = 10240), carried into and out of the layer at full wi
 
   [PLE layer only] h = h + PLE(h, ngram(ids))            (a [N, 4H] term added to all four streams)
   x, g = attn_hyper_connection.pre(h)                     -> block input [N, H], per-stream gains
-  y    = GDN(x) or gated attention(x)                     (by layer_types)
+  y    = GDN(x) or gated attention with QSA(x)            (by layer_types)
   h    = attn_hyper_connection.post(h, y, g)              h_s += y * 2 g_s
   x, g = mlp_hyper_connection.pre(h)
   h    = mlp_hyper_connection.post(h, MoE(x), g)
@@ -26,16 +26,16 @@ replaced here by the hyper-connections.
 from pathlib import Path
 
 import ttnn
-from models.demos.blackhole.qwen36.tt.attention.tp import TPAttention, load_attention_weights_tp
 from models.demos.blackhole.qwen36.tt.gdn.tp import load_gdn_weights_tp
 from models.demos.blackhole.qwen36.utils.substate import substate
+from models.demos.qwen38_flash_next.tt.attention import Qwen38Attention
 from models.demos.qwen38_flash_next.tt.gdn import Qwen38GatedDeltaNet
 from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection
 from models.demos.qwen38_flash_next.tt.moe import MoEConfig, Qwen38MoE
 from models.demos.qwen38_flash_next.tt.ple import PLEConfig, Qwen38PLE
 from models.demos.qwen38_flash_next.tt.ple_state import PLEUserState
 
-# GDN, and QSA attention run as full attention (see the indexer_budget check below).
+# GDN, and gated attention with the QSA indexer (Qwen38Attention).
 SUPPORTED_LAYER_TYPES = ("linear_attention", "indexed_attention")
 
 
@@ -45,11 +45,12 @@ def _sub(sd, name):
 
 
 class Qwen38FlashNextDecoderLayer:
-    def __init__(self, mesh, args, sd, layer_idx, tt_ccl, ngram=None, cache_dir=None):
+    def __init__(self, mesh, args, sd, layer_idx, tt_ccl, ngram=None, cache_dir=None, indexer_cfg=None):
         """sd: this layer's HF weights relative to the layer (linear_attn.* or self_attn.*, mlp.*,
         attn_hyper_connection.*, mlp_hyper_connection.*, ple.*), e.g. args.checkpoint().layer(i).sub(f"layers.{i}.").
         ngram: the n-gram embedding (Qwen38NGramEmbedding) of a layer in args.ple_layer_ids, None elsewhere.
-        cache_dir: device-weight cache directory of the layer (args.layer_cache_dir(i))."""
+        cache_dir: device-weight cache directory of the layer (args.layer_cache_dir(i)).
+        indexer_cfg: QSA indexer config of an attention layer; defaults to the model's (tests lower the budget)."""
         if (layer_idx in args.ple_layer_ids) != (ngram is not None):
             raise ValueError(
                 f"layer {layer_idx}: PLE layers are {args.ple_layer_ids}, n-gram embedding {'given' if ngram else 'missing'}"
@@ -65,13 +66,6 @@ class Qwen38FlashNextDecoderLayer:
                 f"layer {layer_idx}: unsupported layer type {layer_type!r}, expected {SUPPORTED_LAYER_TYPES}"
             )
         self.is_linear = layer_type == "linear_attention"
-        # QSA keeps the top indexer_budget tokens: up to that context it is exactly full attention (TPAttention),
-        # beyond it the HF layer goes sparse, which TPAttention does not implement.
-        if not self.is_linear and args.max_seq_len > args.indexer_budget:
-            raise NotImplementedError(
-                f"layer {layer_idx}: max_seq_len {args.max_seq_len} > indexer_budget {args.indexer_budget}, "
-                "sparse QSA attention is not implemented"
-            )
         cache_dir = None if cache_dir is None else Path(cache_dir)
 
         self.ngram = ngram
@@ -108,16 +102,17 @@ class Qwen38FlashNextDecoderLayer:
             tw = load_gdn_weights_tp(mesh, _sub(sd, "linear_attn"), args, cache_dir=tp_cache)
             self.attention = Qwen38GatedDeltaNet(mesh, args, tw, tt_ccl)
         else:
-            tw = load_attention_weights_tp(mesh, _sub(sd, "self_attn"), args, cache_dir=tp_cache)
-            self.attention = TPAttention(mesh, args, tw, tt_ccl)
+            self.attention = Qwen38Attention(
+                mesh, args, _sub(sd, "self_attn"), tt_ccl, cache_dir=tp_cache, indexer_cfg=indexer_cfg
+            )
 
         self.moe = Qwen38MoE(
             mesh, MoEConfig.from_args(args), _sub(sd, "mlp"), cache_dir=None if cache_dir is None else cache_dir / "mlp"
         )
 
     def reset_state(self):
-        """New sequence: clear the GDN recurrent / conv state or the attention KV caches, and the PLE n-gram
-        context and conv history."""
+        """New sequence: clear the GDN recurrent / conv state or the attention KV and indexer key caches, and the
+        PLE n-gram context and conv history."""
         self.attention.reset_state()
         if self.ple_state is not None:
             self.ple_state.reset(self.ngram.cfg.eos_token_id)
@@ -129,14 +124,14 @@ class Qwen38FlashNextDecoderLayer:
         ttnn.deallocate(emb)
         return out
 
-    def _attend(self, x, mode, cos, sin, position_tensor, chunk_size, valid_len):
+    def _attend(self, x, mode, cos, sin, position_tensor, position, chunk_size, valid_len):
         if self.is_linear:
             if mode == "prefill":
                 return self.attention.forward_prefill(x, chunk_size=chunk_size, valid_len=valid_len, capture_state=True)
             return self.attention.forward_decode(x)
         if mode == "prefill":
             return self.attention.forward_prefill(x, cos, sin)
-        return self.attention.forward_decode(x, position_tensor, cos, sin)
+        return self.attention.forward_decode(x, position_tensor, cos, sin, pos=position)
 
     def forward(
         self,
@@ -145,12 +140,14 @@ class Qwen38FlashNextDecoderLayer:
         cos=None,
         sin=None,
         position_tensor=None,
+        position=None,
         ple_input_ids=None,
         chunk_size=128,
         valid_len=None,
     ):
         """h [1, 1, N, 4H] (N = sequence length in prefill, users in decode) -> new residual [1, 1, N, 4H].
         cos / sin / position_tensor: rope_tp tables and decode positions (attention layers only).
+        position: the host value of position_tensor in decode, checked against the QSA indexer's own count (optional).
         ple_input_ids: host token ids [mesh rows, N] (PLE layer only). The caller keeps ownership of h."""
         assert mode in ("prefill", "decode"), mode
         # The layer carries the full four-stream residual in and out.
@@ -165,7 +162,7 @@ class Qwen38FlashNextDecoderLayer:
             ttnn.deallocate(ple_out)
 
         x, gains = self.attn_hc.forward_pre(h)
-        y = self._attend(x, mode, cos, sin, position_tensor, chunk_size, valid_len)
+        y = self._attend(x, mode, cos, sin, position_tensor, position, chunk_size, valid_len)
         ttnn.deallocate(x)
         if len(y.shape) == 3:  # GDN returns [1, N, H] on some paths
             y = ttnn.reshape(y, (1, 1, y.shape[-2], y.shape[-1]))

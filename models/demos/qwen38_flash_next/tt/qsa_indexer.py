@@ -118,13 +118,17 @@ class Qwen38QSAIndexer:
         self._max_seq_len = max_seq_len  # the sequence limit; the caches are rounded up to whole tiles of blocks
         self._pos = 0
 
-    def _rope_at(self, positions):
-        """Replicated (cos, sin) [1, 1, len(positions), rope_dim] at the given positions (cached)."""
+    def _rope_at(self, positions, cache=True):
+        """Replicated (cos, sin) [1, 1, len(positions), rope_dim] at the given positions. cache=True keeps them for
+        later calls (prefill, a few lengths); decode passes False, as every step has a new position, and frees them."""
         key = tuple(positions)
-        if key not in self._rope:
-            ids = torch.tensor(positions).view(1, -1)
-            self._rope[key] = rot_mats_prefill(self.mesh, self.cfg.rope_dim, len(positions), self.cfg.rope_theta, ids)
-        return self._rope[key]
+        if cache and key in self._rope:
+            return self._rope[key]
+        ids = torch.tensor(positions).view(1, -1)
+        rope = rot_mats_prefill(self.mesh, self.cfg.rope_dim, len(positions), self.cfg.rope_theta, ids)
+        if cache:
+            self._rope[key] = rope
+        return rope
 
     def _norm(self, x, weight):
         normed = ttnn.rms_norm(x, epsilon=self.cfg.eps)
@@ -154,7 +158,7 @@ class Qwen38QSAIndexer:
         ttnn.deallocate(normed)
         return out
 
-    def _block_keys(self, k, start=0):
+    def _block_keys(self, k, start=0, cache_rope=True):
         """HF lines: mean of each block's token keys, k_layernorm, then RoPE at the block's first position.
         k [1, 1, T, head_dim] (the tokens from position `start`) -> [1, 1, T / ratio, head_dim]."""
         c = self.cfg
@@ -183,9 +187,12 @@ class Qwen38QSAIndexer:
 
         normed = self._norm(pooled, self.k_norm)
         ttnn.deallocate(pooled)
-        cos, sin = self._rope_at(range(start, start + T, c.compress_ratio))
+        cos, sin = self._rope_at(range(start, start + T, c.compress_ratio), cache=cache_rope)
         out = apply_partial_rope_prefill(normed, cos, sin, 1, c.rope_dim)
         ttnn.deallocate(normed)
+        if not cache_rope:
+            ttnn.deallocate(cos)
+            ttnn.deallocate(sin)
         return out
 
     def _block_scores(self, q, block_k):
@@ -314,7 +321,7 @@ class Qwen38QSAIndexer:
         ttnn.deallocate(k)
         if (p + 1) % r == 0:  # p completes block p // r: pool its keys once
             keys = ttnn.slice(self._key_cache, (0, 0, p + 1 - r, 0), (1, 1, p + 1, c.head_dim))
-            block = self._block_keys(keys, start=p + 1 - r)
+            block = self._block_keys(keys, start=p + 1 - r, cache_rope=False)
             ttnn.deallocate(keys)
             ttnn.update_cache(self._block_cache, block, p // r, compute_kernel_config=COMPUTE_HIFI4)
             ttnn.deallocate(block)
@@ -324,9 +331,11 @@ class Qwen38QSAIndexer:
         if n_blocks <= c.block_topk:
             ttnn.deallocate(q_raw)
             return None
-        cos, sin = self._rope_at([p])
+        cos, sin = self._rope_at([p], cache=False)
         q = self._queries(q_raw, cos, sin)
         ttnn.deallocate(q_raw)
+        ttnn.deallocate(cos)
+        ttnn.deallocate(sin)
         width = -(-n_blocks // ttnn.TILE_SIZE) * ttnn.TILE_SIZE
         blocks = ttnn.slice(self._block_cache, (0, 0, 0, 0), (1, 1, width, c.head_dim))
         scores = self._block_scores(q, blocks)  # [1, 1, 1, width]

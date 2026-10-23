@@ -43,6 +43,9 @@ class Qwen38Attention(TPAttention):
         # The indexer reads the full hidden state; the fused all-gather in-projection would hand forward_prefill
         # a K-sharded x.
         assert not self._fuse_agmm, "QSA needs the replicated attention input (fused AG in-projection is on)"
+        # SDPA decode with the indexer's mask needs the mask as wide as the KV cache and a multiple of its k-chunk;
+        # the indexer's caches are whole 128-position tiles of blocks.
+        assert args.max_seq_len % 128 == 0, f"max_seq_len {args.max_seq_len} must be a multiple of 128 (QSA decode)"
         indexer_sd = sd.sub("indexer.") if hasattr(sd, "sub") else substate(sd, "indexer")
         self.indexer = Qwen38QSAIndexer(
             mesh,

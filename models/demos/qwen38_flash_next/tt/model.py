@@ -22,7 +22,8 @@ Layout (data parallel over the 8 mesh rows, TP 4 over the columns):
   injection.
 
 Bring-up limits: every row prefills the same number of tokens (a multiple of the GDN chunk, 128) and then decodes
-in lockstep, so all rows share one position; max_seq_len <= indexer_budget (QSA is dense there).
+in lockstep, so all rows share one position. Above indexer_budget the attention layers run QSA sparse attention; its
+prefill mask is T x T per chip, so very long prompts need chunked prefill (not implemented).
 """
 
 from pathlib import Path
@@ -49,12 +50,13 @@ COMPUTE_LM_HEAD = ttnn.types.BlackholeComputeKernelConfig(
 
 
 class Qwen38FlashNextModel:
-    def __init__(self, mesh, args, checkpoint, n_layers=None, cache_dir=None, text_config=None):
+    def __init__(self, mesh, args, checkpoint, n_layers=None, cache_dir=None, text_config=None, indexer_cfg=None):
         """checkpoint: Qwen4ExpCheckpoint (lazy safetensors) or StateDictCheckpoint (tests), read through
         .layer(i), .globals() and .ngram_table(). n_layers: the first n decoder layers (all when None).
         cache_dir: device-weight cache root (args.weight_cache_path()), None to always convert from the
         checkpoint (random-weight tests). text_config: HF text config for the n-gram hashing (default: the
-        checkpoint's; tests pass their shrunk n-gram vocabulary)."""
+        checkpoint's; tests pass their shrunk n-gram vocabulary). indexer_cfg: QSA indexer config of the attention
+        layers (default: the model's; tests lower the budget)."""
         self.mesh = mesh
         self.args = args
         self.rows, self.cols = mesh.shape
@@ -98,6 +100,7 @@ class Qwen38FlashNextModel:
                     self.tt_ccl,
                     ngram=ngram,
                     cache_dir=None if cache_dir is None else cache_dir / f"layers.{i}",
+                    indexer_cfg=indexer_cfg,
                 )
             )
         self.has_attention = any(not layer.is_linear for layer in self.layers)
@@ -170,10 +173,12 @@ class Qwen38FlashNextModel:
         ttnn.deallocate(logits)
         return out.reshape(self.rows, -1, self.vocab).float()
 
-    def _run_layers(self, h, mode, tokens, **rope):
+    def _run_layers(self, h, mode, tokens, position=None, **rope):
         for layer in self.layers:
             ple_ids = tokens if layer.ple is not None else None
-            out = layer.forward(h, mode=mode, ple_input_ids=ple_ids, chunk_size=PREFILL_CHUNK, **rope)
+            out = layer.forward(
+                h, mode=mode, position=position, ple_input_ids=ple_ids, chunk_size=PREFILL_CHUNK, **rope
+            )
             ttnn.deallocate(h)
             h = out
         return h
@@ -231,7 +236,7 @@ class Qwen38FlashNextModel:
                 pos, dtype=ttnn.int32, device=self.mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh)
             )
         try:
-            h = self._run_layers(self._embed(tokens), "decode", tokens, **rope)
+            h = self._run_layers(self._embed(tokens), "decode", tokens, position=position, **rope)
         finally:
             for r in rope.values():
                 ttnn.deallocate(r)

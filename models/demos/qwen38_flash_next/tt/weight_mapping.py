@@ -256,14 +256,12 @@ LAYER_TENSORS = {
     r"|block_inject_weight)\.weight",
     "GDN": r"linear_attn\.(A_log|dt_bias|(conv1d|in_proj_a|in_proj_b|in_proj_qkv|in_proj_z|norm|out_proj)\.weight)",
     "attention": r"self_attn\.(q_proj|k_proj|v_proj|o_proj|q_norm|k_norm)\.weight",
+    "QSA indexer": r"self_attn\.indexer\.(index_qk_proj|q_layernorm|k_layernorm)\.weight",
     "MoE": r"mlp\.(gate\.weight|experts\.(gate_up_proj|down_proj)|shared_expert\.(gate_proj|up_proj|down_proj)\.weight"
     r"|shared_expert_gate\.weight)",
     "PLE": r"ple\.(key_proj|value_proj|conv1d|norm_key|norm_query|norm_conv)\.weight",
 }
 LAYER_TENSORS_IGNORED = {
-    # QSA selects every token up to indexer_budget, where it is dense attention (the decoder layer refuses
-    # max_seq_len > indexer_budget), so its indexer is not needed yet.
-    "QSA indexer (dense up to indexer_budget)": r"self_attn\.indexer\..+",
     # Hash constants that hash_indices derives from the config.
     "n-gram hash constants (recomputed on host)": r"ple\.ple_embedding\.(layer_multipliers|ngram_heads_offsets"
     r"|ngram_heads_vocab_sizes)",
