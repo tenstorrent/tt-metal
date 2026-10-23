@@ -20,6 +20,7 @@ forward_decode(x) then takes one new token, pools a block when the token complet
 returns one mask row over the cache positions (or None below the budget).
 """
 from dataclasses import dataclass
+from pathlib import Path
 
 import torch
 
@@ -65,13 +66,15 @@ class IndexerConfig:
 
 
 class Qwen38QSAIndexer:
-    def __init__(self, mesh, cfg: IndexerConfig, sd):
+    def __init__(self, mesh, cfg: IndexerConfig, sd, cache_dir=None):
         """sd: one layer's indexer weights with HF names relative to `self_attn.indexer.`
-        (index_qk_proj.weight [(n_heads + 1) * head_dim, H], q_layernorm.weight, k_layernorm.weight)."""
+        (index_qk_proj.weight [(n_heads + 1) * head_dim, H], q_layernorm.weight, k_layernorm.weight).
+        cache_dir: device-weight cache directory, None to always convert from sd."""
         self.mesh = mesh
         self.cfg = cfg
+        cache_dir = None if cache_dir is None else Path(cache_dir)
 
-        def put(t):
+        def put(t, name):
             return ttnn.as_tensor(
                 t.to(torch.bfloat16).contiguous(),
                 dtype=ttnn.bfloat16,
@@ -79,12 +82,13 @@ class Qwen38QSAIndexer:
                 device=mesh,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+                cache_file_name=None if cache_dir is None else str(cache_dir / name),
             )
 
-        self.w_qk = put(sd["index_qk_proj.weight"].T)  # [H, (n_heads + 1) * head_dim]
+        self.w_qk = put(sd["index_qk_proj.weight"].T, "index_qk_proj.weight.T")  # [H, (n_heads + 1) * head_dim]
         # Zero-centred RMSNorm: x * (1 + w).
-        self.q_norm = put(sd["q_layernorm.weight"].float().add(1.0).reshape(1, 1, 1, -1))
-        self.k_norm = put(sd["k_layernorm.weight"].float().add(1.0).reshape(1, 1, 1, -1))
+        self.q_norm = put(sd["q_layernorm.weight"].float().add(1.0).reshape(1, 1, 1, -1), "q_layernorm.weight.plus1")
+        self.k_norm = put(sd["k_layernorm.weight"].float().add(1.0).reshape(1, 1, 1, -1), "k_layernorm.weight.plus1")
         self._rope = {}  # positions -> (cos, sin), see _rope_at
         self._masks = {}  # T -> (complete-block bias, complete-block 0/1, tail 0/1), see _host_masks
         # Decode state (reset_state): raw token keys [1, 1, S, head_dim] and pooled block keys
