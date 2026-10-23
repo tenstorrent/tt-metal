@@ -18,8 +18,9 @@ in a block) pass it; for the full model, the next-token perplexity of the text m
 
 test_model_real_weights_matches_hf (opt-in, QWEN38_REAL_WEIGHTS=1, hardware only): the numerical reference with the
 checkpoint's weights. The first QWEN38_HF_N_LAYERS layers (default 4: GDN, GDN + PLE, GDN, attention) against the
-official HF model with the same weights on the host, on the same text: a 128-token prefill and 128 decode steps, per
-row median PCC >= 0.98. No top-1 check: after 4 of 48 layers the logits are flat, so near-ties flip the argmax.
+official HF model with the same weights on the host, on the same text: a 128-token (dense) or 1920-token (long_dense)
+prefill and 128 decode steps, per row median PCC >= 0.99. No top-1 check: after 4 of 48 layers the logits are flat, so
+near-ties flip the argmax.
 """
 
 import json
@@ -56,7 +57,7 @@ MAX_PERPLEXITY = 20.0
 # The reference pass runs other program configs than the checked one. Over 48 layers the rounding differences
 # occasionally flip an MoE expert choice, which drops isolated (row, position) pairs far below the rest (worst seen in
 # decode: 0.517) and recovers within a few positions, so the check is on the whole window, not on single positions.
-# Decode over 128 steps: median per row seen >= 0.985, top-1 agreement 0.997.
+# Decode over 128 steps: median per row seen >= 0.988, top-1 agreement 0.990. Against HF the threshold is PCC.
 REAL_MEDIAN_PCC = 0.98
 REAL_TOP1 = 0.98
 
@@ -101,9 +102,9 @@ def test_model_matches_hf(mesh_device, stack):
     print(f"{stack} ({n_layers} layers): prefill {PREFILL_CHUNK} + {DECODE_STEPS} decode step(s) match HF")
 
 
-def _assert_window(actual, expected, what, top1=True):
-    """actual / expected [rows, positions, vocab]: per-row median PCC over the positions and, with top1, top-1
-    agreement."""
+def _assert_window(actual, expected, what, top1=True, min_pcc=REAL_MEDIAN_PCC):
+    """actual / expected [rows, positions, vocab]: per-row median PCC over the positions (>= min_pcc) and, with top1,
+    top-1 agreement."""
     rows, n = actual.shape[:2]
     pos_pcc = torch.tensor([[pcc(actual[r, i], expected[r, i]) for i in range(n)] for r in range(rows)])
     worst = int(pos_pcc.argmin())
@@ -113,9 +114,7 @@ def _assert_window(actual, expected, what, top1=True):
         f"{what}, {n} positions: worst-row median PCC {median.min():.4f}, top-1 agreement {agree:.3f}, "
         f"worst PCC {pos_pcc.min():.4f} (row {worst // n}, position {worst % n})"
     )
-    assert (
-        median.min() >= REAL_MEDIAN_PCC
-    ), f"{what}: median PCC {median.min():.4f} < {REAL_MEDIAN_PCC} on row {int(median.argmin())}"
+    assert median.min() >= min_pcc, f"{what}: median PCC {median.min():.4f} < {min_pcc} on row {int(median.argmin())}"
     if top1:
         assert agree >= REAL_TOP1, f"{what}: top-1 agreement {agree:.3f} < {REAL_TOP1}"
 
@@ -166,10 +165,6 @@ def test_model_real_weights(mesh_device):
         assert perplexity < MAX_PERPLEXITY, f"perplexity {perplexity:.2f} >= {MAX_PERPLEXITY}"
 
 
-# FIXME(TEN-43): decode is less accurate than prefill against HF (median PCC ~0.986 vs ~0.998), already in layer 0
-# and flat over the 128 steps; router top-k in fp32 does not change it, so the divergence is upstream of the MoE.
-# Long prefills drift too (long_dense: median PCC ~0.971): the layer-0 GDN output loses accuracy chunk by chunk
-# (0.9994 -> 0.9887 over 1920 tokens) from an exact input. The GDN recurrent state is already fp32.
 @torch.no_grad()
 @parametrize_galaxy()
 # The HF reference runs on the host CPU: ~30 GB of weights (the n-gram table is memory-mapped, not loaded).
@@ -197,8 +192,9 @@ def test_model_real_weights_matches_hf(mesh_device, prefill_len):
         reference[:, :prefill_len],
         f"prefill {prefill_len} vs HF",
         top1=False,
+        min_pcc=PCC,
     )
     decoded = torch.stack(
         [generator.decode_forward(tokens[:, prefill_len + step]) for step in range(decode_steps)], dim=1
     )
-    _assert_window(decoded, reference[:, prefill_len:], "decode vs HF", top1=False)
+    _assert_window(decoded, reference[:, prefill_len:], "decode vs HF", top1=False, min_pcc=PCC)
