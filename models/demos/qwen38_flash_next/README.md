@@ -104,6 +104,10 @@ With `--chat`, the chat template opens a `<think>` block, so short `--max-new-to
 
 Measured on a Blackhole Galaxy (8×4) with the real checkpoint, 48 layers, `--chat --max-new-tokens 48`: the first load (weight conversion and caching) takes ~26 min, later loads from the cache ~20 s; prefill of 128 tokens × 8 users takes 6.0 s and decode 1.49 s/step (5.4 tok/s over 8 users), without tracing. "The capital of France is" is answered "Paris" after the reasoning block.
 
+### End-to-end benchmark
+
+[`perf/`](perf/README.md) runs the reproducible benchmark: a timing matrix (input length × batch × trace) with warm-up and repetitions, a Tracy profile split by module, an accuracy guard against a golden file, and op counts on the simulator.
+
 ## Details
 
 - **Entry points:** `tt/generator.py` (`Qwen38FlashNextGenerator.from_pretrained`) and `demo/demo.py`. `tt/model.py` (`Qwen38FlashNextModel`) stacks embedding -> decoder layers -> final hyper-connection mixer -> lm_head; HF has no separate final RMSNorm (the mixer's zero-centred norm is the final norm, and the checkpoint has no `norm.weight`). The embedding is sharded over the row's columns on the hidden dim (all-gathered), lm_head on the vocab dim. `weight_mapping.check_weight_coverage` fails on any checkpoint tensor the model does not read or explicitly ignore (the QSA indexer and the n-gram hash constants). `tt/decoder_layer.py` (`Qwen38FlashNextDecoderLayer`) assembles one decoder layer from the building blocks: `tt/moe.py` (`Qwen38MoE`) and the qwen36 TP blocks `TPGatedDeltaNet` / `TPAttention`, configured by `tt/model_config.py` (`Qwen38FlashNextModelArgs`).
