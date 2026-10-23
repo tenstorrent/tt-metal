@@ -166,33 +166,39 @@ def test_model_real_weights(mesh_device):
         assert perplexity < MAX_PERPLEXITY, f"perplexity {perplexity:.2f} >= {MAX_PERPLEXITY}"
 
 
-# FIXME(TEN-287): decode is less accurate than prefill against HF (median PCC ~0.986 vs ~0.998), already in layer 0
-# and flat over the 128 steps; router top-k in fp32 does not change it, so the divergence is upstream of the MoE
-# (suspect: the bf16 GDN recurrent state of decode).
+# FIXME(TEN-43): decode is less accurate than prefill against HF (median PCC ~0.986 vs ~0.998), already in layer 0
+# and flat over the 128 steps; router top-k in fp32 does not change it, so the divergence is upstream of the MoE.
+# Long prefills drift too (long_dense: median PCC ~0.971): the layer-0 GDN output loses accuracy chunk by chunk
+# (0.9994 -> 0.9887 over 1920 tokens) from an exact input. The GDN recurrent state is already fp32.
 @torch.no_grad()
 @parametrize_galaxy()
 # The HF reference runs on the host CPU: ~30 GB of weights (the n-gram table is memory-mapped, not loaded).
 @pytest.mark.timeout(3600)
 @pytest.mark.skipif(ON_SIMULATOR, reason="real weights: hardware only")
 @pytest.mark.skipif(os.environ.get("QWEN38_REAL_WEIGHTS") != "1", reason="opt-in: QWEN38_REAL_WEIGHTS=1")
-def test_model_real_weights_matches_hf(mesh_device):
+# 1920 tokens: a long prefill that stays below the 2048-token QSA budget, so attention is dense on both sides.
+@pytest.mark.parametrize("prefill_len", [PREFILL_CHUNK, 15 * PREFILL_CHUNK], ids=["dense", "long_dense"])
+def test_model_real_weights_matches_hf(mesh_device, prefill_len):
     n_layers = int(os.environ.get("QWEN38_HF_N_LAYERS", "4"))
     rows = mesh_device.shape[0]
-    generator = Qwen38FlashNextGenerator.from_pretrained(mesh_device, n_layers=n_layers, max_seq_len=512)
+    decode_steps = PREFILL_CHUNK
+    generator = Qwen38FlashNextGenerator.from_pretrained(
+        mesh_device, n_layers=n_layers, max_seq_len=max(512, prefill_len + decode_steps)
+    )
     model = generator.model
-    tokens = _text_rows(rows, 2 * PREFILL_CHUNK)
+    tokens = _text_rows(rows, prefill_len + decode_steps)
 
     hf_model = ref.real_causal_lm(model.args.CKPT_DIR, n_layers, repo_id=model.args.hf_repo_id)
     reference = ref.run_causal_lm(hf_model, tokens)
     del hf_model
 
     _assert_window(
-        model.prefill(tokens[:, :PREFILL_CHUNK], last_only=False),
-        reference[:, :PREFILL_CHUNK],
-        "prefill vs HF",
+        model.prefill(tokens[:, :prefill_len], last_only=False),
+        reference[:, :prefill_len],
+        f"prefill {prefill_len} vs HF",
         top1=False,
     )
     decoded = torch.stack(
-        [generator.decode_forward(tokens[:, PREFILL_CHUNK + step]) for step in range(PREFILL_CHUNK)], dim=1
+        [generator.decode_forward(tokens[:, prefill_len + step]) for step in range(decode_steps)], dim=1
     )
-    _assert_window(decoded, reference[:, PREFILL_CHUNK:], "decode vs HF", top1=False)
+    _assert_window(decoded, reference[:, prefill_len:], "decode vs HF", top1=False)
