@@ -27,8 +27,9 @@ from pathlib import Path
 
 import ttnn
 from models.demos.blackhole.qwen36.tt.attention.tp import TPAttention, load_attention_weights_tp
-from models.demos.blackhole.qwen36.tt.gdn.tp import TPGatedDeltaNet, load_gdn_weights_tp
+from models.demos.blackhole.qwen36.tt.gdn.tp import load_gdn_weights_tp
 from models.demos.blackhole.qwen36.utils.substate import substate
+from models.demos.qwen38_flash_next.tt.gdn import Qwen38GatedDeltaNet
 from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection
 from models.demos.qwen38_flash_next.tt.moe import MoEConfig, Qwen38MoE
 from models.demos.qwen38_flash_next.tt.ple import PLEConfig, Qwen38PLE
@@ -105,7 +106,7 @@ class Qwen38FlashNextDecoderLayer:
         tp_cache = None if cache_dir is None else cache_dir / "tp"
         if self.is_linear:
             tw = load_gdn_weights_tp(mesh, _sub(sd, "linear_attn"), args, cache_dir=tp_cache)
-            self.attention = TPGatedDeltaNet(mesh, args, tw, tt_ccl)
+            self.attention = Qwen38GatedDeltaNet(mesh, args, tw, tt_ccl)
         else:
             tw = load_attention_weights_tp(mesh, _sub(sd, "self_attn"), args, cache_dir=tp_cache)
             self.attention = TPAttention(mesh, args, tw, tt_ccl)
