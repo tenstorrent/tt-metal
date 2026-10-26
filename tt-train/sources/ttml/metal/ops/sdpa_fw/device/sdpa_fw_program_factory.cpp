@@ -10,7 +10,9 @@
 #include <cmath>
 #include <optional>
 #include <tt-metalium/data_formats/bfloat16.hpp>
+#include <memory>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/workload_descriptor.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <vector>
 
@@ -33,7 +35,8 @@ constexpr auto kComputeKernelPath =
 // writer runtime args: the buffer addresses, then the work list
 constexpr uint32_t kOutputBufferIdx = 0;
 constexpr uint32_t kIntermediateBufferIdx = 1U;
-constexpr uint32_t kWriterAddressArgs = kIntermediateBufferIdx + 1U;
+constexpr uint32_t kWriterArgScratch = 2U;  // partials scratch (split units); set at create, never patched
+constexpr uint32_t kWriterAddressArgs = kWriterArgScratch + 1U;
 
 // Kernel handles in the built Program: the push order of ProgramDescriptor::kernels. One compute kernel serves every
 // core, which reads its item runs from the runtime args; override_runtime_arguments() touches only the reader and the
@@ -41,6 +44,15 @@ constexpr uint32_t kWriterAddressArgs = kIntermediateBufferIdx + 1U;
 constexpr uint32_t kReaderKernel = 0U;
 constexpr uint32_t kWriterKernel = 1U;
 constexpr uint32_t kComputeKernel = 2U;
+
+// Split units: a sender's running state goes out through c_18 to its scratch slot, a merger's partials
+// come in through c_17; c_19 holds the partial's rescale factor while it is folded in.
+constexpr auto kPartialInCbIndex = tt::CBIndex::c_17;
+constexpr auto kPartialOutCbIndex = tt::CBIndex::c_18;
+constexpr auto kPartialAlphaCbIndex = tt::CBIndex::c_19;
+
+const std::string kSplitUnitsDefKey = "SPLIT_UNITS";
+constexpr uint32_t kNumSemaphores = 4U;  // mergers per core, see kMaxMergersPerCore
 
 const std::string kReturnIntermediates = "RETURN_INTERMEDIATES";
 const std::string kUseAttnMaskDefKey = "USE_ATTN_MASK";
@@ -56,17 +68,14 @@ TTML_ASSERT_DESCRIPTOR_OVERRIDE(SDPAForwardDeviceOperation, SDPAForwardProgramFa
 
 namespace {
 
-// The program's shape, chunking and core count, from the op's arguments alone: create_descriptor() and
-// override_runtime_arguments() both take it from here, so a cache hit walks the cores the miss gave work. Every input
-// is in the program hash (the shapes, the mask type, the program config), so the pick is the same on a hit. Unset knobs
-// follow the shape rule in sdpa_fw_config.cpp; the ring SDPA path builds the program directly, so the knobs are
-// checked here as well as in validate. The cores with work are the first `num_cores` of the walk, core i being
-// {i / num_cores_y, i % num_cores_y}.
+// The program's shape and chunking, from the op's arguments alone. Every input is in the program hash (the shapes,
+// the mask type, the program config), so the pick is the same on a hit. Unset knobs follow the shape rule in
+// sdpa_fw_config.cpp; the ring SDPA path builds the program directly, so the knobs are checked here as well as in
+// validate. Core i of the schedule is {i / num_cores_y, i % num_cores_y}.
 struct SDPAForwardPlan {
     SDPAForwardShape shape;
     SDPAForwardChunks chunks;
     uint32_t num_available_cores;
-    uint32_t num_cores;
     uint32_t num_cores_y;
 };
 
@@ -87,7 +96,6 @@ SDPAForwardPlan plan_of(const operation_attributes_t& args, const tensor_args_t&
         .shape = shape,
         .chunks = chunks,
         .num_available_cores = num_available_cores,
-        .num_cores = std::min(num_available_cores, num_work_items(shape, chunks)),
         .num_cores_y = static_cast<uint32_t>(grid.y)};
 }
 
@@ -103,6 +111,7 @@ void assign_per_core_runtime_args(
     tt::tt_metal::Buffer* gate_buffer,
     tt::tt_metal::Buffer* output_buffer,
     tt::tt_metal::Buffer* intermediates_buffer,
+    tt::tt_metal::Buffer* scratch_buffer,
     uint32_t num_cores_y,
     const std::vector<CoreUnits>& per_core_units) {
     // The address slots are laid out by the same indices override_runtime_arguments() patches. An absent
@@ -113,9 +122,11 @@ void assign_per_core_runtime_args(
     reader_addresses[kReaderArgValue] = value_buffer;
     reader_addresses[kReaderArgMask] = mask_buffer;
     reader_addresses[kReaderArgGate] = gate_buffer;
+    reader_addresses[kReaderArgScratch] = scratch_buffer;
     std::array<tt::tt_metal::Buffer*, kWriterAddressArgs> writer_addresses{};
     writer_addresses[kOutputBufferIdx] = output_buffer;
     writer_addresses[kIntermediateBufferIdx] = intermediates_buffer;
+    writer_addresses[kWriterArgScratch] = scratch_buffer;
 
     for_each_core(
         static_cast<uint32_t>(per_core_units.size()), num_cores_y, [&](const tt::tt_metal::CoreCoord& core, uint32_t i) {
@@ -145,10 +156,13 @@ void assign_per_core_runtime_args(
         });
 }
 
-}  // namespace
-
-tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
-    const operation_attributes_t& args, const tensor_args_t& tensor_args, tensor_return_value_t& output) {
+// The program, and in `scratch` the partials scratch it addresses when the schedule splits items (none
+// otherwise). The caller owns the scratch for as long as the program can run.
+tt::tt_metal::ProgramDescriptor describe_program(
+    const operation_attributes_t& args,
+    const tensor_args_t& tensor_args,
+    tensor_return_value_t& output,
+    std::optional<ttnn::Tensor>& scratch) {
     // -------------------------------------------------------------------------
     // 1) Setup device, data formats, tile sizes, and compute split
     // -------------------------------------------------------------------------
@@ -201,8 +215,18 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
     const uint32_t minus_one = std::bit_cast<uint32_t>(-1.0F);  // used to transform mask from 1/0 to 0/-1
     const uint32_t custom_inf = std::bit_cast<uint32_t>(1e9F);  // used to transform mask from 0/-1 to 0/-1e9F
 
-    const auto all_cores = tt::tt_metal::num_cores_to_corerangeset(plan.num_cores, compute_with_storage_grid_size);
-    const std::vector<CoreUnits> per_core_units = split_work(shape, plan.chunks, plan.num_cores);
+    const uint32_t max_pieces = effective_max_pieces(args.program_config);
+    const SDPAForwardSchedule schedule = make_schedule(
+        shape,
+        plan.chunks,
+        std::min(
+            effective_num_cores(args.program_config, plan.num_available_cores),
+            num_work_items(shape, plan.chunks) * max_pieces),
+        max_pieces);
+    const auto& per_core_units = schedule.per_core;
+    const uint32_t num_cores = static_cast<uint32_t>(per_core_units.size());
+    const auto all_cores = tt::tt_metal::num_cores_to_corerangeset(num_cores, compute_with_storage_grid_size);
+    const bool split_units = schedule.num_slots > 0U;
 
     // DST is the register file the math unit computes in: 4 tiles per half in fp32 mode (8 in bf16);
     // the kernels run half-sync, so one pass gets one half.
@@ -229,10 +253,41 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
     // Depths and formats come from the CB plan in sdpa_fw_config.cpp, the same table l1_bytes summed when
     // resolve_chunks checked the L1 budget. The mask, gate and intermediates CBs are only created when the
     // config uses them (depth 0 otherwise).
-    for (const SDPAForwardCb& cb : cb_plan(cb_tiles(shape, plan.chunks))) {
+    const SDPAForwardCbTiles cb_depths = cb_tiles(shape, plan.chunks, split_units);
+    for (const SDPAForwardCb& cb : cb_plan(cb_depths)) {
         if (cb.tiles > 0U) {
             desc.cbs.push_back(make_cb_descriptor(all_cores, cb.index, cb.format, tt::tile_size(cb.format), cb.tiles));
         }
+    }
+
+    // Split units: the partials travel through DRAM scratch, one slot per sender, fp32, and the merger
+    // waits on one of its core's semaphores until every sender has bumped it.
+    if (split_units) {
+        const auto precise_data_format = tt::DataFormat::Float32;
+        const uint32_t precise_tile_bytes = tt::tile_size(precise_data_format);
+        desc.cbs.push_back(make_cb_descriptor(
+            all_cores, kPartialInCbIndex, precise_data_format, precise_tile_bytes, cb_depths.partial));
+        desc.cbs.push_back(make_cb_descriptor(
+            all_cores, kPartialOutCbIndex, precise_data_format, precise_tile_bytes, cb_depths.partial));
+        desc.cbs.push_back(make_cb_descriptor(
+            all_cores, kPartialAlphaCbIndex, precise_data_format, precise_tile_bytes, cb_depths.alpha));
+        const uint32_t partial_rows = schedule.num_slots * rows;
+        scratch = ttnn::create_device_tensor(
+            tt::tt_metal::TensorSpec(
+                ttnn::Shape(
+                    {1U,
+                     1U,
+                     partial_rows * tt::constants::TILE_HEIGHT,
+                     partial_tiles_per_row(shape) * tt::constants::TILE_WIDTH}),
+                tt::tt_metal::TensorLayout(
+                    tt::tt_metal::DataType::FLOAT32, tt::tt_metal::Layout::TILE, query.memory_config())),
+            device);
+    }
+    // The mergers' semaphores: ids 0..kNumSemaphores-1 on every core with work.
+    std::vector<uint32_t> semaphore_ids;
+    for (uint32_t i = 0; i < kNumSemaphores; ++i) {
+        desc.semaphores.push_back(make_semaphore_descriptor(i, all_cores));
+        semaphore_ids.push_back(i);
     }
 
     // -------------------------------------------------------------------------
@@ -280,6 +335,7 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
         enchantum::to_string(output_buffer->buffer_type()));
 
     auto* intermediates_buffer = args.return_intermediates ? output.back().buffer() : nullptr;
+    auto* scratch_buffer = scratch.has_value() ? scratch->buffer() : nullptr;
     if (intermediates_buffer != nullptr) {
         TT_FATAL(
             intermediates_buffer->buffer_type() == ttnn::BufferType::DRAM,
@@ -311,6 +367,9 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
     if (args.has_gate) {
         defines[kHasGateDefKey] = "1";
     }
+    if (split_units) {
+        defines[kSplitUnitsDefKey] = "1";
+    }
 
     // Per-arch math fidelity. Wormhole has HW bug TT #38306: HiFi4 + fp32_dest_acc + matmul_block
     // corrupts FP32 dest accumulation, so we use HiFi3 there. Blackhole is unaffected and uses HiFi4.
@@ -328,11 +387,13 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
         Sq_chunk_t,       // query tile-rows per Q chunk
         heads_per_item,   // Q heads stacked in one item
     };
+    reader_compile_args.insert(reader_compile_args.end(), semaphore_ids.begin(), semaphore_ids.end());
     tt::tt_metal::TensorAccessorArgs(query_buffer).append_to(reader_compile_args);
     tt::tt_metal::TensorAccessorArgs(key_buffer).append_to(reader_compile_args);
     tt::tt_metal::TensorAccessorArgs(value_buffer).append_to(reader_compile_args);
     tt::tt_metal::TensorAccessorArgs(mask_buffer).append_to(reader_compile_args);
     tt::tt_metal::TensorAccessorArgs(gate_buffer).append_to(reader_compile_args);
+    tt::tt_metal::TensorAccessorArgs(scratch_buffer).append_to(reader_compile_args);
 
     // Kernels are pushed in the order of the k*Kernel handles: reader, writer, compute.
     desc.kernels.push_back(make_reader_kernel_descriptor(
@@ -345,8 +406,10 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
         Sq_chunk_t,      // query tile-rows per Q chunk
         heads_per_item,  // Q heads stacked in one item
     };
+    writer_compile_args.insert(writer_compile_args.end(), semaphore_ids.begin(), semaphore_ids.end());
     tt::tt_metal::TensorAccessorArgs(output_buffer).append_to(writer_compile_args);
     tt::tt_metal::TensorAccessorArgs(intermediates_buffer).append_to(writer_compile_args);
+    tt::tt_metal::TensorAccessorArgs(scratch_buffer).append_to(writer_compile_args);
     desc.kernels.push_back(make_writer_kernel_descriptor(
         all_cores, /* writer_compile_args */ writer_compile_args, defines, kWriterKernelPath));
 
@@ -361,6 +424,7 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
         std::vector<tt::tt_metal::UnpackToDestMode> mode(NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
         mode[kPrevMmOutCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
         mode[kCurMmOutCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+        mode[kPartialInCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
         return mode;
     };
 
@@ -407,6 +471,7 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
         gate_buffer,
         output_buffer,
         intermediates_buffer,
+        scratch_buffer,
         plan.num_cores_y,
         per_core_units);
 
@@ -414,6 +479,39 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
     // 6) Return the program descriptor
     // -------------------------------------------------------------------------
     return desc;
+}
+
+}  // namespace
+
+tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
+    const operation_attributes_t& args, const tensor_args_t& tensor_args, tensor_return_value_t& output) {
+    std::optional<ttnn::Tensor> scratch;
+    auto desc = describe_program(args, tensor_args, output, scratch);
+    TT_FATAL(
+        !scratch.has_value(),
+        "sdpa_fw: create_descriptor cannot own the partials scratch of a split schedule; pin max_pieces = 1 or "
+        "build the op through create_workload_descriptor");
+    return desc;
+}
+
+tt::tt_metal::WorkloadDescriptor SDPAForwardProgramFactory::create_workload_descriptor(
+    const operation_attributes_t& args,
+    const tensor_args_t& tensor_args,
+    tensor_return_value_t& output,
+    const ttnn::MeshCoordinateRangeSet& tensor_coords) {
+    std::optional<ttnn::Tensor> scratch;
+    tt::tt_metal::ProgramDescriptor desc = describe_program(args, tensor_args, output, scratch);
+    tt::tt_metal::WorkloadDescriptor workload;
+    // The scratch lives as long as the cached workload; the program addresses the same buffer on every device.
+    if (scratch.has_value()) {
+        auto owner = std::make_shared<ttnn::Tensor>(std::move(*scratch));
+        tt::tt_metal::Buffer* buffer = owner->buffer();
+        workload.buffers.push_back(tt::tt_metal::WorkloadBuffer{.owner = std::move(owner), .buffer = buffer});
+    }
+    for (const auto& range : tensor_coords.ranges()) {
+        workload.programs.push_back(tt::tt_metal::WorkloadDescriptor::PerCoordProgram{.range = range, .descriptor = desc});
+    }
+    return workload;
 }
 
 void SDPAForwardProgramFactory::override_runtime_arguments(
@@ -431,34 +529,32 @@ void SDPAForwardProgramFactory::override_runtime_arguments(
     const auto* intermediates_buffer =
         operation_attributes.return_intermediates ? tensor_return_value.back().buffer() : nullptr;
 
-    // The item runs stay as create_descriptor() wrote them; plan_of() gives the same cores with work.
-    const SDPAForwardPlan plan = plan_of(operation_attributes, tensor_args);
-
-    // Only address arguments need updating here; tile counts remain the same as in create_descriptor().
-    // No runtime args to update for compute kernels.
+    // Only the input/output addresses change between runs: the work lists follow from the program hash, and
+    // the partials scratch is owned by the cached workload, so its address stays as create_workload_descriptor()
+    // set it. No runtime args to update for compute kernels. The cores with work are the ones the reader has
+    // runtime args on, so the schedule need not be built again here.
     auto& reader_runtime_args = tt::tt_metal::GetRuntimeArgs(program, kReaderKernel);
     auto& writer_runtime_args = tt::tt_metal::GetRuntimeArgs(program, kWriterKernel);
 
-    for_each_core(plan.num_cores, plan.num_cores_y, [&](const tt::tt_metal::CoreCoord& core) {
-        // Update input buffers for the reader kernel
-        {
-            auto& runtime_args = reader_runtime_args[core.x][core.y];
-            runtime_args[kReaderArgQuery] = query_buffer->address();
-            runtime_args[kReaderArgKey] = key_buffer->address();
-            runtime_args[kReaderArgValue] = value_buffer->address();
+    for (uint32_t x = 0; x < reader_runtime_args.size(); ++x) {
+        for (uint32_t y = 0; y < reader_runtime_args[x].size(); ++y) {
+            auto& reader_args = reader_runtime_args[x][y];
+            if (reader_args.size() == 0U) {
+                continue;  // no work on this core
+            }
+            reader_args[kReaderArgQuery] = query_buffer->address();
+            reader_args[kReaderArgKey] = key_buffer->address();
+            reader_args[kReaderArgValue] = value_buffer->address();
             // For causal mask, mask is generated on-chip (mask_buffer is nullptr)
             // For DRAM mask, use actual mask buffer address
-            runtime_args[kReaderArgMask] = get_address_or_zero(mask_buffer);
-            runtime_args[kReaderArgGate] = get_address_or_zero(gate_buffer);
-        }
+            reader_args[kReaderArgMask] = get_address_or_zero(mask_buffer);
+            reader_args[kReaderArgGate] = get_address_or_zero(gate_buffer);
 
-        // Update output buffer for the writer kernel
-        {
-            auto& runtime_args = writer_runtime_args[core.x][core.y];
-            runtime_args[kOutputBufferIdx] = output_buffer->address();
-            runtime_args[kIntermediateBufferIdx] = get_address_or_zero(intermediates_buffer);
+            auto& writer_args = writer_runtime_args[x][y];
+            writer_args[kOutputBufferIdx] = output_buffer->address();
+            writer_args[kIntermediateBufferIdx] = get_address_or_zero(intermediates_buffer);
         }
-    });
+    }
 }
 
 }  // namespace ttml::metal::ops::sdpa_fw::device
