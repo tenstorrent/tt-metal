@@ -87,7 +87,7 @@ SDPAForwardPlan plan_of(const operation_attributes_t& args, const tensor_args_t&
         .shape = shape,
         .chunks = chunks,
         .num_available_cores = num_available_cores,
-        .num_cores = std::min(num_available_cores, num_work_units(shape, chunks, num_available_cores)),
+        .num_cores = std::min(num_available_cores, num_work_items(shape, chunks)),
         .num_cores_y = static_cast<uint32_t>(grid.y)};
 }
 
@@ -200,8 +200,7 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
     const uint32_t custom_inf = std::bit_cast<uint32_t>(1e9F);  // used to transform mask from 0/-1 to 0/-1e9F
 
     const auto all_cores = tt::tt_metal::num_cores_to_corerangeset(plan.num_cores, compute_with_storage_grid_size);
-    const std::vector<CoreItemRuns> per_core_runs =
-        split_work(shape, plan.chunks, plan.num_cores, plan.num_available_cores);
+    const std::vector<CoreItemRuns> per_core_runs = split_work(shape, plan.chunks, plan.num_cores);
 
     // DST is the register file the math unit computes in: 4 tiles per half in fp32 mode (8 in bf16);
     // the kernels run half-sync, so one pass gets one half.
