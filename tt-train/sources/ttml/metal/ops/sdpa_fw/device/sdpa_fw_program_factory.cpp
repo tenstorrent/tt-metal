@@ -92,8 +92,9 @@ SDPAForwardPlan plan_of(const operation_attributes_t& args, const tensor_args_t&
 }
 
 // Runtime args: the buffer addresses (reader, writer), then the core's item runs for all three kernels:
-// num_runs, (first_item, num_items) per run.
+// num_units, three words per unit (sdpa_fw_config.hpp).
 void assign_per_core_runtime_args(
+    tt::tt_metal::IDevice* device,
     tt::tt_metal::ProgramDescriptor& desc,
     tt::tt_metal::Buffer* query_buffer,
     tt::tt_metal::Buffer* key_buffer,
@@ -103,7 +104,7 @@ void assign_per_core_runtime_args(
     tt::tt_metal::Buffer* output_buffer,
     tt::tt_metal::Buffer* intermediates_buffer,
     uint32_t num_cores_y,
-    const std::vector<CoreItemRuns>& per_core_runs) {
+    const std::vector<CoreUnits>& per_core_units) {
     // The address slots are laid out by the same indices override_runtime_arguments() patches. An absent
     // optional tensor's buffer is null: RTArgList writes 0 for it, with no binding.
     std::array<tt::tt_metal::Buffer*, kReaderAddressArgs> reader_addresses{};
@@ -117,12 +118,13 @@ void assign_per_core_runtime_args(
     writer_addresses[kIntermediateBufferIdx] = intermediates_buffer;
 
     for_each_core(
-        static_cast<uint32_t>(per_core_runs.size()), num_cores_y, [&](const tt::tt_metal::CoreCoord& core, uint32_t i) {
-            const auto& runs = per_core_runs[i];
-            std::vector<uint32_t> work_args{static_cast<uint32_t>(runs.size())};
-            for (const auto& run : runs) {
-                work_args.push_back(run.first_item);
-                work_args.push_back(run.num_items);
+        static_cast<uint32_t>(per_core_units.size()), num_cores_y, [&](const tt::tt_metal::CoreCoord& core, uint32_t i) {
+            const auto& units = per_core_units[i];
+            std::vector<uint32_t> work_args{static_cast<uint32_t>(units.size())};
+            for (const auto& unit : units) {
+                const tt::tt_metal::CoreCoord merger_noc = device->worker_core_from_logical_core(
+                    tt::tt_metal::CoreCoord{unit.merger_core / num_cores_y, unit.merger_core % num_cores_y});
+                append_unit_words(work_args, unit, merger_noc.x, merger_noc.y);
             }
 
             tt::tt_metal::KernelDescriptor::RTArgList reader_args;
@@ -200,7 +202,7 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
     const uint32_t custom_inf = std::bit_cast<uint32_t>(1e9F);  // used to transform mask from 0/-1 to 0/-1e9F
 
     const auto all_cores = tt::tt_metal::num_cores_to_corerangeset(plan.num_cores, compute_with_storage_grid_size);
-    const std::vector<CoreItemRuns> per_core_runs = split_work(shape, plan.chunks, plan.num_cores);
+    const std::vector<CoreUnits> per_core_units = split_work(shape, plan.chunks, plan.num_cores);
 
     // DST is the register file the math unit computes in: 4 tiles per half in fp32 mode (8 in bf16);
     // the kernels run half-sync, so one pass gets one half.
@@ -396,6 +398,7 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
     // On a cache hit override_runtime_arguments() rewrites the buffer addresses (the kReaderArg* and k*BufferIdx
     // slots) on the reader and the writer. The item runs follow from the plan, which the program hash keys on.
     assign_per_core_runtime_args(
+        device,
         desc,
         query_buffer,
         key_buffer,
@@ -405,7 +408,7 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
         output_buffer,
         intermediates_buffer,
         plan.num_cores_y,
-        per_core_runs);
+        per_core_units);
 
     // -------------------------------------------------------------------------
     // 6) Return the program descriptor
