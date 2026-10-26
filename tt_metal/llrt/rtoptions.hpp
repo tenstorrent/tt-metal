@@ -336,9 +336,6 @@ class RunTimeOptions {
     std::filesystem::path simulator_path = "";
     std::string emu_server;
     std::string emu_soc_desc_path;
-    // Parsed for compatibility. Gtest selection and emu INIT do not read this:
-    // attach always skips INIT, and each test follows the soc descriptor.
-    bool sival_emu_bringup = false;
     std::string grendel_jtag_server;
     std::string grendel_jtag_soc_desc_path;
     std::string grendel_jtag_transport = "jtag2axi_v2";
@@ -971,7 +968,6 @@ public:
     void set_simulation_backend_is_ttsim(bool ttsim) { simulation_backend_is_ttsim = ttsim; }
     const std::string& get_emu_server() const { return emu_server; }
     const std::string& get_emu_soc_desc_path() const { return emu_soc_desc_path; }
-    bool get_sival_emu_bringup() const { return sival_emu_bringup; }
     const std::string& get_grendel_jtag_server() const { return grendel_jtag_server; }
     const std::string& get_grendel_jtag_soc_desc_path() const { return grendel_jtag_soc_desc_path; }
     const std::string& get_grendel_jtag_transport() const { return grendel_jtag_transport; }
