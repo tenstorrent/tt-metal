@@ -467,12 +467,8 @@ RunTimeOptions::RunTimeOptions() : system_kernel_dir("/usr/share/tenstorrent/ker
     // acts on the flag). The simulator runs silicon's 2-erisc mode too; emule cannot model it, so it is forced off
     // there. ttsim exits on any access to the ECC registers, so the L1 ECC halt is forced off for both.
     if (this->runtime_target_device_ == tt::TargetDevice::Simulator ||
-        this->runtime_target_device_ == tt::TargetDevice::Emule ||
-        this->runtime_target_device_ == tt::TargetDevice::EmuAxi ||
-        this->runtime_target_device_ == tt::TargetDevice::GrendelJtag) {
-        if (this->runtime_target_device_ == tt::TargetDevice::Emule ||
-            this->runtime_target_device_ == tt::TargetDevice::EmuAxi ||
-            this->runtime_target_device_ == tt::TargetDevice::GrendelJtag) {
+        this->runtime_target_device_ == tt::TargetDevice::Emule) {
+        if (this->runtime_target_device_ == tt::TargetDevice::Emule) {
             log_info(tt::LogMetal, "Disabling multi-erisc mode with emule target device");
             this->enable_2_erisc_mode = false;
         }
@@ -643,8 +639,6 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         case EnvVarID::TT_METAL_EMU_SERVER:
             this->emu_server = std::string(value);
             this->runtime_target_device_ = tt::TargetDevice::EmuAxi;
-            this->using_slow_dispatch = true;
-            this->fast_dispatch = false;
             break;
 
         case EnvVarID::TT_METAL_EMU_SOC_DESC: this->emu_soc_desc_path = std::string(value); break;
@@ -662,8 +656,6 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         case EnvVarID::TT_METAL_GRENDEL_JTAG_SERVER:
             this->grendel_jtag_server = std::string(value);
             this->runtime_target_device_ = tt::TargetDevice::GrendelJtag;
-            this->using_slow_dispatch = true;
-            this->fast_dispatch = false;
             break;
 
         case EnvVarID::TT_METAL_GRENDEL_JTAG_SOC_DESC: this->grendel_jtag_soc_desc_path = value; break;
