@@ -482,6 +482,94 @@ def recurrent_gated_delta_rule_decode_ttnn(
     return o, h
 
 
+def recurrent_gated_delta_rule_decode_reordered_ttnn(
+    q,
+    k,
+    v,
+    beta,
+    g,
+    scale=None,
+    initial_state=None,
+    device=None,
+    high_precision=False,
+):
+    """T=1 decode with one read and one in-place write of the state.
+
+    Same result as recurrent_gated_delta_rule_decode_ttnn, reordered so the output comes from the old state:
+        delta = v - decay * (k @ h)
+        o     = decay * (q @ h) + beta * (q . k) * delta
+        h     = decay * h + beta * k^T delta
+    q, k [B,1,H,K], v [B,1,H,V], beta, g [B,1,H]. Returns o [B,1,H,V] and the state [B,H,K,V], updated in place.
+    """
+    B = q.shape[0]
+    H = q.shape[2]
+    K = q.shape[3]
+    V = v.shape[3]
+    _L1 = ttnn.L1_MEMORY_CONFIG
+
+    if high_precision:
+        q = ttnn.typecast(q, ttnn.float32)
+        k = ttnn.typecast(k, ttnn.float32)
+        v = ttnn.typecast(v, ttnn.float32)
+        beta = ttnn.typecast(beta, ttnn.float32)
+        g = ttnn.typecast(g, ttnn.float32)
+
+    q = l2_norm_ttnn(q, dim=-1)
+    k = l2_norm_ttnn(k, dim=-1)
+    if scale is None:
+        scale = K**-0.5
+    q = ttnn.multiply(q, scale, memory_config=_L1)
+
+    # beta folded into k: the state write is (beta k)^T delta and the output term is (q . beta k) delta.
+    kb = ttnn.multiply(k, ttnn.reshape(beta, [B, 1, H, 1], memory_config=_L1), memory_config=_L1)
+
+    # Matmul layout [B, H, rows, K]: one tile row per (user, head), so the state matmuls batch over B*H.
+    kqb = ttnn.transpose(ttnn.concat([k, q, kb], dim=1, memory_config=_L1), 1, 2, memory_config=_L1)
+    v_row = ttnn.transpose(v, 1, 2, memory_config=_L1)
+    decay = ttnn.reshape(ttnn.exp(g, memory_config=_L1), [B, H, 1, 1], memory_config=_L1)
+
+    h = initial_state
+    if h is None:
+        h = ttnn.zeros(
+            [B, H, K, V], device=device, dtype=ttnn.float32 if high_precision else ttnn.bfloat16, memory_config=_L1
+        )
+    elif high_precision and h.dtype != ttnn.float32:
+        h = ttnn.typecast(h, ttnn.float32)
+    h = ttnn.to_memory_config(h, _L1)
+
+    compute_cfg = ttnn.WormholeComputeKernelConfig(
+        math_fidelity=ttnn.MathFidelity.HiFi2,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=PACKER_L1_ACC,
+    )
+    read_prog_cfg = None
+    if device is not None:
+        try:
+            read_prog_cfg = _recurrent_read_query_program_config(device, K, V)
+        except Exception:
+            pass
+
+    # The kb row is not needed here; it rides in the same tile row block as k and q, so it costs nothing.
+    kqb_h = ttnn.matmul(kqb, h, memory_config=_L1, program_config=read_prog_cfg, compute_kernel_config=compute_cfg)
+    kh = ttnn.slice(kqb_h, (0, 0, 0, 0), (B, H, 1, V), memory_config=_L1)
+    qh = ttnn.slice(kqb_h, (0, 0, 1, 0), (B, H, 2, V), memory_config=_L1)
+    ttnn.deallocate(kqb_h)
+
+    delta = ttnn.addcmul(v_row, kh, decay, value=-1.0, memory_config=_L1)
+    q_row = ttnn.slice(kqb, (0, 0, 1, 0), (B, H, 2, K), memory_config=_L1)
+    kb_row = ttnn.slice(kqb, (0, 0, 2, 0), (B, H, 3, K), memory_config=_L1)
+    qkb = ttnn.sum(ttnn.multiply(q_row, kb_row, memory_config=_L1), dim=-1, keepdim=True, memory_config=_L1)
+    o_row = ttnn.addcmul(ttnn.multiply(qh, decay, memory_config=_L1), delta, qkb, memory_config=_L1)
+    o = ttnn.transpose(o_row, 1, 2, memory_config=_L1)
+
+    outer = ttnn.matmul(kb_row, delta, transpose_a=True, memory_config=_L1, compute_kernel_config=compute_cfg)
+    ttnn.addcmul(outer, h, decay, output_tensor=h)
+    ttnn.deallocate(outer)
+
+    return o, h
+
+
 def recurrent_gated_delta_rule_decode_inplace_ttnn(
     q,
     k,
