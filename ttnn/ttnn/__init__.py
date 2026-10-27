@@ -330,6 +330,7 @@ from ttnn.types import (
     UnpackToDestMode,
     FaceGeometry,
     compute_program_descriptor_hash,
+    freeze_program_hashes,
     compute_program_spec_hash,
     TensorAccessorArgs,
     attach_absent_mcast,
