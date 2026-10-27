@@ -8,19 +8,25 @@ at the new positions of one full-sequence pass (equal to incremental decode for 
 """
 
 import copy
+import functools
+import math
 import os
+from unittest import mock
 
 import torch
 from huggingface_hub import snapshot_download
 from transformers import AutoConfig
 from transformers.models.qwen4_exp import modeling_qwen4_exp as hf
 
+from models.demos.qwen38_flash_next.tt.weight_mapping import Qwen4ExpCheckpoint, load_qwen4_exp_state_dict
+
 
 def text_config(**overrides):
     """Flash-Next text config (config files only, no weights), eager attention, optional field overrides."""
     path = os.environ.get("HF_MODEL", "Qwen/Qwen3.8-Flash-Next")
     if not os.path.isfile(os.path.join(path, "config.json")):
-        path = snapshot_download(path, allow_patterns=["*.json"])
+        offline = os.getenv("HF_HUB_OFFLINE") == "1" or os.getenv("CI") == "true"
+        path = snapshot_download(path, allow_patterns=["*.json"], local_files_only=offline)
     cfg = copy.deepcopy(AutoConfig.from_pretrained(path).get_text_config())
     cfg._attn_implementation = "eager"
     for k, v in overrides.items():
@@ -76,6 +82,78 @@ def run_attention(m, cfg, x):
     mask = torch.full((T, T), float("-inf")).triu(1)[None, None].expand(B, 1, T, T)
     out, _ = m(x, (cos, sin), mask)
     return out
+
+
+@torch.no_grad()
+def run_attention_with_selection(m, cfg, x, selection):
+    """run_attention with the given token selection (bool [T, T], True = visible) in place of the layer's own
+    QSA indexer, e.g. to run the HF attention with the device indexer's selection."""
+    T = x.shape[1]
+    # This is the reference the device attention is judged against: reject a malformed selection up front.
+    assert selection.dtype == torch.bool, f"selection must be a bool mask, got {selection.dtype}"
+    assert selection.shape == (T, T), f"selection must be [T, T] = [{T}, {T}], got {list(selection.shape)}"
+    assert not selection.triu(1).any(), "selection exposes future tokens"
+    selected = torch.zeros(T, T).masked_fill(~selection, float("-inf"))[None, None]
+    with mock.patch.object(m.indexer, "forward", lambda *args, **kwargs: selected):
+        return run_attention(m, cfg, x)
+
+
+# -------------------------------------------------------------------------------------- QSA indexer
+def qsa_indexer(cfg, seed=0, layer_idx=3):
+    torch.manual_seed(seed)
+    m = hf.Qwen4ExpTextQSAIndexer(cfg, layer_idx=layer_idx)
+    with torch.no_grad():  # zero-centred (1 + w) norms start at 0: perturb them
+        m.q_layernorm.weight.normal_(0, 0.1)
+        m.k_layernorm.weight.normal_(0, 0.1)
+    return _bf16_weights(m)
+
+
+@torch.no_grad()
+def run_qsa_indexer(m, cfg, x):
+    """QSA selection over x [B, T, H] at positions 0..T-1 -> bool mask [B, 1, T, T] (True = visible).
+    Equals the causal mask while every query sees at most indexer_budget // indexer_compress_ratio blocks."""
+    B, T, _ = x.shape
+    x = x.float()
+    pos = torch.arange(T)[None, None].expand(3, B, T)
+    cos, sin = hf.Qwen4ExpTextRotaryEmbedding(cfg)(x, pos)
+    causal = torch.ones(T, T, dtype=torch.bool).tril()[None, None].expand(B, 1, T, T)
+    return m(x, (cos, sin), causal, None)
+
+
+def _qsa_queries_and_block_keys(m, cfg, x):
+    """HF indexer math of a causal prefill over x [B, T, H]: queries [B, T, n_heads, d] (normed, RoPE) and the
+    pooled block keys [B, T / ratio, d] (mean of each complete block's keys, k_layernorm, RoPE at its first token)."""
+    B, T, _ = x.shape
+    x = x.float()
+    r, d = m.compress_ratio, m.index_head_dim
+    pos = torch.arange(T)[None, None].expand(3, B, T)
+    cos, sin = hf.Qwen4ExpTextRotaryEmbedding(cfg)(x, pos)
+    q, k = torch.split(m.index_qk_proj(x), [m.index_n_heads * d, d], dim=-1)
+    q = hf.apply_rotary_pos_emb(m.q_layernorm(q.reshape(B, T, -1, d)), cos=cos, sin=sin, unsqueeze_dim=2)
+    n = T // r * r  # tokens in complete blocks; a partial last block is never pooled
+    blocks = m.k_layernorm(k[:, :n].reshape(B, T // r, r, d).mean(dim=2))  # [B, T / r, d]
+    cos, sin = cos[:, :n:r], sin[:, :n:r]  # each block's first position
+    blocks = hf.apply_rotary_pos_emb(blocks[:, :, None], cos=cos, sin=sin, unsqueeze_dim=2)[:, :, 0]
+    return q, blocks
+
+
+@torch.no_grad()
+def qsa_block_keys(m, cfg, x):
+    """Pooled block keys [B, T / ratio, d] of the complete blocks of x [B, T, H]: what the device indexer caches."""
+    return _qsa_queries_and_block_keys(m, cfg, x)[1]
+
+
+@torch.no_grad()
+def qsa_block_scores(m, cfg, x):
+    """fp32 block scores [B, T, T / ratio] of a causal prefill, vectorised from the HF indexer's per-query loop
+    (blocks are the same for every query: tokens ratio*b .. ratio*b + ratio-1). Entries of blocks a query
+    does not see complete are -inf, so top-k over a row is the HF block selection."""
+    T = x.shape[1]
+    r, d = m.compress_ratio, m.index_head_dim
+    q, blocks = _qsa_queries_and_block_keys(m, cfg, x)
+    scores = torch.relu(torch.einsum("bthd,bnd->btnh", q, blocks)).sum(-1) / math.sqrt(d)
+    complete = r * torch.arange(T // r)[None] + (r - 1) <= torch.arange(T)[:, None]
+    return scores.masked_fill(~complete, float("-inf"))
 
 
 # ---------------------------------------------------------------------------------------------- MoE
@@ -262,3 +340,423 @@ def run_decoder_layer(m, cfg, h, ple_input_ids=None):
     out = m(h, (cos, sin), attention_mask=mask, ple_input_ids=ple_input_ids)
     assert tuple(out.shape) == (B, T, width), f"new residual {tuple(out.shape)}, expected {(B, T, width)}"
     return out
+
+
+# ------------------------------------------------------------------------------------------- full model
+def causal_lm(cfg, n_layers, seed=0):
+    """Qwen4ExpForCausalLM cut to its first n_layers. Every decoder layer is built as decoder_layer() builds it
+    (post_init would zero the PLE conv), the final mixer norm is perturbed like the layer norms."""
+    cfg = copy.deepcopy(cfg)
+    cfg.num_hidden_layers = n_layers
+    cfg.layer_types = cfg.layer_types[:n_layers]
+    torch.manual_seed(seed)
+    m = hf.Qwen4ExpForCausalLM(cfg)
+    m.model.layers = torch.nn.ModuleList(decoder_layer(cfg, i, seed=seed + 1 + i) for i in range(n_layers))
+    with torch.no_grad():
+        m.model.hyper_connection_mixer.hc_norm.weight.normal_(0, 0.1)
+    return _bf16_weights(m)
+
+
+class _LazyNgramEmbedding(torch.nn.Module):
+    """Stands in for the n-gram nn.Embedding (~100 GB bf16): rows read on demand from the memory-mapped checkpoint."""
+
+    def __init__(self, table):
+        super().__init__()
+        self.table = table
+        self.weight = torch.empty(0, device="meta")  # the HF forward reads only weight.device
+
+    def forward(self, ids):
+        return self.table[ids].float()
+
+
+def real_causal_lm(model_path, n_layers, repo_id=None):
+    """Qwen4ExpForCausalLM cut to its first n_layers with the checkpoint's weights (fp32 holding bf16 values). The
+    n-gram table is not allocated: its nn.Embedding is created on the meta device and replaced by a reader of the
+    memory-mapped shards, so the model needs host memory only for the layer and global weights."""
+    cfg = copy.deepcopy(text_config())
+    cfg.num_hidden_layers = n_layers
+    cfg.layer_types = cfg.layer_types[:n_layers]
+    init = hf.Qwen4ExpTextNGramEmbedding.__init__
+
+    def init_meta_table(self, *args, **kwargs):
+        with mock.patch.object(torch.nn, "Embedding", functools.partial(torch.nn.Embedding, device="meta")):
+            init(self, *args, **kwargs)
+
+    with mock.patch.object(hf.Qwen4ExpTextNGramEmbedding, "__init__", init_meta_table):
+        m = hf.Qwen4ExpForCausalLM(cfg)
+    names = {"tok_embeddings.weight": "model.embed_tokens.weight", "output.weight": "lm_head.weight"}
+    sd = {names.get(k, f"model.{k}"): v for k, v in load_qwen4_exp_state_dict(model_path, n_layers, repo_id).items()}
+    missing, unexpected = m.load_state_dict(sd, strict=False)
+    buffers = {name for name, _ in m.named_buffers()}
+    missing = [k for k in missing if k not in buffers and not k.endswith("ngram_embedding.weight")]
+    assert not missing and not unexpected, f"missing {missing}, unexpected {unexpected}"
+    table = Qwen4ExpCheckpoint(model_path, repo_id=repo_id).ngram_table()
+    for layer in m.model.layers:
+        if getattr(layer, "ple", None) is not None:
+            layer.ple.ple_embedding.ngram_embedding = _LazyNgramEmbedding(table)
+    return m.eval()
+
+
+@torch.no_grad()
+def run_causal_lm(m, input_ids):
+    """Causal pass over input_ids [B, T] at positions 0..T-1, no cache -> logits [B, T, vocab] (fp32)."""
+    return m(input_ids=input_ids, use_cache=False).logits.float()
+
+
+# -------------------------------------------------------------------------------------------- lm_head
+def lm_head(cfg, seed=0):
+    """Build a deterministic, BF16-rounded LM-head reference."""
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(seed)
+        module = torch.nn.Linear(
+            cfg.hidden_size,
+            cfg.vocab_size,
+            bias=False,
+        )
+        return _bf16_weights(module)
+
+
+@torch.no_grad()
+def run_lm_head(module, hidden_states):
+    """Project [B, T, H] hidden states to [B, T, vocab_size] logits."""
+    if hidden_states.ndim != 3:
+        raise ValueError(f"Expected [B, T, H], got {tuple(hidden_states.shape)}")
+    return module(hidden_states.float())
+
+
+REFERENCE_RUNGS = (
+    "gdn",
+    "attention",
+    "moe",
+    "hyper_mix",
+    "hyper_inject",
+    "final_mixer",
+    "lm_head",
+    "ple_residual",
+    "sparse_ngram_ple",
+)
+
+
+def reference_rungs():
+    """Return the supported CPU reference stages."""
+    return REFERENCE_RUNGS
+
+
+def build_reference_rung(name, cfg, seed=0, layer_idx=None, **kwargs):
+    """Construct one seeded, BF16-rounded reference module."""
+    if name not in REFERENCE_RUNGS:
+        raise ValueError(f"Unknown reference rung {name!r}; " f"expected one of {REFERENCE_RUNGS}")
+
+    if name == "sparse_ngram_ple":
+        token_ids = kwargs.get("token_ids")
+        ngram_indices = kwargs.get("ngram_indices")
+
+        if token_ids is None or ngram_indices is None:
+            raise ValueError("sparse_ngram_ple requires token_ids and ngram_indices")
+
+        return build_sparse_ngram_ple(
+            cfg,
+            token_ids,
+            ngram_indices,
+            seed=seed,
+            layer_idx=layer_idx,
+            row_ids=kwargs.get("row_ids"),
+            row_values=kwargs.get("row_values"),
+        )
+
+    if name == "ple_residual":
+        return ple_residual(cfg, seed=seed, layer_idx=layer_idx)
+
+    if name == "gdn":
+        return gdn(cfg, seed=seed, layer_idx=0 if layer_idx is None else layer_idx)
+
+    if name == "attention":
+        return attention(cfg, seed=seed, layer_idx=3 if layer_idx is None else layer_idx)
+
+    if name == "moe":
+        return moe(cfg, seed=seed)
+
+    if name == "hyper_mix":
+        return hyper_connection(cfg, seed=seed, combine=False)
+
+    if name == "final_mixer":
+        # Separate synthetic weights for the final mixing position.
+        return hyper_connection(cfg, seed=seed + 10_000, combine=False)
+
+    if name == "hyper_inject":
+        return hyper_connection(cfg, seed=seed, combine=True)
+
+    if name == "lm_head":
+        return lm_head(cfg, seed=seed)
+
+    raise AssertionError("Unreachable reference rung")
+
+
+@torch.no_grad()
+def run_reference_rung(name, module, cfg, hidden_states, **kwargs):
+    """Execute a reference stage and return its output."""
+    if name == "sparse_ngram_ple":
+        indices = kwargs.get("ngram_indices")
+        if indices is None:
+            raise ValueError("sparse_ngram_ple requires ngram_indices")
+        return run_sparse_ngram_ple(module, cfg, hidden_states, indices)
+
+    if name == "ple_residual":
+        if "ngram_embeddings" not in kwargs:
+            raise ValueError("ple_residual requires ngram_embeddings")
+        return run_ple_residual(module, cfg, hidden_states, kwargs["ngram_embeddings"])
+
+    if name == "gdn":
+        return run_gdn(module, hidden_states)
+
+    if name == "attention":
+        return run_attention(module, cfg, hidden_states)
+
+    if name == "moe":
+        return run_moe(module, hidden_states, indices=kwargs.get("indices"))
+
+    if name in ("hyper_mix", "final_mixer"):
+        return run_hyper_connection(module, hidden_states)[0]
+
+    if name == "hyper_inject":
+        if "layer_output" not in kwargs:
+            raise ValueError("hyper_inject requires layer_output")
+        return run_hyper_connection(module, hidden_states, kwargs["layer_output"])
+
+    if name == "lm_head":
+        return run_lm_head(module, hidden_states)
+
+    raise ValueError(f"Unknown reference rung: {name}")
+
+
+class SparseTokenEmbedding(torch.nn.Module):
+    """Deterministic token embeddings for only the IDs used by a test.
+
+    This is a lightweight synthetic reference, not a replacement for the
+    pretrained model's embedding weights.
+    """
+
+    def __init__(self, token_ids, hidden_size, seed=0):
+        super().__init__()
+
+        unique_ids = torch.unique(token_ids.detach().cpu().long(), sorted=True)
+        if unique_ids.numel() == 0:
+            raise ValueError("token_ids must not be empty")
+
+        generator = torch.Generator(device="cpu").manual_seed(seed)
+        weights = torch.randn(
+            unique_ids.numel(),
+            hidden_size,
+            generator=generator,
+            dtype=torch.float32,
+        ).to(torch.bfloat16)
+
+        self.register_buffer("token_ids", unique_ids)
+        self.register_buffer("weight", weights)
+
+    def forward(self, input_ids):
+        ids = input_ids.long()
+        flat = ids.reshape(-1).cpu()
+
+        positions = torch.searchsorted(self.token_ids, flat)
+        valid = positions < self.token_ids.numel()
+
+        safe_positions = positions.clamp(max=self.token_ids.numel() - 1)
+        valid &= self.token_ids[safe_positions] == flat
+
+        if not bool(valid.all()):
+            raise ValueError("Input contains token IDs absent from sparse table")
+
+        output = self.weight[safe_positions].reshape(*ids.shape, self.weight.shape[-1])
+        return output.to(device=ids.device)
+
+
+def ple_residual(cfg, seed=0, layer_idx=None):
+    """Build the official HF PLE for an independently supplied decoder residual."""
+    return ple(cfg, seed=seed, layer_idx=layer_idx, lightweight=True)
+
+
+@torch.no_grad()
+def run_ple_residual(module, cfg, residual, ngram_embeddings):
+    """Run HF PLE on a decoder residual, not on token embeddings."""
+    expected_width = cfg.hc_count * cfg.hidden_size
+    if residual.ndim != 3 or residual.shape[-1] != expected_width:
+        raise ValueError("Expected decoder residual [B, T, hc_count * hidden_size]")
+    if ngram_embeddings.shape != (*residual.shape[:2], cfg.ple_embed_dim):
+        raise ValueError("Incorrect N-gram embedding dimensions")
+    return run_ple_with_embeddings(module, residual, ngram_embeddings.float())
+
+
+@torch.no_grad()
+def reference_decode_last(full_sequence_runner, *args, **kwargs):
+    """Return the last-token output of a full causal reference pass.
+
+    This is a decode-position reference, not an incremental-cache test.
+    """
+    output = full_sequence_runner(*args, **kwargs)
+
+    if not isinstance(output, torch.Tensor):
+        raise TypeError("Expected a tensor output from full_sequence_runner")
+
+    if output.ndim != 3 or output.shape[1] < 1:
+        raise ValueError("Expected nonempty [B, T, H] output")
+
+    return output[:, -1:, :]
+
+
+class SparseNGramEmbedding(torch.nn.Module):
+    """Sparse lookup using explicit N-gram row IDs.
+
+    indices: [B, T, K] global row IDs
+    row_ids: [R] sorted or unsorted unique global row IDs
+    row_values: [R, D] BF16-rounded embedding vectors
+
+    Output: [B, T, K * D]
+
+    Hash generation is deliberately external to this reference.
+    """
+
+    def __init__(self, row_ids, row_values):
+        super().__init__()
+
+        if row_ids.ndim != 1:
+            raise ValueError("row_ids must have shape [R]")
+
+        if row_values.ndim != 2:
+            raise ValueError("row_values must have shape [R, D]")
+
+        if row_ids.numel() != row_values.shape[0]:
+            raise ValueError("row_ids and row_values size mismatch")
+
+        if row_ids.numel() == 0:
+            raise ValueError("Sparse N-gram table must not be empty")
+
+        row_ids = row_ids.long()
+        already_sorted = bool(torch.all(row_ids[1:] >= row_ids[:-1]))
+
+        order = None if already_sorted else torch.argsort(row_ids)
+        sorted_ids = row_ids if already_sorted else row_ids[order]
+
+        if torch.unique(sorted_ids).numel() != sorted_ids.numel():
+            raise ValueError("Duplicate N-gram row IDs")
+
+        self.register_buffer("row_ids", sorted_ids)
+        self.register_buffer(
+            "row_values",
+            (row_values if order is None else row_values[order]).to(torch.bfloat16),
+        )
+
+    def forward(self, indices):
+        if indices.ndim != 3:
+            raise ValueError("indices must have shape [B, T, K]")
+
+        batch, seq_len, heads = indices.shape
+
+        flat = indices.long().reshape(-1).to(self.row_ids.device)
+        positions = torch.searchsorted(self.row_ids, flat)
+
+        safe_positions = positions.clamp(max=self.row_ids.numel() - 1)
+
+        valid = positions < self.row_ids.numel()
+        valid &= self.row_ids[safe_positions] == flat
+
+        if not bool(valid.all()):
+            raise ValueError("N-gram index missing from sparse table")
+
+        values = self.row_values[safe_positions]
+
+        return values.reshape(
+            batch,
+            seq_len,
+            heads * self.row_values.shape[-1],
+        ).to(indices.device)
+
+
+def seeded_sparse_ngram_rows(indices, row_width, seed=0):
+    """Create deterministic BF16 rows only for touched N-gram IDs.
+
+    These are synthetic reference weights, not pretrained weights.
+    """
+    if indices.ndim != 3:
+        raise ValueError("indices must have shape [B, T, K]")
+
+    if row_width <= 0:
+        raise ValueError("row_width must be positive")
+
+    row_ids = torch.unique(
+        indices.detach().cpu().long(),
+        sorted=True,
+    )
+
+    generator = torch.Generator(device="cpu").manual_seed(seed)
+
+    row_values = torch.randn(
+        row_ids.numel(),
+        row_width,
+        generator=generator,
+        dtype=torch.float32,
+    ).to(torch.bfloat16)
+
+    return row_ids, row_values
+
+
+def build_sparse_ngram_ple(
+    cfg,
+    token_ids,
+    ngram_indices,
+    seed=0,
+    layer_idx=None,
+    row_ids=None,
+    row_values=None,
+):
+    """Build sparse N-gram lookup and official HF PLE."""
+    if token_ids.ndim != 2 or ngram_indices.ndim != 3:
+        raise ValueError("Incorrect token/N-gram dimensions")
+    if tuple(token_ids.shape) != tuple(ngram_indices.shape[:2]):
+        raise ValueError("Token and N-gram sequence shapes differ")
+
+    heads = ngram_indices.shape[-1]
+    if heads < 1 or cfg.ple_embed_dim % heads:
+        raise ValueError("Invalid N-gram head count")
+    row_width = cfg.ple_embed_dim // heads
+
+    if (row_ids is None) != (row_values is None):
+        raise ValueError("row_ids and row_values must be provided together")
+    if row_ids is None:
+        row_ids, row_values = seeded_sparse_ngram_rows(ngram_indices, row_width, seed=seed)
+    if row_values.shape[-1] != row_width:
+        raise ValueError("Incorrect N-gram row width")
+
+    return torch.nn.ModuleDict(
+        {
+            "ple": ple_residual(cfg, seed=seed, layer_idx=layer_idx),
+            "ngram_lookup": SparseNGramEmbedding(row_ids, row_values),
+        }
+    ).eval()
+
+
+@torch.no_grad()
+def run_sparse_ngram_ple(module, cfg, residual, ngram_indices):
+    """Run sparse N-gram lookup and HF PLE on a decoder residual."""
+    if tuple(residual.shape[:2]) != tuple(ngram_indices.shape[:2]):
+        raise ValueError("Residual and N-gram sequence shapes differ")
+    embeddings = module["ngram_lookup"](ngram_indices)
+    ple_output = run_ple_residual(module["ple"], cfg, residual, embeddings)
+    return embeddings, residual, ple_output
+
+
+def causal_decode_slice(full_output, prefix_length=128):
+    """Extract the next-token reference from a full causal pass.
+
+    This does not execute or verify a stateful incremental cache.
+    """
+    if not isinstance(full_output, torch.Tensor):
+        raise TypeError("Expected tensor output")
+
+    if full_output.ndim != 3:
+        raise ValueError("Expected [B, T, H] output")
+
+    if full_output.shape[1] != prefix_length + 1:
+        raise ValueError("Expected full prefill-plus-decode sequence")
+
+    return full_output[:, prefix_length : prefix_length + 1, :]

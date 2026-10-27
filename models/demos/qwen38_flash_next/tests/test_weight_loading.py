@@ -12,7 +12,13 @@ import torch
 from safetensors.torch import save_file
 
 from models.demos.qwen38_flash_next.tt.qwen4_exp_config import register_qwen4_exp_config
-from models.demos.qwen38_flash_next.tt.weight_mapping import Qwen4ExpCheckpoint, load_qwen4_exp_state_dict
+from models.demos.qwen38_flash_next.tt.weight_mapping import (
+    Qwen4ExpCheckpoint,
+    StateDictCheckpoint,
+    check_weight_coverage,
+    load_qwen4_exp_state_dict,
+    unmapped_tensors,
+)
 
 LM = "model.language_model."
 
@@ -208,3 +214,27 @@ def test_ngram_table_rows_match_hf_concatenated_shards(checkpoint):
     assert (table.num_rows, table.dim, table.rows_per_shard) == (10, 3, 5)
     ids = torch.tensor([[9, 0, 4], [5, 5, 7]])
     assert torch.equal(table[ids], full[ids])
+
+
+def test_weight_coverage_accepts_every_checkpoint_tensor(checkpoint):
+    ckpt = Qwen4ExpCheckpoint(checkpoint)
+    assert unmapped_tensors(ckpt) == []
+    check_weight_coverage(ckpt)
+
+
+def test_weight_coverage_fails_loudly_on_unmapped_tensor(checkpoint, expect_error):
+    ckpt = Qwen4ExpCheckpoint(checkpoint)
+    ckpt._layers[0]["layers.0.mlp.renamed_gate.weight"] = f"{LM}layers.0.mlp.renamed_gate.weight"
+    with expect_error(ValueError, "layers.0.mlp.renamed_gate.weight"):
+        check_weight_coverage(ckpt)
+
+
+def test_state_dict_checkpoint_matches_lazy_checkpoint(checkpoint):
+    ckpt = Qwen4ExpCheckpoint(checkpoint)
+    sd = load_qwen4_exp_state_dict(checkpoint, include_ngram_table=True)
+    mem = StateDictCheckpoint(sd)
+    assert sorted(mem.globals()) == sorted(ckpt.globals())
+    assert mem.layer_indices == ckpt.layer_indices
+    for i in ckpt.layer_indices:
+        assert sorted(mem.layer(i)) == sorted(ckpt.layer(i))
+    torch.testing.assert_close(mem.ngram_table(), torch.cat(NGRAM_SHARDS), rtol=0, atol=0)

@@ -18,6 +18,7 @@ Layout (same scheme as models/demos/gpt_oss/tt/experts_throughput):
 forward(x): x [1, 1, N, H] TILE (N tokens of this row) -> [1, 1, N, H] TILE, replicated on the row.
 """
 import functools
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -88,6 +89,12 @@ class Qwen38MoE:
         cache_dir: device-weight cache directory (e.g. args.layer_cache_dir(i) / "mlp")."""
         self.mesh = mesh
         self.cfg = cfg
+
+        # Select routing implementation once, before TTNN trace capture.
+        self._use_multicore_router = os.environ.get("TT_QWEN38_MULTICORE_ROUTER") == "1" and cfg.top_k == 10
+        self._select_router_logits = (
+            self._select_router_logits_multicore if self._use_multicore_router else self._select_router_logits_standard
+        )
         rows, cols = mesh.shape
         nd = rows * cols
         if cfg.n_experts % nd != 0:
@@ -166,6 +173,85 @@ class Qwen38MoE:
         self.mapping = expert_mapping(mesh, cfg.n_experts)
 
     # ------------------------------------------------------------------------------------------ router
+
+    def _select_router_logits_multicore(self, logits):
+        """Select experts using standard or experimental multicore TopK."""
+        bf16 = ttnn.typecast(
+            logits,
+            ttnn.bfloat16,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+        )
+
+        row_major = ttnn.to_layout(
+            bf16,
+            ttnn.ROW_MAJOR_LAYOUT,
+        )
+
+        indices16 = ttnn.experimental.topk_large_indices(
+            row_major,
+            k=16,
+        )
+
+        # Shape follows the benchmark's [1, 1, N, E] convention.
+        shape = logits.shape
+        n = int(shape[-2])
+
+        indices10 = ttnn.slice(
+            indices16,
+            (0, 0, 0, 0),
+            (1, 1, n, 10),
+        )
+
+        indices_tiled = ttnn.to_layout(
+            indices10,
+            ttnn.TILE_LAYOUT,
+        )
+
+        # Recover original FP32 logits, preserving routing precision.
+        selected10 = ttnn.gather(
+            logits,
+            dim=-1,
+            index=indices_tiled,
+        )
+
+        ttnn.deallocate(bf16)
+        ttnn.deallocate(row_major)
+        ttnn.deallocate(indices16)
+        ttnn.deallocate(indices_tiled)
+
+        # Convert expert indices to uint16 for all_to_all_dispatch.
+        indices10_u16 = ttnn.typecast(indices10, ttnn.uint16)
+        ttnn.deallocate(indices10)
+        return indices10_u16, selected10
+
+    def _select_router_logits_standard(self, logits):
+        """Select experts with BF16 TopK and recover original FP32 logits."""
+        logits_bf16 = ttnn.typecast(
+            logits,
+            ttnn.bfloat16,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+        )
+
+        values, indices = ttnn.topk(
+            logits_bf16,
+            k=self.cfg.top_k,
+            dim=-1,
+            largest=True,
+            sorted=True,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+        )
+
+        selected = ttnn.gather(
+            logits,
+            dim=-1,
+            index=indices,
+        )
+
+        ttnn.deallocate(logits_bf16)
+        ttnn.deallocate(values)
+
+        return indices, selected
+
     def route(self, x):
         """x [1,1,N,H] -> (indices [1,1,N,k] uint16, weights [1,1,N,k] bf16), HF softmax/top-k/renorm."""
         cfg = self.cfg
@@ -173,13 +259,9 @@ class Qwen38MoE:
         if cfg.norm_topk_prob:
             # softmax -> top-k -> renormalise == top-k on the logits -> softmax over the k kept logits
             # (the full-softmax denominator cancels); avoids a softmax over all E experts.
-            # topk only takes bf16, so it picks the experts; the weights come from the fp32 logits of the
-            # picked experts (bf16 logits of magnitude ~4-8 are off by up to ~0.016, i.e. ~3% in a weight).
-            logits_bf16 = ttnn.typecast(logits, ttnn.bfloat16)
-            values, indices = ttnn.topk(logits_bf16, k=cfg.top_k, dim=-1, largest=True, sorted=True)
-            ttnn.deallocate(logits_bf16)
-            ttnn.deallocate(values)
-            kept = ttnn.gather(logits, dim=-1, index=indices)
+            # BF16 TopK selects experts. Both standard and multicore paths
+            # recover original FP32 logits before routing-weight softmax.
+            indices, kept = self._select_router_logits(logits)
             ttnn.deallocate(logits)
             weights_fp32 = ttnn.softmax(kept, dim=-1, numeric_stable=True, compute_kernel_config=COMPUTE_SOFTMAX_FP32)
             ttnn.deallocate(kept)
