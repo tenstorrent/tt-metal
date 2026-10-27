@@ -32,6 +32,10 @@ from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
 COMPUTE_HIFI4 = ttnn.WormholeComputeKernelConfig(
     math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=PACKER_L1_ACC
 )
+# Dropped positions in the decode mask. SDPA decode returns zeros when a run of its 128-position k-chunks is all
+# -inf (e.g. past the position when the cache is longer than the sequence, or long dropped spans), so the decode
+# mask uses the most negative finite bf16, like the upstream sdpa_decode tests (finfo.min); exp still gives 0.
+DECODE_MASKED = float(torch.finfo(torch.bfloat16).min)
 
 
 @dataclass(frozen=True)
@@ -302,7 +306,7 @@ class Qwen38QSAIndexer:
     def forward_decode(self, x, pos=None):
         """One new token per call, at the next position p (after forward_prefill or earlier decode steps).
         x [1, 1, 1, H] TILE -> additive mask row [1, 1, 1, S] over the key-cache positions (S from reset_state:
-        0 for the tokens p may see, -inf otherwise), or None while p sees at most block_topk complete blocks.
+        0 for the tokens p may see, DECODE_MASKED otherwise), or None while p sees at most block_topk complete blocks.
         pos: the caller's position for this token (e.g. the one it writes the attention KV cache at); it must equal p,
         so that the selection and the KV cache never refer to different positions.
 
@@ -366,4 +370,4 @@ class Qwen38QSAIndexer:
         if width * r < S:
             kept = ttnn.pad(kept, ((0, 0), (0, 0), (0, 0), (0, S - width * r)), value=0.0)
         kept = ttnn.add(kept, put(tail.float()))
-        return ttnn.where(kept, 0.0, float("-inf"))
+        return ttnn.where(kept, 0.0, DECODE_MASKED)
