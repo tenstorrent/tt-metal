@@ -9,7 +9,7 @@ get() { sed -n "s/^$1=//p" "$S" | head -1; }
 WD=$(get WORKDIR); ENV=$(get ENV); TO=$(get TIMEOUT); CMD=$(get CMD); NEEDS=$(get NEEDS); TASK=$(get TASK)
 [ "$TO" -le 600 ] || { echo "TIMEOUT $TO over 600"; exit 2; }
 [ -e $P/state/user-backup-done ] || { echo "device work stopped (user #360): no state/user-backup-done"; exit 75; }
-[ -z "$TTP_NO_DEVICE" ] || { echo "TTP_NO_DEVICE set: this task holds no device"; exit 75; }
+[ "${TTP_NO_DEVICE:-0}" != 1 ] || { echo "TTP_NO_DEVICE=1: this task holds no device"; exit 75; }
 $R/bin/fasth3-box-health blx04
 if tt-device-mcp status 2>&1 | sed -n '/^RUNNING/,/^RECENT/p' | grep -q smarton; then
   echo "a smarton job is already running or queued on blx04"; exit 75
