@@ -12,7 +12,9 @@ gb=$(timeout 120 du -sxBG /home/smarton/fasth3/data | cut -f1 | tr -dc 0-9); [ "
 source /home/smarton/fasth3/tt-metal/python_env/bin/activate
 export LD_LIBRARY_PATH=$W/build_Release/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 export TT_METAL_HOME=$W PYTHONPATH=$W:$W/ttnn:$W/tools:$R/plug PYTHONDONTWRITEBYTECODE=1 TMPDIR=$R/tmp HF_HUB_OFFLINE=1
-export TT_METAL_CACHE=$R/jit TT_DIT_CACHE_DIR=$R/cache
+export TT_METAL_CACHE=$R/jit
+# no TT_DIT_CACHE_DIR: the DiT cache write fails on this checkout ("parameter has no data", jobs 356/379/395/401); run511 runs uncached and passes
+unset TT_DIT_CACHE_DIR
 export LTX_VERSION=2.5 LTX25_DIFFVAE=0 RUN_VBENCH=0 RUN_CLIP=0 LTX25_ROOT=$L
 # ltx-rt VAE loaders read only vae.-prefixed keys; use the prefixed copy stage554 makes (job 316 failed on the bare file)
 export LTX25_VIDEO_VAE=/home/smarton/fasth3/data/t511/vae/ltx-2.5-video-vae-conv-bf16-vaeprefix.safetensors
@@ -29,7 +31,7 @@ for f in $W/ttnn/ttnn/_ttnn.so $W/build_Release/lib/_ttnncpp.so $T $R/plug/plug4
 rc=0
 for ARM in old new; do
   OUT=$R/out_$ARM; [ -e $OUT/ARM_OK ] && { echo "[t503] arm $ARM already done"; continue; }
-  left=$((END - $(date +%s))); [ $left -ge 60 ] || { echo "[t503] no time left for arm $ARM"; rc=7; break; }
+  left=$((END - $(date +%s))); [ $left -ge 520 ] || { echo "[t503] no time left for arm $ARM (uncached arm needs ~420-500 s; next job runs it)"; rc=7; break; }
   rm -rf $OUT; mkdir -p $OUT; cd $OUT || exit 3
   export T498_EMB_DIR=$OUT LTX_OUT_DIR=$OUT
   [ $ARM = new ] && export LTX25_TEXT_ENCODER_PATH=/home/smarton/fasth3/data/te0817/text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors
