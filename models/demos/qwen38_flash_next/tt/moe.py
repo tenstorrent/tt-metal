@@ -76,6 +76,23 @@ def down_program_config(n, m, inter, hidden, device_grid):
     )
 
 
+# Tilize of the combine output [k, 1, N, H]: as a 4D tensor it walks the k slots one after another (about k times one
+# slot); as one [1, 1, k*N, H] matrix it also splits over rows. Measured on Galaxy (k 10, H 2560), output
+# bit-identical: 125 -> 42 us at N=32 tokens per row, 249 -> 86 us at 128, 378 -> 121 us at 256; at 512 the 4D
+# tilize is faster (136 vs 186 us), so larger N keeps it.
+FLAT_TILIZE_MAX_TOKENS_PER_ROW = 256  # largest N measured where the flat tilize wins
+
+
+def tilize_combine_output(combined):
+    """ROW_MAJOR combine output [k, 1, N, H] -> TILE. Tilized as one [1, 1, k*N, H] matrix when each slot fills whole
+    tile rows (the reshapes are then views) and N is in the range where that is faster."""
+    k, _, n, hidden = combined.shape
+    if n % ttnn.TILE_SIZE != 0 or n > FLAT_TILIZE_MAX_TOKENS_PER_ROW:
+        return ttnn.to_layout(combined, ttnn.TILE_LAYOUT)
+    flat = ttnn.to_layout(ttnn.reshape(combined, (1, 1, k * n, hidden)), ttnn.TILE_LAYOUT)
+    return ttnn.reshape(flat, (k, 1, n, hidden))
+
+
 @dataclass(frozen=True)
 class MoEConfig:
     hidden: int
@@ -381,7 +398,7 @@ class Qwen38MoE:
         )  # [k, 1, N, H]: slot j holds expert idx[j]'s output if that expert lives on this column, else 0
         ttnn.deallocate(out)
         ttnn.deallocate(metadata)
-        combined = ttnn.to_layout(combined, ttnn.TILE_LAYOUT)
+        combined = tilize_combine_output(combined)
 
         w = ttnn.to_layout(weights, ttnn.ROW_MAJOR_LAYOUT)
         w = ttnn.permute(ttnn.reshape(w, (1, 1, n, k)), (3, 1, 2, 0))  # [k, 1, N, 1]
