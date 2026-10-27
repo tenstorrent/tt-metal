@@ -79,3 +79,14 @@
 - Next on wake: if rc=0, compare prompt-embedding PCC (out_old vs out_new emb), then PSNR of the mp4s and the t3s frames;
   md5 must differ across arms (memory: identical md5 = invalid A/B). If any job failed: quote last 20 lines + first error line
   of out_*/run.log; tray drop or broker degrade -> ttp note --to tt-buddy (job id, PDT), hand off blocked on blx04 health.
+
+## 2026-10-27 02:10 PDT (run 2154)
+- Chain run 2143 failed: blx04 broker job 316 (00:13-00:21 PDT), arm old, rc=1, not a device fault (post-job health
+  gate all green). First error: `ValueError: missing Torch state keys: conv_in.weight, ... per_channel_mean, per_channel_std`.
+  run503.sh pointed LTX25_VIDEO_VAE at the bare conv VAE (keys decoder./encoder.); ltx-rt loaders want vae.-prefixed keys.
+  Jobs 323/331/353 were run503's own last_fail guard (exit 9), so the retries were useless.
+- Fix (root commit 2dfb09faa84): run503.sh + spec use ~/fasth3/data/t511/vae/ltx-2.5-video-vae-conv-bf16-vaeprefix.safetensors
+  (stage554 makes it). Moved aside last_fail, out_old, chain503.state/log (*.job316). blx04 health passed.
+- Relaunched chain503 (ttp detach --resumable, run 2154): job 356 submitted 02:08 PDT.
+- Next on wake: read ~/fasth3/data/t503/out_{old,new}/run.log; PCC via tt-project/t498/cmp498.py style; then stills.
+  If a retry exits 9 again, read last_fail before resubmitting.
