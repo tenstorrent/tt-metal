@@ -52,7 +52,6 @@ constexpr auto kPartialOutCbIndex = tt::CBIndex::c_18;
 constexpr auto kPartialAlphaCbIndex = tt::CBIndex::c_19;
 
 const std::string kSplitUnitsDefKey = "SPLIT_UNITS";
-constexpr uint32_t kNumSemaphores = 4U;  // mergers per core, see kMaxMergersPerCore
 
 const std::string kReturnIntermediates = "RETURN_INTERMEDIATES";
 const std::string kUseAttnMaskDefKey = "USE_ATTN_MASK";
@@ -285,9 +284,9 @@ tt::tt_metal::ProgramDescriptor describe_program(
                     tt::tt_metal::DataType::FLOAT32, tt::tt_metal::Layout::TILE, query.memory_config())),
             device);
     }
-    // The mergers' semaphores: ids 0..kNumSemaphores-1 on every core with work.
+    // The mergers' semaphores: ids 0..kMaxMergersPerCore-1 on every core with work.
     std::vector<uint32_t> semaphore_ids;
-    for (uint32_t i = 0; i < kNumSemaphores; ++i) {
+    for (uint32_t i = 0; i < kMaxMergersPerCore; ++i) {
         desc.semaphores.push_back(make_semaphore_descriptor(i, all_cores));
         semaphore_ids.push_back(i);
     }
