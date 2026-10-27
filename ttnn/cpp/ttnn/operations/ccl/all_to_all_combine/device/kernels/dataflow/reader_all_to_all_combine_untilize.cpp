@@ -50,10 +50,12 @@ void build_local_expert_table(const uint32_t mapping_l1_addr, uint8_t* lut) {
 }
 
 // Marks the blocks of tokens [first_token, last_token) that hold a row all_to_all_combine will read, i.e. a (token,
-// local expert) pair some k of the token selected, in this planner's hit map segment.
+// local expert) pair some k of the token selected, in this planner's hit map segment. The metadata of these tokens is
+// at metadata_l1_addr, read from first_token on; the planner's token slice starts at planner_first_token.
 template <typename Map, uint32_t TileHeight, uint32_t K, uint32_t NumExperts, typename Pages>
 void mark_hit_blocks(
     const uint32_t metadata_l1_addr,
+    const uint32_t planner_first_token,
     const uint32_t first_token,
     const uint32_t last_token,
     const uint8_t* lut,
@@ -61,7 +63,7 @@ void mark_hit_blocks(
     for (uint32_t token = first_token; token < last_token; ++token) {
         auto metadata_ptr =
             reinterpret_cast<const tt_l1_ptr uint16_t*>(metadata_l1_addr + Pages::page_l1_offset(token - first_token));
-        const uint32_t local_token_block = (token - first_token) / TileHeight;
+        const uint32_t local_token_block = (token - planner_first_token) / TileHeight;
         for (uint32_t k = 0; k < K; ++k) {
             const uint16_t expert = metadata_ptr[k];
             const uint8_t slot = expert < NumExperts ? lut[expert] : NOT_LOCAL;
@@ -100,7 +102,8 @@ void kernel_main() {
     constexpr uint32_t tile_size_bytes = get_compile_time_arg_val(20);
     constexpr uint32_t num_cores = get_compile_time_arg_val(21);
     constexpr uint32_t plan_ready_semaphore_id = get_compile_time_arg_val(22);
-    constexpr auto input_args = TensorAccessorArgs<23>();
+    constexpr uint32_t metadata_pages_per_read = get_compile_time_arg_val(23);
+    constexpr auto input_args = TensorAccessorArgs<24>();
     constexpr auto mapping_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
     constexpr auto metadata_args = TensorAccessorArgs<mapping_args.next_compile_time_args_offset()>();
 
@@ -115,7 +118,7 @@ void kernel_main() {
     using MetadataPages = detail::BankedPages<
         num_dram_banks,
         aligned_metadata_page_size_bytes,
-        (tokens_per_planner + num_dram_banks - 1) / num_dram_banks>;
+        (metadata_pages_per_read + num_dram_banks - 1) / num_dram_banks>;
     constexpr uint32_t chunk_tiles = tiles_per_row / num_chunks;
     constexpr uint32_t sub_blocks_per_chunk = chunk_tiles / block_ct_dim;
     static_assert(num_local_experts < detail::NOT_LOCAL, "expert slots must fit the uint8 lookup table");
@@ -159,7 +162,6 @@ void kernel_main() {
         const uint32_t first_token = core_idx * tokens_per_planner;
         const uint32_t last_token = std::min(first_token + tokens_per_planner, tokens);
         MappingPages::read(mapping_addrgen, mapping_cb.get_write_ptr(), 0, num_experts);
-        MetadataPages::read(metadata_addrgen, metadata_cb.get_write_ptr(), first_token, last_token);
         detail::build_local_expert_table<linearized_mesh_coord, num_experts, num_local_experts, MappingPages>(
             mapping_cb.get_write_ptr(), expert_lut);
 
@@ -168,8 +170,13 @@ void kernel_main() {
         for (uint32_t i = 0; i < segment_bytes; ++i) {
             segment[i] = 0;
         }
-        detail::mark_hit_blocks<Map, tile_height, selected_experts_k, num_experts, MetadataPages>(
-            metadata_cb.get_write_ptr(), first_token, last_token, expert_lut, segment);
+        // The metadata scratch holds metadata_pages_per_read pages: read the slice in batches of that many tokens.
+        for (uint32_t batch_first = first_token; batch_first < last_token; batch_first += metadata_pages_per_read) {
+            const uint32_t batch_last = std::min(batch_first + metadata_pages_per_read, last_token);
+            MetadataPages::read(metadata_addrgen, metadata_cb.get_write_ptr(), batch_first, batch_last);
+            detail::mark_hit_blocks<Map, tile_height, selected_experts_k, num_experts, MetadataPages>(
+                metadata_cb.get_write_ptr(), first_token, batch_first, batch_last, expert_lut, segment);
+        }
 
         if (num_mcast_dests > 0) {
             noc_async_write_multicast(

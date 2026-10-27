@@ -42,15 +42,18 @@ def hit_rows(metadata, device_idx, experts_per_device):
     return sorted(rows)
 
 
-# Batches per device and tokens per batch per device, as a function of the dispatch group size.
+# Batches per device, tokens per batch per device as a function of the dispatch group size, and hidden size.
 TOKEN_CASES = {
     # 1 token per device leaves the token count of the dispatch group below 32 (padded last tile row).
-    "padded": (1, lambda group_size: 1),
-    "full_tiles": (1, lambda group_size: 32),
+    "padded": (1, lambda group_size: 1, HIDDEN),
+    "full_tiles": (1, lambda group_size: 32, HIDDEN),
     # 40 tokens per group: 2 token blocks, so 2 planners, the second with a partial block of 8 tokens.
-    "multi_planner_partial": (1, lambda group_size: 40 // group_size),
+    "multi_planner_partial": (1, lambda group_size: 40 // group_size, HIDDEN),
     # B > 1; the op needs whole tiles per batch when B > 1.
-    "batched": (2, lambda group_size: 32),
+    "batched": (2, lambda group_size: 32, HIDDEN),
+    # 4104 tokens per group: 129 token blocks, so 3 planners of 1376 tokens, each reading its metadata in several
+    # batches, the last planner ending in a partial block. A narrow row (5 tiles) keeps the host tensors small.
+    "long": (1, lambda group_size: 4104 // group_size, 5 * 32),
 }
 
 
@@ -62,6 +65,7 @@ def run_round(
     select_experts_k,
     batches_per_device,
     seq_per_device,
+    hidden,
     num_width_chunks,
     seed,
 ):
@@ -74,7 +78,7 @@ def run_round(
     tokens = batch * seq
     gen = torch.Generator().manual_seed(seed)
 
-    x = torch.randn(group_size * batches_per_device, 1, seq_per_device, HIDDEN, generator=gen).to(torch.bfloat16)
+    x = torch.randn(group_size * batches_per_device, 1, seq_per_device, hidden, generator=gen).to(torch.bfloat16)
     # Distinct top-k experts per token.
     indices = torch.rand(group_size * batches_per_device, 1, seq_per_device, experts, generator=gen).argsort(dim=-1)
     indices = indices[..., :select_experts_k].to(torch.int32)
@@ -91,7 +95,7 @@ def run_round(
     ttnn.deallocate(dispatched)
 
     # A different expert output on every device, so a row read from the wrong place cannot match by accident.
-    expert_out_host = torch.randn(num_devices * experts_per_device, batch, seq, HIDDEN, generator=gen).to(
+    expert_out_host = torch.randn(num_devices * experts_per_device, batch, seq, hidden, generator=gen).to(
         torch.bfloat16
     )
     expert_out = ttnn.from_torch(
@@ -105,7 +109,7 @@ def run_round(
 
     untilized = ttnn.all_to_all_combine_untilize(expert_out, metadata, mapping, num_width_chunks=num_width_chunks)
     assert untilized.layout == ttnn.ROW_MAJOR_LAYOUT
-    assert tuple(untilized.shape) == (experts_per_device, batch, seq, HIDDEN)
+    assert tuple(untilized.shape) == (experts_per_device, batch, seq, hidden)
 
     metadata_per_device = [
         ttnn.to_torch(t).reshape(tokens, select_experts_k) for t in ttnn.get_device_tensors(metadata)
@@ -114,8 +118,8 @@ def run_round(
     for d in range(num_devices):
         rows = hit_rows(metadata_per_device[d], d, experts_per_device)
         assert rows, f"seed {seed} device {d}: no hit rows, the routing does not exercise the op"
-        expected = expert_out_host[d * experts_per_device : (d + 1) * experts_per_device].reshape(-1, HIDDEN)
-        got = ttnn.to_torch(untilized_per_device[d]).reshape(-1, HIDDEN)
+        expected = expert_out_host[d * experts_per_device : (d + 1) * experts_per_device].reshape(-1, hidden)
+        got = ttnn.to_torch(untilized_per_device[d]).reshape(-1, hidden)
         mismatched = [r for r in rows if not torch.equal(got[r], expected[r])]
         assert (
             not mismatched
@@ -165,7 +169,7 @@ def test_all_to_all_combine_untilize(
     bh_2d_mesh_device.clear_program_cache()
     mesh_device = bh_2d_mesh_device.create_submesh(ttnn.MeshShape(mesh_shape))
     num_devices = mesh_device.get_num_devices()
-    batches_per_device, seq_per_device_of = TOKEN_CASES[token_case]
+    batches_per_device, seq_per_device_of, hidden = TOKEN_CASES[token_case]
     seq_per_device = seq_per_device_of(mesh_shape[axis])
 
     mapping = ttnn.from_torch(
@@ -176,7 +180,16 @@ def test_all_to_all_combine_untilize(
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
         mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
     )
-    args = (mesh_device, axis, mapping, experts_per_device, select_experts_k, batches_per_device, seq_per_device)
+    args = (
+        mesh_device,
+        axis,
+        mapping,
+        experts_per_device,
+        select_experts_k,
+        batches_per_device,
+        seq_per_device,
+        hidden,
+    )
     first_round = run_round(*args, num_width_chunks, seed=0)
     cache_entries = mesh_device.num_program_cache_entries()
     assert cache_entries > 0, "program cache is off, the second round would not exercise the cache-hit path"

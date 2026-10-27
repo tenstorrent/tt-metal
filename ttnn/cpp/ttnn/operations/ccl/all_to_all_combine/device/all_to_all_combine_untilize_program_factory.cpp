@@ -27,6 +27,9 @@ constexpr uint32_t MAX_PACK_UNTILIZE_BLOCK_TILES = 8;
 constexpr uint32_t MAX_PLANNERS = 8;
 // Untilized rows in flight from compute to writer, in units.
 constexpr uint32_t OUT_CB_UNITS = 2;
+// L1 a planner uses for the metadata pages of one read; it reads its token slice in batches of this size, so the
+// scratch does not grow with the token count.
+constexpr uint32_t METADATA_READ_BATCH_BYTES = 16 * 1024;
 
 tt::tt_metal::CBDescriptor make_cb(
     const CoreRangeSet& cores, tt::CBIndex cb_id, tt::DataFormat format, uint32_t page_size, uint32_t num_pages) {
@@ -101,6 +104,8 @@ tt::tt_metal::ProgramDescriptor build_untilize_program_descriptor(
         --num_planners;
     }
     const uint32_t tokens_per_planner = (token_blocks / num_planners) * TILE_HEIGHT;
+    const uint32_t metadata_pages_per_read =
+        std::clamp(METADATA_READ_BATCH_BYTES / aligned_metadata_page_size_bytes, 1u, tokens_per_planner);
     const uint32_t segment_bytes =
         tt::align((token_blocks / num_planners) * experts_per_device * sizeof(uint8_t), l1_alignment);
 
@@ -115,8 +120,9 @@ tt::tt_metal::ProgramDescriptor build_untilize_program_descriptor(
     constexpr auto hit_map_cb_id = tt::CBIndex::c_5;
     constexpr auto unit_count_cb_id = tt::CBIndex::c_6;
 
-    // One chunk of tiles, at least two sub-blocks, so the reader can fetch the next sub-block while compute packs.
-    const uint32_t in_cb_tiles = std::max(chunk_tiles, 2 * block_ct_dim);
+    // Two sub-blocks: the reader fetches the next sub-block while compute packs this one. The kernels stream a chunk
+    // through it one sub-block at a time, so it does not grow with the chunk width.
+    const uint32_t in_cb_tiles = 2 * block_ct_dim;
     desc.cbs.push_back(make_cb(core_grid, in_cb_id, input_data_format, tile_size_bytes, in_cb_tiles));
     desc.cbs.push_back(
         make_cb(core_grid, out_cb_id, input_data_format, chunk_row_size_bytes, OUT_CB_UNITS * TILE_HEIGHT));
@@ -133,7 +139,7 @@ tt::tt_metal::ProgramDescriptor build_untilize_program_descriptor(
         metadata_cb_id,
         datatype_to_dataformat_converter(metadata_tensor.dtype()),
         aligned_metadata_page_size_bytes,
-        tt::round_up(tokens_per_planner, num_dram_banks)));
+        tt::round_up(metadata_pages_per_read, num_dram_banks)));
     desc.cbs.push_back(make_cb(core_grid, hit_map_cb_id, tt::DataFormat::UInt8, num_planners * segment_bytes, 1));
     desc.cbs.push_back(make_cb(core_grid, unit_count_cb_id, tt::DataFormat::UInt32, l1_alignment, 1));
 
@@ -168,6 +174,7 @@ tt::tt_metal::ProgramDescriptor build_untilize_program_descriptor(
         tile_size_bytes,
         num_cores,
         plan_ready_semaphore_id,
+        metadata_pages_per_read,
     };
     TensorAccessorArgs(input_tensor.buffer()).append_to(reader_compile_time_args);
     TensorAccessorArgs(mapping_tensor.buffer()).append_to(reader_compile_time_args);
