@@ -59,6 +59,7 @@ from tests.nightly.t3000.ccl.test_all_to_all_dispatch import (
 @pytest.mark.parametrize("num_links", [1])
 @pytest.mark.parametrize("topology", [ttnn.Topology.Linear])
 @pytest.mark.parametrize("dtype", [ttnn.bfloat16])
+@pytest.mark.parametrize("fast_metadata_scan", [False, True], ids=["default_scan", "fast_scan"])
 def test_all_to_all_combine_trace(
     bh_1d_mesh_device,
     mesh_shape,
@@ -77,6 +78,7 @@ def test_all_to_all_combine_trace(
     dtype,
     input_memory_config,
     output_memory_config,
+    fast_metadata_scan,
 ):
     validate_test(num_devices, topology, bh_1d_mesh_device.shape, cluster_axis)
     batch = batches_per_device * num_devices
@@ -101,6 +103,7 @@ def test_all_to_all_combine_trace(
         topology,
         input_memory_config,
         output_memory_config,
+        fast_metadata_scan=fast_metadata_scan,
     )
 
 
@@ -149,6 +152,7 @@ def test_all_to_all_combine_trace(
 @pytest.mark.parametrize("input_memory_config", [ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG], ids=["dram", "l1"])
 @pytest.mark.parametrize("output_memory_config", [ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG], ids=["dram", "l1"])
 @pytest.mark.parametrize("dtype", [ttnn.bfloat16])
+@pytest.mark.parametrize("fast_metadata_scan", [False, True], ids=["default_scan", "fast_scan"])
 @pytest.mark.skip(
     reason="[CI] Tracked in issue #45493: outputs all-zeros (AssertionError: Equal check failed k=0,b=0,s=0 test_tensor=[0,0,...]) across all parametrizations, failing deterministically on main"
 )
@@ -171,6 +175,7 @@ def test_all_to_all_combine_no_trace(
     topology,
     dtype,
     test_skew,
+    fast_metadata_scan,
 ):
     validate_test(num_devices, topology, bh_1d_mesh_device.shape, axis)
     devices = mesh_shape[0] * mesh_shape[1]
@@ -197,4 +202,5 @@ def test_all_to_all_combine_no_trace(
         input_memory_config=input_memory_config,
         output_memory_config=output_memory_config,
         test_skew=test_skew,
+        fast_metadata_scan=fast_metadata_scan,
     )

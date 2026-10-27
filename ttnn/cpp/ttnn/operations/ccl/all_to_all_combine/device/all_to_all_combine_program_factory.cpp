@@ -80,11 +80,16 @@ tt::tt_metal::ProgramDescriptor build_combine_program_descriptor(
     const auto l1_alignment = hal::get_l1_alignment();
     const auto dram_alignment = hal::get_dram_alignment();
 
+    // Opt-in reader / writer pair that scans the metadata in batches and hands each hit to the writer; the default
+    // pair is kept unchanged for the models that share this op.
+    const bool fast_metadata_scan = operation_attributes.fast_metadata_scan;
+
     const auto aligned_input_page_size_bytes = tt::align(input_page_size_bytes, input_is_dram? dram_alignment:l1_alignment);
-    // The reader packs several mapping / metadata pages per read into L1, so pages read from DRAM keep the DRAM
-    // alignment of their source.
+    // The fast-scan reader packs several mapping / metadata pages per read into L1, so pages read from DRAM keep the
+    // DRAM alignment of their source.
     const auto read_alignment = [&](const Tensor& t) {
-        return t.buffer()->buffer_type() == BufferType::DRAM ? std::max(l1_alignment, dram_alignment) : l1_alignment;
+        const bool keeps_dram_alignment = fast_metadata_scan && t.buffer()->buffer_type() == BufferType::DRAM;
+        return keeps_dram_alignment ? std::max(l1_alignment, dram_alignment) : l1_alignment;
     };
     const auto aligned_mapping_page_size_bytes = tt::align(mapping_page_size_bytes, read_alignment(mapping_tensor));
     const auto aligned_metadata_page_size_bytes = tt::align(metadata_page_size_bytes, read_alignment(metadata_tensor));
@@ -95,10 +100,14 @@ tt::tt_metal::ProgramDescriptor build_combine_program_descriptor(
 
     // Expert-output rows in flight from the reader to the writer (one per (token, k) hit).
     const uint32_t buffering_factor = experts_per_device;
-    // Mapping and metadata pages the reader fetches per NOC read barrier, fewer for pages over 256 B to bound L1 use.
+    // Mapping and metadata pages the fast-scan reader fetches per NOC read barrier, fewer for pages over 256 B to
+    // bound L1 use. The default reader fetches one page at a time.
     constexpr uint32_t max_pages_per_read = 64;
     constexpr uint32_t read_batch_budget_bytes = max_pages_per_read * 256;
     const auto pages_per_read = [&](uint32_t aligned_page_size_bytes) {
+        if (!fast_metadata_scan) {
+            return 1u;
+        }
         return std::clamp<uint32_t>(read_batch_budget_bytes / aligned_page_size_bytes, 1, max_pages_per_read);
     };
     const uint32_t mapping_pages_per_read = pages_per_read(aligned_mapping_page_size_bytes);
@@ -144,22 +153,39 @@ tt::tt_metal::ProgramDescriptor build_combine_program_descriptor(
         }}},
     });
 
-    // expert -> local slot lookup table, one uint8 per expert (reader scratch)
-    constexpr auto expert_lut_cb_id = tt::CBIndex::c_2;
-    TT_FATAL(
-        experts_per_device < std::numeric_limits<uint8_t>::max(),
-        "{} experts per device do not fit the uint8 expert lookup table",
-        experts_per_device);
-    const auto aligned_expert_lut_size_bytes = tt::align(experts * sizeof(uint8_t), l1_alignment);
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = aligned_expert_lut_size_bytes,
-        .core_ranges = sender_core_grid,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(expert_lut_cb_id),
-            .data_format = tt::DataFormat::UInt8,
-            .page_size = aligned_expert_lut_size_bytes,
-        }}},
-    });
+    // fast scan: expert -> local slot lookup table, one uint8 per expert (reader scratch)
+    // default: indices of this device's experts, one uint16 each (shared by the reader and the writer)
+    constexpr auto local_experts_cb_id = tt::CBIndex::c_2;
+    if (fast_metadata_scan) {
+        TT_FATAL(
+            experts_per_device < std::numeric_limits<uint8_t>::max(),
+            "{} experts per device do not fit the uint8 expert lookup table",
+            experts_per_device);
+        const auto aligned_expert_lut_size_bytes = tt::align(experts * sizeof(uint8_t), l1_alignment);
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = aligned_expert_lut_size_bytes,
+            .core_ranges = sender_core_grid,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = static_cast<uint8_t>(local_experts_cb_id),
+                .data_format = tt::DataFormat::UInt8,
+                .page_size = aligned_expert_lut_size_bytes,
+            }}},
+        });
+    } else {
+        using local_experts_t = uint16_t;
+        const auto aligned_local_expert_page_size_bytes =
+            tt::align(experts_per_device * sizeof(local_experts_t), l1_alignment);
+        const auto local_experts_dataformat = datatype_to_dataformat_converter(convert_to_data_type<local_experts_t>());
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = aligned_local_expert_page_size_bytes,
+            .core_ranges = sender_core_grid,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = static_cast<uint8_t>(local_experts_cb_id),
+                .data_format = local_experts_dataformat,
+                .page_size = aligned_local_expert_page_size_bytes,
+            }}},
+        });
+    }
 
     // metadata pages of one read batch (reader scratch)
     constexpr auto metadata_cb_id = tt::CBIndex::c_3;
@@ -187,42 +213,64 @@ tt::tt_metal::ProgramDescriptor build_combine_program_descriptor(
         }}},
     });
 
-    // (token, k) record per hit, from the reader to the writer; same depth as data_cb
+    // fast scan only: (token, k) record per hit, from the reader to the writer; same depth as data_cb
     constexpr auto hits_cb_id = tt::CBIndex::c_5;
-    const auto hit_record_size_bytes = tt::align(2 * sizeof(uint32_t), l1_alignment);
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = buffering_factor * hit_record_size_bytes,
-        .core_ranges = sender_core_grid,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(hits_cb_id),
-            .data_format = tt::DataFormat::UInt32,
-            .page_size = hit_record_size_bytes,
-        }}},
-    });
+    if (fast_metadata_scan) {
+        const auto hit_record_size_bytes = tt::align(2 * sizeof(uint32_t), l1_alignment);
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = buffering_factor * hit_record_size_bytes,
+            .core_ranges = sender_core_grid,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = static_cast<uint8_t>(hits_cb_id),
+                .data_format = tt::DataFormat::UInt32,
+                .page_size = hit_record_size_bytes,
+            }}},
+        });
+    }
 
     const uint32_t flat_mesh_idx = common::get_linearized_index(mesh_coordinate, mesh_view);
 
-    std::vector<uint32_t> reader_compile_time_args = {
-        mapping_tensor_cb_id,
-        expert_lut_cb_id,
-        metadata_cb_id,
-        data_cb_id,
-        hits_cb_id,
-        experts_per_device,
-        batch_size,
-        seq_size,
-        experts,  // same as num_mapping_pages
-        flat_mesh_idx,
-        input_page_size_bytes,
-        selected_experts_k,
-        mapping_page_size_bytes,
-        aligned_mapping_page_size_bytes,
-        mapping_pages_per_read,
-        metadata_page_size_bytes,
-        aligned_metadata_page_size_bytes,
-        metadata_pages_per_read,
-        operation_attributes.locally_reduced,
-    };
+    std::vector<uint32_t> reader_compile_time_args;
+    if (fast_metadata_scan) {
+        reader_compile_time_args = {
+            mapping_tensor_cb_id,
+            local_experts_cb_id,
+            metadata_cb_id,
+            data_cb_id,
+            hits_cb_id,
+            experts_per_device,
+            batch_size,
+            seq_size,
+            experts,  // same as num_mapping_pages
+            flat_mesh_idx,
+            input_page_size_bytes,
+            selected_experts_k,
+            mapping_page_size_bytes,
+            aligned_mapping_page_size_bytes,
+            mapping_pages_per_read,
+            metadata_page_size_bytes,
+            aligned_metadata_page_size_bytes,
+            metadata_pages_per_read,
+            operation_attributes.locally_reduced,
+        };
+    } else {
+        reader_compile_time_args = {
+            mapping_tensor_cb_id,
+            local_experts_cb_id,
+            metadata_cb_id,
+            data_cb_id,
+            experts_per_device,
+            batch_size,
+            seq_size,
+            experts,  // same as num_mapping_pages
+            flat_mesh_idx,
+            input_page_size_bytes,
+            selected_experts_k,
+            mapping_page_size_bytes,
+            metadata_page_size_bytes,
+            operation_attributes.locally_reduced,
+        };
+    }
     TensorAccessorArgs(input_tensor.buffer()).append_to(reader_compile_time_args);
     TensorAccessorArgs(mapping_tensor.buffer()).append_to(reader_compile_time_args);
     TensorAccessorArgs(metadata_tensor.buffer()).append_to(reader_compile_time_args);
@@ -233,22 +281,46 @@ tt::tt_metal::ProgramDescriptor build_combine_program_descriptor(
     const uint32_t max_packet_size_bytes =
         input_dtype == DataType::BFLOAT16 ? std::bit_floor(fabric_max_packet_size_bytes) : fabric_max_packet_size_bytes;
 
-    std::vector<uint32_t> writer_compile_time_args = {
-        hits_cb_id,
-        client_interface_cb_id,
-        data_cb_id,
-        batch_size,
-        seq_size,
-        num_devices,
-        src_chip_id,
-        input_page_size_bytes,
-        l1_alignment,
-        mesh_view.num_rows(),
-        mesh_view.num_cols(),
-        max_packet_size_bytes,
-        common::get_linearized_index(mesh_coordinate, mesh_view),
-        (uint32_t)topology,
-    };
+    std::vector<uint32_t> writer_compile_time_args;
+    if (fast_metadata_scan) {
+        writer_compile_time_args = {
+            hits_cb_id,
+            client_interface_cb_id,
+            data_cb_id,
+            batch_size,
+            seq_size,
+            num_devices,
+            src_chip_id,
+            input_page_size_bytes,
+            l1_alignment,
+            mesh_view.num_rows(),
+            mesh_view.num_cols(),
+            max_packet_size_bytes,
+            flat_mesh_idx,
+            (uint32_t)topology,
+        };
+    } else {
+        writer_compile_time_args = {
+            metadata_cb_id,
+            local_experts_cb_id,
+            client_interface_cb_id,
+            data_cb_id,
+            batch_size,
+            seq_size,
+            selected_experts_k,
+            experts_per_device,
+            num_devices,
+            src_chip_id,
+            input_page_size_bytes,
+            l1_alignment,
+            mesh_view.num_rows(),
+            mesh_view.num_cols(),
+            max_packet_size_bytes,
+            flat_mesh_idx,
+            (uint32_t)topology,
+            operation_attributes.locally_reduced,
+        };
+    }
     TensorAccessorArgs(output_tensor.buffer()).append_to(writer_compile_time_args);
 
     // fabric routing info — enumerated for every device in the mesh in row-major order to
@@ -275,9 +347,11 @@ tt::tt_metal::ProgramDescriptor build_combine_program_descriptor(
     // runtime-args loop) so we can refer to them by stable index for both emplace_runtime_args
     // and the fabric helper, which expects a Program/Descriptor reference but does not need
     // a KernelHandle for this call site.
+    const std::string kernel_dir = "ttnn/cpp/ttnn/operations/ccl/all_to_all_combine/device/kernels/dataflow/";
+    const std::string kernel_suffix = fast_metadata_scan ? "_fast_scan.cpp" : ".cpp";
+
     KernelDescriptor reader_kernel_desc;
-    reader_kernel_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/ccl/all_to_all_combine/device/kernels/dataflow/reader_all_to_all_combine.cpp";
+    reader_kernel_desc.kernel_source = kernel_dir + "reader_all_to_all_combine" + kernel_suffix;
     reader_kernel_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
     reader_kernel_desc.core_ranges = sender_core_grid;
     reader_kernel_desc.compile_time_args = reader_compile_time_args;
@@ -287,8 +361,7 @@ tt::tt_metal::ProgramDescriptor build_combine_program_descriptor(
     };
 
     KernelDescriptor writer_kernel_desc;
-    writer_kernel_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/ccl/all_to_all_combine/device/kernels/dataflow/writer_all_to_all_combine.cpp";
+    writer_kernel_desc.kernel_source = kernel_dir + "writer_all_to_all_combine" + kernel_suffix;
     writer_kernel_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
     writer_kernel_desc.core_ranges = sender_core_grid;
     writer_kernel_desc.compile_time_args = writer_compile_time_args;
@@ -330,6 +403,11 @@ tt::tt_metal::ProgramDescriptor build_combine_program_descriptor(
             (uint32_t)cross_device_semaphore.address(),
             (uint32_t)init_semaphore.address(),
         };
+        if (!fast_metadata_scan) {
+            // the default writer rescans the metadata of its token range; the fast-scan writer gets hit records
+            writer_runtime_args.push_back(token_range_start);
+            writer_runtime_args.push_back(token_range_end);
+        }
         log_debug(
             tt::LogOp,
             "Setting runtime args for core {}. It will operate on tokens {} to {}. Global semaphore address: {}",

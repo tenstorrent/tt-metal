@@ -29,7 +29,8 @@ ttnn::Tensor all_to_all_combine_impl(
     const std::optional<ttnn::MemoryConfig>& memory_config,
     const std::optional<ttnn::Tensor>& output_tensor,
     const std::optional<uint32_t> num_links,
-    const std::optional<tt::tt_fabric::Topology> topology) {
+    const std::optional<tt::tt_fabric::Topology> topology,
+    const bool fast_metadata_scan) {
     return ttnn::all_to_all_combine(
         input_tensor,
         expert_mapping_tensor,
@@ -41,7 +42,8 @@ ttnn::Tensor all_to_all_combine_impl(
         cluster_axis,
         output_shard_dim,
         subdevice_id,
-        output_tensor);
+        output_tensor,
+        fast_metadata_scan);
 }
 
 }  // namespace
@@ -74,6 +76,7 @@ void bind_all_to_all_combine(nb::module_& mod) {
             subdevice_id (ttnn.SubDeviceId, optional): the subdevice id for the subdevice on which we allocate the worker cores. Defaults to `None`.
             output_tensor (ttnn.Tensor, optional): the optional output tensor to use for the combined tokens. Defaults to `None`.
             output_shard_dim (int, optional): the dimension to shard the output tokens along. Defaults to `1`, which is the batch dimension.
+            fast_metadata_scan (bool, optional): use the reader / writer pair that fetches metadata pages in batches, matches experts through a lookup table and scans the metadata once, in the reader. Validated on Blackhole only. Defaults to `False`.
 
         Returns:
             ttnn.Tensor: The combined tokens tensor. The tensor is expected to be [K, B, S, H] sharded along the output_shard_dim dimension across the number of devices along the cluster axis if it was set, or all devices if it was not set, (e.g. [K, B/D[A], S, H] per device if output_shard_dim is 1 or [K, B, S/D[A], H] per device if output_shard_dim is 2). The tensor is expected to be in Row Major, Interleaved format. The rows are sparsely populated such that each row is either a token if that token was dispatched to that device, or a placeholder row if that token was not dispatched to that device.
@@ -124,7 +127,8 @@ void bind_all_to_all_combine(nb::module_& mod) {
         nb::arg("memory_config") = nb::none(),
         nb::arg("output_tensor") = nb::none(),
         nb::arg("num_links") = nb::none(),
-        nb::arg("topology").noconvert() = nb::none());
+        nb::arg("topology").noconvert() = nb::none(),
+        nb::arg("fast_metadata_scan") = false);
 }
 
 }  // namespace ttnn::operations::ccl

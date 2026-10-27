@@ -22,6 +22,7 @@ ttnn::Tensor all_to_all_combine(
     const std::optional<uint32_t>& axis = std::nullopt,
     const std::optional<uint32_t>& output_shard_dim = std::nullopt,
     const std::optional<tt::tt_metal::SubDeviceId>& subdevice_id = std::nullopt,
-    const std::optional<ttnn::Tensor>& optional_output_tensor = std::nullopt);
+    const std::optional<ttnn::Tensor>& optional_output_tensor = std::nullopt,
+    bool fast_metadata_scan = false);
 
 }  // namespace ttnn

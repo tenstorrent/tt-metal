@@ -171,7 +171,8 @@ ttnn::Tensor all_to_all_combine(
     const std::optional<ttnn::Tensor>& optional_output_tensor,
     const bool locally_reduced,
     const CoreRangeSet& worker_core_range_set,
-    uint32_t output_shard_dim) {
+    uint32_t output_shard_dim,
+    const bool fast_metadata_scan) {
     using OperationType = ttnn::operations::ccl::AllToAllCombineDeviceOperation;
     return ttnn::device_operation::launch<OperationType>(
         OperationType::operation_attributes_t{
@@ -182,6 +183,7 @@ ttnn::Tensor all_to_all_combine(
             .locally_reduced = locally_reduced,
             .worker_core_range_set = worker_core_range_set,
             .output_shard_dim = output_shard_dim,
+            .fast_metadata_scan = fast_metadata_scan,
         },
         OperationType::tensor_args_t{
             .input_tensor = input_tensor,
