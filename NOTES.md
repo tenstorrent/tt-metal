@@ -66,3 +66,16 @@
 - Restarted runner (pid 12726, 15:39 UTC). r5/r6 still in queue/. Peer note 19032b3029081a22 was already answered
   in run 1959 (bf0b3b5e9fc83e47).
 - Probe unchanged: runner/done/t503-ab-r6.done.
+
+## 2026-10-26 23:58 PDT (run 2143) - moved to blx04
+- Prereqs OK: state/user-backup-done present, conv VAE staged (stage554 OK, sha 685b06ee), fasth3-box-health blx04 passes.
+  Trays hold dc07f63d retired (coordinator 23:52 PDT); blx06 off until ~10-28 08:00 PDT.
+- chain503.sh now allows 4 warm-resume attempts (jit/cache were empty: cold start) - root commit c87a83da7cc.
+- Launched `ttp detach --resumable chain503` (run 2143). First submit refused by blx04-submit.sh's own guard: it refused
+  any non-empty TTP_NO_DEVICE, but the harness sets TTP_NO_DEVICE=0 (= holds a device). Fixed to refuse only =1
+  (root commit 945fa021d4b). chainlib retries refused submits every 300 s, so the running chain picks up the fix.
+- Logs: state/runs/2143/chain503.log, t554/chain503.log, t554/chain503.state; outputs ~/fasth3/data/t503/out_{old,new}
+  (run.log, emb from plug498, mp4, _t3s.png).
+- Next on wake: if rc=0, compare prompt-embedding PCC (out_old vs out_new emb), then PSNR of the mp4s and the t3s frames;
+  md5 must differ across arms (memory: identical md5 = invalid A/B). If any job failed: quote last 20 lines + first error line
+  of out_*/run.log; tray drop or broker degrade -> ttp note --to tt-buddy (job id, PDT), hand off blocked on blx04 health.
