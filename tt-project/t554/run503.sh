@@ -14,7 +14,8 @@ export LD_LIBRARY_PATH=$W/build_Release/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 export TT_METAL_HOME=$W PYTHONPATH=$W:$W/ttnn:$W/tools:$R/plug PYTHONDONTWRITEBYTECODE=1 TMPDIR=$R/tmp HF_HUB_OFFLINE=1
 export TT_METAL_CACHE=$R/jit TT_DIT_CACHE_DIR=$R/cache
 export LTX_VERSION=2.5 LTX25_DIFFVAE=0 RUN_VBENCH=0 RUN_CLIP=0 LTX25_ROOT=$L
-export LTX25_VIDEO_VAE=$L/vae/ltx-2.5-video-vae-conv-bf16.safetensors
+# ltx-rt VAE loaders read only vae.-prefixed keys; use the prefixed copy stage554 makes (job 316 failed on the bare file)
+export LTX25_VIDEO_VAE=/home/smarton/fasth3/data/t511/vae/ltx-2.5-video-vae-conv-bf16-vaeprefix.safetensors
 # the test's skip gate checks the 2.3 checkpoint even for LTX_VERSION=2.5 (the 2.5 branch does not read it)
 export LTX_CHECKPOINT=$LTX25_VIDEO_VAE
 unset LTX25_TEXT_ENCODER_PATH LTX_FUSE_GATE_ON_DEVICE LTX_QUANT LTX_QUANT_ACTIVATIONS LTX_QUALITY LTX_FAST LTX_S1_SIGMAS \
