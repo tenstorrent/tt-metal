@@ -19,9 +19,9 @@ Modes (see README.md):
   --count-ops    the op counts only; with --random-weights it also runs on the simulator (run_sim_op_count.sh)
 
 Bring-up limits that shape the matrix (tt/model.py): one user per mesh row, so a batch of up to 8 users (smaller
-batches run the same 8-row program, the extra rows repeat the last user); no tracing; context <= 2048 (the QSA
-indexer budget), so an input length that does not leave room for --osl output tokens is cut to the largest
-multiple of 128 that does. Unsupported points are recorded as such, not skipped silently.
+batches run the same 8-row program, the extra rows repeat the last user); no tracing; context <= --max-seq-len (the
+KV cache length), so an input length that does not leave room for --osl output tokens is cut to the largest
+multiple of 128 that does. Inputs above 2048 tokens (the QSA indexer budget) run sparse attention. Unsupported points are recorded as such, not skipped silently.
 """
 
 import argparse
@@ -40,9 +40,11 @@ import torch
 from models.demos.qwen38_flash_next.perf import env_info, golden, instrument, stats
 from models.demos.qwen38_flash_next.tt.model import PREFILL_CHUNK
 
-MAX_SEQ_LEN = 2048  # QSA is dense (exact full attention) up to indexer_budget
-# Real text for the prompts: ~3.5k tokens of prose, one distinct passage per mesh row.
-TEXT = Path(__file__).resolve().parents[2] / "blackhole/qwen36/demo/sample_prompts/input_data_long_4k.json"
+# KV cache length: room for the 4096-token input (above the 2048-token QSA budget) and 128 output tokens.
+MAX_SEQ_LEN = 4224
+# Text for the prompts: ~6.9k tokens of synthetic prose (a few sentences repeated), one passage per mesh row at
+# its own offset (the passages overlap at long input lengths).
+TEXT = Path(__file__).with_name("bench_prompt.json")
 # Device-hygiene check of CLAUDE.md: nothing else may hold the Galaxy.
 HYGIENE_PATTERN = "vllm|EngineCore|TTVisibleDevicesDiscovery|run_vllm_api_server|pytest"
 GALAXY_CHIPS = 32
@@ -59,7 +61,7 @@ METRICS = (
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0], formatter_class=argparse.RawTextHelpFormatter)
-    p.add_argument("--isl", default="128,512,2048", help="input lengths, comma-separated (multiples of 128)")
+    p.add_argument("--isl", default="128,1024,2048,4096", help="input lengths, comma-separated (multiples of 128)")
     p.add_argument("--osl", type=int, default=128, help="output tokens per run (1 from prefill + osl-1 decode steps)")
     p.add_argument("--batch", default="8,32", help="users per run, comma-separated (supported: 1..mesh rows)")
     p.add_argument("--trace", default="off,on", help="trace modes, comma-separated (supported: off)")
@@ -132,8 +134,8 @@ def effective_isl(isl, osl, max_seq_len):
         return isl, None
     cut = limit // PREFILL_CHUNK * PREFILL_CHUNK
     return cut, (
-        f"input {isl} + {osl} output tokens exceed the {max_seq_len}-token context (QSA indexer budget; longer "
-        f"contexts need the sparse QSA indexer): measured at input {cut}"
+        f"input {isl} + {osl} output tokens exceed the {max_seq_len}-token context (--max-seq-len): measured at "
+        f"input {cut}"
     )
 
 
