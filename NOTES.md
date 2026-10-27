@@ -90,3 +90,16 @@
 - Relaunched chain503 (ttp detach --resumable, run 2154): job 356 submitted 02:08 PDT.
 - Next on wake: read ~/fasth3/data/t503/out_{old,new}/run.log; PCC via tt-project/t498/cmp498.py style; then stills.
   If a retry exits 9 again, read last_fail before resubmitting.
+
+## 2026-10-27 05:05 PDT (run 2158)
+- Chain run 2154 failed 4x (blx04 broker jobs 356/379/395/401, 02:08-05:00 PDT), all the same deterministic code fault in the
+  old arm, not a device fault (post-job health gate green each time). The DiT (3322 tensors) loads, then the weight-cache write
+  (cache.py:230 _publish_cache -> module.save) hits a Parameter with no data: "RuntimeError: parameter has no data".
+  Log: ~/fasth3/data/t503/out_old.job401/run.log.
+- Fix (root commit 556dcca39bc): run503.sh unsets TT_DIT_CACHE_DIR, as run511.sh does (its uncached runs passed on blx04
+  in 416-501 s). Each arm now needs its own job: an arm starts only with >=520 s left; chain503 tries ab.1..ab.3
+  (ab.1 = old arm, ab.2 = new arm, ab.3 spare). Moved last_fail/out_old/chain state aside as *.job401.
+- Relaunched chain503 (ttp detach --resumable, run 2158) 05:03 PDT; first submits wait behind another smarton job on blx04.
+- Next: when chain503.rc exists, compare out_old/out_new (emb_*.pt PCC via cmp498.py, stills, md5 must differ).
+- Idea for summary (not queued): the DiT cache-save bug (a Parameter left unloaded after load_torch_state_dict) on
+  df0b2742038 needs its own look; the chain retried a deterministic failure 4x.
