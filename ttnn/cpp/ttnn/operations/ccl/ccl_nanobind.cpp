@@ -81,6 +81,7 @@ void py_module(nb::module_& mod) {
     ccl::bind_all_broadcast(mod);
     ccl::bind_all_gather(mod);
     ccl::bind_all_to_all_combine(mod);
+    ccl::bind_all_to_all_combine_untilize(mod);
     ccl::bind_reduce_to_root(mod);
     ccl::bind_all_to_all_dispatch(mod);
     ccl::bind_reduce_scatter(mod);
