@@ -17,6 +17,7 @@ Layout (same scheme as models/demos/gpt_oss/tt/experts_throughput):
 
 forward(x): x [1, 1, N, H] TILE (N tokens of this row) -> [1, 1, N, H] TILE, replicated on the row.
 """
+
 import functools
 import os
 from dataclasses import dataclass
@@ -50,14 +51,16 @@ DOWN_MAX_TOKENS_PER_ROW = 128  # largest swept N
 MAX_SUBBLOCK_TILES = 4  # out_subblock_h * out_subblock_w limit with fp32 dest accumulation
 
 
-def down_program_config(n, m, inter, hidden):
+def down_program_config(n, m, inter, hidden, device_grid):
     """2D multicast program config for the down projection of n tokens per row (m dispatched rows), or None
-    (default matmul config) when the shape falls outside the swept range or does not split over the grid."""
+    (default matmul config) when the shape falls outside the swept range, does not split over the grid, or the
+    device's compute grid (device_grid, a CoreCoord) is smaller than the grid."""
     mt, kt, nt = m // ttnn.TILE_SIZE, inter // ttnn.TILE_SIZE, hidden // ttnn.TILE_SIZE
     fits_grid = (
         m % ttnn.TILE_SIZE == 0 and mt % DOWN_GRID_ROWS == 0 and nt % DOWN_GRID_COLS == 0 and kt % DOWN_IN0_BLOCK_W == 0
     )
-    if n > DOWN_MAX_TOKENS_PER_ROW or not fits_grid:
+    device_has_grid = device_grid.x >= DOWN_GRID_COLS and device_grid.y >= DOWN_GRID_ROWS
+    if n > DOWN_MAX_TOKENS_PER_ROW or not fits_grid or not device_has_grid:
         return None
     per_core_n = nt // DOWN_GRID_COLS
     return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
@@ -121,6 +124,7 @@ class Qwen38MoE:
         cache_dir: device-weight cache directory (e.g. args.layer_cache_dir(i) / "mlp")."""
         self.mesh = mesh
         self.cfg = cfg
+        self.grid = mesh.compute_with_storage_grid_size()
 
         # Select routing implementation once, before TTNN trace capture.
         self._use_multicore_router = os.environ.get("TT_QWEN38_MULTICORE_ROUTER") == "1" and cfg.top_k == 10
@@ -355,7 +359,7 @@ class Qwen38MoE:
         out = ttnn.matmul(
             act,
             self.w_down,
-            program_config=down_program_config(n, m, cfg.inter, cfg.hidden),
+            program_config=down_program_config(n, m, cfg.inter, cfg.hidden, self.grid),
             compute_kernel_config=COMPUTE_HIFI2,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
