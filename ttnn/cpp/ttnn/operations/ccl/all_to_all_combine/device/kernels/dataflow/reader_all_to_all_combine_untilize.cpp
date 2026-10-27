@@ -184,6 +184,7 @@ void kernel_main() {
                 get_noc_multicast_addr(mcast_start_x, mcast_start_y, mcast_end_x, mcast_end_y, plan_ready_l1_addr),
                 1,
                 num_mcast_dests);
+            noc_async_atomic_barrier();
         }
     }
     // Every planner but this core increments the semaphore once its segment has landed here.
