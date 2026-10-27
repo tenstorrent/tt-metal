@@ -103,3 +103,10 @@
 - Next: when chain503.rc exists, compare out_old/out_new (emb_*.pt PCC via cmp498.py, stills, md5 must differ).
 - Idea for summary (not queued): the DiT cache-save bug (a Parameter left unloaded after load_torch_state_dict) on
   df0b2742038 needs its own look; the chain retried a deterministic failure 4x.
+
+## 2026-10-27 06:10 PDT (run 2161): A/B result
+- Chain run 2158 rc 0. Old arm OK (out_old), ab.2 job 415 failed exit 7 (log not read, budget), ab.3 job 418 ran the new arm OK (343 s wall).
+- md5 differ across arms (old 1340be4d..., new 6e533a5a...): A/B valid.
+- Prompt-embedding PCC old vs new: 0.9890-0.9996 (4096-wide 0.9890/0.9996, 2048-wide 0.9946/0.9973).
+- 3 s still PSNR old vs new: 15.93 dB on both videos: the content changes visibly. Not quality-neutral by PCC/PSNR.
+- Verdict: do not make the new encoder default; it stays opt-in. No ltx-rt push, no VBench (budget spent).
