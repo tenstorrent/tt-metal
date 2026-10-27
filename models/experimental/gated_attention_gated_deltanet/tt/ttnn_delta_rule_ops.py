@@ -520,13 +520,13 @@ def recurrent_gated_delta_rule_decode_reordered_ttnn(
         scale = K**-0.5
     q = ttnn.multiply(q, scale, memory_config=_L1)
 
-    # beta folded into k: the state write is (beta k)^T delta and the output term is (q . beta k) delta.
-    kb = ttnn.multiply(k, ttnn.reshape(beta, [B, 1, H, 1], memory_config=_L1), memory_config=_L1)
-
-    # Matmul layout [B, H, rows, K]: one tile row per (user, head), so the state matmuls batch over B*H.
-    kqb = ttnn.transpose(ttnn.concat([k, q, kb], dim=1, memory_config=_L1), 1, 2, memory_config=_L1)
-    v_row = ttnn.transpose(v, 1, 2, memory_config=_L1)
-    decay = ttnn.reshape(ttnn.exp(g, memory_config=_L1), [B, H, 1, 1], memory_config=_L1)
+    # Per-(user, head) vectors stay in the dense [B, 1, H, *] layout, where H shares tile rows; only the matmul
+    # operands move to the matmul layout [B, H, rows, *], which takes a whole tile per (user, head).
+    beta_col = ttnn.reshape(beta, [B, 1, H, 1], memory_config=_L1)
+    g_exp = ttnn.exp(g, memory_config=_L1)
+    decay_col = ttnn.reshape(g_exp, [B, 1, H, 1], memory_config=_L1)
+    decay = ttnn.reshape(g_exp, [B, H, 1, 1], memory_config=_L1)
+    kq = ttnn.transpose(ttnn.concat([k, q], dim=1, memory_config=_L1), 1, 2, memory_config=_L1)
 
     h = initial_state
     if h is None:
@@ -550,20 +550,24 @@ def recurrent_gated_delta_rule_decode_reordered_ttnn(
         except Exception:
             pass
 
-    # The kb row is not needed here; it rides in the same tile row block as k and q, so it costs nothing.
-    kqb_h = ttnn.matmul(kqb, h, memory_config=_L1, program_config=read_prog_cfg, compute_kernel_config=compute_cfg)
-    kh = ttnn.slice(kqb_h, (0, 0, 0, 0), (B, H, 1, V), memory_config=_L1)
-    qh = ttnn.slice(kqb_h, (0, 0, 1, 0), (B, H, 2, V), memory_config=_L1)
-    ttnn.deallocate(kqb_h)
+    kq_h = ttnn.matmul(kq, h, memory_config=_L1, program_config=read_prog_cfg, compute_kernel_config=compute_cfg)
+    ttnn.deallocate(kq)
+    # Back to the dense layout once; k @ h and q @ h then split along an outer dim, which is a cheap slice
+    # (splitting tile rows would untilize and retilize).
+    kq_h_dense = ttnn.transpose(kq_h, 1, 2, memory_config=_L1)
+    ttnn.deallocate(kq_h)
+    kh = ttnn.slice(kq_h_dense, (0, 0, 0, 0), (B, 1, H, V), memory_config=_L1)
+    qh = ttnn.slice(kq_h_dense, (0, 1, 0, 0), (B, 2, H, V), memory_config=_L1)
+    ttnn.deallocate(kq_h_dense)
 
-    delta = ttnn.addcmul(v_row, kh, decay, value=-1.0, memory_config=_L1)
-    q_row = ttnn.slice(kqb, (0, 0, 1, 0), (B, H, 2, K), memory_config=_L1)
-    kb_row = ttnn.slice(kqb, (0, 0, 2, 0), (B, H, 3, K), memory_config=_L1)
-    qkb = ttnn.sum(ttnn.multiply(q_row, kb_row, memory_config=_L1), dim=-1, keepdim=True, memory_config=_L1)
-    o_row = ttnn.addcmul(ttnn.multiply(qh, decay, memory_config=_L1), delta, qkb, memory_config=_L1)
-    o = ttnn.transpose(o_row, 1, 2, memory_config=_L1)
+    delta = ttnn.addcmul(v, kh, decay_col, value=-1.0, memory_config=_L1)
+    bdelta = ttnn.multiply(delta, beta_col, memory_config=_L1)
+    qk = ttnn.sum(ttnn.multiply(q, k, memory_config=_L1), dim=-1, keepdim=True, memory_config=_L1)
+    o = ttnn.addcmul(ttnn.multiply(qh, decay_col, memory_config=_L1), bdelta, qk, memory_config=_L1)
 
-    outer = ttnn.matmul(kb_row, delta, transpose_a=True, memory_config=_L1, compute_kernel_config=compute_cfg)
+    k_col = ttnn.permute(k, (0, 2, 3, 1), memory_config=_L1)
+    bdelta_row = ttnn.transpose(bdelta, 1, 2, memory_config=_L1)
+    outer = ttnn.matmul(k_col, bdelta_row, memory_config=_L1, compute_kernel_config=compute_cfg)
     ttnn.addcmul(outer, h, decay, output_tensor=h)
     ttnn.deallocate(outer)
 
