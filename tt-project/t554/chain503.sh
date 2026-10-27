@@ -9,6 +9,6 @@ CHAIN_STATE=${CHAIN_STATE:-$D/chain503.state}; CHAIN_LOG=$D/chain503.log; CHAIN_
 SUB=$D/blx04-submit.sh
 trap 'echo $? > "$M"' EXIT
 bash $D/stage554.sh
-# one A/B pair job (old then new encoder arm); a retry resumes warm (ARM_OK, $R/cache)
-for t in 1 2; do chain_job ab.$t $SUB "$D/spec-t503-ab.txt" && break || true; done
+# one A/B pair job (old then new encoder arm); a retry resumes warm (ARM_OK, $R/cache, $R/jit): up to 4 for a cold start (#503)
+for t in 1 2 3 4; do chain_job ab.$t $SUB "$D/spec-t503-ab.txt" && break || true; done
 [ "$CHAIN_JOB_EXIT" = 0 ]
