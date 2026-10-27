@@ -565,9 +565,10 @@ def recurrent_gated_delta_rule_decode_reordered_ttnn(
     qk = ttnn.sum(ttnn.multiply(q, k, memory_config=_L1), dim=-1, keepdim=True, memory_config=_L1)
     o = ttnn.addcmul(ttnn.multiply(qh, decay_col, memory_config=_L1), bdelta, qk, memory_config=_L1)
 
-    k_col = ttnn.permute(k, (0, 2, 3, 1), memory_config=_L1)
+    # transpose + transpose_a (~21 us at 32 users per row) is cheaper than a permute to the k column (~39 us).
+    k_row = ttnn.transpose(k, 1, 2, memory_config=_L1)
     bdelta_row = ttnn.transpose(bdelta, 1, 2, memory_config=_L1)
-    outer = ttnn.matmul(k_col, bdelta_row, memory_config=_L1, compute_kernel_config=compute_cfg)
+    outer = ttnn.matmul(k_row, bdelta_row, transpose_a=True, memory_config=_L1, compute_kernel_config=compute_cfg)
     ttnn.addcmul(outer, h, decay, output_tensor=h)
     ttnn.deallocate(outer)
 
