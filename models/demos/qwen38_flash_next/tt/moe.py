@@ -17,6 +17,7 @@ Layout (same scheme as models/demos/gpt_oss/tt/experts_throughput):
 
 forward(x): x [1, 1, N, H] TILE (N tokens of this row) -> [1, 1, N, H] TILE, replicated on the row.
 """
+
 import functools
 import os
 from dataclasses import dataclass
@@ -39,6 +40,40 @@ COMPUTE_HIFI4 = ttnn.types.BlackholeComputeKernelConfig(
 COMPUTE_SOFTMAX_FP32 = ttnn.types.BlackholeComputeKernelConfig(
     math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
 )
+
+# Batched expert down projection [1, epd, m, I] x [1, epd, I, H]: 2D multicast over a 10x8 core grid (in0 along
+# grid rows, in1 down grid columns), in0_block_w 10. Swept on Galaxy (H 2560, I 640, epd 16, bf8_b weights): 1.54x
+# the default matmul at N=32 tokens per row (263 vs 406 us) and 1.50x at N=128 (567 vs 852 us), output bit-identical.
+# Per-core M grows with the token count and L1 with it, so larger N (prefill) keeps the default config.
+DOWN_GRID_COLS, DOWN_GRID_ROWS = 10, 8
+DOWN_IN0_BLOCK_W = 10
+DOWN_MAX_TOKENS_PER_ROW = 128  # largest swept N
+MAX_SUBBLOCK_TILES = 4  # out_subblock_h * out_subblock_w limit with fp32 dest accumulation
+
+
+def down_program_config(n, m, inter, hidden, device_grid):
+    """2D multicast program config for the down projection of n tokens per row (m dispatched rows), or None
+    (default matmul config) when the shape falls outside the swept range, does not split over the grid, or the
+    device's compute grid (device_grid, a CoreCoord) is smaller than the grid."""
+    mt, kt, nt = m // ttnn.TILE_SIZE, inter // ttnn.TILE_SIZE, hidden // ttnn.TILE_SIZE
+    fits_grid = (
+        m % ttnn.TILE_SIZE == 0 and mt % DOWN_GRID_ROWS == 0 and nt % DOWN_GRID_COLS == 0 and kt % DOWN_IN0_BLOCK_W == 0
+    )
+    device_has_grid = device_grid.x >= DOWN_GRID_COLS and device_grid.y >= DOWN_GRID_ROWS
+    if n > DOWN_MAX_TOKENS_PER_ROW or not fits_grid or not device_has_grid:
+        return None
+    per_core_n = nt // DOWN_GRID_COLS
+    return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+        compute_with_storage_grid_size=ttnn.CoreCoord(DOWN_GRID_COLS, DOWN_GRID_ROWS),
+        in0_block_w=DOWN_IN0_BLOCK_W,
+        out_subblock_h=1,
+        out_subblock_w=max(d for d in range(1, MAX_SUBBLOCK_TILES + 1) if per_core_n % d == 0),
+        per_core_M=mt // DOWN_GRID_ROWS,
+        per_core_N=per_core_n,
+        transpose_mcast=False,
+        fused_activation=None,
+        fuse_batch=False,
+    )
 
 
 @dataclass(frozen=True)
@@ -89,6 +124,7 @@ class Qwen38MoE:
         cache_dir: device-weight cache directory (e.g. args.layer_cache_dir(i) / "mlp")."""
         self.mesh = mesh
         self.cfg = cfg
+        self.grid = mesh.compute_with_storage_grid_size()
 
         # Select routing implementation once, before TTNN trace capture.
         self._use_multicore_router = os.environ.get("TT_QWEN38_MULTICORE_ROUTER") == "1" and cfg.top_k == 10
@@ -320,7 +356,13 @@ class Qwen38MoE:
         act = ttnn.concat(per_expert, dim=1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         for t in per_expert:
             ttnn.deallocate(t)
-        out = ttnn.matmul(act, self.w_down, compute_kernel_config=COMPUTE_HIFI2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        out = ttnn.matmul(
+            act,
+            self.w_down,
+            program_config=down_program_config(n, m, cfg.inter, cfg.hidden, self.grid),
+            compute_kernel_config=COMPUTE_HIFI2,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
         ttnn.deallocate(act)
         # Untilize only the 32-row blocks the combine reads (rows of experts some token selected), not the whole
         # expert output; the other rows stay unwritten.
