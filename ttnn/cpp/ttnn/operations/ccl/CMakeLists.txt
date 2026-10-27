@@ -24,6 +24,7 @@ file(
     kernels/*.cpp
     kernels/*.hpp
     all_to_all_combine/device/kernels/*.cpp
+    all_to_all_combine/device/kernels/*.hpp
     all_to_all_dispatch/device/kernels/*.cpp
     reduce_to_root/device/kernels/*.cpp
 )

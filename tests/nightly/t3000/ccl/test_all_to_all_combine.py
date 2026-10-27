@@ -240,6 +240,7 @@ def trace_all_to_all_combine(
     output_memory_config=ttnn.DRAM_MEMORY_CONFIG,
     profiler=BenchmarkProfiler(),
     test_skew=False,
+    fast_metadata_scan=False,
 ):
     devices = mesh_shape[0] * mesh_shape[1]
     # input, output, interm core range set
@@ -315,6 +316,7 @@ def trace_all_to_all_combine(
                 topology=topology,
                 memory_config=output_memory_config,
                 cluster_axis=axis,
+                fast_metadata_scan=fast_metadata_scan,
             )
 
     # compile run:
@@ -460,6 +462,7 @@ def run_all_to_all_combine_test(
     output_memory_config=ttnn.DRAM_MEMORY_CONFIG,
     test_skew=False,
     check_program_cache_entries=None,
+    fast_metadata_scan=False,
 ):
     if test_skew and local_reduce:
         pytest.skip("Skip skew test for local reduce")
@@ -570,6 +573,7 @@ def run_all_to_all_combine_test(
                 memory_config=output_memory_config,
                 local_reduce=local_reduce,
                 cluster_axis=axis,
+                fast_metadata_scan=fast_metadata_scan,
             )
 
             ttnn.synchronize_device(mesh_device)

@@ -331,6 +331,7 @@ class Qwen38MoE:
             cluster_axis=cfg.ep_axis,
             output_shard_dim=2,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            fast_metadata_scan=True,
         )  # [k, 1, N, H]: slot j holds expert idx[j]'s output if that expert lives on this column, else 0
         ttnn.deallocate(out)
         ttnn.deallocate(metadata)

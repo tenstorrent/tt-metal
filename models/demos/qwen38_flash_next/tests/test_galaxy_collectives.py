@@ -81,7 +81,13 @@ def test_moe_all_to_all_dispatch_combine_exact(mesh_device, experts_per_device, 
     disp = ttnn.reshape(disp, (1, 1, tokens * rows, hidden))
     disp = ttnn.repeat(disp, ttnn.Shape((experts_per_device, 1, 1, 1)))
     comb = ttnn.all_to_all_combine(
-        disp, meta, map_tt, cluster_axis=0, output_shard_dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        disp,
+        meta,
+        map_tt,
+        cluster_axis=0,
+        output_shard_dim=2,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        fast_metadata_scan=True,
     )  # [k, 1, tokens, H]; slots of experts on other columns are zero
     comb = ttnn.to_layout(comb, ttnn.TILE_LAYOUT)
     summed = ttnn.sum(comb, dim=0, keepdim=True)

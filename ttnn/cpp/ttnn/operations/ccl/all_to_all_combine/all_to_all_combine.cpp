@@ -27,7 +27,8 @@ ttnn::Tensor all_to_all_combine(
     const std::optional<uint32_t>& axis,
     const std::optional<uint32_t>& output_shard_dim,
     const std::optional<tt::tt_metal::SubDeviceId>& subdevice_id,
-    const std::optional<ttnn::Tensor>& optional_output_tensor) {
+    const std::optional<ttnn::Tensor>& optional_output_tensor,
+    const bool fast_metadata_scan) {
     auto* mesh_device = input_tensor.device();
     auto sd_id = subdevice_id.value_or(mesh_device->get_sub_device_ids().at(0));
     auto subdevice_core_range_set = mesh_device->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, sd_id);
@@ -47,6 +48,7 @@ ttnn::Tensor all_to_all_combine(
                 .topology = topology_,
                 .locally_reduced = locally_reduced,
                 .output_shard_dim = shard_dim,
+                .fast_metadata_scan = fast_metadata_scan,
             },
             AllToAllCombineDeviceOperation::tensor_args_t{
                 .input_tensor = input_tensor,
@@ -82,7 +84,8 @@ ttnn::Tensor all_to_all_combine(
         optional_output_tensor_,
         locally_reduced,
         subdevice_core_range_set,
-        shard_dim);
+        shard_dim,
+        fast_metadata_scan);
 }
 
 }  // namespace ttnn

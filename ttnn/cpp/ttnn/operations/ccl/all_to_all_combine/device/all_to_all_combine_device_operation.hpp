@@ -29,6 +29,7 @@ struct AllToAllCombineDeviceOperation {
         const bool locally_reduced;
         const CoreRangeSet worker_core_range_set;
         const uint32_t output_shard_dim;
+        const bool fast_metadata_scan;
         static constexpr auto attribute_names = std::forward_as_tuple(
             "output_mem_config",
             "axis",
@@ -36,10 +37,18 @@ struct AllToAllCombineDeviceOperation {
             "topology",
             "locally_reduced",
             "worker_core_range_set",
-            "output_shard_dim");
+            "output_shard_dim",
+            "fast_metadata_scan");
         auto attribute_values() const {
             return std::forward_as_tuple(
-                output_mem_config, axis, num_links, topology, locally_reduced, worker_core_range_set, output_shard_dim);
+                output_mem_config,
+                axis,
+                num_links,
+                topology,
+                locally_reduced,
+                worker_core_range_set,
+                output_shard_dim,
+                fast_metadata_scan);
         };
     };
     struct tensor_args_t {
@@ -101,5 +110,6 @@ ttnn::Tensor all_to_all_combine(
     const std::optional<ttnn::Tensor>& optional_output_tensor,
     bool locally_reduced,
     const CoreRangeSet& worker_core_range_set,
-    uint32_t output_shard_dim);
+    uint32_t output_shard_dim,
+    bool fast_metadata_scan = false);
 }  // namespace ttnn::prim
