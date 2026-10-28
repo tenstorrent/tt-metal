@@ -6,9 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <functional>
 #include <numeric>
-#include <queue>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
 
 #include "metal/common/sdpa_item_math.hpp"
