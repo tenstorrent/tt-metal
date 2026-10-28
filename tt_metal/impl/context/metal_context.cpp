@@ -42,10 +42,10 @@
 #include "profiler/host_capture.hpp"
 #include "profiler/profiler_state_manager.hpp"
 #include "tt_metal/fabric/control_plane.hpp"
-#include <experimental/mock_device/mock_device.hpp>
+#include <tt-metalium/experimental/mock_device/mock_device.hpp>
 #include "device/device_manager.hpp"
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
-#include <experimental/fabric/fabric.hpp>
+#include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
 
 #include <tt-metalium/execution/slow_dispatch.hpp>

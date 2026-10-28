@@ -30,7 +30,7 @@
 #include <tt-metalium/vocabulary/shape2d.hpp>
 #include "tests/tt_metal/tt_metal/common/multi_device_fixture.hpp"
 #include <tt-metalium/data_formats/data_format.hpp>
-#include "tt_metal/api/tt-metalium/utils/math.hpp"
+#include <tt-metalium/utils/math.hpp>
 #include <enchantum/enchantum.hpp>
 
 namespace tt::tt_metal::distributed::test {

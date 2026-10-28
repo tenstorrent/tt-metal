@@ -7,7 +7,7 @@
 #include "device/device_manager.hpp"
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <enchantum/enchantum.hpp>
-#include <experimental/fabric/mesh_graph.hpp>
+#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <cstdint>
 #include <map>
@@ -21,13 +21,13 @@
 #include <tt_stl/assert.hpp>
 #include "command_queue_common.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include "tt-metalium/mesh/legacy/device.hpp"
+#include <tt-metalium/mesh/legacy/device.hpp>
 #include "impl/dispatch/dispatch_core_common.hpp"
 #include "kernel_config/fd_kernel.hpp"
 #include "kernel_config/tensor_prefetcher.hpp"
 #include "program/program_impl.hpp"
-#include "tt-metalium/workload/program.hpp"
-#include <experimental/fabric/fabric.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/experimental/fabric/fabric.hpp>
 #include "host_cq.hpp"
 #include <tt-umd/types/core_coordinates.hpp>
 #include <tt-umd/types/xy_pair.hpp>

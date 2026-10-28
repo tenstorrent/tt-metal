@@ -36,7 +36,7 @@
 #include "llrt/llrt.hpp"
 #include "common/executor.hpp"
 #include "tt_metal/fabric/control_plane.hpp"
-#include <experimental/fabric/fabric_types.hpp>
+#include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include "fabric/fabric_context.hpp"
 #include "hostdevcommon/common_values.hpp"
 #include <tt-metalium/utils/math.hpp>
