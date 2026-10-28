@@ -13,11 +13,17 @@ import pytest
 import torch
 
 import ttnn
-from models.demos.qwen38_flash_next.sim import ON_SIMULATOR
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy, pcc, per_device, to_rows
 from models.demos.qwen38_flash_next.tt.model_config import Qwen38FlashNextModelArgs
-from models.demos.qwen38_flash_next.tt.qsa_indexer import DECODE_MASKED, IndexerConfig, Qwen38QSAIndexer
+from models.demos.qwen38_flash_next.tt.qsa_indexer import (
+    SENTINEL,
+    IndexerConfig,
+    Qwen38QSAIndexer,
+    causal_rows,
+    kept_tokens,
+    tail_rows,
+)
 
 # A block selection is only defined up to ties: relu zeroes many scores, and when the top-k boundary falls on
 # tied (often zero) scores, HF and the device may keep different tied blocks, both correct. The device scores
@@ -91,6 +97,56 @@ def test_hf_qsa_block_scores_reproduce_the_hf_selection():
     assert queries > 0 and errors == 0, f"{errors} blocks differ from the HF selection beyond ties"
 
 
+# ------------------------------------------------------------------------------------------- index rows (host)
+def test_index_rows_keep_every_token_below_the_budget():
+    rows = causal_rows(0, 2051, 2176)
+    assert torch.equal(kept_tokens(rows, 2051), torch.ones(2051, 2051, dtype=torch.bool).tril())
+    _assert_index_rows(rows, "causal rows")
+
+
+def test_index_rows_tail():
+    """The partial tail block of query t: (t + 1) // 4 * 4 .. t, i.e. 0..3 tokens, then sentinels."""
+    rows = tail_rows(2048, 2060, 4, 128)
+    for i, t in enumerate(range(2048, 2060)):
+        n = (t + 1) % 4
+        assert rows[i, :n].tolist() == list(range(t + 1 - n, t + 1)), f"query {t}: {rows[i, :4].tolist()}"
+        assert (rows[i, n:] == SENTINEL).all()
+    _assert_index_rows(rows, "tail rows")
+
+
+def test_kept_tokens_ignores_sentinels_in_int32():
+    """Device index rows come back as int32: SENTINEL is -1 there."""
+    rows = torch.tensor([[3, 1, SENTINEL, SENTINEL]]).to(torch.int32)
+    assert kept_tokens(rows, 5).tolist() == [[False, True, False, True, False]]
+
+
+def _assert_index_rows(rows, what):
+    """sparse_sdpa's contract for index rows [S, width]: valid entries first, then only SENTINEL; no duplicates."""
+    rows = torch.as_tensor(rows).to(torch.int64) & 0xFFFFFFFF
+    valid = rows != SENTINEL
+    n_valid = valid.sum(-1, keepdim=True)
+    assert torch.equal(valid, torch.arange(rows.shape[-1])[None] < n_valid), f"{what}: sentinels are not a tail"
+    for r in range(rows.shape[0]):
+        kept = rows[r, : int(n_valid[r])]
+        assert kept.unique().numel() == kept.numel(), f"{what}: row {r} repeats a position"
+
+
+def _device_kept(mesh_device, indices, n_keys, what):
+    """Device index rows [1, 1, S, width] -> bool [rows, cols, S, n_keys] (True = attended), checking the index-row
+    contract on every chip."""
+    rows, cols = mesh_device.shape
+    raw = ttnn.to_torch(
+        indices, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, mesh_shape=(rows, cols), dims=(0, 1))
+    )
+    raw = raw.reshape(rows, cols, *raw.shape[2:])
+    out = torch.zeros(rows, cols, raw.shape[-2], n_keys, dtype=torch.bool)
+    for r in range(rows):
+        for c in range(cols):
+            _assert_index_rows(raw[r, c], f"{what} chip ({r}, {c})")
+            out[r, c] = kept_tokens(raw[r, c], n_keys)
+    return out
+
+
 # ------------------------------------------------------------------------------------------- device
 def _device_indexer(mesh_device, seq_len):
     os.environ.setdefault("HF_MODEL", "Qwen/Qwen3.8-Flash-Next")
@@ -105,12 +161,13 @@ def _device_indexer(mesh_device, seq_len):
 @pytest.mark.parametrize("mesh_device", [(1, 1)], ids=["1x1"], indirect=True)
 # 2051: the longest T at the budget (last query: 512 complete blocks + 3 tail tokens).
 @pytest.mark.parametrize("seq_len", [128, 2048, 2051])
-def test_qsa_indexer_is_off_below_budget(mesh_device, seq_len):
+def test_qsa_indexer_keeps_every_token_below_budget(mesh_device, seq_len):
     args, _, _, indexer = _device_indexer(mesh_device, seq_len)
     x = ttnn.from_torch(
         torch.zeros(1, 1, seq_len, args.dim), device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT
     )
-    assert indexer.forward_prefill(x, None, None) is None
+    kept = _device_kept(mesh_device, indexer.forward_prefill(x, None, None), seq_len, f"T={seq_len}")[0, 0]
+    assert torch.equal(kept, torch.ones(seq_len, seq_len, dtype=torch.bool).tril())
 
 
 @torch.no_grad()
@@ -128,8 +185,7 @@ def test_qsa_indexer_prefill_matches_hf(mesh_device, seq_len):
 
     cos, sin = args.rope_tables.prefill(mesh_device, seq_len)
     x_tt = ttnn.from_torch(x[None], device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
-    mask = indexer.forward_prefill(x_tt, cos, sin)
-    kept = ttnn.to_torch(mask, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))[0, 0] == 0
+    kept = _device_kept(mesh_device, indexer.forward_prefill(x_tt, cos, sin), seq_len, f"T={seq_len}")[0, 0]
     _assert_selection_matches_hf(kept, reference, ref.qsa_block_scores(hf_indexer, cfg, x)[0], cfg, f"T={seq_len}")
 
 
@@ -178,13 +234,12 @@ def test_qsa_indexer_decode_matches_hf(mesh_device, expect_error, prefill_len, s
             with expect_error(AssertionError, f"position {t} exceeds max_seq_len {limit}"):
                 indexer.forward_decode(upload(x[:, t : t + 1]), pos=t)
             return
-        mask = indexer.forward_decode(upload(x[:, t : t + 1]), pos=t)
-        row = None if mask is None else ttnn.to_torch(mask, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))
-        row = None if row is None else row[0, 0, 0]
+        indices = indexer.forward_decode(upload(x[:, t : t + 1]), pos=t)
+        row = _device_kept(mesh_device, indices, limit, f"position {t}")[0, 0, 0]
         differ = _assert_decode_step(row, t, reference, scores, cfg, f"position {t}")
         if (prefill_len, steps) == (2048, 5):
             _assert_budget_boundary(row, t, reference, cfg, f"position {t}")
-        if row is not None:
+        if (t + 1) // cfg.indexer_compress_ratio > cfg.indexer_budget // cfg.indexer_compress_ratio:
             print(f"QSA indexer decode position {t}: {differ} blocks differ from HF, none beyond the tolerance")
 
     cached = ttnn.to_torch(indexer._block_cache, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))[0, 0]
@@ -193,21 +248,20 @@ def test_qsa_indexer_decode_matches_hf(mesh_device, expect_error, prefill_len, s
 
 
 def _assert_decode_step(row, t, reference, scores, cfg, what):
-    """One decode step of one sequence. row: the device mask row over the cache positions (0 = visible), or None when
-    the indexer is off; reference: the HF bool mask [T, T]; scores: the fp32 HF block scores [T, T / ratio].
+    """One decode step of one sequence. row: the device selection, bool over the cache positions (True = attended);
+    reference: the HF bool mask [T, T]; scores: the fp32 HF block scores [T, T / ratio].
     Returns how many blocks differ from the HF selection (ties and near-ties only, or it fails)."""
     ratio = cfg.indexer_compress_ratio
     k = cfg.indexer_budget // ratio
     n, tail = divmod(t + 1, ratio)  # complete blocks and partial-tail tokens this query sees
     if n <= k:
         # At most k complete blocks (up to position k * ratio + ratio - 2, i.e. 2050 at the real budget): every
-        # visible token is kept, so the indexer is off and attention stays causal, as in HF.
-        assert row is None, f"{what}: the indexer should be off below the budget"
+        # visible token is kept, as in HF.
+        assert row[: t + 1].all() and not row[t + 1 :].any(), f"{what}: should keep exactly 0 .. {t} below the budget"
         assert reference[t, : t + 1].all(), f"{what}: HF should keep every visible token below the budget"
         return 0
-    assert row is not None, f"{what}: the indexer should be on above the budget"
-    assert (row[t + 1 :] != 0).all(), f"{what}: a future or unused cache position is visible"
-    kept = row[: t + 1] == 0
+    assert not row[t + 1 :].any(), f"{what}: a future or unused cache position is visible"
+    kept = row[: t + 1]
     # Each complete block is kept or dropped whole; exactly k of them are kept, plus the whole partial tail.
     per_block = kept[: n * ratio].view(n, ratio)
     assert (per_block.all(-1) | ~per_block.any(-1)).all(), f"{what}: a complete block is only partly kept"
@@ -231,7 +285,7 @@ def _assert_budget_boundary(row, t, reference, cfg, what):
 
     if t in (2048, 2049, 2050):
         assert complete_blocks == k
-        assert row is None, f"{what}: the indexer should be off"
+        assert row[: t + 1].all() and not row[t + 1 :].any(), f"{what}: expected every token 0 .. {t}"
         assert reference[t, : t + 1].all(), f"{what}: expected dense causal attention"
         assert not reference[t, t + 1 :].any(), f"{what}: future tokens visible in reference"
         return
@@ -239,12 +293,12 @@ def _assert_budget_boundary(row, t, reference, cfg, what):
     assert t in (2051, 2052)
     assert complete_blocks == 513
     assert tail == t - 2051
-    kept = row[: t + 1] == 0
+    kept = row[: t + 1]
     complete = kept[: complete_blocks * ratio].view(complete_blocks, ratio)
     assert int(complete.all(-1).sum()) == k, f"{what}: expected {k} selected complete blocks"
     assert (complete.all(-1) | ~complete.any(-1)).all(), f"{what}: partial selection of a complete block"
     assert kept[complete_blocks * ratio : t + 1].all(), f"{what}: partial tail is masked"
-    assert (row[t + 1 :] != 0).all(), f"{what}: causal masking violation"
+    assert not row[t + 1 :].any(), f"{what}: causal masking violation"
     assert int(kept.sum()) == k * ratio + tail, f"{what}: incorrect visible token count"
 
 
@@ -278,81 +332,14 @@ def _assert_selection_matches_hf(kept, reference, scores, cfg, what):
     assert errors == 0, f"{what}: {errors} blocks kept/dropped against the HF scores beyond the bf16 tolerance"
 
 
-# SDPA decode splits the cache into 128-position k-chunks, one per core, and combines them in a tree; some runs of
-# all -inf chunks make it return zeros (PCC 0, still finite). The decode mask hits this past the position when the
-# cache is longer than the sequence, and on long dropped spans at long contexts, so it uses DECODE_MASKED instead.
-# name: (position, cache length, kept blocks: random / attention sink + most recent, -inf breaks the kernel)
-SDPA_MASK_CASES = {
-    "pos2687-cache2816-random": (2687, 2816, "random", False),
-    "pos2687-cache3072-random": (2687, 3072, "random", True),  # the demo with --max-seq-len 3072
-    "pos2687-cache4096-random": (2687, 4096, "random", True),
-    "pos8191-cache8192-sink_recent": (8191, 8192, "sink_recent", True),
-    "pos16383-cache16384-sink_recent": (16383, 16384, "sink_recent", True),
-}
-
-
-@torch.no_grad()
-@pytest.mark.skipif(ON_SIMULATOR, reason="ttsim cannot run the SDPA kernel (Disable_pack_zero_flags)")
-@pytest.mark.parametrize("mesh_device", [(1, 1)], ids=["1x1"], indirect=True)
-@pytest.mark.parametrize("case", SDPA_MASK_CASES)
-@pytest.mark.parametrize("fill", ["inf", "decode_masked"])
-def test_qsa_decode_mask_through_sdpa_decode(mesh_device, request, case, fill):
-    """A QSA-like decode mask through SDPA decode as Qwen38Attention._sdpa_decode runs it (6 query heads and one KV
-    head per device, k_chunk_size 128), against torch. With -inf the kernel is wrong (strict xfail, a kernel bug);
-    with the indexer's DECODE_MASKED it is right."""
-    pos, cache_len, layout, breaks_with_inf = SDPA_MASK_CASES[case]
-    if fill == "inf" and breaks_with_inf:
-        request.applymarker(pytest.mark.xfail(strict=True, reason="SDPA decode returns zeros on -inf k-chunks"))
-    nh, hd, ratio, topk = 6, 256, 4, 512
-    g = torch.Generator().manual_seed(0)
-    q = torch.randn(1, 1, nh, hd, generator=g)
-    k = torch.zeros(1, 1, cache_len, hd)  # unwritten cache slots are zero, as after reset_state
-    v = torch.zeros(1, 1, cache_len, hd)
-    k[..., : pos + 1, :] = torch.randn(pos + 1, hd, generator=g)
-    v[..., : pos + 1, :] = torch.randn(pos + 1, hd, generator=g)
-    n_blocks = (pos + 1) // ratio
-    if layout == "random":
-        blocks = torch.randperm(n_blocks, generator=g)[:topk]
-    else:  # long dropped spans between the sink and the recent blocks
-        blocks = torch.cat([torch.arange(64), torch.arange(n_blocks - (topk - 64), n_blocks)])
-    keep = torch.zeros(cache_len, dtype=torch.bool)
-    keep[(blocks[:, None] * ratio + torch.arange(ratio)).flatten()] = True
-    keep[n_blocks * ratio : pos + 1] = True  # the partial tail
-    mask = torch.zeros(1, 1, 1, cache_len).masked_fill(~keep, float("-inf") if fill == "inf" else DECODE_MASKED)
-
-    qb, kb, vb = (t.to(torch.bfloat16).float() for t in (q, k, v))
-    scores = (qb @ kb.transpose(-1, -2) * hd**-0.5).masked_fill(~keep, float("-inf"))
-    expected = torch.softmax(scores, dim=-1) @ vb
-
-    def put(t):
-        return ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
-
-    cfg = ttnn.SDPAProgramConfig(
-        compute_with_storage_grid_size=(8, 8), exp_approx_mode=False, q_chunk_size=0, k_chunk_size=128
-    )
-    out = ttnn.transformer.scaled_dot_product_attention_decode(
-        put(q),
-        put(k),
-        put(v),
-        is_causal=False,
-        attn_mask=ttnn.repeat(put(mask), (1, 1, nh, 1)),
-        scale=hd**-0.5,
-        program_config=cfg,
-    )
-    got = ttnn.to_torch(ttnn.get_device_tensors(out)[0]).float()[..., :nh, :hd]
-    assert torch.isfinite(got).all(), f"{case} {fill}: non-finite output"
-    p = pcc(expected, got)
-    print(f"QSA decode mask through SDPA decode, {case} {fill}: PCC {p:.6f}")
-    assert p >= 0.99, f"{case} {fill}: PCC {p:.6f} < 0.99"
-
-
 @torch.no_grad()
 @parametrize_galaxy()
 @pytest.mark.parametrize("seq_len", [128, 2048, 2051])
-def test_qsa_indexer_galaxy_is_off_below_budget(mesh_device, seq_len):
+def test_qsa_indexer_galaxy_keeps_every_token_below_budget(mesh_device, seq_len):
     args, _, _, indexer = _device_indexer(mesh_device, seq_len)
     x = torch.zeros(mesh_device.shape[0], 1, seq_len, args.dim)
-    assert indexer.forward_prefill(to_rows(mesh_device, x), None, None) is None
+    kept = _device_kept(mesh_device, indexer.forward_prefill(to_rows(mesh_device, x), None, None), seq_len, "prefill")
+    assert (kept == torch.ones(seq_len, seq_len, dtype=torch.bool).tril()).all()
 
 
 @torch.no_grad()
@@ -367,8 +354,8 @@ def test_qsa_indexer_galaxy_prefill_matches_hf(mesh_device, seq_len):
     g = torch.Generator().manual_seed(1)
     x = torch.randn(rows, seq_len, args.dim, generator=g).to(torch.bfloat16)
     cos, sin = args.rope_tables.prefill(mesh_device, seq_len)
-    mask = indexer.forward_prefill(to_rows(mesh_device, x[:, None]), cos, sin)
-    kept = per_device(mesh_device, mask) == 0  # [rows, cols, T, T]
+    indices = indexer.forward_prefill(to_rows(mesh_device, x[:, None]), cos, sin)
+    kept = _device_kept(mesh_device, indices, seq_len, f"T={seq_len}")  # [rows, cols, T, T]
 
     for r in range(rows):
         reference = ref.run_qsa_indexer(hf_indexer, cfg, x[r : r + 1])[0, 0]
@@ -402,16 +389,15 @@ def test_qsa_indexer_galaxy_decode_matches_hf(mesh_device, prefill_len, steps):
     cos, sin = args.rope_tables.prefill(mesh_device, prefill_len)
     indexer.forward_prefill(to_rows(mesh_device, x[:, None, :prefill_len]), cos, sin)
     for t in range(prefill_len, total):
-        mask = indexer.forward_decode(to_rows(mesh_device, x[:, None, t : t + 1]), pos=t)
-        masks = None if mask is None else per_device(mesh_device, mask)  # [rows, cols, 1, S]
+        indices = indexer.forward_decode(to_rows(mesh_device, x[:, None, t : t + 1]), pos=t)
+        masks = _device_kept(mesh_device, indices, total, f"position {t}")  # [rows, cols, 1, total]
         if (prefill_len, steps) == (2048, 5):
             for r in range(rows):
                 for c in range(cols):
-                    row = None if masks is None else masks[r, c, 0]
-                    _assert_budget_boundary(row, t, references[r], cfg, f"position {t} chip ({r}, {c})")
+                    _assert_budget_boundary(masks[r, c, 0], t, references[r], cfg, f"position {t} chip ({r}, {c})")
         differ = max(
             _assert_decode_step(
-                None if masks is None else masks[r, c, 0],
+                masks[r, c, 0],
                 t,
                 references[r],
                 scores[r],
@@ -421,7 +407,7 @@ def test_qsa_indexer_galaxy_decode_matches_hf(mesh_device, prefill_len, steps):
             for r in range(rows)
             for c in range(cols)
         )
-        if masks is not None:
+        if (t + 1) // cfg.indexer_compress_ratio > cfg.indexer_budget // cfg.indexer_compress_ratio:
             print(
                 f"QSA indexer decode position {t}, all 32 chips: at most {differ} blocks differ from HF, none beyond the tolerance"
             )

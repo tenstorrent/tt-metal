@@ -22,8 +22,9 @@ Layout (data parallel over the 8 mesh rows, TP 4 over the columns):
   injection.
 
 Bring-up limits: every row prefills the same number of tokens (a multiple of the GDN chunk, 128, of which the
-first valid_len are real and the rest right padding) and then decodes in lockstep, so all rows share one position. Above indexer_budget the attention layers run QSA sparse attention; its
-prefill mask is T x T per chip, so very long prompts need chunked prefill (not implemented).
+first valid_len are real and the rest right padding) and then decodes in lockstep, so all rows share one position.
+The attention layers run QSA sparse attention (each query attends to at most indexer_budget + 3 tokens); its prefill
+block scores are T x T / 4 per chip, so very long prompts need chunked prefill (not implemented).
 """
 
 from pathlib import Path

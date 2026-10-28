@@ -24,7 +24,7 @@ import ttnn
 from models.demos.qwen38_flash_next.sim import ON_SIMULATOR
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tests.galaxy import assert_rows_match, parametrize_galaxy, pcc, per_device, to_rows
-from models.demos.qwen38_flash_next.tests.test_qsa_indexer import _selection_errors
+from models.demos.qwen38_flash_next.tests.test_qsa_indexer import _device_kept, _selection_errors
 from models.demos.qwen38_flash_next.tt.attention import Qwen38Attention
 from models.demos.qwen38_flash_next.tt.model_config import Qwen38FlashNextModelArgs
 from models.demos.qwen38_flash_next.tt.qsa_indexer import IndexerConfig, Qwen38QSAIndexer
@@ -79,8 +79,8 @@ def test_qsa_attention_prefill_matches_hf(mesh_device, budget, seq_len):
     print(f"QSA attention {what}: device vs HF (its own indexer), worst chip PCC {worst:.6f}")
 
     if seq_len // indexer_cfg.compress_ratio > indexer_cfg.block_topk:
-        # Same selection on both sides: run the device indexer alone and feed its mask to the HF attention.
-        kept = per_device(mesh_device, attn.indexer.forward_prefill(x_tt, cos, sin)) == 0  # [rows, cols, T, T]
+        # Same selection on both sides: run the device indexer alone and feed its selection to the HF attention.
+        kept = _device_kept(mesh_device, attn.indexer.forward_prefill(x_tt, cos, sin), seq_len, what)  # [r, c, T, T]
         same = torch.stack(
             [ref.run_attention_with_selection(hf_attn, cfg, x[r : r + 1], kept[r, 0])[0] for r in range(rows)]
         )
@@ -168,15 +168,17 @@ def test_qsa_attention_decode_matches_hf(mesh_device, budget, prefill_len, steps
         )
         x_t = to_rows(mesh_device, x[:, None, t : t + 1])
         out = per_device(mesh_device, attn.forward_decode(x_t, cur, cos_d, sin_d, pos=t))  # [rows, cols, 1, H]
-        mask = probe.forward_decode(x_t, pos=t)
+        indices = probe.forward_decode(x_t, pos=t)
 
-        if mask is None:  # indexer off: plain causal attention on both sides
+        if (t + 1) // indexer_cfg.compress_ratio <= indexer_cfg.block_topk:  # every token kept: causal on both sides
             worst = assert_rows_match(out, hf[:, t : t + 1], PCC, f"attention vs HF {what}")
             print(f"QSA attention {what}: device vs HF, worst chip PCC {worst:.6f}")
             continue
 
         # 1. Same selection on both sides: checks that the block applies the mask (ties cannot matter here).
-        kept = per_device(mesh_device, mask)[:, 0, 0, : t + 1] == 0  # [rows, t + 1], one chip per row
+        kept = _device_kept(mesh_device, indices, max_seq_len, what)[
+            :, 0, 0, : t + 1
+        ]  # [rows, t + 1], one chip per row
         same = []
         for r in range(rows):
             selection = causal.clone()
@@ -260,9 +262,10 @@ def _run_yarn_attention(mesh_device, start, prefill_len, device_rope=None):
     cos, sin = tables.prefill(mesh_device, prefill_len, start=start)
     prompt = to_rows(mesh_device, x[:, None, :prefill_len])
     out = per_device(mesh_device, attn.forward_prefill(prompt, cos, sin, rope_offset=start))
-    mask = probe.forward_prefill(prompt, cos, sin, rope_offset=start)
-    # The indexer has no CCL: the chips of a row compute the same mask; the row's first chip is checked.
-    kept = None if mask is None else per_device(mesh_device, mask)[:, 0] == 0  # [rows, T, T]
+    indices = probe.forward_prefill(prompt, cos, sin, rope_offset=start)
+    # The indexer has no CCL: the chips of a row compute the same selection; the row's first chip is checked.
+    sparse = prefill_len // indexer_cfg.compress_ratio > k
+    kept = _device_kept(mesh_device, indices, prefill_len, where)[:, 0] if sparse else None  # [rows, T, T]
     for r in range(rows):
         p = min(pcc(out[r, c], hf[r, :prefill_len]) for c in range(out.shape[1]))
         check(p >= PCC, f"{where} prefill row {r}: worst chip PCC {p:.6f} vs HF")
@@ -281,15 +284,15 @@ def _run_yarn_attention(mesh_device, start, prefill_len, device_rope=None):
         )
         x_t = to_rows(mesh_device, x[:, None, t : t + 1])
         out = per_device(mesh_device, attn.forward_decode(x_t, cur, cos_d, sin_d, pos=t))  # [rows, cols, 1, H]
-        mask = probe.forward_decode(x_t, pos=t)
-        rows_kept = None if mask is None else per_device(mesh_device, mask)[:, 0, 0] == 0  # [rows, S], first chip
+        indices = probe.forward_decode(x_t, pos=t)
+        n = (t + 1) // indexer_cfg.compress_ratio
+        rows_kept = _device_kept(mesh_device, indices, t + 1, f"{where} decode {t}")[:, 0, 0] if n > k else None
         for r in range(rows):
             what = f"{where} decode position {start + t} row {r}"
             p = min(pcc(out[r, c], hf[r, t : t + 1]) for c in range(out.shape[1]))
-            if mask is None:
+            if rows_kept is None:
                 check(p >= PCC, f"{what}: worst chip PCC {p:.6f} vs HF")
                 continue
-            n = (t + 1) // indexer_cfg.compress_ratio
             kept = rows_kept[r, : n * indexer_cfg.compress_ratio]
             check_selection(kept.view(n, -1)[:, 0][None], scores[r, t : t + 1, :n], what)
             # A single decode row is sensitive to which tied block is dropped (see test_qsa_attention_decode_matches_hf).

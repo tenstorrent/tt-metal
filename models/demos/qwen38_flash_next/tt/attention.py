@@ -1,18 +1,19 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Gated full attention of Qwen3.8-Flash-Next with QSA sparse attention (prefill), on Blackhole Galaxy.
+"""Gated full attention of Qwen3.8-Flash-Next with QSA sparse attention, on Blackhole Galaxy.
 
 Reference: HF Qwen4ExpTextAttention. Same block as the Qwen3.6 one (qwen36 TPAttention: 2D TP, gated output,
-partial RoPE, replicated KV heads), plus the QSA indexer (tt/qsa_indexer.py): above its budget the indexer's
-mask replaces the causal one, so each query attends only to the tokens it selected.
+partial RoPE, replicated KV heads), plus the QSA indexer (tt/qsa_indexer.py): every query attends only to the tokens
+the indexer selected (all of them up to the budget), gathered from the KV cache by index (tt/sparse_kv_cache.py,
+ttnn.transformer.sparse_sdpa) in prefill and decode alike. The cost per query is bounded by the budget, not by the
+sequence length.
 
-Kept separate from qwen36 so that Qwen3.8-only changes never touch the validated Qwen3.6 model: the class
-inherits TPAttention (weights, decode, KV caches) and overrides only forward_prefill.
+Kept separate from qwen36 so that Qwen3.8-only changes never touch the validated Qwen3.6 model: the class inherits
+TPAttention for the weights, projections and head layouts, and owns its KV cache, prefill and decode.
 
-Simulator: the SDPA kernel uses packer L1 accumulation in its softmax whatever the compute config, which ttsim
-does not model (Disable_pack_zero_flags). Under TT_METAL_SIMULATOR the attention is therefore computed from plain
-ops instead (matmul, mask, softmax, matmul, all without L1 accumulation): the same math, so the rest of the block
-and the mask can be validated on the simulator. Hardware always runs SDPA.
+Simulator: under TT_METAL_SIMULATOR the attention is computed from plain ops instead (the index rows turned into a
+dense mask on the host, then matmul, mask, softmax, matmul, all without packer L1 accumulation, which ttsim does not
+model): the same math at simulator lengths. Hardware always runs sparse_sdpa.
 """
 
 from pathlib import Path
@@ -25,7 +26,8 @@ from models.demos.blackhole.qwen36.tt.attention.rope_tp import apply_partial_rop
 from models.demos.blackhole.qwen36.tt.attention.tp import TPAttention, load_attention_weights_tp
 from models.demos.blackhole.qwen36.utils.substate import substate
 from models.demos.qwen38_flash_next.sim import ON_SIMULATOR
-from models.demos.qwen38_flash_next.tt.qsa_indexer import IndexerConfig, Qwen38QSAIndexer
+from models.demos.qwen38_flash_next.tt.qsa_indexer import IndexerConfig, Qwen38QSAIndexer, kept_tokens
+from models.demos.qwen38_flash_next.tt.sparse_kv_cache import SparseKVCache
 
 # Simulator-only attention: no packer L1 accumulation (ttsim aborts on it), exact softmax.
 COMPUTE_NO_L1_ACC = ttnn.WormholeComputeKernelConfig(
@@ -44,9 +46,9 @@ class Qwen38Attention(TPAttention):
         # The indexer reads the full hidden state; the fused all-gather in-projection would hand forward_prefill
         # a K-sharded x.
         assert not self._fuse_agmm, "QSA needs the replicated attention input (fused AG in-projection is on)"
-        # SDPA decode with the indexer's mask needs the mask as wide as the KV cache and a multiple of its k-chunk;
-        # the indexer's caches are whole 128-position tiles of blocks.
-        assert args.max_seq_len % 128 == 0, f"max_seq_len {args.max_seq_len} must be a multiple of 128 (QSA decode)"
+        assert self.NKV == 1, f"the sparse KV cache holds one KV head per device, got {self.NKV}"
+        # The indexer's caches are whole 128-position tiles of blocks.
+        assert args.max_seq_len % 128 == 0, f"max_seq_len {args.max_seq_len} must be a multiple of 128 (QSA)"
         indexer_sd = sd.sub("indexer.") if hasattr(sd, "sub") else substate(sd, "indexer")
         self.indexer = Qwen38QSAIndexer(
             mesh,
@@ -54,21 +56,29 @@ class Qwen38Attention(TPAttention):
             indexer_sd,
             cache_dir=None if cache_dir is None else Path(cache_dir) / "indexer",
         )
-        self._causal_masks = {}  # S -> additive causal mask, simulator path only
-        self._head_zeros = None  # [1, 1, NH, 1] zeros, see _per_head
+        self.kv_cache = None  # SparseKVCache, see reset_state
+
+    def reset_state(self):
+        """New sequence: reset the indexer's key caches. The KV cache is allocated once and kept: a query's index row
+        names only positions written before it (the prompt rows in prefill, every earlier row in decode), so rows left
+        from an earlier sequence are never read."""
+        if self.kv_cache is None:
+            self.kv_cache = SparseKVCache(self.mesh, self.args.max_seq_len, self.HD)
+        self.indexer.reset_state(self.args.max_seq_len)
 
     def forward_prefill(self, x, cos_tt, sin_tt, valid_len=None, rope_offset=0):
-        """Prefill with QSA. x [1,1,S,dim] replicated on the row; cos/sin [1,1,S,rope_dim].
-        Same as TPAttention.forward_prefill, except for the mask: the indexer's above the budget, causal below.
+        """Prefill of a new sequence with QSA. x [1,1,S,dim] replicated on the row; cos/sin [1,1,S,rope_dim].
         valid_len: the first valid_len tokens are real, the rest right padding (causal, so the real outputs do not
         see it); decode continues at valid_len, overwriting the padding's KV cache rows before it attends to them.
         rope_offset: RoPE position of the first token, when cos / sin start there (Qwen38QSAIndexer.forward_prefill);
-        the KV caches stay indexed from 0, and decode passes cur_pos and pos as cache indices."""
-        tw, NH, NKV, HD = self.tw, self.NH, self.NKV, self.HD
+        the caches stay indexed from 0, and decode passes cur_pos and pos as cache indices."""
+        tw, NH, NKV = self.tw, self.NH, self.NKV
         S = x.shape[-2]
-        mask = self.indexer.forward_prefill(
+        if self.kv_cache is None:
+            self.reset_state()
+        indices = self.indexer.forward_prefill(
             x, cos_tt, sin_tt, valid_len, rope_offset=rope_offset
-        )  # None at or below the budget
+        )  # [1, 1, S, width]
 
         qg, kp, vp = self._qkv(x)
         q, gate_flat, k, v = self._make_heads(qg, kp, vp, S)
@@ -78,19 +88,12 @@ class Qwen38Attention(TPAttention):
         q = apply_partial_rope_prefill(q, cos_tt, sin_tt, NH, self.rope_dim)
         k = apply_partial_rope_prefill(k, cos_tt, sin_tt, NKV, self.rope_dim)
 
-        # Fill per-head KV cache for decode (stateful path only)
-        if self.k_caches is not None:
-            # Don't deallocate slices — for NKV==1 they alias k/v used by the attention
-            for h in range(NKV):
-                ttnn.fill_cache(self.k_caches[h], ttnn.slice(k, (0, h, 0, 0), (1, h + 1, S, HD)), 0)
-                ttnn.fill_cache(self.v_caches[h], ttnn.slice(v, (0, h, 0, 0), (1, h + 1, S, HD)), 0)
-
-        attn = self._attention_from_ops(q, k, v, mask) if ON_SIMULATOR else self._sdpa(q, k, v, mask)
-        ttnn.deallocate(q)
+        self.kv_cache.write(k, v, 0)
         ttnn.deallocate(k)
         ttnn.deallocate(v)
-        if mask is not None:
-            ttnn.deallocate(mask)
+        attn = self._attend(q, indices, S)
+        ttnn.deallocate(q)
+        ttnn.deallocate(indices)
 
         attn = self._concat_heads(attn)
         gated = ttnn.multiply(attn, ttnn.sigmoid(gate_flat, memory_config=L1), memory_config=ttnn.DRAM_MEMORY_CONFIG)
@@ -100,25 +103,18 @@ class Qwen38Attention(TPAttention):
         ttnn.deallocate(gated)
         return tpc.tp_all_reduce(partial, self.mesh, self.tt_ccl, self.args)
 
-    def reset_state(self):
-        """New sequence: clear the KV caches and the indexer's key caches."""
-        super().reset_state()
-        self.indexer.reset_state(self.args.max_seq_len)
-
     def forward_decode(self, x, cur_pos_tt, cos_tt, sin_tt, page_table=None, pos=None):
-        """One decode step with QSA. x [1,1,B,dim] replicated on the row; cur_pos_tt / cos / sin as for
-        TPAttention.forward_decode. Same as TPAttention's internal-cache decode path, except for the mask: the
-        indexer's mask row above the budget, causal below. One user per mesh row (B = 1): the indexer keeps one
-        sequence.
-        pos: the host value of cur_pos_tt. The indexer counts positions itself; pass pos so that it checks they
-        agree (reading cur_pos_tt back from the device would add a sync to every step)."""
-        assert page_table is None and not self.use_paged, "QSA decode supports the internal KV caches only"
+        """One decode step with QSA. x [1,1,B,dim] replicated on the row; cos / sin as for
+        TPAttention.forward_decode. One user per mesh row (B = 1): the indexer keeps one sequence.
+        The cache row is written at the indexer's position (host side); cur_pos_tt is not read.
+        pos: the host value of cur_pos_tt, checked against the indexer's own count."""
+        assert page_table is None and not self.use_paged, "QSA decode supports the internal KV cache only"
         assert self.B == 1, "QSA decode keeps one sequence per mesh row (max_batch_size=1)"
-        tw, B, NH, NKV, HD = self.tw, self.B, self.NH, self.NKV, self.HD
+        tw, B, NH, NKV = self.tw, self.B, self.NH, self.NKV
         L1 = ttnn.L1_MEMORY_CONFIG
-        if self.k_caches is None:
+        if self.kv_cache is None:
             self.reset_state()
-        mask = self.indexer.forward_decode(x, pos)  # mask row [1,1,1,S] or None at or below the budget
+        indices = self.indexer.forward_decode(x, pos)  # [1, 1, 1, width]
         pos = self.indexer._pos - 1  # this token's position
 
         qg, kp, vp = self._qkv(x)
@@ -128,36 +124,16 @@ class Qwen38Attention(TPAttention):
         q = apply_partial_rope_decode(q, cos_tt, sin_tt, NH, B, self.rope_dim)
         k = apply_partial_rope_decode(k, cos_tt, sin_tt, NKV, B, self.rope_dim)
 
-        # Internal per-head KV caches; pad NKV head dim to 32 for tile-aligned update
-        for h in range(NKV):
-            k_h = ttnn.pad(ttnn.slice(k, (0, 0, h, 0), (1, B, h + 1, HD)), [1, B, 32, HD], [0, 0, 0, 0], 0.0)
-            v_h = ttnn.pad(ttnn.slice(v, (0, 0, h, 0), (1, B, h + 1, HD)), [1, B, 32, HD], [0, 0, 0, 0], 0.0)
-            k_sh = ttnn.to_memory_config(k_h, self.args.kv_update_shard_cfg)
-            v_sh = ttnn.to_memory_config(v_h, self.args.kv_update_shard_cfg)
-            ttnn.deallocate(k_h)
-            ttnn.deallocate(v_h)
-            ttnn.experimental.paged_update_cache(self.k_caches[h], k_sh, update_idxs_tensor=cur_pos_tt)
-            ttnn.experimental.paged_update_cache(self.v_caches[h], v_sh, update_idxs_tensor=cur_pos_tt)
-            ttnn.deallocate(k_sh)
-            ttnn.deallocate(v_sh)
+        self.kv_cache.write(k, v, pos)  # k / v [1, 1, 1, HD]: one user, one KV head
         ttnn.deallocate(k)
         ttnn.deallocate(v)
-        if NKV == 1:
-            k_full, v_full = self.k_caches[0], self.v_caches[0]
-        else:
-            k_full = ttnn.concat(self.k_caches, dim=1)
-            v_full = ttnn.concat(self.v_caches, dim=1)
-
-        if not ON_SIMULATOR:
-            attn_out = self._sdpa_decode(q, k_full, v_full, cur_pos_tt, mask)
-        else:  # ttsim cannot run the SDPA kernel (Disable_pack_zero_flags): the same math from plain ops
-            attn_out = self._attention_decode_from_ops(q, k_full, v_full, mask, pos)
+        q_heads = ttnn.transpose(q, 1, 2)  # [1, NH, 1, HD]: the heads of this token
         ttnn.deallocate(q)
-        if mask is not None:
-            ttnn.deallocate(mask)
-        if NKV > 1:  # temporary concatenated copies; with one KV head k_full / v_full are the caches themselves
-            ttnn.deallocate(k_full)
-            ttnn.deallocate(v_full)
+        attn = self._attend(q_heads, indices, pos + 1)
+        ttnn.deallocate(q_heads)
+        ttnn.deallocate(indices)
+        attn_out = ttnn.to_memory_config(ttnn.transpose(attn, 1, 2), L1)  # [1, B, NH, HD], as SDPA decode
+        ttnn.deallocate(attn)
 
         gated = ttnn.multiply(attn_out, ttnn.sigmoid(gate, memory_config=L1), memory_config=L1)
         ttnn.deallocate(attn_out)
@@ -168,93 +144,39 @@ class Qwen38Attention(TPAttention):
         wo_partial = ttnn.reshape(wo_partial, (1, 1, B, wo_partial.shape[-1]))
         return tpc.tp_all_reduce(wo_partial, self.mesh, self.tt_ccl, self.args)
 
-    def _sdpa_decode(self, q, k, v, cur_pos_tt, mask):
-        """SDPA decode over the full KV cache (TPAttention's non-paged config); the QSA mask row, repeated per
-        query head, replaces the causal cur_pos bound when given."""
-        cfg = ttnn.SDPAProgramConfig(
-            compute_with_storage_grid_size=(8, 8), exp_approx_mode=False, q_chunk_size=0, k_chunk_size=128
-        )
-        if mask is None:
-            return ttnn.transformer.scaled_dot_product_attention_decode(
-                q, k, v, cur_pos_tensor=cur_pos_tt, scale=self.scale, program_config=cfg
-            )
-        per_head = self._per_head(mask)  # [1, 1, NH, S]
-        out = ttnn.transformer.scaled_dot_product_attention_decode(
-            q, k, v, is_causal=False, attn_mask=per_head, scale=self.scale, program_config=cfg
-        )
-        ttnn.deallocate(per_head)
-        return out
+    def _attend(self, q, indices, n_keys):
+        """Attention of q [1, NH, S, HD] over the cache positions in its index rows [1, 1, S, width] (all below
+        n_keys) -> [1, NH, S, HD] TILE."""
+        if not ON_SIMULATOR:
+            return self.kv_cache.attend(q, indices, self.scale)
+        return self._attend_from_ops(q, indices, n_keys)
 
-    def _per_head(self, mask):
-        """Decode mask row [1, 1, 1, S] -> [1, 1, NH, S], one row per query head (SDPA decode wants the mask's head
-        count to equal Q's). A broadcast add streams tile by tile; ttnn.repeat over the head dim goes row-major with
-        buffers as wide as S, which does not fit in L1 at S = 1M."""
-        if self._head_zeros is None:
-            self._head_zeros = ttnn.from_torch(
-                torch.zeros(1, 1, self.NH, 1),
-                dtype=ttnn.bfloat16,
-                layout=ttnn.TILE_LAYOUT,
-                device=self.mesh,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
-            )
-        return ttnn.add(mask, self._head_zeros, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-
-    def _attention_decode_from_ops(self, q, k, v, mask, pos):
-        """Simulator stand-in for SDPA decode: softmax(q k^T * scale + mask) v over the full KV cache, from plain ops
-        without L1 accumulation. q [1, 1, NH, HD] (one user), k / v [1, 1, S, HD] -> [1, 1, NH, HD] (as SDPA decode).
-        mask: the QSA row [1, 1, 1, S], or None for causal (positions <= pos)."""
-        assert self.NKV == 1, "simulator decode path: one KV head per device"
-        S = k.shape[-2]
-        causal_row = None
-        if mask is None:
-            row = torch.zeros(1, 1, 1, S).masked_fill(torch.arange(S) > pos, float("-inf"))
-            mask = causal_row = ttnn.from_torch(
-                row,
-                dtype=ttnn.bfloat16,
-                layout=ttnn.TILE_LAYOUT,
-                device=self.mesh,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
-            )
-        per_head = self._per_head(mask)  # [1, 1, NH, S]
-        out = self._masked_softmax_attention(q, k, v, per_head)  # [1, 1, NH, HD]
-        ttnn.deallocate(per_head)
-        if causal_row is not None:  # built here; a QSA mask belongs to the caller
-            ttnn.deallocate(causal_row)
-        return out
-
-    def _sdpa(self, q, k, v, mask):
-        """Flash attention (TPAttention's program config); the QSA mask replaces is_causal when given."""
-        S = q.shape[-2]
-        ch = min(128 if S >= 2048 else 64, max(32, -(-S // 32) * 32))
-        cfg = ttnn.SDPAProgramConfig(
-            compute_with_storage_grid_size=(8, 8), exp_approx_mode=False, q_chunk_size=ch, k_chunk_size=ch
-        )
-        return ttnn.transformer.scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            is_causal=mask is None,
-            attn_mask=mask,
-            scale=self.scale,
+    def _attend_from_ops(self, q, indices, n_keys):
+        """Simulator stand-in for the sparse attention: the index rows as a dense additive mask over the first n_keys
+        cache positions, then softmax(q k^T * scale + mask) v from plain ops. Each mesh row has its own sequence, so
+        the mask is built per row and uploaded back to that row."""
+        rows, cols = self.mesh.shape
+        per_row = ttnn.to_torch(
+            indices, mesh_composer=ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=(rows, cols), dims=(0, 1))
+        )  # [rows, cols, S, width]
+        kept = torch.stack([kept_tokens(per_row[r, 0], n_keys) for r in range(rows)])  # [rows, S, n_keys]
+        masks = torch.zeros(kept.shape).masked_fill(~kept, float("-inf"))
+        mask = ttnn.from_torch(
+            masks[:, None],
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.mesh,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            program_config=cfg,
+            mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=(rows, cols), dims=(0, None)),
         )
-
-    def _attention_from_ops(self, q, k, v, mask):
-        """Simulator stand-in for SDPA: softmax(q k^T * scale + mask) v from plain ops, no L1 accumulation.
-        q [1, NH, S, HD], k / v [1, NKV, S, HD] -> [1, NH, S, HD] (as SDPA)."""
-        S = q.shape[-2]
-        grouped = self.NH != self.NKV  # GQA: every query head uses its group's KV head
-        k_rep = ttnn.repeat_interleave(k, self.NH // self.NKV, dim=1) if grouped else k
-        v_rep = ttnn.repeat_interleave(v, self.NH // self.NKV, dim=1) if grouped else v
-        if mask is None:
-            mask = self._causal_mask(S)  # cached, not freed here
+        k, v = self.kv_cache.keys_values(n_keys)  # [1, 1, n_keys, HD]
+        k_rep = ttnn.repeat_interleave(k, self.NH, dim=1)  # GQA: every query head uses the device's KV head
+        v_rep = ttnn.repeat_interleave(v, self.NH, dim=1)
+        ttnn.deallocate(k)
+        ttnn.deallocate(v)
         out = self._masked_softmax_attention(q, k_rep, v_rep, mask)
-        if grouped:  # the repeated copies; k / v belong to the caller
-            ttnn.deallocate(k_rep)
-            ttnn.deallocate(v_rep)
+        for t in (k_rep, v_rep, mask):
+            ttnn.deallocate(t)
         return out
 
     def _masked_softmax_attention(self, q, k, v, mask):
@@ -270,16 +192,3 @@ class Qwen38Attention(TPAttention):
         out = ttnn.matmul(probs, v, compute_kernel_config=COMPUTE_NO_L1_ACC, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(probs)
         return out
-
-    def _causal_mask(self, S):
-        if S not in self._causal_masks:
-            m = torch.full((S, S), float("-inf")).triu(1)[None, None]
-            self._causal_masks[S] = ttnn.from_torch(
-                m,
-                dtype=ttnn.bfloat16,
-                layout=ttnn.TILE_LAYOUT,
-                device=self.mesh,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
-            )
-        return self._causal_masks[S]
