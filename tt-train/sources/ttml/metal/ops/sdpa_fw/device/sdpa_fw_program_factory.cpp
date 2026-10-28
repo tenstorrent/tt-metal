@@ -290,11 +290,14 @@ tt::tt_metal::ProgramDescriptor describe_program(
                         tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM))),
             device);
     }
-    // The mergers' semaphores: ids 0..kMaxMergersPerCore-1 on every core with work.
-    std::vector<uint32_t> semaphore_ids;
-    for (uint32_t i = 0; i < kMaxMergersPerCore; ++i) {
-        desc.semaphores.push_back(make_semaphore_descriptor(i, all_cores));
-        semaphore_ids.push_back(i);
+    // The mergers' semaphores, one per merger a core may hold, ids 0..kMaxMergersPerCore-1; the kernels take
+    // their ids at fixed compile-arg positions, so a program without split units passes zeros there.
+    std::vector<uint32_t> semaphore_ids(kMaxMergersPerCore, 0U);
+    if (split_units) {
+        for (uint32_t i = 0; i < kMaxMergersPerCore; ++i) {
+            desc.semaphores.push_back(make_semaphore_descriptor(i, all_cores));
+            semaphore_ids[i] = i;
+        }
     }
 
     // -------------------------------------------------------------------------
