@@ -33,7 +33,6 @@ import pytest
 import torch
 
 import ttnn
-from models.demos.blackhole.qwen36.tt.attention.rope_tp import rot_mats_decode, rot_mats_prefill
 from models.demos.qwen38_flash_next.sim import ON_SIMULATOR
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tests.galaxy import assert_rows_match, parametrize_galaxy, per_device, to_rows
@@ -222,7 +221,7 @@ def test_decoder_layer_matches_hf(mesh_device, variant):
 
     rope = {}
     if not layer.is_linear:
-        rope["cos"], rope["sin"] = rot_mats_prefill(mesh_device, args.rope_head_dim, seq_len, args.rope_theta)
+        rope["cos"], rope["sin"] = args.rope_tables.prefill(mesh_device, seq_len)
     h_tt = _upload_rows(mesh_device, h[:, None, :seq_len])
     out = layer.forward(h_tt, mode="prefill", ple_input_ids=ids[:, :seq_len], **rope)
     ttnn.deallocate(h_tt)
@@ -240,9 +239,7 @@ def test_decoder_layer_matches_hf(mesh_device, variant):
         t = seq_len + step
         if not layer.is_linear:
             pos = torch.tensor([t], dtype=torch.int32)
-            rope["cos"], rope["sin"] = rot_mats_decode(
-                mesh_device, args.rope_head_dim, args.max_seq_len, args.rope_theta, pos
-            )
+            rope["cos"], rope["sin"] = args.rope_tables.decode(mesh_device, pos)
             rope["position_tensor"] = ttnn.from_torch(
                 pos, dtype=ttnn.int32, device=mesh_device, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device)
             )

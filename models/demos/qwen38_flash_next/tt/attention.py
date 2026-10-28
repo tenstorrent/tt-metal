@@ -14,6 +14,7 @@ does not model (Disable_pack_zero_flags). Under TT_METAL_SIMULATOR the attention
 ops instead (matmul, mask, softmax, matmul, all without L1 accumulation): the same math, so the rest of the block
 and the mask can be validated on the simulator. Hardware always runs SDPA.
 """
+
 from pathlib import Path
 
 import torch
@@ -55,14 +56,18 @@ class Qwen38Attention(TPAttention):
         )
         self._causal_masks = {}  # S -> additive causal mask, simulator path only
 
-    def forward_prefill(self, x, cos_tt, sin_tt, valid_len=None):
+    def forward_prefill(self, x, cos_tt, sin_tt, valid_len=None, rope_offset=0):
         """Prefill with QSA. x [1,1,S,dim] replicated on the row; cos/sin [1,1,S,rope_dim].
         Same as TPAttention.forward_prefill, except for the mask: the indexer's above the budget, causal below.
         valid_len: the first valid_len tokens are real, the rest right padding (causal, so the real outputs do not
-        see it); decode continues at valid_len, overwriting the padding's KV cache rows before it attends to them."""
+        see it); decode continues at valid_len, overwriting the padding's KV cache rows before it attends to them.
+        rope_offset: RoPE position of the first token, when cos / sin start there (Qwen38QSAIndexer.forward_prefill);
+        the KV caches stay indexed from 0, and decode passes cur_pos and pos as cache indices."""
         tw, NH, NKV, HD = self.tw, self.NH, self.NKV, self.HD
         S = x.shape[-2]
-        mask = self.indexer.forward_prefill(x, cos_tt, sin_tt, valid_len)  # None at or below the budget
+        mask = self.indexer.forward_prefill(
+            x, cos_tt, sin_tt, valid_len, rope_offset=rope_offset
+        )  # None at or below the budget
 
         qg, kp, vp = self._qkv(x)
         q, gate_flat, k, v = self._make_heads(qg, kp, vp, S)

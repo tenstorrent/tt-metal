@@ -31,7 +31,6 @@ from pathlib import Path
 import torch
 
 import ttnn
-from models.demos.blackhole.qwen36.tt.attention.rope_tp import rot_mats_decode, rot_mats_prefill
 from models.demos.blackhole.qwen36.tt.tp_common import tp_mapper
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
 from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecoderLayer
@@ -210,7 +209,7 @@ class Qwen38FlashNextModel:
         self.reset_state()
         rope = {}
         if self.has_attention:
-            rope["cos"], rope["sin"] = rot_mats_prefill(self.mesh, self.args.rope_head_dim, t, self.args.rope_theta)
+            rope["cos"], rope["sin"] = self.args.rope_tables.prefill(self.mesh, t)
         try:
             h = self._run_layers(self._embed(tokens), "prefill", tokens, valid_len=valid_len, **rope)
         finally:
@@ -242,9 +241,7 @@ class Qwen38FlashNextModel:
         rope = {}
         if self.has_attention:
             pos = torch.tensor([position], dtype=torch.int32)
-            rope["cos"], rope["sin"] = rot_mats_decode(
-                self.mesh, self.args.rope_head_dim, self.args.max_seq_len, self.args.rope_theta, pos
-            )
+            rope["cos"], rope["sin"] = self.args.rope_tables.decode(self.mesh, pos)
             rope["position_tensor"] = ttnn.from_torch(
                 pos, dtype=ttnn.int32, device=self.mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh)
             )

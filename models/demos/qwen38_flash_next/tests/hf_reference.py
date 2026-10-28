@@ -18,20 +18,41 @@ from huggingface_hub import snapshot_download
 from transformers import AutoConfig
 from transformers.models.qwen4_exp import modeling_qwen4_exp as hf
 
+from models.demos.qwen38_flash_next.tt.rope import rope_parameters_from_env
 from models.demos.qwen38_flash_next.tt.weight_mapping import Qwen4ExpCheckpoint, load_qwen4_exp_state_dict
+
+# The served YaRN RoPE (vLLM --hf-overrides text_config.rope_parameters of the customer spec): context 262,144 -> 1M.
+YARN_ROPE_PARAMETERS = {
+    "mrope_interleaved": True,
+    "mrope_section": [11, 11, 10],
+    "rope_type": "yarn",
+    "rope_theta": 10000000,
+    "partial_rotary_factor": 0.25,
+    "factor": 4.0,
+    "original_max_position_embeddings": 262144,
+}
 
 
 def text_config(**overrides):
-    """Flash-Next text config (config files only, no weights), eager attention, optional field overrides."""
+    """Flash-Next text config (config files only, no weights), eager attention, optional field overrides. The RoPE
+    is the served one, as for Qwen38FlashNextModelArgs: QWEN38_HF_OVERRIDES applies, a rope_parameters override wins."""
     path = os.environ.get("HF_MODEL", "Qwen/Qwen3.8-Flash-Next")
     if not os.path.isfile(os.path.join(path, "config.json")):
         offline = os.getenv("HF_HUB_OFFLINE") == "1" or os.getenv("CI") == "true"
         path = snapshot_download(path, allow_patterns=["*.json"], local_files_only=offline)
     cfg = copy.deepcopy(AutoConfig.from_pretrained(path).get_text_config())
     cfg._attn_implementation = "eager"
+    served = rope_parameters_from_env(cfg.rope_parameters)
+    if served is not None:
+        cfg.rope_parameters = served
     for k, v in overrides.items():
         setattr(cfg, k, v)
     return cfg
+
+
+def text_position_ids(B, T, start=0):
+    """Text M-RoPE position ids [3, B, T]: start .. start + T - 1 on all three streams."""
+    return (start + torch.arange(T))[None, None].expand(3, B, T)
 
 
 def _bf16_weights(module):
@@ -73,19 +94,19 @@ def attention(cfg, seed=0, layer_idx=3):
 
 
 @torch.no_grad()
-def run_attention(m, cfg, x):
-    """Causal gated attention over x [B, T, H] at positions 0..T-1 (text-only M-RoPE) -> [B, T, H]."""
+def run_attention(m, cfg, x, start=0):
+    """Causal gated attention over x [B, T, H] at positions start..start+T-1 (text-only M-RoPE; no earlier tokens)
+    -> [B, T, H]."""
     B, T, _ = x.shape
     x = x.float()
-    pos = torch.arange(T)[None, None].expand(3, B, T)
-    cos, sin = hf.Qwen4ExpTextRotaryEmbedding(cfg)(x, pos)
+    cos, sin = hf.Qwen4ExpTextRotaryEmbedding(cfg)(x, text_position_ids(B, T, start))
     mask = torch.full((T, T), float("-inf")).triu(1)[None, None].expand(B, 1, T, T)
     out, _ = m(x, (cos, sin), mask)
     return out
 
 
 @torch.no_grad()
-def run_attention_with_selection(m, cfg, x, selection):
+def run_attention_with_selection(m, cfg, x, selection, start=0):
     """run_attention with the given token selection (bool [T, T], True = visible) in place of the layer's own
     QSA indexer, e.g. to run the HF attention with the device indexer's selection."""
     T = x.shape[1]
@@ -95,7 +116,7 @@ def run_attention_with_selection(m, cfg, x, selection):
     assert not selection.triu(1).any(), "selection exposes future tokens"
     selected = torch.zeros(T, T).masked_fill(~selection, float("-inf"))[None, None]
     with mock.patch.object(m.indexer, "forward", lambda *args, **kwargs: selected):
-        return run_attention(m, cfg, x)
+        return run_attention(m, cfg, x, start)
 
 
 # -------------------------------------------------------------------------------------- QSA indexer
@@ -109,25 +130,24 @@ def qsa_indexer(cfg, seed=0, layer_idx=3):
 
 
 @torch.no_grad()
-def run_qsa_indexer(m, cfg, x):
-    """QSA selection over x [B, T, H] at positions 0..T-1 -> bool mask [B, 1, T, T] (True = visible).
+def run_qsa_indexer(m, cfg, x, start=0):
+    """QSA selection over x [B, T, H] at positions start..start+T-1 -> bool mask [B, 1, T, T] (True = visible).
     Equals the causal mask while every query sees at most indexer_budget // indexer_compress_ratio blocks."""
     B, T, _ = x.shape
     x = x.float()
-    pos = torch.arange(T)[None, None].expand(3, B, T)
-    cos, sin = hf.Qwen4ExpTextRotaryEmbedding(cfg)(x, pos)
+    cos, sin = hf.Qwen4ExpTextRotaryEmbedding(cfg)(x, text_position_ids(B, T, start))
     causal = torch.ones(T, T, dtype=torch.bool).tril()[None, None].expand(B, 1, T, T)
     return m(x, (cos, sin), causal, None)
 
 
-def _qsa_queries_and_block_keys(m, cfg, x):
-    """HF indexer math of a causal prefill over x [B, T, H]: queries [B, T, n_heads, d] (normed, RoPE) and the
-    pooled block keys [B, T / ratio, d] (mean of each complete block's keys, k_layernorm, RoPE at its first token)."""
+def _qsa_queries_and_block_keys(m, cfg, x, start=0):
+    """HF indexer math of a causal prefill over x [B, T, H] at positions start..start+T-1: queries [B, T, n_heads, d]
+    (normed, RoPE) and the pooled block keys [B, T / ratio, d] (mean of each complete block's keys, k_layernorm, RoPE
+    at its first token)."""
     B, T, _ = x.shape
     x = x.float()
     r, d = m.compress_ratio, m.index_head_dim
-    pos = torch.arange(T)[None, None].expand(3, B, T)
-    cos, sin = hf.Qwen4ExpTextRotaryEmbedding(cfg)(x, pos)
+    cos, sin = hf.Qwen4ExpTextRotaryEmbedding(cfg)(x, text_position_ids(B, T, start))
     q, k = torch.split(m.index_qk_proj(x), [m.index_n_heads * d, d], dim=-1)
     q = hf.apply_rotary_pos_emb(m.q_layernorm(q.reshape(B, T, -1, d)), cos=cos, sin=sin, unsqueeze_dim=2)
     n = T // r * r  # tokens in complete blocks; a partial last block is never pooled
@@ -138,19 +158,19 @@ def _qsa_queries_and_block_keys(m, cfg, x):
 
 
 @torch.no_grad()
-def qsa_block_keys(m, cfg, x):
+def qsa_block_keys(m, cfg, x, start=0):
     """Pooled block keys [B, T / ratio, d] of the complete blocks of x [B, T, H]: what the device indexer caches."""
-    return _qsa_queries_and_block_keys(m, cfg, x)[1]
+    return _qsa_queries_and_block_keys(m, cfg, x, start)[1]
 
 
 @torch.no_grad()
-def qsa_block_scores(m, cfg, x):
+def qsa_block_scores(m, cfg, x, start=0):
     """fp32 block scores [B, T, T / ratio] of a causal prefill, vectorised from the HF indexer's per-query loop
     (blocks are the same for every query: tokens ratio*b .. ratio*b + ratio-1). Entries of blocks a query
     does not see complete are -inf, so top-k over a row is the HF block selection."""
     T = x.shape[1]
     r, d = m.compress_ratio, m.index_head_dim
-    q, blocks = _qsa_queries_and_block_keys(m, cfg, x)
+    q, blocks = _qsa_queries_and_block_keys(m, cfg, x, start)
     scores = torch.relu(torch.einsum("bthd,bnd->btnh", q, blocks)).sum(-1) / math.sqrt(d)
     complete = r * torch.arange(T // r)[None] + (r - 1) <= torch.arange(T)[:, None]
     return scores.masked_fill(~complete, float("-inf"))

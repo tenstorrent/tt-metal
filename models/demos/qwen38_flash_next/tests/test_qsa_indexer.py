@@ -13,7 +13,6 @@ import pytest
 import torch
 
 import ttnn
-from models.demos.blackhole.qwen36.tt.attention.rope_tp import rot_mats_prefill
 from models.demos.qwen38_flash_next.sim import ON_SIMULATOR
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy, pcc, per_device, to_rows
@@ -127,7 +126,7 @@ def test_qsa_indexer_prefill_matches_hf(mesh_device, seq_len):
     x = torch.randn(1, seq_len, args.dim).to(torch.bfloat16)
     reference = ref.run_qsa_indexer(hf_indexer, cfg, x)[0, 0]  # bool [T, T]
 
-    cos, sin = rot_mats_prefill(mesh_device, args.rope_head_dim, seq_len, args.rope_theta)
+    cos, sin = args.rope_tables.prefill(mesh_device, seq_len)
     x_tt = ttnn.from_torch(x[None], device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
     mask = indexer.forward_prefill(x_tt, cos, sin)
     kept = ttnn.to_torch(mask, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))[0, 0] == 0
@@ -164,7 +163,7 @@ def test_qsa_indexer_decode_matches_hf(mesh_device, expect_error, prefill_len, s
     def upload(t):
         return ttnn.from_torch(t[None], device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
 
-    cos, sin = rot_mats_prefill(mesh_device, args.rope_head_dim, prefill_len, args.rope_theta)
+    cos, sin = args.rope_tables.prefill(mesh_device, prefill_len)
     if prefill_len > limit:
         with expect_error(AssertionError, f"prefill of {prefill_len} tokens exceeds max_seq_len {limit}"):
             indexer.forward_prefill(upload(x[:, :prefill_len]), cos, sin)
@@ -367,7 +366,7 @@ def test_qsa_indexer_galaxy_prefill_matches_hf(mesh_device, seq_len):
 
     g = torch.Generator().manual_seed(1)
     x = torch.randn(rows, seq_len, args.dim, generator=g).to(torch.bfloat16)
-    cos, sin = rot_mats_prefill(mesh_device, args.rope_head_dim, seq_len, args.rope_theta)
+    cos, sin = args.rope_tables.prefill(mesh_device, seq_len)
     mask = indexer.forward_prefill(to_rows(mesh_device, x[:, None]), cos, sin)
     kept = per_device(mesh_device, mask) == 0  # [rows, cols, T, T]
 
@@ -400,7 +399,7 @@ def test_qsa_indexer_galaxy_decode_matches_hf(mesh_device, prefill_len, steps):
     references = [ref.run_qsa_indexer(hf_indexer, cfg, x[r : r + 1])[0, 0] for r in range(rows)]
     scores = [ref.qsa_block_scores(hf_indexer, cfg, x[r : r + 1])[0] for r in range(rows)]
 
-    cos, sin = rot_mats_prefill(mesh_device, args.rope_head_dim, prefill_len, args.rope_theta)
+    cos, sin = args.rope_tables.prefill(mesh_device, prefill_len)
     indexer.forward_prefill(to_rows(mesh_device, x[:, None, :prefill_len]), cos, sin)
     for t in range(prefill_len, total):
         mask = indexer.forward_decode(to_rows(mesh_device, x[:, None, t : t + 1]), pos=t)

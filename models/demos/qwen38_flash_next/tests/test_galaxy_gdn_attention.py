@@ -12,7 +12,6 @@ import pytest
 import torch
 
 import ttnn
-from models.demos.blackhole.qwen36.tt.attention.rope_tp import rot_mats_decode, rot_mats_prefill
 from models.demos.blackhole.qwen36.tt.attention.tp import TPAttention, load_attention_weights_tp
 from models.demos.blackhole.qwen36.tt.gdn.tp import load_gdn_weights_tp
 from models.demos.qwen38_flash_next.sim import ON_SIMULATOR
@@ -81,14 +80,12 @@ def test_gated_attention_2d_tp_matches_hf(mesh_device, seq_len):
     x = _inputs(mesh_device.shape[0], seq_len, args.dim, seed=2)
     reference = ref.run_attention(hf_attn, cfg, x)  # QSA indexer keeps every token below its budget
 
-    cos, sin = rot_mats_prefill(mesh_device, args.rope_head_dim, seq_len, args.rope_theta)
+    cos, sin = args.rope_tables.prefill(mesh_device, seq_len)
     out = per_device(mesh_device, attn.forward_prefill(to_rows(mesh_device, x[:, None, :seq_len]), cos, sin))
     assert_rows_match(out, reference[:, :seq_len], PCC, f"attention prefill S={seq_len}")
     for step in range(DECODE_STEPS):
         pos = seq_len + step
-        cos_d, sin_d = rot_mats_decode(
-            mesh_device, args.rope_head_dim, args.max_seq_len, args.rope_theta, torch.tensor([pos], dtype=torch.int32)
-        )
+        cos_d, sin_d = args.rope_tables.decode(mesh_device, torch.tensor([pos], dtype=torch.int32))
         cur = ttnn.from_torch(
             torch.tensor([pos], dtype=torch.int32),
             dtype=ttnn.int32,
