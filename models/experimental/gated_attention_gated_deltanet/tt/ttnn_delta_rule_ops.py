@@ -561,14 +561,25 @@ def recurrent_gated_delta_rule_decode_reordered_ttnn(
     ttnn.deallocate(kq_h_dense)
 
     delta = ttnn.addcmul(v, kh, decay_col, value=-1.0, memory_config=_L1)
+    ttnn.deallocate(kh)
     bdelta = ttnn.multiply(delta, beta_col, memory_config=_L1)
-    qk = ttnn.sum(ttnn.multiply(q, k, memory_config=_L1), dim=-1, keepdim=True, memory_config=_L1)
-    o = ttnn.addcmul(ttnn.multiply(qh, decay_col, memory_config=_L1), bdelta, qk, memory_config=_L1)
+    ttnn.deallocate(delta)
+    qk_prod = ttnn.multiply(q, k, memory_config=_L1)
+    qk = ttnn.sum(qk_prod, dim=-1, keepdim=True, memory_config=_L1)
+    ttnn.deallocate(qk_prod)
+    qh_decay = ttnn.multiply(qh, decay_col, memory_config=_L1)
+    ttnn.deallocate(qh)
+    o = ttnn.addcmul(qh_decay, bdelta, qk, memory_config=_L1)
+    ttnn.deallocate(qh_decay)
+    ttnn.deallocate(qk)
 
     # transpose + transpose_a (~21 us at 32 users per row) is cheaper than a permute to the k column (~39 us).
     k_row = ttnn.transpose(k, 1, 2, memory_config=_L1)
     bdelta_row = ttnn.transpose(bdelta, 1, 2, memory_config=_L1)
+    ttnn.deallocate(bdelta)
     outer = ttnn.matmul(k_row, bdelta_row, transpose_a=True, memory_config=_L1, compute_kernel_config=compute_cfg)
+    ttnn.deallocate(k_row)
+    ttnn.deallocate(bdelta_row)
     ttnn.addcmul(outer, h, decay, output_tensor=h)
     ttnn.deallocate(outer)
 

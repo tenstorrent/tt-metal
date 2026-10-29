@@ -1001,6 +1001,7 @@ class TPGatedDeltaNet:
         ttnn.deallocate(a)
         g = ttnn.reshape(g, (B, 1, Nv))
 
+        # TODO: validate on Qwen3.6 - test_gdn_tp.py not run (checkpoint unavailable at review time)
         # fp32 decode step by default (QWEN35_GDN_DECODE_BF16=1 reverts)
         o, new_rec = recurrent_gated_delta_rule_decode_reordered_ttnn(
             q,
