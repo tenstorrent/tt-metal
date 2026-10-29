@@ -18,6 +18,13 @@ std::uint32_t unp_cfg_context          = 0;
 std::uint32_t pack_sync_tile_dst_ptr   = 0;
 std::uint32_t math_sync_tile_dst_index = 0;
 
+// Tilize tiles are always 32 wide here. A constant face-column count lets the Blackhole narrow (32x16)
+// tilize path fold away in the tile loop; a runtime one costs ~12 cycles a tile.
+inline ckernel::TensorShape tilize_tensor_shape(const std::uint32_t num_faces)
+{
+    return ckernel::make_tensor_shape(ckernel::FACE_R_DIM, ckernel::MAX_FACE_C_DIM, num_faces / ckernel::MAX_NUM_FACES_C_DIM, ckernel::MAX_NUM_FACES_C_DIM);
+}
+
 #ifdef LLK_TRISC_UNPACK
 
 #include "llk_lib_unpack_wrappers.h"
@@ -65,7 +72,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else
         {
-            _llk_unpack_tilize_init_wrapper_(formats.unpack_A_src, formats.unpack_A_dst, BLOCK_CT_DIM, FACE_R_DIM, false /* narrow_tile */, num_faces);
+            _llk_unpack_tilize_init_wrapper_(formats.unpack_A_src, formats.unpack_A_dst, BLOCK_CT_DIM, tilize_tensor_shape(num_faces));
         }
         PROFILER_SYNC();
     }
@@ -114,9 +121,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                                 formats.unpack_A_src,
                                 formats.unpack_A_dst,
                                 0 /* block_ct_dim */,
-                                FACE_R_DIM,
-                                num_faces,
-                                false /* narrow_tile */);
+                                tilize_tensor_shape(num_faces));
                         }
                     }
                 }
@@ -126,7 +131,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     }
     if constexpr (tilize_en)
     {
-        _llk_unpack_tilize_uninit_wrapper_(formats.unpack_A_dst, num_faces);
+        _llk_unpack_tilize_uninit_wrapper_(formats.unpack_A_dst, ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces));
     }
 }
 
