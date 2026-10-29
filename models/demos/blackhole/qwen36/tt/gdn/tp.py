@@ -3,7 +3,7 @@
 """Tensor-parallel Gated DeltaNet for Qwen3.5.
 
 Recurrence is per value-head (no cross-device comms inside); all-reduce after row-parallel out.
-Reuses `recurrent_gated_delta_rule_decode_ttnn`; weights interleaved. GDN norm uses raw weight
+Reuses `recurrent_gated_delta_rule_decode_reordered_ttnn`; weights interleaved. GDN norm uses raw weight
 (no +1) + SiLU(z) or sigmoid(z) gate (args.gdn_output_gate) — distinct from QK/layer norms.
 """
 import os
@@ -13,7 +13,7 @@ import torch
 import ttnn
 from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.experimental.gated_attention_gated_deltanet.tt.ttnn_delta_rule_ops import (
-    recurrent_gated_delta_rule_decode_ttnn,
+    recurrent_gated_delta_rule_decode_reordered_ttnn,
 )
 from models.experimental.gated_attention_gated_deltanet.tt.ttnn_delta_rule_seq import (
     chunk_gated_delta_rule_seq_adapter,
@@ -1001,8 +1001,9 @@ class TPGatedDeltaNet:
         ttnn.deallocate(a)
         g = ttnn.reshape(g, (B, 1, Nv))
 
+        # TODO: validate on Qwen3.6 - test_gdn_tp.py not run (checkpoint unavailable at review time)
         # fp32 decode step by default (QWEN35_GDN_DECODE_BF16=1 reverts)
-        o, new_rec = recurrent_gated_delta_rule_decode_ttnn(
+        o, new_rec = recurrent_gated_delta_rule_decode_reordered_ttnn(
             q,
             k,
             v,
@@ -1014,9 +1015,11 @@ class TPGatedDeltaNet:
             high_precision=(os.environ.get("QWEN35_GDN_DECODE_BF16") != "1"),
         )
         if self._stable_state:
-            # In-place update preserves rec_state address for decode trace replay
-            ttnn.copy(new_rec, self.rec_state)
-            ttnn.deallocate(new_rec)
+            # The recurrence updates its L1 state in place; copy back only when rec_state lives elsewhere,
+            # so the rec_state address stays fixed for decode trace replay.
+            if new_rec.buffer_address() != self.rec_state.buffer_address():
+                ttnn.copy(new_rec, self.rec_state)
+                ttnn.deallocate(new_rec)
         else:
             self.rec_state = new_rec
 
