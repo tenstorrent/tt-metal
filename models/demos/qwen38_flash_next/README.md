@@ -33,6 +33,8 @@ No CI configuration yet. The tests below pass with random weights, the block tes
 | QSA indexer decode (prefill + steps: 128+4, 2048+5, 2176+4, 2070+4) | 1×1 | same block selection as HF [^sel] |
 | Attention + QSA, prefill (budget 256: 64, 384 tokens) [^budget] | 8×4 | PCC ≥ 0.999 vs HF |
 | Attention + QSA, decode (budget 256: 256+5, 384+4) [^budget] | 8×4 | PCC ≥ 0.9998 vs HF given the device's selection [^sel] |
+| Attention + QSA, decode at the real budget (2176+4, also with a 4096-position KV cache) | 8×4 | PCC ≥ 0.99 vs HF given the device's selection [^sel]; hardware only [^attn] |
+| QSA decode mask through SDPA decode (random / sink + recent masks, 2688-16384 positions, caches longer than the sequence) | 1×1 | PCC ≥ 0.99 vs torch; hardware only [^sdpa-inf] |
 
 ## Code Support Matrix
 
@@ -56,11 +58,12 @@ Legend: 🟢 fully supported · 🟡 supported with known issues / limitations �
 | vLLM serving | 🔴 |
 
 [^attn]: Implemented; not testable on the simulator: the SDPA kernel packs with L1 accumulation in its softmax row reductions regardless of the compute config, which ttsim does not model (`Disable_pack_zero_flags`). The attention tests are skipped there.
-[^layer]: `tt/decoder_layer.py` (`Qwen38FlashNextDecoderLayer`). Attention layers need `max_seq_len` ≤ the QSA indexer budget [^qsa].
+[^layer]: `tt/decoder_layer.py` (`Qwen38FlashNextDecoderLayer`). Attention layers are `Qwen38Attention` (gated attention + QSA indexer) [^qsa-limits].
 [^ple]: One user per mesh row (`max_batch_size` 1). Tested inside the decoder layer (layer 1), with a small random n-gram table instead of the real one.
-[^model]: `tt/model.py` (`Qwen38FlashNextModel`), `tt/generator.py`, `demo/demo.py`. One user per mesh row (8); every row prefills the same length, a multiple of 128 (the demo left-pads, unmasked), then decodes in lockstep; greedy sampling on the host; no tracing or paging; context <= 2048 (QSA dense).
+[^model]: `tt/model.py` (`Qwen38FlashNextModel`), `tt/generator.py`, `demo/demo.py`. One user per mesh row (8); every row prefills the same length, a multiple of 128 (the demo left-pads, unmasked), then decodes in lockstep; greedy sampling on the host; no tracing or paging. Above 2048 tokens the attention layers run QSA sparse attention (`--max-seq-len` in the demo); the full 48-layer model has been run on hardware with 2688-token prompts and a 3072-position cache (the demo answers questions about facts at the start of the context correctly).
 [^qsa]: The qwen36 `TPAttention` has no QSA indexer, which is exact for contexts up to 2048 tokens (the indexer keeps every token below its budget). `tt/attention.py` (`Qwen38Attention`) adds it.
-[^qsa-limits]: Validated on the simulator only: there, attention is computed from plain ops because ttsim cannot run the SDPA kernel; SDPA with the QSA mask is untested on hardware. Decode keeps one user per mesh row and uses the internal (non-paged) KV caches. The prefill mask is T × T, so very long prefills need chunking.
+[^qsa-limits]: Validated on hardware (SDPA with the QSA mask: the attention tests at the real budget, the first layers of the real checkpoint against HF at 2176 tokens, and the 48-layer demo at 2688 tokens) and on the simulator, where attention is computed from plain ops because ttsim cannot run the SDPA kernel. Decode keeps one user per mesh row and uses the internal (non-paged) KV caches. With a mask, SDPA decode reads the whole KV cache (it ignores the position), so decode cost grows with `--max-seq-len`, not with the sequence. The prefill mask is T × T, so very long prefills need chunking.
+[^sdpa-inf]: SDPA decode returns zeros when runs of its 128-position k-chunks are entirely `-inf` (past the position when the KV cache is longer than the sequence, or long dropped spans), so the decode mask uses the most negative finite bf16 (`DECODE_MASKED` in `tt/qsa_indexer.py`). `test_qsa_decode_mask_through_sdpa_decode` keeps the `-inf` cases as strict xfails, to notice a kernel fix.
 [^sel]: A top-k selection is only defined up to ties (with random weights relu zeroes many block scores), so the selection is checked against the fp32 HF block scores: no block is kept or dropped against them by more than 1% of the top score (bf16).
 [^budget]: Attention over the real 2048-token budget does not finish on the 32-chip simulator, so these tests lower the indexer budget to 256 on both HF and the device; the real-budget cases are kept for hardware.
 
@@ -95,7 +98,7 @@ pytest models/demos/qwen38_flash_next/tests/test_galaxy_decoder_layer.py
 
 ### Model test and demo on a Blackhole Galaxy (8×4)
 
-`test_galaxy_model.py::test_model_matches_hf` compares a bounded stack with random weights against HF `Qwen4ExpForCausalLM` (logits of every prefill token and of `QWEN38_DECODE_STEPS` decode steps, per mesh row): `gdn_ple` (layers 0-2, also on the simulator) and `cycle` (layers 0-3, with the attention layer). `test_model_real_weights` runs the real checkpoint at `HF_MODEL` (opt-in, ~360 GB): decode from carried state must reproduce the prefill logits, and the full 48-layer model must reach a perplexity below 20 on English prose.
+`test_galaxy_model.py::test_model_matches_hf` compares a bounded stack with random weights against HF `Qwen4ExpForCausalLM` (logits of every prefill token and of `QWEN38_DECODE_STEPS` decode steps, per mesh row): `gdn_ple` (layers 0-2, also on the simulator), `cycle` (layers 0-3, with the attention layer) and `cycle_qsa` (layers 0-3, QSA budget lowered to 256 on both sides and a 384-token prefill, so the attention layer is sparse) [^budget]. `test_model_real_weights_matches_hf` compares the first layers of the real checkpoint with HF after a 128-token prefill (`dense`) and a 2176-token one (`qsa`, above the real 2048-token budget). `test_model_real_weights` runs the real checkpoint at `HF_MODEL` (opt-in, ~360 GB): decode from carried state must reproduce the prefill logits, and the full 48-layer model must reach a perplexity below 20 on English prose.
 
 ```bash
 pytest models/demos/qwen38_flash_next/tests/test_galaxy_model.py -k matches_hf
@@ -107,11 +110,12 @@ The demo generates greedily for up to 8 prompts (one per mesh row). The first ru
 ```bash
 python models/demos/qwen38_flash_next/demo/demo.py --prompt "The capital of France is" --max-new-tokens 32
 python models/demos/qwen38_flash_next/demo/demo.py --prompts-file prompts.json --chat --max-new-tokens 256
+python models/demos/qwen38_flash_next/demo/demo.py --prompts-file long_prompts.json --max-seq-len 4096  # QSA above 2048
 ```
 
 With `--chat`, the chat template opens a `<think>` block, so short `--max-new-tokens` show only reasoning.
 
-Measured on a Blackhole Galaxy (8×4) with the real checkpoint, 48 layers, `--chat --max-new-tokens 48`: the first load (weight conversion and caching) takes ~26 min, later loads from the cache ~20 s; prefill of 128 tokens × 8 users takes 6.0 s and decode 1.49 s/step (5.4 tok/s over 8 users), without tracing. "The capital of France is" is answered "Paris" after the reasoning block.
+Measured on a Blackhole Galaxy (8×4) with the real checkpoint, 48 layers, `--chat --max-new-tokens 48`: the first load (weight conversion and caching) takes ~26 min, later loads from the cache ~20 s; prefill of 128 tokens × 8 users takes 6.0 s and decode 1.49 s/step (5.4 tok/s over 8 users), without tracing. "The capital of France is" is answered "Paris" after the reasoning block. Above the QSA budget (`perf/bench.py`, 2560 tokens × 8 users, 3072-position cache): prefill 6.5 s, decode 1.54 s/step.
 ### QSA indexer and attention
 
 Host checks of the HF reference (no device):
@@ -149,7 +153,7 @@ Run one test per process, as `run_sim.sh` does.
 
 ## Details
 
-- **Entry points:** `tt/generator.py` (`Qwen38FlashNextGenerator.from_pretrained`) and `demo/demo.py`. `tt/model.py` (`Qwen38FlashNextModel`) stacks embedding -> decoder layers -> final hyper-connection mixer -> lm_head; HF has no separate final RMSNorm (the mixer's zero-centred norm is the final norm, and the checkpoint has no `norm.weight`). The embedding is sharded over the row's columns on the hidden dim (all-gathered), lm_head on the vocab dim. `weight_mapping.check_weight_coverage` fails on any checkpoint tensor the model does not read or explicitly ignore (the QSA indexer and the n-gram hash constants). `tt/decoder_layer.py` (`Qwen38FlashNextDecoderLayer`) assembles one decoder layer from the building blocks: `tt/moe.py` (`Qwen38MoE`) and the qwen36 TP blocks `TPGatedDeltaNet` / `TPAttention`, configured by `tt/model_config.py` (`Qwen38FlashNextModelArgs`).
+- **Entry points:** `tt/generator.py` (`Qwen38FlashNextGenerator.from_pretrained`) and `demo/demo.py`. `tt/model.py` (`Qwen38FlashNextModel`) stacks embedding -> decoder layers -> final hyper-connection mixer -> lm_head; HF has no separate final RMSNorm (the mixer's zero-centred norm is the final norm, and the checkpoint has no `norm.weight`). The embedding is sharded over the row's columns on the hidden dim (all-gathered), lm_head on the vocab dim. `weight_mapping.check_weight_coverage` fails on any checkpoint tensor the model does not read or explicitly ignore (the n-gram hash constants). `tt/decoder_layer.py` (`Qwen38FlashNextDecoderLayer`) assembles one decoder layer from the building blocks: `tt/moe.py` (`Qwen38MoE`) `tt/gdn.py` (`Qwen38GatedDeltaNet`: the qwen36 `TPGatedDeltaNet` with an fp32 g-gate) and `tt/attention.py` (`Qwen38Attention`: the qwen36 `TPAttention` plus the QSA indexer), configured by `tt/model_config.py` (`Qwen38FlashNextModelArgs`).
 - **Parallelism (logical mesh 8×4):** tensor parallel 4 along mesh axis 1 for GDN, attention and the shared expert. Data parallel 8 along axis 0, where each row serves its own users. Routed experts are expert parallel over all 32 chips, with dispatch/combine along axis 0 and one all-reduce along axis 1.
 - **Weights:** read straight from safetensors, never through the HF model. `Qwen38FlashNextModelArgs.checkpoint()` streams them layer by layer: `layer(i)` and `globals()` are lazy (a tensor is read only when looked up), and `ngram_table()` reads n-gram rows through a memory map instead of loading the 102 GB table. A hub id is snapshotted without weights; shards are downloaded on demand. `load_state_dict()` loads the first `n_layers` eagerly, for small runs.
 - **Architecture:**

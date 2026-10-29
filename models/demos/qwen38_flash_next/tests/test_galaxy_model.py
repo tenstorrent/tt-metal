@@ -5,8 +5,12 @@
 test_model_matches_hf: a bounded stack with random weights (real Flash-Next dims except 64 experts and a small
 n-gram vocabulary) vs the official HF Qwen4ExpForCausalLM cut to the same layers. Logits of every prefill token and
 of QWEN38_DECODE_STEPS consecutive decode steps must match per mesh row (PCC >= 0.99). Stacks:
-- "gdn_ple": layers 0-2 (GDN, GDN + PLE, GDN); runs on the simulator,
-- "cycle":   layers 0-3, the first full cycle with the attention layer; hardware only (SDPA, see the layer test).
+- "gdn_ple":   layers 0-2 (GDN, GDN + PLE, GDN), prefill 128; runs on the simulator,
+- "cycle":     layers 0-3, the first full cycle with the attention layer, prefill 128 (QSA off: dense attention);
+               hardware only (SDPA, see the layer test),
+- "cycle_qsa": layers 0-3 with the QSA budget lowered to 256 on both sides (HF and device) and a 384-token prefill,
+               so the attention layer is sparse in prefill and decode; hardware only. Each side runs its own indexer,
+               and with random weights tied block scores may be selected differently (README [^sel]).
 As in the layer test, the HF reference is one cache-free causal pass, the TT model decodes from carried state.
 
 test_model_real_weights (opt-in, QWEN38_REAL_WEIGHTS=1, hardware only): the checkpoint at HF_MODEL, the first
@@ -18,14 +22,15 @@ in a block) pass it; for the full model, the next-token perplexity of the text m
 
 test_model_real_weights_matches_hf (opt-in, QWEN38_REAL_WEIGHTS=1, hardware only): the numerical reference with the
 checkpoint's weights. The first QWEN38_HF_N_LAYERS layers (default 4: GDN, GDN + PLE, GDN, attention) against the
-official HF model with the same weights on the host, on the same text: a 128-token (dense) or 1920-token (long_dense)
-prefill and 128 decode steps, per row median PCC >= 0.99. No top-1 check: after 4 of 48 layers the logits are flat, so
-near-ties flip the argmax.
+official HF model with the same weights on the host, on the same text: a 128-token (dense), 1920-token (long_dense,
+below the QSA budget) or 2176-token (qsa, above it, so the attention layer is sparse) prefill and 128 decode steps, per
+row median PCC >= 0.99. No top-1 check: after 4 of 48 layers the logits are flat, so near-ties flip the argmax.
 """
 
 import json
 import math
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -37,19 +42,20 @@ from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy, pcc
 from models.demos.qwen38_flash_next.tt.generator import Qwen38FlashNextGenerator
 from models.demos.qwen38_flash_next.tt.model import PREFILL_CHUNK, Qwen38FlashNextModel
 from models.demos.qwen38_flash_next.tt.model_config import Qwen38FlashNextModelArgs
+from models.demos.qwen38_flash_next.tt.qsa_indexer import IndexerConfig
 from models.demos.qwen38_flash_next.tt.weight_mapping import StateDictCheckpoint
 
 PCC = 0.99
 N_EXPERTS = 64
 DECODE_STEPS = int(os.environ.get("QWEN38_DECODE_STEPS", "3"))
-STACKS = {"gdn_ple": 3, "cycle": 4}
-VARIANTS = [
-    "gdn_ple",
-    pytest.param(
-        "cycle",
-        marks=pytest.mark.skipif(ON_SIMULATOR, reason="SDPA uses packer L1 accumulation, which ttsim does not model"),
-    ),
-]
+# Stack -> (layers, QSA budget (None: the model's), prefill length).
+STACKS = {
+    "gdn_ple": (3, None, PREFILL_CHUNK),
+    "cycle": (4, None, PREFILL_CHUNK),
+    "cycle_qsa": (4, 256, 3 * PREFILL_CHUNK),
+}
+_SDPA_SKIP = pytest.mark.skipif(ON_SIMULATOR, reason="SDPA uses packer L1 accumulation, which ttsim does not model")
+VARIANTS = ["gdn_ple", pytest.param("cycle", marks=_SDPA_SKIP), pytest.param("cycle_qsa", marks=_SDPA_SKIP)]
 # Real text for the real-weight test (~3.5k tokens of prose).
 TEXT = Path(__file__).resolve().parents[2] / "blackhole/qwen36/demo/sample_prompts/input_data_long_4k.json"
 # Next-token perplexity a working 48-layer model stays well below on English prose (a broken one is >> 100).
@@ -76,30 +82,37 @@ def _assert_rows_pcc(actual, expected, what, min_pcc=PCC):
 @pytest.mark.timeout(4 * 5400)
 @pytest.mark.parametrize("stack", VARIANTS)
 def test_model_matches_hf(mesh_device, stack):
-    n_layers = STACKS[stack]
+    n_layers, budget, prefill_len = STACKS[stack]
     rows = mesh_device.shape[0]
     os.environ.setdefault("HF_MODEL", "Qwen/Qwen3.8-Flash-Next")
-    args = Qwen38FlashNextModelArgs(mesh_device, max_batch_size=1, max_seq_len=256)
+    args = Qwen38FlashNextModelArgs(mesh_device, max_batch_size=1, max_seq_len=prefill_len + PREFILL_CHUNK)
     args.moe_num_experts = N_EXPERTS
-    cfg = ref.text_config(num_experts=N_EXPERTS, ngram_vocab_size_base=ref.TEST_NGRAM_VOCAB_BASE)
+    qsa = {} if budget is None else {"indexer_budget": budget}
+    cfg = ref.text_config(num_experts=N_EXPERTS, ngram_vocab_size_base=ref.TEST_NGRAM_VOCAB_BASE, **qsa)
+    indexer_cfg = None if budget is None else replace(IndexerConfig.from_args(args), budget=budget)
     hf_model = ref.causal_lm(cfg, n_layers)
     model = Qwen38FlashNextModel(
-        mesh_device, args, StateDictCheckpoint(ref.state_dict(hf_model)), n_layers=n_layers, text_config=cfg
+        mesh_device,
+        args,
+        StateDictCheckpoint(ref.state_dict(hf_model)),
+        n_layers=n_layers,
+        text_config=cfg,
+        indexer_cfg=indexer_cfg,
     )
 
     g = torch.Generator().manual_seed(n_layers)
-    tokens = torch.randint(0, cfg.vocab_size, (rows, PREFILL_CHUNK + DECODE_STEPS), generator=g)
+    tokens = torch.randint(0, cfg.vocab_size, (rows, prefill_len + DECODE_STEPS), generator=g)
     assert all(not torch.equal(tokens[r], tokens[s]) for r in range(rows) for s in range(r))
     # One causal pass gives the target of every prefill token and of every decode step.
     reference = ref.run_causal_lm(hf_model, tokens)
 
-    logits = model.prefill(tokens[:, :PREFILL_CHUNK], last_only=False)
-    _assert_rows_pcc(logits, reference[:, :PREFILL_CHUNK], f"{stack} prefill logits T={PREFILL_CHUNK}")
+    logits = model.prefill(tokens[:, :prefill_len], last_only=False)
+    _assert_rows_pcc(logits, reference[:, :prefill_len], f"{stack} prefill logits T={prefill_len}")
     for step in range(DECODE_STEPS):
-        t = PREFILL_CHUNK + step
+        t = prefill_len + step
         logits = model.decode(tokens[:, t])
         _assert_rows_pcc(logits, reference[:, t], f"{stack} decode {step} logits")
-    print(f"{stack} ({n_layers} layers): prefill {PREFILL_CHUNK} + {DECODE_STEPS} decode step(s) match HF")
+    print(f"{stack} ({n_layers} layers): prefill {prefill_len} + {DECODE_STEPS} decode step(s) match HF")
 
 
 def _assert_window(actual, expected, what, top1=True, min_pcc=REAL_MEDIAN_PCC):
@@ -167,12 +180,16 @@ def test_model_real_weights(mesh_device):
 
 @torch.no_grad()
 @parametrize_galaxy()
-# The HF reference runs on the host CPU: ~30 GB of weights (the n-gram table is memory-mapped, not loaded).
-@pytest.mark.timeout(3600)
+# The HF reference runs on the host CPU: ~30 GB of weights (the n-gram table is memory-mapped, not loaded); its QSA
+# indexer loops over the queries, which dominates the long prefill.
+@pytest.mark.timeout(2 * 3600)
 @pytest.mark.skipif(ON_SIMULATOR, reason="real weights: hardware only")
 @pytest.mark.skipif(os.environ.get("QWEN38_REAL_WEIGHTS") != "1", reason="opt-in: QWEN38_REAL_WEIGHTS=1")
 # 1920 tokens: a long prefill that stays below the 2048-token QSA budget, so attention is dense on both sides.
-@pytest.mark.parametrize("prefill_len", [PREFILL_CHUNK, 15 * PREFILL_CHUNK], ids=["dense", "long_dense"])
+# 2176 tokens: 544 complete blocks, 512 kept by the QSA indexer, so the attention layer is sparse from the prefill on.
+@pytest.mark.parametrize(
+    "prefill_len", [PREFILL_CHUNK, 15 * PREFILL_CHUNK, 17 * PREFILL_CHUNK], ids=["dense", "long_dense", "qsa"]
+)
 def test_model_real_weights_matches_hf(mesh_device, prefill_len):
     n_layers = int(os.environ.get("QWEN38_HF_N_LAYERS", "4"))
     rows = mesh_device.shape[0]

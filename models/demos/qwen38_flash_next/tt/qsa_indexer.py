@@ -20,6 +20,7 @@ forward_decode(x) then takes one new token, pools a block when the token complet
 returns one mask row over the cache positions (or None below the budget).
 """
 from dataclasses import dataclass
+from pathlib import Path
 
 import torch
 
@@ -31,6 +32,10 @@ from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
 COMPUTE_HIFI4 = ttnn.WormholeComputeKernelConfig(
     math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=PACKER_L1_ACC
 )
+# Dropped positions in the decode mask. SDPA decode returns zeros when a run of its 128-position k-chunks is all
+# -inf (e.g. past the position when the cache is longer than the sequence, or long dropped spans), so the decode
+# mask uses the most negative finite bf16, like the upstream sdpa_decode tests (finfo.min); exp still gives 0.
+DECODE_MASKED = float(torch.finfo(torch.bfloat16).min)
 
 
 @dataclass(frozen=True)
@@ -65,13 +70,15 @@ class IndexerConfig:
 
 
 class Qwen38QSAIndexer:
-    def __init__(self, mesh, cfg: IndexerConfig, sd):
+    def __init__(self, mesh, cfg: IndexerConfig, sd, cache_dir=None):
         """sd: one layer's indexer weights with HF names relative to `self_attn.indexer.`
-        (index_qk_proj.weight [(n_heads + 1) * head_dim, H], q_layernorm.weight, k_layernorm.weight)."""
+        (index_qk_proj.weight [(n_heads + 1) * head_dim, H], q_layernorm.weight, k_layernorm.weight).
+        cache_dir: device-weight cache directory, None to always convert from sd."""
         self.mesh = mesh
         self.cfg = cfg
+        cache_dir = None if cache_dir is None else Path(cache_dir)
 
-        def put(t):
+        def put(t, name):
             return ttnn.as_tensor(
                 t.to(torch.bfloat16).contiguous(),
                 dtype=ttnn.bfloat16,
@@ -79,12 +86,13 @@ class Qwen38QSAIndexer:
                 device=mesh,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+                cache_file_name=None if cache_dir is None else str(cache_dir / name),
             )
 
-        self.w_qk = put(sd["index_qk_proj.weight"].T)  # [H, (n_heads + 1) * head_dim]
+        self.w_qk = put(sd["index_qk_proj.weight"].T, "index_qk_proj.weight.T")  # [H, (n_heads + 1) * head_dim]
         # Zero-centred RMSNorm: x * (1 + w).
-        self.q_norm = put(sd["q_layernorm.weight"].float().add(1.0).reshape(1, 1, 1, -1))
-        self.k_norm = put(sd["k_layernorm.weight"].float().add(1.0).reshape(1, 1, 1, -1))
+        self.q_norm = put(sd["q_layernorm.weight"].float().add(1.0).reshape(1, 1, 1, -1), "q_layernorm.weight.plus1")
+        self.k_norm = put(sd["k_layernorm.weight"].float().add(1.0).reshape(1, 1, 1, -1), "k_layernorm.weight.plus1")
         self._rope = {}  # positions -> (cos, sin), see _rope_at
         self._masks = {}  # T -> (complete-block bias, complete-block 0/1, tail 0/1), see _host_masks
         # Decode state (reset_state): raw token keys [1, 1, S, head_dim] and pooled block keys
@@ -114,13 +122,17 @@ class Qwen38QSAIndexer:
         self._max_seq_len = max_seq_len  # the sequence limit; the caches are rounded up to whole tiles of blocks
         self._pos = 0
 
-    def _rope_at(self, positions):
-        """Replicated (cos, sin) [1, 1, len(positions), rope_dim] at the given positions (cached)."""
+    def _rope_at(self, positions, cache=True):
+        """Replicated (cos, sin) [1, 1, len(positions), rope_dim] at the given positions. cache=True keeps them for
+        later calls (prefill, a few lengths); decode passes False, as every step has a new position, and frees them."""
         key = tuple(positions)
-        if key not in self._rope:
-            ids = torch.tensor(positions).view(1, -1)
-            self._rope[key] = rot_mats_prefill(self.mesh, self.cfg.rope_dim, len(positions), self.cfg.rope_theta, ids)
-        return self._rope[key]
+        if cache and key in self._rope:
+            return self._rope[key]
+        ids = torch.tensor(positions).view(1, -1)
+        rope = rot_mats_prefill(self.mesh, self.cfg.rope_dim, len(positions), self.cfg.rope_theta, ids)
+        if cache:
+            self._rope[key] = rope
+        return rope
 
     def _norm(self, x, weight):
         normed = ttnn.rms_norm(x, epsilon=self.cfg.eps)
@@ -150,7 +162,7 @@ class Qwen38QSAIndexer:
         ttnn.deallocate(normed)
         return out
 
-    def _block_keys(self, k, start=0):
+    def _block_keys(self, k, start=0, cache_rope=True):
         """HF lines: mean of each block's token keys, k_layernorm, then RoPE at the block's first position.
         k [1, 1, T, head_dim] (the tokens from position `start`) -> [1, 1, T / ratio, head_dim]."""
         c = self.cfg
@@ -179,9 +191,12 @@ class Qwen38QSAIndexer:
 
         normed = self._norm(pooled, self.k_norm)
         ttnn.deallocate(pooled)
-        cos, sin = self._rope_at(range(start, start + T, c.compress_ratio))
+        cos, sin = self._rope_at(range(start, start + T, c.compress_ratio), cache=cache_rope)
         out = apply_partial_rope_prefill(normed, cos, sin, 1, c.rope_dim)
         ttnn.deallocate(normed)
+        if not cache_rope:
+            ttnn.deallocate(cos)
+            ttnn.deallocate(sin)
         return out
 
     def _block_scores(self, q, block_k):
@@ -291,7 +306,7 @@ class Qwen38QSAIndexer:
     def forward_decode(self, x, pos=None):
         """One new token per call, at the next position p (after forward_prefill or earlier decode steps).
         x [1, 1, 1, H] TILE -> additive mask row [1, 1, 1, S] over the key-cache positions (S from reset_state:
-        0 for the tokens p may see, -inf otherwise), or None while p sees at most block_topk complete blocks.
+        0 for the tokens p may see, DECODE_MASKED otherwise), or None while p sees at most block_topk complete blocks.
         pos: the caller's position for this token (e.g. the one it writes the attention KV cache at); it must equal p,
         so that the selection and the KV cache never refer to different positions.
 
@@ -310,7 +325,7 @@ class Qwen38QSAIndexer:
         ttnn.deallocate(k)
         if (p + 1) % r == 0:  # p completes block p // r: pool its keys once
             keys = ttnn.slice(self._key_cache, (0, 0, p + 1 - r, 0), (1, 1, p + 1, c.head_dim))
-            block = self._block_keys(keys, start=p + 1 - r)
+            block = self._block_keys(keys, start=p + 1 - r, cache_rope=False)
             ttnn.deallocate(keys)
             ttnn.update_cache(self._block_cache, block, p // r, compute_kernel_config=COMPUTE_HIFI4)
             ttnn.deallocate(block)
@@ -320,9 +335,11 @@ class Qwen38QSAIndexer:
         if n_blocks <= c.block_topk:
             ttnn.deallocate(q_raw)
             return None
-        cos, sin = self._rope_at([p])
+        cos, sin = self._rope_at([p], cache=False)
         q = self._queries(q_raw, cos, sin)
         ttnn.deallocate(q_raw)
+        ttnn.deallocate(cos)
+        ttnn.deallocate(sin)
         width = -(-n_blocks // ttnn.TILE_SIZE) * ttnn.TILE_SIZE
         blocks = ttnn.slice(self._block_cache, (0, 0, 0, 0), (1, 1, width, c.head_dim))
         scores = self._block_scores(q, blocks)  # [1, 1, 1, width]
@@ -353,4 +370,4 @@ class Qwen38QSAIndexer:
         if width * r < S:
             kept = ttnn.pad(kept, ((0, 0), (0, 0), (0, 0), (0, S - width * r)), value=0.0)
         kept = ttnn.add(kept, put(tail.float()))
-        return ttnn.where(kept, 0.0, float("-inf"))
+        return ttnn.where(kept, 0.0, DECODE_MASKED)

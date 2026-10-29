@@ -10,7 +10,8 @@ From the tt-metal root, python_env active, HF_MODEL pointing at the checkpoint (
 --prompts-file: a JSON list of strings. Fewer than 8 prompts fill the remaining mesh rows with copies (their output
 is not printed). Bring-up limits (tt/model.py): prompts are left-padded to one length, a multiple of 128, and the
 padding is attended to (no mask yet), so very short prompts see a run of pad tokens first; prompt + generated
-tokens <= 2048. The first run converts the weights and caches them under the model cache path.
+tokens <= --max-seq-len (default 2048; above 2048 the attention layers run QSA sparse attention). The first run
+converts the weights and caches them under the model cache path.
 """
 
 import argparse
@@ -28,7 +29,6 @@ from models.demos.qwen38_flash_next.tt.generator import Qwen38FlashNextGenerator
 from models.demos.qwen38_flash_next.tt.model import PREFILL_CHUNK
 
 MESH_SHAPE = (8, 4)
-MAX_SEQ_LEN = 2048  # QSA is dense up to indexer_budget
 
 
 def parse_args():
@@ -39,6 +39,12 @@ def parse_args():
     p.add_argument("--max-new-tokens", type=int, default=64)
     p.add_argument("--n-layers", type=int, default=None, help="first n decoder layers only (default: all 48)")
     p.add_argument("--no-cache", action="store_true", help="do not read or write the device-weight cache")
+    p.add_argument(
+        "--max-seq-len",
+        type=int,
+        default=2048,
+        help="KV cache length: prompt + new tokens must fit in it (QSA sparse attention above 2048)",
+    )
     args = p.parse_args()
     prompts = list(args.prompt)
     if args.prompts_file:
@@ -86,13 +92,15 @@ def main():
     try:
         t0 = time.time()
         generator = Qwen38FlashNextGenerator.from_pretrained(
-            mesh, n_layers=args.n_layers, max_seq_len=MAX_SEQ_LEN, use_cache=not args.no_cache
+            mesh, n_layers=args.n_layers, max_seq_len=args.max_seq_len, use_cache=not args.no_cache
         )
         print(f"Model ({generator.model.n_layers} layers) loaded in {time.time() - t0:.1f} s")
         tokenizer = AutoTokenizer.from_pretrained(generator.model.args.CKPT_DIR)
         tokens = tokenize(tokenizer, prompts, generator.batch_size, args.chat)
-        if tokens.shape[1] + args.max_new_tokens > MAX_SEQ_LEN:
-            raise SystemExit(f"prompt ({tokens.shape[1]} padded) + {args.max_new_tokens} new tokens > {MAX_SEQ_LEN}")
+        if tokens.shape[1] + args.max_new_tokens > args.max_seq_len:
+            raise SystemExit(
+                f"prompt ({tokens.shape[1]} padded) + {args.max_new_tokens} new tokens > {args.max_seq_len}"
+            )
 
         result = generator.generate(tokens, args.max_new_tokens)
 

@@ -14,6 +14,8 @@ does not model (Disable_pack_zero_flags). Under TT_METAL_SIMULATOR the attention
 ops instead (matmul, mask, softmax, matmul, all without L1 accumulation): the same math, so the rest of the block
 and the mask can be validated on the simulator. Hardware always runs SDPA.
 """
+from pathlib import Path
+
 import torch
 
 import ttnn
@@ -34,14 +36,23 @@ class Qwen38Attention(TPAttention):
     def __init__(self, mesh, args, sd, tt_ccl, cache_dir=None, indexer_cfg=None):
         """sd: one layer's self_attn weights with HF names relative to `self_attn.` (q_proj, k_proj, v_proj,
         o_proj, q_norm, k_norm and indexer.*); a lazy checkpoint view stays lazy.
-        cache_dir: device-weight cache directory of the attention weights (as for load_attention_weights_tp).
+        cache_dir: device-weight cache directory of the attention weights (as for load_attention_weights_tp); the
+        indexer's go to its indexer/ subdirectory.
         indexer_cfg: QSA indexer config; defaults to the model's (IndexerConfig.from_args)."""
         super().__init__(mesh, args, load_attention_weights_tp(mesh, sd, args, cache_dir=cache_dir), tt_ccl)
         # The indexer reads the full hidden state; the fused all-gather in-projection would hand forward_prefill
         # a K-sharded x.
         assert not self._fuse_agmm, "QSA needs the replicated attention input (fused AG in-projection is on)"
+        # SDPA decode with the indexer's mask needs the mask as wide as the KV cache and a multiple of its k-chunk;
+        # the indexer's caches are whole 128-position tiles of blocks.
+        assert args.max_seq_len % 128 == 0, f"max_seq_len {args.max_seq_len} must be a multiple of 128 (QSA decode)"
         indexer_sd = sd.sub("indexer.") if hasattr(sd, "sub") else substate(sd, "indexer")
-        self.indexer = Qwen38QSAIndexer(mesh, indexer_cfg or IndexerConfig.from_args(args), indexer_sd)
+        self.indexer = Qwen38QSAIndexer(
+            mesh,
+            indexer_cfg or IndexerConfig.from_args(args),
+            indexer_sd,
+            cache_dir=None if cache_dir is None else Path(cache_dir) / "indexer",
+        )
         self._causal_masks = {}  # S -> additive causal mask, simulator path only
 
     def forward_prefill(self, x, cos_tt, sin_tt):

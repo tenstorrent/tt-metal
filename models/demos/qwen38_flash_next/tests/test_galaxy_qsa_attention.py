@@ -109,28 +109,31 @@ def test_qsa_attention_prefill_matches_hf(mesh_device, budget, seq_len):
 @torch.no_grad()
 @parametrize_galaxy()
 @pytest.mark.parametrize(
-    "budget, prefill_len, steps",
+    "budget, prefill_len, steps, max_seq_len",
     [
         # The indexer turns on during decode: position 259 is the first to see 65 > 64 complete blocks.
-        pytest.param(256, 256, 5, id="budget256-256+5"),
+        pytest.param(256, 256, 5, None, id="budget256-256+5"),
         # Above the budget from the first step; position 387 completes a block.
-        pytest.param(256, 384, 4, id="budget256-384+4"),
+        pytest.param(256, 384, 4, None, id="budget256-384+4"),
         # The real budget, as in the single-chip indexer decode tests: the indexer turns on at position 2051; sparse
         # from the first step (2179 completes a block); padded prefill (2071 completes the half-padded block).
-        _real_budget(2048, 2048, 5, id="budget2048-2048+5"),
-        _real_budget(2048, 2176, 4, id="budget2048-2176+4"),
-        _real_budget(2048, 2070, 4, id="budget2048-2070+4"),
+        _real_budget(2048, 2048, 5, None, id="budget2048-2048+5"),
+        _real_budget(2048, 2176, 4, None, id="budget2048-2176+4"),
+        _real_budget(2048, 2070, 4, None, id="budget2048-2070+4"),
         # A long prompt where half of the blocks are dropped; position 4099 completes a block.
-        _real_budget(2048, 4096, 4, id="budget2048-4096+4"),
+        _real_budget(2048, 4096, 4, None, id="budget2048-4096+4"),
+        # The KV cache much longer than the sequence (a server's max_seq_len): whole masked k-chunks past the
+        # position, which SDPA decode turns into zeros when masked with -inf (test_qsa_indexer.py).
+        _real_budget(2048, 2176, 4, 4096, id="budget2048-2176+4-cache4096"),
     ],
 )
-def test_qsa_attention_decode_matches_hf(mesh_device, budget, prefill_len, steps):
+def test_qsa_attention_decode_matches_hf(mesh_device, budget, prefill_len, steps, max_seq_len):
     """Prefill, then decode one token at a time (the indexer budget is lowered on both sides for the simulator, as in
     the prefill test). Attention is causal, so the reference for decode position t is row t of one full-sequence HF
     pass. A second, standalone device indexer with the same weights and inputs gives the selection the attention
     used, for the same-selection reference (row t of the HF attention depends only on row t of the selection)."""
     total = prefill_len + steps
-    max_seq_len = -(-total // 128) * 128
+    max_seq_len = max_seq_len or -(-total // 128) * 128
     os.environ.setdefault("HF_MODEL", "Qwen/Qwen3.8-Flash-Next")
     args = Qwen38FlashNextModelArgs(mesh_device, max_batch_size=1, max_seq_len=max_seq_len)
     cfg = ref.text_config(indexer_budget=budget)

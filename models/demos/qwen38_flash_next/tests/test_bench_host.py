@@ -7,6 +7,7 @@ baseline / variant comparison, each on small synthetic data.
 """
 
 import json
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -35,8 +36,19 @@ def test_effective_isl_respects_the_context(expect_error):
     assert isl == 1920 and "1920" in note
     # Prefill needs T < max_seq_len even with a single output token.
     assert bench.effective_isl(2048, 1, 2048)[0] == 1920
+    # The default matrix: 4096 (above the QSA budget) + 128 output tokens fits the default 4224-position cache.
+    assert bench.effective_isl(4096, 128, bench.MAX_SEQ_LEN) == (4096, None)
     with expect_error(ValueError, "is not a multiple of"):
         bench.effective_isl(100, 128, 2048)
+
+
+def test_bench_text_is_local_and_long_enough():
+    """The prompt text ships with the benchmark (no other model's asset) and holds the longest default input for
+    every mesh row (~4.2 chars per token for this prose)."""
+    assert bench.TEXT.parent == Path(bench.__file__).parent
+    text = json.loads(bench.TEXT.read_text())[0]["prompt"]
+    longest = max(int(x) for x in bench.parse_args([]).isl)
+    assert len(text) > 4 * longest, f"{bench.TEXT.name}: {len(text)} chars, too short for {longest} tokens"
 
 
 def test_with_users_repeats_the_last_user():
@@ -249,10 +261,10 @@ def test_compare_skips_other_stacks(tmp_path):
 
 
 def test_osl_must_leave_room_for_a_prefill(expect_error):
-    assert bench.parse_args(["--osl", "1921"]).osl == 1921
+    assert bench.parse_args(["--osl", "1921", "--max-seq-len", "2048"]).osl == 1921
     # argparse exits with status 2 on a bad argument.
     with expect_error(SystemExit, "2"):
-        bench.parse_args(["--osl", "1922"])
+        bench.parse_args(["--osl", "1922", "--max-seq-len", "2048"])
     with expect_error(SystemExit, "2"):
         bench.parse_args(["--osl", "0"])
 

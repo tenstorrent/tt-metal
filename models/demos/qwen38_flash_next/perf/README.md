@@ -53,7 +53,7 @@ The baseline is the model as it is on main. `timing/env.json` records the exact 
 
 | Axis | Values | Notes |
 |---|---|---|
-| Input length | 128, 512, 2048 | 2048 runs as **1920**: the model is limited to 2048 tokens of context (the QSA indexer budget; longer contexts need the sparse QSA indexer), and 2048 + 128 output tokens does not fit. The result carries `isl_requested` 2048 and a note. |
+| Input length | 128, 1024, 2048, 4096 | 4096 is above the 2048-token QSA indexer budget, so its prefill and decode run sparse attention; 128, 1024 and 2048 are dense (2048 prefills dense, and its decode turns sparse after the first few steps, at 2051 tokens). The KV cache is 4224 positions (`--max-seq-len`), room for 4096 + 128. An input that does not leave room for the output tokens is cut to the largest multiple of 128 that does, and the result carries `isl_requested` and a note. |
 | Output length | 128 | The prefill yields the first token, followed by 127 decode steps. |
 | Batch | 8, 32 | The model serves one user per mesh row, so it supports at most 8. Batch 1 is not run: it runs the same 8-row program as batch 8 (the extra rows repeat the user), so its latency and per-user rate are batch 8's, and its total throughput is the per-user rate. `--batch 1` still runs it. Batch 32 is recorded as `unsupported`. |
 | Trace | off, on | Tracing is not implemented in the generator yet, so `on` is recorded as `unsupported`. |

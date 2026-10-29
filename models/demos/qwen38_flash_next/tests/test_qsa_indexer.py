@@ -14,10 +14,11 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen36.tt.attention.rope_tp import rot_mats_prefill
+from models.demos.qwen38_flash_next.sim import ON_SIMULATOR
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy, pcc, per_device, to_rows
 from models.demos.qwen38_flash_next.tt.model_config import Qwen38FlashNextModelArgs
-from models.demos.qwen38_flash_next.tt.qsa_indexer import IndexerConfig, Qwen38QSAIndexer
+from models.demos.qwen38_flash_next.tt.qsa_indexer import DECODE_MASKED, IndexerConfig, Qwen38QSAIndexer
 
 # A block selection is only defined up to ties: relu zeroes many scores, and when the top-k boundary falls on
 # tied (often zero) scores, HF and the device may keep different tied blocks, both correct. The device scores
@@ -276,6 +277,74 @@ def _assert_selection_matches_hf(kept, reference, scores, cfg, what):
         f"{exact_errors} of them not exact ties, {errors} beyond {SCORE_TOL:.0%} of the top score"
     )
     assert errors == 0, f"{what}: {errors} blocks kept/dropped against the HF scores beyond the bf16 tolerance"
+
+
+# SDPA decode splits the cache into 128-position k-chunks, one per core, and combines them in a tree; some runs of
+# all -inf chunks make it return zeros (PCC 0, still finite). The decode mask hits this past the position when the
+# cache is longer than the sequence, and on long dropped spans at long contexts, so it uses DECODE_MASKED instead.
+# name: (position, cache length, kept blocks: random / attention sink + most recent, -inf breaks the kernel)
+SDPA_MASK_CASES = {
+    "pos2687-cache2816-random": (2687, 2816, "random", False),
+    "pos2687-cache3072-random": (2687, 3072, "random", True),  # the demo with --max-seq-len 3072
+    "pos2687-cache4096-random": (2687, 4096, "random", True),
+    "pos8191-cache8192-sink_recent": (8191, 8192, "sink_recent", True),
+    "pos16383-cache16384-sink_recent": (16383, 16384, "sink_recent", True),
+}
+
+
+@torch.no_grad()
+@pytest.mark.skipif(ON_SIMULATOR, reason="ttsim cannot run the SDPA kernel (Disable_pack_zero_flags)")
+@pytest.mark.parametrize("mesh_device", [(1, 1)], ids=["1x1"], indirect=True)
+@pytest.mark.parametrize("case", SDPA_MASK_CASES)
+@pytest.mark.parametrize("fill", ["inf", "decode_masked"])
+def test_qsa_decode_mask_through_sdpa_decode(mesh_device, request, case, fill):
+    """A QSA-like decode mask through SDPA decode as Qwen38Attention._sdpa_decode runs it (6 query heads and one KV
+    head per device, k_chunk_size 128), against torch. With -inf the kernel is wrong (strict xfail, a kernel bug);
+    with the indexer's DECODE_MASKED it is right."""
+    pos, cache_len, layout, breaks_with_inf = SDPA_MASK_CASES[case]
+    if fill == "inf" and breaks_with_inf:
+        request.applymarker(pytest.mark.xfail(strict=True, reason="SDPA decode returns zeros on -inf k-chunks"))
+    nh, hd, ratio, topk = 6, 256, 4, 512
+    g = torch.Generator().manual_seed(0)
+    q = torch.randn(1, 1, nh, hd, generator=g)
+    k = torch.zeros(1, 1, cache_len, hd)  # unwritten cache slots are zero, as after reset_state
+    v = torch.zeros(1, 1, cache_len, hd)
+    k[..., : pos + 1, :] = torch.randn(pos + 1, hd, generator=g)
+    v[..., : pos + 1, :] = torch.randn(pos + 1, hd, generator=g)
+    n_blocks = (pos + 1) // ratio
+    if layout == "random":
+        blocks = torch.randperm(n_blocks, generator=g)[:topk]
+    else:  # long dropped spans between the sink and the recent blocks
+        blocks = torch.cat([torch.arange(64), torch.arange(n_blocks - (topk - 64), n_blocks)])
+    keep = torch.zeros(cache_len, dtype=torch.bool)
+    keep[(blocks[:, None] * ratio + torch.arange(ratio)).flatten()] = True
+    keep[n_blocks * ratio : pos + 1] = True  # the partial tail
+    mask = torch.zeros(1, 1, 1, cache_len).masked_fill(~keep, float("-inf") if fill == "inf" else DECODE_MASKED)
+
+    qb, kb, vb = (t.to(torch.bfloat16).float() for t in (q, k, v))
+    scores = (qb @ kb.transpose(-1, -2) * hd**-0.5).masked_fill(~keep, float("-inf"))
+    expected = torch.softmax(scores, dim=-1) @ vb
+
+    def put(t):
+        return ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+
+    cfg = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=(8, 8), exp_approx_mode=False, q_chunk_size=0, k_chunk_size=128
+    )
+    out = ttnn.transformer.scaled_dot_product_attention_decode(
+        put(q),
+        put(k),
+        put(v),
+        is_causal=False,
+        attn_mask=ttnn.repeat(put(mask), (1, 1, nh, 1)),
+        scale=hd**-0.5,
+        program_config=cfg,
+    )
+    got = ttnn.to_torch(ttnn.get_device_tensors(out)[0]).float()[..., :nh, :hd]
+    assert torch.isfinite(got).all(), f"{case} {fill}: non-finite output"
+    p = pcc(expected, got)
+    print(f"QSA decode mask through SDPA decode, {case} {fill}: PCC {p:.6f}")
+    assert p >= 0.99, f"{case} {fill}: PCC {p:.6f} < 0.99"
 
 
 @torch.no_grad()
