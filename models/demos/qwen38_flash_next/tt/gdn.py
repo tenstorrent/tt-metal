@@ -12,6 +12,9 @@ activation flushes to 0 even on fp32 inputs, so the gate is an fp32 add followed
 in fp32 from load time, so the add needs no typecast (decode: ~130 us per layer over the fused bf16 op, against
 ~300 us with both operands typecast per call).
 
+Prefill continues the sequence across calls (chunked prefill): the recurrent and conv state are carried from one
+forward_prefill to the next until reset_state.
+
 Kept separate from qwen36 so that Qwen3.8-only changes never touch the validated Qwen3.6 model: the class inherits
 TPGatedDeltaNet and, for the duration of its own prefill / decode calls only, replaces the module-level
 _softplus_add the qwen36 code calls.
@@ -44,6 +47,9 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         dt_bias = self.tw["dt_bias"]
         self.tw["dt_bias"] = ttnn.typecast(dt_bias, ttnn.float32)
         ttnn.deallocate(dt_bias)
+        # Chunked prefill: each forward_prefill continues from the recurrent and conv state the previous one left
+        # (qwen36's cross-chunk carry); reset_state starts a new sequence from zeros.
+        self._stable_state = True
 
     def forward_prefill(self, *args, **kwargs):
         with _fp32_g_gate():
