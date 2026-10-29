@@ -9,9 +9,8 @@ are padded to a multiple of 32 (zeros). Both costs (twice the QK width, padded h
 away with a GQA kernel; the cache class is the only place that knows the row layout.
 
 Rows are written with ttnn.experimental.slice_write at host positions (prefill: the prompt's rows, decode: one row).
+The cache is allocated on device (no host upload: at 1M positions a cache is ~1 GiB per chip).
 """
-import torch
-
 import ttnn
 from models.demos.qwen38_flash_next.tt.qsa_indexer import INDEX_CHUNK
 
@@ -20,17 +19,16 @@ HEAD_ALIGN = ttnn.TILE_SIZE  # sparse_sdpa: query heads in multiples of the tile
 
 class SparseKVCache:
     def __init__(self, mesh, max_seq_len, head_dim):
-        """Zeroed cache of max_seq_len rows [V | K], replicated (one KV head per device)."""
+        """Zeroed cache of max_seq_len rows [V | K] on every device (one KV head per device)."""
         self.mesh = mesh
         self.head_dim = head_dim
         self.max_seq_len = max_seq_len
-        self.rows = ttnn.from_torch(
-            torch.zeros(1, 1, max_seq_len, 2 * head_dim, dtype=torch.bfloat16),
+        self.rows = ttnn.zeros(
+            (1, 1, max_seq_len, 2 * head_dim),
             dtype=ttnn.bfloat16,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             device=mesh,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
 
     def write(self, k, v, start):

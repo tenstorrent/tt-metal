@@ -24,6 +24,10 @@ state carried into decode. Prompts: 189 tokens (two chunks, the second partial),
 and, for cycle_qsa, 323 tokens (80 complete blocks: sparse above the lowered budget); cycle_qsa_chunked
 prefills the same 323 tokens in chunks of 128, the padding in the last chunk.
 
+test_repeated_sequences_match_hf: three sequences (384, 189 and 323 tokens, prefill and decode each) one after the
+other on one cycle_qsa_chunked model. The KV and indexer caches are kept across sequences, so the shorter second
+sequence runs with the first one's rows still in the caches past its end; each must match HF on its own tokens.
+
 test_model_real_weights (opt-in, QWEN38_REAL_WEIGHTS=1, hardware only): the checkpoint at HF_MODEL, the first
 QWEN38_N_LAYERS layers (default all 48), real text, one passage per mesh row. A self-consistency check, not a numerical
 reference: a prefill of the first half and decode from carried state over the second half (QWEN38_REAL_DECODE_STEPS,
@@ -200,6 +204,55 @@ def test_padded_prefill_matches_hf(mesh_device, stack, prompt_len):
         logits = model.decode(tokens[:, t])
         _assert_rows_pcc(logits, reference[:, t], f"{stack} padded decode {step} logits")
     print(f"{stack} ({n_layers} layers): {prompt_len}-token prompt padded to {padded} + {DECODE_STEPS} decode match HF")
+
+
+# Prompt lengths of the sequences test_repeated_sequences_match_hf runs one after the other on one model: the second
+# is shorter, so the caches still hold the first sequence's rows past its end; the third is right-padded.
+REPEATED_LENGTHS = (3 * PREFILL_CHUNK, PREFILL_CHUNK + 61, 3 * PREFILL_CHUNK - 61)
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.timeout(4 * 5400)
+@pytest.mark.parametrize("stack", [pytest.param("cycle_qsa_chunked", marks=_SDPA_SKIP)])
+def test_repeated_sequences_match_hf(mesh_device, stack):
+    """Several sequences on one model instance, each a new prefill (which resets the state) followed by decode. The
+    attention KV and indexer caches are kept across sequences, not cleared: every sequence must still match HF on
+    its own tokens, i.e. no query reads rows an earlier, longer sequence left behind."""
+    n_layers, budget, _, chunk = STACKS[stack]
+    rows = mesh_device.shape[0]
+    longest = -(-max(REPEATED_LENGTHS) // PREFILL_CHUNK) * PREFILL_CHUNK
+    os.environ.setdefault("HF_MODEL", "Qwen/Qwen3.8-Flash-Next")
+    args = Qwen38FlashNextModelArgs(mesh_device, max_batch_size=1, max_seq_len=longest + PREFILL_CHUNK)
+    args.moe_num_experts = N_EXPERTS
+    cfg = ref.text_config(num_experts=N_EXPERTS, ngram_vocab_size_base=ref.TEST_NGRAM_VOCAB_BASE, indexer_budget=budget)
+    hf_model = ref.causal_lm(cfg, n_layers)
+    model = Qwen38FlashNextModel(
+        mesh_device,
+        args,
+        StateDictCheckpoint(ref.state_dict(hf_model)),
+        n_layers=n_layers,
+        text_config=cfg,
+        indexer_cfg=replace(IndexerConfig.from_args(args), budget=budget),
+        prefill_chunk=chunk,
+    )
+
+    for i, prompt_len in enumerate(REPEATED_LENGTHS):
+        padded = -(-prompt_len // PREFILL_CHUNK) * PREFILL_CHUNK
+        g = torch.Generator().manual_seed(1000 + i)
+        tokens = torch.randint(0, cfg.vocab_size, (rows, prompt_len + DECODE_STEPS), generator=g)
+        reference = ref.run_causal_lm(hf_model, tokens)
+        prompt = torch.zeros(rows, padded, dtype=torch.long)
+        prompt[:, :prompt_len] = tokens[:, :prompt_len]
+
+        what = f"{stack} sequence {i} ({prompt_len} tokens)"
+        logits = model.prefill(prompt, last_only=False, valid_len=prompt_len)
+        assert model.position == prompt_len
+        _assert_rows_pcc(logits[:, :prompt_len], reference[:, :prompt_len], f"{what} prefill logits")
+        for step in range(DECODE_STEPS):
+            t = prompt_len + step
+            _assert_rows_pcc(model.decode(tokens[:, t]), reference[:, t], f"{what} decode {step} logits")
+    print(f"{stack} ({n_layers} layers): sequences of {REPEATED_LENGTHS} tokens on one model match HF")
 
 
 def _assert_window(actual, expected, what, top1=True, min_pcc=REAL_MEDIAN_PCC):

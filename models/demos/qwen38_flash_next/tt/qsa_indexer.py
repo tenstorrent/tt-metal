@@ -189,24 +189,29 @@ class Qwen38QSAIndexer:
         self._rope_offset = 0
 
     def reset_state(self, max_seq_len):
-        """New sequence with decode: allocate the key caches for up to max_seq_len tokens. Without it the indexer
-        is prefill-only (no caches are kept)."""
+        """New sequence with decode: key caches for up to max_seq_len tokens. Without it the indexer is prefill-only
+        (no caches are kept). The caches are allocated on device once per size and kept across sequences: a query
+        only reads cache rows its own sequence has written (prefill writes before scoring, decode reads up to its
+        position), so rows left from an earlier sequence are never seen."""
         c = self.cfg
         align = c.compress_ratio * ttnn.TILE_SIZE
         S = -(-max_seq_len // align) * align
 
         def zeros(rows):
-            return ttnn.from_torch(
-                torch.zeros(1, 1, rows, c.head_dim),
+            return ttnn.zeros(
+                (1, 1, rows, c.head_dim),
                 dtype=ttnn.bfloat16,
                 layout=ttnn.TILE_LAYOUT,
                 device=self.mesh,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
             )
 
-        self._key_cache = zeros(S)
-        self._block_cache = zeros(S // c.compress_ratio)
+        if self._key_cache is None or self._key_cache.shape[-2] != S:
+            for cache in (self._key_cache, self._block_cache):
+                if cache is not None:
+                    ttnn.deallocate(cache)
+            self._key_cache = zeros(S)
+            self._block_cache = zeros(S // c.compress_ratio)
         self._max_seq_len = max_seq_len  # the sequence limit; the caches are rounded up to whole tiles of blocks
         self._pos = 0
         self._rope_offset = 0
