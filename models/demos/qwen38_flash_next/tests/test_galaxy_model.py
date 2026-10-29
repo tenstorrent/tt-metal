@@ -13,6 +13,12 @@ of QWEN38_DECODE_STEPS consecutive decode steps must match per mesh row (PCC >= 
                and with random weights tied block scores may be selected differently (README [^sel]).
 As in the layer test, the HF reference is one cache-free causal pass, the TT model decodes from carried state.
 
+test_padded_prefill_matches_hf: the same stacks and check for a prompt that is not a multiple of the GDN chunk,
+right-padded to one and prefilled with valid_len (as the vLLM wrapper serves it): the real tokens' logits and the
+decode steps after them must match HF on the unpadded prompt, i.e. the padding reaches neither the prompt nor the
+state carried into decode. Prompts: 189 tokens (two chunks, the second partial), 3 tokens (one chunk, mostly padding)
+and, for cycle_qsa, 323 tokens (80 complete blocks: sparse above the lowered budget).
+
 test_model_real_weights (opt-in, QWEN38_REAL_WEIGHTS=1, hardware only): the checkpoint at HF_MODEL, the first
 QWEN38_N_LAYERS layers (default all 48), real text, one passage per mesh row. A self-consistency check, not a numerical
 reference: a prefill of the first half and decode from carried state over the second half (QWEN38_REAL_DECODE_STEPS,
@@ -113,6 +119,58 @@ def test_model_matches_hf(mesh_device, stack):
         logits = model.decode(tokens[:, t])
         _assert_rows_pcc(logits, reference[:, t], f"{stack} decode {step} logits")
     print(f"{stack} ({n_layers} layers): prefill {prefill_len} + {DECODE_STEPS} decode step(s) match HF")
+
+
+# (stack, prompt length) of the padded-prefill test: no length is a multiple of PREFILL_CHUNK.
+PADDED_VARIANTS = [
+    ("gdn_ple", PREFILL_CHUNK + 61),
+    pytest.param("cycle", 3, marks=_SDPA_SKIP),
+    pytest.param("cycle", PREFILL_CHUNK + 61, marks=_SDPA_SKIP),
+    pytest.param("cycle_qsa", 3 * PREFILL_CHUNK - 61, marks=_SDPA_SKIP),
+]
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.timeout(4 * 5400)
+@pytest.mark.parametrize(("stack", "prompt_len"), PADDED_VARIANTS)
+def test_padded_prefill_matches_hf(mesh_device, stack, prompt_len):
+    n_layers, budget, _ = STACKS[stack]
+    rows = mesh_device.shape[0]
+    padded = -(-prompt_len // PREFILL_CHUNK) * PREFILL_CHUNK
+    os.environ.setdefault("HF_MODEL", "Qwen/Qwen3.8-Flash-Next")
+    args = Qwen38FlashNextModelArgs(mesh_device, max_batch_size=1, max_seq_len=padded + PREFILL_CHUNK)
+    args.moe_num_experts = N_EXPERTS
+    qsa = {} if budget is None else {"indexer_budget": budget}
+    cfg = ref.text_config(num_experts=N_EXPERTS, ngram_vocab_size_base=ref.TEST_NGRAM_VOCAB_BASE, **qsa)
+    indexer_cfg = None if budget is None else replace(IndexerConfig.from_args(args), budget=budget)
+    hf_model = ref.causal_lm(cfg, n_layers)
+    model = Qwen38FlashNextModel(
+        mesh_device,
+        args,
+        StateDictCheckpoint(ref.state_dict(hf_model)),
+        n_layers=n_layers,
+        text_config=cfg,
+        indexer_cfg=indexer_cfg,
+    )
+
+    g = torch.Generator().manual_seed(prompt_len)
+    tokens = torch.randint(0, cfg.vocab_size, (rows, prompt_len + DECODE_STEPS), generator=g)
+    # HF sees only the prompt and the decoded tokens, never the padding.
+    reference = ref.run_causal_lm(hf_model, tokens)
+    prompt = torch.zeros(rows, padded, dtype=torch.long)
+    prompt[:, :prompt_len] = tokens[:, :prompt_len]
+
+    logits = model.prefill(prompt, last_only=False, valid_len=prompt_len)
+    assert model.position == prompt_len
+    _assert_rows_pcc(
+        logits[:, :prompt_len], reference[:, :prompt_len], f"{stack} prefill logits {prompt_len} of {padded}"
+    )
+    for step in range(DECODE_STEPS):
+        t = prompt_len + step
+        logits = model.decode(tokens[:, t])
+        _assert_rows_pcc(logits, reference[:, t], f"{stack} padded decode {step} logits")
+    print(f"{stack} ({n_layers} layers): {prompt_len}-token prompt padded to {padded} + {DECODE_STEPS} decode match HF")
 
 
 def _assert_window(actual, expected, what, top1=True, min_pcc=REAL_MEDIAN_PCC):

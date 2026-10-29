@@ -117,10 +117,10 @@ class Qwen38FlashNextDecoderLayer:
         if self.ple_state is not None:
             self.ple_state.reset(self.ngram.cfg.eos_token_id)
 
-    def _ple(self, h, ple_input_ids):
+    def _ple(self, h, ple_input_ids, valid_len=None):
         """PLE term [1, 1, N, 4H] of the host token ids [mesh rows, N], one row of ids per mesh row."""
-        emb = self.ple_state.ngram_forward(self.ngram, ple_input_ids)
-        out = self.ple_state.ple_forward(self.ple, h, emb)
+        emb = self.ple_state.ngram_forward(self.ngram, ple_input_ids, valid_len)
+        out = self.ple_state.ple_forward(self.ple, h, emb, valid_len=valid_len)
         ttnn.deallocate(emb)
         return out
 
@@ -130,7 +130,7 @@ class Qwen38FlashNextDecoderLayer:
                 return self.attention.forward_prefill(x, chunk_size=chunk_size, valid_len=valid_len, capture_state=True)
             return self.attention.forward_decode(x)
         if mode == "prefill":
-            return self.attention.forward_prefill(x, cos, sin)
+            return self.attention.forward_prefill(x, cos, sin, valid_len)
         return self.attention.forward_decode(x, position_tensor, cos, sin, pos=position)
 
     def forward(
@@ -148,7 +148,9 @@ class Qwen38FlashNextDecoderLayer:
         """h [1, 1, N, 4H] (N = sequence length in prefill, users in decode) -> new residual [1, 1, N, 4H].
         cos / sin / position_tensor: rope_tp tables and decode positions (attention layers only).
         position: the host value of position_tensor in decode, checked against the QSA indexer's own count (optional).
-        ple_input_ids: host token ids [mesh rows, N] (PLE layer only). The caller keeps ownership of h."""
+        ple_input_ids: host token ids [mesh rows, N] (PLE layer only). The caller keeps ownership of h.
+        valid_len: prefill only, the first valid_len of the N tokens are real and the rest right padding (None: all
+        real); every block keeps the padding out of the real outputs and of the state carried into decode."""
         assert mode in ("prefill", "decode"), mode
         # The layer carries the full four-stream residual in and out.
         residual = (1, 1, h.shape[-2], self.args.hc_count * self.args.dim)
@@ -157,7 +159,7 @@ class Qwen38FlashNextDecoderLayer:
         if self.ple is not None:
             if ple_input_ids is None:
                 raise ValueError(f"layer {self.layer_idx} is a PLE layer: ple_input_ids is required")
-            ple_out = self._ple(h, ple_input_ids)
+            ple_out = self._ple(h, ple_input_ids, valid_len if mode == "prefill" else None)
             h = ttnn.add(h, ple_out)
             ttnn.deallocate(ple_out)
 

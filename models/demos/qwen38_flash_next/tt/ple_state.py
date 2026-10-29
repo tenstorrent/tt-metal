@@ -31,8 +31,11 @@ class PLEUserState:
             raise ValueError("batch_size must be positive and ngram_size >= 2")
         return cls(torch.full((batch_size, ngram_size - 1), int(eos_token_id), dtype=torch.long))
 
-    def ngram_forward(self, ngram, input_ids):
-        """Run host hashing/sparse lookup and return a TTNN embedding tensor."""
+    def ngram_forward(self, ngram, input_ids, valid_len=None):
+        """Run host hashing/sparse lookup and return a TTNN embedding tensor.
+
+        valid_len: the first valid_len ids are real, the rest right padding; the next context ends at the last real
+        id (n-grams look back, so the padding does not change the real positions' embeddings)."""
         ids = torch.as_tensor(input_ids, dtype=torch.long, device="cpu")
         if ids.ndim != 2:
             raise ValueError("Expected input_ids [B,T]")
@@ -43,19 +46,23 @@ class PLEUserState:
             )
 
         embeddings, next_context = ngram.forward(ids, previous_context=self.token_context)
+        if valid_len is not None:
+            next_context = torch.cat([self.token_context, ids[:, :valid_len]], dim=1)[:, -next_context.shape[1] :]
         self.token_context = next_context.detach().to(device="cpu", dtype=torch.long).clone()
         return embeddings
 
-    def ple_forward(self, ple, hyper_input, ngram_embeddings, *, conv_mask=None):
+    def ple_forward(self, ple, hyper_input, ngram_embeddings, *, conv_mask=None, valid_len=None):
         """Run TTNN PLE, save new convolution history, return injection tensor.
 
         The caller must add the injection to the four-stream residual once.
+        valid_len: real positions of a right-padded prefill; the saved history ends at the last real one.
         """
         injection, next_history = ple.forward(
             hyper_input=hyper_input,
             ngram_embeddings=ngram_embeddings,
             history=self.conv_history,
             conv_mask=conv_mask,
+            valid_len=valid_len,
         )
         old_history = self.conv_history
         self.conv_history = next_history

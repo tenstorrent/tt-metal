@@ -55,12 +55,14 @@ class Qwen38Attention(TPAttention):
         )
         self._causal_masks = {}  # S -> additive causal mask, simulator path only
 
-    def forward_prefill(self, x, cos_tt, sin_tt):
+    def forward_prefill(self, x, cos_tt, sin_tt, valid_len=None):
         """Prefill with QSA. x [1,1,S,dim] replicated on the row; cos/sin [1,1,S,rope_dim].
-        Same as TPAttention.forward_prefill, except for the mask: the indexer's above the budget, causal below."""
+        Same as TPAttention.forward_prefill, except for the mask: the indexer's above the budget, causal below.
+        valid_len: the first valid_len tokens are real, the rest right padding (causal, so the real outputs do not
+        see it); decode continues at valid_len, overwriting the padding's KV cache rows before it attends to them."""
         tw, NH, NKV, HD = self.tw, self.NH, self.NKV, self.HD
         S = x.shape[-2]
-        mask = self.indexer.forward_prefill(x, cos_tt, sin_tt)  # None at or below the budget
+        mask = self.indexer.forward_prefill(x, cos_tt, sin_tt, valid_len)  # None at or below the budget
 
         qg, kp, vp = self._qkv(x)
         q, gate_flat, k, v = self._make_heads(qg, kp, vp, S)
