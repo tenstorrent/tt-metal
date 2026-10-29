@@ -124,10 +124,11 @@ class Qwen38PLE:
 
         return ttnn.mul(out, weight)
 
-    def _conv(self, x, history=None):
+    def _conv(self, x, history=None, valid_len=None):
         """Causal dilated depthwise conv, using TTNN slice/mul/add, no host roundtrip.
 
         x: [1,1,N,C] TILE; history: [1,1,L,C] ROW_MAJOR or None.
+        valid_len: real positions of x (the rest is right padding); the history ends at the last real one.
         Returns (silu(conv(x)), updated ROW_MAJOR history).
         """
         cfg = self.cfg
@@ -188,16 +189,19 @@ class Qwen38PLE:
 
         result = ttnn.silu(accum)
         ttnn.deallocate(accum)
-        next_history = ttnn.slice(joined, (0, 0, n, 0), (1, 1, n + l, c))
+        end = n if valid_len is None else valid_len
+        next_history = ttnn.slice(joined, (0, 0, end, 0), (1, 1, end + l, c))
         ttnn.deallocate(joined)
         ttnn.deallocate(x_rm)
         return result, next_history
 
-    def forward(self, hyper_input, ngram_embeddings, history=None, conv_mask=None):
+    def forward(self, hyper_input, ngram_embeddings, history=None, conv_mask=None, valid_len=None):
         """Return (PLE injection, next history); do NOT add injection twice.
 
         conv_mask, when provided, must be TTNN [1,1,N,1] containing 0/1.
         It is applied to both pre-conv residual and conv inputs as in HF.
+        valid_len: the first valid_len of the N positions are real, the rest right padding: the causal conv keeps
+        them out of the real outputs, and the next history is taken from the real tail.
         """
         cfg = self.cfg
         n = hyper_input.shape[-2]
@@ -269,7 +273,7 @@ class Qwen38PLE:
         if conv_mask is not None:
             gated = ttnn.mul(gated, conv_mask)
             normed = ttnn.mul(normed, conv_mask)
-        conv, next_history = self._conv(normed, history)
+        conv, next_history = self._conv(normed, history, valid_len)
         injection = ttnn.add(gated, conv)
         # Caller owns hyper_input, ngram_embeddings, and returned history/output.
         return injection, next_history

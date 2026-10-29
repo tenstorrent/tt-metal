@@ -19,6 +19,16 @@ QWEN4_EXP_MODEL_TYPES = ("qwen4_exp", "qwen4_exp_text")
 class Qwen4ExpTextConfig(Qwen3_5MoeTextConfig):
     model_type = "qwen4_exp_text"
 
+    def __post_init__(self, **kwargs):
+        super().__post_init__(**kwargs)
+        # Defaults of the official Qwen4ExpTextConfig that the checkpoint leaves out (seed feeds the n-gram hash).
+        for name, default in (("seed", 1234), ("norm_topk_prob", True)):
+            if getattr(self, name, None) is None:
+                setattr(self, name, default)
+        # The checkpoint tags its indexer (QSA) layers "full_attention"; the official config renames them. Done after
+        # super(), whose Qwen3.5 checks only accept "full_attention".
+        self.layer_types = ["indexed_attention" if t == "full_attention" else t for t in self.layer_types]
+
 
 class Qwen4ExpConfig(Qwen3_5MoeConfig):
     model_type = "qwen4_exp"

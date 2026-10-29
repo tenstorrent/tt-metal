@@ -21,8 +21,8 @@ Layout (data parallel over the 8 mesh rows, TP 4 over the columns):
 - the decoder layers are the Task 13 Qwen38FlashNextDecoderLayer, the final mixer a HyperConnection without
   injection.
 
-Bring-up limits: every row prefills the same number of tokens (a multiple of the GDN chunk, 128) and then decodes
-in lockstep, so all rows share one position. Above indexer_budget the attention layers run QSA sparse attention; its
+Bring-up limits: every row prefills the same number of tokens (a multiple of the GDN chunk, 128, of which the
+first valid_len are real and the rest right padding) and then decodes in lockstep, so all rows share one position. Above indexer_budget the attention layers run QSA sparse attention; its
 prefill mask is T x T per chip, so very long prompts need chunked prefill (not implemented).
 """
 
@@ -173,43 +173,56 @@ class Qwen38FlashNextModel:
         ttnn.deallocate(logits)
         return out.reshape(self.rows, -1, self.vocab).float()
 
-    def _run_layers(self, h, mode, tokens, position=None, **rope):
+    def _run_layers(self, h, mode, tokens, position=None, valid_len=None, **rope):
         for layer in self.layers:
             ple_ids = tokens if layer.ple is not None else None
             out = layer.forward(
-                h, mode=mode, position=position, ple_input_ids=ple_ids, chunk_size=PREFILL_CHUNK, **rope
+                h,
+                mode=mode,
+                position=position,
+                ple_input_ids=ple_ids,
+                chunk_size=PREFILL_CHUNK,
+                valid_len=valid_len,
+                **rope,
             )
             ttnn.deallocate(h)
             h = out
         return h
 
-    def prefill(self, tokens, last_only=True):
+    def prefill(self, tokens, last_only=True, valid_len=None):
         """Prefill a new sequence on every row. tokens [rows, T] host ids, T a multiple of PREFILL_CHUNK
-        -> host logits [rows, vocab] of the last token, or [rows, T, vocab] with last_only=False."""
+        -> host logits [rows, vocab] of the last real token, or [rows, T, vocab] with last_only=False.
+        valid_len: the prompt is tokens[:, :valid_len], right-padded to T (None: all T are real). The padding stays
+        out of the real tokens' outputs and of the decode state, and decode continues at position valid_len."""
         tokens = torch.as_tensor(tokens)
         assert tokens.dim() == 2, f"prefill tokens must be [rows, T], got shape {tuple(tokens.shape)}"
         assert tokens.shape[0] == self.rows, f"one prompt per mesh row: {tokens.shape[0]} != {self.rows}"
         self._check_tokens(tokens, "prefill")
         t = tokens.shape[1]
-        assert t % PREFILL_CHUNK == 0, f"prompt length {t} is not a multiple of {PREFILL_CHUNK}"
-        assert t < self.args.max_seq_len, f"prompt length {t} >= max_seq_len {self.args.max_seq_len}"
+        n = t if valid_len is None else int(valid_len)
+        assert t % PREFILL_CHUNK == 0, f"prefill length {t} is not a multiple of {PREFILL_CHUNK}"
+        assert t - PREFILL_CHUNK < n <= t, f"valid_len {n} of a {t}-token prefill: pad by less than a chunk"
+        assert t <= self.args.max_seq_len, f"prefill length {t} > max_seq_len {self.args.max_seq_len}"
+        assert n < self.args.max_seq_len, f"prompt length {n} >= max_seq_len {self.args.max_seq_len}"
+        # GDN takes its trace-safe full-chunk path when nothing is padded.
+        valid_len = n if n < t else None
         # Clears every layer and sets position 0: until this pass completes, decode refuses to run.
         self.reset_state()
         rope = {}
         if self.has_attention:
             rope["cos"], rope["sin"] = rot_mats_prefill(self.mesh, self.args.rope_head_dim, t, self.args.rope_theta)
         try:
-            h = self._run_layers(self._embed(tokens), "prefill", tokens, **rope)
+            h = self._run_layers(self._embed(tokens), "prefill", tokens, valid_len=valid_len, **rope)
         finally:
             for r in rope.values():
                 ttnn.deallocate(r)
         if last_only:
-            last = ttnn.slice(h, (0, 0, t - 1, 0), (1, 1, t, h.shape[-1]))
+            last = ttnn.slice(h, (0, 0, n - 1, 0), (1, 1, n, h.shape[-1]))
             ttnn.deallocate(h)
             h = last
         logits = self._logits(h)
         ttnn.deallocate(h)
-        self.position = t
+        self.position = n
         return logits[:, -1] if last_only else logits
 
     def decode(self, tokens):

@@ -254,16 +254,20 @@ class Qwen38QSAIndexer:
         kept = ttnn.add(kept, tail)  # disjoint: the tail starts after the last complete block
         return ttnn.where(kept, 0.0, float("-inf"))
 
-    def forward_prefill(self, x, cos, sin):
+    def forward_prefill(self, x, cos, sin, valid_len=None):
         """x [1, 1, T, H] TILE, cos/sin [1, 1, T, rope_dim] (the attention's prefill tables)
         -> additive mask [1, 1, T, T], or None when no query sees more than block_topk complete blocks.
-        After reset_state it also fills the key caches for decode, below the budget too."""
+        After reset_state it also fills the key caches for decode, below the budget too.
+        valid_len: the first valid_len tokens are real, the rest right padding. Queries never see later tokens, so
+        the real rows of the mask are unchanged; decode continues at valid_len and overwrites the padding's cached
+        keys before pooling any block that contains them."""
         c = self.cfg
         T = x.shape[-2]
         sparse = T // c.compress_ratio > c.block_topk
         if self._key_cache is not None:
             assert T <= self._max_seq_len, f"prefill of {T} tokens exceeds max_seq_len {self._max_seq_len}"
-        self._pos = T
+        assert valid_len is None or 0 < valid_len <= T, f"valid_len {valid_len} for a prefill of {T} tokens"
+        self._pos = T if valid_len is None else valid_len
         if not sparse and self._key_cache is None:
             return None  # every visible token is kept: plain causal attention
 
