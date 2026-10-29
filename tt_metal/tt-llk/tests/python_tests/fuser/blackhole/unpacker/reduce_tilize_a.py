@@ -59,13 +59,13 @@ class UnpackReduceTilize(Unpacker):
         block: BlockData,
     ) -> str:
         block_ct_dim = compute_unit.src_a.tile_count_x
-        num_faces = compute_unit.src_a.tile_shape.total_num_faces()
-        unpb_face_r_dim = compute_unit.src_b.tile_shape.face_r_dim
+        tensor_shape_a = compute_unit.src_a.tile_shape.cpp_value
+        tensor_shape_b = compute_unit.src_b.tile_shape.cpp_value
 
         return (
             f"_llk_unpack_tilizeA_B_init_{self._template_args()}("
             f"{compute_unit.unpack_A_src.cpp_underlying_value}, {compute_unit.unpack_A_dst.cpp_underlying_value}, "
-            f"{block_ct_dim}, {num_faces}, {unpb_face_r_dim});\n"
+            f"{block_ct_dim}, {tensor_shape_a}, {tensor_shape_b});\n"
         )
 
     def unpack(
@@ -76,8 +76,7 @@ class UnpackReduceTilize(Unpacker):
         block: BlockData,
     ) -> str:
         block_ct_dim = compute_unit.src_a.tile_count_x
-        face_r_dim = compute_unit.src_a.tile_shape.face_r_dim
-        num_faces = compute_unit.src_a.tile_shape.total_num_faces()
+        tensor_shape = compute_unit.src_a.tile_shape.cpp_value
         buffer_a = compute_unit.src_a.cpp_name
         buffer_b = compute_unit.src_b.cpp_name
 
@@ -86,10 +85,10 @@ class UnpackReduceTilize(Unpacker):
             f"std::uint32_t row = ({block.tile_id_src_a}) / {block_ct_dim};\n"
             f"std::uint32_t col = ({block.tile_id_src_a}) % {block_ct_dim};\n"
             f"_llk_unpack_tilizeA_B_{self._template_args()}("
-            f"{compute_unit.unpack_A_src.cpp_underlying_value}, {face_r_dim}, "
+            f"{compute_unit.unpack_A_src.cpp_underlying_value}, "
             f"L1_ADDRESS({buffer_a}[row * {block_ct_dim}]), "
             f"L1_ADDRESS({buffer_b}[{block.tile_id_src_b}]), "
-            f"col, {block_ct_dim}, {num_faces});\n"
+            f"col, {block_ct_dim}, {tensor_shape});\n"
             f"}}\n"
         )
 
@@ -100,4 +99,4 @@ class UnpackReduceTilize(Unpacker):
         compute_unit: FpuNode,
         block: BlockData,
     ) -> str:
-        return f"_llk_unpack_tilizeA_B_uninit_({compute_unit.unpack_A_dst.cpp_underlying_value});\n"
+        return f"_llk_unpack_tilizeA_B_uninit_({compute_unit.unpack_A_dst.cpp_underlying_value}, {compute_unit.src_a.tile_shape.cpp_value});\n"
