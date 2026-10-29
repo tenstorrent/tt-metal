@@ -322,9 +322,14 @@ class ExpertCacheRunner(CfgBatchedStepMixin):
 
         for branch, branch_prompt_1BLP in enumerate(prompts_1BLP):
             t0 = time.perf_counter() if self.profile_enabled else 0.0
-            # Stage this branch's inputs in the shared slots (see `spatial_in` comment).
-            ttnn.copy(branch_prompt_1BLP, self.prompt_in)
-            prompt_1BLP = self.prompt_in
+            if traced:
+                # Stage this branch's inputs in the shared slots (see `spatial_in` comment).
+                ttnn.copy(branch_prompt_1BLP, self.prompt_in)
+                prompt_1BLP = self.prompt_in
+            else:
+                # Untraced, the pieces take the prompt as it is, so the cross-attention K/V cache (kept per
+                # prompt tensor) holds the K/V of each branch apart.
+                prompt_1BLP = branch_prompt_1BLP
             ttnn.copy(self.prev_fn_residual[branch], self.prev_fn_in)
 
             spatial_1BND, fn_residual, sums_1B12, temb_11BD, timestep_proj_1BTD = self.head(
