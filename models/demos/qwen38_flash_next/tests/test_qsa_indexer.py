@@ -22,6 +22,7 @@ from models.demos.qwen38_flash_next.tt.qsa_indexer import (
     Qwen38QSAIndexer,
     causal_rows,
     kept_tokens,
+    score_groups,
     tail_rows,
 )
 
@@ -112,6 +113,27 @@ def test_index_rows_tail():
         assert rows[i, :n].tolist() == list(range(t + 1 - n, t + 1)), f"query {t}: {rows[i, :4].tolist()}"
         assert (rows[i, n:] == SENTINEL).all()
     _assert_index_rows(rows, "tail rows")
+
+
+# (start, first, end, padded, rows): a chunk crossing the budget, an all-sparse chunk in many groups, a padded last chunk
+# whose first sparse query is not tile aligned, and one group of a single tile.
+@pytest.mark.parametrize(
+    "start, first, end, padded, rows",
+    [
+        (2048, 2051, 3072, 1024, 2048),
+        (3072, 3072, 4096, 1024, 96),
+        (2048, 2051, 2070, 128, 32),
+        (0, 2051, 2176, 2176, 32),
+    ],
+)
+def test_score_groups_keep_every_sparse_query_once(start, first, end, padded, rows):
+    groups = score_groups(start, first, end, padded, rows)
+    assert groups[0][2] == first and groups[-1][3] == end
+    for (a, b, lo, hi), nxt in zip(groups, groups[1:] + [None]):
+        assert a % 32 == 0 and b % 32 == 0 and b - a <= rows and b <= padded, (a, b)
+        assert start + a <= lo < hi <= start + b, (a, b, lo, hi)  # the kept queries are rows of the scored ones
+        if nxt is not None:
+            assert hi == nxt[2], "a query is skipped or kept twice"
 
 
 def test_kept_tokens_ignores_sentinels_in_int32():
@@ -221,7 +243,7 @@ def test_qsa_indexer_decode_matches_hf(mesh_device, expect_error, prefill_len, s
 
     cos, sin = args.rope_tables.prefill(mesh_device, prefill_len)
     if prefill_len > limit:
-        with expect_error(AssertionError, f"prefill of {prefill_len} tokens exceeds max_seq_len {limit}"):
+        with expect_error(AssertionError, f"prefill to {prefill_len} tokens exceeds max_seq_len {limit}"):
             indexer.forward_prefill(upload(x[:, :prefill_len]), cos, sin)
         return
     indexer.forward_prefill(upload(x[:, :prefill_len]), cos, sin)
@@ -245,6 +267,74 @@ def test_qsa_indexer_decode_matches_hf(mesh_device, expect_error, prefill_len, s
     cached = ttnn.to_torch(indexer._block_cache, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))[0, 0]
     worst = _assert_block_cache(cached, ref.qsa_block_keys(hf_indexer, cfg, x)[0], f"{prefill_len}+{steps}")
     print(f"QSA indexer {prefill_len}+{steps}: block cache vs HF pooled keys, worst block PCC {worst:.6f}")
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("mesh_device", [(1, 1)], ids=["1x1"], indirect=True)
+# 4096 / 1024: the third chunk crosses the budget (queries 2048..2050 dense, 2051.. sparse), the fourth is all sparse.
+# 4224 / 2048: a short last chunk (128). 2070 / 1024: a last chunk of 22 tokens, padded inside the indexer, crossing the
+# budget. groups: the scores of a chunk in groups of 64 queries (SCORE_BYTES lowered), as at long sequences.
+@pytest.mark.parametrize(
+    "seq_len, chunk, groups",
+    [(4096, 1024, False), (4224, 2048, False), (2070, 1024, False), (4096, 1024, True)],
+    ids=["4096-by-1024", "4224-by-2048", "2070-by-1024", "4096-by-1024-groups"],
+)
+def test_qsa_indexer_chunked_prefill_matches_hf(mesh_device, monkeypatch, seq_len, chunk, groups):
+    """Chunked prefill: each chunk continues the key caches of the previous ones, and its queries score every block
+    so far. The rows of all chunks must make the HF selection of the whole prompt, and decode must continue after it."""
+    from models.demos.qwen38_flash_next.tt import qsa_indexer as module
+
+    steps = 4
+    total = seq_len + steps
+    args, cfg, hf_indexer, indexer = _device_indexer(mesh_device, total)
+    if groups:
+        monkeypatch.setattr(module, "SCORE_BYTES", 4 * cfg.indexer_n_heads * (seq_len // 4) * 64)
+    indexer.reset_state(total)
+
+    torch.manual_seed(1)
+    x = torch.randn(1, total, args.dim).to(torch.bfloat16)
+    reference = ref.run_qsa_indexer(hf_indexer, cfg, x)[0, 0]  # bool [total, total]
+    scores = ref.qsa_block_scores(hf_indexer, cfg, x)[0]  # [total, total / ratio]
+
+    def upload(t):
+        return ttnn.from_torch(t[None], device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+
+    kept = []
+    for start in range(0, seq_len, chunk):
+        end = min(start + chunk, seq_len)
+        cos, sin = args.rope_tables.prefill(mesh_device, end - start, start=start)
+        indices = indexer.forward_prefill(upload(x[:, start:end]), cos, sin, start=start)
+        kept.append(_device_kept(mesh_device, indices, seq_len, f"chunk {start}..{end}")[0, 0])
+    T = seq_len
+    what = f"T={seq_len} in chunks of {chunk}"
+    _assert_selection_matches_hf(
+        torch.cat(kept), reference[:T, :T], scores[:T, : T // cfg.indexer_compress_ratio], cfg, what
+    )
+
+    for t in range(seq_len, total):
+        row = _device_kept(mesh_device, indexer.forward_decode(upload(x[:, t : t + 1]), pos=t), total, f"position {t}")
+        _assert_decode_step(row[0, 0, 0], t, reference, scores, cfg, f"{what}, position {t}")
+    cached = ttnn.to_torch(indexer._block_cache, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))[0, 0]
+    worst = _assert_block_cache(cached, ref.qsa_block_keys(hf_indexer, cfg, x)[0], what)
+    print(f"QSA indexer {what}: block cache vs HF pooled keys, worst block PCC {worst:.6f}")
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("mesh_device", [(1, 1)], ids=["1x1"], indirect=True)
+def test_qsa_indexer_chunk_must_continue_the_sequence(mesh_device, expect_error):
+    """A chunk must start where the sequence ends, on a 128-position tile, after reset_state."""
+    args, _, _, indexer = _device_indexer(mesh_device, 1024)
+    x = ttnn.from_torch(
+        torch.zeros(1, 1, 128, args.dim), device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT
+    )
+    cos, sin = args.rope_tables.prefill(mesh_device, 128, start=256)
+    with expect_error(AssertionError, "a prefill chunk at start > 0 needs reset_state"):
+        indexer.forward_prefill(x, cos, sin, start=256)
+    indexer.reset_state(1024)
+    with expect_error(AssertionError, "chunk start 256 does not continue the sequence at 0"):
+        indexer.forward_prefill(x, cos, sin, start=256)
+    with expect_error(AssertionError, "chunk start 64 is not a multiple of 128"):
+        indexer.forward_prefill(x, cos, sin, start=64)
 
 
 def _assert_decode_step(row, t, reference, scores, cfg, what):
