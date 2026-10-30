@@ -85,6 +85,11 @@ struct UnifiedRoutedExpertFfnParams {
 
     std::optional<ttnn::DeviceComputeKernelConfig> compute_kernel_config;
 
+    // Packed weights: gate_proj / up_proj hold several experts side by side along N ([emb, P * hidden]) and down_proj
+    // stacks them along a leading dim ([..., P, hidden, emb]); this op uses the experts in this slot. nullopt: one
+    // expert per tensor. Lets a caller share the weights of a dense all-experts matmul instead of keeping a copy.
+    std::optional<uint32_t> packed_weights_slot;
+
     static constexpr auto attribute_names = std::forward_as_tuple(
         "chunk_M_tiles",
         "m_tiles",
@@ -92,10 +97,20 @@ struct UnifiedRoutedExpertFfnParams {
         "read_x_at_offset",
         "x_is_row_major",
         "activation",
-        "fuse_bias");
+        "fuse_bias",
+        "compute_kernel_config",
+        "packed_weights_slot");
     auto attribute_values() const {
         return std::forward_as_tuple(
-            chunk_M_tiles, m_tiles, local_expert_id, read_x_at_offset, x_is_row_major, activation, fuse_bias);
+            chunk_M_tiles,
+            m_tiles,
+            local_expert_id,
+            read_x_at_offset,
+            x_is_row_major,
+            activation,
+            fuse_bias,
+            compute_kernel_config,
+            packed_weights_slot);
     }
 };
 

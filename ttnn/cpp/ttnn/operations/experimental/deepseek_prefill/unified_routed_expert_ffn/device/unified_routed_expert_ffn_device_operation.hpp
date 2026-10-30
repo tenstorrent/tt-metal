@@ -51,6 +51,7 @@ ttnn::Tensor unified_routed_expert_ffn(
         ttnn::operations::experimental::deepseek_prefill::unified_routed_expert_ffn::RoutedExpertActivation::Silu,
     const std::optional<ttnn::Tensor>& gate_bias = std::nullopt,
     const std::optional<ttnn::Tensor>& up_bias = std::nullopt,
-    const std::optional<ttnn::Tensor>& down_bias = std::nullopt);
+    const std::optional<ttnn::Tensor>& down_bias = std::nullopt,
+    std::optional<uint32_t> packed_weights_slot = std::nullopt);
 
 }  // namespace ttnn::prim

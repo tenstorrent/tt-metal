@@ -603,7 +603,7 @@ void kernel_main() {
                         const uint32_t row = kb * in0_block_w_gu + k;
                         const uint32_t col = my_nt_gu * per_core_N_gu + n;
                         if (col < N_gate_tiles_full) {
-                            const uint32_t tile_idx = row * N_gate_tiles_full + col;
+                            const uint32_t tile_idx = row * W_GU_ROW_STRIDE + W_GU_COL_OFFSET + col;
                             noc_read.async_read(
                                 gate_acc,
                                 CoreLocalMem<uint32_t>(l1_w_gate),
@@ -642,7 +642,7 @@ void kernel_main() {
                             const uint32_t row = kb * in0_block_w_gu + k;
                             const uint32_t col = my_nt_gu * per_core_N_gu + n;
                             if (col < N_gate_tiles_full) {
-                                const uint32_t tile_idx = row * N_gate_tiles_full + col;
+                                const uint32_t tile_idx = row * W_GU_ROW_STRIDE + W_GU_COL_OFFSET + col;
                                 noc_read.async_read(
                                     up_acc, CoreLocalMem<uint32_t>(l1_w_up), up_tile_bytes, {.page_id = tile_idx}, {});
                             } else {
@@ -800,7 +800,7 @@ void kernel_main() {
                         const uint32_t row = kb * in0_block_w_d + k;
                         const uint32_t col = my_nt_d * per_core_N_d + n;
                         if (row < K_down_tiles && col < N_down_tiles_full) {
-                            const uint32_t tile_idx = row * N_down_tiles_full + col;
+                            const uint32_t tile_idx = W_DOWN_PAGE_OFFSET + row * N_down_tiles_full + col;
                             noc_read.async_read(
                                 down_acc, CoreLocalMem<uint32_t>(l1_w), down_tile_bytes, {.page_id = tile_idx}, {});
                         } else if (row >= K_down_tiles) {

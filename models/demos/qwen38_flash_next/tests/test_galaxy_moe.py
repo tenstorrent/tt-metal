@@ -14,12 +14,20 @@ import ttnn
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tests.galaxy import assert_rows_match, parametrize_galaxy, per_device, to_rows
 from models.demos.qwen38_flash_next.tt.moe import MoEConfig, Qwen38MoE
+from models.demos.qwen38_flash_next.tt.sparse_moe import (
+    SPARSE_MIN_TOKENS_PER_ROW,
+    SPARSE_TOKEN_MULTIPLE,
+    deepseek_expert_ids,
+    to_deepseek_ids,
+)
 
 # Tokens per row: 1 (decode) and 32 (prefill).
 TOKENS, TOKEN_IDS = [1, 32], ["decode", "prefill32"]
+# Prefill sizes the sparse experts take: the smallest two (multiples of SPARSE_TOKEN_MULTIPLE from the threshold).
+SPARSE_TOKENS = [SPARSE_MIN_TOKENS_PER_ROW, SPARSE_MIN_TOKENS_PER_ROW + SPARSE_TOKEN_MULTIPLE]
 
 
-def _setup(mesh_device, n_experts, tokens, seed=0):
+def _setup(mesh_device, n_experts, tokens, seed=0, sparse_prefill=False):
     rows = mesh_device.shape[0]
     cfg = ref.text_config(num_experts=n_experts)
     hf_moe = ref.moe(cfg, seed=seed)
@@ -32,6 +40,7 @@ def _setup(mesh_device, n_experts, tokens, seed=0):
             inter=cfg.moe_intermediate_size,
             shared_inter=cfg.shared_expert_intermediate_size,
             norm_topk_prob=cfg.norm_topk_prob,
+            sparse_prefill=sparse_prefill,
         ),
         ref.state_dict(hf_moe),
     )
@@ -79,6 +88,27 @@ def test_moe_block_matches_hf(mesh_device, n_experts, tokens):
     # Columns of a row route identically (same replicated input and weights); use column 0's choice.
     reference = torch.stack([ref.run_moe(hf_moe, x[r], indices=idx[r, 0]) for r in range(rows)])
     assert_rows_match(out, reference, 0.99, f"MoE E={n_experts} N={tokens}")
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize("n_experts", [64, 512])
+@pytest.mark.parametrize("tokens", SPARSE_TOKENS)
+def test_sparse_prefill_moe_matches_hf(mesh_device, n_experts, tokens):
+    """Prefill through the capacity-bounded sparse experts (DeepSeek's prefill ops) vs the HF block."""
+    cfg, hf_moe, moe, x, x_tt = _setup(mesh_device, n_experts, tokens, sparse_prefill=True)
+    assert moe.uses_sparse_experts(tokens)
+    rows, cols = mesh_device.shape
+    epd = n_experts // (rows * cols)
+    idx_tt, _ = moe.route(x_tt)
+    idx = per_device(mesh_device, ttnn.typecast(idx_tt, ttnn.uint32)).long()  # [rows, cols, N, k]
+    # The on-device id map gives every picked expert its DeepSeek id.
+    ds = per_device(mesh_device, ttnn.typecast(to_deepseek_ids(idx_tt, rows, cols, epd), ttnn.uint32)).long()
+    assert torch.equal(ds, deepseek_expert_ids(rows, cols, epd)[idx])
+    out = per_device(mesh_device, moe.forward(x_tt))
+    # Columns of a row route identically; use column 0's choice.
+    reference = torch.stack([ref.run_moe(hf_moe, x[r], indices=idx[r, 0]) for r in range(rows)])
+    assert_rows_match(out, reference, 0.99, f"sparse MoE E={n_experts} N={tokens}")
 
 
 class _NoReads(dict):
