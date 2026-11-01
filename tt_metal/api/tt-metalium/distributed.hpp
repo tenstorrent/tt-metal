@@ -110,6 +110,12 @@ MeshTraceId BeginTraceCapture(MeshDevice* device, uint8_t cq_id);
 void Synchronize(
     MeshDevice* device, std::optional<uint8_t> cq_id, ttsl::Span<const SubDeviceId> sub_device_ids = {});
 
+// Same as above; upstream tt-metal takes the mesh device by reference.
+inline void Synchronize(
+    MeshDevice& device, std::optional<uint8_t> cq_id, ttsl::Span<const SubDeviceId> sub_device_ids = {}) {
+    Synchronize(&device, cq_id, sub_device_ids);
+}
+
 void Finish(MeshCommandQueue& mesh_cq, ttsl::Span<const SubDeviceId> sub_device_ids = {});
 
 // Returns true if the distributed environment is initialized and world_size > 1.

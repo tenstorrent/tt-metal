@@ -168,10 +168,11 @@ class SparseRoutedExperts:
 
         # Per-expert token counts of this chip, then the column's dispatch offsets, total counts and region offsets.
         histograms = ops.masked_bincount(ttnn.reshape(indices, (n, k)), self.dispatch_table, cfg.n_experts, k)
-        offsets, counts, region_offsets = ops.offset_cumsum(
+        offsets, counts, region_offsets, all_offsets = ops.offset_cumsum(
             histograms, cluster_axis=0, num_links=NUM_LINKS, experts_per_chip=epd, memory_config=ttnn.DRAM_MEMORY_CONFIG
         )
         ttnn.deallocate(histograms)
+        ttnn.deallocate(all_offsets)  # every source chip's offsets: only the fabric-2D dispatch needs them
         idx_rm = ttnn.to_layout(ttnn.reshape(indices, (1, n, k)), ttnn.ROW_MAJOR_LAYOUT)
         ttnn.deallocate(indices)
         w_rm = ttnn.reshape(ttnn.to_layout(weights, ttnn.ROW_MAJOR_LAYOUT), (1, 1, n, k, 1))
