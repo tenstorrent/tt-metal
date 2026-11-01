@@ -137,6 +137,9 @@ class MoEConfig:
     sparse_min_tokens: int = SPARSE_MIN_TOKENS_PER_ROW
     # Shared expert gate/up/scale as one linear over the concatenated [gate | up | scale | 0] weight, then slices.
     fused_shared_expert: bool = False
+    # Sparse path only: dispatch / combine with the store-and-forward fabric-2D ops (dispatch_fabric2d /
+    # combine_fabric2d), which relay each token one hop at a time around the column's ring.
+    sparse_fabric2d: bool = False
 
     @classmethod
     def from_args(cls, args, **overrides):
@@ -151,6 +154,7 @@ class MoEConfig:
             tp_axis=getattr(args, "tp_axis", 1),
             sparse_prefill=getattr(args, "moe_sparse_prefill", False),
             fused_shared_expert=getattr(args, "moe_fused_shared_expert", False),
+            sparse_fabric2d=getattr(args, "moe_sparse_fabric2d", False),
         )
         kw.update(overrides)
         return cls(**kw)

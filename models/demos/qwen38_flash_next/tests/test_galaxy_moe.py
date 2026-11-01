@@ -21,6 +21,7 @@ from models.demos.qwen38_flash_next.tt.sparse_moe import (
     SPARSE_MIN_TOKENS_PER_ROW,
     SPARSE_TOKEN_MULTIPLE,
     deepseek_expert_ids,
+    fabric2d_router_config,
     to_deepseek_ids,
 )
 
@@ -69,12 +70,30 @@ FUSED_SHARED_CASES = [
 FUSED_SHARED_MIN_PCC = 0.999
 
 
+def _moe_config(
+    cfg, n_experts, sparse_prefill=False, sparse_fabric2d=False, multicore_router=False, fused_shared_expert=False
+):
+    return MoEConfig(
+        hidden=cfg.hidden_size,
+        n_experts=n_experts,
+        top_k=cfg.num_experts_per_tok,
+        inter=cfg.moe_intermediate_size,
+        shared_inter=cfg.shared_expert_intermediate_size,
+        norm_topk_prob=cfg.norm_topk_prob,
+        sparse_prefill=sparse_prefill,
+        sparse_fabric2d=sparse_fabric2d,
+        multicore_router=multicore_router,
+        fused_shared_expert=fused_shared_expert,
+    )
+
+
 def _setup(
     mesh_device,
     n_experts,
     tokens,
     seed=0,
     sparse_prefill=False,
+    sparse_fabric2d=False,
     skew_to_experts=None,
     multicore_router=False,
     fused_shared_expert=False,
@@ -86,17 +105,7 @@ def _setup(
         _skew_router(hf_moe, skew_to_experts)
     moe = Qwen38MoE(
         mesh_device,
-        MoEConfig(
-            hidden=cfg.hidden_size,
-            n_experts=n_experts,
-            top_k=cfg.num_experts_per_tok,
-            inter=cfg.moe_intermediate_size,
-            shared_inter=cfg.shared_expert_intermediate_size,
-            norm_topk_prob=cfg.norm_topk_prob,
-            sparse_prefill=sparse_prefill,
-            multicore_router=multicore_router,
-            fused_shared_expert=fused_shared_expert,
-        ),
+        _moe_config(cfg, n_experts, sparse_prefill, sparse_fabric2d, multicore_router, fused_shared_expert),
         ref.state_dict(hf_moe),
     )
     input_seed = seed + (2 if n_experts == 512 and tokens == 1 else 1)
@@ -279,12 +288,14 @@ def test_fused_shared_expert_matches_composed(mesh_device, tokens):
 
 
 @torch.no_grad()
-@parametrize_galaxy()
+@parametrize_galaxy(fabric_router_config=fabric2d_router_config())
 @pytest.mark.parametrize("n_experts", [64, 512])
 @pytest.mark.parametrize("tokens", SPARSE_TOKENS)
-def test_sparse_prefill_moe_matches_hf(mesh_device, n_experts, tokens):
-    """Prefill through the sparse experts (DeepSeek's prefill ops) vs the HF block."""
-    cfg, hf_moe, moe, x, x_tt = _setup(mesh_device, n_experts, tokens, sparse_prefill=True)
+@pytest.mark.parametrize("fabric2d", [False, True], ids=["ring", "fabric2d"])
+def test_sparse_prefill_moe_matches_hf(mesh_device, n_experts, tokens, fabric2d):
+    """Prefill through the capacity-bounded sparse experts (DeepSeek's prefill ops) vs the HF block, with the Ring
+    dispatch / combine or the fabric-2D ones."""
+    cfg, hf_moe, moe, x, x_tt = _setup(mesh_device, n_experts, tokens, sparse_prefill=True, sparse_fabric2d=fabric2d)
     assert moe.uses_sparse_experts(tokens)
     rows, cols = mesh_device.shape
     epd = n_experts // (rows * cols)
@@ -300,9 +311,10 @@ def test_sparse_prefill_moe_matches_hf(mesh_device, n_experts, tokens):
 
 
 @torch.no_grad()
-@parametrize_galaxy()
+@parametrize_galaxy(fabric_router_config=fabric2d_router_config())
 @pytest.mark.parametrize("n_experts", [64, 512])
-def test_sparse_prefill_moe_skewed_routing_matches_hf(mesh_device, n_experts):
+@pytest.mark.parametrize("fabric2d", [False, True], ids=["ring", "fabric2d"])
+def test_sparse_prefill_moe_skewed_routing_matches_hf(mesh_device, n_experts, fabric2d):
     """Worst-case routing: every token of every row picks experts on the chips of mesh column 0, so chip (0, 0)
     receives rows * N * min(top_k, epd) rows (the full dispatch buffer); no routed row may be dropped."""
     tokens = SPARSE_MIN_TOKENS_PER_ROW
@@ -310,14 +322,34 @@ def test_sparse_prefill_moe_skewed_routing_matches_hf(mesh_device, n_experts):
     epd = n_experts // (rows * cols)
     cfg = ref.text_config(num_experts=n_experts)
     forced = column0_worst_case_experts(rows, cols, epd, cfg.num_experts_per_tok)
-    cfg, hf_moe, moe, x, x_tt = _setup(mesh_device, n_experts, tokens, sparse_prefill=True, skew_to_experts=forced)
+    cfg, hf_moe, moe, x, x_tt = _setup(
+        mesh_device, n_experts, tokens, sparse_prefill=True, sparse_fabric2d=fabric2d, skew_to_experts=forced
+    )
     assert moe.uses_sparse_experts(tokens)
     idx_tt, _ = moe.route(x_tt)
     idx = per_device(mesh_device, ttnn.typecast(idx_tt, ttnn.uint32)).long()  # [rows, cols, N, k]
     assert set(idx.unique().tolist()) == set(forced), "the router did not pick the forced experts"
     out = per_device(mesh_device, moe.forward(x_tt))
     reference = torch.stack([ref.run_moe(hf_moe, x[r], indices=idx[r, 0]) for r in range(rows)])
-    assert_rows_match(out, reference, 0.99, f"sparse MoE skewed routing E={n_experts} N={tokens}")
+    assert_rows_match(
+        out, reference, 0.99, f"sparse MoE skewed routing E={n_experts} N={tokens} {'fabric2d' if fabric2d else 'ring'}"
+    )
+
+
+@torch.no_grad()
+@parametrize_galaxy(fabric_router_config=fabric2d_router_config())
+@pytest.mark.parametrize("n_experts", [64, 512])
+@pytest.mark.parametrize("tokens", SPARSE_TOKENS)
+def test_sparse_fabric2d_matches_ring(mesh_device, n_experts, tokens):
+    """The fabric-2D dispatch / combine only move tokens differently: the sparse MoE output must be bit-identical to
+    the Ring dispatch / combine's for the same weights and input."""
+    cfg, hf_moe, ring_moe, x, x_tt = _setup(mesh_device, n_experts, tokens, sparse_prefill=True)
+    fabric2d_moe = Qwen38MoE(
+        mesh_device, _moe_config(cfg, n_experts, sparse_prefill=True, sparse_fabric2d=True), ref.state_dict(hf_moe)
+    )
+    ring = per_device(mesh_device, ring_moe.forward(x_tt))
+    fabric2d = per_device(mesh_device, fabric2d_moe.forward(x_tt))
+    assert torch.equal(fabric2d, ring), f"max abs diff {(fabric2d.float() - ring.float()).abs().max()}"
 
 
 class _NoReads(dict):
