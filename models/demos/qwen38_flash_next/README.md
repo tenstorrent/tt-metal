@@ -177,7 +177,7 @@ pytest models/demos/qwen38_flash_next/tests/test_galaxy_qsa_attention.py -k yarn
   - GDN output gate `sigmoid` (`output_gate_type`).
   - 24 query / 2 KV heads, head dim 256, partial RoPE (0.25) with text-only M-RoPE, plain or YaRN (`tt/rope.py`: one host table of every position, sliced per prefill / decode step; the YaRN attention scaling is baked into cos / sin). KV heads are replicated to one per TP device.
   - MoE: 512 experts, top-10, softmax router with renormalised weights, sigmoid-gated shared expert.
-  - QSA on the full-attention layers (`tt/qsa_indexer.py`, `tt/attention.py`): keys mean-pooled into blocks of 4, each query keeps its 512 best-scoring complete blocks plus its partial tail block (2048-token budget); off while a query sees at most 512 complete blocks. The mask replaces the causal one in SDPA; decode caches the pooled block keys.
+  - QSA on the full-attention layers (`tt/qsa_indexer.py`, `tt/attention.py`): keys mean-pooled into blocks of 4, each query keeps its 512 best-scoring complete blocks plus its partial tail block (2048-token budget); a query that sees at most 512 complete blocks keeps every token. The indexer emits each query's token indices, and attention gathers only those rows of the KV cache (`tt/sparse_kv_cache.py`, `ttnn.transformer.sparse_sdpa`; rows stored as `[V | K]`, query heads padded to 32) in prefill and decode; decode caches the pooled block keys. Block scores are `[T, T/4]` in prefill, so prompts are bounded until chunked prefill.
 - **Tests:** compare every chip's output against the official HF `qwen4_exp` modules (`tests/hf_reference.py`) with seeded bf16 random weights. Each mesh row gets its own input.
 
 ## Notes
