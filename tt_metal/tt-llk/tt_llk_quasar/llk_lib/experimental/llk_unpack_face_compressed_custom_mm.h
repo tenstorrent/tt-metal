@@ -1,0 +1,197 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <cstdint>
+
+#include "ckernel_template.h"
+#include "ckernel_trisc_common.h"
+#include "ckernel_vector.h"
+#include "experimental/llk_compressed_custom_mm_common.h"
+#include "experimental/llk_unpack_compressed_custom_mm.h"
+#include "tt_t6_trisc_map.h"
+
+#ifndef __riscv_vector
+#error "llk_unpack_face_compressed_custom_mm.h pushes ARG FIFO entries with vector stores: build the unpack thread (TRISC0) with the vector extension"
+#endif
+
+// Unpack side of the face version of compressed_custom_mm, see experimental/llk_compressed_custom_mm_common.h.
+//
+// The operands go where they go in the tile version, llk_unpack_compressed_custom_mm.h. Here the Input1 buffer
+// descriptor describes one 16x16 face, so an UNPACR0_TILE unpacks one face and a weight tile takes four of them,
+// each with its own ARG FIFO entry. Math still gets a full four-face SrcA tile, so it is the math of the tile
+// version.
+//
+// The four entries of a tile are 16 B of metadata, and a 16 B store to the start of the ARG mailbox pushes four
+// entries. The RISC-V of the unpack thread has a vector unit, so it pushes the entries of a tile with one vector
+// store. The tiles are taken in groups of COMPRESSED_FACE_MM_GROUP: one vector load brings the metadata of a group
+// into eight registers, and the ARG FIFO only has to be empty when the group starts.
+
+// One metadata word, and one ARG FIFO entry, per face.
+constexpr std::uint32_t COMPRESSED_FACE_MM_ENTRIES_PER_TILE = ckernel::trisc::NUM_FACES;
+
+// Tiles per group: the four entries of a tile are one push, and the ARG FIFO holds eight pushes.
+constexpr std::uint32_t COMPRESSED_FACE_MM_GROUP = 8;
+
+// A 16 B store to the start of the ARG mailbox pushes four entries.
+std::uint32_t* const unpack0_arg_fifo_push_four = reinterpret_cast<std::uint32_t*>(UNPACKER_ARG_MAILBOX_BASE0);
+
+/**
+ * @brief Initializes the unpacker for the face version of compressed matrix multiply: Input0 -> SrcB, Input1
+ *        compressed per face -> SrcA.
+ *
+ * @param buf_desc_id_0: Buffer descriptor ID for Input 0/SrcB, values = 0 - 16.
+ * @param buf_desc_id_1: Buffer descriptor ID for Input 1/SrcA, values = 0 - 16. It must describe one 16x16 face. Its
+ *        address and format are not used, the ARG FIFO supplies them for every face.
+ * @param src_b_shape: Input 0/SrcB tile shape, [{1, 2, 4, 8}, 32].
+ * @note On the math thread, pair with @ref _llk_math_compressed_custom_mm_init_ (T1); on the pack thread, pair with
+ *       @ref _llk_pack_matmul_init_ (T2).
+ * @note @ref _llk_unpack_face_compressed_custom_mm_ is the matching execute call on this thread. Call
+ *       @ref _llk_unpack_face_compressed_custom_mm_uninit_ after the last one.
+ */
+inline void _llk_unpack_face_compressed_custom_mm_init_(
+    const std::uint32_t buf_desc_id_0, const std::uint32_t buf_desc_id_1, const ckernel::TensorShape src_b_shape)
+{
+    // The init of the tile version, with one UNPACR0_TILE per face instead of one per tile.
+    _llk_unpack_compressed_custom_mm_init_<COMPRESSED_FACE_MM_ENTRIES_PER_TILE /*SRC_A_REPLAY_LEN*/>(buf_desc_id_0, buf_desc_id_1, src_b_shape);
+}
+
+/**
+ * @brief Unpacks the weight tile whose four ARG FIFO entries are in vector register V, and the Input0 tile of its
+ *        row in front of it when it is the first tile of the row.
+ *
+ * The row counter is passed and returned by value. That keeps it in a register: the compiler reloads everything it
+ * holds in memory after a vector store.
+ *
+ * @tparam V: Vector register with the four entries of the tile, the stream address already added.
+ * @param tiles_left_in_row: Weight tiles of the current row that are not unpacked yet, 0 when this tile starts a row.
+ * @param ct_dim: Number of tiles in the column dimension of Input 1.
+ * @return tiles_left_in_row for the next tile.
+ */
+template <vreg V>
+TT_ALWAYS_INLINE std::uint32_t _llk_unpack_face_compressed_custom_mm_tile_(std::uint32_t tiles_left_in_row, const std::uint32_t ct_dim)
+{
+    if (tiles_left_in_row == 0)
+    {
+        ckernel::ckernel_template::run_bank0_sw_cntl(ckernel::instrn_buffer);
+        tiles_left_in_row = ct_dim;
+    }
+    // The four UNPACR0_TILEs go first and wait in the unpacker for their entries.
+    TTI_REPLAY(
+        COMPRESSED_MM_UNPACK_SRC_A_REPLAY_IDX, COMPRESSED_FACE_MM_ENTRIES_PER_TILE, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
+    vector_store<V>(unpack0_arg_fifo_push_four);
+    return tiles_left_in_row - 1;
+}
+
+/**
+ * @brief Unpacks operands for the face version of compressed matrix multiply: Input0 [1, kt_dim] -> SrcB, Input1
+ *        [kt_dim, ct_dim] -> SrcA.
+ *
+ * For every k, unpacks Input0 tile k once and then the ct_dim weight tiles of row k, each of them face by face. A
+ * zero face is unpacked like any other, from the face of zeros its metadata word points at.
+ *
+ * @param base_address_in1: L1 address of the compressed weight stream, in 16 B units (L1_ADDRESS()).
+ * @param base_address_meta: Byte address of the metadata, four words per weight tile. Not L1_ADDRESS(): the RISC-V
+ *        reads it.
+ * @param kt_dim: Number of tiles in the common dimension, values >= 1.
+ * @param ct_dim: Number of tiles in the column dimension of Input 1, values >= 1. The output must fit one Dest section.
+ * @param start_l1_tile_idx_0: Start software-tile index into the Input 0/SrcB L1 buffer.
+ * @param src_b_shape: Input 0/SrcB tile shape, the one the init was called with.
+ * @note Call @ref _llk_unpack_face_compressed_custom_mm_init_ before this function.
+ * @note On the math thread, pair with @ref _llk_math_compressed_custom_mm_ with the same kt_dim and ct_dim.
+ */
+inline void _llk_unpack_face_compressed_custom_mm_(
+    const std::uint32_t base_address_in1,
+    const std::uint32_t base_address_meta,
+    const std::uint32_t kt_dim,
+    const std::uint32_t ct_dim,
+    const std::uint32_t start_l1_tile_idx_0,
+    const ckernel::TensorShape src_b_shape)
+{
+    LLK_ASSERT(kt_dim >= 1 && ct_dim >= 1, "compressed_custom_mm: kt_dim and ct_dim must be at least 1");
+    LLK_ASSERT(_llk_compressed_custom_mm_is_l1_address_(base_address_in1), "compressed_custom_mm: base_address_in1 must be an L1 address in 16 B units");
+
+    constexpr std::uint32_t GROUP   = COMPRESSED_FACE_MM_GROUP;
+    constexpr std::uint32_t ENTRIES = COMPRESSED_FACE_MM_ENTRIES_PER_TILE;
+
+    const std::uint32_t* meta         = reinterpret_cast<const std::uint32_t*>(base_address_meta);
+    const std::uint32_t num_tiles     = kt_dim * ct_dim;
+    const std::int32_t stream_address = static_cast<std::int32_t>(base_address_in1);
+
+    // Input0 starts from tile start_l1_tile_idx_0 of its buffer, the index scaled as in the tile version. The faces of
+    // a weight tile always unpack to Dst tiles 0 - 3.
+    TT_SET_SRC_TILE_FACE_ROW_IDX(
+        ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_unpacr::UNP_B, start_l1_tile_idx_0 * _llk_unpack_matmul_src_tile_scale_(src_b_shape));
+    TTI_SET_DST_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_unpacr::UNP_A, 0 /*Value*/);
+
+    // A group is loaded and gets the stream address added as one vector of eight registers, then every register is
+    // stored on its own: it holds the four entries of one tile. The stream address turns a metadata word into an
+    // ARG FIFO entry. An L1 address in 16 B units fits in 18 bits, so the sum cannot carry into the format field.
+    // A register is a template argument, so the eight tiles of a group are written out.
+    std::uint32_t tiles_left_in_row = 0;
+    std::uint32_t i                 = 0;
+    for (; i + GROUP <= num_tiles; i += GROUP)
+    {
+        (void)vsetvl<vdatasz::E32, vregmult::M8>(GROUP * ENTRIES);
+        vector_load<vreg::V0>(meta + i * ENTRIES);
+        // The load is issued first, so that it runs while the loop waits for the ARG FIFO.
+        _llk_unpack_compressed_custom_mm_wait_arg_fifo_empty_();
+        vector_add<vreg::V0, vreg::V0>(stream_address);
+        (void)vsetvl<vdatasz::E32, vregmult::M1, ENTRIES>();
+        tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tile_<vreg::V0>(tiles_left_in_row, ct_dim);
+        tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tile_<vreg::V1>(tiles_left_in_row, ct_dim);
+        tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tile_<vreg::V2>(tiles_left_in_row, ct_dim);
+        tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tile_<vreg::V3>(tiles_left_in_row, ct_dim);
+        tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tile_<vreg::V4>(tiles_left_in_row, ct_dim);
+        tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tile_<vreg::V5>(tiles_left_in_row, ct_dim);
+        tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tile_<vreg::V6>(tiles_left_in_row, ct_dim);
+        tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tile_<vreg::V7>(tiles_left_in_row, ct_dim);
+    }
+    if (i < num_tiles)
+    {
+        // The tiles that do not fill a group, loaded with one load of exactly their words.
+        const std::uint32_t tail = num_tiles - i;
+        (void)vsetvl<vdatasz::E32, vregmult::M8>(tail * ENTRIES);
+        vector_load<vreg::V0>(meta + i * ENTRIES);
+        _llk_unpack_compressed_custom_mm_wait_arg_fifo_empty_();
+        vector_add<vreg::V0, vreg::V0>(stream_address);
+        (void)vsetvl<vdatasz::E32, vregmult::M1, ENTRIES>();
+        tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tile_<vreg::V0>(tiles_left_in_row, ct_dim);
+        if (tail > 1)
+        {
+            tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tile_<vreg::V1>(tiles_left_in_row, ct_dim);
+        }
+        if (tail > 2)
+        {
+            tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tile_<vreg::V2>(tiles_left_in_row, ct_dim);
+        }
+        if (tail > 3)
+        {
+            tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tile_<vreg::V3>(tiles_left_in_row, ct_dim);
+        }
+        if (tail > 4)
+        {
+            tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tile_<vreg::V4>(tiles_left_in_row, ct_dim);
+        }
+        if (tail > 5)
+        {
+            tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tile_<vreg::V5>(tiles_left_in_row, ct_dim);
+        }
+        if (tail > 6)
+        {
+            tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tile_<vreg::V6>(tiles_left_in_row, ct_dim);
+        }
+    }
+}
+
+/**
+ * @brief Turns the UNPACR0 ARG FIFO back off, so that later ops unpack from their buffer descriptors again.
+ *
+ * @note Call after the last @ref _llk_unpack_face_compressed_custom_mm_ of the op.
+ */
+inline void _llk_unpack_face_compressed_custom_mm_uninit_()
+{
+    _llk_unpack_compressed_custom_mm_uninit_();
+}

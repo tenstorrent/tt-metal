@@ -129,7 +129,17 @@ def run_compressed_custom_mm(
     assignment,
     spec=StimuliSpec.uniform(low=0.0, high=1.0),
     in0_start_tile=0,
+    *,
+    source="sources/quasar/compressed_custom_mm_quasar_test.cpp",
+    pack_in1=pack_compressed_in1,
+    requires_vector_ext=False,
 ):
+    """Run one variant and check it against the golden.
+
+    The keyword arguments select the kernel. Their defaults are the tile version of this module;
+    test_face_compressed_custom_mm_quasar.py passes the test source, the in1 packing and the build
+    option of the face version.
+    """
     if TestTargetConfig().runs_on_ttsim():
         pytest.skip(TTSIM_SKIP_REASON)
 
@@ -159,9 +169,7 @@ def run_compressed_custom_mm(
     in0 = in0_buffer[:, in0_start_tile * TILE_DIM :]
     in1 = src_B.reshape(in1_dimensions).to(torch_format)
 
-    in1_stream, metadata, in1_dequant = pack_compressed_in1(
-        in1, kt_dim, ct_dim, assignment
-    )
+    in1_stream, metadata, in1_dequant = pack_in1(in1, kt_dim, ct_dim, assignment)
 
     golden_tensor = get_golden_generator(MatmulGolden)(
         in0,
@@ -180,7 +188,7 @@ def run_compressed_custom_mm(
     in0_faces = pack_in0_faces(in0_buffer, in0_buffer_tiles, FORMATS.input_format)
 
     configuration = TestConfig(
-        "sources/quasar/compressed_custom_mm_quasar_test.cpp",
+        source,
         FORMATS,
         templates=[
             MATH_FIDELITY(FIDELITY),
@@ -225,6 +233,7 @@ def run_compressed_custom_mm(
         ),
         unpack_to_dest=False,
         dest_acc=DestAccumulation.No,
+        requires_vector_ext=requires_vector_ext,
     )
 
     res_from_L1 = configuration.run().result

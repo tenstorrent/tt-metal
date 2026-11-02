@@ -21,12 +21,12 @@
 // waits for that entry. A zero tile has no data in L1, so SrcA is cleared for it instead.
 //
 // Replay buffer:
-//   [0]          UNPACR0_TILE, one weight tile -> SrcA
-//   [1, 1 + len) one Input0 tile -> SrcB, run by the MOP
+//   [0, n)       n x UNPACR0_TILE, one weight tile -> SrcA. n is 1 here and the number of faces in the face version,
+//                llk_unpack_face_compressed_custom_mm.h, which shares the init with this one.
+//   [n, n + len) one Input0 tile -> SrcB, run by the MOP
 
 constexpr std::uint32_t COMPRESSED_MM_UNPACK_SRC_A_REPLAY_IDX = 0;
 constexpr std::uint32_t COMPRESSED_MM_UNPACK_SRC_A_REPLAY_LEN = 1;
-constexpr std::uint32_t COMPRESSED_MM_UNPACK_SRC_B_REPLAY_IDX = COMPRESSED_MM_UNPACK_SRC_A_REPLAY_IDX + COMPRESSED_MM_UNPACK_SRC_A_REPLAY_LEN;
 
 // ARG FIFO mode in which every entry holds the L1 address and the format for one unpack instruction.
 constexpr std::uint32_t COMPRESSED_MM_ARG_FIFO_MODE = 1;
@@ -75,9 +75,12 @@ inline void _llk_unpack_compressed_custom_mm_arg_fifo_cfg_()
 /**
  * @brief Initializes the unpacker for compressed matrix multiply: Input0 -> SrcB, compressed Input1 -> SrcA.
  *
+ * @tparam SRC_A_REPLAY_LEN: Number of UNPACR0_TILE instructions that fill SrcA with one weight tile, each with its own
+ *         ARG FIFO entry, values = <1/NUM_FACES>: one for the tile, or one for each of its faces.
  * @param buf_desc_id_0: Buffer descriptor ID for Input 0/SrcB, values = 0 - 16.
- * @param buf_desc_id_1: Buffer descriptor ID for Input 1/SrcA, values = 0 - 16. It must describe a full 32x32 tile.
- *        Its address and format are not used, the ARG FIFO supplies them for every tile.
+ * @param buf_desc_id_1: Buffer descriptor ID for Input 1/SrcA, values = 0 - 16. It must describe what one of those
+ *        instructions unpacks, a full 32x32 tile or one 16x16 face. Its address and format are not used, the ARG FIFO
+ *        supplies them.
  * @param src_b_shape: Input 0/SrcB tile shape, [{1, 2, 4, 8}, 32].
  * @note On the math thread, pair with @ref _llk_math_compressed_custom_mm_init_ (T1); on the pack thread, pair with
  *       @ref _llk_pack_matmul_init_ (T2).
@@ -86,8 +89,12 @@ inline void _llk_unpack_compressed_custom_mm_arg_fifo_cfg_()
  *       @ref _llk_unpack_compressed_custom_mm_uninit_ after the last execute call and before the init of the next
  *       unpack op, and run no other unpack op in between. The uninit says what happens otherwise.
  */
+template <std::uint32_t SRC_A_REPLAY_LEN = COMPRESSED_MM_UNPACK_SRC_A_REPLAY_LEN>
 inline void _llk_unpack_compressed_custom_mm_init_(const std::uint32_t buf_desc_id_0, const std::uint32_t buf_desc_id_1, const ckernel::TensorShape src_b_shape)
 {
+    static_assert(
+        SRC_A_REPLAY_LEN == COMPRESSED_MM_UNPACK_SRC_A_REPLAY_LEN || SRC_A_REPLAY_LEN == ckernel::trisc::NUM_FACES,
+        "a weight tile is unpacked as one tile or as its four faces");
     LLK_ASSERT(_llk_compressed_custom_mm_is_valid_src_b_shape_(src_b_shape), "compressed_custom_mm supports in0 tile shapes [{1, 2, 4, 8}, 32] only");
 
     _llk_unpack_compressed_custom_mm_arg_fifo_cfg_<true /*ENABLE*/>();
@@ -98,23 +105,28 @@ inline void _llk_unpack_compressed_custom_mm_init_(const std::uint32_t buf_desc_
     ckernel::cfg_rmw(THCON_UNPACKER0_REG0_TRANSPOSE_RMW, 0 /*val*/);
     ckernel::cfg_rmw(THCON_UNPACKER1_REG0_TRANSPOSE_RMW, 0 /*val*/);
 
-    ckernel::load_replay_buf<COMPRESSED_MM_UNPACK_SRC_A_REPLAY_IDX, COMPRESSED_MM_UNPACK_SRC_A_REPLAY_LEN>(
+    ckernel::load_replay_buf<COMPRESSED_MM_UNPACK_SRC_A_REPLAY_IDX, SRC_A_REPLAY_LEN>(
         [buf_desc_id_1]
         {
-            // Src_Tile_Idx is not used: the tile address comes from the ARG FIFO.
-            TT_UNPACR0_TILE(0 /*Dst_Tile_Idx*/, 0 /*Src_Tile_Idx*/, buf_desc_id_1, 1 /*SetDatValid*/);
+            // Src_Tile_Idx is not used: the address comes from the ARG FIFO. The unpacks fill consecutive Dst tiles of
+            // the descriptor's size, and the last one hands SrcA to math.
+            for (std::uint32_t dst_tile = 0; dst_tile < SRC_A_REPLAY_LEN; dst_tile++)
+            {
+                TT_UNPACR0_TILE(dst_tile, 0 /*Src_Tile_Idx*/, buf_desc_id_1, dst_tile == SRC_A_REPLAY_LEN - 1 /*SetDatValid*/);
+            }
         });
 
     // Every run of this replay unpacks the next Input0 tile.
-    const std::uint32_t src_b_replay_len = _llk_unpack_matmul_load_tile_replay_<ckernel::p_unpacr::UNP_B>(
-        COMPRESSED_MM_UNPACK_SRC_B_REPLAY_IDX, buf_desc_id_0, src_b_shape, true /*advance_to_next_tile*/);
+    constexpr std::uint32_t SRC_B_REPLAY_IDX = COMPRESSED_MM_UNPACK_SRC_A_REPLAY_IDX + SRC_A_REPLAY_LEN;
+    const std::uint32_t src_b_replay_len =
+        _llk_unpack_matmul_load_tile_replay_<ckernel::p_unpacr::UNP_B>(SRC_B_REPLAY_IDX, buf_desc_id_0, src_b_shape, true /*advance_to_next_tile*/);
 
     constexpr std::uint32_t MOP_OUTER_LOOP = 1;
     constexpr std::uint32_t MOP_INNER_LOOP = 1;
     ckernel::ckernel_template temp(
         MOP_OUTER_LOOP,
         MOP_INNER_LOOP,
-        TT_OP_REPLAY(COMPRESSED_MM_UNPACK_SRC_B_REPLAY_IDX, src_b_replay_len, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
+        TT_OP_REPLAY(SRC_B_REPLAY_IDX, src_b_replay_len, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
     temp.program_bank0_sw_cntl(ckernel::instrn_buffer);
 }
 

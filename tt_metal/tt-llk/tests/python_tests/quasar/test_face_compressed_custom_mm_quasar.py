@@ -1,0 +1,121 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
+"""Quasar test for the face version of the compressed_custom_mm LLK.
+
+Exercises _llk_unpack_face_compressed_custom_mm_ with the math of the tile version. This is the
+Quasar version of the Blackhole face_compressed_mm (test_matmul_face_compressed.py): in0
+[M, kt_dim * 32] with M in {1, 2, 4, 8}, times in1 [kt_dim * 32, ct_dim * 32], where every 16x16 face
+of an in1 tile has its own MX format and all-zero faces are not stored.
+
+The inputs, the golden and the result check are those of test_compressed_custom_mm_quasar.py, whose
+runner this test calls. Only the packing of in1 and the kernel differ.
+"""
+
+import pytest
+from helpers.compressed_mx_utils import (
+    FACES_PER_TILE_SIDE,
+    ZERO_FACE,
+    assign_random,
+    assign_uniform,
+    assign_with_zero_rows,
+    expand_tiles_to_faces,
+    pack_face_compressed_in1,
+)
+from helpers.compressed_utils import (
+    DEEPSEEK_T420,
+    FMT_CODE,
+    generate_refined_face_assignment,
+)
+from helpers.format_config import DataFormat
+from helpers.golden_generators import TILE_DIM
+from helpers.param_config import parametrize, runtime
+from helpers.stimuli_generator import StimuliSpec
+from quasar.test_compressed_custom_mm_quasar import (
+    CT_KT_ROWS,
+    DEEPSEEK_SHAPES,
+    IN0_START_TILE,
+    run_compressed_custom_mm,
+)
+
+# What the runner of the tile test needs to run this kernel instead. The unpack thread pushes its
+# ARG FIFO entries with vector stores.
+FACE_KERNEL = dict(
+    source="sources/quasar/face_compressed_custom_mm_quasar_test.cpp",
+    pack_in1=pack_face_compressed_in1,
+    requires_vector_ext=True,
+)
+
+
+def _face_grid(kt_dim, ct_dim):
+    """Rows and columns of the face grid of a kt_dim x ct_dim weight grid."""
+    return FACES_PER_TILE_SIDE * kt_dim, FACES_PER_TILE_SIDE * ct_dim
+
+
+def _assign_tile_matched(kt_dim, ct_dim):
+    """The zero_rows mix of the tile test, every face in the format of its tile."""
+    tiles = assign_with_zero_rows(kt_dim, ct_dim)
+    return expand_tiles_to_faces(tiles, kt_dim, ct_dim)
+
+
+# How the weight faces get their formats: one format for all of them, a random mix with zero faces,
+# a mix where every odd face row is zero (the lower half of every tile), and a mix where whole tiles
+# and whole k-rows are zero. The generators of the tile test are run on the face grid here.
+WEIGHT_ASSIGNMENTS = {
+    "mxint8": lambda kt, ct: assign_uniform(*_face_grid(kt, ct), DataFormat.MxInt8),
+    "mxint4": lambda kt, ct: assign_uniform(*_face_grid(kt, ct), DataFormat.MxInt4),
+    "mxint2": lambda kt, ct: assign_uniform(*_face_grid(kt, ct), DataFormat.MxInt2),
+    "mixed": lambda kt, ct: assign_random(*_face_grid(kt, ct)),
+    "zero_rows": lambda kt, ct: assign_with_zero_rows(*_face_grid(kt, ct)),
+    "tile_matched": _assign_tile_matched,
+}
+
+# The DEEPSEEK_T420 weight mix of the Blackhole test_matmul_face_compressed_deepseek at the same three
+# densities of format changes inside a tile (1.0 is none: every face has the format of its tile), each
+# BFP format mapped to the MX format of the same width.
+FACE_SWITCH_MULTS = [1.0, 2.0, 3.0]
+_BFP_CODE_TO_MX = {
+    FMT_CODE["bfp8"]: DataFormat.MxInt8,
+    FMT_CODE["bfp4"]: DataFormat.MxInt4,
+    FMT_CODE["bfp2"]: DataFormat.MxInt2,
+    FMT_CODE["bfp0"]: ZERO_FACE,
+}
+
+
+@pytest.mark.quasar
+@parametrize(
+    weight_assignment=runtime(list(WEIGHT_ASSIGNMENTS)),
+    ct_kt_rows=runtime(CT_KT_ROWS),
+)
+def test_face_compressed_custom_mm_quasar(weight_assignment, ct_kt_rows):
+    ct_dim, kt_dim, in0_rows = ct_kt_rows
+    assignment = WEIGHT_ASSIGNMENTS[weight_assignment](kt_dim, ct_dim)
+    run_compressed_custom_mm(
+        ct_dim,
+        kt_dim,
+        in0_rows,
+        assignment,
+        in0_start_tile=IN0_START_TILE,
+        **FACE_KERNEL,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    shape=runtime(DEEPSEEK_SHAPES),
+    switch_mult=runtime(FACE_SWITCH_MULTS),
+)
+def test_face_compressed_custom_mm_quasar_deepseek(shape, switch_mult):
+    M, K, N = shape
+    codes = generate_refined_face_assignment(
+        K, N, DEEPSEEK_T420, switch_mult=switch_mult
+    )
+    run_compressed_custom_mm(
+        N // TILE_DIM,
+        K // TILE_DIM,
+        M,
+        [_BFP_CODE_TO_MX[code] for code in codes],
+        # Zero-mean inputs: with [0, 1] every output of a long K lands near K / 4 and PCC says little.
+        spec=StimuliSpec.uniform(low=-1.0, high=1.0),
+        **FACE_KERNEL,
+    )

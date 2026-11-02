@@ -28,6 +28,18 @@
 //   [19:0]  offset of the tile from the start of the weight stream, in 16 B units
 // The word of a zero tile is 0. The word of a stored tile is its UNPACR0 ARG FIFO entry once the stream address is
 // added to it.
+//
+// FACE COMPRESSED_CUSTOM_MM
+// Quasar version of the Blackhole face_compressed_mm: the same matmul with the weights compressed per 16x16 face.
+// Every face of a weight tile has its own format, MxInt8, MxInt4 or MxInt2, and all-zero faces are not stored. The
+// limitations are the ones above. Only the unpack side differs, see llk_unpack_face_compressed_custom_mm.h.
+//
+// Weight stream in L1: the stored faces, each packed as a tile that has one 16x16 face. The metadata holds the
+// offset of every face, so the faces can be stored in any order.
+//
+// Metadata: four 32-bit words per weight tile, the tiles in row-major (k, c) order and the words of a tile in the
+// order of its faces: top left, top right, bottom left, bottom right. A word has the layout above. A zero face has
+// no marker: its word is the word of a stored face of zeros, and all zero faces can share one.
 
 // Format code 0 is Float32, which is never a weight format here, so it can mark the zero tile.
 static_assert(static_cast<std::uint32_t>(DataFormat::Float32) == 0, "compressed_custom_mm uses format code 0 as the zero-tile marker");
