@@ -203,11 +203,18 @@ def run_compressed_custom_mm(
     perf_report=None,
     run_types=None,
     loop_factor=1,
+    source="sources/quasar/compressed_custom_mm_quasar_test.cpp",
+    pack_in1=pack_compressed_in1,
+    requires_vector_ext=False,
 ):
     """Run one variant: check it against the golden, or measure it when is_perf is set.
 
-    The four keyword-only arguments are the perf controls a perf test of the op passes. The test
-    source implements the L1_TO_L1 run type only, see there.
+    The first four keyword-only arguments are the perf controls a perf test of the op passes. The
+    test source implements the L1_TO_L1 run type only, see there.
+
+    The other keyword arguments select the kernel. Their defaults are the tile version of this
+    module; test_face_compressed_custom_mm_quasar.py passes the test source, the in1 packing and the
+    build option of the face version.
     """
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
@@ -250,7 +257,7 @@ def run_compressed_custom_mm(
     in0 = in0_buffer[:, in0_start_tile * TILE_DIM :]
     in1 = src_B.reshape(in1_dimensions).to(torch_format)
 
-    in1_stream, metadata, in1_dequant = pack_compressed_in1(
+    in1_stream, metadata, in1_dequant = pack_in1(
         in1, kt_dim, ct_dim, assignment, ct_dim_per_block
     )
 
@@ -258,7 +265,7 @@ def run_compressed_custom_mm(
     in0_faces = pack_in0_faces(in0_buffer, in0_buffer_tiles, FORMATS.input_format)
 
     test_config_kwargs = dict(
-        test_name="sources/quasar/compressed_custom_mm_quasar_test.cpp",
+        test_name=source,
         formats=FORMATS,
         templates=[
             LOOP_FACTOR(loop_factor),
@@ -309,6 +316,7 @@ def run_compressed_custom_mm(
         ),
         unpack_to_dest=False,
         dest_acc=dest_acc,
+        requires_vector_ext=requires_vector_ext,
     )
     configuration = create_test_or_perf_config(
         is_perf=is_perf,
