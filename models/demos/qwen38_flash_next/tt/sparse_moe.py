@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Capacity-bounded sparse routed experts for Flash-Next prefill, built directly on the TTNN prefill MoE ops
+"""Sparse routed experts for Flash-Next prefill, built directly on the TTNN prefill MoE ops
 (ttnn.experimental.deepseek_prefill; no model code of another model is used): each local expert runs only on the
 tokens routed to it, instead of every local expert on every dispatched row as in Qwen38MoE._routed_partial.
 
@@ -107,11 +107,18 @@ def to_deepseek_ids(indices, rows, cols, experts_per_device, ops=ttnn):
     return out
 
 
-def dispatch_capacity_factor(top_k, experts_per_device):
-    """Dispatch buffer rows per chip, in units of the per-expert bound (rows * N). A chip receives at most
-    rows * N * min(top_k, experts_per_device) rows; like the ops' own tests, half of that worst case, rounded up,
-    since real routing never approaches it. Overflowing rows are dropped by the dispatch kernel."""
-    return -(-min(top_k, experts_per_device) // 2)
+def dispatch_buffer_rows(rows, n, top_k, experts_per_device):
+    """Dispatch buffer rows per chip that hold the worst-case routing, so no routed row is ever dropped. A token
+    picks each expert at most once, so a chip receives at most rows * n * min(top_k, experts_per_device) rows from
+    its dispatch group (every token of the column routed to this chip's experts). offset_cumsum starts every
+    expert's region on a tile row, adding at most TILE_HEIGHT - 1 padding rows per local expert.
+
+    A smaller buffer is not safe: dispatch drops the rows past it, but unified_routed_expert_moe and combine still
+    get the full counts and region offsets, so the expert op reads past the buffer and the dropped tokens' combine
+    slots are never written. DRAM per chip: rows * n * min(top_k, epd) rows of 2 * H bytes (bf16 dispatch buffer)
+    plus ~H bytes (bf8 expert output), e.g. ~0.65 GB at n = 1024 and ~1.3 GB at n = 2048 for Flash-Next (k = 10,
+    epd = 16, H = 2560)."""
+    return rows * n * min(top_k, experts_per_device) + experts_per_device * ttnn.TILE_SIZE
 
 
 class SparseRoutedExperts:
@@ -128,7 +135,6 @@ class SparseRoutedExperts:
         self.experts_per_device = cfg.n_experts // (rows * cols)
         self.w_gate, self.w_up, self.w_down = w_gate, w_up, w_down
         self.compute_kernel_config = compute_kernel_config
-        self.capacity_factor = dispatch_capacity_factor(cfg.top_k, self.experts_per_device)
 
         # Column c's slice of the table on every chip of that column: [1, E + 1] per device.
         self.dispatch_table = ttnn.from_torch(
@@ -180,7 +186,7 @@ class SparseRoutedExperts:
             num_routed_experts=cfg.n_experts,
             num_experts_per_tok=k,
             metadata_len=METADATA_LEN,
-            max_dispatch_buffer_token_size=self.rows * n * self.capacity_factor,
+            max_dispatch_buffer_token_size=dispatch_buffer_rows(self.rows, n, k, epd),
             cluster_axis=0,
             num_links=NUM_LINKS,
             topology=TOPOLOGY,

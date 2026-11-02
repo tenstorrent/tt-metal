@@ -110,7 +110,7 @@ class MoEConfig:
     expert_dtype: object = ttnn.bfloat8_b
     tp_axis: int = 1  # shared-expert TP / final all_reduce axis
     ep_axis: int = 0  # dispatch / combine axis
-    # Prefill (tokens per row a multiple of 64, at least sparse_min_tokens) through the capacity-bounded sparse experts
+    # Prefill (tokens per row a multiple of 64, at least sparse_min_tokens) through the sparse experts
     # (tt/sparse_moe.py) instead of every local expert on every dispatched row; both paths share the expert weights.
     sparse_prefill: bool = False
     sparse_min_tokens: int = SPARSE_MIN_TOKENS_PER_ROW

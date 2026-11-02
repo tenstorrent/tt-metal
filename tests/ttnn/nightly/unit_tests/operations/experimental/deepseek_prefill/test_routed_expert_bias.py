@@ -41,7 +41,6 @@ from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import TtRoutedExpert
 from tests.ttnn.utils_for_testing import comp_pcc
 
-
 SINGLE_CHIP_MESH_PARAMS = [
     pytest.param(1, {"fabric_config": ttnn.FabricConfig.DISABLED}, id="single-chip"),
 ]
@@ -355,3 +354,51 @@ def test_gptoss_bias_torch_reference_smoke():
         out_nobias = _torch_swigluoai_expert_with_bias(x, w, zero_b)
     assert out_bias.shape == (n, emb)
     assert not torch.allclose(out_bias, out_nobias), "bias must change the expert output"
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="unified_routed_expert op is Blackhole-only")
+@pytest.mark.parametrize(
+    "mesh_device, device_params", SINGLE_CHIP_MESH_PARAMS, indirect=["mesh_device", "device_params"]
+)
+def test_packed_weights_with_bias_are_rejected(mesh_device, device_params, expect_error):
+    """Packed weights (one tensor holding several experts) read the slot's weights but always the first block of a
+    bias, so slot 1 would get expert 0's biases: the direct FFN entry point must reject the combination, as
+    unified_routed_expert_moe does."""
+    emb, hidden, packed, tokens = 256, 128, 2, 32
+
+    def _dev(t, dtype, layout=ttnn.TILE_LAYOUT):
+        return ttnn.from_torch(
+            t,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+            layout=layout,
+            device=mesh_device,
+            dtype=dtype,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+    x = _dev(torch.randn(tokens, emb), ttnn.bfloat8_b)
+    gate = _dev(torch.randn(emb, packed * hidden), ttnn.bfloat8_b)
+    up = _dev(torch.randn(emb, packed * hidden), ttnn.bfloat8_b)
+    down = _dev(torch.randn(packed, hidden, emb), ttnn.bfloat8_b)
+    counts = _dev(torch.tensor([tokens, tokens], dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+    idx = _dev(torch.tensor([0, 1], dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+    # Packed-width gate/up biases (all experts side by side), the shape the reader would mis-apply.
+    gate_bias = _dev(torch.randn(1, packed * hidden), ttnn.bfloat16)
+    up_bias = _dev(torch.randn(1, packed * hidden), ttnn.bfloat16)
+    down_bias = _dev(torch.randn(1, emb), ttnn.bfloat16)
+
+    with expect_error(RuntimeError, "do not support expert biases"):
+        ttnn.experimental.deepseek_prefill.unified_routed_expert_ffn(
+            x,
+            gate,
+            up,
+            down,
+            counts,
+            idx,
+            local_expert_id=1,
+            activation=ttnn.RoutedExpertActivation.SwiGluOai,
+            gate_bias=gate_bias,
+            up_bias=up_bias,
+            down_bias=down_bias,
+            packed_weights_slot=1,
+        )

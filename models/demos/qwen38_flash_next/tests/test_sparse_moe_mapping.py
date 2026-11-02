@@ -12,7 +12,7 @@ from models.demos.qwen38_flash_next.tt.sparse_moe import (
     SPARSE_MIN_TOKENS_PER_ROW,
     SPARSE_TOKEN_MULTIPLE,
     deepseek_expert_ids,
-    dispatch_capacity_factor,
+    dispatch_buffer_rows,
     expert_dispatch_table,
     global_expert_id_table,
     takes_sparse_path,
@@ -92,10 +92,31 @@ def test_non_power_of_two_layout_is_rejected(expect_error):
         to_deepseek_ids(torch.arange(4), ROWS, 3, EXPERTS_PER_DEVICE, ops=_TorchOps)
 
 
-@pytest.mark.parametrize("top_k, expected", [(10, 5), (8, 4), (20, 8)])
-def test_capacity_factor_is_half_the_worst_case(top_k, expected):
-    """A chip receives at most rows * N * min(top_k, epd) rows; the buffer holds half of that, rounded up."""
-    assert dispatch_capacity_factor(top_k, EXPERTS_PER_DEVICE) == expected
+TILE = 32  # offset_cumsum starts every expert region on a tile row
+
+
+def region_rows(counts):
+    """Rows the dispatch writes for per-expert counts: each region rounded up to whole tiles."""
+    return sum(-(-c // TILE) * TILE for c in counts)
+
+
+@pytest.mark.parametrize("top_k, epd", [(10, 16), (10, 2), (8, 16), (20, 16)])
+@pytest.mark.parametrize("n", [SPARSE_MIN_TOKENS_PER_ROW, 2 * SPARSE_MIN_TOKENS_PER_ROW])
+def test_dispatch_buffer_holds_the_worst_case_routing(top_k, epd, n):
+    """No routing may overflow the buffer: every token of the column on this chip's experts (rows * n rows on each
+    of min(top_k, epd) experts), and the same volume split so that every local expert ends on a partial tile."""
+    per_expert_max = ROWS * n  # a token picks an expert at most once
+    capacity = dispatch_buffer_rows(ROWS, n, top_k, epd)
+    picked = min(top_k, epd)
+    all_on_one_chip = [per_expert_max] * picked + [0] * (epd - picked)
+    assert region_rows(all_on_one_chip) <= capacity
+    if picked < epd:  # otherwise every local expert is already full and no other split exists
+        total = picked * per_expert_max
+        ragged = [total // epd] * epd
+        ragged[-1] += total % epd
+        ragged = [c - 1 for c in ragged[:-1]] + [ragged[-1] + epd - 1]  # partial tile on every expert, same total
+        assert sum(ragged) == total and max(ragged) <= per_expert_max
+        assert region_rows(ragged) <= capacity
 
 
 def test_token_multiple():

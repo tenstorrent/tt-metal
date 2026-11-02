@@ -107,6 +107,7 @@ ttnn::Tensor unified_routed_expert_moe(
         "gate/up/down bias lists must all be provided together or all omitted (got {} of 3)",
         bias_lists);
     const bool has_bias = bias_lists == 3;
+    // Also rejected by the device op's validation; checked here first so the call fails before allocating output.
     TT_FATAL(!(packed && has_bias), "packed_experts does not support expert biases");
     if (has_bias) {
         TT_FATAL(

@@ -65,6 +65,12 @@ void UnifiedRoutedExpertFfnDeviceOperation::validate_on_program_cache_miss(
         gate_shape[-2],
         up_shape[-2]);
     if (op.packed_weights_slot.has_value()) {
+        // The reader offsets only the weights to the packed slot and always reads the first block of a bias, so
+        // packed weights with biases would pair slot j's weights with slot 0's biases. Checked here so the direct
+        // unified_routed_expert_ffn entry point rejects the combination too.
+        TT_FATAL(
+            !t.gate_bias.has_value() && !t.up_bias.has_value() && !t.down_bias.has_value(),
+            "packed weights (packed_weights_slot / packed_experts) do not support expert biases");
         // gate/up: [emb, P * hidden], down: [..., P, hidden, emb]; P experts, this op uses slot packed_weights_slot.
         const uint32_t hidden = down_shape[-2];
         TT_FATAL(
