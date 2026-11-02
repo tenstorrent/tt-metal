@@ -6,13 +6,19 @@ Flash-Next keeps the Qwen3.5-MoE skeleton (GDN, gated full attention, MoE, M-RoP
 Qwen36ModelArgs parses applies unchanged. On top of it this class:
 - registers the qwen4_exp AutoConfig shim (released transformers has no qwen4_exp),
 - snapshots a hub id WITHOUT weights (~360 GB bf16); shards are fetched per layer by load_state_dict,
-- loads weights from raw safetensors, bounded to the first n_layers, instead of through an HF model class.
+- loads weights from raw safetensors, bounded to the first n_layers, instead of through an HF model class,
+- takes the RoPE parameters of the served config (vLLM's hf_config with --hf-overrides, or QWEN38_HF_OVERRIDES)
+  instead of config.json's, and resolves them to plain or YaRN RoPE (tt/rope.py).
 """
+import functools
 import os
 from pathlib import Path
 
+from loguru import logger
+
 from models.demos.blackhole.qwen36.tt.model_config import Qwen36ModelArgs
 from models.demos.qwen38_flash_next.tt.qwen4_exp_config import QWEN4_EXP_MODEL_TYPES, register_qwen4_exp_config
+from models.demos.qwen38_flash_next.tt.rope import HF_OVERRIDES_ENV, RopeConfig, RopeTables, rope_parameters_from_env
 
 DEFAULT_HF_MODEL = "Qwen/Qwen3.8-Flash-Next"
 # Everything in the repo except the safetensors shards.
@@ -22,7 +28,19 @@ SNAPSHOT_ALLOW_PATTERNS = ["*.json", "*.txt", "*.jinja", "*.model", "*.tiktoken"
 class Qwen38FlashNextModelArgs(Qwen36ModelArgs):
     """ModelArgs for Qwen3.8-Flash-Next; target Blackhole Galaxy (BHGLX, (8, 4) mesh)."""
 
-    def __init__(self, mesh_device=None, max_batch_size=1, max_seq_len=2048, **kwargs):
+    def __init__(
+        self,
+        mesh_device=None,
+        max_batch_size=1,
+        max_seq_len=2048,
+        hf_config=None,
+        yarn_correction_max_position=None,
+        **kwargs,
+    ):
+        """hf_config: the served config (vLLM's model_config.hf_config, --hf-overrides applied). Its text
+        rope_parameters replace config.json's; without it, QWEN38_HF_OVERRIDES (same JSON as --hf-overrides) does.
+        yarn_correction_max_position: see RopeConfig.from_text_config (None: HF's correction range)."""
+        self._served_rope_parameters = None if hf_config is None else dict(hf_config.get_text_config().rope_parameters)
         # max_batch_size is the batch per device, i.e. users per mesh row: the qwen36 blocks size the KV cache and
         # the GDN / conv state as [max_batch_size, ...] replicated buffers, one copy per device, and the data-parallel
         # layout gives every row its own user. The total batch is mesh rows x max_batch_size; only 1 is supported.
@@ -65,9 +83,51 @@ class Qwen38FlashNextModelArgs(Qwen36ModelArgs):
         self.moe_decoder_sparse_step = getattr(text_config, "decoder_sparse_step", 1) or 1
         self.mlp_only_layers = set(getattr(text_config, "mlp_only_layers", None) or [])
 
+        # RoPE: Qwen36ModelArgs has read rope_theta, rope_head_dim and mrope_section from the served parameters;
+        # inv_freq and the YaRN attention scaling come from here.
+        self.rope = RopeConfig.from_text_config(text_config, correction_max_position=yarn_correction_max_position)
+        assert self.rope.dim == self.rope_head_dim, f"rope dim {self.rope.dim} != rope_head_dim {self.rope_head_dim}"
+        assert self.rope.theta == self.rope_theta, f"rope theta {self.rope.theta} != rope_theta {self.rope_theta}"
+        self.rope_attention_scaling = self.rope.attention_scaling
+        max_position = self.rope.max_position or text_config.max_position_embeddings
+        if max_seq_len > max_position:
+            # Plain RoPE past the trained context runs without error and is silently wrong.
+            raise ValueError(
+                f"max_seq_len {max_seq_len} > {max_position} positions of {self.rope.rope_type} RoPE (from "
+                f"{self.rope_parameters_source}); longer contexts need the YaRN --hf-overrides"
+            )
+        logger.info(f"Flash-Next RoPE from {self.rope_parameters_source}: {self.rope.describe()}")
+
+    @functools.cached_property
+    def rope_tables(self):
+        """cos / sin of every position below max_seq_len, built on first use and shared by all layers. Rounded up to
+        whole 128-position tiles of QSA blocks: the indexer also rotates the padding blocks of a padded prefill."""
+        return RopeTables(self.rope, -(-self.max_seq_len // 128) * 128)
+
     def _set_hf_params(self, checkpoint_dir):
         register_qwen4_exp_config()
         super()._set_hf_params(checkpoint_dir)
+        self._apply_served_rope_parameters()
+
+    def _apply_served_rope_parameters(self):
+        """Replace the text config's rope_parameters with the served ones. Called from the base tt_transformers
+        ModelArgs.__init__ (via _set_hf_params), which has already parsed config.json's; its rope_scaling (Meta-layout
+        RoPE) is not used here. Qwen36ModelArgs reads rope_theta, partial_rotary_factor and mrope_section later, in
+        its own __init__ after super().__init__() returns, so it sees the served values."""
+        text_config = self.hf_config.get_text_config()
+        from_env = rope_parameters_from_env(text_config.rope_parameters)
+        served = self._served_rope_parameters
+        if served is not None and from_env is not None and served != from_env:
+            raise ValueError(f"hf_config rope_parameters {served} disagree with {HF_OVERRIDES_ENV}: {from_env}")
+        if served is not None:
+            self.rope_parameters_source = "hf_config"
+        elif from_env is not None:
+            self.rope_parameters_source = HF_OVERRIDES_ENV
+            served = from_env
+        else:
+            self.rope_parameters_source = "config.json"
+            return
+        text_config.rope_parameters = served
 
     def _set_params_from_dict(self, config):
         # Flash-Next has no dense `intermediate_size`, but the base ModelArgs needs it (or

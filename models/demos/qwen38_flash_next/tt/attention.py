@@ -14,6 +14,7 @@ does not model (Disable_pack_zero_flags). Under TT_METAL_SIMULATOR the attention
 ops instead (matmul, mask, softmax, matmul, all without L1 accumulation): the same math, so the rest of the block
 and the mask can be validated on the simulator. Hardware always runs SDPA.
 """
+
 from pathlib import Path
 
 import torch
@@ -54,15 +55,20 @@ class Qwen38Attention(TPAttention):
             cache_dir=None if cache_dir is None else Path(cache_dir) / "indexer",
         )
         self._causal_masks = {}  # S -> additive causal mask, simulator path only
+        self._head_zeros = None  # [1, 1, NH, 1] zeros, see _per_head
 
-    def forward_prefill(self, x, cos_tt, sin_tt, valid_len=None):
+    def forward_prefill(self, x, cos_tt, sin_tt, valid_len=None, rope_offset=0):
         """Prefill with QSA. x [1,1,S,dim] replicated on the row; cos/sin [1,1,S,rope_dim].
         Same as TPAttention.forward_prefill, except for the mask: the indexer's above the budget, causal below.
         valid_len: the first valid_len tokens are real, the rest right padding (causal, so the real outputs do not
-        see it); decode continues at valid_len, overwriting the padding's KV cache rows before it attends to them."""
+        see it); decode continues at valid_len, overwriting the padding's KV cache rows before it attends to them.
+        rope_offset: RoPE position of the first token, when cos / sin start there (Qwen38QSAIndexer.forward_prefill);
+        the KV caches stay indexed from 0, and decode passes cur_pos and pos as cache indices."""
         tw, NH, NKV, HD = self.tw, self.NH, self.NKV, self.HD
         S = x.shape[-2]
-        mask = self.indexer.forward_prefill(x, cos_tt, sin_tt, valid_len)  # None at or below the budget
+        mask = self.indexer.forward_prefill(
+            x, cos_tt, sin_tt, valid_len, rope_offset=rope_offset
+        )  # None at or below the budget
 
         qg, kp, vp = self._qkv(x)
         q, gate_flat, k, v = self._make_heads(qg, kp, vp, S)
@@ -172,12 +178,27 @@ class Qwen38Attention(TPAttention):
             return ttnn.transformer.scaled_dot_product_attention_decode(
                 q, k, v, cur_pos_tensor=cur_pos_tt, scale=self.scale, program_config=cfg
             )
-        per_head = ttnn.repeat(mask, (1, 1, self.NH, 1))  # [1, 1, NH, S]
+        per_head = self._per_head(mask)  # [1, 1, NH, S]
         out = ttnn.transformer.scaled_dot_product_attention_decode(
             q, k, v, is_causal=False, attn_mask=per_head, scale=self.scale, program_config=cfg
         )
         ttnn.deallocate(per_head)
         return out
+
+    def _per_head(self, mask):
+        """Decode mask row [1, 1, 1, S] -> [1, 1, NH, S], one row per query head (SDPA decode wants the mask's head
+        count to equal Q's). A broadcast add streams tile by tile; ttnn.repeat over the head dim goes row-major with
+        buffers as wide as S, which does not fit in L1 at S = 1M."""
+        if self._head_zeros is None:
+            self._head_zeros = ttnn.from_torch(
+                torch.zeros(1, 1, self.NH, 1),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.mesh,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+            )
+        return ttnn.add(mask, self._head_zeros, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
     def _attention_decode_from_ops(self, q, k, v, mask, pos):
         """Simulator stand-in for SDPA decode: softmax(q k^T * scale + mask) v over the full KV cache, from plain ops
@@ -196,7 +217,7 @@ class Qwen38Attention(TPAttention):
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
             )
-        per_head = ttnn.repeat(mask, (1, 1, self.NH, 1))  # [1, 1, NH, S]
+        per_head = self._per_head(mask)  # [1, 1, NH, S]
         out = self._masked_softmax_attention(q, k, v, per_head)  # [1, 1, NH, HD]
         ttnn.deallocate(per_head)
         if causal_row is not None:  # built here; a QSA mask belongs to the caller

@@ -15,18 +15,25 @@ computes the mask of its own row's sequence; no CCL.
 
 forward_prefill(x, cos, sin): x [1, 1, T, H] TILE -> additive mask [1, 1, T, T] (0 kept, -inf dropped) or None.
 
+RoPE: the queries use the attention's tables (passed in), the pooled block keys and the decode queries are rotated
+with the same tables (IndexerConfig.rope, the model's RopeTables), YaRN scaling included. Only head_dim / 2 of the
+dims are rotated, so a RoPE change alters which blocks are selected, not just a constant factor.
+
 Decode (after reset_state): forward_prefill also fills a cache of the raw token keys and of the pooled block keys;
 forward_decode(x) then takes one new token, pools a block when the token completes it, scores the cached blocks and
 returns one mask row over the cache positions (or None below the budget).
 """
+
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 
 import torch
 
 import ttnn
-from models.demos.blackhole.qwen36.tt.attention.rope_tp import apply_partial_rope_prefill, rot_mats_prefill
+from models.demos.blackhole.qwen36.tt.attention.rope_tp import apply_partial_rope_prefill
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
+from models.demos.qwen38_flash_next.tt.rope import RopeTables
 
 # The block scores decide the selection: keep them as exact as the matmul allows.
 COMPUTE_HIFI4 = ttnn.WormholeComputeKernelConfig(
@@ -36,6 +43,8 @@ COMPUTE_HIFI4 = ttnn.WormholeComputeKernelConfig(
 # -inf (e.g. past the position when the cache is longer than the sequence, or long dropped spans), so the decode
 # mask uses the most negative finite bf16, like the upstream sdpa_decode tests (finfo.min); exp still gives 0.
 DECODE_MASKED = float(torch.finfo(torch.bfloat16).min)
+# Block-key RoPE tables kept on device between prefills (one per prefill length / offset).
+ROPE_CACHE_SIZE = 4
 
 
 @dataclass(frozen=True)
@@ -45,13 +54,16 @@ class IndexerConfig:
     head_dim: int  # 128
     budget: int  # tokens kept per query above the budget (2048)
     compress_ratio: int  # tokens per key block (4)
-    rope_dim: int  # rotated leading dims of each head, same tables as the attention (64)
-    rope_theta: float
+    rope: RopeTables  # the attention's tables (plain or YaRN), rotating the leading rope.dim (64) dims of each head
     eps: float
 
     @property
     def block_topk(self):
         return self.budget // self.compress_ratio
+
+    @property
+    def rope_dim(self):
+        return self.rope.dim
 
     @classmethod
     def from_args(cls, args):
@@ -63,8 +75,7 @@ class IndexerConfig:
             head_dim=text.indexer_head_dim,
             budget=text.indexer_budget,
             compress_ratio=text.indexer_compress_ratio,
-            rope_dim=args.rope_head_dim,
-            rope_theta=args.rope_theta,
+            rope=args.rope_tables,
             eps=text.rms_norm_eps,
         )
 
@@ -93,12 +104,14 @@ class Qwen38QSAIndexer:
         # Zero-centred RMSNorm: x * (1 + w).
         self.q_norm = put(sd["q_layernorm.weight"].float().add(1.0).reshape(1, 1, 1, -1), "q_layernorm.weight.plus1")
         self.k_norm = put(sd["k_layernorm.weight"].float().add(1.0).reshape(1, 1, 1, -1), "k_layernorm.weight.plus1")
-        self._rope = {}  # positions -> (cos, sin), see _rope_at
+        self._rope = OrderedDict()  # (start, stop, step) -> (cos, sin), see _rope_at
         self._masks = {}  # T -> (complete-block bias, complete-block 0/1, tail 0/1), see _host_masks
         # Decode state (reset_state): raw token keys [1, 1, S, head_dim] and pooled block keys
-        # [1, 1, S / ratio, head_dim] of the sequence so far, and the next position.
+        # [1, 1, S / ratio, head_dim] of the sequence so far, and the next position. The caches are indexed from 0;
+        # cache index i is at RoPE position rope_offset + i (see forward_prefill).
         self._key_cache = self._block_cache = None
         self._pos = 0
+        self._rope_offset = 0
 
     def reset_state(self, max_seq_len):
         """New sequence with decode: allocate the key caches for up to max_seq_len tokens. Without it the indexer
@@ -121,17 +134,23 @@ class Qwen38QSAIndexer:
         self._block_cache = zeros(S // c.compress_ratio)
         self._max_seq_len = max_seq_len  # the sequence limit; the caches are rounded up to whole tiles of blocks
         self._pos = 0
+        self._rope_offset = 0
 
-    def _rope_at(self, positions, cache=True):
-        """Replicated (cos, sin) [1, 1, len(positions), rope_dim] at the given positions. cache=True keeps them for
-        later calls (prefill, a few lengths); decode passes False, as every step has a new position, and frees them."""
-        key = tuple(positions)
+    def _rope_at(self, positions: range, cache=True):
+        """Replicated (cos, sin) [1, 1, len(positions), rope_dim] at the given cache positions (shifted by the
+        sequence's rope_offset). cache=True keeps the last ROPE_CACHE_SIZE of them for later calls (prefill, a few
+        lengths); decode passes False, as every step has a new position, and frees them."""
+        positions = range(positions.start + self._rope_offset, positions.stop + self._rope_offset, positions.step)
+        key = (positions.start, positions.stop, positions.step)
         if cache and key in self._rope:
+            self._rope.move_to_end(key)
             return self._rope[key]
-        ids = torch.tensor(positions).view(1, -1)
-        rope = rot_mats_prefill(self.mesh, self.cfg.rope_dim, len(positions), self.cfg.rope_theta, ids)
+        rope = self.cfg.rope.rows(self.mesh, torch.arange(positions.start, positions.stop, positions.step))
         if cache:
             self._rope[key] = rope
+            if len(self._rope) > ROPE_CACHE_SIZE:
+                for t in self._rope.popitem(last=False)[1]:
+                    ttnn.deallocate(t)
         return rope
 
     def _norm(self, x, weight):
@@ -254,20 +273,26 @@ class Qwen38QSAIndexer:
         kept = ttnn.add(kept, tail)  # disjoint: the tail starts after the last complete block
         return ttnn.where(kept, 0.0, float("-inf"))
 
-    def forward_prefill(self, x, cos, sin, valid_len=None):
+    def forward_prefill(self, x, cos, sin, valid_len=None, rope_offset=0):
         """x [1, 1, T, H] TILE, cos/sin [1, 1, T, rope_dim] (the attention's prefill tables)
         -> additive mask [1, 1, T, T], or None when no query sees more than block_topk complete blocks.
         After reset_state it also fills the key caches for decode, below the budget too.
         valid_len: the first valid_len tokens are real, the rest right padding. Queries never see later tokens, so
         the real rows of the mask are unchanged; decode continues at valid_len and overwrites the padding's cached
-        keys before pooling any block that contains them."""
+        keys before pooling any block that contains them.
+        rope_offset: RoPE position of the first token (cos / sin must be the rows from there), as HF with position ids
+        offset .. offset + T - 1 and no earlier tokens; decode continues from it. Tests use it to check RoPE at
+        positions far beyond T; the caches stay indexed from 0. Must be a multiple of compress_ratio, so that the
+        blocks are the same as HF's."""
         c = self.cfg
         T = x.shape[-2]
         sparse = T // c.compress_ratio > c.block_topk
+        assert rope_offset % c.compress_ratio == 0, f"rope_offset {rope_offset} is not a multiple of the block size"
         if self._key_cache is not None:
             assert T <= self._max_seq_len, f"prefill of {T} tokens exceeds max_seq_len {self._max_seq_len}"
         assert valid_len is None or 0 < valid_len <= T, f"valid_len {valid_len} for a prefill of {T} tokens"
         self._pos = T if valid_len is None else valid_len
+        self._rope_offset = rope_offset
         if not sparse and self._key_cache is None:
             return None  # every visible token is kept: plain causal attention
 
@@ -339,7 +364,7 @@ class Qwen38QSAIndexer:
         if n_blocks <= c.block_topk:
             ttnn.deallocate(q_raw)
             return None
-        cos, sin = self._rope_at([p], cache=False)
+        cos, sin = self._rope_at(range(p, p + 1), cache=False)
         q = self._queries(q_raw, cos, sin)
         ttnn.deallocate(q_raw)
         ttnn.deallocate(cos)

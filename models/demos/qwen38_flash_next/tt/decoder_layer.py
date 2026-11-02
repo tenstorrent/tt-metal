@@ -146,7 +146,7 @@ class Qwen38FlashNextDecoderLayer:
         valid_len=None,
     ):
         """h [1, 1, N, 4H] (N = sequence length in prefill, users in decode) -> new residual [1, 1, N, 4H].
-        cos / sin / position_tensor: rope_tp tables and decode positions (attention layers only).
+        cos / sin / position_tensor: RoPE tables (tt/rope.py) and decode positions (attention layers only).
         position: the host value of position_tensor in decode, checked against the QSA indexer's own count (optional).
         ple_input_ids: host token ids [mesh rows, N] (PLE layer only). The caller keeps ownership of h.
         valid_len: prefill only, the first valid_len of the N tokens are real and the rest right padding (None: all

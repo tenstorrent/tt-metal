@@ -1,0 +1,207 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""RoPE of Qwen3.8-Flash-Next: plain or static YaRN, as HF Qwen4ExpTextRotaryEmbedding computes it.
+
+The served config extends the context with YaRN (factor 4, from 262,144 to 1,048,576 positions) through vLLM's
+--hf-overrides. YaRN applies to every request, short or long: it changes inv_freq (dims above the correction range
+are divided by the factor, the range itself is blended by a linear ramp) and multiplies cos and sin by
+attention_scaling = 0.1 ln(factor) + 1. The scaling acts on the rotated dims only (rope_dim of head_dim); it is
+baked into the tables and must not be folded into the SDPA scale.
+
+Precision, as HF: fp32 positions times fp32 inv_freq, cos / sin in fp32, times attention_scaling, then bf16. The
+fp32 angle error at position 1,048,575 is about 0.02 rad; the GPU references carry the same error, so the angles
+stay fp32 (not fp64, and never bf16).
+
+Text positions only: for text the three M-RoPE streams (T, H, W) are equal, so the interleaved M-RoPE layout is the
+identity and the tables are indexed by one position.
+
+The tables replace the shared qwen36 rope_tp.rot_mats_prefill / rot_mats_decode (plain RoPE) for Flash-Next;
+apply_partial_rope_prefill / _decode are unchanged.
+"""
+import copy
+import json
+import math
+import os
+from dataclasses import dataclass, field
+
+import torch
+
+import ttnn
+
+ROPE_TYPES = ("default", "yarn")
+# Same JSON as vLLM's --hf-overrides; applies the served RoPE config to runs without vLLM (demo, bench, tests).
+HF_OVERRIDES_ENV = "QWEN38_HF_OVERRIDES"
+# Positions per chunk of the fp32 table computation (bounds the transient host memory at 1M positions).
+_TABLE_CHUNK = 1 << 16
+
+
+def _merge(base, updates):
+    """Recursive dict update, as vLLM applies a nested --hf-overrides dict to the config."""
+    out = dict(base)
+    for k, v in updates.items():
+        out[k] = _merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
+def rope_parameters_from_env(rope_parameters):
+    """The checkpoint's rope_parameters with QWEN38_HF_OVERRIDES applied, or None when it is unset. Only
+    {"text_config": {"rope_parameters": {...}}} is supported: other keys would be silently ignored, so they raise."""
+    raw = os.environ.get(HF_OVERRIDES_ENV)
+    if not raw:
+        return None
+    overrides = json.loads(raw)
+    if set(overrides) != {"text_config"} or set(overrides["text_config"]) != {"rope_parameters"}:
+        raise ValueError(f"{HF_OVERRIDES_ENV} supports only text_config.rope_parameters, got {raw}")
+    return _merge(rope_parameters, overrides["text_config"]["rope_parameters"])
+
+
+def yarn_correction_range(dim, theta, beta_fast, beta_slow, max_position, truncate=True):
+    """HF _compute_yarn_parameters.find_correction_range: dims below low keep the plain frequency, dims above high are
+    divided by the factor."""
+
+    def correction_dim(rotations):
+        return dim * math.log(max_position / (rotations * 2 * math.pi)) / (2 * math.log(theta))
+
+    low, high = correction_dim(beta_fast), correction_dim(beta_slow)
+    if truncate:
+        low, high = math.floor(low), math.ceil(high)
+    return max(low, 0), min(high, dim - 1)
+
+
+@dataclass(frozen=True)
+class RopeConfig:
+    rope_type: str  # "default" or "yarn"
+    dim: int  # rotated leading dims of each head (head_dim * partial_rotary_factor)
+    theta: float
+    attention_scaling: float  # multiplies cos and sin (1.0 for default)
+    factor: float = 1.0
+    original_max_position: int | None = None  # YaRN: the checkpoint's trained context
+    correction_max_position: int | None = None  # YaRN: the length the correction range is computed from
+    correction_range: tuple[int, int] | None = None
+    inv_freq: torch.Tensor = field(default=None, compare=False, repr=False)  # fp32 [dim / 2]
+
+    @classmethod
+    def from_text_config(cls, text_config, correction_max_position=None):
+        """inv_freq and attention_scaling of text_config.rope_parameters, from the transformers RoPE init functions
+        (with their defaults: beta_fast 32, beta_slow 1, truncate, attention_factor from the factor).
+
+        correction_max_position: YaRN only. HF computes the correction range from original_max_position_embeddings
+        (262,144: range (14, 22)); vLLM 0.24 MRotaryEmbedding from original x factor (1,048,576: range (16, 24)), which
+        changes inv_freq in dims 15-23. None follows HF. Which one the GPU references used is an open decision."""
+        from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
+
+        params = text_config.rope_parameters
+        rope_type = params.get("rope_type", "default")
+        if rope_type not in ROPE_TYPES:
+            raise ValueError(f"rope_type {rope_type!r} is not supported (only {ROPE_TYPES})")
+        theta = params["rope_theta"]
+        head_dim = getattr(text_config, "head_dim", None) or text_config.hidden_size // text_config.num_attention_heads
+        dim = int(head_dim * params.get("partial_rotary_factor", 1.0))
+        if rope_type == "default":
+            # HF Qwen4ExpTextRotaryEmbedding.compute_default_rope_parameters.
+            inv_freq = 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
+            return cls("default", dim, theta, 1.0, inv_freq=inv_freq)
+
+        if params.get("factor") is None or params.get("original_max_position_embeddings") is None:
+            raise ValueError(f"YaRN needs factor and original_max_position_embeddings, got {params}")
+        original = params["original_max_position_embeddings"]
+        correction = original if correction_max_position is None else correction_max_position
+        assert correction > 0, f"correction_max_position {correction}"
+        cfg = copy.deepcopy(text_config)
+        # With an explicit factor, original_max_position_embeddings only sets the correction range.
+        cfg.rope_parameters = {**params, "original_max_position_embeddings": correction}
+        inv_freq, attention_scaling = ROPE_INIT_FUNCTIONS["yarn"](cfg)
+        correction_range = yarn_correction_range(
+            dim,
+            theta,
+            params.get("beta_fast") or 32,
+            params.get("beta_slow") or 1,
+            correction,
+            params.get("truncate", True),
+        )
+        return cls(
+            "yarn",
+            dim,
+            theta,
+            float(attention_scaling),
+            factor=float(params["factor"]),
+            original_max_position=original,
+            correction_max_position=correction,
+            correction_range=correction_range,
+            inv_freq=inv_freq.float(),
+        )
+
+    @property
+    def max_position(self):
+        """Positions the config covers: original x factor with YaRN, None (the checkpoint's limit) without."""
+        return None if self.rope_type == "default" else int(self.original_max_position * self.factor)
+
+    def describe(self):
+        if self.rope_type == "default":
+            return f"rope_type=default theta={self.theta:g} dim={self.dim} mscale=1"
+        return (
+            f"rope_type=yarn factor={self.factor:g} original_max_position={self.original_max_position} "
+            f"correction_max_position={self.correction_max_position} (low, high)={self.correction_range} "
+            f"mscale={self.attention_scaling:.7f} theta={self.theta:g} dim={self.dim}"
+        )
+
+
+def cos_sin(rope: RopeConfig, positions):
+    """fp32 (cos, sin) [N, dim] at the given positions, in HF's op order (pos.float() * inv_freq, cos / sin,
+    * attention_scaling; the two halves are equal)."""
+    freqs = torch.as_tensor(positions).float()[:, None] * rope.inv_freq.float()
+    cos = freqs.cos() * rope.attention_scaling
+    sin = freqs.sin() * rope.attention_scaling
+    return torch.cat((cos, cos), dim=-1), torch.cat((sin, sin), dim=-1)
+
+
+class RopeTables:
+    """bf16 cos / sin of every position below max_seq_len, computed once on host (fp32, then bf16); prefill, decode
+    and the QSA indexer slice them by position and upload the rows they need."""
+
+    def __init__(self, rope: RopeConfig, max_seq_len):
+        self.rope = rope
+        self.max_seq_len = max_seq_len
+        self.cos = torch.empty(max_seq_len, rope.dim, dtype=torch.bfloat16)
+        self.sin = torch.empty(max_seq_len, rope.dim, dtype=torch.bfloat16)
+        for start in range(0, max_seq_len, _TABLE_CHUNK):
+            stop = min(start + _TABLE_CHUNK, max_seq_len)
+            cos, sin = cos_sin(rope, torch.arange(start, stop))
+            self.cos[start:stop] = cos.to(torch.bfloat16)
+            self.sin[start:stop] = sin.to(torch.bfloat16)
+
+    @property
+    def dim(self):
+        return self.rope.dim
+
+    def host(self, positions):
+        """bf16 (cos, sin) [N, dim] at the given positions (any order, e.g. every ratio-th for the QSA blocks)."""
+        positions = torch.as_tensor(positions, dtype=torch.long).flatten()
+        if positions.numel() and (positions.min() < 0 or positions.max() >= self.max_seq_len):
+            raise ValueError(f"positions [{positions.min()}, {positions.max()}] outside [0, {self.max_seq_len})")
+        return self.cos[positions], self.sin[positions]
+
+    def _put(self, mesh, t, shape):
+        return ttnn.from_torch(
+            t.reshape(shape),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )
+
+    def rows(self, mesh, positions):
+        """Replicated (cos, sin) [1, 1, N, dim] at the given positions (the prefill layout)."""
+        cos, sin = self.host(positions)
+        shape = (1, 1, cos.shape[0], self.dim)
+        return self._put(mesh, cos, shape), self._put(mesh, sin, shape)
+
+    def prefill(self, mesh, length, start=0):
+        """Replicated (cos, sin) [1, 1, length, dim] of positions start .. start + length - 1."""
+        return self.rows(mesh, torch.arange(start, start + length))
+
+    def decode(self, mesh, positions):
+        """Replicated (cos, sin) [1, B, 1, dim] at the per-user positions [B] (apply_partial_rope_decode's layout)."""
+        cos, sin = self.host(positions)
+        shape = (1, cos.shape[0], 1, self.dim)
+        return self._put(mesh, cos, shape), self._put(mesh, sin, shape)

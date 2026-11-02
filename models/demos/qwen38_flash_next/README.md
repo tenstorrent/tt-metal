@@ -83,6 +83,7 @@ Legend: 🟢 fully supported · 🟡 supported with known issues / limitations �
 
 ```bash
 pytest models/demos/qwen38_flash_next/tests/test_weight_loading.py
+pytest models/demos/qwen38_flash_next/tests/test_rope_yarn.py
 ```
 
 ### Block tests on a Blackhole Galaxy (8×4)
@@ -147,6 +148,21 @@ pytest "models/demos/qwen38_flash_next/tests/test_qsa_indexer.py::test_qsa_index
 
 Run one test per process, as `run_sim.sh` does.
 
+### YaRN (1M context)
+
+The checkpoint has plain RoPE up to 262,144 positions. The served config extends it to 1,048,576 with static YaRN (factor 4) through vLLM `--hf-overrides`, for every request. The model takes the RoPE parameters of the served config: `Qwen38FlashNextModelArgs(hf_config=...)` (vLLM's config, overrides applied), else `QWEN38_HF_OVERRIDES` (the same JSON as `--hf-overrides`; only `text_config.rope_parameters` is supported), else `config.json`. The HF references in the tests apply `QWEN38_HF_OVERRIDES` too, so a whole test run can use the served RoPE:
+
+```bash
+export QWEN38_HF_OVERRIDES='{"text_config": {"rope_parameters": {"mrope_interleaved": true, "mrope_section": [11, 11, 10], "rope_type": "yarn", "rope_theta": 10000000, "partial_rotary_factor": 0.25, "factor": 4.0, "original_max_position_embeddings": 262144}}}'
+```
+
+The resolved RoPE is logged at startup (`Flash-Next RoPE from ...: rope_type=yarn ... (low, high)=(14, 22) mscale=1.1386294`), and a `max_seq_len` beyond the positions of the resolved RoPE raises. The YaRN correction range follows HF (computed from 262,144); vLLM 0.24 computes it from 1,048,576, which changes `inv_freq` in dims 15-23 (`yarn_correction_max_position=1048576` selects it). Which one the GPU references used is still open.
+
+```bash
+pytest models/demos/qwen38_flash_next/tests/test_galaxy_rope_yarn.py   # RoPE ops on one chip, up to position 1,048,575
+pytest models/demos/qwen38_flash_next/tests/test_galaxy_qsa_attention.py -k yarn   # one attention layer, long positions
+```
+
 ### End-to-end benchmark
 
 [`perf/`](perf/README.md) runs the reproducible benchmark: a timing matrix (input length × batch × trace) with warm-up and repetitions, a Tracy profile split by module, an accuracy guard against a golden file, and op counts on the simulator.
@@ -159,7 +175,7 @@ Run one test per process, as `run_sim.sh` does.
 - **Architecture:**
   - 48 layers: 3 Gated DeltaNet layers per gated full-attention layer.
   - GDN output gate `sigmoid` (`output_gate_type`).
-  - 24 query / 2 KV heads, head dim 256, partial RoPE (0.25) with text-only M-RoPE. KV heads are replicated to one per TP device.
+  - 24 query / 2 KV heads, head dim 256, partial RoPE (0.25) with text-only M-RoPE, plain or YaRN (`tt/rope.py`: one host table of every position, sliced per prefill / decode step; the YaRN attention scaling is baked into cos / sin). KV heads are replicated to one per TP device.
   - MoE: 512 experts, top-10, softmax router with renormalised weights, sigmoid-gated shared expert.
   - QSA on the full-attention layers (`tt/qsa_indexer.py`, `tt/attention.py`): keys mean-pooled into blocks of 4, each query keeps its 512 best-scoring complete blocks plus its partial tail block (2048-token budget); off while a query sees at most 512 complete blocks. The mask replaces the causal one in SDPA; decode caches the pooled block keys.
 - **Tests:** compare every chip's output against the official HF `qwen4_exp` modules (`tests/hf_reference.py`) with seeded bf16 random weights. Each mesh row gets its own input.
