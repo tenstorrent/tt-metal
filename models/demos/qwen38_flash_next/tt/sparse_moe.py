@@ -1,0 +1,240 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Sparse routed experts for Flash-Next prefill, built directly on the TTNN prefill MoE ops
+(ttnn.experimental.deepseek_prefill; no model code of another model is used): each local expert runs only on the
+tokens routed to it, instead of every local expert on every dispatched row as in Qwen38MoE._routed_partial.
+
+Pipeline per mesh column (dispatch group = the column's 8 chips, axis 0), for N tokens per row:
+  masked_bincount + offset_cumsum -> dispatch into per-expert regions of a flat buffer ->
+  unified_routed_expert_moe (gate/up/SiLU/down per local expert, routed rows only) -> combine back to [N, k, H] ->
+  post_combine_reduce (routing-weighted sum over k, skipping experts of other columns) -> [1, 1, N, H] partial.
+The partial has the same meaning as the dense path's: summed over the 4 columns (Qwen38MoE's all_reduce) it is the
+routed-expert output.
+
+Expert numbering. The ops' combine derives a chip's experts from a column-major numbering (column c, row r, local
+slot j hold expert c * rows * epd + r * epd + j; called DeepSeek ids here, after the op family), while Flash-Next
+places expert e row-major (device e // epd = r * cols + c, slot e % epd). The router's Flash-Next ids are mapped to
+DeepSeek ids on device (to_deepseek_ids); each device keeps the same experts in the same slots. Routing itself is
+the dense path's, so both paths pick the same experts (a router with permuted columns would break bf16 top-k ties
+differently).
+"""
+
+import torch
+
+import ttnn
+
+# masked_bincount needs a multiple of 64 tokens per chip; other token counts stay dense.
+SPARSE_TOKEN_MULTIPLE = 64
+# Fewest tokens per row that take the sparse experts. Each local expert's unified_routed_expert_moe call costs ~150 us
+# whatever its token count (16 per chip: a ~2.4 ms floor), while the dense experts grow ~23 us per token, so the MoE
+# module alone is faster sparse from 192 tokens per row (Galaxy, 512 experts, random weights). The full model gains
+# nothing measurable at 512 (TTFT within run-to-run spread) while its logits drift further from the dense path
+# (PCC 0.93), and gains 44% TTFT at 1920 (PCC 0.95): sparse from 1024.
+SPARSE_MIN_TOKENS_PER_ROW = 16 * SPARSE_TOKEN_MULTIPLE
+
+
+def takes_sparse_path(n, min_tokens=SPARSE_MIN_TOKENS_PER_ROW):
+    """True when n tokens per row go through the sparse experts."""
+    return n % SPARSE_TOKEN_MULTIPLE == 0 and n >= min_tokens
+
+
+# Dispatch / combine metadata per token: [source chip, token index, top-k slot].
+METADATA_LEN = 3
+# Fabric links for dispatch / combine along the column. The dispatch splits experts over its sender cores with a
+# power-of-two mask, so 1, 2 or 4.
+NUM_LINKS = 2
+# Dispatch / combine topology along the column: Ring, as DeepSeek runs them on FABRIC_2D_TORUS_XY (tests/conftest.py
+# "torus-xy-8x4"). Linear on the torus deadlocked the dispatch's fabric sends on Galaxy.
+TOPOLOGY = ttnn.Topology.Ring
+
+
+def deepseek_expert_ids(rows, cols, experts_per_device):
+    """[E] int64: DeepSeek (column-major) id of the slot that holds Flash-Next expert e (row-major placement)."""
+    e = torch.arange(rows * cols * experts_per_device)
+    device, slot = e // experts_per_device, e % experts_per_device
+    r, c = device // cols, device % cols
+    return c * rows * experts_per_device + r * experts_per_device + slot
+
+
+def expert_dispatch_table(n_experts, rows, cols):
+    """[cols, E + 1] int32: the dispatch / masked_bincount / post_combine_reduce table in DeepSeek ids. Column c
+    serves DeepSeek ids [c * rows * epd, (c + 1) * rows * epd); id d sits on row (d - c * rows * epd) // epd of it.
+    -1 marks experts outside the column and the trailing padding-sentinel column (the ops' expert id E)."""
+    per_column = n_experts // cols
+    per_device = per_column // rows
+    table = torch.full((cols, n_experts + 1), -1, dtype=torch.int32)
+    for c in range(cols):
+        local = torch.arange(per_column)
+        table[c, c * per_column + local] = (local // per_device).to(torch.int32)
+    return table
+
+
+def global_expert_id_table(rows, cols, experts_per_device):
+    """[cols, rows, epd] int32: DeepSeek id of the expert in (column, row, local slot) (unified_routed_expert_moe)."""
+    return torch.arange(rows * cols * experts_per_device, dtype=torch.int32).reshape(cols, rows, experts_per_device)
+
+
+def _log2(value, what):
+    if value <= 0 or value & (value - 1):
+        raise ValueError(f"{what} {value} is not a power of two")
+    return value.bit_length() - 1
+
+
+def to_deepseek_ids(indices, rows, cols, experts_per_device, ops=ttnn):
+    """Flash-Next expert ids (uint16, any shape) -> their DeepSeek ids (deepseek_expert_ids), with shifts and masks:
+    slot j = e % epd, device e // epd = r * cols + c, DeepSeek id = c * rows * epd + r * epd + j. rows, cols and epd
+    must be powers of two. ops: the module providing the bitwise ops (ttnn on device; torch-compatible for tests)."""
+    slot_bits, col_bits, row_bits = (
+        _log2(experts_per_device, "experts per device"),
+        _log2(cols, "mesh columns"),
+        _log2(rows, "mesh rows"),
+    )
+    slot = ops.bitwise_and(indices, experts_per_device - 1)
+    device = ops.bitwise_right_shift(indices, slot_bits)
+    row = ops.bitwise_right_shift(device, col_bits)
+    col = ops.bitwise_and(device, cols - 1)
+    ops.deallocate(device)
+    row_part = ops.bitwise_left_shift(row, slot_bits)
+    col_part = ops.bitwise_left_shift(col, row_bits + slot_bits)
+    ops.deallocate(row)
+    ops.deallocate(col)
+    row_slot = ops.bitwise_or(row_part, slot)
+    ops.deallocate(row_part)
+    ops.deallocate(slot)
+    out = ops.bitwise_or(col_part, row_slot)
+    ops.deallocate(col_part)
+    ops.deallocate(row_slot)
+    return out
+
+
+def dispatch_buffer_rows(rows, n, top_k, experts_per_device):
+    """Dispatch buffer rows per chip that hold the worst-case routing, so no routed row is ever dropped. A token
+    picks each expert at most once, so a chip receives at most rows * n * min(top_k, experts_per_device) rows from
+    its dispatch group (every token of the column routed to this chip's experts). offset_cumsum starts every
+    expert's region on a tile row, adding at most TILE_HEIGHT - 1 padding rows per local expert.
+
+    A smaller buffer is not safe: dispatch drops the rows past it, but unified_routed_expert_moe and combine still
+    get the full counts and region offsets, so the expert op reads past the buffer and the dropped tokens' combine
+    slots are never written. DRAM per chip: rows * n * min(top_k, epd) rows of 2 * H bytes (bf16 dispatch buffer)
+    plus ~H bytes (bf8 expert output), e.g. ~0.65 GB at n = 1024 and ~1.3 GB at n = 2048 for Flash-Next (k = 10,
+    epd = 16, H = 2560)."""
+    return rows * n * min(top_k, experts_per_device) + experts_per_device * ttnn.TILE_SIZE
+
+
+class SparseRoutedExperts:
+    def __init__(self, mesh, cfg, w_gate, w_up, w_down, compute_kernel_config):
+        """The dense path's expert weights, shared rather than copied: w_gate / w_up [1, 1, H, epd * I] per device (a
+        device's experts side by side, local slot j in columns j*I:(j+1)*I) and w_down [1, epd, I, H];
+        unified_routed_expert_moe reads local slot j from them (packed_experts)."""
+        rows, cols = mesh.shape
+        if cfg.ep_axis != 0:
+            raise ValueError("the sparse prefill MoE dispatches along mesh axis 0")
+        self.mesh = mesh
+        self.cfg = cfg
+        self.rows, self.cols = rows, cols
+        self.experts_per_device = cfg.n_experts // (rows * cols)
+        self.w_gate, self.w_up, self.w_down = w_gate, w_up, w_down
+        self.compute_kernel_config = compute_kernel_config
+
+        # Column c's slice of the table on every chip of that column: [1, E + 1] per device.
+        self.dispatch_table = ttnn.from_torch(
+            expert_dispatch_table(cfg.n_experts, rows, cols),
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=tuple(mesh.shape), dims=(None, 0)),
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh,
+            dtype=ttnn.int32,
+        )
+        # Chip (r, c) gets the DeepSeek ids of its own slots: [cols, rows, epd] sharded rows on mesh axis 0, columns
+        # on mesh axis 1 -> [epd] per device.
+        global_ids = ttnn.from_torch(
+            global_expert_id_table(rows, cols, self.experts_per_device),
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=tuple(mesh.shape), dims=(1, 0)),
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh,
+            dtype=ttnn.uint32,
+        )
+        self.global_expert_ids = ttnn.squeeze(ttnn.squeeze(global_ids, 0), 0)
+
+    def supports(self, n):
+        return takes_sparse_path(n, self.cfg.sparse_min_tokens)
+
+    def routed_partial(self, x, fn_indices, weights):
+        """x [1,1,N,H] TILE, fn_indices [1,1,N,k] uint16 (Flash-Next ids, Qwen38MoE.route), weights [1,1,N,k] bf16
+        -> [1,1,N,H] TILE partial of this column's experts."""
+        cfg = self.cfg
+        n, k = x.shape[-2], cfg.top_k
+        epd, ops = self.experts_per_device, ttnn.experimental.deepseek_prefill
+        indices = to_deepseek_ids(fn_indices, self.rows, self.cols, epd)
+
+        # Per-expert token counts of this chip, then the column's dispatch offsets, total counts and region offsets.
+        histograms = ops.masked_bincount(ttnn.reshape(indices, (n, k)), self.dispatch_table, cfg.n_experts, k)
+        offsets, counts, region_offsets = ops.offset_cumsum(
+            histograms, cluster_axis=0, num_links=NUM_LINKS, experts_per_chip=epd, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        ttnn.deallocate(histograms)
+        idx_rm = ttnn.to_layout(ttnn.reshape(indices, (1, n, k)), ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.deallocate(indices)
+        w_rm = ttnn.reshape(ttnn.to_layout(weights, ttnn.ROW_MAJOR_LAYOUT), (1, 1, n, k, 1))
+
+        dispatched, metadata = ops.dispatch(
+            input_tensor=ttnn.reshape(x, (1, n, cfg.hidden)),
+            indices_tensor=idx_rm,
+            expert_offsets_tensor=offsets,
+            expert_dispatch_table_tensor=self.dispatch_table,
+            dispatch_group_size=self.rows,
+            experts_per_chip=epd,
+            num_routed_experts=cfg.n_experts,
+            num_experts_per_tok=k,
+            metadata_len=METADATA_LEN,
+            max_dispatch_buffer_token_size=dispatch_buffer_rows(self.rows, n, k, epd),
+            cluster_axis=0,
+            num_links=NUM_LINKS,
+            topology=TOPOLOGY,
+        )  # [1, 1, buffer_rows, H] ROW_MAJOR: per-expert regions of routed rows
+        ttnn.deallocate(offsets)
+        expert_out = ops.unified_routed_expert_moe(
+            ttnn.squeeze(ttnn.squeeze(dispatched, 0), 0),
+            region_offsets,
+            counts,
+            self.global_expert_ids,
+            [self.w_gate],
+            [self.w_up],
+            [self.w_down],
+            max_dispatched_tokens_per_expert=self.rows * n,
+            compute_kernel_config=self.compute_kernel_config,
+            activation=ttnn.RoutedExpertActivation.Silu,
+            packed_experts=epd,
+        )  # [buffer_rows, H] TILE bf8
+        ttnn.deallocate(dispatched)
+        combined = ops.combine(
+            ttnn.unsqueeze(ttnn.unsqueeze(expert_out, 0), 0),
+            metadata,
+            counts,
+            region_offsets,
+            dispatch_group_size=self.rows,
+            experts_per_chip=epd,
+            num_experts_per_tok=k,
+            seq_len_per_chip=n,
+            cluster_axis=0,
+            num_links=NUM_LINKS,
+            topology=TOPOLOGY,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            init_zeros=False,  # slots of other columns' experts are skipped by post_combine_reduce
+        )
+        ttnn.deallocate(expert_out)
+        ttnn.deallocate(metadata)
+        ttnn.deallocate(counts)
+        ttnn.deallocate(region_offsets)
+
+        partial = ops.post_combine_reduce(
+            combined,  # [1, 1, N, k, H] ROW_MAJOR
+            w_rm,
+            idx_rm,
+            self.dispatch_table,
+            expert_dim=3,
+            output_memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )  # [1, 1, N, H] TILE
+        ttnn.deallocate(combined)
+        ttnn.deallocate(w_rm)
+        ttnn.deallocate(idx_rm)
+        return partial

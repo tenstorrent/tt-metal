@@ -68,6 +68,12 @@ constexpr uint32_t CB_X_RM = tt::CBIndex::c_16;
 constexpr uint32_t CB_GATE_BIAS = tt::CBIndex::c_17;
 constexpr uint32_t CB_UP_BIAS = tt::CBIndex::c_18;
 constexpr uint32_t CB_DOWN_BIAS = tt::CBIndex::c_19;
+// Math fidelity of the expert matmuls: the caller's compute_kernel_config if given, else LoFi (DeepSeek's choice).
+// Only the fidelity is taken from the config; the dst-accumulator mode stays kFp32DestAccEn (it also sizes DST).
+MathFidelity expert_math_fidelity(const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config) {
+    return compute_kernel_config.has_value() ? compute_kernel_config->math_fidelity : MathFidelity::LoFi;
+}
+
 }  // namespace
 
 UnifiedRoutedExpertFfnProgramFactory::cached_program_t UnifiedRoutedExpertFfnProgramFactory::create(
@@ -84,9 +90,22 @@ UnifiedRoutedExpertFfnProgramFactory::cached_program_t UnifiedRoutedExpertFfnPro
     // than one expert's region. K still comes from x's last dim (emb).
     const uint32_t M_tiles_full = op.m_tiles;
     const uint32_t K_gate_tiles = x_shape[-1] / TILE;            // = N_gate K = emb / TILE
-    const uint32_t N_gate_tiles_full = gate_shape[-1] / TILE;    // = hidden / TILE
     const uint32_t K_down_tiles = down_shape[-2] / TILE;         // = hidden / TILE
+    const uint32_t N_gate_tiles_full = K_down_tiles;             // = hidden / TILE (one expert, packed or not)
     const uint32_t N_down_tiles_full = down_shape[-1] / TILE;    // = emb / TILE
+
+    // Weight tile addressing (kernel defines): gate/up tile (row, col) of this expert is page
+    // row * W_GU_ROW_STRIDE + W_GU_COL_OFFSET + col, down tile (row, col) is page W_DOWN_PAGE_OFFSET + row * N + col.
+    // Unpacked: the tensor's own width, no offsets. Packed (validated in the device op): gate/up rows span all
+    // P experts, this expert's columns start at slot * hidden, its down block at slot * hidden * emb.
+    const uint32_t slot = op.packed_weights_slot.value_or(0);
+    const uint32_t w_gu_row_stride = gate_shape[-1] / TILE;
+    const uint32_t w_gu_col_offset = slot * N_gate_tiles_full;
+    const uint32_t w_down_page_offset = slot * K_down_tiles * N_down_tiles_full;
+    const std::map<std::string, std::string> weight_defines{
+        {"W_GU_ROW_STRIDE", std::to_string(w_gu_row_stride)},
+        {"W_GU_COL_OFFSET", std::to_string(w_gu_col_offset)},
+        {"W_DOWN_PAGE_OFFSET", std::to_string(w_down_page_offset)}};
 
     // Blackhole compute grid is 13x10 worker cores; we use the bottom-left
     // 11x8 = 88 to leave headroom for dispatch and to give per_core_M /
@@ -673,7 +692,7 @@ UnifiedRoutedExpertFfnProgramFactory::cached_program_t UnifiedRoutedExpertFfnPro
     // bias tensor accessors (gate, up, down). The reader reads them at the
     // offset after start_args.next_compile_time_args_offset(). Only present when
     // fuse_bias — a distinct program (FUSE_BIAS define is in the cache key).
-    std::map<std::string, std::string> reader_defines{};
+    std::map<std::string, std::string> reader_defines = weight_defines;
     if (fuse_bias) {
         reader_ct_args.push_back(CB_GATE_BIAS);
         reader_ct_args.push_back(CB_UP_BIAS);
@@ -747,7 +766,7 @@ UnifiedRoutedExpertFfnProgramFactory::cached_program_t UnifiedRoutedExpertFfnPro
         "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/unified_routed_expert_ffn/device/kernels/dataflow/"
         "unified_routed_expert_ffn_writer.cpp",
         core_range_set,
-        tt::tt_metal::WriterDataMovementConfig(writer_ct_args));
+        tt::tt_metal::WriterDataMovementConfig(writer_ct_args, weight_defines));
 
     // Compute kernel compile-time args: positional + named CB ids.
     std::vector<uint32_t> compute_ct_args = {
@@ -851,7 +870,7 @@ UnifiedRoutedExpertFfnProgramFactory::cached_program_t UnifiedRoutedExpertFfnPro
         "fused_swiglu.cpp",
         core_range_set,
         tt::tt_metal::ComputeConfig{
-            .math_fidelity = MathFidelity::LoFi,
+            .math_fidelity = expert_math_fidelity(op.compute_kernel_config),
             .fp32_dest_acc_en = kFp32DestAccEn,
             .math_approx_mode = false,
             .compile_args = compute_ct_args,

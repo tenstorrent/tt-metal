@@ -86,7 +86,10 @@ ttnn::Tensor unified_routed_expert_ffn(
     // down matmul. Omit for the bias-free DeepSeek / MiniMax-M3 path.
     const std::optional<ttnn::Tensor>& gate_bias = std::nullopt,
     const std::optional<ttnn::Tensor>& up_bias = std::nullopt,
-    const std::optional<ttnn::Tensor>& down_bias = std::nullopt);
+    const std::optional<ttnn::Tensor>& down_bias = std::nullopt,
+    // Packed weights: gate_proj / up_proj [emb, P * hidden], down_proj [..., P, hidden, emb]; use the experts in this
+    // slot (see UnifiedRoutedExpertFfnParams::packed_weights_slot). nullopt: one expert per tensor.
+    std::optional<uint32_t> packed_weights_slot = std::nullopt);
 
 // MoE-level composite: takes the dispatched buffer + ALL local experts'
 // weights and loops over local experts in C++, calling
@@ -115,7 +118,11 @@ ttnn::Tensor unified_routed_expert_moe(
     // the bias-free DeepSeek / MiniMax-M3 path.
     const std::optional<std::vector<ttnn::Tensor>>& gate_biases = std::nullopt,
     const std::optional<std::vector<ttnn::Tensor>>& up_biases = std::nullopt,
-    const std::optional<std::vector<ttnn::Tensor>>& down_biases = std::nullopt);
+    const std::optional<std::vector<ttnn::Tensor>>& down_biases = std::nullopt,
+    // Packed weights: gate_projs / up_projs / down_projs each hold ONE tensor with all packed_experts local experts
+    // (gate/up [emb, P * hidden], down [..., P, hidden, emb]), e.g. a dense all-experts matmul's weights. nullopt: one
+    // tensor per local expert.
+    std::optional<uint32_t> packed_experts = std::nullopt);
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::unified_routed_expert_ffn
 

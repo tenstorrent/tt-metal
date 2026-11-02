@@ -64,11 +64,41 @@ void UnifiedRoutedExpertFfnDeviceOperation::validate_on_program_cache_miss(
         x_shape[-1],
         gate_shape[-2],
         up_shape[-2]);
-    TT_FATAL(
-        gate_shape[-1] == up_shape[-1] && gate_shape[-1] == down_shape[-2],
-        "gate/up N ({}) must equal down K ({})",
-        gate_shape[-1],
-        down_shape[-2]);
+    if (op.packed_weights_slot.has_value()) {
+        // The reader offsets only the weights to the packed slot and always reads the first block of a bias, so
+        // packed weights with biases would pair slot j's weights with slot 0's biases. Checked here so the direct
+        // unified_routed_expert_ffn entry point rejects the combination too.
+        TT_FATAL(
+            !t.gate_bias.has_value() && !t.up_bias.has_value() && !t.down_bias.has_value(),
+            "packed weights (packed_weights_slot / packed_experts) do not support expert biases");
+        // gate/up: [emb, P * hidden], down: [..., P, hidden, emb]; P experts, this op uses slot packed_weights_slot.
+        const uint32_t hidden = down_shape[-2];
+        TT_FATAL(
+            gate_shape[-1] == up_shape[-1] && hidden > 0 && gate_shape[-1] % hidden == 0,
+            "packed gate/up N ({}, {}) must be a multiple of down K ({})",
+            gate_shape[-1],
+            up_shape[-1],
+            hidden);
+        const uint32_t packed_experts = gate_shape[-1] / hidden;
+        TT_FATAL(
+            t.down_proj.physical_volume() / (static_cast<uint64_t>(hidden) * down_shape[-1]) == packed_experts,
+            "packed down_proj must stack {} experts of [{}, {}], got shape {}",
+            packed_experts,
+            hidden,
+            down_shape[-1],
+            down_shape);
+        TT_FATAL(
+            *op.packed_weights_slot < packed_experts,
+            "packed_weights_slot ({}) >= packed experts ({})",
+            *op.packed_weights_slot,
+            packed_experts);
+    } else {
+        TT_FATAL(
+            gate_shape[-1] == up_shape[-1] && gate_shape[-1] == down_shape[-2],
+            "gate/up N ({}) must equal down K ({})",
+            gate_shape[-1],
+            down_shape[-2]);
+    }
     TT_FATAL(down_shape[-1] == x_shape[-1], "down N ({}) must equal x K ({})", down_shape[-1], x_shape[-1]);
 
     constexpr uint32_t TILE = tt::constants::TILE_HEIGHT;
@@ -324,7 +354,8 @@ ttnn::Tensor unified_routed_expert_ffn(
     ttnn::operations::experimental::deepseek_prefill::unified_routed_expert_ffn::RoutedExpertActivation activation,
     const std::optional<ttnn::Tensor>& gate_bias,
     const std::optional<ttnn::Tensor>& up_bias,
-    const std::optional<ttnn::Tensor>& down_bias) {
+    const std::optional<ttnn::Tensor>& down_bias,
+    std::optional<uint32_t> packed_weights_slot) {
     using OperationType =
         ttnn::operations::experimental::deepseek_prefill::unified_routed_expert_ffn::UnifiedRoutedExpertFfnDeviceOperation;
     return ttnn::device_operation::launch<OperationType>(
@@ -336,7 +367,8 @@ ttnn::Tensor unified_routed_expert_ffn(
             .x_is_row_major = x_is_row_major,
             .activation = activation,
             .fuse_bias = gate_bias.has_value(),
-            .compute_kernel_config = compute_kernel_config},
+            .compute_kernel_config = compute_kernel_config,
+            .packed_weights_slot = packed_weights_slot},
         OperationType::tensor_args_t{
             .x = x,
             .gate_proj = gate_proj,

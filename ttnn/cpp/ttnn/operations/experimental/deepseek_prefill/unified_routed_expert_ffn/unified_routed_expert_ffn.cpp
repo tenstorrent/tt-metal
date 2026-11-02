@@ -28,7 +28,8 @@ ttnn::Tensor unified_routed_expert_ffn(
     RoutedExpertActivation activation,
     const std::optional<ttnn::Tensor>& gate_bias,
     const std::optional<ttnn::Tensor>& up_bias,
-    const std::optional<ttnn::Tensor>& down_bias) {
+    const std::optional<ttnn::Tensor>& down_bias,
+    std::optional<uint32_t> packed_weights_slot) {
     // Single-op fused per-expert FFN. One device Program runs gate matmul,
     // up matmul, silu, multiply, down matmul as four phases inside the same
     // kernel. The kernel reads counts[global_expert_idx_table[local_expert_id]]
@@ -64,7 +65,8 @@ ttnn::Tensor unified_routed_expert_ffn(
         activation,
         gate_bias,
         up_bias,
-        down_bias);
+        down_bias,
+        packed_weights_slot);
 }
 
 ttnn::Tensor unified_routed_expert_moe(
@@ -80,14 +82,20 @@ ttnn::Tensor unified_routed_expert_moe(
     RoutedExpertActivation activation,
     const std::optional<std::vector<ttnn::Tensor>>& gate_biases,
     const std::optional<std::vector<ttnn::Tensor>>& up_biases,
-    const std::optional<std::vector<ttnn::Tensor>>& down_biases) {
+    const std::optional<std::vector<ttnn::Tensor>>& down_biases,
+    std::optional<uint32_t> packed_experts) {
     TT_FATAL(
         gate_projs.size() == up_projs.size() && gate_projs.size() == down_projs.size(),
         "gate/up/down projection lists must have the same length (got {}, {}, {})",
         gate_projs.size(),
         up_projs.size(),
         down_projs.size());
-    const uint32_t experts_per_chip = static_cast<uint32_t>(gate_projs.size());
+    const bool packed = packed_experts.has_value();
+    TT_FATAL(
+        !packed || gate_projs.size() == 1,
+        "packed_experts expects one packed tensor per projection, got {}",
+        gate_projs.size());
+    const uint32_t experts_per_chip = packed ? *packed_experts : static_cast<uint32_t>(gate_projs.size());
     TT_FATAL(experts_per_chip > 0, "Need at least one expert per chip");
 
     // Optional per-expert biases (gpt-oss): all three lists together or none,
@@ -99,6 +107,8 @@ ttnn::Tensor unified_routed_expert_moe(
         "gate/up/down bias lists must all be provided together or all omitted (got {} of 3)",
         bias_lists);
     const bool has_bias = bias_lists == 3;
+    // Also rejected by the device op's validation; checked here first so the call fails before allocating output.
+    TT_FATAL(!(packed && has_bias), "packed_experts does not support expert biases");
     if (has_bias) {
         TT_FATAL(
             gate_biases->size() == experts_per_chip && up_biases->size() == experts_per_chip &&
@@ -147,9 +157,9 @@ ttnn::Tensor unified_routed_expert_moe(
     for (uint32_t local_expert = 0; local_expert < experts_per_chip; ++local_expert) {
         unified_routed_expert_ffn(
             dispatched_buffer,
-            gate_projs[local_expert],
-            up_projs[local_expert],
-            down_projs[local_expert],
+            gate_projs[packed ? 0 : local_expert],
+            up_projs[packed ? 0 : local_expert],
+            down_projs[packed ? 0 : local_expert],
             expert_token_counts,
             global_expert_idx_table,
             local_expert,
@@ -162,7 +172,8 @@ ttnn::Tensor unified_routed_expert_moe(
             activation,
             has_bias ? std::optional<ttnn::Tensor>((*gate_biases)[local_expert]) : std::nullopt,
             has_bias ? std::optional<ttnn::Tensor>((*up_biases)[local_expert]) : std::nullopt,
-            has_bias ? std::optional<ttnn::Tensor>((*down_biases)[local_expert]) : std::nullopt);
+            has_bias ? std::optional<ttnn::Tensor>((*down_biases)[local_expert]) : std::nullopt,
+            packed ? std::optional<uint32_t>(local_expert) : std::nullopt);
     }
     return output;
 }

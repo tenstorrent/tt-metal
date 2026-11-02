@@ -27,9 +27,15 @@ import torch
 
 import ttnn
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
+from models.demos.qwen38_flash_next.tt.sparse_moe import SPARSE_MIN_TOKENS_PER_ROW, SparseRoutedExperts
 
 COMPUTE_HIFI2 = ttnn.types.BlackholeComputeKernelConfig(
     math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=PACKER_L1_ACC
+)
+# Sparse prefill experts (unified_routed_expert_moe): LoFi measured closest to both the dense path and HF on real
+# layers (HiFi2 / HiFi4 deviate more inside the fused kernel), and is DeepSeek's setting.
+COMPUTE_SPARSE_EXPERTS = ttnn.types.BlackholeComputeKernelConfig(
+    math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=PACKER_L1_ACC
 )
 # Router logits decide the expert selection: keep them as exact as the matmul allows.
 COMPUTE_HIFI4 = ttnn.types.BlackholeComputeKernelConfig(
@@ -104,6 +110,10 @@ class MoEConfig:
     expert_dtype: object = ttnn.bfloat8_b
     tp_axis: int = 1  # shared-expert TP / final all_reduce axis
     ep_axis: int = 0  # dispatch / combine axis
+    # Prefill (tokens per row a multiple of 64, at least sparse_min_tokens) through the sparse experts
+    # (tt/sparse_moe.py) instead of every local expert on every dispatched row; both paths share the expert weights.
+    sparse_prefill: bool = False
+    sparse_min_tokens: int = SPARSE_MIN_TOKENS_PER_ROW
 
     @classmethod
     def from_args(cls, args, **overrides):
@@ -115,6 +125,7 @@ class MoEConfig:
             shared_inter=args.moe_shared_intermediate_size,
             norm_topk_prob=args.moe_norm_topk_prob,
             tp_axis=getattr(args, "tp_axis", 1),
+            sparse_prefill=os.environ.get("TT_QWEN38_SPARSE_PREFILL") == "1",
         )
         kw.update(overrides)
         return cls(**kw)
@@ -204,9 +215,18 @@ class Qwen38MoE:
 
         self.w_gate = put(lambda: packed(gate_up()[:, :inter]), expert_shard, "experts_gate_packed", cfg.expert_dtype)
         self.w_up = put(lambda: packed(gate_up()[:, inter:]), expert_shard, "experts_up_packed", cfg.expert_dtype)
+
         gate_up.cache_clear()
         self.w_down = put(
             lambda: sd["experts.down_proj"].transpose(1, 2)[None], expert_shard, "experts_down", cfg.expert_dtype
+        )
+        # Sparse prefill experts (tt/sparse_moe.py) read these same packed weights: no second copy.
+        self.sparse = (
+            SparseRoutedExperts(
+                mesh, cfg, self.w_gate, self.w_up, self.w_down, compute_kernel_config=COMPUTE_SPARSE_EXPERTS
+            )
+            if cfg.sparse_prefill
+            else None
         )
 
         # Shared expert: column-parallel gate/up, row-parallel down over the TP axis.
@@ -426,9 +446,15 @@ class Qwen38MoE:
         ttnn.deallocate(scale)
         return out
 
+    def uses_sparse_experts(self, n):
+        return self.sparse is not None and self.sparse.supports(n)
+
     def forward(self, x):
         indices, weights = self.route(x)
-        routed = self._routed_partial(x, indices, weights)
+        if self.uses_sparse_experts(x.shape[-2]):
+            routed = self.sparse.routed_partial(x, indices, weights)
+        else:
+            routed = self._routed_partial(x, indices, weights)
         ttnn.deallocate(indices)
         ttnn.deallocate(weights)
         shared = self._shared_partial(x)
