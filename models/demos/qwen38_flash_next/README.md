@@ -175,7 +175,16 @@ pytest models/demos/qwen38_flash_next/tests/test_galaxy_qsa_attention.py -k chun
 pytest models/demos/qwen38_flash_next/tests/test_galaxy_model.py -k chunked
 ```
 
-Per-chip memory, estimated from the tensor shapes (not yet measured; the real checkpoint leaves ~27 GB of DRAM free per chip after ~7.1 GB of weights):
+Per-chip DRAM, measured on the Galaxy with the real checkpoint (`perf/bench.py`, 8 users, bf16 caches; after a run, so prefill transients are not included):
+
+| | DRAM per chip |
+|---|---|
+| Total | 31.8 GiB |
+| After loading the weights | 6.6 GiB |
+| With the caches for `max_seq_len` 65,792 | 8.05 GiB (+1.44 GiB, ~23 KiB per position) |
+| Extrapolated to `max_seq_len` 1,048,576 | ~29.6 GiB (+~23 GiB of caches) |
+
+The breakdown below is estimated from the tensor shapes; the measurement is ~45% above it, so the extra (allocator padding, per-chunk buffers kept on device) is still to be identified:
 
 | | Per token | One 1M user per mesh row |
 |---|---|---|
@@ -183,7 +192,7 @@ Per-chip memory, estimated from the tensor shapes (not yet measured; the real ch
 | Indexer key cache + pooled block cache, 12 layers, bf16 | 3.75 KiB | 3.75 GiB |
 | Prefill transients at a 2048-token chunk (MoE expert outputs ~1.3 GB, one indexer score group ≤ 512 MB plus its mask and bf16 copies, padded `sparse_sdpa` queries 64 MB) | — | ~3 GB |
 
-The caches are allocated for `max_seq_len` whatever the prompt length, so a 1M `max_seq_len` takes ~16 GiB per chip from the start. That fits one user per mesh row (8 in total). It does not fit 32 users × 1M (the serving spec's 33,554,432-token pool): the 2 KV heads of 12 layers take 24 KiB per token in bf16 and the indexer keys 3.75 KiB, ~888 GiB in all, more than the ~805 GiB free on the 32 chips; today each KV head is also held twice in a mesh row and the indexer keys four times. With fp8 KV (`sparse_sdpa`'s `FP8_E4M3`), one copy of each KV head and the users spread over all 32 chips (one user per chip, or each user's sequence split across chips), the pool is ~504 GiB, ~15.75 GiB per chip (bfp8 indexer keys: ~450 GiB).
+The caches are allocated for `max_seq_len` whatever the prompt length, so a 1M `max_seq_len` takes ~16 GiB per chip from the start by this estimate, ~23 GiB as measured. That leaves ~2 GiB per chip, less than the ~3 GB of prefill transients estimated below, so one 1M user per mesh row (8 in total) may not fit as it is today. It does not fit 32 users × 1M (the serving spec's 33,554,432-token pool): the 2 KV heads of 12 layers take 24 KiB per token in bf16 and the indexer keys 3.75 KiB, ~888 GiB in all, more than the ~805 GiB free on the 32 chips; today each KV head is also held twice in a mesh row and the indexer keys four times. With fp8 KV (`sparse_sdpa`'s `FP8_E4M3`), one copy of each KV head and the users spread over all 32 chips (one user per chip, or each user's sequence split across chips), the pool is ~504 GiB, ~15.75 GiB per chip (bfp8 indexer keys: ~450 GiB).
 
 ### vLLM serving
 
