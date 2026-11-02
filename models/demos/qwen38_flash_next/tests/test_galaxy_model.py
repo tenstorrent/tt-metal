@@ -11,13 +11,22 @@ of QWEN38_DECODE_STEPS consecutive decode steps must match per mesh row (PCC >= 
 - "cycle_qsa": layers 0-3 with the QSA budget lowered to 256 on both sides (HF and device) and a 384-token prefill,
                so the attention layer is sparse in prefill and decode; hardware only. Each side runs its own indexer,
                and with random weights tied block scores may be selected differently (README [^sel]).
+- "cycle_qsa_chunked": "cycle_qsa" prefilled in chunks of 128 (chunked prefill: GDN, attention, indexer and PLE state
+               carried across chunks; the QSA turns on in the third chunk); every prefill token compared.
+- "cycle_chunked": layers 0-3 at the real budget, a 4096-token prefill in chunks of 1024 (the third chunk crosses the
+               budget); the last prefill token and the decode steps compared (all 4096 would be ~32 GB of host logits).
 As in the layer test, the HF reference is one cache-free causal pass, the TT model decodes from carried state.
 
 test_padded_prefill_matches_hf: the same stacks and check for a prompt that is not a multiple of the GDN chunk,
 right-padded to one and prefilled with valid_len (as the vLLM wrapper serves it): the real tokens' logits and the
 decode steps after them must match HF on the unpadded prompt, i.e. the padding reaches neither the prompt nor the
 state carried into decode. Prompts: 189 tokens (two chunks, the second partial), 3 tokens (one chunk, mostly padding)
-and, for cycle_qsa, 323 tokens (80 complete blocks: sparse above the lowered budget).
+and, for cycle_qsa, 323 tokens (80 complete blocks: sparse above the lowered budget); cycle_qsa_chunked
+prefills the same 323 tokens in chunks of 128, the padding in the last chunk.
+
+test_repeated_sequences_match_hf: three sequences (384, 189 and 323 tokens, prefill and decode each) one after the
+other on one cycle_qsa_chunked model. The KV and indexer caches are kept across sequences, so the shorter second
+sequence runs with the first one's rows still in the caches past its end; each must match HF on its own tokens.
 
 test_model_real_weights (opt-in, QWEN38_REAL_WEIGHTS=1, hardware only): the checkpoint at HF_MODEL, the first
 QWEN38_N_LAYERS layers (default all 48), real text, one passage per mesh row. A self-consistency check, not a numerical
@@ -54,14 +63,20 @@ from models.demos.qwen38_flash_next.tt.weight_mapping import StateDictCheckpoint
 PCC = 0.99
 N_EXPERTS = 64
 DECODE_STEPS = int(os.environ.get("QWEN38_DECODE_STEPS", "3"))
-# Stack -> (layers, QSA budget (None: the model's), prefill length).
+# Stack -> (layers, QSA budget (None: the model's), prefill length, prefill chunk (None: the model's)).
 STACKS = {
-    "gdn_ple": (3, None, PREFILL_CHUNK),
-    "cycle": (4, None, PREFILL_CHUNK),
-    "cycle_qsa": (4, 256, 3 * PREFILL_CHUNK),
+    "gdn_ple": (3, None, PREFILL_CHUNK, None),
+    "cycle": (4, None, PREFILL_CHUNK, None),
+    "cycle_qsa": (4, 256, 3 * PREFILL_CHUNK, None),
+    "cycle_qsa_chunked": (4, 256, 3 * PREFILL_CHUNK, PREFILL_CHUNK),
+    "cycle_chunked": (4, None, 32 * PREFILL_CHUNK, 8 * PREFILL_CHUNK),
 }
+# Above this prefill length only the last prefill token's logits are compared (all of them: ~1 MB per token and row).
+ALL_LOGITS_MAX_LEN = 512
 _SDPA_SKIP = pytest.mark.skipif(ON_SIMULATOR, reason="SDPA uses packer L1 accumulation, which ttsim does not model")
-VARIANTS = ["gdn_ple", pytest.param("cycle", marks=_SDPA_SKIP), pytest.param("cycle_qsa", marks=_SDPA_SKIP)]
+VARIANTS = ["gdn_ple"] + [
+    pytest.param(s, marks=_SDPA_SKIP) for s in ("cycle", "cycle_qsa", "cycle_qsa_chunked", "cycle_chunked")
+]
 # Real text for the real-weight test (~3.5k tokens of prose).
 TEXT = Path(__file__).resolve().parents[2] / "blackhole/qwen36/demo/sample_prompts/input_data_long_4k.json"
 # Next-token perplexity a working 48-layer model stays well below on English prose (a broken one is >> 100).
@@ -88,7 +103,7 @@ def _assert_rows_pcc(actual, expected, what, min_pcc=PCC):
 @pytest.mark.timeout(4 * 5400)
 @pytest.mark.parametrize("stack", VARIANTS)
 def test_model_matches_hf(mesh_device, stack):
-    n_layers, budget, prefill_len = STACKS[stack]
+    n_layers, budget, prefill_len, chunk = STACKS[stack]
     rows = mesh_device.shape[0]
     os.environ.setdefault("HF_MODEL", "Qwen/Qwen3.8-Flash-Next")
     args = Qwen38FlashNextModelArgs(mesh_device, max_batch_size=1, max_seq_len=prefill_len + PREFILL_CHUNK)
@@ -104,20 +119,36 @@ def test_model_matches_hf(mesh_device, stack):
         n_layers=n_layers,
         text_config=cfg,
         indexer_cfg=indexer_cfg,
+        **({} if chunk is None else {"prefill_chunk": chunk}),
     )
 
     g = torch.Generator().manual_seed(n_layers)
-    tokens = torch.randint(0, cfg.vocab_size, (rows, prefill_len + DECODE_STEPS), generator=g)
+    total = prefill_len + DECODE_STEPS
+    tokens = torch.randint(0, cfg.vocab_size, (rows, total), generator=g)
     assert all(not torch.equal(tokens[r], tokens[s]) for r in range(rows) for s in range(r))
-    # One causal pass gives the target of every prefill token and of every decode step.
-    reference = ref.run_causal_lm(hf_model, tokens)
+    # One causal pass gives the target of every prefill token and of every decode step. A long prefill keeps only the
+    # logits from its last token on (one row at a time), reference[:, i] being position first + i.
+    all_logits = prefill_len <= ALL_LOGITS_MAX_LEN
+    if all_logits:
+        first, reference = 0, ref.run_causal_lm(hf_model, tokens)
+    else:
+        first = prefill_len - 1
+        reference = torch.cat(
+            [
+                hf_model(input_ids=tokens[r : r + 1], use_cache=False, logits_to_keep=total - first).logits.float()
+                for r in range(rows)
+            ]
+        )
 
-    logits = model.prefill(tokens[:, :prefill_len], last_only=False)
-    _assert_rows_pcc(logits, reference[:, :prefill_len], f"{stack} prefill logits T={prefill_len}")
+    what = f"{stack} prefill logits T={prefill_len}" + ("" if chunk is None else f" in chunks of {chunk}")
+    if all_logits:
+        _assert_rows_pcc(model.prefill(tokens[:, :prefill_len], last_only=False), reference[:, :prefill_len], what)
+    else:
+        _assert_rows_pcc(model.prefill(tokens[:, :prefill_len]), reference[:, 0], f"{what}, last token")
     for step in range(DECODE_STEPS):
         t = prefill_len + step
         logits = model.decode(tokens[:, t])
-        _assert_rows_pcc(logits, reference[:, t], f"{stack} decode {step} logits")
+        _assert_rows_pcc(logits, reference[:, t - first], f"{stack} decode {step} logits")
     print(f"{stack} ({n_layers} layers): prefill {prefill_len} + {DECODE_STEPS} decode step(s) match HF")
 
 
@@ -127,6 +158,7 @@ PADDED_VARIANTS = [
     pytest.param("cycle", 3, marks=_SDPA_SKIP),
     pytest.param("cycle", PREFILL_CHUNK + 61, marks=_SDPA_SKIP),
     pytest.param("cycle_qsa", 3 * PREFILL_CHUNK - 61, marks=_SDPA_SKIP),
+    pytest.param("cycle_qsa_chunked", 3 * PREFILL_CHUNK - 61, marks=_SDPA_SKIP),
 ]
 
 
@@ -135,7 +167,7 @@ PADDED_VARIANTS = [
 @pytest.mark.timeout(4 * 5400)
 @pytest.mark.parametrize(("stack", "prompt_len"), PADDED_VARIANTS)
 def test_padded_prefill_matches_hf(mesh_device, stack, prompt_len):
-    n_layers, budget, _ = STACKS[stack]
+    n_layers, budget, _, chunk = STACKS[stack]
     rows = mesh_device.shape[0]
     padded = -(-prompt_len // PREFILL_CHUNK) * PREFILL_CHUNK
     os.environ.setdefault("HF_MODEL", "Qwen/Qwen3.8-Flash-Next")
@@ -152,6 +184,7 @@ def test_padded_prefill_matches_hf(mesh_device, stack, prompt_len):
         n_layers=n_layers,
         text_config=cfg,
         indexer_cfg=indexer_cfg,
+        **({} if chunk is None else {"prefill_chunk": chunk}),
     )
 
     g = torch.Generator().manual_seed(prompt_len)
@@ -171,6 +204,55 @@ def test_padded_prefill_matches_hf(mesh_device, stack, prompt_len):
         logits = model.decode(tokens[:, t])
         _assert_rows_pcc(logits, reference[:, t], f"{stack} padded decode {step} logits")
     print(f"{stack} ({n_layers} layers): {prompt_len}-token prompt padded to {padded} + {DECODE_STEPS} decode match HF")
+
+
+# Prompt lengths of the sequences test_repeated_sequences_match_hf runs one after the other on one model: the second
+# is shorter, so the caches still hold the first sequence's rows past its end; the third is right-padded.
+REPEATED_LENGTHS = (3 * PREFILL_CHUNK, PREFILL_CHUNK + 61, 3 * PREFILL_CHUNK - 61)
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.timeout(4 * 5400)
+@pytest.mark.parametrize("stack", [pytest.param("cycle_qsa_chunked", marks=_SDPA_SKIP)])
+def test_repeated_sequences_match_hf(mesh_device, stack):
+    """Several sequences on one model instance, each a new prefill (which resets the state) followed by decode. The
+    attention KV and indexer caches are kept across sequences, not cleared: every sequence must still match HF on
+    its own tokens, i.e. no query reads rows an earlier, longer sequence left behind."""
+    n_layers, budget, _, chunk = STACKS[stack]
+    rows = mesh_device.shape[0]
+    longest = -(-max(REPEATED_LENGTHS) // PREFILL_CHUNK) * PREFILL_CHUNK
+    os.environ.setdefault("HF_MODEL", "Qwen/Qwen3.8-Flash-Next")
+    args = Qwen38FlashNextModelArgs(mesh_device, max_batch_size=1, max_seq_len=longest + PREFILL_CHUNK)
+    args.moe_num_experts = N_EXPERTS
+    cfg = ref.text_config(num_experts=N_EXPERTS, ngram_vocab_size_base=ref.TEST_NGRAM_VOCAB_BASE, indexer_budget=budget)
+    hf_model = ref.causal_lm(cfg, n_layers)
+    model = Qwen38FlashNextModel(
+        mesh_device,
+        args,
+        StateDictCheckpoint(ref.state_dict(hf_model)),
+        n_layers=n_layers,
+        text_config=cfg,
+        indexer_cfg=replace(IndexerConfig.from_args(args), budget=budget),
+        prefill_chunk=chunk,
+    )
+
+    for i, prompt_len in enumerate(REPEATED_LENGTHS):
+        padded = -(-prompt_len // PREFILL_CHUNK) * PREFILL_CHUNK
+        g = torch.Generator().manual_seed(1000 + i)
+        tokens = torch.randint(0, cfg.vocab_size, (rows, prompt_len + DECODE_STEPS), generator=g)
+        reference = ref.run_causal_lm(hf_model, tokens)
+        prompt = torch.zeros(rows, padded, dtype=torch.long)
+        prompt[:, :prompt_len] = tokens[:, :prompt_len]
+
+        what = f"{stack} sequence {i} ({prompt_len} tokens)"
+        logits = model.prefill(prompt, last_only=False, valid_len=prompt_len)
+        assert model.position == prompt_len
+        _assert_rows_pcc(logits[:, :prompt_len], reference[:, :prompt_len], f"{what} prefill logits")
+        for step in range(DECODE_STEPS):
+            t = prompt_len + step
+            _assert_rows_pcc(model.decode(tokens[:, t]), reference[:, t], f"{what} decode {step} logits")
+    print(f"{stack} ({n_layers} layers): sequences of {REPEATED_LENGTHS} tokens on one model match HF")
 
 
 def _assert_window(actual, expected, what, top1=True, min_pcc=REAL_MEDIAN_PCC):

@@ -66,19 +66,20 @@ class Qwen38Attention(TPAttention):
             self.kv_cache = SparseKVCache(self.mesh, self.args.max_seq_len, self.HD)
         self.indexer.reset_state(self.args.max_seq_len)
 
-    def forward_prefill(self, x, cos_tt, sin_tt, valid_len=None, rope_offset=0):
-        """Prefill of a new sequence with QSA. x [1,1,S,dim] replicated on the row; cos/sin [1,1,S,rope_dim].
-        valid_len: the first valid_len tokens are real, the rest right padding (causal, so the real outputs do not
-        see it); decode continues at valid_len, overwriting the padding's KV cache rows before it attends to them.
+    def forward_prefill(self, x, cos_tt, sin_tt, valid_len=None, start=0, rope_offset=0):
+        """Prefill with QSA of the tokens at positions start .. start + S - 1. x [1,1,S,dim] replicated on the row;
+        cos/sin [1,1,S,rope_dim] at those positions. start 0 begins a new sequence; a later chunk (start a multiple
+        of 128, where the previous chunk ended) also attends to the earlier rows of the KV cache.
+        valid_len: the first valid_len of the S tokens are real, the rest right padding (the sequence's last chunk;
+        causal, so the real outputs do not see it); decode continues at start + valid_len, overwriting the padding's
+        KV cache rows before it attends to them.
         rope_offset: RoPE position of the first token, when cos / sin start there (Qwen38QSAIndexer.forward_prefill);
         the caches stay indexed from 0, and decode passes cur_pos and pos as cache indices."""
         tw, NH, NKV = self.tw, self.NH, self.NKV
         S = x.shape[-2]
         if self.kv_cache is None:
             self.reset_state()
-        indices = self.indexer.forward_prefill(
-            x, cos_tt, sin_tt, valid_len, rope_offset=rope_offset
-        )  # [1, 1, S, width]
+        indices = self.indexer.forward_prefill(x, cos_tt, sin_tt, valid_len, start=start, rope_offset=rope_offset)
 
         qg, kp, vp = self._qkv(x)
         q, gate_flat, k, v = self._make_heads(qg, kp, vp, S)
@@ -88,10 +89,10 @@ class Qwen38Attention(TPAttention):
         q = apply_partial_rope_prefill(q, cos_tt, sin_tt, NH, self.rope_dim)
         k = apply_partial_rope_prefill(k, cos_tt, sin_tt, NKV, self.rope_dim)
 
-        self.kv_cache.write(k, v, 0)
+        self.kv_cache.write(k, v, start)
         ttnn.deallocate(k)
         ttnn.deallocate(v)
-        attn = self._attend(q, indices, S)
+        attn = self._attend(q, indices, start + S)
         ttnn.deallocate(q)
         ttnn.deallocate(indices)
 

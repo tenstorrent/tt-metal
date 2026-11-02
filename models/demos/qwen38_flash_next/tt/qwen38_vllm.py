@@ -10,11 +10,17 @@ until the model can prefill and decode rows independently this serves a single r
 The model keeps its own per-row state (GDN recurrent / conv state, attention KV, PLE context), so the paged KV cache
 and page tables vLLM passes in are accepted but unused, as in qwen36_vllm. Prompts are right-padded to a multiple of
 PREFILL_CHUNK and prefilled with valid_len = the prompt length, so the model keeps the padding out of the prompt's
-logits and of its decode state, and decode continues at vLLM's own positions.
+logits and of its decode state, and decode continues at vLLM's own positions. The model prefills long prompts in
+chunks itself (one vLLM call, no supports_chunked_prefill).
 
-Serve with --max_num_seqs 1 and --max-model-len <= MAX_MODEL_LEN (no --data_parallel_size), on MESH_DEVICE="(8,4)"
-with the FABRIC_2D_TORUS_XY fabric and l1_small_size GDN_CONV1D_L1_SMALL_SIZE.
+Context: up to the positions of the served RoPE, i.e. 1,048,576 with the YaRN --hf-overrides of the serving spec
+(262,144 without them). vLLM's hf_config (overrides applied) goes to the model args, so the model runs the served
+RoPE. The model's caches cover --max-model-len rounded up to a multiple of PREFILL_CHUNK (the padded prefill).
+
+Serve with --max_num_seqs 1 (no --data_parallel_size), on MESH_DEVICE="(8,4)" with the FABRIC_2D_TORUS_XY fabric and
+l1_small_size GDN_CONV1D_L1_SMALL_SIZE.
 """
+
 import os
 
 import torch
@@ -22,15 +28,24 @@ from loguru import logger
 
 from models.demos.qwen38_flash_next.tt.model import PREFILL_CHUNK, Qwen38FlashNextModel
 from models.demos.qwen38_flash_next.tt.model_config import DEFAULT_HF_MODEL, Qwen38FlashNextModelArgs
+from models.demos.qwen38_flash_next.tt.rope import RopeConfig
 
 MESH_SHAPE = (8, 4)
-# Model-side context: QSA is dense, i.e. exact full attention, up to the indexer budget.
-MAX_SEQ_LEN = 2048
-# The right padding of the prompt is overwritten by decode, so it takes none of that context.
-MAX_MODEL_LEN = MAX_SEQ_LEN
 
 
-def check_serving_config(mesh_shape, max_batch_size, max_seq_len, tt_data_parallel):
+def served_max_position(hf_config):
+    """Positions the served RoPE covers (YaRN: original x factor), as Qwen38FlashNextModelArgs checks them."""
+    text_config = hf_config.get_text_config()
+    return RopeConfig.from_text_config(text_config).max_position or text_config.max_position_embeddings
+
+
+def model_seq_len(max_model_len):
+    """The model's max_seq_len for vLLM's max_model_len: the right-padded prefill of the longest prompt fits (the
+    padding is overwritten by decode, so it takes no context)."""
+    return -(-max_model_len // PREFILL_CHUNK) * PREFILL_CHUNK
+
+
+def check_serving_config(mesh_shape, max_batch_size, max_seq_len, tt_data_parallel, max_position):
     """Reject the vLLM settings this wrapper cannot serve, before any weights load."""
     if tuple(mesh_shape) != MESH_SHAPE:
         raise ValueError(
@@ -42,18 +57,19 @@ def check_serving_config(mesh_shape, max_batch_size, max_seq_len, tt_data_parall
             f"independently: use --max_num_seqs 1 and no --data_parallel_size (got max_num_seqs={max_batch_size}, "
             f"data parallel={tt_data_parallel})"
         )
-    if max_seq_len > MAX_MODEL_LEN:
+    if max_seq_len > max_position:
         raise ValueError(
-            f"--max-model-len {max_seq_len} > {MAX_MODEL_LEN}: attention is exact up to {MAX_SEQ_LEN} tokens "
-            "(QSA indexer budget)"
+            f"--max-model-len {max_seq_len} > {max_position} positions of the served RoPE; contexts beyond 262,144 "
+            "need the YaRN --hf-overrides"
         )
 
 
 class Qwen38FlashNextForCausalLM:
     """vLLM-compatible wrapper for Qwen3.8-Flash-Next (text only), one request at a time."""
 
-    # Nothing is enabled yet: no lane DP (one request), no chunked prefill (prefill starts every sequence at 0),
-    # no async decode or prefix caching (GDN state), host sampling.
+    # The model owns its RoPE: text only, so the M-RoPE deltas are 0 and the plugin neither expects them from prefill
+    # nor passes them to decode. Nothing else is enabled yet: no lane DP (one request), no vLLM chunked prefill (the
+    # model chunks a prompt itself, from position 0), no async decode or prefix caching (GDN state), host sampling.
     model_capabilities = {
         "supports_tt_lane_dp": False,
         "supports_chunked_prefill": False,
@@ -61,7 +77,7 @@ class Qwen38FlashNextForCausalLM:
         "supports_prefix_caching": False,
         "supports_sample_on_device": False,
         "supports_topk_logprobs": False,
-        "supports_model_owned_rope_deltas": False,
+        "supports_model_owned_rope_deltas": True,
     }
 
     def __init__(self, model, pad_token_id, **kwargs):
@@ -70,18 +86,22 @@ class Qwen38FlashNextForCausalLM:
         self.pad_token_id = pad_token_id
 
     @classmethod
-    def get_max_tokens_all_users(cls, max_model_len=None, max_num_seqs=None, **kwargs):
+    def get_max_tokens_all_users(cls, max_model_len, max_num_seqs=None, **kwargs):
         """vLLM's paged KV pool only has to cover the one request; the model keeps its own state."""
-        return int(max_model_len or MAX_MODEL_LEN) * int(max_num_seqs or 1)
+        return int(max_model_len) * int(max_num_seqs or 1)
 
     @classmethod
     def initialize_vllm_model(
         cls, hf_config, mesh_device, max_batch_size, max_seq_len, tt_data_parallel=1, optimizations=None, **kwargs
     ):
-        check_serving_config(mesh_device.shape, max_batch_size, max_seq_len, tt_data_parallel)
+        max_position = served_max_position(hf_config)
+        check_serving_config(mesh_device.shape, max_batch_size, max_seq_len, tt_data_parallel, max_position)
         os.environ.setdefault("HF_MODEL", getattr(hf_config, "_name_or_path", None) or DEFAULT_HF_MODEL)
-        # max_batch_size counts users per mesh row; the 8 rows run the same request.
-        args = Qwen38FlashNextModelArgs(mesh_device, max_batch_size=1, max_seq_len=MAX_SEQ_LEN)
+        # max_batch_size counts users per mesh row; the 8 rows run the same request. hf_config carries the served
+        # RoPE (--hf-overrides), which replaces config.json's.
+        args = Qwen38FlashNextModelArgs(
+            mesh_device, max_batch_size=1, max_seq_len=model_seq_len(max_seq_len), hf_config=hf_config
+        )
         model = Qwen38FlashNextModel(mesh_device, args, args.checkpoint(), cache_dir=args.weight_cache_path())
 
         from transformers import AutoTokenizer
@@ -95,8 +115,8 @@ class Qwen38FlashNextForCausalLM:
         return []
 
     def prefill_forward(self, tokens, page_table, kv_cache, prompt_lens, start_pos=None, empty_slots=None, **kwargs):
-        """Start the request on every row. tokens [1, T] (right-padded by vLLM to the batch) -> ([1, 1, vocab] logits
-        of the last prompt token, [1] zero M-RoPE deltas: text only, and the model applies its own positions)."""
+        """Start the request on every row. tokens [1, T] (right-padded by vLLM to the batch) -> [1, 1, vocab] logits
+        of the last prompt token (no M-RoPE deltas: the model owns its RoPE, see model_capabilities)."""
         if tokens.shape[0] != 1:
             raise ValueError(f"one request at a time (--max_num_seqs 1), got a prefill of {tokens.shape[0]}")
         if start_pos is not None and int(torch.as_tensor(start_pos).reshape(-1)[0]) != 0:
@@ -107,7 +127,7 @@ class Qwen38FlashNextForCausalLM:
         rows[:, :length] = tokens[0, :length].to(torch.long)
         logits = self.model.prefill(rows, valid_len=length)
         logger.info(f"Prefilled {length} tokens (right-padded to {padded}) on all {self.model.rows} rows")
-        return logits[:1].unsqueeze(1), torch.zeros(1, dtype=torch.long)
+        return logits[:1].unsqueeze(1)
 
     def decode_forward(self, tokens, start_pos, page_table=None, kv_cache=None, **kwargs):
         """One step of the request. tokens [1] or [1, 1] (the token at start_pos) -> [1, 1, vocab] logits."""

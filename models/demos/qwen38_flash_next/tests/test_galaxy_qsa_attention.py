@@ -110,6 +110,58 @@ def test_qsa_attention_prefill_matches_hf(mesh_device, budget, seq_len):
 @torch.no_grad()
 @parametrize_galaxy()
 @pytest.mark.parametrize(
+    "budget, seq_len, chunk",
+    [
+        # 384 by 128: the indexer turns on in the third chunk (query 259 is the first above the budget).
+        pytest.param(256, 384, 128, id="budget256-384-by-128"),
+        # The real budget: the third chunk crosses it, the fourth is all sparse; a short padded last chunk.
+        _real_budget(2048, 4096, 1024, id="budget2048-4096-by-1024"),
+        _real_budget(2048, 2070, 1024, id="budget2048-2070-by-1024"),
+    ],
+)
+def test_qsa_attention_chunked_prefill_matches_hf(mesh_device, budget, seq_len, chunk):
+    """Chunked prefill: each chunk writes its KV rows at its start and attends to every earlier row its indexer
+    selects. The chunks' outputs together must match the HF attention over the whole prompt, with its own selection
+    and with the device indexer's (a standalone indexer fed the same chunks)."""
+    os.environ.setdefault("HF_MODEL", "Qwen/Qwen3.8-Flash-Next")
+    max_seq_len = -(-seq_len // 128) * 128
+    args = Qwen38FlashNextModelArgs(mesh_device, max_batch_size=1, max_seq_len=max_seq_len)
+    cfg = ref.text_config(indexer_budget=budget)
+    hf_attn = ref.attention(cfg)
+    sd = ref.state_dict(hf_attn)
+    indexer_cfg = replace(IndexerConfig.from_args(args), budget=budget)
+    attn = Qwen38Attention(mesh_device, args, sd, TT_CCL(mesh_device), indexer_cfg=indexer_cfg)
+    attn.reset_state()
+    indexer_sd = {name.removeprefix("indexer."): w for name, w in sd.items() if name.startswith("indexer.")}
+    probe = Qwen38QSAIndexer(mesh_device, indexer_cfg, indexer_sd)
+    probe.reset_state(max_seq_len)
+
+    rows = mesh_device.shape[0]
+    g = torch.Generator().manual_seed(2)
+    x = torch.randn(rows, seq_len, args.dim, generator=g).to(torch.bfloat16)
+    what = f"budget={budget} T={seq_len} in chunks of {chunk}"
+    outs, kept = [], []
+    for start in range(0, seq_len, chunk):
+        end = min(start + chunk, seq_len)
+        cos, sin = args.rope_tables.prefill(mesh_device, end - start, start=start)
+        x_tt = to_rows(mesh_device, x[:, None, start:end])
+        outs.append(per_device(mesh_device, attn.forward_prefill(x_tt, cos, sin, start=start)))
+        indices = probe.forward_prefill(x_tt, cos, sin, start=start)
+        kept.append(_device_kept(mesh_device, indices, seq_len, f"{what}, chunk {start}")[:, 0])  # [rows, N, T]
+    out = torch.cat(outs, dim=2)  # [rows, cols, T, H]
+    kept = torch.cat(kept, dim=1)  # [rows, T, T]
+
+    hf = ref.run_attention(hf_attn, cfg, x)
+    worst = assert_rows_match(out, hf, PCC, f"attention vs HF {what}")
+    print(f"QSA attention {what}: device vs HF (its own indexer), worst chip PCC {worst:.6f}")
+    same = torch.stack([ref.run_attention_with_selection(hf_attn, cfg, x[r : r + 1], kept[r])[0] for r in range(rows)])
+    worst = assert_rows_match(out, same, PCC, f"attention vs HF with the device selection {what}")
+    print(f"QSA attention {what}: device vs HF with the device selection, worst chip PCC {worst:.6f}")
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize(
     "budget, prefill_len, steps, max_seq_len",
     [
         # The indexer turns on during decode: position 259 is the first to see 65 > 64 complete blocks.

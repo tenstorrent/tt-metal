@@ -21,10 +21,14 @@ Layout (data parallel over the 8 mesh rows, TP 4 over the columns):
 - the decoder layers are the Task 13 Qwen38FlashNextDecoderLayer, the final mixer a HyperConnection without
   injection.
 
+Prefill is chunked: the prompt goes through the layers prefill_chunk tokens at a time, each chunk continuing the
+GDN, attention and PLE state of the previous one, so its memory per pass does not grow with the prompt. The attention
+layers run QSA sparse attention (each query attends to at most indexer_budget + 3 tokens; the indexer scores a chunk's
+queries against every earlier block in bounded groups).
+
 Bring-up limits: every row prefills the same number of tokens (a multiple of the GDN chunk, 128, of which the
 first valid_len are real and the rest right padding) and then decodes in lockstep, so all rows share one position.
-The attention layers run QSA sparse attention (each query attends to at most indexer_budget + 3 tokens); its prefill
-block scores are T x T / 4 per chip, so very long prompts need chunked prefill (not implemented).
+Each mesh row keeps its own full-length caches (max_seq_len positions).
 """
 
 from pathlib import Path
@@ -42,6 +46,9 @@ from models.tt_transformers.tt.ccl import TT_CCL
 
 # GDN prefill runs in chunks of this many tokens.
 PREFILL_CHUNK = 128
+# A prompt goes through the layers in chunks of at most this many tokens (chunked prefill): the whole-prompt pass runs
+# out of L1 in the GDN conv1d above ~3K tokens, and the MoE's per-call DRAM grows with the tokens.
+PREFILL_CHUNK_TOKENS = 2048
 
 # lm_head: bfp8 weights, fp32 accumulation over the hidden dim.
 COMPUTE_LM_HEAD = ttnn.types.BlackholeComputeKernelConfig(
@@ -50,15 +57,28 @@ COMPUTE_LM_HEAD = ttnn.types.BlackholeComputeKernelConfig(
 
 
 class Qwen38FlashNextModel:
-    def __init__(self, mesh, args, checkpoint, n_layers=None, cache_dir=None, text_config=None, indexer_cfg=None):
+    def __init__(
+        self,
+        mesh,
+        args,
+        checkpoint,
+        n_layers=None,
+        cache_dir=None,
+        text_config=None,
+        indexer_cfg=None,
+        prefill_chunk=PREFILL_CHUNK_TOKENS,
+    ):
         """checkpoint: Qwen4ExpCheckpoint (lazy safetensors) or StateDictCheckpoint (tests), read through
         .layer(i), .globals() and .ngram_table(). n_layers: the first n decoder layers (all when None).
         cache_dir: device-weight cache root (args.weight_cache_path()), None to always convert from the
         checkpoint (random-weight tests). text_config: HF text config for the n-gram hashing (default: the
         checkpoint's; tests pass their shrunk n-gram vocabulary). indexer_cfg: QSA indexer config of the attention
-        layers (default: the model's; tests lower the budget)."""
+        layers (default: the model's; tests lower the budget). prefill_chunk: tokens per prefill pass (a multiple
+        of PREFILL_CHUNK)."""
+        assert prefill_chunk > 0 and prefill_chunk % PREFILL_CHUNK == 0, f"prefill_chunk {prefill_chunk}"
         self.mesh = mesh
         self.args = args
+        self.prefill_chunk = prefill_chunk
         self.rows, self.cols = mesh.shape
         self.n_layers = checkpoint.num_layers if n_layers is None else n_layers
         assert (
@@ -173,7 +193,7 @@ class Qwen38FlashNextModel:
         ttnn.deallocate(logits)
         return out.reshape(self.rows, -1, self.vocab).float()
 
-    def _run_layers(self, h, mode, tokens, position=None, valid_len=None, **rope):
+    def _run_layers(self, h, mode, tokens, position=None, valid_len=None, start=0, **rope):
         for layer in self.layers:
             ple_ids = tokens if layer.ple is not None else None
             out = layer.forward(
@@ -183,6 +203,7 @@ class Qwen38FlashNextModel:
                 ple_input_ids=ple_ids,
                 chunk_size=PREFILL_CHUNK,
                 valid_len=valid_len,
+                start=start,
                 **rope,
             )
             ttnn.deallocate(h)
@@ -193,7 +214,9 @@ class Qwen38FlashNextModel:
         """Prefill a new sequence on every row. tokens [rows, T] host ids, T a multiple of PREFILL_CHUNK
         -> host logits [rows, vocab] of the last real token, or [rows, T, vocab] with last_only=False.
         valid_len: the prompt is tokens[:, :valid_len], right-padded to T (None: all T are real). The padding stays
-        out of the real tokens' outputs and of the decode state, and decode continues at position valid_len."""
+        out of the real tokens' outputs and of the decode state, and decode continues at position valid_len.
+        The prompt goes through the layers in chunks of prefill_chunk tokens, each continuing the state the previous
+        one left (GDN recurrent / conv state, attention KV and indexer key caches, PLE n-gram context)."""
         tokens = torch.as_tensor(tokens)
         assert tokens.dim() == 2, f"prefill tokens must be [rows, T], got shape {tuple(tokens.shape)}"
         assert tokens.shape[0] == self.rows, f"one prompt per mesh row: {tokens.shape[0]} != {self.rows}"
@@ -204,26 +227,37 @@ class Qwen38FlashNextModel:
         assert t - PREFILL_CHUNK < n <= t, f"valid_len {n} of a {t}-token prefill: pad by less than a chunk"
         assert t <= self.args.max_seq_len, f"prefill length {t} > max_seq_len {self.args.max_seq_len}"
         assert n < self.args.max_seq_len, f"prompt length {n} >= max_seq_len {self.args.max_seq_len}"
-        # GDN takes its trace-safe full-chunk path when nothing is padded.
-        valid_len = n if n < t else None
-        # Clears every layer and sets position 0: until this pass completes, decode refuses to run.
+        # Clears every layer and sets position 0: until the last chunk completes, decode refuses to run.
         self.reset_state()
+        logits = []
+        for start in range(0, t, self.prefill_chunk):
+            end = min(start + self.prefill_chunk, t)
+            # Only the last chunk holds padding; GDN takes its trace-safe full-chunk path when nothing is padded.
+            chunk_valid = n - start if end == t and n < t else None
+            h = self._prefill_chunk(tokens[:, start:end], start, chunk_valid)
+            if last_only and end < t:
+                ttnn.deallocate(h)
+                continue
+            if last_only:
+                last = ttnn.slice(h, (0, 0, n - start - 1, 0), (1, 1, n - start, h.shape[-1]))
+                ttnn.deallocate(h)
+                h = last
+            logits.append(self._logits(h))
+            ttnn.deallocate(h)
+        self.position = n
+        return logits[-1][:, -1] if last_only else torch.cat(logits, dim=1)
+
+    def _prefill_chunk(self, tokens, start, valid_len=None):
+        """The tokens [rows, N] at positions start .. start + N - 1 through every layer -> residual [1, 1, N, 4H].
+        valid_len: the first valid_len of the N tokens are real, the rest right padding (the last chunk only)."""
         rope = {}
         if self.has_attention:
-            rope["cos"], rope["sin"] = self.args.rope_tables.prefill(self.mesh, t)
+            rope["cos"], rope["sin"] = self.args.rope_tables.prefill(self.mesh, tokens.shape[1], start=start)
         try:
-            h = self._run_layers(self._embed(tokens), "prefill", tokens, valid_len=valid_len, **rope)
+            return self._run_layers(self._embed(tokens), "prefill", tokens, valid_len=valid_len, start=start, **rope)
         finally:
             for r in rope.values():
                 ttnn.deallocate(r)
-        if last_only:
-            last = ttnn.slice(h, (0, 0, n - 1, 0), (1, 1, n, h.shape[-1]))
-            ttnn.deallocate(h)
-            h = last
-        logits = self._logits(h)
-        ttnn.deallocate(h)
-        self.position = n
-        return logits[:, -1] if last_only else logits
 
     def decode(self, tokens):
         """One decode step on every row. tokens [rows] host ids (the token at self.position)

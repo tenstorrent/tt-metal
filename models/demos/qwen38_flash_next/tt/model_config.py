@@ -12,6 +12,7 @@ Qwen36ModelArgs parses applies unchanged. On top of it this class:
 """
 import functools
 import os
+from collections import OrderedDict
 from pathlib import Path
 
 from loguru import logger
@@ -103,6 +104,12 @@ class Qwen38FlashNextModelArgs(Qwen36ModelArgs):
         """cos / sin of every position below max_seq_len, built on first use and shared by all layers. Rounded up to
         whole 128-position tiles of QSA blocks: the indexer also rotates the padding blocks of a padded prefill."""
         return RopeTables(self.rope, -(-self.max_seq_len // 128) * 128)
+
+    @functools.cached_property
+    def qsa_tail_rows(self):
+        """Device store of the QSA indexers' prefill tail rows, shared by the attention layers of one model (see
+        IndexerConfig.tails)."""
+        return OrderedDict()
 
     def _set_hf_params(self, checkpoint_dir):
         register_qwen4_exp_config()

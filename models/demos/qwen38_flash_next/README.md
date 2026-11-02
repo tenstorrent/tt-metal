@@ -4,7 +4,7 @@
 
 Qwen3.8-Flash-Next (`model_type: qwen4_exp`) is a hybrid Gated DeltaNet / gated full-attention model with a 512-expert sparse MoE in every layer. On top of the Qwen3.5/3.6 skeleton it adds four parallel residual streams (hyper-connections), a hashed n-gram embedding injected in one layer (PLE), a sparse-attention indexer (QSA) on the full-attention layers, and a sigmoid GDN output gate. This directory implements text-only inference on a Blackhole Galaxy (32 × P150) with TT-NN, reusing the GDN and attention blocks of [`models/demos/blackhole/qwen36`](../blackhole/qwen36).
 
-**Status: bring-up in progress.** The building blocks below are implemented and tested against the HF reference. The full model and the demo run end to end on a Galaxy with the real checkpoint (48 layers); performance is not tuned yet and the serving integration is not done yet.
+**Status: bring-up in progress.** The building blocks below are implemented and tested against the HF reference. The full model and the demo run end to end on a Galaxy with the real checkpoint (48 layers); performance is not tuned yet. The vLLM wrapper serves one request at a time and is host-tested only; long contexts rely on the chunked prefill, which matches HF on hardware with random weights (up to 4096 tokens in chunks) but has not yet run the real checkpoint above ~3K tokens.
 
 ## Variants
 
@@ -34,7 +34,7 @@ No CI configuration yet. The tests below pass with random weights, the block tes
 | Attention + QSA, prefill (budget 256: 64, 384 tokens) [^budget] | 8×4 | PCC ≥ 0.999 vs HF |
 | Attention + QSA, decode (budget 256: 256+5, 384+4) [^budget] | 8×4 | PCC ≥ 0.9998 vs HF given the device's selection [^sel] |
 | Attention + QSA, decode at the real budget (2176+4, also with a 4096-position KV cache) | 8×4 | PCC ≥ 0.99 vs HF given the device's selection [^sel]; hardware only [^attn] |
-| QSA decode mask through SDPA decode (random / sink + recent masks, 2688-16384 positions, caches longer than the sequence) | 1×1 | PCC ≥ 0.99 vs torch; hardware only [^sdpa-inf] |
+| Attention + QSA with YaRN, prefill + 8 decode steps at positions up to 1,048,575 | 8×4 | PCC ≥ 0.99 vs HF [^sel]; plain RoPE fails the same checks; hardware only [^attn] |
 
 ## Code Support Matrix
 
@@ -52,18 +52,19 @@ Legend: 🟢 fully supported · 🟡 supported with known issues / limitations �
 | N-gram embedding + PLE | 🟡 [^ple] |
 | Decoder layer (PLE + hyper-connections + GDN / attention + MoE) | 🟡 [^layer] |
 | QSA sparse-attention indexer, prefill and decode | 🟡 [^qsa-limits] |
-| YaRN 1M context | 🔴 |
-| Full model + generator (prefill, batched decode) | 🟡 [^model] |
+| YaRN 1M context | 🟡 [^yarn] |
+| Full model + generator (chunked prefill, batched decode) | 🟡 [^model] |
 | Demo script | 🟡 [^model] |
-| vLLM serving | 🔴 |
+| vLLM serving | 🟡 [^vllm] |
 
 [^attn]: Implemented; not testable on the simulator: the SDPA kernel packs with L1 accumulation in its softmax row reductions regardless of the compute config, which ttsim does not model (`Disable_pack_zero_flags`). The attention tests are skipped there.
 [^layer]: `tt/decoder_layer.py` (`Qwen38FlashNextDecoderLayer`). Attention layers are `Qwen38Attention` (gated attention + QSA indexer) [^qsa-limits].
 [^ple]: One user per mesh row (`max_batch_size` 1). Tested inside the decoder layer (layer 1), with a small random n-gram table instead of the real one.
-[^model]: `tt/model.py` (`Qwen38FlashNextModel`), `tt/generator.py`, `demo/demo.py`. One user per mesh row (8); every row prefills the same length, a multiple of 128 (the demo left-pads, unmasked), then decodes in lockstep; greedy sampling on the host; no tracing or paging. Above 2048 tokens the attention layers run QSA sparse attention (`--max-seq-len` in the demo); the full 48-layer model has been run on hardware with 2688-token prompts and a 3072-position cache (the demo answers questions about facts at the start of the context correctly).
+[^model]: `tt/model.py` (`Qwen38FlashNextModel`), `tt/generator.py`, `demo/demo.py`. One user per mesh row (8); every row prefills the same length, a multiple of 128 (the demo left-pads, unmasked), then decodes in lockstep; greedy sampling on the host; no tracing or paging. The prompt goes through the layers in chunks of `prefill_chunk` (2048) tokens (see [Chunked prefill and memory](#chunked-prefill-and-memory-1m-context)); chunked prefill matches HF on hardware with random weights (4096 tokens in chunks of 1024, padded prompts included), not yet with the real checkpoint. Before it, the whole prompt went through each layer at once and the full 48-layer model ran on hardware up to 3072 tokens (above ~3K the GDN conv1d runs out of L1).
 [^qsa]: The qwen36 `TPAttention` has no QSA indexer, which is exact for contexts up to 2048 tokens (the indexer keeps every token below its budget). `tt/attention.py` (`Qwen38Attention`) adds it.
-[^qsa-limits]: Validated on hardware (SDPA with the QSA mask: the attention tests at the real budget, the first layers of the real checkpoint against HF at 2176 tokens, and the 48-layer demo at 2688 tokens) and on the simulator, where attention is computed from plain ops because ttsim cannot run the SDPA kernel. Decode keeps one user per mesh row and uses the internal (non-paged) KV caches. With a mask, SDPA decode reads the whole KV cache (it ignores the position), so decode cost grows with `--max-seq-len`, not with the sequence. The prefill mask is T × T, so very long prefills need chunking.
-[^sdpa-inf]: SDPA decode returns zeros when runs of its 128-position k-chunks are entirely `-inf` (past the position when the KV cache is longer than the sequence, or long dropped spans), so the decode mask uses the most negative finite bf16 (`DECODE_MASKED` in `tt/qsa_indexer.py`). `test_qsa_decode_mask_through_sdpa_decode` keeps the `-inf` cases as strict xfails, to notice a kernel fix.
+[^qsa-limits]: Sparse attention (`ttnn.transformer.sparse_sdpa` over the indexer's token indices) is validated on hardware: the indexer and attention tests at the real budget, YaRN positions up to 1,048,575, and the model `cycle` stacks. On the simulator, attention is computed from plain ops (the indices as a dense host mask) because ttsim cannot run the kernel. Decode keeps one user per mesh row in the internal (non-paged) KV caches and runs `sparse_sdpa` on a single core (work is split by query token). A prefill chunk continues the key caches (`start`); its block scores are computed in groups of queries bounded by `SCORE_BYTES`.
+[^yarn]: Static YaRN from the served config (see [YaRN](#yarn-1m-context)); validated per layer on hardware up to position 1,048,575. Full-model runs above ~3K tokens need the chunked prefill, not yet run with the real checkpoint. Open: which YaRN correction range the GPU references use (HF or vLLM 0.24).
+[^vllm]: `tt/qwen38_vllm.py` (`Qwen38FlashNextForCausalLM`), registered by vllm-tt-plugin for `Qwen4ExpForConditionalGeneration`; one request at a time (copied to all 8 mesh rows), host sampling, no tracing. See [vLLM serving](#vllm-serving). Host-tested only.
 [^sel]: A top-k selection is only defined up to ties (with random weights relu zeroes many block scores), so the selection is checked against the fp32 HF block scores: no block is kept or dropped against them by more than 1% of the top score (bf16).
 [^budget]: Attention over the real 2048-token budget does not finish on the 32-chip simulator, so these tests lower the indexer budget to 256 on both HF and the device; the real-budget cases are kept for hardware.
 
@@ -84,6 +85,7 @@ Legend: 🟢 fully supported · 🟡 supported with known issues / limitations �
 ```bash
 pytest models/demos/qwen38_flash_next/tests/test_weight_loading.py
 pytest models/demos/qwen38_flash_next/tests/test_rope_yarn.py
+pytest models/demos/qwen38_flash_next/tests/test_vllm_wrapper.py models/demos/qwen38_flash_next/tests/test_qwen4_exp_config.py
 ```
 
 ### Block tests on a Blackhole Galaxy (8×4)
@@ -99,7 +101,7 @@ pytest models/demos/qwen38_flash_next/tests/test_galaxy_decoder_layer.py
 
 ### Model test and demo on a Blackhole Galaxy (8×4)
 
-`test_galaxy_model.py::test_model_matches_hf` compares a bounded stack with random weights against HF `Qwen4ExpForCausalLM` (logits of every prefill token and of `QWEN38_DECODE_STEPS` decode steps, per mesh row): `gdn_ple` (layers 0-2, also on the simulator), `cycle` (layers 0-3, with the attention layer) and `cycle_qsa` (layers 0-3, QSA budget lowered to 256 on both sides and a 384-token prefill, so the attention layer is sparse) [^budget]. `test_model_real_weights_matches_hf` compares the first layers of the real checkpoint with HF after a 128-token prefill (`dense`) and a 2176-token one (`qsa`, above the real 2048-token budget). `test_model_real_weights` runs the real checkpoint at `HF_MODEL` (opt-in, ~360 GB): decode from carried state must reproduce the prefill logits, and the full 48-layer model must reach a perplexity below 20 on English prose.
+`test_galaxy_model.py::test_model_matches_hf` compares a bounded stack with random weights against HF `Qwen4ExpForCausalLM` (logits of every prefill token and of `QWEN38_DECODE_STEPS` decode steps, per mesh row): `gdn_ple` (layers 0-2, also on the simulator), `cycle` (layers 0-3, with the attention layer) and `cycle_qsa` (layers 0-3, QSA budget lowered to 256 on both sides and a 384-token prefill, so the attention layer is sparse) [^budget], and the chunked prefill: `cycle_qsa_chunked` (the same in chunks of 128) and `cycle_chunked` (a 4096-token prefill at the real budget in chunks of 1024; the last prefill token and the decode steps are compared). `test_model_real_weights_matches_hf` compares the first layers of the real checkpoint with HF after a 128-token prefill (`dense`) and a 2176-token one (`qsa`, above the real 2048-token budget). `test_model_real_weights` runs the real checkpoint at `HF_MODEL` (opt-in, ~360 GB): decode from carried state must reproduce the prefill logits, and the full 48-layer model must reach a perplexity below 20 on English prose.
 
 ```bash
 pytest models/demos/qwen38_flash_next/tests/test_galaxy_model.py -k matches_hf
@@ -163,6 +165,39 @@ pytest models/demos/qwen38_flash_next/tests/test_galaxy_rope_yarn.py   # RoPE op
 pytest models/demos/qwen38_flash_next/tests/test_galaxy_qsa_attention.py -k yarn   # one attention layer, long positions
 ```
 
+### Chunked prefill and memory (1M context)
+
+`Qwen38FlashNextModel.prefill` sends the prompt through the layers `prefill_chunk` tokens at a time (default 2048, `PREFILL_CHUNK_TOKENS`), each chunk continuing the state of the previous one: GDN recurrent and conv state (qwen36's cross-chunk carry), the attention KV cache and indexer key caches (written at the chunk's `start`), and the PLE n-gram context and conv history. Only the last chunk produces logits. Per pass, memory then depends on the chunk, not on the prompt.
+
+```bash
+pytest models/demos/qwen38_flash_next/tests/test_qsa_indexer.py -k chunk
+pytest models/demos/qwen38_flash_next/tests/test_galaxy_qsa_attention.py -k chunked
+pytest models/demos/qwen38_flash_next/tests/test_galaxy_model.py -k chunked
+```
+
+Per-chip DRAM, measured on the Galaxy with the real checkpoint (`perf/bench.py`, 8 users, bf16 caches; after a run, so prefill transients are not included):
+
+| | DRAM per chip |
+|---|---|
+| Total | 31.8 GiB |
+| After loading the weights | 6.6 GiB |
+| With the caches for `max_seq_len` 65,792 | 8.05 GiB (+1.44 GiB, ~23 KiB per position) |
+| Extrapolated to `max_seq_len` 1,048,576 | ~29.6 GiB (+~23 GiB of caches) |
+
+The breakdown below is estimated from the tensor shapes; the measurement is ~45% above it, so the extra (allocator padding, per-chunk buffers kept on device) is still to be identified:
+
+| | Per token | One 1M user per mesh row |
+|---|---|---|
+| Sparse KV cache, 12 layers × `[V \| K]` bf16 row (512 values: one KV head per chip) | 12 KiB | 12 GiB |
+| Indexer key cache + pooled block cache, 12 layers, bf16 | 3.75 KiB | 3.75 GiB |
+| Prefill transients at a 2048-token chunk (MoE expert outputs ~1.3 GB, one indexer score group ≤ 512 MB plus its mask and bf16 copies, padded `sparse_sdpa` queries 64 MB) | — | ~3 GB |
+
+The caches are allocated for `max_seq_len` whatever the prompt length, so a 1M `max_seq_len` takes ~16 GiB per chip from the start by this estimate, ~23 GiB as measured. That leaves ~2 GiB per chip, less than the ~3 GB of prefill transients estimated below, so one 1M user per mesh row (8 in total) may not fit as it is today. It does not fit 32 users × 1M (the serving spec's 33,554,432-token pool): the 2 KV heads of 12 layers take 24 KiB per token in bf16 and the indexer keys 3.75 KiB, ~888 GiB in all, more than the ~805 GiB free on the 32 chips; today each KV head is also held twice in a mesh row and the indexer keys four times. With fp8 KV (`sparse_sdpa`'s `FP8_E4M3`), one copy of each KV head and the users spread over all 32 chips (one user per chip, or each user's sequence split across chips), the pool is ~504 GiB, ~15.75 GiB per chip (bfp8 indexer keys: ~450 GiB).
+
+### vLLM serving
+
+vllm-tt-plugin registers `Qwen4ExpForConditionalGeneration` to `tt/qwen38_vllm.py` (`Qwen38FlashNextForCausalLM`); the serving spec is tt-inference-server's `qwen4_exp` impl on `BLACKHOLE_GALAXY` (`FABRIC_2D_TORUS_XY`). `initialize_vllm_model` passes vLLM's `hf_config` (with the YaRN `--hf-overrides`) to the model args, so the model runs the served RoPE, and accepts `--max-model-len` up to the positions of that RoPE (1,048,576). The model owns its RoPE (`supports_model_owned_rope_deltas`): it is text only, so there are no M-RoPE deltas, and `prefill_forward` returns logits only. A prompt is right-padded to a multiple of 128 and prefilled with `valid_len` (the padding sits in the last chunk and stays out of the logits and the decode state), in chunks inside one `prefill_forward` call (no `supports_chunked_prefill`). One request at a time: run with `--max_num_seqs 1`; the spec's `max_concurrency: 32` needs per-row sequences (lane DP) and the memory layout above first.
+
 ### End-to-end benchmark
 
 [`perf/`](perf/README.md) runs the reproducible benchmark: a timing matrix (input length × batch × trace) with warm-up and repetitions, a Tracy profile split by module, an accuracy guard against a golden file, and op counts on the simulator.
@@ -177,7 +212,7 @@ pytest models/demos/qwen38_flash_next/tests/test_galaxy_qsa_attention.py -k yarn
   - GDN output gate `sigmoid` (`output_gate_type`).
   - 24 query / 2 KV heads, head dim 256, partial RoPE (0.25) with text-only M-RoPE, plain or YaRN (`tt/rope.py`: one host table of every position, sliced per prefill / decode step; the YaRN attention scaling is baked into cos / sin). KV heads are replicated to one per TP device.
   - MoE: 512 experts, top-10, softmax router with renormalised weights, sigmoid-gated shared expert.
-  - QSA on the full-attention layers (`tt/qsa_indexer.py`, `tt/attention.py`): keys mean-pooled into blocks of 4, each query keeps its 512 best-scoring complete blocks plus its partial tail block (2048-token budget); a query that sees at most 512 complete blocks keeps every token. The indexer emits each query's token indices, and attention gathers only those rows of the KV cache (`tt/sparse_kv_cache.py`, `ttnn.transformer.sparse_sdpa`; rows stored as `[V | K]`, query heads padded to 32) in prefill and decode; decode caches the pooled block keys. Block scores are `[T, T/4]` in prefill, so prompts are bounded until chunked prefill.
+  - QSA on the full-attention layers (`tt/qsa_indexer.py`, `tt/attention.py`): keys mean-pooled into blocks of 4, each query keeps its 512 best-scoring complete blocks plus its partial tail block (2048-token budget); a query that sees at most 512 complete blocks keeps every token. The indexer emits each query's token indices, and attention gathers only those rows of the KV cache (`tt/sparse_kv_cache.py`, `ttnn.transformer.sparse_sdpa`; rows stored as `[V | K]`, query heads padded to 32) in prefill and decode; decode caches the pooled block keys. A prefill chunk scores its queries against every block so far in groups whose fp32 scores stay below `SCORE_BYTES` (512 MB), so no prefill buffer grows with the square of the prompt.
 - **Tests:** compare every chip's output against the official HF `qwen4_exp` modules (`tests/hf_reference.py`) with seeded bf16 random weights. Each mesh row gets its own input.
 
 ## Notes

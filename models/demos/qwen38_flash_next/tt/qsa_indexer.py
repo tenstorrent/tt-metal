@@ -7,7 +7,9 @@ key blocks it can see (blocks of compress_ratio tokens, aligned at position 0) p
 At or below the budget every visible token is kept.
 
 Prefill: the blocks are the same for every query (0..3, 4..7, ...), so the pooled block keys are computed
-once and all [T, T / ratio] block scores come from one matmul (HF loops over the queries).
+once and the block scores of a group of queries against every block come from one matmul (HF loops over the queries).
+The groups keep the scores bounded (SCORE_BYTES) however long the sequence is. A chunked prefill passes each chunk's
+start: the chunk's blocks go into the key caches and its queries score every block cached so far.
 
 Layout: the indexer is small (2560 -> 640 projection), so its weights are replicated and every device
 computes the selection of its own row's sequence; no CCL.
@@ -29,7 +31,7 @@ returns one mask row over the cache positions (or None below the budget).
 """
 
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import torch
@@ -49,6 +51,11 @@ SENTINEL = 0xFFFFFFFF
 INDEX_CHUNK = 128
 # Block-key RoPE tables kept on device between prefills (one per prefill length / offset).
 ROPE_CACHE_SIZE = 4
+# Upper bound of one group's fp32 prefill block scores (all heads): long sequences score the queries in groups of rows.
+SCORE_BYTES = 512 << 20
+# Prefill tail rows kept on device, shared by the layers of a model (IndexerConfig.tails): the current chunk's, plus a
+# few prefill lengths for repeated prefills.
+SHARED_TAILS = 4
 
 
 @dataclass(frozen=True)
@@ -60,6 +67,10 @@ class IndexerConfig:
     compress_ratio: int  # tokens per key block (4)
     rope: RopeTables  # the attention's tables (plain or YaRN), rotating the leading rope.dim (64) dims of each head
     eps: float
+    # Prefill tail rows on device, (t0, t1, ratio, width) -> uint32 [1, 1, t1 - t0, width]. They depend on the positions
+    # only, so the layers of a model share them (from_args takes one store per ModelArgs): every attention layer
+    # prefills the same chunk, and one upload serves all of them.
+    tails: OrderedDict = field(default_factory=OrderedDict, compare=False, repr=False)
 
     @property
     def block_topk(self):
@@ -91,6 +102,7 @@ class IndexerConfig:
             compress_ratio=text.indexer_compress_ratio,
             rope=args.rope_tables,
             eps=text.rms_norm_eps,
+            tails=args.qsa_tail_rows,
         )
 
 
@@ -108,6 +120,28 @@ def tail_rows(t0, t1, ratio, width):
     t = torch.arange(t0, t1)[:, None]
     tok = (t + 1) // ratio * ratio + torch.arange(width)[None]
     return torch.where(tok <= t, tok, SENTINEL)
+
+
+def group_rows(n_heads, n_blocks):
+    """Queries per score group: the most whose fp32 scores over all heads ([n_heads * rows, n_blocks]) fit in
+    SCORE_BYTES, in whole tiles (at least one)."""
+    rows = SCORE_BYTES // (4 * n_heads * n_blocks) // ttnn.TILE_SIZE * ttnn.TILE_SIZE
+    return max(ttnn.TILE_SIZE, rows)
+
+
+def score_groups(start, first, end, padded, rows):
+    """Query groups of a sparse prefill chunk (the chunk's queries start .. end - 1, padded to `padded` rows from start;
+    the sparse ones first .. end - 1), at most `rows` (a multiple of the tile height) queries each.
+    -> [(a, b, lo, hi)]: q rows a .. b - 1 of the chunk (tile aligned) are scored, of which the queries lo .. hi - 1
+    (absolute positions, rows lo - start - a .. hi - start - a of the scores) are kept; together the groups keep every
+    sparse query once, in order."""
+    tile = ttnn.TILE_SIZE
+    assert rows % tile == 0 and padded % tile == 0, f"rows {rows}, padded {padded}"
+    groups = []
+    for a in range((first - start) // tile * tile, end - start, rows):
+        b = min(a + rows, padded)
+        groups.append((a, b, max(start + a, first), min(start + b, end)))
+    return groups
 
 
 def kept_tokens(indices, n_keys):
@@ -146,7 +180,7 @@ class Qwen38QSAIndexer:
         self.k_norm = put(sd["k_layernorm.weight"].float().add(1.0).reshape(1, 1, 1, -1), "k_layernorm.weight.plus1")
         self._rope = OrderedDict()  # (start, stop, step) -> (cos, sin), see _rope_at
         self._dense = None  # index rows of the dense queries (causal_rows), uploaded once
-        self._tails = {}  # T -> tail index rows of its sparse prefill queries
+        self._last_tokens = None  # last token of every block, fp32 [1, 1, 1, n], see _block_last_tokens
         # Decode state (reset_state): raw token keys [1, 1, S, head_dim] and pooled block keys
         # [1, 1, S / ratio, head_dim] of the sequence so far, and the next position. The caches are indexed from 0;
         # cache index i is at RoPE position rope_offset + i (see forward_prefill).
@@ -155,24 +189,29 @@ class Qwen38QSAIndexer:
         self._rope_offset = 0
 
     def reset_state(self, max_seq_len):
-        """New sequence with decode: allocate the key caches for up to max_seq_len tokens. Without it the indexer
-        is prefill-only (no caches are kept)."""
+        """New sequence with decode: key caches for up to max_seq_len tokens. Without it the indexer is prefill-only
+        (no caches are kept). The caches are allocated on device once per size and kept across sequences: a query
+        only reads cache rows its own sequence has written (prefill writes before scoring, decode reads up to its
+        position), so rows left from an earlier sequence are never seen."""
         c = self.cfg
         align = c.compress_ratio * ttnn.TILE_SIZE
         S = -(-max_seq_len // align) * align
 
         def zeros(rows):
-            return ttnn.from_torch(
-                torch.zeros(1, 1, rows, c.head_dim),
+            return ttnn.zeros(
+                (1, 1, rows, c.head_dim),
                 dtype=ttnn.bfloat16,
                 layout=ttnn.TILE_LAYOUT,
                 device=self.mesh,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
             )
 
-        self._key_cache = zeros(S)
-        self._block_cache = zeros(S // c.compress_ratio)
+        if self._key_cache is None or self._key_cache.shape[-2] != S:
+            for cache in (self._key_cache, self._block_cache):
+                if cache is not None:
+                    ttnn.deallocate(cache)
+            self._key_cache = zeros(S)
+            self._block_cache = zeros(S // c.compress_ratio)
         self._max_seq_len = max_seq_len  # the sequence limit; the caches are rounded up to whole tiles of blocks
         self._pos = 0
         self._rope_offset = 0
@@ -324,80 +363,147 @@ class Qwen38QSAIndexer:
         ttnn.deallocate(block_tokens)
         return out
 
-    def forward_prefill(self, x, cos, sin, valid_len=None, rope_offset=0):
-        """x [1, 1, T, H] TILE, cos/sin [1, 1, T, rope_dim] (the attention's prefill tables)
-        -> index rows uint32 [1, 1, T, index_width] (module docstring).
+    def forward_prefill(self, x, cos, sin, valid_len=None, start=0, rope_offset=0):
+        """x [1, 1, T, H] TILE: the tokens at positions start .. start + T - 1; cos/sin [1, 1, T, rope_dim] (the
+        attention's prefill tables at those positions) -> index rows uint32 [1, 1, T, index_width] (module docstring).
         After reset_state it also fills the key caches for decode.
-        valid_len: the first valid_len tokens are real, the rest right padding. Queries never see later tokens, so
-        the real rows are unchanged; decode continues at valid_len and overwrites the padding's cached keys before
-        pooling any block that contains them.
-        rope_offset: RoPE position of the first token (cos / sin must be the rows from there), as HF with position ids
-        offset .. offset + T - 1 and no earlier tokens; decode continues from it. Tests use it to check RoPE at
-        positions far beyond T; the caches stay indexed from 0. Must be a multiple of compress_ratio, so that the
-        blocks are the same as HF's."""
+        valid_len: the first valid_len of the T tokens are real, the rest right padding (the sequence's last chunk).
+        Queries never see later tokens, so the real rows are unchanged; decode continues at start + valid_len and
+        overwrites the padding's cached keys before pooling any block that contains them.
+        start: chunked prefill. A chunk at start > 0 continues the sequence in the key caches (the previous chunk
+        ended at start), so its queries also see the earlier blocks; start must be a multiple of
+        compress_ratio * TILE_SIZE (128), the caches' tile offset.
+        rope_offset: RoPE position of the first token of the sequence (start 0 only; cos / sin must be the rows from
+        there), as HF with position ids offset .. offset + T - 1 and no earlier tokens; decode continues from it. Tests
+        use it to check RoPE at positions far beyond T; the caches stay indexed from 0. Must be a multiple of
+        compress_ratio, so that the blocks are the same as HF's."""
         c = self.cfg
         T = x.shape[-2]
-        sparse = T // c.compress_ratio > c.block_topk
+        end = start + T
+        sparse = end // c.compress_ratio > c.block_topk
+        align = c.compress_ratio * ttnn.TILE_SIZE
         assert rope_offset % c.compress_ratio == 0, f"rope_offset {rope_offset} is not a multiple of the block size"
+        if start:
+            assert self._key_cache is not None, "a prefill chunk at start > 0 needs reset_state (the key caches)"
+            assert start % align == 0, f"chunk start {start} is not a multiple of {align}"
+            assert start == self._pos, f"chunk start {start} does not continue the sequence at {self._pos}"
+            assert rope_offset == 0, "rope_offset is set by the sequence's first chunk"
+        else:
+            self._rope_offset = rope_offset
         if self._key_cache is not None:
-            assert T <= self._max_seq_len, f"prefill of {T} tokens exceeds max_seq_len {self._max_seq_len}"
+            assert end <= self._max_seq_len, f"prefill to {end} tokens exceeds max_seq_len {self._max_seq_len}"
         assert valid_len is None or 0 < valid_len <= T, f"valid_len {valid_len} for a prefill of {T} tokens"
-        self._pos = T if valid_len is None else valid_len
-        self._rope_offset = rope_offset
+        self._pos = end if valid_len is None else start + valid_len
         if not sparse and self._key_cache is None:
             return self._dense_indices(0, T)  # every query keeps every token
 
         # The blocks must fill whole tiles: pad T up to a multiple of ratio * TILE_SIZE. Queries never see later
         # tokens, so the padding changes no real query's selection; only the real queries get index rows.
-        align = c.compress_ratio * ttnn.TILE_SIZE
         T_pad = -(-T // align) * align
         if T_pad != T:
             x, cos, sin = (ttnn.pad(t, ((0, 0), (0, 0), (0, T_pad - T), (0, 0)), value=0.0) for t in (x, cos, sin))
-        return self._forward_aligned(x, cos, sin, T, sparse)
+        return self._forward_aligned(x, cos, sin, start, T, sparse)
 
-    def _forward_aligned(self, x, cos, sin, T, sparse):
-        """x / cos / sin padded to T_pad rows; T real queries -> index rows [1, 1, T, index_width]."""
+    def _forward_aligned(self, x, cos, sin, start, T, sparse):
+        """x / cos / sin padded to T_pad rows; T real queries from position start -> index rows
+        [1, 1, T, index_width]."""
         c = self.cfg
         T_pad = x.shape[-2]
+        end = start + T
         q_raw, k = self._project(x)
-        block_k = self._block_keys(k)
+        block_k = self._block_keys(k, start=start, cache_rope=start == 0)
         if self._key_cache is not None:
-            # Padding rows past the real tokens are overwritten by decode before any query sees them.
-            assert T <= self._key_cache.shape[-2], f"prefill of {T} tokens exceeds the reset_state length"
-            ttnn.fill_cache(self._key_cache, k, 0)
-            ttnn.fill_cache(self._block_cache, block_k, 0)
+            # Padding rows past the real tokens are overwritten by the next chunk or decode before any query sees them.
+            assert end <= self._key_cache.shape[-2], f"prefill to {end} tokens exceeds the reset_state length"
+            ttnn.fill_cache(self._key_cache, k, 0, update_idx=start)
+            ttnn.fill_cache(self._block_cache, block_k, 0, update_idx=start // c.compress_ratio)
         ttnn.deallocate(k)
         if not sparse:
             ttnn.deallocate(q_raw)
             ttnn.deallocate(block_k)
-            return self._dense_indices(0, T)
+            return self._dense_indices(start, end)
         q = self._queries(q_raw, cos, sin)
         ttnn.deallocate(q_raw)
-        scores = self._block_scores(q, block_k)  # [1, 1, T_pad, T_pad / ratio]
-        ttnn.deallocate(q)
-        ttnn.deallocate(block_k)
+        # Candidate blocks: every block up to the chunk's end (earlier chunks' from the cache).
+        n_blocks = (start + T_pad) // c.compress_ratio
+        if start:
+            ttnn.deallocate(block_k)
+            block_k = ttnn.slice(self._block_cache, (0, 0, 0, 0), (1, 1, n_blocks, c.head_dim))
 
-        # The sparse queries D .. T - 1 pick among the blocks they see complete: block b (tokens ratio*b ..
-        # ratio*b + ratio-1) is a candidate for query t iff ratio*b + ratio-1 <= t. Built on device from two iotas.
+        # The sparse queries max(start, D) .. end - 1 pick among the blocks they see complete.
         D = c.dense_rows
-        n_blocks = T_pad // c.compress_ratio
-        rows = ttnn.slice(scores, (0, 0, D, 0), (1, 1, T, n_blocks))
-        ttnn.deallocate(scores)
-        last_token = self._put_float(c.compress_ratio * torch.arange(n_blocks) + c.compress_ratio - 1, (1, 1, 1, -1))
-        query = self._put_float(torch.arange(D, T), (1, 1, -1, 1))
-        unseen = ttnn.gt(last_token, query)
-        ttnn.deallocate(last_token)
-        ttnn.deallocate(query)
-        candidates = ttnn.where(unseen, float("-inf"), rows)
-        ttnn.deallocate(unseen)
-        ttnn.deallocate(rows)
-        sparse_rows = self._sparse_indices(self._block_tokens(candidates), self._prefill_tails(T))
-        ttnn.deallocate(candidates)
-        dense_rows = self._dense_indices(0, D)
+        first = max(start, D)
+        tokens = self._sparse_block_tokens(q, block_k, start, first, end)
+        ttnn.deallocate(q)
+        if start == 0 or n_blocks < self._block_cache.shape[-2]:  # a full-size slice may alias the cache: keep it
+            ttnn.deallocate(block_k)
+        sparse_rows = self._sparse_indices(tokens, self._prefill_tails(first, end))
+        if first == start:
+            return sparse_rows
+        dense_rows = self._dense_indices(start, D)
         out = ttnn.concat([dense_rows, sparse_rows], dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(dense_rows)
         ttnn.deallocate(sparse_rows)
         return out
+
+    def _sparse_block_tokens(self, q, block_k, start, first, end):
+        """Block selection of the queries first .. end - 1. q [1, n_heads, T_pad, head_dim] the chunk's queries (from
+        position start), block_k [1, 1, n_blocks, head_dim] every block up to the chunk's end
+        -> uint32 ROW_MAJOR [1, 1, end - first, budget].
+
+        Block b (tokens ratio*b .. ratio*b + ratio-1) is a candidate for query t iff ratio*b + ratio-1 <= t, built on
+        device from two iotas. The scores take the queries in groups of rows, so that the fp32 scores of a group
+        ([n_heads * rows, n_blocks]) stay below SCORE_BYTES however long the sequence is."""
+        c = self.cfg
+        n_blocks = block_k.shape[-2]
+        rows = group_rows(c.n_heads, n_blocks)
+        last_token = self._block_last_tokens(n_blocks)
+        parts = []
+        for a, b, lo, hi in score_groups(start, first, end, q.shape[-2], rows):
+            # A slice over a whole tensor may return that tensor itself: slice (and free) only a part.
+            whole_q = (a, b) == (0, q.shape[-2])
+            q_rows = q if whole_q else ttnn.slice(q, (0, 0, a, 0), (1, c.n_heads, b, c.head_dim))
+            scores = self._block_scores(q_rows, block_k)  # [1, 1, b - a, n_blocks]
+            if not whole_q:
+                ttnn.deallocate(q_rows)
+            if (lo - start - a, hi - start - a) == (0, b - a):
+                kept = scores
+            else:
+                kept = ttnn.slice(scores, (0, 0, lo - start - a, 0), (1, 1, hi - start - a, n_blocks))
+                ttnn.deallocate(scores)
+            query = self._put_float(torch.arange(lo, hi), (1, 1, -1, 1))
+            unseen = ttnn.gt(last_token, query)
+            ttnn.deallocate(query)
+            candidates = ttnn.where(unseen, float("-inf"), kept)
+            ttnn.deallocate(unseen)
+            ttnn.deallocate(kept)
+            parts.append(self._block_tokens(candidates))
+            ttnn.deallocate(candidates)
+        if last_token is not self._last_tokens:
+            ttnn.deallocate(last_token)
+        if len(parts) == 1:
+            return parts[0]
+        out = ttnn.concat(parts, dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        for p in parts:
+            ttnn.deallocate(p)
+        return out
+
+    def _block_last_tokens(self, n_blocks):
+        """Last token of blocks 0 .. n_blocks - 1 (ratio * b + ratio - 1), fp32 [1, 1, 1, n_blocks]. The positions do
+        not depend on the sequence: they are uploaded once, for every block the key caches can hold (or the longest
+        prefill so far without them), and sliced per call; the caller frees a slice, never the table itself."""
+        c = self.cfg
+        held = 0 if self._last_tokens is None else self._last_tokens.shape[-1]
+        if n_blocks > held:
+            if self._last_tokens is not None:
+                ttnn.deallocate(self._last_tokens)
+            size = n_blocks if self._block_cache is None else max(n_blocks, self._block_cache.shape[-2])
+            last = c.compress_ratio * torch.arange(size) + c.compress_ratio - 1
+            self._last_tokens = self._put_float(last, (1, 1, 1, -1))
+            held = size
+        if n_blocks == held:
+            return self._last_tokens
+        return ttnn.slice(self._last_tokens, (0, 0, 0, 0), (1, 1, 1, n_blocks))
 
     def _put_float(self, values, shape):
         """Small fp32 TILE constant (positions are exact in fp32 below 2^24)."""
@@ -410,13 +516,20 @@ class Qwen38QSAIndexer:
             mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
         )
 
-    def _prefill_tails(self, T):
-        """Tail index rows of the sparse prefill queries dense_rows .. T - 1, kept per T (a few prefill lengths)."""
+    def _prefill_tails(self, t0, t1):
+        """Tail index rows of the sparse prefill queries t0 .. t1 - 1, from the store the model's layers share
+        (IndexerConfig.tails). The store owns them: callers never free them."""
         c = self.cfg
-        if T not in self._tails:
-            width = c.index_width - c.budget
-            self._tails[T] = self._put_indices(tail_rows(c.dense_rows, T, c.compress_ratio, width))
-        return self._tails[T]
+        width = c.index_width - c.budget
+        key = (t0, t1, c.compress_ratio, width)
+        store = c.tails
+        if key in store:
+            store.move_to_end(key)
+            return store[key]
+        store[key] = self._put_indices(tail_rows(t0, t1, c.compress_ratio, width))
+        while len(store) > SHARED_TAILS:
+            ttnn.deallocate(store.popitem(last=False)[1])
+        return store[key]
 
     def forward_decode(self, x, pos=None):
         """One new token per call, at the next position p (after forward_prefill or earlier decode steps).
