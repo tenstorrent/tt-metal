@@ -21,3 +21,10 @@ main's tt_py_test_utils_common imports ttnn.comparison (main #59638), and python
 Next step once the check is fixed: in this worktree / branch, `ttp push --own --detach` (publishes onto ttp/ltx23-main-pr,
 fast-forward of 2981ef5d2a9), then `gh pr edit 60209 --repo tenstorrent/tt-metal --body-file tt-project/t581/pr60209-body.md`,
 then confirm CI started on the new head. Keep the PR in draft.
+
+## 2026-11-02 02:00 PST (#584)
+- ls-remote before push: origin main 3c8681218b0 (unchanged), ttp/ltx23-main-pr 2981ef5d2a9 (unchanged). No new merge needed.
+- `ttp push --own --detach` from worktree t584: push checks passed (LTX unit tests 27 passed), pushed 2981ef5d2a9..8320e547935 onto origin ttp/ltx23-main-pr (fast-forward).
+- pr60209-body.md: merge section names head 8320e547935 / merge 1dafeee87fd; checks line adds the 27 LTX unit tests. `gh pr edit 60209 --body-file` applied. PR still draft (isDraft true), head 8320e547935.
+- CI started on 8320e547935 (pre-commit, find-changed-files etc. pending). No review comments, issue comments or reviews on the PR.
+- Next: wait for CI, fix any failure (readiness work only); then the ask carrying the PR URL for the user's yes to leave draft.

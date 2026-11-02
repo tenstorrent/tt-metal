@@ -16,7 +16,7 @@ The two mp4 export gains (AAC encode overlapped with the video encode, x264 ultr
 2ddbdbc5788 added a default-on mel-VAE decode trace and 2981ef5d2a9 reverts it: it saved only about 2 ms.
 
 ### Merge with main 3c8681218b0 (2026-11-02)
-`git merge origin/main` (a merge commit, no rebase). There were no textual conflicts. Main changed four of this PR's files in that time, all mechanical, and git kept both sides:
+Head 8320e547935: merge commit 1dafeee87fd (`git merge origin/main`, no rebase) plus one test-stub fix. There were no textual conflicts. Main changed four of this PR's files in that time, all mechanical, and git kept both sides:
 - `rotary_embedding_llama` device op: main's `buffer() != nullptr` -> `is_allocated()` (#62567) sits next to this PR's `active_cores_only` check.
 - `rotary_embedding_llama` program factory: `range_args` now holds `ArgValue` (#62552). `test_rope_active_core_source.py` compiles that factory code against small stubs, so it gets one line, `using ArgValue = uint32_t;`. Without it the test fails to compile.
 - `dit_fused_distributed_rmsnorm` reader and writer kernels: main's header split (#61991) and compute-API shim removal (#57797). This PR's added kernel code uses none of the removed APIs.
@@ -80,7 +80,7 @@ this PR, broker job 427:
 Excluding the Encoder row: main 7.86 s vs this PR 7.61 s. Gen #1 moved the same way (10.78 -> 10.51 s). Before the rebase, at full AICLK (1350 MHz), main 80b1cd689d0 jobs 210/214 vs this PR job 213 gave 5.96 / 6.00 s vs 5.77 s without the Encoder row.
 
 ### Checks
-- On the merged head (CPU only): `test_rope_active_core_source.py`, `test_ltx_seeded_noise.py`, `test_ltx_stage_prompts.py` and `test_ltx_export_latency.py` pass (22 tests). pre-commit passes on all changed files, `git diff --check` is clean and the changed .py files compile. CI builds the C++ changes.
+- On the merged head (CPU only): `test_rope_active_core_source.py`, `test_ltx_seeded_noise.py`, `test_ltx_stage_prompts.py` and `test_ltx_export_latency.py` pass (22 tests), and the LTX unit tests in `models/tt_dit/tests/unit/test_ltx_*.py` pass (27 tests). pre-commit passes on all changed files, `git diff --check` is clean and the changed .py files compile. CI builds the C++ changes.
 - Before the merge: C++ build of this branch on blx01 passed, and the e2e test above passed in both arms.
 
 🤖 Generated with [Claude Code](https://claude.com/claude-code)
