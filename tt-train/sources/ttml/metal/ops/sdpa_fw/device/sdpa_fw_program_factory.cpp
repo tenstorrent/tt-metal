@@ -260,6 +260,9 @@ tt::tt_metal::ProgramDescriptor describe_program(
     // slots, number at most num_cores: 120 * 4 * 6 tiles = 11 MiB at D=128 with 4-row items, scaling with
     // the rows of an item, and less in practice (the default picks need about 60 slots). Shapes with
     // enough items per core cut nothing and own none. The scratch is DRAM whatever the inputs' placement.
+    // Allocating it per call instead would need the output specs to run the chunk pick and the scheduler on
+    // every launch (the slot count is the schedule's) and a third return tensor through the op; the knob
+    // doc points workloads with many distinct shapes to max_pieces = 1 meanwhile.
     if (split_units) {
         const auto precise_data_format = tt::DataFormat::Float32;
         const uint32_t precise_tile_bytes = tt::tile_size(precise_data_format);
