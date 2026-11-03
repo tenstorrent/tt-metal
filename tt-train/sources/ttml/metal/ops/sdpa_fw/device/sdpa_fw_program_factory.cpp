@@ -45,14 +45,7 @@ constexpr uint32_t kReaderKernel = 0U;
 constexpr uint32_t kWriterKernel = 1U;
 constexpr uint32_t kComputeKernel = 2U;
 
-// Split units: a sender's running state goes out through c_18 to its scratch slot, a merger's partials
-// come in through c_17; c_19 holds the partial's rescale factor while it is folded in.
-constexpr auto kPartialInCbIndex = tt::CBIndex::c_17;
-constexpr auto kPartialOutCbIndex = tt::CBIndex::c_18;
-constexpr auto kPartialAlphaCbIndex = tt::CBIndex::c_19;
-
 const std::string kSplitUnitsDefKey = "SPLIT_UNITS";
-
 const std::string kReturnIntermediates = "RETURN_INTERMEDIATES";
 const std::string kUseAttnMaskDefKey = "USE_ATTN_MASK";
 const std::string kCausalMaskDefKey = "CAUSAL_MASK";
@@ -244,10 +237,9 @@ tt::tt_metal::ProgramDescriptor describe_program(
     // -------------------------------------------------------------------------
 
     // Depths and formats come from the CB plan in sdpa_fw_config.cpp, the same table l1_bytes summed when
-    // resolve_chunks checked the L1 budget. The mask, gate and intermediates CBs are only created when the
-    // config uses them (depth 0 otherwise).
-    const SDPAForwardCbTiles cb_depths = cb_tiles(shape, plan.chunks, split_units);
-    for (const SDPAForwardCb& cb : cb_plan(cb_depths)) {
+    // resolve_chunks checked the L1 budget. The mask, gate, intermediates and split-unit CBs are only
+    // created when the config uses them (depth 0 otherwise).
+    for (const SDPAForwardCb& cb : cb_plan(cb_tiles(shape, plan.chunks, split_units))) {
         if (cb.tiles > 0U) {
             desc.cbs.push_back(make_cb_descriptor(all_cores, cb.index, cb.format, tt::tile_size(cb.format), cb.tiles));
         }
@@ -264,14 +256,6 @@ tt::tt_metal::ProgramDescriptor describe_program(
     // every launch (the slot count is the schedule's) and a third return tensor through the op; the knob
     // doc points workloads with many distinct shapes to max_pieces = 1 meanwhile.
     if (split_units) {
-        const auto precise_data_format = tt::DataFormat::Float32;
-        const uint32_t precise_tile_bytes = tt::tile_size(precise_data_format);
-        desc.cbs.push_back(make_cb_descriptor(
-            all_cores, kPartialInCbIndex, precise_data_format, precise_tile_bytes, cb_depths.partial));
-        desc.cbs.push_back(make_cb_descriptor(
-            all_cores, kPartialOutCbIndex, precise_data_format, precise_tile_bytes, cb_depths.partial));
-        desc.cbs.push_back(make_cb_descriptor(
-            all_cores, kPartialAlphaCbIndex, precise_data_format, precise_tile_bytes, cb_depths.alpha));
         const uint32_t partial_rows = schedule.num_slots * rows;
         scratch = ttnn::create_device_tensor(
             tt::tt_metal::TensorSpec(
@@ -296,7 +280,6 @@ tt::tt_metal::ProgramDescriptor describe_program(
             semaphore_ids[i] = i;
         }
     }
-
     // -------------------------------------------------------------------------
     // 3) Create reader/writer kernels
     // -------------------------------------------------------------------------
