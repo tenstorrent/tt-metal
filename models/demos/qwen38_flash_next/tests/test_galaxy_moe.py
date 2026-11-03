@@ -8,12 +8,14 @@ The expert choice is checked on its own (test_moe_router_selects_hf_experts): bf
 logits tie within rounding, so the MoE output check routes the HF block to the experts the device chose.
 """
 
+import dataclasses
+
 import pytest
 import torch
 
 import ttnn
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
-from models.demos.qwen38_flash_next.tests.galaxy import assert_rows_match, parametrize_galaxy, per_device, to_rows
+from models.demos.qwen38_flash_next.tests.galaxy import assert_rows_match, parametrize_galaxy, pcc, per_device, to_rows
 from models.demos.qwen38_flash_next.tt.moe import MoEConfig, Qwen38MoE
 from models.demos.qwen38_flash_next.tt.sparse_moe import (
     SPARSE_MIN_TOKENS_PER_ROW,
@@ -59,6 +61,12 @@ MOE_CASES = [
     pytest.param(64, 2048, id="E64-prefill2048"),
     pytest.param(512, 2048, id="E512-prefill2048"),
 ]
+FUSED_SHARED_CASES = [
+    pytest.param(False, id="composed-shared"),
+    pytest.param(True, id="fused-shared"),
+]
+# Fused vs separate shared expert: gate / up keep their bf8_b weights, only the scale logit drops from bf16 to bf8_b.
+FUSED_SHARED_MIN_PCC = 0.999
 
 
 def _setup(
@@ -69,6 +77,7 @@ def _setup(
     sparse_prefill=False,
     skew_to_experts=None,
     multicore_router=False,
+    fused_shared_expert=False,
 ):
     rows = mesh_device.shape[0]
     cfg = ref.text_config(num_experts=n_experts)
@@ -86,6 +95,7 @@ def _setup(
             norm_topk_prob=cfg.norm_topk_prob,
             sparse_prefill=sparse_prefill,
             multicore_router=multicore_router,
+            fused_shared_expert=fused_shared_expert,
         ),
         ref.state_dict(hf_moe),
     )
@@ -235,10 +245,13 @@ def test_moe_router_selects_hf_experts(mesh_device, n_experts, tokens, multicore
 
 @torch.no_grad()
 @parametrize_galaxy()
+@pytest.mark.parametrize("fused_shared_expert", FUSED_SHARED_CASES)
 @pytest.mark.parametrize("multicore_router", ROUTER_CASES)
 @pytest.mark.parametrize("n_experts,tokens", MOE_CASES)
-def test_moe_block_matches_hf(mesh_device, n_experts, tokens, multicore_router):
-    cfg, hf_moe, moe, x, x_tt = _setup(mesh_device, n_experts, tokens, multicore_router=multicore_router)
+def test_moe_block_matches_hf(mesh_device, n_experts, tokens, multicore_router, fused_shared_expert):
+    cfg, hf_moe, moe, x, x_tt = _setup(
+        mesh_device, n_experts, tokens, multicore_router=multicore_router, fused_shared_expert=fused_shared_expert
+    )
     idx_tt, _ = moe.route(x_tt)
     idx = per_device(mesh_device, ttnn.typecast(idx_tt, ttnn.uint32)).long()
     out = per_device(mesh_device, moe.forward(x_tt))  # [rows, cols, N, H]
@@ -246,6 +259,26 @@ def test_moe_block_matches_hf(mesh_device, n_experts, tokens, multicore_router):
     # Columns of a row route identically (same replicated input and weights); use column 0's choice.
     reference = torch.stack([ref.run_moe(hf_moe, x[r], indices=idx[r, 0]) for r in range(rows)])
     assert_rows_match(out, reference, 0.99, f"MoE E={n_experts} N={tokens}")
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize("tokens", [1, 32, 128], ids=["decode", "decode32", "prefill128"])
+def test_fused_shared_expert_matches_composed(mesh_device, tokens):
+    """Shared expert as one linear over [gate | up | scale | 0], sliced, vs the three separate linears: every chip's
+    own TP partial, same weights and input."""
+    _, hf_moe, composed, _, x_tt = _setup(mesh_device, 64, tokens)
+    fused = Qwen38MoE(mesh_device, dataclasses.replace(composed.cfg, fused_shared_expert=True), ref.state_dict(hf_moe))
+    expected = per_device(mesh_device, composed._shared_partial(x_tt))  # [rows, cols, N, H]
+    actual = per_device(mesh_device, fused._shared_partial(x_tt))
+    assert torch.isfinite(actual).all(), f"fused shared expert N={tokens}: non-finite output"
+    rows, cols = mesh_device.shape
+    worst = min((pcc(actual[r, c], expected[r, c]), r, c) for r in range(rows) for c in range(cols))
+    print(f"fused shared expert N={tokens}: worst PCC {worst[0]:.6f} on chip (row {worst[1]}, col {worst[2]})")
+    assert worst[0] >= FUSED_SHARED_MIN_PCC, (
+        f"fused shared expert N={tokens}: PCC {worst[0]:.6f} < {FUSED_SHARED_MIN_PCC} "
+        f"on chip (row {worst[1]}, col {worst[2]})"
+    )
 
 
 @torch.no_grad()
@@ -299,7 +332,8 @@ class _NoReads(dict):
 
 @torch.no_grad()
 @parametrize_galaxy()
-def test_moe_loads_weights_from_device_cache(mesh_device, tmp_path):
+@pytest.mark.parametrize("fused_shared_expert", FUSED_SHARED_CASES)
+def test_moe_loads_weights_from_device_cache(mesh_device, tmp_path, fused_shared_expert):
     n_experts, tokens = 64, 32
     cfg, hf_moe, _, x, x_tt = _setup(mesh_device, n_experts, tokens)
     moe_cfg = MoEConfig(
@@ -309,6 +343,7 @@ def test_moe_loads_weights_from_device_cache(mesh_device, tmp_path):
         inter=cfg.moe_intermediate_size,
         shared_inter=cfg.shared_expert_intermediate_size,
         norm_topk_prob=cfg.norm_topk_prob,
+        fused_shared_expert=fused_shared_expert,
     )
     first = Qwen38MoE(mesh_device, moe_cfg, ref.state_dict(hf_moe), cache_dir=tmp_path)
     cached = Qwen38MoE(mesh_device, moe_cfg, _NoReads(), cache_dir=tmp_path)
