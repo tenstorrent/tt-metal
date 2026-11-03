@@ -203,6 +203,295 @@ def test_moe_router_multicore_recovery(bh_device, n):
 
 
 @pytest.mark.parametrize("n", [32, 128])
+def test_moe_router_production_selection_perf(bh_device, n):
+    """Benchmark actual Qwen38MoE standard and multicore selection."""
+    from types import SimpleNamespace
+
+    from models.demos.qwen38_flash_next.tt.moe import Qwen38MoE
+
+    torch.manual_seed(330 + n)
+
+    logits = ttnn.from_torch(
+        torch.randn((1, 1, n, E), dtype=torch.float32),
+        dtype=ttnn.float32,
+        layout=ttnn.TILE_LAYOUT,
+        device=bh_device,
+    )
+
+    # Selection methods require cfg.top_k.
+    router = object.__new__(Qwen38MoE)
+    router.cfg = SimpleNamespace(top_k=K)
+
+    def standard():
+        return router._select_router_logits_standard(logits)
+
+    def multicore():
+        return router._select_router_logits_multicore(logits)
+
+    # Measure the standard production implementation.
+    standard_us = _measure_trace(bh_device, standard)
+
+    multicore_us = _measure_trace(bh_device, multicore)
+
+    speedup = standard_us / multicore_us
+    saving = (1.0 - multicore_us / standard_us) * 100
+
+    print(
+        f"\\nTask33 production selection N={n}, E={E}, K={K}: "
+        f"standard={standard_us:.2f} us, "
+        f"multicore={multicore_us:.2f} us, "
+        f"speedup={speedup:.3f}x, "
+        f"saving={saving:.1f}%"
+    )
+
+    assert standard_us > 0
+    assert multicore_us > 0
+
+
+@pytest.mark.parametrize("n", [32, 128])
+@pytest.mark.parametrize(
+    "scenario",
+    ["unique", "ties", "boundary_ties"],
+)
+def test_moe_router_multicore_tie_breaking(bh_device, n, scenario):
+    """Compare production TopK expert selection under BF16 ties."""
+    from types import SimpleNamespace
+
+    from models.demos.qwen38_flash_next.tt.moe import Qwen38MoE
+
+    if scenario == "unique":
+        # Construct 512 consecutive positive BF16 bit patterns.
+        bits = torch.arange(0x3F80, 0x3F80 + E, dtype=torch.int16)
+        row = bits.view(torch.bfloat16).float()
+
+        assert torch.unique(row).numel() == E
+
+    elif scenario == "ties":
+        # Multiple ties, but a unique TopK membership boundary.
+        row = torch.arange(E, dtype=torch.float32) // 4
+    else:
+        # 20 experts tied at the TopK membership boundary.
+        row = torch.zeros(E, dtype=torch.float32)
+        row[:20] = 10.0
+
+    host = row.reshape(1, 1, 1, E).expand(1, 1, n, E).contiguous()
+
+    logits = ttnn.from_torch(
+        host,
+        dtype=ttnn.float32,
+        layout=ttnn.TILE_LAYOUT,
+        device=bh_device,
+    )
+
+    router = object.__new__(Qwen38MoE)
+    router.cfg = SimpleNamespace(top_k=K)
+
+    standard_indices, standard_values = router._select_router_logits_standard(logits)
+
+    multicore_indices, multicore_values = router._select_router_logits_multicore(logits)
+
+    standard = ttnn.to_torch(standard_indices).long()
+    multicore = ttnn.to_torch(multicore_indices).long()
+
+    assert standard.shape == multicore.shape
+
+    exact = torch.equal(standard, multicore)
+
+    # Compare expert membership independently of ordering.
+    same_set = torch.equal(
+        torch.sort(standard, dim=-1).values,
+        torch.sort(multicore, dim=-1).values,
+    )
+
+    standard_scores = torch.gather(host, -1, standard)
+    multicore_scores = torch.gather(host, -1, multicore)
+
+    same_scores = torch.equal(
+        standard_scores,
+        multicore_scores,
+    )
+
+    print(
+        f"\\nTask33 ties N={n}, scenario={scenario}: "
+        f"exact={exact}, same_set={same_set}, "
+        f"same_scores={same_scores}"
+    )
+
+    if not same_scores:
+        print("\\n=== TEN-33 TOPK DIAGNOSTICS ===")
+        print("Scenario:", scenario, "N:", n)
+        print("Input first row, last 20:", host[0, 0, 0, -20:].tolist())
+        print("Standard indices:", standard[0, 0, 0].tolist())
+        print("Multicore indices:", multicore[0, 0, 0].tolist())
+        print("Standard scores:", standard_scores[0, 0, 0].tolist())
+        print("Multicore scores:", multicore_scores[0, 0, 0].tolist())
+
+        mismatch = standard_scores != multicore_scores
+        locations = mismatch.nonzero(as_tuple=False)
+        print("Number of mismatched positions:", len(locations))
+        print("First mismatches:", locations[:10].tolist())
+
+        expected = torch.topk(
+            host.to(torch.bfloat16).float(),
+            k=K,
+            dim=-1,
+            sorted=True,
+        )
+        print("PyTorch indices:", expected.indices[0, 0, 0].tolist())
+        print("PyTorch scores:", expected.values[0, 0, 0].tolist())
+        print("================================\\n")
+
+    assert same_scores, "Multicore TopK does not preserve sorted TopK scores."
+
+    if scenario == "unique":
+        assert exact, "Expert indices differ despite unique BF16 scores."
+
+    if scenario == "ties":
+        assert same_set, "Expert membership differs without boundary ties."
+
+    # For boundary_ties, different expert membership is possible.
+    # Report the difference rather than treating it as a failure.
+
+
+# ---------------------------------------------------------------------------
+# TEN-33: Three-way router selection benchmark
+# A: Standard BF16 TopK
+# B: Standard BF16 TopK + FP32 logit recovery
+# C: Multicore TopK + FP32 logit recovery
+# ---------------------------------------------------------------------------
+
+
+def _ten33_select_variant(logits, variant):
+    import ttnn
+
+    bf16 = ttnn.typecast(
+        logits,
+        ttnn.bfloat16,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+    )
+
+    if variant in ("standard_bf16", "standard_fp32"):
+        values, indices = ttnn.topk(
+            bf16,
+            k=10,
+            dim=-1,
+            largest=True,
+            sorted=True,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+        )
+        ttnn.deallocate(bf16)
+
+        if variant == "standard_bf16":
+            return indices, values
+
+        selected = ttnn.gather(
+            logits,
+            dim=-1,
+            index=indices,
+        )
+        ttnn.deallocate(values)
+        return indices, selected
+
+    if variant == "multicore_fp32":
+        row_major = ttnn.to_layout(bf16, ttnn.ROW_MAJOR_LAYOUT)
+        indices16 = ttnn.experimental.topk_large_indices(
+            row_major,
+            k=16,
+        )
+        n = int(logits.shape[-2])
+        indices10 = ttnn.slice(
+            indices16,
+            (0, 0, 0, 0),
+            (1, 1, n, 10),
+        )
+        indices_tiled = ttnn.to_layout(
+            indices10,
+            ttnn.TILE_LAYOUT,
+        )
+        selected = ttnn.gather(
+            logits,
+            dim=-1,
+            index=indices_tiled,
+        )
+        indices_u16 = ttnn.typecast(
+            indices10,
+            ttnn.uint16,
+        )
+
+        ttnn.deallocate(bf16)
+        ttnn.deallocate(row_major)
+        ttnn.deallocate(indices16)
+        ttnn.deallocate(indices_tiled)
+        ttnn.deallocate(indices10)
+        return indices_u16, selected
+
+    ttnn.deallocate(bf16)
+    raise ValueError(f"Unknown variant: {variant}")
+
+
+@pytest.mark.parametrize("n", [32, 128])
+def test_three_way_router_selection_benchmark(bh_device, n):
+    """
+    TEN-33 fair three-way selection benchmark.
+
+    A: Standard BF16 TopK
+    B: Standard BF16 TopK + FP32 gather
+    C: Multicore TopK + FP32 gather
+
+    All variants use identical logits and TTNN trace replay.
+    """
+
+    import torch
+
+    import ttnn
+
+    torch.manual_seed(33)
+
+    cpu_logits = torch.randn(
+        (1, 1, n, 512),
+        dtype=torch.float32,
+    )
+
+    logits = ttnn.from_torch(
+        cpu_logits,
+        dtype=ttnn.float32,
+        layout=ttnn.TILE_LAYOUT,
+        device=bh_device,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+    )
+
+    variants = (
+        "standard_bf16",
+        "standard_fp32",
+        "multicore_fp32",
+    )
+
+    results = {}
+
+    for variant in variants:
+
+        def select(variant=variant):
+            return _ten33_select_variant(logits, variant)
+
+        # Same trace replay timing used by existing TEN-33 tests.
+        results[variant] = _measure_trace(bh_device, select)
+
+    a = results["standard_bf16"]
+    b = results["standard_fp32"]
+    c = results["multicore_fp32"]
+
+    print(f"\\nTEN-33 TRACE three-way benchmark: " f"N={n}, E=512, K=10")
+    print(f"  standard_bf16  : {a:.2f} us")
+    print(f"  standard_fp32  : {b:.2f} us")
+    print(f"  multicore_fp32 : {c:.2f} us")
+    print(f"  FP32 recovery overhead (B-A): {b-a:+.2f} us")
+    print(f"  Multicore speedup (B/C): {b/c:.3f}x")
+    print(f"  Practical speedup (A/C): {a/c:.3f}x")
+
+    ttnn.deallocate(logits)
+
+
+@pytest.mark.parametrize("n", [32, 128])
 def test_moe_router_multicore_full_perf(bh_device, n):
     """Measure multicore TopK + Gather + softmax (K=16)."""
     from models.demos.qwen38_flash_next.tt.moe import COMPUTE_SOFTMAX_FP32

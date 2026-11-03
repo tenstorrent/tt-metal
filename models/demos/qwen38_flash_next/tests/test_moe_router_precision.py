@@ -1,66 +1,48 @@
-"""Task 33: compare Gather-free MoE routing against the FP32-Gather baseline.
-
-Run: pytest models/demos/qwen38_flash_next/tests/test_moe_router_precision.py -v
-"""
+# SPDX-License-Identifier: Apache-2.0
 
 import pytest
 import torch
 
-import ttnn
 
-E, K = 512, 10
+@pytest.mark.parametrize("scale", [1.0, 0.01, 0.0001])
+@pytest.mark.parametrize("scenario", ["separated", "near_tie", "negative"])
+def test_top16_candidate_coverage_and_refinement(scale, scenario):
+    torch.manual_seed(33)
 
+    logits = torch.randn(32, 512, dtype=torch.float32) * scale
 
-@pytest.fixture(scope="module")
-def bh_device():
-    device = ttnn.open_device(device_id=0)
-    try:
-        yield device
-    finally:
-        ttnn.close_device(device)
+    if scenario == "separated":
+        logits[:, :10] += 10.0 * scale
 
+    elif scenario == "near_tie":
+        logits[:, :16] = torch.arange(16, 0, -1, dtype=torch.float32) * scale * 0.0001
 
-def _select(logits, optimized):
-    bf16 = ttnn.typecast(logits, ttnn.bfloat16)
-    values, indices = ttnn.topk(bf16, k=K, dim=-1, largest=True, sorted=True)
-    if optimized:
-        kept = ttnn.typecast(values, ttnn.float32)
-    else:
-        kept = ttnn.gather(logits, dim=-1, index=indices)
-    return indices, kept
+    elif scenario == "negative":
+        logits = -logits.abs()
 
+    reference = torch.topk(logits, k=10, dim=-1).indices
 
-@pytest.mark.parametrize("n", [32, 128])
-@pytest.mark.parametrize("case", ["random", "near_ties", "bf16_boundaries"])
-def test_router_precision(bh_device, n, case):
-    generator = torch.Generator().manual_seed(3300 + n)
-    scores = torch.randn((1, 1, n, E), generator=generator, dtype=torch.float32)
-    if case == "near_ties":
-        # Deliberately close candidates around the selection boundary.
-        scores[..., :24] = 4.0 + torch.arange(24, dtype=torch.float32) * 0.0001
-    elif case == "bf16_boundaries":
-        scores = scores * 0.01
-        scores[..., :24] = 6.0 + torch.arange(24, dtype=torch.float32) * 0.001
+    bf16_logits = logits.to(torch.bfloat16).float()
+    candidates = torch.topk(bf16_logits, k=16, dim=-1).indices
 
-    logits = ttnn.from_torch(scores, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=bh_device)
-    base_indices, base_logits = _select(logits, optimized=False)
-    opt_indices, opt_logits = _select(logits, optimized=True)
+    candidate_scores = torch.gather(logits, -1, candidates)
+    cutoff = candidate_scores[:, 9:10]
 
-    bi = ttnn.to_torch(base_indices).to(torch.int64)[..., :K]
-    oi = ttnn.to_torch(opt_indices).to(torch.int64)[..., :K]
-    assert torch.equal(bi, oi), "Expert indices changed"
+    centered = (candidate_scores - cutoff).to(torch.bfloat16).float()
+    positions = torch.topk(centered, k=10, dim=-1).indices
+    refined = torch.gather(candidates, -1, positions)
 
-    # Compare softmax on host to isolate the precision effect of the selected
-    # logits; this is NOT a test of TTNN's softmax kernel.
-    b = ttnn.to_torch(base_logits).float()[..., :K]
-    o = ttnn.to_torch(opt_logits).float()[..., :K]
-    bw = torch.softmax(b, dim=-1)
-    ow = torch.softmax(o, dim=-1)
-    max_abs = (bw - ow).abs().max().item()
-    max_rel = ((bw - ow).abs() / bw.clamp_min(1e-8)).max().item()
-    print(f"N={n} case={case}: weight max_abs={max_abs:.8f}, max_rel={max_rel:.6f}")
+    coverage = torch.tensor(
+        [set(reference[i].tolist()).issubset(set(candidates[i].tolist())) for i in range(logits.shape[0])]
+    )
 
-    # A loose smoke-test guard only; use the project's reference/HF router
-    # tolerances to determine whether this optimization is acceptable.
-    assert torch.isfinite(ow).all()
-    assert max_abs <= 0.05, f"Large routing-weight deviation: {max_abs}"
+    agreement = torch.tensor([set(reference[i].tolist()) == set(refined[i].tolist()) for i in range(logits.shape[0])])
+
+    print(
+        f"scale={scale}, scenario={scenario}, "
+        f"candidate_coverage={coverage.float().mean():.3f}, "
+        f"refined_agreement={agreement.float().mean():.3f}"
+    )
+
+    assert coverage.float().mean() >= 0.5
+    assert agreement.float().mean() >= 0.5

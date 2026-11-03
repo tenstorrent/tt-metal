@@ -45,7 +45,18 @@ def _sub(sd, name):
 
 
 class Qwen38FlashNextDecoderLayer:
-    def __init__(self, mesh, args, sd, layer_idx, tt_ccl, ngram=None, cache_dir=None, indexer_cfg=None):
+    def __init__(
+        self,
+        mesh,
+        args,
+        sd,
+        layer_idx,
+        tt_ccl,
+        ngram=None,
+        cache_dir=None,
+        indexer_cfg=None,
+        multicore_router=None,
+    ):
         """sd: this layer's HF weights relative to the layer (linear_attn.* or self_attn.*, mlp.*,
         attn_hyper_connection.*, mlp_hyper_connection.*, ple.*), e.g. args.checkpoint().layer(i).sub(f"layers.{i}.").
         ngram: the n-gram embedding (Qwen38NGramEmbedding) of a layer in args.ple_layer_ids, None elsewhere.
@@ -106,8 +117,13 @@ class Qwen38FlashNextDecoderLayer:
                 mesh, args, _sub(sd, "self_attn"), tt_ccl, cache_dir=tp_cache, indexer_cfg=indexer_cfg
             )
 
+        # Explicit override for Galaxy tests and demo entry points; default stays standard.
+        router_enabled = getattr(args, "moe_multicore_router", False) if multicore_router is None else multicore_router
         self.moe = Qwen38MoE(
-            mesh, MoEConfig.from_args(args), _sub(sd, "mlp"), cache_dir=None if cache_dir is None else cache_dir / "mlp"
+            mesh,
+            MoEConfig.from_args(args, multicore_router=router_enabled),
+            _sub(sd, "mlp"),
+            cache_dir=None if cache_dir is None else cache_dir / "mlp",
         )
 
     def reset_state(self):

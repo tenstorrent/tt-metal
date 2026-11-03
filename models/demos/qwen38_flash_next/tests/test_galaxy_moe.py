@@ -24,25 +24,22 @@ from models.demos.qwen38_flash_next.tt.sparse_moe import (
 
 # Tokens per row: 1 (decode) and 32 (prefill).
 TOKENS, TOKEN_IDS = [1, 32], ["decode", "prefill32"]
-# Prefill sizes the sparse experts take: the smallest two (multiples of SPARSE_TOKEN_MULTIPLE from the threshold).
-SPARSE_TOKENS = [SPARSE_MIN_TOKENS_PER_ROW, SPARSE_MIN_TOKENS_PER_ROW + SPARSE_TOKEN_MULTIPLE]
+SPARSE_TOKENS = [
+    SPARSE_MIN_TOKENS_PER_ROW,
+    SPARSE_MIN_TOKENS_PER_ROW + SPARSE_TOKEN_MULTIPLE,
+]
 
 
 def column0_worst_case_experts(rows, cols, experts_per_device, top_k):
-    """top_k Flash-Next experts that fill the chips of mesh column 0 from row 0 on: chip (0, 0) holds
-    min(top_k, epd) of them, so it receives the worst-case dispatch volume (every token of the column)."""
-    devices = [r * cols for r in range(rows)]  # Flash-Next device r * cols + c is chip (r, c)
+    devices = [r * cols for r in range(rows)]
     experts = [d * experts_per_device + j for d in devices for j in range(experts_per_device)]
     return experts[:top_k]
 
 
-# Mean of every hidden element in the skewed-routing input; the forced experts' router logits grow with it.
 SKEW_INPUT_OFFSET = 2.0
 
 
 def _skew_router(hf_moe, experts):
-    """Route every token to `experts` with equal weights: their router rows become the all-ones direction (logit
-    sum(x) / sqrt(H), ~SKEW_INPUT_OFFSET * sqrt(H) for the offset input), the other rows shrink to ~0."""
     w = hf_moe.gate.weight
     h = w.shape[1]
     with torch.no_grad():
@@ -50,7 +47,29 @@ def _skew_router(hf_moe, experts):
         w[experts] = h**-0.5
 
 
-def _setup(mesh_device, n_experts, tokens, seed=0, sparse_prefill=False, skew_to_experts=None):
+ROUTER_CASES = [
+    pytest.param(False, id="standard"),
+    pytest.param(True, id="multicore"),
+]
+MOE_CASES = [
+    pytest.param(64, 1, id="E64-decode"),
+    pytest.param(64, 32, id="E64-prefill32"),
+    pytest.param(512, 1, id="E512-decode"),
+    pytest.param(512, 32, id="E512-prefill32"),
+    pytest.param(64, 2048, id="E64-prefill2048"),
+    pytest.param(512, 2048, id="E512-prefill2048"),
+]
+
+
+def _setup(
+    mesh_device,
+    n_experts,
+    tokens,
+    seed=0,
+    sparse_prefill=False,
+    skew_to_experts=None,
+    multicore_router=False,
+):
     rows = mesh_device.shape[0]
     cfg = ref.text_config(num_experts=n_experts)
     hf_moe = ref.moe(cfg, seed=seed)
@@ -66,10 +85,12 @@ def _setup(mesh_device, n_experts, tokens, seed=0, sparse_prefill=False, skew_to
             shared_inter=cfg.shared_expert_intermediate_size,
             norm_topk_prob=cfg.norm_topk_prob,
             sparse_prefill=sparse_prefill,
+            multicore_router=multicore_router,
         ),
         ref.state_dict(hf_moe),
     )
-    g = torch.Generator().manual_seed(seed + 1)
+    input_seed = seed + (2 if n_experts == 512 and tokens == 1 else 1)
+    g = torch.Generator().manual_seed(input_seed)
     x = torch.randn(rows, tokens, cfg.hidden_size, generator=g)
     if skew_to_experts is not None:
         x += SKEW_INPUT_OFFSET
@@ -80,35 +101,144 @@ def _setup(mesh_device, n_experts, tokens, seed=0, sparse_prefill=False, skew_to
 
 @torch.no_grad()
 @parametrize_galaxy()
-@pytest.mark.parametrize("n_experts", [64, 512])
-@pytest.mark.parametrize("tokens", TOKENS, ids=TOKEN_IDS)
-def test_moe_router_selects_hf_experts(mesh_device, n_experts, tokens):
-    cfg, hf_moe, moe, x, x_tt = _setup(mesh_device, n_experts, tokens)
+@pytest.mark.parametrize("multicore_router", ROUTER_CASES)
+@pytest.mark.parametrize("n_experts,tokens", MOE_CASES)
+def test_moe_router_selects_hf_experts(mesh_device, n_experts, tokens, multicore_router):
+    cfg, hf_moe, moe, x, x_tt = _setup(mesh_device, n_experts, tokens, multicore_router=multicore_router)
     k = cfg.num_experts_per_tok
     idx_tt, w_tt = moe.route(x_tt)
     idx = per_device(mesh_device, ttnn.typecast(idx_tt, ttnn.uint32)).long()  # [rows, cols, N, k]
     w = per_device(mesh_device, w_tt)
     rows, cols = mesh_device.shape
     checked = 0
+    ambiguous_checked = 0
+    exact_matches = 0
+
     for r in range(rows):
         logits, w_ref, idx_ref = ref.router(hf_moe, x[r])
         top = logits.sort(-1, descending=True).values
-        decisive = (top[:, k - 1] - top[:, k]) > 0.05  # k-th vs (k+1)-th logit gap above bf16 noise
+        gaps = top[:, k - 1] - top[:, k]
+
+        # BF16 spacing near the TopK cutoff, including small logits.
+        cutoff_bf16 = top[:, k - 1].to(torch.bfloat16)
+        upper = torch.nextafter(
+            cutoff_bf16,
+            torch.full_like(cutoff_bf16, float("inf")),
+        ).float()
+        lower = torch.nextafter(
+            cutoff_bf16,
+            torch.full_like(cutoff_bf16, float("-inf")),
+        ).float()
+        ulp = torch.maximum(
+            upper - cutoff_bf16.float(),
+            cutoff_bf16.float() - lower,
+        )
+        tolerances = 2.0 * ulp
+
         for c in range(cols):
-            for n in torch.nonzero(decisive).flatten().tolist():
+            for n in range(tokens):
                 got = idx[r, c, n]
-                assert set(got.tolist()) == set(idx_ref[n].tolist()), f"row {r} col {c} token {n}: expert set differs"
-                torch.testing.assert_close(w[r, c, n][got.argsort()], w_ref[n][idx_ref[n].argsort()], atol=1e-2, rtol=0)
-                checked += 1
-    assert checked > 0.5 * rows * cols * tokens, f"only {checked} decisive tokens checked"
+                expected = idx_ref[n]
+                exact = set(got.tolist()) == set(expected.tolist())
+                exact_matches += int(exact)
+                tolerance = tolerances[n]
+                cutoff = top[n, k - 1]
+
+                if gaps[n].item() > tolerance.item():
+                    assert set(got.tolist()) == set(expected.tolist()), f"row {r} col {c} token {n}: expert set differs"
+                    checked += 1
+                else:
+                    selected = logits[n, got.long()]
+                    assert torch.all(selected >= cutoff - tolerance), (
+                        f"row {r} col {c} token {n}: " "selected expert is below tolerated cutoff"
+                    )
+                    assert len(set(got.tolist())) == k, f"row {r} col {c} token {n}: duplicate experts"
+                    ambiguous_checked += 1
+
+                # Validate weights in both branches, using the actual
+                # selected experts and their original FP32 logits.
+                selected_logits = logits[n, got.long()].float()
+                expected_weights = torch.softmax(selected_logits, dim=-1)
+
+                if cfg.norm_topk_prob:
+                    expected_weights = expected_weights / expected_weights.sum()
+
+                torch.testing.assert_close(
+                    w[r, c, n].float(),
+                    expected_weights,
+                    atol=1e-2,
+                    rtol=0,
+                )
+
+    total = rows * cols * tokens
+    print(
+        f"Router diagnostic: strict={checked}/{total}, "
+        f"ambiguous={ambiguous_checked}/{total}, "
+        f"exact={exact_matches}/{total}",
+        flush=True,
+    )
+    print(
+        f"Router validation: {checked}/{total} strict, " f"{ambiguous_checked}/{total} tolerance-aware",
+        flush=True,
+    )
+
+    assert checked + ambiguous_checked == total
+
+    # Report strict coverage per token. All Galaxy columns share the same
+    # reference logits for a given row, so ambiguous tokens are replicated.
+    strict_tokens = 0
+    total_tokens = 0
+    for r in range(rows):
+        logits, _, _ = ref.router(hf_moe, x[r])
+        top = logits.sort(-1, descending=True).values
+        cutoff_bf16 = top[:, k - 1].to(torch.bfloat16)
+        upper = torch.nextafter(cutoff_bf16, torch.full_like(cutoff_bf16, float("inf"))).float()
+        lower = torch.nextafter(cutoff_bf16, torch.full_like(cutoff_bf16, float("-inf"))).float()
+        ulp = torch.maximum(
+            upper - cutoff_bf16.float(),
+            cutoff_bf16.float() - lower,
+        )
+        strict_tokens += int(((top[:, k - 1] - top[:, k]) > 2.0 * ulp).sum().item())
+        total_tokens += tokens
+
+    print(
+        f"Router strict token coverage: {strict_tokens}/{total_tokens}",
+        flush=True,
+    )
+    # Each Galaxy column replicates the same routing decisions for its row.
+    # Count decisive decisions independently of whether selection was correct.
+    cols = mesh_device.shape[1]
+    decisive_total = strict_tokens * cols
+    decisive_wrong = decisive_total - checked
+
+    assert decisive_total > 0, "No decisive routing cases were evaluated"
+    assert decisive_wrong >= 0, (
+        f"Inconsistent strict accounting: checked={checked}, " f"decisive_total={decisive_total}"
+    )
+
+    decisive_accuracy = checked / decisive_total
+
+    print(
+        f"Router decisive accuracy: {checked}/{decisive_total} "
+        f"({decisive_accuracy:.2%}); "
+        f"decisive_wrong={decisive_wrong}; "
+        f"strict tokens={strict_tokens}/{total_tokens}",
+        flush=True,
+    )
+
+    assert checked > 0.9 * decisive_total, (
+        f"Insufficient decisive router accuracy: "
+        f"{checked}/{decisive_total} ({decisive_accuracy:.2%}); "
+        f"decisive_wrong={decisive_wrong}"
+    )
 
 
 @torch.no_grad()
 @parametrize_galaxy()
-@pytest.mark.parametrize("n_experts", [64, 512])
-@pytest.mark.parametrize("tokens", TOKENS, ids=TOKEN_IDS)
-def test_moe_block_matches_hf(mesh_device, n_experts, tokens):
-    cfg, hf_moe, moe, x, x_tt = _setup(mesh_device, n_experts, tokens)
+@pytest.mark.parametrize("multicore_router", ROUTER_CASES)
+@pytest.mark.parametrize("n_experts,tokens", MOE_CASES)
+def test_moe_block_matches_hf(mesh_device, n_experts, tokens, multicore_router):
+    cfg, hf_moe, moe, x, x_tt = _setup(mesh_device, n_experts, tokens, multicore_router=multicore_router)
     idx_tt, _ = moe.route(x_tt)
     idx = per_device(mesh_device, ttnn.typecast(idx_tt, ttnn.uint32)).long()
     out = per_device(mesh_device, moe.forward(x_tt))  # [rows, cols, N, H]

@@ -19,7 +19,6 @@ forward(x): x [1, 1, N, H] TILE (N tokens of this row) -> [1, 1, N, H] TILE, rep
 """
 
 import functools
-import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -107,6 +106,7 @@ class MoEConfig:
     inter: int  # routed expert intermediate size
     shared_inter: int
     norm_topk_prob: bool = True
+    multicore_router: bool = False
     expert_dtype: object = ttnn.bfloat8_b
     tp_axis: int = 1  # shared-expert TP / final all_reduce axis
     ep_axis: int = 0  # dispatch / combine axis
@@ -124,8 +124,9 @@ class MoEConfig:
             inter=args.moe_intermediate_size,
             shared_inter=args.moe_shared_intermediate_size,
             norm_topk_prob=args.moe_norm_topk_prob,
+            multicore_router=getattr(args, "moe_multicore_router", False),
             tp_axis=getattr(args, "tp_axis", 1),
-            sparse_prefill=os.environ.get("TT_QWEN38_SPARSE_PREFILL") == "1",
+            sparse_prefill=getattr(args, "moe_sparse_prefill", False),
         )
         kw.update(overrides)
         return cls(**kw)
@@ -155,7 +156,9 @@ class Qwen38MoE:
         self.grid = mesh.compute_with_storage_grid_size()
 
         # Select routing implementation once, before TTNN trace capture.
-        self._use_multicore_router = os.environ.get("TT_QWEN38_MULTICORE_ROUTER") == "1" and cfg.top_k == 10
+        if cfg.multicore_router and cfg.top_k != 10:
+            raise ValueError("Multicore MoE router currently requires top_k=10")
+        self._use_multicore_router = cfg.multicore_router
         self._select_router_logits = (
             self._select_router_logits_multicore if self._use_multicore_router else self._select_router_logits_standard
         )
@@ -248,106 +251,155 @@ class Qwen38MoE:
     # ------------------------------------------------------------------------------------------ router
 
     def _select_router_logits_multicore(self, logits):
-        """Select experts using standard or experimental multicore TopK."""
-        bf16 = ttnn.typecast(
-            logits,
-            ttnn.bfloat16,
-            memory_config=ttnn.L1_MEMORY_CONFIG,
-        )
+        """Experimental direct Top10 from sorted multicore Top16."""
+        bf16 = row_major = indices16 = indices16_tiled = None
+        refined_ids = selected = None
+        success = False
 
-        row_major = ttnn.to_layout(
-            bf16,
-            ttnn.ROW_MAJOR_LAYOUT,
-        )
+        try:
+            bf16 = ttnn.typecast(
+                logits,
+                ttnn.bfloat16,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+            )
+            row_major = ttnn.to_layout(bf16, ttnn.ROW_MAJOR_LAYOUT)
+            indices16 = ttnn.experimental.topk_large_indices(row_major, k=16)
+            indices16_tiled = ttnn.to_layout(indices16, ttnn.TILE_LAYOUT)
 
-        indices16 = ttnn.experimental.topk_large_indices(
-            row_major,
-            k=16,
-        )
+            refined_ids = ttnn.slice(
+                indices16_tiled,
+                [0, 0, 0, 0],
+                [
+                    int(indices16_tiled.shape[0]),
+                    int(indices16_tiled.shape[1]),
+                    int(indices16_tiled.shape[2]),
+                    self.cfg.top_k,
+                ],
+            )
 
-        # Shape follows the benchmark's [1, 1, N, E] convention.
-        shape = logits.shape
-        n = int(shape[-2])
+            selected = ttnn.gather(
+                logits,
+                dim=-1,
+                index=refined_ids,
+            )
 
-        indices10 = ttnn.slice(
-            indices16,
-            (0, 0, 0, 0),
-            (1, 1, n, 10),
-        )
+            success = True
+            return refined_ids, selected
 
-        indices_tiled = ttnn.to_layout(
-            indices10,
-            ttnn.TILE_LAYOUT,
-        )
+        finally:
+            tensors = [
+                bf16,
+                row_major,
+                indices16,
+                indices16_tiled,
+            ]
 
-        # Recover original FP32 logits, preserving routing precision.
-        selected10 = ttnn.gather(
-            logits,
-            dim=-1,
-            index=indices_tiled,
-        )
+            if not success:
+                tensors.extend([refined_ids, selected])
 
-        ttnn.deallocate(bf16)
-        ttnn.deallocate(row_major)
-        ttnn.deallocate(indices16)
-        ttnn.deallocate(indices_tiled)
-
-        # Convert expert indices to uint16 for all_to_all_dispatch.
-        indices10_u16 = ttnn.typecast(indices10, ttnn.uint16)
-        ttnn.deallocate(indices10)
-        return indices10_u16, selected10
+            for tensor in tensors:
+                if tensor is not None:
+                    ttnn.deallocate(tensor)
 
     def _select_router_logits_standard(self, logits):
         """Select experts with BF16 TopK and recover original FP32 logits."""
-        logits_bf16 = ttnn.typecast(
-            logits,
-            ttnn.bfloat16,
-            memory_config=ttnn.L1_MEMORY_CONFIG,
-        )
+        logits_bf16 = values = indices = selected = None
+        success = False
 
-        values, indices = ttnn.topk(
-            logits_bf16,
-            k=self.cfg.top_k,
-            dim=-1,
-            largest=True,
-            sorted=True,
-            memory_config=ttnn.L1_MEMORY_CONFIG,
-        )
+        try:
+            logits_bf16 = ttnn.typecast(
+                logits,
+                ttnn.bfloat16,
+            )
 
-        selected = ttnn.gather(
-            logits,
-            dim=-1,
-            index=indices,
-        )
+            values, indices = ttnn.topk(
+                logits_bf16,
+                k=self.cfg.top_k,
+                dim=-1,
+                largest=True,
+                sorted=True,
+            )
 
-        ttnn.deallocate(logits_bf16)
-        ttnn.deallocate(values)
+            selected = ttnn.gather(
+                logits,
+                dim=-1,
+                index=indices,
+            )
 
-        return indices, selected
+            success = True
+            return indices, selected
+
+        finally:
+            tensors = [logits_bf16, values]
+
+            if not success:
+                tensors.extend([indices, selected])
+
+            for tensor in tensors:
+                if tensor is not None:
+                    ttnn.deallocate(tensor)
 
     def route(self, x):
-        """x [1,1,N,H] -> (indices [1,1,N,k] uint16, weights [1,1,N,k] bf16), HF softmax/top-k/renorm."""
+        """Route tokens to experts and compute routing weights."""
         cfg = self.cfg
-        logits = ttnn.linear(x, self.w_router, compute_kernel_config=COMPUTE_HIFI4, dtype=ttnn.float32)
-        if cfg.norm_topk_prob:
-            # softmax -> top-k -> renormalise == top-k on the logits -> softmax over the k kept logits
-            # (the full-softmax denominator cancels); avoids a softmax over all E experts.
-            # BF16 TopK selects experts. Both standard and multicore paths
-            # recover original FP32 logits before routing-weight softmax.
-            indices, kept = self._select_router_logits(logits)
-            ttnn.deallocate(logits)
-            weights_fp32 = ttnn.softmax(kept, dim=-1, numeric_stable=True, compute_kernel_config=COMPUTE_SOFTMAX_FP32)
-            ttnn.deallocate(kept)
-            weights = ttnn.typecast(weights_fp32, ttnn.bfloat16)
-            ttnn.deallocate(weights_fp32)
-        else:
-            probs_fp32 = ttnn.softmax(logits, dim=-1, numeric_stable=True, compute_kernel_config=COMPUTE_SOFTMAX_FP32)
-            ttnn.deallocate(logits)
-            probs = ttnn.typecast(probs_fp32, ttnn.bfloat16)
-            ttnn.deallocate(probs_fp32)
-            weights, indices = ttnn.topk(probs, k=cfg.top_k, dim=-1, largest=True, sorted=True)
-            ttnn.deallocate(probs)
-        return indices, weights
+
+        logits = None
+        kept = None
+        weights_fp32 = None
+        probs_fp32 = None
+        probs = None
+        indices = None
+        weights = None
+        success = False
+
+        try:
+            logits = ttnn.linear(
+                x,
+                self.w_router,
+                compute_kernel_config=COMPUTE_HIFI4,
+                dtype=ttnn.float32,
+            )
+
+            if cfg.norm_topk_prob:
+                indices, kept = self._select_router_logits(logits)
+
+                weights_fp32 = ttnn.softmax(
+                    kept,
+                    dim=-1,
+                    numeric_stable=True,
+                    compute_kernel_config=COMPUTE_SOFTMAX_FP32,
+                )
+                weights = ttnn.typecast(weights_fp32, ttnn.bfloat16)
+
+            else:
+                probs_fp32 = ttnn.softmax(
+                    logits,
+                    dim=-1,
+                    numeric_stable=True,
+                    compute_kernel_config=COMPUTE_SOFTMAX_FP32,
+                )
+                probs = ttnn.typecast(probs_fp32, ttnn.bfloat16)
+
+                weights, indices = ttnn.topk(
+                    probs,
+                    k=cfg.top_k,
+                    dim=-1,
+                    largest=True,
+                    sorted=True,
+                )
+
+            success = True
+            return indices, weights
+
+        finally:
+            for tensor in (logits, kept, weights_fp32, probs_fp32, probs):
+                if tensor is not None:
+                    ttnn.deallocate(tensor)
+
+            if not success:
+                for tensor in (indices, weights):
+                    if tensor is not None:
+                        ttnn.deallocate(tensor)
 
     # ----------------------------------------------------------------------------------------- experts
     def _routed_partial(self, x, indices, weights):
@@ -360,6 +412,12 @@ class Qwen38MoE:
         x_rm = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
         # topk already returns uint16 indices [1, 1, N, k], the dtype and shape all_to_all_dispatch expects.
         idx_rm = ttnn.to_layout(ttnn.reshape(indices, (1, 1, n, k)), ttnn.ROW_MAJOR_LAYOUT)
+
+        # all_to_all_dispatch requires UINT16 expert indices.
+        if idx_rm.dtype != ttnn.uint16:
+            idx_u16 = ttnn.typecast(idx_rm, ttnn.uint16)
+            ttnn.deallocate(idx_rm)
+            idx_rm = idx_u16
 
         # Tokens of all ep_size rows of this column, gathered to the chips holding their experts.
         dispatched, metadata = ttnn.all_to_all_dispatch(
