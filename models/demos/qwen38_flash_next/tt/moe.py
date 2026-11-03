@@ -98,6 +98,21 @@ def tilize_combine_output(combined):
     return ttnn.reshape(flat, (k, 1, n, hidden))
 
 
+def concat_shared_weights(gate, up, scale, tp):
+    """[H, I] gate / up and [H, 1] scale -> [H, tp * (2 * I / tp + TILE)]: TP shard d is [gate_d | up_d | scale | 0],
+    the scale column replicated into every shard and zero-padded to a tile, so one linear yields all three. The
+    gate / up blocks are tile-aligned, so each keeps the bf8_b blocks of its separate weight. Same layout as upstream
+    Qwen3.8-Flash-Next ttnn/fused/shared_expert."""
+    hidden, inter = gate.shape
+    local = inter // tp
+    pad = torch.zeros(hidden, ttnn.TILE_SIZE - 1, dtype=gate.dtype)
+    shards = [
+        torch.cat([gate[:, d * local : (d + 1) * local], up[:, d * local : (d + 1) * local], scale, pad], dim=1)
+        for d in range(tp)
+    ]
+    return torch.cat(shards, dim=1)
+
+
 @dataclass(frozen=True)
 class MoEConfig:
     hidden: int
@@ -114,6 +129,8 @@ class MoEConfig:
     # (tt/sparse_moe.py) instead of every local expert on every dispatched row; both paths share the expert weights.
     sparse_prefill: bool = False
     sparse_min_tokens: int = SPARSE_MIN_TOKENS_PER_ROW
+    # Shared expert gate/up/scale as one linear over the concatenated [gate | up | scale | 0] weight, then slices.
+    fused_shared_expert: bool = False
 
     @classmethod
     def from_args(cls, args, **overrides):
@@ -127,6 +144,7 @@ class MoEConfig:
             multicore_router=getattr(args, "moe_multicore_router", False),
             tp_axis=getattr(args, "tp_axis", 1),
             sparse_prefill=getattr(args, "moe_sparse_prefill", False),
+            fused_shared_expert=getattr(args, "moe_fused_shared_expert", False),
         )
         kw.update(overrides)
         return cls(**kw)
@@ -245,6 +263,22 @@ class Qwen38MoE:
         self.w_sh_scale = put(
             lambda: sd["shared_expert_gate.weight"].float().T[None, None], replicate, "shared_scale"
         )  # [1,1,H,1]
+        # Fused shared expert: gate / up / scale as one bf8_b weight, [1,1,H,2*I/tp+TILE] per device.
+        self.w_sh_gate_up_scale = (
+            put(
+                lambda: concat_shared_weights(
+                    sd["shared_expert.gate_proj.weight"].float().T,
+                    sd["shared_expert.up_proj.weight"].float().T,
+                    sd["shared_expert_gate.weight"].float().T,
+                    mesh.shape[cfg.tp_axis],
+                )[None, None],
+                tp_shard(-1),
+                "shared_gate_up_scale",
+                ttnn.bfloat8_b,
+            )
+            if cfg.fused_shared_expert
+            else None
+        )
 
         self.mapping = expert_mapping(mesh, cfg.n_experts)
 
@@ -488,17 +522,36 @@ class Qwen38MoE:
         ttnn.deallocate(weighted)
         return partial
 
+    def _shared_projections_fused(self, x):
+        """gate / up [1,1,N,I/tp] and the scale logit [1,1,N,1] of this column from one linear over the fused
+        [gate | up | scale | 0] weight, sliced."""
+        n = x.shape[-2]
+        local = self.cfg.shared_inter // self.mesh.shape[self.cfg.tp_axis]
+        fused = ttnn.linear(x, self.w_sh_gate_up_scale, compute_kernel_config=COMPUTE_HIFI2)  # [1,1,N,2*local+TILE]
+        gate = ttnn.slice(fused, (0, 0, 0, 0), (1, 1, n, local))
+        up = ttnn.slice(fused, (0, 0, 0, local), (1, 1, n, 2 * local))
+        logit = ttnn.slice(fused, (0, 0, 0, 2 * local), (1, 1, n, 2 * local + 1))
+        ttnn.deallocate(fused)
+        return gate, up, logit
+
     def _shared_partial(self, x):
         """This column's slice of the gated shared expert -> [1,1,N,H] partial."""
-        gate = ttnn.linear(x, self.w_sh_gate, compute_kernel_config=COMPUTE_HIFI2)
-        up = ttnn.linear(x, self.w_sh_up, compute_kernel_config=COMPUTE_HIFI2)
+        if self.w_sh_gate_up_scale is not None:
+            gate, up, logit = self._shared_projections_fused(x)
+        else:
+            gate = ttnn.linear(x, self.w_sh_gate, compute_kernel_config=COMPUTE_HIFI2)
+            up = ttnn.linear(x, self.w_sh_up, compute_kernel_config=COMPUTE_HIFI2)
+            logit = None
         act = ttnn.mul(gate, up, input_tensor_a_activations=[ttnn.UnaryOpType.SILU])
         ttnn.deallocate(gate)
         ttnn.deallocate(up)
         down = ttnn.linear(act, self.w_sh_down, compute_kernel_config=COMPUTE_HIFI2)
         ttnn.deallocate(act)
+        if logit is None:
+            logit = ttnn.linear(x, self.w_sh_scale, compute_kernel_config=COMPUTE_HIFI4)
         # sigmoid(x . w) is a per-token scalar; scaling each column's partial by it commutes with the sum.
-        scale = ttnn.sigmoid(ttnn.linear(x, self.w_sh_scale, compute_kernel_config=COMPUTE_HIFI4))
+        scale = ttnn.sigmoid(logit)
+        ttnn.deallocate(logit)
         out = ttnn.mul(down, scale)
         ttnn.deallocate(down)
         ttnn.deallocate(scale)
