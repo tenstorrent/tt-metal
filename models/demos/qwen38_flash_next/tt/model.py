@@ -67,6 +67,7 @@ class Qwen38FlashNextModel:
         text_config=None,
         indexer_cfg=None,
         prefill_chunk=PREFILL_CHUNK_TOKENS,
+        multicore_router=None,
     ):
         """checkpoint: Qwen4ExpCheckpoint (lazy safetensors) or StateDictCheckpoint (tests), read through
         .layer(i), .globals() and .ngram_table(). n_layers: the first n decoder layers (all when None).
@@ -121,6 +122,7 @@ class Qwen38FlashNextModel:
                     ngram=ngram,
                     cache_dir=None if cache_dir is None else cache_dir / f"layers.{i}",
                     indexer_cfg=indexer_cfg,
+                    multicore_router=multicore_router,
                 )
             )
         self.has_attention = any(not layer.is_linear for layer in self.layers)
