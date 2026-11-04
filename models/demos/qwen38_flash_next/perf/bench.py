@@ -18,8 +18,8 @@ Modes (see README.md):
   --profile      one prefill (--profile-isl) and one decode step between Tracy signposts, under `python -m tracy`
   --count-ops    the op counts only; with --random-weights it also runs on the simulator (run_sim_op_count.sh)
 
-Bring-up limits that shape the matrix (tt/model.py): one user per mesh row, so a batch of up to 8 users (smaller
-batches run the same 8-row program, the extra rows repeat the last user); no tracing; context <= --max-seq-len (the
+Bring-up limits that shape the matrix (tt/model.py): one user per chip, so a batch of up to 32 users (the layout
+the vLLM server runs; empty slots still run in the same program); no tracing; context <= --max-seq-len (the
 KV cache length), so an input length that does not leave room for --osl output tokens is cut to the largest
 multiple of 128 that does. Inputs above 2048 tokens (the QSA indexer budget) run sparse attention. Unsupported points are recorded as such, not skipped silently.
 """
@@ -40,11 +40,16 @@ import torch
 from models.demos.qwen38_flash_next.perf import env_info, golden, instrument, stats
 from models.demos.qwen38_flash_next.tt.model import PREFILL_CHUNK
 
-# KV cache length: room for the 4096-token input (above the 2048-token QSA budget) and 128 output tokens.
+# KV cache length of the default matrix: room for the 4096-token input (above the 2048-token QSA budget) and 128
+# output tokens. Without --max-seq-len the run takes the longest input plus the output, in whole prefill chunks.
 MAX_SEQ_LEN = 4224
 # Text for the prompts: ~6.9k tokens of synthetic prose (a few sentences repeated), one passage per mesh row at
 # its own offset (the passages overlap at long input lengths).
 TEXT = Path(__file__).with_name("bench_prompt.json")
+# Context of the inputs longer than TEXT: the tech reports (real prose), as a chat-template user message with
+# thinking off and a question after the document, so the model answers at once as it would in serving.
+LONG_TEXT = Path(__file__).parents[4] / "tech_reports"
+LONG_QUESTION = "\n\n---\n\nSummarize the document above in two sentences."
 # Device-hygiene check of CLAUDE.md: nothing else may hold the Galaxy.
 HYGIENE_PATTERN = "vllm|EngineCore|TTVisibleDevicesDiscovery|run_vllm_api_server|pytest"
 GALAXY_CHIPS = 32
@@ -63,12 +68,17 @@ def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0], formatter_class=argparse.RawTextHelpFormatter)
     p.add_argument("--isl", default="128,1024,2048,4096", help="input lengths, comma-separated (multiples of 128)")
     p.add_argument("--osl", type=int, default=128, help="output tokens per run (1 from prefill + osl-1 decode steps)")
-    p.add_argument("--batch", default="8,32", help="users per run, comma-separated (supported: 1..mesh rows)")
+    p.add_argument("--batch", default="8,32", help="users per run, comma-separated (supported: 1..32, one per chip)")
     p.add_argument("--trace", default="off,on", help="trace modes, comma-separated (supported: off)")
     p.add_argument("--n-layers", type=int, default=None, help="first n decoder layers (default: all 48)")
     p.add_argument("--warmup", type=int, default=1, help="untimed iterations per configuration")
     p.add_argument("--reps", type=int, default=5, help="timed iterations per configuration")
-    p.add_argument("--max-seq-len", type=int, default=MAX_SEQ_LEN)
+    p.add_argument(
+        "--max-seq-len",
+        type=int,
+        default=None,
+        help="KV cache length (default: the longest input plus --osl, rounded up to a multiple of 128)",
+    )
     p.add_argument("--golden", type=Path, help="golden file (golden.py format), e.g. one recorded with --record-golden")
     p.add_argument("--min-pcc", type=float, default=0.95, help="accuracy guard: worst logit PCC vs the golden")
     p.add_argument("--record-golden", type=Path, help="write this run's tokens / logits as a golden file")
@@ -111,6 +121,9 @@ def parse_args(argv=None):
         p.error("--reps >= 1 and --warmup >= 0")
     if a.random_weights and (a.golden or a.record_golden):
         p.error("--random-weights has no golden")
+    if a.max_seq_len is None:
+        longest = max(a.isl + ([a.profile_isl] if a.profile else []))
+        a.max_seq_len = -(-(longest + a.osl) // PREFILL_CHUNK) * PREFILL_CHUNK
     # The prefill needs at least one chunk below the context left after the output tokens (effective_isl).
     if not 1 <= a.osl <= a.max_seq_len - PREFILL_CHUNK + 1:
         p.error(f"--osl must be in 1..{a.max_seq_len - PREFILL_CHUNK + 1} for --max-seq-len {a.max_seq_len}")
@@ -140,18 +153,38 @@ def effective_isl(isl, osl, max_seq_len):
 
 
 def text_tokens(tokenizer, rows, length):
-    """One distinct passage of the sample text per row: token ids [rows, length]."""
+    """One distinct passage of the sample text per row: token ids [rows, length]. Inputs longer than the text
+    come from long_text_tokens."""
     ids = tokenizer(json.loads(TEXT.read_text())[0]["prompt"], return_tensors="pt").input_ids[0]
+    if length + rows > ids.numel():
+        return long_text_tokens(tokenizer, rows, length)
     stride = (ids.numel() - length) // max(rows - 1, 1)
     assert stride > 0, f"sample text has {ids.numel()} tokens, too short for {rows} rows of {length}"
     return torch.stack([ids[r * stride : r * stride + length] for r in range(rows)])
 
 
+def long_text_tokens(tokenizer, rows, length):
+    """Chat-template prompts of exactly length tokens: a distinct passage of the tech reports per row, then
+    LONG_QUESTION, thinking off. -> token ids [rows, length]."""
+    marker = "\x00DOCUMENT\x00"
+    chat = tokenizer.apply_chat_template(
+        [{"role": "user", "content": marker + LONG_QUESTION}],
+        tokenize=False,
+        add_generation_prompt=True,
+        enable_thinking=False,
+    )
+    head, tail = (tokenizer(t, add_special_tokens=False, return_tensors="pt").input_ids[0] for t in chat.split(marker))
+    text = "\n\n".join(f.read_text() for f in sorted(LONG_TEXT.rglob("*.md")))
+    ids = tokenizer(text, add_special_tokens=False, return_tensors="pt").input_ids[0]
+    doc = length - head.numel() - tail.numel()
+    stride = (ids.numel() - doc) // max(rows - 1, 1)
+    assert stride > 0, f"{LONG_TEXT} has {ids.numel()} tokens, too short for {rows} rows of {doc}"
+    return torch.stack([torch.cat([head, ids[r * stride : r * stride + doc], tail]) for r in range(rows)])
+
+
 def with_users(tokens, users):
-    """Rows beyond the first users repeat the last user (the model always runs every mesh row)."""
-    if users >= tokens.shape[0]:
-        return tokens
-    return torch.cat([tokens[:users], tokens[users - 1 : users].expand(tokens.shape[0] - users, -1)])
+    """The prompts of the first `users` users (one per chip)."""
+    return tokens[:users]
 
 
 def memory(mesh):
@@ -254,7 +287,8 @@ def build_generator(mesh, a):
     hf_model = ref.causal_lm(cfg, n_layers)
     checkpoint = StateDictCheckpoint(ref.state_dict(hf_model))
     del hf_model
-    return Qwen38FlashNextGenerator(Qwen38FlashNextModel(mesh, args, checkpoint, n_layers=n_layers, text_config=cfg))
+    model = Qwen38FlashNextModel(mesh, args, checkpoint, n_layers=n_layers, text_config=cfg, slot_users=True)
+    return Qwen38FlashNextGenerator(model)
 
 
 class Output:
@@ -324,7 +358,7 @@ def run_matrix(a, mesh, generator, tokenizer, out, rows, n_layers):
                 if trace != "off":
                     reason = "trace capture is not implemented in the Flash-Next generator yet"
                 elif not 1 <= users <= rows:
-                    reason = f"one user per mesh row: batch <= {rows} (PLE / decode state hold one user per row)"
+                    reason = f"one user per chip: batch <= {rows}"
                 if reason:
                     out.add({**config, "status": "unsupported", "reason": reason})
                     print(f"[skip] isl={isl} batch={users} trace={trace}: {reason}", flush=True)
@@ -334,14 +368,15 @@ def run_matrix(a, mesh, generator, tokenizer, out, rows, n_layers):
                     guard_case = {**case, "input_ids": case["input_ids"][:users]}
                     guard_case["tokens"] = case["tokens"][:users]
                     guard_case["logits"] = {s: l[:users] for s, l in case["logits"].items()}
-                    tokens = golden.Guard(guard_case, rows, a.min_pcc).input_ids()
+                    # The guard fills the batch only: `users` prompts and teacher-forced tokens, not one per chip.
+                    tokens = golden.Guard(guard_case, users, a.min_pcc).input_ids()
                 else:
                     tokens = with_users(base_tokens, users)
                 for _ in range(a.warmup):
                     runner.iteration(tokens, users)
                 runs, accuracy = [], []
                 for rep in range(a.reps):
-                    guard = golden.Guard(guard_case, rows, a.min_pcc) if case is not None else None
+                    guard = golden.Guard(guard_case, users, a.min_pcc) if case is not None else None
                     record = a.record_golden and rep == 0 and users == record_users and isl not in recorded
                     recorder = golden.Recorder(tokens, a.golden_logit_steps) if record else None
                     prefill_s, steps, _ = runner.iteration(tokens, users, guard=guard, recorder=recorder)
@@ -395,7 +430,7 @@ def run_profile(a, mesh, generator, tokenizer, out, rows):
     if os.environ.get("TT_METAL_DEVICE_PROFILER") != "1":
         print("warning: TT_METAL_DEVICE_PROFILER is not set; run under `python -m tracy -r -p` (run_profile.sh)")
     if not 1 <= a.profile_batch <= rows:
-        sys.exit(f"--profile-batch {a.profile_batch}: one user per mesh row, so 1..{rows}")
+        sys.exit(f"--profile-batch {a.profile_batch}: one user per chip, so 1..{rows}")
     isl, note = effective_isl(a.profile_isl, 2, a.max_seq_len)
     tokens = with_users(text_tokens(tokenizer, rows, isl), a.profile_batch)
     model = generator.model

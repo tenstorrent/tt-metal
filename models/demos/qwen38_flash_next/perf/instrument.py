@@ -109,6 +109,20 @@ def layer_kind(args, layer_idx):
     return "gdn_ple" if layer_idx in args.ple_layer_ids else "gdn"
 
 
+# Entry points of a decoder layer's block (GDN or attention) and of its PLE, in both layouts: one user per mesh row
+# (forward_prefill / forward_decode / _ple) and one user per chip (the *_slots methods, and the per-user GDN's
+# forward_prefill_rows / forward_decode_row). A method the block does not have is skipped.
+BLOCK_METHODS = (
+    "forward_prefill",
+    "forward_decode",
+    "forward_prefill_slots",
+    "forward_decode_slots",
+    "forward_prefill_rows",
+    "forward_decode_row",
+)
+PLE_METHODS = ("_ple", "_ple_slots")
+
+
 def instrument_model(model, signposts=False):
     """Wrap the methods of a built Qwen38FlashNextModel in regions; signposts=True also emits Tracy signposts."""
     global _signposts
@@ -122,11 +136,14 @@ def instrument_model(model, signposts=False):
             _wrap(hc, "forward_pre", "hyper_connection")
             _wrap(hc, "forward_post", "hyper_connection")
         block = "gdn" if layer.is_linear else "attention"
-        _wrap(layer.attention, "forward_prefill", block)
-        _wrap(layer.attention, "forward_decode", block)
+        for method in BLOCK_METHODS:
+            if hasattr(layer.attention, method):
+                _wrap(layer.attention, method, block)
         _wrap(layer.moe, "forward", "moe")
         if layer.ple is not None:
-            _wrap(layer, "_ple", "ple_ngram")
+            for method in PLE_METHODS:
+                if hasattr(layer, method):
+                    _wrap(layer, method, "ple_ngram")
 
 
 def set_signposts(enabled):

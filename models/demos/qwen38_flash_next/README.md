@@ -54,6 +54,7 @@ Legend: 🟢 fully supported · 🟡 supported with known issues / limitations �
 | QSA sparse-attention indexer, prefill and decode | 🟡 [^qsa-limits] |
 | YaRN 1M context | 🟡 [^yarn] |
 | Full model + generator (chunked prefill, batched decode) | 🟡 [^model] |
+| Independent users, one per chip (up to 32) | 🟡 [^slots] |
 | Demo script | 🟡 [^model] |
 | vLLM serving | 🟡 [^vllm] |
 
@@ -64,7 +65,8 @@ Legend: 🟢 fully supported · 🟡 supported with known issues / limitations �
 [^qsa]: The qwen36 `TPAttention` has no QSA indexer, which is exact for contexts up to 2048 tokens (the indexer keeps every token below its budget). `tt/attention.py` (`Qwen38Attention`) adds it.
 [^qsa-limits]: Sparse attention (`ttnn.transformer.sparse_sdpa` over the indexer's token indices) is validated on hardware: the indexer and attention tests at the real budget, YaRN positions up to 1,048,575, and the model `cycle` stacks. On the simulator, attention is computed from plain ops (the indices as a dense host mask) because ttsim cannot run the kernel. Decode keeps one user per mesh row in the internal (non-paged) KV caches and runs `sparse_sdpa` on a single core (work is split by query token). A prefill chunk continues the key caches (`start`); its block scores are computed in groups of queries bounded by `SCORE_BYTES`.
 [^yarn]: Static YaRN from the served config (see [YaRN](#yarn-1m-context)); validated per layer on hardware up to position 1,048,575. Full-model runs above ~3K tokens need the chunked prefill, not yet run with the real checkpoint. Open: which YaRN correction range the GPU references use (HF or vLLM 0.24).
-[^vllm]: `tt/qwen38_vllm.py` (`Qwen38FlashNextForCausalLM`), registered by vllm-tt-plugin for `Qwen4ExpForConditionalGeneration`; one request at a time (copied to all 8 mesh rows), host sampling, no tracing. See [vLLM serving](#vllm-serving). Host-tested only.
+[^slots]: `Qwen38FlashNextModel(slot_users=True)`: `prefill_slots` / `decode_slots`, `tt/slots.py`, `tt/slot_attention.py`. See [One user per chip](#one-user-per-chip-up-to-32-users). Not yet run on hardware.
+[^vllm]: `tt/qwen38_vllm.py` (`Qwen38FlashNextForCausalLM`), registered by vllm-tt-plugin for `Qwen4ExpForConditionalGeneration`; lane DP, up to 32 requests (one per chip), host sampling, no tracing. See [vLLM serving](#vllm-serving). Host-tested only.
 [^sel]: A top-k selection is only defined up to ties (with random weights relu zeroes many block scores), so the selection is checked against the fp32 HF block scores: no block is kept or dropped against them by more than 1% of the top score (bf16).
 [^budget]: Attention over the real 2048-token budget does not finish on the 32-chip simulator, so these tests lower the indexer budget to 256 on both HF and the device; the real-budget cases are kept for hardware.
 
@@ -86,6 +88,7 @@ Legend: 🟢 fully supported · 🟡 supported with known issues / limitations �
 pytest models/demos/qwen38_flash_next/tests/test_weight_loading.py
 pytest models/demos/qwen38_flash_next/tests/test_rope_yarn.py
 pytest models/demos/qwen38_flash_next/tests/test_vllm_wrapper.py models/demos/qwen38_flash_next/tests/test_qwen4_exp_config.py
+pytest models/demos/qwen38_flash_next/tests/test_slots.py
 ```
 
 ### Block tests on a Blackhole Galaxy (8×4)
@@ -192,11 +195,25 @@ The breakdown below is estimated from the tensor shapes; the measurement is ~45%
 | Indexer key cache + pooled block cache, 12 layers, bf16 | 3.75 KiB | 3.75 GiB |
 | Prefill transients at a 2048-token chunk (MoE expert outputs ~1.3 GB, one indexer score group ≤ 512 MB plus its mask and bf16 copies, padded `sparse_sdpa` queries 64 MB) | — | ~3 GB |
 
-The caches are allocated for `max_seq_len` whatever the prompt length, so a 1M `max_seq_len` takes ~16 GiB per chip from the start by this estimate, ~23 GiB as measured. That leaves ~2 GiB per chip, less than the ~3 GB of prefill transients estimated below, so one 1M user per mesh row (8 in total) may not fit as it is today. It does not fit 32 users × 1M (the serving spec's 33,554,432-token pool): the 2 KV heads of 12 layers take 24 KiB per token in bf16 and the indexer keys 3.75 KiB, ~888 GiB in all, more than the ~805 GiB free on the 32 chips; today each KV head is also held twice in a mesh row and the indexer keys four times. With fp8 KV (`sparse_sdpa`'s `FP8_E4M3`), one copy of each KV head and the users spread over all 32 chips (one user per chip, or each user's sequence split across chips), the pool is ~504 GiB, ~15.75 GiB per chip (bfp8 indexer keys: ~450 GiB).
+The caches are allocated for `max_seq_len` whatever the prompt length, so a 1M `max_seq_len` takes ~16 GiB per chip from the start by this estimate, ~23 GiB as measured. That leaves ~2 GiB per chip, less than the ~3 GB of prefill transients estimated below, so one 1M user per mesh row (8 in total) may not fit as it is today. It does not fit 32 users × 1M (the serving spec's 33,554,432-token pool): the 2 KV heads of 12 layers take 24 KiB per token in bf16 and the indexer keys 3.75 KiB, ~888 GiB in all, more than the ~805 GiB free on the 32 chips; today each KV head is also held twice in a mesh row and the indexer keys four times. With fp8 KV (`sparse_sdpa`'s `FP8_E4M3`), one copy of each KV head and the users spread over all 32 chips (one user per chip, or each user's sequence split across chips), the pool is ~504 GiB, ~15.75 GiB per chip (bfp8 indexer keys: ~450 GiB). The one-user-per-chip layout below fits it.
+
+### One user per chip (up to 32 users)
+
+`Qwen38FlashNextModel(slot_users=True)` serves independent users: slot `4 r + c` is chip `(r, c)` (`tt/slots.py`). A mesh row carries its 4 users' tokens side by side in its residual; GDN and PLE run each user's segment with that user's state, MoE and hyper-connections are per token, and the attention (`tt/slot_attention.py`, `Qwen38SlotAttention`) runs whole on each chip for its own user (weights replicated over the row, the outputs gathered back over it).
+
+- `prefill_slots({slot: prompt})` prefills new users together from position 0, 1024 tokens per user and pass (`SLOT_PREFILL_CHUNK_TOKENS`), any prompt length; a user drops out after its last token, and the other slots keep their state: the cache writes go to per-chip positions (`update_padded_kv_cache(direct_offset=True)`, `0xFFFFFFFF` skips a chip), the GDN zeroes `beta` / `g` past each row's last valid token (the state update becomes the identity) and takes the conv state there, and the PLE takes its history at the same point. It returns each new user's last-token logits.
+- `decode_slots(tokens, active)` advances every active slot at its own position (per-chip RoPE, KV row and QSA selection).
+
+Per-chip memory with one user per chip at 1M (estimated, not measured): fp8 KV for both KV heads 12 GiB (1 KiB per token per layer), the QSA block cache 0.75 GiB (decode pools the block in progress from a per-chip running sum, so no raw token keys are kept), the replicated attention weights ~0.6 GB, prefill transients ~3 GB (4 users × 1024 tokens per row through the MoE). About 17 GB of the ~27 GB free; ~410 GiB of caches for 32 users × 1M.
+
+```bash
+pytest models/demos/qwen38_flash_next/tests/test_row_cache_write.py   # the per-chip cache write
+pytest models/demos/qwen38_flash_next/tests/test_galaxy_slots.py      # users of different lengths, added and reused, vs HF
+```
 
 ### vLLM serving
 
-vllm-tt-plugin registers `Qwen4ExpForConditionalGeneration` to `tt/qwen38_vllm.py` (`Qwen38FlashNextForCausalLM`); the serving spec is tt-inference-server's `qwen4_exp` impl on `BLACKHOLE_GALAXY` (`FABRIC_2D_TORUS_XY`). `initialize_vllm_model` passes vLLM's `hf_config` (with the YaRN `--hf-overrides`) to the model args, so the model runs the served RoPE, and accepts `--max-model-len` up to the positions of that RoPE (1,048,576). The model owns its RoPE (`supports_model_owned_rope_deltas`): it is text only, so there are no M-RoPE deltas, and `prefill_forward` returns logits only. A prompt is right-padded to a multiple of 128 and prefilled with `valid_len` (the padding sits in the last chunk and stays out of the logits and the decode state), in chunks inside one `prefill_forward` call (no `supports_chunked_prefill`). One request at a time: run with `--max_num_seqs 1`; the spec's `max_concurrency: 32` needs per-row sequences (lane DP) and the memory layout above first.
+vllm-tt-plugin registers `Qwen4ExpForConditionalGeneration` to `tt/qwen38_vllm.py` (`Qwen38FlashNextForCausalLM`); the serving spec is tt-inference-server's `qwen4_exp` impl on `BLACKHOLE_GALAXY` (`FABRIC_2D_TORUS_XY`). `initialize_vllm_model` passes vLLM's `hf_config` (with the YaRN `--hf-overrides`) to the model args, so the model runs the served RoPE, and accepts `--max-model-len` up to the positions of that RoPE (1,048,576). The model owns its RoPE (`supports_model_owned_rope_deltas`): it is text only, so there are no M-RoPE deltas, and `prefill_forward` returns logits only. The wrapper declares lane DP (`supports_tt_lane_dp`): the spec's `data_parallel_size: 8` gives one vLLM lane per mesh row with `max_num_seqs` 4 (= `max_concurrency` 32 / 8), and vLLM slot `lane * 4 + i` is chip `(lane, i)` of the model's one-user-per-chip layout. `prefill_forward` prefills the new requests (`empty_slots`) together; prompts are chunked inside the call (no `supports_chunked_prefill`). `decode_forward` steps every slot with `start_pos >= 0`.
 
 ### End-to-end benchmark
 
