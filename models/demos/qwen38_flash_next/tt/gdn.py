@@ -27,12 +27,15 @@ into B = 1 buffers, prefilled, and written back in place (the batch keeps its de
 The users of one column are in different mesh rows and may have prompts of different lengths, so a prefill call takes
 the number of valid tokens per row (row_valid): past it beta and g are zeroed, which makes the state update the
 identity (as qwen36's own valid_len masking does, but per row), and the conv state is taken at that point. A row with
-no valid tokens keeps its state unchanged.
+no valid tokens keeps its state unchanged. A decode step does the same for the users that do not take it
+(slots.DecodeKeep): their beta and g are zeroed and their conv window is put back, so a paused user's state does not
+move.
 
 The recurrent state of a user is a contiguous run of tiles of the batch, so _put_user writes it back in place with one
 page copy (update_padded_kv_cache direct_offset) whose offset is a runtime argument: one program for every user, and no
 rewrite of the other users' rows.
 """
+
 import os
 from contextlib import contextmanager
 
@@ -69,6 +72,9 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         # Chunked prefill: each forward_prefill continues from the recurrent and conv state the previous one left
         # (qwen36's cross-chunk carry); reset_state starts a new sequence from zeros.
         self._stable_state = True
+        # One user per chip (init_users): the users that take a decode step. None in the one-user-per-row layout,
+        # where every row decodes.
+        self._keep = None
 
     def forward_prefill(self, *args, **kwargs):
         with _fp32_g_gate():
@@ -81,6 +87,10 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
     def forward_decode(self, *args, **kwargs):
         with _fp32_g_gate():
             return super().forward_decode(*args, **kwargs)
+
+    def _recurrence_decode_fused(self, q, k, v, beta, g):
+        beta, g = self._hold_paused(beta, g)
+        return super()._recurrence_decode_fused(q, k, v, beta, g)
 
     # ------------------------------------------------------------------------------------- one user per chip
     def _zeros(self, shape, dtype=ttnn.bfloat16):
@@ -103,6 +113,7 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         # qwen36's prefill zeroes tap 0 of the decode window from this (B = 1, one user at a time); without it, it
         # uploads a zero tile on every prefill chunk.
         self._zero_conv0 = self._zeros((1, 1, self.qkv_dim_tp))
+        self._keep = None
         self.B = 1
         self.rec_state = self.conv_states = self.conv_carry = None
 
@@ -120,15 +131,43 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         """Every device tensor of the users' state (a traced decode saves and restores them around its warm-up)."""
         return [self._row_rec, *self._row_conv, *self._carries]
 
-    def forward_decode_row(self, x):
-        """One decode step of the row's users: x [1, 1, users, dim] (user u's token in row u) -> [1, 1, users, dim]."""
+    def forward_decode_row(self, x, keep=None):
+        """One decode step of the row's users: x [1, 1, users, dim] (user u's token in row u) -> [1, 1, users, dim].
+        keep: slots.DecodeKeep of the step (None: every user takes it). A user that does not keeps its recurrent
+        state and conv window (its output is unused)."""
         self.B = self.n_users
         self.rec_state, self.conv_states = self._row_rec, self._row_conv
+        held = None
+        if keep is not None:
+            held = [ttnn.clone(w) for w in self._row_conv]
+        self._keep = keep
         try:
-            return self.forward_decode(x)
+            with _paused_users_hold(self):
+                return self.forward_decode(x)
         finally:
+            self._keep = None
             self.B = 1
             self.rec_state = self.conv_states = None
+            if held is not None:
+                # Exact select (x * 1 + y * 0) with a [1, users, 1] mask broadcast over the channels.
+                for w, old in zip(self._row_conv, held):
+                    new_part = ttnn.multiply(w, keep.conv)
+                    old_part = ttnn.multiply(old, keep.conv_hold)
+                    kept = ttnn.add(new_part, old_part)
+                    ttnn.copy(kept, w)
+                    for t in (kept, new_part, old_part, old):
+                        ttnn.deallocate(t)
+
+    def _hold_paused(self, beta, g):
+        """beta, g [users, 1, Nv] of a decode step -> zero for the users that do not take it (the recurrence is then
+        the identity for them: no decay, no update)."""
+        keep = self._keep
+        if keep is None:
+            return beta, g
+        held = [ttnn.multiply(t, keep.gate) for t in (beta, g)]
+        ttnn.deallocate(beta)
+        ttnn.deallocate(g)
+        return held
 
     def _take_user(self, user):
         """Point the qwen36 state attributes at B = 1 copies of this user's rows of the batch (and its carry)."""
@@ -237,6 +276,23 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         per_device = values[:, None].expand(values.shape[0], cols, *values.shape[1:]).contiguous()
         t = per_chip(self.mesh, per_device, dtype, layout=ttnn.TILE_LAYOUT)  # [1, 1, *shape]
         return ttnn.reshape(t, (1, *values.shape[1:])) if values.dim() > 1 else t
+
+
+@contextmanager
+def _paused_users_hold(gdn):
+    """The unfused decode recurrence (a qwen36 module function) with beta and g of paused users zeroed; the fused
+    one is Qwen38GatedDeltaNet._recurrence_decode_fused."""
+    saved = qwen36_gdn.recurrent_gated_delta_rule_decode_reordered_ttnn
+
+    def held(q, k, v, beta, g, *args, **kwargs):
+        beta, g = gdn._hold_paused(beta, g)
+        return saved(q, k, v, beta, g, *args, **kwargs)
+
+    qwen36_gdn.recurrent_gated_delta_rule_decode_reordered_ttnn = held
+    try:
+        yield
+    finally:
+        qwen36_gdn.recurrent_gated_delta_rule_decode_reordered_ttnn = saved
 
 
 # One-hot row selection must reproduce the conv inputs exactly.

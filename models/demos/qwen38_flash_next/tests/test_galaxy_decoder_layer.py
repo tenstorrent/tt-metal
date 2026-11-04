@@ -40,7 +40,14 @@ from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecod
 from models.demos.qwen38_flash_next.tt.model_config import Qwen38FlashNextModelArgs
 from models.demos.qwen38_flash_next.tt.ngram_embedding import NGramConfig, Qwen38NGramEmbedding
 from models.demos.qwen38_flash_next.tt.slot_attention import PrefillChunk
-from models.demos.qwen38_flash_next.tt.slots import SlotPass, per_chip, per_chip_positions
+from models.demos.qwen38_flash_next.tt.slots import (
+    SKIP,
+    DecodeKeep,
+    SlotPass,
+    per_chip,
+    per_chip_local,
+    per_chip_positions,
+)
 from models.tt_transformers.tt.ccl import TT_CCL
 
 PCC = 0.99
@@ -51,6 +58,8 @@ LAYERS = {"gdn": (0, 128), "attention": (3, 64), "ple": (1, 128)}
 # Consecutive decode steps checked after the prefill (QWEN38_DECODE_STEPS; 0 checks the prefill only). The default
 # runs several, so the state each decode step writes is read by the next one.
 DECODE_STEPS = int(os.environ.get("QWEN38_DECODE_STEPS", "3"))
+# Decode steps of the one-user-per-chip test: enough for several pause / resume cycles of each user.
+SLOT_DECODE_STEPS = max(DECODE_STEPS, 7)
 # The SDPA kernel packs with L1 accumulation in its softmax row reductions regardless of the compute config, and
 # ttsim does not model it (Disable_pack_zero_flags): the attention layer runs on hardware only.
 VARIANTS = [
@@ -307,7 +316,10 @@ def test_decoder_layer_slots_matches_hf(mesh_device, variant):
     """The layer with one user per chip (slot_users): user i on chip (i // cols, i % cols), 32 users with prompts of
     different lengths prefilled together in chunks of 128 (GDN and PLE with per-row valid tokens, attention per chip),
     then decode steps at their own positions. Every user's new residual and block (GDN / attention) output must match
-    HF on its own sequence."""
+    HF on its own sequence. Users sit out decode steps in a rotating pattern (every third user per step, a different
+    third each step, all users in the last one): every user pauses and resumes several times, at different positions
+    from its neighbours, and must resume from unchanged state (GDN recurrent state and conv window, PLE history and
+    n-gram context, KV cache)."""
     layer_idx, _ = LAYERS[variant]
     rows, cols = mesh_device.shape
     n_users = rows * cols
@@ -323,7 +335,7 @@ def test_decoder_layer_slots_matches_hf(mesh_device, variant):
     layer.restart_users(torch.ones(rows, cols, dtype=torch.bool))
     lengths = _slot_lengths(n_users)
     grid = lengths.reshape(rows, cols)
-    h, ids = _inputs(n_users, 2 * SLOT_CHUNK + DECODE_STEPS, cfg, seed=layer_idx + 11)
+    h, ids = _inputs(n_users, 2 * SLOT_CHUNK + SLOT_DECODE_STEPS, cfg, seed=layer_idx + 11)
     reference, mixer_ref, _ = _hf_blocks(hf_layer, cfg, h, ids if variant == "ple" else None)
 
     mixer = {}
@@ -368,9 +380,12 @@ def test_decoder_layer_slots_matches_hf(mesh_device, variant):
         f"layer {layer_idx} ({variant}): {n_users} users of {int(lengths.min())}..{int(lengths.max())} tokens match HF"
     )
 
-    active = torch.ones(rows, cols, dtype=torch.bool)
-    for s in range(DECODE_STEPS):
-        positions = grid + s
+    taken = torch.zeros(rows, cols, dtype=torch.long)  # decode steps each user has taken
+    for s in range(SLOT_DECODE_STEPS):
+        active = torch.ones(rows, cols, dtype=torch.bool)
+        if s < SLOT_DECODE_STEPS - 1:
+            active.view(-1)[s % 3 :: 3] = False  # paused this step; they decode the same position on their next
+        positions = grid + taken
         h_row = torch.zeros(rows, 1, cols, h.shape[-1])
         tok = torch.zeros(rows, cols, 1, dtype=torch.long)
         for i in range(n_users):
@@ -382,13 +397,30 @@ def test_decoder_layer_slots_matches_hf(mesh_device, variant):
         cos, sin = (
             per_chip(mesh_device, t.reshape(shape), ttnn.bfloat16, layout=ttnn.TILE_LAYOUT) for t in (cos_h, sin_h)
         )
-        write = per_chip_positions(mesh_device, positions)
-        step = SlotPass("decode", tok, active.long(), cos=cos, sin=sin, rows=write, positions=positions, active=active)
+        write = per_chip_positions(mesh_device, torch.where(active, positions, torch.tensor(SKIP)))
+        keep = DecodeKeep(**{k: per_chip_local(mesh_device, v, dt) for k, (v, dt) in DecodeKeep.host(active).items()})
+        ngram_in = {layer_idx: layer.decode_ngram(tok[..., 0], active)} if variant == "ple" else None
+        step = SlotPass(
+            "decode",
+            tok,
+            active.long(),
+            cos=cos,
+            sin=sin,
+            rows=write,
+            positions=positions,
+            active=active,
+            ngram=ngram_in,
+            keep=keep,
+        )
         out = per_device(
             mesh_device, layer.forward(to_rows(mesh_device, h_row.to(torch.bfloat16)), mode="decode", slots=step)
         )
+        for t in [cos, sin, write, *(getattr(keep, k) for k in DecodeKeep.NAMES), *(ngram_in or {}).values()]:
+            ttnn.deallocate(t)
         for i in range(n_users):
             r, c = divmod(i, cols)
+            if not active[r, c]:
+                continue
             t = int(positions[r, c])
             for what, value, expected in (
                 ("residual", out[r, 0, c], reference),
@@ -396,4 +428,6 @@ def test_decoder_layer_slots_matches_hf(mesh_device, variant):
             ):
                 p = pcc(value, expected[i, t])
                 assert p >= PCC, f"layer {layer_idx} ({variant}) user {i} decode at {t} {what}: PCC {p:.6f}"
-    print(f"layer {layer_idx} ({variant}): {DECODE_STEPS} decode step(s) of {n_users} users match HF")
+        taken += active.long()
+    assert int(taken.min()) >= 2, "every user must decode across its pauses"
+    print(f"layer {layer_idx} ({variant}): {SLOT_DECODE_STEPS} decode steps of {n_users} users match HF")

@@ -22,6 +22,11 @@ GDN and PLE state, n-gram contexts and slot positions. Replays with different ac
 with the others waiting) must each give the same logits and the same next state as an eager decode of the same step
 from the same state, and a waiting user's KV rows and QSA blocks must not change.
 
+test_paused_users_keep_their_state: users that skip several decode steps (eager or replayed, with the fused GDN
+recurrence or without), while users of their rows decode, a new user is prefilled next to them and a slot of their row
+is reused, keep their GDN recurrent state, conv windows and carries, their PLE conv history and their n-gram context bit
+for bit, and decode correctly (against HF) when they resume.
+
 test_qsa_store_of_inactive_and_completing_users: one decode step (eager or a traced replay) with users that complete a
 QSA block, users in the middle of one and live users that skip the step (one of them would complete a block). Only the
 completing users' block row may change, matching the block a prefill of the same tokens pools, and the skipped users'
@@ -445,3 +450,96 @@ def test_qsa_store_of_inactive_and_completing_users(mesh_device, decode_mode):
             cache_p[at(pooled_slot)][block],
             f"layer {i}: decoded block {block} vs prefill",
         )
+
+
+def _user_state(model, slot):
+    """Host copies of one user's GDN state (recurrent state, conv windows, carries) and PLE conv history, on every chip
+    of its mesh row: {name: tensor}. The row's users are batched: user c is index c of the state's user dim."""
+    rows, cols = model.mesh.shape
+    r, c = divmod(slot, cols)
+    chips = range(r * cols, (r + 1) * cols)  # get_device_tensors lists the chips in mesh order
+
+    def per_chip(t, index):
+        return torch.stack([ttnn.to_torch(ttnn.get_device_tensors(t)[d])[index].float() for d in chips])
+
+    out = {}
+    for i, layer in enumerate(model.layers):
+        att = layer.attention
+        if layer.is_linear:
+            out[f"layer {i} recurrent"] = per_chip(att._row_rec, (c,))
+            for k, w in enumerate(att._row_conv):
+                out[f"layer {i} conv {k}"] = per_chip(w, (slice(None), c))
+            out[f"layer {i} carry"] = per_chip(att._carries[c], (slice(None),))
+        if layer.ple is not None:
+            out[f"layer {i} ple history"] = per_chip(layer.ple_history, (slice(None), c))
+            out[f"layer {i} ngram context"] = torch.as_tensor(layer.ple_states[c].token_context[r]).clone()
+    return out
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
+@pytest.mark.parametrize("decode_mode", ["eager", "traced"])
+@pytest.mark.parametrize("gdn", ["unfused", "fused"])
+def test_paused_users_keep_their_state(mesh_device, decode_mode, gdn):
+    model, hf_model, cfg = _model(mesh_device)
+    for layer in model.layers:
+        if layer.is_linear:
+            layer.attention.decode_fused = gdn == "fused"
+    cols = mesh_device.shape[1]
+    g = torch.Generator().manual_seed(17)
+    steps = 3
+    # Paused users in different rows and columns, next to active users of the same rows.
+    lengths = {0: 300, 1: 150, 5: 130, 6: 200, 18: 384, 31: 200}
+    paused = (1, 6, 31)
+    seqs = {s: torch.randint(0, cfg.vocab_size, (n + 2 * steps + 1,), generator=g) for s, n in lengths.items()}
+    refs = {s: ref.run_causal_lm(hf_model, seqs[s][None])[0] for s in paused}
+    model.prefill_slots({s: seqs[s][:n] for s, n in lengths.items()})
+    pos = dict(lengths)
+    traced = SlotDecodeTrace(model) if decode_mode == "traced" else None
+    decode_step = model.decode_slots if traced is None else traced.decode
+
+    def decode(slots):
+        tokens = torch.zeros(model.rows, cols, dtype=torch.long)
+        active = torch.zeros(model.rows, cols, dtype=torch.bool)
+        for s in slots:
+            tokens[divmod(s, cols)] = seqs[s][pos[s]]
+            active[divmod(s, cols)] = True
+        logits = decode_step(tokens, active)
+        for s in slots:
+            pos[s] += 1
+        return logits
+
+    def check_paused(what):
+        for s in paused:
+            now = _user_state(model, s)
+            changed = [k for k in kept[s] if not torch.equal(now[k], kept[s][k])]
+            assert not changed, f"{gdn} {decode_mode} {what}: paused slot {s} changed {changed[:4]}"
+
+    try:
+        kept = {s: _user_state(model, s) for s in paused}
+        for step in range(steps):
+            decode([s for s in lengths if s not in paused])
+            check_paused(f"step {step}")
+        # Other users of the paused users' rows start while they wait: a new user next to slot 1 (row 0), slot 5 of
+        # slot 6's row reused by a new user. Their prefills restart those users' state and write the rows' history.
+        for s, n in ((2, 170), (5, 260)):
+            if s in pos:
+                model.slots.free(s)
+            seqs[s] = torch.randint(0, cfg.vocab_size, (n + 2 * steps + 1,), generator=g)
+            model.prefill_slots({s: seqs[s][:n]})
+            pos[s] = n
+            check_paused(f"prefill of slot {s}")
+        for step in range(steps):
+            decode([s for s in pos if s not in paused])
+            check_paused(f"step {step} after the prefills")
+        # Resumed, the paused users continue where they stopped.
+        logits = decode(list(pos))
+        for s in paused:
+            _check(
+                logits[divmod(s, cols)], refs[s][lengths[s]], f"{gdn} {decode_mode}: slot {s} resumed at {lengths[s]}"
+            )
+    finally:
+        if traced is not None:
+            traced.release()

@@ -4,7 +4,7 @@
 
 import torch
 
-from models.demos.qwen38_flash_next.tt.slots import SKIP, SlotTable
+from models.demos.qwen38_flash_next.tt.slots import SKIP, DecodeKeep, SlotTable, chip_blocks
 
 
 def test_slot_is_row_major_over_the_mesh():
@@ -38,3 +38,37 @@ def test_decode_writes_each_live_slot_at_its_own_position():
     active = torch.ones(2, 2, dtype=torch.bool)
     assert t.decode_positions(active).tolist() == [[5, SKIP], [SKIP, 2]]
     assert t.grid({3: 11}, -1).tolist() == [[-1, -1], [-1, 11]]
+
+
+def _shard(global_values, rows, cols):
+    """ShardTensor2dMesh(dims=(0, 1)) on the host: chip (r, c)'s block of the global tensor."""
+    a, b = global_values.shape[0] // rows, global_values.shape[1] // cols
+    return lambda r, c: global_values[r * a : (r + 1) * a, c * b : (c + 1) * b]
+
+
+def test_chip_blocks_give_every_chip_its_own_block():
+    rows, cols = 3, 2
+    values = torch.arange(rows * cols * 4 * 5 * 6).reshape(rows, cols, 4, 5, 6)
+    shard = _shard(chip_blocks(values), rows, cols)
+    for r in range(rows):
+        for c in range(cols):
+            assert torch.equal(shard(r, c), values[r, c])
+
+
+def test_decode_keep_holds_each_rows_user_flags_on_all_its_chips():
+    """Every chip of mesh row r holds the flags of row r's users, along the users axis of each mask, and the hold
+    masks are their complement."""
+    rows, users = 2, 4
+    active = torch.tensor([[True, False, True, True], [False, False, True, False]])
+    host = DecodeKeep.host(active)
+    assert set(host) == set(DecodeKeep.NAMES)
+    locals_ = {"gate": (users, 1, 1), "conv": (1, users, 1), "conv_hold": (1, users, 1), "ple": (1, users, 1, 1)}
+    locals_["ple_hold"] = locals_["ple"]
+    for name, (values, _) in host.items():
+        shard = _shard(chip_blocks(values), rows, users)
+        for r in range(rows):
+            flags = active[r].float() if not name.endswith("_hold") else 1.0 - active[r].float()
+            for c in range(users):
+                block = shard(r, c)
+                assert tuple(block.shape) == locals_[name], f"{name}: {tuple(block.shape)}"
+                assert torch.equal(block.flatten(), flags), f"{name} chip ({r}, {c})"

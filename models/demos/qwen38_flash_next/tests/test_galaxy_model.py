@@ -41,7 +41,7 @@ perplexity of the text must be that of a working language model.
 test_model_real_weights_serving (opt-in, QWEN38_REAL_WEIGHTS=1): all 48 layers with the checkpoint's weights in the
 serving configuration: 32 concurrent users, one per chip, of mixed prompt lengths (130 to 2200 tokens: some cross the
 1024-token prefill pass, two the 2048-token QSA budget). Half of the users are prefilled and decode, the other half
-are prefilled while they wait, then all decode, and four slots are freed and reused by new
+are prefilled while they wait, then all decode, some users skip a step, and four slots are freed and reused by new
 users. Same self-consistency check as test_model_real_weights: each user's prefill and decode logits must reproduce
 one prefill of its whole sequence (per user median PCC >= 0.98, top-1 agreement >= 0.98), and the next-token
 perplexity must be that of a working language model.
@@ -534,6 +534,7 @@ SERVING_LENGTHS[26] = 2176
 SERVING_REUSED = (3, 10, 21, 28)  # slots freed and reused by new users
 SERVING_REUSED_LENGTHS = (170, 1100, 420, 2048 - 64)
 SERVING_STEPS = (4, 8, 4)  # decode steps: first half alone, all users, after the reuse
+SERVING_SKIP_STEP = 2  # in the second phase, every fifth live user skips this step
 # Users whose reference prefill runs together: bounds the host logits (~1 MB per token and user).
 SERVING_REF_GROUP = 8
 
@@ -623,7 +624,7 @@ def test_model_real_weights_serving(mesh_device):
     prefill(first)
     decode(SERVING_STEPS[0])
     prefill(second)  # the first half waits
-    decode(SERVING_STEPS[1])
+    decode(SERVING_STEPS[1], skip_step=SERVING_SKIP_STEP)
     for s in SERVING_REUSED:
         model.slots.free(s)
         del live[s]

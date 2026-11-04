@@ -43,7 +43,15 @@ from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecod
 from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection, expand_streams
 from models.demos.qwen38_flash_next.tt.ngram_embedding import NGramConfig, Qwen38NGramEmbedding
 from models.demos.qwen38_flash_next.tt.slot_attention import PrefillChunk, decode_width
-from models.demos.qwen38_flash_next.tt.slots import SlotDecodeInputs, SlotPass, SlotTable, per_chip, per_chip_positions
+from models.demos.qwen38_flash_next.tt.slots import (
+    DecodeKeep,
+    SlotDecodeInputs,
+    SlotPass,
+    SlotTable,
+    per_chip,
+    per_chip_local,
+    per_chip_positions,
+)
 from models.demos.qwen38_flash_next.tt.weight_mapping import check_weight_coverage
 from models.tt_transformers.tt.ccl import TT_CCL
 
@@ -547,9 +555,9 @@ class Qwen38FlashNextModel:
 
     def decode_inputs(self, tokens, active, inputs=None, width=None):
         """The host part of a decode step -> SlotDecodeInputs on device: the token ids, each chip's RoPE and KV row,
-        the QSA indexer inputs (shared by the attention layers) and every user's PLE n-gram embeddings (this advances
-        the users' n-gram contexts). inputs: write into these (a traced decode's fixed tensors) instead of new ones;
-        width: the QSA block columns (default: decode_width)."""
+        the QSA indexer inputs (shared by the attention layers), which users take the step (DecodeKeep) and every
+        user's PLE n-gram embeddings (this advances the active users' n-gram contexts). inputs: write into these (a
+        traced decode's fixed tensors) instead of new ones; width: the QSA block columns (default: decode_width)."""
         table = self.slots
         assert table is not None, "decode_slots needs slot_users=True"
         tokens = torch.as_tensor(tokens, dtype=torch.long).reshape(self.rows, self.cols)
@@ -572,23 +580,19 @@ class Qwen38FlashNextModel:
             attention[0].reset_state()
             w = self.decode_width(active) if width is None else width
             inputs.qsa = attention[0].indexer.decode_inputs(positions, active, inputs=inputs.qsa, width=w)
-        ids = tokens[..., None]  # [rows, cols, 1]
+        for name, (values, dtype) in DecodeKeep.host(active).items():
+            inputs.put(f"keep.{name}", lambda: per_chip_local(self.mesh, values, dtype))
         for layer in self.layers:
-            if layer.ple is None:
-                continue
-            for c, state in enumerate(layer.ple_states):
-                inputs.put(f"ngram.{layer.layer_idx}.{c}", lambda: state.ngram_forward(layer.ngram, ids[:, c]))
+            if layer.ple is not None:
+                inputs.put(f"ngram.{layer.layer_idx}", lambda: layer.decode_ngram(tokens, active))
         return inputs
 
     def decode_slots_device(self, inputs):
         """One decode step on device from its inputs (decode_inputs) -> device logits [1, 1, cols, vocab / cols] per
         mesh row. The same ops every step for one QSA width: a decode trace captures this. Positions are not
         advanced (the caller does, after the step)."""
-        ngram = {}
-        for name, t in inputs.tensors.items():
-            if name.startswith("ngram."):
-                _, layer, c = name.split(".")
-                ngram.setdefault(int(layer), {})[int(c)] = t
+        ngram = {int(name.split(".")[1]): t for name, t in inputs.tensors.items() if name.startswith("ngram.")}
+        keep = DecodeKeep(**{name: inputs.tensors[f"keep.{name}"] for name in DecodeKeep.NAMES})
         step = SlotPass(
             "decode",
             inputs.tokens[..., None],
@@ -601,6 +605,7 @@ class Qwen38FlashNextModel:
             qsa=inputs.qsa,
             ids_device=inputs.ids,
             ngram=ngram or None,
+            keep=keep,
         )
         h = self._run_slot_layers(step)
         logits = self._logits_device(h)
