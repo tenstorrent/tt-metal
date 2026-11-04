@@ -63,6 +63,62 @@ def test_gdn_2d_tp_matches_hf(mesh_device, seq_len):
         assert_rows_match(out, reference[:, t : t + 1], PCC, f"GDN decode step {step}")
 
 
+# Trace replays checked by the fused decode trace test (one replay per decode position).
+TRACE_REPLAYS = 4
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=20_000_000)
+@pytest.mark.parametrize("seq_len", [128])
+def test_gdn_2d_tp_fused_decode_trace(mesh_device, seq_len, monkeypatch):
+    """GDN_DECODE_FUSED=1 decode through a captured trace with _stable_state, as in serving.
+
+    One eager step compiles the ops, then forward_decode is captured once and replayed. gdn_decode
+    updates the fixed-address fp32 rec_state in place, so every replay must continue the recurrence
+    and match the HF reference at its position.
+    """
+    monkeypatch.setenv("GDN_DECODE_FUSED", "1")
+    args = _args(mesh_device)
+    hf_gdn = ref.gdn(ref.text_config())
+    gdn = Qwen38GatedDeltaNet(
+        mesh_device, args, load_gdn_weights_tp(mesh_device, ref.state_dict(hf_gdn), args), TT_CCL(mesh_device)
+    )
+    gdn.reset_state()
+    gdn._stable_state = True  # fixed-address state, as the model sets it before decode trace capture
+
+    gen = torch.Generator().manual_seed(2)
+    x = torch.randn(mesh_device.shape[0], seq_len + 1 + TRACE_REPLAYS, args.dim, generator=gen).to(torch.bfloat16)
+    reference = ref.run_gdn(hf_gdn, x)
+
+    out = gdn.forward_prefill(to_rows(mesh_device, x[:, None, :seq_len]), capture_state=True)
+    assert_rows_match(per_device(mesh_device, out), reference[:, :seq_len], PCC, f"GDN prefill T={seq_len}")
+    ttnn.deallocate(out)
+    rec_addr = gdn.rec_state.buffer_address()
+
+    # Eager step: compiles every op before capture and checks the first decode position.
+    x_in = to_rows(mesh_device, x[:, None, seq_len : seq_len + 1])
+    out = gdn.forward_decode(x_in)
+    assert_rows_match(per_device(mesh_device, out), reference[:, seq_len : seq_len + 1], PCC, "fused decode eager")
+    ttnn.deallocate(out)
+
+    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    out = gdn.forward_decode(x_in)
+    ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+    try:
+        for step in range(1, 1 + TRACE_REPLAYS):
+            t = seq_len + step
+            x_new = to_rows(mesh_device, x[:, None, t : t + 1])
+            ttnn.copy(x_new, x_in)
+            ttnn.deallocate(x_new)
+            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+            assert_rows_match(per_device(mesh_device, out), reference[:, t : t + 1], PCC, f"fused trace replay {step}")
+    finally:
+        ttnn.release_trace(mesh_device, trace_id)
+    assert gdn.rec_state.buffer_address() == rec_addr, "rec_state moved, so the trace would read a stale address"
+    ttnn.deallocate(out)
+    ttnn.deallocate(x_in)
+
+
 @torch.no_grad()
 @parametrize_galaxy()
 # SDPA uses packer L1 accumulation in its softmax row reductions whatever the compute config; ttsim aborts on it.

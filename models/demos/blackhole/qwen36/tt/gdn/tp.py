@@ -209,6 +209,8 @@ class TPGatedDeltaNet:
         self.rec_state = None
         # In-place state updates for decode/prefill traces (set by model allocate_kv_caches)
         self._stable_state = False
+        # Fused gdn_decode recurrence (GDN_DECODE_FUSED=1), read once here; callers may also set it directly.
+        self.decode_fused = os.environ.get("GDN_DECODE_FUSED") == "1"
         self.conv_carry = None  # cross-chunk prefill conv carry [1, K-1, qkv_dim_tp]
         # Native ttnn.conv1d depthwise prefill; L1_FULL slice keeps it trace-safe.
         # Only used when valid_len is None (masked buckets keep the MAC FIR).
@@ -975,13 +977,14 @@ class TPGatedDeltaNet:
             or self.rec_state.memory_config().is_sharded()
         ):
             # Same placement as the unfused path: the state moves to fp32 L1 on the first step and stays there.
-            rec = self.rec_state
-            if rec.dtype != ttnn.float32:
-                rec = ttnn.typecast(rec, ttnn.float32, memory_config=_L1)
+            # Both calls allocate a new buffer here: to_memory_config returns its input only when the
+            # memory config is unchanged, and this branch runs only when it changes (DRAM or sharded -> L1).
+            old_state = self.rec_state
+            if old_state.dtype != ttnn.float32:
+                self.rec_state = ttnn.typecast(old_state, ttnn.float32, memory_config=_L1)
             else:
-                rec = ttnn.to_memory_config(rec, _L1)
-            ttnn.deallocate(self.rec_state)
-            self.rec_state = rec
+                self.rec_state = ttnn.to_memory_config(old_state, _L1)
+            ttnn.deallocate(old_state)
 
         # l2 norm and q scaling stay outside the op, as in the unfused path.
         q32, k32, v32, beta32, g32 = (ttnn.typecast(t, ttnn.float32, memory_config=_L1) for t in (q, k, v, beta, g))
@@ -1044,7 +1047,7 @@ class TPGatedDeltaNet:
         g = ttnn.reshape(g, (B, 1, Nv))
 
         # TODO: validate on Qwen3.6 - test_gdn_tp.py not run (checkpoint unavailable at review time)
-        if os.environ.get("GDN_DECODE_FUSED") == "1":
+        if self.decode_fused:
             o = self._recurrence_decode_fused(q, k, v, beta, g)
         else:
             # fp32 decode step by default (QWEN35_GDN_DECODE_BF16=1 reverts)
@@ -1066,6 +1069,10 @@ class TPGatedDeltaNet:
                     ttnn.copy(new_rec, self.rec_state)
                     ttnn.deallocate(new_rec)
             else:
+                # Free the old state when the recurrence returned a new buffer (first step: DRAM -> L1).
+                # Later steps update the L1 state in place, so both names share one buffer and nothing is freed.
+                if new_rec.buffer_address() != self.rec_state.buffer_address():
+                    ttnn.deallocate(self.rec_state)
                 self.rec_state = new_rec
 
         out_r = ttnn.reshape(o, (B, Nv, Dv))
