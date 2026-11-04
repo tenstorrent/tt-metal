@@ -41,6 +41,8 @@ from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
 from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecoderLayer
 from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection, expand_streams
 from models.demos.qwen38_flash_next.tt.ngram_embedding import NGramConfig, Qwen38NGramEmbedding
+from models.demos.qwen38_flash_next.tt.slot_attention import PrefillChunk
+from models.demos.qwen38_flash_next.tt.slots import SlotPass, SlotTable, per_chip, per_chip_positions
 from models.demos.qwen38_flash_next.tt.weight_mapping import check_weight_coverage
 from models.tt_transformers.tt.ccl import TT_CCL
 
@@ -49,10 +51,17 @@ PREFILL_CHUNK = 128
 # A prompt goes through the layers in chunks of at most this many tokens (chunked prefill): the whole-prompt pass runs
 # out of L1 in the GDN conv1d above ~3K tokens, and the MoE's per-call DRAM grows with the tokens.
 PREFILL_CHUNK_TOKENS = 2048
+# One user per chip: prompt tokens per user and prefill pass (a mesh row carries its 4 users' chunks side by side).
+SLOT_PREFILL_CHUNK_TOKENS = 1024
 
 # lm_head: bfp8 weights, fp32 accumulation over the hidden dim.
 COMPUTE_LM_HEAD = ttnn.types.BlackholeComputeKernelConfig(
     math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=PACKER_L1_ACC
+)
+
+# One-hot row selection (the last prompt token of each user): exact.
+COMPUTE_EXACT = ttnn.types.BlackholeComputeKernelConfig(
+    math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
 )
 
 
@@ -66,16 +75,20 @@ class Qwen38FlashNextModel:
         cache_dir=None,
         text_config=None,
         indexer_cfg=None,
-        prefill_chunk=PREFILL_CHUNK_TOKENS,
+        prefill_chunk=None,
         multicore_router=None,
+        slot_users=False,
     ):
         """checkpoint: Qwen4ExpCheckpoint (lazy safetensors) or StateDictCheckpoint (tests), read through
         .layer(i), .globals() and .ngram_table(). n_layers: the first n decoder layers (all when None).
         cache_dir: device-weight cache root (args.weight_cache_path()), None to always convert from the
         checkpoint (random-weight tests). text_config: HF text config for the n-gram hashing (default: the
         checkpoint's; tests pass their shrunk n-gram vocabulary). indexer_cfg: QSA indexer config of the attention
-        layers (default: the model's; tests lower the budget). prefill_chunk: tokens per prefill pass (a multiple
-        of PREFILL_CHUNK)."""
+        layers (default: the model's; tests lower the budget). prefill_chunk: tokens per prefill pass and user (a
+        multiple of PREFILL_CHUNK; default PREFILL_CHUNK_TOKENS, SLOT_PREFILL_CHUNK_TOKENS with slot_users).
+        slot_users: one user per chip (prefill_slots / decode_slots, tt/slots.py) instead of one per mesh row."""
+        if prefill_chunk is None:
+            prefill_chunk = SLOT_PREFILL_CHUNK_TOKENS if slot_users else PREFILL_CHUNK_TOKENS
         assert prefill_chunk > 0 and prefill_chunk % PREFILL_CHUNK == 0, f"prefill_chunk {prefill_chunk}"
         self.mesh = mesh
         self.args = args
@@ -123,6 +136,7 @@ class Qwen38FlashNextModel:
                     cache_dir=None if cache_dir is None else cache_dir / f"layers.{i}",
                     indexer_cfg=indexer_cfg,
                     multicore_router=multicore_router,
+                    slot_users=self.cols if slot_users else None,
                 )
             )
         self.has_attention = any(not layer.is_linear for layer in self.layers)
@@ -154,6 +168,7 @@ class Qwen38FlashNextModel:
         # TEN-39: overlap host N-gram lookup with preceding decoder layers.
         # Set False for synchronous baseline measurements and debugging.
         self.enable_ngram_overlap = True
+        self.slots = SlotTable(self.rows, self.cols) if slot_users else None
 
     def reset_state(self):
         """New sequences on every row: clear the GDN / attention / PLE state of every layer."""
@@ -323,3 +338,130 @@ class Qwen38FlashNextModel:
         ttnn.deallocate(h)
         self.position = position + 1
         return logits[:, -1]
+
+    # ------------------------------------------------------------------------------------- one user per chip
+    def prefill_slots(self, prompts, all_logits=False):
+        """New users {slot: token ids [L]} (tt/slots.py: slot cols * r + c is chip (r, c)), prefilled together from
+        position 0; every other slot keeps its state. -> {slot: logits [vocab] of its last prompt token}, or with
+        all_logits {slot: logits [L, vocab] of every prompt token} (tests: ~1 MB of host logits per token and user).
+        Their prompts go through the layers in passes of prefill_chunk tokens per user (fewer at the end, a multiple
+        of PREFILL_CHUNK), user c's tokens in segment c of its mesh row; a user drops out after its last token."""
+        table = self.slots
+        assert table is not None, "prefill_slots needs slot_users=True"
+        assert prompts, "no prompts"
+        prompts = {s: torch.as_tensor(p, dtype=torch.long).flatten() for s, p in prompts.items()}
+        for s, p in prompts.items():
+            self._check_tokens(p[None], f"prefill slot {s}")
+            assert 0 < p.numel() < self.args.max_seq_len, f"slot {s}: prompt of {p.numel()} tokens"
+        lengths = table.grid({s: p.numel() for s, p in prompts.items()}, 0)
+        new = table.grid({s: 1 for s in prompts}, 0).bool()
+        table.start(prompts)
+        for layer in self.layers:
+            layer.restart_users(new)
+        attention = [layer.attention for layer in self.layers if not layer.is_linear]
+        ratio = attention[0].indexer.cfg.compress_ratio if attention else 4  # the QSA block size
+        total = int(lengths.max())
+        logits = {}
+        every = {s: [] for s in prompts}
+        for start in range(0, total, self.prefill_chunk):
+            n = min(self.prefill_chunk, -(-(total - start) // PREFILL_CHUNK) * PREFILL_CHUNK)
+            valid = (lengths - start).clamp(0, n) * new
+            ends = new & (lengths > start) & (lengths <= start + n)
+            ids = torch.zeros(self.rows, self.cols, n, dtype=torch.long)
+            for s, p in prompts.items():
+                r, c = table.chip(s)
+                v = int(valid[r, c])
+                ids[r, c, :v] = p[start : start + v]
+            chunk = PrefillChunk.build(self.mesh, start, n, valid, ends, ratio)
+            cos, sin = self.args.rope_tables.prefill(self.mesh, n, start=start)
+            step = SlotPass("prefill", ids, valid, cos=cos, sin=sin, chunk=chunk)
+            try:
+                h = self._run_slot_layers(step)
+            finally:
+                chunk.free()
+                ttnn.deallocate(cos)
+                ttnn.deallocate(sin)
+            if all_logits:
+                self._collect_all_logits(h, valid, n, every)
+            elif ends.any():
+                # The last prompt token of every user that ends here: row c * n + valid - 1 of its mesh row.
+                sel = torch.zeros(self.rows, 1, self.cols, self.cols * n)
+                for r, c in ends.nonzero().tolist():
+                    sel[r, 0, c, c * n + int(valid[r, c]) - 1] = 1.0
+                last = self._pick_rows(h, sel)
+                out = self._logits(last)  # [rows, cols, vocab]
+                ttnn.deallocate(last)
+                for r, c in ends.nonzero().tolist():
+                    logits[r * self.cols + c] = out[r, c]
+            ttnn.deallocate(h)
+        table.position[new] = lengths[new]
+        if all_logits:
+            return {s: torch.cat(parts) for s, parts in every.items()}
+        return logits
+
+    def _collect_all_logits(self, h, valid, n, every):
+        """The logits of every valid token of the pass: segment c of each mesh row, column by column."""
+        for c in range(self.cols):
+            if not valid[:, c].any():
+                continue
+            sel = torch.zeros(self.rows, 1, n, self.cols * n)
+            sel[:, 0, torch.arange(n), c * n + torch.arange(n)] = 1.0
+            seg = self._pick_rows(h, sel)
+            out = self._logits(seg)  # [rows, n, vocab]
+            ttnn.deallocate(seg)
+            for r in range(self.rows):
+                v, s = int(valid[r, c]), r * self.cols + c
+                if v and s in every:
+                    every[s].append(out[r, :v])
+
+    def decode_slots(self, tokens, active):
+        """One decode step of every active slot at its own position. tokens int [rows, cols] (each slot's token at
+        its position), active bool [rows, cols] (live slots taking a step; the others compute but write nothing)
+        -> logits [rows, cols, vocab] (inactive slots: unused)."""
+        table = self.slots
+        assert table is not None, "decode_slots needs slot_users=True"
+        tokens = torch.as_tensor(tokens, dtype=torch.long).reshape(self.rows, self.cols)
+        active = torch.as_tensor(active, dtype=torch.bool).reshape(self.rows, self.cols)
+        assert not (active & ~table.live).any(), "decode of a slot without a user"
+        self._check_tokens(tokens, "decode")
+        positions = table.position.clone()
+        assert not active.any() or int(positions[active].max()) < self.args.max_seq_len, "a slot reached max_seq_len"
+        rows = per_chip_positions(self.mesh, table.decode_positions(active))
+        cos_h, sin_h = self.args.rope_tables.host(torch.where(active, positions, 0).flatten())
+        shape = (self.rows, self.cols, 1, cos_h.shape[-1])
+        cos, sin = (
+            per_chip(self.mesh, t.reshape(shape), ttnn.bfloat16, layout=ttnn.TILE_LAYOUT) for t in (cos_h, sin_h)
+        )
+        step = SlotPass(
+            "decode", tokens[..., None], active.long(), cos=cos, sin=sin, rows=rows, positions=positions, active=active
+        )
+        try:
+            h = self._run_slot_layers(step)
+        finally:
+            for t in (rows, cos, sin):
+                ttnn.deallocate(t)
+        out = self._logits(h)  # [rows, cols, vocab]
+        ttnn.deallocate(h)
+        table.position[active] += 1
+        return out
+
+    def _run_slot_layers(self, step):
+        """The row residual of the pass: user c's tokens in segment c, [1, 1, cols * N, 4H]."""
+        h = self._embed(step.ids.reshape(self.rows, -1))
+        for layer in self.layers:
+            out = layer.forward(h, mode=step.mode, slots=step)
+            ttnn.deallocate(h)
+            h = out
+        return h
+
+    def _pick_rows(self, h, sel):
+        """Rows of the row residual h [1, 1, M, 4H]: sel [rows, 1, k, M] one-hot per mesh row -> [1, 1, k, 4H]."""
+        sel_t = per_chip(
+            self.mesh,
+            sel[:, None].expand(self.rows, self.cols, *sel.shape[1:]).reshape(self.rows, self.cols, *sel.shape[2:]),
+            ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+        )
+        out = ttnn.matmul(sel_t, h, compute_kernel_config=COMPUTE_EXACT)
+        ttnn.deallocate(sel_t)
+        return out
