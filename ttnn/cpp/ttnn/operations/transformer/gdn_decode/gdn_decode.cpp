@@ -1,0 +1,21 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+#include "gdn_decode.hpp"
+
+#include "device/gdn_decode_device_operation.hpp"
+
+namespace ttnn::transformer {
+
+ttnn::Tensor gdn_decode(
+    const ttnn::Tensor& q,
+    const ttnn::Tensor& k,
+    const ttnn::Tensor& v,
+    const ttnn::Tensor& beta,
+    const ttnn::Tensor& g,
+    const ttnn::Tensor& state,
+    const std::optional<ttnn::MemoryConfig>& memory_config) {
+    return ttnn::prim::gdn_decode(q, k, v, beta, g, state, memory_config.value_or(v.memory_config()));
+}
+
+}  // namespace ttnn::transformer

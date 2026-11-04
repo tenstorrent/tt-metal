@@ -3,7 +3,8 @@
 """Tensor-parallel Gated DeltaNet for Qwen3.5.
 
 Recurrence is per value-head (no cross-device comms inside); all-reduce after row-parallel out.
-Reuses `recurrent_gated_delta_rule_decode_reordered_ttnn`; weights interleaved. GDN norm uses raw weight
+Reuses `recurrent_gated_delta_rule_decode_reordered_ttnn` (GDN_DECODE_FUSED=1: the fused
+ttnn.transformer.gdn_decode op instead); weights interleaved. GDN norm uses raw weight
 (no +1) + SiLU(z) or sigmoid(z) gate (args.gdn_output_gate) — distinct from QK/layer norms.
 """
 import os
@@ -13,6 +14,7 @@ import torch
 import ttnn
 from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.experimental.gated_attention_gated_deltanet.tt.ttnn_delta_rule_ops import (
+    l2_norm_ttnn,
     recurrent_gated_delta_rule_decode_reordered_ttnn,
 )
 from models.experimental.gated_attention_gated_deltanet.tt.ttnn_delta_rule_seq import (
@@ -207,6 +209,8 @@ class TPGatedDeltaNet:
         self.rec_state = None
         # In-place state updates for decode/prefill traces (set by model allocate_kv_caches)
         self._stable_state = False
+        # Fused gdn_decode recurrence (GDN_DECODE_FUSED=1), read once here; callers may also set it directly.
+        self.decode_fused = os.environ.get("GDN_DECODE_FUSED") == "1"
         self.conv_carry = None  # cross-chunk prefill conv carry [1, K-1, qkv_dim_tp]
         # Native ttnn.conv1d depthwise prefill; L1_FULL slice keeps it trace-safe.
         # Only used when valid_len is None (masked buckets keep the MAC FIR).
@@ -957,6 +961,47 @@ class TPGatedDeltaNet:
         partial = ttnn.reshape(partial, (1, B, T, partial.shape[-1]))
         return tpc.tp_all_reduce(partial, self.mesh, self.tt_ccl, self.args)
 
+    def _recurrence_decode_fused(self, q, k, v, beta, g):
+        """One decode recurrence step through ttnn.transformer.gdn_decode, which updates rec_state in place.
+        q, k [B,1,Nv,Dk], v [B,1,Nv,Dv], beta, g [B,1,Nv]; consumes them and returns o [B,1,Nv,Dv] fp32.
+        Always fp32, so QWEN35_GDN_DECODE_BF16 does not apply."""
+        _L1 = ttnn.L1_MEMORY_CONFIG
+        if self._stable_state:
+            # The trace baked in rec_state's address, so it has to be the fp32 interleaved buffer itself.
+            assert self.rec_state.dtype == ttnn.float32 and not self.rec_state.memory_config().is_sharded(), (
+                "GDN_DECODE_FUSED needs the fp32 interleaved rec_state (unset QWEN35_GDN_STATE_BF16)"
+            )
+        elif (
+            self.rec_state.dtype != ttnn.float32
+            or self.rec_state.memory_config().buffer_type != ttnn.BufferType.L1
+            or self.rec_state.memory_config().is_sharded()
+        ):
+            # Same placement as the unfused path: the state moves to fp32 L1 on the first step and stays there.
+            # Both calls allocate a new buffer here: to_memory_config returns its input only when the
+            # memory config is unchanged, and this branch runs only when it changes (DRAM or sharded -> L1).
+            old_state = self.rec_state
+            if old_state.dtype != ttnn.float32:
+                self.rec_state = ttnn.typecast(old_state, ttnn.float32, memory_config=_L1)
+            else:
+                self.rec_state = ttnn.to_memory_config(old_state, _L1)
+            ttnn.deallocate(old_state)
+
+        # l2 norm and q scaling stay outside the op, as in the unfused path.
+        q32, k32, v32, beta32, g32 = (ttnn.typecast(t, ttnn.float32, memory_config=_L1) for t in (q, k, v, beta, g))
+        for t in (q, k, v, beta, g):
+            ttnn.deallocate(t)
+        qn = l2_norm_ttnn(q32, dim=-1)
+        ttnn.deallocate(q32)
+        q32 = ttnn.multiply(qn, self.scale, memory_config=_L1)
+        ttnn.deallocate(qn)
+        kn = l2_norm_ttnn(k32, dim=-1)
+        ttnn.deallocate(k32)
+
+        o = ttnn.transformer.gdn_decode(q32, kn, v32, beta32, g32, self.rec_state, memory_config=_L1)
+        for t in (q32, kn, v32, beta32, g32):
+            ttnn.deallocate(t)
+        return o
+
     def forward_decode(self, x):
         tw, B, Nk, Nv, Dk, Dv = self.tw, self.B, self.Nk, self.Nv, self.Dk, self.Dv
         _L1 = ttnn.L1_MEMORY_CONFIG  # keep decode conv→recurrence→norm/gate chain L1-resident
@@ -1002,26 +1047,33 @@ class TPGatedDeltaNet:
         g = ttnn.reshape(g, (B, 1, Nv))
 
         # TODO: validate on Qwen3.6 - test_gdn_tp.py not run (checkpoint unavailable at review time)
-        # fp32 decode step by default (QWEN35_GDN_DECODE_BF16=1 reverts)
-        o, new_rec = recurrent_gated_delta_rule_decode_reordered_ttnn(
-            q,
-            k,
-            v,
-            beta,
-            g,
-            scale=self.scale,
-            initial_state=self.rec_state,
-            device=self.mesh,
-            high_precision=(os.environ.get("QWEN35_GDN_DECODE_BF16") != "1"),
-        )
-        if self._stable_state:
-            # The recurrence updates its L1 state in place; copy back only when rec_state lives elsewhere,
-            # so the rec_state address stays fixed for decode trace replay.
-            if new_rec.buffer_address() != self.rec_state.buffer_address():
-                ttnn.copy(new_rec, self.rec_state)
-                ttnn.deallocate(new_rec)
+        if self.decode_fused:
+            o = self._recurrence_decode_fused(q, k, v, beta, g)
         else:
-            self.rec_state = new_rec
+            # fp32 decode step by default (QWEN35_GDN_DECODE_BF16=1 reverts)
+            o, new_rec = recurrent_gated_delta_rule_decode_reordered_ttnn(
+                q,
+                k,
+                v,
+                beta,
+                g,
+                scale=self.scale,
+                initial_state=self.rec_state,
+                device=self.mesh,
+                high_precision=(os.environ.get("QWEN35_GDN_DECODE_BF16") != "1"),
+            )
+            if self._stable_state:
+                # The recurrence updates its L1 state in place; copy back only when rec_state lives elsewhere,
+                # so the rec_state address stays fixed for decode trace replay.
+                if new_rec.buffer_address() != self.rec_state.buffer_address():
+                    ttnn.copy(new_rec, self.rec_state)
+                    ttnn.deallocate(new_rec)
+            else:
+                # Free the old state when the recurrence returned a new buffer (first step: DRAM -> L1).
+                # Later steps update the L1 state in place, so both names share one buffer and nothing is freed.
+                if new_rec.buffer_address() != self.rec_state.buffer_address():
+                    ttnn.deallocate(self.rec_state)
+                self.rec_state = new_rec
 
         out_r = ttnn.reshape(o, (B, Nv, Dv))
         out_n = ttnn.rms_norm(out_r, weight=tw["norm_w"], epsilon=1e-6, memory_config=_L1)  # gated norm (no +1)
