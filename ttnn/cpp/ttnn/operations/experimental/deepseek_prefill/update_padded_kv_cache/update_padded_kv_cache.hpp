@@ -26,6 +26,11 @@ namespace ttnn::operations::experimental::deepseek_prefill::update_padded_kv_cac
 // expressed in 32-row-aligned page units, identical for both). `cache` and `input` must share
 // layout and dtype: block-float (bfloat8_b/bfloat4_b) is TILE-only; FP8_E4M3 is ROW_MAJOR-only.
 //
+// direct_offset: instead of the sequence-parallel offset, every device writes the input rows at row
+// `kv_actual_global` of its own cache (in ROW_MAJOR any number of rows; in TILE tile-aligned), and
+// kv_actual_global == 0xFFFFFFFF skips the write on that device. With the tensor form and a mesh-sharded
+// kv_actual_global, each device writes at its own position (data-parallel users at different positions).
+//
 // In-place: returns a handle to `cache`. Two call forms (identical results):
 
 // (1) Scalar form (original): per-call `slot_idx`/`kv_actual_global` are host values, passed as
@@ -37,7 +42,8 @@ ttnn::Tensor update_padded_kv_cache(
     uint32_t layer_idx,
     uint32_t num_layers,
     uint32_t kv_actual_global,
-    uint32_t cluster_axis);
+    uint32_t cluster_axis,
+    bool direct_offset = false);
 
 // (2) Per-element-tensor form (traceable): `slot_idx`/`kv_actual_global` are read on-device by the
 //     writer kernel from two 1-element uint32 DRAM tensors ([1,1,1,1], ROW_MAJOR, replicated across
@@ -52,7 +58,8 @@ ttnn::Tensor update_padded_kv_cache(
     const ttnn::Tensor& kv_actual_global,
     uint32_t layer_idx,
     uint32_t num_layers,
-    uint32_t cluster_axis);
+    uint32_t cluster_axis,
+    bool direct_offset = false);
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::update_padded_kv_cache
 

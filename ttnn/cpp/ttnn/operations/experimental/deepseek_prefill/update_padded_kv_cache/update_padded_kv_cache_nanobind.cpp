@@ -64,13 +64,23 @@ void bind_update_padded_kv_cache(nb::module_& mod) {
                 num_layers (int): Total layers folded into the cache batch dim. Structural —
                     fixed for the lifetime of the workload.
                 cluster_axis (int): Cluster axis along which the cache is sharded (0 or 1).
+                direct_offset (bool, keyword): write the input rows at row ``kv_actual_global`` of every
+                    device's own cache, without the sequence-parallel offset; a ``kv_actual_global`` of
+                    0xFFFFFFFF skips the write on that device. In ROW_MAJOR the input may have any number
+                    of rows (e.g. one decode token); with the tensor form and a mesh-sharded
+                    ``kv_actual_global`` each device writes at its own position. The scalar form's
+                    position is validated on the host (inside the cache, tile-aligned for a TILE
+                    cache). The tensor form's is read on the device and never seen by the host, so
+                    the caller keeps it valid: the writer drops the rows that fall past the cache end
+                    (nothing is written outside the cache), and a TILE cache needs a tile-aligned
+                    position (an unaligned one is rounded down to its tile row).
 
             Returns:
                 ttnn.Tensor: handle to `cache` with the new slab written in place.
         )doc",
         // Scalar form (original signature preserved).
         ttnn::overload_t(
-            nb::overload_cast<const Tensor&, const Tensor&, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>(
+            nb::overload_cast<const Tensor&, const Tensor&, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool>(
                 &update_padded_kv_cache),
             nb::arg("cache").noconvert(),
             nb::arg("input").noconvert(),
@@ -78,18 +88,29 @@ void bind_update_padded_kv_cache(nb::module_& mod) {
             nb::arg("layer_idx"),
             nb::arg("num_layers"),
             nb::arg("kv_actual_global"),
-            nb::arg("cluster_axis")),
+            nb::arg("cluster_axis"),
+            nb::kw_only(),
+            nb::arg("direct_offset") = false),
         // Per-element-tensor form (traceable).
         ttnn::overload_t(
-            nb::overload_cast<const Tensor&, const Tensor&, const Tensor&, const Tensor&, uint32_t, uint32_t, uint32_t>(
-                &update_padded_kv_cache),
+            nb::overload_cast<
+                const Tensor&,
+                const Tensor&,
+                const Tensor&,
+                const Tensor&,
+                uint32_t,
+                uint32_t,
+                uint32_t,
+                bool>(&update_padded_kv_cache),
             nb::arg("cache").noconvert(),
             nb::arg("input").noconvert(),
             nb::arg("slot_idx").noconvert(),
             nb::arg("kv_actual_global").noconvert(),
             nb::arg("layer_idx"),
             nb::arg("num_layers"),
-            nb::arg("cluster_axis")));
+            nb::arg("cluster_axis"),
+            nb::kw_only(),
+            nb::arg("direct_offset") = false));
 }
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::update_padded_kv_cache::detail
