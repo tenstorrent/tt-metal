@@ -25,6 +25,7 @@ from pathlib import Path
 import torch
 
 import ttnn
+from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
 from models.demos.qwen38_flash_next.tt.sparse_moe import SPARSE_MIN_TOKENS_PER_ROW, SparseRoutedExperts
 
@@ -86,6 +87,10 @@ def down_program_config(n, m, inter, hidden, device_grid):
 # bit-identical: 125 -> 42 us at N=32 tokens per row, 249 -> 86 us at 128, 378 -> 121 us at 256; at 512 the 4D
 # tilize is faster (136 vs 186 us), so larger N keeps it.
 FLAT_TILIZE_MAX_TOKENS_PER_ROW = 256  # largest N measured where the flat tilize wins
+
+# Fused shared expert decode matmul: the activation [N, H] width-sharded in L1 over this many cores (H / 5 = 512
+# columns each), the weight DRAM-sharded over the banks. Five cores as upstream Qwen3.8-Flash-Next.
+SHARED_FUSED_ACT_CORES = 5
 
 
 def tilize_combine_output(combined):
@@ -197,7 +202,7 @@ class Qwen38MoE:
                 return False
             return Path(f"{cache_dir / name}_dtype_{dtype.name}_layout_{layout.name}.tensorbin").is_file()
 
-        def put(make, mapper, name, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT):
+        def put(make, mapper, name, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG):
             # make() builds the host tensor from the checkpoint. With a cached device tensor it is not
             # called, so a lazy state dict never reads the (~5 GB per layer) expert weights from disk.
             t = None if cached(name, dtype, layout) else make().contiguous()
@@ -206,7 +211,7 @@ class Qwen38MoE:
                 dtype=dtype,
                 layout=layout,
                 device=mesh,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                memory_config=memory_config,
                 mesh_mapper=mapper,
                 cache_file_name=None if cache_dir is None else str(cache_dir / name),
             )
@@ -263,9 +268,14 @@ class Qwen38MoE:
         self.w_sh_scale = put(
             lambda: sd["shared_expert_gate.weight"].float().T[None, None], replicate, "shared_scale"
         )  # [1,1,H,1]
-        # Fused shared expert: gate / up / scale as one bf8_b weight, [1,1,H,2*I/tp+TILE] per device.
-        self.w_sh_gate_up_scale = (
-            put(
+        # Fused shared expert: gate / up / scale as one bf8_b weight [1,1,H,2*I/tp+TILE] per device, width-sharded
+        # over the DRAM banks. Decode runs it as one DRAM-sharded matmul, prefill as a 2D matmul on the same weight.
+        self.w_sh_gate_up_scale = None
+        if cfg.fused_shared_expert:
+            if cfg.hidden % (SHARED_FUSED_ACT_CORES * ttnn.TILE_SIZE) != 0:
+                raise ValueError(f"hidden {cfg.hidden} does not split into {SHARED_FUSED_ACT_CORES} tile-aligned shards")
+            fused_width = 2 * (cfg.shared_inter // mesh.shape[cfg.tp_axis]) + ttnn.TILE_SIZE
+            self.w_sh_gate_up_scale = put(
                 lambda: concat_shared_weights(
                     sd["shared_expert.gate_proj.weight"].float().T,
                     sd["shared_expert.up_proj.weight"].float().T,
@@ -273,12 +283,20 @@ class Qwen38MoE:
                     mesh.shape[cfg.tp_axis],
                 )[None, None],
                 tp_shard(-1),
-                "shared_gate_up_scale",
+                "shared_gate_up_scale_dramshard",
                 ttnn.bfloat8_b,
+                memory_config=tpc.create_dram_sharded_mem_config(cfg.hidden, fused_width),
             )
-            if cfg.fused_shared_expert
-            else None
-        )
+            self.sh_fused_act_memcfg = ttnn.create_sharded_memory_config(
+                shape=(ttnn.TILE_SIZE, cfg.hidden // SHARED_FUSED_ACT_CORES),
+                core_grid=ttnn.CoreGrid(x=SHARED_FUSED_ACT_CORES, y=1),
+                strategy=ttnn.ShardStrategy.WIDTH,
+                orientation=ttnn.ShardOrientation.ROW_MAJOR,
+                use_height_and_width_as_shard_shape=True,
+            )
+            self.sh_fused_progcfg = tpc.create_dram_sharded_matmul_program_config(
+                ttnn.TILE_SIZE, cfg.hidden, fused_width, num_cores=SHARED_FUSED_ACT_CORES
+            )
 
         self.mapping = expert_mapping(mesh, cfg.n_experts)
 
@@ -524,10 +542,18 @@ class Qwen38MoE:
 
     def _shared_projections_fused(self, x):
         """gate / up [1,1,N,I/tp] and the scale logit [1,1,N,1] of this column from one linear over the fused
-        [gate | up | scale | 0] weight, sliced."""
+        [gate | up | scale | 0] weight, sliced. N <= 32: DRAM-sharded matmul; larger N: 2D matmul."""
         n = x.shape[-2]
         local = self.cfg.shared_inter // self.mesh.shape[self.cfg.tp_axis]
-        fused = ttnn.linear(x, self.w_sh_gate_up_scale, compute_kernel_config=COMPUTE_HIFI2)  # [1,1,N,2*local+TILE]
+        fused = tpc.sharded_decode_matmul(
+            x,
+            self.w_sh_gate_up_scale,
+            COMPUTE_HIFI2,
+            self.sh_fused_progcfg,
+            self.sh_fused_act_memcfg,
+            tpc.create_prefill_matmul_program_config,
+            self.cfg.hidden,
+        )  # [1,1,N,2*local+TILE], DRAM interleaved
         gate = ttnn.slice(fused, (0, 0, 0, 0), (1, 1, n, local))
         up = ttnn.slice(fused, (0, 0, 0, local), (1, 1, n, 2 * local))
         logit = ttnn.slice(fused, (0, 0, 0, 2 * local), (1, 1, n, 2 * local + 1))
