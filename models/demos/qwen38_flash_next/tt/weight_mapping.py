@@ -169,6 +169,75 @@ class NgramTable:
         return torch.from_numpy(out).view(torch.bfloat16).reshape(*ids.shape, self.dim)
 
 
+class ResidentNGramTable:
+    """Process-owned CPU BF16 copy of a sharded memory-mapped N-gram table."""
+
+    def __init__(self, source, chunk_rows=65536):
+        if chunk_rows <= 0:
+            raise ValueError("chunk_rows must be positive")
+
+        if not hasattr(source, "_maps"):
+            raise TypeError("Expected a sharded N-gram mmap reader")
+
+        self.rows_per_shard = source.rows_per_shard
+        self.dim = source.dim
+        self.num_rows = source.num_rows
+        self._shards = []
+
+        for source_map in source._maps:
+            rows, width = source_map.shape
+
+            resident = torch.empty(
+                (rows, width),
+                dtype=torch.bfloat16,
+                device="cpu",
+            )
+
+            for start in range(0, rows, chunk_rows):
+                end = min(start + chunk_rows, rows)
+
+                # Copy BF16 bits without converting through float32.
+                chunk = np.array(
+                    source_map[start:end],
+                    dtype=np.uint16,
+                    copy=True,
+                )
+
+                resident[start:end].view(torch.int16).copy_(torch.from_numpy(chunk.view(np.int16)))
+
+            self._shards.append(resident)
+
+        self.resident_table_bytes = sum(shard.numel() * shard.element_size() for shard in self._shards)
+
+    def __getitem__(self, ids):
+        ids = torch.as_tensor(ids, dtype=torch.long, device="cpu")
+        original_shape = tuple(ids.shape)
+        flat = ids.reshape(-1)
+
+        if flat.numel() == 0:
+            return torch.empty(
+                (*original_shape, self.dim),
+                dtype=torch.bfloat16,
+            )
+
+        if int(flat.min()) < 0 or int(flat.max()) >= self.num_rows:
+            raise IndexError("N-gram row index out of range")
+
+        shard_ids = flat // self.rows_per_shard
+        local_rows = flat % self.rows_per_shard
+
+        out = torch.empty(
+            (flat.numel(), self.dim),
+            dtype=torch.bfloat16,
+        )
+
+        for shard_idx in torch.unique(shard_ids).tolist():
+            mask = shard_ids == shard_idx
+            out[mask] = self._shards[shard_idx][local_rows[mask]]
+
+        return out.reshape(*original_shape, self.dim)
+
+
 def _memmap_bf16(path, key):
     """Read-only [rows, cols] uint16 memmap of one BF16 tensor in a safetensors file."""
     with open(path, "rb") as f:

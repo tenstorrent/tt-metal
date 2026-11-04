@@ -45,12 +45,15 @@ row median PCC >= 0.99. No top-1 check: after 4 of 48 layers the logits are flat
 import json
 import math
 import os
+import statistics
+import time
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 import torch
 
+import ttnn
 from models.demos.qwen38_flash_next.sim import ON_SIMULATOR
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy, pcc
@@ -355,3 +358,134 @@ def test_model_real_weights_matches_hf(mesh_device, prefill_len):
         [generator.decode_forward(tokens[:, prefill_len + step]) for step in range(decode_steps)], dim=1
     )
     _assert_window(decoded, reference[:, prefill_len:], "decode vs HF", top1=False, min_pcc=PCC)
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.timeout(4 * 5400)
+def test_model_ngram_overlap_matches_sequential(mesh_device):
+    """TEN-39: model-level correctness and warmed overlap benchmark."""
+    n_layers = STACKS["gdn_ple"][0]
+    rows = mesh_device.shape[0]
+
+    os.environ.setdefault("HF_MODEL", "Qwen/Qwen3.8-Flash-Next")
+
+    args = Qwen38FlashNextModelArgs(
+        mesh_device,
+        max_batch_size=1,
+        max_seq_len=256,
+    )
+    args.moe_num_experts = N_EXPERTS
+
+    cfg = ref.text_config(
+        num_experts=N_EXPERTS,
+        ngram_vocab_size_base=ref.TEST_NGRAM_VOCAB_BASE,
+    )
+
+    hf_model = ref.causal_lm(cfg, n_layers)
+
+    model = Qwen38FlashNextModel(
+        mesh_device,
+        args,
+        StateDictCheckpoint(ref.state_dict(hf_model)),
+        n_layers=n_layers,
+        text_config=cfg,
+    )
+
+    assert model.layers[1].ple is not None
+    assert model.layers[1].ngram is not None
+
+    generator = torch.Generator().manual_seed(39)
+    tokens = torch.randint(
+        0,
+        cfg.vocab_size,
+        (rows, PREFILL_CHUNK + 1),
+        generator=generator,
+    )
+
+    repeats = int(os.environ.get("QWEN38_NGRAM_BENCH_REPEATS", "5"))
+    assert repeats >= 2
+
+    samples = {
+        "sequential": {"prefill": [], "decode": []},
+        "overlap": {"prefill": [], "decode": []},
+    }
+
+    reference = {}
+
+    def run(mode, measured):
+        model.enable_ngram_overlap = mode == "overlap"
+
+        # Each run starts from a clean model state.
+        ttnn.synchronize_device(mesh_device)
+
+        start = time.perf_counter()
+        prefill_logits = model.prefill(
+            tokens[:, :PREFILL_CHUNK],
+            last_only=True,
+        )
+        ttnn.synchronize_device(mesh_device)
+        prefill_s = time.perf_counter() - start
+
+        start = time.perf_counter()
+        decode_logits = model.decode(tokens[:, PREFILL_CHUNK])
+        ttnn.synchronize_device(mesh_device)
+        decode_s = time.perf_counter() - start
+
+        if mode not in reference:
+            reference[mode] = (
+                prefill_logits.detach().clone(),
+                decode_logits.detach().clone(),
+            )
+        else:
+            expected_prefill, expected_decode = reference[mode]
+            _assert_rows_pcc(
+                prefill_logits,
+                expected_prefill,
+                f"{mode} repeated prefill",
+            )
+            _assert_rows_pcc(
+                decode_logits,
+                expected_decode,
+                f"{mode} repeated decode",
+            )
+
+        if measured:
+            samples[mode]["prefill"].append(prefill_s)
+            samples[mode]["decode"].append(decode_s)
+
+    # Untimed warmup of both arms, including decode.
+    run("sequential", measured=False)
+    run("overlap", measured=False)
+
+    # Verify both modes produce equivalent results.
+    for expected, actual, label in zip(
+        reference["sequential"],
+        reference["overlap"],
+        ("prefill", "decode"),
+    ):
+        _assert_rows_pcc(
+            actual,
+            expected,
+            f"TEN-39 {label}: overlap vs sequential",
+        )
+
+    # Alternate execution order to reduce order-related bias.
+    for iteration in range(repeats):
+        order = ("sequential", "overlap") if iteration % 2 == 0 else ("overlap", "sequential")
+        for mode in order:
+            run(mode, measured=True)
+
+    for phase in ("prefill", "decode"):
+        seq_ms = 1000 * statistics.median(samples["sequential"][phase])
+        overlap_ms = 1000 * statistics.median(samples["overlap"][phase])
+
+        speedup = seq_ms / overlap_ms
+
+        print(
+            f"TEN-39 model {phase}: "
+            f"sequential={seq_ms:.3f} ms, "
+            f"overlap={overlap_ms:.3f} ms, "
+            f"speedup={speedup:.3f}x, "
+            f"repeats={repeats}"
+        )

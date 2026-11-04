@@ -25,6 +25,8 @@ replaced here by the hyper-connections.
 
 from pathlib import Path
 
+import torch
+
 import ttnn
 from models.demos.blackhole.qwen36.tt.gdn.tp import load_gdn_weights_tp
 from models.demos.blackhole.qwen36.utils.substate import substate
@@ -133,12 +135,25 @@ class Qwen38FlashNextDecoderLayer:
         if self.ple_state is not None:
             self.ple_state.reset(self.ngram.cfg.eos_token_id)
 
-    def _ple(self, h, ple_input_ids, valid_len=None):
-        """PLE term [1, 1, N, 4H] of the host token ids [mesh rows, N], one row of ids per mesh row."""
-        emb = self.ple_state.ngram_forward(self.ngram, ple_input_ids, valid_len)
-        out = self.ple_state.ple_forward(self.ple, h, emb, valid_len=valid_len)
-        ttnn.deallocate(emb)
-        return out
+    def _ple(self, h, ple_input_ids, valid_len=None, pending_ngram=None):
+        """Compute PLE using synchronous or prefetched N-gram embeddings."""
+        if pending_ngram is None:
+            emb = self.ple_state.ngram_forward(self.ngram, ple_input_ids, valid_len)
+        else:
+            host_embeddings, next_context = pending_ngram.result()
+            if valid_len is not None:
+                ids = torch.as_tensor(ple_input_ids, dtype=torch.long, device="cpu")
+                context_len = next_context.shape[1]
+                next_context = torch.cat([self.ple_state.token_context, ids[:, :valid_len]], dim=1)[
+                    :, -context_len:
+                ].clone()
+            emb = self.ngram._upload(host_embeddings)
+            self.ple_state.token_context = next_context
+
+        try:
+            return self.ple_state.ple_forward(self.ple, h, emb, valid_len=valid_len)
+        finally:
+            ttnn.deallocate(emb)
 
     def _attend(self, x, mode, cos, sin, position_tensor, position, chunk_size, valid_len, start):
         if self.is_linear:
@@ -161,6 +176,7 @@ class Qwen38FlashNextDecoderLayer:
         chunk_size=128,
         valid_len=None,
         start=0,
+        pending_ngram=None,
     ):
         """h [1, 1, N, 4H] (N = sequence length in prefill, users in decode) -> new residual [1, 1, N, 4H].
         cos / sin / position_tensor: RoPE tables (tt/rope.py) and decode positions (attention layers only).
@@ -179,7 +195,12 @@ class Qwen38FlashNextDecoderLayer:
         if self.ple is not None:
             if ple_input_ids is None:
                 raise ValueError(f"layer {self.layer_idx} is a PLE layer: ple_input_ids is required")
-            ple_out = self._ple(h, ple_input_ids, valid_len if mode == "prefill" else None)
+            ple_out = self._ple(
+                h,
+                ple_input_ids,
+                valid_len=valid_len if mode == "prefill" else None,
+                pending_ngram=pending_ngram,
+            )
             h = ttnn.add(h, ple_out)
             ttnn.deallocate(ple_out)
 

@@ -161,3 +161,249 @@ def test_sparse_rows_indexable_checkpoint_requires_torch_indices():
     assert isinstance(table.received_indices, torch.Tensor)
     assert table.received_indices.dtype == torch.long
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+class _ResidentCheckpoint:
+    """Small indexable BF16 checkpoint for resident-copy testing."""
+
+    def __init__(self, table):
+        self.table = table
+
+    def ngram_table(self):
+        return self.table
+
+
+@torch.no_grad()
+def test_ngram_resident_copy_matches_lookup():
+    """Resident copy preserves exact BF16 values and uses separate storage."""
+    cfg = NGramConfig(
+        vocab_size=128,
+        ngram_vocab_size_base=101,
+        seed=42,
+        eos_token_id=2,
+        ngram_size=3,
+        heads_per_ngram=8,
+        embed_dim=2560,
+    )
+
+    generator = torch.Generator().manual_seed(39)
+    table = torch.randn(
+        4096,
+        cfg.row_width,
+        generator=generator,
+        dtype=torch.float32,
+    ).bfloat16()
+
+    checkpoint = _ResidentCheckpoint(table)
+
+    baseline = Qwen38NGramEmbedding(None, cfg, checkpoint, residency="mmap")
+    resident = Qwen38NGramEmbedding(None, cfg, checkpoint, residency="copy")
+
+    resident.initialize(chunk_rows=128)
+
+    assert resident.table.dtype == torch.bfloat16
+    assert resident.table.shape == table.shape
+    assert resident.table.data_ptr() != table.data_ptr()
+    assert resident.resident_table_bytes == table.numel() * table.element_size()
+    assert resident.startup_seconds is not None
+
+    # Use bounded row indices so the synthetic table is sufficient.
+    indices = torch.tensor(
+        [
+            [[0] * cfg.heads, [31] * cfg.heads],
+            [[127] * cfg.heads, [255] * cfg.heads],
+        ],
+        dtype=torch.long,
+    )
+
+    expected = baseline.lookup(indices)
+    actual = resident.lookup(indices)
+
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@torch.no_grad()
+def test_ngram_resident_copy_rejects_sparse_callable(expect_error):
+    """Full-table residency requires an indexable CPU BF16 tensor."""
+    cfg = NGramConfig(
+        vocab_size=128,
+        ngram_vocab_size_base=101,
+        seed=42,
+        eos_token_id=2,
+        ngram_size=3,
+        heads_per_ngram=8,
+        embed_dim=2560,
+    )
+
+    resident = Qwen38NGramEmbedding(
+        None,
+        cfg,
+        _SparseCheckpoint(cfg.row_width),
+        residency="copy",
+    )
+
+    with expect_error(TypeError, "Resident-copy mode requires"):
+        resident.initialize()
+
+
+@torch.no_grad()
+def test_ngram_pread_matches_index_lookup(tmp_path):
+    """Raw BF16 pread must preserve every bit of the indexed lookup."""
+    cfg = NGramConfig(
+        vocab_size=128,
+        ngram_vocab_size_base=101,
+        seed=42,
+        eos_token_id=2,
+        ngram_size=3,
+        heads_per_ngram=8,
+        embed_dim=2560,
+    )
+
+    generator = torch.Generator().manual_seed(39)
+    table = (
+        torch.randn(
+            4096,
+            cfg.row_width,
+            generator=generator,
+        )
+        .bfloat16()
+        .contiguous()
+    )
+
+    checkpoint = _ResidentCheckpoint(table)
+
+    raw_path = tmp_path / "ngram.bf16"
+    raw_path.write_bytes(table.view(torch.int16).numpy().tobytes())
+
+    baseline = Qwen38NGramEmbedding(None, cfg, checkpoint, lookup_backend="index")
+    pread = Qwen38NGramEmbedding(
+        None,
+        cfg,
+        checkpoint,
+        lookup_backend="pread",
+        pread_path=raw_path,
+    )
+
+    indices = torch.tensor(
+        [
+            [[0] * cfg.heads, [31] * cfg.heads],
+            [[127] * cfg.heads, [255] * cfg.heads],
+        ],
+        dtype=torch.long,
+    )
+
+    try:
+        expected = baseline.lookup(indices)
+        actual = pread.lookup(indices)
+        assert torch.equal(
+            actual.view(torch.int16),
+            expected.view(torch.int16),
+        )
+    finally:
+        pread.close()
+
+
+def test_ngram_sharded_resident_copy_exact_bf16():
+    """Resident shards preserve BF16 bits and global-row indexing."""
+    from types import SimpleNamespace
+
+    import numpy as np
+    import torch
+
+    from models.demos.qwen38_flash_next.tt.weight_mapping import ResidentNGramTable
+
+    shard0 = np.arange(32, dtype=np.uint16).reshape(4, 8)
+    shard1 = np.arange(32, 64, dtype=np.uint16).reshape(4, 8)
+
+    source = SimpleNamespace(
+        _maps=[shard0, shard1],
+        rows_per_shard=4,
+        dim=8,
+        num_rows=8,
+    )
+
+    resident = ResidentNGramTable(source, chunk_rows=2)
+
+    ids = torch.tensor([[0, 3, 4, 7], [5, 2, 6, 1]])
+
+    expected_bits = np.concatenate(
+        [shard0, shard1],
+        axis=0,
+    )[ids.numpy()].copy()
+
+    expected = torch.from_numpy(expected_bits).view(torch.bfloat16)
+
+    actual = resident[ids]
+
+    assert torch.equal(
+        actual.view(torch.int16),
+        expected.view(torch.int16),
+    )
+
+    assert resident.resident_table_bytes == 128
+
+    # Mutating the original source must not affect resident storage.
+    shard0[:] = 0
+    shard1[:] = 0
+
+    actual_after_mutation = resident[ids]
+
+    assert torch.equal(
+        actual_after_mutation.view(torch.int16),
+        expected.view(torch.int16),
+    )
+
+
+def test_model_ngram_lookup_overlaps_preceding_layer(monkeypatch):
+    """TEN-39: lookup starts before layer 0 and reaches PLE layer."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import ttnn
+    from models.demos.qwen38_flash_next.tt.model import Qwen38FlashNextModel
+
+    events = []
+    future = Mock()
+
+    def start_lookup(tokens, previous_context):
+        events.append("start_lookup")
+        assert previous_context == "context"
+        return future
+
+    def layer0_forward(h, **kwargs):
+        events.append("layer0_forward")
+        assert events[0] == "start_lookup"
+        return "intermediate"
+
+    def layer1_forward(h, **kwargs):
+        events.append("layer1_forward")
+        assert h == "intermediate"
+        assert kwargs["pending_ngram"] is future
+        assert kwargs["ple_input_ids"] == "tokens"
+        return "output"
+
+    layer0 = SimpleNamespace(
+        ple=None,
+        forward=layer0_forward,
+    )
+    layer1 = SimpleNamespace(
+        ple=object(),
+        ngram=SimpleNamespace(start_lookup=start_lookup),
+        ple_state=SimpleNamespace(token_context="context"),
+        forward=layer1_forward,
+    )
+
+    model = object.__new__(Qwen38FlashNextModel)
+    model.layers = [layer0, layer1]
+    model.enable_ngram_overlap = True
+
+    monkeypatch.setattr(ttnn, "deallocate", lambda x: None)
+
+    result = model._run_layers("input", "prefill", "tokens")
+
+    assert result == "output"
+    assert events == [
+        "start_lookup",
+        "layer0_forward",
+        "layer1_forward",
+    ]

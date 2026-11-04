@@ -223,7 +223,21 @@ def test_decoder_layer_matches_hf(mesh_device, variant):
     if not layer.is_linear:
         rope["cos"], rope["sin"] = args.rope_tables.prefill(mesh_device, seq_len)
     h_tt = _upload_rows(mesh_device, h[:, None, :seq_len])
-    out = layer.forward(h_tt, mode="prefill", ple_input_ids=ids[:, :seq_len], **rope)
+    # TEN-39: asynchronous N-gram lookup.
+    pending_ngram = None
+    if layer.ple is not None:
+        pending_ngram = layer.ngram.start_lookup(
+            ids[:, :seq_len],
+            previous_context=layer.ple_state.token_context,
+        )
+
+    out = layer.forward(
+        h_tt,
+        mode="prefill",
+        ple_input_ids=ids[:, :seq_len],
+        pending_ngram=pending_ngram,
+        **rope,
+    )
     ttnn.deallocate(h_tt)
     prefill = slice(0, seq_len)
     check(
@@ -244,7 +258,20 @@ def test_decoder_layer_matches_hf(mesh_device, variant):
                 pos, dtype=ttnn.int32, device=mesh_device, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device)
             )
         h_tt = _upload_rows(mesh_device, h[:, None, t : t + 1])
-        out = layer.forward(h_tt, mode="decode", ple_input_ids=ids[:, t : t + 1], **rope)
+        pending_ngram = None
+        if layer.ple is not None:
+            pending_ngram = layer.ngram.start_lookup(
+                ids[:, t : t + 1],
+                previous_context=layer.ple_state.token_context,
+            )
+
+        out = layer.forward(
+            h_tt,
+            mode="decode",
+            ple_input_ids=ids[:, t : t + 1],
+            pending_ngram=pending_ngram,
+            **rope,
+        )
         ttnn.deallocate(h_tt)
         token = slice(t, t + 1)
         check(
