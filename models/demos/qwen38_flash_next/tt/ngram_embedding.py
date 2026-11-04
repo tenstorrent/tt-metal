@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exact host-side Qwen4Exp n-gram indices and sparse mmap row lookup."""
 import math
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 
+import numpy as np
 import torch
 
 MASK64 = (1 << 64) - 1
@@ -234,18 +236,97 @@ class Qwen38NGramEmbedding:
     Caller owns the context and passes it to the next decode call.
     """
 
-    def __init__(self, mesh, cfg: NGramConfig, checkpoint, *, dtype=None):
+    def __init__(
+        self,
+        mesh,
+        cfg: NGramConfig,
+        checkpoint,
+        *,
+        dtype=None,
+        residency="mmap",
+        lookup_backend="index",
+        pread_path=None,
+        pread_offset=0,
+    ):
+        if residency not in ("mmap", "copy"):
+            raise ValueError(f"Unsupported N-gram residency mode: {residency}")
+
         self.mesh = mesh
         self.cfg = cfg
         self.checkpoint = checkpoint
         self.dtype = dtype
+        self.residency = residency
+        if lookup_backend not in ("index", "pread"):
+            raise ValueError(f"Unsupported lookup backend: {lookup_backend}")
+        if lookup_backend == "pread" and (pread_path is None or residency != "mmap"):
+            raise ValueError("pread requires pread_path and residency='mmap'")
+        if pread_offset < 0:
+            raise ValueError("pread_offset must be nonnegative")
+        self.lookup_backend = lookup_backend
+        self.pread_path = pread_path
+        self.pread_offset = pread_offset
+        self._pread_fd = None
+        self._executor = None
         self._table = None
+        self.startup_seconds = None
+        self.resident_table_bytes = 0
 
     @property
     def table(self):
         if self._table is None:
-            self._table = self.checkpoint.ngram_table()
+            self.initialize()
         return self._table
+
+    def initialize(self, chunk_rows=65536):
+        """Load the table, optionally copying it into process-owned CPU memory."""
+        import time
+
+        if self._table is not None:
+            return
+
+        start = time.perf_counter()
+        source = self.checkpoint.ngram_table()
+
+        if self.residency == "copy":
+            if not isinstance(source, torch.Tensor):
+                from models.demos.qwen38_flash_next.tt.weight_mapping import ResidentNGramTable
+
+                if not hasattr(source, "_maps"):
+                    raise TypeError("Resident-copy mode requires a CPU tensor or sharded N-gram table")
+
+                if source.dim != self.cfg.row_width:
+                    raise ValueError("Unexpected N-gram table dimensions")
+
+                resident = ResidentNGramTable(source, chunk_rows=chunk_rows)
+                self._table = resident
+                self.resident_table_bytes = resident.resident_table_bytes
+                self.startup_seconds = time.perf_counter() - start
+                return
+            if source.device.type != "cpu":
+                raise ValueError("Resident-copy mode requires a CPU table")
+            if source.dtype != torch.bfloat16:
+                raise TypeError("Resident-copy mode requires BF16 values")
+            if source.ndim != 2 or source.shape[1] != self.cfg.row_width:
+                raise ValueError("Unexpected N-gram table dimensions")
+            if chunk_rows <= 0:
+                raise ValueError("chunk_rows must be positive")
+
+            resident = torch.empty(
+                source.shape,
+                dtype=torch.bfloat16,
+                device="cpu",
+            )
+
+            for start_row in range(0, source.shape[0], chunk_rows):
+                end_row = min(start_row + chunk_rows, source.shape[0])
+                resident[start_row:end_row].copy_(source[start_row:end_row])
+
+            self._table = resident
+            self.resident_table_bytes = resident.numel() * resident.element_size()
+        else:
+            self._table = source
+
+        self.startup_seconds = time.perf_counter() - start
 
     def indices(self, input_ids, previous_context=None):
         cfg = self.cfg
@@ -261,9 +342,118 @@ class Qwen38NGramEmbedding:
             previous_context=previous_context,
         )
 
+    def _pread_rows(self, indices):
+        """Read unique BF16 rows from a contiguous raw checkpoint."""
+        import os
+
+        if indices.ndim != 3 or indices.shape[-1] != self.cfg.heads:
+            raise ValueError("Expected [B,T,heads] indices")
+
+        if self._pread_fd is None:
+            self._pread_fd = os.open(self.pread_path, os.O_RDONLY)
+
+        flat = indices.detach().cpu().long().reshape(-1)
+        unique, inverse = torch.unique(flat, sorted=True, return_inverse=True)
+
+        row_width = self.cfg.row_width
+        row_bytes = row_width * 2
+        rows = torch.empty(
+            (unique.numel(), row_width),
+            dtype=torch.int16,
+        )
+
+        for i, row_index in enumerate(unique.tolist()):
+            if row_index < 0:
+                raise ValueError("Negative N-gram row index")
+
+            offset = self.pread_offset + row_index * row_bytes
+            raw = os.pread(self._pread_fd, row_bytes, offset)
+
+            if len(raw) != row_bytes:
+                raise EOFError(f"Short pread for N-gram row {row_index}")
+
+            values = np.frombuffer(raw, dtype="<i2").copy()
+            rows[i] = torch.from_numpy(values)
+
+        values = rows.view(torch.bfloat16)
+        return values[inverse].reshape(
+            *indices.shape[:2],
+            self.cfg.embed_dim,
+        )
+
     def lookup(self, indices):
+        if self.lookup_backend == "pread":
+            return self._pread_rows(indices)
+
         cfg = self.cfg
-        return sparse_rows(self.table, indices, row_width=cfg.row_width, heads=cfg.heads)
+        return sparse_rows(
+            self.table,
+            indices,
+            row_width=cfg.row_width,
+            heads=cfg.heads,
+        )
+
+    def close(self):
+        """Wait for outstanding lookups and release the worker."""
+        executor = getattr(self, "_executor", None)
+        if executor is not None:
+            executor.shutdown(wait=True)
+            self._executor = None
+
+        fd = getattr(self, "_pread_fd", None)
+        if fd is not None:
+            import os
+
+            os.close(fd)
+            self._pread_fd = None
+
+    def start_lookup(self, input_ids, previous_context=None):
+        """Schedule host hashing and lookup before device execution."""
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="ngram-lookup",
+            )
+
+        ids = torch.as_tensor(input_ids, dtype=torch.long, device="cpu").clone()
+
+        context = (
+            None
+            if previous_context is None
+            else torch.as_tensor(previous_context, dtype=torch.long, device="cpu").clone()
+        )
+
+        return self._executor.submit(self.forward_host, ids, context)
+
+    def finish_lookup(self, pending):
+        """Wait for host lookup and upload embeddings to Galaxy."""
+        host, next_context = pending.result()
+        return self._upload(host), next_context
+
+    def _upload(self, host):
+        """Upload DP-sharded embeddings to the TTNN mesh."""
+        import ttnn
+
+        dp_size = self.mesh.shape[0]
+        batch_size, seq_len, embed_dim = host.shape
+
+        if batch_size != dp_size:
+            raise ValueError(f"Expected {dp_size} token streams, got {batch_size}")
+
+        host = host.reshape(batch_size, 1, seq_len, embed_dim).contiguous()
+
+        return ttnn.as_tensor(
+            host,
+            device=self.mesh,
+            dtype=self.dtype if self.dtype is not None else ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(
+                self.mesh,
+                dims=(0, None),
+                mesh_shape=tuple(self.mesh.shape),
+            ),
+        )
 
     def forward_host(self, input_ids, previous_context=None):
         ids = torch.as_tensor(input_ids, dtype=torch.long, device="cpu")

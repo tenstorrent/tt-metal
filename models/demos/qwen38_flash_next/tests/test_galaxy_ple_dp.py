@@ -147,6 +147,83 @@ def test_ngram_incremental_decode_isolation(mesh_device):
     assert torch.all(state.token_context == cfg.eos_token_id)
 
 
+@pytest.mark.parametrize("seq_len", [1, 32, 128])
+@parametrize_galaxy()
+def test_ngram_async_lookup_matches_sync(mesh_device, seq_len):
+    dp, _ = mesh_device.shape
+    ngram, cfg = make_ngram(mesh_device)
+
+    ids = token_ids(dp, seq_len)
+
+    state = PLEUserState.empty(
+        cfg.eos_token_id,
+        batch_size=dp,
+        ngram_size=cfg.ngram_size,
+    )
+
+    previous_context = state.token_context.clone()
+
+    expected, expected_context = ngram.forward_host(
+        ids,
+        previous_context=previous_context,
+    )
+
+    pending = ngram.start_lookup(
+        ids,
+        previous_context=previous_context,
+    )
+
+    actual, next_context = pending.result()
+
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(next_context, expected_context)
+
+    distributed = ngram._upload(actual)
+    try:
+        check_rows(mesh_device, distributed, expected)
+    finally:
+        ttnn.deallocate(distributed)
+
+
+@parametrize_galaxy()
+def test_ngram_async_incremental_decode(mesh_device):
+    dp, _ = mesh_device.shape
+    ngram, cfg = make_ngram(mesh_device)
+
+    state = PLEUserState.empty(
+        cfg.eos_token_id,
+        batch_size=dp,
+        ngram_size=cfg.ngram_size,
+    )
+
+    for step in range(4):
+        ids = token_ids(dp, 1, offset=step)
+
+        previous_context = state.token_context.clone()
+
+        expected, expected_context = ngram.forward_host(
+            ids,
+            previous_context=previous_context,
+        )
+
+        pending = ngram.start_lookup(
+            ids,
+            previous_context=previous_context,
+        )
+
+        actual, next_context = pending.result()
+
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(next_context, expected_context)
+
+        state.token_context = next_context.clone()
+
+    assert not torch.equal(
+        state.token_context[0],
+        state.token_context[1],
+    )
+
+
 @parametrize_galaxy()
 def test_ple_prefill_decode_per_row_matches_hf(mesh_device):
     """Verify row-local PLE injection and persistent convolution state."""

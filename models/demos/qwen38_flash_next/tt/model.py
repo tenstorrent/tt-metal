@@ -151,6 +151,9 @@ class Qwen38FlashNextModel:
             cache_file_name=cache("output.weight.vshard"),
         )
         self.position = 0
+        # TEN-39: overlap host N-gram lookup with preceding decoder layers.
+        # Set False for synchronous baseline measurements and debugging.
+        self.enable_ngram_overlap = True
 
     def reset_state(self):
         """New sequences on every row: clear the GDN / attention / PLE state of every layer."""
@@ -196,21 +199,50 @@ class Qwen38FlashNextModel:
         return out.reshape(self.rows, -1, self.vocab).float()
 
     def _run_layers(self, h, mode, tokens, position=None, valid_len=None, start=0, **rope):
-        for layer in self.layers:
-            ple_ids = tokens if layer.ple is not None else None
-            out = layer.forward(
-                h,
-                mode=mode,
-                position=position,
-                ple_input_ids=ple_ids,
-                chunk_size=PREFILL_CHUNK,
-                valid_len=valid_len,
-                start=start,
-                **rope,
-            )
-            ttnn.deallocate(h)
-            h = out
-        return h
+        """Run decoder layers while overlapping N-gram lookup with device execution."""
+        pending = {}
+
+        try:
+            for i, layer in enumerate(self.layers):
+                # Schedule lookup for the following PLE layer.
+                if self.enable_ngram_overlap and i + 1 < len(self.layers):
+                    next_layer = self.layers[i + 1]
+
+                    if next_layer.ple is not None and next_layer.ngram is not None:
+                        pending[i + 1] = next_layer.ngram.start_lookup(
+                            tokens,
+                            previous_context=next_layer.ple_state.token_context,
+                        )
+
+                ple_ids = tokens if layer.ple is not None else None
+
+                kwargs = dict(
+                    mode=mode,
+                    position=position,
+                    ple_input_ids=ple_ids,
+                    chunk_size=PREFILL_CHUNK,
+                    valid_len=valid_len,
+                    start=start,
+                    **rope,
+                )
+
+                future = pending.pop(i, None)
+                if future is not None:
+                    kwargs["pending_ngram"] = future
+
+                out = layer.forward(h, **kwargs)
+
+                if out is not h:
+                    ttnn.deallocate(h)
+
+                h = out
+
+            return h
+
+        except BaseException:
+            for future in pending.values():
+                future.cancel()
+            raise
 
     def prefill(self, tokens, last_only=True, valid_len=None):
         """Prefill a new sequence on every row. tokens [rows, T] host ids, T a multiple of PREFILL_CHUNK
