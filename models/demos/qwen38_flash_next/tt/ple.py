@@ -261,11 +261,14 @@ class Qwen38PLE:
 
         return result, next_history
 
-    def _conv(self, x, history=None, valid_len=None):
+    def _conv(self, x, history=None, valid_len=None, history_select=None):
         """Causal dilated depthwise conv, using TTNN slice/mul/add, no host roundtrip.
 
         x: [1,1,N,C] TILE; history: [1,1,L,C] ROW_MAJOR or None.
         valid_len: real positions of x (the rest is right padding); the history ends at the last real one.
+        history_select: optional one-hot [1,1,L,L+N] TILE per mesh row: the next history is those rows of
+        [history | x] (a row whose sequence ends before N keeps the L inputs up to its end; a row that only waits
+        keeps its history). Overrides valid_len. Default: the last L rows.
         Returns (silu(conv(x)), updated ROW_MAJOR history).
         """
         cfg = self.cfg
@@ -346,8 +349,15 @@ class Qwen38PLE:
 
         result = ttnn.silu(accum)
         ttnn.deallocate(accum)
-        end = n if valid_len is None else valid_len
-        next_history = ttnn.slice(joined, (0, 0, end, 0), (1, 1, end + l, c))
+        if history_select is None:
+            end = n if valid_len is None else valid_len
+            next_history = ttnn.slice(joined, (0, 0, end, 0), (1, 1, end + l, c))
+        else:
+            joined_t = ttnn.to_layout(joined, ttnn.TILE_LAYOUT)
+            picked = ttnn.matmul(history_select, joined_t, compute_kernel_config=COMPUTE_HIFI4)
+            ttnn.deallocate(joined_t)
+            next_history = ttnn.to_layout(picked, ttnn.ROW_MAJOR_LAYOUT)
+            ttnn.deallocate(picked)
         ttnn.deallocate(joined)
         ttnn.deallocate(x_rm)
         if self.use_tiled_conv:
@@ -355,7 +365,7 @@ class Qwen38PLE:
 
         return result, next_history
 
-    def forward(self, hyper_input, ngram_embeddings, history=None, conv_mask=None, valid_len=None):
+    def forward(self, hyper_input, ngram_embeddings, history=None, conv_mask=None, valid_len=None, history_select=None):
         """Return (PLE injection, next history); do NOT add injection twice.
 
         conv_mask, when provided, must be TTNN [1,1,N,1] containing 0/1.
@@ -437,7 +447,7 @@ class Qwen38PLE:
         if conv_mask is not None:
             gated = ttnn.mul(gated, conv_mask)
             normed = ttnn.mul(normed, conv_mask)
-        conv, next_history = self._conv(normed, history, valid_len)
+        conv, next_history = self._conv(normed, history, valid_len, history_select)
         injection = ttnn.add(gated, conv)
         # Caller owns hyper_input, ngram_embeddings, and returned history/output.
         return injection, next_history

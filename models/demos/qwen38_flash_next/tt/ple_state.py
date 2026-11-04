@@ -51,11 +51,13 @@ class PLEUserState:
         self.token_context = next_context.detach().to(device="cpu", dtype=torch.long).clone()
         return embeddings
 
-    def ple_forward(self, ple, hyper_input, ngram_embeddings, *, conv_mask=None, valid_len=None):
+    def ple_forward(self, ple, hyper_input, ngram_embeddings, *, conv_mask=None, valid_len=None, history_select=None):
         """Run TTNN PLE, save new convolution history, return injection tensor.
 
         The caller must add the injection to the four-stream residual once.
         valid_len: real positions of a right-padded prefill; the saved history ends at the last real one.
+        history_select: see Qwen38PLE._conv (per-row history for rows whose sequence ends inside the chunk, or that
+        only wait); overrides valid_len.
         """
         injection, next_history = ple.forward(
             hyper_input=hyper_input,
@@ -63,6 +65,7 @@ class PLEUserState:
             history=self.conv_history,
             conv_mask=conv_mask,
             valid_len=valid_len,
+            history_select=history_select,
         )
         old_history = self.conv_history
         self.conv_history = next_history
@@ -71,6 +74,23 @@ class PLEUserState:
 
             ttnn.deallocate(old_history)
         return injection
+
+    def ngram_forward_rows(self, ngram, input_ids, valid):
+        """ngram_forward for rows of different lengths: row r's context afterwards is the one after its first
+        valid[r] tokens (0: unchanged, the row only waits). The embeddings past valid[r] are unused."""
+        before = self.token_context.clone()
+        embeddings = self.ngram_forward(ngram, input_ids)
+        ids = torch.as_tensor(input_ids, dtype=torch.long)
+        n = before.shape[1]
+        for r, v in enumerate(torch.as_tensor(valid).tolist()):
+            if v < ids.shape[1]:
+                self.token_context[r] = torch.cat([before[r], ids[r, :v]])[-n:]
+        return embeddings
+
+    def restart_rows(self, eos_token_id: int, rows):
+        """New sequences on these rows (bool [B]): their n-gram context starts over (the device history of those rows
+        is reset by the caller's history_select)."""
+        self.token_context[torch.as_tensor(rows, dtype=torch.bool)] = int(eos_token_id)
 
     def reset(self, eos_token_id: int, *, release_device: bool = True):
         """Reset request boundaries. Releasing device history is optional."""

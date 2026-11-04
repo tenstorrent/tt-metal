@@ -19,6 +19,11 @@ hyper-connections and the PLE run locally on every chip: the layer adds no colle
 PLE state (one user per mesh row): the n-gram token context of every row stays on the host (PLEUserState with
 batch = mesh rows), the PLE conv history on the device (row-sharded, each row its own).
 
+One user per chip (slot_users = the users of a mesh row, tt/slots.py): the row's residual holds its users' tokens
+side by side (user c's segment c), forward(..., slots=SlotPass). The GDN and the PLE run each user's segment with that
+user's state (GDN: Qwen38GatedDeltaNet.use_user; PLE: one PLEUserState per user), the attention is
+Qwen38SlotAttention (each chip its own user), and the hyper-connections and the MoE are per token as before.
+
 Qwen36DecoderLayer (models/demos/blackhole/qwen36/tt/layer.py) is the structural analogue; its RMSNorms are
 replaced here by the hyper-connections.
 """
@@ -36,6 +41,8 @@ from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection
 from models.demos.qwen38_flash_next.tt.moe import MoEConfig, Qwen38MoE
 from models.demos.qwen38_flash_next.tt.ple import PLEConfig, Qwen38PLE
 from models.demos.qwen38_flash_next.tt.ple_state import PLEUserState
+from models.demos.qwen38_flash_next.tt.slot_attention import Qwen38SlotAttention
+from models.demos.qwen38_flash_next.tt.slots import per_chip
 
 # GDN, and gated attention with the QSA indexer (Qwen38Attention).
 SUPPORTED_LAYER_TYPES = ("linear_attention", "indexed_attention")
@@ -58,12 +65,15 @@ class Qwen38FlashNextDecoderLayer:
         cache_dir=None,
         indexer_cfg=None,
         multicore_router=None,
+        slot_users=None,
     ):
         """sd: this layer's HF weights relative to the layer (linear_attn.* or self_attn.*, mlp.*,
         attn_hyper_connection.*, mlp_hyper_connection.*, ple.*), e.g. args.checkpoint().layer(i).sub(f"layers.{i}.").
         ngram: the n-gram embedding (Qwen38NGramEmbedding) of a layer in args.ple_layer_ids, None elsewhere.
         cache_dir: device-weight cache directory of the layer (args.layer_cache_dir(i)).
-        indexer_cfg: QSA indexer config of an attention layer; defaults to the model's (tests lower the budget)."""
+        indexer_cfg: QSA indexer config of an attention layer; defaults to the model's (tests lower the budget).
+        slot_users: one user per chip with this many users per mesh row (the mesh's columns); None: one user per
+        mesh row (the earlier layout)."""
         if (layer_idx in args.ple_layer_ids) != (ngram is not None):
             raise ValueError(
                 f"layer {layer_idx}: PLE layers are {args.ple_layer_ids}, n-gram embedding {'given' if ngram else 'missing'}"
@@ -71,6 +81,7 @@ class Qwen38FlashNextDecoderLayer:
         self.mesh = mesh
         self.args = args
         self.layer_idx = layer_idx
+        self.slot_users = slot_users
         # Flash-Next names its attention layers "indexed_attention" (QSA), so Qwen36ModelArgs'
         # is_full_attention_layer ("full_attention") does not apply.
         layer_type = args.attention_type_list[layer_idx]
@@ -84,17 +95,27 @@ class Qwen38FlashNextDecoderLayer:
         self.ngram = ngram
         self.ple = self.ple_state = None
         if ngram is not None:
-            # The PLE keeps one conv history per mesh row, i.e. one user per row.
+            # The PLE keeps one conv history per mesh row and PLE state, i.e. one user per row and state.
             assert args.max_batch_size == 1, "the PLE decode state holds one user per mesh row"
             self.ple = Qwen38PLE(
                 mesh,
                 PLEConfig.from_args(args),
                 _sub(sd, "ple"),
                 cache_dir=None if cache_dir is None else cache_dir / "ple",
+                # One user per chip keeps each user's conv history ROW_MAJOR (written per user, selected per row);
+                # the TEN-51 tiled decode keeps it TILE fp32, so it serves the one-user-per-row layout only for now.
+                use_tiled_conv=slot_users is None,
             )
             self.ple_state = PLEUserState.empty(
                 ngram.cfg.eos_token_id, batch_size=mesh.shape[0], ngram_size=ngram.cfg.ngram_size
             )
+            if slot_users is not None:
+                self.ple_states = [
+                    PLEUserState.empty(
+                        ngram.cfg.eos_token_id, batch_size=mesh.shape[0], ngram_size=ngram.cfg.ngram_size
+                    )
+                    for _ in range(slot_users)
+                ]
 
         def hc(name):
             return HyperConnection(
@@ -114,6 +135,17 @@ class Qwen38FlashNextDecoderLayer:
         if self.is_linear:
             tw = load_gdn_weights_tp(mesh, _sub(sd, "linear_attn"), args, cache_dir=tp_cache)
             self.attention = Qwen38GatedDeltaNet(mesh, args, tw, tt_ccl)
+            if slot_users is not None:
+                self.attention.init_users(slot_users)
+        elif slot_users is not None:
+            self.attention = Qwen38SlotAttention(
+                mesh,
+                args,
+                _sub(sd, "self_attn"),
+                tt_ccl,
+                cache_dir=None if cache_dir is None else cache_dir / "full",
+                indexer_cfg=indexer_cfg,
+            )
         else:
             self.attention = Qwen38Attention(
                 mesh, args, _sub(sd, "self_attn"), tt_ccl, cache_dir=tp_cache, indexer_cfg=indexer_cfg
@@ -134,6 +166,97 @@ class Qwen38FlashNextDecoderLayer:
         self.attention.reset_state()
         if self.ple_state is not None:
             self.ple_state.reset(self.ngram.cfg.eos_token_id)
+
+    def restart_users(self, new):
+        """New users in the slots new (bool [rows, cols]): their GDN state and PLE context / history start over."""
+        new = torch.as_tensor(new, dtype=torch.bool)
+        for c in range(self.slot_users):
+            if not new[:, c].any():
+                continue
+            if self.is_linear:
+                self.attention.restart_rows(c, new[:, c])
+            if self.ple is not None:
+                state = self.ple_states[c]
+                state.restart_rows(self.ngram.cfg.eos_token_id, new[:, c])
+                if state.conv_history is not None:
+                    keep = self._row_values((~new[:, c]).float(), ttnn.bfloat16)
+                    hist = ttnn.to_layout(state.conv_history, ttnn.TILE_LAYOUT)
+                    kept = ttnn.multiply(hist, keep)
+                    ttnn.deallocate(hist)
+                    ttnn.deallocate(keep)
+                    ttnn.deallocate(state.conv_history)
+                    state.conv_history = ttnn.to_layout(kept, ttnn.ROW_MAJOR_LAYOUT)
+                    ttnn.deallocate(kept)
+
+    def _row_values(self, values, dtype):
+        """values [rows, *shape] -> one value per mesh row (the same on the row's columns), TILE [1, 1, *shape]."""
+        values = torch.as_tensor(values)
+        cols = self.mesh.shape[1]
+        per_device = values[:, None].expand(values.shape[0], cols, *values.shape[1:]).contiguous()
+        return per_chip(self.mesh, per_device, dtype, layout=ttnn.TILE_LAYOUT)
+
+    def _segments(self, x, n):
+        """Row tensor [1, 1, users * n, W] -> the users' [1, 1, n, W]."""
+        return [ttnn.slice(x, (0, 0, c * n, 0), (1, 1, (c + 1) * n, x.shape[-1])) for c in range(self.slot_users)]
+
+    def _join(self, parts):
+        """Users' segments [1, 1, n, W] -> [1, 1, users * n, W]. A None part (a user that takes no part in the pass,
+        its tokens unused) becomes zeros like the computed ones."""
+        real = next(p for p in parts if p is not None)
+        parts = [ttnn.zeros_like(real) if p is None else p for p in parts]
+        out = ttnn.concat(parts, dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        for p in parts:
+            ttnn.deallocate(p)
+        return out
+
+    def _ple_slots(self, h, slots):
+        """PLE term of every user's segment, each with its own n-gram context and conv history."""
+        n = slots.n_tokens
+        hist = self.ple.cfg.history_len
+        parts = []
+        for c, h_c in enumerate(self._segments(h, n)):
+            state, ids = self.ple_states[c], slots.ids[:, c]
+            if slots.mode == "decode":
+                emb = state.ngram_forward(self.ngram, ids)
+                parts.append(state.ple_forward(self.ple, h_c, emb))
+                ttnn.deallocate(emb)
+            elif slots.valid[:, c].any():
+                valid = slots.valid[:, c]
+                emb = state.ngram_forward_rows(self.ngram, ids, valid)
+                # Next history: the hist inputs up to each row's last valid token ([history | chunk] rows v .. v+hist).
+                sel = torch.zeros(valid.shape[0], hist, hist + n)
+                for r, v in enumerate(valid.tolist()):
+                    sel[r, torch.arange(hist), v + torch.arange(hist)] = 1.0
+                select = self._row_values(sel, ttnn.bfloat16)  # [1, 1, hist, hist + n] per row
+                parts.append(state.ple_forward(self.ple, h_c, emb, history_select=select))
+                ttnn.deallocate(select)
+                ttnn.deallocate(emb)
+            else:  # no row of this user takes part: its tokens are unused
+                parts.append(None)
+            ttnn.deallocate(h_c)
+        return self._join(parts)
+
+    def _attend_slots(self, x, slots):
+        """The block for one user per chip: GDN per user segment, or Qwen38SlotAttention."""
+        if not self.is_linear:
+            if slots.mode == "prefill":
+                return self.attention.forward_prefill_slots(x, slots.cos, slots.sin, slots.chunk)
+            return self.attention.forward_decode_slots(
+                x, slots.cos, slots.sin, slots.rows, slots.positions, slots.active
+            )
+        n = slots.n_tokens
+        parts = []
+        for c, x_c in enumerate(self._segments(x, n)):
+            if slots.mode == "decode":
+                self.attention.use_user(c)
+                y = self.attention.forward_decode(x_c)
+            elif slots.valid[:, c].any():
+                y = self.attention.forward_prefill_rows(x_c, c, slots.valid[:, c])
+            else:
+                y = None
+            ttnn.deallocate(x_c)
+            parts.append(None if y is None else ttnn.reshape(y, (1, 1, y.shape[-2], y.shape[-1])))
+        return self._join(parts)
 
     def _ple(self, h, ple_input_ids, valid_len=None, pending_ngram=None):
         """Compute PLE using synchronous or prefetched N-gram embeddings."""
@@ -177,6 +300,7 @@ class Qwen38FlashNextDecoderLayer:
         valid_len=None,
         start=0,
         pending_ngram=None,
+        slots=None,
     ):
         """h [1, 1, N, 4H] (N = sequence length in prefill, users in decode) -> new residual [1, 1, N, 4H].
         cos / sin / position_tensor: RoPE tables (tt/rope.py) and decode positions (attention layers only).
@@ -186,26 +310,33 @@ class Qwen38FlashNextDecoderLayer:
         real); every block keeps the padding out of the real outputs and of the state carried into decode.
         start: prefill position of the first of the N tokens (chunked prefill: chunks in order from 0 after
         reset_state, each continuing the GDN, attention and PLE state of the previous one; only the last chunk may
-        be padded)."""
+        be padded).
+        slots: one user per chip (tt/slots.py SlotPass); the other per-call arguments are then unused."""
         assert mode in ("prefill", "decode"), mode
         # The layer carries the full four-stream residual in and out.
         residual = (1, 1, h.shape[-2], self.args.hc_count * self.args.dim)
         assert tuple(h.shape) == residual, f"layer {self.layer_idx}: residual {tuple(h.shape)}, expected {residual}"
         h_in = h
         if self.ple is not None:
-            if ple_input_ids is None:
+            if slots is not None:
+                ple_out = self._ple_slots(h, slots)
+            elif ple_input_ids is None:
                 raise ValueError(f"layer {self.layer_idx} is a PLE layer: ple_input_ids is required")
-            ple_out = self._ple(
-                h,
-                ple_input_ids,
-                valid_len=valid_len if mode == "prefill" else None,
-                pending_ngram=pending_ngram,
-            )
+            else:
+                ple_out = self._ple(
+                    h,
+                    ple_input_ids,
+                    valid_len=valid_len if mode == "prefill" else None,
+                    pending_ngram=pending_ngram,
+                )
             h = ttnn.add(h, ple_out)
             ttnn.deallocate(ple_out)
 
         x, gains = self.attn_hc.forward_pre(h)
-        y = self._attend(x, mode, cos, sin, position_tensor, position, chunk_size, valid_len, start)
+        if slots is not None:
+            y = self._attend_slots(x, slots)
+        else:
+            y = self._attend(x, mode, cos, sin, position_tensor, position, chunk_size, valid_len, start)
         ttnn.deallocate(x)
         if len(y.shape) == 3:  # GDN returns [1, N, H] on some paths
             y = ttnn.reshape(y, (1, 1, y.shape[-2], y.shape[-1]))
