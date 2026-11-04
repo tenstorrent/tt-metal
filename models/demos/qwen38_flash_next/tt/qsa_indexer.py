@@ -412,11 +412,8 @@ class Qwen38QSAIndexer:
         end = start + T
         q_raw, k = self._project(x)
         block_k = self._block_keys(k, start=start, cache_rope=start == 0)
-        if self._key_cache is not None:
-            # Padding rows past the real tokens are overwritten by the next chunk or decode before any query sees them.
-            assert end <= self._key_cache.shape[-2], f"prefill to {end} tokens exceeds the reset_state length"
-            ttnn.fill_cache(self._key_cache, k, 0, update_idx=start)
-            ttnn.fill_cache(self._block_cache, block_k, 0, update_idx=start // c.compress_ratio)
+        if self._block_cache is not None:
+            self._write_prefill_caches(k, block_k, start, end)
         ttnn.deallocate(k)
         if not sparse:
             ttnn.deallocate(q_raw)
@@ -445,6 +442,14 @@ class Qwen38QSAIndexer:
         ttnn.deallocate(dense_rows)
         ttnn.deallocate(sparse_rows)
         return out
+
+    def _write_prefill_caches(self, k, block_k, start, end):
+        """A prefill chunk's token keys k [1, 1, T_pad, head_dim] and pooled block keys into the decode caches, from
+        position start. Padding rows past the real tokens are overwritten by the next chunk or decode before any
+        query sees them."""
+        assert end <= self._key_cache.shape[-2], f"prefill to {end} tokens exceeds the reset_state length"
+        ttnn.fill_cache(self._key_cache, k, 0, update_idx=start)
+        ttnn.fill_cache(self._block_cache, block_k, 0, update_idx=start // self.cfg.compress_ratio)
 
     def _sparse_block_tokens(self, q, block_k, start, first, end):
         """Block selection of the queries first .. end - 1. q [1, n_heads, T_pad, head_dim] the chunk's queries (from
