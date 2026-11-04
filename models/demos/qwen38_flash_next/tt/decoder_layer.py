@@ -69,6 +69,7 @@ class Qwen38FlashNextDecoderLayer:
         indexer_cfg=None,
         multicore_router=None,
         slot_users=None,
+        async_tp_reducer=None,
     ):
         """sd: this layer's HF weights relative to the layer (linear_attn.* or self_attn.*, mlp.*,
         attn_hyper_connection.*, mlp_hyper_connection.*, ple.*), e.g. args.checkpoint().layer(i).sub(f"layers.{i}.").
@@ -171,6 +172,7 @@ class Qwen38FlashNextDecoderLayer:
             MoEConfig.from_args(args, multicore_router=router_enabled),
             _sub(sd, "mlp"),
             cache_dir=None if cache_dir is None else cache_dir / "mlp",
+            async_tp_reducer=async_tp_reducer,
         )
 
     def reset_state(self):

@@ -52,6 +52,7 @@ from models.demos.qwen38_flash_next.tt.slots import (
     per_chip_local,
     per_chip_positions,
 )
+from models.demos.qwen38_flash_next.tt.tp_async_reduce import TPAsyncReducer
 from models.demos.qwen38_flash_next.tt.weight_mapping import check_weight_coverage
 from models.tt_transformers.tt.ccl import TT_CCL
 
@@ -87,6 +88,7 @@ class Qwen38FlashNextModel:
         prefill_chunk=None,
         multicore_router=None,
         slot_users=False,
+        enable_async_tp_reduce=False,
     ):
         """checkpoint: Qwen4ExpCheckpoint (lazy safetensors) or StateDictCheckpoint (tests), read through
         .layer(i), .globals() and .ngram_table(). n_layers: the first n decoder layers (all when None).
@@ -111,6 +113,7 @@ class Qwen38FlashNextModel:
         check_weight_coverage(checkpoint, layers)
         cache_dir = None if cache_dir is None else Path(cache_dir)
         self.tt_ccl = TT_CCL(mesh)
+        self.async_tp_reducer = TPAsyncReducer(mesh, args.dim, tp_axis=args.tp_axis, enabled=enable_async_tp_reduce)
         g = checkpoint.globals()
 
         def cache(name):
@@ -146,6 +149,7 @@ class Qwen38FlashNextModel:
                     indexer_cfg=indexer_cfg,
                     multicore_router=multicore_router,
                     slot_users=self.cols if slot_users else None,
+                    async_tp_reducer=self.async_tp_reducer,
                 )
             )
         self.has_attention = any(not layer.is_linear for layer in self.layers)

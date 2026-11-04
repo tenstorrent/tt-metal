@@ -249,7 +249,8 @@ REPEATED_LENGTHS = (3 * PREFILL_CHUNK, PREFILL_CHUNK + 61, 3 * PREFILL_CHUNK - 6
 @parametrize_galaxy()
 @pytest.mark.timeout(4 * 5400)
 @pytest.mark.parametrize("stack", [pytest.param("cycle_qsa_chunked", marks=_HW)])
-def test_repeated_sequences_match_hf(mesh_device, stack):
+@pytest.mark.parametrize("enable_async_tp_reduce", [False, True])
+def test_repeated_sequences_match_hf(mesh_device, stack, enable_async_tp_reduce):
     """Several sequences on one model instance, each a new prefill (which resets the state) followed by decode. The
     attention KV and indexer caches are kept across sequences, not cleared: every sequence must still match HF on
     its own tokens, i.e. no query reads rows an earlier, longer sequence left behind."""
@@ -269,6 +270,7 @@ def test_repeated_sequences_match_hf(mesh_device, stack):
         text_config=cfg,
         indexer_cfg=replace(IndexerConfig.from_args(args), budget=budget),
         prefill_chunk=chunk,
+        enable_async_tp_reduce=enable_async_tp_reduce,
     )
 
     for i, prompt_len in enumerate(REPEATED_LENGTHS):
