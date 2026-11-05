@@ -184,8 +184,7 @@ class Qwen38FlashNextDecoderLayer:
                     kept = ttnn.multiply(hist, keep)
                     ttnn.deallocate(hist)
                     ttnn.deallocate(keep)
-                    ttnn.deallocate(state.conv_history)
-                    state.conv_history = ttnn.to_layout(kept, ttnn.ROW_MAJOR_LAYOUT)
+                    state.keep_history(ttnn.to_layout(kept, ttnn.ROW_MAJOR_LAYOUT))  # in place: trace addresses
                     ttnn.deallocate(kept)
 
     def _row_values(self, values, dtype):
@@ -217,9 +216,12 @@ class Qwen38FlashNextDecoderLayer:
         for c, h_c in enumerate(self._segments(h, n)):
             state, ids = self.ple_states[c], slots.ids[:, c]
             if slots.mode == "decode":
-                emb = state.ngram_forward(self.ngram, ids)
-                parts.append(state.ple_forward(self.ple, h_c, emb))
-                ttnn.deallocate(emb)
+                if slots.ngram is not None:  # computed before the step (a traced decode's fixed buffers)
+                    parts.append(state.ple_forward(self.ple, h_c, slots.ngram[self.layer_idx][c]))
+                else:
+                    emb = state.ngram_forward(self.ngram, ids)
+                    parts.append(state.ple_forward(self.ple, h_c, emb))
+                    ttnn.deallocate(emb)
             elif slots.valid[:, c].any():
                 valid = slots.valid[:, c]
                 emb = state.ngram_forward_rows(self.ngram, ids, valid)
@@ -242,7 +244,7 @@ class Qwen38FlashNextDecoderLayer:
             if slots.mode == "prefill":
                 return self.attention.forward_prefill_slots(x, slots.cos, slots.sin, slots.chunk)
             return self.attention.forward_decode_slots(
-                x, slots.cos, slots.sin, slots.rows, slots.positions, slots.active
+                x, slots.cos, slots.sin, slots.rows, slots.positions, slots.active, qsa=slots.qsa
             )
         n = slots.n_tokens
         parts = []

@@ -35,7 +35,7 @@ from models.demos.qwen38_flash_next.tt.qsa_indexer import (
     causal_rows,
     tail_rows,
 )
-from models.demos.qwen38_flash_next.tt.slots import SKIP, per_chip, per_chip_indices, per_chip_positions
+from models.demos.qwen38_flash_next.tt.slots import SKIP, per_chip, per_chip_positions
 from models.demos.qwen38_flash_next.tt.sparse_kv_cache import SparseKVCache
 
 
@@ -79,6 +79,48 @@ class PrefillChunk:
                 ttnn.deallocate(t)
 
 
+def decode_width(n_blocks, block_topk, cache_rows):
+    """Block columns a decode step scores when the longest visible prefix has n_blocks complete blocks: a power of two
+    of at least block_topk (top-k takes block_topk of them) and n_blocks, within the cache. A traced decode keeps one
+    trace per width, so the width only changes when a user's context doubles."""
+    width = max(block_topk, ttnn.TILE_SIZE)
+    while width < n_blocks:
+        width *= 2
+    return min(width, cache_rows)
+
+
+class QSADecodeInputs:
+    """Per-step inputs of SlotQSAIndexer.decode_static, built on the host from the slot positions and the same for
+    every attention layer of the model. Eager decode builds one per step; a traced decode keeps one and writes the
+    next step's values into its tensors before each replay (write), so the trace keeps reading them where it was
+    captured. width: block columns scored (decode_width)."""
+
+    def __init__(self, width):
+        self.width = width
+        self.tensors = {}
+
+    def __getattr__(self, name):
+        tensors = self.__dict__.get("tensors", {})
+        if name in tensors:
+            return tensors[name]
+        raise AttributeError(name)
+
+    def write(self, mesh, values):
+        """values: {name: (host [rows, cols, *shape], dtype, layout)} -> the device tensors, in place when present."""
+        for name, (host, dtype, layout) in values.items():
+            t = per_chip(mesh, host, dtype, layout=layout)
+            if name in self.tensors:
+                ttnn.copy(t, self.tensors[name])
+                ttnn.deallocate(t)
+            else:
+                self.tensors[name] = t
+
+    def free(self):
+        for t in self.tensors.values():
+            ttnn.deallocate(t)
+        self.tensors = {}
+
+
 class SlotQSAIndexer(Qwen38QSAIndexer):
     """The QSA indexer of one attention layer with one user per chip. Keeps only the pooled block cache and the
     per-chip sum of the block in progress (no raw token keys); positions come from the caller (tt/slots.py)."""
@@ -95,8 +137,26 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         self._chunk = None
+        # The last token of every block the cache holds, uploaded once: decode slices it, never reallocates it.
+        self._block_last_tokens(self._block_cache.shape[-2])
 
     # -------------------------------------------------------------------------------------------- prefill
+    # No device constant made by a prefill outlives the call: a prefill runs between decode trace replays, and a
+    # tensor allocated after a capture may sit where the trace keeps its temporaries (a replay overwrites it). The
+    # block-key RoPE rows and the tail rows are therefore built per call instead of kept in the base class's caches.
+    def _block_keys(self, k, start=0, cache_rope=True):
+        return super()._block_keys(k, start=start, cache_rope=False)
+
+    def _prefill_tails(self, t0, t1):
+        """Tail index rows of the queries t0 .. t1 - 1, uploaded for this call (_sparse_indices frees them)."""
+        c = self.cfg
+        return self._put_indices(tail_rows(t0, t1, c.compress_ratio, c.index_width - c.budget))
+
+    def _sparse_indices(self, block_tokens, tails):
+        out = super()._sparse_indices(block_tokens, tails)
+        ttnn.deallocate(tails)
+        return out
+
     def prefill(self, x, cos, sin, chunk: PrefillChunk):
         """x [1, 1, T, H] (each chip its user's chunk), cos / sin at the chunk's positions -> index rows
         uint32 [1, 1, T, index_width] (the same positions on every chip; rows past a chip's prompt are unused)."""
@@ -125,10 +185,10 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
         )
         tail = ttnn.matmul(chunk.tail, k, dtype=ttnn.float32, compute_kernel_config=COMPUTE_HIFI4)  # [1, 1, 1, D]
         kept = ttnn.multiply(self._acc, chunk.keep)
-        ttnn.deallocate(self._acc)
-        self._acc = ttnn.add(kept, tail)
-        ttnn.deallocate(kept)
-        ttnn.deallocate(tail)
+        acc = ttnn.add(kept, tail)
+        ttnn.copy(acc, self._acc)  # in place: a captured decode trace reads the sum there
+        for t in (kept, tail, acc):
+            ttnn.deallocate(t)
 
     def _zero_slot(self):
         if getattr(self, "_slot", None) is None:
@@ -145,109 +205,155 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
     def decode(self, x, positions, active):
         """One token per chip. x [1, 1, 1, H] (the chip's user's token), positions int [rows, cols] (each chip's
         position; anything for inactive chips), active bool [rows, cols] -> index rows uint32 [1, 1, 1, width]
-        over each chip's own cache positions. Inactive chips write nothing and get a valid one-token row."""
+        over each chip's own cache positions. Inactive chips write nothing and get a valid one-token row.
+        Builds the step's inputs (decode_inputs) and runs decode_static."""
+        inputs = self.decode_inputs(positions, active)
+        try:
+            return self.decode_static(x, inputs)
+        finally:
+            inputs.free()
+
+    def decode_inputs(self, positions, active, inputs=None, width=None):
+        """The host part of a decode step: positions / active as above -> QSADecodeInputs (written into `inputs` when
+        given, a traced decode's). width: the block columns to score (default decode_width of the longest active
+        prefix; a traced decode passes its trace's)."""
         c = self.cfg
         r = c.compress_ratio
-        p = torch.where(active, torch.as_tensor(positions), torch.zeros_like(torch.as_tensor(positions)))
+        positions = torch.as_tensor(positions)
+        active = torch.as_tensor(active, dtype=torch.bool)
+        p = torch.where(active, positions, torch.zeros_like(positions))
+        n = (p + 1) // r  # complete blocks each chip sees
+        if width is None:
+            width = decode_width(int(n[active].max()) if active.any() else 0, c.block_topk, self._block_cache.shape[-2])
+        rows, cols = p.shape
+        idx_w = c.index_width
+        F32, BF16, U32 = ttnn.float32, ttnn.bfloat16, ttnn.uint32
+        TILE, RM = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT
+
+        def rope(at):
+            cos, sin = self.cfg.rope.host((at.clamp(min=0) + self._rope_offset).flatten())
+            return (t.reshape(rows, cols, 1, cos.shape[-1]) for t in (cos, sin))
+
+        q_cos, q_sin = rope(p)
+        s_cos, s_sin = rope(p + 1 - r)
+        completes = active & ((p + 1) % r == 0)
+        dense = torch.stack(
+            [
+                torch.stack([causal_rows(*self._dense_span(int(p[i, j])), idx_w)[0] for j in range(cols)])
+                for i in range(rows)
+            ]
+        )
+        tails = torch.stack(
+            [
+                torch.stack([tail_rows(int(p[i, j]), int(p[i, j]) + 1, r, idx_w - c.budget)[0] for j in range(cols)])
+                for i in range(rows)
+            ]
+        )
+        use_sparse = (active & (n > c.block_topk))[:, :, None, None].expand(-1, -1, 1, idx_w)
+        ones = torch.full(use_sparse.shape, SENTINEL, dtype=torch.int64)
+        values = {
+            "keep": ((p % r != 0).float()[:, :, None, None], F32, TILE),
+            "hold": (active.float()[:, :, None, None], F32, TILE),
+            "store_index": (
+                torch.where(completes, p // r, torch.full_like(p, -1)).to(torch.int32)[:, :, None],
+                ttnn.int32,
+                RM,
+            ),
+            "store_cos": (s_cos, BF16, TILE),
+            "store_sin": (s_sin, BF16, TILE),
+            "q_cos": (q_cos, BF16, TILE),
+            "q_sin": (q_sin, BF16, TILE),
+            "query": (p.float()[:, :, None, None], F32, TILE),
+            "dense": (dense.to(torch.int32)[:, :, None], U32, TILE),
+            "tail": (tails.to(torch.int32)[:, :, None], U32, RM),
+            "mask": (torch.where(use_sparse, ones, torch.zeros_like(ones)).to(torch.int32), U32, TILE),
+            "inv": (torch.where(use_sparse, torch.zeros_like(ones), ones).to(torch.int32), U32, TILE),
+        }
+        if inputs is None:
+            inputs = QSADecodeInputs(width)
+        assert inputs.width == width, f"decode inputs of width {inputs.width}, step needs {width}"
+        inputs.write(self.mesh, values)
+        return inputs
+
+    def decode_static(self, x, inputs: QSADecodeInputs):
+        """decode with the step's inputs on device: the same ops every step (a decode trace can capture them). Every
+        chip scores inputs.width block columns and every step stores a block (index -1 on the chips whose block does
+        not complete); each chip then takes its sparse row or its dense one (inputs.mask / inv)."""
+        c = self.cfg
         q_raw, k = self._project(x)
 
-        # Running block sum: a token at a block start (p % ratio == 0) starts a new sum.
-        keep = per_chip(self.mesh, (p % r != 0).float()[:, :, None, None], ttnn.float32, layout=ttnn.TILE_LAYOUT)
+        # Running block sum: a token at a block start (keep = 0) starts a new sum.
         k32 = ttnn.typecast(k, ttnn.float32)
         ttnn.deallocate(k)
-        kept = ttnn.multiply(self._acc, keep)
-        ttnn.deallocate(keep)
+        kept = ttnn.multiply(self._acc, inputs.keep)
         acc = ttnn.add(kept, k32)
         ttnn.deallocate(kept)
         ttnn.deallocate(k32)
-        completes = active & ((p + 1) % r == 0)
-        if completes.any():
-            self._store_block(acc, p, completes)
-        # Inactive chips keep their sum (a paused user's block in progress must survive).
-        hold = per_chip(self.mesh, active.float()[:, :, None, None], ttnn.float32, layout=ttnn.TILE_LAYOUT)
-        self._acc = ttnn.add(ttnn.multiply(acc, hold), ttnn.multiply(self._acc, ttnn.rsub(hold, 1.0)))
-        ttnn.deallocate(hold)
-        ttnn.deallocate(acc)
+        self._store_block_static(acc, inputs)
+        # Inactive chips keep their sum (a paused user's block in progress must survive). In place: trace addresses.
+        hold = inputs.hold
+        new = ttnn.multiply(acc, hold)
+        old = ttnn.multiply(self._acc, ttnn.rsub(hold, 1.0))
+        held = ttnn.add(new, old)
+        ttnn.copy(held, self._acc)
+        for t in (new, old, held, acc):
+            ttnn.deallocate(t)
 
-        n = (p + 1) // r  # complete blocks each chip sees
-        width = c.index_width
-        dense = torch.stack(
-            [
-                torch.stack([causal_rows(*self._dense_span(int(p[i, j])), width)[0] for j in range(p.shape[1])])
-                for i in range(p.shape[0])
-            ]
-        )  # [rows, cols, width]; only used where n <= block_topk
-        if not (active & (n > c.block_topk)).any():
+        width = inputs.width
+        # width >= every active user's complete blocks (decode_width), and a user drops blocks only with more than
+        # block_topk of them: at width <= block_topk every row is dense, so the scores and the top-k are skipped.
+        if width <= c.block_topk:
             ttnn.deallocate(q_raw)
-            return per_chip(self.mesh, dense.to(torch.int32)[:, :, None], ttnn.uint32)
-
-        cos, sin = self._chip_rope(p)
-        q = self._queries(q_raw, cos, sin)
+            return ttnn.to_layout(inputs.dense, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        q = self._queries(q_raw, inputs.q_cos, inputs.q_sin)
         ttnn.deallocate(q_raw)
-        ttnn.deallocate(cos)
-        ttnn.deallocate(sin)
-        n_max = int(n[active].max())
-        blocks_w = -(-n_max // ttnn.TILE_SIZE) * ttnn.TILE_SIZE
-        blocks = ttnn.slice(self._block_cache, (0, 0, 0, 0), (1, 1, blocks_w, c.head_dim))
-        scores = self._block_scores(q, blocks)  # [1, 1, 1, blocks_w]
+        # A slice over a whole tensor returns that tensor itself: free only a part, never the cache or the table.
+        blocks = ttnn.slice(self._block_cache, (0, 0, 0, 0), (1, 1, width, c.head_dim))
+        scores = self._block_scores(q, blocks)  # [1, 1, 1, width]
         ttnn.deallocate(q)
-        if blocks_w < self._block_cache.shape[-2]:
+        if blocks is not self._block_cache and width < self._block_cache.shape[-2]:
             ttnn.deallocate(blocks)
-        last_token = self._block_last_tokens(blocks_w)
-        query = per_chip(self.mesh, p.float()[:, :, None, None], ttnn.float32, layout=ttnn.TILE_LAYOUT)
-        unseen = ttnn.gt(last_token, query)
-        ttnn.deallocate(query)
-        if last_token is not self._last_tokens:
-            ttnn.deallocate(last_token)
+        last = ttnn.slice(self._last_tokens, (0, 0, 0, 0), (1, 1, 1, width))
+        unseen = ttnn.gt(last, inputs.query)
+        if last is not self._last_tokens and width < self._last_tokens.shape[-1]:
+            ttnn.deallocate(last)
         candidates = ttnn.where(unseen, float("-inf"), scores)
         ttnn.deallocate(unseen)
         ttnn.deallocate(scores)
         tokens = self._block_tokens_keep_sentinels(candidates)  # [1, 1, 1, budget]
         ttnn.deallocate(candidates)
-        tails = torch.stack(
-            [
-                torch.stack(
-                    [tail_rows(int(p[i, j]), int(p[i, j]) + 1, r, width - c.budget)[0] for j in range(p.shape[1])]
-                )
-                for i in range(p.shape[0])
-            ]
-        )
-        tail = per_chip(self.mesh, tails.to(torch.int32)[:, :, None], ttnn.uint32)
-        sparse_row = self._sparse_indices(tokens, tail)
-        ttnn.deallocate(tail)
-
-        # Per chip: the sparse row where it sees more than block_topk blocks, its dense row otherwise.
-        use_sparse = (active & (n > c.block_topk))[:, :, None, None].expand(-1, -1, 1, width)
-        ones = torch.full(use_sparse.shape, SENTINEL, dtype=torch.int64)
-        mask = torch.where(use_sparse, ones, torch.zeros_like(ones)).to(torch.int32)
-        inv = torch.where(use_sparse, torch.zeros_like(ones), ones).to(torch.int32)
-        out = self._select_rows(sparse_row, dense.to(torch.int32)[:, :, None], mask, inv)
+        sparse_row = ttnn.concat([tokens, inputs.tail], dim=-1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(tokens)
+        sparse_t = ttnn.to_layout(sparse_row, ttnn.TILE_LAYOUT)
         ttnn.deallocate(sparse_row)
+        a = ttnn.bitwise_and(sparse_t, inputs.mask)
+        b = ttnn.bitwise_and(inputs.dense, inputs.inv)
+        out_t = ttnn.bitwise_or(a, b)
+        for t in (sparse_t, a, b):
+            ttnn.deallocate(t)
+        out = ttnn.to_layout(out_t, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(out_t)
         return out
+
+    def _store_block_static(self, acc, inputs):
+        """Pooled key of the block the sum completes (sum / ratio, k_layernorm, RoPE at the block start) into the
+        block cache at inputs.store_index; -1 (the block does not complete, or the chip is inactive) skips."""
+        c = self.cfg
+        pooled = ttnn.typecast(ttnn.multiply(acc, 1.0 / c.compress_ratio), ttnn.bfloat16)
+        normed = self._norm(pooled, self.k_norm)
+        ttnn.deallocate(pooled)
+        block = apply_partial_rope_prefill(normed, inputs.store_cos, inputs.store_sin, 1, c.rope_dim)  # [1, 1, 1, D]
+        ttnn.deallocate(normed)
+        row = ttnn.to_memory_config(block, self._row_shard())
+        ttnn.deallocate(block)
+        index = ttnn.reshape(inputs.store_index, (1,))
+        ttnn.experimental.paged_update_cache(self._block_cache, row, update_idxs_tensor=index)
+        ttnn.deallocate(row)
 
     def _dense_span(self, p):
         """causal_rows' (t0, t1) of a decode row at position p: its own row while p keeps every token, else any valid
         row (that chip takes its sparse row)."""
         return (p, p + 1) if p < self.cfg.dense_rows else (0, 1)
-
-    def _store_block(self, acc, p, completes):
-        """Pooled key of the completed blocks (sum / ratio, k_layernorm, RoPE at the block start) into the block
-        cache at block p // ratio, on the completing chips only (paged_update_cache, -1 skips)."""
-        c = self.cfg
-        r = c.compress_ratio
-        pooled = ttnn.typecast(ttnn.multiply(acc, 1.0 / r), ttnn.bfloat16)
-        normed = self._norm(pooled, self.k_norm)
-        ttnn.deallocate(pooled)
-        cos, sin = self._chip_rope(p + 1 - r)
-        block = apply_partial_rope_prefill(normed, cos, sin, 1, c.rope_dim)  # [1, 1, 1, D]
-        for t in (normed, cos, sin):
-            ttnn.deallocate(t)
-        index = per_chip_indices(self.mesh, torch.where(completes, (p // r), torch.full_like(p, -1)))
-        row = ttnn.to_memory_config(block, self._row_shard())
-        ttnn.deallocate(block)
-        ttnn.experimental.paged_update_cache(self._block_cache, row, update_idxs_tensor=index)
-        ttnn.deallocate(row)
-        ttnn.deallocate(index)
 
     def _row_shard(self):
         """One block key [1, 1, 1, head_dim] as paged_update_cache wants it: height-sharded on one core."""
@@ -258,13 +364,6 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
             orientation=ttnn.ShardOrientation.ROW_MAJOR,
             use_height_and_width_as_shard_shape=True,
         )
-
-    def _chip_rope(self, positions):
-        """(cos, sin) [1, 1, 1, rope_dim] per chip at its own position (int [rows, cols], clamped at 0)."""
-        p = torch.as_tensor(positions).clamp(min=0) + self._rope_offset
-        cos, sin = self.cfg.rope.host(p.flatten())
-        shape = (*p.shape, 1, cos.shape[-1])
-        return (per_chip(self.mesh, t.reshape(shape), ttnn.bfloat16, layout=ttnn.TILE_LAYOUT) for t in (cos, sin))
 
     def _block_tokens_keep_sentinels(self, scores):
         """As _block_tokens, for rows that may have fewer candidates than block_topk: topk_large_indices returns
@@ -291,21 +390,6 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
             ttnn.deallocate(part)
         out = ttnn.to_layout(tokens, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(tokens)
-        return out
-
-    def _select_rows(self, sparse_row, dense, mask, inv):
-        """(sparse & mask) | (dense & inv) per chip, uint32 ROW_MAJOR [1, 1, 1, width]."""
-        sparse_t = ttnn.to_layout(sparse_row, ttnn.TILE_LAYOUT)
-        dense_t = per_chip(self.mesh, dense, ttnn.uint32, layout=ttnn.TILE_LAYOUT)
-        mask_t = per_chip(self.mesh, mask, ttnn.uint32, layout=ttnn.TILE_LAYOUT)
-        inv_t = per_chip(self.mesh, inv, ttnn.uint32, layout=ttnn.TILE_LAYOUT)
-        a = ttnn.bitwise_and(sparse_t, mask_t)
-        b = ttnn.bitwise_and(dense_t, inv_t)
-        out_t = ttnn.bitwise_or(a, b)
-        for t in (sparse_t, dense_t, mask_t, inv_t, a, b):
-            ttnn.deallocate(t)
-        out = ttnn.to_layout(out_t, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        ttnn.deallocate(out_t)
         return out
 
 
@@ -453,15 +537,19 @@ class Qwen38SlotAttention(TPAttention):
         ttnn.deallocate(y)
         return out
 
-    def forward_decode_slots(self, x_row, cos, sin, rows, positions, active):
+    def forward_decode_slots(self, x_row, cos, sin, rows, positions, active, qsa=None):
         """One token per chip. x_row [1, 1, cols, dim]; cos / sin [1, 1, 1, rope_dim] per chip (apply_partial_rope
         decode layout); rows: uint32 per chip, the KV row to write (SKIP: inactive); positions / active: the host
-        view (tt/slots.py) -> [1, 1, cols, dim]."""
+        view (tt/slots.py); qsa: the step's QSADecodeInputs, shared by the model's attention layers (None: built from
+        positions / active) -> [1, 1, cols, dim]."""
         self.reset_state()
         tw, NH, NKV, HD = self.tw, self.NH, self.NKV, self.HD
         L1 = ttnn.L1_MEMORY_CONFIG
         x = self._own_segment(x_row)  # [1, 1, 1, dim]
-        indices = self.indexer.decode(x, positions, active)
+        if qsa is None:
+            indices = self.indexer.decode(x, positions, active)
+        else:
+            indices = self.indexer.decode_static(x, qsa)
         qg, kp, vp = self._qkv(x)
         ttnn.deallocate(x)
         q, gate, k, v = self._make_heads_decode(qg, kp, vp, 1)  # q [1, 1, NH, HD], k / v [1, 1, NKV, HD]

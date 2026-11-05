@@ -26,6 +26,7 @@ import ttnn
 from models.demos.blackhole.qwen36.tt.model_config import GDN_CONV1D_L1_SMALL_SIZE
 from models.demos.qwen38_flash_next.sim import install_ordered_deallocate
 from models.demos.qwen38_flash_next.tt.generator import Qwen38FlashNextGenerator
+from models.demos.qwen38_flash_next.tt.slot_trace import TRACE_REGION_SIZE
 
 MESH_SHAPE = (8, 4)
 
@@ -76,7 +77,11 @@ def open_galaxy():
     )
     install_ordered_deallocate()  # no-op on hardware
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_2D_TORUS_XY)
-    return ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(*MESH_SHAPE), l1_small_size=GDN_CONV1D_L1_SMALL_SIZE)
+    return ttnn.open_mesh_device(
+        mesh_shape=ttnn.MeshShape(*MESH_SHAPE),
+        l1_small_size=GDN_CONV1D_L1_SMALL_SIZE,
+        trace_region_size=TRACE_REGION_SIZE,
+    )
 
 
 def main():

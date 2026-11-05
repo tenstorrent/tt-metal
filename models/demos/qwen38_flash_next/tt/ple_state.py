@@ -67,13 +67,30 @@ class PLEUserState:
             valid_len=valid_len,
             history_select=history_select,
         )
-        old_history = self.conv_history
-        self.conv_history = next_history
-        if old_history is not None and old_history is not next_history:
-            import ttnn
-
-            ttnn.deallocate(old_history)
+        self.keep_history(next_history)
         return injection
+
+    def keep_history(self, next_history):
+        """Make next_history the conv history: copied into the existing buffer when it has the same shape, so the
+        history keeps its device address (a captured decode trace reads and writes it there), else it replaces it."""
+        import ttnn
+
+        old = self.conv_history
+        if old is next_history:
+            return
+        same = (
+            old is not None
+            and tuple(old.shape) == tuple(next_history.shape)
+            and old.dtype == next_history.dtype
+            and old.layout == next_history.layout
+        )
+        if same:
+            ttnn.copy(next_history, old)
+            ttnn.deallocate(next_history)
+            return
+        self.conv_history = next_history
+        if old is not None:
+            ttnn.deallocate(old)
 
     def ngram_forward_rows(self, ngram, input_ids, valid):
         """ngram_forward for rows of different lengths: row r's context afterwards is the one after its first
