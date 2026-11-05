@@ -358,8 +358,8 @@ tt::tt_metal::ProgramDescriptor ZeroPaddedKvCacheDeviceOperation::ProgramFactory
         for (size_t i = 0; i < common_runtime_args.size() - 2; ++i) {
             list.push_back(common_runtime_args[i]);
         }
-        list.push_back(tensor_args.slot_idx->buffer());
-        list.push_back(tensor_args.valid_global->buffer());
+        list.push_back(tensor_args.slot_idx->mesh_tensor());
+        list.push_back(tensor_args.valid_global->mesh_tensor());
         return list;
     };
 
@@ -385,7 +385,7 @@ tt::tt_metal::ProgramDescriptor ZeroPaddedKvCacheDeviceOperation::ProgramFactory
         TensorAccessorArgs(cache.mesh_tensor()).append_to(writer.compile_time_args);
         writer.config = WriterConfigDescriptor{};
         writer.common_runtime_args = common_runtime_args;
-        writer.emplace_runtime_args(CoreCoord{0, 0}, {cache.buffer()});
+        writer.emplace_runtime_args(CoreCoord{0, 0}, {cache.mesh_tensor()});
         desc.kernels.push_back(std::move(writer));
         return desc;
     }
@@ -439,7 +439,7 @@ tt::tt_metal::ProgramDescriptor ZeroPaddedKvCacheDeviceOperation::ProgramFactory
     } else {
         reader.common_runtime_args = common_runtime_args;
     }
-    reader.emplace_runtime_args(CoreCoord{0, 0}, {cache.buffer()});
+    reader.emplace_runtime_args(CoreCoord{0, 0}, {cache.mesh_tensor()});
 
     // Compute: partial x mask -> out.
     KernelDescriptor compute;
@@ -476,7 +476,7 @@ tt::tt_metal::ProgramDescriptor ZeroPaddedKvCacheDeviceOperation::ProgramFactory
     } else {
         writer.common_runtime_args = common_runtime_args;
     }
-    writer.emplace_runtime_args(CoreCoord{0, 0}, {cache.buffer()});
+    writer.emplace_runtime_args(CoreCoord{0, 0}, {cache.mesh_tensor()});
     desc.kernels.push_back(std::move(reader));
     desc.kernels.push_back(std::move(compute));
     desc.kernels.push_back(std::move(writer));

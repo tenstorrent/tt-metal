@@ -632,7 +632,7 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     const uint32_t kv_batch_page_offset = attrs.cache_batch_idx.value_or(0) * t.kv.logical_shape()[2];
     const uint32_t kv_rows = t.kv.logical_shape()[2];
     reader_desc.emplace_common_runtime_args(
-        {t.q.buffer(), t.kv.buffer(), t.indices.buffer(), kv_batch_page_offset, kv_rows});
+        {t.q.mesh_tensor(), t.kv.mesh_tensor(), t.indices.mesh_tensor(), kv_batch_page_offset, kv_rows});
     writer_desc.emplace_common_runtime_args(
         {output.buffer(),
          t.kv.buffer(),

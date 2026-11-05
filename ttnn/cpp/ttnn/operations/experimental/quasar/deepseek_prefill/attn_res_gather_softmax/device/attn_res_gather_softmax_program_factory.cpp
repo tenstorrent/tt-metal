@@ -451,11 +451,11 @@ ProgramDescriptor AttnResGatherSoftmaxProgramFactory::create_descriptor(
     KernelDescriptor::RTArgList writer_common;
     writer_common.push_back(site_offsets.shift);
     writer_common.push_back(site_offsets.mass);
-    writer_common.push_back(stats.buffer());
-    writer_common.push_back(shift.buffer());
-    writer_common.push_back(mass.buffer());
-    writer_common.push_back(output.buffer());
-    writer_common.push_back(total.buffer());
+    writer_common.push_back(stats.mesh_tensor());
+    writer_common.push_back(shift.mesh_tensor());
+    writer_common.push_back(mass.mesh_tensor());
+    writer_common.push_back(output.mesh_tensor());
+    writer_common.push_back(total.mesh_tensor());
     writer_common.push_back(my_rank);
     writer_common.push_back(static_cast<uint32_t>(gather_physical.x));
     writer_common.push_back(static_cast<uint32_t>(gather_physical.y));

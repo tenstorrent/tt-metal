@@ -595,15 +595,15 @@ ProgramDescriptor build_ring_program_descriptor(
     // Common buffer bindings retain descriptor ownership/alias resolution and are
     // re-applied on every dispatch. Scalars are uniform within each coordinate's kernel.
     KernelDescriptor::RTArgList reader_common;
-    reader_common.push_back(q.buffer());
-    reader_common.push_back(k.buffer());
-    reader_common.push_back(w.buffer());
-    reader_common.push_back(k_local.buffer());
+    reader_common.push_back(q.mesh_tensor());
+    reader_common.push_back(k.mesh_tensor());
+    reader_common.push_back(w.mesh_tensor());
+    reader_common.push_back(k_local.mesh_tensor());
     reader_common.push_back(k_batch_page_offset);
     reader_common.push_back(kv_len_tiles);
     reader_common.push_back(k_local_batch_page_offset);
     if (has_meta) {
-        reader_common.push_back(tensors.chunk_start_idx_tensor->buffer());
+        reader_common.push_back(tensors.chunk_start_idx_tensor->mesh_tensor());
     } else {
         reader_common.push_back(0u);
     }
@@ -613,7 +613,7 @@ ProgramDescriptor build_ring_program_descriptor(
     reader_common.push_back(geometry_ranks.device_index);
     reader_common.push_back(geometry_ranks.tp_index);
     if (has_slot_meta) {
-        reader_common.push_back(tensors.cache_batch_idx_tensor->buffer());
+        reader_common.push_back(tensors.cache_batch_idx_tensor->mesh_tensor());
     } else {
         reader_common.push_back(0u);
     }
@@ -622,7 +622,7 @@ ProgramDescriptor build_ring_program_descriptor(
     // ValidEnd: pushed unconditionally to hold the enum position, 0 when uncapped. Bound as a buffer so
     // the descriptor refreshes its address on every dispatch -- a stale one would clamp kv_len to garbage.
     if (has_valid_end) {
-        reader_common.push_back(tensors.valid_end_tensor->buffer());
+        reader_common.push_back(tensors.valid_end_tensor->mesh_tensor());
     } else {
         reader_common.push_back(0u);
     }
@@ -631,7 +631,7 @@ ProgramDescriptor build_ring_program_descriptor(
     append_multicast_axes(reader_common, phys);
     reader_kernel.emplace_common_runtime_args(reader_common);
     KernelDescriptor::RTArgList writer_common;
-    writer_common.push_back(out.buffer());
+    writer_common.push_back(out.mesh_tensor());
     const uint32_t block_max_from_tiles = tt::div_up(args.block_max_from_length, tt::constants::TILE_WIDTH);
     append_scalars(
         writer_common,
@@ -641,7 +641,7 @@ ProgramDescriptor build_ring_program_descriptor(
         // After the shard order (one word per physical SP shard), where the kernel reads it.
         TT_FATAL(
             shard_order.size() == ring_size, "indexer_score fused: shard order has {} entries", shard_order.size());
-        writer_common.push_back(tensors.block_max_output->buffer());
+        writer_common.push_back(tensors.block_max_output->mesh_tensor());
         // Then the slice semaphores and the physical axes, from which the writer finds each slice's core.
         append_scalars(writer_common, slice_landed_sems);
         append_scalars(writer_common, slice_freed_sems);

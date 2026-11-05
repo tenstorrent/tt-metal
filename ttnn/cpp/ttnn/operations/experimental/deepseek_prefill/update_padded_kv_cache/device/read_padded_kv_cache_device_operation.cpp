@@ -248,8 +248,8 @@ tt::tt_metal::ProgramDescriptor Op::ProgramFactory::create_descriptor(
                                                                // on device; patched on every cache hit
         tensor_args.kv_actual_global.mesh_buffer().address(),  // smuggled-rta-ok: as above
     });
-    kernel.emplace_common_runtime_args({cache.buffer()});
-    kernel.emplace_common_runtime_args({output.buffer()});
+    kernel.emplace_common_runtime_args({cache.mesh_tensor()});
+    kernel.emplace_common_runtime_args({output.mesh_tensor()});
     kernel.named_compile_time_args.emplace_back(
         "chip_table_offset", static_cast<uint32_t>(kernel.compile_time_args.size()));
     kernel.named_compile_time_args.emplace_back("chip_table_size", static_cast<uint32_t>(chip_table.size()));

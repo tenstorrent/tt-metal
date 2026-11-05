@@ -1753,7 +1753,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         //   +0 mask, +1 pooled K, +2 pooled V, +3 block counts (null: geometric), then (load balancing) 6 balance
         //   words, the kPooledBiasTableWords packed bf16 table, then the group delivery words.
         // Buffer entries are registered as bindings and re-patched on cache hits by the descriptor adapter.
-        reader_args.push_back(tensor_args.block_mask.buffer());
+        reader_args.push_back(tensor_args.block_mask.mesh_tensor());
         reader_args.push_back(pooled_k_buf);  // null without the pooled route; positions do not move
         reader_args.push_back(pooled_v_buf);
         reader_args.push_back(block_counts_buf);
@@ -1791,7 +1791,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         sdpa_fused_op_signaler->push_ring_sdpa_fused_op_rt_args(writer_signaler_args);
         writer_args.append(writer_signaler_args);
         if (balancing.remote) {
-            writer_args.push_back(balance_res->export_out->buffer());
+            writer_args.push_back(balance_res->export_out->mesh_tensor());
             writer_args.push_back(static_cast<uint32_t>(balance_core_noc.x));
             writer_args.push_back(static_cast<uint32_t>(balance_core_noc.y));
         }
@@ -1943,7 +1943,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
                       transport_rank, rank_mapping.mesh_rows, rank_mapping.mesh_cols, rank_mapping.orientation)
                 : transport_rank;
         KernelDescriptor::RTArgList balance_args;
-        balance_args.push_back(balance_res->table->buffer());
+        balance_args.push_back(balance_res->table->mesh_tensor());
         balance_args.push_back(balancing.remote ? balance_res->partner->buffer() : nullptr);
         balance_args.push_back(tensor_rank);
         balance_args.push_back(ring_balance.tables_arrived_addr);

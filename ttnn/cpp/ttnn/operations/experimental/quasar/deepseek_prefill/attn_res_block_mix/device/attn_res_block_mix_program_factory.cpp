@@ -228,12 +228,12 @@ tt::tt_metal::ProgramDescriptor AttnResBlockMixProgramFactory::create_descriptor
     // the offset of its plane there. The snapshots share one accessor configuration, which
     // the device operation checks, so the address is all that differs between them.
     KernelDescriptor::RTArgList reader_common;
-    reader_common.push_back(stats.buffer());
-    reader_common.push_back(partials.buffer());
-    reader_common.push_back(closed.buffer());
+    reader_common.push_back(stats.mesh_tensor());
+    reader_common.push_back(partials.mesh_tensor());
+    reader_common.push_back(closed.mesh_tensor());
     for (const auto& snapshot : tensor_args.sealed) {
         for (uint32_t plane = 0; plane < snapshot.padded_shape()[1]; ++plane) {
-            reader_common.push_back(snapshot.buffer());
+            reader_common.push_back(snapshot.mesh_tensor());
             reader_common.push_back(plane * Ht * Wt);
         }
     }
@@ -254,7 +254,8 @@ tt::tt_metal::ProgramDescriptor AttnResBlockMixProgramFactory::create_descriptor
     writer.compile_time_args = std::move(writer_ct_args);
     writer.named_compile_time_args = named_ct_args;
     writer.config = WriterConfigDescriptor{};
-    writer.emplace_common_runtime_args({partials.buffer(), closed.buffer(), shift.buffer(), mass.buffer()});
+    writer.emplace_common_runtime_args(
+        {partials.mesh_tensor(), closed.mesh_tensor(), shift.mesh_tensor(), mass.mesh_tensor()});
 
     // Scoring runs on the SFPU: every fp32 buffer it reads is only ever copied into dest, so
     // they unpack straight to it rather than being cut to tf32 on the way through srcA.
