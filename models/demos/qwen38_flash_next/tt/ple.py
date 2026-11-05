@@ -66,18 +66,19 @@ class Qwen38PLE:
     the four-stream residual *before* attention hyper-connection.
     """
 
-    def __init__(self, mesh, cfg: PLEConfig, sd, cache_dir=None):
+    def __init__(self, mesh, cfg: PLEConfig, sd, cache_dir=None, *, use_tiled_conv: bool = True):
         self.mesh, self.cfg = mesh, cfg
+        self.use_tiled_conv = use_tiled_conv
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
         if self.cache_dir is not None:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
         replicate = ttnn.ReplicateTensorToMesh(mesh)
 
-        def put(name, value, *, layout=ttnn.TILE_LAYOUT):
+        def put(name, value, *, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16):
             return ttnn.as_tensor(
                 value.contiguous(),
                 device=mesh,
-                dtype=ttnn.bfloat16,
+                dtype=dtype,
                 layout=layout,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 mesh_mapper=replicate,
@@ -88,14 +89,47 @@ class Qwen38PLE:
         self.w_key = put("key_proj", sd["key_proj.weight"].T[None, None])
         self.w_value = put("value_proj", sd["value_proj.weight"].T[None, None])
         # HF RMSNorm uses (1 + weight), with per-stream groups of `hidden`.
-        self.norm_key = put("norm_key", (1 + sd["norm_key.weight"]).reshape(1, 1, 1, c))
-        self.norm_query = put("norm_query", (1 + sd["norm_query.weight"]).reshape(1, 1, 1, c))
+        self.norm_key = put(
+            "norm_key_fp32_scaled",
+            ((1 + sd["norm_key.weight"].float()) / (cfg.hidden**0.5)).reshape(1, 1, 1, c),
+            dtype=ttnn.float32,
+        )
+        self.norm_query = put(
+            "norm_query_fp32",
+            (1 + sd["norm_query.weight"].float()).reshape(1, 1, 1, c),
+            dtype=ttnn.float32,
+        )
         self.norm_conv = put("norm_conv", (1 + sd["norm_conv.weight"]).reshape(1, 1, 1, c))
         conv = sd["conv1d.weight"]
         if tuple(conv.shape) != (c, 1, cfg.conv_kernel_size):
             raise ValueError(f"Expected conv1d.weight {(c,1,cfg.conv_kernel_size)}, got {tuple(conv.shape)}")
         # Store one broadcastable [1,1,1,C] tensor per tap (oldest -> newest).
-        self.conv_taps = [put(f"conv_tap_{i}", conv[:, 0, i].reshape(1, 1, 1, c)) for i in range(cfg.conv_kernel_size)]
+        self.conv_taps = [
+            put(
+                f"conv_tap_fp32_{i}",
+                conv[:, 0, i].float().reshape(1, 1, 1, c),
+                dtype=ttnn.float32,
+            )
+            for i in range(cfg.conv_kernel_size)
+        ]
+
+        # TEN-51: sparse depthwise convolution mask.
+        # Position i*dilation contains tap i; all other positions are zero.
+        # Shape: [1, 1, history_len + 1, channels].
+        window_len = cfg.history_len + 1
+        mask = torch.zeros(
+            (1, 1, window_len, c),
+            dtype=torch.float32,
+        )
+
+        for i in range(cfg.conv_kernel_size):
+            mask[0, 0, i * cfg.conv_dilation, :] = conv[:, 0, i].float()
+
+        self.conv_window_mask = put(
+            "conv_window_mask_fp32",
+            mask,
+            dtype=ttnn.float32,
+        )
 
     def _group_rms(self, x, weight):
         """RMSNorm per residual stream, preserving input precision."""
@@ -124,6 +158,109 @@ class Qwen38PLE:
 
         return ttnn.mul(out, weight)
 
+    def _to_tiled_fp32_history(self, history):
+        """Convert convolution history to persistent TILE FP32.
+
+        Preserves the existing per-device tensor distribution:
+        each DP row retains its own history, replicated over TP.
+        """
+        if history.dtype != ttnn.float32:
+            converted = ttnn.typecast(history, ttnn.float32)
+            ttnn.deallocate(history)
+            history = converted
+
+        if history.layout != ttnn.TILE_LAYOUT:
+            converted = ttnn.to_layout(
+                history,
+                ttnn.TILE_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            ttnn.deallocate(history)
+            history = converted
+
+        return history
+
+    def _conv_tiled_decode(self, x, history):
+        """TEN-51: FP32 tiled-window convolution for one decode token.
+
+        x:       local [1,1,1,C]
+        history: local [1,1,L,C], TILE FP32 or None
+
+        History is DP-row-local and TP-column-replicated.
+        """
+        cfg = self.cfg
+        c = cfg.channels
+        l = cfg.history_len
+
+        if x.shape[-2] != 1:
+            raise ValueError("Tiled decode requires exactly one token")
+
+        x_fp32 = x if x.dtype == ttnn.float32 else ttnn.typecast(x, ttnn.float32)
+
+        if history is None:
+            dp_size = self.mesh.shape[0]
+            zeros = torch.zeros(
+                (dp_size, 1, l, c),
+                dtype=torch.float32,
+            )
+            history = ttnn.from_torch(
+                zeros,
+                device=self.mesh,
+                dtype=ttnn.float32,
+                layout=ttnn.TILE_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ShardTensor2dMesh(
+                    self.mesh,
+                    dims=(0, None),
+                    mesh_shape=tuple(self.mesh.shape),
+                ),
+            )
+        else:
+            if tuple(history.shape) != (1, 1, l, c):
+                raise ValueError(f"Expected history {(1,1,l,c)}, got {tuple(history.shape)}")
+            if history.dtype != ttnn.float32:
+                raise ValueError("Expected persistent FP32 history")
+            if history.layout != ttnn.TILE_LAYOUT:
+                raise ValueError("Expected persistent TILE history")
+
+        # Logical window: [h(t-9), ..., h(t-1), x(t)].
+        window = ttnn.concat(
+            [history, x_fp32],
+            dim=2,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+        if x_fp32 is not x:
+            ttnn.deallocate(x_fp32)
+
+        # Sparse mask selects positions 0, 3, 6 and 9.
+        weighted = ttnn.mul(
+            window,
+            self.conv_window_mask,
+        )
+
+        # Reduce across the logical time dimension.
+        reduced = ttnn.sum(
+            weighted,
+            dim=2,
+            keepdim=True,
+        )
+
+        result = ttnn.silu(reduced)
+
+        # Shift window by one position, retaining the last L tokens.
+        next_history = ttnn.slice(
+            window,
+            (0, 0, 1, 0),
+            (1, 1, l + 1, c),
+        )
+
+        ttnn.deallocate(weighted)
+        ttnn.deallocate(reduced)
+        ttnn.deallocate(window)
+
+        return result, next_history
+
     def _conv(self, x, history=None, valid_len=None):
         """Causal dilated depthwise conv, using TTNN slice/mul/add, no host roundtrip.
 
@@ -133,6 +270,11 @@ class Qwen38PLE:
         """
         cfg = self.cfg
         n, c, l = x.shape[-2], cfg.channels, cfg.history_len
+
+        if self.use_tiled_conv and n == 1 and valid_len in (None, 1):
+            return self._conv_tiled_decode(x, history)
+
+        # Original convolution remains the reference/fallback path.
         x_rm = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
         if history is None:
             # Independent convolution history for each DP row.
@@ -156,7 +298,22 @@ class Qwen38PLE:
         expected_local_shape = (1, 1, l, c)
         if tuple(history.shape) != expected_local_shape:
             raise ValueError(f"Expected local history {expected_local_shape}, " f"got {tuple(history.shape)}")
-        joined = ttnn.concat([history, x_rm], dim=2)
+        # TEN-51: multi-token convolution must accept persistent
+        # TILE FP32 history produced by prefill or previous decode.
+        # TTNN concat requires all inputs in TILE layout.
+        history_tile = history if history.layout == ttnn.TILE_LAYOUT else ttnn.to_layout(history, ttnn.TILE_LAYOUT)
+        x_tile = ttnn.to_layout(x_rm, ttnn.TILE_LAYOUT)
+
+        if history_tile.dtype != x_tile.dtype:
+            casted_x_tile = ttnn.typecast(x_tile, history_tile.dtype)
+            ttnn.deallocate(x_tile)
+            x_tile = casted_x_tile
+
+        joined = ttnn.concat([history_tile, x_tile], dim=2)
+
+        if history_tile is not history:
+            ttnn.deallocate(history_tile)
+        ttnn.deallocate(x_tile)
         accum = None
 
         # Experimental FP32 convolution accumulation to reduce BF16 rounding.
@@ -171,9 +328,9 @@ class Qwen38PLE:
             segment = ttnn.to_layout(segment, ttnn.TILE_LAYOUT)
 
             segment_fp32 = ttnn.typecast(segment, ttnn.float32)
-            tap_fp32 = ttnn.typecast(tap, ttnn.float32)
+            # Tap is already FP32.
 
-            term = ttnn.mul(segment_fp32, tap_fp32)
+            term = ttnn.mul(segment_fp32, tap)
 
             if accum is None:
                 accum = term
@@ -184,7 +341,7 @@ class Qwen38PLE:
                 accum = updated
 
             ttnn.deallocate(segment_fp32)
-            ttnn.deallocate(tap_fp32)
+            # Persistent convolution tap: do not deallocate.
             ttnn.deallocate(segment)
 
         result = ttnn.silu(accum)
@@ -193,6 +350,9 @@ class Qwen38PLE:
         next_history = ttnn.slice(joined, (0, 0, end, 0), (1, 1, end + l, c))
         ttnn.deallocate(joined)
         ttnn.deallocate(x_rm)
+        if self.use_tiled_conv:
+            next_history = self._to_tiled_fp32_history(next_history)
+
         return result, next_history
 
     def forward(self, hyper_input, ngram_embeddings, history=None, conv_mask=None, valid_len=None):
@@ -236,11 +396,8 @@ class Qwen38PLE:
         dot = ttnn.sum(prod, dim=-1, keepdim=True)
         ttnn.deallocate(prod)
 
-        scaled_dot = ttnn.multiply(
-            dot,
-            1.0 / (cfg.hidden**0.5),
-        )
-        ttnn.deallocate(dot)
+        # The scaling factor is already folded into norm_key.
+        scaled_dot = dot
 
         # signed_sqrt(z) = sign(z) * sqrt(max(abs(z), 1e-6))
         abs_dot = ttnn.abs(scaled_dot)
@@ -264,9 +421,16 @@ class Qwen38PLE:
 
         v = ttnn.repeat(value, ttnn.Shape((1, 1, cfg.hc_count, 1)))
         # Repeat along sequence then rearrange to per-token stream order.
-        v = ttnn.reshape(v, (value.shape[0], 1, cfg.hc_count, n, cfg.hidden))
-        v = ttnn.permute(v, (0, 1, 3, 2, 4))
-        v = ttnn.reshape(v, (value.shape[0], 1, n * cfg.hc_count, cfg.hidden))
+        if n == 1:
+            # TEN-51: swapping the singleton sequence dimension
+            # does not change element order during decode.
+            # Keep the required grouped shape for the gate.
+            v = ttnn.reshape(v, (value.shape[0], 1, cfg.hc_count, cfg.hidden))
+        else:
+            # Preserve the original stream/token ordering for prefill.
+            v = ttnn.reshape(v, (value.shape[0], 1, cfg.hc_count, n, cfg.hidden))
+            v = ttnn.permute(v, (0, 1, 3, 2, 4))
+            v = ttnn.reshape(v, (value.shape[0], 1, n * cfg.hc_count, cfg.hidden))
         gated = ttnn.mul(v, gate)
         gated = ttnn.reshape(gated, (value.shape[0], 1, n, cfg.channels))
         normed = self._group_rms(gated, self.norm_conv)
