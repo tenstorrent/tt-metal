@@ -563,9 +563,9 @@ tt::tt_metal::ProgramDescriptor build_program(
              x_valid_semaphore_id,
              w_valid_semaphore_id,
              gate_progress_words});
-        tt::tt_metal::TensorAccessorArgs(in.gate_input.buffer()).append_to(ct);
-        tt::tt_metal::TensorAccessorArgs(gate_local.buffer()).append_to(ct);
-        tt::tt_metal::TensorAccessorArgs(in.gate_weight.buffer()).append_to(ct);
+        tt::tt_metal::TensorAccessorArgs(in.gate_input.mesh_tensor()).append_to(ct);
+        tt::tt_metal::TensorAccessorArgs(gate_local.mesh_tensor()).append_to(ct);
+        tt::tt_metal::TensorAccessorArgs(in.gate_weight.mesh_tensor()).append_to(ct);
     };
     // The chronology every reader derives: actual_start, the slab index and the optional valid end.
     std::vector<uint32_t> slab_ct;
@@ -581,7 +581,7 @@ tt::tt_metal::ProgramDescriptor build_program(
         ct.insert(ct.end(), {cb_chron, cb_ctl, sp_size, attrs.local_rows, uint32_t(in.actual_end.has_value())});
         ct.insert(ct.end(), slab_ct.begin(), slab_ct.end());
         for (const auto* tensor : {&in.actual_start, &slab_index, &actual_end}) {
-            tt::tt_metal::TensorAccessorArgs(tensor->buffer()).append_to(ct);
+            tt::tt_metal::TensorAccessorArgs(tensor->mesh_tensor()).append_to(ct);
         }
     };
     std::vector<uint32_t> reader_ct;
@@ -598,14 +598,14 @@ tt::tt_metal::ProgramDescriptor build_program(
          cores_per_head,
          heads_per_column,
          first_row});
-    tt::tt_metal::TensorAccessorArgs(in.terms.buffer()).append_to(reader_ct);
+    tt::tt_metal::TensorAccessorArgs(in.terms.mesh_tensor()).append_to(reader_ct);
     reader_ct.insert(reader_ct.end(), {cb_scaler, cb_gate, cb_weight, attrs.num_heads});
-    tt::tt_metal::TensorAccessorArgs(in.norm_weight.buffer()).append_to(reader_ct);
+    tt::tt_metal::TensorAccessorArgs(in.norm_weight.mesh_tensor()).append_to(reader_ct);
     // The output gate's operands, whose common args follow the norm weight.
     append_gate_ct(reader_ct, 6);
     std::vector<uint32_t> writer_ct = {
         cb_chron, cb_norm, kt, num_chunks, cores_per_head, heads_per_column, core_chunks, first_row, attrs.num_heads};
-    tt::tt_metal::TensorAccessorArgs(output.buffer()).append_to(writer_ct);
+    tt::tt_metal::TensorAccessorArgs(output.mesh_tensor()).append_to(writer_ct);
     // The output gate's operands, whose common args follow the output.
     append_gate_ct(writer_ct, 1);
     std::vector<uint32_t> relay_reader_ct;
@@ -630,23 +630,23 @@ tt::tt_metal::ProgramDescriptor build_program(
          cores_per_head,
          core_chunks});
     for (const auto* tensor : {&in.packed, &in.initial_state, &in.final_e, &in.final_b}) {
-        tt::tt_metal::TensorAccessorArgs(tensor->buffer()).append_to(relay_reader_ct);
+        tt::tt_metal::TensorAccessorArgs(tensor->mesh_tensor()).append_to(relay_reader_ct);
     }
     std::vector<uint32_t> relay_writer_ct = {cb_eout, cb_chron, kt, first_ack_semaphore_id, relay_heads};
-    tt::tt_metal::TensorAccessorArgs(carry.buffer()).append_to(relay_writer_ct);
+    tt::tt_metal::TensorAccessorArgs(carry.mesh_tensor()).append_to(relay_writer_ct);
     relay_writer_ct.insert(relay_writer_ct.end(), slab_ct.begin(), slab_ct.end());
     std::vector<uint32_t> sender_ct = {cb_stage, cb_eout};
     sender_ct.insert(sender_ct.end(), chronology.begin(), chronology.end());
     sender_ct.insert(
         sender_ct.end(),
         {kt * state_tile, relay_chunk_scan_packet_bytes(), kt, sender_slots, first_ack_semaphore_id, relay_heads});
-    tt::tt_metal::TensorAccessorArgs(in.actual_start.buffer()).append_to(sender_ct);
+    tt::tt_metal::TensorAccessorArgs(in.actual_start.mesh_tensor()).append_to(sender_ct);
     sender_ct.push_back(uint32_t(unicast_peers));
     // The slab, its entry's tiles and the stage word its index lands at, the slab index and the slab itself: a rank's
     // heads of the entry state go to the first rank from its senders.
     sender_ct.insert(sender_ct.end(), slab_ct.begin(), slab_ct.end());
-    tt::tt_metal::TensorAccessorArgs(slab_index.buffer()).append_to(sender_ct);
-    tt::tt_metal::TensorAccessorArgs(in.initial_state.buffer()).append_to(sender_ct);
+    tt::tt_metal::TensorAccessorArgs(slab_index.mesh_tensor()).append_to(sender_ct);
+    tt::tt_metal::TensorAccessorArgs(in.initial_state.mesh_tensor()).append_to(sender_ct);
 
     tt::tt_metal::KernelDescriptor reader{
         .kernel_source = std::string(kernel_dir) + "dataflow/reader_relay_chunk_scan.cpp",

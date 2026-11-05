@@ -439,7 +439,7 @@ tt::tt_metal::ProgramDescriptor create_one_shot_descriptor(
         ag_ready_sem_id,
     };
     // The receiver reads the input shards through this accessor. Its args must come after the args above.
-    tt::tt_metal::TensorAccessorArgs(input_tensor.buffer()).append_to(receiver_desc.compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(receiver_desc.compile_time_args);
     receiver_desc.config = tt::tt_metal::DataMovementConfigDescriptor{
         .processor = tt::tt_metal::DataMovementProcessor::RISCV_1,
         .noc = tt::tt_metal::NOC::NOC_1,
@@ -486,8 +486,8 @@ tt::tt_metal::ProgramDescriptor create_one_shot_descriptor(
         ag_ready_sem_id,
     };
     // The reader reads the input shards and the output shards. The accessor args follow in that order.
-    tt::tt_metal::TensorAccessorArgs(input_tensor.buffer()).append_to(reader_desc.compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(reader_desc.compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(reader_desc.compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(reader_desc.compile_time_args);
     reader_desc.config = tt::tt_metal::DataMovementConfigDescriptor{
         .processor = tt::tt_metal::DataMovementProcessor::RISCV_1,
         .noc = tt::tt_metal::NOC::NOC_1,
@@ -514,7 +514,7 @@ tt::tt_metal::ProgramDescriptor create_one_shot_descriptor(
         reduction_cb_index,
     };
     // The writer builds the output shard addresses through this accessor. Its args must come after the args above.
-    tt::tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(writer_desc.compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(writer_desc.compile_time_args);
     writer_desc.config = tt::tt_metal::DataMovementConfigDescriptor{
         .processor = tt::tt_metal::DataMovementProcessor::RISCV_0,
         .noc = tt::tt_metal::NOC::NOC_0,
@@ -1020,7 +1020,7 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
         op_config.get_page_size(),  // tensor0_page_size
     };
     // The kernel reads the input shards through this accessor. Its args must come after the args above.
-    tt::tt_metal::TensorAccessorArgs(input_tensor.buffer()).append_to(reader_compile_args);
+    tt::tt_metal::TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(reader_compile_args);
     log_trace(tt::LogOp, "Reader Compile Args:");
     tt::tt_metal::KernelDescriptor worker_sender_reader_kernel_desc;
     worker_sender_reader_kernel_desc.kernel_source =

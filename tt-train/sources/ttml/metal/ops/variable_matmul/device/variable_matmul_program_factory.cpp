@@ -131,8 +131,8 @@ CoreCoord clamped_next(const std::vector<CoreCoord>& order, uint32_t index) {
 
 // Append tensor accessors for input + output
 void append_accessors(std::vector<uint32_t>& args, const Tensor& main_tensor, const Tensor& output_tensor) {
-    tt::tt_metal::TensorAccessorArgs(*main_tensor.buffer()).append_to(args);
-    tt::tt_metal::TensorAccessorArgs(*output_tensor.buffer()).append_to(args);
+    tt::tt_metal::TensorAccessorArgs(main_tensor.mesh_tensor()).append_to(args);
+    tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(args);
 }
 
 // The matmul's extents in tiles and how they split over the grid. create_descriptor() and override_runtime_arguments()

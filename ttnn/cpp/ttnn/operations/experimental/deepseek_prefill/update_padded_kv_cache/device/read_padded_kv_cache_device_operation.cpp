@@ -234,9 +234,9 @@ tt::tt_metal::ProgramDescriptor Op::ProgramFactory::create_descriptor(
     kernel.core_ranges = all_cores;
     kernel.config = ReaderConfigDescriptor{};
     kernel.compile_time_args = {kRowsCbIndex, kReadMetaCbIndex, kReadBatchRows};
-    TensorAccessorArgs(cache.buffer()).append_to(kernel.compile_time_args);
-    TensorAccessorArgs(output.buffer()).append_to(kernel.compile_time_args);
-    TensorAccessorArgs(tensor_args.slot_idx.buffer()).append_to(kernel.compile_time_args);
+    TensorAccessorArgs(cache.mesh_tensor()).append_to(kernel.compile_time_args);
+    TensorAccessorArgs(output.mesh_tensor()).append_to(kernel.compile_time_args);
+    TensorAccessorArgs(tensor_args.slot_idx.mesh_tensor()).append_to(kernel.compile_time_args);
     kernel.emplace_common_runtime_args({
         linear_coord,
         linear_factor,

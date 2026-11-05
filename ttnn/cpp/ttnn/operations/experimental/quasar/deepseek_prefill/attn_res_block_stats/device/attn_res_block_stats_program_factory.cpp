@@ -219,11 +219,11 @@ ProgramDescriptor build_descriptor_at(
     };
 
     std::vector<uint32_t> reader_ct_args;
-    TensorAccessorArgs(*first.buffer()).append_to(reader_ct_args);
-    TensorAccessorArgs(*tensor_args.queries.buffer()).append_to(reader_ct_args);
+    TensorAccessorArgs(first.mesh_tensor()).append_to(reader_ct_args);
+    TensorAccessorArgs(tensor_args.queries.mesh_tensor()).append_to(reader_ct_args);
 
     std::vector<uint32_t> writer_ct_args;
-    TensorAccessorArgs(*tensor_return_value.buffer()).append_to(writer_ct_args);
+    TensorAccessorArgs(tensor_return_value.mesh_tensor()).append_to(writer_ct_args);
 
     // Each candidate is a (snapshot address, first page) pair: the snapshot that holds it and
     // the offset of its plane there. The snapshots share one accessor configuration, which
@@ -314,7 +314,7 @@ ProgramDescriptor build_descriptor_at(
             mesh_coord, forward, backward, forward_targets, backward_targets, device);
 
         std::vector<uint32_t> gather_ct_args;
-        TensorAccessorArgs(*tensor_return_value.buffer()).append_to(gather_ct_args);
+        TensorAccessorArgs(tensor_return_value.mesh_tensor()).append_to(gather_ct_args);
         KernelDescriptor gather;
         gather.kernel_source = std::string(kKernelDir) + "gather_attn_res_block_stats.cpp";
         gather.source_type = KernelDescriptor::SourceType::FILE_PATH;

@@ -192,8 +192,8 @@ ProgramDescriptor build_converse_chip_program(
     reader.compile_time_args[cv::reader_ct::W_TILE_BYTES] = geom.w_tile_bytes;
     reader.compile_time_args[cv::reader_ct::TILE_H] = tt::constants::TILE_HEIGHT;
     reader.compile_time_args[cv::reader_ct::ROW_BLOCKS] = geom.row_blocks;
-    TensorAccessorArgs(*input.buffer()).append_to(reader.compile_time_args);
-    TensorAccessorArgs(*weight.buffer()).append_to(reader.compile_time_args);
+    TensorAccessorArgs(input.mesh_tensor()).append_to(reader.compile_time_args);
+    TensorAccessorArgs(weight.mesh_tensor()).append_to(reader.compile_time_args);
     {
         KernelDescriptor::RTArgList common;
         common.push_back(input.buffer());                 // cv::reader_common::ATTN_ADDR
@@ -263,7 +263,7 @@ ProgramDescriptor build_converse_chip_program(
     writer.compile_time_args[cv::writer_ct::SLOT_TILES] = slot_tiles;
     writer.compile_time_args[cv::writer_ct::CONSUMED_SEM0] = consumed_sems[0];
     writer.compile_time_args[cv::writer_ct::CONSUMED_SEM1] = consumed_sems[1];
-    TensorAccessorArgs(*output.buffer()).append_to(writer.compile_time_args);
+    TensorAccessorArgs(output.mesh_tensor()).append_to(writer.compile_time_args);
     {
         KernelDescriptor::RTArgList common;
         common.push_back(output.buffer());                               // cv::writer_common::OUT_ADDR
@@ -342,7 +342,7 @@ ProgramDescriptor build_converse_chip_program(
     tx_writer.compile_time_args[cv::tx_writer_ct::CB_TX_ADDRS] = cv::cb::TX_ADDRS;
     tx_writer.compile_time_args[cv::tx_writer_ct::CB_TX_META] = cv::cb::TX_META;
     tx_writer.compile_time_args[cv::tx_writer_ct::MAX_DESTS] = ring_plan.max_dests_per_tx;
-    TensorAccessorArgs(*output.buffer()).append_to(tx_writer.compile_time_args);
+    TensorAccessorArgs(output.mesh_tensor()).append_to(tx_writer.compile_time_args);
     {
         static_assert(
             cv::tx_writer_common::OUT_ADDR == 0 && cv::tx_writer_common::MY_POS == 1 &&

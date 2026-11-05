@@ -213,16 +213,16 @@ tt::tt_metal::ProgramDescriptor AttnResBlockMixProgramFactory::create_descriptor
     };
 
     std::vector<uint32_t> reader_ct_args;
-    TensorAccessorArgs(*stats.buffer()).append_to(reader_ct_args);
-    TensorAccessorArgs(*first.buffer()).append_to(reader_ct_args);
-    TensorAccessorArgs(*partials.buffer()).append_to(reader_ct_args);
-    TensorAccessorArgs(*closed.buffer()).append_to(reader_ct_args);
+    TensorAccessorArgs(stats.mesh_tensor()).append_to(reader_ct_args);
+    TensorAccessorArgs(first.mesh_tensor()).append_to(reader_ct_args);
+    TensorAccessorArgs(partials.mesh_tensor()).append_to(reader_ct_args);
+    TensorAccessorArgs(closed.mesh_tensor()).append_to(reader_ct_args);
 
     std::vector<uint32_t> writer_ct_args;
-    TensorAccessorArgs(*partials.buffer()).append_to(writer_ct_args);
-    TensorAccessorArgs(*closed.buffer()).append_to(writer_ct_args);
-    TensorAccessorArgs(*shift.buffer()).append_to(writer_ct_args);
-    TensorAccessorArgs(*mass.buffer()).append_to(writer_ct_args);
+    TensorAccessorArgs(partials.mesh_tensor()).append_to(writer_ct_args);
+    TensorAccessorArgs(closed.mesh_tensor()).append_to(writer_ct_args);
+    TensorAccessorArgs(shift.mesh_tensor()).append_to(writer_ct_args);
+    TensorAccessorArgs(mass.mesh_tensor()).append_to(writer_ct_args);
 
     // Each candidate is a (snapshot address, first page) pair: the snapshot that holds it and
     // the offset of its plane there. The snapshots share one accessor configuration, which
