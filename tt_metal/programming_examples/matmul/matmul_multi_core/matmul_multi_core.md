@@ -105,8 +105,8 @@ for (const auto& [ranges, work_per_core] : work_groups) {
                 program,
                 reader_id,
                 core,
-                {src0_dram_buffer->address(),
-                 src1_dram_buffer->address(),
+                {src0_dram_tensor.address(),
+                 src1_dram_tensor.address(),
                  Mt,
                  Kt,
                  Nt,
@@ -114,7 +114,7 @@ for (const auto& [ranges, work_per_core] : work_groups) {
                  work_per_core});
 
             tt_metal::SetRuntimeArgs(
-                program, writer_id, core, {dst_dram_buffer->address(), work_per_core, work_offset});
+                program, writer_id, core, {dst_dram_tensor.address(), work_per_core, work_offset});
 
             tt_metal::SetRuntimeArgs(
                 program,
