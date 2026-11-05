@@ -94,15 +94,15 @@ ProgramDescriptor MoveOverlapProgramFactory::create_descriptor(
     auto [num_cores, all_cores, core_group_1, core_group_2, num_pages_per_core_group_1, num_pages_per_core_group_2] =
         tt::tt_metal::split_work_to_cores(compute_with_storage_grid_size, num_pages);
 
-    Buffer* src_buffer = input.buffer();
-    Buffer* dst_buffer = output.buffer();
+    const auto& src_tensor = input.mesh_tensor();
+    const auto& dst_tensor = output.mesh_tensor();
 
     // Each page is read from src into the CB and written from the CB to dst, so its CB slot must keep the
     // same alignment as the src/dst pages (64 B for DRAM on Blackhole), not just the L1 alignment.
     const uint32_t page_alignment = std::max(
         {tt::tt_metal::experimental::get_device_properties(*device).node_local_mem_alignment(),
-         src_buffer->alignment(),
-         dst_buffer->alignment()});
+         src_tensor.mesh_buffer().alignment(),
+         dst_tensor.mesh_buffer().alignment()});
 
     const auto num_l1_banks = compute_with_storage_grid_size.x * compute_with_storage_grid_size.y;
     const uint32_t size_per_l1_bank = tt::tt_metal::detail::calculate_bank_size_spread(
@@ -137,8 +137,8 @@ ProgramDescriptor MoveOverlapProgramFactory::create_descriptor(
     if (!tilized) {
         compile_time_args.push_back(page_size);
     }
-    TensorAccessorArgs(*src_buffer).append_to(compile_time_args);
-    TensorAccessorArgs(*dst_buffer).append_to(compile_time_args);
+    TensorAccessorArgs(src_tensor).append_to(compile_time_args);
+    TensorAccessorArgs(dst_tensor).append_to(compile_time_args);
 
     const std::string kernel_path =
         tilized
@@ -204,8 +204,8 @@ ProgramDescriptor MoveOverlapProgramFactory::create_descriptor(
         // the framework patches them on cache hits without rebuilding the descriptor.
         KernelDescriptor::RTArgList runtime_args;
         runtime_args.reserve(tilized ? 25 : 26);
-        runtime_args.push_back(src_buffer);
-        runtime_args.push_back(dst_buffer);
+        runtime_args.push_back(src_tensor);
+        runtime_args.push_back(dst_tensor);
         runtime_args.push_back(pages_handled_per_core);
         runtime_args.push_back(num_pages_per_core);
         runtime_args.push_back(semaphore_id);
