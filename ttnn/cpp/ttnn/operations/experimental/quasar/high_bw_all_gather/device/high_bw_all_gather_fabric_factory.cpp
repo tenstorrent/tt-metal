@@ -812,8 +812,8 @@ std::pair<tt::tt_metal::KernelDescriptor::RTArgList, tt::tt_metal::KernelDescrip
         tensor_args.has_gathered_prefix_metadata() ? tensor_args.gathered_prefix_tensor->buffer() : nullptr;
 
     tt::tt_metal::KernelDescriptor::RTArgList reader_common_args;
-    reader_common_args.push_back(tensor_args.input_tensor.buffer());
-    reader_common_args.push_back(output.buffer());
+    reader_common_args.push_back(tensor_args.input_tensor.mesh_tensor());
+    reader_common_args.push_back(output.mesh_tensor());
     // smuggled-rta-ok: persistent GlobalSemaphore (parked on the WorkloadDescriptor); a caller-supplied one is
     // re-applied on every hit by HighBwAllGatherMeshWorkloadFactory::override_runtime_arguments
     reader_common_args.push_back(shards_arrived_counter_address);
@@ -824,7 +824,7 @@ std::pair<tt::tt_metal::KernelDescriptor::RTArgList, tt::tt_metal::KernelDescrip
     reader_common_args.push_back(geometry.pages_per_cache_slot);
 
     tt::tt_metal::KernelDescriptor::RTArgList sender_common_args;
-    sender_common_args.push_back(output.buffer());
+    sender_common_args.push_back(output.mesh_tensor());
     // smuggled-rta-ok: persistent GlobalSemaphore (parked on the WorkloadDescriptor); a caller-supplied one is
     // re-applied on every hit by HighBwAllGatherMeshWorkloadFactory::override_runtime_arguments
     sender_common_args.push_back(shards_arrived_counter_address);

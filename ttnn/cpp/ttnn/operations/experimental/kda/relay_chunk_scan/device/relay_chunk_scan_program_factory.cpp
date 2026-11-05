@@ -447,7 +447,7 @@ tt::tt_metal::ProgramDescriptor build_program(
     const auto landing_cb = [&](uint32_t index, uint32_t first_slot) {
         auto cb = kda_factory_detail::cb_descriptor(
             index, relay_heads * state_tiles, state_tile, tt::DataFormat::Float32, relay_set);
-        cb.buffer = in.landing.buffer();
+        cb.tensor = &in.landing.mesh_tensor();
         cb.address_offset = first_slot * state_tiles * state_tile;
         return cb;
     };
@@ -456,7 +456,7 @@ tt::tt_metal::ProgramDescriptor build_program(
     auto terms_cb = kda_factory_detail::cb_descriptor(
         cb_terms, (streamed ? 2 : core_chunks) * 2 * kt, state_tile, tt::DataFormat::Float32, correction_set);
     if (!streamed) {
-        terms_cb.buffer = in.terms.buffer();
+        terms_cb.tensor = &in.terms.mesh_tensor();
     }
     const auto tile_cb = [&](uint32_t index, uint32_t tiles, tt::tt_metal::DataType dtype) {
         const auto format = tt::tt_metal::datatype_to_dataformat_converter(dtype);
@@ -465,7 +465,7 @@ tt::tt_metal::ProgramDescriptor build_program(
     auto gate_cbs = gate_buffers(gate_kb, gate_depth);
     for (auto& cb : gate_cbs) {
         cb.core_ranges = correction_set;
-        cb.buffer = in.gate_workspace.buffer();
+        cb.tensor = &in.gate_workspace.mesh_tensor();
     }
     gate_cbs[1].address_offset = gate_cbs[0].total_size;
     const auto control_set = correction_set.merge(relay_set);
@@ -746,45 +746,40 @@ tt::tt_metal::ProgramDescriptor build_program(
     // The entry states' and final states' (and carries') arrivals.
     const auto [arrival_address, final_address] = attrs.semaphore_addresses;
     const auto append_gate_args = [&](tt::tt_metal::KernelDescriptor::RTArgList& args) {
-        args.push_back(in.gate_input.buffer());
-        args.push_back(gate_local.buffer());
-        args.push_back(in.gate_weight.buffer());
+        args.push_back(in.gate_input.mesh_tensor());
+        args.push_back(gate_local.mesh_tensor());
+        args.push_back(in.gate_weight.mesh_tensor());
         args.push_back(tp_rank);
         args.append(gate_table);
     };
     const auto append_chronology_args = [&](tt::tt_metal::KernelDescriptor::RTArgList& args) {
-        args.push_back(in.actual_start.buffer());
-        args.push_back(slab_index.buffer());
-        args.push_back(actual_end.buffer());
+        args.push_back(in.actual_start.mesh_tensor());
+        args.push_back(slab_index.mesh_tensor());
+        args.push_back(actual_end.mesh_tensor());
         args.push_back(sp_rank);
     };
     // The correction cores take no per-core args (their dispatch would cost more than the work): each kernel finds its
     // head and share from its place in the grid, the rest is common per device.
     tt::tt_metal::KernelDescriptor::RTArgList reader_args;
     append_chronology_args(reader_args);
-    reader_args.push_back(in.terms.buffer());
-    reader_args.push_back(in.norm_weight.buffer());
+    reader_args.push_back(in.terms.mesh_tensor());
+    reader_args.push_back(in.norm_weight.mesh_tensor());
     append_gate_args(reader_args);
     reader.emplace_common_runtime_args(reader_args);
     tt::tt_metal::KernelDescriptor::RTArgList writer_args;
-    writer_args.push_back(output.buffer());
+    writer_args.push_back(output.mesh_tensor());
     append_gate_args(writer_args);
     writer.emplace_common_runtime_args(writer_args);
     // The relay cores: common, then per core its heads, each head's correction cores and its link's senders.
     tt::tt_metal::KernelDescriptor::RTArgList relay_reader_args;
     append_chronology_args(relay_reader_args);
-    for (auto* buffer :
-         {in.packed.buffer(),
-          in.initial_state.buffer(),
-          in.final_e.buffer(),
-          in.final_b.buffer(),
-          in.landing.buffer()}) {
-        relay_reader_args.push_back(buffer);
+    for (const auto* tensor : {&in.packed, &in.initial_state, &in.final_e, &in.final_b, &in.landing}) {
+        relay_reader_args.push_back(tensor->mesh_tensor());
     }
     relay_reader_args.push_back(arrival_address);
     relay_reader_args.push_back(final_address);
     relay_reader.emplace_common_runtime_args(relay_reader_args);
-    relay_writer.emplace_common_runtime_args({carry.buffer(), in.landing.buffer(), final_address, sp_rank});
+    relay_writer.emplace_common_runtime_args({carry.mesh_tensor(), in.landing.mesh_tensor(), final_address, sp_rank});
     for (uint32_t r = 0; r < relay_cores.size(); ++r) {
         const auto& heads = relay_core_heads[r];
         tt::tt_metal::KernelDescriptor::RTArgList reader_rt, writer_rt;
@@ -817,7 +812,10 @@ tt::tt_metal::ProgramDescriptor build_program(
     tt::tt_metal::KernelHandle sender_kernel = 3;
 
     desc.kernels[sender_kernel].emplace_common_runtime_args(
-        {in.actual_start.buffer(), in.landing.buffer(), slab_index.buffer(), in.initial_state.buffer()});
+        {in.actual_start.mesh_tensor(),
+         in.landing.mesh_tensor(),
+         slab_index.mesh_tensor(),
+         in.initial_state.mesh_tensor()});
     // The second carry senders connect to the predecessor where they carry; an idle one is given the relay's
     // connection, which it never opens, so every chip's runtime args keep one layout.
     const auto back_node = !back_sender    ? connection_node

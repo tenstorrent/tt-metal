@@ -210,7 +210,7 @@ tt::tt_metal::ProgramDescriptor MoePaddingConfigDeviceOperation::ProgramFactory:
         tensor_args.actual_end.mesh_tensor(),
     });
 
-    writer_kernel.emplace_runtime_args(core, {config.buffer()});
+    writer_kernel.emplace_runtime_args(core, {config.mesh_tensor()});
 
     desc.kernels.push_back(std::move(writer_kernel));
     return desc;

@@ -887,7 +887,7 @@ tt::tt_metal::ProgramDescriptor UpdatePaddedKvCacheDeviceOperation::ProgramFacto
         reader_kernel.emplace_common_runtime_args({input_row_offset_page_rows(args, cache)});
     }
     if (tensor_args.rope.has_value()) {
-        reader_kernel.emplace_common_runtime_args({tensor_args.rope->buffer()});
+        reader_kernel.emplace_common_runtime_args({tensor_args.rope->mesh_tensor()});
     }
     writer_kernel.emplace_common_runtime_args({dst_buffer});
     // Quantizing-write args, defined (and ignored) in every program.

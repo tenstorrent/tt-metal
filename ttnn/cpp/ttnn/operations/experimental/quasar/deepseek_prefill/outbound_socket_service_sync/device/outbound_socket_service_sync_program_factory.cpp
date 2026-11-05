@@ -147,7 +147,7 @@ ProgramDescriptor OutboundSocketServiceSyncProgramFactory::create_descriptor(
         for (size_t s = 0; s < num_extra; ++s) {
             const auto [seg_start, seg_end] = worker_slice(args.extra_num_pages[s], i);
             Buffer* seg_backing = tensor_args.extra_backings[s].buffer();
-            rt_args.push_back(tensor_args.extra_inputs[s].buffer());
+            rt_args.push_back(tensor_args.extra_inputs[s].mesh_tensor());
             rt_args.push_back(seg_backing);
             rt_args.push_back(args.extra_page_sizes[s]);
             rt_args.push_back(static_cast<uint32_t>(seg_backing->aligned_page_size()));

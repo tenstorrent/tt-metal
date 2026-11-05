@@ -200,8 +200,8 @@ ProgramDescriptor build_converse_chip_program(
     TensorAccessorArgs(weight.mesh_tensor()).append_to(reader.compile_time_args);
     {
         KernelDescriptor::RTArgList common;
-        common.push_back(input.buffer());                 // cv::reader_common::ATTN_ADDR
-        common.push_back(weight.buffer());                // cv::reader_common::W_ADDR
+        common.push_back(input.mesh_tensor());            // cv::reader_common::ATTN_ADDR
+        common.push_back(weight.mesh_tensor());           // cv::reader_common::W_ADDR
         common.push_back(static_cast<uint32_t>(grid.x));  // cv::reader_common::GRID_X
         common.append(reader_table);                      // cv::reader_common::TABLE
         uint32_t common_len = cv::reader_common::TABLE + static_cast<uint32_t>(reader_table.size());
@@ -271,7 +271,7 @@ ProgramDescriptor build_converse_chip_program(
     TensorAccessorArgs(output.mesh_tensor()).append_to(writer.compile_time_args);
     {
         KernelDescriptor::RTArgList common;
-        common.push_back(output.buffer());                               // cv::writer_common::OUT_ADDR
+        common.push_back(output.mesh_tensor());                          // cv::writer_common::OUT_ADDR
         common.push_back(r);                                             // cv::writer_common::MY_POS
         common.push_back(static_cast<uint32_t>(grid.x));                 // cv::writer_common::GRID_X
         common.push_back(cv::writer_common::COUNTERS + heads_per_core);  // cv::writer_common::TABLE_BASE
@@ -356,7 +356,7 @@ ProgramDescriptor build_converse_chip_program(
                 cv::tx_writer_common::SEM_READY_ADDR == 2 && cv::tx_writer_common::SEM_DONE_ADDR == 3 &&
                 cv::tx_writer_common::COUNT == 4,
             "all_to_all_matmul (converse): tx writer common args out of sync with the args header");
-        tx_writer.emplace_common_runtime_args({output.buffer(), r, sems.ready_addr, sems.done_addr});
+        tx_writer.emplace_common_runtime_args({output.mesh_tensor(), r, sems.ready_addr, sems.done_addr});
     }
     for (const auto& [name, value] :
          tt::tt_metal::internal::get_fabric_kernel_defines(*mesh_device, tt::tt_fabric::FabricApiType::Linear)) {
