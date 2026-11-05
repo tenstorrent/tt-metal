@@ -147,12 +147,13 @@ def expert_mapping(mesh, n_experts):
 
 
 class Qwen38MoE:
-    def __init__(self, mesh, cfg: MoEConfig, sd, cache_dir=None):
+    def __init__(self, mesh, cfg: MoEConfig, sd, cache_dir=None, async_tp_reducer=None):
         """sd: one layer's MoE weights with HF names relative to `mlp.` (gate.weight, experts.gate_up_proj, ...);
         a lazy mapping (Qwen4ExpCheckpoint.layer(i).sub(f"layers.{i}.mlp.")) is read only for uncached weights.
         cache_dir: device-weight cache directory (e.g. args.layer_cache_dir(i) / "mlp")."""
         self.mesh = mesh
         self.cfg = cfg
+        self.async_tp_reducer = async_tp_reducer
         self.grid = mesh.compute_with_storage_grid_size()
 
         # Select routing implementation once, before TTNN trace capture.
@@ -519,6 +520,10 @@ class Qwen38MoE:
         partial = ttnn.add(routed, shared, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(routed)
         ttnn.deallocate(shared)
-        out = ttnn.all_reduce(partial, cluster_axis=self.cfg.tp_axis, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        out = (
+            self.async_tp_reducer.reduce(partial, decode=x.shape[-2] == 1)
+            if self.async_tp_reducer is not None
+            else ttnn.all_reduce(partial, cluster_axis=self.cfg.tp_axis, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        )
         ttnn.deallocate(partial)
         return out
