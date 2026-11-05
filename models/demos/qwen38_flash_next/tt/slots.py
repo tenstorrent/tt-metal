@@ -11,6 +11,7 @@ while the other slots keep their state; decode advances every live slot by one t
 per-slot state therefore go through per-chip positions (a mesh-sharded tensor, SKIP for slots that must not
 change) or per-row masks; this module keeps the host view of the slots and builds those tensors.
 """
+
 from dataclasses import dataclass, field
 
 import torch
@@ -28,6 +29,32 @@ def per_chip(mesh, values, dtype, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=tt
     assert tuple(values.shape[:2]) == (rows, cols), f"per-chip values {tuple(values.shape)} for a {rows}x{cols} mesh"
     return ttnn.from_torch(
         values,
+        dtype=dtype,
+        layout=layout,
+        device=mesh,
+        memory_config=memory_config,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=(rows, cols), dims=(0, 1)),
+    )
+
+
+def chip_blocks(values):
+    """values [rows, cols, *local] (local of rank >= 2) -> [rows * local0, cols * local1, *local[2:]], in which
+    ShardTensor2dMesh(dims=(0, 1)) gives chip (r, c) the block values[r, c]."""
+    values = torch.as_tensor(values)
+    rows, cols, *local = values.shape
+    assert len(local) >= 2, f"per-chip blocks of rank >= 2, got {tuple(local)}"
+    order = (0, 2, 1, 3, *range(4, values.dim()))
+    return values.permute(order).reshape(rows * local[0], cols * local[1], *local[2:]).contiguous()
+
+
+def per_chip_local(mesh, values, dtype, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG):
+    """values [rows, cols, *local] (local of rank >= 2) -> device tensor whose chip (r, c) holds values[r, c] with
+    shape local (per_chip prepends [1, 1] instead)."""
+    rows, cols = mesh.shape
+    values = torch.as_tensor(values)
+    assert tuple(values.shape[:2]) == (rows, cols), f"per-chip values {tuple(values.shape)} for a {rows}x{cols} mesh"
+    return ttnn.from_torch(
+        chip_blocks(values),
         dtype=dtype,
         layout=layout,
         device=mesh,
@@ -71,10 +98,46 @@ class SlotPass:
     qsa: object = None
     ids_device: object = None
     ngram: object = None
+    keep: object = None  # decode: DecodeKeep, the users of each mesh row that take the step
 
     @property
     def n_tokens(self):
         return self.ids.shape[-1]
+
+
+@dataclass
+class DecodeKeep:
+    """Which users of each mesh row take a decode step, as device tensors (inputs of a traced step; 1: takes it,
+    0: keeps its state). A user that does not take the step must come out of it unchanged: its KV row is SKIP, its
+    QSA block sum held, and these keep its GDN and PLE state (Qwen38GatedDeltaNet.forward_decode_row,
+    Qwen38FlashNextDecoderLayer._ple_decode_users).
+
+    gate: fp32 [users, 1, 1] (GDN beta / g); conv, conv_hold: bf16 [1, users, 1] (GDN conv window: the flag and
+    1 - flag); ple, ple_hold: bf16 [1, users, 1, 1] (PLE conv history)."""
+
+    gate: object
+    conv: object
+    conv_hold: object
+    ple: object
+    ple_hold: object
+
+    NAMES = ("gate", "conv", "conv_hold", "ple", "ple_hold")
+
+    @staticmethod
+    def host(active):
+        """active bool [rows, users] -> {name: (values [rows, cols, *local], dtype)} for per_chip_local; every chip
+        of mesh row r holds the flags of row r's users."""
+        flags = torch.as_tensor(active, dtype=torch.bool).float()
+        rows, users = flags.shape
+        f = flags[:, None, :].expand(rows, users, users)  # chip (r, c): the users of row r (cols == users)
+        h = 1.0 - f
+        return {
+            "gate": (f[..., :, None, None], ttnn.float32),
+            "conv": (f[..., None, :, None], ttnn.bfloat16),
+            "conv_hold": (h[..., None, :, None], ttnn.bfloat16),
+            "ple": (f[..., None, :, None, None], ttnn.bfloat16),
+            "ple_hold": (h[..., None, :, None, None], ttnn.bfloat16),
+        }
 
 
 @dataclass

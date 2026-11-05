@@ -11,11 +11,13 @@ indexer's running block sum) stays at one device address across prefills and dec
 two replays needs no new capture.
 
 Capture first runs the step once untraced to compile its programs, with every slot inactive so that no cache is
-written; the GDN of every user and the PLE state still advance on such a step, so they are saved before and restored
-after it. Compiling and running a program that has never run while a trace exists wedges the device's fetch queue, so
-a capture first releases the other traces, and the model releases all of them before a prefill or eager decode of a
-shape it has not run yet (Qwen38FlashNextModel.ensure_warm); they are captured again on the next traced step.
+written and no user's GDN, PLE or n-gram state moves (slots.DecodeKeep); that state is still saved before and restored
+after the warm-up, so a capture never depends on the masks being exact. Compiling and running a program that has
+never run while a trace exists wedges the device's fetch queue, so a capture first releases the other traces, and the
+model releases all of them before a prefill or eager decode that runs a program variant it has not run yet
+(Qwen38FlashNextModel.ensure_warm); they are captured again on the next traced step.
 """
+
 import os
 
 import torch
@@ -83,15 +85,11 @@ class SlotDecodeTrace:
         saved = []
         for layer in self.model.layers:
             if layer.is_linear:
-                for buffers in layer.attention._users:
-                    rec, conv_states, carry = buffers
-                    for t in (rec, carry, *conv_states):
-                        if t is not None:
-                            saved.append((t, ttnn.clone(t)))
+                for t in layer.attention.state_buffers():
+                    saved.append((t, ttnn.clone(t)))
             if layer.ple is not None:
+                saved.append((layer.ple_history, ttnn.clone(layer.ple_history)))
                 for state in layer.ple_states:
-                    if state.conv_history is not None:
-                        saved.append((state.conv_history, ttnn.clone(state.conv_history)))
                     saved.append((state, state.token_context.clone()))
         return saved
 

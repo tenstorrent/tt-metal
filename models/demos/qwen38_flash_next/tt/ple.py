@@ -365,13 +365,56 @@ class Qwen38PLE:
 
         return result, next_history
 
-    def forward(self, hyper_input, ngram_embeddings, history=None, conv_mask=None, valid_len=None, history_select=None):
+    def _conv_users(self, x, history):
+        """_conv for one decode token of each of U users of a mesh row: x [1, 1, U, C] TILE (row u = user u),
+        history [1, U, L, C] ROW_MAJOR (user u's history in batch row u). Each user's conv sees only its own history
+        and token. Returns (silu(conv(x)) [1, 1, U, C], the users' next history [1, U, L, C])."""
+        cfg = self.cfg
+        u, c, l = x.shape[-2], cfg.channels, cfg.history_len
+        if tuple(history.shape) != (1, u, l, c):
+            raise ValueError(f"Expected users' history {(1, u, l, c)}, got {tuple(history.shape)}")
+        x_rm = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
+        x_users = ttnn.reshape(x_rm, (1, u, 1, c))
+        joined = ttnn.concat([history, x_users], dim=2)  # [1, U, L + 1, C]
+        accum = None
+        for i, tap in enumerate(self.conv_taps):
+            start = i * cfg.conv_dilation
+            segment = ttnn.slice(joined, (0, 0, start, 0), (1, u, start + 1, c))  # [1, U, 1, C]
+            segment = ttnn.to_layout(ttnn.reshape(segment, (1, 1, u, c)), ttnn.TILE_LAYOUT)
+            term = ttnn.mul(ttnn.typecast(segment, ttnn.float32), ttnn.typecast(tap, ttnn.float32))
+            ttnn.deallocate(segment)
+            if accum is None:
+                accum = term
+            else:
+                updated = ttnn.add(accum, term)
+                ttnn.deallocate(accum)
+                ttnn.deallocate(term)
+                accum = updated
+        result = ttnn.silu(accum)
+        ttnn.deallocate(accum)
+        next_history = ttnn.slice(joined, (0, 0, 1, 0), (1, u, 1 + l, c))
+        ttnn.deallocate(joined)
+        ttnn.deallocate(x_rm)
+        return result, next_history
+
+    def forward(
+        self,
+        hyper_input,
+        ngram_embeddings,
+        history=None,
+        conv_mask=None,
+        valid_len=None,
+        history_select=None,
+        history_users=None,
+    ):
         """Return (PLE injection, next history); do NOT add injection twice.
 
         conv_mask, when provided, must be TTNN [1,1,N,1] containing 0/1.
         It is applied to both pre-conv residual and conv inputs as in HF.
         valid_len: the first valid_len of the N positions are real, the rest right padding: the causal conv keeps
         them out of the real outputs, and the next history is taken from the real tail.
+        history_users: decode of N users of a mesh row, one token each (row u = user u), with their histories
+        [1, N, L, C] (see _conv_users); history / valid_len / history_select are then unused.
         """
         cfg = self.cfg
         n = hyper_input.shape[-2]
@@ -447,7 +490,10 @@ class Qwen38PLE:
         if conv_mask is not None:
             gated = ttnn.mul(gated, conv_mask)
             normed = ttnn.mul(normed, conv_mask)
-        conv, next_history = self._conv(normed, history, valid_len, history_select)
+        if history_users is not None:  # decode of the users of a mesh row: one token each (_conv_users)
+            conv, next_history = self._conv_users(normed, history_users)
+        else:
+            conv, next_history = self._conv(normed, history, valid_len, history_select)
         injection = ttnn.add(gated, conv)
         # Caller owns hyper_input, ngram_embeddings, and returned history/output.
         return injection, next_history
