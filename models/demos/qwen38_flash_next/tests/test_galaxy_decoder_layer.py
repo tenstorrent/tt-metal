@@ -35,10 +35,12 @@ import torch
 import ttnn
 from models.demos.qwen38_flash_next.sim import ON_SIMULATOR
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
-from models.demos.qwen38_flash_next.tests.galaxy import assert_rows_match, parametrize_galaxy, per_device, to_rows
+from models.demos.qwen38_flash_next.tests.galaxy import assert_rows_match, parametrize_galaxy, pcc, per_device, to_rows
 from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecoderLayer
 from models.demos.qwen38_flash_next.tt.model_config import Qwen38FlashNextModelArgs
 from models.demos.qwen38_flash_next.tt.ngram_embedding import NGramConfig, Qwen38NGramEmbedding
+from models.demos.qwen38_flash_next.tt.slot_attention import PrefillChunk
+from models.demos.qwen38_flash_next.tt.slots import SlotPass, per_chip, per_chip_positions
 from models.tt_transformers.tt.ccl import TT_CCL
 
 PCC = 0.99
@@ -283,3 +285,115 @@ def test_decoder_layer_matches_hf(mesh_device, variant):
             f"layer {layer_idx} ({variant}) decode {step}",
         )
     print(f"layer {layer_idx} ({variant}): prefill S={seq_len} + {DECODE_STEPS} decode step(s) checked")
+
+
+# ------------------------------------------------------------------------------------------- one user per chip
+SLOT_CHUNK = 128
+
+
+def _slot_lengths(n_users):
+    """Prompt lengths of the users: most span two chunks, one ends exactly at the first chunk's end, one inside it."""
+    lengths = 130 + (torch.arange(n_users) * 7) % 127
+    lengths[1], lengths[2] = SLOT_CHUNK, 40
+    return lengths
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.timeout(5400)
+@pytest.mark.skipif(ON_SIMULATOR, reason="one user per chip runs sparse_sdpa: hardware only")
+@pytest.mark.parametrize("variant", ["gdn", "attention", "ple"])
+def test_decoder_layer_slots_matches_hf(mesh_device, variant):
+    """The layer with one user per chip (slot_users): user i on chip (i // cols, i % cols), 32 users with prompts of
+    different lengths prefilled together in chunks of 128 (GDN and PLE with per-row valid tokens, attention per chip),
+    then decode steps at their own positions. Every user's new residual and block (GDN / attention) output must match
+    HF on its own sequence."""
+    layer_idx, _ = LAYERS[variant]
+    rows, cols = mesh_device.shape
+    n_users = rows * cols
+    os.environ.setdefault("HF_MODEL", "Qwen/Qwen3.8-Flash-Next")
+    args = Qwen38FlashNextModelArgs(mesh_device, max_batch_size=1, max_seq_len=3 * SLOT_CHUNK)
+    args.moe_num_experts = N_EXPERTS
+    cfg = ref.text_config(num_experts=N_EXPERTS, ngram_vocab_size_base=ref.TEST_NGRAM_VOCAB_BASE)
+    hf_layer = ref.decoder_layer(cfg, layer_idx)
+    ngram = _ngram(mesh_device, cfg, hf_layer) if variant == "ple" else None
+    layer = Qwen38FlashNextDecoderLayer(
+        mesh_device, args, ref.state_dict(hf_layer), layer_idx, TT_CCL(mesh_device), ngram=ngram, slot_users=cols
+    )
+    layer.restart_users(torch.ones(rows, cols, dtype=torch.bool))
+    lengths = _slot_lengths(n_users)
+    grid = lengths.reshape(rows, cols)
+    h, ids = _inputs(n_users, 2 * SLOT_CHUNK + DECODE_STEPS, cfg, seed=layer_idx + 11)
+    reference, mixer_ref, _ = _hf_blocks(hf_layer, cfg, h, ids if variant == "ple" else None)
+
+    mixer = {}
+    attend = layer._attend_slots
+
+    def keep_mixer(x, slots):
+        y = attend(x, slots)
+        mixer["out"] = per_device(mesh_device, y)  # [rows, cols, cols * N, H] (the same on a row's chips)
+        return y
+
+    layer._attend_slots = keep_mixer
+    got = {i: ([], []) for i in range(n_users)}  # user -> (residual parts, mixer parts)
+    for start in range(0, 2 * SLOT_CHUNK, SLOT_CHUNK):
+        n = SLOT_CHUNK
+        valid = (grid - start).clamp(0, n)
+        ends = (grid > start) & (grid <= start + n)
+        h_row = torch.zeros(rows, 1, cols * n, h.shape[-1])
+        chunk_ids = torch.zeros(rows, cols, n, dtype=torch.long)
+        for i in range(n_users):
+            r, c = divmod(i, cols)
+            v = int(valid[r, c])
+            h_row[r, 0, c * n : c * n + v] = h[i, start : start + v].float()
+            chunk_ids[r, c, :v] = ids[i, start : start + v]
+        piece = PrefillChunk.build(mesh_device, start, n, valid, ends, 4)
+        cos, sin = args.rope_tables.prefill(mesh_device, n, start=start)
+        step = SlotPass("prefill", chunk_ids, valid, cos=cos, sin=sin, chunk=piece)
+        out = per_device(
+            mesh_device, layer.forward(to_rows(mesh_device, h_row.to(torch.bfloat16)), mode="prefill", slots=step)
+        )
+        piece.free()
+        for i in range(n_users):
+            r, c = divmod(i, cols)
+            v = int(valid[r, c])
+            got[i][0].append(out[r, 0, c * n : c * n + v])
+            got[i][1].append(mixer["out"][r, 0, c * n : c * n + v])
+    for i in range(n_users):
+        L = int(lengths[i])
+        for what, parts, expected in (("residual", got[i][0], reference), ("block", got[i][1], mixer_ref)):
+            p = pcc(torch.cat(parts), expected[i, :L])
+            assert p >= PCC, f"layer {layer_idx} ({variant}) user {i} prefill {L} {what}: PCC {p:.6f}"
+    print(
+        f"layer {layer_idx} ({variant}): {n_users} users of {int(lengths.min())}..{int(lengths.max())} tokens match HF"
+    )
+
+    active = torch.ones(rows, cols, dtype=torch.bool)
+    for s in range(DECODE_STEPS):
+        positions = grid + s
+        h_row = torch.zeros(rows, 1, cols, h.shape[-1])
+        tok = torch.zeros(rows, cols, 1, dtype=torch.long)
+        for i in range(n_users):
+            r, c = divmod(i, cols)
+            h_row[r, 0, c] = h[i, int(positions[r, c])].float()
+            tok[r, c, 0] = ids[i, int(positions[r, c])]
+        cos_h, sin_h = args.rope_tables.host(positions.flatten())
+        shape = (rows, cols, 1, cos_h.shape[-1])
+        cos, sin = (
+            per_chip(mesh_device, t.reshape(shape), ttnn.bfloat16, layout=ttnn.TILE_LAYOUT) for t in (cos_h, sin_h)
+        )
+        write = per_chip_positions(mesh_device, positions)
+        step = SlotPass("decode", tok, active.long(), cos=cos, sin=sin, rows=write, positions=positions, active=active)
+        out = per_device(
+            mesh_device, layer.forward(to_rows(mesh_device, h_row.to(torch.bfloat16)), mode="decode", slots=step)
+        )
+        for i in range(n_users):
+            r, c = divmod(i, cols)
+            t = int(positions[r, c])
+            for what, value, expected in (
+                ("residual", out[r, 0, c], reference),
+                ("block", mixer["out"][r, 0, c], mixer_ref),
+            ):
+                p = pcc(value, expected[i, t])
+                assert p >= PCC, f"layer {layer_idx} ({variant}) user {i} decode at {t} {what}: PCC {p:.6f}"
+    print(f"layer {layer_idx} ({variant}): {DECODE_STEPS} decode step(s) of {n_users} users match HF")

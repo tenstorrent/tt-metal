@@ -8,39 +8,77 @@ score q . row is q . K, and the leading head_dim columns are V. One KV head per 
 are padded to a multiple of 32 (zeros). Both costs (twice the QK width, padded heads) are specific to this op and go
 away with a GQA kernel; the cache class is the only place that knows the row layout.
 
-Rows are written with ttnn.experimental.slice_write at host positions (prefill: the prompt's rows, decode: one row).
+Rows are written with ttnn.experimental.slice_write at host positions (one sequence on every device: prefill the
+prompt's rows, decode one row), or with update_padded_kv_cache(direct_offset=True) at a position each device reads
+from its own copy of a mesh-sharded tensor (one user per chip, tt/slots.py: every chip at its own position, SKIP
+leaves a chip's cache unchanged).
+
+dtype: bf16, or fp8_e4m3 (half the memory; sparse_sdpa's FP8_E4M3 format, converted to bfp8 tiles in the kernel).
 The cache is allocated on device (no host upload: at 1M positions a cache is ~1 GiB per chip).
 """
 import ttnn
 from models.demos.qwen38_flash_next.tt.qsa_indexer import INDEX_CHUNK
 
 HEAD_ALIGN = ttnn.TILE_SIZE  # sparse_sdpa: query heads in multiples of the tile height
+KV_FORMATS = {ttnn.bfloat16: "BF16", ttnn.fp8_e4m3: "FP8_E4M3"}
 
 
 class SparseKVCache:
-    def __init__(self, mesh, max_seq_len, head_dim):
-        """Zeroed cache of max_seq_len rows [V | K] on every device (one KV head per device)."""
+    def __init__(self, mesh, max_seq_len, head_dim, dtype=ttnn.bfloat16):
+        """Zeroed cache of max_seq_len rows [V | K] on every device (one KV head)."""
+        assert dtype in KV_FORMATS, f"KV cache dtype {dtype}: one of {list(KV_FORMATS)}"
         self.mesh = mesh
         self.head_dim = head_dim
         self.max_seq_len = max_seq_len
-        self.rows = ttnn.zeros(
+        self.dtype = dtype
+        rows = ttnn.zeros(
             (1, 1, max_seq_len, 2 * head_dim),
             dtype=ttnn.bfloat16,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             device=mesh,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
+        self.rows = rows if dtype == ttnn.bfloat16 else self._typecast(rows)
+        self._slot = None  # zero slot index of update_padded_kv_cache (one slot, one layer per cache)
 
-    def write(self, k, v, start):
-        """k, v [1, 1, N, head_dim] (one KV head, positions start .. start + N - 1) -> cache rows."""
-        n = k.shape[-2]
-        assert k.shape[1] == 1 and v.shape[1] == 1, f"one KV head per device, got k {tuple(k.shape)}"
-        assert 0 <= start and start + n <= self.max_seq_len, f"rows {start}..{start + n} outside {self.max_seq_len}"
+    def _typecast(self, rows):
+        out = ttnn.typecast(rows, self.dtype)
+        ttnn.deallocate(rows)
+        return out
+
+    def _rows(self, k, v):
+        """k, v [1, 1, N, head_dim] TILE -> ROW_MAJOR rows [V | K] in the cache dtype."""
+        assert k.shape[1] == 1 and v.shape[1] == 1, f"one KV head per cache, got k {tuple(k.shape)}"
         row = ttnn.concat([v, k], dim=-1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         rm = ttnn.to_layout(row, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(row)
+        return rm if self.dtype == ttnn.bfloat16 else self._typecast(rm)
+
+    def write(self, k, v, start):
+        """k, v [1, 1, N, head_dim] (positions start .. start + N - 1 on every device) -> cache rows."""
+        n = k.shape[-2]
+        assert 0 <= start and start + n <= self.max_seq_len, f"rows {start}..{start + n} outside {self.max_seq_len}"
+        rm = self._rows(k, v)
         width = 2 * self.head_dim
         ttnn.experimental.slice_write(rm, self.rows, [0, 0, start, 0], [1, 1, start + n, width], [1, 1, 1, 1])
+        ttnn.deallocate(rm)
+
+    def write_at(self, k, v, positions):
+        """k, v [1, 1, N, head_dim] -> cache rows from each chip's own position: positions is uint32 [1, 1, 1, 1] per
+        chip (tt/slots.py per_chip_positions; SKIP leaves that chip's cache unchanged). The caller keeps the rows
+        inside the cache (positions + N <= max_seq_len)."""
+        if self._slot is None:
+            self._slot = ttnn.zeros(
+                (1, 1, 1, 1),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.mesh,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+        rm = self._rows(k, v)
+        ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+            self.rows, rm, self._slot, positions, 0, 1, 0, direct_offset=True
+        )
         ttnn.deallocate(rm)
 
     def attend(self, q, indices, scale):
@@ -64,7 +102,7 @@ class SparseKVCache:
             self.rows,
             indices,
             v_dim=hd,
-            kv_format=ttnn.transformer.SparseKVFormat.BF16,
+            kv_format=getattr(ttnn.transformer.SparseKVFormat, KV_FORMATS[self.dtype]),
             scale=scale,
             k_chunk_size=INDEX_CHUNK,
         )  # [1, H, S, head_dim] ROW_MAJOR
@@ -89,7 +127,10 @@ class SparseKVCache:
     def keys_values(self, n):
         """K, V of the first n positions as TILE [1, 1, n, head_dim] (simulator path, short sequences)."""
         hd = self.head_dim
-        rows = ttnn.to_layout(ttnn.slice(self.rows, (0, 0, 0, 0), (1, 1, n, 2 * hd)), ttnn.TILE_LAYOUT)
+        rows = ttnn.slice(self.rows, (0, 0, 0, 0), (1, 1, n, 2 * hd))
+        if self.dtype != ttnn.bfloat16:  # fp8 has no TILE layout
+            rows = ttnn.typecast(rows, ttnn.bfloat16)
+        rows = ttnn.to_layout(rows, ttnn.TILE_LAYOUT)
         v = ttnn.slice(rows, (0, 0, 0, 0), (1, 1, n, hd))
         k = ttnn.slice(rows, (0, 0, 0, hd), (1, 1, n, 2 * hd))
         ttnn.deallocate(rows)

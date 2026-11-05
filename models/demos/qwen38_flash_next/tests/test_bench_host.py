@@ -51,11 +51,11 @@ def test_bench_text_is_local_and_long_enough():
     assert len(text) > 4 * longest, f"{bench.TEXT.name}: {len(text)} chars, too short for {longest} tokens"
 
 
-def test_with_users_repeats_the_last_user():
-    t = torch.arange(8 * 4).reshape(8, 4)
-    out = bench.with_users(t, 2)
-    assert torch.equal(out[:2], t[:2]) and all(torch.equal(out[r], t[1]) for r in range(2, 8))
-    assert bench.with_users(t, 8) is t
+def test_with_users_takes_one_prompt_per_user():
+    """One user per chip: a batch runs exactly its users' prompts (no padding rows)."""
+    t = torch.arange(32 * 4).reshape(32, 4)
+    assert torch.equal(bench.with_users(t, 2), t[:2])
+    assert torch.equal(bench.with_users(t, 32), t)
 
 
 def _golden_case(users=2, vocab=50, steps=4):
@@ -67,7 +67,7 @@ def _golden_case(users=2, vocab=50, steps=4):
 
 def test_guard_teacher_forces_and_checks():
     case = _golden_case()
-    guard = golden.Guard(case, rows=8, min_pcc=0.99)
+    guard = golden.Guard(case, batch=8, min_pcc=0.99)
     ids = guard.input_ids()
     assert ids.shape == (8, 128) and torch.equal(ids[7], case["input_ids"][1])
     assert torch.equal(guard.next_tokens(1)[:2], case["tokens"][:, 1])
@@ -92,7 +92,7 @@ def test_golden_round_trip(tmp_path):
     case = golden.load(tmp_path / "g.pt")["cases"][128]
     assert case["tokens"].shape == (8, 3) and sorted(case["logits"]) == [0, 2]
     # A recorded run checks against itself.
-    guard = golden.Guard(case, rows=8, min_pcc=0.99)
+    guard = golden.Guard(case, batch=8, min_pcc=0.99)
     for s in range(3):
         guard.check(s, case["logits"].get(s, torch.nn.functional.one_hot(case["tokens"][:, s], 50).float()))
     assert guard.result()["passed"] and guard.result()["token_match_rate"] == 1.0
@@ -208,6 +208,47 @@ def test_instrument_regions_nest():
     assert instrument.current_module() == "other"
 
 
+def test_instrument_regions_cover_the_slot_layout():
+    """One user per chip: the *_slots entry points, the per-user GDN prefill and the slot PLE get their regions too
+    (else their device time lands in "other")."""
+    from types import SimpleNamespace as obj
+
+    seen = []
+
+    def probe(*_args, **_kwargs):
+        seen.append(instrument.current_module())
+
+    hc = obj(forward_pre=probe, forward_post=probe)
+    attention = obj(
+        layer_idx=3,
+        is_linear=False,
+        ple=None,
+        attn_hc=hc,
+        mlp_hc=hc,
+        attention=obj(forward_prefill_slots=probe, forward_decode_slots=probe),
+        moe=obj(forward=probe),
+    )
+    gdn = obj(
+        layer_idx=1,
+        is_linear=True,
+        ple=object(),
+        attn_hc=hc,
+        mlp_hc=hc,
+        attention=obj(forward_prefill=probe, forward_decode=probe, forward_prefill_rows=probe),
+        moe=obj(forward=probe),
+        _ple_slots=probe,
+    )
+    for layer in (attention, gdn):
+        layer.forward = lambda: None
+    model = obj(_embed=probe, _logits=probe, mixer=obj(mix=probe), layers=[attention, gdn])
+    instrument.instrument_model(model)
+    attention.attention.forward_prefill_slots()
+    attention.attention.forward_decode_slots()
+    gdn.attention.forward_prefill_rows()
+    gdn._ple_slots()
+    assert seen == ["attention", "attention", "gdn", "ple_ngram"]
+
+
 def test_ccl_pattern():
     for op in ("ttnn.all_gather", "ttnn.experimental.all_reduce_async", "AllToAllDispatchDeviceOperation"):
         assert instrument.is_ccl(op), op
@@ -283,3 +324,14 @@ def test_profile_without_device_cycles():
 def test_profile_needs_device_columns(expect_error):
     with expect_error(SystemExit, "no device data"):
         analyze_profile.attribute(_ops_report().drop(columns=["DEVICE FW START CYCLE"]))
+
+
+def test_guard_fills_the_batch_not_the_mesh():
+    """A batch smaller than the mesh gets exactly its users' prompts and teacher-forced tokens; a golden with fewer
+    users than the batch repeats its last user up to the batch."""
+    case = _golden_case(users=8)
+    batch8 = golden.Guard(case, batch=8, min_pcc=0.99)
+    assert batch8.input_ids().shape == (8, 128) and batch8.next_tokens(0).shape == (8,)
+    small = _golden_case(users=2)
+    batch3 = golden.Guard(small, batch=3, min_pcc=0.99)
+    assert batch3.input_ids().shape == (3, 128) and torch.equal(batch3.input_ids()[2], small["input_ids"][1])

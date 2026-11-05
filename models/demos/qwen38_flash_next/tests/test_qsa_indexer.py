@@ -8,11 +8,13 @@ Device tests (single chip, then the 8x4 Galaxy) compare tt/qsa_indexer.py agains
 """
 
 import os
+from dataclasses import replace
 
 import pytest
 import torch
 
 import ttnn
+from models.demos.qwen38_flash_next.sim import ON_SIMULATOR
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy, pcc, per_device, to_rows
 from models.demos.qwen38_flash_next.tt.model_config import Qwen38FlashNextModelArgs
@@ -25,6 +27,8 @@ from models.demos.qwen38_flash_next.tt.qsa_indexer import (
     score_groups,
     tail_rows,
 )
+from models.demos.qwen38_flash_next.tt.slot_attention import PrefillChunk, SlotQSAIndexer
+from models.demos.qwen38_flash_next.tt.slots import per_chip
 
 # A block selection is only defined up to ties: relu zeroes many scores, and when the top-k boundary falls on
 # tied (often zero) scores, HF and the device may keep different tied blocks, both correct. The device scores
@@ -511,3 +515,108 @@ def test_qsa_indexer_galaxy_decode_matches_hf(mesh_device, prefill_len, steps):
     print(
         f"QSA indexer {prefill_len}+{steps}, all 32 chips: block cache vs HF pooled keys, worst block PCC {worst:.6f}"
     )
+
+
+# ------------------------------------------------------------------------------------------- one user per chip
+def _chip_tokens(mesh_device, values):
+    """values [rows, cols, n, H] -> chip (r, c) holds its user's tokens as [1, 1, n, H] TILE."""
+    return per_chip(mesh_device, values.to(torch.bfloat16), ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+
+
+def _slot_lengths(mesh_device, budget, low, high, users):
+    """A prompt length per chip in [low, high) on `users` chips (spread over rows and columns, 0 elsewhere); the first
+    chips sit at the budget's edges: the last dense query (budget + ratio - 2), the first sparse one, and one that
+    turns sparse during decode."""
+    rows, cols = mesh_device.shape
+    g = torch.Generator().manual_seed(budget)
+    lengths = torch.randint(low, high, (rows, cols), generator=g)
+    keep = torch.zeros(rows, cols, dtype=torch.bool)
+    for i in range(users):
+        keep[i % rows, (i + i // rows) % cols] = True
+    lengths = torch.where(keep, lengths, torch.zeros_like(lengths))
+    for (r, c), n in zip(keep.nonzero().tolist(), (budget + 2, budget + 4, budget - 1)):
+        lengths[r, c] = n
+    return lengths
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.skipif(ON_SIMULATOR, reason="hours on the 32-chip simulator")
+# budget 256: 32 users of 130..399 tokens, chunks of 128; the real budget: 8 users of 2040..2599, chunks of 1024.
+@pytest.mark.parametrize(
+    "budget, low, high, chunk, users",
+    [(256, 130, 400, 128, 32), (2048, 2040, 2600, 1024, 8)],
+    ids=["budget256-32users", "budget2048-8users"],
+)
+def test_slot_indexer_matches_hf_per_user(mesh_device, budget, low, high, chunk, users):
+    """SlotQSAIndexer, one user per chip: the users prefill in two waves (the even columns, then the odd ones while the
+    even ones wait), then all decode at their own positions. Every user's prefill rows and decode rows must make its
+    own HF selection (up to ties), and its block cache must hold its HF pooled keys."""
+    rows, cols = mesh_device.shape
+    steps = 5
+    lengths = _slot_lengths(mesh_device, budget, low, high, users)
+    total = int(lengths.max()) + steps
+    os.environ.setdefault("HF_MODEL", "Qwen/Qwen3.8-Flash-Next")
+    args = Qwen38FlashNextModelArgs(mesh_device, max_batch_size=1, max_seq_len=-(-total // 128) * 128)
+    cfg = ref.text_config(indexer_budget=budget)
+    hf_indexer = ref.qsa_indexer(cfg)
+    icfg = replace(IndexerConfig.from_args(args), budget=budget)
+    indexer = SlotQSAIndexer(mesh_device, icfg, ref.state_dict(hf_indexer))
+    indexer.reset_state(args.max_seq_len)
+    ratio = icfg.compress_ratio
+
+    g = torch.Generator().manual_seed(7)
+    x = torch.randn(rows, cols, total, args.dim, generator=g).to(torch.bfloat16)
+    chips = (lengths > 0).nonzero().tolist()
+    seqs = {(r, c): x[r, c][None] for r, c in chips}
+    reference = {u: ref.run_qsa_indexer(hf_indexer, cfg, s)[0, 0] for u, s in seqs.items()}  # [total, total]
+    scores = {u: ref.qsa_block_scores(hf_indexer, cfg, s)[0] for u, s in seqs.items()}
+
+    kept = {tuple(u): [] for u in chips}
+    for parity in (0, 1):
+        wave = torch.where((torch.arange(cols) % 2 == parity)[None], lengths, torch.zeros_like(lengths))
+        longest = int(wave.max())
+        for start in range(0, longest, chunk):
+            n = min(chunk, -(-(longest - start) // 128) * 128)
+            valid = (wave - start).clamp(0, n)
+            ends = (wave > start) & (wave <= start + n)
+            xs = torch.zeros(rows, cols, n, args.dim)
+            for r, c in chips:
+                v = int(valid[r, c])
+                xs[r, c, :v] = x[r, c, start : start + v]
+            piece = PrefillChunk.build(mesh_device, start, n, valid, ends, ratio)
+            cos, sin = args.rope_tables.prefill(mesh_device, n, start=start)
+            indices = indexer.prefill(_chip_tokens(mesh_device, xs), cos, sin, piece)
+            piece.free()
+            # Rows past a chip's prompt are unused but may name any position of the chunk.
+            keys = max(total, start + n)
+            got = _device_kept(mesh_device, indices, keys, f"wave {parity} chunk {start}")  # [rows, cols, n, keys]
+            for r, c in chips:
+                kept[(r, c)].append(got[r, c, : int(valid[r, c]), :total])
+    for (r, c), parts in kept.items():
+        L = int(lengths[r, c])
+        what = f"user ({r}, {c}) prefill {L}"
+        mine = torch.cat(parts)[:, :L]
+        if L // ratio <= icfg.block_topk:  # no query drops a block: every one keeps every token, as in HF
+            assert torch.equal(mine, torch.ones(L, L, dtype=torch.bool).tril()), f"{what}: not causal below the budget"
+            continue
+        _assert_selection_matches_hf(mine, reference[(r, c)][:L, :L], scores[(r, c)][:L, : L // ratio], cfg, what)
+
+    active = lengths > 0
+    for step in range(steps):
+        positions = lengths + step
+        xs = torch.zeros(rows, cols, 1, args.dim)
+        for r, c in chips:
+            xs[r, c, 0] = x[r, c, int(positions[r, c])]
+        indices = indexer.decode(_chip_tokens(mesh_device, xs), positions, active)
+        got = _device_kept(mesh_device, indices, total, f"decode step {step}")  # [rows, cols, 1, total]
+        for r, c in chips:
+            t = int(positions[r, c])
+            _assert_decode_step(got[r, c, 0], t, reference[(r, c)], scores[(r, c)], cfg, f"user ({r}, {c}) at {t}")
+
+    cached = per_device(mesh_device, indexer._block_cache)  # [rows, cols, S / ratio, head_dim]
+    for r, c in chips:
+        nb = (int(lengths[r, c]) + steps) // ratio
+        expected = ref.qsa_block_keys(hf_indexer, cfg, seqs[(r, c)])[0]
+        worst = _assert_block_cache(cached[r, c, :nb], expected[:nb], f"user ({r}, {c}) block cache")
+        print(f"user ({r}, {c}): {nb} cached blocks, worst PCC {worst:.6f}")

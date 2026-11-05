@@ -1,0 +1,127 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""User slots of Qwen3.8-Flash-Next on a Blackhole Galaxy (8, 4): one user per chip.
+
+Slot s = cols * r + c is the user whose attention (and QSA indexer, and KV cache) lives on chip (r, c); the GDN,
+MoE, hyper-connection and PLE blocks of mesh row r process the cols users of that row together (their tokens side by
+side in the row's residual, user c's segment c). vLLM's lane DP maps lane r to mesh row r and its local slot to c.
+
+Users run independently: a prefill takes new users through the prompt chunk by chunk from position 0 together,
+while the other slots keep their state; decode advances every live slot by one token at its own position. Writes to
+per-slot state therefore go through per-chip positions (a mesh-sharded tensor, SKIP for slots that must not
+change) or per-row masks; this module keeps the host view of the slots and builds those tensors.
+"""
+from dataclasses import dataclass, field
+
+import torch
+
+import ttnn
+
+# Position that skips a per-chip cache write (update_padded_kv_cache direct_offset, paged_update_cache with int32 -1).
+SKIP = 0xFFFFFFFF
+
+
+def per_chip(mesh, values, dtype, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG):
+    """values [rows, cols, *shape] -> device tensor whose chip (r, c) holds values[r, c] as [1, 1, *shape]."""
+    rows, cols = mesh.shape
+    values = torch.as_tensor(values)
+    assert tuple(values.shape[:2]) == (rows, cols), f"per-chip values {tuple(values.shape)} for a {rows}x{cols} mesh"
+    return ttnn.from_torch(
+        values,
+        dtype=dtype,
+        layout=layout,
+        device=mesh,
+        memory_config=memory_config,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=(rows, cols), dims=(0, 1)),
+    )
+
+
+def per_chip_positions(mesh, positions):
+    """int [rows, cols] (SKIP allowed) -> uint32 [1, 1, 1, 1] per chip (update_padded_kv_cache direct_offset)."""
+    p = torch.as_tensor(positions, dtype=torch.int64).to(torch.int32)  # SKIP wraps to -1: the same bits
+    return per_chip(mesh, p[..., None, None], ttnn.uint32)
+
+
+def per_chip_indices(mesh, positions):
+    """int [rows, cols] (SKIP = -1) -> int32 [1] per chip: paged_update_cache's update_idxs_tensor (-1 skips)."""
+    p = torch.as_tensor(positions, dtype=torch.int64).to(torch.int32)
+    return ttnn.reshape(per_chip(mesh, p, ttnn.int32), (1,))
+
+
+@dataclass
+class SlotPass:
+    """One pass of the model over the slots, as the layers see it (built by the model, shared by the layers).
+
+    prefill: a chunk of the new users' prompts; every chip's segment holds its user's tokens at the chunk positions
+    (chunk.start ..), valid[r, c] of them real (0: the chip's user does not take part and keeps its state).
+    decode: one token per chip at its own position (positions / active), rows = the per-chip KV row to write."""
+
+    mode: str  # "prefill" or "decode"
+    ids: torch.Tensor  # int64 [rows, cols, N]: each user's token ids of this pass
+    valid: torch.Tensor  # int64 [rows, cols]: tokens of the pass that are the user's (decode: 1 if active)
+    cos: object = None  # prefill: [1, 1, N, rope_dim] replicated; decode: [1, 1, 1, rope_dim] per chip
+    sin: object = None
+    chunk: object = None  # prefill: slot_attention.PrefillChunk
+    rows: object = None  # decode: uint32 per chip, the KV row to write (SKIP: inactive)
+    positions: torch.Tensor = None  # decode: int64 [rows, cols]
+    active: torch.Tensor = None  # decode: bool [rows, cols]
+
+    @property
+    def n_tokens(self):
+        return self.ids.shape[-1]
+
+
+@dataclass
+class SlotTable:
+    """Host view of the slots: whether a user occupies the slot and the next position it writes (= tokens so far)."""
+
+    rows: int
+    cols: int
+    live: torch.Tensor = field(init=False)  # bool [rows, cols]
+    position: torch.Tensor = field(init=False)  # int64 [rows, cols]
+
+    def __post_init__(self):
+        self.live = torch.zeros(self.rows, self.cols, dtype=torch.bool)
+        self.position = torch.zeros(self.rows, self.cols, dtype=torch.int64)
+
+    @property
+    def n_slots(self):
+        return self.rows * self.cols
+
+    def chip(self, slot):
+        """Slot -> (mesh row, column)."""
+        assert 0 <= slot < self.n_slots, f"slot {slot} out of range ({self.n_slots} slots)"
+        return divmod(slot, self.cols)
+
+    def grid(self, per_slot, fill):
+        """{slot: value} -> [rows, cols] tensor, `fill` elsewhere."""
+        out = torch.full((self.rows, self.cols), fill, dtype=torch.int64)
+        for slot, value in per_slot.items():
+            out[self.chip(slot)] = value
+        return out
+
+    def start(self, slots):
+        """New users in these slots (a prefill from position 0): any earlier user there is gone."""
+        for s in slots:
+            rc = self.chip(s)
+            self.live[rc] = True
+            self.position[rc] = 0
+
+    def free(self, slot):
+        self.live[self.chip(slot)] = False
+
+    def chunk_writers(self, lengths, start):
+        """Prefill chunk at positions start.. for the new users {slot: prompt length}: bool [rows, cols], True for the
+        slots that still have prompt tokens at start (they write this chunk's state; every other slot keeps its)."""
+        out = torch.zeros(self.rows, self.cols, dtype=torch.bool)
+        for slot, length in lengths.items():
+            out[self.chip(slot)] = start < length
+        return out
+
+    def chunk_positions(self, writers, start):
+        """Write positions of a prefill chunk: start on the writing chips, SKIP elsewhere. int64 [rows, cols]."""
+        return torch.where(writers, torch.tensor(start), torch.tensor(SKIP))
+
+    def decode_positions(self, active):
+        """Write positions of a decode step: each active slot's next position, SKIP elsewhere. int64 [rows, cols]."""
+        return torch.where(active & self.live, self.position, torch.tensor(SKIP))

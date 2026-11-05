@@ -36,7 +36,15 @@ struct UpdatePaddedKvCacheDeviceOperation {
         uint32_t layer_idx;
         uint32_t num_layers;
         uint32_t cluster_axis;
+        // Direct offset (hashed): every device writes the input rows at row `kv_actual_global` of its own
+        // cache, with no sequence-parallel offset math, and kv_actual_global == kDirectSkip skips the write
+        // on that device. With a per-device kv_actual_global tensor (mesh-sharded), each device writes at
+        // its own position — e.g. one decode row per data-parallel user. ROW_MAJOR inputs may have any
+        // number of rows; TILE offsets must still be tile-aligned.
+        bool direct_offset;
     };
+    // kv_actual_global value that skips the write on that device (direct-offset mode only).
+    static constexpr uint32_t kDirectSkip = 0xFFFFFFFF;
 
     struct tensor_args_t {
         const Tensor& cache;
@@ -117,6 +125,7 @@ ttnn::Tensor update_padded_kv_cache(
     uint32_t kv_actual_global,
     uint32_t layer_idx,
     uint32_t num_layers,
-    uint32_t cluster_axis);
+    uint32_t cluster_axis,
+    bool direct_offset = false);
 
 }  // namespace ttnn::prim

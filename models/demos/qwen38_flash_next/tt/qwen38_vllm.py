@@ -1,26 +1,24 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""vLLM wrapper for Qwen3.8-Flash-Next on a Blackhole Galaxy (8x4), serving one request at a time.
+"""vLLM wrapper for Qwen3.8-Flash-Next on a Blackhole Galaxy (8x4): up to 32 independent requests, one per chip.
 
-vllm-tt-plugin registers Qwen4ExpForConditionalGeneration (and its TT-prefixed alias) to this class. It wraps
-Qwen38FlashNextModel as it is: prefill runs a new sequence on every mesh row at once and decode is lockstep, so
-until the model can prefill and decode rows independently this serves a single request. Its prompt is copied to all
-8 rows and row 0's logits are returned; the other rows repeat the same work.
+vllm-tt-plugin registers Qwen4ExpForConditionalGeneration (and its TT-prefixed alias) to this class. The model runs
+one user per chip (Qwen38FlashNextModel(slot_users=True), tt/slots.py) and the wrapper declares lane DP: vLLM's 8 lanes
+are the 8 mesh rows, each with up to 4 slots (its columns), so vLLM's global slot lane * per_lane + i is chip
+(lane, i). Slots never move under lane DP, so the model's per-chip state needs no remapping.
 
-The model keeps its own per-row state (GDN recurrent / conv state, attention KV, PLE context), so the paged KV cache
-and page tables vLLM passes in are accepted but unused, as in qwen36_vllm. Prompts are right-padded to a multiple of
-PREFILL_CHUNK and prefilled with valid_len = the prompt length, so the model keeps the padding out of the prompt's
-logits and of its decode state, and decode continues at vLLM's own positions. The model prefills long prompts in
-chunks itself (one vLLM call, no supports_chunked_prefill).
+- prefill_forward: the new requests (empty_slots) are prefilled together from position 0 while the other slots keep
+  their state; the model chunks long prompts itself (one vLLM call, no supports_chunked_prefill). Any prompt length.
+- decode_forward: every slot with start_pos >= 0 takes one step at its own position; -1 marks an empty slot.
 
-Context: up to the positions of the served RoPE, i.e. 1,048,576 with the YaRN --hf-overrides of the serving spec
-(262,144 without them). vLLM's hf_config (overrides applied) goes to the model args, so the model runs the served
-RoPE. The model's caches cover --max-model-len rounded up to a multiple of PREFILL_CHUNK (the padded prefill).
+The model keeps its own per-chip KV caches and GDN / PLE state, so the paged KV cache and page tables vLLM passes in
+are accepted but unused, as in qwen36_vllm. The model owns its RoPE (text only, no M-RoPE deltas), up to the
+positions of the served RoPE: 1,048,576 with the YaRN --hf-overrides of the serving spec (262,144 without them);
+vLLM's hf_config (overrides applied) goes to the model args.
 
-Serve with --max_num_seqs 1 (no --data_parallel_size), on MESH_DEVICE="(8,4)" with the FABRIC_2D_TORUS_XY fabric and
-l1_small_size GDN_CONV1D_L1_SMALL_SIZE.
+Serve on MESH_DEVICE="(8,4)" with the FABRIC_2D_TORUS_XY fabric, --data_parallel_size 8 and --max_num_seqs 1..4 (per
+lane).
 """
-
 import os
 
 import torch
@@ -31,6 +29,7 @@ from models.demos.qwen38_flash_next.tt.model_config import DEFAULT_HF_MODEL, Qwe
 from models.demos.qwen38_flash_next.tt.rope import RopeConfig
 
 MESH_SHAPE = (8, 4)
+LANES, MAX_PER_LANE = MESH_SHAPE  # one lane per mesh row, one slot per chip of the row
 
 
 def served_max_position(hf_config):
@@ -39,23 +38,23 @@ def served_max_position(hf_config):
     return RopeConfig.from_text_config(text_config).max_position or text_config.max_position_embeddings
 
 
-def model_seq_len(max_model_len):
-    """The model's max_seq_len for vLLM's max_model_len: the right-padded prefill of the longest prompt fits (the
-    padding is overwritten by decode, so it takes no context)."""
-    return -(-max_model_len // PREFILL_CHUNK) * PREFILL_CHUNK
+def model_seq_len(max_model_len, max_position):
+    """The model's max_seq_len for vLLM's max_model_len: whole 128-position tiles (the QSA caches), never past the
+    served RoPE's positions."""
+    return min(-(-max_model_len // PREFILL_CHUNK) * PREFILL_CHUNK, max_position)
 
 
 def check_serving_config(mesh_shape, max_batch_size, max_seq_len, tt_data_parallel, max_position):
-    """Reject the vLLM settings this wrapper cannot serve, before any weights load."""
+    """Reject the vLLM settings this wrapper cannot serve, before any weights load. max_batch_size is the global
+    batch (lanes x per-lane max_num_seqs)."""
     if tuple(mesh_shape) != MESH_SHAPE:
         raise ValueError(
             f'Qwen3.8-Flash-Next needs an {MESH_SHAPE} mesh (MESH_DEVICE="(8,4)"), got {tuple(mesh_shape)}'
         )
-    if tt_data_parallel != 1 or max_batch_size != 1:
+    if tt_data_parallel != LANES or max_batch_size % LANES or not 0 < max_batch_size // LANES <= MAX_PER_LANE:
         raise ValueError(
-            "Qwen3.8-Flash-Next serves one request at a time until the model prefills and decodes rows "
-            f"independently: use --max_num_seqs 1 and no --data_parallel_size (got max_num_seqs={max_batch_size}, "
-            f"data parallel={tt_data_parallel})"
+            f"Qwen3.8-Flash-Next serves one lane per mesh row: use --data_parallel_size {LANES} and --max_num_seqs "
+            f"1..{MAX_PER_LANE} (got data parallel {tt_data_parallel}, global batch {max_batch_size})"
         )
     if max_seq_len > max_position:
         raise ValueError(
@@ -65,13 +64,13 @@ def check_serving_config(mesh_shape, max_batch_size, max_seq_len, tt_data_parall
 
 
 class Qwen38FlashNextForCausalLM:
-    """vLLM-compatible wrapper for Qwen3.8-Flash-Next (text only), one request at a time."""
+    """vLLM-compatible wrapper for Qwen3.8-Flash-Next (text only), one request per chip."""
 
-    # The model owns its RoPE: text only, so the M-RoPE deltas are 0 and the plugin neither expects them from prefill
-    # nor passes them to decode. Nothing else is enabled yet: no lane DP (one request), no vLLM chunked prefill (the
-    # model chunks a prompt itself, from position 0), no async decode or prefix caching (GDN state), host sampling.
+    # Lane DP (one lane per mesh row) and the model's own RoPE (text only: no M-RoPE deltas, so prefill returns
+    # logits only and decode gets no deltas). Nothing else yet: no vLLM chunked prefill (the model chunks a prompt
+    # itself, from position 0), no async decode or prefix caching (GDN state), host sampling.
     model_capabilities = {
-        "supports_tt_lane_dp": False,
+        "supports_tt_lane_dp": True,
         "supports_chunked_prefill": False,
         "supports_async_decode": False,
         "supports_prefix_caching": False,
@@ -80,14 +79,14 @@ class Qwen38FlashNextForCausalLM:
         "supports_model_owned_rope_deltas": True,
     }
 
-    def __init__(self, model, pad_token_id, **kwargs):
+    def __init__(self, model, per_lane, **kwargs):
         # **kwargs: vLLM's protocol check wants an __init__ that takes vllm_config (see the shim below).
         self.model = model
-        self.pad_token_id = pad_token_id
+        self.per_lane = per_lane
 
     @classmethod
     def get_max_tokens_all_users(cls, max_model_len, max_num_seqs=None, **kwargs):
-        """vLLM's paged KV pool only has to cover the one request; the model keeps its own state."""
+        """vLLM's paged KV pool (per lane) only has to cover the lane's requests; the model keeps its own state."""
         return int(max_model_len) * int(max_num_seqs or 1)
 
     @classmethod
@@ -97,60 +96,75 @@ class Qwen38FlashNextForCausalLM:
         max_position = served_max_position(hf_config)
         check_serving_config(mesh_device.shape, max_batch_size, max_seq_len, tt_data_parallel, max_position)
         os.environ.setdefault("HF_MODEL", getattr(hf_config, "_name_or_path", None) or DEFAULT_HF_MODEL)
-        # max_batch_size counts users per mesh row; the 8 rows run the same request. hf_config carries the served
-        # RoPE (--hf-overrides), which replaces config.json's.
+        # hf_config carries the served RoPE (--hf-overrides), which replaces config.json's. max_batch_size of the
+        # args counts users per device: one.
         args = Qwen38FlashNextModelArgs(
-            mesh_device, max_batch_size=1, max_seq_len=model_seq_len(max_seq_len), hf_config=hf_config
+            mesh_device, max_batch_size=1, max_seq_len=model_seq_len(max_seq_len, max_position), hf_config=hf_config
         )
-        model = Qwen38FlashNextModel(mesh_device, args, args.checkpoint(), cache_dir=args.weight_cache_path())
+        model = Qwen38FlashNextModel(
+            mesh_device, args, args.checkpoint(), cache_dir=args.weight_cache_path(), slot_users=True
+        )
+        return cls(model, max_batch_size // tt_data_parallel)
 
-        from transformers import AutoTokenizer
-
-        tokenizer = AutoTokenizer.from_pretrained(args.CKPT_DIR)
-        pad = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
-        return cls(model, pad)
+    def _chip_slot(self, slot):
+        """vLLM's global slot (lane * per_lane + i) -> the model's slot of chip (lane, i)."""
+        lane, i = divmod(int(slot), self.per_lane)
+        return lane * self.model.cols + i
 
     def allocate_kv_cache(self, kv_cache_shape, dtype, num_layers):
-        """The model holds its own KV / GDN / PLE state per mesh row; nothing to allocate."""
+        """The model holds its own KV / GDN / PLE state per chip; nothing to allocate."""
         return []
 
     def prefill_forward(self, tokens, page_table, kv_cache, prompt_lens, start_pos=None, empty_slots=None, **kwargs):
-        """Start the request on every row. tokens [1, T] (right-padded by vLLM to the batch) -> [1, 1, vocab] logits
-        of the last prompt token (no M-RoPE deltas: the model owns its RoPE, see model_capabilities)."""
-        if tokens.shape[0] != 1:
-            raise ValueError(f"one request at a time (--max_num_seqs 1), got a prefill of {tokens.shape[0]}")
-        if start_pos is not None and int(torch.as_tensor(start_pos).reshape(-1)[0]) != 0:
+        """New requests: tokens [k, T] (row i's first prompt_lens[i] tokens are its prompt), empty_slots their vLLM
+        slots -> [k, 1, vocab] logits of each prompt's last token, in call order."""
+        k = tokens.shape[0]
+        if start_pos is not None and int(torch.as_tensor(start_pos).abs().sum()) != 0:
             raise ValueError("prefill must start at position 0: chunked prefill and prefix caching are not supported")
-        length = int(prompt_lens[0]) if prompt_lens is not None else tokens.shape[1]
-        padded = -(-length // PREFILL_CHUNK) * PREFILL_CHUNK
-        rows = torch.full((self.model.rows, padded), self.pad_token_id, dtype=torch.long)
-        rows[:, :length] = tokens[0, :length].to(torch.long)
-        logits = self.model.prefill(rows, valid_len=length)
-        logger.info(f"Prefilled {length} tokens (right-padded to {padded}) on all {self.model.rows} rows")
-        return logits[:1].unsqueeze(1)
+        slots = list(range(k)) if empty_slots is None else [int(s) for s in empty_slots]
+        assert len(slots) == k, f"{k} prompts for {len(slots)} slots"
+        lengths = [int(n) for n in prompt_lens] if prompt_lens is not None else [tokens.shape[1]] * k
+        chip_slots = [self._chip_slot(s) for s in slots]
+        prompts = {cs: tokens[i, : lengths[i]].to(torch.long) for i, cs in enumerate(chip_slots)}
+        logits = self.model.prefill_slots(prompts)
+        logger.info(f"Prefilled {k} request(s) of {min(lengths)}..{max(lengths)} tokens into slots {slots}")
+        return torch.stack([logits[cs] for cs in chip_slots])[:, None]
 
     def decode_forward(self, tokens, start_pos, page_table=None, kv_cache=None, **kwargs):
-        """One step of the request. tokens [1] or [1, 1] (the token at start_pos) -> [1, 1, vocab] logits."""
-        position = int(torch.as_tensor(start_pos).reshape(-1)[0])
-        # The model's position is 0 until a prefill completes (and after a failed step).
-        if self.model.position == 0:
-            raise RuntimeError("decode needs a completed prefill first")
-        if self.model.position != position:
-            raise RuntimeError(f"vLLM position {position} does not match the model's {self.model.position}")
-        token = int(torch.as_tensor(tokens).reshape(-1)[0])
-        logits = self.model.decode(torch.full((self.model.rows,), token, dtype=torch.long))
-        return logits[:1].unsqueeze(1)
+        """One step of every slot: tokens [N] or [N, 1], start_pos [N] (-1: empty slot), N = lanes x per_lane in
+        vLLM's slot order -> [N, 1, vocab] logits in that order."""
+        tokens = torch.as_tensor(tokens).reshape(-1)
+        start_pos = torch.as_tensor(start_pos).reshape(-1)
+        model, rows, cols = self.model, self.model.rows, self.model.cols
+        grid_tokens = torch.zeros(rows, cols, dtype=torch.long)
+        active = torch.zeros(rows, cols, dtype=torch.bool)
+        for slot in (start_pos >= 0).nonzero().flatten().tolist():
+            r, c = divmod(self._chip_slot(slot), cols)
+            position = int(model.slots.position[r, c])
+            if position != int(start_pos[slot]):
+                raise RuntimeError(f"vLLM slot {slot} at position {int(start_pos[slot])}, the model at {position}")
+            grid_tokens[r, c] = int(tokens[slot])
+            active[r, c] = True
+        logits = model.decode_slots(grid_tokens, active)  # [rows, cols, vocab]
+        out = torch.zeros(start_pos.shape[0], logits.shape[-1])
+        for slot in range(start_pos.shape[0]):
+            r, c = divmod(self._chip_slot(slot), cols)
+            out[slot] = logits[r, c]
+        return out[:, None]
 
     def warmup_model_prefill(self, kv_cache=None, enable_trace=False, **kwargs):
-        """Compile prefill and decode once with a pad-token prompt (no tracing yet), then drop that sequence. The
-        prompt is one token short of a chunk: most prompts take that right-padded (valid_len) prefill path."""
+        """Compile prefill and decode once with a one-chunk pad prompt in slot 0 (no tracing yet), then free it."""
         if enable_trace or getattr(self, "already_warmed_up_prefill", False):
             return
         self.already_warmed_up_prefill = True
-        logger.info("Qwen3.8-Flash-Next warmup: one padded prefill chunk and one decode step")
-        rows = torch.full((self.model.rows, PREFILL_CHUNK), self.pad_token_id, dtype=torch.long)
-        self.model.decode(self.model.prefill(rows, valid_len=PREFILL_CHUNK - 1).argmax(dim=-1))
-        self.model.reset_state()
+        logger.info("Qwen3.8-Flash-Next warmup: one prefill chunk and one decode step")
+        token = self.model.prefill_slots({0: torch.zeros(PREFILL_CHUNK, dtype=torch.long)})[0].argmax()
+        active = torch.zeros(self.model.rows, self.model.cols, dtype=torch.bool)
+        active[0, 0] = True
+        tokens = torch.zeros(self.model.rows, self.model.cols, dtype=torch.long)
+        tokens[0, 0] = token
+        self.model.decode_slots(tokens, active)
+        self.model.slots.free(0)
 
     def warmup_model_decode(self, *args, **kwargs):
         """Compiled by warmup_model_prefill; nothing to trace."""

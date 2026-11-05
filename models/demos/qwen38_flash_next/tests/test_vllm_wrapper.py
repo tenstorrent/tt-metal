@@ -15,100 +15,93 @@ from models.demos.qwen38_flash_next.tt.qwen38_vllm import (
     model_seq_len,
     served_max_position,
 )
+from models.demos.qwen38_flash_next.tt.slots import SlotTable
 
-ROWS = MESH_SHAPE[0]
-VOCAB = 16
-PAD = 15
+ROWS, COLS = MESH_SHAPE
+VOCAB = 64
 ONE_M = 1 << 20
 
 
 class RecordingModel:
-    """Records prefill / decode inputs and tracks the position like Qwen38FlashNextModel; row r's logits peak at r."""
+    """Records prefill_slots / decode_slots and keeps the slot table like Qwen38FlashNextModel; the logits of chip
+    slot s peak at s."""
 
     def __init__(self):
-        self.rows = ROWS
-        self.position = 0
-        self.prefills, self.decodes, self.valid_lens = [], [], []
+        self.rows, self.cols = ROWS, COLS
+        self.slots = SlotTable(ROWS, COLS)
+        self.prefills, self.decodes = [], []
 
-    def _logits(self):
-        out = torch.zeros(self.rows, VOCAB)
-        out[torch.arange(self.rows), torch.arange(self.rows)] = 1.0
-        return out
+    def prefill_slots(self, prompts):
+        self.prefills.append({s: p.clone() for s, p in prompts.items()})
+        self.slots.start(prompts)
+        for s, p in prompts.items():
+            self.slots.position[self.slots.chip(s)] = p.numel()
+        return {s: torch.nn.functional.one_hot(torch.tensor(s), VOCAB).float() for s in prompts}
 
-    def prefill(self, tokens, valid_len=None):
-        self.prefills.append(tokens.clone())
-        self.valid_lens.append(valid_len)
-        self.position = tokens.shape[1] if valid_len is None else valid_len
-        return self._logits()
-
-    def decode(self, tokens):
-        self.decodes.append(tokens.clone())
-        self.position += 1
-        return self._logits()
-
-    def reset_state(self):
-        self.position = 0
+    def decode_slots(self, tokens, active):
+        self.decodes.append((tokens.clone(), active.clone()))
+        self.slots.position[active] += 1
+        return torch.nn.functional.one_hot(torch.arange(ROWS * COLS), VOCAB).float().reshape(ROWS, COLS, VOCAB)
 
 
 @pytest.fixture
 def wrapper():
-    return Qwen38FlashNextForCausalLM(RecordingModel(), pad_token_id=PAD)
+    return Qwen38FlashNextForCausalLM(RecordingModel(), per_lane=COLS)
 
 
-def _prefill(wrapper, prompt, batch_len=None):
-    tokens = torch.zeros(1, batch_len or len(prompt), dtype=torch.int32)
-    tokens[0, : len(prompt)] = torch.tensor(prompt)
+def _prefill(wrapper, prompts, slots):
+    """prompts: lists of token ids; vLLM right-pads the batch to its longest prompt."""
+    tokens = torch.zeros(len(prompts), max(map(len, prompts)), dtype=torch.int32)
+    for i, p in enumerate(prompts):
+        tokens[i, : len(p)] = torch.tensor(p)
     return wrapper.prefill_forward(
-        tokens, page_table=None, kv_cache=[], prompt_lens=[len(prompt)], start_pos=torch.tensor([0])
+        tokens,
+        page_table=None,
+        kv_cache=[],
+        prompt_lens=[len(p) for p in prompts],
+        start_pos=torch.zeros(len(prompts), dtype=torch.int32),
+        empty_slots=slots,
     )
 
 
-def test_prefill_right_pads_the_prompt_masked_and_copies_it_to_every_row(wrapper):
-    # vLLM right-pads the batch; only prompt_lens tokens are the prompt.
-    logits = _prefill(wrapper, [3, 4, 5], batch_len=8)
-
-    [rows] = wrapper.model.prefills
-    assert rows.shape == (ROWS, PREFILL_CHUNK)
-    expected = [3, 4, 5] + [PAD] * (PREFILL_CHUNK - 3)
-    assert all(row == expected for row in rows.tolist())
-    # The model is told where the prompt ends, so it keeps the padding out of the prompt and the decode state.
-    assert wrapper.model.valid_lens == [3]
-    # Row 0's logits only (the model owns its RoPE: no M-RoPE deltas), shaped [batch, seq, vocab] for the plugin's
-    # host sampler.
-    assert torch.is_tensor(logits) and logits.shape == (1, 1, VOCAB) and int(logits[0, -1].argmax()) == 0
+def test_prefill_puts_each_request_in_its_slot_without_padding(wrapper):
+    logits = _prefill(wrapper, [[3, 4, 5], list(range(1, 201))], slots=[6, 29])
+    [prompts] = wrapper.model.prefills
+    # vLLM slot lane * 4 + i is chip (lane, i): 6 -> (1, 2) = chip slot 6, 29 -> (7, 1) = chip slot 29.
+    assert sorted(prompts) == [6, 29]
+    assert prompts[6].tolist() == [3, 4, 5] and prompts[29].tolist() == list(range(1, 201))
+    # [k, 1, vocab] in call order.
+    assert logits.shape == (2, 1, VOCAB) and logits[:, 0].argmax(-1).tolist() == [6, 29]
 
 
-def test_prefill_of_a_full_chunk_needs_no_padding(wrapper):
-    _prefill(wrapper, list(range(PREFILL_CHUNK)))
+def test_slots_map_lanes_to_mesh_rows_with_fewer_slots_per_lane():
+    """--max_num_seqs 2: vLLM slot lane * 2 + i is chip (lane, i)."""
+    w = Qwen38FlashNextForCausalLM(RecordingModel(), per_lane=2)
+    assert [w._chip_slot(s) for s in (0, 1, 2, 3, 15)] == [0, 1, 4, 5, 29]
 
-    assert wrapper.model.prefills[0].tolist() == [list(range(PREFILL_CHUNK))] * ROWS
-    assert wrapper.model.position == PREFILL_CHUNK
 
+def test_decode_steps_every_active_slot_at_its_position(wrapper):
+    _prefill(wrapper, [[1] * 5, [2] * 9], slots=[0, 13])
+    tokens = torch.zeros(32, 1, dtype=torch.int32)
+    start = torch.full((32,), -1)
+    tokens[0], tokens[13] = 7, 8
+    start[0], start[13] = 5, 9
 
-def test_decode_feeds_the_token_to_every_row(wrapper):
-    _prefill(wrapper, [3, 4, 5])
+    logits = wrapper.decode_forward(tokens, start_pos=start)
 
-    logits = wrapper.decode_forward(torch.tensor([[7]]), start_pos=torch.tensor([3]))
-
-    assert wrapper.model.decodes[0].tolist() == [7] * ROWS
-    assert logits.shape == (1, 1, VOCAB) and int(logits[0, -1].argmax()) == 0
+    grid_tokens, active = wrapper.model.decodes[0]
+    assert active.nonzero().tolist() == [[0, 0], [3, 1]]
+    assert grid_tokens[0, 0] == 7 and grid_tokens[3, 1] == 8
+    assert logits.shape == (32, 1, VOCAB) and logits[13, 0].argmax() == 13
+    assert wrapper.model.slots.position[3, 1] == 10
 
 
 def test_decode_rejects_a_position_the_model_is_not_at(wrapper, expect_error):
-    _prefill(wrapper, [3, 4, 5])
-
-    with expect_error(RuntimeError, "does not match"):
-        wrapper.decode_forward(torch.tensor([[7]]), start_pos=torch.tensor([4]))
-
-
-def test_decode_before_prefill_is_rejected(wrapper, expect_error):
-    with expect_error(RuntimeError, "prefill first"):
-        wrapper.decode_forward(torch.tensor([[7]]), start_pos=torch.tensor([0]))
-
-
-def test_prefill_rejects_more_than_one_request(wrapper, expect_error):
-    with expect_error(ValueError, "one request at a time"):
-        wrapper.prefill_forward(torch.zeros(2, 4, dtype=torch.int32), page_table=None, kv_cache=[], prompt_lens=[4, 4])
+    _prefill(wrapper, [[1] * 5], slots=[2])
+    start = torch.full((32,), -1)
+    start[2] = 6
+    with expect_error(RuntimeError, "at position 6, the model at 5"):
+        wrapper.decode_forward(torch.zeros(32, 1, dtype=torch.int32), start_pos=start)
 
 
 def test_prefill_rejects_a_resumed_prompt(wrapper, expect_error):
@@ -119,26 +112,26 @@ def test_prefill_rejects_a_resumed_prompt(wrapper, expect_error):
             kv_cache=[],
             prompt_lens=[4],
             start_pos=torch.tensor([128]),
+            empty_slots=[0],
         )
 
 
-def test_warmup_leaves_no_sequence_running(wrapper):
+def test_warmup_leaves_no_user(wrapper):
     wrapper.warmup_model_prefill(kv_cache=[], enable_trace=False)
     wrapper.warmup_model_prefill(kv_cache=[], enable_trace=False)
-
     assert len(wrapper.model.prefills) == 1 and len(wrapper.model.decodes) == 1
-    # The warmup compiles the padded prefill path that most prompts take.
-    assert wrapper.model.valid_lens == [PREFILL_CHUNK - 1]
-    assert wrapper.model.position == 0
+    assert list(wrapper.model.prefills[0]) == [0] and wrapper.model.prefills[0][0].numel() == PREFILL_CHUNK
+    assert not wrapper.model.slots.live.any()
 
 
-def test_max_tokens_cover_one_request():
-    assert Qwen38FlashNextForCausalLM.get_max_tokens_all_users(max_model_len=1024, max_num_seqs=1) == 1024
+def test_max_tokens_cover_the_lanes_requests():
+    assert Qwen38FlashNextForCausalLM.get_max_tokens_all_users(max_model_len=1024, max_num_seqs=4) == 4096
 
 
 def test_capabilities_declare_what_is_implemented():
-    """Model-owned RoPE (text only, no M-RoPE deltas) and nothing else: one request, prompts chunked by the model."""
+    """Lane DP and model-owned RoPE (text only, no M-RoPE deltas); nothing else."""
     caps = dict(Qwen38FlashNextForCausalLM.model_capabilities)
+    assert caps.pop("supports_tt_lane_dp") is True
     assert caps.pop("supports_model_owned_rope_deltas") is True
     assert caps and not any(caps.values()), caps
 
@@ -150,25 +143,23 @@ def test_served_max_position_follows_the_rope_parameters():
     assert served_max_position(plain) == 262144
 
 
-@pytest.mark.parametrize(
-    ("max_model_len", "expected"),
-    [(1920, 1920), (2000, 2048), (ONE_M - 1, ONE_M), (ONE_M, ONE_M)],
-)
-def test_model_seq_len_fits_the_padded_prefill(max_model_len, expected):
-    assert model_seq_len(max_model_len) == expected
+@pytest.mark.parametrize(("max_model_len", "expected"), [(1920, 1920), (2000, 2048), (ONE_M, ONE_M)])
+def test_model_seq_len_is_whole_tiles_within_the_rope(max_model_len, expected):
+    assert model_seq_len(max_model_len, ONE_M) == expected
 
 
-def test_serving_config_accepts_one_request_on_the_galaxy():
-    check_serving_config(MESH_SHAPE, max_batch_size=1, max_seq_len=ONE_M, tt_data_parallel=1, max_position=ONE_M)
+@pytest.mark.parametrize("per_lane", [1, 4])
+def test_serving_config_accepts_lane_dp_on_the_galaxy(per_lane):
+    check_serving_config(MESH_SHAPE, 8 * per_lane, ONE_M, tt_data_parallel=8, max_position=ONE_M)
 
 
 @pytest.mark.parametrize(
     ("mesh_shape", "max_batch_size", "max_seq_len", "tt_data_parallel", "match"),
     [
-        ((4, 8), 1, 1024, 1, "mesh"),
-        (MESH_SHAPE, 2, 1024, 1, "one request at a time"),
-        (MESH_SHAPE, 1, 1024, 8, "one request at a time"),
-        (MESH_SHAPE, 1, ONE_M + 1, 1, "max-model-len"),
+        ((4, 8), 8, 1024, 8, "mesh"),
+        (MESH_SHAPE, 1, 1024, 1, "one lane per mesh row"),
+        (MESH_SHAPE, 40, 1024, 8, "one lane per mesh row"),
+        (MESH_SHAPE, 8, ONE_M + 1, 8, "max-model-len"),
     ],
 )
 def test_serving_config_rejects_what_it_cannot_serve(
@@ -183,13 +174,11 @@ class _Mesh:
 
 
 def test_initialize_passes_the_served_config_to_the_model_args(monkeypatch):
-    """vLLM's hf_config (with --hf-overrides) reaches Qwen38FlashNextModelArgs, which takes its RoPE from it instead
-    of re-reading config.json; the model's length covers max_model_len."""
+    """vLLM's hf_config (with --hf-overrides) reaches Qwen38FlashNextModelArgs, the model runs one user per chip, and
+    the per-lane slot count comes from the global batch."""
     seen = {}
 
     class Args:
-        CKPT_DIR = "ckpt"
-
         def __init__(self, mesh, **kwargs):
             seen.update(kwargs)
 
@@ -199,17 +188,17 @@ def test_initialize_passes_the_served_config_to_the_model_args(monkeypatch):
         def weight_cache_path(self):
             return None
 
-    class Tokenizer:
-        pad_token_id = PAD
+    def model(*args, **kwargs):
+        seen["slot_users"] = kwargs.get("slot_users")
+        return RecordingModel()
 
     monkeypatch.setenv("HF_MODEL", "Qwen/Qwen3.8-Flash-Next")
     monkeypatch.setattr(qwen38_vllm, "Qwen38FlashNextModelArgs", Args)
-    monkeypatch.setattr(qwen38_vllm, "Qwen38FlashNextModel", lambda *a, **kw: RecordingModel())
-    monkeypatch.setattr("transformers.AutoTokenizer.from_pretrained", lambda *a, **kw: Tokenizer())
+    monkeypatch.setattr(qwen38_vllm, "Qwen38FlashNextModel", model)
     hf_config = ref.text_config(rope_parameters=ref.YARN_ROPE_PARAMETERS)
 
-    wrapper = Qwen38FlashNextForCausalLM.initialize_vllm_model(hf_config, _Mesh(), 1, ONE_M)
+    wrapper = Qwen38FlashNextForCausalLM.initialize_vllm_model(hf_config, _Mesh(), 32, ONE_M, tt_data_parallel=8)
 
-    assert seen["hf_config"] is hf_config
+    assert seen["hf_config"] is hf_config and seen["slot_users"] is True
     assert seen["max_seq_len"] == ONE_M and seen["max_batch_size"] == 1
-    assert wrapper.pad_token_id == PAD
+    assert wrapper.per_lane == 4

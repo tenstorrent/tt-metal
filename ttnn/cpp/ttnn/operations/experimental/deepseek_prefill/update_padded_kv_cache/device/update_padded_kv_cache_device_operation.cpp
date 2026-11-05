@@ -100,7 +100,24 @@ void validate_runtime_args(
         validate_meta(tensor_args.kv_actual_global.value(), "kv_actual_global");
     }
 
-    if (!tensor_args.slot_idx.has_value()) {
+    if (!tensor_args.slot_idx.has_value() && args.direct_offset) {
+        // Direct offset (scalar path): the rows land at kv_actual_global of every device's cache.
+        if (args.kv_actual_global != UpdatePaddedKvCacheDeviceOperation::kDirectSkip) {
+            const bool is_tile = tensor_args.input.layout() == Layout::TILE;
+            TT_FATAL(
+                !is_tile || args.kv_actual_global % TILE_HEIGHT == 0,
+                "kv_actual_global ({}) must be tile-aligned for a TILE cache",
+                args.kv_actual_global);
+            TT_FATAL(
+                args.kv_actual_global + tensor_args.input.padded_shape()[-2] <= cache.padded_shape()[-2],
+                "rows {}..{} exceed the cache's {} rows",
+                args.kv_actual_global,
+                args.kv_actual_global + tensor_args.input.padded_shape()[-2],
+                cache.padded_shape()[-2]);
+        }
+        const uint32_t num_slots = cache.padded_shape()[0] / args.num_layers;
+        TT_FATAL(args.slot_idx < num_slots, "slot_idx ({}) out of range for num_slots ({})", args.slot_idx, num_slots);
+    } else if (!tensor_args.slot_idx.has_value()) {
         // The writer divides kv_actual_global by TILE_HEIGHT to get its tile offset, so it must be aligned.
         TT_FATAL(
             args.kv_actual_global % TILE_HEIGHT == 0,
@@ -167,12 +184,24 @@ void UpdatePaddedKvCacheDeviceOperation::validate_on_program_cache_miss(
 
     const uint32_t cache_seq = cache_shape[-2];
     const uint32_t input_seq = input_shape[-2];
-    // Seq / offset arithmetic stays tile-granular (multiples of 32) in BOTH layouts: the writer's
-    // update_idxt boundary math counts tile-rows even when ROW_MAJOR makes each page a single token
-    // row, so input/cache seq must be 32-aligned regardless of layout.
-    TT_FATAL(input_seq % TILE_HEIGHT == 0, "input seq dim ({}) must be tile-aligned", input_seq);
-    TT_FATAL(cache_seq % TILE_HEIGHT == 0, "cache seq dim ({}) must be tile-aligned", cache_seq);
-    TT_FATAL(cache_seq % input_seq == 0, "cache seq ({}) must be a multiple of input seq ({})", cache_seq, input_seq);
+    if (args.direct_offset && input.layout() == Layout::ROW_MAJOR) {
+        // Direct offset in ROW_MAJOR: a page is one row and the offset is a plain row index, so any number
+        // of input rows (e.g. one decode token) fits anywhere in the cache.
+        TT_FATAL(input_seq <= cache_seq, "input rows ({}) exceed the cache's {} rows", input_seq, cache_seq);
+    } else {
+        // Seq / offset arithmetic stays tile-granular (multiples of 32) in BOTH layouts: the writer's
+        // update_idxt boundary math counts tile-rows even when ROW_MAJOR makes each page a single token
+        // row, so input/cache seq must be 32-aligned regardless of layout.
+        TT_FATAL(input_seq % TILE_HEIGHT == 0, "input seq dim ({}) must be tile-aligned", input_seq);
+        TT_FATAL(cache_seq % TILE_HEIGHT == 0, "cache seq dim ({}) must be tile-aligned", cache_seq);
+        if (!args.direct_offset) {
+            TT_FATAL(
+                cache_seq % input_seq == 0,
+                "cache seq ({}) must be a multiple of input seq ({})",
+                cache_seq,
+                input_seq);
+        }
+    }
 
     TT_FATAL(args.num_layers > 0, "num_layers must be positive");
     TT_FATAL(
@@ -222,6 +251,7 @@ ttsl::hash::hash_t UpdatePaddedKvCacheDeviceOperation::compute_program_hash(
     // tensors that happen to share a volume must NOT collide onto the same cached program.
     return tt::tt_metal::operation::hash_operation<UpdatePaddedKvCacheDeviceOperation>(
         tensor_args.slot_idx.has_value(),
+        args.direct_offset,  // a different writer program (compile arg)
         args.layer_idx,
         args.num_layers,
         args.cluster_axis,
@@ -336,14 +366,19 @@ tt::tt_metal::ProgramDescriptor UpdatePaddedKvCacheDeviceOperation::ProgramFacto
 
     // Writer kernel descriptor. Compile args (uniform leading layout so the kernel offsets are fixed):
     // [0]=kSrcCbIndex, [1]=has_metadata, [2]=kMetaCbIndex (placeholder 0 on scalar path),
-    // [3]=writer_tile_height, [4..]=cache accessor, then (metadata path only) ONE metadata accessor
+    // [3]=writer_tile_height, [4]=direct_offset, [5..]=cache accessor, then (metadata path only) ONE
+    // metadata accessor
     // (the slot_idx and kv_actual_global tensors share an identical 1-element uint32 replicated-DRAM
     // layout, so the same TensorAccessorArgs serves both reads). writer_tile_height divides kv tokens
     // into the page-row unit (TILE_HEIGHT for TILE, 1 for ROW_MAJOR). On the metadata path the writer
     // reads slot_idx then kv_actual_global (each element [0]) via this accessor against the two raw
     // addresses in common args 8/9; on the scalar path it reads them directly from common args 8/9.
     KernelDescriptor::CompileTimeArgs writer_compile_args = {
-        kSrcCbIndex, static_cast<uint32_t>(has_metadata), has_metadata ? kMetaCbIndex : 0u, writer_tile_height};
+        kSrcCbIndex,
+        static_cast<uint32_t>(has_metadata),
+        has_metadata ? kMetaCbIndex : 0u,
+        writer_tile_height,
+        static_cast<uint32_t>(args.direct_offset)};
     TensorAccessorArgs(cache.buffer()).append_to(writer_compile_args);
     if (has_metadata) {
         // One accessor reused for both 1-element tensors (identical layout).
@@ -476,7 +511,8 @@ ttnn::Tensor update_padded_kv_cache(
     uint32_t kv_actual_global,
     uint32_t layer_idx,
     uint32_t num_layers,
-    uint32_t cluster_axis) {
+    uint32_t cluster_axis,
+    bool direct_offset) {
     using OperationType =
         ttnn::operations::experimental::deepseek_prefill::update_padded_kv_cache::UpdatePaddedKvCacheDeviceOperation;
     auto attrs = OperationType::operation_attributes_t{
@@ -485,6 +521,7 @@ ttnn::Tensor update_padded_kv_cache(
         .layer_idx = layer_idx,
         .num_layers = num_layers,
         .cluster_axis = cluster_axis,
+        .direct_offset = direct_offset,
     };
     auto tensor_args = OperationType::tensor_args_t{
         .cache = cache,

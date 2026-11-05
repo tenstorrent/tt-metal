@@ -1,57 +1,93 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen38FlashNextGenerator.generate on the host: EOS early stop and trimming, with a scripted stand-in model."""
+"""Qwen38FlashNextGenerator on the host: user placement on the slots, prompts of any length, EOS early stop and
+trimming, with a scripted stand-in for the one-user-per-chip model."""
 
 import torch
 
-from models.demos.qwen38_flash_next.tt.generator import Qwen38FlashNextGenerator
+from models.demos.qwen38_flash_next.tt.generator import Qwen38FlashNextGenerator, user_slots
+from models.demos.qwen38_flash_next.tt.slots import SlotTable
 
+ROWS, COLS = 8, 4
 VOCAB = 16
 IM_END, ENDOFTEXT = 14, 15  # stand-ins for <|im_end|> and <|endoftext|>
 
 
 class ScriptedModel:
-    """Greedy-decodes scripts[r] on row r: prefill returns token 0, each decode the next one (the last one repeats)."""
+    """Greedy-decodes a script per slot: prefill returns its token 0, each decode step of the slot the next one (the
+    last one repeats). Records the prompts and the active slots of every step."""
 
-    def __init__(self, scripts):
-        self.rows = len(scripts)
-        self.scripts = scripts
-        self.decodes = 0
+    def __init__(self, scripts_by_slot):
+        self.rows, self.cols = ROWS, COLS
+        self.slots = SlotTable(ROWS, COLS)
+        self.scripts = scripts_by_slot
+        self.steps = {s: 0 for s in scripts_by_slot}
+        self.prompts, self.active = None, []
 
-    def _logits(self, step):
-        out = torch.zeros(self.rows, VOCAB)
-        for r, script in enumerate(self.scripts):
-            out[r, script[min(step, len(script) - 1)]] = 1.0
+    def _logits(self, slot):
+        script = self.scripts[slot]
+        out = torch.zeros(VOCAB)
+        out[script[min(self.steps[slot], len(script) - 1)]] = 1.0
         return out
 
-    def prefill(self, tokens):
-        self.decodes = 0
-        return self._logits(0)
+    def prefill_slots(self, prompts):
+        self.prompts = prompts
+        self.slots.start(prompts)
+        return {s: self._logits(s) for s in prompts}
 
-    def decode(self, tokens):
-        self.decodes += 1
-        return self._logits(self.decodes)
+    def decode_slots(self, tokens, active):
+        self.active.append(active.clone())
+        out = torch.zeros(ROWS, COLS, VOCAB)
+        for s in self.scripts:
+            rc = divmod(s, COLS)
+            if active[rc]:
+                self.steps[s] += 1
+            out[rc] = self._logits(s)
+        return out
 
 
-def _generate(scripts, max_new_tokens, **kwargs):
-    model = ScriptedModel(scripts)
+def _generate(scripts, max_new_tokens, prompts=None, **kwargs):
+    """scripts: one per user, in batch order."""
+    slots = user_slots(len(scripts), ROWS, COLS)
+    model = ScriptedModel(dict(zip(slots, scripts)))
     generator = Qwen38FlashNextGenerator(model, eos_token_ids=(IM_END, ENDOFTEXT))
-    result = generator.generate(torch.zeros(model.rows, 128, dtype=torch.long), max_new_tokens, **kwargs)
-    return model, result
+    prompts = prompts or [torch.zeros(5, dtype=torch.long)] * len(scripts)
+    return model, generator.generate(prompts, max_new_tokens, **kwargs)
 
 
-def test_generate_stops_once_every_row_reached_eos():
+def test_users_spread_over_the_rows_first():
+    assert user_slots(10, ROWS, COLS) == [0, 4, 8, 12, 16, 20, 24, 28, 1, 5]
+    assert sorted(user_slots(32, ROWS, COLS)) == list(range(32))
+
+
+def test_prompts_of_any_length_go_to_their_slots():
+    prompts = [torch.arange(3), torch.arange(200), torch.arange(129)]
+    model, _ = _generate([[1], [2], [3]], max_new_tokens=1, prompts=prompts)
+    assert {s: p.numel() for s, p in model.prompts.items()} == {0: 3, 4: 200, 8: 129}
+
+
+def test_generate_stops_once_every_user_reached_eos():
     model, result = _generate([[1, 2, IM_END, 3, 4], [5, 6, 7, ENDOFTEXT, 8]], max_new_tokens=10)
-    # Row 1 ends on its 4th token: 4 tokens, 3 decode steps, no more.
+    # User 1 ends on its 4th token: 4 tokens, 3 decode steps, no more.
     assert result.tokens.tolist() == [[1, 2, IM_END, IM_END], [5, 6, 7, ENDOFTEXT]]
-    assert model.decodes == result.decode_steps == 3
+    assert len(model.active) == result.decode_steps == 3
     assert result.finished == [True, True]
     assert [result.row(0), result.row(1)] == [[1, 2], [5, 6, 7]]
+    # User 0 (slot 0) reached its EOS after 2 steps and takes no step after it.
+    assert [bool(a[0, 0]) for a in model.active] == [True, True, False]
 
 
-def test_generate_runs_to_max_while_a_row_is_running():
+def test_generate_runs_to_max_while_a_user_is_running():
     model, result = _generate([[1, IM_END], [2, 3, 4, 5, 6, 7]], max_new_tokens=5)
     assert result.tokens.tolist() == [[1, IM_END, IM_END, IM_END, IM_END], [2, 3, 4, 5, 6]]
-    assert model.decodes == result.decode_steps == 4
+    assert len(model.active) == result.decode_steps == 4
     assert result.finished == [True, False]
     assert [result.row(0), result.row(1)] == [[1], [2, 3, 4, 5, 6]]
+
+
+def test_rejects_a_model_without_slots(expect_error):
+    """The generator places users on slots: a model built without slot_users=True fails at construction."""
+    model = ScriptedModel({})
+    model.slots = None
+    with expect_error(AssertionError, "slot_users=True"):
+        Qwen38FlashNextGenerator(model)

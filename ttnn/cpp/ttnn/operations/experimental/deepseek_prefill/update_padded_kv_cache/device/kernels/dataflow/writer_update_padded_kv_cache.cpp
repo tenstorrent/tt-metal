@@ -20,15 +20,21 @@
 //     override_runtime_arguments). Kept out of the program hash the same way.
 // `layer_idx`, `num_layers` and `cluster_axis` stay in the hash (structural) in both paths.
 //
-// Compile args: [0]=cb_id_out, [1]=has_metadata, [2]=cb_id_meta, [3]=tile_height, [4..]=cache
-// accessor, then (metadata path only) ONE metadata accessor (the two 1-element tensors share an
-// identical layout, so the same accessor serves both reads). tile_height divides kv tokens into the
+// Compile args: [0]=cb_id_out, [1]=has_metadata, [2]=cb_id_meta, [3]=tile_height, [4]=direct_offset,
+// [5..]=cache accessor, then (metadata path only) ONE metadata accessor (the two 1-element tensors share
+// an identical layout, so the same accessor serves both reads). tile_height divides kv tokens into the
 // page-row unit (TILE_HEIGHT for TILE, 1 for ROW_MAJOR), so one kernel handles both layouts.
+//
+// direct_offset: write at page-row kv_actual_global_t of this device's cache (no sequence-parallel
+// offset math), and skip the write when kv_actual_global == kDirectSkip (the input pages are still
+// consumed, so the reader never blocks).
 //
 // The body lives in a template on `HasMeta` so the `if constexpr` below actually DISCARDS (does not
 // instantiate) the unused branch — `kernel_main` is not a template, so an `if constexpr` there would
 // still instantiate the metadata branch's TensorAccessor and fail to compile the scalar program.
-template <bool HasMeta>
+constexpr uint32_t kDirectSkip = 0xFFFFFFFF;
+
+template <bool HasMeta, bool DirectOffset>
 static void run_writer() {
     // Per-core runtime args (buffers arrive as Buffer* bindings -> addresses).
     const uint32_t dst_addr = get_arg_val<uint32_t>(0);
@@ -37,8 +43,8 @@ static void run_writer() {
 
     // Common runtime args (same for all cores on this chip). Indices 0-7 are structural; index 8 (and
     // 9, scalar path) carry the per-request values resolved below.
-    const uint32_t my_sp_coord = get_common_arg_val<uint32_t>(0);
-    const uint32_t sp_factor = get_common_arg_val<uint32_t>(1);
+    [[maybe_unused]] const uint32_t my_sp_coord = get_common_arg_val<uint32_t>(0);  // not in direct_offset
+    [[maybe_unused]] const uint32_t sp_factor = get_common_arg_val<uint32_t>(1);
     const uint32_t chunk_local_t = get_common_arg_val<uint32_t>(2);
     const uint32_t layer_idx = get_common_arg_val<uint32_t>(3);
     const uint32_t num_layers = get_common_arg_val<uint32_t>(4);
@@ -48,7 +54,7 @@ static void run_writer() {
 
     constexpr uint32_t cb_id_out = get_compile_time_arg_val(0);
     constexpr uint32_t tile_height = get_compile_time_arg_val(3);
-    constexpr auto cache_args = TensorAccessorArgs<4>();
+    constexpr auto cache_args = TensorAccessorArgs<5>();
 
     Noc noc;
 
@@ -56,6 +62,7 @@ static void run_writer() {
     // page-row unit) from whichever source this program was compiled for.
     uint32_t slot_idx;
     uint32_t kv_actual_global_t;
+    bool skip = false;  // direct-offset mode: kv_actual_global == kDirectSkip
     if constexpr (HasMeta) {
         // Metadata path: NoC-read element [0] (page 0, 4 bytes) of each 1-element uint32 tensor into
         // the L1-scratch CB. Each read targets dst offset 0 (DRAM-read dst-alignment: a 4-byte read into
@@ -89,32 +96,42 @@ static void run_writer() {
         noc.async_read(s_kv, cb_meta, kMetadataReadBytes, {.page_id = 0}, {.offset_bytes = 0});
         noc.async_read_barrier();
         invalidate_l1_cache();  // same fresh-metadata refetch as above
-        kv_actual_global_t = CoreLocalMem<volatile uint32_t>(cb_meta.get_write_ptr())[0] / tile_height;
+        const uint32_t kv_actual_global = CoreLocalMem<volatile uint32_t>(cb_meta.get_write_ptr())[0];
+        skip = DirectOffset && kv_actual_global == kDirectSkip;
+        kv_actual_global_t = kv_actual_global / tile_height;
         cb_meta.push_back(1);
     } else {
         // Scalar path: per-call values arrive as common runtime args (patched on cache hits).
         slot_idx = get_common_arg_val<uint32_t>(8);
-        kv_actual_global_t = get_common_arg_val<uint32_t>(9) / tile_height;
+        const uint32_t kv_actual_global = get_common_arg_val<uint32_t>(9);
+        skip = DirectOffset && kv_actual_global == kDirectSkip;
+        kv_actual_global_t = kv_actual_global / tile_height;
     }
 
     // Cache linearization: users outer, layers inner.
     const uint32_t batch_idx = slot_idx * num_layers + layer_idx;
 
-    // Derive this chip's tile-row write offset (update_idxt) into its local cache slab from the
-    // global valid length kv_actual_global_t. The boundary chip is the one holding the first pad
-    // cell; chips before it have already had their pad consumed, so they write into the next slab;
-    // the boundary chip writes mid-slab at boundary_offset_t; chips after it write at the current
-    // slab base.
-    const uint32_t chunk_global_t = sp_factor * chunk_local_t;
-    const uint32_t boundary_slab_idx = kv_actual_global_t / chunk_global_t;
-    const uint32_t boundary_chip = (kv_actual_global_t / chunk_local_t) % sp_factor;
-    const uint32_t boundary_offset_t = kv_actual_global_t % chunk_local_t;
+    uint32_t update_idxt;
+    if constexpr (DirectOffset) {
+        // Direct offset: this device's own page-row position.
+        update_idxt = kv_actual_global_t;
+    } else {
+        // Derive this chip's tile-row write offset (update_idxt) into its local cache slab from the
+        // global valid length kv_actual_global_t. The boundary chip is the one holding the first pad
+        // cell; chips before it have already had their pad consumed, so they write into the next slab;
+        // the boundary chip writes mid-slab at boundary_offset_t; chips after it write at the current
+        // slab base.
+        const uint32_t chunk_global_t = sp_factor * chunk_local_t;
+        const uint32_t boundary_slab_idx = kv_actual_global_t / chunk_global_t;
+        const uint32_t boundary_chip = (kv_actual_global_t / chunk_local_t) % sp_factor;
+        const uint32_t boundary_offset_t = kv_actual_global_t % chunk_local_t;
 
-    // From the current slab base, chips before the boundary advance a full slab, the boundary chip
-    // advances by its pad offset, and chips after it stay at the base.
-    const uint32_t update_idxt =
-        boundary_slab_idx * chunk_local_t +
-        (my_sp_coord < boundary_chip ? chunk_local_t : (my_sp_coord == boundary_chip ? boundary_offset_t : 0));
+        // From the current slab base, chips before the boundary advance a full slab, the boundary chip
+        // advances by its pad offset, and chips after it stay at the base.
+        update_idxt =
+            boundary_slab_idx * chunk_local_t +
+            (my_sp_coord < boundary_chip ? chunk_local_t : (my_sp_coord == boundary_chip ? boundary_offset_t : 0));
+    }
 
     const uint32_t input_Ht = chunk_local_t;
     const uint32_t start_idx = batch_idx * cache_CHtWt + update_idxt * Wt;
@@ -128,11 +145,29 @@ static void run_writer() {
     // `cache_args` and `noc` are declared above (shared with the optional metadata read).
     const auto s = TensorAccessor(cache_args, dst_addr);
 
-    const uint32_t end_id = start_id + num_pages;
-    for (uint32_t i = start_id; i < end_id; ++i) {
+    // Direct offset: the position may come from a device tensor the host never sees, so the host cannot bound-check
+    // it; write only the pages whose cache row exists (rows past the cache end are dropped, not written over the
+    // next buffer). This core's pages are consecutive rows of one head, from input row core_blocks_written % input_Ht.
+    uint32_t pages_in_cache = num_pages;
+    if constexpr (DirectOffset) {
+        if (!skip) {
+            const uint32_t cache_Ht = cache_HtWt / Wt;
+            const uint32_t first_row = update_idxt + core_blocks_written % input_Ht;
+            const uint32_t rows_in_cache = first_row < cache_Ht ? cache_Ht - first_row : 0;
+            if (rows_in_cache * Wt < pages_in_cache) {
+                pages_in_cache = rows_in_cache * Wt;
+            }
+        }
+    }
+
+    // Count pages, not page ids: a skipped write's start_id comes from the skip sentinel and may wrap around, and
+    // every page the reader pushes must still be consumed.
+    for (uint32_t p = 0; p < num_pages; ++p) {
         cb.wait_front(onepage);
-        noc.async_write(cb, s, page_bytes, {}, {.page_id = i});
-        noc.async_writes_flushed();
+        if (!skip && p < pages_in_cache) {
+            noc.async_write(cb, s, page_bytes, {}, {.page_id = start_id + p});
+            noc.async_writes_flushed();
+        }
         cb.pop_front(onepage);
     }
     noc.async_write_barrier();
@@ -140,5 +175,6 @@ static void run_writer() {
 
 void kernel_main() {
     constexpr bool has_metadata = get_compile_time_arg_val(1);
-    run_writer<has_metadata>();
+    constexpr bool direct_offset = get_compile_time_arg_val(4);
+    run_writer<has_metadata, direct_offset>();
 }

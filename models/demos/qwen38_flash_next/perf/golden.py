@@ -18,8 +18,8 @@ Golden file (torch.save of a dict, FORMAT):
     }
   }
 
-`users` may be fewer than the mesh rows (e.g. a single golden prompt): the guard checks the golden users only,
-the benchmark replicates the last one onto the remaining rows.
+`users` may be fewer than the benchmark's batch (e.g. a single golden prompt): the guard checks the golden users
+only, and repeats the last one up to the batch (never up to the 32 chips: a smaller batch runs only its users).
 
 The guard teacher-forces: the benchmark feeds tokens[:, step] as the next input, so every decode step sees the
 golden prefix and its logits stay comparable to the golden ones after a first token mismatch. The timing does
@@ -51,28 +51,28 @@ def load(path):
 class Guard:
     """Accuracy check of one benchmark run (one prefill + its decode steps) against a golden case."""
 
-    def __init__(self, case, rows, min_pcc):
+    def __init__(self, case, batch, min_pcc):
         self.case = case
         self.users = case["input_ids"].shape[0]
-        assert self.users <= rows, f"golden has {self.users} users, the mesh {rows} rows"
-        self.rows = rows
+        assert self.users <= batch, f"golden has {self.users} users, the batch {batch}"
+        self.batch = batch
         self.min_pcc = min_pcc
         self.n_tokens = case["tokens"].shape[1]
         self.pccs = {}  # step -> worst-user PCC
         self.matches = []  # per step: [users] bool
 
     def input_ids(self):
-        """[rows, T]: the golden prompts, the last one repeated onto the remaining rows."""
+        """[batch, T]: the golden prompts, the last one repeated up to the batch."""
         ids = self.case["input_ids"]
-        return torch.cat([ids, ids[-1:].expand(self.rows - self.users, -1)]) if self.users < self.rows else ids
+        return torch.cat([ids, ids[-1:].expand(self.batch - self.users, -1)]) if self.users < self.batch else ids
 
     def next_tokens(self, step):
-        """[rows]: the teacher-forced input of decode step step + 1 (the golden token at step)."""
+        """[batch]: the teacher-forced input of decode step step + 1 (the golden token at step)."""
         tok = self.case["tokens"][:, step]
-        return torch.cat([tok, tok[-1:].expand(self.rows - self.users)]) if self.users < self.rows else tok
+        return torch.cat([tok, tok[-1:].expand(self.batch - self.users)]) if self.users < self.batch else tok
 
     def check(self, step, logits):
-        """logits [rows, vocab] of step (0 = prefill)."""
+        """logits [batch, vocab] of step (0 = prefill)."""
         if step >= self.n_tokens:
             return
         mine = logits[: self.users].float()
