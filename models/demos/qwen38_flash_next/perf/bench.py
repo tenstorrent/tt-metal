@@ -279,6 +279,12 @@ def close_mesh(mesh):
     ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
 
 
+def trace_events(generator):
+    """The generator's decode-trace counters (tt/slot_trace.py SlotDecodeTrace.events), zero before any trace."""
+    trace = getattr(generator, "_decode_trace", None)
+    return trace.events() if trace is not None else {"captures": 0, "releases": 0}
+
+
 def build_generator(mesh, a):
     from models.demos.qwen38_flash_next.tt.generator import Qwen38FlashNextGenerator
 
@@ -381,8 +387,10 @@ def run_matrix(a, mesh, generator, tokenizer, out, rows, n_layers):
                     tokens = golden.Guard(guard_case, users, a.min_pcc).input_ids()
                 else:
                     tokens = with_users(base_tokens, users)
+                events = [trace_events(generator)]
                 for _ in range(a.warmup):
                     runner.iteration(tokens, users)
+                events.append(trace_events(generator))
                 runs, accuracy = [], []
                 for rep in range(a.reps):
                     guard = golden.Guard(guard_case, users, a.min_pcc) if case is not None else None
@@ -400,6 +408,16 @@ def run_matrix(a, mesh, generator, tokenizer, out, rows, n_layers):
                         + (f", min PCC {accuracy[-1]['min_pcc']}" if guard else ""),
                         flush=True,
                     )
+                events.append(trace_events(generator))
+                # Captures and releases of the decode traces: in the warm-up (expected, one capture per QSA width) and
+                # in the timed reps (each one a capture inside a measured step).
+                config["trace_events"] = {
+                    f"{phase}_{k}": events[i + 1][k] - events[i][k]
+                    for i, phase in enumerate(("warmup", "timed"))
+                    for k in events[0]
+                }
+                if generator.trace:
+                    print(f"  trace events: {config['trace_events']}", flush=True)
                 config.update(
                     status="ok",
                     metrics={k: stats.summarize([r.get(k) for r in runs]) for k in (*METRICS, "decode_step_p90_ms")},

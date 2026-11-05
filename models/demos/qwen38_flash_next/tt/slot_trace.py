@@ -12,7 +12,9 @@ two replays needs no new capture.
 
 Capture first runs the step once untraced to compile its programs, with every slot inactive so that no cache is
 written; the GDN of every user and the PLE state still advance on such a step, so they are saved before and restored
-after it.
+after it. Compiling and running a program that has never run while a trace exists wedges the device's fetch queue, so
+a capture first releases the other traces, and the model releases all of them before a prefill or eager decode of a
+shape it has not run yet (Qwen38FlashNextModel.ensure_warm); they are captured again on the next traced step.
 """
 import os
 
@@ -30,6 +32,9 @@ class SlotDecodeTrace:
         assert model.slots is not None, "a traced slot decode needs slot_users=True"
         self.model = model
         self.traces = {}  # QSA width -> (trace id, SlotDecodeInputs, device logits)
+        self.captured = []  # widths in capture order (a later capture of a width means it was released before)
+        self.releases = 0  # times live traces were released (each costs a capture on the next traced step)
+        model.decode_trace = self  # the model releases the traces before it runs a shape that never ran
 
     def decode(self, tokens, active):
         """As Qwen38FlashNextModel.decode_slots, on the trace of the step's QSA width (captured on first use)."""
@@ -47,11 +52,17 @@ class SlotDecodeTrace:
 
     def _capture(self, width):
         model = self.model
+        # Any other trace was captured before the programs of this width existed: release them so that no new
+        # program runs while a trace exists (Qwen38FlashNextModel.ensure_warm), then compile and capture.
+        model.ensure_warm({("decode", width)})
+        self.release()
         idle = torch.zeros(model.rows, model.cols, dtype=torch.bool)
         tokens = torch.zeros(model.rows, model.cols, dtype=torch.long)
         inputs = SlotDecodeInputs()
         saved = self._save_state()
         try:
+            model.decode_inputs(tokens, idle, inputs=inputs, width=width)  # allocates the trace's inputs
+            # Every replay copies its inputs into them: run (compile) those copies now, before the trace exists.
             model.decode_inputs(tokens, idle, inputs=inputs, width=width)
             warm = model.decode_slots_device(inputs)  # compiles every program of the step
             ttnn.synchronize_device(model.mesh)
@@ -64,6 +75,7 @@ class SlotDecodeTrace:
         finally:
             ttnn.end_trace_capture(model.mesh, trace_id, cq_id=0)
         self.traces[width] = (trace_id, inputs, logits)
+        self.captured.append(width)
 
     def _save_state(self):
         """Copies of the state an all-inactive step still changes: every user's GDN state, PLE conv history and n-gram
@@ -91,7 +103,14 @@ class SlotDecodeTrace:
                 ttnn.copy(copy, target)
                 ttnn.deallocate(copy)
 
+    def events(self):
+        """{"captures": traces captured so far, "releases": times live traces were released}: how often a serving
+        session pays for a capture (the first one per QSA width, then one after each release)."""
+        return {"captures": len(self.captured), "releases": self.releases}
+
     def release(self):
+        if self.traces:
+            self.releases += 1
         for trace_id, inputs, logits in self.traces.values():
             ttnn.release_trace(self.model.mesh, trace_id)
             inputs.free()
