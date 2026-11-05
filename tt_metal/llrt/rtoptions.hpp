@@ -1153,6 +1153,8 @@ public:
     // descriptor but runs kernels, so it is not mock.
     bool get_mock_enabled() const { return has_mock_cluster_desc() && runtime_target_device_ != TargetDevice::Emule; }
     bool has_mock_cluster_desc() const { return !mock_cluster_desc_path.empty(); }
+    // TT_METAL_MOCK_CLUSTER_DESC_PATH, or the programmatic mock descriptor; empty when unset. The Mock and Emule
+    // targets require it, and the Simulator target uses it when set.
     const std::string& get_mock_cluster_desc_path() const { return mock_cluster_desc_path; }
     const std::string& get_emule_soc_desc_path() const { return emule_soc_desc_path; }
     // Set mock cluster descriptor from a filename.
