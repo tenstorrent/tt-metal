@@ -187,8 +187,8 @@ ProgramDescriptor build_chip_program(
         ct[reader_ct::MQ_T_FULL] = plan.Mq_t_full;
         ct[reader_ct::CAP_TILES] = landing_tiles;
     }
-    TensorAccessorArgs(*input.buffer()).append_to(reader.compile_time_args);
-    TensorAccessorArgs(*weight.buffer()).append_to(reader.compile_time_args);
+    TensorAccessorArgs(input.mesh_tensor()).append_to(reader.compile_time_args);
+    TensorAccessorArgs(weight.mesh_tensor()).append_to(reader.compile_time_args);
     TensorAccessorArgs(qstem ? *rope_buffer : *input.buffer()).append_to(reader.compile_time_args);
     {
         KernelDescriptor::RTArgList common;
