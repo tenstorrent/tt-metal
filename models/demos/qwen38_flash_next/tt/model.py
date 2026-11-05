@@ -41,8 +41,8 @@ from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
 from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecoderLayer
 from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection, expand_streams
 from models.demos.qwen38_flash_next.tt.ngram_embedding import NGramConfig, Qwen38NGramEmbedding
-from models.demos.qwen38_flash_next.tt.slot_attention import PrefillChunk
-from models.demos.qwen38_flash_next.tt.slots import SlotPass, SlotTable, per_chip, per_chip_positions
+from models.demos.qwen38_flash_next.tt.slot_attention import PrefillChunk, decode_width
+from models.demos.qwen38_flash_next.tt.slots import SlotDecodeInputs, SlotPass, SlotTable, per_chip, per_chip_positions
 from models.demos.qwen38_flash_next.tt.weight_mapping import check_weight_coverage
 from models.tt_transformers.tt.ccl import TT_CCL
 
@@ -183,18 +183,26 @@ class Qwen38FlashNextModel:
         if tokens.numel() and (tokens.min() < 0 or tokens.max() >= vocab):
             raise ValueError(f"{what}: token ids must be in [0, {vocab}), got [{tokens.min()}, {tokens.max()}]")
 
-    def _embed(self, tokens):
-        """Host token ids [rows, N] -> initial residual [1, 1, N, 4H], row r's tokens on mesh row r."""
-        n = tokens.shape[1]
-        ids = ttnn.from_torch(
+    def _token_ids(self, tokens):
+        """Host token ids [rows, N] -> device uint32 [1, N] per mesh row (row r's ids on mesh row r)."""
+        return ttnn.from_torch(
             tokens.to(torch.int32),
             dtype=ttnn.uint32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             device=self.mesh,
             mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, None)),
         )
+
+    def _embed(self, tokens, ids=None):
+        """Host token ids [rows, N] -> initial residual [1, 1, N, 4H], row r's tokens on mesh row r. ids: the same ids
+        already on device (_token_ids; a traced decode's fixed buffer, which the caller keeps)."""
+        n = tokens.shape[1]
+        owned = ids is None
+        if owned:
+            ids = self._token_ids(tokens)
         x = ttnn.embedding(ids, self.embedding, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        ttnn.deallocate(ids)
+        if owned:
+            ttnn.deallocate(ids)
         x = ttnn.reshape(x, (1, 1, n, x.shape[-1]))
         full = ttnn.all_gather(x, dim=3, cluster_axis=self.args.tp_axis, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(x)
@@ -204,13 +212,23 @@ class Qwen38FlashNextModel:
 
     def _logits(self, h):
         """Residual [1, 1, N, 4H] -> host logits [rows, N, vocab] (fp32)."""
+        logits = self._logits_device(h)
+        out = self._logits_host(logits)
+        ttnn.deallocate(logits)
+        return out
+
+    def _logits_device(self, h):
+        """Residual [1, 1, N, 4H] -> device logits (vocab sharded over each row's columns), fp32."""
         x = self.mixer.mix(h)
         logits = ttnn.linear(x, self.lm_head, dtype=ttnn.float32, compute_kernel_config=COMPUTE_LM_HEAD)
         ttnn.deallocate(x)
+        return logits
+
+    def _logits_host(self, logits):
+        """Device logits (_logits_device) -> host [rows, N, vocab] (fp32). The caller keeps the device tensor."""
         out = ttnn.to_torch(
             logits, mesh_composer=ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 3))
         )
-        ttnn.deallocate(logits)
         return out.reshape(self.rows, -1, self.vocab).float()
 
     def _run_layers(self, h, mode, tokens, position=None, valid_len=None, start=0, **rope):
@@ -418,6 +436,33 @@ class Qwen38FlashNextModel:
         """One decode step of every active slot at its own position. tokens int [rows, cols] (each slot's token at
         its position), active bool [rows, cols] (live slots taking a step; the others compute but write nothing)
         -> logits [rows, cols, vocab] (inactive slots: unused)."""
+        inputs = self.decode_inputs(tokens, active)
+        try:
+            logits = self.decode_slots_device(inputs)
+        finally:
+            inputs.free()
+        out = self._logits_host(logits)  # [rows, cols, vocab]
+        ttnn.deallocate(logits)
+        self.slots.position[inputs.active] += 1
+        return out
+
+    def decode_width(self, active):
+        """Block columns the QSA indexer scores in the next decode step of the active slots (slot_attention
+        decode_width); a traced decode keeps one trace per width. 0 without attention layers."""
+        attention = [layer.attention for layer in self.layers if not layer.is_linear]
+        if not attention:
+            return 0
+        attention[0].reset_state()  # allocates the caches on first use
+        indexer = attention[0].indexer
+        positions = torch.where(torch.as_tensor(active, dtype=torch.bool), self.slots.position, 0)
+        n = int(((positions + 1) // indexer.cfg.compress_ratio).max())
+        return decode_width(n, indexer.cfg.block_topk, indexer._block_cache.shape[-2])
+
+    def decode_inputs(self, tokens, active, inputs=None, width=None):
+        """The host part of a decode step -> SlotDecodeInputs on device: the token ids, each chip's RoPE and KV row,
+        the QSA indexer inputs (shared by the attention layers) and every user's PLE n-gram embeddings (this advances
+        the users' n-gram contexts). inputs: write into these (a traced decode's fixed tensors) instead of new ones;
+        width: the QSA block columns (default: decode_width)."""
         table = self.slots
         assert table is not None, "decode_slots needs slot_users=True"
         tokens = torch.as_tensor(tokens, dtype=torch.long).reshape(self.rows, self.cols)
@@ -426,28 +471,58 @@ class Qwen38FlashNextModel:
         self._check_tokens(tokens, "decode")
         positions = table.position.clone()
         assert not active.any() or int(positions[active].max()) < self.args.max_seq_len, "a slot reached max_seq_len"
-        rows = per_chip_positions(self.mesh, table.decode_positions(active))
+        if inputs is None:
+            inputs = SlotDecodeInputs()
+        inputs.tokens, inputs.positions, inputs.active = tokens, positions, active
+        inputs.put("ids", lambda: self._token_ids(tokens))
+        inputs.put("rows", lambda: per_chip_positions(self.mesh, table.decode_positions(active)))
         cos_h, sin_h = self.args.rope_tables.host(torch.where(active, positions, 0).flatten())
         shape = (self.rows, self.cols, 1, cos_h.shape[-1])
-        cos, sin = (
-            per_chip(self.mesh, t.reshape(shape), ttnn.bfloat16, layout=ttnn.TILE_LAYOUT) for t in (cos_h, sin_h)
-        )
+        inputs.put("cos", lambda: per_chip(self.mesh, cos_h.reshape(shape), ttnn.bfloat16, layout=ttnn.TILE_LAYOUT))
+        inputs.put("sin", lambda: per_chip(self.mesh, sin_h.reshape(shape), ttnn.bfloat16, layout=ttnn.TILE_LAYOUT))
+        attention = [layer.attention for layer in self.layers if not layer.is_linear]
+        if attention:
+            attention[0].reset_state()
+            w = self.decode_width(active) if width is None else width
+            inputs.qsa = attention[0].indexer.decode_inputs(positions, active, inputs=inputs.qsa, width=w)
+        ids = tokens[..., None]  # [rows, cols, 1]
+        for layer in self.layers:
+            if layer.ple is None:
+                continue
+            for c, state in enumerate(layer.ple_states):
+                inputs.put(f"ngram.{layer.layer_idx}.{c}", lambda: state.ngram_forward(layer.ngram, ids[:, c]))
+        return inputs
+
+    def decode_slots_device(self, inputs):
+        """One decode step on device from its inputs (decode_inputs) -> device logits [1, 1, cols, vocab / cols] per
+        mesh row. The same ops every step for one QSA width: a decode trace captures this. Positions are not
+        advanced (the caller does, after the step)."""
+        ngram = {}
+        for name, t in inputs.tensors.items():
+            if name.startswith("ngram."):
+                _, layer, c = name.split(".")
+                ngram.setdefault(int(layer), {})[int(c)] = t
         step = SlotPass(
-            "decode", tokens[..., None], active.long(), cos=cos, sin=sin, rows=rows, positions=positions, active=active
+            "decode",
+            inputs.tokens[..., None],
+            inputs.active.long(),
+            cos=inputs.cos,
+            sin=inputs.sin,
+            rows=inputs.rows,
+            positions=inputs.positions,
+            active=inputs.active,
+            qsa=inputs.qsa,
+            ids_device=inputs.ids,
+            ngram=ngram or None,
         )
-        try:
-            h = self._run_slot_layers(step)
-        finally:
-            for t in (rows, cos, sin):
-                ttnn.deallocate(t)
-        out = self._logits(h)  # [rows, cols, vocab]
+        h = self._run_slot_layers(step)
+        logits = self._logits_device(h)
         ttnn.deallocate(h)
-        table.position[active] += 1
-        return out
+        return logits
 
     def _run_slot_layers(self, step):
         """The row residual of the pass: user c's tokens in segment c, [1, 1, cols * N, 4H]."""
-        h = self._embed(step.ids.reshape(self.rows, -1))
+        h = self._embed(step.ids.reshape(self.rows, -1), ids=step.ids_device)
         for layer in self.layers:
             out = layer.forward(h, mode=step.mode, slots=step)
             ttnn.deallocate(h)

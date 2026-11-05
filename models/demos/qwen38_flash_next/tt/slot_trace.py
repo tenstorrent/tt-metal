@@ -1,0 +1,99 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Traced decode of the one-user-per-chip layout (Qwen38FlashNextModel.decode_slots on a captured trace).
+
+A decode step is the same ops on fixed tensors (Qwen38FlashNextModel.decode_slots_device) for a given QSA width
+(slot_attention.decode_width: the block columns the indexer scores, a power of two that grows with the longest
+context). One trace is captured per width on first use and replayed for every later step at that width; before a
+replay the step's inputs (token ids, RoPE, KV rows, QSA indexer inputs, PLE n-gram embeddings) are written into the
+trace's input tensors. Everything a step reads or updates (KV and block caches, GDN state, PLE conv history, the
+indexer's running block sum) stays at one device address across prefills and decode steps, so a prefill between
+two replays needs no new capture.
+
+Capture first runs the step once untraced to compile its programs, with every slot inactive so that no cache is
+written; the GDN of every user and the PLE state still advance on such a step, so they are saved before and restored
+after it.
+"""
+import os
+
+import torch
+
+import ttnn
+from models.demos.qwen38_flash_next.tt.slots import SlotDecodeInputs
+
+# Device memory reserved for the captured traces when the mesh opens (one trace per QSA width).
+TRACE_REGION_SIZE = int(os.environ.get("QWEN38_TRACE_REGION_SIZE", str(512 << 20)))
+
+
+class SlotDecodeTrace:
+    def __init__(self, model):
+        assert model.slots is not None, "a traced slot decode needs slot_users=True"
+        self.model = model
+        self.traces = {}  # QSA width -> (trace id, SlotDecodeInputs, device logits)
+
+    def decode(self, tokens, active):
+        """As Qwen38FlashNextModel.decode_slots, on the trace of the step's QSA width (captured on first use)."""
+        model = self.model
+        active = torch.as_tensor(active, dtype=torch.bool).reshape(model.rows, model.cols)
+        width = model.decode_width(active)
+        if width not in self.traces:
+            self._capture(width)
+        trace_id, inputs, logits = self.traces[width]
+        model.decode_inputs(tokens, active, inputs=inputs, width=width)
+        ttnn.execute_trace(model.mesh, trace_id, cq_id=0, blocking=False)
+        out = model._logits_host(logits)  # waits for the replay
+        model.slots.position[active] += 1
+        return out
+
+    def _capture(self, width):
+        model = self.model
+        idle = torch.zeros(model.rows, model.cols, dtype=torch.bool)
+        tokens = torch.zeros(model.rows, model.cols, dtype=torch.long)
+        inputs = SlotDecodeInputs()
+        saved = self._save_state()
+        try:
+            model.decode_inputs(tokens, idle, inputs=inputs, width=width)
+            warm = model.decode_slots_device(inputs)  # compiles every program of the step
+            ttnn.synchronize_device(model.mesh)
+            ttnn.deallocate(warm)
+        finally:
+            self._restore_state(saved)
+        trace_id = ttnn.begin_trace_capture(model.mesh, cq_id=0)
+        try:
+            logits = model.decode_slots_device(inputs)
+        finally:
+            ttnn.end_trace_capture(model.mesh, trace_id, cq_id=0)
+        self.traces[width] = (trace_id, inputs, logits)
+
+    def _save_state(self):
+        """Copies of the state an all-inactive step still changes: every user's GDN state, PLE conv history and n-gram
+        context."""
+        saved = []
+        for layer in self.model.layers:
+            if layer.is_linear:
+                for buffers in layer.attention._users:
+                    rec, conv_states, carry = buffers
+                    for t in (rec, carry, *conv_states):
+                        if t is not None:
+                            saved.append((t, ttnn.clone(t)))
+            if layer.ple is not None:
+                for state in layer.ple_states:
+                    if state.conv_history is not None:
+                        saved.append((state.conv_history, ttnn.clone(state.conv_history)))
+                    saved.append((state, state.token_context.clone()))
+        return saved
+
+    def _restore_state(self, saved):
+        for target, copy in saved:
+            if isinstance(copy, torch.Tensor):
+                target.token_context = copy
+            else:
+                ttnn.copy(copy, target)
+                ttnn.deallocate(copy)
+
+    def release(self):
+        for trace_id, inputs, logits in self.traces.values():
+            ttnn.release_trace(self.model.mesh, trace_id)
+            inputs.free()
+            ttnn.deallocate(logits)
+        self.traces = {}

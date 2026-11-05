@@ -18,6 +18,7 @@ import torch
 
 from models.demos.qwen38_flash_next.tt.model import Qwen38FlashNextModel
 from models.demos.qwen38_flash_next.tt.model_config import Qwen38FlashNextModelArgs
+from models.demos.qwen38_flash_next.tt.slot_trace import SlotDecodeTrace
 
 
 def user_slots(n_users, rows, cols):
@@ -58,6 +59,8 @@ class Qwen38FlashNextGenerator:
         self.batch_size = model.rows * model.cols  # the most users of one batch: one per chip
         self.eos_token_ids = tuple(eos_token_ids)
         self.slots = []  # the slots of the current batch's users (prefill_forward)
+        self.trace = False  # decode on captured traces (tt/slot_trace.py)
+        self._decode_trace = None
 
     @classmethod
     def from_pretrained(cls, mesh, n_layers=None, max_seq_len=2048, use_cache=True):
@@ -94,8 +97,19 @@ class Qwen38FlashNextGenerator:
             rc = divmod(s, model.cols)
             grid_tokens[rc] = tokens[i]
             grid_active[rc] = bool(active[i])
-        logits = model.decode_slots(grid_tokens, grid_active)
+        if self.trace:
+            if self._decode_trace is None:
+                self._decode_trace = SlotDecodeTrace(model)
+            logits = self._decode_trace.decode(grid_tokens, grid_active)
+        else:
+            logits = model.decode_slots(grid_tokens, grid_active)
         return torch.stack([logits[divmod(s, model.cols)] for s in self.slots])
+
+    def release_trace(self):
+        """Free the captured decode traces (they are kept across batches otherwise)."""
+        if self._decode_trace is not None:
+            self._decode_trace.release()
+            self._decode_trace = None
 
     @torch.no_grad()
     def generate(self, prompts, max_new_tokens, stop_at_eos=True):

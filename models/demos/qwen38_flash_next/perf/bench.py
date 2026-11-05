@@ -69,7 +69,12 @@ def parse_args(argv=None):
     p.add_argument("--isl", default="128,1024,2048,4096", help="input lengths, comma-separated (multiples of 128)")
     p.add_argument("--osl", type=int, default=128, help="output tokens per run (1 from prefill + osl-1 decode steps)")
     p.add_argument("--batch", default="8,32", help="users per run, comma-separated (supported: 1..32, one per chip)")
-    p.add_argument("--trace", default="off,on", help="trace modes, comma-separated (supported: off)")
+    p.add_argument(
+        "--trace",
+        default=None,
+        help="trace modes, comma-separated (off: eager decode, on: traced); default off,on, and off with --profile "
+        "(which profiles one mode)",
+    )
     p.add_argument("--n-layers", type=int, default=None, help="first n decoder layers (default: all 48)")
     p.add_argument("--warmup", type=int, default=1, help="untimed iterations per configuration")
     p.add_argument("--reps", type=int, default=5, help="timed iterations per configuration")
@@ -113,7 +118,11 @@ def parse_args(argv=None):
     a = p.parse_args(argv)
     a.isl = [int(x) for x in a.isl.split(",")]
     a.batch = [int(x) for x in a.batch.split(",")]
-    a.trace = [x.strip() for x in a.trace.split(",")]
+    a.trace = [x.strip() for x in (a.trace or ("off" if a.profile else "off,on")).split(",")]
+    if not set(a.trace) <= {"off", "on"}:
+        p.error(f"--trace: off and/or on, not {a.trace}")
+    if a.profile and len(a.trace) != 1:
+        p.error("--profile profiles one decode mode: give --trace off or --trace on")
     a.golden_logit_steps = [int(x) for x in a.golden_logit_steps.split(",")]
     if a.golden and a.record_golden:
         p.error("--golden teacher-forces the run, --record-golden records a free-running one: give one of them")
@@ -355,14 +364,14 @@ def run_matrix(a, mesh, generator, tokenizer, out, rows, n_layers):
                     "note": note,
                 }
                 reason = None
-                if trace != "off":
-                    reason = "trace capture is not implemented in the Flash-Next generator yet"
-                elif not 1 <= users <= rows:
+                if not 1 <= users <= rows:  # parse_args checked the trace modes
                     reason = f"one user per chip: batch <= {rows}"
                 if reason:
                     out.add({**config, "status": "unsupported", "reason": reason})
                     print(f"[skip] isl={isl} batch={users} trace={trace}: {reason}", flush=True)
                     continue
+                # Decode traces are captured on the first decode step of each QSA width (in the warm-up) and kept.
+                generator.trace = trace == "on"
                 print(f"[run] isl={isl} batch={users} trace={trace} ({a.warmup} warm-up, {a.reps} reps)", flush=True)
                 if case is not None:
                     guard_case = {**case, "input_ids": case["input_ids"][:users]}
@@ -434,6 +443,8 @@ def run_profile(a, mesh, generator, tokenizer, out, rows):
     isl, note = effective_isl(a.profile_isl, 2, a.max_seq_len)
     tokens = with_users(text_tokens(tokenizer, rows, isl), a.profile_batch)
     model = generator.model
+    # The decode mode before the warm-up: traced, the warm-up captures the trace and the profiled step replays it.
+    generator.trace = a.trace[0] == "on"
     for _ in range(max(1, a.warmup)):
         logits = generator.prefill_forward(tokens)
         for _ in range(2):
@@ -464,6 +475,7 @@ def run_profile(a, mesh, generator, tokenizer, out, rows):
         {
             "isl": isl,
             "batch": a.profile_batch,
+            "trace": a.trace[0],
             "n_layers": model.n_layers,
             "full_layers": model.args.hf_config.get_text_config().num_hidden_layers,
             "note": note,
@@ -474,7 +486,8 @@ def run_profile(a, mesh, generator, tokenizer, out, rows):
         },
     )
     print(
-        f"profiled prefill {isl} tokens: {times['prefill'] * 1e3:.1f} ms, decode step: {times['decode'] * 1e3:.1f} ms"
+        f"profiled prefill {isl} tokens: {times['prefill'] * 1e3:.1f} ms, decode step ({'traced' if generator.trace else 'eager'}): "
+        f"{times['decode'] * 1e3:.1f} ms"
     )
 
 

@@ -90,9 +90,12 @@ class SparseKVCache:
         q_row = ttnn.concat([zeros, q], dim=-1, memory_config=ttnn.DRAM_MEMORY_CONFIG)  # [0 | q]
         ttnn.deallocate(zeros)
         if H != NH:  # zero query heads up to H
-            pad = self._zeros((1, H - NH, S, 2 * hd))
+            # Decode (one query row) keeps its zero heads (a traced step may not upload them); a prefill uploads
+            # and frees its own, so no tensor of it outlives the call (it may run between decode trace replays).
+            pad = self._pad((1, H - NH, S, 2 * hd)) if S == 1 else self._zeros((1, H - NH, S, 2 * hd))
             padded = ttnn.concat([q_row, pad], dim=1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            ttnn.deallocate(pad)
+            if S != 1:
+                ttnn.deallocate(pad)
             ttnn.deallocate(q_row)
             q_row = padded
         q_rm = ttnn.to_layout(q_row, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
@@ -114,6 +117,14 @@ class SparseKVCache:
         heads = ttnn.slice(tiled, (0, 0, 0, 0), (1, NH, S, hd), memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(tiled)
         return heads
+
+    def _pad(self, shape):
+        """Zero query heads of this shape, uploaded once and kept: a host write is not allowed while a decode trace
+        is captured, and the first (untraced) step of every shape creates it."""
+        pads = self.__dict__.setdefault("_pads", {})
+        if shape not in pads:
+            pads[shape] = self._zeros(shape)
+        return pads[shape]
 
     def _zeros(self, shape):
         return ttnn.zeros(

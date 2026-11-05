@@ -65,6 +65,12 @@ class SlotPass:
     rows: object = None  # decode: uint32 per chip, the KV row to write (SKIP: inactive)
     positions: torch.Tensor = None  # decode: int64 [rows, cols]
     active: torch.Tensor = None  # decode: bool [rows, cols]
+    # Decode on device inputs (a traced step, or eager with the same inputs): the step's QSA indexer inputs
+    # (slot_attention.QSADecodeInputs), the token ids on device (uint32, [1, cols] per mesh row) and the PLE n-gram
+    # embeddings {layer index: [one per user of a row]}; None: built from ids / positions / active.
+    qsa: object = None
+    ids_device: object = None
+    ngram: object = None
 
     @property
     def n_tokens(self):
@@ -125,3 +131,38 @@ class SlotTable:
     def decode_positions(self, active):
         """Write positions of a decode step: each active slot's next position, SKIP elsewhere. int64 [rows, cols]."""
         return torch.where(active & self.live, self.position, torch.tensor(SKIP))
+
+
+class SlotDecodeInputs:
+    """The device inputs of one decode step of the slots (Qwen38FlashNextModel.decode_inputs): token ids, each chip's
+    RoPE and KV row, the QSA indexer inputs (qsa) and the users' PLE n-gram embeddings. Eager decode builds them per
+    step; a traced decode keeps one set and writes every step's values into the same tensors (put), so the trace
+    keeps reading them where it was captured. tokens / positions / active: the step's host view."""
+
+    def __init__(self):
+        self.tensors = {}
+        self.qsa = None
+        self.tokens = self.positions = self.active = None
+
+    def __getattr__(self, name):
+        tensors = self.__dict__.get("tensors", {})
+        if name in tensors:
+            return tensors[name]
+        raise AttributeError(name)
+
+    def put(self, name, make):
+        """make() -> the new device value of `name`, copied into the existing tensor when there is one."""
+        t = make()
+        if name in self.tensors:
+            ttnn.copy(t, self.tensors[name])
+            ttnn.deallocate(t)
+        else:
+            self.tensors[name] = t
+
+    def free(self):
+        for t in self.tensors.values():
+            ttnn.deallocate(t)
+        self.tensors = {}
+        if self.qsa is not None:
+            self.qsa.free()
+            self.qsa = None
