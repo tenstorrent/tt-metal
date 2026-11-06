@@ -180,6 +180,7 @@ public:
     const manifest::PublishedChips& get_manifest_chips() const;
 
     // ============ Router Address Info ============
+    // Router L1 addresses the host zeroes before launch, each router_buffer_clear_size_words words long.
     std::vector<size_t> get_fabric_router_addresses_to_clear() const;
     std::pair<uint32_t, uint32_t> get_fabric_router_sync_address_and_status() const;
     std::optional<std::pair<uint32_t, EDMStatus>> get_fabric_router_ready_address_and_signal() const;
