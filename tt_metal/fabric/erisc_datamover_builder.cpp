@@ -737,10 +737,10 @@ FabricEriscDatamoverConfig::FabricEriscDatamoverConfig(
     if (this->arch == tt::ARCH::QUASAR) {
         // A Quasar hart has two command buffers: writes and atomics share 0 (WR_CMD_BUF), reads use 1.
         for (uint32_t i = 0; i < builder_config::num_max_receiver_channels; i++) {
-            this->receiver_channel_forwarding_data_cmd_buf_ids[i] = FabricEriscDatamoverConfig::WR_CMD_BUF;
+            this->receiver_channel_forwarding_data_cmd_buf_ids[i] = NocCmdBuf::WR_CMD_BUF;
         }
         for (uint32_t i = 0; i < builder_config::num_max_sender_channels; i++) {
-            this->sender_channel_ack_cmd_buf_ids[i] = FabricEriscDatamoverConfig::WR_CMD_BUF;
+            this->sender_channel_ack_cmd_buf_ids[i] = NocCmdBuf::WR_CMD_BUF;
         }
     }
     this->set_edm_noc_vcs(FabricEriscDatamoverConfig::DEFAULT_NOC_VC);
