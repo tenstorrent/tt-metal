@@ -2008,7 +2008,6 @@ def _sharded_softmax_case(device, case):
     "case, error",
     [
         ("row_major_causal_mask", "A causal mask needs TILE layout"),
-        ("batches_per_shard", "each input shard must lie within one batch"),
         ("width_shards", "every shard must hold whole rows"),
         ("block_shards", "every shard must hold whole rows"),
         ("width_sharded_causal_mask", "must be sharded like the input"),
@@ -2028,6 +2027,7 @@ def test_sharded_softmax_rejects_unsupported_geometry(device, expect_error, case
         "hw_dims_offset_grid",
         "hw_dims_multi_range",
         "batch_per_shard",
+        "batches_per_shard",
         "height_shards",
         "full_width_shard",
         "height_sharded_causal_mask",
