@@ -153,6 +153,7 @@ std::string_view topology_name(tt::tt_fabric::Topology topology) {
         case tt::tt_fabric::Topology::Ring: return "Ring";
         case tt::tt_fabric::Topology::Mesh: return "Mesh";
         case tt::tt_fabric::Topology::Torus: return "Torus";
+        case tt::tt_fabric::Topology::AllToAll: return "AllToAll";
     }
     return "Unknown";
 }

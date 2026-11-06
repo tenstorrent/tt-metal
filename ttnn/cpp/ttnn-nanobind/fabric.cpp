@@ -80,7 +80,8 @@ void bind_fabric_api(nb::module_& mod) {
         .value("FABRIC_2D_TORUS_X", tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_X)
         .value("FABRIC_2D_TORUS_Y", tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_Y)
         .value("CUSTOM", tt::tt_fabric::FabricConfig::CUSTOM)
-        .value("MGD_DEFAULT", tt::tt_fabric::FabricConfig::MGD_DEFAULT);
+        .value("MGD_DEFAULT", tt::tt_fabric::FabricConfig::MGD_DEFAULT)
+        .value("FABRIC_ALL_TO_ALL", tt::tt_fabric::FabricConfig::FABRIC_ALL_TO_ALL);
 
     nb::enum_<tt::tt_fabric::FabricType>(mod, "FabricType", nb::is_arithmetic())
         .value("MESH", tt::tt_fabric::FabricType::MESH)
