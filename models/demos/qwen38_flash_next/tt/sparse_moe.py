@@ -52,9 +52,21 @@ DISPATCH_FWD_VC_PAGES = 64
 # Fabric-2D combine: divisor on its forwarding region against the dense one (DRAM vs throughput; any value is
 # deadlock-free). 4, 8 and 16 run equally fast at the sizes above, so take the smallest region.
 COMBINE_FWD_REDUCTION = 16
-# The fabric-2D ops send a whole token (hidden 2560 bf16 = 5120 B) plus 64 B of forwarding metadata in one fabric
-# packet; the default 2D payload is 4352 B (4 bfp8 tiles). 8 bfp8 tiles; Blackhole allows up to 14.
-FABRIC2D_MAX_PAYLOAD_BYTES = 8 * 1088
+# Forwarding metadata the fabric-2D ops add to a token's (last) packet (dispatch_fabric2d FWD_EXTRA_BYTES,
+# combine_fabric2d FORWARDING_METADATA_SIZE in their kernel interfaces).
+FABRIC2D_FORWARDING_METADATA_BYTES = 64
+# Fabric payloads are sized in bfp8 tiles (32 x 32 bytes + 64 exponent bytes): the 2D default is 4 (4352 B), the
+# Blackhole router accepts up to 14 (15232 B; set_fabric_config rejects more when the mesh opens).
+BFP8_TILE_BYTES = 1088
+# The fabric-2D ops send a whole token (hidden 2560 bf16 = 5120 B) plus the forwarding metadata in one packet
+# (fabric2d_min_payload_bytes: 5184 B), more than the 4352 B default. 8 bfp8 tiles, the size measured on Galaxy.
+FABRIC2D_MAX_PAYLOAD_BYTES = 8 * BFP8_TILE_BYTES
+
+
+def fabric2d_min_payload_bytes(hidden):
+    """Smallest fabric payload that carries a bf16 token of `hidden` plus the fabric-2D forwarding metadata. Both ops
+    also check this against the fabric when they first run."""
+    return hidden * 2 + FABRIC2D_FORWARDING_METADATA_BYTES
 
 
 def fabric2d_router_config():
@@ -172,26 +184,56 @@ class SparseRoutedExperts:
             dtype=ttnn.uint32,
         )
         self.global_expert_ids = ttnn.squeeze(ttnn.squeeze(global_ids, 0), 0)
-        # dispatch_fabric2d's forwarding / staging buffers, allocated once for the largest token count seen so far
-        # (buffers for a larger count serve a smaller one); left to the op, every cached program would hold its own.
+        # dispatch_fabric2d's forwarding / staging buffers (left to the op, every cached program would hold its own).
+        # Allocated once and never moved: cached programs and captured traces keep their addresses. Buffers for a
+        # larger token count serve every smaller one (the op uses their first pages), so they are sized for
+        # cfg.sparse_max_tokens; per chip the staging buffer is one bf16 token per row token (~10 MB at 2048 tokens),
+        # the forwarding buffer's size does not depend on the token count.
         self.fabric2d_buffers = None
         self.fabric2d_buffer_tokens = 0
+        if cfg.sparse_fabric2d:
+            payload = ttnn.get_tt_fabric_max_payload_size_bytes()
+            if payload < fabric2d_min_payload_bytes(cfg.hidden):
+                raise ValueError(
+                    f"the fabric-2D dispatch / combine need a fabric payload of at least "
+                    f"{fabric2d_min_payload_bytes(cfg.hidden)} B, the mesh's is {payload} B: set the fabric config with "
+                    f"router_config=fabric2d_router_config() before opening the mesh"
+                )
+            if cfg.sparse_max_tokens is not None:
+                self._allocate_fabric2d_buffers(cfg.sparse_max_tokens)
+
+    def _allocate_fabric2d_buffers(self, n):
+        self.fabric2d_buffers = ttnn.experimental.deepseek_prefill.dispatch_fabric2d_buffers(
+            self.mesh,
+            emb_dim=self.cfg.hidden,
+            seq_len_per_chip=n,
+            cluster_axis=0,
+            num_links=NUM_LINKS,
+            fwd_vc_pages=DISPATCH_FWD_VC_PAGES,
+        )
+        self.fabric2d_buffer_tokens = n
+
+    def check_tokens(self, n):
+        """Refuses n tokens per row that the fabric-2D dispatch buffers were not allocated for: reallocating them
+        would move buffers that cached programs or a captured trace may still point at."""
+        if self.fabric2d_buffers is not None and n > self.fabric2d_buffer_tokens:
+            raise ValueError(
+                f"{n} tokens per row exceed the {self.fabric2d_buffer_tokens} the fabric-2D dispatch buffers were "
+                f"allocated for (MoEConfig.sparse_max_tokens)"
+            )
 
     def _dispatch_fabric2d_buffers(self, n):
-        if n > self.fabric2d_buffer_tokens:
-            if self.fabric2d_buffers is not None:
-                for buffer in self.fabric2d_buffers:
-                    ttnn.deallocate(buffer)
-            self.fabric2d_buffers = ttnn.experimental.deepseek_prefill.dispatch_fabric2d_buffers(
-                self.mesh,
-                emb_dim=self.cfg.hidden,
-                seq_len_per_chip=n,
-                cluster_axis=0,
-                num_links=NUM_LINKS,
-                fwd_vc_pages=DISPATCH_FWD_VC_PAGES,
-            )
-            self.fabric2d_buffer_tokens = n
+        if self.fabric2d_buffers is None:  # no sparse_max_tokens: sized by the first call
+            self._allocate_fabric2d_buffers(n)
+        self.check_tokens(n)
         return self.fabric2d_buffers
+
+    def deallocate(self):
+        """Frees this module's persistent device tensors (the expert weights belong to Qwen38MoE)."""
+        for tensor in (self.dispatch_table, self.global_expert_ids, *(self.fabric2d_buffers or ())):
+            ttnn.deallocate(tensor)
+        self.fabric2d_buffers = None
+        self.fabric2d_buffer_tokens = 0
 
     def supports(self, n):
         return takes_sparse_path(n, self.cfg.sparse_min_tokens)
@@ -221,7 +263,12 @@ class SparseRoutedExperts:
         buffer_rows = dispatch_buffer_rows(self.rows, n, k, epd)
         if cfg.sparse_fabric2d:
             forwarding_buffer, staging_buffer = self._dispatch_fabric2d_buffers(n)
-            x_in_dram = x.memory_config() == ttnn.DRAM_MEMORY_CONFIG
+            # The model's MoE input is already DRAM interleaved (ttnn's default); L1 or sharded inputs get a copy.
+            x_config = x.memory_config()
+            x_in_dram = (
+                x_config.buffer_type == ttnn.BufferType.DRAM
+                and x_config.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+            )
             x_dram = x if x_in_dram else ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG)
             dispatched, metadata = ops.dispatch_fabric2d(
                 ttnn.reshape(x_dram, (1, n, cfg.hidden)),

@@ -352,6 +352,62 @@ def test_sparse_fabric2d_matches_ring(mesh_device, n_experts, tokens):
     assert torch.equal(fabric2d, ring), f"max abs diff {(fabric2d.float() - ring.float()).abs().max()}"
 
 
+# Device trace region of the alternating-prefill test: one traced fabric-2D sparse MoE forward.
+MOE_TRACE_REGION_BYTES = 64 << 20
+
+
+@torch.no_grad()
+@parametrize_galaxy(fabric_router_config=fabric2d_router_config(), trace_region_size=MOE_TRACE_REGION_BYTES)
+def test_sparse_fabric2d_alternating_prefill_lengths(mesh_device, expect_error):
+    """Prefills of alternating length share the fabric-2D dispatch buffers allocated up front for the longest one
+    (MoEConfig.sparse_max_tokens): eager 2048 / 1024 / 2048-token passes and a traced 1024-token pass replayed after a
+    2048-token one all match the Ring transport bit for bit, the buffers never move, and a longer pass is refused."""
+    n_experts, short, long = 64, SPARSE_MIN_TOKENS_PER_ROW, 2 * SPARSE_MIN_TOKENS_PER_ROW
+    rows = mesh_device.shape[0]
+    cfg, hf_moe, ring_moe, _, _ = _setup(mesh_device, n_experts, SPARSE_MIN_TOKENS_PER_ROW, sparse_prefill=True)
+    state_dict = ref.state_dict(hf_moe)
+    fabric2d_cfg = dataclasses.replace(
+        _moe_config(cfg, n_experts, sparse_prefill=True, sparse_fabric2d=True), sparse_max_tokens=long
+    )
+    fabric2d_moe = Qwen38MoE(mesh_device, fabric2d_cfg, state_dict)
+    buffers = fabric2d_moe.sparse.fabric2d_buffers
+    assert buffers is not None, "sparse_max_tokens must allocate the dispatch buffers when the MoE is built"
+    addresses = [buffer.buffer_address() for buffer in buffers]
+
+    g = torch.Generator().manual_seed(7)
+    x = {n: torch.randn(rows, n, cfg.hidden_size, generator=g).to(torch.bfloat16) for n in (short, long)}
+    x_tt = {n: to_rows(mesh_device, x[n][:, None]) for n in x}
+    ring = {n: per_device(mesh_device, ring_moe.forward(x_tt[n])) for n in x}
+
+    for n in (long, short, long):
+        out = fabric2d_moe.forward(x_tt[n])
+        assert torch.equal(per_device(mesh_device, out), ring[n]), f"eager N={n}"
+        ttnn.deallocate(out)
+
+    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    traced = fabric2d_moe.forward(x_tt[short])
+    ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+    try:
+        out = fabric2d_moe.forward(x_tt[long])  # every program of this length is cached: no compile while traced
+        assert torch.equal(per_device(mesh_device, out), ring[long]), "eager N=long between trace replays"
+        ttnn.deallocate(out)
+        ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+        assert torch.equal(per_device(mesh_device, traced), ring[short]), "trace replay N=short after N=long"
+    finally:
+        ttnn.release_trace(mesh_device, trace_id)
+    ttnn.deallocate(traced)
+
+    assert fabric2d_moe.sparse.fabric2d_buffers is buffers
+    assert [buffer.buffer_address() for buffer in buffers] == addresses, "the dispatch buffers moved"
+
+    too_long = to_rows(mesh_device, torch.zeros(rows, 1, long + SPARSE_TOKEN_MULTIPLE, cfg.hidden_size))
+    with expect_error(ValueError, "sparse_max_tokens"):
+        fabric2d_moe.forward(too_long)
+    ttnn.deallocate(too_long)
+    for t in x_tt.values():
+        ttnn.deallocate(t)
+
+
 class _NoReads(dict):
     """A state dict that fails on any tensor lookup: proves the weights came from the device cache."""
 

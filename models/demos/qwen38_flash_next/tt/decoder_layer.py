@@ -71,6 +71,7 @@ class Qwen38FlashNextDecoderLayer:
         gdn_decode_fused=None,
         slot_users=None,
         async_tp_reducer=None,
+        max_tokens_per_row=None,
     ):
         """sd: this layer's HF weights relative to the layer (linear_attn.* or self_attn.*, mlp.*,
         attn_hyper_connection.*, mlp_hyper_connection.*, ple.*), e.g. args.checkpoint().layer(i).sub(f"layers.{i}.").
@@ -79,7 +80,8 @@ class Qwen38FlashNextDecoderLayer:
         indexer_cfg: QSA indexer config of an attention layer; defaults to the model's (tests lower the budget).
         slot_users: one user per chip with this many users per mesh row (the mesh's columns); None: one user per
         mesh row (the earlier layout).
-        gdn_decode_fused: GDN decode through the fused gdn_decode op; None takes args.gdn_decode_fused (default off)."""
+        gdn_decode_fused: GDN decode through the fused gdn_decode op; None takes args.gdn_decode_fused (default off).
+        max_tokens_per_row: most tokens per mesh row of one forward (MoEConfig.sparse_max_tokens)."""
         if (layer_idx in args.ple_layer_ids) != (ngram is not None):
             raise ValueError(
                 f"layer {layer_idx}: PLE layers are {args.ple_layer_ids}, n-gram embedding {'given' if ngram else 'missing'}"
@@ -170,7 +172,7 @@ class Qwen38FlashNextDecoderLayer:
         router_enabled = getattr(args, "moe_multicore_router", False) if multicore_router is None else multicore_router
         self.moe = Qwen38MoE(
             mesh,
-            MoEConfig.from_args(args, multicore_router=router_enabled),
+            MoEConfig.from_args(args, multicore_router=router_enabled, sparse_max_tokens=max_tokens_per_row),
             _sub(sd, "mlp"),
             cache_dir=None if cache_dir is None else cache_dir / "mlp",
             async_tp_reducer=async_tp_reducer,

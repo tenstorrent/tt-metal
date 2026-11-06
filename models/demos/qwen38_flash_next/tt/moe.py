@@ -140,6 +140,10 @@ class MoEConfig:
     # Sparse path only: dispatch / combine with the store-and-forward fabric-2D ops (dispatch_fabric2d /
     # combine_fabric2d), which relay each token one hop at a time around the column's ring.
     sparse_fabric2d: bool = False
+    # Most tokens per row a forward may take (the model's prefill pass: prefill_chunk per user, times the users of a
+    # row in the one-user-per-chip layout). With sparse_fabric2d the dispatch buffers are allocated for it when the
+    # MoE is built and never moved; None: allocated at the first sparse call for its token count.
+    sparse_max_tokens: int | None = None
 
     @classmethod
     def from_args(cls, args, **overrides):
@@ -615,8 +619,10 @@ class Qwen38MoE:
         return self.sparse is not None and self.sparse.supports(n)
 
     def forward(self, x):
-        indices, weights = self.route(x)
         sparse = self.uses_sparse_experts(x.shape[-2])
+        if sparse:
+            self.sparse.check_tokens(x.shape[-2])  # before any op, so a refused pass leaves nothing allocated
+        indices, weights = self.route(x)
         _log_path(x.shape[-2], self.cfg.sparse_prefill, sparse)
         if sparse:
             routed = self.sparse.routed_partial(x, indices, weights)
