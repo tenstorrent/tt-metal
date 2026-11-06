@@ -363,6 +363,68 @@ class Qwen38FlashNextDecoderLayer:
             if persistent_emb is None:
                 ttnn.deallocate(emb)
 
+    def _ple_split(self, h, row_ids, step):
+        """PLE term of a row-split prefill step (tt/row_split.py). row_ids [mesh rows, C]: each row's token ids; the
+        n-gram context and the conv history of each row come from the tokens / inputs just before its chunk."""
+        split = step.mesh_split
+        context = step.row_context(self.ngram.cfg.ngram_size - 1, self.ngram.cfg.eos_token_id)
+        emb, _ = self.ngram.forward(row_ids, previous_context=context)
+        if step.is_first:
+            if getattr(self, "_ple_carry", None) is not None:
+                ttnn.deallocate(self._ple_carry)
+            self._ple_carry = None
+        halos = []
+
+        def history(x_rm):
+            # The conv's L inputs before each row's chunk: row r - 1's last L (the carry on row 0).
+            n, ch = x_rm.shape[-2], x_rm.shape[-1]
+            L = self.ple.cfg.history_len
+            tail = ttnn.to_layout(ttnn.slice(x_rm, (0, 0, n - L, 0), (1, 1, n, ch)), ttnn.TILE_LAYOUT)
+            if self._ple_carry is None:  # sequence start: zeros before position 0
+                self._ple_carry = ttnn.zeros_like(tail)
+            halo, next_carry = split.halo(tail, self._ple_carry)
+            ttnn.deallocate(tail)
+            ttnn.deallocate(self._ple_carry)
+            self._ple_carry = next_carry
+            halos.append(ttnn.to_layout(halo, ttnn.ROW_MAJOR_LAYOUT))
+            ttnn.deallocate(halo)
+            return halos[-1]
+
+        # In the last step, next_history = the L conv inputs before position last_valid of each row's chunk; the row
+        # holding the prompt's last token has the decode history.
+        valid = step.last_valid if step.is_last else None
+        injection, next_history = self.ple.forward(
+            hyper_input=h, ngram_embeddings=emb, history=history, valid_len=valid
+        )
+        ttnn.deallocate(emb)
+        for t in halos:
+            ttnn.deallocate(t)
+        if step.is_last:
+            # The decode history in the format the PLE's decode expects (persistent TILE fp32 with the tiled conv,
+            # as Qwen38PLE._conv returns it; ROW_MAJOR otherwise).
+            window = (
+                next_history
+                if next_history.layout == ttnn.TILE_LAYOUT
+                else ttnn.to_layout(next_history, ttnn.TILE_LAYOUT)
+            )
+            picked = split.from_row(window, step.last_row)
+            if window is not next_history:
+                ttnn.deallocate(window)
+            if getattr(self.ple, "use_tiled_conv", False):
+                history = self.ple._to_tiled_fp32_history(picked)  # consumes picked if converted
+            else:
+                history = ttnn.to_layout(picked, ttnn.ROW_MAJOR_LAYOUT)
+                ttnn.deallocate(picked)
+            self.ple_state.keep_history(history)  # in place when the shape matches (a captured decode trace's address)
+            if self._ple_carry is not None:  # the last step's carry is not needed after the prompt
+                ttnn.deallocate(self._ple_carry)
+                self._ple_carry = None
+            self.ple_state.token_context = step.final_context(
+                self.ngram.cfg.ngram_size - 1, self.ngram.cfg.eos_token_id
+            )
+        ttnn.deallocate(next_history)
+        return injection
+
     def _attend(
         self,
         x,
@@ -377,7 +439,12 @@ class Qwen38FlashNextDecoderLayer:
         runtime_kv_positions=None,
         runtime_indexer_key_positions=None,
         runtime_indexer_block_positions=None,
+        split=None,
     ):
+        if split is not None:  # row-split prefill step
+            if self.is_linear:
+                return self.attention.forward_prefill_split(x, split)
+            return self.attention.forward_prefill_split(x, cos, sin, split)
         if self.is_linear:
             if mode == "prefill":  # continues from the previous chunk's state (start > 0) or from reset_state
                 return self.attention.forward_prefill(x, chunk_size=chunk_size, valid_len=valid_len, capture_state=True)
@@ -412,6 +479,7 @@ class Qwen38FlashNextDecoderLayer:
         slots=None,
         runtime_indexer_key_positions=None,
         runtime_indexer_block_positions=None,
+        split=None,
     ):
         """h [1, 1, N, 4H] (N = sequence length in prefill, users in decode) -> new residual [1, 1, N, 4H].
         cos / sin / position_tensor: RoPE tables (tt/rope.py) and decode positions (attention layers only).
@@ -422,8 +490,11 @@ class Qwen38FlashNextDecoderLayer:
         start: prefill position of the first of the N tokens (chunked prefill: chunks in order from 0 after
         reset_state, each continuing the GDN, attention and PLE state of the previous one; only the last chunk may
         be padded).
-        slots: one user per chip (tt/slots.py SlotPass); the other per-call arguments are then unused."""
+        slots: one user per chip (tt/slots.py SlotPass); the other per-call arguments are then unused.
+        split: a row-split prefill step (tt/row_split.py; mode "prefill"): N = the step's tokens per row, each mesh row
+        its own part of ONE prompt; ple_input_ids are the rows' token ids and cos / sin the rows' own positions."""
         assert mode in ("prefill", "decode"), mode
+        assert split is None or mode == "prefill", "row-split is a prefill mode"
         # The layer carries the full four-stream residual in and out.
         residual = (1, 1, h.shape[-2], self.args.hc_count * self.args.dim)
         assert tuple(h.shape) == residual, f"layer {self.layer_idx}: residual {tuple(h.shape)}, expected {residual}"
@@ -433,6 +504,8 @@ class Qwen38FlashNextDecoderLayer:
                 ple_out = self._ple_slots(h, slots)
             elif ple_input_ids is None:
                 raise ValueError(f"layer {self.layer_idx} is a PLE layer: ple_input_ids is required")
+            elif split is not None:
+                ple_out = self._ple_split(h, ple_input_ids, split)
             else:
                 ple_out = self._ple(
                     h,
@@ -460,6 +533,7 @@ class Qwen38FlashNextDecoderLayer:
                 runtime_kv_positions=runtime_kv_positions,
                 runtime_indexer_key_positions=runtime_indexer_key_positions,
                 runtime_indexer_block_positions=runtime_indexer_block_positions,
+                split=split,
             )
         ttnn.deallocate(x)
         if len(y.shape) == 3:  # GDN returns [1, N, H] on some paths

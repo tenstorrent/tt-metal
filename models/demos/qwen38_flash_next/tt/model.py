@@ -42,6 +42,7 @@ from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
 from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecoderLayer
 from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection, expand_streams
 from models.demos.qwen38_flash_next.tt.ngram_embedding import NGramConfig, Qwen38NGramEmbedding
+from models.demos.qwen38_flash_next.tt.row_split import RowSplitMesh, RowSplitStep, plan_row_split
 from models.demos.qwen38_flash_next.tt.slot_attention import PrefillChunk, decode_width
 from models.demos.qwen38_flash_next.tt.slots import (
     DecodeKeep,
@@ -189,6 +190,7 @@ class Qwen38FlashNextModel:
         # Tests set this: a program compiled while a decode trace exists (a warm key missing) raises instead of
         # being reported and repaired by releasing the traces.
         self.strict_warm_keys = False
+        self._row_split = None  # RowSplitMesh, built on the first prefill_row_split
 
     def reset_state(self):
         """New sequences on every row: clear the GDN / attention / PLE state of every layer."""
@@ -471,6 +473,104 @@ class Qwen38FlashNextModel:
             runtime_indexer_key_positions=inputs.runtime_indexer_key_positions,
             runtime_indexer_block_positions=inputs.runtime_indexer_block_positions,
         )
+
+    def prefill_one_prompt(self, tokens, min_split_tokens=None):
+        """Prefill ONE prompt on all mesh rows by the faster path -> host logits [vocab] of its last token; every row
+        then holds the prompt's state (decode the same token on every row).
+        - prompts longer than min_split_tokens: prefill_row_split (each row computes 1/rows of the tokens);
+        - shorter ones: prefill_copied (every row computes the whole prompt).
+        min_split_tokens: default prefill_chunk. Up to one prefill chunk the copied prefill is a single pass, and
+        untraced it is faster than the split's one step with its cross-row work (48 layers, Galaxy, 2026-11-06: 1K
+        tokens 1.8 s copied vs 2.3 s row-split); from two chunks on the split wins (4K: 1.5x, 8K: 3.0x, 32K: 6.0x)."""
+        tokens = torch.as_tensor(tokens).reshape(-1)
+        threshold = self.prefill_chunk if min_split_tokens is None else min_split_tokens
+        # The split pads its last step to rows * 128-token chunks; near max_seq_len that can be too far.
+        if tokens.numel() > threshold and self._row_split_plan(tokens.numel())[-1].end <= self.args.max_seq_len:
+            return self.prefill_row_split(tokens)
+        return self.prefill_copied(tokens)
+
+    def _row_split_plan(self, n):
+        """The row-split steps of an n-token prompt (row_split.plan_row_split with this model's QSA budget)."""
+        dense_limit = None
+        attention = [layer.attention for layer in self.layers if not layer.is_linear]
+        if attention:
+            dense_limit = attention[0].indexer.cfg.budget
+        return plan_row_split(n, self.rows, self.prefill_chunk, dense_limit=dense_limit)
+
+    def prefill_copied(self, tokens):
+        """Prefill ONE prompt with a copy on every mesh row (prefill(), right-padded to a multiple of PREFILL_CHUNK)
+        -> host logits [vocab] of its last token."""
+        tokens = torch.as_tensor(tokens).reshape(-1)
+        self._check_tokens(tokens, "prefill_copied")
+        n = tokens.numel()
+        t = -(-n // PREFILL_CHUNK) * PREFILL_CHUNK
+        padded = torch.zeros(t, dtype=torch.long)
+        padded[:n] = tokens
+        rows = padded[None].expand(self.rows, t).contiguous()
+        return self.prefill(rows, valid_len=n if n < t else None)[0]
+
+    def prefill_row_split(self, tokens):
+        """Prefill ONE prompt on all mesh rows together (tt/row_split.py): each row computes 1/rows of the tokens, and
+        every row ends with the whole prompt's state, as after prefill() with the prompt copied to every row. Decode
+        then continues as usual (the same token on every row).
+        tokens: host ids [n] (or [1, n]) -> host logits [vocab] of the prompt's last token."""
+        tokens = torch.as_tensor(tokens).reshape(-1)
+        self._check_tokens(tokens, "prefill_row_split")
+        assert self.slots is None, "prefill_row_split needs the one-user-per-row layout (slot_users=False)"
+        n = tokens.numel()
+        steps = self._row_split_plan(n)
+        end = steps[-1].end
+        assert (
+            end <= self.args.max_seq_len
+        ), f"row-split prefill to {end} positions > max_seq_len {self.args.max_seq_len}"
+        assert n < self.args.max_seq_len, f"prompt length {n} >= max_seq_len {self.args.max_seq_len}"
+        if self._row_split is None:
+            self._row_split = RowSplitMesh(self.mesh)
+        self.reset_state()
+        logits = None
+        for i, plan in enumerate(steps):
+            step = RowSplitStep(self._row_split, plan, n, is_first=i == 0, is_last=i == len(steps) - 1, tokens=tokens)
+            try:
+                h = self._prefill_split_step(step)
+                if step.is_last:
+                    v = step.last_valid
+                    last = ttnn.slice(h, (0, 0, v - 1, 0), (1, 1, v, h.shape[-1]))
+                    ttnn.deallocate(h)
+                    logits = self._logits(last)[step.last_row, -1]  # [rows, 1, vocab] -> the last token's row
+                    ttnn.deallocate(last)
+                else:
+                    ttnn.deallocate(h)
+            finally:
+                step.close()
+        self.position = n
+        return logits
+
+    def _prefill_split_step(self, step):
+        """One row-split step through every layer -> residual [1, 1, C, 4H] (row r: its chunk)."""
+        row_ids = step.row_ids()
+        rope = {}
+        if self.has_attention:
+            cos, sin = self.args.rope_tables.host(step.positions().reshape(-1))
+            shape = (self.rows, 1, step.chunk, self.args.rope_tables.dim)
+            rope["cos"] = self._row_split.put_rows(cos.reshape(shape), ttnn.bfloat16)
+            rope["sin"] = self._row_split.put_rows(sin.reshape(shape), ttnn.bfloat16)
+        try:
+            h = self._embed(row_ids)
+            for layer in self.layers:
+                out = layer.forward(
+                    h,
+                    mode="prefill",
+                    ple_input_ids=row_ids if layer.ple is not None else None,
+                    chunk_size=PREFILL_CHUNK,
+                    split=step,
+                    **rope,
+                )
+                ttnn.deallocate(h)
+                h = out
+            return h
+        finally:
+            for r in rope.values():
+                ttnn.deallocate(r)
 
     def decode(self, tokens):
         """One decode step on every row. tokens [rows] host ids (the token at self.position)

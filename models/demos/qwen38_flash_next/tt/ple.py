@@ -264,7 +264,8 @@ class Qwen38PLE:
     def _conv(self, x, history=None, valid_len=None, history_select=None):
         """Causal dilated depthwise conv, using TTNN slice/mul/add, no host roundtrip.
 
-        x: [1,1,N,C] TILE; history: [1,1,L,C] ROW_MAJOR or None.
+        x: [1,1,N,C] TILE; history: [1,1,L,C] ROW_MAJOR, None, or a callable x_rm -> history (row-split prefill;
+        the caller keeps ownership of what it returns).
         valid_len: real positions of x (the rest is right padding); the history ends at the last real one.
         history_select: optional one-hot [1,1,L,L+N] TILE per mesh row: the next history is those rows of
         [history | x] (a row whose sequence ends before N keeps the L inputs up to its end; a row that only waits
@@ -279,6 +280,9 @@ class Qwen38PLE:
 
         # Original convolution remains the reference/fallback path.
         x_rm = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
+        if callable(history):
+            # Row-split prefill: the history depends on this call's inputs (the previous mesh row's tail).
+            history = history(x_rm)
         if history is None:
             # Independent convolution history for each DP row.
             # Replicated only across the TP columns within that row.
