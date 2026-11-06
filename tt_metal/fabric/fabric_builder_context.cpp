@@ -102,7 +102,8 @@ CreditTransportPlan FabricBuilderContext::get_credit_transport_plan() const {
         .vc1_uses_counters = true,
         // VC2 has no completion register to fall back on -- the completed table stops at flat
         // position 8 and VC2's sender is position 9 -- so it rides counters wherever it exists.
-        .vc2_uses_counters = intermesh_vc_config_.requires_vc2};
+        .vc2_uses_counters = intermesh_vc_config_.requires_vc2,
+        .stream_registers_available = fabric_context_.get_hal().has_stream_registers()};
 }
 
 StreamAssignment FabricBuilderContext::compute_stream_assignment([[maybe_unused]] MeshId mesh_id) const {
