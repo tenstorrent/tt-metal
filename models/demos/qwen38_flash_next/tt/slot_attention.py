@@ -193,6 +193,33 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
         for t in (kept, tail, acc):
             ttnn.deallocate(t)
 
+    def _split_write_caches(self, k_all, block_k, step):
+        """Row-split prefill (Qwen38QSAIndexer.forward_prefill_split): the step's pooled block keys into every chip's
+        block cache (no token key cache here). On the last step, the running sum of the prompt's trailing partial block
+        (the raw token keys from block start n // ratio * ratio to n - 1; zero when n ends a block), which decode then
+        continues. Every chip gets the same: the caller makes sure no other slot is in use."""
+        c = self.cfg
+        n_blocks = step.plan.end // c.compress_ratio
+        assert n_blocks <= self._block_cache.shape[-2], f"prefill to {step.plan.end} tokens exceeds the block cache"
+        ttnn.fill_cache(self._block_cache, block_k, 0, update_idx=step.start // c.compress_ratio)
+        if not step.is_last:
+            return
+        first = step.n // c.compress_ratio * c.compress_ratio
+        tail = torch.zeros(1, 1, 1, k_all.shape[-2])
+        tail[..., first - step.start : step.n - step.start] = 1.0
+        tail_t = ttnn.from_torch(
+            tail,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+        )
+        acc = ttnn.matmul(tail_t, k_all, dtype=ttnn.float32, compute_kernel_config=COMPUTE_HIFI4)  # [1, 1, 1, D]
+        ttnn.deallocate(tail_t)
+        ttnn.copy(acc, self._acc)  # in place: a captured decode trace reads the sum there
+        ttnn.deallocate(acc)
+
     def _zero_slot(self):
         if getattr(self, "_slot", None) is None:
             self._slot = ttnn.zeros(
@@ -538,6 +565,54 @@ class Qwen38SlotAttention(TPAttention):
         ttnn.deallocate(gated)
         out = self._gather_row(ttnn.to_memory_config(y, ttnn.DRAM_MEMORY_CONFIG))
         ttnn.deallocate(y)
+        return out
+
+    def forward_prefill_split(self, x, cos, sin, step):
+        """One step of a row-split prefill of ONE user (tt/row_split.py, Qwen38FlashNextModel.prefill_slot_split).
+        x [1, 1, C, dim]: on mesh row r the step's tokens of row r (replicated over the row); cos / sin
+        [1, 1, C, rope_dim] at their positions (per row) -> [1, 1, C, dim], replicated over the row.
+
+        Every chip of row r runs the whole block for row r's tokens (the weights are whole on every chip), so the
+        output needs no row gather. The step's K / V of all rows are written to every chip's KV caches before any
+        chip attends, so each row's queries see the whole sequence up to themselves, and the user's own chip ends with
+        its complete caches. This overwrites every other slot's caches: the caller makes sure no other slot is in use.
+        """
+        self.reset_state()
+        tw, NH, NKV, HD = self.tw, self.NH, self.NKV, self.HD
+        N = x.shape[-2]
+        assert N == step.chunk, f"attention split prefill of {N} tokens, step chunk {step.chunk}"
+        indices = self.indexer.forward_prefill_split(x, cos, sin, step)
+        qg, kp, vp = self._qkv(x)
+        q, gate_flat, k, v = self._make_heads(qg, kp, vp, N)
+        L1 = ttnn.L1_MEMORY_CONFIG
+        q = ttnn.multiply(ttnn.rms_norm(q, epsilon=1e-6, memory_config=L1), tw["q_norm"], memory_config=L1)
+        k = ttnn.multiply(ttnn.rms_norm(k, epsilon=1e-6, memory_config=L1), tw["k_norm"], memory_config=L1)
+        q = apply_partial_rope_prefill(q, cos, sin, NH, self.rope_dim)
+        k = apply_partial_rope_prefill(k, cos, sin, NKV, self.rope_dim)
+        for g, cache in enumerate(self.kv_caches):
+            k_g = ttnn.slice(k, (0, g, 0, 0), (1, g + 1, N, HD))
+            v_g = ttnn.slice(v, (0, g, 0, 0), (1, g + 1, N, HD))
+            k_all = step.mesh_split.gather_rows(k_g, dim=2)  # [1, 1, rows * C, HD], positions step.start ..
+            v_all = step.mesh_split.gather_rows(v_g, dim=2)
+            for t in (k_g, v_g):
+                ttnn.deallocate(t)
+            cache.write(k_all, v_all, step.start)
+            ttnn.deallocate(k_all)
+            ttnn.deallocate(v_all)
+        ttnn.deallocate(k)
+        ttnn.deallocate(v)
+        attn = self._attend_groups(q, indices)
+        ttnn.deallocate(q)
+        ttnn.deallocate(indices)
+        attn = self._concat_heads(attn)
+        gated = ttnn.multiply(attn, ttnn.sigmoid(gate_flat, memory_config=L1), memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(attn)
+        ttnn.deallocate(gate_flat)
+        y = self._wo_proj(gated, tw["wo"])
+        ttnn.deallocate(gated)
+        out = ttnn.to_memory_config(y, ttnn.DRAM_MEMORY_CONFIG)
+        if out is not y:  # to_memory_config returns y itself when it is already in DRAM
+            ttnn.deallocate(y)
         return out
 
     def forward_decode_slots(self, x_row, cos, sin, rows, positions, active, qsa=None):

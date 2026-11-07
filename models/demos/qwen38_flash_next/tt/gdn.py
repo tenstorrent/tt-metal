@@ -212,6 +212,20 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         ttnn.deallocate(keep)
         self._put_user(user)
 
+    def begin_split_user(self, user):
+        """A row-split prefill of a new user in column `user` (Qwen38FlashNextModel.prefill_slot_split): point the
+        state attributes at B = 1 copies of the user's rows (_take_user) and start them from zeros. The split leaves
+        the same state on every mesh row; end_split_user writes it back into the user's rows of every row's batch."""
+        self._take_user(user)
+        for buf in [self.rec_state, self.conv_carry, *self.conv_states]:
+            zero = ttnn.zeros_like(buf)
+            ttnn.copy(zero, buf)
+            ttnn.deallocate(zero)
+
+    def end_split_user(self, user):
+        """After the last row-split step: the user's state back into the batch (_put_user)."""
+        self._put_user(user)
+
     def forward_prefill_rows(self, x, user, row_valid, chunk_size=128):
         """Prefill chunk of this user on every mesh row: x [1, 1, T, dim], row_valid int [rows] (valid tokens of
         the chunk on each row; 0 = the row keeps its state). Returns the GDN output [1, 1, T, dim] (rows past their

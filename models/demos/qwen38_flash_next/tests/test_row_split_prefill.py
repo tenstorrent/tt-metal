@@ -123,7 +123,7 @@ class _SelectorModel:
     """The attributes prefill_one_prompt reads, with the two prefill paths recorded instead of run."""
 
     rows = ROWS
-    prefill_chunk = 2048
+    prefill_chunk = split_chunk = 2048
 
     def __init__(self, budget, max_seq_len=1 << 17, slots=None):
         from types import SimpleNamespace

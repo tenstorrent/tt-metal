@@ -209,6 +209,28 @@ class Qwen38FlashNextDecoderLayer:
                 ttnn.deallocate(kept)
                 self._put_history(c)
 
+    def begin_slot_split(self, c):
+        """A row-split prefill of a new user in column c (Qwen38FlashNextModel.prefill_slot_split): its GDN state starts
+        from zeros, and the PLE runs on the one-user-per-row state (ple_state) until end_slot_split moves it into the
+        user's slot."""
+        if self.is_linear:
+            self.attention.begin_split_user(c)
+        if self.ple is not None:
+            self.ple_state.reset(self.ngram.cfg.eos_token_id)
+
+    def end_slot_split(self, c):
+        """After the last row-split step: the GDN state, the n-gram context and the PLE conv history into column c's
+        slot (every mesh row gets the same; the user's own row is the one that decodes)."""
+        if self.is_linear:
+            self.attention.end_split_user(c)
+        if self.ple is not None:
+            state = self.ple_states[c]
+            state.token_context = self.ple_state.token_context.clone()
+            if state.conv_history is not None:
+                ttnn.deallocate(state.conv_history)
+            state.conv_history, self.ple_state.conv_history = self.ple_state.conv_history, None
+            self._put_history(c)  # consumes it
+
     def _take_history(self, c):
         """User c's conv history out of ple_history, as its PLEUserState's [1, 1, L, C] (a copy)."""
         h = self.ple_history

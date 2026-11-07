@@ -22,6 +22,8 @@ from models.demos.qwen38_flash_next.tt.slots import SlotTable
 ROWS, COLS = MESH_SHAPE
 VOCAB = 64
 ONE_M = 1 << 20
+SPLIT_LIMIT = 10_000  # RecordingModel.split_fits: longer prompts do not fit the split's padded steps
+LONG = 2049  # just above the default split_min_tokens (PREFILL_CHUNK_TOKENS)
 
 
 class RecordingModel:
@@ -33,7 +35,7 @@ class RecordingModel:
         self.prefill_chunk = prefill_chunk
         self.args = SimpleNamespace(max_seq_len=max_seq_len)
         self.slots = SlotTable(ROWS, COLS)
-        self.prefills, self.decodes = [], []
+        self.prefills, self.decodes, self.splits = [], [], []
 
     def prefill_slots(self, prompts):
         self.prefills.append({s: p.clone() for s, p in prompts.items()})
@@ -41,6 +43,17 @@ class RecordingModel:
         for s, p in prompts.items():
             self.slots.position[self.slots.chip(s)] = p.numel()
         return {s: torch.nn.functional.one_hot(torch.tensor(s), VOCAB).float() for s in prompts}
+
+    def prefill_slot_split(self, slot, tokens):
+        self.splits.append((slot, tokens.clone()))
+        for s in range(self.slots.n_slots):
+            self.slots.free(s)
+        self.slots.start([slot])
+        self.slots.position[self.slots.chip(slot)] = tokens.numel()
+        return torch.nn.functional.one_hot(torch.tensor(slot), VOCAB).float()
+
+    def split_fits(self, n):
+        return n <= SPLIT_LIMIT
 
     def decode_slots(self, tokens, active):
         self.decodes.append((tokens.clone(), active.clone()))
@@ -81,7 +94,7 @@ def traced(monkeypatch):
     return Qwen38FlashNextForCausalLM(RecordingModel(), per_lane=COLS)
 
 
-def _prefill(wrapper, prompts, slots):
+def _prefill(wrapper, prompts, slots, occupied_slots=None):
     """prompts: lists of token ids; vLLM right-pads the batch to its longest prompt."""
     tokens = torch.zeros(len(prompts), max(map(len, prompts)), dtype=torch.int32)
     for i, p in enumerate(prompts):
@@ -93,6 +106,7 @@ def _prefill(wrapper, prompts, slots):
         prompt_lens=[len(p) for p in prompts],
         start_pos=torch.zeros(len(prompts), dtype=torch.int32),
         empty_slots=slots,
+        occupied_slots=occupied_slots,
     )
 
 
@@ -258,6 +272,7 @@ def test_capabilities_declare_what_is_implemented():
     caps = dict(Qwen38FlashNextForCausalLM.model_capabilities)
     assert caps.pop("supports_tt_lane_dp") is True
     assert caps.pop("supports_model_owned_rope_deltas") is True
+    assert caps.pop("accepts_prefill_occupied_slots") is True
     assert caps and not any(caps.values()), caps
 
 
@@ -327,3 +342,36 @@ def test_initialize_passes_the_served_config_to_the_model_args(monkeypatch):
     assert seen["hf_config"] is hf_config and seen["slot_users"] is True
     assert seen["max_seq_len"] == ONE_M and seen["max_batch_size"] == 1
     assert wrapper.per_lane == 4
+
+
+def test_one_long_request_alone_takes_the_row_split(wrapper):
+    """Concurrency 1: no other slot in use, longer than split_min_tokens -> prefill_slot_split in its slot."""
+    out = _prefill(wrapper, [list(range(LONG))], slots=[5], occupied_slots=[])
+    model = wrapper.model
+    assert not model.prefills and len(model.splits) == 1
+    slot, tokens = model.splits[0]
+    assert slot == wrapper._chip_slot(5) and tokens.tolist() == list(range(LONG))
+    assert out.shape == (1, 1, VOCAB) and int(out[0, 0].argmax()) == slot
+
+
+@pytest.mark.parametrize(
+    "prompts, slots, occupied, why",
+    [
+        ([list(range(LONG))], [5], None, "occupancy unknown"),
+        ([list(range(LONG))], [5], [0], "another request in flight"),
+        ([list(range(LONG)), list(range(LONG))], [5, 6], [], "two new requests"),
+        ([list(range(2048))], [5], [], "not above split_min_tokens"),
+        ([list(range(SPLIT_LIMIT + 1))], [5], [], "the split's padded steps do not fit"),
+    ],
+)
+def test_other_prefills_keep_the_slot_prefill(wrapper, prompts, slots, occupied, why):
+    _prefill(wrapper, prompts, slots, occupied_slots=occupied)
+    assert not wrapper.model.splits, why
+    assert len(wrapper.model.prefills) == 1, why
+
+
+def test_row_split_can_be_turned_off(monkeypatch):
+    monkeypatch.setenv("QWEN38_ROW_SPLIT", "0")
+    wrapper = Qwen38FlashNextForCausalLM(RecordingModel(), per_lane=COLS)
+    _prefill(wrapper, [list(range(LONG))], slots=[5], occupied_slots=[])
+    assert not wrapper.model.splits and len(wrapper.model.prefills) == 1
