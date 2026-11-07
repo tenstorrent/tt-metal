@@ -245,13 +245,10 @@ def test_moe_router_selects_hf_experts(mesh_device, n_experts, tokens, multicore
 
 @torch.no_grad()
 @parametrize_galaxy()
-@pytest.mark.parametrize("fused_shared_expert", FUSED_SHARED_CASES)
 @pytest.mark.parametrize("multicore_router", ROUTER_CASES)
 @pytest.mark.parametrize("n_experts,tokens", MOE_CASES)
-def test_moe_block_matches_hf(mesh_device, n_experts, tokens, multicore_router, fused_shared_expert):
-    cfg, hf_moe, moe, x, x_tt = _setup(
-        mesh_device, n_experts, tokens, multicore_router=multicore_router, fused_shared_expert=fused_shared_expert
-    )
+def test_moe_block_matches_hf(mesh_device, n_experts, tokens, multicore_router):
+    cfg, hf_moe, moe, x, x_tt = _setup(mesh_device, n_experts, tokens, multicore_router=multicore_router)
     idx_tt, _ = moe.route(x_tt)
     idx = per_device(mesh_device, ttnn.typecast(idx_tt, ttnn.uint32)).long()
     out = per_device(mesh_device, moe.forward(x_tt))  # [rows, cols, N, H]
@@ -263,7 +260,7 @@ def test_moe_block_matches_hf(mesh_device, n_experts, tokens, multicore_router, 
 
 @torch.no_grad()
 @parametrize_galaxy()
-@pytest.mark.parametrize("tokens", [1, 32, 128], ids=["decode", "decode32", "prefill128"])
+@pytest.mark.parametrize("tokens", [1, 32, 128, 2048], ids=["decode", "decode32", "prefill128", "prefill2048"])
 def test_fused_shared_expert_matches_composed(mesh_device, tokens):
     """Shared expert as one linear over [gate | up | scale | 0], sliced, vs the three separate linears: every chip's
     own TP partial, same weights and input."""
