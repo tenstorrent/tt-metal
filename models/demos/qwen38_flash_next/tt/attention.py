@@ -127,6 +127,45 @@ class Qwen38Attention(TPAttention):
         ttnn.deallocate(gated)
         return tpc.tp_all_reduce(partial, self.mesh, self.tt_ccl, self.args)
 
+    def forward_prefill_split(self, x, cos_tt, sin_tt, step):
+        """One step of a row-split prefill (tt/row_split.py). x [1, 1, C, dim]: on mesh row r the step's tokens of row
+        r; cos / sin [1, 1, C, rope_dim] at their positions (per row) -> [1, 1, C, dim] like forward_prefill. The
+        step's K / V of all rows are written to every row's KV cache before any row attends, so each row's queries see
+        the whole sequence up to themselves."""
+        tw, NH, NKV = self.tw, self.NH, self.NKV
+        S = x.shape[-2]
+        if self.kv_cache is None:
+            self.reset_state()
+        indices = self.indexer.forward_prefill_split(x, cos_tt, sin_tt, step)
+
+        qg, kp, vp = self._qkv(x)
+        q, gate_flat, k, v = self._make_heads(qg, kp, vp, S)
+        L1 = ttnn.L1_MEMORY_CONFIG
+        q = ttnn.multiply(ttnn.rms_norm(q, epsilon=1e-6, memory_config=L1), tw["q_norm"], memory_config=L1)
+        k = ttnn.multiply(ttnn.rms_norm(k, epsilon=1e-6, memory_config=L1), tw["k_norm"], memory_config=L1)
+        q = apply_partial_rope_prefill(q, cos_tt, sin_tt, NH, self.rope_dim)
+        k = apply_partial_rope_prefill(k, cos_tt, sin_tt, NKV, self.rope_dim)
+
+        gathered = []
+        for t in (k, v):  # [1, 1, C, HD] (one KV head) -> [1, 1, rows * C, HD], positions step.start .. end - 1
+            gathered.append(step.mesh_split.gather_rows(t, dim=2))  # output in DRAM
+            ttnn.deallocate(t)
+        k_all, v_all = gathered
+        self.kv_cache.write(k_all, v_all, step.start)  # positions step.start .. step.plan.end - 1
+        ttnn.deallocate(k_all)
+        ttnn.deallocate(v_all)
+        attn = self._attend(q, indices, step.plan.end)
+        ttnn.deallocate(q)
+        ttnn.deallocate(indices)
+
+        attn = self._concat_heads(attn)
+        gated = ttnn.multiply(attn, ttnn.sigmoid(gate_flat, memory_config=L1), memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(attn)
+        ttnn.deallocate(gate_flat)
+        partial = self._wo_proj(gated, tw["wo"])
+        ttnn.deallocate(gated)
+        return tpc.tp_all_reduce(partial, self.mesh, self.tt_ccl, self.args)
+
     def forward_decode(self, x, cur_pos_tt, cos_tt, sin_tt, page_table=None, pos=None):
         """One decode step with QSA. x [1,1,B,dim] replicated on the row; cos / sin as for
         TPAttention.forward_decode. One user per mesh row (B = 1): the indexer keeps one sequence.

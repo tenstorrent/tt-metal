@@ -42,10 +42,17 @@ from contextlib import contextmanager
 import torch
 
 import ttnn
+from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.demos.blackhole.qwen36.tt.gdn import fused_chunk
 from models.demos.blackhole.qwen36.tt.gdn import tp as qwen36_gdn
 from models.demos.blackhole.qwen36.tt.gdn.tp import TPGatedDeltaNet
+from models.demos.qwen38_flash_next.tt.row_split import ROW_ALIGN
 from models.demos.qwen38_flash_next.tt.slots import per_chip
+
+# Row-split prefill scan: fp32 state matmuls, fp32 accumulation.
+_SCAN_COMPUTE = ttnn.types.BlackholeComputeKernelConfig(
+    math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
+)
 
 
 def softplus_add_fp32(a, bias):
@@ -276,6 +283,190 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         per_device = values[:, None].expand(values.shape[0], cols, *values.shape[1:]).contiguous()
         t = per_chip(self.mesh, per_device, dtype, layout=ttnn.TILE_LAYOUT)  # [1, 1, *shape]
         return ttnn.reshape(t, (1, *values.shape[1:])) if values.dim() > 1 else t
+
+    # ---- Row-split prefill (one prompt on all mesh rows, tt/row_split.py) ----
+
+    def forward_prefill_split(self, x, step):
+        """One step of a row-split prefill. x [1, 1, C, dim]: on mesh row r the step's tokens of row r (row_split.py);
+        -> [1, 1, C, dim] like forward_prefill. Continues the recurrent state of the previous step (identical on every
+        row) and leaves the state after the step's last real token on every row; after the last step the conv window
+        is set for decode."""
+        with _fp32_g_gate():
+            return self._forward_prefill_split(x, step)
+
+    def _forward_prefill_split(self, x, step):
+        from models.demos.blackhole.qwen36.tt.gdn.fused_chunk import chunk_gated_delta_rule_fused_adapter
+
+        tw, Nk, Nv, Dk, Dv = self.tw, self.Nk, self.Nv, self.Dk, self.Dv
+        split, rows = step.mesh_split, step.rows
+        _dram = ttnn.DRAM_MEMORY_CONFIG
+        if len(x.shape) == 4:
+            x = ttnn.reshape(x, (1, x.shape[-2], x.shape[-1]))
+        T, D, K1 = x.shape[1], self.qkv_dim_tp, self.K - 1
+        assert T == step.chunk, f"GDN split prefill of {T} tokens, step chunk {step.chunk}"
+        assert Dk == Dv, f"the scan's identity state needs Dk == Dv, got {Dk}, {Dv}"
+        if self.rec_state is None or self.conv_carry is None:
+            self.reset_state()
+        assert (
+            self.rec_state.dtype == ttnn.float32
+        ), "row-split prefill needs the fp32 GDN state (unset QWEN35_GDN_STATE_BF16)"
+        if step.is_first:
+            # A new sequence: reset_state zeroed rec_state; the conv halo before position 0 is zeros.
+            if getattr(self, "_split_carry", None) is not None:
+                ttnn.deallocate(self._split_carry)
+            self._split_carry = ttnn.zeros(
+                (1, 1, K1, D), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.mesh, memory_config=_dram
+            )
+
+        qkv, z, a, b = self._project_qkvzab(x, T, out_mc=ttnn.L1_MEMORY_CONFIG)
+
+        # Conv halo: the K-1 conv inputs before each row's chunk (row r - 1's last ones; the carry on row 0).
+        tail = ttnn.slice(qkv, (0, T - K1, 0), (1, T, D), memory_config=_dram)
+        halo4, next_carry = split.halo(ttnn.reshape(tail, (1, 1, K1, D)), self._split_carry)
+        ttnn.deallocate(tail)
+        ttnn.deallocate(self._split_carry)
+        self._split_carry = next_carry
+        halo = ttnn.reshape(halo4, (1, K1, D))
+        decode_window = None
+        if step.is_last:
+            # Decode conv window: the last K-1 real conv inputs, from the row holding the prompt's last token.
+            # (no to_memory_config copy of qkv: when qkv is already in DRAM it returns qkv itself)
+            joined = ttnn.concat([halo, qkv], dim=1, memory_config=_dram)
+            last = step.last_valid  # joined rows last .. last + K-1 = the K-1 inputs before position `last`
+            window = ttnn.slice(joined, (0, last, 0), (1, last + K1, D), memory_config=_dram)
+            ttnn.deallocate(joined)
+            decode_window = ttnn.reshape(split.from_row(ttnn.reshape(window, (1, 1, K1, D)), step.last_row), (1, K1, D))
+            ttnn.deallocate(window)
+        conv, conv_new_state = self._conv1d_prefill(qkv, T, halo)
+        ttnn.deallocate(conv_new_state)
+        ttnn.deallocate(qkv)
+        ttnn.deallocate(halo)
+
+        kd = self.key_dim_tp
+        q = ttnn.slice(conv, (0, 0, 0), (1, T, kd))
+        k = ttnn.slice(conv, (0, 0, kd), (1, T, 2 * kd))
+        v = ttnn.slice(conv, (0, 0, 2 * kd), (1, T, self.qkv_dim_tp))
+        ttnn.deallocate(conv)
+        beta = ttnn.reshape(ttnn.sigmoid(b), (1, T, Nv))
+        ttnn.deallocate(b)
+        g = ttnn.reshape(ttnn.multiply(tw["neg_exp_A"], qwen36_gdn._softplus_add(a, tw["dt_bias"])), (1, T, Nv))
+        ttnn.deallocate(a)
+        mask = step.token_mask()
+        if mask is not None:
+            # Padding: beta = g = 0 makes a token an identity state update, so the state stops at the last real token.
+            masked_beta = ttnn.multiply(beta, mask, memory_config=_dram)
+            masked_g = ttnn.multiply(g, mask, memory_config=_dram)
+            ttnn.deallocate(beta)
+            ttnn.deallocate(g)
+            beta, g = masked_beta, masked_g
+
+        common = dict(
+            chunk_size=ROW_ALIGN,  # the GDN chunk op's chunk; every row's chunk is a multiple of it
+            scale=self.scale,
+            device=self.mesh,
+            cached_masks=self.chunk_seq_masks,
+            valid_len=None,
+            qkv_head_dims=(Nk, Dk, Nv, Dv),
+            return_o_bh=self._gdn_fuse_out,
+            const_tiles=self._fused_const_tiles,
+        )
+        # Pass 1: this row's segment from a zero state -> local output o0 and B (the segment's state from zero).
+        o0, b_seg = chunk_gated_delta_rule_fused_adapter(q, k, v, beta, g, initial_state=None, **common)
+        zero_v = ttnn.zeros_like(v)
+        ttnn.deallocate(v)
+        # Pass 2: from the identity state with v = 0 -> A (the segment's state transition).
+        unused, a_seg = chunk_gated_delta_rule_fused_adapter(
+            q, k, zero_v, beta, g, initial_state=split.identity_state(Nv, Dk), **common
+        )
+        ttnn.deallocate(unused)
+        a_all = split.gather_rows(a_seg, dim=0)  # [rows, Nv, Dk, Dv], row order
+        b_all = split.gather_rows(b_seg, dim=0)
+        ttnn.deallocate(a_seg)
+        ttnn.deallocate(b_seg)
+
+        # Scan over the rows (identical on every row): S_0 = carried state, S_j = A_{j-1} S_{j-1} + B_{j-1}.
+        def seg(t, j):
+            return ttnn.slice(t, (j, 0, 0, 0), (j + 1, Nv, Dk, Dv), memory_config=_dram)
+
+        def advance(s, j):
+            a_j, b_j = seg(a_all, j), seg(b_all, j)
+            moved = ttnn.matmul(a_j, s, dtype=ttnn.float32, compute_kernel_config=_SCAN_COMPUTE, memory_config=_dram)
+            out = ttnn.add(moved, b_j, dtype=ttnn.float32, memory_config=_dram)
+            for t in (a_j, b_j, moved):
+                ttnn.deallocate(t)
+            return out
+
+        starts = [self.rec_state]
+        for j in range(1, rows):
+            starts.append(advance(starts[-1], j - 1))
+        final = advance(starts[-1], rows - 1)
+        start_state = split.pick(starts)
+        for s in starts[1:]:
+            ttnn.deallocate(s)
+        ttnn.deallocate(a_all)
+        ttnn.deallocate(b_all)
+
+        # Pass 3: the contribution of the true start state (v = 0), added to the local output.
+        correction, unused_state = chunk_gated_delta_rule_fused_adapter(
+            q, k, zero_v, beta, g, initial_state=start_state, **common
+        )
+        ttnn.deallocate(unused_state)
+        o = ttnn.add(o0, correction)
+        for t in (o0, correction, q, k, zero_v, beta, g, start_state):
+            ttnn.deallocate(t)
+
+        ttnn.copy(final, self.rec_state)
+        ttnn.deallocate(final)
+        if step.is_last:
+            ttnn.deallocate(self._split_carry)
+            self._split_carry = None
+        if decode_window is not None:
+            self._set_decode_conv_window(decode_window)
+            ttnn.deallocate(decode_window)
+        return self._prefill_output(o, z, T)
+
+    def _set_decode_conv_window(self, window):
+        """conv_states[1..K-1] = window [1, K-1, D] (the last K-1 real conv inputs), conv_states[0] = 0 (as
+        forward_prefill's capture_state)."""
+        B, D = 1, self.qkv_dim_tp
+        if self.conv_states is None:
+            self.reset_state()
+        ttnn.copy(self._zero_conv0, self.conv_states[0])
+        for j in range(self.K - 1):
+            src = ttnn.reshape(ttnn.slice(window, (0, j, 0), (1, j + 1, D)), (1, B, D))
+            ttnn.copy(src, self.conv_states[j + 1])
+        ttnn.copy(window, self.conv_carry)
+
+    def _prefill_output(self, o, z, T):
+        """Recurrence output o -> block output [1, 1, T, dim]: gated RMSNorm, out projection, TP reduction (the tail of
+        qwen36 TPGatedDeltaNet.forward_prefill, single-sequence path)."""
+        tw, Nv, Dv = self.tw, self.Nv, self.Dv
+        _L1 = ttnn.L1_MEMORY_CONFIG
+        if self._gdn_fuse_out:
+            n = ttnn.rms_norm(o, weight=tw["norm_w"], epsilon=1e-6, memory_config=_L1)
+            ttnn.deallocate(o)
+            n = ttnn.reshape(n, (1, Nv, T, Dv))
+            n = ttnn.experimental.nlp_concat_heads(n, memory_config=_L1)
+            out_f = ttnn.reshape(n, (1, T, self.value_dim_tp))
+        else:
+            out_n = ttnn.rms_norm(o, weight=tw["norm_w"], epsilon=1e-6, memory_config=_L1)
+            ttnn.deallocate(o)
+            out_f = ttnn.reshape(out_n, (1, T, self.value_dim_tp), memory_config=_L1)
+            ttnn.deallocate(out_n)
+        gated = qwen36_gdn._gate_mul(out_f, z, ttnn.DRAM_MEMORY_CONFIG, gate=self.out_gate)
+        ttnn.deallocate(out_f)
+        ttnn.deallocate(z)
+        if self._fuse_out_mmrs_prefill:
+            x_out = ttnn.reshape(gated, (1, 1, T, gated.shape[-1]))
+            out = tpc.matmul_reduce_scatter_prefill(
+                x_out, tw["out"], self.tt_ccl, self.cfg, self.args.ccl_topology(), self.args.tp, ttnn.float32
+            )
+            ttnn.deallocate(gated)
+            return out
+        partial = self._row_proj(gated, tw["out"])
+        ttnn.deallocate(gated)
+        partial = ttnn.reshape(partial, (1, 1, T, partial.shape[-1]))
+        return tpc.tp_all_reduce(partial, self.mesh, self.tt_ccl, self.args)
 
 
 @contextmanager
