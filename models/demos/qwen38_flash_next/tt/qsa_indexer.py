@@ -222,6 +222,12 @@ class Qwen38QSAIndexer:
         lengths); decode passes False, as every step has a new position, and frees them."""
         positions = range(positions.start + self._rope_offset, positions.stop + self._rope_offset, positions.step)
         key = (positions.start, positions.stop, positions.step)
+        # TEN-64: allow explicitly prepared RoPE tensors during trace
+        # capture, including the non-caching block-key path.
+        trace_rope = getattr(self, "_prepared_trace_rope", {})
+        if key in trace_rope:
+            return trace_rope[key]
+
         if cache and key in self._rope:
             self._rope.move_to_end(key)
             return self._rope[key]
@@ -294,8 +300,16 @@ class Qwen38QSAIndexer:
         out = apply_partial_rope_prefill(normed, cos, sin, 1, c.rope_dim)
         ttnn.deallocate(normed)
         if not cache_rope:
-            ttnn.deallocate(cos)
-            ttnn.deallocate(sin)
+            positions = range(
+                start + self._rope_offset,
+                start + T + self._rope_offset,
+                c.compress_ratio,
+            )
+            key = (positions.start, positions.stop, positions.step)
+            borrowed = key in getattr(self, "_prepared_trace_rope", {})
+            if not borrowed:
+                ttnn.deallocate(cos)
+                ttnn.deallocate(sin)
         return out
 
     def _block_scores(self, q, block_k):
@@ -363,7 +377,17 @@ class Qwen38QSAIndexer:
         ttnn.deallocate(block_tokens)
         return out
 
-    def forward_prefill(self, x, cos, sin, valid_len=None, start=0, rope_offset=0):
+    def forward_prefill(
+        self,
+        x,
+        cos,
+        sin,
+        valid_len=None,
+        start=0,
+        rope_offset=0,
+        runtime_key_positions=None,
+        runtime_block_positions=None,
+    ):
         """x [1, 1, T, H] TILE: the tokens at positions start .. start + T - 1; cos/sin [1, 1, T, rope_dim] (the
         attention's prefill tables at those positions) -> index rows uint32 [1, 1, T, index_width] (module docstring).
         After reset_state it also fills the key caches for decode.
@@ -402,9 +426,18 @@ class Qwen38QSAIndexer:
         T_pad = -(-T // align) * align
         if T_pad != T:
             x, cos, sin = (ttnn.pad(t, ((0, 0), (0, 0), (0, T_pad - T), (0, 0)), value=0.0) for t in (x, cos, sin))
-        return self._forward_aligned(x, cos, sin, start, T, sparse)
+        return self._forward_aligned(
+            x,
+            cos,
+            sin,
+            start,
+            T,
+            sparse,
+            runtime_key_positions=runtime_key_positions,
+            runtime_block_positions=runtime_block_positions,
+        )
 
-    def _forward_aligned(self, x, cos, sin, start, T, sparse):
+    def _forward_aligned(self, x, cos, sin, start, T, sparse, runtime_key_positions=None, runtime_block_positions=None):
         """x / cos / sin padded to T_pad rows; T real queries from position start -> index rows
         [1, 1, T, index_width]."""
         c = self.cfg
@@ -413,7 +446,14 @@ class Qwen38QSAIndexer:
         q_raw, k = self._project(x)
         block_k = self._block_keys(k, start=start, cache_rope=start == 0)
         if self._block_cache is not None:
-            self._write_prefill_caches(k, block_k, start, end)
+            self._write_prefill_caches(
+                k,
+                block_k,
+                start,
+                end,
+                runtime_key_positions=runtime_key_positions,
+                runtime_block_positions=runtime_block_positions,
+            )
         ttnn.deallocate(k)
         if not sparse:
             ttnn.deallocate(q_raw)
@@ -443,13 +483,63 @@ class Qwen38QSAIndexer:
         ttnn.deallocate(sparse_rows)
         return out
 
-    def _write_prefill_caches(self, k, block_k, start, end):
+    def prepare_runtime_cache_writes(self):
+        if getattr(self, "_runtime_key_slot", None) is not None:
+            return
+
+        def allocate():
+            return ttnn.zeros(
+                (1, 1, 1, 1),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.mesh,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+
+        self._runtime_key_slot = allocate()
+        self._runtime_block_slot = allocate()
+
+    def _write_prefill_caches(self, k, block_k, start, end, runtime_key_positions=None, runtime_block_positions=None):
         """A prefill chunk's token keys k [1, 1, T_pad, head_dim] and pooled block keys into the decode caches, from
         position start. Padding rows past the real tokens are overwritten by the next chunk or decode before any
         query sees them."""
         assert end <= self._key_cache.shape[-2], f"prefill to {end} tokens exceeds the reset_state length"
-        ttnn.fill_cache(self._key_cache, k, 0, update_idx=start)
-        ttnn.fill_cache(self._block_cache, block_k, 0, update_idx=start // self.cfg.compress_ratio)
+        if runtime_key_positions is None and runtime_block_positions is None:
+            ttnn.fill_cache(self._key_cache, k, 0, update_idx=start)
+            ttnn.fill_cache(
+                self._block_cache,
+                block_k,
+                0,
+                update_idx=start // self.cfg.compress_ratio,
+            )
+            return
+
+        if runtime_key_positions is None or runtime_block_positions is None:
+            raise ValueError("Both runtime indexer positions are required")
+
+        if getattr(self, "_runtime_key_slot", None) is None:
+            raise RuntimeError("Prepare runtime cache-write slots before capture")
+
+        ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+            self._key_cache,
+            k,
+            self._runtime_key_slot,
+            runtime_key_positions,
+            0,
+            1,
+            0,
+            direct_offset=True,
+        )
+        ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+            self._block_cache,
+            block_k,
+            self._runtime_block_slot,
+            runtime_block_positions,
+            0,
+            1,
+            0,
+            direct_offset=True,
+        )
 
     def _sparse_block_tokens(self, q, block_k, start, first, end):
         """Block selection of the queries first .. end - 1. q [1, n_heads, T_pad, head_dim] the chunk's queries (from

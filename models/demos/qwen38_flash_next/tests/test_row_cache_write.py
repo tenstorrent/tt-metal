@@ -242,3 +242,83 @@ def test_direct_offset_traced_positions_stay_in_their_region(mesh_device):
             _assert_cache(actual[:, :, 0], expected[:, :, 0], f"{what}: layer 0")
     finally:
         ttnn.release_trace(mesh_device, trace_id)
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=20_000_000)
+def test_traced_2048_chunk_runtime_offsets(mesh_device):
+    """: one captured 2048-row write, replayed at changing positions.
+
+    Checks all 32 devices, preserved earlier chunks, and persistent
+    position/input tensors.
+    """
+    rows, cols = mesh_device.shape
+    chunk = 2048
+    cache_rows = 3 * chunk
+    width = WIDTH
+
+    # Keep this test independent of the module-level ROWS=2048.
+    g = torch.Generator().manual_seed(64)
+    initial = torch.zeros(rows, cols, cache_rows, width, dtype=torch.bfloat16)
+
+    cache = _per_chip(mesh_device, initial, ttnn.bfloat16)
+    slot = _per_chip(
+        mesh_device,
+        torch.zeros(rows, cols, 1, 1, dtype=torch.int32),
+        ttnn.uint32,
+    )
+    positions = _positions(mesh_device, [[0] * cols for _ in range(rows)])
+    x = _per_chip(
+        mesh_device,
+        torch.zeros(rows, cols, chunk, width, dtype=torch.bfloat16),
+        ttnn.bfloat16,
+    )
+
+    def write():
+        ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+            cache, x, slot, positions, 0, 1, 0, direct_offset=True
+        )
+
+    def set_inputs(start, data):
+        pos_host = [[start] * cols for _ in range(rows)]
+        new_pos = _positions(mesh_device, pos_host)
+        new_x = _per_chip(mesh_device, data, ttnn.bfloat16)
+        try:
+            ttnn.copy(new_pos, positions)
+            ttnn.copy(new_x, x)
+        finally:
+            ttnn.deallocate(new_pos)
+            ttnn.deallocate(new_x)
+
+    # Compile copy and write programs before capture.
+    set_inputs(0, torch.zeros_like(initial[:, :, :chunk]))
+    write()
+
+    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    try:
+        write()
+        ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+    except BaseException:
+        ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+        ttnn.release_trace(mesh_device, trace_id)
+        raise
+
+    expected = initial.clone()
+
+    try:
+        for start in (0, chunk, 2 * chunk):
+            data = torch.randn(rows, cols, chunk, width, generator=g).to(torch.bfloat16)
+
+            set_inputs(start, data)
+            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+
+            expected[:, :, start : start + chunk] = data
+
+            actual = per_device(mesh_device, cache)
+            _assert_cache(
+                actual,
+                expected,
+                f"traced 2048-row write at {start}",
+            )
+    finally:
+        ttnn.release_trace(mesh_device, trace_id)

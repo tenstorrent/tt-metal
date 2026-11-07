@@ -66,7 +66,18 @@ class Qwen38Attention(TPAttention):
             self.kv_cache = SparseKVCache(self.mesh, self.args.max_seq_len, self.HD)
         self.indexer.reset_state(self.args.max_seq_len)
 
-    def forward_prefill(self, x, cos_tt, sin_tt, valid_len=None, start=0, rope_offset=0):
+    def forward_prefill(
+        self,
+        x,
+        cos_tt,
+        sin_tt,
+        valid_len=None,
+        start=0,
+        rope_offset=0,
+        runtime_kv_positions=None,
+        runtime_indexer_key_positions=None,
+        runtime_indexer_block_positions=None,
+    ):
         """Prefill with QSA of the tokens at positions start .. start + S - 1. x [1,1,S,dim] replicated on the row;
         cos/sin [1,1,S,rope_dim] at those positions. start 0 begins a new sequence; a later chunk (start a multiple
         of 128, where the previous chunk ended) also attends to the earlier rows of the KV cache.
@@ -79,7 +90,16 @@ class Qwen38Attention(TPAttention):
         S = x.shape[-2]
         if self.kv_cache is None:
             self.reset_state()
-        indices = self.indexer.forward_prefill(x, cos_tt, sin_tt, valid_len, start=start, rope_offset=rope_offset)
+        indices = self.indexer.forward_prefill(
+            x,
+            cos_tt,
+            sin_tt,
+            valid_len,
+            start=start,
+            rope_offset=rope_offset,
+            runtime_key_positions=runtime_indexer_key_positions,
+            runtime_block_positions=runtime_indexer_block_positions,
+        )
 
         qg, kp, vp = self._qkv(x)
         q, gate_flat, k, v = self._make_heads(qg, kp, vp, S)
@@ -89,7 +109,10 @@ class Qwen38Attention(TPAttention):
         q = apply_partial_rope_prefill(q, cos_tt, sin_tt, NH, self.rope_dim)
         k = apply_partial_rope_prefill(k, cos_tt, sin_tt, NKV, self.rope_dim)
 
-        self.kv_cache.write(k, v, start)
+        if runtime_kv_positions is None:
+            self.kv_cache.write(k, v, start)
+        else:
+            self.kv_cache.write_prefill_at(k, v, runtime_kv_positions)
         ttnn.deallocate(k)
         ttnn.deallocate(v)
         attn = self._attend(q, indices, start + S)

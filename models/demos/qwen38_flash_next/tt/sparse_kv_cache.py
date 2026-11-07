@@ -63,10 +63,26 @@ class SparseKVCache:
         ttnn.experimental.slice_write(rm, self.rows, [0, 0, start, 0], [1, 1, start + n, width], [1, 1, 1, 1])
         ttnn.deallocate(rm)
 
-    def write_at(self, k, v, positions):
-        """k, v [1, 1, N, head_dim] -> cache rows from each chip's own position: positions is uint32 [1, 1, 1, 1] per
-        chip (tt/slots.py per_chip_positions; SKIP leaves that chip's cache unchanged). The caller keeps the rows
-        inside the cache (positions + N <= max_seq_len)."""
+    def write_prefill_at(self, k, v, positions):
+        """Write prefill rows using device-provided cache positions.
+
+        positions is a device uint32 tensor with shape [1, 1, 1, 1]
+        per chip. The caller must ensure the chunk fits in the cache.
+
+        Experimental path: multi-token update and trace replay
+        semantics must be validated before production use.
+        """
+        if tuple(k.shape) != tuple(v.shape):
+            raise ValueError("K and V shapes must match")
+        if k.shape[-2] <= 0:
+            raise ValueError("prefill chunk must contain tokens")
+        if positions is None:
+            raise ValueError("runtime positions tensor is required")
+
+        self.write_at(k, v, positions)
+
+    def prepare_trace_write(self):
+        # Allocate the persistent KV slot outside trace capture.
         if self._slot is None:
             self._slot = ttnn.zeros(
                 (1, 1, 1, 1),
@@ -75,7 +91,14 @@ class SparseKVCache:
                 device=self.mesh,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
+
+    def write_at(self, k, v, positions):
+        """k, v [1, 1, N, head_dim] -> cache rows from each chip's own position: positions is uint32 [1, 1, 1, 1] per
+        chip (tt/slots.py per_chip_positions; SKIP leaves that chip's cache unchanged). The caller keeps the rows
+        inside the cache (positions + N <= max_seq_len)."""
+        self.prepare_trace_write()
         rm = self._rows(k, v)
+
         ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
             self.rows, rm, self._slot, positions, 0, 1, 0, direct_offset=True
         )
@@ -92,10 +115,8 @@ class SparseKVCache:
         if H != NH:  # zero query heads up to H
             # Decode (one query row) keeps its zero heads (a traced step may not upload them); a prefill uploads
             # and frees its own, so no tensor of it outlives the call (it may run between decode trace replays).
-            pad = self._pad((1, H - NH, S, 2 * hd)) if S == 1 else self._zeros((1, H - NH, S, 2 * hd))
+            pad = self._pad((1, H - NH, S, 2 * hd))
             padded = ttnn.concat([q_row, pad], dim=1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            if S != 1:
-                ttnn.deallocate(pad)
             ttnn.deallocate(q_row)
             q_row = padded
         q_rm = ttnn.to_layout(q_row, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
