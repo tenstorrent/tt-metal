@@ -52,11 +52,17 @@ def analyze(path, calls):
     csv = ops_csv(path)
     ops = profiled_ops(pd.read_csv(csv))
     counts = ops.groupby("DEVICE ID").size()
+    if ops.empty or counts.nunique() != 1 or counts.iloc[0] % calls:
+        raise SystemExit(f"{csv}: ops per chip {sorted(map(int, counts.unique()))} do not split into {calls} calls")
     per_call = int(counts.iloc[0]) // calls
     position = ops.groupby("DEVICE ID").cumcount()
     ops["call"], ops["pos"] = position // per_call, position % per_call
+    if ops.groupby(["DEVICE ID", "call"])["OP CODE"].agg(tuple).nunique() != 1:
+        raise SystemExit(f"{csv}: the calls do not run the same ops in the same order on every chip")
 
-    slowest_chip = ops.groupby(["call", "DEVICE ID"])[[KERNEL, FW]].sum().groupby("call").max()
+    # Per call, the chip with the largest total kernel time, and that same chip's firmware time.
+    per_chip = ops.groupby(["call", "DEVICE ID"])[[KERNEL, FW]].sum()
+    slowest_chip = per_chip.loc[per_chip.groupby("call")[KERNEL].idxmax()]
     by_op = ops.groupby(["pos", "call"]).agg(op=("OP CODE", "first"), kernel=(KERNEL, "max"))
     by_op = by_op.groupby("pos").agg(op=("op", "first"), kernel=("kernel", "median"))
 
