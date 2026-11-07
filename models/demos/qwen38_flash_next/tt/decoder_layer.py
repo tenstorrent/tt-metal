@@ -339,7 +339,10 @@ class Qwen38FlashNextDecoderLayer:
 
     def _ple(self, h, ple_input_ids, valid_len=None, pending_ngram=None):
         """Compute PLE using synchronous or prefetched N-gram embeddings."""
-        if pending_ngram is None:
+        persistent_emb = getattr(self, "_precomputed_ngram", None)
+        if persistent_emb is not None:
+            emb = persistent_emb
+        elif pending_ngram is None:
             emb = self.ple_state.ngram_forward(self.ngram, ple_input_ids, valid_len)
         else:
             host_embeddings, next_context = pending_ngram.result()
@@ -355,15 +358,39 @@ class Qwen38FlashNextDecoderLayer:
         try:
             return self.ple_state.ple_forward(self.ple, h, emb, valid_len=valid_len)
         finally:
-            ttnn.deallocate(emb)
+            if persistent_emb is None:
+                ttnn.deallocate(emb)
 
-    def _attend(self, x, mode, cos, sin, position_tensor, position, chunk_size, valid_len, start):
+    def _attend(
+        self,
+        x,
+        mode,
+        cos,
+        sin,
+        position_tensor,
+        position,
+        chunk_size,
+        valid_len,
+        start,
+        runtime_kv_positions=None,
+        runtime_indexer_key_positions=None,
+        runtime_indexer_block_positions=None,
+    ):
         if self.is_linear:
             if mode == "prefill":  # continues from the previous chunk's state (start > 0) or from reset_state
                 return self.attention.forward_prefill(x, chunk_size=chunk_size, valid_len=valid_len, capture_state=True)
             return self.attention.forward_decode(x)
         if mode == "prefill":
-            return self.attention.forward_prefill(x, cos, sin, valid_len, start=start)
+            return self.attention.forward_prefill(
+                x,
+                cos,
+                sin,
+                valid_len,
+                start=start,
+                runtime_kv_positions=runtime_kv_positions,
+                runtime_indexer_key_positions=runtime_indexer_key_positions,
+                runtime_indexer_block_positions=runtime_indexer_block_positions,
+            )
         return self.attention.forward_decode(x, position_tensor, cos, sin, pos=position)
 
     def forward(
@@ -379,7 +406,10 @@ class Qwen38FlashNextDecoderLayer:
         valid_len=None,
         start=0,
         pending_ngram=None,
+        runtime_kv_positions=None,
         slots=None,
+        runtime_indexer_key_positions=None,
+        runtime_indexer_block_positions=None,
     ):
         """h [1, 1, N, 4H] (N = sequence length in prefill, users in decode) -> new residual [1, 1, N, 4H].
         cos / sin / position_tensor: RoPE tables (tt/rope.py) and decode positions (attention layers only).
@@ -415,7 +445,20 @@ class Qwen38FlashNextDecoderLayer:
         if slots is not None:
             y = self._attend_slots(x, slots)
         else:
-            y = self._attend(x, mode, cos, sin, position_tensor, position, chunk_size, valid_len, start)
+            y = self._attend(
+                x,
+                mode,
+                cos,
+                sin,
+                position_tensor,
+                position,
+                chunk_size,
+                valid_len,
+                start,
+                runtime_kv_positions=runtime_kv_positions,
+                runtime_indexer_key_positions=runtime_indexer_key_positions,
+                runtime_indexer_block_positions=runtime_indexer_block_positions,
+            )
         ttnn.deallocate(x)
         if len(y.shape) == 3:  # GDN returns [1, N, H] on some paths
             y = ttnn.reshape(y, (1, 1, y.shape[-2], y.shape[-1]))

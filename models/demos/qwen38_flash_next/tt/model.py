@@ -247,7 +247,19 @@ class Qwen38FlashNextModel:
         )
         return out.reshape(self.rows, -1, self.vocab).float()
 
-    def _run_layers(self, h, mode, tokens, position=None, valid_len=None, start=0, **rope):
+    def _run_layers(
+        self,
+        h,
+        mode,
+        tokens,
+        position=None,
+        valid_len=None,
+        start=0,
+        runtime_kv_positions=None,
+        runtime_indexer_key_positions=None,
+        runtime_indexer_block_positions=None,
+        **rope,
+    ):
         """Run decoder layers while overlapping N-gram lookup with device execution."""
         pending = {}
 
@@ -272,6 +284,9 @@ class Qwen38FlashNextModel:
                     chunk_size=PREFILL_CHUNK,
                     valid_len=valid_len,
                     start=start,
+                    runtime_kv_positions=runtime_kv_positions,
+                    runtime_indexer_key_positions=runtime_indexer_key_positions,
+                    runtime_indexer_block_positions=runtime_indexer_block_positions,
                     **rope,
                 )
 
@@ -291,6 +306,62 @@ class Qwen38FlashNextModel:
         except BaseException:
             for future in pending.values():
                 future.cancel()
+            raise
+
+    def prefill_with_controller(
+        self,
+        tokens,
+        controller,
+        inputs,
+        cache_capacity,
+        valid_tokens=None,
+    ):
+        """Execute chunked prefill using the controller.
+
+        This is an opt-in experimental entry point. It returns a list
+        of chunk results, rather than promising the public prefill()
+        output contract.
+
+        The existing prefill() implementation remains unchanged.
+        """
+        import torch
+
+        if controller.model is not self:
+            raise ValueError("controller belongs to a different model")
+        if inputs.model is not self:
+            raise ValueError("persistent inputs belong to a different model")
+        if inputs.chunk_size != controller.chunk_size:
+            raise ValueError("persistent inputs and controller disagree")
+
+        tokens = torch.as_tensor(tokens, dtype=torch.long)
+
+        if tokens.ndim != 2 or tokens.shape[0] != self.rows:
+            raise ValueError(f"expected token shape [{self.rows}, sequence_length], " f"got {tuple(tokens.shape)}")
+
+        if controller.position_tracker.position != 0:
+            raise RuntimeError("controller must be reset before prefill")
+
+        # Validate the complete execution plan before touching model state.
+        controller.execution_plan(
+            total_tokens=tokens.shape[1],
+            cache_capacity=cache_capacity,
+            valid_tokens=valid_tokens,
+        )
+
+        self.reset_state()
+
+        try:
+            return controller.run_sequence(
+                tokens,
+                inputs,
+                cache_capacity=cache_capacity,
+                valid_tokens=valid_tokens,
+            )
+        except Exception:
+            # Device caches may have been partially modified.
+            # Invalidate the controller and reset model state.
+            controller.release()
+            self.reset_state()
             raise
 
     def prefill(self, tokens, last_only=True, valid_len=None):
@@ -330,17 +401,72 @@ class Qwen38FlashNextModel:
         self.position = n
         return logits[-1][:, -1] if last_only else torch.cat(logits, dim=1)
 
-    def _prefill_chunk(self, tokens, start, valid_len=None):
+    def _prefill_chunk(
+        self,
+        tokens,
+        start,
+        valid_len=None,
+        token_ids=None,
+        runtime_kv_positions=None,
+        runtime_indexer_key_positions=None,
+        runtime_indexer_block_positions=None,
+        precomputed_rope=None,
+    ):
         """The tokens [rows, N] at positions start .. start + N - 1 through every layer -> residual [1, 1, N, 4H].
         valid_len: the first valid_len of the N tokens are real, the rest right padding (the last chunk only)."""
         rope = {}
-        if self.has_attention:
+        owns_rope = precomputed_rope is None
+
+        if precomputed_rope is not None:
+            rope = precomputed_rope
+        elif self.has_attention:
             rope["cos"], rope["sin"] = self.args.rope_tables.prefill(self.mesh, tokens.shape[1], start=start)
+
         try:
-            return self._run_layers(self._embed(tokens), "prefill", tokens, valid_len=valid_len, start=start, **rope)
+            print("TRACE_DEBUG: before embedding/layers", flush=True)
+            return self._run_layers(
+                self._embed(tokens, ids=token_ids),
+                "prefill",
+                tokens,
+                valid_len=valid_len,
+                start=start,
+                runtime_kv_positions=runtime_kv_positions,
+                runtime_indexer_key_positions=runtime_indexer_key_positions,
+                runtime_indexer_block_positions=runtime_indexer_block_positions,
+                **rope,
+            )
         finally:
-            for r in rope.values():
-                ttnn.deallocate(r)
+            if owns_rope:
+                for r in rope.values():
+                    ttnn.deallocate(r)
+
+    def prefill_chunk_persistent(self, tokens, start, inputs, valid_len=None):
+        """Execute a chunk eagerly using persistent device token IDs.
+
+        reference path for validating trace input buffers.
+        The caller owns the returned residual.
+        """
+        tokens = torch.as_tensor(tokens, dtype=torch.long)
+
+        if inputs.model is not self:
+            raise ValueError("prefill inputs belong to another model")
+
+        if tuple(tokens.shape) != (self.rows, inputs.chunk_size):
+            raise ValueError(f"expected [{self.rows}, {inputs.chunk_size}], " f"got {tuple(tokens.shape)}")
+
+        inputs.update(tokens, start, valid_len)
+        inputs.update_runtime_indexer_positions(start)
+        inputs.update_runtime_kv_positions(start)
+
+        return self._prefill_chunk(
+            tokens,
+            start,
+            valid_len=valid_len,
+            token_ids=inputs.token_ids,
+            runtime_kv_positions=inputs.runtime_kv_positions,
+            runtime_indexer_key_positions=inputs.runtime_indexer_key_positions,
+            runtime_indexer_block_positions=inputs.runtime_indexer_block_positions,
+        )
 
     def decode(self, tokens):
         """One decode step on every row. tokens [rows] host ids (the token at self.position)
