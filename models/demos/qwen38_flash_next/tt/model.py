@@ -42,7 +42,13 @@ from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
 from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecoderLayer
 from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection, expand_streams
 from models.demos.qwen38_flash_next.tt.ngram_embedding import NGramConfig, Qwen38NGramEmbedding
-from models.demos.qwen38_flash_next.tt.row_split import RowSplitMesh, RowSplitStep, plan_row_split
+from models.demos.qwen38_flash_next.tt.row_split import (
+    RowSplitMesh,
+    RowSplitStep,
+    budget_fits_rows,
+    plan_row_split,
+    row_split_fits,
+)
 from models.demos.qwen38_flash_next.tt.slot_attention import PrefillChunk, decode_width
 from models.demos.qwen38_flash_next.tt.slots import (
     DecodeKeep,
@@ -482,24 +488,39 @@ class Qwen38FlashNextModel:
         min_split_tokens: default prefill_chunk. Up to one prefill chunk the copied prefill is a single pass, and
         untraced it is faster than the split's one step with its cross-row work (48 layers, Galaxy, 2026-11-06: 1K
         tokens 1.8 s copied vs 2.3 s row-split); from two chunks on the split wins (4K: 1.5x, 8K: 3.0x, 32K: 6.0x)."""
+        # Both paths reset every user's state: reject the slot layout before either of them runs.
+        self._require_row_layout("prefill_one_prompt")
         tokens = torch.as_tensor(tokens).reshape(-1)
         threshold = self.prefill_chunk if min_split_tokens is None else min_split_tokens
-        # The split pads its last step to rows * 128-token chunks; near max_seq_len that can be too far.
-        if tokens.numel() > threshold and self._row_split_plan(tokens.numel())[-1].end <= self.args.max_seq_len:
+        if tokens.numel() > threshold and self.split_fits(tokens.numel()):
             return self.prefill_row_split(tokens)
         return self.prefill_copied(tokens)
 
+    def _require_row_layout(self, what):
+        """The one-prompt prefills (copied and row-split) need the one-user-per-row layout: in the slot layout they
+        would reset the other users' state before failing."""
+        if self.slots is not None:
+            raise ValueError(f"{what} needs the one-user-per-row layout (slot_users=False); use prefill_slots")
+
+    def _qsa_budget(self):
+        """The QSA budget of the attention layers (None: no attention layer)."""
+        attention = [layer.attention for layer in self.layers if not layer.is_linear]
+        return attention[0].indexer.cfg.budget if attention else None
+
+    def split_fits(self, n):
+        """Whether an n-token prompt can take the row-split prefill (row_split.row_split_fits): the QSA budget is a
+        multiple of rows * 128 tokens, and the last step, padded to rows * 128-token chunks, ends inside max_seq_len.
+        Otherwise prefill_one_prompt takes the copied prefill."""
+        return row_split_fits(n, self.rows, self.prefill_chunk, self.args.max_seq_len, dense_limit=self._qsa_budget())
+
     def _row_split_plan(self, n):
         """The row-split steps of an n-token prompt (row_split.plan_row_split with this model's QSA budget)."""
-        dense_limit = None
-        attention = [layer.attention for layer in self.layers if not layer.is_linear]
-        if attention:
-            dense_limit = attention[0].indexer.cfg.budget
-        return plan_row_split(n, self.rows, self.prefill_chunk, dense_limit=dense_limit)
+        return plan_row_split(n, self.rows, self.prefill_chunk, dense_limit=self._qsa_budget())
 
     def prefill_copied(self, tokens):
         """Prefill ONE prompt with a copy on every mesh row (prefill(), right-padded to a multiple of PREFILL_CHUNK)
         -> host logits [vocab] of its last token."""
+        self._require_row_layout("prefill_copied")
         tokens = torch.as_tensor(tokens).reshape(-1)
         self._check_tokens(tokens, "prefill_copied")
         n = tokens.numel()
@@ -514,10 +535,16 @@ class Qwen38FlashNextModel:
         every row ends with the whole prompt's state, as after prefill() with the prompt copied to every row. Decode
         then continues as usual (the same token on every row).
         tokens: host ids [n] (or [1, n]) -> host logits [vocab] of the prompt's last token."""
+        self._require_row_layout("prefill_row_split")
         tokens = torch.as_tensor(tokens).reshape(-1)
         self._check_tokens(tokens, "prefill_row_split")
-        assert self.slots is None, "prefill_row_split needs the one-user-per-row layout (slot_users=False)"
         n = tokens.numel()
+        budget = self._qsa_budget()
+        if budget is not None and not budget_fits_rows(budget, self.rows):
+            raise ValueError(
+                f"prefill_row_split: QSA budget {budget} is not a multiple of {self.rows} rows x 128 tokens "
+                "(prefill_one_prompt takes the copied prefill)"
+            )
         steps = self._row_split_plan(n)
         end = steps[-1].end
         assert (

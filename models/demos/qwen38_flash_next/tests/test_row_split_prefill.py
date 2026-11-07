@@ -4,7 +4,8 @@
 and the same decode state as the copied prefill (the prompt on every row, Qwen38FlashNextModel.prefill), which is
 validated against HF in test_galaxy_model.py.
 
-Host tests (no device): the step plan and the per-step token / context helpers.
+Host tests (no device): the step plan, the per-step token / context helpers, the prefill_one_prompt path selection
+(split_fits) and the slot-layout rejection of the one-prompt entry points.
 
 test_row_split_matches_copied: random weights (real dims, 64 experts, small n-gram vocabulary), one prompt:
 - the copied prefill (right-padded, valid_len) -> last-token logits, then DECODE_STEPS decode steps;
@@ -34,13 +35,14 @@ from pathlib import Path
 import pytest
 import torch
 
+import ttnn
 from models.demos.qwen38_flash_next.sim import ON_SIMULATOR
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy, pcc
 from models.demos.qwen38_flash_next.tt.model import PREFILL_CHUNK, Qwen38FlashNextModel
 from models.demos.qwen38_flash_next.tt.model_config import Qwen38FlashNextModelArgs
 from models.demos.qwen38_flash_next.tt.qsa_indexer import IndexerConfig
-from models.demos.qwen38_flash_next.tt.row_split import RowSplitStep, plan_row_split
+from models.demos.qwen38_flash_next.tt.row_split import RowSplitStep, budget_fits_rows, plan_row_split, row_split_fits
 from models.demos.qwen38_flash_next.tt.weight_mapping import StateDictCheckpoint
 
 PCC = 0.99
@@ -104,6 +106,82 @@ def test_step_tokens_and_context():
     assert [step.valid(r) for r in range(ROWS)] == [128, 128, 44, 0, 0, 0, 0, 0]
 
 
+def test_split_fits():
+    # The real model's budget (2048 = 8 rows x 256) suits the rows; a test budget of 256 on 8 rows does not, for any
+    # prompt length (plan_row_split would raise).
+    assert budget_fits_rows(2048, 8) and budget_fits_rows(1024, 8) and not budget_fits_rows(256, 8)
+    assert row_split_fits(8192, 8, 2048, 16384, dense_limit=2048)
+    for n in (200, 2176, 8192):
+        assert not row_split_fits(n, 8, 2048, 16384, dense_limit=256)
+    assert row_split_fits(8192, 8, 2048, 16384)  # no attention layer: no budget constraint
+    # The last step is padded to rows x chunk: 2049 tokens on 8 rows end at 2048 + 8 * 128 = 3072.
+    assert row_split_fits(2049, 8, 2048, 3072, dense_limit=2048)
+    assert not row_split_fits(2049, 8, 2048, 3071, dense_limit=2048)
+
+
+class _SelectorModel:
+    """The attributes prefill_one_prompt reads, with the two prefill paths recorded instead of run."""
+
+    rows = ROWS
+    prefill_chunk = 2048
+
+    def __init__(self, budget, max_seq_len=1 << 17, slots=None):
+        from types import SimpleNamespace
+
+        self.args = SimpleNamespace(max_seq_len=max_seq_len)
+        self.slots = slots
+        self.budget = budget
+        self.calls = []
+
+    _require_row_layout = Qwen38FlashNextModel._require_row_layout
+    split_fits = Qwen38FlashNextModel.split_fits
+
+    def _qsa_budget(self):
+        return self.budget
+
+    def prefill_row_split(self, tokens):
+        self.calls.append(("row_split", tokens.numel()))
+
+    def prefill_copied(self, tokens):
+        self.calls.append(("copied", tokens.numel()))
+
+    def reset_state(self):
+        self.calls.append(("reset_state",))
+
+
+def test_prefill_one_prompt_selects_path():
+    select = Qwen38FlashNextModel.prefill_one_prompt
+    model = _SelectorModel(budget=2048)
+    select(model, torch.zeros(4096, dtype=torch.long))
+    select(model, torch.zeros(2048, dtype=torch.long))  # up to one prefill chunk: copied
+    assert model.calls == [("row_split", 4096), ("copied", 2048)]
+    # A budget the rows cannot split at (256 on 8 rows): copied, at every length, instead of an error.
+    model = _SelectorModel(budget=256)
+    select(model, torch.zeros(4096, dtype=torch.long))
+    assert model.calls == [("copied", 4096)]
+    # The padded split would end past max_seq_len: copied.
+    model = _SelectorModel(budget=2048, max_seq_len=4096)
+    select(model, torch.zeros(4095, dtype=torch.long))  # split ends at 2048 + 8 * 256 = 4096: fits
+    select(model, torch.zeros(3000, dtype=torch.long))
+    assert model.calls == [("row_split", 4095), ("row_split", 3000)]
+    model = _SelectorModel(budget=2048, max_seq_len=4000)
+    select(model, torch.zeros(3000, dtype=torch.long))  # ends at 2048 + 8 * 128 = 3072
+    select(model, torch.zeros(3100, dtype=torch.long))  # ends at 2048 + 8 * 256 = 4096 > 4000
+    assert model.calls == [("row_split", 3000), ("copied", 3100)]
+
+
+@pytest.mark.parametrize("n", [100, 4096])
+def test_one_prompt_prefills_reject_slot_layout(n, expect_error):
+    """Every one-prompt entry point rejects the slot layout before any state changes, short prompts included."""
+    model = _SelectorModel(budget=2048, slots=object())
+    with expect_error(ValueError, "one-user-per-row"):
+        Qwen38FlashNextModel.prefill_one_prompt(model, torch.zeros(n, dtype=torch.long))
+    for entry in (Qwen38FlashNextModel.prefill_copied, Qwen38FlashNextModel.prefill_row_split):
+        with expect_error(ValueError, "one-user-per-row"):
+            entry(model, torch.zeros(n, dtype=torch.long))
+    assert model.calls == []
+
+
 # ---------------------------------------------------------------- device
 
 
@@ -119,6 +197,54 @@ def _copied_prefill(model, prompt):
 def _decode(model, tokens):
     """Teacher-forced decode of tokens [steps] (the same token on every row) -> logits [rows, steps, vocab]."""
     return torch.stack([model.decode(torch.full((model.rows,), int(t))) for t in tokens], dim=1)
+
+
+def _device_copies(t, rows_window=None):
+    """Each device's copy of t, in mesh order (row-major) -> host tensors; rows_window (lo, hi): only rows lo .. hi - 1
+    of dim -2 (sliced on device)."""
+    owned = rows_window is not None
+    if owned:
+        lo, hi = rows_window
+        start = [0] * len(t.shape)
+        end = list(t.shape)
+        start[-2], end[-2] = lo, hi
+        t = ttnn.slice(t, start, end)
+    try:
+        return [ttnn.to_torch(d).float() for d in ttnn.get_device_tensors(t)]
+    finally:
+        if owned:
+            ttnn.deallocate(t)
+
+
+def _assert_rows_agree(model, cache_windows):
+    """After a row-split prefill every mesh row must hold the same state (the copied prefill's layout): on each chip
+    column, every row's GDN recurrent state and conv window, PLE conv history, attention KV cache and indexer key /
+    block caches equal row 0's bit for bit. The rows run the same ops on gathered inputs, so any difference is a bug.
+    cache_windows: [(lo, hi)] token rows of the KV and indexer key caches to compare (multiples of 32)."""
+    rows, cols = model.rows, model.cols
+    checks = []
+    for i, layer in enumerate(model.layers):
+        a = layer.attention
+        if layer.is_linear:
+            checks.append((f"layer {i} GDN recurrent state", a.rec_state, None))
+            checks += [(f"layer {i} GDN conv window {j}", w, None) for j, w in enumerate(a.conv_states)]
+        else:
+            for win in cache_windows:
+                checks.append((f"layer {i} KV cache rows {win}", a.kv_cache.rows, win))
+                checks.append((f"layer {i} indexer key cache rows {win}", a.indexer._key_cache, win))
+            checks.append((f"layer {i} indexer block cache", a.indexer._block_cache, None))
+        if layer.ple_state is not None:
+            checks.append((f"layer {i} PLE conv history", layer.ple_state.conv_history, None))
+    for name, t, win in checks:
+        copies = _device_copies(t, win)
+        for c in range(cols):
+            for r in range(1, rows):
+                x, ref0 = copies[r * cols + c], copies[c]
+                diff = (x - ref0).abs().max().item()
+                assert torch.equal(
+                    x, ref0
+                ), f"{name}: mesh row {r} differs from row 0 on column {c} (max |diff| {diff:g})"
+    print(f"row-split state: {len(checks)} tensors equal on every mesh row")
 
 
 @torch.no_grad()
@@ -151,6 +277,7 @@ def test_row_split_matches_copied(mesh_device, stack):
     expected = _copied_prefill(model, prompt)
     expected_decode = _decode(model, follow)
     actual = model.prefill_row_split(prompt)
+    _assert_rows_agree(model, [(0, -(-n // 32) * 32)])
     actual_decode = _decode(model, follow)
 
     # prefill_one_prompt: a prompt of at most one prefill chunk takes the copied path (the same logits as prefill()).
@@ -291,6 +418,9 @@ def test_row_split_real_weights(mesh_device):
         expected, t_copied = _timed(lambda: _copied_prefill(model, prompt))
         expected_decode = _decode(model, follow)
         actual, t_split = _timed(lambda: model.prefill_row_split(prompt))
+        # The caches are compared at the prompt's start and end (all of them is ~GBs of readback at 48 layers).
+        edge = n // 32 * 32
+        _assert_rows_agree(model, [(0, min(256, edge)), (max(0, edge - 256), edge)])
         print(
             f"ISL {n}: TTFT copied {t_copied * 1e3:.0f} ms, row-split {t_split * 1e3:.0f} ms ({t_copied / t_split:.2f}x)"
         )
@@ -324,20 +454,25 @@ def test_row_split_real_weights(mesh_device):
         ]
         top1 = (actual_decode.argmax(-1) == expected_decode.argmax(-1)).float().mean().item()
         median = statistics.median(per_pos)
+        # Per row too: a pooled median would pass with a few rows entirely wrong.
+        row_medians = [statistics.median(per_pos[r * decode_steps : (r + 1) * decode_steps]) for r in range(model.rows)]
         line = (
             f"ISL {n}: TTFT copied {t_copied * 1e3:.0f} ms, row-split {t_split * 1e3:.0f} ms "
             f"({t_copied / t_split:.2f}x); last-token PCC {p:.5f}, same argmax {same_top1}; "
             f"decode {decode_steps} steps x {model.rows} rows: median PCC {median:.5f}, worst {min(per_pos):.5f}, "
-            f"top-1 agreement {top1:.3f}"
+            f"top-1 agreement {top1:.3f}; per-row median PCC {' '.join(f'{m:.5f}' for m in row_medians)}"
         )
         print(line)
-        results.append((n, p, same_top1, median, top1))
+        results.append((n, p, same_top1, row_medians, top1))
     # Thresholds from the noise between two valid copied prefills over 48 layers (chunks of 1024 vs 2048, real
     # weights, 2026-11-06): last-token PCC 0.979 / 0.981 and decode median 0.981 / 0.976 at 4K / 8K, worst position
     # 0.73, top-1 agreement down to 0.59 (near-ties flip). Against HF (4 layers) both paths match equally (0.999+).
-    for n, p, same_top1, median, top1 in results:
+    for n, p, same_top1, row_medians, top1 in results:
         assert p >= REAL_SPLIT_PCC and same_top1, f"ISL {n}: last-token PCC {p:.5f}, same argmax {same_top1}"
-        assert median >= REAL_SPLIT_PCC, f"ISL {n}: decode median PCC {median:.5f}"
+        worst_row = min(range(len(row_medians)), key=row_medians.__getitem__)
+        assert (
+            row_medians[worst_row] >= REAL_SPLIT_PCC
+        ), f"ISL {n}: decode median PCC {row_medians[worst_row]:.5f} on mesh row {worst_row}"
 
 
 @torch.no_grad()

@@ -60,6 +60,21 @@ class SplitStepPlan:
         return self.start + r * self.chunk
 
 
+def budget_fits_rows(dense_limit, rows, align=ROW_ALIGN):
+    """Whether a QSA budget can end a dense step exactly: the dense steps give every row whole align-token chunks, so
+    the budget must be a multiple of rows * align (the real model: 2048 = 8 * 256; a test budget of 256 on 8 rows is
+    not)."""
+    return dense_limit % (rows * align) == 0
+
+
+def row_split_fits(n, rows, max_chunk, max_seq_len, dense_limit=None, align=ROW_ALIGN):
+    """Whether an n-token prompt can take the row-split prefill: the QSA budget suits the rows (budget_fits_rows), and
+    the last step, padded to rows * align-token chunks, ends inside max_seq_len."""
+    if dense_limit is not None and not budget_fits_rows(dense_limit, rows, align):
+        return False
+    return plan_row_split(n, rows, max_chunk, dense_limit=dense_limit, align=align)[-1].end <= max_seq_len
+
+
 def plan_row_split(n, rows, max_chunk, dense_limit=None, align=ROW_ALIGN):
     """Steps of a row-split prefill of n tokens. max_chunk: most tokens per row and step (the model's prefill_chunk).
     dense_limit: the QSA budget when the model has attention layers (None: no constraint): every step is entirely below
@@ -79,7 +94,9 @@ def plan_row_split(n, rows, max_chunk, dense_limit=None, align=ROW_ALIGN):
             pos += rows * chunk
 
     if dense_limit is not None:
-        assert dense_limit % (rows * align) == 0, f"QSA budget {dense_limit} is not a multiple of {rows * align}"
+        assert budget_fits_rows(
+            dense_limit, rows, align
+        ), f"QSA budget {dense_limit} is not a multiple of {rows * align}"
     if dense_limit is not None and n > dense_limit:
         fill(dense_limit)  # dense steps end exactly at the budget (it is a multiple of rows * align)
         assert pos == dense_limit, (pos, dense_limit)
