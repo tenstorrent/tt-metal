@@ -256,22 +256,14 @@ class Qwen38MoE:
         )
 
         # Shared expert: column-parallel gate/up, row-parallel down over the TP axis.
-        self.w_sh_gate = put(
-            lambda: sd["shared_expert.gate_proj.weight"].T[None, None], tp_shard(-1), "shared_gate", ttnn.bfloat8_b
-        )
-        self.w_sh_up = put(
-            lambda: sd["shared_expert.up_proj.weight"].T[None, None], tp_shard(-1), "shared_up", ttnn.bfloat8_b
-        )
         self.w_sh_down = put(
             lambda: sd["shared_expert.down_proj.weight"].T[None, None], tp_shard(-2), "shared_down", ttnn.bfloat8_b
         )
-        self.w_sh_scale = put(
-            lambda: sd["shared_expert_gate.weight"].float().T[None, None], replicate, "shared_scale"
-        )  # [1,1,H,1]
         # Fused shared expert: gate / up / scale as one bf8_b weight [1,1,H,2*I/tp+TILE] per device, width-sharded
         # over the DRAM banks. Decode runs it as one DRAM-sharded matmul, prefill as a 2D matmul on the same weight.
-        self.w_sh_gate_up_scale = None
+        # Only one of the two forms is loaded: the fused weight, or the separate gate / up / scale weights.
         if cfg.fused_shared_expert:
+            self.w_sh_gate = self.w_sh_up = self.w_sh_scale = None
             if cfg.hidden % (SHARED_FUSED_ACT_CORES * ttnn.TILE_SIZE) != 0:
                 raise ValueError(f"hidden {cfg.hidden} does not split into {SHARED_FUSED_ACT_CORES} tile-aligned shards")
             fused_width = 2 * (cfg.shared_inter // mesh.shape[cfg.tp_axis]) + ttnn.TILE_SIZE
@@ -297,6 +289,20 @@ class Qwen38MoE:
             self.sh_fused_progcfg = tpc.create_dram_sharded_matmul_program_config(
                 ttnn.TILE_SIZE, cfg.hidden, fused_width, num_cores=SHARED_FUSED_ACT_CORES
             )
+        else:
+            self.w_sh_gate = put(
+                lambda: sd["shared_expert.gate_proj.weight"].T[None, None],
+                tp_shard(-1),
+                "shared_gate",
+                ttnn.bfloat8_b,
+            )
+            self.w_sh_up = put(
+                lambda: sd["shared_expert.up_proj.weight"].T[None, None], tp_shard(-1), "shared_up", ttnn.bfloat8_b
+            )
+            self.w_sh_scale = put(
+                lambda: sd["shared_expert_gate.weight"].float().T[None, None], replicate, "shared_scale"
+            )  # [1,1,H,1]
+            self.w_sh_gate_up_scale = None
 
         self.mapping = expert_mapping(mesh, cfg.n_experts)
 
