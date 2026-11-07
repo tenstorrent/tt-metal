@@ -176,9 +176,12 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
         finally:
             self._chunk = None
 
-    def _write_prefill_caches(self, k, block_k, start, end):
+    def _write_prefill_caches(self, k, block_k, start, end, runtime_key_positions=None, runtime_block_positions=None):
         """Block keys at start / ratio on the chips that take part in the chunk; the prompt's trailing partial block
-        into the running sum of the chips whose prompt ends here (the others keep theirs)."""
+        into the running sum of the chips whose prompt ends here (the others keep theirs). The runtime positions of
+        the traced one-user-per-row prefill (Qwen38QSAIndexer) do not apply: the chunk's positions are per chip."""
+        if runtime_key_positions is not None or runtime_block_positions is not None:
+            raise ValueError("one user per chip writes the indexer caches at the chunk's per-chip positions")
         chunk = self._chunk
         ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
             self._block_cache, block_k, self._zero_slot(), chunk.blocks, 0, 1, 0, direct_offset=True
