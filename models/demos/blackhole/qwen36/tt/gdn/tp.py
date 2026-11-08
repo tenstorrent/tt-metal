@@ -23,6 +23,11 @@ from models.experimental.gated_attention_gated_deltanet.tt.ttnn_delta_rule_seq i
 )
 from models.experimental.gated_attention_gated_deltanet.tt.ttnn_gated_deltanet import _causal_conv1d_fir
 
+# forward_prefill_batched carry_select: a one-hot row selection must reproduce the conv inputs exactly.
+_EXACT_SELECT = ttnn.WormholeComputeKernelConfig(
+    math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
+)
+
 
 def _softplus_add(a, bias):
     """g-gate: softplus(a + bias) fused into one op (softplus as a post-activation on the add)."""
@@ -799,7 +804,9 @@ class TPGatedDeltaNet:
         for r in rows:
             ttnn.deallocate(r)
 
-    def forward_prefill_batched(self, x, chunk_size=128, valid_lens=None, carry=False):
+    def forward_prefill_batched(
+        self, x, chunk_size=128, valid_lens=None, carry=False, step_mask=None, carry_select=None
+    ):
         """Batched prefill: all B users in one pass (no per-user Python loop).
 
         The chunk-seq GDN kernel scans a leading BH = B*H batch dim, each (user, head) row an
@@ -817,6 +824,12 @@ class TPGatedDeltaNet:
                     the caller zeroes rec_state (reset_state_inplace) + _batched_conv_carry at
                     sequence start, so the first chunk reads zeros (== from scratch). Requires
                     _stable_state (the batched decode buffers).
+        step_mask:  optional device tensor [B, T, 1] multiplying beta and g (0 = the token leaves the recurrent
+                    state as it is): per-row token masks a host valid_lens list cannot express, e.g. different
+                    on each mesh row.
+        carry_select: optional device tensor [B, K-1, K-1+T] (carry=True only): row u picks the K-1 conv inputs
+                    that become user u's conv carry and decode window from [carry, this chunk's inputs]
+                    (one-hot rows), instead of the chunk's last K-1 inputs.
 
         KERNEL CAP: gated_delta_attn_seq maps one BH = B*Nv_tp row per core and is L1-bound, so BH
         must stay <= ~32 (at TP=4, Nv_tp=8 => B <= 4). Larger B trips an L1 clash (B=8) or the
@@ -867,6 +880,12 @@ class TPGatedDeltaNet:
             bias_dev=None,
             valid_len=valid_lens,
         )
+        if carry_select is not None:
+            assert conv_carry_in is not None, "carry_select needs carry=True"
+            ttnn.deallocate(conv_new_state)
+            xin = ttnn.concat([conv_carry_in, qkv], dim=1)  # [B, K-1+T, D]: input j is token j - (K - 1)
+            conv_new_state = ttnn.matmul(carry_select, xin, compute_kernel_config=_EXACT_SELECT)
+            ttnn.deallocate(xin)
         ttnn.deallocate(qkv)
 
         kd = self.key_dim_tp
@@ -881,6 +900,11 @@ class TPGatedDeltaNet:
         ttnn.deallocate(b)
         g = ttnn.reshape(ttnn.multiply(tw["neg_exp_A"], _softplus_add(a, tw["dt_bias"])), (B, T, Nv))
         ttnn.deallocate(a)
+        if step_mask is not None:
+            masked_beta, masked_g = ttnn.multiply(beta, step_mask), ttnn.multiply(g, step_mask)
+            ttnn.deallocate(beta)
+            ttnn.deallocate(g)
+            beta, g = masked_beta, masked_g
 
         # Chunk-parallel recurrence over the BH = B*Nv batch (each row an independent scan). Fused
         # chunk_gated_delta_rule (same op as single-user prefill); per-row valid_lens mask each user.
@@ -968,9 +992,9 @@ class TPGatedDeltaNet:
         _L1 = ttnn.L1_MEMORY_CONFIG
         if self._stable_state:
             # The trace baked in rec_state's address, so it has to be the fp32 interleaved buffer itself.
-            assert self.rec_state.dtype == ttnn.float32 and not self.rec_state.memory_config().is_sharded(), (
-                "GDN_DECODE_FUSED needs the fp32 interleaved rec_state (unset QWEN35_GDN_STATE_BF16)"
-            )
+            assert (
+                self.rec_state.dtype == ttnn.float32 and not self.rec_state.memory_config().is_sharded()
+            ), "GDN_DECODE_FUSED needs the fp32 interleaved rec_state (unset QWEN35_GDN_STATE_BF16)"
         elif (
             self.rec_state.dtype != ttnn.float32
             or self.rec_state.memory_config().buffer_type != ttnn.BufferType.L1
