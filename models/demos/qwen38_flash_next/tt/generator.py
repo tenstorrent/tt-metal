@@ -135,9 +135,10 @@ class Qwen38FlashNextGenerator:
             self.last_prefill_path = "slots"
         return torch.stack([logits[s] for s in self.slots])
 
-    def decode_forward(self, tokens, active=None):
+    def decode_forward(self, tokens, active=None, greedy=False):
         """tokens [batch] (each user's next token) -> logits [batch, vocab]. active: optional bool [batch], the users
-        that take the step (default all); the others keep their position and get unused logits."""
+        that take the step (default all); the others keep their position and get unused logits. greedy: the greedy
+        next tokens [batch] instead, picked on device (the logits are not read back)."""
         model = self.model
         tokens = torch.as_tensor(tokens, dtype=torch.long).reshape(-1)
         assert tokens.numel() == len(self.slots), f"{tokens.numel()} tokens for {len(self.slots)} users"
@@ -151,10 +152,10 @@ class Qwen38FlashNextGenerator:
         if self.trace:
             if self._decode_trace is None:
                 self._decode_trace = SlotDecodeTrace(model)
-            logits = self._decode_trace.decode(grid_tokens, grid_active)
+            out = self._decode_trace.decode(grid_tokens, grid_active, greedy=greedy)
         else:
-            logits = model.decode_slots(grid_tokens, grid_active)
-        return torch.stack([logits[divmod(s, model.cols)] for s in self.slots])
+            out = model.decode_slots(grid_tokens, grid_active, greedy=greedy)
+        return torch.stack([out[divmod(s, model.cols)] for s in self.slots])
 
     def release_trace(self):
         """Free the captured decode traces (they are kept across batches otherwise)."""
@@ -176,12 +177,12 @@ class Qwen38FlashNextGenerator:
         out = []
         end = torch.full((logits.shape[0],), -1, dtype=torch.long)  # the EOS each user ended with, -1 while running
         t0 = time.perf_counter()
+        next_tokens = logits.argmax(dim=-1)
         while True:
-            next_tokens = logits.argmax(dim=-1)
             out.append(torch.where(end >= 0, end, next_tokens))
             end = torch.where((end < 0) & torch.isin(next_tokens, eos), next_tokens, end)
             if len(out) == max_new_tokens or (stop_at_eos and bool((end >= 0).all())):
                 break
-            logits = self.decode_forward(next_tokens, active=end < 0)
+            next_tokens = self.decode_forward(next_tokens, active=end < 0, greedy=True)  # picked on device
         decode_s = time.perf_counter() - t0
         return Generation(torch.stack(out, dim=1), (end >= 0).tolist(), prefill_s, decode_s, len(out) - 1)

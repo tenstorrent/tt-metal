@@ -38,6 +38,7 @@ class RecordingModel:
         self.prefill_chunk = prefill_chunk
         self.args = SimpleNamespace(max_seq_len=max_seq_len)
         self.mesh = None  # what check_trace_region is given (patched: no device)
+        self.vocab = VOCAB
         self.slots = SlotTable(ROWS, COLS)
         self.prefills, self.decodes, self.splits = [], [], []
         self.warm_ups = 0
@@ -73,6 +74,25 @@ class RecordingModel:
         self.decodes.append((tokens.clone(), active.clone()))
         self.slots.position[active] += 1
         return torch.nn.functional.one_hot(torch.arange(ROWS * COLS), VOCAB).float().reshape(ROWS, COLS, VOCAB)
+
+    def decode_slots_outputs(self, tokens, active):
+        return _StepOutputs(self.decode_slots(tokens, active))
+
+
+class _StepOutputs:
+    """DecodeStepOutputs of the recording model: greedy ids and full logits (no sampled request uses candidates)."""
+
+    def __init__(self, logits):
+        self.full, self.closed = logits, False
+
+    def greedy(self):
+        return self.full.argmax(-1)
+
+    def logits(self):
+        return self.full
+
+    def close(self):
+        self.closed = True
 
 
 @pytest.fixture(autouse=True)
@@ -120,6 +140,9 @@ class RecordingTrace:
         self.model.slots.position[active] += 1
         peak = VOCAB - 1 - torch.arange(ROWS * COLS)
         return torch.nn.functional.one_hot(peak, VOCAB).float().reshape(ROWS, COLS, VOCAB)
+
+    def decode_outputs(self, tokens, active):
+        return _StepOutputs(self.decode(tokens, active))
 
 
 @pytest.fixture
@@ -209,7 +232,8 @@ def test_traced_warmup_captures_the_decode_trace(traced):
 
 def test_active_configuration_is_logged_at_warmup_and_on_a_mode_change(traced, logged_configs):
     """The traced warmup logs the line at start-up (the untraced warmup the plugin runs first does not), and a later
-    change of decode mode logs it again; sample-on-device is what the class declares (not supported yet)."""
+    change of decode mode logs it again; sample-on-device is supported, and off unless the plugin's warmup turns it
+    on (can_sample_on_device)."""
     traced.warmup_model_decode(enable_trace=False)
     assert logged_configs == []
     traced.warmup_model_decode(enable_trace=True)
@@ -217,7 +241,12 @@ def test_active_configuration_is_logged_at_warmup_and_on_a_mode_change(traced, l
     _decode_slots_0_and_13(traced, 0, enable_trace=True)
     _decode_slots_0_and_13(traced, 1, enable_trace=False)
 
-    assert logged_configs == [(True, "unsupported"), (True, "unsupported"), (False, "unsupported")]
+    assert logged_configs == [(True, "off"), (True, "off"), (False, "off")]
+
+
+def test_the_line_shows_sampling_on_device_when_the_plugin_sets_it_up(traced, logged_configs):
+    traced.warmup_model_decode(enable_trace=True, can_sample_on_device=True)
+    assert logged_configs == [(True, "on")]
 
 
 def test_the_traced_warmup_checks_the_trace_region(traced, trace_region_checks):
@@ -375,12 +404,86 @@ def test_max_tokens_cover_the_lanes_requests():
 
 
 def test_capabilities_declare_what_is_implemented():
-    """Lane DP and model-owned RoPE (text only, no M-RoPE deltas); nothing else."""
+    """Lane DP, model-owned RoPE (text only, no M-RoPE deltas) and on-device sampling; nothing else."""
     caps = dict(Qwen38FlashNextForCausalLM.model_capabilities)
     assert caps.pop("supports_tt_lane_dp") is True
     assert caps.pop("supports_model_owned_rope_deltas") is True
     assert caps.pop("accepts_prefill_occupied_slots") is True
+    assert caps.pop("supports_sample_on_device") is True
     assert caps and not any(caps.values()), caps
+
+
+class _Sampling:
+    """vllm-tt-plugin's TTSamplingParams as the model gets them: one list entry per slot (or per prefilled request)."""
+
+    def __init__(self, n, greedy=True, logprobs=False, seed=None):
+        self.temperature = [0.0 if greedy else 0.8] * n
+        self.top_k = [VOCAB] * n
+        self.top_p = [1.0] * n
+        self.presence_penalty = [0.0] * n
+        self.frequency_penalty = [0.0] * n
+        self.repetition_penalty = [1.0] * n
+        self.seed = [seed] * n
+        self.num_logprobs = [0 if logprobs else -2] * n
+        self.enable_log_probs = [logprobs] * n
+
+
+def test_decode_with_sampling_params_returns_token_ids(wrapper):
+    """On-device sampling: the next token of every slot (chip slot s's logits peak at s), 0 for empty slots, as
+    int32 [N]; with logprobs (tokens, logprobs [N])."""
+    _prefill(wrapper, [[1, 2, 3], [4, 5]], slots=[1, 6])
+    n = ROWS * COLS
+    start_pos = torch.full((n,), -1)
+    start_pos[1], start_pos[6] = 3, 2
+    out = wrapper.decode_forward(torch.zeros(n, dtype=torch.long), start_pos, sampling_params=_Sampling(n))
+    assert out.dtype == torch.int32 and out.shape == (n,)
+    assert int(out[1]) == wrapper._chip_slot(1) and int(out[6]) == wrapper._chip_slot(6)
+    assert int(out[0]) == 0
+    start_pos[1], start_pos[6] = 4, 3
+    tokens, logprobs = wrapper.decode_forward(
+        torch.zeros(n, dtype=torch.long), start_pos, sampling_params=_Sampling(n, logprobs=True)
+    )
+    expected = torch.nn.functional.one_hot(torch.tensor(0), VOCAB).float().log_softmax(-1)[0]
+    assert int(tokens[6]) == wrapper._chip_slot(6) and logprobs[6] == pytest.approx(float(expected))
+
+
+def test_traced_decode_with_sampling_params_replays_the_trace(traced):
+    """On-device sampling with enable_trace: the token ids come from the trace's outputs (chip slot s peaks at
+    VOCAB - 1 - s there), nothing runs op by op, and the outputs are read before the next replay."""
+    _prefill(traced, [[1] * 5, [2] * 9], slots=[0, 13])
+    n = ROWS * COLS
+    tokens = torch.zeros(n, dtype=torch.long)
+    start_pos = torch.full((n,), -1)
+    for step in range(2):
+        start_pos[0], start_pos[13] = 5 + step, 9 + step
+        out = traced.decode_forward(tokens, start_pos, sampling_params=_Sampling(n), enable_trace=True)
+        assert out.dtype == torch.int32 and out.shape == (n,)
+        assert int(out[0]) == VOCAB - 1 - traced._chip_slot(0) and int(out[13]) == VOCAB - 1 - traced._chip_slot(13)
+    [trace] = RecordingTrace.instances
+    assert len(trace.decodes) == 2 and traced.model.decodes == []
+
+
+def test_prefill_with_sampling_params_returns_the_first_tokens(wrapper):
+    out = _prefill_sampled(wrapper, [[1, 2, 3], [4, 5]], slots=[1, 6], sampling=_Sampling(2))
+    assert out.dtype == torch.int32 and out.tolist() == [wrapper._chip_slot(1), wrapper._chip_slot(6)]
+    tokens, logprobs = _prefill_sampled(wrapper, [[7]], slots=[2], sampling=_Sampling(1, greedy=False, logprobs=True))
+    assert tokens.shape == (1,) and logprobs.shape == (1,)
+
+
+def _prefill_sampled(wrapper, prompts, slots, sampling, occupied_slots=None):
+    tokens = torch.zeros(len(prompts), max(map(len, prompts)), dtype=torch.int32)
+    for i, p in enumerate(prompts):
+        tokens[i, : len(p)] = torch.tensor(p)
+    return wrapper.prefill_forward(
+        tokens,
+        page_table=None,
+        kv_cache=[],
+        prompt_lens=[len(p) for p in prompts],
+        start_pos=torch.zeros(len(prompts), dtype=torch.int32),
+        empty_slots=slots,
+        occupied_slots=occupied_slots,
+        sampling_params=sampling,
+    )
 
 
 def test_served_max_position_follows_the_rope_parameters():
@@ -459,6 +562,26 @@ def test_one_long_request_alone_takes_the_row_split(wrapper):
     slot, tokens = model.splits[0]
     assert slot == wrapper._chip_slot(5) and tokens.tolist() == list(range(LONG))
     assert out.shape == (1, 1, VOCAB) and int(out[0, 0].argmax()) == slot
+
+
+def test_row_split_with_sampling_params_returns_the_first_token(wrapper):
+    """On-device sampling with the row split: the split's logits go through the same sampling as prefill_slots
+    (token ids, logprobs on request), and the split user then decodes with sampling from its slot."""
+    model = wrapper.model
+    slot = wrapper._chip_slot(5)
+    out = _prefill_sampled(wrapper, [list(range(LONG))], slots=[5], sampling=_Sampling(1), occupied_slots=[])
+    assert len(model.splits) == 1 and not model.prefills
+    assert out.dtype == torch.int32 and out.tolist() == [slot]
+    model.slots.free(slot)
+    tokens, logprobs = _prefill_sampled(
+        wrapper, [list(range(LONG))], slots=[5], sampling=_Sampling(1, logprobs=True), occupied_slots=[]
+    )
+    assert len(model.splits) == 2 and tokens.tolist() == [slot] and logprobs.shape == (1,)
+    n = ROWS * COLS
+    start_pos = torch.full((n,), -1)
+    start_pos[5] = LONG
+    step = wrapper.decode_forward(torch.zeros(n, dtype=torch.long), start_pos, sampling_params=_Sampling(n))
+    assert int(step[5]) == slot and int(model.slots.position[model.slots.chip(slot)]) == LONG + 1
 
 
 def test_slots_of_finished_requests_are_freed_before_the_split(wrapper):
