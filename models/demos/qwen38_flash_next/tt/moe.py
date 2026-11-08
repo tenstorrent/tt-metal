@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import torch
+from loguru import logger
 
 import ttnn
 from models.demos.blackhole.qwen36.tt import tp_common as tpc
@@ -153,6 +154,18 @@ class MoEConfig:
         )
         kw.update(overrides)
         return cls(**kw)
+
+
+_LOGGED_PATHS = set()
+
+
+def _log_path(n, sparse_on, sparse):
+    """Log which routed-expert path n tokens per row take, once per (n, switch) per process."""
+    if n == 1 or (n, sparse_on) in _LOGGED_PATHS:
+        return
+    _LOGGED_PATHS.add((n, sparse_on))
+    why = "" if sparse or not sparse_on else " (below the sparse minimum or not a multiple of 64)"
+    logger.info(f"MoE prefill of {n} tokens per row: {'sparse' if sparse else 'dense'} experts{why}")
 
 
 def expert_mapping(mesh, n_experts):
@@ -595,6 +608,7 @@ class Qwen38MoE:
 
     def forward(self, x):
         indices, weights = self.route(x)
+        _log_path(x.shape[-2], self.cfg.sparse_prefill, self.uses_sparse_experts(x.shape[-2]))
         if self.uses_sparse_experts(x.shape[-2]):
             routed = self.sparse.routed_partial(x, indices, weights)
         else:
