@@ -90,6 +90,7 @@ class Qwen38FlashNextForCausalLM:
         self.model = model
         self.per_lane = per_lane
         self._decode_trace = None  # SlotDecodeTrace, from the traced warmup
+        self.decode_mode = None  # "traced" or "op by op": how the last decode_forward ran (logged when it changes)
 
     @classmethod
     def get_max_tokens_all_users(cls, max_model_len, max_num_seqs=None, **kwargs):
@@ -153,6 +154,7 @@ class Qwen38FlashNextForCausalLM:
                 raise RuntimeError(f"vLLM slot {slot} at position {int(start_pos[slot])}, the model at {position}")
             grid_tokens[r, c] = int(tokens[slot])
             active[r, c] = True
+        self._note_decode_mode(enable_trace)
         if enable_trace:
             if self._decode_trace is None:
                 self._decode_trace = SlotDecodeTrace(model)
@@ -165,6 +167,22 @@ class Qwen38FlashNextForCausalLM:
             out[slot] = logits[r, c]
         return out[:, None]
 
+    def _note_decode_mode(self, enable_trace):
+        """Log how decode runs whenever that changes. enable_trace comes from vllm-tt-plugin (its trace_mode "all" or
+        "decode_only"); a step without it after the traced warmup runs op by op, which is several times slower."""
+        mode = "traced" if enable_trace else "op by op"
+        if mode == self.decode_mode:
+            return
+        self.decode_mode = mode
+        if enable_trace:
+            logger.info("Qwen3.8-Flash-Next decode: replaying the captured decode trace")
+        elif self._decode_trace is not None:
+            logger.warning(
+                "Qwen3.8-Flash-Next decode: running op by op (enable_trace=False) although a decode trace was captured"
+            )
+        else:
+            logger.info("Qwen3.8-Flash-Next decode: running op by op (enable_trace=False)")
+
     def warmup_model_prefill(self, kv_cache=None, enable_trace=False, **kwargs):
         """Compile prefill at every pass length (PREFILL_CHUNK .. the model's prefill_chunk) and decode once, with pad
         prompts in slot 0 (no tracing yet), then free it. A pass length first run while a decode trace exists would
@@ -173,8 +191,13 @@ class Qwen38FlashNextForCausalLM:
             return
         self.already_warmed_up_prefill = True
         model = self.model
+        # One prompt per pass length n (a prompt of n - PREFILL_CHUNK + 1 .. n tokens pads to a pass of n), as long as
+        # the prompt fits (shorter than max_seq_len); never empty, since max_seq_len is at least PREFILL_CHUNK.
+        longest = model.args.max_seq_len - 1
         lengths = [
-            n for n in range(PREFILL_CHUNK, model.prefill_chunk + 1, PREFILL_CHUNK) if n < model.args.max_seq_len
+            min(n, longest)
+            for n in range(PREFILL_CHUNK, model.prefill_chunk + 1, PREFILL_CHUNK)
+            if n - PREFILL_CHUNK < longest
         ]
         logger.info(f"Qwen3.8-Flash-Next warmup: prefill of {lengths} tokens and one decode step")
         for n in lengths[:-1]:

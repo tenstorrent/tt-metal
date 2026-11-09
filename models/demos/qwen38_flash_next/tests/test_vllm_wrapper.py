@@ -183,6 +183,24 @@ def test_traced_decode_without_warmup_creates_the_trace(traced):
     assert len(trace.decodes) == 1 and not traced.model.decodes
 
 
+def test_decode_mode_is_logged_when_it_changes(traced, monkeypatch):
+    """A step without enable_trace after the traced warmup is reported (warning), not silent."""
+    messages = []
+    monkeypatch.setattr(qwen38_vllm.logger, "info", lambda m, *a, **k: messages.append(("info", m)))
+    monkeypatch.setattr(qwen38_vllm.logger, "warning", lambda m, *a, **k: messages.append(("warning", m)))
+    traced.warmup_model_decode(enable_trace=True)
+    _prefill(traced, [[1] * 5, [2] * 9], slots=[0, 13])
+    messages.clear()
+
+    _decode_slots_0_and_13(traced, 0, enable_trace=True)
+    _decode_slots_0_and_13(traced, 1, enable_trace=True)
+    assert traced.decode_mode == "traced" and [lvl for lvl, _ in messages] == ["info"]
+
+    _decode_slots_0_and_13(traced, 2, enable_trace=False)
+    assert traced.decode_mode == "op by op"
+    assert messages[-1][0] == "warning" and "although a decode trace was captured" in messages[-1][1]
+
+
 def test_decode_rejects_a_position_the_model_is_not_at(wrapper, expect_error):
     _prefill(wrapper, [[1] * 5], slots=[2])
     start = torch.full((32,), -1)
@@ -215,10 +233,20 @@ def test_warmup_prefills_every_pass_length_and_leaves_no_user(wrapper):
     assert not wrapper.model.slots.live.any()
 
 
-def test_warmup_prefills_stay_below_max_seq_len():
-    w = Qwen38FlashNextForCausalLM(RecordingModel(prefill_chunk=8 * PREFILL_CHUNK, max_seq_len=2 * PREFILL_CHUNK), 4)
+@pytest.mark.parametrize(
+    "max_seq_len, prompts",
+    [
+        (PREFILL_CHUNK, [PREFILL_CHUNK - 1]),  # no pass length fits as a prompt: the longest prompt, one pass
+        (2 * PREFILL_CHUNK, [PREFILL_CHUNK, 2 * PREFILL_CHUNK - 1]),  # the 2-tile pass still runs
+        (8 * PREFILL_CHUNK, [n * PREFILL_CHUNK for n in range(1, 8)] + [8 * PREFILL_CHUNK - 1]),  # the last shortened
+        (16 * PREFILL_CHUNK, [n * PREFILL_CHUNK for n in range(1, 9)]),  # every pass length up to prefill_chunk
+    ],
+)
+def test_warmup_prefills_stay_below_max_seq_len(max_seq_len, prompts):
+    """Every pass length a prompt can produce is warmed with a prompt shorter than max_seq_len."""
+    w = Qwen38FlashNextForCausalLM(RecordingModel(prefill_chunk=8 * PREFILL_CHUNK, max_seq_len=max_seq_len), 4)
     w.warmup_model_prefill(kv_cache=[], enable_trace=False)
-    assert [p[0].numel() for p in w.model.prefills] == [PREFILL_CHUNK]
+    assert [p[0].numel() for p in w.model.prefills] == prompts
 
 
 def test_max_tokens_cover_the_lanes_requests():
