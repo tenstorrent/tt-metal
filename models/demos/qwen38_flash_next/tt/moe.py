@@ -25,6 +25,7 @@ from pathlib import Path
 import torch
 
 import ttnn
+from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
 from models.demos.qwen38_flash_next.tt.sparse_moe import SPARSE_MIN_TOKENS_PER_ROW, SparseRoutedExperts
 
@@ -87,6 +88,10 @@ def down_program_config(n, m, inter, hidden, device_grid):
 # tilize is faster (136 vs 186 us), so larger N keeps it.
 FLAT_TILIZE_MAX_TOKENS_PER_ROW = 256  # largest N measured where the flat tilize wins
 
+# Fused shared expert decode matmul: the activation [N, H] width-sharded in L1 over this many cores (H / 5 = 512
+# columns each), the weight DRAM-sharded over the banks. Five cores as upstream Qwen3.8-Flash-Next.
+SHARED_FUSED_ACT_CORES = 5
+
 
 def tilize_combine_output(combined):
     """ROW_MAJOR combine output [k, 1, N, H] -> TILE. Tilized as one [1, 1, k*N, H] matrix when each slot fills whole
@@ -96,6 +101,21 @@ def tilize_combine_output(combined):
         return ttnn.to_layout(combined, ttnn.TILE_LAYOUT)
     flat = ttnn.to_layout(ttnn.reshape(combined, (1, 1, k * n, hidden)), ttnn.TILE_LAYOUT)
     return ttnn.reshape(flat, (k, 1, n, hidden))
+
+
+def concat_shared_weights(gate, up, scale, tp):
+    """[H, I] gate / up and [H, 1] scale -> [H, tp * (2 * I / tp + TILE)]: TP shard d is [gate_d | up_d | scale | 0],
+    the scale column replicated into every shard and zero-padded to a tile, so one linear yields all three. The
+    gate / up blocks are tile-aligned, so each keeps the bf8_b blocks of its separate weight. Same layout as upstream
+    Qwen3.8-Flash-Next ttnn/fused/shared_expert."""
+    hidden, inter = gate.shape
+    local = inter // tp
+    pad = torch.zeros(hidden, ttnn.TILE_SIZE - 1, dtype=gate.dtype)
+    shards = [
+        torch.cat([gate[:, d * local : (d + 1) * local], up[:, d * local : (d + 1) * local], scale, pad], dim=1)
+        for d in range(tp)
+    ]
+    return torch.cat(shards, dim=1)
 
 
 @dataclass(frozen=True)
@@ -114,6 +134,8 @@ class MoEConfig:
     # (tt/sparse_moe.py) instead of every local expert on every dispatched row; both paths share the expert weights.
     sparse_prefill: bool = False
     sparse_min_tokens: int = SPARSE_MIN_TOKENS_PER_ROW
+    # Shared expert gate/up/scale as one linear over the concatenated [gate | up | scale | 0] weight, then slices.
+    fused_shared_expert: bool = False
 
     @classmethod
     def from_args(cls, args, **overrides):
@@ -127,6 +149,7 @@ class MoEConfig:
             multicore_router=getattr(args, "moe_multicore_router", False),
             tp_axis=getattr(args, "tp_axis", 1),
             sparse_prefill=getattr(args, "moe_sparse_prefill", False),
+            fused_shared_expert=getattr(args, "moe_fused_shared_expert", False),
         )
         kw.update(overrides)
         return cls(**kw)
@@ -180,7 +203,7 @@ class Qwen38MoE:
                 return False
             return Path(f"{cache_dir / name}_dtype_{dtype.name}_layout_{layout.name}.tensorbin").is_file()
 
-        def put(make, mapper, name, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT):
+        def put(make, mapper, name, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG):
             # make() builds the host tensor from the checkpoint. With a cached device tensor it is not
             # called, so a lazy state dict never reads the (~5 GB per layer) expert weights from disk.
             t = None if cached(name, dtype, layout) else make().contiguous()
@@ -189,7 +212,7 @@ class Qwen38MoE:
                 dtype=dtype,
                 layout=layout,
                 device=mesh,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                memory_config=memory_config,
                 mesh_mapper=mapper,
                 cache_file_name=None if cache_dir is None else str(cache_dir / name),
             )
@@ -234,18 +257,53 @@ class Qwen38MoE:
         )
 
         # Shared expert: column-parallel gate/up, row-parallel down over the TP axis.
-        self.w_sh_gate = put(
-            lambda: sd["shared_expert.gate_proj.weight"].T[None, None], tp_shard(-1), "shared_gate", ttnn.bfloat8_b
-        )
-        self.w_sh_up = put(
-            lambda: sd["shared_expert.up_proj.weight"].T[None, None], tp_shard(-1), "shared_up", ttnn.bfloat8_b
-        )
         self.w_sh_down = put(
             lambda: sd["shared_expert.down_proj.weight"].T[None, None], tp_shard(-2), "shared_down", ttnn.bfloat8_b
         )
-        self.w_sh_scale = put(
-            lambda: sd["shared_expert_gate.weight"].float().T[None, None], replicate, "shared_scale"
-        )  # [1,1,H,1]
+        # Fused shared expert: gate / up / scale as one bf8_b weight [1,1,H,2*I/tp+TILE] per device, width-sharded
+        # over the DRAM banks. Decode runs it as one DRAM-sharded matmul, prefill as a 2D matmul on the same weight.
+        # Only one of the two forms is loaded: the fused weight, or the separate gate / up / scale weights.
+        if cfg.fused_shared_expert:
+            self.w_sh_gate = self.w_sh_up = self.w_sh_scale = None
+            if cfg.hidden % (SHARED_FUSED_ACT_CORES * ttnn.TILE_SIZE) != 0:
+                raise ValueError(f"hidden {cfg.hidden} does not split into {SHARED_FUSED_ACT_CORES} tile-aligned shards")
+            fused_width = 2 * (cfg.shared_inter // mesh.shape[cfg.tp_axis]) + ttnn.TILE_SIZE
+            self.w_sh_gate_up_scale = put(
+                lambda: concat_shared_weights(
+                    sd["shared_expert.gate_proj.weight"].float().T,
+                    sd["shared_expert.up_proj.weight"].float().T,
+                    sd["shared_expert_gate.weight"].float().T,
+                    mesh.shape[cfg.tp_axis],
+                )[None, None],
+                tp_shard(-1),
+                "shared_gate_up_scale_dramshard",
+                ttnn.bfloat8_b,
+                memory_config=tpc.create_dram_sharded_mem_config(cfg.hidden, fused_width),
+            )
+            self.sh_fused_act_memcfg = ttnn.create_sharded_memory_config(
+                shape=(ttnn.TILE_SIZE, cfg.hidden // SHARED_FUSED_ACT_CORES),
+                core_grid=ttnn.CoreGrid(x=SHARED_FUSED_ACT_CORES, y=1),
+                strategy=ttnn.ShardStrategy.WIDTH,
+                orientation=ttnn.ShardOrientation.ROW_MAJOR,
+                use_height_and_width_as_shard_shape=True,
+            )
+            self.sh_fused_progcfg = tpc.create_dram_sharded_matmul_program_config(
+                ttnn.TILE_SIZE, cfg.hidden, fused_width, num_cores=SHARED_FUSED_ACT_CORES
+            )
+        else:
+            self.w_sh_gate = put(
+                lambda: sd["shared_expert.gate_proj.weight"].T[None, None],
+                tp_shard(-1),
+                "shared_gate",
+                ttnn.bfloat8_b,
+            )
+            self.w_sh_up = put(
+                lambda: sd["shared_expert.up_proj.weight"].T[None, None], tp_shard(-1), "shared_up", ttnn.bfloat8_b
+            )
+            self.w_sh_scale = put(
+                lambda: sd["shared_expert_gate.weight"].float().T[None, None], replicate, "shared_scale"
+            )  # [1,1,H,1]
+            self.w_sh_gate_up_scale = None
 
         self.mapping = expert_mapping(mesh, cfg.n_experts)
 
@@ -489,17 +547,44 @@ class Qwen38MoE:
         ttnn.deallocate(weighted)
         return partial
 
+    def _shared_projections_fused(self, x):
+        """gate / up [1,1,N,I/tp] and the scale logit [1,1,N,1] of this column from one linear over the fused
+        [gate | up | scale | 0] weight, sliced. N <= 32: DRAM-sharded matmul; larger N: 2D matmul."""
+        n = x.shape[-2]
+        local = self.cfg.shared_inter // self.mesh.shape[self.cfg.tp_axis]
+        fused = tpc.sharded_decode_matmul(
+            x,
+            self.w_sh_gate_up_scale,
+            COMPUTE_HIFI2,
+            self.sh_fused_progcfg,
+            self.sh_fused_act_memcfg,
+            tpc.create_prefill_matmul_program_config,
+            self.cfg.hidden,
+        )  # [1,1,N,2*local+TILE], DRAM interleaved
+        gate = ttnn.slice(fused, (0, 0, 0, 0), (1, 1, n, local))
+        up = ttnn.slice(fused, (0, 0, 0, local), (1, 1, n, 2 * local))
+        logit = ttnn.slice(fused, (0, 0, 0, 2 * local), (1, 1, n, 2 * local + 1))
+        ttnn.deallocate(fused)
+        return gate, up, logit
+
     def _shared_partial(self, x):
         """This column's slice of the gated shared expert -> [1,1,N,H] partial."""
-        gate = ttnn.linear(x, self.w_sh_gate, compute_kernel_config=COMPUTE_HIFI2)
-        up = ttnn.linear(x, self.w_sh_up, compute_kernel_config=COMPUTE_HIFI2)
+        if self.w_sh_gate_up_scale is not None:
+            gate, up, logit = self._shared_projections_fused(x)
+        else:
+            gate = ttnn.linear(x, self.w_sh_gate, compute_kernel_config=COMPUTE_HIFI2)
+            up = ttnn.linear(x, self.w_sh_up, compute_kernel_config=COMPUTE_HIFI2)
+            logit = None
         act = ttnn.mul(gate, up, input_tensor_a_activations=[ttnn.UnaryOpType.SILU])
         ttnn.deallocate(gate)
         ttnn.deallocate(up)
         down = ttnn.linear(act, self.w_sh_down, compute_kernel_config=COMPUTE_HIFI2)
         ttnn.deallocate(act)
+        if logit is None:
+            logit = ttnn.linear(x, self.w_sh_scale, compute_kernel_config=COMPUTE_HIFI4)
         # sigmoid(x . w) is a per-token scalar; scaling each column's partial by it commutes with the sum.
-        scale = ttnn.sigmoid(ttnn.linear(x, self.w_sh_scale, compute_kernel_config=COMPUTE_HIFI4))
+        scale = ttnn.sigmoid(logit)
+        ttnn.deallocate(logit)
         out = ttnn.mul(down, scale)
         ttnn.deallocate(down)
         ttnn.deallocate(scale)

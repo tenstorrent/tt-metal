@@ -1,0 +1,67 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Device profile of the Flash-Next MoE on Galaxy (8, 4) at Flash-Next dims, random weights, with the shared expert
+composed (three linears) or fused (one linear over [gate | up | scale | 0], DRAM-sharded at decode; Task 65.2).
+
+Case ids: shared-expert (only the shared expert, Qwen38MoE._shared_partial) or full-moe (the whole block, forward);
+separate-matmuls (gate / up / scale as three linears) or fused-matmul (one linear over the fused weight);
+decode1 / decode32 (N tokens per row) or prefill128.
+2 warm-up calls, then 3 profiled calls between the PROFILE_START / PROFILE_END signposts. Run each case in its own
+process (Tracy post-processing fails on mixed runs); the tracy wrapper drops the quotes, so -k takes one word, a
+piece of the case id, then summarize with perf/analyze_profile_moe.py, passing PROFILED_CALLS as --calls:
+
+    python -m tracy -r -p --no-op-info-cache -m pytest \
+        models/demos/qwen38_flash_next/tests/test_profile_moe.py -k shared-expert-fused-matmul-decode32
+    python models/demos/qwen38_flash_next/perf/analyze_profile_moe.py --calls 3 generated/profiler/reports/<run>
+"""
+import pytest
+import torch
+from tracy import signpost
+
+import ttnn
+from models.demos.qwen38_flash_next.tests import hf_reference as ref
+from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy, to_rows
+from models.demos.qwen38_flash_next.tt.moe import MoEConfig, Qwen38MoE
+
+WARMUP_CALLS = 2
+PROFILED_CALLS = 3
+
+
+def _profile(mesh_device, call):
+    for _ in range(WARMUP_CALLS):
+        ttnn.deallocate(call())
+    ttnn.synchronize_device(mesh_device)
+    signpost("PROFILE_START")
+    for _ in range(PROFILED_CALLS):
+        ttnn.deallocate(call())
+    ttnn.synchronize_device(mesh_device)
+    signpost("PROFILE_END")
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize("tokens", [1, 32, 128], ids=["decode1", "decode32", "prefill128"])
+@pytest.mark.parametrize(
+    "fused_shared_expert", [pytest.param(False, id="separate-matmuls"), pytest.param(True, id="fused-matmul")]
+)
+@pytest.mark.parametrize("target", [pytest.param("shared", id="shared-expert"), pytest.param("moe", id="full-moe")])
+def test_profile_moe(mesh_device, target, fused_shared_expert, tokens):
+    rows = mesh_device.shape[0]
+    cfg = ref.text_config()
+    hf_moe = ref.moe(cfg)
+    moe = Qwen38MoE(
+        mesh_device,
+        MoEConfig(
+            hidden=cfg.hidden_size,
+            n_experts=cfg.num_experts,
+            top_k=cfg.num_experts_per_tok,
+            inter=cfg.moe_intermediate_size,
+            shared_inter=cfg.shared_expert_intermediate_size,
+            norm_topk_prob=cfg.norm_topk_prob,
+            fused_shared_expert=fused_shared_expert,
+        ),
+        ref.state_dict(hf_moe),
+    )
+    x = to_rows(mesh_device, torch.randn(rows, 1, tokens, cfg.hidden_size).to(torch.bfloat16))
+    call = moe._shared_partial if target == "shared" else moe.forward
+    _profile(mesh_device, lambda: call(x))
