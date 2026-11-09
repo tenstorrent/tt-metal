@@ -39,11 +39,17 @@ HF_REVISION_ENV = "QWEN38_HF_REVISION"  # another revision of the hub id, e.g. t
 
 
 def hub_snapshot(repo_id, allow_patterns=None):
-    """Local snapshot dir of a hub id at its pinned revision ($QWEN38_HF_REVISION, else PINNED_HF_REVISIONS, else
-    main), downloading the allowed files if needed; from the cache only with HF_HUB_OFFLINE=1 or CI."""
+    """Local snapshot dir of a hub id at its pinned revision ($QWEN38_HF_REVISION, else PINNED_HF_REVISIONS; raises
+    if neither gives one, never main), downloading the allowed files if needed; from the cache only with
+    HF_HUB_OFFLINE=1 or CI."""
     from huggingface_hub import snapshot_download
 
     revision = os.getenv(HF_REVISION_ENV) or PINNED_HF_REVISIONS.get(repo_id)
+    if revision is None:
+        raise ValueError(
+            f"{repo_id!r} has no pinned revision in PINNED_HF_REVISIONS and {HF_REVISION_ENV} is not set; "
+            "add a pin before calling hub_snapshot."
+        )
     offline = os.getenv("HF_HUB_OFFLINE") == "1" or os.getenv("CI") == "true"
     return snapshot_download(repo_id, revision=revision, local_files_only=offline, allow_patterns=allow_patterns)
 
