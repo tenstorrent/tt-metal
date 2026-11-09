@@ -137,7 +137,38 @@ def _norm_gamma(mesh, weight):
     )
 
 
-class Qwen38Attention(TPAttention):
+class AttentionOpsMixin:
+    """AttentionOpts items 1 and 2 for an attention block, shared by Qwen38Attention and the one-user-per-chip
+    Qwen38SlotAttention. Needs self.opts, self.tw (q_norm / k_norm as 1 + w) and, with norm_weight_in_rms_norm,
+    self.q_gamma / self.k_gamma (init_norm_weights)."""
+
+    def init_norm_weights(self, mesh, q_norm, k_norm):
+        """The q / k norm weights as ttnn.rms_norm weights (AttentionOpts.norm_weight_in_rms_norm)."""
+        if self.opts.norm_weight_in_rms_norm:
+            self.q_gamma = _norm_gamma(mesh, q_norm)
+            self.k_gamma = _norm_gamma(mesh, k_norm)
+
+    def _qk_norm(self, q, k):
+        """Per-head RMSNorm of q and k with the zero-centred HF weights (1 + w)."""
+        L1 = ttnn.L1_MEMORY_CONFIG
+        if self.opts.norm_weight_in_rms_norm:
+            q_normed = ttnn.rms_norm(q, epsilon=1e-6, weight=self.q_gamma, memory_config=L1)
+            k_normed = ttnn.rms_norm(k, epsilon=1e-6, weight=self.k_gamma, memory_config=L1)
+            return q_normed, k_normed
+        q_normed = ttnn.multiply(ttnn.rms_norm(q, epsilon=1e-6, memory_config=L1), self.tw["q_norm"], memory_config=L1)
+        k_normed = ttnn.multiply(ttnn.rms_norm(k, epsilon=1e-6, memory_config=L1), self.tw["k_norm"], memory_config=L1)
+        return q_normed, k_normed
+
+    def _gated(self, attn, gate, memory_config):
+        """attn * sigmoid(gate), the attention output gate."""
+        if self.opts.sigmoid_in_gate_multiply:
+            return ttnn.multiply(
+                attn, gate, input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID], memory_config=memory_config
+            )
+        return ttnn.multiply(attn, ttnn.sigmoid(gate, memory_config=ttnn.L1_MEMORY_CONFIG), memory_config=memory_config)
+
+
+class Qwen38Attention(AttentionOpsMixin, TPAttention):
     def __init__(self, mesh, args, sd, tt_ccl, cache_dir=None, indexer_cfg=None, opts=AttentionOpts()):
         """sd: one layer's self_attn weights with HF names relative to `self_attn.` (q_proj, k_proj, v_proj,
         o_proj, q_norm, k_norm and indexer.*); a lazy checkpoint view stays lazy.
@@ -167,20 +198,7 @@ class Qwen38Attention(TPAttention):
         )
         self.kv_cache = None  # SparseKVCache, see reset_state
         self.opts = opts
-        if opts.norm_weight_in_rms_norm:
-            self.q_gamma = _norm_gamma(mesh, attn_sd["q_norm.weight"])
-            self.k_gamma = _norm_gamma(mesh, attn_sd["k_norm.weight"])
-
-    def _qk_norm(self, q, k):
-        """Per-head RMSNorm of q and k with the zero-centred HF weights (1 + w)."""
-        L1 = ttnn.L1_MEMORY_CONFIG
-        if self.opts.norm_weight_in_rms_norm:
-            q_normed = ttnn.rms_norm(q, epsilon=1e-6, weight=self.q_gamma, memory_config=L1)
-            k_normed = ttnn.rms_norm(k, epsilon=1e-6, weight=self.k_gamma, memory_config=L1)
-            return q_normed, k_normed
-        q_normed = ttnn.multiply(ttnn.rms_norm(q, epsilon=1e-6, memory_config=L1), self.tw["q_norm"], memory_config=L1)
-        k_normed = ttnn.multiply(ttnn.rms_norm(k, epsilon=1e-6, memory_config=L1), self.tw["k_norm"], memory_config=L1)
-        return q_normed, k_normed
+        self.init_norm_weights(mesh, attn_sd["q_norm.weight"], attn_sd["k_norm.weight"])
 
     def _rope(self, q, k, cos_tt, sin_tt, cos_full, sin_full, memory_config, decode_batch=None):
         """RoPE of q and k: the full-head rotary op per tensor (AttentionOpts.full_head_rope; tables from cos_full /
@@ -211,14 +229,6 @@ class Qwen38Attention(TPAttention):
             ttnn.deallocate(cos_full)
             ttnn.deallocate(sin_full)
         return roped
-
-    def _gated(self, attn, gate, memory_config):
-        """attn * sigmoid(gate), the attention output gate."""
-        if self.opts.sigmoid_in_gate_multiply:
-            return ttnn.multiply(
-                attn, gate, input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID], memory_config=memory_config
-            )
-        return ttnn.multiply(attn, ttnn.sigmoid(gate, memory_config=ttnn.L1_MEMORY_CONFIG), memory_config=memory_config)
 
     def reset_state(self):
         """New sequence: reset the indexer's key caches. The KV cache is allocated once and kept: a query's index row

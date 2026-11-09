@@ -180,7 +180,8 @@ class Qwen38FlashNextModel:
             )
         self.has_attention = any(not layer.is_linear for layer in self.layers)
         # Every attention layer is built with the same AttentionOpts; the model builds their RoPE tables.
-        # (The one-user-per-chip attention, Qwen38SlotAttention, keeps the partial RoPE and has no opts.)
+        # (The one-user-per-chip attention, Qwen38SlotAttention, keeps the partial RoPE: full_head_rope is off in its
+        # opts, so no full-head tables are built for it.)
         self.attention_opts = next(
             (getattr(layer.attention, "opts", None) for layer in self.layers if not layer.is_linear), None
         )
