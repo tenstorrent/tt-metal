@@ -40,6 +40,7 @@ import ttnn
 from models.demos.blackhole.qwen36.tt.tp_common import tp_mapper
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
 from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecoderLayer
+from models.demos.qwen38_flash_next.tt.gdn import gdn_state_dtype
 from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection, expand_streams
 from models.demos.qwen38_flash_next.tt.ngram_embedding import NGramConfig, Qwen38NGramEmbedding
 from models.demos.qwen38_flash_next.tt.row_split import (
@@ -126,6 +127,8 @@ class Qwen38FlashNextModel:
         # The row-split prefill's most tokens per row and step: prefill_chunk when given, else PREFILL_CHUNK_TOKENS in
         # both layouts (its time follows the number of steps, so the one-user-per-chip default of 1024 would cost more).
         self.split_chunk = PREFILL_CHUNK_TOKENS if prefill_chunk is None else prefill_chunk
+        # The row-split prefill's scan needs the fp32 GDN state; with bf16 (gdn.GDN_STATE_BF16_ENV) split_fits is False.
+        self.split_state_fp32 = gdn_state_dtype() == ttnn.float32
         if prefill_chunk is None:
             prefill_chunk = SLOT_PREFILL_CHUNK_TOKENS if slot_users else PREFILL_CHUNK_TOKENS
         assert prefill_chunk > 0 and prefill_chunk % PREFILL_CHUNK == 0, f"prefill_chunk {prefill_chunk}"
@@ -529,10 +532,12 @@ class Qwen38FlashNextModel:
         return attention[0].indexer.cfg.budget if attention else None
 
     def split_fits(self, n):
-        """Whether an n-token prompt can take the row-split prefill (row_split.row_split_fits): the QSA budget is a
-        multiple of rows * 128 tokens, and the last step, padded to rows * 128-token chunks, ends inside max_seq_len.
-        Otherwise prefill_one_prompt takes the copied prefill."""
-        return row_split_fits(n, self.rows, self.split_chunk, self.args.max_seq_len, dense_limit=self._qsa_budget())
+        """Whether an n-token prompt can take the row-split prefill (row_split.row_split_fits): the GDN state is fp32,
+        the QSA budget is a multiple of rows * 128 tokens, and the last step, padded to rows * 128-token chunks, ends
+        inside max_seq_len. Otherwise prefill_one_prompt takes the copied prefill, and the vLLM class prefill_slots."""
+        return self.split_state_fp32 and row_split_fits(
+            n, self.rows, self.split_chunk, self.args.max_seq_len, dense_limit=self._qsa_budget()
+        )
 
     def _row_split_plan(self, n):
         """The row-split steps of an n-token prompt (row_split.plan_row_split with this model's QSA budget)."""
@@ -592,11 +597,12 @@ class Qwen38FlashNextModel:
         self._check_tokens(tokens, f"prefill_slot_split slot {slot}")
         n = tokens.numel()
         assert 0 < n < self.args.max_seq_len, f"slot {slot}: prompt of {n} tokens"
+        # Before any state changes: a prompt the split cannot take must leave every slot as it was.
+        if not self.split_fits(n):
+            raise ValueError(
+                f"slot {slot}: a {n}-token prompt cannot take the row split (split_fits); use prefill_slots"
+            )
         steps = self._row_split_plan(n)
-        assert steps[-1].end <= self.args.max_seq_len, (
-            f"row-split prefill to {steps[-1].end} positions > max_seq_len {self.args.max_seq_len} "
-            "(split_fits is False: use prefill_slots)"
-        )
         r, c = table.chip(slot)
         # Before anything of the prefill runs (begin_slot_split included).
         self.ensure_warm(self._split_programs(steps, n, c))

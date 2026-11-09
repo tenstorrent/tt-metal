@@ -7,9 +7,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+import ttnn
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tt import qwen38_vllm
-from models.demos.qwen38_flash_next.tt.model import PREFILL_CHUNK
+from models.demos.qwen38_flash_next.tt.gdn import GDN_STATE_BF16_ENV, gdn_state_dtype
+from models.demos.qwen38_flash_next.tt.model import PREFILL_CHUNK, Qwen38FlashNextModel
 from models.demos.qwen38_flash_next.tt.qwen38_vllm import (
     MESH_SHAPE,
     Qwen38FlashNextForCausalLM,
@@ -368,6 +370,28 @@ def test_other_prefills_keep_the_slot_prefill(wrapper, prompts, slots, occupied,
     _prefill(wrapper, prompts, slots, occupied_slots=occupied)
     assert not wrapper.model.splits, why
     assert len(wrapper.model.prefills) == 1, why
+
+
+@pytest.mark.parametrize("bf16_state", [False, True], ids=["fp32-state", "bf16-state"])
+def test_bf16_gdn_state_keeps_the_slot_prefill(monkeypatch, bf16_state):
+    """The row split's scan needs the fp32 GDN state: with QWEN35_GDN_STATE_BF16=1 the model's own split_fits refuses
+    it, so a long request alone takes prefill_slots and the split (which resets every slot) never starts."""
+    if bf16_state:
+        monkeypatch.setenv(GDN_STATE_BF16_ENV, "1")
+    else:
+        monkeypatch.delenv(GDN_STATE_BF16_ENV, raising=False)
+    model = RecordingModel(max_seq_len=1 << 17)
+    # The attributes Qwen38FlashNextModel.split_fits reads, set as the model's __init__ sets them.
+    model.split_chunk = 2048
+    model.split_state_fp32 = gdn_state_dtype() == ttnn.float32
+    model._qsa_budget = lambda: None
+    model.split_fits = Qwen38FlashNextModel.split_fits.__get__(model)
+    wrapper = Qwen38FlashNextForCausalLM(model, per_lane=COLS)
+    _prefill(wrapper, [list(range(LONG))], slots=[5], occupied_slots=[])
+    if bf16_state:
+        assert not model.splits and len(model.prefills) == 1
+    else:
+        assert len(model.splits) == 1 and not model.prefills
 
 
 def test_row_split_can_be_turned_off(monkeypatch):

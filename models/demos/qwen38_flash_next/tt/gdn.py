@@ -55,6 +55,15 @@ _SCAN_COMPUTE = ttnn.types.BlackholeComputeKernelConfig(
 )
 
 
+# Set to "1": the GDN recurrent state in bf16 instead of fp32 (qwen36's switch, read by its TPGatedDeltaNet too).
+GDN_STATE_BF16_ENV = "QWEN35_GDN_STATE_BF16"
+
+
+def gdn_state_dtype():
+    """The dtype of the GDN recurrent state: fp32, or bf16 with GDN_STATE_BF16_ENV=1. The row-split prefill needs fp32."""
+    return ttnn.bfloat16 if os.environ.get(GDN_STATE_BF16_ENV) == "1" else ttnn.float32
+
+
 def softplus_add_fp32(a, bias):
     """softplus(a + bias) -> fp32 (a bf16, bias fp32)."""
     return ttnn.softplus(ttnn.add(a, bias, dtype=ttnn.float32), beta=1.0, threshold=20.0)
@@ -113,8 +122,7 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         """The decode state of n_users users per mesh row as one batch (zeros, allocated once): recurrent state
         [n_users, Nv, Dk, Dv] and K conv-window taps [1, n_users, qkv_dim_tp]; plus each user's prefill conv carry."""
         self.n_users = n_users
-        rec_dtype = ttnn.bfloat16 if os.environ.get("QWEN35_GDN_STATE_BF16") == "1" else ttnn.float32
-        self._row_rec = self._zeros((n_users, self.Nv, self.Dk, self.Dv), rec_dtype)
+        self._row_rec = self._zeros((n_users, self.Nv, self.Dk, self.Dv), gdn_state_dtype())
         self._row_conv = [self._zeros((1, n_users, self.qkv_dim_tp)) for _ in range(self.K)]
         self._carries = [self._zeros((1, self.K - 1, self.qkv_dim_tp)) for _ in range(n_users)]
         # qwen36's prefill zeroes tap 0 of the decode window from this (B = 1, one user at a time); without it, it
@@ -323,7 +331,7 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
             self.reset_state()
         assert (
             self.rec_state.dtype == ttnn.float32
-        ), "row-split prefill needs the fp32 GDN state (unset QWEN35_GDN_STATE_BF16)"
+        ), f"row-split prefill needs the fp32 GDN state (unset {GDN_STATE_BF16_ENV})"
         if step.is_first:
             # A new sequence: reset_state zeroed rec_state; the conv halo before position 0 is zeros.
             if getattr(self, "_split_carry", None) is not None:

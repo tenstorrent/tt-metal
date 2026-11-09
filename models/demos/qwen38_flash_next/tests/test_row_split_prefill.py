@@ -124,6 +124,7 @@ class _SelectorModel:
 
     rows = ROWS
     prefill_chunk = split_chunk = 2048
+    split_state_fp32 = True
 
     def __init__(self, budget, max_seq_len=1 << 17, slots=None):
         from types import SimpleNamespace
@@ -168,6 +169,33 @@ def test_prefill_one_prompt_selects_path():
     select(model, torch.zeros(3000, dtype=torch.long))  # ends at 2048 + 8 * 128 = 3072
     select(model, torch.zeros(3100, dtype=torch.long))  # ends at 2048 + 8 * 256 = 4096 > 4000
     assert model.calls == [("row_split", 3000), ("copied", 3100)]
+
+
+def test_bf16_gdn_state_takes_the_copied_prefill():
+    """The split's scan needs the fp32 GDN state: with a bf16 one (QWEN35_GDN_STATE_BF16=1) split_fits is False, so
+    prefill_one_prompt takes the copied prefill instead of failing inside the split."""
+    model = _SelectorModel(budget=2048)
+    model.split_state_fp32 = False
+    assert not model.split_fits(4096)
+    Qwen38FlashNextModel.prefill_one_prompt(model, torch.zeros(4096, dtype=torch.long))
+    assert model.calls == [("copied", 4096)]
+
+
+def test_slot_split_refuses_before_any_state_changes(expect_error):
+    """prefill_slot_split of a prompt split_fits refuses (here: bf16 GDN state) raises before it frees a slot or
+    resets any state: the other users keep their slots."""
+    from models.demos.qwen38_flash_next.tt.slots import SlotTable
+
+    model = _SelectorModel(budget=2048, slots=SlotTable(ROWS, 4))
+    model.split_state_fp32 = False
+    model._check_tokens = lambda tokens, what: None
+    model.slots.start([3])
+    model.slots.position[model.slots.chip(3)] = 17
+    with expect_error(ValueError, "cannot take the row split"):
+        Qwen38FlashNextModel.prefill_slot_split(model, 9, torch.zeros(4096, dtype=torch.long))
+    rc = model.slots.chip(3)
+    assert model.calls == [] and bool(model.slots.live[rc]) and int(model.slots.position[rc]) == 17
+    assert int(model.slots.live.sum()) == 1
 
 
 @pytest.mark.parametrize("n", [100, 4096])
