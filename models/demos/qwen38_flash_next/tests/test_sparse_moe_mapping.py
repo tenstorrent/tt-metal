@@ -5,14 +5,22 @@
 experts row-major over the mesh, the TTNN prefill MoE ops (ttnn.experimental.deepseek_prefill, whose combine derives
 each chip's experts from a column-major numbering) see them under DeepSeek ids. No device, no other model's code."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
+from models.demos.qwen38_flash_next.tt import sparse_moe
+from models.demos.qwen38_flash_next.tt.moe import MoEConfig
 from models.demos.qwen38_flash_next.tt.sparse_moe import (
     BFP8_TILE_BYTES,
+    COMBINE_FWD_REDUCTION,
+    DISPATCH_FWD_VC_PAGES,
     FABRIC2D_MAX_PAYLOAD_BYTES,
+    NUM_LINKS,
     SPARSE_MIN_TOKENS_PER_ROW,
     SPARSE_TOKEN_MULTIPLE,
+    Fabric2dBuffers,
     deepseek_expert_ids,
     dispatch_buffer_rows,
     expert_dispatch_table,
@@ -159,3 +167,100 @@ def test_fabric2d_payload_carries_a_token_within_the_hardware_limit():
     assert fabric2d_min_payload_bytes(flash_next_hidden) == 2 * flash_next_hidden + 64
     assert fabric2d_min_payload_bytes(flash_next_hidden) <= FABRIC2D_MAX_PAYLOAD_BYTES <= BLACKHOLE_MAX_PAYLOAD_BYTES
     assert FABRIC2D_MAX_PAYLOAD_BYTES % FABRIC_PAYLOAD_ALIGNMENT == 0
+
+
+class _FakeMesh:
+    shape = (ROWS, COLS)
+
+
+class _Allocators:
+    """Stands in for ttnn.experimental.deepseek_prefill's two buffer allocators: records their arguments and returns
+    named stand-ins."""
+
+    def __init__(self):
+        self.calls, self.freed = [], []
+
+    def dispatch_fabric2d_buffers(self, mesh, **kw):
+        self.calls.append(("dispatch", kw))
+        return "dispatch_forwarding", "dispatch_staging"
+
+    def combine_fabric2d_buffers(self, mesh, **kw):
+        self.calls.append(("combine", kw))
+        return "combine_forwarding"
+
+
+@pytest.fixture
+def allocators(monkeypatch):
+    fake = _Allocators()
+    ops = SimpleNamespace(
+        dispatch_fabric2d_buffers=fake.dispatch_fabric2d_buffers,
+        combine_fabric2d_buffers=fake.combine_fabric2d_buffers,
+    )
+    monkeypatch.setattr(sparse_moe.ttnn, "experimental", SimpleNamespace(deepseek_prefill=ops))
+    monkeypatch.setattr(sparse_moe.ttnn, "deallocate", fake.freed.append)
+    return fake
+
+
+def _flash_next_cfg(**kw):
+    return MoEConfig(hidden=2560, n_experts=N_EXPERTS, top_k=10, inter=640, shared_inter=640, **kw)
+
+
+def test_fabric2d_buffers_are_sized_for_the_ops_calls(allocators):
+    """One set for the largest token count, with the arguments the dispatch / combine calls pass."""
+    buffers = Fabric2dBuffers(_FakeMesh(), 2560, EXPERTS_PER_DEVICE, 10, 4096)
+    assert buffers.tensors == ("dispatch_forwarding", "dispatch_staging", "combine_forwarding")
+    assert allocators.calls == [
+        (
+            "dispatch",
+            dict(
+                emb_dim=2560,
+                seq_len_per_chip=4096,
+                cluster_axis=0,
+                num_links=NUM_LINKS,
+                fwd_vc_pages=DISPATCH_FWD_VC_PAGES,
+            ),
+        ),
+        (
+            "combine",
+            dict(
+                emb_dim=2560,
+                seq_len_per_chip=4096,
+                experts_per_chip=EXPERTS_PER_DEVICE,
+                num_experts_per_tok=10,
+                cluster_axis=0,
+                num_links=NUM_LINKS,
+                fwd_reduction=COMBINE_FWD_REDUCTION,
+            ),
+        ),
+    ]
+    buffers.deallocate()
+    assert allocators.freed == list(buffers.tensors)
+
+
+def test_fabric2d_buffers_refuse_more_tokens_than_allocated(allocators, expect_error):
+    buffers = Fabric2dBuffers(_FakeMesh(), 2560, EXPERTS_PER_DEVICE, 10, 2048)
+    buffers.check_tokens(2048)
+    buffers.check_tokens(1024)  # a buffer sized for more serves fewer
+    with expect_error(ValueError, "sparse_max_tokens"):
+        buffers.check_tokens(2048 + SPARSE_TOKEN_MULTIPLE)
+
+
+@pytest.mark.parametrize(
+    "kw, shared",
+    [
+        (dict(sparse_prefill=True, sparse_fabric2d=True, sparse_max_tokens=4096), True),
+        (dict(sparse_prefill=True, sparse_fabric2d=False, sparse_max_tokens=4096), False),  # Ring transport
+        (dict(sparse_prefill=False, sparse_fabric2d=True, sparse_max_tokens=4096), False),  # dense prefill
+        (dict(sparse_prefill=True, sparse_fabric2d=True, sparse_max_tokens=None), False),  # size unknown
+    ],
+)
+def test_model_shares_buffers_only_on_the_fabric2d_sparse_path(allocators, kw, shared):
+    buffers = Fabric2dBuffers.for_config(_FakeMesh(), _flash_next_cfg(**kw))
+    assert (buffers is not None) == shared
+    if shared:
+        assert (buffers.hidden, buffers.experts_per_device, buffers.top_k, buffers.tokens) == (
+            2560,
+            EXPERTS_PER_DEVICE,
+            10,
+            4096,
+        )

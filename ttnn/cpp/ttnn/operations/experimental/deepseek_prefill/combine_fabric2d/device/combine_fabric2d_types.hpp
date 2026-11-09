@@ -56,6 +56,11 @@ struct CombineFabric2dInputs {
     // Optional because the framework reflects over every member to find the mesh and hash the cache
     // key, and an empty Tensor is not a valid thing to reflect over.
     std::optional<ttnn::Tensor> global_expert_idx_table;
+    // The DRAM tokens passing through a chip are relayed in, of forwarding_buffer_spec or larger (one buffer sized for
+    // the largest call serves every smaller one: the op uses only its first pages). Absent, the op allocates its own at
+    // cache miss and the cached program keeps it, one per seq_len_per_chip, until the program cache is cleared. A
+    // tensor arg rather than an attribute so a cache hit rebinds its address.
+    std::optional<ttnn::Tensor> forwarding_buffer;
 };
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::combine_fabric2d
