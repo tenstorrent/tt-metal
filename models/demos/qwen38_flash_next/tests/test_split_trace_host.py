@@ -200,3 +200,22 @@ def test_trace_memory_report(env):
     tracer = SplitStepTrace(model, max_traces=8)
     model.run(3 * ROWS * CHUNK, tracer)
     assert split_trace.trace_memory(model.mesh) == {"allocated": 8 * 8 * 3, "total": 8 * 64}
+
+
+def test_capture_stats_per_key(env):
+    """Each capture records its time and the trace region bytes its trace took (8 bytes per bank x 8 banks in the
+    fake region); a failed capture records nothing."""
+    model, calls = env
+    tracer = SplitStepTrace(model, max_traces=8)
+    n = 3 * ROWS * CHUNK  # 3 keys
+    model.run(n, tracer)
+    keys = [s.key for s in model.steps(n)]
+    assert list(tracer.capture_stats) == keys
+    for stats in tracer.capture_stats.values():
+        assert stats["trace_bytes"] == 8 * 8 and stats["seconds"] >= 0
+
+    calls.region = 0
+    tracer.release()
+    tracer.capture_stats.clear()
+    model.run(n, tracer)
+    assert not tracer.capture_stats, "a failed capture is not recorded"

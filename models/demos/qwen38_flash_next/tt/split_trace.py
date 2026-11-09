@@ -23,7 +23,8 @@ the rule that no program compiles while a trace exists: a prompt with a new key 
 Robustness: a capture that fails (the mesh's trace region is full: a TT_FATAL from end_trace_capture) does not reach
 the caller. The kind's traces are released, the rest of this prompt's captures are skipped (the prompt itself already
 ran eagerly), a warning is logged once, and serving goes on; a key whose capture fails with no trace of its kind live
-is never captured again (it cannot fit). trace_memory() reports the trace region's use (ttnn.get_memory_view).
+is never captured again (it cannot fit). trace_memory() reports the trace region's use (ttnn.get_memory_view);
+every capture logs its time and the trace region bytes its trace took (StepTrace.capture_stats).
 
 Bounds: at most MAX_SPLIT_TRACES / MAX_SLOT_PREFILL_TRACES live traces per kind (env QWEN38_MAX_SPLIT_TRACES /
 QWEN38_MAX_SLOT_PREFILL_TRACES; least recently used released first), and after the captures the
@@ -33,6 +34,7 @@ traces (slot_trace.TRACE_REGION_SIZE).
 """
 
 import os
+import time
 from collections import OrderedDict
 
 from loguru import logger
@@ -85,6 +87,7 @@ class StepTrace:
         self.releases = 0
         self.failures = 0  # captures that failed (trace region full)
         self.unfit = set()  # keys whose capture failed with no trace of this kind live: never captured again
+        self.capture_stats = {}  # key -> {"seconds", "trace_bytes"} of its last capture (_record_capture)
         self._warned = False
 
     # ---- what a subclass provides
@@ -144,6 +147,8 @@ class StepTrace:
         """Capture one step -> whether it succeeded. A failure (the trace region is full) releases this kind's traces
         instead of raising: the prompt already ran eagerly, and the next prompts capture again into the freed region."""
         trace_id, out = None, None
+        region_before = trace_memory(self.model.mesh)
+        t0 = time.perf_counter()
         try:
             trace_id = ttnn.begin_trace_capture(self.model.mesh, cq_id=0)
             try:
@@ -153,9 +158,19 @@ class StepTrace:
         except Exception as error:  # noqa: BLE001 - TT_FATAL "only ...B is allocated for trace region", and the like
             self._capture_failed(step.key, trace_id, out, error)
             return False
+        self._record_capture(step.key, time.perf_counter() - t0, region_before, trace_memory(self.model.mesh))
         self.traces[step.key] = (trace_id, dict(step.recorded), out)
         self.captured.append(step.key)
         return True
+
+    def _record_capture(self, key, seconds, before, after):
+        """Keep and log what one capture cost: host time of begin .. end_trace_capture, and the trace region bytes
+        (all banks) the new trace took. bytes is None when the device does not report the region (trace_memory)."""
+        trace_bytes = after["allocated"] - before["allocated"] if before and after else None
+        self.capture_stats[key] = {"seconds": seconds, "trace_bytes": trace_bytes}
+        region = f"{trace_bytes / 2**20:.1f} MiB, region {after['allocated'] / 2**20:.0f} / " if trace_bytes else ""
+        total = f"{after['total'] / 2**20:.0f} MiB" if trace_bytes else "trace region not reported"
+        logger.info(f"{type(self).__name__}: captured {key} in {seconds:.2f} s, {region}{total}")
 
     def _capture_failed(self, key, trace_id, out, error):
         alone = not self.traces
