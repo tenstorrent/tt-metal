@@ -52,31 +52,71 @@ class PrefillChunk:
     blocks: object = None  # uint32 per chip: block cache row (start / ratio, or SKIP)
     tail: object = None  # bf16 [1, 1, 1, T_pad] per chip: 1 on the prompt's trailing partial block (ending chips)
     keep: object = None  # fp32 [1, 1, 1, 1] per chip: 0 where the prompt ends in this chunk, else 1
+    step: object = None  # the slots.SlotPass whose persistent inputs these are (None: owned uploads, freed by free)
+    ratio: int = 4  # the QSA block size
 
     @classmethod
-    def build(cls, mesh, start, length, valid, ends, ratio):
-        """valid / ends as above; ratio: the QSA block size."""
+    def build(cls, mesh, start, length, valid, ends, ratio, step=None):
+        """valid / ends as above; ratio: the QSA block size. step: a slots.SlotPass with persistent inputs:
+        the per-chip tensors are its inputs (written in place, not freed here); None: owned uploads."""
+        chunk = cls.host(start, length, valid, ends, ratio)
+        if step is None:
+            chunk.rows = per_chip_positions(mesh, chunk.host_rows())
+            chunk.blocks = per_chip_positions(mesh, chunk.host_blocks())
+            chunk.tail = per_chip(mesh, chunk.host_tail(), ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)  # [1, 1, 1, T_pad]
+            chunk.keep = per_chip(mesh, chunk.host_keep(), ttnn.float32, layout=ttnn.TILE_LAYOUT)
+            return chunk
+        step.chunk, chunk.step = chunk, step
+        chunk.inputs(step)
+        return chunk
+
+    @classmethod
+    def host(cls, start, length, valid, ends, ratio):
+        """The chunk's host description only (no device tensors): what a traced pass's input makers read."""
         valid = torch.as_tensor(valid)
         ends = torch.as_tensor(ends, dtype=torch.bool)
         assert not (ends & (valid == 0)).any(), "a prompt ends in a chunk it has no tokens in"
-        writes = valid > 0
-        chunk = cls(start, length, valid, ends)
-        skip = torch.tensor(SKIP)
-        chunk.rows = per_chip_positions(mesh, torch.where(writes, torch.tensor(start), skip))
-        chunk.blocks = per_chip_positions(mesh, torch.where(writes, torch.tensor(start // ratio), skip))
-        padded = -(-length // (ratio * ttnn.TILE_SIZE)) * ratio * ttnn.TILE_SIZE
-        tail = torch.zeros(*valid.shape, 1, padded)
-        for r, c in ends.nonzero().tolist():
-            e = int(valid[r, c])
-            tail[r, c, 0, e // ratio * ratio : e] = 1.0
-        chunk.tail = per_chip(mesh, tail, ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)  # [1, 1, 1, padded] per chip
-        chunk.keep = per_chip(mesh, (~ends).float()[:, :, None, None], ttnn.float32, layout=ttnn.TILE_LAYOUT)
-        return chunk
+        return cls(start, length, valid, ends, ratio=ratio)
+
+    def inputs(self, step):
+        """The per-chip tensors as the step's persistent inputs (makers read the step's own chunk)."""
+        positions = dict(dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, placement="chips")
+        self.rows = step.input("chunk_rows", lambda s: _positions(s.chunk.host_rows()), **positions)
+        self.blocks = step.input("chunk_blocks", lambda s: _positions(s.chunk.host_blocks()), **positions)
+        self.tail = step.input("chunk_tail", lambda s: s.chunk.host_tail(), ttnn.bfloat16, placement="chips")
+        self.keep = step.input("chunk_keep", lambda s: s.chunk.host_keep(), ttnn.float32, placement="chips")
+
+    def host_rows(self):
+        """int [rows, cols]: the KV row each chip writes from (start), SKIP where its user does not take part."""
+        return torch.where(self.valid > 0, torch.tensor(self.start), torch.tensor(SKIP))
+
+    def host_blocks(self):
+        return torch.where(self.valid > 0, torch.tensor(self.start // self.ratio), torch.tensor(SKIP))
+
+    def host_tail(self):
+        """[rows, cols, 1, T_pad]: 1 on the trailing partial block of each prompt ending here."""
+        padded = -(-self.length // (self.ratio * ttnn.TILE_SIZE)) * self.ratio * ttnn.TILE_SIZE
+        tail = torch.zeros(*self.valid.shape, 1, padded)
+        for r, c in self.ends.nonzero().tolist():
+            e = int(self.valid[r, c])
+            tail[r, c, 0, e // self.ratio * self.ratio : e] = 1.0
+        return tail
+
+    def host_keep(self):
+        return (~self.ends).float()[:, :, None, None]
 
     def free(self):
+        if self.step is not None:  # persistent inputs: not the chunk's
+            return
         for t in (self.rows, self.blocks, self.tail, self.keep):
             if t is not None:
                 ttnn.deallocate(t)
+
+
+def _positions(p):
+    """int [rows, cols] (SKIP allowed) -> int32 [rows, cols, 1, 1] (per_chip_positions' host value; SKIP wraps to -1,
+    the same bits as uint32)."""
+    return torch.as_tensor(p, dtype=torch.int64).to(torch.int32)[..., None, None]
 
 
 def decode_width(n_blocks, block_topk, cache_rows):
@@ -144,17 +184,55 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
     # No device constant made by a prefill outlives the call: a prefill runs between decode trace replays, and a
     # tensor allocated after a capture may sit where the trace keeps its temporaries (a replay overwrites it). The
     # block-key RoPE rows and the tail rows are therefore built per call instead of kept in the base class's caches.
-    def _block_keys(self, k, start=0, cache_rope=True):
-        return super()._block_keys(k, start=start, cache_rope=False)
+    def _pass(self):
+        """The prefill pass with persistent inputs this call belongs to, or None."""
+        chunk = getattr(self, "_chunk", None)
+        return None if chunk is None else chunk.step
+
+    def _block_keys(self, k, start=0, cache_rope=True, rope=None):
+        step = self._pass()
+        if rope is None and step is not None:
+            # The block-key RoPE rows of the pass: a pass input (positions start, start + ratio, .. over k's rows).
+            c, n = self.cfg, k.shape[-2]
+
+            def table(s, i):
+                t = c.rope.host(torch.arange(start, start + n, c.compress_ratio) + self._rope_offset)[i]
+                return t.reshape(1, 1, t.shape[0], t.shape[-1])
+
+            rope = tuple(
+                step.input(("slot_block_rope", i), lambda s, i=i: table(s, i), ttnn.bfloat16, placement="replicate")
+                for i in (0, 1)
+            )
+        return super()._block_keys(k, start=start, cache_rope=False, rope=rope)
+
+    def _query_positions(self, lo, hi):
+        step = self._pass()
+        if step is None:
+            return super()._query_positions(lo, hi)
+
+        def make(s):  # the queries' positions (the key's: its start is part of it)
+            return torch.arange(lo, hi).float().reshape(1, 1, -1, 1)
+
+        # Named by the positions relative to the pass: distinct score groups, a bounded set of buffers.
+        name = ("slot_query", lo - step.chunk.start, hi - step.chunk.start)
+        return step.input(name, make, ttnn.float32, placement="replicate"), False
 
     def _prefill_tails(self, t0, t1):
-        """Tail index rows of the queries t0 .. t1 - 1, uploaded for this call (_sparse_indices frees them)."""
+        """Tail index rows of the queries t0 .. t1 - 1: a pass input, or uploaded for this call (_sparse_indices frees
+        them then)."""
         c = self.cfg
-        return self._put_indices(tail_rows(t0, t1, c.compress_ratio, c.index_width - c.budget))
+        rows = lambda: tail_rows(t0, t1, c.compress_ratio, c.index_width - c.budget)  # noqa: E731
+        step = self._pass()
+        if step is None:
+            return self._put_indices(rows())
+        name = ("slot_tails", t0 - step.chunk.start, t1 - step.chunk.start)  # relative to the pass, as slot_query
+        make = lambda s: rows().to(torch.int32)[None, None]  # noqa: E731
+        return step.input(name, make, ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, placement="replicate")
 
     def _sparse_indices(self, block_tokens, tails):
         out = super()._sparse_indices(block_tokens, tails)
-        ttnn.deallocate(tails)
+        if self._pass() is None:  # pass inputs stay
+            ttnn.deallocate(tails)
         return out
 
     def _prefill_blocks(self, start, padded):
@@ -231,19 +309,16 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
         ttnn.fill_cache(self._block_cache, block_k, 0, update_idx=step.start // c.compress_ratio)
         if not step.is_last:
             return
-        first = step.n // c.compress_ratio * c.compress_ratio
-        tail = torch.zeros(1, 1, 1, k_all.shape[-2])
-        tail[..., first - step.start : step.n - step.start] = 1.0
-        tail_t = ttnn.from_torch(
-            tail,
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=self.mesh,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
-        )
+        width = k_all.shape[-2]
+
+        def tail_mask(s):  # the same on every row (a step input: the last step's ops do not depend on n)
+            first = s.n // c.compress_ratio * c.compress_ratio
+            tail = torch.zeros(s.rows, 1, 1, width)
+            tail[..., first - s.start : s.n - s.start] = 1.0
+            return tail
+
+        tail_t = step.input(("qsa_split_tail_mask", width), tail_mask, ttnn.bfloat16)
         acc = ttnn.matmul(tail_t, k_all, dtype=ttnn.float32, compute_kernel_config=COMPUTE_HIFI4)  # [1, 1, 1, D]
-        ttnn.deallocate(tail_t)
         ttnn.copy(acc, self._acc)  # in place: a captured decode trace reads the sum there
         ttnn.deallocate(acc)
 

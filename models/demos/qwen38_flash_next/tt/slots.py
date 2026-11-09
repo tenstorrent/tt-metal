@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 import torch
 
 import ttnn
+from models.demos.qwen38_flash_next.tt.step_inputs import StepInputs
 
 # Position that skips a per-chip cache write (update_padded_kv_cache direct_offset, paged_update_cache with int32 -1).
 SKIP = 0xFFFFFFFF
@@ -76,7 +77,7 @@ def per_chip_indices(mesh, positions):
 
 
 @dataclass
-class SlotPass:
+class SlotPass(StepInputs):
     """One pass of the model over the slots, as the layers see it (built by the model, shared by the layers).
 
     prefill: a chunk of the new users' prompts; every chip's segment holds its user's tokens at the chunk positions
@@ -99,6 +100,32 @@ class SlotPass:
     ids_device: object = None
     ngram: object = None
     keep: object = None  # decode: DecodeKeep, the users of each mesh row that take the step
+    # Prefill with persistent inputs (step_inputs.py): the store its host-made inputs are written into
+    # (None: each layer uploads its own, as before), and whether the pass is being recorded into a trace.
+    store: object = None
+    capturing: bool = False
+    recorded: dict = field(default_factory=dict)
+    _inputs: dict = field(default_factory=dict)
+
+    @property
+    def input_store(self):
+        return self.store
+
+    @property
+    def persistent(self):
+        """Whether the pass's host-made inputs go into persistent buffers (prefill passes of the model)."""
+        return self.store is not None
+
+    @property
+    def columns(self):
+        """bool per column: whether any of the column's users takes part (the per-column PLE work runs for these)."""
+        return tuple(bool(v) for v in (torch.as_tensor(self.valid) > 0).any(0).tolist())
+
+    @property
+    def key(self):
+        """What selects a prefill pass's ops (and its trace): its positions, its length, and which columns take part.
+        Which users of a column take part, how many tokens they have, and where prompts end are device data."""
+        return (self.chunk.start, self.n_tokens, self.columns)
 
     @property
     def n_tokens(self):

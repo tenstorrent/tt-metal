@@ -181,6 +181,8 @@ def test_failed_warm_pass_runs_again_on_retry(expect_error):
     m = _model(1024, 8192)
     m.slots = SlotTable(ROWS, COLS)
     m.decode_trace = None
+    m._trace_sets = lambda: Qwen38FlashNextModel._trace_sets(m)
+    m._traces_exist = lambda: Qwen38FlashNextModel._traces_exist(m)
     m._warm_shapes = set()
     m.layers = []
     m.ensure_warm = lambda keys: Qwen38FlashNextModel.ensure_warm(m, keys)

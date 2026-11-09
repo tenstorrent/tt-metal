@@ -1,0 +1,202 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Host test (no device) of SplitStepTrace's bookkeeping: capture only the untraced keys, replay
+writes the step's inputs and applies its host side, at most max_traces live traces (least recently used released),
+inputs no live trace reads are freed, and the host state is the same after the captures as before. ttnn is a fake
+(test_row_split_fixed_buffers' per-row torch tensors, plus trace calls that only count)."""
+
+import types
+
+import pytest
+import torch
+
+import ttnn
+from models.demos.qwen38_flash_next.tests.test_row_split_fixed_buffers import ROWS, _fake_ttnn, _FakeMesh, _Uploads
+from models.demos.qwen38_flash_next.tt import row_split, split_trace, step_inputs
+from models.demos.qwen38_flash_next.tt.row_split import RowSplitMesh, RowSplitStep, plan_row_split
+from models.demos.qwen38_flash_next.tt.split_trace import SplitStepTrace
+
+CHUNK = 128
+
+
+class _Layer:
+    """A decoder layer stand-in: one step input of its own, and host state as the attention + PLE layers have."""
+
+    def __init__(self, idx):
+        self.idx, self.is_linear, self.ple = idx, False, object()
+        self.ple_state = types.SimpleNamespace(token_context=torch.zeros(ROWS, 2, dtype=torch.long))
+        self.attention = types.SimpleNamespace(indexer=types.SimpleNamespace(_pos=0, _rope_offset=0))
+        self.host_effects = []
+
+    def forward(self, step):
+        step.input(("layer", self.idx), lambda s: s.positions()[:, :1].float().reshape(s.rows, 1, 1), ttnn.float32)
+        if not step.capturing:
+            self.split_host_effects(step)
+
+    def split_host_effects(self, step):
+        self.host_effects.append(step.key)
+        self.attention.indexer._pos = step.n if step.is_last else step.plan.end
+        if step.is_last:
+            self.ple_state.token_context = torch.full((ROWS, 2), step.n)
+
+
+class _Model:
+    def __init__(self):
+        self.slots = object()
+        self.mesh = _FakeMesh()
+        self._row_split = RowSplitMesh(self.mesh).prepare()
+        self.layers = [_Layer(0), _Layer(1)]
+        self.runs = []
+
+    def _prefill_split_step(self, step):
+        self.runs.append((step.key, step.capturing))
+        step.input("token_ids", lambda s: s.row_ids().float().reshape(s.rows, 1, s.chunk), ttnn.float32)
+        for layer in self.layers:
+            layer.forward(step)
+        return "residual"
+
+    def steps(self, n, capturing=False):
+        plans = plan_row_split(n, ROWS, CHUNK)
+        tokens = torch.arange(n)
+        return [
+            RowSplitStep(self._row_split, p, n, i == 0, i == len(plans) - 1, tokens, capturing=capturing)
+            for i, p in enumerate(plans)
+        ]
+
+    def run(self, n, tracer):
+        """As Qwen38FlashNextModel._run_row_split + the capture of prefill_slot_split (all keys warm)."""
+        for step in self.steps(n):
+            if tracer.has(step.key):
+                tracer.replay(step)
+            else:
+                self._prefill_split_step(step)
+            step.close()
+        tracer.capture(self.steps(n, capturing=True))
+
+
+class _TraceCalls:
+    def __init__(self):
+        self.next_id, self.live, self.executed = 0, set(), []
+        self.region = None  # traces that fit at most (None: unlimited); end_trace_capture raises past it
+
+    def begin_trace_capture(self, mesh, cq_id):
+        self.next_id += 1
+        self.live.add(self.next_id)
+        return self.next_id
+
+    def end_trace_capture(self, mesh, trace_id, cq_id):
+        if self.region is not None and len(self.live) > self.region:
+            raise RuntimeError("TT_FATAL: Creating trace buffers of size 1B, but only 0B is allocated for trace region")
+
+    def execute_trace(self, mesh, trace_id, cq_id, blocking):
+        assert trace_id in self.live
+        self.executed.append(trace_id)
+
+    def release_trace(self, mesh, trace_id):
+        self.live.remove(trace_id)
+
+
+@pytest.fixture
+def env(monkeypatch):
+    uploads = _Uploads()
+    fake_ttnn = _fake_ttnn(uploads, uploads.host_writes)
+    monkeypatch.setattr(row_split, "ttnn", fake_ttnn)
+    monkeypatch.setattr(step_inputs, "ttnn", fake_ttnn)
+    calls = _TraceCalls()
+    monkeypatch.setattr(
+        split_trace,
+        "ttnn",
+        types.SimpleNamespace(
+            begin_trace_capture=calls.begin_trace_capture,
+            end_trace_capture=calls.end_trace_capture,
+            execute_trace=calls.execute_trace,
+            release_trace=calls.release_trace,
+            deallocate=lambda t: None,
+            get_memory_view=lambda mesh, buffer_type: types.SimpleNamespace(
+                num_banks=8, total_bytes_per_bank=64, total_bytes_allocated_per_bank=8 * len(calls.live)
+            ),
+            BufferType=types.SimpleNamespace(TRACE="trace"),
+        ),
+    )
+    return _Model(), calls
+
+
+def test_eager_then_capture_then_replay(env):
+    model, calls = env
+    tracer = SplitStepTrace(model, max_traces=8)
+    n = 3 * ROWS * CHUNK - 70  # 3 steps, the last one padded
+    model.run(n, tracer)
+    keys = [s.key for s in model.steps(n)]
+    assert model.runs == [(k, False) for k in keys] + [(k, True) for k in keys], "eager steps, then the captures"
+    assert set(tracer.traces) == set(keys) and not calls.executed
+    for layer in model.layers:  # the captures left the host state as the eager run did
+        assert layer.attention.indexer._pos == n and int(layer.ple_state.token_context[0, 0]) == n
+
+    model.runs.clear()
+    m = 3 * ROWS * CHUNK - 5  # the same keys, another prompt end: every step replays
+    model.run(m, tracer)
+    assert model.runs == [] and len(calls.executed) == 3
+    for layer in model.layers:
+        assert layer.host_effects[-3:] == keys
+        assert layer.attention.indexer._pos == m and int(layer.ple_state.token_context[0, 0]) == m
+    assert tracer.events() == {"captures": 3, "replays": 3, "releases": 0, "failures": 0, "live": 3}
+
+
+def test_at_most_max_traces_least_recent_released(env):
+    model, calls = env
+    tracer = SplitStepTrace(model, max_traces=2)
+    n = 3 * ROWS * CHUNK  # 3 keys
+    model.run(n, tracer)
+    keys = [s.key for s in model.steps(n)]
+    assert list(tracer.traces) == keys[1:] and len(calls.live) == 2, "the first key's trace was released"
+    # Inputs: only what the live traces read stays allocated.
+    live = {key for _, recorded, _ in tracer.traces.values() for (*_, key) in recorded.values()}
+    assert set(model._row_split._inputs) == live
+
+    tracer.release()
+    assert not tracer.traces and not calls.live and tracer.events()["releases"] == 1
+
+
+def test_full_trace_region_falls_back_to_eager(env):
+    model, calls = env
+    calls.region = 2  # room for two traces
+    tracer = SplitStepTrace(model, max_traces=8)
+    n = 3 * ROWS * CHUNK  # 3 keys
+    keys = [s.key for s in model.steps(n)]
+    model.run(n, tracer)  # the third capture fails: no exception, this kind's traces released
+    assert tracer.events()["failures"] == 1 and tracer.events()["releases"] == 1
+    assert not tracer.traces and not calls.live and not tracer.unfit, "failed with traces live: may fit later"
+
+    model.runs.clear()
+    model.run(n, tracer)  # eager again (nothing traced), captures the first two, the third fails again
+    assert [k for k, capturing in model.runs if not capturing] == keys
+    assert tracer.events()["failures"] == 2
+
+    calls.region = 0  # nothing fits: the first capture fails with no trace live -> that key is never tried again
+    tracer.release()
+    model.run(n, tracer)
+    assert keys[0] in tracer.unfit
+    model.runs.clear()
+    model.run(n, tracer)
+    assert (keys[0], True) not in model.runs, "an unfit key is not captured again"
+
+
+def test_trace_caps_come_from_the_env(monkeypatch):
+    import importlib
+
+    monkeypatch.setenv("QWEN38_MAX_SPLIT_TRACES", "3")
+    monkeypatch.setenv("QWEN38_MAX_SLOT_PREFILL_TRACES", "5")
+    module = importlib.reload(split_trace)
+    try:
+        assert module.SplitStepTrace.default_max_traces == 3 and module.SlotPassTrace.default_max_traces == 5
+    finally:
+        monkeypatch.delenv("QWEN38_MAX_SPLIT_TRACES")
+        monkeypatch.delenv("QWEN38_MAX_SLOT_PREFILL_TRACES")
+        importlib.reload(split_trace)
+
+
+def test_trace_memory_report(env):
+    model, calls = env
+    tracer = SplitStepTrace(model, max_traces=8)
+    model.run(3 * ROWS * CHUNK, tracer)
+    assert split_trace.trace_memory(model.mesh) == {"allocated": 8 * 8 * 3, "total": 8 * 64}

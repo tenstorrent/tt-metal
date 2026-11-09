@@ -243,8 +243,10 @@ def _split_model(log, fail_step=None, end_fails=()):
     model._split_programs = lambda steps, n, c: set()
     model._row_split_plan = lambda n: [object()]
     model._end_slot_split = Qwen38FlashNextModel._end_slot_split
+    model._warm_shapes = set()
+    model.trace_split = False
 
-    def run(tokens, steps):
+    def run(tokens, steps, tracer=None):
         log.append(("run",))
         if fail_step is not None:
             raise ValueError(f"step {fail_step} failed")
@@ -291,14 +293,17 @@ def test_slot_split_end_failure_frees_the_slot(expect_error):
 
 def test_layer_end_slot_split_after_a_failed_step(monkeypatch):
     """Qwen38FlashNextDecoderLayer.end_slot_split(completed=False) before the PLE conv history exists: the GDN state
-    goes back, the PLE carry is freed and the PLE state reset, and nothing is moved into the slot (no _put_history)."""
+    goes back, the PLE host state is reset, nothing is moved into the slot (no _put_history), and the split's device
+    buffers (the PLE halo carry) stay for the next split, which zeroes them in place."""
     from types import SimpleNamespace
 
     from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecoderLayer
 
     freed, calls = [], []
     monkeypatch.setattr(ttnn, "deallocate", lambda t: freed.append(t))
-    ple_state = SimpleNamespace(conv_history=None, reset=lambda eos: calls.append(("reset", eos)))
+    ple_state = SimpleNamespace(
+        conv_history=None, reset=lambda eos, release_device=True: calls.append(("reset", eos, release_device))
+    )
     slot_state = SimpleNamespace(conv_history="slot history", token_context="slot context")
     layer = SimpleNamespace(
         is_linear=True,
@@ -311,8 +316,8 @@ def test_layer_end_slot_split_after_a_failed_step(monkeypatch):
         _put_history=lambda c: calls.append(("put", c)),
     )
     Qwen38FlashNextDecoderLayer.end_slot_split(layer, 2, completed=False)
-    assert calls == [("gdn", 2), ("reset", 7)]
-    assert freed == ["carry"] and layer._ple_carry is None
+    assert calls == [("gdn", 2), ("reset", 7, False)]
+    assert freed == [] and layer._ple_carry == "carry"
     assert slot_state.conv_history == "slot history" and slot_state.token_context == "slot context"
 
 

@@ -30,6 +30,14 @@ The plan keeps every step all-dense or all-sparse: the positions below the budge
 is a multiple of rows * 128 (the real model: 2048 = 8 * 256).
 
 Host-side plan: plan_row_split. Device helpers: RowSplitMesh (per mesh, built once) and RowSplitStep (per step).
+
+Fixed addresses (for tracing the split steps): the state a step carries to the next one (conv halo carries, the
+GDN state, the PLE history) is written in place into buffers allocated once, and the mesh constants (row weights,
+identity states) are built by RowSplitMesh.prepare before any step runs, so a step allocates nothing that outlives it.
+A step's host-made inputs (token ids, RoPE rows, n-gram embeddings, QSA index rows / query positions, masks, and the
+one-hot selections of where the prompt ends) are written IN PLACE into persistent buffers (RowSplitMesh.write_input,
+one per name and shape), so the step's ops read them at fixed addresses and none of them depends on a host value
+other than the step's plan (start, chunk, first / last).
 """
 
 from dataclasses import dataclass, field
@@ -37,18 +45,21 @@ from dataclasses import dataclass, field
 import torch
 
 import ttnn
+from models.demos.qwen38_flash_next.tt.step_inputs import MeshInputs, StepInputs
 
 # Token alignment of a row's chunk: the GDN prefill chunk and the indexer's cache tiles (ratio * TILE_SIZE).
 ROW_ALIGN = 128
 
-# One-hot row selection (RowSplitStep.window_select): exact on bf16 inputs (fp32 accumulation, full fidelity).
-SELECT_COMPUTE = ttnn.types.BlackholeComputeKernelConfig(
-    math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
-)
-
 
 def _round_up(x, m):
     return -(-x // m) * m
+
+
+def zero_(t):
+    """Zero the device tensor t in place (keeps its address; an on-device fill and a copy, no host write)."""
+    zero = ttnn.zeros_like(t)
+    ttnn.copy(zero, t)
+    ttnn.deallocate(zero)
 
 
 @dataclass(frozen=True)
@@ -132,7 +143,7 @@ def plan_row_split(n, rows, max_chunk, dense_limit=None, align=ROW_ALIGN):
 
 
 @dataclass
-class RowSplitStep:
+class RowSplitStep(StepInputs):
     """One step of a row-split prefill: the plan, the prompt length, and the per-row device tensors of the step (shared
     by every layer, freed by close())."""
 
@@ -142,8 +153,20 @@ class RowSplitStep:
     is_first: bool
     is_last: bool
     tokens: torch.Tensor  # the prompt's token ids [n] (host)
+    capturing: bool = False  # recorded into a trace (split_trace.py): inputs are looked up, not written
     _owned: list = field(default_factory=list)
-    _cache: dict = field(default_factory=dict)
+    _inputs: dict = field(default_factory=dict)  # name -> persistent buffer written this step (not owned)
+    recorded: dict = field(default_factory=dict)  # name -> (make_host, dtype, layout, placement, key): how to write it
+
+    @property
+    def input_store(self):
+        return self.mesh_split.inputs
+
+    @property
+    def key(self):
+        """What selects the step's ops (and its trace): the plan and whether it starts / ends the prompt. Where the
+        prompt ends inside the last step is device data (token_mask, last_row_onehot, window_select)."""
+        return (self.plan.start, self.plan.chunk, self.is_first, self.is_last)
 
     @property
     def rows(self):
@@ -208,64 +231,64 @@ class RowSplitStep:
         self._owned.append(t)
         return t
 
-    def cached(self, key, make):
-        """A step tensor shared by the layers (built on first use, freed by close)."""
-        if key not in self._cache:
-            self._cache[key] = self.keep(make())
-        return self._cache[key]
-
     # Where the prompt ends (last_row, last_valid) reaches the device only through the inputs below, never through an
     # op's shape or slice bounds: the programs of a step depend on its plan alone (Qwen38FlashNextModel.ensure_warm),
     # so a prompt of a length never seen runs no new program.
-    def window_select(self, k, total, first, rank=4):
-        """bf16 one-hot [1, .., 1, k, total] of this rank (replicated): row i picks entry first + i of a [.., total, ..]
-        tensor (RowSplitMesh.select_rows, exact on bf16). first: an int (host)."""
-        assert 0 <= first and first + k <= total, f"rows {first} .. {first + k} of {total}"
-
-        def make():
-            sel = torch.zeros(k, total)
-            sel[torch.arange(k), first + torch.arange(k)] = 1.0
-            return self.mesh_split.put_replicated(sel.reshape((1,) * (rank - 2) + (k, total)), ttnn.bfloat16)
-
-        return self.cached(("window_select", k, total, first, rank), make)
-
-    def last_row_weights(self, dtype):
-        """[1, 1, 1, 1] per row index j (replicated): 1 for the row holding the prompt's last token, 0 for the others
-        (RowSplitMesh.select_row; last step only)."""
-
-        def make(j):
-            return self.mesh_split.put_replicated(torch.full((1, 1, 1, 1), float(j == self.last_row)), dtype)
-
-        return [self.cached(("last_row_weight", j, dtype), lambda j=j: make(j)) for j in range(self.rows)]
-
     def start_positions(self):
         """uint32 [1, 1, 1, 1] on every chip: the step's first position (SparseKVCache.write_at, so the KV write's
-        program does not depend on where the step starts)."""
-        return self.cached(
+        program does not depend on where the step starts). A step input: written before the step, read by a replay."""
+        return self.input(
             "start_positions",
-            lambda: self.mesh_split.put_replicated(
-                torch.full((1, 1, 1, 1), self.start, dtype=torch.int32), ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
-            ),
+            lambda s: torch.full((1, 1, 1, 1), s.start, dtype=torch.int32),
+            ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            placement="replicate",
         )
 
     def token_mask(self):
-        """fp32 [1, chunk, 1] per row: 1 on real tokens, 0 on padding (None when the step has no padding)."""
-        if not self.padded:
+        """fp32 [1, chunk, 1] per row: 1 on real tokens, 0 on padding. Every last step has one (all ones when it has
+        no padding), so the step's ops do not depend on where the prompt ends; None on the other steps (no padding)."""
+        if not self.is_last:
+            assert not self.padded
             return None
 
-        def make():
-            m = torch.zeros(self.rows, self.chunk, 1)
-            for r in range(self.rows):
-                m[r, : self.valid(r)] = 1.0
-            return self.mesh_split.put_rows(m, ttnn.float32)
+        def make(s):
+            m = torch.zeros(s.rows, s.chunk, 1)
+            for r in range(s.rows):
+                m[r, : s.valid(r)] = 1.0
+            return m
 
-        return self.cached("token_mask", make)
+        return self.input("token_mask", make, ttnn.float32)
+
+    def last_row_onehot(self, dtype):
+        """[1, rows, 1, 1] on every mesh row: 1 at the row holding the prompt's last token (last step only); the
+        input of RowSplitMesh.select_row."""
+
+        def make(s):
+            m = torch.zeros(s.rows, s.rows, 1, 1)
+            m[:, s.last_row] = 1.0
+            return m
+
+        return self.input(("last_row", dtype), make, dtype)
+
+    def window_select(self, name, length, total, lead=0, dtype=ttnn.bfloat16):
+        """One-hot [*(1,) * lead, length, total] on every mesh row: row i picks column last_valid + i (last step only),
+        i.e. the `length` inputs before the last real token of a [carry (length) | chunk] tensor - a matmul in place of
+        a slice at the host value last_valid."""
+
+        def make(s):
+            v = s.last_valid
+            m = torch.zeros(s.rows, *([1] * lead), length, total)
+            m[..., torch.arange(length), v + torch.arange(length)] = 1.0
+            return m
+
+        return self.input((name, length, total), make, dtype)
 
     def close(self):
         for t in self._owned:
             ttnn.deallocate(t)
         self._owned.clear()
-        self._cache.clear()
+        self.close_inputs()
 
 
 class RowSplitMesh:
@@ -276,45 +299,71 @@ class RowSplitMesh:
         self.rows, self.cols = mesh.shape
         self._weights = {}
         self._identity = {}
+        self._zero_state = {}
+        self.inputs = MeshInputs(mesh)  # the steps' persistent inputs (step_inputs.py)
 
-    def put_rows(self, host, dtype, layout=ttnn.TILE_LAYOUT):
-        """host [rows, *local] -> row r's slice on mesh row r (replicated across its columns), local shape kept."""
+    def prepare(self, dtypes=(ttnn.bfloat16, ttnn.float32), identity_shapes=()):
+        """Build the mesh constants up front (before any step runs or is captured): the row weights of every row in
+        each of dtypes, and the identity and zero states of identity_shapes [(heads, dim)]. Later uses only look them
+        up."""
+        for dtype in dtypes:
+            for j in range(self.rows):
+                self.row_weight(j, dtype)
+        for heads, dim in identity_shapes:
+            self.identity_state(heads, dim)
+            self.zero_state(heads, dim)
+        return self
+
+    def put_rows(self, host, dtype, layout=ttnn.TILE_LAYOUT, device=True):
+        """host [rows, *local] -> row r's slice on mesh row r (replicated across its columns), local shape kept.
+        device=False: the host-side multi-device tensor of the same layout (for copy_host_to_device_tensor)."""
         assert host.shape[0] == self.rows, f"{host.shape[0]} != {self.rows} rows"
+        placement = dict(device=self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG) if device else {}
         return ttnn.from_torch(
             host,
             dtype=dtype,
             layout=layout,
-            device=self.mesh,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, None)),
+            **placement,
         )
 
-    def put_replicated(self, host, dtype, layout=ttnn.TILE_LAYOUT):
-        """host tensor -> the same on every chip."""
-        return ttnn.from_torch(
-            host,
-            dtype=dtype,
-            layout=layout,
-            device=self.mesh,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
-        )
+    def write_input(self, name, host, dtype, layout=ttnn.TILE_LAYOUT, write=True):
+        """A row-sharded step input into its persistent buffer (MeshInputs.write, placement "rows") -> (buffer, key)."""
+        return self.inputs.write(name, host, dtype, layout, placement="rows", write=write)
 
-    def identity_state(self, heads, dim):
-        """fp32 identity recurrent state [1, heads, dim, dim], replicated (kept for the mesh's lifetime, shared by every
-        GDN layer of that shape)."""
+    @property
+    def _inputs(self):
+        return self.inputs.buffers
+
+    def retain_inputs(self, keys):
+        self.inputs.retain(keys)
+
+    def free_inputs(self):
+        self.inputs.free()
+
+    def _state_constant(self, cache, heads, dim, host):
+        """fp32 recurrent state [1, heads, dim, dim] of host [dim, dim] in every head, replicated (kept for the mesh's
+        lifetime, shared by every GDN layer of that shape)."""
         key = (heads, dim)
-        if key not in self._identity:
-            eye = torch.eye(dim, dtype=torch.float32).expand(1, heads, dim, dim).contiguous()
-            self._identity[key] = ttnn.from_torch(
-                eye,
+        if key not in cache:
+            cache[key] = ttnn.from_torch(
+                host.expand(1, heads, dim, dim).contiguous(),
                 dtype=ttnn.float32,
                 layout=ttnn.TILE_LAYOUT,
                 device=self.mesh,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
             )
-        return self._identity[key]
+        return cache[key]
+
+    def identity_state(self, heads, dim):
+        """The identity recurrent state [1, heads, dim, dim] (_state_constant)."""
+        return self._state_constant(self._identity, heads, dim, torch.eye(dim, dtype=torch.float32))
+
+    def zero_state(self, heads, dim):
+        """The zero recurrent state [1, heads, dim, dim] (_state_constant). The GDN chunk op builds its own when given
+        none, which uploads from the host: illegal under trace capture."""
+        return self._state_constant(self._zero_state, heads, dim, torch.zeros(dim, dim, dtype=torch.float32))
 
     def row_weight(self, j, dtype):
         """[1, 1, 1, 1]: 1 on mesh row j, 0 on the others (kept for the mesh's lifetime)."""
@@ -356,8 +405,9 @@ class RowSplitMesh:
     def halo(self, tail, carry):
         """Halo of a causal convolution. tail [1, 1, L, W] TILE: each row's last L inputs of this step; carry
         [1, 1, L, W] TILE (identical on every row): the last L inputs before this step (previous step's last row, zeros
-        at the sequence start). -> (halo [1, 1, L, W]: on row r the last L inputs before its chunk, i.e. row r - 1's tail
-        or the carry on row 0; next carry: this step's last row's tail, identical on every row)."""
+        at the sequence start). -> halo [1, 1, L, W]: on row r the last L inputs before its chunk, i.e. row r - 1's tail
+        or the carry on row 0. The carry is then advanced IN PLACE (its address is kept) to this step's last row's
+        tail, identical on every row: the next step's carry."""
         gathered = self.gather_rows(tail, dim=1)  # [1, rows, L, W]
         entries = [carry] + [self.entry(gathered, j) for j in range(self.rows - 1)]
         halo = self.pick(entries)
@@ -365,7 +415,26 @@ class RowSplitMesh:
             ttnn.deallocate(e)
         next_carry = self.entry(gathered, self.rows - 1)
         ttnn.deallocate(gathered)
-        return halo, next_carry
+        ttnn.copy(next_carry, carry)  # after pick: halo is its own tensor
+        ttnn.deallocate(next_carry)
+        return halo
+
+    def select_row(self, x, onehot):
+        """x [1, 1, ...] -> on every row the value of the row onehot marks (onehot [1, rows, 1, ...]: 1 at that row,
+        a step input, e.g. RowSplitStep.last_row_onehot). As from_row with the row as device data: exact (x * 1 and
+        x * 0, then sums with zeros)."""
+        gathered = self.gather_rows(x, dim=1)  # [1, rows, ...]
+        weighted = ttnn.multiply(gathered, onehot, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(gathered)
+        out = self.entry(weighted, 0)
+        for j in range(1, self.rows):
+            e = self.entry(weighted, j)
+            total = ttnn.add(out, e, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            ttnn.deallocate(out)
+            ttnn.deallocate(e)
+            out = total
+        ttnn.deallocate(weighted)
+        return out
 
     def from_row(self, x, r):
         """x [1, 1, ...] (row r's value is the one wanted) -> row r's value on every row."""
@@ -373,27 +442,3 @@ class RowSplitMesh:
         out = self.entry(gathered, r)
         ttnn.deallocate(gathered)
         return out
-
-    def select_row(self, x, weights):
-        """As from_row, with the row chosen by device weights (RowSplitStep.last_row_weights) rather than by the slice
-        bounds: the same programs whichever row it is. Exact (x * 1 and x * 0, then sums with zeros)."""
-        gathered = self.gather_rows(x, dim=1)
-        out = None
-        for j, w in enumerate(weights):
-            e = self.entry(gathered, j)
-            term = ttnn.multiply(e, w, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            ttnn.deallocate(e)
-            if out is None:
-                out = term
-            else:
-                total = ttnn.add(out, term, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-                ttnn.deallocate(out)
-                ttnn.deallocate(term)
-                out = total
-        ttnn.deallocate(gathered)
-        return out
-
-    @staticmethod
-    def select_rows(sel, x):
-        """sel [.., k, M] one-hot (RowSplitStep.window_select) @ x [.., M, W] -> [.., k, W], exact on bf16."""
-        return ttnn.matmul(sel, x, compute_kernel_config=SELECT_COMPUTE, memory_config=ttnn.DRAM_MEMORY_CONFIG)

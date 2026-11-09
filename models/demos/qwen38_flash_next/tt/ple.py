@@ -271,7 +271,9 @@ class Qwen38PLE:
         valid_len: real positions of x (the rest is right padding); the history ends at the last real one.
         history_select: optional one-hot [1,1,L,L+N] TILE per mesh row: the next history is those rows of
         [history | x] (a row whose sequence ends before N keeps the L inputs up to its end; a row that only waits
-        keeps its history). Overrides valid_len. Default: the last L rows.
+        keeps its history). Overrides valid_len. Default: the last L rows. Or a callable joined -> that one-hot or None
+        (row-split prefill: built once the dtype of [history | x] is known; None: valid_len applies; the caller keeps
+        ownership of what it returns).
         Returns (silu(conv(x)), updated history: TILE fp32 with use_tiled_conv, else ROW_MAJOR).
         """
         cfg = self.cfg
@@ -355,6 +357,8 @@ class Qwen38PLE:
 
         result = ttnn.silu(accum)
         ttnn.deallocate(accum)
+        if callable(history_select):
+            history_select = history_select(joined)
         if history_select is None:
             end = n if valid_len is None else valid_len
             next_history = ttnn.slice(joined, (0, 0, end, 0), (1, 1, end + l, c))
