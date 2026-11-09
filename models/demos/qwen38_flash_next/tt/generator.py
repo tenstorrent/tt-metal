@@ -8,7 +8,9 @@ column i // rows, so the users spread over the rows first (as vLLM's lanes fill)
 different lengths; every user decodes at its own position. Per-user state stays in the model: its chip's KV caches,
 its row's GDN / PLE state for its column.
 
-Greedy sampling on the host; no tracing.
+Greedy sampling on the host. With trace set, decode replays captured traces (tt/slot_trace.py): warm_up compiles every
+prefill variant and captures every QSA width's trace before the first batch (prefill_forward runs it if nobody did),
+and the traces stay captured across batches.
 """
 
 import time
@@ -61,6 +63,7 @@ class Qwen38FlashNextGenerator:
         self.slots = []  # the slots of the current batch's users (prefill_forward)
         self.trace = False  # decode on captured traces (tt/slot_trace.py)
         self._decode_trace = None
+        self.warm_up_report = None  # what warm_up did and how long it took
 
     @classmethod
     def from_pretrained(cls, mesh, n_layers=None, max_seq_len=2048, use_cache=True):
@@ -74,10 +77,29 @@ class Qwen38FlashNextGenerator:
         )
         return cls(model, eos_token_ids(args.CKPT_DIR))
 
+    def warm_up(self):
+        """Startup of a traced decode: run every prefill program variant (Qwen38FlashNextModel.warm_up_prefill), then
+        capture the decode trace of every QSA width (SlotDecodeTrace.capture_all), so that serving never compiles a
+        program or captures a trace. Ends every user; once only. -> {"prefill": ..., "decode": ..., "seconds": ...}"""
+        if self.warm_up_report is not None:
+            return self.warm_up_report
+        t0 = time.perf_counter()
+        self.model.slots.live[:] = False
+        self.slots = []
+        report = {"prefill": self.model.warm_up_prefill()}
+        if self._decode_trace is None:
+            self._decode_trace = SlotDecodeTrace(self.model)
+        report["decode"] = self._decode_trace.capture_all()
+        report["seconds"] = time.perf_counter() - t0
+        self.warm_up_report = report
+        return report
+
     def prefill_forward(self, prompts):
         """A new batch: prompts [batch, T] or a list of 1-D token ids (any lengths), one per user -> last-token logits
         [batch, vocab]. Earlier users end; the batch's users take the slots user_slots(batch)."""
         model = self.model
+        if self.trace and self.warm_up_report is None:
+            self.warm_up()
         prompts = [torch.as_tensor(p, dtype=torch.long).flatten() for p in prompts]
         model.slots.live[:] = False
         self.slots = user_slots(len(prompts), model.rows, model.cols)

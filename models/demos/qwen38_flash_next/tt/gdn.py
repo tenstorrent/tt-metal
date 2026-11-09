@@ -358,11 +358,18 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
             # Decode conv window: the last K-1 real conv inputs, from the row holding the prompt's last token.
             # (no to_memory_config copy of qkv: when qkv is already in DRAM it returns qkv itself)
             joined = ttnn.concat([halo, qkv], dim=1, memory_config=_dram)
-            last = step.last_valid  # joined rows last .. last + K-1 = the K-1 inputs before position `last`
-            window = ttnn.slice(joined, (0, last, 0), (1, last + K1, D), memory_config=_dram)
+            # joined rows last_valid .. last_valid + K-1 = the K-1 inputs before position last_valid, picked by a
+            # one-hot input (not slice bounds), so the program is the same wherever the prompt ends.
+            sel = step.window_select(K1, K1 + T, step.last_valid, rank=3)
+            window = split.select_rows(sel, joined)
             ttnn.deallocate(joined)
-            decode_window = ttnn.reshape(split.from_row(ttnn.reshape(window, (1, 1, K1, D)), step.last_row), (1, K1, D))
+            if window.dtype != qkv.dtype:
+                cast = ttnn.typecast(window, qkv.dtype)
+                ttnn.deallocate(window)
+                window = cast
+            picked = split.select_row(ttnn.reshape(window, (1, 1, K1, D)), step.last_row_weights(window.dtype))
             ttnn.deallocate(window)
+            decode_window = ttnn.reshape(picked, (1, K1, D))
         conv, conv_new_state = self._conv1d_prefill(qkv, T, halo)
         ttnn.deallocate(conv_new_state)
         ttnn.deallocate(qkv)

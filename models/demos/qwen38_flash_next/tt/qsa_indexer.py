@@ -462,7 +462,7 @@ class Qwen38QSAIndexer:
         q = self._queries(q_raw, cos, sin)
         ttnn.deallocate(q_raw)
         # Candidate blocks: every block up to the chunk's end (earlier chunks' from the cache).
-        n_blocks = (start + T_pad) // c.compress_ratio
+        n_blocks = self._prefill_blocks(start, T_pad)
         if start:
             ttnn.deallocate(block_k)
             block_k = ttnn.slice(self._block_cache, (0, 0, 0, 0), (1, 1, n_blocks, c.head_dim))
@@ -540,6 +540,10 @@ class Qwen38QSAIndexer:
             0,
             direct_offset=True,
         )
+
+    def _prefill_blocks(self, start, padded):
+        """Candidate blocks a sparse prefill chunk of `padded` rows from `start` scores: every block up to its end."""
+        return (start + padded) // self.cfg.compress_ratio
 
     def _sparse_block_tokens(self, q, block_k, start, first, end):
         """Block selection of the queries first .. end - 1. q [1, n_heads, T_pad, head_dim] the chunk's queries (from
@@ -665,7 +669,7 @@ class Qwen38QSAIndexer:
             return ttnn.clone(rows, memory_config=ttnn.DRAM_MEMORY_CONFIG)  # the caller frees its index rows
         q = self._queries(q_raw, cos, sin)
         ttnn.deallocate(q_raw)
-        n_blocks = end // c.compress_ratio
+        n_blocks = self._prefill_blocks(S0, end - S0)  # sparse steps start at the budget or later (S0 > 0)
         block_k = ttnn.slice(self._block_cache, (0, 0, 0, 0), (1, 1, n_blocks, c.head_dim))
         tokens = self._split_block_tokens(q, block_k, step)
         ttnn.deallocate(q)
@@ -675,6 +679,13 @@ class Qwen38QSAIndexer:
         tails = step.cached(("qsa_tails", c.compress_ratio, width), lambda: self._split_tail_rows(step, width))
         # Frees tokens; the step owns the tails (the base method: SlotQSAIndexer's also frees the tails).
         return Qwen38QSAIndexer._sparse_indices(self, tokens, tails)
+
+    def split_shape(self, plan):
+        """Warm key (Qwen38FlashNextModel.ensure_warm) of the indexer in a row-split step of this plan
+        (row_split.SplitStepPlan): dense, or sparse over _prefill_blocks columns."""
+        if plan.end <= self.cfg.budget:
+            return ("qsa_split_dense",)
+        return ("qsa_split_sparse", self._prefill_blocks(plan.start, plan.end - plan.start))
 
     def _split_write_caches(self, k_all, block_k, step):
         """The step's token keys k_all [1, 1, rows * C, head_dim] (positions step.start ..) and pooled block keys into

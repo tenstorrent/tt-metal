@@ -38,6 +38,11 @@ class RecordingModel:
         self.args = SimpleNamespace(max_seq_len=max_seq_len)
         self.slots = SlotTable(ROWS, COLS)
         self.prefills, self.decodes, self.splits = [], [], []
+        self.warm_ups = 0
+
+    def warm_up_prefill(self):
+        assert not self.slots.live.any()
+        self.warm_ups += 1
 
     def prefill_slots(self, prompts):
         self.prefills.append({s: p.clone() for s, p in prompts.items()})
@@ -238,32 +243,42 @@ def test_prefill_rejects_a_resumed_prompt(wrapper, expect_error):
         )
 
 
-def test_warmup_prefills_every_pass_length_and_leaves_no_user(wrapper):
-    """Every prefill shape runs before the decode trace is captured (one prompt per pass length up to the model's
-    prefill_chunk), then one decode step."""
+def test_warmup_runs_the_model_warm_up_and_leaves_no_user(wrapper):
+    """Every prefill variant (Qwen38FlashNextModel.warm_up_prefill) runs before the decode trace is captured, then one
+    short prefill and one decode step; a second call does nothing."""
     wrapper.warmup_model_prefill(kv_cache=[], enable_trace=False)
     wrapper.warmup_model_prefill(kv_cache=[], enable_trace=False)
-    prefills = wrapper.model.prefills
-    assert [list(p) for p in prefills] == [[0]] * 3
-    assert [p[0].numel() for p in prefills] == [PREFILL_CHUNK, 2 * PREFILL_CHUNK, 3 * PREFILL_CHUNK]
+    assert wrapper.model.warm_ups == 1
+    [prompts] = wrapper.model.prefills
+    assert list(prompts) == [0] and prompts[0].numel() == PREFILL_CHUNK
     assert len(wrapper.model.decodes) == 1
     assert not wrapper.model.slots.live.any()
 
 
-@pytest.mark.parametrize(
-    "max_seq_len, prompts",
-    [
-        (PREFILL_CHUNK, [PREFILL_CHUNK - 1]),  # no pass length fits as a prompt: the longest prompt, one pass
-        (2 * PREFILL_CHUNK, [PREFILL_CHUNK, 2 * PREFILL_CHUNK - 1]),  # the 2-tile pass still runs
-        (8 * PREFILL_CHUNK, [n * PREFILL_CHUNK for n in range(1, 8)] + [8 * PREFILL_CHUNK - 1]),  # the last shortened
-        (16 * PREFILL_CHUNK, [n * PREFILL_CHUNK for n in range(1, 9)]),  # every pass length up to prefill_chunk
-    ],
-)
-def test_warmup_prefills_stay_below_max_seq_len(max_seq_len, prompts):
-    """Every pass length a prompt can produce is warmed with a prompt shorter than max_seq_len."""
-    w = Qwen38FlashNextForCausalLM(RecordingModel(prefill_chunk=8 * PREFILL_CHUNK, max_seq_len=max_seq_len), 4)
+def test_failed_warmup_leaves_no_user_and_runs_again(wrapper, expect_error):
+    """A warm-up that fails (here its decode step) is not marked done and leaves no user, so the next call runs it
+    again from the start."""
+    model = wrapper.model
+    decode = model.decode_slots
+
+    def fail(tokens, active):
+        raise RuntimeError("decode failed")
+
+    model.decode_slots = fail
+    with expect_error(RuntimeError, "decode failed"):
+        wrapper.warmup_model_prefill(kv_cache=[], enable_trace=False)
+    assert not model.slots.live.any()
+    assert not getattr(wrapper, "already_warmed_up_prefill", False)
+    model.decode_slots = decode
+    wrapper.warmup_model_prefill(kv_cache=[], enable_trace=False)
+    assert model.warm_ups == 2 and len(model.decodes) == 1
+    assert not model.slots.live.any()
+
+
+def test_warmup_prompt_stays_below_max_seq_len():
+    w = Qwen38FlashNextForCausalLM(RecordingModel(max_seq_len=PREFILL_CHUNK), 4)
     w.warmup_model_prefill(kv_cache=[], enable_trace=False)
-    assert [p[0].numel() for p in w.model.prefills] == prompts
+    assert [p[0].numel() for p in w.model.prefills] == [PREFILL_CHUNK - 1]
 
 
 def test_max_tokens_cover_the_lanes_requests():

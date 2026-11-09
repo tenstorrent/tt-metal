@@ -15,9 +15,9 @@ are the 8 mesh rows, each with up to 4 slots (its columns), so vLLM's global slo
   them every prefill takes prefill_slots.
 - decode_forward: every slot with start_pos >= 0 takes one step at its own position; -1 marks an empty slot. With
   enable_trace (vllm-tt-plugin's trace_mode "all" or "decode_only") the step replays a captured trace
-  (tt/slot_trace.py): warmup_model_decode captures the one of short contexts, and a wider QSA width is captured the
-  first time a context reaches it. The traces stay valid across requests; a prefill of a shape that never ran releases
-  them (Qwen38FlashNextModel.ensure_warm) and the next step captures again.
+  (tt/slot_trace.py): warmup_model_prefill runs every prefill program variant (Qwen38FlashNextModel.warm_up_prefill)
+  and warmup_model_decode captures the trace of every QSA width, so serving never compiles a program or captures a
+  trace. The traces stay valid across requests and context lengths.
 
 The model keeps its own per-chip KV caches and GDN / PLE state, so the paged KV cache and page tables vLLM passes in
 are accepted but unused, as in qwen36_vllm. The model owns its RoPE (text only, no M-RoPE deltas), up to the
@@ -236,41 +236,35 @@ class Qwen38FlashNextForCausalLM:
             logger.info("Qwen3.8-Flash-Next decode: running op by op (enable_trace=False)")
 
     def warmup_model_prefill(self, kv_cache=None, enable_trace=False, **kwargs):
-        """Compile prefill at every pass length (PREFILL_CHUNK .. the model's prefill_chunk) and decode once, with pad
-        prompts in slot 0 (no tracing yet), then free it. A pass length first run while a decode trace exists would
-        release the traces (Qwen38FlashNextModel.ensure_warm) and cost a capture in the middle of serving."""
+        """Run every program variant a prefill can (Qwen38FlashNextModel.warm_up_prefill: every pass length, column and
+        QSA chunk shape up to max_seq_len) and one decode step, with pad prompts (no tracing yet), then free the slots.
+        A variant first run while the decode traces exist would fail (Qwen38FlashNextModel.ensure_warm). Done once it
+        has succeeded; a failed warm-up leaves no user and runs again on the next call."""
         if enable_trace or getattr(self, "already_warmed_up_prefill", False):
             return
-        self.already_warmed_up_prefill = True
         model = self.model
-        # One prompt per pass length n (a prompt of n - PREFILL_CHUNK + 1 .. n tokens pads to a pass of n), as long as
-        # the prompt fits (shorter than max_seq_len); never empty, since max_seq_len is at least PREFILL_CHUNK.
-        longest = model.args.max_seq_len - 1
-        lengths = [
-            min(n, longest)
-            for n in range(PREFILL_CHUNK, model.prefill_chunk + 1, PREFILL_CHUNK)
-            if n - PREFILL_CHUNK < longest
-        ]
-        logger.info(f"Qwen3.8-Flash-Next warmup: prefill of {lengths} tokens and one decode step")
-        for n in lengths[:-1]:
-            model.prefill_slots({0: torch.zeros(n, dtype=torch.long)})
-            model.slots.free(0)
-        token = model.prefill_slots({0: torch.zeros(lengths[-1], dtype=torch.long)})[0].argmax()
-        active = torch.zeros(self.model.rows, self.model.cols, dtype=torch.bool)
-        active[0, 0] = True
-        tokens = torch.zeros(self.model.rows, self.model.cols, dtype=torch.long)
-        tokens[0, 0] = token
-        self.model.decode_slots(tokens, active)
-        self.model.slots.free(0)
+        logger.info("Qwen3.8-Flash-Next warmup: every prefill program variant and one decode step")
+        try:
+            model.warm_up_prefill()
+            length = min(PREFILL_CHUNK, model.args.max_seq_len - 1)
+            token = model.prefill_slots({0: torch.zeros(length, dtype=torch.long)})[0].argmax()
+            active = torch.zeros(model.rows, model.cols, dtype=torch.bool)
+            active[0, 0] = True
+            tokens = torch.zeros(model.rows, model.cols, dtype=torch.long)
+            tokens[0, 0] = token
+            model.decode_slots(tokens, active)
+        finally:
+            model.slots.live[:] = False  # the warm-up's pad users, also when it fails
+        self.already_warmed_up_prefill = True
 
     def warmup_model_decode(self, *args, enable_trace=False, **kwargs):
-        """Decode is compiled by warmup_model_prefill; with enable_trace, capture the decode trace of short contexts
-        (wider QSA widths are captured on first use)."""
+        """With enable_trace, capture the decode trace of every QSA width (SlotDecodeTrace.capture_all), after
+        warmup_model_prefill."""
         if not enable_trace:
             return
         if self._decode_trace is None:
             self._decode_trace = SlotDecodeTrace(self.model)
-        logger.info("Qwen3.8-Flash-Next warmup: capturing the decode trace")
+        logger.info("Qwen3.8-Flash-Next warmup: capturing the decode traces of every QSA width")
         self._decode_trace.warm_up()
 
     # vLLM ``VllmModelForTextGeneration`` protocol shim, as in gemma4's generator_vllm: vLLM has no upstream

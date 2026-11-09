@@ -157,6 +157,33 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
         ttnn.deallocate(tails)
         return out
 
+    def _prefill_blocks(self, start, padded):
+        """A later chunk (start > 0) scores the cached blocks up to the decode width that holds its end (a power of
+        two, slot_attention.decode_width) instead of exactly up to its end, so that the chunks of every prompt (and the
+        sparse steps of a row-split prefill) run one program variant per power of two rather than one per start: all of
+        them are compiled before the decode traces are captured (Qwen38FlashNextModel.warm_up_prefill). The blocks past
+        the chunk's end are never candidates (_sparse_block_tokens and _split_block_tokens mask every block that ends
+        after the query), so the selection does not change."""
+        n = (start + padded) // self.cfg.compress_ratio
+        if not start:
+            return n
+        rows = self._block_cache.shape[-2]
+        assert n <= rows, f"prefill chunk to block {n}, the cache holds {rows}"
+        return decode_width(n, self.cfg.block_topk, rows)
+
+    def prefill_shape(self, start, T):
+        """Warm key (Qwen38FlashNextModel.ensure_warm) of a prefill chunk of T tokens from start: every Python branch of
+        prefill that picks different ops or shapes depends on these values only."""
+        c = self.cfg
+        end = start + T
+        if end // c.compress_ratio <= c.block_topk:  # dense: the index rows start .. end - 1 of the dense table
+            return ("qsa_dense", start, T)
+        align = c.compress_ratio * ttnn.TILE_SIZE
+        padded = -(-T // align) * align
+        # Queries below dense_rows keep every token (start < first): their rows come from the dense table.
+        first = max(start, c.dense_rows)
+        return ("qsa_sparse", T, start == 0, self._prefill_blocks(start, padded), first - start)
+
     def prefill(self, x, cos, sin, chunk: PrefillChunk):
         """x [1, 1, T, H] (each chip its user's chunk), cos / sin at the chunk's positions -> index rows
         uint32 [1, 1, T, index_width] (the same positions on every chip; rows past a chip's prompt are unused)."""
@@ -596,7 +623,8 @@ class Qwen38SlotAttention(TPAttention):
             v_all = step.mesh_split.gather_rows(v_g, dim=2)
             for t in (k_g, v_g):
                 ttnn.deallocate(t)
-            cache.write(k_all, v_all, step.start)
+            # At a device position (not a slice start): the program is the same wherever the step starts.
+            cache.write_at(k_all, v_all, step.start_positions())
             ttnn.deallocate(k_all)
             ttnn.deallocate(v_all)
         ttnn.deallocate(k)
