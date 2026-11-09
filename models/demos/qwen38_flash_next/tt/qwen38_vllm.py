@@ -9,7 +9,11 @@ are the 8 mesh rows, each with up to 4 slots (its columns), so vLLM's global slo
 
 - prefill_forward: the new requests (empty_slots) are prefilled together from position 0 while the other slots keep
   their state; the model chunks long prompts itself (one vLLM call, no supports_chunked_prefill). Any prompt length.
-- decode_forward: every slot with start_pos >= 0 takes one step at its own position; -1 marks an empty slot.
+- decode_forward: every slot with start_pos >= 0 takes one step at its own position; -1 marks an empty slot. With
+  enable_trace (vllm-tt-plugin's trace_mode "all" or "decode_only") the step replays a captured trace
+  (tt/slot_trace.py): warmup_model_decode captures the one of short contexts, and a wider QSA width is captured the
+  first time a context reaches it. The traces stay valid across requests; a prefill of a shape that never ran releases
+  them (Qwen38FlashNextModel.ensure_warm) and the next step captures again.
 
 The model keeps its own per-chip KV caches and GDN / PLE state, so the paged KV cache and page tables vLLM passes in
 are accepted but unused, as in qwen36_vllm. The model owns its RoPE (text only, no M-RoPE deltas), up to the
@@ -17,7 +21,8 @@ positions of the served RoPE: 1,048,576 with the YaRN --hf-overrides of the serv
 vLLM's hf_config (overrides applied) goes to the model args.
 
 Serve on MESH_DEVICE="(8,4)" with the FABRIC_2D_TORUS_XY fabric, --data_parallel_size 8 and --max_num_seqs 1..4 (per
-lane).
+lane); a traced decode needs the trace region of slot_trace.TRACE_REGION_SIZE (override_tt_config trace_region_size,
+the plugin's default of 50 MB is too small).
 """
 import os
 
@@ -27,6 +32,7 @@ from loguru import logger
 from models.demos.qwen38_flash_next.tt.model import PREFILL_CHUNK, Qwen38FlashNextModel
 from models.demos.qwen38_flash_next.tt.model_config import DEFAULT_HF_MODEL, Qwen38FlashNextModelArgs
 from models.demos.qwen38_flash_next.tt.rope import RopeConfig
+from models.demos.qwen38_flash_next.tt.slot_trace import SlotDecodeTrace
 
 MESH_SHAPE = (8, 4)
 LANES, MAX_PER_LANE = MESH_SHAPE  # one lane per mesh row, one slot per chip of the row
@@ -83,6 +89,8 @@ class Qwen38FlashNextForCausalLM:
         # **kwargs: vLLM's protocol check wants an __init__ that takes vllm_config (see the shim below).
         self.model = model
         self.per_lane = per_lane
+        self._decode_trace = None  # SlotDecodeTrace, from the traced warmup
+        self.decode_mode = None  # "traced" or "op by op": how the last decode_forward ran (logged when it changes)
 
     @classmethod
     def get_max_tokens_all_users(cls, max_model_len, max_num_seqs=None, **kwargs):
@@ -130,9 +138,10 @@ class Qwen38FlashNextForCausalLM:
         logger.info(f"Prefilled {k} request(s) of {min(lengths)}..{max(lengths)} tokens into slots {slots}")
         return torch.stack([logits[cs] for cs in chip_slots])[:, None]
 
-    def decode_forward(self, tokens, start_pos, page_table=None, kv_cache=None, **kwargs):
+    def decode_forward(self, tokens, start_pos, page_table=None, kv_cache=None, enable_trace=False, **kwargs):
         """One step of every slot: tokens [N] or [N, 1], start_pos [N] (-1: empty slot), N = lanes x per_lane in
-        vLLM's slot order -> [N, 1, vocab] logits in that order."""
+        vLLM's slot order -> [N, 1, vocab] logits in that order. enable_trace: replay the captured decode trace
+        (op by op otherwise, for debugging)."""
         tokens = torch.as_tensor(tokens).reshape(-1)
         start_pos = torch.as_tensor(start_pos).reshape(-1)
         model, rows, cols = self.model, self.model.rows, self.model.cols
@@ -145,20 +154,56 @@ class Qwen38FlashNextForCausalLM:
                 raise RuntimeError(f"vLLM slot {slot} at position {int(start_pos[slot])}, the model at {position}")
             grid_tokens[r, c] = int(tokens[slot])
             active[r, c] = True
-        logits = model.decode_slots(grid_tokens, active)  # [rows, cols, vocab]
+        self._note_decode_mode(enable_trace)
+        if enable_trace:
+            if self._decode_trace is None:
+                self._decode_trace = SlotDecodeTrace(model)
+            logits = self._decode_trace.decode(grid_tokens, active)  # [rows, cols, vocab]
+        else:
+            logits = model.decode_slots(grid_tokens, active)
         out = torch.zeros(start_pos.shape[0], logits.shape[-1])
         for slot in range(start_pos.shape[0]):
             r, c = divmod(self._chip_slot(slot), cols)
             out[slot] = logits[r, c]
         return out[:, None]
 
+    def _note_decode_mode(self, enable_trace):
+        """Log how decode runs whenever that changes. enable_trace comes from vllm-tt-plugin (its trace_mode "all" or
+        "decode_only"); a step without it after the traced warmup runs op by op, which is several times slower."""
+        mode = "traced" if enable_trace else "op by op"
+        if mode == self.decode_mode:
+            return
+        self.decode_mode = mode
+        if enable_trace:
+            logger.info("Qwen3.8-Flash-Next decode: replaying the captured decode trace")
+        elif self._decode_trace is not None:
+            logger.warning(
+                "Qwen3.8-Flash-Next decode: running op by op (enable_trace=False) although a decode trace was captured"
+            )
+        else:
+            logger.info("Qwen3.8-Flash-Next decode: running op by op (enable_trace=False)")
+
     def warmup_model_prefill(self, kv_cache=None, enable_trace=False, **kwargs):
-        """Compile prefill and decode once with a one-chunk pad prompt in slot 0 (no tracing yet), then free it."""
+        """Compile prefill at every pass length (PREFILL_CHUNK .. the model's prefill_chunk) and decode once, with pad
+        prompts in slot 0 (no tracing yet), then free it. A pass length first run while a decode trace exists would
+        release the traces (Qwen38FlashNextModel.ensure_warm) and cost a capture in the middle of serving."""
         if enable_trace or getattr(self, "already_warmed_up_prefill", False):
             return
         self.already_warmed_up_prefill = True
-        logger.info("Qwen3.8-Flash-Next warmup: one prefill chunk and one decode step")
-        token = self.model.prefill_slots({0: torch.zeros(PREFILL_CHUNK, dtype=torch.long)})[0].argmax()
+        model = self.model
+        # One prompt per pass length n (a prompt of n - PREFILL_CHUNK + 1 .. n tokens pads to a pass of n), as long as
+        # the prompt fits (shorter than max_seq_len); never empty, since max_seq_len is at least PREFILL_CHUNK.
+        longest = model.args.max_seq_len - 1
+        lengths = [
+            min(n, longest)
+            for n in range(PREFILL_CHUNK, model.prefill_chunk + 1, PREFILL_CHUNK)
+            if n - PREFILL_CHUNK < longest
+        ]
+        logger.info(f"Qwen3.8-Flash-Next warmup: prefill of {lengths} tokens and one decode step")
+        for n in lengths[:-1]:
+            model.prefill_slots({0: torch.zeros(n, dtype=torch.long)})
+            model.slots.free(0)
+        token = model.prefill_slots({0: torch.zeros(lengths[-1], dtype=torch.long)})[0].argmax()
         active = torch.zeros(self.model.rows, self.model.cols, dtype=torch.bool)
         active[0, 0] = True
         tokens = torch.zeros(self.model.rows, self.model.cols, dtype=torch.long)
@@ -166,8 +211,15 @@ class Qwen38FlashNextForCausalLM:
         self.model.decode_slots(tokens, active)
         self.model.slots.free(0)
 
-    def warmup_model_decode(self, *args, **kwargs):
-        """Compiled by warmup_model_prefill; nothing to trace."""
+    def warmup_model_decode(self, *args, enable_trace=False, **kwargs):
+        """Decode is compiled by warmup_model_prefill; with enable_trace, capture the decode trace of short contexts
+        (wider QSA widths are captured on first use)."""
+        if not enable_trace:
+            return
+        if self._decode_trace is None:
+            self._decode_trace = SlotDecodeTrace(self.model)
+        logger.info("Qwen3.8-Flash-Next warmup: capturing the decode trace")
+        self._decode_trace.warm_up()
 
     # vLLM ``VllmModelForTextGeneration`` protocol shim, as in gemma4's generator_vllm: vLLM has no upstream
     # qwen4_exp model, so its ``runner_type == "generate"`` check inspects this class and looks for these methods.

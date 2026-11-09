@@ -52,6 +52,12 @@ class SlotDecodeTrace:
         model.slots.position[active] += 1
         return out
 
+    def warm_up(self):
+        """Capture the trace of the narrowest QSA width (every context short) now rather than on the first step."""
+        width = self.model.decode_width(torch.zeros(self.model.rows, self.model.cols, dtype=torch.bool))
+        if width not in self.traces:
+            self._capture(width)
+
     def _capture(self, width):
         model = self.model
         # Any other trace was captured before the programs of this width existed: release them so that no new

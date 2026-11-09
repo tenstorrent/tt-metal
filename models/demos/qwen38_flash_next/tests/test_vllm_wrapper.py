@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Qwen38FlashNextForCausalLM (the vLLM wrapper) on the host, with a recording stand-in model."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -26,8 +28,10 @@ class RecordingModel:
     """Records prefill_slots / decode_slots and keeps the slot table like Qwen38FlashNextModel; the logits of chip
     slot s peak at s."""
 
-    def __init__(self):
+    def __init__(self, prefill_chunk=3 * PREFILL_CHUNK, max_seq_len=4096):
         self.rows, self.cols = ROWS, COLS
+        self.prefill_chunk = prefill_chunk
+        self.args = SimpleNamespace(max_seq_len=max_seq_len)
         self.slots = SlotTable(ROWS, COLS)
         self.prefills, self.decodes = [], []
 
@@ -46,6 +50,34 @@ class RecordingModel:
 
 @pytest.fixture
 def wrapper():
+    return Qwen38FlashNextForCausalLM(RecordingModel(), per_lane=COLS)
+
+
+class RecordingTrace:
+    """Stands in for SlotDecodeTrace: records warm_up and the replayed steps; the logits of chip slot s peak at
+    VOCAB - 1 - s, so they differ from the untraced RecordingModel's."""
+
+    instances = []
+
+    def __init__(self, model):
+        self.model = model
+        self.warm_ups, self.decodes = 0, []
+        RecordingTrace.instances.append(self)
+
+    def warm_up(self):
+        self.warm_ups += 1
+
+    def decode(self, tokens, active):
+        self.decodes.append((tokens.clone(), active.clone()))
+        self.model.slots.position[active] += 1
+        peak = VOCAB - 1 - torch.arange(ROWS * COLS)
+        return torch.nn.functional.one_hot(peak, VOCAB).float().reshape(ROWS, COLS, VOCAB)
+
+
+@pytest.fixture
+def traced(monkeypatch):
+    RecordingTrace.instances = []
+    monkeypatch.setattr(qwen38_vllm, "SlotDecodeTrace", RecordingTrace)
     return Qwen38FlashNextForCausalLM(RecordingModel(), per_lane=COLS)
 
 
@@ -96,6 +128,79 @@ def test_decode_steps_every_active_slot_at_its_position(wrapper):
     assert wrapper.model.slots.position[3, 1] == 10
 
 
+def _decode_slots_0_and_13(wrapper, step, enable_trace):
+    """Slots 0 and 13 (chips (0, 0) and (3, 1)) after prompts of 5 and 9 tokens, at decode step `step`."""
+    tokens = torch.zeros(32, 1, dtype=torch.int32)
+    start = torch.full((32,), -1)
+    tokens[0], tokens[13] = 7, 8
+    start[0], start[13] = 5 + step, 9 + step
+    return wrapper.decode_forward(tokens, start_pos=start, enable_trace=enable_trace)
+
+
+def test_untraced_decode_runs_op_by_op(traced):
+    """enable_trace=False (vllm-tt-plugin's trace_mode "none") keeps the eager path and captures nothing."""
+    _prefill(traced, [[1] * 5, [2] * 9], slots=[0, 13])
+    traced.warmup_model_decode(enable_trace=False)
+
+    logits = _decode_slots_0_and_13(traced, 0, enable_trace=False)
+
+    assert not RecordingTrace.instances and len(traced.model.decodes) == 1
+    assert logits[13, 0].argmax() == 13
+
+
+def test_traced_warmup_captures_the_decode_trace(traced):
+    traced.warmup_model_decode(enable_trace=True)
+    traced.warmup_model_decode(enable_trace=True)
+    [trace] = RecordingTrace.instances
+    assert (
+        trace.model is traced.model and trace.warm_ups == 2
+    )  # one trace object; SlotDecodeTrace.warm_up skips a captured width
+    assert not traced.model.decodes
+
+
+def test_traced_decode_replays_the_trace_across_requests(traced):
+    """The trace of the warmup serves every step, also after a later prefill; nothing runs op by op."""
+    traced.warmup_model_decode(enable_trace=True)
+    _prefill(traced, [[1] * 5, [2] * 9], slots=[0, 13])
+
+    logits = _decode_slots_0_and_13(traced, 0, enable_trace=True)
+    _prefill(traced, [[3] * 4], slots=[20])
+    _decode_slots_0_and_13(traced, 1, enable_trace=True)
+
+    [trace] = RecordingTrace.instances
+    assert not traced.model.decodes and len(trace.decodes) == 2
+    grid_tokens, active = trace.decodes[0]
+    assert active.nonzero().tolist() == [[0, 0], [3, 1]]
+    assert grid_tokens[0, 0] == 7 and grid_tokens[3, 1] == 8
+    assert logits.shape == (32, 1, VOCAB) and logits[13, 0].argmax() == VOCAB - 1 - 13
+    assert traced.model.slots.position[3, 1] == 11
+
+
+def test_traced_decode_without_warmup_creates_the_trace(traced):
+    _prefill(traced, [[1] * 5, [2] * 9], slots=[0, 13])
+    _decode_slots_0_and_13(traced, 0, enable_trace=True)
+    [trace] = RecordingTrace.instances
+    assert len(trace.decodes) == 1 and not traced.model.decodes
+
+
+def test_decode_mode_is_logged_when_it_changes(traced, monkeypatch):
+    """A step without enable_trace after the traced warmup is reported (warning), not silent."""
+    messages = []
+    monkeypatch.setattr(qwen38_vllm.logger, "info", lambda m, *a, **k: messages.append(("info", m)))
+    monkeypatch.setattr(qwen38_vllm.logger, "warning", lambda m, *a, **k: messages.append(("warning", m)))
+    traced.warmup_model_decode(enable_trace=True)
+    _prefill(traced, [[1] * 5, [2] * 9], slots=[0, 13])
+    messages.clear()
+
+    _decode_slots_0_and_13(traced, 0, enable_trace=True)
+    _decode_slots_0_and_13(traced, 1, enable_trace=True)
+    assert traced.decode_mode == "traced" and [lvl for lvl, _ in messages] == ["info"]
+
+    _decode_slots_0_and_13(traced, 2, enable_trace=False)
+    assert traced.decode_mode == "op by op"
+    assert messages[-1][0] == "warning" and "although a decode trace was captured" in messages[-1][1]
+
+
 def test_decode_rejects_a_position_the_model_is_not_at(wrapper, expect_error):
     _prefill(wrapper, [[1] * 5], slots=[2])
     start = torch.full((32,), -1)
@@ -116,12 +221,32 @@ def test_prefill_rejects_a_resumed_prompt(wrapper, expect_error):
         )
 
 
-def test_warmup_leaves_no_user(wrapper):
+def test_warmup_prefills_every_pass_length_and_leaves_no_user(wrapper):
+    """Every prefill shape runs before the decode trace is captured (one prompt per pass length up to the model's
+    prefill_chunk), then one decode step."""
     wrapper.warmup_model_prefill(kv_cache=[], enable_trace=False)
     wrapper.warmup_model_prefill(kv_cache=[], enable_trace=False)
-    assert len(wrapper.model.prefills) == 1 and len(wrapper.model.decodes) == 1
-    assert list(wrapper.model.prefills[0]) == [0] and wrapper.model.prefills[0][0].numel() == PREFILL_CHUNK
+    prefills = wrapper.model.prefills
+    assert [list(p) for p in prefills] == [[0]] * 3
+    assert [p[0].numel() for p in prefills] == [PREFILL_CHUNK, 2 * PREFILL_CHUNK, 3 * PREFILL_CHUNK]
+    assert len(wrapper.model.decodes) == 1
     assert not wrapper.model.slots.live.any()
+
+
+@pytest.mark.parametrize(
+    "max_seq_len, prompts",
+    [
+        (PREFILL_CHUNK, [PREFILL_CHUNK - 1]),  # no pass length fits as a prompt: the longest prompt, one pass
+        (2 * PREFILL_CHUNK, [PREFILL_CHUNK, 2 * PREFILL_CHUNK - 1]),  # the 2-tile pass still runs
+        (8 * PREFILL_CHUNK, [n * PREFILL_CHUNK for n in range(1, 8)] + [8 * PREFILL_CHUNK - 1]),  # the last shortened
+        (16 * PREFILL_CHUNK, [n * PREFILL_CHUNK for n in range(1, 9)]),  # every pass length up to prefill_chunk
+    ],
+)
+def test_warmup_prefills_stay_below_max_seq_len(max_seq_len, prompts):
+    """Every pass length a prompt can produce is warmed with a prompt shorter than max_seq_len."""
+    w = Qwen38FlashNextForCausalLM(RecordingModel(prefill_chunk=8 * PREFILL_CHUNK, max_seq_len=max_seq_len), 4)
+    w.warmup_model_prefill(kv_cache=[], enable_trace=False)
+    assert [p[0].numel() for p in w.model.prefills] == prompts
 
 
 def test_max_tokens_cover_the_lanes_requests():

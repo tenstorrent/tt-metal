@@ -82,6 +82,24 @@ COMPUTE_EXACT = ttnn.types.BlackholeComputeKernelConfig(
 )
 
 
+def _free_prefill_caches(attention):
+    """Free what the QSA indexers of the attention layers keep from a prefill: the tail rows they share
+    (IndexerConfig.tails) and each one's RoPE rows (_rope). Kept past the prefill, a tensor made after a decode trace
+    was captured may sit where the trace writes its intermediates and be overwritten by the next replay (a later
+    prefill of the same chunk or length would then read garbage). ensure_warm does not cover these: a prefill of a
+    warm shape still makes a new tails entry for each new prompt length."""
+    if not attention:
+        return
+    store = attention[0].indexer.cfg.tails
+    while store:
+        ttnn.deallocate(store.popitem()[1])
+    for a in attention:
+        cached = a.indexer._rope
+        while cached:
+            for t in cached.popitem()[1]:
+                ttnn.deallocate(t)
+
+
 class Qwen38FlashNextModel:
     def __init__(
         self,
@@ -661,36 +679,39 @@ class Qwen38FlashNextModel:
         table.start(prompts)
         for layer in self.layers:
             layer.restart_users(new)
-        for start, n in passes:
-            valid = (lengths - start).clamp(0, n) * new
-            ends = new & (lengths > start) & (lengths <= start + n)
-            ids = torch.zeros(self.rows, self.cols, n, dtype=torch.long)
-            for s, p in prompts.items():
-                r, c = table.chip(s)
-                v = int(valid[r, c])
-                ids[r, c, :v] = p[start : start + v]
-            chunk = PrefillChunk.build(self.mesh, start, n, valid, ends, ratio)
-            cos, sin = self.args.rope_tables.prefill(self.mesh, n, start=start)
-            step = SlotPass("prefill", ids, valid, cos=cos, sin=sin, chunk=chunk)
-            try:
-                h = self._run_slot_layers(step)
-            finally:
-                chunk.free()
-                ttnn.deallocate(cos)
-                ttnn.deallocate(sin)
-            if all_logits:
-                self._collect_all_logits(h, valid, n, every)
-            elif ends.any():
-                # The last prompt token of every user that ends here: row c * n + valid - 1 of its mesh row.
-                sel = torch.zeros(self.rows, 1, self.cols, self.cols * n)
-                for r, c in ends.nonzero().tolist():
-                    sel[r, 0, c, c * n + int(valid[r, c]) - 1] = 1.0
-                last = self._pick_rows(h, sel)
-                out = self._logits(last)  # [rows, cols, vocab]
-                ttnn.deallocate(last)
-                for r, c in ends.nonzero().tolist():
-                    logits[r * self.cols + c] = out[r, c]
-            ttnn.deallocate(h)
+        try:
+            for start, n in passes:
+                valid = (lengths - start).clamp(0, n) * new
+                ends = new & (lengths > start) & (lengths <= start + n)
+                ids = torch.zeros(self.rows, self.cols, n, dtype=torch.long)
+                for s, p in prompts.items():
+                    r, c = table.chip(s)
+                    v = int(valid[r, c])
+                    ids[r, c, :v] = p[start : start + v]
+                chunk = PrefillChunk.build(self.mesh, start, n, valid, ends, ratio)
+                cos, sin = self.args.rope_tables.prefill(self.mesh, n, start=start)
+                step = SlotPass("prefill", ids, valid, cos=cos, sin=sin, chunk=chunk)
+                try:
+                    h = self._run_slot_layers(step)
+                finally:
+                    chunk.free()
+                    ttnn.deallocate(cos)
+                    ttnn.deallocate(sin)
+                if all_logits:
+                    self._collect_all_logits(h, valid, n, every)
+                elif ends.any():
+                    # The last prompt token of every user that ends here: row c * n + valid - 1 of its mesh row.
+                    sel = torch.zeros(self.rows, 1, self.cols, self.cols * n)
+                    for r, c in ends.nonzero().tolist():
+                        sel[r, 0, c, c * n + int(valid[r, c]) - 1] = 1.0
+                    last = self._pick_rows(h, sel)
+                    out = self._logits(last)  # [rows, cols, vocab]
+                    ttnn.deallocate(last)
+                    for r, c in ends.nonzero().tolist():
+                        logits[r * self.cols + c] = out[r, c]
+                ttnn.deallocate(h)
+        finally:
+            _free_prefill_caches(attention)
         table.position[new] = lengths[new]
         self._check_no_new_programs(programs, "prefill_slots")
         if all_logits:
