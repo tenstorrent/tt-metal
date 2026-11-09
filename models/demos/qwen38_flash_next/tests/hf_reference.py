@@ -14,12 +14,11 @@ import os
 from unittest import mock
 
 import torch
-from huggingface_hub import snapshot_download
 from transformers import AutoConfig
 from transformers.models.qwen4_exp import modeling_qwen4_exp as hf
 
 from models.demos.qwen38_flash_next.tt.rope import rope_parameters_from_env
-from models.demos.qwen38_flash_next.tt.weight_mapping import Qwen4ExpCheckpoint, load_qwen4_exp_state_dict
+from models.demos.qwen38_flash_next.tt.weight_mapping import Qwen4ExpCheckpoint, hub_snapshot, load_qwen4_exp_state_dict
 
 # The served YaRN RoPE (vLLM --hf-overrides text_config.rope_parameters of the customer spec): context 262,144 -> 1M.
 YARN_ROPE_PARAMETERS = {
@@ -38,8 +37,7 @@ def text_config(**overrides):
     is the served one, as for Qwen38FlashNextModelArgs: QWEN38_HF_OVERRIDES applies, a rope_parameters override wins."""
     path = os.environ.get("HF_MODEL", "Qwen/Qwen3.8-Flash-Next")
     if not os.path.isfile(os.path.join(path, "config.json")):
-        offline = os.getenv("HF_HUB_OFFLINE") == "1" or os.getenv("CI") == "true"
-        path = snapshot_download(path, allow_patterns=["*.json"], local_files_only=offline)
+        path = hub_snapshot(path, ["*.json"])
     cfg = copy.deepcopy(AutoConfig.from_pretrained(path).get_text_config())
     cfg._attn_implementation = "eager"
     served = rope_parameters_from_env(cfg.rope_parameters)

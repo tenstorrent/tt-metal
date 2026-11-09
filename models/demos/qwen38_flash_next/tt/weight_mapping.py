@@ -20,6 +20,7 @@ names. Vision and MTP weights are not exposed.
 """
 
 import json
+import os
 import re
 import struct
 from collections.abc import Mapping
@@ -30,6 +31,27 @@ import numpy as np
 import torch
 
 NGRAM_SHARD_RE = re.compile(r"\.ngram_embedding\.shard_(\d+)\.weight$")
+
+# Hub revisions the model is validated on (RFP Appendix A.4). The hub's main has moved past it (only the chat
+# template and tokenizer_config changed), and a download without a revision moves refs/main of a shared HF cache.
+PINNED_HF_REVISIONS = {"Qwen/Qwen3.8-Flash-Next": "de4b8e4d43b917e7706784d8bb445c9af86a3540"}
+HF_REVISION_ENV = "QWEN38_HF_REVISION"  # another revision of the hub id, e.g. to try a newer one
+
+
+def hub_snapshot(repo_id, allow_patterns=None):
+    """Local snapshot dir of a hub id at its pinned revision ($QWEN38_HF_REVISION, else PINNED_HF_REVISIONS; raises
+    if neither gives one, never main), downloading the allowed files if needed; from the cache only with
+    HF_HUB_OFFLINE=1 or CI."""
+    from huggingface_hub import snapshot_download
+
+    revision = os.getenv(HF_REVISION_ENV) or PINNED_HF_REVISIONS.get(repo_id)
+    if revision is None:
+        raise ValueError(
+            f"{repo_id!r} has no pinned revision in PINNED_HF_REVISIONS and {HF_REVISION_ENV} is not set; "
+            "add a pin before calling hub_snapshot."
+        )
+    offline = os.getenv("HF_HUB_OFFLINE") == "1" or os.getenv("CI") == "true"
+    return snapshot_download(repo_id, revision=revision, local_files_only=offline, allow_patterns=allow_patterns)
 
 
 def _hub_snapshot_ids(model_path: Path):
