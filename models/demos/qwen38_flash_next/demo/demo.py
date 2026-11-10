@@ -82,7 +82,7 @@ def open_galaxy():
         ),
     )
     install_ordered_deallocate()  # no-op on hardware
-    payload_bytes = os.environ.get("TT_QWEN38_FABRIC_PAYLOAD_BYTES")  # override, e.g. to measure the packet size alone
+    payload_bytes = os.environ.get("QWEN38_FABRIC_PAYLOAD_BYTES")  # override, e.g. to measure the packet size alone
     if payload_bytes is not None:
         router_config = ttnn.FabricRouterConfig()
         router_config.max_packet_payload_size_bytes = int(payload_bytes)

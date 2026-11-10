@@ -96,7 +96,7 @@ class Qwen38FlashNextModelArgs(Qwen36ModelArgs):
         self.moe_decoder_sparse_step = getattr(text_config, "decoder_sparse_step", 1) or 1
         self.mlp_only_layers = set(getattr(text_config, "mlp_only_layers", None) or [])
         # Sparse prefill MoE dispatch / combine through the fabric-2D ops (MoEConfig.sparse_fabric2d):
-        # TT_QWEN38_SPARSE_FABRIC2D=1; the mesh must be opened with sparse_moe.fabric2d_router_config().
+        # QWEN38_SPARSE_FABRIC2D=1; the mesh must be opened with sparse_moe.fabric2d_router_config().
         self.moe_sparse_fabric2d = sparse_fabric2d_enabled()
 
         # RoPE: Qwen36ModelArgs has read rope_theta, rope_head_dim and mrope_section from the served parameters;

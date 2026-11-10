@@ -67,7 +67,7 @@ FABRIC2D_MAX_PAYLOAD_BYTES = 8 * BFP8_TILE_BYTES
 
 # Set to "1": the sparse prefill MoE dispatches / combines with the fabric-2D ops (MoEConfig.sparse_fabric2d, through
 # Qwen38FlashNextModelArgs.moe_sparse_fabric2d), and demo.open_galaxy opens the mesh with fabric2d_router_config().
-SPARSE_FABRIC2D_ENV = "TT_QWEN38_SPARSE_FABRIC2D"
+SPARSE_FABRIC2D_ENV = "QWEN38_SPARSE_FABRIC2D"
 
 
 def sparse_fabric2d_enabled():
