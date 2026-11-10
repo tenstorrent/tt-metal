@@ -5,7 +5,8 @@
 Flash-Next keeps the Qwen3.5-MoE skeleton (GDN, gated full attention, MoE, M-RoPE), so everything that
 Qwen36ModelArgs parses applies unchanged. On top of it this class:
 - registers the qwen4_exp AutoConfig shim (released transformers has no qwen4_exp),
-- snapshots a hub id WITHOUT weights (~360 GB bf16); shards are fetched per layer by load_state_dict,
+- snapshots a hub id WITHOUT weights (~360 GB bf16) at its pinned revision (weight_mapping.hub_snapshot); shards
+  are fetched per layer by load_state_dict,
 - loads weights from raw safetensors, bounded to the first n_layers, instead of through an HF model class,
 - takes the RoPE parameters of the served config (vLLM's hf_config with --hf-overrides, or QWEN38_HF_OVERRIDES)
   instead of config.json's, and resolves them to plain or YaRN RoPE (tt/rope.py).
@@ -20,6 +21,7 @@ from loguru import logger
 from models.demos.blackhole.qwen36.tt.model_config import Qwen36ModelArgs
 from models.demos.qwen38_flash_next.tt.qwen4_exp_config import QWEN4_EXP_MODEL_TYPES, register_qwen4_exp_config
 from models.demos.qwen38_flash_next.tt.rope import HF_OVERRIDES_ENV, RopeConfig, RopeTables, rope_parameters_from_env
+from models.demos.qwen38_flash_next.tt.weight_mapping import hub_snapshot
 
 DEFAULT_HF_MODEL = "Qwen/Qwen3.8-Flash-Next"
 # Everything in the repo except the safetensors shards.
@@ -50,13 +52,8 @@ class Qwen38FlashNextModelArgs(Qwen36ModelArgs):
         # Hub id behind a weight-less snapshot; load_state_dict fetches missing shards from it.
         self.hf_repo_id = None
         if not os.path.isfile(os.path.join(hf_model, "config.json")):
-            from huggingface_hub import snapshot_download
-
-            offline = os.getenv("HF_HUB_OFFLINE") == "1" or os.getenv("CI") == "true"
             # Resolved before Qwen36ModelArgs sees HF_MODEL, so its full-repo snapshot is skipped.
-            os.environ["HF_MODEL"] = snapshot_download(
-                hf_model, local_files_only=offline, allow_patterns=SNAPSHOT_ALLOW_PATTERNS
-            )
+            os.environ["HF_MODEL"] = hub_snapshot(hf_model, SNAPSHOT_ALLOW_PATTERNS)
             self.hf_repo_id = hf_model
         # The base tt_transformers ModelArgs builds Llama/TG-shaped device configs when given a mesh (they
         # assert n_kv_heads % cols == 0 and divide by zero for hidden 2560 on 32 devices) that the Flash-Next
