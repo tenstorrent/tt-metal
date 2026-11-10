@@ -75,12 +75,22 @@ def full_head_table_host(table, head_dim, fill):
 
 
 def _full_head_table(mesh, table, head_dim, fill):
-    """full_head_table_host on device: table [1, 1, N, rope_dim] TILE -> [1, 1, N, head_dim]."""
+    """full_head_table_host on device: table [1, 1, N, rope_dim] TILE -> [1, 1, N, head_dim].
+    Device ops only (the pass-through block is made from the table, not uploaded): the model builds these tables inside
+    traced prefill and decode steps, where a host write is not allowed."""
     rope_dim = table.shape[-1]
     rope_half, half, n = rope_dim // 2, head_dim // 2, table.shape[-2]
+    pad_width = half - rope_half
+    assert pad_width % rope_half == 0, f"pass-through width {pad_width} is not a multiple of {rope_half}"
     lo = ttnn.slice(table, (0, 0, 0, 0), (1, 1, n, rope_half))
     hi = ttnn.slice(table, (0, 0, 0, rope_half), (1, 1, n, rope_dim))
-    pad = ttnn.full((1, 1, n, half - rope_half), fill, dtype=table.dtype, layout=ttnn.TILE_LAYOUT, device=mesh)
+    zeros = ttnn.multiply(lo, 0.0)  # the table is finite: exact zeros
+    pad = ttnn.repeat(zeros, (1, 1, 1, pad_width // rope_half))
+    ttnn.deallocate(zeros)
+    if fill != 0.0:
+        filled = ttnn.add(pad, fill)
+        ttnn.deallocate(pad)
+        pad = filled
     out = ttnn.concat([lo, pad, hi, pad], dim=-1)
     for t in (lo, hi, pad):
         ttnn.deallocate(t)
