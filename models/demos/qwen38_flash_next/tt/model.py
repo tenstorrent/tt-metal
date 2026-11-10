@@ -220,7 +220,9 @@ class Qwen38FlashNextModel:
 
         # A prefill pass holds prefill_chunk tokens of each of the row's users side by side.
         max_tokens_per_row = prefill_chunk * (self.cols if slot_users else 1)
-        # One set of fabric-2D dispatch / combine buffers for every MoE layer (None unless they take that path).
+        # One set of fabric-2D dispatch / combine buffers for every MoE layer (None unless they take that path). It lives
+        # as long as the model and is never freed before the mesh closes, so no captured trace can outlive it
+        # (Fabric2dBuffers.deallocate states the order for anyone who frees a set).
         has_moe = any(args.is_moe_layer(i) for i in layers)
         self.fabric2d_buffers = (
             Fabric2dBuffers.for_config(mesh, MoEConfig.from_args(args, sparse_max_tokens=max_tokens_per_row))

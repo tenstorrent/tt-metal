@@ -476,6 +476,53 @@ def test_sparse_fabric2d_layers_share_one_buffer_set(mesh_device):
     shared.deallocate()
 
 
+@torch.no_grad()
+@parametrize_galaxy(fabric_router_config=fabric2d_router_config(), trace_region_size=MOE_TRACE_REGION_BYTES)
+def test_sparse_fabric2d_buffers_rebind_and_teardown(mesh_device):
+    """The lifetime of shared Fabric2dBuffers against cached programs and traces, every output bit-identical to Ring:
+    set A runs eagerly and in a captured trace (replayed, then released); set B, allocated while A is alive (other
+    addresses), runs the same shapes: a program-cache hit (no new program) with another forwarding buffer, so the
+    cached program must rebind it; then A again, then A is freed (its trace already released) and B still runs."""
+    n_experts, tokens = 64, SPARSE_MIN_TOKENS_PER_ROW
+    rows = mesh_device.shape[0]
+    cfg, hf_moe, ring_moe, _, _ = _setup(mesh_device, n_experts, tokens, sparse_prefill=True)
+    fabric2d_cfg = dataclasses.replace(
+        _moe_config(cfg, n_experts, sparse_prefill=True, sparse_fabric2d=True), sparse_max_tokens=2 * tokens
+    )
+    g = torch.Generator().manual_seed(13)
+    x_tt = to_rows(mesh_device, torch.randn(rows, 1, tokens, cfg.hidden_size, generator=g).to(torch.bfloat16))
+    ring = per_device(mesh_device, ring_moe.forward(x_tt))
+
+    def check(moe, what):
+        out = moe.forward(x_tt)
+        assert torch.equal(per_device(mesh_device, out), ring), what
+        ttnn.deallocate(out)
+
+    set_a = Fabric2dBuffers.for_config(mesh_device, fabric2d_cfg)
+    moe_a = Qwen38MoE(mesh_device, fabric2d_cfg, ref.state_dict(hf_moe), fabric2d_buffers=set_a)
+    check(moe_a, "set A, eager (compiles)")
+    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    traced = moe_a.forward(x_tt)
+    ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+    ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+    assert torch.equal(per_device(mesh_device, traced), ring), "set A, trace replay"
+    ttnn.release_trace(mesh_device, trace_id)
+    ttnn.deallocate(traced)
+
+    set_b = Fabric2dBuffers.for_config(mesh_device, fabric2d_cfg)
+    addresses = lambda bufs: [t.buffer_address() for t in bufs.tensors]  # noqa: E731
+    assert not set(addresses(set_a)) & set(addresses(set_b)), "set B must live at other addresses than set A"
+    moe_b = Qwen38MoE(mesh_device, fabric2d_cfg, ref.state_dict(hf_moe), fabric2d_buffers=set_b)
+    programs = mesh_device.num_program_cache_entries()
+    check(moe_b, "set B on set A's cached programs")
+    assert mesh_device.num_program_cache_entries() == programs, "set B compiled new programs: not a cache hit"
+    check(moe_a, "set A again after set B")
+    set_a.deallocate()  # its trace is released: nothing refers to it any more
+    check(moe_b, "set B after set A is freed")
+    set_b.deallocate()
+    ttnn.deallocate(x_tt)
+
+
 class _NoReads(dict):
     """A state dict that fails on any tensor lookup: proves the weights came from the device cache."""
 

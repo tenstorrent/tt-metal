@@ -205,6 +205,10 @@ class Fabric2dBuffers:
             )
 
     def deallocate(self):
+        """Frees the buffers. Release every captured trace that recorded a dispatch / combine with them first: a replay
+        would write freed (possibly reused) DRAM. Cached programs need no release: they take the buffers as tensor
+        arguments and rebind the addresses on every launch, so the next call simply passes another set. The model never
+        calls this: its set lives as long as the model (freed when the mesh closes, after its traces)."""
         for tensor in self.tensors:
             ttnn.deallocate(tensor)
 
