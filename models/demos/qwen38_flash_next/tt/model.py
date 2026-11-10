@@ -52,7 +52,7 @@ from models.demos.qwen38_flash_next.tt.row_split import (
     plan_row_split,
     row_split_fits,
 )
-from models.demos.qwen38_flash_next.tt.run_config import RunConfig
+from models.demos.qwen38_flash_next.tt.run_config import RunConfig, check_async_tp_reduce
 from models.demos.qwen38_flash_next.tt.slot_attention import PrefillChunk, decode_width
 from models.demos.qwen38_flash_next.tt.slots import (
     DecodeKeep,
@@ -178,6 +178,7 @@ class Qwen38FlashNextModel:
         run_config = getattr(args, "run_config", None) or RunConfig.from_env()
         if enable_async_tp_reduce is None:
             enable_async_tp_reduce = run_config.async_tp_reduce
+        enable_async_tp_reduce = check_async_tp_reduce(slot_users, enable_async_tp_reduce)
         # The row-split prefill's most tokens per row and step: prefill_chunk when given, else PREFILL_CHUNK_TOKENS in
         # both layouts (its time follows the number of steps, so the one-user-per-chip default of 1024 would cost more).
         self.split_chunk = PREFILL_CHUNK_TOKENS if prefill_chunk is None else prefill_chunk

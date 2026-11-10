@@ -12,7 +12,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_SPARSE_PREFILL      | sparse MoE experts in prefill              | 0       |
 | QWEN38_MULTICORE_ROUTER       | multicore TopK MoE router                  | 0       |
 | QWEN38_FUSED_SHARED_EXPERT    | shared expert gate/up/scale as one linear  | 0       |
-| QWEN38_ASYNC_TP_REDUCE        | asynchronous TP all-reduce in decode       | 0       |
+| QWEN38_ASYNC_TP_REDUCE        | async TP all-reduce in decode (row layout) | 0       |
 | QWEN38_ROW_SPLIT              | row-split prefill at concurrency 1 (vLLM)  | 1       |
 | QWEN38_SPLIT_MIN_TOKENS       | shortest prompt that takes the row split   | 2048    |
 | QWEN38_TRACE_REGION_SIZE      | trace region the traced decode needs       | 700 MB  |
@@ -177,6 +177,19 @@ class RunConfig:
         return asdict(self)
 
 
+def check_async_tp_reduce(slot_users, enabled):
+    """Whether the async TP all-reduce (tt/tp_async_reduce.py) is used. It runs only on a decode step of one token per
+    mesh row, i.e. in the one-user-per-row layout; one user per chip puts a row's users side by side, so it would never
+    run there: it is logged as not supported and left off (no persistent buffers for it)."""
+    if slot_users and enabled:
+        logger.warning(
+            f"{ASYNC_TP_REDUCE_ENV}=1 is not supported with one user per chip (it needs one decode token per mesh row): "
+            "the synchronous all-reduce runs"
+        )
+        return False
+    return enabled
+
+
 # The code revisions in the line: not switches, so a configuration difference leaves them out (perf/compare.py reports
 # them apart, from each run's env.json).
 REVISION_KEYS = ("vllm_tt_plugin", "tt_inference_server", "tt_metal")
@@ -252,7 +265,8 @@ def active_config(model, traced, sample_on_device=False):
         "sparse_prefill": _on_off(_same(c.sparse_prefill for c in moe)),
         "multicore_router": _on_off(_same(c.multicore_router for c in moe)),
         "fused_shared_expert": _on_off(_same(c.fused_shared_expert for c in moe)),
-        "async_tp_reduce": _on_off(model.async_tp_reducer.enabled),
+        # n/a with one user per chip: the async all-reduce needs one decode token per row (check_async_tp_reduce).
+        "async_tp_reduce": "n/a" if model.slots is not None else _on_off(model.async_tp_reducer.enabled),
         "gdn_decode_fused": _on_off(_same(bool(g.decode_fused) for g in gdn)),
         "gdn_state": _same(_state_dtype(g) for g in gdn) or "n/a",
         "tiled_ple": _on_off(_same(bool(p.use_tiled_conv) for p in ple)),

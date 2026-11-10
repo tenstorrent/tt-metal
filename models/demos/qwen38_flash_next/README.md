@@ -227,7 +227,7 @@ Every switch that changes what the model runs is read in one place, [`tt/run_con
 | `QWEN38_SPARSE_PREFILL` | Sparse MoE experts in prefill | `0` |
 | `QWEN38_MULTICORE_ROUTER` | Multicore TopK MoE router | `0` |
 | `QWEN38_FUSED_SHARED_EXPERT` | Shared expert gate / up / scale as one linear | `0` |
-| `QWEN38_ASYNC_TP_REDUCE` | Asynchronous TP all-reduce in decode | `0` |
+| `QWEN38_ASYNC_TP_REDUCE` | Asynchronous TP all-reduce in decode. It needs one decode token per mesh row, so it works in the one-user-per-row layout only; with one user per chip (server, bench, demo) it is logged as not supported and stays off | `0` |
 | `QWEN38_ROW_SPLIT` | Row-split prefill on the vLLM server: one request alone, longer than `QWEN38_SPLIT_MIN_TOKENS`, on all 8 mesh rows | `1` |
 | `QWEN38_SPLIT_MIN_TOKENS` | Shortest prompt that takes the row split | `2048` |
 | `QWEN38_TRACE_REGION_SIZE` | Trace region of the traced decode (bytes). The server opens the mesh with the spec's `override_tt_config` `trace_region_size` (vllm-tt-plugin's default is 50 MB): the vLLM wrapper checks it against this value before the start-up captures and stops with an error when they differ | 700 MB |
@@ -239,7 +239,7 @@ The defaults are what serving runs, so the serving spec sets none of these and t
 Every entry point logs what the built model actually runs, read from its layers, once at start-up and again when it changes:
 
 ```
-Flash-Next config: traced_decode=on sample_on_device=unsupported layout=slot sparse_prefill=off multicore_router=off fused_shared_expert=off async_tp_reduce=off gdn_decode_fused=on gdn_state=fp32 tiled_ple=off kv_cache=fp8_e4m3 trace_region_mb=700 prefill_chunk=1024 max_seq_len=204800 layers=48 rope=yarn(hf_config) tt_metal=<commit>
+Flash-Next config: traced_decode=on sample_on_device=unsupported layout=slot sparse_prefill=off multicore_router=off fused_shared_expert=off async_tp_reduce=n/a gdn_decode_fused=on gdn_state=fp32 tiled_ple=off kv_cache=fp8_e4m3 trace_region_mb=700 prefill_chunk=1024 max_seq_len=204800 layers=48 rope=yarn(hf_config) tt_metal=<commit>
 ```
 
 On the server `sample_on_device` is what vllm-tt-plugin set up: `unsupported` (the model class declares no device sampling, as today), `off` or `on` (its `sample_on_device_mode`, passed to the warmup as `can_sample_on_device`). The vLLM server's line also lists its row split before `tt_metal`: `row_split` is `on`, `off` (`QWEN38_ROW_SPLIT=0`) or `unsupported(<why>)` when the model can never take it (bf16 GDN state, or a QSA budget that is not a multiple of rows × 128 tokens), with `split_min_tokens`; each prefill's log line says which path it took. It also lists the `vllm_tt_plugin` and `tt_inference_server` commits. The switches of the fabric-2D sparse MoE (`QWEN38_SPARSE_FABRIC2D`, `QWEN38_FABRIC_PAYLOAD_BYTES`), not in this code yet, are reserved for `run_config.py` too, so the change that adds it reports them in the line. The generator (and so the demo and the bench) logs it at each prefill, the vLLM wrapper at `warmup_model_decode` and whenever the decode mode changes. The bench stores it with every result (`active_config`, plus the `run_config` switches at load), and `perf/compare.py` lists the switches in which a variant differs from the baseline.

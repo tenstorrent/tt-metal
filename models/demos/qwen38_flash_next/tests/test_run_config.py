@@ -212,7 +212,7 @@ def test_active_config_reads_the_built_model(monkeypatch):
         "sparse_prefill": "off",
         "multicore_router": "off",
         "fused_shared_expert": "off",
-        "async_tp_reduce": "off",
+        "async_tp_reduce": "n/a",
         "gdn_decode_fused": "on",
         "gdn_state": "fp32",
         "tiled_ple": "off",
@@ -225,6 +225,21 @@ def test_active_config_reads_the_built_model(monkeypatch):
         "tt_metal": "abc1234567",
     }
     assert rc.describe(config).startswith("Flash-Next config: traced_decode=on sample_on_device=off layout=slot ")
+
+
+def test_async_tp_reduce_is_for_the_row_layout_only(monkeypatch):
+    """It runs only on a decode step of one token per mesh row: with one user per chip it would never run, so it is
+    logged as not supported and left off there; the line says n/a for that layout."""
+    warnings = []
+    monkeypatch.setattr(rc.logger, "warning", lambda message, *a, **k: warnings.append(message))
+    assert rc.check_async_tp_reduce(slot_users=None, enabled=True)
+    assert not rc.check_async_tp_reduce(slot_users=True, enabled=False) and not warnings
+    assert not rc.check_async_tp_reduce(slot_users=True, enabled=True)
+    assert len(warnings) == 1 and "not supported with one user per chip" in warnings[0]
+    monkeypatch.setattr(rc, "tt_metal_commit", lambda: "x")
+    row = _model(_cycle(), slots=False)
+    row.async_tp_reducer.enabled = True
+    assert rc.active_config(row, traced=False)["async_tp_reduce"] == "on"
 
 
 def test_a_layer_that_differs_shows_as_mixed(monkeypatch):
