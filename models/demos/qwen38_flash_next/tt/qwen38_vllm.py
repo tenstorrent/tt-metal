@@ -230,8 +230,9 @@ class Qwen38FlashNextForCausalLM:
 
     @staticmethod
     def _sampled_output(token_ids, logprobs, params):
-        """Token ids (and logprobs) in vLLM's order -> tokens [n] int32, or (tokens, logprobs [n] fp32) when a request
-        asked for logprobs (vllm-tt-plugin's device sampling contract)."""
+        """Token ids (and logprobs) in vLLM's order -> tokens [n] int32, or (tokens, logprobs [n] fp32) when any entry
+        of params (one per slot of the batch, inactive ones included) asks for logprobs: vllm-tt-plugin expects the
+        tuple exactly when its enable_log_probs has any True over the whole batch. Slots with no logprob get 0."""
         out = torch.tensor(token_ids, dtype=torch.int32)
         if not any(p.logprobs for p in params):
             return out
@@ -311,7 +312,7 @@ class Qwen38FlashNextForCausalLM:
             )
         token_ids = [picked.get(chip_of.get(slot), 0) for slot in range(n)]
         lps = [logprobs.get(chip_of.get(slot)) for slot in range(n)]
-        return self._sampled_output(token_ids, lps, [params[slot] for slot in chip_of])
+        return self._sampled_output(token_ids, lps, params)
 
     def _note_decode_mode(self, enable_trace):
         """Log how decode runs whenever that changes. enable_trace comes from vllm-tt-plugin (its trace_mode "all" or

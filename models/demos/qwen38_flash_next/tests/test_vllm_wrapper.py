@@ -447,6 +447,33 @@ def test_decode_with_sampling_params_returns_token_ids(wrapper):
     assert int(tokens[6]) == wrapper._chip_slot(6) and logprobs[6] == pytest.approx(float(expected))
 
 
+def test_decode_with_sparse_slots_and_mixed_sampling(wrapper):
+    """Active slots 2, 9 and 14 of N, with different settings per slot: 2 greedy with logprobs, 9 sampled without
+    (temperature 0.8, seeded), 14 greedy without; an inactive slot (5) has logprobs on. Tokens and logprobs stay in
+    vLLM's slot order, the sampled logprob is the active slot's own, and the output is the (tokens, logprobs) tuple
+    whenever any slot of the batch has logprobs on (the plugin's own test), even an inactive one."""
+    _prefill(wrapper, [[1, 2], [3, 4, 5], [6]], slots=[2, 9, 14])
+    n = ROWS * COLS
+    start_pos = torch.full((n,), -1)
+    start_pos[2], start_pos[9], start_pos[14] = 2, 3, 1
+    sampling = _Sampling(n)
+    sampling.temperature[9], sampling.seed[9] = 0.8, 7
+    for slot in (2, 5):
+        sampling.num_logprobs[slot], sampling.enable_log_probs[slot] = 0, True
+    tokens, logprobs = wrapper.decode_forward(torch.zeros(n, dtype=torch.long), start_pos, sampling_params=sampling)
+    assert tokens.shape == (n,) and logprobs.shape == (n,)
+    expected = torch.nn.functional.one_hot(torch.tensor(0), VOCAB).float().log_softmax(-1)[0]
+    assert int(tokens[2]) == wrapper._chip_slot(2) and logprobs[2] == pytest.approx(float(expected))
+    assert int(tokens[14]) == wrapper._chip_slot(14) and float(logprobs[14]) == 0.0
+    assert 0 <= int(tokens[9]) < VOCAB and float(logprobs[9]) == 0.0
+    assert int(tokens[5]) == 0 and float(logprobs[5]) == 0.0
+    inactive_only = _Sampling(n)
+    inactive_only.num_logprobs[5], inactive_only.enable_log_probs[5] = 0, True
+    start_pos[2], start_pos[9], start_pos[14] = 3, 4, 2
+    out = wrapper.decode_forward(torch.zeros(n, dtype=torch.long), start_pos, sampling_params=inactive_only)
+    assert isinstance(out, tuple) and out[1].abs().sum() == 0
+
+
 def test_traced_decode_with_sampling_params_replays_the_trace(traced):
     """On-device sampling with enable_trace: the token ids come from the trace's outputs (chip slot s peaks at
     VOCAB - 1 - s there), nothing runs op by op, and the outputs are read before the next replay."""
