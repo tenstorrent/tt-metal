@@ -487,54 +487,54 @@ private:
         std::unordered_map<PortType, std::unordered_map<PortId, std::vector<AsicChannel>>> ports;
 
         // QSFP_DD ports (800G)
-        add_sequential_port(ports, PortType::QSFP_DD, PortId(1), 5, 2, 3);                 // ASIC 5, channels 2,3
-        add_sequential_port(ports, PortType::QSFP_DD, PortId(2), 1, 2, 3);                 // ASIC 1, channels 2,3
-        add_sequential_port(ports, PortType::QSFP_DD, PortId(3), 1, 0, 1);                 // ASIC 1, channels 0,1
-        add_sequential_port(ports, PortType::QSFP_DD, PortId(4), 2, 0, 1);                 // ASIC 2, channels 0,1
-        add_sequential_port(ports, PortType::QSFP_DD, PortId(5), 3, 0, 1);                 // ASIC 3, channels 0,1
-        add_sequential_port(ports, PortType::QSFP_DD, PortId(6), 4, 0, 1);                 // ASIC 4, channels 0,1
-        add_sequential_port(ports, PortType::QSFP_DD, PortId(7), 1, 8, 9);   // ASIC 1, channels 8,9
-        add_sequential_port(ports, PortType::QSFP_DD, PortId(8), 5, 8, 9);   // ASIC 5, channels 8,9
-        add_sequential_port(ports, PortType::QSFP_DD, PortId(9), 3, 8, 9);   // ASIC 3, channels 8,9
-        add_sequential_port(ports, PortType::QSFP_DD, PortId(10), 7, 8, 9);  // ASIC 7, channels 8,9
-        add_sequential_port(ports, PortType::QSFP_DD, PortId(11), 2, 8, 9);  // ASIC 2, channels 8,9
-        add_sequential_port(ports, PortType::QSFP_DD, PortId(12), 6, 8, 9);  // ASIC 6, channels 8,9
-        add_sequential_port(ports, PortType::QSFP_DD, PortId(13), 4, 8, 9);  // ASIC 4, channels 8,9
-        add_sequential_port(ports, PortType::QSFP_DD, PortId(14), 8, 8, 9);  // ASIC 8, channels 8,9
+        add_port(ports, PortType::QSFP_DD, PortId(1), {{5, ChanId(7)}, {5, ChanId(9)}});  // ASIC 5, channels 7,9
+        add_port(ports, PortType::QSFP_DD, PortId(2), {{1, ChanId(7)}, {1, ChanId(9)}});  // ASIC 1, channels 7,9
+        add_sequential_port(ports, PortType::QSFP_DD, PortId(3), 1, 1, 2);                 // ASIC 1, channels 1,2
+        add_sequential_port(ports, PortType::QSFP_DD, PortId(4), 2, 1, 2);                 // ASIC 2, channels 1,2
+        add_sequential_port(ports, PortType::QSFP_DD, PortId(5), 3, 1, 2);                 // ASIC 3, channels 1,2
+        add_sequential_port(ports, PortType::QSFP_DD, PortId(6), 4, 1, 2);                 // ASIC 4, channels 1,2
+        add_port(ports, PortType::QSFP_DD, PortId(7), {{1, ChanId(0)}, {1, ChanId(4)}});  // ASIC 1, channels 0,4
+        add_port(ports, PortType::QSFP_DD, PortId(8), {{5, ChanId(0)}, {5, ChanId(4)}});  // ASIC 5, channels 0,4
+        add_port(ports, PortType::QSFP_DD, PortId(9), {{3, ChanId(0)}, {3, ChanId(4)}});  // ASIC 3, channels 0,4
+        add_port(ports, PortType::QSFP_DD, PortId(10), {{7, ChanId(0)}, {7, ChanId(4)}});  // ASIC 7, channels 0,4
+        add_port(ports, PortType::QSFP_DD, PortId(11), {{2, ChanId(0)}, {2, ChanId(4)}});  // ASIC 2, channels 0,4
+        add_port(ports, PortType::QSFP_DD, PortId(12), {{6, ChanId(0)}, {6, ChanId(4)}});  // ASIC 6, channels 0,4
+        add_port(ports, PortType::QSFP_DD, PortId(13), {{4, ChanId(0)}, {4, ChanId(4)}});  // ASIC 4, channels 0,4
+        add_port(ports, PortType::QSFP_DD, PortId(14), {{8, ChanId(0)}, {8, ChanId(4)}});  // ASIC 8, channels 0,4
 
         // LINKING_BOARD_1 ports
-        add_sequential_port(ports, PortType::LINKING_BOARD_1, PortId(1), 5, 6, 7);  // ASIC 5, channels 6,7
-        add_sequential_port(ports, PortType::LINKING_BOARD_1, PortId(2), 6, 6, 7);  // ASIC 6, channels 6,7
+        add_port(ports, PortType::LINKING_BOARD_1, PortId(1), {{5, ChanId(3)}, {5, ChanId(8)}});  // ASIC 5, channels 3,8
+        add_port(ports, PortType::LINKING_BOARD_1, PortId(2), {{6, ChanId(3)}, {6, ChanId(8)}});  // ASIC 6, channels 3,8
 
         // LINKING_BOARD_2 ports
-        add_sequential_port(ports, PortType::LINKING_BOARD_2, PortId(1), 7, 6, 7);  // ASIC 7, channels 6,7
-        add_sequential_port(ports, PortType::LINKING_BOARD_2, PortId(2), 8, 6, 7);  // ASIC 8, channels 6,7
+        add_port(ports, PortType::LINKING_BOARD_2, PortId(1), {{7, ChanId(3)}, {7, ChanId(8)}});  // ASIC 7, channels 3,8
+        add_port(ports, PortType::LINKING_BOARD_2, PortId(2), {{8, ChanId(3)}, {8, ChanId(8)}});  // ASIC 8, channels 3,8
 
         // LINKING_BOARD_3 ports
-        add_sequential_port(ports, PortType::LINKING_BOARD_3, PortId(1), 8, 4, 5);  // ASIC 8, channels 4,5
-        add_sequential_port(ports, PortType::LINKING_BOARD_3, PortId(2), 4, 4, 5);  // ASIC 4, channels 4,5
+        add_port(ports, PortType::LINKING_BOARD_3, PortId(1), {{8, ChanId(5)}, {8, ChanId(6)}});  // ASIC 8, channels 5,6
+        add_port(ports, PortType::LINKING_BOARD_3, PortId(2), {{4, ChanId(5)}, {4, ChanId(6)}});  // ASIC 4, channels 5,6
 
         // TRACE ports
-        add_sequential_port(ports, PortType::TRACE, PortId(1), 5, 0, 1);   // ASIC 5, channels 0,1
-        add_sequential_port(ports, PortType::TRACE, PortId(2), 1, 6, 7);   // ASIC 1, channels 6,7
-        add_sequential_port(ports, PortType::TRACE, PortId(3), 5, 4, 5);   // ASIC 5, channels 4,5
-        add_sequential_port(ports, PortType::TRACE, PortId(4), 6, 2, 3);   // ASIC 6, channels 2,3
-        add_sequential_port(ports, PortType::TRACE, PortId(5), 1, 4, 5);   // ASIC 1, channels 4,5
-        add_sequential_port(ports, PortType::TRACE, PortId(6), 2, 2, 3);   // ASIC 2, channels 2,3
-        add_sequential_port(ports, PortType::TRACE, PortId(7), 6, 0, 1);   // ASIC 6, channels 0,1
-        add_sequential_port(ports, PortType::TRACE, PortId(8), 2, 6, 7);   // ASIC 2, channels 6,7
-        add_sequential_port(ports, PortType::TRACE, PortId(9), 6, 4, 5);   // ASIC 6, channels 4,5
-        add_sequential_port(ports, PortType::TRACE, PortId(10), 7, 2, 3);  // ASIC 7, channels 2,3
-        add_sequential_port(ports, PortType::TRACE, PortId(11), 2, 4, 5);  // ASIC 2, channels 4,5
-        add_sequential_port(ports, PortType::TRACE, PortId(12), 3, 2, 3);  // ASIC 3, channels 2,3
-        add_sequential_port(ports, PortType::TRACE, PortId(13), 7, 0, 1);  // ASIC 7, channels 0,1
-        add_sequential_port(ports, PortType::TRACE, PortId(14), 3, 6, 7);  // ASIC 3, channels 6,7
-        add_sequential_port(ports, PortType::TRACE, PortId(15), 7, 4, 5);  // ASIC 7, channels 4,5
-        add_sequential_port(ports, PortType::TRACE, PortId(16), 8, 2, 3);  // ASIC 8, channels 2,3
-        add_sequential_port(ports, PortType::TRACE, PortId(17), 3, 4, 5);  // ASIC 3, channels 4,5
-        add_sequential_port(ports, PortType::TRACE, PortId(18), 4, 2, 3);  // ASIC 4, channels 2,3
-        add_sequential_port(ports, PortType::TRACE, PortId(19), 8, 0, 1);  // ASIC 8, channels 0,1
-        add_sequential_port(ports, PortType::TRACE, PortId(20), 4, 6, 7);  // ASIC 4, channels 6,7
+        add_port(ports, PortType::TRACE, PortId(1), {{5, ChanId(1)}, {5, ChanId(2)}});  // ASIC 5, channels 1,2
+        add_port(ports, PortType::TRACE, PortId(2), {{1, ChanId(3)}, {1, ChanId(8)}});  // ASIC 1, channels 3,8
+        add_port(ports, PortType::TRACE, PortId(3), {{5, ChanId(5)}, {5, ChanId(6)}});  // ASIC 5, channels 5,6
+        add_port(ports, PortType::TRACE, PortId(4), {{6, ChanId(7)}, {6, ChanId(9)}});  // ASIC 6, channels 7,9
+        add_port(ports, PortType::TRACE, PortId(5), {{1, ChanId(5)}, {1, ChanId(6)}});  // ASIC 1, channels 5,6
+        add_port(ports, PortType::TRACE, PortId(6), {{2, ChanId(7)}, {2, ChanId(9)}});  // ASIC 2, channels 7,9
+        add_port(ports, PortType::TRACE, PortId(7), {{6, ChanId(1)}, {6, ChanId(2)}});  // ASIC 6, channels 1,2
+        add_port(ports, PortType::TRACE, PortId(8), {{2, ChanId(3)}, {2, ChanId(8)}});  // ASIC 2, channels 3,8
+        add_port(ports, PortType::TRACE, PortId(9), {{6, ChanId(5)}, {6, ChanId(6)}});  // ASIC 6, channels 5,6
+        add_port(ports, PortType::TRACE, PortId(10), {{7, ChanId(7)}, {7, ChanId(9)}});  // ASIC 7, channels 7,9
+        add_port(ports, PortType::TRACE, PortId(11), {{2, ChanId(5)}, {2, ChanId(6)}});  // ASIC 2, channels 5,6
+        add_port(ports, PortType::TRACE, PortId(12), {{3, ChanId(7)}, {3, ChanId(9)}});  // ASIC 3, channels 7,9
+        add_port(ports, PortType::TRACE, PortId(13), {{7, ChanId(1)}, {7, ChanId(2)}});  // ASIC 7, channels 1,2
+        add_port(ports, PortType::TRACE, PortId(14), {{3, ChanId(3)}, {3, ChanId(8)}});  // ASIC 3, channels 3,8
+        add_port(ports, PortType::TRACE, PortId(15), {{7, ChanId(5)}, {7, ChanId(6)}});  // ASIC 7, channels 5,6
+        add_port(ports, PortType::TRACE, PortId(16), {{8, ChanId(7)}, {8, ChanId(9)}});  // ASIC 8, channels 7,9
+        add_port(ports, PortType::TRACE, PortId(17), {{3, ChanId(5)}, {3, ChanId(6)}});  // ASIC 3, channels 5,6
+        add_port(ports, PortType::TRACE, PortId(18), {{4, ChanId(7)}, {4, ChanId(9)}});  // ASIC 4, channels 7,9
+        add_port(ports, PortType::TRACE, PortId(19), {{8, ChanId(1)}, {8, ChanId(2)}});  // ASIC 8, channels 1,2
+        add_port(ports, PortType::TRACE, PortId(20), {{4, ChanId(3)}, {4, ChanId(8)}});  // ASIC 4, channels 3,8
 
         return ports;
     }
