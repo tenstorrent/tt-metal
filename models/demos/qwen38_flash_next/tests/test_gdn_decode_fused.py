@@ -4,6 +4,8 @@
 
 The state starts random and is carried through several decode steps on the device, updated in place;
 output and state must match the reference at every step.
+q and k go in raw, with a different length per (user, head) and one all-zero head, so the op's l2 norm
+and q scaling are checked too.
 """
 import pytest
 import torch
@@ -12,6 +14,8 @@ import ttnn
 from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy, pcc
 
 H, K, V = 12, 128, 128
+SCALE = K**-0.5  # q scale, as in the model (TPGatedDeltaNet.scale)
+EPS = 1e-6  # l2 norm epsilon, as in l2_norm_ttnn
 STEPS = 8
 PCC = 0.9999
 
@@ -32,6 +36,9 @@ def _device0(t):
 
 
 def _reference_step(q, k, v, beta, g, h):
+    # The op gets raw q and k: l2-normalize both and scale q, as l2_norm_ttnn and the model did before the op.
+    q = q * torch.rsqrt((q * q).sum(-1, keepdim=True) + EPS) * SCALE
+    k = k * torch.rsqrt((k * k).sum(-1, keepdim=True) + EPS)
     q, k, v, beta, decay = q[:, 0], k[:, 0], v[:, 0], beta[:, 0], g[:, 0].exp()
     delta = v - decay[..., None] * torch.einsum("bhk,bhkv->bhv", k, h)
     qk = (q * k).sum(-1)
@@ -52,14 +59,18 @@ def test_gdn_decode_fused_matches_reference(mesh_device, batch, state_memory):
     h_addr = h_dev.buffer_address()
 
     for step in range(STEPS):
-        q = torch.nn.functional.normalize(torch.randn(batch, 1, H, K, generator=gen), dim=-1) * K**-0.5
-        k = torch.nn.functional.normalize(torch.randn(batch, 1, H, K, generator=gen), dim=-1)
+        # Raw q and k, each (user, head) vector with its own length, so the op's l2 norm has real work to do.
+        # Head 0 is all zeros: only eps keeps its norm finite.
+        q = torch.randn(batch, 1, H, K, generator=gen) * (0.5 + 3 * torch.rand(batch, 1, H, 1, generator=gen))
+        k = torch.randn(batch, 1, H, K, generator=gen) * (0.5 + 3 * torch.rand(batch, 1, H, 1, generator=gen))
+        q[:, :, 0] = 0
+        k[:, :, 0] = 0
         v = torch.randn(batch, 1, H, V, generator=gen)
         beta = torch.rand(batch, 1, H, generator=gen)
         g = -torch.rand(batch, 1, H, generator=gen) * 2
 
         dev = [_upload(mesh_device, x, ttnn.L1_MEMORY_CONFIG) for x in (q, k, v, beta, g)]
-        o_dev = ttnn.transformer.gdn_decode(*dev, h_dev)
+        o_dev = ttnn.transformer.gdn_decode(*dev, h_dev, scale=SCALE)
         for t in dev:
             ttnn.deallocate(t)
         o_ref, h_ref = _reference_step(q.double(), k.double(), v.double(), beta.double(), g.double(), h_ref)
