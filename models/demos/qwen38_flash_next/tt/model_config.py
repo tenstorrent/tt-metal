@@ -37,11 +37,6 @@ DEFAULT_HF_MODEL = "Qwen/Qwen3.8-Flash-Next"
 SNAPSHOT_ALLOW_PATTERNS = ["*.json", "*.txt", "*.jinja", "*.model", "*.tiktoken"]
 
 
-def sparse_prefill_enabled():
-    """The sparse prefill MoE switch: on unless TT_QWEN38_SPARSE_PREFILL=0."""
-    return os.environ.get("TT_QWEN38_SPARSE_PREFILL", "1") != "0"
-
-
 class Qwen38FlashNextModelArgs(Qwen36ModelArgs):
     """ModelArgs for Qwen3.8-Flash-Next; target Blackhole Galaxy (BHGLX, (8, 4) mesh)."""
 
@@ -99,9 +94,6 @@ class Qwen38FlashNextModelArgs(Qwen36ModelArgs):
         self.moe_norm_topk_prob = bool(getattr(text_config, "norm_topk_prob", True))
         self.moe_decoder_sparse_step = getattr(text_config, "decoder_sparse_step", 1) or 1
         self.mlp_only_layers = set(getattr(text_config, "mlp_only_layers", None) or [])
-        # Prefill MoE through the sparse experts (tt/sparse_moe.py) from SPARSE_MIN_TOKENS_PER_ROW tokens per row:
-        # on by default (bench, demo, serving, both layouts); TT_QWEN38_SPARSE_PREFILL=0 forces the dense path.
-        self.moe_sparse_prefill = sparse_prefill_enabled()
 
         # RoPE: Qwen36ModelArgs has read rope_theta, rope_head_dim and mrope_section from the served parameters;
         # inv_freq and the YaRN attention scaling come from here.

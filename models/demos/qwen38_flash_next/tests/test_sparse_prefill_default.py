@@ -1,22 +1,19 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""The sparse prefill MoE is on by default (host): the model args switch and the MoE config it feeds."""
+"""The sparse prefill MoE is on by default (host): the run-config switch and the MoE config it feeds."""
 
 from types import SimpleNamespace
 
 import pytest
 
-from models.demos.qwen38_flash_next.tt.model_config import sparse_prefill_enabled
 from models.demos.qwen38_flash_next.tt.moe import MoEConfig
+from models.demos.qwen38_flash_next.tt.run_config import SPARSE_PREFILL_ENV, RunConfig
 
 
 @pytest.mark.parametrize(("value", "expected"), [(None, True), ("1", True), ("0", False)])
-def test_switch_defaults_on(monkeypatch, value, expected):
-    if value is None:
-        monkeypatch.delenv("TT_QWEN38_SPARSE_PREFILL", raising=False)
-    else:
-        monkeypatch.setenv("TT_QWEN38_SPARSE_PREFILL", value)
-    assert sparse_prefill_enabled() is expected
+def test_switch_defaults_on(value, expected):
+    environ = {} if value is None else {SPARSE_PREFILL_ENV: value}
+    assert RunConfig.from_env(environ).sparse_prefill is expected
 
 
 def _args(**kw):

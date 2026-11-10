@@ -216,7 +216,9 @@ class Qwen38MoE:
                 return False
             return Path(f"{cache_dir / name}_dtype_{dtype.name}_layout_{layout.name}.tensorbin").is_file()
 
-        def put(make, mapper, name, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG):
+        def put(
+            make, mapper, name, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        ):
             # make() builds the host tensor from the checkpoint. With a cached device tensor it is not
             # called, so a lazy state dict never reads the (~5 GB per layer) expert weights from disk.
             t = None if cached(name, dtype, layout) else make().contiguous()
@@ -279,7 +281,9 @@ class Qwen38MoE:
         if cfg.fused_shared_expert:
             self.w_sh_gate = self.w_sh_up = self.w_sh_scale = None
             if cfg.hidden % (SHARED_FUSED_ACT_CORES * ttnn.TILE_SIZE) != 0:
-                raise ValueError(f"hidden {cfg.hidden} does not split into {SHARED_FUSED_ACT_CORES} tile-aligned shards")
+                raise ValueError(
+                    f"hidden {cfg.hidden} does not split into {SHARED_FUSED_ACT_CORES} tile-aligned shards"
+                )
             fused_width = 2 * (cfg.shared_inter // mesh.shape[cfg.tp_axis]) + ttnn.TILE_SIZE
             self.w_sh_gate_up_scale = put(
                 lambda: concat_shared_weights(
@@ -608,8 +612,9 @@ class Qwen38MoE:
 
     def forward(self, x):
         indices, weights = self.route(x)
-        _log_path(x.shape[-2], self.cfg.sparse_prefill, self.uses_sparse_experts(x.shape[-2]))
-        if self.uses_sparse_experts(x.shape[-2]):
+        sparse = self.uses_sparse_experts(x.shape[-2])
+        _log_path(x.shape[-2], self.cfg.sparse_prefill, sparse)
+        if sparse:
             routed = self.sparse.routed_partial(x, indices, weights)
         else:
             routed = self._routed_partial(x, indices, weights)
