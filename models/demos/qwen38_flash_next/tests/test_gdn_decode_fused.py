@@ -12,6 +12,9 @@ import torch
 
 import ttnn
 from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy, pcc
+from models.experimental.gated_attention_gated_deltanet.tt.ttnn_delta_rule_ops import (
+    recurrent_gated_delta_rule_decode_reordered_ttnn,
+)
 
 H, K, V = 12, 128, 128
 SCALE = K**-0.5  # q scale, as in the model (TPGatedDeltaNet.scale)
@@ -86,3 +89,81 @@ def test_gdn_decode_fused_matches_reference(mesh_device, batch, state_memory):
         )
         assert o_pcc >= PCC, f"step {step}: output PCC {o_pcc:.7f} < {PCC}"
         assert h_pcc >= PCC, f"step {step}: state PCC {h_pcc:.7f} < {PCC}"
+
+
+def _upload_bf16(mesh_device, x):
+    return ttnn.from_torch(
+        x,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh_device,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+    )
+
+
+def _fused_step(q, k, v, beta, g, h):
+    """The model's fused decode (TPGatedDeltaNet._recurrence_decode_fused): fp32 typecasts, then the op."""
+    q, k, v, beta, g = (ttnn.typecast(t, ttnn.float32) for t in (q, k, v, beta, g))
+    o = ttnn.transformer.gdn_decode(q, k, v, beta, g, h, scale=SCALE)
+    for t in (q, k, v, beta, g):
+        ttnn.deallocate(t)
+    return o, h
+
+
+def _ttnn_ops_step(mesh_device, q, k, v, beta, g, h):
+    """The model's unfused decode: the ttnn op chain, with the l2 norm and q scaling in ttnn."""
+    o, new_h = recurrent_gated_delta_rule_decode_reordered_ttnn(
+        q, k, v, beta, g, scale=SCALE, initial_state=h, device=mesh_device, high_precision=True
+    )
+    if new_h.buffer_address() != h.buffer_address():
+        ttnn.deallocate(h)
+    return o, new_h
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize("batch", [32, 1])
+def test_gdn_decode_fused_matches_ttnn_ops(mesh_device, batch):
+    """Numerical parity of the op, with the l2 norm and q scaling inside, against the unfused ttnn op chain
+    it replaces, over several decode steps from the same raw bf16 inputs. Both are also checked against the
+    float64 reference, to show which one is closer."""
+    gen = torch.Generator().manual_seed(1)
+    h0 = torch.randn(batch, H, K, V, generator=gen) * 0.1
+    h_ref = h0.double()
+    h_fused = _upload(mesh_device, h0, ttnn.L1_MEMORY_CONFIG)
+    h_ops = _upload(mesh_device, h0, ttnn.L1_MEMORY_CONFIG)
+
+    for step in range(STEPS):
+        raw = [
+            torch.randn(batch, 1, H, K, generator=gen),
+            torch.randn(batch, 1, H, K, generator=gen),
+            torch.randn(batch, 1, H, V, generator=gen),
+            torch.rand(batch, 1, H, generator=gen),
+            -torch.rand(batch, 1, H, generator=gen) * 2,
+        ]
+        raw = [x.to(torch.bfloat16) for x in raw]  # the reference sees the same rounded inputs as the device
+        o_ref, h_ref = _reference_step(*(x.double() for x in raw), h_ref)
+
+        dev = [_upload_bf16(mesh_device, x) for x in raw]
+        o_dev, h_fused = _fused_step(*dev, h_fused)
+        o_fused, hf = _device0(o_dev), _device0(h_fused)
+        ttnn.deallocate(o_dev)
+        o_dev, h_ops = _ttnn_ops_step(mesh_device, *dev, h_ops)
+        o_ops, ho = _device0(o_dev), _device0(h_ops)
+        ttnn.deallocate(o_dev)
+        for t in dev:
+            ttnn.deallocate(t)
+
+        o_pcc, h_pcc = pcc(o_fused, o_ops), pcc(hf, ho)
+        print(
+            f"step {step}: fused vs ttnn ops  o pcc {o_pcc:.7f} max|diff| {(o_fused - o_ops).abs().max():.2e}, "
+            f"h pcc {h_pcc:.7f} max|diff| {(hf - ho).abs().max():.2e}\n"
+            f"  vs fp64: fused o {(o_fused - o_ref).abs().max():.2e} h {(hf - h_ref).abs().max():.2e}, "
+            f"ttnn ops o {(o_ops - o_ref).abs().max():.2e} h {(ho - h_ref).abs().max():.2e}"
+        )
+        assert o_pcc >= PCC, f"step {step}: fused vs ttnn ops output PCC {o_pcc:.7f} < {PCC}"
+        assert h_pcc >= PCC, f"step {step}: fused vs ttnn ops state PCC {h_pcc:.7f} < {PCC}"
+
+    ttnn.deallocate(h_fused)
+    ttnn.deallocate(h_ops)
