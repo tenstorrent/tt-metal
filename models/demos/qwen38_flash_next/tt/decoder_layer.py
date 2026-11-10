@@ -446,7 +446,10 @@ class Qwen38FlashNextDecoderLayer:
         if split is not None:  # row-split prefill step
             if self.is_linear:
                 return self.attention.forward_prefill_split(x, split)
-            return self.attention.forward_prefill_split(x, cos, sin, split, cos_full=cos_full, sin_full=sin_full)
+            # Full-head tables only when the model built them (full_head_rope); the one-user-per-chip attention
+            # (Qwen38SlotAttention) keeps the partial RoPE and takes no such arguments.
+            full = {} if cos_full is None else {"cos_full": cos_full, "sin_full": sin_full}
+            return self.attention.forward_prefill_split(x, cos, sin, split, **full)
         if self.is_linear:
             if mode == "prefill":  # continues from the previous chunk's state (start > 0) or from reset_state
                 return self.attention.forward_prefill(x, chunk_size=chunk_size, valid_len=valid_len, capture_state=True)
