@@ -1,0 +1,285 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""The switches that change what Flash-Next runs, read in one place, and the active-configuration line.
+
+Every entry point (vLLM wrapper, generator, demo, bench, tests) builds the model through Qwen38FlashNextModelArgs, which
+takes a RunConfig (RunConfig.from_env() unless one is given), so they all apply the same values the same way. This
+module is the only Flash-Next code that reads these environment variables (tests/test_run_config.py checks it).
+
+| Variable                      | Switch                                     | Default |
+|-------------------------------|--------------------------------------------|---------|
+| QWEN38_GDN_DECODE_FUSED       | fused gdn_decode kernel for the GDN decode | 1       |
+| QWEN38_SPARSE_PREFILL      | sparse MoE experts in prefill              | 0       |
+| QWEN38_MULTICORE_ROUTER       | multicore TopK MoE router                  | 0       |
+| QWEN38_FUSED_SHARED_EXPERT    | shared expert gate/up/scale as one linear  | 0       |
+| QWEN38_ASYNC_TP_REDUCE        | asynchronous TP all-reduce in decode       | 0       |
+| QWEN38_ROW_SPLIT              | row-split prefill at concurrency 1 (vLLM)  | 1       |
+| QWEN38_SPLIT_MIN_TOKENS       | shortest prompt that takes the row split   | 2048    |
+| QWEN38_TRACE_REGION_SIZE      | trace region the traced decode needs       | 700 MB  |
+| QWEN38_HF_OVERRIDES           | RoPE without vLLM (none: config.json's)    | YaRN    |
+| QWEN35_GDN_STATE_BF16         | bf16 GDN recurrent state (not supported)   | 0       |
+| QWEN35_GDN_DECODE_BF16        | bf16 unfused GDN decode (not supported)    | 0       |
+
+The two QWEN35_* variables are also read by the qwen36 GDN this model inherits, so they cannot be set per model; they
+are reported, and must stay unset (bf16 state disables the fused GDN decode and the row-split prefill).
+
+Without QWEN38_HF_OVERRIDES the bench, demo and tests run the model card's YaRN (DEFAULT_HF_OVERRIDES), as the serving
+spec's --hf-overrides does; QWEN38_HF_OVERRIDES=none runs config.json's plain RoPE. vLLM passes its own hf_config, which
+the model takes as it is (the default is not compared with it).
+
+The defaults are what serving runs, so the serving spec sets none of these and the bench, demo and server agree without
+any variable; a variable is for an experiment against that default.
+
+At start-up every entry point logs one line (log_active_config) with what is actually active, read from the built
+model rather than from the switches, plus the tt-metal commit; the bench also stores it with each result.
+"""
+
+import functools
+import os
+import subprocess
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from loguru import logger
+
+GDN_DECODE_FUSED_ENV = "QWEN38_GDN_DECODE_FUSED"
+SPARSE_PREFILL_ENV = "QWEN38_SPARSE_PREFILL"
+MULTICORE_ROUTER_ENV = "QWEN38_MULTICORE_ROUTER"
+FUSED_SHARED_EXPERT_ENV = "QWEN38_FUSED_SHARED_EXPERT"
+ASYNC_TP_REDUCE_ENV = "QWEN38_ASYNC_TP_REDUCE"
+ROW_SPLIT_ENV = "QWEN38_ROW_SPLIT"
+SPLIT_MIN_TOKENS_ENV = "QWEN38_SPLIT_MIN_TOKENS"
+TRACE_REGION_SIZE_ENV = "QWEN38_TRACE_REGION_SIZE"
+HF_OVERRIDES_ENV = "QWEN38_HF_OVERRIDES"
+GDN_STATE_BF16_ENV = "QWEN35_GDN_STATE_BF16"
+GDN_DECODE_BF16_ENV = "QWEN35_GDN_DECODE_BF16"
+
+# Switches of paths not in this code yet (fabric-2D sparse MoE dispatch / combine): reserved, so that the change that adds
+# the path reads them here and reports them in the active-configuration line (the single-reader test fails otherwise).
+RESERVED_ENVS = ("QWEN38_SPARSE_FABRIC2D", "QWEN38_FABRIC_PAYLOAD_BYTES")
+
+# Every variable this module reads, and the reserved ones: no other Flash-Next code may read them.
+SWITCH_ENVS = (
+    GDN_DECODE_FUSED_ENV,
+    SPARSE_PREFILL_ENV,
+    MULTICORE_ROUTER_ENV,
+    FUSED_SHARED_EXPERT_ENV,
+    ASYNC_TP_REDUCE_ENV,
+    ROW_SPLIT_ENV,
+    SPLIT_MIN_TOKENS_ENV,
+    TRACE_REGION_SIZE_ENV,
+    HF_OVERRIDES_ENV,
+    GDN_STATE_BF16_ENV,
+    GDN_DECODE_BF16_ENV,
+) + RESERVED_ENVS
+
+# The model card's YaRN (factor 4 over 262,144 positions = 1,048,576), as the serving spec's --hf-overrides.
+DEFAULT_HF_OVERRIDES = (
+    '{"text_config": {"rope_parameters": {"mrope_interleaved": true, "mrope_section": [11, 11, 10], '
+    '"rope_type": "yarn", "rope_theta": 10000000, "partial_rotary_factor": 0.25, "factor": 4.0, '
+    '"original_max_position_embeddings": 262144}}}'
+)
+# QWEN38_HF_OVERRIDES=none: config.json's RoPE (plain, 262,144 positions), e.g. to compare with the checkpoint as shipped.
+HF_OVERRIDES_NONE = "none"
+
+# 700 MB: the decode traces of every QSA width a 200K context can take (75-83 MiB per width, 655 MiB for the 8 widths,
+# measured 2026-11-09), as the serving spec reserves (tt-inference-server override_tt_config trace_region_size).
+# TODO: check the size for a 1M context: 10 widths (512 .. 262144), ~850 MiB or more.
+DEFAULT_TRACE_REGION_SIZE = 700 << 20
+
+
+def _environ(environ):
+    return os.environ if environ is None else environ
+
+
+def env_flag(name, default=False, environ=None):
+    """A 0/1 switch. Anything else raises: a typo must not silently run the other path."""
+    raw = _environ(environ).get(name)
+    if raw is None or raw == "":
+        return default
+    if raw not in ("0", "1"):
+        raise ValueError(f"{name}={raw!r}: expected 0 or 1")
+    return raw == "1"
+
+
+def hf_overrides(environ=None):
+    """The QWEN38_HF_OVERRIDES value as set (the JSON of vLLM's --hf-overrides, or 'none'), None when unset."""
+    return _environ(environ).get(HF_OVERRIDES_ENV) or None
+
+
+def run_hf_overrides(environ=None):
+    """The RoPE overrides of a run without vLLM -> (JSON or None, source): QWEN38_HF_OVERRIDES when set ('none': no
+    override, config.json's RoPE), else the model card's YaRN (DEFAULT_HF_OVERRIDES), as the server runs."""
+    raw = hf_overrides(environ)
+    if raw is None:
+        return DEFAULT_HF_OVERRIDES, "run_config"
+    if raw.strip().lower() == HF_OVERRIDES_NONE:
+        return None, "config.json"
+    return raw, HF_OVERRIDES_ENV
+
+
+def trace_region_size(environ=None):
+    """Bytes of the trace region the mesh opens with for the traced decode (QWEN38_TRACE_REGION_SIZE)."""
+    raw = _environ(environ).get(TRACE_REGION_SIZE_ENV)
+    return DEFAULT_TRACE_REGION_SIZE if not raw else int(raw)
+
+
+def gdn_state_bf16(environ=None):
+    """bf16 GDN recurrent state (QWEN35_GDN_STATE_BF16), read as the inherited qwen36 GDN reads it."""
+    return env_flag(GDN_STATE_BF16_ENV, environ=environ)
+
+
+def gdn_decode_bf16(environ=None):
+    """bf16 math in the unfused GDN decode (QWEN35_GDN_DECODE_BF16), read as the inherited qwen36 GDN reads it."""
+    return env_flag(GDN_DECODE_BF16_ENV, environ=environ)
+
+
+@dataclass(frozen=True)
+class RunConfig:
+    """The switches a model is built with. Defaults are what every entry point runs without any variable set."""
+
+    gdn_decode_fused: bool = True
+    sparse_prefill: bool = False
+    multicore_router: bool = False
+    fused_shared_expert: bool = False
+    async_tp_reduce: bool = False
+    # The vLLM wrapper's row-split prefill: one request alone, longer than split_min_tokens, on all 8 mesh rows.
+    row_split: bool = True
+    split_min_tokens: int = 2048  # PREFILL_CHUNK_TOKENS (tt/model.py)
+
+    @classmethod
+    def from_env(cls, environ=None):
+        gdn_decode_fused = env_flag(GDN_DECODE_FUSED_ENV, default=True, environ=environ)
+        if gdn_decode_fused and gdn_state_bf16(environ):
+            # The traced fused decode updates the fp32 state in place (its address is in the trace).
+            raise ValueError(
+                f"{GDN_STATE_BF16_ENV}=1 needs {GDN_DECODE_FUSED_ENV}=0: the fused GDN decode keeps fp32 state"
+            )
+        return cls(
+            gdn_decode_fused=gdn_decode_fused,
+            sparse_prefill=env_flag(SPARSE_PREFILL_ENV, environ=environ),
+            multicore_router=env_flag(MULTICORE_ROUTER_ENV, environ=environ),
+            fused_shared_expert=env_flag(FUSED_SHARED_EXPERT_ENV, environ=environ),
+            async_tp_reduce=env_flag(ASYNC_TP_REDUCE_ENV, environ=environ),
+            row_split=env_flag(ROW_SPLIT_ENV, default=True, environ=environ),
+            split_min_tokens=int(_environ(environ).get(SPLIT_MIN_TOKENS_ENV) or cls.split_min_tokens),
+        )
+
+    def apply_to_args(self, args):
+        """The decoder layer reads the GDN and MoE switches from the ModelArgs (args.gdn_decode_fused into
+        Qwen38GatedDeltaNet(decode_fused=...), the moe_* fields into MoEConfig.from_args)."""
+        args.gdn_decode_fused = self.gdn_decode_fused
+        args.moe_sparse_prefill = self.sparse_prefill
+        args.moe_multicore_router = self.multicore_router
+        args.moe_fused_shared_expert = self.fused_shared_expert
+
+    def as_dict(self):
+        return asdict(self)
+
+
+# The code revisions in the line: not switches, so a configuration difference leaves them out (perf/compare.py reports
+# them apart, from each run's env.json).
+REVISION_KEYS = ("vllm_tt_plugin", "tt_inference_server", "tt_metal")
+
+
+@functools.lru_cache(maxsize=None)
+def repo_commit(path):
+    """Short commit of the git checkout that holds path, '+dirty' when it has uncommitted tracked changes; 'unknown'
+    outside a checkout (e.g. an installed package in a container)."""
+    if path is None:
+        return "unknown"
+    try:
+        commit = subprocess.run(
+            ["git", "-C", str(path), "rev-parse", "--short=10", "HEAD"], capture_output=True, text=True, timeout=10
+        ).stdout.strip()
+        dirty = subprocess.run(
+            ["git", "-C", str(path), "status", "--porcelain", "--untracked-files=no"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    return (commit + ("+dirty" if dirty else "")) if commit else "unknown"
+
+
+def tt_metal_commit():
+    """Short commit of the tt-metal checkout this code runs from."""
+    return repo_commit(str(Path(__file__).resolve().parents[4]))
+
+
+def _on_off(value):
+    if value is None:
+        return "n/a"
+    if value == "mixed":
+        return value
+    return "on" if value else "off"
+
+
+def _same(values):
+    """The one value of a per-layer setting: None without layers, 'mixed' when the layers disagree."""
+    values = set(values)
+    if not values:
+        return None
+    return values.pop() if len(values) == 1 else "mixed"
+
+
+def _state_dtype(gdn):
+    """The dtype of a GDN layer's recurrent state as allocated: the users' state with one user per chip (_row_rec),
+    else rec_state; 'fp32' / 'bf16'."""
+    state = getattr(gdn, "_row_rec", None)
+    if state is None:
+        state = gdn.rec_state
+    return {"FLOAT32": "fp32", "BFLOAT16": "bf16"}.get(str(state.dtype).split(".")[-1], str(state.dtype))
+
+
+def active_config(model, traced, sample_on_device=False):
+    """What the built model runs, read from its layers (so a test that changes a layer shows here too).
+    traced: the decode replays captured traces. sample_on_device: tokens are selected on the device."""
+    from models.demos.qwen38_flash_next.tt.slot_trace import TRACE_REGION_SIZE, trace_region_bytes
+
+    layers = model.layers
+    gdn = [layer.attention for layer in layers if layer.is_linear]
+    moe = [layer.moe.cfg for layer in layers]
+    ple = [layer.ple for layer in layers if layer.ple is not None]
+    kv = [getattr(layer.attention, "kv_dtype", None) for layer in layers if not layer.is_linear]
+    args = model.args
+    return {
+        "traced_decode": _on_off(traced),
+        # The entry point's own mode string (the vLLM wrapper: on / off / unsupported), else on / off.
+        "sample_on_device": sample_on_device if isinstance(sample_on_device, str) else _on_off(sample_on_device),
+        "layout": "slot" if model.slots is not None else "row",
+        "sparse_prefill": _on_off(_same(c.sparse_prefill for c in moe)),
+        "multicore_router": _on_off(_same(c.multicore_router for c in moe)),
+        "fused_shared_expert": _on_off(_same(c.fused_shared_expert for c in moe)),
+        "async_tp_reduce": _on_off(model.async_tp_reducer.enabled),
+        "gdn_decode_fused": _on_off(_same(bool(g.decode_fused) for g in gdn)),
+        "gdn_state": _same(_state_dtype(g) for g in gdn) or "n/a",
+        "tiled_ple": _on_off(_same(bool(p.use_tiled_conv) for p in ple)),
+        "kv_cache": _same(str(d).split(".")[-1].lower() for d in kv if d is not None) or "n/a",
+        # The region the mesh has (the server's comes from the serving spec), else the one the model expects.
+        "trace_region_mb": (trace_region_bytes(model.mesh) if hasattr(model, "mesh") else TRACE_REGION_SIZE) >> 20,
+        "prefill_chunk": model.prefill_chunk,
+        "max_seq_len": args.max_seq_len,
+        "layers": model.n_layers,
+        "rope": f"{args.rope.rope_type}({getattr(args, 'rope_parameters_source', '?')})",
+        "tt_metal": tt_metal_commit(),
+    }
+
+
+def describe(config):
+    """The active-configuration line: key=value in a fixed order."""
+    return "Flash-Next config: " + " ".join(f"{k}={v}" for k, v in config.items())
+
+
+def log_active_config(model, traced, sample_on_device=False, extra=None):
+    """Log the active-configuration line when it differs from the last one this model logged -> the config dict.
+    extra: settings of the entry point itself, appended before tt_metal (the vLLM wrapper's row split)."""
+    config = active_config(model, traced, sample_on_device)
+    if extra:
+        commit = config.pop("tt_metal")
+        config.update(extra, tt_metal=commit)
+    if getattr(model, "_logged_active_config", None) != config:
+        model._logged_active_config = config
+        logger.info(describe(config))
+    return config

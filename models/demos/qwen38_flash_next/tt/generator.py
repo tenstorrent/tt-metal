@@ -20,6 +20,7 @@ import torch
 
 from models.demos.qwen38_flash_next.tt.model import Qwen38FlashNextModel
 from models.demos.qwen38_flash_next.tt.model_config import Qwen38FlashNextModelArgs
+from models.demos.qwen38_flash_next.tt.run_config import log_active_config
 from models.demos.qwen38_flash_next.tt.slot_trace import SlotDecodeTrace
 
 
@@ -100,6 +101,7 @@ class Qwen38FlashNextGenerator:
         model = self.model
         if self.trace and self.warm_up_report is None:
             self.warm_up()
+        log_active_config(model, traced=self.trace)  # logged again only when it changes
         prompts = [torch.as_tensor(p, dtype=torch.long).flatten() for p in prompts]
         model.slots.live[:] = False
         self.slots = user_slots(len(prompts), model.rows, model.cols)

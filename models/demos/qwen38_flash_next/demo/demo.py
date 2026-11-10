@@ -11,7 +11,7 @@ From the tt-metal root, python_env active, HF_MODEL pointing at the checkpoint (
 slot_users, tt/generator.py): each prompt is its own user on its own chip, of any length (no padding), prefilled
 together with the others and decoded at its own position; a user that reaches an EOS stops. Every prompt + generated
 tokens must fit --max-seq-len (default 2048; above 2048 tokens the attention layers run QSA sparse attention; beyond
-262,144 the YaRN QWEN38_HF_OVERRIDES). The first run converts the weights and caches them under the model cache path.
+262,144 the YaRN RoPE, the default; QWEN38_HF_OVERRIDES=none runs config.json's plain RoPE). The first run converts the weights and caches them under the model cache path.
 
 Decode replays captured traces, as the vLLM server does: before generating, generator.warm_up() compiles every prefill
 variant and captures the decode trace of every QSA width (reported as the startup time, not as prefill). --no-trace

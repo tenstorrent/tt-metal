@@ -3,14 +3,25 @@
 """Qwen38FlashNextGenerator on the host: user placement on the slots, prompts of any length, EOS early stop and
 trimming, with a scripted stand-in for the one-user-per-chip model."""
 
+import pytest
 import torch
 
+from models.demos.qwen38_flash_next.tt import generator as generator_module
 from models.demos.qwen38_flash_next.tt.generator import Qwen38FlashNextGenerator, user_slots
 from models.demos.qwen38_flash_next.tt.slots import SlotTable
 
 ROWS, COLS = 8, 4
 VOCAB = 16
 IM_END, ENDOFTEXT = 14, 15  # stand-ins for <|im_end|> and <|endoftext|>
+
+
+@pytest.fixture(autouse=True)
+def logged_configs(monkeypatch):
+    """The active-configuration lines the generator logs (run_config.log_active_config reads a real model's layers,
+    which the scripted model does not have): traced per call."""
+    calls = []
+    monkeypatch.setattr(generator_module, "log_active_config", lambda model, traced: calls.append(traced))
+    return calls
 
 
 class ScriptedModel:
@@ -75,6 +86,13 @@ def test_generate_stops_once_every_user_reached_eos():
     assert [result.row(0), result.row(1)] == [[1, 2], [5, 6, 7]]
     # User 0 (slot 0) reached its EOS after 2 steps and takes no step after it.
     assert [bool(a[0, 0]) for a in model.active] == [True, True, False]
+
+
+def test_prefill_logs_the_active_configuration(logged_configs):
+    """Every batch logs the active-configuration line (log_active_config logs it again only when it changes), with the
+    decode mode the generator runs."""
+    _generate([[1, 2, IM_END]], max_new_tokens=3)
+    assert logged_configs == [False]
 
 
 def test_generate_runs_to_max_while_a_user_is_running():

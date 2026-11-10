@@ -52,6 +52,7 @@ from models.demos.qwen38_flash_next.tt.row_split import (
     plan_row_split,
     row_split_fits,
 )
+from models.demos.qwen38_flash_next.tt.run_config import RunConfig
 from models.demos.qwen38_flash_next.tt.slot_attention import PrefillChunk, decode_width
 from models.demos.qwen38_flash_next.tt.slots import (
     DecodeKeep,
@@ -158,8 +159,9 @@ class Qwen38FlashNextModel:
         indexer_cfg=None,
         prefill_chunk=None,
         multicore_router=None,
+        gdn_decode_fused=None,
         slot_users=False,
-        enable_async_tp_reduce=False,
+        enable_async_tp_reduce=None,
     ):
         """checkpoint: Qwen4ExpCheckpoint (lazy safetensors) or StateDictCheckpoint (tests), read through
         .layer(i), .globals() and .ngram_table(). n_layers: the first n decoder layers (all when None).
@@ -168,11 +170,18 @@ class Qwen38FlashNextModel:
         checkpoint's; tests pass their shrunk n-gram vocabulary). indexer_cfg: QSA indexer config of the attention
         layers (default: the model's; tests lower the budget). prefill_chunk: tokens per prefill pass and user (a
         multiple of PREFILL_CHUNK; default PREFILL_CHUNK_TOKENS, SLOT_PREFILL_CHUNK_TOKENS with slot_users).
-        slot_users: one user per chip (prefill_slots / decode_slots, tt/slots.py) instead of one per mesh row."""
+        slot_users: one user per chip (prefill_slots / decode_slots, tt/slots.py) instead of one per mesh row.
+        gdn_decode_fused: GDN decode through the fused gdn_decode op (Qwen38FlashNextDecoderLayer).
+        multicore_router, gdn_decode_fused, enable_async_tp_reduce: None takes the switch of args.run_config
+        (tt/run_config.py, which sets args.moe_multicore_router and args.gdn_decode_fused); log_active_config reports
+        what the built model runs."""
+        run_config = getattr(args, "run_config", None) or RunConfig.from_env()
+        if enable_async_tp_reduce is None:
+            enable_async_tp_reduce = run_config.async_tp_reduce
         # The row-split prefill's most tokens per row and step: prefill_chunk when given, else PREFILL_CHUNK_TOKENS in
         # both layouts (its time follows the number of steps, so the one-user-per-chip default of 1024 would cost more).
         self.split_chunk = PREFILL_CHUNK_TOKENS if prefill_chunk is None else prefill_chunk
-        # The row-split prefill's scan needs the fp32 GDN state; with bf16 (gdn.GDN_STATE_BF16_ENV) split_fits is False.
+        # The row-split prefill's scan needs the fp32 GDN state; with bf16 (QWEN35_GDN_STATE_BF16) split_fits is False.
         self.split_state_fp32 = gdn_state_dtype() == ttnn.float32
         if prefill_chunk is None:
             prefill_chunk = SLOT_PREFILL_CHUNK_TOKENS if slot_users else PREFILL_CHUNK_TOKENS
@@ -224,6 +233,7 @@ class Qwen38FlashNextModel:
                     cache_dir=None if cache_dir is None else cache_dir / f"layers.{i}",
                     indexer_cfg=indexer_cfg,
                     multicore_router=multicore_router,
+                    gdn_decode_fused=gdn_decode_fused,
                     slot_users=self.cols if slot_users else None,
                     async_tp_reducer=self.async_tp_reducer,
                 )
@@ -572,6 +582,17 @@ class Qwen38FlashNextModel:
         """The QSA budget of the attention layers (None: no attention layer)."""
         attention = [layer.attention for layer in self.layers if not layer.is_linear]
         return attention[0].indexer.cfg.budget if attention else None
+
+    def row_split_unsupported(self):
+        """Why the row-split prefill can never run on this model, whatever the prompt: 'bf16_gdn_state' (its scan needs
+        the fp32 GDN state) or 'qsa_budget' (the budget is not a multiple of rows * 128 tokens); None when it can, for a
+        prompt that fits (split_fits)."""
+        if not self.split_state_fp32:
+            return "bf16_gdn_state"
+        budget = self._qsa_budget()
+        if budget is not None and not budget_fits_rows(budget, self.rows):
+            return "qsa_budget"
+        return None
 
     def split_fits(self, n):
         """Whether an n-token prompt can take the row-split prefill (row_split.row_split_fits): the GDN state is fp32,

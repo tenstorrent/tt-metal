@@ -20,21 +20,39 @@ being exact), and only then captures them one after the other; every prefill var
 is all or nothing: when a width fails, the traces and inputs of the attempt are freed before the error propagates.
 """
 
-import os
 import time
 
 import torch
 from loguru import logger
 
 import ttnn
+from models.demos.qwen38_flash_next.tt.run_config import trace_region_size
 from models.demos.qwen38_flash_next.tt.slots import SlotDecodeInputs
 
 # Device memory reserved for the captured traces when the mesh opens: the traces of every QSA width (capture_all checks
-# the room left before each capture; the bytes of each trace are in SlotDecodeTrace.trace_bytes).
-# 700 MB, as the serving spec (tt-inference-server, served at 200K): the full model's traces take 75-83 MiB per width
-# (growing with the width), 655 MiB for the 8 widths of a 200K context (measured 2026-11-09).
-# TODO: check the size for a 1M context: 10 widths (512 .. 262144), ~850 MiB or more.
-TRACE_REGION_SIZE = int(os.environ.get("QWEN38_TRACE_REGION_SIZE", str(700 << 20)))
+# the room left before each capture; the bytes of each trace are in SlotDecodeTrace.trace_bytes). The size and why it
+# is what it is: run_config.DEFAULT_TRACE_REGION_SIZE (QWEN38_TRACE_REGION_SIZE overrides it).
+TRACE_REGION_SIZE = trace_region_size()
+
+
+def trace_region_bytes(mesh):
+    """The trace region the mesh was opened with, per chip (its size over the DRAM banks)."""
+    v = ttnn.get_memory_view(mesh, ttnn.BufferType.TRACE)
+    return v.num_banks * v.total_bytes_per_bank
+
+
+def check_trace_region(mesh):
+    """The mesh's trace region must be the one the model sizes its traces for (TRACE_REGION_SIZE). The vLLM server opens
+    the mesh with the serving spec's override_tt_config trace_region_size, set apart from QWEN38_TRACE_REGION_SIZE: a
+    smaller region fails in the middle of the start-up captures, a larger one wastes DRAM."""
+    actual = trace_region_bytes(mesh)
+    if abs(actual - TRACE_REGION_SIZE) > (1 << 20):  # the allocator aligns the region per bank
+        raise ValueError(
+            f"the mesh's trace region is {actual} bytes ({actual >> 20} MiB), the model expects {TRACE_REGION_SIZE} "
+            f"({TRACE_REGION_SIZE >> 20} MiB, QWEN38_TRACE_REGION_SIZE): set the serving spec's override_tt_config "
+            "trace_region_size to the same value"
+        )
+    return actual
 
 
 class SlotDecodeTrace:

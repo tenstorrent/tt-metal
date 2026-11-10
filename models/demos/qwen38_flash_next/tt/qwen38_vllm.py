@@ -30,14 +30,16 @@ the plugin's default of 50 MB is too small).
 """
 
 import os
+from pathlib import Path
 
 import torch
 from loguru import logger
 
-from models.demos.qwen38_flash_next.tt.model import PREFILL_CHUNK, PREFILL_CHUNK_TOKENS, Qwen38FlashNextModel
+from models.demos.qwen38_flash_next.tt.model import PREFILL_CHUNK, Qwen38FlashNextModel
 from models.demos.qwen38_flash_next.tt.model_config import DEFAULT_HF_MODEL, Qwen38FlashNextModelArgs
 from models.demos.qwen38_flash_next.tt.rope import RopeConfig
-from models.demos.qwen38_flash_next.tt.slot_trace import SlotDecodeTrace
+from models.demos.qwen38_flash_next.tt.run_config import RunConfig, log_active_config, repo_commit
+from models.demos.qwen38_flash_next.tt.slot_trace import SlotDecodeTrace, check_trace_region
 
 MESH_SHAPE = (8, 4)
 LANES, MAX_PER_LANE = MESH_SHAPE  # one lane per mesh row, one slot per chip of the row
@@ -74,6 +76,18 @@ def check_serving_config(mesh_shape, max_batch_size, max_seq_len, tt_data_parall
         )
 
 
+def serving_revisions():
+    """The vllm-tt-plugin and tt-inference-server commits of this server (run_config.repo_commit; 'unknown' where
+    they are not git checkouts). The server's app directory is APP_DIR, set by tt-inference-server's launcher."""
+    try:
+        import vllm_tt_plugin
+
+        plugin = str(Path(vllm_tt_plugin.__file__).resolve().parent)
+    except ImportError:
+        plugin = None
+    return {"vllm_tt_plugin": repo_commit(plugin), "tt_inference_server": repo_commit(os.environ.get("APP_DIR"))}
+
+
 class Qwen38FlashNextForCausalLM:
     """vLLM-compatible wrapper for Qwen3.8-Flash-Next (text only), one request per chip."""
 
@@ -98,9 +112,14 @@ class Qwen38FlashNextForCausalLM:
         self.per_lane = per_lane
         self._decode_trace = None  # SlotDecodeTrace, from the traced warmup
         self.decode_mode = None  # "traced" or "op by op": how the last decode_forward ran (logged when it changes)
-        # Row-split prefill (concurrency 1) for prompts longer than this; QWEN38_ROW_SPLIT=0 turns it off.
-        self.split_min_tokens = int(os.environ.get("QWEN38_SPLIT_MIN_TOKENS", str(PREFILL_CHUNK_TOKENS)))
-        self.row_split = os.environ.get("QWEN38_ROW_SPLIT", "1") != "0"
+        # Token selection on the device as vllm-tt-plugin set it up (can_sample_on_device of its warmup calls, from its
+        # sample_on_device_mode); host sampling until a warmup says otherwise.
+        self._can_sample_on_device = False
+        # Row-split prefill (concurrency 1) for prompts longer than split_min_tokens; QWEN38_ROW_SPLIT=0 turns it off
+        # (tt/run_config.py).
+        run_config = getattr(getattr(model, "args", None), "run_config", None) or RunConfig.from_env()
+        self.split_min_tokens = run_config.split_min_tokens
+        self.row_split = run_config.row_split
 
     @classmethod
     def get_max_tokens_all_users(cls, max_model_len, max_num_seqs=None, **kwargs):
@@ -142,6 +161,15 @@ class Qwen38FlashNextForCausalLM:
     def allocate_kv_cache(self, kv_cache_shape, dtype, num_layers):
         """The model holds its own KV / GDN / PLE state per chip; nothing to allocate."""
         return []
+
+    def row_split_mode(self):
+        """The row split as it can run: 'off' (QWEN38_ROW_SPLIT=0), 'unsupported(<why>)' when this model can never take
+        it (Qwen38FlashNextModel.row_split_unsupported), else 'on' (a request alone, longer than split_min_tokens, takes
+        it; each prefill's log line says which path it took)."""
+        if not self.row_split:
+            return "off"
+        why = self.model.row_split_unsupported()
+        return f"unsupported({why})" if why else "on"
 
     def use_row_split(self, lengths, occupied_slots):
         """Whether a prefill of prompts of these lengths takes the row split: one new request, longer than
@@ -226,6 +254,7 @@ class Qwen38FlashNextForCausalLM:
         if mode == self.decode_mode:
             return
         self.decode_mode = mode
+        self._log_config(enable_trace)
         if enable_trace:
             logger.info("Qwen3.8-Flash-Next decode: replaying the captured decode trace")
         elif self._decode_trace is not None:
@@ -257,11 +286,37 @@ class Qwen38FlashNextForCausalLM:
             model.slots.live[:] = False  # the warm-up's pad users, also when it fails
         self.already_warmed_up_prefill = True
 
+    def sample_on_device_mode(self):
+        """Token selection as the server runs it: 'unsupported' (this class declares no device sampling; vllm-tt-plugin
+        then refuses a sample_on_device_mode), 'on' when the plugin set it up (can_sample_on_device), else 'off'."""
+        if not self.model_capabilities["supports_sample_on_device"]:
+            return "unsupported"
+        return "on" if self._can_sample_on_device else "off"
+
+    def _log_config(self, enable_trace):
+        """The active-configuration line (tt/run_config.py), as every Flash-Next entry point logs it."""
+        log_active_config(
+            self.model,
+            traced=enable_trace,
+            sample_on_device=self.sample_on_device_mode(),
+            extra={
+                "row_split": self.row_split_mode(),
+                "split_min_tokens": self.split_min_tokens,
+                # What serves the model besides tt-metal: identical switches on other revisions are other runs.
+                **serving_revisions(),
+            },
+        )
+
     def warmup_model_decode(self, *args, enable_trace=False, **kwargs):
         """With enable_trace, capture the decode trace of every QSA width (SlotDecodeTrace.capture_all), after
         warmup_model_prefill."""
+        self._can_sample_on_device = bool(kwargs.get("can_sample_on_device", False))
         if not enable_trace:
+            # vllm-tt-plugin warms the decode untraced first, then traced (trace_mode "all"); a server that never
+            # traces logs its line at the first decode step (_note_decode_mode).
             return
+        check_trace_region(self.model.mesh)  # the spec's trace_region_size against QWEN38_TRACE_REGION_SIZE
+        self._log_config(enable_trace)  # at start-up, before the capture
         if self._decode_trace is None:
             self._decode_trace = SlotDecodeTrace(self.model)
         logger.info("Qwen3.8-Flash-Next warmup: capturing the decode traces of every QSA width")

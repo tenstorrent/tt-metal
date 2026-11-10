@@ -19,6 +19,7 @@ from models.demos.qwen38_flash_next.tt.qwen38_vllm import (
     model_seq_len,
     served_max_position,
 )
+from models.demos.qwen38_flash_next.tt.run_config import GDN_DECODE_FUSED_ENV
 from models.demos.qwen38_flash_next.tt.slots import SlotTable
 
 ROWS, COLS = MESH_SHAPE
@@ -36,9 +37,14 @@ class RecordingModel:
         self.rows, self.cols = ROWS, COLS
         self.prefill_chunk = prefill_chunk
         self.args = SimpleNamespace(max_seq_len=max_seq_len)
+        self.mesh = None  # what check_trace_region is given (patched: no device)
         self.slots = SlotTable(ROWS, COLS)
         self.prefills, self.decodes, self.splits = [], [], []
         self.warm_ups = 0
+        self.split_unsupported = None  # Qwen38FlashNextModel.row_split_unsupported
+
+    def row_split_unsupported(self):
+        return self.split_unsupported
 
     def warm_up_prefill(self):
         assert not self.slots.live.any()
@@ -67,6 +73,27 @@ class RecordingModel:
         self.decodes.append((tokens.clone(), active.clone()))
         self.slots.position[active] += 1
         return torch.nn.functional.one_hot(torch.arange(ROWS * COLS), VOCAB).float().reshape(ROWS, COLS, VOCAB)
+
+
+@pytest.fixture(autouse=True)
+def logged_configs(monkeypatch):
+    """The active-configuration lines the wrapper logs (run_config.log_active_config reads a real model's layers, which
+    the recording model does not have): (traced, sample_on_device) per call."""
+    calls = []
+    monkeypatch.setattr(
+        qwen38_vllm,
+        "log_active_config",
+        lambda model, traced, sample_on_device=False, extra=None: calls.append((traced, sample_on_device)),
+    )
+    return calls
+
+
+@pytest.fixture(autouse=True)
+def trace_region_checks(monkeypatch):
+    """The meshes whose trace region the wrapper checks (slot_trace.check_trace_region reads a real mesh)."""
+    checked = []
+    monkeypatch.setattr(qwen38_vllm, "check_trace_region", checked.append)
+    return checked
 
 
 @pytest.fixture
@@ -178,6 +205,68 @@ def test_traced_warmup_captures_the_decode_trace(traced):
         trace.model is traced.model and trace.warm_ups == 2
     )  # one trace object; SlotDecodeTrace.warm_up skips a captured width
     assert not traced.model.decodes
+
+
+def test_active_configuration_is_logged_at_warmup_and_on_a_mode_change(traced, logged_configs):
+    """The traced warmup logs the line at start-up (the untraced warmup the plugin runs first does not), and a later
+    change of decode mode logs it again; sample-on-device is what the class declares (not supported yet)."""
+    traced.warmup_model_decode(enable_trace=False)
+    assert logged_configs == []
+    traced.warmup_model_decode(enable_trace=True)
+    _prefill(traced, [[1] * 5, [2] * 9], slots=[0, 13])
+    _decode_slots_0_and_13(traced, 0, enable_trace=True)
+    _decode_slots_0_and_13(traced, 1, enable_trace=False)
+
+    assert logged_configs == [(True, "unsupported"), (True, "unsupported"), (False, "unsupported")]
+
+
+def test_the_traced_warmup_checks_the_trace_region(traced, trace_region_checks):
+    """The serving spec sets the trace region apart from the model: the traced warmup checks it before capturing."""
+    traced.warmup_model_decode(enable_trace=False)
+    assert trace_region_checks == []
+    traced.warmup_model_decode(enable_trace=True)
+    assert len(trace_region_checks) == 1 and not RecordingTrace.instances[0].decodes
+
+
+def test_the_server_line_lists_its_row_split_and_revisions(traced, monkeypatch):
+    """The server's line adds its own settings and the plugin / server revisions, before tt_metal."""
+    extras = []
+    monkeypatch.setattr(
+        qwen38_vllm, "log_active_config", lambda model, traced, sample_on_device=False, extra=None: extras.append(extra)
+    )
+    monkeypatch.setattr(qwen38_vllm, "repo_commit", lambda path: "unknown" if path is None else "abc1234567")
+    monkeypatch.setenv("APP_DIR", "/srv/tt-inference-server/vllm-tt-metal/src")
+    traced.warmup_model_decode(enable_trace=True)
+    assert extras == [
+        {
+            "row_split": "on",
+            "split_min_tokens": 2048,
+            "vllm_tt_plugin": "abc1234567",
+            "tt_inference_server": "abc1234567",
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "row_split, unsupported, mode",
+    [(True, None, "on"), (False, None, "off"), (True, "bf16_gdn_state", "unsupported(bf16_gdn_state)")],
+)
+def test_the_line_shows_the_row_split_as_it_can_run(traced, monkeypatch, row_split, unsupported, mode):
+    traced.row_split = row_split
+    traced.model.split_unsupported = unsupported
+    assert traced.row_split_mode() == mode
+
+
+@pytest.mark.parametrize(
+    "supported, can_sample, mode", [(False, True, "unsupported"), (True, False, "off"), (True, True, "on")]
+)
+def test_sample_on_device_is_what_the_server_runs(traced, logged_configs, supported, can_sample, mode):
+    """Not the capability alone: on only when the class supports it and vllm-tt-plugin set it up for this server
+    (can_sample_on_device of its warmup calls)."""
+    traced.model_capabilities = {**traced.model_capabilities, "supports_sample_on_device": supported}
+    traced.warmup_model_decode(enable_trace=True, can_sample_on_device=can_sample)
+    assert traced.sample_on_device_mode() == mode
+    assert logged_configs[-1] == (True, mode)
 
 
 def test_traced_decode_replays_the_trace_across_requests(traced):
@@ -413,6 +502,7 @@ def test_bf16_gdn_state_keeps_the_slot_prefill(monkeypatch, bf16_state):
     it, so a long request alone takes prefill_slots and the split (which resets every slot) never starts."""
     if bf16_state:
         monkeypatch.setenv(GDN_STATE_BF16_ENV, "1")
+        monkeypatch.setenv(GDN_DECODE_FUSED_ENV, "0")  # bf16 state needs the unfused GDN decode (tt/run_config.py)
     else:
         monkeypatch.delenv(GDN_STATE_BF16_ENV, raising=False)
     model = RecordingModel(max_seq_len=1 << 17)

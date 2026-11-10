@@ -41,13 +41,18 @@ def _inputs(rows, seq_len, hidden, seed):
 @torch.no_grad()
 @parametrize_galaxy()
 @pytest.mark.parametrize("seq_len", [128])
-def test_gdn_2d_tp_matches_hf(mesh_device, seq_len):
+@pytest.mark.parametrize("decode_fused", [False, True], ids=["ttnn_ops", "fused"])
+def test_gdn_2d_tp_matches_hf(mesh_device, seq_len, decode_fused):
     args = _args(mesh_device)
     cfg = ref.text_config()
     assert args.gdn_output_gate == cfg.output_gate_type == "sigmoid"
     hf_gdn = ref.gdn(cfg)
     gdn = Qwen38GatedDeltaNet(
-        mesh_device, args, load_gdn_weights_tp(mesh_device, ref.state_dict(hf_gdn), args), TT_CCL(mesh_device)
+        mesh_device,
+        args,
+        load_gdn_weights_tp(mesh_device, ref.state_dict(hf_gdn), args),
+        TT_CCL(mesh_device),
+        decode_fused=decode_fused,
     )
     gdn.reset_state()
 
@@ -69,18 +74,21 @@ TRACE_REPLAYS = 4
 @torch.no_grad()
 @parametrize_galaxy(trace_region_size=20_000_000)
 @pytest.mark.parametrize("seq_len", [128])
-def test_gdn_2d_tp_fused_decode_trace(mesh_device, seq_len, monkeypatch):
-    """GDN_DECODE_FUSED=1 decode through a captured trace with _stable_state, as in serving.
+def test_gdn_2d_tp_fused_decode_trace(mesh_device, seq_len):
+    """Fused decode (decode_fused=True) through a captured trace with _stable_state, as in serving.
 
     One eager step compiles the ops, then forward_decode is captured once and replayed. gdn_decode
     updates the fixed-address fp32 rec_state in place, so every replay must continue the recurrence
     and match the HF reference at its position.
     """
-    monkeypatch.setenv("GDN_DECODE_FUSED", "1")
     args = _args(mesh_device)
     hf_gdn = ref.gdn(ref.text_config())
     gdn = Qwen38GatedDeltaNet(
-        mesh_device, args, load_gdn_weights_tp(mesh_device, ref.state_dict(hf_gdn), args), TT_CCL(mesh_device)
+        mesh_device,
+        args,
+        load_gdn_weights_tp(mesh_device, ref.state_dict(hf_gdn), args),
+        TT_CCL(mesh_device),
+        decode_fused=True,
     )
     gdn.reset_state()
     gdn._stable_state = True  # fixed-address state, as the model sets it before decode trace capture
