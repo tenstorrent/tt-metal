@@ -231,7 +231,11 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
             ttnn.deallocate(zero)
 
     def end_split_user(self, user):
-        """After the last row-split step: the user's state back into the batch (_put_user)."""
+        """After the last row-split step: the user's state back into the batch (_put_user). After a failed step too:
+        the state attributes are restored either way, and the conv carry a split that stopped early keeps is freed."""
+        if getattr(self, "_split_carry", None) is not None:
+            ttnn.deallocate(self._split_carry)
+            self._split_carry = None
         self._put_user(user)
 
     def forward_prefill_rows(self, x, user, row_valid, chunk_size=128):

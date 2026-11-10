@@ -615,16 +615,36 @@ class Qwen38FlashNextModel:
         self.ensure_warm(self._split_programs(steps, n, c))
         programs = self._program_count()
         table.start([slot])
-        for layer in self.layers:
-            layer.begin_slot_split(c)
+        begun = []
         try:
-            logits = self._run_row_split(tokens, steps)
-        finally:
             for layer in self.layers:
-                layer.end_slot_split(c)
+                begun.append(layer)
+                layer.begin_slot_split(c)
+            logits = self._run_row_split(tokens, steps)
+        except BaseException:
+            # The original error is the one raised; a cleanup failure is only logged. The slot never holds a user.
+            for err in self._end_slot_split(begun, c, completed=False):
+                logger.error(f"prefill_slot_split slot {slot}: cleanup after the failed split also failed: {err!r}")
+            table.free(slot)
+            raise
+        errors = self._end_slot_split(begun, c, completed=True)
+        if errors:
+            table.free(slot)
+            raise errors[0]
         table.position[r, c] = n
         self._check_no_new_programs(programs, "prefill_slot_split")
         return logits
+
+    @staticmethod
+    def _end_slot_split(layers, c, completed):
+        """end_slot_split on every layer, each on its own (one failing does not stop the others) -> their errors."""
+        errors = []
+        for layer in layers:
+            try:
+                layer.end_slot_split(c, completed=completed)
+            except Exception as err:  # noqa: BLE001 - collected, raised or logged by the caller
+                errors.append(err)
+        return errors
 
     def _split_programs(self, steps, n, c):
         """Warm keys (ensure_warm) of a prefill_slot_split: the per-step ops differ by the step's plan (start, chunk, dense

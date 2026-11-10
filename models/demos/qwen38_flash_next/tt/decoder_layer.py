@@ -218,18 +218,29 @@ class Qwen38FlashNextDecoderLayer:
         if self.ple is not None:
             self.ple_state.reset(self.ngram.cfg.eos_token_id)
 
-    def end_slot_split(self, c):
+    def end_slot_split(self, c, completed=True):
         """After the last row-split step: the GDN state, the n-gram context and the PLE conv history into column c's
-        slot (every mesh row gets the same; the user's own row is the one that decodes)."""
+        slot (every mesh row gets the same; the user's own row is the one that decodes).
+        completed=False (a step failed; the model frees the slot): the GDN state attributes are still restored and the
+        split's carries freed, but nothing of the PLE moves into the slot (its conv history may not exist yet)."""
         if self.is_linear:
             self.attention.end_split_user(c)
-        if self.ple is not None:
-            state = self.ple_states[c]
-            state.token_context = self.ple_state.token_context.clone()
-            if state.conv_history is not None:
-                ttnn.deallocate(state.conv_history)
-            state.conv_history, self.ple_state.conv_history = self.ple_state.conv_history, None
-            self._put_history(c)  # consumes it
+        if self.ple is None:
+            return
+        if getattr(self, "_ple_carry", None) is not None:  # left by a split that stopped before its last step
+            ttnn.deallocate(self._ple_carry)
+            self._ple_carry = None
+        if not completed:
+            self.ple_state.reset(self.ngram.cfg.eos_token_id)  # frees a partial conv history, if any
+            return
+        if self.ple_state.conv_history is None:
+            raise RuntimeError("end_slot_split: the split completed without a PLE conv history (last step not run)")
+        state = self.ple_states[c]
+        state.token_context = self.ple_state.token_context.clone()
+        if state.conv_history is not None:
+            ttnn.deallocate(state.conv_history)
+        state.conv_history, self.ple_state.conv_history = self.ple_state.conv_history, None
+        self._put_history(c)  # consumes it
 
     def _take_history(self, c):
         """User c's conv history out of ple_history, as its PLEUserState's [1, 1, L, C] (a copy)."""
