@@ -8,8 +8,8 @@ model each time: users of different lengths in different rows and columns prefil
 out after its prompt), decode, then new users prefilled into a free slot and a reused slot while the others wait
 (their state, including the decode conv window that moved on since their prefill, must not change), and decode of
 everyone again. Every prefill's and decode step's logits, and every user's GDN recurrent state, conv windows and conv
-carry at the end, must agree between the two paths (PCC >= 0.9995; they differ only by op order and rounding).
-Hardware only (sparse_sdpa).
+carry at the end, must agree between the two paths (PCC >= 0.9995; they differ only by op order and rounding), and
+every prefill's and decode step's logits must have the same argmax. Hardware only (sparse_sdpa).
 """
 
 import os
@@ -107,9 +107,11 @@ def test_row_prefill_matches_per_user(mesh_device):
         print(f"{what}: PCC {p:.6f} (per row vs per user), same argmax {same_top1}, max |diff| {diff:.4g}")
         if p < PCC:
             failed.append(f"{what}: PCC {p:.6f}")
+        if not same_top1:
+            failed.append(f"{what}: argmax differs")
     for name in state_u:
         p = pcc(state_r[name], state_u[name])
         print(f"{name}: PCC {p:.6f}")
         if p < PCC:
             failed.append(f"{name}: PCC {p:.6f}")
-    assert not failed, f"{len(failed)} check(s) below PCC {PCC}: " + "; ".join(failed)
+    assert not failed, f"{len(failed)} check(s) failed (PCC {PCC}, same argmax): " + "; ".join(failed)
