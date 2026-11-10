@@ -7,7 +7,7 @@ Decode: N=32 users per row as in Task 32, and N=1 as the decoder layer runs it. 
 Run each mode in its own process (Tracy post-processing fails on mixed runs):
 
     python -m tracy -r -p --no-op-info-cache -m pytest \
-        models/demos/qwen38_flash_next/tests/test_profile_gdn.py -k decode-32
+        models/demos/qwen38_flash_next/tests/test_profile_gdn.py -k decode-32-fused
 """
 import os
 
@@ -26,7 +26,7 @@ WARMUP_CALLS = 2
 PROFILED_CALLS = 3
 
 
-def _build_gdn(mesh_device, batch):
+def _build_gdn(mesh_device, batch, decode_fused):
     os.environ.setdefault("HF_MODEL", "Qwen/Qwen3.8-Flash-Next")
     args = Qwen38FlashNextModelArgs(mesh_device, max_batch_size=1, max_seq_len=256)
     # Model args assert one user per row since TEN-14; Task 32 profiled decode at 32 users per row (da7b94f9a1),
@@ -37,6 +37,7 @@ def _build_gdn(mesh_device, batch):
         mesh_device, args, load_gdn_weights_tp(mesh_device, ref.state_dict(hf_gdn), args), TT_CCL(mesh_device)
     )
     gdn.reset_state()
+    gdn.decode_fused = decode_fused
     return gdn, args
 
 
@@ -53,10 +54,14 @@ def _profile(mesh_device, call):
 
 @torch.no_grad()
 @parametrize_galaxy()
-@pytest.mark.parametrize("mode, batch", [("decode", 32), ("decode", 1), ("prefill", 1)])
-def test_profile_gdn(mesh_device, mode, batch):
+@pytest.mark.parametrize(
+    "mode, batch, decode_fused",
+    [("decode", 32, False), ("decode", 32, True), ("decode", 1, False), ("decode", 1, True), ("prefill", 1, False)],
+    ids=["decode-32-ttnn_ops", "decode-32-fused", "decode-1-ttnn_ops", "decode-1-fused", "prefill-1"],
+)
+def test_profile_gdn(mesh_device, mode, batch, decode_fused):
     rows = mesh_device.shape[0]
-    gdn, args = _build_gdn(mesh_device, batch)
+    gdn, args = _build_gdn(mesh_device, batch, decode_fused)
     tokens = batch if mode == "decode" else 128
     x = to_rows(mesh_device, torch.randn(rows, 1, tokens, args.dim).to(torch.bfloat16))
     call = gdn.forward_decode if mode == "decode" else gdn.forward_prefill

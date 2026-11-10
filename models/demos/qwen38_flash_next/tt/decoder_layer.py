@@ -68,6 +68,7 @@ class Qwen38FlashNextDecoderLayer:
         cache_dir=None,
         indexer_cfg=None,
         multicore_router=None,
+        gdn_decode_fused=None,
         slot_users=None,
         async_tp_reducer=None,
     ):
@@ -77,7 +78,8 @@ class Qwen38FlashNextDecoderLayer:
         cache_dir: device-weight cache directory of the layer (args.layer_cache_dir(i)).
         indexer_cfg: QSA indexer config of an attention layer; defaults to the model's (tests lower the budget).
         slot_users: one user per chip with this many users per mesh row (the mesh's columns); None: one user per
-        mesh row (the earlier layout)."""
+        mesh row (the earlier layout).
+        gdn_decode_fused: GDN decode through the fused gdn_decode op; None takes args.gdn_decode_fused (default off)."""
         if (layer_idx in args.ple_layer_ids) != (ngram is not None):
             raise ValueError(
                 f"layer {layer_idx}: PLE layers are {args.ple_layer_ids}, n-gram embedding {'given' if ngram else 'missing'}"
@@ -148,7 +150,8 @@ class Qwen38FlashNextDecoderLayer:
         tp_cache = None if cache_dir is None else cache_dir / "tp"
         if self.is_linear:
             tw = load_gdn_weights_tp(mesh, _sub(sd, "linear_attn"), args, cache_dir=tp_cache)
-            self.attention = Qwen38GatedDeltaNet(mesh, args, tw, tt_ccl)
+            decode_fused = getattr(args, "gdn_decode_fused", False) if gdn_decode_fused is None else gdn_decode_fused
+            self.attention = Qwen38GatedDeltaNet(mesh, args, tw, tt_ccl, decode_fused=decode_fused)
             if slot_users is not None:
                 self.attention.init_users(slot_users)
         elif slot_users is not None:

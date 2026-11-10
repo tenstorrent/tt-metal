@@ -3,7 +3,7 @@
 """Tensor-parallel Gated DeltaNet for Qwen3.5.
 
 Recurrence is per value-head (no cross-device comms inside); all-reduce after row-parallel out.
-Reuses `recurrent_gated_delta_rule_decode_reordered_ttnn` (GDN_DECODE_FUSED=1: the fused
+Reuses `recurrent_gated_delta_rule_decode_reordered_ttnn` (decode_fused: the fused
 ttnn.transformer.gdn_decode op instead); weights interleaved. GDN norm uses raw weight
 (no +1) + SiLU(z) or sigmoid(z) gate (args.gdn_output_gate) — distinct from QK/layer norms.
 """
@@ -209,8 +209,8 @@ class TPGatedDeltaNet:
         self.rec_state = None
         # In-place state updates for decode/prefill traces (set by model allocate_kv_caches)
         self._stable_state = False
-        # Fused gdn_decode recurrence (GDN_DECODE_FUSED=1), read once here; callers may also set it directly.
-        self.decode_fused = os.environ.get("GDN_DECODE_FUSED") == "1"
+        # Fused gdn_decode recurrence; off here, subclasses (Qwen38GatedDeltaNet) turn it on through their arguments.
+        self.decode_fused = False
         self.conv_carry = None  # cross-chunk prefill conv carry [1, K-1, qkv_dim_tp]
         # Native ttnn.conv1d depthwise prefill; L1_FULL slice keeps it trace-safe.
         # Only used when valid_len is None (masked buckets keep the MAC FIR).
@@ -969,7 +969,7 @@ class TPGatedDeltaNet:
         if self._stable_state:
             # The trace baked in rec_state's address, so it has to be the fp32 interleaved buffer itself.
             assert self.rec_state.dtype == ttnn.float32 and not self.rec_state.memory_config().is_sharded(), (
-                "GDN_DECODE_FUSED needs the fp32 interleaved rec_state (unset QWEN35_GDN_STATE_BF16)"
+                "decode_fused needs the fp32 interleaved rec_state (unset QWEN35_GDN_STATE_BF16)"
             )
         elif (
             self.rec_state.dtype != ttnn.float32

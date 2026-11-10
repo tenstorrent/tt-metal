@@ -112,6 +112,7 @@ class Qwen38FlashNextModel:
         indexer_cfg=None,
         prefill_chunk=None,
         multicore_router=None,
+        gdn_decode_fused=None,
         slot_users=False,
         enable_async_tp_reduce=False,
     ):
@@ -122,7 +123,8 @@ class Qwen38FlashNextModel:
         checkpoint's; tests pass their shrunk n-gram vocabulary). indexer_cfg: QSA indexer config of the attention
         layers (default: the model's; tests lower the budget). prefill_chunk: tokens per prefill pass and user (a
         multiple of PREFILL_CHUNK; default PREFILL_CHUNK_TOKENS, SLOT_PREFILL_CHUNK_TOKENS with slot_users).
-        slot_users: one user per chip (prefill_slots / decode_slots, tt/slots.py) instead of one per mesh row."""
+        slot_users: one user per chip (prefill_slots / decode_slots, tt/slots.py) instead of one per mesh row.
+        gdn_decode_fused: GDN decode through the fused gdn_decode op (Qwen38FlashNextDecoderLayer)."""
         if prefill_chunk is None:
             prefill_chunk = SLOT_PREFILL_CHUNK_TOKENS if slot_users else PREFILL_CHUNK_TOKENS
         assert prefill_chunk > 0 and prefill_chunk % PREFILL_CHUNK == 0, f"prefill_chunk {prefill_chunk}"
@@ -173,6 +175,7 @@ class Qwen38FlashNextModel:
                     cache_dir=None if cache_dir is None else cache_dir / f"layers.{i}",
                     indexer_cfg=indexer_cfg,
                     multicore_router=multicore_router,
+                    gdn_decode_fused=gdn_decode_fused,
                     slot_users=self.cols if slot_users else None,
                     async_tp_reducer=self.async_tp_reducer,
                 )
