@@ -60,5 +60,6 @@ The tool performs the following steps:
 - WH_GALAXY, WH_GALAXY_X_TORUS, WH_GALAXY_Y_TORUS, WH_GALAXY_XY_TORUS (Wormhole Galaxy)
 - P150_LB, P150_QB_AE_DEFAULT, P300_QB_GE (Blackhole)
 - BH_GALAXY, BH_GALAXY_X_TORUS, BH_GALAXY_Y_TORUS, BH_GALAXY_XY_TORUS (Blackhole Galaxy)
+- BH_GALAXY_2, BH_GALAXY_2_X_TORUS, BH_GALAXY_2_Y_TORUS, BH_GALAXY_2_XY_TORUS (Blackhole Galaxy 2)
 
 To add support for new node types, update the `create_node_type_lookup()` function in `generate_mgd.cpp`.

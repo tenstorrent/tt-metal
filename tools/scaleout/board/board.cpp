@@ -466,6 +466,80 @@ private:
     }
 };
 
+// UBB_BLACKHOLE_GLX_2 board class
+class UBB_BLACKHOLE_GLX_2 : public Board {
+public:
+    UBB_BLACKHOLE_GLX_2() :
+        Board(create_ubb_blackhole_glx_2_ports_and_connections(), BoardType::UBB_BLACKHOLE) {}
+
+private:
+    static std::pair<
+        std::unordered_map<PortType, std::unordered_map<PortId, std::vector<AsicChannel>>>,
+        std::unordered_map<PortType, std::vector<std::pair<PortId, PortId>>>>
+    create_ubb_blackhole_glx_2_ports_and_connections() {
+        auto ports = create_ubb_blackhole_glx_2_ports();
+        auto internal_connections = create_internal_connections_from_ports(ports, PortType::TRACE);
+        return {ports, internal_connections};
+    }
+
+    static std::unordered_map<PortType, std::unordered_map<PortId, std::vector<AsicChannel>>>
+    create_ubb_blackhole_glx_2_ports() {
+        std::unordered_map<PortType, std::unordered_map<PortId, std::vector<AsicChannel>>> ports;
+
+        // QSFP_DD ports (800G)
+        add_sequential_port(ports, PortType::QSFP_DD, PortId(1), 5, 2, 3);                 // ASIC 5, channels 2,3
+        add_sequential_port(ports, PortType::QSFP_DD, PortId(2), 1, 2, 3);                 // ASIC 1, channels 2,3
+        add_sequential_port(ports, PortType::QSFP_DD, PortId(3), 1, 0, 1);                 // ASIC 1, channels 0,1
+        add_sequential_port(ports, PortType::QSFP_DD, PortId(4), 2, 0, 1);                 // ASIC 2, channels 0,1
+        add_sequential_port(ports, PortType::QSFP_DD, PortId(5), 3, 0, 1);                 // ASIC 3, channels 0,1
+        add_sequential_port(ports, PortType::QSFP_DD, PortId(6), 4, 0, 1);                 // ASIC 4, channels 0,1
+        add_sequential_port(ports, PortType::QSFP_DD, PortId(7), 1, 8, 9);   // ASIC 1, channels 8,9
+        add_sequential_port(ports, PortType::QSFP_DD, PortId(8), 5, 8, 9);   // ASIC 5, channels 8,9
+        add_sequential_port(ports, PortType::QSFP_DD, PortId(9), 3, 8, 9);   // ASIC 3, channels 8,9
+        add_sequential_port(ports, PortType::QSFP_DD, PortId(10), 7, 8, 9);  // ASIC 7, channels 8,9
+        add_sequential_port(ports, PortType::QSFP_DD, PortId(11), 2, 8, 9);  // ASIC 2, channels 8,9
+        add_sequential_port(ports, PortType::QSFP_DD, PortId(12), 6, 8, 9);  // ASIC 6, channels 8,9
+        add_sequential_port(ports, PortType::QSFP_DD, PortId(13), 4, 8, 9);  // ASIC 4, channels 8,9
+        add_sequential_port(ports, PortType::QSFP_DD, PortId(14), 8, 8, 9);  // ASIC 8, channels 8,9
+
+        // LINKING_BOARD_1 ports
+        add_sequential_port(ports, PortType::LINKING_BOARD_1, PortId(1), 5, 6, 7);  // ASIC 5, channels 6,7
+        add_sequential_port(ports, PortType::LINKING_BOARD_1, PortId(2), 6, 6, 7);  // ASIC 6, channels 6,7
+
+        // LINKING_BOARD_2 ports
+        add_sequential_port(ports, PortType::LINKING_BOARD_2, PortId(1), 7, 6, 7);  // ASIC 7, channels 6,7
+        add_sequential_port(ports, PortType::LINKING_BOARD_2, PortId(2), 8, 6, 7);  // ASIC 8, channels 6,7
+
+        // LINKING_BOARD_3 ports
+        add_sequential_port(ports, PortType::LINKING_BOARD_3, PortId(1), 8, 4, 5);  // ASIC 8, channels 4,5
+        add_sequential_port(ports, PortType::LINKING_BOARD_3, PortId(2), 4, 4, 5);  // ASIC 4, channels 4,5
+
+        // TRACE ports
+        add_sequential_port(ports, PortType::TRACE, PortId(1), 5, 0, 1);   // ASIC 5, channels 0,1
+        add_sequential_port(ports, PortType::TRACE, PortId(2), 1, 6, 7);   // ASIC 1, channels 6,7
+        add_sequential_port(ports, PortType::TRACE, PortId(3), 5, 4, 5);   // ASIC 5, channels 4,5
+        add_sequential_port(ports, PortType::TRACE, PortId(4), 6, 2, 3);   // ASIC 6, channels 2,3
+        add_sequential_port(ports, PortType::TRACE, PortId(5), 1, 4, 5);   // ASIC 1, channels 4,5
+        add_sequential_port(ports, PortType::TRACE, PortId(6), 2, 2, 3);   // ASIC 2, channels 2,3
+        add_sequential_port(ports, PortType::TRACE, PortId(7), 6, 0, 1);   // ASIC 6, channels 0,1
+        add_sequential_port(ports, PortType::TRACE, PortId(8), 2, 6, 7);   // ASIC 2, channels 6,7
+        add_sequential_port(ports, PortType::TRACE, PortId(9), 6, 4, 5);   // ASIC 6, channels 4,5
+        add_sequential_port(ports, PortType::TRACE, PortId(10), 7, 2, 3);  // ASIC 7, channels 2,3
+        add_sequential_port(ports, PortType::TRACE, PortId(11), 2, 4, 5);  // ASIC 2, channels 4,5
+        add_sequential_port(ports, PortType::TRACE, PortId(12), 3, 2, 3);  // ASIC 3, channels 2,3
+        add_sequential_port(ports, PortType::TRACE, PortId(13), 7, 0, 1);  // ASIC 7, channels 0,1
+        add_sequential_port(ports, PortType::TRACE, PortId(14), 3, 6, 7);  // ASIC 3, channels 6,7
+        add_sequential_port(ports, PortType::TRACE, PortId(15), 7, 4, 5);  // ASIC 7, channels 4,5
+        add_sequential_port(ports, PortType::TRACE, PortId(16), 8, 2, 3);  // ASIC 8, channels 2,3
+        add_sequential_port(ports, PortType::TRACE, PortId(17), 3, 4, 5);  // ASIC 3, channels 4,5
+        add_sequential_port(ports, PortType::TRACE, PortId(18), 4, 2, 3);  // ASIC 4, channels 2,3
+        add_sequential_port(ports, PortType::TRACE, PortId(19), 8, 0, 1);  // ASIC 8, channels 0,1
+        add_sequential_port(ports, PortType::TRACE, PortId(20), 4, 6, 7);  // ASIC 4, channels 6,7
+
+        return ports;
+    }
+};
+
 // Factory function to create boards by type
 Board create_board(BoardType board_type) {
     // Lazily initialized map
@@ -491,6 +565,21 @@ Board create_board(BoardType board_type) {
         it = templates.emplace(board_type, std::move(board)).first;
     }
     return it->second;
+}
+
+Board create_board(ScaleoutBoardType board_type) {
+    switch (board_type) {
+        case ScaleoutBoardType::UBB_BLACKHOLE_GLX_2: return UBB_BLACKHOLE_GLX_2();
+    }
+    throw std::runtime_error("Unknown scaleout board type");
+}
+
+Board create_board_from_string(const std::string& board_name) {
+    auto scaleout_board_type = enchantum::cast<ScaleoutBoardType>(board_name, ttsl::ascii_caseless_comp);
+    if (scaleout_board_type.has_value()) {
+        return create_board(*scaleout_board_type);
+    }
+    return create_board(get_board_type_from_string(board_name));
 }
 
 BoardType get_board_type_from_string(const std::string& board_name) {

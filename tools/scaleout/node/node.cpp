@@ -507,6 +507,97 @@ public:
     Topology get_topology() const override { return Topology::XY_TORUS; }
 };
 
+class BHGalaxy2Node : public NodeBase {
+public:
+    Architecture get_architecture() const override { return Architecture::BLACKHOLE; }
+
+private:
+    static void add_x_torus_connections(tt::scaleout_tools::cabling_generator::proto::NodeDescriptor* node) {
+        auto* const qsfp_connections = get_port_connections(node, "QSFP_DD");
+        add_connection(qsfp_connections, 1, 3, 2, 3);
+        add_connection(qsfp_connections, 1, 4, 2, 4);
+        add_connection(qsfp_connections, 1, 5, 2, 5);
+        add_connection(qsfp_connections, 1, 6, 2, 6);
+        add_connection(qsfp_connections, 3, 6, 4, 6);
+        add_connection(qsfp_connections, 3, 5, 4, 5);
+        add_connection(qsfp_connections, 3, 4, 4, 4);
+        add_connection(qsfp_connections, 3, 3, 4, 3);
+    }
+
+    static void add_y_torus_connections(tt::scaleout_tools::cabling_generator::proto::NodeDescriptor* node) {
+        auto* const qsfp_connections = get_port_connections(node, "QSFP_DD");
+        add_connection(qsfp_connections, 1, 2, 3, 2);
+        add_connection(qsfp_connections, 1, 1, 3, 1);
+        add_connection(qsfp_connections, 2, 1, 4, 1);
+        add_connection(qsfp_connections, 2, 2, 4, 2);
+    }
+
+protected:
+    static tt::scaleout_tools::cabling_generator::proto::NodeDescriptor create_impl(
+        GalaxyTopology topology = GalaxyTopology::MESH) {
+        tt::scaleout_tools::cabling_generator::proto::NodeDescriptor node;
+        node.set_motherboard("S7T-MB");
+
+        add_boards(&node, "UBB_BLACKHOLE_GLX_2", 1, 4);
+
+        auto* const lb1_connections = get_port_connections(&node, "LINKING_BOARD_1");
+        add_connection(lb1_connections, 1, 1, 2, 1);
+        add_connection(lb1_connections, 1, 2, 2, 2);
+        add_connection(lb1_connections, 3, 1, 4, 1);
+        add_connection(lb1_connections, 3, 2, 4, 2);
+
+        auto* const lb2_connections = get_port_connections(&node, "LINKING_BOARD_2");
+        add_connection(lb2_connections, 1, 1, 2, 1);
+        add_connection(lb2_connections, 1, 2, 2, 2);
+        add_connection(lb2_connections, 3, 1, 4, 1);
+        add_connection(lb2_connections, 3, 2, 4, 2);
+
+        auto* const lb3_connections = get_port_connections(&node, "LINKING_BOARD_3");
+        add_connection(lb3_connections, 1, 1, 3, 1);
+        add_connection(lb3_connections, 1, 2, 3, 2);
+        add_connection(lb3_connections, 2, 1, 4, 1);
+        add_connection(lb3_connections, 2, 2, 4, 2);
+
+        if (static_cast<int>(topology) & static_cast<int>(GalaxyTopology::X_TORUS)) {
+            add_x_torus_connections(&node);
+        }
+        if (static_cast<int>(topology) & static_cast<int>(GalaxyTopology::Y_TORUS)) {
+            add_y_torus_connections(&node);
+        }
+
+        return node;
+    }
+
+public:
+    tt::scaleout_tools::cabling_generator::proto::NodeDescriptor create() const override {
+        return create_impl(GalaxyTopology::MESH);
+    }
+};
+
+class BHGalaxy2XTorusNode : public BHGalaxy2Node {
+public:
+    tt::scaleout_tools::cabling_generator::proto::NodeDescriptor create() const override {
+        return create_impl(GalaxyTopology::X_TORUS);
+    }
+    Topology get_topology() const override { return Topology::X_TORUS; }
+};
+
+class BHGalaxy2YTorusNode : public BHGalaxy2Node {
+public:
+    tt::scaleout_tools::cabling_generator::proto::NodeDescriptor create() const override {
+        return create_impl(GalaxyTopology::Y_TORUS);
+    }
+    Topology get_topology() const override { return Topology::Y_TORUS; }
+};
+
+class BHGalaxy2XYTorusNode : public BHGalaxy2Node {
+public:
+    tt::scaleout_tools::cabling_generator::proto::NodeDescriptor create() const override {
+        return create_impl(GalaxyTopology::XY_TORUS);
+    }
+    Topology get_topology() const override { return Topology::XY_TORUS; }
+};
+
 std::unique_ptr<NodeBase> create_node_instance(NodeType node_type) {
     switch (node_type) {
         case NodeType::N300_LB: return std::make_unique<N300LBNode>();
@@ -559,6 +650,11 @@ std::unique_ptr<NodeBase> create_node_instance(NodeType node_type) {
         case NodeType::BH_GALAXY_REV_C_X_TORUS: return std::make_unique<BHGalaxyRevCXTorusNode>();
         case NodeType::BH_GALAXY_REV_C_Y_TORUS: return std::make_unique<BHGalaxyRevCYTorusNode>();
         case NodeType::BH_GALAXY_REV_C_XY_TORUS: return std::make_unique<BHGalaxyRevCXYTorusNode>();
+
+        case NodeType::BH_GALAXY_2: return std::make_unique<BHGalaxy2Node>();
+        case NodeType::BH_GALAXY_2_X_TORUS: return std::make_unique<BHGalaxy2XTorusNode>();
+        case NodeType::BH_GALAXY_2_Y_TORUS: return std::make_unique<BHGalaxy2YTorusNode>();
+        case NodeType::BH_GALAXY_2_XY_TORUS: return std::make_unique<BHGalaxy2XYTorusNode>();
         default: throw std::runtime_error("Unknown node type: " + std::to_string(static_cast<int>(node_type)));
     }
 }

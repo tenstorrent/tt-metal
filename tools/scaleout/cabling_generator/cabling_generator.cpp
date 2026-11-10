@@ -505,8 +505,7 @@ Node build_node(
     // Create boards with internal connections marked (using cached boards)
     for (const auto& board_item : node_descriptor.boards().board()) {
         TrayId tray_id = TrayId(board_item.tray_id());
-        auto board_type = get_board_type_from_string(board_item.board_type());
-        template_node.boards.emplace(tray_id, create_board(board_type));
+        template_node.boards.emplace(tray_id, create_board_from_string(board_item.board_type()));
     }
 
     // Add inter-board connections and validate/mark ports

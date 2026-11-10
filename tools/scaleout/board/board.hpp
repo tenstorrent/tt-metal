@@ -43,6 +43,13 @@ enum class PortType {
     LINKING_BOARD_3,
 };
 
+// Scaleout-specific board variants that are not represented in UMD. These
+// select physical port/channel mappings while retaining their UMD BoardType at
+// runtime integration boundaries.
+enum class ScaleoutBoardType {
+    UBB_BLACKHOLE_GLX_2,
+};
+
 struct AsicChannel {
     uint32_t asic_location = 0;
     ChanId channel_id{0};
@@ -110,6 +117,10 @@ protected:
 };
 
 Board create_board(BoardType board_type);
+
+Board create_board(ScaleoutBoardType board_type);
+
+Board create_board_from_string(const std::string& board_name);
 
 BoardType get_board_type_from_string(const std::string& board_name);
 

@@ -65,6 +65,13 @@ inline const std::unordered_map<std::string, NodeTypeInfo>& create_node_type_loo
          {{8, 4}, tt::tt_fabric::proto::Architecture::BLACKHOLE, 2}},  // BH Galaxy: 2 channels
         {"BH_GALAXY_REV_C_XY_TORUS",
          {{8, 4}, tt::tt_fabric::proto::Architecture::BLACKHOLE, 2}},  // BH Galaxy: 2 channels
+        {"BH_GALAXY_2", {{8, 4}, tt::tt_fabric::proto::Architecture::BLACKHOLE, 2}},  // BH Galaxy 2: 2 channels
+        {"BH_GALAXY_2_X_TORUS",
+         {{8, 4}, tt::tt_fabric::proto::Architecture::BLACKHOLE, 2}},  // BH Galaxy 2: 2 channels
+        {"BH_GALAXY_2_Y_TORUS",
+         {{8, 4}, tt::tt_fabric::proto::Architecture::BLACKHOLE, 2}},  // BH Galaxy 2: 2 channels
+        {"BH_GALAXY_2_XY_TORUS",
+         {{8, 4}, tt::tt_fabric::proto::Architecture::BLACKHOLE, 2}},  // BH Galaxy 2: 2 channels
     };
     return lookup;
 }
