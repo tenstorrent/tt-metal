@@ -47,9 +47,10 @@ class RecordingModel:
         return {s: torch.nn.functional.one_hot(torch.tensor(s), VOCAB).float() for s in prompts}
 
     def prefill_slot_split(self, slot, tokens):
+        others = [s for s in range(self.slots.n_slots) if s != slot and bool(self.slots.live[self.slots.chip(s)])]
+        if others:  # as Qwen38FlashNextModel.prefill_slot_split
+            raise ValueError(f"slots {others} hold live users")
         self.splits.append((slot, tokens.clone()))
-        for s in range(self.slots.n_slots):
-            self.slots.free(s)
         self.slots.start([slot])
         self.slots.position[self.slots.chip(slot)] = tokens.numel()
         return torch.nn.functional.one_hot(torch.tensor(slot), VOCAB).float()
@@ -354,6 +355,25 @@ def test_one_long_request_alone_takes_the_row_split(wrapper):
     slot, tokens = model.splits[0]
     assert slot == wrapper._chip_slot(5) and tokens.tolist() == list(range(LONG))
     assert out.shape == (1, 1, VOCAB) and int(out[0, 0].argmax()) == slot
+
+
+def test_slots_of_finished_requests_are_freed_before_the_split(wrapper):
+    """vLLM does not tell the model when a request finishes: a slot of a finished request still shows live in the
+    model's table. The wrapper frees every slot vLLM no longer holds (occupied_slots) first, so the split runs."""
+    model = wrapper.model
+    finished = wrapper._chip_slot(2)
+    model.slots.start([finished])
+    _prefill(wrapper, [list(range(LONG))], slots=[5], occupied_slots=[])
+    assert len(model.splits) == 1 and not bool(model.slots.live[model.slots.chip(finished)])
+
+
+def test_slots_vllm_still_holds_stay_live(wrapper):
+    """A slot another live request holds stays live through a prefill of new requests."""
+    model = wrapper.model
+    held = wrapper._chip_slot(2)
+    model.slots.start([held])
+    _prefill(wrapper, [list(range(100))], slots=[5], occupied_slots=[2])
+    assert bool(model.slots.live[model.slots.chip(held)]) and len(model.prefills) == 1
 
 
 @pytest.mark.parametrize(

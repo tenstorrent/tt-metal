@@ -589,8 +589,9 @@ class Qwen38FlashNextModel:
         tokens: host ids [n] -> host logits [vocab] of the prompt's last token.
 
         The split runs on every chip: it overwrites every chip's attention caches and the GDN / PLE state of the user's
-        column on every mesh row. Call it only when no other slot is in use (Qwen38FlashNextForCausalLM decides); every
-        other slot is marked free."""
+        column on every mesh row. So no other slot may be in use: a live user in another slot is refused (ValueError,
+        before any state changes); free the slots of finished users first (Qwen38FlashNextForCausalLM frees the slots
+        vLLM no longer holds). A live user in `slot` itself is replaced."""
         table = self.slots
         assert table is not None, "prefill_slot_split needs slot_users=True"
         tokens = torch.as_tensor(tokens, dtype=torch.long).reshape(-1)
@@ -602,13 +603,17 @@ class Qwen38FlashNextModel:
             raise ValueError(
                 f"slot {slot}: a {n}-token prompt cannot take the row split (split_fits); use prefill_slots"
             )
+        in_use = [s for s in range(table.n_slots) if s != slot and bool(table.live[table.chip(s)])]
+        if in_use:
+            raise ValueError(
+                f"slot {slot}: the row split overwrites every chip's state, but slots {in_use} hold live users; free "
+                f"them first"
+            )
         steps = self._row_split_plan(n)
         r, c = table.chip(slot)
         # Before anything of the prefill runs (begin_slot_split included).
         self.ensure_warm(self._split_programs(steps, n, c))
         programs = self._program_count()
-        for s in range(table.n_slots):
-            table.free(s)
         table.start([slot])
         for layer in self.layers:
             layer.begin_slot_split(c)

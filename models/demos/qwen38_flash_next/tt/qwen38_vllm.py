@@ -28,6 +28,7 @@ Serve on MESH_DEVICE="(8,4)" with the FABRIC_2D_TORUS_XY fabric, --data_parallel
 lane); a traced decode needs the trace region of slot_trace.TRACE_REGION_SIZE (override_tt_config trace_region_size,
 the plugin's default of 50 MB is too small).
 """
+
 import os
 
 import torch
@@ -123,6 +124,16 @@ class Qwen38FlashNextForCausalLM:
         )
         return cls(model, max_batch_size // tt_data_parallel)
 
+    def _free_released_slots(self, occupied_slots):
+        """Mark free every model slot vLLM no longer holds (occupied_slots: the slots other live requests hold). The
+        model is not told when a request finishes, so its slot table would still show it live, and the row split
+        refuses to run while another slot is live."""
+        held = {self._chip_slot(s) for s in occupied_slots}
+        table = self.model.slots
+        for s in range(table.n_slots):
+            if s not in held:
+                table.free(s)
+
     def _chip_slot(self, slot):
         """vLLM's global slot (lane * per_lane + i) -> the model's slot of chip (lane, i)."""
         lane, i = divmod(int(slot), self.per_lane)
@@ -167,6 +178,8 @@ class Qwen38FlashNextForCausalLM:
         lengths = [int(n) for n in prompt_lens] if prompt_lens is not None else [tokens.shape[1]] * k
         chip_slots = [self._chip_slot(s) for s in slots]
         prompts = {cs: tokens[i, : lengths[i]].to(torch.long) for i, cs in enumerate(chip_slots)}
+        if occupied_slots is not None:
+            self._free_released_slots(occupied_slots)
         if self.use_row_split(lengths, occupied_slots):
             (cs,) = chip_slots
             logits = {cs: self.model.prefill_slot_split(cs, prompts[cs])}

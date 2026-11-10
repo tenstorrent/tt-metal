@@ -122,6 +122,8 @@ def test_slot_split_matches_hf(mesh_device):
     n3 = 3072
     seq3 = sequence(n3)
     ref3 = reference(seq3)
+    for s in others:  # the split refuses while another slot holds a live user
+        model.slots.free(s)
     out = model.prefill_slot_split(6, seq3[:n3])
     _check(out, ref3[n3 - 1], f"slot 6 split prefill {n3} (block boundary, slot reused)")
     decode({6: (seq3, ref3, n3)}, traced.decode, "traced after the second split")
