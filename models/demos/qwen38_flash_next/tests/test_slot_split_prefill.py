@@ -128,3 +128,70 @@ def test_slot_split_matches_hf(mesh_device):
     _check(out, ref3[n3 - 1], f"slot 6 split prefill {n3} (block boundary, slot reused)")
     decode({6: (seq3, ref3, n3)}, traced.decode, "traced after the second split")
     traced.release()
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(6 * 3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="real weights: hardware only")
+@pytest.mark.skipif(os.environ.get("QWEN38_REAL_WEIGHTS") != "1", reason="opt-in: QWEN38_REAL_WEIGHTS=1 (~360 GB)")
+def test_slot_split_real_weights(mesh_device):
+    """The serving configuration with the checkpoint at HF_MODEL (QWEN38_N_LAYERS, default 48): one user per chip, the
+    model's own QSA budget and row-split steps of 2048 tokens per row, a prompt of QWEN38_SPLIT_ISL tokens (default
+    18432: full 2048-token row steps, dense then sparse attention). The row split into a slot against the usual slot
+    prefill (prefill_slots) of the same prompt into the same slot: last-token logits, then QWEN38_SPLIT_DECODE_STEPS
+    (default 32) teacher-forced decode steps in that slot. Same bar as the row-layout real-weight test: the two valid
+    paths differ by the noise of a 48-layer prefill (REAL_SPLIT_PCC)."""
+    import statistics
+    import time
+
+    from models.demos.qwen38_flash_next.tests.test_row_split_prefill import REAL_SPLIT_PCC, _text_tokens
+
+    n_layers = int(os.environ.get("QWEN38_N_LAYERS", "48"))
+    n = int(os.environ.get("QWEN38_SPLIT_ISL", "18432"))
+    steps = int(os.environ.get("QWEN38_SPLIT_DECODE_STEPS", "32"))
+    max_seq_len = -(-(n + steps + 16 * PREFILL_CHUNK) // 1024) * 1024
+    args = Qwen38FlashNextModelArgs(mesh_device, max_batch_size=1, max_seq_len=max_seq_len)
+    model = Qwen38FlashNextModel(
+        mesh_device, args, args.checkpoint(), n_layers=n_layers, cache_dir=args.weight_cache_path(), slot_users=True
+    )
+    assert model.split_fits(n), f"{n} tokens do not take the row split (budget {model._qsa_budget()})"
+    tokens = _text_tokens(n + steps)
+    prompt, follow = tokens[:n], tokens[n:]
+    slot = 13  # chip (3, 1)
+    rc = model.slots.chip(slot)
+
+    def decode():
+        """Teacher-forced steps of the slot -> logits [steps, vocab]."""
+        active = torch.zeros(model.rows, model.cols, dtype=torch.bool)
+        active[rc] = True
+        out = []
+        for t in follow:
+            grid = torch.zeros(model.rows, model.cols, dtype=torch.long)
+            grid[rc] = int(t)
+            out.append(model.decode_slots(grid, active)[rc])
+        return torch.stack(out)
+
+    t0 = time.perf_counter()
+    expected = model.prefill_slots({slot: prompt})[slot]
+    t_slots = time.perf_counter() - t0
+    expected_decode = decode()
+    t0 = time.perf_counter()
+    actual = model.prefill_slot_split(slot, prompt)
+    t_split = time.perf_counter() - t0
+    assert int(model.slots.position[rc]) == n
+    actual_decode = decode()
+
+    assert torch.isfinite(actual).all() and torch.isfinite(actual_decode).all(), "non-finite logits"
+    p = pcc(actual, expected)
+    same_top1 = int(actual.argmax()) == int(expected.argmax())
+    per_step = [pcc(actual_decode[s], expected_decode[s]) for s in range(steps)]
+    median = statistics.median(per_step)
+    top1 = (actual_decode.argmax(-1) == expected_decode.argmax(-1)).float().mean().item()
+    print(
+        f"ISL {n}, {n_layers} layers: prefill_slots {t_slots:.1f} s, row split {t_split:.1f} s (both incl. first-run "
+        f"compiles); last-token PCC {p:.5f}, same argmax {same_top1}; decode {steps} steps: median PCC {median:.5f}, "
+        f"worst {min(per_step):.5f}, top-1 agreement {top1:.3f}"
+    )
+    assert p >= REAL_SPLIT_PCC and same_top1, f"last-token PCC {p:.5f}, same argmax {same_top1}"
+    assert median >= REAL_SPLIT_PCC, f"decode median PCC {median:.5f}"
