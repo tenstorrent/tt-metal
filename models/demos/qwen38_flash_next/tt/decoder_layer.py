@@ -59,8 +59,8 @@ def _sub(sd, name):
 
 def gdn_row_prefill():
     """The slot prefill runs a row's users' GDN in one pass (forward_prefill_users) unless
-    TT_QWEN38_GDN_ROW_PREFILL=0 (one pass per user, forward_prefill_rows)."""
-    return os.environ.get("TT_QWEN38_GDN_ROW_PREFILL", "1") != "0"
+    QWEN38_GDN_ROW_PREFILL=0 (one pass per user, forward_prefill_rows)."""
+    return os.environ.get("QWEN38_GDN_ROW_PREFILL", "1") != "0"
 
 
 class Qwen38FlashNextDecoderLayer:

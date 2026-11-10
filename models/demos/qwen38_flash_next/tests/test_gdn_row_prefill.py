@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 """The slot prefill's GDN with a row's users in one pass (Qwen38GatedDeltaNet.forward_prefill_users, the default)
-against one pass per user (forward_prefill_rows, TT_QWEN38_GDN_ROW_PREFILL=0), on the Galaxy.
+against one pass per user (forward_prefill_rows, QWEN38_GDN_ROW_PREFILL=0), on the Galaxy.
 
 The bounded random-weight stack of test_galaxy_slots.py (layers 0-3) runs the same scenario both ways, from a reset
 model each time: users of different lengths in different rows and columns prefilled together in chunks (each drops
@@ -82,19 +82,19 @@ def _scenario(model, cfg):
 def test_row_prefill_matches_per_user(mesh_device):
     model, _, cfg = _model(mesh_device)
     results = {}
-    saved = os.environ.get("TT_QWEN38_GDN_ROW_PREFILL")
+    saved = os.environ.get("QWEN38_GDN_ROW_PREFILL")
     try:
         for mode in ("0", "1"):
-            os.environ["TT_QWEN38_GDN_ROW_PREFILL"] = mode
+            os.environ["QWEN38_GDN_ROW_PREFILL"] = mode
             model.reset_state()
             for s in range(model.slots.n_slots):
                 model.slots.free(s)
             results[mode] = _scenario(model, cfg)
     finally:
         if saved is None:
-            os.environ.pop("TT_QWEN38_GDN_ROW_PREFILL", None)
+            os.environ.pop("QWEN38_GDN_ROW_PREFILL", None)
         else:
-            os.environ["TT_QWEN38_GDN_ROW_PREFILL"] = saved
+            os.environ["QWEN38_GDN_ROW_PREFILL"] = saved
     (per_user, state_u), (per_row, state_r) = results["0"], results["1"]
     assert [w for w, _ in per_user] == [w for w, _ in per_row]
     # Every check is printed before any assertion, so one failure still shows the whole picture (by length, step,
