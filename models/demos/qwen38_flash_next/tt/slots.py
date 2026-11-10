@@ -113,7 +113,7 @@ class DecodeKeep:
     Qwen38FlashNextDecoderLayer._ple_decode_users).
 
     gate: fp32 [users, 1, 1] (GDN beta / g); conv, conv_hold: bf16 [1, users, 1] (GDN conv window: the flag and
-    1 - flag); ple, ple_hold: bf16 [1, users, 1, 1] (PLE conv history)."""
+    1 - flag); ple, ple_hold: fp32 [users, 1, 1, 1] (PLE conv history, TILE fp32 [users, 1, L, C])."""
 
     gate: object
     conv: object
@@ -135,8 +135,8 @@ class DecodeKeep:
             "gate": (f[..., :, None, None], ttnn.float32),
             "conv": (f[..., None, :, None], ttnn.bfloat16),
             "conv_hold": (h[..., None, :, None], ttnn.bfloat16),
-            "ple": (f[..., None, :, None, None], ttnn.bfloat16),
-            "ple_hold": (h[..., None, :, None, None], ttnn.bfloat16),
+            "ple": (f[..., :, None, None, None], ttnn.float32),
+            "ple_hold": (h[..., :, None, None, None], ttnn.float32),
         }
 
 

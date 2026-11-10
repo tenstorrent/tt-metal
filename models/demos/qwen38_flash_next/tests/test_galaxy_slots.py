@@ -471,7 +471,7 @@ def _user_state(model, slot):
                 out[f"layer {i} conv {k}"] = per_chip(w, (slice(None), c))
             out[f"layer {i} carry"] = per_chip(att._carries[c], (slice(None),))
         if layer.ple is not None:
-            out[f"layer {i} ple history"] = per_chip(layer.ple_history, (slice(None), c))
+            out[f"layer {i} ple history"] = per_chip(layer.ple_history, (c,))
             out[f"layer {i} ngram context"] = torch.as_tensor(layer.ple_states[c].token_context[r]).clone()
     return out
 

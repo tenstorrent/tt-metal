@@ -22,10 +22,10 @@ batch = mesh rows), the PLE conv history on the device (row-sharded, each row it
 One user per chip (slot_users = the users of a mesh row, tt/slots.py): the row's residual holds its users' tokens
 side by side (user c's segment c), forward(..., slots=SlotPass). The GDN and the PLE keep the row's users' state as
 one batch (GDN: Qwen38GatedDeltaNet.init_users; PLE: the n-gram context of each user on the host, PLEUserState, and
-the conv histories of all users in one [1, users, L, C] tensor per row): a decode step runs each of them once for all
-the row's users, a prefill one user at a time. A user that does not take a decode step keeps its GDN and PLE state
-(slots.DecodeKeep). The attention is Qwen38SlotAttention (each chip its own user), and the
-hyper-connections and the MoE are per token as before.
+the conv histories of all users in one TILE fp32 [users, 1, L, C] tensor per row, for the tiled decode conv): a
+decode step runs each of them once for all the row's users, a prefill one user at a time. A user that does not take a
+decode step keeps its GDN and PLE state (slots.DecodeKeep). The attention is Qwen38SlotAttention (each chip its own
+user), and the hyper-connections and the MoE are per token as before.
 
 Qwen36DecoderLayer (models/demos/blackhole/qwen36/tt/layer.py) is the structural analogue; its RMSNorms are
 replaced here by the hyper-connections.
@@ -45,7 +45,7 @@ from models.demos.qwen38_flash_next.tt.moe import MoEConfig, Qwen38MoE
 from models.demos.qwen38_flash_next.tt.ple import PLEConfig, Qwen38PLE
 from models.demos.qwen38_flash_next.tt.ple_state import PLEUserState
 from models.demos.qwen38_flash_next.tt.slot_attention import Qwen38SlotAttention
-from models.demos.qwen38_flash_next.tt.slots import per_chip
+from models.demos.qwen38_flash_next.tt.slots import per_chip, per_chip_local
 
 # GDN, and gated attention with the QSA indexer (Qwen38Attention).
 SUPPORTED_LAYER_TYPES = ("linear_attention", "indexed_attention")
@@ -106,15 +106,13 @@ class Qwen38FlashNextDecoderLayer:
                 PLEConfig.from_args(args),
                 _sub(sd, "ple"),
                 cache_dir=None if cache_dir is None else cache_dir / "ple",
-                # One user per chip keeps each user's conv history ROW_MAJOR (written per user, selected per row);
-                # the TEN-51 tiled decode keeps it TILE fp32, so it serves the one-user-per-row layout only for now.
-                use_tiled_conv=slot_users is None,
             )
             self.ple_state = PLEUserState.empty(
                 ngram.cfg.eos_token_id, batch_size=mesh.shape[0], ngram_size=ngram.cfg.ngram_size
             )
             if slot_users is not None:
-                # The users' n-gram contexts (host); their conv histories live in ple_history, row u = user u.
+                # The users' n-gram contexts (host); their conv histories live in ple_history, batch u = user u. It
+                # stays at one device address (a decode trace reads and writes it there): only in-place updates.
                 self.ple_states = [
                     PLEUserState.empty(
                         ngram.cfg.eos_token_id, batch_size=mesh.shape[0], ngram_size=ngram.cfg.ngram_size
@@ -123,13 +121,13 @@ class Qwen38FlashNextDecoderLayer:
                 ]
                 cfg = self.ple.cfg
                 self.ple_history = ttnn.from_torch(
-                    torch.zeros(mesh.shape[0], slot_users, cfg.history_len, cfg.channels, dtype=torch.bfloat16),
-                    dtype=ttnn.bfloat16,
-                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    torch.zeros(mesh.shape[0] * slot_users, 1, cfg.history_len, cfg.channels, dtype=torch.float32),
+                    dtype=ttnn.float32,
+                    layout=ttnn.TILE_LAYOUT,
                     device=mesh,
                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
                     mesh_mapper=ttnn.ShardTensor2dMesh(mesh, dims=(0, None), mesh_shape=tuple(mesh.shape)),
-                )  # [1, users, L, C] per mesh row
+                )  # [users, 1, L, C] TILE fp32 per mesh row
 
         def hc(name):
             return HyperConnection(
@@ -197,32 +195,28 @@ class Qwen38FlashNextDecoderLayer:
             if self.is_linear:
                 self.attention.restart_rows(c, new[:, c])
             if self.ple is not None:
-                state = self.ple_states[c]
-                state.restart_rows(self.ngram.cfg.eos_token_id, new[:, c])
-                self._take_history(c)
-                keep = self._row_values((~new[:, c]).float(), ttnn.bfloat16)
-                hist = ttnn.to_layout(state.conv_history, ttnn.TILE_LAYOUT)
-                kept = ttnn.multiply(hist, keep)
-                ttnn.deallocate(hist)
-                ttnn.deallocate(keep)
-                state.keep_history(ttnn.to_layout(kept, ttnn.ROW_MAJOR_LAYOUT))
-                ttnn.deallocate(kept)
-                self._put_history(c)
+                self.ple_states[c].restart_rows(self.ngram.cfg.eos_token_id, new[:, c])
+        if self.ple is not None and new.any():
+            # The new users' conv histories become zero, every other user's stays (exact: x * 1, x * 0), in place.
+            rows, cols = self.mesh.shape
+            keep = (~new).float()[:, None, :, None, None, None].expand(rows, cols, self.slot_users, 1, 1, 1)
+            keep = per_chip_local(self.mesh, keep, ttnn.float32)  # [users, 1, 1, 1] per chip, its row's users
+            kept = ttnn.multiply(self.ple_history, keep)
+            ttnn.deallocate(keep)
+            ttnn.copy(kept, self.ple_history)
+            ttnn.deallocate(kept)
 
     def _take_history(self, c):
-        """User c's conv history out of ple_history, as its PLEUserState's [1, 1, L, C] (a copy)."""
+        """User c's conv history out of ple_history, as its PLEUserState's [1, 1, L, C] TILE fp32 (a copy)."""
         h = self.ple_history
-        self.ple_states[c].conv_history = ttnn.slice(h, (0, c, 0, 0), (1, c + 1, h.shape[-2], h.shape[-1]))
+        self.ple_states[c].conv_history = ttnn.slice(h, (c, 0, 0, 0), (c + 1, 1, h.shape[-2], h.shape[-1]))
 
     def _put_history(self, c):
-        """User c's PLEUserState history back into row c of ple_history, in place (a decode trace reads it there):
-        a row-major page copy at row c * L of the [1, 1, users * L, C] view, the same program for every user."""
+        """User c's PLEUserState history back into batch c of ple_history, in place (a decode trace reads it there):
+        a tile page copy (slot c, direct offset 0), the same program for every user (the slot is a runtime arg)."""
         state = self.ple_states[c]
-        h = self.ple_history
-        users, hist, ch = h.shape[1], h.shape[2], h.shape[3]
-        rows = ttnn.view(h, (1, 1, users * hist, ch))
         ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
-            rows, state.conv_history, 0, 0, 1, c * hist, 0, direct_offset=True
+            self.ple_history, state.conv_history, c, 0, 1, 0, 0, direct_offset=True
         )
         ttnn.deallocate(state.conv_history)
         state.conv_history = None
@@ -302,17 +296,13 @@ class Qwen38FlashNextDecoderLayer:
         emb = slots.ngram[self.layer_idx]  # [1, 1, users, E], owned by the step's inputs
         injection, next_history = self.ple.forward(h, emb, history_users=self.ple_history)
         keep = slots.keep
-        if keep is not None:  # exact select (x * 1 + y * 0) of the users' histories, in TILE
-            new_t = ttnn.to_layout(next_history, ttnn.TILE_LAYOUT)
+        if keep is not None:  # exact select (x * 1 + y * 0) of the users' histories, TILE fp32
+            new_part = ttnn.multiply(next_history, keep.ple)
+            old_part = ttnn.multiply(self.ple_history, keep.ple_hold)
             ttnn.deallocate(next_history)
-            old_t = ttnn.to_layout(self.ple_history, ttnn.TILE_LAYOUT)
-            new_part = ttnn.multiply(new_t, keep.ple)
-            old_part = ttnn.multiply(old_t, keep.ple_hold)
-            kept = ttnn.add(new_part, old_part)
-            for t in (new_t, old_t, new_part, old_part):
-                ttnn.deallocate(t)
-            next_history = ttnn.to_layout(kept, ttnn.ROW_MAJOR_LAYOUT)
-            ttnn.deallocate(kept)
+            next_history = ttnn.add(new_part, old_part)
+            ttnn.deallocate(new_part)
+            ttnn.deallocate(old_part)
         ttnn.copy(next_history, self.ple_history)  # in place: a decode trace reads it there
         ttnn.deallocate(next_history)
         return injection

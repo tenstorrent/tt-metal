@@ -11,6 +11,7 @@ uses replicated weights, a device-side 4-tap dilated depthwise convolution and
 an optional persistent device-side decode history. It is a functional baseline,
 not an optimized Galaxy tensor-parallel implementation.
 """
+
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -60,8 +61,9 @@ class Qwen38PLE:
     """Device-side PLE. `sd` maps HF relative weight names to torch tensors.
 
     The optional `history` is a row-sharded TTNN tensor with local
-    shape [1,1,history_len,C] in ROW_MAJOR. Each DP row has independent
-    history, replicated across its TP columns.
+    shape [1,1,history_len,C]: TILE fp32 with use_tiled_conv,
+    else ROW_MAJOR bf16. Each DP row has independent history, replicated
+    across its TP columns.
     `forward` returns (injection, next_history), where injection is added to
     the four-stream residual *before* attention hyper-connection.
     """
@@ -264,18 +266,18 @@ class Qwen38PLE:
     def _conv(self, x, history=None, valid_len=None, history_select=None):
         """Causal dilated depthwise conv, using TTNN slice/mul/add, no host roundtrip.
 
-        x: [1,1,N,C] TILE; history: [1,1,L,C] ROW_MAJOR, None, or a callable x_rm -> history (row-split prefill;
-        the caller keeps ownership of what it returns).
+        x: [1,1,N,C] TILE; history: [1,1,L,C] ROW_MAJOR bf16 or TILE fp32 (use_tiled_conv), None, or a callable
+        x_rm -> history (row-split prefill; the caller keeps ownership of what it returns).
         valid_len: real positions of x (the rest is right padding); the history ends at the last real one.
         history_select: optional one-hot [1,1,L,L+N] TILE per mesh row: the next history is those rows of
         [history | x] (a row whose sequence ends before N keeps the L inputs up to its end; a row that only waits
         keeps its history). Overrides valid_len. Default: the last L rows.
-        Returns (silu(conv(x)), updated ROW_MAJOR history).
+        Returns (silu(conv(x)), updated history: TILE fp32 with use_tiled_conv, else ROW_MAJOR).
         """
         cfg = self.cfg
         n, c, l = x.shape[-2], cfg.channels, cfg.history_len
 
-        if self.use_tiled_conv and n == 1 and valid_len in (None, 1):
+        if self.use_tiled_conv and n == 1 and valid_len in (None, 1) and history_select is None:
             return self._conv_tiled_decode(x, history)
 
         # Original convolution remains the reference/fallback path.
@@ -357,11 +359,17 @@ class Qwen38PLE:
             end = n if valid_len is None else valid_len
             next_history = ttnn.slice(joined, (0, 0, end, 0), (1, 1, end + l, c))
         else:
-            joined_t = ttnn.to_layout(joined, ttnn.TILE_LAYOUT)
-            picked = ttnn.matmul(history_select, joined_t, compute_kernel_config=COMPUTE_HIFI4)
-            ttnn.deallocate(joined_t)
-            next_history = ttnn.to_layout(picked, ttnn.ROW_MAJOR_LAYOUT)
-            ttnn.deallocate(picked)
+            # The one-hot select is exact on bf16 inputs (fp32 inputs would go through the matmul's tf32
+            # sources). The history and x hold only the bf16 normed conv inputs, so the bf16 copy is exact.
+            joined_bf16 = joined if joined.dtype == ttnn.bfloat16 else ttnn.typecast(joined, ttnn.bfloat16)
+            picked = ttnn.matmul(history_select, joined_bf16, compute_kernel_config=COMPUTE_HIFI4)
+            if joined_bf16 is not joined:
+                ttnn.deallocate(joined_bf16)
+            if self.use_tiled_conv:
+                next_history = picked  # made TILE fp32 below
+            else:
+                next_history = ttnn.to_layout(picked, ttnn.ROW_MAJOR_LAYOUT)
+                ttnn.deallocate(picked)
         ttnn.deallocate(joined)
         ttnn.deallocate(x_rm)
         if self.use_tiled_conv:
@@ -370,35 +378,33 @@ class Qwen38PLE:
         return result, next_history
 
     def _conv_users(self, x, history):
-        """_conv for one decode token of each of U users of a mesh row: x [1, 1, U, C] TILE (row u = user u),
-        history [1, U, L, C] ROW_MAJOR (user u's history in batch row u). Each user's conv sees only its own history
-        and token. Returns (silu(conv(x)) [1, 1, U, C], the users' next history [1, U, L, C])."""
+        """The tiled fp32 decode conv (_conv_tiled_decode) for one token of each of U users of a mesh row:
+        x [1, 1, U, C] TILE (row u = user u), history [U, 1, L, C] TILE fp32 (user u's history in batch u). Each
+        user's conv sees only its own history and token. Returns (silu(conv(x)) [1, 1, U, C] fp32, the users' next
+        history [U, 1, L, C] TILE fp32)."""
         cfg = self.cfg
         u, c, l = x.shape[-2], cfg.channels, cfg.history_len
-        if tuple(history.shape) != (1, u, l, c):
-            raise ValueError(f"Expected users' history {(1, u, l, c)}, got {tuple(history.shape)}")
-        x_rm = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
-        x_users = ttnn.reshape(x_rm, (1, u, 1, c))
-        joined = ttnn.concat([history, x_users], dim=2)  # [1, U, L + 1, C]
-        accum = None
-        for i, tap in enumerate(self.conv_taps):
-            start = i * cfg.conv_dilation
-            segment = ttnn.slice(joined, (0, 0, start, 0), (1, u, start + 1, c))  # [1, U, 1, C]
-            segment = ttnn.to_layout(ttnn.reshape(segment, (1, 1, u, c)), ttnn.TILE_LAYOUT)
-            term = ttnn.mul(ttnn.typecast(segment, ttnn.float32), ttnn.typecast(tap, ttnn.float32))
-            ttnn.deallocate(segment)
-            if accum is None:
-                accum = term
-            else:
-                updated = ttnn.add(accum, term)
-                ttnn.deallocate(accum)
-                ttnn.deallocate(term)
-                accum = updated
-        result = ttnn.silu(accum)
-        ttnn.deallocate(accum)
-        next_history = ttnn.slice(joined, (0, 0, 1, 0), (1, u, 1 + l, c))
-        ttnn.deallocate(joined)
-        ttnn.deallocate(x_rm)
+        if not self.use_tiled_conv:
+            raise ValueError("the users' decode conv needs use_tiled_conv (TILE fp32 history)")
+        if tuple(history.shape) != (u, 1, l, c):
+            raise ValueError(f"Expected users' history {(u, 1, l, c)}, got {tuple(history.shape)}")
+        if history.dtype != ttnn.float32 or history.layout != ttnn.TILE_LAYOUT:
+            raise ValueError("Expected the users' history TILE fp32")
+        x_fp32 = x if x.dtype == ttnn.float32 else ttnn.typecast(x, ttnn.float32)
+        # A reshape may return a view of its input, so only the tensors this function created are deallocated
+        # explicitly; the reshaped handles are released when they go out of scope.
+        x_users = ttnn.reshape(x_fp32, (u, 1, 1, c))
+        # Each user's window [h(t-L), ..., h(t-1), x(t)]: [U, 1, L + 1, C].
+        window = ttnn.concat([history, x_users], dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        if x_fp32 is not x:
+            ttnn.deallocate(x_fp32)
+        weighted = ttnn.mul(window, self.conv_window_mask)  # the taps at positions 0, d, 2d, 3d; same for every user
+        reduced = ttnn.sum(weighted, dim=2, keepdim=True)  # [U, 1, 1, C]
+        ttnn.deallocate(weighted)
+        result = ttnn.silu(ttnn.reshape(reduced, (1, 1, u, c)))
+        ttnn.deallocate(reduced)
+        next_history = ttnn.slice(window, (0, 0, 1, 0), (u, 1, l + 1, c))
+        ttnn.deallocate(window)
         return result, next_history
 
     def forward(
@@ -418,7 +424,7 @@ class Qwen38PLE:
         valid_len: the first valid_len of the N positions are real, the rest right padding: the causal conv keeps
         them out of the real outputs, and the next history is taken from the real tail.
         history_users: decode of N users of a mesh row, one token each (row u = user u), with their histories
-        [1, N, L, C] (see _conv_users); history / valid_len / history_select are then unused.
+        [N, 1, L, C] TILE fp32 (see _conv_users); history / valid_len / history_select are then unused.
         """
         cfg = self.cfg
         n = hyper_input.shape[-2]
