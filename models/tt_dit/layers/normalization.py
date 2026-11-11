@@ -11,6 +11,7 @@ import torch
 
 import ttnn
 
+from ..utils.tensor import shape_tuple
 from .linear import _apply_activation_fn
 from .module import Module, Parameter
 
@@ -437,7 +438,7 @@ class DistributedLayerNorm(Module):
         # A pinned capacity sizes the stats buffer, so every row count up to it shares one; the
         # input's width is in the key because it sets the stats geometry too.
         row_capacity = self.row_capacity
-        stats_key = ("ln", x.shape[-1], row_capacity) if row_capacity is not None else ("ln", tuple(x.shape))
+        stats_key = ("ln", x.shape[-1], row_capacity) if row_capacity is not None else ("ln", shape_tuple(x.shape))
 
         # Fused Welford LayerNorm device op. weight/bias (static or adaLN, bf16 or fp32) are
         # consumed natively in-op — fp32 affine keeps the modulation precision adaLN needs.
