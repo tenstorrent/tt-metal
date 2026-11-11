@@ -35,6 +35,8 @@ constexpr uint32_t h32 = tt::CBIndex::c_7;
 constexpr uint32_t qc = tt::CBIndex::c_8;
 constexpr uint32_t o = tt::CBIndex::c_16;
 constexpr uint32_t h_out = tt::CBIndex::c_17;
+constexpr uint32_t decay_k = tt::CBIndex::c_21;
+constexpr uint32_t decay_q = tt::CBIndex::c_22;
 constexpr uint32_t inv_norm = tt::CBIndex::c_23;
 constexpr uint32_t kh = tt::CBIndex::c_24;
 constexpr uint32_t qh = tt::CBIndex::c_25;
@@ -83,7 +85,8 @@ tt::tt_metal::ProgramDescriptor GdnDecodeProgramFactory::create_descriptor(
     add_cb({cb::h, cb::h32}, 2 * Kt);
     add_cb({cb::o}, 2);
     add_cb({cb::h_out}, 2 * Kt);
-    for (uint32_t idx : {cb::kh, cb::qh, cb::qk, cb::decay, cb::beta_f, cb::bqk, cb::bdelta}) {
+    for (uint32_t idx :
+         {cb::kh, cb::qh, cb::qk, cb::decay, cb::beta_f, cb::bqk, cb::bdelta, cb::decay_k, cb::decay_q}) {
         add_cb({idx}, 1);
     }
     add_cb({cb::sqnorm}, 2);    // q . q, k . k
@@ -92,7 +95,7 @@ tt::tt_metal::ProgramDescriptor GdnDecodeProgramFactory::create_descriptor(
     // Tiles the compute kernel copies or broadcasts into DST go there as fp32; the matmul operands cannot.
     std::vector<UnpackToDestMode> unpack_to_dest_mode(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
     for (uint32_t idx : {cb::v, cb::g, cb::beta, cb::h32, cb::kh, cb::qh, cb::qk, cb::decay, cb::beta_f, cb::bqk,
-                         cb::sqnorm, cb::inv_norm}) {
+                         cb::sqnorm, cb::inv_norm, cb::decay_k, cb::decay_q}) {
         unpack_to_dest_mode[idx] = UnpackToDestMode::UnpackToDestFp32;
     }
 
@@ -132,7 +135,8 @@ tt::tt_metal::ProgramDescriptor GdnDecodeProgramFactory::create_descriptor(
     compute.source_type = KernelDescriptor::SourceType::FILE_PATH;
     compute.core_ranges = all_cores;
     constexpr float l2_norm_eps = 1e-6f;  // same epsilon as l2_norm_ttnn
-    compute.compile_time_args = {Kt, std::bit_cast<uint32_t>(params.scale), std::bit_cast<uint32_t>(l2_norm_eps)};
+    compute.compile_time_args = {
+        Kt, std::bit_cast<uint32_t>(params.scale), std::bit_cast<uint32_t>(l2_norm_eps), Vt};
     compute.config = ComputeConfigDescriptor{
         .math_fidelity = MathFidelity::HiFi4,
         .fp32_dest_acc_en = true,
@@ -153,7 +157,8 @@ tt::tt_metal::ProgramDescriptor GdnDecodeProgramFactory::create_descriptor(
         const uint32_t units = core_group_1.contains(core) ? units_per_core_1 : units_per_core_2;
         reader.emplace_runtime_args(core, {q_buf, k_buf, v_buf, g_buf, beta_buf, h_buf, start_unit, units});
         writer.emplace_runtime_args(core, {o_buf, h_buf, start_unit, units});
-        compute.emplace_runtime_args(core, {units});
+        // first_vt tells compute where in its head the core's range starts, so it knows when a head begins and ends.
+        compute.emplace_runtime_args(core, {units, start_unit % Vt});
         start_unit += units;
     }
 

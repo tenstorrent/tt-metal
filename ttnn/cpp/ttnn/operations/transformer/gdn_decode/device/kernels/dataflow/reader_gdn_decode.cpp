@@ -135,6 +135,9 @@ void kernel_main() {
         const uint32_t vt = u % Vt;
         const uint32_t head_tile = b * Ht + j / 32;  // tile row of [B,1,H,*] that holds head j
         const uint32_t row = j % 32;
+        // q, k, their columns, g and beta belong to the head: read once, at the head's first unit on this core
+        // (vt 0, or wherever the core's range starts); compute keeps them for the head's other units.
+        const bool head_start = u == start_unit || vt == 0;
 
         // State h[b, j, :, vt]: Kt tiles, one per K-row tile. cb_h32 is the same memory, so push it too.
         h_cb.reserve_back(Kt);
@@ -143,34 +146,40 @@ void kernel_main() {
             noc.async_read(h, h_cb, tile_bytes, {.page_id = ((b * H + j) * Kt + kt) * Vt + vt}, {.offset_bytes = kt * tile_bytes});
         }
 
-        q_cb.reserve_back(Kt);
-        read_rows(noc, q, q_cb, head_tile * Kt, Kt, row, tile_bytes);
-        k_cb.reserve_back(Kt);
-        read_rows(noc, k, k_cb, head_tile * Kt, Kt, row, tile_bytes);
+        if (head_start) {
+            q_cb.reserve_back(Kt);
+            read_rows(noc, q, q_cb, head_tile * Kt, Kt, row, tile_bytes);
+            k_cb.reserve_back(Kt);
+            read_rows(noc, k, k_cb, head_tile * Kt, Kt, row, tile_bytes);
+        }
         v_cb.reserve_back(1);
         read_rows(noc, v, v_cb, head_tile * Vt + vt, 1, row, tile_bytes);
         noc.async_read_barrier();
 
-        // k as a column, for the outer product, q . k and k . k.
-        kc_cb.reserve_back(Kt);
-        row_to_column<Kt, tile_bytes>(k_cb, kc_cb);
-        // q as a column, for q . q.
-        qc_cb.reserve_back(Kt);
-        row_to_column<Kt, tile_bytes>(q_cb, qc_cb);
+        if (head_start) {
+            // k as a column, for the outer product, q . k and k . k.
+            kc_cb.reserve_back(Kt);
+            row_to_column<Kt, tile_bytes>(k_cb, kc_cb);
+            // q as a column, for q . q.
+            qc_cb.reserve_back(Kt);
+            row_to_column<Kt, tile_bytes>(q_cb, qc_cb);
 
-        g_cb.reserve_back(1);
-        read_scalar(noc, g, g_cb, head_tile, row);
-        beta_cb.reserve_back(1);
-        read_scalar(noc, beta, beta_cb, head_tile, row);
+            g_cb.reserve_back(1);
+            read_scalar(noc, g, g_cb, head_tile, row);
+            beta_cb.reserve_back(1);
+            read_scalar(noc, beta, beta_cb, head_tile, row);
+        }
 
         h_cb.push_back(Kt);
         h32_cb.push_back(Kt);
-        q_cb.push_back(Kt);
-        k_cb.push_back(Kt);
-        kc_cb.push_back(Kt);
-        qc_cb.push_back(Kt);
+        if (head_start) {
+            q_cb.push_back(Kt);
+            k_cb.push_back(Kt);
+            kc_cb.push_back(Kt);
+            qc_cb.push_back(Kt);
+            g_cb.push_back(1);
+            beta_cb.push_back(1);
+        }
         v_cb.push_back(1);
-        g_cb.push_back(1);
-        beta_cb.push_back(1);
     }
 }
