@@ -12,7 +12,9 @@ serving needs:
 - a prompt ending on a QSA block boundary (no trailing partial block: the running block sum must start from zero);
 - after a split, users prefilled the usual way (prefill_slots) into other slots, one of them in the split user's
   column on another mesh row: whatever the split left in the slots it did not own must not reach them;
-- a split again into a slot whose user decoded before (every state of the old user replaced).
+- a split again into a slot whose user decoded before (every state of the old user replaced);
+- as in serving, every prefill variant (row split included) and every decode trace run at startup: no split or prefill
+  after it compiles a program or captures a trace.
 Hardware only (sparse_sdpa).
 """
 
@@ -62,7 +64,6 @@ def _model(mesh_device):
         prefill_chunk=PREFILL_CHUNK,  # also the split's tokens per row and step
         slot_users=True,
     )
-    model.strict_warm_keys = True  # a program compiled while a decode trace exists fails the test
     return model, hf_model, cfg
 
 
@@ -74,7 +75,18 @@ def test_slot_split_matches_hf(mesh_device):
     model, hf_model, cfg = _model(mesh_device)
     rows, cols = mesh_device.shape
     g = torch.Generator().manual_seed(7)
+    # The serving startup: every prefill variant (row split included), then the decode trace of every QSA width. After
+    # it nothing may compile or capture: the splits of prompts of new lengths below run only programs it ran.
+    print(f"warm-up: prefill {model.warm_up_prefill()}")
     traced = SlotDecodeTrace(model)
+    print(f"warm-up: decode traces {traced.warm_up()}")
+    startup = traced.events()
+    programs = mesh_device.num_program_cache_entries()
+
+    def nothing_new(what):
+        now = mesh_device.num_program_cache_entries()
+        assert now == programs, f"{what}: {now - programs} program(s) compiled after startup"
+        assert traced.events() == startup, f"{what}: {traced.events()} after startup {startup}"
 
     def sequence(length):
         return torch.randint(0, cfg.vocab_size, (length + 3 * DECODE_STEPS,), generator=g)
@@ -105,6 +117,7 @@ def test_slot_split_matches_hf(mesh_device):
     users = {6: (seq1, ref1, n1)}
     decode(users, model.decode_slots, "eager after the split")
     decode(users, traced.decode, "traced after the split")
+    nothing_new("split of 2109 tokens")
 
     # 2. Users prefilled the usual way next to it: slot 10 (row 2, column 2: the split user's column, which the split
     #    wrote on every row) and slot 25 (row 6, column 1). The split user keeps decoding with them.
@@ -116,6 +129,7 @@ def test_slot_split_matches_hf(mesh_device):
         _check(out[s], refs[s][n - 1], f"slot {s} prefill_slots {n} after a split")
         users[s] = (seqs[s], refs[s], n)
     decode(users, traced.decode, "three users after a split")
+    nothing_new("slot prefills after a split")
 
     # 3. A split again into slot 6, now a prompt that ends on a QSA block boundary (no partial block), replacing the
     #    old user; then it decodes alone.
@@ -127,6 +141,7 @@ def test_slot_split_matches_hf(mesh_device):
     out = model.prefill_slot_split(6, seq3[:n3])
     _check(out, ref3[n3 - 1], f"slot 6 split prefill {n3} (block boundary, slot reused)")
     decode({6: (seq3, ref3, n3)}, traced.decode, "traced after the second split")
+    nothing_new("second split of 3072 tokens")
     traced.release()
 
 

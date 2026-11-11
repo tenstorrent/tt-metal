@@ -376,7 +376,7 @@ def run_matrix(a, mesh, generator, tokenizer, out, rows, n_layers):
                     out.add({**config, "status": "unsupported", "reason": reason})
                     print(f"[skip] isl={isl} batch={users} trace={trace}: {reason}", flush=True)
                     continue
-                # Decode traces are captured on the first decode step of each QSA width (in the warm-up) and kept.
+                # With trace on, the startup (generator.warm_up) captured the decode trace of every QSA width.
                 generator.trace = trace == "on"
                 print(f"[run] isl={isl} batch={users} trace={trace} ({a.warmup} warm-up, {a.reps} reps)", flush=True)
                 if case is not None:
@@ -409,8 +409,8 @@ def run_matrix(a, mesh, generator, tokenizer, out, rows, n_layers):
                         flush=True,
                     )
                 events.append(trace_events(generator))
-                # Captures and releases of the decode traces: in the warm-up (expected, one capture per QSA width) and
-                # in the timed reps (each one a capture inside a measured step).
+                # Captures and releases of the decode traces after startup: in the warm-up and in the timed reps (each
+                # one a capture inside a measured step). Both 0 when the startup warmed everything.
                 config["trace_events"] = {
                     f"{phase}_{k}": events[i + 1][k] - events[i][k]
                     for i, phase in enumerate(("warmup", "timed"))
@@ -629,6 +629,19 @@ def main(argv=None):
         )
         out.flush()
         print(f"model: {model.n_layers}/{full_layers} layers, loaded in {load_s:.1f} s")
+        if "on" in a.trace and not (a.count_ops or a.profile):
+            # The serving startup of a traced decode: every prefill variant up to --max-seq-len, then the trace of
+            # every QSA width; afterwards nothing compiles or captures (trace events stay 0 in warm-up and reps).
+            report = generator.warm_up()
+            out.results.update(startup=report, memory_after_startup=memory(mesh))
+            out.flush()
+            decode = report["decode"]
+            print(
+                f"startup: {report['seconds']:.1f} s (prefill variants {report['prefill']['seconds']:.1f} s, "
+                f"decode traces of widths {decode['widths']} {decode['seconds']:.1f} s, "
+                f"{sum(decode['trace_bytes'].values()) / 2**20:.1f} MiB of traces)",
+                flush=True,
+            )
         if a.count_ops:
             run_count_ops(a, generator, tokenizer, out, rows, model.n_layers)
         elif a.profile:

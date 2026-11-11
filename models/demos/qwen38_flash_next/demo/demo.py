@@ -12,6 +12,10 @@ slot_users, tt/generator.py): each prompt is its own user on its own chip, of an
 together with the others and decoded at its own position; a user that reaches an EOS stops. Every prompt + generated
 tokens must fit --max-seq-len (default 2048; above 2048 tokens the attention layers run QSA sparse attention; beyond
 262,144 the YaRN QWEN38_HF_OVERRIDES). The first run converts the weights and caches them under the model cache path.
+
+Decode replays captured traces, as the vLLM server does: before generating, generator.warm_up() compiles every prefill
+variant and captures the decode trace of every QSA width (reported as the startup time, not as prefill). --no-trace
+decodes op by op instead, for debugging.
 """
 
 import argparse
@@ -39,6 +43,7 @@ def parse_args():
     p.add_argument("--max-new-tokens", type=int, default=64)
     p.add_argument("--n-layers", type=int, default=None, help="first n decoder layers only (default: all 48)")
     p.add_argument("--no-cache", action="store_true", help="do not read or write the device-weight cache")
+    p.add_argument("--no-trace", action="store_true", help="decode op by op instead of replaying captured traces")
     p.add_argument(
         "--max-seq-len",
         type=int,
@@ -103,6 +108,13 @@ def main():
                 raise SystemExit(
                     f"prompt {i} ({t.numel()} tokens) + {args.max_new_tokens} new tokens > {args.max_seq_len}"
                 )
+        if not args.no_trace:
+            generator.trace = True
+            startup = generator.warm_up()
+            print(
+                f"Startup in {startup['seconds']:.1f} s: prefill variants compiled, decode traces of QSA widths "
+                f"{startup['decode']['widths']} captured"
+            )
 
         result = generator.generate(tokens, args.max_new_tokens)
 
@@ -118,7 +130,8 @@ def main():
         if steps:
             generated = sum(len(result.row(i)) for i in range(len(tokens)))
             print(
-                f"decode {steps} steps: {result.decode_s / steps * 1000:.1f} ms/step, "
+                f"decode {steps} steps ({'traced' if generator.trace else 'op by op'}): "
+                f"{result.decode_s / steps * 1000:.1f} ms/step, "
                 f"{generated / (result.prefill_s + result.decode_s):.2f} generated tok/s over {len(tokens)} users"
             )
         if steps + 1 < args.max_new_tokens:

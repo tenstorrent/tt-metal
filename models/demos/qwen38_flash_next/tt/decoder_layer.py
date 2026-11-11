@@ -413,11 +413,15 @@ class Qwen38FlashNextDecoderLayer:
             ttnn.deallocate(halo)
             return halos[-1]
 
-        # In the last step, next_history = the L conv inputs before position last_valid of each row's chunk; the row
-        # holding the prompt's last token has the decode history.
-        valid = step.last_valid if step.is_last else None
+        # In the last step, next_history = the L conv inputs before position last_valid of each row's chunk (picked by a
+        # one-hot input, so the program does not depend on where the prompt ends); the row holding the prompt's last
+        # token has the decode history.
+        select = None
+        if step.is_last:
+            L = self.ple.cfg.history_len
+            select = step.window_select(L, L + step.chunk, step.last_valid)
         injection, next_history = self.ple.forward(
-            hyper_input=h, ngram_embeddings=emb, history=history, valid_len=valid
+            hyper_input=h, ngram_embeddings=emb, history=history, history_select=select
         )
         ttnn.deallocate(emb)
         for t in halos:
@@ -430,7 +434,7 @@ class Qwen38FlashNextDecoderLayer:
                 if next_history.layout == ttnn.TILE_LAYOUT
                 else ttnn.to_layout(next_history, ttnn.TILE_LAYOUT)
             )
-            picked = split.from_row(window, step.last_row)
+            picked = split.select_row(window, step.last_row_weights(window.dtype))
             if window is not next_history:
                 ttnn.deallocate(window)
             if getattr(self.ple, "use_tiled_conv", False):

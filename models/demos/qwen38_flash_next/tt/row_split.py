@@ -41,6 +41,11 @@ import ttnn
 # Token alignment of a row's chunk: the GDN prefill chunk and the indexer's cache tiles (ratio * TILE_SIZE).
 ROW_ALIGN = 128
 
+# One-hot row selection (RowSplitStep.window_select): exact on bf16 inputs (fp32 accumulation, full fidelity).
+SELECT_COMPUTE = ttnn.types.BlackholeComputeKernelConfig(
+    math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
+)
+
 
 def _round_up(x, m):
     return -(-x // m) * m
@@ -187,6 +192,40 @@ class RowSplitStep:
             self._cache[key] = self.keep(make())
         return self._cache[key]
 
+    # Where the prompt ends (last_row, last_valid) reaches the device only through the inputs below, never through an
+    # op's shape or slice bounds: the programs of a step depend on its plan alone (Qwen38FlashNextModel.ensure_warm),
+    # so a prompt of a length never seen runs no new program.
+    def window_select(self, k, total, first, rank=4):
+        """bf16 one-hot [1, .., 1, k, total] of this rank (replicated): row i picks entry first + i of a [.., total, ..]
+        tensor (RowSplitMesh.select_rows, exact on bf16). first: an int (host)."""
+        assert 0 <= first and first + k <= total, f"rows {first} .. {first + k} of {total}"
+
+        def make():
+            sel = torch.zeros(k, total)
+            sel[torch.arange(k), first + torch.arange(k)] = 1.0
+            return self.mesh_split.put_replicated(sel.reshape((1,) * (rank - 2) + (k, total)), ttnn.bfloat16)
+
+        return self.cached(("window_select", k, total, first, rank), make)
+
+    def last_row_weights(self, dtype):
+        """[1, 1, 1, 1] per row index j (replicated): 1 for the row holding the prompt's last token, 0 for the others
+        (RowSplitMesh.select_row; last step only)."""
+
+        def make(j):
+            return self.mesh_split.put_replicated(torch.full((1, 1, 1, 1), float(j == self.last_row)), dtype)
+
+        return [self.cached(("last_row_weight", j, dtype), lambda j=j: make(j)) for j in range(self.rows)]
+
+    def start_positions(self):
+        """uint32 [1, 1, 1, 1] on every chip: the step's first position (SparseKVCache.write_at, so the KV write's
+        program does not depend on where the step starts)."""
+        return self.cached(
+            "start_positions",
+            lambda: self.mesh_split.put_replicated(
+                torch.full((1, 1, 1, 1), self.start, dtype=torch.int32), ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
+            ),
+        )
+
     def token_mask(self):
         """fp32 [1, chunk, 1] per row: 1 on real tokens, 0 on padding (None when the step has no padding)."""
         if not self.padded:
@@ -226,6 +265,17 @@ class RowSplitMesh:
             device=self.mesh,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, None)),
+        )
+
+    def put_replicated(self, host, dtype, layout=ttnn.TILE_LAYOUT):
+        """host tensor -> the same on every chip."""
+        return ttnn.from_torch(
+            host,
+            dtype=dtype,
+            layout=layout,
+            device=self.mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
         )
 
     def identity_state(self, heads, dim):
@@ -301,3 +351,27 @@ class RowSplitMesh:
         out = self.entry(gathered, r)
         ttnn.deallocate(gathered)
         return out
+
+    def select_row(self, x, weights):
+        """As from_row, with the row chosen by device weights (RowSplitStep.last_row_weights) rather than by the slice
+        bounds: the same programs whichever row it is. Exact (x * 1 and x * 0, then sums with zeros)."""
+        gathered = self.gather_rows(x, dim=1)
+        out = None
+        for j, w in enumerate(weights):
+            e = self.entry(gathered, j)
+            term = ttnn.multiply(e, w, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            ttnn.deallocate(e)
+            if out is None:
+                out = term
+            else:
+                total = ttnn.add(out, term, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                ttnn.deallocate(out)
+                ttnn.deallocate(term)
+                out = total
+        ttnn.deallocate(gathered)
+        return out
+
+    @staticmethod
+    def select_rows(sel, x):
+        """sel [.., k, M] one-hot (RowSplitStep.window_select) @ x [.., M, W] -> [.., k, W], exact on bf16."""
+        return ttnn.matmul(sel, x, compute_kernel_config=SELECT_COMPUTE, memory_config=ttnn.DRAM_MEMORY_CONFIG)

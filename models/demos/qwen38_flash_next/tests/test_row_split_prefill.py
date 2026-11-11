@@ -236,7 +236,8 @@ def _split_model(log, fail_step=None, end_fails=()):
     model = _SelectorModel(budget=2048, slots=SlotTable(ROWS, 4))
     model._check_tokens = lambda tokens, what: None
     model.layers = [_SplitLayer(log, i, end_fails=i in end_fails) for i in range(3)]
-    model.ensure_warm = lambda keys: None
+    model.ensure_warm = lambda keys: set(keys)
+    model._mark_warm = lambda keys: None
     model._program_count = lambda: None
     model._check_no_new_programs = lambda before, what: None
     model._split_programs = lambda steps, n, c: set()
