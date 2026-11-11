@@ -36,7 +36,6 @@ page copy (update_padded_kv_cache direct_offset) whose offset is a runtime argum
 rewrite of the other users' rows.
 """
 
-import os
 from contextlib import contextmanager
 
 import torch
@@ -47,6 +46,7 @@ from models.demos.blackhole.qwen36.tt.gdn import fused_chunk
 from models.demos.blackhole.qwen36.tt.gdn import tp as qwen36_gdn
 from models.demos.blackhole.qwen36.tt.gdn.tp import TPGatedDeltaNet
 from models.demos.qwen38_flash_next.tt.row_split import ROW_ALIGN
+from models.demos.qwen38_flash_next.tt.run_config import GDN_STATE_BF16_ENV, gdn_state_bf16
 from models.demos.qwen38_flash_next.tt.slots import per_chip
 
 # Row-split prefill scan: fp32 state matmuls, fp32 accumulation.
@@ -56,12 +56,10 @@ _SCAN_COMPUTE = ttnn.types.BlackholeComputeKernelConfig(
 
 
 # Set to "1": the GDN recurrent state in bf16 instead of fp32 (qwen36's switch, read by its TPGatedDeltaNet too).
-GDN_STATE_BF16_ENV = "QWEN35_GDN_STATE_BF16"
-
-
 def gdn_state_dtype():
-    """The dtype of the GDN recurrent state: fp32, or bf16 with GDN_STATE_BF16_ENV=1. The row-split prefill needs fp32."""
-    return ttnn.bfloat16 if os.environ.get(GDN_STATE_BF16_ENV) == "1" else ttnn.float32
+    """The dtype of the GDN recurrent state: fp32, or bf16 with GDN_STATE_BF16_ENV=1 (tt/run_config.py). The row-split
+    prefill needs fp32."""
+    return ttnn.bfloat16 if gdn_state_bf16() else ttnn.float32
 
 
 def softplus_add_fp32(a, bias):
@@ -80,8 +78,10 @@ def _fp32_g_gate():
 
 
 class Qwen38GatedDeltaNet(TPGatedDeltaNet):
-    def __init__(self, mesh, args, tw, tt_ccl):
+    def __init__(self, mesh, args, tw, tt_ccl, decode_fused=False):
         super().__init__(mesh, args, tw, tt_ccl)
+        # Decode recurrence through the fused ttnn.transformer.gdn_decode op instead of the ttnn op chain.
+        self.decode_fused = decode_fused
         dt_bias = self.tw["dt_bias"]
         self.tw["dt_bias"] = ttnn.typecast(dt_bias, ttnn.float32)
         ttnn.deallocate(dt_bias)

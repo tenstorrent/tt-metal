@@ -378,6 +378,7 @@ def run_matrix(a, mesh, generator, tokenizer, out, rows, n_layers):
                     continue
                 # With trace on, the startup (generator.warm_up) captured the decode trace of every QSA width.
                 generator.trace = trace == "on"
+                config["active_config"] = generator.active_config()
                 print(f"[run] isl={isl} batch={users} trace={trace} ({a.warmup} warm-up, {a.reps} reps)", flush=True)
                 if case is not None:
                     guard_case = {**case, "input_ids": case["input_ids"][:users]}
@@ -418,6 +419,9 @@ def run_matrix(a, mesh, generator, tokenizer, out, rows, n_layers):
                 }
                 if generator.trace:
                     print(f"  trace events: {config['trace_events']}", flush=True)
+                # The prefill path the generator took, as the server would: "row split" for one long prompt.
+                config["prefill_path"] = generator.last_prefill_path
+                print(f"  prefill path: {config['prefill_path']}", flush=True)
                 config.update(
                     status="ok",
                     metrics={k: stats.summarize([r.get(k) for r in runs]) for k in (*METRICS, "decode_step_p90_ms")},
@@ -494,6 +498,7 @@ def run_profile(a, mesh, generator, tokenizer, out, rows):
             "isl": isl,
             "batch": a.profile_batch,
             "trace": a.trace[0],
+            "active_config": generator.active_config(),
             "n_layers": model.n_layers,
             "full_layers": model.args.hf_config.get_text_config().num_hidden_layers,
             "note": note,
@@ -626,6 +631,7 @@ def main(argv=None):
             reps=a.reps,
             golden=str(a.golden) if a.golden else None,
             min_pcc=a.min_pcc,
+            run_config=model.args.run_config.as_dict(),
         )
         out.flush()
         print(f"model: {model.n_layers}/{full_layers} layers, loaded in {load_s:.1f} s")

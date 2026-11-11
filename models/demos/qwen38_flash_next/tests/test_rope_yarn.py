@@ -184,13 +184,23 @@ def _served_hf_config(checkpoint, rope_parameters):
     return hf_config
 
 
-def test_model_args_default_rope_from_config_json(model_args):
+def test_model_args_default_to_the_served_yarn(model_args):
+    """Without vLLM and without QWEN38_HF_OVERRIDES: the model card's YaRN the server runs (tt/run_config.py)."""
+    args = model_args(mesh_device=None, max_seq_len=ONE_M)
+    assert args.rope_parameters_source == "run_config"
+    assert args.rope.rope_type == "yarn" and args.rope.factor == 4.0 and args.rope.correction_range == (14, 22)
+    assert abs(args.rope_attention_scaling - YARN_MSCALE) < 1e-12
+
+
+def test_model_args_plain_rope_from_config_json(model_args, monkeypatch):
+    monkeypatch.setenv(HF_OVERRIDES_ENV, "none")
     args = model_args(mesh_device=None)
     assert args.rope_parameters_source == "config.json"
     assert args.rope.rope_type == "default" and args.rope_attention_scaling == 1.0
 
 
-def test_model_args_1m_without_yarn_raises(model_args, expect_error):
+def test_model_args_1m_without_yarn_raises(model_args, monkeypatch, expect_error):
+    monkeypatch.setenv(HF_OVERRIDES_ENV, "none")
     with expect_error(ValueError, "max_seq_len 1048576 > 262144 positions of default RoPE"):
         model_args(mesh_device=None, max_seq_len=ONE_M)
 
@@ -231,4 +241,6 @@ def test_env_override_merges_into_checkpoint_parameters(monkeypatch):
     monkeypatch.setenv(HF_OVERRIDES_ENV, json.dumps({"text_config": {"rope_parameters": {"rope_type": "yarn"}}}))
     assert rope_module.rope_parameters_from_env(base) == {**base, "rope_type": "yarn"}
     monkeypatch.delenv(HF_OVERRIDES_ENV)
+    assert rope_module.rope_parameters_from_env(base) is None  # only an explicit override is checked against vLLM's
+    monkeypatch.setenv(HF_OVERRIDES_ENV, "none")
     assert rope_module.rope_parameters_from_env(base) is None
