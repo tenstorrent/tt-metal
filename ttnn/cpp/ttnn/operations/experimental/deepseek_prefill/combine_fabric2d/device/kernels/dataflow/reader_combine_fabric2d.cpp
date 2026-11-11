@@ -252,6 +252,24 @@ struct Untilized {
         }
     }
 
+    // The release half of take(): hand back every batch before `page`'s, as take() would before waiting.
+    void release_before(const ::cmbf2d::GroupWalk& walk, uint32_t page) {
+        const uint32_t batch = expert_base + walk.batch_of(page);
+        if (batch != open) {
+            release_through(batch);
+        }
+    }
+
+    // Whether take(walk, page) would return without waiting: `page`'s batch is open or already staged.
+    bool staged(const ::cmbf2d::GroupWalk& walk, uint32_t page) {
+        const uint32_t batch = expert_base + walk.batch_of(page);
+        if (batch == open) {
+            return true;
+        }
+        invalidate_l1_cache();
+        return *produced_by(owner(batch)) >= batch / ct.num_untilizers + 1;
+    }
+
     // Where `page`'s row sits, blocking until the batch holding it has been staged. Hands back everything
     // before it FIRST: the producer reuses those slots to build this one, so holding them back would be
     // waiting on a core that is waiting on us.
@@ -510,6 +528,29 @@ struct Reader {
         credit_upstream(v, k);
     }
 
+    // Wait until the untilizer has staged the rows of pages `page_at(0 .. n - 1)` (a batch about to be issued),
+    // doing channel work meanwhile. take() itself only spins, and a reader spinning there moves no channel and
+    // returns no credit: its upstream chip then stalls on that channel, and since a group's untilizer only
+    // frees a slot once BOTH link readers of the direction have passed it, readers of alternating links on
+    // successive chips can wait on each other around the whole ring (layer 2 of the model, hang with 2 links
+    // and small channels). Called with nothing claimed: between batches, where serve_one_channel is safe.
+    // n <= ct.batch pages span at most two untilizer batches, and the second needs only batches before the
+    // first released (the ring holds two per untilizer), so waiting for all of them cannot itself block.
+    template <typename PageAt>
+    void await_sources(uint32_t n, PageAt page_at) {
+#if TILE
+        untilized.release_before(walk, page_at(0));
+        for (uint32_t j = 0; j < n; j++) {
+            while (!untilized.staged(walk, page_at(j))) {
+                if (!serve_one_channel()) {
+                    flush_publish();
+                    flush_credits();
+                }
+            }
+        }
+#endif
+    }
+
     // Issues one token's read and fills its metadata but does NOT barrier or announce it: the caller does
     // both once per batch, so several reads are in flight together.
     void issue_token(uint32_t dst_chip_id, uint32_t own_vc, uint32_t in_page, uint32_t pad) {
@@ -559,6 +600,7 @@ struct Reader {
         walk_pages(lo, hi, [&](uint32_t base, uint32_t n) {
             for (uint32_t q = 0; q < n;) {
                 uint32_t k = (n - q) > ct.batch ? ct.batch : (n - q);
+                await_sources(k, [&](uint32_t j) { return base + pad_at(n, q + j); });
                 if (own_vc != ::cmbf2d::VC_NONE) {
                     k = reserve_downstream(own_vc, k);
                 }
@@ -681,12 +723,11 @@ struct Reader {
     // alike — before the next one starts; that costs some overlap with the fabric work still draining, and
     // whether these copies belong on separate cores entirely is a stage-3 question.
     void run_local_phase(uint32_t local_expert) {
-        // One slot serves as the staging buffer for the whole phase, and is deliberately NEVER published:
-        // the sender must not see these tokens, or it would send them over the fabric as well. Slot
-        // `published % num_l1_slots` is the next one the sender has yet to be told about, so it is ours to
-        // scribble in; claim_slot() is still what proves at least one slot is free before we take it, and
-        // `published` does not move during this phase so it stays free. The CMD_END slot below reclaims it.
-        const uint32_t slot_addr = slot_addr_of(claim_slot());
+        // Each token is staged through one ring slot that is deliberately NEVER published: the sender must not
+        // see these tokens, or it would send them over the fabric as well. claim_slot() proves a slot is free
+        // and hands us the next unannounced one; nothing is published while we hold it, and it is handed back
+        // right after the token's write. It is claimed per token, after the token's rows are staged
+        // (await_sources), because that wait does channel work, which claims and publishes slots itself.
         const uint32_t e = expert_of(ctl, ct.my_dg_index, local_expert);
         const uint32_t begin = ctl.run_begin(ct.my_dg_index, e);
         const uint32_t n = ctl.run_end(ct.my_dg_index, e) - begin;
@@ -699,6 +740,8 @@ struct Reader {
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_pads_addr + pad * ::cmbf2d::META_PAD_STRIDE);
                 const uint32_t out_page = meta[1] * ct.num_experts_per_tok + meta[2];
                 const uint64_t out_addr = dram.out.get_noc_addr(out_page);
+                await_sources(1, [&](uint32_t) { return base + pad; });
+                const uint32_t slot_addr = slot_addr_of(claim_slot());
                 noc_async_read(token_source(base + pad), slot_addr, ct.token_size_bytes);
                 noc_async_read_barrier();
                 noc_async_write(slot_addr, out_addr, ct.token_size_bytes);
@@ -706,9 +749,9 @@ struct Reader {
                 // has read it out. Overlapping these needs several buffers in flight, tracked separately
                 // from the sender's ring accounting.
                 noc_async_write_barrier();
+                claimed--;  // hand the staging slot back; nothing was ever announced for it
             }
         });
-        claimed--;  // hand the staging slot back; nothing was ever announced for it
     }
 
     // Tokens the upstream chip on this stream writes straight into OUR output over the whole launch. Every
