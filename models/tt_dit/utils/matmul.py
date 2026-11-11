@@ -779,6 +779,9 @@ def _row_independent_matmul_config(
     return _row_independent_config_cache[key]
 
 
+_matmul_config_cache: dict[tuple, ttnn.MinimalMatmulConfig] = {}
+
+
 def get_matmul_config(
     M: int,
     K: int,
@@ -792,6 +795,10 @@ def get_matmul_config(
 ) -> ttnn.MinimalMatmulConfig:
     """Get the matmul config for the given shape and core grid, see `_compute_matmul_config`.
 
+    The result depends only on the arguments and the static tables, and every matmul of every
+    forward pass asks again, so it is cached. An exact table miss otherwise scans the whole grid
+    table (`_same_m_per_core_match`) on every call.
+
     `row_independent` is for a matmul whose row count follows the input size: it returns the
     shape's one config for every M on the mesh of `mesh_shape` (`_ROW_INDEPENDENT_CONFIGS`), so the
     op compiles one program, and takes precedence over `default_block_size`, `use_heuristic` and
@@ -801,7 +808,14 @@ def get_matmul_config(
         config = _row_independent_matmul_config(K, N, core_grid, mesh_shape)
         if config is not None:
             return config
-    return _compute_matmul_config(M, K, N, core_grid, default_block_size, use_heuristic, num_k_shards)
+    grid = None if core_grid is None else (getattr(core_grid, "x", None), getattr(core_grid, "y", None))
+    block = None if default_block_size is None else tuple(default_block_size)
+    key = (M, K, N, grid, block, use_heuristic, num_k_shards)
+    config = _matmul_config_cache.get(key)
+    if config is None:
+        config = _compute_matmul_config(M, K, N, core_grid, default_block_size, use_heuristic, num_k_shards)
+        _matmul_config_cache[key] = config
+    return config
 
 
 def _compute_matmul_config(M, K, N, core_grid, default_block_size=None, use_heuristic=False, num_k_shards=-1):
