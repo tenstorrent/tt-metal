@@ -40,6 +40,7 @@ import ttnn
 from models.demos.blackhole.qwen36.tt.tp_common import tp_mapper
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
 from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecoderLayer
+from models.demos.qwen38_flash_next.tt.gdn import gdn_state_dtype
 from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection, expand_streams
 from models.demos.qwen38_flash_next.tt.ngram_embedding import NGramConfig, Qwen38NGramEmbedding
 from models.demos.qwen38_flash_next.tt.row_split import (
@@ -123,6 +124,11 @@ class Qwen38FlashNextModel:
         layers (default: the model's; tests lower the budget). prefill_chunk: tokens per prefill pass and user (a
         multiple of PREFILL_CHUNK; default PREFILL_CHUNK_TOKENS, SLOT_PREFILL_CHUNK_TOKENS with slot_users).
         slot_users: one user per chip (prefill_slots / decode_slots, tt/slots.py) instead of one per mesh row."""
+        # The row-split prefill's most tokens per row and step: prefill_chunk when given, else PREFILL_CHUNK_TOKENS in
+        # both layouts (its time follows the number of steps, so the one-user-per-chip default of 1024 would cost more).
+        self.split_chunk = PREFILL_CHUNK_TOKENS if prefill_chunk is None else prefill_chunk
+        # The row-split prefill's scan needs the fp32 GDN state; with bf16 (gdn.GDN_STATE_BF16_ENV) split_fits is False.
+        self.split_state_fp32 = gdn_state_dtype() == ttnn.float32
         if prefill_chunk is None:
             prefill_chunk = SLOT_PREFILL_CHUNK_TOKENS if slot_users else PREFILL_CHUNK_TOKENS
         assert prefill_chunk > 0 and prefill_chunk % PREFILL_CHUNK == 0, f"prefill_chunk {prefill_chunk}"
@@ -526,14 +532,16 @@ class Qwen38FlashNextModel:
         return attention[0].indexer.cfg.budget if attention else None
 
     def split_fits(self, n):
-        """Whether an n-token prompt can take the row-split prefill (row_split.row_split_fits): the QSA budget is a
-        multiple of rows * 128 tokens, and the last step, padded to rows * 128-token chunks, ends inside max_seq_len.
-        Otherwise prefill_one_prompt takes the copied prefill."""
-        return row_split_fits(n, self.rows, self.prefill_chunk, self.args.max_seq_len, dense_limit=self._qsa_budget())
+        """Whether an n-token prompt can take the row-split prefill (row_split.row_split_fits): the GDN state is fp32,
+        the QSA budget is a multiple of rows * 128 tokens, and the last step, padded to rows * 128-token chunks, ends
+        inside max_seq_len. Otherwise prefill_one_prompt takes the copied prefill, and the vLLM class prefill_slots."""
+        return self.split_state_fp32 and row_split_fits(
+            n, self.rows, self.split_chunk, self.args.max_seq_len, dense_limit=self._qsa_budget()
+        )
 
     def _row_split_plan(self, n):
         """The row-split steps of an n-token prompt (row_split.plan_row_split with this model's QSA budget)."""
-        return plan_row_split(n, self.rows, self.prefill_chunk, dense_limit=self._qsa_budget())
+        return plan_row_split(n, self.rows, self.split_chunk, dense_limit=self._qsa_budget())
 
     def prefill_copied(self, tokens):
         """Prefill ONE prompt with a copy on every mesh row (prefill(), right-padded to a multiple of PREFILL_CHUNK)
@@ -569,25 +577,111 @@ class Qwen38FlashNextModel:
             end <= self.args.max_seq_len
         ), f"row-split prefill to {end} positions > max_seq_len {self.args.max_seq_len}"
         assert n < self.args.max_seq_len, f"prompt length {n} >= max_seq_len {self.args.max_seq_len}"
+        self.reset_state()
+        logits = self._run_row_split(tokens, steps)
+        self.position = n
+        return logits
+
+    def prefill_slot_split(self, slot, tokens):
+        """Prefill ONE new user into `slot` (one user per chip, tt/slots.py) with the row split: every mesh row
+        computes 1/rows of the prompt (as prefill_row_split), and the user's state ends in its slot (the KV and QSA
+        caches of its chip, its GDN state, PLE conv history and n-gram context), so decode_slots continues it.
+        tokens: host ids [n] -> host logits [vocab] of the prompt's last token.
+
+        The split runs on every chip: it overwrites every chip's attention caches and the GDN / PLE state of the user's
+        column on every mesh row. So no other slot may be in use: a live user in another slot is refused (ValueError,
+        before any state changes); free the slots of finished users first (Qwen38FlashNextForCausalLM frees the slots
+        vLLM no longer holds). A live user in `slot` itself is replaced."""
+        table = self.slots
+        assert table is not None, "prefill_slot_split needs slot_users=True"
+        tokens = torch.as_tensor(tokens, dtype=torch.long).reshape(-1)
+        self._check_tokens(tokens, f"prefill_slot_split slot {slot}")
+        n = tokens.numel()
+        assert 0 < n < self.args.max_seq_len, f"slot {slot}: prompt of {n} tokens"
+        # Before any state changes: a prompt the split cannot take must leave every slot as it was.
+        if not self.split_fits(n):
+            raise ValueError(
+                f"slot {slot}: a {n}-token prompt cannot take the row split (split_fits); use prefill_slots"
+            )
+        in_use = [s for s in range(table.n_slots) if s != slot and bool(table.live[table.chip(s)])]
+        if in_use:
+            raise ValueError(
+                f"slot {slot}: the row split overwrites every chip's state, but slots {in_use} hold live users; free "
+                f"them first"
+            )
+        steps = self._row_split_plan(n)
+        r, c = table.chip(slot)
+        # Before anything of the prefill runs (begin_slot_split included).
+        self.ensure_warm(self._split_programs(steps, n, c))
+        programs = self._program_count()
+        table.start([slot])
+        begun = []
+        try:
+            for layer in self.layers:
+                begun.append(layer)
+                layer.begin_slot_split(c)
+            logits = self._run_row_split(tokens, steps)
+        except BaseException:
+            # The original error is the one raised; a cleanup failure is only logged. The slot never holds a user.
+            for err in self._end_slot_split(begun, c, completed=False):
+                logger.error(f"prefill_slot_split slot {slot}: cleanup after the failed split also failed: {err!r}")
+            table.free(slot)
+            raise
+        errors = self._end_slot_split(begun, c, completed=True)
+        if errors:
+            table.free(slot)
+            raise errors[0]
+        table.position[r, c] = n
+        self._check_no_new_programs(programs, "prefill_slot_split")
+        return logits
+
+    @staticmethod
+    def _end_slot_split(layers, c, completed):
+        """end_slot_split on every layer, each on its own (one failing does not stop the others) -> their errors."""
+        errors = []
+        for layer in layers:
+            try:
+                layer.end_slot_split(c, completed=completed)
+            except Exception as err:  # noqa: BLE001 - collected, raised or logged by the caller
+                errors.append(err)
+        return errors
+
+    def _split_programs(self, steps, n, c):
+        """Warm keys (ensure_warm) of a prefill_slot_split: the per-step ops differ by the step's plan (start, chunk, dense
+        or sparse) and, in the last step, by where the prompt ends (last row and token); the slot hooks by the column.
+        """
+        keys = {("split_slot", c)}
+        for i, plan in enumerate(steps):
+            last = i == len(steps) - 1
+            keys.add(("split", plan.start, plan.chunk, i == 0, (n - plan.start) if last else None))
+        return keys
+
+    def _run_row_split(self, tokens, steps):
+        """The steps of a row-split prefill of tokens [n] from a fresh state -> host logits [vocab] of the last token."""
+        n = tokens.numel()
         if self._row_split is None:
             self._row_split = RowSplitMesh(self.mesh)
-        self.reset_state()
         logits = None
-        for i, plan in enumerate(steps):
-            step = RowSplitStep(self._row_split, plan, n, is_first=i == 0, is_last=i == len(steps) - 1, tokens=tokens)
-            try:
-                h = self._prefill_split_step(step)
-                if step.is_last:
-                    v = step.last_valid
-                    last = ttnn.slice(h, (0, 0, v - 1, 0), (1, 1, v, h.shape[-1]))
-                    ttnn.deallocate(h)
-                    logits = self._logits(last)[step.last_row, -1]  # [rows, 1, vocab] -> the last token's row
-                    ttnn.deallocate(last)
-                else:
-                    ttnn.deallocate(h)
-            finally:
-                step.close()
-        self.position = n
+        try:
+            for i, plan in enumerate(steps):
+                step = RowSplitStep(
+                    self._row_split, plan, n, is_first=i == 0, is_last=i == len(steps) - 1, tokens=tokens
+                )
+                try:
+                    h = self._prefill_split_step(step)
+                    if step.is_last:
+                        v = step.last_valid
+                        last = ttnn.slice(h, (0, 0, v - 1, 0), (1, 1, v, h.shape[-1]))
+                        ttnn.deallocate(h)
+                        logits = self._logits(last)[step.last_row, -1]  # [rows, 1, vocab] -> the last token's row
+                        ttnn.deallocate(last)
+                    else:
+                        ttnn.deallocate(h)
+                finally:
+                    step.close()
+        finally:
+            # As prefill_slots: a decode trace replayed after the split may overwrite what the indexers keep.
+            _free_prefill_caches([layer.attention for layer in self.layers if not layer.is_linear])
         return logits
 
     def _prefill_split_step(self, step):
