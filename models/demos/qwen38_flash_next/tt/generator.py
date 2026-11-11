@@ -11,6 +11,10 @@ its row's GDN / PLE state for its column.
 Greedy sampling on the host. With trace set, decode replays captured traces (tt/slot_trace.py): warm_up compiles every
 prefill variant and captures every QSA width's trace before the first batch (prefill_forward runs it if nobody did),
 and the traces stay captured across batches.
+
+A batch of one prompt longer than split_min_tokens takes the row split (prefill_slot_split: every mesh row computes
+1/8 of it), as the vLLM server does for a request alone (row_split.takes_row_split, QWEN38_ROW_SPLIT and
+QWEN38_SPLIT_MIN_TOKENS in tt/run_config.py), so the bench measures the server's prefill path.
 """
 
 import time
@@ -20,7 +24,8 @@ import torch
 
 from models.demos.qwen38_flash_next.tt.model import Qwen38FlashNextModel
 from models.demos.qwen38_flash_next.tt.model_config import Qwen38FlashNextModelArgs
-from models.demos.qwen38_flash_next.tt.run_config import log_active_config
+from models.demos.qwen38_flash_next.tt.row_split import row_split_mode, takes_row_split
+from models.demos.qwen38_flash_next.tt.run_config import RunConfig, active_config, log_active_config, with_extra
 from models.demos.qwen38_flash_next.tt.slot_trace import SlotDecodeTrace
 
 
@@ -65,6 +70,11 @@ class Qwen38FlashNextGenerator:
         self.trace = False  # decode on captured traces (tt/slot_trace.py)
         self._decode_trace = None
         self.warm_up_report = None  # what warm_up did and how long it took
+        # The row split of a single long prompt, as the vLLM wrapper takes it (tt/run_config.py, row_split.py).
+        run_config = getattr(getattr(model, "args", None), "run_config", None) or RunConfig.from_env()
+        self.row_split = run_config.row_split
+        self.split_min_tokens = run_config.split_min_tokens
+        self.last_prefill_path = None  # "row split" or "slots": how the last prefill_forward ran
 
     @classmethod
     def from_pretrained(cls, mesh, n_layers=None, max_seq_len=2048, use_cache=True):
@@ -95,17 +105,34 @@ class Qwen38FlashNextGenerator:
         self.warm_up_report = report
         return report
 
+    def _config_extra(self):
+        """The generator's own settings in the active-configuration line: its row split, as the server's."""
+        return {"row_split": row_split_mode(self.model, self.row_split), "split_min_tokens": self.split_min_tokens}
+
+    def active_config(self):
+        """The active configuration the generator runs and logs (run_config.active_config with its row split): what
+        the bench stores with each result."""
+        return with_extra(active_config(self.model, traced=self.trace), self._config_extra())
+
     def prefill_forward(self, prompts):
         """A new batch: prompts [batch, T] or a list of 1-D token ids (any lengths), one per user -> last-token logits
         [batch, vocab]. Earlier users end; the batch's users take the slots user_slots(batch)."""
         model = self.model
         if self.trace and self.warm_up_report is None:
             self.warm_up()
-        log_active_config(model, traced=self.trace)  # logged again only when it changes
+        log_active_config(model, traced=self.trace, extra=self._config_extra())  # logged again only when it changes
         prompts = [torch.as_tensor(p, dtype=torch.long).flatten() for p in prompts]
         model.slots.live[:] = False
         self.slots = user_slots(len(prompts), model.rows, model.cols)
-        logits = model.prefill_slots(dict(zip(self.slots, prompts)))
+        # Earlier users have ended, so no other user is live: a single long prompt takes the row split, as on the server.
+        lengths = [p.numel() for p in prompts]
+        if takes_row_split(model, lengths, False, self.row_split, self.split_min_tokens):
+            (slot,) = self.slots
+            logits = {slot: model.prefill_slot_split(slot, prompts[0])}
+            self.last_prefill_path = "row split"
+        else:
+            logits = model.prefill_slots(dict(zip(self.slots, prompts)))
+            self.last_prefill_path = "slots"
         return torch.stack([logits[s] for s in self.slots])
 
     def decode_forward(self, tokens, active=None):

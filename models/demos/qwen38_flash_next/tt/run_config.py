@@ -286,13 +286,20 @@ def describe(config):
     return "Flash-Next config: " + " ".join(f"{k}={v}" for k, v in config.items())
 
 
+def with_extra(config, extra):
+    """config with an entry point's own settings (its row split, the server's revisions) appended before tt_metal."""
+    if not extra:
+        return config
+    config = dict(config)
+    commit = config.pop("tt_metal")
+    config.update(extra, tt_metal=commit)
+    return config
+
+
 def log_active_config(model, traced, sample_on_device=False, extra=None):
     """Log the active-configuration line when it differs from the last one this model logged -> the config dict.
-    extra: settings of the entry point itself, appended before tt_metal (the vLLM wrapper's row split)."""
-    config = active_config(model, traced, sample_on_device)
-    if extra:
-        commit = config.pop("tt_metal")
-        config.update(extra, tt_metal=commit)
+    extra: settings of the entry point itself, appended before tt_metal (with_extra)."""
+    config = with_extra(active_config(model, traced, sample_on_device), extra)
     if getattr(model, "_logged_active_config", None) != config:
         model._logged_active_config = config
         logger.info(describe(config))

@@ -80,6 +80,28 @@ def row_split_fits(n, rows, max_chunk, max_seq_len, dense_limit=None, align=ROW_
     return plan_row_split(n, rows, max_chunk, dense_limit=dense_limit, align=align)[-1].end <= max_seq_len
 
 
+def row_split_mode(model, enabled):
+    """The row split as it can run on a model: 'off' (QWEN38_ROW_SPLIT=0), 'unsupported(<why>)' when the model can never
+    take it (Qwen38FlashNextModel.row_split_unsupported), else 'on'."""
+    if not enabled:
+        return "off"
+    why = model.row_split_unsupported()
+    return f"unsupported({why})" if why else "on"
+
+
+def takes_row_split(model, lengths, others_live, enabled, split_min_tokens):
+    """Whether a prefill takes the row split (Qwen38FlashNextModel.prefill_slot_split): one new prompt, longer than
+    split_min_tokens and within the split's padded length (model.split_fits), and no other live user (others_live).
+    The vLLM wrapper and the generator decide with this, so the bench takes the path the server takes."""
+    return (
+        enabled
+        and not others_live
+        and len(lengths) == 1
+        and lengths[0] > split_min_tokens
+        and model.split_fits(lengths[0])
+    )
+
+
 def plan_row_split(n, rows, max_chunk, dense_limit=None, align=ROW_ALIGN):
     """Steps of a row-split prefill of n tokens. max_chunk: most tokens per row and step (the model's prefill_chunk).
     dense_limit: the QSA budget when the model has attention layers (None: no constraint): every step is entirely below

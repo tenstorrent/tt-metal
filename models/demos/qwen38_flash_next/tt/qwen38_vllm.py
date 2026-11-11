@@ -38,6 +38,7 @@ from loguru import logger
 from models.demos.qwen38_flash_next.tt.model import PREFILL_CHUNK, Qwen38FlashNextModel
 from models.demos.qwen38_flash_next.tt.model_config import DEFAULT_HF_MODEL, Qwen38FlashNextModelArgs
 from models.demos.qwen38_flash_next.tt.rope import RopeConfig
+from models.demos.qwen38_flash_next.tt.row_split import row_split_mode, takes_row_split
 from models.demos.qwen38_flash_next.tt.run_config import RunConfig, log_active_config, repo_commit
 from models.demos.qwen38_flash_next.tt.slot_trace import SlotDecodeTrace, check_trace_region
 
@@ -163,26 +164,16 @@ class Qwen38FlashNextForCausalLM:
         return []
 
     def row_split_mode(self):
-        """The row split as it can run: 'off' (QWEN38_ROW_SPLIT=0), 'unsupported(<why>)' when this model can never take
-        it (Qwen38FlashNextModel.row_split_unsupported), else 'on' (a request alone, longer than split_min_tokens, takes
-        it; each prefill's log line says which path it took)."""
-        if not self.row_split:
-            return "off"
-        why = self.model.row_split_unsupported()
-        return f"unsupported({why})" if why else "on"
+        """The row split as it can run (row_split.row_split_mode): 'on', 'off' or 'unsupported(<why>)'; each prefill's
+        log line says which path it took."""
+        return row_split_mode(self.model, self.row_split)
 
     def use_row_split(self, lengths, occupied_slots):
-        """Whether a prefill of prompts of these lengths takes the row split: one new request, longer than
-        split_min_tokens and within the split's padded length, and no other slot in use (occupied_slots: the vLLM
-        slots other live requests hold; None: unknown, so no split)."""
-        return (
-            self.row_split
-            and occupied_slots is not None
-            and len(list(occupied_slots)) == 0
-            and len(lengths) == 1
-            and lengths[0] > self.split_min_tokens
-            and self.model.split_fits(lengths[0])
-        )
+        """Whether a prefill of prompts of these lengths takes the row split (row_split.takes_row_split): one new
+        request, longer than split_min_tokens and within the split's padded length, and no other slot in use
+        (occupied_slots: the vLLM slots other live requests hold; None: unknown, so no split)."""
+        others_live = occupied_slots is None or len(list(occupied_slots)) > 0
+        return takes_row_split(self.model, lengths, others_live, self.row_split, self.split_min_tokens)
 
     def prefill_forward(
         self,
