@@ -3,6 +3,8 @@
 
 #include "gdn_decode_device_operation.hpp"
 
+#include <cmath>
+
 #include <tt-metalium/constants.hpp>
 #include "ttnn/device_operation.hpp"
 #include "ttnn/tensor/tensor.hpp"
@@ -46,7 +48,9 @@ void GdnDecodeDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(in.g.logical_shape() == ttnn::Shape({B, 1, H}), "gdn_decode: g must be [B, 1, H], got {}", in.g.logical_shape());
     TT_FATAL(ss == ttnn::Shape({B, H, K, V}), "gdn_decode: state must be [B, H, K, V] = [{}, {}, {}, {}], got {}", B, H, K, V, ss);
     TT_FATAL(K % TILE_WIDTH == 0 && V % TILE_WIDTH == 0, "gdn_decode: K ({}) and V ({}) must be multiples of 32", K, V);
-    TT_FATAL(attrs.scale > 0.0f, "gdn_decode: scale must be positive, got {}", attrs.scale);
+    TT_FATAL(
+        std::isfinite(attrs.scale) && attrs.scale > 0.0f, "gdn_decode: scale must be positive and finite, got {}",
+        attrs.scale);
 }
 
 GdnDecodeDeviceOperation::spec_return_value_t GdnDecodeDeviceOperation::compute_output_specs(
