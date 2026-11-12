@@ -4,8 +4,8 @@
 
 The state starts random and is carried through several decode steps on the device, updated in place;
 output and state must match the reference at every step.
-q and k go in raw, with a different length per (user, head) and one all-zero head, so the op's l2 norm
-and q scaling are checked too.
+q and k go in raw, with a different length per (user, head) and a few edge heads (all zeros, tiny vectors whose
+squared norm is near eps, and q and k of very different lengths), so the op's l2 norm and q scaling are checked too.
 """
 import pytest
 import torch
@@ -50,6 +50,40 @@ def _reference_step(q, k, v, beta, g, h):
     return o[:, None], h
 
 
+# Per-head (q, k) length factors of the heads that test the l2 norm's edges; the other heads get 0.5 .. 3.5.
+EDGE_HEADS = {
+    0: (0.0, 0.0),  # all zeros: only eps keeps the norm finite
+    1: (1e-4, 1e-4),  # q . q and k . k about 1.3e-6, where eps (1e-6) dominates the norm
+    2: (1e-2, 1e-2),  # small, above eps
+    3: (100.0, 1e-2),  # q much longer than k
+    4: (1e-2, 100.0),  # k much longer than q
+}
+# The nonzero edge heads, checked on their own: the PCC over all heads would hardly see them.
+CHECKED_EDGE_HEADS = [1, 2, 3, 4]
+
+
+def _raw_qk(gen, batch):
+    """Raw q and k [batch, 1, H, K]: each (user, head) vector gets its own length, so the op's l2 norm has real work
+    to do, and the EDGE_HEADS get fixed lengths at the edges of the norm."""
+    q_len = 0.5 + 3 * torch.rand(batch, 1, H, 1, generator=gen)
+    k_len = 0.5 + 3 * torch.rand(batch, 1, H, 1, generator=gen)
+    for head, (q_factor, k_factor) in EDGE_HEADS.items():
+        q_len[:, :, head] = q_factor
+        k_len[:, :, head] = k_factor
+    q = torch.randn(batch, 1, H, K, generator=gen) * q_len
+    k = torch.randn(batch, 1, H, K, generator=gen) * k_len
+    return q, k
+
+
+def _assert_edge_heads(step, name, o, o_ref, h, h_ref):
+    """PCC of o [B, 1, H, V] and the state [B, H, K, V] on the nonzero edge heads only."""
+    o_pcc = pcc(o[:, :, CHECKED_EDGE_HEADS], o_ref[:, :, CHECKED_EDGE_HEADS])
+    h_pcc = pcc(h[:, CHECKED_EDGE_HEADS], h_ref[:, CHECKED_EDGE_HEADS])
+    print(f"  edge heads vs {name}: o pcc {o_pcc:.7f}, h pcc {h_pcc:.7f}")
+    assert o_pcc >= PCC, f"step {step}: edge-head output PCC vs {name} {o_pcc:.7f} < {PCC}"
+    assert h_pcc >= PCC, f"step {step}: edge-head state PCC vs {name} {h_pcc:.7f} < {PCC}"
+
+
 @torch.no_grad()
 @parametrize_galaxy()
 @pytest.mark.parametrize("state_memory", ["dram", "l1"])
@@ -62,12 +96,7 @@ def test_gdn_decode_fused_matches_reference(mesh_device, batch, state_memory):
     h_addr = h_dev.buffer_address()
 
     for step in range(STEPS):
-        # Raw q and k, each (user, head) vector with its own length, so the op's l2 norm has real work to do.
-        # Head 0 is all zeros: only eps keeps its norm finite.
-        q = torch.randn(batch, 1, H, K, generator=gen) * (0.5 + 3 * torch.rand(batch, 1, H, 1, generator=gen))
-        k = torch.randn(batch, 1, H, K, generator=gen) * (0.5 + 3 * torch.rand(batch, 1, H, 1, generator=gen))
-        q[:, :, 0] = 0
-        k[:, :, 0] = 0
+        q, k = _raw_qk(gen, batch)
         v = torch.randn(batch, 1, H, V, generator=gen)
         beta = torch.rand(batch, 1, H, generator=gen)
         g = -torch.rand(batch, 1, H, generator=gen) * 2
@@ -89,6 +118,7 @@ def test_gdn_decode_fused_matches_reference(mesh_device, batch, state_memory):
         )
         assert o_pcc >= PCC, f"step {step}: output PCC {o_pcc:.7f} < {PCC}"
         assert h_pcc >= PCC, f"step {step}: state PCC {h_pcc:.7f} < {PCC}"
+        _assert_edge_heads(step, "fp64", o, o_ref, h, h_ref)
 
 
 def _upload_bf16(mesh_device, x):
@@ -136,8 +166,7 @@ def test_gdn_decode_fused_matches_ttnn_ops(mesh_device, batch):
 
     for step in range(STEPS):
         raw = [
-            torch.randn(batch, 1, H, K, generator=gen),
-            torch.randn(batch, 1, H, K, generator=gen),
+            *_raw_qk(gen, batch),
             torch.randn(batch, 1, H, V, generator=gen),
             torch.rand(batch, 1, H, generator=gen),
             -torch.rand(batch, 1, H, generator=gen) * 2,
@@ -164,6 +193,7 @@ def test_gdn_decode_fused_matches_ttnn_ops(mesh_device, batch):
         )
         assert o_pcc >= PCC, f"step {step}: fused vs ttnn ops output PCC {o_pcc:.7f} < {PCC}"
         assert h_pcc >= PCC, f"step {step}: fused vs ttnn ops state PCC {h_pcc:.7f} < {PCC}"
+        _assert_edge_heads(step, "ttnn ops", o_fused, o_ops, hf, ho)
 
     ttnn.deallocate(h_fused)
     ttnn.deallocate(h_ops)
