@@ -36,7 +36,7 @@ On the same test, t48 runs 7.18 s against main's 8.12 s (clamp, #428 pair 1: mai
 | On-device YUV export by default, plus the wide_rows fix for clips over 32 frames | 84538e83ee6, 73feec17564 (local branch ttp/t509-pr-60209-on-device-yuv-export-default-wi; not pushed) | VAE 0.94 -> 0.70-0.72 s (-0.22 to -0.24) | b: yuv420p PSNR 53.4-55.0 dB vs the float path, 5 seeds (#446) | FastH3 (#509, review #510 passed) | no PR. #512 delivery held by #335 |
 | Conv VAE trims (exact shard, T-pad fold, W-mask fold, halo-only reader, blockings) and the t372 conv VAE fusions (see below) | row 13: 83c11ee2b34 07a5df97490 1968790b040 558c15e0b97 0e1a2585b17 2fbc74d9567 e21bcbad8d9 ce356b8815a f5ac9ecaa72 64571a953b2 7e25dc0dbad ac892b57003 (+11cdcb2caea, Noble Woodall); t372: 09a77e41d58 98dd8fa26d3 ba3636df5ee 8bf9dfab414 301f66f27ee 24043bae1ba 20b40f459a9 d2c3d298f96 dad2d7a90cc ad29a34c459 5cf825b01ea 7f7497e0de2 1c5a2127400 | VAE about -0.23 s for both together (what is left of the t48 VAE gap after the YUV export) | a vs ltx-rt (md5-identical); **c vs main** (never compared with main's VAE) | FastH3 | no PR |
 | Fused RMSNorm+AdaLN (`LTX_FUSE_NORM_ADALN`) | aef81cd4a10 (opt-in), f6b806516cc (on by default) | stage 2 likely -0.1 to -0.16 s (the only default-on DiT difference left between t48 and the PR; not measured alone) | c | FastH3 | no PR |
-| Latent stats off by default (logging only) | 4194cd98852 (on top of 925e11369b4) | about 0.03 s, from the commit's ~17 ms per stage, unmeasured | a | FastH3 | no PR |
+| Latent stats off by default (logging only) | 4194cd98852 (on top of 925e11369b4) | about 0.017 s per generation (~7 ms after stage 1 + ~10 ms after stage 2, from the commit's estimate), unmeasured | a | FastH3 | no PR |
 
 The t372 fusions in detail. They were measured on the LTX-2.5 conv VAE weights, which use the same `vae_ltx.py`
 module as 2.3. Clamp numbers, bit-identical vs t48:
@@ -89,7 +89,7 @@ The trial merges and cherry-picks ran on 2026-11-11 PST, read-only, in a scratch
 - Commits: hand-port the stats part of 925e11369b4 and 4194cd98852. Both conflict on main (8 and 6 hunks), and
   main has no per-step syncs left to drop.
 - Default: stats **off** (class a: logging only, output unchanged).
-- Gain: about 0.03 s, unmeasured. It is small, so it may be better folded into another PR.
+- Gain: about 0.017 s per generation (~7 ms + ~10 ms), unmeasured. It is small, so it may be better folded into another PR.
 
 ## 4. Excluded, and why
 - Turbo and H3 work, including #531 (H3 Turbo pipeline): paused by user #335.
