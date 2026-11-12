@@ -12,7 +12,7 @@ namespace fabric_router {
 
 FORCE_INLINE bool sync_requested(EriscSyncPhase phase) {
     return (read_stream_scratch_register<MULTI_RISC_TEARDOWN_SYNC_STREAM_ID>() & k_erisc_sync_mask) ==
-           make_erisc_sync_start(phase);
+           make_erisc_sync_value(EriscSyncStep::START, phase);
 }
 
 template <EriscSyncPhase PHASE>
