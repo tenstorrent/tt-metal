@@ -86,7 +86,7 @@ The trial merges and cherry-picks ran on 2026-11-11 PST, read-only, in a scratch
 - Commits: 63902277007 -> 2097b11431e (LTX_ASYNC_EXPORT: mp4 video track encoded on a worker thread);
   e6911ab558c + 5e4e0cd643a -> b5ae9d64b7e (LTX_AUDIO_OVERLAP: the conv VAE returns a DeferredYuvPlanar built on
   main's existing `fast_device_to_host_yuv(defer=True)`, and the worker assembles the frames). Branch
-  ttp/t630-draft-pr-2c-to-main-port-the-export-work from main 0de8c7f3aad; draft PR to main, URL in #630's hand-off.
+  ttp/t630-draft-pr-2c-to-main-port-the-export-work from main 0de8c7f3aad; draft PR https://github.com/tenstorrent/tt-metal/pull/65339 (head b5ae9d64b7e).
 - Default: both flags **off**; the mp4 is byte-identical to the serial export (CPU tests).
 - Left out: 7f7497e0de2 (default flip, needs an A/B: #335 pause); 5cf825b01ea's fused part, 214e3a6e81d and
   e823d13b945 (they patch the fused unpatchify path, which is PR-2b 65295 and not on main yet).
