@@ -40,6 +40,11 @@ test_sparse_prefill_slots: the same stack with 256-token prefill passes, so a me
 the sparse prefill MoE (tt/sparse_moe.py) and the last, shorter pass the dense one. After the serving startup, prefill
 logits and traced decode must match HF, and a slot reused by new prompts whose prefill runs the sparse experts must
 neither compile a program (ensure_warm) nor capture or release a trace.
+
+test_packed_decode_inputs_unpack_exactly: the decode step's inputs, uploaded packed in one write and unpacked on device
+(Qwen38FlashNextModel.decode_inputs / _unpack_decode), PLE n-gram embeddings included, are bit for bit the tensors the
+per-input uploads made (same shape, dtype and layout on every chip) at positions around every QSA boundary, with some
+users skipping the step.
 Hardware only (sparse_sdpa).
 """
 
@@ -62,6 +67,7 @@ from models.demos.qwen38_flash_next.tt.model import (
 from models.demos.qwen38_flash_next.tt.model_config import Qwen38FlashNextModelArgs
 from models.demos.qwen38_flash_next.tt.qsa_indexer import IndexerConfig
 from models.demos.qwen38_flash_next.tt.slot_trace import TRACE_REGION_SIZE, SlotDecodeTrace
+from models.demos.qwen38_flash_next.tt.slots import DecodeKeep, per_chip, per_chip_local, per_chip_positions
 from models.demos.qwen38_flash_next.tt.sparse_moe import SPARSE_MIN_TOKENS_PER_ROW, SparseRoutedExperts
 from models.demos.qwen38_flash_next.tt.weight_mapping import StateDictCheckpoint
 
@@ -734,6 +740,23 @@ SPARSE_PREFILL_CHUNK = 2 * PREFILL_CHUNK  # a pass of 4 users x 256 tokens is 10
 SPARSE_ROUNDS = 4  # slot 5 reused with the same prompt length, 300 tokens
 
 
+def _chip_bits(t):
+    """Every chip's copy of t as int bits (exact compare of uint32, int32, fp32 and bf16), in mesh order."""
+    out = []
+    for d in ttnn.get_device_tensors(t):
+        x = ttnn.to_torch(d)
+        out.append(x.view(torch.int16) if x.dtype == torch.bfloat16 else x.view(torch.int32))
+    return out
+
+
+def _assert_bits_equal(actual, expected, what):
+    assert tuple(actual.shape) == tuple(expected.shape), f"{what}: shape {actual.shape} vs {expected.shape}"
+    assert actual.dtype == expected.dtype, f"{what}: dtype {actual.dtype} vs {expected.dtype}"
+    assert actual.layout == expected.layout, f"{what}: layout {actual.layout} vs {expected.layout}"
+    for d, (a, e) in enumerate(zip(_chip_bits(actual), _chip_bits(expected))):
+        assert torch.equal(a, e), f"{what}: chip {d} differs"
+
+
 @torch.no_grad()
 @parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
 @pytest.mark.timeout(3600)
@@ -807,3 +830,85 @@ def test_sparse_prefill_slots(mesh_device, monkeypatch):
             assert traced.events() == startup, f"round {r}: {traced.events()} after startup {startup}"
     finally:
         traced.release()
+
+
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(1800)
+@pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
+def test_packed_decode_inputs_unpack_exactly(mesh_device, monkeypatch):
+    model, _, cfg = _model(mesh_device)
+    rows, cols = mesh_device.shape
+    indexer = model._indexer()
+    c = indexer.cfg
+    edges = [0, 1, 2, 3, 4, 5, 127, c.dense_rows - 1, c.dense_rows, c.dense_rows + 1, c.budget + 3, c.budget + 4]
+    edges += [300, 511, 512, 513, 640, 767, 800, 1000, MAX_SEQ_LEN - 2, MAX_SEQ_LEN - 1]
+    positions = torch.tensor((edges * (rows * cols // len(edges) + 1))[: rows * cols]).reshape(rows, cols)
+    table = model.slots
+    table.start(range(rows * cols))
+    table.position[:] = positions
+    active = torch.rand(rows, cols, generator=torch.Generator().manual_seed(5)) < 0.75
+    active[0, 0], active[0, 1] = True, False
+    tokens = torch.randint(0, cfg.vocab_size, (rows, cols), generator=torch.Generator().manual_seed(6))
+
+    ple_layers = [layer for layer in model.layers if layer.ple is not None]
+    assert ple_layers, "the stack has no PLE layer"
+    contexts = {layer.layer_idx: [st.token_context.clone() for st in layer.ple_states] for layer in ple_layers}
+    inputs = model.decode_inputs(tokens, active)
+    assert inputs.writes == 1, f"{inputs.writes} host-to-device writes for one decode step"
+    owned = []
+    try:
+        clones, reshapes = [], []
+        clone, reshape = ttnn.clone, ttnn.reshape
+
+        def counting_reshape(t, *a, **kw):
+            out = reshape(t, *a, **kw)
+            reshapes.append(out.buffer_address() == t.buffer_address())
+            return out
+
+        monkeypatch.setattr(ttnn, "clone", lambda *a, **kw: clones.append(1) or clone(*a, **kw))
+        monkeypatch.setattr(ttnn, "reshape", counting_reshape)
+        ids, kv_rows, cos, sin, qsa, keep, ngram = model._unpack_decode(inputs, owned)
+        monkeypatch.undo()
+        print(f"unpack: {len(reshapes)} reshapes, {sum(reshapes)} views (no copy), {len(owned)} tensors owned")
+        assert not clones, f"the unpacking cloned {len(clones)} tensors"
+        # The per-input uploads decode_inputs made before the packing.
+        ref = {"ids": model._token_ids(tokens)}
+        for layer in ple_layers:  # the n-gram upload from the same contexts, which it advances the same way
+            advanced = [st.token_context.clone() for st in layer.ple_states]
+            for st, ctx in zip(layer.ple_states, contexts[layer.layer_idx]):
+                st.token_context.copy_(ctx)
+            ref[f"ngram.{layer.layer_idx}"] = layer.decode_ngram(tokens, active)
+            for st, ctx in zip(layer.ple_states, advanced):
+                assert torch.equal(st.token_context, ctx), f"layer {layer.layer_idx}: n-gram contexts differ"
+        ref["rows"] = per_chip_positions(mesh_device, table.decode_positions(active))
+        cos_h, sin_h = model.args.rope_tables.host(torch.where(active, positions, 0).flatten())
+        shape = (rows, cols, 1, cos_h.shape[-1])
+        ref["cos"] = per_chip(mesh_device, cos_h.reshape(shape), ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+        ref["sin"] = per_chip(mesh_device, sin_h.reshape(shape), ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+        for name, (values, dtype) in DecodeKeep.host(active).items():
+            ref[f"keep.{name}"] = per_chip_local(mesh_device, values, dtype)
+        ref_qsa = indexer.decode_inputs(positions, active, width=inputs.width)
+        got = {"ids": ids, "rows": kv_rows, "cos": cos, "sin": sin}
+        got.update({f"ngram.{idx}": t for idx, t in ngram.items()})
+        got.update({f"keep.{name}": getattr(keep, name) for name in DecodeKeep.NAMES})
+        assert set(qsa.tensors) == set(ref_qsa.tensors)
+        assert qsa.width == ref_qsa.width
+        for name in ref_qsa.tensors:
+            got[f"qsa.{name}"] = qsa.tensors[name]
+            ref[f"qsa.{name}"] = ref_qsa.tensors[name]
+        for name, expected in ref.items():
+            actual = got[name]
+            if name == "qsa.store_index":  # decode_static reshapes it to (1,): only its rank may differ
+                assert actual.dtype == expected.dtype, name
+                for d, (a, e) in enumerate(zip(_chip_bits(actual), _chip_bits(expected))):
+                    assert torch.equal(a.flatten(), e.flatten()), f"{name}: chip {d} differs"
+                continue
+            _assert_bits_equal(actual, expected, name)
+        ref_qsa.free()
+        for name in ref:
+            if not name.startswith("qsa."):
+                ttnn.deallocate(ref[name])
+    finally:
+        for t in owned:
+            ttnn.deallocate(t)
+        inputs.free()
