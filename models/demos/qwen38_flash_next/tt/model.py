@@ -40,6 +40,7 @@ from loguru import logger
 import ttnn
 from models.demos.blackhole.qwen36.tt.tp_common import tp_mapper
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
+from models.demos.qwen38_flash_next.tt.attention import full_head_tables
 from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecoderLayer
 from models.demos.qwen38_flash_next.tt.gdn import gdn_state_dtype
 from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection, expand_streams
@@ -240,6 +241,12 @@ class Qwen38FlashNextModel:
                 )
             )
         self.has_attention = any(not layer.is_linear for layer in self.layers)
+        # Every attention layer is built with the same AttentionOpts; the model builds their RoPE tables.
+        # (The one-user-per-chip attention, Qwen38SlotAttention, keeps the partial RoPE: full_head_rope is off in its
+        # opts, so no full-head tables are built for it.)
+        self.attention_opts = next(
+            (getattr(layer.attention, "opts", None) for layer in self.layers if not layer.is_linear), None
+        )
 
         self.mixer = HyperConnection(
             mesh,
@@ -335,6 +342,17 @@ class Qwen38FlashNextModel:
             logits, mesh_composer=ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 3))
         )
         return out.reshape(self.rows, -1, self.vocab).float()
+
+    def _full_head_tables(self, rope, decode=False):
+        """The attention layers' full-head RoPE tables, built once per step for all of them (AttentionOpts.full_head_rope)
+        -> {"cos_full", "sin_full"}, or {} when the attention keeps the partial RoPE."""
+        if self.attention_opts is None or not self.attention_opts.full_head_rope:
+            return {}
+        heads = self.args.n_local_heads if decode else None
+        cos_full, sin_full = full_head_tables(
+            self.mesh, rope["cos"], rope["sin"], self.args.head_dim, decode_heads=heads
+        )
+        return {"cos_full": cos_full, "sin_full": sin_full}
 
     def _run_layers(
         self,
@@ -510,7 +528,7 @@ class Qwen38FlashNextModel:
             rope = precomputed_rope
         elif self.has_attention:
             rope["cos"], rope["sin"] = self.args.rope_tables.prefill(self.mesh, tokens.shape[1], start=start)
-
+            rope.update(self._full_head_tables(rope))
         try:
             print("TRACE_DEBUG: before embedding/layers", flush=True)
             return self._run_layers(
@@ -787,6 +805,7 @@ class Qwen38FlashNextModel:
             shape = (self.rows, 1, step.chunk, self.args.rope_tables.dim)
             rope["cos"] = self._row_split.put_rows(cos.reshape(shape), ttnn.bfloat16)
             rope["sin"] = self._row_split.put_rows(sin.reshape(shape), ttnn.bfloat16)
+            rope.update(self._full_head_tables(rope))  # once per step for every attention layer
         try:
             h = self._embed(row_ids)
             for layer in self.layers[:n_layers]:
@@ -823,6 +842,7 @@ class Qwen38FlashNextModel:
         if self.has_attention:
             pos = torch.tensor([position], dtype=torch.int32)
             rope["cos"], rope["sin"] = self.args.rope_tables.decode(self.mesh, pos)
+            rope.update(self._full_head_tables(rope, decode=True))
             rope["position_tensor"] = ttnn.from_torch(
                 pos, dtype=ttnn.int32, device=self.mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh)
             )

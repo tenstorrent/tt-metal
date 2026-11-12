@@ -27,6 +27,7 @@ from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.demos.blackhole.qwen36.tt.attention.rope_tp import apply_partial_rope_decode, apply_partial_rope_prefill
 from models.demos.blackhole.qwen36.tt.attention.tp import TPAttention
 from models.demos.blackhole.qwen36.utils.substate import substate
+from models.demos.qwen38_flash_next.tt.attention import AttentionOpsMixin, AttentionOpts
 from models.demos.qwen38_flash_next.tt.qsa_indexer import (
     COMPUTE_HIFI4,
     SENTINEL,
@@ -501,10 +502,19 @@ def load_attention_weights_full(mesh, sd, args, cache_dir=None):
     }
 
 
-class Qwen38SlotAttention(TPAttention):
-    def __init__(self, mesh, args, sd, tt_ccl, cache_dir=None, indexer_cfg=None, kv_dtype=ttnn.fp8_e4m3):
+# Task 50's op-count items 1 and 2 (q / k norm weight inside rms_norm, sigmoid in the gate multiply); the full-head
+# RoPE (item 3) is not ported to this layout: it keeps the partial RoPE and its own unpermuted q / k weights.
+SLOT_ATTENTION_OPTS = AttentionOpts(full_head_rope=False)
+
+
+class Qwen38SlotAttention(AttentionOpsMixin, TPAttention):
+    def __init__(
+        self, mesh, args, sd, tt_ccl, cache_dir=None, indexer_cfg=None, kv_dtype=ttnn.fp8_e4m3, opts=SLOT_ATTENTION_OPTS
+    ):
         """sd: one layer's self_attn weights (HF names relative to `self_attn.`). cache_dir: weight cache directory
-        (the indexer's in its indexer/ subdirectory). kv_dtype: the KV cache rows (fp8_e4m3 or bfloat16)."""
+        (the indexer's in its indexer/ subdirectory). kv_dtype: the KV cache rows (fp8_e4m3 or bfloat16).
+        opts: AttentionOpts items 1 and 2 (full_head_rope must stay off here)."""
+        assert not opts.full_head_rope, "the one-user-per-chip attention keeps the partial RoPE"
         full = _FullHeads(args)
         super().__init__(mesh, full, load_attention_weights_full(mesh, sd, args, cache_dir), tt_ccl)
         assert not self._dram_sharded and not self._fused_qkv, "one chip per user uses the plain projections"
@@ -523,6 +533,8 @@ class Qwen38SlotAttention(TPAttention):
             cache_dir=None if cache_dir is None else Path(cache_dir) / "indexer",
         )
         self.kv_caches = None
+        self.opts = opts
+        self.init_norm_weights(mesh, sd["q_norm.weight"], sd["k_norm.weight"])
 
     def reset_state(self):
         """Allocate the per-chip caches (kept across users: a query reads only rows its user wrote)."""
@@ -568,9 +580,7 @@ class Qwen38SlotAttention(TPAttention):
         qg, kp, vp = self._qkv(x)
         ttnn.deallocate(x)
         q, gate_flat, k, v = self._make_heads(qg, kp, vp, N)
-        L1 = ttnn.L1_MEMORY_CONFIG
-        q = ttnn.multiply(ttnn.rms_norm(q, epsilon=1e-6, memory_config=L1), tw["q_norm"], memory_config=L1)
-        k = ttnn.multiply(ttnn.rms_norm(k, epsilon=1e-6, memory_config=L1), tw["k_norm"], memory_config=L1)
+        q, k = self._qk_norm(q, k)
         q = apply_partial_rope_prefill(q, cos, sin, NH, self.rope_dim)
         k = apply_partial_rope_prefill(k, cos, sin, NKV, self.rope_dim)
         for g, cache in enumerate(self.kv_caches):
@@ -585,7 +595,7 @@ class Qwen38SlotAttention(TPAttention):
         ttnn.deallocate(q)
         ttnn.deallocate(indices)
         attn = self._concat_heads(attn)
-        gated = ttnn.multiply(attn, ttnn.sigmoid(gate_flat, memory_config=L1), memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        gated = self._gated(attn, gate_flat, ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(attn)
         ttnn.deallocate(gate_flat)
         y = self._wo_proj(gated, tw["wo"])
@@ -659,8 +669,7 @@ class Qwen38SlotAttention(TPAttention):
         qg, kp, vp = self._qkv(x)
         ttnn.deallocate(x)
         q, gate, k, v = self._make_heads_decode(qg, kp, vp, 1)  # q [1, 1, NH, HD], k / v [1, 1, NKV, HD]
-        q = ttnn.multiply(ttnn.rms_norm(q, epsilon=1e-6, memory_config=L1), tw["q_norm"], memory_config=L1)
-        k = ttnn.multiply(ttnn.rms_norm(k, epsilon=1e-6, memory_config=L1), tw["k_norm"], memory_config=L1)
+        q, k = self._qk_norm(q, k)
         q = apply_partial_rope_decode(q, cos, sin, NH, 1, self.rope_dim)
         k = apply_partial_rope_decode(k, cos, sin, NKV, 1, self.rope_dim)
         for g, cache in enumerate(self.kv_caches):
@@ -678,7 +687,7 @@ class Qwen38SlotAttention(TPAttention):
         ttnn.deallocate(indices)
         attn_out = ttnn.to_memory_config(ttnn.transpose(attn, 1, 2), L1)  # [1, 1, NH, HD]
         ttnn.deallocate(attn)
-        gated = ttnn.multiply(attn_out, ttnn.sigmoid(gate, memory_config=L1), memory_config=L1)
+        gated = self._gated(attn_out, gate, L1)
         ttnn.deallocate(attn_out)
         ttnn.deallocate(gate)
         flat = self._concat_heads_decode(gated, 1)

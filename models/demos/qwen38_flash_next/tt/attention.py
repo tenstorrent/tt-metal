@@ -14,8 +14,11 @@ TPAttention for the weights, projections and head layouts, and owns its KV cache
 Simulator: under TT_METAL_SIMULATOR the attention is computed from plain ops instead (the index rows turned into a
 dense mask on the host, then matmul, mask, softmax, matmul, all without packer L1 accumulation, which ttsim does not
 model): the same math at simulator lengths. Hardware always runs sparse_sdpa.
+
+Op-count reductions over TPAttention's block (Task 50) are switchable through AttentionOpts, all on by default.
 """
 
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
@@ -35,14 +38,161 @@ COMPUTE_NO_L1_ACC = ttnn.WormholeComputeKernelConfig(
 )
 
 
-class Qwen38Attention(TPAttention):
-    def __init__(self, mesh, args, sd, tt_ccl, cache_dir=None, indexer_cfg=None):
+@dataclass(frozen=True)
+class AttentionOpts:
+    """Op-count reductions over TPAttention's block (Task 50), each switchable so its effect can be measured.
+    norm_weight_in_rms_norm: the q/k norm weight inside ttnn.rms_norm instead of a separate multiply.
+    sigmoid_in_gate_multiply: sigmoid(gate) fused into the output-gate multiply as its b-input activation.
+    full_head_rope: one full-width rotary op per tensor instead of the partial RoPE's slice / rotate / concat: the
+        q/k head dims are permuted at load time (full_head_rope_permutation) and the tables cover the whole head
+        (full_head_tables). The QSA indexer keeps the partial tables."""
+
+    norm_weight_in_rms_norm: bool = True
+    sigmoid_in_gate_multiply: bool = True
+    full_head_rope: bool = True
+
+
+def full_head_rope_permutation(head_dim, rope_dim):
+    """[head_dim] int64: the original head-dim index at each permuted position. HF's partial RoPE rotates the first
+    rope_dim dims with rotate-half pairs (i, i + rope_dim / 2); a full-width rotate-half pairs (p, p + head_dim / 2).
+    The rotary dims move to [0, rope_dim / 2) and [head_dim / 2, head_dim / 2 + rope_dim / 2), the pass-through dims
+    fill the rest in order, and the full-width tables (full_head_tables) have cos 1 / sin 0 there. Applied to q and k
+    alike (and their norm weights), so q . k, and with it the attention, is unchanged; v is not permuted."""
+    half, rope_half = head_dim // 2, rope_dim // 2
+    rotary_lo, rotary_hi = list(range(rope_half)), list(range(rope_half, rope_dim))
+    passthrough = list(range(rope_dim, head_dim))
+    lo_pass = half - rope_half  # pass-through dims before the upper rotary block
+    return torch.tensor(rotary_lo + passthrough[:lo_pass] + rotary_hi + passthrough[lo_pass:])
+
+
+def full_head_table_host(table, head_dim, fill):
+    """Host reference of full_head_tables: a partial cos or sin table [..., rope_dim] (tt/rope.py: the two halves
+    equal, YaRN's attention scaling already applied) -> [..., head_dim] in the permuted layout, `fill` (1 for cos,
+    0 for sin) on the pass-through dims, which must not be scaled."""
+    rope_half, half = table.shape[-1] // 2, head_dim // 2
+    pad = torch.full((*table.shape[:-1], half - rope_half), fill, dtype=table.dtype)
+    return torch.cat([table[..., :rope_half], pad, table[..., rope_half:], pad], dim=-1)
+
+
+def _full_head_table(mesh, table, head_dim, fill):
+    """full_head_table_host on device: table [1, 1, N, rope_dim] TILE -> [1, 1, N, head_dim].
+    Device ops only (the pass-through block is made from the table, not uploaded): the model builds these tables inside
+    traced prefill and decode steps, where a host write is not allowed."""
+    rope_dim = table.shape[-1]
+    rope_half, half, n = rope_dim // 2, head_dim // 2, table.shape[-2]
+    pad_width = half - rope_half
+    assert pad_width % rope_half == 0, f"pass-through width {pad_width} is not a multiple of {rope_half}"
+    lo = ttnn.slice(table, (0, 0, 0, 0), (1, 1, n, rope_half))
+    hi = ttnn.slice(table, (0, 0, 0, rope_half), (1, 1, n, rope_dim))
+    zeros = ttnn.multiply(lo, 0.0)  # the table is finite: exact zeros
+    pad = ttnn.repeat(zeros, (1, 1, 1, pad_width // rope_half))
+    ttnn.deallocate(zeros)
+    if fill != 0.0:
+        filled = ttnn.add(pad, fill)
+        ttnn.deallocate(pad)
+        pad = filled
+    out = ttnn.concat([lo, pad, hi, pad], dim=-1)
+    for t in (lo, hi, pad):
+        ttnn.deallocate(t)
+    return out
+
+
+def full_head_tables(mesh, cos, sin, head_dim, decode_heads=None):
+    """Full-head RoPE tables (AttentionOpts.full_head_rope) from tt/rope.py's partial ones, on device, so they match
+    cos / sin position for position (chunked prefill, rope_offset, decode).
+    Prefill: cos / sin [1, 1, S, rope_dim] -> [1, 1, S, head_dim].
+    Decode (one user per mesh row): cos / sin [1, 1, 1, rope_dim] -> [1, 1, decode_heads, head_dim], every row the
+    same: rotary_embedding_hf's prefill mode with the heads in the sequence dim (q has decode_heads rows, k fewer;
+    the op reads the rows it needs). The caller keeps ownership of cos / sin."""
+    out = []
+    for table, fill in ((cos, 1.0), (sin, 0.0)):
+        if decode_heads is not None:
+            assert table.shape[1] == 1, f"full-head decode tables: one user per mesh row, got {tuple(table.shape)}"
+            table = ttnn.reshape(table, (1, 1, 1, table.shape[-1]))
+        full = _full_head_table(mesh, table, head_dim, fill)
+        if decode_heads is not None:
+            rows = ttnn.repeat(full, (1, 1, decode_heads, 1))
+            ttnn.deallocate(full)
+            full = rows
+        out.append(full)
+    return tuple(out)
+
+
+def _permute_qk_head_dims(sd, n_kv_heads, head_dim, perm):
+    """q/k projection rows and q/k norm weights with the head dims permuted (full_head_rope_permutation). q_proj rows
+    are [q (head_dim) | gate (head_dim)] per head: only the q rows move."""
+    q = sd["q_proj.weight"]
+    n_heads = q.shape[0] // (2 * head_dim)
+    q = q.reshape(n_heads, 2, head_dim, -1).clone()
+    q[:, 0] = q[:, 0, perm]
+    k = sd["k_proj.weight"].reshape(n_kv_heads, head_dim, -1)[:, perm]
+    return {
+        "q_proj.weight": q.reshape(n_heads * 2 * head_dim, -1),
+        "k_proj.weight": k.reshape(n_kv_heads * head_dim, -1),
+        "q_norm.weight": sd["q_norm.weight"][perm],
+        "k_norm.weight": sd["k_norm.weight"][perm],
+    }
+
+
+def _norm_gamma(mesh, weight):
+    """HF zero-centred q/k norm weight [HD] -> ttnn.rms_norm weight 1 + w, ROW_MAJOR [1, 1, HD / 32, 32], replicated."""
+    gamma = (weight.to(torch.float32) + 1.0).reshape(1, 1, -1, ttnn.TILE_SIZE).to(torch.bfloat16)
+    return ttnn.from_torch(
+        gamma,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )
+
+
+class AttentionOpsMixin:
+    """AttentionOpts items 1 and 2 for an attention block, shared by Qwen38Attention and the one-user-per-chip
+    Qwen38SlotAttention. Needs self.opts, self.tw (q_norm / k_norm as 1 + w) and, with norm_weight_in_rms_norm,
+    self.q_gamma / self.k_gamma (init_norm_weights)."""
+
+    def init_norm_weights(self, mesh, q_norm, k_norm):
+        """The q / k norm weights as ttnn.rms_norm weights (AttentionOpts.norm_weight_in_rms_norm)."""
+        if self.opts.norm_weight_in_rms_norm:
+            self.q_gamma = _norm_gamma(mesh, q_norm)
+            self.k_gamma = _norm_gamma(mesh, k_norm)
+
+    def _qk_norm(self, q, k):
+        """Per-head RMSNorm of q and k with the zero-centred HF weights (1 + w)."""
+        L1 = ttnn.L1_MEMORY_CONFIG
+        if self.opts.norm_weight_in_rms_norm:
+            q_normed = ttnn.rms_norm(q, epsilon=1e-6, weight=self.q_gamma, memory_config=L1)
+            k_normed = ttnn.rms_norm(k, epsilon=1e-6, weight=self.k_gamma, memory_config=L1)
+            return q_normed, k_normed
+        q_normed = ttnn.multiply(ttnn.rms_norm(q, epsilon=1e-6, memory_config=L1), self.tw["q_norm"], memory_config=L1)
+        k_normed = ttnn.multiply(ttnn.rms_norm(k, epsilon=1e-6, memory_config=L1), self.tw["k_norm"], memory_config=L1)
+        return q_normed, k_normed
+
+    def _gated(self, attn, gate, memory_config):
+        """attn * sigmoid(gate), the attention output gate."""
+        if self.opts.sigmoid_in_gate_multiply:
+            return ttnn.multiply(
+                attn, gate, input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID], memory_config=memory_config
+            )
+        return ttnn.multiply(attn, ttnn.sigmoid(gate, memory_config=ttnn.L1_MEMORY_CONFIG), memory_config=memory_config)
+
+
+class Qwen38Attention(AttentionOpsMixin, TPAttention):
+    def __init__(self, mesh, args, sd, tt_ccl, cache_dir=None, indexer_cfg=None, opts=AttentionOpts()):
         """sd: one layer's self_attn weights with HF names relative to `self_attn.` (q_proj, k_proj, v_proj,
         o_proj, q_norm, k_norm and indexer.*); a lazy checkpoint view stays lazy.
         cache_dir: device-weight cache directory of the attention weights (as for load_attention_weights_tp); the
         indexer's go to its indexer/ subdirectory.
-        indexer_cfg: QSA indexer config; defaults to the model's (IndexerConfig.from_args)."""
-        super().__init__(mesh, args, load_attention_weights_tp(mesh, sd, args, cache_dir=cache_dir), tt_ccl)
+        indexer_cfg: QSA indexer config; defaults to the model's (IndexerConfig.from_args).
+        opts: op-count reductions (AttentionOpts), all on by default."""
+        attn_sd, attn_cache_dir = sd, cache_dir
+        if opts.full_head_rope:
+            perm = full_head_rope_permutation(args.head_dim, args.rope_head_dim)
+            attn_sd = {**dict(sd), **_permute_qk_head_dims(sd, args.n_kv_heads, args.head_dim, perm)}
+            # Permuted q/k weights: their own cache files, never the unpermuted ones.
+            attn_cache_dir = None if cache_dir is None else Path(cache_dir) / "full_head_rope"
+        super().__init__(mesh, args, load_attention_weights_tp(mesh, attn_sd, args, cache_dir=attn_cache_dir), tt_ccl)
         # The indexer reads the full hidden state; the fused all-gather in-projection would hand forward_prefill
         # a K-sharded x.
         assert not self._fuse_agmm, "QSA needs the replicated attention input (fused AG in-projection is on)"
@@ -57,6 +207,38 @@ class Qwen38Attention(TPAttention):
             cache_dir=None if cache_dir is None else Path(cache_dir) / "indexer",
         )
         self.kv_cache = None  # SparseKVCache, see reset_state
+        self.opts = opts
+        self.init_norm_weights(mesh, attn_sd["q_norm.weight"], attn_sd["k_norm.weight"])
+
+    def _rope(self, q, k, cos_tt, sin_tt, cos_full, sin_full, memory_config, decode_batch=None):
+        """RoPE of q and k: the full-head rotary op per tensor (AttentionOpts.full_head_rope; tables from cos_full /
+        sin_full, or built here from cos / sin when not given) or the partial RoPE. Prefill: q / k [1, heads, S, HD];
+        decode (decode_batch = B = 1): [1, B, heads, HD], the heads in the sequence dim of the full-head op.
+        The full-head op consumes q and k (as the partial RoPE helpers leave them, their caller keeps them)."""
+        if not self.opts.full_head_rope:
+            if decode_batch is None:
+                q_roped = apply_partial_rope_prefill(q, cos_tt, sin_tt, self.NH, self.rope_dim)
+                k_roped = apply_partial_rope_prefill(k, cos_tt, sin_tt, self.NKV, self.rope_dim)
+            else:
+                q_roped = apply_partial_rope_decode(q, cos_tt, sin_tt, self.NH, decode_batch, self.rope_dim)
+                k_roped = apply_partial_rope_decode(k, cos_tt, sin_tt, self.NKV, decode_batch, self.rope_dim)
+            return q_roped, k_roped
+        owned = cos_full is None
+        if owned:
+            heads = None if decode_batch is None else self.NH
+            cos_full, sin_full = full_head_tables(self.mesh, cos_tt, sin_tt, self.HD, decode_heads=heads)
+        roped = []
+        for t in (q, k):
+            roped.append(
+                ttnn.experimental.rotary_embedding_hf(
+                    t, cos_full, sin_full, is_decode_mode=False, memory_config=memory_config
+                )
+            )
+            ttnn.deallocate(t)
+        if owned:
+            ttnn.deallocate(cos_full)
+            ttnn.deallocate(sin_full)
+        return roped
 
     def reset_state(self):
         """New sequence: reset the indexer's key caches. The KV cache is allocated once and kept: a query's index row
@@ -77,6 +259,8 @@ class Qwen38Attention(TPAttention):
         runtime_kv_positions=None,
         runtime_indexer_key_positions=None,
         runtime_indexer_block_positions=None,
+        cos_full=None,
+        sin_full=None,
     ):
         """Prefill with QSA of the tokens at positions start .. start + S - 1. x [1,1,S,dim] replicated on the row;
         cos/sin [1,1,S,rope_dim] at those positions. start 0 begins a new sequence; a later chunk (start a multiple
@@ -85,8 +269,10 @@ class Qwen38Attention(TPAttention):
         causal, so the real outputs do not see it); decode continues at start + valid_len, overwriting the padding's
         KV cache rows before it attends to them.
         rope_offset: RoPE position of the first token, when cos / sin start there (Qwen38QSAIndexer.forward_prefill);
-        the caches stay indexed from 0, and decode passes cur_pos and pos as cache indices."""
-        tw, NH, NKV = self.tw, self.NH, self.NKV
+        the caches stay indexed from 0, and decode passes cur_pos and pos as cache indices.
+        cos_full / sin_full: full_head_tables(cos, sin) (AttentionOpts.full_head_rope); built here when not given (the
+        model builds them once per step for all layers)."""
+        tw = self.tw
         S = x.shape[-2]
         if self.kv_cache is None:
             self.reset_state()
@@ -103,11 +289,8 @@ class Qwen38Attention(TPAttention):
 
         qg, kp, vp = self._qkv(x)
         q, gate_flat, k, v = self._make_heads(qg, kp, vp, S)
-        L1 = ttnn.L1_MEMORY_CONFIG
-        q = ttnn.multiply(ttnn.rms_norm(q, epsilon=1e-6, memory_config=L1), tw["q_norm"], memory_config=L1)
-        k = ttnn.multiply(ttnn.rms_norm(k, epsilon=1e-6, memory_config=L1), tw["k_norm"], memory_config=L1)
-        q = apply_partial_rope_prefill(q, cos_tt, sin_tt, NH, self.rope_dim)
-        k = apply_partial_rope_prefill(k, cos_tt, sin_tt, NKV, self.rope_dim)
+        q, k = self._qk_norm(q, k)
+        q, k = self._rope(q, k, cos_tt, sin_tt, cos_full, sin_full, ttnn.L1_MEMORY_CONFIG)
 
         if runtime_kv_positions is None:
             self.kv_cache.write(k, v, start)
@@ -120,19 +303,20 @@ class Qwen38Attention(TPAttention):
         ttnn.deallocate(indices)
 
         attn = self._concat_heads(attn)
-        gated = ttnn.multiply(attn, ttnn.sigmoid(gate_flat, memory_config=L1), memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        gated = self._gated(attn, gate_flat, ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(attn)
         ttnn.deallocate(gate_flat)
         partial = self._wo_proj(gated, tw["wo"])
         ttnn.deallocate(gated)
         return tpc.tp_all_reduce(partial, self.mesh, self.tt_ccl, self.args)
 
-    def forward_prefill_split(self, x, cos_tt, sin_tt, step):
+    def forward_prefill_split(self, x, cos_tt, sin_tt, step, cos_full=None, sin_full=None):
         """One step of a row-split prefill (tt/row_split.py). x [1, 1, C, dim]: on mesh row r the step's tokens of row
         r; cos / sin [1, 1, C, rope_dim] at their positions (per row) -> [1, 1, C, dim] like forward_prefill. The
         step's K / V of all rows are written to every row's KV cache before any row attends, so each row's queries see
-        the whole sequence up to themselves."""
-        tw, NH, NKV = self.tw, self.NH, self.NKV
+        the whole sequence up to themselves. cos_full / sin_full: as for forward_prefill (with full_head_rope the q / k
+        weights are permuted at load, so the split must take the same RoPE)."""
+        tw = self.tw
         S = x.shape[-2]
         if self.kv_cache is None:
             self.reset_state()
@@ -140,11 +324,8 @@ class Qwen38Attention(TPAttention):
 
         qg, kp, vp = self._qkv(x)
         q, gate_flat, k, v = self._make_heads(qg, kp, vp, S)
-        L1 = ttnn.L1_MEMORY_CONFIG
-        q = ttnn.multiply(ttnn.rms_norm(q, epsilon=1e-6, memory_config=L1), tw["q_norm"], memory_config=L1)
-        k = ttnn.multiply(ttnn.rms_norm(k, epsilon=1e-6, memory_config=L1), tw["k_norm"], memory_config=L1)
-        q = apply_partial_rope_prefill(q, cos_tt, sin_tt, NH, self.rope_dim)
-        k = apply_partial_rope_prefill(k, cos_tt, sin_tt, NKV, self.rope_dim)
+        q, k = self._qk_norm(q, k)
+        q, k = self._rope(q, k, cos_tt, sin_tt, cos_full, sin_full, ttnn.L1_MEMORY_CONFIG)
 
         gathered = []
         for t in (k, v):  # [1, 1, C, HD] (one KV head) -> [1, 1, rows * C, HD], positions step.start .. end - 1
@@ -159,21 +340,22 @@ class Qwen38Attention(TPAttention):
         ttnn.deallocate(indices)
 
         attn = self._concat_heads(attn)
-        gated = ttnn.multiply(attn, ttnn.sigmoid(gate_flat, memory_config=L1), memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        gated = self._gated(attn, gate_flat, ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(attn)
         ttnn.deallocate(gate_flat)
         partial = self._wo_proj(gated, tw["wo"])
         ttnn.deallocate(gated)
         return tpc.tp_all_reduce(partial, self.mesh, self.tt_ccl, self.args)
 
-    def forward_decode(self, x, cur_pos_tt, cos_tt, sin_tt, page_table=None, pos=None):
+    def forward_decode(self, x, cur_pos_tt, cos_tt, sin_tt, page_table=None, pos=None, cos_full=None, sin_full=None):
         """One decode step with QSA. x [1,1,B,dim] replicated on the row; cos / sin as for
         TPAttention.forward_decode. One user per mesh row (B = 1): the indexer keeps one sequence.
         The cache row is written at the indexer's position (host side); cur_pos_tt is not read.
-        pos: the host value of cur_pos_tt, checked against the indexer's own count."""
+        pos: the host value of cur_pos_tt, checked against the indexer's own count.
+        cos_full / sin_full: full_head_tables(cos, sin, decode_heads=n_local_heads), as for forward_prefill."""
         assert page_table is None and not self.use_paged, "QSA decode supports the internal KV cache only"
         assert self.B == 1, "QSA decode keeps one sequence per mesh row (max_batch_size=1)"
-        tw, B, NH, NKV = self.tw, self.B, self.NH, self.NKV
+        tw, B = self.tw, self.B
         L1 = ttnn.L1_MEMORY_CONFIG
         if self.kv_cache is None:
             self.reset_state()
@@ -182,10 +364,8 @@ class Qwen38Attention(TPAttention):
 
         qg, kp, vp = self._qkv(x)
         q, gate, k, v = self._make_heads_decode(qg, kp, vp, B)
-        q = ttnn.multiply(ttnn.rms_norm(q, epsilon=1e-6, memory_config=L1), tw["q_norm"], memory_config=L1)
-        k = ttnn.multiply(ttnn.rms_norm(k, epsilon=1e-6, memory_config=L1), tw["k_norm"], memory_config=L1)
-        q = apply_partial_rope_decode(q, cos_tt, sin_tt, NH, B, self.rope_dim)
-        k = apply_partial_rope_decode(k, cos_tt, sin_tt, NKV, B, self.rope_dim)
+        q, k = self._qk_norm(q, k)
+        q, k = self._rope(q, k, cos_tt, sin_tt, cos_full, sin_full, ttnn.DRAM_MEMORY_CONFIG, decode_batch=B)
 
         self.kv_cache.write(k, v, pos)  # k / v [1, 1, 1, HD]: one user, one KV head
         ttnn.deallocate(k)
@@ -198,7 +378,7 @@ class Qwen38Attention(TPAttention):
         attn_out = ttnn.to_memory_config(ttnn.transpose(attn, 1, 2), L1)  # [1, B, NH, HD], as SDPA decode
         ttnn.deallocate(attn)
 
-        gated = ttnn.multiply(attn_out, ttnn.sigmoid(gate, memory_config=L1), memory_config=L1)
+        gated = self._gated(attn_out, gate, L1)
         ttnn.deallocate(attn_out)
         ttnn.deallocate(gate)
         gated_flat = self._concat_heads_decode(gated, B)  # consumes + deallocates gated
