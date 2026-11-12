@@ -1,0 +1,8 @@
+ID=t634-e25on
+TASK=t634
+CONFIG=t634-e25on
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t634
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t634/env634.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t634/run634.sh e25on
+NEEDS=/home/smarton/fasth3/data/t634/jit,/home/smarton/fasth3/data/ltx25/diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors,/home/smarton/fasth3/data/ltx25/vae/ltx-2.5-video-vae-conv-bf16.safetensors
