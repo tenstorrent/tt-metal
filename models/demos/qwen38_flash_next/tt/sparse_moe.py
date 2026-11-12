@@ -19,8 +19,6 @@ the dense path's, so both paths pick the same experts (a router with permuted co
 differently).
 """
 
-import os
-
 import torch
 
 import ttnn
@@ -63,16 +61,6 @@ BFP8_TILE_BYTES = 1088
 # The fabric-2D ops send a whole token (hidden 2560 bf16 = 5120 B) plus the forwarding metadata in one packet
 # (fabric2d_min_payload_bytes: 5184 B), more than the 4352 B default. 8 bfp8 tiles, the size measured on Galaxy.
 FABRIC2D_MAX_PAYLOAD_BYTES = 8 * BFP8_TILE_BYTES
-
-
-# Set to "1": the sparse prefill MoE dispatches / combines with the fabric-2D ops (MoEConfig.sparse_fabric2d, through
-# Qwen38FlashNextModelArgs.moe_sparse_fabric2d), and demo.open_galaxy opens the mesh with fabric2d_router_config().
-SPARSE_FABRIC2D_ENV = "QWEN38_SPARSE_FABRIC2D"
-
-
-def sparse_fabric2d_enabled():
-    """The fabric-2D sparse MoE switch: off unless SPARSE_FABRIC2D_ENV=1."""
-    return os.environ.get(SPARSE_FABRIC2D_ENV) == "1"
 
 
 def fabric2d_min_payload_bytes(hidden):

@@ -30,7 +30,6 @@ from models.demos.qwen38_flash_next.tt.rope import (
     rope_parameters_without_vllm,
 )
 from models.demos.qwen38_flash_next.tt.run_config import RunConfig
-from models.demos.qwen38_flash_next.tt.sparse_moe import sparse_fabric2d_enabled
 from models.demos.qwen38_flash_next.tt.weight_mapping import hub_snapshot
 
 DEFAULT_HF_MODEL = "Qwen/Qwen3.8-Flash-Next"
@@ -95,9 +94,6 @@ class Qwen38FlashNextModelArgs(Qwen36ModelArgs):
         self.moe_norm_topk_prob = bool(getattr(text_config, "norm_topk_prob", True))
         self.moe_decoder_sparse_step = getattr(text_config, "decoder_sparse_step", 1) or 1
         self.mlp_only_layers = set(getattr(text_config, "mlp_only_layers", None) or [])
-        # Sparse prefill MoE dispatch / combine through the fabric-2D ops (MoEConfig.sparse_fabric2d):
-        # QWEN38_SPARSE_FABRIC2D=1; the mesh must be opened with sparse_moe.fabric2d_router_config().
-        self.moe_sparse_fabric2d = sparse_fabric2d_enabled()
 
         # RoPE: Qwen36ModelArgs has read rope_theta, rope_head_dim and mrope_section from the served parameters;
         # inv_freq and the YaRN attention scaling come from here.

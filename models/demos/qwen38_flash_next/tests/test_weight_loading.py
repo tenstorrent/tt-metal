@@ -173,7 +173,7 @@ def test_sparse_fabric2d_switch_reaches_the_moe_config(checkpoint, monkeypatch, 
     fabric-2D sparse MoE: model args -> MoEConfig.from_args, as the model builds its MoE layers."""
     from models.demos.qwen38_flash_next.tt.model_config import Qwen38FlashNextModelArgs
     from models.demos.qwen38_flash_next.tt.moe import MoEConfig
-    from models.demos.qwen38_flash_next.tt.sparse_moe import SPARSE_FABRIC2D_ENV
+    from models.demos.qwen38_flash_next.tt.run_config import SPARSE_FABRIC2D_ENV
 
     monkeypatch.setenv("HF_MODEL", str(checkpoint))
     if value is None:
