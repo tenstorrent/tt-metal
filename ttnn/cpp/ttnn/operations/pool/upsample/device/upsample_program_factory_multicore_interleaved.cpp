@@ -160,8 +160,6 @@ ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreInterleavedProgramFact
         {"output_page_size", static_cast<std::uint32_t>(writer_unit_size)},
         {"scale_h", scale_factor_h},
         {"scale_w", scale_factor_w},
-        {"height", output_shape[1]},
-        {"width", output_shape[2]},
     };
 
     if (is_tiled_layout) {
@@ -192,7 +190,9 @@ ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreInterleavedProgramFact
             .endpoint_type = metal2::DFBEndpointType::CONSUMER}},
         .tensor_bindings = {metal2::TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"}},
         .compile_time_args = std::move(writer_cta),
-        .runtime_arg_schema = {.runtime_arg_names = {"num_blocks_to_read", "start_block_id"}},
+        // The output height and width are runtime args, so the binary does not
+        // depend on them.
+        .runtime_arg_schema = {.runtime_arg_names = {"num_blocks_to_read", "start_block_id", "height", "width"}},
         .hw_config = ttnn::create_writer_datamovement_config(),
     };
 
@@ -273,7 +273,10 @@ ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreInterleavedProgramFact
         metal2::AddRuntimeArgsForNode(
             writer_run_args.runtime_arg_values,
             core,
-            {{"num_blocks_to_read", blocks_per_core}, {"start_block_id", blocks_processed}});
+            {{"num_blocks_to_read", blocks_per_core},
+             {"start_block_id", blocks_processed},
+             {"height", output_shape[1]},
+             {"width", output_shape[2]}});
         if (is_tiled_layout) {
             metal2::AddRuntimeArgsForNode(
                 compute_run_args.runtime_arg_values, core, {{"per_core_block_cnt", blocks_per_core}});
