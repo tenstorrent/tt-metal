@@ -20,11 +20,12 @@ PACKAGE = Path(rc.__file__).resolve().parents[1]
 
 
 def test_defaults_without_any_variable():
-    """The defaults are what serving runs: the fused GDN decode on, the other switches off."""
+    """The defaults are what serving runs: the fused GDN decode, the sparse prefill MoE and the row split on, the
+    other switches off."""
     assert RunConfig.from_env({}) == RunConfig()
     assert RunConfig().as_dict() == {
         "gdn_decode_fused": True,
-        "sparse_prefill": False,
+        "sparse_prefill": True,
         "multicore_router": False,
         "fused_shared_expert": False,
         "async_tp_reduce": False,
@@ -145,7 +146,7 @@ def test_the_switches_reach_the_model_args():
     cfg = MoEConfig.from_args(args)
     assert cfg.sparse_prefill and cfg.multicore_router and cfg.fused_shared_expert
     assert args.gdn_decode_fused  # the default
-    RunConfig(gdn_decode_fused=False).apply_to_args(args)
+    RunConfig(gdn_decode_fused=False, sparse_prefill=False).apply_to_args(args)
     cfg = MoEConfig.from_args(args)
     assert not (cfg.sparse_prefill or cfg.multicore_router or cfg.fused_shared_expert or args.gdn_decode_fused)
 

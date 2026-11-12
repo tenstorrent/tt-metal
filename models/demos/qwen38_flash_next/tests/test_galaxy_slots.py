@@ -36,6 +36,10 @@ test_traced_decode_alternating_prefill: the serving startup (every prefill varia
 then rounds of a slot reused by a new user, cycling three prompt lengths, each followed by traced decode steps of every
 user (checked against HF), while another user's decode crosses into the next QSA width. After startup nothing is
 captured or released: neither the new prompt lengths nor the wider width.
+test_sparse_prefill_slots: the same stack with 256-token prefill passes, so a mesh row's pass of 4 x 256 tokens takes
+the sparse prefill MoE (tt/sparse_moe.py) and the last, shorter pass the dense one. After the serving startup, prefill
+logits and traced decode must match HF, and a slot reused by new prompts whose prefill runs the sparse experts must
+neither compile a program (ensure_warm) nor capture or release a trace.
 Hardware only (sparse_sdpa).
 """
 
@@ -58,6 +62,7 @@ from models.demos.qwen38_flash_next.tt.model import (
 from models.demos.qwen38_flash_next.tt.model_config import Qwen38FlashNextModelArgs
 from models.demos.qwen38_flash_next.tt.qsa_indexer import IndexerConfig
 from models.demos.qwen38_flash_next.tt.slot_trace import TRACE_REGION_SIZE, SlotDecodeTrace
+from models.demos.qwen38_flash_next.tt.sparse_moe import SPARSE_MIN_TOKENS_PER_ROW, SparseRoutedExperts
 from models.demos.qwen38_flash_next.tt.weight_mapping import StateDictCheckpoint
 
 PCC = 0.99
@@ -73,7 +78,7 @@ def _check(actual, expected, what):
     assert p >= PCC, f"{what}: PCC {p:.6f} < {PCC}"
 
 
-def _model(mesh_device):
+def _model(mesh_device, prefill_chunk=PREFILL_CHUNK):
     """The bounded random-weight stack, one user per chip, and its HF reference -> (model, hf_model, cfg)."""
     os.environ.setdefault("HF_MODEL", "Qwen/Qwen3.8-Flash-Next")
     args = Qwen38FlashNextModelArgs(mesh_device, max_batch_size=1, max_seq_len=MAX_SEQ_LEN)
@@ -87,7 +92,7 @@ def _model(mesh_device):
         n_layers=N_LAYERS,
         text_config=cfg,
         indexer_cfg=replace(IndexerConfig.from_args(args), budget=BUDGET),
-        prefill_chunk=PREFILL_CHUNK,
+        prefill_chunk=prefill_chunk,
         slot_users=True,
     )
     return model, hf_model, cfg
@@ -723,3 +728,82 @@ def test_paused_users_keep_their_state(mesh_device, decode_mode, gdn):
     finally:
         if traced is not None:
             traced.release()
+
+
+SPARSE_PREFILL_CHUNK = 2 * PREFILL_CHUNK  # a pass of 4 users x 256 tokens is 1024 tokens per row: the sparse minimum
+SPARSE_ROUNDS = 4  # slot 5 reused with the same prompt length, 300 tokens
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
+def test_sparse_prefill_slots(mesh_device, monkeypatch):
+    model, hf_model, cfg = _model(mesh_device, prefill_chunk=SPARSE_PREFILL_CHUNK)
+    cols = mesh_device.shape[1]
+    assert model.args.moe_sparse_prefill, "the sparse prefill MoE is off (QWEN38_SPARSE_PREFILL=0?)"
+    assert cols * SPARSE_PREFILL_CHUNK >= SPARSE_MIN_TOKENS_PER_ROW, "a full pass must reach the sparse minimum"
+
+    # The serving startup: every prefill variant, then the trace of every QSA width; nothing is captured or released
+    # after it.
+    print(f"warm-up: prefill {model.warm_up_prefill()}")
+    traced = SlotDecodeTrace(model)
+    print(f"warm-up: decode traces {traced.warm_up()}")
+    startup = traced.events()
+
+    sparse_rows = []  # tokens per row of every sparse routed-expert call after the warm-up
+    routed_partial = SparseRoutedExperts.routed_partial
+
+    def counting(self, x, *a, **kw):
+        sparse_rows.append(x.shape[-2])
+        return routed_partial(self, x, *a, **kw)
+
+    monkeypatch.setattr(SparseRoutedExperts, "routed_partial", counting)
+
+    g = torch.Generator().manual_seed(17)
+    steps = 2  # traced decode steps per round
+
+    def sequence(length, decode_steps):
+        return torch.randint(0, cfg.vocab_size, (length + decode_steps,), generator=g)
+
+    def decode(pos, seqs, refs, what):
+        for i in range(steps):
+            tokens = torch.zeros(model.rows, cols, dtype=torch.long)
+            active = torch.zeros(model.rows, cols, dtype=torch.bool)
+            for s in pos:
+                tokens[divmod(s, cols)] = seqs[s][pos[s]]
+                active[divmod(s, cols)] = True
+            logits = traced.decode(tokens, active)
+            for s in pos:
+                _check(logits[divmod(s, cols)], refs[s][pos[s]], f"{what} step {i}: slot {s} at {pos[s]}")
+                pos[s] += 1
+
+    # Passes (0, 256) and (256, 256) are sparse (1024 tokens per row), (512, 128) is dense (512 tokens per row).
+    base = {0: 600, 18: 300, 31: 260}
+    seqs = {s: sequence(n, steps * (SPARSE_ROUNDS + 1)) for s, n in base.items()}
+    refs = {s: ref.run_causal_lm(hf_model, q[None])[0] for s, q in seqs.items()}
+    out = model.prefill_slots({s: seqs[s][:n] for s, n in base.items()})
+    for s, n in base.items():
+        _check(out[s], refs[s][n - 1], f"slot {s} prefill {n} (sparse passes)")
+    assert sparse_rows, "no prefill pass took the sparse experts"
+    assert set(sparse_rows) == {cols * SPARSE_PREFILL_CHUNK}, f"sparse calls of {sorted(set(sparse_rows))} tokens"
+    pos = dict(base)
+    decode(pos, seqs, refs, "decode after the sparse prefill")
+
+    try:
+        for r in range(SPARSE_ROUNDS):
+            if r:
+                model.slots.free(5)
+            seqs[5] = sequence(300, steps)
+            refs[5] = ref.run_causal_lm(hf_model, seqs[5][None])[0]
+            calls = len(sparse_rows)
+            # ensure_warm: a program variant the warm-up missed fails the prefill (the decode traces are live)
+            out = model.prefill_slots({5: seqs[5][:300]})
+            _check(out[5], refs[5][299], f"round {r}: slot 5 reused, prefill 300")
+            assert len(sparse_rows) > calls, f"round {r}: the prefill did not take the sparse experts"
+            pos[5] = 300
+            decode(pos, seqs, refs, f"round {r}")
+            print(f"round {r}: {traced.events()}")
+            assert traced.events() == startup, f"round {r}: {traced.events()} after startup {startup}"
+    finally:
+        traced.release()

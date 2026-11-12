@@ -224,7 +224,7 @@ Every switch that changes what the model runs is read in one place, [`tt/run_con
 | Variable | Switch | Default |
 |---|---|---|
 | `QWEN38_GDN_DECODE_FUSED` | Fused `gdn_decode` kernel for the GDN decode | `1` |
-| `QWEN38_SPARSE_PREFILL` | Sparse MoE experts in prefill | `0` |
+| `QWEN38_SPARSE_PREFILL` | Sparse MoE experts in prefill | `1` |
 | `QWEN38_MULTICORE_ROUTER` | Multicore TopK MoE router | `0` |
 | `QWEN38_FUSED_SHARED_EXPERT` | Shared expert gate / up / scale as one linear | `0` |
 | `QWEN38_ASYNC_TP_REDUCE` | Asynchronous TP all-reduce in decode. It needs one decode token per mesh row, so it works in the one-user-per-row layout only; with one user per chip (server, bench, demo) it is logged as not supported and stays off | `0` |
@@ -270,6 +270,7 @@ The serving spec (tt-inference-server, `qwen4_exp` on `BLACKHOLE_GALAXY`) needs 
   - GDN output gate `sigmoid` (`output_gate_type`).
   - 24 query / 2 KV heads, head dim 256, partial RoPE (0.25) with text-only M-RoPE, plain or YaRN (`tt/rope.py`: one host table of every position, sliced per prefill / decode step; the YaRN attention scaling is baked into cos / sin). KV heads are replicated to one per TP device.
   - MoE: 512 experts, top-10, softmax router with renormalised weights, sigmoid-gated shared expert.
+    Prefill runs the routed experts sparsely (`tt/sparse_moe.py`: only each expert's own tokens) from 1024 tokens per row (a multiple of 64), in both layouts; shorter prefills and decode run them densely. `QWEN38_SPARSE_PREFILL=0` forces the dense path, and the path each prefill size takes is logged once.
   - QSA on the full-attention layers (`tt/qsa_indexer.py`, `tt/attention.py`): keys mean-pooled into blocks of 4, each query keeps its 512 best-scoring complete blocks plus its partial tail block (2048-token budget); a query that sees at most 512 complete blocks keeps every token. The indexer emits each query's token indices, and attention gathers only those rows of the KV cache (`tt/sparse_kv_cache.py`, `ttnn.transformer.sparse_sdpa`; rows stored as `[V | K]`, query heads padded to 32) in prefill and decode; decode caches the pooled block keys. A prefill chunk scores its queries against every block so far in groups whose fp32 scores stay below `SCORE_BYTES` (512 MB), so no prefill buffer grows with the square of the prompt.
 - **Tests:** compare every chip's output against the official HF `qwen4_exp` modules (`tests/hf_reference.py`) with seeded bf16 random weights. Each mesh row gets its own input.
 

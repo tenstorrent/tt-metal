@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import torch
+from loguru import logger
 
 import ttnn
 from models.demos.blackhole.qwen36.tt import tp_common as tpc
@@ -155,6 +156,18 @@ class MoEConfig:
         return cls(**kw)
 
 
+_LOGGED_PATHS = set()
+
+
+def _log_path(n, sparse_on, sparse):
+    """Log which routed-expert path n tokens per row take, once per (n, switch) per process."""
+    if n == 1 or (n, sparse_on) in _LOGGED_PATHS:
+        return
+    _LOGGED_PATHS.add((n, sparse_on))
+    why = "" if sparse or not sparse_on else " (below the sparse minimum or not a multiple of 64)"
+    logger.info(f"MoE prefill of {n} tokens per row: {'sparse' if sparse else 'dense'} experts{why}")
+
+
 def expert_mapping(mesh, n_experts):
     """[1, 1, E, D] one-hot expert -> device (row-major device ids), replicated, as all_to_all expects."""
     nd = mesh.get_num_devices()
@@ -203,7 +216,9 @@ class Qwen38MoE:
                 return False
             return Path(f"{cache_dir / name}_dtype_{dtype.name}_layout_{layout.name}.tensorbin").is_file()
 
-        def put(make, mapper, name, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG):
+        def put(
+            make, mapper, name, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        ):
             # make() builds the host tensor from the checkpoint. With a cached device tensor it is not
             # called, so a lazy state dict never reads the (~5 GB per layer) expert weights from disk.
             t = None if cached(name, dtype, layout) else make().contiguous()
@@ -266,7 +281,9 @@ class Qwen38MoE:
         if cfg.fused_shared_expert:
             self.w_sh_gate = self.w_sh_up = self.w_sh_scale = None
             if cfg.hidden % (SHARED_FUSED_ACT_CORES * ttnn.TILE_SIZE) != 0:
-                raise ValueError(f"hidden {cfg.hidden} does not split into {SHARED_FUSED_ACT_CORES} tile-aligned shards")
+                raise ValueError(
+                    f"hidden {cfg.hidden} does not split into {SHARED_FUSED_ACT_CORES} tile-aligned shards"
+                )
             fused_width = 2 * (cfg.shared_inter // mesh.shape[cfg.tp_axis]) + ttnn.TILE_SIZE
             self.w_sh_gate_up_scale = put(
                 lambda: concat_shared_weights(
@@ -595,7 +612,9 @@ class Qwen38MoE:
 
     def forward(self, x):
         indices, weights = self.route(x)
-        if self.uses_sparse_experts(x.shape[-2]):
+        sparse = self.uses_sparse_experts(x.shape[-2])
+        _log_path(x.shape[-2], self.cfg.sparse_prefill, sparse)
+        if sparse:
             routed = self.sparse.routed_partial(x, indices, weights)
         else:
             routed = self._routed_partial(x, indices, weights)

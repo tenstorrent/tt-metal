@@ -9,7 +9,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | Variable                      | Switch                                     | Default |
 |-------------------------------|--------------------------------------------|---------|
 | QWEN38_GDN_DECODE_FUSED       | fused gdn_decode kernel for the GDN decode | 1       |
-| QWEN38_SPARSE_PREFILL      | sparse MoE experts in prefill              | 0       |
+| QWEN38_SPARSE_PREFILL         | sparse MoE experts in prefill              | 1       |
 | QWEN38_MULTICORE_ROUTER       | multicore TopK MoE router                  | 0       |
 | QWEN38_FUSED_SHARED_EXPERT    | shared expert gate/up/scale as one linear  | 0       |
 | QWEN38_ASYNC_TP_REDUCE        | async TP all-reduce in decode (row layout) | 0       |
@@ -139,7 +139,9 @@ class RunConfig:
     """The switches a model is built with. Defaults are what every entry point runs without any variable set."""
 
     gdn_decode_fused: bool = True
-    sparse_prefill: bool = False
+    # The routed experts of a prefill pass run sparsely (tt/sparse_moe.py) from SPARSE_MIN_TOKENS_PER_ROW tokens per
+    # row, in both layouts; shorter passes and decode stay dense.
+    sparse_prefill: bool = True
     multicore_router: bool = False
     fused_shared_expert: bool = False
     async_tp_reduce: bool = False
@@ -157,7 +159,7 @@ class RunConfig:
             )
         return cls(
             gdn_decode_fused=gdn_decode_fused,
-            sparse_prefill=env_flag(SPARSE_PREFILL_ENV, environ=environ),
+            sparse_prefill=env_flag(SPARSE_PREFILL_ENV, default=True, environ=environ),
             multicore_router=env_flag(MULTICORE_ROUTER_ENV, environ=environ),
             fused_shared_expert=env_flag(FUSED_SHARED_EXPERT_ENV, environ=environ),
             async_tp_reduce=env_flag(ASYNC_TP_REDUCE_ENV, environ=environ),
