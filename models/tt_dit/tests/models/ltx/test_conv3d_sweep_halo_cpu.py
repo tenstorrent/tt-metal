@@ -71,7 +71,7 @@ def test_ltx25_halo_layers_key_into_table(name, C_in, C_out, T, H, W, key, logic
     ids=["s4_res", "s1_up", "s1_res", "s2_res", "s3_res", "s3_chg"],
 )
 def test_ltx25_halo_winners_in_table(key, blocking):
-    # The T_out_block 2 winners stay opt-in (LTX_VAE_T2_BLOCKINGS=1) until a device test passes.
+    # The T_out_block 2 winners sit in their own table (LTX_VAE_T2_BLOCKINGS=0 falls back to _BLOCKINGS).
     table = _LTX_4X8_T2_BLOCKINGS if blocking[2] == 2 else _BLOCKINGS
     assert table[key] == blocking
 

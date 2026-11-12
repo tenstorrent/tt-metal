@@ -734,7 +734,7 @@ _HALO_LAST_KEYS = {
 }
 
 
-# Opt-in (LTX_VAE_T2_BLOCKINGS=1) until a device test passes: T_out_block 2 for the LTX VAE's 4x8 1080p
+# On by default (LTX_VAE_T2_BLOCKINGS=0 turns it off): T_out_block 2 for the LTX VAE's 4x8 1080p
 # res/chg convs, swept with the halo reader. Exact (mesh, shape) keys only; it does not feed the T-relaxed lookup.
 _LTX_4X8_T2_BLOCKINGS = {
     (4, 8, 512, 512, (3, 3, 3), 39, 17, 15): (64, 256, 2, 2, 8),  # ltx_s1_res — 2435us halo (T1 H4 W8: 2863us)
@@ -837,7 +837,7 @@ def get_conv3d_config(
     channel_key = (in_channels, out_channels, kernel_size)
 
     exact = _BLOCKINGS.get(blocking_key)
-    if os.environ.get("LTX_VAE_T2_BLOCKINGS", "0") == "1":
+    if os.environ.get("LTX_VAE_T2_BLOCKINGS", "1") != "0":
         exact = _LTX_4X8_T2_BLOCKINGS.get(blocking_key, exact)
     if exact is not None:
         C_in_block, C_out_block, T_out_block, H_out_block, W_out_block = exact

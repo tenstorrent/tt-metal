@@ -4,7 +4,7 @@
 
 The arm is set by LTX_FUSE_YUV_OUTPUT (0: unpatch to BCTHW, then fast_device_to_host_yuv; 1: the fused YUV
 path) and, on the fused path, LTX_VAE_FUSE_UNPATCH (0: reshape + permute conv_out's output to CHWT, then
-rgb_to_yuv; 1: rgb_to_yuv reads conv_out's patchified output directly). Both default to 0.
+rgb_to_yuv; 1: rgb_to_yuv reads conv_out's patchified output directly). Both default to 1.
 Weights: $VAE_CKPT (LTX conv VAE safetensors, decoder built from its header config) if set, else random
 init. Latents: $AB_LATENT_DIR/seed<s>.pt (1080p latents, 128x19x34x60) if set, else seeded randn. Each run
 prints one md5 per seed and saves the yuv outputs to $AB_OUT_DIR/yuv_y<0|1>r<0|1>_s<seed>.pt, then prints AB
@@ -61,8 +61,8 @@ def test_vae_ltx_fuse_unpatch_ab(mesh_device, device_params):
         _TorchLTXVideoDecoder,
     )
 
-    yuv = os.environ.get("LTX_FUSE_YUV_OUTPUT", "0")
-    fuse = os.environ.get("LTX_VAE_FUSE_UNPATCH", "0")
+    yuv = os.environ.get("LTX_FUSE_YUV_OUTPUT", "1")
+    fuse = os.environ.get("LTX_VAE_FUSE_UNPATCH", "1")
     arm = f"y{yuv}r{fuse}"
     ckpt = os.environ.get("VAE_CKPT")
     cfg = _vae_header_config(ckpt) if ckpt else {}

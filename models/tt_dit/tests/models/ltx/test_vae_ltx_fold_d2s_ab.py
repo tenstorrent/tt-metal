@@ -48,7 +48,7 @@ def test_vae_ltx_fold_d2s_ab(mesh_device, device_params):
         H, W = 1088, 1920
     rows, cols = tuple(mesh_device.shape)
 
-    fold = os.environ.get("LTX_VAE_FOLD_D2S", "0")
+    fold = os.environ.get("LTX_VAE_FOLD_D2S", "1")
     arm = f"d{fold}"
     torch.manual_seed(42)
     tdec = _TorchLTXVideoDecoder(
