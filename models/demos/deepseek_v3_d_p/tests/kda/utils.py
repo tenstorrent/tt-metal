@@ -5,16 +5,26 @@
 from __future__ import annotations
 
 import json
+import statistics
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+import pytest
 import torch
+from loguru import logger
 
 import ttnn
-from models.demos.deepseek_v3_d_p.reference.kda import KDAReferenceState
+from models.common.ci_failure import assert_perf_gate
+from models.demos.deepseek_v3_d_p.reference.kda import KDAReferenceState, kda_forward_reference
 from models.demos.deepseek_v3_d_p.reference.kda.config import KDAConfig
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
+    fabric2d_device_params,
+    torus_x_device_params,
+    torus_xy_device_params,
+    torus_y_device_params,
+)
 from models.demos.deepseek_v3_d_p.tests.kda.checkpoint_utils import (
     KIMI_K3_FIRST_KDA_LAYER,
     KIMI_K3_HF_REVISION,
@@ -22,11 +32,161 @@ from models.demos.deepseek_v3_d_p.tests.kda.checkpoint_utils import (
     kda_state_dict_sha256,
     load_kda_layer_state_dict,
 )
-from models.demos.deepseek_v3_d_p.tt.kda.config import KDAProgramConfig, kimi_k3_program_config
+from models.demos.deepseek_v3_d_p.tt.kda.config import (
+    KDAProgramConfig,
+    KDARecurrenceProgramConfig,
+    kimi_k3_program_config,
+)
 from models.demos.deepseek_v3_d_p.tt.kda.kda import KdaState, ttKDA
+from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import KdaStates, allocate_native_state, device_scalar
 from models.demos.deepseek_v3_d_p.tt.kda.weights import KDAWeights
+from models.demos.deepseek_v3_d_p.tt.mla.utils import rotated_chip_positions
+from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.tt_transformers.tt.ccl import TT_CCL
-from tests.ttnn.unit_tests.operations.experimental.kda.kda_test_utils import assert_accurate
+from tests.ttnn.profiling.realtime_profiler_utils import profile_realtime_program_merged
+from tests.ttnn.unit_tests.operations.experimental.kda.kda_test_utils import assert_accurate, decode_tail
+
+
+def kda_device_params(mesh_shape: tuple[int, int], **overrides) -> dict:
+    """The fabric a KDA test opens on ``mesh_shape``: a 2D fabric, as Kimi-K3 runs on, with K3's fabric payload.
+
+    8x4 takes K3's TorusXY, a ring of chips the torus over its one axis (TorusY for Nx1, TorusX for 1xN), and 2x2,
+    2x4 and 4x2 an unwrapped Fabric2D.
+    """
+    rows, columns = mesh_shape
+    if (rows, columns) == (8, 4):
+        profile = torus_xy_device_params
+    elif columns == 1 and rows > 1:
+        profile = torus_y_device_params
+    elif rows == 1 and columns > 1:
+        profile = torus_x_device_params
+    else:
+        profile = fabric2d_device_params
+    return profile(fabric_payload_size=KimiK3Config.FABRIC_PAYLOAD_SIZE, **overrides)
+
+
+def kda_mesh_param(shape: tuple[int, int], topology: str, case_id: str, device_params: dict | None = None):
+    """A (mesh_device, device_params) case on ``shape``, run only where the cluster has ``topology``."""
+    return pytest.param(
+        shape,
+        kda_device_params(shape) if device_params is None else device_params,
+        marks=pytest.mark.requires_mesh_topology(mesh_shape=shape, topology=topology),
+        id=case_id,
+    )
+
+
+def closed_form_tensor(*shape: int, offset: float = 0.0, scale: float = 1e-3) -> torch.Tensor:
+    """Cheap finite values with no generator, for determinism checks (accuracy is checked elsewhere)."""
+    count = 1
+    for size in shape:
+        count *= size
+    return ((torch.arange(count, dtype=torch.float32) % 251) * scale + offset).reshape(shape)
+
+
+class DeviceMismatch:
+    """Bit-exact comparisons kept on device: each reduces its elementwise mismatch to one value per chip, and
+    ``assert_none`` reads them back once at the end."""
+
+    def __init__(self, mesh_device: ttnn.MeshDevice):
+        self._tp_size = tuple(mesh_device.shape)[1]
+        self._markers: list[tuple[str, ttnn.Tensor, set[int] | None]] = []
+
+    def compare(self, reference: ttnn.Tensor, actual: ttnn.Tensor, name: str, ranks: set[int] | None = None):
+        """Record whether ``actual`` differs from ``reference`` anywhere; only SP ``ranks`` count, if given (mesh axis
+        0 is SP)."""
+        self._markers.append((name, ttnn.max(ttnn.ne(reference, actual, dtype=ttnn.bfloat16)), ranks))
+
+    def assert_none(self) -> None:
+        differing = []
+        for name, marker, ranks in self._markers:
+            for index, shard in enumerate(ttnn.get_device_tensors(ttnn.from_device(marker))):
+                rank = index // self._tp_size
+                if (ranks is None or rank in ranks) and ttnn.to_torch(shard).float().item() != 0:
+                    differing.append(f"{name} (device {index})")
+            ttnn.deallocate(marker)
+        self._markers.clear()
+        assert not differing, f"outputs differ between identical calls: {differing}"
+
+
+def median_device_us(mesh_device: ttnn.MeshDevice, call: Callable, kernel: str, samples: int) -> float:
+    """Median device time of ``kernel``'s program (its slowest chip, under the realtime profiler) over single calls,
+    each after a discarded first: ``call`` runs the op once, synchronizes and returns the tensors to free."""
+
+    def once() -> float:
+        outputs, programs = profile_realtime_program_merged(mesh_device, call)
+        for tensor in outputs:
+            ttnn.deallocate(tensor)
+        matched = [
+            program["duration_ns"]
+            for program in programs.values()
+            if any(kernel in source.replace("\\", "/") for source in program["kernel_sources"])
+        ]
+        assert len(matched) == 1, f"expected one program running {kernel}, got {len(matched)}"
+        return matched[0] / 1e3
+
+    once()  # exclude first-call jitter
+    measured = [once() for _ in range(samples)]
+    logger.info(f"{kernel}: median {statistics.median(measured):.1f} us device, samples {measured}")
+    return statistics.median(measured)
+
+
+def assert_device_time(median_us: float, reference_us: float, margin: float, label: str) -> None:
+    lower, upper = reference_us * (1 - margin), reference_us * (1 + margin)
+    assert_perf_gate(
+        lower <= median_us <= upper,
+        (
+            f"{label}: {median_us:.1f} us outside [{lower:.1f}, {upper:.1f}] "
+            f"(reference {reference_us} us, margin +/- {margin * 100:.0f}%)"
+        ),
+    )
+
+
+@dataclass(frozen=True)
+class AffineTransform:
+    """State-space affine map ``state -> a @ state + b``."""
+
+    a: ttnn.Tensor
+    b: ttnn.Tensor
+
+
+def pack_transform(transform: AffineTransform) -> ttnn.Tensor:
+    """Pack a FP32 transform into the BF16 [1, BH, K, K+V] rows of [A | B] that the relay carries."""
+    batch_heads, key_dim = tuple(transform.a.shape)[0], tuple(transform.a.shape)[1]
+    value_dim = transform.b.shape[-1]
+    packed = ttnn.concat(
+        [
+            ttnn.reshape(transform.a, (1, batch_heads, key_dim, key_dim)),
+            ttnn.reshape(transform.b, (1, batch_heads, key_dim, value_dim)),
+        ],
+        dim=3,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+    )
+    return ttnn.typecast(packed, ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+
+def distributed_prefix(
+    packed: ttnn.Tensor,
+    initial_state: ttnn.Tensor,
+    *,
+    sequence_parallel_axis: int,
+    compute_config: ttnn.DeviceComputeKernelConfig,
+    actual_start: ttnn.Tensor,
+    local_rows: int,
+) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+    """The gathered SP prefix the relay replaces, as a reference: all-gather every rank's BF16 [1, BH, K, K+V]
+    transform and chain them in chronological order. Return the local entry state and the replicated final state."""
+    gathered = ttnn.all_gather(
+        packed, dim=0, cluster_axis=sequence_parallel_axis, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    return ttnn.experimental.kda.chain_affine_transforms(
+        gathered,
+        initial_state,
+        actual_start=actual_start,
+        local_rows=local_rows,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        compute_kernel_config=compute_config,
+        sequence_parallel_axis=sequence_parallel_axis,
+    )
 
 
 @dataclass(frozen=True)
@@ -49,14 +209,24 @@ def collect_mesh_accuracy_and_determinism_results(
     run: Callable[[], Sequence[ttnn.Tensor]],
     *,
     count: int = 3,
+    defined: Sequence[ttnn.Tensor | None] | None = None,
 ) -> tuple[tuple[ttnn.Tensor, ...], tuple[torch.Tensor, ...]]:
-    """Retain first mesh outputs and reduce exact repeat mismatches on device."""
+    """Retain first mesh outputs and reduce exact repeat mismatches on device.
+
+    ``ttnn.ne`` compares values: +0 and -0, and subnormals and zero, compare equal.
+    ``defined`` optionally gives, per output, a 0/1 mask broadcastable to it that
+    selects the defined elements; mismatches elsewhere, such as NaN padded rows
+    (NaN != NaN), are ignored. ``None`` compares the whole output.
+    """
     if count <= 1:
         raise ValueError("count must be greater than one")
 
     reference_outputs = tuple(run())
     if not reference_outputs:
         raise ValueError("run must return at least one output")
+    masks = tuple(defined) if defined is not None else (None,) * len(reference_outputs)
+    if len(masks) != len(reference_outputs):
+        raise ValueError("defined must give one mask or None per output")
 
     mismatch_marker = None
     for _ in range(1, count):
@@ -65,7 +235,7 @@ def collect_mesh_accuracy_and_determinism_results(
             for output in outputs:
                 ttnn.deallocate(output)
             raise ValueError("run returned a different number of outputs")
-        for reference, output in zip(reference_outputs, outputs, strict=True):
+        for reference, output, mask in zip(reference_outputs, outputs, masks, strict=True):
             if (
                 output.shape != reference.shape
                 or output.dtype != reference.dtype
@@ -76,6 +246,11 @@ def collect_mesh_accuracy_and_determinism_results(
                     ttnn.deallocate(repeat_output)
                 raise ValueError("run returned output with different metadata")
             mismatch = ttnn.ne(reference, output, dtype=ttnn.bfloat16)
+            if mask is not None:
+                # The 0/1 mismatch is finite, so masking it by multiplication is exact.
+                defined_mismatch = ttnn.multiply(mismatch, mask)
+                ttnn.deallocate(mismatch)
+                mismatch = defined_mismatch
             current_marker = ttnn.max(mismatch)
             ttnn.deallocate(mismatch)
             if mismatch_marker is None:
@@ -144,10 +319,15 @@ def reconstruct_convolution_at_sp_rank(
     sp_axis: int,
     tp_axis: int,
     sp_rank: int,
-    local_width: int,
+    config: KDAConfig,
+    page_channels: int | None,
 ) -> torch.Tensor:
-    """Reconstruct grouped Q/K/V convolution state at one sequence rank."""
-    shards = _device_shards(tensor)
+    """Reconstruct grouped Q/K/V convolution state at one sequence rank, as ``[1, K-1, W]`` rows.
+
+    ``page_channels`` is the layer's ``convolution_page_channels``, the layout of ``tensor``.
+    """
+    shards = [decode_tail(shard, page_channels) for shard in _device_shards(tensor)]
+    local_width = config.num_heads // tuple(mesh_device.shape)[tp_axis] * config.head_k_dim
     columns = tuple(mesh_device.shape)[1]
     tp_size = tuple(mesh_device.shape)[tp_axis]
     physical = []
@@ -163,16 +343,34 @@ def reconstruct_convolution_at_sp_rank(
     )
 
 
+# Convolution-state NRMSE bar for K3's bfloat8_b projections: q/k/v feed the convolution state directly.
+KIMI_K3_CONVOLUTION_NRMSE = 0.009
+
+
+@dataclass(frozen=True)
+class LayerNrmseThresholds:
+    """NRMSE thresholds for a KDA layer's three results: output, recurrent state, convolution state.
+
+    No defaults: K3's bfloat8_b projections pass `KIMI_K3_CONVOLUTION_NRMSE`, bfloat16-projection
+    layers keep a tighter convolution bar, and a default would silently loosen one of them.
+    """
+
+    output: float
+    recurrent: float
+    convolution: float
+
+
 def compare_cpu_device(
     name: str,
     expected: torch.Tensor,
     actual: torch.Tensor,
     *,
     pcc_threshold: float,
+    nrmse_threshold: float | None,
 ) -> tuple[float, list[str]]:
     """Run the shared accuracy contract without hiding later tensor results."""
     try:
-        pcc = assert_accurate(expected, actual, name=name, pcc_threshold=pcc_threshold)
+        pcc = assert_accurate(expected, actual, name=name, pcc_threshold=pcc_threshold, nrmse_threshold=nrmse_threshold)
     except AssertionError as error:
         return float("nan"), [str(error)]
     return pcc, []
@@ -188,13 +386,19 @@ def check_kimi_k3_accuracy(
     mesh_device: ttnn.MeshDevice,
     tensor_parallel_axis: int,
     *,
+    page_channels: int | None,
     pcc_threshold: float,
+    nrmse: LayerNrmseThresholds,
+    valid_length: int | None = None,
 ) -> dict[str, float]:
-    """Reconstruct an SP/TP K3 result and run the shared accuracy contract on every endpoint."""
+    """Reconstruct an SP/TP K3 result and run the shared accuracy contract on every endpoint.
+
+    ``valid_length`` restricts the output to rows before an ``actual_end``; padded rows
+    are unspecified. Input rows must be in natural order (``actual_start`` of zero).
+    """
     sequence_parallel_axis = 1 - tensor_parallel_axis
     mesh_shape = tuple(mesh_device.shape)
     sp_size = mesh_shape[sequence_parallel_axis]
-    tp_size = mesh_shape[tensor_parallel_axis]
     actual_output = reconstruct_sp_tp_tensor(
         output,
         mesh_device,
@@ -203,13 +407,14 @@ def check_kimi_k3_accuracy(
         tp_dim=2,
         sp_dim=1,
     )
+    if valid_length is not None:
+        actual_output = actual_output[:, :valid_length]
     golden_output = golden_output.to(torch.bfloat16)
     golden_convolution = torch.cat(
         (golden_state.q_convolution, golden_state.k_convolution, golden_state.v_convolution), dim=-1
     ).to(torch.bfloat16)
-    local_width = case.config.num_heads // tp_size * case.config.head_k_dim
     output_pcc, failures = compare_cpu_device(
-        f"{name} output", golden_output, actual_output, pcc_threshold=pcc_threshold
+        f"{name} output", golden_output, actual_output, pcc_threshold=pcc_threshold, nrmse_threshold=nrmse.output
     )
     pcc = {"output": output_pcc}
     for sp_rank in range(sp_size):
@@ -222,13 +427,15 @@ def check_kimi_k3_accuracy(
             sequence_parallel_axis,
             tensor_parallel_axis,
             sp_rank,
-            local_width,
+            case.config,
+            page_channels,
         )
         recurrent_pcc, recurrent_failures = compare_cpu_device(
             f"{name} sp_rank={sp_rank} recurrent state",
             golden_state.recurrent,
             actual_recurrent,
             pcc_threshold=pcc_threshold,
+            nrmse_threshold=nrmse.recurrent,
         )
         pcc[f"sp_rank_{sp_rank}_recurrent"] = recurrent_pcc
         failures.extend(recurrent_failures)
@@ -237,6 +444,7 @@ def check_kimi_k3_accuracy(
             golden_convolution,
             actual_convolution,
             pcc_threshold=pcc_threshold,
+            nrmse_threshold=nrmse.convolution,
         )
         pcc[f"sp_rank_{sp_rank}_convolution"] = convolution_pcc
         failures.extend(convolution_failures)
@@ -283,9 +491,14 @@ def make_kimi_k3_test_case(checkpoint_dir: Path, *, sequence: int) -> KimiK3Test
     )
 
 
-def make_synthetic_kimi_k3_test_case(*, sequence: int) -> KimiK3TestCase:
-    """Build deterministic production-dimension Kimi-K3 inputs without a checkpoint."""
+def make_synthetic_kimi_k3_test_case(*, sequence: int, num_heads: int | None = None) -> KimiK3TestCase:
+    """Build deterministic production-dimension Kimi-K3 inputs without a checkpoint.
+
+    ``num_heads`` overrides the global KDA head count, so a smaller TP keeps Galaxy's heads per chip.
+    """
     config = _kda_config_from_kimi_k3_constants()
+    if num_heads is not None:
+        config = replace(config, num_heads=num_heads)
     state_dict = random_weights(config)
     hidden = torch.randn(
         1,
@@ -311,14 +524,21 @@ def make_kimi_k3_device_case(
     program_config: KDAProgramConfig | None = None,
     weights: KDAWeights | None = None,
     cache_weights: bool = True,
+    shard_hidden_over_tp: bool = False,
 ) -> tuple[ttKDA, ttnn.Tensor]:
-    """Construct a production-dimension Kimi-K3 layer and sequence-parallel input."""
+    """Construct a production-dimension Kimi-K3 layer and sequence-parallel input.
+
+    ``shard_hidden_over_tp`` also splits the input's hidden dim over TP, the model's residual layout, so the layer
+    all-gathers it as in production; otherwise every TP rank holds the full hidden.
+    """
     sequence_parallel_axis = 1 - tensor_parallel_axis
     tensor_cache_path = (
         kimi_k3_tensor_cache_path(case.weights_identity, mesh_device, tensor_parallel_axis) if cache_weights else None
     )
     mesh_dims: list[int | None] = [None, None]
     mesh_dims[sequence_parallel_axis] = 1
+    if shard_hidden_over_tp:
+        mesh_dims[tensor_parallel_axis] = 2
     hidden = ttnn.from_torch(
         case.hidden,
         dtype=ttnn.bfloat16,
@@ -331,12 +551,15 @@ def make_kimi_k3_device_case(
             mesh_shape=tuple(mesh_device.shape),
         ),
     )
-    default_program_config = kimi_k3_program_config(
+    selected_program_config = program_config or kimi_k3_program_config(
+        active_seq_len_local=case.hidden.shape[1] // tuple(mesh_device.shape)[sequence_parallel_axis],
+        # Match production: ring the TP axis wherever the opened fabric wraps it (Galaxy torus).
         tp_ccl_topology=(
-            ttnn.Topology.Ring if tuple(mesh_device.shape)[sequence_parallel_axis] == 1 else ttnn.Topology.Linear
-        )
+            ttnn.Topology.Ring
+            if tuple(mesh_device.shape)[sequence_parallel_axis] == 1
+            else per_axis_topology()[tensor_parallel_axis]
+        ),
     )
-    selected_program_config = program_config or default_program_config
     if summary_group_chunks is not None:
         selected_program_config = replace(
             selected_program_config,
@@ -353,6 +576,7 @@ def make_kimi_k3_device_case(
         sp_axis=sequence_parallel_axis,
         tp_axis=tensor_parallel_axis,
         program_config=selected_program_config,
+        active_seq_len=case.hidden.shape[1],
     )
     return layer, hidden
 
@@ -373,13 +597,14 @@ def kimi_k3_tensor_cache_path(
 def make_small_kda_test_config(
     *,
     use_full_rank_gate: bool = False,
+    head_dim: int = 32,
 ) -> KDAConfig:
     """Return a reduced synthetic KDA config for fast contract tests, not a Kimi-K3 config."""
     return KDAConfig(
         hidden_size=64,
         num_heads=2,
-        head_k_dim=32,
-        head_v_dim=32,
+        head_k_dim=head_dim,
+        head_v_dim=head_dim,
         conv_kernel_size=4,
         norm_eps=1e-5,
         use_full_rank_gate=use_full_rank_gate,
@@ -415,3 +640,144 @@ def random_weights(config: KDAConfig) -> dict[str, torch.Tensor]:
         weights["g_a_proj.weight"] = normal(value_rank, hidden)
         weights["g_b_proj.weight"] = normal(config.num_heads * value_rank, value_rank)
     return weights
+
+
+def deallocate_state(state: KdaState) -> None:
+    ttnn.deallocate(state.recurrent)
+    ttnn.deallocate(state.convolution)
+
+
+def mla_row_permutation(actual_start: int, sp_size: int, local_rows: int) -> torch.Tensor:
+    """Natural-order index carried by each MLA row, flattened in chip-major order."""
+    positions = rotated_chip_positions(actual_start, sp_size, local_rows)
+    return torch.tensor([position - actual_start for chip in positions for position in chip])
+
+
+def to_sp_input(hidden: torch.Tensor, mesh_device: ttnn.MeshDevice, sp_axis: int) -> ttnn.Tensor:
+    mesh_dims = [None, None]
+    mesh_dims[sp_axis] = 1
+    return ttnn.from_torch(
+        hidden,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh_device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, dims=tuple(mesh_dims), mesh_shape=tuple(mesh_device.shape)),
+    )
+
+
+def build_layer(
+    mesh_device: ttnn.MeshDevice,
+    config: KDAConfig,
+    weights: dict[str, torch.Tensor],
+    sp_axis: int,
+    tp_axis: int,
+    *,
+    active_seq_len: int,
+    summary_group_chunks: int | None = None,
+    convolution_page_channels: int | None = None,
+) -> ttKDA:
+    if summary_group_chunks is None:
+        # Explicit small-model configurations preserve the established geometry coverage.
+        local_rows = active_seq_len // tuple(mesh_device.shape)[sp_axis]
+        summary_group_chunks = {32: 1, 64: 2, 128: 4, 256: 8, 320: 5, 640: 5, 1280: 8, 2560: 8, 5120: 8}[local_rows]
+    return ttKDA(
+        mesh_device,
+        config,
+        weights,
+        tt_ccl=TT_CCL(mesh_device),
+        sp_axis=sp_axis,
+        tp_axis=tp_axis,
+        program_config=KDAProgramConfig(
+            recurrence=KDARecurrenceProgramConfig(summary_group_chunks=summary_group_chunks),
+            gated_rms_output_dtype=ttnn.bfloat16,
+            output_projection_math_fidelity=ttnn.MathFidelity.HiFi2,
+            convolution_page_channels=convolution_page_channels,
+        ),
+        active_seq_len=active_seq_len,
+    )
+
+
+def reference_case(
+    sequence: int = 1280,
+) -> tuple[KDAConfig, dict[str, torch.Tensor], torch.Tensor, torch.Tensor, KDAReferenceState]:
+    config = KDAConfig(
+        hidden_size=128,
+        num_heads=8,
+        head_k_dim=32,
+        head_v_dim=32,
+        conv_kernel_size=4,
+        norm_eps=1e-5,
+    )
+    weights = random_weights(config)
+    hidden = torch.randn(1, sequence, config.hidden_size, generator=torch.Generator().manual_seed(4211)).to(
+        torch.bfloat16
+    )
+    expected_output, expected_state = kda_forward_reference(hidden, weights, config)
+    return config, weights, hidden, expected_output.to(torch.bfloat16), expected_state
+
+
+def assert_matches_reference(
+    *,
+    output_tt: ttnn.Tensor,
+    state: KdaState,
+    permutation: torch.Tensor,
+    expected_output: torch.Tensor,
+    expected_state: KDAReferenceState,
+    mesh_device: ttnn.MeshDevice,
+    sp_axis: int,
+    tp_axis: int,
+    config: KDAConfig,
+    page_channels: int | None,
+    label: str,
+    nrmse: LayerNrmseThresholds,
+    state_linf_threshold: float | None = 0.6,
+    pcc_threshold: float = 0.999,
+) -> None:
+    """Undo MLA's row permutation, then compare output and both carries."""
+    rotated_output = reconstruct_sp_tp_tensor(output_tt, mesh_device, sp_axis, tp_axis, tp_dim=2, sp_dim=1)
+    natural_output = torch.empty_like(rotated_output)
+    natural_output[:, permutation, :] = rotated_output
+
+    assert_accurate(
+        expected_output,
+        natural_output[:, : expected_output.shape[1]],
+        name=f"{label} output",
+        pcc_threshold=pcc_threshold,
+        nrmse_threshold=nrmse.output,
+        linf_threshold=0.25,
+    )
+
+    expected_convolution = torch.cat(
+        (expected_state.q_convolution, expected_state.k_convolution, expected_state.v_convolution), dim=-1
+    ).to(torch.bfloat16)
+
+    for sp_rank in range(tuple(mesh_device.shape)[sp_axis]):
+        assert_accurate(
+            expected_state.recurrent,
+            reconstruct_state_at_sp_rank(state.recurrent, mesh_device, sp_axis, tp_axis, sp_rank),
+            name=f"{label} sp_rank={sp_rank} recurrent",
+            pcc_threshold=pcc_threshold,
+            nrmse_threshold=nrmse.recurrent,
+            linf_threshold=state_linf_threshold,
+        )
+        assert_accurate(
+            expected_convolution,
+            reconstruct_convolution_at_sp_rank(
+                state.convolution, mesh_device, sp_axis, tp_axis, sp_rank, config, page_channels
+            ),
+            name=f"{label} sp_rank={sp_rank} convolution",
+            pcc_threshold=pcc_threshold,
+            nrmse_threshold=nrmse.convolution,
+            linf_threshold=0.1,
+        )
+
+
+def read_slab_layer(mesh_device, slabs: KdaStates, slot: int, layer_idx: int) -> KdaState:
+    """A copy of layer ``layer_idx``'s carry at host ``slot``, read through the device-slot import the
+    K3 layers use. OWNED: free it with ``deallocate_state``."""
+    state = allocate_native_state(mesh_device, slabs.geometry)
+    index = device_scalar(mesh_device, slot)
+    slabs.import_layer(state, index, layer_idx)
+    ttnn.deallocate(index)
+    return state

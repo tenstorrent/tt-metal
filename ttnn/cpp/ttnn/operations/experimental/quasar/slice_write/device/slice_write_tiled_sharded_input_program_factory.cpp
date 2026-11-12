@@ -36,7 +36,7 @@ SliceWriteRuntimeArgs get_slice_write_runtime_args_tiled_sharded_input(
     const ttnn::Shape& output_tensor_start,
     const ttnn::Shape& output_tensor_end,
     const std::vector<CoreCoord>& cores) {
-    auto* output_buffer = output_tensor.buffer();
+    const auto* output_buffer = &output_tensor.mesh_buffer();
     auto input_shape = input_tensor.padded_shape();
     auto actual_input_shape = input_tensor.logical_shape();
     for (uint32_t i = 0; i < actual_input_shape.rank(); i++) {
@@ -290,8 +290,7 @@ ttnn::device_operation::ProgramArtifacts SliceWriteTiledShardedInputProgramFacto
             "slice_write_reader_sharded.cpp"};
     reader.dfb_bindings = {ProducerOf(SWT_IN_DFB, "in0")};
     reader.runtime_arg_schema = {.runtime_arg_names = {"num_sticks"}};
-    reader.hw_config =
-        ttnn::create_reader_datamovement_config(input.device()->arch(), /*disable_dfb_implicit_sync_for_all=*/true);
+    reader.hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true);
 
     // Writer: drain the input DFB -> interleaved output, writing each TILE at start_id + the padded-tile-dim walk.
     KernelSpec writer{
@@ -313,8 +312,7 @@ ttnn::device_operation::ProgramArtifacts SliceWriteTiledShardedInputProgramFacto
             "num_sticks_per_core_read",
             "num_read_per_barrier"}};
     writer.advanced_options.num_runtime_varargs = 3 * num_dims;
-    writer.hw_config =
-        ttnn::create_writer_datamovement_config(input.device()->arch(), /*disable_dfb_implicit_sync_for_all=*/true);
+    writer.hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true);
 
     spec.kernels = {reader, writer};
     spec.work_units = {WorkUnitSpec{.name = "main", .kernels = {SWT_READER, SWT_WRITER}, .target_nodes = input_cores}};
@@ -322,7 +320,7 @@ ttnn::device_operation::ProgramArtifacts SliceWriteTiledShardedInputProgramFacto
     // ---- Per-core runtime args ----
     auto per_core = get_slice_write_runtime_args_tiled_sharded_input(
         input, output, output_tensor_start, output_tensor_end, iter_cores);
-    const uint32_t out_addr = output.buffer()->address();
+    const uint32_t out_addr = output.mesh_buffer().address();
 
     ProgramRunArgs run_args;
     KernelRunArgs reader_run{.kernel = SWT_READER};

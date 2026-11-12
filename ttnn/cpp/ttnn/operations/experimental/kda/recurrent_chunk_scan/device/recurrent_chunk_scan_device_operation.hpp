@@ -20,6 +20,7 @@ struct RecurrentChunkScanOperation {
 
     static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
+    static void validate_on_program_cache_hit(const operation_attributes_t&, const tensor_args_t&);
     static tt::tt_metal::operation::OpPerformanceModelGeneral<tensor_return_value_t> create_op_performance_model(
         const operation_attributes_t&, const tensor_args_t&, tensor_return_value_t&);
     static spec_return_value_t compute_output_specs(const operation_attributes_t&, const tensor_args_t&);
@@ -34,9 +35,18 @@ std::vector<Tensor> recurrent_chunk_scan(
     const Tensor& k_dec_t,
     const Tensor& final_decay,
     const Tensor& t_inv,
-    const std::optional<Tensor>& initial_state,
-    RecurrentChunkScanMode mode,
+    const std::optional<Tensor>&,
+    const std::optional<Tensor>&,
+    RecurrentChunkScanMode,
+    uint32_t groups_per_head,
     const tt::tt_metal::MemoryConfig& output_mem_config,
-    const DeviceComputeKernelConfig& compute_kernel_config);
+    const DeviceComputeKernelConfig& compute_kernel_config,
+    const Tensor& actual_start,
+    uint32_t sequence_parallel_axis,
+    const std::optional<Tensor>& actual_end,
+    bool tail = false,
+    bool init = true,
+    bool emit_outputs = false,
+    const std::optional<tt::tt_metal::MemoryConfig>& emit_mem_config = std::nullopt);
 
 }  // namespace ttnn::experimental::prim
