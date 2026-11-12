@@ -21,7 +21,7 @@
 #endif
 
 void kernel_main() {
-    constexpr std::uint32_t num_mcast_cores = get_arg(args::num_mcast_cores);
+    const std::uint32_t num_mcast_cores = get_arg(args::num_mcast_cores);
     constexpr std::uint32_t num_batch_group = get_arg(args::num_batch_group);
     constexpr std::uint32_t num_batches = get_arg(args::num_batches);
     constexpr std::uint32_t num_groups = num_batch_group / num_batches;
@@ -29,19 +29,19 @@ void kernel_main() {
     constexpr std::uint32_t per_core_N = get_arg(args::per_core_N);
     const std::uint32_t per_core_N_bytes = get_arg(args::per_core_N_bytes);
     const std::uint32_t per_core_N_bytes_with_stride = get_arg(args::per_core_N_bytes_with_stride);
-    constexpr std::uint32_t per_core_M = get_arg(args::per_core_M);
+    const std::uint32_t per_core_M = get_arg(args::per_core_M);
     constexpr std::uint32_t tile_height = get_arg(args::tile_height);
     constexpr std::uint32_t tile_width = get_arg(args::tile_width);
 
-    constexpr std::uint32_t block_h = get_arg(args::block_h);
+    const std::uint32_t block_h = get_arg(args::block_h);
     constexpr std::uint32_t block_w = get_arg(args::block_w);
 
-    constexpr std::uint32_t num_tiles_per_batch = get_arg(args::num_tiles_per_batch);
+    const std::uint32_t num_tiles_per_batch = get_arg(args::num_tiles_per_batch);
 
-    constexpr std::uint32_t num_out_blocks = get_arg(args::num_out_blocks);
+    const std::uint32_t num_out_blocks = get_arg(args::num_out_blocks);
     // These are numbers in absolute terms, on a per batch, per group, per core basis without tiling
     constexpr std::uint32_t num_channels_per_group = get_arg(args::num_channels_per_group);
-    constexpr std::uint32_t num_rows_per_group = get_arg(args::num_rows_per_group);
+    const std::uint32_t num_rows_per_group = get_arg(args::num_rows_per_group);
 
 #ifdef GN_DISTRIBUTED_AG
     // Fabric all-gather (cross-device Chan merge over cluster_axis), set by
@@ -51,7 +51,7 @@ void kernel_main() {
     constexpr uint32_t num_chunks_per_device = get_arg(args::num_chunks_per_device);
     // Per-device element count per group, the per-subgroup COUNT_PER_VALUE for the cross-device
     // combine. num_rows_per_group is PER CORE, so scale by the mcast-group core count.
-    constexpr uint32_t count_per_device = num_channels_per_group * num_rows_per_group * num_mcast_cores;
+    const uint32_t count_per_device = num_channels_per_group * num_rows_per_group * num_mcast_cores;
     // The gathered stats sticks are bf16 [mean, var] pairs; an fp32 stats CB would need a different
     // stick layout and stride. Fail the build rather than silently misread the gather.
     static_assert(get_arg(args::stats_is_fp32) == 0, "GN_DISTRIBUTED_AG requires bf16 stats DFBs (stats_is_fp32 == 0)");
@@ -229,11 +229,11 @@ void kernel_main() {
     }
 #endif
 
-    constexpr std::uint32_t out_block_h_normal = block_h / num_out_blocks;
+    const std::uint32_t out_block_h_normal = block_h / num_out_blocks;
     std::uint32_t num_out_blocks_padded = num_out_blocks;
     bool extra_out_block = false;
     std::uint32_t out_block_h_last = out_block_h_normal;
-    if constexpr (block_h % num_out_blocks != 0) {
+    if (block_h % num_out_blocks != 0) {
         extra_out_block = true;
         num_out_blocks_padded++;
         out_block_h_last = block_h % num_out_blocks;
@@ -320,7 +320,7 @@ void kernel_main() {
         // deferred to a single batched broadcast after the fabric exchange, so the per-group
         // signal/wait lock-step below (which would deadlock a single exchange) is batched here and
         // in the receiver. Sync granularity only: the arithmetic and the mcast'd bytes are identical.
-        if constexpr (num_mcast_cores > 1) {
+        if (num_mcast_cores > 1) {
             reduce_receiver_sem.wait(num_mcast_cores - 1);
             reduce_receiver_sem.set(0);
         }
@@ -334,6 +334,10 @@ void kernel_main() {
 #ifdef WELFORD_SFPU_LOCAL_COMBINE
             const auto local_result =
                 make_welford_stats(p_local_means[0], p_local_vars[0], num_channels_per_group * num_rows_per_group);
+#elif defined(GN_RUNTIME_SIZE_ARGS)
+            static_assert(!stats_is_fp32, "GN_RUNTIME_SIZE_ARGS supports bf16 stats only");
+            const auto local_result = combine_welford_stats<local_stride>(
+                p_local_means, p_local_vars, tile_width, num_channels_per_group * num_rows_per_group / tile_width);
 #else
             const auto local_result = combine_welford_stats<
                 tile_width,
@@ -347,7 +351,7 @@ void kernel_main() {
             p_global_means[0] = local_result.mean;
             p_global_vars[0] = local_result.variance;
 
-            if constexpr (num_mcast_cores > 1) {
+            if (num_mcast_cores > 1) {
 #ifndef GN_DISTRIBUTED_AG
                 // Wait until all other cores have signaled that their partial data is ready.
                 // (GN_DISTRIBUTED_AG hoists this to a single batched wait before the loop.)
@@ -377,9 +381,14 @@ void kernel_main() {
             // addresses).
             auto* p_global_means_read = reinterpret_cast<stats_read_t*>(global_means_ptr);
             auto* p_global_vars_read = reinterpret_cast<stats_read_t*>(global_vars_ptr);
+#ifdef GN_RUNTIME_SIZE_ARGS
+            auto global_result = combine_welford_stats<global_stride>(
+                p_global_means_read, p_global_vars_read, num_mcast_cores, num_channels_per_group * num_rows_per_group);
+#else
             auto global_result =
                 combine_welford_stats<num_mcast_cores, num_channels_per_group * num_rows_per_group, global_stride>(
                     p_global_means_read, p_global_vars_read);
+#endif
 
             // Write this to dfb_ex_global
             p_global_means[0] = global_result.mean;
@@ -407,7 +416,7 @@ void kernel_main() {
             (void)ckernel::load_blocking(p_global_means);
             (void)ckernel::load_blocking(p_global_vars);
 
-            if constexpr (num_mcast_cores > 1) {
+            if (num_mcast_cores > 1) {
                 // mcast to other cores
                 const uint32_t global_means_offset = global_means_ptr - global_base_ptr;
                 if (has_mid_receivers) {
@@ -529,8 +538,13 @@ void kernel_main() {
         constexpr uint32_t stick_stride_u16 = stick_bytes / 2;  // uint16 elements per device stick
         auto out_ptr = global_base_ptr;
         for (uint32_t m = 0; m < num_groups; ++m) {
+#ifdef GN_RUNTIME_SIZE_ARGS
+            auto merged = combine_welford_stats<stick_stride_u16>(
+                gathered_u16 + m * 2, gathered_u16 + m * 2 + 1, ring_size, count_per_device);
+#else
             auto merged = combine_welford_stats<ring_size, count_per_device, stick_stride_u16>(
                 gathered_u16 + m * 2, gathered_u16 + m * 2 + 1);
+#endif
             auto p_out_means = reinterpret_cast<volatile uint16_t*>(out_ptr);
             auto p_out_vars = reinterpret_cast<volatile uint16_t*>(out_ptr + single_tile_size_bytes);
             p_out_means[0] = merged.mean;
@@ -544,7 +558,7 @@ void kernel_main() {
 
         // Batched mcast-back: broadcast the whole dfb_ex_global region (the GLOBAL stat for every
         // group) to the receiver cores in one shot, then release them with one semaphore multicast.
-        if constexpr (num_mcast_cores > 1) {
+        if (num_mcast_cores > 1) {
             constexpr uint32_t mcast_bytes = 2 * num_groups * single_tile_size_bytes;
             noc.async_write_multicast(
                 CoreLocalMem<uint32_t>(global_base_ptr),

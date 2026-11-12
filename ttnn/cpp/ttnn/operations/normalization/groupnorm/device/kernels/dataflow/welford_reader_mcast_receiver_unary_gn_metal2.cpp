@@ -25,19 +25,19 @@ void kernel_main() {
     constexpr std::uint32_t per_core_N = get_arg(args::per_core_N);
     const std::uint32_t per_core_N_bytes = get_arg(args::per_core_N_bytes);
     const std::uint32_t per_core_N_bytes_with_stride = get_arg(args::per_core_N_bytes_with_stride);
-    constexpr std::uint32_t per_core_M = get_arg(args::per_core_M);
+    const std::uint32_t per_core_M = get_arg(args::per_core_M);
     constexpr std::uint32_t tile_height = get_arg(args::tile_height);
     constexpr std::uint32_t tile_width = get_arg(args::tile_width);
 
-    constexpr std::uint32_t block_h = get_arg(args::block_h);
+    const std::uint32_t block_h = get_arg(args::block_h);
     constexpr std::uint32_t block_w = get_arg(args::block_w);
 
-    constexpr std::uint32_t num_tiles_per_batch = get_arg(args::num_tiles_per_batch);
+    const std::uint32_t num_tiles_per_batch = get_arg(args::num_tiles_per_batch);
 
-    constexpr std::uint32_t num_out_blocks = get_arg(args::num_out_blocks);
+    const std::uint32_t num_out_blocks = get_arg(args::num_out_blocks);
     // These are numbers in absolute terms, on a per batch, per group, per core basis without tiling
     constexpr std::uint32_t num_channels_per_group = get_arg(args::num_channels_per_group);
-    constexpr std::uint32_t num_rows_per_group = get_arg(args::num_rows_per_group);
+    const std::uint32_t num_rows_per_group = get_arg(args::num_rows_per_group);
 
     const auto start_id = get_arg(args::start_id);
     const auto num_channels_tiles = get_arg(args::num_channels_tiles);
@@ -122,11 +122,11 @@ void kernel_main() {
     }
 #endif
 
-    constexpr std::uint32_t out_block_h_normal = block_h / num_out_blocks;
+    const std::uint32_t out_block_h_normal = block_h / num_out_blocks;
     std::uint32_t num_out_blocks_padded = num_out_blocks;
     bool extra_out_block = false;
     std::uint32_t out_block_h_last = out_block_h_normal;
-    if constexpr (block_h % num_out_blocks != 0) {
+    if (block_h % num_out_blocks != 0) {
         extra_out_block = true;
         num_out_blocks_padded++;
         out_block_h_last = block_h % num_out_blocks;
@@ -213,6 +213,10 @@ void kernel_main() {
 #ifdef WELFORD_SFPU_LOCAL_COMBINE
             const auto local_result =
                 make_welford_stats(p_local_means[0], p_local_vars[0], num_channels_per_group * num_rows_per_group);
+#elif defined(GN_RUNTIME_SIZE_ARGS)
+            static_assert(!stats_is_fp32, "GN_RUNTIME_SIZE_ARGS supports bf16 stats only");
+            const auto local_result = combine_welford_stats<local_stride>(
+                p_local_means, p_local_vars, tile_width, num_channels_per_group * num_rows_per_group / tile_width);
 #else
             const auto local_result = combine_welford_stats<
                 tile_width,

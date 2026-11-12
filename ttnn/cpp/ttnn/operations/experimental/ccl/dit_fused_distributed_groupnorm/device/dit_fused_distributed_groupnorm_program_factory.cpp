@@ -378,8 +378,9 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     const uint32_t interm_block_tiles = in0_block_tiles;
 
     // Kernels are the stock welford GroupNorm _metal2 kernels plus the shared fused-norm CCL forwarder. The
-    // only fused-specific behaviour lives behind GN_DISTRIBUTED_AG in the two reader kernels; the
-    // compute/writer kernels are used verbatim. At ring_size == 1 the define is not set.
+    // fused-specific behaviour lives behind two defines in the two reader kernels, GN_DISTRIBUTED_AG (the
+    // cross-device stats exchange, set when ring_size > 1) and GN_RUNTIME_SIZE_ARGS (the Welford combines
+    // that take the size-dependent counts at run time). The arithmetic is the stock one.
     const std::string gn_kernel_base = "ttnn/cpp/ttnn/operations/normalization/groupnorm/device/kernels/";
     const std::string ccl_kernel_base = "ttnn/cpp/ttnn/operations/experimental/ccl/dit_fused_norm_common/kernels/";
 
@@ -404,10 +405,38 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
         reader_defines["WELFORD_FP32_ALIAS"] = "1";
     }
     // Only the cross-device path enables the fabric AG + batched handshake. ring_size == 1 leaves
-    // the stock per-group lock-step untouched, so the local path matches ttnn.group_norm.
+    // the stock per-group lock-step untouched.
     if (use_mux) {
         reader_defines["GN_DISTRIBUTED_AG"] = "1";
     }
+
+    // Values that depend on the input's spatial size go to the kernels as
+    // common runtime args instead of compile-time args, so a new input size
+    // reuses the compiled kernels. The kernels read them with the same get_arg
+    // either way; the readers' runtime Welford combines support bf16 stats
+    // only, which cb_data_format pins.
+    TT_FATAL(!stats_is_fp32, "dit_fused_distributed_groupnorm requires bf16 stats");
+    reader_defines["GN_RUNTIME_SIZE_ARGS"] = "1";
+    const std::unordered_map<std::string, uint32_t> size_arg_values = {
+        {"per_core_M", per_core_Mt},
+        {"block_h", block_ht},
+        {"num_out_blocks", num_out_blocks},
+        {"num_tiles_per_batch", per_core_Mt * Wt / num_batches_per_core},
+        {"num_mcast_cores", num_cores_per_mcast_group},
+        {"sfpu_two_pass_reciprocal",
+         std::bit_cast<uint32_t>(
+             1.0f / static_cast<float>(std::max(1U, num_channels_per_group * num_rows_per_group / tile_w)))},
+        {"per_core_MN", per_core_Mt * per_core_Nt},
+        {"num_rows_per_group", num_rows_per_group},
+    };
+    const std::vector<std::string> reader_size_args = {
+        "per_core_M", "block_h", "num_out_blocks", "num_tiles_per_batch", "num_rows_per_group"};
+    const std::vector<std::string> writer_size_args = {"block_h", "num_out_blocks", "num_tiles_per_batch"};
+    const std::vector<std::string> compute_size_args = {
+        "per_core_M", "block_h", "num_out_blocks", "per_core_MN", "sfpu_two_pass_reciprocal"};
+    // An mcast group has at most this many cores, whatever the input height, so the noc coordinate arrays
+    // keep one size.
+    const uint32_t max_cores_per_mcast_group = col_rep_max * grid_size.y;
 
     KernelSpec::CompileTimeArgs reader_receiver_ct = {
         {"num_batch_group", num_groups_per_core * num_batches_per_core},
@@ -415,20 +444,14 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
         {"per_core_N", per_core_Nt},
         {"per_core_N_bytes", per_core_N_bytes_padded},
         {"per_core_N_bytes_with_stride", per_core_Nt * tile_w * datum_size_bytes},
-        {"per_core_M", per_core_Mt},
         {"tile_height", tile_h},
         {"tile_width", tile_w},
-        {"block_h", block_ht},
         {"block_w", block_wt},
-        {"num_tiles_per_batch", per_core_Mt * Wt / num_batches_per_core},
-        {"num_out_blocks", num_out_blocks},
         {"num_channels_per_group", num_channels_per_group},
-        {"num_rows_per_group", num_rows_per_group},
         {"stats_is_fp32", static_cast<uint32_t>(stats_is_fp32)},
         {"sfpu_two_pass_l1_replay", static_cast<uint32_t>(sfpu_two_pass_l1_replay)},
     };
     KernelSpec::CompileTimeArgs reader_sender_ct = reader_receiver_ct;
-    reader_sender_ct["num_mcast_cores"] = num_cores_per_mcast_group;
     if (use_mux) {
         reader_sender_ct["ring_size"] = args.ring_size;
         reader_sender_ct["stick_bytes"] = stick_bytes;
@@ -469,8 +492,8 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
                 // NOC x / y of every core in the mcast group (the sender first), read by index.
                 .runtime_array_args =
                     {
-                        {.name = "noc_coord_x", .size = num_cores_per_mcast_group},
-                        {.name = "noc_coord_y", .size = num_cores_per_mcast_group},
+                        {.name = "noc_coord_x", .size = max_cores_per_mcast_group},
+                        {.name = "noc_coord_y", .size = max_cores_per_mcast_group},
                     },
             },
         .hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
@@ -494,6 +517,12 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
             },
         .hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };
+
+    for (KernelSpec* reader : {&reader_sender_spec, &reader_receiver_spec}) {
+        auto& names = reader->runtime_arg_schema.common_runtime_arg_names;
+        names.insert(names.end(), reader_size_args.begin(), reader_size_args.end());
+    }
+    reader_sender_spec.runtime_arg_schema.common_runtime_arg_names.push_back("num_mcast_cores");
 
     for (KernelSpec* reader : {&reader_sender_spec, &reader_receiver_spec}) {
         reader->semaphore_bindings = {
@@ -533,7 +562,7 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
             {
                 {"is_mcast_sender", 1u},  // stock hardcodes 1 on all cores
                 {"num_cols_tile_gamma_beta", per_core_Nt},
-                {"per_core_M", per_core_Mt},
+                {"per_core_M", 0u},  // unused by the writer; zero keeps the size out of the kernel
                 {"per_core_N", per_core_Nt},
                 {"per_core_N_bytes", per_core_N * datum_size_bytes},
                 {"per_core_N_bytes_with_stride", per_core_Nt * tile_w * datum_size_bytes},
@@ -541,17 +570,14 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
                 {"num_batches_per_core", num_batches_per_core},
                 {"num_cols_per_group", num_channels_per_group_mod_tile_w},
                 {"num_channels_per_group", num_channels_per_group},
-                {"num_tiles_per_batch", per_core_Mt * Wt / num_batches_per_core},
                 {"block_w_last", block_wt_last},
                 {"GROUP_SIZE_IS_POWER_OF_2",
                  static_cast<uint32_t>(
                      (num_channels_per_group_mod_tile_w & (num_channels_per_group_mod_tile_w - 1)) == 0)},
                 {"GROUP_SIZE_SMALLER_THAN_TILE_W", static_cast<uint32_t>(num_channels_per_group < tile_w)},
                 {"group_row_offset", num_channels_per_group - ((block_wt - 1) * tile_w)},
-                {"num_out_blocks", num_out_blocks},
-                {"block_h", block_ht},
                 {"block_w", block_wt},
-                {"block_hw", block_ht * block_wt},
+                {"block_hw", 0u},  // unused by the writer; zero keeps the size out of the kernel
                 {"groupnorm_mode", groupnorm_mode},
                 {"tile_width", tile_w},
             },
@@ -563,6 +589,10 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
             },
         .hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };
+    writer_spec.runtime_arg_schema.common_runtime_arg_names.insert(
+        writer_spec.runtime_arg_schema.common_runtime_arg_names.end(),
+        writer_size_args.begin(),
+        writer_size_args.end());
     writer_spec.tensor_bindings.push_back(TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "out"});
     if (has_gamma) {
         writer_spec.tensor_bindings.push_back(TensorBinding{.tensor_parameter_name = GAMMA, .accessor_name = "gamma"});
@@ -605,26 +635,20 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
         .compiler_options = {.defines = compute_defines, .opt_level = KernelBuildOptLevel::O3},
         .compile_time_args =
             {
-                {"num_cores_per_mcast_group", num_cores_per_mcast_group},
+                {"num_cores_per_mcast_group", 0u},  // unused by compute; zero keeps the size out of the kernel
                 {"batch", num_batches_per_core},
                 {"group", num_groups_per_core},
-                {"block_h", block_ht},
                 {"block_w", block_wt},
-                {"per_core_M", per_core_Mt},
                 {"per_core_N", per_core_Nt},
-                {"per_core_MN", per_core_Mt * per_core_Nt},
                 {"single_tile_size_bytes", single_tile_size},
                 {"num_tiles_input_mask", num_groups_per_core * block_wt},
-                {"num_out_blocks", num_out_blocks},
                 {"num_channels_per_group", num_channels_per_group},
                 {"tile_width", tile_w},
                 {"welford_unpack_fp32_active", static_cast<uint32_t>(welford_unpack_fp32_active)},
                 {"enable_fp32_reconfig", static_cast<uint32_t>(enable_fp32_reconfig)},
                 {"sfpu_two_pass_l1_replay", static_cast<uint32_t>(sfpu_two_pass_l1_replay)},
-                {"sfpu_two_pass_reciprocal",
-                 std::bit_cast<uint32_t>(
-                     1.0f / static_cast<float>(std::max(1U, num_channels_per_group * num_rows_per_group / tile_w)))},
             },
+        .runtime_arg_schema = {.common_runtime_arg_names = compute_size_args},
         .hw_config = ttnn::to_compute_hardware_config(args.compute_kernel_config),
     };
 
@@ -771,6 +795,9 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     KernelRunArgs reader_receiver_run_args{.kernel = READER_RECEIVER};
     for (auto* reader_run_args : {&reader_sender_run_args, &reader_receiver_run_args}) {
         reader_run_args->common_runtime_arg_values = {{"num_channels_tiles", Wt}};
+        for (const auto& name : reader_size_args) {
+            reader_run_args->common_runtime_arg_values.emplace(name, size_arg_values.at(name));
+        }
     }
     if (use_mux) {
         reader_sender_run_args.common_runtime_arg_values.emplace("fwd_noc_x", forwarder_virtual.x);
@@ -848,7 +875,7 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
                 if (use_mux) {
                     TT_FATAL(
                         group.size() == num_cores_per_mcast_group,
-                        "mcast group {} has {} cores but the kernel is compiled with num_cores_per_mcast_group={}",
+                        "mcast group {} has {} cores but the kernels are given num_cores_per_mcast_group={}",
                         i,
                         group.size(),
                         num_cores_per_mcast_group);
@@ -866,6 +893,8 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
                     noc_x.push_back(vc.x);
                     noc_y.push_back(vc.y);
                 }
+                noc_x.resize(max_cores_per_mcast_group, 0);
+                noc_y.resize(max_cores_per_mcast_group, 0);
                 reader_sender_run_args.runtime_array_arg_values["noc_coord_x"][core] = noc_x;
                 reader_sender_run_args.runtime_array_arg_values["noc_coord_y"][core] = noc_y;
             } else {  // receiver reader
@@ -932,7 +961,15 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
         .kernels = {READER_SENDER, WRITER, COMPUTE},
         .target_nodes = mcast_sender_cores,
     }};
-    run_args.kernel_run_args = {reader_sender_run_args, writer_run_args};
+    reader_sender_run_args.common_runtime_arg_values.emplace("num_mcast_cores", size_arg_values.at("num_mcast_cores"));
+    for (const auto& name : writer_size_args) {
+        writer_run_args.common_runtime_arg_values.emplace(name, size_arg_values.at(name));
+    }
+    KernelRunArgs compute_run_args{.kernel = COMPUTE};
+    for (const auto& name : compute_size_args) {
+        compute_run_args.common_runtime_arg_values.emplace(name, size_arg_values.at(name));
+    }
+    run_args.kernel_run_args = {reader_sender_run_args, writer_run_args, compute_run_args};
     if (has_receivers) {
         spec.kernels.push_back(reader_receiver_spec);
         spec.work_units.push_back(WorkUnitSpec{
