@@ -124,7 +124,8 @@ class Qwen38FlashNextModel:
         layers (default: the model's; tests lower the budget). prefill_chunk: tokens per prefill pass and user (a
         multiple of PREFILL_CHUNK; default PREFILL_CHUNK_TOKENS, SLOT_PREFILL_CHUNK_TOKENS with slot_users).
         slot_users: one user per chip (prefill_slots / decode_slots, tt/slots.py) instead of one per mesh row.
-        gdn_decode_fused: GDN decode through the fused gdn_decode op (Qwen38FlashNextDecoderLayer)."""
+        gdn_decode_fused: GDN decode through the fused gdn_decode op (Qwen38FlashNextDecoderLayer); on by default,
+        False runs the ttnn op chain instead."""
         if prefill_chunk is None:
             prefill_chunk = SLOT_PREFILL_CHUNK_TOKENS if slot_users else PREFILL_CHUNK_TOKENS
         assert prefill_chunk > 0 and prefill_chunk % PREFILL_CHUNK == 0, f"prefill_chunk {prefill_chunk}"
