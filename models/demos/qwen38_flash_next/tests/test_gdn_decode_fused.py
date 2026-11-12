@@ -20,6 +20,9 @@ H, K, V = 12, 128, 128
 SCALE = K**-0.5  # q scale, as in the model (TPGatedDeltaNet.scale)
 EPS = 1e-6  # l2 norm epsilon, as in l2_norm_ttnn
 STEPS = 8
+# The long parity run, checked every LONG_CHECK_EVERY steps and at its last step.
+LONG_STEPS = 128
+LONG_CHECK_EVERY = 16
 PCC = 0.9999
 
 
@@ -154,17 +157,20 @@ def _ttnn_ops_step(mesh_device, q, k, v, beta, g, h):
 @torch.no_grad()
 @parametrize_galaxy()
 @pytest.mark.parametrize("batch", [32, 1])
-def test_gdn_decode_fused_matches_ttnn_ops(mesh_device, batch):
+@pytest.mark.parametrize("steps", [STEPS, LONG_STEPS], ids=[f"{STEPS}_steps", f"{LONG_STEPS}_steps"])
+def test_gdn_decode_fused_matches_ttnn_ops(mesh_device, batch, steps):
     """Numerical parity of the op, with the l2 norm and q scaling inside, against the unfused ttnn op chain
     it replaces, over several decode steps from the same raw bf16 inputs. Both are also checked against the
-    float64 reference, to show which one is closer."""
+    float64 reference, to show which one is closer. The long run carries the state through LONG_STEPS steps
+    with a new random beta and decay each step, and checks it every LONG_CHECK_EVERY steps and at the end
+    (each check copies both states to the host)."""
     gen = torch.Generator().manual_seed(1)
     h0 = torch.randn(batch, H, K, V, generator=gen) * 0.1
     h_ref = h0.double()
     h_fused = _upload(mesh_device, h0, ttnn.L1_MEMORY_CONFIG)
     h_ops = _upload(mesh_device, h0, ttnn.L1_MEMORY_CONFIG)
 
-    for step in range(STEPS):
+    for step in range(steps):
         raw = [
             *_raw_qk(gen, batch),
             torch.randn(batch, 1, H, V, generator=gen),
@@ -175,14 +181,19 @@ def test_gdn_decode_fused_matches_ttnn_ops(mesh_device, batch):
         o_ref, h_ref = _reference_step(*(x.double() for x in raw), h_ref)
 
         dev = [_upload_bf16(mesh_device, x) for x in raw]
-        o_dev, h_fused = _fused_step(*dev, h_fused)
-        o_fused, hf = _device0(o_dev), _device0(h_fused)
-        ttnn.deallocate(o_dev)
-        o_dev, h_ops = _ttnn_ops_step(mesh_device, *dev, h_ops)
-        o_ops, ho = _device0(o_dev), _device0(h_ops)
-        ttnn.deallocate(o_dev)
+        o_fused_dev, h_fused = _fused_step(*dev, h_fused)
+        o_ops_dev, h_ops = _ttnn_ops_step(mesh_device, *dev, h_ops)
         for t in dev:
             ttnn.deallocate(t)
+        checked = steps == STEPS or (step + 1) % LONG_CHECK_EVERY == 0 or step + 1 == steps
+        if not checked:
+            ttnn.deallocate(o_fused_dev)
+            ttnn.deallocate(o_ops_dev)
+            continue
+        o_fused, hf = _device0(o_fused_dev), _device0(h_fused)
+        o_ops, ho = _device0(o_ops_dev), _device0(h_ops)
+        ttnn.deallocate(o_fused_dev)
+        ttnn.deallocate(o_ops_dev)
 
         o_pcc, h_pcc = pcc(o_fused, o_ops), pcc(hf, ho)
         print(
