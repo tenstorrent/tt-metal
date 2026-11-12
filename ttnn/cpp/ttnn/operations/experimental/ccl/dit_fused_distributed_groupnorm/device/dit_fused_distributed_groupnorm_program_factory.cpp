@@ -67,6 +67,10 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
 
     const bool is_local = (args.ring_size <= 1);
     const bool use_mux = !is_local;
+    // For input sharded on both mesh axes, a second forwarder exchanges the
+    // merged stats over the second axis.
+    const bool two_axes = use_mux && args.second_ring_size > 1;
+    const uint32_t num_forwarders = use_mux ? (two_axes ? 2u : 1u) : 0u;
 
     TT_FATAL(input_mask.has_value(), "dit_fused_distributed_groupnorm requires an input_mask (welford GroupNorm)");
 
@@ -109,9 +113,10 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     // input is too short — the per-device shard height Ht may be small (H is sharded across the
     // cluster). Pick the largest num_virtual_rows that (a) divides Ht, (b) factors as
     // col_replication × num_actual_rows within the grid (col_replication ≤ grid.x/num_virtual_cols,
-    // num_actual_rows ≤ grid.y), and (c) leaves a core free for the fabric forwarder. This maximizes
+    // num_actual_rows ≤ grid.y), and (c) leaves a core free for each fabric forwarder. This
+    // maximizes
     // the reduction parallelism while keeping per_core_Mt integral. vr==1 is always feasible.
-    const uint32_t reduction_core_budget = max_cores - (use_mux ? 1u : 0u);
+    const uint32_t reduction_core_budget = max_cores - num_forwarders;
     uint32_t num_virtual_rows = 1, num_actual_rows = 1, col_replication = 1;
     for (uint32_t cr = 1; cr <= col_rep_max; ++cr) {
         for (uint32_t nr = 1; nr <= grid_size.y; ++nr) {
@@ -202,37 +207,58 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     const uint32_t groupnorm_mode = static_cast<uint32_t>(ttnn::prim::GroupNormMode::TWO_PASS);
 
     // ------------------------------------------------------------------------
-    // Ring topology (unchanged from CCL scaffold)
+    // The topology is a ring, with one line per exchanged mesh axis. Forwarder
+    // 0 exchanges over cluster_axis, forwarder 1 (two_axes only) over
+    // second_cluster_axis.
     // ------------------------------------------------------------------------
-    std::optional<ttnn::MeshCoordinate> forward_coord = std::nullopt;
-    std::optional<ttnn::MeshCoordinate> backward_coord = std::nullopt;
-    std::optional<tt::tt_fabric::FabricNodeId> forward_fabric_node_id = std::nullopt;
-    std::optional<tt::tt_fabric::FabricNodeId> backward_fabric_node_id = std::nullopt;
-    uint32_t device_index = 0;
+    struct AxisExchange {
+        uint32_t cluster_axis = 0;
+        uint32_t ring_size = 1;
+        ttnn::ccl::Topology topology = ttnn::ccl::Topology::Linear;
+        std::optional<ttnn::MeshCoordinate> forward_coord;
+        std::optional<ttnn::MeshCoordinate> backward_coord;
+        std::optional<tt::tt_fabric::FabricNodeId> forward_fabric_node_id;
+        std::optional<tt::tt_fabric::FabricNodeId> backward_fabric_node_id;
+        uint32_t device_index = 0;
+        uint32_t num_targets_forward = 0;
+        uint32_t num_targets_backward = 0;
+        // First stats page this axis's forwarder writes; it gets this as its
+        // forwarder_index, so its pages are page_offset + device_index
+        // (num_chunks_per_device == 1, max_rounds == 1).
+        uint32_t page_offset = 0;
+    };
+    std::vector<AxisExchange> exchanges;
     if (use_mux) {
-        forward_coord = ttnn::ccl::get_physical_neighbor_from_physical_coord(
-            input_tensor, mesh_coordinate, /*offset=*/1, args.topology, args.cluster_axis);
-        backward_coord = ttnn::ccl::get_physical_neighbor_from_physical_coord(
-            input_tensor, mesh_coordinate, /*offset=*/-1, args.topology, args.cluster_axis);
-        device_index =
-            ttnn::ccl::get_linearized_index_from_physical_coord(input_tensor, mesh_coordinate, args.cluster_axis);
-        if (forward_coord.has_value()) {
-            forward_fabric_node_id = mesh_device->get_fabric_node_id(forward_coord.value());
+        exchanges.push_back(
+            {.cluster_axis = args.cluster_axis, .ring_size = args.ring_size, .topology = args.topology});
+    }
+    if (two_axes) {
+        exchanges.push_back(
+            {.cluster_axis = args.second_cluster_axis,
+             .ring_size = args.second_ring_size,
+             .topology = args.second_topology,
+             .page_offset = args.ring_size});
+    }
+    for (auto& ex : exchanges) {
+        ex.forward_coord = ttnn::ccl::get_physical_neighbor_from_physical_coord(
+            input_tensor, mesh_coordinate, /*offset=*/1, ex.topology, ex.cluster_axis);
+        ex.backward_coord = ttnn::ccl::get_physical_neighbor_from_physical_coord(
+            input_tensor, mesh_coordinate, /*offset=*/-1, ex.topology, ex.cluster_axis);
+        ex.device_index =
+            ttnn::ccl::get_linearized_index_from_physical_coord(input_tensor, mesh_coordinate, ex.cluster_axis);
+        if (ex.forward_coord.has_value()) {
+            ex.forward_fabric_node_id = mesh_device->get_fabric_node_id(ex.forward_coord.value());
         }
-        if (backward_coord.has_value()) {
-            backward_fabric_node_id = mesh_device->get_fabric_node_id(backward_coord.value());
+        if (ex.backward_coord.has_value()) {
+            ex.backward_fabric_node_id = mesh_device->get_fabric_node_id(ex.backward_coord.value());
         }
+        std::tie(ex.num_targets_forward, ex.num_targets_backward) = ttnn::ccl::get_forward_backward_line_mcast_distance(
+            ex.ring_size, ex.device_index, ex.topology, /*static_alternate=*/true);
     }
 
-    uint32_t num_targets_forward = 0;
-    uint32_t num_targets_backward = 0;
-    if (use_mux) {
-        std::tie(num_targets_forward, num_targets_backward) = ttnn::ccl::get_forward_backward_line_mcast_distance(
-            args.ring_size, device_index, args.topology, /*static_alternate=*/true);
-    }
-
     // ------------------------------------------------------------------------
-    // Cores: reduction grid (num_actual_cols × num_actual_rows) + 1 forwarder when distributed.
+    // The cores are the reduction grid (num_actual_cols × num_actual_rows)
+    // plus one forwarder per exchanged axis.
     // ------------------------------------------------------------------------
     const std::vector<CoreCoord> core_coords =
         grid_to_cores(num_reduction_cores, num_actual_cols, num_actual_rows, /*row_wise=*/false);
@@ -243,10 +269,9 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     // on BH per-core ranges miscount a rectangle that crosses the non-worker columns.
     const CoreRangeSet all_reduction_cores(CoreRange({0, 0}, {num_actual_cols - 1, num_actual_rows - 1}));
 
-    // Forwarder: one spare core outside the reduction grid. When the reduction layout leaves a
-    // spare column/row (num_virtual_cols not dividing grid.x, the common case), it is free; if the
-    // reduction grid exactly fills the device this shape can't host a forwarder → clear FATAL.
-    const uint32_t num_forwarders = use_mux ? 1u : 0u;
+    // The forwarders are spare cores outside the reduction grid, one per
+    // exchanged axis. The reduction grid was sized to leave them free
+    // (reduction_core_budget).
     std::vector<CoreCoord> forwarder_cores;
     if (use_mux) {
         std::unordered_set<uint32_t> reduction_lookup;
@@ -255,18 +280,22 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
         }
         const auto grid_cores = corerange_to_cores(core_grid, max_cores, /*row_wise=*/true);
         for (const auto& c : grid_cores) {
+            if (forwarder_cores.size() == num_forwarders) {
+                break;
+            }
             if (!reduction_lookup.contains(c.y * grid_size.x + c.x)) {
                 forwarder_cores.push_back(c);
-                break;
             }
         }
         TT_FATAL(
-            !forwarder_cores.empty(),
-            "distributed dit_fused_distributed_groupnorm needs a spare core for the fabric forwarder, but the "
-            "reduction grid ({}x{}={}) fills the whole device ({} cores).",
+            forwarder_cores.size() == num_forwarders,
+            "distributed dit_fused_distributed_groupnorm needs {} spare cores for the fabric forwarders, but the "
+            "reduction grid ({}x{}={}) leaves {} of the device's {} cores.",
+            num_forwarders,
             num_actual_cols,
             num_actual_rows,
             num_reduction_cores,
+            forwarder_cores.size(),
             max_cores);
     }
 
@@ -353,12 +382,15 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     const KernelSpecName READER_RECEIVER{"reader_receiver"};
     const KernelSpecName WRITER{"writer"};
     const KernelSpecName COMPUTE{"compute"};
-    const KernelSpecName FORWARDER{"forwarder"};
+    // Forwarder f, its fabric arrival and go semaphores, its global semaphore and its fabric
+    // connections are entry f of these, f = 0 for cluster_axis and f = 1 for second_cluster_axis.
+    const std::array<KernelSpecName, 2> FORWARDER{KernelSpecName{"forwarder"}, KernelSpecName{"second_forwarder"}};
 
     const SemaphoreSpecName REDUCE_SENDER_SEM{"reduce_sender"};
     const SemaphoreSpecName REDUCE_RECEIVER_SEM{"reduce_receiver"};
-    const SemaphoreSpecName ARRIVAL_SEM{"arrival"};
-    const SemaphoreSpecName GO_SEM{"go"};
+    const std::array<SemaphoreSpecName, 2> ARRIVAL_SEM{
+        SemaphoreSpecName{"arrival"}, SemaphoreSpecName{"second_arrival"}};
+    const std::array<SemaphoreSpecName, 2> GO_SEM{SemaphoreSpecName{"go"}, SemaphoreSpecName{"second_go"}};
 
     const TensorParamName INPUT{"input"};
     const TensorParamName OUTPUT{"output"};
@@ -366,13 +398,17 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     const TensorParamName BETA{"beta"};
     const TensorParamName INPUT_MASK{"input_mask"};
     const TensorParamName STATS_DRAM{"stats_dram"};
-    const GlobalSemaphoreParamName OUT_READY{"out_ready"};
+    const std::array<GlobalSemaphoreParamName, 2> OUT_READY{
+        GlobalSemaphoreParamName{"out_ready"}, GlobalSemaphoreParamName{"second_out_ready"}};
 
     const ScratchpadSpecName PACKET{"packet"};
     const ScratchpadSpecName STATS_LOCAL{"stats_local"};
     const ScratchpadSpecName STATS_GATHERED{"stats_gathered"};
-    const tt::tt_metal::experimental::FabricConnectionsSpecName FORWARD{"forward"};
-    const tt::tt_metal::experimental::FabricConnectionsSpecName BACKWARD{"backward"};
+    using tt::tt_metal::experimental::FabricConnectionsSpecName;
+    const std::array<FabricConnectionsSpecName, 2> FORWARD{
+        FabricConnectionsSpecName{"forward"}, FabricConnectionsSpecName{"second_forward"}};
+    const std::array<FabricConnectionsSpecName, 2> BACKWARD{
+        FabricConnectionsSpecName{"backward"}, FabricConnectionsSpecName{"second_backward"}};
 
     const uint32_t in0_block_tiles = block_ht / num_out_blocks * block_wt;
     const uint32_t interm_block_tiles = in0_block_tiles;
@@ -457,13 +493,19 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
         reader_sender_ct["stick_bytes"] = stick_bytes;
         reader_sender_ct["num_chunks_per_device"] = num_chunks_per_device;
     }
+    // Only the master runs the exchanges, so only it gets the second one.
+    KernelSpec::CompilerOptions::Defines sender_reader_defines = reader_defines;
+    if (two_axes) {
+        sender_reader_defines["GN_DISTRIBUTED_AG_2D"] = "1";
+        reader_sender_ct["second_ring_size"] = args.second_ring_size;
+    }
 
     // The readers move data by address and count tiles with explicit push/pop: opt their DFBs out of
     // implicit sync on Quasar (ignored on WH/BH).
     KernelSpec reader_sender_spec{
         .unique_id = READER_SENDER,
         .source = gn_kernel_base + "dataflow/welford_reader_mcast_sender_unary_gn_metal2.cpp",
-        .compiler_options = {.defines = reader_defines},
+        .compiler_options = {.defines = sender_reader_defines},
         .compile_time_args = reader_sender_ct,
         .runtime_arg_schema =
             {
@@ -504,6 +546,11 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
             reader_sender_spec.runtime_arg_schema.common_runtime_arg_names.push_back(name);
         }
     }
+    if (two_axes) {
+        for (const char* name : {"second_fwd_noc_x", "second_fwd_noc_y"}) {
+            reader_sender_spec.runtime_arg_schema.common_runtime_arg_names.push_back(name);
+        }
+    }
 
     KernelSpec reader_receiver_spec{
         .unique_id = READER_RECEIVER,
@@ -532,10 +579,14 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
         reader->tensor_bindings.push_back(TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "src"});
     }
     if (use_mux) {
-        reader_sender_spec.semaphore_bindings.push_back(
-            SemaphoreBinding{.semaphore_spec_name = ARRIVAL_SEM, .accessor_name = "arrival"});
-        reader_sender_spec.semaphore_bindings.push_back(
-            SemaphoreBinding{.semaphore_spec_name = GO_SEM, .accessor_name = "go"});
+        // The kernel names each semaphore by its spec name: arrival and go for cluster_axis,
+        // second_arrival and second_go for second_cluster_axis.
+        for (uint32_t f = 0; f < num_forwarders; f++) {
+            reader_sender_spec.semaphore_bindings.push_back(
+                SemaphoreBinding{.semaphore_spec_name = ARRIVAL_SEM[f], .accessor_name = ARRIVAL_SEM[f].get()});
+            reader_sender_spec.semaphore_bindings.push_back(
+                SemaphoreBinding{.semaphore_spec_name = GO_SEM[f], .accessor_name = GO_SEM[f].get()});
+        }
         reader_sender_spec.tensor_bindings.push_back(
             TensorBinding{.tensor_parameter_name = STATS_DRAM, .accessor_name = "stats_dram"});
         for (const auto& name : {PACKET, STATS_LOCAL, STATS_GATHERED}) {
@@ -786,9 +837,10 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
 
     const tt::tt_metal::NOC reader_noc = tt::tt_metal::detail::preferred_noc_for_dram_read(device->arch());
 
-    CoreCoord forwarder_virtual = {};
-    if (use_mux) {
-        forwarder_virtual = mesh_device->worker_core_from_logical_core(forwarder_cores[0]);
+    std::vector<CoreCoord> forwarder_virtual;
+    forwarder_virtual.reserve(forwarder_cores.size());
+    for (const auto& c : forwarder_cores) {
+        forwarder_virtual.push_back(mesh_device->worker_core_from_logical_core(c));
     }
 
     KernelRunArgs reader_sender_run_args{.kernel = READER_SENDER};
@@ -800,9 +852,14 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
         }
     }
     if (use_mux) {
-        reader_sender_run_args.common_runtime_arg_values.emplace("fwd_noc_x", forwarder_virtual.x);
-        reader_sender_run_args.common_runtime_arg_values.emplace("fwd_noc_y", forwarder_virtual.y);
-        reader_sender_run_args.common_runtime_arg_values.emplace("my_forwarder_index", 0u);  // single forwarder
+        reader_sender_run_args.common_runtime_arg_values.emplace("fwd_noc_x", forwarder_virtual[0].x);
+        reader_sender_run_args.common_runtime_arg_values.emplace("fwd_noc_y", forwarder_virtual[0].y);
+        // my_forwarder_index (one forwarder per axis)
+        reader_sender_run_args.common_runtime_arg_values.emplace("my_forwarder_index", 0u);
+    }
+    if (two_axes) {
+        reader_sender_run_args.common_runtime_arg_values.emplace("second_fwd_noc_x", forwarder_virtual[1].x);
+        reader_sender_run_args.common_runtime_arg_values.emplace("second_fwd_noc_y", forwarder_virtual[1].y);
     }
 
     for (size_t i = 0; i < mcast_groups.size(); ++i) {
@@ -981,84 +1038,18 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     }
 
     // ------------------------------------------------------------------------
-    // Forwarder (single fabric ring all-gather, coalescing all masters' sub-sticks).
+    // There is one forwarder per exchanged axis. Each forwarder runs a fabric
+    // line all-gather and coalesces all masters' sub-sticks.
     // ------------------------------------------------------------------------
     if (use_mux) {
-        // 2D fabric multicasts N hops in one physical direction: the cluster axis must be a straight physical line.
-        TT_FATAL(
-            !tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(*mesh_device)) ||
-                ttnn::ccl::is_axis_straight(*mesh_device, args.cluster_axis),
-            "Fused distributed norm requires a straight physical cluster axis on 2D fabric");
-        const auto [forward_route, backward_route] = ttnn::ccl::get_forward_backward_line_mcast_configuration(
-            mesh_coordinate, forward_coord, backward_coord, num_targets_forward, num_targets_backward, mesh_device);
-        const CoreCoord forwarder_core = forwarder_cores[0];
         const uint32_t packet_bytes = num_masters * stick_bytes;  // one coalesced packet
-
-        KernelSpec forwarder_spec{
-            .unique_id = FORWARDER,
-            .source = ccl_kernel_base + "dataflow/dit_fused_norm_forwarder.cpp",
-            .compile_time_args =
-                {
-                    {"ring_size", args.ring_size},
-                    {"num_forwarders", num_forwarders},
-                    {"stick_bytes", stick_bytes},
-                    {"packet_bytes", packet_bytes},
-                    {"max_rounds", max_rounds},
-                    {"num_chunks_per_device", num_chunks_per_device},
-                },
-            .runtime_arg_schema =
-                {
-                    .runtime_arg_names = {"forwarder_index", "group_size"},
-                    .common_runtime_arg_names = {"my_device_index"},
-                    .runtime_array_args =
-                        {
-                            {.name = "worker_noc_x", .size = num_masters},
-                            {.name = "worker_noc_y", .size = num_masters},
-                        },
-                    .common_runtime_array_args =
-                        {
-                            {.name = "forward_route", .size = static_cast<uint32_t>(forward_route.size())},
-                            {.name = "backward_route", .size = static_cast<uint32_t>(backward_route.size())},
-                            {.name = "present_count", .size = max_rounds},
-                        },
-                },
-            .hw_config = ttnn::create_writer_datamovement_config(),
-        };
-        forwarder_spec.semaphore_bindings = {
-            SemaphoreBinding{.semaphore_spec_name = ARRIVAL_SEM, .accessor_name = "arrival"},
-            SemaphoreBinding{.semaphore_spec_name = GO_SEM, .accessor_name = "go"},
-        };
-        forwarder_spec.tensor_bindings.push_back(
-            TensorBinding{.tensor_parameter_name = STATS_DRAM, .accessor_name = "stats_dram"});
-        forwarder_spec.global_semaphore_bindings.push_back(
-            GlobalSemaphoreBinding{.global_semaphore_parameter_name = OUT_READY, .accessor_name = "out_ready"});
-        forwarder_spec.scratchpad_bindings.push_back(
-            ScratchpadBinding{.scratchpad_spec_name = PACKET, .accessor_name = "packet"});
-
-        // The chip's fabric connections, one spec per side it has.
-        const auto local_node_id = mesh_device->get_fabric_node_id(mesh_coordinate);
-        for (const auto& [side, neighbor] :
-             {std::pair{FORWARD, forward_fabric_node_id}, std::pair{BACKWARD, backward_fabric_node_id}}) {
-            if (!neighbor.has_value()) {
-                continue;
-            }
-            tt::tt_metal::Table<tt::tt_metal::NodeCoord, uint32_t> links;
-            links.emplace(forwarder_core, 0u);
-            spec.advanced_options.fabric_connections.push_back(tt::tt_metal::experimental::FabricConnectionsSpec{
-                .unique_id = side,
-                .targets =
-                    ttnn::experimental::ccl::dit_fused_norm_fabric_target(*mesh_device, local_node_id, *neighbor),
-                .links = std::move(links),
-            });
-            forwarder_spec.advanced_options.fabric_connection_bindings.push_back(
-                tt::tt_metal::experimental::FabricConnectionBinding{
-                    .fabric_connections_spec_name = side,
-                    .accessor_name = side.get(),
-                });
-        }
-
-        KernelRunArgs forwarder_run_args{.kernel = FORWARDER};
-        forwarder_run_args.common_runtime_arg_values = {{"my_device_index", device_index}};
+        // Forwarder f's peers fuse-inc global semaphore f.
+        TT_FATAL(
+            args.global_semaphores.size() >= num_forwarders,
+            "{} forwarders need {} GlobalSemaphores, got {}",
+            num_forwarders,
+            num_forwarders,
+            args.global_semaphores.size());
         std::vector<uint32_t> master_noc_x;
         std::vector<uint32_t> master_noc_y;
         for (uint32_t m = 0; m < num_masters; m++) {
@@ -1066,39 +1057,136 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
             master_noc_x.push_back(mv.x);
             master_noc_y.push_back(mv.y);
         }
-        // One forwarder coalescing every master.
-        AddRuntimeArgsForNode(
-            forwarder_run_args.runtime_arg_values,
-            forwarder_core,
-            {{"forwarder_index", 0u}, {"group_size", num_masters}});
-        forwarder_run_args.runtime_array_arg_values["worker_noc_x"][forwarder_core] = master_noc_x;
-        forwarder_run_args.runtime_array_arg_values["worker_noc_y"][forwarder_core] = master_noc_y;
-        forwarder_run_args.common_runtime_array_arg_values = {
-            {"forward_route", std::vector<uint32_t>(forward_route.begin(), forward_route.end())},
-            {"backward_route", std::vector<uint32_t>(backward_route.begin(), backward_route.end())},
-            {"present_count", std::vector<uint32_t>(max_rounds, num_masters)},
-        };
-
-        // The packet scratchpad is at one L1 address on every master and the forwarder; the arrival and go
+        const auto local_node_id = mesh_device->get_fabric_node_id(mesh_coordinate);
+        // The packet scratchpad is at one L1 address on every master and the forwarders; the arrival and go
         // semaphores live on the same cores.
         const CoreRangeSet fabric_cores = mcast_sender_cores.merge(forwarder_core_set);
+
+        for (uint32_t f = 0; f < num_forwarders; f++) {
+            const auto& ex = exchanges[f];
+            const CoreCoord forwarder_core = forwarder_cores[f];
+            // 2D fabric multicasts N hops in one physical direction, so each
+            // exchanged axis must be a straight physical line.
+            TT_FATAL(
+                !tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(*mesh_device)) ||
+                    ttnn::ccl::is_axis_straight(*mesh_device, ex.cluster_axis),
+                "Fused distributed norm requires a straight physical cluster axis on 2D fabric");
+            const auto [forward_route, backward_route] = ttnn::ccl::get_forward_backward_line_mcast_configuration(
+                mesh_coordinate,
+                ex.forward_coord,
+                ex.backward_coord,
+                ex.num_targets_forward,
+                ex.num_targets_backward,
+                mesh_device);
+
+            KernelSpec forwarder_spec{
+                .unique_id = FORWARDER[f],
+                .source = ccl_kernel_base + "dataflow/dit_fused_norm_forwarder.cpp",
+                .compile_time_args =
+                    {
+                        {"ring_size", ex.ring_size},
+                        {"num_forwarders", 1u},  // on this axis
+                        {"stick_bytes", stick_bytes},
+                        {"packet_bytes", packet_bytes},
+                        {"max_rounds", max_rounds},
+                        {"num_chunks_per_device", num_chunks_per_device},
+                    },
+                .runtime_arg_schema =
+                    {
+                        .runtime_arg_names = {"forwarder_index", "group_size"},
+                        .common_runtime_arg_names = {"my_device_index"},
+                        .runtime_array_args =
+                            {
+                                {.name = "worker_noc_x", .size = num_masters},
+                                {.name = "worker_noc_y", .size = num_masters},
+                            },
+                        .common_runtime_array_args =
+                            {
+                                {.name = "forward_route", .size = static_cast<uint32_t>(forward_route.size())},
+                                {.name = "backward_route", .size = static_cast<uint32_t>(backward_route.size())},
+                                {.name = "present_count", .size = max_rounds},
+                            },
+                    },
+                .hw_config = ttnn::create_writer_datamovement_config(),
+            };
+            forwarder_spec.semaphore_bindings = {
+                SemaphoreBinding{.semaphore_spec_name = ARRIVAL_SEM[f], .accessor_name = "arrival"},
+                SemaphoreBinding{.semaphore_spec_name = GO_SEM[f], .accessor_name = "go"},
+            };
+            forwarder_spec.tensor_bindings.push_back(
+                TensorBinding{.tensor_parameter_name = STATS_DRAM, .accessor_name = "stats_dram"});
+            forwarder_spec.global_semaphore_bindings.push_back(
+                GlobalSemaphoreBinding{.global_semaphore_parameter_name = OUT_READY[f], .accessor_name = "out_ready"});
+            // Both forwarders use this one packet scratchpad, as each is its own
+            // core with its own copy of it.
+            forwarder_spec.scratchpad_bindings.push_back(
+                ScratchpadBinding{.scratchpad_spec_name = PACKET, .accessor_name = "packet"});
+
+            // The chip's fabric connections on this axis, one spec per side it has. Each forwarder uses link 0
+            // of its own axis.
+            for (const auto& [side, accessor_name, neighbor] :
+                 {std::tuple{FORWARD[f], "forward", ex.forward_fabric_node_id},
+                  std::tuple{BACKWARD[f], "backward", ex.backward_fabric_node_id}}) {
+                if (!neighbor.has_value()) {
+                    continue;
+                }
+                tt::tt_metal::Table<tt::tt_metal::NodeCoord, uint32_t> links;
+                links.emplace(forwarder_core, 0u);
+                spec.advanced_options.fabric_connections.push_back(tt::tt_metal::experimental::FabricConnectionsSpec{
+                    .unique_id = side,
+                    .targets =
+                        ttnn::experimental::ccl::dit_fused_norm_fabric_target(*mesh_device, local_node_id, *neighbor),
+                    .links = std::move(links),
+                });
+                forwarder_spec.advanced_options.fabric_connection_bindings.push_back(
+                    tt::tt_metal::experimental::FabricConnectionBinding{
+                        .fabric_connections_spec_name = side,
+                        .accessor_name = accessor_name,
+                    });
+            }
+
+            KernelRunArgs forwarder_run_args{.kernel = FORWARDER[f]};
+            forwarder_run_args.common_runtime_arg_values = {{"my_device_index", ex.device_index}};
+            // forwarder_index. The kernel writes page device_index *
+            // num_chunks_per_device + forwarder_index * max_rounds, so this
+            // places the axis's pages at page_offset. group_size: the masters
+            // coalesced by this forwarder.
+            AddRuntimeArgsForNode(
+                forwarder_run_args.runtime_arg_values,
+                forwarder_core,
+                {{"forwarder_index", ex.page_offset}, {"group_size", num_masters}});
+            forwarder_run_args.runtime_array_arg_values["worker_noc_x"][forwarder_core] = master_noc_x;
+            forwarder_run_args.runtime_array_arg_values["worker_noc_y"][forwarder_core] = master_noc_y;
+            forwarder_run_args.common_runtime_array_arg_values = {
+                {"forward_route", std::vector<uint32_t>(forward_route.begin(), forward_route.end())},
+                {"backward_route", std::vector<uint32_t>(backward_route.begin(), backward_route.end())},
+                {"present_count", std::vector<uint32_t>(max_rounds, num_masters)},
+            };
+
+            spec.semaphores.push_back(SemaphoreSpec{.unique_id = ARRIVAL_SEM[f], .target_nodes = fabric_cores});
+            spec.semaphores.push_back(SemaphoreSpec{.unique_id = GO_SEM[f], .target_nodes = fabric_cores});
+            spec.global_semaphore_parameters.push_back(GlobalSemaphoreParameter{.unique_id = OUT_READY[f]});
+            run_args.global_semaphore_args.emplace(OUT_READY[f], std::cref(args.global_semaphores.at(f)));
+
+            spec.kernels.push_back(std::move(forwarder_spec));
+            spec.work_units.push_back(WorkUnitSpec{
+                .name = FORWARDER[f].get(),
+                .kernels = {FORWARDER[f]},
+                .target_nodes = CoreRangeSet(CoreRange(forwarder_core))});
+            run_args.kernel_run_args.push_back(std::move(forwarder_run_args));
+        }
+
         tt::tt_metal::ScratchpadSpec packet_spec{.unique_id = PACKET, .size_per_node = 2 * packet_bytes};
         packet_spec.advanced_options.override_placement = fabric_cores;
+        // The second exchange stages its stick in a second stats_local slot and gathers its
+        // second_ring_size sticks after the first exchange's ring_size.
+        const uint32_t gathered_sticks = args.ring_size + (two_axes ? args.second_ring_size : 0u);
         spec.scratchpads = {
             std::move(packet_spec),
-            tt::tt_metal::ScratchpadSpec{.unique_id = STATS_LOCAL, .size_per_node = stick_bytes},
-            tt::tt_metal::ScratchpadSpec{.unique_id = STATS_GATHERED, .size_per_node = stick_bytes * args.ring_size},
+            tt::tt_metal::ScratchpadSpec{.unique_id = STATS_LOCAL, .size_per_node = stick_bytes * num_forwarders},
+            tt::tt_metal::ScratchpadSpec{.unique_id = STATS_GATHERED, .size_per_node = stick_bytes * gathered_sticks},
         };
-        spec.semaphores.push_back(SemaphoreSpec{.unique_id = ARRIVAL_SEM, .target_nodes = fabric_cores});
-        spec.semaphores.push_back(SemaphoreSpec{.unique_id = GO_SEM, .target_nodes = fabric_cores});
-        spec.global_semaphore_parameters.push_back(GlobalSemaphoreParameter{.unique_id = OUT_READY});
-        run_args.global_semaphore_args.emplace(OUT_READY, std::cref(args.global_semaphores.at(0)));
         add_tensor(STATS_DRAM, *stats_dram_tensor);
-
-        spec.kernels.push_back(std::move(forwarder_spec));
-        spec.work_units.push_back(
-            WorkUnitSpec{.name = "forwarder", .kernels = {FORWARDER}, .target_nodes = forwarder_core_set});
-        run_args.kernel_run_args.push_back(std::move(forwarder_run_args));
     }
 
     return {

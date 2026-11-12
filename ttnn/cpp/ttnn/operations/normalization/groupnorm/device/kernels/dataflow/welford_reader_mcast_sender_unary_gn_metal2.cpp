@@ -55,6 +55,15 @@ void kernel_main() {
     // The gathered stats sticks are bf16 [mean, var] pairs; an fp32 stats CB would need a different
     // stick layout and stride. Fail the build rather than silently misread the gather.
     static_assert(get_arg(args::stats_is_fp32) == 0, "GN_DISTRIBUTED_AG requires bf16 stats DFBs (stats_is_fp32 == 0)");
+#ifdef GN_DISTRIBUTED_AG_2D
+    // A second exchange runs over the other mesh axis and carries the stats
+    // already merged over the first. A second forwarder lands its sticks in
+    // pages [ring_size, ring_size + second_ring_size).
+#ifndef GN_RUNTIME_SIZE_ARGS
+#error "GN_DISTRIBUTED_AG_2D requires GN_RUNTIME_SIZE_ARGS"
+#endif
+    constexpr uint32_t second_ring_size = get_arg(args::second_ring_size);
+#endif
 #endif
 
     const uint32_t start_id = get_arg(args::start_id);
@@ -205,6 +214,12 @@ void kernel_main() {
     const uint32_t stats_local_addr =
         static_cast<uint32_t>(local_mem::detail::AddressAccess::address(stats_local.local_mem()));
     const auto stats_dram = TensorAccessor(tensor::stats_dram);
+#ifdef GN_DISTRIBUTED_AG_2D
+    const uint32_t second_fwd_x = get_arg(args::second_fwd_noc_x);
+    const uint32_t second_fwd_y = get_arg(args::second_fwd_noc_y);
+    Semaphore<> second_fwd_arrival_sem(sem::second_arrival);
+    Semaphore<> second_go_sem(sem::second_go);
+#endif
 #endif
 
 #if defined(READER_REPACK) and defined(TILIZE_IN)
@@ -536,6 +551,12 @@ void kernel_main() {
         const auto gathered_lock = stats_gathered.scoped_lock(0, ring_size * stick_bytes / sizeof(uint32_t));
         auto gathered_u16 = reinterpret_cast<volatile uint16_t*>(gbase);
         constexpr uint32_t stick_stride_u16 = stick_bytes / 2;  // uint16 elements per device stick
+#ifdef GN_DISTRIBUTED_AG_2D
+        // The merged stats also go into a new stick for the second exchange, the second stats_local slot.
+        constexpr uint32_t second_stick_offset = stick_bytes / sizeof(uint32_t);  // in stats_local elements
+        volatile tt_l1_ptr uint16_t* second_stick_u16 =
+            reinterpret_cast<volatile tt_l1_ptr uint16_t*>(stats_local_addr + stick_bytes);
+#endif
         auto out_ptr = global_base_ptr;
         for (uint32_t m = 0; m < num_groups; ++m) {
 #ifdef GN_RUNTIME_SIZE_ARGS
@@ -553,8 +574,75 @@ void kernel_main() {
             // back, which makes those stores land before the multicast reads this L1.
             (void)ckernel::load_blocking(p_out_means);
             (void)ckernel::load_blocking(p_out_vars);
+#ifdef GN_DISTRIBUTED_AG_2D
+            {
+                // As for the first stick, closing the lock writes this pair back from the cache (Quasar DM
+                // cores) before the NoC reads the stick.
+                const auto second_stick_lock = stats_local.scoped_lock(second_stick_offset + m, 1);
+                second_stick_u16[m * 2 + 0] = merged.mean;
+                second_stick_u16[m * 2 + 1] = merged.variance;
+                // The same holds for the second axis's stick, which a NoC write to its forwarder reads.
+                (void)ckernel::load_blocking(&second_stick_u16[m * 2]);
+                (void)ckernel::load_blocking(&second_stick_u16[m * 2 + 1]);
+            }
+#endif
             out_ptr += 2 * single_tile_size_bytes;
         }
+
+#ifdef GN_DISTRIBUTED_AG_2D
+        // 5. Repeat the exchange over the second mesh axis with the stats
+        //    merged over the first. Publish to the second forwarder, wait for
+        //    its
+        //    gather, read second_ring_size sticks from pages [ring_size,
+        //    ring_size + second_ring_size) and merge them into dfb_ex_global.
+        //    Each of those sticks covers ring_size devices.
+        noc.async_write(
+            CoreLocalMem<uint32_t>(stats_local_addr + stick_bytes),
+            fwd_ep,
+            stick_bytes,
+            {},
+            // The second forwarder is another core with its own copy of the
+            // same packet scratchpad.
+            {.noc_x = second_fwd_x, .noc_y = second_fwd_y, .addr = fwd_packet_buf_addr + my_slot * stick_bytes});
+        noc.async_write_barrier();
+        second_fwd_arrival_sem.up(noc, second_fwd_x, second_fwd_y, 1);
+
+        second_go_sem.wait_min(1);
+        second_go_sem.set(0);
+
+        // The second exchange's sticks follow the first's in the gathered scratchpad.
+        const uint32_t second_gbase = gbase + ring_size * stick_bytes;
+        for (uint32_t d = 0; d < second_ring_size; d++) {
+            const uint32_t page_idx = (ring_size + d) * num_chunks_per_device + my_forwarder_index;
+            noc.async_read(
+                stats_dram,
+                CoreLocalMem<uint32_t>(second_gbase + d * stick_bytes),
+                stick_bytes,
+                {.page_id = page_idx, .offset_bytes = my_slot * stick_bytes},
+                {});
+        }
+        noc.async_read_barrier();
+
+        const auto second_gathered_lock = stats_gathered.scoped_lock(
+            ring_size * stick_bytes / sizeof(uint32_t), second_ring_size * stick_bytes / sizeof(uint32_t));
+        auto second_gathered_u16 = reinterpret_cast<volatile uint16_t*>(second_gbase);
+        out_ptr = global_base_ptr;
+        for (uint32_t m = 0; m < num_groups; ++m) {
+            auto merged = combine_welford_stats<stick_stride_u16>(
+                second_gathered_u16 + m * 2,
+                second_gathered_u16 + m * 2 + 1,
+                second_ring_size,
+                count_per_device * ring_size);
+            auto p_out_means = reinterpret_cast<volatile uint16_t*>(out_ptr);
+            auto p_out_vars = reinterpret_cast<volatile uint16_t*>(out_ptr + single_tile_size_bytes);
+            p_out_means[0] = merged.mean;
+            p_out_vars[0] = merged.variance;
+            // As over the first axis, these stores must land before the multicast reads this L1.
+            (void)ckernel::load_blocking(p_out_means);
+            (void)ckernel::load_blocking(p_out_vars);
+            out_ptr += 2 * single_tile_size_bytes;
+        }
+#endif
 
         // Batched mcast-back: broadcast the whole dfb_ex_global region (the GLOBAL stat for every
         // group) to the receiver cores in one shot, then release them with one semaphore multicast.
