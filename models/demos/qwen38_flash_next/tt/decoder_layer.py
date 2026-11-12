@@ -242,6 +242,86 @@ class Qwen38FlashNextDecoderLayer:
         state.conv_history, self.ple_state.conv_history = self.ple_state.conv_history, None
         self._put_history(c)  # consumes it
 
+    # ---- Prefix-cache snapshots (tt/prefix_cache.py) ----
+
+    def init_snapshots(self, size):
+        """A pool of `size` snapshots per user of this layer's resumable state (allocated once, before any decode
+        trace): the GDN recurrent state and conv carry, the PLE conv history. The attention KV needs none (the chip
+        keeps it) and the PLE n-gram context is rebuilt from the prompt (resume_ngram)."""
+        if self.is_linear:
+            self.attention.init_snapshots(size)
+        self._ple_snapshots = None
+        if self.ple is not None:
+            cfg = self.ple.cfg
+            self._ple_snapshots = [
+                [
+                    ttnn.from_torch(  # as one user's batch of ple_history: TILE fp32 [1, 1, L, C]
+                        torch.zeros(1, 1, cfg.history_len, cfg.channels, dtype=torch.float32),
+                        dtype=ttnn.float32,
+                        layout=ttnn.TILE_LAYOUT,
+                        device=self.mesh,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+                    )
+                    for _ in range(size)
+                ]
+                for _ in range(self.slot_users)
+            ]
+
+    def snapshot_bytes(self):
+        """Device bytes of one snapshot entry of one user, per chip."""
+        total = self.attention.snapshot_bytes() if self.is_linear else 0
+        if self.ple is not None:
+            tiles = -(-self.ple.cfg.history_len // ttnn.TILE_SIZE) * -(-self.ple.cfg.channels // ttnn.TILE_SIZE)
+            total += tiles * ttnn.TILE_SIZE * ttnn.TILE_SIZE * 4  # TILE fp32
+        return total
+
+    def _select_history(self, dst, src, rows):
+        """TILE fp32 [1, 1, L, C] dst := src on the mesh rows `rows`, dst elsewhere (exact: x * 1 + y * 0) -> the new
+        tensor (the caller owns it; dst and src are unchanged)."""
+        on = self._row_values(torch.as_tensor(rows).float(), ttnn.float32)
+        off = self._row_values((~torch.as_tensor(rows)).float(), ttnn.float32)
+        new_part = ttnn.multiply(src, on)
+        old_part = ttnn.multiply(dst, off)
+        out = ttnn.add(new_part, old_part)
+        for t in (on, off, new_part, old_part):
+            ttnn.deallocate(t)
+        return out
+
+    def save_snapshot(self, c, rows, entry):
+        """Snapshot user c's state into its pool entry `entry` on the mesh rows `rows` (bool [rows])."""
+        if self.is_linear:
+            self.attention.save_rows(c, rows, entry)
+        if self.ple is not None:
+            dst = self._ple_snapshots[c][entry]
+            h = self.ple_history  # [users, 1, L, C]: batch c is user c
+            hist = ttnn.slice(h, (c, 0, 0, 0), (c + 1, 1, h.shape[-2], h.shape[-1]))
+            out = self._select_history(dst, hist, rows)
+            ttnn.copy(out, dst)
+            for t in (hist, out):
+                ttnn.deallocate(t)
+
+    def restore_snapshot(self, c, rows, entry):
+        """User c's state from its pool entry `entry` on the mesh rows `rows`; the other rows keep theirs."""
+        if self.is_linear:
+            self.attention.restore_rows(c, rows, entry)
+        if self.ple is not None:
+            self._take_history(c)
+            state = self.ple_states[c]
+            restored = self._select_history(state.conv_history, self._ple_snapshots[c][entry], rows)
+            ttnn.deallocate(state.conv_history)
+            state.conv_history = restored
+            self._put_history(c)  # consumes it
+
+    def resume_ngram(self, c, contexts):
+        """Resumed users of column c: {mesh row: the n-gram context at the resume position (its ngram_size - 1
+        prompt tokens before it)}."""
+        if self.ple is None:
+            return
+        state = self.ple_states[c]
+        for r, context in contexts.items():
+            state.token_context[r] = torch.as_tensor(context, dtype=torch.long)
+
     def _take_history(self, c):
         """User c's conv history out of ple_history, as its PLEUserState's [1, 1, L, C] TILE fp32 (a copy)."""
         h = self.ple_history
