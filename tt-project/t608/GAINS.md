@@ -67,7 +67,10 @@ The trial merges and cherry-picks ran on 2026-11-11 PST, read-only, in a scratch
 - Default: **off** (class c vs main). Each piece has its own flag: LTX_VAE_EXACT_SHARD, LTX_VAE_FOLD_TIME_PAD,
   the W-mask fold, the halo-only reader, the blockings, the unpatchify fusion and LTX_VAE_FUSE_RESIDUAL.
   Turning it on needs an A/B against main's VAE. That is a new measurement, so it waits for the #335 pause to lift.
-- Depends on: PR-1. The fused YUV path and the export-worker assembly build on the on-device YUV export.
+- Depends on: not on PR-1 (corrected by #630). 5cf825b01ea (export-worker YUV assembly) and 7f7497e0de2 (its
+  default flip) build on the ltx-rt export-worker commits 63902277007 (LTX_ASYNC_EXPORT), e6911ab558c and
+  5e4e0cd643a (LTX_AUDIO_OVERLAP), 214e3a6e81d (fused yuv_planes_to_host defer) and e823d13b945 (timing support).
+  Main's YUV export code works with the flag set, without PR-1's default.
 - Conflicts:
   - Row 13 sits on about 20 earlier ltx-rt `vae_ltx.py` commits (DiffVAE merge, traced pipeline, YUV tail), so
     the first commit does not apply to main.
@@ -78,6 +81,17 @@ The trial merges and cherry-picks ran on 2026-11-11 PST, read-only, in a scratch
 - Gain: VAE about -0.23 s for the whole group, clamp, inferred from the stage gap and never measured on main.
   11cdcb2caea (Noble Woodall's halo CCL routing) is probably already on main as the halo VAE. Check before porting.
 - Could split into PR-2a (row 13 trims) and PR-2b (t372 fusions) if reviewers want smaller PRs.
+
+### PR-2c: export worker, opt-in (#630)
+- Commits: 63902277007 -> 2097b11431e (LTX_ASYNC_EXPORT: mp4 video track encoded on a worker thread);
+  e6911ab558c + 5e4e0cd643a -> b5ae9d64b7e (LTX_AUDIO_OVERLAP: the conv VAE returns a DeferredYuvPlanar built on
+  main's existing `fast_device_to_host_yuv(defer=True)`, and the worker assembles the frames). Branch
+  ttp/t630-draft-pr-2c-to-main-port-the-export-work from main 0de8c7f3aad; draft PR to main, URL in #630's hand-off.
+- Default: both flags **off**; the mp4 is byte-identical to the serial export (CPU tests).
+- Left out: 7f7497e0de2 (default flip, needs an A/B: #335 pause); 5cf825b01ea's fused part, 214e3a6e81d and
+  e823d13b945 (they patch the fused unpatchify path, which is PR-2b 65295 and not on main yet).
+- Gain: the t372 'YUV frame assembly moved to the export worker' line above (VAE 0.50 -> 0.46 s, jobs 538/581),
+  measured on ltx-rt with audio overlap on; relative only, not re-measured on main.
 
 ### PR-3: fused RMSNorm+AdaLN, opt-in
 - Commit: aef81cd4a10. It cherry-picks cleanly onto origin/main and onto the PR 60209 head. It is Python only.
