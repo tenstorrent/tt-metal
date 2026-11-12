@@ -191,9 +191,11 @@ class SlotTable:
         """Write positions of a prefill chunk: start on the writing chips, SKIP elsewhere. int64 [rows, cols]."""
         return torch.where(writers, torch.tensor(start), torch.tensor(SKIP))
 
-    def decode_positions(self, active):
-        """Write positions of a decode step: each active slot's next position, SKIP elsewhere. int64 [rows, cols]."""
-        return torch.where(active & self.live, self.position, torch.tensor(SKIP))
+    def decode_positions(self, active, positions=None):
+        """Write positions of a decode step: each active slot's next position (positions, default the current ones),
+        SKIP elsewhere. int64 [rows, cols]."""
+        at = self.position if positions is None else positions
+        return torch.where(active & self.live, at, torch.tensor(SKIP))
 
 
 # Field offsets of a DecodePack, in 32-bit elements: 128 bytes, so every field's slice starts at an aligned address.
@@ -257,12 +259,13 @@ class DecodePack:
 
 
 class SlotDecodeInputs:
-    """The device inputs of one decode step of the slots (Qwen38FlashNextModel.decode_inputs): the packed per-chip
-    inputs ("packed", DecodePack: token ids, KV rows, RoPE positions, QSA indexer inputs, which users take the step,
-    the users' PLE n-gram embeddings). The step unpacks them on device (Qwen38FlashNextModel.decode_slots_device).
-    Eager decode builds a set per step; a traced decode keeps one and writes every step's values into the same tensors
-    (write), so the trace keeps reading them where it was captured. tokens / positions / active: the step's host view;
-    width: its QSA block columns; writes: host-to-device writes made into these tensors."""
+    """The device inputs of one decode step of the slots (Qwen38FlashNextModel.decode_inputs), two packed per-chip
+    rows (DecodePack): the inputs that depend only on the positions ("packed": KV rows, RoPE positions, QSA indexer
+    inputs, which users take the step) and those that depend on the tokens ("token_packed": token ids, the users' PLE
+    n-gram embeddings). The step unpacks them on device (Qwen38FlashNextModel.decode_slots_device). Eager decode builds
+    a set per step; a traced decode keeps one and writes every step's values into the same tensors (write), so the
+    trace keeps reading them where it was captured. tokens / positions / active: the step's host view; width: its QSA
+    block columns; writes: host-to-device writes made into these tensors."""
 
     def __init__(self):
         self.tensors = {}
