@@ -9,6 +9,7 @@ set(PROFILER_TEST_SRCS
     ${CMAKE_CURRENT_SOURCE_DIR}/test_sync_events.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_noc_event_ring_overrun.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_riscv_pmc.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_wall_clock_wrap.cpp
 )
 
 foreach(TEST_SRC ${PROFILER_TEST_SRCS})
