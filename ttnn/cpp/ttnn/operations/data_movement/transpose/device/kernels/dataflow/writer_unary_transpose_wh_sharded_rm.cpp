@@ -22,6 +22,7 @@ void kernel_main() {
     constexpr uint32_t W_per_tile = get_arg(args::W_per_tile);
     constexpr uint32_t W_per_tile_last = get_arg(args::W_per_tile_last);
     constexpr uint32_t H_size_bytes = get_arg(args::H_size_bytes);
+    constexpr uint32_t output_row_pitch_bytes = get_arg(args::output_row_pitch_bytes);
     constexpr uint32_t l1_read_offset_bytes = get_arg(args::l1_read_offset_bytes);
 
     const uint32_t stick_size_bytes = H_size_bytes;
@@ -35,13 +36,10 @@ void kernel_main() {
     uint32_t dst_addr = noc_address_backend::extract_local_address(s.get_noc_addr(0));
 #endif
 
-    // temporary fix until pack_untilze is fully fixed: the host binds the staging buffer (and
-    // defines OUT_STAGING) only when Ht > 8 or on Quasar; otherwise the compute kernel packs straight
-    // into the output shard and there is nothing for this kernel to move.
+    // The host binds the staging buffer (and defines OUT_STAGING) whenever the compute kernel cannot
+    // pack straight into the output shard, which is always on Quasar; otherwise there is nothing for this
+    // kernel to move. Each output row is H_size_bytes of data at the shard's row pitch.
 #if defined(OUT_STAGING) && defined(ARCH_QUASAR)
-    // The output shard keeps each row at its buffer's aligned page size, which is wider than stick_size_bytes when
-    // a row isn't a multiple of the buffer alignment.
-    constexpr uint32_t output_row_pitch_bytes = get_arg(args::output_row_pitch_bytes);
     for (uint32_t n = 0; n < num_hw_blocks_per_core; n++) {
         for (uint32_t w = 0; w < Wt; ++w) {
             dfb_src.wait_front(Ht);
@@ -79,7 +77,7 @@ void kernel_main() {
                      .noc_y = (uint32_t)my_y[noc.get_noc_id()],
                      .addr = dst_addr});
                 l1_read_addr += l1_read_offset_bytes;
-                dst_addr += stick_size_bytes;
+                dst_addr += output_row_pitch_bytes;
             }
             noc.async_writes_flushed();
             dfb_src.pop_front(Ht);
