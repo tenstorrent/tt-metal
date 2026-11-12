@@ -246,7 +246,7 @@ constexpr std::uint32_t L1_ACCESS_ADDRESS_GRANULARITY = 16; // in bytes
 constexpr bool UNTILIZE                               = true;
 constexpr auto PACK_MODE                              = llk_test_pack_mode_v<UNTILIZE, false /* tilize */>;
 
-inline void untilize_block(std::uint32_t output_address, std::uint32_t output_format, std::uint32_t num_faces)
+inline void untilize_block(std::uint32_t output_address, std::uint32_t output_format, const ckernel::TensorShape tensor_shape)
 {
     _llk_pack_untilize_wrapper_<
         BLOCK_CT_DIM,
@@ -256,7 +256,7 @@ inline void untilize_block(std::uint32_t output_address, std::uint32_t output_fo
         TILE_C_DIM,
         TILE_DST_CT_OFFSET,
         false /* dense */,
-        is_fp32_dest_acc_en>(output_address, output_format, TEST_FACE_R_DIM, num_faces, 0 /* tile_dst_rt_offset */);
+        is_fp32_dest_acc_en>(output_address, output_format, tensor_shape, 0 /* tile_dst_rt_offset */);
 }
 
 void run_kernel(RUNTIME_PARAMETERS params)
@@ -267,8 +267,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const Operand& buffer_Res = params.buffer_Res;
 #endif
-    const std::uint32_t NUM_DATUMS_IN_TILE = TEST_FACE_R_DIM * FACE_C_DIM * num_faces;
-    const std::uint32_t row_stride_16B     = (FULL_CT_DIM * NUM_DATUMS_IN_TILE * format_size_in_bytes(formats.pack_dst)) / L1_ACCESS_ADDRESS_GRANULARITY;
+    const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(TEST_FACE_R_DIM, num_faces);
+    const std::uint32_t NUM_DATUMS_IN_TILE  = TEST_FACE_R_DIM * FACE_C_DIM * num_faces;
+    const std::uint32_t row_stride_16B      = (FULL_CT_DIM * NUM_DATUMS_IN_TILE * format_size_in_bytes(formats.pack_dst)) / L1_ACCESS_ADDRESS_GRANULARITY;
     const std::uint32_t block_stride_16B =
         (BLOCK_CT_DIM * ((num_faces > 2) ? num_faces / 2 : num_faces) * FACE_C_DIM * format_size_in_bytes(formats.pack_dst)) / L1_ACCESS_ADDRESS_GRANULARITY;
     check_pack_untilize_shape(TILE_CNT);
@@ -278,7 +279,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PACK_MODE>(
             formats.pack_src, formats.pack_dst, NUM_DATUMS_IN_TILE /* tile_size */, ckernel::make_tensor_shape_from_legacy(TEST_FACE_R_DIM, num_faces));
         _llk_pack_dest_init_wrapper_<dest_sync, is_fp32_dest_acc_en, PACK_MODE>();
-        _llk_pack_untilize_init_wrapper_<BLOCK_CT_DIM, FULL_CT_DIM>(formats.pack_src, formats.pack_dst, TEST_FACE_R_DIM, num_faces);
+        _llk_pack_untilize_init_wrapper_<BLOCK_CT_DIM, FULL_CT_DIM>(formats.pack_src, formats.pack_dst, tensor_shape);
         PROFILER_SYNC();
     }
 
@@ -299,7 +300,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         {
                             _llk_packer_wait_for_math_done_();
                         }
-                        untilize_block(L1_ADDRESS(buffer_Res[0]) + rt * row_stride_16B + block * block_stride_16B, formats.pack_dst, num_faces);
+                        untilize_block(L1_ADDRESS(buffer_Res[0]) + rt * row_stride_16B + block * block_stride_16B, formats.pack_dst, tensor_shape);
                         // Wormhole PACK_ISOLATE also releases every section to drain the packers.
                         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_PACK_SECTION_RELEASE)
                         {
