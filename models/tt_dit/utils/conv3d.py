@@ -507,11 +507,11 @@ _BLOCKINGS = {
     (4, 8, 128, 1024, (3, 3, 3), 21, 9, 8): (64, 128, 7, 8, 4),  # ltx_s0_conv_in — 237us
     (4, 8, 1024, 1024, (3, 3, 3), 21, 9, 8): (128, 64, 5, 4, 8),  # ltx_s0_res — 1974us
     (4, 8, 1024, 4096, (3, 3, 3), 21, 9, 8): (128, 64, 5, 4, 8),  # ltx_s0_up — 5448us
-    (4, 8, 512, 512, (3, 3, 3), 39, 17, 15): (64, 256, 2, 2, 8),  # ltx_s1_res — 2435us halo (T1 H4 W8: 2863us)
+    (4, 8, 512, 512, (3, 3, 3), 39, 17, 15): (64, 256, 1, 4, 8),  # ltx_s1_res — 1912us
     (4, 8, 512, 4096, (3, 3, 3), 39, 17, 15): (128, 64, 5, 2, 16),  # ltx_s1_up — 20915us halo-only
-    (4, 8, 512, 512, (3, 3, 3), 75, 34, 30): (64, 256, 2, 4, 4),  # ltx_s2_res — 16319us halo (T1 H8 W4: 17343us)
-    (4, 8, 256, 256, (3, 3, 3), 147, 34, 30): (64, 256, 2, 4, 4),  # ltx_s3_res — 6372us halo (T1 H8 W4: 7481us)
-    (4, 8, 256, 512, (3, 3, 3), 147, 34, 30): (64, 256, 2, 4, 4),  # ltx_s3_chg — 11904us halo (T1 H8 W4: 14469us)
+    (4, 8, 512, 512, (3, 3, 3), 75, 34, 30): (64, 256, 1, 8, 4),  # ltx_s2_res — 13752us
+    (4, 8, 256, 256, (3, 3, 3), 147, 34, 30): (64, 256, 1, 8, 4),  # ltx_s3_res — 6145us
+    (4, 8, 256, 512, (3, 3, 3), 147, 34, 30): (64, 256, 1, 8, 4),  # ltx_s3_chg — 12013us
     # This table feeds standalone conv3d (LTX VAE)
     (4, 8, 128, 128, (3, 3, 3), 147, 68, 60): (128, 64, 6, 4, 8),  # ltx_s4_res — 8170us halo-only
     (4, 8, 128, 48, (3, 3, 3), 147, 68, 60): (128, 64, 6, 2, 16),  # ltx_s4_out — 2914us
@@ -734,6 +734,15 @@ _HALO_LAST_KEYS = {
 }
 
 
+# Opt-in (LTX_VAE_T2_BLOCKINGS=1) until a device test passes: T_out_block 2 for the LTX VAE's 4x8 1080p
+# res/chg convs, swept with the halo reader. Exact (mesh, shape) keys only; it does not feed the T-relaxed lookup.
+_LTX_4X8_T2_BLOCKINGS = {
+    (4, 8, 512, 512, (3, 3, 3), 39, 17, 15): (64, 256, 2, 2, 8),  # ltx_s1_res — 2435us halo (T1 H4 W8: 2863us)
+    (4, 8, 512, 512, (3, 3, 3), 75, 34, 30): (64, 256, 2, 4, 4),  # ltx_s2_res — 16319us halo (T1 H8 W4: 17343us)
+    (4, 8, 256, 256, (3, 3, 3), 147, 34, 30): (64, 256, 2, 4, 4),  # ltx_s3_res — 6372us halo (T1 H8 W4: 7481us)
+    (4, 8, 256, 512, (3, 3, 3), 147, 34, 30): (64, 256, 2, 4, 4),  # ltx_s3_chg — 11904us halo (T1 H8 W4: 14469us)
+}
+
 # Lazily-built index of swept _BLOCKINGS keyed by (h_factor, w_factor, C_in, C_out, kernel, H, W),
 # dropping T -> list of (T, blocking). See _t_relaxed_blocking.
 _BLOCKINGS_BY_SPATIAL: dict | None = None
@@ -828,6 +837,8 @@ def get_conv3d_config(
     channel_key = (in_channels, out_channels, kernel_size)
 
     exact = _BLOCKINGS.get(blocking_key)
+    if os.environ.get("LTX_VAE_T2_BLOCKINGS", "0") == "1":
+        exact = _LTX_4X8_T2_BLOCKINGS.get(blocking_key, exact)
     if exact is not None:
         C_in_block, C_out_block, T_out_block, H_out_block, W_out_block = exact
     else:

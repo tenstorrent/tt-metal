@@ -5,7 +5,7 @@
 
 import pytest
 
-from models.tt_dit.utils.conv3d import _BLOCKINGS, aligned_channels
+from models.tt_dit.utils.conv3d import _BLOCKINGS, _LTX_4X8_T2_BLOCKINGS, aligned_channels
 
 from ..wan2_2.bruteforce_conv3d_sweep import (
     HaloSpec,
@@ -71,7 +71,9 @@ def test_ltx25_halo_layers_key_into_table(name, C_in, C_out, T, H, W, key, logic
     ids=["s4_res", "s1_up", "s1_res", "s2_res", "s3_res", "s3_chg"],
 )
 def test_ltx25_halo_winners_in_table(key, blocking):
-    assert _BLOCKINGS[key] == blocking
+    # The T_out_block 2 winners stay opt-in (LTX_VAE_T2_BLOCKINGS=1) until a device test passes.
+    table = _LTX_4X8_T2_BLOCKINGS if blocking[2] == 2 else _BLOCKINGS
+    assert table[key] == blocking
 
 
 @pytest.mark.parametrize(
@@ -95,7 +97,7 @@ def test_ltx_table_blockings_without_prefetch_shard():
     # In halo mode conv3d rejects a blocking without an L1 prefetch shard (the direct reader drops the halo).
     no_shard = {
         k
-        for k, v in _BLOCKINGS.items()
+        for k, v in {**_BLOCKINGS, **_LTX_4X8_T2_BLOCKINGS}.items()
         if k[2] in (128, 256, 512, 1024) and k[4] == (3, 3, 3) and not prefetch_shard_fits(*v, k[4], k[2])
     }
     assert no_shard == set()
@@ -147,7 +149,8 @@ def test_vol2col_ring_safe(blocking, safe):
 
 
 def test_table_blockings_are_ring_safe():
-    assert [k for k, v in _BLOCKINGS.items() if not vol2col_ring_safe(*v[2:])] == []
+    tables = {**_BLOCKINGS, **_LTX_4X8_T2_BLOCKINGS}
+    assert [k for k, v in tables.items() if not vol2col_ring_safe(*v[2:])] == []
 
 
 @pytest.mark.parametrize("name, C_in, C_out, T, H, W, key, logical_hw", _SWEEP_LAYERS_LTX25_544P_145F_HALO)

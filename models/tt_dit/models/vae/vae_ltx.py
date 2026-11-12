@@ -515,9 +515,9 @@ class LTXResnetBlock3D(Module):
             out_channels, out_channels, kernel_size=3, stride=1, conv_dims=conv_dims, **conv_kwargs
         )
 
-        # On by default (LTX_VAE_FUSE_RESIDUAL=0 turns it off): conv2 adds the skip in its epilogue
+        # Opt-in (LTX_VAE_FUSE_RESIDUAL=1) until a device test passes: conv2 adds the skip in its epilogue
         # instead of a separate add over the whole activation.
-        self.fuse_residual = os.environ.get("LTX_VAE_FUSE_RESIDUAL", "1") != "0"
+        self.fuse_residual = os.environ.get("LTX_VAE_FUSE_RESIDUAL", "0") == "1"
 
         self.has_shortcut = in_channels != out_channels
         if self.has_shortcut:
@@ -657,9 +657,9 @@ class LTXDepthToSpaceUpsample(Module):
             conv_dims=conv_dims,
             depth_to_space_stride=stride,
         )
-        # On by default (LTX_VAE_FOLD_D2S=0 turns it off): conv3d writes its output straight to the
+        # Opt-in (LTX_VAE_FOLD_D2S=1) until a device test passes: conv3d writes its output straight to the
         # depth-to-space layout and drops the causal first frame, replacing reshape+permute+reshape+slice.
-        self.fold_d2s = os.environ.get("LTX_VAE_FOLD_D2S", "1") != "0" and self.conv.can_fold_depth_to_space(stride)
+        self.fold_d2s = os.environ.get("LTX_VAE_FOLD_D2S", "0") == "1" and self.conv.can_fold_depth_to_space(stride)
 
     def _depth_to_space_bthwc(self, x: ttnn.Tensor, B: int, T: int, H: int, W: int) -> ttnn.Tensor:
         """Depth-to-space in BTHWC, channel order C,p1,p2,p3: (B,T,H,W,C*p1*p2*p3) -> (B,T*p1,H*p2,W*p3,C).
@@ -864,9 +864,11 @@ class LTXVideoDecoder(Module):
         # dims it stashes for forward's crop. Only used when forward(traced=True).
         self._decode_tracer = None
         self._yuv_output_tracer = None
-        self.fuse_yuv_output = os.environ.get("LTX_FUSE_YUV_OUTPUT", "1") == "1"
-        # rgb_to_yuv reads conv_out's patchified output directly instead of after a reshape + permute.
-        self.fuse_unpatch = os.environ.get("LTX_VAE_FUSE_UNPATCH", "1") == "1"
+        # Both opt-in until a device test passes. LTX_FUSE_YUV_OUTPUT=1: unpatch + rgb->yuv on device.
+        self.fuse_yuv_output = os.environ.get("LTX_FUSE_YUV_OUTPUT", "0") == "1"
+        # LTX_VAE_FUSE_UNPATCH=1 (on the fused path): rgb_to_yuv reads conv_out's patchified output
+        # directly instead of after a reshape + permute.
+        self.fuse_unpatch = os.environ.get("LTX_VAE_FUSE_UNPATCH", "0") == "1"
         self.trace_yuv_output = os.environ.get("LTX_TRACE_YUV_OUTPUT", "0") == "1"
         self.exact_shard = _exact_shard_enabled()
         self._decode_logical_hw = (0, 0)

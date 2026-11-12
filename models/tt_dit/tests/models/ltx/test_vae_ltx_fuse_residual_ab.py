@@ -48,7 +48,7 @@ def test_vae_ltx_fuse_residual_ab(mesh_device, device_params):
         H, W = 1088, 1920
     rows, cols = tuple(mesh_device.shape)
 
-    fuse = os.environ.get("LTX_VAE_FUSE_RESIDUAL", "1")
+    fuse = os.environ.get("LTX_VAE_FUSE_RESIDUAL", "0")
     arm = f"r{fuse}"
     torch.manual_seed(42)
     tdec = _TorchLTXVideoDecoder(
