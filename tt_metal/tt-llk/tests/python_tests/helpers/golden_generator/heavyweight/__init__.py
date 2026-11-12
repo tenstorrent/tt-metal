@@ -18,12 +18,14 @@ what a plain value dump is missing: *how far off* each value is, in lattice
 steps rather than absolute error, and the golden's pre-pack Dest next to the
 packed result. Use it with ``passed_test``, which prints the failing tiles.
 
-Writing a test only involves the first one. Pick the golden for your
-architecture and hand it tensors::
+Writing a test only involves the first one. Name the operation and the
+architecture, then hand it tensors::
 
     from helpers.golden_generator.heavyweight.operations import (
-        get_data_copy_golden,
+        QUASAR,
+        Op,
+        get_golden,
     )
 
-    result = get_data_copy_golden(QUASAR, ).run(stimuli, in_format, out_format)
+    result = get_golden(Op.DataCopy, QUASAR).run(stimuli, in_format, out_format)
 """
