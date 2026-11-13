@@ -90,7 +90,11 @@ def _assert_edge_heads(step, name, o, o_ref, h, h_ref):
 @torch.no_grad()
 @parametrize_galaxy()
 @pytest.mark.parametrize("state_memory", ["dram", "l1"])
-@pytest.mark.parametrize("batch", [32, 1])
+# The op splits its B * H * Vt units over the cores in contiguous ranges, and makes a head's scalars once, at the
+# head's first unit on a core. None of these batches split evenly by head: at 32 most cores start and end inside a
+# head and hold parts of several heads; at 7 cores take 2 or 3 units, so every head is split over two cores; at 1
+# every core has one unit of a head.
+@pytest.mark.parametrize("batch", [32, 7, 1])
 def test_gdn_decode_fused_matches_reference(mesh_device, batch, state_memory):
     state_mc = ttnn.DRAM_MEMORY_CONFIG if state_memory == "dram" else ttnn.L1_MEMORY_CONFIG
     gen = torch.Generator().manual_seed(0)
