@@ -8,7 +8,7 @@
 # No timing is reported or compared (user #335 pause); outputs: mp4 md5s and a still frame per mp4.
 set -o pipefail
 MODE=${1:?mode}; R=/home/smarton/fasth3/data/t634; W=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t634
-T0=$(date +%s); END=$((T0 + ${T634_BUDGET:-585}))
+T0=$(date +%s); case $MODE in unit) B=585;; *) B=1785;; esac; END=$((T0 + ${T634_BUDGET:-$B}))
 use=$(df --output=pcent /home | tail -1 | tr -dc 0-9); [ "$use" -le 85 ] || { echo "[t634] /home at ${use}%"; exit 5; }
 gb=$(timeout 120 du -sxBG /home/smarton/fasth3/data | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 700 ] || { echo "[t634] ~/fasth3/data ${gb}G"; exit 5; }
 want=$(cat $R/T634_COMMIT); have=$(git -C $W rev-parse HEAD)
@@ -21,6 +21,8 @@ unset TT_DIT_CACHE_DIR LTX_FUSE_GATE_ON_DEVICE LTX_QUANT LTX_QUANT_ACTIVATIONS L
   LTX_TRACED LTX_ITER_ENV NO_PROMPT SEED RUN_WARMUP PROMPT OUTPUT_PATH LTX_E2E_SEEDS LTX_E2E_AB_ENV LTX_E2E_EXTRA_REPLAYS \
   LTX_FRESH_PROMPTS NUM_FRAMES HEIGHT WIDTH FPS LTX_DUMP_FRAMES LTX_YUV_EXPORT LTX_ASYNC_EXPORT LTX25_DIFFVAE \
   LTX_VAE_FUSE_RESIDUAL LTX_VAE_FOLD_D2S LTX_FUSE_YUV_OUTPUT LTX_VAE_FUSE_UNPATCH LTX_VAE_T2_BLOCKINGS LTX_AUDIO_OVERLAP
+# Persistent weight cache shared by all modes (the flags change only the forward path; the VAE key carries the blocking hash).
+export TT_DIT_CACHE_DIR=$R/cache; mkdir -p $TT_DIT_CACHE_DIR
 OFF="LTX_VAE_FUSE_RESIDUAL=0 LTX_VAE_FOLD_D2S=0 LTX_FUSE_YUV_OUTPUT=0 LTX_VAE_FUSE_UNPATCH=0 LTX_VAE_T2_BLOCKINGS=0 LTX_AUDIO_OVERLAP=0"
 L25=/home/smarton/fasth3/data/ltx25
 T=$W/models/tt_dit/tests/models/ltx/test_pipeline_ltx_distilled.py
