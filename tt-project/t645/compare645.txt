@@ -1,0 +1,4 @@
+ltx25-2x4 on vs fuseres-off ltx_av_fast_1920x1088_0.mp4: bit-identical md5=dff8e327128626aa03efc41b369913e1 PASS
+ltx25-2x4 on vs fuseres-off ltx_av_fast_1920x1088_1.mp4: md5 differ (c5ba75782782ddc928c4d9e0645bf223 vs 22e64fb60edb4e21c190cd07a2db3c8a) PCC=0.744068 PSNR=8.35 dB FAIL
+ltx25-4x8 vs #641 r5 ltx_av_fast_1920x1088_0.mp4: bit-identical md5=1c7e95537ee780b4cbe955b9a2f711ba PASS
+ltx25-4x8 vs #641 r5 ltx_av_fast_1920x1088_1.mp4: bit-identical md5=1c7e95537ee780b4cbe955b9a2f711ba PASS

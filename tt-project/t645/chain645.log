@@ -1,0 +1,20 @@
+stage done commit=7e3e32abbc7655b9c03b9c1f42d5f5422b144570
+[chain] 2026-11-13 18:29:47 unit.1: submit refused (try 1): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-13 18:34:49 unit.1: submit refused (try 2): lint: ERROR /home/smarton/fasth3/tt-metal/tt-project/t645/run645.sh writes large data (export TT_METAL_CACHE=/home/smarton/fasth3/data/t645/jit RUN_VBENCH=0 RUN_CLIP=0) without a project footprint (du) check that stops the job. Add, before the writes (caps: blx01 / <=88% and /var/tmp/fasth3 <=450G; /home needs >=150G free for new caches): use=$(df --output=pcent / | tail -1 | tr -dc 0-9); [ "$use" -le 88 ] || exit 5; gb=$(timeout 120 du -sxBG /var/tmp/fasth3 | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 450 ] || exit 5 lint: refused; fix the problems above before launching 
+[chain] 2026-11-13 18:39:50 unit.1: submit refused (try 3): lint: ERROR /home/smarton/fasth3/tt-metal/tt-project/t645/run645.sh writes large data (export TT_METAL_CACHE=/home/smarton/fasth3/data/t645/jit RUN_VBENCH=0 RUN_CLIP=0) without a project footprint (du) check that stops the job. Add, before the writes (caps: blx01 / <=88% and /var/tmp/fasth3 <=450G; /home needs >=150G free for new caches): use=$(df --output=pcent / | tail -1 | tr -dc 0-9); [ "$use" -le 88 ] || exit 5; gb=$(timeout 120 du -sxBG /var/tmp/fasth3 | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 450 ] || exit 5 lint: refused; fix the problems above before launching 
+[chain] 2026-11-13 18:44:50 unit.1: submit refused (try 4): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-13 18:49:52 unit.1: submit refused (try 5): lint: ERROR /home/smarton/fasth3/tt-metal/tt-project/t645/run645.sh writes large data (export TT_METAL_CACHE=/home/smarton/fasth3/data/t645/jit RUN_VBENCH=0 RUN_CLIP=0) without a project footprint (du) check that stops the job. Add, before the writes (caps: blx01 / <=88% and /var/tmp/fasth3 <=450G; /home needs >=150G free for new caches): use=$(df --output=pcent / | tail -1 | tr -dc 0-9); [ "$use" -le 88 ] || exit 5; gb=$(timeout 120 du -sxBG /var/tmp/fasth3 | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 450 ] || exit 5 lint: refused; fix the problems above before launching 
+[chain] 2026-11-13 18:54:53 unit.1: submit refused (try 6): lint: ERROR /home/smarton/fasth3/tt-metal/tt-project/t645/run645.sh writes large data (export TT_METAL_CACHE=/home/smarton/fasth3/data/t645/jit RUN_VBENCH=0 RUN_CLIP=0) without a project footprint (du) check that stops the job. Add, before the writes (caps: blx01 / <=88% and /var/tmp/fasth3 <=450G; /home needs >=150G free for new caches): use=$(df --output=pcent / | tail -1 | tr -dc 0-9); [ "$use" -le 88 ] || exit 5; gb=$(timeout 120 du -sxBG /var/tmp/fasth3 | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 450 ] || exit 5 lint: refused; fix the problems above before launching 
+[chain] 2026-11-13 18:59:54 unit.1: submit refused (try 7): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+stage done commit=7e3e32abbc7655b9c03b9c1f42d5f5422b144570
+[chain] 2026-11-13 19:00:16 unit.1: submit refused (try 1): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-13 19:05:21 unit.1: submitted job 619
+[chain] 2026-11-13 19:18:23 unit.1: job 619 ended: status completed exit 0
+[chain] 2026-11-13 19:18:25 e25s.1: submitted job 622
+[chain] 2026-11-13 19:42:59 e25s.1: job 622 ended: status completed exit 0
+[chain] 2026-11-13 19:43:01 e25soff.1: submitted job 625
+[chain] 2026-11-13 19:56:33 e25soff.1: job 625 ended: status completed exit 0
+[chain] 2026-11-13 19:56:35 e23s.1: submitted job 628
+[chain] 2026-11-13 20:10:07 e23s.1: job 628 ended: status completed exit 0
+[chain] 2026-11-13 20:10:09 e25g.1: submitted job 631
+[chain] 2026-11-13 20:32:13 e25g.1: job 631 ended: status completed exit 0
