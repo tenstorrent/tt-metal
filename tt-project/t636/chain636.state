@@ -109,3 +109,6 @@ r3.off.1	refused
 r3.off.1	pending
 r3.off.1	job	537
 r3.off.1	end	537	completed	0
+r4.on.1	pending
+r4.on.1	job	552
+r4.on.1	end	552	completed	0

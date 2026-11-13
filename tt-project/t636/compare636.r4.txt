@@ -1,0 +1,2 @@
+md5 {'on': '1a2d1a3fbea8389cce37bb9e5ac9f9b1', 'off': '1a2d1a3fbea8389cce37bb9e5ac9f9b1'}
+VERDICT pass: bit-identical
