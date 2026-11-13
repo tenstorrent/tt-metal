@@ -32,3 +32,75 @@ stage done commit=bb583aa305f8a3d1590cf316b6d5752e503a45ae
 [chain] 2026-11-13 02:45:14 r3.e25on.1: job 374 ended: status completed exit 0
 [chain] 2026-11-13 02:45:16 r3.e25off.1: submitted job 378
 [chain] 2026-11-13 03:11:50 r3.e25off.1: job 378 ended: status completed exit 0
+stage done commit=4069f69e61f44712556c6f97ad9e4cd53dc7ec6c
+[chain] 2026-11-13 07:56:56 r4.unit.1: submit refused (try 1): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 08:01:56 r4.unit.1: submit refused (try 2): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-13 08:06:58 r4.unit.1: submit refused (try 3): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 08:11:59 r4.unit.1: submit refused (try 4): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 08:17:01 r4.unit.1: submit refused (try 5): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 08:22:02 r4.unit.1: submit refused (try 6): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 08:27:03 r4.unit.1: submit refused (try 7): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 08:32:05 r4.unit.1: submit refused (try 8): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 08:37:07 r4.unit.1: submit refused (try 9): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 08:42:08 r4.unit.1: submit refused (try 10): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 08:47:09 r4.unit.1: submit refused (try 11): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+stage done commit=4069f69e61f44712556c6f97ad9e4cd53dc7ec6c
+[chain] 2026-11-13 08:51:59 r4.unit.1: submit refused (try 1): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 08:57:00 r4.unit.1: submit refused (try 2): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-13 09:02:01 r4.unit.1: submit refused (try 3): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 09:07:02 r4.unit.1: submit refused (try 4): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 09:12:04 r4.unit.1: submitted job 464
+[chain] 2026-11-13 09:24:07 r4.unit.1: job 464 ended: status completed exit 0
+[chain] 2026-11-13 09:24:10 r4.e23on.1: submitted job 467
+[chain] 2026-11-13 09:45:13 r4.e23on.1: job 467 ended: status preempted exit 143
+[chain] 2026-11-13 09:45:13 r4.e23on.2: submit refused (try 1): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-13 09:50:15 r4.e23on.2: submit refused (try 2): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 09:55:16 r4.e23on.2: submit refused (try 3): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 10:00:18 r4.e23on.2: submit refused (try 4): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 10:05:19 r4.e23on.2: submit refused (try 5): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 10:10:20 r4.e23on.2: submit refused (try 6): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-13 10:15:21 r4.e23on.2: submitted job 482
+[chain] 2026-11-13 10:30:54 r4.e23on.2: job 482 ended: status failed exit 1
+[chain] 2026-11-13 10:30:56 r4.e23on.3: submitted job 485
+[chain] 2026-11-13 10:46:58 r4.e23on.3: job 485 ended: status failed exit 1
+[chain] 2026-11-13 10:47:01 r4.e23off.1: submitted job 488
+[chain] 2026-11-13 11:02:33 r4.e23off.1: job 488 ended: status failed exit 1
+[chain] 2026-11-13 11:02:35 r4.e23off.2: submitted job 491
+[chain] 2026-11-13 11:17:37 r4.e23off.2: job 491 ended: status failed exit 1
+[chain] 2026-11-13 11:17:39 r4.e23off.3: submitted job 494
+[chain] 2026-11-13 11:33:12 r4.e23off.3: job 494 ended: status failed exit 1
+[chain] 2026-11-13 11:33:14 r4.e25on.1: submitted job 497
+stage done commit=4069f69e61f44712556c6f97ad9e4cd53dc7ec6c
+[chain] 2026-11-13 11:44:33 r5.e23on.1: submit refused (try 1): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+stage done commit=eeb47d52b6f1fd0fb64398c5029f2174d56bc494
+[chain] 2026-11-13 11:45:05 r5.e23on.1: submit refused (try 1): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-13 11:50:06 r5.e23on.1: submit refused (try 2): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 11:55:06 r5.e23on.1: submit refused (try 3): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-13 12:00:08 r5.e23on.1: submit refused (try 4): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 12:05:09 r5.e23on.1: submit refused (try 5): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 12:10:11 r5.e23on.1: submit refused (try 6): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 12:15:12 r5.e23on.1: submit refused (try 7): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 12:20:14 r5.e23on.1: submit refused (try 8): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 12:25:16 r5.e23on.1: submitted job 511
+[chain] 2026-11-13 12:37:48 r5.e23on.1: job 511 ended: status completed exit 0
+[chain] 2026-11-13 12:37:49 r5.e23off.1: submit refused (try 1): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 12:42:51 r5.e23off.1: submit refused (try 2): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 12:47:52 r5.e23off.1: submit refused (try 3): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 12:52:54 r5.e23off.1: submit refused (try 4): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 12:57:55 r5.e23off.1: submit refused (try 5): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 13:02:57 r5.e23off.1: submit refused (try 6): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 13:07:59 r5.e23off.1: submitted job 517
+[chain] 2026-11-13 13:23:33 r5.e23off.1: job 517 ended: status completed exit 0
+[chain] 2026-11-13 13:23:35 r5.e25on.1: submitted job 520
+stage done commit=eeb47d52b6f1fd0fb64398c5029f2174d56bc494
+[chain] 2026-11-13 13:43:09 r5.e23on.1: job 511 already ended (recorded); not submitting again
+[chain] 2026-11-13 13:43:09 r5.e23on.1: job 511 ended: status completed exit 0
+[chain] 2026-11-13 13:43:10 r5.e23off.1: job 517 already ended (recorded); not submitting again
+[chain] 2026-11-13 13:43:10 r5.e23off.1: job 517 ended: status completed exit 0
+[chain] 2026-11-13 13:43:10 r5.e25on.1: adopting job 520 submitted by an earlier driver
+[chain] 2026-11-13 13:43:10 r5.e25on.1: job 520 ended: status expired exit -
+[chain] 2026-11-13 13:43:11 r5.e25on.2: submit refused (try 1): blx04 not ready: broker mid-recovery: fsm.json down/off_bus, escalated: startup check pending (before this boot: gate/pre-job: 1/32 chip(s) off the bus, below the reset floor — held for self-h ttp-heal-key: blx04-broker-recovery 
+[chain] 2026-11-13 13:48:14 r5.e25on.2: submitted job 533
+[chain] 2026-11-13 13:57:46 r5.e25on.2: job 533 ended: status completed exit 0
+[chain] 2026-11-13 13:57:50 r5.e25off.1: submitted job 534
+[chain] 2026-11-13 14:03:51 r5.e25off.1: job 534 ended: status completed exit 0

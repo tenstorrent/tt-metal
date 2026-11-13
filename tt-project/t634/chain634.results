@@ -5,3 +5,12 @@ e23on ok=1 job=362 status=completed exit=0
 e23off ok=1 job=370 status=completed exit=0
 e25on ok=1 job=374 status=completed exit=0
 e25off ok=1 job=378 status=completed exit=0
+unit ok=1 job=464 status=completed exit=0
+e23on ok=0 job=485 status=failed exit=1
+e23off ok=0 job=494 status=failed exit=1
+e23on ok=1 job=511 status=completed exit=0
+e23off ok=1 job=517 status=completed exit=0
+e23on ok=1 job=511 status=completed exit=0
+e23off ok=1 job=517 status=completed exit=0
+e25on ok=1 job=533 status=completed exit=0
+e25off ok=1 job=534 status=completed exit=0
