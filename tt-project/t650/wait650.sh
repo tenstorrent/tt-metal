@@ -1,5 +1,6 @@
 #!/bin/bash
-# t650 wake probe: exit 0 once the checks, the 3528 driver and the fix driver have all ended (any result); 1 before.
-R=/home/smarton/fasth3/tt-metal/tt-project/state/runs/2536
-for f in checks.rc drive650.rc drive650fix.rc; do [ -s $R/$f ] || exit 1; done
+# t650 wake probe: exit 0 once the checks (run 2536) and both relaunched drivers (run 2553: 3528 and fix) have ended (any result); 1 before.
+C=/home/smarton/fasth3/tt-metal/tt-project/state/runs/2536; D=/home/smarton/fasth3/tt-metal/tt-project/state/runs/2553
+[ -s $C/checks.rc ] || exit 1
+for f in drive650.rc drive650fix.rc; do [ -s $D/$f ] || exit 1; done
 exit 0
