@@ -20,7 +20,13 @@ test_trace_capture_keeps_state: a capture in the middle of a multi-user session 
 the capture itself) must leave every persistent state as it found it: KV and QSA block caches, the running block sums,
 GDN and PLE state, n-gram contexts and slot positions. Replays with different active masks (every user, then subsets
 with the others waiting) must each give the same logits and the same next state as an eager decode of the same step
-from the same state, and a waiting user's KV rows and QSA blocks must not change.
+from the same state, and a waiting user's KV rows and QSA blocks must not change; so must the replays of repeated
+masks, whose position inputs were written while the device ran the step before.
+test_write_ahead_replays_match_eager: every user decodes many traced steps back to back, each on position inputs
+written while the device ran the step before, after the serving warm-up (every QSA width captured): at one QSA width
+(same trace, same input tensors), and across a width change (the step before it writes into the wider trace). Each
+step's logits must be bit for bit an eager decode's from the same start, and so must the state at the end; every step
+after the first must use the inputs written ahead, and nothing is captured after the warm-up.
 
 test_paused_users_keep_their_state: users that skip several decode steps (eager or replayed, with the fused GDN
 recurrence or without), while users of their rows decode, a new user is prefilled next to them and a slot of their row
@@ -48,6 +54,7 @@ users skipping the step.
 Hardware only (sparse_sdpa).
 """
 
+import hashlib
 import os
 from dataclasses import replace
 
@@ -312,8 +319,9 @@ def test_trace_capture_keeps_state(mesh_device):
         _assert_same(_snapshot(model), before, "rolled back")
         return logits, after
 
-    # Replays with different active masks: every user, then subsets with the others waiting a step.
-    masks = [list(lengths), [0, 18], [5, 9, 31], list(lengths)]
+    # Replays with different active masks: every user, then subsets with the others waiting a step, then every user
+    # three times (the last two on position inputs written while the device ran the step before, SlotDecodeTrace).
+    masks = [list(lengths), [0, 18], [5, 9, 31], list(lengths), list(lengths), list(lengths)]
     traced = SlotDecodeTrace(model)
     try:
         for step, users in enumerate(masks):
@@ -337,6 +345,9 @@ def test_trace_capture_keeps_state(mesh_device):
                 for name in after:
                     if " kv " in name or " qsa " in name:
                         assert torch.equal(after[name][s], before[name][s]), f"step {step}: waiting slot {s}: {name}"
+        assert traced.ahead_hits == 2, f"{traced.ahead_hits} steps used the position inputs written ahead, expected 2"
+        last = traced.step_times[-1]  # written ahead: only the token inputs before the replay
+        assert last["ahead_hit"] and last["writes"] == 1, f"writes of a step written ahead: {last}"
     finally:
         traced.release()
 
@@ -362,6 +373,83 @@ def _session_state(model, slots):
             chips = ttnn.get_device_tensors(layer.attention.indexer._acc)
             out.update({f"slot {s} layer {i} qsa block sum": ttnn.to_torch(chips[s]).float() for s in slots})
     return out
+
+
+def _save_state(model):
+    """Device copies of the device state and a host copy of the host state, for _restore_state."""
+    device = _device_state(model)
+    return {k: ttnn.clone(t) for k, t in device.items()}, _host_state(model)
+
+
+def _restore_state(model, saved):
+    """Put back (and free) a _save_state."""
+    copies, host = saved
+    for k, t in _device_state(model).items():
+        ttnn.copy(copies[k], t)
+        ttnn.deallocate(copies[k])
+    model.slots.position.copy_(host["slot positions"])
+    for i, layer in enumerate(model.layers):
+        if layer.ple is not None:
+            for u, st in enumerate(layer.ple_states):
+                st.token_context = host[f"layer {i} ngram context {u}"].clone()
+
+
+WRITE_AHEAD_STEPS = 64
+
+
+def _logits_digest(logits):
+    return hashlib.sha256(logits.contiguous().numpy().tobytes()).hexdigest()
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
+@pytest.mark.parametrize("span, first, widths_crossed", [("one_width", 140, 1), ("width_change", 200, 2)])
+def test_write_ahead_replays_match_eager(mesh_device, span, first, widths_crossed):
+    model, _, cfg = _model(mesh_device)
+    rows, cols = mesh_device.shape
+    g = torch.Generator().manual_seed(11)
+    users = rows * cols
+    lengths = {s: first + (7 * s) % 40 for s in range(users)}
+    seqs = {s: torch.randint(0, cfg.vocab_size, (n + WRITE_AHEAD_STEPS,), generator=g) for s, n in lengths.items()}
+    model.prefill_slots({s: seqs[s][:n] for s, n in lengths.items()})
+    active = torch.ones(rows, cols, dtype=torch.bool)
+    start = model.slots.position.clone()
+    widths = {model.decode_width(active, start + k) for k in range(WRITE_AHEAD_STEPS + 1)}
+    assert len(widths) == widths_crossed, f"{span}: the steps take QSA widths {sorted(widths)}: pick other lengths"
+
+    def tokens_at(k):
+        tokens = torch.zeros(rows, cols, dtype=torch.long)
+        for s, n in lengths.items():
+            tokens[divmod(s, cols)] = seqs[s][n + k]
+        return tokens
+
+    # Eager: the reference of every step (as digests of the exact logits), then back to the start.
+    saved = _save_state(model)
+    eager = [_logits_digest(model.decode_slots(tokens_at(k), active)) for k in range(WRITE_AHEAD_STEPS)]
+    eager_end = _snapshot(model)
+    _restore_state(model, saved)
+    assert torch.equal(model.slots.position, start)
+
+    traced = SlotDecodeTrace(model)
+    try:
+        traced.warm_up()  # the serving startup: every QSA width up to max_seq_len
+        captured = list(traced.captured)
+        assert widths <= set(captured), f"warm-up captured {captured}, the steps take {sorted(widths)}"
+        for k in range(WRITE_AHEAD_STEPS):
+            replayed = traced.decode(tokens_at(k), active)
+            assert _logits_digest(replayed) == eager[k], f"step {k}: replay logits differ from eager"
+        summary = traced.split_summary()
+        print(f"{span}: widths {sorted(widths)}, {summary}")
+        hits = traced.ahead_hits
+        assert hits == WRITE_AHEAD_STEPS - 1, f"{hits} of {WRITE_AHEAD_STEPS - 1} steps used inputs written ahead"
+        assert traced.captured == captured, f"captured after the warm-up: {traced.captured[len(captured):]}"
+        steady = list(traced.step_times)[1:]
+        assert all((t["writes"], t["ahead_writes"]) == (1, 1) for t in steady), "a steady step wrote more than its pack"
+        _assert_same(_snapshot(model), eager_end, f"after {WRITE_AHEAD_STEPS} traced steps")
+    finally:
+        traced.release()
 
 
 @torch.no_grad()
@@ -854,7 +942,8 @@ def test_packed_decode_inputs_unpack_exactly(mesh_device, monkeypatch):
     assert ple_layers, "the stack has no PLE layer"
     contexts = {layer.layer_idx: [st.token_context.clone() for st in layer.ple_states] for layer in ple_layers}
     inputs = model.decode_inputs(tokens, active)
-    assert inputs.writes == 1, f"{inputs.writes} host-to-device writes for one decode step"
+    # One write of the position inputs (written ahead in a traced decode) and one of the token inputs.
+    assert inputs.writes == 2, f"{inputs.writes} host-to-device writes for one decode step"
     owned = []
     try:
         clones, reshapes = [], []

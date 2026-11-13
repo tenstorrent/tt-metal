@@ -285,6 +285,13 @@ def trace_events(generator):
     return trace.events() if trace is not None else {"captures": 0, "releases": 0}
 
 
+def decode_split(generator, steps):
+    """Host phases of the last `steps` traced decode steps (tt/slot_trace.py SlotDecodeTrace.split_summary), None
+    without a decode trace."""
+    trace = getattr(generator, "_decode_trace", None)
+    return trace.split_summary(last=steps) if trace is not None and steps else None
+
+
 def build_generator(mesh, a):
     from models.demos.qwen38_flash_next.tt.generator import Qwen38FlashNextGenerator
 
@@ -392,12 +399,13 @@ def run_matrix(a, mesh, generator, tokenizer, out, rows, n_layers):
                 for _ in range(a.warmup):
                     runner.iteration(tokens, users)
                 events.append(trace_events(generator))
-                runs, accuracy = [], []
+                runs, accuracy, timed_steps = [], [], 0
                 for rep in range(a.reps):
                     guard = golden.Guard(guard_case, users, a.min_pcc) if case is not None else None
                     record = a.record_golden and rep == 0 and users == record_users and isl not in recorded
                     recorder = golden.Recorder(tokens, a.golden_logit_steps) if record else None
                     prefill_s, steps, _ = runner.iteration(tokens, users, guard=guard, recorder=recorder)
+                    timed_steps += len(steps)
                     m = metrics(isl, users, prefill_s, steps)
                     runs.append({"isl": isl, "batch": users, "trace": trace, "rep": rep, **m})
                     if guard:
@@ -419,6 +427,9 @@ def run_matrix(a, mesh, generator, tokenizer, out, rows, n_layers):
                 }
                 if generator.trace:
                     print(f"  trace events: {config['trace_events']}", flush=True)
+                    # Where the host time of a traced decode step goes (median over the timed steps).
+                    config["decode_split"] = decode_split(generator, timed_steps)
+                    print(f"  decode split: {config['decode_split']}", flush=True)
                 # The prefill path the generator took, as the server would: "row split" for one long prompt.
                 config["prefill_path"] = generator.last_prefill_path
                 print(f"  prefill path: {config['prefill_path']}", flush=True)

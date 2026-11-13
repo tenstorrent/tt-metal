@@ -283,6 +283,7 @@ class Qwen38FlashNextModel:
         # allocated after a trace capture may sit where the trace keeps its temporaries.
         self._rope_table = args.rope_tables.device_table(mesh) if slot_users else None
         self._decode_pack = None  # DecodePack of the decode inputs (decode_pack)
+        self._token_pack = None  # DecodePack of the decode inputs that depend on the tokens (token_pack)
         self._row_split = None  # RowSplitMesh, built on the first prefill_row_split
 
     def reset_state(self):
@@ -298,13 +299,14 @@ class Qwen38FlashNextModel:
         if tokens.numel() and (tokens.min() < 0 or tokens.max() >= vocab):
             raise ValueError(f"{what}: token ids must be in [0, {vocab}), got [{tokens.min()}, {tokens.max()}]")
 
-    def _token_ids(self, tokens):
-        """Host token ids [rows, N] -> device uint32 [1, N] per mesh row (row r's ids on mesh row r)."""
+    def _token_ids(self, tokens, on_device=True):
+        """Host token ids [rows, N] -> device uint32 [1, N] per mesh row (row r's ids on mesh row r); on_device=False:
+        the same tensor left on the host (to write into an existing device tensor)."""
         return ttnn.from_torch(
             tokens.to(torch.int32),
             dtype=ttnn.uint32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=self.mesh,
+            device=self.mesh if on_device else None,
             mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, None)),
         )
 
@@ -341,6 +343,14 @@ class Qwen38FlashNextModel:
 
     def _logits_host(self, logits):
         """Device logits (_logits_device) -> host [rows, N, vocab] (fp32). The caller keeps the device tensor."""
+        return self._logits_compose(self._logits_read(logits))
+
+    def _logits_read(self, logits):
+        """The read-back half of _logits_host: device logits -> the per-chip host tensors (waits for the device)."""
+        return ttnn.from_device(logits)
+
+    def _logits_compose(self, logits):
+        """The host half of _logits_host: per-chip host logits -> [rows, N, vocab] fp32 torch."""
         out = ttnn.to_torch(
             logits, mesh_composer=ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 3))
         )
@@ -1216,15 +1226,17 @@ class Qwen38FlashNextModel:
         self.slots.position[inputs.active] += 1
         return out
 
-    def decode_width(self, active):
+    def decode_width(self, active, positions=None):
         """Block columns the QSA indexer scores in the next decode step of the active slots (slot_attention
-        decode_width); a traced decode keeps one trace per width. 0 without attention layers."""
+        decode_width); a traced decode keeps one trace per width. 0 without attention layers. positions: the slots'
+        positions at that step (default: now)."""
         attention = [layer.attention for layer in self.layers if not layer.is_linear]
         if not attention:
             return 0
         attention[0].reset_state()  # allocates the caches on first use
         indexer = attention[0].indexer
-        positions = torch.where(torch.as_tensor(active, dtype=torch.bool), self.slots.position, 0)
+        at = self.slots.position if positions is None else positions
+        positions = torch.where(torch.as_tensor(active, dtype=torch.bool), at, 0)
         n = int(((positions + 1) // indexer.cfg.compress_ratio).max())
         return decode_width(n, indexer.cfg.block_topk, indexer._block_cache.shape[-2])
 
@@ -1232,15 +1244,12 @@ class Qwen38FlashNextModel:
         return [layer for layer in self.layers if layer.ple is not None]
 
     def decode_pack(self):
-        """The DecodePack of a decode step's per-chip inputs: the token ids of the chip's mesh row (ids), the KV row to
-        write (rows, SKIP: inactive), the RoPE table row of the attention (rope_pos), the row's users that take the
-        step (flags, fp32 0 / 1: DecodeKeep), the QSA indexer inputs (qsa.*, SlotQSAIndexer.decode_fields) and the
-        PLE n-gram embeddings of the row's users (ngram.<layer>, bf16 values as fp32 bits, user-major)."""
+        """The DecodePack of a decode step's per-chip inputs that depend only on the positions and on which users take
+        the step: the KV row to write (rows, SKIP: inactive), the RoPE table row of the attention (rope_pos), the
+        row's users that take the step (flags, fp32 0 / 1: DecodeKeep) and the QSA indexer inputs (qsa.*,
+        SlotQSAIndexer.decode_fields). The token ids and the n-gram embeddings are packed apart (token_pack)."""
         if self._decode_pack is None:
-            widths = {"ids": self.cols, "rows": 1, "rope_pos": 1, "flags": self.cols}
-            for layer in self._ple_layers():
-                assert layer.ngram.dtype in (None, ttnn.bfloat16), "packed n-gram embeddings are bf16"
-                widths[f"ngram.{layer.layer_idx}"] = self.cols * layer.ngram.cfg.embed_dim
+            widths = {"rows": 1, "rope_pos": 1, "flags": self.cols}
             indexer = self._indexer()
             if indexer is not None:
                 assert indexer.cfg.rope is self.args.rope_tables, "the QSA indexer's RoPE must be the model's table"
@@ -1248,18 +1257,35 @@ class Qwen38FlashNextModel:
             self._decode_pack = DecodePack(widths)
         return self._decode_pack
 
-    def decode_fields(self, tokens, positions, active):
-        """The host values of decode_pack: {name: [rows, cols, width]}. Advances the active users' n-gram contexts."""
+    def token_pack(self):
+        """The DecodePack of a decode step's per-chip inputs that depend on its tokens: the token ids of the chip's mesh
+        row (ids) and the PLE n-gram embeddings of the row's users (ngram.<layer>, bf16 values as fp32 bits,
+        user-major)."""
+        if self._token_pack is None:
+            widths = {"ids": self.cols}
+            for layer in self._ple_layers():
+                assert layer.ngram.dtype in (None, ttnn.bfloat16), "packed n-gram embeddings are bf16"
+                widths[f"ngram.{layer.layer_idx}"] = self.cols * layer.ngram.cfg.embed_dim
+            self._token_pack = DecodePack(widths)
+        return self._token_pack
+
+    def token_fields(self, tokens, active):
+        """The host values of token_pack: {name: [rows, cols, width]}. Advances the active users' n-gram contexts."""
         rows, cols = self.rows, self.cols
-        fields = {
-            "ids": tokens[:, None, :].expand(rows, cols, cols),  # chip (r, c): the tokens of mesh row r
-            "rows": self.slots.decode_positions(active)[..., None],
-            "rope_pos": torch.where(active, positions, 0)[..., None],
-            "flags": active.float()[:, None, :].expand(rows, cols, cols),  # chip (r, c): the users of mesh row r
-        }
+        fields = {"ids": tokens[:, None, :].expand(rows, cols, cols)}  # chip (r, c): the tokens of mesh row r
         for layer in self._ple_layers():  # chip (r, c): the embeddings of mesh row r's users, user-major
             emb = layer.decode_ngram_values(tokens, active).float()  # bf16 values: exact in fp32
             fields[f"ngram.{layer.layer_idx}"] = emb.reshape(rows, 1, -1).expand(rows, cols, -1)
+        return fields
+
+    def decode_fields(self, positions, active):
+        """The host values of decode_pack at these positions: {name: [rows, cols, width]}."""
+        rows, cols = self.rows, self.cols
+        fields = {
+            "rows": self.slots.decode_positions(active, positions)[..., None],
+            "rope_pos": torch.where(active, positions, 0)[..., None],
+            "flags": active.float()[:, None, :].expand(rows, cols, cols),  # chip (r, c): the users of mesh row r
+        }
         indexer = self._indexer()
         if indexer is not None:
             fields.update({f"qsa.{name}": v for name, v in indexer.decode_fields(positions, active).items()})
@@ -1270,34 +1296,51 @@ class Qwen38FlashNextModel:
         return fields
 
     def decode_inputs(self, tokens, active, inputs=None, width=None):
-        """The host part of a decode step -> SlotDecodeInputs on device: the packed per-chip inputs (decode_pack: token
-        ids, KV rows, RoPE rows, the QSA indexer inputs shared by the attention layers, which users take the step, the
-        PLE n-gram embeddings; this advances the active users' n-gram contexts). One host-to-device write, no device
-        op: the step unpacks them (decode_slots_device). inputs: write into these (a traced decode's fixed tensors)
-        instead of new ones; width: the QSA block columns (default: decode_width)."""
+        """The host part of a decode step -> SlotDecodeInputs on device: decode_position_inputs, then
+        decode_token_inputs. inputs: write into these (a traced decode's fixed tensors) instead of new ones; width: the
+        QSA block columns (default: decode_width)."""
+        inputs = self.decode_position_inputs(active, inputs=inputs, width=width)
+        return self.decode_token_inputs(tokens, active, inputs)
+
+    def decode_position_inputs(self, active, inputs=None, width=None, positions=None):
+        """The inputs of a decode step that depend only on the positions and on which users take the step -> written
+        into inputs.packed (decode_pack: KV rows, RoPE rows, the QSA indexer inputs shared by the attention layers,
+        which users take the step); one host-to-device write, no device op (the step unpacks them,
+        decode_slots_device). positions: the slots' positions at that step (default: now; a traced decode builds the
+        next step's while the device runs this one, tt/slot_trace.py)."""
         table = self.slots
         assert table is not None, "decode_slots needs slot_users=True"
-        tokens = torch.as_tensor(tokens, dtype=torch.long).reshape(self.rows, self.cols)
         active = torch.as_tensor(active, dtype=torch.bool).reshape(self.rows, self.cols)
         assert not (active & ~table.live).any(), "decode of a slot without a user"
-        self._check_tokens(tokens, "decode")
-        positions = table.position.clone()
+        positions = (table.position if positions is None else torch.as_tensor(positions)).clone()
         assert not active.any() or int(positions[active].max()) < self.args.max_seq_len, "a slot reached max_seq_len"
         if inputs is None:
             inputs = SlotDecodeInputs()
-        inputs.tokens, inputs.positions, inputs.active = tokens, positions, active
-        inputs.width = self.decode_width(active) if width is None else width
-        fields = self.decode_fields(tokens, positions, active)
+        inputs.positions, inputs.active = positions, active
+        inputs.width = self.decode_width(active, positions) if width is None else width
+        fields = self.decode_fields(positions, active)
         inputs.write(self.mesh, "packed", self.decode_pack().host_tensor(self.mesh, fields))
         return inputs
 
+    def decode_token_inputs(self, tokens, active, inputs):
+        """The inputs of a decode step that depend on its tokens -> written into inputs.token_packed (token_pack: the
+        token ids and every user's PLE n-gram embeddings; this advances the active users' n-gram contexts); one
+        host-to-device write, no device op."""
+        tokens = torch.as_tensor(tokens, dtype=torch.long).reshape(self.rows, self.cols)
+        active = torch.as_tensor(active, dtype=torch.bool).reshape(self.rows, self.cols)
+        self._check_tokens(tokens, "decode")
+        inputs.tokens = tokens
+        fields = self.token_fields(tokens, active)
+        inputs.write(self.mesh, "token_packed", self.token_pack().host_tensor(self.mesh, fields))
+        return inputs
+
     def _unpack_decode(self, inputs, owned):
-        """The step's device inputs from inputs.packed (decode_pack), as the layers take them -> (ids, rows, cos, sin,
-        QSADecodeInputs or None, DecodeKeep, {PLE layer: n-gram embeddings bf16 TILE [1, 1, users, E]}). Exact:
-        slices, layout changes, bitcasts of the packed bits, RoPE rows copied from the table, 0 / 1 flags cast and
-        complemented. Every tensor made with its own buffer goes into owned (the caller frees them after the step); a
-        reshape that is a view shares its source's buffer and is freed with it, so no copy is made. In a trace these
-        ops are replayed with the step."""
+        """The step's device inputs from inputs.packed (decode_pack) and inputs.token_packed (token_pack), as the layers
+        take them -> (ids, rows, cos, sin, QSADecodeInputs or None, DecodeKeep, {PLE layer: n-gram embeddings bf16 TILE
+        [1, 1, users, E]}). Exact: slices, layout changes, bitcasts of the packed bits, RoPE rows copied from the
+        table, 0 / 1 flags cast and complemented. Every tensor made with its own buffer goes into owned (the caller
+        frees them after the step); a reshape that is a view shares its source's buffer and is freed with it, so no
+        copy is made. In a trace these ops are replayed with the step."""
         pack, packed = self.decode_pack(), inputs.packed
         TILE, RM, F32 = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT, ttnn.float32
 
@@ -1320,7 +1363,12 @@ class Qwen38FlashNextModel:
             t = own(pack.field(tiled, name))
             return t if dtype is None else own(ttnn.bitcast(t, dtype))
 
-        ids = reshape(rm("ids"), (1, self.cols))  # _token_ids' layout: [1, cols] per mesh row
+        tokens, token_packed = self.token_pack(), inputs.token_packed
+
+        def token_rm(name):  # uint32 ROW_MAJOR [1, 1, 1, width] of token_pack
+            return own(tokens.field(token_packed, name))
+
+        ids = reshape(token_rm("ids"), (1, self.cols))  # _token_ids' layout: [1, cols] per mesh row
         rows = rm("rows")
         dim = self.args.rope_tables.dim
 
@@ -1358,7 +1406,7 @@ class Qwen38FlashNextModel:
             t["store_cos"], t["store_sin"] = rope("qsa.store_pos")
         ngram = {}
         for layer in self._ple_layers():
-            bits = reshape(rm(f"ngram.{layer.layer_idx}"), (1, 1, users, layer.ngram.cfg.embed_dim))
+            bits = reshape(token_rm(f"ngram.{layer.layer_idx}"), (1, 1, users, layer.ngram.cfg.embed_dim))
             values = own(ttnn.bitcast(own(ttnn.to_layout(bits, TILE)), F32))
             ngram[layer.layer_idx] = own(ttnn.typecast(values, ttnn.bfloat16))  # exact: the values are bf16
         return ids, rows, cos, sin, qsa, keep, ngram

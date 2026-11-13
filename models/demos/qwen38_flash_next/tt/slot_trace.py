@@ -21,7 +21,9 @@ being exact), and only then captures them one after the other; every prefill var
 is all or nothing: when a width fails, the traces and inputs of the attempt are freed before the error propagates.
 """
 
+import statistics
 import time
+from collections import deque
 
 import torch
 from loguru import logger
@@ -34,6 +36,8 @@ from models.demos.qwen38_flash_next.tt.slots import DECODE_CQ, SlotDecodeInputs
 # the room left before each capture; the bytes of each trace are in SlotDecodeTrace.trace_bytes). The size and why it
 # is what it is: run_config.DEFAULT_TRACE_REGION_SIZE (QWEN38_TRACE_REGION_SIZE overrides it).
 TRACE_REGION_SIZE = trace_region_size()
+# Replayed steps whose host phases SlotDecodeTrace.step_times keeps.
+STEP_TIMES_KEPT = 4096
 
 
 def trace_region_bytes(mesh):
@@ -65,22 +69,118 @@ class SlotDecodeTrace:
         self.releases = 0  # times live traces were released (release: teardown only)
         self.replays = {}  # QSA width -> replayed steps
         self.trace_bytes = {}  # QSA width -> bytes its trace takes in the trace region, per chip
+        self._ahead = None  # _key of the position inputs written ahead for the next step (_write_ahead)
+        self.ahead_hits = 0  # steps whose position inputs were written ahead
+        self.step_times = deque(maxlen=STEP_TIMES_KEPT)  # the last replayed steps' host phases in ms (split_summary)
         model.decode_trace = self  # the model refuses a program variant that never ran while traces exist
 
     def decode(self, tokens, active):
         """As Qwen38FlashNextModel.decode_slots, on the trace of the step's QSA width (every width is captured on the
-        first step unless warm_up captured them)."""
+        first step unless warm_up captured them).
+
+        The inputs that depend only on the positions and on which users take the step (decode_position_inputs) were
+        written for this step while the device ran the previous one (_write_ahead), assuming the same users take it;
+        when that does not hold (a user joined, left or paused, a prefill moved positions, the QSA width changed)
+        they are written now. Only the token ids and the n-gram embeddings wait for the tokens."""
         model = self.model
+        t0 = time.perf_counter()
         active = torch.as_tensor(active, dtype=torch.bool).reshape(model.rows, model.cols)
+        assert not (active & ~model.slots.live).any(), "decode of a slot without a user"
         width = model.decode_width(active)
         if width not in self.traces:
             self.capture_all()
         trace_id, inputs, logits = self.traces[width]
-        model.decode_inputs(tokens, active, inputs=inputs, width=width)
+        writes = self._writes()
+        hit = self._ahead is not None and self._ahead == self._key(width, model.slots.position, active)
+        self._ahead = None
+        if not hit:
+            model.decode_position_inputs(active, inputs=inputs, width=width)
+        t1 = time.perf_counter()
+        model.decode_token_inputs(tokens, active, inputs)
+        t2 = time.perf_counter()
         ttnn.execute_trace(model.mesh, trace_id, cq_id=DECODE_CQ, blocking=False)
-        out = model._logits_host(logits)  # waits for the replay
+        t3 = time.perf_counter()
+        replayed = ttnn.record_event(model.mesh, DECODE_CQ)  # completes when the replay has (step_times only)
+        before_ahead = self._writes()
+        # While the device runs this step: the next step's position inputs, written after this replay on DECODE_CQ
+        # (a buffer write waits for the queue's programs enqueued before it), so this replay still reads this step's.
+        # Only an optimization: a failure must not cut this step short (its replay is running), so the next step
+        # writes again.
+        try:
+            self._write_ahead(active)
+        except Exception as err:  # noqa: BLE001 - logged; the next step writes its position inputs on the critical path
+            self._ahead = None
+            logger.warning(f"writing the next decode step's position inputs ahead failed: {err!r}")
+        t4 = time.perf_counter()
+        after_ahead = self._writes()
+        ttnn.event_synchronize(replayed)
+        t5 = time.perf_counter()
+        host = model._logits_read(logits)
+        t6 = time.perf_counter()
+        out = model._logits_compose(host)
+        t7 = time.perf_counter()
         model.slots.position[active] += 1
         self.replays[width] = self.replays.get(width, 0) + 1
+        self.ahead_hits += hit
+        self.step_times.append(
+            {
+                "ahead_hit": hit,
+                "writes": before_ahead - writes,  # host-to-device writes before the replay (critical path)
+                "ahead_writes": after_ahead - before_ahead,
+                "position_inputs_ms": 1e3 * (t1 - t0),
+                "token_inputs_ms": 1e3 * (t2 - t1),
+                "launch_ms": 1e3 * (t3 - t2),
+                "write_ahead_ms": 1e3 * (t4 - t3),
+                # Launch to the replay's end as the host sees it (event): an upper bound of the device replay, with
+                # the dispatch latency; wait_replay: the part the host still waits for after the write-ahead.
+                "replay_ms": 1e3 * (t5 - t3),
+                "wait_replay_ms": 1e3 * (t5 - t4),
+                "read_back_ms": 1e3 * (t6 - t5),  # the logits device -> host
+                "logits_host_ms": 1e3 * (t7 - t6),  # composing the chips' logits on the host
+                "step_ms": 1e3 * (time.perf_counter() - t0),
+            }
+        )
+        return out
+
+    def _writes(self):
+        """Host-to-device writes made so far into the traces' inputs (SlotDecodeInputs.writes)."""
+        return sum(inputs.writes for _, inputs, _ in self.traces.values())
+
+    def _key(self, width, positions, active):
+        """Everything the position inputs of a step depend on (Qwen38FlashNextModel.decode_fields): its QSA width, the
+        positions of the users that take it, which users those are, and the indexer's RoPE offset (which tests
+        change); the rest is fixed for the model (IndexerConfig is frozen, the RoPE table is built once). The positions
+        of the others and who the users are do not enter the inputs: a prefill into an idle slot, or a slot given to a
+        new user at the same position, keeps the inputs written ahead (test_decode_ahead)."""
+        indexer = self.model._indexer()
+        offset = indexer._rope_offset if indexer is not None else 0
+        taking = torch.where(active, positions, torch.zeros_like(positions))
+        return (width, offset, tuple(taking.flatten().tolist()), tuple(active.flatten().tolist()))
+
+    def _write_ahead(self, active):
+        """Write the position inputs of the next step, assuming the same users take it, into its width's trace inputs
+        (nothing when that width has no trace or a user would reach max_seq_len)."""
+        model = self.model
+        positions = model.slots.position + active.long()
+        if active.any() and int(positions[active].max()) >= model.args.max_seq_len:
+            return
+        width = model.decode_width(active, positions)
+        if width not in self.traces:
+            return
+        model.decode_position_inputs(active, inputs=self.traces[width][1], width=width, positions=positions)
+        self._ahead = self._key(width, positions, active)
+
+    def split_summary(self, last=None):
+        """Medians of the host phases of the last `last` replayed steps (default every kept one, step_times) and the
+        share of them whose position inputs were written ahead: {"steps", "ahead_hit_rate", <phase>_ms: median,
+        "writes" / "ahead_writes": median host-to-device writes per step before the replay / written ahead}."""
+        steps = list(self.step_times)[-last:] if last else list(self.step_times)
+        if not steps:
+            return {"steps": 0}
+        out = {"steps": len(steps), "ahead_hit_rate": sum(s["ahead_hit"] for s in steps) / len(steps)}
+        for k in steps[0]:
+            if k.endswith("_ms") or k in ("writes", "ahead_writes"):
+                out[k] = statistics.median(s[k] for s in steps)
         return out
 
     def warm_up(self):
@@ -103,6 +203,7 @@ class SlotDecodeTrace:
         if not widths:
             return {"widths": [], "seconds": 0.0, "trace_bytes": {}}
         t0 = time.perf_counter()
+        self._ahead = None
         # Fails (before anything runs) when a width is new while traces exist: its programs would compile among them.
         keys = model.ensure_warm({("decode", w) for w in widths})
         idle = torch.zeros(model.rows, model.cols, dtype=torch.bool)
@@ -248,6 +349,7 @@ class SlotDecodeTrace:
 
     def release(self):
         """Free every trace (teardown, or a test that starts over); the next step captures them again."""
+        self._ahead = None
         if self.traces:
             self.releases += 1
         for trace_id, inputs, logits in self.traces.values():
