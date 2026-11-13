@@ -1,0 +1,34 @@
+stage done commit=bb583aa305f8a3d1590cf316b6d5752e503a45ae
+[chain] 2026-11-12 23:18:30 unit.1: submit refused (try 1): /home/smarton/fasth3/tt-metal/tt-project/harness/templates/chain/chainlib.sh: line 138: /home/smarton/fasth3/tt-metal/tt-project/t634/blx04-submit.sh: Permission denied 
+[chain] 2026-11-12 23:23:32 unit.1: submitted job 323
+[chain] 2026-11-12 23:25:32 unit.1: job 323 ended: status completed exit 0
+[chain] 2026-11-12 23:25:34 e23on.1: submitted job 324
+[chain] 2026-11-12 23:35:36 e23on.1: job 324 ended: status failed exit 124
+[chain] 2026-11-12 23:35:36 e23on.2: submit refused (try 1): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-12 23:40:38 e23on.2: submitted job 330
+[chain] 2026-11-12 23:51:10 e23on.2: job 330 ended: status failed exit 124
+[chain] 2026-11-12 23:51:11 e23off.1: submit refused (try 1): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-12 23:56:12 e23off.1: submit refused (try 2): blx04: broker up, device not held a smarton job is already running or queued on blx04 
+[chain] 2026-11-13 00:01:14 e23off.1: submit refused (try 3): blx04: broker up, device not held a smarton job is already running or queued on blx04 
+[chain] 2026-11-13 00:06:15 e23off.1: submit refused (try 4): blx04: broker up, device not held a smarton job is already running or queued on blx04 
+stage done commit=bb583aa305f8a3d1590cf316b6d5752e503a45ae
+[chain] 2026-11-13 00:12:40 r2.e23on.1: submitted job 339
+[chain] 2026-11-13 00:20:12 r2.e23on.1: job 339 ended: status failed exit 1
+[chain] 2026-11-13 00:20:16 r2.e23on.2: submitted job 343
+[chain] 2026-11-13 00:32:49 r2.e23on.2: job 343 ended: status failed exit 1
+[chain] 2026-11-13 00:32:51 r2.e23on.3: submitted job 347
+[chain] 2026-11-13 00:44:53 r2.e23on.3: job 347 ended: status failed exit 1
+[chain] 2026-11-13 00:44:54 r2.e23off.1: submit refused (try 1): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-13 00:49:56 r2.e23off.1: submitted job 350
+[chain] 2026-11-13 00:57:27 r2.e23off.1: job 350 ended: status failed exit 1
+[chain] 2026-11-13 00:57:29 r2.e23off.2: submitted job 354
+stage done commit=bb583aa305f8a3d1590cf316b6d5752e503a45ae
+[chain] 2026-11-13 01:09:52 r3.e23on.1: submit refused (try 1): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-13 01:14:54 r3.e23on.1: submitted job 362
+[chain] 2026-11-13 01:57:31 r3.e23on.1: job 362 ended: status completed exit 0
+[chain] 2026-11-13 01:57:33 r3.e23off.1: submitted job 370
+[chain] 2026-11-13 02:25:38 r3.e23off.1: job 370 ended: status completed exit 0
+[chain] 2026-11-13 02:25:40 r3.e25on.1: submitted job 374
+[chain] 2026-11-13 02:45:14 r3.e25on.1: job 374 ended: status completed exit 0
+[chain] 2026-11-13 02:45:16 r3.e25off.1: submitted job 378
+[chain] 2026-11-13 03:11:50 r3.e25off.1: job 378 ended: status completed exit 0
