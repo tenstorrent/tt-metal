@@ -20,13 +20,13 @@ Expected gain, inferred and not measured on this branch: about 0.23 s less VAE d
 
 ### Build and tests
 
-- Local Release build (clang-20, ccache): passed (`build_metal.sh` Release, at the PR head)
-- CPU tests, run with no device:
+- Local Release build (clang-20, ccache): passed at head `ebd707f4019` (`./build_metal.sh --enable-ccache`, Release); `clang-format --dry-run -Werror` on the changed conv3d C++: clean
+- CPU tests at `ebd707f4019`, run with no device (`python -m pytest -c pytest.ini <exact files/ids>`):
   - `models/tt_dit/tests/unit/test_vae_ltx_fuse_residual.py` (new: flag defaults off; residual eligibility; with the flag off the block still runs conv2 then `ttnn.add`): 13 passed
   - `models/tt_dit/tests/unit/test_vae_ltx_fold_d2s.py` (flag defaults off; fold eligibility): passed
   - `models/tt_dit/tests/unit/test_yuv_d2h_patch_input.py`: passed (32 CPU tests in these three files)
 - pre-commit on the changed files: passed
-- Device test files collect cleanly on CPU (`pytest --collect-only` of `test_conv3d_residual.py` and `test_conv3d_depth_to_space.py`); they were not run
+- Device test files collect cleanly on CPU (`pytest --collect-only` of `test_conv3d_residual.py`, 6 cases at `ebd707f4019`, and `test_conv3d_depth_to_space.py`); they were not run
 - **No device test ran at this head.** These device tests were added or extended but have not run:
   - `models/tt_dit/tests/unit/test_rgb_to_yuv_patch_input.py`, including the new `wide_rows=True` cases `(32, 2, 8)` and `(17, 6, 10)`
   - `models/tt_dit/tests/unit/test_conv3d_depth_to_space.py` (new): `conv3d(output_depth_to_space=...)` against reshape + permute of the default output, bit-exact, for `(2, 2, 2)` with and without the front-frame trim, `(1, 2, 2)`, several groups per `C_out_block` and a group spanning blocks. It also checks the refusals (untiled groups, padded output, a 5x4x4 vol2col ring overrun) and that 48- and 192-patch blockings still run. The 5x4x4 blocking is not run on the default output, since the default path is unguarded and would likely hang.
