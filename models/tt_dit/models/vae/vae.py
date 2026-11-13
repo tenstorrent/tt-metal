@@ -43,7 +43,8 @@ class VaeContext:
     w_mesh_axis: int | None = None
     w_factor: int = 1
     use_conv3d: bool = False
-    # VaeAttention computes only each device's own query rows (its H partition, split over tp_axis where even).
+    # VaeAttention always attends from each device's own tokens; this also
+    # splits them over tp_axis where even.
     local_query_attention: bool = False
     group_norm_max_block_rows: int | None = None
 
@@ -84,23 +85,18 @@ def _all_gather_hw(ctx: VaeContext, x: ttnn.Tensor) -> ttnn.Tensor:
     return x
 
 
-def _partition_hw(ctx: VaeContext, x: ttnn.Tensor) -> ttnn.Tensor:
-    """Partition full spatial back to sharded: [N, H, W, C] → [N, H/h, W/w, C].
-
-    Restores the input layout (mesh_partition requires ROW_MAJOR internally).
-    No-op when both factors are 1.
-    """
+def _all_gather_tokens(ctx: VaeContext, x: ttnn.Tensor) -> ttnn.Tensor:
+    """All-gather a token sequence [N, 1, T, C] over the H and W axes into [N,
+    1, T
+    * h * w, C], in mesh order rather than image order. It does nothing when
+      both factors are 1."""
     if ctx.h_factor <= 1 and ctx.w_factor <= 1:
         return x
-    original_layout = x.layout
-    if x.layout != ttnn.ROW_MAJOR_LAYOUT:
-        x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
+    assert ctx.ccl_manager is not None
     if ctx.h_factor > 1:
-        x = ttnn.mesh_partition(x, dim=1, cluster_axis=ctx.h_mesh_axis, memory_config=x.memory_config())
+        x = ctx.ccl_manager.all_gather(x, dim=2, mesh_axis=ctx.h_mesh_axis, use_hyperparams=True)
     if ctx.w_factor > 1:
-        x = ttnn.mesh_partition(x, dim=2, cluster_axis=ctx.w_mesh_axis, memory_config=x.memory_config())
-    if original_layout != ttnn.ROW_MAJOR_LAYOUT:
-        x = ttnn.to_layout(x, original_layout)
+        x = ctx.ccl_manager.all_gather(x, dim=2, mesh_axis=ctx.w_mesh_axis, use_hyperparams=True)
     return x
 
 
@@ -572,14 +568,11 @@ class VaeAttention(Module):
         return qkv.squeeze(-1) if is_1d else qkv
 
     def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
-        identity = x  # [N, H/h, W/w, C/tp] when SP+TP active; identity captured pre-AG
+        identity = x  # [N, H/h, W/w, C/tp] when SP+TP active
 
         x = self.norm.forward(x)
 
-        # SDPA over the full spatial extent → AG H+W once (no-op when SP inactive).
-        x = _all_gather_hw(self._ctx, x)
-
-        n, h, w, _ = x.shape  # h, w are full-spatial after AG
+        n, h, w, _ = x.shape  # the local spatial extent when SP is active
 
         # convert to 1d sequence and insert head dimension; there is only one head
         x = x.reshape([n, 1, h * w, -1])
@@ -602,20 +595,21 @@ class VaeAttention(Module):
 
         del x
 
+        # Each device attends from its own tokens to all of them, so only K and
+        # V are gathered, as token rows. The attention does not depend on the
+        # order of the keys, and gathering rows keeps the gather's program
+        # independent of the image size.
+        k = _all_gather_tokens(self._ctx, k)
+        v = _all_gather_tokens(self._ctx, v)
+
+        # With local_query_attention, the tensor-parallel devices, which hold
+        # the same tokens, also split the queries between them and gather the
+        # result.
         program_config = self._sdpa_program_config
-        h_local = h // self._ctx.h_factor
-        tp_split = self._tp_factor > 1 and h_local % self._tp_factor == 0 and h_local // self._tp_factor * w % 32 == 0
-        local = (
-            self._ctx.local_query_attention
-            and self._ctx.w_factor == 1
-            and (tp_split or (self._ctx.h_factor > 1 and h_local * w % 32 == 0))
-        )
-        if local:
+        tp_split = self._ctx.local_query_attention and self._tp_factor > 1 and (h * w) % (32 * self._tp_factor) == 0
+        if tp_split:
             q = ttnn.to_layout(q, ttnn.ROW_MAJOR_LAYOUT)
-            if self._ctx.h_factor > 1:
-                q = ttnn.mesh_partition(q, dim=2, cluster_axis=self._ctx.h_mesh_axis, memory_config=q.memory_config())
-            if tp_split:
-                q = ttnn.mesh_partition(q, dim=2, cluster_axis=self._tp_axis, memory_config=q.memory_config())
+            q = ttnn.mesh_partition(q, dim=2, cluster_axis=self._tp_axis, memory_config=q.memory_config())
             q = ttnn.to_layout(q, ttnn.TILE_LAYOUT)
             rows = q.shape[2]
             if rows % program_config.q_chunk_size:
@@ -635,19 +629,13 @@ class VaeAttention(Module):
             compute_kernel_config=self._sdpa_compute_kernel_config,
         )
 
-        if local:
-            if tp_split:
-                x = self._ccl_manager.all_gather(x, dim=2, mesh_axis=self._tp_axis, use_hyperparams=True)
-            x = self.to_out.forward(x, compute_kernel_config=self._mm_compute_kernel_config)
-            return x.reshape([n, h_local, w, -1]) + identity
+        if tp_split:
+            x = self._ccl_manager.all_gather(x, dim=2, mesh_axis=self._tp_axis, use_hyperparams=True)
 
         x = self.to_out.forward(x, compute_kernel_config=self._mm_compute_kernel_config)
 
         # convert back to 2d
         x = x.reshape([n, h, w, -1])
-
-        # Re-partition H+W back to local so the residual add aligns with identity (no-op when SP inactive).
-        x = _partition_hw(self._ctx, x)
 
         return x + identity
 
