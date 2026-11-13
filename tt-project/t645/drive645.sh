@@ -21,7 +21,7 @@ step "build rc 0"
 source /home/smarton/fasth3/tt-metal/python_env/bin/activate
 export TT_METAL_HOME=$W PYTHONPATH=$W:$W/ttnn:$W/tools LD_LIBRARY_PATH=$W/build_Release/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 step "collect device test ids (no device opened)"
-python -m pytest -c $W/pytest.ini --rootdir=$W -q --collect-only -p no:cacheprovider \
+python -m pytest -c $W/pytest.ini --rootdir=$W -q --collect-only -p no:cacheprovider --tt-arch blackhole \
   "models/tt_dit/tests/models/ltx/test_pipeline_ltx_distilled.py::test_pipeline_distilled[blackhole-bh_4x8sub2x4sp1tp0-True]" \
   "models/tt_dit/tests/models/ltx/test_pipeline_ltx_distilled.py::test_pipeline_distilled[blackhole-bh_4x8sp1tp0_ring-True]" \
   models/tt_dit/tests/unit/test_conv3d_residual.py
