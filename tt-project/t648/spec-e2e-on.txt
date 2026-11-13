@@ -1,7 +1,7 @@
 ID=t648-e2e-on
 TASK=t648
 CONFIG=t648-e2e-on
-TIMEOUT=1800
+TIMEOUT=1500
 WORKDIR=/home/smarton/fasth3/data/t648
 ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
 CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t648/run648.sh e2e on

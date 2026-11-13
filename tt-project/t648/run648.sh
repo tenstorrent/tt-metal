@@ -5,10 +5,19 @@
 #   repro on      : #647's test_traced_audio_decode_after_release (release_traces + re-capture), AdaLN tables on
 #   e2e   on      : the unmodified test_turbo_end_to_end 4x8 5s with the final defaults (step 4)
 # Arm off sets MINIMAX_H3_ADALN_PRECOMPUTE=0; on leaves the default and sets it to 1.
+# Optional PART (a|b) splits a cell's seeds over two jobs (a: seed 0, b: seeds 1,2; out_<cell>_<arm>_<part>), so every
+# job ends under ~1200 s: blx04's broker kills any job at its hard limit MAX_TIMEOUT_SEC 1500 s (jobs 637, 649).
+# Job sizing (job 637's log): model load+convert ~9 min, VAE canvas warm 3:49, audio length warm ~11 min. So:
+#   TT_DIT_CACHE_DIR=$R/dit_cache/<family> (turbo cells and e2e share one, eros its own): later jobs load converted
+#     weights from it (sulphur serves the same way). The AdaLN tables are runtime buffers, not Parameters, so on and off
+#     load identical weights and share the cache.
+#   MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1: warmup skips the decode canvas/length warms, which only compile programs;
+#     the real request compiles its own decode on demand. Same in both arms, so the on/off comparison is unchanged.
+#   T648_BUDGET 1380 s: pytest times out (and closes the mesh) before the broker's 1500 s kill.
 set -o pipefail
-CELL=${1:?turbo|eros|repro|e2e}; ARM=${2:?on|off}; R=/home/smarton/fasth3/data/t648; W=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t648
+CELL=${1:?turbo|eros|repro|e2e}; ARM=${2:?on|off}; PART=${3:-}; R=/home/smarton/fasth3/data/t648; W=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t648
 D=/home/smarton/fasth3/tt-metal/tt-project/t648
-T0=$(date +%s); END=$((T0 + ${T648_BUDGET:-1785}))
+T0=$(date +%s); END=$((T0 + ${T648_BUDGET:-1380}))
 use=$(df --output=pcent /home | tail -1 | tr -dc 0-9); [ "$use" -le 85 ] || { echo "[t648] /home at ${use}%"; exit 5; }
 gb=$(timeout 120 du -sxBG /home/smarton/fasth3/data | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 700 ] || { echo "[t648] ~/fasth3/data ${gb}G"; exit 5; }
 want=$(cat $R/T648_COMMIT); have=$(git -C $W rev-parse HEAD)
@@ -17,10 +26,13 @@ source /home/smarton/fasth3/tt-metal/python_env/bin/activate
 export LD_LIBRARY_PATH=$W/build_Release/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 export TT_METAL_HOME=$W PYTHONPATH=$W:$W/ttnn:$W/tools PYTHONDONTWRITEBYTECODE=1 TMPDIR=$R/tmp HF_HUB_OFFLINE=1
 export TT_METAL_CACHE=$R/jit
-unset TT_DIT_CACHE_DIR MINIMAX_H3_RECAPTURE_KEEPS_AUDIO MINIMAX_H3_DYNAMIC_LENGTH MINIMAX_H3_DIT_FSDP MINIMAX_H3_TOPOLOGY \
+unset TT_DIT_CACHE_DIR MINIMAX_H3_WARMUP_SKIP_DECODE_WARM MINIMAX_H3_RECAPTURE_KEEPS_AUDIO MINIMAX_H3_DYNAMIC_LENGTH MINIMAX_H3_DIT_FSDP MINIMAX_H3_TOPOLOGY \
   H3_TRANSFORMER_FILE H3_TRANSFORMER_LAYOUT MINIMAX_H3_ADALN_PRECOMPUTE MINIMAX_H3_ADALN_PRECOMPUTE_ROWS
 case $ARM in on) export MINIMAX_H3_ADALN_PRECOMPUTE=1;; off) export MINIMAX_H3_ADALN_PRECOMPUTE=0;; *) echo "[t648] bad arm $ARM"; exit 3;; esac
 export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 T648_SEEDS=${T648_SEEDS:-0,1,2}
+case $PART in a) T648_SEEDS=0;; b) T648_SEEDS=1,2;; "") ;; *) echo "[t648] bad part $PART"; exit 3;; esac
+case $CELL in turbo|e2e) FAM=turbo;; *) FAM=$CELL;; esac
+export TT_DIT_CACHE_DIR=$R/dit_cache/$FAM MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1; mkdir -p $TT_DIT_CACHE_DIR
 T=$W/models/tt_dit/tests/models/minimax_h3; DRV=$T/test_t648_drive.py; NEED=
 turbo_env() {
   export MINIMAX_H3_TURBO_LORA_PATH=/home/smarton/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors
@@ -42,11 +54,11 @@ case $CELL in
 esac
 for f in $W/ttnn/ttnn/_ttnn.so $W/build_Release/lib/_ttnncpp.so $MINIMAX_H3_MODEL_PATH/transformer $NEED; do
   [ -r $f ] || { echo "[t648] missing $f"; exit 3; }; done
-OUT=$R/out_${CELL}_$ARM; rm -rf $OUT; mkdir -p $OUT/home $R/tmp; cd $OUT || exit 3
+OUT=$R/out_${CELL}_$ARM${PART:+_$PART}; rm -rf $OUT; mkdir -p $OUT/home $R/tmp; cd $OUT || exit 3
 export HOME=$OUT/home T648_OUT=$OUT/mp4
 if [ "$SEL" = "$DRV" ]; then cp $D/test_t648_drive.py $DRV; trap 'rm -f $DRV' EXIT; fi
 left=$((END - $(date +%s)))
-echo "[t648] cell=$CELL arm=$ARM seeds=$T648_SEEDS host=$(hostname) commit=$have $(date -u '+%F %T') UTC" | tee run.log
+echo "[t648] cell=$CELL arm=$ARM part=${PART:-all} seeds=$T648_SEEDS host=$(hostname) commit=$have $(date -u '+%F %T') UTC" | tee run.log
 env | grep -E '^(MINIMAX|TT_|HF_|H3_|LTX_|T648|PYTHONPATH)' | sort >> run.log
 timeout --foreground -k 10 $((left - 5)) python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider \
   --timeout=$((left - 15)) "$SEL" -k "$K" 2>&1 | tee -a run.log; prc=${PIPESTATUS[0]}

@@ -1,6 +1,6 @@
 """t648: per cell and seed, compare the AdaLN-tables on vs off mp4s. Bit-identical (md5), else PCC and PSNR over all
 decoded RGB frames. Pass: identical, or PCC >= 0.999 and PSNR >= 40 dB. Also prints each arm's "denoise breakdown"
-lines (the speed check reads turbo seed 0's) and the repro cell's result. Usage: compare648.py <data dir>."""
+lines (the speed check reads turbo seed 0's; both arms' are warm gens) and the repro cell's result. Usage: compare648.py <data dir>."""
 import glob, hashlib, os, re, subprocess, sys
 import numpy as np
 
@@ -19,17 +19,17 @@ def frames(path):
 fail = 0
 for cell in ("turbo", "eros"):
     for arm in ("on", "off"):
-        log = f"{root}/out_{cell}_{arm}/run.log"
-        if os.path.exists(log):
+        # one dir per arm, or per arm and part (out_<cell>_<arm>_a: seed 0, _b: seeds 1,2)
+        for log in sorted(glob.glob(f"{root}/out_{cell}_{arm}/run.log") + glob.glob(f"{root}/out_{cell}_{arm}_?/run.log")):
             for line in open(log, errors="replace"):
                 if "denoise breakdown" in line or "t648 gen " in line:
                     print(f"{cell} {arm}:", re.sub(r".*(t648 gen|denoise breakdown)", r"\1", line.rstrip()))
-    on = sorted(glob.glob(f"{root}/out_{cell}_on/mp4/{cell}_s*.mp4"))
+    on = sorted(glob.glob(f"{root}/out_{cell}_on/mp4/{cell}_s*.mp4") + glob.glob(f"{root}/out_{cell}_on_?/mp4/{cell}_s*.mp4"))
     if not on:
         print(f"{cell}: no mp4s"); fail += 1; continue
     for a_path in on:
         name = os.path.basename(a_path)
-        b_path = f"{root}/out_{cell}_off/mp4/{name}"
+        b_path = a_path.replace(f"/out_{cell}_on", f"/out_{cell}_off")
         if not os.path.exists(b_path):
             print(f"{cell} {name}: no off mp4"); fail += 1; continue
         md5 = [hashlib.md5(open(p, "rb").read()).hexdigest() for p in (a_path, b_path)]
