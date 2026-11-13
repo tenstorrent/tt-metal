@@ -139,14 +139,16 @@ class Flux2VaeDecoder(Module):
         # W-sharding is applied by the caller after this call, once the spatial layout
         # is restored (H/W are interleaved in patchified tokens so W can't be split here).
         p = self._PATCH_SIZE
-        assert (
-            height % (p * self._ctx.h_factor) == 0
-        ), f"height {height} must be divisible by patch {p} * h_factor {self._ctx.h_factor}"
-        assert (
-            width % (p * self._ctx.w_factor) == 0
-        ), f"width {width} must be divisible by patch {p} * w_factor {self._ctx.w_factor}"
-        height_local = height // self._ctx.h_factor
-
+        h_factor = self._ctx.h_factor
+        assert height % p == 0, f"height {height} must be divisible by patch {p}"
+        if split_height:
+            assert height % h_factor == 0, f"height {height} must be divisible by h_factor {h_factor}"
+            height_in = height
+        else:
+            assert height % (p * h_factor) == 0, f"height {height} must be divisible by patch {p} * h_factor {h_factor}"
+            height_in = height // h_factor
+        assert width % p == 0, f"width {width} must be divisible by patch {p}"
+        assert width % self._ctx.w_factor == 0, f"width {width} must be divisible by w_factor {self._ctx.w_factor}"
         z = self._inv_normalize(z)
         z = ttnn.to_layout(z, ttnn.ROW_MAJOR_LAYOUT)
         z = z.reshape([z.shape[0], height_local // p, width // p, -1, p, p])
