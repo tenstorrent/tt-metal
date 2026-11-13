@@ -314,19 +314,25 @@ class Qwen38FlashNextDecoderLayer:
     def decode_ngram(self, ids, active):
         """The n-gram embeddings of one decode token per user -> [1, 1, users, E] per mesh row (user u's in row u).
         ids int [rows, users]; active bool [rows, users]: only these users' n-gram contexts advance."""
+        return ttnn.to_device(self.decode_ngram_host(ids, active), self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    def decode_ngram_values(self, ids, active):
+        """The n-gram embeddings of one decode token per user as host values -> bf16 [rows, users, E] (user u's in
+        column u); only the active users' n-gram contexts advance."""
         embs = []
         for c, state in enumerate(self.ple_states):
             emb, context = self.ngram.forward_host(ids[:, c : c + 1], previous_context=state.token_context)
             step = torch.as_tensor(active[:, c], dtype=torch.bool)
             state.token_context[step] = context[step].to(torch.long)
             embs.append(emb)  # [rows, 1, E]
-        host = torch.cat(embs, dim=1)[:, None]  # [rows, 1, users, E]
+        return torch.cat(embs, dim=1).to(torch.bfloat16)
+
+    def decode_ngram_host(self, ids, active):
+        """decode_ngram as a host tensor (mesh-mapped, TILE)."""
         return ttnn.from_torch(
-            host.contiguous(),
+            self.decode_ngram_values(ids, active)[:, None].contiguous(),  # [rows, 1, users, E]
             dtype=self.ngram.dtype if self.ngram.dtype is not None else ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
-            device=self.mesh,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, dims=(0, None), mesh_shape=tuple(self.mesh.shape)),
         )
 
@@ -475,11 +481,16 @@ class Qwen38FlashNextDecoderLayer:
         runtime_indexer_key_positions=None,
         runtime_indexer_block_positions=None,
         split=None,
+        cos_full=None,
+        sin_full=None,
     ):
         if split is not None:  # row-split prefill step
             if self.is_linear:
                 return self.attention.forward_prefill_split(x, split)
-            return self.attention.forward_prefill_split(x, cos, sin, split)
+            # Full-head tables only when the model built them (full_head_rope); the one-user-per-chip attention
+            # (Qwen38SlotAttention) keeps the partial RoPE and takes no such arguments.
+            full = {} if cos_full is None else {"cos_full": cos_full, "sin_full": sin_full}
+            return self.attention.forward_prefill_split(x, cos, sin, split, **full)
         if self.is_linear:
             if mode == "prefill":  # continues from the previous chunk's state (start > 0) or from reset_state
                 return self.attention.forward_prefill(x, chunk_size=chunk_size, valid_len=valid_len, capture_state=True)
@@ -494,8 +505,12 @@ class Qwen38FlashNextDecoderLayer:
                 runtime_kv_positions=runtime_kv_positions,
                 runtime_indexer_key_positions=runtime_indexer_key_positions,
                 runtime_indexer_block_positions=runtime_indexer_block_positions,
+                cos_full=cos_full,
+                sin_full=sin_full,
             )
-        return self.attention.forward_decode(x, position_tensor, cos, sin, pos=position)
+        return self.attention.forward_decode(
+            x, position_tensor, cos, sin, pos=position, cos_full=cos_full, sin_full=sin_full
+        )
 
     def forward(
         self,
@@ -515,9 +530,13 @@ class Qwen38FlashNextDecoderLayer:
         runtime_indexer_key_positions=None,
         runtime_indexer_block_positions=None,
         split=None,
+        cos_full=None,
+        sin_full=None,
     ):
         """h [1, 1, N, 4H] (N = sequence length in prefill, users in decode) -> new residual [1, 1, N, 4H].
         cos / sin / position_tensor: RoPE tables (tt/rope.py) and decode positions (attention layers only).
+        cos_full / sin_full: the attention's full-head RoPE tables (tt/attention.py full_head_tables of cos / sin),
+        optional: the attention builds them when not given.
         position: the host value of position_tensor in decode, checked against the QSA indexer's own count (optional).
         ple_input_ids: host token ids [mesh rows, N] (PLE layer only). The caller keeps ownership of h.
         valid_len: prefill only, the first valid_len of the N tokens are real and the rest right padding (None: all
@@ -569,6 +588,8 @@ class Qwen38FlashNextDecoderLayer:
                 runtime_indexer_key_positions=runtime_indexer_key_positions,
                 runtime_indexer_block_positions=runtime_indexer_block_positions,
                 split=split,
+                cos_full=cos_full,
+                sin_full=sin_full,
             )
         ttnn.deallocate(x)
         if len(y.shape) == 3:  # GDN returns [1, N, H] on some paths

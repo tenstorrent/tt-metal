@@ -200,6 +200,20 @@ class RopeTables:
             raise ValueError(f"positions [{positions.min()}, {positions.max()}] outside [0, {self.max_seq_len})")
         return self.cos[positions], self.sin[positions]
 
+    def device_table(self, mesh):
+        """The whole table on every chip, bf16 ROW_MAJOR [1, 1, max_seq_len, 2 * dim]: row p = [cos(p) | sin(p)], the
+        rows of host(p). A decode step looks up its positions in it (ttnn.embedding) instead of uploading cos / sin;
+        the lookup copies the rows, so the values are exactly host's. max_seq_len * dim * 4 bytes per chip (64 MiB at
+        262,144 positions, 256 MiB at 1M with the 64 rotated dims)."""
+        return ttnn.from_torch(
+            torch.cat((self.cos, self.sin), dim=-1)[None, None],
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )
+
     def _put(self, mesh, t, shape):
         return ttnn.from_torch(
             t.reshape(shape),
