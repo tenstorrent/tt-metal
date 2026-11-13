@@ -10,6 +10,12 @@ SUB=$D/blx04-submit.sh
 FAIL=0
 trap 'rc=$?; [ $rc = 0 ] && rc=$FAIL; echo $rc > "$M"' EXIT
 mkdir -p $R/tmp
+# Gate: the release build (detached run 2528) and the host-only tests pass before any device job.
+B=/home/smarton/fasth3/tt-metal/tt-project/state/runs/2528/build648.rc
+while [ ! -s $B ]; do sleep 60; done
+[ "$(cat $B)" = 0 ] || { echo "build rc $(cat $B)" >> $CHAIN_LOG; FAIL=1; exit 0; }
+if ! $D/cpu648.sh > $D/cpu648.log 2>&1; then echo "cpu tests failed: $(tail -1 $D/cpu648.log)" >> $CHAIN_LOG; FAIL=1; exit 0; fi
+echo "cpu tests: $(tail -1 $D/cpu648.log)" >> $CHAIN_LOG
 git -C /home/smarton/fasth3/tt-metal/tt-project/worktrees/t648 rev-parse HEAD > $R/T648_COMMIT
 [ -d $R/jit ] || { cp -al /home/smarton/fasth3/data/t636/jit $R/jit.tmp && mv $R/jit.tmp $R/jit; }
 [ -e $R/kf.png ] || cp /home/smarton/fasth3/data/t636/kf.png $R/kf.png
