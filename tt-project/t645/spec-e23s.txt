@@ -1,0 +1,8 @@
+ID=t645-e23s
+TASK=t645
+CONFIG=t645-e23s
+TIMEOUT=1800
+WORKDIR=/home/smarton/fasth3/data/t645
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t634/env634.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t645/run645.sh e23s
+NEEDS=/home/smarton/fasth3/data/t645/jit,/home/sulphur/hf/hub/models--Lightricks--LTX-2.3/snapshots/76730e634e70a28f4e8d51f5e29c08e40e2d8e74/ltx-2.3-22b-distilled-1.1.safetensors

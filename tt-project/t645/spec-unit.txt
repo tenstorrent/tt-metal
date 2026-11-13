@@ -1,0 +1,8 @@
+ID=t645-unit
+TASK=t645
+CONFIG=t645-unit
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t645
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t634/env634.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t645/run645.sh unit
+NEEDS=/home/smarton/fasth3/data/t645/jit

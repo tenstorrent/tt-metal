@@ -1,0 +1,8 @@
+ID=t645-e25s
+TASK=t645
+CONFIG=t645-e25s
+TIMEOUT=1800
+WORKDIR=/home/smarton/fasth3/data/t645
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t634/env634.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t645/run645.sh e25s
+NEEDS=/home/smarton/fasth3/data/t645/jit,/home/smarton/fasth3/data/ltx25/diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors,/home/smarton/fasth3/data/ltx25/vae/ltx-2.5-video-vae-conv-bf16.safetensors
