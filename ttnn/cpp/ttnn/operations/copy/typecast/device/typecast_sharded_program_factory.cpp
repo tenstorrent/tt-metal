@@ -189,14 +189,14 @@ ttnn::device_operation::ProgramArtifacts TypecastShardedProgramFactory::create_p
              DFBBinding{.dfb_spec_name = OUT_DFB, .accessor_name = "out", .endpoint_type = DFBEndpointType::PRODUCER},
              DFBBinding{.dfb_spec_name = OUT_DFB, .accessor_name = "out", .endpoint_type = DFBEndpointType::CONSUMER}},
         .compile_time_args =
-            {{"per_core_block_cnt", 1u},
-             {"per_core_block_dim", num_tile_per_core},
+            {{"per_core_block_dim", num_tile_per_core},
              {"in_data_format",
               typecast_kernel_data_format(
                   datatype_to_dataformat_converter(input.dtype()), input.device()->arch() == tt::ARCH::QUASAR)},
              {"out_data_format",
               typecast_kernel_data_format(
                   datatype_to_dataformat_converter(output.dtype()), input.device()->arch() == tt::ARCH::QUASAR)}},
+        .runtime_arg_schema = {.runtime_arg_names = {"per_core_block_cnt"}},
         // No bfp_pack_precision_mode on Quasar (TT-2.x.x; MXFP replaces BFP). WH/BH keep the
         // byte-identical legacy config, with the BFP pack knob in config_1xx.
         .hw_config = [&]() -> ComputeHardwareConfig {
@@ -223,8 +223,11 @@ ttnn::device_operation::ProgramArtifacts TypecastShardedProgramFactory::create_p
     };
 
     KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs compute_run_args{.kernel = COMPUTE};
     for (const CoreCoord& core : corerange_to_cores(all_cores)) {
         AddRuntimeArgsForNode(reader_run_args.runtime_arg_values, core, {{"num_tiles_per_core", num_tile_per_core}});
+        // Each core converts one block of num_tile_per_core tiles.
+        AddRuntimeArgsForNode(compute_run_args.runtime_arg_values, core, {{"per_core_block_cnt", 1u}});
     }
 
     ProgramSpec spec{
@@ -236,9 +239,8 @@ ttnn::device_operation::ProgramArtifacts TypecastShardedProgramFactory::create_p
             .name = "typecast_sharded", .kernels = {READER, COMPUTE}, .target_nodes = all_cores}},
     };
 
-    // The compute kernel has no runtime args, so it needs no KernelRunArgs entry.
     ProgramRunArgs run_args;
-    run_args.kernel_run_args = {std::move(reader_run_args)};
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(compute_run_args)};
     run_args.tensor_args = {{INPUT, input.mesh_tensor()}, {OUTPUT, output.mesh_tensor()}};
 
     return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
