@@ -113,8 +113,10 @@ def prep_data(
 )
 @pytest.mark.parametrize(
     ("batch_size", "height", "width"),
-    [(1, 1024, 1024)],
-    ids=["1024"],
+    # 1088x1184 gives 34 x 74 latent pixels per device on 2x4, not whole tiles
+    # for the group norm.
+    [(1, 1024, 1024), (1, 1088, 1184)],
+    ids=["1024", "1088x1184"],
 )
 def test_vae_flux2_decoder(
     *,

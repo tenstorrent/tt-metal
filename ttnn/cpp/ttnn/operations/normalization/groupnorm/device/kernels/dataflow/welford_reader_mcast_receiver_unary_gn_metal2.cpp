@@ -38,6 +38,10 @@ void kernel_main() {
     // These are numbers in absolute terms, on a per batch, per group, per core basis without tiling
     constexpr std::uint32_t num_channels_per_group = get_arg(args::num_channels_per_group);
     const std::uint32_t num_rows_per_group = get_arg(args::num_rows_per_group);
+#ifdef GN_RUNTIME_SIZE_ARGS
+    const std::uint32_t pad_row_first_page = get_arg(args::pad_row_first_page);
+    const std::uint32_t pad_row_valid_rows = get_arg(args::pad_row_valid_rows);
+#endif
 
     const auto start_id = get_arg(args::start_id);
     const auto num_channels_tiles = get_arg(args::num_channels_tiles);
@@ -166,12 +170,22 @@ void kernel_main() {
                         input_ring_end,
                         start_id + index_b_offset + mt_offset,
                         num_channels_tiles,
-                        out_block_h_actual);
+                        out_block_h_actual
+#ifdef GN_RUNTIME_SIZE_ARGS
+                        ,
+                        pad_row_first_page,
+                        pad_row_valid_rows
+#endif
+                    );
                     mt_offset += out_block_h_actual * num_channels_tiles;
                 } else
 #endif
                 {
                     for (std::uint32_t mt = 0; mt < out_block_h_actual; ++mt) {
+#ifdef GN_RUNTIME_SIZE_ARGS
+                        const bool pad_row = start_id + index_b_offset + mt_offset >= pad_row_first_page &&
+                                             pad_row_valid_rows < tile_height;
+#endif
                         for (std::uint32_t nt = 0; nt < per_core_N; ++nt) {
                             dfb_in0.reserve_back(1);
                             const std::uint32_t l1_write_addr = dfb_in0.get_write_ptr();
@@ -182,6 +196,15 @@ void kernel_main() {
                                 {.page_id = start_id + index_b_offset + mt_offset + nt},
                                 {});
                             noc.async_read_barrier();
+#ifdef GN_RUNTIME_SIZE_ARGS
+                            // Only bfloat16 and float32 tiles are zeroed. The
+                            // fused op uses bfloat16.
+                            if constexpr (src0_tile_bytes == 32 * 32 * 2 || src0_tile_bytes == 32 * 32 * 4) {
+                                if (pad_row) {
+                                    zero_tile_rows_from<src0_tile_bytes / (32 * 32)>(l1_write_addr, pad_row_valid_rows);
+                                }
+                            }
+#endif
                             dfb_in0.push_back(1);
                             if constexpr (welford_fp32_alias) {
                                 // Mirror the push on the shared-SRAM alias; the read above filled both

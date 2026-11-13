@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <limits>
 #include <set>
 #include <tuple>
 #include <unordered_map>
@@ -453,6 +454,14 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     // only, which cb_data_format pins.
     TT_FATAL(!stats_is_fp32, "dit_fused_distributed_groupnorm requires bf16 stats");
     reader_defines["GN_RUNTIME_SIZE_ARGS"] = "1";
+    // A spatial extent that is not whole tiles leaves padding rows in the last
+    // tile row. The readers zero them and the sender corrects the statistics,
+    // which cover the padded extent, for the zeros.
+    const uint32_t logical_H = input_tensor.logical_shape()[2];
+    const bool has_pad_rows = logical_H != H;
+    const uint32_t pad_row_first_page = has_pad_rows ? (Ht - 1) * Wt : std::numeric_limits<uint32_t>::max();
+    const uint32_t pad_row_valid_rows = has_pad_rows ? logical_H - ((Ht - 1) * tile_h) : tile_h;
+    const uint32_t pad_stats_scale = std::bit_cast<uint32_t>(static_cast<float>(H) / static_cast<float>(logical_H));
     const std::unordered_map<std::string, uint32_t> size_arg_values = {
         {"per_core_M", per_core_Mt},
         {"block_h", block_ht},
@@ -464,9 +473,18 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
              1.0f / static_cast<float>(std::max(1U, num_channels_per_group * num_rows_per_group / tile_w)))},
         {"per_core_MN", per_core_Mt * per_core_Nt},
         {"num_rows_per_group", num_rows_per_group},
+        {"pad_row_first_page", pad_row_first_page},
+        {"pad_row_valid_rows", pad_row_valid_rows},
+        {"pad_stats_scale", pad_stats_scale},
     };
     const std::vector<std::string> reader_size_args = {
-        "per_core_M", "block_h", "num_out_blocks", "num_tiles_per_batch", "num_rows_per_group"};
+        "per_core_M",
+        "block_h",
+        "num_out_blocks",
+        "num_tiles_per_batch",
+        "num_rows_per_group",
+        "pad_row_first_page",
+        "pad_row_valid_rows"};
     const std::vector<std::string> writer_size_args = {"block_h", "num_out_blocks", "num_tiles_per_batch"};
     const std::vector<std::string> compute_size_args = {
         "per_core_M", "block_h", "num_out_blocks", "per_core_MN", "sfpu_two_pass_reciprocal"};
@@ -569,7 +587,9 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
         auto& names = reader->runtime_arg_schema.common_runtime_arg_names;
         names.insert(names.end(), reader_size_args.begin(), reader_size_args.end());
     }
-    reader_sender_spec.runtime_arg_schema.common_runtime_arg_names.push_back("num_mcast_cores");
+    for (const char* name : {"num_mcast_cores", "pad_stats_scale"}) {
+        reader_sender_spec.runtime_arg_schema.common_runtime_arg_names.push_back(name);
+    }
 
     for (KernelSpec* reader : {&reader_sender_spec, &reader_receiver_spec}) {
         reader->semaphore_bindings = {
@@ -1018,7 +1038,9 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
         .kernels = {READER_SENDER, WRITER, COMPUTE},
         .target_nodes = mcast_sender_cores,
     }};
-    reader_sender_run_args.common_runtime_arg_values.emplace("num_mcast_cores", size_arg_values.at("num_mcast_cores"));
+    for (const char* name : {"num_mcast_cores", "pad_stats_scale"}) {
+        reader_sender_run_args.common_runtime_arg_values.emplace(name, size_arg_values.at(name));
+    }
     for (const auto& name : writer_size_args) {
         writer_run_args.common_runtime_arg_values.emplace(name, size_arg_values.at(name));
     }
