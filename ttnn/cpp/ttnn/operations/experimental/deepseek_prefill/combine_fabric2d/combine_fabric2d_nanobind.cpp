@@ -5,6 +5,7 @@
 #include "combine_fabric2d_nanobind.hpp"
 
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 
@@ -38,6 +39,11 @@ void bind_experimental_combine_fabric2d_operation(nb::module_& mod) {
                                   class -- so this trades DRAM against throughput and nothing else.
                                   Where that curve bends differs per model, so it comes from the model
                                   config (COMBINE_FWD_REDUCTION) rather than being fixed here.
+            forwarding_buffer     optional DRAM buffer the op relays tokens through, from
+                                  combine_fabric2d_buffers. Left to the op, every cached program (one per
+                                  seq_len_per_chip) allocates its own at cache miss and keeps it until the
+                                  program cache is cleared. A buffer sized for a larger seq_len_per_chip
+                                  serves a smaller one; it must be its own allocation.
 
         dispatched_buffer and dispatched_metadata are 1 in every dim before the last two, as dispatch
         leaves them, so their second-to-last dim is dispatch's max_dispatch_buffer_token_size. A token
@@ -68,7 +74,28 @@ void bind_experimental_combine_fabric2d_operation(nb::module_& mod) {
         nb::arg("num_links"),
         nb::arg("fwd_reduction"),
         nb::arg("topology"),
-        nb::arg("memory_config"));
+        nb::arg("memory_config"),
+        nb::arg("forwarding_buffer") = nb::none());
+
+    ttnn::bind_function<"combine_fabric2d_buffers", "ttnn.experimental.deepseek_prefill.">(
+        mod,
+        R"doc(
+        Allocate the forwarding_buffer for combine_fabric2d.
+
+        Create it once per mesh, before the first forward, and pass it on every call. The arguments are
+        the ones those calls pass; emb_dim is the token width. A buffer sized for the largest
+        seq_len_per_chip serves every smaller one.
+        )doc",
+        &combine_fabric2d_buffers,
+        nb::arg("mesh_device"),
+        nb::kw_only(),
+        nb::arg("emb_dim"),
+        nb::arg("seq_len_per_chip"),
+        nb::arg("experts_per_chip"),
+        nb::arg("num_experts_per_tok"),
+        nb::arg("cluster_axis") = 0,
+        nb::arg("num_links") = 2,
+        nb::arg("fwd_reduction") = 16);
 }
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::combine_fabric2d::detail

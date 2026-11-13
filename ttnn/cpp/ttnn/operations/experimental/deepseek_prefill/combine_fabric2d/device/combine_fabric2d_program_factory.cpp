@@ -297,26 +297,41 @@ struct ForwardingBuffer {
     uint32_t pages_per_stream = 0;
 };
 
+}  // namespace
+
 // Never initialised and never read back: pure staging for tokens passing through a chip. One page per token,
 // and the page is token + forwarding metadata so a single fabric write lands both. Fused into ONE page rather
 // than split across payload and metadata regions precisely because nothing outside the op reads it — so the
 // "one page = one token" property the caller's regions must keep does not apply here, and it saves a DRAM
 // read and a DRAM write per forwarded token.
-//
-ForwardingBuffer allocate_forwarding_buffer(
-    ttnn::MeshDevice* mesh, const CombineFabric2dParams& args, const CombineFabric2dInputs& tensor_args) {
-    ForwardingBuffer fwd;
-    fwd.pages_per_stream = fwd_pages_per_stream(args);
-    const uint32_t page_bytes = token_size_bytes(tensor_args) + cmbf2d::FORWARDING_METADATA_SIZE;
+tt::tt_metal::TensorSpec forwarding_buffer_spec(const CombineFabric2dParams& args, uint32_t token_size_bytes) {
+    const uint32_t page_bytes = token_size_bytes + cmbf2d::FORWARDING_METADATA_SIZE;
     TT_FATAL(
         page_bytes % 64 == 0, "combine_fabric2d: forwarding page {} B must be 64-byte aligned for DRAM", page_bytes);
-    const uint32_t pages = stream_count(args.num_links) * fwd.pages_per_stream;
-    const tt::tt_metal::TensorSpec spec(
+    const uint32_t pages = stream_count(args.num_links) * fwd_pages_per_stream(args);
+    // Typed UINT32 so a page is exactly page_bytes, with no alignment rounding: the kernels address it by page index.
+    return tt::tt_metal::TensorSpec(
         ttnn::Shape({pages, page_bytes / static_cast<uint32_t>(sizeof(uint32_t))}),
         tt::tt_metal::TensorLayout(
             tt::tt_metal::DataType::UINT32,
             tt::tt_metal::PageConfig(tt::tt_metal::Layout::ROW_MAJOR),
             tt::tt_metal::MemoryConfig{tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM}));
+}
+
+namespace {
+
+// The caller's buffer when it passed one (validated with the other inputs; this call uses its first pages), else one
+// the op allocates for itself. The workload holds an owned buffer so it lives as long as the cached program.
+ForwardingBuffer allocate_forwarding_buffer(
+    ttnn::MeshDevice* mesh, const CombineFabric2dParams& args, const CombineFabric2dInputs& tensor_args) {
+    ForwardingBuffer fwd;
+    fwd.pages_per_stream = fwd_pages_per_stream(args);
+    const auto spec = forwarding_buffer_spec(args, token_size_bytes(tensor_args));
+    const uint32_t page_bytes = static_cast<uint32_t>(spec.compute_page_size_bytes());
+    if (tensor_args.forwarding_buffer.has_value()) {
+        fwd.buffer = tensor_args.forwarding_buffer->buffer();
+        return fwd;
+    }
     // Throws if it does not fit DRAM, which IS the "verify it fits" check.
     fwd.owner = std::make_shared<ttnn::Tensor>(create_device_tensor(spec, mesh));
     fwd.buffer = fwd.owner->buffer();
@@ -614,7 +629,9 @@ tt::tt_metal::WorkloadDescriptor CombineFabric2dProgramFactory::create_workload_
             workload_descriptor.semaphores.push_back(sem);
         }
     }
-    workload_descriptor.buffers.push_back({fwd.owner, fwd.buffer});
+    if (fwd.owner) {  // the caller's buffer outlives the program on its own
+        workload_descriptor.buffers.push_back({fwd.owner, fwd.buffer});
+    }
 
     for (const auto& coord : tensor_coords.coords()) {
         workload_descriptor.programs.push_back(

@@ -44,6 +44,7 @@ from models.demos.qwen38_flash_next.tt.attention import full_head_tables
 from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecoderLayer
 from models.demos.qwen38_flash_next.tt.gdn import gdn_state_dtype
 from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection, expand_streams
+from models.demos.qwen38_flash_next.tt.moe import MoEConfig
 from models.demos.qwen38_flash_next.tt.ngram_embedding import NGramConfig, Qwen38NGramEmbedding
 from models.demos.qwen38_flash_next.tt.row_split import (
     ROW_ALIGN,
@@ -63,6 +64,7 @@ from models.demos.qwen38_flash_next.tt.slots import (
     SlotTable,
     per_chip,
 )
+from models.demos.qwen38_flash_next.tt.sparse_moe import Fabric2dBuffers
 from models.demos.qwen38_flash_next.tt.tp_async_reduce import TPAsyncReducer
 from models.demos.qwen38_flash_next.tt.weight_mapping import check_weight_coverage
 from models.tt_transformers.tt.ccl import TT_CCL
@@ -216,6 +218,18 @@ class Qwen38FlashNextModel:
             cache_file_name=cache("tok_embeddings.weight.hshard"),
         )
 
+        # A prefill pass holds prefill_chunk tokens of each of the row's users side by side.
+        max_tokens_per_row = prefill_chunk * (self.cols if slot_users else 1)
+        # One set of fabric-2D dispatch / combine buffers for every MoE layer (None unless they take that path). It lives
+        # as long as the model and is never freed before the mesh closes, so no captured trace can outlive it
+        # (Fabric2dBuffers.deallocate states the order for anyone who frees a set).
+        has_moe = any(args.is_moe_layer(i) for i in layers)
+        self.fabric2d_buffers = (
+            Fabric2dBuffers.for_config(mesh, MoEConfig.from_args(args, sparse_max_tokens=max_tokens_per_row))
+            if has_moe
+            else None
+        )
+
         text_cfg = args.hf_config.get_text_config() if text_config is None else text_config
         self.layers = []
         for i in layers:
@@ -237,8 +251,8 @@ class Qwen38FlashNextModel:
                     gdn_decode_fused=gdn_decode_fused,
                     slot_users=self.cols if slot_users else None,
                     async_tp_reducer=self.async_tp_reducer,
-                    # A prefill pass holds prefill_chunk tokens of each of the row's users side by side.
-                    max_tokens_per_row=prefill_chunk * (self.cols if slot_users else 1),
+                    max_tokens_per_row=max_tokens_per_row,
+                    fabric2d_buffers=self.fabric2d_buffers,
                 )
             )
         self.has_attention = any(not layer.is_linear for layer in self.layers)

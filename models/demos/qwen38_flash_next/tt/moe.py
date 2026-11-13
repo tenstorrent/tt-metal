@@ -191,10 +191,11 @@ def expert_mapping(mesh, n_experts):
 
 
 class Qwen38MoE:
-    def __init__(self, mesh, cfg: MoEConfig, sd, cache_dir=None, async_tp_reducer=None):
+    def __init__(self, mesh, cfg: MoEConfig, sd, cache_dir=None, async_tp_reducer=None, fabric2d_buffers=None):
         """sd: one layer's MoE weights with HF names relative to `mlp.` (gate.weight, experts.gate_up_proj, ...);
         a lazy mapping (Qwen4ExpCheckpoint.layer(i).sub(f"layers.{i}.mlp.")) is read only for uncached weights.
-        cache_dir: device-weight cache directory (e.g. args.layer_cache_dir(i) / "mlp")."""
+        cache_dir: device-weight cache directory (e.g. args.layer_cache_dir(i) / "mlp").
+        fabric2d_buffers: the model's sparse_moe.Fabric2dBuffers shared by its MoE layers (None: allocate our own)."""
         self.mesh = mesh
         self.cfg = cfg
         self.async_tp_reducer = async_tp_reducer
@@ -273,7 +274,13 @@ class Qwen38MoE:
         # Sparse prefill experts (tt/sparse_moe.py) read these same packed weights: no second copy.
         self.sparse = (
             SparseRoutedExperts(
-                mesh, cfg, self.w_gate, self.w_up, self.w_down, compute_kernel_config=COMPUTE_SPARSE_EXPERTS
+                mesh,
+                cfg,
+                self.w_gate,
+                self.w_up,
+                self.w_down,
+                compute_kernel_config=COMPUTE_SPARSE_EXPERTS,
+                fabric2d_buffers=fabric2d_buffers,
             )
             if cfg.sparse_prefill
             else None

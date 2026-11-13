@@ -14,6 +14,10 @@
 
 namespace ttnn::operations::experimental::deepseek_prefill::combine_fabric2d {
 
+// The forwarding buffer one call needs (combine_fabric2d_buffers allocates it): one page per relayed token, the token
+// plus its forwarding metadata, token_size_bytes the BFLOAT16 token width.
+tt::tt_metal::TensorSpec forwarding_buffer_spec(const CombineFabric2dParams& args, uint32_t token_size_bytes);
+
 struct CombineFabric2dProgramFactory {
     // One ProgramDescriptor per mesh coordinate: each chip sends to its own neighbor, so compile-time args
     // are coord-dependent and cannot be replicated.

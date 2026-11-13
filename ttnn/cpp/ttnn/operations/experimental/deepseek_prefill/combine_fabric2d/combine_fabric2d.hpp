@@ -28,7 +28,21 @@ ttnn::Tensor combine_fabric2d(
     uint32_t num_links,
     uint32_t fwd_reduction,
     tt::tt_fabric::Topology topology,
-    const tt::tt_metal::MemoryConfig& memory_config);
+    const tt::tt_metal::MemoryConfig& memory_config,
+    const std::optional<ttnn::Tensor>& forwarding_buffer = std::nullopt);
+
+// The forwarding_buffer for combine_fabric2d calls with these arguments, emb_dim being the token width. Create it once
+// per mesh, sized for the largest seq_len_per_chip, and pass it on every call: left to the op it is allocated at cache
+// miss, and every cached program (one per seq_len_per_chip) keeps its own until the program cache is cleared.
+ttnn::Tensor combine_fabric2d_buffers(
+    ttnn::MeshDevice* mesh_device,
+    uint32_t emb_dim,
+    uint32_t seq_len_per_chip,
+    uint32_t experts_per_chip,
+    uint32_t num_experts_per_tok,
+    uint32_t cluster_axis,
+    uint32_t num_links,
+    uint32_t fwd_reduction);
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::combine_fabric2d
 
