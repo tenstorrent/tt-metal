@@ -1,0 +1,8 @@
+ID=t636-off
+TASK=t636
+CONFIG=t636-off
+TIMEOUT=600
+WORKDIR=/home/smarton/fasth3/data/t636
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t636/run636.sh off
+NEEDS=/home/smarton/models/minimax-h3,/home/smarton/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors,/home/smarton/fasth3/data/t636/kf.png
