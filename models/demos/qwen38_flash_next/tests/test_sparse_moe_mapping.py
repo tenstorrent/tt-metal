@@ -9,11 +9,14 @@ import pytest
 import torch
 
 from models.demos.qwen38_flash_next.tt.sparse_moe import (
+    BFP8_TILE_BYTES,
+    FABRIC2D_MAX_PAYLOAD_BYTES,
     SPARSE_MIN_TOKENS_PER_ROW,
     SPARSE_TOKEN_MULTIPLE,
     deepseek_expert_ids,
     dispatch_buffer_rows,
     expert_dispatch_table,
+    fabric2d_min_payload_bytes,
     global_expert_id_table,
     takes_sparse_path,
     to_deepseek_ids,
@@ -141,3 +144,18 @@ def test_sparse_path_from_the_threshold_on(n, sparse):
 
 def test_threshold_can_be_lowered_to_the_token_multiple():
     assert takes_sparse_path(SPARSE_TOKEN_MULTIPLE, min_tokens=SPARSE_TOKEN_MULTIPLE)
+
+
+# Blackhole's fabric router limit (FabricEriscDatamoverBuilder::max_packet_payload_size_bytes_blackhole).
+BLACKHOLE_MAX_PAYLOAD_BYTES = 14 * BFP8_TILE_BYTES
+# Fabric packets are L1 aligned for their NoC transfers (Blackhole L1 alignment).
+FABRIC_PAYLOAD_ALIGNMENT = 16
+
+
+def test_fabric2d_payload_carries_a_token_within_the_hardware_limit():
+    """The fabric-2D router config must carry a Flash-Next token (hidden 2560, bf16) plus its forwarding metadata,
+    and stay a payload the Blackhole router accepts."""
+    flash_next_hidden = 2560
+    assert fabric2d_min_payload_bytes(flash_next_hidden) == 2 * flash_next_hidden + 64
+    assert fabric2d_min_payload_bytes(flash_next_hidden) <= FABRIC2D_MAX_PAYLOAD_BYTES <= BLACKHOLE_MAX_PAYLOAD_BYTES
+    assert FABRIC2D_MAX_PAYLOAD_BYTES % FABRIC_PAYLOAD_ALIGNMENT == 0

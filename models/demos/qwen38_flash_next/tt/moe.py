@@ -137,6 +137,13 @@ class MoEConfig:
     sparse_min_tokens: int = SPARSE_MIN_TOKENS_PER_ROW
     # Shared expert gate/up/scale as one linear over the concatenated [gate | up | scale | 0] weight, then slices.
     fused_shared_expert: bool = False
+    # Sparse path only: dispatch / combine with the store-and-forward fabric-2D ops (dispatch_fabric2d /
+    # combine_fabric2d), which relay each token one hop at a time around the column's ring.
+    sparse_fabric2d: bool = False
+    # Most tokens per row a forward may take (the model's prefill pass: prefill_chunk per user, times the users of a
+    # row in the one-user-per-chip layout). With sparse_fabric2d the dispatch buffers are allocated for it when the
+    # MoE is built and never moved; None: allocated at the first sparse call for its token count.
+    sparse_max_tokens: int | None = None
 
     @classmethod
     def from_args(cls, args, **overrides):
@@ -151,6 +158,7 @@ class MoEConfig:
             tp_axis=getattr(args, "tp_axis", 1),
             sparse_prefill=getattr(args, "moe_sparse_prefill", False),
             fused_shared_expert=getattr(args, "moe_fused_shared_expert", False),
+            sparse_fabric2d=getattr(args, "moe_sparse_fabric2d", False),
         )
         kw.update(overrides)
         return cls(**kw)
@@ -611,8 +619,10 @@ class Qwen38MoE:
         return self.sparse is not None and self.sparse.supports(n)
 
     def forward(self, x):
-        indices, weights = self.route(x)
         sparse = self.uses_sparse_experts(x.shape[-2])
+        if sparse:
+            self.sparse.check_tokens(x.shape[-2])  # before any op, so a refused pass leaves nothing allocated
+        indices, weights = self.route(x)
         _log_path(x.shape[-2], self.cfg.sparse_prefill, sparse)
         if sparse:
             routed = self.sparse.routed_partial(x, indices, weights)

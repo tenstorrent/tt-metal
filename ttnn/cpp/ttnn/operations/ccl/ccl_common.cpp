@@ -146,6 +146,23 @@ tt::tt_fabric::Topology get_axis_topology(
     return axis_is_ring ? tt::tt_fabric::Topology::Ring : tt::tt_fabric::Topology::Linear;
 }
 
+bool is_axis_wrap_wired(const tt::tt_metal::distributed::MeshDevice& mesh_device, uint32_t axis) {
+    // Upstream tt-metal checks the closing link of every line along the axis in the control plane; this fork
+    // decides from the fabric config: the axis wraps when the config is a torus on it (or a 1D ring) and the axis
+    // has more than 2 chips (a 2-chip axis would close on the link it already uses).
+    const auto fabric_config = tt::tt_fabric::GetFabricConfig();
+    bool config_wraps_axis;
+    if (::tt::tt_fabric::is_2d_fabric_config(fabric_config)) {
+        const auto torus_on_axis =
+            axis == 1 ? tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_X : tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_Y;
+        config_wraps_axis =
+            fabric_config == torus_on_axis || fabric_config == tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_XY;
+    } else {
+        config_wraps_axis = fabric_config == tt::tt_fabric::FabricConfig::FABRIC_1D_RING;
+    }
+    return config_wraps_axis && tt::tt_fabric::is_genuine_torus_dim(mesh_device.get_view().shape()[axis]);
+}
+
 tt::tt_fabric::Topology get_usable_topology(
     const Tensor& tensor,
     const std::optional<tt::tt_fabric::Topology>& topology,

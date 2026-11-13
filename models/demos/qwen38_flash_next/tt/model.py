@@ -237,6 +237,8 @@ class Qwen38FlashNextModel:
                     gdn_decode_fused=gdn_decode_fused,
                     slot_users=self.cols if slot_users else None,
                     async_tp_reducer=self.async_tp_reducer,
+                    # A prefill pass holds prefill_chunk tokens of each of the row's users side by side.
+                    max_tokens_per_row=prefill_chunk * (self.cols if slot_users else 1),
                 )
             )
         self.has_attention = any(not layer.is_linear for layer in self.layers)
