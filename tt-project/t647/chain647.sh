@@ -17,7 +17,19 @@ echo "stage done commit=$(cat $R/T647_COMMIT)" >> $CHAIN_LOG
 for m in ${CHAIN_MODES:-repro e2e}; do
   ok=0
   for t in 1 2 3; do
-    if chain_job ${CHAIN_ROUND:+$CHAIN_ROUND.}$m.$t $SUB "$D/spec-$m.txt"; then ok=1; break; fi
+    if chain_job ${CHAIN_ROUND:+$CHAIN_ROUND.}$m.$t $SUB "$D/spec-$m.txt"; then ok=1; fi
+    # Safety (coordinator 2026-11-13): after each job of ours, wait for the broker's post-job health gate; a chip off
+    # the bus, a failed reset or a power-cycle stops all device work of this chain, with no retry.
+    if [ -n "${CHAIN_JOB_ID:-}" ]; then
+      sleep 240
+      jl=$(ls /var/log/tt-device-broker/*_${CHAIN_JOB_ID}.log 2>/dev/null | tail -1)
+      if [ -n "$jl" ] && grep -qE "fell off the PCIe bus|did NOT come back|power.cycle|did NOT verify healthy" "$jl"; then
+        echo "$m: STOP after job $CHAIN_JOB_ID: device fault in its post-job gate ($jl)" | tee -a $CHAIN_LOG
+        ttp progress report failure --key t647-device-fault "job $CHAIN_JOB_ID: device fault after our job; chain stopped" || true
+        FAIL=$((FAIL + 100)); ok=0; break 2
+      fi
+    fi
+    [ $ok = 1 ] && break
     # a deterministic failure (not a contention stop) is not retried
     if grep -qE "Traceback|TT_FATAL|TT_THROW|FAILED|AssertionError" $R/out_$m/run.log 2>/dev/null && ! grep -q "Timeout" $R/out_$m/run.log; then break; fi
   done

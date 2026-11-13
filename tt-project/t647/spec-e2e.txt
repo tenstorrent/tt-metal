@@ -1,7 +1,7 @@
 ID=t647-e2e
 TASK=t647
 CONFIG=t647-e2e
-TIMEOUT=1800
+TIMEOUT=1500
 WORKDIR=/home/smarton/fasth3/data/t647
 ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
 CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t647/run647.sh e2e

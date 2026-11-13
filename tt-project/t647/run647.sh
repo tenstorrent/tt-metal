@@ -5,7 +5,7 @@
 #   e2e   : the H3 Turbo e2e as #636 ran it (test_turbo_end_to_end 4x8 5s, fl2va 768p, 4-step v1.3 adapter, seed 0), defaults
 set -o pipefail
 CELL=${1:?repro|e2e}; R=/home/smarton/fasth3/data/t647; W=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t647
-T0=$(date +%s); END=$((T0 + ${T647_BUDGET:-1785}))
+T0=$(date +%s); END=$((T0 + ${T647_BUDGET:-1200}))  # ends itself well under the broker's 1500 s hard limit
 use=$(df --output=pcent /home | tail -1 | tr -dc 0-9); [ "$use" -le 85 ] || { echo "[t647] /home at ${use}%"; exit 5; }
 gb=$(timeout 120 du -sxBG /home/smarton/fasth3/data | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 700 ] || { echo "[t647] ~/fasth3/data ${gb}G"; exit 5; }
 want=$(cat $R/T647_COMMIT); have=$(git -C $W rev-parse HEAD)
