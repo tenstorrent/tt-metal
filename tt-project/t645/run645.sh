@@ -11,6 +11,7 @@ set -o pipefail
 MODE=${1:?mode}; R=/home/smarton/fasth3/data/t645; W=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t645
 T0=$(date +%s); case $MODE in unit) B=585;; *) B=1785;; esac; END=$((T0 + ${T645_BUDGET:-$B}))
 use=$(df --output=pcent /home | tail -1 | tr -dc 0-9); [ "$use" -le 85 ] || { echo "[t645] /home at ${use}%"; exit 5; }
+gb=$(timeout 120 du -sxBG /home/smarton/fasth3/data | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 700 ] || { echo "[t645] ~/fasth3/data ${gb}G"; exit 5; }
 want=$(cat $R/T645_COMMIT); have=$(git -C $W rev-parse HEAD)
 [ "$want" = "$have" ] || { echo "[t645] tree at $have, expected $want"; exit 3; }
 source /home/smarton/fasth3/tt-metal/python_env/bin/activate
