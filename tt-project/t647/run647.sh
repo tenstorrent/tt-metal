@@ -7,6 +7,7 @@ set -o pipefail
 CELL=${1:?repro|e2e}; R=/home/smarton/fasth3/data/t647; W=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t647
 T0=$(date +%s); END=$((T0 + ${T647_BUDGET:-1785}))
 use=$(df --output=pcent /home | tail -1 | tr -dc 0-9); [ "$use" -le 85 ] || { echo "[t647] /home at ${use}%"; exit 5; }
+gb=$(timeout 120 du -sxBG /home/smarton/fasth3/data | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 700 ] || { echo "[t647] ~/fasth3/data ${gb}G"; exit 5; }
 want=$(cat $R/T647_COMMIT); have=$(git -C $W rev-parse HEAD)
 [ "$want" = "$have" ] || { echo "[t647] tree at $have, expected $want"; exit 3; }
 source /home/smarton/fasth3/tt-metal/python_env/bin/activate
