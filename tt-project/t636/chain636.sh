@@ -15,7 +15,7 @@ for i in $(seq 1 240); do [ -e $BRC ] && break; sleep 30; done
 [ -e $R/T636_COMMIT ] || git -C $W rev-parse HEAD > $R/T636_COMMIT
 ( source /home/smarton/fasth3/tt-metal/python_env/bin/activate; cd $W
   TT_METAL_HOME=$W PYTHONPATH=$W:$W/ttnn:$W/tools LD_LIBRARY_PATH=$W/build_Release/lib timeout 300 python -m pytest -c $W/pytest.ini --rootdir=$W \
-    --collect-only -q -p no:cacheprovider "models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py::test_turbo_end_to_end[4x8-5s]" ) \
+    --collect-only -q -p no:cacheprovider "models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py::test_turbo_end_to_end[NOTSET-4x8-5s]" ) \
   >> $CHAIN_LOG 2>&1 || { echo "collect failed" >> $CHAIN_LOG; exit 8; }
 echo "stage done commit=$(cat $R/T636_COMMIT)" >> $CHAIN_LOG
 for m in ${CHAIN_MODES:-on off}; do

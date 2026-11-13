@@ -25,7 +25,7 @@ for f in $W/ttnn/ttnn/_ttnn.so $W/build_Release/lib/_ttnncpp.so $MINIMAX_H3_TURB
 OUT=$R/out_$ARM; rm -rf $OUT; mkdir -p $OUT/home $R/tmp; cd $OUT || exit 3
 # artifact_dir() writes under ~/h3_turbo_artifacts.
 export HOME=$OUT/home
-SEL="$W/models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py::test_turbo_end_to_end[4x8-5s]"
+SEL="$W/models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py::test_turbo_end_to_end[NOTSET-4x8-5s]"
 left=$((END - $(date +%s)))
 echo "[t636] arm=$ARM host=$(hostname) commit=$have $(date -u '+%F %T') UTC" | tee run.log
 env | grep -E '^(MINIMAX|TT_|HF_|PYTHONPATH)' | sort >> run.log
