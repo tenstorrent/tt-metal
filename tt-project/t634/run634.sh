@@ -7,7 +7,7 @@
 #   e25on / e25off : the same for LTX_VERSION=2.5 (2.5 conv VAE, bare-key split file)
 # No timing is reported or compared (user #335 pause); outputs: mp4 md5s and a still frame per mp4.
 set -o pipefail
-MODE=${1:?mode}; R=/home/smarton/fasth3/data/t634; W=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t634
+MODE=${1:?mode}; R=/home/smarton/fasth3/data/t634; W=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t641  # #641: the port onto merged ltx-rt
 T0=$(date +%s); case $MODE in unit) B=585;; *) B=1785;; esac; END=$((T0 + ${T634_BUDGET:-$B}))
 use=$(df --output=pcent /home | tail -1 | tr -dc 0-9); [ "$use" -le 85 ] || { echo "[t634] /home at ${use}%"; exit 5; }
 gb=$(timeout 120 du -sxBG /home/smarton/fasth3/data | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 700 ] || { echo "[t634] ~/fasth3/data ${gb}G"; exit 5; }
@@ -27,7 +27,7 @@ OFF="LTX_VAE_FUSE_RESIDUAL=0 LTX_VAE_FOLD_D2S=0 LTX_FUSE_YUV_OUTPUT=0 LTX_VAE_FU
 L25=/home/smarton/fasth3/data/ltx25
 T=$W/models/tt_dit/tests/models/ltx/test_pipeline_ltx_distilled.py
 case $MODE in
-  unit) U=$W/models/tt_dit/tests/unit; SEL="$U/test_conv3d_residual.py $U/test_rgb_to_yuv_patch_input.py $U/test_conv3d_vol2col_ring.py";;
+  unit) U=$W/models/tt_dit/tests/unit; SEL="$U/test_conv3d_residual.py $U/test_conv3d_depth_to_space.py $U/test_rgb_to_yuv_patch_input.py $U/test_conv3d_vol2col_ring.py";;
   e23on|e23off|e25on|e25off) SEL="$T::test_pipeline_distilled[blackhole-bh_4x8sp1tp0_ring-True]";;
   *) echo "[t634] bad mode $MODE"; exit 3;;
 esac
