@@ -17,7 +17,7 @@
   .fulldephash sidecars, so a killed job leaves no half-built kernel that looks valid.
 - Changes: blx04-submit.sh submits normal jobs (no --preemptable) and refuses -t over 1500; spec TIMEOUT=1500. run647.sh ends the
   job itself by T647_BUDGET=1200 s (pytest-timeout at budget-15 s, so fixture teardown closes the mesh). A self-timeout on a cold
-  cache is retried by the chain (up to 3 tries); each try adds its compiles to the cache. After every job, chain647.sh waits 240 s
+  cache is retried by the chain (up to 3 tries); each try adds its compiles to the cache. After every job, chain647.sh waits 420 s (649's chip loss was logged 3m14s after it ended)
   and reads the broker's job log. A chip off the bus, a failed reset or a power-cycle stops the chain, with no retry.
 - For #648: give each cell's run script a self-ending budget of 1200 s, drop --preemptable, -t 1500, keep one TT_METAL_CACHE per
   tree across jobs, and run a cold tree's first cell knowing it may self-time-out once while it fills the cache.

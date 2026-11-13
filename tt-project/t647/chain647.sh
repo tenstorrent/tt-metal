@@ -21,7 +21,7 @@ for m in ${CHAIN_MODES:-repro e2e}; do
     # Safety (coordinator 2026-11-13): after each job of ours, wait for the broker's post-job health gate; a chip off
     # the bus, a failed reset or a power-cycle stops all device work of this chain, with no retry.
     if [ -n "${CHAIN_JOB_ID:-}" ]; then
-      sleep 240
+      sleep 420  # job 649: chip loss logged 3m14s after the job ended
       jl=$(ls /var/log/tt-device-broker/*_${CHAIN_JOB_ID}.log 2>/dev/null | tail -1)
       if [ -n "$jl" ] && grep -qE "fell off the PCIe bus|did NOT come back|power.cycle|did NOT verify healthy" "$jl"; then
         echo "$m: STOP after job $CHAIN_JOB_ID: device fault in its post-job gate ($jl)" | tee -a $CHAIN_LOG
