@@ -25,12 +25,14 @@ for f in $W/ttnn/ttnn/_ttnn.so $W/build_Release/lib/_ttnncpp.so $MINIMAX_H3_TURB
 OUT=$R/out_$ARM; rm -rf $OUT; mkdir -p $OUT/home $R/tmp; cd $OUT || exit 3
 # artifact_dir() writes under ~/h3_turbo_artifacts.
 export HOME=$OUT/home
-SEL="$W/models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py::test_turbo_end_to_end[NOTSET-4x8-5s]"
+# By -k, not by id: the id's first part is the device arch (NOTSET with no device visible, the arch under the broker).
+SEL="$W/models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py"
+K="test_turbo_end_to_end and 4x8 and 5s and not 15s and not 4x8_line and not 4x8_WH and not 4x32"
 left=$((END - $(date +%s)))
 echo "[t636] arm=$ARM host=$(hostname) commit=$have $(date -u '+%F %T') UTC" | tee run.log
 env | grep -E '^(MINIMAX|TT_|HF_|PYTHONPATH)' | sort >> run.log
 timeout --foreground -k 10 $((left - 5)) python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider \
-  --timeout=$((left - 15)) "$SEL" 2>&1 | tee -a run.log; prc=${PIPESTATUS[0]}
+  --timeout=$((left - 15)) "$SEL" -k "$K" 2>&1 | tee -a run.log; prc=${PIPESTATUS[0]}
 echo "[t636] arm $ARM rc=$prc" | tee -a run.log
 for mp4 in home/h3_turbo_artifacts/*.mp4; do [ -e "$mp4" ] && ffmpeg -loglevel error -y -ss 3 -i "$mp4" -frames:v 1 "${mp4%.mp4}_t3s.png"; done
 md5sum home/h3_turbo_artifacts/*.mp4 2>/dev/null | tee -a run.log
