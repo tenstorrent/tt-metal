@@ -196,16 +196,79 @@ class SlotTable:
         return torch.where(active & self.live, self.position, torch.tensor(SKIP))
 
 
+# Field offsets of a DecodePack, in 32-bit elements: 128 bytes, so every field's slice starts at an aligned address.
+PACK_ALIGN = 32
+# The command queue of the traced decode: its replays and the writes of its inputs. A write on the queue of a replay
+# waits for the programs enqueued before it (buffer dispatch waits for the queue's completed-workers count first).
+DECODE_CQ = 0
+
+
+def bits32(values):
+    """Host values -> int32 with the same 32 bits: fp32 viewed as int32 (the device bitcasts it back), integers
+    truncated to 32 bits (SKIP and SENTINEL become -1: the same bits)."""
+    values = torch.as_tensor(values)
+    if values.dtype == torch.float32:
+        return values.view(torch.int32)
+    assert not values.is_floating_point(), f"pack fp32 or integers, got {values.dtype}"
+    return values.to(torch.int64).to(torch.int32)
+
+
+class DecodePack:
+    """The per-chip inputs of a decode step packed into one uint32 row [1, 1, 1, width] per chip: one host-to-device
+    write per step instead of one per input. Every field is a run of 32-bit values (integers, or fp32 bit patterns)
+    at an aligned offset; the device slices it out (field) and converts it (to_layout, bitcast) inside the step, so a
+    traced decode replays the unpacking at device speed. widths: {name: values per chip}, in pack order."""
+
+    def __init__(self, widths):
+        self.fields = {}
+        offset = 0
+        for name, width in widths.items():
+            assert width > 0, f"field {name} of width {width}"
+            self.fields[name] = (offset, width)
+            offset += -(-width // PACK_ALIGN) * PACK_ALIGN
+        self.width = offset
+
+    def host(self, values):
+        """values {name: [rows, cols, width] (anything bits32 takes)}, every field -> int32 [rows, cols, 1, width]."""
+        assert set(values) == set(self.fields), f"pack fields {sorted(values)}, layout {sorted(self.fields)}"
+        rows, cols = next(iter(values.values())).shape[:2]
+        out = torch.zeros(rows, cols, 1, self.width, dtype=torch.int32)
+        for name, (offset, width) in self.fields.items():
+            v = bits32(values[name])
+            assert tuple(v.shape) == (rows, cols, width), f"field {name}: {tuple(v.shape)}, wants {(rows, cols, width)}"
+            out[:, :, 0, offset : offset + width] = v
+        return out
+
+    def host_tensor(self, mesh, values):
+        """The packed host tensor (no device): chip (r, c) gets row [r, c]. Written into the step's packed device
+        tensor with copy_host_to_device_tensor (SlotDecodeInputs.write)."""
+        rows, cols = mesh.shape
+        return ttnn.from_torch(
+            self.host(values),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=(rows, cols), dims=(0, 1)),
+        )
+
+    def field(self, packed, name):
+        """Device: the field's values, uint32 ROW_MAJOR [1, 1, 1, width] per chip (a new tensor)."""
+        offset, width = self.fields[name]
+        return ttnn.slice(packed, (0, 0, 0, offset), (1, 1, 1, offset + width))
+
+
 class SlotDecodeInputs:
-    """The device inputs of one decode step of the slots (Qwen38FlashNextModel.decode_inputs): token ids, each chip's
-    RoPE and KV row, the QSA indexer inputs (qsa) and the users' PLE n-gram embeddings. Eager decode builds them per
-    step; a traced decode keeps one set and writes every step's values into the same tensors (put), so the trace
-    keeps reading them where it was captured. tokens / positions / active: the step's host view."""
+    """The device inputs of one decode step of the slots (Qwen38FlashNextModel.decode_inputs): the packed per-chip
+    inputs ("packed", DecodePack: token ids, KV rows, RoPE positions, QSA indexer inputs, which users take the step,
+    the users' PLE n-gram embeddings). The step unpacks them on device (Qwen38FlashNextModel.decode_slots_device).
+    Eager decode builds a set per step; a traced decode keeps one and writes every step's values into the same tensors
+    (write), so the trace keeps reading them where it was captured. tokens / positions / active: the step's host view;
+    width: its QSA block columns; writes: host-to-device writes made into these tensors."""
 
     def __init__(self):
         self.tensors = {}
-        self.qsa = None
         self.tokens = self.positions = self.active = None
+        self.width = None
+        self.writes = 0
 
     def __getattr__(self, name):
         tensors = self.__dict__.get("tensors", {})
@@ -213,19 +276,18 @@ class SlotDecodeInputs:
             return tensors[name]
         raise AttributeError(name)
 
-    def put(self, name, make):
-        """make() -> the new device value of `name`, copied into the existing tensor when there is one."""
-        t = make()
-        if name in self.tensors:
-            ttnn.copy(t, self.tensors[name])
-            ttnn.deallocate(t)
+    def write(self, mesh, name, host):
+        """host: a host tensor (mesh-mapped) -> the device tensor `name`: allocated on the first write, then written in
+        place (copy_host_to_device_tensor: no allocation and no device op, so a trace keeps reading it). Both on
+        DECODE_CQ, the queue the decode trace replays on, so a write lands after the replays enqueued before it."""
+        self.writes += 1
+        t = self.tensors.get(name)
+        if t is None:
+            self.tensors[name] = ttnn.to_device(host, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG, queue_id=DECODE_CQ)
         else:
-            self.tensors[name] = t
+            ttnn.copy_host_to_device_tensor(host, t, cq_id=DECODE_CQ)
 
     def free(self):
         for t in self.tensors.values():
             ttnn.deallocate(t)
         self.tensors = {}
-        if self.qsa is not None:
-            self.qsa.free()
-            self.qsa = None

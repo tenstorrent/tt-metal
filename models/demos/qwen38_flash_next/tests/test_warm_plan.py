@@ -285,7 +285,8 @@ class FakeModel:
         pass
 
     def decode_inputs(self, tokens, active, inputs, width):
-        inputs.put("tokens", lambda: self._tensor(f"tokens {width}"))
+        if "packed" not in inputs.tensors:  # allocated on the first write, then written in place
+            inputs.tensors["packed"] = self._tensor(f"packed {width}")
 
     def decode_slots_device(self, inputs):
         self.steps += 1

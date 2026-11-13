@@ -5,8 +5,9 @@
 A decode step is the same ops on fixed tensors (Qwen38FlashNextModel.decode_slots_device) for a given QSA width
 (slot_attention.decode_width: the block columns the indexer scores, a power of two that grows with the longest
 context). One trace is captured per width, all of them at once (capture_all: at startup through warm_up, or on the
-first step), and replayed for every later step at that width; before a replay the step's inputs (token ids, RoPE, KV
-rows, QSA indexer inputs, PLE n-gram embeddings) are written into the trace's input tensors. Everything a step reads or
+first step), and replayed for every later step at that width; before a replay the step's inputs (the packed per-chip
+inputs and the PLE n-gram embeddings, Qwen38FlashNextModel.decode_inputs) are written from the host into the trace's
+input tensors, and the trace unpacks them on device. Everything a step reads or
 updates (KV and block caches, GDN state, PLE conv history, the indexer's running block sum) stays at one device address
 across prefills and decode steps, so a prefill between two replays needs no new capture, and a decode whose context
 crosses into a wider QSA width replays that width's trace.
@@ -27,7 +28,7 @@ from loguru import logger
 
 import ttnn
 from models.demos.qwen38_flash_next.tt.run_config import trace_region_size
-from models.demos.qwen38_flash_next.tt.slots import SlotDecodeInputs
+from models.demos.qwen38_flash_next.tt.slots import DECODE_CQ, SlotDecodeInputs
 
 # Device memory reserved for the captured traces when the mesh opens: the traces of every QSA width (capture_all checks
 # the room left before each capture; the bytes of each trace are in SlotDecodeTrace.trace_bytes). The size and why it
@@ -76,7 +77,7 @@ class SlotDecodeTrace:
             self.capture_all()
         trace_id, inputs, logits = self.traces[width]
         model.decode_inputs(tokens, active, inputs=inputs, width=width)
-        ttnn.execute_trace(model.mesh, trace_id, cq_id=0, blocking=False)
+        ttnn.execute_trace(model.mesh, trace_id, cq_id=DECODE_CQ, blocking=False)
         out = model._logits_host(logits)  # waits for the replay
         model.slots.position[active] += 1
         self.replays[width] = self.replays.get(width, 0) + 1
@@ -112,8 +113,7 @@ class SlotDecodeTrace:
             saved = self._save_state()
             try:
                 for w in widths:
-                    model.decode_inputs(tokens, idle, inputs=inputs[w], width=w)  # allocates the trace's inputs
-                    # Every replay copies its inputs into them: run (compile) those copies now, before any trace.
+                    # Allocates the trace's inputs; a replay writes into them from the host (no program to compile).
                     model.decode_inputs(tokens, idle, inputs=inputs[w], width=w)
                 for w in widths:
                     warm = model.decode_slots_device(inputs[w])  # compiles every program of the step
@@ -151,13 +151,13 @@ class SlotDecodeTrace:
         its id never reaches self.traces, so release() would not see it."""
         model = self.model
         before = self._trace_region()[0]
-        trace_id = ttnn.begin_trace_capture(model.mesh, cq_id=0)
+        trace_id = ttnn.begin_trace_capture(model.mesh, cq_id=DECODE_CQ)
         logits = None
         try:
             try:
                 logits = model.decode_slots_device(inputs)
             finally:
-                ttnn.end_trace_capture(model.mesh, trace_id, cq_id=0)
+                ttnn.end_trace_capture(model.mesh, trace_id, cq_id=DECODE_CQ)
         except BaseException as err:
             self._release_quietly(trace_id, f"the failed capture of QSA width {width}")
             if logits is not None:  # the step ran but its trace did not end

@@ -309,19 +309,25 @@ class Qwen38FlashNextDecoderLayer:
     def decode_ngram(self, ids, active):
         """The n-gram embeddings of one decode token per user -> [1, 1, users, E] per mesh row (user u's in row u).
         ids int [rows, users]; active bool [rows, users]: only these users' n-gram contexts advance."""
+        return ttnn.to_device(self.decode_ngram_host(ids, active), self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    def decode_ngram_values(self, ids, active):
+        """The n-gram embeddings of one decode token per user as host values -> bf16 [rows, users, E] (user u's in
+        column u); only the active users' n-gram contexts advance."""
         embs = []
         for c, state in enumerate(self.ple_states):
             emb, context = self.ngram.forward_host(ids[:, c : c + 1], previous_context=state.token_context)
             step = torch.as_tensor(active[:, c], dtype=torch.bool)
             state.token_context[step] = context[step].to(torch.long)
             embs.append(emb)  # [rows, 1, E]
-        host = torch.cat(embs, dim=1)[:, None]  # [rows, 1, users, E]
+        return torch.cat(embs, dim=1).to(torch.bfloat16)
+
+    def decode_ngram_host(self, ids, active):
+        """decode_ngram as a host tensor (mesh-mapped, TILE)."""
         return ttnn.from_torch(
-            host.contiguous(),
+            self.decode_ngram_values(ids, active)[:, None].contiguous(),  # [rows, 1, users, E]
             dtype=self.ngram.dtype if self.ngram.dtype is not None else ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
-            device=self.mesh,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, dims=(0, None), mesh_shape=tuple(self.mesh.shape)),
         )
 
