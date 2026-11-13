@@ -21,7 +21,7 @@ for i in $(seq 1 240); do [ -e $BRC ] && break; sleep 30; done
 echo "stage done commit=$(cat $R/T636_COMMIT)" >> $CHAIN_LOG
 for m in ${CHAIN_MODES:-on off}; do
   ok=0
-  for t in 1 2 3; do
+  for t in $(seq 1 ${CHAIN_TRIES:-3}); do  # preemption past 600 s while another job waits: retry
     if chain_job ${CHAIN_ROUND:+$CHAIN_ROUND.}$m.$t $SUB "$D/spec-$m.txt"; then ok=1; break; fi
   done
   echo "$m ok=$ok job=$CHAIN_JOB_ID status=$CHAIN_JOB_STATUS exit=$CHAIN_JOB_EXIT" >> $D/chain636.results

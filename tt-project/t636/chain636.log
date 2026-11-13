@@ -1,0 +1,80 @@
+2026-11-13 07:54:02.818 | DEBUG    | ttnn:<module>:45 - Initial ttnn.CONFIG:
+Config{cache_path=/home/smarton/.cache/ttnn,model_cache_path=/home/smarton/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_graph_python_stack_traces=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,strict_ccl_topology=false,verify_replicated_shards_on_dump=true,std::nullopt}
+2026-11-13 07:54:04.140 | INFO     | models.tt_dit.tests.conftest:<module>:196 - Setting torch num_threads to 64
+============================= test session starts ==============================
+platform linux -- Python 3.10.19, pytest-9.0.3, pluggy-1.7.0 -- /home/smarton/fasth3/tt-metal/python_env/bin/python
+benchmark: 5.2.3 (defaults: timer=time.perf_counter disable_gc=False min_rounds=5 min_time=0.000005 max_time=1.0 calibration_precision=10 warmup=False warmup_iterations=100000)
+rootdir: /home/smarton/fasth3/tt-metal/tt-project/worktrees/t636
+configfile: pytest.ini
+plugins: split-0.11.0, cov-7.0.0, anyio-4.15.1, repeat-0.9.4, timeout-2.4.0, dash-2.15.0, github-actions-annotate-failures-0.3.0, benchmark-5.2.3
+timeout: 300.0s
+timeout method: signal
+timeout func_only: False
+collecting ... 2026-11-13 07:54:04.193 | WARNING  | tt_py_test_utils_common.perf.benchmarking_utils:<module>:19 - Skipping import of pydantic_models for benchmarking since not running in CI environment
+ERROR: not found: /home/smarton/fasth3/tt-metal/tt-project/worktrees/t636/models/tt_dit/tests/models/minimax_h3/test_pipeline_turbo_minimax_h3.py::test_turbo_end_to_end
+(no match in any of [<Module test_pipeline_turbo_minimax_h3.py>])
+
+collected 0 items
+
+- generated xml file: /home/smarton/fasth3/tt-metal/tt-project/worktrees/t636/generated/test_reports/most_recent_tests.xml -
+========================= no tests collected in 0.23s ==========================
+collect failed
+2026-11-13 07:55:30.616 | DEBUG    | ttnn:<module>:45 - Initial ttnn.CONFIG:
+Config{cache_path=/home/smarton/.cache/ttnn,model_cache_path=/home/smarton/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_graph_python_stack_traces=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,strict_ccl_topology=false,verify_replicated_shards_on_dump=true,std::nullopt}
+2026-11-13 07:55:31.619 | INFO     | models.tt_dit.tests.conftest:<module>:196 - Setting torch num_threads to 64
+============================= test session starts ==============================
+platform linux -- Python 3.10.19, pytest-9.0.3, pluggy-1.7.0 -- /home/smarton/fasth3/tt-metal/python_env/bin/python
+benchmark: 5.2.3 (defaults: timer=time.perf_counter disable_gc=False min_rounds=5 min_time=0.000005 max_time=1.0 calibration_precision=10 warmup=False warmup_iterations=100000)
+rootdir: /home/smarton/fasth3/tt-metal/tt-project/worktrees/t636
+configfile: pytest.ini
+plugins: split-0.11.0, cov-7.0.0, anyio-4.15.1, repeat-0.9.4, timeout-2.4.0, dash-2.15.0, github-actions-annotate-failures-0.3.0, benchmark-5.2.3
+timeout: 300.0s
+timeout method: signal
+timeout func_only: False
+collecting ... 2026-11-13 07:55:31.827 | WARNING  | tt_py_test_utils_common.perf.benchmarking_utils:<module>:19 - Skipping import of pydantic_models for benchmarking since not running in CI environment
+collected 1 item
+
+<Dir t636>
+  <Dir models>
+    <Dir tt_dit>
+      <Dir tests>
+        <Dir models>
+          <Dir minimax_h3>
+            <Module test_pipeline_turbo_minimax_h3.py>
+              End-to-end generation under a lightx2v MiniMax-H3-Turbo (or HyperFlow) adapter at its own working point.
+              
+              Env: MINIMAX_H3_TURBO_LORA_PATH (required), MINIMAX_H3_TURBO_KEYFRAME (fl2va), MINIMAX_H3_TURBO_TASK
+              (fl2va|t2va|ref2va), MINIMAX_H3_TURBO_POINT (768p|544p|hyperflow), MINIMAX_H3_TURBO_NFE (4|8).
+              
+              Scale is ``__metadata__["alpha"] / rank`` (0.0625 for Turbo), resolved by the loader; 1.0 would be 16x too
+              strong yet still produce video. 768p was distilled at video shift 6, 544p and HyperFlow at 12 (audio 3).
+              Quality is recorded, not gated.
+              <Function test_turbo_end_to_end[NOTSET-4x8-5s]>
+
+- generated xml file: /home/smarton/fasth3/tt-metal/tt-project/worktrees/t636/generated/test_reports/most_recent_tests.xml -
+========================== 1 test collected in 0.07s ===========================
+stage done commit=963d3377f9a497af61a869aedaf1ff1be9c799fd
+[chain] 2026-11-13 07:55:35 on.1: submitted job 441
+[chain] 2026-11-13 08:04:07 on.1: job 441 ended: status failed exit 4
+[chain] 2026-11-13 08:04:09 on.2: submitted job 444
+[chain] 2026-11-13 08:14:41 on.2: job 444 ended: status failed exit 4
+[chain] 2026-11-13 08:14:43 on.3: submitted job 447
+[chain] 2026-11-13 08:24:44 on.3: job 447 ended: status failed exit 4
+stage done commit=963d3377f9a497af61a869aedaf1ff1be9c799fd
+[chain] 2026-11-13 08:26:47 r2.on.1: submitted job 450
+[chain] 2026-11-13 08:45:50 r2.on.1: job 450 ended: status preempted exit 143
+[chain] 2026-11-13 08:45:50 r2.on.2: submit refused (try 1): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-13 08:50:53 r2.on.2: submitted job 457
+[chain] 2026-11-13 09:09:27 r2.on.2: job 457 ended: status preempted exit 143
+[chain] 2026-11-13 09:09:27 r2.on.3: submit refused (try 1): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-13 09:14:29 r2.on.3: submit refused (try 2): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 09:19:30 r2.on.3: submit refused (try 3): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 09:24:32 r2.on.3: submit refused (try 4): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 09:29:33 r2.on.3: submit refused (try 5): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 09:34:34 r2.on.3: submit refused (try 6): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 09:39:37 r2.on.3: submit refused (try 7): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 09:44:38 r2.on.3: submit refused (try 8): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 09:49:40 r2.on.3: submitted job 475
+[chain] 2026-11-13 10:09:44 r2.on.3: job 475 ended: status preempted exit 143
+stage done commit=963d3377f9a497af61a869aedaf1ff1be9c799fd
+[chain] 2026-11-13 10:11:31 r3.on.1: submit refused (try 1): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
