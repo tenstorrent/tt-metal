@@ -21,8 +21,8 @@ unset TT_DIT_CACHE_DIR LTX_FUSE_GATE_ON_DEVICE LTX_QUANT LTX_QUANT_ACTIVATIONS L
   LTX_TRACED LTX_ITER_ENV NO_PROMPT SEED RUN_WARMUP PROMPT OUTPUT_PATH LTX_E2E_SEEDS LTX_E2E_AB_ENV LTX_E2E_EXTRA_REPLAYS \
   LTX_FRESH_PROMPTS NUM_FRAMES HEIGHT WIDTH FPS LTX_DUMP_FRAMES LTX_YUV_EXPORT LTX_ASYNC_EXPORT LTX25_DIFFVAE \
   LTX_VAE_FUSE_RESIDUAL LTX_VAE_FOLD_D2S LTX_FUSE_YUV_OUTPUT LTX_VAE_FUSE_UNPATCH LTX_VAE_T2_BLOCKINGS LTX_AUDIO_OVERLAP
-# Persistent weight cache shared by all modes (the flags change only the forward path; the VAE key carries the blocking hash).
-export TT_DIT_CACHE_DIR=$R/cache; mkdir -p $TT_DIT_CACHE_DIR
+# No TT_DIT_CACHE_DIR: on ltx-rt a cache miss publishes after fold_gate_on_device released the unfused
+# Q/QKV and gate weights (attention_ltx.py:688-691, cache.py:224), so the save fails "parameter has no data".
 OFF="LTX_VAE_FUSE_RESIDUAL=0 LTX_VAE_FOLD_D2S=0 LTX_FUSE_YUV_OUTPUT=0 LTX_VAE_FUSE_UNPATCH=0 LTX_VAE_T2_BLOCKINGS=0 LTX_AUDIO_OVERLAP=0"
 L25=/home/smarton/fasth3/data/ltx25
 T=$W/models/tt_dit/tests/models/ltx/test_pipeline_ltx_distilled.py
