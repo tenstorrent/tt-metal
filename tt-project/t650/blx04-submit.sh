@@ -11,7 +11,9 @@ WD=$(get WORKDIR); ENV=$(get ENV); TO=$(get TIMEOUT); CMD=$(get CMD); NEEDS=$(ge
 [ "$TO" -le 1800 ] || { echo "TIMEOUT $TO over 1800"; exit 2; }
 [ "$TO" -le 600 ] || export LINT_CAP=$TO  # e2e jobs reserve up to 1800 s so a waiting preemptable job cannot cut them at ~666 s (jobs 467, 475)
 [ -e $P/state/user-backup-done ] || { echo "device work stopped (user #360): no state/user-backup-done"; exit 75; }
-[ "${TTP_NO_DEVICE:-0}" != 1 ] || { echo "TTP_NO_DEVICE=1: this task holds no device"; exit 75; }
+# t650: no TTP_NO_DEVICE refusal. Task #650 was queued without a device resource, but its spec orders these blx04
+# broker jobs (user #583/#576 exception). Device access still goes only through `ttp lock blx04-device` (refused on a
+# held or paused device) and the broker below.
 $R/bin/fasth3-box-health blx04
 if tt-device-mcp status 2>&1 | sed -n '/^RUNNING/,/^RECENT/p' | grep -q 'fasth3/'; then
   echo "a FastH3 job is already running or queued on blx04"; exit 75
