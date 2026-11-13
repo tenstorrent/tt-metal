@@ -4,3 +4,9 @@
 - Build: state/runs/2456/build636.log/.rc. Chain: tt-project/t636/chain636.sh (detached chain636 in run 2456) -> chain636.done, chain636.results, compare636.txt.
 - Outputs: /home/smarton/fasth3/data/t636/out_{on,off}/home/h3_turbo_artifacts/*.mp4 (+ _t3s.png).
 - Next: read compare636.txt, view the still, run ttp checks with the CPU test id, ttp push --own --detach.
+## Run 2464 (2026-11-13 00:10 PST)
+- chain rc=8 in run 2456: wrong test id; real id test_turbo_end_to_end[NOTSET-4x8-5s] (bf741989bc1). Build rc 0.
+- Relaunched chain636 (run 2464): blx04 job 441 (on arm) queued, preemptable.
+- ttp checks: 4/4 pass on 963d3377f9a (state/runs/2464/checks.log), after harness fixes 0cff07f5 + b25db766
+  (ltx-unit/ref checks: unit dir on PYTHONPATH; tree ttnn.comparison for child interpreters) — base ltx-rt 3528cdce107 failed them, not our change.
+- Next: on chain end read t636/compare636.txt + chain636.results, view out_on still, then ttp push --own --detach.
