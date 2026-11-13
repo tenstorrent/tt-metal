@@ -12,6 +12,7 @@ WD=$(get WORKDIR); ENV=$(get ENV); TO=$(get TIMEOUT); CMD=$(get CMD); NEEDS=$(ge
 [ "$TO" -le 600 ] || export LINT_CAP=$TO  # e2e jobs reserve up to 1800 s so a waiting preemptable job cannot cut them at ~666 s (jobs 467, 475)
 [ -e $P/state/user-backup-done ] || { echo "device work stopped (user #360): no state/user-backup-done"; exit 75; }
 [ "${TTP_NO_DEVICE:-0}" != 1 ] || { echo "TTP_NO_DEVICE=1: this task holds no device"; exit 75; }
+echo "held (coordinator 2026-11-13 14:40 PST): H3 e2e jobs run past the broker hard limit MAX_TIMEOUT_SEC 1500 and were killed mid-run (jobs 637, 649; chip 13 lost after 649). Remove this line only once each job ends well under 1500 s."; exit 75
 $R/bin/fasth3-box-health blx04
 if tt-device-mcp status 2>&1 | sed -n '/^RUNNING/,/^RECENT/p' | grep -q 'fasth3/'; then
   echo "a FastH3 job is already running or queued on blx04"; exit 75
