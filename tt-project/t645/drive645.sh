@@ -9,10 +9,12 @@ trap 'rc=$?; echo $rc > "$M"; echo "[drive645] $(date "+%F %T %Z") exit $rc"' EX
 step() { echo "[drive645] $(date '+%F %T %Z') $*"; }
 cd $W
 step "submodules"
-ionice -c3 git -c submodule.tt_metal/third_party/tracy.url=https://github.com/tenstorrent-metal/tracy.git \
-  -c submodule.tt_metal/third_party/umd.url=https://github.com/tenstorrent/tt-umd.git \
-  -c submodule.tt_metal/third_party/tt-cluster-descriptors.url=https://github.com/tenstorrent/tt-cluster-descriptors.git \
-  submodule update --init --recursive --jobs 8
+# Clone the submodules from the root checkout's module repos (local, fast); GitHub's umd clone stalled (run 2514).
+U=/home/smarton/fasth3/tt-metal/.git/modules/tt_metal/third_party
+ionice -c3 git -c protocol.file.allow=always -c submodule.tt_metal/third_party/tracy.url=$U/tracy \
+  -c submodule.tt_metal/third_party/umd.url=$U/umd \
+  -c submodule.tt_metal/third_party/tt-cluster-descriptors.url=$U/tt-cluster-descriptors \
+  submodule update --init --recursive --jobs 3
 step "build"
 ionice -c3 ./build_metal.sh --enable-ccache
 step "build rc 0"
