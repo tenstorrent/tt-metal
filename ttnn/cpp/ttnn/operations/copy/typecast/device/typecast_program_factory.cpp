@@ -131,8 +131,7 @@ ttnn::device_operation::ProgramArtifacts TypecastProgramFactory::create_program_
     const TensorParamName OUTPUT{"output"};
     const KernelSpecName READER{"reader"};
     const KernelSpecName WRITER{"writer"};
-    const KernelSpecName COMPUTE_GROUP_1{"compute_group_1"};
-    const KernelSpecName COMPUTE_GROUP_2{"compute_group_2"};
+    const KernelSpecName COMPUTE{"compute"};
 
     constexpr uint32_t num_input_pages = 2;
     constexpr uint32_t num_output_pages = 2;
@@ -180,41 +179,35 @@ ttnn::device_operation::ProgramArtifacts TypecastProgramFactory::create_program_
         .hw_config = ttnn::create_writer_datamovement_config(),
     };
 
-    const auto make_compute = [&](const KernelSpecName& id, uint32_t per_core_block_cnt) {
-        return KernelSpec{
-            .unique_id = id,
-            .source = kComputeSource,
-            .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
-            .dfb_bindings =
-                {DFBBinding{.dfb_spec_name = IN_DFB, .accessor_name = "in", .endpoint_type = DFBEndpointType::CONSUMER},
-                 DFBBinding{
-                     .dfb_spec_name = OUT_DFB, .accessor_name = "out", .endpoint_type = DFBEndpointType::PRODUCER}},
-            .compile_time_args =
-                {{"per_core_block_cnt", per_core_block_cnt},
-                 {"per_core_block_dim", entries_per_page},
-                 {"in_data_format",
-                  typecast_kernel_data_format(
-                      datatype_to_dataformat_converter(input.dtype()), input.device()->arch() == tt::ARCH::QUASAR)},
-                 {"out_data_format",
-                  typecast_kernel_data_format(
-                      datatype_to_dataformat_converter(output.dtype()), input.device()->arch() == tt::ARCH::QUASAR)}},
-            .hw_config =
-                make_compute_config(device->arch(), args, make_unpack_modes(args, IN_DFB, cb_data_format_input)),
-        };
+    // One compute kernel for both core groups. The item count per core is a
+    // runtime arg, so the groups differ only in their runtime args and the
+    // binary does not depend on the tensor size.
+    const KernelSpec compute{
+        .unique_id = COMPUTE,
+        .source = kComputeSource,
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings =
+            {DFBBinding{.dfb_spec_name = IN_DFB, .accessor_name = "in", .endpoint_type = DFBEndpointType::CONSUMER},
+             DFBBinding{.dfb_spec_name = OUT_DFB, .accessor_name = "out", .endpoint_type = DFBEndpointType::PRODUCER}},
+        .compile_time_args =
+            {{"per_core_block_dim", entries_per_page},
+             {"in_data_format",
+              typecast_kernel_data_format(
+                  datatype_to_dataformat_converter(input.dtype()), input.device()->arch() == tt::ARCH::QUASAR)},
+             {"out_data_format",
+              typecast_kernel_data_format(
+                  datatype_to_dataformat_converter(output.dtype()), input.device()->arch() == tt::ARCH::QUASAR)}},
+        .runtime_arg_schema = {.runtime_arg_names = {"per_core_block_cnt"}},
+        .hw_config = make_compute_config(device->arch(), args, make_unpack_modes(args, IN_DFB, cb_data_format_input)),
     };
 
-    // One KernelSpec per legacy compute KernelDescriptor: the per-group item count stays a
-    // compile-time arg, so the work-split multiplicity is preserved.
-    Group<KernelSpec> kernels = {reader, writer};
+    Group<KernelSpec> kernels = {reader, writer, compute};
     Group<WorkUnitSpec> work_units;
-    kernels.push_back(make_compute(COMPUTE_GROUP_1, num_items_per_core_group_1));
-    work_units.push_back(WorkUnitSpec{
-        .name = "typecast_group_1", .kernels = {READER, WRITER, COMPUTE_GROUP_1}, .target_nodes = core_group_1});
-    const bool has_group_2 = !core_group_2.ranges().empty();
-    if (has_group_2) {
-        kernels.push_back(make_compute(COMPUTE_GROUP_2, num_items_per_core_group_2));
+    work_units.push_back(
+        WorkUnitSpec{.name = "typecast_group_1", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = core_group_1});
+    if (!core_group_2.ranges().empty()) {
         work_units.push_back(WorkUnitSpec{
-            .name = "typecast_group_2", .kernels = {READER, WRITER, COMPUTE_GROUP_2}, .target_nodes = core_group_2});
+            .name = "typecast_group_2", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = core_group_2});
     }
 
     // Convert CoreRangeSet to vector of cores in the correct order
@@ -223,6 +216,7 @@ ttnn::device_operation::ProgramArtifacts TypecastProgramFactory::create_program_
 
     KernelRunArgs reader_run_args{.kernel = READER};
     KernelRunArgs writer_run_args{.kernel = WRITER};
+    KernelRunArgs compute_run_args{.kernel = COMPUTE};
     uint32_t num_items_written = 0;
     for (const auto& core : cores_vec) {
         uint32_t num_items_per_core = 0;
@@ -242,6 +236,7 @@ ttnn::device_operation::ProgramArtifacts TypecastProgramFactory::create_program_
             writer_run_args.runtime_arg_values,
             core,
             {{"num_pages", num_items_per_core}, {"start_id", num_items_written}});
+        AddRuntimeArgsForNode(compute_run_args.runtime_arg_values, core, {{"per_core_block_cnt", num_items_per_core}});
         num_items_written += num_items_per_core;
     }
 
@@ -253,9 +248,8 @@ ttnn::device_operation::ProgramArtifacts TypecastProgramFactory::create_program_
         .work_units = std::move(work_units),
     };
 
-    // The compute kernels have no runtime args, so they need no KernelRunArgs entry.
     ProgramRunArgs run_args;
-    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args)};
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args), std::move(compute_run_args)};
     run_args.tensor_args = {{INPUT, input.mesh_tensor()}, {OUTPUT, output.mesh_tensor()}};
 
     return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
@@ -355,25 +349,27 @@ ttnn::device_operation::ProgramArtifacts TypecastSubgridProgramFactory::create_p
             {DFBBinding{.dfb_spec_name = IN_DFB, .accessor_name = "in", .endpoint_type = DFBEndpointType::CONSUMER},
              DFBBinding{.dfb_spec_name = OUT_DFB, .accessor_name = "out", .endpoint_type = DFBEndpointType::PRODUCER}},
         .compile_time_args =
-            {{"per_core_block_cnt", static_cast<uint32_t>(ntiles_per_core)},
-             {"per_core_block_dim", 1u},
+            {{"per_core_block_dim", 1u},
              {"in_data_format",
               typecast_kernel_data_format(
                   datatype_to_dataformat_converter(input.dtype()), input.device()->arch() == tt::ARCH::QUASAR)},
              {"out_data_format",
               typecast_kernel_data_format(
                   datatype_to_dataformat_converter(output.dtype()), input.device()->arch() == tt::ARCH::QUASAR)}},
+        .runtime_arg_schema = {.runtime_arg_names = {"per_core_block_cnt"}},
         .hw_config = make_compute_config(device->arch(), args, make_unpack_modes(args, IN_DFB, cb_data_format)),
     };
 
     KernelRunArgs reader_run_args{.kernel = READER};
     KernelRunArgs writer_run_args{.kernel = WRITER};
+    KernelRunArgs compute_run_args{.kernel = COMPUTE};
     uint32_t tile_start_id = 0;
     for (auto core : cores) {
         AddRuntimeArgsForNode(
             reader_run_args.runtime_arg_values, core, {{"num_pages", ntiles_per_core}, {"start_id", tile_start_id}});
         AddRuntimeArgsForNode(
             writer_run_args.runtime_arg_values, core, {{"num_pages", ntiles_per_core}, {"start_id", tile_start_id}});
+        AddRuntimeArgsForNode(compute_run_args.runtime_arg_values, core, {{"per_core_block_cnt", ntiles_per_core}});
         tile_start_id += ntiles_per_core;
     }
 
@@ -387,7 +383,7 @@ ttnn::device_operation::ProgramArtifacts TypecastSubgridProgramFactory::create_p
     };
 
     ProgramRunArgs run_args;
-    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args)};
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args), std::move(compute_run_args)};
     run_args.tensor_args = {{INPUT, input.mesh_tensor()}, {OUTPUT, output.mesh_tensor()}};
 
     return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
