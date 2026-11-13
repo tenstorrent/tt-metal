@@ -18,7 +18,7 @@ ionice -c3 ./build_metal.sh
 step "build rc 0"
 step "cpu tests"
 source /home/smarton/fasth3/tt-metal/python_env/bin/activate
-export TT_METAL_HOME=$W PYTHONPATH=$W LD_LIBRARY_PATH=$W/build_Release/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+export TT_METAL_HOME=$W PYTHONPATH=$W:$W/ttnn:$W/tools LD_LIBRARY_PATH=$W/build_Release/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 python -m pytest --rootdir=. --confcutdir=. -q -p no:cacheprovider \
   models/tt_dit/tests/models/ltx/test_conv3d_sweep_halo_cpu.py \
   models/tt_dit/tests/models/ltx/test_unpatch_yuv_layout.py \
