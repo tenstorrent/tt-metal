@@ -78,3 +78,42 @@ stage done commit=963d3377f9a497af61a869aedaf1ff1be9c799fd
 [chain] 2026-11-13 10:09:44 r2.on.3: job 475 ended: status preempted exit 143
 stage done commit=963d3377f9a497af61a869aedaf1ff1be9c799fd
 [chain] 2026-11-13 10:11:31 r3.on.1: submit refused (try 1): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-13 10:16:32 r3.on.1: submit refused (try 2): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 10:21:33 r3.on.1: submit refused (try 3): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-13 10:26:34 r3.on.1: submit refused (try 4): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 10:31:35 r3.on.1: submit refused (try 5): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 10:36:37 r3.on.1: submit refused (try 6): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 10:41:39 r3.on.1: submit refused (try 7): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 10:46:39 r3.on.1: submit refused (try 8): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-13 10:51:40 r3.on.1: submit refused (try 9): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 10:56:40 r3.on.1: submit refused (try 10): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-13 11:01:42 r3.on.1: submit refused (try 11): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 11:06:43 r3.on.1: submit refused (try 12): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 11:11:43 r3.on.1: submit refused (try 13): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-13 11:16:45 r3.on.1: submit refused (try 14): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 11:21:46 r3.on.1: submit refused (try 15): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 11:26:46 r3.on.1: submit refused (try 16): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-13 11:31:48 r3.on.1: submit refused (try 17): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 11:36:49 r3.on.1: submit refused (try 18): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 11:41:51 r3.on.1: submit refused (try 19): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 11:46:53 r3.on.1: submitted job 504
+[chain] 2026-11-13 12:22:28 r3.on.1: job 504 ended: status preempted exit 143
+[chain] 2026-11-13 12:22:29 r3.on.2: submit refused (try 1): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-13 12:27:30 r3.on.2: submit refused (try 2): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 12:32:32 r3.on.2: submit refused (try 3): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 12:37:34 r3.on.2: submitted job 514
+[chain] 2026-11-13 13:08:09 r3.on.2: job 514 ended: status completed exit 0
+[chain] 2026-11-13 13:08:11 r3.off.1: submit refused (try 1): blx04: broker up, device not held waiting for #641's chain634 (o50 priority) 
+[chain] 2026-11-13 13:13:12 r3.off.1: submit refused (try 2): blx04: broker up, device not held waiting for #641's chain634 (o50 priority) 
+[chain] 2026-11-13 13:18:14 r3.off.1: submit refused (try 3): blx04: broker up, device not held waiting for #641's chain634 (o50 priority) 
+[chain] 2026-11-13 13:23:16 r3.off.1: submit refused (try 4): blx04: broker up, device not held waiting for #641's chain634 (o50 priority) 
+[chain] 2026-11-13 13:28:17 r3.off.1: submit refused (try 5): blx04: broker up, device not held waiting for #641's chain634 (o50 priority) 
+[chain] 2026-11-13 13:33:17 r3.off.1: submit refused (try 6): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+stage done commit=963d3377f9a497af61a869aedaf1ff1be9c799fd
+[chain] 2026-11-13 13:44:00 r3.off.1: submit refused (try 1): blx04: broker up, device not held waiting for #641's chain634 (o50 priority) 
+[chain] 2026-11-13 13:49:02 r3.off.1: submit refused (try 2): blx04: broker up, device not held waiting for #641's chain634 (o50 priority) 
+[chain] 2026-11-13 13:54:04 r3.off.1: submit refused (try 3): blx04: broker up, device not held waiting for #641's chain634 (o50 priority) 
+[chain] 2026-11-13 13:59:05 r3.off.1: submit refused (try 4): blx04: broker up, device not held waiting for #641's chain634 (o50 priority) 
+[chain] 2026-11-13 14:04:05 r3.off.1: submit refused (try 5): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-13 14:09:08 r3.off.1: submitted job 537
+[chain] 2026-11-13 14:25:41 r3.off.1: job 537 ended: status completed exit 0

@@ -1,2 +1,4 @@
 on ok=0 job=447 status=failed exit=4
 on ok=0 job=475 status=preempted exit=143
+on ok=1 job=514 status=completed exit=0
+off ok=1 job=537 status=completed exit=0

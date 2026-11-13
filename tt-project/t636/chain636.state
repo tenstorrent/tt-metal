@@ -36,3 +36,76 @@ r2.on.3	job	475
 r2.on.3	end	475	preempted	143
 r3.on.1	pending
 r3.on.1	refused
+r3.on.1	pending
+r3.on.1	refused
+r3.on.1	pending
+r3.on.1	refused
+r3.on.1	pending
+r3.on.1	refused
+r3.on.1	pending
+r3.on.1	refused
+r3.on.1	pending
+r3.on.1	refused
+r3.on.1	pending
+r3.on.1	refused
+r3.on.1	pending
+r3.on.1	refused
+r3.on.1	pending
+r3.on.1	refused
+r3.on.1	pending
+r3.on.1	refused
+r3.on.1	pending
+r3.on.1	refused
+r3.on.1	pending
+r3.on.1	refused
+r3.on.1	pending
+r3.on.1	refused
+r3.on.1	pending
+r3.on.1	refused
+r3.on.1	pending
+r3.on.1	refused
+r3.on.1	pending
+r3.on.1	refused
+r3.on.1	pending
+r3.on.1	refused
+r3.on.1	pending
+r3.on.1	refused
+r3.on.1	pending
+r3.on.1	refused
+r3.on.1	pending
+r3.on.1	job	504
+r3.on.1	end	504	preempted	143
+r3.on.2	pending
+r3.on.2	refused
+r3.on.2	pending
+r3.on.2	refused
+r3.on.2	pending
+r3.on.2	refused
+r3.on.2	pending
+r3.on.2	job	514
+r3.on.2	end	514	completed	0
+r3.off.1	pending
+r3.off.1	refused
+r3.off.1	pending
+r3.off.1	refused
+r3.off.1	pending
+r3.off.1	refused
+r3.off.1	pending
+r3.off.1	refused
+r3.off.1	pending
+r3.off.1	refused
+r3.off.1	pending
+r3.off.1	refused
+r3.off.1	pending
+r3.off.1	refused
+r3.off.1	pending
+r3.off.1	refused
+r3.off.1	pending
+r3.off.1	refused
+r3.off.1	pending
+r3.off.1	refused
+r3.off.1	pending
+r3.off.1	refused
+r3.off.1	pending
+r3.off.1	job	537
+r3.off.1	end	537	completed	0
