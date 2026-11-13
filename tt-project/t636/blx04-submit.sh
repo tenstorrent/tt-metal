@@ -13,6 +13,8 @@ WD=$(get WORKDIR); ENV=$(get ENV); TO=$(get TIMEOUT); CMD=$(get CMD); NEEDS=$(ge
 [ -e $P/state/user-backup-done ] || { echo "device work stopped (user #360): no state/user-backup-done"; exit 75; }
 [ "${TTP_NO_DEVICE:-0}" != 1 ] || { echo "TTP_NO_DEVICE=1: this task holds no device"; exit 75; }
 $R/bin/fasth3-box-health blx04
+# o50 priority (coordinator 04:45 PST 11-13): #641's LTX chain goes first; t636 waits until it ends.
+if [ ! -e $P/t634/chain634.done ] && pgrep -f "t634/chain634.sh" >/dev/null; then echo "waiting for #641's chain634 (o50 priority)"; exit 75; fi
 if tt-device-mcp status 2>&1 | sed -n '/^RUNNING/,/^RECENT/p' | grep -q 'fasth3/'; then
   echo "a FastH3 job is already running or queued on blx04"; exit 75
 fi
