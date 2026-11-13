@@ -1,0 +1,8 @@
+ID=t650-e25s-fix
+TASK=t650
+CONFIG=t650-e25s-fix
+TIMEOUT=1400
+WORKDIR=/home/smarton/fasth3/data/t650
+ENV=/home/smarton/fasth3/tt-metal/tt-project/t634/env634.yaml
+CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t650/run650.sh e25s t650 e25s-fix
+NEEDS=/home/smarton/fasth3/data/t650/jit,/home/smarton/fasth3/data/ltx25/diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors,/home/smarton/fasth3/data/ltx25/vae/ltx-2.5-video-vae-conv-bf16.safetensors

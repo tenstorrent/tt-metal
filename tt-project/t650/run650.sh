@@ -11,7 +11,7 @@
 # No timing is reported or compared (user #335 pause); outputs: mp4 md5s and a still frame per mp4.
 set -o pipefail
 MODE=${1:?mode}; TREE=${2:?tree}; CELL=${3:-$MODE-$TREE}; R=/home/smarton/fasth3/data/t650; W=/home/smarton/fasth3/tt-metal/tt-project/worktrees/$TREE
-T0=$(date +%s); case $MODE in unit) B=585;; *) B=1785;; esac; END=$((T0 + ${T650_BUDGET:-$B}))
+T0=$(date +%s); case $MODE in unit) B=585;; *) B=1385;; esac; END=$((T0 + ${T650_BUDGET:-$B}))
 use=$(df --output=pcent /home | tail -1 | tr -dc 0-9); [ "$use" -le 85 ] || { echo "[t650] /home at ${use}%"; exit 5; }
 gb=$(timeout 120 du -sxBG /home/smarton/fasth3/data | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 700 ] || { echo "[t650] ~/fasth3/data ${gb}G"; exit 5; }
 want=$(cat $R/COMMIT_$TREE); have=$(git -C $W rev-parse HEAD)

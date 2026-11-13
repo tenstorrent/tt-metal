@@ -20,7 +20,7 @@ for item in ${CHAIN_CELLS:?cells}; do
 ID=t650-$cell
 TASK=t650
 CONFIG=t650-$cell
-TIMEOUT=1800
+TIMEOUT=1400
 WORKDIR=$R
 ENV=$P/t634/env634.yaml
 CMD=bash $D/run650.sh $mode $tree $cell
@@ -29,6 +29,8 @@ SPEC
   ok=0
   for t in 1 2 3; do
     if chain_job ${CHAIN_ROUND:+$CHAIN_ROUND.}$cell.$t $SUB "$spec"; then ok=1; break; fi
+    # safety (coordinator 14:40 PST): a device fault after one of our jobs (chip off the bus, failed reset, power-cycle) stops all device work, no retry
+    if [ -n "$CHAIN_JOB_ID" ] && cat "$(ls -t /var/log/tt-device-broker/*_"$CHAIN_JOB_ID".log 2>/dev/null | head -1)" 2>/dev/null | grep -qiE "fell off the|did NOT come back|power.cycle|did not close the device"; then echo "device fault after job $CHAIN_JOB_ID: stopping, no retry" >> $CHAIN_LOG; FAIL=$((FAIL + 1)); echo "$cell ok=0 job=$CHAIN_JOB_ID device-fault-stop" >> $D/chain650.results; exit 9; fi
     # a deterministic failure (not a contention stop) is not retried
     if grep -qE "Traceback|TT_FATAL|TT_THROW|FAILED|AssertionError" $R/out_$cell/run.log 2>/dev/null && ! grep -q "Timeout" $R/out_$cell/run.log; then break; fi
   done

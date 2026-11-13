@@ -19,7 +19,7 @@ if tt-device-mcp status 2>&1 | sed -n '/^RUNNING/,/^RECENT/p' | grep -q 'fasth3/
   echo "a FastH3 job is already running or queued on blx04"; exit 75
 fi
 $R/templates/device-lint.sh g15blx04 --workdir "$WD" --env "$ENV" --timeout "$TO" --needs "$NEEDS" "$TASK" $CMD
-out=$(cd "$WD" && ttp lock blx04-device -- tt-device-mcp run-bg --preemptable "$CMD" -w "$WD" -e "$ENV" -t "$TO" 2>&1)
+out=$(cd "$WD" && ttp lock blx04-device -- tt-device-mcp run-bg "$CMD" -w "$WD" -e "$ENV" -t "$TO" 2>&1)
 echo "$out"
 id=$(echo "$out" | grep -oE 'Job [0-9]+' | head -1 | tr -dc 0-9)
 [ -n "$id" ] || exit 1
