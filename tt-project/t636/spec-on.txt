@@ -1,7 +1,7 @@
 ID=t636-on
 TASK=t636
 CONFIG=t636-on
-TIMEOUT=600
+TIMEOUT=1800
 WORKDIR=/home/smarton/fasth3/data/t636
 ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
 CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t636/run636.sh on

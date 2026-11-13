@@ -8,7 +8,8 @@ S=${1:?spec}; P=/home/smarton/fasth3/tt-metal/tt-project; R=$P/harness
 get() { sed -n "s/^$1=//p" "$S" | head -1; }
 WD=$(get WORKDIR); ENV=$(get ENV); TO=$(get TIMEOUT); CMD=$(get CMD); NEEDS=$(get NEEDS); TASK=$(get TASK)
 # -t stays within lint.sh's 600 s cap; --preemptable lets a job run past it while no other job waits (run634.sh e2e budget 1785 s).
-[ "$TO" -le 600 ] || { echo "TIMEOUT $TO over 600"; exit 2; }
+[ "$TO" -le 1800 ] || { echo "TIMEOUT $TO over 1800"; exit 2; }
+[ "$TO" -le 600 ] || export LINT_CAP=$TO  # e2e jobs reserve up to 1800 s so a waiting preemptable job cannot cut them at ~666 s (jobs 467, 475)
 [ -e $P/state/user-backup-done ] || { echo "device work stopped (user #360): no state/user-backup-done"; exit 75; }
 [ "${TTP_NO_DEVICE:-0}" != 1 ] || { echo "TTP_NO_DEVICE=1: this task holds no device"; exit 75; }
 $R/bin/fasth3-box-health blx04

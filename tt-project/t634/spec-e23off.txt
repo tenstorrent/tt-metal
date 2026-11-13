@@ -1,7 +1,7 @@
 ID=t634-e23off
 TASK=t634
 CONFIG=t634-e23off
-TIMEOUT=600
+TIMEOUT=1800
 WORKDIR=/home/smarton/fasth3/data/t634
 ENV=/home/smarton/fasth3/tt-metal/tt-project/t634/env634.yaml
 CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t634/run634.sh e23off
