@@ -10,3 +10,5 @@
 - ttp checks: 4/4 pass on 963d3377f9a (state/runs/2464/checks.log), after harness fixes 0cff07f5 + b25db766
   (ltx-unit/ref checks: unit dir on PYTHONPATH; tree ttnn.comparison for child interpreters) — base ltx-rt 3528cdce107 failed them, not our change.
 - Next: on chain end read t636/compare636.txt + chain636.results, view out_on still, then ttp push --own --detach.
+## Run 2468 (2026-11-13 00:27 PST)
+- Round 1 jobs 441/444/447 failed exit 4 at collection: under the broker the id prefix is the device arch, not NOTSET. Now selected by -k (ba92ecc50ca); chain exits with its failure count; round r2 job 450 submitted.
