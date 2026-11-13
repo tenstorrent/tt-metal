@@ -1,9 +1,10 @@
 #!/bin/bash
 # t636 chain on blx04: wait for the t636 release build (bounded), check the test id collects, then one broker
 # job at a time (on, off), then the CPU compare. Launch: ttp detach chain636 -- bash <this file> (relaunch unchanged after a reboot).
+# r4 (07:08 PST update): CHAIN_BRC=<new build rc> CHAIN_ROUND=r4 CHAIN_MODES=on CHAIN_CMP=$R/r4cmp compares the new on arm with r3 on (out_r3on).
 set -eo pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=/home/smarton/fasth3/data/t636; W=/home/smarton/fasth3/tt-metal/tt-project/worktrees/t636
-BRC=/home/smarton/fasth3/tt-metal/tt-project/state/runs/2456/build636.rc
+BRC=${CHAIN_BRC:-/home/smarton/fasth3/tt-metal/tt-project/state/runs/2456/build636.rc}
 source /home/smarton/fasth3/tt-metal/tt-project/harness/templates/chain/chainlib.sh
 M=$D/chain636.done; rm -f "$M"
 CHAIN_STATE=${CHAIN_STATE:-$D/chain636.state}; CHAIN_LOG=$D/chain636.log; CHAIN_SSH=
@@ -29,5 +30,5 @@ for m in ${CHAIN_MODES:-on off}; do
   ttp progress report $k --key t636-$m "$m ok=$ok job=$CHAIN_JOB_ID exit=$CHAIN_JOB_EXIT" || true
   [ $ok = 1 ] || { FAIL=$((FAIL + 1)); break; }
 done
-[ $FAIL = 0 ] && { /home/smarton/fasth3/tt-metal/python_env/bin/python $D/compare636.py $R > $D/compare636.txt 2>&1 || FAIL=$((FAIL + 1)); }
+[ $FAIL = 0 ] && { /home/smarton/fasth3/tt-metal/python_env/bin/python $D/compare636.py ${CHAIN_CMP:-$R} > $D/compare636${CHAIN_ROUND:+.$CHAIN_ROUND}.txt 2>&1 || FAIL=$((FAIL + 1)); }
 exit $FAIL
