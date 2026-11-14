@@ -381,10 +381,10 @@ class TPGatedDeltaNet:
 
     def _project_qkvzab_users(self, x_flat, B, T):
         """_project_qkvzab over B users' tokens x_flat [1, B * T, .], one user at a time -> (qkv, z, a, b), each
-        [1, B * T, .] DRAM. The fused all-gather matmul accumulates its K blocks in an order that depends on the
-        number of tokens, so one B * T projection rounds a few elements differently from the B = 1 one (one bf16
-        step in ~1e-7 of the outputs); the real checkpoint amplifies that through the layers (row vs per-user logit
-        PCC 0.77 at 48 layers). Per user, every output is the B = 1 one."""
+        [1, B * T, .] DRAM. The projection's matmul program is chosen by the number of tokens, and its K
+        accumulation order with it, so one B * T projection rounds a few elements differently from the B = 1 one
+        (one bf16 step in ~1e-7 of the outputs); the real checkpoint amplifies that through the layers (row vs
+        per-user logit PCC 0.77 at 48 layers). Per user, every output is the B = 1 one."""
         _dram = ttnn.DRAM_MEMORY_CONFIG
         if B == 1:
             return self._project_qkvzab(x_flat, T, out_mc=_dram)
