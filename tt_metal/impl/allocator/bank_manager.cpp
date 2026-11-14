@@ -38,95 +38,14 @@ std::string l1_small_hint(BufferType buffer_type, DeviceAddr bank_size) {
 
 }  // namespace
 
-BankManager::AllocatorDependencies::AllocatorDependencies() = default;
-
-BankManager::AllocatorDependencies::AllocatorDependencies(
-    const std::unordered_map<AllocatorID, ttsl::SmallVector<AllocatorID>>& dependencies_map) {
-    // Determine total number of allocators as max allocator id seen anywhere (keys or values)
-    if (dependencies_map.empty()) {
-        dependencies = AdjacencyList{{}};
-        return;
-    }
-
-    uint32_t max_id = 0;
-    for (const auto& [allocator_id, dependencies] : dependencies_map) {
-        max_id = std::max(max_id, allocator_id.get());
-        for (const auto dep_allocator_id : dependencies) {
-            max_id = std::max(max_id, dep_allocator_id.get());
-        }
-    }
-    const uint32_t num_allocators = static_cast<uint32_t>(max_id) + 1;  // +1 because allocator ids are zero-indexed
-
-    // Use set form to ensure uniqueness while building undirected adjacency list
-    ttsl::SmallVector<std::unordered_set<uint32_t>> undirected_sets(num_allocators);
-
-    // Build undirected adjacency: for each edge (u -> v), add v to u and u to v
-    for (const auto& [allocator_id, dependencies] : dependencies_map) {
-        // Ensure uniqueness of dependency values per allocator (catch duplicates in provided list)
-        std::unordered_set<uint32_t> seen_values;
-        for (const auto dep_allocator_id : dependencies) {
-            const bool inserted = seen_values.insert(dep_allocator_id.get()).second;
-            TT_FATAL(
-                inserted,
-                "Duplicate dependency for allocator {}: {} appears more than once!",
-                allocator_id.get(),
-                dep_allocator_id.get());
-        }
-
-        for (const auto dep_allocator_id : dependencies) {
-            const uint32_t u = allocator_id.get();
-            const uint32_t v = dep_allocator_id.get();
-            undirected_sets[u].insert(v);
-            undirected_sets[v].insert(u);
-        }
-    }
-
-    // Build dependencies list: for each allocator s, which allocators s depends on / depends on s
-    // Note: Need to sort dependencies because dependencies_map is unordered
-    dependencies.clear();
-    dependencies.resize(num_allocators);
-    for (uint32_t i = 0; i < num_allocators; ++i) {
-        auto& dst = dependencies[i];
-        dst.assign(undirected_sets[i].begin(), undirected_sets[i].end());
-        std::sort(dst.begin(), dst.end());
-    }
-}
-
-uint32_t BankManager::AllocatorDependencies::num_allocators() const {
-    return static_cast<uint32_t>(dependencies.size());
-}
-
-ttsl::SmallVector<BankManager::AllocatorDependencies::AllocatorID> BankManager::AllocatorDependencies::allocator_ids()
-    const {
-    ttsl::SmallVector<AllocatorID> allocators;
-    allocators.reserve(num_allocators());
-    for (size_t i = 0; i < num_allocators(); i++) {
-        allocators.push_back(AllocatorID{static_cast<uint32_t>(i)});
-    }
-    return allocators;
-}
-
-bool BankManager::AllocatorDependencies::operator==(const BankManager::AllocatorDependencies& other) const noexcept {
-    if (dependencies.size() != other.dependencies.size()) {
-        return false;
-    }
-    // Direct comparison assuming dependencies are already sorted
-    for (size_t i = 0; i < dependencies.size(); ++i) {
-        if (dependencies[i] != other.dependencies[i]) {
-            return false;
-        }
-    }
-    return true;
-}
-
 void BankManager::init_allocators(DeviceAddr size_bytes, uint32_t alignment_bytes, DeviceAddr offset) {
-    const uint32_t n = allocator_dependencies_.num_allocators();
+    const uint32_t n = num_allocators();
     allocators_.resize(n);
     allocated_buffers_.resize(n);
     allocated_ranges_cache_.resize(n);
 
-    for (uint32_t allocator_id = 0; allocator_id < n; ++allocator_id) {
-        allocators_[allocator_id] = std::make_unique<allocator::FreeListOpt>(
+    for (uint32_t index = 0; index < n; ++index) {
+        allocators_[index] = std::make_unique<allocator::FreeListOpt>(
             size_bytes, offset, alignment_bytes, alignment_bytes, allocator::FreeListOpt::SearchPolicy::FIRST);
     }
 }
@@ -158,12 +77,12 @@ BankManager::BankManager(
     uint32_t dram_alignment_bytes,
     DeviceAddr alloc_offset,
     bool disable_interleaved,
-    const AllocatorDependencies& dependencies) :
+    AllocatorMode mode) :
     buffer_type_(buffer_type),
 
     alignment_bytes_(alignment_bytes),
     dram_alignment_bytes_(dram_alignment_bytes),
-    allocator_dependencies_(dependencies) {
+    mode_(mode) {
     unsigned int bank_id = 0;
     for (const auto bank_offset : bank_offsets) {
         bank_id_to_bank_offset_.insert({bank_id, bank_offset});
@@ -186,13 +105,13 @@ BankManager::BankManager(
     uint32_t dram_alignment_bytes,
     DeviceAddr alloc_offset,
     bool disable_interleaved,
-    const AllocatorDependencies& dependencies) :
+    AllocatorMode mode) :
     buffer_type_(buffer_type),
     bank_id_to_bank_offset_(bank_id_to_bank_offset),
     interleaved_address_limit_(interleaved_address_limit),
     alignment_bytes_(alignment_bytes),
     dram_alignment_bytes_(dram_alignment_bytes),
-    allocator_dependencies_(dependencies) {
+    mode_(mode) {
     validate_num_banks(bank_id_to_bank_offset_.size(), buffer_type_, disable_interleaved);
 
     // Initialize all allocators; sets up allocator-dependent members
@@ -203,7 +122,7 @@ BankManager::BankManager(
 uint32_t BankManager::num_banks() const { return bank_id_to_bank_offset_.size(); }
 
 DeviceAddr BankManager::bank_size() const {
-    const auto* alloc0 = this->get_allocator_from_id(AllocatorDependencies::AllocatorID{0});
+    const auto* alloc0 = this->get_allocator(lockstep_index);
     TT_FATAL(alloc0, "Allocator not initialized!");
     return alloc0->max_size_bytes();
 }
@@ -221,39 +140,51 @@ void BankManager::validate_bank_id(uint32_t bank_id) const {
         bank_id_to_bank_offset_.size());
 }
 
-allocator::Algorithm* BankManager::get_allocator_from_id(BankManager::AllocatorDependencies::AllocatorID allocator_id) {
-    TT_FATAL(
-        allocator_id.get() < allocator_dependencies_.num_allocators(),
-        "Invalid allocator ID {} (num_allocators={})",
-        allocator_id.get(),
-        allocator_dependencies_.num_allocators());
-    return allocators_[allocator_id.get()] ? allocators_[allocator_id.get()].get() : nullptr;
+uint32_t BankManager::allocator_index(std::optional<uint32_t> node) const {
+    if (!node.has_value()) {
+        return lockstep_index;
+    }
+    TT_FATAL(*node < num_node_allocators(), "Invalid node {} (num_node_allocators={})", *node, num_node_allocators());
+    return 1 + *node;
 }
 
-const allocator::Algorithm* BankManager::get_allocator_from_id(
-    BankManager::AllocatorDependencies::AllocatorID allocator_id) const {
-    return const_cast<BankManager*>(this)->get_allocator_from_id(allocator_id);
+ttsl::SmallVector<uint32_t> BankManager::dependent_allocators(
+    uint32_t index, const std::optional<std::unordered_set<uint32_t>>& scoped_nodes) const {
+    ttsl::SmallVector<uint32_t> dependents;
+    if (index != lockstep_index) {
+        dependents.push_back(lockstep_index);
+        return dependents;
+    }
+    dependents.reserve(scoped_nodes.has_value() ? scoped_nodes->size() : num_node_allocators());
+    for (uint32_t node = 0; node < num_node_allocators(); ++node) {
+        if (!scoped_nodes.has_value() || scoped_nodes->contains(node)) {
+            dependents.push_back(this->allocator_index(node));
+        }
+    }
+    return dependents;
 }
 
-void BankManager::invalidate_allocated_ranges_cache_for_dependent_allocators(
-    BankManager::AllocatorDependencies::AllocatorID allocator_id) {
-    TT_FATAL(
-        allocator_id.get() < allocator_dependencies_.num_allocators(),
-        "Invalid allocator ID {} (num_allocators={})",
-        allocator_id.get(),
-        allocator_dependencies_.num_allocators());
-    const auto& dependent_allocators = allocator_dependencies_.dependencies[allocator_id.get()];
-    for (const auto dep_allocator_id : dependent_allocators) {
-        allocated_ranges_cache_[dep_allocator_id.get()].reset();
+allocator::Algorithm* BankManager::get_allocator(uint32_t index) {
+    TT_FATAL(index < num_allocators(), "Invalid allocator index {} (num_allocators={})", index, num_allocators());
+    return allocators_[index] ? allocators_[index].get() : nullptr;
+}
+
+const allocator::Algorithm* BankManager::get_allocator(uint32_t index) const {
+    return const_cast<BankManager*>(this)->get_allocator(index);
+}
+
+void BankManager::invalidate_allocated_ranges_cache_for_dependent_allocators(uint32_t index) {
+    for (const auto dependent_index : this->dependent_allocators(index)) {
+        allocated_ranges_cache_[dependent_index].reset();
     }
 }
 
 std::vector<std::pair<DeviceAddr, DeviceAddr>> BankManager::merge_allocated_ranges_from(
-    const ttsl::SmallVector<AllocatorDependencies::AllocatorID>& dependent_allocators) {
+    const ttsl::SmallVector<uint32_t>& dependent_allocators) {
     // Collect allocated address ranges per dependent allocator (single pass)
     std::vector<std::pair<DeviceAddr, DeviceAddr>> all_allocated_ranges;
-    for (const auto dep_allocator_id : dependent_allocators) {
-        auto* dep_alloc = this->get_allocator_from_id(dep_allocator_id);
+    for (const auto dependent_index : dependent_allocators) {
+        auto* dep_alloc = this->get_allocator(dependent_index);
         TT_FATAL(dep_alloc, "Allocator not initialized!");
         const auto allocated_addresses = dep_alloc->allocated_addresses();
         all_allocated_ranges.reserve(all_allocated_ranges.size() + allocated_addresses.size());
@@ -267,51 +198,25 @@ std::vector<std::pair<DeviceAddr, DeviceAddr>> BankManager::merge_allocated_rang
     return allocator::coalesce(std::move(all_allocated_ranges));
 }
 
-const std::vector<std::pair<DeviceAddr, DeviceAddr>>& BankManager::compute_merged_allocated_ranges(
-    BankManager::AllocatorDependencies::AllocatorID allocator_id) {
-    TT_FATAL(
-        allocator_id.get() < allocator_dependencies_.num_allocators(),
-        "Invalid allocator ID {} (num_allocators={})",
-        allocator_id.get(),
-        allocator_dependencies_.num_allocators());
+const std::vector<std::pair<DeviceAddr, DeviceAddr>>& BankManager::compute_merged_allocated_ranges(uint32_t index) {
+    TT_FATAL(index < num_allocators(), "Invalid allocator index {} (num_allocators={})", index, num_allocators());
 
     // Return cached value if available
-    if (allocated_ranges_cache_[allocator_id.get()].has_value()) {
-        return allocated_ranges_cache_[allocator_id.get()].value();
+    if (allocated_ranges_cache_[index].has_value()) {
+        return allocated_ranges_cache_[index].value();
     }
 
-    allocated_ranges_cache_[allocator_id.get()] =
-        this->merge_allocated_ranges_from(allocator_dependencies_.dependencies[allocator_id.get()]);
-    return allocated_ranges_cache_[allocator_id.get()].value();
-}
-
-std::vector<std::pair<DeviceAddr, DeviceAddr>> BankManager::compute_scoped_allocated_ranges(
-    BankManager::AllocatorDependencies::AllocatorID allocator_id,
-    const std::unordered_set<uint32_t>& scoped_dependent_allocators) {
-    TT_FATAL(
-        allocator_id.get() < allocator_dependencies_.num_allocators(),
-        "Invalid allocator ID {} (num_allocators={})",
-        allocator_id.get(),
-        allocator_dependencies_.num_allocators());
-
-    // Not cached: the cache is keyed by allocator id alone, and this result depends on the scope
-    // as well. Range lockstep buffers are the only caller, so the full merge keeps its fast path.
-    ttsl::SmallVector<AllocatorDependencies::AllocatorID> filtered;
-    for (const auto dep_allocator_id : allocator_dependencies_.dependencies[allocator_id.get()]) {
-        if (scoped_dependent_allocators.contains(dep_allocator_id.get())) {
-            filtered.push_back(dep_allocator_id);
-        }
-    }
-    return this->merge_allocated_ranges_from(filtered);
+    allocated_ranges_cache_[index] = this->merge_allocated_ranges_from(this->dependent_allocators(index));
+    return allocated_ranges_cache_[index].value();
 }
 
 std::vector<std::pair<DeviceAddr, DeviceAddr>> BankManager::compute_available_addresses(
-    BankManager::AllocatorDependencies::AllocatorID allocator_id,
+    uint32_t index,
     DeviceAddr size_per_bank,
     DeviceAddr address_limit,
     const std::vector<std::pair<DeviceAddr, DeviceAddr>>& additional_occupied_ranges,
-    const std::optional<std::unordered_set<uint32_t>>& scoped_dependent_allocators) {
-    auto* alloc = this->get_allocator_from_id(allocator_id);
+    const std::optional<std::unordered_set<uint32_t>>& scoped_nodes) {
+    auto* alloc = this->get_allocator(index);
     TT_FATAL(alloc, "Allocator not initialized!");
 
     // available_addresses includes addresses below address_limit
@@ -322,13 +227,14 @@ std::vector<std::pair<DeviceAddr, DeviceAddr>> BankManager::compute_available_ad
     });
 
     // Allocated ranges from dependent allocators; ranges are merged. A scope narrows that to the
-    // named allocators, which is how a range lockstep buffer avoids only its own cores here.
+    // named node allocators, which is how a range lockstep buffer avoids only its own cores here.
+    // Scoped ranges are not cached: the cache is keyed by allocator alone.
     std::vector<std::pair<DeviceAddr, DeviceAddr>> scoped_ranges;
-    if (scoped_dependent_allocators.has_value()) {
-        scoped_ranges = this->compute_scoped_allocated_ranges(allocator_id, *scoped_dependent_allocators);
+    if (scoped_nodes.has_value()) {
+        scoped_ranges = this->merge_allocated_ranges_from(this->dependent_allocators(index, scoped_nodes));
     }
     const auto& allocated_ranges_in_dependent_allocators =
-        scoped_dependent_allocators.has_value() ? scoped_ranges : this->compute_merged_allocated_ranges(allocator_id);
+        scoped_nodes.has_value() ? scoped_ranges : this->compute_merged_allocated_ranges(index);
 
     std::vector<std::pair<DeviceAddr, DeviceAddr>> updated_available_ranges =
         allocator::set_difference(available_ranges, allocated_ranges_in_dependent_allocators);
@@ -348,10 +254,11 @@ uint64_t BankManager::allocate_buffer(
     bool bottom_up,
     const CoreRangeSet& compute_grid,
     std::optional<uint32_t> num_shards,
-    BankManager::AllocatorDependencies::AllocatorID allocator_id,
+    std::optional<uint32_t> node,
     const std::vector<std::pair<DeviceAddr, DeviceAddr>>& additional_occupied_ranges,
-    const std::optional<std::unordered_set<uint32_t>>& scoped_dependent_allocators) {
-    auto* alloc = this->get_allocator_from_id(allocator_id);
+    const std::optional<std::unordered_set<uint32_t>>& scoped_nodes) {
+    const uint32_t index = this->allocator_index(node);
+    auto* alloc = this->get_allocator(index);
     TT_FATAL(alloc, "Allocator not initialized!");
 
     const allocator::BankRequest request = allocator::compute_bank_request(
@@ -368,7 +275,7 @@ uint64_t BankManager::allocate_buffer(
     const DeviceAddr address_limit = request.address_limit;
 
     // If there are no dependent allocators, fall back to allocator's single allocator strategy
-    const auto& dependent_allocators = allocator_dependencies_.dependencies[allocator_id.get()];
+    const auto dependent_allocators = this->dependent_allocators(index);
 
     // If using single allocator strategy, Algorithm::allocate handles address limit, which means it can only be used
     // with top-down allocation. Otherwise, address limit is used to trim the available ranges regardless of bottom_up
@@ -391,7 +298,7 @@ uint64_t BankManager::allocate_buffer(
                 mem_stats.largest_free_block_bytes,
                 l1_small_hint(buffer_type_, bank_size()));
         }
-        allocated_buffers_[allocator_id.get()].insert(address.value());
+        allocated_buffers_[index].insert(address.value());
 
         // Track allocation high water mark
         if (tracking_high_water_mark_) {
@@ -409,7 +316,7 @@ uint64_t BankManager::allocate_buffer(
     // Get available address ranges after subtracting dependencies
     // The pair represents (start, end) of the available address range(s)
     std::vector<std::pair<DeviceAddr, DeviceAddr>> available_ranges = this->compute_available_addresses(
-        allocator_id, size_per_bank, address_limit, additional_occupied_ranges, scoped_dependent_allocators);
+        index, size_per_bank, address_limit, additional_occupied_ranges, scoped_nodes);
 
     // To avoid overlapping the next buffer, the window must fit the size allocate_at_address reserves. That size can
     // exceed the requested one, because allocate_at_address rounds it up to the allocator's minimum allocation size.
@@ -441,9 +348,7 @@ uint64_t BankManager::allocate_buffer(
             mem_stats.total_allocated_bytes,
             mem_stats.total_free_bytes,
             mem_stats.largest_free_block_bytes,
-            scoped_dependent_allocators.has_value()
-                ? this->compute_scoped_allocated_ranges(allocator_id, *scoped_dependent_allocators).size()
-                : this->compute_merged_allocated_ranges(allocator_id).size(),
+            this->merge_allocated_ranges_from(this->dependent_allocators(index, scoped_nodes)).size(),
             additional_occupied_ranges.size(),
             placeable_bytes,
             available_ranges.size(),
@@ -459,7 +364,7 @@ uint64_t BankManager::allocate_buffer(
 
     auto address = alloc->allocate_at_address(chosen.value(), size_per_bank);
     TT_FATAL(address.has_value(), "Allocator failed to place at chosen address {}", chosen.value());
-    allocated_buffers_[allocator_id.get()].insert(address.value());
+    allocated_buffers_[index].insert(address.value());
 
     // Track allocation high water mark
     if (tracking_high_water_mark_) {
@@ -471,12 +376,13 @@ uint64_t BankManager::allocate_buffer(
     }
 
     // Allocation in this allocator invalidates caches in allocators that depend on this allocator
-    this->invalidate_allocated_ranges_cache_for_dependent_allocators(allocator_id);
+    this->invalidate_allocated_ranges_cache_for_dependent_allocators(index);
     return address.value();
 }
 
-void BankManager::deallocate_buffer(DeviceAddr address, BankManager::AllocatorDependencies::AllocatorID allocator_id) {
-    auto* alloc = this->get_allocator_from_id(allocator_id);
+void BankManager::deallocate_buffer(DeviceAddr address, std::optional<uint32_t> node) {
+    const uint32_t index = this->allocator_index(node);
+    auto* alloc = this->get_allocator(index);
     TT_FATAL(alloc, "Allocator not initialized!");
 
     // Track deletion high water mark - remember the extent of buffers being freed
@@ -490,30 +396,30 @@ void BankManager::deallocate_buffer(DeviceAddr address, BankManager::AllocatorDe
     }
 
     alloc->deallocate(address);
-    allocated_buffers_[allocator_id.get()].erase(address);
+    allocated_buffers_[index].erase(address);
     // Deallocation in this allocator invalidates caches in allocators that depend on this allocator
-    this->invalidate_allocated_ranges_cache_for_dependent_allocators(allocator_id);
+    this->invalidate_allocated_ranges_cache_for_dependent_allocators(index);
 }
 
 void BankManager::deallocate_all() {
-    for (const auto allocator_id : allocator_dependencies_.allocator_ids()) {
-        auto* alloc = this->get_allocator_from_id(allocator_id);
+    for (uint32_t index = 0; index < num_allocators(); ++index) {
+        auto* alloc = this->get_allocator(index);
         TT_FATAL(alloc, "Allocator not initialized!");
-        for (DeviceAddr addr : allocated_buffers_[allocator_id.get()]) {
+        for (DeviceAddr addr : allocated_buffers_[index]) {
             alloc->deallocate(addr);
         }
-        allocated_buffers_[allocator_id.get()].clear();
-        allocated_ranges_cache_[allocator_id.get()].reset();
+        allocated_buffers_[index].clear();
+        allocated_ranges_cache_[index].reset();
     }
 }
 
 void BankManager::clear() {
-    for (const auto allocator_id : allocator_dependencies_.allocator_ids()) {
-        if (allocators_[allocator_id.get()]) {
-            allocators_[allocator_id.get()]->clear();
-            allocated_buffers_[allocator_id.get()].clear();
+    for (uint32_t index = 0; index < num_allocators(); ++index) {
+        if (allocators_[index]) {
+            allocators_[index]->clear();
+            allocated_buffers_[index].clear();
         }
-        allocated_ranges_cache_[allocator_id.get()].reset();
+        allocated_ranges_cache_[index].reset();
     }
 }
 
@@ -525,14 +431,13 @@ BankManager& BankManager::operator=(BankManager&& that) noexcept {
     interleaved_address_limit_ = that.interleaved_address_limit_;
     alignment_bytes_ = that.alignment_bytes_;
     dram_alignment_bytes_ = that.dram_alignment_bytes_;
-    allocator_dependencies_ = std::move(that.allocator_dependencies_);
+    mode_ = that.mode_;
     allocated_ranges_cache_ = std::move(that.allocated_ranges_cache_);
     return *this;
 }
 
-std::optional<DeviceAddr> BankManager::lowest_occupied_address(
-    uint32_t bank_id, BankManager::AllocatorDependencies::AllocatorID allocator_id) const {
-    const auto* alloc = this->get_allocator_from_id(allocator_id);
+std::optional<DeviceAddr> BankManager::lowest_occupied_address(uint32_t bank_id, std::optional<uint32_t> node) const {
+    const auto* alloc = this->get_allocator(this->allocator_index(node));
     if (alloc == nullptr) {
         return std::nullopt;
     }
@@ -544,8 +449,8 @@ std::optional<DeviceAddr> BankManager::lowest_occupied_address(
     return adjusted_abs_addr;
 }
 
-Statistics BankManager::get_statistics(BankManager::AllocatorDependencies::AllocatorID allocator_id) const {
-    const auto* alloc = this->get_allocator_from_id(allocator_id);
+Statistics BankManager::get_statistics() const {
+    const auto* alloc = this->get_allocator(lockstep_index);
     return alloc ? alloc->get_statistics() : Statistics();
 }
 
@@ -568,16 +473,15 @@ DeviceAddr BankManager::get_allocation_high_water_mark() const { return allocati
 
 DeviceAddr BankManager::get_deletion_high_water_mark() const { return deletion_high_water_mark_; }
 
-void BankManager::dump_blocks(std::ostream& out, BankManager::AllocatorDependencies::AllocatorID allocator_id) const {
-    const auto* alloc = this->get_allocator_from_id(allocator_id);
+void BankManager::dump_blocks(std::ostream& out) const {
+    const auto* alloc = this->get_allocator(lockstep_index);
     if (alloc) {
         alloc->dump_blocks(out);
     }
 }
 
-MemoryBlockTable BankManager::get_memory_block_table(
-    BankManager::AllocatorDependencies::AllocatorID allocator_id) const {
-    const auto* alloc = this->get_allocator_from_id(allocator_id);
+MemoryBlockTable BankManager::get_memory_block_table() const {
+    const auto* alloc = this->get_allocator(lockstep_index);
     if (alloc) {
         return alloc->get_memory_block_table();
     }
@@ -586,9 +490,8 @@ MemoryBlockTable BankManager::get_memory_block_table(
     return {};
 }
 
-std::vector<std::pair<DeviceAddr, DeviceAddr>> BankManager::get_allocated_ranges(
-    BankManager::AllocatorDependencies::AllocatorID allocator_id) const {
-    const auto* alloc = this->get_allocator_from_id(allocator_id);
+std::vector<std::pair<DeviceAddr, DeviceAddr>> BankManager::get_allocated_ranges(std::optional<uint32_t> node) const {
+    const auto* alloc = this->get_allocator(this->allocator_index(node));
     if (alloc == nullptr) {
         return {};
     }
@@ -597,48 +500,38 @@ std::vector<std::pair<DeviceAddr, DeviceAddr>> BankManager::get_allocated_ranges
     return ranges;
 }
 
-void BankManager::shrink_size(
-    DeviceAddr shrink_size, bool bottom_up, BankManager::AllocatorDependencies::AllocatorID allocator_id) {
-    if (allocator_dependencies_.num_allocators() == 1 || allocator_id.get() != 0) {
-        auto* alloc = this->get_allocator_from_id(allocator_id);
+void BankManager::shrink_size(DeviceAddr shrink_size, bool bottom_up) {
+    if (num_allocators() == 1) {
+        auto* alloc = this->get_allocator(lockstep_index);
         if (alloc) {
             alloc->shrink_size(shrink_size, bottom_up);
-            this->invalidate_allocated_ranges_cache_for_dependent_allocators(allocator_id);
+            this->invalidate_allocated_ranges_cache_for_dependent_allocators(lockstep_index);
         }
         return;
     }
 
-    const auto allocator_ids = allocator_dependencies_.allocator_ids();
-    for (const auto current_allocator_id : allocator_ids) {
-        const auto* alloc = this->get_allocator_from_id(current_allocator_id);
-        TT_FATAL(alloc != nullptr, "Allocator {} is not initialized", current_allocator_id.get());
+    // Validate every allocator first, so a failure leaves them all unchanged
+    for (uint32_t index = 0; index < num_allocators(); ++index) {
+        const auto* alloc = this->get_allocator(index);
+        TT_FATAL(alloc != nullptr, "Allocator {} is not initialized", index);
         alloc->validate_shrink_size(shrink_size, bottom_up);
     }
-    for (const auto current_allocator_id : allocator_ids) {
-        auto* alloc = this->get_allocator_from_id(current_allocator_id);
-        TT_FATAL(alloc != nullptr, "Allocator {} is not initialized", current_allocator_id.get());
+    for (uint32_t index = 0; index < num_allocators(); ++index) {
+        auto* alloc = this->get_allocator(index);
+        TT_FATAL(alloc != nullptr, "Allocator {} is not initialized", index);
         alloc->shrink_size(shrink_size, bottom_up);
     }
-    for (const auto current_allocator_id : allocator_ids) {
-        this->invalidate_allocated_ranges_cache_for_dependent_allocators(current_allocator_id);
+    for (uint32_t index = 0; index < num_allocators(); ++index) {
+        this->invalidate_allocated_ranges_cache_for_dependent_allocators(index);
     }
 }
 
-void BankManager::reset_size(BankManager::AllocatorDependencies::AllocatorID allocator_id) {
-    if (allocator_dependencies_.num_allocators() == 1 || allocator_id.get() != 0) {
-        auto* alloc = this->get_allocator_from_id(allocator_id);
+void BankManager::reset_size() {
+    for (uint32_t index = 0; index < num_allocators(); ++index) {
+        auto* alloc = this->get_allocator(index);
         if (alloc) {
             alloc->reset_size();
-            this->invalidate_allocated_ranges_cache_for_dependent_allocators(allocator_id);
-        }
-        return;
-    }
-
-    for (const auto current_allocator_id : allocator_dependencies_.allocator_ids()) {
-        auto* alloc = this->get_allocator_from_id(current_allocator_id);
-        if (alloc) {
-            alloc->reset_size();
-            this->invalidate_allocated_ranges_cache_for_dependent_allocators(current_allocator_id);
+            this->invalidate_allocated_ranges_cache_for_dependent_allocators(index);
         }
     }
 }
@@ -647,8 +540,7 @@ void BankManager::reset_size(BankManager::AllocatorDependencies::AllocatorID all
 // Allocator State Methods
 // ============================================================================
 
-AllocatorState::BufferTypeState BankManager::extract_state(
-    BankManager::AllocatorDependencies::AllocatorID allocator_id) const {
+AllocatorState::BufferTypeState BankManager::extract_state() const {
     AllocatorState::BufferTypeState state;
 
     // Copy metadata
@@ -660,7 +552,7 @@ AllocatorState::BufferTypeState BankManager::extract_state(
     state.bank_id_to_bank_offset = bank_id_to_bank_offset_;
 
     // Extract allocated regions from the allocator
-    const auto* alloc = get_allocator_from_id(allocator_id);
+    const auto* alloc = get_allocator(lockstep_index);
     if (alloc) {
         auto allocated_addresses = alloc->allocated_addresses();
         state.allocated_regions.reserve(allocated_addresses.size());
@@ -678,57 +570,55 @@ AllocatorState::BufferTypeState BankManager::extract_state(
     return state;
 }
 
-void BankManager::mark_allocated(AllocatorDependencies::AllocatorID allocator_id, DeviceAddr address, DeviceAddr size) {
-    auto* alloc = get_allocator_from_id(allocator_id);
-    TT_FATAL(alloc, "Allocator not initialized for ID {}", allocator_id.get());
+void BankManager::mark_allocated(DeviceAddr address, DeviceAddr size) {
+    auto* alloc = get_allocator(lockstep_index);
+    TT_FATAL(alloc, "Lockstep allocator not initialized");
     // Skip if this address is already marked (e.g., multiple devices mirroring the same address)
-    if (allocated_buffers_[allocator_id.get()].contains(address)) {
+    if (allocated_buffers_[lockstep_index].contains(address)) {
         return;
     }
     auto stats = alloc->get_statistics();
     auto result = alloc->allocate_at_address(address, size);
     TT_FATAL(
         result.has_value(),
-        "Failed to mirror allocation at address {} of size {} in allocator {} "
+        "Failed to mirror allocation at address {} of size {} in the lockstep allocator "
         "(num_allocators={}, bank_size={}, alloc_stats: total_alloc={}, total_free={}, largest_free={})",
         address,
         size,
-        allocator_id.get(),
-        allocator_dependencies_.num_allocators(),
+        num_allocators(),
         bank_size(),
         stats.total_allocated_bytes,
         stats.total_free_bytes,
         stats.largest_free_block_bytes);
-    allocated_buffers_[allocator_id.get()].insert(address);
-    invalidate_allocated_ranges_cache_for_dependent_allocators(allocator_id);
+    allocated_buffers_[lockstep_index].insert(address);
+    invalidate_allocated_ranges_cache_for_dependent_allocators(lockstep_index);
 }
 
-void BankManager::mark_deallocated(AllocatorDependencies::AllocatorID allocator_id, DeviceAddr address) {
-    auto* alloc = get_allocator_from_id(allocator_id);
-    TT_FATAL(alloc, "Allocator not initialized for ID {}", allocator_id.get());
+void BankManager::mark_deallocated(DeviceAddr address) {
+    auto* alloc = get_allocator(lockstep_index);
+    TT_FATAL(alloc, "Lockstep allocator not initialized");
     // Skip if this address is not marked (e.g., was deduplicated during mirroring)
-    if (!allocated_buffers_[allocator_id.get()].contains(address)) {
+    if (!allocated_buffers_[lockstep_index].contains(address)) {
         return;
     }
     alloc->deallocate(address);
-    allocated_buffers_[allocator_id.get()].erase(address);
-    invalidate_allocated_ranges_cache_for_dependent_allocators(allocator_id);
+    allocated_buffers_[lockstep_index].erase(address);
+    invalidate_allocated_ranges_cache_for_dependent_allocators(lockstep_index);
 }
 
-void BankManager::override_state(
-    const AllocatorState::BufferTypeState& state, BankManager::AllocatorDependencies::AllocatorID target_allocator_id) {
+void BankManager::override_state(const AllocatorState::BufferTypeState& state) {
     // Validate that state can be applied
     TT_FATAL(can_apply_state(state), "Cannot apply state: incompatible configuration");
 
-    auto* alloc = get_allocator_from_id(target_allocator_id);
-    TT_FATAL(alloc, "Allocator not initialized for ID {}", target_allocator_id.get());
+    auto* alloc = get_allocator(lockstep_index);
+    TT_FATAL(alloc, "Lockstep allocator not initialized");
 
     // Clear current allocations
-    for (DeviceAddr addr : allocated_buffers_[target_allocator_id.get()]) {
+    for (DeviceAddr addr : allocated_buffers_[lockstep_index]) {
         alloc->deallocate(addr);
     }
-    allocated_buffers_[target_allocator_id.get()].clear();
-    allocated_ranges_cache_[target_allocator_id.get()].reset();
+    allocated_buffers_[lockstep_index].clear();
+    allocated_ranges_cache_[lockstep_index].reset();
 
     // Apply each allocated region
     for (const auto& [start_addr, end_addr] : state.allocated_regions) {
@@ -747,11 +637,11 @@ void BankManager::override_state(
             enchantum::to_string(buffer_type_));
 
         // Track the allocation
-        allocated_buffers_[target_allocator_id.get()].insert(start_addr);
+        allocated_buffers_[lockstep_index].insert(start_addr);
     }
 
     // Invalidate caches for dependent allocators
-    invalidate_allocated_ranges_cache_for_dependent_allocators(target_allocator_id);
+    invalidate_allocated_ranges_cache_for_dependent_allocators(lockstep_index);
 }
 
 bool BankManager::can_apply_state(const AllocatorState::BufferTypeState& state) const {
