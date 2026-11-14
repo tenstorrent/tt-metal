@@ -60,3 +60,12 @@ ttp push --own-branch --detach. result.json needs `message` for chat c3897f6 and
   649f52ce79a (T648_COMMIT updated); diff vs d5fb872bf6e is only pipeline_ltx.py, pipeline_ltx_distilled.py and
   test_ltx_dit_trace_reload.py, none imported by H3 code, so job 723 pairs with the later eros-on-a. 17 CPU tests pass
   on 649f52ce79a (cpu648.r4b.log). Remaining units run on 649f52ce79a.
+
+## r4 result (2026-11-13 20:30 PST) — chain648r4 rc 0, head 649f52ce79a on ltx-rt e5ee8fa1625
+- eros-on-a 725, eros-off-b 726, eros-on-b 727, release-on 729, e2e-on 731: all rc 0 on blx04.
+- compare648.txt: turbo s0/s1/s2 and eros s0/s1/s2 bit-identical on vs off; release video+audio bit-identical; e2e pass.
+  (compare648.py fix: the release block sat after sys.exit and never ran; e2e verdict added.)
+- e2e-on mp4 (tables on by default, seed 0): out_e2e_on/home/h3_turbo_artifacts/fl2va_turbo_1344x768_5s_4fwd.mp4,
+  md5 1a2d1a3fbea8389cce37bb9e5ac9f9b1 (= turbo s0 on/off); still ..._t3s.png.
+- Speed (#636's one check, turbo seed 0 warm gen): steady 1032 ms/step on vs 1058 off (3.1 s vs 3.2 s over 3 steps).
+- ttp checks: 4 passed on 649f52ce79a (run 2598 checks.log). Default on: adaln_schedule_minimax_h3.py:56.

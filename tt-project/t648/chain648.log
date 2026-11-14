@@ -1,0 +1,100 @@
+cpu tests: ============================= 18 passed in 14.82s ==============================
+stage done commit=d88df9bc4f20f643bec13add1a917dc70d48772c
+[chain] 2026-11-13 20:17:54 repro-on.1: submit refused (try 1): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-13 20:22:55 repro-on.1: submit refused (try 2): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 20:27:57 repro-on.1: submit refused (try 3): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 20:32:59 repro-on.1: submitted job 634
+[chain] 2026-11-13 20:48:01 repro-on.1: job 634 ended: status completed exit 0
+[chain] 2026-11-13 20:48:03 turbo-on.1: submitted job 637
+[chain] 2026-11-13 21:23:12 turbo-on.1: job 637 ended: status preempted exit 143
+[chain] 2026-11-13 21:23:12 turbo-on.2: submit refused (try 1): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-13 21:28:12 turbo-on.2: submit refused (try 2): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-13 21:33:14 turbo-on.2: submit refused (try 3): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 21:38:14 turbo-on.2: submit refused (try 4): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-13 21:43:15 turbo-on.2: submit refused (try 5): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 21:48:17 turbo-on.2: submit refused (try 6): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 21:53:18 turbo-on.2: submit refused (try 7): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 21:58:19 turbo-on.2: submit refused (try 8): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 22:03:21 turbo-on.2: submit refused (try 9): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 22:08:21 turbo-on.2: submit refused (try 10): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+cpu tests: ============================= 18 passed in 12.91s ==============================
+stage done commit=d88df9bc4f20f643bec13add1a917dc70d48772c
+[chain] 2026-11-13 22:17:23 repro-on.1: job 634 already ended (recorded); not submitting again
+[chain] 2026-11-13 22:17:23 repro-on.1: job 634 ended: status completed exit 0
+[chain] 2026-11-13 22:17:23 turbo-on.1: job 637 already ended (recorded); not submitting again
+[chain] 2026-11-13 22:17:23 turbo-on.1: job 637 ended: status preempted exit 143
+[chain] 2026-11-13 22:17:39 turbo-on.2: submit refused (try 1): blx04 not ready: broker mid-recovery: fsm.json down/heartbeat, escalated: startup check pending (before this boot: chip(s) 13 fell off the PCIe bus) boot attributed to a broker-fired power-cycle ttp-heal-key: blx04-broker-recovery 
+[chain] 2026-11-13 22:22:40 turbo-on.2: submit refused (try 2): blx04: broker holds the device:   --          🔧 broker  4m57s    device HELD (degraded): device is dirty and unverified: chip(s) 27 fell off the  ttp-heal-key: blx04-degraded-hold 
+[chain] 2026-11-13 22:27:41 turbo-on.2: submit refused (try 3): blx04: broker holds the device:   --          🔧 broker  9m58s    device HELD (degraded): device is dirty and unverified: chip(s) 27 fell off the  ttp-heal-key: blx04-degraded-hold 
+[chain] 2026-11-13 22:32:42 turbo-on.2: submit refused (try 4): ttp-heal: not-outage ttp-heal-key: blx04-degraded-hold 
+cpu tests: ============================= 18 passed in 11.64s ==============================
+stage done commit=d88df9bc4f20f643bec13add1a917dc70d48772c
+[chain] 2026-11-13 22:54:56 r2.turbo-off-a.1: submit refused (try 1): blx04 not ready: broker mid-recovery: fsm.json down/heartbeat, escalated: startup check pending (before this boot: chip(s) 27 fell off the PCIe bus) boot attributed to a broker-fired power-cycle ttp-heal-key: blx04-broker-recovery 
+[chain] 2026-11-13 22:59:58 r2.turbo-off-a.1: submit refused (try 2): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 23:04:59 r2.turbo-off-a.1: submit refused (try 3): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 23:10:01 r2.turbo-off-a.1: submit refused (try 4): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 23:15:03 r2.turbo-off-a.1: submit refused (try 5): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 23:20:04 r2.turbo-off-a.1: submit refused (try 6): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-13 23:25:04 r2.turbo-off-a.1: submit refused (try 7): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+[chain] 2026-11-13 23:30:07 r2.turbo-off-a.1: submitted job 683
+[chain] 2026-11-14 00:00:14 r2.turbo-off-a.1: job 683 ended: status failed exit 124
+[chain] 2026-11-14 00:04:16 r2.turbo-off-a.2: submitted job 689
+cpu tests failed: ========================= 2 failed, 12 passed in 8.94s =========================
+cpu tests: ============================= 14 passed in 19.27s ==============================
+stage done commit=47b6cd287aea1f32400b0918f93c8f9c9d30691e
+[chain] 2026-11-14 00:12:28 r3.turbo-off-a.1: submit refused (try 1): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-14 00:17:30 r3.turbo-off-a.1: submit refused (try 2): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-14 00:22:31 r3.turbo-off-a.1: submit refused (try 3): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-14 00:27:33 r3.turbo-off-a.1: submit refused (try 4): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-14 00:32:34 r3.turbo-off-a.1: submit refused (try 5): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-14 00:37:36 r3.turbo-off-a.1: submit refused (try 6): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-14 00:42:38 r3.turbo-off-a.1: submit refused (try 7): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+cpu tests: ============================= 14 passed in 16.06s ==============================
+stage done commit=47b6cd287aea1f32400b0918f93c8f9c9d30691e
+[chain] 2026-11-14 00:47:58 r3.turbo-off-a.1: submit refused (try 1): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-14 00:53:00 r3.turbo-off-a.1: submit refused (try 2): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-14 00:58:01 r3.turbo-off-a.1: submit refused (try 3): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-14 01:03:03 r3.turbo-off-a.1: submitted job 696
+[chain] 2026-11-14 01:13:35 r3.turbo-off-a.1: job 696 ended: status completed exit 0
+[chain] 2026-11-14 01:17:38 r3.turbo-on-a.1: submit refused (try 1): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-14 01:22:40 r3.turbo-on-a.1: submit refused (try 2): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-14 01:27:41 r3.turbo-on-a.1: submit refused (try 3): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-14 01:32:43 r3.turbo-on-a.1: submitted job 701
+[chain] 2026-11-14 01:41:45 r3.turbo-on-a.1: job 701 ended: status completed exit 0
+[chain] 2026-11-14 01:45:49 r3.turbo-off-b.1: submit refused (try 1): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-14 01:50:52 r3.turbo-off-b.1: submit refused (try 2): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-14 01:55:53 r3.turbo-off-b.1: submit refused (try 3): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-14 02:00:55 r3.turbo-off-b.1: submit refused (try 4): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-14 02:05:57 r3.turbo-off-b.1: submitted job 706
+[chain] 2026-11-14 02:14:28 r3.turbo-off-b.1: job 706 ended: status completed exit 0
+[chain] 2026-11-14 02:18:31 r3.turbo-on-b.1: submitted job 710
+[chain] 2026-11-14 02:30:03 r3.turbo-on-b.1: job 710 ended: status completed exit 0
+[chain] 2026-11-14 02:34:06 r3.eros-off-a.1: submit refused (try 1): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-14 02:39:07 r3.eros-off-a.1: submit refused (try 2): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-14 02:44:09 r3.eros-off-a.1: submit refused (try 3): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-14 02:49:10 r3.eros-off-a.1: submit refused (try 4): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-14 02:54:13 r3.eros-off-a.1: submitted job 714
+[chain] 2026-11-14 02:54:43 r3.eros-off-a.1: job 714 ended: status failed exit 3
+[chain] 2026-11-14 02:58:46 r3.eros-off-a.2: submitted job 715
+[chain] 2026-11-14 02:59:16 r3.eros-off-a.2: job 715 ended: status failed exit 3
+[chain] 2026-11-14 03:03:19 r3.eros-on-a.1: submitted job 718
+[chain] 2026-11-14 03:04:49 r3.eros-on-a.1: job 718 ended: status failed exit 3
+[chain] 2026-11-14 03:08:53 r3.eros-on-a.2: submitted job 719
+[chain] 2026-11-14 03:19:55 r3.eros-on-a.2: job 719 ended: status failed exit 1
+[chain] 2026-11-14 03:23:58 r3.eros-off-b.1: submit refused (try 1): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-14 03:29:00 r3.eros-off-b.1: submit refused (try 2): blx04: broker up, device not held a FastH3 job is already running or queued on blx04 
+[chain] 2026-11-14 03:34:00 r3.eros-off-b.1: submit refused (try 3): ttp-heal: not-outage ttp-heal-key: blx04-broker-gate 
+cpu tests: ==================== 17 passed, 2 subtests passed in 19.95s ====================
+stage done commit=d5fb872bf6e47a99941855e0a5e0fb578a63e192
+[chain] 2026-11-14 03:39:39 r4.eros-off-a.1: submitted job 723
+[chain] 2026-11-14 03:44:10 r4.eros-off-a.1: job 723 ended: status completed exit 0
+[chain] 2026-11-14 03:48:14 r4.eros-on-a.1: submitted job 725
+[chain] 2026-11-14 03:52:15 r4.eros-on-a.1: job 725 ended: status completed exit 0
+[chain] 2026-11-14 03:56:17 r4.eros-off-b.1: submitted job 726
+[chain] 2026-11-14 03:58:48 r4.eros-off-b.1: job 726 ended: status completed exit 0
+[chain] 2026-11-14 04:02:50 r4.eros-on-b.1: submitted job 727
+[chain] 2026-11-14 04:05:21 r4.eros-on-b.1: job 727 ended: status completed exit 0
+[chain] 2026-11-14 04:09:23 r4.release-on.1: submitted job 729
+[chain] 2026-11-14 04:12:24 r4.release-on.1: job 729 ended: status completed exit 0
+[chain] 2026-11-14 04:16:26 r4.e2e-on.1: submitted job 731
+[chain] 2026-11-14 04:23:57 r4.e2e-on.1: job 731 ended: status completed exit 0

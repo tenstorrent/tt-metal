@@ -50,10 +50,16 @@ if os.path.exists(log):
     ok = re.search(r"^=+ 1 passed", text, re.M) is not None
     print("repro on:", "VERDICT pass" if ok else "VERDICT fail", "|", "".join(re.findall(r"^\[t648\] cell .*rc=.*$", text, re.M)))
     fail += not ok
-sys.exit(1 if fail else 0)
-
 log = f"{root}/out_release_on/run.log"
 if os.path.exists(log):
     text = open(log, errors="replace").read()
     ok = re.search(r"^=+ 1 passed", text, re.M) is not None
     print("release on:", "VERDICT pass" if ok else "VERDICT fail", "|", " ".join(re.findall(r"t648 release \w+: [^\n]*", text)))
+    fail += not ok
+log = f"{root}/out_e2e_on/run.log"
+if os.path.exists(log):
+    text = open(log, errors="replace").read()
+    ok = re.search(r"^=+ 1 passed", text, re.M) is not None
+    print("e2e on:", "VERDICT pass" if ok else "VERDICT fail", "|", " ".join(re.findall(r"wrote \S+\.mp4", text)))
+    fail += not ok
+sys.exit(1 if fail else 0)
