@@ -14,13 +14,17 @@ source /home/smarton/fasth3/tt-metal/python_env/bin/activate
 export LD_LIBRARY_PATH=$W/build_Release/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 export TT_METAL_HOME=$W PYTHONPATH=$W:$W/ttnn:$W/tools PYTHONDONTWRITEBYTECODE=1 TMPDIR=$R/tmp HF_HUB_OFFLINE=1
 export TT_METAL_CACHE=$R/jit
-unset TT_DIT_CACHE_DIR MINIMAX_H3_RECAPTURE_KEEPS_AUDIO MINIMAX_H3_DYNAMIC_LENGTH MINIMAX_H3_DIT_FSDP MINIMAX_H3_TOPOLOGY
+unset TT_DIT_CACHE_DIR MINIMAX_H3_WARMUP_SKIP_DECODE_WARM MINIMAX_H3_RECAPTURE_KEEPS_AUDIO MINIMAX_H3_DYNAMIC_LENGTH MINIMAX_H3_DIT_FSDP MINIMAX_H3_TOPOLOGY
 export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3
 T=$W/models/tt_dit/tests/models/minimax_h3
 case $CELL in
   repro) export MINIMAX_H3_DYNAMIC_LENGTH=0
          SEL=$T/test_pipeline_minimax_h3.py; K="test_traced_audio_decode_after_release and 4x8_audio_trace";;
-  e2e)   export MINIMAX_H3_TURBO_LORA_PATH=/home/smarton/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors
+  e2e)   # Job sizing under blx04's 1500 s limit (2026-11-14): converted weights from the turbo weight cache (a hardlinked
+         # copy of #648's data/t648/dit_cache/turbo, written by its job 683; DiT code is the same), and the warm skips the VAE
+         # canvas warm (48aa8e0d444 keeps the audio length warm, which the audio capture needs). Neither changes the output.
+         export TT_DIT_CACHE_DIR=$R/dit_cache/turbo MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1
+         export MINIMAX_H3_TURBO_LORA_PATH=/home/smarton/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors
          export MINIMAX_H3_TURBO_KEYFRAME=$R/kf.png MINIMAX_H3_TURBO_TASK=fl2va MINIMAX_H3_TURBO_POINT=768p MINIMAX_H3_TURBO_NFE=4
          SEL=$T/test_pipeline_turbo_minimax_h3.py
          # By -k, not by id: the id's first part is the device arch (NOTSET with no device visible, the arch under the broker).

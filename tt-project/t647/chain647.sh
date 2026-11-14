@@ -13,6 +13,11 @@ mkdir -p $R/tmp
 git -C /home/smarton/fasth3/tt-metal/tt-project/worktrees/t647 rev-parse HEAD > $R/T647_COMMIT
 [ -d $R/jit ] || { cp -al /home/smarton/fasth3/data/t636/jit $R/jit.tmp && mv $R/jit.tmp $R/jit; }
 [ -e $R/kf.png ] || cp /home/smarton/fasth3/data/t636/kf.png $R/kf.png
+# Weight cache for the e2e cell: a hardlinked copy of #648's turbo cache (cache files are written once, by rename).
+[ -d $R/dit_cache/turbo ] || { mkdir -p $R/dit_cache && cp -al /home/smarton/fasth3/data/t648/dit_cache/turbo $R/dit_cache/turbo.tmp && mv $R/dit_cache/turbo.tmp $R/dit_cache/turbo; }
+# Kernels #648's jobs compiled (same kernel-hash layout), added where ours lack them.
+K=tt-metal-cache8180754491656336024/kernels
+[ -d /home/smarton/fasth3/data/t648/jit/$K ] && cp -alrn /home/smarton/fasth3/data/t648/jit/$K/. $R/jit/$K/ || true
 echo "stage done commit=$(cat $R/T647_COMMIT)" >> $CHAIN_LOG
 for m in ${CHAIN_MODES:-repro e2e}; do
   ok=0

@@ -1,7 +1,7 @@
 ID=t647-repro
 TASK=t647
 CONFIG=t647-repro
-TIMEOUT=1500
+TIMEOUT=1400
 WORKDIR=/home/smarton/fasth3/data/t647
 ENV=/home/smarton/fasth3/tt-metal/tt-project/t636/env636.yaml
 CMD=bash /home/smarton/fasth3/tt-metal/tt-project/t647/run647.sh repro

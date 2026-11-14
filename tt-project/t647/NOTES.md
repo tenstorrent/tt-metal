@@ -23,3 +23,20 @@
   tree across jobs, and run a cold tree's first cell knowing it may self-time-out once while it fills the cache.
 - Relaunch: `ttp detach chain647r2 -- env CHAIN_MODES=e2e CHAIN_ROUND=r2 bash tt-project/t647/chain647.sh` (repro job 618 passed
   already). Done marker t647/chain647.done.
+## Run 2565 (2026-11-13 16:05-16:45 PST): ltx-rt moved to 34e6943a5b7 (sulphur's H3 4x8 audio trace fix)
+- Stopped chain647r2 (run 2556) with `ttp detach --stop`. Its job 677 (on c06bef22682) had self-ended at 1200 s, exit 124, with no chip fault.
+- Overlap check, from the code and CPU tests rather than a device job: on 34e6943a5b7 the failure is a Python raise, not a device effect.
+  release_trace() clears Vocoder._prepared_audio_ccl, and a traced forward_device_BTC with no preparation raises 'audio CCL is not
+  prepared ... warm before capture'. Sulphur's own test_release_invalidates_preparation asserts exactly that. ltx-server's
+  _h3_guard_audio_trace still calls release_traces() and then decodes traced, so sulphur's case still fails, now cleanly.
+  c06bef22682 (archived as tag archive/t647-c06bef2-on-151ed69) no longer applies; the fix is rewritten for the new design.
+- New head 48aa8e0d444 on e3c042599ed (#648's 47b6cd287ae test-fake fix, taken as is so the two branches don't conflict):
+  - Vocoder.forward_device_BTC: a traced call with no preparation and no live audio trace runs the eager warm itself first, on a
+    copy of its input. With another trace live it still raises, since no eager decode may run under a live trace.
+  - MiniMaxH3Pipeline.warmup: SKIP_DECODE_WARM=1 keeps the audio length warm when audio is traced. Without it, the 4x8 preset
+    failed at its first capture on 34e6943a5b7. That also hits #648's cells; the coordinator was told by ttp note.
+- CPU: test_h3_audio_ccl_preparation.py, test_ltx_audio_trace_control.py and test_trace_release_minimax_h3.py: 46 passed.
+  3 of the new tests fail without the fix.
+- Device: repro test rewritten as the guard path (untraced refs at 5 s and 4 s, release, traced capture and replay at each).
+  The e2e cell reuses a hardlinked copy of #648's turbo weight cache and its JIT kernels, with SKIP_DECODE_WARM=1. -t is 1400.
+- Relaunch: `ttp detach chain647r3 -- env CHAIN_MODES='repro e2e' CHAIN_ROUND=r3 bash tt-project/t647/chain647.sh`.
