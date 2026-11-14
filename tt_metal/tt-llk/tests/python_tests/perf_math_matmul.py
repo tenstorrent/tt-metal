@@ -4,6 +4,7 @@
 from itertools import chain, product
 
 import pytest
+from conftest import skip_for_wormhole
 from helpers.format_config import DataFormat, is_dest_acc_needed
 from helpers.golden_generators import TILE_DIM
 from helpers.llk_params import (
@@ -33,6 +34,7 @@ from helpers.test_variant_parameters import (
     IN_TILE_DIMS,
     LOOP_FACTOR,
     MATH_FIDELITY,
+    MATMUL_ROW_MOP,
     NUM_BLOCKS,
     NUM_FACES,
     NUM_TILES_IN_BLOCK,
@@ -162,21 +164,26 @@ TINY_TILES_MATMUL_COMBINATIONS = [
 ALL_TEST_PARAMS = list(
     chain(
         (
-            (fidelity, cfg, throttle, 1)
+            (fidelity, cfg, throttle, 1, False)
             for fidelity, cfg, throttle in product(
                 ALL_MATH_FIDELITIES, MATMUL_COMBINATIONS, THROTTLE_LEVELS
             )
         ),
         (
-            (fidelity, cfg, 0, 1)
+            (fidelity, cfg, 0, 1, False)
             for fidelity, cfg in product(
                 ALL_MATH_FIDELITIES, TINY_TILES_MATMUL_COMBINATIONS
             )
         ),
         (
-            (fidelity, cfg, 0, DEST_HANDOFF_NUM_BLOCKS)
+            (fidelity, cfg, 0, DEST_HANDOFF_NUM_BLOCKS, False)
             for fidelity, cfg in product(ALL_MATH_FIDELITIES, MATMUL_COMBINATIONS)
             if cfg.tile_dimensions.kt_dim == 1
+        ),
+        # Blackhole row MOP at throttle 0: A/B against the first slice's throttle-0 per-tile rows.
+        (
+            pytest.param(fidelity, cfg, 0, 1, True, marks=skip_for_wormhole)
+            for fidelity, cfg in product(ALL_MATH_FIDELITIES, MATMUL_COMBINATIONS)
         ),
     )
 )
@@ -184,13 +191,14 @@ ALL_TEST_PARAMS = list(
 
 @pytest.mark.perf
 @pytest.mark.parametrize(
-    "math_fidelity,matmul_config,throttle,num_blocks", ALL_TEST_PARAMS
+    "math_fidelity,matmul_config,throttle,num_blocks,row_mop", ALL_TEST_PARAMS
 )
 def test_perf_math_matmul(
     math_fidelity,
     matmul_config,
     throttle,
     num_blocks,
+    row_mop,
     perf_report,
 ):
     """
@@ -236,6 +244,7 @@ def test_perf_math_matmul(
             MATH_FIDELITY(math_fidelity),
             DEST_SYNC(matmul_config.dest_sync),
             THROTTLE_LEVEL(throttle),
+            MATMUL_ROW_MOP(row_mop),
         ],
         runtimes=[
             DEST_INDEX(matmul_config.dst_index),
