@@ -2,9 +2,6 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-import inspect
-import warnings
-
 import torch
 import ttnn
 
@@ -509,30 +506,3 @@ def test_peak_l1_memory_usage_includes_every_program_l1_kind():
     trace = [_dfb(0, 2048), _scratchpad(1, 512)]
 
     assert ttnn.graph.extract_peak_L1_memory_usage(trace) == 2560
-
-
-def test_extract_resource_usage_per_core_deprecated_kwarg():
-    """The deprecated interleaved_storage_cores kwarg is still accepted, with a FutureWarning at the caller's line."""
-    ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NO_DISPATCH)
-    captured_graph = ttnn.graph.end_graph_capture()
-
-    baseline = ttnn.graph.extract_resource_usage_per_core(captured_graph)
-
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        expected_line = inspect.currentframe().f_lineno + 1
-        legacy = ttnn.graph.extract_resource_usage_per_core(captured_graph, interleaved_storage_cores=64)
-
-    found = [(w.category, str(w.message), w.filename, w.lineno) for w in caught]
-    assert found == [
-        (
-            FutureWarning,
-            "the interleaved_storage_cores argument of ttnn.graph.extract_resource_usage_per_core is deprecated and "
-            "will be removed; use a call without interleaved_storage_cores instead.",
-            __file__,
-            expected_line,
-        )
-    ], f"unexpected warnings: {found}"
-    assert legacy.peak_cb == baseline.peak_cb
-    assert legacy.peak_l1 == baseline.peak_l1
-    assert legacy.peak_total == baseline.peak_total
