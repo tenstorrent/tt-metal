@@ -1,0 +1,13 @@
+e25g-cache: ltx_av_fast_1920x1088_0.mp4=7b75f954ad9bf8c6b12523b6c21d3cc9 ltx_av_fast_1920x1088_1.mp4=7b75f954ad9bf8c6b12523b6c21d3cc9 ltx_av_fast_1920x1088_2.mp4=7b75f954ad9bf8c6b12523b6c21d3cc9
+  vs ref 1c7e95537ee780b4cbe955b9a2f711ba: FAIL
+  gen1 vs gen0: bit-identical PASS
+  gen2 vs gen0: bit-identical PASS
+e25g-fix: ltx_av_fast_1920x1088_0.mp4=1c7e95537ee780b4cbe955b9a2f711ba ltx_av_fast_1920x1088_1.mp4=1c7e95537ee780b4cbe955b9a2f711ba
+  vs ref 1c7e95537ee780b4cbe955b9a2f711ba: PASS
+  gen1 vs gen0: bit-identical PASS
+e25s-3528: ltx_av_fast_1920x1088_0.mp4=dff8e327128626aa03efc41b369913e1 ltx_av_fast_1920x1088_1.mp4=0dfc9c42a6adc5484bc40016fb09e466
+  gen1 vs gen0: PCC=0.016610 PSNR=10.83 dB FAIL
+e25s-cache: ltx_av_fast_1920x1088_0.mp4=dff8e327128626aa03efc41b369913e1 ltx_av_fast_1920x1088_1.mp4=dff8e327128626aa03efc41b369913e1
+  gen1 vs gen0: bit-identical PASS
+e25s-fix: ltx_av_fast_1920x1088_0.mp4=dff8e327128626aa03efc41b369913e1 ltx_av_fast_1920x1088_1.mp4=dff8e327128626aa03efc41b369913e1
+  gen1 vs gen0: bit-identical PASS
