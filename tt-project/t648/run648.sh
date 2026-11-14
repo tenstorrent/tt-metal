@@ -44,11 +44,11 @@ case $CELL in
   turbo) turbo_env; SEL=$DRV; K=test_t648_turbo;;
   eros)  export H3_TRANSFORMER_FILE=/home/smarton/models/10eros-max/10Eros_Max_h3_8stepTURBO_beta7_fix1.safetensors
          export H3_TRANSFORMER_LAYOUT=comfy_pruned MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1
-         NEED="$H3_TRANSFORMER_FILE /home/smarton/models/10eros-max/.sha256ok"; SEL=$DRV; K=test_t648_eros;;
+         NEED="$H3_TRANSFORMER_FILE $H3_TRANSFORMER_FILE.sha256ok"; SEL=$DRV; K=test_t648_eros;;
   release) [ $ARM = on ] || { echo "[t648] release runs only on"; exit 3; }
          export H3_TRANSFORMER_FILE=/home/smarton/models/10eros-max/10Eros_Max_h3_8stepTURBO_beta7_fix1.safetensors
          export H3_TRANSFORMER_LAYOUT=comfy_pruned MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 T648_SEEDS=0
-         NEED="$H3_TRANSFORMER_FILE /home/smarton/models/10eros-max/.sha256ok"; SEL=$DRV; K=test_t648_release;;
+         NEED="$H3_TRANSFORMER_FILE $H3_TRANSFORMER_FILE.sha256ok"; SEL=$DRV; K=test_t648_release;;
   repro) [ $ARM = on ] || { echo "[t648] repro runs only on"; exit 3; }
          export MINIMAX_H3_DYNAMIC_LENGTH=0
          SEL=$T/test_pipeline_minimax_h3.py; K="test_traced_audio_decode_after_release and 4x8_audio_trace";;
