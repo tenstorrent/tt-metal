@@ -91,10 +91,10 @@ def _check(actual, expected, what):
     assert p >= PCC, f"{what}: PCC {p:.6f} < {PCC}"
 
 
-def _model(mesh_device, prefill_chunk=PREFILL_CHUNK):
+def _model(mesh_device, prefill_chunk=PREFILL_CHUNK, max_seq_len=MAX_SEQ_LEN):
     """The bounded random-weight stack, one user per chip, and its HF reference -> (model, hf_model, cfg)."""
     os.environ.setdefault("HF_MODEL", "Qwen/Qwen3.8-Flash-Next")
-    args = Qwen38FlashNextModelArgs(mesh_device, max_batch_size=1, max_seq_len=MAX_SEQ_LEN)
+    args = Qwen38FlashNextModelArgs(mesh_device, max_batch_size=1, max_seq_len=max_seq_len)
     args.moe_num_experts = N_EXPERTS
     cfg = ref.text_config(num_experts=N_EXPERTS, ngram_vocab_size_base=ref.TEST_NGRAM_VOCAB_BASE, indexer_budget=BUDGET)
     hf_model = ref.causal_lm(cfg, N_LAYERS)

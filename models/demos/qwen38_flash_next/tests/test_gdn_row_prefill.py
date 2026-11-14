@@ -8,8 +8,10 @@ model each time: users of different lengths in different rows and columns prefil
 out after its prompt), decode, then new users prefilled into a free slot and a reused slot while the others wait
 (their state, including the decode conv window that moved on since their prefill, must not change), and decode of
 everyone again. Every prefill's and decode step's logits, and every user's GDN recurrent state, conv windows and conv
-carry at the end, must agree between the two paths (PCC >= 0.9995; they differ only by op order and rounding), and
-every prefill's and decode step's logits must have the same argmax. Hardware only (sparse_sdpa).
+carry at the end, must be bit-identical between the two paths: the row pass runs every op that depends on the token
+count per user (in-projection, conv), so a near match would hide a real difference, which the real checkpoint
+amplifies through its 48 layers. Two pass sizes: the stack's 128-token passes, and the benchmark's 1024-token passes
+with ~4K-token prompts. Hardware only (sparse_sdpa).
 """
 
 import os
@@ -22,9 +24,9 @@ from models.demos.qwen38_flash_next.sim import ON_SIMULATOR
 from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy, pcc
 from models.demos.qwen38_flash_next.tests.test_galaxy_slots import _model
 
-# The two paths differ only by op order: layer 0's GDN state is bit-identical, and the rounding then grows by layer and
-# with the prompt (Galaxy: lowest 0.99980 at the 384-token prompt, every check with the same argmax).
-PCC = 0.9995
+# (prefill pass in tokens per user or None for the stack's own, prompt length multiplier): the stack's passes, and the
+# benchmark's 1024-token passes with the longest prompt at 384 * 11 + 8 = 4232 tokens (bench ISL 4224).
+PASSES = {"stack": (None, 1), "bench_1024": (1024, 11)}
 
 
 def _chips(t):
@@ -32,7 +34,7 @@ def _chips(t):
     return torch.stack([ttnn.to_torch(d).float() for d in ttnn.get_device_tensors(t)])
 
 
-def _scenario(model, cfg):
+def _scenario(model, cfg, scale):
     """-> [(what, logits)], {name: GDN state tensor} of the scenario."""
     rows, cols = model.rows, model.cols
     g = torch.Generator().manual_seed(11)
@@ -50,13 +52,14 @@ def _scenario(model, cfg):
             out.append((f"decode at {model.slots.position[active].tolist()}", logits[active]))
 
     first = {0: 300, 5: 130, 6: 64, 18: 384, 31: 200}  # slot -> prompt length; 5 and 6 share a row
+    first = {s: n * scale for s, n in first.items()}
     seqs = {s: torch.randint(0, cfg.vocab_size, (n + 8,), generator=g) for s, n in first.items()}
     logits = model.prefill_slots({s: seqs[s][:n] for s, n in first.items()})
     out += [(f"prefill slot {s}", logits[s]) for s in sorted(first)]
     decode(seqs, 2)
     # New users while the others wait: slot 7 (a free chip of the row of 5 and 6) and slot 18 reused, shorter.
     model.slots.free(18)
-    second = {7: 200, 18: 96}
+    second = {7: 200 * scale, 18: 96 * scale}
     for s, n in second.items():
         seqs[s] = torch.randint(0, cfg.vocab_size, (n + 8,), generator=g)
     logits = model.prefill_slots({s: seqs[s][:n] for s, n in second.items()})
@@ -79,8 +82,15 @@ def _scenario(model, cfg):
 @parametrize_galaxy()
 @pytest.mark.timeout(4 * 3600)
 @pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
-def test_row_prefill_matches_per_user(mesh_device):
-    model, _, cfg = _model(mesh_device)
+@pytest.mark.parametrize("passes", list(PASSES))
+def test_row_prefill_matches_per_user(mesh_device, passes):
+    chunk, scale = PASSES[passes]
+    if chunk is None:
+        model, _, cfg = _model(mesh_device)
+    else:
+        longest = 384 * scale + 8
+        model, _, cfg = _model(mesh_device, prefill_chunk=chunk, max_seq_len=-(-(longest + 64) // 1024) * 1024)
+    print(f"row test: prefill_chunk {model.prefill_chunk}, prompt lengths x{scale}")
     results = {}
     saved = os.environ.get("QWEN38_GDN_ROW_PREFILL")
     try:
@@ -89,7 +99,7 @@ def test_row_prefill_matches_per_user(mesh_device):
             model.reset_state()
             for s in range(model.slots.n_slots):
                 model.slots.free(s)
-            results[mode] = _scenario(model, cfg)
+            results[mode] = _scenario(model, cfg, scale)
     finally:
         if saved is None:
             os.environ.pop("QWEN38_GDN_ROW_PREFILL", None)
@@ -98,20 +108,17 @@ def test_row_prefill_matches_per_user(mesh_device):
     (per_user, state_u), (per_row, state_r) = results["0"], results["1"]
     assert [w for w, _ in per_user] == [w for w, _ in per_row]
     # Every check is printed before any assertion, so one failure still shows the whole picture (by length, step,
-    # reuse, state) - needed to tell rounding that grows with the prompt from a masking / carry error.
+    # reuse, state).
     failed = []
     for (what, a), (_, b) in zip(per_user, per_row):
-        p = pcc(a, b)
-        same_top1 = bool(torch.equal(a.float().argmax(-1), b.float().argmax(-1)))
+        same = bool(torch.equal(a, b))
         diff = float((a.float() - b.float()).abs().max())
-        print(f"{what}: PCC {p:.6f} (per row vs per user), same argmax {same_top1}, max |diff| {diff:.4g}")
-        if p < PCC:
-            failed.append(f"{what}: PCC {p:.6f}")
-        if not same_top1:
-            failed.append(f"{what}: argmax differs")
+        print(f"{what}: bit-identical {same}, PCC {pcc(a, b):.6f} (per row vs per user), max |diff| {diff:.4g}")
+        if not same:
+            failed.append(f"{what}: max |diff| {diff:.4g}")
     for name in state_u:
-        p = pcc(state_r[name], state_u[name])
-        print(f"{name}: PCC {p:.6f}")
-        if p < PCC:
-            failed.append(f"{name}: PCC {p:.6f}")
-    assert not failed, f"{len(failed)} check(s) failed (PCC {PCC}, same argmax): " + "; ".join(failed)
+        same = bool(torch.equal(state_r[name], state_u[name]))
+        print(f"{name}: bit-identical {same}, PCC {pcc(state_r[name], state_u[name]):.6f}")
+        if not same:
+            failed.append(name)
+    assert not failed, f"{len(failed)} check(s) not bit-identical: " + "; ".join(failed)

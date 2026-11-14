@@ -280,6 +280,7 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         sel = ttnn.reshape(self._row_values(sel_h, ttnn.bfloat16), (B, K1, T + K1))
         waiting = valid == 0
         windows = [ttnn.clone(w) for w in self._row_conv] if waiting.any() else None
+        old_rec = ttnn.clone(self._row_rec) if waiting.any() else None
 
         self.B = B
         self.rec_state, self.conv_states = self._row_rec, self._row_conv
@@ -303,6 +304,8 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         ttnn.copy(self._batched_conv_carry, self._row_carry)
         ttnn.deallocate(self._batched_conv_carry)
         self._batched_conv_carry = None
+        if old_rec is not None:
+            self._keep_waiting_state(self._row_rec, old_rec, waiting, (B, 1, 1, 1))
         if windows is not None:
             wait = ttnn.reshape(self._row_values(waiting.float(), ttnn.bfloat16), (1, B, 1))
             for w, old in zip(self._row_conv, windows):
@@ -333,6 +336,7 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         # waits (a user decoding before this prefill) must keep its window, which has moved on since its prefill.
         waiting = valid == 0
         windows = [ttnn.clone(w) for w in self.conv_states] if waiting.any() else None
+        old_rec = ttnn.clone(self.rec_state) if waiting.any() else None
         fused_chunk.chunk_gated_delta_rule_fused_adapter = masked
         try:
             out = self.forward_prefill(x, chunk_size=chunk_size, capture_state=True)
@@ -340,6 +344,8 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
             fused_chunk.chunk_gated_delta_rule_fused_adapter = saved
             self._row_valid = None
             ttnn.deallocate(mask)
+        if old_rec is not None:
+            self._keep_waiting_state(self.rec_state, old_rec, waiting, (1, 1, 1, 1))
         if windows is not None:
             wait = self._row_values(waiting.float(), ttnn.bfloat16)
             for w, old in zip(self.conv_states, windows):
@@ -376,6 +382,19 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         ttnn.deallocate(sel_t)
         ttnn.deallocate(xin)
         return out, new_state
+
+    def _keep_waiting_state(self, state, old, waiting, shape):
+        """Put back old (a copy of state from before the pass, consumed) where waiting (bool, one value per mesh row
+        and user, reshaped to shape to broadcast over state): beta = g = 0 makes the pass the identity for a waiting
+        user, but the chunk op's fp32 matmuls still round its state; it must keep it exactly. x * 1 + y * 0 = x."""
+        keep = ttnn.reshape(self._row_values(waiting.float(), ttnn.float32), shape)
+        take = ttnn.reshape(self._row_values((~waiting).float(), ttnn.float32), shape)
+        kept_old = ttnn.multiply(old, keep, dtype=ttnn.float32)
+        kept_new = ttnn.multiply(state, take, dtype=ttnn.float32)
+        kept = ttnn.add(kept_old, kept_new, dtype=ttnn.float32)
+        ttnn.copy(kept, state)
+        for t in (keep, take, kept_old, kept_new, kept, old):
+            ttnn.deallocate(t)
 
     def _row_values(self, values, dtype, _=None):
         """values [rows, *shape] -> one value per mesh row (the same on the row's columns), TILE [1, *shape]."""

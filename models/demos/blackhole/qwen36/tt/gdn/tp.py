@@ -379,6 +379,53 @@ class TPGatedDeltaNet:
         # SiLU stays separate (folding via conv_config.activation drops PCC to ~0.84 on this depthwise).
         return ttnn.silu(out, memory_config=_dram), new_state
 
+    def _project_qkvzab_users(self, x_flat, B, T):
+        """_project_qkvzab over B users' tokens x_flat [1, B * T, .], one user at a time -> (qkv, z, a, b), each
+        [1, B * T, .] DRAM. The fused all-gather matmul accumulates its K blocks in an order that depends on the
+        number of tokens, so one B * T projection rounds a few elements differently from the B = 1 one (one bf16
+        step in ~1e-7 of the outputs); the real checkpoint amplifies that through the layers (row vs per-user logit
+        PCC 0.77 at 48 layers). Per user, every output is the B = 1 one."""
+        _dram = ttnn.DRAM_MEMORY_CONFIG
+        if B == 1:
+            return self._project_qkvzab(x_flat, T, out_mc=_dram)
+        parts = [[], [], [], []]
+        for u in range(B):
+            x_u = ttnn.slice(x_flat, (0, u * T, 0), (1, (u + 1) * T, x_flat.shape[-1]))
+            for part, t in zip(parts, self._project_qkvzab(x_u, T, out_mc=_dram)):
+                part.append(t)
+            ttnn.deallocate(x_u)
+        joined = []
+        for part in parts:
+            joined.append(ttnn.concat(part, dim=1, memory_config=_dram))
+            for t in part:
+                ttnn.deallocate(t)
+        return tuple(joined)
+
+    def _conv1d_prefill_users(self, qkv, conv_state):
+        """_conv1d_prefill over a batch of users, one user at a time: qkv [B,T,C], conv_state [B,K-1,C] or None
+        (zeros) -> (out [B,T,C], new_state [B,K-1,C]) DRAM TILE. Row u is what _conv1d_prefill returns for user u
+        alone (one prepared weight and one program for every user)."""
+        B, T, C = qkv.shape[0], qkv.shape[1], qkv.shape[2]
+        K1 = self.K - 1
+        outs, states = [], []
+        for u in range(B):
+            x_u = ttnn.slice(qkv, (u, 0, 0), (u + 1, T, C))
+            carry_u = None if conv_state is None else ttnn.slice(conv_state, (u, 0, 0), (u + 1, K1, C))
+            out_u, state_u = self._conv1d_prefill(x_u, T, carry_u)
+            ttnn.deallocate(x_u)
+            if carry_u is not None:
+                ttnn.deallocate(carry_u)
+            outs.append(out_u)
+            states.append(state_u)
+        if B == 1:
+            return outs[0], states[0]
+        _dram = ttnn.DRAM_MEMORY_CONFIG
+        out = ttnn.concat(outs, dim=0, memory_config=_dram)
+        new_state = ttnn.concat(states, dim=0, memory_config=_dram)
+        for t in outs + states:
+            ttnn.deallocate(t)
+        return out, new_state
+
     def _row_proj(self, x, weight):
         """Row-parallel out projection: DRAM-sharded decode/prefill matmul (K=gdn_value_dim_tp),
         matching the in-proj. Falls back to plain interleaved on single device (no sharded memcfg)."""
@@ -850,7 +897,7 @@ class TPGatedDeltaNet:
         # (the projection is per-token; user boundaries don't matter to a linear layer) since
         # _project_qkvzab's slicing assumes a leading dim of 1.
         x_flat = ttnn.reshape(x, (1, B * T, x.shape[-1]))
-        qkv_flat, z_flat, a_flat, b_flat = self._project_qkvzab(x_flat, B * T, out_mc=ttnn.DRAM_MEMORY_CONFIG)
+        qkv_flat, z_flat, a_flat, b_flat = self._project_qkvzab_users(x_flat, B, T)
         qkv = ttnn.reshape(qkv_flat, (B, T, D))
         z = ttnn.reshape(z_flat, (B, T, self.qkvz_dim_tp - D))
         a = ttnn.reshape(a_flat, (B, T, Nv))
@@ -868,18 +915,24 @@ class TPGatedDeltaNet:
                 mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
             )
         conv_carry_in = self._batched_conv_carry if carry else None
-        conv, conv_new_state = _causal_conv1d_fir(
-            qkv,
-            None,
-            None,
-            self.K,
-            self.mesh,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            conv_state=conv_carry_in,
-            weight_taps=tw["conv_taps"],
-            bias_dev=None,
-            valid_len=valid_lens,
-        )
+        if self._gdn_conv1d and valid_lens is None:
+            # Same rule and the same conv as forward_prefill: the native depthwise conv1d (fp32 accumulation), one
+            # user at a time, so each user's conv output is the one its B = 1 prefill computes. The MAC FIR rounds
+            # every partial sum to bf16, which drifts from the B = 1 path on real weights.
+            conv, conv_new_state = self._conv1d_prefill_users(qkv, conv_carry_in)
+        else:
+            conv, conv_new_state = _causal_conv1d_fir(
+                qkv,
+                None,
+                None,
+                self.K,
+                self.mesh,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                conv_state=conv_carry_in,
+                weight_taps=tw["conv_taps"],
+                bias_dev=None,
+                valid_len=valid_lens,
+            )
         if carry_select is not None:
             assert conv_carry_in is not None, "carry_select needs carry=True"
             ttnn.deallocate(conv_new_state)
@@ -980,7 +1033,8 @@ class TPGatedDeltaNet:
         gated = _gate_mul(out_f, z, None, gate=self.out_gate)
         ttnn.deallocate(out_f)
         ttnn.deallocate(z)
-        partial = ttnn.linear(gated, tw["out"], compute_kernel_config=self.cfg, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        # forward_prefill's out projection (its program config) over the B * T tokens.
+        partial = self._row_proj(ttnn.reshape(gated, (1, B * T, self.value_dim_tp)), tw["out"])
         ttnn.deallocate(gated)
         partial = ttnn.reshape(partial, (1, B, T, partial.shape[-1]))
         return tpc.tp_all_reduce(partial, self.mesh, self.tt_ccl, self.args)
