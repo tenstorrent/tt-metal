@@ -46,3 +46,8 @@ ttp push --own-branch --detach. result.json needs `message` for chat c3897f6 and
 - chain648.sh: retries once when the first try self-timed-out (cold cache fill), else as before. Units: turbo-off-a
   turbo-on-a turbo-off-b turbo-on-b eros-off-a eros-on-a eros-off-b eros-on-b release-on e2e-on.
 - Driver: chain648r3 (t648/r3.sh); done marker t648/chain648.done; results t648/chain648.results; compare t648/compare648.txt.
+- CPU tests at d37966fe021: 2 of test_trace_release_minimax_h3.py failed with AttributeError
+  '_prepared_audio_ccl': 34e6943a5b7 added that Vocoder attribute and our #636 test's object.__new__ fake lacked it
+  (an ltx-rt regression, not the AdaLN change). Fixed in a separate test commit 47b6cd287ae (the fake carries one prepared
+  entry; asserts re-capture keeps it, full release drops it). cpu648: 14 passed. Chain relaunched as chain648r3b
+  (run 2564, BUILD_RC=t648/build648.r3.rc, CHAIN_ROUND=r3); device head 47b6cd287ae.
