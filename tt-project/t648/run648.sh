@@ -3,6 +3,7 @@
 #   turbo <on|off>: test_t648_turbo (test_turbo_end_to_end's fl2va 768p Turbo request), seeds T648_SEEDS in one pipeline
 #   eros  <on|off>: test_t648_eros (sulphur's 10Eros H3 serve: t2va 124f 768x1344, 9 steps, bucketed), seeds T648_SEEDS
 #   repro on      : #647's test_traced_audio_decode_after_release (release_traces + re-capture), AdaLN tables on
+#   release on    : eros pipeline, tables on: gen, release_traces(), same gen again; must match (h3-release-trace cell)
 #   e2e   on      : the unmodified test_turbo_end_to_end 4x8 5s with the final defaults (step 4)
 # Arm off sets MINIMAX_H3_ADALN_PRECOMPUTE=0; on leaves the default and sets it to 1.
 # Optional PART (a|b) splits a cell's seeds over two jobs (a: seed 0, b: seeds 1,2; out_<cell>_<arm>_<part>), so every
@@ -31,7 +32,7 @@ unset TT_DIT_CACHE_DIR MINIMAX_H3_WARMUP_SKIP_DECODE_WARM MINIMAX_H3_RECAPTURE_K
 case $ARM in on) export MINIMAX_H3_ADALN_PRECOMPUTE=1;; off) export MINIMAX_H3_ADALN_PRECOMPUTE=0;; *) echo "[t648] bad arm $ARM"; exit 3;; esac
 export MINIMAX_H3_MODEL_PATH=/home/smarton/models/minimax-h3 T648_SEEDS=${T648_SEEDS:-0,1,2}
 case $PART in a) T648_SEEDS=0;; b) T648_SEEDS=1,2;; "") ;; *) echo "[t648] bad part $PART"; exit 3;; esac
-case $CELL in turbo|e2e) FAM=turbo;; *) FAM=$CELL;; esac
+case $CELL in turbo|e2e) FAM=turbo;; release) FAM=eros;; *) FAM=$CELL;; esac
 export TT_DIT_CACHE_DIR=$R/dit_cache/$FAM MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1; mkdir -p $TT_DIT_CACHE_DIR
 T=$W/models/tt_dit/tests/models/minimax_h3; DRV=$T/test_t648_drive.py; NEED=
 turbo_env() {
@@ -44,6 +45,10 @@ case $CELL in
   eros)  export H3_TRANSFORMER_FILE=/home/smarton/models/10eros-max/10Eros_Max_h3_8stepTURBO_beta7_fix1.safetensors
          export H3_TRANSFORMER_LAYOUT=comfy_pruned MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1
          NEED="$H3_TRANSFORMER_FILE /home/smarton/models/10eros-max/.sha256ok"; SEL=$DRV; K=test_t648_eros;;
+  release) [ $ARM = on ] || { echo "[t648] release runs only on"; exit 3; }
+         export H3_TRANSFORMER_FILE=/home/smarton/models/10eros-max/10Eros_Max_h3_8stepTURBO_beta7_fix1.safetensors
+         export H3_TRANSFORMER_LAYOUT=comfy_pruned MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 T648_SEEDS=0
+         NEED="$H3_TRANSFORMER_FILE /home/smarton/models/10eros-max/.sha256ok"; SEL=$DRV; K=test_t648_release;;
   repro) [ $ARM = on ] || { echo "[t648] repro runs only on"; exit 3; }
          export MINIMAX_H3_DYNAMIC_LENGTH=0
          SEL=$T/test_pipeline_minimax_h3.py; K="test_traced_audio_decode_after_release and 4x8_audio_trace";;

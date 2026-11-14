@@ -11,7 +11,7 @@ FAIL=0
 trap 'rc=$?; [ $rc = 0 ] && rc=$FAIL; echo $rc > "$M"' EXIT
 mkdir -p $R/tmp
 # Gate: the release build (detached run 2528) and the host-only tests pass before any device job.
-B=/home/smarton/fasth3/tt-metal/tt-project/state/runs/2528/build648.rc
+B=${BUILD_RC:-/home/smarton/fasth3/tt-metal/tt-project/state/runs/2528/build648.rc}
 while [ ! -s $B ]; do sleep 60; done
 [ "$(cat $B)" = 0 ] || { echo "build rc $(cat $B)" >> $CHAIN_LOG; FAIL=1; exit 0; }
 if ! $D/cpu648.sh > $D/cpu648.log 2>&1; then echo "cpu tests failed: $(tail -1 $D/cpu648.log)" >> $CHAIN_LOG; FAIL=1; exit 0; fi
@@ -33,7 +33,7 @@ device_fault_after() {
   return 1
 }
 # Split cells (<cell>-<arm>-<part>; a: seed 0, b: seeds 1,2) so every job ends under ~1200 s (run648.sh header).
-for m in ${CHAIN_MODES:-turbo-off-a turbo-on-a turbo-off-b turbo-on-b eros-off-a eros-on-a eros-off-b eros-on-b}; do
+for m in ${CHAIN_MODES:-turbo-off-a turbo-on-a turbo-off-b turbo-on-b eros-off-a eros-on-a eros-off-b eros-on-b release-on e2e-on}; do
   cell=${m%%-*}; rest=${m#*-}; arm=${rest%%-*}; part=${rest#*-}; [ "$part" = "$rest" ] && part=
   ok=0; out=$R/out_${cell}_${arm}${part:+_$part}
   for t in 1 2; do
@@ -47,6 +47,9 @@ for m in ${CHAIN_MODES:-turbo-off-a turbo-on-a turbo-off-b turbo-on-b eros-off-a
     [ $ok = 1 ] && break
     # a killed, timed-out or preempted job, or a deterministic failure, is not retried
     case "$CHAIN_JOB_STATUS" in killed|preempted|timeout|timed_out) break;; esac
+    # a self-timeout (run648.sh's budget) on the first try is a cold weight/JIT cache filling: retry once (t647/NOTES.md)
+    if [ $t = 1 ] && grep -qE "^\[t648\] cell .* rc=124|Timeout >" $out/run.log 2>/dev/null \
+       && ! grep -qE "TT_FATAL|TT_THROW|AssertionError" $out/run.log; then continue; fi
     if grep -qE "Traceback|TT_FATAL|TT_THROW|FAILED|AssertionError|Timeout" $out/run.log 2>/dev/null; then break; fi
   done
   echo "$m ok=$ok job=$CHAIN_JOB_ID status=$CHAIN_JOB_STATUS exit=$CHAIN_JOB_EXIT" >> $D/chain648.results

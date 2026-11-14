@@ -26,3 +26,23 @@ ttp push --own-branch --detach. result.json needs `message` for chat c3897f6 and
 - chain648.sh stops the whole chain, no retry, if our job's broker log or a later broker row shows a chip off the bus,
   a failed post-job verify/reset or a power-cycle (marker chain648.safety_stop). Relaunched as CHAIN_ROUND=r2.
 - Applies to #647 too: its e2e job needs the same cache + decode-warm skip (job 649 was still on the audio warm at 1500 s).
+
+## Round r3 (run 2564, 2026-11-13 16:30 PST; coordinator update 16:06/16:10 PST)
+- origin/ltx-rt moved to 34e6943a5b7 (sulphur's H3 4x8 audio trace fix). Rebased d88df9bc4f2 alone onto it, without #647's
+  c06bef22682: new head d37966fe021 (clean rebase; tag archive/t648-pre-rebase-d88df9b keeps the old one). Tree gains
+  #645's conv3d C++ (7e3e32abbc7), so build648 reruns (incremental, ccache).
+- Stopped chain648r2 (run 2554) with `ttp detach --stop`; cancelled its queued job 689 (old head, never started) with
+  `tt-device-mcp kill 689`: its only use would have been filling dit_cache, and turbo's was already written by 683.
+- Job 683 (turbo-off-a, old head) self-timed-out at the 1380 s budget (rc 124), no chip fault. Where its time went
+  (log timestamps): queue wait 23:30-23:36; DiT/text/audio/VAE convert + cache write 23:37-23:54 (cold
+  dit_cache/turbo, now written); denoise warm 1.5 min; then 'Warming prompt encoder keyframe layouts' (28, cold JIT)
+  still compiling at the kill. With the turbo cache and the JIT from 683, the next turbo job skips ~15 min.
+- DiT code is unchanged by the rebase, so dit_cache/turbo (and JIT data/t648/jit) are reused as is.
+- 10Eros: the drive now warms at 9 steps (was 3): beta7_fix1's PDD heads go striped after a step-count change inside
+  one process (sulphur note 04d324b7c7dfacee); sulphur serves 9 steps, one count per process.
+- h3-release-trace is now `release-on` (test_t648_release): eros pipeline, tables on, gen seed 0, release_traces(),
+  same gen again; must match. #647's audio repro test left with c06bef22682.
+- cpu648.sh drops #647's four audio-capture tests (not on this head).
+- chain648.sh: retries once when the first try self-timed-out (cold cache fill), else as before. Units: turbo-off-a
+  turbo-on-a turbo-off-b turbo-on-b eros-off-a eros-on-a eros-off-b eros-on-b release-on e2e-on.
+- Driver: chain648r3 (t648/r3.sh); done marker t648/chain648.done; results t648/chain648.results; compare t648/compare648.txt.

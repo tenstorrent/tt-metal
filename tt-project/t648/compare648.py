@@ -51,3 +51,9 @@ if os.path.exists(log):
     print("repro on:", "VERDICT pass" if ok else "VERDICT fail", "|", "".join(re.findall(r"^\[t648\] cell .*rc=.*$", text, re.M)))
     fail += not ok
 sys.exit(1 if fail else 0)
+
+log = f"{root}/out_release_on/run.log"
+if os.path.exists(log):
+    text = open(log, errors="replace").read()
+    ok = re.search(r"^=+ 1 passed", text, re.M) is not None
+    print("release on:", "VERDICT pass" if ok else "VERDICT fail", "|", " ".join(re.findall(r"t648 release \w+: [^\n]*", text)))
