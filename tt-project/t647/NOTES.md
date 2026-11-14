@@ -40,3 +40,9 @@
 - Device: repro test rewritten as the guard path (untraced refs at 5 s and 4 s, release, traced capture and replay at each).
   The e2e cell reuses a hardlinked copy of #648's turbo weight cache and its JIT kernels, with SKIP_DECODE_WARM=1. -t is 1400.
 - Relaunch: `ttp detach chain647r3 -- env CHAIN_MODES='repro e2e' CHAIN_ROUND=r3 bash tt-project/t647/chain647.sh`.
+
+## Round r3 result (2026-11-13 17:45 PST)
+- Head 48aa8e0d444 (on e3c042599ed = #648's 47b6cd287ae test fix, on ltx-rt 34e6943a5b7). ttp checks passed (run 2565).
+- h3-release-audio-repro: blx04 job 692, exit 0, 1 passed (test_traced_audio_decode_after_release[blackhole-4x8_audio_trace]). Capture and replay after release_traces, at 5 s and a new 4 s length: all bit-identical to the untraced decode.
+- h3-turbo-e2e-default: blx04 job 699, exit 0, test_turbo_end_to_end[blackhole-4x8-5s] passed. mp4 md5 1a2d1a3fbea8389cce37bb9e5ac9f9b1, bit-identical to #636's 151ed6936f7 run. Still: data/t647/out_e2e/home/h3_turbo_artifacts/fl2va_turbo_1344x768_5s_4fwd_t3s.png.
+- Both post-job health gates: all 32 chips healthy, no reset needed. No device fault.
