@@ -22,16 +22,18 @@ for d in sorted(x for x in os.listdir(R) if x.startswith("out_")):
     if ref:
         print(f"  vs ref {ref}: " + ("PASS" if mp4 and all(m == ref for m in md5.values()) else "FAIL"))
     g0 = [n for n in mp4 if n.endswith("_0.mp4")]
-    g1 = [n for n in mp4 if n.endswith("_1.mp4")]
-    if not (g0 and g1):
+    gens = [n for n in mp4 if not n.endswith("_0.mp4")]  # gen 1 (first replay) and any extra replays (gen 2, ...)
+    if not (g0 and gens):
         print("  gen0/gen1 pair missing"); continue
-    a, b = f"{R}/{d}/{g0[0]}", f"{R}/{d}/{g1[0]}"
-    if md5[g0[0]] == md5[g1[0]]:
-        print("  gen1 vs gen0: bit-identical PASS"); continue
-    x, y = frames(a), frames(b)
-    if x.shape != y.shape:
-        print(f"  gen1 vs gen0: shape differs {x.shape} vs {y.shape} FAIL"); continue
-    pcc = np.corrcoef(x.ravel(), y.ravel())[0, 1]
-    mse = np.mean((x - y) ** 2)
-    psnr = float("inf") if mse == 0 else 10 * np.log10(255.0**2 / mse)
-    print(f"  gen1 vs gen0: PCC={pcc:.6f} PSNR={psnr:.2f} dB {'PASS' if pcc >= 0.999 and psnr >= 40 else 'FAIL'}")
+    for g in gens:
+        k = g.rsplit("_", 1)[1][:-4]
+        a, b = f"{R}/{d}/{g0[0]}", f"{R}/{d}/{g}"
+        if md5[g0[0]] == md5[g]:
+            print(f"  gen{k} vs gen0: bit-identical PASS"); continue
+        x, y = frames(a), frames(b)
+        if x.shape != y.shape:
+            print(f"  gen{k} vs gen0: shape differs {x.shape} vs {y.shape} FAIL"); continue
+        pcc = np.corrcoef(x.ravel(), y.ravel())[0, 1]
+        mse = np.mean((x - y) ** 2)
+        psnr = float("inf") if mse == 0 else 10 * np.log10(255.0**2 / mse)
+        print(f"  gen{k} vs gen0: PCC={pcc:.6f} PSNR={psnr:.2f} dB {'PASS' if pcc >= 0.999 and psnr >= 40 else 'FAIL'}")
