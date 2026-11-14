@@ -27,11 +27,17 @@ test_stale_record_with_its_own_trace_live_releases_and_recaptures, test_valid_re
 Without the vocoder change the first two fail with the production error text ("audio CCL buffer ('np', ...) is not prepared").
 With it: test_h3_audio_ccl_preparation.py + test_trace_release_minimax_h3.py: 22 passed (15 subtests).
 
-## Device checks (blx04 broker, one at a time): see chain659.results
+## Device checks (blx04 broker, one at a time; chain659.results)
+| unit | tree | job | rc | result | output md5 |
+|---|---|---|---|---|---|
+| (a) flow-base | 649f52ce79a | 755 | 1 (expected) | REPRO: `audio CCL buffer ('np', (1, 34, 1024), DataType.FLOAT32) is not prepared` at vocoder_ltx.py:502 -> manager.py:325/337, the f202 error | none |
+| (b) flow-fixed | 98102a9a5f1 | 756 | 0 | untraced warm, then traced served gen writes mp4 (video+audio); 2nd gen replays the audio trace bit-identically; program cache misses 0 | 5c59595653df001607288383ba3cdb08 |
+| (c) e2e-fixed (M-e4c7, #648 job 731's test_turbo_end_to_end[blackhole-4x8-5s]) | 98102a9a5f1 | 757 | 0 | fl2va 1344x768 124f, video+audio | 1a2d1a3fbea8389cce37bb9e5ac9f9b1 (same md5 as #648 job 731) |
 
-### Status (2026-11-13 21:45 PST)
-- Chain launched: `ttp detach chain659` (run 2606; rc in state/runs/2606/chain659.rc), build `ttp detach build659`
-  (rc in t659/build659.rc, log t659/build659.log). (a) flow-base submitted as blx04 job 755.
-- Next step on wake: read t659/chain659.results and data/t659/out_*/run.log; (a) must show `REPRO: audio CCL buffer
-  not prepared`; (b) and (c) ok=1 with audio streams; then `ttp checks` on 98102a9a5f1 and the hand-off.
-- Relaunch after a reboot: same `ttp detach chain659 ...` command (chainlib adopts job 755 and later ones).
+Flow driver: t659/test_t659_flow.py (ltx-server-style: build with warmup, untraced warm gen, then traced gens; copied into
+the tree only for the job, not part of the code commit). CPU tests on the fixed tree (t659/cpu659.sh, 31 exact ids):
+32 passed, 15 subtests passed.
+Videos: /home/smarton/fasth3/data/t659/out_flow_fixed/mp4/flow_s0.mp4 (still flow_s0_t3s.png: fox in snow, looks right);
+/home/smarton/fasth3/data/t659/out_e2e_fixed/home/h3_turbo_artifacts/fl2va_turbo_1344x768_5s_4fwd.mp4 (still *_t3s.png).
+Streams (ffprobe): video 5.17 s, audio 5.21 s in both.
+Chain run 2606 (rc 0), 2026-11-13 21:42-22:17 PST.
