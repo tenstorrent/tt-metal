@@ -144,6 +144,35 @@ void kernel_main() {
                 1u});  // increment 1
     }
 
+    // Completion route. On an even-sized ring the data sends alternate between two routes per packet
+    // (load_balance_across_alt_routes): the forward kernel between 4 and 3 hops, the backward one between 3 and 4
+    // (8 devices), so the device at distance 4 (the antipode, a routing tie) gets this sender's data over BOTH arcs.
+    // One completion increment over one arc is not ordered with the data that took the other arc: the antipode could
+    // pass its completion wait while a packet was still in flight (a stale output tile, e.g. in a traced replay with no
+    // host gaps). Each kernel therefore sends its completion over the longer of its two routes, the one that reaches
+    // the antipode: the antipode gets one increment per arc, each after that arc's data, and waits for one more.
+    const bool single_axis = ((line_hops > 0) != (rect_spine_hops > 0)) && rect_e_hops == 0 && rect_w_hops == 0;
+    const uint8_t axis_hops = line_hops > 0 ? line_hops : rect_spine_hops;
+    const uint8_t axis_hops_alt = line_hops > 0 ? line_hops_alt : rect_spine_hops_alt;
+    const bool antipode_both_arcs = load_balance_across_alt_routes && single_axis && axis_hops > 0 &&
+                                    axis_hops_alt > 0 && axis_hops != axis_hops_alt;
+    uint8_t done_route_id = sem_route_id;
+    if constexpr (enable_fabric && load_balance_across_alt_routes) {
+        if (antipode_both_arcs && axis_hops_alt > axis_hops) {
+            done_route_id = PacketHeaderPool::allocate_header_n(num_connections);
+            uint8_t starts[1] = {1};
+            fabric_api::fabric_multicast_noc_unicast_atomic_inc_set_state<
+                UnicastAtomicIncUpdateMask::Val | UnicastAtomicIncUpdateMask::Flush>(
+                fabric_connection,
+                done_route_id,
+#ifndef FABRIC_2D
+                starts,
+#endif
+                ranges_alt,
+                tt::tt_fabric::NocUnicastAtomicIncCommandHeader{0u, 1u});
+        }
+    }
+
     // Initialization barrier:
     // In some cases we don't have a guarantee that the output tensor has been allocated
     // on remote devices (every device's command queue executes asynchronously). So we wait
@@ -310,14 +339,16 @@ void kernel_main() {
             safe_get_noc_addr(barrier_sem_noc0_x, barrier_sem_noc0_y, barrier_sem, 0);
         fabric_api::fabric_multicast_noc_unicast_atomic_inc_with_state<UnicastAtomicIncUpdateMask::DstAddr>(
             fabric_connection,
-            sem_route_id,
+            done_route_id,
             tt::tt_fabric::NocUnicastAtomicIncCommandHeader{barrier_sem_noc_addr_in_pkt, 0});
     }
-    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem), barrier_wait_value);
+    // The antipode sender's completion comes over both arcs (see the completion route): one more increment.
+    const uint32_t completion_wait_value = barrier_wait_value + (antipode_both_arcs ? 1u : 0u);
+    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem), completion_wait_value);
     // Atomic decrement (add -value), not reset to 0, so any increments from other phases are preserved.
     noc_semaphore_inc(
         safe_get_noc_addr(barrier_sem_noc0_x, barrier_sem_noc0_y, barrier_sem),
-        (uint32_t)(-(int32_t)barrier_wait_value));
+        (uint32_t)(-(int32_t)completion_wait_value));
 
     if constexpr (enable_fabric) {
         close_connections(fabric_connection);
