@@ -11,6 +11,9 @@ for t in test_schedule_equality_is_bitwise test_row_plan_appends_then_restarts_t
   test_pipeline_stays_on_device_when_tables_cannot_be_used test_pipeline_routes_a_slot_subset_onto_the_full_roles; do ids+=("$A::$t"); done
 for t in test_cold_capture_keeps_the_audio_tpad_masks test_gate_off_releases_the_audio_traces_too test_untraced_denoise_releases_nothing \
   test_release_traces_still_drops_the_audio_tpad_masks; do ids+=("$B::$t"); done
-# (r3, 2026-11-13: the head is rebased onto ltx-rt 34e6943a5b7 without #647's c06bef22682, so its four audio-capture tests are not here.)
+# (r4, 2026-11-13 19:45 PST: head rebased onto ltx-rt 48aa8e0d444, which carries #647's fix; its three post-release audio tests run too.)
+C=models/tt_dit/tests/unit/test_h3_audio_ccl_preparation.py::PreparationTest
+for t in test_traced_decode_after_release_warms_eagerly_before_capture test_new_shape_with_a_live_trace_is_still_rejected \
+  test_skipped_decode_warm_keeps_the_audio_warm_a_capture_needs; do ids+=("$C::$t"); done
 echo "[t648] cpu tests at $(git rev-parse HEAD)"
 python -m pytest -c pytest.ini --rootdir=. -p no:cacheprovider -q "${ids[@]}"
