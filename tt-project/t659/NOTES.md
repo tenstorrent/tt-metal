@@ -28,3 +28,10 @@ Without the vocoder change the first two fail with the production error text ("a
 With it: test_h3_audio_ccl_preparation.py + test_trace_release_minimax_h3.py: 22 passed (15 subtests).
 
 ## Device checks (blx04 broker, one at a time): see chain659.results
+
+### Status (2026-11-13 21:45 PST)
+- Chain launched: `ttp detach chain659` (run 2606; rc in state/runs/2606/chain659.rc), build `ttp detach build659`
+  (rc in t659/build659.rc, log t659/build659.log). (a) flow-base submitted as blx04 job 755.
+- Next step on wake: read t659/chain659.results and data/t659/out_*/run.log; (a) must show `REPRO: audio CCL buffer
+  not prepared`; (b) and (c) ok=1 with audio streams; then `ttp checks` on 98102a9a5f1 and the hand-off.
+- Relaunch after a reboot: same `ttp detach chain659 ...` command (chainlib adopts job 755 and later ones).
