@@ -51,3 +51,12 @@ ttp push --own-branch --detach. result.json needs `message` for chat c3897f6 and
   (an ltx-rt regression, not the AdaLN change). Fixed in a separate test commit 47b6cd287ae (the fake carries one prepared
   entry; asserts re-capture keeps it, full release drops it). cpu648: 14 passed. Chain relaunched as chain648r3b
   (run 2564, BUILD_RC=t648/build648.r3.rc, CHAIN_ROUND=r3); device head 47b6cd287ae.
+
+## r4 (2026-11-13 19:35-19:50 PST)
+- chain648r3c stopped (eros moot on 47b6cd287ae: test traces audio with warmup off; 48aa8e0d444 fixes it).
+- Rebased onto origin/ltx-rt 48aa8e0d444 as d5fb872bf6e; 17 CPU tests pass. chain648r4 (run 2588) launched.
+- eros-off-a: blx04 job 723 on d5fb872bf6e, rc 0, seed 0 mp4 md5 5c59595653df001607288383ba3cdb08.
+- Coordinator 19:45: base on #650's e5ee8fa1625 (review #656, lands first). Rebased in place between units as
+  649f52ce79a (T648_COMMIT updated); diff vs d5fb872bf6e is only pipeline_ltx.py, pipeline_ltx_distilled.py and
+  test_ltx_dit_trace_reload.py, none imported by H3 code, so job 723 pairs with the later eros-on-a. 17 CPU tests pass
+  on 649f52ce79a (cpu648.r4b.log). Remaining units run on 649f52ce79a.
