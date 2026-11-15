@@ -31,6 +31,7 @@ Qwen36DecoderLayer (models/demos/blackhole/qwen36/tt/layer.py) is the structural
 replaced here by the hyper-connections.
 """
 
+import os
 from pathlib import Path
 
 import torch
@@ -54,6 +55,12 @@ SUPPORTED_LAYER_TYPES = ("linear_attention", "indexed_attention")
 def _sub(sd, name):
     """Weights of sub-module name, prefix stripped; a lazy checkpoint view stays lazy."""
     return sd.sub(f"{name}.") if hasattr(sd, "sub") else substate(sd, name)
+
+
+def gdn_row_prefill():
+    """The slot prefill runs a row's users' GDN in one pass (forward_prefill_users) unless
+    QWEN38_GDN_ROW_PREFILL=0 (one pass per user, forward_prefill_rows)."""
+    return os.environ.get("QWEN38_GDN_ROW_PREFILL", "1") != "0"
 
 
 class Qwen38FlashNextDecoderLayer:
@@ -197,10 +204,12 @@ class Qwen38FlashNextDecoderLayer:
     def restart_users(self, new):
         """New users in the slots new (bool [rows, cols]): their GDN state and PLE context / history start over."""
         new = torch.as_tensor(new, dtype=torch.bool)
+        if self.is_linear and new.any() and gdn_row_prefill():
+            self.attention.restart_users(new)
         for c in range(self.slot_users):
             if not new[:, c].any():
                 continue
-            if self.is_linear:
+            if self.is_linear and not gdn_row_prefill():
                 self.attention.restart_rows(c, new[:, c])
             if self.ple is not None:
                 self.ple_states[c].restart_rows(self.ngram.cfg.eos_token_id, new[:, c])
@@ -366,6 +375,8 @@ class Qwen38FlashNextDecoderLayer:
             y = self.attention.forward_decode_row(x, slots.keep)
             return ttnn.reshape(y, (1, 1, y.shape[-2], y.shape[-1]))
         n = slots.n_tokens
+        if gdn_row_prefill():  # every user of the row in one pass (Qwen38GatedDeltaNet.forward_prefill_users)
+            return self.attention.forward_prefill_users(x, slots.valid)
         parts = []
         for c, x_c in enumerate(self._segments(x, n)):
             if slots.valid[:, c].any():
