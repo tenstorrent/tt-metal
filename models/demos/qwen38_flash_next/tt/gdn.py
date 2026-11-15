@@ -35,10 +35,11 @@ The recurrent state of a user is a contiguous run of tiles of the batch, so _put
 page copy (update_padded_kv_cache direct_offset) whose offset is a runtime argument: one program for every user, and no
 rewrite of the other users' rows.
 """
-
+import os
 from contextlib import contextmanager
 
 import torch
+from loguru import logger
 
 import ttnn
 from models.demos.blackhole.qwen36.tt import tp_common as tpc
@@ -64,7 +65,12 @@ def gdn_state_dtype():
 
 def softplus_add_fp32(a, bias):
     """softplus(a + bias) -> fp32 (a bf16, bias fp32)."""
-    return ttnn.softplus(ttnn.add(a, bias, dtype=ttnn.float32), beta=1.0, threshold=20.0)
+    return ttnn.add(
+        a,
+        bias,
+        dtype=ttnn.float32,
+        activations=[ttnn.UnaryWithParam(ttnn.UnaryOpType.SOFTPLUS, 1.0, 20.0)],
+    )
 
 
 @contextmanager
@@ -78,10 +84,15 @@ def _fp32_g_gate():
 
 
 class Qwen38GatedDeltaNet(TPGatedDeltaNet):
-    def __init__(self, mesh, args, tw, tt_ccl, decode_fused=False):
+    def __init__(self, mesh, args, tw, tt_ccl, decode_fused=True):
         super().__init__(mesh, args, tw, tt_ccl)
-        # Decode recurrence through the fused ttnn.transformer.gdn_decode op instead of the ttnn op chain.
+        # Decode recurrence through the fused ttnn.transformer.gdn_decode op.
+        # Preserve the explicit caller configuration introduced on main.
         self.decode_fused = decode_fused
+
+        # TEN-53: experimental wider depthwise prefill convolution.
+        # Disabled by default pending Galaxy validation.
+        self.enable_wider_prefill_conv = os.environ.get("QWEN38_GDN_WIDE_PREFILL_CONV", "0") == "1"
         dt_bias = self.tw["dt_bias"]
         self.tw["dt_bias"] = ttnn.typecast(dt_bias, ttnn.float32)
         ttnn.deallocate(dt_bias)
@@ -91,6 +102,159 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         # One user per chip (init_users): the users that take a decode step. None in the one-user-per-row layout,
         # where every row decodes.
         self._keep = None
+        self._wide_conv1d_wprep = {}
+        self.wide_prefill_max_tokens = int(os.environ.get("QWEN38_GDN_WIDE_PREFILL_MAX_TOKENS", "256"))
+
+    def _conv1d_prefill_optimized(self, qkv, T, conv_state):
+        """Depthwise causal conv1d + SiLU via ttnn.conv1d. Returns (out [1,T,C], new_state [1,K-1,C]) DRAM TILE.
+
+        Prepends K-1 carry rows with padding=0 so one program serves every chunk (native pad only zeros,
+        so it can't inject cross-chunk carry into a shared trace).
+        """
+        # WIDTH_SHARDED is experimental for depthwise convolution.
+        # Log once per input length so the selected path is observable.
+        if not hasattr(self, "_wide_conv_logged"):
+            self._wide_conv_logged = set()
+
+        if T not in self._wide_conv_logged:
+            logger.info(
+                "TEN-53: experimental GDN prefill conv: T={}, channels={}",
+                T,
+                self.qkv_dim_tp,
+            )
+            self._wide_conv_logged.add(T)
+
+        dev, K, C = self.mesh, self.K, self.qkv_dim_tp
+        _dram = ttnn.DRAM_MEMORY_CONFIG
+        Lin = (K - 1) + T
+        if conv_state is None:
+            pad = ttnn.zeros(
+                [1, K - 1, C], device=dev, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=_dram
+            )
+            xin = ttnn.concat([pad, qkv], dim=1, memory_config=_dram)
+            ttnn.deallocate(pad)
+        else:
+            xin = ttnn.concat([conv_state, qkv], dim=1, memory_config=_dram)
+        # Preserve the last K-1 rows of the combined carry and input.
+        # This also handles chunks shorter than the convolution kernel.
+        state_slice = ttnn.slice(xin, (0, Lin - (K - 1), 0), (1, Lin, C))
+        state_tiled = ttnn.to_layout(state_slice, ttnn.TILE_LAYOUT)
+        new_state = ttnn.to_memory_config(state_tiled, _dram)
+
+        # Free only independently allocated intermediate buffers.
+        # Preserve new_state and any storage shared with xin.
+        keep_addresses = {xin.buffer_address(), new_state.buffer_address()}
+        if state_tiled.buffer_address() not in keep_addresses:
+            ttnn.deallocate(state_tiled)
+        keep_addresses.add(state_tiled.buffer_address())
+        if state_slice.buffer_address() not in keep_addresses:
+            ttnn.deallocate(state_slice)
+
+        xin = ttnn.to_layout(xin, ttnn.ROW_MAJOR_LAYOUT, memory_config=_dram)
+        xin = ttnn.reshape(xin, (1, Lin, 1, C))
+        cc = ttnn.init_device_compute_kernel_config(
+            dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=tpc.PACKER_L1_ACC
+        )
+        # Needs l1_small_size on the device (prefill/demo set 24576); matches the validated A/B config.
+        # TEN-53: experimental short-prefill depthwise convolution using
+        # HEIGHT_SHARDED; WIDTH_SHARDED is incompatible with current grouped weight lowering.
+        # Long sequences use the inherited Qwen3.6 implementation.
+        layouts = {
+            "HEIGHT": ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            "BLOCK": ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+            "WIDTH": ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        }
+        layout_name = os.environ.get("QWEN38_GDN_PREFILL_LAYOUT", "HEIGHT").upper()
+        if layout_name not in layouts:
+            raise ValueError(f"Unsupported GDN prefill layout: {layout_name}")
+        conv_layout = layouts[layout_name]
+        logger.info("TEN-53 GDN prefill: layout={}, T={}", layout_name, T)
+        grid_x = int(os.environ.get("QWEN38_GDN_PREFILL_GRID_X", "0"))
+        grid_y = int(os.environ.get("QWEN38_GDN_PREFILL_GRID_Y", "1"))
+
+        conv_kwargs = {
+            "weights_dtype": ttnn.bfloat16,
+            "shard_layout": conv_layout,
+        }
+
+        if grid_x > 0:
+            if layout_name != "HEIGHT":
+                raise ValueError("Explicit TEN-53 core grid currently supports HEIGHT only")
+
+            compute_grid = dev.compute_with_storage_grid_size()
+            if not (1 <= grid_x <= compute_grid.x):
+                raise ValueError(f"Invalid grid_x={grid_x}")
+            if not (1 <= grid_y <= compute_grid.y):
+                raise ValueError(f"Invalid grid_y={grid_y}")
+
+            conv_kwargs.update(
+                override_sharding_config=True,
+                core_grid=ttnn.CoreRangeSet(
+                    {
+                        ttnn.CoreRange(
+                            ttnn.CoreCoord(0, 0),
+                            ttnn.CoreCoord(grid_x - 1, grid_y - 1),
+                        )
+                    }
+                ),
+            )
+
+        conv_cfg = ttnn.Conv1dConfig(**conv_kwargs)
+        # Prepare once per input geometry/layout; reuse during traced replay.
+        cache_key = (Lin, conv_layout, grid_x, grid_y)
+        if cache_key not in self._wide_conv1d_wprep:
+            self._wide_conv1d_wprep[cache_key] = ttnn.prepare_conv_weights(
+                weight_tensor=self.tw["conv_w1d"],
+                input_memory_config=_dram,
+                input_layout=ttnn.ROW_MAJOR_LAYOUT,
+                weights_format="OIHW",
+                in_channels=C,
+                out_channels=C,
+                batch_size=1,
+                input_height=1,
+                input_width=Lin,
+                kernel_size=(1, K),
+                stride=(1, 1),
+                padding=(0, 0),
+                dilation=(1, 1),
+                has_bias=False,
+                groups=C,
+                device=dev,
+                input_dtype=ttnn.bfloat16,
+                conv_config=conv_cfg,
+                compute_config=cc,
+            )
+        prepared_weights = self._wide_conv1d_wprep[cache_key]
+
+        out = ttnn.conv1d(
+            input_tensor=xin,
+            weight_tensor=prepared_weights,
+            device=dev,
+            in_channels=C,
+            out_channels=C,
+            batch_size=1,
+            input_length=Lin,
+            kernel_size=K,
+            stride=1,
+            padding=0,
+            dilation=1,
+            groups=C,
+            dtype=ttnn.bfloat16,
+            conv_config=conv_cfg,
+            compute_config=cc,
+            # L1_FULL slice: keep the conv in L1 instead of DRAM-width-slicing. The DRAM-slice path does
+            # host reads that begin_trace_capture rejects (see uniad); L1_FULL is trace-safe (as UNet).
+            slice_config=ttnn.Conv2dL1FullSliceConfig,
+            return_output_dim=False,
+            return_weights_and_bias=False,
+        )
+        ttnn.deallocate(xin)
+        out = ttnn.sharded_to_interleaved(out, _dram)
+        out = ttnn.reshape(out, (1, T, C))
+        out = ttnn.to_layout(out, ttnn.TILE_LAYOUT, memory_config=_dram)
+        # SiLU stays separate (folding via conv_config.activation drops PCC to ~0.84 on this depthwise).
+        result = (ttnn.silu(out, memory_config=_dram), new_state)
+        return result
 
     def forward_prefill(self, *args, **kwargs):
         with _fp32_g_gate():
@@ -281,6 +445,8 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         row's last valid token instead of at T (at 0 valid tokens: the incoming state, i.e. unchanged)."""
         valid = getattr(self, "_row_valid", None)
         if valid is None:
+            if self.enable_wider_prefill_conv and T <= self.wide_prefill_max_tokens:
+                return self._conv1d_prefill_optimized(qkv, T, conv_state)
             return super()._conv1d_prefill(qkv, T, conv_state)
         K = self.K
         carry = conv_state

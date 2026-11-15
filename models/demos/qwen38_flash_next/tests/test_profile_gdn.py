@@ -19,6 +19,7 @@ import ttnn
 from models.demos.blackhole.qwen36.tt.gdn.tp import TPGatedDeltaNet, load_gdn_weights_tp
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy, to_rows
+from models.demos.qwen38_flash_next.tt.gdn import Qwen38GatedDeltaNet
 from models.demos.qwen38_flash_next.tt.model_config import Qwen38FlashNextModelArgs
 from models.tt_transformers.tt.ccl import TT_CCL
 
@@ -33,8 +34,32 @@ def _build_gdn(mesh_device, batch):
     # and TPGatedDeltaNet reads the batch only from args.max_batch_size.
     args.max_batch_size = batch
     hf_gdn = ref.gdn(ref.text_config())
-    gdn = TPGatedDeltaNet(
-        mesh_device, args, load_gdn_weights_tp(mesh_device, ref.state_dict(hf_gdn), args), TT_CCL(mesh_device)
+    impl = os.environ.get("TEN53_GDN_IMPL", "baseline").lower()
+
+    implementations = {
+        "baseline": TPGatedDeltaNet,
+        "current": Qwen38GatedDeltaNet,
+    }
+
+    if impl not in implementations:
+        raise ValueError(f"Unknown TEN53_GDN_IMPL: {impl}")
+
+    gdn_cls = implementations[impl]
+
+    gdn = gdn_cls(
+        mesh_device,
+        args,
+        load_gdn_weights_tp(
+            mesh_device,
+            ref.state_dict(hf_gdn),
+            args,
+        ),
+        TT_CCL(mesh_device),
+    )
+
+    print(
+        f"TEN-53 PROFILE: impl={impl}, " f"wide_conv={os.environ.get('QWEN38_GDN_WIDE_PREFILL_CONV', '0')}",
+        flush=True,
     )
     gdn.reset_state()
     return gdn, args

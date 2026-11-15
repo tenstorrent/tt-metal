@@ -30,11 +30,17 @@ def _softplus_add(a, bias):
 
 
 def _gate_mul(x, z, memory_config, gate="silu"):
-    """out-gate: x * act(z), act = silu (Qwen3.5/3.6) or sigmoid (Qwen3.8-Flash-Next, args.gdn_output_gate).
-    NOT fused into one op: fusing silu via input_tensor_b_activations overflows to NaN in the real
-    layer for large-magnitude z (op-level PCC hid it — small inputs)."""
+    """Apply the GDN output gate using the numerically validated path.
+
+    Keep activation and multiplication separate. The fused sigmoid
+    multiply fails Qwen3.8-Flash-Next full-model PCC validation.
+    """
     act = ttnn.sigmoid if gate == "sigmoid" else ttnn.silu
-    return ttnn.multiply(x, act(z, memory_config=memory_config), memory_config=memory_config)
+    return ttnn.multiply(
+        x,
+        act(z, memory_config=memory_config),
+        memory_config=memory_config,
+    )
 
 
 def load_gdn_weights_tp(mesh, sd, args, cache_dir=None):
@@ -968,9 +974,9 @@ class TPGatedDeltaNet:
         _L1 = ttnn.L1_MEMORY_CONFIG
         if self._stable_state:
             # The trace baked in rec_state's address, so it has to be the fp32 interleaved buffer itself.
-            assert self.rec_state.dtype == ttnn.float32 and not self.rec_state.memory_config().is_sharded(), (
-                "GDN_DECODE_FUSED needs the fp32 interleaved rec_state (unset QWEN35_GDN_STATE_BF16)"
-            )
+            assert (
+                self.rec_state.dtype == ttnn.float32 and not self.rec_state.memory_config().is_sharded()
+            ), "GDN_DECODE_FUSED needs the fp32 interleaved rec_state (unset QWEN35_GDN_STATE_BF16)"
         elif (
             self.rec_state.dtype != ttnn.float32
             or self.rec_state.memory_config().buffer_type != ttnn.BufferType.L1
