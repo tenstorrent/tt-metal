@@ -1,0 +1,73 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""The hyper-connection write (HyperConnection.forward_post) as one program.
+
+  out [1, 1, N, S*H] = h + y_s * 2 g_s     per stream s (h_s = h[..., s*H:(s+1)*H]), N <= 32 (one tile row)
+
+h: the residual (bf16 TILE), y [1, 1, N, H] the block output (bf16), g [1, 1, N, 32] the gains forward_pre returns
+(sigmoid of the inject logits in columns 0..S-1). The unfused chain is three programs: gains @ E (the per-stream gains
+expanded to [N, S*H], doubled), concat of S copies of y, addcmul. This program computes each output tile with the same
+SFPU addcmul as ttnn.addcmul in a bf16 dest, the gain doubled by its scalar (exact), so it is bitwise equal to it.
+
+One output tile per unit (stream, hidden column), S*H/32 units (320 for Flash-Next) split over the compute grid. The
+operands stay where they are (interleaved, DRAM or L1); nothing is allocated but the output.
+
+After upstream's models/demos/blackhole/qwen38_flash_next/ttnn/fused/gr_write (Apache-2.0), which writes a residual
+fractured over the TP columns ([1, 4, rows, 640] per chip); ours is replicated, [1, 1, N, 4 * 2560] on every chip.
+"""
+
+import ttnn
+from models.demos.qwen38_flash_next.tt.fused import program as fp
+
+NAME = "hc_write"
+KERNELS = {k: fp.kernel_source(NAME, f"{k}.cpp") for k in ("reader", "compute", "writer")}
+CBS = {"cb_res": 0, "cb_block": 1, "cb_gain": 2, "cb_out": 16}
+CB_PAGES = 2  # double-buffered: the reader fetches the next unit while compute runs
+
+
+def supports(h, y, gains):
+    """Whether the fused write takes these operands: one tile row of interleaved bf16 TILE tensors (DRAM or L1), y as
+    wide as one stream. Otherwise HyperConnection keeps the unfused chain (prefill). A block output in fp32 (GDN) is
+    rounded to bf16 before, as for the chain."""
+    tensors = (h, y, gains)
+    return (
+        all(fp.is_row_tile(t) for t in tensors)
+        and all(t.dtype == ttnn.bfloat16 and t.layout == ttnn.TILE_LAYOUT for t in tensors)
+        and all(not t.is_sharded() for t in tensors)
+        and h.shape[-2] == y.shape[-2] == gains.shape[-2]
+        and h.shape[-1] % y.shape[-1] == 0
+        and y.shape[-1] % fp.TILE == 0
+        and gains.shape[-1] == fp.TILE
+    )
+
+
+def hc_write(h, y, gains, streams):
+    """h [1, 1, N, streams * H], y [1, 1, N, H], gains [1, 1, N, 32] (see supports) -> new residual like h (same
+    memory config)."""
+    hidden_tiles = y.shape[-1] // fp.TILE
+    assert h.shape[-1] == streams * y.shape[-1], f"residual {tuple(h.shape)} is not {streams} streams of {y.shape[-1]}"
+    mesh = h.device()
+    grid = mesh.compute_with_storage_grid_size()
+    work = fp.split_work(streams * hidden_tiles, grid)
+    cores = fp.core_ranges(work, grid)
+    output = ttnn.allocate_tensor_on_device(h.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, h.memory_config())
+    named = dict(CBS, hidden_tiles=hidden_tiles, streams=streams)
+    reader = fp.reader_kernel(
+        KERNELS["reader"],
+        cores,
+        fp.accessor_args(h) + fp.accessor_args(y) + fp.accessor_args(gains),
+        [(w.core, [h.buffer_address(), y.buffer_address(), gains.buffer_address(), w.start, w.count]) for w in work],
+        named=named,
+    )
+    writer = fp.writer_kernel(
+        KERNELS["writer"],
+        cores,
+        fp.accessor_args(output),
+        [(w.core, [output.buffer_address(), w.start, w.count]) for w in work],
+        named=named,
+    )
+    compute = fp.compute_kernel(KERNELS["compute"], cores, [(w.core, [w.count]) for w in work], named=named)
+    cbs = [fp.cb_descriptor(index, ttnn.bfloat16, CB_PAGES, cores) for index in CBS.values()]
+    fp.run([h, y, gains, output], [reader, writer, compute], cbs)
+    output.update_tensor_topology(h.tensor_topology())  # generic_op leaves the allocation's default placement
+    return output

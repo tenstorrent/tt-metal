@@ -28,6 +28,7 @@ def test_defaults_without_any_variable():
         "sparse_prefill": True,
         "multicore_router": False,
         "fused_shared_expert": False,
+        "fused_hc": False,
         "async_tp_reduce": False,
         "row_split": True,
         "split_min_tokens": 2048,
@@ -45,6 +46,7 @@ def test_defaults_without_any_variable():
         (rc.SPARSE_PREFILL_ENV, "sparse_prefill"),
         (rc.MULTICORE_ROUTER_ENV, "multicore_router"),
         (rc.FUSED_SHARED_EXPERT_ENV, "fused_shared_expert"),
+        (rc.FUSED_HC_ENV, "fused_hc"),
         (rc.ASYNC_TP_REDUCE_ENV, "async_tp_reduce"),
         (rc.ROW_SPLIT_ENV, "row_split"),
         (rc.SPARSE_FABRIC2D_ENV, "sparse_fabric2d"),
@@ -135,7 +137,8 @@ def test_the_line_shows_the_meshs_trace_region(monkeypatch):
 
 def test_the_switches_reach_the_model_args():
     """apply_to_args sets the ModelArgs fields the decoder layer reads: args.gdn_decode_fused (into
-    Qwen38GatedDeltaNet(decode_fused=...)) and the moe_* fields of MoEConfig.from_args."""
+    Qwen38GatedDeltaNet(decode_fused=...)), the moe_* fields of MoEConfig.from_args and args.hc_fused (into
+    HyperConnection(fused=...))."""
     args = SimpleNamespace(
         dim=2560,
         moe_num_experts=512,
@@ -144,13 +147,14 @@ def test_the_switches_reach_the_model_args():
         moe_shared_intermediate_size=512,
         moe_norm_topk_prob=True,
     )
-    RunConfig(sparse_prefill=True, multicore_router=True, fused_shared_expert=True).apply_to_args(args)
+    RunConfig(sparse_prefill=True, multicore_router=True, fused_shared_expert=True, fused_hc=True).apply_to_args(args)
     cfg = MoEConfig.from_args(args)
-    assert cfg.sparse_prefill and cfg.multicore_router and cfg.fused_shared_expert
+    assert cfg.sparse_prefill and cfg.multicore_router and cfg.fused_shared_expert and args.hc_fused
     assert args.gdn_decode_fused  # the default
     RunConfig(gdn_decode_fused=False, sparse_prefill=False).apply_to_args(args)
     cfg = MoEConfig.from_args(args)
     assert not (cfg.sparse_prefill or cfg.multicore_router or cfg.fused_shared_expert or args.gdn_decode_fused)
+    assert not args.hc_fused
 
 
 # An environment read of a variable: os.environ.get("X" / os.getenv("X" / os.environ["X" / .setdefault("X".
@@ -179,7 +183,10 @@ def _layer(linear, decode_fused=False, ple=None, kv_dtype=None, sparse_prefill=F
         if linear
         else SimpleNamespace(kv_dtype=kv_dtype)
     )
-    return SimpleNamespace(is_linear=linear, attention=attention, moe=SimpleNamespace(cfg=cfg), ple=ple)
+    hc = SimpleNamespace(fused=False)
+    return SimpleNamespace(
+        is_linear=linear, attention=attention, moe=SimpleNamespace(cfg=cfg), ple=ple, attn_hc=hc, mlp_hc=hc
+    )
 
 
 def _model(layers, slots=True):
@@ -218,6 +225,7 @@ def test_active_config_reads_the_built_model(monkeypatch):
         "sparse_fabric2d": "off",
         "multicore_router": "off",
         "fused_shared_expert": "off",
+        "fused_hc": "off",
         "async_tp_reduce": "n/a",
         "gdn_decode_fused": "on",
         "gdn_state": "fp32",

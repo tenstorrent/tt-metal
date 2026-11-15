@@ -1,0 +1,120 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""A thin layer over ttnn.generic_op for the model's fused programs.
+
+A fused program is described from Python: kernel sources under tt/fused/kernels/<name>/ (paths relative to the
+tt-metal root, which the JIT build resolves), circular buffers, semaphores and per-core runtime args. Kernels are
+compiled at first use like any op's, so nothing is built ahead of time.
+
+generic_op caches a program by its sources, compile-time args, CBs and the number of runtime args, not their values:
+the buffer addresses are runtime args, so a launch with new tensors is a cache hit. A traced replay reuses the
+addresses of the capture, as for every other op.
+
+After upstream's models/demos/blackhole/qwen38_flash_next/ttnn/fused/program.py (Apache-2.0), trimmed to what this
+model uses.
+"""
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Sequence
+
+import ttnn
+
+TILE = ttnn.TILE_SIZE
+TILE_BYTES = {ttnn.bfloat16: 2048, ttnn.float32: 4096}
+REPO_ROOT = Path(__file__).resolve().parents[5]
+KERNEL_ROOT = "models/demos/qwen38_flash_next/tt/fused/kernels"
+
+
+def kernel_source(name, file):
+    """tt/fused/kernels/<name>/<file> relative to the tt-metal root; the file must exist."""
+    relative = f"{KERNEL_ROOT}/{name}/{file}"
+    if not (REPO_ROOT / relative).is_file():
+        raise FileNotFoundError(f"fused kernel source {relative} is absent under {REPO_ROOT}")
+    return relative
+
+
+def is_row_tile(tensor):
+    """Whether tensor is one tile row [1, 1, rows, W] (1 <= rows <= 32, padded to 32), the decode activation form."""
+    shape, padded = tuple(tensor.shape), tuple(tensor.padded_shape)
+    return len(shape) == 4 and shape[:2] == (1, 1) and 1 <= shape[-2] <= TILE and padded[-2] == TILE
+
+
+@dataclass(frozen=True)
+class CoreWork:
+    core: ttnn.CoreCoord
+    start: int
+    count: int
+
+
+def split_work(units, grid, cores=None):
+    """units work items over a compute grid (CoreCoord) in column-major core order, as evenly as possible; only the
+    cores with work. cores caps the core count."""
+    most = min(units, grid.x * grid.y)
+    cores = most if cores is None else min(cores, most)
+    base, extra = divmod(units, cores)
+    work, start = [], 0
+    for i in range(cores):
+        count = base + (1 if i < extra else 0)
+        work.append(CoreWork(ttnn.CoreCoord(i // grid.y, i % grid.y), start, count))
+        start += count
+    return work
+
+
+def core_ranges(work, grid):
+    """The cores of work (column-major from (0, 0)) as at most two CoreRanges: the full columns, then the partial one.
+    Dispatch sends the binaries once per range, so fewer ranges launch faster."""
+    columns, rest = divmod(len(work), grid.y)
+    ranges = []
+    if columns:
+        ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(columns - 1, grid.y - 1)))
+    if rest:
+        ranges.append(ttnn.CoreRange(ttnn.CoreCoord(columns, 0), ttnn.CoreCoord(columns, rest - 1)))
+    return ttnn.CoreRangeSet(ranges)
+
+
+def accessor_args(tensor):
+    return list(ttnn.TensorAccessorArgs(tensor).get_compile_time_args())
+
+
+def cb_descriptor(index, dtype, pages, cores):
+    page_bytes = TILE_BYTES[dtype]
+    return ttnn.CBDescriptor(
+        total_size=pages * page_bytes,
+        core_ranges=cores,
+        format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page_bytes)],
+    )
+
+
+def _kernel(source, cores, compile_time_args, runtime_args, config, named):
+    return ttnn.KernelDescriptor(
+        kernel_source=source,
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=cores,
+        compile_time_args=[int(a) for a in compile_time_args],
+        named_compile_time_args=[(str(k), int(v)) for k, v in dict(named).items()],
+        defines=[],
+        runtime_args=[(core, [int(a) for a in args]) for core, args in runtime_args],
+        config=config,
+    )
+
+
+def reader_kernel(source, cores, compile_time_args, runtime_args, named=()):
+    return _kernel(source, cores, compile_time_args, runtime_args, ttnn.ReaderConfigDescriptor(), named)
+
+
+def writer_kernel(source, cores, compile_time_args, runtime_args, named=()):
+    return _kernel(source, cores, compile_time_args, runtime_args, ttnn.WriterConfigDescriptor(), named)
+
+
+def compute_kernel(source, cores, runtime_args, named=(), *, fp32_dest=False):
+    config = ttnn.ComputeConfigDescriptor(
+        math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=fp32_dest
+    )
+    return _kernel(source, cores, [], runtime_args, config, named)
+
+
+def run(io_tensors: Sequence, kernels, cbs):
+    """Inputs first, the pre-allocated output last; returns the output."""
+    descriptor = ttnn.ProgramDescriptor(kernels=list(kernels), semaphores=[], cbs=list(cbs))
+    return ttnn.generic_op(list(io_tensors), descriptor)

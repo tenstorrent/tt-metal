@@ -13,6 +13,7 @@ import torch
 import ttnn
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tests.galaxy import assert_rows_match, parametrize_galaxy, per_device, to_rows
+from models.demos.qwen38_flash_next.tt.fused import hc_write
 from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection, expand_streams
 
 PCC = 0.999
@@ -25,7 +26,7 @@ TOKEN_IDS += ["prefill64", "prefill65", "prefill256", "prefill257", "prefill512"
 STREAM_SCALES = (0.5, 1.0, 2.0, 4.0)
 
 
-def _hc(mesh_device, cfg, hf_module, combine=True, cache_dir=None, sd=None):
+def _hc(mesh_device, cfg, hf_module, combine=True, cache_dir=None, sd=None, fused=False):
     return HyperConnection(
         mesh_device,
         cfg.hidden_size,
@@ -35,6 +36,7 @@ def _hc(mesh_device, cfg, hf_module, combine=True, cache_dir=None, sd=None):
         eps=cfg.rms_norm_eps,
         combine=combine,
         cache_dir=cache_dir,
+        fused=fused,
     )
 
 
@@ -131,3 +133,76 @@ def test_hyper_connection_loads_weights_from_device_cache(mesh_device, tmp_path)
         outs.append((per_device(mesh_device, x), per_device(mesh_device, hc.forward_post(h_tt, y_tt, gains))))
     for a, b in zip(*outs):
         torch.testing.assert_close(b, a, rtol=0, atol=0)
+
+
+# The fused write (tt/fused/hc_write.py) runs at one tile row: decode batches, including one with tile padding.
+FUSED_TOKENS = [4, 17, 32]
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize("y_dtype", [ttnn.bfloat16, ttnn.float32], ids=["bf16", "fp32"])
+@pytest.mark.parametrize("tokens", FUSED_TOKENS + [128], ids=[f"decode{n}" for n in FUSED_TOKENS] + ["prefill128"])
+def test_fused_write_is_the_chain(mesh_device, tokens, y_dtype):
+    """With fused=True, forward_post is bitwise the unfused chain (the same SFPU addcmul, gains doubled exactly) and
+    matches HF; a prefill (more than one tile row) keeps the chain. An fp32 block output (the GDN decode's) is rounded
+    to bf16 first on both paths."""
+    cfg = ref.text_config()
+    hf_hc = ref.hyper_connection(cfg)
+    hc = _hc(mesh_device, cfg, hf_hc)
+    h, y = _inputs(mesh_device.shape[0], tokens, cfg, seed=5)
+    _, _, post_ref = _reference(hf_hc, h, y)
+    h_tt, y_tt = to_rows(mesh_device, h[:, None]), to_rows(mesh_device, y[:, None], dtype=y_dtype)
+    _, gains = hc.forward_pre(h_tt)
+    y_bf16 = to_rows(mesh_device, y[:, None])
+    assert hc_write.supports(h_tt, y_bf16, gains) == (tokens <= ttnn.TILE_SIZE)
+    chain = per_device(mesh_device, hc.forward_post(h_tt, y_tt, gains))
+    hc.fused = True
+    fused = per_device(mesh_device, hc.forward_post(h_tt, y_tt, gains))
+    torch.testing.assert_close(fused, chain, rtol=0, atol=0)
+    assert_rows_match(fused, post_ref, PCC, f"fused residual update N={tokens}")
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=16 << 20)
+def test_fused_write_caches_and_traces(mesh_device):
+    """The fused write compiles once (new tensors are a program-cache hit) and replays from a trace on the inputs its
+    capture read, rewritten in place."""
+    cfg = ref.text_config()
+    hc = _hc(mesh_device, cfg, ref.hyper_connection(cfg), fused=True)
+    rows = mesh_device.shape[0]
+    mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=(0, None))
+
+    def host(t):
+        return ttnn.from_torch(t[:, None], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper)
+
+    def expected(h, y, gains):
+        hc.fused = False
+        out = per_device(
+            mesh_device, hc.forward_post(to_rows(mesh_device, h[:, None]), to_rows(mesh_device, y[:, None]), gains)
+        )
+        hc.fused = True
+        return out
+
+    h, y = _inputs(rows, 32, cfg, seed=6)
+    h_tt, y_tt = to_rows(mesh_device, h[:, None]), to_rows(mesh_device, y[:, None])
+    _, gains = hc.forward_pre(h_tt)
+    ttnn.deallocate(hc.forward_post(h_tt, y_tt, gains))  # compiles
+    programs = mesh_device.num_program_cache_entries()
+    h2, y2 = _inputs(rows, 32, cfg, seed=7)
+    other = hc.forward_post(to_rows(mesh_device, h2[:, None]), to_rows(mesh_device, y2[:, None]), gains)
+    assert mesh_device.num_program_cache_entries() == programs, "a new set of tensors compiled the fused write again"
+    torch.testing.assert_close(per_device(mesh_device, other), expected(h2, y2, gains), rtol=0, atol=0)
+
+    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    traced = hc.forward_post(h_tt, y_tt, gains)
+    ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+    try:
+        for seed in (8, 9):
+            h3, y3 = _inputs(rows, 32, cfg, seed=seed)
+            ttnn.copy_host_to_device_tensor(host(h3), h_tt)
+            ttnn.copy_host_to_device_tensor(host(y3), y_tt)
+            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+            torch.testing.assert_close(per_device(mesh_device, traced), expected(h3, y3, gains), rtol=0, atol=0)
+    finally:
+        ttnn.release_trace(mesh_device, trace_id)
