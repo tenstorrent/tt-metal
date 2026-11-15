@@ -64,7 +64,7 @@ class SlotDecodeTrace:
     def __init__(self, model):
         assert model.slots is not None, "a traced slot decode needs slot_users=True"
         self.model = model
-        self.traces = {}  # QSA width -> (trace id, SlotDecodeInputs, device logits)
+        self.traces = {}  # QSA width -> (trace id, SlotDecodeInputs, device outputs of decode_slots_device)
         self.captured = []  # widths in capture order (a later capture of a width means it was released before)
         self.releases = 0  # times live traces were released (release: teardown only)
         self.replays = {}  # QSA width -> replayed steps
@@ -74,14 +74,36 @@ class SlotDecodeTrace:
         self.step_times = deque(maxlen=STEP_TIMES_KEPT)  # the last replayed steps' host phases in ms (split_summary)
         model.decode_trace = self  # the model refuses a program variant that never ran while traces exist
 
-    def decode(self, tokens, active):
+    def decode(self, tokens, active, greedy=False):
         """As Qwen38FlashNextModel.decode_slots, on the trace of the step's QSA width (every width is captured on the
-        first step unless warm_up captured them).
+        first step unless warm_up captured them). greedy: return the greedy token ids [rows, cols] (picked on device,
+        the logits stay there) instead of the logits. Adds the read-back to the step's step_times entry."""
+        outputs = self.decode_outputs(tokens, active)
+        model, times = self.model, self.step_times[-1]
+        t0 = time.perf_counter()
+        if greedy:
+            out = outputs.greedy()  # 2 values per user and chip, merged on the host
+            t1 = t2 = time.perf_counter()
+        else:
+            host = model._logits_read(outputs.tensors[0])
+            t1 = time.perf_counter()
+            out = model._logits_compose(host)
+            t2 = time.perf_counter()
+        times["read_back_ms"] = 1e3 * (t1 - t0)  # the logits (or the greedy candidates) device -> host
+        times["logits_host_ms"] = 1e3 * (t2 - t1)  # composing the chips' logits on the host (0 for greedy)
+        times["step_ms"] += 1e3 * (t2 - t0)
+        return out
+
+    def decode_outputs(self, tokens, active):
+        """As Qwen38FlashNextModel.decode_slots_outputs, on the trace: the replay's outputs (owned by the trace), to
+        read before the next replay. Returns once the replay has run.
 
         The inputs that depend only on the positions and on which users take the step (decode_position_inputs) were
         written for this step while the device ran the previous one (_write_ahead), assuming the same users take it;
         when that does not hold (a user joined, left or paused, a prefill moved positions, the QSA width changed)
         they are written now. Only the token ids and the n-gram embeddings wait for the tokens."""
+        from models.demos.qwen38_flash_next.tt.model import DecodeStepOutputs
+
         model = self.model
         t0 = time.perf_counter()
         active = torch.as_tensor(active, dtype=torch.bool).reshape(model.rows, model.cols)
@@ -89,7 +111,7 @@ class SlotDecodeTrace:
         width = model.decode_width(active)
         if width not in self.traces:
             self.capture_all()
-        trace_id, inputs, logits = self.traces[width]
+        trace_id, inputs, outputs = self.traces[width]
         writes = self._writes()
         hit = self._ahead is not None and self._ahead == self._key(width, model.slots.position, active)
         self._ahead = None
@@ -115,10 +137,6 @@ class SlotDecodeTrace:
         after_ahead = self._writes()
         ttnn.event_synchronize(replayed)
         t5 = time.perf_counter()
-        host = model._logits_read(logits)
-        t6 = time.perf_counter()
-        out = model._logits_compose(host)
-        t7 = time.perf_counter()
         model.slots.position[active] += 1
         self.replays[width] = self.replays.get(width, 0) + 1
         self.ahead_hits += hit
@@ -135,12 +153,12 @@ class SlotDecodeTrace:
                 # the dispatch latency; wait_replay: the part the host still waits for after the write-ahead.
                 "replay_ms": 1e3 * (t5 - t3),
                 "wait_replay_ms": 1e3 * (t5 - t4),
-                "read_back_ms": 1e3 * (t6 - t5),  # the logits device -> host
-                "logits_host_ms": 1e3 * (t7 - t6),  # composing the chips' logits on the host
-                "step_ms": 1e3 * (time.perf_counter() - t0),
+                # Up to the replay's end; decode adds its read-back (read_back_ms, logits_host_ms). A caller of
+                # decode_outputs reads the outputs itself, and its steps have no read-back phases.
+                "step_ms": 1e3 * (t5 - t0),
             }
         )
-        return out
+        return DecodeStepOutputs(model, outputs, owned=False)
 
     def _writes(self):
         """Host-to-device writes made so far into the traces' inputs (SlotDecodeInputs.writes)."""
@@ -172,15 +190,17 @@ class SlotDecodeTrace:
 
     def split_summary(self, last=None):
         """Medians of the host phases of the last `last` replayed steps (default every kept one, step_times) and the
-        share of them whose position inputs were written ahead: {"steps", "ahead_hit_rate", <phase>_ms: median,
-        "writes" / "ahead_writes": median host-to-device writes per step before the replay / written ahead}."""
+        share of them whose position inputs were written ahead: {"steps", "ahead_hit_rate", <phase>_ms: median over
+        the steps that have the phase (the read-back ones only steps decode read), "writes" / "ahead_writes": median
+        host-to-device writes per step before the replay / written ahead}."""
         steps = list(self.step_times)[-last:] if last else list(self.step_times)
         if not steps:
             return {"steps": 0}
         out = {"steps": len(steps), "ahead_hit_rate": sum(s["ahead_hit"] for s in steps) / len(steps)}
-        for k in steps[0]:
+        keys = dict.fromkeys(k for s in steps for k in s)  # in first-seen order
+        for k in keys:
             if k.endswith("_ms") or k in ("writes", "ahead_writes"):
-                out[k] = statistics.median(s[k] for s in steps)
+                out[k] = statistics.median(s[k] for s in steps if k in s)
         return out
 
     def warm_up(self):
@@ -218,8 +238,10 @@ class SlotDecodeTrace:
                     model.decode_inputs(tokens, idle, inputs=inputs[w], width=w)
                 for w in widths:
                     warm = model.decode_slots_device(inputs[w])  # compiles every program of the step
+                    model.warm_sampling_candidates(warm[0])  # and the on-demand candidates' (run outside the trace)
                     ttnn.synchronize_device(model.mesh)
-                    ttnn.deallocate(warm)
+                    for t in warm:
+                        ttnn.deallocate(t)
             finally:
                 self._restore_state(saved)
             model._mark_warm(keys)  # every width's step has run (compiled) untraced
@@ -253,16 +275,17 @@ class SlotDecodeTrace:
         model = self.model
         before = self._trace_region()[0]
         trace_id = ttnn.begin_trace_capture(model.mesh, cq_id=DECODE_CQ)
-        logits = None
+        outputs = None
         try:
             try:
-                logits = model.decode_slots_device(inputs)
+                outputs = model.decode_slots_device(inputs)
             finally:
                 ttnn.end_trace_capture(model.mesh, trace_id, cq_id=DECODE_CQ)
         except BaseException as err:
             self._release_quietly(trace_id, f"the failed capture of QSA width {width}")
-            if logits is not None:  # the step ran but its trace did not end
-                ttnn.deallocate(logits)
+            if outputs is not None:  # the step ran but its trace did not end
+                for t in outputs:
+                    ttnn.deallocate(t)
             used, free = self._trace_region()
             raise RuntimeError(
                 f"decode trace capture of QSA width {width} failed ({used} bytes of the trace region used, {free} "
@@ -270,21 +293,22 @@ class SlotDecodeTrace:
                 f"mesh with a larger trace_region_size (QWEN38_TRACE_REGION_SIZE, now {TRACE_REGION_SIZE})"
             ) from err
         self.trace_bytes[width] = self._trace_region()[0] - before
-        self.traces[width] = (trace_id, inputs, logits)
+        self.traces[width] = (trace_id, inputs, outputs)
         self.captured.append(width)
 
     def _roll_back(self, done, inputs):
-        """Undo a failed _capture: release the traces it captured (widths `done`), free their logits, and free every
+        """Undo a failed _capture: release the traces it captured (widths `done`), free their outputs, and free every
         input it allocated. Teardown errors are logged so the original error is the one raised."""
         for w in done:
-            trace_id, _, logits = self.traces.pop(w)
+            trace_id, _, outputs = self.traces.pop(w)
             self.trace_bytes.pop(w, None)
             self.captured.remove(w)
             self._release_quietly(trace_id, f"the decode trace of QSA width {w}")
             try:
-                ttnn.deallocate(logits)
+                for t in outputs:
+                    ttnn.deallocate(t)
             except Exception as err:  # noqa: BLE001 - logged; the capture error propagates
-                logger.error(f"rolling back the decode trace of QSA width {w}: freeing its logits failed: {err!r}")
+                logger.error(f"rolling back the decode trace of QSA width {w}: freeing its outputs failed: {err!r}")
         for w, inp in inputs.items():
             try:
                 inp.free()
@@ -352,8 +376,9 @@ class SlotDecodeTrace:
         self._ahead = None
         if self.traces:
             self.releases += 1
-        for trace_id, inputs, logits in self.traces.values():
+        for trace_id, inputs, outputs in self.traces.values():
             ttnn.release_trace(self.model.mesh, trace_id)
             inputs.free()
-            ttnn.deallocate(logits)
+            for t in outputs:
+                ttnn.deallocate(t)
         self.traces = {}

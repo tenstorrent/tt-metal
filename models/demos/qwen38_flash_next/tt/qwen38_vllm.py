@@ -18,6 +18,9 @@ are the 8 mesh rows, each with up to 4 slots (its columns), so vLLM's global slo
   (tt/slot_trace.py): warmup_model_prefill runs every prefill program variant (Qwen38FlashNextModel.warm_up_prefill)
   and warmup_model_decode captures the trace of every QSA width, so serving never compiles a program or captures a
   trace. The traces stay valid across requests and context lengths.
+- sampling (supports_sample_on_device; serve with override_tt_config sample_on_device_mode "all" or "decode_only"):
+  with sampling_params, decode returns the token ids (tt/sampling.py: greedy and top_k <= 32 from on-device
+  candidates, the rest from the full logits in the same step) and prefill samples from the prompt's last logits.
 
 The model keeps its own per-chip KV caches and GDN / PLE state, so the paged KV cache and page tables vLLM passes in
 are accepted but unused, as in qwen36_vllm. The model owns its RoPE (text only, no M-RoPE deltas), up to the
@@ -40,9 +43,11 @@ from models.demos.qwen38_flash_next.tt.model_config import DEFAULT_HF_MODEL, Qwe
 from models.demos.qwen38_flash_next.tt.rope import RopeConfig
 from models.demos.qwen38_flash_next.tt.row_split import row_split_mode, takes_row_split
 from models.demos.qwen38_flash_next.tt.run_config import RunConfig, log_active_config, repo_commit
+from models.demos.qwen38_flash_next.tt.sampling import SlotRequest, TokenSampler, params_per_slot, sample_step
 from models.demos.qwen38_flash_next.tt.slot_trace import SlotDecodeTrace, check_trace_region
 
 MESH_SHAPE = (8, 4)
+SAMPLING_REPORT_STEPS = 64  # sampled decode steps between two log lines of the sampling path counts
 LANES, MAX_PER_LANE = MESH_SHAPE  # one lane per mesh row, one slot per chip of the row
 
 
@@ -93,14 +98,15 @@ class Qwen38FlashNextForCausalLM:
     """vLLM-compatible wrapper for Qwen3.8-Flash-Next (text only), one request per chip."""
 
     # Lane DP (one lane per mesh row) and the model's own RoPE (text only: no M-RoPE deltas, so prefill returns
-    # logits only and decode gets no deltas). Nothing else yet: no vLLM chunked prefill (the model chunks a prompt
-    # itself, from position 0), no async decode or prefix caching (GDN state), host sampling.
+    # logits only and decode gets no deltas) and sampling (tt/sampling.py; the sampled token's logprob, no top-k
+    # logprobs). Nothing else yet: no vLLM chunked prefill (the model chunks a prompt itself, from position 0), no
+    # async decode or prefix caching (GDN state).
     model_capabilities = {
         "supports_tt_lane_dp": True,
         "supports_chunked_prefill": False,
         "supports_async_decode": False,
         "supports_prefix_caching": False,
-        "supports_sample_on_device": False,
+        "supports_sample_on_device": True,
         "supports_topk_logprobs": False,
         "supports_model_owned_rope_deltas": True,
         # prefill_forward takes occupied_slots (the slots other live requests hold) and uses the row split when none is.
@@ -121,6 +127,8 @@ class Qwen38FlashNextForCausalLM:
         run_config = getattr(getattr(model, "args", None), "run_config", None) or RunConfig.from_env()
         self.split_min_tokens = run_config.split_min_tokens
         self.row_split = run_config.row_split
+        self.sampler = TokenSampler(model.vocab)
+        self._decode_steps = 0  # sampled decode steps, for the path report every SAMPLING_REPORT_STEPS
 
     @classmethod
     def get_max_tokens_all_users(cls, max_model_len, max_num_seqs=None, **kwargs):
@@ -184,11 +192,13 @@ class Qwen38FlashNextForCausalLM:
         start_pos=None,
         empty_slots=None,
         occupied_slots=None,
+        sampling_params=None,
         **kwargs,
     ):
         """New requests: tokens [k, T] (row i's first prompt_lens[i] tokens are its prompt), empty_slots their vLLM
         slots, occupied_slots the slots other live requests hold (None: not known) -> [k, 1, vocab] logits of each
-        prompt's last token, in call order."""
+        prompt's last token, in call order; with sampling_params (on-device sampling) the sampled first tokens [k]
+        instead, and (tokens, logprobs [k]) when a request asks for logprobs."""
         k = tokens.shape[0]
         if start_pos is not None and int(torch.as_tensor(start_pos).abs().sum()) != 0:
             raise ValueError("prefill must start at position 0: chunked prefill and prefix caching are not supported")
@@ -207,17 +217,51 @@ class Qwen38FlashNextForCausalLM:
             logits = self.model.prefill_slots(prompts)
             how = "into slots"
         logger.info(f"Prefilled {k} request(s) of {min(lengths)}..{max(lengths)} tokens {how} {slots}")
-        return torch.stack([logits[cs] for cs in chip_slots])[:, None]
+        for s in slots:
+            self.sampler.start(s)  # a new request: its seeded generator restarts
+        if sampling_params is None:
+            return torch.stack([logits[cs] for cs in chip_slots])[:, None]
+        params = params_per_slot(sampling_params, k)  # in call order
+        out = [
+            self.sampler.from_logits(s, params[i], logits[cs], prompts[cs], [])
+            for i, (s, cs) in enumerate(zip(slots, chip_slots))
+        ]
+        return self._sampled_output([t for t, _ in out], [lp for _, lp in out], params)
 
-    def decode_forward(self, tokens, start_pos, page_table=None, kv_cache=None, enable_trace=False, **kwargs):
+    @staticmethod
+    def _sampled_output(token_ids, logprobs, params):
+        """Token ids (and logprobs) in vLLM's order -> tokens [n] int32, or (tokens, logprobs [n] fp32) when any entry
+        of params (one per slot of the batch, inactive ones included) asks for logprobs: vllm-tt-plugin expects the
+        tuple exactly when its enable_log_probs has any True over the whole batch. Slots with no logprob get 0."""
+        out = torch.tensor(token_ids, dtype=torch.int32)
+        if not any(p.logprobs for p in params):
+            return out
+        return out, torch.tensor([0.0 if lp is None else lp for lp in logprobs], dtype=torch.float32)
+
+    def decode_forward(
+        self,
+        tokens,
+        start_pos,
+        page_table=None,
+        kv_cache=None,
+        sampling_params=None,
+        prompt_tokens=None,
+        output_tokens=None,
+        enable_trace=False,
+        **kwargs,
+    ):
         """One step of every slot: tokens [N] or [N, 1], start_pos [N] (-1: empty slot), N = lanes x per_lane in
-        vLLM's slot order -> [N, 1, vocab] logits in that order. enable_trace: replay the captured decode trace
-        (op by op otherwise, for debugging)."""
+        vLLM's slot order -> [N, 1, vocab] logits in that order; with sampling_params (on-device sampling) the next
+        tokens [N] instead (empty slots: 0), and (tokens, logprobs [N]) when a request asks for logprobs.
+        prompt_tokens / output_tokens [N, L] (padding -1): the requests' history, for penalties. enable_trace: replay
+        the captured decode trace (op by op otherwise, for debugging)."""
         tokens = torch.as_tensor(tokens).reshape(-1)
         start_pos = torch.as_tensor(start_pos).reshape(-1)
         model, rows, cols = self.model, self.model.rows, self.model.cols
+        n = start_pos.shape[0]
         grid_tokens = torch.zeros(rows, cols, dtype=torch.long)
         active = torch.zeros(rows, cols, dtype=torch.bool)
+        chip_of = {}
         for slot in (start_pos >= 0).nonzero().flatten().tolist():
             r, c = divmod(self._chip_slot(slot), cols)
             position = int(model.slots.position[r, c])
@@ -225,18 +269,50 @@ class Qwen38FlashNextForCausalLM:
                 raise RuntimeError(f"vLLM slot {slot} at position {int(start_pos[slot])}, the model at {position}")
             grid_tokens[r, c] = int(tokens[slot])
             active[r, c] = True
+            chip_of[slot] = (r, c)
         self._note_decode_mode(enable_trace)
-        if enable_trace:
-            if self._decode_trace is None:
-                self._decode_trace = SlotDecodeTrace(model)
-            logits = self._decode_trace.decode(grid_tokens, active)  # [rows, cols, vocab]
+        if enable_trace and self._decode_trace is None:
+            self._decode_trace = SlotDecodeTrace(model)
+        trace = self._decode_trace if enable_trace else None
+        if sampling_params is None:
+            if trace is not None:
+                logits = trace.decode(grid_tokens, active)  # [rows, cols, vocab]
+            else:
+                logits = model.decode_slots(grid_tokens, active)
+            out = torch.zeros(n, logits.shape[-1])
+            for slot in range(n):
+                r, c = divmod(self._chip_slot(slot), cols)
+                out[slot] = logits[r, c]
+            return out[:, None]
+        params = params_per_slot(sampling_params, n)
+        requests = {
+            chip: SlotRequest(
+                slot,
+                params[slot],
+                None if prompt_tokens is None else prompt_tokens[slot],
+                None if output_tokens is None else output_tokens[slot],
+            )
+            for slot, chip in chip_of.items()
+        }
+        if trace is not None:
+            outputs = trace.decode_outputs(grid_tokens, active)  # owned by the trace: read before the next replay
         else:
-            logits = model.decode_slots(grid_tokens, active)
-        out = torch.zeros(start_pos.shape[0], logits.shape[-1])
-        for slot in range(start_pos.shape[0]):
-            r, c = divmod(self._chip_slot(slot), cols)
-            out[slot] = logits[r, c]
-        return out[:, None]
+            outputs = model.decode_slots_outputs(grid_tokens, active)
+        try:
+            picked, logprobs = sample_step(outputs, requests, self.sampler)
+        finally:
+            outputs.close()
+        self._decode_steps += 1
+        if self._decode_steps % SAMPLING_REPORT_STEPS == 0:
+            counts = self.sampler.take_path_counts()
+            logger.info(
+                f"Sampled decode tokens, last {SAMPLING_REPORT_STEPS} steps: greedy {counts['greedy']}, candidates "
+                f"{counts['candidates']}, full logits {counts['full_needs_logits']} (request parameters) + "
+                f"{counts['full_ties']} (bf16 ties at the top-k cut)"
+            )
+        token_ids = [picked.get(chip_of.get(slot), 0) for slot in range(n)]
+        lps = [logprobs.get(chip_of.get(slot)) for slot in range(n)]
+        return self._sampled_output(token_ids, lps, params)
 
     def _note_decode_mode(self, enable_trace):
         """Log how decode runs whenever that changes. enable_trace comes from vllm-tt-plugin (its trace_mode "all" or
