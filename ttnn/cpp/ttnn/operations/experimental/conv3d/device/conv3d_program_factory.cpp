@@ -14,6 +14,7 @@
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/cb_utils.hpp"
 #include "ttnn/operations/data_movement/pad/pad.hpp"
+#include "ttnn/tensor/tensor_utils.hpp"
 #include <algorithm>
 #include <array>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
