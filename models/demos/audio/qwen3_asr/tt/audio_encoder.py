@@ -106,10 +106,12 @@ def conv_frontend_tt(mel, conv_w, conv_out_w, device):
         ttnn.deallocate(conv_out)
     C = DS_HIDDEN
     # NHWC (n,H,W,C) -> reference wants (n, W, C, H) flattened to (n, W, C*H)
-    xt_t = ttnn.to_torch(xt).reshape(n, H, W, C)
+    xt_4d = ttnn.reshape(xt, (n, H, W, C))
     ttnn.deallocate(xt)
-    xt_t = xt_t.permute(0, 2, 3, 1).reshape(n, W, C * H).contiguous()  # (n,13,7680)
-    xt2 = ttnn.from_torch(xt_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    xt_p = ttnn.permute(xt_4d, (0, 2, 3, 1))
+    ttnn.deallocate(xt_4d)
+    xt2 = ttnn.reshape(xt_p, (n, W, C * H))
+    ttnn.deallocate(xt_p)
     out_d = ttnn.linear(xt2, conv_out_w, compute_kernel_config=HIFI4)  # (n,13,1024), no bias
     ttnn.deallocate(xt2)
     out = ttnn.to_torch(out_d).reshape(-1, D_MODEL).float()
