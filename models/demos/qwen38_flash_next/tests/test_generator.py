@@ -3,14 +3,25 @@
 """Qwen38FlashNextGenerator on the host: user placement on the slots, prompts of any length, EOS early stop and
 trimming, with a scripted stand-in for the one-user-per-chip model."""
 
+import pytest
 import torch
 
+from models.demos.qwen38_flash_next.tt import generator as generator_module
 from models.demos.qwen38_flash_next.tt.generator import Qwen38FlashNextGenerator, user_slots
 from models.demos.qwen38_flash_next.tt.slots import SlotTable
 
 ROWS, COLS = 8, 4
 VOCAB = 16
 IM_END, ENDOFTEXT = 14, 15  # stand-ins for <|im_end|> and <|endoftext|>
+
+
+@pytest.fixture(autouse=True)
+def logged_configs(monkeypatch):
+    """The active-configuration lines the generator logs (run_config.log_active_config reads a real model's layers,
+    which the scripted model does not have): traced per call."""
+    calls = []
+    monkeypatch.setattr(generator_module, "log_active_config", lambda model, traced, extra=None: calls.append(traced))
+    return calls
 
 
 class ScriptedModel:
@@ -23,6 +34,19 @@ class ScriptedModel:
         self.scripts = scripts_by_slot
         self.steps = {s: 0 for s in scripts_by_slot}
         self.prompts, self.active = None, []
+        self.splits = []  # (slot, prompt) of every row-split prefill
+
+    def split_fits(self, n):  # Qwen38FlashNextModel.split_fits: every prompt fits the split's padded steps here
+        return True
+
+    def row_split_unsupported(self):
+        return None
+
+    def prefill_slot_split(self, slot, tokens):
+        self.splits.append((slot, tokens.clone()))
+        self.prompts = {slot: tokens}
+        self.slots.start({slot: tokens})
+        return self._logits(slot)
 
     def _logits(self, slot):
         script = self.scripts[slot]
@@ -35,15 +59,16 @@ class ScriptedModel:
         self.slots.start(prompts)
         return {s: self._logits(s) for s in prompts}
 
-    def decode_slots(self, tokens, active):
+    def decode_slots(self, tokens, active, greedy=False):
         self.active.append(active.clone())
+        self.greedy = greedy
         out = torch.zeros(ROWS, COLS, VOCAB)
         for s in self.scripts:
             rc = divmod(s, COLS)
             if active[rc]:
                 self.steps[s] += 1
             out[rc] = self._logits(s)
-        return out
+        return out.argmax(dim=-1) if greedy else out
 
 
 def _generate(scripts, max_new_tokens, prompts=None, **kwargs):
@@ -77,6 +102,13 @@ def test_generate_stops_once_every_user_reached_eos():
     assert [bool(a[0, 0]) for a in model.active] == [True, True, False]
 
 
+def test_prefill_logs_the_active_configuration(logged_configs):
+    """Every batch logs the active-configuration line (log_active_config logs it again only when it changes), with the
+    decode mode the generator runs."""
+    _generate([[1, 2, IM_END]], max_new_tokens=3)
+    assert logged_configs == [False]
+
+
 def test_generate_runs_to_max_while_a_user_is_running():
     model, result = _generate([[1, IM_END], [2, 3, 4, 5, 6, 7]], max_new_tokens=5)
     assert result.tokens.tolist() == [[1, IM_END, IM_END, IM_END, IM_END], [2, 3, 4, 5, 6]]
@@ -91,3 +123,44 @@ def test_rejects_a_model_without_slots(expect_error):
     model.slots = None
     with expect_error(AssertionError, "slot_users=True"):
         Qwen38FlashNextGenerator(model)
+
+
+@pytest.mark.parametrize(
+    "n_prompts, length, row_split, path",
+    [
+        (1, 2049, True, "row split"),  # one prompt longer than split_min_tokens (2048): as the server takes it
+        (1, 2048, True, "slots"),  # not longer than the threshold
+        (2, 4096, True, "slots"),  # more than one user
+        (1, 4096, False, "slots"),  # QWEN38_ROW_SPLIT=0
+    ],
+)
+def test_one_long_prompt_takes_the_row_split_as_on_the_server(monkeypatch, n_prompts, length, row_split, path):
+    monkeypatch.setenv("QWEN38_ROW_SPLIT", "1" if row_split else "0")
+    slots = user_slots(n_prompts, ROWS, COLS)
+    model = ScriptedModel({s: [1, 2, 3] for s in slots})
+    generator = Qwen38FlashNextGenerator(model, eos_token_ids=(IM_END, ENDOFTEXT))
+    result = generator.generate([torch.zeros(length, dtype=torch.long)] * n_prompts, max_new_tokens=3)
+    assert generator.last_prefill_path == path
+    assert len(model.splits) == (1 if path == "row split" else 0)
+    assert result.tokens.tolist() == [[1, 2, 3]] * n_prompts  # decode continues the user either way
+
+
+def test_the_stored_configuration_has_the_row_split(monkeypatch):
+    """generator.active_config() (what the bench stores) is the logged line: with the row split, before tt_metal."""
+    monkeypatch.setattr(
+        generator_module, "active_config", lambda model, traced: {"traced_decode": "off", "tt_metal": "abc"}
+    )
+    monkeypatch.setenv("QWEN38_ROW_SPLIT", "0")
+    generator = Qwen38FlashNextGenerator(ScriptedModel({0: [1]}), eos_token_ids=(IM_END,))
+    assert list(generator.active_config().items()) == [
+        ("traced_decode", "off"),
+        ("row_split", "off"),
+        ("split_min_tokens", 2048),
+        ("tt_metal", "abc"),
+    ]
+
+
+def test_generate_picks_decode_tokens_on_device():
+    model, result = _generate([[1, 2, 3]], max_new_tokens=3)
+    assert model.greedy, "generate reads only the greedy ids of a decode step"
+    assert result.tokens.tolist() == [[1, 2, 3]]

@@ -8,9 +8,11 @@ Qwen36ModelArgs parses applies unchanged. On top of it this class:
 - snapshots a hub id WITHOUT weights (~360 GB bf16) at its pinned revision (weight_mapping.hub_snapshot); shards
   are fetched per layer by load_state_dict,
 - loads weights from raw safetensors, bounded to the first n_layers, instead of through an HF model class,
-- takes the RoPE parameters of the served config (vLLM's hf_config with --hf-overrides, or QWEN38_HF_OVERRIDES)
-  instead of config.json's, and resolves them to plain or YaRN RoPE (tt/rope.py).
+- takes the RoPE parameters of the served config (vLLM's hf_config with --hf-overrides; without vLLM
+  QWEN38_HF_OVERRIDES, else the model card's YaRN the server runs) instead of config.json's, and resolves them to plain
+  or YaRN RoPE (tt/rope.py).
 """
+
 import functools
 import os
 from collections import OrderedDict
@@ -20,7 +22,14 @@ from loguru import logger
 
 from models.demos.blackhole.qwen36.tt.model_config import Qwen36ModelArgs
 from models.demos.qwen38_flash_next.tt.qwen4_exp_config import QWEN4_EXP_MODEL_TYPES, register_qwen4_exp_config
-from models.demos.qwen38_flash_next.tt.rope import HF_OVERRIDES_ENV, RopeConfig, RopeTables, rope_parameters_from_env
+from models.demos.qwen38_flash_next.tt.rope import (
+    HF_OVERRIDES_ENV,
+    RopeConfig,
+    RopeTables,
+    rope_parameters_from_env,
+    rope_parameters_without_vllm,
+)
+from models.demos.qwen38_flash_next.tt.run_config import RunConfig
 from models.demos.qwen38_flash_next.tt.weight_mapping import hub_snapshot
 
 DEFAULT_HF_MODEL = "Qwen/Qwen3.8-Flash-Next"
@@ -38,11 +47,15 @@ class Qwen38FlashNextModelArgs(Qwen36ModelArgs):
         max_seq_len=2048,
         hf_config=None,
         yarn_correction_max_position=None,
+        run_config=None,
         **kwargs,
     ):
         """hf_config: the served config (vLLM's model_config.hf_config, --hf-overrides applied). Its text
-        rope_parameters replace config.json's; without it, QWEN38_HF_OVERRIDES (same JSON as --hf-overrides) does.
-        yarn_correction_max_position: see RopeConfig.from_text_config (None: HF's correction range)."""
+        rope_parameters replace config.json's; without it, QWEN38_HF_OVERRIDES (same JSON as --hf-overrides) does, else the
+        model card's YaRN the server runs (QWEN38_HF_OVERRIDES=none: config.json's RoPE).
+        yarn_correction_max_position: see RopeConfig.from_text_config (None: HF's correction range).
+        run_config: the switches the model is built with (tt/run_config.py); RunConfig.from_env() when None."""
+        self.run_config = RunConfig.from_env() if run_config is None else run_config
         self._served_rope_parameters = None if hf_config is None else dict(hf_config.get_text_config().rope_parameters)
         # max_batch_size is the batch per device, i.e. users per mesh row: the qwen36 blocks size the KV cache and
         # the GDN / conv state as [max_batch_size, ...] replicated buffers, one copy per device, and the data-parallel
@@ -61,6 +74,7 @@ class Qwen38FlashNextModelArgs(Qwen36ModelArgs):
         super().__init__(None, max_batch_size=max_batch_size, max_seq_len=max_seq_len, **kwargs)
         if mesh_device is not None:
             self._attach_mesh(mesh_device)
+        self.run_config.apply_to_args(self)
         assert (
             self.hf_config.model_type in QWEN4_EXP_MODEL_TYPES
         ), f"HF_MODEL={os.environ['HF_MODEL']} is {self.hf_config.model_type!r}, not a qwen4_exp checkpoint"
@@ -119,18 +133,18 @@ class Qwen38FlashNextModelArgs(Qwen36ModelArgs):
         RoPE) is not used here. Qwen36ModelArgs reads rope_theta, partial_rotary_factor and mrope_section later, in
         its own __init__ after super().__init__() returns, so it sees the served values."""
         text_config = self.hf_config.get_text_config()
-        from_env = rope_parameters_from_env(text_config.rope_parameters)
         served = self._served_rope_parameters
-        if served is not None and from_env is not None and served != from_env:
-            raise ValueError(f"hf_config rope_parameters {served} disagree with {HF_OVERRIDES_ENV}: {from_env}")
         if served is not None:
+            # vLLM's config is what the server runs; a QWEN38_HF_OVERRIDES set as well must agree with it.
+            from_env = rope_parameters_from_env(text_config.rope_parameters)
+            if from_env is not None and served != from_env:
+                raise ValueError(f"hf_config rope_parameters {served} disagree with {HF_OVERRIDES_ENV}: {from_env}")
             self.rope_parameters_source = "hf_config"
-        elif from_env is not None:
-            self.rope_parameters_source = HF_OVERRIDES_ENV
-            served = from_env
         else:
-            self.rope_parameters_source = "config.json"
-            return
+            # Without vLLM: QWEN38_HF_OVERRIDES, else the model card's YaRN the server runs (tt/run_config.py).
+            served, self.rope_parameters_source = rope_parameters_without_vllm(text_config.rope_parameters)
+            if served is None:
+                return
         text_config.rope_parameters = served
 
     def _set_params_from_dict(self, config):

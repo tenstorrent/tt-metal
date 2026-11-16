@@ -62,7 +62,7 @@ def test_decode_keep_holds_each_rows_user_flags_on_all_its_chips():
     active = torch.tensor([[True, False, True, True], [False, False, True, False]])
     host = DecodeKeep.host(active)
     assert set(host) == set(DecodeKeep.NAMES)
-    locals_ = {"gate": (users, 1, 1), "conv": (1, users, 1), "conv_hold": (1, users, 1), "ple": (1, users, 1, 1)}
+    locals_ = {"gate": (users, 1, 1), "conv": (1, users, 1), "conv_hold": (1, users, 1), "ple": (users, 1, 1, 1)}
     locals_["ple_hold"] = locals_["ple"]
     for name, (values, _) in host.items():
         shard = _shard(chip_blocks(values), rows, users)

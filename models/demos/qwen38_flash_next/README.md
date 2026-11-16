@@ -155,11 +155,7 @@ Run one test per process, as `run_sim.sh` does.
 
 ### YaRN (1M context)
 
-The checkpoint has plain RoPE up to 262,144 positions. The served config extends it to 1,048,576 with static YaRN (factor 4) through vLLM `--hf-overrides`, for every request. The model takes the RoPE parameters of the served config: `Qwen38FlashNextModelArgs(hf_config=...)` (vLLM's config, overrides applied), else `QWEN38_HF_OVERRIDES` (the same JSON as `--hf-overrides`; only `text_config.rope_parameters` is supported), else `config.json`. The HF references in the tests apply `QWEN38_HF_OVERRIDES` too, so a whole test run can use the served RoPE:
-
-```bash
-export QWEN38_HF_OVERRIDES='{"text_config": {"rope_parameters": {"mrope_interleaved": true, "mrope_section": [11, 11, 10], "rope_type": "yarn", "rope_theta": 10000000, "partial_rotary_factor": 0.25, "factor": 4.0, "original_max_position_embeddings": 262144}}}'
-```
+The checkpoint has plain RoPE up to 262,144 positions. The served config extends it to 1,048,576 with static YaRN (factor 4) through vLLM `--hf-overrides`, for every request. The model takes the RoPE parameters of the served config: `Qwen38FlashNextModelArgs(hf_config=...)` (vLLM's config, overrides applied); without vLLM, `QWEN38_HF_OVERRIDES` (the same JSON as `--hf-overrides`; only `text_config.rope_parameters` is supported), else the same YaRN the server runs (`run_config.DEFAULT_HF_OVERRIDES`, the model card's override). So the bench, demo and tests run the served RoPE without any variable; the HF references in the tests take the same one. `QWEN38_HF_OVERRIDES=none` runs `config.json`'s plain RoPE instead (262,144 positions), e.g. to compare with the checkpoint as shipped.
 
 The resolved RoPE is logged at startup (`Flash-Next RoPE from ...: rope_type=yarn ... (low, high)=(14, 22) mscale=1.1386294`), and a `max_seq_len` beyond the positions of the resolved RoPE raises. The YaRN correction range follows HF (computed from 262,144); vLLM 0.24 computes it from 1,048,576, which changes `inv_freq` in dims 15-23 (`yarn_correction_max_position=1048576` selects it). Which one the GPU references used is still open.
 
@@ -219,6 +215,53 @@ vllm-tt-plugin registers `Qwen4ExpForConditionalGeneration` to `tt/qwen38_vllm.p
 
 [`perf/`](perf/README.md) runs the reproducible benchmark: a timing matrix (input length × batch × trace) with warm-up and repetitions, a Tracy profile split by module, an accuracy guard against a golden file, and op counts on the simulator.
 
+### Run configuration
+
+The vLLM server, the bench and the demo run the same path: one user per chip (`slot_users=True`, `prefill_slots` / `decode_slots`), traced decode. The one-user-per-mesh-row path (`prefill()`, `decode()`, `prefill_one_prompt()`) is used by tests only, so a speedup that only works there does not reach serving. Compare numbers from `perf/bench.py --trace on`, which runs what the server runs.
+
+Every switch that changes what the model runs is read in one place, [`tt/run_config.py`](tt/run_config.py) (`tests/test_run_config.py` fails if another module reads one). `Qwen38FlashNextModelArgs` takes a `RunConfig` (`RunConfig.from_env()` by default), so every entry point applies the same values the same way:
+
+| Variable | Switch | Default |
+|---|---|---|
+| `QWEN38_GDN_DECODE_FUSED` | Fused `gdn_decode` kernel for the GDN decode | `1` |
+| `QWEN38_SPARSE_PREFILL` | Sparse MoE experts in prefill | `1` |
+| `QWEN38_MULTICORE_ROUTER` | Multicore TopK MoE router | `0` |
+| `QWEN38_FUSED_SHARED_EXPERT` | Shared expert gate / up / scale as one linear | `0` |
+| `QWEN38_ASYNC_TP_REDUCE` | Asynchronous TP all-reduce in decode. It needs one decode token per mesh row, so it works in the one-user-per-row layout only; with one user per chip (server, bench, demo) it is logged as not supported and stays off | `0` |
+| `QWEN38_ROW_SPLIT` | Row-split prefill on the vLLM server: one request alone, longer than `QWEN38_SPLIT_MIN_TOKENS`, on all 8 mesh rows | `1` |
+| `QWEN38_SPLIT_MIN_TOKENS` | Shortest prompt that takes the row split | `2048` |
+| `QWEN38_SPARSE_FABRIC2D` | The sparse prefill MoE's dispatch / combine through `dispatch_fabric2d` / `combine_fabric2d`. Its ops need larger fabric packets: `demo.open_galaxy` (and so the bench) opens the mesh with `sparse_moe.fabric2d_router_config()`; a vLLM server must pass the same router config in its device parameters | `0` |
+| `QWEN38_FABRIC_PAYLOAD_BYTES` | Fabric packet payload `demo.open_galaxy` opens the mesh with, instead of the default or the fabric-2D one (experiments) | unset |
+| `QWEN38_TRACE_REGION_SIZE` | Trace region of the traced decode (bytes). The server opens the mesh with the spec's `override_tt_config` `trace_region_size` (vllm-tt-plugin's default is 50 MB): the vLLM wrapper checks it against this value before the start-up captures and stops with an error when they differ | 700 MB |
+| `QWEN38_HF_OVERRIDES` | RoPE without vLLM (bench, demo, tests); `none` runs `config.json`'s plain RoPE. The server passes `--hf-overrides` instead (see [YaRN](#yarn-1m-context)) | the server's YaRN |
+| `QWEN35_GDN_STATE_BF16`, `QWEN35_GDN_DECODE_BF16` | bf16 GDN state / decode math; read by the inherited qwen36 GDN as well, not supported: keep unset (bf16 state needs `QWEN38_GDN_DECODE_FUSED=0`) | `0` |
+
+The defaults are what serving runs, so the serving spec sets none of these and the bench, demo and server agree without any variable; a variable is for an experiment against the default. A switch takes `0` or `1`; any other value raises. Always on, with no switch: the fused GDN prefill, QSA sparse attention above 2048 tokens, the fp32 GDN g-gate, the fp8 KV cache of the one-user-per-chip attention. The checkpoint is always `Qwen/Qwen3.8-Flash-Next` at its pinned revision (`QWEN38_HF_REVISION` selects another one).
+
+Every entry point logs what the built model actually runs, read from its layers, once at start-up and again when it changes:
+
+```
+Flash-Next config: traced_decode=on sample_on_device=unsupported layout=slot sparse_prefill=off multicore_router=off fused_shared_expert=off async_tp_reduce=n/a gdn_decode_fused=on gdn_state=fp32 tiled_ple=off kv_cache=fp8_e4m3 trace_region_mb=700 prefill_chunk=1024 max_seq_len=204800 layers=48 rope=yarn(hf_config) tt_metal=<commit>
+```
+
+On the server `sample_on_device` is what vllm-tt-plugin set up: `unsupported` (the model class declares no device sampling, as today), `off` or `on` (its `sample_on_device_mode`, passed to the warmup as `can_sample_on_device`). The vLLM server's line also lists its row split before `tt_metal`: `row_split` is `on`, `off` (`QWEN38_ROW_SPLIT=0`) or `unsupported(<why>)` when the model can never take it (bf16 GDN state, or a QSA budget that is not a multiple of rows × 128 tokens), with `split_min_tokens`; each prefill's log line says which path it took. The generator (and so the demo and the bench) decides the same way (`row_split.takes_row_split`): a batch of one prompt longer than `split_min_tokens` takes the row split, so the bench measures the server's prefill path; the bench stores it as `prefill_path`. It also lists the `vllm_tt_plugin` and `tt_inference_server` commits. The line also shows `sparse_fabric2d` (`QWEN38_SPARSE_FABRIC2D`), read from the built MoE layers. The generator (and so the demo and the bench) logs it at each prefill, the vLLM wrapper at `warmup_model_decode` and whenever the decode mode changes. The bench stores it with every result (`active_config`, plus the `run_config` switches at load), and `perf/compare.py` lists the switches in which a variant differs from the baseline.
+
+Benchmark command (the baseline is the same command on `main`); no model variable is needed, the defaults are the server's:
+
+```bash
+export HF_HUB_OFFLINE=1
+python models/demos/qwen38_flash_next/perf/bench.py --label <name> \
+    --isl 128,1024,4224 --batch 1,32 --osl 32 --reps 3 --trace on
+python models/demos/qwen38_flash_next/perf/compare.py <baseline>/timing <new>/timing
+```
+
+- Use `--trace on` only: the `stack` step of `run_bench.sh` runs `--trace off`, which the server never does.
+- A change counts only beyond the run-to-run spread (`compare.py`, at least 2 repetitions); check accuracy with `--golden` (recorded once on the baseline with `--record-golden`, `min_pcc` ≥ 0.95).
+- `trace events` must show `timed_captures: 0`: a trace captured inside a measured step adds seconds.
+- On the server the log must show `replaying the captured decode trace`, not `running op by op`, and the same `Flash-Next config` line.
+
+The serving spec (tt-inference-server, `qwen4_exp` on `BLACKHOLE_GALAXY`) needs `data_parallel_size: 8` (one vLLM lane per mesh row, 4 users each), the YaRN `hf-overrides`, `trace_region_size` equal to `QWEN38_TRACE_REGION_SIZE` (checked at start-up), `fabric_config: FABRIC_2D_TORUS_XY` and `l1_small_size: 24576`, with vllm-tt-plugin at `d6f3df2` or newer (an older one runs `data_parallel_size` as separate processes).
+
 ## Details
 
 - **Entry points:** `tt/generator.py` (`Qwen38FlashNextGenerator.from_pretrained`) and `demo/demo.py`. `tt/model.py` (`Qwen38FlashNextModel`) stacks embedding -> decoder layers -> final hyper-connection mixer -> lm_head; HF has no separate final RMSNorm (the mixer's zero-centred norm is the final norm, and the checkpoint has no `norm.weight`). The embedding is sharded over the row's columns on the hidden dim (all-gathered), lm_head on the vocab dim. `weight_mapping.check_weight_coverage` fails on any checkpoint tensor the model does not read or explicitly ignore (the n-gram hash constants). `tt/decoder_layer.py` (`Qwen38FlashNextDecoderLayer`) assembles one decoder layer from the building blocks: `tt/moe.py` (`Qwen38MoE`) `tt/gdn.py` (`Qwen38GatedDeltaNet`: the qwen36 `TPGatedDeltaNet` with an fp32 g-gate) and `tt/attention.py` (`Qwen38Attention`: the qwen36 `TPAttention` plus the QSA indexer), configured by `tt/model_config.py` (`Qwen38FlashNextModelArgs`).
@@ -229,6 +272,7 @@ vllm-tt-plugin registers `Qwen4ExpForConditionalGeneration` to `tt/qwen38_vllm.p
   - GDN output gate `sigmoid` (`output_gate_type`).
   - 24 query / 2 KV heads, head dim 256, partial RoPE (0.25) with text-only M-RoPE, plain or YaRN (`tt/rope.py`: one host table of every position, sliced per prefill / decode step; the YaRN attention scaling is baked into cos / sin). KV heads are replicated to one per TP device.
   - MoE: 512 experts, top-10, softmax router with renormalised weights, sigmoid-gated shared expert.
+    Prefill runs the routed experts sparsely (`tt/sparse_moe.py`: only each expert's own tokens) from 1024 tokens per row (a multiple of 64), in both layouts; shorter prefills and decode run them densely. `QWEN38_SPARSE_PREFILL=0` forces the dense path, and the path each prefill size takes is logged once.
   - QSA on the full-attention layers (`tt/qsa_indexer.py`, `tt/attention.py`): keys mean-pooled into blocks of 4, each query keeps its 512 best-scoring complete blocks plus its partial tail block (2048-token budget); a query that sees at most 512 complete blocks keeps every token. The indexer emits each query's token indices, and attention gathers only those rows of the KV cache (`tt/sparse_kv_cache.py`, `ttnn.transformer.sparse_sdpa`; rows stored as `[V | K]`, query heads padded to 32) in prefill and decode; decode caches the pooled block keys. A prefill chunk scores its queries against every block so far in groups whose fp32 scores stay below `SCORE_BYTES` (512 MB), so no prefill buffer grows with the square of the prompt.
 - **Tests:** compare every chip's output against the official HF `qwen4_exp` modules (`tests/hf_reference.py`) with seeded bf16 random weights. Each mesh row gets its own input.
 

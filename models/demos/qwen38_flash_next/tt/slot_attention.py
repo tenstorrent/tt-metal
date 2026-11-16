@@ -27,12 +27,12 @@ from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.demos.blackhole.qwen36.tt.attention.rope_tp import apply_partial_rope_decode, apply_partial_rope_prefill
 from models.demos.blackhole.qwen36.tt.attention.tp import TPAttention
 from models.demos.blackhole.qwen36.utils.substate import substate
+from models.demos.qwen38_flash_next.tt.attention import AttentionOpsMixin, AttentionOpts
 from models.demos.qwen38_flash_next.tt.qsa_indexer import (
     COMPUTE_HIFI4,
     SENTINEL,
     IndexerConfig,
     Qwen38QSAIndexer,
-    causal_rows,
     tail_rows,
 )
 from models.demos.qwen38_flash_next.tt.slots import SKIP, per_chip, per_chip_positions
@@ -157,6 +157,33 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
         ttnn.deallocate(tails)
         return out
 
+    def _prefill_blocks(self, start, padded):
+        """A later chunk (start > 0) scores the cached blocks up to the decode width that holds its end (a power of
+        two, slot_attention.decode_width) instead of exactly up to its end, so that the chunks of every prompt (and the
+        sparse steps of a row-split prefill) run one program variant per power of two rather than one per start: all of
+        them are compiled before the decode traces are captured (Qwen38FlashNextModel.warm_up_prefill). The blocks past
+        the chunk's end are never candidates (_sparse_block_tokens and _split_block_tokens mask every block that ends
+        after the query), so the selection does not change."""
+        n = (start + padded) // self.cfg.compress_ratio
+        if not start:
+            return n
+        rows = self._block_cache.shape[-2]
+        assert n <= rows, f"prefill chunk to block {n}, the cache holds {rows}"
+        return decode_width(n, self.cfg.block_topk, rows)
+
+    def prefill_shape(self, start, T):
+        """Warm key (Qwen38FlashNextModel.ensure_warm) of a prefill chunk of T tokens from start: every Python branch of
+        prefill that picks different ops or shapes depends on these values only."""
+        c = self.cfg
+        end = start + T
+        if end // c.compress_ratio <= c.block_topk:  # dense: the index rows start .. end - 1 of the dense table
+            return ("qsa_dense", start, T)
+        align = c.compress_ratio * ttnn.TILE_SIZE
+        padded = -(-T // align) * align
+        # Queries below dense_rows keep every token (start < first): their rows come from the dense table.
+        first = max(start, c.dense_rows)
+        return ("qsa_sparse", T, start == 0, self._prefill_blocks(start, padded), first - start)
+
     def prefill(self, x, cos, sin, chunk: PrefillChunk):
         """x [1, 1, T, H] (each chip its user's chunk), cos / sin at the chunk's positions -> index rows
         uint32 [1, 1, T, index_width] (the same positions on every chip; rows past a chip's prompt are unused)."""
@@ -193,6 +220,33 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
         for t in (kept, tail, acc):
             ttnn.deallocate(t)
 
+    def _split_write_caches(self, k_all, block_k, step):
+        """Row-split prefill (Qwen38QSAIndexer.forward_prefill_split): the step's pooled block keys into every chip's
+        block cache (no token key cache here). On the last step, the running sum of the prompt's trailing partial block
+        (the raw token keys from block start n // ratio * ratio to n - 1; zero when n ends a block), which decode then
+        continues. Every chip gets the same: the caller makes sure no other slot is in use."""
+        c = self.cfg
+        n_blocks = step.plan.end // c.compress_ratio
+        assert n_blocks <= self._block_cache.shape[-2], f"prefill to {step.plan.end} tokens exceeds the block cache"
+        ttnn.fill_cache(self._block_cache, block_k, 0, update_idx=step.start // c.compress_ratio)
+        if not step.is_last:
+            return
+        first = step.n // c.compress_ratio * c.compress_ratio
+        tail = torch.zeros(1, 1, 1, k_all.shape[-2])
+        tail[..., first - step.start : step.n - step.start] = 1.0
+        tail_t = ttnn.from_torch(
+            tail,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+        )
+        acc = ttnn.matmul(tail_t, k_all, dtype=ttnn.float32, compute_kernel_config=COMPUTE_HIFI4)  # [1, 1, 1, D]
+        ttnn.deallocate(tail_t)
+        ttnn.copy(acc, self._acc)  # in place: a captured decode trace reads the sum there
+        ttnn.deallocate(acc)
+
     def _zero_slot(self):
         if getattr(self, "_slot", None) is None:
             self._slot = ttnn.zeros(
@@ -216,61 +270,97 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
         finally:
             inputs.free()
 
-    def decode_inputs(self, positions, active, inputs=None, width=None):
-        """The host part of a decode step: positions / active as above -> QSADecodeInputs (written into `inputs` when
-        given, a traced decode's). width: the block columns to score (default decode_width of the longest active
-        prefix; a traced decode passes its trace's)."""
+    # The step's QSA inputs, packed per chip (slots.DecodePack): name -> values per chip.
+    DECODE_SCALARS = ("keep", "hold", "store_index", "query")
+
+    def decode_field_widths(self):
+        """{name: values per chip} of decode_fields."""
+        c = self.cfg
+        widths = {name: 1 for name in self.DECODE_SCALARS}
+        widths.update(dense=c.index_width, tail=c.index_width - c.budget, mask=c.index_width, inv=c.index_width)
+        widths.update(q_pos=1, store_pos=1)
+        return widths
+
+    def decode_fields(self, positions, active):
+        """The host part of a decode step: positions / active as in decode -> {name: [rows, cols, width]} per chip:
+        keep, hold, query fp32; store_index int (-1: no block completes); dense, tail, mask, inv index rows
+        (int, SENTINEL = masked); q_pos / store_pos: the RoPE table rows of the query and of the completing block's
+        start (the device looks them up, Qwen38FlashNextModel.decode_slots_device). Vectorized over the chips."""
         c = self.cfg
         r = c.compress_ratio
         positions = torch.as_tensor(positions)
         active = torch.as_tensor(active, dtype=torch.bool)
-        p = torch.where(active, positions, torch.zeros_like(positions))
+        p = torch.where(active, positions, torch.zeros_like(positions)).to(torch.int64)
         n = (p + 1) // r  # complete blocks each chip sees
-        if width is None:
-            width = decode_width(int(n[active].max()) if active.any() else 0, c.block_topk, self._block_cache.shape[-2])
-        rows, cols = p.shape
         idx_w = c.index_width
+        assert c.dense_rows <= idx_w, f"dense rows {c.dense_rows} wider than the index rows {idx_w}"
+        # causal_rows(t, t + 1, idx_w)[0]: the chip's own row t = p while p keeps every token, else row 0 (any valid
+        # row: that chip takes its sparse row).
+        own = torch.where(p < c.dense_rows, p, torch.zeros_like(p))[..., None]
+        j = torch.arange(idx_w)
+        dense = torch.where(j <= own, j, SENTINEL)
+        # tail_rows(p, p + 1, r, idx_w - budget): the partial block p // r * r .. p.
+        tok = ((p + 1) // r * r)[..., None] + torch.arange(idx_w - c.budget)
+        tails = torch.where(tok <= p[..., None], tok, SENTINEL)
+        use_sparse = (active & (n > c.block_topk))[..., None].expand(-1, -1, idx_w)
+        completes = active & ((p + 1) % r == 0)
+        sentinel = torch.full(use_sparse.shape, SENTINEL, dtype=torch.int64)
+        zero = torch.zeros_like(sentinel)
+        return {
+            "keep": (p % r != 0).float()[..., None],
+            "hold": active.float()[..., None],
+            "store_index": torch.where(completes, p // r, torch.full_like(p, -1))[..., None],
+            "query": p.float()[..., None],
+            "dense": dense,
+            "tail": tails,
+            "mask": torch.where(use_sparse, sentinel, zero),
+            "inv": torch.where(use_sparse, zero, sentinel),
+            "q_pos": (p.clamp(min=0) + self._rope_offset)[..., None],
+            "store_pos": ((p + 1 - r).clamp(min=0) + self._rope_offset)[..., None],
+        }
+
+    def decode_width_of(self, positions, active):
+        """decode_width of the longest active prefix (0 active chips: the narrowest)."""
+        c = self.cfg
+        active = torch.as_tensor(active, dtype=torch.bool)
+        p = torch.where(active, torch.as_tensor(positions), 0)
+        n = (p + 1) // c.compress_ratio
+        return decode_width(int(n[active].max()) if active.any() else 0, c.block_topk, self._block_cache.shape[-2])
+
+    def decode_inputs(self, positions, active, inputs=None, width=None):
+        """The inputs of decode (one attention layer on its own; the model packs decode_fields instead): positions /
+        active as above -> QSADecodeInputs (written into `inputs` when given). width: the block columns to score
+        (default decode_width of the longest active prefix)."""
+        if width is None:
+            width = self.decode_width_of(positions, active)
+        f = self.decode_fields(positions, active)
+        rows, cols = f["keep"].shape[:2]
         F32, BF16, U32 = ttnn.float32, ttnn.bfloat16, ttnn.uint32
         TILE, RM = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT
 
         def rope(at):
-            cos, sin = self.cfg.rope.host((at.clamp(min=0) + self._rope_offset).flatten())
+            cos, sin = self.cfg.rope.host(at.flatten())
             return (t.reshape(rows, cols, 1, cos.shape[-1]) for t in (cos, sin))
 
-        q_cos, q_sin = rope(p)
-        s_cos, s_sin = rope(p + 1 - r)
-        completes = active & ((p + 1) % r == 0)
-        dense = torch.stack(
-            [
-                torch.stack([causal_rows(*self._dense_span(int(p[i, j])), idx_w)[0] for j in range(cols)])
-                for i in range(rows)
-            ]
-        )
-        tails = torch.stack(
-            [
-                torch.stack([tail_rows(int(p[i, j]), int(p[i, j]) + 1, r, idx_w - c.budget)[0] for j in range(cols)])
-                for i in range(rows)
-            ]
-        )
-        use_sparse = (active & (n > c.block_topk))[:, :, None, None].expand(-1, -1, 1, idx_w)
-        ones = torch.full(use_sparse.shape, SENTINEL, dtype=torch.int64)
+        q_cos, q_sin = rope(f["q_pos"])
+        s_cos, s_sin = rope(f["store_pos"])
+
+        def index(name):
+            return f[name].to(torch.int32)[:, :, None]
+
         values = {
-            "keep": ((p % r != 0).float()[:, :, None, None], F32, TILE),
-            "hold": (active.float()[:, :, None, None], F32, TILE),
-            "store_index": (
-                torch.where(completes, p // r, torch.full_like(p, -1)).to(torch.int32)[:, :, None],
-                ttnn.int32,
-                RM,
-            ),
+            "keep": (f["keep"][..., None], F32, TILE),
+            "hold": (f["hold"][..., None], F32, TILE),
+            "store_index": (f["store_index"].to(torch.int32), ttnn.int32, RM),
             "store_cos": (s_cos, BF16, TILE),
             "store_sin": (s_sin, BF16, TILE),
             "q_cos": (q_cos, BF16, TILE),
             "q_sin": (q_sin, BF16, TILE),
-            "query": (p.float()[:, :, None, None], F32, TILE),
-            "dense": (dense.to(torch.int32)[:, :, None], U32, TILE),
-            "tail": (tails.to(torch.int32)[:, :, None], U32, RM),
-            "mask": (torch.where(use_sparse, ones, torch.zeros_like(ones)).to(torch.int32), U32, TILE),
-            "inv": (torch.where(use_sparse, torch.zeros_like(ones), ones).to(torch.int32), U32, TILE),
+            "query": (f["query"][..., None], F32, TILE),
+            "dense": (index("dense"), U32, TILE),
+            "tail": (index("tail"), U32, RM),
+            "mask": (index("mask"), U32, TILE),
+            "inv": (index("inv"), U32, TILE),
         }
         if inputs is None:
             inputs = QSADecodeInputs(width)
@@ -352,11 +442,6 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
         index = ttnn.reshape(inputs.store_index, (1,))
         ttnn.experimental.paged_update_cache(self._block_cache, row, update_idxs_tensor=index)
         ttnn.deallocate(row)
-
-    def _dense_span(self, p):
-        """causal_rows' (t0, t1) of a decode row at position p: its own row while p keeps every token, else any valid
-        row (that chip takes its sparse row)."""
-        return (p, p + 1) if p < self.cfg.dense_rows else (0, 1)
 
     def _row_shard(self):
         """One block key [1, 1, 1, head_dim] as paged_update_cache wants it: height-sharded on one core."""
@@ -447,10 +532,19 @@ def load_attention_weights_full(mesh, sd, args, cache_dir=None):
     }
 
 
-class Qwen38SlotAttention(TPAttention):
-    def __init__(self, mesh, args, sd, tt_ccl, cache_dir=None, indexer_cfg=None, kv_dtype=ttnn.fp8_e4m3):
+# Task 50's op-count items 1 and 2 (q / k norm weight inside rms_norm, sigmoid in the gate multiply); the full-head
+# RoPE (item 3) is not ported to this layout: it keeps the partial RoPE and its own unpermuted q / k weights.
+SLOT_ATTENTION_OPTS = AttentionOpts(full_head_rope=False)
+
+
+class Qwen38SlotAttention(AttentionOpsMixin, TPAttention):
+    def __init__(
+        self, mesh, args, sd, tt_ccl, cache_dir=None, indexer_cfg=None, kv_dtype=ttnn.fp8_e4m3, opts=SLOT_ATTENTION_OPTS
+    ):
         """sd: one layer's self_attn weights (HF names relative to `self_attn.`). cache_dir: weight cache directory
-        (the indexer's in its indexer/ subdirectory). kv_dtype: the KV cache rows (fp8_e4m3 or bfloat16)."""
+        (the indexer's in its indexer/ subdirectory). kv_dtype: the KV cache rows (fp8_e4m3 or bfloat16).
+        opts: AttentionOpts items 1 and 2 (full_head_rope must stay off here)."""
+        assert not opts.full_head_rope, "the one-user-per-chip attention keeps the partial RoPE"
         full = _FullHeads(args)
         super().__init__(mesh, full, load_attention_weights_full(mesh, sd, args, cache_dir), tt_ccl)
         assert not self._dram_sharded and not self._fused_qkv, "one chip per user uses the plain projections"
@@ -469,6 +563,8 @@ class Qwen38SlotAttention(TPAttention):
             cache_dir=None if cache_dir is None else Path(cache_dir) / "indexer",
         )
         self.kv_caches = None
+        self.opts = opts
+        self.init_norm_weights(mesh, sd["q_norm.weight"], sd["k_norm.weight"])
 
     def reset_state(self):
         """Allocate the per-chip caches (kept across users: a query reads only rows its user wrote)."""
@@ -514,9 +610,7 @@ class Qwen38SlotAttention(TPAttention):
         qg, kp, vp = self._qkv(x)
         ttnn.deallocate(x)
         q, gate_flat, k, v = self._make_heads(qg, kp, vp, N)
-        L1 = ttnn.L1_MEMORY_CONFIG
-        q = ttnn.multiply(ttnn.rms_norm(q, epsilon=1e-6, memory_config=L1), tw["q_norm"], memory_config=L1)
-        k = ttnn.multiply(ttnn.rms_norm(k, epsilon=1e-6, memory_config=L1), tw["k_norm"], memory_config=L1)
+        q, k = self._qk_norm(q, k)
         q = apply_partial_rope_prefill(q, cos, sin, NH, self.rope_dim)
         k = apply_partial_rope_prefill(k, cos, sin, NKV, self.rope_dim)
         for g, cache in enumerate(self.kv_caches):
@@ -531,13 +625,62 @@ class Qwen38SlotAttention(TPAttention):
         ttnn.deallocate(q)
         ttnn.deallocate(indices)
         attn = self._concat_heads(attn)
-        gated = ttnn.multiply(attn, ttnn.sigmoid(gate_flat, memory_config=L1), memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        gated = self._gated(attn, gate_flat, ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(attn)
         ttnn.deallocate(gate_flat)
         y = self._wo_proj(gated, tw["wo"])
         ttnn.deallocate(gated)
         out = self._gather_row(ttnn.to_memory_config(y, ttnn.DRAM_MEMORY_CONFIG))
         ttnn.deallocate(y)
+        return out
+
+    def forward_prefill_split(self, x, cos, sin, step):
+        """One step of a row-split prefill of ONE user (tt/row_split.py, Qwen38FlashNextModel.prefill_slot_split).
+        x [1, 1, C, dim]: on mesh row r the step's tokens of row r (replicated over the row); cos / sin
+        [1, 1, C, rope_dim] at their positions (per row) -> [1, 1, C, dim], replicated over the row.
+
+        Every chip of row r runs the whole block for row r's tokens (the weights are whole on every chip), so the
+        output needs no row gather. The step's K / V of all rows are written to every chip's KV caches before any
+        chip attends, so each row's queries see the whole sequence up to themselves, and the user's own chip ends with
+        its complete caches. This overwrites every other slot's caches: the caller makes sure no other slot is in use.
+        """
+        self.reset_state()
+        tw, NH, NKV, HD = self.tw, self.NH, self.NKV, self.HD
+        N = x.shape[-2]
+        assert N == step.chunk, f"attention split prefill of {N} tokens, step chunk {step.chunk}"
+        indices = self.indexer.forward_prefill_split(x, cos, sin, step)
+        qg, kp, vp = self._qkv(x)
+        q, gate_flat, k, v = self._make_heads(qg, kp, vp, N)
+        L1 = ttnn.L1_MEMORY_CONFIG
+        q = ttnn.multiply(ttnn.rms_norm(q, epsilon=1e-6, memory_config=L1), tw["q_norm"], memory_config=L1)
+        k = ttnn.multiply(ttnn.rms_norm(k, epsilon=1e-6, memory_config=L1), tw["k_norm"], memory_config=L1)
+        q = apply_partial_rope_prefill(q, cos, sin, NH, self.rope_dim)
+        k = apply_partial_rope_prefill(k, cos, sin, NKV, self.rope_dim)
+        for g, cache in enumerate(self.kv_caches):
+            k_g = ttnn.slice(k, (0, g, 0, 0), (1, g + 1, N, HD))
+            v_g = ttnn.slice(v, (0, g, 0, 0), (1, g + 1, N, HD))
+            k_all = step.mesh_split.gather_rows(k_g, dim=2)  # [1, 1, rows * C, HD], positions step.start ..
+            v_all = step.mesh_split.gather_rows(v_g, dim=2)
+            for t in (k_g, v_g):
+                ttnn.deallocate(t)
+            # At a device position (not a slice start): the program is the same wherever the step starts.
+            cache.write_at(k_all, v_all, step.start_positions())
+            ttnn.deallocate(k_all)
+            ttnn.deallocate(v_all)
+        ttnn.deallocate(k)
+        ttnn.deallocate(v)
+        attn = self._attend_groups(q, indices)
+        ttnn.deallocate(q)
+        ttnn.deallocate(indices)
+        attn = self._concat_heads(attn)
+        gated = ttnn.multiply(attn, ttnn.sigmoid(gate_flat, memory_config=L1), memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(attn)
+        ttnn.deallocate(gate_flat)
+        y = self._wo_proj(gated, tw["wo"])
+        ttnn.deallocate(gated)
+        out = ttnn.to_memory_config(y, ttnn.DRAM_MEMORY_CONFIG)
+        if out is not y:  # to_memory_config returns y itself when it is already in DRAM
+            ttnn.deallocate(y)
         return out
 
     def forward_decode_slots(self, x_row, cos, sin, rows, positions, active, qsa=None):
@@ -556,8 +699,7 @@ class Qwen38SlotAttention(TPAttention):
         qg, kp, vp = self._qkv(x)
         ttnn.deallocate(x)
         q, gate, k, v = self._make_heads_decode(qg, kp, vp, 1)  # q [1, 1, NH, HD], k / v [1, 1, NKV, HD]
-        q = ttnn.multiply(ttnn.rms_norm(q, epsilon=1e-6, memory_config=L1), tw["q_norm"], memory_config=L1)
-        k = ttnn.multiply(ttnn.rms_norm(k, epsilon=1e-6, memory_config=L1), tw["k_norm"], memory_config=L1)
+        q, k = self._qk_norm(q, k)
         q = apply_partial_rope_decode(q, cos, sin, NH, 1, self.rope_dim)
         k = apply_partial_rope_decode(k, cos, sin, NKV, 1, self.rope_dim)
         for g, cache in enumerate(self.kv_caches):
@@ -575,7 +717,7 @@ class Qwen38SlotAttention(TPAttention):
         ttnn.deallocate(indices)
         attn_out = ttnn.to_memory_config(ttnn.transpose(attn, 1, 2), L1)  # [1, 1, NH, HD]
         ttnn.deallocate(attn)
-        gated = ttnn.multiply(attn_out, ttnn.sigmoid(gate, memory_config=L1), memory_config=L1)
+        gated = self._gated(attn_out, gate, L1)
         ttnn.deallocate(attn_out)
         ttnn.deallocate(gate)
         flat = self._concat_heads_decode(gated, 1)

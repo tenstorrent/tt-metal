@@ -1,0 +1,366 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""tt/run_config.py on the host: the switches, their single reader, and the active-configuration line."""
+
+import json
+import re
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+import ttnn
+from models.demos.qwen38_flash_next.perf import compare
+from models.demos.qwen38_flash_next.perf.compare import config_diff
+from models.demos.qwen38_flash_next.tt import run_config as rc
+from models.demos.qwen38_flash_next.tt.moe import MoEConfig
+from models.demos.qwen38_flash_next.tt.run_config import RunConfig
+
+PACKAGE = Path(rc.__file__).resolve().parents[1]
+
+
+def test_defaults_without_any_variable():
+    """The defaults are what serving runs: the fused GDN decode, the sparse prefill MoE and the row split on, the
+    other switches off."""
+    assert RunConfig.from_env({}) == RunConfig()
+    assert RunConfig().as_dict() == {
+        "gdn_decode_fused": True,
+        "sparse_prefill": True,
+        "multicore_router": False,
+        "fused_shared_expert": False,
+        "async_tp_reduce": False,
+        "row_split": True,
+        "split_min_tokens": 2048,
+        "sparse_fabric2d": False,
+    }
+    assert rc.trace_region_size({}) == rc.DEFAULT_TRACE_REGION_SIZE == 700 << 20
+    assert rc.hf_overrides({}) is None
+    assert not rc.gdn_state_bf16({}) and not rc.gdn_decode_bf16({})
+
+
+@pytest.mark.parametrize(
+    "env, field",
+    [
+        (rc.GDN_DECODE_FUSED_ENV, "gdn_decode_fused"),
+        (rc.SPARSE_PREFILL_ENV, "sparse_prefill"),
+        (rc.MULTICORE_ROUTER_ENV, "multicore_router"),
+        (rc.FUSED_SHARED_EXPERT_ENV, "fused_shared_expert"),
+        (rc.ASYNC_TP_REDUCE_ENV, "async_tp_reduce"),
+        (rc.ROW_SPLIT_ENV, "row_split"),
+        (rc.SPARSE_FABRIC2D_ENV, "sparse_fabric2d"),
+    ],
+)
+def test_each_switch_reads_its_variable(env, field):
+    default = RunConfig().as_dict()
+    for raw, value in (("1", True), ("0", False)):
+        assert RunConfig.from_env({env: raw}).as_dict() == {**default, field: value}
+    assert RunConfig.from_env({env: ""}).as_dict() == default  # empty = unset
+
+
+def test_the_row_split_threshold(monkeypatch):
+    """QWEN38_SPLIT_MIN_TOKENS overrides the threshold, whose default is the model's PREFILL_CHUNK_TOKENS."""
+    from models.demos.qwen38_flash_next.tt.model import PREFILL_CHUNK_TOKENS
+
+    assert RunConfig().split_min_tokens == PREFILL_CHUNK_TOKENS
+    assert RunConfig.from_env({rc.SPLIT_MIN_TOKENS_ENV: "4096"}).split_min_tokens == 4096
+
+
+def test_bf16_gdn_state_needs_the_unfused_decode(expect_error):
+    with expect_error(ValueError, "needs QWEN38_GDN_DECODE_FUSED=0"):
+        RunConfig.from_env({rc.GDN_STATE_BF16_ENV: "1"})
+    assert not RunConfig.from_env({rc.GDN_STATE_BF16_ENV: "1", rc.GDN_DECODE_FUSED_ENV: "0"}).gdn_decode_fused
+
+
+@pytest.mark.parametrize("raw", ["true", "on", "2", "yes"])
+def test_a_switch_value_other_than_0_or_1_raises(raw, expect_error):
+    with expect_error(ValueError, "expected 0 or 1"):
+        RunConfig.from_env({rc.GDN_DECODE_FUSED_ENV: raw})
+
+
+def test_trace_region_and_overrides_from_the_environment():
+    assert rc.trace_region_size({rc.TRACE_REGION_SIZE_ENV: str(512 << 20)}) == 512 << 20
+    assert rc.hf_overrides({rc.HF_OVERRIDES_ENV: '{"text_config": {}}'}) == '{"text_config": {}}'
+
+
+def test_runs_without_vllm_default_to_the_served_yarn():
+    """No variable: the model card's YaRN, as the serving spec's --hf-overrides; 'none': config.json's RoPE."""
+    raw, source = rc.run_hf_overrides({})
+    assert source == "run_config" and raw == rc.DEFAULT_HF_OVERRIDES
+    rope = json.loads(raw)["text_config"]["rope_parameters"]
+    assert rope["rope_type"] == "yarn" and rope["factor"] == 4.0 and rope["original_max_position_embeddings"] == 262144
+    assert rc.run_hf_overrides({rc.HF_OVERRIDES_ENV: "none"}) == (None, "config.json")
+    assert rc.run_hf_overrides({rc.HF_OVERRIDES_ENV: '{"x": 1}'}) == ('{"x": 1}', rc.HF_OVERRIDES_ENV)
+
+
+def test_the_default_yarn_is_the_serving_specs():
+    """DEFAULT_HF_OVERRIDES is the model card's override, the one the serving spec passes as --hf-overrides."""
+    # The repos side by side (tt-metal and tt-inference-server checkouts in one directory), as in the workspace.
+    spec = Path(__file__).resolve().parents[5] / "tenstorrent-tt-inference-server/workflows/model_specs/dev/llm.yaml"
+    if not spec.exists():
+        pytest.skip("no tt-inference-server checkout beside tt-metal")
+    served = re.search(r"^\s+hf-overrides: '(.*)'$", spec.read_text(), re.M)
+    if served is None:
+        pytest.skip("the serving spec has no hf-overrides")
+    assert json.loads(served.group(1)) == json.loads(rc.DEFAULT_HF_OVERRIDES)
+
+
+class _MemoryView:
+    def __init__(self, total):
+        self.num_banks, self.total_bytes_per_bank = 8, total // 8
+
+
+@pytest.mark.parametrize("mib, ok", [(700, True), (512, False), (1024, False)])
+def test_the_trace_region_must_be_the_expected_one(monkeypatch, expect_error, mib, ok):
+    from models.demos.qwen38_flash_next.tt import slot_trace
+
+    monkeypatch.setattr(slot_trace, "TRACE_REGION_SIZE", 700 << 20)
+    monkeypatch.setattr(slot_trace.ttnn, "get_memory_view", lambda mesh, kind: _MemoryView(mib << 20))
+    if ok:
+        assert slot_trace.check_trace_region(object()) == 700 << 20
+    else:
+        with expect_error(ValueError, "trace_region_size"):
+            slot_trace.check_trace_region(object())
+
+
+def test_the_line_shows_the_meshs_trace_region(monkeypatch):
+    """With a mesh the line reports the region the mesh has (on the server: the spec's), not the expected one."""
+    from models.demos.qwen38_flash_next.tt import slot_trace
+
+    monkeypatch.setattr(rc, "tt_metal_commit", lambda: "x")
+    monkeypatch.setattr(slot_trace, "trace_region_bytes", lambda mesh: 512 << 20)
+    model = _model(_cycle())
+    model.mesh = object()
+    assert rc.active_config(model, traced=True)["trace_region_mb"] == 512
+
+
+def test_the_switches_reach_the_model_args():
+    """apply_to_args sets the ModelArgs fields the decoder layer reads: args.gdn_decode_fused (into
+    Qwen38GatedDeltaNet(decode_fused=...)) and the moe_* fields of MoEConfig.from_args."""
+    args = SimpleNamespace(
+        dim=2560,
+        moe_num_experts=512,
+        moe_top_k=10,
+        moe_intermediate_size=512,
+        moe_shared_intermediate_size=512,
+        moe_norm_topk_prob=True,
+    )
+    RunConfig(sparse_prefill=True, multicore_router=True, fused_shared_expert=True).apply_to_args(args)
+    cfg = MoEConfig.from_args(args)
+    assert cfg.sparse_prefill and cfg.multicore_router and cfg.fused_shared_expert
+    assert args.gdn_decode_fused  # the default
+    RunConfig(gdn_decode_fused=False, sparse_prefill=False).apply_to_args(args)
+    cfg = MoEConfig.from_args(args)
+    assert not (cfg.sparse_prefill or cfg.multicore_router or cfg.fused_shared_expert or args.gdn_decode_fused)
+
+
+# An environment read of a variable: os.environ.get("X" / os.getenv("X" / os.environ["X" / .setdefault("X".
+_READ = re.compile(r"""os\.(?:environ(?:\.get|\.setdefault|\.pop)?|getenv)\s*[\(\[]\s*["']([A-Z0-9_]+)["']""")
+
+
+def test_run_config_is_the_only_reader_of_the_switches():
+    """No other Flash-Next module (model code, bench, demo) reads a switch variable itself, so the entry points cannot
+    disagree on a value. Tests may set them (monkeypatch), not read them."""
+    readers = {}
+    for path in sorted(PACKAGE.rglob("*.py")):
+        if path.name == "run_config.py" or "tests" in path.relative_to(PACKAGE).parts:
+            continue
+        for name in _READ.findall(path.read_text()):
+            if name in rc.SWITCH_ENVS:
+                readers.setdefault(name, []).append(str(path.relative_to(PACKAGE)))
+    assert not readers, f"switch variables read outside tt/run_config.py: {readers}"
+
+
+def _layer(linear, decode_fused=False, ple=None, kv_dtype=None, sparse_prefill=False):
+    cfg = SimpleNamespace(
+        sparse_prefill=sparse_prefill, sparse_fabric2d=False, multicore_router=False, fused_shared_expert=False
+    )
+    attention = (
+        SimpleNamespace(decode_fused=decode_fused, _row_rec=SimpleNamespace(dtype=ttnn.float32))
+        if linear
+        else SimpleNamespace(kv_dtype=kv_dtype)
+    )
+    return SimpleNamespace(is_linear=linear, attention=attention, moe=SimpleNamespace(cfg=cfg), ple=ple)
+
+
+def _model(layers, slots=True):
+    args = SimpleNamespace(
+        max_seq_len=204800, rope=SimpleNamespace(rope_type="yarn"), rope_parameters_source="QWEN38_HF_OVERRIDES"
+    )
+    return SimpleNamespace(
+        layers=layers,
+        args=args,
+        slots=object() if slots else None,
+        async_tp_reducer=SimpleNamespace(enabled=False),
+        prefill_chunk=1024,
+        n_layers=len(layers),
+    )
+
+
+def _cycle(decode_fused=True):
+    """GDN, GDN + PLE, GDN, attention: the layer pattern of a 4-layer stack in the slot layout."""
+    ple = SimpleNamespace(use_tiled_conv=False)
+    return [
+        _layer(True, decode_fused),
+        _layer(True, decode_fused, ple=ple),
+        _layer(True, decode_fused),
+        _layer(False, kv_dtype=ttnn.fp8_e4m3),
+    ]
+
+
+def test_active_config_reads_the_built_model(monkeypatch):
+    monkeypatch.setattr(rc, "tt_metal_commit", lambda: "abc1234567")
+    config = rc.active_config(_model(_cycle()), traced=True)
+    assert config == {
+        "traced_decode": "on",
+        "sample_on_device": "off",
+        "layout": "slot",
+        "sparse_prefill": "off",
+        "sparse_fabric2d": "off",
+        "multicore_router": "off",
+        "fused_shared_expert": "off",
+        "async_tp_reduce": "n/a",
+        "gdn_decode_fused": "on",
+        "gdn_state": "fp32",
+        "tiled_ple": "off",
+        "kv_cache": "fp8_e4m3",
+        "trace_region_mb": 700,
+        "prefill_chunk": 1024,
+        "max_seq_len": 204800,
+        "layers": 4,
+        "rope": "yarn(QWEN38_HF_OVERRIDES)",
+        "tt_metal": "abc1234567",
+    }
+    assert rc.describe(config).startswith("Flash-Next config: traced_decode=on sample_on_device=off layout=slot ")
+
+
+def test_async_tp_reduce_is_for_the_row_layout_only(monkeypatch):
+    """It runs only on a decode step of one token per mesh row: with one user per chip it would never run, so it is
+    logged as not supported and left off there; the line says n/a for that layout."""
+    warnings = []
+    monkeypatch.setattr(rc.logger, "warning", lambda message, *a, **k: warnings.append(message))
+    assert rc.check_async_tp_reduce(slot_users=None, enabled=True)
+    assert not rc.check_async_tp_reduce(slot_users=True, enabled=False) and not warnings
+    assert not rc.check_async_tp_reduce(slot_users=True, enabled=True)
+    assert len(warnings) == 1 and "not supported with one user per chip" in warnings[0]
+    monkeypatch.setattr(rc, "tt_metal_commit", lambda: "x")
+    row = _model(_cycle(), slots=False)
+    row.async_tp_reducer.enabled = True
+    assert rc.active_config(row, traced=False)["async_tp_reduce"] == "on"
+
+
+def test_a_layer_that_differs_shows_as_mixed(monkeypatch):
+    """A test that switches one layer (e.g. decode_fused on a single GDN) is visible in the line."""
+    monkeypatch.setattr(rc, "tt_metal_commit", lambda: "x")
+    layers = _cycle(decode_fused=True)
+    layers[0].attention.decode_fused = False
+    assert rc.active_config(_model(layers), traced=False)["gdn_decode_fused"] == "mixed"
+
+
+def test_the_line_is_logged_again_only_when_it_changes(monkeypatch):
+    monkeypatch.setattr(rc, "tt_metal_commit", lambda: "x")
+    lines = []
+    monkeypatch.setattr(rc.logger, "info", lambda message, *a, **k: lines.append(message))
+    model = _model(_cycle())
+    rc.log_active_config(model, traced=True)
+    rc.log_active_config(model, traced=True)
+    rc.log_active_config(model, traced=False)
+    assert len(lines) == 2 and "traced_decode=on" in lines[0] and "traced_decode=off" in lines[1]
+
+
+def test_compare_lists_the_switches_that_differ():
+    base = {"active_config": {"gdn_decode_fused": "off", "layers": 48, "tt_metal": "a"}}
+    cand = {"active_config": {"gdn_decode_fused": "on", "layers": 48, "tt_metal": "b"}}
+    assert config_diff(base, cand) == {"gdn_decode_fused": ("off", "on")}
+    assert config_diff(base, base) == {}
+    assert config_diff({}, cand) is None  # a run from before run_config
+
+
+def test_repo_commit_outside_a_checkout_is_unknown(tmp_path):
+    assert rc.repo_commit(None) == "unknown"
+    assert rc.repo_commit(str(tmp_path)) == "unknown"
+    assert rc.tt_metal_commit() != "unknown"  # this checkout
+
+
+def test_compare_leaves_the_revisions_out_of_the_configuration_diff():
+    """The revisions are compared apart (env.json), so they never show as a switch that differs."""
+    base = {"active_config": {"layers": 48, "vllm_tt_plugin": "p1", "tt_inference_server": "s1", "tt_metal": "a"}}
+    cand = {"active_config": {"layers": 48, "vllm_tt_plugin": "p2", "tt_inference_server": "s2", "tt_metal": "b"}}
+    assert config_diff(base, cand) == {}
+
+
+def _run(label, tt_metal, dirty=False, switches=None):
+    """A loaded bench run (compare.load) with one configuration and the given switches in its active configuration."""
+    env = {"repos": {"tt_metal": {"commit": tt_metal + "0" * 30, "dirty_files": ["M x.py"] if dirty else []}}}
+    config = {"metrics": {}, "active_config": {"sparse_prefill": "off", "multicore_router": "off", **(switches or {})}}
+    configs = {(4224, 32, "on"): config}
+    return {"label": label, "commit": None, "revision": compare.revision(env, configs), "configs": configs}
+
+
+def test_compare_says_what_differs_from_the_baseline():
+    """Each variant gets one neutral line: a repeat, switches, code, or both; only both is flagged, since its change
+    cannot be put on the switches alone. Only tt-metal is shown: the bench uses neither the plugin nor the server."""
+    base = _run("main", "aaaaaaaaaa")
+    variants = [
+        _run("repeat", "aaaaaaaaaa"),
+        _run("sparse", "aaaaaaaaaa", switches={"sparse_prefill": "on"}),
+        _run("branch", "bbbbbbbbbb"),
+        _run("branch+router", "bbbbbbbbbb", dirty=True, switches={"multicore_router": "on"}),
+    ]
+    md = compare.markdown(base, variants, compare.compare_runs(base, variants))
+    assert "| main | aaaaaaaaaa |" in md and "| branch+router | bbbbbbbbbb+dirty |" in md
+    assert "- repeat: same code and switches (a repeat" in md
+    assert "- sparse: switches (sparse_prefill off -> on)" in md
+    assert "- branch: tt-metal code (aaaaaaaaaa -> bbbbbbbbbb)\n" in md
+    assert (
+        "- branch+router: tt-metal code (aaaaaaaaaa -> bbbbbbbbbb+dirty) and switches (multicore_router off -> on)."
+        in md
+    )
+    assert md.count("cannot be put on the switches alone") == 1
+    assert "vllm_tt_plugin" not in md and "tt_inference_server" not in md
+
+
+def test_a_run_without_env_json_takes_the_stored_tt_metal_commit():
+    configs = {(128, 32, "on"): {"active_config": {"tt_metal": "abc1234567"}}}
+    assert compare.revision({}, configs) == "abc1234567"
+    assert compare.revision({}, {}) is None
+    unknown = {"label": "old", "revision": None}
+    assert compare.code_diff(unknown, unknown) == (None, None)  # unknown counts as differing
+
+
+def test_the_fabric2d_switches():
+    """The fabric-2D sparse MoE is off by default, reaches the MoE config through the args, and the payload override is
+    read only when set."""
+    assert {rc.SPARSE_FABRIC2D_ENV, rc.FABRIC_PAYLOAD_BYTES_ENV} <= set(rc.SWITCH_ENVS)
+    args = SimpleNamespace()
+    RunConfig.from_env({rc.SPARSE_FABRIC2D_ENV: "1"}).apply_to_args(args)
+    assert args.moe_sparse_fabric2d
+    RunConfig.from_env({}).apply_to_args(args)
+    assert not args.moe_sparse_fabric2d
+    assert rc.fabric_payload_bytes({}) is None
+    assert rc.fabric_payload_bytes({rc.FABRIC_PAYLOAD_BYTES_ENV: "8704"}) == 8704
+
+
+@pytest.mark.parametrize(
+    "fp32, budget, why",
+    [(True, 2048, None), (False, 2048, "bf16_gdn_state"), (True, 256, "qsa_budget"), (True, None, None)],
+)
+def test_row_split_unsupported(fp32, budget, why):
+    from models.demos.qwen38_flash_next.tt.model import Qwen38FlashNextModel
+
+    model = SimpleNamespace(split_state_fp32=fp32, rows=8, _qsa_budget=lambda: budget)
+    assert Qwen38FlashNextModel.row_split_unsupported(model) == why
+
+
+def test_the_gdn_state_comes_from_the_allocated_state(monkeypatch):
+    """Read from the GDN state tensors, not the environment: a variable changed after the model was built does not
+    change the line; a model whose state is bf16 shows bf16."""
+    monkeypatch.setattr(rc, "tt_metal_commit", lambda: "x")
+    model = _model(_cycle())
+    monkeypatch.setenv(rc.GDN_STATE_BF16_ENV, "1")
+    assert rc.active_config(model, traced=True)["gdn_state"] == "fp32"
+    for layer in model.layers:
+        if layer.is_linear:
+            layer.attention._row_rec = SimpleNamespace(dtype=ttnn.bfloat16)
+    assert rc.active_config(model, traced=True)["gdn_state"] == "bf16"
+    row_layout = SimpleNamespace(decode_fused=True, rec_state=SimpleNamespace(dtype=ttnn.float32))
+    assert rc._state_dtype(row_layout) == "fp32"

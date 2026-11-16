@@ -7,12 +7,27 @@ import torch
 
 import ttnn
 from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy
+from models.demos.qwen38_flash_next.tt.sparse_moe import fabric2d_router_config
 from models.demos.qwen38_flash_next.tt.tp_async_reduce import TPAsyncReducer
+
+HIDDEN_SIZES = [128, 1024, 4096]
 
 
 @parametrize_galaxy()
-@pytest.mark.parametrize("hidden", [128, 1024, 4096])
+@pytest.mark.parametrize("hidden", HIDDEN_SIZES)
 def test_async_tp_all_reduce_galaxy(mesh_device, hidden):
+    _check_async_tp_all_reduce(mesh_device, hidden)
+
+
+@parametrize_galaxy(fabric_router_config=fabric2d_router_config())
+@pytest.mark.parametrize("hidden", HIDDEN_SIZES)
+def test_async_tp_all_reduce_galaxy_fabric2d_payload(mesh_device, hidden):
+    """The same parity with the larger fabric packets the sparse MoE's fabric-2D dispatch / combine need: the router
+    config applies to every collective while the mesh is open."""
+    _check_async_tp_all_reduce(mesh_device, hidden)
+
+
+def _check_async_tp_all_reduce(mesh_device, hidden):
     if tuple(mesh_device.shape) != (8, 4):
         pytest.skip("Requires Galaxy 8x4 mesh")
 

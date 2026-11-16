@@ -11,7 +11,11 @@ From the tt-metal root, python_env active, HF_MODEL pointing at the checkpoint (
 slot_users, tt/generator.py): each prompt is its own user on its own chip, of any length (no padding), prefilled
 together with the others and decoded at its own position; a user that reaches an EOS stops. Every prompt + generated
 tokens must fit --max-seq-len (default 2048; above 2048 tokens the attention layers run QSA sparse attention; beyond
-262,144 the YaRN QWEN38_HF_OVERRIDES). The first run converts the weights and caches them under the model cache path.
+262,144 the YaRN RoPE, the default; QWEN38_HF_OVERRIDES=none runs config.json's plain RoPE). The first run converts the weights and caches them under the model cache path.
+
+Decode replays captured traces, as the vLLM server does: before generating, generator.warm_up() compiles every prefill
+variant and captures the decode trace of every QSA width (reported as the startup time, not as prefill). --no-trace
+decodes op by op instead, for debugging.
 """
 
 import argparse
@@ -26,7 +30,9 @@ import ttnn
 from models.demos.blackhole.qwen36.tt.model_config import GDN_CONV1D_L1_SMALL_SIZE
 from models.demos.qwen38_flash_next.sim import install_ordered_deallocate
 from models.demos.qwen38_flash_next.tt.generator import Qwen38FlashNextGenerator
+from models.demos.qwen38_flash_next.tt.run_config import RunConfig, fabric_payload_bytes
 from models.demos.qwen38_flash_next.tt.slot_trace import TRACE_REGION_SIZE
+from models.demos.qwen38_flash_next.tt.sparse_moe import fabric2d_router_config
 
 MESH_SHAPE = (8, 4)
 
@@ -39,6 +45,7 @@ def parse_args():
     p.add_argument("--max-new-tokens", type=int, default=64)
     p.add_argument("--n-layers", type=int, default=None, help="first n decoder layers only (default: all 48)")
     p.add_argument("--no-cache", action="store_true", help="do not read or write the device-weight cache")
+    p.add_argument("--no-trace", action="store_true", help="decode op by op instead of replaying captured traces")
     p.add_argument(
         "--max-seq-len",
         type=int,
@@ -76,7 +83,17 @@ def open_galaxy():
         ),
     )
     install_ordered_deallocate()  # no-op on hardware
-    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_2D_TORUS_XY)
+    payload_bytes = fabric_payload_bytes()  # override, e.g. to measure the packet size alone
+    if payload_bytes is not None:
+        router_config = ttnn.FabricRouterConfig()
+        router_config.max_packet_payload_size_bytes = payload_bytes
+        ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_2D_TORUS_XY, router_config=router_config)
+    elif RunConfig.from_env().sparse_fabric2d:
+        # The same switch turns on args.moe_sparse_fabric2d (MoEConfig.sparse_fabric2d), whose ops need larger fabric
+        # packets, set before the mesh opens.
+        ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_2D_TORUS_XY, router_config=fabric2d_router_config())
+    else:
+        ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_2D_TORUS_XY)
     return ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(*MESH_SHAPE),
         l1_small_size=GDN_CONV1D_L1_SMALL_SIZE,
@@ -103,6 +120,13 @@ def main():
                 raise SystemExit(
                     f"prompt {i} ({t.numel()} tokens) + {args.max_new_tokens} new tokens > {args.max_seq_len}"
                 )
+        if not args.no_trace:
+            generator.trace = True
+            startup = generator.warm_up()
+            print(
+                f"Startup in {startup['seconds']:.1f} s: prefill variants compiled, decode traces of QSA widths "
+                f"{startup['decode']['widths']} captured"
+            )
 
         result = generator.generate(tokens, args.max_new_tokens)
 
@@ -118,7 +142,8 @@ def main():
         if steps:
             generated = sum(len(result.row(i)) for i in range(len(tokens)))
             print(
-                f"decode {steps} steps: {result.decode_s / steps * 1000:.1f} ms/step, "
+                f"decode {steps} steps ({'traced' if generator.trace else 'op by op'}): "
+                f"{result.decode_s / steps * 1000:.1f} ms/step, "
                 f"{generated / (result.prefill_s + result.decode_s):.2f} generated tok/s over {len(tokens)} users"
             )
         if steps + 1 < args.max_new_tokens:

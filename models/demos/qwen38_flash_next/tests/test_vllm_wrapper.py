@@ -7,9 +7,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+import ttnn
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tt import qwen38_vllm
-from models.demos.qwen38_flash_next.tt.model import PREFILL_CHUNK
+from models.demos.qwen38_flash_next.tt.gdn import GDN_STATE_BF16_ENV, gdn_state_dtype
+from models.demos.qwen38_flash_next.tt.model import PREFILL_CHUNK, Qwen38FlashNextModel
 from models.demos.qwen38_flash_next.tt.qwen38_vllm import (
     MESH_SHAPE,
     Qwen38FlashNextForCausalLM,
@@ -17,11 +19,14 @@ from models.demos.qwen38_flash_next.tt.qwen38_vllm import (
     model_seq_len,
     served_max_position,
 )
+from models.demos.qwen38_flash_next.tt.run_config import GDN_DECODE_FUSED_ENV
 from models.demos.qwen38_flash_next.tt.slots import SlotTable
 
 ROWS, COLS = MESH_SHAPE
 VOCAB = 64
 ONE_M = 1 << 20
+SPLIT_LIMIT = 10_000  # RecordingModel.split_fits: longer prompts do not fit the split's padded steps
+LONG = 2049  # just above the default split_min_tokens (PREFILL_CHUNK_TOKENS)
 
 
 class RecordingModel:
@@ -32,8 +37,19 @@ class RecordingModel:
         self.rows, self.cols = ROWS, COLS
         self.prefill_chunk = prefill_chunk
         self.args = SimpleNamespace(max_seq_len=max_seq_len)
+        self.mesh = None  # what check_trace_region is given (patched: no device)
+        self.vocab = VOCAB
         self.slots = SlotTable(ROWS, COLS)
-        self.prefills, self.decodes = [], []
+        self.prefills, self.decodes, self.splits = [], [], []
+        self.warm_ups = 0
+        self.split_unsupported = None  # Qwen38FlashNextModel.row_split_unsupported
+
+    def row_split_unsupported(self):
+        return self.split_unsupported
+
+    def warm_up_prefill(self):
+        assert not self.slots.live.any()
+        self.warm_ups += 1
 
     def prefill_slots(self, prompts):
         self.prefills.append({s: p.clone() for s, p in prompts.items()})
@@ -42,10 +58,62 @@ class RecordingModel:
             self.slots.position[self.slots.chip(s)] = p.numel()
         return {s: torch.nn.functional.one_hot(torch.tensor(s), VOCAB).float() for s in prompts}
 
+    def prefill_slot_split(self, slot, tokens):
+        others = [s for s in range(self.slots.n_slots) if s != slot and bool(self.slots.live[self.slots.chip(s)])]
+        if others:  # as Qwen38FlashNextModel.prefill_slot_split
+            raise ValueError(f"slots {others} hold live users")
+        self.splits.append((slot, tokens.clone()))
+        self.slots.start([slot])
+        self.slots.position[self.slots.chip(slot)] = tokens.numel()
+        return torch.nn.functional.one_hot(torch.tensor(slot), VOCAB).float()
+
+    def split_fits(self, n):
+        return n <= SPLIT_LIMIT
+
     def decode_slots(self, tokens, active):
         self.decodes.append((tokens.clone(), active.clone()))
         self.slots.position[active] += 1
         return torch.nn.functional.one_hot(torch.arange(ROWS * COLS), VOCAB).float().reshape(ROWS, COLS, VOCAB)
+
+    def decode_slots_outputs(self, tokens, active):
+        return _StepOutputs(self.decode_slots(tokens, active))
+
+
+class _StepOutputs:
+    """DecodeStepOutputs of the recording model: greedy ids and full logits (no sampled request uses candidates)."""
+
+    def __init__(self, logits):
+        self.full, self.closed = logits, False
+
+    def greedy(self):
+        return self.full.argmax(-1)
+
+    def logits(self):
+        return self.full
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.fixture(autouse=True)
+def logged_configs(monkeypatch):
+    """The active-configuration lines the wrapper logs (run_config.log_active_config reads a real model's layers, which
+    the recording model does not have): (traced, sample_on_device) per call."""
+    calls = []
+    monkeypatch.setattr(
+        qwen38_vllm,
+        "log_active_config",
+        lambda model, traced, sample_on_device=False, extra=None: calls.append((traced, sample_on_device)),
+    )
+    return calls
+
+
+@pytest.fixture(autouse=True)
+def trace_region_checks(monkeypatch):
+    """The meshes whose trace region the wrapper checks (slot_trace.check_trace_region reads a real mesh)."""
+    checked = []
+    monkeypatch.setattr(qwen38_vllm, "check_trace_region", checked.append)
+    return checked
 
 
 @pytest.fixture
@@ -73,6 +141,9 @@ class RecordingTrace:
         peak = VOCAB - 1 - torch.arange(ROWS * COLS)
         return torch.nn.functional.one_hot(peak, VOCAB).float().reshape(ROWS, COLS, VOCAB)
 
+    def decode_outputs(self, tokens, active):
+        return _StepOutputs(self.decode(tokens, active))
+
 
 @pytest.fixture
 def traced(monkeypatch):
@@ -81,7 +152,7 @@ def traced(monkeypatch):
     return Qwen38FlashNextForCausalLM(RecordingModel(), per_lane=COLS)
 
 
-def _prefill(wrapper, prompts, slots):
+def _prefill(wrapper, prompts, slots, occupied_slots=None):
     """prompts: lists of token ids; vLLM right-pads the batch to its longest prompt."""
     tokens = torch.zeros(len(prompts), max(map(len, prompts)), dtype=torch.int32)
     for i, p in enumerate(prompts):
@@ -93,6 +164,7 @@ def _prefill(wrapper, prompts, slots):
         prompt_lens=[len(p) for p in prompts],
         start_pos=torch.zeros(len(prompts), dtype=torch.int32),
         empty_slots=slots,
+        occupied_slots=occupied_slots,
     )
 
 
@@ -158,6 +230,74 @@ def test_traced_warmup_captures_the_decode_trace(traced):
     assert not traced.model.decodes
 
 
+def test_active_configuration_is_logged_at_warmup_and_on_a_mode_change(traced, logged_configs):
+    """The traced warmup logs the line at start-up (the untraced warmup the plugin runs first does not), and a later
+    change of decode mode logs it again; sample-on-device is supported, and off unless the plugin's warmup turns it
+    on (can_sample_on_device)."""
+    traced.warmup_model_decode(enable_trace=False)
+    assert logged_configs == []
+    traced.warmup_model_decode(enable_trace=True)
+    _prefill(traced, [[1] * 5, [2] * 9], slots=[0, 13])
+    _decode_slots_0_and_13(traced, 0, enable_trace=True)
+    _decode_slots_0_and_13(traced, 1, enable_trace=False)
+
+    assert logged_configs == [(True, "off"), (True, "off"), (False, "off")]
+
+
+def test_the_line_shows_sampling_on_device_when_the_plugin_sets_it_up(traced, logged_configs):
+    traced.warmup_model_decode(enable_trace=True, can_sample_on_device=True)
+    assert logged_configs == [(True, "on")]
+
+
+def test_the_traced_warmup_checks_the_trace_region(traced, trace_region_checks):
+    """The serving spec sets the trace region apart from the model: the traced warmup checks it before capturing."""
+    traced.warmup_model_decode(enable_trace=False)
+    assert trace_region_checks == []
+    traced.warmup_model_decode(enable_trace=True)
+    assert len(trace_region_checks) == 1 and not RecordingTrace.instances[0].decodes
+
+
+def test_the_server_line_lists_its_row_split_and_revisions(traced, monkeypatch):
+    """The server's line adds its own settings and the plugin / server revisions, before tt_metal."""
+    extras = []
+    monkeypatch.setattr(
+        qwen38_vllm, "log_active_config", lambda model, traced, sample_on_device=False, extra=None: extras.append(extra)
+    )
+    monkeypatch.setattr(qwen38_vllm, "repo_commit", lambda path: "unknown" if path is None else "abc1234567")
+    monkeypatch.setenv("APP_DIR", "/srv/tt-inference-server/vllm-tt-metal/src")
+    traced.warmup_model_decode(enable_trace=True)
+    assert extras == [
+        {
+            "row_split": "on",
+            "split_min_tokens": 2048,
+            "vllm_tt_plugin": "abc1234567",
+            "tt_inference_server": "abc1234567",
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "row_split, unsupported, mode",
+    [(True, None, "on"), (False, None, "off"), (True, "bf16_gdn_state", "unsupported(bf16_gdn_state)")],
+)
+def test_the_line_shows_the_row_split_as_it_can_run(traced, monkeypatch, row_split, unsupported, mode):
+    traced.row_split = row_split
+    traced.model.split_unsupported = unsupported
+    assert traced.row_split_mode() == mode
+
+
+@pytest.mark.parametrize(
+    "supported, can_sample, mode", [(False, True, "unsupported"), (True, False, "off"), (True, True, "on")]
+)
+def test_sample_on_device_is_what_the_server_runs(traced, logged_configs, supported, can_sample, mode):
+    """Not the capability alone: on only when the class supports it and vllm-tt-plugin set it up for this server
+    (can_sample_on_device of its warmup calls)."""
+    traced.model_capabilities = {**traced.model_capabilities, "supports_sample_on_device": supported}
+    traced.warmup_model_decode(enable_trace=True, can_sample_on_device=can_sample)
+    assert traced.sample_on_device_mode() == mode
+    assert logged_configs[-1] == (True, mode)
+
+
 def test_traced_decode_replays_the_trace_across_requests(traced):
     """The trace of the warmup serves every step, also after a later prefill; nothing runs op by op."""
     traced.warmup_model_decode(enable_trace=True)
@@ -221,32 +361,42 @@ def test_prefill_rejects_a_resumed_prompt(wrapper, expect_error):
         )
 
 
-def test_warmup_prefills_every_pass_length_and_leaves_no_user(wrapper):
-    """Every prefill shape runs before the decode trace is captured (one prompt per pass length up to the model's
-    prefill_chunk), then one decode step."""
+def test_warmup_runs_the_model_warm_up_and_leaves_no_user(wrapper):
+    """Every prefill variant (Qwen38FlashNextModel.warm_up_prefill) runs before the decode trace is captured, then one
+    short prefill and one decode step; a second call does nothing."""
     wrapper.warmup_model_prefill(kv_cache=[], enable_trace=False)
     wrapper.warmup_model_prefill(kv_cache=[], enable_trace=False)
-    prefills = wrapper.model.prefills
-    assert [list(p) for p in prefills] == [[0]] * 3
-    assert [p[0].numel() for p in prefills] == [PREFILL_CHUNK, 2 * PREFILL_CHUNK, 3 * PREFILL_CHUNK]
+    assert wrapper.model.warm_ups == 1
+    [prompts] = wrapper.model.prefills
+    assert list(prompts) == [0] and prompts[0].numel() == PREFILL_CHUNK
     assert len(wrapper.model.decodes) == 1
     assert not wrapper.model.slots.live.any()
 
 
-@pytest.mark.parametrize(
-    "max_seq_len, prompts",
-    [
-        (PREFILL_CHUNK, [PREFILL_CHUNK - 1]),  # no pass length fits as a prompt: the longest prompt, one pass
-        (2 * PREFILL_CHUNK, [PREFILL_CHUNK, 2 * PREFILL_CHUNK - 1]),  # the 2-tile pass still runs
-        (8 * PREFILL_CHUNK, [n * PREFILL_CHUNK for n in range(1, 8)] + [8 * PREFILL_CHUNK - 1]),  # the last shortened
-        (16 * PREFILL_CHUNK, [n * PREFILL_CHUNK for n in range(1, 9)]),  # every pass length up to prefill_chunk
-    ],
-)
-def test_warmup_prefills_stay_below_max_seq_len(max_seq_len, prompts):
-    """Every pass length a prompt can produce is warmed with a prompt shorter than max_seq_len."""
-    w = Qwen38FlashNextForCausalLM(RecordingModel(prefill_chunk=8 * PREFILL_CHUNK, max_seq_len=max_seq_len), 4)
+def test_failed_warmup_leaves_no_user_and_runs_again(wrapper, expect_error):
+    """A warm-up that fails (here its decode step) is not marked done and leaves no user, so the next call runs it
+    again from the start."""
+    model = wrapper.model
+    decode = model.decode_slots
+
+    def fail(tokens, active):
+        raise RuntimeError("decode failed")
+
+    model.decode_slots = fail
+    with expect_error(RuntimeError, "decode failed"):
+        wrapper.warmup_model_prefill(kv_cache=[], enable_trace=False)
+    assert not model.slots.live.any()
+    assert not getattr(wrapper, "already_warmed_up_prefill", False)
+    model.decode_slots = decode
+    wrapper.warmup_model_prefill(kv_cache=[], enable_trace=False)
+    assert model.warm_ups == 2 and len(model.decodes) == 1
+    assert not model.slots.live.any()
+
+
+def test_warmup_prompt_stays_below_max_seq_len():
+    w = Qwen38FlashNextForCausalLM(RecordingModel(max_seq_len=PREFILL_CHUNK), 4)
     w.warmup_model_prefill(kv_cache=[], enable_trace=False)
-    assert [p[0].numel() for p in w.model.prefills] == prompts
+    assert [p[0].numel() for p in w.model.prefills] == [PREFILL_CHUNK - 1]
 
 
 def test_max_tokens_cover_the_lanes_requests():
@@ -254,11 +404,113 @@ def test_max_tokens_cover_the_lanes_requests():
 
 
 def test_capabilities_declare_what_is_implemented():
-    """Lane DP and model-owned RoPE (text only, no M-RoPE deltas); nothing else."""
+    """Lane DP, model-owned RoPE (text only, no M-RoPE deltas) and on-device sampling; nothing else."""
     caps = dict(Qwen38FlashNextForCausalLM.model_capabilities)
     assert caps.pop("supports_tt_lane_dp") is True
     assert caps.pop("supports_model_owned_rope_deltas") is True
+    assert caps.pop("accepts_prefill_occupied_slots") is True
+    assert caps.pop("supports_sample_on_device") is True
     assert caps and not any(caps.values()), caps
+
+
+class _Sampling:
+    """vllm-tt-plugin's TTSamplingParams as the model gets them: one list entry per slot (or per prefilled request)."""
+
+    def __init__(self, n, greedy=True, logprobs=False, seed=None):
+        self.temperature = [0.0 if greedy else 0.8] * n
+        self.top_k = [VOCAB] * n
+        self.top_p = [1.0] * n
+        self.presence_penalty = [0.0] * n
+        self.frequency_penalty = [0.0] * n
+        self.repetition_penalty = [1.0] * n
+        self.seed = [seed] * n
+        self.num_logprobs = [0 if logprobs else -2] * n
+        self.enable_log_probs = [logprobs] * n
+
+
+def test_decode_with_sampling_params_returns_token_ids(wrapper):
+    """On-device sampling: the next token of every slot (chip slot s's logits peak at s), 0 for empty slots, as
+    int32 [N]; with logprobs (tokens, logprobs [N])."""
+    _prefill(wrapper, [[1, 2, 3], [4, 5]], slots=[1, 6])
+    n = ROWS * COLS
+    start_pos = torch.full((n,), -1)
+    start_pos[1], start_pos[6] = 3, 2
+    out = wrapper.decode_forward(torch.zeros(n, dtype=torch.long), start_pos, sampling_params=_Sampling(n))
+    assert out.dtype == torch.int32 and out.shape == (n,)
+    assert int(out[1]) == wrapper._chip_slot(1) and int(out[6]) == wrapper._chip_slot(6)
+    assert int(out[0]) == 0
+    start_pos[1], start_pos[6] = 4, 3
+    tokens, logprobs = wrapper.decode_forward(
+        torch.zeros(n, dtype=torch.long), start_pos, sampling_params=_Sampling(n, logprobs=True)
+    )
+    expected = torch.nn.functional.one_hot(torch.tensor(0), VOCAB).float().log_softmax(-1)[0]
+    assert int(tokens[6]) == wrapper._chip_slot(6) and logprobs[6] == pytest.approx(float(expected))
+
+
+def test_decode_with_sparse_slots_and_mixed_sampling(wrapper):
+    """Active slots 2, 9 and 14 of N, with different settings per slot: 2 greedy with logprobs, 9 sampled without
+    (temperature 0.8, seeded), 14 greedy without; an inactive slot (5) has logprobs on. Tokens and logprobs stay in
+    vLLM's slot order, the sampled logprob is the active slot's own, and the output is the (tokens, logprobs) tuple
+    whenever any slot of the batch has logprobs on (the plugin's own test), even an inactive one."""
+    _prefill(wrapper, [[1, 2], [3, 4, 5], [6]], slots=[2, 9, 14])
+    n = ROWS * COLS
+    start_pos = torch.full((n,), -1)
+    start_pos[2], start_pos[9], start_pos[14] = 2, 3, 1
+    sampling = _Sampling(n)
+    sampling.temperature[9], sampling.seed[9] = 0.8, 7
+    for slot in (2, 5):
+        sampling.num_logprobs[slot], sampling.enable_log_probs[slot] = 0, True
+    tokens, logprobs = wrapper.decode_forward(torch.zeros(n, dtype=torch.long), start_pos, sampling_params=sampling)
+    assert tokens.shape == (n,) and logprobs.shape == (n,)
+    expected = torch.nn.functional.one_hot(torch.tensor(0), VOCAB).float().log_softmax(-1)[0]
+    assert int(tokens[2]) == wrapper._chip_slot(2) and logprobs[2] == pytest.approx(float(expected))
+    assert int(tokens[14]) == wrapper._chip_slot(14) and float(logprobs[14]) == 0.0
+    assert 0 <= int(tokens[9]) < VOCAB and float(logprobs[9]) == 0.0
+    assert int(tokens[5]) == 0 and float(logprobs[5]) == 0.0
+    inactive_only = _Sampling(n)
+    inactive_only.num_logprobs[5], inactive_only.enable_log_probs[5] = 0, True
+    start_pos[2], start_pos[9], start_pos[14] = 3, 4, 2
+    out = wrapper.decode_forward(torch.zeros(n, dtype=torch.long), start_pos, sampling_params=inactive_only)
+    assert isinstance(out, tuple) and out[1].abs().sum() == 0
+
+
+def test_traced_decode_with_sampling_params_replays_the_trace(traced):
+    """On-device sampling with enable_trace: the token ids come from the trace's outputs (chip slot s peaks at
+    VOCAB - 1 - s there), nothing runs op by op, and the outputs are read before the next replay."""
+    _prefill(traced, [[1] * 5, [2] * 9], slots=[0, 13])
+    n = ROWS * COLS
+    tokens = torch.zeros(n, dtype=torch.long)
+    start_pos = torch.full((n,), -1)
+    for step in range(2):
+        start_pos[0], start_pos[13] = 5 + step, 9 + step
+        out = traced.decode_forward(tokens, start_pos, sampling_params=_Sampling(n), enable_trace=True)
+        assert out.dtype == torch.int32 and out.shape == (n,)
+        assert int(out[0]) == VOCAB - 1 - traced._chip_slot(0) and int(out[13]) == VOCAB - 1 - traced._chip_slot(13)
+    [trace] = RecordingTrace.instances
+    assert len(trace.decodes) == 2 and traced.model.decodes == []
+
+
+def test_prefill_with_sampling_params_returns_the_first_tokens(wrapper):
+    out = _prefill_sampled(wrapper, [[1, 2, 3], [4, 5]], slots=[1, 6], sampling=_Sampling(2))
+    assert out.dtype == torch.int32 and out.tolist() == [wrapper._chip_slot(1), wrapper._chip_slot(6)]
+    tokens, logprobs = _prefill_sampled(wrapper, [[7]], slots=[2], sampling=_Sampling(1, greedy=False, logprobs=True))
+    assert tokens.shape == (1,) and logprobs.shape == (1,)
+
+
+def _prefill_sampled(wrapper, prompts, slots, sampling, occupied_slots=None):
+    tokens = torch.zeros(len(prompts), max(map(len, prompts)), dtype=torch.int32)
+    for i, p in enumerate(prompts):
+        tokens[i, : len(p)] = torch.tensor(p)
+    return wrapper.prefill_forward(
+        tokens,
+        page_table=None,
+        kv_cache=[],
+        prompt_lens=[len(p) for p in prompts],
+        start_pos=torch.zeros(len(prompts), dtype=torch.int32),
+        empty_slots=slots,
+        occupied_slots=occupied_slots,
+        sampling_params=sampling,
+    )
 
 
 def test_served_max_position_follows_the_rope_parameters():
@@ -327,3 +579,98 @@ def test_initialize_passes_the_served_config_to_the_model_args(monkeypatch):
     assert seen["hf_config"] is hf_config and seen["slot_users"] is True
     assert seen["max_seq_len"] == ONE_M and seen["max_batch_size"] == 1
     assert wrapper.per_lane == 4
+
+
+def test_one_long_request_alone_takes_the_row_split(wrapper):
+    """Concurrency 1: no other slot in use, longer than split_min_tokens -> prefill_slot_split in its slot."""
+    out = _prefill(wrapper, [list(range(LONG))], slots=[5], occupied_slots=[])
+    model = wrapper.model
+    assert not model.prefills and len(model.splits) == 1
+    slot, tokens = model.splits[0]
+    assert slot == wrapper._chip_slot(5) and tokens.tolist() == list(range(LONG))
+    assert out.shape == (1, 1, VOCAB) and int(out[0, 0].argmax()) == slot
+
+
+def test_row_split_with_sampling_params_returns_the_first_token(wrapper):
+    """On-device sampling with the row split: the split's logits go through the same sampling as prefill_slots
+    (token ids, logprobs on request), and the split user then decodes with sampling from its slot."""
+    model = wrapper.model
+    slot = wrapper._chip_slot(5)
+    out = _prefill_sampled(wrapper, [list(range(LONG))], slots=[5], sampling=_Sampling(1), occupied_slots=[])
+    assert len(model.splits) == 1 and not model.prefills
+    assert out.dtype == torch.int32 and out.tolist() == [slot]
+    model.slots.free(slot)
+    tokens, logprobs = _prefill_sampled(
+        wrapper, [list(range(LONG))], slots=[5], sampling=_Sampling(1, logprobs=True), occupied_slots=[]
+    )
+    assert len(model.splits) == 2 and tokens.tolist() == [slot] and logprobs.shape == (1,)
+    n = ROWS * COLS
+    start_pos = torch.full((n,), -1)
+    start_pos[5] = LONG
+    step = wrapper.decode_forward(torch.zeros(n, dtype=torch.long), start_pos, sampling_params=_Sampling(n))
+    assert int(step[5]) == slot and int(model.slots.position[model.slots.chip(slot)]) == LONG + 1
+
+
+def test_slots_of_finished_requests_are_freed_before_the_split(wrapper):
+    """vLLM does not tell the model when a request finishes: a slot of a finished request still shows live in the
+    model's table. The wrapper frees every slot vLLM no longer holds (occupied_slots) first, so the split runs."""
+    model = wrapper.model
+    finished = wrapper._chip_slot(2)
+    model.slots.start([finished])
+    _prefill(wrapper, [list(range(LONG))], slots=[5], occupied_slots=[])
+    assert len(model.splits) == 1 and not bool(model.slots.live[model.slots.chip(finished)])
+
+
+def test_slots_vllm_still_holds_stay_live(wrapper):
+    """A slot another live request holds stays live through a prefill of new requests."""
+    model = wrapper.model
+    held = wrapper._chip_slot(2)
+    model.slots.start([held])
+    _prefill(wrapper, [list(range(100))], slots=[5], occupied_slots=[2])
+    assert bool(model.slots.live[model.slots.chip(held)]) and len(model.prefills) == 1
+
+
+@pytest.mark.parametrize(
+    "prompts, slots, occupied, why",
+    [
+        ([list(range(LONG))], [5], None, "occupancy unknown"),
+        ([list(range(LONG))], [5], [0], "another request in flight"),
+        ([list(range(LONG)), list(range(LONG))], [5, 6], [], "two new requests"),
+        ([list(range(2048))], [5], [], "not above split_min_tokens"),
+        ([list(range(SPLIT_LIMIT + 1))], [5], [], "the split's padded steps do not fit"),
+    ],
+)
+def test_other_prefills_keep_the_slot_prefill(wrapper, prompts, slots, occupied, why):
+    _prefill(wrapper, prompts, slots, occupied_slots=occupied)
+    assert not wrapper.model.splits, why
+    assert len(wrapper.model.prefills) == 1, why
+
+
+@pytest.mark.parametrize("bf16_state", [False, True], ids=["fp32-state", "bf16-state"])
+def test_bf16_gdn_state_keeps_the_slot_prefill(monkeypatch, bf16_state):
+    """The row split's scan needs the fp32 GDN state: with QWEN35_GDN_STATE_BF16=1 the model's own split_fits refuses
+    it, so a long request alone takes prefill_slots and the split (which resets every slot) never starts."""
+    if bf16_state:
+        monkeypatch.setenv(GDN_STATE_BF16_ENV, "1")
+        monkeypatch.setenv(GDN_DECODE_FUSED_ENV, "0")  # bf16 state needs the unfused GDN decode (tt/run_config.py)
+    else:
+        monkeypatch.delenv(GDN_STATE_BF16_ENV, raising=False)
+    model = RecordingModel(max_seq_len=1 << 17)
+    # The attributes Qwen38FlashNextModel.split_fits reads, set as the model's __init__ sets them.
+    model.split_chunk = 2048
+    model.split_state_fp32 = gdn_state_dtype() == ttnn.float32
+    model._qsa_budget = lambda: None
+    model.split_fits = Qwen38FlashNextModel.split_fits.__get__(model)
+    wrapper = Qwen38FlashNextForCausalLM(model, per_lane=COLS)
+    _prefill(wrapper, [list(range(LONG))], slots=[5], occupied_slots=[])
+    if bf16_state:
+        assert not model.splits and len(model.prefills) == 1
+    else:
+        assert len(model.splits) == 1 and not model.prefills
+
+
+def test_row_split_can_be_turned_off(monkeypatch):
+    monkeypatch.setenv("QWEN38_ROW_SPLIT", "0")
+    wrapper = Qwen38FlashNextForCausalLM(RecordingModel(), per_lane=COLS)
+    _prefill(wrapper, [list(range(LONG))], slots=[5], occupied_slots=[])
+    assert not wrapper.model.splits and len(wrapper.model.prefills) == 1

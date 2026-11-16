@@ -20,7 +20,13 @@ test_trace_capture_keeps_state: a capture in the middle of a multi-user session 
 the capture itself) must leave every persistent state as it found it: KV and QSA block caches, the running block sums,
 GDN and PLE state, n-gram contexts and slot positions. Replays with different active masks (every user, then subsets
 with the others waiting) must each give the same logits and the same next state as an eager decode of the same step
-from the same state, and a waiting user's KV rows and QSA blocks must not change.
+from the same state, and a waiting user's KV rows and QSA blocks must not change; so must the replays of repeated
+masks, whose position inputs were written while the device ran the step before.
+test_write_ahead_replays_match_eager: every user decodes many traced steps back to back, each on position inputs
+written while the device ran the step before, after the serving warm-up (every QSA width captured): at one QSA width
+(same trace, same input tensors), and across a width change (the step before it writes into the wider trace). Each
+step's logits must be bit for bit an eager decode's from the same start, and so must the state at the end; every step
+after the first must use the inputs written ahead, and nothing is captured after the warm-up.
 
 test_paused_users_keep_their_state: users that skip several decode steps (eager or replayed, with the fused GDN
 recurrence or without), while users of their rows decode, a new user is prefilled next to them and a slot of their row
@@ -32,13 +38,23 @@ QSA block, users in the middle of one and live users that skip the step (one of 
 completing users' block row may change, matching the block a prefill of the same tokens pools, and the skipped users'
 block cache and running block sum must not change.
 
-test_traced_decode_alternating_prefill: rounds of a slot reused by a new user, alternating two prompt lengths, each
-followed by traced decode steps of every user (checked against HF), while another user's decode crosses into the next
-QSA width. A prefill of a program variant not yet run releases the traces (tt/model.py ensure_warm); once both
-lengths have run, a round must not release them again, and a width is captured again only after such a release.
+test_traced_decode_alternating_prefill: the serving startup (every prefill variant, then the trace of every QSA width),
+then rounds of a slot reused by a new user, cycling three prompt lengths, each followed by traced decode steps of every
+user (checked against HF), while another user's decode crosses into the next QSA width. After startup nothing is
+captured or released: neither the new prompt lengths nor the wider width.
+test_sparse_prefill_slots: the same stack with 256-token prefill passes, so a mesh row's pass of 4 x 256 tokens takes
+the sparse prefill MoE (tt/sparse_moe.py) and the last, shorter pass the dense one. After the serving startup, prefill
+logits and traced decode must match HF, and a slot reused by new prompts whose prefill runs the sparse experts must
+neither compile a program (ensure_warm) nor capture or release a trace.
+
+test_packed_decode_inputs_unpack_exactly: the decode step's inputs, uploaded packed in one write and unpacked on device
+(Qwen38FlashNextModel.decode_inputs / _unpack_decode), PLE n-gram embeddings included, are bit for bit the tensors the
+per-input uploads made (same shape, dtype and layout on every chip) at positions around every QSA boundary, with some
+users skipping the step.
 Hardware only (sparse_sdpa).
 """
 
+import hashlib
 import os
 from dataclasses import replace
 
@@ -49,10 +65,17 @@ import ttnn
 from models.demos.qwen38_flash_next.sim import ON_SIMULATOR
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy, pcc, per_device
-from models.demos.qwen38_flash_next.tt.model import PREFILL_CHUNK, Qwen38FlashNextModel
+from models.demos.qwen38_flash_next.tt.model import (
+    PREFILL_CHUNK,
+    Qwen38FlashNextModel,
+    _free_prefill_caches,
+    serving_passes,
+)
 from models.demos.qwen38_flash_next.tt.model_config import Qwen38FlashNextModelArgs
 from models.demos.qwen38_flash_next.tt.qsa_indexer import IndexerConfig
 from models.demos.qwen38_flash_next.tt.slot_trace import TRACE_REGION_SIZE, SlotDecodeTrace
+from models.demos.qwen38_flash_next.tt.slots import DecodeKeep, per_chip, per_chip_local, per_chip_positions
+from models.demos.qwen38_flash_next.tt.sparse_moe import SPARSE_MIN_TOKENS_PER_ROW, SparseRoutedExperts
 from models.demos.qwen38_flash_next.tt.weight_mapping import StateDictCheckpoint
 
 PCC = 0.99
@@ -68,10 +91,10 @@ def _check(actual, expected, what):
     assert p >= PCC, f"{what}: PCC {p:.6f} < {PCC}"
 
 
-def _model(mesh_device):
+def _model(mesh_device, prefill_chunk=PREFILL_CHUNK, max_seq_len=MAX_SEQ_LEN):
     """The bounded random-weight stack, one user per chip, and its HF reference -> (model, hf_model, cfg)."""
     os.environ.setdefault("HF_MODEL", "Qwen/Qwen3.8-Flash-Next")
-    args = Qwen38FlashNextModelArgs(mesh_device, max_batch_size=1, max_seq_len=MAX_SEQ_LEN)
+    args = Qwen38FlashNextModelArgs(mesh_device, max_batch_size=1, max_seq_len=max_seq_len)
     args.moe_num_experts = N_EXPERTS
     cfg = ref.text_config(num_experts=N_EXPERTS, ngram_vocab_size_base=ref.TEST_NGRAM_VOCAB_BASE, indexer_budget=BUDGET)
     hf_model = ref.causal_lm(cfg, N_LAYERS)
@@ -82,10 +105,9 @@ def _model(mesh_device):
         n_layers=N_LAYERS,
         text_config=cfg,
         indexer_cfg=replace(IndexerConfig.from_args(args), budget=BUDGET),
-        prefill_chunk=PREFILL_CHUNK,
+        prefill_chunk=prefill_chunk,
         slot_users=True,
     )
-    model.strict_warm_keys = True  # a program compiled while a decode trace exists fails the test
     return model, hf_model, cfg
 
 
@@ -98,7 +120,10 @@ def test_slots_match_hf_per_user(mesh_device, decode_mode):
     model, hf_model, cfg = _model(mesh_device)
     g = torch.Generator().manual_seed(5)
     steps = 3
-    traced = SlotDecodeTrace(model) if decode_mode == "traced" else None
+    traced = None
+    if decode_mode == "traced":  # every prefill variant before the traces, then every width on the first step
+        model.warm_up_prefill()
+        traced = SlotDecodeTrace(model)
     decode_step = model.decode_slots if traced is None else traced.decode
 
     def sequence(length):
@@ -189,8 +214,8 @@ def test_slots_match_hf_per_user(mesh_device, decode_mode):
     for i in range(2 * steps):
         decode([0, 5, 9, 12, 18, 31], f"decode across the QSA width, step {i}")
     if traced is not None:
-        widths = sorted(set(traced.captured))
-        assert len(widths) >= 2, f"traces of widths {widths}: the decode never changed width"
+        assert len(traced.replays) >= 2, f"replayed widths {traced.replays}: the decode never changed width"
+        assert traced.events() == {"captures": len(model.decode_widths()), "releases": 0}, traced.events()
         traced.release()
 
 
@@ -294,8 +319,9 @@ def test_trace_capture_keeps_state(mesh_device):
         _assert_same(_snapshot(model), before, "rolled back")
         return logits, after
 
-    # Replays with different active masks: every user, then subsets with the others waiting a step.
-    masks = [list(lengths), [0, 18], [5, 9, 31], list(lengths)]
+    # Replays with different active masks: every user, then subsets with the others waiting a step, then every user
+    # three times (the last two on position inputs written while the device ran the step before, SlotDecodeTrace).
+    masks = [list(lengths), [0, 18], [5, 9, 31], list(lengths), list(lengths), list(lengths)]
     traced = SlotDecodeTrace(model)
     try:
         for step, users in enumerate(masks):
@@ -319,12 +345,186 @@ def test_trace_capture_keeps_state(mesh_device):
                 for name in after:
                     if " kv " in name or " qsa " in name:
                         assert torch.equal(after[name][s], before[name][s]), f"step {step}: waiting slot {s}: {name}"
+        assert traced.ahead_hits == 2, f"{traced.ahead_hits} steps used the position inputs written ahead, expected 2"
+        last = traced.step_times[-1]  # written ahead: only the token inputs before the replay
+        assert last["ahead_hit"] and last["writes"] == 1, f"writes of a step written ahead: {last}"
     finally:
         traced.release()
 
 
+# A serving session from a clean state: users of mixed lengths below 512 tokens (QSA width 128; slot 0 is the user
+# _warm_qsa_pass writes; slot 18 crosses into width 256 at position 516), then new users mid-decode (1000 runs the QSA
+# sparse chunks of every start).
+SESSION_USERS = {0: 450, 5: 130, 18: 508, 31: 37}
+SESSION_LATE_USER = {9: 290, 12: 1000}
+SESSION_STEPS = (12, 4)  # decode steps before and after the late users
+
+
+def _session_state(model, slots):
+    """The state of these users that the session writes in full: GDN state and PLE history (_user_state), n-gram
+    context, QSA block sum, position: {name: tensor}. KV rows and QSA blocks past each user's position are never read
+    and are left out; the logits cover the ones that are."""
+    out = {}
+    for s in slots:
+        out.update({f"slot {s} {k}": v for k, v in _user_state(model, s).items()})
+        out[f"slot {s} position"] = model.slots.position[divmod(s, model.cols)].clone()
+    for i, layer in enumerate(model.layers):
+        if not layer.is_linear:  # one block sum per chip, in mesh order: slot s is chip s
+            chips = ttnn.get_device_tensors(layer.attention.indexer._acc)
+            out.update({f"slot {s} layer {i} qsa block sum": ttnn.to_torch(chips[s]).float() for s in slots})
+    return out
+
+
+def _save_state(model):
+    """Device copies of the device state and a host copy of the host state, for _restore_state."""
+    device = _device_state(model)
+    return {k: ttnn.clone(t) for k, t in device.items()}, _host_state(model)
+
+
+def _restore_state(model, saved):
+    """Put back (and free) a _save_state."""
+    copies, host = saved
+    for k, t in _device_state(model).items():
+        ttnn.copy(copies[k], t)
+        ttnn.deallocate(copies[k])
+    model.slots.position.copy_(host["slot positions"])
+    for i, layer in enumerate(model.layers):
+        if layer.ple is not None:
+            for u, st in enumerate(layer.ple_states):
+                st.token_context = host[f"layer {i} ngram context {u}"].clone()
+
+
+WRITE_AHEAD_STEPS = 64
+
+
+def _logits_digest(logits):
+    return hashlib.sha256(logits.contiguous().numpy().tobytes()).hexdigest()
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
+@pytest.mark.parametrize("span, first, widths_crossed", [("one_width", 140, 1), ("width_change", 200, 2)])
+def test_write_ahead_replays_match_eager(mesh_device, span, first, widths_crossed):
+    model, _, cfg = _model(mesh_device)
+    rows, cols = mesh_device.shape
+    g = torch.Generator().manual_seed(11)
+    users = rows * cols
+    lengths = {s: first + (7 * s) % 40 for s in range(users)}
+    seqs = {s: torch.randint(0, cfg.vocab_size, (n + WRITE_AHEAD_STEPS,), generator=g) for s, n in lengths.items()}
+    model.prefill_slots({s: seqs[s][:n] for s, n in lengths.items()})
+    active = torch.ones(rows, cols, dtype=torch.bool)
+    start = model.slots.position.clone()
+    widths = {model.decode_width(active, start + k) for k in range(WRITE_AHEAD_STEPS + 1)}
+    assert len(widths) == widths_crossed, f"{span}: the steps take QSA widths {sorted(widths)}: pick other lengths"
+
+    def tokens_at(k):
+        tokens = torch.zeros(rows, cols, dtype=torch.long)
+        for s, n in lengths.items():
+            tokens[divmod(s, cols)] = seqs[s][n + k]
+        return tokens
+
+    # Eager: the reference of every step (as digests of the exact logits), then back to the start.
+    saved = _save_state(model)
+    eager = [_logits_digest(model.decode_slots(tokens_at(k), active)) for k in range(WRITE_AHEAD_STEPS)]
+    eager_end = _snapshot(model)
+    _restore_state(model, saved)
+    assert torch.equal(model.slots.position, start)
+
+    traced = SlotDecodeTrace(model)
+    try:
+        traced.warm_up()  # the serving startup: every QSA width up to max_seq_len
+        captured = list(traced.captured)
+        assert widths <= set(captured), f"warm-up captured {captured}, the steps take {sorted(widths)}"
+        for k in range(WRITE_AHEAD_STEPS):
+            replayed = traced.decode(tokens_at(k), active)
+            assert _logits_digest(replayed) == eager[k], f"step {k}: replay logits differ from eager"
+        summary = traced.split_summary()
+        print(f"{span}: widths {sorted(widths)}, {summary}")
+        hits = traced.ahead_hits
+        assert hits == WRITE_AHEAD_STEPS - 1, f"{hits} of {WRITE_AHEAD_STEPS - 1} steps used inputs written ahead"
+        assert traced.captured == captured, f"captured after the warm-up: {traced.captured[len(captured):]}"
+        steady = list(traced.step_times)[1:]
+        assert all((t["writes"], t["ahead_writes"]) == (1, 1) for t in steady), "a steady step wrote more than its pack"
+        _assert_same(_snapshot(model), eager_end, f"after {WRITE_AHEAD_STEPS} traced steps")
+    finally:
+        traced.release()
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
+def test_startup_warm_up_does_not_change_results(mesh_device):
+    """The startup warm-up (Qwen38FlashNextModel.warm_up_prefill with its _warm_qsa_pass at synthetic positions, and
+    the capture of every decode trace) leaves no observable trace: the same serving session gives bit-identical
+    prefill and decode logits, and the same per-user state (KV, QSA indexer, GDN, PLE, n-gram), on a clean model in
+    eager decode and after the warm-up in traced decode."""
+    model, _, cfg = _model(mesh_device)
+    cols = mesh_device.shape[1]
+    g = torch.Generator().manual_seed(29)
+    users = {**SESSION_USERS, **SESSION_LATE_USER}
+    seqs = {s: torch.randint(0, cfg.vocab_size, (n + sum(SESSION_STEPS),), generator=g) for s, n in users.items()}
+
+    def session(decode):
+        model.slots.live[:] = False
+        pos, out = {}, []
+
+        def prefill(lengths):
+            logits = model.prefill_slots({s: seqs[s][:n] for s, n in lengths.items()})
+            out.extend((f"slot {s} prefill {n}", logits[s]) for s, n in lengths.items())
+            pos.update(lengths)
+
+        def steps(n):
+            for _ in range(n):
+                tokens = torch.zeros(model.rows, cols, dtype=torch.long)
+                active = torch.zeros(model.rows, cols, dtype=torch.bool)
+                for s in pos:
+                    tokens[divmod(s, cols)] = seqs[s][pos[s]]
+                    active[divmod(s, cols)] = True
+                logits = decode(tokens, active)
+                out.extend((f"slot {s} decode at {pos[s]}", logits[divmod(s, cols)]) for s in pos)
+                for s in pos:
+                    pos[s] += 1
+
+        prefill(SESSION_USERS)
+        steps(SESSION_STEPS[0])
+        prefill(SESSION_LATE_USER)
+        steps(SESSION_STEPS[1])
+        return out, _session_state(model, sorted(users))
+
+    clean, clean_state = session(model.decode_slots)  # nothing has run on this model before
+    model.slots.live[:] = False  # the session ends: the warm-up runs before any user, as at a server's startup
+
+    print(f"warm-up: prefill {model.warm_up_prefill()}")
+    # At this max_seq_len the per-user warm prefills already run every QSA chunk shape, so warm_up_prefill needs no
+    # _warm_qsa_pass; run it here at every pass a prompt can take, so its writes at synthetic positions are in the state.
+    attention = [layer.attention for layer in model.layers if not layer.is_linear]
+    for start, n in serving_passes(model.prefill_chunk, model.args.max_seq_len):
+        try:
+            model._warm_qsa_pass(start, n)
+        finally:
+            _free_prefill_caches(attention)
+    model.slots.live[:] = False
+    traced = SlotDecodeTrace(model)
+    try:
+        print(f"warm-up: decode traces {traced.warm_up()}")
+        startup = traced.events()
+        warmed, warmed_state = session(traced.decode)
+        assert traced.events() == startup, f"captured while serving: {traced.events()} after startup {startup}"
+        assert len(traced.replays) >= 2, f"replayed widths {traced.replays}: the decode never changed width"
+    finally:
+        traced.release()
+
+    assert [k for k, _ in warmed] == [k for k, _ in clean]
+    differ = [k for (k, a), (_, b) in zip(warmed, clean) if not torch.equal(a, b)]
+    assert not differ, f"{len(differ)} of {len(clean)} logits differ after the warm-up, e.g. {differ[:5]}"
+    _assert_same(warmed_state, clean_state, "user state after the session")
+
+
 ALTERNATING_ROUNDS = 6
-ALTERNATING_LENGTHS = (130, 290)  # the reused slot's prompt lengths, round by round
+ALTERNATING_LENGTHS = (130, 290, 650)  # the reused slot's prompt lengths, round by round (650: three QSA chunk shapes)
 
 
 @torch.no_grad()
@@ -336,7 +536,16 @@ def test_traced_decode_alternating_prefill(mesh_device):
     cols = mesh_device.shape[1]
     g = torch.Generator().manual_seed(11)
     steps = 2  # traced decode steps per round
+    # Startup: every prefill variant, then the trace of every QSA width.
+    warm = model.warm_up_prefill()
     traced = SlotDecodeTrace(model)
+    report = traced.warm_up()
+    widths = model.decode_widths()
+    print(f"warm-up: prefill {warm}, decode traces {report}")
+    assert report["widths"] == widths and len(widths) >= 2, (report, widths)
+    assert all(b > 0 for b in traced.trace_bytes.values()), traced.trace_bytes
+    startup = traced.events()
+    assert startup == {"captures": len(widths), "releases": 0}, startup
 
     def sequence(length, decode_steps):
         return torch.randint(0, cfg.vocab_size, (length + decode_steps,), generator=g)
@@ -350,17 +559,15 @@ def test_traced_decode_alternating_prefill(mesh_device):
     for s, n in base.items():
         _check(out[s], refs[s][n - 1], f"slot {s} prefill {n}")
 
-    history = []  # per round: (events after the round, widths captured in the round)
     for r in range(ALTERNATING_ROUNDS):
         n = ALTERNATING_LENGTHS[r % len(ALTERNATING_LENGTHS)]
         if r:
             model.slots.free(5)
         seqs[5] = sequence(n, steps)
         refs[5] = ref.run_causal_lm(hf_model, seqs[5][None])[0]
-        out = model.prefill_slots({5: seqs[5][:n]})
+        out = model.prefill_slots({5: seqs[5][:n]})  # a new user in the middle of the others' decode
         _check(out[5], refs[5][n - 1], f"round {r}: slot 5 reused, prefill {n}")
         pos[5] = n
-        captured_before = len(traced.captured)
         for i in range(steps):
             tokens = torch.zeros(model.rows, cols, dtype=torch.long)
             active = torch.zeros(model.rows, cols, dtype=torch.bool)
@@ -371,17 +578,87 @@ def test_traced_decode_alternating_prefill(mesh_device):
             for s in pos:
                 _check(logits[divmod(s, cols)], refs[s][pos[s]], f"round {r} step {i}: slot {s} at {pos[s]}")
                 pos[s] += 1
-        history.append((traced.events(), traced.captured[captured_before:]))
-        print(f"round {r} (prefill {n}): {history[-1][0]}, captured widths {history[-1][1]}")
+        print(f"round {r} (prefill {n}): {traced.events()}, replays per width {traced.replays}")
+        assert traced.events() == startup, f"round {r}: {traced.events()} after startup {startup}"
 
     try:
-        assert len(set(traced.captured)) >= 2, f"captured widths {traced.captured}: the decode never changed width"
-        # Once both prompt lengths have run (rounds 0 and 1), a prefill releases nothing, and a capture is only the
-        # first one of a new width.
-        for r in range(len(ALTERNATING_LENGTHS), ALTERNATING_ROUNDS):
-            earlier = {w for _, ws in history[:r] for w in ws}
-            again = [w for w in history[r][1] if w in earlier]
-            assert not again, f"round {r}: width(s) {again} captured again (traces released in steady state)"
+        assert len(traced.replays) >= 2, f"replayed widths {traced.replays}: the decode never changed width"
+    finally:
+        traced.release()
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
+def test_serving_compiles_nothing_after_startup(mesh_device):
+    """Independent of the warm keys (Qwen38FlashNextModel.serving_prefill_keys, ensure_warm): after the startup
+    warm-up and the capture of every decode trace, the device's own program cache count must not change through a
+    serving mix: prompts of mixed lengths prefilled together, partially active rows and columns, a decode that crosses
+    QSA widths, slots freed and reused by new users mid-decode, and multi-pass prompts. Every output is checked
+    against HF, so the run is a real one."""
+    model, hf_model, cfg = _model(mesh_device)
+    cols = mesh_device.shape[1]
+    g = torch.Generator().manual_seed(23)
+
+    print(f"warm-up: prefill {model.warm_up_prefill()}")
+    traced = SlotDecodeTrace(model)
+    print(f"warm-up: decode traces {traced.warm_up()}")
+    startup = traced.events()
+    programs = mesh_device.num_program_cache_entries()
+    print(f"program cache after startup: {programs} entries")
+
+    seqs, refs, pos = {}, {}, {}
+
+    def new_users(lengths, decode_steps):
+        for s, n in lengths.items():
+            seqs[s] = torch.randint(0, cfg.vocab_size, (n + decode_steps,), generator=g)
+            refs[s] = ref.run_causal_lm(hf_model, seqs[s][None])[0]
+        out = model.prefill_slots({s: seqs[s][:n] for s, n in lengths.items()})
+        for s, n in lengths.items():
+            _check(out[s], refs[s][n - 1], f"slot {s} prefill {n}")
+            pos[s] = n
+
+    def decode(users, steps):
+        for _ in range(steps):
+            tokens = torch.zeros(model.rows, cols, dtype=torch.long)
+            active = torch.zeros(model.rows, cols, dtype=torch.bool)
+            for s in users:
+                tokens[divmod(s, cols)] = seqs[s][pos[s]]
+                active[divmod(s, cols)] = True
+            logits = traced.decode(tokens, active)
+            for s in users:
+                _check(logits[divmod(s, cols)], refs[s][pos[s]], f"slot {s} decode at {pos[s]}")
+                pos[s] += 1
+
+    def no_new_programs(what):
+        now = mesh_device.num_program_cache_entries()
+        print(f"{what}: {now} programs, {traced.events()}, replays per width {traced.replays}")
+        assert now == programs, f"{what}: {now - programs} program(s) compiled after startup"
+        assert traced.events() == startup, f"{what}: {traced.events()} after startup {startup}"
+
+    # Mixed lengths together, a few users on a few rows and columns (1, 2 and 4 passes of 128; 130 and 290 end inside
+    # a pass); slot 18 at 505 crosses into the next QSA width during the decode below.
+    new_users({0: 37, 9: 130, 18: 505, 27: 290}, decode_steps=40)
+    no_new_programs("mixed-length prefill")
+    decode([0, 9, 18, 27], steps=8)
+    decode([9, 27], steps=4)  # half of the users paused
+    no_new_programs("partially active decode")
+    # Slots freed and reused mid-decode, a whole row of new users and a multi-pass prompt beside the running ones.
+    model.slots.free(9)
+    model.slots.free(0)
+    new_users({9: 700, 0: 64, 1: 200, 2: 129, 3: 1000}, decode_steps=12)
+    no_new_programs("slot reuse and new users mid-decode")
+    decode([0, 1, 2, 3, 9, 18, 27], steps=6)
+    decode([3, 18], steps=6)
+    no_new_programs("decode after reuse")
+    # A single new user while everyone else waits, in a slot that was never used.
+    new_users({31: 513}, decode_steps=4)
+    decode([31, 18], steps=4)
+    no_new_programs("single late user")
+
+    try:
+        assert len(traced.replays) >= 2, f"replayed widths {traced.replays}: the decode never changed width"
     finally:
         traced.release()
 
@@ -469,9 +746,9 @@ def _user_state(model, slot):
             out[f"layer {i} recurrent"] = per_chip(att._row_rec, (c,))
             for k, w in enumerate(att._row_conv):
                 out[f"layer {i} conv {k}"] = per_chip(w, (slice(None), c))
-            out[f"layer {i} carry"] = per_chip(att._carries[c], (slice(None),))
+            out[f"layer {i} carry"] = per_chip(att._row_carry, (c,))
         if layer.ple is not None:
-            out[f"layer {i} ple history"] = per_chip(layer.ple_history, (slice(None), c))
+            out[f"layer {i} ple history"] = per_chip(layer.ple_history, (c,))
             out[f"layer {i} ngram context"] = torch.as_tensor(layer.ple_states[c].token_context[r]).clone()
     return out
 
@@ -487,6 +764,8 @@ def test_paused_users_keep_their_state(mesh_device, decode_mode, gdn):
     for layer in model.layers:
         if layer.is_linear:
             layer.attention.decode_fused = gdn == "fused"
+    if decode_mode == "traced":  # the prefills between replays must not compile anything
+        model.warm_up_prefill()
     cols = mesh_device.shape[1]
     g = torch.Generator().manual_seed(17)
     steps = 3
@@ -543,3 +822,182 @@ def test_paused_users_keep_their_state(mesh_device, decode_mode, gdn):
     finally:
         if traced is not None:
             traced.release()
+
+
+SPARSE_PREFILL_CHUNK = 2 * PREFILL_CHUNK  # a pass of 4 users x 256 tokens is 1024 tokens per row: the sparse minimum
+SPARSE_ROUNDS = 4  # slot 5 reused with the same prompt length, 300 tokens
+
+
+def _chip_bits(t):
+    """Every chip's copy of t as int bits (exact compare of uint32, int32, fp32 and bf16), in mesh order."""
+    out = []
+    for d in ttnn.get_device_tensors(t):
+        x = ttnn.to_torch(d)
+        out.append(x.view(torch.int16) if x.dtype == torch.bfloat16 else x.view(torch.int32))
+    return out
+
+
+def _assert_bits_equal(actual, expected, what):
+    assert tuple(actual.shape) == tuple(expected.shape), f"{what}: shape {actual.shape} vs {expected.shape}"
+    assert actual.dtype == expected.dtype, f"{what}: dtype {actual.dtype} vs {expected.dtype}"
+    assert actual.layout == expected.layout, f"{what}: layout {actual.layout} vs {expected.layout}"
+    for d, (a, e) in enumerate(zip(_chip_bits(actual), _chip_bits(expected))):
+        assert torch.equal(a, e), f"{what}: chip {d} differs"
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
+def test_sparse_prefill_slots(mesh_device, monkeypatch):
+    model, hf_model, cfg = _model(mesh_device, prefill_chunk=SPARSE_PREFILL_CHUNK)
+    cols = mesh_device.shape[1]
+    assert model.args.moe_sparse_prefill, "the sparse prefill MoE is off (QWEN38_SPARSE_PREFILL=0?)"
+    assert cols * SPARSE_PREFILL_CHUNK >= SPARSE_MIN_TOKENS_PER_ROW, "a full pass must reach the sparse minimum"
+
+    # The serving startup: every prefill variant, then the trace of every QSA width; nothing is captured or released
+    # after it.
+    print(f"warm-up: prefill {model.warm_up_prefill()}")
+    traced = SlotDecodeTrace(model)
+    print(f"warm-up: decode traces {traced.warm_up()}")
+    startup = traced.events()
+
+    sparse_rows = []  # tokens per row of every sparse routed-expert call after the warm-up
+    routed_partial = SparseRoutedExperts.routed_partial
+
+    def counting(self, x, *a, **kw):
+        sparse_rows.append(x.shape[-2])
+        return routed_partial(self, x, *a, **kw)
+
+    monkeypatch.setattr(SparseRoutedExperts, "routed_partial", counting)
+
+    g = torch.Generator().manual_seed(17)
+    steps = 2  # traced decode steps per round
+
+    def sequence(length, decode_steps):
+        return torch.randint(0, cfg.vocab_size, (length + decode_steps,), generator=g)
+
+    def decode(pos, seqs, refs, what):
+        for i in range(steps):
+            tokens = torch.zeros(model.rows, cols, dtype=torch.long)
+            active = torch.zeros(model.rows, cols, dtype=torch.bool)
+            for s in pos:
+                tokens[divmod(s, cols)] = seqs[s][pos[s]]
+                active[divmod(s, cols)] = True
+            logits = traced.decode(tokens, active)
+            for s in pos:
+                _check(logits[divmod(s, cols)], refs[s][pos[s]], f"{what} step {i}: slot {s} at {pos[s]}")
+                pos[s] += 1
+
+    # Passes (0, 256) and (256, 256) are sparse (1024 tokens per row), (512, 128) is dense (512 tokens per row).
+    base = {0: 600, 18: 300, 31: 260}
+    seqs = {s: sequence(n, steps * (SPARSE_ROUNDS + 1)) for s, n in base.items()}
+    refs = {s: ref.run_causal_lm(hf_model, q[None])[0] for s, q in seqs.items()}
+    out = model.prefill_slots({s: seqs[s][:n] for s, n in base.items()})
+    for s, n in base.items():
+        _check(out[s], refs[s][n - 1], f"slot {s} prefill {n} (sparse passes)")
+    assert sparse_rows, "no prefill pass took the sparse experts"
+    assert set(sparse_rows) == {cols * SPARSE_PREFILL_CHUNK}, f"sparse calls of {sorted(set(sparse_rows))} tokens"
+    pos = dict(base)
+    decode(pos, seqs, refs, "decode after the sparse prefill")
+
+    try:
+        for r in range(SPARSE_ROUNDS):
+            if r:
+                model.slots.free(5)
+            seqs[5] = sequence(300, steps)
+            refs[5] = ref.run_causal_lm(hf_model, seqs[5][None])[0]
+            calls = len(sparse_rows)
+            # ensure_warm: a program variant the warm-up missed fails the prefill (the decode traces are live)
+            out = model.prefill_slots({5: seqs[5][:300]})
+            _check(out[5], refs[5][299], f"round {r}: slot 5 reused, prefill 300")
+            assert len(sparse_rows) > calls, f"round {r}: the prefill did not take the sparse experts"
+            pos[5] = 300
+            decode(pos, seqs, refs, f"round {r}")
+            print(f"round {r}: {traced.events()}")
+            assert traced.events() == startup, f"round {r}: {traced.events()} after startup {startup}"
+    finally:
+        traced.release()
+
+
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(1800)
+@pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
+def test_packed_decode_inputs_unpack_exactly(mesh_device, monkeypatch):
+    model, _, cfg = _model(mesh_device)
+    rows, cols = mesh_device.shape
+    indexer = model._indexer()
+    c = indexer.cfg
+    edges = [0, 1, 2, 3, 4, 5, 127, c.dense_rows - 1, c.dense_rows, c.dense_rows + 1, c.budget + 3, c.budget + 4]
+    edges += [300, 511, 512, 513, 640, 767, 800, 1000, MAX_SEQ_LEN - 2, MAX_SEQ_LEN - 1]
+    positions = torch.tensor((edges * (rows * cols // len(edges) + 1))[: rows * cols]).reshape(rows, cols)
+    table = model.slots
+    table.start(range(rows * cols))
+    table.position[:] = positions
+    active = torch.rand(rows, cols, generator=torch.Generator().manual_seed(5)) < 0.75
+    active[0, 0], active[0, 1] = True, False
+    tokens = torch.randint(0, cfg.vocab_size, (rows, cols), generator=torch.Generator().manual_seed(6))
+
+    ple_layers = [layer for layer in model.layers if layer.ple is not None]
+    assert ple_layers, "the stack has no PLE layer"
+    contexts = {layer.layer_idx: [st.token_context.clone() for st in layer.ple_states] for layer in ple_layers}
+    inputs = model.decode_inputs(tokens, active)
+    # One write of the position inputs (written ahead in a traced decode) and one of the token inputs.
+    assert inputs.writes == 2, f"{inputs.writes} host-to-device writes for one decode step"
+    owned = []
+    try:
+        clones, reshapes = [], []
+        clone, reshape = ttnn.clone, ttnn.reshape
+
+        def counting_reshape(t, *a, **kw):
+            out = reshape(t, *a, **kw)
+            reshapes.append(out.buffer_address() == t.buffer_address())
+            return out
+
+        monkeypatch.setattr(ttnn, "clone", lambda *a, **kw: clones.append(1) or clone(*a, **kw))
+        monkeypatch.setattr(ttnn, "reshape", counting_reshape)
+        ids, kv_rows, cos, sin, qsa, keep, ngram = model._unpack_decode(inputs, owned)
+        monkeypatch.undo()
+        print(f"unpack: {len(reshapes)} reshapes, {sum(reshapes)} views (no copy), {len(owned)} tensors owned")
+        assert not clones, f"the unpacking cloned {len(clones)} tensors"
+        # The per-input uploads decode_inputs made before the packing.
+        ref = {"ids": model._token_ids(tokens)}
+        for layer in ple_layers:  # the n-gram upload from the same contexts, which it advances the same way
+            advanced = [st.token_context.clone() for st in layer.ple_states]
+            for st, ctx in zip(layer.ple_states, contexts[layer.layer_idx]):
+                st.token_context.copy_(ctx)
+            ref[f"ngram.{layer.layer_idx}"] = layer.decode_ngram(tokens, active)
+            for st, ctx in zip(layer.ple_states, advanced):
+                assert torch.equal(st.token_context, ctx), f"layer {layer.layer_idx}: n-gram contexts differ"
+        ref["rows"] = per_chip_positions(mesh_device, table.decode_positions(active))
+        cos_h, sin_h = model.args.rope_tables.host(torch.where(active, positions, 0).flatten())
+        shape = (rows, cols, 1, cos_h.shape[-1])
+        ref["cos"] = per_chip(mesh_device, cos_h.reshape(shape), ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+        ref["sin"] = per_chip(mesh_device, sin_h.reshape(shape), ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+        for name, (values, dtype) in DecodeKeep.host(active).items():
+            ref[f"keep.{name}"] = per_chip_local(mesh_device, values, dtype)
+        ref_qsa = indexer.decode_inputs(positions, active, width=inputs.width)
+        got = {"ids": ids, "rows": kv_rows, "cos": cos, "sin": sin}
+        got.update({f"ngram.{idx}": t for idx, t in ngram.items()})
+        got.update({f"keep.{name}": getattr(keep, name) for name in DecodeKeep.NAMES})
+        assert set(qsa.tensors) == set(ref_qsa.tensors)
+        assert qsa.width == ref_qsa.width
+        for name in ref_qsa.tensors:
+            got[f"qsa.{name}"] = qsa.tensors[name]
+            ref[f"qsa.{name}"] = ref_qsa.tensors[name]
+        for name, expected in ref.items():
+            actual = got[name]
+            if name == "qsa.store_index":  # decode_static reshapes it to (1,): only its rank may differ
+                assert actual.dtype == expected.dtype, name
+                for d, (a, e) in enumerate(zip(_chip_bits(actual), _chip_bits(expected))):
+                    assert torch.equal(a.flatten(), e.flatten()), f"{name}: chip {d} differs"
+                continue
+            _assert_bits_equal(actual, expected, name)
+        ref_qsa.free()
+        for name in ref:
+            if not name.startswith("qsa."):
+                ttnn.deallocate(ref[name])
+    finally:
+        for t in owned:
+            ttnn.deallocate(t)
+        inputs.free()

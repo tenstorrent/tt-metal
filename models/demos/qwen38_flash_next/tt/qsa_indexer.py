@@ -462,7 +462,7 @@ class Qwen38QSAIndexer:
         q = self._queries(q_raw, cos, sin)
         ttnn.deallocate(q_raw)
         # Candidate blocks: every block up to the chunk's end (earlier chunks' from the cache).
-        n_blocks = (start + T_pad) // c.compress_ratio
+        n_blocks = self._prefill_blocks(start, T_pad)
         if start:
             ttnn.deallocate(block_k)
             block_k = ttnn.slice(self._block_cache, (0, 0, 0, 0), (1, 1, n_blocks, c.head_dim))
@@ -540,6 +540,10 @@ class Qwen38QSAIndexer:
             0,
             direct_offset=True,
         )
+
+    def _prefill_blocks(self, start, padded):
+        """Candidate blocks a sparse prefill chunk of `padded` rows from `start` scores: every block up to its end."""
+        return (start + padded) // self.cfg.compress_ratio
 
     def _sparse_block_tokens(self, q, block_k, start, first, end):
         """Block selection of the queries first .. end - 1. q [1, n_heads, T_pad, head_dim] the chunk's queries (from
@@ -641,11 +645,11 @@ class Qwen38QSAIndexer:
         T = x.shape[-2]
         S0, end = step.start, step.plan.end
         assert T == step.chunk, f"indexer split prefill of {T} tokens, step chunk {step.chunk}"
-        assert self._key_cache is not None, "row-split prefill needs reset_state (the key caches)"
-        assert end <= self._key_cache.shape[-2], f"prefill to {end} tokens exceeds the key caches"
+        assert self._block_cache is not None, "row-split prefill needs reset_state (the caches)"
         if step.is_first:
             assert S0 == 0
             self._rope_offset = 0
+            self._pos = 0  # a new prompt (one user per chip keeps no running position of its own)
         assert S0 == self._pos, f"step start {S0} does not continue the sequence at {self._pos}"
         dense = end <= c.budget
         assert dense or S0 >= c.budget, f"step [{S0}, {end}) straddles the QSA budget {c.budget}"
@@ -654,8 +658,7 @@ class Qwen38QSAIndexer:
         k_all = step.mesh_split.gather_rows(k, dim=2)  # [1, 1, rows * C, head_dim], positions S0 .. end - 1
         ttnn.deallocate(k)
         block_k = self._block_keys(k_all, start=S0, cache_rope=False)
-        ttnn.fill_cache(self._key_cache, k_all, 0, update_idx=S0)
-        ttnn.fill_cache(self._block_cache, block_k, 0, update_idx=S0 // c.compress_ratio)
+        self._split_write_caches(k_all, block_k, step)
         ttnn.deallocate(k_all)
         ttnn.deallocate(block_k)
         self._pos = step.n if step.is_last else end
@@ -666,7 +669,7 @@ class Qwen38QSAIndexer:
             return ttnn.clone(rows, memory_config=ttnn.DRAM_MEMORY_CONFIG)  # the caller frees its index rows
         q = self._queries(q_raw, cos, sin)
         ttnn.deallocate(q_raw)
-        n_blocks = end // c.compress_ratio
+        n_blocks = self._prefill_blocks(S0, end - S0)  # sparse steps start at the budget or later (S0 > 0)
         block_k = ttnn.slice(self._block_cache, (0, 0, 0, 0), (1, 1, n_blocks, c.head_dim))
         tokens = self._split_block_tokens(q, block_k, step)
         ttnn.deallocate(q)
@@ -674,7 +677,24 @@ class Qwen38QSAIndexer:
             ttnn.deallocate(block_k)
         width = c.index_width - c.budget
         tails = step.cached(("qsa_tails", c.compress_ratio, width), lambda: self._split_tail_rows(step, width))
-        return self._sparse_indices(tokens, tails)  # frees tokens; the step owns the tails
+        # Frees tokens; the step owns the tails (the base method: SlotQSAIndexer's also frees the tails).
+        return Qwen38QSAIndexer._sparse_indices(self, tokens, tails)
+
+    def split_shape(self, plan):
+        """Warm key (Qwen38FlashNextModel.ensure_warm) of the indexer in a row-split step of this plan
+        (row_split.SplitStepPlan): dense, or sparse over _prefill_blocks columns."""
+        if plan.end <= self.cfg.budget:
+            return ("qsa_split_dense",)
+        return ("qsa_split_sparse", self._prefill_blocks(plan.start, plan.end - plan.start))
+
+    def _split_write_caches(self, k_all, block_k, step):
+        """The step's token keys k_all [1, 1, rows * C, head_dim] (positions step.start ..) and pooled block keys into
+        the decode caches (the same on every chip)."""
+        end = step.plan.end
+        assert self._key_cache is not None, "row-split prefill needs reset_state (the key caches)"
+        assert end <= self._key_cache.shape[-2], f"prefill to {end} tokens exceeds the key caches"
+        ttnn.fill_cache(self._key_cache, k_all, 0, update_idx=step.start)
+        ttnn.fill_cache(self._block_cache, block_k, 0, update_idx=step.start // self.cfg.compress_ratio)
 
     def _split_dense_rows(self, step):
         c = self.cfg

@@ -32,6 +32,11 @@ import os
 import threading
 import inspector_capnp
 
+# Words pycapnp may traverse when parsing a serialized RPC result. Its default (8 Mi words = 64 MiB) is a guard
+# against hostile input; these files are local dumps of the inspector's own state, and a long run's program list
+# can exceed it, so allow the largest value capnp accepts (int64 max).
+SERIALIZED_TRAVERSAL_LIMIT_WORDS = 2**63 - 1
+
 script_config = ScriptConfig(
     data_provider=True,
 )
@@ -152,14 +157,18 @@ class InspectorRpcSerialized(InspectorData):
                     f"Serialized file for method {method_name} not found at {serialized_path}"
                 )
             method_name_cap = method_name[0].upper() + method_name[1:]
+            results_schema = self.__methods[method_name].result_type
+            results_name = f"{method_name_cap}Results"
+            results_struct = capnp.lib.capnp._StructModule(results_schema, results_name)  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
+            # Parse from memory: read_packed(file) reads a large (multi-segment) message lazily from the file
+            # descriptor, so after the file is closed the first field access fails with "Bad file descriptor".
+            # A hang dump holds every program of the run, far past the size that is read in one go.
             with open(serialized_path, "rb") as f:
-                results_schema = self.__methods[method_name].result_type
-                results_name = f"{method_name_cap}Results"
-                results_struct = capnp.lib.capnp._StructModule(results_schema, results_name)  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
-                message = results_struct.read_packed(f)
-                method = lambda: message
-                setattr(self, method_name, method)
-                return method
+                data = f.read()
+            message = results_struct.from_bytes_packed(data, traversal_limit_in_words=SERIALIZED_TRAVERSAL_LIMIT_WORDS)
+            method = lambda: message
+            setattr(self, method_name, method)
+            return method
         else:
             raise AttributeError(f"Method {method_name} not found in Inspector RPC interface")
 

@@ -21,16 +21,21 @@ apply_partial_rope_prefill / _decode are unchanged.
 import copy
 import json
 import math
-import os
 from dataclasses import dataclass, field
 
 import torch
 
 import ttnn
 
+# QWEN38_HF_OVERRIDES: same JSON as vLLM's --hf-overrides; applies the served RoPE config to runs without vLLM.
+from models.demos.qwen38_flash_next.tt.run_config import (
+    HF_OVERRIDES_ENV,
+    HF_OVERRIDES_NONE,
+    hf_overrides,
+    run_hf_overrides,
+)
+
 ROPE_TYPES = ("default", "yarn")
-# Same JSON as vLLM's --hf-overrides; applies the served RoPE config to runs without vLLM (demo, bench, tests).
-HF_OVERRIDES_ENV = "QWEN38_HF_OVERRIDES"
 # Positions per chunk of the fp32 table computation (bounds the transient host memory at 1M positions).
 _TABLE_CHUNK = 1 << 16
 
@@ -43,16 +48,30 @@ def _merge(base, updates):
     return out
 
 
-def rope_parameters_from_env(rope_parameters):
-    """The checkpoint's rope_parameters with QWEN38_HF_OVERRIDES applied, or None when it is unset. Only
-    {"text_config": {"rope_parameters": {...}}} is supported: other keys would be silently ignored, so they raise."""
-    raw = os.environ.get(HF_OVERRIDES_ENV)
-    if not raw:
-        return None
+def _apply_overrides(rope_parameters, raw):
+    """rope_parameters with the --hf-overrides JSON raw applied. Only {"text_config": {"rope_parameters": {...}}} is
+    supported: other keys would be silently ignored, so they raise."""
     overrides = json.loads(raw)
     if set(overrides) != {"text_config"} or set(overrides["text_config"]) != {"rope_parameters"}:
         raise ValueError(f"{HF_OVERRIDES_ENV} supports only text_config.rope_parameters, got {raw}")
     return _merge(rope_parameters, overrides["text_config"]["rope_parameters"])
+
+
+def rope_parameters_from_env(rope_parameters):
+    """The checkpoint's rope_parameters with an explicitly set QWEN38_HF_OVERRIDES applied; None when it is unset or
+    'none'. Checked against the hf_config vLLM passes (a set variable must agree with it)."""
+    raw = hf_overrides()
+    if raw is None or raw.strip().lower() == HF_OVERRIDES_NONE:
+        return None
+    return _apply_overrides(rope_parameters, raw)
+
+
+def rope_parameters_without_vllm(rope_parameters):
+    """The RoPE a run without vLLM (bench, demo, tests, HF references) uses -> (rope_parameters or None, source):
+    QWEN38_HF_OVERRIDES when set, else the model card's YaRN that the server runs (run_config.run_hf_overrides);
+    None with QWEN38_HF_OVERRIDES=none (config.json's RoPE)."""
+    raw, source = run_hf_overrides()
+    return (None if raw is None else _apply_overrides(rope_parameters, raw)), source
 
 
 def yarn_correction_range(dim, theta, beta_fast, beta_slow, max_position, truncate=True):
@@ -180,6 +199,20 @@ class RopeTables:
         if positions.numel() and (positions.min() < 0 or positions.max() >= self.max_seq_len):
             raise ValueError(f"positions [{positions.min()}, {positions.max()}] outside [0, {self.max_seq_len})")
         return self.cos[positions], self.sin[positions]
+
+    def device_table(self, mesh):
+        """The whole table on every chip, bf16 ROW_MAJOR [1, 1, max_seq_len, 2 * dim]: row p = [cos(p) | sin(p)], the
+        rows of host(p). A decode step looks up its positions in it (ttnn.embedding) instead of uploading cos / sin;
+        the lookup copies the rows, so the values are exactly host's. max_seq_len * dim * 4 bytes per chip (64 MiB at
+        262,144 positions, 256 MiB at 1M with the 64 rotated dims)."""
+        return ttnn.from_torch(
+            torch.cat((self.cos, self.sin), dim=-1)[None, None],
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )
 
     def _put(self, mesh, t, shape):
         return ttnn.from_torch(

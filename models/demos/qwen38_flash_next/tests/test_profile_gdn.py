@@ -16,7 +16,7 @@ import torch
 from tracy import signpost
 
 import ttnn
-from models.demos.blackhole.qwen36.tt.gdn.tp import load_gdn_weights_tp
+from models.demos.blackhole.qwen36.tt.gdn.tp import TPGatedDeltaNet, load_gdn_weights_tp
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy, to_rows
 from models.demos.qwen38_flash_next.tt.gdn import Qwen38GatedDeltaNet
@@ -34,14 +34,37 @@ def _build_gdn(mesh_device, batch, decode_fused):
     # and the GDN reads the batch only from args.max_batch_size.
     args.max_batch_size = batch
     hf_gdn = ref.gdn(ref.text_config())
-    # The class the model builds (Qwen38FlashNextDecoderLayer), with the switch passed the same way.
-    gdn = Qwen38GatedDeltaNet(
+    impl = os.environ.get("TEN53_GDN_IMPL", "baseline").lower()
+
+    implementations = {
+        "baseline": TPGatedDeltaNet,
+        "current": Qwen38GatedDeltaNet,
+    }
+
+    if impl not in implementations:
+        raise ValueError(f"Unknown TEN53_GDN_IMPL: {impl}")
+
+    gdn_cls = implementations[impl]
+    # Only Qwen38GatedDeltaNet (the class the model builds) takes the decode switch; TPGatedDeltaNet has none.
+    switch = {"decode_fused": decode_fused} if impl == "current" else {}
+
+    gdn = gdn_cls(
         mesh_device,
         args,
-        load_gdn_weights_tp(mesh_device, ref.state_dict(hf_gdn), args),
+        load_gdn_weights_tp(
+            mesh_device,
+            ref.state_dict(hf_gdn),
+            args,
+        ),
         TT_CCL(mesh_device),
-        decode_fused=decode_fused,
+        **switch,
     )
+
+    print(
+        f"TEN-53 PROFILE: impl={impl}, " f"wide_conv={os.environ.get('QWEN38_GDN_WIDE_PREFILL_CONV', '0')}",
+        flush=True,
+    )
+
     gdn.reset_state()
     return gdn, args
 

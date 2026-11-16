@@ -18,7 +18,7 @@ class PLEUserState:
 
     token_context: [B, ngram_size-1] CPU int64 tensor, oldest first.
     conv_history: row-sharded TTNN tensor with local shape
-    [1,1,history_len,C] ROW_MAJOR, or None.
+    [1,1,history_len,C] (TILE fp32 with the tiled PLE conv, else ROW_MAJOR bf16), or None.
     Each DP mesh row maintains independent convolution history.
     """
 

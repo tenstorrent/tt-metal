@@ -31,6 +31,7 @@ first valid_len are real and the rest right padding) and then decodes in lockste
 Each mesh row keeps its own full-length caches (max_seq_len positions).
 """
 
+import time
 from pathlib import Path
 
 import torch
@@ -39,29 +40,38 @@ from loguru import logger
 import ttnn
 from models.demos.blackhole.qwen36.tt.tp_common import tp_mapper
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
+from models.demos.qwen38_flash_next.tt.attention import full_head_tables
 from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecoderLayer
+from models.demos.qwen38_flash_next.tt.gdn import gdn_state_dtype
 from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection, expand_streams
+from models.demos.qwen38_flash_next.tt.moe import MoEConfig
 from models.demos.qwen38_flash_next.tt.ngram_embedding import NGramConfig, Qwen38NGramEmbedding
 from models.demos.qwen38_flash_next.tt.row_split import (
+    ROW_ALIGN,
     RowSplitMesh,
     RowSplitStep,
     budget_fits_rows,
     plan_row_split,
     row_split_fits,
 )
-from models.demos.qwen38_flash_next.tt.slot_attention import PrefillChunk, decode_width
+from models.demos.qwen38_flash_next.tt.run_config import RunConfig, check_async_tp_reduce
+from models.demos.qwen38_flash_next.tt.sampling import CANDIDATES_PER_CHIP
+from models.demos.qwen38_flash_next.tt.slot_attention import PrefillChunk, QSADecodeInputs, decode_width
 from models.demos.qwen38_flash_next.tt.slots import (
     DecodeKeep,
+    DecodePack,
     SlotDecodeInputs,
     SlotPass,
     SlotTable,
     per_chip,
-    per_chip_local,
-    per_chip_positions,
 )
+from models.demos.qwen38_flash_next.tt.sparse_moe import Fabric2dBuffers
 from models.demos.qwen38_flash_next.tt.tp_async_reduce import TPAsyncReducer
 from models.demos.qwen38_flash_next.tt.weight_mapping import check_weight_coverage
 from models.tt_transformers.tt.ccl import TT_CCL
+
+# ensure_warm key of the sampling-candidate programs (one shape: a decode step's logits).
+CANDIDATES_WARM_KEY = ("candidates",)
 
 # GDN prefill runs in chunks of this many tokens.
 PREFILL_CHUNK = 128
@@ -70,6 +80,49 @@ PREFILL_CHUNK = 128
 PREFILL_CHUNK_TOKENS = 2048
 # One user per chip: prompt tokens per user and prefill pass (a mesh row carries its 4 users' chunks side by side).
 SLOT_PREFILL_CHUNK_TOKENS = 1024
+
+
+def prefill_passes(total, prefill_chunk):
+    """The passes of a one-user-per-chip prefill whose longest prompt has `total` tokens: [(start, n)], n tokens per
+    user from position start (prefill_chunk, fewer at the end, a multiple of PREFILL_CHUNK)."""
+    return [
+        (start, min(prefill_chunk, -(-(total - start) // PREFILL_CHUNK) * PREFILL_CHUNK))
+        for start in range(0, total, prefill_chunk)
+    ]
+
+
+def serving_passes(prefill_chunk, max_seq_len):
+    """Every pass (start, n) of prefill_passes for a prompt shorter than max_seq_len: the starts are multiples of
+    prefill_chunk, and a pass of n tokens can be the last one of a prompt that ends inside it."""
+    return [
+        (start, n)
+        for start in range(0, max_seq_len - 1, prefill_chunk)
+        for n in range(PREFILL_CHUNK, prefill_chunk + 1, PREFILL_CHUNK)
+        if start + n - PREFILL_CHUNK < max_seq_len - 1
+    ]
+
+
+def warm_prefill_lengths(prefill_chunk, max_seq_len):
+    """One prompt length per pass length n (a prompt of n - PREFILL_CHUNK + 1 .. n tokens pads to a pass of n), as
+    long as the prompt fits (shorter than max_seq_len); never empty, since max_seq_len is at least PREFILL_CHUNK."""
+    longest = max_seq_len - 1
+    return [
+        min(n, longest) for n in range(PREFILL_CHUNK, prefill_chunk + 1, PREFILL_CHUNK) if n - PREFILL_CHUNK < longest
+    ]
+
+
+def warm_prefill_calls(rows, cols, prefill_chunk, max_seq_len):
+    """prefill_slots calls ({slot: prompt length}, one pass each) that together run every per-user program variant a
+    serving prefill can (Qwen38FlashNextModel._prefill_programs): for each pass length, every column once with all its
+    rows' users taking part and once with only row 0's (the other rows wait), and the columns without a user."""
+    half = max(1, cols // 2)
+    calls = []
+    for length in warm_prefill_lengths(prefill_chunk, max_seq_len):
+        for full in (range(half), range(half, cols)):
+            calls.append({r * cols + c: length for c in range(cols) for r in (range(rows) if c in full else (0,))})
+        calls.append({0: length})  # columns 1 .. cols - 1 without a user
+    return calls
+
 
 # lm_head: bfp8 weights, fp32 accumulation over the hidden dim.
 COMPUTE_LM_HEAD = ttnn.types.BlackholeComputeKernelConfig(
@@ -114,7 +167,7 @@ class Qwen38FlashNextModel:
         multicore_router=None,
         gdn_decode_fused=None,
         slot_users=False,
-        enable_async_tp_reduce=False,
+        enable_async_tp_reduce=None,
     ):
         """checkpoint: Qwen4ExpCheckpoint (lazy safetensors) or StateDictCheckpoint (tests), read through
         .layer(i), .globals() and .ngram_table(). n_layers: the first n decoder layers (all when None).
@@ -125,7 +178,19 @@ class Qwen38FlashNextModel:
         multiple of PREFILL_CHUNK; default PREFILL_CHUNK_TOKENS, SLOT_PREFILL_CHUNK_TOKENS with slot_users).
         slot_users: one user per chip (prefill_slots / decode_slots, tt/slots.py) instead of one per mesh row.
         gdn_decode_fused: GDN decode through the fused gdn_decode op (Qwen38FlashNextDecoderLayer); on by default,
-        False runs the ttnn op chain instead."""
+        False runs the ttnn op chain instead.
+        multicore_router, gdn_decode_fused, enable_async_tp_reduce: None takes the switch of args.run_config
+        (tt/run_config.py, which sets args.moe_multicore_router and args.gdn_decode_fused); log_active_config reports
+        what the built model runs."""
+        run_config = getattr(args, "run_config", None) or RunConfig.from_env()
+        if enable_async_tp_reduce is None:
+            enable_async_tp_reduce = run_config.async_tp_reduce
+        enable_async_tp_reduce = check_async_tp_reduce(slot_users, enable_async_tp_reduce)
+        # The row-split prefill's most tokens per row and step: prefill_chunk when given, else PREFILL_CHUNK_TOKENS in
+        # both layouts (its time follows the number of steps, so the one-user-per-chip default of 1024 would cost more).
+        self.split_chunk = PREFILL_CHUNK_TOKENS if prefill_chunk is None else prefill_chunk
+        # The row-split prefill's scan needs the fp32 GDN state; with bf16 (QWEN35_GDN_STATE_BF16) split_fits is False.
+        self.split_state_fp32 = gdn_state_dtype() == ttnn.float32
         if prefill_chunk is None:
             prefill_chunk = SLOT_PREFILL_CHUNK_TOKENS if slot_users else PREFILL_CHUNK_TOKENS
         assert prefill_chunk > 0 and prefill_chunk % PREFILL_CHUNK == 0, f"prefill_chunk {prefill_chunk}"
@@ -158,6 +223,18 @@ class Qwen38FlashNextModel:
             cache_file_name=cache("tok_embeddings.weight.hshard"),
         )
 
+        # A prefill pass holds prefill_chunk tokens of each of the row's users side by side.
+        max_tokens_per_row = prefill_chunk * (self.cols if slot_users else 1)
+        # One set of fabric-2D dispatch / combine buffers for every MoE layer (None unless they take that path). It lives
+        # as long as the model and is never freed before the mesh closes, so no captured trace can outlive it
+        # (Fabric2dBuffers.deallocate states the order for anyone who frees a set).
+        has_moe = any(args.is_moe_layer(i) for i in layers)
+        self.fabric2d_buffers = (
+            Fabric2dBuffers.for_config(mesh, MoEConfig.from_args(args, sparse_max_tokens=max_tokens_per_row))
+            if has_moe
+            else None
+        )
+
         text_cfg = args.hf_config.get_text_config() if text_config is None else text_config
         self.layers = []
         for i in layers:
@@ -179,9 +256,17 @@ class Qwen38FlashNextModel:
                     gdn_decode_fused=gdn_decode_fused,
                     slot_users=self.cols if slot_users else None,
                     async_tp_reducer=self.async_tp_reducer,
+                    max_tokens_per_row=max_tokens_per_row,
+                    fabric2d_buffers=self.fabric2d_buffers,
                 )
             )
         self.has_attention = any(not layer.is_linear for layer in self.layers)
+        # Every attention layer is built with the same AttentionOpts; the model builds their RoPE tables.
+        # (The one-user-per-chip attention, Qwen38SlotAttention, keeps the partial RoPE: full_head_rope is off in its
+        # opts, so no full-head tables are built for it.)
+        self.attention_opts = next(
+            (getattr(layer.attention, "opts", None) for layer in self.layers if not layer.is_linear), None
+        )
 
         self.mixer = HyperConnection(
             mesh,
@@ -211,13 +296,15 @@ class Qwen38FlashNextModel:
         # Set False for synchronous baseline measurements and debugging.
         self.enable_ngram_overlap = True
         self.slots = SlotTable(self.rows, self.cols) if slot_users else None
-        # Traced decode (tt/slot_trace.py): the shapes run so far, and the trace set whose traces must be released
-        # before a shape that has never run (see ensure_warm).
+        # Traced decode (tt/slot_trace.py): the program variants run so far (ensure_warm), and the decode traces, while
+        # which no variant that has never run may run.
         self.decode_trace = None
         self._warm_shapes = set()
-        # Tests set this: a program compiled while a decode trace exists (a warm key missing) raises instead of
-        # being reported and repaired by releasing the traces.
-        self.strict_warm_keys = False
+        # A decode step looks its RoPE rows up in this table on device (decode_slots_device). Allocated here: a tensor
+        # allocated after a trace capture may sit where the trace keeps its temporaries.
+        self._rope_table = args.rope_tables.device_table(mesh) if slot_users else None
+        self._decode_pack = None  # DecodePack of the decode inputs (decode_pack)
+        self._token_pack = None  # DecodePack of the decode inputs that depend on the tokens (token_pack)
         self._row_split = None  # RowSplitMesh, built on the first prefill_row_split
 
     def reset_state(self):
@@ -233,13 +320,14 @@ class Qwen38FlashNextModel:
         if tokens.numel() and (tokens.min() < 0 or tokens.max() >= vocab):
             raise ValueError(f"{what}: token ids must be in [0, {vocab}), got [{tokens.min()}, {tokens.max()}]")
 
-    def _token_ids(self, tokens):
-        """Host token ids [rows, N] -> device uint32 [1, N] per mesh row (row r's ids on mesh row r)."""
+    def _token_ids(self, tokens, on_device=True):
+        """Host token ids [rows, N] -> device uint32 [1, N] per mesh row (row r's ids on mesh row r); on_device=False:
+        the same tensor left on the host (to write into an existing device tensor)."""
         return ttnn.from_torch(
             tokens.to(torch.int32),
             dtype=ttnn.uint32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=self.mesh,
+            device=self.mesh if on_device else None,
             mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, None)),
         )
 
@@ -274,12 +362,115 @@ class Qwen38FlashNextModel:
         ttnn.deallocate(x)
         return logits
 
+    def _greedy_device(self, logits):
+        """Device logits (_logits_device) -> each chip's best candidate per user of its row, over its vocab part:
+        (index in the part [1, 1, cols, 1] uint32, value [1, 1, cols, 1] fp32). Device ops only (a decode trace
+        captures them); _greedy_host picks among the row's chips. The caller keeps logits and owns the outputs."""
+        idx = ttnn.argmax(logits, dim=-1, keepdim=True)  # first index of the part's maximum
+        # The logit at that index, gathered (a copy, so the exact fp32 value: a max reduction rounds its inputs).
+        idx_tile = ttnn.to_layout(idx, ttnn.TILE_LAYOUT)
+        val = ttnn.gather(logits, dim=-1, index=idx_tile)
+        if idx_tile is not idx:
+            ttnn.deallocate(idx_tile)
+        return idx, val
+
+    def _greedy_host(self, idx, val):
+        """_greedy_device's candidates -> greedy token ids [rows, cols] (long): per user the highest value over its row's
+        chips, the lowest vocabulary index among equal maxima, so the same ids as torch.argmax of the full logits.
+        Reads back 2 values per user and chip instead of the vocabulary."""
+        cols = self.cols
+        compose = ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 3))
+        # [rows, 1, users, chips]: user u of row r, the candidate of the row's chip c (vocab part c)
+        idx_h = ttnn.to_torch(idx, mesh_composer=compose).reshape(self.rows, cols, cols).long()
+        val_h = ttnn.to_torch(val, mesh_composer=compose).reshape(self.rows, cols, cols).float()
+        ids = idx_h + torch.arange(cols) * (self.vocab // cols)  # global vocabulary index
+        best = val_h.max(dim=-1, keepdim=True).values
+        return torch.where(val_h == best, ids, torch.iinfo(torch.long).max).min(dim=-1).values
+
+    def _candidates_device(self, logits):
+        """Device logits (_logits_device) -> each chip's CANDIDATES_PER_CHIP best logits per user of its row, over its
+        vocab part (tt/sampling.py): (index in the part [1, 1, cols, K] uint32, exact fp32 value [1, 1, cols, K]).
+        ttnn.topk takes bf16 only, so it picks the positions (stable: lowest index among equal values) on a bf16 copy
+        padded with -inf to a power of two, and the fp32 logits are gathered there. Device ops only (a decode trace
+        captures them). The caller keeps logits and owns the outputs."""
+        x = ttnn.typecast(logits, ttnn.bfloat16)
+        width = x.shape[-1]
+        padded = 1 << (width - 1).bit_length()
+        if padded != width:
+            xp = ttnn.pad(x, ((0, 0), (0, 0), (0, 0), (0, padded - width)), value=float("-inf"))
+            ttnn.deallocate(x)
+            x = xp
+        top_val, idx = ttnn.topk(x, CANDIDATES_PER_CHIP, dim=-1, largest=True, sorted=True, stable=True)
+        ttnn.deallocate(x)
+        ttnn.deallocate(top_val)
+        if idx.dtype != ttnn.uint32:
+            idx32 = ttnn.typecast(idx, ttnn.uint32)
+            ttnn.deallocate(idx)
+            idx = idx32
+        val = ttnn.gather(logits, dim=-1, index=idx)
+        return idx, val
+
+    def sampling_candidates(self, logits):
+        """A decode step's sampling candidates, computed on demand from its device logits (outside the decode trace,
+        so greedy-only steps do not pay the top-k) -> _candidates_host's (global ids, fp32 values). Their programs
+        are compiled in the decode traces' warm-up (warm_sampling_candidates), so this never compiles between trace
+        replays; in an eager session the first call compiles them (with traces captured and no warm-up, ensure_warm
+        raises)."""
+        keys = self.ensure_warm({CANDIDATES_WARM_KEY})
+        programs = self._program_count()
+        idx, val = self._candidates_device(logits)
+        self._check_no_new_programs(programs, "sampling candidates")
+        self._mark_warm(keys)
+        try:
+            return self._candidates_host(idx, val)
+        finally:
+            ttnn.deallocate(idx)
+            ttnn.deallocate(val)
+
+    def warm_sampling_candidates(self, logits):
+        """Compile the sampling-candidate programs on these logits (a decode trace's warm-up, before its capture)."""
+        keys = self.ensure_warm({CANDIDATES_WARM_KEY})
+        for t in self._candidates_device(logits):
+            ttnn.deallocate(t)
+        self._mark_warm(keys)
+
+    def _candidates_host(self, idx, val):
+        """_candidates_device's outputs -> (global vocabulary ids [rows, cols, chips, K] long, fp32 values [rows, cols,
+        chips, K]): user (r, c), the K candidates of each chip of row r. Reads 2 x K values per user and chip."""
+        cols = self.cols
+        compose = ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 3))
+        k = CANDIDATES_PER_CHIP
+        # per chip [1, 1, users, K] -> [rows, 1, users, chips * K] -> [rows, users, chips, K]
+        idx_h = ttnn.to_torch(idx, mesh_composer=compose).reshape(self.rows, cols, cols, k).long()
+        val_h = ttnn.to_torch(val, mesh_composer=compose).reshape(self.rows, cols, cols, k).float()
+        ids = idx_h + (torch.arange(cols) * (self.vocab // cols)).reshape(1, 1, cols, 1)
+        return ids, val_h
+
     def _logits_host(self, logits):
         """Device logits (_logits_device) -> host [rows, N, vocab] (fp32). The caller keeps the device tensor."""
+        return self._logits_compose(self._logits_read(logits))
+
+    def _logits_read(self, logits):
+        """The read-back half of _logits_host: device logits -> the per-chip host tensors (waits for the device)."""
+        return ttnn.from_device(logits)
+
+    def _logits_compose(self, logits):
+        """The host half of _logits_host: per-chip host logits -> [rows, N, vocab] fp32 torch."""
         out = ttnn.to_torch(
             logits, mesh_composer=ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 3))
         )
         return out.reshape(self.rows, -1, self.vocab).float()
+
+    def _full_head_tables(self, rope, decode=False):
+        """The attention layers' full-head RoPE tables, built once per step for all of them (AttentionOpts.full_head_rope)
+        -> {"cos_full", "sin_full"}, or {} when the attention keeps the partial RoPE."""
+        if self.attention_opts is None or not self.attention_opts.full_head_rope:
+            return {}
+        heads = self.args.n_local_heads if decode else None
+        cos_full, sin_full = full_head_tables(
+            self.mesh, rope["cos"], rope["sin"], self.args.head_dim, decode_heads=heads
+        )
+        return {"cos_full": cos_full, "sin_full": sin_full}
 
     def _run_layers(
         self,
@@ -455,7 +646,7 @@ class Qwen38FlashNextModel:
             rope = precomputed_rope
         elif self.has_attention:
             rope["cos"], rope["sin"] = self.args.rope_tables.prefill(self.mesh, tokens.shape[1], start=start)
-
+            rope.update(self._full_head_tables(rope))
         try:
             print("TRACE_DEBUG: before embedding/layers", flush=True)
             return self._run_layers(
@@ -529,15 +720,28 @@ class Qwen38FlashNextModel:
         attention = [layer.attention for layer in self.layers if not layer.is_linear]
         return attention[0].indexer.cfg.budget if attention else None
 
+    def row_split_unsupported(self):
+        """Why the row-split prefill can never run on this model, whatever the prompt: 'bf16_gdn_state' (its scan needs
+        the fp32 GDN state) or 'qsa_budget' (the budget is not a multiple of rows * 128 tokens); None when it can, for a
+        prompt that fits (split_fits)."""
+        if not self.split_state_fp32:
+            return "bf16_gdn_state"
+        budget = self._qsa_budget()
+        if budget is not None and not budget_fits_rows(budget, self.rows):
+            return "qsa_budget"
+        return None
+
     def split_fits(self, n):
-        """Whether an n-token prompt can take the row-split prefill (row_split.row_split_fits): the QSA budget is a
-        multiple of rows * 128 tokens, and the last step, padded to rows * 128-token chunks, ends inside max_seq_len.
-        Otherwise prefill_one_prompt takes the copied prefill."""
-        return row_split_fits(n, self.rows, self.prefill_chunk, self.args.max_seq_len, dense_limit=self._qsa_budget())
+        """Whether an n-token prompt can take the row-split prefill (row_split.row_split_fits): the GDN state is fp32,
+        the QSA budget is a multiple of rows * 128 tokens, and the last step, padded to rows * 128-token chunks, ends
+        inside max_seq_len. Otherwise prefill_one_prompt takes the copied prefill, and the vLLM class prefill_slots."""
+        return self.split_state_fp32 and row_split_fits(
+            n, self.rows, self.split_chunk, self.args.max_seq_len, dense_limit=self._qsa_budget()
+        )
 
     def _row_split_plan(self, n):
         """The row-split steps of an n-token prompt (row_split.plan_row_split with this model's QSA budget)."""
-        return plan_row_split(n, self.rows, self.prefill_chunk, dense_limit=self._qsa_budget())
+        return plan_row_split(n, self.rows, self.split_chunk, dense_limit=self._qsa_budget())
 
     def prefill_copied(self, tokens):
         """Prefill ONE prompt with a copy on every mesh row (prefill(), right-padded to a multiple of PREFILL_CHUNK)
@@ -573,29 +777,145 @@ class Qwen38FlashNextModel:
             end <= self.args.max_seq_len
         ), f"row-split prefill to {end} positions > max_seq_len {self.args.max_seq_len}"
         assert n < self.args.max_seq_len, f"prompt length {n} >= max_seq_len {self.args.max_seq_len}"
-        if self._row_split is None:
-            self._row_split = RowSplitMesh(self.mesh)
         self.reset_state()
-        logits = None
-        for i, plan in enumerate(steps):
-            step = RowSplitStep(self._row_split, plan, n, is_first=i == 0, is_last=i == len(steps) - 1, tokens=tokens)
-            try:
-                h = self._prefill_split_step(step)
-                if step.is_last:
-                    v = step.last_valid
-                    last = ttnn.slice(h, (0, 0, v - 1, 0), (1, 1, v, h.shape[-1]))
-                    ttnn.deallocate(h)
-                    logits = self._logits(last)[step.last_row, -1]  # [rows, 1, vocab] -> the last token's row
-                    ttnn.deallocate(last)
-                else:
-                    ttnn.deallocate(h)
-            finally:
-                step.close()
+        logits = self._run_row_split(tokens, steps)
         self.position = n
         return logits
 
-    def _prefill_split_step(self, step):
-        """One row-split step through every layer -> residual [1, 1, C, 4H] (row r: its chunk)."""
+    def prefill_slot_split(self, slot, tokens):
+        """Prefill ONE new user into `slot` (one user per chip, tt/slots.py) with the row split: every mesh row
+        computes 1/rows of the prompt (as prefill_row_split), and the user's state ends in its slot (the KV and QSA
+        caches of its chip, its GDN state, PLE conv history and n-gram context), so decode_slots continues it.
+        tokens: host ids [n] -> host logits [vocab] of the prompt's last token.
+
+        The split runs on every chip: it overwrites every chip's attention caches and the GDN / PLE state of the user's
+        column on every mesh row. So no other slot may be in use: a live user in another slot is refused (ValueError,
+        before any state changes); free the slots of finished users first (Qwen38FlashNextForCausalLM frees the slots
+        vLLM no longer holds). A live user in `slot` itself is replaced."""
+        table = self.slots
+        assert table is not None, "prefill_slot_split needs slot_users=True"
+        tokens = torch.as_tensor(tokens, dtype=torch.long).reshape(-1)
+        self._check_tokens(tokens, f"prefill_slot_split slot {slot}")
+        n = tokens.numel()
+        assert 0 < n < self.args.max_seq_len, f"slot {slot}: prompt of {n} tokens"
+        # Before any state changes: a prompt the split cannot take must leave every slot as it was.
+        if not self.split_fits(n):
+            raise ValueError(
+                f"slot {slot}: a {n}-token prompt cannot take the row split (split_fits); use prefill_slots"
+            )
+        in_use = [s for s in range(table.n_slots) if s != slot and bool(table.live[table.chip(s)])]
+        if in_use:
+            raise ValueError(
+                f"slot {slot}: the row split overwrites every chip's state, but slots {in_use} hold live users; free "
+                f"them first"
+            )
+        steps = self._row_split_plan(n)
+        r, c = table.chip(slot)
+        # Before anything of the prefill runs (begin_slot_split included).
+        keys = self.ensure_warm(self._split_programs(steps, n, c))
+        programs = self._program_count()
+        table.start([slot])
+        begun = []
+        try:
+            for layer in self.layers:
+                begun.append(layer)
+                layer.begin_slot_split(c)
+            logits = self._run_row_split(tokens, steps)
+        except BaseException:
+            # The original error is the one raised; a cleanup failure is only logged. The slot never holds a user.
+            for err in self._end_slot_split(begun, c, completed=False):
+                logger.error(f"prefill_slot_split slot {slot}: cleanup after the failed split also failed: {err!r}")
+            table.free(slot)
+            raise
+        errors = self._end_slot_split(begun, c, completed=True)
+        if errors:
+            table.free(slot)
+            raise errors[0]
+        table.position[r, c] = n
+        self._mark_warm(keys)
+        self._check_no_new_programs(programs, "prefill_slot_split")
+        return logits
+
+    @staticmethod
+    def _end_slot_split(layers, c, completed):
+        """end_slot_split on every layer, each on its own (one failing does not stop the others) -> their errors."""
+        errors = []
+        for layer in layers:
+            try:
+                layer.end_slot_split(c, completed=completed)
+            except Exception as err:  # noqa: BLE001 - collected, raised or logged by the caller
+                errors.append(err)
+        return errors
+
+    def _split_programs(self, steps, n, c):
+        """Warm keys (ensure_warm) of a prefill_slot_split: the slot hooks differ by the column; a step's ops by its
+        tokens per row, whether it is the first or the last, and its QSA indexer shape (dense, or sparse over a power of
+        two of block columns: SlotQSAIndexer.split_shape). Not by where the step starts (the KV rows are written at a
+        device position) nor where the prompt ends (the last token's row, GDN conv window and PLE history are picked by
+        one-hot inputs), so a prompt of a length never seen runs no new program."""
+        return {("split_slot", c)} | {key for key, _ in self._split_step_keys(steps)}
+
+    def _split_step_keys(self, steps):
+        """[(warm key, step index)] of the steps of a row-split plan (_split_programs)."""
+        indexer = self._indexer()
+        out = []
+        for i, plan in enumerate(steps):
+            qsa = indexer.split_shape(plan) if indexer is not None else None
+            out.append((("split", plan.chunk, i == 0, i == len(steps) - 1, qsa), i))
+        return out
+
+    def serving_split_keys(self):
+        """The warm keys of every prefill_slot_split serving can make -> {key: (prompt length, step index)}, one prompt
+        whose plan has a step of that key (its last step padded: the padded step runs a superset of the ops). A plan
+        only changes where the prompt crosses a multiple of rows * ROW_ALIGN tokens, so one length per such span covers
+        every plan. Empty when the split does not fit this model (split_fits)."""
+        span = self.rows * ROW_ALIGN
+        keys = {}
+        for n in range(1, self.args.max_seq_len, span):
+            if not self.split_fits(n):
+                continue
+            for key, i in self._split_step_keys(self._row_split_plan(n)):
+                keys.setdefault(key, (n, i))
+        return keys
+
+    def _run_row_split(self, tokens, steps):
+        """The steps of a row-split prefill of tokens [n] from a fresh state -> host logits [vocab] of the last token."""
+        n = tokens.numel()
+        if self._row_split is None:
+            self._row_split = RowSplitMesh(self.mesh)
+        logits = None
+        try:
+            for i, plan in enumerate(steps):
+                step = RowSplitStep(
+                    self._row_split, plan, n, is_first=i == 0, is_last=i == len(steps) - 1, tokens=tokens
+                )
+                try:
+                    h = self._prefill_split_step(step)
+                    if step.is_last:
+                        last = self._split_last_token(h, step)
+                        ttnn.deallocate(h)
+                        logits = self._logits(last)[step.last_row, -1]  # [rows, 1, vocab] -> the last token's row
+                        ttnn.deallocate(last)
+                    else:
+                        ttnn.deallocate(h)
+                finally:
+                    step.close()
+        finally:
+            # As prefill_slots: a decode trace replayed after the split may overwrite what the indexers keep.
+            _free_prefill_caches([layer.attention for layer in self.layers if not layer.is_linear])
+        return logits
+
+    @staticmethod
+    def _split_last_token(h, step):
+        """The residual row of each mesh row's token last_valid - 1 (on the row holding it, the prompt's last token):
+        h [1, 1, C, 4H] -> [1, 1, 1, 4H], picked by a one-hot input rather than slice bounds, so the program is the same
+        wherever the prompt ends."""
+        sel = step.window_select(1, h.shape[-2], step.last_valid - 1)
+        return RowSplitMesh.select_rows(sel, h)
+
+    def _prefill_split_step(self, step, n_layers=None):
+        """One row-split step through every layer (the first n_layers: warm-up) -> residual [1, 1, C, 4H] (row r: its
+        chunk)."""
         row_ids = step.row_ids()
         rope = {}
         if self.has_attention:
@@ -603,9 +923,10 @@ class Qwen38FlashNextModel:
             shape = (self.rows, 1, step.chunk, self.args.rope_tables.dim)
             rope["cos"] = self._row_split.put_rows(cos.reshape(shape), ttnn.bfloat16)
             rope["sin"] = self._row_split.put_rows(sin.reshape(shape), ttnn.bfloat16)
+            rope.update(self._full_head_tables(rope))  # once per step for every attention layer
         try:
             h = self._embed(row_ids)
-            for layer in self.layers:
+            for layer in self.layers[:n_layers]:
                 out = layer.forward(
                     h,
                     mode="prefill",
@@ -639,6 +960,7 @@ class Qwen38FlashNextModel:
         if self.has_attention:
             pos = torch.tensor([position], dtype=torch.int32)
             rope["cos"], rope["sin"] = self.args.rope_tables.decode(self.mesh, pos)
+            rope.update(self._full_head_tables(rope, decode=True))
             rope["position_tensor"] = ttnn.from_torch(
                 pos, dtype=ttnn.int32, device=self.mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh)
             )
@@ -673,12 +995,9 @@ class Qwen38FlashNextModel:
         total = int(lengths.max())
         logits = {}
         every = {s: [] for s in prompts}
-        passes = [
-            (start, min(self.prefill_chunk, -(-(total - start) // PREFILL_CHUNK) * PREFILL_CHUNK))
-            for start in range(0, total, self.prefill_chunk)
-        ]
+        passes = prefill_passes(total, self.prefill_chunk)
         # Before anything of the prefill runs (restart_users included).
-        self.ensure_warm(self._prefill_programs(passes, lengths, new, all_logits))
+        keys = self.ensure_warm(self._prefill_programs(passes, lengths, new, all_logits))
         programs = self._program_count()
         table.start(prompts)
         for layer in self.layers:
@@ -717,6 +1036,7 @@ class Qwen38FlashNextModel:
         finally:
             _free_prefill_caches(attention)
         table.position[new] = lengths[new]
+        self._mark_warm(keys)
         self._check_no_new_programs(programs, "prefill_slots")
         if all_logits:
             return {s: torch.cat(parts) for s, parts in every.items()}
@@ -726,14 +1046,18 @@ class Qwen38FlashNextModel:
         """Warm keys (ensure_warm) of every program variant a prefill_slots call runs. The per-user ops of the GDN and
         the PLE (state slices and writes of user c, the per-row masks of a chunk of n tokens, the waiting rows' conv
         window) differ by column, chunk length and whether a row of the column waits; the attention, MoE and
-        hyper-connections only by (start, n); the logits by n and whether a prompt ends in the pass."""
+        hyper-connections only by n; the QSA indexer by the start too (SlotQSAIndexer.prefill_shape); the logits by n and
+        whether a prompt ends in the pass."""
         # Restarting a column's PLE clears its users' conv history, which exists only after the column's first prefill
         # (one tensor per row when the row's users are batched): the first restart runs other programs.
         keys = {("restart", c, self._ple_history_kept(c)) for c in range(self.cols) if new[:, c].any()}
+        indexer = self._indexer()
         for start, n in passes:
             valid = (lengths - start).clamp(0, n) * new
             ends = new & (lengths > start) & (lengths <= start + n)
-            keys.add(("prefill", start, n))
+            keys.add(("prefill", n))
+            if indexer is not None:
+                keys.add(indexer.prefill_shape(start, n))
             for c in range(self.cols):
                 if valid[:, c].any():
                     keys.add(("prefill_user", c, n, bool((valid[:, c] == 0).any())))
@@ -761,21 +1085,15 @@ class Qwen38FlashNextModel:
 
     def _check_no_new_programs(self, before, what):
         """Safety net for ensure_warm: a call that compiled programs while a decode trace exists missed a variant in
-        its warm keys. Release the traces (no replay after the new programs) and report it."""
+        its warm keys (the next replay could wedge the device's fetch queue). Fails loudly."""
         after = self._program_count()
         if before is None or after is None or after == before:
             return
         if self.decode_trace is not None and self.decode_trace.traces:
-            if self.strict_warm_keys:
-                raise AssertionError(
-                    f"{what} compiled {after - before} new program(s) while a decode trace existed: a warm key is "
-                    "missing (Qwen38FlashNextModel.ensure_warm)"
-                )
-            logger.warning(
+            raise AssertionError(
                 f"{what} compiled {after - before} new program(s) while a decode trace existed: a warm key is "
-                "missing (Qwen38FlashNextModel.ensure_warm); releasing the traces"
+                "missing (Qwen38FlashNextModel.ensure_warm)"
             )
-            self.decode_trace.release()
 
     def _collect_all_logits(self, h, valid, n, every):
         """The logits of every valid token of the pass: segment c of each mesh row, column by column."""
@@ -794,110 +1112,455 @@ class Qwen38FlashNextModel:
 
     def ensure_warm(self, shapes):
         """Before running ops of these program variants (prefill_slots: _prefill_programs; decode: {("decode",
-        width)}): if one of them has never run while a decode trace exists, release the traces first (they are
-        captured again on the next traced step). Compiling and running new programs between trace replays wedges the
-        device's fetch queue (the hang upstream Gemma-4 avoids by warming its prefill buckets before any decode trace,
-        GH #49083). The keys must cover every Python branch that picks different ops or shapes;
-        _check_no_new_programs reports one that does not."""
-        new = set(shapes) - self._warm_shapes
+        width)}): none of them may be new while a decode trace exists. Compiling and running new programs between trace
+        replays wedges the device's fetch queue (the hang upstream Gemma-4 avoids by warming its prefill buckets before
+        any decode trace, GH #49083), and the traces are never released while serving, so every variant runs before the
+        first capture (warm_up_prefill, SlotDecodeTrace.capture_all); a variant they miss fails here, before it runs.
+        The keys must cover every Python branch that picks different ops or shapes; _check_no_new_programs reports
+        one that does not. Only checks: the caller marks the keys warm (_mark_warm) once its ops have run, so a call
+        that fails part way leaves them unwarmed and a retry (of the warm-up too) runs them again. -> the keys."""
+        shapes = set(shapes)
+        new = shapes - self._warm_shapes
         if new and self.decode_trace is not None and self.decode_trace.traces:
-            logger.info(f"decode traces released before {len(new)} new program variant(s), e.g. {sorted(new)[:2]}")
-            self.decode_trace.release()
+            raise RuntimeError(
+                f"{len(new)} program variant(s) never ran before the decode traces were captured, e.g. "
+                f"{sorted(map(repr, new))[:3]}: the warm-up (Qwen38FlashNextModel.warm_up_prefill before "
+                "SlotDecodeTrace.capture_all) misses them"
+            )
+        return shapes
+
+    def _mark_warm(self, shapes):
+        """These program variants have run (after the call that ensure_warm checked them for succeeded)."""
         self._warm_shapes |= set(shapes)
 
-    def decode_slots(self, tokens, active):
+    def _indexer(self):
+        """The QSA indexer of the first attention layer, its caches allocated (its prefill_shape and the decode widths
+        are the same for every attention layer), or None without attention layers."""
+        for layer in self.layers:
+            if not layer.is_linear:
+                layer.attention.reset_state()  # allocates the caches on first use
+                return layer.attention.indexer
+        return None
+
+    def serving_prefill_keys(self):
+        """The warm keys (_prefill_programs) of every prefill_slots call serving can make: any prompts shorter than
+        max_seq_len in any slots, once every column has had a user (all_logits, a test-only option, is not served);
+        and of every prefill_slot_split (serving_split_keys, the slot hooks of every column)."""
+        lengths = sorted(
+            {
+                -(-n // PREFILL_CHUNK) * PREFILL_CHUNK
+                for n in warm_prefill_lengths(self.prefill_chunk, self.args.max_seq_len)
+            }
+        )
+        waits = (False, True) if self.rows > 1 else (False,)
+        keys = {("restart", c, True) for c in range(self.cols)}
+        for n in lengths:
+            keys |= {("prefill", n), ("last_logits", n)}
+            keys |= {("prefill_user", c, n, w) for c in range(self.cols) for w in waits}
+            if self.cols > 1:
+                keys.add(("idle_user", n))
+        indexer = self._indexer()
+        if indexer is not None:
+            keys |= {indexer.prefill_shape(s, n) for s, n in serving_passes(self.prefill_chunk, self.args.max_seq_len)}
+        split = self.serving_split_keys()
+        if split:  # the row split of a single request (Qwen38FlashNextForCausalLM.use_row_split), into any column
+            keys |= set(split) | {("split_slot", c) for c in range(self.cols)}
+        return keys
+
+    def warm_up_prefill(self):
+        """Run every program variant a serving prefill can (serving_prefill_keys) before any decode trace is captured,
+        so that no prefill in between replays compiles a program (ensure_warm). Per-user variants: dummy prefills of
+        one pass per length (warm_prefill_calls); the QSA indexer's variants of the later chunks of long prompts: one
+        pass of the layers up to the first attention layer per variant (_warm_qsa_pass) instead of the whole prompt.
+        Row split (prefill_slot_split, a single request): a one-step split into every column (the slot hooks), then one
+        pass per step variant (_warm_split_step). Runs before any user (it prefills slots and frees them again).
+        -> {"prefill_calls", "qsa_passes", "split_passes", "seconds"}"""
+        table = self.slots
+        assert table is not None, "warm_up_prefill needs slot_users=True"
+        assert not table.live.any(), "warm_up_prefill runs before any user: it prefills dummy prompts into the slots"
+        assert self.decode_trace is None or not self.decode_trace.traces, "warm_up_prefill runs before any capture"
+        t0 = time.perf_counter()
+        calls = warm_prefill_calls(self.rows, self.cols, self.prefill_chunk, self.args.max_seq_len)
+        qsa = {}  # QSA variant -> the first pass that runs it
+        indexer = self._indexer()
+        if indexer is not None:
+            for start, n in serving_passes(self.prefill_chunk, self.args.max_seq_len):
+                qsa.setdefault(indexer.prefill_shape(start, n), (start, n))
+        attention = [layer.attention for layer in self.layers if not layer.is_linear]
+        runs = split_runs = 0
+        try:
+            for prompts in calls:
+                self.prefill_slots({s: torch.zeros(n, dtype=torch.long) for s, n in prompts.items()})
+                table.live[:] = False
+            for key, (start, n) in qsa.items():
+                if key in self._warm_shapes:
+                    continue
+                self.ensure_warm({key})
+                try:
+                    self._warm_qsa_pass(start, n)
+                finally:
+                    _free_prefill_caches(attention)
+                self._mark_warm({key})  # only once its pass has run: a failed pass runs again on a retry
+                runs += 1
+            split = self.serving_split_keys()
+            if split:
+                for c in range(self.cols):  # the slot hooks of every column, with a whole one-step split
+                    if ("split_slot", c) not in self._warm_shapes:
+                        self.prefill_slot_split(c, torch.zeros(1, dtype=torch.long))
+                        table.live[:] = False
+                        split_runs += 1
+            for key, (n, i) in split.items():
+                if key in self._warm_shapes:
+                    continue
+                self.ensure_warm({key})
+                self._warm_split_step(n, i)
+                self._mark_warm({key})
+                split_runs += 1
+        finally:
+            table.live[:] = False  # the dummy users, also when a pass fails
+        missing = self.serving_prefill_keys() - self._warm_shapes
+        if missing:
+            raise AssertionError(
+                f"warm_up_prefill missed {len(missing)} variant(s), e.g. {sorted(map(repr, missing))[:3]}"
+            )
+        out = {
+            "prefill_calls": len(calls),
+            "qsa_passes": runs,
+            "split_passes": split_runs,
+            "seconds": time.perf_counter() - t0,
+        }
+        logger.info(
+            f"prefill warm-up: {out['prefill_calls']} prefills, {runs} QSA chunk variants, {split_runs} row-split "
+            f"variants, {out['seconds']:.1f} s"
+        )
+        return out
+
+    def _warm_layer_count(self):
+        """The first layers that hold every kind of layer (GDN or attention, with or without PLE): the layers share
+        their programs by kind, so a warm-up pass runs only these."""
+        firsts = {}
+        for i, layer in enumerate(self.layers):
+            firsts.setdefault((layer.is_linear, layer.ple is not None), i)
+        return max(firsts.values()) + 1
+
+    def _warm_split_step(self, n, i):
+        """Step i of the row-split plan of an n-token prompt (serving_split_keys) on the first layers that hold every
+        layer kind (_warm_layer_count), after the plan's first step (which sets the carries a later step continues
+        from) instead of every step before it; the last step's last-token pick and logits too. Pad tokens, column 0:
+        it writes that column's state and every chip's caches, warm-up only."""
+        steps = self._row_split_plan(n)
+        if self._row_split is None:
+            self._row_split = RowSplitMesh(self.mesh)
+        layers = self.layers[: self._warm_layer_count()]
+        tokens = torch.zeros(n, dtype=torch.long)
+        begun = []
+        try:
+            for layer in layers:
+                begun.append(layer)
+                layer.begin_slot_split(0)
+            for j in sorted({0, i}):
+                plan = steps[j]
+                for layer in layers:  # the indexers continue from the step's start (the steps between are skipped)
+                    if not layer.is_linear:
+                        layer.attention.indexer._pos = plan.start
+                step = RowSplitStep(
+                    self._row_split, plan, n, is_first=j == 0, is_last=j == len(steps) - 1, tokens=tokens
+                )
+                try:
+                    h = self._prefill_split_step(step, len(layers))
+                    if step.is_last:
+                        last = self._split_last_token(h, step)
+                        ttnn.deallocate(h)
+                        self._logits(last)
+                        h = last
+                    ttnn.deallocate(h)
+                finally:
+                    step.close()
+        finally:
+            for err in self._end_slot_split(begun, 0, completed=False):
+                logger.error(f"row-split warm-up: cleanup failed: {err!r}")
+            _free_prefill_caches([layer.attention for layer in self.layers if not layer.is_linear])
+
+    def _warm_qsa_pass(self, start, n):
+        """The layers up to the first attention layer on a pass of n tokens from start, with one user (slot 0) taking
+        part: runs the QSA indexer's program variant of that chunk (SlotQSAIndexer.prefill_shape) without a prefill of
+        everything before it. Every other op of the pass is one of the per-user variants warm_prefill_calls runs. It
+        writes slot 0's state: warm-up only."""
+        last = next(i for i, layer in enumerate(self.layers) if not layer.is_linear)
+        ratio = self.layers[last].attention.indexer.cfg.compress_ratio
+        valid = torch.zeros(self.rows, self.cols, dtype=torch.long)
+        valid[0, 0] = n
+        ids = torch.zeros(self.rows, self.cols, n, dtype=torch.long)
+        chunk = PrefillChunk.build(self.mesh, start, n, valid, torch.zeros_like(valid, dtype=torch.bool), ratio)
+        cos, sin = self.args.rope_tables.prefill(self.mesh, n, start=start)
+        try:
+            h = self._run_slot_layers(SlotPass("prefill", ids, valid, cos=cos, sin=sin, chunk=chunk), last + 1)
+            ttnn.deallocate(h)
+        finally:
+            chunk.free()
+            ttnn.deallocate(cos)
+            ttnn.deallocate(sin)
+
+    def decode_widths(self):
+        """Every QSA width (decode_width) a decode step can take up to max_seq_len, narrowest first: one decode trace
+        each. [0] without attention layers."""
+        indexer = self._indexer()
+        if indexer is None:
+            return [0]
+        c = indexer.cfg
+        longest = self.args.max_seq_len // c.compress_ratio  # complete blocks at position max_seq_len - 1
+        counts = {0, longest} | {1 << k for k in range(longest.bit_length()) if 1 << k <= longest}
+        return sorted({decode_width(n, c.block_topk, indexer._block_cache.shape[-2]) for n in counts})
+
+    def decode_slots(self, tokens, active, greedy=False):
         """One decode step of every active slot at its own position. tokens int [rows, cols] (each slot's token at
         its position), active bool [rows, cols] (live slots taking a step; the others compute but write nothing)
-        -> logits [rows, cols, vocab] (inactive slots: unused)."""
+        -> logits [rows, cols, vocab] (inactive slots: unused); greedy: the greedy token ids [rows, cols] instead,
+        picked on device (_greedy_device), without reading the logits back."""
+        outputs = self.decode_slots_outputs(tokens, active)
+        try:
+            return outputs.greedy() if greedy else outputs.logits()
+        finally:
+            outputs.close()
+
+    def decode_slots_outputs(self, tokens, active):
+        """As decode_slots -> DecodeStepOutputs: the step's device outputs, read back on demand (greedy ids,
+        sampling candidates and / or the full logits). The caller closes it."""
         width = self.decode_width(active)
-        self.ensure_warm({("decode", width)})
+        keys = self.ensure_warm({("decode", width)})
         programs = self._program_count()
         inputs = self.decode_inputs(tokens, active, width=width)
         try:
-            logits = self.decode_slots_device(inputs)
+            outputs = self.decode_slots_device(inputs)
         finally:
             inputs.free()
+        self._mark_warm(keys)
         self._check_no_new_programs(programs, "decode_slots")
-        out = self._logits_host(logits)  # [rows, cols, vocab]
-        ttnn.deallocate(logits)
         self.slots.position[inputs.active] += 1
-        return out
+        return DecodeStepOutputs(self, outputs, owned=True)
 
-    def decode_width(self, active):
+    def decode_width(self, active, positions=None):
         """Block columns the QSA indexer scores in the next decode step of the active slots (slot_attention
-        decode_width); a traced decode keeps one trace per width. 0 without attention layers."""
+        decode_width); a traced decode keeps one trace per width. 0 without attention layers. positions: the slots'
+        positions at that step (default: now)."""
         attention = [layer.attention for layer in self.layers if not layer.is_linear]
         if not attention:
             return 0
         attention[0].reset_state()  # allocates the caches on first use
         indexer = attention[0].indexer
-        positions = torch.where(torch.as_tensor(active, dtype=torch.bool), self.slots.position, 0)
+        at = self.slots.position if positions is None else positions
+        positions = torch.where(torch.as_tensor(active, dtype=torch.bool), at, 0)
         n = int(((positions + 1) // indexer.cfg.compress_ratio).max())
         return decode_width(n, indexer.cfg.block_topk, indexer._block_cache.shape[-2])
 
+    def _ple_layers(self):
+        return [layer for layer in self.layers if layer.ple is not None]
+
+    def decode_pack(self):
+        """The DecodePack of a decode step's per-chip inputs that depend only on the positions and on which users take
+        the step: the KV row to write (rows, SKIP: inactive), the RoPE table row of the attention (rope_pos), the
+        row's users that take the step (flags, fp32 0 / 1: DecodeKeep) and the QSA indexer inputs (qsa.*,
+        SlotQSAIndexer.decode_fields). The token ids and the n-gram embeddings are packed apart (token_pack)."""
+        if self._decode_pack is None:
+            widths = {"rows": 1, "rope_pos": 1, "flags": self.cols}
+            indexer = self._indexer()
+            if indexer is not None:
+                assert indexer.cfg.rope is self.args.rope_tables, "the QSA indexer's RoPE must be the model's table"
+                widths.update({f"qsa.{name}": w for name, w in indexer.decode_field_widths().items()})
+            self._decode_pack = DecodePack(widths)
+        return self._decode_pack
+
+    def token_pack(self):
+        """The DecodePack of a decode step's per-chip inputs that depend on its tokens: the token ids of the chip's mesh
+        row (ids) and the PLE n-gram embeddings of the row's users (ngram.<layer>, bf16 values as fp32 bits,
+        user-major)."""
+        if self._token_pack is None:
+            widths = {"ids": self.cols}
+            for layer in self._ple_layers():
+                assert layer.ngram.dtype in (None, ttnn.bfloat16), "packed n-gram embeddings are bf16"
+                widths[f"ngram.{layer.layer_idx}"] = self.cols * layer.ngram.cfg.embed_dim
+            self._token_pack = DecodePack(widths)
+        return self._token_pack
+
+    def token_fields(self, tokens, active):
+        """The host values of token_pack: {name: [rows, cols, width]}. Advances the active users' n-gram contexts."""
+        rows, cols = self.rows, self.cols
+        fields = {"ids": tokens[:, None, :].expand(rows, cols, cols)}  # chip (r, c): the tokens of mesh row r
+        for layer in self._ple_layers():  # chip (r, c): the embeddings of mesh row r's users, user-major
+            emb = layer.decode_ngram_values(tokens, active).float()  # bf16 values: exact in fp32
+            fields[f"ngram.{layer.layer_idx}"] = emb.reshape(rows, 1, -1).expand(rows, cols, -1)
+        return fields
+
+    def decode_fields(self, positions, active):
+        """The host values of decode_pack at these positions: {name: [rows, cols, width]}."""
+        rows, cols = self.rows, self.cols
+        fields = {
+            "rows": self.slots.decode_positions(active, positions)[..., None],
+            "rope_pos": torch.where(active, positions, 0)[..., None],
+            "flags": active.float()[:, None, :].expand(rows, cols, cols),  # chip (r, c): the users of mesh row r
+        }
+        indexer = self._indexer()
+        if indexer is not None:
+            fields.update({f"qsa.{name}": v for name, v in indexer.decode_fields(positions, active).items()})
+        table_rows = self._rope_table.shape[-2]
+        for name in ("rope_pos", "qsa.q_pos", "qsa.store_pos"):  # ttnn.embedding does not bound-check them
+            if name in fields and int(fields[name].max()) >= table_rows:
+                raise ValueError(f"decode {name} {int(fields[name].max())} outside the RoPE table ({table_rows} rows)")
+        return fields
+
     def decode_inputs(self, tokens, active, inputs=None, width=None):
-        """The host part of a decode step -> SlotDecodeInputs on device: the token ids, each chip's RoPE and KV row,
-        the QSA indexer inputs (shared by the attention layers), which users take the step (DecodeKeep) and every
-        user's PLE n-gram embeddings (this advances the active users' n-gram contexts). inputs: write into these (a
-        traced decode's fixed tensors) instead of new ones; width: the QSA block columns (default: decode_width)."""
+        """The host part of a decode step -> SlotDecodeInputs on device: decode_position_inputs, then
+        decode_token_inputs. inputs: write into these (a traced decode's fixed tensors) instead of new ones; width: the
+        QSA block columns (default: decode_width)."""
+        inputs = self.decode_position_inputs(active, inputs=inputs, width=width)
+        return self.decode_token_inputs(tokens, active, inputs)
+
+    def decode_position_inputs(self, active, inputs=None, width=None, positions=None):
+        """The inputs of a decode step that depend only on the positions and on which users take the step -> written
+        into inputs.packed (decode_pack: KV rows, RoPE rows, the QSA indexer inputs shared by the attention layers,
+        which users take the step); one host-to-device write, no device op (the step unpacks them,
+        decode_slots_device). positions: the slots' positions at that step (default: now; a traced decode builds the
+        next step's while the device runs this one, tt/slot_trace.py)."""
         table = self.slots
         assert table is not None, "decode_slots needs slot_users=True"
-        tokens = torch.as_tensor(tokens, dtype=torch.long).reshape(self.rows, self.cols)
         active = torch.as_tensor(active, dtype=torch.bool).reshape(self.rows, self.cols)
         assert not (active & ~table.live).any(), "decode of a slot without a user"
-        self._check_tokens(tokens, "decode")
-        positions = table.position.clone()
+        positions = (table.position if positions is None else torch.as_tensor(positions)).clone()
         assert not active.any() or int(positions[active].max()) < self.args.max_seq_len, "a slot reached max_seq_len"
         if inputs is None:
             inputs = SlotDecodeInputs()
-        inputs.tokens, inputs.positions, inputs.active = tokens, positions, active
-        inputs.put("ids", lambda: self._token_ids(tokens))
-        inputs.put("rows", lambda: per_chip_positions(self.mesh, table.decode_positions(active)))
-        cos_h, sin_h = self.args.rope_tables.host(torch.where(active, positions, 0).flatten())
-        shape = (self.rows, self.cols, 1, cos_h.shape[-1])
-        inputs.put("cos", lambda: per_chip(self.mesh, cos_h.reshape(shape), ttnn.bfloat16, layout=ttnn.TILE_LAYOUT))
-        inputs.put("sin", lambda: per_chip(self.mesh, sin_h.reshape(shape), ttnn.bfloat16, layout=ttnn.TILE_LAYOUT))
-        attention = [layer.attention for layer in self.layers if not layer.is_linear]
-        if attention:
-            attention[0].reset_state()
-            w = self.decode_width(active) if width is None else width
-            inputs.qsa = attention[0].indexer.decode_inputs(positions, active, inputs=inputs.qsa, width=w)
-        for name, (values, dtype) in DecodeKeep.host(active).items():
-            inputs.put(f"keep.{name}", lambda: per_chip_local(self.mesh, values, dtype))
-        for layer in self.layers:
-            if layer.ple is not None:
-                inputs.put(f"ngram.{layer.layer_idx}", lambda: layer.decode_ngram(tokens, active))
+        inputs.positions, inputs.active = positions, active
+        inputs.width = self.decode_width(active, positions) if width is None else width
+        fields = self.decode_fields(positions, active)
+        inputs.write(self.mesh, "packed", self.decode_pack().host_tensor(self.mesh, fields))
         return inputs
 
-    def decode_slots_device(self, inputs):
-        """One decode step on device from its inputs (decode_inputs) -> device logits [1, 1, cols, vocab / cols] per
-        mesh row. The same ops every step for one QSA width: a decode trace captures this. Positions are not
-        advanced (the caller does, after the step)."""
-        ngram = {int(name.split(".")[1]): t for name, t in inputs.tensors.items() if name.startswith("ngram.")}
-        keep = DecodeKeep(**{name: inputs.tensors[f"keep.{name}"] for name in DecodeKeep.NAMES})
-        step = SlotPass(
-            "decode",
-            inputs.tokens[..., None],
-            inputs.active.long(),
-            cos=inputs.cos,
-            sin=inputs.sin,
-            rows=inputs.rows,
-            positions=inputs.positions,
-            active=inputs.active,
-            qsa=inputs.qsa,
-            ids_device=inputs.ids,
-            ngram=ngram or None,
-            keep=keep,
-        )
-        h = self._run_slot_layers(step)
-        logits = self._logits_device(h)
-        ttnn.deallocate(h)
-        return logits
+    def decode_token_inputs(self, tokens, active, inputs):
+        """The inputs of a decode step that depend on its tokens -> written into inputs.token_packed (token_pack: the
+        token ids and every user's PLE n-gram embeddings; this advances the active users' n-gram contexts); one
+        host-to-device write, no device op."""
+        tokens = torch.as_tensor(tokens, dtype=torch.long).reshape(self.rows, self.cols)
+        active = torch.as_tensor(active, dtype=torch.bool).reshape(self.rows, self.cols)
+        self._check_tokens(tokens, "decode")
+        inputs.tokens = tokens
+        fields = self.token_fields(tokens, active)
+        inputs.write(self.mesh, "token_packed", self.token_pack().host_tensor(self.mesh, fields))
+        return inputs
 
-    def _run_slot_layers(self, step):
-        """The row residual of the pass: user c's tokens in segment c, [1, 1, cols * N, 4H]."""
+    def _unpack_decode(self, inputs, owned):
+        """The step's device inputs from inputs.packed (decode_pack) and inputs.token_packed (token_pack), as the layers
+        take them -> (ids, rows, cos, sin, QSADecodeInputs or None, DecodeKeep, {PLE layer: n-gram embeddings bf16 TILE
+        [1, 1, users, E]}). Exact: slices, layout changes, bitcasts of the packed bits, RoPE rows copied from the
+        table, 0 / 1 flags cast and complemented. Every tensor made with its own buffer goes into owned (the caller
+        frees them after the step); a reshape that is a view shares its source's buffer and is freed with it, so no
+        copy is made. In a trace these ops are replayed with the step."""
+        pack, packed = self.decode_pack(), inputs.packed
+        TILE, RM, F32 = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT, ttnn.float32
+
+        def own(t):
+            owned.append(t)
+            return t
+
+        def reshape(t, shape):  # t owned: a view of it (no copy) is freed with it, a copy is owned
+            out = ttnn.reshape(t, shape)
+            if out.buffer_address() != t.buffer_address():
+                owned.append(out)
+            return out
+
+        tiled = own(ttnn.to_layout(packed, TILE))  # TILE fields are sliced from here (their offsets are tile aligned)
+
+        def rm(name):  # uint32 ROW_MAJOR [1, 1, 1, width]
+            return own(pack.field(packed, name))
+
+        def tile(name, dtype=None):  # TILE [1, 1, 1, width], uint32 or its bits as dtype
+            t = own(pack.field(tiled, name))
+            return t if dtype is None else own(ttnn.bitcast(t, dtype))
+
+        tokens, token_packed = self.token_pack(), inputs.token_packed
+
+        def token_rm(name):  # uint32 ROW_MAJOR [1, 1, 1, width] of token_pack
+            return own(tokens.field(token_packed, name))
+
+        ids = reshape(token_rm("ids"), (1, self.cols))  # _token_ids' layout: [1, cols] per mesh row
+        rows = rm("rows")
+        dim = self.args.rope_tables.dim
+
+        def rope(name):  # (cos, sin) bf16 TILE [1, 1, 1, dim] at the position in field `name`
+            row = own(ttnn.embedding(rm(name), self._rope_table, layout=RM, memory_config=ttnn.DRAM_MEMORY_CONFIG))
+            row = reshape(row, (1, 1, 1, 2 * dim))
+            return tuple(
+                own(ttnn.to_layout(own(ttnn.slice(row, (0, 0, 0, h * dim), (1, 1, 1, (h + 1) * dim))), TILE))
+                for h in (0, 1)
+            )
+
+        cos, sin = rope("rope_pos")
+        flags = tile("flags", F32)  # [1, 1, 1, users]
+        users = self.cols
+        ple = reshape(flags, (users, 1, 1, 1))
+        conv = reshape(own(ttnn.typecast(flags, ttnn.bfloat16)), (1, users, 1))
+        keep = DecodeKeep(
+            gate=reshape(flags, (users, 1, 1)),
+            conv=conv,
+            conv_hold=own(ttnn.rsub(conv, 1.0)),
+            ple=ple,
+            ple_hold=own(ttnn.rsub(ple, 1.0)),
+        )
+        qsa = None
+        if "qsa.keep" in pack.fields:
+            qsa = QSADecodeInputs(inputs.width)
+            t = qsa.tensors
+            for name in ("keep", "hold", "query"):
+                t[name] = tile(f"qsa.{name}", F32)
+            t["store_index"] = own(ttnn.to_layout(tile("qsa.store_index", ttnn.int32), RM))
+            for name in ("dense", "mask", "inv"):
+                t[name] = tile(f"qsa.{name}")
+            t["tail"] = rm("qsa.tail")
+            t["q_cos"], t["q_sin"] = rope("qsa.q_pos")
+            t["store_cos"], t["store_sin"] = rope("qsa.store_pos")
+        ngram = {}
+        for layer in self._ple_layers():
+            bits = reshape(token_rm(f"ngram.{layer.layer_idx}"), (1, 1, users, layer.ngram.cfg.embed_dim))
+            values = own(ttnn.bitcast(own(ttnn.to_layout(bits, TILE)), F32))
+            ngram[layer.layer_idx] = own(ttnn.typecast(values, ttnn.bfloat16))  # exact: the values are bf16
+        return ids, rows, cos, sin, qsa, keep, ngram
+
+    def decode_slots_device(self, inputs):
+        """One decode step on device from its inputs (decode_inputs) -> (device logits [1, 1, cols, vocab / cols] per
+        chip, each chip's greedy candidate (index, value) per user (_greedy_device)). The greedy reduction is always
+        computed (cheap); the sampling candidates are not (a 64K-wide top-k per user, ~55 ms per 48-layer step at
+        batch 32): DecodeStepOutputs.candidates computes them from the logits only for steps that sample. The same
+        ops every step for one QSA width: a decode trace captures this, the unpacking of the inputs included.
+        Positions are not advanced (the caller does, after the step)."""
+        owned = []
+        try:
+            ids, rows, cos, sin, qsa, keep, ngram = self._unpack_decode(inputs, owned)
+            step = SlotPass(
+                "decode",
+                inputs.tokens[..., None],
+                inputs.active.long(),
+                cos=cos,
+                sin=sin,
+                rows=rows,
+                positions=inputs.positions,
+                active=inputs.active,
+                qsa=qsa,
+                ids_device=ids,
+                ngram=ngram or None,
+                keep=keep,
+            )
+            h = self._run_slot_layers(step)
+            logits = self._logits_device(h)
+            ttnn.deallocate(h)
+        finally:
+            for t in owned:
+                ttnn.deallocate(t)
+        return (logits, *self._greedy_device(logits))
+
+    def _run_slot_layers(self, step, n_layers=None):
+        """The row residual of the pass (after the first n_layers layers, default all): user c's tokens in segment c,
+        [1, 1, cols * N, 4H]."""
         h = self._embed(step.ids.reshape(self.rows, -1), ids=step.ids_device)
-        for layer in self.layers:
+        for layer in self.layers[:n_layers]:
             out = layer.forward(h, mode=step.mode, slots=step)
             ttnn.deallocate(h)
             h = out
@@ -914,3 +1577,33 @@ class Qwen38FlashNextModel:
         out = ttnn.matmul(sel_t, h, compute_kernel_config=COMPUTE_EXACT)
         ttnn.deallocate(sel_t)
         return out
+
+
+class DecodeStepOutputs:
+    """The device outputs of one decode step (decode_slots_device: logits, greedy index / value), read back on demand:
+    greedy() the greedy ids, candidates() the sampling candidates (computed from the logits on call), logits() the
+    full logits. Read them before the next step of a trace replay overwrites them. owned: close() frees them (an
+    eager step); a trace's outputs stay with the trace."""
+
+    def __init__(self, model, tensors, owned):
+        self.model = model
+        self.tensors = tensors
+        self.owned = owned
+
+    def logits(self):
+        """-> [rows, cols, vocab] fp32."""
+        return self.model._logits_host(self.tensors[0])
+
+    def greedy(self):
+        """-> greedy token ids [rows, cols] (long), the same as torch.argmax of the full logits."""
+        return self.model._greedy_host(self.tensors[1], self.tensors[2])
+
+    def candidates(self):
+        """-> (global ids, fp32 values), each [rows, cols, chips, CANDIDATES_PER_CHIP] (tt/sampling.py)."""
+        return self.model.sampling_candidates(self.tensors[0])
+
+    def close(self):
+        if self.owned:
+            for t in self.tensors:
+                ttnn.deallocate(t)
+        self.tensors = None

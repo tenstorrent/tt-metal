@@ -123,7 +123,8 @@ class _SelectorModel:
     """The attributes prefill_one_prompt reads, with the two prefill paths recorded instead of run."""
 
     rows = ROWS
-    prefill_chunk = 2048
+    prefill_chunk = split_chunk = 2048
+    split_state_fp32 = True
 
     def __init__(self, budget, max_seq_len=1 << 17, slots=None):
         from types import SimpleNamespace
@@ -168,6 +169,151 @@ def test_prefill_one_prompt_selects_path():
     select(model, torch.zeros(3000, dtype=torch.long))  # ends at 2048 + 8 * 128 = 3072
     select(model, torch.zeros(3100, dtype=torch.long))  # ends at 2048 + 8 * 256 = 4096 > 4000
     assert model.calls == [("row_split", 3000), ("copied", 3100)]
+
+
+def test_bf16_gdn_state_takes_the_copied_prefill():
+    """The split's scan needs the fp32 GDN state: with a bf16 one (QWEN35_GDN_STATE_BF16=1) split_fits is False, so
+    prefill_one_prompt takes the copied prefill instead of failing inside the split."""
+    model = _SelectorModel(budget=2048)
+    model.split_state_fp32 = False
+    assert not model.split_fits(4096)
+    Qwen38FlashNextModel.prefill_one_prompt(model, torch.zeros(4096, dtype=torch.long))
+    assert model.calls == [("copied", 4096)]
+
+
+def test_slot_split_refuses_before_any_state_changes(expect_error):
+    """prefill_slot_split of a prompt split_fits refuses (here: bf16 GDN state) raises before it frees a slot or
+    resets any state: the other users keep their slots."""
+    from models.demos.qwen38_flash_next.tt.slots import SlotTable
+
+    model = _SelectorModel(budget=2048, slots=SlotTable(ROWS, 4))
+    model.split_state_fp32 = False
+    model._check_tokens = lambda tokens, what: None
+    model.slots.start([3])
+    model.slots.position[model.slots.chip(3)] = 17
+    with expect_error(ValueError, "cannot take the row split"):
+        Qwen38FlashNextModel.prefill_slot_split(model, 9, torch.zeros(4096, dtype=torch.long))
+    rc = model.slots.chip(3)
+    assert model.calls == [] and bool(model.slots.live[rc]) and int(model.slots.position[rc]) == 17
+    assert int(model.slots.live.sum()) == 1
+
+
+def test_slot_split_refuses_while_another_slot_is_live(expect_error):
+    """The split overwrites every chip's caches: with a live user in another slot it raises before any state changes
+    (that user keeps its slot and position); a live user in the target slot itself is replaced."""
+    from models.demos.qwen38_flash_next.tt.slots import SlotTable
+
+    model = _SelectorModel(budget=2048, slots=SlotTable(ROWS, 4))
+    model._check_tokens = lambda tokens, what: None
+    model.slots.start([3])
+    model.slots.position[model.slots.chip(3)] = 17
+    with expect_error(ValueError, "hold live users"):
+        Qwen38FlashNextModel.prefill_slot_split(model, 9, torch.zeros(4096, dtype=torch.long))
+    rc = model.slots.chip(3)
+    assert model.calls == [] and bool(model.slots.live[rc]) and int(model.slots.position[rc]) == 17
+    assert int(model.slots.live.sum()) == 1
+
+
+class _SplitLayer:
+    """A decoder layer's slot-split hooks, recorded; end_fails: its end_slot_split raises."""
+
+    def __init__(self, log, i, end_fails=False):
+        self.log, self.i, self.end_fails = log, i, end_fails
+
+    def begin_slot_split(self, c):
+        self.log.append(("begin", self.i, c))
+
+    def end_slot_split(self, c, completed=True):
+        self.log.append(("end", self.i, c, completed))
+        if self.end_fails:
+            raise RuntimeError(f"layer {self.i} cleanup")
+
+
+def _split_model(log, fail_step=None, end_fails=()):
+    """A _SelectorModel that runs prefill_slot_split's body on recorded layers; fail_step: _run_row_split raises."""
+    from models.demos.qwen38_flash_next.tt.slots import SlotTable
+
+    model = _SelectorModel(budget=2048, slots=SlotTable(ROWS, 4))
+    model._check_tokens = lambda tokens, what: None
+    model.layers = [_SplitLayer(log, i, end_fails=i in end_fails) for i in range(3)]
+    model.ensure_warm = lambda keys: set(keys)
+    model._mark_warm = lambda keys: None
+    model._program_count = lambda: None
+    model._check_no_new_programs = lambda before, what: None
+    model._split_programs = lambda steps, n, c: set()
+    model._row_split_plan = lambda n: [object()]
+    model._end_slot_split = Qwen38FlashNextModel._end_slot_split
+
+    def run(tokens, steps):
+        log.append(("run",))
+        if fail_step is not None:
+            raise ValueError(f"step {fail_step} failed")
+        return "logits"
+
+    model._run_row_split = run
+    return model
+
+
+def test_failed_slot_split_frees_the_slot_and_keeps_its_error(expect_error):
+    """A split step that fails: every layer still gets end_slot_split(completed=False), even when one of them fails
+    in it, the slot is freed, and the step's own error is the one raised."""
+    log = []
+    model = _split_model(log, fail_step=2, end_fails={0})
+    with expect_error(ValueError, "step 2 failed"):
+        Qwen38FlashNextModel.prefill_slot_split(model, 9, torch.zeros(4096, dtype=torch.long))
+    c = model.slots.chip(9)[1]
+    assert log == [
+        *[("begin", i, c) for i in range(3)],
+        ("run",),
+        *[("end", i, c, False) for i in range(3)],
+    ]
+    assert int(model.slots.live.sum()) == 0
+
+
+def test_completed_slot_split_keeps_the_slot():
+    log = []
+    model = _split_model(log)
+    assert Qwen38FlashNextModel.prefill_slot_split(model, 9, torch.zeros(4096, dtype=torch.long)) == "logits"
+    rc = model.slots.chip(9)
+    assert log[-3:] == [("end", i, rc[1], True) for i in range(3)]
+    assert bool(model.slots.live[rc]) and int(model.slots.position[rc]) == 4096
+
+
+def test_slot_split_end_failure_frees_the_slot(expect_error):
+    """A layer that fails to take the completed state: the other layers still finish, the slot is freed."""
+    log = []
+    model = _split_model(log, end_fails={1})
+    with expect_error(RuntimeError, "layer 1 cleanup"):
+        Qwen38FlashNextModel.prefill_slot_split(model, 9, torch.zeros(4096, dtype=torch.long))
+    assert [e[1] for e in log if e[0] == "end"] == [0, 1, 2]
+    assert int(model.slots.live.sum()) == 0
+
+
+def test_layer_end_slot_split_after_a_failed_step(monkeypatch):
+    """Qwen38FlashNextDecoderLayer.end_slot_split(completed=False) before the PLE conv history exists: the GDN state
+    goes back, the PLE carry is freed and the PLE state reset, and nothing is moved into the slot (no _put_history)."""
+    from types import SimpleNamespace
+
+    from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecoderLayer
+
+    freed, calls = [], []
+    monkeypatch.setattr(ttnn, "deallocate", lambda t: freed.append(t))
+    ple_state = SimpleNamespace(conv_history=None, reset=lambda eos: calls.append(("reset", eos)))
+    slot_state = SimpleNamespace(conv_history="slot history", token_context="slot context")
+    layer = SimpleNamespace(
+        is_linear=True,
+        attention=SimpleNamespace(end_split_user=lambda c: calls.append(("gdn", c))),
+        ple=object(),
+        ngram=SimpleNamespace(cfg=SimpleNamespace(eos_token_id=7)),
+        ple_state=ple_state,
+        ple_states=[slot_state] * 4,
+        _ple_carry="carry",
+        _put_history=lambda c: calls.append(("put", c)),
+    )
+    Qwen38FlashNextDecoderLayer.end_slot_split(layer, 2, completed=False)
+    assert calls == [("gdn", 2), ("reset", 7)]
+    assert freed == ["carry"] and layer._ple_carry is None
+    assert slot_state.conv_history == "slot history" and slot_state.token_context == "slot context"
 
 
 @pytest.mark.parametrize("n", [100, 4096])
