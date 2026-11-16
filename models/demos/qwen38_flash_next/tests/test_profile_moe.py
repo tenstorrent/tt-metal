@@ -1,5 +1,9 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
+
+import os
+from unittest.mock import patch
+
 """Device profile of the Flash-Next MoE on Galaxy (8, 4) at Flash-Next dims, random weights, with the shared expert
 composed (three linears) or fused (one linear over [gate | up | scale | 0], DRAM-sharded at decode; Task 65.2).
 
@@ -18,6 +22,7 @@ import pytest
 import torch
 from tracy import signpost
 
+import models.demos.qwen38_flash_next.tt.moe as moe_module
 import ttnn
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy, to_rows
@@ -59,9 +64,37 @@ def test_profile_moe(mesh_device, target, fused_shared_expert, tokens):
             shared_inter=cfg.shared_expert_intermediate_size,
             norm_topk_prob=cfg.norm_topk_prob,
             fused_shared_expert=fused_shared_expert,
+            fused_routed_swiglu=os.getenv("TT_QWEN38_FUSED_ROUTED_SWIGLU", "0") == "1",
+            fused_routed_swiglu_min_m=int(os.getenv("TT_QWEN38_FUSED_ROUTED_SWIGLU_MIN_M", "256")),
         ),
         ref.state_dict(hf_moe),
     )
     x = to_rows(mesh_device, torch.randn(rows, 1, tokens, cfg.hidden_size).to(torch.bfloat16))
     call = moe._shared_partial if target == "shared" else moe.forward
-    _profile(mesh_device, lambda: call(x))
+    if target == "moe":
+        observed = []
+        original_selector = moe_module._use_fused_routed_swiglu
+
+        def observed_selector(enabled, m, threshold):
+            selected = original_selector(enabled, m, threshold)
+            observed.append((enabled, m, threshold, selected))
+            return selected
+
+        with patch.object(
+            moe_module,
+            "_use_fused_routed_swiglu",
+            side_effect=observed_selector,
+        ):
+            _profile(mesh_device, lambda: call(x))
+
+        assert observed, "No routed SwiGLU execution was observed"
+
+        for enabled, m, threshold, selected in observed:
+            assert selected == (enabled and m >= threshold)
+
+        print(
+            f"Routed SwiGLU selections: {observed}",
+            flush=True,
+        )
+    else:
+        _profile(mesh_device, lambda: call(x))

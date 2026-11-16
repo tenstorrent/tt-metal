@@ -72,7 +72,7 @@ def traced(monkeypatch):
     model = FakeModel(log)
     model.slots.start(range(4))
     trace = SlotDecodeTrace(model)
-    trace.traces = {w: (w, SlotDecodeInputs(), f"logits {w}") for w in (NARROW, WIDE)}
+    trace.traces = {w: (w, SlotDecodeInputs(), (f"logits {w}", None, None)) for w in (NARROW, WIDE)}
     return trace, model, log
 
 
