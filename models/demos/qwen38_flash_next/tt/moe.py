@@ -496,7 +496,7 @@ class Qwen38MoE:
     def _select_router_logits_multicore(self, logits):
         """Experimental direct Top10 from sorted multicore Top16."""
         bf16 = row_major = indices16 = indices16_tiled = None
-        refined_ids = selected = None
+        refined_ids = selected = ids = None
         success = False
 
         try:
@@ -525,9 +525,12 @@ class Qwen38MoE:
                 dim=-1,
                 index=refined_ids,
             )
+            # route() returns uint16 ids, as ttnn.topk does: the sparse prefill MoE's masked_bincount and the decode
+            # all_to_all_dispatch take only uint16 (topk_large_indices gives wider ones).
+            ids = refined_ids if refined_ids.dtype == ttnn.uint16 else ttnn.typecast(refined_ids, ttnn.uint16)
 
             success = True
-            return refined_ids, selected
+            return ids, selected
 
         finally:
             tensors = [
@@ -536,9 +539,11 @@ class Qwen38MoE:
                 indices16,
                 indices16_tiled,
             ]
+            if ids is not None and ids is not refined_ids:
+                tensors.append(refined_ids)  # the uint16 copy is returned
 
             if not success:
-                tensors.extend([refined_ids, selected])
+                tensors.extend([ids if ids is not None else refined_ids, selected])
 
             for tensor in tensors:
                 if tensor is not None:
