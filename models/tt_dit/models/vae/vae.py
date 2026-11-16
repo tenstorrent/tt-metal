@@ -620,6 +620,8 @@ class VaeAttention(Module):
                     exp_approx_mode=program_config.exp_approx_mode,
                 )
 
+        # The token counts change with the image size; with runtime_seq_len a
+        # new size builds its program from the compiled kernels.
         x = ttnn.transformer.scaled_dot_product_attention(
             q,
             k,
@@ -627,6 +629,7 @@ class VaeAttention(Module):
             is_causal=False,
             program_config=program_config,
             compute_kernel_config=self._sdpa_compute_kernel_config,
+            runtime_seq_len=True,
         )
 
         if tp_split:
