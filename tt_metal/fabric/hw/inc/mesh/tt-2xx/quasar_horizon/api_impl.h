@@ -146,8 +146,23 @@ FORCE_INLINE void fabric_unicast_noc_unicast_atomic_inc(
     uint8_t dst_dev_id,
     uint16_t dst_mesh_id,
     tt::tt_fabric::NocUnicastAtomicIncCommandHeader noc_unicast_atomic_inc_command_header) {
-    /* TODO: To be implemented (tracked in issue #63264) */
-    ASSERT(false);
+    [[maybe_unused]] CheckFabricSenderType<FabricSenderType> check;
+    [[maybe_unused]] auto* _ci = client_interface;
+    [[maybe_unused]] auto* _ph = packet_header;
+    const uint64_t flat = tt::tt_fabric::a2a::experimental::horizon_detail::resolve_destination_flat_address(
+        noc_unicast_atomic_inc_command_header.noc_address, dst_dev_id, dst_mesh_id);
+    const uint32_t val = noc_unicast_atomic_inc_command_header.val;
+    if (!tt::tt_fabric::a2a::experimental::horizon_detail::is_global(flat)) {
+        // On the sender's own device, the NoC increments the word itself.
+        noc_semaphore_inc(flat, val);
+        return;
+    }
+    // Another device's word: the NOC2AXI it is reached through turns a write to its posted-atomic window into an
+    // increment by the written value.
+    const auto* routing_table =
+        reinterpret_cast<const tt_l1_ptr tt::tt_fabric::fabric_flat_address_routing_l1_info_t*>(ROUTING_TABLE_BASE);
+    ASSERT(routing_table->atomic_window_offset != 0);
+    noc_inline_dw_write(flat + routing_table->atomic_window_offset, val);
 }
 
 FORCE_INLINE void fabric_unicast_noc_unicast_atomic_inc(

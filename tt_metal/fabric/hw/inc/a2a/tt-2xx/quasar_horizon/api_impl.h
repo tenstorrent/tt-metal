@@ -46,6 +46,12 @@ resolve_destination_flat_address(uint64_t att_noc_addr, uint8_t dst_dev_id, uint
     ASSERT(base != 0);
     return base + local_offset;
 }
+
+// A routing table entry is a REMOTE address on the sender's own device and a GLOBAL one on any other.
+static FORCE_INLINE bool is_global(uint64_t flat_addr) {
+    return (flat_addr >> tt::tt_fabric::HORIZON_GLOBAL_WINDOW_MASK_BITS) ==
+           (tt::tt_fabric::HORIZON_GLOBAL_WINDOW_COMPARE >> tt::tt_fabric::HORIZON_GLOBAL_WINDOW_MASK_BITS);
+}
 }  // namespace horizon_detail
 
 FORCE_INLINE void fabric_unicast_noc_unicast_write(
