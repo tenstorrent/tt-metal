@@ -15,6 +15,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_FUSED_HC               | fused hyper-connection programs in decode  | 0       |
 | QWEN38_MOE_DECODE_L1          | decode MoE routed-path intermediates in L1 | 1       |
 | QWEN38_MOE_DECODE_GLUE        | decode MoE: split view, k-sum as a matmul  | 1       |
+| QWEN38_FUSED_PROJ             | fused attention / GDN input projections    | 1       |
 | QWEN38_ASYNC_TP_REDUCE        | async TP all-reduce in decode (row layout) | 0       |
 | QWEN38_ROW_SPLIT              | row-split prefill at concurrency 1 (vLLM)  | 1       |
 | QWEN38_SPLIT_MIN_TOKENS       | shortest prompt that takes the row split   | 2048    |
@@ -59,6 +60,9 @@ FUSED_HC_ENV = "QWEN38_FUSED_HC"
 # ops (the expert split of the activations as a view, the routing-weighted sum over k as one matmul).
 MOE_DECODE_L1_ENV = "QWEN38_MOE_DECODE_L1"
 MOE_DECODE_GLUE_ENV = "QWEN38_MOE_DECODE_GLUE"
+# One input-projection matmul per layer: the GDN's [qkv | z | a | b] and the one-user-per-chip attention's
+# [q | k | v | gate] weights, interleaved in DRAM (Galaxy sets no DRAM-sharded weights, which used to turn both off).
+FUSED_PROJ_ENV = "QWEN38_FUSED_PROJ"
 ASYNC_TP_REDUCE_ENV = "QWEN38_ASYNC_TP_REDUCE"
 ROW_SPLIT_ENV = "QWEN38_ROW_SPLIT"
 SPLIT_MIN_TOKENS_ENV = "QWEN38_SPLIT_MIN_TOKENS"
@@ -88,6 +92,7 @@ SWITCH_ENVS = (
     FUSED_HC_ENV,
     MOE_DECODE_L1_ENV,
     MOE_DECODE_GLUE_ENV,
+    FUSED_PROJ_ENV,
     ASYNC_TP_REDUCE_ENV,
     ROW_SPLIT_ENV,
     SPLIT_MIN_TOKENS_ENV,
@@ -197,6 +202,7 @@ class RunConfig:
     fused_hc: bool = False
     moe_decode_l1: bool = True
     moe_decode_glue: bool = True
+    fused_projections: bool = True
     async_tp_reduce: bool = False
     # The vLLM wrapper's row-split prefill: one request alone, longer than split_min_tokens, on all 8 mesh rows.
     row_split: bool = True
@@ -224,6 +230,7 @@ class RunConfig:
             fused_hc=env_flag(FUSED_HC_ENV, environ=environ),
             moe_decode_l1=env_flag(MOE_DECODE_L1_ENV, default=True, environ=environ),
             moe_decode_glue=env_flag(MOE_DECODE_GLUE_ENV, default=True, environ=environ),
+            fused_projections=env_flag(FUSED_PROJ_ENV, default=True, environ=environ),
             async_tp_reduce=env_flag(ASYNC_TP_REDUCE_ENV, environ=environ),
             row_split=env_flag(ROW_SPLIT_ENV, default=True, environ=environ),
             split_min_tokens=int(_environ(environ).get(SPLIT_MIN_TOKENS_ENV) or cls.split_min_tokens),
@@ -233,8 +240,9 @@ class RunConfig:
     def apply_to_args(self, args):
         """The decoder layer reads the GDN, MoE and hyper-connection switches from the ModelArgs (args.gdn_decode_fused
         into Qwen38GatedDeltaNet(decode_fused=...), the moe_* fields into MoEConfig.from_args, args.hc_fused into
-        HyperConnection(fused=...))."""
+        HyperConnection(fused=...)); the weight loaders and layers read args.fused_input_proj."""
         args.gdn_decode_fused = self.gdn_decode_fused
+        args.fused_input_proj = self.fused_projections
         args.moe_sparse_prefill = self.sparse_prefill
         args.moe_multicore_router = self.multicore_router
         args.moe_fused_shared_expert = self.fused_shared_expert
@@ -323,6 +331,7 @@ def active_config(model, traced, sample_on_device=False):
 
     layers = model.layers
     gdn = [layer.attention for layer in layers if layer.is_linear]
+    attn = [layer.attention for layer in layers if not layer.is_linear]
     moe = [layer.moe.cfg for layer in layers]
     ple = [layer.ple for layer in layers if layer.ple is not None]
     kv = [getattr(layer.attention, "kv_dtype", None) for layer in layers if not layer.is_linear]
@@ -339,6 +348,13 @@ def active_config(model, traced, sample_on_device=False):
         "fused_hc": _on_off(_same(hc.fused for layer in layers for hc in (layer.attn_hc, layer.mlp_hc))),
         "moe_decode_l1": _on_off(_same(c.decode_l1 for c in moe)),
         "moe_decode_glue": _on_off(_same(c.decode_glue for c in moe)),
+        # One input-projection matmul per GDN ([qkv | z | a | b]) and attention ([q | k | v | gate]) layer.
+        "fused_projections": _on_off(
+            _same(
+                [bool(getattr(g, "_fuse_ab", False)) for g in gdn]
+                + [bool(getattr(a, "_fused_qkv", False)) for a in attn]
+            )
+        ),
         # n/a with one user per chip: the async all-reduce needs one decode token per row (check_async_tp_reduce).
         "async_tp_reduce": "n/a" if model.slots is not None else _on_off(model.async_tp_reducer.enabled),
         "gdn_decode_fused": _on_off(_same(bool(g.decode_fused) for g in gdn)),

@@ -20,8 +20,7 @@ PACKAGE = Path(rc.__file__).resolve().parents[1]
 
 
 def test_defaults_without_any_variable():
-    """The defaults are what serving runs: the fused GDN decode, the sparse prefill MoE, the decode MoE's L1 and glue
-    changes and the row split on, the other switches off."""
+    """The defaults are what serving runs (the table in tt/run_config.py)."""
     assert RunConfig.from_env({}) == RunConfig()
     assert RunConfig().as_dict() == {
         "gdn_decode_fused": True,
@@ -31,6 +30,7 @@ def test_defaults_without_any_variable():
         "fused_hc": False,
         "moe_decode_l1": True,
         "moe_decode_glue": True,
+        "fused_projections": True,
         "async_tp_reduce": False,
         "row_split": True,
         "split_min_tokens": 2048,
@@ -51,6 +51,7 @@ def test_defaults_without_any_variable():
         (rc.FUSED_HC_ENV, "fused_hc"),
         (rc.MOE_DECODE_L1_ENV, "moe_decode_l1"),
         (rc.MOE_DECODE_GLUE_ENV, "moe_decode_glue"),
+        (rc.FUSED_PROJ_ENV, "fused_projections"),
         (rc.ASYNC_TP_REDUCE_ENV, "async_tp_reduce"),
         (rc.ROW_SPLIT_ENV, "row_split"),
         (rc.SPARSE_FABRIC2D_ENV, "sparse_fabric2d"),
@@ -258,6 +259,7 @@ def test_active_config_reads_the_built_model(monkeypatch):
         "fused_hc": "off",
         "moe_decode_l1": "off",
         "moe_decode_glue": "off",
+        "fused_projections": "off",
         "async_tp_reduce": "n/a",
         "gdn_decode_fused": "on",
         "gdn_state": "fp32",
@@ -404,3 +406,23 @@ def test_the_gdn_state_comes_from_the_allocated_state(monkeypatch):
     assert rc.active_config(model, traced=True)["gdn_state"] == "bf16"
     row_layout = SimpleNamespace(decode_fused=True, rec_state=SimpleNamespace(dtype=ttnn.float32))
     assert rc._state_dtype(row_layout) == "fp32"
+
+
+def test_the_line_shows_the_fused_projections_of_the_built_layers(monkeypatch):
+    """fused_projections reads the layers: on when every GDN layer folds [qkv | z | a | b] and every attention layer
+    runs the fused [q | k | v | gate] projection, mixed when they disagree."""
+    monkeypatch.setattr(rc, "tt_metal_commit", lambda: "abc1234567")
+    layers = _cycle()
+    for layer in layers:
+        setattr(layer.attention, "_fuse_ab" if layer.is_linear else "_fused_qkv", True)
+    assert rc.active_config(_model(layers), traced=True)["fused_projections"] == "on"
+    next(l for l in layers if not l.is_linear).attention._fused_qkv = False
+    assert rc.active_config(_model(layers), traced=True)["fused_projections"] == "mixed"
+
+
+def test_fused_projections_reach_the_model_args():
+    args = SimpleNamespace()
+    RunConfig().apply_to_args(args)
+    assert args.fused_input_proj is True  # the default
+    RunConfig(fused_projections=False).apply_to_args(args)
+    assert args.fused_input_proj is False

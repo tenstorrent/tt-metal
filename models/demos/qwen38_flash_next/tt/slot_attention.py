@@ -506,7 +506,8 @@ class _FullHeads:
 
 def load_attention_weights_full(mesh, sd, args, cache_dir=None):
     """One attention layer's weights, whole on every chip (the TPAttention names: wqkv = q_proj with q / gate
-    interleaved per head, wk, wv, wo; zero-centred q / k norms as 1 + w)."""
+    interleaved per head, wk, wv, or with args.fused_input_proj one wqkv_fused [q | k | v | gate]; wo; zero-centred
+    q / k norms as 1 + w)."""
     cache_dir = None if cache_dir is None else Path(cache_dir)
     if cache_dir is not None:
         cache_dir.mkdir(parents=True, exist_ok=True)
@@ -522,10 +523,22 @@ def load_attention_weights_full(mesh, sd, args, cache_dir=None):
             cache_file_name=None if cache_dir is None else str(cache_dir / f"{name}.full"),
         )
 
+    if getattr(args, "fused_input_proj", False):
+        # One [q | k | v | gate] input projection (qwen36 prepare_attn_qkv_deint with every head on the chip): the
+        # q / k / v block feeds nlp_create_qkv_heads whole and the gate trails (TPAttention._qkv's fused layout).
+        hd, n_kv = args.head_dim, args.n_kv_heads
+        fused = tpc.prepare_attn_qkv_deint(
+            sd["q_proj.weight"], sd["k_proj.weight"], sd["v_proj.weight"], args.n_heads, hd, n_kv * hd, 1
+        )
+        projections = {"wqkv_fused": put("wqkv_fused_qkvg", fused)}
+    else:
+        projections = {
+            "wqkv": put("wqkv", sd["q_proj.weight"]),
+            "wk": put("wk", sd["k_proj.weight"]),
+            "wv": put("wv", sd["v_proj.weight"]),
+        }
     return {
-        "wqkv": put("wqkv", sd["q_proj.weight"]),
-        "wk": put("wk", sd["k_proj.weight"]),
-        "wv": put("wv", sd["v_proj.weight"]),
+        **projections,
         "wo": put("wo", sd["o_proj.weight"]),
         "q_norm": tpc.replicate(sd["q_norm.weight"].to(torch.float32) + 1.0, mesh, None),
         "k_norm": tpc.replicate(sd["k_norm.weight"].to(torch.float32) + 1.0, mesh, None),
@@ -547,7 +560,13 @@ class Qwen38SlotAttention(AttentionOpsMixin, TPAttention):
         assert not opts.full_head_rope, "the one-user-per-chip attention keeps the partial RoPE"
         full = _FullHeads(args)
         super().__init__(mesh, full, load_attention_weights_full(mesh, sd, args, cache_dir), tt_ccl)
-        assert not self._dram_sharded and not self._fused_qkv, "one chip per user uses the plain projections"
+        assert not self._dram_sharded and not self._fused_qkv, "one chip per user uses interleaved projections"
+        if getattr(args, "fused_input_proj", False):
+            # TPAttention's fused path on the interleaved [q | k | v | gate] weight: one input matmul and the
+            # single-input head split, prefill and decode. Never the fused all-gather matmul: x is this chip's own
+            # user, whole (and the QSA indexer reads the same x).
+            self._fused_qkv = self._qg_deint = True
+            self._fuse_agmm = False
         assert self.NH % self.NKV == 0, f"{self.NH} query heads over {self.NKV} KV heads"
         # A prefill pass writes whole 128-token chunks (the last one padded): they must end inside the caches, whose
         # per-chip write (update_padded_kv_cache with a device-side position) the host cannot bound-check.
