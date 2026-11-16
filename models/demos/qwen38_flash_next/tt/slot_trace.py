@@ -238,7 +238,8 @@ class SlotDecodeTrace:
                     model.decode_inputs(tokens, idle, inputs=inputs[w], width=w)
                 for w in widths:
                     warm = model.decode_slots_device(inputs[w])  # compiles every program of the step
-                    model.warm_sampling_candidates(warm[0])  # and the on-demand candidates' (run outside the trace)
+                    # and the on-demand candidates' (run outside the trace)
+                    model.warm_sampling_candidates(warm[0], warm[3])
                     ttnn.synchronize_device(model.mesh)
                     for t in warm:
                         ttnn.deallocate(t)

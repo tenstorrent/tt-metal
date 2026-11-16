@@ -389,11 +389,12 @@ class Qwen38FlashNextModel:
         best = val_h.max(dim=-1, keepdim=True).values
         return torch.where(val_h == best, ids, torch.iinfo(torch.long).max).min(dim=-1).values
 
-    def _candidates_device(self, logits):
-        """Device logits (_logits_device) -> each chip's CANDIDATES_PER_CHIP best logits per user of its row, over its
-        vocab part (tt/sampling.py): (index in the part [1, 1, cols, K] uint32, exact fp32 value [1, 1, cols, K]).
-        ttnn.topk takes bf16 only, so it picks the positions (stable: lowest index among equal values) on a bf16 copy
-        padded with -inf to a power of two, and the fp32 logits are gathered there. Device ops only (a decode trace
+    def _candidates_device(self, logits, logits_rm):
+        """Device logits (_logits_device) and their ROW_MAJOR copy (_greedy_device) -> each chip's CANDIDATES_PER_CHIP
+        best logits per user of its row, over its vocab part (tt/sampling.py): (index in the part [1, 1, cols, K]
+        uint32, exact fp32 value [1, 1, cols, K], both ROW_MAJOR). ttnn.topk takes bf16 only, so it picks the positions
+        (stable: lowest index among equal values) on a bf16 copy padded with -inf to a power of two, and the fp32
+        logits are gathered there, from the ROW_MAJOR copy (on TILE, gather reads the whole part per tile row). Device ops only (a decode trace
         captures them). The caller keeps logits and owns the outputs."""
         x = ttnn.typecast(logits, ttnn.bfloat16)
         width = x.shape[-1]
@@ -409,10 +410,13 @@ class Qwen38FlashNextModel:
             idx32 = ttnn.typecast(idx, ttnn.uint32)
             ttnn.deallocate(idx)
             idx = idx32
-        val = ttnn.gather(logits, dim=-1, index=idx)
-        return idx, val
+        idx_rm = ttnn.to_layout(idx, ttnn.ROW_MAJOR_LAYOUT)
+        if idx_rm is not idx:
+            ttnn.deallocate(idx)
+        val = ttnn.gather(logits_rm, dim=-1, index=idx_rm)
+        return idx_rm, val
 
-    def sampling_candidates(self, logits):
+    def sampling_candidates(self, logits, logits_rm):
         """A decode step's sampling candidates, computed on demand from its device logits (outside the decode trace,
         so greedy-only steps do not pay the top-k) -> _candidates_host's (global ids, fp32 values). Their programs
         are compiled in the decode traces' warm-up (warm_sampling_candidates), so this never compiles between trace
@@ -420,7 +424,7 @@ class Qwen38FlashNextModel:
         raises)."""
         keys = self.ensure_warm({CANDIDATES_WARM_KEY})
         programs = self._program_count()
-        idx, val = self._candidates_device(logits)
+        idx, val = self._candidates_device(logits, logits_rm)
         self._check_no_new_programs(programs, "sampling candidates")
         self._mark_warm(keys)
         try:
@@ -429,10 +433,10 @@ class Qwen38FlashNextModel:
             ttnn.deallocate(idx)
             ttnn.deallocate(val)
 
-    def warm_sampling_candidates(self, logits):
+    def warm_sampling_candidates(self, logits, logits_rm):
         """Compile the sampling-candidate programs on these logits (a decode trace's warm-up, before its capture)."""
         keys = self.ensure_warm({CANDIDATES_WARM_KEY})
-        for t in self._candidates_device(logits):
+        for t in self._candidates_device(logits, logits_rm):
             ttnn.deallocate(t)
         self._mark_warm(keys)
 
@@ -1623,7 +1627,7 @@ class DecodeStepOutputs:
 
     def candidates(self):
         """-> (global ids, fp32 values), each [rows, cols, chips, CANDIDATES_PER_CHIP] (tt/sampling.py)."""
-        return self.model.sampling_candidates(self.tensors[0])
+        return self.model.sampling_candidates(self.tensors[0], self.tensors[3])
 
     def close(self):
         if self.owned:
