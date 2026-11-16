@@ -405,6 +405,65 @@ void HorizonConnectionManagerCommon(
     EXPECT_EQ(r1[0], 1u) << "CM checker slot1 failed: 0x" << std::hex << r1[0];
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// HorizonFabricAtomicIncCommon
+//
+// Adds ATOMIC_INC_VALUE to a word of the target core's L1 ATOMIC_INC_COUNT times through
+// fabric_unicast_noc_unicast_atomic_inc(), then expects the word to hold their sum.
+// ─────────────────────────────────────────────────────────────────────────────
+constexpr uint32_t ATOMIC_INC_COUNT = 4;
+constexpr uint32_t ATOMIC_INC_VALUE = 3;
+
+void HorizonFabricAtomicIncCommon(
+    distributed::MeshDevice& src_device,
+    distributed::MeshDevice& tgt_device,
+    ChipId src_chip,
+    ChipId tgt_chip,
+    const CoreCoord& src_logical_core = CoreCoord{0, 0}) {
+    auto& cluster = MetalContext::instance().get_cluster();
+    const CoreCoord tgt_logical_core{0, 0};
+    const CoreCoord tgt_virt =
+        cluster.get_virtual_coordinate_from_logical_coordinates(tgt_chip, tgt_logical_core, CoreType::WORKER);
+    auto counter_buf = make_l1_buffer(tgt_device, tgt_logical_core);
+    zero_l1(tgt_chip, tgt_virt, counter_buf->address());
+
+    const KernelSpecName SENDER{"fabric_unicast_atomic_inc_sender"};
+    ProgramSpec sender_spec{
+        .name = "horizon_fabric_unicast_atomic_inc_sender",
+        .kernels = {KernelSpec{
+            .unique_id = SENDER,
+            .source = OVERRIDE_KERNEL_PREFIX
+            "tests/tt_metal/tt_metal/test_kernels/dataflow/horizon_fabric_unicast_atomic_inc_sender.cpp",
+            .num_threads = 1,
+            .runtime_arg_schema =
+                {.runtime_arg_names = {"dst_l1_addr", "dst_noc_x", "dst_noc_y", "dst_dev_id", "count", "value"}},
+            .hw_config = DataMovementHardwareConfig{},
+        }},
+        .work_units = {WorkUnitSpec{.name = "main", .kernels = {SENDER}, .target_nodes = src_logical_core}},
+    };
+    Program sender_prog(src_device, sender_spec);
+    ProgramRunArgs sender_run;
+    sender_run.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
+        .kernel = SENDER,
+        .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+            src_logical_core,
+            {{"dst_l1_addr", counter_buf->address()},
+             {"dst_noc_x", static_cast<uint32_t>(tgt_virt.x)},
+             {"dst_noc_y", static_cast<uint32_t>(tgt_virt.y)},
+             {"dst_dev_id", static_cast<uint32_t>(tgt_chip)},
+             {"count", ATOMIC_INC_COUNT},
+             {"value", ATOMIC_INC_VALUE}}),
+    }};
+    sender_prog.set_program_run_args(sender_run);
+    distributed::MeshWorkload sender_workload;
+    sender_workload.add_program(distributed::MeshCoordinateRange(src_device.shape()), std::move(sender_prog));
+    distributed::EnqueueMeshWorkload(src_device.mesh_command_queue(), sender_workload, true);
+
+    std::vector<uint32_t> counter(1, 0);
+    cluster.read_core(counter.data(), sizeof(uint32_t), tt_cxy_pair(tgt_chip, tgt_virt), counter_buf->address());
+    EXPECT_EQ(counter[0], 12u) << "on chip " << tgt_chip;
+}
+
 }  // namespace
 
 // ── Unicast write ─────────────────────────────────────────────────────────────
@@ -466,4 +525,17 @@ TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshConnectionManagerScatterWrite
     for (auto [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
         HorizonConnectionManagerCommon(*devices_[src], *devices_[dst], src, dst, NOC_UNICAST_SCATTER_WRITE, true);
     }
+}
+
+// ── Atomic increment ──────────────────────────────────────────────────────────
+
+TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshAtomicInc) {
+    for (auto [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
+        HorizonFabricAtomicIncCommon(*devices_[src], *devices_[dst], src, dst);
+    }
+}
+
+// On the sender's own device the NoC increments the word itself, from another core.
+TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshAtomicIncOwnDevice) {
+    HorizonFabricAtomicIncCommon(*devices_[0], *devices_[0], 0, 0, CoreCoord{1, 0});
 }
