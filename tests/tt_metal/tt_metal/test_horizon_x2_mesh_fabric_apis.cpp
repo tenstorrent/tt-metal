@@ -60,14 +60,14 @@ constexpr uint32_t NOC_UNICAST_WRITE = 0u;
 constexpr uint32_t NOC_UNICAST_SCATTER_WRITE = 4u;
 
 std::shared_ptr<distributed::MeshBuffer> make_l1_buffer(
-    distributed::MeshDevice& device, const CoreCoord& core = CoreCoord{0, 0}) {
+    distributed::MeshDevice& device, const CoreCoord& core = CoreCoord{0, 0}, bool bottom_up = true) {
     const ShardSpecBuffer shard_spec(
         CoreRangeSet(CoreRange(core, core)), {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1});
     const distributed::DeviceLocalBufferConfig local_cfg{
         .page_size = TEST_BYTES,
         .buffer_type = BufferType::L1,
         .sharding_args = BufferShardingArgs(shard_spec, TensorMemoryLayout::HEIGHT_SHARDED),
-        .bottom_up = true,
+        .bottom_up = bottom_up,
     };
     return distributed::MeshBuffer::create(distributed::ReplicatedBufferConfig{.size = TEST_BYTES}, local_cfg, &device);
 }
@@ -91,6 +91,7 @@ std::vector<uint32_t> make_pattern(uint32_t base, uint32_t n = TEST_WORDS) {
 // Unified helper for unicast write and scatter write tests.
 // noc_packet_type: 0 = NOC_UNICAST_WRITE, 4 = NOC_UNICAST_SCATTER_WRITE.
 // with_state: false = stateless API, true = set_state + with_state.
+// recv_in_upper_l1: the first receive buffer sits above the target L1's first 1 MB.
 //
 // Two-kernel pattern: sender runs blocking on src_device, then checker runs
 // blocking on tgt_device. Host reads result_buf to confirm pass.
@@ -101,7 +102,8 @@ void HorizonFabricUnicastCommon(
     ChipId src_chip,
     ChipId tgt_chip,
     uint32_t noc_packet_type,
-    bool with_state) {
+    bool with_state,
+    bool recv_in_upper_l1 = false) {
     auto& cluster = MetalContext::instance().get_cluster();
     distributed::MeshCommandQueue& src_cq = src_device.mesh_command_queue();
     distributed::MeshCommandQueue& tgt_cq = tgt_device.mesh_command_queue();
@@ -111,7 +113,11 @@ void HorizonFabricUnicastCommon(
         cluster.get_virtual_coordinate_from_logical_coordinates(tgt_chip, logical_core, CoreType::WORKER);
 
     auto src_buf = make_l1_buffer(src_device, logical_core);
-    auto recv_buf_a = make_l1_buffer(tgt_device, logical_core);
+    // Top-down allocation puts the receive buffer at the top of L1.
+    auto recv_buf_a = make_l1_buffer(tgt_device, logical_core, /*bottom_up=*/!recv_in_upper_l1);
+    if (recv_in_upper_l1) {
+        ASSERT_GE(recv_buf_a->address(), 1u << 20) << "the receive buffer must sit above L1's first 1 MB";
+    }
     auto recv_buf_b = make_l1_buffer(tgt_device, logical_core);
     auto result_buf = make_l1_buffer(tgt_device, logical_core);
 
@@ -412,6 +418,13 @@ TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshUnicastWriteStateless) {
 TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshUnicastWriteStateful) {
     for (auto [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
         HorizonFabricUnicastCommon(*devices_[src], *devices_[dst], src, dst, NOC_UNICAST_WRITE, true);
+    }
+}
+
+// A tile's whole L1 sits behind its slot of flat addresses, not only the first 1 MB.
+TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshUnicastWriteUpperL1) {
+    for (auto [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
+        HorizonFabricUnicastCommon(*devices_[src], *devices_[dst], src, dst, NOC_UNICAST_WRITE, false, true);
     }
 }
 
