@@ -48,6 +48,12 @@ def _candidates(model, idx, val):
     )
 
 
+def _logits_reference(model, logits):
+    """The device logits read back the old way (ConcatMesh2dToTensor) -> [rows, cols, vocab] fp32."""
+    compose = ttnn.ConcatMesh2dToTensor(model.mesh, mesh_shape=tuple(model.mesh.shape), dims=(0, 3))
+    return ttnn.to_torch(logits, mesh_composer=compose).reshape(model.rows, -1, model.vocab).float()
+
+
 def _check_sampling_candidates(model, logits_host, candidates, what):
     """The step's sampling candidates (model.sampling_candidates) against its full logits [rows, cols, vocab]."""
     ids, vals = candidates  # [rows, users, chips, K]
@@ -120,7 +126,11 @@ def test_device_greedy_matches_argmax(mesh_device):
             inputs.free()
         logits, idx, val = outputs
         candidates = model.sampling_candidates(logits)  # the first call compiles them (no trace yet)
-        tokens = _check_step(model, model._logits_host(logits), idx, val, f"eager step {step}", candidates)
+        logits_host = model._logits_host(logits)
+        assert torch.equal(
+            logits_host, _logits_reference(model, logits)
+        ), f"eager step {step}: logits read-back changed"
+        tokens = _check_step(model, logits_host, idx, val, f"eager step {step}", candidates)
         for t in outputs:
             ttnn.deallocate(t)
         model.slots.position[active] += 1
@@ -139,6 +149,9 @@ def test_device_greedy_matches_argmax(mesh_device):
             _, _, (logits, idx, val) = traced.traces[width]
             # On demand from the replay's logits, before the next replay (strict_warm_keys: no new programs here).
             candidates = model.sampling_candidates(logits)
+            # The read-back (parts concatenated with torch) against the old host composition.
+            old_way = _logits_reference(model, logits)
+            assert torch.equal(logits_host, old_way), f"traced step {step}: logits read-back changed"
             tokens = _check_step(model, logits_host, idx, val, f"traced step {step}", candidates)
         captures = traced.events()["captures"]
         greedy_ids = traced.decode(tokens, active, greedy=True)

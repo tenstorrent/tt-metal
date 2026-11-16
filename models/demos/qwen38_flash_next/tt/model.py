@@ -455,11 +455,18 @@ class Qwen38FlashNextModel:
         return ttnn.from_device(logits)
 
     def _logits_compose(self, logits):
-        """The host half of _logits_host: per-chip host logits -> [rows, N, vocab] fp32 torch."""
-        out = ttnn.to_torch(
-            logits, mesh_composer=ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 3))
-        )
-        return out.reshape(self.rows, -1, self.vocab).float()
+        """The host half of _logits_host: per-chip host logits -> [rows, N, vocab] fp32 torch. Each chip's
+        [1, 1, N, vocab / cols] part is converted alone and the parts are concatenated with torch (row r: its chips'
+        parts along the vocabulary): the same tensor as ConcatMesh2dToTensor dims=(0, 3), which took ~120 ms for a
+        decode step's 32 x 1 MB parts against ~10 ms (most of it the per-chip to_torch)."""
+        parts = [ttnn.to_torch(t) for t in ttnn.get_device_tensors(logits)]  # mesh coordinates in row-major order
+        assert len(parts) == self.rows * self.cols, (len(parts), self.rows, self.cols)
+        cols = self.cols
+        # Each mesh row's parts concatenated straight into its slice of one buffer: one copy, no row intermediates.
+        out = torch.empty(self.rows, 1, parts[0].shape[-2], self.vocab, dtype=parts[0].dtype)
+        for r in range(self.rows):
+            torch.cat(parts[r * cols : (r + 1) * cols], dim=3, out=out[r : r + 1])
+        return out.reshape(self.rows, -1, self.vocab).float()  # .float(): no copy for the fp32 logits
 
     def _full_head_tables(self, rope, decode=False):
         """The attention layers' full-head RoPE tables, built once per step for all of them (AttentionOpts.full_head_rope)
