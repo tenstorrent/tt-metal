@@ -23,6 +23,7 @@ import json
 import os
 import re
 import struct
+import threading
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Dict
@@ -178,6 +179,28 @@ class NgramTable:
         self.dim = self._maps[0].shape[1]
         assert all(m.shape == self._maps[0].shape for m in self._maps), "n-gram shards differ in shape"
         self.num_rows = self.rows_per_shard * len(self._maps)
+
+    def preload(self, background=True):
+        """Ask the kernel to read every shard into the page cache (posix_fadvise WILLNEED on each shard's byte range):
+        a decode step's ~500 random rows then come from memory, not from disk (a cold row costs a disk read; with a
+        fresh page cache the lookup took ~110 ms per decode step of 32 users vs ~2 ms warm). Uses page cache, not
+        process memory (the OS may evict it under pressure). background: in a daemon thread, so that startup does not
+        wait for the ~95 GiB to be queued -> the thread (or None when it ran inline)."""
+
+        def run():
+            for m in self._maps:
+                fd = os.open(m.filename, os.O_RDONLY)
+                try:
+                    os.posix_fadvise(fd, m.offset, m.nbytes, os.POSIX_FADV_WILLNEED)
+                finally:
+                    os.close(fd)
+
+        if not background:
+            run()
+            return None
+        thread = threading.Thread(target=run, name="ngram-preload", daemon=True)
+        thread.start()
+        return thread
 
     def __getitem__(self, ids):
         """ids: integer tensor of global row indices, any shape -> bf16 tensor [*ids.shape, dim]."""

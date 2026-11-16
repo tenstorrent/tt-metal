@@ -254,6 +254,9 @@ class Qwen38FlashNextModel:
             if i in args.ple_layer_ids:
                 ngram_cfg = NGramConfig.from_args(text_cfg, ple_layer_index=args.ple_layer_ids.index(i))
                 ngram = Qwen38NGramEmbedding(mesh, ngram_cfg, checkpoint)
+                if getattr(args, "ngram_preload", False):
+                    ngram.preload()  # into the page cache, in the background (decode reads ~500 random rows a step)
+                    self.ngram_preload_started = True
             self.layers.append(
                 Qwen38FlashNextDecoderLayer(
                     mesh,

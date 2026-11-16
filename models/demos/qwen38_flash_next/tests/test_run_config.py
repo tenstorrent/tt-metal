@@ -25,12 +25,13 @@ def test_defaults_without_any_variable():
     assert RunConfig().as_dict() == {
         "gdn_decode_fused": True,
         "sparse_prefill": True,
-        "multicore_router": False,
-        "fused_shared_expert": False,
+        "multicore_router": True,
+        "fused_shared_expert": True,
         "fused_hc": False,
         "moe_decode_l1": True,
         "moe_decode_glue": True,
         "fused_projections": True,
+        "ngram_preload": True,
         "async_tp_reduce": False,
         "decode_matmul_1d": True,
         "row_split": True,
@@ -54,6 +55,7 @@ def test_defaults_without_any_variable():
         (rc.MOE_DECODE_L1_ENV, "moe_decode_l1"),
         (rc.MOE_DECODE_GLUE_ENV, "moe_decode_glue"),
         (rc.FUSED_PROJ_ENV, "fused_projections"),
+        (rc.NGRAM_PRELOAD_ENV, "ngram_preload"),
         (rc.ASYNC_TP_REDUCE_ENV, "async_tp_reduce"),
         (rc.DECODE_MATMUL_1D_ENV, "decode_matmul_1d"),
         (rc.ROW_SPLIT_ENV, "row_split"),
@@ -181,9 +183,14 @@ def test_the_switches_reach_the_model_args():
     assert args.decode_matmul_1d  # the default
     RunConfig(decode_matmul_1d=False).apply_to_args(args)
     assert not args.decode_matmul_1d
-    RunConfig(gdn_decode_fused=False, sparse_prefill=False, moe_decode_l1=False, moe_decode_glue=False).apply_to_args(
-        args
-    )
+    RunConfig(
+        gdn_decode_fused=False,
+        sparse_prefill=False,
+        multicore_router=False,
+        fused_shared_expert=False,
+        moe_decode_l1=False,
+        moe_decode_glue=False,
+    ).apply_to_args(args)
     cfg = MoEConfig.from_args(args)
     assert not (cfg.sparse_prefill or cfg.multicore_router or cfg.fused_shared_expert or args.gdn_decode_fused)
     assert not args.hc_fused
@@ -267,6 +274,7 @@ def test_active_config_reads_the_built_model(monkeypatch):
         "moe_decode_l1": "off",
         "moe_decode_glue": "off",
         "fused_projections": "off",
+        "ngram_preload": "off",
         "async_tp_reduce": "n/a",
         "gdn_decode_fused": "on",
         "decode_matmul_1d": "off",

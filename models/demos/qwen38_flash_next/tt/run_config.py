@@ -10,12 +10,13 @@ module is the only Flash-Next code that reads these environment variables (tests
 |-------------------------------|--------------------------------------------|---------|
 | QWEN38_GDN_DECODE_FUSED       | fused gdn_decode kernel for the GDN decode | 1       |
 | QWEN38_SPARSE_PREFILL         | sparse MoE experts in prefill              | 1       |
-| QWEN38_MULTICORE_ROUTER       | multicore TopK MoE router                  | 0       |
-| QWEN38_FUSED_SHARED_EXPERT    | shared expert gate/up/scale as one linear  | 0       |
+| QWEN38_MULTICORE_ROUTER       | multicore TopK MoE router                  | 1       |
+| QWEN38_FUSED_SHARED_EXPERT    | shared expert gate/up/scale as one linear  | 1       |
 | QWEN38_FUSED_HC               | fused hyper-connection programs in decode  | 0       |
 | QWEN38_MOE_DECODE_L1          | decode MoE routed-path intermediates in L1 | 1       |
 | QWEN38_MOE_DECODE_GLUE        | decode MoE: split view, k-sum as a matmul  | 1       |
 | QWEN38_FUSED_PROJ             | fused attention / GDN input projections    | 1       |
+| QWEN38_NGRAM_PRELOAD          | n-gram table into the page cache at start  | 1       |
 | QWEN38_ASYNC_TP_REDUCE        | async TP all-reduce in decode (row layout) | 0       |
 | QWEN38_DECODE_MATMUL_1D       | 1D program configs, decode projections     | 1       |
 | QWEN38_ROW_SPLIT              | row-split prefill at concurrency 1 (vLLM)  | 1       |
@@ -64,6 +65,9 @@ MOE_DECODE_GLUE_ENV = "QWEN38_MOE_DECODE_GLUE"
 # One input-projection matmul per layer: the GDN's [qkv | z | a | b] and the one-user-per-chip attention's
 # [q | k | v | gate] weights, interleaved in DRAM (Galaxy sets no DRAM-sharded weights, which used to turn both off).
 FUSED_PROJ_ENV = "QWEN38_FUSED_PROJ"
+# Read the PLE n-gram table (~95 GiB, memory-mapped) into the page cache in the background at startup: a decode step
+# looks up ~500 random rows, and a row not in memory costs a disk read (Qwen38NGramEmbedding.preload).
+NGRAM_PRELOAD_ENV = "QWEN38_NGRAM_PRELOAD"
 ASYNC_TP_REDUCE_ENV = "QWEN38_ASYNC_TP_REDUCE"
 # The decode projections the Galaxy sweep validated (GDN separate qkvz / out, slot attention k / v / out) with the 1D
 # configs of tt/decode_matmul.py instead of the TTNN default ones.
@@ -98,6 +102,7 @@ SWITCH_ENVS = (
     MOE_DECODE_L1_ENV,
     MOE_DECODE_GLUE_ENV,
     FUSED_PROJ_ENV,
+    NGRAM_PRELOAD_ENV,
     ASYNC_TP_REDUCE_ENV,
     DECODE_MATMUL_1D_ENV,
     ROW_SPLIT_ENV,
@@ -204,12 +209,13 @@ class RunConfig:
     # The routed experts of a prefill pass run sparsely (tt/sparse_moe.py) from SPARSE_MIN_TOKENS_PER_ROW tokens per
     # row, in both layouts; shorter passes and decode stay dense.
     sparse_prefill: bool = True
-    multicore_router: bool = False
-    fused_shared_expert: bool = False
+    multicore_router: bool = True
+    fused_shared_expert: bool = True
     fused_hc: bool = False
     moe_decode_l1: bool = True
     moe_decode_glue: bool = True
     fused_projections: bool = True
+    ngram_preload: bool = True
     async_tp_reduce: bool = False
     decode_matmul_1d: bool = True
     # The vLLM wrapper's row-split prefill: one request alone, longer than split_min_tokens, on all 8 mesh rows.
@@ -234,12 +240,13 @@ class RunConfig:
         return cls(
             gdn_decode_fused=gdn_decode_fused,
             sparse_prefill=env_flag(SPARSE_PREFILL_ENV, default=True, environ=environ),
-            multicore_router=env_flag(MULTICORE_ROUTER_ENV, environ=environ),
-            fused_shared_expert=env_flag(FUSED_SHARED_EXPERT_ENV, environ=environ),
+            multicore_router=env_flag(MULTICORE_ROUTER_ENV, default=True, environ=environ),
+            fused_shared_expert=env_flag(FUSED_SHARED_EXPERT_ENV, default=True, environ=environ),
             fused_hc=env_flag(FUSED_HC_ENV, environ=environ),
             moe_decode_l1=env_flag(MOE_DECODE_L1_ENV, default=True, environ=environ),
             moe_decode_glue=env_flag(MOE_DECODE_GLUE_ENV, default=True, environ=environ),
             fused_projections=env_flag(FUSED_PROJ_ENV, default=True, environ=environ),
+            ngram_preload=env_flag(NGRAM_PRELOAD_ENV, default=True, environ=environ),
             async_tp_reduce=env_flag(ASYNC_TP_REDUCE_ENV, environ=environ),
             decode_matmul_1d=env_flag(DECODE_MATMUL_1D_ENV, default=True, environ=environ),
             row_split=env_flag(ROW_SPLIT_ENV, default=True, environ=environ),
@@ -256,6 +263,7 @@ class RunConfig:
         args.gdn_decode_fused = self.gdn_decode_fused
         args.fused_input_proj = self.fused_projections
         args.decode_matmul_1d = self.decode_matmul_1d
+        args.ngram_preload = self.ngram_preload
         args.moe_sparse_prefill = self.sparse_prefill
         args.moe_multicore_router = self.multicore_router
         args.moe_fused_shared_expert = self.fused_shared_expert
@@ -369,6 +377,7 @@ def active_config(model, traced, sample_on_device=False):
                 + [bool(getattr(a, "_fused_qkv", False)) for a in attn]
             )
         ),
+        "ngram_preload": _on_off(bool(getattr(model, "ngram_preload_started", False))),
         # n/a with one user per chip: the async all-reduce needs one decode token per row (check_async_tp_reduce).
         "async_tp_reduce": "n/a" if model.slots is not None else _on_off(model.async_tp_reducer.enabled),
         "gdn_decode_fused": _on_off(_same(bool(g.decode_fused) for g in gdn)),
