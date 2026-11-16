@@ -34,6 +34,7 @@ Tensor gdn_decode(
     const Tensor& g,
     const Tensor& state,
     float scale,
+    float eps,
     const tt::tt_metal::MemoryConfig& output_mem_config);
 
 }  // namespace ttnn::prim

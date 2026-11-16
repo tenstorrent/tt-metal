@@ -134,9 +134,8 @@ tt::tt_metal::ProgramDescriptor GdnDecodeProgramFactory::create_descriptor(
     compute.kernel_source = kdir + "compute/gdn_decode.cpp";
     compute.source_type = KernelDescriptor::SourceType::FILE_PATH;
     compute.core_ranges = all_cores;
-    constexpr float l2_norm_eps = 1e-6f;  // same epsilon as l2_norm_ttnn
     compute.compile_time_args = {
-        Kt, std::bit_cast<uint32_t>(params.scale), std::bit_cast<uint32_t>(l2_norm_eps), Vt};
+        Kt, std::bit_cast<uint32_t>(params.scale), std::bit_cast<uint32_t>(params.eps), Vt};
     compute.config = ComputeConfigDescriptor{
         .math_fidelity = MathFidelity::HiFi4,
         .fp32_dest_acc_en = true,

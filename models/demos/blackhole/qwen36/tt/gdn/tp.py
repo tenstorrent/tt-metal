@@ -14,6 +14,7 @@ import torch
 import ttnn
 from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.experimental.gated_attention_gated_deltanet.tt.ttnn_delta_rule_ops import (
+    L2_NORM_EPS,
     recurrent_gated_delta_rule_decode_reordered_ttnn,
 )
 from models.experimental.gated_attention_gated_deltanet.tt.ttnn_delta_rule_seq import (
@@ -991,7 +992,7 @@ class TPGatedDeltaNet:
             ttnn.deallocate(t)
 
         o = ttnn.transformer.gdn_decode(
-            q32, k32, v32, beta32, g32, self.rec_state, scale=self.scale, memory_config=_L1
+            q32, k32, v32, beta32, g32, self.rec_state, scale=self.scale, eps=L2_NORM_EPS, memory_config=_L1
         )
         for t in (q32, k32, v32, beta32, g32):
             ttnn.deallocate(t)

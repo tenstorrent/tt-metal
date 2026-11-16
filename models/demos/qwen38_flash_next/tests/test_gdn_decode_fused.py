@@ -13,12 +13,13 @@ import torch
 import ttnn
 from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy, pcc
 from models.experimental.gated_attention_gated_deltanet.tt.ttnn_delta_rule_ops import (
+    L2_NORM_EPS,
     recurrent_gated_delta_rule_decode_reordered_ttnn,
 )
 
 H, K, V = 12, 128, 128
 SCALE = K**-0.5  # q scale, as in the model (TPGatedDeltaNet.scale)
-EPS = 1e-6  # l2 norm epsilon, as in l2_norm_ttnn
+EPS = L2_NORM_EPS  # l2 norm epsilon, the one value the op and l2_norm_ttnn share
 STEPS = 8
 # The long parity run, checked every LONG_CHECK_EVERY steps and at its last step.
 LONG_STEPS = 128
@@ -109,7 +110,7 @@ def test_gdn_decode_fused_matches_reference(mesh_device, batch, state_memory):
         g = -torch.rand(batch, 1, H, generator=gen) * 2
 
         dev = [_upload(mesh_device, x, ttnn.L1_MEMORY_CONFIG) for x in (q, k, v, beta, g)]
-        o_dev = ttnn.transformer.gdn_decode(*dev, h_dev, scale=SCALE)
+        o_dev = ttnn.transformer.gdn_decode(*dev, h_dev, scale=SCALE, eps=EPS)
         for t in dev:
             ttnn.deallocate(t)
         o_ref, h_ref = _reference_step(q.double(), k.double(), v.double(), beta.double(), g.double(), h_ref)
@@ -142,7 +143,7 @@ def _upload_bf16(mesh_device, x):
 def _fused_step(q, k, v, beta, g, h):
     """The model's fused decode (TPGatedDeltaNet._recurrence_decode_fused): fp32 typecasts, then the op."""
     q, k, v, beta, g = (ttnn.typecast(t, ttnn.float32) for t in (q, k, v, beta, g))
-    o = ttnn.transformer.gdn_decode(q, k, v, beta, g, h, scale=SCALE)
+    o = ttnn.transformer.gdn_decode(q, k, v, beta, g, h, scale=SCALE, eps=EPS)
     for t in (q, k, v, beta, g):
         ttnn.deallocate(t)
     return o, h

@@ -21,6 +21,7 @@ import torch
 import ttnn
 from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy, pcc
 from models.experimental.gated_attention_gated_deltanet.tt.ttnn_delta_rule_ops import (
+    L2_NORM_EPS,
     recurrent_gated_delta_rule_decode_reordered_ttnn,
 )
 
@@ -59,7 +60,7 @@ def _current_step(mesh_device, inputs, state):
 
 def _fused_step(mesh_device, inputs, state):
     q, k, v, beta, g = (ttnn.typecast(inputs[name], ttnn.float32) for name in ("q", "k", "v", "beta", "g"))
-    o = ttnn.transformer.gdn_decode(q, k, v, beta, g, state, scale=SCALE)
+    o = ttnn.transformer.gdn_decode(q, k, v, beta, g, state, scale=SCALE, eps=L2_NORM_EPS)
     for t in (q, k, v, beta, g):
         ttnn.deallocate(t)
     return o

@@ -10,6 +10,7 @@ namespace ttnn::prim {
 struct GdnDecodeParams {
     tt::tt_metal::MemoryConfig output_mem_config;
     float scale;  // multiplies q after its l2 norm
+    float eps;    // l2 norm epsilon: |x| = sqrt(x . x + eps)
 };
 
 // All fp32, TILE, interleaved. q and k are raw; the kernel l2-normalizes both and scales q.

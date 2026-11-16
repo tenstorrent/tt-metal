@@ -51,6 +51,8 @@ void GdnDecodeDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(
         std::isfinite(attrs.scale) && attrs.scale > 0.0f, "gdn_decode: scale must be positive and finite, got {}",
         attrs.scale);
+    TT_FATAL(
+        std::isfinite(attrs.eps) && attrs.eps > 0.0f, "gdn_decode: eps must be positive and finite, got {}", attrs.eps);
 }
 
 GdnDecodeDeviceOperation::spec_return_value_t GdnDecodeDeviceOperation::compute_output_specs(
@@ -72,9 +74,11 @@ Tensor gdn_decode(
     const Tensor& g,
     const Tensor& state,
     float scale,
+    float eps,
     const tt::tt_metal::MemoryConfig& output_mem_config) {
     using OperationType = GdnDecodeDeviceOperation;
-    auto attrs = OperationType::operation_attributes_t{.output_mem_config = output_mem_config, .scale = scale};
+    auto attrs =
+        OperationType::operation_attributes_t{.output_mem_config = output_mem_config, .scale = scale, .eps = eps};
     auto tensor_args = OperationType::tensor_args_t{.q = q, .k = k, .v = v, .beta = beta, .g = g, .state = state};
     return ttnn::device_operation::launch<OperationType>(attrs, tensor_args);
 }
