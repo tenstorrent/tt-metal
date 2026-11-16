@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Device profile of TPGatedDeltaNet on Galaxy (8, 4) at Flash-Next dims, random weights.
+"""Device profile of Qwen38GatedDeltaNet (the GDN the model builds) on Galaxy (8, 4), random weights.
 
 Decode: N=32 users per row as in Task 32, and N=1 as the decoder layer runs it. Prefill: T=128 at B=1.
 2 warm-up calls, then 3 profiled calls between the PROFILE_START / PROFILE_END signposts.
@@ -16,9 +16,10 @@ import torch
 from tracy import signpost
 
 import ttnn
-from models.demos.blackhole.qwen36.tt.gdn.tp import TPGatedDeltaNet, load_gdn_weights_tp
+from models.demos.blackhole.qwen36.tt.gdn.tp import load_gdn_weights_tp
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy, to_rows
+from models.demos.qwen38_flash_next.tt.gdn import Qwen38GatedDeltaNet
 from models.demos.qwen38_flash_next.tt.model_config import Qwen38FlashNextModelArgs
 from models.tt_transformers.tt.ccl import TT_CCL
 
@@ -30,14 +31,18 @@ def _build_gdn(mesh_device, batch, decode_fused):
     os.environ.setdefault("HF_MODEL", "Qwen/Qwen3.8-Flash-Next")
     args = Qwen38FlashNextModelArgs(mesh_device, max_batch_size=1, max_seq_len=256)
     # Model args assert one user per row since TEN-14; Task 32 profiled decode at 32 users per row (da7b94f9a1),
-    # and TPGatedDeltaNet reads the batch only from args.max_batch_size.
+    # and the GDN reads the batch only from args.max_batch_size.
     args.max_batch_size = batch
     hf_gdn = ref.gdn(ref.text_config())
-    gdn = TPGatedDeltaNet(
-        mesh_device, args, load_gdn_weights_tp(mesh_device, ref.state_dict(hf_gdn), args), TT_CCL(mesh_device)
+    # The class the model builds (Qwen38FlashNextDecoderLayer), with the switch passed the same way.
+    gdn = Qwen38GatedDeltaNet(
+        mesh_device,
+        args,
+        load_gdn_weights_tp(mesh_device, ref.state_dict(hf_gdn), args),
+        TT_CCL(mesh_device),
+        decode_fused=decode_fused,
     )
     gdn.reset_state()
-    gdn.decode_fused = decode_fused
     return gdn, args
 
 
