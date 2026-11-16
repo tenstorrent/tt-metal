@@ -45,6 +45,7 @@ from models.demos.qwen38_flash_next.tt.row_split import row_split_mode, takes_ro
 from models.demos.qwen38_flash_next.tt.run_config import RunConfig, log_active_config, repo_commit
 from models.demos.qwen38_flash_next.tt.sampling import SlotRequest, TokenSampler, params_per_slot, sample_step
 from models.demos.qwen38_flash_next.tt.slot_trace import SlotDecodeTrace, check_trace_region
+from models.demos.qwen38_flash_next.tt.sparse_moe import fabric2d_router_config
 
 MESH_SHAPE = (8, 4)
 SAMPLING_REPORT_STEPS = 64  # sampled decode steps between two log lines of the sampling path counts
@@ -129,6 +130,13 @@ class Qwen38FlashNextForCausalLM:
         self.row_split = run_config.row_split
         self.sampler = TokenSampler(model.vocab)
         self._decode_steps = 0  # sampled decode steps, for the path report every SAMPLING_REPORT_STEPS
+
+    @classmethod
+    def fabric_router_config(cls, vllm_config=None):
+        """vllm-tt-plugin hook, called before the serving mesh opens: the fabric-2D sparse MoE needs larger fabric
+        packets than the default (sparse_moe.fabric2d_router_config), so with QWEN38_SPARSE_FABRIC2D on the mesh opens
+        with its router config, as demo.open_galaxy does; None (ttnn's default routers) otherwise."""
+        return fabric2d_router_config() if RunConfig.from_env().sparse_fabric2d else None
 
     @classmethod
     def get_max_tokens_all_users(cls, max_model_len, max_num_seqs=None, **kwargs):

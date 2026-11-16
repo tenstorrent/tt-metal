@@ -674,3 +674,18 @@ def test_row_split_can_be_turned_off(monkeypatch):
     wrapper = Qwen38FlashNextForCausalLM(RecordingModel(), per_lane=COLS)
     _prefill(wrapper, [list(range(LONG))], slots=[5], occupied_slots=[])
     assert not wrapper.model.splits and len(wrapper.model.prefills) == 1
+
+
+@pytest.mark.parametrize("fabric2d", ["0", "1"])
+def test_fabric_router_config_follows_the_fabric2d_switch(monkeypatch, fabric2d):
+    """vllm-tt-plugin opens the serving mesh with the wrapper's fabric_router_config: the fabric-2D MoE's larger
+    packets with QWEN38_SPARSE_FABRIC2D on, ttnn's default routers (None) with it off."""
+    from models.demos.qwen38_flash_next.tt.run_config import SPARSE_FABRIC2D_ENV
+    from models.demos.qwen38_flash_next.tt.sparse_moe import FABRIC2D_MAX_PAYLOAD_BYTES
+
+    monkeypatch.setenv(SPARSE_FABRIC2D_ENV, fabric2d)
+    config = Qwen38FlashNextForCausalLM.fabric_router_config(vllm_config=None)
+    if fabric2d == "0":
+        assert config is None
+    else:
+        assert config.max_packet_payload_size_bytes == FABRIC2D_MAX_PAYLOAD_BYTES
