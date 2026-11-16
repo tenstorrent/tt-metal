@@ -36,6 +36,8 @@ namespace tt::tt_fabric::mesh::experimental {
 static constexpr uint32_t HORIZON_ATT_WORKER_GRID_X = 2;
 static constexpr uint32_t HORIZON_ATT_ENDPOINT_SHIFT = 26;
 static constexpr uint64_t HORIZON_ATT_OFFSET_MASK = (uint64_t(1) << HORIZON_ATT_ENDPOINT_SHIFT) - 1;
+// A cross-chip routing table entry is a tile's 4 MB slot of flat addresses, its whole L1.
+static constexpr uint64_t HORIZON_TILE_SLOT_BYTES = uint64_t(1) << 22;
 
 namespace horizon_detail {
 // Decodes a Horizon ATT-encoded noc_address (bits [25:0] = local offset, bits [31:26] = ATT selector)
@@ -75,8 +77,7 @@ FORCE_INLINE void fabric_unicast_noc_unicast_write(
 
     const uint64_t noc_addr = noc_unicast_command_header.noc_address;
     const uint64_t local_offset = noc_addr & HORIZON_ATT_OFFSET_MASK;
-    // Horizon NOC2AXI crossbar window is 1 MB per tile slot.
-    ASSERT(local_offset + size <= (1u << 20));
+    ASSERT(local_offset + size <= HORIZON_TILE_SLOT_BYTES);
     const uint64_t remote_addr = horizon_detail::resolve_destination_flat_address(noc_addr, dst_dev_id, dst_mesh_id);
     noc_async_write(src_addr, remote_addr, size);
 }
@@ -120,7 +121,7 @@ FORCE_INLINE void fabric_unicast_noc_unicast_write_with_state(
     ASSERT(
         (packet_header->command_fields.unicast_write.noc_address & HORIZON_ATT_OFFSET_MASK) +
             packet_header->payload_size_bytes <=
-        (1u << 20));
+        HORIZON_TILE_SLOT_BYTES);
     const uint64_t flat = horizon_detail::resolve_destination_flat_address(
         packet_header->command_fields.unicast_write.noc_address,
         static_cast<uint8_t>(packet_header->dst_start_chip_id),
@@ -250,7 +251,8 @@ FORCE_INLINE void fabric_unicast_noc_scatter_write(
                                         ? noc_unicast_scatter_command_header.chunk_size[i]
                                         : static_cast<uint16_t>(size - src_offset);
         ASSERT(
-            (noc_unicast_scatter_command_header.noc_address[i] & HORIZON_ATT_OFFSET_MASK) + chunk_size <= (1u << 20));
+            (noc_unicast_scatter_command_header.noc_address[i] & HORIZON_ATT_OFFSET_MASK) + chunk_size <=
+            HORIZON_TILE_SLOT_BYTES);
         const uint64_t flat = horizon_detail::resolve_destination_flat_address(
             noc_unicast_scatter_command_header.noc_address[i], dst_dev_id, dst_mesh_id);
         noc_async_write(src_addr + src_offset, flat, chunk_size);
@@ -411,7 +413,7 @@ FORCE_INLINE void fabric_unicast_noc_scatter_write_with_state(
         ASSERT(
             (packet_header->command_fields.unicast_scatter_write.noc_address[i] & HORIZON_ATT_OFFSET_MASK) +
                 chunk_size <=
-            (1u << 20));
+            HORIZON_TILE_SLOT_BYTES);
         const uint64_t flat = horizon_detail::resolve_destination_flat_address(
             packet_header->command_fields.unicast_scatter_write.noc_address[i], dev_id, mesh_id);
         noc_async_write(src_addr + src_offset, flat, chunk_size);
