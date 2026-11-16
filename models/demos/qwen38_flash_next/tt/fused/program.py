@@ -107,14 +107,37 @@ def writer_kernel(source, cores, compile_time_args, runtime_args, named=()):
     return _kernel(source, cores, compile_time_args, runtime_args, ttnn.WriterConfigDescriptor(), named)
 
 
-def compute_kernel(source, cores, runtime_args, named=(), *, fp32_dest=False):
+CB_COUNT = 64  # NUM_CIRCULAR_BUFFERS (the maximum over architectures): the length unpack_to_dest_mode must have
+
+
+def compute_kernel(source, cores, runtime_args, named=(), *, fp32_dest=False, unpack_to_dest_fp32=()):
+    """unpack_to_dest_fp32: CB indices unpacked straight into an fp32 dest (exact fp32, for SFPU math on them); the
+    FPU path would truncate fp32 inputs to tf32."""
     config = ttnn.ComputeConfigDescriptor(
         math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=fp32_dest
     )
+    if unpack_to_dest_fp32:
+        modes = [ttnn.UnpackToDestMode.Default] * CB_COUNT
+        for cb in unpack_to_dest_fp32:
+            modes[cb] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        vector = getattr(ttnn, "VectorUnpackToDestMode", None) or ttnn._ttnn.program_descriptor.VectorUnpackToDestMode
+        config.unpack_to_dest_mode = vector(modes)
     return _kernel(source, cores, [], runtime_args, config, named)
 
 
-def run(io_tensors: Sequence, kernels, cbs):
+def semaphore(id, cores, initial=0):
+    """A semaphore at one L1 address on every core of cores (get_semaphore(id) in a kernel), set to initial at each
+    launch."""
+    return ttnn.SemaphoreDescriptor(id=id, core_ranges=cores, initial_value=initial)
+
+
+def noc_xy(mesh, core):
+    """The NoC (virtual) coordinates of a logical worker core; the same on every chip of the mesh."""
+    c = mesh.worker_core_from_logical_core(core)
+    return c.x, c.y
+
+
+def run(io_tensors: Sequence, kernels, cbs, semaphores=()):
     """Inputs first, the pre-allocated output last; returns the output."""
-    descriptor = ttnn.ProgramDescriptor(kernels=list(kernels), semaphores=[], cbs=list(cbs))
+    descriptor = ttnn.ProgramDescriptor(kernels=list(kernels), semaphores=list(semaphores), cbs=list(cbs))
     return ttnn.generic_op(list(io_tensors), descriptor)

@@ -206,3 +206,98 @@ def test_fused_write_caches_and_traces(mesh_device):
             torch.testing.assert_close(per_device(mesh_device, traced), expected(h3, y3, gains), rtol=0, atol=0)
     finally:
         ttnn.release_trace(mesh_device, trace_id)
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize("tokens", FUSED_TOKENS + [128], ids=[f"decode{n}" for n in FUSED_TOKENS] + ["prefill128"])
+def test_fused_read_matches_hf(mesh_device, tokens):
+    """With fused=True, forward_pre (block input and gains) and the final mixer run the fused read at one tile row: they
+    match HF like the chain does, and the chain closely (same rounding points, another summation order); a prefill
+    keeps the chain (identical)."""
+    cfg = ref.text_config()
+    hf_hc, hf_mixer = ref.hyper_connection(cfg), ref.hyper_connection(cfg, seed=2, combine=False)
+    hc, mixer = _hc(mesh_device, cfg, hf_hc), _hc(mesh_device, cfg, hf_mixer, combine=False)
+    h, y = _inputs(mesh_device.shape[0], tokens, cfg, seed=10)
+    x_ref, inj_ref, _ = _reference(hf_hc, h, y)
+    mix_ref, _, _ = _reference(hf_mixer, h)
+    h_tt = to_rows(mesh_device, h[:, None])
+    out = {}
+    for fused in (False, True):
+        hc.fused = mixer.fused = fused
+        x, gains = hc.forward_pre(h_tt)
+        out[fused] = [per_device(mesh_device, t) for t in (x, gains, mixer.mix(h_tt))]
+    x_f, gains_f, mix_f = out[True]
+    assert_rows_match(x_f, x_ref, PCC, f"fused block input N={tokens}")
+    assert_rows_match(mix_f, mix_ref, PCC, f"fused final mixer N={tokens}")
+    for c in range(mesh_device.shape[1]):
+        torch.testing.assert_close(2 * gains_f[:, c, :, : cfg.hc_count], inj_ref, atol=2e-2, rtol=0)
+    for actual, chain, what in zip(out[True], out[False], ("block input", "gains", "final mixer")):
+        if tokens > ttnn.TILE_SIZE:
+            torch.testing.assert_close(actual, chain, rtol=0, atol=0, msg=f"prefill {what} must keep the chain")
+        elif what == "gains":
+            # hc_count values per token: a PCC over so few is swung by one bf16 rounding; allow 2 ulps of a sigmoid.
+            torch.testing.assert_close(
+                actual[..., : cfg.hc_count],
+                chain[..., : cfg.hc_count],
+                atol=2**-7,
+                rtol=0,
+                msg=f"fused gains N={tokens}",
+            )
+        else:
+            _assert_chips_match(actual, chain, 0.9999, f"fused {what} vs the chain N={tokens}")
+
+
+def _assert_chips_match(actual, chain, min_pcc, what):
+    """actual and chain both [rows, cols, ...]: every chip must match the same chip on the chain."""
+    for c in range(actual.shape[1]):
+        assert_rows_match(actual[:, c : c + 1], chain[:, c], min_pcc, f"{what} (col {c})")
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=16 << 20)
+def test_fused_read_caches_and_traces(mesh_device):
+    """The fused read compiles once (new tensors are program-cache hits) and replays from a trace on its rewritten
+    input, through the whole hyper-connection (read, then write)."""
+    cfg = ref.text_config()
+    hc = _hc(mesh_device, cfg, ref.hyper_connection(cfg), fused=True)
+    rows = mesh_device.shape[0]
+    mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=(0, None))
+
+    def step(h_tt, y_tt):
+        x, gains = hc.forward_pre(h_tt)
+        return x, hc.forward_post(h_tt, y_tt, gains)
+
+    def expected(h, y):
+        hc.fused = False
+        x, post = step(to_rows(mesh_device, h[:, None]), to_rows(mesh_device, y[:, None]))
+        hc.fused = True
+        return per_device(mesh_device, x), per_device(mesh_device, post)
+
+    h, y = _inputs(rows, 32, cfg, seed=11)
+    h_tt, y_tt = to_rows(mesh_device, h[:, None]), to_rows(mesh_device, y[:, None])
+    step(h_tt, y_tt)  # compiles
+    programs = mesh_device.num_program_cache_entries()
+    h2, y2 = _inputs(rows, 32, cfg, seed=12)
+    x2, post2 = step(to_rows(mesh_device, h2[:, None]), to_rows(mesh_device, y2[:, None]))
+    assert mesh_device.num_program_cache_entries() == programs, "a new set of tensors compiled the fused read again"
+    for actual, chain in zip((x2, post2), expected(h2, y2)):
+        _assert_chips_match(per_device(mesh_device, actual), chain, 0.9999, "fused vs chain, new tensors")
+
+    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    traced_x, traced_post = step(h_tt, y_tt)
+    ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+    try:
+        for seed in (13, 14):
+            h3, y3 = _inputs(rows, 32, cfg, seed=seed)
+            ttnn.copy_host_to_device_tensor(
+                ttnn.from_torch(h3[:, None], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper), h_tt
+            )
+            ttnn.copy_host_to_device_tensor(
+                ttnn.from_torch(y3[:, None], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper), y_tt
+            )
+            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+            for actual, chain in zip((traced_x, traced_post), expected(h3, y3)):
+                _assert_chips_match(per_device(mesh_device, actual), chain, 0.9999, f"trace replay seed {seed}")
+    finally:
+        ttnn.release_trace(mesh_device, trace_id)

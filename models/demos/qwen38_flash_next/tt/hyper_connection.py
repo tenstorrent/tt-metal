@@ -25,8 +25,9 @@ Layout: activations replicated on the 4 columns of a mesh row (each row holds it
 GDN / attention / MoE blocks; weights replicated on all 32 chips. Same code for prefill (N = S) and decode
 (N = users).
 
-With fused=True (QWEN38_FUSED_HC, tt/run_config.py), a decode step (one tile row) runs the write as one program
-(tt/fused/hc_write.py, bitwise equal to the chain below); prefill keeps the chain.
+With fused=True (QWEN38_FUSED_HC, tt/run_config.py), a decode step (one tile row) runs the read as two programs
+(tt/fused/hc_read.py: norm, W_di, act and gains, then gate and stream sum; the chain's rounding points, not its summation
+order) and the write as one (tt/fused/hc_write.py, bitwise equal to the chain below); prefill keeps the chain.
 """
 
 from pathlib import Path
@@ -35,7 +36,7 @@ import torch
 
 import ttnn
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
-from models.demos.qwen38_flash_next.tt.fused import hc_write
+from models.demos.qwen38_flash_next.tt.fused import hc_read, hc_write
 
 TILE = ttnn.TILE_SIZE
 
@@ -187,6 +188,8 @@ class HyperConnection:
         # fp32: 1 + w needs more mantissa bits than bf16 has (HF computes it in fp32 from the bf16 weight).
         # [1, 1, 1, H] in TILE layout is the RMSNorm weight format (one tile row, padded).
         self.norm_scale = [put(lambda s=s: norm_scale(s), f"hc_norm_{s}", dtype=ttnn.float32) for s in range(hc_count)]
+        # The fused read's form: all streams' scales in one row [1, 1, 1, 4H] (built here, never during a trace).
+        self.norm_scale_all = ttnn.concat(self.norm_scale, dim=-1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
         def w_di():
             w = torch.zeros(width, self.di_width)
@@ -271,10 +274,23 @@ class HyperConnection:
         ttnn.deallocate(x)
         return x_bf16, di
 
+    def _fused_read(self, h):
+        """The fused read (tt/fused/hc_read.py) -> (x, gains or None), or None where it does not take h."""
+        if not (self.fused and hc_read.supports(h, self.hc_count, self.di_width // TILE)):
+            return None
+        xn, act, gains = hc_read.hc_read_a(h, self.norm_scale_all, self.w_di, self.hc_count, self.eps, self.combine)
+        x = hc_read.hc_read_b(act, xn, self.w_up, self.hc_count)
+        ttnn.deallocate(xn)
+        ttnn.deallocate(act)
+        return x, gains
+
     def forward_pre(self, h):
         """h [1, 1, N, 4H] -> (block input x [1, 1, N, H], gains [1, 1, N, 32]: sigmoid of the inject logits in
         columns 0..hc_count-1, padding after; forward_post applies the factor 2)."""
         assert self.combine, "the final mixer has no injection: use mix()"
+        fused = self._fused_read(h)
+        if fused is not None:
+            return fused
         x, di = self._mix(h)
         n = di.shape[-2]
         inj = ttnn.slice(di, (0, 0, 0, self.lowrank), (1, 1, n, self.di_width))
@@ -305,6 +321,9 @@ class HyperConnection:
 
     def mix(self, h):
         """Final hyper_connection_mixer: h [1, 1, N, 4H] -> [1, 1, N, H] (the lm_head input)."""
+        fused = self._fused_read(h)
+        if fused is not None:
+            return fused[0]
         x, di = self._mix(h)
         ttnn.deallocate(di)
         return x
