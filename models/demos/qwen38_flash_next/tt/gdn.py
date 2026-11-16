@@ -46,6 +46,7 @@ from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.demos.blackhole.qwen36.tt.gdn import fused_chunk
 from models.demos.blackhole.qwen36.tt.gdn import tp as qwen36_gdn
 from models.demos.blackhole.qwen36.tt.gdn.tp import TPGatedDeltaNet
+from models.demos.qwen38_flash_next.tt.decode_matmul import is_decode
 from models.demos.qwen38_flash_next.tt.row_split import ROW_ALIGN
 from models.demos.qwen38_flash_next.tt.run_config import GDN_STATE_BF16_ENV, gdn_state_bf16
 from models.demos.qwen38_flash_next.tt.slots import per_chip
@@ -253,6 +254,21 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         # SiLU stays separate (folding via conv_config.activation drops PCC to ~0.84 on this depthwise).
         result = (ttnn.silu(out, memory_config=_dram), new_state)
         return result
+
+    def _col_proj(self, x, weight, decode_progcfg, out_memory_config=ttnn.DRAM_MEMORY_CONFIG):
+        """The separate qkvz projection (qwen36 _project_qkvzab without the fused weight): in decode, the 1D config of
+        QWEN38_DECODE_MATMUL_1D (tt/decode_matmul.py) on the interleaved weight; else qwen36's (TTNN default on the 2D
+        mesh)."""
+        config = getattr(self.args, "gdn_qkvz_split_decode_1d_progcfg", None)
+        qkvz_decode = (
+            config is not None
+            and not self._dram_sharded
+            and is_decode(x)
+            and weight.shape[-1] == self.args.gdn_qkvz_dim_tp
+        )
+        if qkvz_decode:
+            return tpc.matmul_1d_decode(x, weight, config, self.cfg, out_memory_config=out_memory_config)
+        return super()._col_proj(x, weight, decode_progcfg, out_memory_config=out_memory_config)
 
     def forward_prefill(self, *args, **kwargs):
         with _fp32_g_gate():

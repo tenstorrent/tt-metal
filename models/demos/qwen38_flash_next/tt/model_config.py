@@ -21,6 +21,7 @@ from pathlib import Path
 from loguru import logger
 
 from models.demos.blackhole.qwen36.tt.model_config import Qwen36ModelArgs
+from models.demos.qwen38_flash_next.tt import decode_matmul
 from models.demos.qwen38_flash_next.tt.qwen4_exp_config import QWEN4_EXP_MODEL_TYPES, register_qwen4_exp_config
 from models.demos.qwen38_flash_next.tt.rope import (
     HF_OVERRIDES_ENV,
@@ -85,6 +86,12 @@ class Qwen38FlashNextModelArgs(Qwen36ModelArgs):
         self.hc_lowrank = text_config.hc_lowrank  # rank of the stream-mixing projection
         self.ple_layer_ids = [i - 1 for i in text_config.ple_layer_ids]  # config is 1-indexed
         self.indexer_budget = text_config.indexer_budget  # QSA keeps all tokens up to this context
+
+        # Decode projection configs (tt/decode_matmul.py), None: the TTNN default config.
+        self.gdn_qkvz_split_decode_1d_progcfg = None
+        self.slot_attn_decode = None
+        if mesh_device is not None and self.num_devices > 1 and self.decode_matmul_1d:
+            self._init_decode_matmul_configs(mesh_device, text_config)
 
         # MoE (every layer is sparse: 512 routed experts, top-10, plus a gated shared expert).
         self.moe_num_experts = getattr(text_config, "num_experts", 0) or 0
@@ -182,6 +189,19 @@ class Qwen38FlashNextModelArgs(Qwen36ModelArgs):
         self.act_dtype = ttnn.bfloat16
         if self.num_devices > 1:
             self._init_tp_config(mesh_device)
+
+    def _init_decode_matmul_configs(self, mesh_device, text_config):
+        """The 1D decode configs of QWEN38_DECODE_MATMUL_1D (tt/decode_matmul.py)."""
+        grid = mesh_device.compute_with_storage_grid_size()
+        # qwen36's decode branches for GDN out, the row layout's attention out and the fused in-projections, with the
+        # configs Qwen36ModelArgs built from these args' per-chip shapes (is_2d_tp turned them off).
+        self.proj_1d_decode = True
+        self.gdn_qkvz_split_decode_1d_progcfg = decode_matmul.decode_1d_config(
+            self.dim, self.gdn_qkvz_dim_tp, decode_matmul.GDN_QKVZ_CORES, grid
+        )
+        self.slot_attn_decode = decode_matmul.slot_attention_decode_configs(
+            self.dim, self.n_heads, self.n_kv_heads, self.head_dim, grid
+        )
 
     def checkpoint(self):
         """The safetensors checkpoint, for streaming weights layer by layer (Qwen4ExpCheckpoint)."""

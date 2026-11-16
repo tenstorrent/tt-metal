@@ -17,6 +17,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_MOE_DECODE_GLUE        | decode MoE: split view, k-sum as a matmul  | 1       |
 | QWEN38_FUSED_PROJ             | fused attention / GDN input projections    | 1       |
 | QWEN38_ASYNC_TP_REDUCE        | async TP all-reduce in decode (row layout) | 0       |
+| QWEN38_DECODE_MATMUL_1D       | 1D program configs, decode projections     | 1       |
 | QWEN38_ROW_SPLIT              | row-split prefill at concurrency 1 (vLLM)  | 1       |
 | QWEN38_SPLIT_MIN_TOKENS       | shortest prompt that takes the row split   | 2048    |
 | QWEN38_SPARSE_FABRIC2D        | fabric-2D dispatch / combine (sparse MoE)  | 1       |
@@ -64,6 +65,9 @@ MOE_DECODE_GLUE_ENV = "QWEN38_MOE_DECODE_GLUE"
 # [q | k | v | gate] weights, interleaved in DRAM (Galaxy sets no DRAM-sharded weights, which used to turn both off).
 FUSED_PROJ_ENV = "QWEN38_FUSED_PROJ"
 ASYNC_TP_REDUCE_ENV = "QWEN38_ASYNC_TP_REDUCE"
+# The decode projections (GDN in / out, slot attention k / v / out) with the 1D configs of tt/decode_matmul.py instead of
+# the TTNN default ones.
+DECODE_MATMUL_1D_ENV = "QWEN38_DECODE_MATMUL_1D"
 ROW_SPLIT_ENV = "QWEN38_ROW_SPLIT"
 SLOT_PREFILL_CACHE_ENV = "QWEN38_SLOT_PREFILL_CACHE"
 SPLIT_MIN_TOKENS_ENV = "QWEN38_SPLIT_MIN_TOKENS"
@@ -95,6 +99,7 @@ SWITCH_ENVS = (
     MOE_DECODE_GLUE_ENV,
     FUSED_PROJ_ENV,
     ASYNC_TP_REDUCE_ENV,
+    DECODE_MATMUL_1D_ENV,
     ROW_SPLIT_ENV,
     SLOT_PREFILL_CACHE_ENV,
     SPLIT_MIN_TOKENS_ENV,
@@ -206,6 +211,7 @@ class RunConfig:
     moe_decode_glue: bool = True
     fused_projections: bool = True
     async_tp_reduce: bool = False
+    decode_matmul_1d: bool = True
     # The vLLM wrapper's row-split prefill: one request alone, longer than split_min_tokens, on all 8 mesh rows.
     row_split: bool = True
     slot_prefill_cache: bool = False
@@ -235,6 +241,7 @@ class RunConfig:
             moe_decode_glue=env_flag(MOE_DECODE_GLUE_ENV, default=True, environ=environ),
             fused_projections=env_flag(FUSED_PROJ_ENV, default=True, environ=environ),
             async_tp_reduce=env_flag(ASYNC_TP_REDUCE_ENV, environ=environ),
+            decode_matmul_1d=env_flag(DECODE_MATMUL_1D_ENV, default=True, environ=environ),
             row_split=env_flag(ROW_SPLIT_ENV, default=True, environ=environ),
             slot_prefill_cache=env_flag(SLOT_PREFILL_CACHE_ENV, environ=environ),
             split_min_tokens=int(_environ(environ).get(SPLIT_MIN_TOKENS_ENV) or cls.split_min_tokens),
@@ -244,9 +251,11 @@ class RunConfig:
     def apply_to_args(self, args):
         """The decoder layer reads the GDN, MoE and hyper-connection switches from the ModelArgs (args.gdn_decode_fused
         into Qwen38GatedDeltaNet(decode_fused=...), the moe_* fields into MoEConfig.from_args, args.hc_fused into
-        HyperConnection(fused=...)); the weight loaders and layers read args.fused_input_proj."""
+        HyperConnection(fused=...), decode_matmul_1d into the decode projections' configs); the weight loaders and
+        layers read args.fused_input_proj."""
         args.gdn_decode_fused = self.gdn_decode_fused
         args.fused_input_proj = self.fused_projections
+        args.decode_matmul_1d = self.decode_matmul_1d
         args.moe_sparse_prefill = self.sparse_prefill
         args.moe_multicore_router = self.multicore_router
         args.moe_fused_shared_expert = self.fused_shared_expert
@@ -362,6 +371,8 @@ def active_config(model, traced, sample_on_device=False):
         # n/a with one user per chip: the async all-reduce needs one decode token per row (check_async_tp_reduce).
         "async_tp_reduce": "n/a" if model.slots is not None else _on_off(model.async_tp_reducer.enabled),
         "gdn_decode_fused": _on_off(_same(bool(g.decode_fused) for g in gdn)),
+        # Read from the args the layers were built with (the configs live there, tt/decode_matmul.py).
+        "decode_matmul_1d": _on_off(getattr(args, "slot_attn_decode", None) is not None),
         "gdn_state": _same(_state_dtype(g) for g in gdn) or "n/a",
         "tiled_ple": _on_off(_same(bool(p.use_tiled_conv) for p in ple)),
         "kv_cache": _same(str(d).split(".")[-1].lower() for d in kv if d is not None) or "n/a",
