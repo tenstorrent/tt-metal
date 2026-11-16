@@ -293,7 +293,12 @@ class FakeModel:
         self.steps += 1
         if self.device.fail_step is not None and self.device.next_id - 1 == self.device.fail_step:
             raise RuntimeError("step failed")
-        return self._tensor("logits"), self._tensor("greedy index"), self._tensor("greedy value")
+        return (
+            self._tensor("logits"),
+            self._tensor("greedy index"),
+            self._tensor("greedy value"),
+            self._tensor("logits row-major"),
+        )
 
     def warm_sampling_candidates(self, logits):
         """Its candidates are freed at once (as Qwen38FlashNextModel.warm_sampling_candidates)."""

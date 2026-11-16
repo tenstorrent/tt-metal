@@ -58,6 +58,7 @@ from models.demos.qwen38_flash_next.tt.run_config import RunConfig, check_async_
 from models.demos.qwen38_flash_next.tt.sampling import CANDIDATES_PER_CHIP
 from models.demos.qwen38_flash_next.tt.slot_attention import PrefillChunk, QSADecodeInputs, decode_width
 from models.demos.qwen38_flash_next.tt.slots import (
+    DECODE_CQ,
     DecodeKeep,
     DecodePack,
     SlotDecodeInputs,
@@ -364,15 +365,16 @@ class Qwen38FlashNextModel:
 
     def _greedy_device(self, logits):
         """Device logits (_logits_device) -> each chip's best candidate per user of its row, over its vocab part:
-        (index in the part [1, 1, cols, 1] uint32, value [1, 1, cols, 1] fp32). Device ops only (a decode trace
-        captures them); _greedy_host picks among the row's chips. The caller keeps logits and owns the outputs."""
-        idx = ttnn.argmax(logits, dim=-1, keepdim=True)  # first index of the part's maximum
+        (index in the part [1, 1, cols, 1] uint32, value [1, 1, cols, 1] fp32, both ROW_MAJOR), and the logits
+        ROW_MAJOR [1, 1, cols, vocab / cols] (_logits_row_major, which the full read-back reads). Device ops only (a
+        decode trace captures them); _greedy_host picks among the row's chips. The caller keeps logits and owns the
+        outputs. On the ROW_MAJOR logits, because there both ops split the users' rows over the cores: on the TILE
+        logits argmax runs on one core (~5.6 ms per step) and gather scans the whole part per tile row (~31 ms)."""
+        rm = self._logits_row_major(logits)
+        idx = ttnn.argmax(rm, dim=-1, keepdim=True)  # first index of the part's maximum
         # The logit at that index, gathered (a copy, so the exact fp32 value: a max reduction rounds its inputs).
-        idx_tile = ttnn.to_layout(idx, ttnn.TILE_LAYOUT)
-        val = ttnn.gather(logits, dim=-1, index=idx_tile)
-        if idx_tile is not idx:
-            ttnn.deallocate(idx_tile)
-        return idx, val
+        val = ttnn.gather(rm, dim=-1, index=idx)
+        return idx, val, rm
 
     def _greedy_host(self, idx, val):
         """_greedy_device's candidates -> greedy token ids [rows, cols] (long): per user the highest value over its row's
@@ -454,11 +456,24 @@ class Qwen38FlashNextModel:
         """The read-back half of _logits_host: device logits -> the per-chip host tensors (waits for the device)."""
         return ttnn.from_device(logits)
 
+    def decode_logits_read(self, logits_rm):
+        """A decode step's ROW_MAJOR logits (decode_slots_device, untilized in the step) -> the per-chip host tensors.
+        Only the users' rows are read back, not the tile padding (~15 -> ~1.6 ms per step), and the host does not
+        untilize them. The untilize copies the values, so they are bit-equal to the TILE logits'. The read is enqueued
+        on DECODE_CQ behind the step and blocks until the copy is on the host, so a later replay, which overwrites the
+        trace's outputs, cannot change what it returns; the composition then works on the host copy only."""
+        return ttnn.from_device(logits_rm, queue_id=DECODE_CQ)
+
+    def _logits_row_major(self, logits):
+        """Device logits (TILE, the users' rows padded to a tile) -> ROW_MAJOR with only the users' rows."""
+        return ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
     def _logits_compose(self, logits):
-        """The host half of _logits_host: per-chip host logits -> [rows, N, vocab] fp32 torch. Each chip's
-        [1, 1, N, vocab / cols] part is converted alone and the parts are concatenated with torch (row r: its chips'
-        parts along the vocabulary): the same tensor as ConcatMesh2dToTensor dims=(0, 3), which took ~120 ms for a
-        decode step's 32 x 1 MB parts against ~10 ms (most of it the per-chip to_torch)."""
+        """The host half of _logits_host (and of a decode step's read-back, decode_logits_read): per-chip host logits
+        -> [rows, N, vocab] fp32 torch. Each chip's [1, 1, N, vocab / cols] part is converted alone and the parts are
+        concatenated with torch (row r: its chips' parts along the vocabulary): the same tensor as ConcatMesh2dToTensor
+        dims=(0, 3), which took ~120 ms for a decode step's 32 x 1 MB parts against ~10 ms (most of it the per-chip
+        to_torch)."""
         parts = [ttnn.to_torch(t) for t in ttnn.get_device_tensors(logits)]  # mesh coordinates in row-major order
         assert len(parts) == self.rows * self.cols, (len(parts), self.rows, self.cols)
         cols = self.cols
@@ -1533,7 +1548,7 @@ class Qwen38FlashNextModel:
 
     def decode_slots_device(self, inputs):
         """One decode step on device from its inputs (decode_inputs) -> (device logits [1, 1, cols, vocab / cols] per
-        chip, each chip's greedy candidate (index, value) per user (_greedy_device)). The greedy reduction is always
+        chip, each chip's greedy candidate (index, value) per user and the logits ROW_MAJOR (_greedy_device)). The greedy reduction is always
         computed (cheap); the sampling candidates are not (a 64K-wide top-k per user, ~55 ms per 48-layer step at
         batch 32): DecodeStepOutputs.candidates computes them from the logits only for steps that sample. The same
         ops every step for one QSA width: a decode trace captures this, the unpacking of the inputs included.
@@ -1587,7 +1602,8 @@ class Qwen38FlashNextModel:
 
 
 class DecodeStepOutputs:
-    """The device outputs of one decode step (decode_slots_device: logits, greedy index / value), read back on demand:
+    """The device outputs of one decode step (decode_slots_device: logits, greedy index / value, ROW_MAJOR logits),
+    read back on demand:
     greedy() the greedy ids, candidates() the sampling candidates (computed from the logits on call), logits() the
     full logits. Read them before the next step of a trace replay overwrites them. owned: close() frees them (an
     eager step); a trace's outputs stay with the trace."""
@@ -1599,7 +1615,7 @@ class DecodeStepOutputs:
 
     def logits(self):
         """-> [rows, cols, vocab] fp32."""
-        return self.model._logits_host(self.tensors[0])
+        return self.model._logits_compose(self.model.decode_logits_read(self.tensors[3]))
 
     def greedy(self):
         """-> greedy token ids [rows, cols] (long), the same as torch.argmax of the full logits."""

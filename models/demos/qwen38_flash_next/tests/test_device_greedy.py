@@ -49,7 +49,7 @@ def _candidates(model, idx, val):
 
 
 def _logits_reference(model, logits):
-    """The device logits read back the old way (ConcatMesh2dToTensor) -> [rows, cols, vocab] fp32."""
+    """The device logits read back the old way (host untilize, ConcatMesh2dToTensor) -> [rows, cols, vocab] fp32."""
     compose = ttnn.ConcatMesh2dToTensor(model.mesh, mesh_shape=tuple(model.mesh.shape), dims=(0, 3))
     return ttnn.to_torch(logits, mesh_composer=compose).reshape(model.rows, -1, model.vocab).float()
 
@@ -124,9 +124,9 @@ def test_device_greedy_matches_argmax(mesh_device):
             outputs = model.decode_slots_device(inputs)
         finally:
             inputs.free()
-        logits, idx, val = outputs
+        logits, idx, val, logits_rm = outputs
         candidates = model.sampling_candidates(logits)  # the first call compiles them (no trace yet)
-        logits_host = model._logits_host(logits)
+        logits_host = model._logits_compose(model.decode_logits_read(logits_rm))  # untilized in the step
         assert torch.equal(
             logits_host, _logits_reference(model, logits)
         ), f"eager step {step}: logits read-back changed"
@@ -146,10 +146,10 @@ def test_device_greedy_matches_argmax(mesh_device):
         for step in range(STEPS):
             width = model.decode_width(active)  # the step's trace (decode moves the positions on)
             logits_host = traced.decode(tokens, active)  # captures on the first step
-            _, _, (logits, idx, val) = traced.traces[width]
+            _, _, (logits, idx, val, _) = traced.traces[width]
             # On demand from the replay's logits, before the next replay (strict_warm_keys: no new programs here).
             candidates = model.sampling_candidates(logits)
-            # The read-back (parts concatenated with torch) against the old host composition.
+            # The read-back (untilized on device, parts concatenated with torch) against the old host composition.
             old_way = _logits_reference(model, logits)
             assert torch.equal(logits_host, old_way), f"traced step {step}: logits read-back changed"
             tokens = _check_step(model, logits_host, idx, val, f"traced step {step}", candidates)

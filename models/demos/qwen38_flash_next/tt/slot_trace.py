@@ -85,7 +85,7 @@ class SlotDecodeTrace:
             out = outputs.greedy()  # 2 values per user and chip, merged on the host
             t1 = t2 = time.perf_counter()
         else:
-            host = model._logits_read(outputs.tensors[0])
+            host = model.decode_logits_read(outputs.tensors[3])  # the step's ROW_MAJOR logits
             t1 = time.perf_counter()
             out = model._logits_compose(host)
             t2 = time.perf_counter()
