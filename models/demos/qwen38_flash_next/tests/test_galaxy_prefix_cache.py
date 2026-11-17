@@ -156,7 +156,10 @@ def test_resumed_prefill_matches_a_full_one(mesh_device, decode_mode):
     _check(out[0], out_full, "slot 0 resumed against slot 20 prefilled from 0", PCC_DEVICE)
     pos[0] = new[0].numel()
     seqs[20], refs[20], pos[20] = seqs[0], refs[0], new[0].numel()
-    assert index.recomputed_tokens and index.resumed_tokens == 256 + 256 + 512
+    # The counters start at 0 (warm_up_prefill clears the index). Resumed: slots 13, 6 and 0's resume positions.
+    # Recomputed: the first prefill's prompts, then each resumed prompt past its resume position, and slot 20's full one.
+    assert index.resumed_tokens == 256 + 256 + 512
+    assert index.recomputed_tokens == (600 + 450 + 520 + 300) + (150 + 131) + new[0].numel() + (new[0].numel() - 512)
 
     # 3. Decode every user: the resumed users' GDN / PLE state (restored, then advanced by their prefill) and n-gram
     #    context must be right; the resumed and the full user must stay together.

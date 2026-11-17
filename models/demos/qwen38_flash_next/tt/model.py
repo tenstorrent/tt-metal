@@ -41,10 +41,11 @@ import ttnn
 from models.demos.blackhole.qwen36.tt.tp_common import tp_mapper
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
 from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecoderLayer
+from models.demos.qwen38_flash_next.tt.device_memory import dram_line, dram_per_chip
 from models.demos.qwen38_flash_next.tt.gdn import gdn_state_dtype
 from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection, expand_streams
 from models.demos.qwen38_flash_next.tt.ngram_embedding import NGramConfig, Qwen38NGramEmbedding
-from models.demos.qwen38_flash_next.tt.prefix_cache import PrefixSnapshotIndex, ResumePlan
+from models.demos.qwen38_flash_next.tt.prefix_cache import PrefixSnapshotIndex, plan_resume
 from models.demos.qwen38_flash_next.tt.row_split import (
     ROW_ALIGN,
     RowSplitMesh,
@@ -282,13 +283,17 @@ class Qwen38FlashNextModel:
         self.prefix_cache = None
         if prefix_snapshots:
             assert slot_users, "prefix caching needs slot_users=True"
+            before = dram_per_chip(self.mesh)
             for layer in self.layers:
                 layer.init_snapshots(prefix_snapshots)
             self.prefix_cache = PrefixSnapshotIndex(self.rows, self.cols, prefix_snapshots, align=self.prefill_chunk)
             per_entry = sum(layer.snapshot_bytes() for layer in self.layers) * self.cols
+            after = dram_per_chip(self.mesh)
+            # The estimate next to what the allocator reports (the pool is allocated eagerly, here).
+            measured = f", allocated {(after[0] - before[0]) / 2**20:.0f} MiB" if before and after else ""
             logger.info(
-                f"Prefix cache: {prefix_snapshots} state snapshots per user, "
-                f"{prefix_snapshots * per_entry / 2**20:.0f} MiB of DRAM per chip"
+                f"Prefix cache: {prefix_snapshots} state snapshots per user, estimated "
+                f"{prefix_snapshots * per_entry / 2**20:.0f} MiB of DRAM per chip{measured}; {dram_line(self.mesh)}"
             )
 
     def reset_state(self):
@@ -979,9 +984,7 @@ class Qwen38FlashNextModel:
     def plan_prefix_resume(self, slot, tokens, cached):
         """Prefix caching: where the prompt `tokens` of the new user in `slot` resumes, of which vLLM has `cached`
         tokens, and the positions its prefill snapshots (prefix_cache.ResumePlan). Without prefix_snapshots: from 0."""
-        if self.prefix_cache is None:
-            return ResumePlan(0, cached=int(cached))
-        return self.prefix_cache.plan(self.slots.chip(slot), tokens, cached)
+        return plan_resume(self.prefix_cache, self.slots.chip(slot), tokens, cached)
 
     def _ngram_context(self):
         """Tokens of a PLE n-gram context (ngram_size - 1); 0 without PLE layers."""
@@ -1019,10 +1022,14 @@ class Qwen38FlashNextModel:
         chip's pool each, prefix_cache)."""
         if not at:
             return
-        entries = {s: self.prefix_cache.allocate(self.slots.chip(s), q, kinds) for s, (q, kinds) in at.items()}
+        index = self.prefix_cache
+        chips = {s: self.slots.chip(s) for s in at}
+        entries = {s: index.reserve(chips[s], q) for s, (q, _) in at.items()}
         for (c, e), rows in self._by_entry(entries).items():
             for layer in self.layers:
                 layer.save_snapshot(c, rows, e)
+        for s, (q, kinds) in at.items():  # valid only once every layer wrote its state (an exception leaves none)
+            index.complete(chips[s], entries[s], q, kinds)
 
     def _prefill_programs(self, passes, lengths, new, all_logits, resumed=False, saves=None):
         """Warm keys (ensure_warm) of every program variant a prefill_slots call runs. The per-user ops of the GDN and
@@ -1237,7 +1244,7 @@ class Qwen38FlashNextModel:
         }
         logger.info(
             f"prefill warm-up: {out['prefill_calls']} prefills, {runs} QSA chunk variants, {split_runs} row-split "
-            f"variants, {out['seconds']:.1f} s"
+            f"variants, {out['seconds']:.1f} s; {dram_line(getattr(self, 'mesh', None))}"
         )
         return out
 

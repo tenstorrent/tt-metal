@@ -31,6 +31,7 @@ Qwen36DecoderLayer (models/demos/blackhole/qwen36/tt/layer.py) is the structural
 replaced here by the hyper-connections.
 """
 
+import math
 from pathlib import Path
 
 import torch
@@ -272,7 +273,9 @@ class Qwen38FlashNextDecoderLayer:
         """Device bytes of one snapshot entry of one user, per chip."""
         total = self.attention.snapshot_bytes() if self.is_linear else 0
         if self.ple is not None:
-            tiles = -(-self.ple.cfg.history_len // ttnn.TILE_SIZE) * -(-self.ple.cfg.channels // ttnn.TILE_SIZE)
+            rows = math.ceil(self.ple.cfg.history_len / ttnn.TILE_SIZE)
+            cols = math.ceil(self.ple.cfg.channels / ttnn.TILE_SIZE)
+            tiles = rows * cols
             total += tiles * ttnn.TILE_SIZE * ttnn.TILE_SIZE * 4  # TILE fp32
         return total
 
@@ -289,10 +292,16 @@ class Qwen38FlashNextDecoderLayer:
         return out
 
     def save_snapshot(self, c, rows, entry):
-        """Snapshot user c's state into its pool entry `entry` on the mesh rows `rows` (bool [rows])."""
+        """Snapshot user c's state into its pool entry `entry` on the mesh rows `rows` (bool [rows]).
+
+        Reads user c's PLE conv history straight from ple_history, so it must run where ple_history is authoritative
+        for c: between slot passes (the model saves after each prefill pass), never between a _take_history(c) and its
+        _put_history(c), and never during a row split of c (its history is in ple_state until end_slot_split; the
+        row-split prefill saves no snapshots)."""
         if self.is_linear:
             self.attention.save_rows(c, rows, entry)
         if self.ple is not None:
+            assert self.ple_states[c].conv_history is None, f"save_snapshot: user {c}'s history is taken, not put back"
             dst = self._ple_snapshots[c][entry]
             h = self.ple_history  # [users, 1, L, C]: batch c is user c
             hist = ttnn.slice(h, (c, 0, 0, 0), (c + 1, 1, h.shape[-2], h.shape[-1]))

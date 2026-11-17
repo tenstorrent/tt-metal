@@ -88,6 +88,18 @@ def test_a_prefill_of_other_tokens_drops_the_entries_past_the_shared_prefix():
     assert index.tokens[CHIP].tolist() == other.tolist()
 
 
+def test_a_prefill_that_fails_leaves_only_the_shared_prefix_held():
+    index = PrefixSnapshotIndex(8, 4, 8)
+    old = _tokens(4 * STRIDE)
+    _prefill(index, old)
+    other = torch.cat([old[: 2 * STRIDE + 50], _tokens(100, seed=3)])
+    index.begin(
+        CHIP, other
+    )  # its passes overwrite the KV / QSA rows from 2 * STRIDE + 50 on, then it fails (no commit)
+    assert index.held(CHIP, old) == 2 * STRIDE + 50  # the old prompt's rows past the shared prefix are not trusted
+    assert _positions(index) == [STRIDE, 2 * STRIDE]
+
+
 def test_an_existing_snapshot_of_the_same_tokens_is_not_saved_again():
     index = PrefixSnapshotIndex(8, 4, 8)
     tokens = _tokens(2 * STRIDE + 500)
@@ -124,6 +136,16 @@ def test_protected_entries_stay_while_they_are_at_most_half_the_pool():
     assert _positions(index) == [STRIDE, 2 * STRIDE, 3 * STRIDE, 7 * STRIDE]
     index.allocate(CHIP, 8 * STRIDE, {"learn"})  # no stride left: the unshielded end entry (STRIDE, used first)
     assert _positions(index) == [2 * STRIDE, 3 * STRIDE, 7 * STRIDE, 8 * STRIDE]
+
+
+def test_a_snapshot_is_valid_only_once_its_save_completes():
+    index = PrefixSnapshotIndex(8, 4, 1)
+    index.allocate(CHIP, STRIDE, {"stride"})
+    i = index.reserve(CHIP, 2 * STRIDE)  # the only entry: its STRIDE snapshot is being overwritten
+    # A save that fails part way never completes: neither the old snapshot nor the new one can be resumed from.
+    assert index.find(CHIP, STRIDE) is None and index.find(CHIP, 2 * STRIDE) is None
+    index.complete(CHIP, i, 2 * STRIDE, {"stride"})
+    assert index.find(CHIP, 2 * STRIDE) == i
 
 
 def test_chips_are_independent():

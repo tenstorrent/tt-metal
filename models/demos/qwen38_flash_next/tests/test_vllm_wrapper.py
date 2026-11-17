@@ -12,7 +12,7 @@ from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tt import qwen38_vllm
 from models.demos.qwen38_flash_next.tt.gdn import GDN_STATE_BF16_ENV, gdn_state_dtype
 from models.demos.qwen38_flash_next.tt.model import PREFILL_CHUNK, Qwen38FlashNextModel
-from models.demos.qwen38_flash_next.tt.prefix_cache import STRIDE, PrefixSnapshotIndex
+from models.demos.qwen38_flash_next.tt.prefix_cache import STRIDE, PrefixSnapshotIndex, plan_resume
 from models.demos.qwen38_flash_next.tt.qwen38_vllm import (
     MESH_SHAPE,
     Qwen38FlashNextForCausalLM,
@@ -53,7 +53,10 @@ class RecordingModel:
         assert not self.slots.live.any()
         self.warm_ups += 1
 
-    plan_prefix_resume = Qwen38FlashNextModel.plan_prefix_resume
+    def plan_prefix_resume(self, slot, tokens, cached):
+        """Qwen38FlashNextModel.plan_prefix_resume: the same planning (prefix_cache.plan_resume) on this stand-in's
+        slot table and snapshot index."""
+        return plan_resume(self.prefix_cache, self.slots.chip(slot), tokens, cached)
 
     def prefill_slots(self, prompts, start=0, save_at=None):
         """The host side of Qwen38FlashNextModel.prefill_slots' prefix caching (the snapshot index), no device."""

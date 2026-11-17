@@ -81,6 +81,14 @@ class ResumePlan:
         return sorted(self.saves)
 
 
+def plan_resume(index, chip, tokens, cached):
+    """ResumePlan of a new user's prompt `tokens` on `chip` (vLLM has `cached` of its tokens): index.plan, or from 0
+    without an index (no prefix snapshots)."""
+    if index is None:
+        return ResumePlan(0, cached=int(cached))
+    return index.plan(chip, tokens, cached)
+
+
 class PrefixSnapshotIndex:
     """Host bookkeeping of the snapshot pool: `size` entries per chip (rows x cols); positions are multiples of
     `align` (a multiple of ALIGN)."""
@@ -148,10 +156,14 @@ class PrefixSnapshotIndex:
         self.entries = {chip: [None] * self.size for chip in self.entries}
 
     def begin(self, chip, tokens):
-        """A prefill of `tokens` on the chip starts: drop the entries whose tokens its KV no longer holds after it."""
+        """A prefill of `tokens` on the chip starts: from here on its KV / QSA rows past the shared prefix are being
+        overwritten, so the chip is known to hold only that prefix (until commit) and the entries past it are dropped.
+        A prefill that fails part way then leaves nothing that claims the overwritten rows."""
         tokens = torch.as_tensor(tokens).flatten()
         keep = min(self.held(chip, tokens), tokens.numel())
         self.entries[chip] = [e if e is not None and e.position <= keep else None for e in self.entries[chip]]
+        if chip in self.tokens:
+            self.tokens[chip] = self.tokens[chip][:keep]
 
     def use(self, chip, position):
         """The prefill resumes from the chip's entry at `position` -> its index."""
@@ -162,14 +174,25 @@ class PrefixSnapshotIndex:
         e.last_use = self._tick()
         return i
 
-    def allocate(self, chip, position, kinds):
-        """An entry for a snapshot at `position` (replacing one at the same position, else a free or evicted one)
-        -> its index; the caller writes the device state there."""
+    def reserve(self, chip, position):
+        """The entry a snapshot at `position` is written into (the one at that position, else a free or evicted one)
+        -> its index. It is invalid from here on (its old snapshot is being overwritten) until complete(): a save that
+        fails part way leaves no entry a later prefill could resume from."""
         slots = self.entries[chip]
         i = self.find(chip, position)
         if i is None:
             i = self._victim(chip)
-        slots[i] = Entry(position, set(kinds), last_use=self._tick())
+        slots[i] = None
+        return i
+
+    def complete(self, chip, i, position, kinds):
+        """Entry i of the chip holds the snapshot at `position`: every layer wrote its state there."""
+        self.entries[chip][i] = Entry(position, set(kinds), last_use=self._tick())
+
+    def allocate(self, chip, position, kinds):
+        """reserve + complete at once, for bookkeeping without device state to write (tests) -> the index."""
+        i = self.reserve(chip, position)
+        self.complete(chip, i, position, kinds)
         return i
 
     def _victim(self, chip):

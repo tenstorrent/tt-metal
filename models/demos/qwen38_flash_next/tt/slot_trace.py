@@ -26,6 +26,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.demos.qwen38_flash_next.tt.device_memory import dram_line
 from models.demos.qwen38_flash_next.tt.run_config import trace_region_size
 from models.demos.qwen38_flash_next.tt.slots import SlotDecodeInputs
 
@@ -141,7 +142,7 @@ class SlotDecodeTrace:
             f"decode traces of QSA widths {list(widths)} captured in {out['seconds']:.1f} s "
             f"({out['compile_seconds']:.1f} s compiling): {sum(out['trace_bytes'].values()) / 2**20:.1f} MiB "
             f"({max(out['trace_bytes'].values()) / 2**20:.1f} MiB the largest), trace region {used / 2**20:.1f} MiB "
-            f"used, {free / 2**20:.1f} MiB free"
+            f"used, {free / 2**20:.1f} MiB free; {dram_line(self.model.mesh)}"
         )
         return out
 
