@@ -13,7 +13,13 @@ import ttnn
 from models.demos.qwen38_flash_next.perf import compare
 from models.demos.qwen38_flash_next.perf.compare import config_diff
 from models.demos.qwen38_flash_next.tt import run_config as rc
-from models.demos.qwen38_flash_next.tt.moe import MoEConfig
+from models.demos.qwen38_flash_next.tt.moe import (
+    ROUTER_MULTICORE,
+    ROUTER_TOPK,
+    ROUTER_TOPK_PROBS,
+    MoEConfig,
+    router_path,
+)
 from models.demos.qwen38_flash_next.tt.run_config import RunConfig
 
 PACKAGE = Path(rc.__file__).resolve().parents[1]
@@ -32,6 +38,7 @@ def test_defaults_without_any_variable():
         "moe_decode_glue": True,
         "fused_projections": True,
         "ngram_preload": True,
+        "ngram_preload_wait_s": 300,
         "async_tp_reduce": False,
         "decode_matmul_1d": True,
         "row_split": True,
@@ -229,9 +236,8 @@ def _layer(linear, decode_fused=False, ple=None, kv_dtype=None, sparse_prefill=F
         else SimpleNamespace(kv_dtype=kv_dtype)
     )
     hc = SimpleNamespace(fused=False)
-    return SimpleNamespace(
-        is_linear=linear, attention=attention, moe=SimpleNamespace(cfg=cfg), ple=ple, attn_hc=hc, mlp_hc=hc
-    )
+    moe = SimpleNamespace(cfg=cfg, router_path=ROUTER_TOPK)
+    return SimpleNamespace(is_linear=linear, attention=attention, moe=moe, ple=ple, attn_hc=hc, mlp_hc=hc)
 
 
 def _model(layers, slots=True):
@@ -269,6 +275,7 @@ def test_active_config_reads_the_built_model(monkeypatch):
         "sparse_prefill": "off",
         "sparse_fabric2d": "off",
         "multicore_router": "off",
+        "router": "topk",
         "fused_shared_expert": "off",
         "fused_hc": "off",
         "moe_decode_l1": "off",
@@ -289,6 +296,33 @@ def test_active_config_reads_the_built_model(monkeypatch):
         "tt_metal": "abc1234567",
     }
     assert rc.describe(config).startswith("Flash-Next config: traced_decode=on sample_on_device=off layout=slot ")
+
+
+def test_the_line_shows_the_router_the_layers_run(monkeypatch):
+    """router: the expert selection the built MoE layers run (Qwen38MoE.router_path), not the switch; mixed when they
+    differ. ngram_preload: on when the model started a preload (its progress is not part of the line)."""
+    monkeypatch.setattr(rc, "tt_metal_commit", lambda: "x")
+    layers = _cycle()
+    for layer in layers:
+        layer.moe.cfg.multicore_router = True
+        layer.moe.router_path = ROUTER_MULTICORE
+    model = _model(layers)
+    model.ngram_preload = SimpleNamespace(state=lambda: "loading")
+    config = rc.active_config(model, traced=True)
+    assert config["multicore_router"] == "on" and config["router"] == "multicore_topk16"
+    assert config["ngram_preload"] == "on"
+    layers[3].moe.router_path = ROUTER_TOPK
+    assert rc.active_config(model, traced=True)["router"] == "mixed"
+
+
+def test_router_path_follows_the_switch_and_the_selection():
+    """The multicore router replaces the TopK over the logits; without norm_topk_prob the selection is over the
+    probabilities, where it does not apply."""
+    cfg = MoEConfig(hidden=64, n_experts=512, top_k=10, inter=32, shared_inter=128)
+    assert router_path(cfg) == ROUTER_TOPK
+    assert router_path(MoEConfig(**{**cfg.__dict__, "multicore_router": True})) == ROUTER_MULTICORE
+    probs = MoEConfig(**{**cfg.__dict__, "multicore_router": True, "norm_topk_prob": False})
+    assert router_path(probs) == ROUTER_TOPK_PROBS
 
 
 def test_async_tp_reduce_is_for_the_row_layout_only(monkeypatch):

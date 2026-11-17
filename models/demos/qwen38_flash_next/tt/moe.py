@@ -18,6 +18,7 @@ Layout (same scheme as models/demos/gpt_oss/tt/experts_throughput):
 forward(x): x [1, 1, N, H] TILE (N tokens of this row) -> [1, 1, N, H] TILE, replicated on the row.
 """
 
+import collections
 import functools
 import os
 from dataclasses import dataclass
@@ -256,7 +257,39 @@ class MoEConfig:
         return cls(**kw)
 
 
+# The expert selection a MoE layer runs (Qwen38MoE.router_path), as the active-configuration line, the router call
+# counters (Qwen38MoE.router_calls) and the log name it.
+# Multicore TopK16 (ttnn.experimental.topk_large_indices) cut to Top10, the FP32 logits of the ten gathered. Its indices
+# come from the TopK XL compute kernel, not from an index tile written by a dataflow kernel, so the NoC-built index tile
+# of the topk / sort / sampling readers (upstream tt-metal #53618) does not change it.
+ROUTER_MULTICORE = "multicore_topk16"
+# BF16 ttnn.topk Top10 (its reader builds the index tile), the FP32 logits of the ten gathered.
+ROUTER_TOPK = "topk"
+# Without norm_topk_prob: ttnn.topk over the softmax probabilities (multicore_router does not apply).
+ROUTER_TOPK_PROBS = "topk_probs"
+ROUTER_DESCRIPTIONS = {
+    ROUTER_MULTICORE: "multicore TopK16 (topk_large_indices) -> Top10, FP32 logits gathered",
+    ROUTER_TOPK: "BF16 ttnn.topk Top10, FP32 logits gathered",
+    ROUTER_TOPK_PROBS: "ttnn.topk Top10 of the softmax probabilities",
+}
+
 _LOGGED_PATHS = set()
+_LOGGED_ROUTERS = set()
+
+
+def router_path(cfg):
+    """The expert selection a MoE of this config runs (ROUTER_*)."""
+    if not cfg.norm_topk_prob:
+        return ROUTER_TOPK_PROBS
+    return ROUTER_MULTICORE if cfg.multicore_router else ROUTER_TOPK
+
+
+def _log_router(path):
+    """Log the expert selection the MoE layers run, once per path per process (a traced decode logs it at capture)."""
+    if path in _LOGGED_ROUTERS:
+        return
+    _LOGGED_ROUTERS.add(path)
+    logger.info(f"MoE router: {path} ({ROUTER_DESCRIPTIONS[path]})")
 
 
 def _log_path(n, sparse_on, sparse):
@@ -296,7 +329,13 @@ class Qwen38MoE:
         # Select routing implementation once, before TTNN trace capture.
         if cfg.multicore_router and cfg.top_k != 10:
             raise ValueError("Multicore MoE router currently requires top_k=10")
-        self._use_multicore_router = cfg.multicore_router
+        self.router_path = router_path(cfg)
+        if cfg.multicore_router and self.router_path != ROUTER_MULTICORE:
+            logger.warning(f"multicore_router is on but the router selects over probabilities: {self.router_path} runs")
+        # route() calls per expert selection that ran, counted by the selection itself; in a traced decode the
+        # capture's calls, whose ops every replay runs.
+        self.router_calls = collections.Counter()
+        self._use_multicore_router = self.router_path == ROUTER_MULTICORE
         self._select_router_logits = (
             self._select_router_logits_multicore if self._use_multicore_router else self._select_router_logits_standard
         )
@@ -493,11 +532,16 @@ class Qwen38MoE:
 
     # ------------------------------------------------------------------------------------------ router
 
+    def _count_router(self, path):
+        self.router_calls[path] += 1
+        _log_router(path)
+
     def _select_router_logits_multicore(self, logits):
         """Experimental direct Top10 from sorted multicore Top16."""
         bf16 = row_major = indices16 = indices16_tiled = None
         refined_ids = selected = ids = None
         success = False
+        self._count_router(ROUTER_MULTICORE)
 
         try:
             bf16 = ttnn.typecast(
@@ -553,6 +597,7 @@ class Qwen38MoE:
         """Select experts with BF16 TopK and recover original FP32 logits."""
         logits_bf16 = values = indices = selected = None
         success = False
+        self._count_router(ROUTER_TOPK)
 
         try:
             logits_bf16 = ttnn.typecast(
@@ -620,6 +665,7 @@ class Qwen38MoE:
                 weights = ttnn.typecast(weights_fp32, ttnn.bfloat16)
 
             else:
+                self._count_router(ROUTER_TOPK_PROBS)
                 probs_fp32 = ttnn.softmax(
                     logits,
                     dim=-1,

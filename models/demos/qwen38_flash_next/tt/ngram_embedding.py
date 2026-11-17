@@ -396,7 +396,8 @@ class Qwen38NGramEmbedding:
 
     def preload(self, background=True):
         """Load the table and, for a memory-mapped checkpoint table, read it into the page cache (NgramTable.preload);
-        other tables (a resident copy, a test tensor) are already in memory -> the preload thread or None."""
+        other tables (a resident copy, a test tensor) are already in memory -> its NgramPreload (wait() waits for the
+        reads) or None."""
         table = self.table
         preload = getattr(table, "preload", None)
         return preload(background=background) if preload is not None else None
