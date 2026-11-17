@@ -55,6 +55,7 @@ from models.demos.qwen38_flash_next.tt.row_split import (
     row_split_fits,
 )
 from models.demos.qwen38_flash_next.tt.run_config import RunConfig, check_async_tp_reduce
+from models.demos.qwen38_flash_next.tt.sampling import CANDIDATES_PER_CHIP
 from models.demos.qwen38_flash_next.tt.slot_attention import PrefillChunk, QSADecodeInputs, decode_width
 from models.demos.qwen38_flash_next.tt.slots import (
     DecodeKeep,
@@ -75,6 +76,9 @@ from models.demos.qwen38_flash_next.tt.step_inputs import MeshInputs
 from models.demos.qwen38_flash_next.tt.tp_async_reduce import TPAsyncReducer
 from models.demos.qwen38_flash_next.tt.weight_mapping import check_weight_coverage
 from models.tt_transformers.tt.ccl import TT_CCL
+
+# ensure_warm key of the sampling-candidate programs (one shape: a decode step's logits).
+CANDIDATES_WARM_KEY = ("candidates",)
 
 # GDN prefill runs in chunks of this many tokens.
 PREFILL_CHUNK = 128
@@ -375,6 +379,90 @@ class Qwen38FlashNextModel:
         logits = ttnn.linear(x, self.lm_head, dtype=ttnn.float32, compute_kernel_config=COMPUTE_LM_HEAD)
         ttnn.deallocate(x)
         return logits
+
+    def _greedy_device(self, logits):
+        """Device logits (_logits_device) -> each chip's best candidate per user of its row, over its vocab part:
+        (index in the part [1, 1, cols, 1] uint32, value [1, 1, cols, 1] fp32). Device ops only (a decode trace
+        captures them); _greedy_host picks among the row's chips. The caller keeps logits and owns the outputs."""
+        idx = ttnn.argmax(logits, dim=-1, keepdim=True)  # first index of the part's maximum
+        # The logit at that index, gathered (a copy, so the exact fp32 value: a max reduction rounds its inputs).
+        idx_tile = ttnn.to_layout(idx, ttnn.TILE_LAYOUT)
+        val = ttnn.gather(logits, dim=-1, index=idx_tile)
+        if idx_tile is not idx:
+            ttnn.deallocate(idx_tile)
+        return idx, val
+
+    def _greedy_host(self, idx, val):
+        """_greedy_device's candidates -> greedy token ids [rows, cols] (long): per user the highest value over its row's
+        chips, the lowest vocabulary index among equal maxima, so the same ids as torch.argmax of the full logits.
+        Reads back 2 values per user and chip instead of the vocabulary."""
+        cols = self.cols
+        compose = ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 3))
+        # [rows, 1, users, chips]: user u of row r, the candidate of the row's chip c (vocab part c)
+        idx_h = ttnn.to_torch(idx, mesh_composer=compose).reshape(self.rows, cols, cols).long()
+        val_h = ttnn.to_torch(val, mesh_composer=compose).reshape(self.rows, cols, cols).float()
+        ids = idx_h + torch.arange(cols) * (self.vocab // cols)  # global vocabulary index
+        best = val_h.max(dim=-1, keepdim=True).values
+        return torch.where(val_h == best, ids, torch.iinfo(torch.long).max).min(dim=-1).values
+
+    def _candidates_device(self, logits):
+        """Device logits (_logits_device) -> each chip's CANDIDATES_PER_CHIP best logits per user of its row, over its
+        vocab part (tt/sampling.py): (index in the part [1, 1, cols, K] uint32, exact fp32 value [1, 1, cols, K]).
+        ttnn.topk takes bf16 only, so it picks the positions (stable: lowest index among equal values) on a bf16 copy
+        padded with -inf to a power of two, and the fp32 logits are gathered there. Device ops only (a decode trace
+        captures them). The caller keeps logits and owns the outputs."""
+        x = ttnn.typecast(logits, ttnn.bfloat16)
+        width = x.shape[-1]
+        padded = 1 << (width - 1).bit_length()
+        if padded != width:
+            xp = ttnn.pad(x, ((0, 0), (0, 0), (0, 0), (0, padded - width)), value=float("-inf"))
+            ttnn.deallocate(x)
+            x = xp
+        top_val, idx = ttnn.topk(x, CANDIDATES_PER_CHIP, dim=-1, largest=True, sorted=True, stable=True)
+        ttnn.deallocate(x)
+        ttnn.deallocate(top_val)
+        if idx.dtype != ttnn.uint32:
+            idx32 = ttnn.typecast(idx, ttnn.uint32)
+            ttnn.deallocate(idx)
+            idx = idx32
+        val = ttnn.gather(logits, dim=-1, index=idx)
+        return idx, val
+
+    def sampling_candidates(self, logits):
+        """A decode step's sampling candidates, computed on demand from its device logits (outside the decode trace,
+        so greedy-only steps do not pay the top-k) -> _candidates_host's (global ids, fp32 values). Their programs
+        are compiled in the decode traces' warm-up (warm_sampling_candidates), so this never compiles between trace
+        replays; in an eager session the first call compiles them (with traces captured and no warm-up, ensure_warm
+        raises)."""
+        keys = self.ensure_warm({CANDIDATES_WARM_KEY})
+        programs = self._program_count()
+        idx, val = self._candidates_device(logits)
+        self._check_no_new_programs(programs, "sampling candidates")
+        self._mark_warm(keys)
+        try:
+            return self._candidates_host(idx, val)
+        finally:
+            ttnn.deallocate(idx)
+            ttnn.deallocate(val)
+
+    def warm_sampling_candidates(self, logits):
+        """Compile the sampling-candidate programs on these logits (a decode trace's warm-up, before its capture)."""
+        keys = self.ensure_warm({CANDIDATES_WARM_KEY})
+        for t in self._candidates_device(logits):
+            ttnn.deallocate(t)
+        self._mark_warm(keys)
+
+    def _candidates_host(self, idx, val):
+        """_candidates_device's outputs -> (global vocabulary ids [rows, cols, chips, K] long, fp32 values [rows, cols,
+        chips, K]): user (r, c), the K candidates of each chip of row r. Reads 2 x K values per user and chip."""
+        cols = self.cols
+        compose = ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 3))
+        k = CANDIDATES_PER_CHIP
+        # per chip [1, 1, users, K] -> [rows, 1, users, chips * K] -> [rows, users, chips, K]
+        idx_h = ttnn.to_torch(idx, mesh_composer=compose).reshape(self.rows, cols, cols, k).long()
+        val_h = ttnn.to_torch(val, mesh_composer=compose).reshape(self.rows, cols, cols, k).float()
+        ids = idx_h + (torch.arange(cols) * (self.vocab // cols)).reshape(1, 1, cols, 1)
+        return ids, val_h
 
     def _logits_host(self, logits):
         """Device logits (_logits_device) -> host [rows, N, vocab] (fp32). The caller keeps the device tensor."""
@@ -1341,24 +1429,32 @@ class Qwen38FlashNextModel:
         counts = {0, longest} | {1 << k for k in range(longest.bit_length()) if 1 << k <= longest}
         return sorted({decode_width(n, c.block_topk, indexer._block_cache.shape[-2]) for n in counts})
 
-    def decode_slots(self, tokens, active):
+    def decode_slots(self, tokens, active, greedy=False):
         """One decode step of every active slot at its own position. tokens int [rows, cols] (each slot's token at
         its position), active bool [rows, cols] (live slots taking a step; the others compute but write nothing)
-        -> logits [rows, cols, vocab] (inactive slots: unused)."""
+        -> logits [rows, cols, vocab] (inactive slots: unused); greedy: the greedy token ids [rows, cols] instead,
+        picked on device (_greedy_device), without reading the logits back."""
+        outputs = self.decode_slots_outputs(tokens, active)
+        try:
+            return outputs.greedy() if greedy else outputs.logits()
+        finally:
+            outputs.close()
+
+    def decode_slots_outputs(self, tokens, active):
+        """As decode_slots -> DecodeStepOutputs: the step's device outputs, read back on demand (greedy ids,
+        sampling candidates and / or the full logits). The caller closes it."""
         width = self.decode_width(active)
         keys = self.ensure_warm({("decode", width)})
         programs = self._program_count()
         inputs = self.decode_inputs(tokens, active, width=width)
         try:
-            logits = self.decode_slots_device(inputs)
+            outputs = self.decode_slots_device(inputs)
         finally:
             inputs.free()
         self._mark_warm(keys)
         self._check_no_new_programs(programs, "decode_slots")
-        out = self._logits_host(logits)  # [rows, cols, vocab]
-        ttnn.deallocate(logits)
         self.slots.position[inputs.active] += 1
-        return out
+        return DecodeStepOutputs(self, outputs, owned=True)
 
     def decode_width(self, active, positions=None):
         """Block columns the QSA indexer scores in the next decode step of the active slots (slot_attention
@@ -1546,9 +1642,12 @@ class Qwen38FlashNextModel:
         return ids, rows, cos, sin, qsa, keep, ngram
 
     def decode_slots_device(self, inputs):
-        """One decode step on device from its inputs (decode_inputs) -> device logits [1, 1, cols, vocab / cols] per
-        mesh row. The same ops every step for one QSA width: a decode trace captures this, the unpacking of the inputs
-        included. Positions are not advanced (the caller does, after the step)."""
+        """One decode step on device from its inputs (decode_inputs) -> (device logits [1, 1, cols, vocab / cols] per
+        chip, each chip's greedy candidate (index, value) per user (_greedy_device)). The greedy reduction is always
+        computed (cheap); the sampling candidates are not (a 64K-wide top-k per user, ~55 ms per 48-layer step at
+        batch 32): DecodeStepOutputs.candidates computes them from the logits only for steps that sample. The same
+        ops every step for one QSA width: a decode trace captures this, the unpacking of the inputs included.
+        Positions are not advanced (the caller does, after the step)."""
         owned = []
         try:
             ids, rows, cos, sin, qsa, keep, ngram = self._unpack_decode(inputs, owned)
@@ -1572,7 +1671,7 @@ class Qwen38FlashNextModel:
         finally:
             for t in owned:
                 ttnn.deallocate(t)
-        return logits
+        return (logits, *self._greedy_device(logits))
 
     def _run_slot_layers(self, step, n_layers=None):
         """The row residual of the pass (after the first n_layers layers, default all): user c's tokens in segment c,
@@ -1597,3 +1696,33 @@ class Qwen38FlashNextModel:
         out = ttnn.matmul(sel_t, h, compute_kernel_config=COMPUTE_EXACT)
         ttnn.deallocate(sel_t)
         return out
+
+
+class DecodeStepOutputs:
+    """The device outputs of one decode step (decode_slots_device: logits, greedy index / value), read back on demand:
+    greedy() the greedy ids, candidates() the sampling candidates (computed from the logits on call), logits() the
+    full logits. Read them before the next step of a trace replay overwrites them. owned: close() frees them (an
+    eager step); a trace's outputs stay with the trace."""
+
+    def __init__(self, model, tensors, owned):
+        self.model = model
+        self.tensors = tensors
+        self.owned = owned
+
+    def logits(self):
+        """-> [rows, cols, vocab] fp32."""
+        return self.model._logits_host(self.tensors[0])
+
+    def greedy(self):
+        """-> greedy token ids [rows, cols] (long), the same as torch.argmax of the full logits."""
+        return self.model._greedy_host(self.tensors[1], self.tensors[2])
+
+    def candidates(self):
+        """-> (global ids, fp32 values), each [rows, cols, chips, CANDIDATES_PER_CHIP] (tt/sampling.py)."""
+        return self.model.sampling_candidates(self.tensors[0])
+
+    def close(self):
+        if self.owned:
+            for t in self.tensors:
+                ttnn.deallocate(t)
+        self.tensors = None

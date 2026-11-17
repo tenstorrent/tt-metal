@@ -35,11 +35,17 @@ def _softplus_add(a, bias):
 
 
 def _gate_mul(x, z, memory_config, gate="silu"):
-    """out-gate: x * act(z), act = silu (Qwen3.5/3.6) or sigmoid (Qwen3.8-Flash-Next, args.gdn_output_gate).
-    NOT fused into one op: fusing silu via input_tensor_b_activations overflows to NaN in the real
-    layer for large-magnitude z (op-level PCC hid it — small inputs)."""
+    """Apply the GDN output gate using the numerically validated path.
+
+    Keep activation and multiplication separate. The fused sigmoid
+    multiply fails Qwen3.8-Flash-Next full-model PCC validation.
+    """
     act = ttnn.sigmoid if gate == "sigmoid" else ttnn.silu
-    return ttnn.multiply(x, act(z, memory_config=memory_config), memory_config=memory_config)
+    return ttnn.multiply(
+        x,
+        act(z, memory_config=memory_config),
+        memory_config=memory_config,
+    )
 
 
 def load_gdn_weights_tp(mesh, sd, args, cache_dir=None):

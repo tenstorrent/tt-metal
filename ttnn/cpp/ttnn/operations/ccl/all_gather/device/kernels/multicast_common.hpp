@@ -19,6 +19,52 @@ using FabricRange = uint8_t;  // under 1D each connection carries a single hop c
 inline FabricRange make_fabric_range(uint8_t e, uint8_t w, uint8_t n, uint8_t s) { return e + w + n + s; }
 #endif
 
+// Completion route for a load-balanced ring (load_balance_across_alt_routes). The data sends alternate between two
+// routes per packet: on an 8-device ring the forward kernel between 4 and 3 hops, the backward one between 3 and 4, so
+// the device at distance 4 (the antipode, a routing tie) gets each sender's data over BOTH arcs.
+//
+// Ordering guarantee this relies on: the fabric keeps the packets of one sender connection in order along one route
+// (same connection and same hops = same path and VC, no adaptive routing), and a completion with Flush set makes the
+// receiving router drain its earlier NOC writes from the same receive channel before the increment
+// (flush_write_to_noc_pipeline(rx_channel_id)). It orders nothing that arrived over the other arc, which comes in
+// through the router facing the other direction. A completion over one arc can therefore pass while the other arc's
+// last data packet is still in flight (a stale output tile, e.g. in a traced replay with no host gaps).
+//
+// When the host sets antipode_both_arcs (one value for every device, see the factory), each kernel sends its
+// completion over the longer of its two routes, the one that reaches the antipode, after all its data on that
+// connection. Every receiver then gets exactly one extra increment (one per arc from the sender it is the antipode
+// of) and waits for exactly one more. 8-device ring, receiver at forward distance d from the sender:
+//   d       data from                          completion from          increments
+//   1..3    fwd kernel (4- and 3-hop packets)  fwd kernel (4 hops)      1
+//   4       fwd 4-hop + bwd 4-hop packets      fwd (4) + bwd (alt 4)    2
+//   5..7    bwd kernel (3- and 4-hop packets)  bwd kernel (alt 4)       1
+// Per receiver: 7 senders + 1 = barrier_wait_value + 1. Returns the route id to send the completion with.
+inline uint8_t make_completion_route(
+    tt::tt_fabric::RoutingPlaneConnectionManager& fabric_connection,
+    uint32_t num_connections,
+    uint8_t sem_route_id,
+    FabricRange* ranges_alt,
+    bool antipode_both_arcs,
+    uint8_t axis_hops,
+    uint8_t axis_hops_alt) {
+    const bool alt_route_reaches_antipode = axis_hops_alt > axis_hops;
+    if (!antipode_both_arcs || !alt_route_reaches_antipode) {
+        return sem_route_id;  // the primary route already reaches the antipode (or no tie)
+    }
+    const uint8_t route_id = PacketHeaderPool::allocate_header_n(num_connections);
+    uint8_t starts[1] = {1};
+    fabric_api::fabric_multicast_noc_unicast_atomic_inc_set_state<
+        UnicastAtomicIncUpdateMask::Val | UnicastAtomicIncUpdateMask::Flush>(
+        fabric_connection,
+        route_id,
+#ifndef FABRIC_2D
+        starts,
+#endif
+        ranges_alt,
+        tt::tt_fabric::NocUnicastAtomicIncCommandHeader{0u, 1u});
+    return route_id;
+}
+
 // Helper class to send pages to remote device.
 // Deals with how to packetize pages and interact with Fabric APIs.
 template <uint32_t page_size, uint32_t packet_size, bool alternate_routes>

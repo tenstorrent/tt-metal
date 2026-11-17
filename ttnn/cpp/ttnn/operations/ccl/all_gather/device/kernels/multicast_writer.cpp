@@ -67,6 +67,7 @@ void kernel_main() {
     const uint8_t rect_e_dir = get_arg_val<uint32_t>(arg_idx++);
     const uint8_t rect_w_dir = get_arg_val<uint32_t>(arg_idx++);
     const uint8_t rect_spine_dir = get_arg_val<uint32_t>(arg_idx++);
+    const bool antipode_both_arcs = get_arg_val<uint32_t>(arg_idx++) != 0;
     size_t arg_for_fab = arg_idx;
 
     auto output_tensor_accessor = TensorAccessor(output_tensor_args, output_tensor_address);
@@ -136,33 +137,14 @@ void kernel_main() {
                 1u});  // increment 1
     }
 
-    // Completion route. On an even-sized ring the data sends alternate between two routes per packet
-    // (load_balance_across_alt_routes): the forward kernel between 4 and 3 hops, the backward one between 3 and 4
-    // (8 devices), so the device at distance 4 (the antipode, a routing tie) gets this sender's data over BOTH arcs.
-    // One completion increment over one arc is not ordered with the data that took the other arc: the antipode could
-    // pass its completion wait while a packet was still in flight (a stale output tile, e.g. in a traced replay with no
-    // host gaps). Each kernel therefore sends its completion over the longer of its two routes, the one that reaches
-    // the antipode: the antipode gets one increment per arc, each after that arc's data, and waits for one more.
-    const bool single_axis = ((line_hops > 0) != (rect_spine_hops > 0)) && rect_e_hops == 0 && rect_w_hops == 0;
-    const uint8_t axis_hops = line_hops > 0 ? line_hops : rect_spine_hops;
-    const uint8_t axis_hops_alt = line_hops > 0 ? line_hops_alt : rect_spine_hops_alt;
-    const bool antipode_both_arcs = load_balance_across_alt_routes && single_axis && axis_hops > 0 &&
-                                    axis_hops_alt > 0 && axis_hops != axis_hops_alt;
+    // Completion route: over both arcs to the antipode when the host says so (see make_completion_route).
     uint8_t done_route_id = sem_route_id;
     if constexpr (enable_fabric && load_balance_across_alt_routes) {
-        if (antipode_both_arcs && axis_hops_alt > axis_hops) {
-            done_route_id = PacketHeaderPool::allocate_header_n(num_connections);
-            uint8_t starts[1] = {1};
-            fabric_api::fabric_multicast_noc_unicast_atomic_inc_set_state<
-                UnicastAtomicIncUpdateMask::Val | UnicastAtomicIncUpdateMask::Flush>(
-                fabric_connection,
-                done_route_id,
-#ifndef FABRIC_2D
-                starts,
-#endif
-                ranges_alt,
-                tt::tt_fabric::NocUnicastAtomicIncCommandHeader{0u, 1u});
-        }
+        // One active axis whenever antipode_both_arcs is set: the line's hops, or the spine's (gather along axis 0).
+        const uint8_t axis_hops = line_hops > 0 ? line_hops : rect_spine_hops;
+        const uint8_t axis_hops_alt = line_hops > 0 ? line_hops_alt : rect_spine_hops_alt;
+        done_route_id = make_completion_route(
+            fabric_connection, num_connections, sem_route_id, ranges_alt, antipode_both_arcs, axis_hops, axis_hops_alt);
     }
 
     // Initialization barrier:
