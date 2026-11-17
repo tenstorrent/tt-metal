@@ -26,15 +26,15 @@ TRACE_REGION = 64 << 20
 MIN_PCC = 0.9999  # the same product in another accumulation order
 CORE_COUNTS = (8, 16, 22, 33, 40, 44, 55, 66, 80, 88, 96, 104, 110, 120, 130)
 
-# name: (K, N, compute config, the core count tt/decode_matmul.py starts from; None: the whole grid)
+# name: (K, N, compute config, the core budget tt/decode_matmul.py starts from; None: the whole grid)
 SHAPES = {
-    "gdn_qkvz": (2560, 4096, tpc.COMPUTE_HIFI2, dm.GDN_QKVZ_CORES),
-    "gdn_qkvzab_fused": (2560, 4120, tpc.COMPUTE_HIFI2, 44),  # qwen36 gdn_qkvz_decode_1d_progcfg
-    "gdn_out": (1536, 2560, tpc.COMPUTE_HIFI2, 33),  # qwen36 gdn_out_decode_1d_progcfg
+    "gdn_qkvz": (2560, 4096, tpc.COMPUTE_HIFI2, dm.GDN_QKVZ_CORE_BUDGET),
+    "gdn_qkvzab_fused": (2560, 4120, tpc.COMPUTE_HIFI2, 44),  # qwen36 gdn_qkvz_decode_1d_progcfg (not used by Qwen3.8)
+    "gdn_out": (1536, 2560, tpc.COMPUTE_HIFI2, dm.GDN_OUT_CORE_BUDGET),
     "slot_qg": (2560, 12288, tpc.COMPUTE_HIFI2, 96),  # TTNN default kept (no gain)
-    "slot_kv": (2560, 512, tpc.COMPUTE_HIFI2, dm.SLOT_KV_CORES),
+    "slot_kv": (2560, 512, tpc.COMPUTE_HIFI2, dm.SLOT_KV_CORE_BUDGET),
     "slot_qkv_fused": (2560, 13312, tpc.COMPUTE_HIFI2, 104),  # TTNN default kept (no gain)
-    "slot_wo": (6144, 2560, tpc.COMPUTE_HIFI2, dm.SLOT_WO_CORES),
+    "slot_wo": (6144, 2560, tpc.COMPUTE_HIFI2, dm.SLOT_WO_CORE_BUDGET),
     "lm_head": (2560, 62080, COMPUTE_LM_HEAD, None),  # TTNN default kept (no gain)
 }
 

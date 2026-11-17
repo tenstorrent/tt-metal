@@ -87,11 +87,7 @@ class Qwen38FlashNextModelArgs(Qwen36ModelArgs):
         self.ple_layer_ids = [i - 1 for i in text_config.ple_layer_ids]  # config is 1-indexed
         self.indexer_budget = text_config.indexer_budget  # QSA keeps all tokens up to this context
 
-        # Decode projection configs (tt/decode_matmul.py), None: the TTNN default config.
-        self.gdn_qkvz_split_decode_1d_progcfg = None
-        self.slot_attn_decode = None
-        if mesh_device is not None and self.num_devices > 1 and self.decode_matmul_1d:
-            self._init_decode_matmul_configs(mesh_device, text_config)
+        self.decode_projection_configs = self._decode_matmul_configs(mesh_device)
 
         # MoE (every layer is sparse: 512 routed experts, top-10, plus a gated shared expert).
         self.moe_num_experts = getattr(text_config, "num_experts", 0) or 0
@@ -190,18 +186,14 @@ class Qwen38FlashNextModelArgs(Qwen36ModelArgs):
         if self.num_devices > 1:
             self._init_tp_config(mesh_device)
 
-    def _init_decode_matmul_configs(self, mesh_device, text_config):
-        """The 1D decode configs of QWEN38_DECODE_MATMUL_1D (tt/decode_matmul.py)."""
-        grid = mesh_device.compute_with_storage_grid_size()
-        # qwen36's decode branches for GDN out, the row layout's attention out and the fused in-projections, with the
-        # configs Qwen36ModelArgs built from these args' per-chip shapes (is_2d_tp turned them off).
-        self.proj_1d_decode = True
-        self.gdn_qkvz_split_decode_1d_progcfg = decode_matmul.decode_1d_config(
-            self.dim, self.gdn_qkvz_dim_tp, decode_matmul.GDN_QKVZ_CORES, grid
-        )
-        self.slot_attn_decode = decode_matmul.slot_attention_decode_configs(
-            self.dim, self.n_heads, self.n_kv_heads, self.head_dim, grid
-        )
+    def _decode_matmul_configs(self, mesh_device):
+        """The 1D configs of the validated decode projections (QWEN38_DECODE_MATMUL_1D, tt/decode_matmul.py), or None:
+        every decode projection keeps its qwen36 path. Only on the 2D mesh, where qwen36 turns its own decode configs
+        off; proj_1d_decode stays as qwen36 set it (each Qwen3.8 projection selects its config itself)."""
+        qwen36_decode_configs_off = mesh_device is not None and self.num_devices > 1 and self.is_2d_tp
+        if not (qwen36_decode_configs_off and self.decode_matmul_1d):
+            return None
+        return decode_matmul.decode_matmul_configs(self, mesh_device.compute_with_storage_grid_size())
 
     def checkpoint(self):
         """The safetensors checkpoint, for streaming weights layer by layer (Qwen4ExpCheckpoint)."""

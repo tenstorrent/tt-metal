@@ -28,7 +28,7 @@ from models.demos.blackhole.qwen36.tt.attention.rope_tp import apply_partial_rop
 from models.demos.blackhole.qwen36.tt.attention.tp import TPAttention
 from models.demos.blackhole.qwen36.utils.substate import substate
 from models.demos.qwen38_flash_next.tt.attention import AttentionOpsMixin, AttentionOpts
-from models.demos.qwen38_flash_next.tt.decode_matmul import is_decode
+from models.demos.qwen38_flash_next.tt.decode_matmul import decode_configs
 from models.demos.qwen38_flash_next.tt.qsa_indexer import (
     COMPUTE_HIFI4,
     SENTINEL,
@@ -640,12 +640,9 @@ class _FullHeads:
     def __init__(self, args):
         self._args = args
 
-    # The TP-tuned sharded weight layouts are for the per-device head slice: off.
-    OFF = ("attn_qkv_fused_weight_memcfg", "attn_qg_weight_memcfg", "attn_wo_weight_memcfg")
-
-    def _decode_configs(self):
-        """The full-head decode configs (QWEN38_DECODE_MATMUL_1D, tt/decode_matmul.py), None when off."""
-        return getattr(self._args, "slot_attn_decode", None)
+    # The TP-tuned program configs and sharded weight layouts are for the per-device head slice: off. The full-head
+    # decode configs are Qwen38SlotAttention's own (_qkv, _wo_proj).
+    OFF = ("proj_1d_decode", "attn_qkv_fused_weight_memcfg", "attn_qg_weight_memcfg", "attn_wo_weight_memcfg")
 
     def __getattr__(self, name):
         if name == "n_local_heads":
@@ -658,15 +655,6 @@ class _FullHeads:
             return 1
         if name in self.OFF:
             return None
-        # qwen36's decode branches (TPAttention._wo_proj, the fused _qkv) with the full-head configs instead of the
-        # TP-sliced ones; proj_1d_decode off without them.
-        configs = self._decode_configs()
-        if name == "proj_1d_decode":
-            return configs is not None
-        if name == "attn_wo_decode_1d_progcfg":
-            return None if configs is None else configs.wo
-        if name == "attn_qkv_decode_1d_progcfg":
-            return None if configs is None else configs.qkv_fused
         return getattr(self._args, name)
 
 
@@ -751,24 +739,31 @@ class Qwen38SlotAttention(AttentionOpsMixin, TPAttention):
         self.opts = opts
         self.init_norm_weights(mesh, sd["q_norm.weight"], sd["k_norm.weight"])
 
+    def _decode_1d(self, x, weight, config):
+        """A decode projection with its full-head 1D config (QWEN38_DECODE_MATMUL_1D, tt/decode_matmul.py), output in
+        DRAM as qwen36's decode branches."""
+        return tpc.matmul_1d_decode(x, weight, config, self.compute_cfg, out_memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
     def _qkv(self, x):
-        """q+gate / k / v. A decode step with QWEN38_DECODE_MATMUL_1D runs the separate projections with the full-head
-        1D configs (tt/decode_matmul.py; None: the TTNN default, q+gate); the fused projection takes qwen36's decode
-        branch (attn_qkv_decode_1d_progcfg of _FullHeads)."""
-        configs = getattr(self.model_args, "slot_attn_decode", None)
-        if configs is None or self._fused_qkv or not is_decode(x):
+        """q+gate / k / v. A decode step with QWEN38_DECODE_MATMUL_1D runs k and v with their 1D configs; q+gate (and
+        the fused [q | k | v | gate] weight) keep the TTNN default, which the 1D config does not beat."""
+        configs = decode_configs(self.model_args, x)
+        if configs is None or self._fused_qkv:
             return super()._qkv(x)
         tw = self.tw
-        return tuple(
-            (
-                self._col_proj(x, tw[name], None)
-                if config is None
-                else tpc.matmul_1d_decode(
-                    x, tw[name], config, self.compute_cfg, out_memory_config=ttnn.DRAM_MEMORY_CONFIG
-                )
-            )
-            for name, config in (("wqkv", configs.qg), ("wk", configs.k), ("wv", configs.v))
+        return (
+            self._col_proj(x, tw["wqkv"], None),
+            self._decode_1d(x, tw["wk"], configs.slot_k),
+            self._decode_1d(x, tw["wv"], configs.slot_v),
         )
+
+    def _wo_proj(self, x, weight):
+        """The output projection: in a decode step with QWEN38_DECODE_MATMUL_1D its 1D config, else qwen36's (the TTNN
+        default decode config, proj_1d_decode being off)."""
+        configs = decode_configs(self.model_args, x)
+        if configs is None:
+            return super()._wo_proj(x, weight)
+        return self._decode_1d(x, weight, configs.slot_wo)
 
     def reset_state(self):
         """Allocate the per-chip caches (kept across users: a query reads only rows its user wrote)."""

@@ -8,22 +8,29 @@ runs the TTNN default config. A decode step reads each projection weight once fo
 DRAM-bandwidth bound, and the small-grid 1D mcast_in0 config (tp_common.create_matmul_1d_decode_progcfg) needs only the
 interleaved weights the 2D mesh already loads: no relayout, no new weight cache.
 
-The configs, per chip (decode M = 1 tile):
+Only the projections the Galaxy sweep validated take a config, each one at its own call site (Qwen38GatedDeltaNet,
+Qwen38SlotAttention); proj_1d_decode stays off, so none of qwen36's other proj_1d_decode branches (and none of its
+weight cache names) change. Every other decode projection keeps its qwen36 path, the TTNN default on the 2D mesh.
 
-| Projection                          | K    | N              | Config            |
-|-------------------------------------|------|----------------|-------------------|
-| GDN qkvz (separate weight)          | 2560 | qkvz / tp      | GDN_QKVZ_CORES    |
-| GDN qkvzab (fused, Task 49)         | 2560 | qkvzab / tp    | qwen36's          |
-| GDN out                             | value / tp | 2560     | qwen36's          |
-| Slot attention k / v                | 2560 | nkv hd         | SLOT_KV_CORES     |
-| Slot attention out                  | nh hd | 2560          | SLOT_WO_CORES     |
+A config asks for a core budget; create_matmul_1d_decode_progcfg shapes the grid wide-first (cols = min(grid width,
+budget), rows = ceil(budget / cols)), gives every grid core per_core_N = ceil(N tiles / grid cores) output tiles, and
+ceil(N tiles / per_core_N) cores hold output. Per chip (decode M = 1 tile), on the 12 x 10 compute grid the Galaxy
+returned in the sweep:
 
-The one-user-per-chip attention runs every head (TP 1), so it gets its own configs instead of the TP-sliced qwen36 ones.
+| Projection                 | K     | N                 | Budget | Grid   | per_core_N | Cores with output |
+|----------------------------|-------|-------------------|--------|--------|------------|-------------------|
+| GDN qkvz (separate weight) | 2560  | 4096 (qkvz / tp)  | 16     | 12 x 2 | 6          | 22                |
+| GDN out                    | 1536  | 2560              | 33     | 12 x 3 | 3          | 27                |
+| Slot attention k / v       | 2560  | 512 (nkv hd)      | 8      | 8 x 1  | 2          | 8                 |
+| Slot attention out         | 6144  | 2560              | 16     | 12 x 2 | 4          | 20                |
 
-Core counts from the Galaxy sweep (tests/test_galaxy_decode_matmul.py, traced, device us per call, 2026-11-15):
-GDN qkvz 48.4 -> 35.4 (16 cores), GDN out 33.1 -> 16.5 (qwen36's 33), slot k / v 36.1 -> 14.2 (8), slot out 123.7 ->
-50.3 (16). The wide projections keep the TTNN default, which the 1D config does not beat: slot q+gate (88.6 vs 92.8 at
-best), the fused [q | k | v | gate] (98.7 vs 101.5) and the LM head (494 vs 495).
+The one-user-per-chip (slot) attention runs every head (TP 1), so it gets its own configs instead of the TP-sliced
+qwen36 ones. The row layout's attention (Qwen38Attention) was not swept and keeps the TTNN default.
+
+Galaxy sweep (tests/test_galaxy_decode_matmul.py, traced, device us per call, default -> 1D, 2026-11-15): GDN qkvz 48.4
+-> 35.4, GDN out 33.1 -> 16.5, slot k / v 36.1 -> 14.2, slot out 123.7 -> 50.3. The wide projections keep the TTNN
+default, which the 1D config does not beat: slot q+gate (88.6 vs 92.8 at best), the fused [q | k | v | gate] (98.7 vs
+101.5) and the LM head (494 vs 495).
 """
 
 import math
@@ -34,42 +41,53 @@ from models.demos.blackhole.qwen36.tt import tp_common as tpc
 
 TILE = ttnn.TILE_SIZE
 
-# Swept core counts (output tiles per core in brackets, for the Qwen3.8-Flash-Next shapes).
-GDN_QKVZ_CORES = 16  # 4096 columns = 128 tiles (6 per core: 22 cores of a 12 x 2 grid)
-SLOT_KV_CORES = 8  # 512 columns = 16 tiles (2 per core: 8 x 1)
-SLOT_WO_CORES = 16  # 2560 columns = 80 tiles (4 per core: 20 cores of a 12 x 2 grid)
+# Core budgets from the Galaxy sweep (the grid each one becomes: the table above).
+GDN_QKVZ_CORE_BUDGET = 16
+GDN_OUT_CORE_BUDGET = 33  # qwen36's gdn_out_decode_1d_progcfg budget, the sweep's starting point
+SLOT_KV_CORE_BUDGET = 8
+SLOT_WO_CORE_BUDGET = 16
 
 
-def decode_1d_config(k, n, num_cores, grid):
-    """1D mcast_in0 config of a decode matmul [1 tile, k] x [k, n] on at most num_cores cores of grid (the device's
-    compute_with_storage_grid_size), shaped wide-first; None when the grid cannot hold the output."""
-    num_cores = min(num_cores, grid.x * grid.y)
-    cols = min(grid.x, num_cores)
-    if math.ceil(num_cores / cols) > grid.y:
+def decode_1d_config(k, n, core_budget, grid):
+    """1D mcast_in0 config of a decode matmul [1 tile, k] x [k, n] on a wide-first grid of about core_budget cores
+    inside grid (the device's compute_with_storage_grid_size); None when the grid cannot hold it."""
+    core_budget = min(core_budget, grid.x * grid.y)
+    cols = min(grid.x, core_budget)
+    if math.ceil(core_budget / cols) > grid.y:
         return None
-    return tpc.create_matmul_1d_decode_progcfg(TILE, k, n, num_cores, grid_w=grid.x)
+    return tpc.create_matmul_1d_decode_progcfg(TILE, k, n, core_budget, grid_w=grid.x)
 
 
 @dataclass(frozen=True)
-class SlotAttentionDecodeConfigs:
-    """The one-user-per-chip attention's decode configs (every head on the chip)."""
+class DecodeMatmulConfigs:
+    """The decode projections that run a 1D config (the ones the Galaxy sweep validated). Any projection not named
+    here keeps its qwen36 path: the slot q+gate and fused [q | k | v | gate], the GDN's folded [qkv | z | a | b] and a
+    / b, the row layout's attention, the LM head."""
 
-    k: object
-    v: object
-    wo: object
-    # TTNN default (no gain from the 1D config): q_proj (q and gate interleaved per head) and the fused
-    # [q | k | v | gate] of Task 49.
-    qg: object = None
-    qkv_fused: object = None
+    gdn_qkvz: object  # the separate [qkv | z] weight
+    gdn_out: object
+    slot_k: object
+    slot_v: object
+    slot_wo: object
 
 
-def slot_attention_decode_configs(dim, n_heads, n_kv_heads, head_dim, grid):
-    q, kv = n_heads * head_dim, n_kv_heads * head_dim
-    return SlotAttentionDecodeConfigs(
-        k=decode_1d_config(dim, kv, SLOT_KV_CORES, grid),
-        v=decode_1d_config(dim, kv, SLOT_KV_CORES, grid),
-        wo=decode_1d_config(q, dim, SLOT_WO_CORES, grid),
+def decode_matmul_configs(args, grid):
+    """The configs for the per-chip shapes of args (Qwen38FlashNextModelArgs after its TP config) on grid."""
+    q_dim, kv_dim = args.n_heads * args.head_dim, args.n_kv_heads * args.head_dim
+    return DecodeMatmulConfigs(
+        gdn_qkvz=decode_1d_config(args.dim, args.gdn_qkvz_dim_tp, GDN_QKVZ_CORE_BUDGET, grid),
+        gdn_out=decode_1d_config(args.gdn_value_dim_tp, args.dim, GDN_OUT_CORE_BUDGET, grid),
+        slot_k=decode_1d_config(args.dim, kv_dim, SLOT_KV_CORE_BUDGET, grid),
+        slot_v=decode_1d_config(args.dim, kv_dim, SLOT_KV_CORE_BUDGET, grid),
+        slot_wo=decode_1d_config(q_dim, args.dim, SLOT_WO_CORE_BUDGET, grid),
     )
+
+
+def decode_configs(args, x):
+    """args' DecodeMatmulConfigs when x is a decode step's activation (one tile of rows), else None (also with the
+    switch off)."""
+    configs = getattr(args, "decode_projection_configs", None)
+    return configs if configs is not None and is_decode(x) else None
 
 
 def is_decode(x):

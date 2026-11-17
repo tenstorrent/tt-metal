@@ -46,7 +46,7 @@ from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.demos.blackhole.qwen36.tt.gdn import fused_chunk
 from models.demos.blackhole.qwen36.tt.gdn import tp as qwen36_gdn
 from models.demos.blackhole.qwen36.tt.gdn.tp import TPGatedDeltaNet
-from models.demos.qwen38_flash_next.tt.decode_matmul import is_decode
+from models.demos.qwen38_flash_next.tt.decode_matmul import decode_configs
 from models.demos.qwen38_flash_next.tt.row_split import ROW_ALIGN
 from models.demos.qwen38_flash_next.tt.run_config import GDN_STATE_BF16_ENV, gdn_state_bf16
 from models.demos.qwen38_flash_next.tt.slots import per_chip
@@ -256,19 +256,23 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         return result
 
     def _col_proj(self, x, weight, decode_progcfg, out_memory_config=ttnn.DRAM_MEMORY_CONFIG):
-        """The separate qkvz projection (qwen36 _project_qkvzab without the fused weight): in decode, the 1D config of
-        QWEN38_DECODE_MATMUL_1D (tt/decode_matmul.py) on the interleaved weight; else qwen36's (TTNN default on the 2D
-        mesh)."""
-        config = getattr(self.args, "gdn_qkvz_split_decode_1d_progcfg", None)
-        qkvz_decode = (
-            config is not None
-            and not self._dram_sharded
-            and is_decode(x)
-            and weight.shape[-1] == self.args.gdn_qkvz_dim_tp
-        )
-        if qkvz_decode:
-            return tpc.matmul_1d_decode(x, weight, config, self.cfg, out_memory_config=out_memory_config)
+        """qwen36's column-parallel projection; in a decode step with QWEN38_DECODE_MATMUL_1D, the separate [qkv | z]
+        weight (tw["qkvz"] without the folded a / b, the only one of _project_qkvzab's projections swept) runs its 1D
+        config (tt/decode_matmul.py) on the interleaved weight."""
+        configs = decode_configs(self.args, x)
+        separate_qkvz_weight = weight is self.tw["qkvz"] and not self._fuse_ab
+        if configs is not None and separate_qkvz_weight:
+            return tpc.matmul_1d_decode(x, weight, configs.gdn_qkvz, self.cfg, out_memory_config=out_memory_config)
         return super()._col_proj(x, weight, decode_progcfg, out_memory_config=out_memory_config)
+
+    def _row_proj(self, x, weight):
+        """The out projection: in a decode step with QWEN38_DECODE_MATMUL_1D its 1D config, output in DRAM for the
+        all-reduce (as qwen36's proj_1d_decode branch); else qwen36's (the TTNN default decode config on the 2D
+        mesh)."""
+        configs = decode_configs(self.args, x)
+        if configs is None:
+            return super()._row_proj(x, weight)
+        return tpc.matmul_1d_decode(x, weight, configs.gdn_out, self.cfg, out_memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
     def forward_prefill(self, *args, **kwargs):
         with _fp32_g_gate():

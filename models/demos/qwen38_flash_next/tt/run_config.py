@@ -65,8 +65,8 @@ MOE_DECODE_GLUE_ENV = "QWEN38_MOE_DECODE_GLUE"
 # [q | k | v | gate] weights, interleaved in DRAM (Galaxy sets no DRAM-sharded weights, which used to turn both off).
 FUSED_PROJ_ENV = "QWEN38_FUSED_PROJ"
 ASYNC_TP_REDUCE_ENV = "QWEN38_ASYNC_TP_REDUCE"
-# The decode projections (GDN in / out, slot attention k / v / out) with the 1D configs of tt/decode_matmul.py instead of
-# the TTNN default ones.
+# The decode projections the Galaxy sweep validated (GDN separate qkvz / out, slot attention k / v / out) with the 1D
+# configs of tt/decode_matmul.py instead of the TTNN default ones.
 DECODE_MATMUL_1D_ENV = "QWEN38_DECODE_MATMUL_1D"
 ROW_SPLIT_ENV = "QWEN38_ROW_SPLIT"
 SLOT_PREFILL_CACHE_ENV = "QWEN38_SLOT_PREFILL_CACHE"
@@ -372,7 +372,7 @@ def active_config(model, traced, sample_on_device=False):
         "async_tp_reduce": "n/a" if model.slots is not None else _on_off(model.async_tp_reducer.enabled),
         "gdn_decode_fused": _on_off(_same(bool(g.decode_fused) for g in gdn)),
         # Read from the args the layers were built with (the configs live there, tt/decode_matmul.py).
-        "decode_matmul_1d": _on_off(getattr(args, "slot_attn_decode", None) is not None),
+        "decode_matmul_1d": _on_off(getattr(args, "decode_projection_configs", None) is not None),
         "gdn_state": _same(_state_dtype(g) for g in gdn) or "n/a",
         "tiled_ple": _on_off(_same(bool(p.use_tiled_conv) for p in ple)),
         "kv_cache": _same(str(d).split(".")[-1].lower() for d in kv if d is not None) or "n/a",
