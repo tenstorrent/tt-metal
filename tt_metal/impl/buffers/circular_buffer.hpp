@@ -52,6 +52,8 @@ public:
 
     uint32_t address() const;
     void check_bound() const;
+    // Whether address() has an answer yet: a global buffer, or a local allocation the program has made.
+    bool is_allocated() const { return this->globally_allocated() || this->locally_allocated_address_.has_value(); }
 
     bool is_on_logical_corerange(const CoreRange& logical_cr) const;
 
