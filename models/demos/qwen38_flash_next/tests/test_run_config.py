@@ -31,7 +31,7 @@ def test_defaults_without_any_variable():
         "async_tp_reduce": False,
         "row_split": True,
         "split_min_tokens": 2048,
-        "sparse_fabric2d": False,
+        "sparse_fabric2d": True,
     }
     assert rc.trace_region_size({}) == rc.DEFAULT_TRACE_REGION_SIZE == 700 << 20
     assert rc.hf_overrides({}) is None
@@ -328,13 +328,13 @@ def test_a_run_without_env_json_takes_the_stored_tt_metal_commit():
 
 
 def test_the_fabric2d_switches():
-    """The fabric-2D sparse MoE is off by default, reaches the MoE config through the args, and the payload override is
+    """The fabric-2D sparse MoE is on by default, reaches the MoE config through the args, and the payload override is
     read only when set."""
     assert {rc.SPARSE_FABRIC2D_ENV, rc.FABRIC_PAYLOAD_BYTES_ENV} <= set(rc.SWITCH_ENVS)
     args = SimpleNamespace()
-    RunConfig.from_env({rc.SPARSE_FABRIC2D_ENV: "1"}).apply_to_args(args)
-    assert args.moe_sparse_fabric2d
     RunConfig.from_env({}).apply_to_args(args)
+    assert args.moe_sparse_fabric2d
+    RunConfig.from_env({rc.SPARSE_FABRIC2D_ENV: "0"}).apply_to_args(args)
     assert not args.moe_sparse_fabric2d
     assert rc.fabric_payload_bytes({}) is None
     assert rc.fabric_payload_bytes({rc.FABRIC_PAYLOAD_BYTES_ENV: "8704"}) == 8704

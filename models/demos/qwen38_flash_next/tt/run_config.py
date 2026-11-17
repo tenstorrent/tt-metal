@@ -15,7 +15,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_ASYNC_TP_REDUCE        | async TP all-reduce in decode (row layout) | 0       |
 | QWEN38_ROW_SPLIT              | row-split prefill at concurrency 1 (vLLM)  | 1       |
 | QWEN38_SPLIT_MIN_TOKENS       | shortest prompt that takes the row split   | 2048    |
-| QWEN38_SPARSE_FABRIC2D        | fabric-2D dispatch / combine (sparse MoE)  | 0       |
+| QWEN38_SPARSE_FABRIC2D        | fabric-2D dispatch / combine (sparse MoE)  | 1       |
 | QWEN38_FABRIC_PAYLOAD_BYTES   | fabric packet payload (bytes, experiments) | -       |
 | QWEN38_TRACE_REGION_SIZE      | trace region the traced decode needs       | 700 MB  |
 | QWEN38_HF_OVERRIDES           | RoPE without vLLM (none: config.json's)    | YaRN    |
@@ -55,7 +55,7 @@ TRACE_REGION_SIZE_ENV = "QWEN38_TRACE_REGION_SIZE"
 HF_OVERRIDES_ENV = "QWEN38_HF_OVERRIDES"
 # The sparse prefill MoE's token transport through dispatch_fabric2d / combine_fabric2d (MoEConfig.sparse_fabric2d). Its
 # ops need larger fabric packets than the default, so the mesh must be opened with sparse_moe.fabric2d_router_config()
-# (demo.open_galaxy does; a vLLM server must pass the same router config in its device parameters).
+# (demo.open_galaxy does; vllm-tt-plugin takes it from Qwen38FlashNextForCausalLM.fabric_router_config).
 SPARSE_FABRIC2D_ENV = "QWEN38_SPARSE_FABRIC2D"
 # The fabric packet payload demo.open_galaxy opens the mesh with, overriding the one the fabric-2D MoE needs: an
 # experiment switch (e.g. to measure the larger packets alone), unset normally.
@@ -162,7 +162,11 @@ class RunConfig:
     row_split: bool = True
     split_min_tokens: int = 2048  # PREFILL_CHUNK_TOKENS (tt/model.py)
     # The sparse prefill MoE's dispatch / combine through the fabric-2D ops (see SPARSE_FABRIC2D_ENV).
-    sparse_fabric2d: bool = False
+    # On: on the Galaxy with the full 48-layer model (ISL 8192, batch 32, traced) and through vLLM serving (concurrency
+    # 32, ISL 8192), no hang since the combine reader's ring-deadlock fix (TEN-63). Every entry point must open the mesh
+    # with sparse_moe.fabric2d_router_config(): demo.open_galaxy and tests/galaxy.py do; serving needs vllm-tt-plugin's
+    # fabric_router_config hook (plugin PR #4), else the fabric-2D MoE cannot be built.
+    sparse_fabric2d: bool = True
 
     @classmethod
     def from_env(cls, environ=None):
@@ -180,7 +184,7 @@ class RunConfig:
             async_tp_reduce=env_flag(ASYNC_TP_REDUCE_ENV, environ=environ),
             row_split=env_flag(ROW_SPLIT_ENV, default=True, environ=environ),
             split_min_tokens=int(_environ(environ).get(SPLIT_MIN_TOKENS_ENV) or cls.split_min_tokens),
-            sparse_fabric2d=env_flag(SPARSE_FABRIC2D_ENV, environ=environ),
+            sparse_fabric2d=env_flag(SPARSE_FABRIC2D_ENV, default=True, environ=environ),
         )
 
     def apply_to_args(self, args):
