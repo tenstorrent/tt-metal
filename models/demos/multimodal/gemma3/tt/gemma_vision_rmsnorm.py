@@ -95,6 +95,15 @@ class RMSNorm(LightweightModule):
             cache_file_name=cache_name,
             mesh_mapper=ttnn.ReplicateTensorToMesh(device) if is_mesh_device else None,
         )
+        self.weight_1d = ttnn.as_tensor(
+            torch_weight.reshape([1, 1, 1, dim]),
+            device=device,
+            dtype=weight_dtype,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=weight_memory_config,
+            cache_file_name=None,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(device) if is_mesh_device else None,
+        )
 
         if self.is_distributed:
             self.weight_distributed = ttnn.as_tensor(
@@ -160,11 +169,13 @@ class RMSNorm(LightweightModule):
 
         xnorm = ttnn.multiply(inp, xnorm)
 
-        weight = ttnn.to_layout(weight, ttnn.ROW_MAJOR_LAYOUT)
-        weight = ttnn.reshape(weight, [1, 1, 1, -1])
-        weight = ttnn.to_layout(weight, ttnn.TILE_LAYOUT, dtype=self.weight_dtype)
-
-        output = ttnn.multiply(xnorm, weight)
+        if weight is self.weight:
+            output = ttnn.multiply(xnorm, self.weight_1d)
+        else:
+            weight = ttnn.to_layout(weight, ttnn.ROW_MAJOR_LAYOUT)
+            weight = ttnn.reshape(weight, [1, 1, 1, -1])
+            weight = ttnn.to_layout(weight, ttnn.TILE_LAYOUT, dtype=self.weight_dtype)
+            output = ttnn.multiply(xnorm, weight)
 
         if memory_config is not None:
             output = ttnn.to_memory_config(output, memory_config)
