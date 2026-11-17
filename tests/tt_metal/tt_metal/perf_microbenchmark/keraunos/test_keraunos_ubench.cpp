@@ -244,8 +244,11 @@ protected:
         return *c;
     }
 
-    // Addresses of benchmark offset @p off in @p core's SRAM.
-    uint64_t idma_addr(const Hsio& core, uint32_t off) const { return chiplet_local_addr(core, at(off)); }
+    // The iDMA address a copy issued on @p from uses for @p off on @p to: the chiplet-local view on the same tile, the
+    // system address on another tile (as cce_noc.h's dma_addr() routes a NOC write).
+    uint64_t idma_addr(const Hsio& from, const Hsio& to, uint32_t off) const {
+        return from.hsio == to.hsio ? chiplet_local_addr(to, at(off)) : global_addr(to, at(off));
+    }
     // The CPU address a kernel on @p from uses for @p off on @p to: the uncached alias on the same core, the global
     // address on another tile.
     uint64_t cpu_addr(const Hsio& from, const Hsio& to, uint32_t off) const {
@@ -359,8 +362,8 @@ void KeraunosUbench::run_latency(const Watched& a, const Watched& b, const Laten
         const KernelHandle k = create(program, "latency.cpp", me.core, me.hart);
         const uint32_t peer_mailbox = mailbox_offset(peer.hart);
         const auto [cpu_lo, cpu_hi] = halves(cpu_addr(me.core, peer.core, peer_mailbox));
-        const auto [dma_lo, dma_hi] = halves(idma_addr(peer.core, peer_mailbox));
-        const auto [stg_lo, stg_hi] = halves(idma_addr(me.core, staging_offset(me.hart)));
+        const auto [dma_lo, dma_hi] = halves(idma_addr(me.core, peer.core, peer_mailbox));
+        const auto [stg_lo, stg_hi] = halves(idma_addr(me.core, me.core, staging_offset(me.hart)));
         SetRuntimeArgs(
             program,
             k,
@@ -530,8 +533,8 @@ TEST_P(KeraunosUbenchTransportBw, Run) {
         }
         write_words(dst_core, at(dst_off), std::vector<uint32_t>(size / 4, 0));
         const KernelHandle k = create(program, "transport_bw.cpp", own, h);
-        const auto [src_lo, src_hi] = halves(idma_addr(own, src_offset(h)));
-        const auto [dst_lo, dst_hi] = halves(idma_addr(dst_core, dst_off));
+        const auto [src_lo, src_hi] = halves(idma_addr(own, own, src_offset(h)));
+        const auto [dst_lo, dst_hi] = halves(idma_addr(own, dst_core, dst_off));
         const auto [cpu_lo, cpu_hi] = halves(cpu_addr(own, dst_core, dst_off));
         SetRuntimeArgs(
             program,
