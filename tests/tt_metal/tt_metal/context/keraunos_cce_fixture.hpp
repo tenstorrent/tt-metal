@@ -13,11 +13,16 @@
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "impl/context/metal_context.hpp"
@@ -26,6 +31,7 @@
 #include "impl/kernels/kernel.hpp"
 #include "llrt/hal.hpp"
 #include "dev_mem_map.h"
+#include "hostdev/eth_link.h"
 #include <tt-metalium/distributed.hpp>
 #include <tt-metalium/host_api.hpp>
 #include <tt-metalium/tt_metal.hpp>
@@ -114,6 +120,57 @@ protected:
         std::vector<uint32_t> words(count, 0);
         read_eth_sram(device_, c.logical, unreserved_noc_ + offset, words.data(), count * sizeof(uint32_t));
         return words;
+    }
+
+    template <typename T>
+    T read_struct(const Hsio& c, uint32_t offset) {
+        T value{};
+        read_eth_sram(device_, c.logical, unreserved_noc_ + offset, &value, sizeof(value));
+        return value;
+    }
+
+    // Writes @p core's Ethernet-link slot (EthLink, an Ethernet link) to name @p peer's tile.
+    void write_eth_link(const Hsio& core, const Hsio& peer) {
+        const EthLink link{.peer_tile = peer.hsio, .valid = ETH_LINK_VALID};
+        write_eth_sram(
+            device_, core.logical, unreserved_noc_ + MEM_IERISC_FABRIC_ETH_LINK_BASE - unreserved_, &link, sizeof(link));
+    }
+
+    // A word the host polls after launch: a kernel's status at `offset` of `core`.
+    struct StatusWord {
+        Hsio core;
+        uint32_t offset = 0;
+    };
+
+    // Launches without blocking, polls each watched word in turn while it reads 0 or @p running_status, then waits
+    // for the program. When @p timeout passes first the kernels are hung: @p dump prints what they recorded and the
+    // process exits with status 3, because nothing after it could reach the device.
+    void run(
+        Program& program,
+        const std::vector<StatusWord>& watched,
+        uint32_t running_status,
+        std::chrono::seconds timeout,
+        const std::function<void()>& dump) {
+        distributed::MeshWorkload workload;
+        workload.add_program(distributed::MeshCoordinateRange(mesh_->shape()), std::move(program));
+        distributed::EnqueueMeshWorkload(mesh_->mesh_command_queue(), workload, /*blocking=*/false);
+
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        for (const StatusWord& w : watched) {
+            for (uint32_t status = read_words(w.core, w.offset, 1)[0]; status == running_status || status == 0;
+                 status = read_words(w.core, w.offset, 1)[0]) {
+                if (std::chrono::steady_clock::now() > deadline) {
+                    fmt::print(stderr, "Keraunos: host timeout; device state follows\n");
+                    dump();
+                    fmt::print(stderr, "Exiting: the kernels are stuck. Reset the emulator job before the next run.\n");
+                    std::fflush(stderr);
+                    std::_Exit(3);
+                }
+                // A device read takes seconds on the emulator; a shorter interval is back-to-back reads.
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+            }
+        }
+        distributed::Finish(mesh_->mesh_command_queue());
     }
 
     // Clears the status block and the destination, and fills the source with a pattern tagged by `tag`.

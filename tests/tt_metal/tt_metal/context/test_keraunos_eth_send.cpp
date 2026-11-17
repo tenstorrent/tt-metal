@@ -25,20 +25,16 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
-#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include "impl/context/metal_context.hpp"
 #include "impl/dispatch/slow_dispatch.hpp"
 #include "llrt/hal.hpp"
 #include "dev_mem_map.h"
-#include "hostdev/eth_link.h"
 #include "env_lib.hpp"
 #include <tt-metalium/distributed.hpp>
 #include <tt-metalium/host_api.hpp>
@@ -127,49 +123,6 @@ protected:
     // The fixture's offset of the test's block at @p offset.
     uint32_t at(uint32_t offset) const { return base_ - unreserved_ + offset; }
 
-    template <typename T>
-    T read_struct(const keraunos_test::Hsio& core, uint32_t offset) {
-        T value{};
-        read_eth_sram(device_, core.logical, unreserved_noc_ + at(offset), &value, sizeof(value));
-        return value;
-    }
-
-    void write_eth_link(const keraunos_test::Hsio& core, const keraunos_test::Hsio& peer) {
-        const EthLink link{.peer_tile = peer.hsio, .valid = ETH_LINK_VALID};
-        write_eth_sram(
-            device_,
-            core.logical,
-            unreserved_noc_ + MEM_IERISC_FABRIC_ETH_LINK_BASE - unreserved_,
-            &link,
-            sizeof(link));
-    }
-
-    // Launches without blocking, polls each core's status word until it leaves kStatusRunning or the host timeout
-    // passes, then waits for the program. On a host timeout the cores are hung, so @p dump prints what they recorded
-    // and the process exits: nothing after it could reach the device.
-    void run(Program& program, const std::vector<keraunos_test::Hsio>& watched, const std::function<void()>& dump) {
-        distributed::MeshWorkload workload;
-        workload.add_program(distributed::MeshCoordinateRange(mesh_->shape()), std::move(program));
-        distributed::EnqueueMeshWorkload(mesh_->mesh_command_queue(), workload, /*blocking=*/false);
-
-        const auto deadline = std::chrono::steady_clock::now() + kHostTimeout;
-        for (const keraunos_test::Hsio& core : watched) {
-            for (uint32_t status = read_words(core, at(kResultOffset), 1)[0]; status == kStatusRunning || status == 0;
-                 status = read_words(core, at(kResultOffset), 1)[0]) {
-                if (std::chrono::steady_clock::now() > deadline) {
-                    fmt::print(stderr, "Keraunos Ethernet send: host timeout; device state follows\n");
-                    dump();
-                    fmt::print(stderr, "Exiting: the kernels are stuck. Reset the emulator job before the next run.\n");
-                    std::fflush(stderr);
-                    std::_Exit(3);
-                }
-                // A device read takes seconds on the emulator; a shorter interval is back-to-back reads.
-                std::this_thread::sleep_for(std::chrono::seconds(1));
-            }
-        }
-        distributed::Finish(mesh_->mesh_command_queue());
-    }
-
     uint32_t base_ = 0;  // L1 address of the test's blocks
 };
 
@@ -223,13 +176,13 @@ TEST_P(Ordering, Run) {
          static_cast<uint32_t>(ack_global >> 32)});
 
     auto dump = [&] {
-        fmt::print(stderr, "{}\n", format_sender(read_struct<SenderResult>(*tx, kResultOffset)));
-        fmt::print(stderr, "{}\n", format_receiver(read_struct<ReceiverResult>(*rx, kResultOffset)));
+        fmt::print(stderr, "{}\n", format_sender(read_struct<SenderResult>(*tx, at(kResultOffset))));
+        fmt::print(stderr, "{}\n", format_receiver(read_struct<ReceiverResult>(*rx, at(kResultOffset))));
     };
-    run(program, {*tx, *rx}, dump);
+    run(program, {{*tx, at(kResultOffset)}, {*rx, at(kResultOffset)}}, kStatusRunning, kHostTimeout, dump);
 
-    const auto tx_result = read_struct<SenderResult>(*tx, kResultOffset);
-    const auto rx_result = read_struct<ReceiverResult>(*rx, kResultOffset);
+    const auto tx_result = read_struct<SenderResult>(*tx, at(kResultOffset));
+    const auto rx_result = read_struct<ReceiverResult>(*rx, at(kResultOffset));
     const std::string trace = format_sender(tx_result) + "\n" + format_receiver(rx_result);
     log_info(tt::LogTest, "Ordering {}: {}", variant.name, trace);
 
