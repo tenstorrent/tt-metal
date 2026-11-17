@@ -13,6 +13,8 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_MULTICORE_ROUTER       | multicore TopK MoE router                  | 0       |
 | QWEN38_FUSED_SHARED_EXPERT    | shared expert gate/up/scale as one linear  | 0       |
 | QWEN38_FUSED_HC               | fused hyper-connection programs in decode  | 0       |
+| QWEN38_MOE_DECODE_L1          | decode MoE routed-path intermediates in L1 | 1       |
+| QWEN38_MOE_DECODE_GLUE        | decode MoE: split view, k-sum as a matmul  | 1       |
 | QWEN38_ASYNC_TP_REDUCE        | async TP all-reduce in decode (row layout) | 0       |
 | QWEN38_ROW_SPLIT              | row-split prefill at concurrency 1 (vLLM)  | 1       |
 | QWEN38_SPLIT_MIN_TOKENS       | shortest prompt that takes the row split   | 2048    |
@@ -53,6 +55,10 @@ MULTICORE_ROUTER_ENV = "QWEN38_MULTICORE_ROUTER"
 FUSED_SHARED_EXPERT_ENV = "QWEN38_FUSED_SHARED_EXPERT"
 # The hyper-connections' fused decode programs (tt/fused/), HyperConnection(fused=...).
 FUSED_HC_ENV = "QWEN38_FUSED_HC"
+# Decode MoE (MoEConfig.decode_l1 / decode_glue): the routed path's intermediates in L1, and fewer ops between its big
+# ops (the expert split of the activations as a view, the routing-weighted sum over k as one matmul).
+MOE_DECODE_L1_ENV = "QWEN38_MOE_DECODE_L1"
+MOE_DECODE_GLUE_ENV = "QWEN38_MOE_DECODE_GLUE"
 ASYNC_TP_REDUCE_ENV = "QWEN38_ASYNC_TP_REDUCE"
 ROW_SPLIT_ENV = "QWEN38_ROW_SPLIT"
 SPLIT_MIN_TOKENS_ENV = "QWEN38_SPLIT_MIN_TOKENS"
@@ -80,6 +86,8 @@ SWITCH_ENVS = (
     MULTICORE_ROUTER_ENV,
     FUSED_SHARED_EXPERT_ENV,
     FUSED_HC_ENV,
+    MOE_DECODE_L1_ENV,
+    MOE_DECODE_GLUE_ENV,
     ASYNC_TP_REDUCE_ENV,
     ROW_SPLIT_ENV,
     SPLIT_MIN_TOKENS_ENV,
@@ -187,6 +195,8 @@ class RunConfig:
     multicore_router: bool = False
     fused_shared_expert: bool = False
     fused_hc: bool = False
+    moe_decode_l1: bool = True
+    moe_decode_glue: bool = True
     async_tp_reduce: bool = False
     # The vLLM wrapper's row-split prefill: one request alone, longer than split_min_tokens, on all 8 mesh rows.
     row_split: bool = True
@@ -212,6 +222,8 @@ class RunConfig:
             multicore_router=env_flag(MULTICORE_ROUTER_ENV, environ=environ),
             fused_shared_expert=env_flag(FUSED_SHARED_EXPERT_ENV, environ=environ),
             fused_hc=env_flag(FUSED_HC_ENV, environ=environ),
+            moe_decode_l1=env_flag(MOE_DECODE_L1_ENV, default=True, environ=environ),
+            moe_decode_glue=env_flag(MOE_DECODE_GLUE_ENV, default=True, environ=environ),
             async_tp_reduce=env_flag(ASYNC_TP_REDUCE_ENV, environ=environ),
             row_split=env_flag(ROW_SPLIT_ENV, default=True, environ=environ),
             split_min_tokens=int(_environ(environ).get(SPLIT_MIN_TOKENS_ENV) or cls.split_min_tokens),
@@ -227,6 +239,8 @@ class RunConfig:
         args.moe_multicore_router = self.multicore_router
         args.moe_fused_shared_expert = self.fused_shared_expert
         args.hc_fused = self.fused_hc
+        args.moe_decode_l1 = self.moe_decode_l1
+        args.moe_decode_glue = self.moe_decode_glue
         args.moe_sparse_fabric2d = self.sparse_fabric2d
 
     def as_dict(self):
@@ -323,6 +337,8 @@ def active_config(model, traced, sample_on_device=False):
         "multicore_router": _on_off(_same(c.multicore_router for c in moe)),
         "fused_shared_expert": _on_off(_same(c.fused_shared_expert for c in moe)),
         "fused_hc": _on_off(_same(hc.fused for layer in layers for hc in (layer.attn_hc, layer.mlp_hc))),
+        "moe_decode_l1": _on_off(_same(c.decode_l1 for c in moe)),
+        "moe_decode_glue": _on_off(_same(c.decode_glue for c in moe)),
         # n/a with one user per chip: the async all-reduce needs one decode token per row (check_async_tp_reduce).
         "async_tp_reduce": "n/a" if model.slots is not None else _on_off(model.async_tp_reducer.enabled),
         "gdn_decode_fused": _on_off(_same(bool(g.decode_fused) for g in gdn)),

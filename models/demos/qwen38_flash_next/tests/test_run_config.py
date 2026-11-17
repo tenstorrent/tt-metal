@@ -20,8 +20,8 @@ PACKAGE = Path(rc.__file__).resolve().parents[1]
 
 
 def test_defaults_without_any_variable():
-    """The defaults are what serving runs: the fused GDN decode, the sparse prefill MoE and the row split on, the
-    other switches off."""
+    """The defaults are what serving runs: the fused GDN decode, the sparse prefill MoE, the decode MoE's L1 and glue
+    changes and the row split on, the other switches off."""
     assert RunConfig.from_env({}) == RunConfig()
     assert RunConfig().as_dict() == {
         "gdn_decode_fused": True,
@@ -29,6 +29,8 @@ def test_defaults_without_any_variable():
         "multicore_router": False,
         "fused_shared_expert": False,
         "fused_hc": False,
+        "moe_decode_l1": True,
+        "moe_decode_glue": True,
         "async_tp_reduce": False,
         "row_split": True,
         "split_min_tokens": 2048,
@@ -47,6 +49,8 @@ def test_defaults_without_any_variable():
         (rc.MULTICORE_ROUTER_ENV, "multicore_router"),
         (rc.FUSED_SHARED_EXPERT_ENV, "fused_shared_expert"),
         (rc.FUSED_HC_ENV, "fused_hc"),
+        (rc.MOE_DECODE_L1_ENV, "moe_decode_l1"),
+        (rc.MOE_DECODE_GLUE_ENV, "moe_decode_glue"),
         (rc.ASYNC_TP_REDUCE_ENV, "async_tp_reduce"),
         (rc.ROW_SPLIT_ENV, "row_split"),
         (rc.SPARSE_FABRIC2D_ENV, "sparse_fabric2d"),
@@ -163,14 +167,19 @@ def test_the_switches_reach_the_model_args():
         moe_shared_intermediate_size=512,
         moe_norm_topk_prob=True,
     )
+    assert not (MoEConfig.from_args(args).decode_l1 or MoEConfig.from_args(args).decode_glue)  # no RunConfig applied
     RunConfig(sparse_prefill=True, multicore_router=True, fused_shared_expert=True, fused_hc=True).apply_to_args(args)
     cfg = MoEConfig.from_args(args)
     assert cfg.sparse_prefill and cfg.multicore_router and cfg.fused_shared_expert and args.hc_fused
+    assert cfg.decode_l1 and cfg.decode_glue  # the defaults
     assert args.gdn_decode_fused  # the default
-    RunConfig(gdn_decode_fused=False, sparse_prefill=False).apply_to_args(args)
+    RunConfig(gdn_decode_fused=False, sparse_prefill=False, moe_decode_l1=False, moe_decode_glue=False).apply_to_args(
+        args
+    )
     cfg = MoEConfig.from_args(args)
     assert not (cfg.sparse_prefill or cfg.multicore_router or cfg.fused_shared_expert or args.gdn_decode_fused)
     assert not args.hc_fused
+    assert not (cfg.decode_l1 or cfg.decode_glue)
 
 
 # An environment read of a variable: os.environ.get("X" / os.getenv("X" / os.environ["X" / .setdefault("X".
@@ -192,7 +201,12 @@ def test_run_config_is_the_only_reader_of_the_switches():
 
 def _layer(linear, decode_fused=False, ple=None, kv_dtype=None, sparse_prefill=False):
     cfg = SimpleNamespace(
-        sparse_prefill=sparse_prefill, sparse_fabric2d=False, multicore_router=False, fused_shared_expert=False
+        sparse_prefill=sparse_prefill,
+        sparse_fabric2d=False,
+        multicore_router=False,
+        fused_shared_expert=False,
+        decode_l1=False,
+        decode_glue=False,
     )
     attention = (
         SimpleNamespace(decode_fused=decode_fused, _row_rec=SimpleNamespace(dtype=ttnn.float32))
@@ -242,6 +256,8 @@ def test_active_config_reads_the_built_model(monkeypatch):
         "multicore_router": "off",
         "fused_shared_expert": "off",
         "fused_hc": "off",
+        "moe_decode_l1": "off",
+        "moe_decode_glue": "off",
         "async_tp_reduce": "n/a",
         "gdn_decode_fused": "on",
         "gdn_state": "fp32",

@@ -116,6 +116,12 @@ def parse_args(argv=None):
         "`python -m tracy -p`); shows what fills the host time between ops, at the cost of a longer host wall time",
     )
     p.add_argument("--count-ops", action="store_true", help="count TT-NN ops per prefill / decode step only")
+    p.add_argument(
+        "--l1-peak",
+        action="store_true",
+        help="record the peak L1 buffer use per bank in the startup (decode trace captures) and in each\n"
+        "configuration's warm-up (instrument.L1Peak; slower host)",
+    )
     p.add_argument("--random-weights", action="store_true", help="seeded random weights (op counts, simulator)")
     p.add_argument("--random-experts", type=int, default=512, help="routed experts with --random-weights")
     p.add_argument("--out", type=Path, help="output directory (default: generated/qwen38_bench/<time>_<label>)")
@@ -410,8 +416,12 @@ def run_matrix(a, mesh, generator, tokenizer, out, rows, n_layers):
                 else:
                     tokens = with_users(base_tokens, users)
                 events = [trace_events(generator)]
-                for _ in range(a.warmup):
-                    runner.iteration(tokens, users)
+                with instrument.L1Peak(mesh) if a.l1_peak else contextlib.nullcontext() as l1:
+                    for _ in range(a.warmup):
+                        runner.iteration(tokens, users)
+                if l1:
+                    config["l1_peak_warmup"] = l1.summary()
+                    print(f"  warm-up {l1.line()}", flush=True)
                 events.append(trace_events(generator))
                 runs, accuracy, timed_steps = [], [], 0
                 for rep in range(a.reps):
@@ -663,8 +673,12 @@ def main(argv=None):
         if "on" in a.trace and not (a.count_ops or a.profile):
             # The serving startup of a traced decode: every prefill variant up to --max-seq-len, then the trace of
             # every QSA width; afterwards nothing compiles or captures (trace events stay 0 in warm-up and reps).
-            report = generator.warm_up()
+            with instrument.L1Peak(mesh) if a.l1_peak else contextlib.nullcontext() as l1:
+                report = generator.warm_up()
             out.results.update(startup=report, memory_after_startup=memory(mesh))
+            if l1:
+                out.results.update(l1_peak_startup=l1.summary())
+                print(f"startup {l1.line()}", flush=True)
             out.flush()
             decode = report["decode"]
             print(

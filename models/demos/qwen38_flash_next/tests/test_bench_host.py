@@ -346,3 +346,26 @@ def test_guard_fills_the_batch_not_the_mesh():
     small = _golden_case(users=2)
     batch3 = golden.Guard(small, batch=3, min_pcc=0.99)
     assert batch3.input_ids().shape == (3, 128) and torch.equal(batch3.input_ids()[2], small["input_ids"][1])
+
+
+def test_l1_peak_keeps_the_worst_sample(monkeypatch):
+    class View:
+        def __init__(self, allocated, free):
+            self.total_bytes_per_bank = 1 << 20
+            self.total_bytes_allocated_per_bank = allocated
+            self.largest_contiguous_bytes_free_per_bank = free
+
+    views = iter([View(100, 900), View(300, 700), View(200, 600)])
+    monkeypatch.setattr(instrument.ttnn, "get_memory_view", lambda mesh, buffer_type: next(views))
+    peak = instrument.L1Peak(mesh=None)
+    with instrument.region("moe"):
+        for op in ("ttnn.matmul", "ttnn.all_to_all_combine_untilize", "ttnn.all_to_all_combine"):
+            peak._sample(op)
+    s = peak.summary()
+    assert s["peak_allocated_per_bank_bytes"] == 300 and s["peak_at"] == [
+        None,
+        "moe",
+        "ttnn.all_to_all_combine_untilize",
+    ]
+    assert s["min_largest_free_per_bank_bytes"] == 600 and s["min_free_at"][2] == "ttnn.all_to_all_combine"
+    assert s["op_calls"] == 3 and "peak 0 of 1024 KiB" in peak.line()
