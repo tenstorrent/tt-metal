@@ -177,7 +177,8 @@ class Qwen38FlashNextModel:
         layers (default: the model's; tests lower the budget). prefill_chunk: tokens per prefill pass and user (a
         multiple of PREFILL_CHUNK; default PREFILL_CHUNK_TOKENS, SLOT_PREFILL_CHUNK_TOKENS with slot_users).
         slot_users: one user per chip (prefill_slots / decode_slots, tt/slots.py) instead of one per mesh row.
-        gdn_decode_fused: GDN decode through the fused gdn_decode op (Qwen38FlashNextDecoderLayer).
+        gdn_decode_fused: GDN decode through the fused gdn_decode op (Qwen38FlashNextDecoderLayer); on by default,
+        False runs the ttnn op chain instead.
         multicore_router, gdn_decode_fused, enable_async_tp_reduce: None takes the switch of args.run_config
         (tt/run_config.py, which sets args.moe_multicore_router and args.gdn_decode_fused); log_active_config reports
         what the built model runs."""
