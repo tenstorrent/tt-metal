@@ -16,6 +16,7 @@ if(TT_UMD_BUILD_GRENDEL_JTAG)
         grendel_emu_gate.cpp
         test_mimir_emu.cpp
         test_keraunos_eth_send.cpp
+        test_keraunos_ubench.cpp
         test_keraunos_emu.cpp
         test_keraunos_watcher.cpp
         test_keraunos_atomics.cpp
