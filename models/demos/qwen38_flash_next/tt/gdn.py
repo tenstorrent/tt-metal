@@ -87,10 +87,8 @@ def _fp32_g_gate():
 class Qwen38GatedDeltaNet(TPGatedDeltaNet):
     def __init__(self, mesh, args, tw, tt_ccl, decode_fused=True):
         super().__init__(mesh, args, tw, tt_ccl)
-        # Decode recurrence through the fused ttnn.transformer.gdn_decode op.
-        # Preserve the explicit caller configuration introduced on main.
+        # Decode recurrence through the fused ttnn.transformer.gdn_decode op instead of the ttnn op chain.
         self.decode_fused = decode_fused
-
         # TEN-53: experimental wider depthwise prefill convolution.
         # Disabled by default pending Galaxy validation.
         self.enable_wider_prefill_conv = os.environ.get("QWEN38_GDN_WIDE_PREFILL_CONV", "0") == "1"

@@ -3,6 +3,8 @@
 
 #include "gdn_decode_device_operation.hpp"
 
+#include <cmath>
+
 #include <tt-metalium/constants.hpp>
 #include "ttnn/device_operation.hpp"
 #include "ttnn/tensor/tensor.hpp"
@@ -17,7 +19,7 @@ GdnDecodeDeviceOperation::program_factory_t GdnDecodeDeviceOperation::select_pro
 }
 
 void GdnDecodeDeviceOperation::validate_on_program_cache_miss(
-    const operation_attributes_t&, const tensor_args_t& in) {
+    const operation_attributes_t& attrs, const tensor_args_t& in) {
     using namespace tt::constants;
     auto check = [](const Tensor& t, const char* name, uint32_t rank) {
         TT_FATAL(t.buffer() != nullptr, "gdn_decode: {} must be on device", name);
@@ -46,6 +48,11 @@ void GdnDecodeDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(in.g.logical_shape() == ttnn::Shape({B, 1, H}), "gdn_decode: g must be [B, 1, H], got {}", in.g.logical_shape());
     TT_FATAL(ss == ttnn::Shape({B, H, K, V}), "gdn_decode: state must be [B, H, K, V] = [{}, {}, {}, {}], got {}", B, H, K, V, ss);
     TT_FATAL(K % TILE_WIDTH == 0 && V % TILE_WIDTH == 0, "gdn_decode: K ({}) and V ({}) must be multiples of 32", K, V);
+    TT_FATAL(
+        std::isfinite(attrs.scale) && attrs.scale > 0.0f, "gdn_decode: scale must be positive and finite, got {}",
+        attrs.scale);
+    TT_FATAL(
+        std::isfinite(attrs.eps) && attrs.eps > 0.0f, "gdn_decode: eps must be positive and finite, got {}", attrs.eps);
 }
 
 GdnDecodeDeviceOperation::spec_return_value_t GdnDecodeDeviceOperation::compute_output_specs(
@@ -66,9 +73,12 @@ Tensor gdn_decode(
     const Tensor& beta,
     const Tensor& g,
     const Tensor& state,
+    float scale,
+    float eps,
     const tt::tt_metal::MemoryConfig& output_mem_config) {
     using OperationType = GdnDecodeDeviceOperation;
-    auto attrs = OperationType::operation_attributes_t{.output_mem_config = output_mem_config};
+    auto attrs =
+        OperationType::operation_attributes_t{.output_mem_config = output_mem_config, .scale = scale, .eps = eps};
     auto tensor_args = OperationType::tensor_args_t{.q = q, .k = k, .v = v, .beta = beta, .g = g, .state = state};
     return ttnn::device_operation::launch<OperationType>(attrs, tensor_args);
 }

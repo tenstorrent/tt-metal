@@ -295,9 +295,14 @@ class FakeModel:
         self.steps += 1
         if self.device.fail_step is not None and self.device.next_id - 1 == self.device.fail_step:
             raise RuntimeError("step failed")
-        return self._tensor("logits"), self._tensor("greedy index"), self._tensor("greedy value")
+        return (
+            self._tensor("logits"),
+            self._tensor("greedy index"),
+            self._tensor("greedy value"),
+            self._tensor("logits row-major"),
+        )
 
-    def warm_sampling_candidates(self, logits):
+    def warm_sampling_candidates(self, logits, logits_rm):
         """Its candidates are freed at once (as Qwen38FlashNextModel.warm_sampling_candidates)."""
         for t in (self._tensor("candidate index"), self._tensor("candidate value")):
             ttnn.deallocate(t)
@@ -409,7 +414,7 @@ def _candidates_model(monkeypatch):
     m._mark_warm = lambda keys: Qwen38FlashNextModel._mark_warm(m, keys)
     m._program_count = lambda: 0
     m._check_no_new_programs = lambda programs, what: None
-    m._candidates_device = lambda logits: (SimpleNamespace(name="idx"), SimpleNamespace(name="val"))
+    m._candidates_device = lambda logits, logits_rm: (SimpleNamespace(name="idx"), SimpleNamespace(name="val"))
     m._candidates_host = lambda idx, val: ("ids", "values")
     return m
 
@@ -418,13 +423,13 @@ def test_candidates_warmed_before_the_capture_run_after_it(monkeypatch):
     """The traces' warm-up runs the candidate programs and marks them warm, so a sampled step after the capture
     (candidates on demand, outside the trace) passes ensure_warm."""
     m = _candidates_model(monkeypatch)
-    Qwen38FlashNextModel.warm_sampling_candidates(m, logits=None)
+    Qwen38FlashNextModel.warm_sampling_candidates(m, logits=None, logits_rm=None)
     m.decode_trace = SimpleNamespace(traces={128: object()})  # captured
-    assert Qwen38FlashNextModel.sampling_candidates(m, logits=None) == ("ids", "values")
+    assert Qwen38FlashNextModel.sampling_candidates(m, logits=None, logits_rm=None) == ("ids", "values")
 
 
 def test_candidates_never_warmed_fail_once_traces_exist(monkeypatch, expect_error):
     m = _candidates_model(monkeypatch)
     m.decode_trace = SimpleNamespace(traces={128: object()})
     with expect_error(RuntimeError, "never ran before the traces were captured"):
-        Qwen38FlashNextModel.sampling_candidates(m, logits=None)
+        Qwen38FlashNextModel.sampling_candidates(m, logits=None, logits_rm=None)

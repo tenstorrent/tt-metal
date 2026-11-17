@@ -89,7 +89,8 @@ class Qwen38FlashNextDecoderLayer:
         indexer_cfg: QSA indexer config of an attention layer; defaults to the model's (tests lower the budget).
         slot_users: one user per chip with this many users per mesh row (the mesh's columns); None: one user per
         mesh row (the earlier layout).
-        gdn_decode_fused: GDN decode through the fused gdn_decode op; None takes args.gdn_decode_fused (default off).
+        gdn_decode_fused: GDN decode through the fused gdn_decode op; None takes args.gdn_decode_fused (default on),
+        False runs the ttnn op chain instead.
         max_tokens_per_row: most tokens per mesh row of one forward (MoEConfig.sparse_max_tokens).
         fabric2d_buffers: the model's Fabric2dBuffers, shared by every MoE layer (None: the MoE allocates its own)."""
         if (layer_idx in args.ple_layer_ids) != (ngram is not None):
@@ -160,7 +161,7 @@ class Qwen38FlashNextDecoderLayer:
         tp_cache = None if cache_dir is None else cache_dir / "tp"
         if self.is_linear:
             tw = load_gdn_weights_tp(mesh, _sub(sd, "linear_attn"), args, cache_dir=tp_cache)
-            decode_fused = getattr(args, "gdn_decode_fused", False) if gdn_decode_fused is None else gdn_decode_fused
+            decode_fused = getattr(args, "gdn_decode_fused", True) if gdn_decode_fused is None else gdn_decode_fused
             self.attention = Qwen38GatedDeltaNet(mesh, args, tw, tt_ccl, decode_fused=decode_fused)
             if slot_users is not None:
                 self.attention.init_users(slot_users)
