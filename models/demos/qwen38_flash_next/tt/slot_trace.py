@@ -85,7 +85,7 @@ class SlotDecodeTrace:
             out = outputs.greedy()  # 2 values per user and chip, merged on the host
             t1 = t2 = time.perf_counter()
         else:
-            host = model._logits_read(outputs.tensors[0])
+            host = model.decode_logits_read(outputs.tensors[3])  # the step's ROW_MAJOR logits
             t1 = time.perf_counter()
             out = model._logits_compose(host)
             t2 = time.perf_counter()
@@ -238,7 +238,8 @@ class SlotDecodeTrace:
                     model.decode_inputs(tokens, idle, inputs=inputs[w], width=w)
                 for w in widths:
                     warm = model.decode_slots_device(inputs[w])  # compiles every program of the step
-                    model.warm_sampling_candidates(warm[0])  # and the on-demand candidates' (run outside the trace)
+                    # and the on-demand candidates' (run outside the trace)
+                    model.warm_sampling_candidates(warm[0], warm[3])
                     ttnn.synchronize_device(model.mesh)
                     for t in warm:
                         ttnn.deallocate(t)

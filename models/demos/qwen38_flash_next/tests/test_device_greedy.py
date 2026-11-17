@@ -13,7 +13,9 @@ prefilled, then decoded eagerly and on traces. In every step both readbacks of t
   tt/sampling.py): every candidate value is the
   logit at its id, bit for bit, and the merged candidates' top MAX_CANDIDATE_TOP_K ids are torch.topk's of the full
   logits (users whose cut the bf16 selection cannot vouch for, candidates_cover, are counted, not compared).
-A user whose top two logits are exactly equal would be a tie; their count is printed.
+A user whose top two logits are exactly equal would be a tie; their count is printed. Random weights do not make
+sure ties occur: test_device_greedy_ties plants them (exact ties and fp32 near ties that bf16 cannot tell apart, in a
+part, across chips, on a part boundary) in synthetic logits and replays the greedy pick and the candidates in a trace.
 Hardware only (sparse_sdpa).
 """
 
@@ -46,6 +48,12 @@ def _candidates(model, idx, val):
     return ttnn.to_torch(idx, mesh_composer=compose).reshape(shape), ttnn.to_torch(val, mesh_composer=compose).reshape(
         shape
     )
+
+
+def _logits_reference(model, logits):
+    """The device logits read back the old way (host untilize, ConcatMesh2dToTensor) -> [rows, cols, vocab] fp32."""
+    compose = ttnn.ConcatMesh2dToTensor(model.mesh, mesh_shape=tuple(model.mesh.shape), dims=(0, 3))
+    return ttnn.to_torch(logits, mesh_composer=compose).reshape(model.rows, -1, model.vocab).float()
 
 
 def _check_sampling_candidates(model, logits_host, candidates, what):
@@ -118,9 +126,13 @@ def test_device_greedy_matches_argmax(mesh_device):
             outputs = model.decode_slots_device(inputs)
         finally:
             inputs.free()
-        logits, idx, val = outputs
-        candidates = model.sampling_candidates(logits)  # the first call compiles them (no trace yet)
-        tokens = _check_step(model, model._logits_host(logits), idx, val, f"eager step {step}", candidates)
+        logits, idx, val, logits_rm = outputs
+        candidates = model.sampling_candidates(logits, logits_rm)  # the first call compiles them (no trace yet)
+        logits_host = model._logits_compose(model.decode_logits_read(logits_rm))  # untilized in the step
+        assert torch.equal(
+            logits_host, _logits_reference(model, logits)
+        ), f"eager step {step}: logits read-back changed"
+        tokens = _check_step(model, logits_host, idx, val, f"eager step {step}", candidates)
         for t in outputs:
             ttnn.deallocate(t)
         model.slots.position[active] += 1
@@ -136,9 +148,12 @@ def test_device_greedy_matches_argmax(mesh_device):
         for step in range(STEPS):
             width = model.decode_width(active)  # the step's trace (decode moves the positions on)
             logits_host = traced.decode(tokens, active)  # captures on the first step
-            _, _, (logits, idx, val) = traced.traces[width]
+            _, _, (logits, idx, val, logits_rm) = traced.traces[width]
             # On demand from the replay's logits, before the next replay (strict_warm_keys: no new programs here).
-            candidates = model.sampling_candidates(logits)
+            candidates = model.sampling_candidates(logits, logits_rm)
+            # The read-back (untilized on device, parts concatenated with torch) against the old host composition.
+            old_way = _logits_reference(model, logits)
+            assert torch.equal(logits_host, old_way), f"traced step {step}: logits read-back changed"
             tokens = _check_step(model, logits_host, idx, val, f"traced step {step}", candidates)
         captures = traced.events()["captures"]
         greedy_ids = traced.decode(tokens, active, greedy=True)
@@ -146,3 +161,90 @@ def test_device_greedy_matches_argmax(mesh_device):
         assert traced.events()["captures"] == captures, "greedy readback must replay the same trace"
     finally:
         traced.release()
+
+
+def _plant_ties(full, part):
+    """Plant tie and near-tie cases in full [rows, 1, users, vocab] (fp32), one per user, cycling through CASES ->
+    the case name per user. A near tie is two fp32 values one ulp apart, so bf16 cannot tell them apart."""
+    top = torch.tensor(30.0)
+    up = torch.nextafter(top, torch.tensor(float("inf")))  # one fp32 ulp above
+    up2 = torch.nextafter(up, torch.tensor(float("inf")))
+    cases = {
+        "tie in a part": {100: top, 5000: top},  # lowest index wins
+        "tie across chips": {2 * part + 7: top, 60000: top},
+        "near tie in a part": {200: top, 300: up},  # the larger one wins although bf16-equal
+        "near tie across chips": {10: up, 3 * part + 10: up2},
+        "tie on a part boundary": {part - 1: top, part: top},
+        "three-chip tie": {c * part + 42: top for c in (1, 2, 3)},
+        "near tie, three chips": {part + 5: top, 2 * part + 5: up2, 3 * part + 5: up},
+        # 64 bf16-equal candidates around the top: the bf16 top-k cannot order them; the fp32 values must be exact
+        "near-tie run": {1000 + i: torch.nextafter(top - i * 1e-6, top) for i in range(64)},
+        "random": {},
+    }
+    names = list(cases)
+    rows, _, users, _ = full.shape
+    planted = []
+    for r in range(rows):
+        for u in range(users):
+            name = names[(r * users + u) % len(names)]
+            for i, v in cases[name].items():
+                full[r, 0, u, i] = v
+            planted.append(name)
+    return planted
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.skipif(ON_SIMULATOR, reason="Galaxy only")
+def test_device_greedy_ties(mesh_device):
+    """Synthetic logits with planted ties and near ties (_plant_ties) through the decode step's greedy pick
+    (_greedy_device) and sampling candidates (_candidates_device), captured in a trace and replayed: the greedy ids
+    equal torch.argmax (lowest index among equal maxima, the larger of two fp32 values bf16 cannot tell apart, across
+    chips and part boundaries), each chip's candidate value is its part's maximum bit for bit, and the sampling
+    candidates are exact. No model weights: only the logits-side methods."""
+    from types import SimpleNamespace
+
+    rows, cols = mesh_device.shape
+    vocab = 248320
+    part = vocab // cols
+    m = SimpleNamespace(mesh=mesh_device, rows=rows, cols=cols, vocab=vocab)
+    for name in ("_logits_row_major", "_greedy_device", "_greedy_host", "_candidates_device", "_candidates_host"):
+        setattr(m, name, getattr(Qwen38FlashNextModel, name).__get__(m))
+    full = torch.randn(rows, 1, cols, vocab, generator=torch.Generator().manual_seed(5))
+    planted = _plant_ties(full, part)
+    logits = ttnn.from_torch(
+        full,
+        dtype=ttnn.float32,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh_device,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=(rows, cols), dims=(0, 3)),
+    )
+
+    def step():
+        idx, val, rm = m._greedy_device(logits)
+        return idx, val, rm, *m._candidates_device(logits, rm)
+
+    for t in step():  # compile outside the trace
+        ttnn.deallocate(t)
+    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    outs = step()
+    ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+    try:
+        ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+        idx, val, _, c_idx, c_val = outs
+        logits_host = full.reshape(rows, cols, vocab)
+        ids = m._greedy_host(idx, val)
+        expected = logits_host.argmax(dim=-1)
+        wrong = [(planted[k], int(ids.flatten()[k]), int(expected.flatten()[k])) for k in range(rows * cols)]
+        wrong = [w for w in wrong if w[1] != w[2]]
+        assert not wrong, f"greedy ids differ from torch.argmax (case, got, expected): {wrong}"
+        _, cand_val = _candidates(m, idx, val)
+        part_max = logits_host.reshape(rows, cols, cols, part).amax(dim=-1)
+        assert torch.equal(cand_val.float(), part_max), "candidate values differ from the parts' maxima"
+        _check_sampling_candidates(m, logits_host, m._candidates_host(c_idx, c_val), "planted ties")
+        print(f"planted ties: {rows * cols} users ({len(set(planted))} cases) equal to torch.argmax")
+    finally:
+        ttnn.release_trace(mesh_device, trace_id)
+        for t in outs:
+            ttnn.deallocate(t)
+        ttnn.deallocate(logits)
