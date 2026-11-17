@@ -916,6 +916,26 @@ class Qwen38FlashNextModel:
         self.position = n
         return logits[-1][:, -1] if last_only else torch.cat(logits, dim=1)
 
+    def prefill_residuals(self, tokens):
+        """A teacher-forced prefill that returns every position's final residual (the four-stream hidden state after
+        the last layer, before the hyper-connection mixer: the MTP head's hidden input) -> host fp32 [rows, T, 4H].
+        tokens [rows, T] host ids, T a multiple of PREFILL_CHUNK (row layout, as prefill). Leaves the sequence
+        prefilled, as prefill does."""
+        tokens = torch.as_tensor(tokens)
+        assert tokens.dim() == 2 and tokens.shape[0] == self.rows, f"tokens {tuple(tokens.shape)}: one row per mesh row"
+        t = tokens.shape[1]
+        assert t % PREFILL_CHUNK == 0 and t <= self.args.max_seq_len, f"prefill length {t}"
+        self._check_tokens(tokens, "prefill")
+        self.reset_state()
+        out = []
+        for start in range(0, t, self.prefill_chunk):
+            h = self._prefill_chunk(tokens[:, start : start + self.prefill_chunk], start)
+            chips = ttnn.get_device_tensors(h)  # the residual is replicated over each mesh row: column 0's
+            out.append(torch.stack([ttnn.to_torch(chips[r * self.cols]).float()[0, 0] for r in range(self.rows)]))
+            ttnn.deallocate(h)
+        self.position = t
+        return torch.cat(out, dim=1)
+
     def _prefill_chunk(
         self,
         tokens,
