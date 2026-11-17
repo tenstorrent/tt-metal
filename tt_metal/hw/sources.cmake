@@ -292,6 +292,7 @@ set(HW_JIT_API_HEADERS
     inc/internal/llk_metadata.h
     inc/internal/mod_div_lib.h
     inc/internal/pch.h
+    inc/internal/quiesce_common.h
     inc/internal/risc_attribs.h
     inc/internal/runtime_reload.h
     inc/internal/scoped_lock_cache_ops.h
