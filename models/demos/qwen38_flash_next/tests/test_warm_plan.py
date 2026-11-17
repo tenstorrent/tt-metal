@@ -8,7 +8,7 @@ dummy prefills that cover every per-user variant, the QSA chunk variants (one pe
 not one per chunk start), that any serving prefill's warm keys are among the ones warmed, and the same for the row
 split of a single request (one variant per step size and QSA width, not one per prompt length). Then the capture of
 the decode traces (SlotDecodeTrace.capture_all, the ttnn trace calls stubbed): all or nothing, so a later width that
-fails (its step, or a trace the trace region cannot hold) leaves no trace, logits or input of the attempt, and the
+fails (its step, or a trace the trace region cannot hold) leaves no trace, step output or input of the attempt, and the
 trace-region estimate before a capture allows for the growth from one width to the next.
 """
 
@@ -264,7 +264,8 @@ class FakeDevice:
 
 
 class FakeModel:
-    """The parts of Qwen38FlashNextModel a capture uses: decode widths, inputs as named tensors, a step."""
+    """The parts of Qwen38FlashNextModel a capture uses: decode widths, inputs as named tensors, a step (its outputs:
+    the logits and the greedy candidates), the sampling-candidate warm-up."""
 
     def __init__(self, device, widths):
         self.device, self.widths = device, widths
@@ -285,13 +286,19 @@ class FakeModel:
         pass
 
     def decode_inputs(self, tokens, active, inputs, width):
-        inputs.put("tokens", lambda: self._tensor(f"tokens {width}"))
+        if "packed" not in inputs.tensors:  # allocated on the first write, then written in place
+            inputs.tensors["packed"] = self._tensor(f"packed {width}")
 
     def decode_slots_device(self, inputs):
         self.steps += 1
         if self.device.fail_step is not None and self.device.next_id - 1 == self.device.fail_step:
             raise RuntimeError("step failed")
-        return self._tensor("logits")
+        return self._tensor("logits"), self._tensor("greedy index"), self._tensor("greedy value")
+
+    def warm_sampling_candidates(self, logits):
+        """Its candidates are freed at once (as Qwen38FlashNextModel.warm_sampling_candidates)."""
+        for t in (self._tensor("candidate index"), self._tensor("candidate value")):
+            ttnn.deallocate(t)
 
     def _tensor(self, name):
         t = SimpleNamespace(name=name)
@@ -387,3 +394,33 @@ def _assert_rolled_back_since(trace, device, begun):
     assert trace.traces == {} and trace.captured == []
     assert device.live == {}
     assert set(range(begun + 1, device.next_id + 1)) <= set(device.released)
+
+
+# ------------------------------------------------------------------------------------- sampling candidates
+def _candidates_model(monkeypatch):
+    """The parts of Qwen38FlashNextModel its sampling-candidate methods use, the device part stubbed."""
+    monkeypatch.setattr(ttnn, "deallocate", lambda t: None)
+    m = SimpleNamespace(_warm_shapes=set(), decode_trace=None)
+    m.ensure_warm = lambda keys: Qwen38FlashNextModel.ensure_warm(m, keys)
+    m._mark_warm = lambda keys: Qwen38FlashNextModel._mark_warm(m, keys)
+    m._program_count = lambda: 0
+    m._check_no_new_programs = lambda programs, what: None
+    m._candidates_device = lambda logits: (SimpleNamespace(name="idx"), SimpleNamespace(name="val"))
+    m._candidates_host = lambda idx, val: ("ids", "values")
+    return m
+
+
+def test_candidates_warmed_before_the_capture_run_after_it(monkeypatch):
+    """The traces' warm-up runs the candidate programs and marks them warm, so a sampled step after the capture
+    (candidates on demand, outside the trace) passes ensure_warm."""
+    m = _candidates_model(monkeypatch)
+    Qwen38FlashNextModel.warm_sampling_candidates(m, logits=None)
+    m.decode_trace = SimpleNamespace(traces={128: object()})  # captured
+    assert Qwen38FlashNextModel.sampling_candidates(m, logits=None) == ("ids", "values")
+
+
+def test_candidates_never_warmed_fail_once_traces_exist(monkeypatch, expect_error):
+    m = _candidates_model(monkeypatch)
+    m.decode_trace = SimpleNamespace(traces={128: object()})
+    with expect_error(RuntimeError, "never ran before the decode traces were captured"):
+        Qwen38FlashNextModel.sampling_candidates(m, logits=None)

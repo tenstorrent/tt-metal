@@ -20,16 +20,18 @@ PACKAGE = Path(rc.__file__).resolve().parents[1]
 
 
 def test_defaults_without_any_variable():
-    """The defaults are what serving runs: the fused GDN decode on, the other switches off."""
+    """The defaults are what serving runs: the fused GDN decode, the sparse prefill MoE and the row split on, the
+    other switches off."""
     assert RunConfig.from_env({}) == RunConfig()
     assert RunConfig().as_dict() == {
         "gdn_decode_fused": True,
-        "sparse_prefill": False,
+        "sparse_prefill": True,
         "multicore_router": False,
         "fused_shared_expert": False,
         "async_tp_reduce": False,
         "row_split": True,
         "split_min_tokens": 2048,
+        "sparse_fabric2d": False,
     }
     assert rc.trace_region_size({}) == rc.DEFAULT_TRACE_REGION_SIZE == 700 << 20
     assert rc.hf_overrides({}) is None
@@ -45,6 +47,7 @@ def test_defaults_without_any_variable():
         (rc.FUSED_SHARED_EXPERT_ENV, "fused_shared_expert"),
         (rc.ASYNC_TP_REDUCE_ENV, "async_tp_reduce"),
         (rc.ROW_SPLIT_ENV, "row_split"),
+        (rc.SPARSE_FABRIC2D_ENV, "sparse_fabric2d"),
     ],
 )
 def test_each_switch_reads_its_variable(env, field):
@@ -145,7 +148,7 @@ def test_the_switches_reach_the_model_args():
     cfg = MoEConfig.from_args(args)
     assert cfg.sparse_prefill and cfg.multicore_router and cfg.fused_shared_expert
     assert args.gdn_decode_fused  # the default
-    RunConfig(gdn_decode_fused=False).apply_to_args(args)
+    RunConfig(gdn_decode_fused=False, sparse_prefill=False).apply_to_args(args)
     cfg = MoEConfig.from_args(args)
     assert not (cfg.sparse_prefill or cfg.multicore_router or cfg.fused_shared_expert or args.gdn_decode_fused)
 
@@ -168,7 +171,9 @@ def test_run_config_is_the_only_reader_of_the_switches():
 
 
 def _layer(linear, decode_fused=False, ple=None, kv_dtype=None, sparse_prefill=False):
-    cfg = SimpleNamespace(sparse_prefill=sparse_prefill, multicore_router=False, fused_shared_expert=False)
+    cfg = SimpleNamespace(
+        sparse_prefill=sparse_prefill, sparse_fabric2d=False, multicore_router=False, fused_shared_expert=False
+    )
     attention = (
         SimpleNamespace(decode_fused=decode_fused, _row_rec=SimpleNamespace(dtype=ttnn.float32))
         if linear
@@ -210,6 +215,7 @@ def test_active_config_reads_the_built_model(monkeypatch):
         "sample_on_device": "off",
         "layout": "slot",
         "sparse_prefill": "off",
+        "sparse_fabric2d": "off",
         "multicore_router": "off",
         "fused_shared_expert": "off",
         "async_tp_reduce": "n/a",
@@ -321,11 +327,17 @@ def test_a_run_without_env_json_takes_the_stored_tt_metal_commit():
     assert compare.code_diff(unknown, unknown) == (None, None)  # unknown counts as differing
 
 
-def test_the_fabric2d_switches_are_reserved():
-    """Not in this code yet: the change that adds the fabric-2D sparse MoE must read its switches in run_config.py (and
-    report them in the line), or test_run_config_is_the_only_reader_of_the_switches fails."""
-    assert set(rc.RESERVED_ENVS) <= set(rc.SWITCH_ENVS)
-    assert "QWEN38_SPARSE_FABRIC2D" in rc.RESERVED_ENVS
+def test_the_fabric2d_switches():
+    """The fabric-2D sparse MoE is off by default, reaches the MoE config through the args, and the payload override is
+    read only when set."""
+    assert {rc.SPARSE_FABRIC2D_ENV, rc.FABRIC_PAYLOAD_BYTES_ENV} <= set(rc.SWITCH_ENVS)
+    args = SimpleNamespace()
+    RunConfig.from_env({rc.SPARSE_FABRIC2D_ENV: "1"}).apply_to_args(args)
+    assert args.moe_sparse_fabric2d
+    RunConfig.from_env({}).apply_to_args(args)
+    assert not args.moe_sparse_fabric2d
+    assert rc.fabric_payload_bytes({}) is None
+    assert rc.fabric_payload_bytes({rc.FABRIC_PAYLOAD_BYTES_ENV: "8704"}) == 8704
 
 
 @pytest.mark.parametrize(

@@ -46,6 +46,36 @@ NUM_LINKS = 2
 # Dispatch / combine topology along the column: Ring, as DeepSeek runs them on FABRIC_2D_TORUS_XY (tests/conftest.py
 # "torus-xy-8x4"). Linear on the torus deadlocked the dispatch's fabric sends on Galaxy.
 TOPOLOGY = ttnn.Topology.Ring
+# Fabric-2D dispatch: pages one forwarding channel holds (a pipeline depth; any value is deadlock-free). On Galaxy,
+# 512 experts, 1024-2048 tokens per row: 32 is ~30% slower, 128 within ~1% of 64.
+DISPATCH_FWD_VC_PAGES = 64
+# Fabric-2D combine: divisor on its forwarding region against the dense one (DRAM vs throughput; any value is
+# deadlock-free). 4, 8 and 16 run equally fast at the sizes above, so take the smallest region.
+COMBINE_FWD_REDUCTION = 16
+# Forwarding metadata the fabric-2D ops add to a token's (last) packet (dispatch_fabric2d FWD_EXTRA_BYTES,
+# combine_fabric2d FORWARDING_METADATA_SIZE in their kernel interfaces).
+FABRIC2D_FORWARDING_METADATA_BYTES = 64
+# Fabric payloads are sized in bfp8 tiles (32 x 32 bytes + 64 exponent bytes): the 2D default is 4 (4352 B), the
+# Blackhole router accepts up to 14 (15232 B; set_fabric_config rejects more when the mesh opens).
+BFP8_TILE_BYTES = 1088
+# The fabric-2D ops send a whole token (hidden 2560 bf16 = 5120 B) plus the forwarding metadata in one packet
+# (fabric2d_min_payload_bytes: 5184 B), more than the 4352 B default. 8 bfp8 tiles, the size measured on Galaxy.
+FABRIC2D_MAX_PAYLOAD_BYTES = 8 * BFP8_TILE_BYTES
+
+
+def fabric2d_min_payload_bytes(hidden):
+    """Smallest fabric payload that carries a bf16 token of `hidden` plus the fabric-2D forwarding metadata. Both ops
+    also check this against the fabric when they first run."""
+    return hidden * 2 + FABRIC2D_FORWARDING_METADATA_BYTES
+
+
+def fabric2d_router_config():
+    """FabricRouterConfig for a mesh that runs the fabric-2D dispatch / combine (pass to ttnn.set_fabric_config, or as
+    device_params["fabric_router_config"] in tests). It raises the payload of every fabric packet, so it applies to all
+    collectives while the mesh is open."""
+    config = ttnn.FabricRouterConfig()
+    config.max_packet_payload_size_bytes = FABRIC2D_MAX_PAYLOAD_BYTES
+    return config
 
 
 def deepseek_expert_ids(rows, cols, experts_per_device):
@@ -121,11 +151,74 @@ def dispatch_buffer_rows(rows, n, top_k, experts_per_device):
     return rows * n * min(top_k, experts_per_device) + experts_per_device * ttnn.TILE_SIZE
 
 
+class Fabric2dBuffers:
+    """The DRAM buffers the fabric-2D dispatch and combine relay tokens through (dispatch: forwarding and staging;
+    combine: forwarding), sized for `tokens` per mesh row. Left to the ops, every cached program (one per token count)
+    allocates and keeps its own until the program cache is cleared. One set serves every MoE layer of a model (the
+    layers run one after another) and every token count up to `tokens` (the ops use only a buffer's first pages), so
+    the model allocates it once (for_config) and passes it to every layer. Never moved: cached programs and captured
+    traces keep its addresses. Per chip at 4096 tokens per row (Flash-Next: hidden 2560, top-k 10, 16 experts per
+    chip): dispatch staging ~21 MB, combine forwarding ~66 MB, dispatch forwarding small and fixed."""
+
+    def __init__(self, mesh, hidden, experts_per_device, top_k, tokens):
+        ops = ttnn.experimental.deepseek_prefill
+        self.hidden, self.experts_per_device, self.top_k, self.tokens = hidden, experts_per_device, top_k, tokens
+        self.dispatch_forwarding, self.dispatch_staging = ops.dispatch_fabric2d_buffers(
+            mesh,
+            emb_dim=hidden,
+            seq_len_per_chip=tokens,
+            cluster_axis=0,
+            num_links=NUM_LINKS,
+            fwd_vc_pages=DISPATCH_FWD_VC_PAGES,
+        )
+        self.combine_forwarding = ops.combine_fabric2d_buffers(
+            mesh,
+            emb_dim=hidden,
+            seq_len_per_chip=tokens,
+            experts_per_chip=experts_per_device,
+            num_experts_per_tok=top_k,
+            cluster_axis=0,
+            num_links=NUM_LINKS,
+            fwd_reduction=COMBINE_FWD_REDUCTION,
+        )
+
+    @classmethod
+    def for_config(cls, mesh, cfg):
+        """The shared set for the MoE layers of cfg (MoEConfig), or None when they do not run the fabric-2D sparse path
+        or the largest token count is not known (cfg.sparse_max_tokens; each layer then sizes its own on first use)."""
+        if not (cfg.sparse_prefill and cfg.sparse_fabric2d and cfg.sparse_max_tokens is not None):
+            return None
+        rows, cols = mesh.shape
+        return cls(mesh, cfg.hidden, cfg.n_experts // (rows * cols), cfg.top_k, cfg.sparse_max_tokens)
+
+    @property
+    def tensors(self):
+        return (self.dispatch_forwarding, self.dispatch_staging, self.combine_forwarding)
+
+    def check_tokens(self, n):
+        """Refuses n tokens per row the buffers were not allocated for: reallocating them would move buffers that
+        cached programs or a captured trace may still point at."""
+        if n > self.tokens:
+            raise ValueError(
+                f"{n} tokens per row exceed the {self.tokens} the fabric-2D buffers were allocated for "
+                f"(MoEConfig.sparse_max_tokens)"
+            )
+
+    def deallocate(self):
+        """Frees the buffers. Release every captured trace that recorded a dispatch / combine with them first: a replay
+        would write freed (possibly reused) DRAM. Cached programs need no release: they take the buffers as tensor
+        arguments and rebind the addresses on every launch, so the next call simply passes another set. The model never
+        calls this: its set lives as long as the model (freed when the mesh closes, after its traces)."""
+        for tensor in self.tensors:
+            ttnn.deallocate(tensor)
+
+
 class SparseRoutedExperts:
-    def __init__(self, mesh, cfg, w_gate, w_up, w_down, compute_kernel_config):
+    def __init__(self, mesh, cfg, w_gate, w_up, w_down, compute_kernel_config, fabric2d_buffers=None):
         """The dense path's expert weights, shared rather than copied: w_gate / w_up [1, 1, H, epd * I] per device (a
         device's experts side by side, local slot j in columns j*I:(j+1)*I) and w_down [1, epd, I, H];
-        unified_routed_expert_moe reads local slot j from them (packed_experts)."""
+        unified_routed_expert_moe reads local slot j from them (packed_experts). fabric2d_buffers: the model's shared
+        Fabric2dBuffers (None: this module allocates its own, for cfg.sparse_max_tokens or on first use)."""
         rows, cols = mesh.shape
         if cfg.ep_axis != 0:
             raise ValueError("the sparse prefill MoE dispatches along mesh axis 0")
@@ -154,6 +247,52 @@ class SparseRoutedExperts:
             dtype=ttnn.uint32,
         )
         self.global_expert_ids = ttnn.squeeze(ttnn.squeeze(global_ids, 0), 0)
+        # The fabric-2D dispatch / combine buffers (Fabric2dBuffers): the model's shared set, else this module's own.
+        self.fabric2d_buffers = None
+        self._owns_fabric2d_buffers = False
+        if cfg.sparse_fabric2d:
+            payload = ttnn.get_tt_fabric_max_payload_size_bytes()
+            if payload < fabric2d_min_payload_bytes(cfg.hidden):
+                raise ValueError(
+                    f"the fabric-2D dispatch / combine need a fabric payload of at least "
+                    f"{fabric2d_min_payload_bytes(cfg.hidden)} B, the mesh's is {payload} B: set the fabric config with "
+                    f"router_config=fabric2d_router_config() before opening the mesh"
+                )
+            if fabric2d_buffers is not None:
+                shape = (fabric2d_buffers.hidden, fabric2d_buffers.experts_per_device, fabric2d_buffers.top_k)
+                if shape != (cfg.hidden, self.experts_per_device, cfg.top_k):
+                    raise ValueError(
+                        f"shared fabric-2D buffers for (hidden, experts per device, top-k) {shape}, this MoE has "
+                        f"{(cfg.hidden, self.experts_per_device, cfg.top_k)}"
+                    )
+                self.fabric2d_buffers = fabric2d_buffers
+            elif cfg.sparse_max_tokens is not None:
+                self._allocate_fabric2d_buffers(cfg.sparse_max_tokens)
+
+    def _allocate_fabric2d_buffers(self, n):
+        self.fabric2d_buffers = Fabric2dBuffers(self.mesh, self.cfg.hidden, self.experts_per_device, self.cfg.top_k, n)
+        self._owns_fabric2d_buffers = True
+
+    def check_tokens(self, n):
+        """Refuses n tokens per row that the fabric-2D buffers were not allocated for (Fabric2dBuffers.check_tokens)."""
+        if self.fabric2d_buffers is not None:
+            self.fabric2d_buffers.check_tokens(n)
+
+    def _fabric2d_buffers_for(self, n):
+        if self.fabric2d_buffers is None:  # no sparse_max_tokens: sized by the first call
+            self._allocate_fabric2d_buffers(n)
+        self.check_tokens(n)
+        return self.fabric2d_buffers
+
+    def deallocate(self):
+        """Frees this module's persistent device tensors (the expert weights belong to Qwen38MoE; shared fabric-2D
+        buffers to the model)."""
+        for tensor in (self.dispatch_table, self.global_expert_ids):
+            ttnn.deallocate(tensor)
+        if self._owns_fabric2d_buffers:
+            self.fabric2d_buffers.deallocate()
+        self.fabric2d_buffers = None
+        self._owns_fabric2d_buffers = False
 
     def supports(self, n):
         return takes_sparse_path(n, self.cfg.sparse_min_tokens)
@@ -168,29 +307,67 @@ class SparseRoutedExperts:
 
         # Per-expert token counts of this chip, then the column's dispatch offsets, total counts and region offsets.
         histograms = ops.masked_bincount(ttnn.reshape(indices, (n, k)), self.dispatch_table, cfg.n_experts, k)
-        offsets, counts, region_offsets = ops.offset_cumsum(
+        offsets, counts, region_offsets, all_offsets = ops.offset_cumsum(
             histograms, cluster_axis=0, num_links=NUM_LINKS, experts_per_chip=epd, memory_config=ttnn.DRAM_MEMORY_CONFIG
         )
         ttnn.deallocate(histograms)
-        idx_rm = ttnn.to_layout(ttnn.reshape(indices, (1, n, k)), ttnn.ROW_MAJOR_LAYOUT)
+        # The fabric-2D dispatch reads its inputs by page index from other chips: they must be interleaved in DRAM.
+        inputs_memory_config = ttnn.DRAM_MEMORY_CONFIG if cfg.sparse_fabric2d else None
+        idx_rm = ttnn.to_layout(
+            ttnn.reshape(indices, (1, n, k)), ttnn.ROW_MAJOR_LAYOUT, memory_config=inputs_memory_config
+        )
         ttnn.deallocate(indices)
         w_rm = ttnn.reshape(ttnn.to_layout(weights, ttnn.ROW_MAJOR_LAYOUT), (1, 1, n, k, 1))
 
-        dispatched, metadata = ops.dispatch(
-            input_tensor=ttnn.reshape(x, (1, n, cfg.hidden)),
-            indices_tensor=idx_rm,
-            expert_offsets_tensor=offsets,
-            expert_dispatch_table_tensor=self.dispatch_table,
-            dispatch_group_size=self.rows,
-            experts_per_chip=epd,
-            num_routed_experts=cfg.n_experts,
-            num_experts_per_tok=k,
-            metadata_len=METADATA_LEN,
-            max_dispatch_buffer_token_size=dispatch_buffer_rows(self.rows, n, k, epd),
-            cluster_axis=0,
-            num_links=NUM_LINKS,
-            topology=TOPOLOGY,
-        )  # [1, 1, buffer_rows, H] ROW_MAJOR: per-expert regions of routed rows
+        buffer_rows = dispatch_buffer_rows(self.rows, n, k, epd)
+        if cfg.sparse_fabric2d:
+            buffers = self._fabric2d_buffers_for(n)
+            # The model's MoE input is already DRAM interleaved (ttnn's default); L1 or sharded inputs get a copy.
+            x_config = x.memory_config()
+            x_in_dram = (
+                x_config.buffer_type == ttnn.BufferType.DRAM
+                and x_config.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+            )
+            x_dram = x if x_in_dram else ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG)
+            dispatched, metadata = ops.dispatch_fabric2d(
+                ttnn.reshape(x_dram, (1, n, cfg.hidden)),
+                idx_rm,
+                all_offsets,  # every source chip's offsets: a relaying chip sizes the runs of other chips' tokens
+                self.dispatch_table,
+                counts,
+                region_offsets,
+                experts_per_chip=epd,
+                num_routed_experts=cfg.n_experts,
+                num_experts_per_tok=k,
+                metadata_len=METADATA_LEN,
+                max_dispatch_buffer_token_size=buffer_rows,
+                seq_len_per_chip=n,
+                cluster_axis=0,
+                num_links=NUM_LINKS,
+                fwd_vc_pages=DISPATCH_FWD_VC_PAGES,
+                topology=TOPOLOGY,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                forwarding_buffer=buffers.dispatch_forwarding,
+                staging_buffer=buffers.dispatch_staging,
+            )
+            if not x_in_dram:
+                ttnn.deallocate(x_dram)
+        else:
+            dispatched, metadata = ops.dispatch(
+                input_tensor=ttnn.reshape(x, (1, n, cfg.hidden)),
+                indices_tensor=idx_rm,
+                expert_offsets_tensor=offsets,
+                expert_dispatch_table_tensor=self.dispatch_table,
+                dispatch_group_size=self.rows,
+                experts_per_chip=epd,
+                num_routed_experts=cfg.n_experts,
+                num_experts_per_tok=k,
+                metadata_len=METADATA_LEN,
+                max_dispatch_buffer_token_size=buffer_rows,
+                cluster_axis=0,
+                num_links=NUM_LINKS,
+                topology=TOPOLOGY,
+            )  # [1, 1, buffer_rows, H] ROW_MAJOR: per-expert regions of routed rows
         ttnn.deallocate(offsets)
         expert_out = ops.unified_routed_expert_moe(
             ttnn.squeeze(ttnn.squeeze(dispatched, 0), 0),
@@ -206,22 +383,42 @@ class SparseRoutedExperts:
             packed_experts=epd,
         )  # [buffer_rows, H] TILE bf8
         ttnn.deallocate(dispatched)
-        combined = ops.combine(
-            ttnn.unsqueeze(ttnn.unsqueeze(expert_out, 0), 0),
-            metadata,
-            counts,
-            region_offsets,
-            dispatch_group_size=self.rows,
-            experts_per_chip=epd,
-            num_experts_per_tok=k,
-            seq_len_per_chip=n,
-            cluster_axis=0,
-            num_links=NUM_LINKS,
-            topology=TOPOLOGY,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            init_zeros=False,  # slots of other columns' experts are skipped by post_combine_reduce
-        )
+        if cfg.sparse_fabric2d:
+            # Never zeroes its output either; slots it does not write are skipped by post_combine_reduce, as below.
+            combined = ops.combine_fabric2d(
+                ttnn.unsqueeze(ttnn.unsqueeze(expert_out, 0), 0),
+                metadata,
+                expert_token_counts=counts,
+                expert_region_offsets=region_offsets,
+                expert_offsets=all_offsets,
+                experts_per_chip=epd,
+                num_experts_per_tok=k,
+                seq_len_per_chip=n,
+                cluster_axis=0,
+                num_links=NUM_LINKS,
+                fwd_reduction=COMBINE_FWD_REDUCTION,
+                topology=TOPOLOGY,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                forwarding_buffer=buffers.combine_forwarding,
+            )
+        else:
+            combined = ops.combine(
+                ttnn.unsqueeze(ttnn.unsqueeze(expert_out, 0), 0),
+                metadata,
+                counts,
+                region_offsets,
+                dispatch_group_size=self.rows,
+                experts_per_chip=epd,
+                num_experts_per_tok=k,
+                seq_len_per_chip=n,
+                cluster_axis=0,
+                num_links=NUM_LINKS,
+                topology=TOPOLOGY,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                init_zeros=False,  # slots of other columns' experts are skipped by post_combine_reduce
+            )
         ttnn.deallocate(expert_out)
+        ttnn.deallocate(all_offsets)
         ttnn.deallocate(metadata)
         ttnn.deallocate(counts)
         ttnn.deallocate(region_offsets)

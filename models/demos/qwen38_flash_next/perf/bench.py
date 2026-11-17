@@ -75,6 +75,13 @@ def parse_args(argv=None):
         help="trace modes, comma-separated (off: eager decode, on: traced); default off,on, and off with --profile "
         "(which profiles one mode)",
     )
+    p.add_argument(
+        "--token-select",
+        choices=("device", "host"),
+        default="device",
+        help="decode steps: greedy tokens picked on device (default; only the ids are read back) or host argmax of the\n"
+        "full logits (the accuracy guard and --record-golden always read the logits)",
+    )
     p.add_argument("--n-layers", type=int, default=None, help="first n decoder layers (default: all 48)")
     p.add_argument("--warmup", type=int, default=1, help="untimed iterations per configuration")
     p.add_argument("--reps", type=int, default=5, help="timed iterations per configuration")
@@ -210,9 +217,10 @@ def memory(mesh):
 
 
 class Runner:
-    def __init__(self, generator, osl):
+    def __init__(self, generator, osl, device_tokens=True):
         self.generator = generator
         self.osl = osl
+        self.device_tokens = device_tokens  # decode steps pick greedy tokens on device (no logits readback)
 
     def iteration(self, tokens, users, guard=None, recorder=None, counter=None):
         """One prefill + osl - 1 decode steps -> timings. guard teacher-forces and checks the logits; recorder
@@ -232,9 +240,14 @@ class Runner:
             feed = guard.next_tokens(step - 1) if guard and step - 1 < guard.n_tokens else nxt
             if counter and step == 1:
                 counter.reset()
+            # The accuracy guard and the golden recorder need the logits: host argmax then.
+            device_tokens = self.device_tokens and guard is None and recorder is None
             t0 = time.perf_counter()
-            logits = gen.decode_forward(feed)
-            nxt = logits.argmax(-1)
+            if device_tokens:
+                logits, nxt = None, gen.decode_forward(feed, greedy=True)
+            else:
+                logits = gen.decode_forward(feed)
+                nxt = logits.argmax(-1)
             steps.append(time.perf_counter() - t0)
             if counter and step == 1:
                 counts["decode"] = counter.counts.copy()
@@ -283,6 +296,13 @@ def trace_events(generator):
     """The generator's decode-trace counters (tt/slot_trace.py SlotDecodeTrace.events), zero before any trace."""
     trace = getattr(generator, "_decode_trace", None)
     return trace.events() if trace is not None else {"captures": 0, "releases": 0}
+
+
+def decode_split(generator, steps):
+    """Host phases of the last `steps` traced decode steps (tt/slot_trace.py SlotDecodeTrace.split_summary), None
+    without a decode trace."""
+    trace = getattr(generator, "_decode_trace", None)
+    return trace.split_summary(last=steps) if trace is not None and steps else None
 
 
 def build_generator(mesh, a):
@@ -349,7 +369,7 @@ def _write_csv(path, rows):
 
 
 def run_matrix(a, mesh, generator, tokenizer, out, rows, n_layers):
-    runner = Runner(generator, a.osl)
+    runner = Runner(generator, a.osl, device_tokens=a.token_select == "device")
     gold = golden.load(a.golden) if a.golden else None
     recorded = {}
     # --record-golden records the first repetition of the largest supported batch of every input length.
@@ -366,6 +386,7 @@ def run_matrix(a, mesh, generator, tokenizer, out, rows, n_layers):
                     "osl": a.osl,
                     "batch": users,
                     "trace": trace,
+                    "token_select": a.token_select,
                     "n_layers": n_layers,
                     "note": note,
                 }
@@ -392,12 +413,13 @@ def run_matrix(a, mesh, generator, tokenizer, out, rows, n_layers):
                 for _ in range(a.warmup):
                     runner.iteration(tokens, users)
                 events.append(trace_events(generator))
-                runs, accuracy = [], []
+                runs, accuracy, timed_steps = [], [], 0
                 for rep in range(a.reps):
                     guard = golden.Guard(guard_case, users, a.min_pcc) if case is not None else None
                     record = a.record_golden and rep == 0 and users == record_users and isl not in recorded
                     recorder = golden.Recorder(tokens, a.golden_logit_steps) if record else None
                     prefill_s, steps, _ = runner.iteration(tokens, users, guard=guard, recorder=recorder)
+                    timed_steps += len(steps)
                     m = metrics(isl, users, prefill_s, steps)
                     runs.append({"isl": isl, "batch": users, "trace": trace, "rep": rep, **m})
                     if guard:
@@ -419,6 +441,9 @@ def run_matrix(a, mesh, generator, tokenizer, out, rows, n_layers):
                 }
                 if generator.trace:
                     print(f"  trace events: {config['trace_events']}", flush=True)
+                    # Where the host time of a traced decode step goes (median over the timed steps).
+                    config["decode_split"] = decode_split(generator, timed_steps)
+                    print(f"  decode split: {config['decode_split']}", flush=True)
                 # The prefill path the generator took, as the server would: "row split" for one long prompt.
                 config["prefill_path"] = generator.last_prefill_path
                 print(f"  prefill path: {config['prefill_path']}", flush=True)

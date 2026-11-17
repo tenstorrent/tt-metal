@@ -30,7 +30,9 @@ import ttnn
 from models.demos.blackhole.qwen36.tt.model_config import GDN_CONV1D_L1_SMALL_SIZE
 from models.demos.qwen38_flash_next.sim import install_ordered_deallocate
 from models.demos.qwen38_flash_next.tt.generator import Qwen38FlashNextGenerator
+from models.demos.qwen38_flash_next.tt.run_config import RunConfig, fabric_payload_bytes
 from models.demos.qwen38_flash_next.tt.slot_trace import TRACE_REGION_SIZE
+from models.demos.qwen38_flash_next.tt.sparse_moe import fabric2d_router_config
 
 MESH_SHAPE = (8, 4)
 
@@ -81,7 +83,17 @@ def open_galaxy():
         ),
     )
     install_ordered_deallocate()  # no-op on hardware
-    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_2D_TORUS_XY)
+    payload_bytes = fabric_payload_bytes()  # override, e.g. to measure the packet size alone
+    if payload_bytes is not None:
+        router_config = ttnn.FabricRouterConfig()
+        router_config.max_packet_payload_size_bytes = payload_bytes
+        ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_2D_TORUS_XY, router_config=router_config)
+    elif RunConfig.from_env().sparse_fabric2d:
+        # The same switch turns on args.moe_sparse_fabric2d (MoEConfig.sparse_fabric2d), whose ops need larger fabric
+        # packets, set before the mesh opens.
+        ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_2D_TORUS_XY, router_config=fabric2d_router_config())
+    else:
+        ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_2D_TORUS_XY)
     return ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(*MESH_SHAPE),
         l1_small_size=GDN_CONV1D_L1_SMALL_SIZE,

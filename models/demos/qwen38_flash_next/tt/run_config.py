@@ -9,12 +9,14 @@ module is the only Flash-Next code that reads these environment variables (tests
 | Variable                      | Switch                                     | Default |
 |-------------------------------|--------------------------------------------|---------|
 | QWEN38_GDN_DECODE_FUSED       | fused gdn_decode kernel for the GDN decode | 1       |
-| QWEN38_SPARSE_PREFILL      | sparse MoE experts in prefill              | 0       |
+| QWEN38_SPARSE_PREFILL         | sparse MoE experts in prefill              | 1       |
 | QWEN38_MULTICORE_ROUTER       | multicore TopK MoE router                  | 0       |
 | QWEN38_FUSED_SHARED_EXPERT    | shared expert gate/up/scale as one linear  | 0       |
 | QWEN38_ASYNC_TP_REDUCE        | async TP all-reduce in decode (row layout) | 0       |
 | QWEN38_ROW_SPLIT              | row-split prefill at concurrency 1 (vLLM)  | 1       |
 | QWEN38_SPLIT_MIN_TOKENS       | shortest prompt that takes the row split   | 2048    |
+| QWEN38_SPARSE_FABRIC2D        | fabric-2D dispatch / combine (sparse MoE)  | 0       |
+| QWEN38_FABRIC_PAYLOAD_BYTES   | fabric packet payload (bytes, experiments) | -       |
 | QWEN38_TRACE_REGION_SIZE      | trace region the traced decode needs       | 700 MB  |
 | QWEN38_HF_OVERRIDES           | RoPE without vLLM (none: config.json's)    | YaRN    |
 | QWEN35_GDN_STATE_BF16         | bf16 GDN recurrent state (not supported)   | 0       |
@@ -51,14 +53,17 @@ ROW_SPLIT_ENV = "QWEN38_ROW_SPLIT"
 SPLIT_MIN_TOKENS_ENV = "QWEN38_SPLIT_MIN_TOKENS"
 TRACE_REGION_SIZE_ENV = "QWEN38_TRACE_REGION_SIZE"
 HF_OVERRIDES_ENV = "QWEN38_HF_OVERRIDES"
+# The sparse prefill MoE's token transport through dispatch_fabric2d / combine_fabric2d (MoEConfig.sparse_fabric2d). Its
+# ops need larger fabric packets than the default, so the mesh must be opened with sparse_moe.fabric2d_router_config()
+# (demo.open_galaxy does; a vLLM server must pass the same router config in its device parameters).
+SPARSE_FABRIC2D_ENV = "QWEN38_SPARSE_FABRIC2D"
+# The fabric packet payload demo.open_galaxy opens the mesh with, overriding the one the fabric-2D MoE needs: an
+# experiment switch (e.g. to measure the larger packets alone), unset normally.
+FABRIC_PAYLOAD_BYTES_ENV = "QWEN38_FABRIC_PAYLOAD_BYTES"
 GDN_STATE_BF16_ENV = "QWEN35_GDN_STATE_BF16"
 GDN_DECODE_BF16_ENV = "QWEN35_GDN_DECODE_BF16"
 
-# Switches of paths not in this code yet (fabric-2D sparse MoE dispatch / combine): reserved, so that the change that adds
-# the path reads them here and reports them in the active-configuration line (the single-reader test fails otherwise).
-RESERVED_ENVS = ("QWEN38_SPARSE_FABRIC2D", "QWEN38_FABRIC_PAYLOAD_BYTES")
-
-# Every variable this module reads, and the reserved ones: no other Flash-Next code may read them.
+# Every variable this module reads: no other Flash-Next code may read them.
 SWITCH_ENVS = (
     GDN_DECODE_FUSED_ENV,
     SPARSE_PREFILL_ENV,
@@ -71,7 +76,9 @@ SWITCH_ENVS = (
     HF_OVERRIDES_ENV,
     GDN_STATE_BF16_ENV,
     GDN_DECODE_BF16_ENV,
-) + RESERVED_ENVS
+    SPARSE_FABRIC2D_ENV,
+    FABRIC_PAYLOAD_BYTES_ENV,
+)
 
 # The model card's YaRN (factor 4 over 262,144 positions = 1,048,576), as the serving spec's --hf-overrides.
 DEFAULT_HF_OVERRIDES = (
@@ -124,6 +131,12 @@ def trace_region_size(environ=None):
     return DEFAULT_TRACE_REGION_SIZE if not raw else int(raw)
 
 
+def fabric_payload_bytes(environ=None):
+    """The fabric packet payload set by QWEN38_FABRIC_PAYLOAD_BYTES (bytes), None when unset."""
+    raw = _environ(environ).get(FABRIC_PAYLOAD_BYTES_ENV)
+    return int(raw) if raw else None
+
+
 def gdn_state_bf16(environ=None):
     """bf16 GDN recurrent state (QWEN35_GDN_STATE_BF16), read as the inherited qwen36 GDN reads it."""
     return env_flag(GDN_STATE_BF16_ENV, environ=environ)
@@ -139,13 +152,17 @@ class RunConfig:
     """The switches a model is built with. Defaults are what every entry point runs without any variable set."""
 
     gdn_decode_fused: bool = True
-    sparse_prefill: bool = False
+    # The routed experts of a prefill pass run sparsely (tt/sparse_moe.py) from SPARSE_MIN_TOKENS_PER_ROW tokens per
+    # row, in both layouts; shorter passes and decode stay dense.
+    sparse_prefill: bool = True
     multicore_router: bool = False
     fused_shared_expert: bool = False
     async_tp_reduce: bool = False
     # The vLLM wrapper's row-split prefill: one request alone, longer than split_min_tokens, on all 8 mesh rows.
     row_split: bool = True
     split_min_tokens: int = 2048  # PREFILL_CHUNK_TOKENS (tt/model.py)
+    # The sparse prefill MoE's dispatch / combine through the fabric-2D ops (see SPARSE_FABRIC2D_ENV).
+    sparse_fabric2d: bool = False
 
     @classmethod
     def from_env(cls, environ=None):
@@ -157,12 +174,13 @@ class RunConfig:
             )
         return cls(
             gdn_decode_fused=gdn_decode_fused,
-            sparse_prefill=env_flag(SPARSE_PREFILL_ENV, environ=environ),
+            sparse_prefill=env_flag(SPARSE_PREFILL_ENV, default=True, environ=environ),
             multicore_router=env_flag(MULTICORE_ROUTER_ENV, environ=environ),
             fused_shared_expert=env_flag(FUSED_SHARED_EXPERT_ENV, environ=environ),
             async_tp_reduce=env_flag(ASYNC_TP_REDUCE_ENV, environ=environ),
             row_split=env_flag(ROW_SPLIT_ENV, default=True, environ=environ),
             split_min_tokens=int(_environ(environ).get(SPLIT_MIN_TOKENS_ENV) or cls.split_min_tokens),
+            sparse_fabric2d=env_flag(SPARSE_FABRIC2D_ENV, environ=environ),
         )
 
     def apply_to_args(self, args):
@@ -172,6 +190,7 @@ class RunConfig:
         args.moe_sparse_prefill = self.sparse_prefill
         args.moe_multicore_router = self.multicore_router
         args.moe_fused_shared_expert = self.fused_shared_expert
+        args.moe_sparse_fabric2d = self.sparse_fabric2d
 
     def as_dict(self):
         return asdict(self)
@@ -263,6 +282,7 @@ def active_config(model, traced, sample_on_device=False):
         "sample_on_device": sample_on_device if isinstance(sample_on_device, str) else _on_off(sample_on_device),
         "layout": "slot" if model.slots is not None else "row",
         "sparse_prefill": _on_off(_same(c.sparse_prefill for c in moe)),
+        "sparse_fabric2d": _on_off(_same(c.sparse_fabric2d for c in moe)),
         "multicore_router": _on_off(_same(c.multicore_router for c in moe)),
         "fused_shared_expert": _on_off(_same(c.fused_shared_expert for c in moe)),
         # n/a with one user per chip: the async all-reduce needs one decode token per row (check_async_tp_reduce).

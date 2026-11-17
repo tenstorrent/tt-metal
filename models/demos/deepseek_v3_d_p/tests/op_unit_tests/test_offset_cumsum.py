@@ -178,14 +178,16 @@ def test_offset_cumsum(
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
 
-    # Run ttnn op — returns (dispatch_offsets, total_counts_per_expert, expert_region_offsets)
-    tt_offsets, tt_totals, tt_expert_region = ttnn.experimental.deepseek_prefill.offset_cumsum(
+    # Run ttnn op — returns (dispatch_offsets, total_counts_per_expert, expert_region_offsets,
+    # all_global_dispatch_offsets); the last one is not checked here.
+    tt_offsets, tt_totals, tt_expert_region, tt_all_offsets = ttnn.experimental.deepseek_prefill.offset_cumsum(
         tt_histograms,
         cluster_axis=sp_axis,
         num_links=num_links,
         experts_per_chip=experts_per_chip,
         memory_config=ttnn.L1_MEMORY_CONFIG,
     )
+    ttnn.deallocate(tt_all_offsets)
 
     all_passed = True
 

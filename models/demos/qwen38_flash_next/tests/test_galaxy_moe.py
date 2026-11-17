@@ -18,9 +18,13 @@ from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tests.galaxy import assert_rows_match, parametrize_galaxy, pcc, per_device, to_rows
 from models.demos.qwen38_flash_next.tt.moe import MoEConfig, Qwen38MoE
 from models.demos.qwen38_flash_next.tt.sparse_moe import (
+    COMBINE_FWD_REDUCTION,
+    NUM_LINKS,
     SPARSE_MIN_TOKENS_PER_ROW,
     SPARSE_TOKEN_MULTIPLE,
+    Fabric2dBuffers,
     deepseek_expert_ids,
+    fabric2d_router_config,
     to_deepseek_ids,
 )
 
@@ -69,12 +73,30 @@ FUSED_SHARED_CASES = [
 FUSED_SHARED_MIN_PCC = 0.999
 
 
+def _moe_config(
+    cfg, n_experts, sparse_prefill=False, sparse_fabric2d=False, multicore_router=False, fused_shared_expert=False
+):
+    return MoEConfig(
+        hidden=cfg.hidden_size,
+        n_experts=n_experts,
+        top_k=cfg.num_experts_per_tok,
+        inter=cfg.moe_intermediate_size,
+        shared_inter=cfg.shared_expert_intermediate_size,
+        norm_topk_prob=cfg.norm_topk_prob,
+        sparse_prefill=sparse_prefill,
+        sparse_fabric2d=sparse_fabric2d,
+        multicore_router=multicore_router,
+        fused_shared_expert=fused_shared_expert,
+    )
+
+
 def _setup(
     mesh_device,
     n_experts,
     tokens,
     seed=0,
     sparse_prefill=False,
+    sparse_fabric2d=False,
     skew_to_experts=None,
     multicore_router=False,
     fused_shared_expert=False,
@@ -86,17 +108,7 @@ def _setup(
         _skew_router(hf_moe, skew_to_experts)
     moe = Qwen38MoE(
         mesh_device,
-        MoEConfig(
-            hidden=cfg.hidden_size,
-            n_experts=n_experts,
-            top_k=cfg.num_experts_per_tok,
-            inter=cfg.moe_intermediate_size,
-            shared_inter=cfg.shared_expert_intermediate_size,
-            norm_topk_prob=cfg.norm_topk_prob,
-            sparse_prefill=sparse_prefill,
-            multicore_router=multicore_router,
-            fused_shared_expert=fused_shared_expert,
-        ),
+        _moe_config(cfg, n_experts, sparse_prefill, sparse_fabric2d, multicore_router, fused_shared_expert),
         ref.state_dict(hf_moe),
     )
     input_seed = seed + (2 if n_experts == 512 and tokens == 1 else 1)
@@ -279,12 +291,14 @@ def test_fused_shared_expert_matches_composed(mesh_device, tokens):
 
 
 @torch.no_grad()
-@parametrize_galaxy()
+@parametrize_galaxy(fabric_router_config=fabric2d_router_config())
 @pytest.mark.parametrize("n_experts", [64, 512])
 @pytest.mark.parametrize("tokens", SPARSE_TOKENS)
-def test_sparse_prefill_moe_matches_hf(mesh_device, n_experts, tokens):
-    """Prefill through the sparse experts (DeepSeek's prefill ops) vs the HF block."""
-    cfg, hf_moe, moe, x, x_tt = _setup(mesh_device, n_experts, tokens, sparse_prefill=True)
+@pytest.mark.parametrize("fabric2d", [False, True], ids=["ring", "fabric2d"])
+def test_sparse_prefill_moe_matches_hf(mesh_device, n_experts, tokens, fabric2d):
+    """Prefill through the capacity-bounded sparse experts (DeepSeek's prefill ops) vs the HF block, with the Ring
+    dispatch / combine or the fabric-2D ones."""
+    cfg, hf_moe, moe, x, x_tt = _setup(mesh_device, n_experts, tokens, sparse_prefill=True, sparse_fabric2d=fabric2d)
     assert moe.uses_sparse_experts(tokens)
     rows, cols = mesh_device.shape
     epd = n_experts // (rows * cols)
@@ -300,9 +314,10 @@ def test_sparse_prefill_moe_matches_hf(mesh_device, n_experts, tokens):
 
 
 @torch.no_grad()
-@parametrize_galaxy()
+@parametrize_galaxy(fabric_router_config=fabric2d_router_config())
 @pytest.mark.parametrize("n_experts", [64, 512])
-def test_sparse_prefill_moe_skewed_routing_matches_hf(mesh_device, n_experts):
+@pytest.mark.parametrize("fabric2d", [False, True], ids=["ring", "fabric2d"])
+def test_sparse_prefill_moe_skewed_routing_matches_hf(mesh_device, n_experts, fabric2d):
     """Worst-case routing: every token of every row picks experts on the chips of mesh column 0, so chip (0, 0)
     receives rows * N * min(top_k, epd) rows (the full dispatch buffer); no routed row may be dropped."""
     tokens = SPARSE_MIN_TOKENS_PER_ROW
@@ -310,14 +325,202 @@ def test_sparse_prefill_moe_skewed_routing_matches_hf(mesh_device, n_experts):
     epd = n_experts // (rows * cols)
     cfg = ref.text_config(num_experts=n_experts)
     forced = column0_worst_case_experts(rows, cols, epd, cfg.num_experts_per_tok)
-    cfg, hf_moe, moe, x, x_tt = _setup(mesh_device, n_experts, tokens, sparse_prefill=True, skew_to_experts=forced)
+    cfg, hf_moe, moe, x, x_tt = _setup(
+        mesh_device, n_experts, tokens, sparse_prefill=True, sparse_fabric2d=fabric2d, skew_to_experts=forced
+    )
     assert moe.uses_sparse_experts(tokens)
     idx_tt, _ = moe.route(x_tt)
     idx = per_device(mesh_device, ttnn.typecast(idx_tt, ttnn.uint32)).long()  # [rows, cols, N, k]
     assert set(idx.unique().tolist()) == set(forced), "the router did not pick the forced experts"
     out = per_device(mesh_device, moe.forward(x_tt))
     reference = torch.stack([ref.run_moe(hf_moe, x[r], indices=idx[r, 0]) for r in range(rows)])
-    assert_rows_match(out, reference, 0.99, f"sparse MoE skewed routing E={n_experts} N={tokens}")
+    assert_rows_match(
+        out, reference, 0.99, f"sparse MoE skewed routing E={n_experts} N={tokens} {'fabric2d' if fabric2d else 'ring'}"
+    )
+
+
+@torch.no_grad()
+@parametrize_galaxy(fabric_router_config=fabric2d_router_config())
+@pytest.mark.parametrize("n_experts", [64, 512])
+@pytest.mark.parametrize("tokens", SPARSE_TOKENS)
+def test_sparse_fabric2d_matches_ring(mesh_device, n_experts, tokens):
+    """The fabric-2D dispatch / combine only move tokens differently: the sparse MoE output must be bit-identical to
+    the Ring dispatch / combine's for the same weights and input."""
+    cfg, hf_moe, ring_moe, x, x_tt = _setup(mesh_device, n_experts, tokens, sparse_prefill=True)
+    fabric2d_moe = Qwen38MoE(
+        mesh_device, _moe_config(cfg, n_experts, sparse_prefill=True, sparse_fabric2d=True), ref.state_dict(hf_moe)
+    )
+    ring = per_device(mesh_device, ring_moe.forward(x_tt))
+    fabric2d = per_device(mesh_device, fabric2d_moe.forward(x_tt))
+    assert torch.equal(fabric2d, ring), f"max abs diff {(fabric2d.float() - ring.float()).abs().max()}"
+
+
+# Device trace region of the alternating-prefill test: one traced fabric-2D sparse MoE forward.
+MOE_TRACE_REGION_BYTES = 64 << 20
+
+
+@torch.no_grad()
+@parametrize_galaxy(fabric_router_config=fabric2d_router_config(), trace_region_size=MOE_TRACE_REGION_BYTES)
+def test_sparse_fabric2d_alternating_prefill_lengths(mesh_device, expect_error):
+    """Prefills of alternating length share the fabric-2D dispatch buffers allocated up front for the longest one
+    (MoEConfig.sparse_max_tokens): eager 2048 / 1024 / 2048-token passes and a traced 1024-token pass replayed after a
+    2048-token one all match the Ring transport bit for bit, the buffers never move, and a longer pass is refused."""
+    n_experts, short, long = 64, SPARSE_MIN_TOKENS_PER_ROW, 2 * SPARSE_MIN_TOKENS_PER_ROW
+    rows = mesh_device.shape[0]
+    cfg, hf_moe, ring_moe, _, _ = _setup(mesh_device, n_experts, SPARSE_MIN_TOKENS_PER_ROW, sparse_prefill=True)
+    state_dict = ref.state_dict(hf_moe)
+    fabric2d_cfg = dataclasses.replace(
+        _moe_config(cfg, n_experts, sparse_prefill=True, sparse_fabric2d=True), sparse_max_tokens=long
+    )
+    fabric2d_moe = Qwen38MoE(mesh_device, fabric2d_cfg, state_dict)
+    buffers = fabric2d_moe.sparse.fabric2d_buffers
+    assert buffers is not None, "sparse_max_tokens must allocate the fabric-2D buffers when the MoE is built"
+    addresses = [buffer.buffer_address() for buffer in buffers.tensors]
+
+    g = torch.Generator().manual_seed(7)
+    x = {n: torch.randn(rows, n, cfg.hidden_size, generator=g).to(torch.bfloat16) for n in (short, long)}
+    x_tt = {n: to_rows(mesh_device, x[n][:, None]) for n in x}
+    ring = {n: per_device(mesh_device, ring_moe.forward(x_tt[n])) for n in x}
+
+    for n in (long, short, long):
+        out = fabric2d_moe.forward(x_tt[n])
+        assert torch.equal(per_device(mesh_device, out), ring[n]), f"eager N={n}"
+        ttnn.deallocate(out)
+
+    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    traced = fabric2d_moe.forward(x_tt[short])
+    ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+    try:
+        out = fabric2d_moe.forward(x_tt[long])  # every program of this length is cached: no compile while traced
+        assert torch.equal(per_device(mesh_device, out), ring[long]), "eager N=long between trace replays"
+        ttnn.deallocate(out)
+        ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+        assert torch.equal(per_device(mesh_device, traced), ring[short]), "trace replay N=short after N=long"
+    finally:
+        ttnn.release_trace(mesh_device, trace_id)
+    ttnn.deallocate(traced)
+
+    assert fabric2d_moe.sparse.fabric2d_buffers is buffers
+    assert [buffer.buffer_address() for buffer in buffers.tensors] == addresses, "the fabric-2D buffers moved"
+
+    too_long = to_rows(mesh_device, torch.zeros(rows, 1, long + SPARSE_TOKEN_MULTIPLE, cfg.hidden_size))
+    with expect_error(ValueError, "sparse_max_tokens"):
+        fabric2d_moe.forward(too_long)
+    ttnn.deallocate(too_long)
+    for t in x_tt.values():
+        ttnn.deallocate(t)
+
+
+def _dram_allocated(mesh_device):
+    """DRAM bytes allocated per chip (every bank of the mesh's lockstep allocator)."""
+    view = ttnn.get_memory_view(mesh_device, ttnn.BufferType.DRAM)
+    return view.num_banks * view.total_bytes_allocated_per_bank
+
+
+@torch.no_grad()
+@parametrize_galaxy(fabric_router_config=fabric2d_router_config())
+def test_sparse_fabric2d_layers_share_one_buffer_set(mesh_device):
+    """Two MoE layers share the model's Fabric2dBuffers (as Qwen38FlashNextModel passes them): both match the Ring
+    transport bit for bit at two token counts, and warming those counts leaves no per-count DRAM behind (combine's
+    forwarding buffer is passed in, not allocated by each cached program)."""
+    n_experts, short, long = 64, SPARSE_MIN_TOKENS_PER_ROW, 2 * SPARSE_MIN_TOKENS_PER_ROW
+    rows = mesh_device.shape[0]
+    cfg, hf_moe, ring_moe, _, _ = _setup(mesh_device, n_experts, short, sparse_prefill=True)
+    fabric2d_cfg = dataclasses.replace(
+        _moe_config(cfg, n_experts, sparse_prefill=True, sparse_fabric2d=True), sparse_max_tokens=long
+    )
+    shared = Fabric2dBuffers.for_config(mesh_device, fabric2d_cfg)
+    layers = [Qwen38MoE(mesh_device, fabric2d_cfg, ref.state_dict(hf_moe), fabric2d_buffers=shared) for _ in range(2)]
+    assert all(layer.sparse.fabric2d_buffers is shared for layer in layers)
+
+    g = torch.Generator().manual_seed(11)
+    x_tt = {
+        n: to_rows(mesh_device, torch.randn(rows, 1, n, cfg.hidden_size, generator=g).to(torch.bfloat16))
+        for n in (short, long)
+    }
+    ring = {n: per_device(mesh_device, ring_moe.forward(x_tt[n])) for n in x_tt}
+
+    def run_all():
+        for n in (short, long):
+            for i, layer in enumerate(layers):
+                out = layer.forward(x_tt[n])
+                assert torch.equal(per_device(mesh_device, out), ring[n]), f"layer {i} N={n}"
+                ttnn.deallocate(out)
+
+    before = _dram_allocated(mesh_device)
+    run_all()  # compiles (caches) one program per op and token count
+    warmed = _dram_allocated(mesh_device)
+    run_all()
+    after = _dram_allocated(mesh_device)
+    mib = 1 << 20
+    print(f"DRAM allocated per chip: before {before / mib:.1f} MiB, warmed {warmed / mib:.1f}, again {after / mib:.1f}")
+    assert after == warmed, "a second pass of warm token counts allocated DRAM"
+    # Less than the one combine forwarding buffer the short count would take (UINT32 pages, the same on every chip):
+    # no cached program keeps its own.
+    probe = ttnn.experimental.deepseek_prefill.combine_fabric2d_buffers(
+        mesh_device,
+        emb_dim=cfg.hidden_size,
+        seq_len_per_chip=short,
+        experts_per_chip=layers[0].sparse.experts_per_device,
+        num_experts_per_tok=cfg.num_experts_per_tok,
+        cluster_axis=0,
+        num_links=NUM_LINKS,
+        fwd_reduction=COMBINE_FWD_REDUCTION,
+    )
+    one_buffer = probe.logical_volume() * 4
+    ttnn.deallocate(probe)
+    print(f"one combine forwarding buffer at N={short}: {one_buffer / mib:.1f} MiB per chip")
+    assert warmed - before < one_buffer, f"warming kept {(warmed - before) / mib:.1f} MiB per chip"
+    for t in x_tt.values():
+        ttnn.deallocate(t)
+    shared.deallocate()
+
+
+@torch.no_grad()
+@parametrize_galaxy(fabric_router_config=fabric2d_router_config(), trace_region_size=MOE_TRACE_REGION_BYTES)
+def test_sparse_fabric2d_buffers_rebind_and_teardown(mesh_device):
+    """The lifetime of shared Fabric2dBuffers against cached programs and traces, every output bit-identical to Ring:
+    set A runs eagerly and in a captured trace (replayed, then released); set B, allocated while A is alive (other
+    addresses), runs the same shapes: a program-cache hit (no new program) with another forwarding buffer, so the
+    cached program must rebind it; then A again, then A is freed (its trace already released) and B still runs."""
+    n_experts, tokens = 64, SPARSE_MIN_TOKENS_PER_ROW
+    rows = mesh_device.shape[0]
+    cfg, hf_moe, ring_moe, _, _ = _setup(mesh_device, n_experts, tokens, sparse_prefill=True)
+    fabric2d_cfg = dataclasses.replace(
+        _moe_config(cfg, n_experts, sparse_prefill=True, sparse_fabric2d=True), sparse_max_tokens=2 * tokens
+    )
+    g = torch.Generator().manual_seed(13)
+    x_tt = to_rows(mesh_device, torch.randn(rows, 1, tokens, cfg.hidden_size, generator=g).to(torch.bfloat16))
+    ring = per_device(mesh_device, ring_moe.forward(x_tt))
+
+    def check(moe, what):
+        out = moe.forward(x_tt)
+        assert torch.equal(per_device(mesh_device, out), ring), what
+        ttnn.deallocate(out)
+
+    set_a = Fabric2dBuffers.for_config(mesh_device, fabric2d_cfg)
+    moe_a = Qwen38MoE(mesh_device, fabric2d_cfg, ref.state_dict(hf_moe), fabric2d_buffers=set_a)
+    check(moe_a, "set A, eager (compiles)")
+    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    traced = moe_a.forward(x_tt)
+    ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+    ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+    assert torch.equal(per_device(mesh_device, traced), ring), "set A, trace replay"
+    ttnn.release_trace(mesh_device, trace_id)
+    ttnn.deallocate(traced)
+
+    set_b = Fabric2dBuffers.for_config(mesh_device, fabric2d_cfg)
+    addresses = lambda bufs: [t.buffer_address() for t in bufs.tensors]  # noqa: E731
+    assert not set(addresses(set_a)) & set(addresses(set_b)), "set B must live at other addresses than set A"
+    moe_b = Qwen38MoE(mesh_device, fabric2d_cfg, ref.state_dict(hf_moe), fabric2d_buffers=set_b)
+    programs = mesh_device.num_program_cache_entries()
+    check(moe_b, "set B on set A's cached programs")
+    assert mesh_device.num_program_cache_entries() == programs, "set B compiled new programs: not a cache hit"
+    check(moe_a, "set A again after set B")
+    set_a.deallocate()  # its trace is released: nothing refers to it any more
+    check(moe_b, "set B after set A is freed")
+    set_b.deallocate()
+    ttnn.deallocate(x_tt)
 
 
 class _NoReads(dict):

@@ -225,6 +225,7 @@ class TtMoERoutingSetup(LightweightModule):
             global_dispatch_offsets,
             total_counts_per_expert,
             expert_region_offsets,
+            all_global_dispatch_offsets,
         ) = ttnn.experimental.deepseek_prefill.offset_cumsum(
             expert_histograms,
             cluster_axis=0,
@@ -236,5 +237,7 @@ class TtMoERoutingSetup(LightweightModule):
             # device is opened with l1_small_size > 0 (e.g. the Kimi chunked test).
             use_l1_small_for_semaphores=self.use_l1_small_for_semaphores,
         )
+        # Every source device's offsets, for the fabric-2D dispatch; this model's dispatch does not use them.
+        ttnn.deallocate(all_global_dispatch_offsets)
 
         return global_dispatch_offsets, total_counts_per_expert, expert_region_offsets, expert_histograms
