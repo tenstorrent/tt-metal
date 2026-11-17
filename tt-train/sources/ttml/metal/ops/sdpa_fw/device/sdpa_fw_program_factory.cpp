@@ -60,37 +60,6 @@ TTML_ASSERT_DESCRIPTOR_OVERRIDE(SDPAForwardDeviceOperation, SDPAForwardProgramFa
 
 namespace {
 
-// The program's shape and chunking, from the op's arguments alone. Every input is in the program hash (the shapes,
-// the mask type, the program config), so the pick is the same on a hit. Unset knobs follow the shape rule in
-// sdpa_fw_config.cpp; the ring SDPA path builds the program directly, so the knobs are checked here as well as in
-// validate. Core i of the schedule is {i / num_cores_y, i % num_cores_y}.
-struct SDPAForwardPlan {
-    SDPAForwardShape shape;
-    SDPAForwardChunks chunks;
-    uint32_t num_available_cores;
-    uint32_t num_cores_y;
-};
-
-SDPAForwardPlan plan_of(const operation_attributes_t& args, const tensor_args_t& tensor_args) {
-    auto* device = tensor_args.query.device();
-    const auto grid = device->compute_with_storage_grid_size();
-    const uint32_t num_available_cores = grid.x * grid.y;
-    const SDPAForwardShape shape = shape_of(
-        tensor_args.query,
-        tensor_args.key,
-        tensor_args.value,
-        args.mask_type,
-        args.has_gate,
-        args.return_intermediates);
-    const SDPAForwardChunks chunks =
-        resolve_chunks(args.program_config, shape, available_l1_bytes(*device), num_available_cores);
-    return SDPAForwardPlan{
-        .shape = shape,
-        .chunks = chunks,
-        .num_available_cores = num_available_cores,
-        .num_cores_y = static_cast<uint32_t>(grid.y)};
-}
-
 // Runtime args: the buffer addresses (reader, writer), then the core's item runs for all three kernels:
 // num_units, three words per unit (sdpa_fw_config.hpp).
 void assign_per_core_runtime_args(
@@ -187,13 +156,21 @@ tt::tt_metal::ProgramDescriptor describe_program(
 
     const auto compute_with_storage_grid_size = device->compute_with_storage_grid_size();
     // The program config in tiles: Sq_chunk_t query tile-rows of heads_per_item heads are processed
-    // together against one pass over K/V, Sk_chunk_t K/V tiles per step.
-    const SDPAForwardPlan plan = plan_of(args, tensor_args);
-    const SDPAForwardShape& shape = plan.shape;
-    const uint32_t Sq_chunk_t = plan.chunks.Sq_chunk_t;
-    const uint32_t Sk_chunk_t = plan.chunks.Sk_chunk_t;
-    const uint32_t heads_per_item = plan.chunks.heads_per_item;
-    const uint32_t rows = plan.chunks.rows();                         // tile-rows of one item
+    // together against one pass over K/V, Sk_chunk_t K/V tiles per step. Unset knobs follow the shape rule in
+    // sdpa_fw_config.cpp; the ring SDPA path builds the program directly, so the knobs are checked here as
+    // well as in validate. Every input of the pick is in the program hash (the shapes, the mask type, the
+    // program config), so a cache hit runs the program this miss built.
+    const uint32_t num_available_cores = compute_with_storage_grid_size.x * compute_with_storage_grid_size.y;
+    const uint32_t num_cores_y = compute_with_storage_grid_size.y;  // core i of the schedule is {i / y, i % y}
+    const SDPAForwardShape shape = shape_of(query, key, value, mask_type, args.has_gate, args.return_intermediates);
+    // resolve_plan rated its candidates by building their schedules, so it hands back the schedule of the
+    // chunking it kept rather than this factory building it a tenth time.
+    const auto [chunks, schedule] =
+        resolve_plan(args.program_config, shape, available_l1_bytes(*device), num_available_cores);
+    const uint32_t Sq_chunk_t = chunks.Sq_chunk_t;
+    const uint32_t Sk_chunk_t = chunks.Sk_chunk_t;
+    const uint32_t heads_per_item = chunks.heads_per_item;
+    const uint32_t rows = chunks.rows();                              // tile-rows of one item
     const uint32_t heads_per_group = shape.q_heads / shape.kv_heads;  // Q heads that share one K/V head
 
     const float scale = 1.0F / std::sqrt(static_cast<float>(shape.qWt * tt::constants::TILE_WIDTH));
@@ -207,8 +184,6 @@ tt::tt_metal::ProgramDescriptor describe_program(
     const uint32_t minus_one = std::bit_cast<uint32_t>(-1.0F);  // used to transform mask from 1/0 to 0/-1
     const uint32_t custom_inf = std::bit_cast<uint32_t>(1e9F);  // used to transform mask from 0/-1 to 0/-1e9F
 
-    const SDPAForwardSchedule schedule =
-        schedule_for(args.program_config, shape, plan.chunks, plan.num_available_cores);
     const auto& per_core_units = schedule.per_core;
     const uint32_t num_cores = static_cast<uint32_t>(per_core_units.size());
     const auto all_cores = tt::tt_metal::num_cores_to_corerangeset(num_cores, compute_with_storage_grid_size);
@@ -239,7 +214,7 @@ tt::tt_metal::ProgramDescriptor describe_program(
     // Depths and formats come from the CB plan in sdpa_fw_config.cpp, the same table l1_bytes summed when
     // resolve_chunks checked the L1 budget. The mask, gate, intermediates and split-unit CBs are only
     // created when the config uses them (depth 0 otherwise).
-    for (const SDPAForwardCb& cb : cb_plan(cb_tiles(shape, plan.chunks, split_units))) {
+    for (const SDPAForwardCb& cb : cb_plan(cb_tiles(shape, chunks, split_units))) {
         if (cb.tiles > 0U) {
             desc.cbs.push_back(make_cb_descriptor(all_cores, cb.index, cb.format, tt::tile_size(cb.format), cb.tiles));
         }
@@ -461,7 +436,7 @@ tt::tt_metal::ProgramDescriptor describe_program(
         output_buffer,
         intermediates_buffer,
         scratch_buffer,
-        plan.num_cores_y,
+        num_cores_y,
         per_core_units);
 
     // -------------------------------------------------------------------------
