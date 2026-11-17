@@ -3,7 +3,7 @@
 """Tensor-parallel Gated DeltaNet for Qwen3.5.
 
 Recurrence is per value-head (no cross-device comms inside); all-reduce after row-parallel out.
-Reuses `recurrent_gated_delta_rule_decode_reordered_ttnn` (GDN_DECODE_FUSED=1: the fused
+Reuses `recurrent_gated_delta_rule_decode_reordered_ttnn` (decode_fused: the fused
 ttnn.transformer.gdn_decode op instead); weights interleaved. GDN norm uses raw weight
 (no +1) + SiLU(z) or sigmoid(z) gate (args.gdn_output_gate) — distinct from QK/layer norms.
 """
@@ -14,7 +14,7 @@ import torch
 import ttnn
 from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.experimental.gated_attention_gated_deltanet.tt.ttnn_delta_rule_ops import (
-    l2_norm_ttnn,
+    L2_NORM_EPS,
     recurrent_gated_delta_rule_decode_reordered_ttnn,
 )
 from models.experimental.gated_attention_gated_deltanet.tt.ttnn_delta_rule_seq import (
@@ -220,8 +220,8 @@ class TPGatedDeltaNet:
         self.rec_state = None
         # In-place state updates for decode/prefill traces (set by model allocate_kv_caches)
         self._stable_state = False
-        # Fused gdn_decode recurrence (GDN_DECODE_FUSED=1), read once here; callers may also set it directly.
-        self.decode_fused = os.environ.get("GDN_DECODE_FUSED") == "1"
+        # Fused gdn_decode recurrence; off here, subclasses (Qwen38GatedDeltaNet) turn it on through their arguments.
+        self.decode_fused = False
         self.conv_carry = None  # cross-chunk prefill conv carry [1, K-1, qkv_dim_tp]
         # Native ttnn.conv1d depthwise prefill; L1_FULL slice keeps it trace-safe.
         # Only used when valid_len is None (masked buckets keep the MAC FIR).
@@ -1047,14 +1047,14 @@ class TPGatedDeltaNet:
 
     def _recurrence_decode_fused(self, q, k, v, beta, g):
         """One decode recurrence step through ttnn.transformer.gdn_decode, which updates rec_state in place.
-        q, k [B,1,Nv,Dk], v [B,1,Nv,Dv], beta, g [B,1,Nv]; consumes them and returns o [B,1,Nv,Dv] fp32.
+        q, k [B,1,Nv,Dk] raw (the op l2-normalizes them), v [B,1,Nv,Dv], beta, g [B,1,Nv]; consumes them and returns o [B,1,Nv,Dv] fp32.
         Always fp32, so QWEN35_GDN_DECODE_BF16 does not apply."""
         _L1 = ttnn.L1_MEMORY_CONFIG
         if self._stable_state:
             # The trace baked in rec_state's address, so it has to be the fp32 interleaved buffer itself.
-            assert (
-                self.rec_state.dtype == ttnn.float32 and not self.rec_state.memory_config().is_sharded()
-            ), "GDN_DECODE_FUSED needs the fp32 interleaved rec_state (unset QWEN35_GDN_STATE_BF16)"
+            assert self.rec_state.dtype == ttnn.float32 and not self.rec_state.memory_config().is_sharded(), (
+                "decode_fused needs the fp32 interleaved rec_state (unset QWEN35_GDN_STATE_BF16)"
+            )
         elif (
             self.rec_state.dtype != ttnn.float32
             or self.rec_state.memory_config().buffer_type != ttnn.BufferType.L1
@@ -1070,19 +1070,15 @@ class TPGatedDeltaNet:
                 self.rec_state = ttnn.to_memory_config(old_state, _L1)
             ttnn.deallocate(old_state)
 
-        # l2 norm and q scaling stay outside the op, as in the unfused path.
+        # The op l2-normalizes q and k and scales q itself, so only the fp32 typecasts stay here.
         q32, k32, v32, beta32, g32 = (ttnn.typecast(t, ttnn.float32, memory_config=_L1) for t in (q, k, v, beta, g))
         for t in (q, k, v, beta, g):
             ttnn.deallocate(t)
-        qn = l2_norm_ttnn(q32, dim=-1)
-        ttnn.deallocate(q32)
-        q32 = ttnn.multiply(qn, self.scale, memory_config=_L1)
-        ttnn.deallocate(qn)
-        kn = l2_norm_ttnn(k32, dim=-1)
-        ttnn.deallocate(k32)
 
-        o = ttnn.transformer.gdn_decode(q32, kn, v32, beta32, g32, self.rec_state, memory_config=_L1)
-        for t in (q32, kn, v32, beta32, g32):
+        o = ttnn.transformer.gdn_decode(
+            q32, k32, v32, beta32, g32, self.rec_state, scale=self.scale, eps=L2_NORM_EPS, memory_config=_L1
+        )
+        for t in (q32, k32, v32, beta32, g32):
             ttnn.deallocate(t)
         return o
 

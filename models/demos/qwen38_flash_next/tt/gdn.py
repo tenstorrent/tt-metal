@@ -86,10 +86,8 @@ def _fp32_g_gate():
 class Qwen38GatedDeltaNet(TPGatedDeltaNet):
     def __init__(self, mesh, args, tw, tt_ccl, decode_fused=True):
         super().__init__(mesh, args, tw, tt_ccl)
-        # Decode recurrence through the fused ttnn.transformer.gdn_decode op.
-        # Preserve the explicit caller configuration introduced on main.
+        # Decode recurrence through the fused ttnn.transformer.gdn_decode op instead of the ttnn op chain.
         self.decode_fused = decode_fused
-
         # TEN-53: experimental wider depthwise prefill convolution.
         # Disabled by default pending Galaxy validation.
         self.enable_wider_prefill_conv = os.environ.get("QWEN38_GDN_WIDE_PREFILL_CONV", "0") == "1"
@@ -479,6 +477,58 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
                     ttnn.deallocate(t)
             ttnn.deallocate(wait)
         return ttnn.reshape(out, (1, 1, B * T, out.shape[-1]))
+
+    # ---- Prefix-cache snapshots (tt/prefix_cache.py): one user's recurrent state and prefill conv carry ----
+
+    def init_snapshots(self, size):
+        """A pool of `size` snapshots per user (zeros, allocated once, before any decode trace): entry e of user u
+        holds, on each mesh row, the state of that row's user u at some prompt position (host bookkeeping:
+        PrefixSnapshotIndex). The decode conv window needs none: a prefill rebuilds it (capture_state)."""
+        rec_dtype = self._row_rec.dtype
+        self._snapshots = [
+            [
+                (self._zeros((1, self.Nv, self.Dk, self.Dv), rec_dtype), self._zeros((1, self.K - 1, self.qkv_dim_tp)))
+                for _ in range(size)
+            ]
+            for _ in range(self.n_users)
+        ]
+
+    def snapshot_bytes(self):
+        """Device bytes of one snapshot entry of one user, per chip."""
+        rec = self.Nv * self.Dk * self.Dv * (4 if self._row_rec.dtype == ttnn.float32 else 2)
+        carry = ttnn.TILE_SIZE * self.qkv_dim_tp * 2  # K - 1 rows, one tile row
+        return rec + carry
+
+    def _select_rows(self, dst, src, rows):
+        """dst := src on the mesh rows `rows` (bool [rows]), dst elsewhere; in place. Exact (x * 1 + y * 0)."""
+        on = self._row_values(torch.as_tensor(rows).float(), dst.dtype)
+        off = self._row_values((~torch.as_tensor(rows)).float(), dst.dtype)
+        new_part = ttnn.multiply(src, on)
+        old_part = ttnn.multiply(dst, off)
+        out = ttnn.add(new_part, old_part)
+        ttnn.copy(out, dst)
+        for t in (new_part, old_part, out, on, off):
+            ttnn.deallocate(t)
+
+    def save_rows(self, user, rows, entry):
+        """Snapshot user `user`'s recurrent state and conv carry into its pool entry `entry`, on the mesh rows `rows`
+        (bool [rows]); the entry keeps its contents on the other rows."""
+        rec_dst, carry_dst = self._snapshots[user][entry]
+        rec = ttnn.slice(self._row_rec, (user, 0, 0, 0), (user + 1, self.Nv, self.Dk, self.Dv))
+        self._select_rows(rec_dst, rec, rows)
+        ttnn.deallocate(rec)
+        carry = ttnn.slice(self._row_carry, (user, 0, 0), (user + 1, self.K - 1, self.qkv_dim_tp))
+        self._select_rows(carry_dst, carry, rows)
+        ttnn.deallocate(carry)
+
+    def restore_rows(self, user, rows, entry):
+        """The opposite of save_rows: user `user`'s recurrent state and conv carry from its pool entry `entry`, on the
+        mesh rows `rows`; the other rows keep theirs."""
+        rec_src, carry_src = self._snapshots[user][entry]
+        self._take_user(user)
+        self._select_rows(self.rec_state, rec_src, rows)
+        self._select_rows(self.conv_carry, carry_src, rows)
+        self._put_user(user)
 
     def forward_prefill_rows(self, x, user, row_valid, chunk_size=128):
         """Prefill chunk of this user on every mesh row: x [1, 1, T, dim], row_valid int [rows] (valid tokens of

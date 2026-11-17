@@ -12,6 +12,7 @@ from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tt import qwen38_vllm
 from models.demos.qwen38_flash_next.tt.gdn import GDN_STATE_BF16_ENV, gdn_state_dtype
 from models.demos.qwen38_flash_next.tt.model import PREFILL_CHUNK, Qwen38FlashNextModel
+from models.demos.qwen38_flash_next.tt.prefix_cache import STRIDE, PrefixSnapshotIndex, plan_resume
 from models.demos.qwen38_flash_next.tt.qwen38_vllm import (
     MESH_SHAPE,
     Qwen38FlashNextForCausalLM,
@@ -33,14 +34,16 @@ class RecordingModel:
     """Records prefill_slots / decode_slots and keeps the slot table like Qwen38FlashNextModel; the logits of chip
     slot s peak at s."""
 
-    def __init__(self, prefill_chunk=3 * PREFILL_CHUNK, max_seq_len=4096):
+    def __init__(self, prefill_chunk=3 * PREFILL_CHUNK, max_seq_len=4096, prefix_snapshots=0):
         self.rows, self.cols = ROWS, COLS
         self.prefill_chunk = prefill_chunk
         self.args = SimpleNamespace(max_seq_len=max_seq_len)
         self.mesh = None  # what check_trace_region is given (patched: no device)
         self.vocab = VOCAB
         self.slots = SlotTable(ROWS, COLS)
+        self.prefix_cache = PrefixSnapshotIndex(ROWS, COLS, prefix_snapshots) if prefix_snapshots else None
         self.prefills, self.decodes, self.splits = [], [], []
+        self.starts, self.saves = [], []  # per prefill_slots call: its start and save_at
         self.warm_ups = 0
         self.split_unsupported = None  # Qwen38FlashNextModel.row_split_unsupported
 
@@ -51,11 +54,28 @@ class RecordingModel:
         assert not self.slots.live.any()
         self.warm_ups += 1
 
-    def prefill_slots(self, prompts):
+    def plan_prefix_resume(self, slot, tokens, cached):
+        """Qwen38FlashNextModel.plan_prefix_resume: the same planning (prefix_cache.plan_resume) on this stand-in's
+        slot table and snapshot index."""
+        return plan_resume(self.prefix_cache, self.slots.chip(slot), tokens, cached)
+
+    def prefill_slots(self, prompts, start=0, save_at=None):
+        """The host side of Qwen38FlashNextModel.prefill_slots' prefix caching (the snapshot index), no device."""
         self.prefills.append({s: p.clone() for s, p in prompts.items()})
+        self.starts.append(start)
+        self.saves.append({s: dict(q) for s, q in (save_at or {}).items()})
         self.slots.start(prompts)
+        index = self.prefix_cache
         for s, p in prompts.items():
-            self.slots.position[self.slots.chip(s)] = p.numel()
+            chip = self.slots.chip(s)
+            self.slots.position[chip] = p.numel()
+            if index is not None:
+                index.begin(chip, p)
+                if start:
+                    index.use(chip, start)
+                for q, kinds in (save_at or {}).get(s, {}).items():
+                    index.allocate(chip, q, kinds)
+                index.commit(chip, p)
         return {s: torch.nn.functional.one_hot(torch.tensor(s), VOCAB).float() for s in prompts}
 
     def prefill_slot_split(self, slot, tokens):
@@ -63,6 +83,9 @@ class RecordingModel:
         if others:  # as Qwen38FlashNextModel.prefill_slot_split
             raise ValueError(f"slots {others} hold live users")
         self.splits.append((slot, tokens.clone()))
+        if self.prefix_cache is not None:  # as Qwen38FlashNextModel.prefill_slot_split: every chip's KV is overwritten
+            self.prefix_cache.overwritten()
+            self.prefix_cache.commit(self.slots.chip(slot), tokens)
         self.slots.start([slot])
         self.slots.position[self.slots.chip(slot)] = tokens.numel()
         return torch.nn.functional.one_hot(torch.tensor(slot), VOCAB).float()
@@ -349,8 +372,8 @@ def test_decode_rejects_a_position_the_model_is_not_at(wrapper, expect_error):
         wrapper.decode_forward(torch.zeros(32, 1, dtype=torch.int32), start_pos=start)
 
 
-def test_prefill_rejects_a_resumed_prompt(wrapper, expect_error):
-    with expect_error(ValueError, "position 0"):
+def test_prefill_rejects_a_resumed_prompt_without_prefix_caching(wrapper, expect_error):
+    with expect_error(ValueError, "QWEN38_PREFIX_CACHE=1"):
         wrapper.prefill_forward(
             torch.zeros(1, 4, dtype=torch.int32),
             page_table=None,
@@ -404,13 +427,133 @@ def test_max_tokens_cover_the_lanes_requests():
 
 
 def test_capabilities_declare_what_is_implemented():
-    """Lane DP, model-owned RoPE (text only, no M-RoPE deltas) and on-device sampling; nothing else."""
+    """Lane DP, model-owned RoPE (text only, no M-RoPE deltas) and on-device sampling; prefix caching (with its
+    row-local KV) only with QWEN38_PREFIX_CACHE=1; nothing else."""
     caps = dict(Qwen38FlashNextForCausalLM.model_capabilities)
     assert caps.pop("supports_tt_lane_dp") is True
     assert caps.pop("supports_model_owned_rope_deltas") is True
     assert caps.pop("accepts_prefill_occupied_slots") is True
+    assert caps.pop("supports_prefix_caching") is qwen38_vllm.PREFIX_CACHE
+    assert caps.pop("has_row_local_kv_cache") is qwen38_vllm.PREFIX_CACHE
     assert caps.pop("supports_sample_on_device") is True
     assert caps and not any(caps.values()), caps
+
+
+@pytest.mark.parametrize("enabled, env, expected", [(False, "8", 0), (True, None, 4), (True, "2", 2)])
+def test_prefix_snapshots_follow_the_environment(monkeypatch, enabled, env, expected):
+    monkeypatch.setattr(qwen38_vllm, "PREFIX_CACHE", enabled)
+    if env is None:
+        monkeypatch.delenv("QWEN38_PREFIX_CACHE_SNAPSHOTS", raising=False)
+    else:
+        monkeypatch.setenv("QWEN38_PREFIX_CACHE_SNAPSHOTS", env)
+    assert qwen38_vllm.prefix_snapshots() == expected
+
+
+def test_prefix_snapshots_reject_an_empty_pool(monkeypatch, expect_error):
+    monkeypatch.setattr(qwen38_vllm, "PREFIX_CACHE", True)
+    monkeypatch.setenv("QWEN38_PREFIX_CACHE_SNAPSHOTS", "0")
+    with expect_error(ValueError, "at least one snapshot"):
+        qwen38_vllm.prefix_snapshots()
+
+
+@pytest.fixture
+def cached():
+    """A wrapper over a RecordingModel with prefix caching (4 snapshots per chip)."""
+    return Qwen38FlashNextForCausalLM(RecordingModel(max_seq_len=1 << 17, prefix_snapshots=4), per_lane=COLS)
+
+
+def _prefill_cached(wrapper, prompts, slots, start_pos):
+    tokens = torch.zeros(len(prompts), max(map(len, prompts)), dtype=torch.int32)
+    for i, p in enumerate(prompts):
+        tokens[i, : len(p)] = torch.as_tensor(p)
+    return wrapper.prefill_forward(
+        tokens,
+        page_table=None,
+        kv_cache=[],
+        prompt_lens=[len(p) for p in prompts],
+        start_pos=torch.tensor(start_pos, dtype=torch.int32),
+        empty_slots=slots,
+    )
+
+
+def test_a_repeated_prefix_resumes_from_a_stride_snapshot_then_where_vllm_hit(cached):
+    """highcache-like waves on one chip: the first prompt saves every STRIDE tokens (and its end); the next, a vLLM hit
+    of 2.5 strides, resumes at the 2-stride snapshot and learns the hit; the one after resumes exactly there."""
+    model = cached.model
+    prefix = torch.arange(3 * STRIDE) % 1000 + 1
+    first = torch.cat([prefix, torch.full((300,), 7)])
+    _prefill_cached(cached, [first], slots=[5], start_pos=[0])
+    end = first.numel() // 128 * 128
+    assert model.starts == [0]
+    assert model.saves[0] == {5: {STRIDE: {"stride"}, 2 * STRIDE: {"stride"}, 3 * STRIDE: {"stride"}, end: {"end"}}}
+
+    hit = 2 * STRIDE + STRIDE // 2  # vLLM: the blocks the two prompts share (here inside the shared prefix)
+    second = torch.cat([prefix[:hit], torch.full((STRIDE,), 9)])
+    _prefill_cached(cached, [second], slots=[5], start_pos=[hit])
+    assert model.starts[-1] == 2 * STRIDE
+    assert model.saves[-1] == {5: {hit: {"learn"}, 3 * STRIDE: {"stride"}, second.numel() // 128 * 128: {"end"}}}
+
+    third = torch.cat([prefix[:hit], torch.full((500,), 11)])
+    logits = _prefill_cached(cached, [third], slots=[5], start_pos=[hit])
+    assert model.starts[-1] == hit
+    assert logits[:, 0].argmax(-1).tolist() == [5]
+
+
+def test_requests_that_resume_at_different_positions_are_prefilled_apart(cached):
+    """Prefill passes are shared by a call's users: a resumed request and a new one go in two calls (the new one
+    first, by resume position), and the logits stay in vLLM's call order."""
+    prefix = torch.arange(STRIDE + 256) % 500 + 1
+    _prefill_cached(cached, [prefix], slots=[0], start_pos=[0])
+    model = cached.model
+    model.prefills.clear(), model.starts.clear()
+    logits = _prefill_cached(cached, [prefix[: STRIDE + 200], [4] * 300], slots=[0, 9], start_pos=[STRIDE, 0])
+    assert model.starts == [0, STRIDE]
+    assert [list(p) for p in model.prefills] == [[9], [0]]
+    assert logits[:, 0].argmax(-1).tolist() == [0, 9]
+
+
+def test_a_hit_the_chip_does_not_hold_is_recomputed(cached, monkeypatch):
+    """vLLM reports more cached tokens than the chip's KV holds (it never prefilled them): the prompt is prefilled
+    from 0, with a warning."""
+    warnings = []
+    monkeypatch.setattr(qwen38_vllm.logger, "warning", warnings.append)
+    _prefill_cached(cached, [list(range(1, 2 * STRIDE))], slots=[3], start_pos=[STRIDE])
+    assert cached.model.starts == [0]
+    assert warnings and "holds 0" in warnings[0]
+
+
+def test_warmup_forgets_its_prompts(cached):
+    """The warm-up's pad prompts (the snapshot programs are part of Qwen38FlashNextModel.warm_up_prefill) are no prefix
+    of any request."""
+    cached.warmup_model_prefill(kv_cache=[], enable_trace=False)
+    assert cached.model.warm_ups == 1
+    assert cached.model.prefix_cache.tokens == {}
+
+
+def test_a_row_split_drops_every_chips_snapshots(cached):
+    """The row split overwrites every chip's KV: a prefix another chip snapshotted cannot be resumed after it, and a
+    hit vLLM reports for the split request is recomputed by the split."""
+    prefix = torch.arange(2 * STRIDE) % 500 + 1
+    _prefill_cached(cached, [prefix], slots=[0], start_pos=[0])  # occupied_slots unknown: no split
+    model = cached.model
+    chip0 = model.slots.chip(cached._chip_slot(0))
+    assert model.prefix_cache.find(chip0, STRIDE) is not None
+    model.slots.free(cached._chip_slot(0))  # the request finished
+    lone = list(range(1, 3000))
+    tokens = torch.as_tensor([lone], dtype=torch.int32)
+    cached.prefill_forward(
+        tokens,
+        page_table=None,
+        kv_cache=[],
+        prompt_lens=[len(lone)],
+        start_pos=torch.tensor([128], dtype=torch.int32),
+        empty_slots=[5],
+        occupied_slots=[],
+    )
+    assert len(model.splits) == 1
+    assert list(model.prefix_cache.tokens) == [model.slots.chip(cached._chip_slot(5))]
+    assert all(e is None for e in model.prefix_cache.entries[chip0])
+    assert cached.model.plan_prefix_resume(cached._chip_slot(0), prefix, STRIDE).resume == 0
 
 
 class _Sampling:

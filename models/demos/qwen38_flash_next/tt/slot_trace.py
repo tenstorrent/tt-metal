@@ -29,6 +29,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.demos.qwen38_flash_next.tt.device_memory import dram_line
 from models.demos.qwen38_flash_next.tt.run_config import trace_region_size
 from models.demos.qwen38_flash_next.tt.slots import DECODE_CQ, SlotDecodeInputs
 
@@ -85,7 +86,7 @@ class SlotDecodeTrace:
             out = outputs.greedy()  # 2 values per user and chip, merged on the host
             t1 = t2 = time.perf_counter()
         else:
-            host = model._logits_read(outputs.tensors[0])
+            host = model.decode_logits_read(outputs.tensors[3])  # the step's ROW_MAJOR logits
             t1 = time.perf_counter()
             out = model._logits_compose(host)
             t2 = time.perf_counter()
@@ -238,7 +239,8 @@ class SlotDecodeTrace:
                     model.decode_inputs(tokens, idle, inputs=inputs[w], width=w)
                 for w in widths:
                     warm = model.decode_slots_device(inputs[w])  # compiles every program of the step
-                    model.warm_sampling_candidates(warm[0])  # and the on-demand candidates' (run outside the trace)
+                    # and the on-demand candidates' (run outside the trace)
+                    model.warm_sampling_candidates(warm[0], warm[3])
                     ttnn.synchronize_device(model.mesh)
                     for t in warm:
                         ttnn.deallocate(t)
@@ -264,7 +266,7 @@ class SlotDecodeTrace:
             f"decode traces of QSA widths {list(widths)} captured in {out['seconds']:.1f} s "
             f"({out['compile_seconds']:.1f} s compiling): {sum(out['trace_bytes'].values()) / 2**20:.1f} MiB "
             f"({max(out['trace_bytes'].values()) / 2**20:.1f} MiB the largest), trace region {used / 2**20:.1f} MiB "
-            f"used, {free / 2**20:.1f} MiB free"
+            f"used, {free / 2**20:.1f} MiB free; {dram_line(self.model.mesh)}"
         )
         return out
 

@@ -13,6 +13,11 @@ are the 8 mesh rows, each with up to 4 slots (its columns), so vLLM's global slo
   mesh rows (Qwen38FlashNextModel.prefill_slot_split, each row 1/8 of the prompt) instead of one row. The plugin
   passes the slots other live requests hold (occupied_slots, capability accepts_prefill_occupied_slots); without
   them every prefill takes prefill_slots.
+  With prefix caching (QWEN38_PREFIX_CACHE=1, tt/prefix_cache.py), a request vLLM reports as a hit of start_pos
+  tokens lands on the chip whose KV holds them (vllm-tt-plugin's row-local KV cache) and resumes at the chip's
+  latest GDN / PLE state snapshot at or before start_pos, recomputing the tokens from there; requests that resume at
+  the same position are prefilled together. The row split takes precedence (it recomputes the prompt, and
+  overwrites every chip's KV, so the snapshots of every chip are dropped: Qwen38FlashNextModel.prefill_slot_split).
 - decode_forward: every slot with start_pos >= 0 takes one step at its own position; -1 marks an empty slot. With
   enable_trace (vllm-tt-plugin's trace_mode "all" or "decode_only") the step replays a captured trace
   (tt/slot_trace.py): warmup_model_prefill runs every prefill program variant (Qwen38FlashNextModel.warm_up_prefill)
@@ -33,6 +38,7 @@ the plugin's default of 50 MB is too small).
 """
 
 import os
+from collections import defaultdict
 from pathlib import Path
 
 import torch
@@ -50,6 +56,22 @@ from models.demos.qwen38_flash_next.tt.sparse_moe import fabric2d_router_config
 MESH_SHAPE = (8, 4)
 SAMPLING_REPORT_STEPS = 64  # sampled decode steps between two log lines of the sampling path counts
 LANES, MAX_PER_LANE = MESH_SHAPE  # one lane per mesh row, one slot per chip of the row
+
+# Prefix caching is opt-in until it is validated on the Galaxy: QWEN38_PREFIX_CACHE=1 declares it to vllm-tt-plugin
+# (read when the class is imported, before vLLM checks the capabilities) and gives the model a pool of
+# QWEN38_PREFIX_CACHE_SNAPSHOTS GDN / PLE state snapshots per user (DRAM per chip: the model logs it).
+PREFIX_CACHE = os.environ.get("QWEN38_PREFIX_CACHE") == "1"
+DEFAULT_PREFIX_SNAPSHOTS = 4
+
+
+def prefix_snapshots():
+    """Snapshots per user of the served model: 0 without prefix caching."""
+    if not PREFIX_CACHE:
+        return 0
+    n = int(os.environ.get("QWEN38_PREFIX_CACHE_SNAPSHOTS", DEFAULT_PREFIX_SNAPSHOTS))
+    if n < 1:
+        raise ValueError(f"QWEN38_PREFIX_CACHE_SNAPSHOTS={n}: prefix caching needs at least one snapshot per user")
+    return n
 
 
 def served_max_position(hf_config):
@@ -100,13 +122,15 @@ class Qwen38FlashNextForCausalLM:
 
     # Lane DP (one lane per mesh row) and the model's own RoPE (text only: no M-RoPE deltas, so prefill returns
     # logits only and decode gets no deltas) and sampling (tt/sampling.py; the sampled token's logprob, no top-k
-    # logprobs). Nothing else yet: no vLLM chunked prefill (the model chunks a prompt itself, from position 0), no
-    # async decode or prefix caching (GDN state).
+    # logprobs). Prefix caching with QWEN38_PREFIX_CACHE=1: the KV is per chip (row local), so a hit must land on the
+    # row that computed it. Nothing else yet: no vLLM chunked prefill (the model chunks a prompt itself), no async
+    # decode.
     model_capabilities = {
         "supports_tt_lane_dp": True,
         "supports_chunked_prefill": False,
         "supports_async_decode": False,
-        "supports_prefix_caching": False,
+        "supports_prefix_caching": PREFIX_CACHE,
+        "has_row_local_kv_cache": PREFIX_CACHE,
         "supports_sample_on_device": True,
         "supports_topk_logprobs": False,
         "supports_model_owned_rope_deltas": True,
@@ -156,7 +180,12 @@ class Qwen38FlashNextForCausalLM:
             mesh_device, max_batch_size=1, max_seq_len=model_seq_len(max_seq_len, max_position), hf_config=hf_config
         )
         model = Qwen38FlashNextModel(
-            mesh_device, args, args.checkpoint(), cache_dir=args.weight_cache_path(), slot_users=True
+            mesh_device,
+            args,
+            args.checkpoint(),
+            cache_dir=args.weight_cache_path(),
+            slot_users=True,
+            prefix_snapshots=prefix_snapshots(),
         )
         return cls(model, max_batch_size // tt_data_parallel)
 
@@ -204,12 +233,18 @@ class Qwen38FlashNextForCausalLM:
         **kwargs,
     ):
         """New requests: tokens [k, T] (row i's first prompt_lens[i] tokens are its prompt), empty_slots their vLLM
-        slots, occupied_slots the slots other live requests hold (None: not known) -> [k, 1, vocab] logits of each
-        prompt's last token, in call order; with sampling_params (on-device sampling) the sampled first tokens [k]
-        instead, and (tokens, logprobs [k]) when a request asks for logprobs."""
+        slots, start_pos [k] the tokens of each prompt vLLM has cached (prefix caching; 0: none), occupied_slots the
+        slots other live requests hold (None: not known) -> [k, 1, vocab] logits of each prompt's last token, in call
+        order; with sampling_params (on-device sampling) the sampled first tokens [k] instead, and (tokens, logprobs
+        [k]) when a request asks for logprobs."""
         k = tokens.shape[0]
-        if start_pos is not None and int(torch.as_tensor(start_pos).abs().sum()) != 0:
-            raise ValueError("prefill must start at position 0: chunked prefill and prefix caching are not supported")
+        model = self.model
+        cached = [0] * k if start_pos is None else [int(p) for p in torch.as_tensor(start_pos).reshape(-1)]
+        if any(cached) and getattr(model, "prefix_cache", None) is None:
+            raise ValueError(
+                "prefill must start at position 0: chunked prefill is not supported, and prefix caching needs "
+                "QWEN38_PREFIX_CACHE=1"
+            )
         slots = list(range(k)) if empty_slots is None else [int(s) for s in empty_slots]
         assert len(slots) == k, f"{k} prompts for {len(slots)} slots"
         lengths = [int(n) for n in prompt_lens] if prompt_lens is not None else [tokens.shape[1]] * k
@@ -218,13 +253,34 @@ class Qwen38FlashNextForCausalLM:
         if occupied_slots is not None:
             self._free_released_slots(occupied_slots)
         if self.use_row_split(lengths, occupied_slots):
+            # A full prefill on all mesh rows (the prompt is all there, cached tokens included).
             (cs,) = chip_slots
-            logits = {cs: self.model.prefill_slot_split(cs, prompts[cs])}
-            how = "on all mesh rows (row split)"
+            logits = {cs: model.prefill_slot_split(cs, prompts[cs])}
+            done = f"Prefilled {k} request(s) of {min(lengths)}..{max(lengths)} tokens on all mesh rows (row split) {slots}"
+            if any(cached):
+                done += f"; prefix cache: vLLM cached {sum(cached)} tokens, the row split recomputed them"
         else:
-            logits = self.model.prefill_slots(prompts)
-            how = "into slots"
-        logger.info(f"Prefilled {k} request(s) of {min(lengths)}..{max(lengths)} tokens {how} {slots}")
+            # Prefill passes are shared by the call's users, so requests that resume at the same position go together.
+            groups = defaultdict(dict)
+            for i, cs in enumerate(chip_slots):
+                plan = model.plan_prefix_resume(cs, prompts[cs], cached[i])
+                if plan.cached > plan.held:
+                    logger.warning(
+                        f"vLLM slot {slots[i]}: {plan.cached} cached tokens, the chip's KV holds {plan.held}; recomputing"
+                    )
+                groups[plan.resume][cs] = plan.saves
+            logits = {}
+            for resume in sorted(groups):
+                group = groups[resume]  # {chip slot: its snapshot positions}
+                logits.update(model.prefill_slots({cs: prompts[cs] for cs in group}, start=resume, save_at=group))
+            done = f"Prefilled {k} request(s) of {min(lengths)}..{max(lengths)} tokens into slots {slots}"
+            if any(cached) or len(groups) > 1 or 0 not in groups:
+                resumed = sum(resume * len(group) for resume, group in groups.items())
+                done += (
+                    f"; prefix cache: vLLM cached {sum(cached)} tokens, resumed {resumed}, "
+                    f"recomputed {sum(cached) - resumed} of them"
+                )
+        logger.info(done)
         for s in slots:
             self.sampler.start(s)  # a new request: its seeded generator restarts
         if sampling_params is None:
@@ -359,6 +415,8 @@ class Qwen38FlashNextForCausalLM:
             model.decode_slots(tokens, active)
         finally:
             model.slots.live[:] = False  # the warm-up's pad users, also when it fails
+            if getattr(model, "prefix_cache", None) is not None:  # nothing of the warm-up is a prefix of a request
+                model.prefix_cache.clear()
         self.already_warmed_up_prefill = True
 
     def sample_on_device_mode(self):
