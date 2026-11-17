@@ -42,10 +42,12 @@ from models.demos.blackhole.qwen36.tt.tp_common import tp_mapper
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
 from models.demos.qwen38_flash_next.tt.attention import full_head_tables
 from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecoderLayer
+from models.demos.qwen38_flash_next.tt.device_memory import dram_line, dram_per_chip
 from models.demos.qwen38_flash_next.tt.gdn import gdn_state_dtype
 from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection, expand_streams
 from models.demos.qwen38_flash_next.tt.moe import MoEConfig
 from models.demos.qwen38_flash_next.tt.ngram_embedding import NGramConfig, Qwen38NGramEmbedding
+from models.demos.qwen38_flash_next.tt.prefix_cache import PrefixSnapshotIndex, plan_resume
 from models.demos.qwen38_flash_next.tt.row_split import (
     ROW_ALIGN,
     RowSplitMesh,
@@ -169,6 +171,7 @@ class Qwen38FlashNextModel:
         gdn_decode_fused=None,
         slot_users=False,
         enable_async_tp_reduce=None,
+        prefix_snapshots=0,
     ):
         """checkpoint: Qwen4ExpCheckpoint (lazy safetensors) or StateDictCheckpoint (tests), read through
         .layer(i), .globals() and .ngram_table(). n_layers: the first n decoder layers (all when None).
@@ -182,7 +185,9 @@ class Qwen38FlashNextModel:
         False runs the ttnn op chain instead.
         multicore_router, gdn_decode_fused, enable_async_tp_reduce: None takes the switch of args.run_config
         (tt/run_config.py, which sets args.moe_multicore_router and args.gdn_decode_fused); log_active_config reports
-        what the built model runs."""
+        what the built model runs.
+        prefix_snapshots: with slot_users, prefix caching (tt/prefix_cache.py) with a pool of this many GDN / PLE state
+        snapshots per chip; 0: none."""
         run_config = getattr(args, "run_config", None) or RunConfig.from_env()
         if enable_async_tp_reduce is None:
             enable_async_tp_reduce = run_config.async_tp_reduce
@@ -307,12 +312,30 @@ class Qwen38FlashNextModel:
         self._decode_pack = None  # DecodePack of the decode inputs (decode_pack)
         self._token_pack = None  # DecodePack of the decode inputs that depend on the tokens (token_pack)
         self._row_split = None  # RowSplitMesh, built on the first prefill_row_split
+        # Prefix caching: the snapshot pool is allocated here, before any decode trace is captured.
+        self.prefix_cache = None
+        if prefix_snapshots:
+            assert slot_users, "prefix caching needs slot_users=True"
+            before = dram_per_chip(self.mesh)
+            for layer in self.layers:
+                layer.init_snapshots(prefix_snapshots)
+            self.prefix_cache = PrefixSnapshotIndex(self.rows, self.cols, prefix_snapshots, align=self.prefill_chunk)
+            per_entry = sum(layer.snapshot_bytes() for layer in self.layers) * self.cols
+            after = dram_per_chip(self.mesh)
+            # The estimate next to what the allocator reports (the pool is allocated eagerly, here).
+            measured = f", allocated {(after[0] - before[0]) / 2**20:.0f} MiB" if before and after else ""
+            logger.info(
+                f"Prefix cache: {prefix_snapshots} state snapshots per user, estimated "
+                f"{prefix_snapshots * per_entry / 2**20:.0f} MiB of DRAM per chip{measured}; {dram_line(self.mesh)}"
+            )
 
     def reset_state(self):
         """New sequences on every row: clear the GDN / attention / PLE state of every layer."""
         for layer in self.layers:
             layer.reset_state()
         self.position = 0
+        if self.prefix_cache is not None:
+            self.prefix_cache.clear()
 
     def _check_tokens(self, tokens, what):
         """Host ids must be integers inside the embedding table: ttnn.embedding does not bound-check them."""
@@ -840,6 +863,11 @@ class Qwen38FlashNextModel:
         # Before anything of the prefill runs (begin_slot_split included).
         keys = self.ensure_warm(self._split_programs(steps, n, c))
         programs = self._program_count()
+        index = getattr(self, "prefix_cache", None)
+        if index is not None:
+            # From here the split writes every chip's attention caches (a failed split too): no chip's KV holds what the
+            # index recorded, and a snapshot restored over it would resume on the wrong KV.
+            index.overwritten()
         table.start([slot])
         begun = []
         try:
@@ -858,6 +886,9 @@ class Qwen38FlashNextModel:
             table.free(slot)
             raise errors[0]
         table.position[r, c] = n
+        if index is not None:  # the user's chip holds its prompt (no snapshots: the split saves none)
+            index.commit((r, c), tokens)
+            index.record(0, n)
         self._mark_warm(keys)
         self._check_no_new_programs(programs, "prefill_slot_split")
         return logits
@@ -1001,19 +1032,35 @@ class Qwen38FlashNextModel:
         return logits[:, -1]
 
     # ------------------------------------------------------------------------------------- one user per chip
-    def prefill_slots(self, prompts, all_logits=False):
+    def prefill_slots(self, prompts, all_logits=False, start=0, save_at=None):
         """New users {slot: token ids [L]} (tt/slots.py: slot cols * r + c is chip (r, c)), prefilled together from
-        position 0; every other slot keeps its state. -> {slot: logits [vocab] of its last prompt token}, or with
-        all_logits {slot: logits [L, vocab] of every prompt token} (tests: ~1 MB of host logits per token and user).
-        Their prompts go through the layers in passes of prefill_chunk tokens per user (fewer at the end, a multiple
-        of PREFILL_CHUNK), user c's tokens in segment c of its mesh row; a user drops out after its last token."""
+        position `start`; every other slot keeps its state. -> {slot: logits [vocab] of its last prompt token}, or with
+        all_logits {slot: logits [L - start, vocab] of every prompt token it computes} (tests: ~1 MB of host logits per
+        token and user). Their prompts go through the layers in passes of at most prefill_chunk tokens per user (a
+        multiple of PREFILL_CHUNK, ending at multiples of prefill_chunk), user c's tokens in segment c of its mesh row;
+        a user drops out after its last token.
+
+        Prefix caching (prefix_cache, plan_prefix_resume): start > 0 resumes every prompt at that position from the
+        chip's snapshot there (its KV holds the tokens before it); save_at {slot: {position: kinds}} (ResumePlan.saves;
+        an iterable of positions also does) snapshots a user's state at those positions (passes also end there)."""
         table = self.slots
         assert table is not None, "prefill_slots needs slot_users=True"
         assert prompts, "no prompts"
+        index = getattr(self, "prefix_cache", None)
+        save_at = {
+            s: {int(q): set(ps[q]) if isinstance(ps, dict) else set() for q in ps}
+            for s, ps in (save_at or {}).items()
+            if ps
+        }
+        assert index is not None or (start == 0 and not save_at), "resume / snapshot without prefix_snapshots"
+        align = self.prefill_chunk  # the index's alignment: resumed passes are the passes of a prefill from 0
+        assert start % align == 0, f"resume at {start}, not a multiple of {align}"
         prompts = {s: torch.as_tensor(p, dtype=torch.long).flatten() for s, p in prompts.items()}
         for s, p in prompts.items():
             self._check_tokens(p[None], f"prefill slot {s}")
-            assert 0 < p.numel() < self.args.max_seq_len, f"slot {s}: prompt of {p.numel()} tokens"
+            assert start < p.numel() < self.args.max_seq_len, f"slot {s}: prompt of {p.numel()} tokens from {start}"
+            for q in save_at.get(s, ()):
+                assert start < q <= p.numel() and q % align == 0, f"slot {s}: snapshot at {q}"
         lengths = table.grid({s: p.numel() for s, p in prompts.items()}, 0)
         new = table.grid({s: 1 for s in prompts}, 0).bool()
         attention = [layer.attention for layer in self.layers if not layer.is_linear]
@@ -1021,24 +1068,42 @@ class Qwen38FlashNextModel:
         total = int(lengths.max())
         logits = {}
         every = {s: [] for s in prompts}
-        passes = prefill_passes(total, self.prefill_chunk)
+        passes = self._slot_passes(start, total)
+        # Resumed users take their state from the chip's snapshot at start (entry per slot); the others start over.
+        resume = {}
+        if start:
+            for s, p in prompts.items():
+                chip = table.chip(s)
+                assert index.held(chip, p) >= start, f"slot {s}: the chip's KV does not hold the first {start} tokens"
+                resume[s] = index.find(chip, start)
+                assert resume[s] is not None, f"slot {s}: no snapshot at {start}"
         # Before anything of the prefill runs (restart_users included).
-        keys = self.ensure_warm(self._prefill_programs(passes, lengths, new, all_logits))
+        keys = self.ensure_warm(
+            self._prefill_programs(passes, lengths, new, all_logits, resumed=bool(resume), saves=save_at)
+        )
         programs = self._program_count()
         table.start(prompts)
-        for layer in self.layers:
-            layer.restart_users(new)
+        if index is not None:
+            for s, p in prompts.items():
+                index.begin(table.chip(s), p)
+        if resume:
+            for s in resume:
+                index.use(table.chip(s), start)
+            self._restore_snapshots(resume, {s: p[start - self._ngram_context() : start] for s, p in prompts.items()})
+        else:
+            for layer in self.layers:
+                layer.restart_users(new)
         try:
-            for start, n in passes:
-                valid = (lengths - start).clamp(0, n) * new
-                ends = new & (lengths > start) & (lengths <= start + n)
+            for begin, n in passes:
+                valid = (lengths - begin).clamp(0, n) * new
+                ends = new & (lengths > begin) & (lengths <= begin + n)
                 ids = torch.zeros(self.rows, self.cols, n, dtype=torch.long)
                 for s, p in prompts.items():
                     r, c = table.chip(s)
                     v = int(valid[r, c])
-                    ids[r, c, :v] = p[start : start + v]
-                chunk = PrefillChunk.build(self.mesh, start, n, valid, ends, ratio)
-                cos, sin = self.args.rope_tables.prefill(self.mesh, n, start=start)
+                    ids[r, c, :v] = p[begin : begin + v]
+                chunk = PrefillChunk.build(self.mesh, begin, n, valid, ends, ratio)
+                cos, sin = self.args.rope_tables.prefill(self.mesh, n, start=begin)
                 step = SlotPass("prefill", ids, valid, cos=cos, sin=sin, chunk=chunk)
                 try:
                     h = self._run_slot_layers(step)
@@ -1059,24 +1124,92 @@ class Qwen38FlashNextModel:
                     for r, c in ends.nonzero().tolist():
                         logits[r * self.cols + c] = out[r, c]
                 ttnn.deallocate(h)
+                self._save_snapshots({s: (begin + n, qs[begin + n]) for s, qs in save_at.items() if begin + n in qs})
         finally:
             _free_prefill_caches(attention)
         table.position[new] = lengths[new]
         self._mark_warm(keys)
+        if index is not None:
+            for s, p in prompts.items():
+                index.commit(table.chip(s), p)
+                index.record(start, p.numel() - start)
         self._check_no_new_programs(programs, "prefill_slots")
         if all_logits:
             return {s: torch.cat(parts) for s, parts in every.items()}
         return logits
 
-    def _prefill_programs(self, passes, lengths, new, all_logits):
+    def _slot_passes(self, start, total):
+        """(begin, n) of every prefill pass from `start` (a multiple of prefill_chunk) to `total` tokens: the passes of
+        a prefill from 0 (prefill_passes) from start on, so a resume runs no program variant a prefill from 0 does not.
+        A snapshot position (a multiple of prefill_chunk, or the end) is where a pass ends."""
+        assert start % self.prefill_chunk == 0, f"pass start {start}, not a multiple of {self.prefill_chunk}"
+        return [(begin, n) for begin, n in prefill_passes(total, self.prefill_chunk) if begin >= start]
+
+    def plan_prefix_resume(self, slot, tokens, cached):
+        """Prefix caching: where the prompt `tokens` of the new user in `slot` resumes, of which vLLM has `cached`
+        tokens, and the positions its prefill snapshots (prefix_cache.ResumePlan). Without prefix_snapshots: from 0."""
+        return plan_resume(self.prefix_cache, self.slots.chip(slot), tokens, cached)
+
+    def _ngram_context(self):
+        """Tokens of a PLE n-gram context (ngram_size - 1); 0 without PLE layers."""
+        for layer in self.layers:
+            if layer.ple is not None:
+                return layer.ngram.cfg.ngram_size - 1
+        return 0
+
+    def _by_entry(self, entries):
+        """{slot: pool entry} -> {(column, entry): bool [rows]}: one masked copy per group."""
+        groups = {}
+        for s, e in entries.items():
+            r, c = self.slots.chip(s)
+            groups.setdefault((c, e), torch.zeros(self.rows, dtype=torch.bool))[r] = True
+        return groups
+
+    def _restore_snapshots(self, entries, contexts):
+        """Resumed users {slot: pool entry}: their GDN / PLE state from the snapshot, their n-gram context from the
+        prompt (contexts {slot: the tokens before the resume position})."""
+        for (c, e), rows in self._by_entry(entries).items():
+            for layer in self.layers:
+                layer.restore_snapshot(c, rows, e)
+        for c in range(self.cols):
+            ctx = {}
+            for s, t in contexts.items():
+                r, col = self.slots.chip(s)
+                if col == c:
+                    ctx[r] = t
+            if ctx:
+                for layer in self.layers:
+                    layer.resume_ngram(c, ctx)
+
+    def _save_snapshots(self, at):
+        """Snapshot the users {slot: (position, kinds)} whose prefill just reached that position (an entry of the
+        chip's pool each, prefix_cache)."""
+        if not at:
+            return
+        index = self.prefix_cache
+        chips = {s: self.slots.chip(s) for s in at}
+        entries = {s: index.reserve(chips[s], q) for s, (q, _) in at.items()}
+        for (c, e), rows in self._by_entry(entries).items():
+            for layer in self.layers:
+                layer.save_snapshot(c, rows, e)
+        for s, (q, kinds) in at.items():  # valid only once every layer wrote its state (an exception leaves none)
+            index.complete(chips[s], entries[s], q, kinds)
+
+    def _prefill_programs(self, passes, lengths, new, all_logits, resumed=False, saves=None):
         """Warm keys (ensure_warm) of every program variant a prefill_slots call runs. The per-user ops of the GDN and
         the PLE (state slices and writes of user c, the per-row masks of a chunk of n tokens, the waiting rows' conv
         window) differ by column, chunk length and whether a row of the column waits; the attention, MoE and
         hyper-connections only by n; the QSA indexer by the start too (SlotQSAIndexer.prefill_shape); the logits by n and
-        whether a prompt ends in the pass."""
-        # Restarting a column's PLE clears its users' conv history, which exists only after the column's first prefill
-        # (one tensor per row when the row's users are batched): the first restart runs other programs.
-        keys = {("restart", c, self._ple_history_kept(c)) for c in range(self.cols) if new[:, c].any()}
+        whether a prompt ends in the pass. A resume restores the users' snapshots instead of restarting them; saves
+        {slot: positions}: the snapshot copies."""
+        columns = [c for c in range(self.cols) if new[:, c].any()]
+        if resumed:
+            keys = {("snapshot_restore", c) for c in columns}
+        else:
+            # Restarting a column's PLE clears its users' conv history, which exists only after the column's first
+            # prefill (one tensor per row when the row's users are batched): the first restart runs other programs.
+            keys = {("restart", c, self._ple_history_kept(c)) for c in columns}
+        keys |= {("snapshot_save", self.slots.chip(s)[1]) for s, qs in (saves or {}).items() if qs}
         indexer = self._indexer()
         for start, n in passes:
             valid = (lengths - start).clamp(0, n) * new
@@ -1136,6 +1269,18 @@ class Qwen38FlashNextModel:
                 if v and s in every:
                     every[s].append(out[r, :v])
 
+    def warm_prefix_snapshots(self):
+        """Run the snapshot save / restore programs of every column (prefix caching) with no row selected: no state
+        changes. Part of warm_up_prefill: a variant first run while the decode traces exist fails (ensure_warm)."""
+        if self.prefix_cache is None:
+            return
+        none = torch.zeros(self.rows, dtype=torch.bool)
+        for c in range(self.cols):
+            for layer in self.layers:
+                layer.save_snapshot(c, none, 0)
+                layer.restore_snapshot(c, none, 0)
+        self._mark_warm({(k, c) for c in range(self.cols) for k in ("snapshot_save", "snapshot_restore")})
+
     def ensure_warm(self, shapes):
         """Before running ops of these program variants (prefill_slots: _prefill_programs; decode: {("decode",
         width)}): none of them may be new while a decode trace exists. Compiling and running new programs between trace
@@ -1191,6 +1336,8 @@ class Qwen38FlashNextModel:
         split = self.serving_split_keys()
         if split:  # the row split of a single request (Qwen38FlashNextForCausalLM.use_row_split), into any column
             keys |= set(split) | {("split_slot", c) for c in range(self.cols)}
+        if getattr(self, "prefix_cache", None) is not None:  # prefix caching: a resume restores, a prefill saves
+            keys |= {(k, c) for c in range(self.cols) for k in ("snapshot_restore", "snapshot_save")}
         return keys
 
     def warm_up_prefill(self):
@@ -1199,8 +1346,9 @@ class Qwen38FlashNextModel:
         one pass per length (warm_prefill_calls); the QSA indexer's variants of the later chunks of long prompts: one
         pass of the layers up to the first attention layer per variant (_warm_qsa_pass) instead of the whole prompt.
         Row split (prefill_slot_split, a single request): a one-step split into every column (the slot hooks), then one
-        pass per step variant (_warm_split_step). Runs before any user (it prefills slots and frees them again).
-        -> {"prefill_calls", "qsa_passes", "split_passes", "seconds"}"""
+        pass per step variant (_warm_split_step). Prefix caching: the snapshot save / restore of every column
+        (warm_prefix_snapshots; a resume runs the passes of a prefill from 0, already warm). Runs before any user (it
+        prefills slots and frees them again). -> {"prefill_calls", "qsa_passes", "split_passes", "seconds"}"""
         table = self.slots
         assert table is not None, "warm_up_prefill needs slot_users=True"
         assert not table.live.any(), "warm_up_prefill runs before any user: it prefills dummy prompts into the slots"
@@ -1244,6 +1392,9 @@ class Qwen38FlashNextModel:
                 split_runs += 1
         finally:
             table.live[:] = False  # the dummy users, also when a pass fails
+        if getattr(self, "prefix_cache", None) is not None:
+            self.warm_prefix_snapshots()
+            self.prefix_cache.clear()  # the dummy prompts are no prefix of any request
         missing = self.serving_prefill_keys() - self._warm_shapes
         if missing:
             raise AssertionError(
@@ -1257,7 +1408,7 @@ class Qwen38FlashNextModel:
         }
         logger.info(
             f"prefill warm-up: {out['prefill_calls']} prefills, {runs} QSA chunk variants, {split_runs} row-split "
-            f"variants, {out['seconds']:.1f} s"
+            f"variants, {out['seconds']:.1f} s; {dram_line(getattr(self, 'mesh', None))}"
         )
         return out
 
