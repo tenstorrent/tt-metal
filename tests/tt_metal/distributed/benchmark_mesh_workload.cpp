@@ -18,13 +18,13 @@
 
 #include <sys/resource.h>
 
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/mesh_workload.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <internal/mesh_device.hpp>
 
 #include <algorithm>
@@ -39,14 +39,14 @@
 #include <vector>
 
 #include "benchmark_mesh_device.hpp"
-#include "tt_metal/impl/dispatch/system_memory_manager.hpp"
+#include "tt_metal/impl/dispatch/host_cq.hpp"
 
 namespace {
 
 using namespace tt::tt_metal;
 using namespace tt::tt_metal::distributed;
 
-MeshDevice& mesh_device() { return test::benchmark_mesh_device(); }
+MeshDevice& mesh_device() { return distributed::test::benchmark_mesh_device(); }
 
 // Workloads with the same program layout. target_bytes_per_device sets the runtime args so that one enqueue writes
 // about that many command bytes to each device; 0 uses the shape's runtime_args.
@@ -147,18 +147,25 @@ std::unique_ptr<MeshWorkload> make_workload(
     return workload;
 }
 
-// Command bytes one re-enqueue of the workload writes to the device at the start of the first range.
-uint32_t cmd_bytes_per_device(MeshWorkload& workload, const MeshCoordinateRange& first_range) {
+// Issue queue of the first device this host owns. Every workload covers the whole mesh, so each call writes to it.
+tt::tt_metal::HostCq& measured_cq() {
+    const auto coord = mesh_device().get_view().get_local_mesh_coord_range().start_coord();
+    return tt::tt_metal::host_cq(
+        *tt::tt_metal::internal::get_device(mesh_device(), coord),
+        static_cast<uint8_t>(mesh_device().mesh_command_queue().id()));
+}
+
+// Command bytes one re-enqueue of the workload writes to the measured device.
+uint32_t cmd_bytes_per_device(MeshWorkload& workload) {
     auto& cq = mesh_device().mesh_command_queue();
-    auto& sysmem = tt::tt_metal::internal::get_device(mesh_device(), first_range.start_coord())->sysmem_manager();
-    const auto cq_id = static_cast<uint8_t>(cq.id());
+    auto& measured = measured_cq();
     // The first enqueue also writes the binaries.
     EnqueueMeshWorkload(cq, workload, false);
     Finish(cq);
     for (int attempt = 0; attempt < 3; attempt++) {
-        const uint32_t before = sysmem.get_issue_queue_write_ptr(cq_id);
+        const uint32_t before = measured.issue_queue_write_ptr();
         EnqueueMeshWorkload(cq, workload, false);
-        const uint32_t after = sysmem.get_issue_queue_write_ptr(cq_id);
+        const uint32_t after = measured.issue_queue_write_ptr();
         Finish(cq);
         if (after > before) {
             return after - before;
@@ -177,7 +184,7 @@ uint32_t runtime_args_for_bytes(
     }
     auto bytes_with = [&](uint32_t num_runtime_args) {
         auto workload = make_workload(ranges, num_cbs, num_runtime_args, cores);
-        return cmd_bytes_per_device(*workload, ranges.front());
+        return cmd_bytes_per_device(*workload);
     };
     uint32_t lo = 0;
     uint32_t hi = max_runtime_args;
@@ -256,9 +263,7 @@ void BM_EnqueueMeshWorkload(benchmark::State& state, const WorkloadShape& shape)
     Finish(cq);
 
     // Command bytes written to one device per call; calls where the issue queue wrapped are skipped.
-    auto& sysmem =
-        tt::tt_metal::internal::get_device(mesh_device(), part_ranges.front().front().start_coord())->sysmem_manager();
-    const auto cq_id = static_cast<uint8_t>(cq.id());
+    auto& measured = measured_cq();
     std::vector<double> call_us, bytes_per_device, programs;
     uint32_t next = 0;
     const double cpu_before = process_cpu_seconds();
@@ -270,11 +275,11 @@ void BM_EnqueueMeshWorkload(benchmark::State& state, const WorkloadShape& shape)
             program.set_runtime_id(runtime_id++);
         }
         spin_for_us(shape.gap_us);
-        const uint32_t wptr_before = sysmem.get_issue_queue_write_ptr(cq_id);
+        const uint32_t wptr_before = measured.issue_queue_write_ptr();
         const auto t0 = std::chrono::steady_clock::now();
         EnqueueMeshWorkload(cq, workload, false);
         const auto t1 = std::chrono::steady_clock::now();
-        const uint32_t wptr_after = sysmem.get_issue_queue_write_ptr(cq_id);
+        const uint32_t wptr_after = measured.issue_queue_write_ptr();
         const double seconds = std::chrono::duration<double>(t1 - t0).count();
         state.SetIterationTime(seconds);
         call_us.push_back(seconds * 1e6);
