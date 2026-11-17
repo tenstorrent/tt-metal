@@ -16,6 +16,7 @@
 #endif
 
 #include "hostdevcommon/profiler_common.h"
+#include "tools/profiler/wall_clock_read.hpp"
 #include "internal/risc_attribs.h"
 #include "internal/hw_thread.h"
 
@@ -101,16 +102,28 @@ constexpr int WALL_CLOCK_LOW_INDEX = 0;
 #if defined(ARCH_BLACKHOLE)
 // The wall clock is two 32-bit registers. Reading HIGH then LOW tears when LOW rolls over between the reads: the
 // timestamp comes out ~2^32 cycles early, the host's timestamp sort puts a zone's END before its START and processing
-// fails with "End marker found without a corresponding start marker". Read HIGH / LOW / HIGH and retry on a change.
+// fails with "End marker found without a corresponding start marker". read_split_wall_clock_64 reads HIGH / LOW / HIGH
+// and retries on a change.
+//
+// Registers: WALL_CLOCK_HIGH_INDEX selects RISCV_DEBUG_REG_WALL_CLOCK_1 (+0x1F4), the live high word, not
+// RISCV_DEBUG_REG_WALL_CLOCK_1_AT (+0x1F8 = RISCV_DEBUG_REG_WALL_CLOCK_H), which holds a high word sampled when LOW is
+// read. The debug register block is one per tile, so if that sample is shared by its RISCs (not verified), another
+// RISC's LOW read could replace it between this RISC's LOW and HIGH_AT reads; the live word avoids the question.
+//
+// Hardware assumptions (not stated in the architecture headers in this repo):
+// - The counter is a free-running 64-bit up-counter (AICLK cycles; the host converts with the AICLK frequency) whose
+//   high word increments only when the low word wraps. The retry argument in read_split_wall_clock_64 needs this.
+// - The three loads reach the register block in program order. volatile guarantees the compiler emits all three, in
+//   order, unmerged; the hardware side is that these RISC-V cores issue loads to the uncached register space
+//   (tt_reg_ptr) in order. The existing "read LOW, then HIGH_AT" readers (risc_common.h get_timestamp,
+//   c_tensix_core::read_wall_clock) depend on the same ordering.
+// Evidence (empirical, not a hardware guarantee): 32-chip Blackhole Galaxy device profiles that failed with orphan END
+// markers under the HIGH-then-LOW reader parse with none under this one.
 inline __attribute__((always_inline)) uint64_t blackhole_read_wall_clock_64() {
     volatile tt_reg_ptr uint32_t* clock = reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
-    uint32_t high_before, low, high_after;
-    do {
-        high_before = clock[WALL_CLOCK_HIGH_INDEX];
-        low = clock[WALL_CLOCK_LOW_INDEX];
-        high_after = clock[WALL_CLOCK_HIGH_INDEX];
-    } while (high_before != high_after);
-    return (static_cast<uint64_t>(high_after) << 32) | low;
+    return read_split_wall_clock_64(
+        [clock]() __attribute__((always_inline)) -> uint32_t { return clock[WALL_CLOCK_HIGH_INDEX]; },
+        [clock]() __attribute__((always_inline)) -> uint32_t { return clock[WALL_CLOCK_LOW_INDEX]; });
 }
 #endif
 
