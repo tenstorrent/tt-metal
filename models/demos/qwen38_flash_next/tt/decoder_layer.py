@@ -545,8 +545,14 @@ class Qwen38FlashNextDecoderLayer:
         return out
 
     def _attend_verify(self, x, slots):
-        """A verify pass (VerifyPass): the GDN / attention decode of each input in order, on its token-major rows, the
-        state after each recorded for the rollback -> [1, 1, n * cols, dim]."""
+        """A verify pass (VerifyPass) -> [1, 1, n * cols, dim]: the fused GDN in one call over every input's rows
+        (Qwen38GatedDeltaNet.forward_verify_row: only the conv window and the recurrence go token by token); the
+        attention (and the unfused GDN) as their decode of each input in order, on its token-major rows. The state
+        after each input is recorded for the rollback."""
+        if self.is_linear and self.attention.decode_fused:  # one call: the projections take every input's rows
+            return self.attention.forward_verify_row(
+                x, slots.steps[0].keep, slots.n_tokens, lambda t: slots.record(t, mixer_rollback_states(self))
+            )
         parts = []
         for t, step in enumerate(slots.steps):
             x_t = slots.token_rows(x, t)

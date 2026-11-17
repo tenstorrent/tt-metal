@@ -463,6 +463,92 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
                     for t in (kept, new_part, old_part, old):
                         ttnn.deallocate(t)
 
+    def forward_verify_row(self, x, keep, n, record):
+        """n decode tokens per user in one call (a speculative verify step, tt/spec_verify.py), fused recurrence only:
+        x [1, 1, n * users, dim] token-major (row t * users + u: user u's input t) -> [1, 1, n * users, dim]. The input
+        projection, the beta / g gates, the output norm, gate and projection and the all-reduce take all n * users rows
+        at once (rows a plain step's tile holds as padding); the conv window and the recurrence advance token by token,
+        and record(t) runs after token t (the state after it, for the rollback). keep: as forward_decode_row (the same
+        users take every token)."""
+        assert self.decode_fused, "forward_verify_row needs the fused decode recurrence"
+        tw, Nk, Nv, Dk, Dv = self.tw, self.Nk, self.Nv, self.Dk, self.Dv
+        users = self.n_users
+        rows = n * users
+        assert x.shape[-2] == rows, f"verify rows {x.shape[-2]} for {n} tokens of {users} users"
+        _L1 = ttnn.L1_MEMORY_CONFIG
+        self.B = users
+        self.rec_state, self.conv_states = self._row_rec, self._row_conv
+        held = [ttnn.clone(w) for w in self._row_conv] if keep is not None else None
+        self._keep = keep
+        try:
+            with _fp32_g_gate():
+                x3 = ttnn.reshape(x, (1, rows, x.shape[-1]))
+                qkv, z, a, b = self._project_qkvzab(x3, rows, out_mc=_L1)
+                beta_all = ttnn.sigmoid(b, memory_config=_L1)  # [1, rows, Nv]
+                ttnn.deallocate(b)
+                g_all = ttnn.multiply(tw["neg_exp_A"], qwen36_gdn._softplus_add(a, tw["dt_bias"]), memory_config=_L1)
+                ttnn.deallocate(a)
+                outs = []
+                for t in range(n):
+                    o = self._verify_token(qkv, beta_all, g_all, t)
+                    outs.append(ttnn.reshape(o, (users, Nv, Dv)))
+                    record(t)
+                for t in (qkv, beta_all, g_all):
+                    ttnn.deallocate(t)
+                out_r = ttnn.concat(outs, dim=0, memory_config=_L1)  # [rows, Nv, Dv], token-major
+                for t in outs:
+                    ttnn.deallocate(t)
+            out_n = ttnn.rms_norm(out_r, weight=tw["norm_w"], epsilon=1e-6, memory_config=_L1)  # gated norm (no +1)
+            ttnn.deallocate(out_r)
+            out_f = ttnn.reshape(out_n, (1, rows, self.value_dim_tp))
+            gated = qwen36_gdn._gate_mul(out_f, z, _L1, gate=self.out_gate)
+            ttnn.deallocate(out_n)
+            ttnn.deallocate(z)
+            partial = self._row_proj(gated, tw["out"])
+            ttnn.deallocate(gated)
+            partial = ttnn.reshape(partial, (1, 1, rows, partial.shape[-1]))
+            return tpc.tp_all_reduce(partial, self.mesh, self.tt_ccl, self.args)
+        finally:
+            self._keep = None
+            self.B = 1
+            self.rec_state = self.conv_states = None
+            if held is not None:  # the users that do not take the step keep their window (as forward_decode_row)
+                for w, old in zip(self._row_conv, held):
+                    new_part = ttnn.multiply(w, keep.conv)
+                    old_part = ttnn.multiply(old, keep.conv_hold)
+                    kept = ttnn.add(new_part, old_part)
+                    ttnn.copy(kept, w)
+                    for t in (kept, new_part, old_part, old):
+                        ttnn.deallocate(t)
+
+    def _verify_token(self, qkv, beta_all, g_all, t):
+        """Token t of forward_verify_row: its conv window step and recurrence (forward_decode's, on rows t * users ..)
+        -> o [users, 1, Nv, Dv] fp32; rec_state and the conv window advance in place."""
+        tw, Nk, Nv, Dk, Dv = self.tw, self.Nk, self.Nv, self.Dk, self.Dv
+        B, kd, _L1 = self.n_users, self.key_dim_tp, ttnn.L1_MEMORY_CONFIG
+        lo, hi = t * B, (t + 1) * B
+        st = self.conv_states
+        for j in range(self.K - 1):
+            ttnn.copy(st[j + 1], st[j])
+        qkv_t = ttnn.slice(qkv, (0, lo, 0), (1, hi, self.qkv_dim_tp), memory_config=_L1)
+        ttnn.copy(qkv_t, st[self.K - 1])
+        ttnn.deallocate(qkv_t)
+        conv = ttnn.multiply(st[0], tw["conv_taps"][0], memory_config=_L1)
+        for j in range(1, self.K):
+            conv = ttnn.mac(st[j], tw["conv_taps"][j], conv)
+        conv = ttnn.silu(conv, memory_config=_L1)
+        q = ttnn.reshape(ttnn.slice(conv, (0, 0, 0), (1, B, kd)), (B, Nk, Dk))
+        k = ttnn.reshape(ttnn.slice(conv, (0, 0, kd), (1, B, 2 * kd)), (B, Nk, Dk))
+        v = ttnn.reshape(ttnn.slice(conv, (0, 0, 2 * kd), (1, B, self.qkv_dim_tp)), (B, Nv, Dv))
+        ttnn.deallocate(conv)
+        rf = Nv // Nk
+        q = ttnn.reshape(ttnn.repeat_interleave(q, rf, dim=1), (B, 1, Nv, Dk), memory_config=_L1)
+        k = ttnn.reshape(ttnn.repeat_interleave(k, rf, dim=1), (B, 1, Nv, Dk), memory_config=_L1)
+        v = ttnn.reshape(v, (B, 1, Nv, Dv), memory_config=_L1)
+        beta = ttnn.reshape(ttnn.slice(beta_all, (0, lo, 0), (1, hi, Nv), memory_config=_L1), (B, 1, Nv))
+        g = ttnn.reshape(ttnn.slice(g_all, (0, lo, 0), (1, hi, Nv), memory_config=_L1), (B, 1, Nv))
+        return self._recurrence_decode_fused(q, k, v, beta, g)  # zeroes beta / g of the users that do not take it
+
     def _hold_paused(self, beta, g):
         """beta, g [users, 1, Nv] of a decode step -> zero for the users that do not take it (the recurrence is then
         the identity for them: no decay, no update)."""
