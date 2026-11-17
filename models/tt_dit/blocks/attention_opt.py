@@ -661,7 +661,7 @@ class Attention(Module):
             )
         else:
             assert (
-                not isinstance(sequence_1_length, ttnn.Tensor) and sequence_1_length == spatial.shape[1]
+                not isinstance(sequence_1_length, ttnn.Tensor) and sequence_1_length == q.shape[2]
             ), "sequence_1_length must be an int equal to the sequence length without sequence parallelism"
 
             spatial, sequence_2 = ttnn.transformer.joint_scaled_dot_product_attention(
