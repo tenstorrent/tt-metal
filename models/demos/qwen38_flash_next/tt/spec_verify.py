@@ -14,10 +14,17 @@ KV rows, QSA token keys and pooled blocks past a user's kept position are left s
 before any query reads them (a decode reads up to its own position; a block is pooled again when its last token
 arrives).
 
-ReferenceVerifier runs the k + 1 inputs as k + 1 plain decode steps, keeping a device copy of the state after each,
-and commit() selects every user's state after its kept inputs (an exact per-user select on device, x * 1 + y * 0).
-It is the semantics a one-pass verify step must reproduce, and its test reference; it is no faster than plain decode.
+Two verify steps, one commit (an exact per-user select on device, x * 1 + y * 0, of every user's state after its kept
+inputs):
+- OnePassVerifier: one pass of all k + 1 inputs through the layers (VerifyPass, Qwen38FlashNextModel.verify_slots).
+  The dense blocks (embedding, hyper-connections, MoE, LM head) take every user's k + 1 rows in one call, rows a mesh
+  row's 32-row tiles hold as padding in a plain step; the blocks with per-user state (GDN, attention, PLE) take the
+  inputs in order and keep the state after each.
+- ReferenceVerifier: the k + 1 inputs as k + 1 plain decode steps. The semantics the one-pass step must reproduce,
+  and its test reference; no faster than plain decode.
 """
+
+from dataclasses import dataclass, field
 
 import torch
 
@@ -31,20 +38,76 @@ ROW_USERS_DIM1 = "row_users_dim1"  # [1, users, ...] per chip: the row's users (
 CHIP_USER = "chip_user"  # [1, 1, 1, D] per chip: the chip's own user (QSA running block sum)
 
 
+def mixer_rollback_states(layer):
+    """The layer's GDN or attention state a decode step changes: [(name, tensor, layout)] (live buffers)."""
+    i, att = layer.layer_idx, layer.attention
+    if layer.is_linear:
+        return [(f"layer {i} gdn recurrent", att._row_rec, ROW_USERS_DIM0)] + [
+            (f"layer {i} gdn conv {j}", w, ROW_USERS_DIM1) for j, w in enumerate(att._row_conv)
+        ]
+    return [(f"layer {i} qsa block sum", att.indexer._acc, CHIP_USER)]
+
+
+def ple_rollback_states(layer):
+    """The PLE layer's conv history: [(name, tensor, layout)]; [] for the other layers."""
+    if layer.ple is None:
+        return []
+    return [(f"layer {layer.layer_idx} ple history", layer.ple_history, ROW_USERS_DIM0)]
+
+
 def rollback_states(model):
     """Every device tensor a decode step changes that a dropped input must not leave behind: [(name, tensor, layout)].
     The tensors are the model's live buffers (a decode trace reads them in place): commit() writes into them."""
-    out = []
-    for i, layer in enumerate(model.layers):
-        att = layer.attention
-        if layer.is_linear:
-            out.append((f"layer {i} gdn recurrent", att._row_rec, ROW_USERS_DIM0))
-            out += [(f"layer {i} gdn conv {j}", w, ROW_USERS_DIM1) for j, w in enumerate(att._row_conv)]
-        else:
-            out.append((f"layer {i} qsa block sum", att.indexer._acc, CHIP_USER))
-        if layer.ple is not None:
-            out.append((f"layer {i} ple history", layer.ple_history, ROW_USERS_DIM0))
-    return out
+    return [s for layer in model.layers for s in mixer_rollback_states(layer) + ple_rollback_states(layer)]
+
+
+def ple_contexts(model):
+    """The host n-gram contexts of every PLE layer's users: {(layer index, column): [rows, ngram - 1] copy}."""
+    return {
+        (layer.layer_idx, c): state.token_context.clone()
+        for layer in model.layers
+        if layer.ple is not None
+        for c, state in enumerate(layer.ple_states)
+    }
+
+
+@dataclass
+class VerifyPass:
+    """A one-pass verify step through the layers (Qwen38FlashNextModel.verify_slots). The row residual holds every
+    user's n = k + 1 inputs token-major: row t * cols + c is user c's input t, so input t of the row's users is one
+    slice in the decode layout ([1, 1, cols, W]) and steps[t] is its decode SlotPass (positions p + t: its KV rows,
+    RoPE rows, QSA inputs, n-gram embeddings, which users take it). The per-user state blocks run the inputs in order
+    and record the state after input t in snapshots[t] (t < k: after all n it is the live state)."""
+
+    steps: list  # n SlotPass("decode")
+    ids: torch.Tensor  # int64 [rows, cols * n], token-major
+    snapshots: list = field(default_factory=list)  # n - 1 dicts {state name: device copy}
+    mode: str = "verify"
+    ids_device: object = None
+
+    def __post_init__(self):
+        self.snapshots = [{} for _ in range(len(self.steps) - 1)]
+
+    @property
+    def n_tokens(self):
+        return len(self.steps)
+
+    def token_rows(self, x, t):
+        """Input t's rows of a token-major row tensor [1, 1, n * cols, W] -> [1, 1, cols, W]."""
+        cols = self.ids.shape[1] // self.n_tokens
+        return ttnn.slice(x, (0, 0, t * cols, 0), (1, 1, (t + 1) * cols, x.shape[-1]))
+
+    def record(self, t, states):
+        """The state after input t (rollback_states entries): device copies into snapshots[t]; nothing for the last."""
+        if t < len(self.snapshots):
+            for name, tensor, _ in states:
+                self.snapshots[t][name] = ttnn.clone(tensor)
+
+    def free_snapshots(self):
+        for snap in self.snapshots:
+            for t in snap.values():
+                ttnn.deallocate(t)
+        self.snapshots = []
 
 
 def _mask(mesh, weight, layout, shape, dtype):
@@ -65,8 +128,9 @@ def _mask(mesh, weight, layout, shape, dtype):
     return per_chip_local(mesh, local.contiguous(), dtype)
 
 
-class ReferenceVerifier:
-    """Verify steps of k drafts on a slot-users model (Qwen38FlashNextModel(slot_users=True)), eager."""
+class _Verifier:
+    """Verify steps of k drafts on a slot-users model (Qwen38FlashNextModel(slot_users=True)), eager: verify() runs a
+    step, commit() keeps each user's state after its accepted inputs."""
 
     def __init__(self, model, k):
         assert model.slots is not None, "speculative decoding runs on the one-user-per-chip layout"
@@ -74,14 +138,6 @@ class ReferenceVerifier:
         self.model = model
         self.k = k
         self._pending = None
-
-    def _ple_contexts(self):
-        return {
-            (i, c): state.token_context.clone()
-            for i, layer in enumerate(self.model.layers)
-            if layer.ple is not None
-            for c, state in enumerate(layer.ple_states)
-        }
 
     def verify(self, tokens, active):
         """tokens int [rows, cols, k + 1]: each slot's inputs (its last emitted token, then its drafts); active bool
@@ -94,20 +150,13 @@ class ReferenceVerifier:
         assert tuple(tokens.shape) == (model.rows, model.cols, k + 1), f"inputs {tuple(tokens.shape)}, k={k}"
         start = model.slots.position.clone()
         assert not active.any() or int(start[active].max()) + k < model.args.max_seq_len, "verify past max_seq_len"
-        snapshots, contexts, picks = [], [], []
-        try:
-            for t in range(k + 1):
-                picks.append(torch.as_tensor(model.decode_slots(tokens[..., t], active, greedy=True)))
-                if t < k:  # the state after t + 1 inputs (after all k + 1 it is the live state)
-                    snapshots.append({name: ttnn.clone(s) for name, s, _ in rollback_states(model)})
-                    contexts.append(self._ple_contexts())
-        except Exception:
-            for snap in snapshots:
-                for s in snap.values():
-                    ttnn.deallocate(s)
-            raise
+        picks, snapshots, contexts = self._run(tokens, active)
         self._pending = (start, active, snapshots, contexts)
-        return torch.stack(picks, dim=-1)
+        return picks
+
+    def _run(self, tokens, active):
+        """-> (picks [rows, cols, k + 1], k state snapshots {name: copy}, k host n-gram contexts); positions + k + 1."""
+        raise NotImplementedError
 
     def commit(self, kept):
         """kept int [rows, cols]: inputs each active slot keeps (1 .. k + 1; the host's accept). Every active slot's
@@ -120,7 +169,7 @@ class ReferenceVerifier:
         try:
             assert bool(((kept >= 1) & (kept <= k + 1)).all()), f"kept {kept.tolist()} outside 1..{k + 1}"
             if bool((kept <= k).any()):
-                self._select_states(snapshots, kept)
+                select_states(model, snapshots, kept)
                 for i, c in contexts[0]:
                     state = model.layers[i].ple_states[c]
                     for r in range(model.rows):
@@ -132,26 +181,56 @@ class ReferenceVerifier:
                     ttnn.deallocate(s)
         model.slots.position[active] = start[active] + kept[active]
 
-    def _select_states(self, snapshots, kept):
-        """Each state := the snapshot after the slot's kept inputs (the live state for kept = k + 1), per user."""
-        mesh = self.model.mesh
-        for name, live, layout in rollback_states(self.model):
-            sources = [snap[name] for snap in snapshots] + [live]
-            shape = tuple(live.shape)
-            out = None
-            for j, src in enumerate(sources):
-                weight = (kept == j + 1).float()
-                if not bool(weight.any()):
-                    continue
-                mask = _mask(mesh, weight, layout, shape, live.dtype)
-                part = ttnn.multiply(src, mask)
-                ttnn.deallocate(mask)
-                if out is None:
-                    out = part
-                else:
-                    total = ttnn.add(out, part)
-                    ttnn.deallocate(out)
-                    ttnn.deallocate(part)
-                    out = total
-            ttnn.copy(out, live)  # in place: a decode trace reads the state there
-            ttnn.deallocate(out)
+
+class OnePassVerifier(_Verifier):
+    """Every user's k + 1 inputs in one pass through the layers (Qwen38FlashNextModel.verify_slots)."""
+
+    def _run(self, tokens, active):
+        picks, vpass, contexts = self.model.verify_slots(tokens, active)
+        return picks, vpass.snapshots, contexts
+
+
+class ReferenceVerifier(_Verifier):
+    """The k + 1 inputs as k + 1 plain decode steps (the semantics; the test reference of OnePassVerifier)."""
+
+    def _run(self, tokens, active):
+        model, k = self.model, self.k
+        snapshots, contexts, picks = [], [], []
+        try:
+            for t in range(k + 1):
+                picks.append(torch.as_tensor(model.decode_slots(tokens[..., t], active, greedy=True)))
+                if t < k:  # the state after t + 1 inputs (after all k + 1 it is the live state)
+                    snapshots.append({name: ttnn.clone(s) for name, s, _ in rollback_states(model)})
+                    contexts.append(ple_contexts(model))
+        except Exception:
+            for snap in snapshots:
+                for s in snap.values():
+                    ttnn.deallocate(s)
+            raise
+        return torch.stack(picks, dim=-1), snapshots, contexts
+
+
+def select_states(model, snapshots, kept):
+    """Each rollback state := the snapshot after the slot's kept inputs (the live state for kept = k + 1), per user, in
+    place."""
+    mesh = model.mesh
+    for name, live, layout in rollback_states(model):
+        sources = [snap[name] for snap in snapshots] + [live]
+        shape = tuple(live.shape)
+        out = None
+        for j, src in enumerate(sources):
+            weight = (kept == j + 1).float()
+            if not bool(weight.any()):
+                continue
+            mask = _mask(mesh, weight, layout, shape, live.dtype)
+            part = ttnn.multiply(src, mask)
+            ttnn.deallocate(mask)
+            if out is None:
+                out = part
+            else:
+                total = ttnn.add(out, part)
+                ttnn.deallocate(out)
+                ttnn.deallocate(part)
+                out = total
+        ttnn.copy(out, live)  # in place: a decode trace reads the state there
+        ttnn.deallocate(out)

@@ -73,6 +73,8 @@ from models.demos.qwen38_flash_next.tt.slots import (
 )
 from models.demos.qwen38_flash_next.tt.sparse_moe import Fabric2dBuffers
 from models.demos.qwen38_flash_next.tt.split_trace import SplitStepTrace, trace_split_enabled
+from models.demos.qwen38_flash_next.tt.spec_verify import VerifyPass
+from models.demos.qwen38_flash_next.tt.spec_verify import ple_contexts as spec_ple_contexts
 from models.demos.qwen38_flash_next.tt.tp_async_reduce import TPAsyncReducer
 from models.demos.qwen38_flash_next.tt.weight_mapping import check_weight_coverage
 from models.tt_transformers.tt.ccl import TT_CCL
@@ -538,14 +540,15 @@ class Qwen38FlashNextModel:
         return idx, val, rm
 
     def _greedy_host(self, idx, val):
-        """_greedy_device's candidates -> greedy token ids [rows, cols] (long): per user the highest value over its row's
-        chips, the lowest vocabulary index among equal maxima, so the same ids as torch.argmax of the full logits.
-        Reads back 2 values per user and chip instead of the vocabulary."""
+        """_greedy_device's candidates -> greedy token ids [rows, M] (long; M = the residual's rows per mesh row: cols
+        in a decode step, its users' inputs in a verify step): per row the highest value over its mesh row's chips, the
+        lowest vocabulary index among equal maxima, so the same ids as torch.argmax of the full logits. Reads back 2
+        values per row and chip instead of the vocabulary."""
         cols = self.cols
         compose = ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 3))
-        # [rows, 1, users, chips]: user u of row r, the candidate of the row's chip c (vocab part c)
-        idx_h = ttnn.to_torch(idx, mesh_composer=compose).reshape(self.rows, cols, cols).long()
-        val_h = ttnn.to_torch(val, mesh_composer=compose).reshape(self.rows, cols, cols).float()
+        # [rows, 1, M, chips]: row m of mesh row r, the candidate of the row's chip c (vocab part c)
+        idx_h = ttnn.to_torch(idx, mesh_composer=compose).reshape(self.rows, -1, cols).long()
+        val_h = ttnn.to_torch(val, mesh_composer=compose).reshape(self.rows, -1, cols).float()
         return greedy_merge_host(idx_h, val_h, self.vocab // cols)
 
     def _resolve_greedy_device(self, idx, val):
@@ -2721,6 +2724,65 @@ class Qwen38FlashNextModel:
         ids = self._resolve_greedy_device(idx, val)
         ttnn.copy(ids, inputs.token_ids.tensor)  # the device token feedback: the next step's ids
         return logits, idx, val, logits_rm, ids
+
+    def verify_slots(self, tokens, active):
+        """A one-pass speculative verify step (tt/spec_verify.py): every active slot's n = k + 1 inputs tokens int
+        [rows, cols, n] at its positions p .. p + k, eager -> (greedy picks int64 [rows, cols, n] (pick i follows input
+        i), the VerifyPass (its snapshots: the state after each input but the last), the host n-gram contexts after
+        each input but the last). Every active slot's position advances by n; OnePassVerifier.commit rolls back."""
+        tokens = torch.as_tensor(tokens, dtype=torch.long)
+        active = torch.as_tensor(active, dtype=torch.bool).reshape(self.rows, self.cols)
+        n = tokens.shape[-1]
+        start = self.slots.position.clone()
+        owned, inputs, steps, contexts = [], [], [], []
+        vpass = None
+        try:
+            for t in range(n):  # each input's decode inputs at its position, the n-gram contexts advancing in order
+                positions = torch.where(active, start + t, start)
+                step_in = self.decode_position_inputs(active, positions=positions)
+                step_in = self.decode_token_inputs(tokens[..., t], active, step_in)
+                inputs.append(step_in)
+                if t < n - 1:
+                    contexts.append(spec_ple_contexts(self))
+                ids, rows, cos, sin, qsa, keep, ngram = self._unpack_decode(step_in, owned)
+                steps.append(
+                    SlotPass(
+                        "decode",
+                        tokens[..., t, None],
+                        active.long(),
+                        cos=cos,
+                        sin=sin,
+                        rows=rows,
+                        positions=positions,
+                        active=active,
+                        qsa=qsa,
+                        ids_device=ids,
+                        ngram=ngram or None,
+                        keep=keep,
+                    )
+                )
+            # Token-major rows: mesh row r's row t * cols + c is user c's input t.
+            vpass = VerifyPass(steps, tokens.permute(0, 2, 1).reshape(self.rows, n * self.cols))
+            h = self._run_slot_layers(vpass)
+            logits = self._logits_device(h)
+            ttnn.deallocate(h)
+            idx, val, rm = self._greedy_device(logits)
+            ttnn.deallocate(logits)
+            ttnn.deallocate(rm)
+            picks = self._greedy_host(idx, val)  # [rows, n * cols], token-major
+            ttnn.deallocate(idx)
+            ttnn.deallocate(val)
+        except Exception:
+            if vpass is not None:
+                vpass.free_snapshots()
+            raise
+        finally:
+            for t in owned:
+                ttnn.deallocate(t)
+            for step_in in inputs:
+                step_in.free()
+        self.slots.position[active] += n
+        return picks.reshape(self.rows, n, self.cols).permute(0, 2, 1).contiguous(), vpass, contexts
 
     def _run_slot_layers(self, step, n_layers=None):
         """The row residual of the pass (after the first n_layers layers, default all): user c's tokens in segment c,

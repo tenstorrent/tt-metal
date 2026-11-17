@@ -52,6 +52,7 @@ from models.demos.qwen38_flash_next.tt.qsa_indexer import IndexerConfig
 from models.demos.qwen38_flash_next.tt.row_split import zero_
 from models.demos.qwen38_flash_next.tt.slot_attention import Qwen38SlotAttention
 from models.demos.qwen38_flash_next.tt.slots import per_chip, per_chip_local
+from models.demos.qwen38_flash_next.tt.spec_verify import mixer_rollback_states, ple_rollback_states
 
 # GDN, and gated attention with the QSA indexer (Qwen38Attention).
 SUPPORTED_LAYER_TYPES = ("linear_attention", "indexed_attention")
@@ -442,9 +443,18 @@ class Qwen38FlashNextDecoderLayer:
 
     def _ple_slots(self, h, slots):
         """PLE term of every user's segment, each with its own n-gram context and conv history. Decode: all the row's
-        users in one PLE call (their histories in ple_history); prefill: one user at a time."""
+        users in one PLE call (their histories in ple_history); verify: that per input, in order (VerifyPass);
+        prefill: one user at a time."""
         if slots.mode == "decode":
             return self._ple_decode_users(h, slots)
+        if slots.mode == "verify":
+            parts = []
+            for t, step in enumerate(slots.steps):
+                h_t = slots.token_rows(h, t)
+                parts.append(self._ple_decode_users(h_t, step))
+                ttnn.deallocate(h_t)
+                slots.record(t, ple_rollback_states(self))
+            return self._concat_rows(parts)
         n = slots.n_tokens
         hist = self.ple.cfg.history_len
         parts = []
@@ -528,8 +538,34 @@ class Qwen38FlashNextDecoderLayer:
         ttnn.deallocate(next_history)
         return injection
 
+    def _concat_rows(self, parts):
+        out = ttnn.concat(parts, dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        for t in parts:
+            ttnn.deallocate(t)
+        return out
+
+    def _attend_verify(self, x, slots):
+        """A verify pass (VerifyPass): the GDN / attention decode of each input in order, on its token-major rows, the
+        state after each recorded for the rollback -> [1, 1, n * cols, dim]."""
+        parts = []
+        for t, step in enumerate(slots.steps):
+            x_t = slots.token_rows(x, t)
+            if self.is_linear:
+                y = self.attention.forward_decode_row(x_t, step.keep)
+                y = ttnn.reshape(y, (1, 1, y.shape[-2], y.shape[-1]))
+            else:
+                y = self.attention.forward_decode_slots(
+                    x_t, step.cos, step.sin, step.rows, step.positions, step.active, qsa=step.qsa
+                )
+            ttnn.deallocate(x_t)
+            parts.append(y)
+            slots.record(t, mixer_rollback_states(self))
+        return self._concat_rows(parts)
+
     def _attend_slots(self, x, slots):
         """The block for one user per chip: GDN per user segment, or Qwen38SlotAttention."""
+        if slots.mode == "verify":
+            return self._attend_verify(x, slots)
         if not self.is_linear:
             if slots.mode == "prefill":
                 return self.attention.forward_prefill_slots(x, slots.cos, slots.sin, slots.chunk)
@@ -758,7 +794,7 @@ class Qwen38FlashNextDecoderLayer:
         slots: one user per chip (tt/slots.py SlotPass); the other per-call arguments are then unused.
         split: a row-split prefill step (tt/row_split.py; mode "prefill"): N = the step's tokens per row, each mesh row
         its own part of ONE prompt; ple_input_ids are the rows' token ids and cos / sin the rows' own positions."""
-        assert mode in ("prefill", "decode"), mode
+        assert mode in ("prefill", "decode") or (mode == "verify" and slots is not None), mode
         assert split is None or mode == "prefill", "row-split is a prefill mode"
         # The layer carries the full four-stream residual in and out.
         residual = (1, 1, h.shape[-2], self.args.hc_count * self.args.dim)

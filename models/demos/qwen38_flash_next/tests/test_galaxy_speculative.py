@@ -1,11 +1,15 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Greedy speculative decoding on the Galaxy, one user per chip: the reference verify step (tt/spec_verify.py) and the
-generator loop (Qwen38FlashNextGenerator.generate_speculative), on the bounded random-weight stack of
-test_galaxy_slots (layers 0-3: GDN, GDN + PLE, GDN, attention).
+"""Greedy speculative decoding on the Galaxy, one user per chip: the verify steps (tt/spec_verify.py) and the generator
+loop (Qwen38FlashNextGenerator.generate_speculative), on the bounded random-weight stack of test_galaxy_slots (layers
+0-3: GDN, GDN + PLE, GDN, attention).
 
-- test_speculative_generation_matches_greedy: generate_speculative gives exactly generate()'s tokens, for users of
-  different lengths whose prompts repeat (so prompt lookup drafts, and some drafts are accepted, some not).
+- test_speculative_generation_matches_greedy: generate_speculative gives generate()'s tokens, for users of different
+  lengths whose prompts repeat (so prompt lookup drafts, and some drafts are accepted, some not): exactly on the
+  reference verify step; on the one-pass step the dense blocks see 4 (k + 1) rows per mesh row instead of 4, so a
+  near-tie may round the other way (printed; the step test below compares the two steps directly).
+- test_one_pass_matches_reference: from the same state, the one-pass verify step's picks equal the reference step's,
+  and after the same commit the users' state agrees (PCC).
 - test_rollback_to_every_accept_length: a verify step whose drafts are the true greedy continuation with one wrong
   token at index a keeps a + 1 inputs; the user's state after commit (GDN, PLE history and n-gram context, QSA block
   sum, position) must equal the plain decode's after a + 1 steps, bit for bit, and so must the logits of the plain
@@ -17,15 +21,16 @@ import pytest
 import torch
 
 from models.demos.qwen38_flash_next.sim import ON_SIMULATOR
-from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy
+from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy, pcc
 from models.demos.qwen38_flash_next.tests.test_galaxy_slots import _model, _session_state
 from models.demos.qwen38_flash_next.tt.generator import Qwen38FlashNextGenerator
 from models.demos.qwen38_flash_next.tt.slot_trace import TRACE_REGION_SIZE
-from models.demos.qwen38_flash_next.tt.spec_verify import ReferenceVerifier
+from models.demos.qwen38_flash_next.tt.spec_verify import OnePassVerifier, ReferenceVerifier
 
 K = 3
 NEW_TOKENS = 24
 FOLLOW_STEPS = 6  # plain steps after the rollback, compared bit for bit
+STATE_PCC = 0.9999  # one-pass vs reference state after the same commit (the dense blocks see more rows per call)
 
 
 def _repeating_prompts(vocab, g):
@@ -48,15 +53,62 @@ def _grid(model, gen, per_user, fill, dtype=torch.long, shape=()):
 @parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
 @pytest.mark.timeout(3600)
 @pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
-def test_speculative_generation_matches_greedy(mesh_device):
+@pytest.mark.parametrize("one_pass", [False, True], ids=["reference", "one_pass"])
+def test_speculative_generation_matches_greedy(mesh_device, one_pass):
     model, _, cfg = _model(mesh_device)
     gen = Qwen38FlashNextGenerator(model)
     prompts = _repeating_prompts(min(cfg.vocab_size, 2000), torch.Generator().manual_seed(17))
     plain = gen.generate(prompts, NEW_TOKENS, stop_at_eos=False)
-    spec = gen.generate_speculative(prompts, NEW_TOKENS, K, stop_at_eos=False)
+    spec = gen.generate_speculative(prompts, NEW_TOKENS, K, stop_at_eos=False, one_pass=one_pass)
     print(f"plain: {plain.decode_steps} steps; speculative k={K}: {spec.decode_steps} verify steps")
-    assert torch.equal(spec.tokens, plain.tokens), "speculative tokens differ from greedy"
+    same = (spec.tokens == plain.tokens).all(dim=1)
+    for u in torch.nonzero(~same).flatten().tolist():
+        first = int(torch.nonzero(spec.tokens[u] != plain.tokens[u])[0])
+        print(f"user {u}: first difference at token {first}")
+    if one_pass:
+        assert bool(same.float().mean() >= 2 / 3), "one-pass speculative tokens differ from greedy for most users"
+    else:
+        assert bool(same.all()), "speculative tokens differ from greedy"
     assert spec.decode_steps <= plain.decode_steps
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
+def test_one_pass_matches_reference(mesh_device):
+    model, _, cfg = _model(mesh_device)
+    gen = Qwen38FlashNextGenerator(model)
+    prompts = _repeating_prompts(min(cfg.vocab_size, 2000), torch.Generator().manual_seed(31))
+    users = len(prompts)
+    results = {}
+    for name, verifier_cls in (("reference", ReferenceVerifier), ("one_pass", OnePassVerifier)):
+        first = gen.prefill_forward(prompts).argmax(dim=-1)
+        slots = list(gen.slots)
+        g = torch.Generator().manual_seed(37)  # the same drafts for both: random, so most are rejected at some point
+        drafts = torch.randint(10, min(cfg.vocab_size, 2000), (users, K), generator=g)
+        inputs = torch.cat([first[:, None], drafts], dim=1)
+        active = torch.ones(users, dtype=torch.bool)
+        verifier = verifier_cls(model, K)
+        picks = verifier.verify(
+            _grid(model, gen, inputs, 0, shape=(K + 1,)), _grid(model, gen, active, False, torch.bool)
+        )
+        picks_users = torch.stack([picks[divmod(s, model.cols)] for s in slots])
+        # Keep a different number of inputs per user, so the commit selects different snapshots.
+        kept = torch.tensor([1 + u % (K + 1) for u in range(users)])
+        verifier.commit(_grid(model, gen, kept, 0))
+        results[name] = (picks_users, _session_state(model, slots))
+    ref_picks, ref_state = results["reference"]
+    one_picks, one_state = results["one_pass"]
+    print(f"picks reference {ref_picks.tolist()}\npicks one-pass  {one_picks.tolist()}")
+    assert torch.equal(one_picks, ref_picks), "one-pass picks differ from the reference verify step"
+    for key, ref_value in ref_state.items():
+        value = one_state[key]
+        if ref_value.numel() > 1 and ref_value.float().std() > 0:
+            p = pcc(value.float().flatten(), ref_value.float().flatten())
+            assert p >= STATE_PCC, f"{key}: PCC {p:.6f} < {STATE_PCC}"
+        else:
+            assert torch.allclose(value.float(), ref_value.float()), f"{key} differs"
 
 
 @torch.no_grad()

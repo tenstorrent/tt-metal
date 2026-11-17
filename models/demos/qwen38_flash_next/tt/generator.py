@@ -28,7 +28,7 @@ from models.demos.qwen38_flash_next.tt.row_split import row_split_mode, takes_ro
 from models.demos.qwen38_flash_next.tt.run_config import RunConfig, active_config, log_active_config, with_extra
 from models.demos.qwen38_flash_next.tt.sampling import SlotRequest, TokenSampler, sample_step
 from models.demos.qwen38_flash_next.tt.slot_trace import SlotDecodeTrace
-from models.demos.qwen38_flash_next.tt.spec_verify import ReferenceVerifier
+from models.demos.qwen38_flash_next.tt.spec_verify import OnePassVerifier, ReferenceVerifier
 from models.demos.qwen38_flash_next.tt.speculative import SpeculativeBatch
 
 
@@ -239,11 +239,11 @@ class Qwen38FlashNextGenerator:
         return Generation(torch.stack(out, dim=1), (end >= 0).tolist(), prefill_s, decode_s, len(out) - 1)
 
     @torch.no_grad()
-    def generate_speculative(self, prompts, max_new_tokens, k, stop_at_eos=True):
+    def generate_speculative(self, prompts, max_new_tokens, k, stop_at_eos=True, one_pass=True):
         """Greedy speculative decoding with prompt-lookup drafts (tt/speculative.py), k drafts per user per verify
-        step: the same tokens as generate(), in fewer steps when drafts are accepted. Eager, on the reference verify
-        step (tt/spec_verify.py: k + 1 plain decode steps and a rollback), which checks the semantics, not the speed.
-        -> Generation (decode_steps: verify steps)."""
+        step: generate()'s tokens in fewer steps when drafts are accepted. Eager. one_pass: every user's k + 1 inputs in
+        one pass through the layers (tt/spec_verify.py OnePassVerifier); False: the reference verify step (k + 1 plain
+        decode steps and a rollback), exactly generate()'s tokens. -> Generation (decode_steps: verify steps)."""
         assert max_new_tokens >= 1, f"max_new_tokens={max_new_tokens}"
         assert not self.trace, "generate_speculative: eager decode only (the reference verify step)"
         model = self.model
@@ -257,7 +257,7 @@ class Qwen38FlashNextGenerator:
         done = [int(t) in eos and stop_at_eos or max_new_tokens == 1 for t in first]
         batch = SpeculativeBatch(n, k)
         batch.start([p.tolist() for p in prompts], first.tolist())
-        verifier = ReferenceVerifier(model, k)
+        verifier = (OnePassVerifier if one_pass else ReferenceVerifier)(model, k)
         steps = 0
         t0 = time.perf_counter()
         while not all(done):
