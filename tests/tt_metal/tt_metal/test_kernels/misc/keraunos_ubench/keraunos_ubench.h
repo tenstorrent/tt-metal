@@ -6,7 +6,7 @@
 // (tests/tt_metal/tt_metal/perf_microbenchmark/keraunos/test_keraunos_ubench.cpp).
 //
 // Every offset is relative to a per-core base the host passes as runtime arg 0: a 64-byte-aligned flat offset in CCE
-// SRAM at or above MEM_IERISC_ROUTER_UNRESERVED_BASE, so the Ethernet-link slot and router regions below it stay
+// SRAM at or above MEM_AERISC_UNRESERVED_BASE, so the Ethernet-link slot and router regions below it stay
 // intact. Two cores of one benchmark use the same base, because an Ethernet send lands at the same offset in the
 // link peer's SRAM.
 //
@@ -68,26 +68,6 @@ constexpr uint32_t staging_offset(uint32_t hart) { return kStagingOffset + hart 
 constexpr uint32_t samples_offset(uint32_t hart) { return kSamplesOffset + hart * kSamplesStride; }
 constexpr uint32_t src_offset(uint32_t hart) { return kDataOffset + hart * kDataStride; }
 constexpr uint32_t local_dst_offset(uint32_t hart) { return src_offset(hart) + kDstOffset; }
-
-// ---------------------------------------------------------------------------------------------------------------
-// Keraunos addresses of an HSIO tile's CCE0 SRAM.
-// ---------------------------------------------------------------------------------------------------------------
-
-// Chiplet-local view, which the iDMA takes on both ends (eth_cce_send.h's sram_local_addr()).
-constexpr uint64_t kHsioLocalBase = 0x20000000ULL;
-constexpr uint64_t kHsioCceSramOffset = 0x2800000ULL;
-// Global (package) view, which a CPU load or store to another tile uses (remap entries 6-9, as in
-// KeraunosEmu.EthernetKernelWritesOtherTileSram).
-constexpr uint64_t kHsioGlobalSramBase = 0x1206800000ULL;
-// Default HSIO tile stride; the host takes the descriptor's tile_stride when it has one.
-constexpr uint64_t kDefaultHsioTileStride = 0x4000000ULL;
-
-constexpr uint64_t hsio_local_addr(uint32_t hsio, uint64_t tile_stride, uint32_t offset) {
-    return kHsioLocalBase + hsio * tile_stride + kHsioCceSramOffset + offset;
-}
-constexpr uint64_t hsio_global_addr(uint32_t hsio, uint64_t tile_stride, uint32_t offset) {
-    return kHsioGlobalSramBase + hsio * tile_stride + offset;
-}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Kernel ids, modes and status words.
