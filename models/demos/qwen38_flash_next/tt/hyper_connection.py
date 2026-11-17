@@ -261,13 +261,25 @@ class HyperConnection:
         ttnn.deallocate(xn)
 
         # Sum of the streams accumulated in fp32 (HF takes the mean in fp32), rounded to bf16 once.
-        x = self._stream(gated, 0)
-        for s in range(1, self.hc_count):
-            xs = self._stream(gated, s)
-            x_next = ttnn.add(x, xs, dtype=ttnn.float32)
-            ttnn.deallocate(x)
-            ttnn.deallocate(xs)
-            x = x_next
+        if getattr(self, "balanced_stream_reduce", False) and self.hc_count == 4:
+            # TEN-83: balanced four-stream FP32 reduction.
+            # Reduces serial addition depth from 3 to 2.
+            streams = [self._stream(gated, s) for s in range(4)]
+            left = ttnn.add(streams[0], streams[1], dtype=ttnn.float32)
+            right = ttnn.add(streams[2], streams[3], dtype=ttnn.float32)
+            for stream in streams:
+                ttnn.deallocate(stream)
+            x = ttnn.add(left, right, dtype=ttnn.float32)
+            ttnn.deallocate(left)
+            ttnn.deallocate(right)
+        else:
+            x = self._stream(gated, 0)
+            for s in range(1, self.hc_count):
+                xs = self._stream(gated, s)
+                x_next = ttnn.add(x, xs, dtype=ttnn.float32)
+                ttnn.deallocate(x)
+                ttnn.deallocate(xs)
+                x = x_next
         ttnn.deallocate(gated)
         x_bf16 = ttnn.typecast(x, ttnn.bfloat16)
         ttnn.deallocate(x)

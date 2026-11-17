@@ -422,7 +422,10 @@ class Qwen38MoE:
                 ttnn.bfloat16,
                 memory_config=ttnn.L1_MEMORY_CONFIG,
             )
-            row_major = ttnn.to_layout(bf16, ttnn.ROW_MAJOR_LAYOUT)
+            # TEN-83: avoid a redundant conversion when the router
+            # already supplies ROW_MAJOR logits. The multicore TopK
+            # kernel consumes ROW_MAJOR BF16 input.
+            row_major = bf16 if bf16.layout == ttnn.ROW_MAJOR_LAYOUT else ttnn.to_layout(bf16, ttnn.ROW_MAJOR_LAYOUT)
             indices16 = ttnn.experimental.topk_large_indices(row_major, k=16)
             indices16_tiled = ttnn.to_layout(indices16, ttnn.TILE_LAYOUT)
 
