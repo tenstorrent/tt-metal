@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 import torch
 
 import ttnn
-from models.demos.qwen38_flash_next.tt.slots import per_chip, per_chip_local
+from models.demos.qwen38_flash_next.tt.slots import SlotDecodeInputs, chip_blocks
 
 # How a state tensor lays out the users it holds, for the per-user select masks:
 ROW_USERS_DIM0 = "row_users_dim0"  # [users, ...] per chip: the users of the chip's mesh row (GDN recurrent state,
@@ -71,6 +71,18 @@ def ple_contexts(model):
     }
 
 
+def restore_contexts(model, contexts, kept, k):
+    """Host n-gram contexts: each slot that keeps kept <= k inputs takes its context after them (contexts[kept - 1],
+    ple_contexts after each input but the last)."""
+    if not contexts:
+        return
+    for i, c in contexts[0]:
+        state = model.layers[i].ple_states[c]
+        for r in range(model.rows):
+            if kept[r, c] <= k:
+                state.token_context[r] = contexts[kept[r, c] - 1][(i, c)][r]
+
+
 @dataclass
 class VerifyPass:
     """A one-pass verify step through the layers (Qwen38FlashNextModel.verify_slots). The row residual holds every
@@ -110,22 +122,88 @@ class VerifyPass:
         self.snapshots = []
 
 
-def _mask(mesh, weight, layout, shape, dtype):
-    """Per-user select weight w [rows, cols] (0 / 1) as a per-chip mask for a state of this layout and per-chip shape:
-    the state's shape with its last two dims (and the user dim of a CHIP_USER state) 1, so the multiply broadcasts
-    only over the tile dims."""
+def _mask_shape(layout, shape):
+    """The per-chip shape of a state's select mask: the state's shape with the dims the mask broadcasts over set to 1
+    (the tile dims, and every dim but the user dim of a row-users state)."""
+    if layout == CHIP_USER:
+        return (1,) * len(shape)
+    if layout == ROW_USERS_DIM0:  # [users, *mid, H, W] -> [users, *mid, 1, 1]
+        return (shape[0], *shape[1:-2], 1, 1)
+    assert len(shape) == 3 and shape[0] == 1, f"{layout}: per-chip shape {tuple(shape)}"
+    return (1, shape[1], 1)  # [1, users, W]: the users are the tile rows
+
+
+def mask_host(mesh, weight, layout, shape, dtype):
+    """Per-user select weight w [rows, cols] (0 / 1) as a host mesh tensor (chip (r, c) gets its mask, _mask_shape),
+    for copy_host_to_device_tensor into a fixed mask tensor or to_device."""
     rows, cols = weight.shape
     w = weight.float()
-    if layout == CHIP_USER:
-        return per_chip(mesh, w.reshape(rows, cols, *([1] * (len(shape) - 2))), dtype, layout=ttnn.TILE_LAYOUT)
-    row_users = w[:, None, :].expand(rows, cols, cols)  # chip (r, c): the weights of mesh row r's users
-    if layout == ROW_USERS_DIM0:  # [users, *mid, H, W] -> [users, *mid, 1, 1]
-        mid = tuple(shape[1:-2])
-        local = row_users.reshape(rows, cols, cols, *([1] * len(mid)), 1, 1).expand(rows, cols, cols, *mid, 1, 1)
-    else:  # [1, users, W]: the users are the tile rows -> [1, users, 1]
-        assert len(shape) == 3 and shape[0] == 1, f"{layout}: per-chip shape {tuple(shape)}"
-        local = row_users.reshape(rows, cols, 1, cols, 1)
-    return per_chip_local(mesh, local.contiguous(), dtype)
+    local = _mask_shape(layout, shape)
+    if layout == CHIP_USER:  # chip (r, c): its own user
+        values = w.reshape(rows, cols, *local)
+    else:  # chip (r, c): the weights of mesh row r's users, along the user dim
+        row_users = w[:, None, :].expand(rows, cols, cols)
+        user_dim = 0 if layout == ROW_USERS_DIM0 else 1
+        view = [rows, cols] + [1] * len(local)
+        view[2 + user_dim] = cols
+        values = row_users.reshape(view).expand(rows, cols, *local)
+    return ttnn.from_torch(
+        chip_blocks(values.contiguous()),
+        dtype=dtype,
+        layout=ttnn.TILE_LAYOUT,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=(rows, cols), dims=(0, 1)),
+    )
+
+
+class CommitMasks:
+    """The select masks of a commit as fixed device tensors (a traced commit reads them where it was captured): one
+    mask per state group (layout, mask shape, dtype) and source j = 0 .. k (j < k: the snapshot after input j; k: the
+    live state). write(kept) fills them from the host; commit_device reads them."""
+
+    def __init__(self, model, k):
+        self.model, self.k = model, k
+        self.groups = {}  # (layout, mask shape, dtype) -> index
+        for _, live, layout in rollback_states(model):
+            self.groups.setdefault(self.group_key(layout, live), len(self.groups))
+        self.inputs = SlotDecodeInputs()  # the mask tensors, "group.source"
+
+    @staticmethod
+    def group_key(layout, live):
+        return layout, _mask_shape(layout, tuple(live.shape)), live.dtype
+
+    def write(self, kept):
+        """kept int [rows, cols]: inputs each slot keeps (1 .. k + 1)."""
+        mesh = self.model.mesh
+        for (layout, shape, dtype), g in self.groups.items():
+            for j in range(self.k + 1):
+                host = mask_host(mesh, (kept == j + 1).float(), layout, shape, dtype)
+                self.inputs.write(mesh, f"{g}.{j}", host)
+
+    def mask(self, layout, live, j):
+        return self.inputs.tensors[f"{self.groups[self.group_key(layout, live)]}.{j}"]
+
+    def free(self):
+        self.inputs.free()
+
+
+def commit_device(model, snapshots, masks):
+    """Device ops only (a commit trace captures them): each rollback state := sum over sources j of source_j * mask_j
+    (sources: the k snapshots, then the live state), in place. The masks are 0 / 1 with one 1 per user, so the select is
+    exact."""
+    for name, live, layout in rollback_states(model):
+        sources = [snap[name] for snap in snapshots] + [live]
+        out = None
+        for j, src in enumerate(sources):
+            part = ttnn.multiply(src, masks.mask(layout, live, j))
+            if out is None:
+                out = part
+            else:
+                total = ttnn.add(out, part)
+                ttnn.deallocate(out)
+                ttnn.deallocate(part)
+                out = total
+        ttnn.copy(out, live)  # in place: the traces read the state there
+        ttnn.deallocate(out)
 
 
 class _Verifier:
@@ -170,11 +248,7 @@ class _Verifier:
             assert bool(((kept >= 1) & (kept <= k + 1)).all()), f"kept {kept.tolist()} outside 1..{k + 1}"
             if bool((kept <= k).any()):
                 select_states(model, snapshots, kept)
-                for i, c in contexts[0]:
-                    state = model.layers[i].ple_states[c]
-                    for r in range(model.rows):
-                        if kept[r, c] <= k:
-                            state.token_context[r] = contexts[kept[r, c] - 1][(i, c)][r]
+                restore_contexts(model, contexts, kept, k)
         finally:
             for snap in snapshots:
                 for s in snap.values():
@@ -211,26 +285,11 @@ class ReferenceVerifier(_Verifier):
 
 
 def select_states(model, snapshots, kept):
-    """Each rollback state := the snapshot after the slot's kept inputs (the live state for kept = k + 1), per user, in
-    place."""
-    mesh = model.mesh
-    for name, live, layout in rollback_states(model):
-        sources = [snap[name] for snap in snapshots] + [live]
-        shape = tuple(live.shape)
-        out = None
-        for j, src in enumerate(sources):
-            weight = (kept == j + 1).float()
-            if not bool(weight.any()):
-                continue
-            mask = _mask(mesh, weight, layout, shape, live.dtype)
-            part = ttnn.multiply(src, mask)
-            ttnn.deallocate(mask)
-            if out is None:
-                out = part
-            else:
-                total = ttnn.add(out, part)
-                ttnn.deallocate(out)
-                ttnn.deallocate(part)
-                out = total
-        ttnn.copy(out, live)  # in place: a decode trace reads the state there
-        ttnn.deallocate(out)
+    """Eager commit: each rollback state := the snapshot after the slot's kept inputs (the live state for kept = k + 1),
+    per user, in place."""
+    masks = CommitMasks(model, len(snapshots))
+    try:
+        masks.write(kept)
+        commit_device(model, snapshots, masks)
+    finally:
+        masks.free()

@@ -10,6 +10,7 @@ loop (Qwen38FlashNextGenerator.generate_speculative), on the bounded random-weig
   near-tie may round the other way (printed; the step test below compares the two steps directly).
 - test_one_pass_matches_reference: from the same state, the one-pass verify step's picks equal the reference step's,
   and after the same commit the users' state agrees (PCC).
+- test_traced_verify_matches_eager: the traced verify / commit steps give the eager one-pass tokens bit for bit.
 - test_rollback_to_every_accept_length: a verify step whose drafts are the true greedy continuation with one wrong
   token at index a keeps a + 1 inputs; the user's state after commit (GDN, PLE history and n-gram context, QSA block
   sum, position) must equal the plain decode's after a + 1 steps, bit for bit, and so must the logits of the plain
@@ -165,3 +166,27 @@ def test_rollback_to_every_accept_length(mesh_device, accepted):
         logits = gen.decode_forward(follow_in, active=active)
         assert torch.equal(logits[active], expected[active]), f"logits of follow step {step} differ after the rollback"
         follow_in = logits.argmax(dim=-1)
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
+def test_traced_verify_matches_eager(mesh_device):
+    """Traced verify and commit steps (tt/spec_trace.py, captured by the warm-up with spec_tokens = K) give the eager
+    one-pass step's tokens bit for bit (the same ops on fixed tensors), with nothing captured after the warm-up."""
+    model, _, cfg = _model(mesh_device)
+    gen = Qwen38FlashNextGenerator(model)
+    prompts = _repeating_prompts(min(cfg.vocab_size, 2000), torch.Generator().manual_seed(41))
+    eager = gen.generate_speculative(prompts, NEW_TOKENS, K, stop_at_eos=False)
+    gen.trace, gen.spec_tokens = True, K
+    traced = gen.generate_speculative(prompts, NEW_TOKENS, K, stop_at_eos=False)
+    verify = gen._verify_trace
+    print(f"verify replays {verify.replays}, commits {verify.commits}; warm-up {gen.warm_up_report.get('verify')}")
+    assert torch.equal(traced.tokens, eager.tokens), "traced speculative tokens differ from eager"
+    assert traced.decode_steps == eager.decode_steps
+    assert sum(verify.replays.values()) == traced.decode_steps
+    widths = set(verify.traces)
+    gen.generate_speculative(prompts, NEW_TOKENS, K, stop_at_eos=False)  # a second batch: no new capture
+    assert set(verify.traces) == widths
+    gen.release_trace()

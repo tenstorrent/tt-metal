@@ -28,6 +28,7 @@ from models.demos.qwen38_flash_next.tt.row_split import row_split_mode, takes_ro
 from models.demos.qwen38_flash_next.tt.run_config import RunConfig, active_config, log_active_config, with_extra
 from models.demos.qwen38_flash_next.tt.sampling import SlotRequest, TokenSampler, sample_step
 from models.demos.qwen38_flash_next.tt.slot_trace import SlotDecodeTrace
+from models.demos.qwen38_flash_next.tt.spec_trace import SlotVerifyTrace
 from models.demos.qwen38_flash_next.tt.spec_verify import OnePassVerifier, ReferenceVerifier
 from models.demos.qwen38_flash_next.tt.speculative import SpeculativeBatch
 
@@ -72,6 +73,10 @@ class Qwen38FlashNextGenerator:
         self.slots = []  # the slots of the current batch's users (prefill_forward)
         self.trace = False  # decode on captured traces (tt/slot_trace.py)
         self._decode_trace = None
+        # Speculative decoding: drafts per verify step (generate_speculative); with trace, set it before the warm-up,
+        # which then captures the verify traces too (tt/spec_trace.py).
+        self.spec_tokens = 0
+        self._verify_trace = None
         self.warm_up_report = None  # what warm_up did and how long it took
         # The row split of a single long prompt, as the vLLM wrapper takes it (tt/run_config.py, row_split.py).
         run_config = getattr(getattr(model, "args", None), "run_config", None) or RunConfig.from_env()
@@ -113,7 +118,13 @@ class Qwen38FlashNextGenerator:
                 self._decode_trace.prepare_capture_inputs()
 
             report = {"prefill": self.model.warm_up_prefill()}
-            report["decode"] = self._decode_trace.capture_all()
+            if self.spec_tokens:  # compiles the verify steps, then lets the decode trace capture, then captures them
+                self._verify_trace = SlotVerifyTrace(self.model, self.spec_tokens, decode_trace=self._decode_trace)
+                verify = self._verify_trace.capture_all()
+                report["decode"], report["verify"] = verify["decode"], {k: verify[k] for k in ("widths", "seconds")}
+            else:
+                report["decode"] = self._decode_trace.capture_all()
+            # Decode is timed / served from here on: the n-gram table in the page cache first (bounded wait).
             report["ngram_preload"] = self.model.wait_for_ngram_preload()
         except BaseException:
             if self.model.slot_prefill_cache_enabled:
@@ -209,7 +220,11 @@ class Qwen38FlashNextGenerator:
         return out
 
     def release_trace(self):
-        """Free the captured decode traces (they are kept across batches otherwise)."""
+        """Free the captured decode and verify traces (they are kept across batches otherwise)."""
+        if self._verify_trace is not None:
+            self._verify_trace.release()
+            self._verify_trace = None
+            self.model.verify_trace = None
         if self._decode_trace is not None:
             self._decode_trace.release()
             self._decode_trace = None
@@ -241,11 +256,14 @@ class Qwen38FlashNextGenerator:
     @torch.no_grad()
     def generate_speculative(self, prompts, max_new_tokens, k, stop_at_eos=True, one_pass=True):
         """Greedy speculative decoding with prompt-lookup drafts (tt/speculative.py), k drafts per user per verify
-        step: generate()'s tokens in fewer steps when drafts are accepted. Eager. one_pass: every user's k + 1 inputs in
-        one pass through the layers (tt/spec_verify.py OnePassVerifier); False: the reference verify step (k + 1 plain
-        decode steps and a rollback), exactly generate()'s tokens. -> Generation (decode_steps: verify steps)."""
+        step: generate()'s tokens in fewer steps when drafts are accepted. one_pass: every user's k + 1 inputs in one
+        pass through the layers (tt/spec_verify.py OnePassVerifier; traced with self.trace: tt/spec_trace.py, which
+        needs spec_tokens = k before the warm-up); False: the reference verify step (k + 1 plain decode steps and a
+        rollback, eager), exactly generate()'s tokens. -> Generation (decode_steps: verify steps)."""
         assert max_new_tokens >= 1, f"max_new_tokens={max_new_tokens}"
-        assert not self.trace, "generate_speculative: eager decode only (the reference verify step)"
+        if self.trace:
+            assert one_pass, "the reference verify step runs eager only"
+            assert self.spec_tokens == k, f"traced verify steps of k={k}: set spec_tokens = {k} before the warm-up"
         model = self.model
         eos = set(self.eos_token_ids)
         prompts = [torch.as_tensor(p, dtype=torch.long).flatten() for p in prompts]
@@ -257,7 +275,10 @@ class Qwen38FlashNextGenerator:
         done = [int(t) in eos and stop_at_eos or max_new_tokens == 1 for t in first]
         batch = SpeculativeBatch(n, k)
         batch.start([p.tolist() for p in prompts], first.tolist())
-        verifier = (OnePassVerifier if one_pass else ReferenceVerifier)(model, k)
+        if self.trace:
+            verifier = self._verify_trace  # the warm-up (in prefill_forward) captured it
+        else:
+            verifier = (OnePassVerifier if one_pass else ReferenceVerifier)(model, k)
         steps = 0
         t0 = time.perf_counter()
         while not all(done):

@@ -1,0 +1,205 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Traced verify steps of greedy speculative decoding, one user per chip (tt/spec_verify.py has the steps).
+
+As the plain decode (tt/slot_trace.py), one verify trace per QSA width: a step replays the trace of the width its
+users' last inputs (positions p + k) need, a width that also serves its earlier inputs. Before a replay the step's
+k + 1 input sets (Qwen38FlashNextModel.verify_inputs) are written from the host into the trace's fixed input tensors.
+The trace's state snapshots (the state after each input but the last) are its outputs, at fixed addresses. After the
+host accepts, a commit trace of the same width selects every user's state from them (spec_verify.commit_device) with
+the commit masks (fixed inputs, spec_verify.CommitMasks); a step where every user keeps all its inputs needs none.
+
+No program may compile once a trace exists (Qwen38FlashNextModel.ensure_warm). capture_all therefore compiles the
+verify and commit steps of every width untraced first (every slot inactive, so no state moves; it is still saved and
+restored), then lets the plain decode trace, if any, compile and capture its widths (SlotDecodeTrace.capture_all), and
+only then captures the verify and commit traces. A capture that fails releases what the call captured.
+"""
+
+import time
+
+import torch
+from loguru import logger
+
+import ttnn
+from models.demos.qwen38_flash_next.tt.slots import DECODE_CQ, SlotDecodeInputs
+from models.demos.qwen38_flash_next.tt.spec_verify import CommitMasks, commit_device, restore_contexts
+
+
+class SlotVerifyTrace:
+    """Verify steps of k drafts on captured traces: verify() then commit(), as spec_verify.OnePassVerifier."""
+
+    def __init__(self, model, k, decode_trace=None):
+        assert model.slots is not None, "a traced verify step needs slot_users=True"
+        assert k >= 1, f"k={k}"
+        self.model, self.k = model, k
+        self.decode_trace = decode_trace  # tt/slot_trace.py SlotDecodeTrace, captured by capture_all after compiling
+        self.traces = {}  # QSA width -> {"verify", "commit": trace ids, "inputs", "outputs": (idx, val), "vpass"}
+        self.masks = None  # CommitMasks, shared by every width's commit trace
+        self.replays = {}  # QSA width -> verify steps replayed
+        self.commits = 0  # commit traces replayed
+        self._pending = None
+        model.verify_trace = self
+
+    def width(self, active, positions=None):
+        """The QSA width of a verify step from these positions (default now): its last inputs' (p + k)."""
+        model = self.model
+        start = model.slots.position if positions is None else positions
+        return model.decode_width(active, torch.where(active, start + self.k, start))
+
+    def verify(self, tokens, active):
+        """As spec_verify.OnePassVerifier.verify, on the trace of the step's QSA width -> picks int64
+        [rows, cols, k + 1]."""
+        model, k = self.model, self.k
+        assert self._pending is None, "verify: commit the previous step first"
+        active = torch.as_tensor(active, dtype=torch.bool).reshape(model.rows, model.cols)
+        assert not (active & ~model.slots.live).any(), "verify of a slot without a user"
+        start = model.slots.position.clone()
+        assert not active.any() or int(start[active].max()) + k < model.args.max_seq_len, "verify past max_seq_len"
+        width = self.width(active)
+        if width not in self.traces:
+            self.capture_all()
+        entry = self.traces[width]
+        contexts = model.verify_inputs(tokens, active, entry["inputs"], width=width)
+        ttnn.execute_trace(model.mesh, entry["verify"], cq_id=DECODE_CQ, blocking=False)
+        ttnn.event_synchronize(ttnn.record_event(model.mesh, DECODE_CQ))
+        picks = model.verify_picks(*entry["outputs"])
+        model.slots.position[active] += k + 1
+        self.replays[width] = self.replays.get(width, 0) + 1
+        self._pending = (width, start, active, contexts)
+        return picks
+
+    def commit(self, kept):
+        """As spec_verify.OnePassVerifier.commit: the commit trace of the step's width, when a user drops inputs."""
+        model, k = self.model, self.k
+        assert self._pending is not None, "commit without a verify step"
+        width, start, active, contexts = self._pending
+        self._pending = None
+        kept = torch.where(active, torch.as_tensor(kept, dtype=torch.long), k + 1)
+        assert bool(((kept >= 1) & (kept <= k + 1)).all()), f"kept {kept.tolist()} outside 1..{k + 1}"
+        if bool((kept <= k).any()):
+            self.masks.write(kept)
+            ttnn.execute_trace(model.mesh, self.traces[width]["commit"], cq_id=DECODE_CQ, blocking=False)
+            ttnn.event_synchronize(ttnn.record_event(model.mesh, DECODE_CQ))
+            restore_contexts(model, contexts, kept, k)
+            self.commits += 1
+        model.slots.position[active] = start[active] + kept[active]
+
+    def capture_all(self):
+        """Capture the verify and commit traces of every QSA width (Qwen38FlashNextModel.decode_widths) not captured
+        yet, and the plain decode trace's (decode_trace) after compiling. -> {"widths", "seconds", "decode"}"""
+        model, k = self.model, self.k
+        widths = [w for w in model.decode_widths() if w not in self.traces]
+        if not widths:
+            return {"widths": [], "seconds": 0.0, "decode": None}
+        t0 = time.perf_counter()
+        # Fails before anything runs when a variant is new while traces exist: it would compile among them.
+        keys = model.ensure_warm({("verify", k, w) for w in widths})
+        idle = torch.zeros(model.rows, model.cols, dtype=torch.bool)
+        tokens = torch.zeros(model.rows, model.cols, k + 1, dtype=torch.long)
+        inputs = {w: [SlotDecodeInputs() for _ in range(k + 1)] for w in widths}
+        if self.masks is None:
+            self.masks = CommitMasks(model, k)
+            self.masks.write(torch.full((model.rows, model.cols), k + 1, dtype=torch.long))  # allocates them
+        captured = []
+        try:
+            saved = self._save_state()
+            try:
+                for w in widths:  # allocates every width's inputs (a replay writes into them: no program)
+                    model.verify_inputs(tokens, idle, inputs[w], width=w)
+                for w in widths:  # compiles every program of the verify and commit steps
+                    idx, val, vpass = model.verify_slots_device(inputs[w])
+                    commit_device(model, vpass.snapshots, self.masks)
+                    ttnn.synchronize_device(model.mesh)
+                    vpass.free_snapshots()
+                    ttnn.deallocate(idx)
+                    ttnn.deallocate(val)
+            finally:
+                self._restore_state(saved)
+            model._mark_warm(keys)
+            decode = self.decode_trace.capture_all() if self.decode_trace is not None else None
+            for w in widths:
+                captured.append(w)
+                self.traces[w] = self._capture_one(w, inputs[w])
+        except BaseException:
+            for w in captured:
+                self._release_entry(self.traces.pop(w, None))
+            for w in widths:
+                if w not in self.traces:
+                    for step_in in inputs[w]:
+                        step_in.free()
+            raise
+        seconds = time.perf_counter() - t0
+        logger.info(f"verify traces (k={k}) of QSA widths {widths} captured in {seconds:.1f} s")
+        return {"widths": widths, "seconds": seconds, "decode": decode}
+
+    def _capture_one(self, width, inputs):
+        """The verify trace of this width on its inputs, then its commit trace on the verify trace's snapshots."""
+        model = self.model
+        entry = {"inputs": inputs, "verify": None, "commit": None, "outputs": None, "vpass": None}
+        try:
+            entry["verify"] = ttnn.begin_trace_capture(model.mesh, cq_id=DECODE_CQ)
+            try:
+                idx, val, vpass = model.verify_slots_device(inputs)
+                entry["outputs"], entry["vpass"] = (idx, val), vpass
+            finally:
+                ttnn.end_trace_capture(model.mesh, entry["verify"], cq_id=DECODE_CQ)
+            entry["commit"] = ttnn.begin_trace_capture(model.mesh, cq_id=DECODE_CQ)
+            try:
+                commit_device(model, entry["vpass"].snapshots, self.masks)
+            finally:
+                ttnn.end_trace_capture(model.mesh, entry["commit"], cq_id=DECODE_CQ)
+        except BaseException:
+            entry["inputs"] = []  # the caller frees them
+            self._release_entry(entry)
+            raise
+        return entry
+
+    def _release_entry(self, entry):
+        if entry is None:
+            return
+        for name in ("verify", "commit"):
+            if entry.get(name) is not None:
+                try:
+                    ttnn.release_trace(self.model.mesh, entry[name])
+                except Exception as err:  # noqa: BLE001 - logged; the original error propagates
+                    logger.error(f"releasing a {name} trace failed: {err!r}")
+        for t in entry.get("outputs") or ():
+            ttnn.deallocate(t)
+        if entry.get("vpass") is not None:
+            entry["vpass"].free_snapshots()
+        for step_in in entry.get("inputs") or ():
+            step_in.free()
+
+    def _save_state(self):
+        """Copies of the state an all-inactive step may still touch: GDN state, PLE conv history, n-gram contexts, QSA
+        running block sums."""
+        saved = []
+        for layer in self.model.layers:
+            if layer.is_linear:
+                saved += [(t, ttnn.clone(t)) for t in layer.attention.state_buffers()]
+            else:
+                acc = layer.attention.indexer._acc
+                saved.append((acc, ttnn.clone(acc)))
+            if layer.ple is not None:
+                saved.append((layer.ple_history, ttnn.clone(layer.ple_history)))
+                saved += [(state, state.token_context.clone()) for state in layer.ple_states]
+        return saved
+
+    @staticmethod
+    def _restore_state(saved):
+        for target, copy in saved:
+            if isinstance(copy, torch.Tensor):
+                target.token_context = copy
+            else:
+                ttnn.copy(copy, target)
+                ttnn.deallocate(copy)
+
+    def release(self):
+        """Free every verify / commit trace and their inputs, outputs and snapshots (teardown)."""
+        for entry in self.traces.values():
+            self._release_entry(entry)
+        self.traces = {}
+        if self.masks is not None:
+            self.masks.free()
+            self.masks = None
+        self._pending = None

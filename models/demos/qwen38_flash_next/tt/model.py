@@ -412,6 +412,7 @@ class Qwen38FlashNextModel:
         # Traced decode (tt/slot_trace.py): the program variants run so far (ensure_warm), and the decode traces, while
         # which no variant that has never run may run.
         self.decode_trace = None
+        self.verify_trace = None  # spec_trace.SlotVerifyTrace: the speculative verify steps' traces
         self._warm_shapes = set()
         # A decode step looks its RoPE rows up in this table on device (decode_slots_device). Allocated here: a tensor
         # allocated after a trace capture may sit where the trace keeps its temporaries.
@@ -2188,17 +2189,28 @@ class Qwen38FlashNextModel:
     def _traces_exist(self):
         """Whether any captured trace exists (decode: slot_trace.py; split steps: split_trace.py; slot prefill passes:
         slot_prefill_trace.py)."""
-        return any(t is not None and t.traces for t in self._trace_sets()) or self._has_slot_prefill_trace()
+        traced = (*self._trace_sets(), *self._verify_trace_sets())
+        return any(t is not None and t.traces for t in traced) or self._has_slot_prefill_trace()
 
     def _trace_sets(self):
         return tuple(getattr(self, name, None) for name in ("decode_trace", "split_trace"))
 
+    def _verify_trace_sets(self):
+        """The speculative verify traces (spec_trace.SlotVerifyTrace), kept apart from _trace_sets: those are decode
+        then the prefill traces, and callers release the prefill ones by slicing it."""
+        return (getattr(self, "verify_trace", None),)
+
     def _release_traces(self):
         """Release every captured trace (decode, split steps, slot prefill passes)."""
-        for t in self._trace_sets():
+        for t in (*self._trace_sets(), *self._verify_trace_sets()):
             if t is not None:
                 t.release()
         self.release_slot_prefill_trace_cache()
+
+    def traces_exist(self):
+        """Whether any trace is captured (decode, split step, slot prefill, speculative verify): from then on no new
+        program variant may run (ensure_warm)."""
+        return self._traces_exist()
 
     def _mark_warm(self, shapes):
         """Record program variants after successful execution."""
@@ -2725,64 +2737,105 @@ class Qwen38FlashNextModel:
         ttnn.copy(ids, inputs.token_ids.tensor)  # the device token feedback: the next step's ids
         return logits, idx, val, logits_rm, ids
 
-    def verify_slots(self, tokens, active):
-        """A one-pass speculative verify step (tt/spec_verify.py): every active slot's n = k + 1 inputs tokens int
-        [rows, cols, n] at its positions p .. p + k, eager -> (greedy picks int64 [rows, cols, n] (pick i follows input
-        i), the VerifyPass (its snapshots: the state after each input but the last), the host n-gram contexts after
-        each input but the last). Every active slot's position advances by n; OnePassVerifier.commit rolls back."""
+    def verify_inputs(self, tokens, active, inputs, width=None):
+        """The host part of a verify step (tt/spec_verify.py): input t of every active slot (tokens int [rows, cols, n])
+        at its position p + t, written into inputs[t] (n SlotDecodeInputs: new tensors, or a traced verify step's fixed
+        ones) as decode_inputs would; the n-gram contexts advance through the n inputs in order. width: the QSA block
+        columns of every input (a verify trace's; default: each input's own) -> the host n-gram contexts after each
+        input but the last (spec_verify.ple_contexts)."""
         tokens = torch.as_tensor(tokens, dtype=torch.long)
         active = torch.as_tensor(active, dtype=torch.bool).reshape(self.rows, self.cols)
         n = tokens.shape[-1]
-        start = self.slots.position.clone()
-        owned, inputs, steps, contexts = [], [], [], []
-        vpass = None
+        assert len(inputs) == n, f"{len(inputs)} input sets for {n} inputs per slot"
+        start = self.slots.position
+        contexts = []
+        for t in range(n):
+            positions = torch.where(active, start + t, start)
+            self.decode_position_inputs(active, inputs=inputs[t], width=width, positions=positions)
+            self.decode_token_inputs(tokens[..., t], active, inputs[t])
+            if t < n - 1:
+                contexts.append(spec_ple_contexts(self))
+        return contexts
+
+    def verify_slots_device(self, inputs):
+        """A one-pass verify step on device from its inputs (verify_inputs): every slot's n inputs through the layers at
+        once (VerifyPass) -> (each chip's greedy candidate index / value per row of its mesh row, rows token-major
+        (_greedy_device), the VerifyPass with its state snapshots). Device ops only, the same for a given QSA width: a
+        verify trace captures them, the unpacking of the inputs and the snapshots included."""
+        owned, steps = [], []
         try:
-            for t in range(n):  # each input's decode inputs at its position, the n-gram contexts advancing in order
-                positions = torch.where(active, start + t, start)
-                step_in = self.decode_position_inputs(active, positions=positions)
-                step_in = self.decode_token_inputs(tokens[..., t], active, step_in)
-                inputs.append(step_in)
-                if t < n - 1:
-                    contexts.append(spec_ple_contexts(self))
+            for step_in in inputs:
                 ids, rows, cos, sin, qsa, keep, ngram = self._unpack_decode(step_in, owned)
                 steps.append(
                     SlotPass(
                         "decode",
-                        tokens[..., t, None],
-                        active.long(),
+                        step_in.tokens[..., None],
+                        step_in.active.long(),
                         cos=cos,
                         sin=sin,
                         rows=rows,
-                        positions=positions,
-                        active=active,
+                        positions=step_in.positions,
+                        active=step_in.active,
                         qsa=qsa,
                         ids_device=ids,
                         ngram=ngram or None,
                         keep=keep,
                     )
                 )
-            # Token-major rows: mesh row r's row t * cols + c is user c's input t.
-            vpass = VerifyPass(steps, tokens.permute(0, 2, 1).reshape(self.rows, n * self.cols))
-            h = self._run_slot_layers(vpass)
-            logits = self._logits_device(h)
-            ttnn.deallocate(h)
-            idx, val, rm = self._greedy_device(logits)
-            ttnn.deallocate(logits)
-            ttnn.deallocate(rm)
-            picks = self._greedy_host(idx, val)  # [rows, n * cols], token-major
-            ttnn.deallocate(idx)
-            ttnn.deallocate(val)
-        except Exception:
-            if vpass is not None:
+            n = len(inputs)
+            # Token-major rows: mesh row r's row t * cols + c is user c's input t (the ids feed the host embedding
+            # path only when the inputs carry no device ids).
+            ids = torch.stack([step_in.tokens for step_in in inputs], dim=1).reshape(self.rows, n * self.cols)
+            vpass = VerifyPass(steps, ids, ids_device=self._verify_ids(steps))
+            try:
+                h = self._run_slot_layers(vpass)
+                logits = self._logits_device(h)
+                ttnn.deallocate(h)
+                idx, val, rm = self._greedy_device(logits)
+                ttnn.deallocate(logits)
+                ttnn.deallocate(rm)
+            except Exception:
                 vpass.free_snapshots()
-            raise
+                raise
         finally:
             for t in owned:
                 ttnn.deallocate(t)
+        return idx, val, vpass
+
+    def _verify_ids(self, steps):
+        """The verify pass's token ids on device, token-major ([1, n * cols] per mesh row as _embed takes them): the
+        inputs' device ids side by side."""
+        ids = [step.ids_device for step in steps]
+        if any(t is None for t in ids):
+            return None
+        return ttnn.concat(ids, dim=-1)
+
+    def verify_picks(self, idx, val):
+        """verify_slots_device's greedy candidates -> picks int64 [rows, cols, n] (pick i follows input i)."""
+        picks = self._greedy_host(idx, val)  # [rows, n * cols], token-major
+        n = picks.shape[1] // self.cols
+        return picks.reshape(self.rows, n, self.cols).permute(0, 2, 1).contiguous()
+
+    def verify_slots(self, tokens, active):
+        """A one-pass speculative verify step, eager: verify_inputs, verify_slots_device, verify_picks -> (greedy picks
+        int64 [rows, cols, n], the VerifyPass (its snapshots: the state after each input but the last), the host
+        n-gram contexts after each input but the last). Every active slot's position advances by n;
+        spec_verify.OnePassVerifier.commit rolls back."""
+        tokens = torch.as_tensor(tokens, dtype=torch.long)
+        active = torch.as_tensor(active, dtype=torch.bool).reshape(self.rows, self.cols)
+        n = tokens.shape[-1]
+        inputs = [SlotDecodeInputs() for _ in range(n)]
+        try:
+            contexts = self.verify_inputs(tokens, active, inputs)
+            idx, val, vpass = self.verify_slots_device(inputs)
+            picks = self.verify_picks(idx, val)
+            ttnn.deallocate(idx)
+            ttnn.deallocate(val)
+        finally:
             for step_in in inputs:
                 step_in.free()
         self.slots.position[active] += n
-        return picks.reshape(self.rows, n, self.cols).permute(0, 2, 1).contiguous(), vpass, contexts
+        return picks, vpass, contexts
 
     def _run_slot_layers(self, step, n_layers=None):
         """The row residual of the pass (after the first n_layers layers, default all): user c's tokens in segment c,
