@@ -28,6 +28,8 @@ from models.demos.qwen38_flash_next.tt.row_split import row_split_mode, takes_ro
 from models.demos.qwen38_flash_next.tt.run_config import RunConfig, active_config, log_active_config, with_extra
 from models.demos.qwen38_flash_next.tt.sampling import SlotRequest, TokenSampler, sample_step
 from models.demos.qwen38_flash_next.tt.slot_trace import SlotDecodeTrace
+from models.demos.qwen38_flash_next.tt.spec_verify import ReferenceVerifier
+from models.demos.qwen38_flash_next.tt.speculative import SpeculativeBatch
 
 
 def user_slots(n_users, rows, cols):
@@ -41,7 +43,7 @@ class Generation(NamedTuple):
     finished: list  # [batch] whether the user reached an EOS
     prefill_s: float
     decode_s: float
-    decode_steps: int  # n - 1: the prefill produces the first token
+    decode_steps: int  # plain decode: n - 1 (the prefill produces the first token); speculative: verify steps
 
     def row(self, i):
         """User i's generated ids up to (excluding) its EOS."""
@@ -235,3 +237,54 @@ class Qwen38FlashNextGenerator:
             next_tokens = self.decode_forward(next_tokens, active=end < 0, greedy=True)  # picked on device
         decode_s = time.perf_counter() - t0
         return Generation(torch.stack(out, dim=1), (end >= 0).tolist(), prefill_s, decode_s, len(out) - 1)
+
+    @torch.no_grad()
+    def generate_speculative(self, prompts, max_new_tokens, k, stop_at_eos=True):
+        """Greedy speculative decoding with prompt-lookup drafts (tt/speculative.py), k drafts per user per verify
+        step: the same tokens as generate(), in fewer steps when drafts are accepted. Eager, on the reference verify
+        step (tt/spec_verify.py: k + 1 plain decode steps and a rollback), which checks the semantics, not the speed.
+        -> Generation (decode_steps: verify steps)."""
+        assert max_new_tokens >= 1, f"max_new_tokens={max_new_tokens}"
+        assert not self.trace, "generate_speculative: eager decode only (the reference verify step)"
+        model = self.model
+        eos = set(self.eos_token_ids)
+        prompts = [torch.as_tensor(p, dtype=torch.long).flatten() for p in prompts]
+        t0 = time.perf_counter()
+        first = self.prefill_forward(prompts).argmax(dim=-1)
+        prefill_s = time.perf_counter() - t0
+        n = len(prompts)
+        out = [[int(t)] for t in first]
+        done = [int(t) in eos and stop_at_eos or max_new_tokens == 1 for t in first]
+        batch = SpeculativeBatch(n, k)
+        batch.start([p.tolist() for p in prompts], first.tolist())
+        verifier = ReferenceVerifier(model, k)
+        steps = 0
+        t0 = time.perf_counter()
+        while not all(done):
+            active = torch.tensor([not d for d in done])
+            inputs = batch.verify_inputs()  # [users, k + 1]
+            grid_tokens = torch.zeros(model.rows, model.cols, k + 1, dtype=torch.long)
+            grid_active = torch.zeros(model.rows, model.cols, dtype=torch.bool)
+            for i, s in enumerate(self.slots):
+                grid_tokens[divmod(s, model.cols)] = inputs[i]
+                grid_active[divmod(s, model.cols)] = bool(active[i])
+            picks = verifier.verify(grid_tokens, grid_active)
+            result = batch.advance(torch.stack([picks[divmod(s, model.cols)] for s in self.slots]), active)
+            kept = torch.zeros(model.rows, model.cols, dtype=torch.long)
+            for i, s in enumerate(self.slots):
+                kept[divmod(s, model.cols)] = result.kept[i]
+            verifier.commit(kept)
+            steps += 1
+            for i, emitted in enumerate(result.emitted):
+                for t in emitted:
+                    if done[i]:
+                        break
+                    out[i].append(t)
+                    done[i] = (stop_at_eos and t in eos) or len(out[i]) == max_new_tokens
+        decode_s = time.perf_counter() - t0
+        finished = [bool(row) and row[-1] in eos for row in out]
+        width = max(len(row) for row in out)
+        tokens = torch.stack(
+            [torch.tensor(row + [row[-1]] * (width - len(row)), dtype=torch.long) for row in out]
+        )  # a user's ids after its EOS are that EOS, as in generate()
+        return Generation(tokens, finished, prefill_s, decode_s, steps)
