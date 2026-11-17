@@ -125,11 +125,6 @@ inline __attribute__((always_inline)) void reserve() { stackSize += kReservedWor
 // One header marker and kPairs pair markers behind one room check and one timestamp; the counters are read as the
 // pairs are written.
 __attribute__((noinline)) void end() {
-#if !defined(ARCH_QUASAR)
-    // The window spans the launch, so the BRISC kernel waits for NCRISC and the TRISCs as the firmware does after it.
-    wait_subordinates_done(
-        reinterpret_cast<volatile tt_l1_ptr subordinate_map_t*>(GET_MAILBOX_ADDRESS_DEV(subordinate_sync.map)));
-#endif
     stackSize -= kReservedWords;
     // Skip when the profiler marked this iteration done (invalid launch or already finished). Accumulate mode never
     // clears that mark after the first launch.
