@@ -181,7 +181,7 @@ def test_traced_verify_matches_eager(mesh_device):
     eager = gen.generate_speculative(prompts, NEW_TOKENS, K, stop_at_eos=False)
     gen.trace, gen.spec_tokens = True, K
     traced = gen.generate_speculative(prompts, NEW_TOKENS, K, stop_at_eos=False)
-    verify = gen._verify_trace
+    verify = gen._verify_traces[K]
     print(f"verify replays {verify.replays}, commits {verify.commits}; warm-up {gen.warm_up_report.get('verify')}")
     assert torch.equal(traced.tokens, eager.tokens), "traced speculative tokens differ from eager"
     assert traced.decode_steps == eager.decode_steps

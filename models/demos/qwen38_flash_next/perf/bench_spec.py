@@ -1,0 +1,139 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Speculative decoding on the Galaxy against the plain decode: verify-step cost, tokens per step, ms per token.
+
+Traced, greedy, prompt-lookup drafts (tt/speculative.py, tt/spec_trace.py). One process and one warm-up for the plain
+decode and the verify steps of every --k (the model loads once). For each k:
+- verify step ms (median, host view: writing the k + 1 input sets, the replay and read-back, the commit when a user
+  drops inputs) and its ratio to the plain step;
+- tokens per verify step and ms per output token (decode wall time / output tokens, per user), and the speedup over the
+  plain decode;
+- the users whose output equals the plain greedy output (the one-pass step's dense blocks see more rows per call, so a
+  near-tie may round differently).
+
+The prompts: --prompts long (default) gives each user a different passage of the tech reports with a question about it
+(perf/bench.py long_text_tokens, real prose, a chat prompt); --prompts sample: the bench's sample text, which repeats
+itself (prompt lookup then looks far better than on real requests).
+
+    python models/demos/qwen38_flash_next/perf/bench_spec.py --n-layers 48 --isl 1024 --osl 128 --batch 32 \\
+        --k 1 2 3 4 --out spec.json
+
+The trace region must hold the plain decode traces plus a verify and a commit trace per k and QSA width
+(QWEN38_TRACE_REGION_SIZE).
+"""
+
+import argparse
+import json
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import torch
+
+from models.demos.qwen38_flash_next.perf import bench
+
+
+def parse(argv=None):
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0], formatter_class=argparse.RawTextHelpFormatter)
+    p.add_argument("--n-layers", type=int, default=None, help="layers (default: all)")
+    p.add_argument("--isl", type=int, default=1024, help="input tokens per user (a multiple of the prefill chunk)")
+    p.add_argument("--osl", type=int, default=128, help="output tokens per user")
+    p.add_argument("--batch", type=int, default=32, help="users (one per chip)")
+    p.add_argument("--k", type=int, nargs="+", default=[1, 2, 3, 4], help="draft tokens per verify step")
+    p.add_argument("--prompts", choices=("long", "sample"), default="long")
+    p.add_argument("--max-seq-len", type=int, default=None, help="default: isl + osl + max k, rounded up to 1024")
+    p.add_argument("--random-weights", action="store_true", help="the random-weight stack (perf/bench.py)")
+    p.add_argument("--random-experts", type=int, default=64)
+    p.add_argument("--out", type=Path, help="write the results as JSON")
+    a = p.parse_args(argv)
+    if a.max_seq_len is None:
+        a.max_seq_len = -(-(a.isl + a.osl + max(a.k)) // 1024) * 1024
+    return a
+
+
+def prompts(gen, a):
+    if a.random_weights:
+        g = torch.Generator().manual_seed(0)
+        return torch.randint(10, 2000, (a.batch, a.isl), generator=g)
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(gen.model.args.CKPT_DIR)
+    if a.prompts == "long":
+        return bench.long_text_tokens(tokenizer, a.batch, a.isl)
+    return bench.text_tokens(tokenizer, a.batch, a.isl)
+
+
+def run(gen, a):
+    ids = prompts(gen, a)
+    out_tokens = a.osl - 1  # the prefill picks the first output token
+    t0 = time.perf_counter()
+    plain = gen.generate(ids, a.osl, stop_at_eos=False)
+    plain_split = gen._decode_trace.split_summary(last=plain.decode_steps)
+    result = {
+        "config": {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(a).items()},
+        "warm_up": gen.warm_up_report and {"seconds": gen.warm_up_report["seconds"]},
+        "plain": {
+            "steps": plain.decode_steps,
+            "step_ms": plain_split.get("step_ms"),
+            "split": plain_split,
+            "ms_per_token": 1e3 * plain.decode_s / out_tokens,
+            "seconds": time.perf_counter() - t0,
+        },
+        "spec": {},
+    }
+    for k in a.k:
+        spec = gen.generate_speculative(ids, a.osl, k, stop_at_eos=False)
+        split = gen._verify_traces[k].split_summary(last=spec.decode_steps)
+        same = (spec.tokens == plain.tokens).all(dim=1)
+        ms_per_token = 1e3 * spec.decode_s / out_tokens
+        result["spec"][k] = {
+            "verify_steps": spec.decode_steps,
+            "tokens_per_step": out_tokens / spec.decode_steps,
+            "verify_step_ms": split.get("step_ms"),
+            "step_cost": split.get("step_ms", 0) / plain_split["step_ms"] if plain_split.get("step_ms") else None,
+            "split": split,
+            "ms_per_token": ms_per_token,
+            "speedup": result["plain"]["ms_per_token"] / ms_per_token,
+            "users_identical": int(same.sum()),
+            "users": int(same.numel()),
+        }
+    return result
+
+
+def report(result):
+    plain = result["plain"]
+    print(f"plain decode: {plain['step_ms']:.1f} ms/step, {plain['ms_per_token']:.1f} ms/token")
+    print("k  verify ms  cost  tokens/step  ms/token  speedup  identical users")
+    for k, r in result["spec"].items():
+        cost = f"{r['step_cost']:.2f}x" if r["step_cost"] else "-"
+        print(
+            f"{k}  {r['verify_step_ms']:9.1f}  {cost:>5}  {r['tokens_per_step']:11.2f}  {r['ms_per_token']:8.1f}  "
+            f"{r['speedup']:6.2f}x  {r['users_identical']}/{r['users']}"
+        )
+
+
+def main(argv=None):
+    a = parse(argv)
+    mesh = bench.open_mesh()
+    try:
+        gen = bench.build_generator(
+            mesh,
+            SimpleNamespace(
+                random_weights=a.random_weights,
+                n_layers=a.n_layers,
+                max_seq_len=a.max_seq_len,
+                random_experts=a.random_experts,
+            ),
+        )
+        gen.trace, gen.spec_tokens = True, tuple(a.k)
+        result = run(gen, a)
+        report(result)
+        if a.out:
+            a.out.write_text(json.dumps(result, indent=1, default=str))
+        gen.release_trace()
+    finally:
+        bench.close_mesh(mesh)
+
+
+if __name__ == "__main__":
+    main()

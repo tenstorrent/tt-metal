@@ -412,7 +412,7 @@ class Qwen38FlashNextModel:
         # Traced decode (tt/slot_trace.py): the program variants run so far (ensure_warm), and the decode traces, while
         # which no variant that has never run may run.
         self.decode_trace = None
-        self.verify_trace = None  # spec_trace.SlotVerifyTrace: the speculative verify steps' traces
+        self.verify_traces = []  # spec_trace.SlotVerifyTrace of each k: the speculative verify steps' traces
         self._warm_shapes = set()
         # A decode step looks its RoPE rows up in this table on device (decode_slots_device). Allocated here: a tensor
         # allocated after a trace capture may sit where the trace keeps its temporaries.
@@ -2198,7 +2198,7 @@ class Qwen38FlashNextModel:
     def _verify_trace_sets(self):
         """The speculative verify traces (spec_trace.SlotVerifyTrace), kept apart from _trace_sets: those are decode
         then the prefill traces, and callers release the prefill ones by slicing it."""
-        return (getattr(self, "verify_trace", None),)
+        return tuple(getattr(self, "verify_traces", ()))
 
     def _release_traces(self):
         """Release every captured trace (decode, split steps, slot prefill passes)."""

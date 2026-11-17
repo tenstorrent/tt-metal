@@ -126,3 +126,27 @@ def test_acceptance_tool_on_json_and_golden(tmp_path):
     spec_acceptance.main([str(jsonl), "--k", "2", "--step-cost", "2=1.25", "--output", str(out)])
     saved = json.loads(out.read_text())["result"]["2"]
     assert saved["speedup"] == pytest.approx(saved["tokens_per_step"] / 1.25)
+
+
+def test_bench_spec_arguments_and_report(capsys):
+    from models.demos.qwen38_flash_next.perf import bench_spec
+
+    a = bench_spec.parse(["--isl", "1024", "--osl", "128", "--k", "1", "4"])
+    assert a.max_seq_len == 2048 and a.k == [1, 4]  # isl + osl + max k, rounded up to 1024
+    result = {
+        "plain": {"step_ms": 100.0, "ms_per_token": 110.0},
+        "spec": {
+            1: {
+                "verify_step_ms": 125.0,
+                "step_cost": 1.25,
+                "tokens_per_step": 1.6,
+                "ms_per_token": 80.0,
+                "speedup": 1.375,
+                "users_identical": 31,
+                "users": 32,
+            }
+        },
+    }
+    bench_spec.report(result)
+    out = capsys.readouterr().out
+    assert "100.0 ms/step" in out and "1.25x" in out and "31/32" in out

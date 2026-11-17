@@ -10,12 +10,15 @@ host accepts, a commit trace of the same width selects every user's state from t
 the commit masks (fixed inputs, spec_verify.CommitMasks); a step where every user keeps all its inputs needs none.
 
 No program may compile once a trace exists (Qwen38FlashNextModel.ensure_warm). capture_all therefore compiles the
-verify and commit steps of every width untraced first (every slot inactive, so no state moves; it is still saved and
-restored), then lets the plain decode trace, if any, compile and capture its widths (SlotDecodeTrace.capture_all), and
-only then captures the verify and commit traces. A capture that fails releases what the call captured.
+verify and commit steps of every width untraced first (compile: every slot inactive, so no state moves; it is still
+saved and restored), then lets the plain decode trace, if any, compile and capture its widths
+(SlotDecodeTrace.capture_all), and only then captures the verify and commit traces (capture). With verify steps of
+several k, every one compiles before any captures (warm_up_all). A capture that fails releases what the call captured.
 """
 
+import statistics
 import time
+from collections import deque
 
 import torch
 from loguru import logger
@@ -37,8 +40,10 @@ class SlotVerifyTrace:
         self.masks = None  # CommitMasks, shared by every width's commit trace
         self.replays = {}  # QSA width -> verify steps replayed
         self.commits = 0  # commit traces replayed
+        self.step_times = deque(maxlen=4096)  # host view of each step: {"inputs_ms", "verify_ms", "commit_ms"}
         self._pending = None
-        model.verify_trace = self
+        self._compiled = {}  # QSA width -> its input sets, compiled but not captured yet
+        model.verify_traces.append(self)
 
     def width(self, active, positions=None):
         """The QSA width of a verify step from these positions (default now): its last inputs' (p + k)."""
@@ -59,12 +64,16 @@ class SlotVerifyTrace:
         if width not in self.traces:
             self.capture_all()
         entry = self.traces[width]
+        t0 = time.perf_counter()
         contexts = model.verify_inputs(tokens, active, entry["inputs"], width=width)
+        t1 = time.perf_counter()
         ttnn.execute_trace(model.mesh, entry["verify"], cq_id=DECODE_CQ, blocking=False)
         ttnn.event_synchronize(ttnn.record_event(model.mesh, DECODE_CQ))
         picks = model.verify_picks(*entry["outputs"])
+        t2 = time.perf_counter()
         model.slots.position[active] += k + 1
         self.replays[width] = self.replays.get(width, 0) + 1
+        self.step_times.append({"inputs_ms": 1e3 * (t1 - t0), "verify_ms": 1e3 * (t2 - t1), "commit_ms": 0.0})
         self._pending = (width, start, active, contexts)
         return picks
 
@@ -76,6 +85,7 @@ class SlotVerifyTrace:
         self._pending = None
         kept = torch.where(active, torch.as_tensor(kept, dtype=torch.long), k + 1)
         assert bool(((kept >= 1) & (kept <= k + 1)).all()), f"kept {kept.tolist()} outside 1..{k + 1}"
+        t0 = time.perf_counter()
         if bool((kept <= k).any()):
             self.masks.write(kept)
             ttnn.execute_trace(model.mesh, self.traces[width]["commit"], cq_id=DECODE_CQ, blocking=False)
@@ -83,15 +93,33 @@ class SlotVerifyTrace:
             restore_contexts(model, contexts, kept, k)
             self.commits += 1
         model.slots.position[active] = start[active] + kept[active]
+        if self.step_times:
+            self.step_times[-1]["commit_ms"] = 1e3 * (time.perf_counter() - t0)
+
+    def split_summary(self, last=None):
+        """Medians of the host phases of the last `last` verify steps (default every kept one) and the share that
+        needed a commit: {"steps", "commit_rate", "inputs_ms", "verify_ms", "commit_ms", "step_ms"}."""
+        steps = list(self.step_times)[-last:] if last else list(self.step_times)
+        if not steps:
+            return {"steps": 0}
+        out = {"steps": len(steps), "commit_rate": sum(s["commit_ms"] > 0 for s in steps) / len(steps)}
+        for key in ("inputs_ms", "verify_ms", "commit_ms"):
+            out[key] = statistics.median(s[key] for s in steps)
+        out["step_ms"] = statistics.median(s["inputs_ms"] + s["verify_ms"] + s["commit_ms"] for s in steps)
+        return out
 
     def capture_all(self):
         """Capture the verify and commit traces of every QSA width (Qwen38FlashNextModel.decode_widths) not captured
         yet, and the plain decode trace's (decode_trace) after compiling. -> {"widths", "seconds", "decode"}"""
+        return warm_up_all([self], self.decode_trace)[self.k]
+
+    def compile(self):
+        """Run (compile) the verify and commit steps of every QSA width not captured yet, untraced, every slot
+        inactive (the state is saved and restored); allocates their inputs and the commit masks. -> the widths."""
         model, k = self.model, self.k
-        widths = [w for w in model.decode_widths() if w not in self.traces]
+        widths = [w for w in model.decode_widths() if w not in self.traces and w not in self._compiled]
         if not widths:
-            return {"widths": [], "seconds": 0.0, "decode": None}
-        t0 = time.perf_counter()
+            return list(self._compiled)
         # Fails before anything runs when a variant is new while traces exist: it would compile among them.
         keys = model.ensure_warm({("verify", k, w) for w in widths})
         idle = torch.zeros(model.rows, model.cols, dtype=torch.bool)
@@ -100,7 +128,6 @@ class SlotVerifyTrace:
         if self.masks is None:
             self.masks = CommitMasks(model, k)
             self.masks.write(torch.full((model.rows, model.cols), k + 1, dtype=torch.long))  # allocates them
-        captured = []
         try:
             saved = self._save_state()
             try:
@@ -115,22 +142,33 @@ class SlotVerifyTrace:
                     ttnn.deallocate(val)
             finally:
                 self._restore_state(saved)
-            model._mark_warm(keys)
-            decode = self.decode_trace.capture_all() if self.decode_trace is not None else None
+        except BaseException:
+            for steps in inputs.values():
+                for step_in in steps:
+                    step_in.free()
+            raise
+        model._mark_warm(keys)
+        self._compiled.update(inputs)
+        return list(self._compiled)
+
+    def capture(self):
+        """Capture the traces of the compiled widths (compile). All or nothing for this call. -> the widths."""
+        widths = list(self._compiled)
+        captured = []
+        try:
             for w in widths:
+                self.traces[w] = self._capture_one(w, self._compiled[w])
                 captured.append(w)
-                self.traces[w] = self._capture_one(w, inputs[w])
         except BaseException:
             for w in captured:
                 self._release_entry(self.traces.pop(w, None))
             for w in widths:
-                if w not in self.traces:
-                    for step_in in inputs[w]:
-                        step_in.free()
+                for step_in in self._compiled[w]:
+                    step_in.free()
+            self._compiled = {}
             raise
-        seconds = time.perf_counter() - t0
-        logger.info(f"verify traces (k={k}) of QSA widths {widths} captured in {seconds:.1f} s")
-        return {"widths": widths, "seconds": seconds, "decode": decode}
+        self._compiled = {}
+        return widths
 
     def _capture_one(self, width, inputs):
         """The verify trace of this width on its inputs, then its commit trace on the verify trace's snapshots."""
@@ -199,7 +237,28 @@ class SlotVerifyTrace:
         for entry in self.traces.values():
             self._release_entry(entry)
         self.traces = {}
+        for steps in self._compiled.values():
+            for step_in in steps:
+                step_in.free()
+        self._compiled = {}
+        if self in self.model.verify_traces:
+            self.model.verify_traces.remove(self)
         if self.masks is not None:
             self.masks.free()
             self.masks = None
         self._pending = None
+
+
+def warm_up_all(verify_traces, decode_trace=None):
+    """Capture verify steps of several k and the plain decode: compile every verify trace's steps, then let the decode
+    trace compile and capture, then capture every verify trace. -> {k: {"widths", "seconds", "decode"}}"""
+    t0 = time.perf_counter()
+    for vt in verify_traces:
+        vt.compile()
+    decode = decode_trace.capture_all() if decode_trace is not None else None
+    out = {}
+    for vt in verify_traces:
+        widths = vt.capture()
+        out[vt.k] = {"widths": widths, "seconds": time.perf_counter() - t0, "decode": decode}
+        logger.info(f"verify traces (k={vt.k}) of QSA widths {widths} captured")
+    return out
