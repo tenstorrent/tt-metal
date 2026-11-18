@@ -30,7 +30,7 @@ int main() {
     using namespace tt::tt_metal::distributed;
 
     auto mesh_device = MeshDevice::create(MeshDeviceConfig(MeshShape(2, 4)));
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
 
     // Each device holds one 32x32 tile of the distributed data.
     uint32_t tile_size_bytes = tt::tile_size(tt::DataFormat::UInt32);
