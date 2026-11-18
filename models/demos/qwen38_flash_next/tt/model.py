@@ -74,7 +74,6 @@ from models.demos.qwen38_flash_next.tt.slots import (
 from models.demos.qwen38_flash_next.tt.sparse_moe import Fabric2dBuffers
 from models.demos.qwen38_flash_next.tt.split_trace import SplitStepTrace, trace_split_enabled
 from models.demos.qwen38_flash_next.tt.spec_verify import VerifyPass
-from models.demos.qwen38_flash_next.tt.spec_verify import ple_contexts as spec_ple_contexts
 from models.demos.qwen38_flash_next.tt.tp_async_reduce import TPAsyncReducer
 from models.demos.qwen38_flash_next.tt.weight_mapping import check_weight_coverage
 from models.tt_transformers.tt.ccl import TT_CCL
@@ -2550,14 +2549,17 @@ class Qwen38FlashNextModel:
             self._token_pack = DecodePack(widths)
         return self._token_pack
 
-    def token_fields(self, tokens, active):
-        """The host values of token_pack: {name: [rows, cols, width]}. Advances the active users' n-gram contexts."""
+    def token_fields(self, tokens, active, ngram=None):
+        """The host values of token_pack: {name: [rows, cols, width]}. Advances the active users' n-gram contexts.
+        ngram: {PLE layer index: bf16 [rows, users, E]}, the embeddings already looked up (a verify step's,
+        _verify_ngram; the contexts then stay as they are)."""
         rows, cols = self.rows, self.cols
         fields = {}
         if not self.device_token_feedback:
             fields["ids"] = tokens[:, None, :].expand(rows, cols, cols)  # chip (r, c): the tokens of mesh row r
         for layer in self._ple_layers():  # chip (r, c): the embeddings of mesh row r's users, user-major
-            emb = layer.decode_ngram_values(tokens, active).float()  # bf16 values: exact in fp32
+            looked_up = ngram[layer.layer_idx] if ngram is not None else layer.decode_ngram_values(tokens, active)
+            emb = looked_up.float()  # bf16 values: exact in fp32
             fields[f"ngram.{layer.layer_idx}"] = emb.reshape(rows, 1, -1).expand(rows, cols, -1)
         return fields
 
@@ -2605,16 +2607,16 @@ class Qwen38FlashNextModel:
         inputs.write(self.mesh, "packed", self.decode_pack().host_tensor(self.mesh, fields))
         return inputs
 
-    def decode_token_inputs(self, tokens, active, inputs):
+    def decode_token_inputs(self, tokens, active, inputs, ngram=None):
         """The inputs of a decode step that depend on its tokens -> written into inputs.token_packed (token_pack: every
         user's PLE n-gram embeddings, and the token ids without device_token_feedback; this advances the active users'
-        n-gram contexts) and, with device_token_feedback, the token ids into inputs.token_ids when they differ from the
-        ids it holds (feed_token_ids). No device op."""
+        n-gram contexts, unless ngram brings the embeddings, token_fields) and, with device_token_feedback, the token ids
+        into inputs.token_ids when they differ from the ids it holds (feed_token_ids). No device op."""
         tokens = torch.as_tensor(tokens, dtype=torch.long).reshape(self.rows, self.cols)
         active = torch.as_tensor(active, dtype=torch.bool).reshape(self.rows, self.cols)
         self._check_tokens(tokens, "decode")
         inputs.tokens = tokens
-        fields = self.token_fields(tokens, active)
+        fields = self.token_fields(tokens, active, ngram=ngram)
         pack = self.token_pack()
         if pack.fields:
             inputs.write(self.mesh, "token_packed", pack.host_tensor(self.mesh, fields))
@@ -2768,14 +2770,37 @@ class Qwen38FlashNextModel:
         n = tokens.shape[-1]
         assert len(inputs) == n, f"{len(inputs)} input sets for {n} inputs per slot"
         start = self.slots.position
-        contexts = []
+        ngram, contexts = self._verify_ngram(tokens, active)
         for t in range(n):
             positions = torch.where(active, start + t, start)
             self.decode_position_inputs(active, inputs=inputs[t], width=width, positions=positions)
-            self.decode_token_inputs(tokens[..., t], active, inputs[t])
-            if t < n - 1:
-                contexts.append(spec_ple_contexts(self))
+            self.decode_token_inputs(
+                tokens[..., t], active, inputs[t], ngram={i: values[:, :, t] for i, values in ngram.items()}
+            )
         return contexts
+
+    def _verify_ngram(self, tokens, active):
+        """The PLE n-gram embeddings of a verify step's n inputs per user, one host lookup per user column and PLE
+        layer for all n (decode_ngram_values takes one token) -> ({PLE layer index: bf16 [rows, users, n, E]}, the
+        n-gram contexts after each input but the last, as spec_verify.ple_contexts). The active users' contexts
+        advance by the n inputs; a context is the last ngram_size - 1 tokens, so the ones in between need no lookup."""
+        n = tokens.shape[-1]
+        values, contexts = {}, [{} for _ in range(n - 1)]
+        for layer in self._ple_layers():
+            embs = []
+            for c, state in enumerate(layer.ple_states):
+                prev = torch.as_tensor(state.token_context, dtype=torch.long)
+                emb, after = layer.ngram.forward_host(tokens[:, c, :], previous_context=prev)  # [rows, n, E]
+                embs.append(emb)
+                width = prev.shape[1]
+                seq = torch.cat([prev, tokens[:, c, :]], dim=1)  # the context after input t: seq[:, t + 1 : ..]
+                for t in range(n - 1):
+                    contexts[t][(layer.layer_idx, c)] = torch.where(
+                        active[:, c, None], seq[:, t + 1 : t + 1 + width], prev
+                    )
+                state.token_context[active[:, c]] = after[active[:, c]].to(torch.long)
+            values[layer.layer_idx] = torch.stack(embs, dim=1).to(torch.bfloat16)  # [rows, users, n, E]
+        return values, contexts
 
     def verify_slots_device(self, inputs):
         """A one-pass verify step on device from its inputs (verify_inputs): every slot's n inputs through the layers at

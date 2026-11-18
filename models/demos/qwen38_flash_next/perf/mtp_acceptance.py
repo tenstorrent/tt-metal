@@ -41,7 +41,7 @@ def dump(a):
     padded = -(-total // PREFILL_CHUNK) * PREFILL_CHUNK
     mesh = bench.open_mesh()
     try:
-        args = Qwen38FlashNextModelArgs(mesh, max_batch_size=1, max_seq_len=max(padded, a.isl + a.osl + 1))
+        args = Qwen38FlashNextModelArgs(mesh, max_batch_size=1, max_seq_len=padded)  # a multiple of 128 (QSA)
         model = Qwen38FlashNextModel(
             mesh, args, args.checkpoint(), n_layers=a.n_layers, cache_dir=args.weight_cache_path(), slot_users=False
         )

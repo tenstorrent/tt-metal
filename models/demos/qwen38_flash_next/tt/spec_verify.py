@@ -134,8 +134,8 @@ def _mask_shape(layout, shape):
 
 
 def mask_host(mesh, weight, layout, shape, dtype):
-    """Per-user select weight w [rows, cols] (0 / 1) as a host mesh tensor (chip (r, c) gets its mask, _mask_shape),
-    for copy_host_to_device_tensor into a fixed mask tensor or to_device."""
+    """A per-user value w [rows, cols] (a select weight, or the kept count) as a host mesh tensor broadcast to the
+    state's mask shape (_mask_shape; chip (r, c) gets its users' values), for copy_host_to_device_tensor."""
     rows, cols = weight.shape
     w = weight.float()
     local = _mask_shape(layout, shape)
@@ -156,16 +156,17 @@ def mask_host(mesh, weight, layout, shape, dtype):
 
 
 class CommitMasks:
-    """The select masks of a commit as fixed device tensors (a traced commit reads them where it was captured): one
-    mask per state group (layout, mask shape, dtype) and source j = 0 .. k (j < k: the snapshot after input j; k: the
-    live state). write(kept) fills them from the host; commit_device reads them."""
+    """The kept inputs of a commit as fixed device tensors (a traced commit reads them where it was captured): one
+    tensor per state group (layout, mask shape, dtype), each user's kept count broadcast to the group's mask shape.
+    commit_device derives the 0 / 1 select mask of every source on device (kept == j + 1), so a commit uploads one
+    small tensor per group, not one mask per group and source."""
 
     def __init__(self, model, k):
         self.model, self.k = model, k
         self.groups = {}  # (layout, mask shape, dtype) -> index
         for _, live, layout in rollback_states(model):
             self.groups.setdefault(self.group_key(layout, live), len(self.groups))
-        self.inputs = SlotDecodeInputs()  # the mask tensors, "group.source"
+        self.inputs = SlotDecodeInputs()  # the kept tensors, one per group
 
     @staticmethod
     def group_key(layout, live):
@@ -175,12 +176,10 @@ class CommitMasks:
         """kept int [rows, cols]: inputs each slot keeps (1 .. k + 1)."""
         mesh = self.model.mesh
         for (layout, shape, dtype), g in self.groups.items():
-            for j in range(self.k + 1):
-                host = mask_host(mesh, (kept == j + 1).float(), layout, shape, dtype)
-                self.inputs.write(mesh, f"{g}.{j}", host)
+            self.inputs.write(mesh, str(g), mask_host(mesh, kept.float(), layout, shape, dtype))
 
-    def mask(self, layout, live, j):
-        return self.inputs.tensors[f"{self.groups[self.group_key(layout, live)]}.{j}"]
+    def kept(self, layout, live):
+        return self.inputs.tensors[str(self.groups[self.group_key(layout, live)])]
 
     def free(self):
         self.inputs.free()
@@ -188,22 +187,34 @@ class CommitMasks:
 
 def commit_device(model, snapshots, masks):
     """Device ops only (a commit trace captures them): each rollback state := sum over sources j of source_j * mask_j
-    (sources: the k snapshots, then the live state), in place. The masks are 0 / 1 with one 1 per user, so the select is
-    exact."""
-    for name, live, layout in rollback_states(model):
-        sources = [snap[name] for snap in snapshots] + [live]
-        out = None
-        for j, src in enumerate(sources):
-            part = ttnn.multiply(src, masks.mask(layout, live, j))
-            if out is None:
-                out = part
-            else:
-                total = ttnn.add(out, part)
-                ttnn.deallocate(out)
-                ttnn.deallocate(part)
-                out = total
-        ttnn.copy(out, live)  # in place: the traces read the state there
-        ttnn.deallocate(out)
+    (sources: the k snapshots, then the live state; mask_j = (kept == j + 1), one per group and source, derived here),
+    in place. One mask is 1 per user, so the select is exact."""
+    derived = {}
+
+    def mask(layout, live, j):
+        key = (CommitMasks.group_key(layout, live), j)
+        if key not in derived:
+            derived[key] = ttnn.eq(masks.kept(layout, live), float(j + 1), dtype=live.dtype)
+        return derived[key]
+
+    try:
+        for name, live, layout in rollback_states(model):
+            sources = [snap[name] for snap in snapshots] + [live]
+            out = None
+            for j, src in enumerate(sources):
+                part = ttnn.multiply(src, mask(layout, live, j))
+                if out is None:
+                    out = part
+                else:
+                    total = ttnn.add(out, part)
+                    ttnn.deallocate(out)
+                    ttnn.deallocate(part)
+                    out = total
+            ttnn.copy(out, live)  # in place: the traces read the state there
+            ttnn.deallocate(out)
+    finally:
+        for t in derived.values():
+            ttnn.deallocate(t)
 
 
 class _Verifier:

@@ -150,3 +150,49 @@ def test_bench_spec_arguments_and_report(capsys):
     bench_spec.report(result)
     out = capsys.readouterr().out
     assert "100.0 ms/step" in out and "1.25x" in out and "31/32" in out
+
+
+class _FakeNgram:
+    """forward_host of an n-gram table whose embedding of a token is a function of the token and its context."""
+
+    ctx = 2
+
+    def forward_host(self, ids, previous_context):
+        seq = torch.cat([previous_context, ids], dim=1)
+        emb = torch.stack(
+            [seq[:, t : t + self.ctx + 1].float() @ torch.tensor([1.0, 10.0, 100.0]) for t in range(ids.shape[1])], 1
+        )
+        return emb[..., None].expand(*emb.shape, 3), seq[:, -self.ctx :].clone()
+
+
+def test_verify_ngram_equals_sequential_lookups():
+    """Qwen38FlashNextModel._verify_ngram (one lookup per user for all n inputs) gives the embeddings and contexts of n
+    one-token lookups in order for the active users; inactive users keep their context."""
+    from types import SimpleNamespace
+
+    from models.demos.qwen38_flash_next.tt.model import Qwen38FlashNextModel
+
+    rows, users, n = 2, 3, 4
+    g = torch.Generator().manual_seed(3)
+
+    def layer():
+        states = [SimpleNamespace(token_context=torch.randint(0, 9, (rows, 2), generator=g)) for _ in range(users)]
+        return SimpleNamespace(layer_idx=1, ngram=_FakeNgram(), ple_states=states)
+
+    ple = layer()
+    model = SimpleNamespace(_ple_layers=lambda: [ple])
+    start = [s.token_context.clone() for s in ple.ple_states]
+    tokens = torch.randint(0, 9, (rows, users, n), generator=g)
+    active = torch.tensor([[True, False, True], [True, True, False]])
+    values, contexts = Qwen38FlashNextModel._verify_ngram(model, tokens, active)
+    assert values[1].shape == (rows, users, n, 3)
+    for c in range(users):
+        ctx = start[c].clone()
+        for t in range(n):
+            emb, after = _FakeNgram().forward_host(tokens[:, c, t : t + 1], ctx)
+            on = active[:, c]  # an inactive user's embeddings are unused (the step holds its state)
+            assert torch.equal(values[1][on, c, t].float(), emb[on, 0].to(torch.bfloat16).float())
+            ctx = torch.where(active[:, c, None], after, ctx)
+            if t < n - 1:
+                assert torch.equal(contexts[t][(1, c)], ctx), f"context after input {t}, user {c}"
+        assert torch.equal(ple.ple_states[c].token_context, ctx), f"final context, user {c}"

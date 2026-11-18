@@ -85,6 +85,11 @@ def run(gen, a):
         spec = gen.generate_speculative(ids, a.osl, k, stop_at_eos=False)
         split = gen._verify_traces[k].split_summary(last=spec.decode_steps)
         same = (spec.tokens == plain.tokens).all(dim=1)
+        # Where each user's output first leaves the plain greedy one (osl: never): a few tokens in points at a bug in
+        # the verify step, dozens in at a near-tie the one-pass step's dense blocks (more rows per call) round
+        # differently.
+        differs = spec.tokens != plain.tokens
+        first_difference = torch.where(differs.any(dim=1), differs.float().argmax(dim=1), torch.tensor(a.osl))
         ms_per_token = 1e3 * spec.decode_s / out_tokens
         result["spec"][k] = {
             "verify_steps": spec.decode_steps,
@@ -95,6 +100,8 @@ def run(gen, a):
             "ms_per_token": ms_per_token,
             "speedup": result["plain"]["ms_per_token"] / ms_per_token,
             "users_identical": int(same.sum()),
+            "first_difference": first_difference.tolist(),
+            "first_difference_median": float(first_difference.float().median()),
             "users": int(same.numel()),
         }
     return result
@@ -103,12 +110,12 @@ def run(gen, a):
 def report(result):
     plain = result["plain"]
     print(f"plain decode: {plain['step_ms']:.1f} ms/step, {plain['ms_per_token']:.1f} ms/token")
-    print("k  verify ms  cost  tokens/step  ms/token  speedup  identical users")
+    print("k  verify ms  cost  tokens/step  ms/token  speedup  identical users  first difference (median)")
     for k, r in result["spec"].items():
         cost = f"{r['step_cost']:.2f}x" if r["step_cost"] else "-"
         print(
             f"{k}  {r['verify_step_ms']:9.1f}  {cost:>5}  {r['tokens_per_step']:11.2f}  {r['ms_per_token']:8.1f}  "
-            f"{r['speedup']:6.2f}x  {r['users_identical']}/{r['users']}"
+            f"{r['speedup']:6.2f}x  {r['users_identical']}/{r['users']}  {r.get('first_difference_median', '-')}"
         )
 
 

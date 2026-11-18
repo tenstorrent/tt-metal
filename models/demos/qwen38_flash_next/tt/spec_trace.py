@@ -88,8 +88,9 @@ class SlotVerifyTrace:
         t0 = time.perf_counter()
         if bool((kept <= k).any()):
             self.masks.write(kept)
+            # Not waited for: the next step's input writes queue behind it on DECODE_CQ (in order), so the host
+            # builds them while the commit runs; the next verify waits for its own replay.
             ttnn.execute_trace(model.mesh, self.traces[width]["commit"], cq_id=DECODE_CQ, blocking=False)
-            ttnn.event_synchronize(ttnn.record_event(model.mesh, DECODE_CQ))
             restore_contexts(model, contexts, kept, k)
             self.commits += 1
         model.slots.position[active] = start[active] + kept[active]
