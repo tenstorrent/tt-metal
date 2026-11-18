@@ -492,12 +492,18 @@ class Hy4ChainLayer:
         h = self._norm(raw, self.w_post)
         ttnn.deallocate(raw)
         self._dbg(taps, "h_m", h)
-        y = self._mlp_prefill(h)
+        y = self._mlp_run(h)
         ttnn.deallocate(h)
         self._dbg(taps, "y", y)
         x4 = self.ihc_m.expand(x4, y, post)
-        ttnn.deallocate(y)
+        if getattr(self, "_seg", None) is None:  # a traced segment's output is a persistent buffer
+            ttnn.deallocate(y)
         return x4
+
+    def _mlp_run(self, h):
+        """the MLP of a prefill chunk: the replay of its trace (HY4_B52_PFTRACE=1 after ``Hy4Chain.capture_pf_traces``) or the eager ops."""
+        seg = getattr(self, "_seg", None)
+        return seg.run(h) if seg is not None else self._mlp_prefill(h)
 
     def _prefill_chunk_pf(self, x4, start, ids_by_layer):
         """B49 fused-iHC variant of prefill_chunk (same data flow; the iHC of both sites is 5 programs each)."""
@@ -516,12 +522,17 @@ class Hy4ChainLayer:
         for t in (x4, st) + ((a, ab) if ab is not a else (a,)):
             ttnn.deallocate(t)
         h, st = self.ihcpf_m.pre(x4a)
-        y = self._mlp_prefill(h)
+        y = self._mlp_run(h)
         ttnn.deallocate(h)
         yb = bf(y)
         x4n = self.ihcpf_m.expand(x4a, yb, st)
-        for t in (x4a, st) + ((y, yb) if yb is not y else (y,)):
+        keep = (
+            getattr(self, "_seg", None) is not None
+        )  # a traced segment's output is a persistent buffer: never freed here
+        for t in (x4a, st) + (() if keep else ((y, yb) if yb is not y else (y,))):
             ttnn.deallocate(t)
+        if keep and yb is not y:
+            ttnn.deallocate(yb)
         return x4n
 
 
@@ -734,6 +745,16 @@ class Hy4Chain:
                 taps[ly.L] = ttnn.slice(x4, [0, 0, 0, 0], [1, NSTREAM, tr, HID]) if tr else ttnn.clone(x4)
         clear_rope_cache()
         return x4, ids_by_layer
+
+    def capture_pf_traces(self, chunk=CHUNK):
+        """B52 (HY4_B52_PFTRACE=1): capture the MLP segment (routed + shared experts, start independent) of every layer as a metal trace, in ONE burst before the eager prefill allocates anything else (D75-1);
+        needs a trace region of ~(layers x segment size). Layers keep the persistent output buffer of their segment."""
+        from models.demos.blackhole.hy4_preview.tt.hy4_pf_trace import SegTrace
+
+        for ly in self.layers:
+            ly._seg = SegTrace(self.md, ly._mlp_prefill, [1, 1, chunk, HID])
+        for ly in self.layers:
+            ly._seg.capture()
 
     def reset(self):
         for ly in self.layers:

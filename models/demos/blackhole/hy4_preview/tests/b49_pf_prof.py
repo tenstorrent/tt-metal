@@ -39,6 +39,10 @@ def main():
         t0 = time.time()
         ch.add_layers(0, NL, log=lambda s: print(s, flush=True))
         res(event="built", sec=round(time.time() - t0, 1))
+        if os.environ.get("PFCHAIN") == "1":
+            t1 = time.time()
+            ch.capture_pf_traces()
+            res(event="pf_traces_captured", secs=round(time.time() - t1, 1))
         rnd = torch.Generator().manual_seed(3)
         ids = [torch.randint(0, 100000, (1, HC.CHUNK), generator=rnd) for _ in range(K)]
         if mesh4:
@@ -330,6 +334,144 @@ def main():
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = base[k]
+        if (
+            os.environ.get("PFCHAIN") == "1"
+        ):  # chain prefill with the MLP segments replayed from traces vs eager: outputs (nan-aware bit equality) and chunk wall
+            segs = [ly._seg for ly in ch.layers]
+
+            def passes(traced):
+                for ly, sg in zip(ch.layers, segs):
+                    ly._seg = sg if traced else None
+                    ly.attn.reset()
+                ibl, outs = {}, []
+                for c in range(K):
+                    x4 = mk_x(c)
+                    for ly in ch.layers:
+                        x4 = ly.prefill_chunk(x4, c * HC.CHUNK, ibl)
+                    sync()
+                    outs.append(ttnn.to_torch(ttnn.get_device_tensors(x4)[0]))
+                    ttnn.deallocate(x4)
+                for t in ibl.values():
+                    ttnn.deallocate(t)
+                return outs
+
+            o_e, o_t, o_t2 = passes(False), passes(True), passes(True)
+            eq = lambda a, b: bool(
+                torch.equal(
+                    torch.nan_to_num(a.float(), nan=-777.0, posinf=7e30, neginf=-7e30),
+                    torch.nan_to_num(b.float(), nan=-777.0, posinf=7e30, neginf=-7e30),
+                )
+            )
+            res(
+                event="pfchain_equal",
+                traced_vs_eager=[eq(a, b) for a, b in zip(o_e, o_t)],
+                traced_repeat=[eq(a, b) for a, b in zip(o_t, o_t2)],
+                finite=[bool(torch.isfinite(a.float()).all()) for a in o_e],
+            )
+            for name, tr_ in (("eager", False), ("traced", True)):
+                for ly, sg in zip(ch.layers, segs):
+                    ly._seg = sg if tr_ else None
+                run_chunks(K)
+                for r in range(REPS):
+                    d, w = run_chunks(K, True)
+                    res(
+                        event="pfchain_wall",
+                        variant=name,
+                        rep=r,
+                        host_dispatch_ms=round(d * 1e3, 1),
+                        per_layer_ms=round(w * 1e3 / NL, 2),
+                    )
+            for ly in ch.layers:
+                ly._seg = None
+        if (
+            os.environ.get("PFTRACE") == "1"
+        ):  # B52: trace of the MoE MLP segment of layers 1.. : replay vs eager, bit-identical across chunks with allocation churn in between
+            from models.demos.blackhole.hy4_preview.tt.hy4_pf_trace import SegTrace
+
+            lys = [ly for ly in ch.layers if getattr(ly, "blk_pf", None) is not None]
+            hs = []
+            for c in range(K):
+                x4 = mk_x(c)
+                pre, post = lys[0].ihc_m.pre_post(x4)
+                raw = HC.Hy4IHCGen.collapse(x4, pre)
+                hs.append(lys[0]._norm(raw, lys[0].w_post))
+            sync()
+            ref = {}
+            for i, ly in enumerate(lys):
+                for c in range(K):
+                    y = ly._mlp_prefill(hs[c])
+                    sync()
+                    ref[(i, c)] = [ttnn.to_torch(t) for t in ttnn.get_device_tensors(y)]
+                    ttnn.deallocate(y)
+            t0 = time.time()
+            segs = [SegTrace(md, ly._mlp_prefill, [1, 1, HC.CHUNK, 6144]) for ly in lys]
+            for sg in segs:
+                sg.capture()
+            res(event="captured", layers=len(lys), secs=round(time.time() - t0, 1))
+            bad = 0
+            tr_ms, eg_ms = [], []
+            for rep in range(3):
+                for c in range(K):
+                    for i, sg in enumerate(segs):
+                        churn = [
+                            ttnn.allocate_tensor_on_device(
+                                ttnn.Shape([1, 1, 512 * (1 + j), 6144]),
+                                ttnn.float32,
+                                ttnn.TILE_LAYOUT,
+                                md,
+                                ttnn.DRAM_MEMORY_CONFIG,
+                            )
+                            for j in range(3)
+                        ]
+                        t0 = time.perf_counter()
+                        y = sg.run(hs[c])
+                        td = time.perf_counter() - t0
+                        sync()
+                        tr_ms.append((time.perf_counter() - t0, td))
+                        got = [ttnn.to_torch(t) for t in ttnn.get_device_tensors(y)]
+                        if not all(torch.equal(a, b) for a, b in zip(got, ref[(i, c)])):
+                            bad += 1
+                        for t in churn:
+                            ttnn.deallocate(t)
+                for i, ly in enumerate(lys):
+                    t0 = time.perf_counter()
+                    y = ly._mlp_prefill(hs[0])
+                    td = time.perf_counter() - t0
+                    sync()
+                    eg_ms.append((time.perf_counter() - t0, td))
+                    ttnn.deallocate(y)
+            res(
+                event="pftrace",
+                mismatching_replays=bad,
+                replays=3 * K * len(segs),
+                replay_wall_ms=round(1e3 * sum(a for a, b in tr_ms) / len(tr_ms), 2),
+                replay_host_ms=round(1e3 * sum(b for a, b in tr_ms) / len(tr_ms), 3),
+                eager_wall_ms=round(1e3 * sum(a for a, b in eg_ms) / len(eg_ms), 2),
+                eager_host_ms=round(1e3 * sum(b for a, b in eg_ms) / len(eg_ms), 2),
+            )
+            for sg in segs[:1]:
+                sg2 = sg
+                for _ in range(2):
+                    sync()
+                    t0 = time.perf_counter()
+                    ttnn.copy(hs[0], sg2.inp)
+                    t1 = time.perf_counter()
+                    ttnn.execute_trace(md, sg2.tid, cq_id=0, blocking=False)
+                    t2 = time.perf_counter()
+                    sync()
+                    t3 = time.perf_counter()
+                    ttnn.execute_trace(md, sg2.tid, cq_id=0, blocking=False)
+                    sync()
+                    t4 = time.perf_counter()
+                    res(
+                        event="pftrace_parts_ms",
+                        copy=round((t1 - t0) * 1e3, 2),
+                        exec_enqueue=round((t2 - t1) * 1e3, 2),
+                        exec_done=round((t3 - t2) * 1e3, 2),
+                        second_replay_total=round((t4 - t3) * 1e3, 2),
+                    )
+            for sg in segs:
+                sg.release()
         if (
             os.environ.get("OPCOUNT") == "1"
         ):  # host op counts / host time per ttnn callable for one layer of each type (fused path as configured)
