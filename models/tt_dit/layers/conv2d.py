@@ -39,6 +39,11 @@ class Conv2d(Module):
     # with every cached program, so a model that runs many input sizes fills L1_SMALL without it.
     config_tensors_in_dram: bool = False
 
+    # The shard scheme, or None to let conv2d pick it per input size from its L1 estimate. With a
+    # fixed scheme one prepared set serves every input size, unless the conv folds its stride or its
+    # input channels are not whole tiles (see forward).
+    shard_layout: ttnn.TensorMemoryLayout | None = None
+
     # The output size (height, width) of fixed 2D DRAM slices, or None. When set, conv2d cuts the output into slices
     # of this size, the last along each axis shifted back to the edge, so every slice of every input size has the same
     # shape and the conv adds no program-cache entries at a new size (see ttnn.Conv2dSliceConfig.slice_height). The
@@ -572,16 +577,23 @@ class Conv2d(Module):
             act_block_h_override=32,
             weights_dtype=self.weight.dtype,
             config_tensors_in_dram=self.config_tensors_in_dram,
+            shard_layout=self.shard_layout,
         )
 
-        # The prepared layout depends on the slice config and on the shard scheme and channel alignment conv2d
-        # picks, which follow the input size. Fixed slices have the same shape at every size, so conv2d picks the
-        # same scheme and alignment for them at every size, and one prepared set serves every size, unless the conv
-        # folds its stride (stride equal to the kernel) or gets a sharded input, whose shard spec follows the size.
-        # The input layout and dtype also reach prepare_conv_weights but are not in the key: this assumes each
-        # Conv2d instance always gets inputs with the same memory config, layout and dtype.
+        # The prepared layout depends on the shard scheme and the slice config. The input size reaches
+        # it through conv2d's per-size pick of the scheme, through kernel-stride folding (stride equal
+        # to the kernel, decided by whether the size divides by the stride) and, for channel counts
+        # that are not whole tiles, through the channel alignment the per-size DRAM slicing sets. So a
+        # fixed scheme makes the key size-free only without those two. The input memory config,
+        # layout and dtype also reach prepare_conv_weights but are not in the key: this assumes each
+        # Conv2d instance always gets inputs with the same memory config, layout and dtype. Fixed
+        # slices have the same shape at every size, so conv2d picks the same scheme and channel
+        # alignment for them at every size, a scheme of its own included, unless the input is sharded.
         may_fold = self.stride == self.kernel_size and self.stride != (1, 1)
-        size_free = fixed and not may_fold and not x.is_sharded()
+        size_free = not may_fold and (
+            (fixed and not x.is_sharded()) or (self.shard_layout is not None and in_channels % ttnn.TILE_SIZE == 0)
+        )
+        # With fixed slices every slice has the same shape at every size, so the prepared layout is one too.
         key_slices = ("fixed", *self.fixed_slice_hw) if fixed else num_slices
         prepared_key = (key_slices,) if size_free else (b, h, w, key_slices)
         prepared_weight, prepared_bias = self._prepared.get(prepared_key, (None, None))
@@ -697,13 +709,15 @@ def configure_conv2d(
     *,
     slice_params: dict[tuple[int, ...], dict[tuple[int, int, int, int], int]] | None = None,
     config_tensors_in_dram: bool | None = None,
+    shard_layout: ttnn.TensorMemoryLayout | None = None,
     fixed_slice_hw: tuple[int, int] | None = None,
 ) -> None:
     """Configure every Conv2d in ``module``'s tree.
 
     ``slice_params`` (same layout as ``Conv2d.slice_params``) is added on top of the shared table for
-    each mesh shape it names, for these instances only. ``config_tensors_in_dram`` and ``fixed_slice_hw``
-    override the class defaults for them; ``fixed_slice_hw`` of (0, 0) turns fixed slices off.
+    each mesh shape it names, for these instances only. ``config_tensors_in_dram``, ``shard_layout``
+    and ``fixed_slice_hw`` override the class defaults for them; ``fixed_slice_hw`` of (0, 0) turns
+    fixed slices off.
     """
     if isinstance(module, Conv2d):
         if slice_params is not None:
@@ -713,6 +727,9 @@ def configure_conv2d(
             module.slice_params = table
         if config_tensors_in_dram is not None:
             module.config_tensors_in_dram = config_tensors_in_dram
+        if shard_layout is not None and shard_layout != module.shard_layout:
+            module._release_prepared()
+            module.shard_layout = shard_layout
         if fixed_slice_hw is not None:
             fixed = None if tuple(fixed_slice_hw) == (0, 0) else tuple(fixed_slice_hw)
             if fixed != module.fixed_slice_hw:
@@ -723,5 +740,6 @@ def configure_conv2d(
             child,
             slice_params=slice_params,
             config_tensors_in_dram=config_tensors_in_dram,
+            shard_layout=shard_layout,
             fixed_slice_hw=fixed_slice_hw,
         )
