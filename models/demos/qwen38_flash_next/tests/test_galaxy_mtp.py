@@ -1,0 +1,82 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""The MTP head on the Galaxy (tt/mtp.py) against the CPU reference (tests/mtp_reference.py, the confirmed
+"per_stream" reading), random weights on the bounded stack of test_galaxy_slots.
+
+- test_fuse_matches_reference: the MTP residual from a final residual and the next tokens (norms, projections, the
+  embedding term on every stream).
+- test_checkpoint_has_mtp_view: the MTP view of a checkpoint holds the 31 head tensors with their head-relative names.
+"""
+
+import pytest
+import torch
+
+import ttnn
+from models.demos.qwen38_flash_next.sim import ON_SIMULATOR
+from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy, pcc
+from models.demos.qwen38_flash_next.tests.mtp_reference import MTP_PREFIX, MtpHead
+from models.demos.qwen38_flash_next.tests.test_galaxy_slots import _model
+from models.demos.qwen38_flash_next.tt.slot_trace import TRACE_REGION_SIZE
+from models.demos.qwen38_flash_next.tt.weight_mapping import StateDictCheckpoint
+
+FUSE_PCC = 0.999
+
+
+def _mtp_state(cfg, seed=0):
+    """Random MTP weights in checkpoint names (mtp.*), from the CPU head's initialization plus noise."""
+    torch.manual_seed(seed)
+    head = MtpHead(cfg, "per_stream")
+    with torch.no_grad():
+        for p in head.parameters():
+            p.normal_(0, 0.02)
+    out = {}
+    for name, t in head.state_dict().items():
+        if name.startswith("rotary_emb."):
+            continue
+        key = "layers.0." + name[len("layer.") :] if name.startswith("layer.") else name
+        out[MTP_PREFIX + key] = t.to(torch.bfloat16)
+    return head.eval(), out
+
+
+def test_checkpoint_has_mtp_view():
+    from models.demos.qwen38_flash_next.tests import hf_reference as ref
+
+    _, sd = _mtp_state(ref.text_config(num_experts=8))
+    view = StateDictCheckpoint({**sd, "model.language_model.embed_tokens.weight": torch.zeros(4, 4)}).mtp()
+    assert len(view) == len(sd) == 31
+    assert "fc_hidden.weight" in view and "layers.0.self_attn.q_proj.weight" in view
+    assert torch.equal(view["fc_hidden.weight"], sd["mtp.fc_hidden.weight"])
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(1800)
+@pytest.mark.skipif(ON_SIMULATOR, reason="hardware only")
+def test_fuse_matches_reference(mesh_device):
+    model, hf_model, cfg = _model(mesh_device)
+    ref_head, sd = _mtp_state(cfg)
+    model.load_mtp(StateDictCheckpoint(sd))
+    rows, n, H = model.rows, 32, cfg.hidden_size
+    g = torch.Generator().manual_seed(7)
+    h = torch.randn(rows, n, 4 * H, generator=g).to(torch.bfloat16)
+    tokens = torch.randint(10, 2000, (rows, n), generator=g)
+    h_dev = ttnn.from_torch(
+        h[:, None],
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh_device,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, dims=(0, None), mesh_shape=tuple(mesh_device.shape)),
+    )  # [1, 1, n, 4H] per chip, mesh row r's rows
+    x = model.mtp.fuse(h_dev, tokens)
+    chips = ttnn.get_device_tensors(x)
+    embed = (
+        hf_model.model.language_model.embed_tokens.weight
+        if hasattr(hf_model.model, "language_model")
+        else (hf_model.model.embed_tokens.weight)
+    )
+    for r in range(rows):
+        got = ttnn.to_torch(chips[r * model.cols]).float()[0, 0]
+        want = ref_head.fuse(h[r : r + 1].float(), embed[tokens[r]][None].float())[0]
+        p = pcc(got, want)
+        print(f"mesh row {r}: fuse PCC {p:.6f}")
+        assert p >= FUSE_PCC, f"mesh row {r}: fuse PCC {p:.6f} < {FUSE_PCC}"

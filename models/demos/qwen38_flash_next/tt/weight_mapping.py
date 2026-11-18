@@ -113,8 +113,13 @@ class Qwen4ExpCheckpoint:
         self._layers: Dict[int, Dict[str, str]] = {}  # layer -> {short key: original key}
         self._globals: Dict[str, str] = {}
         self._ngram: Dict[int, str] = {}  # n-gram shard index -> original key
+        self._mtp: Dict[str, str] = {}  # MTP head: key without "mtp." -> original key
         for key, filename in weight_map.items():
-            if "visual" in key or key.startswith("mtp"):
+            if key.startswith("mtp."):
+                self._file_of[key] = filename
+                self._mtp[key[len("mtp.") :]] = key
+                continue
+            if "visual" in key:
                 continue
             self._file_of[key] = filename
             short = _short_key(key)
@@ -157,6 +162,11 @@ class Qwen4ExpCheckpoint:
     def globals(self):
         """Lazy state dict of the non-layer weights: tok_embeddings, hyper_connection_mixer.*, output."""
         return LazyStateDict(self, self._globals)
+
+    def mtp(self):
+        """Lazy state dict of the MTP head (keys without "mtp.": fc_*, pre_fc_norm_*, layers.0.*,
+        hyper_connection_mixer.*); empty for a checkpoint without one."""
+        return LazyStateDict(self, self._mtp)
 
     def ngram_table(self):
         """The PLE n-gram embedding table, read row-wise through a memory map."""
@@ -453,9 +463,14 @@ class StateDictCheckpoint:
         self._sd = {}
         self._layers: Dict[int, Dict[str, str]] = {}
         self._globals: Dict[str, str] = {}
+        self._mtp: Dict[str, str] = {}
         ngram = {}
         for key, tensor in state_dict.items():
-            if "visual" in key or key.startswith("mtp"):
+            if key.startswith("mtp."):
+                self._sd[key] = tensor
+                self._mtp[key[len("mtp.") :]] = key
+                continue
+            if "visual" in key:
                 continue
             short = _short_key(key)
             m = NGRAM_SHARD_RE.search(short)
@@ -485,6 +500,9 @@ class StateDictCheckpoint:
 
     def globals(self):
         return LazyStateDict(self, self._globals)
+
+    def mtp(self):
+        return LazyStateDict(self, self._mtp)
 
     def ngram_table(self):
         assert self._ngram is not None, "state dict has no n-gram table"

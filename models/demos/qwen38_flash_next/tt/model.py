@@ -387,6 +387,8 @@ class Qwen38FlashNextModel:
             cache_dir=None if cache_dir is None else cache_dir / "hyper_connection_mixer",
         )
 
+        self.mtp = None  # the MTP head (load_mtp): drafts for speculative decoding
+
         # lm_head [1, 1, H, vocab/cols] per chip.
         self.vocab = g["output.weight"].shape[0]
         assert self.vocab % (self.cols * ttnn.TILE_SIZE) == 0, f"vocab {self.vocab} does not split into tiles"
@@ -498,6 +500,22 @@ class Qwen38FlashNextModel:
     def _embed(self, tokens, ids=None):
         """Host token ids [rows, N] -> initial residual [1, 1, N, 4H], row r's tokens on mesh row r. ids: the same ids
         already on device (_token_ids; a traced decode's fixed buffer, which the caller keeps)."""
+        full = self.embed_tokens(tokens, ids)
+        h = expand_streams(full, self.args.hc_count)
+        ttnn.deallocate(full)
+        return h
+
+    def load_mtp(self, checkpoint, cache_dir=None):
+        """Build the MTP head (tt/mtp.py) from checkpoint.mtp(); its decoder layer rolls back with the main layers
+        (spec_verify.rollback_states)."""
+        from models.demos.qwen38_flash_next.tt.mtp import Qwen38MtpHead
+
+        self.mtp = Qwen38MtpHead(self, checkpoint.mtp(), cache_dir=cache_dir)
+        return self.mtp
+
+    def embed_tokens(self, tokens, ids=None):
+        """Host token ids [rows, N] -> their embeddings [1, 1, N, H] (row r's on mesh row r, full width on every chip
+        of the row); ids: the same ids already on device (the caller keeps them). The MTP head's token input."""
         n = tokens.shape[1]
         owned = ids is None
         if owned:
@@ -508,9 +526,12 @@ class Qwen38FlashNextModel:
         x = ttnn.reshape(x, (1, 1, n, x.shape[-1]))
         full = ttnn.all_gather(x, dim=3, cluster_axis=self.args.tp_axis, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(x)
-        h = expand_streams(full, self.args.hc_count)
-        ttnn.deallocate(full)
-        return h
+        return full
+
+    def lm_head_logits(self, x):
+        """Mixed hidden state [1, 1, N, H] -> device logits (vocab sharded over each row's columns), fp32: the LM
+        head alone (the main model's mixer comes before it in _logits_device; the MTP head brings its own)."""
+        return ttnn.linear(x, self.lm_head, dtype=ttnn.float32, compute_kernel_config=COMPUTE_LM_HEAD)
 
     def _logits(self, h):
         """Residual [1, 1, N, 4H] -> host logits [rows, N, vocab] (fp32)."""
@@ -522,7 +543,7 @@ class Qwen38FlashNextModel:
     def _logits_device(self, h):
         """Residual [1, 1, N, 4H] -> device logits (vocab sharded over each row's columns), fp32."""
         x = self.mixer.mix(h)
-        logits = ttnn.linear(x, self.lm_head, dtype=ttnn.float32, compute_kernel_config=COMPUTE_LM_HEAD)
+        logits = self.lm_head_logits(x)
         ttnn.deallocate(x)
         return logits
 

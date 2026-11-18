@@ -39,13 +39,14 @@ CHIP_USER = "chip_user"  # [1, 1, 1, D] per chip: the chip's own user (QSA runni
 
 
 def mixer_rollback_states(layer):
-    """The layer's GDN or attention state a decode step changes: [(name, tensor, layout)] (live buffers)."""
-    i, att = layer.layer_idx, layer.attention
+    """The layer's GDN or attention state a decode step changes: [(name, tensor, layout)] (live buffers). Names start
+    with the layer's rollback_name (the MTP head's decoder layer has its own) or "layer <index>"."""
+    i, att = getattr(layer, "rollback_name", f"layer {layer.layer_idx}"), layer.attention
     if layer.is_linear:
-        return [(f"layer {i} gdn recurrent", att._row_rec, ROW_USERS_DIM0)] + [
-            (f"layer {i} gdn conv {j}", w, ROW_USERS_DIM1) for j, w in enumerate(att._row_conv)
+        return [(f"{i} gdn recurrent", att._row_rec, ROW_USERS_DIM0)] + [
+            (f"{i} gdn conv {j}", w, ROW_USERS_DIM1) for j, w in enumerate(att._row_conv)
         ]
-    return [(f"layer {i} qsa block sum", att.indexer._acc, CHIP_USER)]
+    return [(f"{i} qsa block sum", att.indexer._acc, CHIP_USER)]
 
 
 def ple_rollback_states(layer):
@@ -58,7 +59,9 @@ def ple_rollback_states(layer):
 def rollback_states(model):
     """Every device tensor a decode step changes that a dropped input must not leave behind: [(name, tensor, layout)].
     The tensors are the model's live buffers (a decode trace reads them in place): commit() writes into them."""
-    return [s for layer in model.layers for s in mixer_rollback_states(layer) + ple_rollback_states(layer)]
+    out = [s for layer in model.layers for s in mixer_rollback_states(layer) + ple_rollback_states(layer)]
+    mtp = getattr(model, "mtp", None)
+    return out + (mixer_rollback_states(mtp.layer) if mtp is not None else [])
 
 
 def ple_contexts(model):
