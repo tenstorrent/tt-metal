@@ -42,7 +42,7 @@ def main():
         if os.environ.get("PFCHAIN") == "1":
             t1 = time.time()
             ch.capture_pf_traces()
-            res(event="pf_traces_captured", secs=round(time.time() - t1, 1))
+            res(event="pf_traces_captured", secs=round(time.time() - t1, 1), plug_same_addr=ch.pf_plug_same_addr)
         rnd = torch.Generator().manual_seed(3)
         ids = [torch.randint(0, 100000, (1, HC.CHUNK), generator=rnd) for _ in range(K)]
         if mesh4:

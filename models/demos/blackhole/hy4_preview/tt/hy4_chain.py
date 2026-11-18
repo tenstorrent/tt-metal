@@ -753,8 +753,20 @@ class Hy4Chain:
 
         for ly in self.layers:
             ly._seg = SegTrace(self.md, ly._mlp_prefill, [1, 1, chunk, HID])
+        # D75-1 guard: the traces' intermediates are freed at the end of each capture; an eager tensor allocated there later is clobbered by the next replay. A "plug" tensor of HY4_B52_PLUG_MB per chip
+        # is allocated and freed right before the captures (the allocator then places the intermediates in that hole) and re-allocated after them (kept forever, so the eager prefill cannot use the hole).
+        mb = int(os.environ.get("HY4_B52_PLUG_MB", "400"))
+        rows = max(1, mb * 1024 * 1024 // (HID * 2) // 32 * 32)
+        mkp = lambda: ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, rows, HID]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.md, ttnn.DRAM_MEMORY_CONFIG
+        )
+        plug = mkp()
+        a0 = plug.buffer_address()
+        ttnn.deallocate(plug)
         for ly in self.layers:
             ly._seg.capture()
+        self._pf_plug = mkp()
+        self.pf_plug_same_addr = self._pf_plug.buffer_address() == a0
 
     def reset(self):
         for ly in self.layers:
