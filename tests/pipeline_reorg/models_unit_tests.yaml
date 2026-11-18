@@ -239,6 +239,8 @@
     pytest --timeout 90 models/demos/blackhole/qwen36/tests/test_attention_tp.py
     pytest --timeout 90 models/demos/blackhole/qwen36/tests/test_gdn_tp.py -k "not test_gdn_tp_prefill"
     pytest --timeout 60 models/demos/blackhole/qwen36/tests/test_mlp_tp.py
+    # host-only checks of the Qwen3.5-9B column prefill profile (the device tests need Qwen3.5-9B on a (1, 4) mesh)
+    pytest --timeout 60 models/demos/blackhole/qwen36/tests/test_prefill_column.py -k "profile or conv_sel_tail"
     pytest --timeout 300 models/demos/blackhole/qwen36/tests/test_model_tp.py -k "not test_model_tp_decode_batched and not test_model_tp_long_prefill_traced"
     # test_all_buckets_fit_trace_region is deselected here and runs last on its own budget (see below);
     # the tests kept here are host-only (monkeypatched, no device), so 120 s is ample.
