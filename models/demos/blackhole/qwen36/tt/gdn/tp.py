@@ -121,6 +121,7 @@ def _gdn_gate(tw, a, memory_config=None):
     decode from such a state loses ~8% of the greedy ids on image requests. The fp32 variant
     (INP_FLOAT32: degree-8 polynomial + exp tail, as the fused decode already uses) is accurate everywhere."""
     mc = {} if memory_config is None else {"memory_config": memory_config}
+    return ttnn.multiply(tw["neg_exp_A"], _softplus_add(a, tw["dt_bias"]), **mc)  # A/B: the bf16 path
     a32 = a if a.dtype == ttnn.float32 else ttnn.typecast(a, ttnn.float32, **mc)
     x = ttnn.add(a32, tw["dt_bias_g32"], **mc)
     if a32 is not a:
