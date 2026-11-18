@@ -139,7 +139,7 @@ class HyperConnection:
         cache_dir: device-weight cache directory (e.g. args.layer_cache_dir(i) / "attn_hyper_connection").
         fused: the fused decode programs (tt/fused/) where they take the operands, the chain otherwise."""
         self.mesh = mesh
-        self.fused = fused
+        self.norm_scale = self.norm_scale_all = None  # norm_scale_all: the fused read's (see fused)
         self.hidden = hidden
         self.hc_count = hc_count
         self.lowrank = hc_lowrank
@@ -188,8 +188,7 @@ class HyperConnection:
         # fp32: 1 + w needs more mantissa bits than bf16 has (HF computes it in fp32 from the bf16 weight).
         # [1, 1, 1, H] in TILE layout is the RMSNorm weight format (one tile row, padded).
         self.norm_scale = [put(lambda s=s: norm_scale(s), f"hc_norm_{s}", dtype=ttnn.float32) for s in range(hc_count)]
-        # The fused read's form: all streams' scales in one row [1, 1, 1, 4H] (built here, never during a trace).
-        self.norm_scale_all = ttnn.concat(self.norm_scale, dim=-1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        self.fused = fused  # with fused: the fused read's joined norm scale (see the property)
 
         def w_di():
             w = torch.zeros(width, self.di_width)
@@ -274,6 +273,20 @@ class HyperConnection:
         ttnn.deallocate(x)
         return x_bf16, di
 
+    @property
+    def fused(self):
+        return self._fused
+
+    @fused.setter
+    def fused(self, value):
+        """The fused programs on or off. Switched on (at construction or later) it builds, once, the fused read's form
+        of the norm scales: all streams in one row [1, 1, 1, 4H] (about 1.25 MiB of DRAM per instance, so only when
+        fused). Switch it on before capturing a trace: the build allocates. Switched off it keeps that tensor, which a
+        captured trace may still read."""
+        self._fused = bool(value)
+        if self._fused and self.norm_scale_all is None and self.norm_scale is not None:
+            self.norm_scale_all = ttnn.concat(self.norm_scale, dim=-1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
     def _fused_read(self, h):
         """The fused read (tt/fused/hc_read.py) -> (x, gains or None), or None where it does not take h."""
         if not (self.fused and hc_read.supports(h, self.hc_count, self.di_width // TILE)):
@@ -307,7 +320,7 @@ class HyperConnection:
         # addcmul and the fused write take one dtype: the GDN blocks return their all-reduced output in fp32 (prefill
         # and decode), rounded to bf16 here first on both paths, so they stay bitwise equal.
         y_cast = ttnn.typecast(y, h.dtype) if y.dtype != h.dtype else y
-        if self.fused and hc_write.supports(h, y_cast, gains):
+        if self.fused and hc_write.supports(h, y_cast, gains, self.hc_count):
             out = hc_write.hc_write(h, y_cast, gains, self.hc_count)
         else:
             inj = ttnn.linear(gains, self.inject_expand, compute_kernel_config=COMPUTE_HIFI4)  # 2 sigmoid(.) per stream

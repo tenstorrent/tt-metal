@@ -6,13 +6,14 @@
 // writes its bf16 tile: page j of act (a low-rank tile), or page 0 of gains (the inject tile).
 //
 // Named compile-time args: cb_dsub, cb_dfwd, cb_dout, sem_sub. Compile-time args: TensorAccessorArgs of act, gains,
-// chained from 0. Runtime args: 0 is root, 1-2 root NoC x, y, 3 slot in the root's cb_dsub, 4 act addr, 5 gains addr,
-// 6 page, 7 is the inject tile.
+// chained from 0. Runtime args: 0 is root, 1-2 root NoC x, y, 3 slot in the root's cb_dsub (NO_SLOT on the root), 4 act
+// addr, 5 gains addr, 6 page, 7 is the inject tile.
 
 #include <cstdint>
 
 #include "api/compile_time_args.h"
 #include "api/dataflow/dataflow_api.h"
+#include "api/debug/assert.h"
 
 void kernel_main() {
     const bool is_root = get_arg_val<uint32_t>(0) != 0;
@@ -31,6 +32,7 @@ void kernel_main() {
     constexpr auto gains_args = TensorAccessorArgs<act_args.next_compile_time_args_offset()>();
 
     if (!is_root) {
+        ASSERT(slot != 0xFFFFFFFFu);  // NO_SLOT (hc_read.py): the root's, never a forwarding reducer's
         const uint32_t bytes = get_tile_size(cb_dfwd);
         cb_wait_front(cb_dfwd, 1);
         noc_async_write(

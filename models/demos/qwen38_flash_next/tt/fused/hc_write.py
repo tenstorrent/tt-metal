@@ -25,19 +25,20 @@ CBS = {"cb_res": 0, "cb_block": 1, "cb_gain": 2, "cb_out": 16}
 CB_PAGES = 2  # double-buffered: the reader fetches the next unit while compute runs
 
 
-def supports(h, y, gains):
-    """Whether the fused write takes these operands: one tile row of interleaved bf16 TILE tensors (DRAM or L1), y as
-    wide as one stream. Otherwise HyperConnection keeps the unfused chain (prefill). A block output in fp32 (GDN) is
-    rounded to bf16 before, as for the chain."""
+def supports(h, y, gains, streams):
+    """Whether hc_write(h, y, gains, streams) takes these operands: one tile row of interleaved bf16 TILE tensors (DRAM
+    or L1), h exactly `streams` streams as wide as y. Otherwise HyperConnection keeps the unfused chain (prefill). A
+    block output in fp32 (GDN) is rounded to bf16 before, as for the chain."""
     tensors = (h, y, gains)
     return (
         all(fp.is_row_tile(t) for t in tensors)
         and all(t.dtype == ttnn.bfloat16 and t.layout == ttnn.TILE_LAYOUT for t in tensors)
         and all(not t.is_sharded() for t in tensors)
         and h.shape[-2] == y.shape[-2] == gains.shape[-2]
-        and h.shape[-1] % y.shape[-1] == 0
+        and h.shape[-1] == streams * y.shape[-1]
         and y.shape[-1] % fp.TILE == 0
         and gains.shape[-1] == fp.TILE
+        and streams <= fp.TILE  # one gain per stream, in the gains tile's columns
     )
 
 

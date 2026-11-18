@@ -56,6 +56,9 @@ SEM_GATHER, SEM_R, SEM_D, SEM_SUB = 0, 1, 2, 3
 # Worker groups of the di sum: more groups split the serial fp32 sum (workers / groups partials, then groups - 1 more
 # on the root), at ndi more cores each.
 MAX_GROUPS = 4
+# The root reducer's cb_dsub slot argument: the root never forwards its sum (dsum_writer takes that path only when
+# is_root is 0, and asserts the slot is not this).
+NO_SLOT = 0xFFFF_FFFF
 
 
 def _f32_bits(x):
@@ -190,7 +193,7 @@ def hc_read_a(h, scale, w_di, streams, eps, inject):
                     [
                         is_root,
                         *fp.noc_xy(mesh, reducers[0][j]),
-                        g - 1 if g else 0,
+                        g - 1 if g else NO_SLOT,  # unused by the root
                         act.buffer_address(),
                         gains.buffer_address(),
                         0 if is_gain else j,

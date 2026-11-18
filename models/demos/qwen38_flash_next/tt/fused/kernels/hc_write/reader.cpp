@@ -57,10 +57,12 @@ void kernel_main() {
         noc.async_read(gains, gain_tile, tile_bytes, {.page_id = 0}, {.offset_bytes = 0});
         noc.async_read_barrier();
         // bf16 tile element (r, c) is 16-bit word (r >> 4) * 512 + (c >> 4) * 256 + (r & 15) * 16 + (c & 15).
+        // Column `stream` into column 0 of every row; columns 16..31 are in faces 1 / 3, 256 words on.
         const CoreLocalMem<volatile uint16_t> words(gain_tile.get_write_ptr());
+        const uint32_t column_offset = (stream >> 4) * 256 + (stream & 15);
         for (uint32_t r = 0; r < 32; ++r) {
             const uint32_t row_start = (r >> 4) * 512 + (r & 15) * 16;
-            words[row_start] = words[row_start + stream];
+            words[row_start] = words[row_start + column_offset];
         }
         residual_tile.push_back(1);
         block_tile.push_back(1);

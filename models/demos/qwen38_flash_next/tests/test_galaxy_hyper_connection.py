@@ -155,9 +155,11 @@ def test_fused_write_is_the_chain(mesh_device, tokens, y_dtype):
     h_tt, y_tt = to_rows(mesh_device, h[:, None]), to_rows(mesh_device, y[:, None], dtype=y_dtype)
     _, gains = hc.forward_pre(h_tt)
     y_bf16 = to_rows(mesh_device, y[:, None])
-    assert hc_write.supports(h_tt, y_bf16, gains) == (tokens <= ttnn.TILE_SIZE)
+    assert hc_write.supports(h_tt, y_bf16, gains, cfg.hc_count) == (tokens <= ttnn.TILE_SIZE)
     chain = per_device(mesh_device, hc.forward_post(h_tt, y_tt, gains))
+    assert hc.norm_scale_all is None, "the fused read's norm scale is built only with fused"
     hc.fused = True
+    assert hc.norm_scale_all is not None
     fused = per_device(mesh_device, hc.forward_post(h_tt, y_tt, gains))
     torch.testing.assert_close(fused, chain, rtol=0, atol=0)
     assert_rows_match(fused, post_ref, PCC, f"fused residual update N={tokens}")
