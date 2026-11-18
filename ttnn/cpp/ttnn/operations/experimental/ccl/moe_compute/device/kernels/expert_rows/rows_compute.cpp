@@ -465,6 +465,15 @@ FORCE_INLINE void down_one_row_tile(const CoreGroups& groups, uint32_t output_ti
     CircularBuffer cb_rows(cb_rows_id);
     pack_target.select(false);
     cb_intermediate.wait_front(row_tiles * intermediate_tiles);
+    // The pack thread and the math thread share the SFPU (registers, constants, load macros). The pack thread's
+    // activation of the job before (kernel_main's step order) may still run: an empty DEST section, released once that
+    // SFPU work is done, before the decode's SFPU setup. The pack thread's next SFPU work, the next job's activation,
+    // waits for that job's gate/up tiles, which the math thread starts after this decode.
+    tile_regs_acquire();
+    tile_regs_commit();
+    tile_regs_wait();
+    PACK((TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU)));
+    tile_regs_release();
     reconfig_full_operand_srca(cb_w_id, cb_pages_id);
     ckernel::gguf_decode_init<fmt>();
     ckernel::dest_srca_mm_init(cb_intermediate_id, cb_pages_id);

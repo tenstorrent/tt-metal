@@ -1326,8 +1326,8 @@ def test_moe_compute_single_card_full_local_b1(mesh_device, mesh_shape):
 )
 @pytest.mark.parametrize(
     "experts_per_device, tokens_per_device, N, hidden_size",
-    [(16, 1, 512, 2048), (16, 32, 768, 2048), (128, 1, 768, 2048), (16, 1, 512, 224)],
-    ids=["e16_t1_n512", "e16_t32_n768", "e128_t1_n768", "e16_t1_h224"],
+    [(16, 1, 512, 2048), (16, 32, 768, 2048), (128, 1, 768, 2048), (16, 64, 768, 2048)],
+    ids=["e16_t1_n512", "e16_t32_n768", "e128_t1_n768", "e16_t64_n768"],
 )
 @pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
 def test_moe_compute_single_card_gguf_w2(mesh_device, mesh_shape, experts_per_device, tokens_per_device, N, hidden_size):
