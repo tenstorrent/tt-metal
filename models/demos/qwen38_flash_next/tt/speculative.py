@@ -60,6 +60,21 @@ class PromptLookupDrafter:
         return []
 
 
+class GivenDrafter:
+    """Drafts set from outside (the MTP head's, Qwen38FlashNextModel.mtp_first_draft / verify_slots): draft(k)
+    returns the given ones, extend() keeps nothing. A SpeculativeBatch drafter like PromptLookupDrafter."""
+
+    def __init__(self):
+        self.tokens = []
+        self.next = []
+
+    def extend(self, tokens):
+        pass
+
+    def draft(self, k):
+        return [int(t) for t in self.next[:k]]
+
+
 def accept(drafts, target):
     """One user's verify step. drafts: its d real draft tokens (d <= k); target: the step's greedy picks for its k + 1
     inputs [last, drafts..., padding] (target[i] follows input i). Returns (a, emitted): a accepted drafts, emitted =

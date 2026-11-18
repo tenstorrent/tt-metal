@@ -80,3 +80,28 @@ def test_fuse_matches_reference(mesh_device):
         p = pcc(got, want)
         print(f"mesh row {r}: fuse PCC {p:.6f}")
         assert p >= FUSE_PCC, f"mesh row {r}: fuse PCC {p:.6f} < {FUSE_PCC}"
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="hardware only")
+def test_mtp_generation_runs_and_matches_greedy(mesh_device):
+    """The whole MTP path on random weights: the prefill pass of the head, its first draft, verify steps with its
+    drafts and their commit. The output equals generate()'s for most users (the one-pass step's dense blocks see more
+    rows per call, so a near-tie may round differently, as in test_galaxy_speculative), in no more steps."""
+    from models.demos.qwen38_flash_next.tests.test_galaxy_speculative import NEW_TOKENS, _repeating_prompts
+    from models.demos.qwen38_flash_next.tt.generator import Qwen38FlashNextGenerator
+
+    model, _, cfg = _model(mesh_device)
+    _, sd = _mtp_state(cfg)
+    model.load_mtp(StateDictCheckpoint(sd))
+    gen = Qwen38FlashNextGenerator(model)
+    prompts = _repeating_prompts(min(cfg.vocab_size, 2000), torch.Generator().manual_seed(53))
+    plain = gen.generate(prompts, NEW_TOKENS, stop_at_eos=False)
+    spec = gen.generate_speculative(prompts, NEW_TOKENS, 1, stop_at_eos=False, drafter="mtp")
+    same = (spec.tokens == plain.tokens).all(dim=1)
+    print(f"plain {plain.decode_steps} steps, MTP {spec.decode_steps} verify steps, identical users {same.tolist()}")
+    assert spec.tokens.shape == plain.tokens.shape
+    assert bool(same.float().mean() >= 2 / 3), "MTP speculative tokens differ from greedy for most users"
+    assert spec.decode_steps <= plain.decode_steps

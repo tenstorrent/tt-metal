@@ -30,7 +30,7 @@ from models.demos.qwen38_flash_next.tt.sampling import SlotRequest, TokenSampler
 from models.demos.qwen38_flash_next.tt.slot_trace import SlotDecodeTrace
 from models.demos.qwen38_flash_next.tt.spec_trace import SlotVerifyTrace, warm_up_all
 from models.demos.qwen38_flash_next.tt.spec_verify import OnePassVerifier, ReferenceVerifier
-from models.demos.qwen38_flash_next.tt.speculative import SpeculativeBatch
+from models.demos.qwen38_flash_next.tt.speculative import GivenDrafter, SpeculativeBatch
 
 
 def user_slots(n_users, rows, cols):
@@ -259,13 +259,20 @@ class Qwen38FlashNextGenerator:
         return Generation(torch.stack(out, dim=1), (end >= 0).tolist(), prefill_s, decode_s, len(out) - 1)
 
     @torch.no_grad()
-    def generate_speculative(self, prompts, max_new_tokens, k, stop_at_eos=True, one_pass=True):
-        """Greedy speculative decoding with prompt-lookup drafts (tt/speculative.py), k drafts per user per verify
-        step: generate()'s tokens in fewer steps when drafts are accepted. one_pass: every user's k + 1 inputs in one
-        pass through the layers (tt/spec_verify.py OnePassVerifier; traced with self.trace: tt/spec_trace.py, which
-        needs spec_tokens = k before the warm-up); False: the reference verify step (k + 1 plain decode steps and a
-        rollback, eager), exactly generate()'s tokens. -> Generation (decode_steps: verify steps)."""
+    def generate_speculative(self, prompts, max_new_tokens, k, stop_at_eos=True, one_pass=True, drafter="lookup"):
+        """Greedy speculative decoding, k drafts per user per verify step: generate()'s tokens in fewer steps when
+        drafts are accepted. one_pass: every user's k + 1 inputs in one pass through the layers (tt/spec_verify.py
+        OnePassVerifier; traced with self.trace: tt/spec_trace.py, which needs spec_tokens = k before the warm-up);
+        False: the reference verify step (k + 1 plain decode steps and a rollback, eager), exactly generate()'s
+        tokens. drafter: "lookup" (prompt lookup, tt/speculative.py) or "mtp" (the model's MTP head, load_mtp: k = 1,
+        eager one-pass; its draft for the next step comes out of each verify step). -> Generation (decode_steps:
+        verify steps)."""
         assert max_new_tokens >= 1, f"max_new_tokens={max_new_tokens}"
+        assert drafter in ("lookup", "mtp"), f"drafter {drafter!r}"
+        mtp = drafter == "mtp"
+        if mtp:
+            assert self.model.mtp is not None, "drafter='mtp' needs the MTP head (model.load_mtp)"
+            assert k == 1 and one_pass and not self.trace, "MTP drafts: k = 1, eager one-pass verify steps"
         if self.trace:
             assert one_pass, "the reference verify step runs eager only"
             assert k in self._spec_ks(), f"traced verify steps of k={k}: put {k} in spec_tokens before the warm-up"
@@ -275,11 +282,22 @@ class Qwen38FlashNextGenerator:
         t0 = time.perf_counter()
         first = self.prefill_forward(prompts).argmax(dim=-1)
         prefill_s = time.perf_counter() - t0
+        assert not mtp or self.last_prefill_path == "slots", "MTP drafts: the row-split prefill has no MTP pass yet"
         n = len(prompts)
         out = [[int(t)] for t in first]
         done = [int(t) in eos and stop_at_eos or max_new_tokens == 1 for t in first]
         batch = SpeculativeBatch(n, k)
         batch.start([p.tolist() for p in prompts], first.tolist())
+        cell = [divmod(s, model.cols) for s in self.slots]
+        if mtp:  # the first drafts: the MTP head's pair (last prompt residual, first output token)
+            batch.drafters = [GivenDrafter() for _ in range(n)]
+            grid_first = torch.zeros(model.rows, model.cols, dtype=torch.long)
+            grid_live = torch.zeros(model.rows, model.cols, dtype=torch.bool)
+            for i, rc in enumerate(cell):
+                grid_first[rc], grid_live[rc] = first[i], not done[i]
+            first_drafts = model.mtp_first_draft(grid_first, grid_live)
+            for i, rc in enumerate(cell):
+                batch.drafters[i].next = [int(first_drafts[rc])]
         if self.trace:
             verifier = self._verify_traces[k]  # the warm-up (in prefill_forward) captured it
         else:
@@ -300,6 +318,10 @@ class Qwen38FlashNextGenerator:
             for i, s in enumerate(self.slots):
                 kept[divmod(s, model.cols)] = result.kept[i]
             verifier.commit(kept)
+            if mtp:  # each user's next draft: the head's draft after its last kept input
+                for i, rc in enumerate(cell):
+                    if active[i]:
+                        batch.drafters[i].next = [int(verifier.drafts[rc][int(result.kept[i]) - 1])]
             steps += 1
             for i, emitted in enumerate(result.emitted):
                 for t in emitted:

@@ -196,3 +196,22 @@ def test_verify_ngram_equals_sequential_lookups():
             if t < n - 1:
                 assert torch.equal(contexts[t][(1, c)], ctx), f"context after input {t}, user {c}"
         assert torch.equal(ple.ple_states[c].token_context, ctx), f"final context, user {c}"
+
+
+def test_bench_spec_mtp_options(expect_error):
+    from models.demos.qwen38_flash_next.perf import bench_spec
+
+    a = bench_spec.parse(["--drafter", "mtp", "--k", "1", "--eager"])
+    assert a.drafter == "mtp" and a.eager
+    with expect_error(AssertionError, "--drafter mtp"):
+        bench_spec.parse(["--drafter", "mtp", "--k", "1", "2"])
+
+
+def test_given_drafter():
+    from models.demos.qwen38_flash_next.tt.speculative import GivenDrafter
+
+    d = GivenDrafter()
+    assert d.draft(1) == []
+    d.next = [7]
+    d.extend([1, 2])
+    assert d.draft(1) == [7] and d.draft(3) == [7]

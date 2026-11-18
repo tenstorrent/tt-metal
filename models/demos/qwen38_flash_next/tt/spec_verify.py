@@ -202,6 +202,10 @@ def commit_device(model, snapshots, masks):
 
     try:
         for name, live, layout in rollback_states(model):
+            if (
+                snapshots and name not in snapshots[0]
+            ):  # a state the step did not run (the MTP head on a step without it)
+                continue
             sources = [snap[name] for snap in snapshots] + [live]
             out = None
             for j, src in enumerate(sources):
@@ -271,10 +275,13 @@ class _Verifier:
 
 
 class OnePassVerifier(_Verifier):
-    """Every user's k + 1 inputs in one pass through the layers (Qwen38FlashNextModel.verify_slots)."""
+    """Every user's k + 1 inputs in one pass through the layers (Qwen38FlashNextModel.verify_slots). With the MTP head
+    loaded, drafts holds its drafts of the last step ([rows, cols, k + 1]: draft j follows pick j)."""
+
+    drafts = None
 
     def _run(self, tokens, active):
-        picks, vpass, contexts = self.model.verify_slots(tokens, active)
+        picks, vpass, contexts, self.drafts = self.model.verify_slots(tokens, active)
         return picks, vpass.snapshots, contexts
 
 

@@ -388,6 +388,7 @@ class Qwen38FlashNextModel:
         )
 
         self.mtp = None  # the MTP head (load_mtp): drafts for speculative decoding
+        self._mtp_last_h = {}  # slot -> its last prompt residual [4H] (host), for mtp_first_draft
 
         # lm_head [1, 1, H, vocab/cols] per chip.
         self.vocab = g["output.weight"].shape[0]
@@ -1471,7 +1472,9 @@ class Qwen38FlashNextModel:
                 step = SlotPass("prefill", ids, valid, cos=cos, sin=sin, chunk=chunk)
                 try:
                     h = self._run_slot_layers(step)
-                    issue_s += time.perf_counter() - issue_t0
+                    if self.mtp is not None:
+                        self._mtp_prefill_pass(h, prompts, lengths, new, begin, n, cos, sin, ratio)
+                    issue_s += time.perf_counter() - issue_t0  # the MTP head's prompt pass is the prefill's work too
                 finally:
                     chunk.free()
                     ttnn.deallocate(cos)
@@ -1484,6 +1487,10 @@ class Qwen38FlashNextModel:
                     for r, c in ends.nonzero().tolist():
                         sel[r, 0, c, c * n + int(valid[r, c]) - 1] = 1.0
                     last = self._pick_rows(h, sel)
+                    if self.mtp is not None:  # the last prompt residuals: the MTP head's first pair (mtp_first_draft)
+                        chips = ttnn.get_device_tensors(last)
+                        for r, c in ends.nonzero().tolist():
+                            self._mtp_last_h[r * self.cols + c] = ttnn.to_torch(chips[r * self.cols]).float()[0, 0, c]
                     out = self._logits(last)  # [rows, cols, vocab]
                     ttnn.deallocate(last)
                     for r, c in ends.nonzero().tolist():
@@ -1503,6 +1510,92 @@ class Qwen38FlashNextModel:
         if all_logits:
             return {s: torch.cat(parts) for s, parts in every.items()}
         return logits
+
+    def _mtp_prefill_pass(self, h, prompts, lengths, new, begin, n, cos, sin, ratio):
+        """The MTP head on a prefill pass (h: the main layers' output rows): pairs (h_t, prompt token t + 1) at the
+        pass's positions, filling the head's KV cache and QSA state. A user's last prompt position is left out (its
+        next token is the first output token, mtp_first_draft runs that pair)."""
+        table = self.slots
+        mtp_len = (lengths - 1).clamp(min=0) * new
+        valid = (mtp_len - begin).clamp(0, n) * new
+        if not valid.any():
+            return
+        ends = new & (mtp_len > begin) & (mtp_len <= begin + n)
+        ids = torch.zeros(self.rows, self.cols, n, dtype=torch.long)
+        for s, p in prompts.items():
+            r, c = table.chip(s)
+            v = int(valid[r, c])
+            ids[r, c, :v] = p[begin + 1 : begin + 1 + v]
+        chunk = PrefillChunk.build(self.mesh, begin, n, valid, ends, ratio)
+        try:
+            step = SlotPass("prefill", ids, valid, cos=cos, sin=sin, chunk=chunk)
+            out = self.mtp.forward(h, ids.reshape(self.rows, -1), step)
+            ttnn.deallocate(out)
+        finally:
+            chunk.free()
+
+    def mtp_first_draft(self, tokens, active):
+        """After prefill_slots (MTP head loaded): the head's pair (last prompt residual, first output token) of every
+        active slot at its last prompt position, which also completes the head's KV and QSA state there. tokens int
+        [rows, cols] (each slot's first output token) -> drafts int64 [rows, cols] (the token after it)."""
+        assert self.mtp is not None, "mtp_first_draft needs load_mtp"
+        tokens = torch.as_tensor(tokens, dtype=torch.long).reshape(self.rows, self.cols)
+        active = torch.as_tensor(active, dtype=torch.bool).reshape(self.rows, self.cols)
+        H4 = self.args.dim * self.args.hc_count
+        last = torch.zeros(self.rows, 1, self.cols, H4)
+        for r, c in active.nonzero().tolist():
+            last[r, 0, c] = self._mtp_last_h[r * self.cols + c]
+        h = ttnn.from_torch(
+            last,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.mesh,
+            mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, dims=(0, None), mesh_shape=tuple(self.mesh.shape)),
+        )  # [1, 1, cols, 4H] per chip: mesh row r's users
+        positions = torch.where(active, self.slots.position - 1, self.slots.position)
+        inputs = SlotDecodeInputs()
+        owned = []
+        try:
+            self.decode_position_inputs(active, inputs=inputs, positions=positions)
+            self.decode_token_inputs(tokens, active, inputs, ngram=self._zero_ngram())
+            step = self._decode_pass(inputs, owned)
+            logits = self.mtp.logits(h, tokens, step, ids=step.ids_device)
+            idx, val, rm = self._greedy_device(logits)
+            drafts = self._greedy_host(idx, val)
+            for t in (logits, idx, val, rm):
+                ttnn.deallocate(t)
+        finally:
+            ttnn.deallocate(h)
+            for t in owned:
+                ttnn.deallocate(t)
+            inputs.free()
+        return drafts
+
+    def _zero_ngram(self):
+        """PLE n-gram embeddings of zeros for every PLE layer ({layer index: bf16 [rows, users, E]}): token inputs of a
+        pass only the MTP head runs (its layer has no PLE), so no n-gram context advances."""
+        return {
+            layer.layer_idx: torch.zeros(self.rows, self.cols, layer.ngram.cfg.embed_dim, dtype=torch.bfloat16)
+            for layer in self._ple_layers()
+        }
+
+    def _decode_pass(self, inputs, owned):
+        """The decode SlotPass of a step's inputs (_unpack_decode; the unpacked tensors go into owned)."""
+        ids, rows, cos, sin, qsa, keep, ngram = self._unpack_decode(inputs, owned)
+        return SlotPass(
+            "decode",
+            inputs.tokens[..., None],
+            inputs.active.long(),
+            cos=cos,
+            sin=sin,
+            rows=rows,
+            positions=inputs.positions,
+            active=inputs.active,
+            qsa=qsa,
+            ids_device=ids,
+            ngram=ngram or None,
+            keep=keep,
+        )
 
     def _slot_passes(self, start, total):
         """(begin, n) of every prefill pass from `start` (a multiple of prefill_chunk) to `total` tokens: the passes of
@@ -2828,45 +2921,58 @@ class Qwen38FlashNextModel:
         once (VerifyPass) -> (each chip's greedy candidate index / value per row of its mesh row, rows token-major
         (_greedy_device), the VerifyPass with its state snapshots). Device ops only, the same for a given QSA width: a
         verify trace captures them, the unpacking of the inputs and the snapshots included."""
-        owned, steps = [], []
+        owned = []
         try:
-            for step_in in inputs:
-                ids, rows, cos, sin, qsa, keep, ngram = self._unpack_decode(step_in, owned)
-                steps.append(
-                    SlotPass(
-                        "decode",
-                        step_in.tokens[..., None],
-                        step_in.active.long(),
-                        cos=cos,
-                        sin=sin,
-                        rows=rows,
-                        positions=step_in.positions,
-                        active=step_in.active,
-                        qsa=qsa,
-                        ids_device=ids,
-                        ngram=ngram or None,
-                        keep=keep,
-                    )
-                )
-            n = len(inputs)
-            # Token-major rows: mesh row r's row t * cols + c is user c's input t (the ids feed the host embedding
-            # path only when the inputs carry no device ids).
-            ids = torch.stack([step_in.tokens for step_in in inputs], dim=1).reshape(self.rows, n * self.cols)
-            vpass = VerifyPass(steps, ids, ids_device=self._verify_ids(steps))
+            h, vpass = self._verify_pass(inputs, owned)
             try:
-                h = self._run_slot_layers(vpass)
-                logits = self._logits_device(h)
-                ttnn.deallocate(h)
-                idx, val, rm = self._greedy_device(logits)
-                ttnn.deallocate(logits)
-                ttnn.deallocate(rm)
+                idx, val = self._verify_greedy(h)
             except Exception:
                 vpass.free_snapshots()
                 raise
+            finally:
+                ttnn.deallocate(h)
         finally:
             for t in owned:
                 ttnn.deallocate(t)
         return idx, val, vpass
+
+    def _verify_pass(self, inputs, owned):
+        """The main layers on a verify step's inputs -> (final residual [1, 1, n * cols, 4H] per mesh row, rows
+        token-major; the VerifyPass). The unpacked inputs go into owned (the caller frees them after every pass that
+        uses the VerifyPass's steps, the MTP head's included)."""
+        steps = [self._decode_pass(step_in, owned) for step_in in inputs]
+        n = len(inputs)
+        # Token-major rows: mesh row r's row t * cols + c is user c's input t.
+        ids = torch.stack([step_in.tokens for step_in in inputs], dim=1).reshape(self.rows, n * self.cols)
+        ids_device = self._verify_ids(steps)
+        if ids_device is not None:
+            owned.append(ids_device)
+        vpass = VerifyPass(steps, ids, ids_device=ids_device)
+        try:
+            return self._run_slot_layers(vpass), vpass
+        except Exception:
+            vpass.free_snapshots()
+            raise
+
+    def _verify_greedy(self, h):
+        """The verify pass's logits and greedy candidates (_greedy_device) -> (idx, val)."""
+        logits = self._logits_device(h)
+        idx, val, rm = self._greedy_device(logits)
+        ttnn.deallocate(logits)
+        ttnn.deallocate(rm)
+        return idx, val
+
+    def _mtp_verify_drafts(self, h, vpass, picks):
+        """The MTP head on a verify pass: pair j of a user is (its residual after input j, its pick j) at input j's
+        position, so the head runs on the same VerifyPass with the picks as tokens (and records its own state
+        snapshots for the commit) -> drafts int64 [rows, cols, n]: draft j is the token after pick j."""
+        tokens = picks.permute(0, 2, 1).reshape(self.rows, -1)  # token-major, as the pass's rows
+        logits = self.mtp.logits(h, tokens, vpass)
+        idx, val, rm = self._greedy_device(logits)
+        drafts = self.verify_picks(idx, val)
+        for t in (logits, idx, val, rm):
+            ttnn.deallocate(t)
+        return drafts
 
     def _verify_ids(self, steps):
         """The verify pass's token ids on device, token-major ([1, n * cols] per mesh row as _embed takes them): the
@@ -2883,25 +2989,38 @@ class Qwen38FlashNextModel:
         return picks.reshape(self.rows, n, self.cols).permute(0, 2, 1).contiguous()
 
     def verify_slots(self, tokens, active):
-        """A one-pass speculative verify step, eager: verify_inputs, verify_slots_device, verify_picks -> (greedy picks
-        int64 [rows, cols, n], the VerifyPass (its snapshots: the state after each input but the last), the host
-        n-gram contexts after each input but the last). Every active slot's position advances by n;
+        """A one-pass speculative verify step, eager: verify_inputs, the main layers, the greedy picks and, with the MTP
+        head loaded, its drafts -> (picks int64 [rows, cols, n] (pick i follows input i), the VerifyPass (its
+        snapshots: the state after each input but the last), the host n-gram contexts after each input but the last,
+        drafts int64 [rows, cols, n] or None (_mtp_verify_drafts)). Every active slot's position advances by n;
         spec_verify.OnePassVerifier.commit rolls back."""
         tokens = torch.as_tensor(tokens, dtype=torch.long)
         active = torch.as_tensor(active, dtype=torch.bool).reshape(self.rows, self.cols)
         n = tokens.shape[-1]
         inputs = [SlotDecodeInputs() for _ in range(n)]
+        owned, drafts = [], None
         try:
             contexts = self.verify_inputs(tokens, active, inputs)
-            idx, val, vpass = self.verify_slots_device(inputs)
-            picks = self.verify_picks(idx, val)
-            ttnn.deallocate(idx)
-            ttnn.deallocate(val)
+            h, vpass = self._verify_pass(inputs, owned)
+            try:
+                idx, val = self._verify_greedy(h)
+                picks = self.verify_picks(idx, val)
+                ttnn.deallocate(idx)
+                ttnn.deallocate(val)
+                if self.mtp is not None:
+                    drafts = self._mtp_verify_drafts(h, vpass, picks)
+            except Exception:
+                vpass.free_snapshots()
+                raise
+            finally:
+                ttnn.deallocate(h)
         finally:
+            for t in owned:
+                ttnn.deallocate(t)
             for step_in in inputs:
                 step_in.free()
         self.slots.position[active] += n
-        return picks, vpass, contexts
+        return picks, vpass, contexts, drafts
 
     def _run_slot_layers(self, step, n_layers=None):
         """The row residual of the pass (after the first n_layers layers, default all): user c's tokens in segment c,

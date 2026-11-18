@@ -41,11 +41,15 @@ def parse(argv=None):
     p.add_argument("--batch", type=int, default=32, help="users (one per chip)")
     p.add_argument("--k", type=int, nargs="+", default=[1, 2, 3, 4], help="draft tokens per verify step")
     p.add_argument("--prompts", choices=("long", "sample"), default="long")
+    p.add_argument("--drafter", choices=("lookup", "mtp"), default="lookup", help="mtp: the model's MTP head (k = 1)")
+    p.add_argument("--eager", action="store_true", help="no traces (the MTP drafts run eager only)")
     p.add_argument("--max-seq-len", type=int, default=None, help="default: isl + osl + max k, rounded up to 1024")
     p.add_argument("--random-weights", action="store_true", help="the random-weight stack (perf/bench.py)")
     p.add_argument("--random-experts", type=int, default=64)
     p.add_argument("--out", type=Path, help="write the results as JSON")
     a = p.parse_args(argv)
+    if a.drafter == "mtp":
+        assert a.k == [1] and a.eager and not a.random_weights, "--drafter mtp: --k 1 --eager, real weights"
     if a.max_seq_len is None:
         a.max_seq_len = -(-(a.isl + a.osl + max(a.k)) // 1024) * 1024
     return a
@@ -68,7 +72,8 @@ def run(gen, a):
     out_tokens = a.osl - 1  # the prefill picks the first output token
     t0 = time.perf_counter()
     plain = gen.generate(ids, a.osl, stop_at_eos=False)
-    plain_split = gen._decode_trace.split_summary(last=plain.decode_steps)
+    eager_step = {"step_ms": 1e3 * plain.decode_s / max(plain.decode_steps, 1)}  # eager: the decode loop's mean
+    plain_split = gen._decode_trace.split_summary(last=plain.decode_steps) if gen.trace else eager_step
     result = {
         "config": {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(a).items()},
         "warm_up": gen.warm_up_report and {"seconds": gen.warm_up_report["seconds"]},
@@ -82,8 +87,11 @@ def run(gen, a):
         "spec": {},
     }
     for k in a.k:
-        spec = gen.generate_speculative(ids, a.osl, k, stop_at_eos=False)
-        split = gen._verify_traces[k].split_summary(last=spec.decode_steps)
+        spec = gen.generate_speculative(ids, a.osl, k, stop_at_eos=False, drafter=a.drafter)
+        if gen.trace:
+            split = gen._verify_traces[k].split_summary(last=spec.decode_steps)
+        else:
+            split = {"steps": spec.decode_steps, "step_ms": 1e3 * spec.decode_s / max(spec.decode_steps, 1)}
         same = (spec.tokens == plain.tokens).all(dim=1)
         # Where each user's output first leaves the plain greedy one (osl: never): a few tokens in points at a bug in
         # the verify step, dozens in at a near-tie the one-pass step's dense blocks (more rows per call) round
@@ -132,7 +140,10 @@ def main(argv=None):
                 random_experts=a.random_experts,
             ),
         )
-        gen.trace, gen.spec_tokens = True, tuple(a.k)
+        if a.drafter == "mtp":
+            args = gen.model.args
+            gen.model.load_mtp(args.checkpoint(), cache_dir=args.weight_cache_path() / "mtp")
+        gen.trace, gen.spec_tokens = not a.eager, (() if a.eager else tuple(a.k))
         result = run(gen, a)
         report(result)
         if a.out:
