@@ -108,6 +108,11 @@ def run(gen, a):
             "ms_per_token": ms_per_token,
             "speedup": result["plain"]["ms_per_token"] / ms_per_token,
             "users_identical": int(same.sum()),
+            # Acceptance per user (Qwen38FlashNextGenerator.last_spec_stats): tokens_per_step is the slowest user's rate
+            # (the batch steps until every user is done); the mean is what continuous batching would see.
+            "acceptance_mean": gen.last_spec_stats["acceptance_mean"],
+            "acceptance_min": gen.last_spec_stats["acceptance_min"],
+            "acceptance_per_user": gen.last_spec_stats["acceptance_per_user"],
             "first_difference": first_difference.tolist(),
             "first_difference_median": float(first_difference.float().median()),
             "users": int(same.numel()),
@@ -118,12 +123,13 @@ def run(gen, a):
 def report(result):
     plain = result["plain"]
     print(f"plain decode: {plain['step_ms']:.1f} ms/step, {plain['ms_per_token']:.1f} ms/token")
-    print("k  verify ms  cost  tokens/step  ms/token  speedup  identical users  first difference (median)")
+    print("k  verify ms  cost  tokens/step  ms/token  speedup  identical users  first difference  acceptance mean/min")
     for k, r in result["spec"].items():
         cost = f"{r['step_cost']:.2f}x" if r["step_cost"] else "-"
         print(
             f"{k}  {r['verify_step_ms']:9.1f}  {cost:>5}  {r['tokens_per_step']:11.2f}  {r['ms_per_token']:8.1f}  "
-            f"{r['speedup']:6.2f}x  {r['users_identical']}/{r['users']}  {r.get('first_difference_median', '-')}"
+            f"{r['speedup']:6.2f}x  {r['users_identical']}/{r['users']}  {r.get('first_difference_median', '-')}  "
+            f"{r.get('acceptance_mean', 0):.3f}/{r.get('acceptance_min', 0):.3f}"
         )
 
 

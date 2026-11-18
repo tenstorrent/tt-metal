@@ -303,6 +303,9 @@ class Qwen38FlashNextGenerator:
         else:
             verifier = (OnePassVerifier if one_pass else ReferenceVerifier)(model, k)
         steps = 0
+        # Per user: verify steps it took and drafts it accepted (last_spec_stats); the batch steps until its slowest
+        # user is done, so steps alone give the slowest user's rate, not the mean acceptance.
+        active_steps, accepted = torch.zeros(n, dtype=torch.long), torch.zeros(n, dtype=torch.long)
         t0 = time.perf_counter()
         while not all(done):
             active = torch.tensor([not d for d in done])
@@ -318,6 +321,8 @@ class Qwen38FlashNextGenerator:
             for i, s in enumerate(self.slots):
                 kept[divmod(s, model.cols)] = result.kept[i]
             verifier.commit(kept)
+            active_steps += active.long()
+            accepted += torch.where(active, result.accepted, 0)
             if mtp:  # each user's next draft: the head's draft after its last kept input
                 for i, rc in enumerate(cell):
                     if active[i]:
@@ -330,6 +335,14 @@ class Qwen38FlashNextGenerator:
                     out[i].append(t)
                     done[i] = (stop_at_eos and t in eos) or len(out[i]) == max_new_tokens
         decode_s = time.perf_counter() - t0
+        rate = accepted.float() / (k * active_steps.clamp(min=1)).float()
+        self.last_spec_stats = {
+            "active_steps": active_steps.tolist(),
+            "accepted": accepted.tolist(),
+            "acceptance_per_user": rate.tolist(),
+            "acceptance_mean": float(accepted.sum()) / max(k * int(active_steps.sum()), 1),
+            "acceptance_min": float(rate.min()),
+        }
         finished = [bool(row) and row[-1] in eos for row in out]
         width = max(len(row) for row in out)
         tokens = torch.stack(

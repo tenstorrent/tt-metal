@@ -63,6 +63,39 @@ def dump(a):
         bench.close_mesh(mesh)
 
 
+# The MTP tensors the device stores as bfp8_b (tt/slot_attention.py load_attention_weights_full, tt/moe.py), [in, out]:
+# the attention projections, the routed and shared experts; the lm_head is the model's (bfp8_b too).
+BFP8_ON_DEVICE = (
+    "mtp.layers.0.self_attn.q_proj.weight",
+    "mtp.layers.0.self_attn.k_proj.weight",
+    "mtp.layers.0.self_attn.v_proj.weight",
+    "mtp.layers.0.self_attn.o_proj.weight",
+    "mtp.layers.0.mlp.shared_expert.gate_proj.weight",
+    "mtp.layers.0.mlp.shared_expert.up_proj.weight",
+    "mtp.layers.0.mlp.shared_expert.down_proj.weight",
+)
+EXPERTS = ("mtp.layers.0.mlp.experts.gate_up_proj", "mtp.layers.0.mlp.experts.down_proj")
+
+
+def bfp8_round_trip(w_out_in):
+    """A [..., out, in] weight as the device holds it: [in, out] in bfp8_b (16 values of a tile row share one exponent),
+    back to bf16 [..., out, in]. Host only (ttnn host tensors)."""
+    import ttnn
+
+    t = w_out_in.transpose(-1, -2).contiguous().float()
+    host = ttnn.from_torch(t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT)
+    return ttnn.to_torch(host).to(torch.bfloat16).transpose(-1, -2).contiguous()
+
+
+def device_rounding(state, lm_head):
+    """The MTP weights and lm_head rounded as the device stores them (bfp8_b): state in place, -> the lm_head."""
+    for k in BFP8_ON_DEVICE:
+        state[k] = bfp8_round_trip(state[k])
+    for k in EXPERTS:  # one expert at a time: [experts, out, in]
+        state[k] = torch.stack([bfp8_round_trip(w) for w in state[k]])
+    return bfp8_round_trip(lm_head)
+
+
 def score(a):
     from transformers import AutoConfig
 
@@ -76,10 +109,13 @@ def score(a):
     text_config._attn_implementation = "sdpa"
     dtype = getattr(torch, a.dtype)
     state = load_mtp_state(ckpt, extra=(EMBED_KEY, LM_HEAD_KEY))
-    embed, lm_head = state.pop(EMBED_KEY).to(dtype), state.pop(LM_HEAD_KEY).to(dtype)
+    embed, lm_head = state.pop(EMBED_KEY), state.pop(LM_HEAD_KEY)
+    if a.device_rounding:
+        lm_head = device_rounding(state, lm_head)
+    embed, lm_head = embed.to(dtype), lm_head.to(dtype)
     gen = range(isl - 1, total - 2)  # drafts of generated tokens: position t drafts t + 2
     prompt = range(0, isl - 2)
-    result = {"users": users, "isl": isl, "osl": total - isl, "variants": {}}
+    result = {"users": users, "isl": isl, "osl": total - isl, "device_rounding": a.device_rounding, "variants": {}}
     for variant in a.variants or VARIANTS:
         head = MtpHead(text_config, variant).load(state).to(dtype).eval()
         hits = {"generated": [], "prompt": []}
@@ -114,6 +150,7 @@ def main(argv=None):
     s.add_argument("--ckpt", help="checkpoint dir (default: the dump's)")
     s.add_argument("--variants", nargs="*", help="default: every mtp_reference variant")
     s.add_argument("--dtype", default="bfloat16", choices=("bfloat16", "float32"))
+    s.add_argument("--device-rounding", action="store_true", help="the MTP and lm_head weights in bfp8_b, as on device")
     s.add_argument("--out", type=Path)
     a = p.parse_args(argv)
     (dump if a.cmd == "dump" else score)(a)
