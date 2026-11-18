@@ -200,7 +200,7 @@ std::optional<MoEExpertRowsParams> ring_with_reason(ForcedKernel forced, const s
 }
 
 // The first input layout rule of the expert rows path that the call breaks, with the observed value, or nullopt.
-std::optional<std::string> input_layout_refusal(const MoEComputeInputs& tensor_args) {
+std::optional<std::string> input_layout_refusal(const MoEComputeParams& args, const MoEComputeInputs& tensor_args) {
     using NamedTensor = std::pair<std::string_view, const ttnn::Tensor*>;
     const std::array<NamedTensor, 3> routing_inputs = {{
         {"expert indices", &tensor_args.tilize_expert_indices_tensor},
@@ -226,8 +226,11 @@ std::optional<std::string> input_layout_refusal(const MoEComputeInputs& tensor_a
         {"W2", &tensor_args.matmul_w2_tensor},
     }};
     for (const auto& [name, tensor] : weights) {
-        if (tensor->dtype() != DataType::BFLOAT4_B) {
-            return fmt::format("the {} weights are {}, expected BFLOAT4_B", name, tensor->dtype());
+        // W2 as GGUF records: UINT32 words of the prepared records (prepare_w2_gguf_tensor_for_moe_compute)
+        const bool gguf = tensor == &tensor_args.matmul_w2_tensor && args.w2_gguf_dtype.has_value();
+        const DataType expected = gguf ? DataType::UINT32 : DataType::BFLOAT4_B;
+        if (tensor->dtype() != expected) {
+            return fmt::format("the {} weights are {}, expected {}", name, tensor->dtype(), expected);
         }
         if (tensor->memory_config().memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED) {
             return fmt::format(
@@ -385,6 +388,18 @@ namespace {
 std::optional<MoEExpertRowsParams> choose_path(
     const MoEComputeParams& args, const MoEComputeInputs& tensor_args, ForcedKernel forced, uint32_t budget) {
     auto* mesh_device = tensor_args.tilize_input_tensor.device();
+    // W2 as GGUF records: only the expert rows path decodes them, on Blackhole, with jobs of one row tile
+    const bool gguf = args.w2_gguf_dtype.has_value();
+    if (gguf) {
+        TT_FATAL(
+            forced != ForcedKernel::Ring,
+            "moe_compute: TT_METAL_MOE_COMPUTE_KERNEL=ring cannot read W2 as GGUF records");
+        TT_FATAL(
+            mesh_device->arch() == tt::ARCH::BLACKHOLE,
+            "moe_compute: W2 as GGUF records runs on Blackhole, not {}",
+            mesh_device->arch());
+        forced = ForcedKernel::ExpertRows;
+    }
     if (forced == ForcedKernel::Ring) {
         return ring_with_reason(forced, "TT_METAL_MOE_COMPUTE_KERNEL=ring");
     }
@@ -398,7 +413,7 @@ std::optional<MoEExpertRowsParams> choose_path(
     }
     // moe_compute's rules before the choice reads the call's tensors and program 1 runs (the launch checks them again)
     MoEComputeDeviceOperation::validate_on_program_cache_miss(args, tensor_args);
-    if (const auto refusal = input_layout_refusal(tensor_args)) {
+    if (const auto refusal = input_layout_refusal(args, tensor_args)) {
         return ring_with_reason(forced, *refusal);
     }
     if (args.num_shared_experts_per_device.value_or(0) > 0 && args.combine_params.has_value()) {
@@ -413,6 +428,23 @@ std::optional<MoEExpertRowsParams> choose_path(
     if (const auto refusal = shape_refusal(shape)) {
         return ring_with_reason(forced, *refusal);
     }
+    // the GGUF W2 reader's CBs come out of the plan's budget
+    const auto shard_banks = shard_banks_of(tensor_args.matmul_w0_w1_tensor);
+    if (gguf) {
+        if (const auto refusal = gguf_w2_refusal(
+                *args.w2_gguf_dtype, shape.hidden_tiles(), shape.intermediate_tiles(), shape.has_bias)) {
+            return ring_with_reason(forced, *refusal);
+        }
+        const uint32_t gguf_cbs = gguf_w2_cb_bytes(
+            gguf_w2_layout(*args.w2_gguf_dtype, shape.hidden_tiles(), shape.intermediate_tiles(), shard_banks.size()));
+        if (gguf_cbs >= budget) {
+            return ring_with_reason(
+                forced, fmt::format("the GGUF W2 reader's CBs ({} B) exceed the {} B CB budget", gguf_cbs, budget));
+        }
+        budget -= gguf_cbs;
+    }
+    // the GGUF decode accumulates in FP32 DEST
+    const bool fp32_dest_acc_en = args.fp32_dest_acc_en || gguf;
     const uint32_t scores_page_bytes = aligned_page(tensor_args.tilize_expert_scores_tensor);
     if (scores_page_bytes != shape.index_page_bytes) {
         return ring_with_reason(
@@ -422,8 +454,7 @@ std::optional<MoEExpertRowsParams> choose_path(
                 scores_page_bytes,
                 shape.index_page_bytes));
     }
-    const auto shard_banks = shard_banks_of(tensor_args.matmul_w0_w1_tensor);
-    const tt::DataFormat partials = partials_format(args.fp32_dest_acc_en);
+    const tt::DataFormat partials = partials_format(fp32_dest_acc_en);
     auto first = plan_expert_rows(mesh_device, shape, shard_banks, budget, 1, partials);
     if (const auto* refusal = std::get_if<std::string>(&first)) {
         return ring_with_reason(forced, *refusal);
@@ -458,8 +489,14 @@ std::optional<MoEExpertRowsParams> choose_path(
         .clock_hz = clock_hz};
     ExpertRowsPlan& one_row_tile = std::get<ExpertRowsPlan>(first);
     const PlanCost one_row_tile_cost = model.cost(one_row_tile);
-    auto chosen = choose_row_tiles(
-        mesh_device, model, shard_banks, budget, partials, CostedPlan{std::move(one_row_tile), one_row_tile_cost});
+    auto chosen = gguf ? std::variant<CostedPlan, std::string>(CostedPlan{std::move(one_row_tile), one_row_tile_cost})
+                       : choose_row_tiles(
+                             mesh_device,
+                             model,
+                             shard_banks,
+                             budget,
+                             partials,
+                             CostedPlan{std::move(one_row_tile), one_row_tile_cost});
     if (const auto* why = std::get_if<std::string>(&chosen)) {
         return ring_with_reason(forced, *why);
     }
@@ -486,7 +523,8 @@ std::optional<MoEExpertRowsParams> choose_path(
         .activation_type = args.activation_type,
         .activation_limit = args.activation_limit,
         .math_fidelity = args.math_fidelity,
-        .fp32_dest_acc_en = args.fp32_dest_acc_en};
+        .fp32_dest_acc_en = fp32_dest_acc_en,
+        .w2_gguf_dtype = args.w2_gguf_dtype};
 }
 
 }  // namespace

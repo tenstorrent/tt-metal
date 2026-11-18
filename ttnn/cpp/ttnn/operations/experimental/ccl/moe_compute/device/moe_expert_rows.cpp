@@ -9,6 +9,7 @@
 #include <cmath>
 #include <limits>
 
+#include <tt-metalium/experimental/gguf.hpp>
 #include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/utils/math.hpp>
@@ -71,12 +72,33 @@ uint32_t layer_address(const ttnn::Tensor& weights, uint32_t layer, uint32_t loc
     return static_cast<uint32_t>(address);
 }
 
+// GGUF W2: the bank address of `layer` of records whose (layer, expert) slice is slice_bytes in a bank.
+uint32_t gguf_layer_address(const ttnn::Tensor& weights, uint32_t layer, uint32_t local_experts, uint32_t slice_bytes) {
+    const uint64_t address =
+        uint64_t{weights.buffer()->address()} + uint64_t{layer} * local_experts * uint64_t{slice_bytes};
+    TT_FATAL(
+        address <= std::numeric_limits<uint32_t>::max(),
+        "moe_compute expert rows: layer {} of the GGUF W2 records at {} B in a bank is past 32 bits",
+        layer,
+        address);
+    return static_cast<uint32_t>(address);
+}
+
+std::optional<GgufW2Layout> gguf_w2_layout_of(const MoEExpertRowsParams& args, uint32_t num_shards) {
+    if (!args.w2_gguf_dtype.has_value()) {
+        return std::nullopt;
+    }
+    return gguf_w2_layout(*args.w2_gguf_dtype, args.shape.hidden_tiles(), args.shape.intermediate_tiles(), num_shards);
+}
+
 std::array<uint32_t, 2> layer_weight_args(
     const MoEExpertRowsParams& args, const MoEExpertRowsInputs& tensor_args, const PreparedLayout& layout) {
     const uint32_t local_experts = args.shape.local_experts;
+    const auto gguf = gguf_w2_layout_of(args, shard_banks_of(tensor_args.w0_w1_tensor).size());
     return {
         layer_address(tensor_args.w0_w1_tensor, args.layer_id, local_experts, layout.w0_w1_piece_tiles),
-        layer_address(tensor_args.w2_tensor, args.layer_id, local_experts, layout.w2_slice_tiles)};
+        gguf ? gguf_layer_address(tensor_args.w2_tensor, args.layer_id, local_experts, gguf->slice_bytes)
+             : layer_address(tensor_args.w2_tensor, args.layer_id, local_experts, layout.w2_slice_tiles)};
 }
 
 // The tiles of one shard per (layer, expert) of prepared weights: their last three dims.
@@ -124,11 +146,20 @@ void MoEExpertRowsDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(!refusal.has_value(), "moe_compute expert rows: {}", refusal.value_or(""));
     const auto& w0_w1 = tensor_args.w0_w1_tensor;
     const auto& w2 = tensor_args.w2_tensor;
+    const DataType w2_dtype = args.w2_gguf_dtype.has_value() ? DataType::UINT32 : DataType::BFLOAT4_B;
     TT_FATAL(
-        w0_w1.dtype() == DataType::BFLOAT4_B && w2.dtype() == DataType::BFLOAT4_B,
-        "moe_compute expert rows: weights must be bfloat4_b, got W0/W1 {} and W2 {}",
+        w0_w1.dtype() == DataType::BFLOAT4_B && w2.dtype() == w2_dtype,
+        "moe_compute expert rows: W0/W1 must be bfloat4_b and W2 {}, got {} and {}",
+        w2_dtype,
         w0_w1.dtype(),
         w2.dtype());
+    if (args.w2_gguf_dtype.has_value()) {
+        const auto refusal =
+            gguf_w2_refusal(*args.w2_gguf_dtype, shape.hidden_tiles(), shape.intermediate_tiles(), shape.has_bias);
+        TT_FATAL(!refusal.has_value(), "moe_compute expert rows: {}", refusal.value_or(""));
+        TT_FATAL(args.row_tiles == 1, "moe_compute expert rows: W2 as GGUF records takes jobs of one row tile");
+        TT_FATAL(args.fp32_dest_acc_en, "moe_compute expert rows: W2 as GGUF records needs fp32_dest_acc_en");
+    }
     const uint32_t indices_page = aligned_page(tensor_args.expert_indices_tensor);
     const uint32_t scores_page = aligned_page(tensor_args.expert_scores_tensor);
     TT_FATAL(
@@ -226,7 +257,19 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
     const PreparedLayout layout = prepared_layout(hidden_tiles, intermediate_tiles, shape.has_bias, num_shards);
     const auto shards = shard_layouts(hidden_tiles, intermediate_tiles, shape.has_bias, num_shards);
     const uint32_t w0_w1_tiles = prepared_tiles_per_expert(tensor_args.w0_w1_tensor.logical_shape());
-    const uint32_t w2_tiles = prepared_tiles_per_expert(tensor_args.w2_tensor.logical_shape());
+    const auto gguf = gguf_w2_layout_of(args, num_shards);
+    if (gguf.has_value()) {
+        const auto& w2_shape = tensor_args.w2_tensor.logical_shape();
+        const uint64_t slice_bytes = uint64_t{w2_shape[-3]} * w2_shape[-2] * w2_shape[-1] * kWordBytes;
+        TT_FATAL(
+            slice_bytes == gguf->slice_bytes,
+            "moe_compute expert rows: the GGUF W2 records hold {} B per (layer, expert) in a bank, expected {} "
+            "(prepare_w2_gguf_tensor_for_moe_compute)",
+            slice_bytes,
+            gguf->slice_bytes);
+    }
+    const uint32_t w2_tiles =
+        gguf.has_value() ? layout.w2_slice_tiles : prepared_tiles_per_expert(tensor_args.w2_tensor.logical_shape());
     TT_FATAL(
         w0_w1_tiles == layout.w0_w1_piece_tiles && w2_tiles == layout.w2_slice_tiles,
         "moe_compute expert rows: weights do not have the prepared layout of hidden size {} / intermediate size {} on "
@@ -260,6 +303,8 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
         cb_scratch,
         cb_ones,
         cb_partials,
+        cb_gguf_pages,  // GGUF W2: the decoder's pages of each record
+        cb_gguf_stage,  // GGUF W2: records of several pages, staged
     };
     const CbSizes& cbs = plan.cbs;
     create_cb(desc, all_set, cb_x, cbs.x_chunks, tt::DataFormat::Float16_b, kTileBytesBf16);
@@ -281,6 +326,35 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
         create_cb(desc, all_set, cb_partials, cbs.partials, format, tt::tile_size(format));
         if (args.fp32_dest_acc_en) {
             unpack_to_dest[cb_partials] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+        }
+    }
+
+    if (gguf.has_value()) {
+        const uint32_t page_bytes = gguf->page_bytes;
+        TT_FATAL(
+            page_bytes == 1024 || page_bytes == 2048 || page_bytes == 4096,
+            "moe_compute expert rows: a GGUF decoder page of {} B",
+            page_bytes);
+        // UInt32 tiles of the page's size: 4 B per datum
+        tt::tt_metal::TileDescriptor page_tile(32, 32, false);
+        if (page_bytes == 1024) {
+            page_tile = tt::tt_metal::TileDescriptor(16, 16, false);
+        } else if (page_bytes == 2048) {
+            page_tile = tt::tt_metal::TileDescriptor(16, 32, false);
+        }
+        desc.cbs.push_back(tt::tt_metal::CBDescriptor{
+            .total_size = 2 * gguf->pages_per_record * page_bytes,
+            .core_ranges = all_set,
+            .format_descriptors = {{tt::tt_metal::CBFormatDescriptor{
+                .buffer_index = static_cast<uint8_t>(cb_gguf_pages),
+                .data_format = tt::DataFormat::UInt32,
+                .page_size = page_bytes,
+                .tile = page_tile,
+            }}},
+        });
+        if (gguf->pages_per_record > 1) {
+            const uint32_t stage_bytes = kGgufW2RecordSlots * gguf->record_stride;
+            create_cb(desc, all_set, cb_gguf_stage, stage_bytes, tt::DataFormat::UInt32, stage_bytes);
         }
     }
 
@@ -354,6 +428,12 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
         {"w0_w1_piece_tiles", layout.w0_w1_piece_tiles},
         {"w2_group_tiles", layout.w2_group_tiles},
         {"w2_slice_tiles", layout.w2_slice_tiles},
+        {"cb_gguf_pages", cb_gguf_pages},
+        {"cb_gguf_stage", cb_gguf_stage},
+        {"gguf_record_bytes", gguf ? gguf->record_bytes : 0u},
+        {"gguf_record_stride", gguf ? gguf->record_stride : 0u},
+        {"gguf_k_groups", gguf ? gguf->k_groups : 0u},
+        {"gguf_slice_bytes", gguf ? gguf->slice_bytes : 0u},
     };
     std::vector<uint32_t> reader_ct_pos;
     tt::tt_metal::TensorAccessorArgs(*tensor_args.expert_indices_tensor.buffer()).append_to(reader_ct_pos);
@@ -415,13 +495,22 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
         {"chunk_blocks", plan.chunk_blocks},
         {"w2_chunk_rows", plan.w2_chunk_rows},
         {"cb_partials", cb_partials},
+        {"cb_gguf_pages", cb_gguf_pages},
     };
+    // GGUF W2: the decode's format and the code that reads and decodes the records
+    tt::tt_metal::KernelDescriptor::Defines gguf_defines;
+    if (gguf.has_value()) {
+        gguf_defines.emplace_back("MOE_W2_GGUF", "1");
+        gguf_defines.emplace_back(
+            "MOE_W2_GGUF_FMT", std::to_string(tt::tt_metal::experimental::gguf_traits(*args.w2_gguf_dtype).format_id));
+    }
 
     desc.kernels.push_back(tt::tt_metal::KernelDescriptor{
         .kernel_source = std::string(kKernelDir) + kReaderKernel,
         .core_ranges = all_set,
         .compile_time_args = std::move(reader_ct_pos),
         .named_compile_time_args = std::move(reader_ct),
+        .defines = gguf_defines,
         .config =
             tt::tt_metal::DataMovementConfigDescriptor{
                 .processor = tt::tt_metal::DataMovementProcessor::RISCV_0,
@@ -443,11 +532,15 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
         .kernel_source = std::string(kKernelDir) + kComputeKernel,
         .core_ranges = all_set,
         .named_compile_time_args = std::move(compute_ct),
+        .defines = gguf_defines,
         .config =
             tt::tt_metal::ComputeConfigDescriptor{
-                .math_fidelity = args.math_fidelity,
+                // GGUF W2: the decoded weight is TF32 in SrcA, whose bits past LoFi's take HiFi2; the decode and its
+                // DEST-fed matmul need the whole DEST in FP32
+                .math_fidelity = gguf.has_value() ? std::max(args.math_fidelity, tt::tt_metal::MathFidelity::HiFi2)
+                                                  : args.math_fidelity,
                 .fp32_dest_acc_en = args.fp32_dest_acc_en,
-                .dst_full_sync_en = false,
+                .dst_full_sync_en = gguf.has_value(),
                 .unpack_to_dest_mode = std::move(unpack_to_dest),
                 .math_approx_mode = true,
             },
@@ -495,7 +588,8 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
              static_cast<uint32_t>(root.y),
              device_id,
              member.half_column ? 1u : 0u,
-             member.half_output ? 1u : 0u});
+             member.half_output ? 1u : 0u,
+             member.output_tiles});
         desc.kernels[kRowsReaderKernelIdx].emplace_runtime_args(member.core, reader_args);
 
         tt::tt_metal::KernelDescriptor::RTArgList writer_args;
@@ -518,7 +612,8 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
              member.output_groups,
              member.ring_position,
              member.half_column ? 1u : 0u,
-             member.half_output ? 1u : 0u});
+             member.half_output ? 1u : 0u,
+             member.output_tiles});
     }
     return desc;
 }

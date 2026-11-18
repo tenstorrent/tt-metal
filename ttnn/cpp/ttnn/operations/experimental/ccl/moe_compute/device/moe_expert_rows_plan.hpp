@@ -208,6 +208,36 @@ JobCycles job_cycles(
     tt::ARCH arch,
     tt::tt_metal::MathFidelity fidelity);
 
+// W2 held as GGUF records (MoEComputeParams::w2_gguf_dtype). The prepared tensor holds, in the bank of each ring
+// position and for each (layer, expert), the records of the position's W2 output tiles: N tile major, each N tile's K
+// groups in order, record_stride bytes apart, in a slice of slice_bytes (the most output tiles of any position). It is
+// a UINT32 row-major tensor of shape (num_cores, L, E, 1, slice_bytes / kGgufW2RowBytes, kGgufW2RowBytes / 4),
+// HEIGHT_SHARDED over the DRAM banks as the BFLOAT4_B weights are.
+constexpr uint32_t kGgufW2RowBytes = 128;
+constexpr uint32_t kGgufW2RecordAlignment = 64;  // DRAM read alignment of a record
+constexpr uint32_t kGgufW2RecordSlots = 3;       // records staged in L1 by the reader, one in flight from DRAM
+
+struct GgufW2Layout {
+    tt::tt_metal::DataType dtype = tt::tt_metal::DataType::INVALID;
+    uint32_t record_bytes = 0;      // one record: 32 N columns by 32 * group_tiles K rows
+    uint32_t record_stride = 0;     // record_bytes rounded up to kGgufW2RecordAlignment
+    uint32_t k_groups = 0;          // records per N tile
+    uint32_t pages_per_record = 0;  // decoder pages a record fills (group_tiles / page_tiles)
+    uint32_t page_bytes = 0;        // a decoder page in L1
+    uint32_t slice_bytes = 0;       // per (layer, expert) in a bank
+};
+
+// Why the expert rows path cannot take W2 as GGUF records of `dtype`, or nullopt.
+std::optional<std::string> gguf_w2_refusal(
+    tt::tt_metal::DataType dtype, uint32_t hidden_tiles, uint32_t intermediate_tiles, bool has_bias);
+
+GgufW2Layout gguf_w2_layout(
+    tt::tt_metal::DataType dtype, uint32_t hidden_tiles, uint32_t intermediate_tiles, uint32_t num_shards);
+
+// CB bytes per core of the GGUF W2 reader: two records of decoder pages, and the staging slots of a record of several
+// pages.
+uint32_t gguf_w2_cb_bytes(const GgufW2Layout& layout);
+
 void create_cb(
     tt::tt_metal::ProgramDescriptor& desc,
     const CoreRangeSet& cores,

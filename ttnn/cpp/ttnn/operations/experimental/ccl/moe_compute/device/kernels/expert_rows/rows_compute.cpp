@@ -18,6 +18,11 @@
 #include "api/dataflow/circular_buffer.h"
 #include "../moe_activation.h"
 #include "expert_rows_common.h"
+#if MOE_W2_GGUF
+#include "api/compute/experimental/dest_srca_mm.h"
+#include "api/compute/experimental/gguf_decode.h"
+#include "experimental/ckernel_gguf_page.h"
+#endif
 
 namespace {
 
@@ -79,6 +84,7 @@ struct CoreGroups {
     uint32_t ring_position;  // of this core's bank: the W2 row rotation
     bool half_column;        // the last column group is a half block-column
     bool half_output;        // the last output group is two tiles wide
+    uint32_t output_tiles;   // real W2 output tiles
     FORCE_INLINE GroupRun columns() const { return {column_groups, half_column}; }
     FORCE_INLINE GroupRun outputs() const { return {output_groups, half_output}; }
 };
@@ -405,6 +411,85 @@ FORCE_INLINE void down_row_tiles(uint32_t job_row_tiles, const CoreGroups& group
     cb_intermediate.pop_front(row_tiles * intermediate_tiles);
 }
 
+#if MOE_W2_GGUF
+// Down projection of a job of one row tile with W2 as GGUF records (MOE_W2_GGUF_FMT): each output tile in turn over
+// every intermediate column in order, its weight tiles decoded on the math thread's SFPU from the decoder's pages in
+// cb_gguf_pages (rows_reader.cpp) and fed from DEST to the matmul (dest_srca_mm). DEST, full sync, FP32: tile 0 the
+// output tile's sum; per K tile the decoded tile, its page and the decoder's scratch in tiles 1-3 or 4-6, alternating,
+// the next K tile's page copied into the other set before the matmul of this one.
+namespace gguf_w2 {
+constexpr uint32_t fmt = MOE_W2_GGUF_FMT;
+constexpr auto L = ckernel::gguf::page_layout<static_cast<ckernel::gguf::Format>(fmt)>();
+constexpr uint32_t cb_pages_id = get_named_compile_time_arg_val("cb_gguf_pages");
+static_assert(!ckernel::gguf::bfp_codes<fmt>, "block-float codes formats place their codes elsewhere in DEST");
+static_assert(intermediate_tiles % L.group_tiles == 0, "the intermediate size is whole K groups");
+static_assert(!weight_stationary, "W2 as GGUF records takes jobs of one row tile");
+constexpr uint32_t sum = 0;
+FORCE_INLINE constexpr uint32_t out_of(uint32_t set) { return set ? 4 : 1; }
+FORCE_INLINE constexpr uint32_t page_of(uint32_t set) { return out_of(set) + 1; }
+
+// One output tile: DEST tile `sum` <- intermediate row tile . W2 column; consumes its K groups' pages.
+FORCE_INLINE void output_tile() {
+    CircularBuffer pages(cb_pages_id);
+    ckernel::gguf_zero_tile(sum);
+    pages.wait_front(1);
+    ckernel::dest_srca_mm_page_to_dest(cb_pages_id, 0, page_of(0));
+    uint32_t set = 0;
+    for (uint32_t kt = 0; kt < intermediate_tiles; ++kt) {
+        const uint32_t out = out_of(set), t = kt % L.group_tiles;
+        if constexpr (ckernel::gguf::group_scales<fmt>) {
+            if (t == 0) {
+                // the group's params into both sets
+                ckernel::gguf_decode_group<fmt, ckernel::GgufDecodeThread::Math, int(out_of(1)) - int(out_of(0))>(
+                    out_of(0));
+            }
+        }
+        ckernel::gguf_decode_tile<fmt>(out, t);
+        ckernel::dest_srca_mm_unpack(cb_intermediate_id, kt);
+        if (kt + 1 < intermediate_tiles) {
+            // the page has been read into DEST and the unpacker has moved on: it goes once its K tiles are decoded
+            if ((kt + 1) % L.page_tiles == 0) {
+                pages.pop_front(1);
+                pages.wait_front(1);
+            }
+            ckernel::dest_srca_mm_page_to_dest(cb_pages_id, 0, page_of(set ^ 1));
+        }
+        ckernel::dest_srca_mm_math(out, sum);
+        set ^= 1;
+    }
+    pages.pop_front(1);
+}
+
+FORCE_INLINE void down_one_row_tile(const CoreGroups& groups, uint32_t output_tiles, PackTarget& pack_target) {
+    CircularBuffer cb_intermediate(cb_intermediate_id);
+    CircularBuffer cb_rows(cb_rows_id);
+    pack_target.select(false);
+    cb_intermediate.wait_front(row_tiles * intermediate_tiles);
+    reconfig_full_operand_srca(cb_w_id, cb_pages_id);
+    ckernel::gguf_decode_init<fmt>();
+    ckernel::dest_srca_mm_init(cb_intermediate_id, cb_pages_id);
+    uint32_t tile = 0;
+    for (uint32_t output_group = 0; output_group < groups.output_groups; ++output_group) {
+        const uint32_t width = groups.outputs().width(output_group);
+        cb_rows.reserve_back(group_tiles);
+        // the slot's tiles past the core's real output tiles are not written out (rows_writer.cpp)
+        for (uint32_t j = 0; j < width && tile < output_tiles; ++j, ++tile) {
+            tile_regs_acquire();
+            output_tile();
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile<true>(sum, cb_rows_id, j);
+            tile_regs_release();
+        }
+        cb_rows.push_back(group_tiles);
+    }
+    cb_intermediate.pop_front(row_tiles * intermediate_tiles);
+    ckernel::dest_srca_mm_uninit();
+    reconfig_full_operand_srca(cb_pages_id, cb_w_id);
+}
+}  // namespace gguf_w2
+#endif
+
 // row tiles of this group's job `job` (cb_ctl, rows_reader.cpp); always 1 with row_tiles = 1
 FORCE_INLINE uint32_t row_tiles_of_job(uint32_t job) {
     return weight_stationary ? CircularBuffer(cb_ctl_id).read_tile_value(0, 1 + job) : 1;
@@ -422,6 +507,10 @@ FORCE_INLINE void gate_up_projection(
 
 FORCE_INLINE void down_projection(
     uint32_t job, const CoreGroups& groups, WeightStream& weights, PackTarget& pack_target) {
+#if MOE_W2_GGUF
+    gguf_w2::down_one_row_tile(groups, groups.output_tiles, pack_target);
+    return;
+#endif
     const uint32_t job_row_tiles = row_tiles_of_job(job);
     if (job_row_tiles == 1) {
         down_one_row_tile(groups, weights, pack_target);
@@ -438,7 +527,8 @@ void kernel_main() {
         .output_groups = get_arg_val<uint32_t>(1),
         .ring_position = get_arg_val<uint32_t>(2),
         .half_column = get_arg_val<uint32_t>(3) == 1,
-        .half_output = get_arg_val<uint32_t>(4) == 1};
+        .half_output = get_arg_val<uint32_t>(4) == 1,
+        .output_tiles = get_arg_val<uint32_t>(5)};
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_x_id, cb_w_id, cb_activated_id);
     if constexpr (has_bias) {

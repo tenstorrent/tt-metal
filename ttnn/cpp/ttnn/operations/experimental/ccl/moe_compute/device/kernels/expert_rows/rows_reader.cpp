@@ -19,6 +19,9 @@
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
 #include "expert_rows_common.h"
+#if MOE_W2_GGUF
+#include "experimental/gguf_page.h"
+#endif
 
 namespace {
 
@@ -812,6 +815,93 @@ FORCE_INLINE void stream_weights(
     noc_async_read_set_trid(0);
 }
 
+#if MOE_W2_GGUF
+// W2 as GGUF records (MOE_W2_GGUF_FMT): per down pass, this core's output tiles of the job's expert, each tile's K
+// groups in order, from the slice of that (layer, expert) in this ring position's bank (moe_expert_rows_plan.hpp
+// GgufW2Layout), into cb_gguf_pages as the decoder's pages. A record of several pages is staged in cb_gguf_stage and
+// copied into its pages within L1; the fp16 scale rows of its first page get their fp32 copies (prepare_scales), which
+// the other pages then take.
+namespace gguf_w2 {
+using namespace experimental::gguf;
+constexpr auto FMT = static_cast<Format>(MOE_W2_GGUF_FMT);
+constexpr PageLayout L = page_layout<FMT>();
+constexpr uint32_t P = L.group_tiles / L.page_tiles;  // pages per record
+constexpr uint32_t scale_bytes = L.scale_rows * 64;
+constexpr uint32_t page_bytes = L.rows * 64;
+constexpr uint32_t record_bytes = get_named_compile_time_arg_val("gguf_record_bytes");
+constexpr uint32_t record_stride = get_named_compile_time_arg_val("gguf_record_stride");
+constexpr uint32_t k_groups = get_named_compile_time_arg_val("gguf_k_groups");
+constexpr uint32_t slice_bytes = get_named_compile_time_arg_val("gguf_slice_bytes");
+constexpr uint32_t slots = 3;  // expert_rows_host::kGgufW2RecordSlots: one record in flight, one being copied
+constexpr uint32_t local_trid = slots + 1;
+constexpr bool shared_scales = L.fp16_rows > 0;
+static_assert(!is_codebook<FMT>(), "codebook formats are not read here");
+static_assert(record_bytes == scale_bytes + P * L.code_bytes, "a record is its scale rows then its codes parts");
+static_assert(P > 1 || (L.code_offset == 0 && L.fp16_rows == 0 && L.scale_offset == L.code_bytes));
+
+FORCE_INLINE uint64_t record_address(uint32_t bank, uint32_t w2_addr, uint32_t expert, uint32_t record) {
+    return get_noc_addr_from_bank_id<true>(bank, w2_addr + expert * slice_bytes + record * record_stride);
+}
+
+FORCE_INLINE void stream_pass(uint32_t bank, uint32_t w2_addr, uint32_t expert, uint32_t first_tile, uint32_t tiles) {
+    CircularBuffer pages(get_named_compile_time_arg_val("cb_gguf_pages"));
+    const uint32_t first = first_tile * k_groups, total = tiles * k_groups;
+    if constexpr (P == 1) {
+        // the record is the decoder's page: codes, then the scale row at scale_offset
+        for (uint32_t i = 0; i < total; ++i) {
+            pages.reserve_back(1);
+            noc_async_read(record_address(bank, w2_addr, expert, first + i), pages.get_write_ptr(), record_bytes);
+            noc_async_read_barrier();
+            pages.push_back(1);
+        }
+    } else {
+        CircularBuffer stage(get_named_compile_time_arg_val("cb_gguf_stage"));
+        const uint32_t stage_addr = stage.get_write_ptr();  // reserved once by kernel_main, never pushed
+        auto read_record = [&](uint32_t i) {
+            noc_async_read_set_trid(1 + i % slots);
+            noc_async_read(
+                record_address(bank, w2_addr, expert, first + i),
+                stage_addr + (i % slots) * record_stride,
+                record_bytes);
+        };
+        auto copy = [&](uint32_t from, uint32_t bytes, uint32_t to) {
+            noc_async_read_set_trid(local_trid);
+            noc_async_read(get_noc_addr(from), to, bytes);
+        };
+        if (total > 0) {
+            read_record(0);
+        }
+        for (uint32_t i = 0; i < total; ++i) {
+            if (i + 1 < total) {
+                read_record(i + 1);  // its slot held record i - 2, whose copies are done
+            }
+            noc_async_read_barrier_with_trid(1 + i % slots);
+            pages.reserve_back(P);
+            const uint32_t from = stage_addr + (i % slots) * record_stride, to = pages.get_write_ptr();
+            for (uint32_t p = 0; p < P; ++p) {
+                copy(from + scale_bytes + p * L.code_bytes, L.code_bytes, to + p * page_bytes + L.code_offset);
+                if (p == 0 || !shared_scales) {
+                    copy(from, scale_bytes, to + p * page_bytes + L.scale_offset);
+                }
+            }
+            noc_async_read_barrier_with_trid(local_trid);
+            if constexpr (shared_scales) {
+                invalidate_l1_cache();
+                prepare_scales<FMT>(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(to + L.scale_offset));
+                asm volatile("fence" ::: "memory");
+                for (uint32_t p = 1; p < P; ++p) {
+                    copy(to + L.scale_offset, L.scale_bytes, to + p * page_bytes + L.scale_offset);
+                }
+                noc_async_read_barrier_with_trid(local_trid);
+            }
+            pages.push_back(P);
+        }
+        noc_async_read_set_trid(0);
+    }
+}
+}  // namespace gguf_w2
+#endif
+
 }  // namespace
 
 void kernel_main() {
@@ -840,6 +930,7 @@ void kernel_main() {
     const uint32_t device_id = get_arg_val<uint32_t>(arg++);
     const bool half_column = get_arg_val<uint32_t>(arg++) == 1;
     const bool half_output = get_arg_val<uint32_t>(arg++) == 1;
+    [[maybe_unused]] const uint32_t output_tiles = get_arg_val<uint32_t>(arg++);  // real W2 output tiles
     const CommonArgs common = common_args();
     const bool root = core_index == 0;
 
@@ -885,6 +976,24 @@ void kernel_main() {
         .half_output = half_output};
     const uint32_t passes = 2 * jobs.count;
     StreamCursor cursor(jobs, groups, passes, w0_w1_addr, w2_addr, bank, common.piece_banks_arg);
+#if MOE_W2_GGUF
+    // the gate/up passes stream their BFLOAT4_B blocks into cb_w as without GGUF, each down pass its records
+    static_assert(!weight_stationary, "W2 as GGUF records takes jobs of one row tile");
+    if constexpr (gguf_w2::P > 1) {
+        CircularBuffer(get_named_compile_time_arg_val("cb_gguf_stage")).reserve_back(1);
+    }
+    for (uint32_t pass_index = 0; pass_index < passes; ++pass_index) {
+        const Pass pass = pass_at(pass_index, passes, jobs.count);
+        if (pass.projection == Projection::GateUp) {
+            cursor.pass = pass_index;
+            stream_weights(noc, cb_w, cursor, single_pass_blocks(groups, Projection::GateUp), bank);
+        } else {
+            gguf_w2::stream_pass(
+                bank, w2_addr, jobs.expert(pass.job), expert_rows::group_tiles * first_output_group, output_tiles);
+        }
+    }
+#else
     stream_weights(noc, cb_w, cursor, stream_blocks(jobs, groups, passes), bank);
+#endif
     noc.async_write_barrier();  // the root's table block
 }

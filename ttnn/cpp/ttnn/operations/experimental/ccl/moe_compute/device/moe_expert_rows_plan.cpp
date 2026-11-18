@@ -8,6 +8,7 @@
 #include <array>
 #include <set>
 
+#include <tt-metalium/experimental/gguf.hpp>
 #include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/utils/math.hpp>
 
@@ -667,6 +668,53 @@ CombineLayout combine_layout(uint32_t tokens, uint32_t top_k, uint32_t hidden_si
     layout.scratch_stage = cursor.take(2 * layout.batch_rows * layout.row_stride);
     layout.bytes = cursor.end;
     return layout;
+}
+
+std::optional<std::string> gguf_w2_refusal(
+    tt::tt_metal::DataType dtype, uint32_t hidden_tiles, uint32_t intermediate_tiles, bool has_bias) {
+    // the formats whose records the expert rows kernels decode (their pages need no lookups or block-float codes)
+    if (dtype != tt::tt_metal::DataType::GGUF_Q6_K) {
+        return fmt::format("W2 as GGUF records takes GGUF_Q6_K, got {}", dtype);
+    }
+    if (has_bias) {
+        return std::string("W2 as GGUF records takes no bias");
+    }
+    const tt::tt_metal::experimental::GgufTraits& f = tt::tt_metal::experimental::gguf_traits(dtype);
+    if (intermediate_tiles % f.group_tiles != 0 || (intermediate_tiles * 32) % f.block_elems != 0) {
+        return fmt::format(
+            "intermediate size {} is not whole {} K groups of {} rows",
+            intermediate_tiles * 32,
+            dtype,
+            f.page_height());
+    }
+    if (hidden_tiles == 0) {
+        return std::string("hidden size 0");
+    }
+    return std::nullopt;
+}
+
+GgufW2Layout gguf_w2_layout(
+    tt::tt_metal::DataType dtype, uint32_t hidden_tiles, uint32_t intermediate_tiles, uint32_t num_shards) {
+    const tt::tt_metal::experimental::GgufTraits& f = tt::tt_metal::experimental::gguf_traits(dtype);
+    GgufW2Layout layout;
+    layout.dtype = dtype;
+    layout.record_bytes = f.page_bytes();
+    layout.record_stride = tt::round_up(layout.record_bytes, kGgufW2RecordAlignment);
+    layout.k_groups = intermediate_tiles / f.group_tiles;
+    layout.pages_per_record = f.group_tiles / f.page_tiles;
+    layout.page_bytes = f.l1_page_bytes();
+    uint32_t most_tiles = 0;
+    for (const ShardLayout& shard : shard_layouts(hidden_tiles, intermediate_tiles, false, num_shards)) {
+        most_tiles = std::max(most_tiles, shard.output_tiles);
+    }
+    layout.slice_bytes = tt::round_up(most_tiles * layout.k_groups * layout.record_stride, kGgufW2RowBytes);
+    return layout;
+}
+
+uint32_t gguf_w2_cb_bytes(const GgufW2Layout& layout) {
+    const uint32_t pages = 2 * layout.pages_per_record * layout.page_bytes;
+    const uint32_t stage = layout.pages_per_record > 1 ? kGgufW2RecordSlots * layout.record_stride : 0;
+    return align_to_part(pages) + align_to_part(stage);
 }
 
 void create_cb(
