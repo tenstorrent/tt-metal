@@ -149,14 +149,16 @@ void kernel_main() {
 
         // o = q_decay @ S + intra @ v_new
         WAIT(cb_qdecay, ck);
-        mm(cb_qdecay, cur_S, cb_ointer, Ct, Kt, Vt, false);  // o_inter = q_decay @ S
+        mm(cb_qdecay, cur_S, cb_ointer, Ct, Kt, Vt, false);
         WAIT(cb_ointer, cv);
         POP(cb_qdecay, ck);
+
         WAIT(cb_intra, cc);
-        mm(cb_intra, cb_vnew, cb_scr1, Ct, Ct, Vt, false);  // intra_v = intra @ v_new
+        mm(cb_intra, cb_vnew, cb_scr1, Ct, Ct, Vt, false);
         WAIT(cb_scr1, cv);
         POP(cb_intra, cc);
-        ew(cb_ointer, cb_scr1, cb_out, cv, 0);  // o -> cb_out (drained by writer)
+
+        ew(cb_ointer, cb_scr1, cb_out, cv, 0);
         POP(cb_ointer, cv);
         POP(cb_scr1, cv);
 

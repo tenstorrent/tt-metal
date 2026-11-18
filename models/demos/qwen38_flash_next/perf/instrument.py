@@ -118,6 +118,7 @@ BLOCK_METHODS = (
     "forward_prefill_slots",
     "forward_decode_slots",
     "forward_prefill_rows",
+    "forward_prefill_users",
     "forward_decode_row",
 )
 PLE_METHODS = ("_ple", "_ple_slots")

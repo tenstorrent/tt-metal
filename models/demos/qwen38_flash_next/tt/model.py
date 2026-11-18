@@ -42,10 +42,12 @@ from models.demos.blackhole.qwen36.tt.tp_common import tp_mapper
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
 from models.demos.qwen38_flash_next.tt.attention import full_head_tables
 from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecoderLayer
+from models.demos.qwen38_flash_next.tt.device_memory import dram_line, dram_per_chip
 from models.demos.qwen38_flash_next.tt.gdn import gdn_state_dtype
 from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection, expand_streams
 from models.demos.qwen38_flash_next.tt.moe import MoEConfig
 from models.demos.qwen38_flash_next.tt.ngram_embedding import NGramConfig, Qwen38NGramEmbedding
+from models.demos.qwen38_flash_next.tt.prefix_cache import PrefixSnapshotIndex, plan_resume
 from models.demos.qwen38_flash_next.tt.row_split import (
     ROW_ALIGN,
     RowSplitMesh,
@@ -55,8 +57,10 @@ from models.demos.qwen38_flash_next.tt.row_split import (
     row_split_fits,
 )
 from models.demos.qwen38_flash_next.tt.run_config import RunConfig, check_async_tp_reduce
+from models.demos.qwen38_flash_next.tt.sampling import CANDIDATES_PER_CHIP
 from models.demos.qwen38_flash_next.tt.slot_attention import PrefillChunk, QSADecodeInputs, decode_width
 from models.demos.qwen38_flash_next.tt.slots import (
+    DECODE_CQ,
     DecodeKeep,
     DecodePack,
     SlotDecodeInputs,
@@ -68,6 +72,9 @@ from models.demos.qwen38_flash_next.tt.sparse_moe import Fabric2dBuffers
 from models.demos.qwen38_flash_next.tt.tp_async_reduce import TPAsyncReducer
 from models.demos.qwen38_flash_next.tt.weight_mapping import check_weight_coverage
 from models.tt_transformers.tt.ccl import TT_CCL
+
+# ensure_warm key of the sampling-candidate programs (one shape: a decode step's logits).
+CANDIDATES_WARM_KEY = ("candidates",)
 
 # GDN prefill runs in chunks of this many tokens.
 PREFILL_CHUNK = 128
@@ -164,6 +171,7 @@ class Qwen38FlashNextModel:
         gdn_decode_fused=None,
         slot_users=False,
         enable_async_tp_reduce=None,
+        prefix_snapshots=0,
     ):
         """checkpoint: Qwen4ExpCheckpoint (lazy safetensors) or StateDictCheckpoint (tests), read through
         .layer(i), .globals() and .ngram_table(). n_layers: the first n decoder layers (all when None).
@@ -173,10 +181,13 @@ class Qwen38FlashNextModel:
         layers (default: the model's; tests lower the budget). prefill_chunk: tokens per prefill pass and user (a
         multiple of PREFILL_CHUNK; default PREFILL_CHUNK_TOKENS, SLOT_PREFILL_CHUNK_TOKENS with slot_users).
         slot_users: one user per chip (prefill_slots / decode_slots, tt/slots.py) instead of one per mesh row.
-        gdn_decode_fused: GDN decode through the fused gdn_decode op (Qwen38FlashNextDecoderLayer).
+        gdn_decode_fused: GDN decode through the fused gdn_decode op (Qwen38FlashNextDecoderLayer); on by default,
+        False runs the ttnn op chain instead.
         multicore_router, gdn_decode_fused, enable_async_tp_reduce: None takes the switch of args.run_config
         (tt/run_config.py, which sets args.moe_multicore_router and args.gdn_decode_fused); log_active_config reports
-        what the built model runs."""
+        what the built model runs.
+        prefix_snapshots: with slot_users, prefix caching (tt/prefix_cache.py) with a pool of this many GDN / PLE state
+        snapshots per chip; 0: none."""
         run_config = getattr(args, "run_config", None) or RunConfig.from_env()
         if enable_async_tp_reduce is None:
             enable_async_tp_reduce = run_config.async_tp_reduce
@@ -301,12 +312,30 @@ class Qwen38FlashNextModel:
         self._decode_pack = None  # DecodePack of the decode inputs (decode_pack)
         self._token_pack = None  # DecodePack of the decode inputs that depend on the tokens (token_pack)
         self._row_split = None  # RowSplitMesh, built on the first prefill_row_split
+        # Prefix caching: the snapshot pool is allocated here, before any decode trace is captured.
+        self.prefix_cache = None
+        if prefix_snapshots:
+            assert slot_users, "prefix caching needs slot_users=True"
+            before = dram_per_chip(self.mesh)
+            for layer in self.layers:
+                layer.init_snapshots(prefix_snapshots)
+            self.prefix_cache = PrefixSnapshotIndex(self.rows, self.cols, prefix_snapshots, align=self.prefill_chunk)
+            per_entry = sum(layer.snapshot_bytes() for layer in self.layers) * self.cols
+            after = dram_per_chip(self.mesh)
+            # The estimate next to what the allocator reports (the pool is allocated eagerly, here).
+            measured = f", allocated {(after[0] - before[0]) / 2**20:.0f} MiB" if before and after else ""
+            logger.info(
+                f"Prefix cache: {prefix_snapshots} state snapshots per user, estimated "
+                f"{prefix_snapshots * per_entry / 2**20:.0f} MiB of DRAM per chip{measured}; {dram_line(self.mesh)}"
+            )
 
     def reset_state(self):
         """New sequences on every row: clear the GDN / attention / PLE state of every layer."""
         for layer in self.layers:
             layer.reset_state()
         self.position = 0
+        if self.prefix_cache is not None:
+            self.prefix_cache.clear()
 
     def _check_tokens(self, tokens, what):
         """Host ids must be integers inside the embedding table: ttnn.embedding does not bound-check them."""
@@ -357,6 +386,95 @@ class Qwen38FlashNextModel:
         ttnn.deallocate(x)
         return logits
 
+    def _greedy_device(self, logits):
+        """Device logits (_logits_device) -> each chip's best candidate per user of its row, over its vocab part:
+        (index in the part [1, 1, cols, 1] uint32, value [1, 1, cols, 1] fp32, both ROW_MAJOR), and the logits
+        ROW_MAJOR [1, 1, cols, vocab / cols] (_logits_row_major, which the full read-back reads). Device ops only (a
+        decode trace captures them); _greedy_host picks among the row's chips. The caller keeps logits and owns the
+        outputs. On the ROW_MAJOR logits, because there both ops split the users' rows over the cores: on the TILE
+        logits argmax runs on one core (~5.6 ms per step) and gather scans the whole part per tile row (~31 ms)."""
+        rm = self._logits_row_major(logits)
+        idx = ttnn.argmax(rm, dim=-1, keepdim=True)  # first index of the part's maximum
+        # The logit at that index, gathered (a copy, so the exact fp32 value: a max reduction rounds its inputs).
+        val = ttnn.gather(rm, dim=-1, index=idx)
+        return idx, val, rm
+
+    def _greedy_host(self, idx, val):
+        """_greedy_device's candidates -> greedy token ids [rows, cols] (long): per user the highest value over its row's
+        chips, the lowest vocabulary index among equal maxima, so the same ids as torch.argmax of the full logits.
+        Reads back 2 values per user and chip instead of the vocabulary."""
+        cols = self.cols
+        compose = ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 3))
+        # [rows, 1, users, chips]: user u of row r, the candidate of the row's chip c (vocab part c)
+        idx_h = ttnn.to_torch(idx, mesh_composer=compose).reshape(self.rows, cols, cols).long()
+        val_h = ttnn.to_torch(val, mesh_composer=compose).reshape(self.rows, cols, cols).float()
+        ids = idx_h + torch.arange(cols) * (self.vocab // cols)  # global vocabulary index
+        best = val_h.max(dim=-1, keepdim=True).values
+        return torch.where(val_h == best, ids, torch.iinfo(torch.long).max).min(dim=-1).values
+
+    def _candidates_device(self, logits, logits_rm):
+        """Device logits (_logits_device) and their ROW_MAJOR copy (_greedy_device) -> each chip's CANDIDATES_PER_CHIP
+        best logits per user of its row, over its vocab part (tt/sampling.py): (index in the part [1, 1, cols, K]
+        uint32, exact fp32 value [1, 1, cols, K], both ROW_MAJOR). ttnn.topk takes bf16 only, so it picks the positions
+        (stable: lowest index among equal values) on a bf16 copy padded with -inf to a power of two, and the fp32
+        logits are gathered there, from the ROW_MAJOR copy (on TILE, gather reads the whole part per tile row). Device ops only (a decode trace
+        captures them). The caller keeps logits and owns the outputs."""
+        x = ttnn.typecast(logits, ttnn.bfloat16)
+        width = x.shape[-1]
+        padded = 1 << (width - 1).bit_length()
+        if padded != width:
+            xp = ttnn.pad(x, ((0, 0), (0, 0), (0, 0), (0, padded - width)), value=float("-inf"))
+            ttnn.deallocate(x)
+            x = xp
+        top_val, idx = ttnn.topk(x, CANDIDATES_PER_CHIP, dim=-1, largest=True, sorted=True, stable=True)
+        ttnn.deallocate(x)
+        ttnn.deallocate(top_val)
+        if idx.dtype != ttnn.uint32:
+            idx32 = ttnn.typecast(idx, ttnn.uint32)
+            ttnn.deallocate(idx)
+            idx = idx32
+        idx_rm = ttnn.to_layout(idx, ttnn.ROW_MAJOR_LAYOUT)
+        if idx_rm is not idx:
+            ttnn.deallocate(idx)
+        val = ttnn.gather(logits_rm, dim=-1, index=idx_rm)
+        return idx_rm, val
+
+    def sampling_candidates(self, logits, logits_rm):
+        """A decode step's sampling candidates, computed on demand from its device logits (outside the decode trace,
+        so greedy-only steps do not pay the top-k) -> _candidates_host's (global ids, fp32 values). Their programs
+        are compiled in the decode traces' warm-up (warm_sampling_candidates), so this never compiles between trace
+        replays; in an eager session the first call compiles them (with traces captured and no warm-up, ensure_warm
+        raises)."""
+        keys = self.ensure_warm({CANDIDATES_WARM_KEY})
+        programs = self._program_count()
+        idx, val = self._candidates_device(logits, logits_rm)
+        self._check_no_new_programs(programs, "sampling candidates")
+        self._mark_warm(keys)
+        try:
+            return self._candidates_host(idx, val)
+        finally:
+            ttnn.deallocate(idx)
+            ttnn.deallocate(val)
+
+    def warm_sampling_candidates(self, logits, logits_rm):
+        """Compile the sampling-candidate programs on these logits (a decode trace's warm-up, before its capture)."""
+        keys = self.ensure_warm({CANDIDATES_WARM_KEY})
+        for t in self._candidates_device(logits, logits_rm):
+            ttnn.deallocate(t)
+        self._mark_warm(keys)
+
+    def _candidates_host(self, idx, val):
+        """_candidates_device's outputs -> (global vocabulary ids [rows, cols, chips, K] long, fp32 values [rows, cols,
+        chips, K]): user (r, c), the K candidates of each chip of row r. Reads 2 x K values per user and chip."""
+        cols = self.cols
+        compose = ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 3))
+        k = CANDIDATES_PER_CHIP
+        # per chip [1, 1, users, K] -> [rows, 1, users, chips * K] -> [rows, users, chips, K]
+        idx_h = ttnn.to_torch(idx, mesh_composer=compose).reshape(self.rows, cols, cols, k).long()
+        val_h = ttnn.to_torch(val, mesh_composer=compose).reshape(self.rows, cols, cols, k).float()
+        ids = idx_h + (torch.arange(cols) * (self.vocab // cols)).reshape(1, 1, cols, 1)
+        return ids, val_h
+
     def _logits_host(self, logits):
         """Device logits (_logits_device) -> host [rows, N, vocab] (fp32). The caller keeps the device tensor."""
         return self._logits_compose(self._logits_read(logits))
@@ -365,12 +483,32 @@ class Qwen38FlashNextModel:
         """The read-back half of _logits_host: device logits -> the per-chip host tensors (waits for the device)."""
         return ttnn.from_device(logits)
 
+    def decode_logits_read(self, logits_rm):
+        """A decode step's ROW_MAJOR logits (decode_slots_device, untilized in the step) -> the per-chip host tensors.
+        Only the users' rows are read back, not the tile padding (~15 -> ~1.6 ms per step), and the host does not
+        untilize them. The untilize copies the values, so they are bit-equal to the TILE logits'. The read is enqueued
+        on DECODE_CQ behind the step and blocks until the copy is on the host, so a later replay, which overwrites the
+        trace's outputs, cannot change what it returns; the composition then works on the host copy only."""
+        return ttnn.from_device(logits_rm, queue_id=DECODE_CQ)
+
+    def _logits_row_major(self, logits):
+        """Device logits (TILE, the users' rows padded to a tile) -> ROW_MAJOR with only the users' rows."""
+        return ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
     def _logits_compose(self, logits):
-        """The host half of _logits_host: per-chip host logits -> [rows, N, vocab] fp32 torch."""
-        out = ttnn.to_torch(
-            logits, mesh_composer=ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 3))
-        )
-        return out.reshape(self.rows, -1, self.vocab).float()
+        """The host half of _logits_host (and of a decode step's read-back, decode_logits_read): per-chip host logits
+        -> [rows, N, vocab] fp32 torch. Each chip's [1, 1, N, vocab / cols] part is converted alone and the parts are
+        concatenated with torch (row r: its chips' parts along the vocabulary): the same tensor as ConcatMesh2dToTensor
+        dims=(0, 3), which took ~120 ms for a decode step's 32 x 1 MB parts against ~10 ms (most of it the per-chip
+        to_torch)."""
+        parts = [ttnn.to_torch(t) for t in ttnn.get_device_tensors(logits)]  # mesh coordinates in row-major order
+        assert len(parts) == self.rows * self.cols, (len(parts), self.rows, self.cols)
+        cols = self.cols
+        # Each mesh row's parts concatenated straight into its slice of one buffer: one copy, no row intermediates.
+        out = torch.empty(self.rows, 1, parts[0].shape[-2], self.vocab, dtype=parts[0].dtype)
+        for r in range(self.rows):
+            torch.cat(parts[r * cols : (r + 1) * cols], dim=3, out=out[r : r + 1])
+        return out.reshape(self.rows, -1, self.vocab).float()  # .float(): no copy for the fp32 logits
 
     def _full_head_tables(self, rope, decode=False):
         """The attention layers' full-head RoPE tables, built once per step for all of them (AttentionOpts.full_head_rope)
@@ -725,6 +863,11 @@ class Qwen38FlashNextModel:
         # Before anything of the prefill runs (begin_slot_split included).
         keys = self.ensure_warm(self._split_programs(steps, n, c))
         programs = self._program_count()
+        index = getattr(self, "prefix_cache", None)
+        if index is not None:
+            # From here the split writes every chip's attention caches (a failed split too): no chip's KV holds what the
+            # index recorded, and a snapshot restored over it would resume on the wrong KV.
+            index.overwritten()
         table.start([slot])
         begun = []
         try:
@@ -743,6 +886,9 @@ class Qwen38FlashNextModel:
             table.free(slot)
             raise errors[0]
         table.position[r, c] = n
+        if index is not None:  # the user's chip holds its prompt (no snapshots: the split saves none)
+            index.commit((r, c), tokens)
+            index.record(0, n)
         self._mark_warm(keys)
         self._check_no_new_programs(programs, "prefill_slot_split")
         return logits
@@ -886,19 +1032,35 @@ class Qwen38FlashNextModel:
         return logits[:, -1]
 
     # ------------------------------------------------------------------------------------- one user per chip
-    def prefill_slots(self, prompts, all_logits=False):
+    def prefill_slots(self, prompts, all_logits=False, start=0, save_at=None):
         """New users {slot: token ids [L]} (tt/slots.py: slot cols * r + c is chip (r, c)), prefilled together from
-        position 0; every other slot keeps its state. -> {slot: logits [vocab] of its last prompt token}, or with
-        all_logits {slot: logits [L, vocab] of every prompt token} (tests: ~1 MB of host logits per token and user).
-        Their prompts go through the layers in passes of prefill_chunk tokens per user (fewer at the end, a multiple
-        of PREFILL_CHUNK), user c's tokens in segment c of its mesh row; a user drops out after its last token."""
+        position `start`; every other slot keeps its state. -> {slot: logits [vocab] of its last prompt token}, or with
+        all_logits {slot: logits [L - start, vocab] of every prompt token it computes} (tests: ~1 MB of host logits per
+        token and user). Their prompts go through the layers in passes of at most prefill_chunk tokens per user (a
+        multiple of PREFILL_CHUNK, ending at multiples of prefill_chunk), user c's tokens in segment c of its mesh row;
+        a user drops out after its last token.
+
+        Prefix caching (prefix_cache, plan_prefix_resume): start > 0 resumes every prompt at that position from the
+        chip's snapshot there (its KV holds the tokens before it); save_at {slot: {position: kinds}} (ResumePlan.saves;
+        an iterable of positions also does) snapshots a user's state at those positions (passes also end there)."""
         table = self.slots
         assert table is not None, "prefill_slots needs slot_users=True"
         assert prompts, "no prompts"
+        index = getattr(self, "prefix_cache", None)
+        save_at = {
+            s: {int(q): set(ps[q]) if isinstance(ps, dict) else set() for q in ps}
+            for s, ps in (save_at or {}).items()
+            if ps
+        }
+        assert index is not None or (start == 0 and not save_at), "resume / snapshot without prefix_snapshots"
+        align = self.prefill_chunk  # the index's alignment: resumed passes are the passes of a prefill from 0
+        assert start % align == 0, f"resume at {start}, not a multiple of {align}"
         prompts = {s: torch.as_tensor(p, dtype=torch.long).flatten() for s, p in prompts.items()}
         for s, p in prompts.items():
             self._check_tokens(p[None], f"prefill slot {s}")
-            assert 0 < p.numel() < self.args.max_seq_len, f"slot {s}: prompt of {p.numel()} tokens"
+            assert start < p.numel() < self.args.max_seq_len, f"slot {s}: prompt of {p.numel()} tokens from {start}"
+            for q in save_at.get(s, ()):
+                assert start < q <= p.numel() and q % align == 0, f"slot {s}: snapshot at {q}"
         lengths = table.grid({s: p.numel() for s, p in prompts.items()}, 0)
         new = table.grid({s: 1 for s in prompts}, 0).bool()
         attention = [layer.attention for layer in self.layers if not layer.is_linear]
@@ -906,24 +1068,42 @@ class Qwen38FlashNextModel:
         total = int(lengths.max())
         logits = {}
         every = {s: [] for s in prompts}
-        passes = prefill_passes(total, self.prefill_chunk)
+        passes = self._slot_passes(start, total)
+        # Resumed users take their state from the chip's snapshot at start (entry per slot); the others start over.
+        resume = {}
+        if start:
+            for s, p in prompts.items():
+                chip = table.chip(s)
+                assert index.held(chip, p) >= start, f"slot {s}: the chip's KV does not hold the first {start} tokens"
+                resume[s] = index.find(chip, start)
+                assert resume[s] is not None, f"slot {s}: no snapshot at {start}"
         # Before anything of the prefill runs (restart_users included).
-        keys = self.ensure_warm(self._prefill_programs(passes, lengths, new, all_logits))
+        keys = self.ensure_warm(
+            self._prefill_programs(passes, lengths, new, all_logits, resumed=bool(resume), saves=save_at)
+        )
         programs = self._program_count()
         table.start(prompts)
-        for layer in self.layers:
-            layer.restart_users(new)
+        if index is not None:
+            for s, p in prompts.items():
+                index.begin(table.chip(s), p)
+        if resume:
+            for s in resume:
+                index.use(table.chip(s), start)
+            self._restore_snapshots(resume, {s: p[start - self._ngram_context() : start] for s, p in prompts.items()})
+        else:
+            for layer in self.layers:
+                layer.restart_users(new)
         try:
-            for start, n in passes:
-                valid = (lengths - start).clamp(0, n) * new
-                ends = new & (lengths > start) & (lengths <= start + n)
+            for begin, n in passes:
+                valid = (lengths - begin).clamp(0, n) * new
+                ends = new & (lengths > begin) & (lengths <= begin + n)
                 ids = torch.zeros(self.rows, self.cols, n, dtype=torch.long)
                 for s, p in prompts.items():
                     r, c = table.chip(s)
                     v = int(valid[r, c])
-                    ids[r, c, :v] = p[start : start + v]
-                chunk = PrefillChunk.build(self.mesh, start, n, valid, ends, ratio)
-                cos, sin = self.args.rope_tables.prefill(self.mesh, n, start=start)
+                    ids[r, c, :v] = p[begin : begin + v]
+                chunk = PrefillChunk.build(self.mesh, begin, n, valid, ends, ratio)
+                cos, sin = self.args.rope_tables.prefill(self.mesh, n, start=begin)
                 step = SlotPass("prefill", ids, valid, cos=cos, sin=sin, chunk=chunk)
                 try:
                     h = self._run_slot_layers(step)
@@ -944,24 +1124,92 @@ class Qwen38FlashNextModel:
                     for r, c in ends.nonzero().tolist():
                         logits[r * self.cols + c] = out[r, c]
                 ttnn.deallocate(h)
+                self._save_snapshots({s: (begin + n, qs[begin + n]) for s, qs in save_at.items() if begin + n in qs})
         finally:
             _free_prefill_caches(attention)
         table.position[new] = lengths[new]
         self._mark_warm(keys)
+        if index is not None:
+            for s, p in prompts.items():
+                index.commit(table.chip(s), p)
+                index.record(start, p.numel() - start)
         self._check_no_new_programs(programs, "prefill_slots")
         if all_logits:
             return {s: torch.cat(parts) for s, parts in every.items()}
         return logits
 
-    def _prefill_programs(self, passes, lengths, new, all_logits):
+    def _slot_passes(self, start, total):
+        """(begin, n) of every prefill pass from `start` (a multiple of prefill_chunk) to `total` tokens: the passes of
+        a prefill from 0 (prefill_passes) from start on, so a resume runs no program variant a prefill from 0 does not.
+        A snapshot position (a multiple of prefill_chunk, or the end) is where a pass ends."""
+        assert start % self.prefill_chunk == 0, f"pass start {start}, not a multiple of {self.prefill_chunk}"
+        return [(begin, n) for begin, n in prefill_passes(total, self.prefill_chunk) if begin >= start]
+
+    def plan_prefix_resume(self, slot, tokens, cached):
+        """Prefix caching: where the prompt `tokens` of the new user in `slot` resumes, of which vLLM has `cached`
+        tokens, and the positions its prefill snapshots (prefix_cache.ResumePlan). Without prefix_snapshots: from 0."""
+        return plan_resume(self.prefix_cache, self.slots.chip(slot), tokens, cached)
+
+    def _ngram_context(self):
+        """Tokens of a PLE n-gram context (ngram_size - 1); 0 without PLE layers."""
+        for layer in self.layers:
+            if layer.ple is not None:
+                return layer.ngram.cfg.ngram_size - 1
+        return 0
+
+    def _by_entry(self, entries):
+        """{slot: pool entry} -> {(column, entry): bool [rows]}: one masked copy per group."""
+        groups = {}
+        for s, e in entries.items():
+            r, c = self.slots.chip(s)
+            groups.setdefault((c, e), torch.zeros(self.rows, dtype=torch.bool))[r] = True
+        return groups
+
+    def _restore_snapshots(self, entries, contexts):
+        """Resumed users {slot: pool entry}: their GDN / PLE state from the snapshot, their n-gram context from the
+        prompt (contexts {slot: the tokens before the resume position})."""
+        for (c, e), rows in self._by_entry(entries).items():
+            for layer in self.layers:
+                layer.restore_snapshot(c, rows, e)
+        for c in range(self.cols):
+            ctx = {}
+            for s, t in contexts.items():
+                r, col = self.slots.chip(s)
+                if col == c:
+                    ctx[r] = t
+            if ctx:
+                for layer in self.layers:
+                    layer.resume_ngram(c, ctx)
+
+    def _save_snapshots(self, at):
+        """Snapshot the users {slot: (position, kinds)} whose prefill just reached that position (an entry of the
+        chip's pool each, prefix_cache)."""
+        if not at:
+            return
+        index = self.prefix_cache
+        chips = {s: self.slots.chip(s) for s in at}
+        entries = {s: index.reserve(chips[s], q) for s, (q, _) in at.items()}
+        for (c, e), rows in self._by_entry(entries).items():
+            for layer in self.layers:
+                layer.save_snapshot(c, rows, e)
+        for s, (q, kinds) in at.items():  # valid only once every layer wrote its state (an exception leaves none)
+            index.complete(chips[s], entries[s], q, kinds)
+
+    def _prefill_programs(self, passes, lengths, new, all_logits, resumed=False, saves=None):
         """Warm keys (ensure_warm) of every program variant a prefill_slots call runs. The per-user ops of the GDN and
         the PLE (state slices and writes of user c, the per-row masks of a chunk of n tokens, the waiting rows' conv
         window) differ by column, chunk length and whether a row of the column waits; the attention, MoE and
         hyper-connections only by n; the QSA indexer by the start too (SlotQSAIndexer.prefill_shape); the logits by n and
-        whether a prompt ends in the pass."""
-        # Restarting a column's PLE clears its users' conv history, which exists only after the column's first prefill
-        # (one tensor per row when the row's users are batched): the first restart runs other programs.
-        keys = {("restart", c, self._ple_history_kept(c)) for c in range(self.cols) if new[:, c].any()}
+        whether a prompt ends in the pass. A resume restores the users' snapshots instead of restarting them; saves
+        {slot: positions}: the snapshot copies."""
+        columns = [c for c in range(self.cols) if new[:, c].any()]
+        if resumed:
+            keys = {("snapshot_restore", c) for c in columns}
+        else:
+            # Restarting a column's PLE clears its users' conv history, which exists only after the column's first
+            # prefill (one tensor per row when the row's users are batched): the first restart runs other programs.
+            keys = {("restart", c, self._ple_history_kept(c)) for c in columns}
+        keys |= {("snapshot_save", self.slots.chip(s)[1]) for s, qs in (saves or {}).items() if qs}
         indexer = self._indexer()
         for start, n in passes:
             valid = (lengths - start).clamp(0, n) * new
@@ -1021,6 +1269,18 @@ class Qwen38FlashNextModel:
                 if v and s in every:
                     every[s].append(out[r, :v])
 
+    def warm_prefix_snapshots(self):
+        """Run the snapshot save / restore programs of every column (prefix caching) with no row selected: no state
+        changes. Part of warm_up_prefill: a variant first run while the decode traces exist fails (ensure_warm)."""
+        if self.prefix_cache is None:
+            return
+        none = torch.zeros(self.rows, dtype=torch.bool)
+        for c in range(self.cols):
+            for layer in self.layers:
+                layer.save_snapshot(c, none, 0)
+                layer.restore_snapshot(c, none, 0)
+        self._mark_warm({(k, c) for c in range(self.cols) for k in ("snapshot_save", "snapshot_restore")})
+
     def ensure_warm(self, shapes):
         """Before running ops of these program variants (prefill_slots: _prefill_programs; decode: {("decode",
         width)}): none of them may be new while a decode trace exists. Compiling and running new programs between trace
@@ -1076,6 +1336,8 @@ class Qwen38FlashNextModel:
         split = self.serving_split_keys()
         if split:  # the row split of a single request (Qwen38FlashNextForCausalLM.use_row_split), into any column
             keys |= set(split) | {("split_slot", c) for c in range(self.cols)}
+        if getattr(self, "prefix_cache", None) is not None:  # prefix caching: a resume restores, a prefill saves
+            keys |= {(k, c) for c in range(self.cols) for k in ("snapshot_restore", "snapshot_save")}
         return keys
 
     def warm_up_prefill(self):
@@ -1084,8 +1346,9 @@ class Qwen38FlashNextModel:
         one pass per length (warm_prefill_calls); the QSA indexer's variants of the later chunks of long prompts: one
         pass of the layers up to the first attention layer per variant (_warm_qsa_pass) instead of the whole prompt.
         Row split (prefill_slot_split, a single request): a one-step split into every column (the slot hooks), then one
-        pass per step variant (_warm_split_step). Runs before any user (it prefills slots and frees them again).
-        -> {"prefill_calls", "qsa_passes", "split_passes", "seconds"}"""
+        pass per step variant (_warm_split_step). Prefix caching: the snapshot save / restore of every column
+        (warm_prefix_snapshots; a resume runs the passes of a prefill from 0, already warm). Runs before any user (it
+        prefills slots and frees them again). -> {"prefill_calls", "qsa_passes", "split_passes", "seconds"}"""
         table = self.slots
         assert table is not None, "warm_up_prefill needs slot_users=True"
         assert not table.live.any(), "warm_up_prefill runs before any user: it prefills dummy prompts into the slots"
@@ -1129,6 +1392,9 @@ class Qwen38FlashNextModel:
                 split_runs += 1
         finally:
             table.live[:] = False  # the dummy users, also when a pass fails
+        if getattr(self, "prefix_cache", None) is not None:
+            self.warm_prefix_snapshots()
+            self.prefix_cache.clear()  # the dummy prompts are no prefix of any request
         missing = self.serving_prefill_keys() - self._warm_shapes
         if missing:
             raise AssertionError(
@@ -1142,7 +1408,7 @@ class Qwen38FlashNextModel:
         }
         logger.info(
             f"prefill warm-up: {out['prefill_calls']} prefills, {runs} QSA chunk variants, {split_runs} row-split "
-            f"variants, {out['seconds']:.1f} s"
+            f"variants, {out['seconds']:.1f} s; {dram_line(getattr(self, 'mesh', None))}"
         )
         return out
 
@@ -1223,24 +1489,32 @@ class Qwen38FlashNextModel:
         counts = {0, longest} | {1 << k for k in range(longest.bit_length()) if 1 << k <= longest}
         return sorted({decode_width(n, c.block_topk, indexer._block_cache.shape[-2]) for n in counts})
 
-    def decode_slots(self, tokens, active):
+    def decode_slots(self, tokens, active, greedy=False):
         """One decode step of every active slot at its own position. tokens int [rows, cols] (each slot's token at
         its position), active bool [rows, cols] (live slots taking a step; the others compute but write nothing)
-        -> logits [rows, cols, vocab] (inactive slots: unused)."""
+        -> logits [rows, cols, vocab] (inactive slots: unused); greedy: the greedy token ids [rows, cols] instead,
+        picked on device (_greedy_device), without reading the logits back."""
+        outputs = self.decode_slots_outputs(tokens, active)
+        try:
+            return outputs.greedy() if greedy else outputs.logits()
+        finally:
+            outputs.close()
+
+    def decode_slots_outputs(self, tokens, active):
+        """As decode_slots -> DecodeStepOutputs: the step's device outputs, read back on demand (greedy ids,
+        sampling candidates and / or the full logits). The caller closes it."""
         width = self.decode_width(active)
         keys = self.ensure_warm({("decode", width)})
         programs = self._program_count()
         inputs = self.decode_inputs(tokens, active, width=width)
         try:
-            logits = self.decode_slots_device(inputs)
+            outputs = self.decode_slots_device(inputs)
         finally:
             inputs.free()
         self._mark_warm(keys)
         self._check_no_new_programs(programs, "decode_slots")
-        out = self._logits_host(logits)  # [rows, cols, vocab]
-        ttnn.deallocate(logits)
         self.slots.position[inputs.active] += 1
-        return out
+        return DecodeStepOutputs(self, outputs, owned=True)
 
     def decode_width(self, active, positions=None):
         """Block columns the QSA indexer scores in the next decode step of the active slots (slot_attention
@@ -1428,9 +1702,12 @@ class Qwen38FlashNextModel:
         return ids, rows, cos, sin, qsa, keep, ngram
 
     def decode_slots_device(self, inputs):
-        """One decode step on device from its inputs (decode_inputs) -> device logits [1, 1, cols, vocab / cols] per
-        mesh row. The same ops every step for one QSA width: a decode trace captures this, the unpacking of the inputs
-        included. Positions are not advanced (the caller does, after the step)."""
+        """One decode step on device from its inputs (decode_inputs) -> (device logits [1, 1, cols, vocab / cols] per
+        chip, each chip's greedy candidate (index, value) per user and the logits ROW_MAJOR (_greedy_device)). The greedy reduction is always
+        computed (cheap); the sampling candidates are not (a 64K-wide top-k per user, ~55 ms per 48-layer step at
+        batch 32): DecodeStepOutputs.candidates computes them from the logits only for steps that sample. The same
+        ops every step for one QSA width: a decode trace captures this, the unpacking of the inputs included.
+        Positions are not advanced (the caller does, after the step)."""
         owned = []
         try:
             ids, rows, cos, sin, qsa, keep, ngram = self._unpack_decode(inputs, owned)
@@ -1454,7 +1731,7 @@ class Qwen38FlashNextModel:
         finally:
             for t in owned:
                 ttnn.deallocate(t)
-        return logits
+        return (logits, *self._greedy_device(logits))
 
     def _run_slot_layers(self, step, n_layers=None):
         """The row residual of the pass (after the first n_layers layers, default all): user c's tokens in segment c,
@@ -1477,3 +1754,34 @@ class Qwen38FlashNextModel:
         out = ttnn.matmul(sel_t, h, compute_kernel_config=COMPUTE_EXACT)
         ttnn.deallocate(sel_t)
         return out
+
+
+class DecodeStepOutputs:
+    """The device outputs of one decode step (decode_slots_device: logits, greedy index / value, ROW_MAJOR logits),
+    read back on demand:
+    greedy() the greedy ids, candidates() the sampling candidates (computed from the logits on call), logits() the
+    full logits. Read them before the next step of a trace replay overwrites them. owned: close() frees them (an
+    eager step); a trace's outputs stay with the trace."""
+
+    def __init__(self, model, tensors, owned):
+        self.model = model
+        self.tensors = tensors
+        self.owned = owned
+
+    def logits(self):
+        """-> [rows, cols, vocab] fp32."""
+        return self.model._logits_compose(self.model.decode_logits_read(self.tensors[3]))
+
+    def greedy(self):
+        """-> greedy token ids [rows, cols] (long), the same as torch.argmax of the full logits."""
+        return self.model._greedy_host(self.tensors[1], self.tensors[2])
+
+    def candidates(self):
+        """-> (global ids, fp32 values), each [rows, cols, chips, CANDIDATES_PER_CHIP] (tt/sampling.py)."""
+        return self.model.sampling_candidates(self.tensors[0], self.tensors[3])
+
+    def close(self):
+        if self.owned:
+            for t in self.tensors:
+                ttnn.deallocate(t)
+        self.tensors = None

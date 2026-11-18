@@ -59,15 +59,16 @@ class ScriptedModel:
         self.slots.start(prompts)
         return {s: self._logits(s) for s in prompts}
 
-    def decode_slots(self, tokens, active):
+    def decode_slots(self, tokens, active, greedy=False):
         self.active.append(active.clone())
+        self.greedy = greedy
         out = torch.zeros(ROWS, COLS, VOCAB)
         for s in self.scripts:
             rc = divmod(s, COLS)
             if active[rc]:
                 self.steps[s] += 1
             out[rc] = self._logits(s)
-        return out
+        return out.argmax(dim=-1) if greedy else out
 
 
 def _generate(scripts, max_new_tokens, prompts=None, **kwargs):
@@ -157,3 +158,9 @@ def test_the_stored_configuration_has_the_row_split(monkeypatch):
         ("split_min_tokens", 2048),
         ("tt_metal", "abc"),
     ]
+
+
+def test_generate_picks_decode_tokens_on_device():
+    model, result = _generate([[1, 2, 3]], max_new_tokens=3)
+    assert model.greedy, "generate reads only the greedy ids of a decode step"
+    assert result.tokens.tolist() == [[1, 2, 3]]

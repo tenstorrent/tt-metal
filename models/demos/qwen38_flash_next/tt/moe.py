@@ -19,6 +19,7 @@ forward(x): x [1, 1, N, H] TILE (N tokens of this row) -> [1, 1, N, H] TILE, rep
 """
 
 import functools
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -29,6 +30,13 @@ import ttnn
 from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
 from models.demos.qwen38_flash_next.tt.sparse_moe import SPARSE_MIN_TOKENS_PER_ROW, SparseRoutedExperts
+from models.tt_dit.utils.tensor import prepare_for_fused_swiglu
+
+
+def _use_fused_routed_swiglu(enabled: bool, m: int, threshold: int) -> bool:
+    """Use fused routed-expert SwiGLU only above the configured dispatch size."""
+    return enabled and m >= threshold
+
 
 COMPUTE_HIFI2 = ttnn.types.BlackholeComputeKernelConfig(
     math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=PACKER_L1_ACC
@@ -144,6 +152,9 @@ class MoEConfig:
     # row in the one-user-per-chip layout). With sparse_fabric2d the dispatch buffers are allocated for it when the
     # MoE is built and never moved; None: allocated at the first sparse call for its token count.
     sparse_max_tokens: int | None = None
+    # Fused routed gate/up SwiGLU, disabled by default.
+    fused_routed_swiglu: bool = False
+    fused_routed_swiglu_min_m: int = 256
 
     @classmethod
     def from_args(cls, args, **overrides):
@@ -159,6 +170,11 @@ class MoEConfig:
             sparse_prefill=getattr(args, "moe_sparse_prefill", False),
             fused_shared_expert=getattr(args, "moe_fused_shared_expert", False),
             sparse_fabric2d=getattr(args, "moe_sparse_fabric2d", False),
+            fused_routed_swiglu=(
+                os.getenv("TT_QWEN38_FUSED_ROUTED_SWIGLU", "0") == "1"
+                or getattr(args, "moe_fused_routed_swiglu", False)
+            ),
+            fused_routed_swiglu_min_m=int(os.getenv("TT_QWEN38_FUSED_ROUTED_SWIGLU_MIN_M", "256")),
         )
         kw.update(overrides)
         return cls(**kw)
@@ -266,6 +282,59 @@ class Qwen38MoE:
 
         self.w_gate = put(lambda: packed(gate_up()[:, :inter]), expert_shard, "experts_gate_packed", cfg.expert_dtype)
         self.w_up = put(lambda: packed(gate_up()[:, inter:]), expert_shard, "experts_up_packed", cfg.expert_dtype)
+
+        # prepare fused gate/up weights only when enabled.
+        # Preserve the original tensors for sparse prefill and decode.
+        self.fused_routed_swiglu = cfg.fused_routed_swiglu
+        self.fused_routed_swiglu_min_m = cfg.fused_routed_swiglu_min_m
+        if self.fused_routed_swiglu_min_m < 1:
+            raise ValueError("fused SwiGLU threshold must be positive")
+        self.w_gate_up_fused = None
+        self.fused_routed_mm_cfg = (
+            ttnn.MinimalMatmulConfig(
+                M_block_size=int(os.getenv("TT_QWEN38_FUSED_MM_M_BLOCK", "8")),
+                K_block_size=int(os.getenv("TT_QWEN38_FUSED_MM_K_BLOCK", "8")),
+                N_block_size=int(os.getenv("TT_QWEN38_FUSED_MM_N_BLOCK", "16")),
+                subblock_h=int(os.getenv("TT_QWEN38_FUSED_MM_SUBBLOCK_H", "1")),
+                subblock_w=int(os.getenv("TT_QWEN38_FUSED_MM_SUBBLOCK_W", "4")),
+                compute_with_storage_grid_size=self.grid,
+            )
+            if self.fused_routed_swiglu
+            else None
+        )
+
+        if self.fused_routed_swiglu:
+
+            def packed_fused_gate_up():
+                weights = gate_up()
+                gate = packed(weights[:, :inter])
+                up = packed(weights[:, inter:])
+
+                width = epd * inter
+                gate = gate.reshape(nd * cfg.hidden, width)
+                up = up.reshape(nd * cfg.hidden, width)
+
+                combined = torch.cat([gate, up], dim=-1)
+
+                if width % 32 != 0:
+                    raise ValueError(f"expert width {width} is not tile-aligned")
+
+                if combined.shape != (nd * cfg.hidden, 2 * width):
+                    raise ValueError(f"unexpected packed shape {combined.shape}")
+
+                fused = prepare_for_fused_swiglu(
+                    combined,
+                    ndev=1,
+                    gate_is_first=True,
+                )
+                return fused.reshape(1, nd, cfg.hidden, 2 * width)
+
+            self.w_gate_up_fused = put(
+                packed_fused_gate_up,
+                expert_shard,
+                "experts_gate_up_fused_swiglu",
+                cfg.expert_dtype,
+            )
 
         gate_up.cache_clear()
         self.w_down = put(
@@ -527,14 +596,43 @@ class Qwen38MoE:
         ttnn.deallocate(dispatched)
         # Every local expert runs on every dispatched token; combine keeps only the outputs of the experts each
         # token actually selected. Gate/up of all local experts are one 2D matmul each ([m, H] x [H, epd*I]).
-        gate = ttnn.matmul(h, self.w_gate, compute_kernel_config=COMPUTE_HIFI2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        up = ttnn.matmul(h, self.w_up, compute_kernel_config=COMPUTE_HIFI2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        ttnn.deallocate(h)
-        act = ttnn.mul(
-            gate, up, input_tensor_a_activations=[ttnn.UnaryOpType.SILU], memory_config=ttnn.DRAM_MEMORY_CONFIG
-        )
-        ttnn.deallocate(gate)
-        ttnn.deallocate(up)
+        # use fused SwiGLU for sufficiently large dispatched batches.
+        if _use_fused_routed_swiglu(self.fused_routed_swiglu, m, self.fused_routed_swiglu_min_m):
+            act = ttnn.experimental.minimal_matmul(
+                input_tensor=h,
+                weight_tensor=self.w_gate_up_fused,
+                config=self.fused_routed_mm_cfg,
+                compute_kernel_config=COMPUTE_HIFI2,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                dtype=ttnn.bfloat16,
+                fuse_swiglu=True,
+            )
+            ttnn.deallocate(h)
+            expected_shape = (1, 1, m, epd * cfg.inter)
+            if tuple(act.shape) != expected_shape:
+                raise RuntimeError(f"fused output shape {tuple(act.shape)}, " f"expected {expected_shape}")
+        else:
+            gate = ttnn.matmul(
+                h,
+                self.w_gate,
+                compute_kernel_config=COMPUTE_HIFI2,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            up = ttnn.matmul(
+                h,
+                self.w_up,
+                compute_kernel_config=COMPUTE_HIFI2,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            ttnn.deallocate(h)
+            act = ttnn.mul(
+                gate,
+                up,
+                input_tensor_a_activations=[ttnn.UnaryOpType.SILU],
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            ttnn.deallocate(gate)
+            ttnn.deallocate(up)
         # [1, 1, m, epd*I] -> [1, epd, m, I] for the batched down projection. Tile-aligned column slices + concat;
         # reshape + permute pads the expert dim to a tile and was ~5x slower on hardware (decode, Galaxy).
         per_expert = [ttnn.slice(act, (0, 0, 0, j * cfg.inter), (1, 1, m, (j + 1) * cfg.inter)) for j in range(epd)]

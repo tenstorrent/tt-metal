@@ -6,6 +6,7 @@
 
 #include "gdn_decode_program_factory.hpp"
 
+#include <bit>
 #include <vector>
 
 #include <tt-metalium/buffer.hpp>
@@ -31,8 +32,12 @@ constexpr uint32_t g = tt::CBIndex::c_4;
 constexpr uint32_t beta = tt::CBIndex::c_5;
 constexpr uint32_t h = tt::CBIndex::c_6;
 constexpr uint32_t h32 = tt::CBIndex::c_7;
+constexpr uint32_t qc = tt::CBIndex::c_8;
 constexpr uint32_t o = tt::CBIndex::c_16;
 constexpr uint32_t h_out = tt::CBIndex::c_17;
+constexpr uint32_t decay_k = tt::CBIndex::c_21;
+constexpr uint32_t decay_q = tt::CBIndex::c_22;
+constexpr uint32_t inv_norm = tt::CBIndex::c_23;
 constexpr uint32_t kh = tt::CBIndex::c_24;
 constexpr uint32_t qh = tt::CBIndex::c_25;
 constexpr uint32_t qk = tt::CBIndex::c_26;
@@ -40,10 +45,11 @@ constexpr uint32_t decay = tt::CBIndex::c_27;
 constexpr uint32_t beta_f = tt::CBIndex::c_28;
 constexpr uint32_t bqk = tt::CBIndex::c_29;
 constexpr uint32_t bdelta = tt::CBIndex::c_30;
+constexpr uint32_t sqnorm = tt::CBIndex::c_31;
 }  // namespace cb
 
 tt::tt_metal::ProgramDescriptor GdnDecodeProgramFactory::create_descriptor(
-    const GdnDecodeParams&, const GdnDecodeInputs& in, Tensor& output) {
+    const GdnDecodeParams& params, const GdnDecodeInputs& in, Tensor& output) {
     const auto& qs = in.q.logical_shape();
     const uint32_t B = qs[0];
     const uint32_t H = qs[2];
@@ -68,23 +74,28 @@ tt::tt_metal::ProgramDescriptor GdnDecodeProgramFactory::create_descriptor(
         desc.cbs.push_back(CBDescriptor{
             .total_size = num_tiles * tile_bytes, .core_ranges = all_cores, .format_descriptors = std::move(formats)});
     };
-    // The reader zeroes q, k, kc and v once and relies on these exact double-buffered sizes.
+    // The reader zeroes q, k, kc, qc and v once and relies on these exact double-buffered sizes.
     add_cb({cb::q}, 2 * Kt);
     add_cb({cb::k}, 2 * Kt);
     add_cb({cb::kc}, 2 * Kt);
+    add_cb({cb::qc}, 2 * Kt);
     add_cb({cb::v}, 2);
     add_cb({cb::g}, 2);
     add_cb({cb::beta}, 2);
     add_cb({cb::h, cb::h32}, 2 * Kt);
     add_cb({cb::o}, 2);
     add_cb({cb::h_out}, 2 * Kt);
-    for (uint32_t idx : {cb::kh, cb::qh, cb::qk, cb::decay, cb::beta_f, cb::bqk, cb::bdelta}) {
+    for (uint32_t idx :
+         {cb::kh, cb::qh, cb::qk, cb::decay, cb::beta_f, cb::bqk, cb::bdelta, cb::decay_k, cb::decay_q}) {
         add_cb({idx}, 1);
     }
+    add_cb({cb::sqnorm}, 2);    // q . q, k . k
+    add_cb({cb::inv_norm}, 3);  // rq, rk, rq * rk
 
     // Tiles the compute kernel copies or broadcasts into DST go there as fp32; the matmul operands cannot.
     std::vector<UnpackToDestMode> unpack_to_dest_mode(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
-    for (uint32_t idx : {cb::v, cb::g, cb::beta, cb::h32, cb::kh, cb::qh, cb::qk, cb::decay, cb::beta_f, cb::bqk}) {
+    for (uint32_t idx : {cb::v, cb::g, cb::beta, cb::h32, cb::kh, cb::qh, cb::qk, cb::decay, cb::beta_f, cb::bqk,
+                         cb::sqnorm, cb::inv_norm, cb::decay_k, cb::decay_q}) {
         unpack_to_dest_mode[idx] = UnpackToDestMode::UnpackToDestFp32;
     }
 
@@ -123,7 +134,8 @@ tt::tt_metal::ProgramDescriptor GdnDecodeProgramFactory::create_descriptor(
     compute.kernel_source = kdir + "compute/gdn_decode.cpp";
     compute.source_type = KernelDescriptor::SourceType::FILE_PATH;
     compute.core_ranges = all_cores;
-    compute.compile_time_args = {Kt};
+    compute.compile_time_args = {
+        Kt, std::bit_cast<uint32_t>(params.scale), std::bit_cast<uint32_t>(params.eps), Vt};
     compute.config = ComputeConfigDescriptor{
         .math_fidelity = MathFidelity::HiFi4,
         .fp32_dest_acc_en = true,
@@ -144,7 +156,8 @@ tt::tt_metal::ProgramDescriptor GdnDecodeProgramFactory::create_descriptor(
         const uint32_t units = core_group_1.contains(core) ? units_per_core_1 : units_per_core_2;
         reader.emplace_runtime_args(core, {q_buf, k_buf, v_buf, g_buf, beta_buf, h_buf, start_unit, units});
         writer.emplace_runtime_args(core, {o_buf, h_buf, start_unit, units});
-        compute.emplace_runtime_args(core, {units});
+        // first_vt tells compute where in its head the core's range starts, so it knows when a head begins and ends.
+        compute.emplace_runtime_args(core, {units, start_unit % Vt});
         start_unit += units;
     }
 

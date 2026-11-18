@@ -19,6 +19,10 @@ from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
 _TILE_H = 32
 _TILE_W = 32
 
+# Epsilon of the q/k l2 norm: |x| = sqrt(x . x + L2_NORM_EPS). The fused ttnn.transformer.gdn_decode takes it as its
+# eps argument, so the fused and unfused decode share this one value.
+L2_NORM_EPS = 1e-6
+
 # Cached identity matrices for forward substitution
 _EYE_CACHE = {}
 
@@ -228,7 +232,7 @@ def _get_matmul_program_config(m, k, n, grid_size=None, in0_block_w=None):
         return None
 
 
-def l2_norm_ttnn(x, dim=-1, eps=1e-6):
+def l2_norm_ttnn(x, dim=-1, eps=L2_NORM_EPS):
     """L2 norm along dim. Last dim: fused rms_norm path (~3 fewer kernels)."""
     # L1 for T<=512; DRAM otherwise
     T = x.shape[1] if len(x.shape) >= 3 else x.shape[0]
@@ -429,12 +433,18 @@ def recurrent_gated_delta_rule_decode_ttnn(
 
     # Ensure state is ready
     h = initial_state
+    target_dtype = ttnn.float32 if high_precision else ttnn.bfloat16
+
     if h is None:
         h = ttnn.zeros(
-            [B, H, K, V], device=device, dtype=ttnn.float32 if high_precision else ttnn.bfloat16, memory_config=None
+            [B, H, K, V],
+            device=device,
+            dtype=target_dtype,
+            memory_config=None,
         )
-    elif high_precision and h.dtype != ttnn.float32:
-        h = ttnn.typecast(h, ttnn.float32)
+    elif h.dtype != target_dtype:
+        # TEN-53: match state dtype to recurrence arithmetic.
+        h = ttnn.typecast(h, target_dtype)
 
     # Decode opt: keep [B,H,K,V] state in L1 (~0.8MB fp32 at B=1).
     h = ttnn.to_memory_config(h, ttnn.L1_MEMORY_CONFIG)
@@ -529,12 +539,18 @@ def recurrent_gated_delta_rule_decode_reordered_ttnn(
     kq = ttnn.transpose(ttnn.concat([k, q], dim=1, memory_config=_L1), 1, 2, memory_config=_L1)
 
     h = initial_state
+    target_dtype = ttnn.float32 if high_precision else ttnn.bfloat16
+
     if h is None:
         h = ttnn.zeros(
-            [B, H, K, V], device=device, dtype=ttnn.float32 if high_precision else ttnn.bfloat16, memory_config=_L1
+            [B, H, K, V],
+            device=device,
+            dtype=target_dtype,
+            memory_config=_L1,
         )
-    elif high_precision and h.dtype != ttnn.float32:
-        h = ttnn.typecast(h, ttnn.float32)
+    elif h.dtype != target_dtype:
+        # TEN-53: prevent mixed-dtype ternary recurrence operations.
+        h = ttnn.typecast(h, target_dtype)
     h = ttnn.to_memory_config(h, _L1)
 
     compute_cfg = ttnn.WormholeComputeKernelConfig(

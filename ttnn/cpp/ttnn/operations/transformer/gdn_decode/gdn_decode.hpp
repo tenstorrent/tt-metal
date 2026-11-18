@@ -11,13 +11,14 @@
 namespace ttnn::transformer {
 
 /**
- * One fused T=1 gated delta rule decode step:
+ * One fused T=1 gated delta rule decode step. q and k arrive raw; the op l2-normalizes both and scales q:
  *
+ *   q, k  <- q / |q| * scale, k / |k|      (|x| = sqrt(x . x + eps))
  *   delta = v - exp(g) * (k @ h)
  *   o     = exp(g) * (q @ h) + beta * (q . k) * delta
  *   h     = exp(g) * h + k^T (beta * delta)
  *
- *   q, k  [B, 1, H, K]   l2-normalized, q already scaled
+ *   q, k  [B, 1, H, K]   raw
  *   v     [B, 1, H, V]
  *   beta  [B, 1, H]
  *   g     [B, 1, H]      log-space decay
@@ -32,6 +33,8 @@ ttnn::Tensor gdn_decode(
     const ttnn::Tensor& beta,
     const ttnn::Tensor& g,
     const ttnn::Tensor& state,
+    float scale,
+    float eps,
     const std::optional<ttnn::MemoryConfig>& memory_config = std::nullopt);
 
 }  // namespace ttnn::transformer

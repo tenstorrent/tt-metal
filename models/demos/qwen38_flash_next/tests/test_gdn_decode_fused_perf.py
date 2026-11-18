@@ -4,7 +4,7 @@
 ttnn.transformer.gdn_decode op, on Galaxy (8, 4) with per-device Flash-Next shapes.
 
 Both paths start from the same bf16 q, k, v, beta, g in L1, the way TPGatedDeltaNet.forward_decode hands them over,
-and from an fp32 state. The fused path does the same typecast, l2 norm and q scaling outside the op.
+and from an fp32 state. The fused path does the same typecast outside the op; the op does the l2 norm and q scaling.
 state "dram" is the decode-trace setup (rec_state in DRAM, the current path copies the L1 result back);
 state "l1" keeps the state in L1 for both paths.
 
@@ -21,7 +21,7 @@ import torch
 import ttnn
 from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy, pcc
 from models.experimental.gated_attention_gated_deltanet.tt.ttnn_delta_rule_ops import (
-    l2_norm_ttnn,
+    L2_NORM_EPS,
     recurrent_gated_delta_rule_decode_reordered_ttnn,
 )
 
@@ -60,14 +60,8 @@ def _current_step(mesh_device, inputs, state):
 
 def _fused_step(mesh_device, inputs, state):
     q, k, v, beta, g = (ttnn.typecast(inputs[name], ttnn.float32) for name in ("q", "k", "v", "beta", "g"))
-    qn = l2_norm_ttnn(q, dim=-1)
-    ttnn.deallocate(q)
-    q = ttnn.multiply(qn, SCALE, memory_config=_L1)
-    ttnn.deallocate(qn)
-    kn = l2_norm_ttnn(k, dim=-1)
-    ttnn.deallocate(k)
-    o = ttnn.transformer.gdn_decode(q, kn, v, beta, g, state)
-    for t in (q, kn, v, beta, g):
+    o = ttnn.transformer.gdn_decode(q, k, v, beta, g, state, scale=SCALE, eps=L2_NORM_EPS)
+    for t in (q, k, v, beta, g):
         ttnn.deallocate(t)
     return o
 

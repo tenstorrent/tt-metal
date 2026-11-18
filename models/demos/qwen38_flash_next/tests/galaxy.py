@@ -11,6 +11,8 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen36.tt.model_config import GDN_CONV1D_L1_SMALL_SIZE
+from models.demos.qwen38_flash_next.tt.run_config import RunConfig
+from models.demos.qwen38_flash_next.tt.sparse_moe import fabric2d_router_config
 
 GALAXY_MESH = (8, 4)
 
@@ -23,8 +25,12 @@ def _num_devices():
 
 
 def parametrize_galaxy(**device_params):
-    """mesh_device (8, 4) + FABRIC_2D_TORUS_XY; skipped on systems with fewer than 32 chips."""
+    """mesh_device (8, 4) + FABRIC_2D_TORUS_XY; skipped on systems with fewer than 32 chips. With the fabric-2D sparse
+    MoE on (QWEN38_SPARSE_FABRIC2D) the fabric opens with its router config (larger packets), as demo.open_galaxy and
+    the vLLM wrapper's fabric_router_config do, unless the test passes its own."""
     params = {"fabric_config": ttnn.FabricConfig.FABRIC_2D_TORUS_XY, "l1_small_size": GDN_CONV1D_L1_SMALL_SIZE}
+    if RunConfig.from_env().sparse_fabric2d:
+        params["fabric_router_config"] = fabric2d_router_config()
     params.update(device_params)
 
     def deco(fn):

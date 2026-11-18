@@ -14,14 +14,15 @@ void bind_gdn_decode(nb::module_& mod) {
     const auto* doc =
         R"doc(
         One fused T=1 gated delta rule decode step. Updates the state in place and returns o.
+        q and k arrive raw: the op l2-normalizes both (|x| = sqrt(x . x + eps)) and multiplies q by scale.
 
             delta = v - exp(g) * (k @ h)
             o     = exp(g) * (q @ h) + beta * (q . k) * delta
             h     = exp(g) * h + k^T (beta * delta)
 
         Args:
-            q (ttnn.Tensor):     [B, 1, H, K], l2-normalized and scaled.
-            k (ttnn.Tensor):     [B, 1, H, K], l2-normalized.
+            q (ttnn.Tensor):     [B, 1, H, K], raw; the op l2-normalizes it and multiplies by scale.
+            k (ttnn.Tensor):     [B, 1, H, K], raw; the op l2-normalizes it.
             v (ttnn.Tensor):     [B, 1, H, V]
             beta (ttnn.Tensor):  [B, 1, H]
             g (ttnn.Tensor):     [B, 1, H], log-space decay.
@@ -30,6 +31,8 @@ void bind_gdn_decode(nb::module_& mod) {
         All inputs are FLOAT32, TILE layout, interleaved.
 
         Keyword Args:
+            scale (float): multiplies q after its l2 norm, usually K ** -0.5.
+            eps (float): l2 norm epsilon, usually L2_NORM_EPS from ttnn_delta_rule_ops (as in l2_norm_ttnn).
             memory_config (ttnn.MemoryConfig, optional): memory config of o. Defaults to v's.
 
         Returns:
@@ -47,6 +50,8 @@ void bind_gdn_decode(nb::module_& mod) {
         nb::arg("g").noconvert(),
         nb::arg("state").noconvert(),
         nb::kw_only(),
+        nb::arg("scale"),
+        nb::arg("eps"),
         nb::arg("memory_config") = nb::none());
 }
 

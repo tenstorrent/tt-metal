@@ -1,0 +1,273 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Token sampling of a decode step from on-device candidates (host side), with vLLM's semantics.
+
+Each chip holds a quarter of the vocabulary of its row's users (Qwen38FlashNextModel._logits_device). Per decode step
+the device keeps each chip's CANDIDATES_PER_CHIP best logits per user (Qwen38FlashNextModel._candidates_device: a
+stable bf16 top-k for the positions, then the exact fp32 logits gathered there), so the host reads ~2 KB per chip
+instead of the 32 MB of full logits. merge_candidates joins a row's chips into one candidate list per user.
+
+Which requests the candidates serve exactly (TokenSampler.needs_logits):
+- greedy (temperature 0): the best candidate is the argmax (lowest id among equal maxima, as torch.argmax);
+- top_k <= MAX_CANDIDATE_TOP_K: vLLM keeps only the logits >= the k-th largest, and those are all among the
+  candidates, so top-p, the temperature and the draw over the candidates are the same as over the full vocabulary.
+  Kept unless bf16 ties at the cut could hide a logit >= the k-th (candidates_cover, checked per user and step).
+Everything else reads the full logits and samples on the host, in the same step: top_k off or above
+MAX_CANDIDATE_TOP_K at a temperature > 0, penalties (they change logits outside the candidates), and logprobs (they
+need the full softmax).
+
+vLLM's order (vllm/v1/sample/sampler.py): raw logits -> penalties -> greedy argmax, or logits / temperature ->
+top-k / top-p (apply_top_k_top_p: keep logits >= the k-th largest, then the smallest set with cumulative probability
+>= top_p, at least one) -> softmax -> draw with exponential noise (probs / q, q ~ Exp(1)), from the request's own
+generator when it has a seed. Logprobs (vLLM's default raw_logprobs): log_softmax of the raw logits at the sampled id.
+"""
+
+from collections import Counter
+from dataclasses import dataclass
+
+import torch
+
+# Device top-k per chip and user: twice the served top_k, so bf16 ties at the cut rarely force the fallback.
+CANDIDATES_PER_CHIP = 64
+# The largest top_k served from the candidates (the model's generation_config default is 20).
+MAX_CANDIDATE_TOP_K = 32
+SAMPLING_EPS = 1e-5  # vLLM: temperature below this is greedy
+BF16_REL_ULP = 2.0**-7  # bf16 keeps 8 significant bits: neighbouring values differ by at most this, relatively
+
+
+@dataclass
+class UserParams:
+    """One request's sampling parameters, as vllm-tt-plugin passes them (TTSamplingParams, one entry per slot)."""
+
+    temperature: float = 0.0
+    top_k: int = 0  # <= 0 or >= vocab: off (the plugin sends vocab_size)
+    top_p: float = 1.0
+    presence_penalty: float = 0.0
+    frequency_penalty: float = 0.0
+    repetition_penalty: float = 1.0
+    seed: int | None = None
+    logprobs: bool = False
+
+    @property
+    def greedy(self):
+        return self.temperature < SAMPLING_EPS
+
+    @property
+    def has_penalties(self):
+        return self.presence_penalty != 0.0 or self.frequency_penalty != 0.0 or self.repetition_penalty != 1.0
+
+    def top_k_on(self, vocab):
+        return 0 < self.top_k < vocab
+
+
+def params_per_slot(sampling_params, n):
+    """vllm-tt-plugin TTSamplingParams (lists, one entry per slot) -> [UserParams] * n."""
+
+    def entry(name, i, default):
+        v = getattr(sampling_params, name, default)
+        if isinstance(v, (list, tuple)) or torch.is_tensor(v):
+            v = v[i]
+            v = v.item() if torch.is_tensor(v) else v
+        return default if v is None and name != "seed" else v
+
+    out = []
+    for i in range(n):
+        enable = getattr(sampling_params, "enable_log_probs", None)
+        logprobs = bool(entry("enable_log_probs", i, False)) if enable is not None else False
+        out.append(
+            UserParams(
+                temperature=float(entry("temperature", i, 0.0)),
+                top_k=int(entry("top_k", i, 0)),
+                top_p=float(entry("top_p", i, 1.0)),
+                presence_penalty=float(entry("presence_penalty", i, 0.0)),
+                frequency_penalty=float(entry("frequency_penalty", i, 0.0)),
+                repetition_penalty=float(entry("repetition_penalty", i, 1.0)),
+                seed=entry("seed", i, None),
+                logprobs=logprobs,
+            )
+        )
+    return out
+
+
+def merge_candidates(ids, vals):
+    """A user's candidates from its row's chips: ids (global vocabulary ids) and fp32 values [..., chips * K] ->
+    sorted by value descending, then id ascending (so the first is torch.argmax of the full logits)."""
+    order = torch.argsort(ids, dim=-1, stable=True)  # id ascending first: the value sort below is stable
+    ids, vals = ids.gather(-1, order), vals.gather(-1, order)
+    order = torch.argsort(vals, dim=-1, descending=True, stable=True)
+    return ids.gather(-1, order), vals.gather(-1, order)
+
+
+def candidates_cover(chip_vals, kth):
+    """Whether every logit >= kth (the user's k-th largest) is among the candidates. chip_vals [chips, K]: one user's
+    exact candidate values per chip. A chip's device top-k selects on bf16 values; a logit it left out rounds to at
+    most the bf16 value of its smallest candidate, so it is < kth unless that smallest candidate lies within the bf16
+    rounding of kth."""
+    smallest = chip_vals.min(dim=-1).values
+    margin = 2 * BF16_REL_ULP * max(abs(float(kth)), 1e-30)
+    return bool((smallest < kth - margin).all())
+
+
+def apply_penalties(logits, prompt_ids, output_ids, p):
+    """vLLM's penalties on one user's raw logits [vocab] (in place). prompt_ids / output_ids: 1-D ids (padding < 0
+    or >= vocab is dropped). Repetition: logits of tokens in the prompt or the output, / p if > 0, * p otherwise;
+    frequency: - p * count in the output; presence: - p if in the output."""
+    vocab = logits.shape[-1]
+
+    def valid(t):
+        t = torch.as_tensor(t if t is not None else [], dtype=torch.long).reshape(-1)
+        return t[(t >= 0) & (t < vocab)]
+
+    prompt, output = valid(prompt_ids), valid(output_ids)
+    if p.repetition_penalty != 1.0:
+        seen = torch.zeros(vocab, dtype=torch.bool)
+        seen[prompt] = True
+        seen[output] = True
+        rp = p.repetition_penalty
+        logits[seen] = torch.where(logits[seen] > 0, logits[seen] / rp, logits[seen] * rp)
+    if p.frequency_penalty != 0.0 or p.presence_penalty != 0.0:
+        counts = torch.bincount(output, minlength=vocab).to(logits.dtype)
+        logits -= p.frequency_penalty * counts + p.presence_penalty * (counts > 0).to(logits.dtype)
+    return logits
+
+
+def top_k_top_p(logits, top_k, top_p):
+    """vLLM's apply_top_k_top_p on one user's logits [n] (already divided by the temperature): -inf outside the kept
+    set. top_k <= 0: off."""
+    sorted_logits, order = logits.sort(descending=False)
+    n = sorted_logits.numel()
+    if 0 < top_k < n:
+        kth = sorted_logits[n - top_k]
+        sorted_logits = sorted_logits.masked_fill(sorted_logits < kth, float("-inf"))
+    if top_p < 1.0:
+        cum = sorted_logits.softmax(dim=-1).cumsum(dim=-1)
+        drop = cum <= 1 - top_p
+        drop[-1] = False  # at least one
+        sorted_logits = sorted_logits.masked_fill(drop, float("-inf"))
+    return torch.empty_like(logits).scatter_(0, order, sorted_logits)
+
+
+def draw(logits, generator):
+    """Index drawn from softmax(logits) with exponential noise (vLLM's random_sample)."""
+    probs = logits.softmax(dim=-1)
+    q = torch.empty_like(probs).exponential_(generator=generator)
+    return int((probs / q).argmax())
+
+
+class TokenSampler:
+    """Per-slot sampling state: one torch.Generator per seeded request (seeded when its slot starts a request), one
+    shared generator for the unseeded ones."""
+
+    def __init__(self, vocab, seed=None):
+        self.vocab = vocab
+        self.shared = torch.Generator()
+        if seed is not None:
+            self.shared.manual_seed(seed)
+        else:
+            self.shared.seed()
+        self._seeded = {}  # slot -> (seed, generator)
+        # Decode tokens per path since the last report (take_path_counts): greedy, candidates, and the full-logits
+        # fallback split by cause (needs_logits: the request's parameters; ties: bf16 ties at the top-k cut).
+        self.path_counts = Counter()
+
+    def take_path_counts(self):
+        """The path counts since the last call, then reset."""
+        counts, self.path_counts = self.path_counts, Counter()
+        return counts
+
+    def start(self, slot):
+        """A new request in slot: its seeded generator restarts at the next draw."""
+        self._seeded.pop(slot, None)
+
+    def generator(self, slot, seed):
+        if seed is None:
+            return self.shared
+        held = self._seeded.get(slot)
+        if held is None or held[0] != seed:
+            held = (seed, torch.Generator().manual_seed(int(seed)))
+            self._seeded[slot] = held
+        return held[1]
+
+    def needs_logits(self, p):
+        """Whether this request's step needs the full logits (module docstring); the candidate check is separate."""
+        if p.logprobs or p.has_penalties:
+            return True
+        if p.greedy:
+            return False
+        return not (0 < p.top_k <= MAX_CANDIDATE_TOP_K)
+
+    def from_candidates(self, slot, p, ids, vals, chip_vals):
+        """One user's token from its merged candidates (merge_candidates: ids, vals [M], sorted) -> token id, or None
+        when the candidates may not hold every logit the request keeps (candidates_cover): read the full logits."""
+        if p.greedy:
+            return int(ids[0])
+        k = min(p.top_k, vals.numel())
+        if not candidates_cover(chip_vals, vals[k - 1]):
+            return None
+        scaled = vals / p.temperature
+        kept = top_k_top_p(scaled, p.top_k, p.top_p)
+        return int(ids[draw(kept, self.generator(slot, p.seed))])
+
+    def from_logits(self, slot, p, logits, prompt_ids=None, output_ids=None):
+        """One user's token from its full logits [vocab] (fp32) -> (token id, logprob of it or None)."""
+        raw = logits.float()
+        logprob_of = raw.log_softmax(dim=-1) if p.logprobs else None
+        x = raw.clone()
+        if p.has_penalties:
+            apply_penalties(x, prompt_ids, output_ids, p)
+        if p.greedy:
+            token = int(x.argmax())
+        else:
+            x = top_k_top_p(x / p.temperature, p.top_k if p.top_k_on(self.vocab) else 0, p.top_p)
+            token = draw(x, self.generator(slot, p.seed))
+        return token, (float(logprob_of[token]) if logprob_of is not None else None)
+
+
+@dataclass
+class SlotRequest:
+    """One active slot of a decode step: its slot id (for the generators), parameters and penalty history."""
+
+    slot: int
+    params: UserParams
+    prompt_ids: object = None  # 1-D ids, padding < 0 (penalties only)
+    output_ids: object = None
+
+
+def sample_step(outputs, requests, sampler):
+    """The tokens of one decode step. outputs: the step's DecodeStepOutputs (greedy() [rows, cols], candidates() (ids,
+    values) [rows, cols, chips, K], logits() [rows, cols, vocab]); requests: {(row, col): SlotRequest} of the active
+    slots -> ({(row, col): token id}, {(row, col): logprob of it, or None}). Reads back only what the step's requests
+    need: the greedy ids, the candidates, and the full logits only for the requests the candidates cannot serve."""
+    tokens, logprobs, full = {}, {}, []
+    greedy_ids = candidates = None
+    for chip, req in requests.items():
+        p = req.params
+        logprobs[chip] = None
+        if sampler.needs_logits(p):
+            full.append(chip)
+            sampler.path_counts["full_needs_logits"] += 1
+        elif p.greedy:
+            sampler.path_counts["greedy"] += 1
+            if greedy_ids is None:
+                greedy_ids = outputs.greedy()
+            tokens[chip] = int(greedy_ids[chip])
+        else:
+            if candidates is None:
+                candidates = outputs.candidates()
+            ids, vals = candidates[0][chip], candidates[1][chip]  # [chips, K]
+            merged_ids, merged_vals = merge_candidates(ids.reshape(-1), vals.reshape(-1))
+            token = sampler.from_candidates(req.slot, p, merged_ids, merged_vals, vals)
+            if token is None:
+                full.append(chip)
+                sampler.path_counts["full_ties"] += 1
+            else:
+                tokens[chip] = token
+                sampler.path_counts["candidates"] += 1
+    if full:
+        logits = outputs.logits()
+        for chip in full:
+            req = requests[chip]
+            tokens[chip], logprobs[chip] = sampler.from_logits(
+                req.slot, req.params, logits[chip], req.prompt_ids, req.output_ids
+            )
+    return tokens, logprobs

@@ -149,6 +149,19 @@ AllGatherMulticastFactory::cached_program_t AllGatherMulticastFactory::create_at
     // Enabled if any axis is an even-sized ring.
     const bool load_balance_across_alt_routes = ew_load_balance || ns_load_balance;
 
+    // Completion over both arcs to the antipode (kernels: "Completion route"). On a load-balanced even ring the
+    // device at the routing tie (distance axis_size / 2) gets each sender's data over both arcs, so it needs one
+    // completion per arc. Decided here, once, so every device agrees: each sender adds exactly one increment for its
+    // antipode and each receiver waits for exactly one more. Only a gather along one axis: a 2D (rect) gather also
+    // ties, but its multicasts reach whole rows / columns and are not covered (unchanged). Needs a ring of >= 4
+    // (a ring of 2 has no backward route).
+    const bool single_active_axis =
+        (operation_attributes.axis_num_devices[0] > 1) != (operation_attributes.axis_num_devices[1] > 1);
+    const uint32_t axis_fwd_hops = e_hops + s_hops;  // one axis active: the other's hops are 0
+    const uint32_t axis_bwd_hops = w_hops + n_hops;
+    const bool antipode_both_arcs = single_active_axis && load_balance_across_alt_routes && axis_fwd_hops > 0 &&
+                                    axis_bwd_hops > 0 && axis_fwd_hops != axis_bwd_hops;
+
     // We use an init barrier to wait for remote output tensors to be allocated. This only
     // matters when the output is freshly allocated by the op; a persistent/preallocated
     // output is guaranteed to already exist on every device before op kernel begins.
@@ -401,7 +414,8 @@ AllGatherMulticastFactory::cached_program_t AllGatherMulticastFactory::create_at
         // Per-link barrier fan-in = N-1 in every case. Every other chip sends me one atomic_inc:
         //   1D: e_hops + w_hops (or n_hops + s_hops) along the active axis = axis_size - 1.
         //   2D: every chip in the mesh outside me is covered by exactly one of the 4 mcast packets.
-        // Both equal num_devices - 1.
+        // Both equal num_devices - 1. With antipode_both_arcs the reader kernel waits for one more (its antipode's
+        // completion comes over both arcs).
         uint32_t barrier_wait_value = num_devices - 1;
 
         std::vector<uint32_t> reader_rt_args = {
@@ -431,6 +445,7 @@ AllGatherMulticastFactory::cached_program_t AllGatherMulticastFactory::create_at
             e_dir,                              // rect_e_dir
             w_dir,                              // rect_w_dir
             s_dir,                              // rect_spine_dir
+            antipode_both_arcs,                 // antipode_both_arcs
         };
         // Reader forward connection info: E-line (axis 1) then S-rect (axis 0).
         std::vector<tt::tt_fabric::FabricNodeId> reader_dst_nodes;
@@ -475,6 +490,7 @@ AllGatherMulticastFactory::cached_program_t AllGatherMulticastFactory::create_at
             e_dir,                              // rect_e_dir
             w_dir,                              // rect_w_dir
             n_dir,                              // rect_spine_dir
+            antipode_both_arcs,                 // antipode_both_arcs
         };
         // Writer backward connections: W-line (axis 1) then N-rect (axis 0).
         std::vector<tt::tt_fabric::FabricNodeId> writer_dst_nodes;
