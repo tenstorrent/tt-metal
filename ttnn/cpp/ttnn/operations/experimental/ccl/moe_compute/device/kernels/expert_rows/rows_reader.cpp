@@ -779,11 +779,16 @@ FORCE_INLINE void read_block(StreamCursor& cursor, ReadState& state, uint32_t ds
     }
 }
 
-// The whole stream into cb_w: blocks_in_flight blocks in flight at most, one transaction id each; a block is pushed
-// once its reads landed.
+// total_blocks of the stream into cb_w, whose block slots start at weight_slots, after first_block blocks streamed
+// before: blocks_in_flight blocks in flight at most, one transaction id each; a block is pushed once its reads landed.
 FORCE_INLINE void stream_weights(
-    const Noc& noc, CircularBuffer& cb_w, StreamCursor& cursor, uint32_t total_blocks, uint32_t bank) {
-    const uint32_t weight_slots = cb_w.get_write_ptr();
+    const Noc& noc,
+    CircularBuffer& cb_w,
+    StreamCursor& cursor,
+    uint32_t total_blocks,
+    uint32_t bank,
+    uint32_t weight_slots,
+    uint32_t first_block = 0) {
     ReadState state;
     state.set(bank, packet_tiles);
     cursor.open_pass();
@@ -798,7 +803,7 @@ FORCE_INLINE void stream_weights(
                 read_block(
                     cursor,
                     state,
-                    weight_slots + (issued % block_slots) * block_bytes,
+                    weight_slots + ((first_block + issued) % block_slots) * block_bytes,
                     tiles,
                     issued % transaction_ids + 1);
             }
@@ -982,18 +987,22 @@ void kernel_main() {
     if constexpr (gguf_w2::P > 1) {
         CircularBuffer(get_named_compile_time_arg_val("cb_gguf_stage")).reserve_back(1);
     }
+    const uint32_t weight_slots = cb_w.get_write_ptr();
+    uint32_t streamed = 0;
     for (uint32_t pass_index = 0; pass_index < passes; ++pass_index) {
         const Pass pass = pass_at(pass_index, passes, jobs.count);
         if (pass.projection == Projection::GateUp) {
             cursor.pass = pass_index;
-            stream_weights(noc, cb_w, cursor, single_pass_blocks(groups, Projection::GateUp), bank);
+            const uint32_t blocks = single_pass_blocks(groups, Projection::GateUp);
+            stream_weights(noc, cb_w, cursor, blocks, bank, weight_slots, streamed);
+            streamed += blocks;
         } else {
             gguf_w2::stream_pass(
                 bank, w2_addr, jobs.expert(pass.job), expert_rows::group_tiles * first_output_group, output_tiles);
         }
     }
 #else
-    stream_weights(noc, cb_w, cursor, stream_blocks(jobs, groups, passes), bank);
+    stream_weights(noc, cb_w, cursor, stream_blocks(jobs, groups, passes), bank, cb_w.get_write_ptr());
 #endif
     noc.async_write_barrier();  // the root's table block
 }
