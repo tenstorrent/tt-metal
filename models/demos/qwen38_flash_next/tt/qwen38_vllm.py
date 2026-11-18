@@ -44,6 +44,7 @@ from pathlib import Path
 import torch
 from loguru import logger
 
+from models.demos.qwen38_flash_next.tt import run_config as rc
 from models.demos.qwen38_flash_next.tt.model import PREFILL_CHUNK, Qwen38FlashNextModel
 from models.demos.qwen38_flash_next.tt.model_config import DEFAULT_HF_MODEL, Qwen38FlashNextModelArgs
 from models.demos.qwen38_flash_next.tt.rope import RopeConfig
@@ -57,21 +58,14 @@ MESH_SHAPE = (8, 4)
 SAMPLING_REPORT_STEPS = 64  # sampled decode steps between two log lines of the sampling path counts
 LANES, MAX_PER_LANE = MESH_SHAPE  # one lane per mesh row, one slot per chip of the row
 
-# Prefix caching is opt-in until it is validated on the Galaxy: QWEN38_PREFIX_CACHE=1 declares it to vllm-tt-plugin
-# (read when the class is imported, before vLLM checks the capabilities) and gives the model a pool of
-# QWEN38_PREFIX_CACHE_SNAPSHOTS GDN / PLE state snapshots per user (DRAM per chip: the model logs it).
-PREFIX_CACHE = os.environ.get("QWEN38_PREFIX_CACHE") == "1"
-DEFAULT_PREFIX_SNAPSHOTS = 4
+# Prefix caching (QWEN38_PREFIX_CACHE, tt/run_config.py), read when the class is imported, before vLLM checks the
+# capabilities.
+PREFIX_CACHE = rc.prefix_cache()
 
 
 def prefix_snapshots():
-    """Snapshots per user of the served model: 0 without prefix caching."""
-    if not PREFIX_CACHE:
-        return 0
-    n = int(os.environ.get("QWEN38_PREFIX_CACHE_SNAPSHOTS", DEFAULT_PREFIX_SNAPSHOTS))
-    if n < 1:
-        raise ValueError(f"QWEN38_PREFIX_CACHE_SNAPSHOTS={n}: prefix caching needs at least one snapshot per user")
-    return n
+    """Snapshots per user of the served model (QWEN38_PREFIX_CACHE_SNAPSHOTS): 0 without prefix caching."""
+    return rc.prefix_snapshots() if PREFIX_CACHE else 0
 
 
 def served_max_position(hf_config):

@@ -20,6 +20,8 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_FABRIC_PAYLOAD_BYTES   | fabric packet payload (bytes, experiments) | -       |
 | QWEN38_TRACE_REGION_SIZE      | trace region the traced decode needs       | 700 MB  |
 | QWEN38_HF_OVERRIDES           | RoPE without vLLM (none: config.json's)    | YaRN    |
+| QWEN38_PREFIX_CACHE           | prefix caching on the vLLM server          | 0       |
+| QWEN38_PREFIX_CACHE_SNAPSHOTS | GDN / PLE state snapshots per user (cache) | 4       |
 | QWEN35_GDN_STATE_BF16         | bf16 GDN recurrent state (not supported)   | 0       |
 | QWEN35_GDN_DECODE_BF16        | bf16 unfused GDN decode (not supported)    | 0       |
 
@@ -65,6 +67,11 @@ SPARSE_FABRIC2D_ENV = "QWEN38_SPARSE_FABRIC2D"
 FABRIC_PAYLOAD_BYTES_ENV = "QWEN38_FABRIC_PAYLOAD_BYTES"
 GDN_STATE_BF16_ENV = "QWEN35_GDN_STATE_BF16"
 GDN_DECODE_BF16_ENV = "QWEN35_GDN_DECODE_BF16"
+# Prefix caching on the vLLM server (tt/prefix_cache.py), opt-in until it is validated on the Galaxy: the vLLM wrapper
+# declares it to vllm-tt-plugin and gives the model a pool of PREFIX_CACHE_SNAPSHOTS GDN / PLE state snapshots per user
+# (DRAM per chip: the model logs it).
+PREFIX_CACHE_ENV = "QWEN38_PREFIX_CACHE"
+PREFIX_CACHE_SNAPSHOTS_ENV = "QWEN38_PREFIX_CACHE_SNAPSHOTS"
 
 # Every variable this module reads: no other Flash-Next code may read them.
 SWITCH_ENVS = (
@@ -82,6 +89,8 @@ SWITCH_ENVS = (
     GDN_DECODE_BF16_ENV,
     SPARSE_FABRIC2D_ENV,
     FABRIC_PAYLOAD_BYTES_ENV,
+    PREFIX_CACHE_ENV,
+    PREFIX_CACHE_SNAPSHOTS_ENV,
 )
 
 # The model card's YaRN (factor 4 over 262,144 positions = 1,048,576), as the serving spec's --hf-overrides.
@@ -97,6 +106,8 @@ HF_OVERRIDES_NONE = "none"
 # measured 2026-11-09), as the serving spec reserves (tt-inference-server override_tt_config trace_region_size).
 # TODO: check the size for a 1M context: 10 widths (512 .. 262144), ~850 MiB or more.
 DEFAULT_TRACE_REGION_SIZE = 700 << 20
+
+DEFAULT_PREFIX_SNAPSHOTS = 4
 
 
 def _environ(environ):
@@ -139,6 +150,20 @@ def fabric_payload_bytes(environ=None):
     """The fabric packet payload set by QWEN38_FABRIC_PAYLOAD_BYTES (bytes), None when unset."""
     raw = _environ(environ).get(FABRIC_PAYLOAD_BYTES_ENV)
     return int(raw) if raw else None
+
+
+def prefix_cache(environ=None):
+    """Prefix caching on the vLLM server (QWEN38_PREFIX_CACHE), off by default."""
+    return env_flag(PREFIX_CACHE_ENV, environ=environ)
+
+
+def prefix_snapshots(environ=None):
+    """GDN / PLE state snapshots per user with prefix caching (QWEN38_PREFIX_CACHE_SNAPSHOTS); at least one."""
+    raw = _environ(environ).get(PREFIX_CACHE_SNAPSHOTS_ENV)
+    n = DEFAULT_PREFIX_SNAPSHOTS if not raw else int(raw)
+    if n < 1:
+        raise ValueError(f"{PREFIX_CACHE_SNAPSHOTS_ENV}={n}: prefix caching needs at least one snapshot per user")
+    return n
 
 
 def gdn_state_bf16(environ=None):

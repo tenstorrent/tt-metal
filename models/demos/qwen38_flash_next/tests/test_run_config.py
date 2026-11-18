@@ -79,6 +79,22 @@ def test_a_switch_value_other_than_0_or_1_raises(raw, expect_error):
         RunConfig.from_env({rc.GDN_DECODE_FUSED_ENV: raw})
 
 
+def test_prefix_cache_switches():
+    """QWEN38_PREFIX_CACHE is off unless set; QWEN38_PREFIX_CACHE_SNAPSHOTS defaults to 4 and needs at least one."""
+    assert not rc.prefix_cache({}) and not rc.prefix_cache({rc.PREFIX_CACHE_ENV: "0"})
+    assert rc.prefix_cache({rc.PREFIX_CACHE_ENV: "1"})
+    assert rc.prefix_snapshots({}) == rc.DEFAULT_PREFIX_SNAPSHOTS == 4
+    assert rc.prefix_snapshots({rc.PREFIX_CACHE_SNAPSHOTS_ENV: "2"}) == 2
+    assert {rc.PREFIX_CACHE_ENV, rc.PREFIX_CACHE_SNAPSHOTS_ENV} <= set(rc.SWITCH_ENVS)
+
+
+def test_prefix_cache_values_are_checked(expect_error):
+    with expect_error(ValueError, "expected 0 or 1"):
+        rc.prefix_cache({rc.PREFIX_CACHE_ENV: "true"})
+    with expect_error(ValueError, "at least one snapshot"):
+        rc.prefix_snapshots({rc.PREFIX_CACHE_SNAPSHOTS_ENV: "0"})
+
+
 def test_trace_region_and_overrides_from_the_environment():
     assert rc.trace_region_size({rc.TRACE_REGION_SIZE_ENV: str(512 << 20)}) == 512 << 20
     assert rc.hf_overrides({rc.HF_OVERRIDES_ENV: '{"text_config": {}}'}) == '{"text_config": {}}'
