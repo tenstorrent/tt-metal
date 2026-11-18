@@ -71,13 +71,16 @@ def _ranges(cores):
 
 def layout(streams, hidden_tiles, ndi, grid):
     """(workers, reducers, cps): worker k owns residual tiles [k*tpc, (k+1)*tpc), all in stream k // cps;
-    reducers[g][j] sums tile j of di over worker group g (as many groups as the grid fits, up to MAX_GROUPS). All fill
-    the grid in column-major order from (0, 0), workers first."""
-    if hidden_tiles % TILES_PER_WORKER:
+    reducers[g][j] sums tile j of di over worker group g (as many groups as the grid fits, up to MAX_GROUPS, and never
+    more than workers: every group is nonempty). ndi = 0: no reducers (program B). All fill the grid in column-major
+    order from (0, 0), workers first."""
+    if streams < 1 or ndi < 0:
+        raise ValueError(f"{streams} streams, {ndi} di tiles")
+    if hidden_tiles < 1 or hidden_tiles % TILES_PER_WORKER:
         raise ValueError(f"{hidden_tiles} tiles per stream do not split into {TILES_PER_WORKER}-tile workers")
     cps = hidden_tiles // TILES_PER_WORKER
     n = streams * cps
-    groups = min(MAX_GROUPS, (grid.x * grid.y - n) // ndi) if ndi else 0
+    groups = min(MAX_GROUPS, n, (grid.x * grid.y - n) // ndi) if ndi else 0
     if ndi and groups < 1:
         raise ValueError(f"{n} workers and {ndi} reducers do not fit the {grid.x}x{grid.y} grid")
     cores = [ttnn.CoreCoord(k // grid.y, k % grid.y) for k in range(n + groups * ndi)]
@@ -89,16 +92,46 @@ def _group_bounds(n, groups):
     return [g * n // groups for g in range(groups + 1)]
 
 
-def supports(h, streams, ndi):
-    """Whether the fused read takes h: one tile row of interleaved bf16 TILE, streams of whole TILES_PER_WORKER tile
-    groups, and the workers plus the ndi di reducers fit the compute grid. Otherwise HyperConnection keeps the chain
-    (prefill)."""
-    if not (fp.is_row_tile(h) and h.dtype == ttnn.bfloat16 and h.layout == ttnn.TILE_LAYOUT and not h.is_sharded()):
+def _interleaved_tile(t, dtype):
+    """An interleaved (DRAM or L1) TILE tensor of this dtype: what the programs' tensor accessors read and write."""
+    return (
+        t is not None
+        and t.dtype == dtype
+        and t.layout == ttnn.TILE_LAYOUT
+        and not t.is_sharded()
+        and t.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+    )
+
+
+def supports(h, scale, w_di, w_up, streams, inject):
+    """Whether hc_read_a(h, scale, w_di, streams, eps, inject) then hc_read_b(act, xn, w_up, streams) take these
+    operands; otherwise HyperConnection keeps the chain (prefill, or any other configuration):
+    - h [1, 1, N, S*H]: one tile row of bf16, S = streams (1..32: the inject logits are columns of one tile), each
+      stream whole TILES_PER_WORKER tile groups;
+    - scale [1, 1, 1, S*H] fp32 (one padded tile row), as wide as h;
+    - w_di [1, 1, S*H, 32*ndi] bf16: ndi tiles, the last the inject logits with inject, at least one low-rank tile;
+    - w_up [1, 1, 32*nlr, S*H] bf16: one row of tiles per low-rank tile of w_di, as wide as h;
+    - every operand interleaved TILE, on h's device; the workers plus the ndi di reducers fit the compute grid."""
+    if not (1 <= streams <= fp.TILE and fp.is_row_tile(h) and _interleaved_tile(h, ttnn.bfloat16)):
         return False
-    width_tiles, rem = divmod(h.shape[-1], fp.TILE)
-    if rem or width_tiles % streams or (width_tiles // streams) % TILES_PER_WORKER:
+    width = h.shape[-1]
+    width_tiles, rem = divmod(width, fp.TILE)
+    if rem or width_tiles % streams or (width_tiles // streams) < 1 or (width_tiles // streams) % TILES_PER_WORKER:
         return False
-    grid = h.device().compute_with_storage_grid_size()
+    if not (_interleaved_tile(scale, ttnn.float32) and scale.shape[-1] == width and scale.shape[-2] == 1):
+        return False
+    if not (_interleaved_tile(w_di, ttnn.bfloat16) and w_di.shape[-2] == width and w_di.shape[-1] % fp.TILE == 0):
+        return False
+    ndi = w_di.shape[-1] // fp.TILE
+    nlr = ndi - int(inject)
+    if nlr < 1:
+        return False
+    if not (_interleaved_tile(w_up, ttnn.bfloat16) and (w_up.shape[-2], w_up.shape[-1]) == (nlr * fp.TILE, width)):
+        return False
+    device = h.device()
+    if any(t.device() != device for t in (scale, w_di, w_up)):
+        return False
+    grid = device.compute_with_storage_grid_size()
     return width_tiles // TILES_PER_WORKER + ndi <= grid.x * grid.y
 
 
@@ -113,9 +146,13 @@ def hc_read_a(h, scale, w_di, streams, eps, inject):
     hidden_tiles = h.shape[-1] // fp.TILE // streams
     ndi = w_di.shape[-1] // fp.TILE
     nlr = ndi - int(inject)
+    if nlr < 1:
+        raise ValueError(f"W_di has {ndi} tiles: no low-rank tile besides the inject one (inject {inject})")
     workers, reducers, cps = layout(streams, hidden_tiles, ndi, grid)
     n, groups = len(workers), len(reducers)
     bounds = _group_bounds(n, groups)
+    if groups < 1 or any(lo >= hi for lo, hi in zip(bounds, bounds[1:])):
+        raise ValueError(f"di reducer groups {bounds} of {n} workers: a group without workers")
     flat_reducers = [c for group in reducers for c in group]
     worker_cores, reducer_cores = _ranges(workers), _ranges(flat_reducers)
     all_cores = _ranges(workers + flat_reducers)
@@ -268,7 +305,8 @@ def hc_read_b(act, xn, w_up, streams):
     width_tiles = xn.shape[-1] // fp.TILE
     hidden_tiles = width_tiles // streams
     nlr = w_up.shape[-2] // fp.TILE
-    assert act.shape[-1] == nlr * fp.TILE, f"act has {act.shape[-1]} columns, W_up {nlr} tile rows"
+    if nlr < 1 or act.shape[-1] != nlr * fp.TILE:
+        raise ValueError(f"act has {act.shape[-1]} columns, W_up {nlr} tile rows")
     workers, _, cps = layout(streams, hidden_tiles, 0, grid)
     worker_cores = _ranges(workers)
     xy = [fp.noc_xy(mesh, c) for c in workers]

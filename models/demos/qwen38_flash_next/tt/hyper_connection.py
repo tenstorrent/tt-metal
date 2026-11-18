@@ -289,7 +289,9 @@ class HyperConnection:
 
     def _fused_read(self, h):
         """The fused read (tt/fused/hc_read.py) -> (x, gains or None), or None where it does not take h."""
-        if not (self.fused and hc_read.supports(h, self.hc_count, self.di_width // TILE)):
+        if not (
+            self.fused and hc_read.supports(h, self.norm_scale_all, self.w_di, self.w_up, self.hc_count, self.combine)
+        ):
             return None
         xn, act, gains = hc_read.hc_read_a(h, self.norm_scale_all, self.w_di, self.hc_count, self.eps, self.combine)
         x = hc_read.hc_read_b(act, xn, self.w_up, self.hc_count)

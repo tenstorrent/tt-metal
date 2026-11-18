@@ -303,3 +303,64 @@ def test_fused_read_caches_and_traces(mesh_device):
                 _assert_chips_match(per_device(mesh_device, actual), chain, 0.9999, f"trace replay seed {seed}")
     finally:
         ttnn.release_trace(mesh_device, trace_id)
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=16 << 20)
+def test_fused_programs_survive_repeated_replays_and_cache_reuse(mesh_device):
+    """Stress the fused programs' semaphores and CBs across launches: 32 rounds of new inputs, each replaying the
+    traced read (with gains and the final mixer) and write 3 times back to back with nothing read in between, then an
+    eager fused step on fresh tensors (program-cache hits at other addresses). Every round matches the chain, and
+    nothing compiles after the first step."""
+    cfg = ref.text_config()
+    hc = _hc(mesh_device, cfg, ref.hyper_connection(cfg), fused=True)
+    mixer = _hc(mesh_device, cfg, ref.hyper_connection(cfg, seed=2, combine=False), combine=False, fused=True)
+    rows = mesh_device.shape[0]
+    mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=(0, None))
+
+    def step(h_tt, y_tt):
+        x, gains = hc.forward_pre(h_tt)
+        return x, hc.forward_post(h_tt, y_tt, gains), mixer.mix(h_tt)
+
+    def expected(h, y):
+        hc.fused = mixer.fused = False
+        out = step(to_rows(mesh_device, h[:, None]), to_rows(mesh_device, y[:, None]))
+        hc.fused = mixer.fused = True
+        return [per_device(mesh_device, t) for t in out]
+
+    def check(outs, h, y, what):
+        for actual, chain, name in zip(outs, expected(h, y), ("block input", "residual", "final mixer")):
+            _assert_chips_match(per_device(mesh_device, actual), chain, 0.9999, f"{what}: {name}")
+
+    def upload(t, dst):
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(t[:, None], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper), dst
+        )
+
+    h, y = _inputs(rows, 32, cfg, seed=20)
+    h_tt, y_tt = to_rows(mesh_device, h[:, None]), to_rows(mesh_device, y[:, None])
+    step(h_tt, y_tt)  # compiles every fused program (and the chain's below)
+    expected(h, y)
+    programs = mesh_device.num_program_cache_entries()
+
+    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    traced = step(h_tt, y_tt)
+    ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+    try:
+        for i in range(32):
+            h3, y3 = _inputs(rows, 32, cfg, seed=100 + i)
+            upload(h3, h_tt)
+            upload(y3, y_tt)
+            for _ in range(3):  # back to back: each launch starts from what the previous one left in L1
+                ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=False)
+            ttnn.synchronize_device(mesh_device)
+            check(traced, h3, y3, f"round {i}, after 3 replays")
+            h4, y4 = _inputs(rows, 32, cfg, seed=200 + i)
+            eager = step(to_rows(mesh_device, h4[:, None]), to_rows(mesh_device, y4[:, None]))
+            if i % 4 == 0:
+                check(eager, h4, y4, f"round {i}, eager on fresh tensors")
+            for t in eager:
+                ttnn.deallocate(t)
+        assert mesh_device.num_program_cache_entries() == programs, "the stress compiled a program again"
+    finally:
+        ttnn.release_trace(mesh_device, trace_id)
