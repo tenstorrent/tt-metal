@@ -399,6 +399,7 @@ FUNCTION_TO_EXAMPLES_MAPPING_DICT = {
     "ttnn.fill_implicit_tile_padding": data_movement.test_fill_implicit_tile_padding,
     "ttnn.tilize_with_val_padding": data_movement.test_tilize_with_val_padding,
     "ttnn.sharded_to_interleaved": data_movement.test_sharded_to_interleaved,
+    "ttnn.sharded_to_interleaved_partial": data_movement.test_sharded_to_interleaved_partial,
     "ttnn.fill_rm": data_movement.test_fill_rm,
     "ttnn.fold": data_movement.test_fold,
     "ttnn.fill_ones_rm": data_movement.test_fill_ones_rm,
