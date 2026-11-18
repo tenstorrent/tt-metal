@@ -42,14 +42,14 @@ def parse(argv=None):
     p.add_argument("--k", type=int, nargs="+", default=[1, 2, 3, 4], help="draft tokens per verify step")
     p.add_argument("--prompts", choices=("long", "sample"), default="long")
     p.add_argument("--drafter", choices=("lookup", "mtp"), default="lookup", help="mtp: the model's MTP head (k = 1)")
-    p.add_argument("--eager", action="store_true", help="no traces (the MTP drafts run eager only)")
+    p.add_argument("--eager", action="store_true", help="no traces")
     p.add_argument("--max-seq-len", type=int, default=None, help="default: isl + osl + max k, rounded up to 1024")
     p.add_argument("--random-weights", action="store_true", help="the random-weight stack (perf/bench.py)")
     p.add_argument("--random-experts", type=int, default=64)
     p.add_argument("--out", type=Path, help="write the results as JSON")
     a = p.parse_args(argv)
     if a.drafter == "mtp":
-        assert a.k == [1] and a.eager and not a.random_weights, "--drafter mtp: --k 1 --eager, real weights"
+        assert a.k == [1] and not a.random_weights, "--drafter mtp: --k 1, real weights"
     if a.max_seq_len is None:
         a.max_seq_len = -(-(a.isl + a.osl + max(a.k)) // 1024) * 1024
     return a

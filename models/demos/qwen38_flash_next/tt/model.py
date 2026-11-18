@@ -2916,25 +2916,41 @@ class Qwen38FlashNextModel:
             values[layer.layer_idx] = torch.stack(embs, dim=1).to(torch.bfloat16)  # [rows, users, n, E]
         return values, contexts
 
-    def verify_slots_device(self, inputs):
+    def verify_slots_device(self, inputs, keep=False):
         """A one-pass verify step on device from its inputs (verify_inputs): every slot's n inputs through the layers at
         once (VerifyPass) -> (each chip's greedy candidate index / value per row of its mesh row, rows token-major
         (_greedy_device), the VerifyPass with its state snapshots). Device ops only, the same for a given QSA width: a
-        verify trace captures them, the unpacking of the inputs and the snapshots included."""
-        owned = []
+        verify trace captures them, the unpacking of the inputs and the snapshots included. keep: the pass's final
+        residual and unpacked inputs stay alive for the MTP head (mtp_verify_device) -> (idx, val, vpass, h, owned);
+        the caller frees h and owned."""
+        owned, h, vpass = [], None, None
         try:
             h, vpass = self._verify_pass(inputs, owned)
-            try:
-                idx, val = self._verify_greedy(h)
-            except Exception:
+            idx, val = self._verify_greedy(h)
+        except Exception:
+            if vpass is not None:
                 vpass.free_snapshots()
-                raise
-            finally:
-                ttnn.deallocate(h)
+            keep = False  # nothing goes back to the caller: free everything
+            raise
         finally:
-            for t in owned:
-                ttnn.deallocate(t)
-        return idx, val, vpass
+            if not keep:
+                if h is not None:
+                    ttnn.deallocate(h)
+                for t in owned:
+                    ttnn.deallocate(t)
+        return (idx, val, vpass, h, owned) if keep else (idx, val, vpass)
+
+    def mtp_verify_device(self, h, vpass, ids):
+        """Device ops only (an MTP trace captures them): the MTP head on a verify pass (its final residual h, the
+        VerifyPass) with the picks' token ids already on device (ids: uint32 [1, n * cols] per mesh row, token-major,
+        _token_ids) -> its greedy candidates (idx, val), read as verify_picks reads the main ones: draft j follows
+        pick j."""
+        shape_only = torch.zeros(self.rows, h.shape[-2], dtype=torch.long)  # embed_tokens takes the ids from device
+        logits = self.mtp.logits(h, shape_only, vpass, ids=ids)
+        idx, val, rm = self._greedy_device(logits)
+        ttnn.deallocate(logits)
+        ttnn.deallocate(rm)
+        return idx, val
 
     def _verify_pass(self, inputs, owned):
         """The main layers on a verify step's inputs -> (final residual [1, 1, n * cols, 4H] per mesh row, rows
@@ -2966,12 +2982,14 @@ class Qwen38FlashNextModel:
         """The MTP head on a verify pass: pair j of a user is (its residual after input j, its pick j) at input j's
         position, so the head runs on the same VerifyPass with the picks as tokens (and records its own state
         snapshots for the commit) -> drafts int64 [rows, cols, n]: draft j is the token after pick j."""
-        tokens = picks.permute(0, 2, 1).reshape(self.rows, -1)  # token-major, as the pass's rows
-        logits = self.mtp.logits(h, tokens, vpass)
-        idx, val, rm = self._greedy_device(logits)
+        ids = self._token_ids(picks.permute(0, 2, 1).reshape(self.rows, -1))  # token-major, as the pass's rows
+        try:
+            idx, val = self.mtp_verify_device(h, vpass, ids)
+        finally:
+            ttnn.deallocate(ids)
         drafts = self.verify_picks(idx, val)
-        for t in (logits, idx, val, rm):
-            ttnn.deallocate(t)
+        ttnn.deallocate(idx)
+        ttnn.deallocate(val)
         return drafts
 
     def _verify_ids(self, steps):

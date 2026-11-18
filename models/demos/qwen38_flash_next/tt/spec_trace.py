@@ -9,6 +9,12 @@ The trace's state snapshots (the state after each input but the last) are its ou
 host accepts, a commit trace of the same width selects every user's state from them (spec_verify.commit_device) with
 the commit masks (fixed inputs, spec_verify.CommitMasks); a step where every user keeps all its inputs needs none.
 
+With the MTP head loaded (Qwen38FlashNextModel.load_mtp), each width also has an MTP trace: the verify trace keeps
+its final residual and unpacked inputs as outputs, the host writes the step's picks (token ids, token-major) into the
+MTP trace's fixed id tensor, and the MTP trace runs the head on the same pass (mtp_verify_device): drafts holds its
+drafts after a step. The commit trace is captured after it, so it rolls the head's state back too. The head's first
+draft after a prefill (mtp_first_draft) runs eager: compile runs it once, so its programs exist before any capture.
+
 No program may compile once a trace exists (Qwen38FlashNextModel.ensure_warm). capture_all therefore compiles the
 verify and commit steps of every width untraced first (compile: every slot inactive, so no state moves; it is still
 saved and restored), then lets the plain decode trace, if any, compile and capture its widths
@@ -40,7 +46,9 @@ class SlotVerifyTrace:
         self.masks = None  # CommitMasks, shared by every width's commit trace
         self.replays = {}  # QSA width -> verify steps replayed
         self.commits = 0  # commit traces replayed
-        self.step_times = deque(maxlen=4096)  # host view of each step: {"inputs_ms", "verify_ms", "commit_ms"}
+        self.step_times = deque(maxlen=4096)  # host view: {"inputs_ms", "verify_ms", "mtp_ms", "commit_ms"}
+        self.mtp = model.mtp is not None  # MTP traces too (fixed when the traces are compiled)
+        self.drafts = None  # the MTP head's drafts of the last step [rows, cols, k + 1] (draft j follows pick j)
         self._pending = None
         self._compiled = {}  # QSA width -> its input sets, compiled but not captured yet
         model.verify_traces.append(self)
@@ -71,9 +79,20 @@ class SlotVerifyTrace:
         ttnn.event_synchronize(ttnn.record_event(model.mesh, DECODE_CQ))
         picks = model.verify_picks(*entry["outputs"])
         t2 = time.perf_counter()
+        if self.mtp:  # the head on the same pass, the picks as its tokens
+            tokens = picks.permute(0, 2, 1).reshape(model.rows, -1)  # token-major, as the pass's rows
+            ttnn.copy_host_to_device_tensor(
+                model._token_ids(tokens, on_device=False), entry["mtp_ids"], cq_id=DECODE_CQ
+            )
+            ttnn.execute_trace(model.mesh, entry["mtp"], cq_id=DECODE_CQ, blocking=False)
+            ttnn.event_synchronize(ttnn.record_event(model.mesh, DECODE_CQ))
+            self.drafts = model.verify_picks(*entry["mtp_outputs"])
+        t3 = time.perf_counter()
         model.slots.position[active] += k + 1
         self.replays[width] = self.replays.get(width, 0) + 1
-        self.step_times.append({"inputs_ms": 1e3 * (t1 - t0), "verify_ms": 1e3 * (t2 - t1), "commit_ms": 0.0})
+        self.step_times.append(
+            {"inputs_ms": 1e3 * (t1 - t0), "verify_ms": 1e3 * (t2 - t1), "mtp_ms": 1e3 * (t3 - t2), "commit_ms": 0.0}
+        )
         self._pending = (width, start, active, contexts)
         return picks
 
@@ -104,9 +123,11 @@ class SlotVerifyTrace:
         if not steps:
             return {"steps": 0}
         out = {"steps": len(steps), "commit_rate": sum(s["commit_ms"] > 0 for s in steps) / len(steps)}
-        for key in ("inputs_ms", "verify_ms", "commit_ms"):
+        for key in ("inputs_ms", "verify_ms", "mtp_ms", "commit_ms"):
             out[key] = statistics.median(s[key] for s in steps)
-        out["step_ms"] = statistics.median(s["inputs_ms"] + s["verify_ms"] + s["commit_ms"] for s in steps)
+        out["step_ms"] = statistics.median(
+            s["inputs_ms"] + s["verify_ms"] + s["mtp_ms"] + s["commit_ms"] for s in steps
+        )
         return out
 
     def capture_all(self):
@@ -134,13 +155,10 @@ class SlotVerifyTrace:
             try:
                 for w in widths:  # allocates every width's inputs (a replay writes into them: no program)
                     model.verify_inputs(tokens, idle, inputs[w], width=w)
-                for w in widths:  # compiles every program of the verify and commit steps
-                    idx, val, vpass = model.verify_slots_device(inputs[w])
-                    commit_device(model, vpass.snapshots, self.masks)
-                    ttnn.synchronize_device(model.mesh)
-                    vpass.free_snapshots()
-                    ttnn.deallocate(idx)
-                    ttnn.deallocate(val)
+                for w in widths:  # compiles every program of the verify (MTP) and commit steps
+                    self._compile_one(inputs[w])
+                if self.mtp:  # the head's eager first draft after a prefill: its programs too
+                    model.mtp_first_draft(torch.zeros(model.rows, model.cols, dtype=torch.long), idle)
             finally:
                 self._restore_state(saved)
         except BaseException:
@@ -151,6 +169,23 @@ class SlotVerifyTrace:
         model._mark_warm(keys)
         self._compiled.update(inputs)
         return list(self._compiled)
+
+    def _compile_one(self, inputs):
+        """One untraced verify (+ MTP) + commit step on these inputs (every slot inactive): compiles their programs."""
+        model = self.model
+        temps = []
+        if self.mtp:
+            idx, val, vpass, h, owned = model.verify_slots_device(inputs, keep=True)
+            ids = model._token_ids(torch.zeros(model.rows, h.shape[-2], dtype=torch.long))
+            midx, mval = model.mtp_verify_device(h, vpass, ids)
+            temps += [h, *owned, ids, midx, mval]
+        else:
+            idx, val, vpass = model.verify_slots_device(inputs)
+        commit_device(model, vpass.snapshots, self.masks)
+        ttnn.synchronize_device(model.mesh)
+        vpass.free_snapshots()
+        for t in (idx, val, *temps):
+            ttnn.deallocate(t)
 
     def capture(self):
         """Capture the traces of the compiled widths (compile). All or nothing for this call. -> the widths."""
@@ -174,14 +209,26 @@ class SlotVerifyTrace:
     def _capture_one(self, width, inputs):
         """The verify trace of this width on its inputs, then its commit trace on the verify trace's snapshots."""
         model = self.model
-        entry = {"inputs": inputs, "verify": None, "commit": None, "outputs": None, "vpass": None}
+        entry = {"inputs": inputs, "verify": None, "commit": None, "mtp": None, "outputs": None, "vpass": None}
         try:
+            if self.mtp:  # the MTP trace's fixed id input, allocated before the captures
+                rows = len(inputs) * model.cols
+                entry["mtp_ids"] = model._token_ids(torch.zeros(model.rows, rows, dtype=torch.long))
             entry["verify"] = ttnn.begin_trace_capture(model.mesh, cq_id=DECODE_CQ)
             try:
-                idx, val, vpass = model.verify_slots_device(inputs)
+                if self.mtp:  # keep the residual and the unpacked inputs: the MTP trace reads them
+                    idx, val, vpass, entry["h"], entry["owned"] = model.verify_slots_device(inputs, keep=True)
+                else:
+                    idx, val, vpass = model.verify_slots_device(inputs)
                 entry["outputs"], entry["vpass"] = (idx, val), vpass
             finally:
                 ttnn.end_trace_capture(model.mesh, entry["verify"], cq_id=DECODE_CQ)
+            if self.mtp:
+                entry["mtp"] = ttnn.begin_trace_capture(model.mesh, cq_id=DECODE_CQ)
+                try:
+                    entry["mtp_outputs"] = model.mtp_verify_device(entry["h"], entry["vpass"], entry["mtp_ids"])
+                finally:
+                    ttnn.end_trace_capture(model.mesh, entry["mtp"], cq_id=DECODE_CQ)
             entry["commit"] = ttnn.begin_trace_capture(model.mesh, cq_id=DECODE_CQ)
             try:
                 commit_device(model, entry["vpass"].snapshots, self.masks)
@@ -196,14 +243,17 @@ class SlotVerifyTrace:
     def _release_entry(self, entry):
         if entry is None:
             return
-        for name in ("verify", "commit"):
+        for name in ("verify", "mtp", "commit"):
             if entry.get(name) is not None:
                 try:
                     ttnn.release_trace(self.model.mesh, entry[name])
                 except Exception as err:  # noqa: BLE001 - logged; the original error propagates
                     logger.error(f"releasing a {name} trace failed: {err!r}")
-        for t in entry.get("outputs") or ():
+        for t in (*(entry.get("outputs") or ()), *(entry.get("mtp_outputs") or ()), *(entry.get("owned") or ())):
             ttnn.deallocate(t)
+        for name in ("h", "mtp_ids"):
+            if entry.get(name) is not None:
+                ttnn.deallocate(entry[name])
         if entry.get("vpass") is not None:
             entry["vpass"].free_snapshots()
         for step_in in entry.get("inputs") or ():

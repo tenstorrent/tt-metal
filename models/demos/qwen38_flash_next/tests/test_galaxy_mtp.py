@@ -6,6 +6,7 @@
 - test_fuse_matches_reference: the MTP residual from a final residual and the next tokens (norms, projections, the
   embedding term on every stream).
 - test_checkpoint_has_mtp_view: the MTP view of a checkpoint holds the 31 head tensors with their head-relative names.
+- test_mtp_generation_runs_and_matches_greedy, test_traced_mtp_matches_eager: the whole MTP path, eager and traced.
 """
 
 import pytest
@@ -105,3 +106,31 @@ def test_mtp_generation_runs_and_matches_greedy(mesh_device):
     assert spec.tokens.shape == plain.tokens.shape
     assert bool(same.float().mean() >= 2 / 3), "MTP speculative tokens differ from greedy for most users"
     assert spec.decode_steps <= plain.decode_steps
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="hardware only")
+def test_traced_mtp_matches_eager(mesh_device):
+    """MTP drafts on the traces (verify, MTP and commit trace per QSA width, tt/spec_trace.py) give the eager MTP path's
+    tokens bit for bit, with one MTP replay per verify step and nothing captured after the warm-up."""
+    from models.demos.qwen38_flash_next.tests.test_galaxy_speculative import NEW_TOKENS, _repeating_prompts
+    from models.demos.qwen38_flash_next.tt.generator import Qwen38FlashNextGenerator
+
+    model, _, cfg = _model(mesh_device)
+    _, sd = _mtp_state(cfg)
+    model.load_mtp(StateDictCheckpoint(sd))
+    gen = Qwen38FlashNextGenerator(model)
+    prompts = _repeating_prompts(min(cfg.vocab_size, 2000), torch.Generator().manual_seed(59))
+    eager = gen.generate_speculative(prompts, NEW_TOKENS, 1, stop_at_eos=False, drafter="mtp")
+    gen.trace, gen.spec_tokens = True, 1
+    traced = gen.generate_speculative(prompts, NEW_TOKENS, 1, stop_at_eos=False, drafter="mtp")
+    verify = gen._verify_traces[1]
+    print(f"verify replays {verify.replays}, commits {verify.commits}, split {verify.split_summary()}")
+    assert torch.equal(traced.tokens, eager.tokens), "traced MTP tokens differ from eager"
+    assert traced.decode_steps == eager.decode_steps == sum(verify.replays.values())
+    widths = set(verify.traces)
+    gen.generate_speculative(prompts, NEW_TOKENS, 1, stop_at_eos=False, drafter="mtp")  # no new capture
+    assert set(verify.traces) == widths
+    gen.release_trace()

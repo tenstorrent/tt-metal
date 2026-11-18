@@ -264,15 +264,15 @@ class Qwen38FlashNextGenerator:
         drafts are accepted. one_pass: every user's k + 1 inputs in one pass through the layers (tt/spec_verify.py
         OnePassVerifier; traced with self.trace: tt/spec_trace.py, which needs spec_tokens = k before the warm-up);
         False: the reference verify step (k + 1 plain decode steps and a rollback, eager), exactly generate()'s
-        tokens. drafter: "lookup" (prompt lookup, tt/speculative.py) or "mtp" (the model's MTP head, load_mtp: k = 1,
-        eager one-pass; its draft for the next step comes out of each verify step). -> Generation (decode_steps:
+        tokens. drafter: "lookup" (prompt lookup, tt/speculative.py) or "mtp" (the model's MTP head, load_mtp before the
+        warm-up: k = 1, one-pass; its draft for the next step comes out of each verify step). -> Generation (decode_steps:
         verify steps)."""
         assert max_new_tokens >= 1, f"max_new_tokens={max_new_tokens}"
         assert drafter in ("lookup", "mtp"), f"drafter {drafter!r}"
         mtp = drafter == "mtp"
         if mtp:
             assert self.model.mtp is not None, "drafter='mtp' needs the MTP head (model.load_mtp)"
-            assert k == 1 and one_pass and not self.trace, "MTP drafts: k = 1, eager one-pass verify steps"
+            assert k == 1 and one_pass, "MTP drafts: k = 1, one-pass verify steps (traced or eager)"
         if self.trace:
             assert one_pass, "the reference verify step runs eager only"
             assert k in self._spec_ks(), f"traced verify steps of k={k}: put {k} in spec_tokens before the warm-up"
