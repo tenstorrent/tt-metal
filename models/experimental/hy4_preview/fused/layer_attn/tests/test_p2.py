@@ -45,8 +45,14 @@ from models.experimental.hy4_preview.tests.common import hy4_tensors, pcc
 RUNGS = {
     "attn_solo": ([(0, 0)], "attention"),
     "solo": ([(0, 0)], "all"),
+    # one chip, no fabric connection, with the partners of chip (0, 0) on the whole mesh written by the host: 7 column
+    # partials and 3 row partials per user to merge, 7 column ops through two staging slots and the row op as own copies
+    "solo_x4": ([(0, 0)], "all"),
     "pair_col": ([(0, 0), (1, 0)], "all"),
     "pair_row": ([(0, 0), (0, 1)], "all"),
+    "col4": ([(r, 0) for r in range(4)], "all"),  # 3 column ops a chip: a staging slot is reused after its served bit
+    "square": ([(0, 0), (0, 1), (1, 0), (1, 1)], "all"),  # column stage, then row stage of the column results
+    "col8": ([(r, 0) for r in range(8)], "all"),  # the full column: 7 column ops a chip, no row stage
     "galaxy": (None, "all"),
 }
 COUNTS = [64, 37, 128, 1, 200, 64, 0, 90]  # selected rows per user on a chip: one, two and no chunk
@@ -58,6 +64,7 @@ class Case2:
         self.mesh = mesh_device
         ref, _, _ = random_reference(seed, False)
         self.lw = L.layer_weights(ref.weights(), None)
+        self.virtual = kw.get("virtual")
         self.a = a = A.AttnLayer(mesh_device, chips=chips, fidelity=FID, **kw)
         a.set_site([site_params(1)], 0, hy4_tensors(["model.layers.1.input_layernorm.weight"])[0])
         a.set_weights(self.lw)
@@ -78,6 +85,18 @@ class Case2:
         a.set_sink(self.sink)
         self.rows = None
         self._shares = {}
+        self.v_col, self.v_row = {}, {}
+        if self.virtual is not None:  # the virtual partners' partials of this chip's head group (group 0)
+            bf = lambda t: t.float().to(torch.bfloat16).float()
+            for table, indices in ((self.v_col, self.virtual[0]), (self.v_row, self.virtual[1])):
+                for index in indices:
+                    users = []
+                    for u in range(cfg.users):
+                        n = int(torch.randint(0, 3, (1,), generator=g)) * 40  # 0, 40 or 80 rows: some partners are empty
+                        rows = torch.randn(n, cfg.width, generator=g).to(torch.bfloat16).float()
+                        o, m, sm_ = SL.partial(self.q_lat[:8, u], rows, cfg)
+                        users.append((bf(o), bf(m), bf(sm_)))
+                    table[index] = users
 
     def stored_rows(self):
         """The storage's logical rows [slots, R, 576] as chip 0 holds them (every chip holds the same)."""
@@ -89,6 +108,12 @@ class Case2:
 
     def prefill(self):
         updates, words = self.a.p2_prefill(self.q_lat, {c: self.gates[c] for c in self.a.topo.chips})
+        if self.virtual is not None:
+            more, more_words = self.a.p2_virtual_prefill(self.v_col, self.v_row)
+            for key, items in more.items():
+                updates.setdefault(key, []).extend(items)
+            for key, values in more_words.items():
+                words.setdefault(key, {}).update(values)
         self.a.write_arena(updates)
         self.a.write_words(words)
 
@@ -127,6 +152,12 @@ def check_p2(case, stage, label):
                     del status[key]
                 else:
                     failed.append(f"counts at {key}: {status.get(key)} (wanted {value})")
+        a.reset_words()
+    if case.virtual is not None and stage == "all":  # the sends to the virtual partners were counted on core VIRT
+        (coord,) = topo.chips
+        want = {A.W_COLARR: hex(len(case.virtual[0])), A.W_ROWARR: hex(int(bool(case.virtual[1])))}
+        if status.pop((coord, A.VIRT, "attn"), None) != {k: v for k, v in want.items() if v != "0x0"}:
+            failed.append(f"sends to the virtual partners: counts on {A.VIRT} are not {want}")
         a.reset_words()
     if status:
         failed.append(f"words not at rest: {status}")
@@ -177,6 +208,10 @@ def check_p2(case, stage, label):
         heads = [8 * r + 2 * c, 8 * r + 2 * c + 1]
         for u in range(cfg.users):
             parts = [(got[p]["o"][u][heads], got[p]["max"][u][heads], got[p]["sum"][u][heads]) for p in peers]
+            if case.virtual is not None:
+                own = [2 * c, 2 * c + 1]  # the chip's heads as rows of the group's partial
+                for table in (case.v_col, case.v_row):
+                    parts += [(users[u][0][own], users[u][1][own], users[u][2][own]) for users in table.values()]
             want = SL.merge(parts, sink[heads], cfg)
             mine = v["ctx"][:, u]
             if not torch.isfinite(mine).all():
@@ -189,7 +224,7 @@ def check_p2(case, stage, label):
             p = pcc(mine, want.float())
             worst["ctx"] = min(worst["ctx"], p)
             if p < 0.999:
-                failed.append(f"chip {coord} user {u}: ctx pcc {p:.5f} over {len(peers)} peers")
+                failed.append(f"chip {coord} user {u}: ctx pcc {p:.5f} over {len(parts)} peers")
         if not torch.equal(v["gate"], case.gates[coord]):
             failed.append(f"chip {coord}: the gate in the post hub differs from the pre hub's")
         want, _ = L.post_golden(v["ctx"], v["gate"], case.share(topo.chip(coord)))
@@ -199,6 +234,19 @@ def check_p2(case, stage, label):
         if p < 0.999:
             failed.append(f"chip {coord}: post partial pcc {p:.5f}")
         partials[coord] = v["out"]
+    if case.virtual is not None and case.virtual[0]:
+        # the last column op's own copy on core VIRT: this chip's partials of that head group, as they were sent
+        (coord,) = topo.chips
+        g = case.virtual[0][-1]
+        v = got[coord]
+        want = b"".join(
+            a.partial_bytes(v["o"][u, 8 * g : 8 * g + 8], v["max"][u, 8 * g : 8 * g + 8], v["sum"][u, 8 * g : 8 * g + 8])
+            for u in range(cfg.users)
+        )
+        sent = a.arena_bytes(images[coord], A.VIRT, 0, A.GROUP_BYTES)
+        logger.info(f"HY4_MK8A {label}: the last column op's payload (head group {g}) {'equals' if sent == want else 'DIFFERS from'} the chip's partials")
+        if sent != want:
+            failed.append(f"the payload of the column op for group {g} differs from the partials")
     f = a.read_root()["f"]
     model = two_stage_sum(a, partials)
     wrong = int((model != f).sum())
@@ -260,7 +308,8 @@ def test_rung(mesh_device, rung):
     """P2 alone on one chip (attention stage only, then whole), on two chips, on all 32: its first runs."""
     chips, stage = RUNGS[rung]
     timing = bool(os.environ.get("HY4_ATTN_TIMING"))
-    case = Case2(mesh_device, chips=chips, timing=timing)
+    kw = dict(virtual=(list(range(1, 8)), [1, 2, 3])) if rung == "solo_x4" else {}
+    case = Case2(mesh_device, chips=chips, timing=timing, **kw)
     a = case.a
     case.prefill()
     ttnn.synchronize_device(mesh_device)
@@ -276,3 +325,31 @@ def test_rung(mesh_device, rung):
     a.run_p2(stage)
     ttnn.synchronize_device(mesh_device)
     check_p2(case, stage, f"p2 {rung} step 2")
+
+
+@galaxy
+@pytest.mark.parametrize("rung", [r for r in RUNGS if RUNGS[r][1] == "all" and not r.startswith("solo")])
+def test_parse(mesh_device, rung):
+    """The senders' argument tables of P2 (with the served word) as the kernel reads them on the chips of the rung,
+    no fabric connection opened and nothing sent: every chip's page must equal the table the host built. The other
+    kernels run into their bounded waits; the words are zeroed afterwards."""
+    case = Case2(mesh_device, chips=RUNGS[rung][0], wait_limit=2_000_000, parse_only=True)
+    a = case.a
+    case.prefill()
+    a.run_p2()
+    if A.is_mock():
+        return
+    ttnn.synchronize_device(mesh_device)
+    wrong = []
+    for c in a.topo.chips:
+        want = a.parsed[("p2", c)]
+        page = a.read_parsed(c, len(want))
+        logger.info(
+            f"HY4_MK8A p2 parse {rung} chip {c}: {len(want)} words, {'equal to the host table' if page == want else 'DIFFERENT'}; "
+            f"ops {want[4]}, connections {want[5]}, routes {want[6]}, fabric arguments from index {want[-2]}"
+        )
+        if page != want:
+            wrong.append((c, [(i, hex(x), hex(y)) for i, (x, y) in enumerate(zip(page, want)) if x != y][:8]))
+    a.reset()
+    a.sm.reset_semaphores()
+    assert not wrong, f"{rung}: the sender parsed its table differently: {wrong}"

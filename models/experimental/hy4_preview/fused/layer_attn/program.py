@@ -86,7 +86,6 @@ ARENA_BYTES = 307_200
 A_STAGING = 0  # the transport's staging (X1 on the root in P1, X5 in P2)
 A_XA = 98_304  # q_a 2 tiles | pool tile | - | the statistic tile at + 2048, the first quarter of a zero Float32 page
 A_X3 = 106_496  # the absorbed queries, 36 tiles
-A_PARSE = 131_072  # the sender's parse page (parse_only builds)
 # reduce cores
 A_LANDING1, A_LANDING2 = 0, 98_304
 # pre hub
@@ -106,7 +105,8 @@ PART = 17 * ROW_TILE  # 8,704
 GROUP_BYTES = L.ROWS * PART  # 69,632: the 8 users' partials of one head group
 NONE = 0xFFFF
 # circular buffers of a merge core (kernels/attn_merge_*.cpp)
-M_ACC_O, M_ACC_MS, M_SEND_MS, M_SEND_O, M_SINK, M_FINAL, M_IN = range(7)
+M_ACC_O, M_ACC_MS, M_SEND_MS, M_SEND_O, M_SINK, M_FINAL, M_IN, M_T0_MS, M_T0_O, M_T1_MS, M_T1_O = range(11)
+VIRT = (6, 9)  # the landing core of the sends to "virtual" partners (one chip with host-written partners)
 STAT_PAGE = 4096  # a chip's statistic tile travels as the first quarter of a Float32 [32, 32] page
 QUERY_OUT = L.HEADS_PER_CHIP * P.LAT_TILES * ROW_TILE  # 18,432
 
@@ -163,11 +163,18 @@ class AttnLayer:
         fidelity="custom_mm",
         proj_defines=(),
         parse_only=False,
+        virtual=None,
     ):
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
         holds what each chip's page must be. The other kernels run into their bounded waits."""
         self.parse_only, self.parsed = parse_only, {}
+        # virtual: (mesh rows, mesh columns) of partners that do not take part, for ONE chip without a fabric
+        # connection: P2 then runs its whole X4 as if they did. Their partials are written into the landings by the
+        # host with their arrival counts (p2_virtual_prefill), and what the chip would send them (the column ops,
+        # the row op) goes through the sender as own copies into the arena of core VIRT, counted in its words.
+        self.virtual = virtual
+        assert virtual is None or (chips is not None and len(chips) == 1), "virtual partners: one chip"
         assert not full, "the full-indexer layer is not built yet"
         self.mesh = mesh_device
         self.topo = tp.Topology(tuple(mesh_device.shape), root, chips)
@@ -177,6 +184,7 @@ class AttnLayer:
         self.arena = tp.core_buffer(mesh_device, tp.grid_set(mesh_device), ARENA_BYTES, ttnn.uint32, width=256)
         self.words = tp.core_buffer(mesh_device, tp.grid_set(mesh_device), 4 * A_WORDS, ttnn.uint32, width=A_WORDS)
         self.rope = tp.core_buffer(mesh_device, [QUERY_HUB], 2 * ROW_TILE)  # cos | sin tiles of the rows' positions
+        self.parse = tp.core_buffer(mesh_device, [SENDER], Sender.PARSE_PAGE_BYTES, ttnn.uint32) if parse_only else None
         ttnn.synchronize_device(mesh_device)
         self.arena_address = tp.address(self.arena)
         self.words_address = tp.address(self.words)
@@ -392,7 +400,7 @@ class AttnLayer:
         present = len(topo.chips)
         ready = t.word_address(tp.W_READY)
         sender = Sender(
-            self.mesh, coord, SENDER, ready, self.wait_limit, parse_page=self.at(A_PARSE) if self.parse_only else None
+            self.mesh, coord, SENDER, ready, self.wait_limit, parse_page=tp.address(self.parse) if self.parse_only else None
         )
         if root:
             t.broadcast_op(sender)
@@ -483,8 +491,9 @@ class AttnLayer:
 
     def read_parsed(self, coord, n):
         """The first ``n`` words of a chip's sender parse page."""
-        raw = self.arena_bytes(self.read_arena(coord), SENDER, A_PARSE, 4 * n)
-        return [int(v) for v in np.frombuffer(raw, dtype=np.uint32)]
+        ttnn.synchronize_device(self.mesh)
+        page = ttnn.to_torch(ttnn.get_device_tensors(self.parse)[self.topo.chip(coord)]).to(torch.int64) & 0xFFFFFFFF
+        return [int(v) for v in page.flatten()[:n]]
 
     def p1(self, post=False):
         """(io tensors, MeshProgramDescriptor) of P1. post: the root's leading iHC pass also does the post-mix of
@@ -493,7 +502,7 @@ class AttnLayer:
         if key not in self._programs:
             assert self.pre is not None and self.table is not None, "set_weights and set_site first"
             mesh_desc = ttnn.MeshProgramDescriptor()
-            io = [self.arena, self.words, self.rope] + self.t.io()
+            io = [self.arena, self.words, self.rope] + self.t.io() + ([self.parse] if self.parse_only else [])
             for coord in self.topo.chips:
                 desc, chip_io = self._p1_chip(coord, post)
                 io += chip_io
@@ -532,6 +541,8 @@ class AttnLayer:
         """Who lands on the chip at ``coord`` in X4: (mesh rows of its column partners, mesh columns of its row
         partners), of the chips that take part."""
         r, c = coord
+        if self.virtual is not None:
+            return list(self.virtual[0]), list(self.virtual[1])
         rows = [g for g in range(self.topo.mesh_shape[0]) if g != r and (g, c) in self.topo.chips]
         cols = [k for k in range(self.topo.mesh_shape[1]) if k != c and (r, k) in self.topo.chips]
         return rows, cols
@@ -571,19 +582,27 @@ class AttnLayer:
 
         sender = Sender(
             self.mesh, coord, SENDER, ready, self.wait_limit, served=self.aword(W_SERVED),
-            parse_page=self.at(A_PARSE) if self.parse_only else None,
+            parse_page=tp.address(self.parse) if self.parse_only else None,
         )
         if not root:
             t.reduce_ops(sender, coord)
         chunk = min(t.chunk, GROUP_BYTES)
         col_ops = {}
+        virtual = self.virtual is not None
         for g in rows:  # this chip's partials of head group g: to the chip of mesh row g in its column
             slot = self.at(A_COL) + (len(col_ops) % 2) * GROUP_BYTES
-            col_ops[g] = sender.op(
-                slot, GROUP_BYTES, chunk, MERGE[r], self.at(A_M_COL), self.aword(W_COLARR), [unicast((g, c))], own=False
-            )
+            if virtual:
+                col_ops[g] = sender.op(slot, GROUP_BYTES, chunk, VIRT, self.at(0), self.aword(W_COLARR), [], own=True)
+            else:
+                col_ops[g] = sender.op(
+                    slot, GROUP_BYTES, chunk, MERGE[r], self.at(A_M_COL), self.aword(W_COLARR), [unicast((g, c))], own=False
+                )
         row_op = NONE
-        if cols:
+        if cols and virtual:
+            row_op = sender.op(
+                self.at(A_ROW_STAGE), GROUP_BYTES, chunk, VIRT, self.at(GROUP_BYTES), self.aword(W_ROWARR), [], own=True
+            )
+        elif cols:
             whole = topo.whole_mesh and topo.mesh_shape[1] > 1
             routes = mesh_branches(topo.mesh_shape, coord)[:2] if whole else [unicast((r, k)) for k in cols]
             row_op = sender.op(
@@ -616,7 +635,7 @@ class AttnLayer:
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / "attn_merge_compute.cpp"),
                 core_ranges=merge_set,
-                compile_time_args=ct + [scale],
+                compile_time_args=ct + [M_T0_MS, M_T0_O, M_T1_MS, M_T1_O, scale],
                 config=ttnn.ComputeConfigDescriptor(
                     math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=False, math_approx_mode=False
                 ),
@@ -630,6 +649,10 @@ class AttnLayer:
             self._tiny_cb(merge_set, M_SEND_O, 16),
             self._tiny_cb(merge_set, M_FINAL, 16),
             self._tiny_cb(merge_set, M_IN, 2 * (PART // ROW_TILE)),
+            self._tiny_cb(merge_set, M_T0_MS, 1),
+            self._tiny_cb(merge_set, M_T0_O, 16),
+            self._tiny_cb(merge_set, M_T1_MS, 1),
+            self._tiny_cb(merge_set, M_T1_O, 16),
             sink,
         ]
         # the post group
@@ -662,7 +685,7 @@ class AttnLayer:
         if key not in self._programs:
             assert self.post is not None and self.sm is not None, "set_weights and set_cache first"
             mesh_desc = ttnn.MeshProgramDescriptor()
-            io = [self.arena, self.words] + self.t.io()
+            io = [self.arena, self.words] + self.t.io() + ([self.parse] if self.parse_only else [])
             for coord in self.topo.chips:
                 desc, chip_io = self._p2_chip(coord, stage)
                 io += chip_io
@@ -861,6 +884,26 @@ class AttnLayer:
                 updates[(coord, core)] = [(A_M_QUERY, raw)]
                 words[(coord, core)] = {W_QARR: sum(1 for cc in self.topo.chips if self.topo.chip(cc) // 4 == g)}
             updates[(coord, PRE_HUB)] = [(A_PRE_OUT + P.PRE_GATE * ROW_TILE, bf16_bytes(L.to_row_tiles(gates[coord])))]
+        return updates, words
+
+    @staticmethod
+    def partial_bytes(o, m, s):
+        """One partial (O [8 heads, 512], max [8], sum [8]) as it travels: [max / sum tile | 16 O tiles], 8,704 B."""
+        ms = torch.zeros(L.ROWS, L.TILE)
+        ms[:, 0], ms[:, 1] = m, s
+        return bf16_bytes(SL.pack_tiny(ms)) + bf16_bytes(SL.pack_tiny(o))
+
+    def p2_virtual_prefill(self, col_partials, row_partials):
+        """The landings of the virtual partners of the one chip that takes part, as (arena updates, word values):
+        col_partials {mesh row: [per user (O [8, 512], max [8], sum [8])]}, row_partials {mesh column: the same}:
+        what each partner would have landed for this chip's head group."""
+        (coord,) = self.topo.chips
+        updates, words = {}, {}
+        for table, offset, word in ((col_partials, A_M_COL, W_COLARR), (row_partials, A_M_ROW, W_ROWARR)):
+            for index, users in table.items():
+                raw = b"".join(self.partial_bytes(*p) for p in users)
+                updates.setdefault((coord, MERGE[index]), []).append((offset, raw))
+                words.setdefault((coord, MERGE[index]), {})[word] = 1
         return updates, words
 
     def read_p2(self, coord, image=None):

@@ -6,7 +6,9 @@
 // in mesh row r, column c owns head group r and, of it, heads 2 c and 2 c + 1.
 //
 //   local     wait (bounded) for A_LOCAL (attention core (u, r) has packed this chip's own partial of the group),
-//             pull it into the running partial (cb_acc; cb_send when there is no column stage but a row stage)
+//             pull it into cb_acc (cb_send when there is no column stage but a row stage). This kernel is the only
+//             producer of that buffer: the merge kernel never writes its results into it (attn_merge_compute.cpp
+//             says why)
 //   column    whenever a bit of A_COLMASK appears (the relay of merge core r' saw the column partner of mesh row r'
 //             land), pull the partial of user u from that core's landing and deliver it to the merge kernel
 //             (attn_merge_compute.cpp): the chain of merges runs in the order of arrival
