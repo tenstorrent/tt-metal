@@ -2,8 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """hifi_mm (kernels/hifi_mm.h) on one core against exact arithmetic, on operands every fidelity must multiply
-exactly: x with 3 significant bits, weights with 4, so any pass that added a wrong term, any tile that landed in the
+exactly: x with 3 significant bits, weights with 2, so any pass that added a wrong term, any tile that landed in the
 wrong DEST rows and any partial that was not merged shows as a wrong sum.
+
+The plain DEST layouts must give every sum exactly. The SplitAcc layouts may not: their merge moves the second K
+face's accumulator through SrcB as BF16 (MOVD2B of the upper 16 bits), which cuts it to 8 significant bits; that is
+custom_mm's own sequence and shows in custom_mm too ("ref"). For them the error is bounded by 2^-7 of the sum of the
+products' magnitudes.
 
 Cases: the tree's custom_mm ("ref") and every pass schedule; the DEST layouts; the K range in one or several
 blocks (only the last block merges the split partials); 1 / 2 / 4 / 8 token rows; ct 1 to 8; row-major and
@@ -24,8 +29,8 @@ pytestmark = pytest.mark.use_module_device
 def exact_case(kt, ct, rows, seed=0):
     g = torch.Generator().manual_seed(seed)
     x = torch.randint(-7, 8, (rows, LAB.TILE * kt), generator=g).float() / 4  # 3 significant bits
-    w = torch.randint(-3, 4, (LAB.TILE * kt, LAB.TILE * ct), generator=g).float() / 4  # exact in BFP4 too
-    w[0::16, 0::16] = 0.75  # every block's exponent is that of 0.75
+    w = torch.randint(-3, 4, (LAB.TILE * kt, LAB.TILE * ct), generator=g).float() / 4  # 2 bits: exact in BFP4 too
+    w[0::16, 0::16] = 0.75
     return x, w
 
 
@@ -42,7 +47,8 @@ def run_exact(device, name, kt, ct, rows=8, fmt="bfp8", fidelity="lofi", seed=0,
         out = op.read()
     finally:
         op.close()
-    want = (x.double() @ LAB.stored(w, fmt).double()).float()
+    stored = LAB.stored(w, fmt)
+    want = (x.double() @ stored.double()).float()
     bad = (out != want).sum().item()
     logger.info(
         f"HY4_MK9 exact {name}: {bad} of {out.numel()} sums differ from exact arithmetic "
@@ -51,7 +57,11 @@ def run_exact(device, name, kt, ct, rows=8, fmt="bfp8", fidelity="lofi", seed=0,
     where = [(r, c, out[r, c].item(), want[r, c].item()) for r, c in (out != want).nonzero()[:8].tolist()]
     if bad:
         logger.info(f"HY4_MK9 exact {name}: (row, column, device, exact) of the first differences: {where}")
-    assert bad == 0, f"{name}: {bad} sums differ: {where}"
+    if kwargs.get("layout", "dense").endswith("_split"):
+        bound = (x.double().abs() @ stored.double().abs()) * 2.0**-7
+        assert ((out.double() - want.double()).abs() <= bound).all(), f"{name}: beyond the BF16 cut of the merge: {where}"
+    else:
+        assert bad == 0, f"{name}: {bad} sums differ: {where}"
 
 
 @pytest.mark.parametrize("which", ["ref", "lofi"])
@@ -98,12 +108,28 @@ def test_column_major(device, fidelity, layout):
 @pytest.mark.parametrize("seed", [0, 1, 2, 3])
 @pytest.mark.parametrize("which", ["ref", "lofi", "hifi4"])
 @pytest.mark.parametrize("rows", [4, 8])
-def test_seeds(device, rows, which, seed):
-    """More operand draws of the 4- and 8-row cases, through custom_mm and through hifi_mm."""
+@pytest.mark.parametrize("layout", ["dense", "dense_split"])
+def test_seeds(device, layout, rows, which, seed):
+    """More operand draws of the 4- and 8-row cases, through custom_mm and through hifi_mm, both kinds of layout."""
     fidelity = "lofi" if which == "ref" else which
-    run_exact(device, f"seed {seed} rows {rows} {which}", 4, 2, rows=rows, fidelity=fidelity, kb=2, seed=seed, ref=which == "ref")
+    run_exact(
+        device,
+        f"seed {seed} rows {rows} {which} {layout}",
+        4,
+        2,
+        rows=rows,
+        fidelity=fidelity,
+        kb=2,
+        seed=seed,
+        ref=which == "ref",
+        layout=layout,
+    )
 
 
 def test_long_k(device):
     """K = 6144 in 6 blocks of 32 K tiles, 2 output tiles, HiFi4: the unit the projections call q_a."""
     run_exact(device, "K 6144 hifi4", 192, 2, fidelity="hifi4", kb=32)
+
+
+def test_long_k_split(device):
+    run_exact(device, "K 6144 hifi4 dense_split", 192, 2, fidelity="hifi4", kb=32, layout="dense_split")

@@ -13,7 +13,12 @@ of unpack + multiply alone (``reps`` matmuls in one launch).
     lab.set_w(w); lab.set_x(x); lab(); out = lab.read()      # [rows, 64] fp32
 
 ``passes`` / ``step``: kernels/hifi_mm.h (1: LoFi, 2: HiFi2, 3: HiFi3, 4: HiFi4; passes 2 with step 2: phases 0
-and 2). ``ref=True`` runs the tree's custom_mm instead (LoFi)."""
+and 2). ``ref=True`` runs the tree's custom_mm instead (LoFi). ``layout``: the CustomMmDestLayout; the SplitAcc ones
+cut the second K face's accumulator to BF16 when they merge it (tests/test_dense.py), the plain ones do not.
+
+set_w / stored() convert float32 to the block format on the host in one rounding. A tensor created directly with a
+SHARDED memory config is rounded to BF16 first (ttnn/core/tensor/py_to_tt_tensor.cpp compute_host_dtype), which is
+what the streamed pieces' DRAM tensors hold: stored_sharded() is that value."""
 
 from __future__ import annotations
 
@@ -40,6 +45,11 @@ def stored(w, fmt):
     return ttnn.to_torch(t).float().reshape(w.shape)
 
 
+def stored_sharded(w, fmt):
+    """w as a DRAM / L1 tensor created with a sharded memory config holds it: BF16 first, then the block format."""
+    return stored(w.to(torch.bfloat16).float(), fmt)
+
+
 class Lab:
     def __init__(
         self,
@@ -50,7 +60,7 @@ class Lab:
         rows=8,
         passes=1,
         step=1,
-        layout="dense_split",
+        layout="dense",
         kb=None,
         reps=1,
         ref=False,

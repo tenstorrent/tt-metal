@@ -5,8 +5,9 @@
 finishing and BF16 outputs, with only the matmul call replaced.
 
     test_stream_probe      the piece's one-hot operand probe (8 K tiles, one output tile) reading EVERY weight row,
-                           through its own compute kernel and through the hifi_mm one: where the entries that are
-                           not "the stored weight cut to 5 significant bits" sit (the .pt file keeps all of it)
+                           through its own compute kernel and through the hifi_mm one, against the weights the
+                           stream tensor holds (a sharded block-format tensor is rounded to BF16 first) and against
+                           the piece's reference (one rounding on the host)
     test_pre_accuracy      the pre group on checkpoint weights (layers $HY4_FID_LAYERS, chip $HY4_FID_CHIP, BFP8)
                            against the piece's golden: q_a and the gate, original kernel and each pass schedule
     test_pre_latency       traced latency of the pre group (random weights, BFP8), original kernel and each pass
@@ -23,6 +24,7 @@ import torch
 from loguru import logger
 
 from models.experimental.hy4_preview.fused.common.tracing import traced_ms
+from models.experimental.hy4_preview.fused.fidelity import lab as LAB
 from models.experimental.hy4_preview.fused.fidelity import probes as PR
 from models.experimental.hy4_preview.fused.fidelity.projpath import use_hifi
 from models.experimental.hy4_preview.fused.projections import layout as L
@@ -59,7 +61,8 @@ def test_stream_probe(device, fmt, form):
     wt = torch.randn(L.TILE * K_TILES, L.TILE, generator=g) * 0.05
     op = P.ProjProgram(device, [P.Unit("probe", wt, 1, fin=L.FIN_NONE, rnd=P.RND_NONE)], K_TILES, 1, fmt=fmt)
     apply(op, form)
-    stored = L.stored(wt, fmt)
+    host = L.stored(wt, fmt)  # the piece's reference: one rounding on the host
+    stored = LAB.stored_sharded(wt, fmt)  # what a sharded tensor holds: BF16 first (tests/test_stream_reference.py)
     seen = torch.zeros_like(stored)
     for run in range(L.TILE * K_TILES // L.ROWS):
         rows = [8 * run + r for r in range(L.ROWS)]
@@ -75,17 +78,17 @@ def test_stream_probe(device, fmt, form):
     cut5 = PR.trunc_sig(stored, 5)
     want = cut5 if form in ("custom_mm", "lofi split", "lofi") else stored
     odd = seen != want
-    rows_odd, cols_odd = odd.nonzero(as_tuple=True)
     logger.info(
-        f"HY4_MK9 stream probe {fmt} [{form}]: equal to stored {float((seen == stored).float().mean()):.4f}, to "
-        f"stored cut to 5 significant bits {float((seen == cut5).float().mean()):.4f}; {int(odd.sum())} of "
-        f"{odd.numel()} entries are not what this form should give; their K rows % 32: "
-        f"{sorted(set((rows_odd % 32).tolist()))}, columns: {sorted(set(cols_odd.tolist()))}"
+        f"HY4_MK9 stream probe {fmt} [{form}]: against the weights a sharded tensor holds (BF16, then {fmt}): equal "
+        f"{float((seen == stored).float().mean()):.4f}, equal to them cut to 5 significant bits "
+        f"{float((seen == cut5).float().mean()):.4f}, {int(odd.sum())} of {odd.numel()} entries are not what this "
+        f"form should give; against the host's single rounding: equal {float((seen == host).float().mean()):.4f}, "
+        f"equal to it cut to 5 significant bits {float((seen == PR.trunc_sig(host, 5)).float().mean()):.4f}"
     )
     pairs = [(stored[i, j].item(), seen[i, j].item(), i, j) for i, j in odd.nonzero()[:12].tolist()]
     logger.info(f"HY4_MK9 stream probe {fmt} [{form}]: first (stored, device, K row, column): {pairs}")
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    torch.save(dict(wt=wt, stored=stored, seen=seen), OUT_DIR / f"stream_{fmt}_{form.replace(' ', '_')}.pt")
+    torch.save(dict(wt=wt, stored=stored, host=host, seen=seen), OUT_DIR / f"stream_{fmt}_{form.replace(' ', '_')}.pt")
 
 
 @pytest.mark.parametrize("layer", LAYERS)
@@ -100,7 +103,8 @@ def test_pre_accuracy(device, layer):
     y, scale = random_input(seed=10 + layer)
     _, _, d_cos, d_sin = tables()
     ref = L.pre_golden(y, scale, w, d_cos, d_sin)
-    stored_w = {k: L.stored(w[k].contiguous(), "bfp8") for k in ("q_a", "gate")}
+    # the prepared streams are sharded tensors: BF16 first, then BFP8
+    stored_w = {k: LAB.stored_sharded(w[k].contiguous(), "bfp8") for k in ("q_a", "gate")}
     ref_stored = L.pre_golden(y, scale, {**w, **stored_w}, d_cos, d_sin)
     for form in _forms:
         op = P.pre_program(device, w, fmt="bfp8", cache=prepare.stream_cache(prepare.DEFAULT_OUT, layer, "bfp8", CHIP, "pre"))

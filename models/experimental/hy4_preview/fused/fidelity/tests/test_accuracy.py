@@ -39,7 +39,17 @@ pytestmark = pytest.mark.use_module_device
 OUT_DIR = Path(os.environ.get("HY4_PROBE_DIR", "/mnt/data/zni/hy4/logs/mk9_probe"))
 CHIP = int(os.environ.get("HY4_FID_CHIP", "13"))
 LAYERS = [int(v) for v in os.environ.get("HY4_FID_LAYERS", "0,1,2,3,4,5").split(",")]
-FIDELITIES = [f for f in os.environ.get("HY4_FID_FORMS", "lofi,hifi2,hifi3,hifi4,p02").split(",") if f]
+# form: (pass schedule, DEST layout, the tree's custom_mm). "custom_mm" is what the fused pieces run today.
+FORMS = {
+    "custom_mm": ("lofi", "dense_split", True),
+    "lofi": ("lofi", "dense", False),
+    "hifi2": ("hifi2", "dense", False),
+    "hifi3": ("hifi3", "dense", False),
+    "hifi4": ("hifi4", "dense", False),
+    "p02": ("p02", "dense", False),
+    "hifi4 split": ("hifi4", "dense_split", False),
+}
+FIDELITIES = [f for f in os.environ.get("HY4_FID_FORMS", ",".join(FORMS)).split(",") if f]
 TTNN_FIDELITIES = {
     "LoFi": ttnn.MathFidelity.LoFi,
     "HiFi2": ttnn.MathFidelity.HiFi2,
@@ -56,12 +66,14 @@ def block_k(kt, limit=32):
     return max(k for k in range(1, min(kt, limit) + 1) if kt % k == 0)
 
 
-def lab_matmul(device, x, w, fmt, fidelity, ct):
-    """x [8, K] @ w [K, N] through hifi_mm, N in slices of ct tile columns (one core's L1 holds a slice)."""
+def lab_matmul(device, x, w, fmt, form, ct):
+    """x [8, K] @ w [K, N] through the fused row matmul, N in slices of ct tile columns (one core's L1 holds a
+    slice)."""
     kt, n = w.shape[0] // LAB.TILE, w.shape[1] // LAB.TILE
     assert n % ct == 0, (n, ct)
+    fidelity, layout, ref = FORMS[form]
     passes, step = LAB.FIDELITIES[fidelity]
-    op = LAB.Lab(device, kt, ct, fmt=fmt, passes=passes, step=step, kb=block_k(kt))
+    op = LAB.Lab(device, kt, ct, fmt=fmt, passes=passes, step=step, kb=block_k(kt), layout=layout, ref=ref)
     outs = []
     try:
         op.set_x(x)
@@ -121,7 +133,7 @@ def compare(device, layer, name, x, w, fmt, ct):
     for fidelity in FIDELITIES:
         out = lab_matmul(device, x, w, fmt, fidelity, ct)
         if out is not None:
-            report(layer, name, f"hifi_mm {fidelity}", exact, out)
+            report(layer, name, fidelity if fidelity == "custom_mm" else f"hifi_mm {fidelity}", exact, out)
     if not LAB.MOCK:
         for fidelity in TTNN_FIDELITIES:
             report(layer, name, f"ttnn.matmul {fidelity}", exact, ttnn_matmul(device, x, w, fmt, fidelity))
@@ -190,7 +202,8 @@ def test_accuracy_expert(device, layer):
         if dev_gu is None:
             continue
         dev_act = bf16(M.swiglu(dev_gu[:, :64], dev_gu[:, 64:]))
-        report(layer, f"{name} chain", f"hifi_mm {fidelity}", chain_ref, lab_matmul(device, dev_act, w_dn, "bfp4", fidelity, 8))
+        form = fidelity if fidelity == "custom_mm" else f"hifi_mm {fidelity}"
+        report(layer, f"{name} chain", form, chain_ref, lab_matmul(device, dev_act, w_dn, "bfp4", fidelity, 8))
     if not LAB.MOCK:
         for fidelity in TTNN_FIDELITIES:
             dev_gu = ttnn_matmul(device, x, w_gu, "bfp4", fidelity)

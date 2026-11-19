@@ -45,16 +45,28 @@ UNITS = {
     "down": (2, 8, "bfp4", 2, True),
     "o_proj": (16, 4, "bfp8", 16, False),
 }
-FORMS = ["ref", "lofi", "hifi2", "hifi3", "hifi4", "p02"]
+# form: (pass schedule, DEST layout, the tree's custom_mm)
+FORMS = {
+    "custom_mm": ("lofi", "dense_split", True),
+    "lofi split": ("lofi", "dense_split", False),
+    "lofi": ("lofi", "dense", False),
+    "hifi2": ("hifi2", "dense", False),
+    "hifi2 split": ("hifi2", "dense_split", False),
+    "hifi3": ("hifi3", "dense", False),
+    "hifi4": ("hifi4", "dense", False),
+    "hifi4 split": ("hifi4", "dense_split", False),
+    "p02": ("p02", "dense", False),
+}
 _units = [u for u in os.environ.get("HY4_FID_COST_UNITS", ",".join(UNITS)).split(",") if u]
 _results = []
 
 
 def timed(device, unit, form, reps):
     kt, ct, fmt, kb, column_major = UNITS[unit]
-    passes, step = LAB.FIDELITIES["lofi" if form == "ref" else form]
+    fidelity, layout, ref = FORMS[form]
+    passes, step = LAB.FIDELITIES[fidelity]
     op = LAB.Lab(
-        device, kt, ct, fmt=fmt, passes=passes, step=step, kb=kb, reps=reps, ref=form == "ref", column_major=column_major
+        device, kt, ct, fmt=fmt, passes=passes, step=step, kb=kb, reps=reps, ref=ref, column_major=column_major, layout=layout
     )
     try:
         g = torch.Generator().manual_seed(3)
@@ -77,7 +89,7 @@ def test_cost(device, unit, form):
         return
     kt, ct, fmt, kb, _ = UNITS[unit]
     per = (many - one) / EXTRA
-    mvmuls = 4 * kt * ct * LAB.FIDELITIES["lofi" if form == "ref" else form][0]
+    mvmuls = 4 * kt * ct * LAB.FIDELITIES[FORMS[form][0]][0]
     _results.append(dict(unit=unit, form=form, launch_and_one_us=one, per_matmul_us=per, mvmuls=mvmuls))
     logger.info(
         f"HY4_MK9 cost {unit} ({kt} K tiles x {ct}, {fmt}) [{form}]: {per:.2f} us per matmul "
