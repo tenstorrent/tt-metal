@@ -58,11 +58,16 @@ void kernel_main() {
     }
     const uint32_t total = U * pb;
     const uint32_t n_items = total > residue ? (total - residue + modulus - 1) / modulus : 0;
+    const uint32_t n_plain = released ? reinterpret_cast<volatile tt_l1_ptr uint16_t*>(meta_l1)[hy4moe::META_N_PLAIN / 2] : 0;
+    const uint32_t first_plain = U > n_plain ? U - n_plain : 0;
     ctl[0] = U;
+    ctl[1] = first_plain;
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(hy4moe::SEM_LOCAL)), 1);
-    ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, n_items);
-    ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, n_items);
-    ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, n_items);
+    for (const auto thread :
+         {ckernel::ThreadId::UnpackThreadId, ckernel::ThreadId::MathThreadId, ckernel::ThreadId::PackThreadId}) {
+        ckernel::mailbox_write(thread, n_items);
+        ckernel::mailbox_write(thread, first_plain);
+    }
     if (!released) {
         hy4moe::report(hub_x, hub_y, status_addr, hy4moe::ST_GATE_UP, 1, meta_l1 + hy4moe::META_SCRATCH);
         return;

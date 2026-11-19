@@ -9,9 +9,9 @@ The inputs are tests/test_moe.py's (32 random tokens, seed 2), 8 rows per pass, 
 form's (TTNN_ROUTED_PCC, BFP4 routed experts on the 8x4 Galaxy).
 
     routed   the routed experts on the reference's routing            vs Hy4MoE.routed
-    shared   the shared expert alone (BFP4 here, BFP8 in the ttnn form) vs Hy4MoE.shared
+    shared   the shared expert alone (two BFP4 terms; BFP8 in the ttnn form) vs Hy4MoE.shared
     chip     router -> union -> experts + shared expert, one program  vs the reference following the device's picks
-    dense    layer 0's FFN as 9 plain slots (BFP4)                    vs Hy4FFN
+    dense    layer 0's FFN as 9 plain slots (two BFP4 terms)          vs Hy4FFN
 
 Needs $HY4_HF_MODEL and the prepared streams ($HY4_MOE_STREAMS, default /mnt/data/zni/hy4/kernel/weights/moe).
 Board only. Log lines start with HY4_MK5."""
@@ -98,8 +98,8 @@ def test_moe_real_tp32(device, layer):
     shared_ids = torch.full((32, 1), E)
     r_shared = reference_sum(x, shared_ids, torch.ones(32, 1), gate_up, down, plain=True)
 
-    op = RoutedExperts(device, share)
-    op_r = RoutedExperts(device, share, router=True, num_experts=E, n_plain=1, plain_id0=E)
+    op = RoutedExperts(device, share, plain_terms=2)
+    op_r = RoutedExperts(device, share, router=True, num_experts=E, n_plain=1, plain_id0=E, plain_terms=2)
     op_r.set_router(router_w, router_b)
     unions = [L.union_of(r_idx[8 * g : 8 * g + 8], r_w[8 * g : 8 * g + 8]) for g in range(4)]
     logger.info(f"HY4_MK5 real L{layer}: unions of the 4 groups of 8 rows {[len(u[0]) for u in unions]}")
@@ -118,7 +118,7 @@ def test_moe_real_tp32(device, layer):
         f"HY4_MK5 real L{layer} routed experts: pcc={score:.4f}, the ttnn form on the same inputs "
         f"{TTNN_ROUTED_PCC[layer]:.4f} ({'not lower' if score >= TTNN_ROUTED_PCC[layer] - 5e-4 else 'LOWER'})"
     )
-    check(f"real L{layer} shared expert (BFP4, TP32 shares summed) vs reference", r_shared, sums["shared"], 0.97)
+    check(f"real L{layer} shared expert (2 BFP4 terms, TP32 shares summed) vs reference", r_shared, sums["shared"], 0.998)
 
     # the whole chip program: the router's picks come from the device, the same on every share
     d_idx = torch.zeros(32, 8, dtype=torch.long)
@@ -158,17 +158,17 @@ def test_moe_real_tp32(device, layer):
 
 
 def test_dense_real_layer0(device):
-    """Layer 0's dense FFN (6144 -> 18432 -> 6144) as 9 plain slots of the TP 32 share."""
+    """Layer 0's dense FFN (6144 -> 18432 -> 6144) as 9 plain slots of the TP 32 share, two BFP4 terms each."""
     _need(0)
-    gate_up, down = prepare.dense_experts(0)
+    gate_up, down = prepare.dense_experts(0, terms=1)
     x = tokens()
     n = gate_up.shape[0]
     ids = torch.arange(n).repeat(32, 1)
     ref = reference_sum(x, ids, torch.ones(32, n), gate_up, down, plain=True)
-    op = RoutedExperts(device, L.tp_share(32))
+    op = RoutedExperts(device, L.tp_share(32), plain_terms=2)
 
-    def set_dense(o, g):
-        o.set_inputs(x[8 * g : 8 * g + 8], list(range(n)), torch.ones(L.ROWS, n), n_plain=n)
+    def set_dense(o, g):  # slice j is stream entries 2 j (first term) and 2 j + 1
+        o.set_inputs(x[8 * g : 8 * g + 8], [2 * j for j in range(n)], torch.ones(L.ROWS, n), n_plain=n)
 
     sums = run_shares(device, 0, [(op, set_dense, "dense")])
-    check("real L0 dense FFN (BFP4, TP32 shares summed) vs reference", ref, sums["dense"], 0.97)
+    check("real L0 dense FFN (2 BFP4 terms, TP32 shares summed) vs reference", ref, sums["dense"], 0.998)

@@ -57,11 +57,12 @@ def check_router(op, x, weight, bias, label):
 @pytest.mark.parametrize("share", ["tp32"])
 def test_chip_router_and_experts_random(device, share):
     sh = L.tp_share(int(share[2:]))
-    gate, up, down = random_share_weights(sh, E + 1)  # the shared expert is stream entry E
+    gate, up, down = random_share_weights(sh, E + 1)  # the shared expert: stream entries E and E + 1 (two terms)
     weight, bias = random_router()
-    op = RoutedExperts(device, sh, router=True, num_experts=E, n_plain=1, plain_id0=E)
-    w_gu = L.to_device_stream(device, L.gate_up_stream(gate, up, sh))
-    w_dn = L.to_device_stream(device, L.down_stream(down, sh))
+    op = RoutedExperts(device, sh, router=True, num_experts=E, n_plain=1, plain_id0=E, plain_terms=2)
+    terms = lambda w: torch.cat((w[:E], L.two_terms(w[E:])), dim=0)
+    w_gu = L.to_device_stream(device, L.gate_up_stream(terms(gate), terms(up), sh))
+    w_dn = L.to_device_stream(device, L.down_stream(terms(down), sh))
     op.set_router(weight, bias)
     g = torch.Generator().manual_seed(3)
     x = torch.randn(L.ROWS, L.HIDDEN, generator=g).to(torch.bfloat16).float()
@@ -77,16 +78,13 @@ def test_chip_router_and_experts_random(device, share):
     w = torch.cat((w, torch.ones(L.ROWS, 1)), dim=1)
     union = union + [E]
     logger.info(f"HY4_MK5 chip {share}: union of {len(union) - 1} routed experts + the shared expert")
-    rounded = L.partial_golden(
-        x,
-        union,
-        w,
-        L.bfp4_round(gate.transpose(1, 2)).transpose(1, 2),
-        L.bfp4_round(up.transpose(1, 2)).transpose(1, 2),
-        L.bfp4_round(down.transpose(1, 2)).transpose(1, 2),
-        n_plain=1,
-    )
+    value = lambda w: torch.cat((L.bfp4_round(w[:E].transpose(1, 2)).transpose(1, 2), L.two_terms_value(w[E:])), dim=0)
+    rounded = L.partial_golden(x, union, w, value(gate), value(up), value(down), n_plain=1)
     exact = L.partial_golden(x, union, w, gate, up, down, n_plain=1)
+    shared_only = [E], torch.ones(L.ROWS, 1)
+    s_dev = L.partial_golden(x, *shared_only, value(gate), value(up), value(down), n_plain=1)
+    s_ref = L.partial_golden(x, *shared_only, gate, up, down, n_plain=1)
+    check(f"chip {share}: what two BFP4 terms cost the shared expert (host arithmetic)", s_ref, s_dev, 0.999)
     check(f"chip {share} routed + shared vs golden with BFP4-rounded weights", rounded, out, 0.999)
     check(f"chip {share} routed + shared vs golden with exact weights", exact, out, 0.97)
 

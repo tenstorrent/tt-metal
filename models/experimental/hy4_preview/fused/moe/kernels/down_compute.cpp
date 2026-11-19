@@ -18,6 +18,10 @@
 #include "api/compute/experimental/custom_mm.h"
 #include "api/compute/pack.h"
 
+#ifndef PLAIN_TERMS
+#define PLAIN_TERMS 1
+#endif
+
 void kernel_main() {
     constexpr uint32_t cb_act = get_compile_time_arg_val(0);
     constexpr uint32_t cb_w = get_compile_time_arg_val(1);
@@ -40,20 +44,31 @@ void kernel_main() {
     UNPACK(U = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     MATH(U = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     PACK(U = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+    [[maybe_unused]] uint32_t first_plain = 0;  // slots from here on have PLAIN_TERMS terms
+    UNPACK(first_plain = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+    MATH(first_plain = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+    PACK(first_plain = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
 
     if (U > 0) {
         tile_regs_acquire();
         for (uint32_t i = 0; i < U; ++i) {
             cb_wait_front(cb_act, (i + 1) * P);  // filled in slot order by the finishers, never popped
-            cb_wait_front(cb_w, cols * P);
-#ifndef HY4_NO_MATH
-            if (i + 1 == U) {
-                custom_mm_block<dest_layout, true, read_transposed>(cb_act, cb_w, i * P, 0, 0, P, cols);
-            } else {
-                custom_mm_block<dest_layout, false, read_transposed>(cb_act, cb_w, i * P, 0, 0, P, cols);
-            }
+#if PLAIN_TERMS > 1
+            const uint32_t terms = i >= first_plain ? PLAIN_TERMS : 1;
+#else
+            constexpr uint32_t terms = 1;
 #endif
-            cb_pop_front(cb_w, cols * P);
+            for (uint32_t term = 0; term < terms; ++term) {  // a plain slot's weight is the sum of its terms
+                cb_wait_front(cb_w, cols * P);
+#ifndef HY4_NO_MATH
+                if (i + 1 == U && term + 1 == terms) {
+                    custom_mm_block<dest_layout, true, read_transposed>(cb_act, cb_w, i * P, 0, 0, P, cols);
+                } else {
+                    custom_mm_block<dest_layout, false, read_transposed>(cb_act, cb_w, i * P, 0, 0, P, cols);
+                }
+#endif
+                cb_pop_front(cb_w, cols * P);
+            }
         }
         tile_regs_commit();
         cb_reserve_back(cb_out, cols);

@@ -8,6 +8,8 @@
 // experts ([U, ids] in the meta page) makes the work list v = slot * pb + t; this core streams the items with
 // v % modulus == residue, in order, each as item_blocks blocks of block_bytes (n_pk equal NOC packets per block)
 // into a ring of ring_blocks blocks, extra_in_flight + 1 blocks outstanding (one transaction id per block).
+// With PLAIN_TERMS = 2 a plain slot (ctl[1] = the first one) is stored as two consecutive entries (the weight as
+// two BFP4 terms, layout.py two_terms): its item is followed by the same item of the next entry.
 //
 // runtime args: [w_addr, bank_id, vc, residue, modulus, core_offset_bytes]
 // compile-time args: [cb_w, cb_ctl, cb_meta, pb, item_bytes, item_blocks, block_tiles, block_bytes, n_pk, ring_blocks,
@@ -17,6 +19,10 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "moe_common.hpp"
+
+#ifndef PLAIN_TERMS
+#define PLAIN_TERMS 1
+#endif
 
 void kernel_main() {
     const uint32_t w_addr = get_arg_val<uint32_t>(0);
@@ -56,6 +62,9 @@ void kernel_main() {
     if (residue >= total) {
         return;
     }
+#if PLAIN_TERMS > 1
+    const uint32_t first_plain = ctl[1];  // slots from here on are stored as PLAIN_TERMS consecutive entries
+#endif
 
     const uint64_t w_base = get_noc_addr_from_bank_id<true>(bank_id, w_addr);
     reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
@@ -75,7 +84,18 @@ void kernel_main() {
 #else
         uint32_t src = static_cast<uint32_t>(ids[slot]) * expert_stride + t * item_bytes + core_offset;
 #endif
-        for (uint32_t blk = 0; blk < item_blocks; ++blk) {
+#if PLAIN_TERMS > 1
+        // a plain slot's further terms are the same item of the next entries
+        const uint32_t n_blocks = slot >= first_plain ? PLAIN_TERMS * item_blocks : item_blocks;
+#else
+        constexpr uint32_t n_blocks = item_blocks;
+#endif
+        for (uint32_t blk = 0; blk < n_blocks; ++blk) {
+#if PLAIN_TERMS > 1
+            if (blk > 0 && blk % item_blocks == 0) {
+                src += expert_stride - item_bytes;  // the same item of the next entry
+            }
+#endif
 #ifndef HY4_NO_READ
             noc_async_read_set_trid(trid);
             for (uint32_t p = 0; p < n_pk; ++p) {

@@ -31,6 +31,7 @@ void kernel_main() {
     const uint32_t released =
         hy4moe::wait_ge(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(hy4moe::SEM_X)), 1) ? 1 : 0;
     ctl[0] = released;  // the streamer's item count
+    ctl[1] = 0xFFFFFFFF;  // no plain slots
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(hy4moe::SEM_LOCAL)), 1);
     ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, released);
     ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, released);

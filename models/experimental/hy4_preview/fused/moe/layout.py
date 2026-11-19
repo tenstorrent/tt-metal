@@ -131,6 +131,20 @@ def down_stream(down, share: Share):
     return t.reshape(BANKS, -1, TILE).permute(1, 0, 2).reshape(-1, BANKS * TILE)
 
 
+def two_terms(w):
+    """w [E, a, b] (tiles on the last two dims of w.transpose(1, 2)) -> [2 E, a, b]: entry 2 e is w[e] (stored as
+    q1 = BFP4(w)), entry 2 e + 1 the residual w - q1 (stored as q2 = BFP4(w - q1)). q1 + q2 has the accuracy of BFP8
+    and each term is exact for a LoFi multiply."""
+    q1 = bfp4_round(w.transpose(1, 2)).transpose(1, 2)
+    return torch.stack((w, w - q1), dim=1).reshape(2 * w.shape[0], *w.shape[1:])
+
+
+def two_terms_value(w):
+    """What the device computes with for two_terms(w): q1 + q2, [E, a, b]."""
+    q1 = bfp4_round(w.transpose(1, 2)).transpose(1, 2)
+    return q1 + bfp4_round((w - q1).transpose(1, 2)).transpose(1, 2)
+
+
 def stream_memory_config(rows: int):
     """One shard per DRAM bank, [rows, 32] each."""
     return ttnn.MemoryConfig(

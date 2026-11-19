@@ -197,12 +197,15 @@ class RoutedExperts:
         expert_count=None,
         n_plain=0,
         plain_id0=None,
+        plain_terms=1,
     ):
         """router: the hub runs the router on the chip (8 router cores, one per 32 experts; set_router gives it the
         weights) instead of taking the routing result from the host. expert_base / expert_count: the chip's own
         experts among the router's num_experts (expert parallel; default all), numbered from expert_base in the
         weight streams. n_plain / plain_id0: always-on plain slots the router appends to the union (the shared
-        expert: stream entry plain_id0)."""
+        expert: stream entry plain_id0). plain_terms = 2: a plain slot's weights are stored as two consecutive
+        stream entries, two BFP4 terms whose sum the matmuls accumulate (layout.two_terms): the accuracy of BFP8 at
+        LoFi, for the shared expert and the dense FFN."""
         self.device, self.share = device, share
         self.router = router
         self.num_experts = num_experts
@@ -246,6 +249,10 @@ class RoutedExperts:
         self.defines += list(defines)
         if self.cols > 4:
             self.defines.append(("DOWN_DENSE", "1"))
+        assert plain_terms in (1, 2)
+        self.plain_terms = plain_terms
+        if plain_terms > 1:
+            self.defines.append(("PLAIN_TERMS", str(plain_terms)))
 
         # the hub's buffers
         self.x = hub_tensor(device, self.hub, torch.zeros(K_TILES, 2 * 16 * ROWS), ttnn.bfloat16)
@@ -346,7 +353,7 @@ class RoutedExperts:
         for (c, b, j), vc in zip(g_list, g_vcs):
             r_rt[c.x][c.y] = [w_gate_up.buffer_address(), b, vc, j, self.G, 0]
             w_rt[c.x][c.y] = [j, self.G, b]
-            c_rt[c.x][c.y] = [(b % S) * share.piece_k]
+            c_rt[c.x][c.y] = [(b % S) * share.piece_k, j, self.G]
         item_blocks = share.piece_k // GATE_UP_KB
         reader_ct = [CB_W, CB_CTL, CB_META, share.pb, share.piece_bytes, item_blocks, g_block_tiles, g_block]
         reader_ct += [packets(g_block), gr, gx, share.gate_up_stride]
@@ -358,7 +365,9 @@ class RoutedExperts:
         kernels += [
             kernel("stream_reader.cpp", g_crs, reader_ct, r_rt, reader_cfg),
             kernel("gate_up_writer.cpp", g_crs, writer_ct, w_rt, writer_cfg),
-            kernel("gate_up_compute.cpp", g_crs, [CB_X, CB_W, CB_OUT, K_TILES, GATE_UP_KB, item_blocks], c_rt, compute_cfg),
+            kernel(
+                "gate_up_compute.cpp", g_crs, [CB_X, CB_W, CB_OUT, K_TILES, GATE_UP_KB, item_blocks, share.pb], c_rt, compute_cfg
+            ),
         ]
 
         # finishers
@@ -515,6 +524,8 @@ class RoutedExperts:
             "finish": [core(c) for c in self.fin],
         }
 
-    def bytes_read(self, n_slots):
-        """Expert weight bytes the chip streams for a union of n_slots (with all banks active)."""
-        return n_slots * self.share.expert_bytes * len(self.banks) // BANKS
+    def bytes_read(self, n_slots, n_plain=0):
+        """Expert weight bytes the chip streams for a union of n_slots, n_plain of them plain (with all banks
+        active)."""
+        entries = n_slots + n_plain * (self.plain_terms - 1)
+        return entries * self.share.expert_bytes * len(self.banks) // BANKS

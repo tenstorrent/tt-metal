@@ -8,8 +8,11 @@
 // (resident for the whole program). Per item: DST 0 = x[K range] . gate, DST 1 = x[K range] . up (custom_mm, LoFi,
 // FP32 accumulation), packed as two FP32 [ROWS, 32] tiles for the unit's finisher core.
 //
-// runtime args: [k0] (the first K tile of this core's items)
-// compile-time args: [cb_x, cb_w, cb_out, x_tiles, kb, item_blocks]
+// With PLAIN_TERMS = 2 the item of a plain slot is followed by its second BFP4 term (the same K range again),
+// accumulated into the same partial sums.
+//
+// runtime args: [k0, residue, modulus] (the first K tile of this core's items; its share of the bank's items)
+// compile-time args: [cb_x, cb_w, cb_out, x_tiles, kb, item_blocks, pb]
 
 #include <cstdint>
 
@@ -18,8 +21,17 @@
 #include "api/compute/experimental/custom_mm.h"
 #include "api/compute/pack.h"
 
+#ifndef PLAIN_TERMS
+#define PLAIN_TERMS 1
+#endif
+
 void kernel_main() {
     const uint32_t k0 = get_arg_val<uint32_t>(0);
+#if PLAIN_TERMS > 1
+    const uint32_t residue = get_arg_val<uint32_t>(1);
+    const uint32_t modulus = get_arg_val<uint32_t>(2);
+    constexpr uint32_t pb = get_compile_time_arg_val(6);
+#endif
 
     constexpr uint32_t cb_x = get_compile_time_arg_val(0);
     constexpr uint32_t cb_w = get_compile_time_arg_val(1);
@@ -37,16 +49,27 @@ void kernel_main() {
     UNPACK(n_items = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     MATH(n_items = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     PACK(n_items = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+    [[maybe_unused]] uint32_t first_plain = 0;  // slots from here on have PLAIN_TERMS terms
+    UNPACK(first_plain = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+    MATH(first_plain = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+    PACK(first_plain = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
 
     if (n_items > 0) {
         cb_wait_front(cb_x, x_tiles);
     }
     for (uint32_t it = 0; it < n_items; ++it) {
         tile_regs_acquire();
-        for (uint32_t blk = 0; blk < item_blocks; ++blk) {
+#if PLAIN_TERMS > 1
+        const uint32_t n_blocks =
+            (residue + it * modulus) / pb >= first_plain ? PLAIN_TERMS * item_blocks : item_blocks;
+#else
+        constexpr uint32_t n_blocks = item_blocks;
+#endif
+        for (uint32_t b = 0; b < n_blocks; ++b) {
+            const uint32_t blk = b % item_blocks;  // a plain slot's second term covers the same K range again
             cb_wait_front(cb_w, kb * ct);
 #ifndef HY4_NO_MATH
-            if (blk + 1 == item_blocks) {
+            if (b + 1 == n_blocks) {
                 custom_mm_block<dest_layout, true>(cb_x, cb_w, k0 + blk * kb, 0, 0, kb, ct);
             } else {
                 custom_mm_block<dest_layout, false>(cb_x, cb_w, k0 + blk * kb, 0, 0, kb, ct);

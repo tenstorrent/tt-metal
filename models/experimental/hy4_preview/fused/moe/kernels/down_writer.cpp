@@ -49,11 +49,16 @@ void kernel_main() {
             U = 0;
         }
     }
+    const uint32_t n_plain = released ? reinterpret_cast<volatile tt_l1_ptr uint16_t*>(meta_l1)[hy4moe::META_N_PLAIN / 2] : 0;
+    const uint32_t first_plain = U > n_plain ? U - n_plain : 0;
     ctl[0] = U;
+    ctl[1] = first_plain;
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(hy4moe::SEM_LOCAL)), 1);
-    ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, U);
-    ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, U);
-    ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, U);
+    for (const auto thread :
+         {ckernel::ThreadId::UnpackThreadId, ckernel::ThreadId::MathThreadId, ckernel::ThreadId::PackThreadId}) {
+        ckernel::mailbox_write(thread, U);
+        ckernel::mailbox_write(thread, first_plain);
+    }
 
     bool timed_out = !released;
 #ifdef HY4_TIMING

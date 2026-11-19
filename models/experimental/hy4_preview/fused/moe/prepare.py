@@ -44,28 +44,37 @@ def checkpoint_tensors(names):
     return out
 
 
-def layer_experts(layer, shared=False):
+def _terms(gate_up, down, terms):
+    """Entries as `terms` BFP4 terms each (layout.two_terms), fp32."""
+    if terms == 1:
+        return gate_up, down
+    return L.two_terms(gate_up.float()), L.two_terms(down.float())
+
+
+def layer_experts(layer, shared=False, shared_terms=2):
     """(gate_up_proj [256, 4096, 6144], down_proj [256, 6144, 2048]) of a layer, BF16. shared: the shared expert
-    appended as entry 256 (the streamed program runs it as one more, always-on, union slot)."""
+    appended from entry 256 on (the streamed program runs it as one more, always-on, plain union slot), as
+    shared_terms BFP4 terms (2: entries 256 and 257, the accuracy of BFP8)."""
     prefix = f"model.layers.{layer}.mlp."
     gate_up, down = checkpoint_tensors([prefix + "experts.gate_up_proj", prefix + "experts.down_proj"])
     if shared:
         g, u, d = checkpoint_tensors([prefix + f"shared_experts.{n}_proj.weight" for n in ("gate", "up", "down")])
-        gate_up = torch.cat((gate_up, torch.cat((g, u), dim=0)[None]), dim=0)
-        down = torch.cat((down, d[None]), dim=0)
+        sg, sd = _terms(torch.cat((g, u), dim=0)[None], d[None], shared_terms)
+        gate_up = torch.cat((gate_up, sg.to(gate_up.dtype)), dim=0)
+        down = torch.cat((down, sd.to(down.dtype)), dim=0)
     return gate_up, down
 
 
-def dense_experts(layer=0):
-    """The dense FFN of layer 0 as 9 entries of 2048 intermediate channels in the experts' form:
-    (gate_up [9, 4096, 6144], down [9, 6144, 2048]), BF16."""
+def dense_experts(layer=0, terms=2):
+    """The dense FFN of layer 0 as 9 slices of 2048 intermediate channels in the experts' form, each as `terms`
+    BFP4 terms: (gate_up [9 terms, 4096, 6144], down [9 terms, 6144, 2048])."""
     prefix = f"model.layers.{layer}.mlp."
     g, u, d = checkpoint_tensors([prefix + f"{n}_proj.weight" for n in ("gate", "up", "down")])
     I = L.INTERMEDIATE
     n = g.shape[0] // I
     gate_up = torch.cat((g.reshape(n, I, -1), u.reshape(n, I, -1)), dim=1)
     down = d.reshape(d.shape[0], n, I).permute(1, 0, 2).contiguous()
-    return gate_up, down
+    return _terms(gate_up, down, terms)
 
 
 def split_share(split):

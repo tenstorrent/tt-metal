@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Traced latency of one chip's whole MoE share as one program (fused/moe/program.py: router -> union -> routed
-experts + shared expert -> partial output) for 8 rows whose picks make a union of 8, 16, 32 and 64 experts: the
+experts + shared expert (two BFP4 terms) -> partial output) for 8 rows whose picks make a union of 8, 16, 32 and 64 experts: the
 program captured as a trace, 20 replays back to back, one synchronize (tests/test_rate.py replay_ms).
 
 The router is real (its scores, top-8, union and weights run on the chip); its weight is crafted so that the union
@@ -52,9 +52,12 @@ def test_chip_latency(device, share):
     sh = L.tp_share(int(share[2:]))
     gate, up, down = random_share_weights(sh, E + 1)
     defines = [("HY4_TIMING", "1")] if _timing else []
-    op = RoutedExperts(device, sh, router=True, num_experts=E, n_plain=1, plain_id0=E, defines=defines)
-    w_gu = L.to_device_stream(device, L.gate_up_stream(gate, up, sh))
-    w_dn = L.to_device_stream(device, L.down_stream(down, sh))
+    op = RoutedExperts(device, sh, router=True, num_experts=E, n_plain=1, plain_id0=E, plain_terms=2, defines=defines)
+    terms = lambda w: torch.cat((w[:E], L.two_terms(w[E:])), dim=0)
+    value = lambda w: torch.cat((L.bfp4_round(w[:E].transpose(1, 2)).transpose(1, 2), L.two_terms_value(w[E:])), dim=0)
+    w_gu = L.to_device_stream(device, L.gate_up_stream(terms(gate), terms(up), sh))
+    w_dn = L.to_device_stream(device, L.down_stream(terms(down), sh))
+    g_gate, g_up, g_down = value(gate), value(up), value(down)
     op.set_router(torch.eye(E, L.HIDDEN), torch.zeros(E))
     ttnn_ms = sum(TTNN_MS.values())
     for U in UNIONS:
@@ -67,7 +70,7 @@ def test_chip_latency(device, share):
         assert all(sorted(ids[r].tolist()) == picks[r] for r in range(L.ROWS)), ids
         union, w = L.union_of(ids, weights)
         assert len(union) == U
-        nbytes = op.bytes_read(U + 1)
+        nbytes = op.bytes_read(U + 1, n_plain=1)
         logger.info(
             f"HY4_MK5 latency chip {share} U={U} (+ shared): {ms * 1e3:.1f} us per replay, {nbytes / 1e6:.1f} MB of "
             f"expert weights, {nbytes / (ms * 1e-3) / 1e9:.0f} GB/s over the whole program; ttnn form "
@@ -83,12 +86,6 @@ def test_chip_latency(device, share):
             )
         # the traced program still computes the right thing
         rounded = L.partial_golden(
-            x,
-            union + [E],
-            torch.cat((w, torch.ones(L.ROWS, 1)), dim=1),
-            L.bfp4_round(gate.transpose(1, 2)).transpose(1, 2),
-            L.bfp4_round(up.transpose(1, 2)).transpose(1, 2),
-            L.bfp4_round(down.transpose(1, 2)).transpose(1, 2),
-            n_plain=1,
+            x, union + [E], torch.cat((w, torch.ones(L.ROWS, 1)), dim=1), g_gate, g_up, g_down, n_plain=1
         )
         check(f"latency chip {share} U={U} output vs golden with BFP4-rounded weights", rounded, out, 0.999)
