@@ -22,6 +22,13 @@ Pieces and what is adapted here, without editing them:
   fused/ihc_site IhcSite.program(norm_out=...) on the root: 16 cores as 2 columns x 8 rows, CB ids from 32.
   fused/collective  its sender kernel through layer_common.sender (explicit ops).
 
+State (2026-11-19, board): runs on all 32 chips with checkpoint weights of layers 1 to 5 (PLAN.md section 10 has the
+numbers and the logs): 188 / 204 / 244 / 276 / 302 us per call traced for unions of 8 / 16 / 32 / 48 / 64 experts
+against 1752 us for the ttnn form of the same stages; picks as a host router's on 223 of 224 rows (one near tie);
+F against exact arithmetic on the BFP4 weights PCC 0.99998, gain 0.986 to 0.988 (LoFi custom_mm), against the
+reference PCC 0.9917 to 0.9991 (the BFP4 format's own). Not built: layer 0's dense FFN, the post-mix of this
+program's F inside the same program (it is the next program's leading pass, post_program here).
+
 Precision: the iHC pass and the norm are fp32 (SFPU); x travels as BF16; the MoE piece's matmuls are custom_mm at LoFi
 on BFP4 weights (two BFP4 terms for the shared expert); the partial outputs are BF16, summed in Float32 and rounded
 to BF16 once per reduce stage; F is BF16.

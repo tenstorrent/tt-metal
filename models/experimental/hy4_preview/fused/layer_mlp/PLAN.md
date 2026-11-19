@@ -154,20 +154,22 @@ The MLP program (tests/test_mlp_layer.py): rungs solo (root alone), pair_row, pa
 its first run (logs mk8b_mlp_solo, _pair_row, _pair_col, _first, _first_cand). Checkpoint layers 1 to 5, four steps
 of 8 golden rows each (log mk8b_mlp_layers), and 8 steps of layer 2 replayed from ONE trace of [program, post
 program] with the root's streams rewritten in place between replays (log mk8b_mlp_trace):
-| | layers 1 to 5, 20 steps |
+| | layers 1 to 5: 20 direct steps and 8 traced ones (28 steps, 224 rows) |
 |---|---|
-| y (pre-mix) against the reference on the same streams | max abs 2e-7 |
+| y (pre-mix) against the reference on the same streams | max abs 1.8e-7 |
 | x against the reference norm | its BF16 rounding, nothing more |
 | x in the hub buffers; picks | bit-equal on 32 of 32 chips; identical on 32 of 32 |
-| picks against a host router on the device's x | 159 of 160 rows the host's 8 experts in the host's order; the one other row has an 8th-to-9th margin of 1.5e-5 and its worst pick is 2e-5 below the host's cut (device scores are within 1e-4 of the host's) |
+| picks against a host router on the device's x | 223 of 224 rows the host's 8 experts in the host's order; the one other row has an 8th-to-9th margin of 1.5e-5 and its worst pick is 2e-5 below the host's cut (device scores are within 9.2e-5 of the host's); 25 of 28 steps have HF's own picks on all 8 rows; unions of 33 to 54 experts |
 | each chip's partial against exact arithmetic on its BFP4 share | PCC 0.99997 or more, gain 0.982 to 0.993 |
 | F against the host model of the two-stage sum of the 32 device partials | bit-equal, every step |
-| F against the reference on the device's picks (checkpoint weights) | PCC 0.9917 to 0.9990, gain 0.973 to 0.984 |
-| F against exact arithmetic on the BFP4 weights (two terms for the shared expert) | PCC 0.99999, gain 0.986 to 0.988 |
-| what BFP4 alone costs (host: exact arithmetic on BFP4 against the reference) | PCC 0.9970 to 0.9974, gain 0.986 to 0.990 on layer 1 |
-| streams after the post against the golden streams_out; the layer update | PCC 0.9973 to 0.9999; update PCC 0.9905 to 0.9995, gain 0.971 to 0.985 |
+| F against the reference on the device's picks (checkpoint weights) | PCC 0.9917 to 0.9991, gain 0.973 to 0.984 |
+| F against the golden mlp_out (HF's own picks) | PCC 0.9917 to 0.9990 |
+| F against exact arithmetic on the BFP4 weights (two terms for the shared expert) | PCC 0.99998 to 0.99999, gain 0.986 to 0.988 |
+| what BFP4 alone costs (host: exact arithmetic on BFP4 against the reference) | PCC 0.9917 to 0.9991, gain 0.986 to 0.996: step by step the same PCC as the device's F against the reference |
+| streams after the post against the golden streams_out; the layer update | PCC 0.9972 to 0.99998; update PCC 0.9905 to 0.9995, gain 0.971 to 0.986; the streams are the reference post-mix of the device's own F within 1.6e-6 |
 The gain of 0.986 to 0.988 against exact arithmetic on the stored weights is the LoFi `custom_mm` loss (the MoE
-piece measured the same on one chip); the rest of the distance to the reference is the BFP4 format.
+piece measured the same on one chip); the PCC against the reference is the BFP4 format's (the program adds nothing
+measurable to it).
 The ttnn layer on the same golden (tests/test_decoder_layer.py, BFP4 experts, recorded lowest values over layers 0 to
 5): mlp_out 0.9917, streams 0.9977, update 0.9925, |gain - 1| up to 0.019.
 
@@ -263,9 +265,18 @@ rows, 39 k to 44 k at 16: 1.35x to 1.5x.
    the path: the root's router takes the same 69 us and its result then needs a broadcast (about 8 us) where today
    every chip starts its own router when x arrives; it would free 8 cores and 3 MB of DRAM reads per chip (room for 8
    reduce cores). What shortens it is the router itself (scores back at 41 us, 28 us of software).
-3. X6, 36 to 40 us after the last partial: the stage-2 sum of 8 slots x 12 tiles is 13.5 us, the stage-1 sum about
-   6 us. Summing each slot as it lands (a counter word per slot, an fp32 running sum) leaves one slot's work after
-   the last arrival: about 15 us less. 8 reduce cores halve both sums.
+3. X6, 36 to 40 us after the last partial (the part that cannot overlap with compute). Each chip already starts
+   its stage-1 send the moment its own partial is complete. Where the time is (transport alone): stage 1 lands on the
+   root 8.7 us after x is out, the heads' row sums land 23 us later (their sum of 4 slots x 12 tiles about 6 us,
+   the hand-over, 7 x 98 KB converging on the root's two column links), the root's sum of 8 slots x 12 tiles takes
+   13.5 us, the F write 1 us. Options, none built:
+   - 8 reduce cores instead of 4 halve both sums and the per-core landing (about 10 us); the cores are not there next
+     to the rectangular MoE placement unless the 8 router cores go (item 2) or idle filler cores are given up.
+   - summing each slot as it lands (a counter word per slot, an fp32 running sum in L1) costs more work in total
+     (two unpacks, an add and a pack per tile and slot: about 3.6 us a slot against 1.7 us in one sweep) and only
+     wins when arrivals are spread; the heads' sums arrive bunched, so the expected gain is a few us at best.
+   - one SFPU sweep over 8 DEST slots per tile instead of 7 two-operand adds: about 3 us.
+   - a head cannot forward its row sum before its last member has landed.
 4. The root's site, 33 us, of which the fn pages from DRAM are a large part (the site alone is 21 us at 16 cores
    with resident parameters).
 5. Idle rows: a row mask in the hub (12 to 16 us when some rows are idle).

@@ -20,6 +20,11 @@ Roles on a chip (logical cores; the same on every chip unless said):
     reduce       `parts` cores on the heads: kernels/reduce_dm.cpp and reduce_sum.cpp. The root's write the sum, the
                  layer output F, to the cores the caller names (the iHC site cores).
 
+Measured on the board (layer_mlp/tests/test_transport.py, 98,304 B, 4 reduce cores): exact on 1, 2, 4, 8 and 32
+chips; on 32 chips 62.1 us per call traced for both steps with nothing between them: the broadcast's send side
+11.9 us, stage 1 landed on the root at 20.6 us, stage 2 at 43.5 us, F written at 57.0 us (the stage-2 sum of 8 slots
+x 12 tiles a core is 13.5 us of it).
+
 Persistent state (allocated once; alive across programs and trace replays): the words (16 uint32 on every core),
 the sender's staging (one payload), the two landings (cols and rows slots of one part per reduce core).
 
