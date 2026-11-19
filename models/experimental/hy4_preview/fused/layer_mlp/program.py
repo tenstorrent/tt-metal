@@ -52,6 +52,7 @@ from models.experimental.hy4_preview.reference.ihc import IHCConfig
 
 KERNEL_DIR = Path(__file__).parent / "kernels"
 E = 256
+DENSE_SLICES = 9  # layer 0's FFN: 18432 intermediate channels as 9 slices of 2048
 HIDDEN = L.HIDDEN
 PAYLOAD = 2 * L.ROWS * HIDDEN  # [8, 6144] BF16
 
@@ -94,6 +95,7 @@ class MlpLayer:
         root=(0, 0),
         chips=None,
         root_gate_up=4,
+        dense=False,
         timing=False,
         wait_limit=30_000_000,
         moe_defines=(),
@@ -102,6 +104,9 @@ class MlpLayer:
         self.mesh = mesh_device
         self.topo = tp.Topology(tuple(mesh_device.shape), root, chips)
         self.timing = timing
+        # dense: layer 0's FFN as DENSE_SLICES always-on plain slots of two BFP4 terms each (fused/moe/prepare.py
+        # dense_experts), no router: the slots are the same on every step and are written to the hubs' meta buffers
+        self.dense = dense
         share = L.tp_share(32)
         defines = list(moe_defines) + ([("HY4_TIMING", "1")] if timing else [])
         # the MoE piece's measured best: rectangular placement, 4 down cores per bank, the router cores cutting
@@ -109,6 +114,8 @@ class MlpLayer:
         kwargs = dict(
             router=True, num_experts=E, n_plain=1, plain_id0=E, plain_terms=2, mode="rect", down_per_bank=4, router_candidates=True
         )
+        if dense:
+            kwargs = dict(router=False, plain_terms=2, mode="rect", down_per_bank=4)
         kwargs.update(moe_kwargs or {})
         self.op = moe.RoutedExperts(mesh_device, share, defines=defines, **kwargs)
         self.op_root = moe.RoutedExperts(mesh_device, share, defines=defines, **dict(kwargs, gate_up_per_bank=root_gate_up))
@@ -144,7 +151,7 @@ class MlpLayer:
         """The root's MoE instance: its hub on the common hub core, its finishers and router cores out of the
         site's way, and the first instance's hub tensors in place of its own."""
         op, root = self.op, self.op_root
-        for name in ("x", "out", "meta", "status", "scores", "bias", "picks", "cand"):
+        for name in ("x", "out", "meta", "status") + (("scores", "bias", "picks", "cand") if op.router else ()):
             ttnn.deallocate(getattr(root, name))
             setattr(root, name, getattr(op, name))
         cc = lambda cores: [ttnn.CoreCoord(*c) for c in cores]
@@ -161,19 +168,36 @@ class MlpLayer:
         ):
             used = xy(op.g_kernel_cores) | xy(op.d_kernel_cores) | xy(op.fin) | xy(op.r_cores)
             assert not (used & hub) and not (used & extra) and not (hub & extra), f"{name}: core roles overlap"
-            assert len(xy(op.fin)) == op.NF and len(xy(op.r_cores)) == op.router_cols
+            assert len(xy(op.fin)) == op.NF and len(xy(op.r_cores)) == (op.router_cols if op.router else 0)
 
     def n_down(self, coord):
         return len((self.op_root if tuple(coord) == self.topo.root else self.op).all_d)
 
     # ------------------------------------------------------------------------------------------ weights
-    def set_layer(self, layer, sites, site_index, gamma, router_weight, router_bias, streams=None):
+    def set_layer(self, layer, sites, site_index, gamma, router_weight=None, router_bias=None, streams=None):
         """The layer's data: ``sites`` [(fn, base, scale), ...] the iHC sites in the DRAM table (``site_index``: the
         MLP site of this layer), ``gamma`` the pre-norm's weight [6144], the router's weight [256, 6144] and bias
         [256], and the expert weight streams (default: the prepared files of ``layer``)."""
         self.site_index = site_index
         self.table = self.site.site_table(sites)
         self.gamma = self.site.gamma_to_device(gamma)
+        op = self.op
+        if self.dense:
+            ids = [2 * j for j in range(DENSE_SLICES)]  # slice j: stream entries 2 j and 2 j + 1 (its two terms)
+            meta = L.meta_words(ids, torch.ones(L.ROWS, DENSE_SLICES), n_plain=DENSE_SLICES)
+            ttnn.copy_host_to_device_tensor(replicated(self.mesh, meta, ttnn.uint16), op.meta)
+        else:
+            self._set_router(router_weight, router_bias)
+        self.w_gate_up, self.w_down = streams if streams is not None else load_streams(self.mesh, layer)
+        router_address = 0 if self.dense else op.w_router.buffer_address()
+        for one in (self.op, self.op_root):  # the cores' constants: hand-over words zero, roles, stream addresses
+            words = one._core_words(self.w_gate_up, self.w_down).to(torch.int32)
+            ttnn.copy_host_to_device_tensor(replicated(self.mesh, words, ttnn.uint32), one.sync)
+            one._core_words_key = (self.w_gate_up.buffer_address(), self.w_down.buffer_address(), router_address)
+        self._programs = {}
+        ttnn.synchronize_device(self.mesh)
+
+    def _set_router(self, router_weight, router_bias):
         op = self.op
         op.w_router = ttnn.from_torch(
             router_weight.float().T.contiguous()[None, None],
@@ -185,13 +209,6 @@ class MlpLayer:
         q = torch.round(router_bias.double() * (1 << 30)).to(torch.int32).reshape(1, E)
         ttnn.copy_host_to_device_tensor(replicated(self.mesh, q, ttnn.int32), op.bias)
         self.op_root.w_router = op.w_router
-        self.w_gate_up, self.w_down = streams if streams is not None else load_streams(self.mesh, layer)
-        for one in (self.op, self.op_root):  # the cores' constants: hand-over words zero, roles, stream addresses
-            words = one._core_words(self.w_gate_up, self.w_down).to(torch.int32)
-            ttnn.copy_host_to_device_tensor(replicated(self.mesh, words, ttnn.uint32), one.sync)
-            one._core_words_key = (self.w_gate_up.buffer_address(), self.w_down.buffer_address(), op.w_router.buffer_address())
-        self._programs = {}
-        ttnn.synchronize_device(self.mesh)
 
     # ------------------------------------------------------------------------------------------ programs
     def _norm_out(self):
@@ -216,12 +233,15 @@ class MlpLayer:
         op = self.op_root if root else self.op
         desc, io = op.descriptor(self.w_gate_up, self.w_down)
         hub = desc.kernels[0]
-        assert str(hub.kernel_source).endswith("hub_router.cpp"), hub.kernel_source
+        assert str(hub.kernel_source).endswith("hub.cpp" if self.dense else "hub_router.cpp"), hub.kernel_source
         hub.kernel_source = str(KERNEL_DIR / "mlp_hub.cpp")
-        hub.defines = list(hub.defines) + t.defines
+        hub.defines = list(hub.defines) + t.defines + ([("HY4_MLP_GIVEN", "1")] if self.dense else [])
         hub.compiler_include_paths = [str(moe.KERNEL_DIR), str(tp.KERNEL_DIR)]
-        rt = [op.x.buffer_address(), op.status.buffer_address(), op.scores.buffer_address(), op.bias.buffer_address()]
-        rt += [op.picks.buffer_address(), op.cand.buffer_address()]
+        if self.dense:
+            rt = [op.x.buffer_address(), op.meta.buffer_address(), op.status.buffer_address()]
+        else:
+            rt = [op.x.buffer_address(), op.status.buffer_address(), op.scores.buffer_address(), op.bias.buffer_address()]
+            rt += [op.picks.buffer_address(), op.cand.buffer_address()]
         rt += [self.n_down(coord), op.out.buffer_address()] + t.feed_args(coord)
         hub.runtime_args[op.hub.x][op.hub.y] = rt
         if topo.is_head(coord):
@@ -307,11 +327,16 @@ class MlpLayer:
         words, the router's scores [8, 256] (sigmoid, FP32), picks [8, 8] and weights [8, 8]."""
         chip = self.topo.chip(coord)
         dev = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[chip])
-        picks = dev(self.op.picks).to(torch.int32) & 0xFFFF
-        return {
+        out = {
             "x": L.from_row_tiles(dev(self.op.x).float()),
             "out": L.from_row_tiles(dev(self.op.out).float()),
             "status": [int(v) & 0xFFFFFFFF for v in dev(self.op.status).flatten().tolist()],
+        }
+        if self.dense:
+            return out
+        picks = dev(self.op.picks).to(torch.int32) & 0xFFFF
+        return {
+            **out,
             "scores": L.from_row_tiles(dev(self.op.scores).float()),
             "ids": picks[:, :8],
             "weights": picks[:, 8:].contiguous().to(torch.int16).view(torch.bfloat16).float(),

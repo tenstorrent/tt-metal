@@ -17,21 +17,29 @@
 //
 // Stamps (HY4L_TIMING): 0 start, 1 x arrived, 2 the expert cores released, 3 partial complete, 4 partial handed on.
 //
-// Runtime args: 0..5 hub_router.cpp's, then: the number of working down cores, the output buffer's address, then
+// Runtime args: 0..5 hub_router.cpp's (0..2 hub.cpp's), then: the number of working down cores, the output buffer's address, then
 // hy4l::feed_reduce's arguments. Compile-time args and defines: hub_router.cpp's, and HY4L_*.
 
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
 
+// HY4_MLP_GIVEN: the routing is given (the piece's hub.cpp, 3 runtime args): layer 0's dense FFN, whose slots are
+// the same on every step and sit in the hub's meta buffer.
 #define kernel_main hy4_moe_hub_main
+#ifdef HY4_MLP_GIVEN
+#include "hub.cpp"
+constexpr uint32_t hy4_mlp_base = 3;
+#else
 #include "hub_router.cpp"
+constexpr uint32_t hy4_mlp_base = 6;
+#endif
 #undef kernel_main
 
 #include "layer_common.hpp"
 
 void kernel_main() {
-    constexpr uint32_t base = 6;
+    constexpr uint32_t base = hy4_mlp_base;
     hy4l::stamp(0);
     volatile tt_l1_ptr uint32_t* runs = hy4l::word(hy4l::W_RUNS);
     runs[0] = runs[0] + 1;

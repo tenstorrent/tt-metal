@@ -388,3 +388,96 @@ def test_trace(mesh_device):
             check_step(mlp, w, hf, rows, f"trace L{layer} replay {n} rows {8 * n}..{8 * n + 7}", per_chip=False)
     finally:
         ttnn.release_trace(mesh_device, trace_id)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Layer 0: the dense FFN (6144 -> 18432 -> 6144) as 9 always-on plain slots, two BFP4 terms each, no router
+
+
+class DenseWeights:
+    """Layer 0's MLP-half weights on the host: the FFN as 9 slices in the experts' form (prepare.dense_experts)."""
+
+    def __init__(self, layer=0):
+        prefix = f"model.layers.{layer}."
+        (self.gamma,) = hy4_tensors([prefix + "post_attention_layernorm.weight"])
+        self.site = site_params(layer)
+        self.gate_up, self.down = prepare.dense_experts(layer, terms=1)
+        self._rounded = {}
+
+    def ffn(self, x, rounded=False):
+        """(reference/moe.py Hy4FFN's output [T, 6144], every chip's partial [32, T, 6144]); rounded: with the two
+        BFP4 terms the device holds."""
+        out = torch.zeros(x.shape[0], HIDDEN, dtype=torch.float64)
+        parts = torch.zeros(32, x.shape[0], HIDDEN, dtype=torch.float64)
+        xf, step = x.float(), I // 32
+        for j in range(self.gate_up.shape[0]):
+            if rounded and j not in self._rounded:
+                self._rounded[j] = (L.two_terms_value(self.gate_up[j : j + 1].float())[0], L.two_terms_value(self.down[j : j + 1].float())[0])
+            gu, dn = self._rounded[j] if rounded else (self.gate_up[j].float(), self.down[j].float())
+            pre = xf @ gu.T
+            act = L.swiglu(pre[:, :I], pre[:, I:], float("inf"))
+            out += (act @ dn.T).double()
+            for c in range(32):
+                parts[c] += (act[:, c * step : (c + 1) * step] @ dn[:, c * step : (c + 1) * step].T).double()
+        return out.float(), parts.float()
+
+
+@galaxy
+@pytest.mark.parametrize("rung", list(RUNGS))
+def test_dense(mesh_device, rung):
+    """Layer 0's dense FFN through the same program (MlpLayer(dense=True)): one step on the root alone, on two chips,
+    on all 32. The same checks as a MoE layer's, without the router."""
+    hf = golden_layer(0)
+    w = DenseWeights(0)
+    mlp = MlpLayer(mesh_device, chips=RUNGS[rung], dense=True, wait_limit=FIRST_WAIT)
+    mlp.set_layer(0, [w.site], 0, w.gamma)
+    rows = slice(0, 8)
+    mlp.set_streams(hf["streams_mid"][rows].float())
+    ttnn.synchronize_device(mesh_device)
+    mlp.run()
+    if is_mock():
+        mlp.run_post()
+        return
+    ttnn.synchronize_device(mesh_device)
+    status = mlp.status()
+    logger.info(f"HY4_MK8 dense {rung}: status after the program: {status or 'all at rest'}")
+    assert not status, f"words not at rest: {status}"
+    mlp.run_post()
+    ttnn.synchronize_device(mesh_device)
+    failed = []
+    root = mlp.read_root()
+    streams_mid = hf["streams_mid"][rows].float()
+    r_y, _, r_post, _ = golden_pre(mlp.cfg, *w.site, streams_mid)
+    x, f = root["x"], root["f"]
+    chips = {c: mlp.read_chip(c) for c in mlp.topo.chips}
+    x_ok = sum(torch.equal(v["x"], x) for v in chips.values())
+    partials = {c: v["out"] for c, v in chips.items()}
+    wrong = int((two_stage_sum(mlp, partials) != f).sum())
+    ref, _ = w.ffn(x)
+    ref4, parts = w.ffn(x, rounded=True)
+    scores = {c: (pcc(parts[mlp.topo.chip(c)], partials[c]), gain(parts[mlp.topo.chip(c)], partials[c])) for c in mlp.topo.chips}
+    pccs, gains = sorted(s[0] for s in scores.values()), sorted(s[1] for s in scores.values())
+    logger.info(
+        f"HY4_MK8 dense {rung}: y vs the reference max_abs={(r_y - root['y']).abs().max():.3e}; x vs golden mlp_in "
+        f"pcc={pcc(hf['mlp_in'][rows].float(), x):.7f}, bit-equal on {x_ok}/{len(chips)} chips; F vs the two-stage sum "
+        f"of the partials: {wrong} elements differ; partials vs exact arithmetic on each chip's two-term BFP4 share: "
+        f"pcc min {pccs[0]:.5f} median {pccs[len(pccs) // 2]:.5f}, gain {gains[0]:.4f} to {gains[-1]:.4f}"
+    )
+    if x_ok != len(chips) or wrong or pccs[0] < 0.97:
+        failed.append("x, reduce or a partial is off")
+    streams = mlp.read_streams()
+    mine = golden_post(mlp.cfg, streams_mid, f, r_post)
+    if (mine - streams).abs().max() > 1e-3 * streams.abs().max():
+        failed.append("streams are not the post-mix of the device's F")
+    if RUNGS[rung] is None:
+        gold = hf["streams_out"][rows].float()
+        logger.info(
+            f"HY4_MK8 dense {rung}: F vs reference (Hy4FFN, checkpoint weights) pcc={pcc(ref, f):.5f} gain={gain(ref, f):.4f}; "
+            f"vs exact arithmetic on the two-term BFP4 weights pcc={pcc(ref4, f):.5f} gain={gain(ref4, f):.4f}; vs golden "
+            f"mlp_out pcc={pcc(hf['mlp_out'][rows].float(), f):.5f}; what two BFP4 terms cost alone pcc={pcc(ref, ref4):.5f}; "
+            f"streams vs golden streams_out pcc={pcc(gold, streams):.6f}, update pcc={pcc(gold - streams_mid, streams - streams_mid):.5f} "
+            f"gain={gain(gold - streams_mid, streams - streams_mid):.4f}"
+        )
+        if pcc(ref4, f) < 0.97:
+            failed.append("F vs exact arithmetic on the BFP4 weights")
+    assert not failed, f"dense {rung}: " + "; ".join(failed)
