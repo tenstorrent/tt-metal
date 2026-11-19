@@ -795,7 +795,10 @@ def agentx_configs():
     return {
         "shape": (c, {}, every),  # the batch as it is: user u = the u-th shortest, the longest on the farthest cores
         "longest_first": (c[::-1], {}, some),  # the longest user on the cores nearest each bank's DRAM endpoint
-        "grid": (c, {"placement": "grid"}, ["all", "stream_only"]),
+        "grid": (c, {"placement": "grid"}, every),  # one 8 x 8 rectangle of cores: the cheapest launch
+        "grid_longest_first": (c[::-1], {"placement": "grid"}, some),
+        "grid_hifi3": (c, {"placement": "grid", "fidelity": "hifi3"}, ["all", "no_stream"]),
+        "grid_long_only": ([0] * 7 + c[7:], {"placement": "grid"}, some),
         "long_only": ([0] * 7 + c[7:], {}, some),  # what the longest user costs with the other seven absent
         "long_only_first": (c[7:] + [0] * 7, {}, some),
         "short_only": (c[:7] + [0], {}, some),  # the seven short users with the longest absent
@@ -859,7 +862,9 @@ def test_agentx_latency(mesh_device, monkeypatch):
         if only and "floor" not in only.split(","):
             continue
         users = overrides.get("users", 8)
-        row = {"shape": "agentx", "config": name, "users": users}
+        probe = build(mesh_device, users, AGENTX_ROWS, "tree", keys_tensor, **{k: v for k, v in overrides.items() if k != "users"})
+        row = {"shape": "agentx", "config": name, "users": users, "core_ranges": len(isc._core_set(probe.cores).ranges())}
+        del probe
         row["all_us"] = measure(row, AGENTX_CONTEXTS[-users:], overrides, "tree", 0)
         table.append(row)
         logger.info("HY4_SCAN agentx latency " + json.dumps(row))

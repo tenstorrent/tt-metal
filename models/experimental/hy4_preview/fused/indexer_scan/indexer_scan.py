@@ -125,9 +125,11 @@ class ScanConfig:
     blocks_per_read: int | None = None  # default: 3 per packet, or 16 per awaited read
     k_depth_reads: int = 2  # awaited reads the key CB holds (stream_depth 0)
     reader_noc: int = 0  # NoC the key stream arrives on
-    # "rows": a bank's cores on the worker row of its NOC0 DRAM endpoint (best at 8 users); "grid": core
-    # (user, bank), one rectangle per user (cheaper to launch for one user); "bank_rows": an earlier row heuristic
-    placement: str = "rows"
+    # "grid": core (user, bank), one rectangle of cores: the cheapest launch (3.9 us for 64 cores against 11.2 us
+    # for the 9 ranges of "rows") and the best at the AgentX shape. "rows": a bank's cores on the worker row of
+    # its NOC0 DRAM endpoint: the fastest stream, 10 us better at 8 users x 32,768 positions. "bank_rows": an
+    # earlier row heuristic.
+    placement: str = "grid"
     selectors: str = "l1"  # head-sum selector tiles: "l1" resident, rewritten in place | "dram": read from a tensor
     # measurement only (results are garbage): 1 = no key reads from DRAM, 2 = no scoring arithmetic, 4 = every
     # kernel returns at once (the program's launch floor), 8 = with 4: the program carries no semaphores
