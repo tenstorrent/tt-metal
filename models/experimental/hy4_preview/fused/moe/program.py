@@ -29,6 +29,24 @@ equals the number of down cores (48, or 24, 32). The sum over the chips of a spl
 parallel: all 32, zeros from the chips without a picked expert) is the MoE's routed output, plus the shared expert
 when it runs as a plain slot.
 
+What is known about the arithmetic (for fused/fidelity, which owns what custom_mm does to its operands). Every
+expert matmul here is custom_mm, LoFi, FP32 accumulation, DefaultSplitAcc (the down matmul DenseSplitAcc with 6 or 8
+columns a core), x and the activation as [8, 32] BF16 tiles (in0, SrcB), BFP4 weights (in1, SrcA).
+tests/test_routed.py test_stage_accuracy reads single stages out through identity down weights (logs mk5_board_6 and
+mk5_board_7, dumps of x / weights / output in /mnt/data/zni/hy4/logs/mk5_dump/stage_*.pt):
+* the gate and the up sums are 3.1 to 3.3 % rms off exact arithmetic on the same BFP4 weights (gain 0.990), uniformly
+  over rows and columns; silu adds nothing, the activation is 4.8 % off, the whole program 5.7 % (PCC 0.9985 against
+  exact arithmetic on the BFP4 weights, gain 0.982; 0.981 to 0.982 against the exact weights, random weights);
+* it does not come from x's bits: the same 3.0 % with x rounded to 4 significant bits;
+* it goes away with weights of one significant bit (+-2^-7): 0.8 %, and 0.6 % with x of 4 bits as well;
+* it is there with one product per MVMUL row (x non-zero in every 16th column: 3.4 %) and with a single K tile
+  (3.3 %), so it is not the accumulation over K nor the 16-term sum;
+* a regression of the error on the weights' mantissa bits or 3-bit codes times x explains none of it, and no K tile
+  is missing or doubled.
+The FP32 partial sums are unpacked as Tf32 (e8m10) by the finisher, not as BF16 (jit_build/genfiles.cpp:1074).
+bias_correction / TRUNCATION_CORRECTION exist for the truncations of a LoFi path but were written before these
+probes and are off; nothing here has been measured with them on.
+
 Buffers at the same L1 address on every core (CBs declared on the whole grid, allocated first): x, the meta page,
 the activation buffer (by finisher, then its slots in order, P tiles each), the finishers' partial buffer. Cross-core
 hand-overs are counters in the meta page, zeroed by the hub's multicast and incremented by NOC atomics, and a few
