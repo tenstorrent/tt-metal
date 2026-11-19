@@ -35,6 +35,10 @@ COUNTS = {
     "mixed": [1, 37, 512, 2048, 0, 64, 129, 300],
 }
 
+# One device open for the module: every test takes the plain `device` fixture.
+pytestmark = pytest.mark.use_module_device
+
+
 
 def run_attend(device, cfg, kv, rows, lists, q_lat, layer, fidelity, op=None):
     """One launch. Returns the device partials (O, m, s) and the per-core status words."""

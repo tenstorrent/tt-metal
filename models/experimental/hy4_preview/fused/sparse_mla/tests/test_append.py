@@ -6,6 +6,7 @@ chip that owns the position, read back through the prefill stack's host reader.
 
 Mock Galaxy (HY4_MOCK=1): the program is compiled, nothing is compared."""
 
+import pytest
 import torch
 from loguru import logger
 
@@ -15,6 +16,9 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheGeometry
 from models.experimental.hy4_preview.fused.sparse_mla.layout import SparseMlaConfig
 from models.experimental.hy4_preview.fused.sparse_mla.op import SparseMla
 from models.experimental.hy4_preview.fused.sparse_mla.tests import harness as hs
+
+# One device open for the module: every test takes the plain `device` fixture.
+pytestmark = pytest.mark.use_module_device
 
 
 def test_append(device):

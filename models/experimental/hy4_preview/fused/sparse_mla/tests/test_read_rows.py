@@ -17,6 +17,9 @@ from models.experimental.hy4_preview.fused.sparse_mla.tests import harness as hs
 
 LAYERS = 2  # slots per user in the test storage; the reader addresses slot = user * LAYERS + layer
 
+# One device open for the module: every test takes the plain `device` fixture.
+pytestmark = pytest.mark.use_module_device
+
 
 def _counts(name, cfg):
     if name == "mixed":
