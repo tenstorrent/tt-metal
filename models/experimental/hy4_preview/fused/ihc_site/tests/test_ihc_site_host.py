@@ -56,6 +56,9 @@ class HostTtForm:
         return out.reshape(1, 1, T, -1)
 
 
+MM32 = {"on": False}
+
+
 @pytest.fixture(params=["evenodd", "half"])
 def host(request, monkeypatch):
     """test_ihc_site with the host model for the chip and SFPU lanes laid out as ``request.param``."""
@@ -64,7 +67,7 @@ def host(request, monkeypatch):
     monkeypatch.setattr(dev, "MOCK", False)
     monkeypatch.setattr(dev, "IhcSite", lambda device, cfg, **kw: HostSite(None, cfg, **kw))
     monkeypatch.setattr(dev, "TtForm", HostTtForm)
-    monkeypatch.setattr(dev, "_probe", lambda device: {"lanes": lanes, "unpack_high": True})
+    monkeypatch.setattr(dev, "_probe", lambda device: {"lanes": lanes, "unpack_high": True, "mm32": MM32["on"]})
     monkeypatch.setattr(
         dev, "ttnn", types.SimpleNamespace(to_torch=lambda t: t, float32=ttnn.float32, bfloat16=ttnn.bfloat16)
     )
@@ -129,3 +132,10 @@ def test_layers(host):
 
 def test_root_exchange(host):
     dev.test_root_exchange(None, 256, 2)
+
+
+def test_mm32_projection(host, monkeypatch):
+    """The fallback projection's fn^T layout (faces of streams 1 and 2 swapped) through pre and post + pre."""
+    monkeypatch.setitem(MM32, "on", True)
+    dev.test_pre(None, 256, 2, "random", 8)
+    dev.test_post_pre(None, 256, 1, "random", 8, ttnn.float32)

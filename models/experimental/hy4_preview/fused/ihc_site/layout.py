@@ -87,20 +87,25 @@ def pages_to_rows(m: torch.Tensor, T: int = ROWS) -> torch.Tensor:
     return w.permute(2, 3, 0, 4, 1, 5).reshape(ROWS, P * 4 * TILE)[:T].contiguous()
 
 
-def fn_to_pages(fn: torch.Tensor, n: int = 4, lanes: str = None) -> torch.Tensor:
+def fn_to_pages(fn: torch.Tensor, n: int = 4, lanes: str = None, mm32: bool = False) -> torch.Tensor:
     """fn [2 n = 8, n C] -> the [32, C] matrix whose TILE-layout bytes are the fn^T pages.
 
     Output o of column half h is the face column that lane o of SFPU lane set h reads (8 h + o or 2 o + h), so the
-    two halves of the projection are lane aligned in DEST whichever way the lanes run."""
+    two halves of the projection are lane aligned in DEST whichever way the lanes run.
+
+    mm32 (the fallback projection, one full [32, 32] x [32, 32] matmul per page): stream j's face sits at face
+    row j % 2, face column j // 2 instead of the other way round, so that the product's faces 0 and 3 are
+    streams 0, 1 and streams 2, 3 against their own fn."""
     lanes = lanes or SFPU_LANES
     outs, nC = fn.shape
     C = nC // n
     assert outs == 8 and n == 4 and C % TILE == 0, (outs, n, C)
     v = fn.float().reshape(outs, 2, 2, C // TILE, 2, FACE)  # o, ja, jb, t, h, c
+    row, col = (2, 1) if mm32 else (1, 2)  # which half of the stream index picks the face row / the face column
     if lanes == "half":
-        v = v.permute(1, 5, 3, 2, 4, 0)  # (ja, c), (t, jb, h, o)
+        v = v.permute(row, 5, 3, col, 4, 0)  # (face row, c), (t, face column, h, o)
     else:
-        v = v.permute(1, 5, 3, 2, 0, 4)  # (ja, c), (t, jb, o, h)
+        v = v.permute(row, 5, 3, col, 0, 4)  # (face row, c), (t, face column, o, h)
     return v.reshape(TILE, C).contiguous()
 
 

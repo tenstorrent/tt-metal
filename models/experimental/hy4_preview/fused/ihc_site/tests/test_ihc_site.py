@@ -28,6 +28,7 @@ from models.experimental.hy4_preview.fused.ihc_site import layout
 from models.experimental.hy4_preview.fused.ihc_site.op import (
     IhcSite,
     probe_device,
+    probe_projection,
     golden_post,
     golden_pre,
     probe_pages,
@@ -55,6 +56,14 @@ def _probe(device) -> dict:
     if not _PROBE:
         _PROBE.update(probe_device(device))
         logger.info(f"HY4_IHC_SITE SFPU lanes on this device: {_PROBE['lanes']}; unpacker reaches DEST slots 4..7: {_PROBE['unpack_high']}")
+        low = not _PROBE["unpack_high"] or bool(os.environ.get("HY4_IHC_LOW_UNPACK"))
+        proj = probe_projection(device, _PROBE["lanes"], low)
+        # the [16, 32] x [32, 16] projection unless it is off and the full-tile one is not (19-bit operands: 5e-4)
+        _PROBE["mm32"] = (proj["mm16"] > 5e-3 and proj["mm32"] <= 5e-3) or bool(os.environ.get("HY4_IHC_MM32"))
+        logger.info(
+            f"HY4_IHC_SITE projection probe: relative error [16, 32] x [32, 16] {proj['mm16']:.3e}, "
+            f"[32, 32] x [32, 32] {proj['mm32']:.3e}; the cases run with mm32={_PROBE['mm32']}"
+        )
     return _PROBE
 
 
@@ -68,7 +77,7 @@ def _site(device, cfg, **kw):
     low = not found["unpack_high"] or bool(os.environ.get("HY4_IHC_LOW_UNPACK"))  # the variable: mock compile of it
     if low and kw.get("num_cores", 8) > 32:
         pytest.skip("low_unpack: the root core takes at most 4 exchange pages (32 cores)")
-    return IhcSite(device, cfg, lanes=found["lanes"], low_unpack=low, **kw)
+    return IhcSite(device, cfg, lanes=found["lanes"], low_unpack=low, mm32=found["mm32"], **kw)
 
 
 def _bf16(t: torch.Tensor) -> torch.Tensor:

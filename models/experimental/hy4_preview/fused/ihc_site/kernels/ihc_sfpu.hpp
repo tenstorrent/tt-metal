@@ -232,6 +232,31 @@ inline void partial_cells() {
     }
 }
 
+// mm32 (fallback projection): one full [32, 32] x [32, 32] matmul per page accumulated in slot 0, whose faces 0
+// (streams 0, 1) and 3 (streams 2, 3) hold the blocks partial_cells reads from the projection face.
+inline void zero_slot0() {
+    sfpi::vFloat z = 0.0f;
+#pragma GCC unroll 32
+    for (int u = 0; u < SLOT; u++) {
+        sfpi::dst_reg[u] = z;
+    }
+}
+
+inline void partial_cells_mm32() {
+#pragma GCC unroll 2
+    for (int g = 0; g < 2; g++) {
+        sfpi::vFloat a = sfpi::dst_reg[cell(g, 0, 0)];
+        sfpi::vFloat b = sfpi::dst_reg[cell(g, 1, 1)];
+        a = a + b;
+        sfpi::vFloat c = sfpi::dst_reg[3 * FACE + cell(g, 0, 0)];
+        sfpi::vFloat d = sfpi::dst_reg[3 * FACE + cell(g, 1, 1)];
+        c = c + d;
+        sfpi::dst_reg[U_PART + 2 * g] = a + c;
+        sfpi::vFloat s = sfpi::dst_reg[U_ACCS + g];
+        sfpi::dst_reg[U_PART + 2 * g + 1] = s;
+    }
+}
+
 // Sum the K cores' partials (exchange pages in slots 0.., 4 units per core: mixes g0, ss g0, mixes g1, ss g1) and
 // normalise the mixes: mixes * rsqrt(sum of squares / (n C) + eps). Needs sqrt_init<false>().
 template <int K>

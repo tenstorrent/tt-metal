@@ -47,7 +47,7 @@ class HostSite(IhcSite):
     """IhcSite with torch page matrices for tensors and this module for programs."""
 
     def __init__(self, device=None, cfg: IHCConfig = None, num_cores=8, origin=(0, 0), y_dtype=ttnn.float32,
-                 f_dtype=ttnn.float32, lanes=None, block_unpack=False, root_exchange=None, low_unpack=False, rotate=1):
+                 f_dtype=ttnn.float32, lanes=None, block_unpack=False, root_exchange=None, low_unpack=False, mm32=False, rotate=1):
         self.device = None
         self.cfg = cfg or IHCConfig()
         self.C, self.K = self.cfg.dim, num_cores
@@ -57,6 +57,7 @@ class HostSite(IhcSite):
         self.y_dtype, self.f_dtype = y_dtype, f_dtype
         self.lanes = lanes or layout.SFPU_LANES
         self.root_exchange = num_cores > 16 if root_exchange is None else root_exchange
+        self.mm32 = mm32
         self.rotate = rotate  # lane l of a rotated register holds lane (l + rotate) % 8
         self.coef = self._pages(torch.zeros(32, 32 * num_cores), ttnn.float32)
         self.stat = self._pages(torch.zeros(32, 32 * num_cores), ttnn.float32)
@@ -102,7 +103,8 @@ class HostSite(IhcSite):
             for t in range(core * px, (core + 1) * px):
                 xp, wp = X[:, 32 * t : 32 * t + 32].double(), W[:, 32 * t : 32 * t + 32]
                 for j in range(4):
-                    D += _face(xp, j) @ _face(wp, j)
+                    # mm32: the product's faces 0 and 3 are B00 A00 + B01 A10 and B10 A01 + B11 A11
+                    D += _face(xp, j) @ _face(wp, (0, 2, 1, 3)[j] if self.mm32 else j)
                     for g in range(2):
                         for hp in range(4):
                             acc[g] += self._get(xp, 8 * j + _cell(g, hp >> 1, hp & 1)) ** 2

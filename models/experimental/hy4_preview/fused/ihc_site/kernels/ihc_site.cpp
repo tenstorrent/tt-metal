@@ -93,6 +93,10 @@ constexpr bool block_unpack = get_named_compile_time_arg_val("block_unpack") == 
 // fallback, chosen from the probe: unpack pages into DEST slots 0..3 only and move those that belong higher with
 // the SFPU (the unpacker's reach beyond slot 3 of an fp32 DEST is what the probe checks)
 constexpr bool low_unpack = get_named_compile_time_arg_val("low_unpack") == 1;
+// fallback projection: the streams page and the fn^T page as [32, 32] tiles, one standard full-tile matmul per
+// page (twice the multiplies; chosen by the tests if the [16, 32] x [32, 16] form is off on the device)
+constexpr bool mm32 = get_named_compile_time_arg_val("mm32") == 1;
+constexpr uint32_t mm_tiles = mm32 ? px : 2 * px;
 // tests only: leave this core's scratch page (projection, partial sums, mixes, coefficients) in the debug tensor
 constexpr bool debug = get_named_compile_time_arg_val("debug") == 1;
 
@@ -130,8 +134,8 @@ void kernel_main() {
     }
     present(cb_x, px);
     if constexpr (do_pre) {
-        present(cb_xmm, 2 * px);
-        present(cb_w, 2 * px);
+        present(cb_xmm, mm_tiles);
+        present(cb_w, mm_tiles);
         if constexpr (stop_after == 0 || stop_after >= 3) {
             if (!root_exchange || is_root) {
                 cb_reserve_back(cb_xchg, xchg_pages);
@@ -399,20 +403,31 @@ void kernel_main() {
 
     if constexpr (do_pre && stop_after != 1) {
         // ---- projection of this core's columns, then its partial sums to every core
-        cb_wait_front(cb_xmm, 2 * px);
-        cb_wait_front(cb_w, 2 * px);
+        cb_wait_front(cb_xmm, mm_tiles);
+        cb_wait_front(cb_w, mm_tiles);
         reconfig_full_operand<SrcOrder::Reverse>(cb_xmm, cb_w);
         matmul_init(cb_xmm, cb_w);
         tile_regs_acquire();
-        for (uint32_t t = 0; t < 2 * px; ++t) {
-            matmul_tiles(cb_xmm, cb_w, t, t, 5);
+        if constexpr (mm32) {
+            sfpu_setup();
+            IHC_SFPU(ihc::zero_slot0);
+            MATH((TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU)));  // the multiplies accumulate onto it
+            for (uint32_t t = 0; t < mm_tiles; ++t) {
+                matmul_tiles(cb_xmm, cb_w, t, t, 0);
+            }
+            sfpu_setup();
+            IHC_SFPU(ihc::partial_cells_mm32);
+        } else {
+            for (uint32_t t = 0; t < mm_tiles; ++t) {
+                matmul_tiles(cb_xmm, cb_w, t, t, 5);
+            }
+            sfpu_setup();
+            IHC_SFPU(ihc::partial_cells);
         }
-        sfpu_setup();
-        IHC_SFPU(ihc::partial_cells);
         tile_regs_commit();
         pack_page(5, cb_part);
-        cb_pop_front(cb_xmm, 2 * px);
-        cb_pop_front(cb_w, 2 * px);
+        cb_pop_front(cb_xmm, mm_tiles);
+        cb_pop_front(cb_w, mm_tiles);
     }
 
     if constexpr (do_pre && (stop_after == 0 || stop_after >= 3)) {

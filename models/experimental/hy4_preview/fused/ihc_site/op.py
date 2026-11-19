@@ -111,12 +111,15 @@ class IhcSite:
         block_unpack: bool = False,
         root_exchange: bool = None,
         low_unpack: bool = False,
+        mm32: bool = False,
     ):
         self.device = device
         self.block_unpack = block_unpack  # the 4 streams pages of a batch in one unpacker run (experiment)
         # fallback: unpack into DEST slots 0..3 only (probe_device: whether the unpacker reaches the upper slots)
         self.low_unpack = low_unpack
         assert not (low_unpack and num_cores > 32), "low_unpack: the root core takes at most 4 exchange pages"
+        # fallback: the projection as one full [32, 32] x [32, 32] matmul per page (layout.fn_to_pages mm32)
+        self.mm32 = mm32
         self.cfg = cfg or IHCConfig()
         assert self.cfg.n == 4, "the page layout holds 4 streams"
         self.C = self.cfg.dim
@@ -175,7 +178,7 @@ class IhcSite:
 
     def site_params(self, fn: torch.Tensor, base: torch.Tensor, scale: torch.Tensor) -> SiteParams:
         """One site's fn [8, 4 C], base [8], scale [2] -> its device data."""
-        w = self._pages(layout.fn_to_pages(fn, self.cfg.n, self.lanes), ttnn.bfloat16)
+        w = self._pages(layout.fn_to_pages(fn, self.cfg.n, self.lanes, self.mm32), ttnn.bfloat16)
         page = layout.const_page(base, scale, self.cfg, self.lanes)
         return SiteParams(w=w, const=self._pages(page.repeat(1, self.K), ttnn.float32))
 
@@ -226,8 +229,8 @@ class IhcSite:
             fp32_copies += [CB_COEF] + ([CB_F] if f_fp32 else [])
         if do_pre:
             cbs += [
-                self._cb(CB_XMM, streams, tile=(16, 32)),
-                self._cb(CB_W, params.w, tile=(32, 16), dtype=ttnn.bfloat16),
+                self._cb(CB_XMM, streams, tile=(32, 32) if self.mm32 else (16, 32)),
+                self._cb(CB_W, params.w, tile=(32, 32) if self.mm32 else (32, 16), dtype=ttnn.bfloat16),
                 self._cb(CB_CONST, params.const),
                 self._scratch_cb(CB_XCHG, (K + 7) // 8),
                 self._scratch_cb(CB_XCHG2, (K + 15) // 16),
@@ -276,6 +279,7 @@ class IhcSite:
             ("debug", int(debug)),
             ("block_unpack", int(self.block_unpack)),
             ("low_unpack", int(self.low_unpack)),
+            ("mm32", int(self.mm32)),
         ]
         config = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -334,6 +338,8 @@ class IhcSite:
         """Core ``core``'s intermediates of the last pre run with debug=True (layout.debug_from_page)."""
         page = self._matrix(self.dbg)[:, 32 * core : 32 * core + 32]
         out = layout.debug_from_page(page, self.lanes)
+        if self.mm32:
+            out["proj"] = out["part_mix"]  # the projection is accumulated outside the scratch page
         if self.root_exchange:
             # the root core keeps the mixes and pre | post in the free half of its coefficient page
             coef = self._matrix(self.coef)[:, :32]
@@ -374,6 +380,27 @@ def probe_device(device) -> dict:
     assert lanes is not None, f"SFPU probe: unit 0 came back on columns {same}"
     high = torch.equal(layout.unit_get(out, 5, lanes), layout.unit_get(const, 0, lanes))
     return {"lanes": lanes, "unpack_high": high}
+
+
+def probe_projection(device, lanes: str, low_unpack: bool) -> dict:
+    """The fn projection on the device against the host, on one core and 128 columns, for both forms of the
+    matmul: {"mm16": relative error of the [16, 32] x [32, 16] form, "mm32": of the full-tile form}."""
+    cfg = IHCConfig(dim=128)
+    g = torch.Generator().manual_seed(77)
+    fn = (torch.randn(8, cfg.n * cfg.dim, generator=g) * 0.02).to(torch.bfloat16).float()
+    x = torch.randn(layout.ROWS, cfg.n, cfg.dim, generator=g)
+    ref = x.reshape(layout.ROWS, -1).double() @ fn.double().t()
+    found = {}
+    for name, mm32 in (("mm16", False), ("mm32", True)):
+        site = IhcSite(device, cfg, num_cores=1, lanes=lanes, low_unpack=low_unpack, mm32=mm32)
+        params = site.site_params(fn, torch.zeros(8), torch.ones(2))
+        site.pre(site.streams_to_device(x), params, debug=True)
+        if os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"):
+            found[name] = 0.0
+            continue
+        dev = site.debug_to_torch(0)["part_mix"].double()
+        found[name] = ((dev - ref).norm() / ref.norm()).item()
+    return found
 
 
 def detect_lanes(device) -> str:
