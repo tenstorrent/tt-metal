@@ -324,7 +324,7 @@ def hc_read_a(h, scale, w_di, streams, eps, inject, write=None):
     inputs = [h, scale, w_di]
     outputs = [xn, act, gains] if inject else [xn, act]
     if write is not None:
-        if not write_supports(h, write.y, write.gains):
+        if not write_supports(h, write.y, write.gains, streams):
             raise ValueError("the write stage takes one tile row of interleaved bf16 TILE residual, y and gains")
         h_out = allocate(h.shape[-1])
         tensors.update(y=write.y, write_gains=write.gains, h_out=h_out)
@@ -344,10 +344,10 @@ def hc_read_a(h, scale, w_di, streams, eps, inject, write=None):
     return result if write is None else (outputs[0], *result)
 
 
-def write_supports(h, y, gains):
+def write_supports(h, y, gains, streams):
     """Whether the write stage takes these operands: those of the separate write (hc_write.supports: one tile row of
     interleaved bf16 TILE, y one stream wide, one gains tile)."""
-    return hc_write.supports(h, y, gains)
+    return hc_write.supports(h, y, gains, streams)
 
 
 B_KERNELS = {k: fp.kernel_source(NAME, f"gate_{k}.cpp") for k in ("reader", "compute", "writer")}

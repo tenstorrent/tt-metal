@@ -158,7 +158,7 @@ def fused_supports(h, gains, write_hc, read_hc):
         return False
     if not (fp.is_row_tile(h) and fp.is_row_tile(gains)):
         return False
-    return hc_read.supports(h, read_hc.hc_count, read_hc.di_width // fp.TILE)
+    return hc_read.supports(h, read_hc.norm_scale_all, read_hc.w_di, read_hc.w_up, read_hc.hc_count, read_hc.combine)
 
 
 class DecodeBoundary:
@@ -193,7 +193,7 @@ class DecodeBoundary:
         programs do not take the operands."""
         y_cast = ttnn.typecast(y, h.dtype) if y.dtype != h.dtype else y  # as forward_post: GDN's fp32 output
         try:
-            if not hc_read.write_supports(h, y_cast, gains):
+            if not hc_read.write_supports(h, y_cast, gains, read_hc.hc_count):
                 return None
             h_new, xn, act, next_gains = hc_read.hc_read_a(
                 h,
