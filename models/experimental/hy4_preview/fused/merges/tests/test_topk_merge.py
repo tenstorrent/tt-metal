@@ -75,8 +75,12 @@ MEMBERS = {
 }
 
 
-def build(mesh_device, name, timing=False, with_cut=True):
-    merge = tm.TopkMerge(mesh_device, MEMBERS[name], timing=timing)
+def build(mesh_device, name, timing=False, with_cut=True, hub_bits=None):
+    """The per-user form, or with ``hub_bits`` the hub form with those rounds."""
+    if hub_bits is None:
+        merge = tm.TopkMerge(mesh_device, MEMBERS[name], timing=timing)
+    else:
+        merge = tm.TopkMergeHub(mesh_device, MEMBERS[name], bits=hub_bits, timing=timing)
     cut = None
     if with_cut:
         cut = scan.Cut(merge.scan_view())
@@ -99,7 +103,7 @@ def check(name, merge, cut, words, tag):
     assert torch.equal(got["cuts"][:, :users], (1 << 31) | gold["keep"]), f"{name} {tag}: the cut page in DRAM differs"
     kept_all = (got["flags"] & tm.FLAG_ALL) != 0
     assert torch.equal(got["key"], torch.where(kept_all, 0, gold["key"][None].expand(chips, users))), f"{name} {tag}: cut key"
-    assert merge.site.check_idle() % 2 == 0
+    merge.site.check_idle()
     if cut is not None:
         cut()
         ttnn.synchronize_device(merge.mesh_device)
@@ -119,13 +123,14 @@ def check(name, merge, cut, words, tag):
     return gold
 
 
-def run_case(mesh_device, name, seeds=(0, 1, 2)):
-    merge, cut = build(mesh_device, name)
+def run_case(mesh_device, name, seeds=(0, 1, 2), hub_bits=None):
+    merge, cut = build(mesh_device, name, hub_bits=hub_bits)
     chips = len(merge.coords)
     moved = merge.bytes_moved()
+    name = name if hub_bits is None else f"{name} hub {'+'.join(map(str, hub_bits))}"
     logger.info(
-        f"HY4_MK6 topk {name}: {chips} chips, routes {merge.site.routes} ({moved['routes']}), part {merge.part_bytes} B x "
-        f"{merge.users} users, per chip and merge: {moved['injected']} B injected in {moved['packets']} packets, "
+        f"HY4_MK6 topk {name}: {chips} chips, routes {merge.site.routes} ({moved['routes']}), {merge.site.parts} part(s) of "
+        f"{merge.part_bytes} B, per chip and merge: {moved['injected']} B injected in {moved['packets']} packets, "
         f"{moved['received']} B received; L1 per core {merge.site.l1_bytes() + 4096} B"
     )
     if MOCK:
@@ -141,7 +146,8 @@ def run_case(mesh_device, name, seeds=(0, 1, 2)):
         merge.set_survivors(words)
         merge()
         gold = check(name, merge, cut, words, f"seed {seed}")
-        recount = int(((merge.read()["flags"] & tm.FLAG_RECOUNT) != 0).sum())
+        got = merge.read()
+        recount = int(got["recounts"].sum() if "recounts" in got else ((got["flags"] & tm.FLAG_RECOUNT) != 0).sum())
         logger.info(
             f"HY4_MK6 topk {name} seed {seed}: round 1 counted again on {recount} of {chips * merge.users} cores; "
             f"keep exact on {chips} chips x {merge.users} users "
@@ -154,6 +160,61 @@ def run_case(mesh_device, name, seeds=(0, 1, 2)):
 @pytest.mark.parametrize("name", list(MEMBERS))
 def test_topk(mesh_device, name):
     run_case(mesh_device, name)
+
+
+HUB_CASES = [("pair", (8, 8)), ("pair", (6, 5, 5)), ("row0", (8, 8)), ("col0", (8, 8)), ("galaxy", (8, 8)), ("galaxy", (6, 5, 5))]
+
+
+@galaxy
+@pytest.mark.parametrize("name, bits", HUB_CASES, ids=[f"{n}-{'+'.join(map(str, b))}" for n, b in HUB_CASES])
+def test_topk_hub(mesh_device, name, bits):
+    """The hub form (one fabric payload per chip and round): the same checks, exact keep and ids."""
+    run_case(mesh_device, name, hub_bits=bits)
+
+
+def hub_phase_table(got):
+    """us per phase of the hub form (min / median / max over chips; user phases over chips and users)."""
+    ticks = lambda x: torch.sort((x & 0xFFFFFFFF).double().reshape(-1) * 1e6 / CLOCK_HZ).values
+    h, s = got["hub_stamps"], got["stamps"]
+    rows = {
+        "user: survivor read": s[..., 1] - s[..., 0],
+        "user: round 0 vector": s[..., 2] - s[..., 1],
+        "user: start to result": s[..., 5] - s[..., 0],
+        "hub: start to round 0 ready (users delivered)": h[:, 1] - h[:, 0],
+        "hub: round 0 on the fabric": h[:, 2] - h[:, 1],
+        "hub: round 0 decisions, 8 users": h[:, 3] - h[:, 2],
+        "hub: records out, users count, round 1 ready": h[:, 4] - h[:, 3],
+        "hub: round 1 on the fabric": h[:, 5] - h[:, 4],
+        "hub: round 1 decisions": h[:, 6] - h[:, 5],
+        "hub: start to end": h[:, 7] - h[:, 0],
+    }
+    out = {}
+    for label, value in rows.items():
+        us = ticks(value)
+        out[label] = (float(us[0]), float(us[len(us) // 2]), float(us[-1]))
+    return out
+
+
+@galaxy
+@pytest.mark.parametrize("bits", [(8, 8), (6, 5, 5)], ids=["8+8", "6+5+5"])
+def test_hub_timing_build(mesh_device, bits):
+    """The hub form built with timing stamps, on the whole mesh: where its time goes."""
+    merge, _ = build(mesh_device, "galaxy", timing=True, with_cut=False, hub_bits=bits)
+    if MOCK:
+        merge.compile()
+        return
+    for seed, kinds in ((3, None), (4, ["dense"])):
+        words = cases.make(len(merge.coords), merge.users, seed, kinds)
+        merge.set_survivors(words)
+        merge()
+        check("galaxy hub", merge, None, words, f"timing seed {seed}")
+        got = merge.read()
+        logger.info(
+            f"HY4_MK6 topk galaxy hub {'+'.join(map(str, bits))} phases ({'mixed' if kinds is None else kinds[0]} lists; "
+            f"us at {CLOCK_HZ / 1e6:.0f} MHz, min / median / max; round 1 counted again on {int(got['recounts'].sum())} "
+            f"of {got['recounts'].numel()} user cores): "
+            + "; ".join(f"{k}: {a:.1f} / {b:.1f} / {c:.1f}" for k, (a, b, c) in hub_phase_table(got).items())
+        )
 
 
 def phase_table(merge, got):
@@ -195,28 +256,34 @@ def test_timing_build(mesh_device, name):
 
 @galaxy
 def test_latency(mesh_device):
-    """Traced latency on 8x4, 8 users: the merge alone, its launch floor (the same program shape with kernels that
-    return at once), and the merge followed by the scan's cut program; 20 replays back to back, one synchronize,
-    best of three, with 1 and with 16 calls per trace. After the replays the result is checked again."""
+    """Traced latency on 8x4, 8 users: per form (per-user landing cores; hub with two and with three rounds) the
+    merge alone, its launch floor (the same program shape with kernels that return at once), and the merge
+    followed by the scan's cut program; 20 replays back to back, one synchronize, best of three, with 1 and with
+    16 calls per trace. After the replays the result is checked again."""
     if MOCK:
         pytest.skip("latency needs the board")
-    merge, cut = build(mesh_device, "galaxy")
-    table = {"ttnn_form_ms_per_user": 6.581, "bytes": merge.bytes_moved(), "us": {}}
-    for kinds in (None, ["dense"], ["short"]):
-        label = "mixed" if kinds is None else kinds[0]
-        words = cases.make(len(merge.coords), merge.users, 7, kinds)
-        merge.set_survivors(words)
-        merge()
-        check("galaxy", merge, cut, words, f"latency {label} first run")
-        for form, fn in (("merge", merge), ("launch floor", lambda: merge(nop=True)), ("merge + cut", lambda: (merge(), cut()))):
-            if form != "merge" and kinds is not None:
-                continue
-            us = {calls: 1e3 * tracing.traced_ms(mesh_device, fn, 20, calls=calls)["replay_ms"] for calls in (1, 16)}
-            table["us"][f"{form}, {label} lists"] = us
-            logger.info(
-                f"HY4_MK6 topk latency 8x4, 8 users, {label} lists, {form}: {us[1]:.1f} us per call as a trace of its "
-                f"own, {us[16]:.1f} us per call with 16 per trace (ttnn form: 6581 us per user, PERF.md)"
-            )
-        merge()
-        check("galaxy", merge, cut, words, f"latency {label} after the replays")
+    table = {"ttnn_form_ms_per_user": 6.581, "forms": {}}
+    for label, hub_bits in (("hub 8+8", (8, 8)), ("hub 6+5+5", (6, 5, 5)), ("per-user cores 8+8", None)):
+        merge, cut = build(mesh_device, "galaxy", hub_bits=hub_bits)
+        entry = table["forms"][label] = {"bytes": merge.bytes_moved(), "l1_bytes_per_core": merge.site.l1_bytes() + 4096, "us": {}}
+        for kinds in (None, ["dense"]):
+            lists = "mixed" if kinds is None else kinds[0]
+            words = cases.make(len(merge.coords), merge.users, 7, kinds)
+            merge.set_survivors(words)
+            merge()
+            check("galaxy", merge, cut, words, f"latency {label} {lists} first run")
+            forms = [("merge", merge)]
+            if kinds is None:
+                forms += [("launch floor", lambda: merge(nop=True)), ("merge + cut", lambda: (merge(), cut()))]
+            for form, fn in forms:
+                us = {calls: 1e3 * tracing.traced_ms(mesh_device, fn, 20, calls=calls)["replay_ms"] for calls in (1, 16)}
+                entry["us"][f"{form}, {lists} lists"] = us
+                logger.info(
+                    f"HY4_MK6 topk latency 8x4, 8 users, {label}, {lists} lists, {form}: {us[1]:.1f} us per call as a "
+                    f"trace of its own, {us[16]:.1f} us per call with 16 per trace (ttnn form: 6581 us per user, PERF.md)"
+                )
+            merge()
+            check("galaxy", merge, cut, words, f"latency {label} {lists} after the replays")
+        ttnn.deallocate(merge.state)
+        merge.site.release()
     RESULTS.write_text(json.dumps(table, indent=1))

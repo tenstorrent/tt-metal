@@ -145,28 +145,31 @@ def count_ge(keys: torch.Tensor, thresholds: torch.Tensor) -> torch.Tensor:
 
 
 def simulate(words: torch.Tensor, topk: int = LIST, bits=(8, 8)) -> dict:
-    """The kernel's two rounds (kernels/topk_merge.hpp merge) on the host: what every chip must end with."""
+    """The kernels' rounds (kernels/topk_merge.hpp merge, topk_hub.cpp) on the host, for any split of the 16 key
+    bits over the rounds: what every chip must end with."""
     chips, users, _ = words.shape
     keys = keys_of(words)
-    b0, b1 = bits
-    n0, n1 = 1 << b0, 1 << b1
     keep = torch.zeros(chips, users, dtype=torch.int64)
     key, flags = torch.zeros(users, dtype=torch.int64), torch.zeros(users, dtype=torch.int64)
     above_all, before_all = torch.zeros(users, dtype=torch.int64), torch.zeros(chips, users, dtype=torch.int64)
     for u in range(users):
-        v0 = count_ge(keys[:, u], torch.arange(n0 + 1) << b1)  # [chips, n0 + 1]
-        total = v0.sum(0)
-        if int(total[0]) < topk:
-            keep[:, u], flags[u] = v0[:, 0], FLAG_ALL
-            continue
-        bucket = int((total[:n0] >= topk).nonzero().max())
-        v1 = count_ge(keys[:, u], (bucket << b1) + torch.arange(n1 + 1))
-        i = int((v1.sum(0)[:n1] >= topk).nonzero().max())
-        a, e = v1[:, i + 1], v1[:, i] - v1[:, i + 1]
-        left = topk - int(a.sum())
-        before = torch.cumsum(e, 0) - e
-        keep[:, u] = a + torch.minimum(e, torch.clamp(left - before, min=0))
-        key[u], above_all[u], before_all[:, u] = (bucket << b1) + i, a.sum(), before
+        base, shift = 0, 16
+        for r, b in enumerate(bits):
+            shift -= b
+            n = 1 << b
+            v = count_ge(keys[:, u], base + (torch.arange(n + 1) << shift))  # [chips, n + 1]
+            total = v.sum(0)
+            if r == 0 and int(total[0]) < topk:
+                keep[:, u], flags[u] = v[:, 0], FLAG_ALL
+                break
+            i = int((total[:n] >= topk).nonzero().max())
+            base += i << shift
+        else:
+            a, e = v[:, i + 1], v[:, i] - v[:, i + 1]
+            left = topk - int(a.sum())
+            before = torch.cumsum(e, 0) - e
+            keep[:, u] = a + torch.minimum(e, torch.clamp(left - before, min=0))
+            key[u], above_all[u], before_all[:, u] = base, a.sum(), before
     return {"keep": keep, "key": key, "flags": flags, "above": above_all, "before": before_all}
 
 
@@ -453,3 +456,219 @@ class TopkMerge:
         for tensor in (self.state,):
             ttnn.deallocate(tensor)
         self.site.release()
+
+
+class TopkMergeHub(TopkMerge):
+    """The same merge with ONE fabric payload per chip and round instead of one per user (what the per-user form
+    measures on 8x4 is its packets: 8 sender ops x 4 multicast branches per round and chip, 248 deliveries per
+    round on every chip, about 40 us per round; see tests/test_topk_merge.py).
+
+    cores       one hub core (the site's only landing core: kernels/topk_hub.cpp), ``users`` user cores next to
+                it (kernels/topk_user.cpp; they hold the survivors and count), one sender core.
+    a round     every user core writes its vector into its part of the sender's staging buffer and counts on the
+                hub; the hub raises the op's ready bit, waits for the landing and decides for all users: a
+                16-byte record per user core (the bucket, or at the end the result), counted on that core.
+    rounds      ``bits``: (8, 8) is two rounds of 257 counts per user (a 4.2 KB payload, 270 KB of landing);
+                (6, 5, 5) three rounds of 65 (1.2 KB, 74 KB of landing); (4, 4, 4, 4) four of 17.
+    sender ops  one per round.
+    waits       user core: the hub's record count (persistent L1 word, bounded); hub: the users' count, the
+                site's arrival counter (bounded). No program semaphore of its own.
+    """
+
+    def __init__(
+        self,
+        mesh_device,
+        coords=None,
+        users: int = 8,
+        topk: int = LIST,
+        bits=(8, 8),
+        sender_core=SENDER_CORE,
+        hub_core=USER_CORE,
+        survivors=None,
+        cuts=None,
+        wait_limit: int = cl.DEFAULT_WAIT_LIMIT,
+        timing: bool = False,
+    ):
+        rows, cols = tuple(mesh_device.shape)
+        self.mesh_device, self.users, self.topk, self.bits = mesh_device, users, topk, tuple(bits)
+        self.all_coords = [(r, c) for r in range(rows) for c in range(cols)]
+        self.coords = list(self.all_coords) if coords is None else [tuple(c) for c in coords]
+        self.device_index = {coord: i for i, coord in enumerate(self.all_coords)}
+        self.sender_core, self.hub_core = tuple(sender_core), tuple(hub_core)
+        self.user_core = (self.hub_core[0] + 1, self.hub_core[1])
+        self.user_cores = cl.row_cores(self.user_core, users)
+        self.wait_limit, self.timing = wait_limit, timing
+        assert sum(self.bits) == 16 and 1 <= len(self.bits) <= 4 and 1 <= topk <= LIST and users <= 8
+        self.vector_bytes = -(-2 * ((1 << max(self.bits)) + 2) // 16) * 16
+        self.part_bytes = users * self.vector_bytes
+        self.site = MeshSite(
+            mesh_device, self.coords, self.part_bytes, parts=1, landing_core=self.hub_core,
+            sender_core=self.sender_core, name="topk_hub",
+        )
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        self.survivors = survivors
+        if survivors is None:
+            self.survivors = ttnn.from_torch(
+                torch.zeros(users * BANKS, 2, TILE, TILE, dtype=torch.int32), dtype=ttnn.uint32,
+                layout=ttnn.TILE_LAYOUT, device=mesh_device, memory_config=dram,
+            )
+        self.cuts = cuts
+        if cuts is None:
+            self.cuts = ttnn.from_torch(
+                torch.zeros(1, 1, 1, 16, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=mesh_device, memory_config=dram,
+            )
+        self.state = cl.tile_column(mesh_device, self.hub_core, 1, ttnn.uint32, cores=1 + users)  # hub, then users
+        self._state_zero = ttnn.from_torch(
+            torch.zeros(1, 1, (1 + users) * TILE, TILE), dtype=ttnn.uint32, layout=ttnn.TILE_LAYOUT,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+        )
+        ttnn.synchronize_device(mesh_device)
+        self._descriptors = {}
+
+    def _kernel(self, source, cores, ct, rt, defines):
+        return ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / source),
+            core_ranges=cores,
+            compile_time_args=ct,
+            defines=defines,
+            runtime_args=rt,
+            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1),
+            compiler_include_paths=[str(KERNEL_DIR), str(cl.KERNEL_DIR)],
+        )
+
+    def append_to(self, desc, frag: cl.Fragment, coord, nop: bool = False):
+        """As TopkMerge.append_to; ``frag``'s landing cores include the hub core. Takes len(bits) sender ops."""
+        mesh, users = self.mesh_device, self.users
+        device = self.device_index[tuple(coord)]
+        on_chip = lambda t: ttnn.get_device_tensors(t)[device]
+        noc = lambda core: mesh.worker_core_from_logical_core(ttnn.CoreCoord(*core))
+        xy = lambda core: noc(core).x | (noc(core).y << 16)
+        user_range, hub_range = cl.row_range(self.user_core, users), cl.core_set([self.hub_core])
+
+        def cb(cores, index, page, pages):
+            return ttnn.CBDescriptor(
+                total_size=page * pages,
+                core_ranges=cores,
+                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.uint32, page_size=page)],
+            )
+
+        desc.cbs = list(desc.cbs) + [
+            cb(user_range, CB_SURVIVOR, 4096, 2), cb(user_range, CB_PAYLOAD, self.vector_bytes, 2), cb(hub_range, 0, 128, 1),
+        ]
+        uses = [] if nop else [frag.add(self.site) for _ in self.bits]
+        defines = frag.defines + ([("HY4_MERGE_NOP", "1")] if nop else [])
+        state = on_chip(self.state).buffer_address()
+        bits4 = list(self.bits) + [0] * (4 - len(self.bits))
+        user_rt, hub_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for user, (x, y) in enumerate(self.user_cores):
+            user_rt[x][y] = [
+                user, on_chip(self.survivors).buffer_address(), user * BANKS * 2, state, xy(self.hub_core),
+                xy(self.sender_core), self.site.staging_address + user * self.vector_bytes, self.vector_bytes,
+            ]
+        hx, hy = self.hub_core
+        hub_rt[hx][hy] = (
+            [self.coords.index(tuple(coord)), state, on_chip(self.cuts).buffer_address(), self.vector_bytes]
+            + [xy(core) for core in self.user_cores] + [0] * (8 - users)
+            + [a for use in uses for a in use.core_args[(hx, hy)]]
+        )
+        desc.kernels = list(desc.kernels) + [
+            self._kernel(
+                "topk_user.cpp", user_range,
+                [len(self.bits), *bits4, self.topk, len(self.coords), CB_SURVIVOR, CB_PAYLOAD], user_rt, defines,
+            ),
+            self._kernel("topk_hub.cpp", hub_range, [len(self.bits), *bits4, self.topk, users, 0], hub_rt, defines),
+        ]
+        return uses
+
+    def descriptor(self, nop: bool = False):
+        mesh_desc = ttnn.MeshProgramDescriptor()
+        for coord in self.coords:
+            desc = ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[])
+            frag = cl.Fragment(
+                self.mesh_device, coord, desc, self.sender_core, [self.hub_core], self.wait_limit, timing=self.timing
+            )
+            self.append_to(desc, frag, coord, nop)
+            if nop:
+                desc.kernels = list(desc.kernels) + [
+                    ttnn.KernelDescriptor(
+                        kernel_source=str(KERNEL_DIR / "topk_merge.cpp"),
+                        core_ranges=cl.core_set([self.sender_core]),
+                        compile_time_args=[self.users, self.topk, 8, 8, CB_SURVIVOR, CB_PAYLOAD, CB_PAGE],
+                        defines=frag.defines + [("HY4_MERGE_NOP", "1")],
+                        config=ttnn.DataMovementConfigDescriptor(
+                            processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0
+                        ),
+                        compiler_include_paths=[str(KERNEL_DIR), str(cl.KERNEL_DIR)],
+                    )
+                ]
+            else:
+                frag.finish()
+            mesh_desc[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(*coord), ttnn.MeshCoordinate(*coord))] = desc
+        return mesh_desc
+
+    def read(self) -> dict:
+        """As TopkMerge.read. ``stamps`` [members, users, 9]: a user core's start, survivor loaded, vector of
+        round 0 / 1 / later ready, -, result, -, - ; ``recounts`` [members, users]; ``hub_stamps`` [members, 8]:
+        start, then per round (0, 1) ready raised / landed / decided, end."""
+        ttnn.synchronize_device(self.mesh_device)
+        state, cuts = ttnn.get_device_tensors(self.state), ttnn.get_device_tensors(self.cuts)
+        out = {k: [] for k in ("keep", "key", "flags", "above", "before", "cuts", "stamps", "cut_word", "hub_stamps", "recounts")}
+        for coord in self.coords:
+            d = self.device_index[coord]
+            words = ttnn.to_torch(state[d]).reshape(1 + self.users, TILE, TILE).to(torch.int64) & 0xFFFFFFFF
+            hub, row0 = words[0, 0], words[1:, 0]
+            out["cut_word"].append(row0[:, ST_CUT])
+            out["keep"].append(row0[:, ST_CUT] & 0xFFFF)
+            out["key"].append(row0[:, ST_KEY] & 0xFFFF)
+            out["flags"].append(row0[:, ST_KEY] >> 16)
+            out["above"].append(row0[:, ST_ABOVE])
+            out["before"].append(row0[:, ST_BEFORE])
+            out["stamps"].append(torch.cat([row0[:, 8:14], row0[:, 13:14], row0[:, 13:14], row0[:, 13:14]], dim=1))
+            out["recounts"].append(row0[:, 14])
+            out["hub_stamps"].append(hub[8:16])
+            out["cuts"].append(ttnn.to_torch(cuts[d]).reshape(16).to(torch.int64) & 0xFFFFFFFF)
+        return {k: torch.stack(v) for k, v in out.items()}
+
+    def bytes_moved(self) -> dict:
+        per_use = self.site.bytes_per_use()
+        return {k: len(self.bits) * v if k != "routes" else v for k, v in per_use.items()}
+
+
+def last_reaching_reference(total, n: int, want: int, hint: int):
+    """kernels/topk_hub.cpp Column::last_reaching statement for statement: ``total`` is a callable i -> count,
+    non-increasing, total(0) >= want > total(n). Returns (the last i in [0, n) with total(i) >= want, the number
+    of totals taken)."""
+    calls = [0]
+
+    def t(i):
+        calls[0] += 1
+        return total(i)
+
+    lo, hi, step = 0, n, 1
+    hint = min(hint, n - 1)
+    if hint == 0 or t(hint) >= want:
+        lo = hint
+        while lo + step < n:
+            if t(lo + step) >= want:
+                lo += step
+                step <<= 1
+            else:
+                hi = lo + step
+                break
+    else:
+        hi = hint
+        while hi > step:
+            if t(hi - step) < want:
+                hi -= step
+                step <<= 1
+            else:
+                lo = hi - step
+                break
+    while hi - lo > 1:
+        mid = (lo + hi) >> 1
+        if t(mid) >= want:
+            lo = mid
+        else:
+            hi = mid
+    return lo, calls[0]

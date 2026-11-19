@@ -13,7 +13,7 @@ from models.experimental.hy4_preview.fused.merges.tests import cases
 
 
 @pytest.mark.parametrize("chips", [2, 4, 8, 32])
-@pytest.mark.parametrize("bits", [(8, 8), (6, 10), (11, 5)])
+@pytest.mark.parametrize("bits", [(8, 8), (6, 10), (11, 5), (6, 5, 5), (4, 4, 4, 4), (16,)])
 def test_protocol_matches_golden(chips, bits):
     for seed in range(3):
         words = cases.make(chips, len(cases.KINDS), seed)
@@ -66,3 +66,23 @@ def test_survivor_layout():
     assert int(rows.max()) < 32768
     back = scan.Scan.row_stamp(tm.SimpleNamespace(cfg=scan.ScanConfig()), rows)
     assert torch.equal(back, stamps)
+
+
+def test_hub_search():
+    """The hub's search from a hint (topk_hub.cpp last_reaching): every hint gives the bisection's answer, an
+    exact hint in at most two totals."""
+    g = torch.Generator().manual_seed(4)
+    for n in (16, 32, 64, 256):
+        for _ in range(40):
+            steps = torch.sort(torch.randint(0, 5000, (n,), generator=g), descending=True).values.tolist()
+            steps[0] = max(steps[0], 2048)
+            total = lambda i: steps[i] if i < n else 0
+            want = 2048
+            answer = max(i for i in range(n) if steps[i] >= want)
+            worst = 0
+            for hint in range(n + 3):
+                got, calls = tm.last_reaching_reference(total, n, want, hint)
+                assert got == answer, (n, hint, got, answer)
+                worst = max(worst, calls)
+            assert tm.last_reaching_reference(total, n, want, answer)[1] <= 2
+            assert worst <= 2 * n.bit_length() + 2
