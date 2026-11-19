@@ -32,6 +32,7 @@
 //   dfb::in — CONSUMER (host binds the same DFB the DM producer pushes to).
 
 #include "api/dataflow/dataflow_buffer.h"
+#include "api/compute/cb_api.h"
 #include "api/compute/common.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/kernel_thread_globals.h"
@@ -103,12 +104,20 @@ void kernel_main() {
             // here -- it serves only to prove the entry landed.
             // A consuming thread that drives no unpacker needs none of this: its wait_front polls the counter
             // from the RISC, so the entry is in L1 when it returns and tensix_sync() has nothing to wait for.
-            // get_read_ptr() is in 16B units on both arches, hence the << 4 (cf. dfb_t6_intra_2_0.cpp).
             ckernel::tensix_sync();
+#if !defined(UCK_CHLKC_UNPACK)
+            // get_read_ptr() is in 16B units on both arches, hence the << 4 (cf. dfb_t6_intra_2_0.cpp).
             const uint32_t share_base = dfb.get_read_ptr() << 4;
+#endif
             for (uint32_t j = 0; j < share; ++j) {
+#if defined(UCK_CHLKC_UNPACK)
+                // get_tile_l1_byte_address gives tile j of the window wherever the ring stores it.
+                const volatile tt_l1_ptr uint32_t* const entry =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_tile_l1_byte_address(dfb.get_id(), j));
+#else
                 const volatile tt_l1_ptr uint32_t* const entry =
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(share_base + j * stride_tiles * entry_bytes);
+#endif
                 uint32_t digest = 2166136261u;  // FNV-1a offset basis
                 for (uint32_t w = 0; w < words_per_entry; ++w) {
                     digest = (digest ^ entry[w]) * 16777619u;  // FNV-1a prime
