@@ -19,6 +19,15 @@ Core roles (kernels/):
 Every reader core streams only from its own DRAM bank and every bank holds the same bytes of every expert
 (layout.py), so the banks are loaded equally for any union. DRAM reads use NOC0, everything else NOC1.
 
+Interface to the cross-chip reduce. The chip's partial output is [8, 6144] BF16 in the output buffer, one core's
+L1 (here the hub's; the down cores take its core and address as arguments): 192 row tiles of [8, 32], tile n = hidden
+columns [32 n, 32 n + 32) as 8 rows x 16 values of columns 0..15, then 8 x 16 of columns 16..31; 512 B a tile,
+98304 B in all (8 fabric packets at the mesh's 12352 B payload). Each down core writes its 4 (or 8) adjacent tiles once,
+at the end, then increments program semaphore 4 (SEM_OUT) of that core: the buffer is complete when the semaphore
+equals the number of down cores (48, or 24). The sum over the chips of a split (tensor parallel: all 32; expert
+parallel: all 32, zeros from the chips without a picked expert) is the MoE's routed output, plus the shared expert
+when it runs as a plain slot.
+
 Buffers at the same L1 address on every core (CBs declared on the whole grid, allocated first): x, the meta page,
 the activation buffer (tile slot * P + pair), the finishers' partial buffer. Cross-core hand-overs are counters in the
 meta page, zeroed by the hub's multicast and incremented by NOC atomics; every wait on another core is bounded
@@ -300,7 +309,7 @@ class RoutedExperts:
             self._cb(CB_SC, f_crs, ttnn.float32, ROW_TILE_F32, 2, row_tile=True),
             self._cb(CB_OUT, f_crs, ttnn.bfloat16, ROW_TILE, 2, row_tile=True),
         ]
-        sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, self.grid_crs, 0) for i in range(4)]
+        sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, self.grid_crs, 0) for i in range(5)]
 
         status_addr, out_addr = self.status.buffer_address(), self.out.buffer_address()
         dm = ttnn.DataMovementConfigDescriptor

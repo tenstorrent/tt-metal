@@ -128,10 +128,11 @@ def test_routed_ep_random(device, n):
         dict(defines=[("HY4_TIMING", "1")]),
         dict(defines=[("HY4_NO_READ", "1"), ("HY4_NO_MATH", "1")]),
         dict(down_per_bank=3, gate_up_per_bank=8),
+        dict(down_per_bank=4, gate_up_per_bank=8),
         dict(gate_up_ring=(6, 3), mode="row"),
         dict(banks=[0, 5]),
     ],
-    ids=["timing", "noread-nomath", "g8d3", "ring63-row", "banks05"],
+    ids=["timing", "noread-nomath", "g8d3", "g8d4", "ring63-row", "banks05"],
 )
 def test_variants_compile(device, kwargs):
     """The measurement variants (tests/test_rate.py) compile and fit; nothing runs."""

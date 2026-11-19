@@ -8,7 +8,8 @@
 // 2. Union slot i's activation is complete when its counter in the meta page reached P (the finishers multicast the
 //    tiles into the activation buffer, then increment it); the slot is then handed to compute.
 // 3. This core's `cols` output tiles ([ROWS, 32] BF16 of the chip's partial sum) go to tiles col0 .. of the output
-//    buffer in the hub's L1. With an empty union the tiles are zeros.
+//    buffer in the hub's L1; then the hub's semaphore SEM_OUT is incremented. With an empty union the tiles are
+//    zeros.
 //
 // runtime args: [col0, out_addr, status_addr]
 // compile-time args: [cb_meta, cb_ctl, cb_act, cb_out, P, cols, hub_x, hub_y]
@@ -86,6 +87,9 @@ void kernel_main() {
         noc_async_write(z, out_noc, cols * hy4moe::ROW_TILE_BYTES);
         noc_async_write_barrier();
     }
+    // the consumer of the output buffer (the cross-chip reduce's sender) counts the down cores here
+    noc_semaphore_inc(get_noc_addr(hub_x, hub_y, get_semaphore(hy4moe::SEM_OUT)), 1);
+    noc_async_atomic_barrier();
 #ifdef HY4_TIMING
     hy4moe::report_timing(
         hub_x, hub_y, status_addr, t_first - t0, hy4moe::now() - t0, meta_l1 + hy4moe::META_SCRATCH);

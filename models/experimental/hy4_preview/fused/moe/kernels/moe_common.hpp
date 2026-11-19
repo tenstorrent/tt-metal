@@ -32,6 +32,7 @@ constexpr uint32_t SEM_GO = 0;     // hub -> every core: x and the meta page are
 constexpr uint32_t SEM_LOCAL = 1;  // BRISC -> NCRISC of the same core: the control words are valid
 constexpr uint32_t SEM_X = 2;       // hub -> every core: x is in place (the router cores start on it)
 constexpr uint32_t SEM_SCORES = 3;  // router cores -> hub: score tiles delivered
+constexpr uint32_t SEM_OUT = 4;     // down cores -> the core that holds the output buffer: output tiles written
 
 constexpr uint32_t MAX_SLOTS = 80;   // 64 routed (8 rows x 8 picks) and up to 16 plain slots
 constexpr uint32_t MAX_UNITS = 640;  // slots x P
