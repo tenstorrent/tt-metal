@@ -34,6 +34,7 @@ PEAK_GBS, TTNN_GBS, OTHER_GBS = 512.0, 200.0, 455.0
 # name: (share, experts in DRAM, unions, RoutedExperts kwargs, variants)
 SWEEPS = {
     "tp32": ("tp32", 64, [1, 8, 16, 32, 64], {}, ()),
+    "tp32_g8d4_first": ("tp32", 64, [1, 8, 16, 32, 64], {"gate_up_per_bank": 8, "down_per_bank": 4}, ()),
     "tp8": ("tp8", 64, [1, 8, 16, 32, 64], {}, ()),
     "ep": ("ep", 8, [1, 2, 3, 4, 5, 6], {"max_slots": 8}, ()),
     # what bounds it: no DRAM reads, no matmuls, per-core times

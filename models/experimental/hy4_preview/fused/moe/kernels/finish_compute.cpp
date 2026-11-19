@@ -27,6 +27,10 @@
 #include "api/compute/pack.h"
 #include "api/compute/tile_move_copy.h"
 
+#ifndef FIN_DEBUG
+#define FIN_DEBUG 0
+#endif
+
 constexpr uint32_t kRowIters = ROWS <= 4 ? 2 : ROWS / 2;
 ALWI void clamp_rows(uint32_t idst, uint32_t lo, uint32_t hi) {
     MATH(SFPU_UNARY_CALL(
@@ -111,6 +115,18 @@ void kernel_main() {
         copy_init(cb_sc);
         copy_tile(cb_sc, 0, 2);
 
+#if FIN_DEBUG == 1  // measurement only: the activation tile is the gate sum (times the row weight)
+        mul_binary_tile_init();
+        mul_rows(0, 2, 0);
+#elif FIN_DEBUG == 2  // measurement only: the up sum
+        mul_binary_tile_init();
+        mul_rows(1, 2, 0);
+#elif FIN_DEBUG == 3  // measurement only: silu(gate)
+        silu_tile_init();
+        silu_rows(0);
+        mul_binary_tile_init();
+        mul_rows(0, 2, 0);
+#else
         if constexpr (k_in != one) {
             binop_with_scalar_tile_init();
             scale_rows(0, k_in);
@@ -126,6 +142,7 @@ void kernel_main() {
         mul_binary_tile_init();
         mul_rows(0, 1, 0);
         mul_rows(0, 2, 0);
+#endif
         if constexpr (k_act != one) {
             binop_with_scalar_tile_init();
             scale_rows(0, k_act);
