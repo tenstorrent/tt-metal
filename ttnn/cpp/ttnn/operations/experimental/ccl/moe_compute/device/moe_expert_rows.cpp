@@ -304,6 +304,17 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
     if (gguf.has_value()) {
         check_slice(tensor_args.w2_tensor, *gguf, "W2");
     }
+    // A GGUF W0/W1 slice holds a ring position's real columns only: an odd count ends in a half column group, with or
+    // without the compact layout (whose half group the plan has already). The padding column's activation is never
+    // produced; the writer sends the real columns only (activated_columns).
+    auto half_column_of = [&](const ExpertRowsCore& member) {
+        if (!gguf_w0_w1.has_value()) {
+            return member.half_column;
+        }
+        const uint32_t columns = shards[member.ring_position].columns;
+        return columns % 2 == 1 &&
+               member.first_column_group + member.column_groups == tt::div_up(columns, kColumnsPerGroup);
+    };
     if (gguf_w0_w1.has_value()) {
         check_slice(tensor_args.w0_w1_tensor, *gguf_w0_w1, "W0/W1");
         // the GGUF W0/W1 slice of a ring position holds its 2 * columns tiles in column group order; in each expert
@@ -312,7 +323,8 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
         std::map<std::pair<uint32_t, uint32_t>, std::vector<std::pair<uint32_t, uint32_t>>> ranges;
         for (const auto& member : plan.cores) {
             ranges[{member.expert_group, member.ring_position}].emplace_back(
-                member.first_column_group * expert_rows::group_tiles, member.column_run().tiles());
+                member.first_column_group * expert_rows::group_tiles,
+                GroupRun{member.column_groups, half_column_of(member)}.tiles());
         }
         for (auto& [key, list] : ranges) {
             std::sort(list.begin(), list.end());
@@ -713,7 +725,7 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
              static_cast<uint32_t>(root.x),
              static_cast<uint32_t>(root.y),
              device_id,
-             member.half_column ? 1u : 0u,
+             half_column_of(member) ? 1u : 0u,
              member.half_output ? 1u : 0u,
              member.output_tiles,
              member.first_column_group});
@@ -738,7 +750,7 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
             {member.column_groups,
              member.output_groups,
              member.ring_position,
-             member.half_column ? 1u : 0u,
+             half_column_of(member) ? 1u : 0u,
              member.half_output ? 1u : 0u,
              member.output_tiles});
     }

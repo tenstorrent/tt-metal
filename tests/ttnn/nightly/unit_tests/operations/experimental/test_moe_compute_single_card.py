@@ -1521,7 +1521,7 @@ def test_moe_compute_single_card_gguf_weights(
 
 
 # GGUF weights with a bias: a cell per format family (W0/W1 format, W2 format; None: BFLOAT4_B W0/W1) and the stress
-# shape
+# shape (N2880, H2880, top_k 4: test_moe_compute_single_card_gguf_odd_columns)
 _GGUF_BIAS_CELLS = {
     "w01Q4_K_w2Q6_K": (ttnn.gguf_q4_k, ttnn.gguf_q6_k, 16, 1, 8, 512, 2048, MoEActivationFunction.SILU),
     "w01MXFP4_w2MXFP4": (ttnn.gguf_mxfp4, ttnn.gguf_mxfp4, 16, 1, 8, 512, 2048, MoEActivationFunction.SILU),
@@ -1570,6 +1570,52 @@ def test_moe_compute_single_card_gguf_bias(mesh_device, mesh_shape, cell):
         dtype=ttnn.bfloat16,
         activation_type=activation,
         has_bias=True,
+        compute_only=False,
+        op_cluster_axis=0,
+        fp32_dest_acc_en=True,
+        w2_gguf_dtype=w2_gguf_dtype,
+        w0_w1_gguf_dtype=w0_w1_gguf_dtype,
+    )
+
+
+# GGUF W0/W1 where ring positions own an odd column count outside the compact layout (intermediate 90 tiles over 8
+# positions: 11 or 12 columns each): N2880 H2880 top_k 4 in MXFP4, with and without a bias, and Q4_K gate/up with a Q8_0
+# down. (W0/W1 format, W2 format, tokens, top_k, hidden size, activation, has_bias)
+_GGUF_ODD_COLUMN_CELLS = {
+    "n2880_mxfp4_t1": (ttnn.gguf_mxfp4, ttnn.gguf_mxfp4, 1, 4, 2880, MoEActivationFunction.SWIGLU, False),
+    "n2880_mxfp4_t32": (ttnn.gguf_mxfp4, ttnn.gguf_mxfp4, 32, 4, 2880, MoEActivationFunction.SWIGLU, False),
+    "n2880_mxfp4_bias_t1": (ttnn.gguf_mxfp4, ttnn.gguf_mxfp4, 1, 4, 2880, MoEActivationFunction.SWIGLU, True),
+    "n2880_mxfp4_bias_t32": (ttnn.gguf_mxfp4, ttnn.gguf_mxfp4, 32, 4, 2880, MoEActivationFunction.SWIGLU, True),
+    "q4_k_q8_0_h2048_t1": (ttnn.gguf_q4_k, ttnn.gguf_q8_0, 1, 8, 2048, MoEActivationFunction.SILU, False),
+}
+
+
+@pytest.mark.parametrize(
+    "device_params",
+    [{"dispatch_core_axis": ttnn.DispatchCoreAxis.ROW, "trace_region_size": 500000}],
+    indirect=True,
+)
+@pytest.mark.parametrize("cell", list(_GGUF_ODD_COLUMN_CELLS))
+@pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
+def test_moe_compute_single_card_gguf_odd_columns(mesh_device, mesh_shape, cell):
+    """GGUF W0/W1 and W2 with intermediate size 2880 (odd column counts per ring position, not compact), 16 experts,
+    the local output: the golden takes the records' dequantizations. Blackhole only."""
+    if mesh_device.arch() != ttnn.device.Arch.BLACKHOLE:
+        pytest.skip("GGUF weights run on Blackhole")
+    w0_w1_gguf_dtype, w2_gguf_dtype, tokens, k, hidden_size, activation, has_bias = _GGUF_ODD_COLUMN_CELLS[cell]
+    _run_moe_compute_single_card_test(
+        mesh_device=mesh_device,
+        mesh_shape=mesh_shape,
+        experts_per_device=16,
+        tokens_per_device=tokens,
+        selected_experts_k=k,
+        N=2880,
+        hidden_size=hidden_size,
+        output_height_shard_dim=4,
+        output_width_shard_dim=auto_output_width_shard_dim(hidden_size),
+        dtype=ttnn.bfloat16,
+        activation_type=activation,
+        has_bias=has_bias,
         compute_only=False,
         op_cluster_axis=0,
         fp32_dest_acc_en=True,
