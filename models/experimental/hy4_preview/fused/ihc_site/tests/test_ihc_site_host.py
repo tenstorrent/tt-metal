@@ -125,3 +125,7 @@ def test_layers(host):
     if host == "half":
         pytest.skip("one lane layout is enough for the 12-site chain")
     dev.test_layers(None, 8)
+
+
+def test_root_exchange(host):
+    dev.test_root_exchange(None, 256, 2)

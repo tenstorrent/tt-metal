@@ -45,9 +45,9 @@ KERNEL = "models/experimental/hy4_preview/fused/ihc_site/kernels/ihc_site.cpp"
 PAGE = 4096  # fp32 page
 
 # CB ids
-CB_X, CB_XMM, CB_W, CB_F, CB_COEF, CB_CONST, CB_XCHG, CB_XCHG2 = 0, 1, 2, 3, 4, 5, 6, 7
+CB_X, CB_XMM, CB_W, CB_F, CB_COEF, CB_CONST, CB_XCHG, CB_XCHG2, CB_COEF2 = 0, 1, 2, 3, 4, 5, 6, 7, 8
 CB_XOUT, CB_Y, CB_PART, CB_COEF_OUT, CB_STAT, CB_DBG = 16, 17, 18, 19, 20, 21
-SEM_PART, SEM_STAT = 0, 1
+SEM_PART, SEM_STAT, SEM_COEF = 0, 1, 2
 
 _BYTES = {ttnn.float32: 4, ttnn.bfloat16: 2}
 
@@ -93,6 +93,7 @@ class IhcSite:
         f_dtype=ttnn.float32,
         lanes: str = None,
         block_unpack: bool = False,
+        root_exchange: bool = None,
     ):
         self.device = device
         self.block_unpack = block_unpack  # the 4 streams pages of a batch in one unpacker run (experiment)
@@ -101,7 +102,11 @@ class IhcSite:
         self.C = self.cfg.dim
         self.K = num_cores
         assert self.C % (128 * num_cores) == 0, f"{num_cores} cores do not split C = {self.C} into whole rows pages"
-        assert num_cores <= 16, "the statistic exchange page holds 16 cores' sums"
+        assert num_cores <= 48, "the root core takes 6 exchange pages of 8 cores' partials"
+        # Up to 16 cores every core sends its partial to every core; beyond, to the root core only, which
+        # multicasts the coefficients (kernels/ihc_site.cpp).
+        self.root_exchange = num_cores > 16 if root_exchange is None else root_exchange
+        assert self.root_exchange or num_cores <= 16, "the all-to-all exchange holds 16 cores"
         self.px = self.C // 32 // num_cores  # streams pages per core
         self.py = self.px // 4
         self.grid, self.cores = site_cores(num_cores, origin)
@@ -205,11 +210,14 @@ class IhcSite:
                 self._cb(CB_W, params.w, tile=(32, 16), dtype=ttnn.bfloat16),
                 self._cb(CB_CONST, params.const),
                 self._scratch_cb(CB_XCHG, (K + 7) // 8),
-                self._scratch_cb(CB_XCHG2, 1),
+                self._scratch_cb(CB_XCHG2, (K + 15) // 16),
                 self._scratch_cb(CB_PART, 1),
             ]
             io += [params.w, params.const]
             fp32_copies += [CB_CONST, CB_XCHG, CB_XCHG2]
+            if self.root_exchange:
+                cbs.append(self._cb(CB_COEF2, self.coef))
+                fp32_copies.append(CB_COEF2)
             if not probe:
                 cbs.append(self._cb(CB_Y, y, dtype=y.dtype))
                 io.append(y)
@@ -233,6 +241,7 @@ class IhcSite:
             ("cb_coef_out", CB_COEF_OUT),
             ("cb_stat", CB_STAT),
             ("cb_dbg", CB_DBG),
+            ("cb_coef2", CB_COEF2),
             ("num_cores", K),
             ("x_pages", self.px),
             ("do_post", int(do_post)),
@@ -241,6 +250,8 @@ class IhcSite:
             ("f_fp32", int(f_fp32)),
             ("sem_part", SEM_PART),
             ("sem_stat", SEM_STAT),
+            ("sem_coef", SEM_COEF),
+            ("root_exchange", int(self.root_exchange)),
             ("stop_after", stop_after),
             ("debug", int(debug)),
             ("block_unpack", int(self.block_unpack)),
@@ -255,10 +266,10 @@ class IhcSite:
         for cb in fp32_copies:
             modes[cb] = ttnn.UnpackToDestMode.UnpackToDestFp32
         config.unpack_to_dest_mode = modes
-        root = self.noc[0]
+        root, first, last = self.noc[0], self.noc[0], self.noc[-1]
         peers = [v for p in self.noc for v in (p.x, p.y)]
         per_core = PerCoreRuntimeArgsDescriptor(
-            ncrisc_args=[(c, [int(k == 0)]) for k, c in enumerate(self.cores)],
+            ncrisc_args=[(c, [int(k == 0), first.x, first.y, last.x, last.y]) for k, c in enumerate(self.cores)],
             brisc_args=[(c, [k, root.x, root.y] + peers) for k, c in enumerate(self.cores)],
             trisc_args=[(c, [int(k == 0)]) for k, c in enumerate(self.cores)],
         )
@@ -274,6 +285,7 @@ class IhcSite:
         semaphores = [
             ttnn.SemaphoreDescriptor(SEM_PART, ttnn.CoreType.WORKER, self.grid, 0),
             ttnn.SemaphoreDescriptor(SEM_STAT, ttnn.CoreType.WORKER, self.grid, 0),
+            ttnn.SemaphoreDescriptor(SEM_COEF, ttnn.CoreType.WORKER, self.grid, 0),
         ]
         descriptor = ttnn.ProgramDescriptor(
             kernels=kernel.get_kernel_descriptors().kernels, semaphores=semaphores, cbs=cbs
@@ -300,7 +312,13 @@ class IhcSite:
     def debug_to_torch(self, core: int = 0) -> dict:
         """Core ``core``'s intermediates of the last pre run with debug=True (layout.debug_from_page)."""
         page = self._matrix(self.dbg)[:, 32 * core : 32 * core + 32]
-        return layout.debug_from_page(page, self.lanes)
+        out = layout.debug_from_page(page, self.lanes)
+        if self.root_exchange:
+            # the root core keeps the mixes and pre | post in the free half of its coefficient page
+            coef = self._matrix(self.coef)[:, :32]
+            out["mix"] = layout._cells(coef, 16 + 0, 1, self.lanes)
+            out["g"] = layout._cells(coef, 16 + 2, 1, self.lanes)
+        return out
 
     def probe(self, page: torch.Tensor, const: torch.Tensor):
         """Run the SFPU probe (kernels/ihc_sfpu.hpp probe_cells) on one page per core; returns core 0's

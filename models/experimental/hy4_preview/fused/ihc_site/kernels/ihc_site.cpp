@@ -10,7 +10,8 @@
 //   ss       (do_pre without do_post) sum of squares of the streams, SFPU fp32
 //   project  streams @ fn^T, FPU HiFi4 with fp32 accumulation, one [16, 32] x [32, 16] matmul per pair of faces
 //   exchange every core sends its partial (projection, sum of squares; 512 B) to every core; each core sums the K
-//            partials in core order, so all of them hold the same coefficients
+//            partials in core order, so all of them hold the same coefficients. With root_exchange (more than 16
+//            cores) the partials go to the root core only, which multicasts the coefficient page it derives.
 //   param    rsqrt, sigmoid parametrisation, every coefficient broadcast over its own cell of the coefficient page
 //            (kept in DEST for the mix and packed to the state tensor for the post-mix that follows the sublayer)
 //   mix      y = sum_j pre_j * stream j, SFPU fp32, packed to the rows tensor; y^2 summed
@@ -25,6 +26,11 @@
 //            cb_part reserve (1 page): free at start, and freed again by this core's writer after the first send.
 //   writer   cb_part twice: this core's compute, after project and after mix.
 //   reader   the two semaphores above. No wait depends on a later stage of another core.
+//   root_exchange: only the root's reader waits for sem_part, and only the root's compute for cb_xchg; the root's
+//            reader then waits for cb_coef_out (the root's compute, after param) and multicasts it; every other
+//            reader waits for one increment of sem_coef (that multicast) and presents cb_coef2 to its compute. The
+//            multicast is the only one in the program and nothing else is on the NoC while it runs: every partial
+//            has arrived, and no core sends its sum of y^2 before it holds the coefficients.
 
 #include <cstdint>
 
@@ -66,6 +72,7 @@ constexpr uint32_t cb_part = get_named_compile_time_arg_val("cb_part");
 constexpr uint32_t cb_coef_out = get_named_compile_time_arg_val("cb_coef_out");
 constexpr uint32_t cb_stat = get_named_compile_time_arg_val("cb_stat");
 constexpr uint32_t cb_dbg = get_named_compile_time_arg_val("cb_dbg");
+constexpr uint32_t cb_coef2 = get_named_compile_time_arg_val("cb_coef2");
 constexpr uint32_t K = get_named_compile_time_arg_val("num_cores");
 constexpr uint32_t px = get_named_compile_time_arg_val("x_pages");  // streams pages of this core
 constexpr uint32_t py = px / 4;                                     // rows pages of this core
@@ -75,6 +82,9 @@ constexpr bool probe = get_named_compile_time_arg_val("probe") == 1;
 constexpr bool f_fp32 = get_named_compile_time_arg_val("f_fp32") == 1;
 constexpr uint32_t sem_part = get_named_compile_time_arg_val("sem_part");
 constexpr uint32_t sem_stat = get_named_compile_time_arg_val("sem_stat");
+constexpr uint32_t sem_coef = get_named_compile_time_arg_val("sem_coef");
+// partials to the root core only, coefficients back by one multicast (instead of every core to every core)
+constexpr bool root_exchange = get_named_compile_time_arg_val("root_exchange") == 1;
 // stop after a stage (latency breakdown only): 0 = run everything, 1 = after post / ss, 2 = after project,
 // 3 = after param, 4 = after mix (no statistic)
 constexpr uint32_t stop_after = get_named_compile_time_arg_val("stop_after");
@@ -88,6 +98,8 @@ constexpr uint32_t PART_BYTES = 512;          // face 1, rows 0..7 of the scratc
 constexpr uint32_t PART_OFFSET = 1024;
 constexpr uint32_t STAT_BYTES = 256;  // face 2, rows 4..7 of the scratch page
 constexpr uint32_t STAT_OFFSET = 2048 + 256;
+constexpr uint32_t stat_pages = (K + 15) / 16;  // 16 cores' sums of y^2 per exchange page
+constexpr uint32_t COEF_BYTES = 2048;           // faces 0, 1 of the coefficient page
 }  // namespace
 
 #if defined(COMPILE_FOR_NCRISC)
@@ -118,15 +130,36 @@ void kernel_main() {
         present(cb_xmm, 2 * px);
         present(cb_w, 2 * px);
         if constexpr (stop_after == 0 || stop_after >= 3) {
-            cb_reserve_back(cb_xchg, xchg_pages);
-            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_part)), K);
-            cb_push_back(cb_xchg, xchg_pages);
+            if (!root_exchange || is_root) {
+                cb_reserve_back(cb_xchg, xchg_pages);
+                noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_part)), K);
+                cb_push_back(cb_xchg, xchg_pages);
+            }
+            if constexpr (root_exchange && K > 1) {
+                if (is_root) {
+                    // runtime args 1..4: the site cores' rectangle (noc x, y of its first and last core)
+                    cb_wait_front(cb_coef_out, 1);
+                    const uint32_t page = get_read_ptr(cb_coef_out);  // same address on every site core
+                    const uint32_t xs = get_arg_val<uint32_t>(1);
+                    const uint32_t ys = get_arg_val<uint32_t>(2);
+                    const uint32_t xe = get_arg_val<uint32_t>(3);
+                    const uint32_t ye = get_arg_val<uint32_t>(4);
+                    noc_async_write_multicast(page, get_noc_multicast_addr(xs, ys, xe, ye, page), COEF_BYTES, K - 1);
+                    noc_async_write_barrier();
+                    noc_semaphore_inc_multicast(
+                        get_noc_multicast_addr(xs, ys, xe, ye, get_semaphore(sem_coef)), 1, K - 1);
+                    noc_async_atomic_barrier();
+                } else {
+                    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_coef)), 1);
+                    present(cb_coef2, 1);
+                }
+            }
         }
         if constexpr (stop_after == 0) {
             if (is_root) {
-                cb_reserve_back(cb_xchg2, 1);
+                cb_reserve_back(cb_xchg2, stat_pages);
                 noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_stat)), K);
-                cb_push_back(cb_xchg2, 1);
+                cb_push_back(cb_xchg2, stat_pages);
             }
         }
     }
@@ -142,15 +175,25 @@ void kernel_main() {
             cb_wait_front(cb_part, 1);
             const uint32_t src = get_read_ptr(cb_part) + PART_OFFSET;
             const uint32_t dst = get_write_ptr(cb_xchg) + index * PART_BYTES;  // same address on every site core
-            for (uint32_t c = 0; c < K; ++c) {
-                noc_async_write(
-                    src, get_noc_addr(get_arg_val<uint32_t>(3 + 2 * c), get_arg_val<uint32_t>(4 + 2 * c), dst), PART_BYTES);
-            }
-            noc_async_write_barrier();
             const uint32_t sem = get_semaphore(sem_part);
-            for (uint32_t c = 0; c < K; ++c) {
-                noc_semaphore_inc(
-                    get_noc_addr(get_arg_val<uint32_t>(3 + 2 * c), get_arg_val<uint32_t>(4 + 2 * c), sem), 1);
+            if constexpr (root_exchange) {
+                const uint32_t rx = get_arg_val<uint32_t>(1);
+                const uint32_t ry = get_arg_val<uint32_t>(2);
+                noc_async_write(src, get_noc_addr(rx, ry, dst), PART_BYTES);
+                noc_async_write_barrier();
+                noc_semaphore_inc(get_noc_addr(rx, ry, sem), 1);
+            } else {
+                for (uint32_t c = 0; c < K; ++c) {
+                    noc_async_write(
+                        src,
+                        get_noc_addr(get_arg_val<uint32_t>(3 + 2 * c), get_arg_val<uint32_t>(4 + 2 * c), dst),
+                        PART_BYTES);
+                }
+                noc_async_write_barrier();
+                for (uint32_t c = 0; c < K; ++c) {
+                    noc_semaphore_inc(
+                        get_noc_addr(get_arg_val<uint32_t>(3 + 2 * c), get_arg_val<uint32_t>(4 + 2 * c), sem), 1);
+                }
             }
             noc_async_atomic_barrier();
             cb_pop_front(cb_part, 1);
@@ -360,20 +403,35 @@ void kernel_main() {
 
     if constexpr (do_pre && (stop_after == 0 || stop_after >= 3)) {
         // ---- the K partials -> coefficients (DEST slot 6, and the state tensor for the next post-mix)
-        cb_wait_front(cb_xchg, xchg_pages);
-        tile_regs_acquire();
-        copy_from(cb_xchg);
-        for (uint32_t i = 0; i < xchg_pages; ++i) {
-            copy_tile(cb_xchg, i, i);
+        if (!root_exchange || is_root) {
+            cb_wait_front(cb_xchg, xchg_pages);
+            tile_regs_acquire();
+            copy_from(cb_xchg);
+            for (uint32_t i = 0; i < xchg_pages; ++i) {
+                copy_tile(cb_xchg, i, i);
+            }
+            MATH((ckernel::sfpu::sqrt_init<false>()));
+            IHC_SFPU(ihc::param_norm<K>);
+            MATH((ckernel::sfpu::sfpu_reciprocal_init<false>()));
+            IHC_SFPU(ihc::param_sigmoid);
+            IHC_SFPU(ihc::param_broadcast);
+            if constexpr (root_exchange) {
+                IHC_SFPU(ihc::zero_y2);
+            }
+            tile_regs_commit();
+            pack_page(6, cb_coef_out);
+            cb_pop_front(cb_xchg, xchg_pages);
+        } else {
+            // the coefficient page the root core multicast into this core's state tensor
+            cb_wait_front(cb_coef2, 1);
+            tile_regs_acquire();
+            copy_from(cb_coef2);
+            copy_tile(cb_coef2, 0, 6);
+            tile_regs_commit();
+            tile_regs_wait();
+            IHC_RELEASE();
+            cb_pop_front(cb_coef2, 1);
         }
-        MATH((ckernel::sfpu::sqrt_init<false>()));
-        IHC_SFPU(ihc::param_norm<K>);
-        MATH((ckernel::sfpu::sfpu_reciprocal_init<false>()));
-        IHC_SFPU(ihc::param_sigmoid);
-        IHC_SFPU(ihc::param_broadcast);
-        tile_regs_commit();
-        pack_page(6, cb_coef_out);
-        cb_pop_front(cb_xchg, xchg_pages);
     }
 
     if constexpr (do_pre && (stop_after == 0 || stop_after >= 4)) {
@@ -401,15 +459,17 @@ void kernel_main() {
         tile_regs_commit();
         pack_page(5, cb_part);
         if (is_root) {
-            cb_wait_front(cb_xchg2, 1);
+            cb_wait_front(cb_xchg2, stat_pages);
             tile_regs_acquire();
             copy_from(cb_xchg2);
-            copy_tile(cb_xchg2, 0, 0);
+            for (uint32_t i = 0; i < stat_pages; ++i) {
+                copy_tile(cb_xchg2, i, i);
+            }
             MATH((ckernel::sfpu::sqrt_init<false>()));
             IHC_SFPU(ihc::stat_cells<K>);
             tile_regs_commit();
-            pack_page(1, cb_stat);
-            cb_pop_front(cb_xchg2, 1);
+            pack_page(root_exchange ? 4 : 1, cb_stat);  // ihc::STAT_SLOT
+            cb_pop_front(cb_xchg2, stat_pages);
         }
     }
     if constexpr (do_pre && debug) {

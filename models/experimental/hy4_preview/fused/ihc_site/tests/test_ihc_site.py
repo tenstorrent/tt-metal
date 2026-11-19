@@ -533,16 +533,12 @@ def test_layers(device, T):
 # ---------------------------------------------------------------------------------------------
 # Traced latency next to the ttnn form of the same stages
 # ---------------------------------------------------------------------------------------------
-@pytest.mark.parametrize("K", [2, 4, 8, 16], ids=lambda k: f"K{k}")
-def test_latency(device, K):
-    """Each program as a traced replay (20 back to back, one synchronize), and the pre program cut after each of
-    its stages for the breakdown. PERF.md 3.2, ttnn form on the 8x4 mesh, 8 rows, traced: pre-mix 0.303 ms,
-    norm 0.097 ms, post-mix 0.086 ms."""
+def _latency(device, K, root_exchange, label):
     cfg = IHCConfig()
     T = 8
     fn, base, scale = _random_params(cfg, 0.01, seed=3)
     x, f = _inputs(cfg, T, seed=0)
-    site = IhcSite(device, cfg, num_cores=K, lanes=_lanes(device))
+    site = IhcSite(device, cfg, num_cores=K, lanes=_lanes(device), root_exchange=root_exchange)
     params = site.site_params(fn, base, scale)
     d_x = site.streams_to_device(x)
     d_f = site.rows_to_device(f * 1e-3)  # small, so the replayed post-mixes keep the streams finite
@@ -559,7 +555,7 @@ def test_latency(device, K):
     }
     # Experiment: the 4 streams pages of a batch in one unpacker run. Its own site object (its own coefficient
     # state), on the same tensors; checked bit for bit against the default path before it is timed.
-    fast = IhcSite(device, cfg, num_cores=K, lanes=_lanes(device), block_unpack=True)
+    fast = IhcSite(device, cfg, num_cores=K, lanes=_lanes(device), block_unpack=True, root_exchange=root_exchange)
     fast_programs = {
         "pre (block unpack)": lambda: fast.pre(d_x, params, d_y),
         "post (block unpack)": lambda: fast.post(d_x, d_f),
@@ -570,12 +566,12 @@ def test_latency(device, K):
             run()
         return
     idle = tracing.idle_sync_ms(device)
-    logger.info(f"HY4_IHC_SITE latency K{K}: idle synchronize {1e3 * idle:.1f} us")
+    logger.info(f"HY4_IHC_SITE latency {label}: idle synchronize {1e3 * idle:.1f} us")
 
     def timed(name, run):
         t = tracing.traced_ms(device, run)
         logger.info(
-            f"HY4_IHC_SITE latency K{K} {name}: {1e3 * t['replay_ms']:.1f} us per replay "
+            f"HY4_IHC_SITE latency {label} {name}: {1e3 * t['replay_ms']:.1f} us per replay "
             f"(rounds {[round(1e3 * v, 1) for v in t['rounds_ms']]})"
         )
 
@@ -597,12 +593,20 @@ def test_latency(device, K):
     x_b = fast.streams_to_torch(d_xb)
     same_fused = torch.equal(y_a, y_b) and torch.equal(x_a, x_b)
     logger.info(
-        f"HY4_IHC_SITE latency K{K} block unpack bit-equal to the default path: pre {same_pre}, post_pre {same_fused} "
+        f"HY4_IHC_SITE latency {label} block unpack bit-equal to the default path: pre {same_pre}, post_pre {same_fused} "
         f"(max_abs y {(y_a - y_b).abs().max():.3e}, streams {(x_a - x_b).abs().max():.3e})"
     )
     ttnn.deallocate(d_xb)
     for name, run in fast_programs.items():
         timed(name + ("" if same_pre and same_fused else " [WRONG RESULTS]"), run)
+
+
+@pytest.mark.parametrize("K", [2, 4, 8, 16], ids=lambda k: f"K{k}")
+def test_latency(device, K):
+    """Each program as a traced replay (20 back to back, one synchronize), and the pre program cut after each of
+    its stages for the breakdown. PERF.md 3.2, ttnn form on the 8x4 mesh, 8 rows, traced: pre-mix 0.303 ms,
+    norm 0.097 ms, post-mix 0.086 ms."""
+    _latency(device, K, False, f"K{K}")
 
 
 def test_latency_ttnn_form(device):
@@ -625,3 +629,57 @@ def test_latency_ttnn_form(device):
     for name, run in stages.items():
         t = tracing.traced_ms(device, run)
         logger.info(f"HY4_IHC_SITE latency ttnn form {name}: {1e3 * t['replay_ms']:.1f} us per replay")
+
+
+# ---------------------------------------------------------------------------------------------
+# The root exchange (more than 16 cores): partials to the root core, coefficients back by one multicast.
+# These cases run after everything above (tests/conftest.py): they are the only ones with a NoC multicast.
+# ---------------------------------------------------------------------------------------------
+ROOT_SHAPES = [(256, 1), (256, 2), (C_HY4, 8), (C_HY4, 24), (C_HY4, 48)]
+
+
+@pytest.mark.parametrize("C, K", ROOT_SHAPES, ids=[f"C{c}-K{k}" for c, k in ROOT_SHAPES])
+def test_root_exchange(device, C, K):
+    """pre, then post + pre, with the root exchange, 8 rows, random weights, against the reference."""
+    cfg = IHCConfig(dim=C)
+    T = 8
+    fn_a, base_a, scale_a = _random_params(cfg, 0.01 if C == C_HY4 else 1.0, seed=11)
+    fn_b, base_b, scale_b = _random_params(cfg, 0.01 if C == C_HY4 else 1.0, seed=12)
+    x, f = _inputs(cfg, T, seed=6)
+    site = IhcSite(device, cfg, num_cores=K, lanes=_lanes(device), root_exchange=True)
+    params_a = site.site_params(fn_a, base_a, scale_a)
+    params_b = site.site_params(fn_b, base_b, scale_b)
+    d_x = site.streams_to_device(x)
+    d_y = site.pre(d_x, params_a, debug=True)
+    if MOCK:
+        site.post_pre(d_x, site.rows_to_device(f), params_b, debug=True)
+        return
+    chk = Checks(f"root exchange C{C} K{K}")
+    r_y, r_pre, r_post_a, r_stat = golden_pre(cfg, fn_a, base_a, scale_a, x)
+    y, stat = site.rows_to_torch(d_y, T), site.stat_to_torch(T)
+    pre, post = site.coef_to_torch(T)
+    _debug_report(f"{chk.tag} pre", site, cfg, fn_a, x, T)
+    chk.pcc("pre: y vs ref", r_y, y)
+    chk.true("pre: coefficients within 2e-3 of the reference", max((pre - r_pre).abs().max().item(), (post - r_post_a).abs().max().item()) < 2e-3)
+    chk.rel("pre: 1/rms(y) vs own y", torch.rsqrt(y.double().pow(2).mean(-1) + cfg.norm_eps), stat, STAT_BOUND)
+    same = all(
+        torch.equal(c_pre, pre) and torch.equal(c_post, post) for c_pre, c_post in map(lambda k: site.coef_to_torch(T, k), range(1, K))
+    )
+    chk.true("pre: every core holds the root's coefficients", same)
+    d_y = site.post_pre(d_x, site.rows_to_device(f), params_b, debug=True)
+    r_x = golden_post(cfg, x, f, r_post_a)
+    r_y, r_pre, r_post, r_stat = golden_pre(cfg, fn_b, base_b, scale_b, r_x)
+    out, y, stat = site.streams_to_torch(d_x, T), site.rows_to_torch(d_y, T), site.stat_to_torch(T)
+    pre, post = site.coef_to_torch(T)
+    _debug_report(f"{chk.tag} post_pre", site, cfg, fn_b, out, T)
+    chk.pcc("post_pre: streams vs ref", r_x, out)
+    chk.pcc("post_pre: y vs ref", r_y, y)
+    chk.true("post_pre: coefficients within 2e-3 of the reference", max((pre - r_pre).abs().max().item(), (post - r_post).abs().max().item()) < 2e-3)
+    chk.rel("post_pre: 1/rms(y) vs ref", r_stat, stat, 5e-3)
+    chk.rel("post_pre: 1/rms(y) vs own y", torch.rsqrt(y.double().pow(2).mean(-1) + cfg.norm_eps), stat, STAT_BOUND)
+    chk.done()
+
+
+@pytest.mark.parametrize("K", [8, 16, 24, 48], ids=lambda k: f"K{k}")
+def test_latency_root_exchange(device, K):
+    _latency(device, K, True, f"K{K} root exchange")

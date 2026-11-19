@@ -47,7 +47,7 @@ class HostSite(IhcSite):
     """IhcSite with torch page matrices for tensors and this module for programs."""
 
     def __init__(self, device=None, cfg: IHCConfig = None, num_cores=8, origin=(0, 0), y_dtype=ttnn.float32,
-                 f_dtype=ttnn.float32, lanes=None, block_unpack=False, rotate=1):
+                 f_dtype=ttnn.float32, lanes=None, block_unpack=False, root_exchange=None, rotate=1):
         self.device = None
         self.cfg = cfg or IHCConfig()
         self.C, self.K = self.cfg.dim, num_cores
@@ -56,6 +56,7 @@ class HostSite(IhcSite):
         self.py = self.px // 4
         self.y_dtype, self.f_dtype = y_dtype, f_dtype
         self.lanes = lanes or layout.SFPU_LANES
+        self.root_exchange = num_cores > 16 if root_exchange is None else root_exchange
         self.rotate = rotate  # lane l of a rotated register holds lane (l + rotate) % 8
         self.coef = self._pages(torch.zeros(32, 32 * num_cores), ttnn.float32)
         self.stat = self._pages(torch.zeros(32, 32 * num_cores), ttnn.float32)
@@ -122,6 +123,9 @@ class HostSite(IhcSite):
             for core in range(K):
                 self._set(scratch[core], 24 + g, mix.float())
                 self._set(scratch[core], 26 + g, gg)
+            if self.root_exchange:
+                self._set(coef, 16 + g, mix.float())
+                self._set(coef, 18 + g, gg)
             for o in range(8):
                 v = (gg.double() * self._get(const, layout.CONST_LANE + o)).sum(1, keepdim=True).expand(4, 8)
                 self._set(coef, 2 * o + g, v.float())

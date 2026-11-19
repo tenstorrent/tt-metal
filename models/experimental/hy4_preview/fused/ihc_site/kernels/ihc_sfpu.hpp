@@ -45,8 +45,11 @@ constexpr int U_D = U_SCR;                   // face 0: the projection, [16, 16]
 constexpr int U_PART = U_SCR + FACE;         // face 1 rows 0..7: mixes g0, ss g0, mixes g1, ss g1 (sent to every core)
 constexpr int U_ACCS = U_SCR + 2 * FACE;     // + g: lane sums of the streams' squares
 constexpr int U_ACCY = U_SCR + 2 * FACE + 2; // + g: lane sums of y^2 (face 2 rows 4..7, sent to the root core)
-constexpr int U_MIX = U_SCR + 3 * FACE;      // + g: the normalised mixes
-constexpr int U_G = U_SCR + 3 * FACE + 2;    // + g: pre | post, lane o = output o
+// With the root exchange (ihc_site.cpp) the root core receives up to 6 exchange pages into slots 0..5, so what it
+// derives from them lives outside the scratch slot: in the free half of the coefficient slot.
+constexpr bool ROOT_EXCHANGE = get_named_compile_time_arg_val("root_exchange") == 1;
+constexpr int U_MIX = ROOT_EXCHANGE ? U_COEF + 2 * FACE : U_SCR + 3 * FACE;  // + g: the normalised mixes
+constexpr int U_G = U_MIX + 2;                                               // + g: pre | post, lane o = output o
 
 // constant page (layout.py CONST_*)
 constexpr int U_SCALE = U_CONST + 0;
@@ -58,8 +61,10 @@ constexpr int U_INV_N = U_CONST + 5;
 constexpr int U_INV_C = U_CONST + 6;
 constexpr int U_LANE = U_CONST + 8;
 
-// statistic page (slot 1 while the root core builds it): 1 / RMS(y) of token rows 4 g .. at unit 2 g, all lanes
-constexpr int U_STAT = 1 * SLOT;
+// statistic page while the root core builds it (slot 1; slot 4 with the root exchange, whose sums of y^2 can fill
+// slots 0..2): 1 / RMS(y) of token rows 4 g .. at unit 2 g, all lanes
+constexpr int STAT_SLOT = ROOT_EXCHANGE ? 4 : 1;
+constexpr int U_STAT = STAT_SLOT * SLOT;
 
 // unit of token-row group g, column half h, lane set p inside a face
 constexpr int cell(int g, int h, int p) { return 2 * (2 * h + g) + p; }
@@ -89,6 +94,13 @@ inline void zero_state() {
     }
     sfpi::dst_reg[U_ACCS + 0] = z;
     sfpi::dst_reg[U_ACCS + 1] = z;
+    sfpi::dst_reg[U_ACCY + 0] = z;
+    sfpi::dst_reg[U_ACCY + 1] = z;
+}
+
+// The running sums of y^2 alone (root exchange: an exchange page may have passed through the scratch slot).
+inline void zero_y2() {
+    sfpi::vFloat z = 0.0f;
     sfpi::dst_reg[U_ACCY + 0] = z;
     sfpi::dst_reg[U_ACCY + 1] = z;
 }
@@ -217,7 +229,7 @@ inline void param_norm() {
     for (int g = 0; g < 2; g++) {
         sfpi::vFloat m = sfpi::dst_reg[2 * g];
         sfpi::vFloat s = sfpi::dst_reg[2 * g + 1];
-#pragma GCC unroll 16
+#pragma GCC unroll 64
         for (int k = 1; k < K; k++) {
             sfpi::vFloat a = sfpi::dst_reg[4 * k + 2 * g];
             m = m + a;
@@ -269,7 +281,7 @@ inline void stat_cells() {
 #pragma GCC unroll 2
     for (int g = 0; g < 2; g++) {
         sfpi::vFloat s = sfpi::dst_reg[g];
-#pragma GCC unroll 16
+#pragma GCC unroll 64
         for (int k = 1; k < K; k++) {
             sfpi::vFloat b = sfpi::dst_reg[2 * k + g];
             s = s + b;

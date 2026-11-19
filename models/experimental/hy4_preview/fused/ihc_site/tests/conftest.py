@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Run the site's cases smallest first (RULES.md "Running"): the SFPU probe, the 256-wide cases on 1 and 2 cores,
-the Hy4 width on 2, 8 and 16 cores, the layer chain, and the latency cases last. A case that is numerically off
+the Hy4 width on 2, 8 and 16 cores, the layer chain, the latency cases, and after all of them the root-exchange
+cases (the only ones with a NoC multicast). A case that is numerically off
 does not stop the run (every case logs all its numbers and fails at its end); a device operation that times out
 does: the board is then unusable and every further case would only wait for its own timeout."""
 
@@ -11,6 +12,9 @@ import pytest
 
 def _size(item) -> int:
     name = item.name
+    if "root_exchange" in name:
+        # the only cases with a NoC multicast: after every other case, their latency last of all
+        return 30 if name.startswith("test_latency") else 20 + ("C256" not in name)
     if name.startswith("test_probe"):
         return 0
     if name.startswith("test_latency"):
