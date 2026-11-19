@@ -43,6 +43,7 @@ SEM_READY, SEM_DATA, SEM_MERGE = 0, 1, 2  # SEM_MERGE .. SEM_MERGE + 2: one per 
 TINY_ROWS = 8
 # Columns of the [8, 32] max/sum tile the flash-attention LLKs pack (row = head).
 MS_MAX_COL, MS_SUM_COL = 0, 1
+STATUS_MAGIC = float(struct.unpack("<f", struct.pack("<I", 0x4D4B << 16))[0])  # the bf16 0x4D4B a root core writes
 
 
 def core_set(cores) -> ttnn.CoreRangeSet:
@@ -368,8 +369,9 @@ class SparseMla:
 
     def pages_to_partials(self, pages: torch.Tensor):
         """The out tensor [1, 1, users * head_groups, out_page_values] -> (O [users, heads, latent],
-        m [users, heads], s [users, heads], status [users, head_groups, 4] int32). ``self.last_ms`` keeps the raw
-        max/sum tiles [users, head_groups, 8, 32]."""
+        m [users, heads], s [users, heads], status [users, head_groups, 4]: STATUS_MAGIC, wait flags (0 = no wait
+        expired on the core), receive slots published, partials sent). ``self.last_ms`` keeps the raw max/sum
+        tiles [users, head_groups, 8, 32]."""
         cfg = self.cfg
         pages = pages.reshape(cfg.users * cfg.head_groups, self.out_page_values).to(torch.bfloat16)
         tile = TINY_ROWS * TILE
@@ -380,7 +382,7 @@ class SparseMla:
             raw.append(ms.float())
             m.append(ms[:, MS_MAX_COL])
             s.append(ms[:, MS_SUM_COL])
-            status.append(page[(cfg.vdht + 1) * tile :].contiguous().view(torch.int32)[:4])
+            status.append(page[(cfg.vdht + 1) * tile :][:4].float())
         shape = (cfg.users, cfg.heads)
         self.last_ms = torch.stack(raw).reshape(cfg.users, cfg.head_groups, TINY_ROWS, TILE)
         return (

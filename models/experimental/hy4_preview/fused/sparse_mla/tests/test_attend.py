@@ -17,7 +17,7 @@ from loguru import logger
 
 import ttnn
 from models.experimental.hy4_preview.fused.sparse_mla import layout as lo
-from models.experimental.hy4_preview.fused.sparse_mla.op import SparseMla
+from models.experimental.hy4_preview.fused.sparse_mla.op import STATUS_MAGIC, SparseMla
 from models.experimental.hy4_preview.fused.sparse_mla.tests import harness as hs
 from models.experimental.hy4_preview.tests.common import pcc
 
@@ -56,8 +56,9 @@ def run_attend(device, cfg, kv, rows, lists, q_lat, layer, fidelity, op=None):
 def check_partials(cfg, got, rows, lists, q_lat, sink, layer, tag, floor, op=None):
     o, m, s, status = got
     first_user = next((u for u, ids in enumerate(lists) if ids.numel()), None)
-    assert (status[:, :, 0] == 0x4D4B3353).all(), f"{tag}: a root core did not write its status page"
+    assert (status[:, :, 0] == STATUS_MAGIC).all(), f"{tag}: a root core did not write its status page"
     assert (status[:, :, 1] == 0).all(), f"{tag}: a wait expired on a core: {status[:, :, 1].tolist()}"
+    assert (status[:, :, 2] == 3 * cfg.users).all(), f"{tag}: receive slots published {status[:, :, 2].tolist()}"
     worst = {"o": 1.0, "ctx": 1.0}
     for u, ids in enumerate(lists):
         sel_rows = rows[cfg.slot(u, layer)][ids].float()

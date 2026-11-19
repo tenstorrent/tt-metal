@@ -20,6 +20,21 @@
 
 #include "sm_dm.hpp"
 
+constexpr uint16_t STATUS_MAGIC_BF16 = 0x4D4B;
+
+// The BF16 encoding of a small unsigned integer (exact below 256).
+inline uint16_t bf16_of(uint32_t n) {
+    if (n == 0) {
+        return 0;
+    }
+    uint32_t p = 0;
+    while ((n >> (p + 1)) != 0) {
+        ++p;
+    }
+    const uint32_t mantissa = p <= 7 ? (n << (7 - p)) : (n >> (p - 7));
+    return static_cast<uint16_t>(((127 + p) << 7) | (mantissa & 0x7F));
+}
+
 void kernel_main() {
     constexpr uint32_t cb_q = get_named_compile_time_arg_val("cb_q");
     constexpr uint32_t cb_mask = get_named_compile_time_arg_val("cb_mask");
@@ -206,11 +221,13 @@ void kernel_main() {
         }
     }
     if (has_root) {
-        scratch[0] = 0x4D4B3353;  // status page: magic, flags, progress
-        scratch[1] = status;
-        scratch[2] = recv_k;
-        scratch[3] = send_i | (n_send << 8) | ((final_done ? 1u : 0u) << 16);
-        noc_async_write(reinterpret_cast<uint32_t>(scratch), out.get_noc_addr(out_page, o_bytes + ms_bytes), 16);
+        // status page, four BF16 values: magic, wait flags (0 = no wait expired), receive slots published, sends
+        volatile tt_l1_ptr uint16_t* page = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scratch);
+        page[0] = STATUS_MAGIC_BF16;
+        page[1] = bf16_of(status);
+        page[2] = bf16_of(recv_k);
+        page[3] = bf16_of(send_i);
+        noc_async_write(reinterpret_cast<uint32_t>(scratch), out.get_noc_addr(out_page, o_bytes + ms_bytes), 8);
     }
     noc_async_write_barrier();
     noc_async_atomic_barrier();
