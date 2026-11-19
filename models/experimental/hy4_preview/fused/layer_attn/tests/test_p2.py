@@ -1,0 +1,278 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Program P2 of the attention half (fused/layer_attn/program.py) run alone: the sparse attention from the query
+landings, the merge X4 (column stage, row stage, sink), the post group and the reduce X5, for 8 token rows.
+
+    HY4_MOCK=1 run_in_ktree.sh mk8a_p2_mock <this file> -k mock
+    TT_METAL_OPERATION_TIMEOUT_SECONDS=15 run_in_ktree.sh mk8a_p2_attn <this file> -x -k "rung and attn_solo"
+    ... -k "rung and solo", then (each after a note to the lead) "rung and pair_col", "pair_row", "galaxy"
+
+What P1 would have left is written by the host: the absorbed queries of all 64 heads on the 8 landing cores with
+their arrival counts, and each chip's gate in its pre hub. Random projection weights, a packed KV storage built
+with the prefill stack's own pack ops (the same rows and the same selection on every chip: the merge over chips is
+then a merge of equal partials, which is still a merge), a random sink.
+Checked (every number is logged; lines start with HY4_MK8A):
+  words      nothing left in any status word or counter; sparse_mla's status pages and the post group's clean
+  partials   every attention core's final partial (O, max, sum) against the torch partial of the same rows
+             (sparse_mla layout.partial), and bit-equal to what it wrote to the out tensor
+  ctx        the chip's 2 heads against the log-sum-exp merge (layout.merge) of the DEVICE partials of every chip
+             that lands on it, and of the sink
+  post       the chip's partial of the sublayer output against exact arithmetic on its stored weights for the
+             device's ctx and the gate
+  F          against the host model of the two-stage sum of the chips' partials (bit-equal)
+"""
+
+import os
+import statistics
+
+import pytest
+import torch
+from loguru import logger
+
+import ttnn
+from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheGeometry, reconstruct_scaled_fp8_kv_cache
+from models.experimental.hy4_preview.fused.collective.collective import to_bf16
+from models.experimental.hy4_preview.fused.layer_attn import program as A
+from models.experimental.hy4_preview.fused.layer_attn.tests.test_p1 import ALL, CYCLE_NS, cb_report, gain, galaxy, rel_rms, site_params, stored_share, us
+from models.experimental.hy4_preview.fused.projections import layout as L
+from models.experimental.hy4_preview.fused.projections.tests.harness import random_reference
+from models.experimental.hy4_preview.fused.sparse_mla import layout as SL
+from models.experimental.hy4_preview.fused.sparse_mla.op import STATUS_MAGIC
+from models.experimental.hy4_preview.fused.sparse_mla.tests import harness as hs
+from models.experimental.hy4_preview.tests.common import hy4_tensors, pcc
+
+RUNGS = {
+    "attn_solo": ([(0, 0)], "attention"),
+    "solo": ([(0, 0)], "all"),
+    "pair_col": ([(0, 0), (1, 0)], "all"),
+    "pair_row": ([(0, 0), (0, 1)], "all"),
+    "galaxy": (None, "all"),
+}
+COUNTS = [64, 37, 128, 1, 200, 64, 0, 90]  # selected rows per user on a chip: one, two and no chunk
+FID = os.environ.get("HY4_ATTN_FIDELITY", "recommended")
+
+
+class Case2:
+    def __init__(self, mesh_device, chips=None, seed=0, counts=COUNTS, **kw):
+        self.mesh = mesh_device
+        ref, _, _ = random_reference(seed, False)
+        self.lw = L.layer_weights(ref.weights(), None)
+        self.a = a = A.AttnLayer(mesh_device, chips=chips, fidelity=FID, **kw)
+        a.set_site([site_params(1)], 0, hy4_tensors(["model.layers.1.input_layernorm.weight"])[0])
+        a.set_weights(self.lw)
+        self.cfg = cfg = SL.SparseMlaConfig(rows_per_slot=1024, num_layers=1)
+        latent, rope = hs.random_latents(cfg.users, cfg.rows_per_slot, cfg, seed=3)
+        packed = hs.pack_rows(mesh_device, latent[:, None], rope[:, None])
+        self.kv = ttnn.to_memory_config(packed, hs.kv_memory_config(mesh_device, cfg))
+        ttnn.deallocate(packed)
+        self.lists = [hs.spread_ids(cfg, n, seed=20 + u) for u, n in enumerate(counts)]
+        self.sel = hs.make_selection(mesh_device, cfg, self.lists)
+        g = torch.Generator().manual_seed(7 + seed)
+        self.q_lat = torch.randn(cfg.heads, cfg.users, cfg.width, generator=g).to(torch.bfloat16).float()
+        self.sink = torch.randn(cfg.heads, generator=g)
+        self.gates = {
+            c: torch.sigmoid(torch.randn(L.ROWS, L.HEADS_PER_CHIP * L.V, generator=g)).to(torch.bfloat16).float() for c in ALL
+        }
+        a.set_cache(cfg, self.kv, self.sel, 0, keep_out=True)
+        a.set_sink(self.sink)
+        self.rows = None
+        self._shares = {}
+
+    def stored_rows(self):
+        """The storage's logical rows [slots, R, 576] as chip 0 holds them (every chip holds the same)."""
+        if self.rows is None:
+            physical = ttnn.to_torch(self.kv, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0))
+            geometry = MlaKvCacheGeometry(latent_dim=self.cfg.latent, rope_dim=self.cfg.rope)
+            self.rows = reconstruct_scaled_fp8_kv_cache(physical[: self.cfg.users], geometry)[:, 0].float()
+        return self.rows
+
+    def prefill(self):
+        updates, words = self.a.p2_prefill(self.q_lat, {c: self.gates[c] for c in self.a.topo.chips})
+        self.a.write_arena(updates)
+        self.a.write_words(words)
+
+    def share(self, chip):
+        if chip not in self._shares:
+            self._shares[chip] = stored_share(self.a, self.a.chip_share(self.lw, chip))
+        return self._shares[chip]
+
+
+def two_stage_sum(a, partials):
+    """The host model of the reduce: per mesh row the Float32 sum of the chips' partials in column order, rounded to
+    BFloat16 (ties away from zero), then the same over the rows (fused/layer_mlp/tests/test_mlp_layer.py)."""
+    rows = []
+    for r in a.topo.rows:
+        total = None
+        for c in a.topo.members[r]:
+            total = partials[c].clone() if total is None else total + partials[c]
+        rows.append(to_bf16(total, "away"))
+    total = rows[0].clone()
+    for other in rows[1:]:
+        total = total + other
+    return to_bf16(total, "away")
+
+
+def check_p2(case, stage, label):
+    a, cfg = case.a, case.cfg
+    topo = a.topo
+    failed = []
+    status = a.status()
+    if stage != "all":  # nobody takes the partials' counts: one per merge core, 8 per other head group on the sender
+        for coord in topo.chips:
+            want = {(coord, core, "attn"): {A.W_LOCAL: "0x1"} for core in A.MERGE}
+            want[(coord, A.SENDER, "attn")] = {A.W_CGROUP + g: "0x8" for g in range(8) if g != coord[0]}
+            for key, value in want.items():
+                if status.get(key) == value:
+                    del status[key]
+                else:
+                    failed.append(f"counts at {key}: {status.get(key)} (wanted {value})")
+        a.reset_words()
+    if status:
+        failed.append(f"words not at rest: {status}")
+    rows = case.stored_rows()
+    images = {c: a.read_arena(c) for c in topo.chips}
+    got = {c: a.read_p2(c, images[c]) for c in topo.chips}
+    worst_o, worst_ms = 1.0, 0.0
+    for coord in topo.chips:
+        v = got[coord]
+        o, m, s, st = a.sm.pages_to_partials(ttnn.to_torch(ttnn.get_device_tensors(a.out)[topo.chip(coord)]))
+        if not (st[:, :, 0] == STATUS_MAGIC).all():
+            failed.append(f"chip {coord}: a root core did not write its status page")
+        if not (st[:, :, 1] == 0).all():
+            failed.append(f"chip {coord}: sparse_mla wait flags {st[:, :, 1].tolist()}")
+        if not (torch.equal(o, v["o"]) and torch.equal(m, v["max"]) and torch.equal(s, v["sum"])):
+            failed.append(f"chip {coord}: the partials at the fixed address differ from the out tensor")
+        for u, ids in enumerate(case.lists):
+            ro, rm, rs = SL.partial(case.q_lat[:, u], rows[cfg.slot(u, 0)][ids], cfg)
+            if ids.numel() == 0:
+                if not (torch.equal(v["o"][u], torch.zeros_like(v["o"][u])) and float(v["sum"][u].abs().max()) == 0):
+                    failed.append(f"chip {coord} user {u}: the empty partial is not empty")
+                continue
+            p = pcc(v["o"][u], ro.float())
+            worst_o = min(worst_o, p)
+            worst_ms = max(worst_ms, float((v["max"][u].double() - rm).abs().max()), float(((v["sum"][u].double() - rs).abs() / rs).max()))
+            if p < 0.99:
+                failed.append(f"chip {coord} user {u}: partial O pcc {p:.5f}")
+    logger.info(
+        f"HY4_MK8A {label} partials on {len(topo.chips)} chips: O pcc min {worst_o:.6f} against the torch partial of the "
+        f"same rows, max / sum error at most {worst_ms:.3e}; equal to the out tensor's pages"
+    )
+    if stage != "all":
+        assert not failed, f"{label}: " + "; ".join(failed[:10])
+        return
+    sink = case.a.sink_peer.double() * cfg.scale  # the logit of the BF16 peer the merge cores hold
+    worst = {"ctx": 1.0, "post": 1.0}
+    gains = []
+    partials = {}
+    for coord in topo.chips:
+        r, c = coord
+        v = got[coord]
+        if any(v["status"][1:6]):
+            failed.append(f"chip {coord} post group status {[hex(w) for w in v['status'][:6]]}")
+        srcs_r, srcs_c = a.p2_sources(coord)
+        peers = [(r, c)] + [(g, c) for g in srcs_r]
+        for k in srcs_c:
+            peers += [(r, k)] + [(g, k) for g in a.p2_sources((r, k))[0]]
+        heads = [8 * r + 2 * c, 8 * r + 2 * c + 1]
+        for u in range(cfg.users):
+            parts = [(got[p]["o"][u][heads], got[p]["max"][u][heads], got[p]["sum"][u][heads]) for p in peers]
+            want = SL.merge(parts, sink[heads], cfg)
+            mine = v["ctx"][:, u]
+            if not torch.isfinite(mine).all():
+                failed.append(f"chip {coord} user {u}: ctx is not finite")
+                continue
+            if float(want.abs().max()) == 0:  # no row on any peer: the sink takes everything
+                if float(mine.abs().max()) != 0:
+                    failed.append(f"chip {coord} user {u}: ctx of a user without rows is not zero ({float(mine.abs().max()):.3e})")
+                continue
+            p = pcc(mine, want.float())
+            worst["ctx"] = min(worst["ctx"], p)
+            if p < 0.999:
+                failed.append(f"chip {coord} user {u}: ctx pcc {p:.5f} over {len(peers)} peers")
+        if not torch.equal(v["gate"], case.gates[coord]):
+            failed.append(f"chip {coord}: the gate in the post hub differs from the pre hub's")
+        want, _ = L.post_golden(v["ctx"], v["gate"], case.share(topo.chip(coord)))
+        p = pcc(want, v["out"])
+        worst["post"] = min(worst["post"], p)
+        gains.append(gain(want, v["out"]))
+        if p < 0.999:
+            failed.append(f"chip {coord}: post partial pcc {p:.5f}")
+        partials[coord] = v["out"]
+    f = a.read_root()["f"]
+    model = two_stage_sum(a, partials)
+    wrong = int((model != f).sum())
+    logger.info(
+        f"HY4_MK8A {label} [{FID}]: ctx vs the merge of the device partials pcc min {worst['ctx']:.6f}; post partial vs "
+        f"exact arithmetic on the stored weights pcc min {worst['post']:.6f}, gain {min(gains):.4f} to {max(gains):.4f}; F vs "
+        f"the two-stage sum of the {len(partials)} partials: {wrong} of {f.numel()} elements differ"
+    )
+    if wrong:
+        failed.append(f"F differs from the two-stage sum in {wrong} elements")
+    assert not failed, f"{label}: " + "; ".join(failed[:10])
+
+
+@galaxy
+def test_mock(mesh_device):
+    """Compiles the 32 programs of P2 (and of its attention stage alone) and checks every buffer against L1."""
+    if not A.is_mock():
+        pytest.skip("the mock's compile and size check")
+    case = Case2(mesh_device, timing=bool(os.environ.get("HY4_ATTN_TIMING")))
+    a = case.a
+    logger.info(f"HY4_MK8A p2 mock: L1 address space taken by persistent tensors {a.l1_bytes()} B per core")
+    a.run_p2("attention")
+    a.run_p2()
+    a.run_p1(post=True)
+    cb_report(mesh_device, a, lambda c: a._p2_chip(c, "all"), (("root", (0, 0)), ("head", (1, 0)), ("other", (0, 1))))
+    logger.info("HY4_MK8A p2 mock: P2 and its attention stage compiled")
+
+
+def stage_times(case, label):
+    """Stamps of the last run (HY4L_TIMING builds), per chip on its own clock, us after its kernels started."""
+    a = case.a
+    words = a.t.read_words()
+    five = lambda c, core: [int(v) for v in a.t.core_words(words[c], core)[[8, 9, 10, 11, 15]]]
+    rows = {"local partial on the merge cores (queries, rows, attention)": [], "column partials merged in": [],
+            "row partials merged in": [], "ctx written": [], "post hub: ctx complete": [], "post units released": [],
+            "post partial complete": [], "partial handed to the reduce": []}
+    for c in a.topo.chips:
+        hub = five(c, A.POST_HUB)
+        t0 = hub[0]
+        merges = [five(c, m) for m in A.MERGE]
+        rows["local partial on the merge cores (queries, rows, attention)"].append(max(us(m[1] - m[0]) for m in merges))
+        rows["column partials merged in"].append(max(us(m[2] - m[0]) for m in merges))
+        rows["row partials merged in"].append(max(us(m[3] - m[0]) for m in merges))
+        rows["ctx written"].append(max(us(m[4] - m[0]) for m in merges))
+        for name, i in (("post hub: ctx complete", 1), ("post units released", 2), ("post partial complete", 3), ("partial handed to the reduce", 4)):
+            rows[name].append(us(hub[i] - t0))
+    for name, v in rows.items():
+        logger.info(f"HY4_MK8A {label} stages, us after the chip's kernels started: {name}: min {min(v):.1f} median {statistics.median(v):.1f} max {max(v):.1f}")
+    red = five(a.topo.root, a.t.reduce_cores(a.topo.root)[0])
+    logger.info(
+        f"HY4_MK8A {label} stages, root reduce core (us after its start): stage 1 landed {us(red[1] - red[0]):.1f}, "
+        f"stage 2 landed {us(red[2] - red[0]):.1f}, F written {us(red[3] - red[0]):.1f}"
+    )
+
+
+@galaxy
+@pytest.mark.parametrize("rung", list(RUNGS))
+def test_rung(mesh_device, rung):
+    """P2 alone on one chip (attention stage only, then whole), on two chips, on all 32: its first runs."""
+    chips, stage = RUNGS[rung]
+    timing = bool(os.environ.get("HY4_ATTN_TIMING"))
+    case = Case2(mesh_device, chips=chips, timing=timing)
+    a = case.a
+    case.prefill()
+    ttnn.synchronize_device(mesh_device)
+    a.run_p2(stage)
+    if A.is_mock():
+        return
+    ttnn.synchronize_device(mesh_device)
+    check_p2(case, stage, f"p2 {rung}")
+    if timing and stage == "all":
+        stage_times(case, f"p2 {rung}")
+    # a second step: the same inputs again through the same words, landings and staging
+    case.prefill()
+    a.run_p2(stage)
+    ttnn.synchronize_device(mesh_device)
+    check_p2(case, stage, f"p2 {rung} step 2")
