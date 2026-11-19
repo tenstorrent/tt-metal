@@ -119,10 +119,11 @@ class ScanConfig:
     mode: str = "tree"  # "scores": store the scores | "local": every core's own top-2048 | "tree": the chip's
     fidelity: str = "hifi4"
     blocks_per_pass: int = 8  # key blocks per DEST pass (FP32 full-sync DEST holds 8 tiles)
-    blocks_per_read: int = 16  # key blocks per DRAM read
-    k_depth_reads: int = 2  # DRAM reads the key CB holds
+    blocks_per_read: int = 16  # key blocks per DRAM read (stream_depth > 0: per NOC packet, at most 3)
+    k_depth_reads: int = 2  # DRAM reads the key CB holds (stream_depth 0)
+    stream_depth: int = 0  # 0: one awaited read at a time; N: N packets in flight on their own transaction ids
     reader_noc: int = 1  # NoC the key stream arrives on
-    placement: str = "grid"  # "grid": core (user, bank); "bank_rows": a bank's cores next to its DRAM endpoint
+    placement: str = "grid"  # "grid": core (user, bank); "bank_rows" / "rows": a bank's cores by its DRAM endpoint
     selectors: str = "dram"  # head-sum selector tiles: read from a DRAM tensor | "l1": resident, rewritten in place
     ablate: int = 0  # measurement only: 1 = no key reads from DRAM, 2 = no scoring arithmetic (results are garbage)
 
@@ -132,8 +133,24 @@ class ScanConfig:
         assert 1 <= self.users <= 8
         assert self.stripe_rows % (TILE * BANKS) == 0, "every slot must start on DRAM bank 0"
         assert self.num_chips & (self.num_chips - 1) == 0 and self.chip_block & (self.chip_block - 1) == 0
-        assert self.blocks_per_pass in (1, 2, 4, 8) and self.blocks_per_read % self.blocks_per_pass == 0
+        assert self.blocks_per_pass in (1, 2, 4, 8) and 0 <= self.stream_depth <= 8
+        if self.stream_depth:
+            assert self.blocks_per_read * KEY_BLOCK_BYTES <= 16384, "a packet is one NOC burst (16,384 bytes)"
+        else:
+            assert self.blocks_per_read % self.blocks_per_pass == 0
         assert BANKS * self.chunks_per_bank <= 32, "the fused stamp holds 32 chunk ids per user"
+
+    @property
+    def k_blocks(self) -> int:
+        """Key blocks the key CB holds. A pass of the compute kernel and a packet of the reader must each lie
+        whole inside it, so it is a multiple of both."""
+        if not self.stream_depth:
+            return self.k_depth_reads * self.blocks_per_read
+        import math
+
+        unit = math.lcm(self.blocks_per_read, self.blocks_per_pass)
+        need = self.blocks_per_pass + (self.stream_depth + 1) * self.blocks_per_read
+        return -(-need // unit) * unit
 
     @property
     def bank_rows(self) -> int:
@@ -181,8 +198,22 @@ def bank_row_cores(mesh_device, users: int, noc, coord=(0, 0)):
     return lambda user, bank: table[(user, bank)]
 
 
+def row_cores(mesh_device, users: int, coord=(0, 0)):
+    """core_of for placement "rows": models/demos/gpt_oss/tt/fused_decode/stream.py row_placement, the placement
+    that reaches the chip's DRAM peak there: a bank's readers on the worker row of its NOC0 endpoint, nearest
+    first, a row shared by two banks split at the right bank's worker."""
+    from models.demos.gpt_oss.tt.fused_decode import stream
+
+    placed = stream.row_placement(mesh_device, users)
+    return lambda user, bank: (placed[bank][user].x, placed[bank][user].y)
+
+
 def _core_set(cores):
-    return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(*c), ttnn.CoreCoord(*c)) for c in cores])
+    """The cores as few rectangles as merge() finds: dispatch writes binaries and arguments per core range."""
+    ranges = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(*c), ttnn.CoreCoord(*c)) for c in cores[:1]])
+    for c in cores[1:]:
+        ranges = ranges.merge(ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(*c), ttnn.CoreCoord(*c))]))
+    return ranges
 
 
 def key_memory_config(mesh_device):
@@ -251,7 +282,11 @@ class Scan:
         self.mesh_device, self.cfg, self.keys = mesh_device, cfg, keys
         self.reader_noc = ttnn.NOC.NOC_1 if cfg.reader_noc else ttnn.NOC.NOC_0
         if core_of is None:
-            core_of = scan_core if cfg.placement == "grid" else bank_row_cores(mesh_device, cfg.users, self.reader_noc)
+            core_of = {
+                "grid": lambda: scan_core,
+                "bank_rows": lambda: bank_row_cores(mesh_device, cfg.users, self.reader_noc),
+                "rows": lambda: row_cores(mesh_device, cfg.users),
+            }[cfg.placement]()
         self.slots = list(slots)
         assert len(self.slots) == cfg.users
         shape = tuple(keys.shape)
@@ -343,6 +378,11 @@ class Scan:
         self._write_step()
 
     # program ------------------------------------------------------------------------------------
+    def vc_of(self, user: int, bank: int) -> int:
+        """Response virtual channel of a core's pipelined key stream: spread over the 4 unicast channels so that
+        the streams sharing a row of the grid do not all queue behind one another."""
+        return (bank + user) & 3
+
     def _tree(self, bank: int):
         """(levels at which a survivor lands on ``bank``'s core, the bank it sends its own to or None)."""
         if self.cfg.mode != "tree":
@@ -373,7 +413,7 @@ class Scan:
         on_chip = lambda t: ttnn.get_device_tensors(t)[d]
         keys, qt, sel, step, out = (on_chip(t) for t in (self.keys, self.qt, self.sel, self.step, self.out))
 
-        k_pages = cfg.k_depth_reads * cfg.blocks_per_read * 4
+        k_pages = cfg.k_blocks * 4
         cbs = [
             cb(CB_K, ttnn.bfloat8_b, KEY_TILE_BYTES, k_pages),
             cb(CB_QT, ttnn.bfloat16, BF16_TILE_BYTES, 4),
@@ -396,7 +436,7 @@ class Scan:
         log2 = lambda v: v.bit_length() - 1
         reader_ct = [
             cfg.blocks_per_pass, cfg.blocks_per_read, log2(cfg.chip_block), log2(cfg.num_chips), cfg.stripe_rows,
-            BF16_TILE_BYTES, cfg.ablate, 1 if cfg.selectors == "l1" else 0,
+            BF16_TILE_BYTES, cfg.ablate, 1 if cfg.selectors == "l1" else 0, cfg.stream_depth, cfg.k_blocks,
         ]
         compute_config = ttnn.ComputeConfigDescriptor(
             math_fidelity=FIDELITY[cfg.fidelity], math_approx_mode=False, fp32_dest_acc_en=True, dst_full_sync_en=True
@@ -410,7 +450,7 @@ class Scan:
                 x, y = self.core_of(user, bank)
                 reader_rt[x][y] = [
                     keys.buffer_address(), bank, slot_offset, self.chip_index(coord), user,
-                    step.buffer_address(), qt.buffer_address(), sel.buffer_address(),
+                    step.buffer_address(), qt.buffer_address(), sel.buffer_address(), self.vc_of(user, bank),
                 ]
                 receives, target = self._tree(bank)
                 compute_rt[x][y] = [bank * cfg.chunks_per_bank, receives, 0 if target is None else 1]

@@ -491,6 +491,16 @@ def test_compile_cut_and_ablations(mesh_device, users, rows):
     for mode, ablate in (("scores", 2), ("tree", 1), ("tree", 3)):
         build(mesh_device, users, rows, mode, keys, ablate=ablate).compile()
     build(mesh_device, users, rows, "tree", keys, selectors="l1").compile()
+    for packet, depth in ((3, 4), (2, 6), (1, 8)):
+        scan = build(
+            mesh_device, users, rows, "tree", keys, selectors="l1", stream_depth=depth, blocks_per_read=packet,
+            placement="rows", reader_noc=0,
+        )
+        logger.info(
+            f"HY4_SCAN compile pipelined packet {packet} depth {depth}: key CB {scan.cfg.k_blocks} blocks; user 0 "
+            f"cores {[scan.core_of(0, b) for b in range(isc.BANKS)]} vcs {[scan.vc_of(0, b) for b in range(isc.BANKS)]}"
+        )
+        scan.compile()
     for placement, reader_noc in (("bank_rows", 1), ("bank_rows", 0), ("grid", 0)):
         scan = build(mesh_device, users, rows, "tree", keys, placement=placement, reader_noc=reader_noc)
         logger.info(f"HY4_SCAN compile {placement} noc{reader_noc}: user 0 cores {[scan.core_of(0, b) for b in range(isc.BANKS)]}")
@@ -621,7 +631,7 @@ def test_latency(mesh_device):
             if "_sizes" in entry and f"{users}x{rows}" not in entry["_sizes"]:
                 continue
             overrides = {k: v for k, v in entry.items() if not k.startswith("_")}
-            row = {"users": users, "rows": rows, "key_bytes": key_bytes, "fidelity": FIDELITY, **overrides}
+            row = {"users": users, "rows": rows, "key_bytes": key_bytes, "fidelity": FIDELITY, **OVERRIDES, **overrides}
             tree = None
             for name in entry.get("_variants", variants):
                 mode, ablate = VARIANTS[name]
@@ -633,7 +643,7 @@ def test_latency(mesh_device):
                 row[name + "_rounds_us"] = [round(1e3 * x, 1) for x in t["rounds_ms"]]
                 if name == "all":
                     tree = scan
-            if tree is not None and not overrides:
+            if tree is not None and not overrides and "cut" in os.environ.get("HY4_SCAN_EXTRAS", "cut"):
                 cut = isc.Cut(tree)
                 top = tree.read()
                 cut.set_cuts([isc.cut_by_count(64)] * users)

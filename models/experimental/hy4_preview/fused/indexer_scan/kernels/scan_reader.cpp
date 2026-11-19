@@ -32,6 +32,12 @@ constexpr uint32_t sel_tile_bytes = get_compile_time_arg_val(5);
 // 1: the selector tiles live in an L1 tensor behind cb_sel (zero outside the 32 x 32 multipliers, which are
 // rewritten here every run); 0: they are read from a DRAM tensor.
 constexpr bool selectors_in_l1 = get_compile_time_arg_val(7) != 0;
+// Key stream. 0: one read of `blocks_per_read` blocks at a time, each awaited with the read barrier. N > 0: packets
+// of `blocks_per_read` blocks (one NOC packet each, so at most 3 blocks = 13,056 bytes), up to N in flight, each
+// with its own NOC transaction id and awaited on that id alone, on the response virtual channel the core was given
+// (the pattern of models/demos/gpt_oss/tt/fused_decode/kernels/stream_down_reader.cpp).
+constexpr uint32_t stream_depth = get_compile_time_arg_val(8);
+constexpr uint32_t k_capacity_blocks = get_compile_time_arg_val(9);  // key blocks cb_k holds
 // Measurement only: push the key pages without reading them from DRAM.
 constexpr bool skip_key_reads = (get_compile_time_arg_val(6) & 1) != 0;
 
@@ -53,6 +59,7 @@ void kernel_main() {
     const uint32_t step_addr = get_arg_val<uint32_t>(5);
     const uint32_t qt_addr = get_arg_val<uint32_t>(6);
     const uint32_t sel_addr = get_arg_val<uint32_t>(7);
+    const uint32_t stream_vc = get_arg_val<uint32_t>(8);  // response virtual channel of the pipelined key stream
 
     // The user's step page: context length, score centre, head multipliers (a device tensor, so a trace follows).
     cb_reserve_back(cb_meta, 1);
@@ -91,11 +98,66 @@ void kernel_main() {
     // The query, the selectors when they come from DRAM, and the first key blocks: issued now, awaited after the
     // tiles below are built. The compute kernel takes `blocks_per_pass` blocks at a time, so the last pass is
     // padded with pages that are pushed and never read from DRAM; their scores are never used.
+    const uint32_t padded_blocks = (num_blocks + blocks_per_pass - 1) / blocks_per_pass * blocks_per_pass;
+    const uint64_t bank_base = get_noc_addr_from_bank_id<true>(bank, key_addr + slot_offset);
+    // state of the pipelined stream (stream_depth > 0), in blocks and packets
+    const uint32_t k_base = get_write_ptr(cb_k);
+    const uint32_t k_end = k_base + k_capacity_blocks * key_block_bytes;
+    uint32_t k_write = k_base;
+    uint32_t issued = 0, landed = 0, issued_packets = 0, landed_packets = 0, state_bytes = 0;
+    constexpr uint32_t depth = stream_depth ? stream_depth : 1;
+    uint32_t packet_blocks[depth];
+    // Issue the next packet if a transaction id and room in cb_k are free. Room is asked for without blocking
+    // while packets are in flight: they have to be pushed before the compute kernel can free anything.
+    auto issue_packet = [&]() -> bool {
+        if (issued == padded_blocks || issued_packets - landed_packets == depth) {
+            return false;
+        }
+        const uint32_t blocks = min_u32(blocks_per_read, padded_blocks - issued);
+        if (!cb_pages_reservable_at_back(cb_k, (issued - landed + blocks) * key_block_tiles)) {
+            if (issued_packets != landed_packets) {
+                return false;
+            }
+            cb_reserve_back(cb_k, blocks * key_block_tiles);
+        }
+        const uint32_t read = issued < num_blocks ? min_u32(blocks, num_blocks - issued) : 0;
+        const uint32_t slot = issued_packets % depth;
+        if (read && !skip_key_reads) {
+            if (read * key_block_bytes != state_bytes) {
+                state_bytes = read * key_block_bytes;
+                noc_async_read_one_packet_set_state<true>(bank_base, state_bytes, stream_vc);
+            }
+            noc_async_read_set_trid(slot + 1);
+            noc_async_read_one_packet_with_state_with_trid(
+                static_cast<uint32_t>(bank_base), issued * key_block_bytes, k_write, slot + 1);
+        }
+        packet_blocks[slot] = blocks;
+        k_write += blocks * key_block_bytes;
+        if (k_write >= k_end) {
+            k_write = k_base;
+        }
+        issued += blocks;
+        issued_packets += 1;
+        return true;
+    };
+    auto land_packet = [&]() {
+        const uint32_t slot = landed_packets % depth;
+        noc_async_read_barrier_with_trid(slot + 1);
+        cb_push_back(cb_k, packet_blocks[slot] * key_block_tiles);
+        landed += packet_blocks[slot];
+        landed_packets += 1;
+    };
+
+    constexpr uint32_t side_trid = 0xD;  // the query's reads: awaited on their own while key packets are in flight
     uint32_t bank_address = key_addr + slot_offset;
     uint32_t left = num_blocks;
-    uint32_t padded_left = (num_blocks + blocks_per_pass - 1) / blocks_per_pass * blocks_per_pass;
+    uint32_t padded_left = padded_blocks;
     uint32_t first_pushed = 0;
     if (num_blocks) {
+        if constexpr (stream_depth > 0) {
+            reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
+            noc_async_read_set_trid(side_trid);
+        }
         cb_reserve_back(cb_qt, key_block_tiles);
         const uint32_t qt_ptr = get_write_ptr(cb_qt);
         for (uint32_t t = 0; t < key_block_tiles; ++t) {
@@ -114,16 +176,22 @@ void kernel_main() {
                     sel_tile_bytes);
             }
         }
-        first_pushed = min_u32(blocks_per_read, padded_left);
-        const uint32_t read = min_u32(first_pushed, left);
-        cb_reserve_back(cb_k, first_pushed * key_block_tiles);
-        if constexpr (!skip_key_reads) {
-            noc_async_read(
-                get_noc_addr_from_bank_id<true>(bank, bank_address), get_write_ptr(cb_k), read * key_block_bytes);
+        if constexpr (stream_depth > 0) {
+            // the stateful packet reads own the read command buffer from here on: no other read is issued
+            while (issue_packet()) {
+            }
+        } else {
+            first_pushed = min_u32(blocks_per_read, padded_left);
+            const uint32_t read = min_u32(first_pushed, left);
+            cb_reserve_back(cb_k, first_pushed * key_block_tiles);
+            if constexpr (!skip_key_reads) {
+                noc_async_read(
+                    get_noc_addr_from_bank_id<true>(bank, bank_address), get_write_ptr(cb_k), read * key_block_bytes);
+            }
+            bank_address += read * key_block_bytes;
+            left -= read;
+            padded_left -= first_pushed;
         }
-        bank_address += read * key_block_bytes;
-        left -= read;
-        padded_left -= first_pushed;
 
         if constexpr (selectors_in_l1) {
             // Selector tile c holds the 32 multipliers in column c (row = head) and zeros elsewhere; the zeros
@@ -189,10 +257,16 @@ void kernel_main() {
     }
 
     if (num_blocks) {
-        noc_async_read_barrier();
+        if constexpr (stream_depth > 0) {
+            noc_async_read_barrier_with_trid(side_trid);
+        } else {
+            noc_async_read_barrier();
+        }
         cb_push_back(cb_qt, key_block_tiles);
         cb_push_back(cb_sel, 32);
-        cb_push_back(cb_k, first_pushed * key_block_tiles);
+        if constexpr (stream_depth == 0) {
+            cb_push_back(cb_k, first_pushed * key_block_tiles);
+        }
     }
     if (has_masked) {
         cb_push_back(cb_mask, 2);
@@ -202,18 +276,27 @@ void kernel_main() {
     }
 
     // The rest of the key blocks.
-    while (padded_left) {
-        const uint32_t pushed = min_u32(blocks_per_read, padded_left);
-        const uint32_t read = min_u32(pushed, left);
-        cb_reserve_back(cb_k, pushed * key_block_tiles);
-        if (read && !skip_key_reads) {
-            noc_async_read(
-                get_noc_addr_from_bank_id<true>(bank, bank_address), get_write_ptr(cb_k), read * key_block_bytes);
-            noc_async_read_barrier();
+    if constexpr (stream_depth > 0) {
+        while (landed < padded_blocks) {
+            if (!issue_packet()) {
+                land_packet();
+            }
         }
-        cb_push_back(cb_k, pushed * key_block_tiles);
-        bank_address += read * key_block_bytes;
-        left -= read;
-        padded_left -= pushed;
+        noc_async_read_set_trid(0);
+    } else {
+        while (padded_left) {
+            const uint32_t pushed = min_u32(blocks_per_read, padded_left);
+            const uint32_t read = min_u32(pushed, left);
+            cb_reserve_back(cb_k, pushed * key_block_tiles);
+            if (read && !skip_key_reads) {
+                noc_async_read(
+                    get_noc_addr_from_bank_id<true>(bank, bank_address), get_write_ptr(cb_k), read * key_block_bytes);
+                noc_async_read_barrier();
+            }
+            cb_push_back(cb_k, pushed * key_block_tiles);
+            bank_address += read * key_block_bytes;
+            left -= read;
+            padded_left -= pushed;
+        }
     }
 }
