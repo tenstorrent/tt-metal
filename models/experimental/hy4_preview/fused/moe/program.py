@@ -20,6 +20,13 @@ Core roles (kernels/):
 Every reader core streams only from its own DRAM bank and every bank holds the same bytes of every expert
 (layout.py), so the banks are loaded equally for any union. DRAM reads use NOC0, everything else NOC1.
 
+For whoever composes this program (fused/layer_mlp): build it with ``mode="rect", down_per_bank=4`` (place_rect:
+every role a few rectangles, launch floor 12.4 us against 53.8 us with the default placement, log mk5_board_10; the
+defaults are kept for the older tests and the expert-parallel share). With it a chip has 48 gate|up and 32 down
+cores, and the output buffer is complete when hand-over word SEM_OUT of the hub equals ``len(op.all_d)`` (32), not
+48. x comes in already normalised. The descriptor is for one chip: a 32-chip program needs one RoutedExperts
+placement per chip (the banks' endpoint rows can differ between chips).
+
 Interface to the cross-chip reduce. The chip's partial output is [8, 6144] BF16 in the output buffer, one core's
 L1 (here the hub's; the down cores take its core and address as arguments): 192 row tiles of [8, 32], tile n = hidden
 columns [32 n, 32 n + 32) as 8 rows x 16 values of columns 0..15, then 8 x 16 of columns 16..31; 512 B a tile,

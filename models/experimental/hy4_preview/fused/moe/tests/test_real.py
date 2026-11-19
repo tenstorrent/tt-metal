@@ -139,6 +139,12 @@ def test_moe_real_tp32(device, layer):
     passes = [(op, set_routed, "routed"), (op, set_shared, "shared"), (op_r, set_chip, "chip")]
     sums = run_shares(device, layer, passes, after)
 
+    dump = os.environ.get("HY4_MOE_DUMP")
+    if dump:  # for the comparison with exact arithmetic on the BFP4 weights, done off the board
+        torch.save(
+            {"x": x, "r_idx": r_idx, "r_w": r_w, "d_idx": d_idx, "d_w": d_w, "d_scores": d_scores, **sums},
+            f"{dump}/real_L{layer}.pt",
+        )
     score = pcc(r_routed, sums["routed"])
     check(f"real L{layer} routed experts (TP32 shares summed) vs reference", r_routed, sums["routed"], 0.975)
     logger.info(
