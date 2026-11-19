@@ -39,6 +39,9 @@ INTERMEDIATE = 2048
 K_TILES = HIDDEN // TILE  # 192
 COLS_PER_BANK = K_TILES // BANKS  # 24 output tile columns of the down projection per bank
 ROWS = 8
+MAX_SLOTS = 80  # union slots of one program run: 64 routed (8 rows x 8 picks) and up to 16 plain ones
+MAX_UNITS = 640  # slots x P
+META_IN_WORDS = 128 + ROWS * MAX_SLOTS  # uint16 words of the routing result [U, ids | w]
 
 
 @dataclass(frozen=True)
@@ -188,18 +191,18 @@ def from_row_tiles(t, rows=ROWS):
 
 
 def meta_words(ids, weights, n_plain=0):
-    """The routing result as the hub takes it: uint16 [1, 640] = [U, ids (local expert ids), 0.., n_plain at word
-    126 | BF16 bits of w[ROWS][64]], weights [ROWS, U]. The last n_plain slots are plain SwiGLU (no clamp)."""
+    """The routing result as the hub takes it: uint16 [1, 768] = [U, ids (local expert ids), 0.., n_plain at word
+    126 | BF16 bits of w[ROWS][80]], weights [ROWS, U]. The last n_plain slots are plain SwiGLU (no clamp)."""
     U = len(ids)
-    assert U <= 64 and tuple(weights.shape) == (ROWS, U), (U, weights.shape)
+    assert U <= MAX_SLOTS and tuple(weights.shape) == (ROWS, U), (U, weights.shape)
     head = torch.zeros(128, dtype=torch.int32)
     head[0] = U
     head[1 : 1 + U] = torch.as_tensor(ids, dtype=torch.int32)
     head[126] = n_plain
-    w = torch.zeros(ROWS, 64)
+    w = torch.zeros(ROWS, MAX_SLOTS)
     w[:, :U] = weights
     bits = w.to(torch.bfloat16).view(torch.int16).to(torch.int32) & 0xFFFF
-    return torch.cat((head, bits.flatten())).reshape(1, 640)
+    return torch.cat((head, bits.flatten())).reshape(1, META_IN_WORDS)
 
 
 # ----------------------------------------------------------------------------------------------------------------

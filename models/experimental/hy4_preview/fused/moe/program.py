@@ -37,13 +37,24 @@ import torch
 
 import ttnn
 
-from .layout import BANKS, BFP4_TILE_BYTES, COLS_PER_BANK, K_TILES, ROWS, TILE, Share
+from .layout import (
+    BANKS,
+    BFP4_TILE_BYTES,
+    COLS_PER_BANK,
+    K_TILES,
+    MAX_SLOTS,
+    MAX_UNITS,
+    META_IN_WORDS,
+    ROWS,
+    TILE,
+    Share,
+)
 
 KERNEL_DIR = Path(__file__).parent / "kernels"
 MOCK = bool(os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"))  # the mock Galaxy compiles and checks, runs nothing
 ROW_TILE = 2 * TILE * ROWS  # bytes of a [8, 32] BF16 tile
 ROW_TILE_F32 = 2 * ROW_TILE
-META_PAGE = 3648
+META_PAGE = 2 * META_IN_WORDS + 4 * MAX_SLOTS + 4 * MAX_UNITS + 64  # kernels/moe_common.hpp META_PAGE_BYTES
 MAX_PACKET = 16384
 GATE_UP_KB = 48  # K tiles per gate | up block: 96 tiles = 55296 B = 4 packets of 13824 B
 
@@ -99,6 +110,13 @@ def place(device, per_bank, banks=None, mode="side"):
     noc = {
         (x, y): device.worker_core_from_logical_core(ttnn.CoreCoord(x, y)) for x in range(grid.x) for y in range(grid.y)
     }
+    # The multicast rectangle is the NOC box of the logical grid: it must hold no Tensix core outside the grid
+    # (columns 8 and 9 of Blackhole are the router-only and the DRAM column).
+    xs = [noc[(x, 0)].x for x in range(grid.x)]
+    ys = [noc[(0, y)].y for y in range(grid.y)]
+    assert xs == [x for x in range(xs[0], xs[-1] + 1) if x not in (8, 9)], f"worker columns are not a NOC box: {xs}"
+    assert ys == list(range(ys[0], ys[0] + grid.y)), f"worker rows are not a NOC box: {ys}"
+    assert all(noc[(x, y)].x == xs[x] and noc[(x, y)].y == ys[y] for x in range(grid.x) for y in range(grid.y))
     anchor_cols = sorted({anchors[b].x for b in range(len(anchors))})
 
     def segment(b):
@@ -154,7 +172,7 @@ class RoutedExperts:
         self,
         device,
         share: Share,
-        max_slots=64,
+        max_slots=None,
         gate_up_per_bank=6,
         down_per_bank=6,
         finishers=6,
@@ -185,9 +203,11 @@ class RoutedExperts:
         self.plain_id0 = self.expert_count if plain_id0 is None else plain_id0
         self.router_cols = num_experts // TILE
         P, S = share.P, share.S
+        if max_slots is None:  # 8 rows x 8 picks and the plain slots, as far as the buffers go
+            max_slots = min(64 + n_plain, MAX_UNITS // P)
         self.max_slots = max_slots
         self.max_units = max_slots * P
-        assert max_slots <= 64 and self.max_units <= 512, (max_slots, P)
+        assert max_slots <= MAX_SLOTS and self.max_units <= MAX_UNITS, (max_slots, P)
         assert COLS_PER_BANK % down_per_bank == 0
         self.cols = COLS_PER_BANK // down_per_bank
         assert self.cols <= 8
@@ -221,7 +241,7 @@ class RoutedExperts:
         # the hub's buffers
         self.x = hub_tensor(device, self.hub, torch.zeros(K_TILES, 2 * 16 * ROWS), ttnn.bfloat16)
         self.out = hub_tensor(device, self.hub, torch.zeros(K_TILES, 2 * 16 * ROWS), ttnn.bfloat16)
-        self.meta = hub_tensor(device, self.hub, torch.zeros(1, 640, dtype=torch.int32), ttnn.uint16)
+        self.meta = hub_tensor(device, self.hub, torch.zeros(1, META_IN_WORDS, dtype=torch.int32), ttnn.uint16)
         self.status = hub_tensor(device, self.hub, torch.zeros(1, 16, dtype=torch.int32), ttnn.uint32)
         if router:
             self.scores = hub_tensor(device, self.hub, torch.zeros(self.router_cols, 32 * ROWS), ttnn.float32)

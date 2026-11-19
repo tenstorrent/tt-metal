@@ -57,7 +57,7 @@ def test_routed_tp_random(device, share, U):
     sh = SHARES[share]
     experts = 64
     gate, up, down = random_share_weights(sh, experts)
-    op = RoutedExperts(device, sh, max_slots=64)
+    op = RoutedExperts(device, sh)
     w_gu = L.to_device_stream(device, L.gate_up_stream(gate, up, sh))
     w_dn = L.to_device_stream(device, L.down_stream(down, sh))
     g = torch.Generator().manual_seed(3)

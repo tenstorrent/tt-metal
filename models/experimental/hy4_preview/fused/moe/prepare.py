@@ -44,10 +44,28 @@ def checkpoint_tensors(names):
     return out
 
 
-def layer_experts(layer):
-    """(gate_up_proj [256, 4096, 6144], down_proj [256, 6144, 2048]) of a layer, BF16."""
-    prefix = f"model.layers.{layer}.mlp.experts."
-    return checkpoint_tensors([prefix + "gate_up_proj", prefix + "down_proj"])
+def layer_experts(layer, shared=False):
+    """(gate_up_proj [256, 4096, 6144], down_proj [256, 6144, 2048]) of a layer, BF16. shared: the shared expert
+    appended as entry 256 (the streamed program runs it as one more, always-on, union slot)."""
+    prefix = f"model.layers.{layer}.mlp."
+    gate_up, down = checkpoint_tensors([prefix + "experts.gate_up_proj", prefix + "experts.down_proj"])
+    if shared:
+        g, u, d = checkpoint_tensors([prefix + f"shared_experts.{n}_proj.weight" for n in ("gate", "up", "down")])
+        gate_up = torch.cat((gate_up, torch.cat((g, u), dim=0)[None]), dim=0)
+        down = torch.cat((down, d[None]), dim=0)
+    return gate_up, down
+
+
+def dense_experts(layer=0):
+    """The dense FFN of layer 0 as 9 entries of 2048 intermediate channels in the experts' form:
+    (gate_up [9, 4096, 6144], down [9, 6144, 2048]), BF16."""
+    prefix = f"model.layers.{layer}.mlp."
+    g, u, d = checkpoint_tensors([prefix + f"{n}_proj.weight" for n in ("gate", "up", "down")])
+    I = L.INTERMEDIATE
+    n = g.shape[0] // I
+    gate_up = torch.cat((g.reshape(n, I, -1), u.reshape(n, I, -1)), dim=1)
+    down = d.reshape(d.shape[0], n, I).permute(1, 0, 2).contiguous()
+    return gate_up, down
 
 
 def split_share(split):
@@ -65,6 +83,8 @@ def chip_weights(gate_up, down, split, chip, experts=None):
     if split == "ep":
         sel = slice(8 * chip, 8 * chip + 8)
         return gate_up[sel, :I].float(), gate_up[sel, I:].float(), down[sel].float()
+    # (a tensor-parallel chip's channels: the same slice of every entry, the shared expert and the dense FFN's
+    # entries included)
     n = int(split[2:])
     c0, c1 = chip * I // n, (chip + 1) * I // n
     e = slice(None) if experts is None else experts
@@ -89,10 +109,12 @@ def load_streams(device, out, layer, split, chip):
     return tensors
 
 
-def prepare_layer(out, layer, split):
+def prepare_layer(out, layer, split, dense=False):
+    """dense: the layer is a dense FFN (layer 0), stored as 9 entries. MoE layers of a tensor-parallel split get
+    the shared expert as entry 256."""
     share = split_share(split)
     t0 = time.time()
-    gate_up, down = layer_experts(layer)
+    gate_up, down = dense_experts(layer) if dense else layer_experts(layer, shared=split != "ep")
     t_load = time.time() - t0
     nbytes = 0
     for chip in range(split_chips(split)):
@@ -105,6 +127,7 @@ def prepare_layer(out, layer, split):
     info = {
         "layer": layer,
         "split": split,
+        "entries": gate_up.shape[0],
         "chips": split_chips(split),
         "seconds_total": round(time.time() - t0, 1),
         "seconds_checkpoint_read": round(t_load, 1),
@@ -123,4 +146,5 @@ if __name__ == "__main__":
     args = ap.parse_args()
     assert os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"), "host only: set TT_METAL_MOCK_CLUSTER_DESC_PATH"
     for layer in args.layers:
-        print("HY4_MK5 prepared", json.dumps(prepare_layer(args.out, layer, args.split)), flush=True)
+        info = prepare_layer(args.out, layer, args.split, dense=layer == 0)
+        print("HY4_MK5 prepared", json.dumps(info), flush=True)

@@ -59,7 +59,7 @@ def test_chip_router_and_experts_random(device, share):
     sh = L.tp_share(int(share[2:]))
     gate, up, down = random_share_weights(sh, E + 1)  # the shared expert is stream entry E
     weight, bias = random_router()
-    op = RoutedExperts(device, sh, max_slots=64, router=True, num_experts=E, n_plain=1, plain_id0=E)
+    op = RoutedExperts(device, sh, router=True, num_experts=E, n_plain=1, plain_id0=E)
     w_gu = L.to_device_stream(device, L.gate_up_stream(gate, up, sh))
     w_dn = L.to_device_stream(device, L.down_stream(down, sh))
     op.set_router(weight, bias)

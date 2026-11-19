@@ -8,9 +8,9 @@
 //   0     uint16 U, uint16 ids[U]          the union of the rows' picked experts (local expert ids of this chip)
 //   252   uint16 n_plain                   the last n_plain slots are plain SwiGLU (no clamp): the shared expert, the
 //                                          dense FFN's slices
-//   256   bf16 w[ROWS][64]                 row r's routing weight of union slot i (0 when the row did not pick it)
-//   1280  uint32 ctr_act[64]               per union slot: activation tiles delivered (multicast increments)
-//   1536  uint32 ctr_part[512]             per unit (slot * P + pair): gate|up partial sums delivered to its finisher
+//   256   bf16 w[ROWS][MAX_SLOTS]          row r's routing weight of union slot i (0 when the row did not pick it)
+//   ..    uint32 ctr_act[MAX_SLOTS]        per union slot: activation tiles delivered (multicast increments)
+//   ..    uint32 ctr_part[MAX_UNITS]       per unit (slot * P + pair): gate|up partial sums delivered to its finisher
 // The counters travel as zeros in the same multicast, so they are zero on every core before any increment can land.
 
 #pragma once
@@ -33,17 +33,17 @@ constexpr uint32_t SEM_LOCAL = 1;  // BRISC -> NCRISC of the same core: the cont
 constexpr uint32_t SEM_X = 2;       // hub -> every core: x is in place (the router cores start on it)
 constexpr uint32_t SEM_SCORES = 3;  // router cores -> hub: score tiles delivered
 
+constexpr uint32_t MAX_SLOTS = 80;   // 64 routed (8 rows x 8 picks) and up to 16 plain slots
+constexpr uint32_t MAX_UNITS = 640;  // slots x P
 constexpr uint32_t META_IDS = 2;
 constexpr uint32_t META_N_PLAIN = 252;
 constexpr uint32_t META_W = 256;
-constexpr uint32_t META_CTR_ACT = 1280;
-constexpr uint32_t META_CTR_PART = 1536;
-constexpr uint32_t META_IN_BYTES = 1280;
-constexpr uint32_t META_BYTES = 3584;    // multicast by the hub
-constexpr uint32_t META_SCRATCH = 3584;  // 64 bytes of core-local scratch behind it (page = META_PAGE_BYTES)
-constexpr uint32_t META_PAGE_BYTES = 3648;
-constexpr uint32_t MAX_SLOTS = 64;
-constexpr uint32_t MAX_UNITS = 512;
+constexpr uint32_t META_CTR_ACT = META_W + ROWS * MAX_SLOTS * 2;
+constexpr uint32_t META_CTR_PART = META_CTR_ACT + MAX_SLOTS * 4;
+constexpr uint32_t META_IN_BYTES = META_CTR_ACT;                // [U, ids | w]: what the routing provides
+constexpr uint32_t META_BYTES = META_CTR_PART + MAX_UNITS * 4;  // multicast by the hub
+constexpr uint32_t META_SCRATCH = META_BYTES;                   // 64 bytes of core-local scratch behind it
+constexpr uint32_t META_PAGE_BYTES = META_BYTES + 64;
 
 constexpr uint32_t ROW_TILE_BYTES = 64 * ROWS;    // one [ROWS, 32] BF16 tile
 constexpr uint32_t ROW_TILE_BYTES_F32 = 128 * ROWS;
