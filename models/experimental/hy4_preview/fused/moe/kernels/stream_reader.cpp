@@ -25,6 +25,9 @@
 #endif
 
 void kernel_main() {
+#ifdef HY4_LAUNCH_ONLY  // measurement only: what launching this program costs
+    return;
+#endif
     const uint32_t w_addr = get_arg_val<uint32_t>(0);
     const uint32_t bank_id = get_arg_val<uint32_t>(1);
     const uint32_t vc = get_arg_val<uint32_t>(2);
@@ -56,7 +59,8 @@ void kernel_main() {
         reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_meta) + hy4moe::META_IDS);
 
     // BRISC saw the hub's release (or gave up): ctl[0] = U
-    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(hy4moe::SEM_LOCAL)), 1);
+    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_LOCAL)), 1);
+    noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_LOCAL)), 0);
     invalidate_l1_cache();
     const uint32_t total = ctl[0] * pb;
     if (residue >= total) {

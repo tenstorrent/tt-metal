@@ -24,14 +24,16 @@ Interface to the cross-chip reduce. The chip's partial output is [8, 6144] BF16 
 L1 (here the hub's; the down cores take its core and address as arguments): 192 row tiles of [8, 32], tile n = hidden
 columns [32 n, 32 n + 32) as 8 rows x 16 values of columns 0..15, then 8 x 16 of columns 16..31; 512 B a tile,
 98304 B in all (8 fabric packets at the mesh's 12352 B payload). Each down core writes its 4 (or 8) adjacent tiles once,
-at the end, then increments program semaphore 4 (SEM_OUT) of that core: the buffer is complete when the semaphore
-equals the number of down cores (48, or 24). The sum over the chips of a split (tensor parallel: all 32; expert
+at the end, then increments hand-over word 4 (SEM_OUT) of that core's sync buffer: the output is complete when it
+equals the number of down cores (48, or 24, 32). The sum over the chips of a split (tensor parallel: all 32; expert
 parallel: all 32, zeros from the chips without a picked expert) is the MoE's routed output, plus the shared expert
 when it runs as a plain slot.
 
 Buffers at the same L1 address on every core (CBs declared on the whole grid, allocated first): x, the meta page,
-the activation buffer (tile slot * P + pair), the finishers' partial buffer. Cross-core hand-overs are counters in the
-meta page, zeroed by the hub's multicast and incremented by NOC atomics; every wait on another core is bounded
+the activation buffer (by finisher, then its slots in order, P tiles each), the finishers' partial buffer. Cross-core
+hand-overs are counters in the meta page, zeroed by the hub's multicast and incremented by NOC atomics, and a few
+host-zeroed words per core for the releases (no program semaphores: they cost launch time); every wait on another
+core is bounded
 (kernels/moe_common.hpp HY4_SPIN_LIMIT) and reported in the status words, so a broken hand-over ends the program with
 a wrong output instead of hanging the chip.
 """
@@ -218,6 +220,7 @@ class RoutedExperts:
         plain_terms=1,
         bias_correction=(1.0, 1.0),
         router_candidates=False,
+        dummy_semaphores=0,
     ):
         """router: the hub runs the router on the chip (8 router cores, one per 32 experts; set_router gives it the
         weights) instead of taking the routing result from the host. expert_base / expert_count: the chip's own
@@ -231,6 +234,7 @@ class RoutedExperts:
         self.bias_correction = bias_correction
         # the router cores cut their 32 experts to each row's 8 best; the hub merges 8 lists instead of scanning 256
         self.router_candidates = router_candidates
+        self.dummy_semaphores = dummy_semaphores  # measurement only: program semaphores nobody uses
         self.device, self.share = device, share
         self.router = router
         self.num_experts = num_experts
@@ -279,6 +283,20 @@ class RoutedExperts:
         if plain_terms > 1:
             self.defines.append(("PLAIN_TERMS", str(plain_terms)))
 
+        # the hand-over words: 16 uint32 on every core of the grid, host-zeroed, the same L1 address everywhere
+        n_cores = pl.grid[0] * pl.grid[1]
+        self.sync = ttnn.from_torch(
+            torch.zeros(n_cores, 16, dtype=torch.int32),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=device,
+            memory_config=ttnn.MemoryConfig(
+                ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+                ttnn.BufferType.L1,
+                ttnn.ShardSpec(self.grid_crs, [1, 16], ttnn.ShardOrientation.ROW_MAJOR),
+            ),
+        )
+        self.defines.append(("HY4_SYNC", f"{self.sync.buffer_address()}u"))
         # the hub's buffers
         self.x = hub_tensor(device, self.hub, torch.zeros(K_TILES, 2 * 16 * ROWS), ttnn.bfloat16)
         self.out = hub_tensor(device, self.hub, torch.zeros(K_TILES, 2 * 16 * ROWS), ttnn.bfloat16)
@@ -324,7 +342,9 @@ class RoutedExperts:
         lo, hi = pl.noc[(0, 0)], pl.noc[(pl.grid[0] - 1, pl.grid[1] - 1)]
         mc = [lo.x, lo.y, hi.x, hi.y, pl.grid[0] * pl.grid[1] - 1]
         g_crs, d_crs, f_crs, h_crs = _crs(self.all_g), _crs(self.all_d), _crs(self.fin), _crs([self.hub])
-        part_pages = -(-self.max_slots // NF) * P * S * 2  # a finisher's slots x P units x S partials x 2 tiles
+        SL = -(-self.max_slots // NF)  # slots a finisher can own
+        part_pages = SL * P * S * 2  # a finisher's slots x P units x S partials x 2 tiles
+        ring_slots = min(8, SL)
         gr, gx = self.gate_up_ring
         dr, dx = self.down_ring
         g_block_tiles = GATE_UP_KB * 2
@@ -334,7 +354,7 @@ class RoutedExperts:
         cbs = [  # the whole-grid buffers first: the same address on every core
             self._cb(CB_X, self.grid_crs, ttnn.bfloat16, ROW_TILE, K_TILES, row_tile=True),
             self._cb(CB_META, self.grid_crs, ttnn.uint32, META_PAGE, 1),
-            self._cb(CB_ACT, self.grid_crs, ttnn.bfloat16, ROW_TILE, self.max_units, row_tile=True),
+            self._cb(CB_ACT, self.grid_crs, ttnn.bfloat16, ROW_TILE, NF * SL * P, row_tile=True),
             self._cb(CB_PART, self.grid_crs, ttnn.float32, ROW_TILE_F32, part_pages, row_tile=True),
             self._cb(CB_CTL, self.grid_crs, ttnn.uint32, 1024, 1),  # control words; a router core's scratch
             self._cb(CB_W, g_crs, ttnn.bfloat4_b, BFP4_TILE_BYTES, gr * g_block_tiles),
@@ -342,9 +362,10 @@ class RoutedExperts:
             self._cb(CB_W, d_crs, ttnn.bfloat4_b, BFP4_TILE_BYTES, dr * d_block_tiles),
             self._cb(CB_OUT, d_crs, ttnn.bfloat16, ROW_TILE, self.cols, row_tile=True),
             self._cb(CB_SC, f_crs, ttnn.float32, ROW_TILE_F32, 2, row_tile=True),
-            self._cb(CB_OUT, f_crs, ttnn.bfloat16, ROW_TILE, 2 * P, row_tile=True),  # two slots of P tiles
+            self._cb(CB_OUT, f_crs, ttnn.bfloat16, ROW_TILE, ring_slots * P, row_tile=True),
         ]
-        sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, self.grid_crs, 0) for i in range(5)]
+        # no program semaphores (the hand-overs are words of self.sync); dummy ones only to measure what they cost
+        sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, self.grid_crs, 0) for i in range(self.dummy_semaphores)]
 
         status_addr, out_addr = self.status.buffer_address(), self.out.buffer_address()
         dm = ttnn.DataMovementConfigDescriptor
@@ -366,7 +387,7 @@ class RoutedExperts:
 
         # hub
         hub_rt = ttnn.RuntimeArgs()
-        io = [w_gate_up, w_down, self.x, self.meta, self.status]
+        io = [w_gate_up, w_down, self.x, self.meta, self.status, self.sync]
         if not self.router:
             hub_rt[self.hub.x][self.hub.y] = [self.x.buffer_address(), self.meta.buffer_address(), status_addr]
             kernels = [kernel("hub.cpp", h_crs, [CB_X, CB_META, K_TILES * ROW_TILE] + mc, hub_rt, writer_cfg)]
@@ -403,6 +424,7 @@ class RoutedExperts:
         for f, c in enumerate(self.fin):
             f_rt[c.x][c.y] = [f]
         fin_ct = [CB_META, CB_PART, CB_SC, CB_OUT, CB_ACT, S, P, NF] + mc + [hub_noc.x, hub_noc.y, status_addr]
+        fin_ct += [SL, ring_slots]
         fin_cc = [CB_PART, CB_SC, CB_OUT, S, f32_bits(10.0), f32_bits(-10.0), f32_bits(-3.0e38), P, NF]
         fin_cc += [f32_bits(self.bias_correction[0]), f32_bits(self.bias_correction[1])]
         kernels += [
@@ -419,11 +441,11 @@ class RoutedExperts:
             w_rt[c.x][c.y] = [b * COLS_PER_BANK + d * self.cols, out_addr, status_addr]
         reader_ct = [CB_W, CB_CTL, CB_META, 1, self.down_block, 1, d_block_tiles, self.down_block]
         reader_ct += [packets(self.down_block), dr, dx, share.down_stride]
-        writer_ct = [CB_META, CB_CTL, CB_ACT, CB_OUT, P, self.cols, hub_noc.x, hub_noc.y]
+        writer_ct = [CB_META, CB_CTL, CB_ACT, CB_OUT, P, self.cols, hub_noc.x, hub_noc.y, NF]
         kernels += [
             kernel("stream_reader.cpp", d_crs, reader_ct, r_rt, reader_cfg),
             kernel("down_writer.cpp", d_crs, writer_ct, w_rt, writer_cfg),
-            kernel("down_compute.cpp", d_crs, [CB_ACT, CB_W, CB_OUT, P, self.cols], [], compute_cfg),
+            kernel("down_compute.cpp", d_crs, [CB_ACT, CB_W, CB_OUT, P, self.cols, NF, SL], [], compute_cfg),
         ]
         program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
         return program, io + [self.out]
@@ -527,6 +549,14 @@ class RoutedExperts:
                 raise RuntimeError(BOARD_GATE)
             ttnn.generic_op(io, program)
         return self.out
+
+    def reset_sync(self):
+        """Clear the hand-over words on every core: after a run that reported a timeout a late hand-over may have
+        left one set."""
+        zeros = torch.zeros(self.placement.grid[0] * self.placement.grid[1], 16, dtype=torch.int32)
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(zeros, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), self.sync
+        )
 
     def prepare(self, w_gate_up, w_down):
         """Compile the program and check its buffers without running it."""

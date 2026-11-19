@@ -63,6 +63,9 @@ ALWI void mul_rows(uint32_t a, uint32_t b, uint32_t out) {
 }
 
 void kernel_main() {
+#ifdef HY4_LAUNCH_ONLY  // measurement only: what launching this program costs
+    return;
+#endif
     constexpr uint32_t cb_part = get_compile_time_arg_val(0);
     constexpr uint32_t cb_sc = get_compile_time_arg_val(1);
     constexpr uint32_t cb_act = get_compile_time_arg_val(2);

@@ -198,7 +198,7 @@ def test_routed_gain(device, share):
             check(f"gain {share} correction {correction[0]:.5f}/{correction[1]:.5f}, {label}", golden, out, 0.999)
 
 
-@pytest.mark.parametrize("stage", ["gate", "up", "silu", "act"])
+@pytest.mark.parametrize("stage", ["gate", "up", "silu", "act", "gate_w1", "gate_x4", "gate_x4_w1"])
 def test_stage_accuracy(device, stage):
     """Where the device's arithmetic differs from exact arithmetic on the same BFP4 weights (tp32, one expert, row
     weights 1): the down weights are the identity on the chip's 64 intermediate channels, so output columns 0..63
@@ -208,12 +208,21 @@ def test_stage_accuracy(device, stage):
     gate, up, _ = random_share_weights(sh, 4)
     down = torch.zeros(4, L.HIDDEN, sh.channels)
     down[:, : sh.channels] = torch.eye(sh.channels)
+    # probes of the gate matmul: weights of one significant bit (+-2^-7), x of 4 significant bits, both: products
+    # that LoFi multiplies exactly, so what is left is not the operands' precision
+    probe = stage.split("_")[1:]
+    stage = stage.split("_")[0]
+    if "w1" in probe:
+        gate = torch.sign(gate) * 2.0**-7
     debug = {"gate": 1, "up": 2, "silu": 3, "act": 0}[stage]
     op = RoutedExperts(device, sh, defines=[("FIN_DEBUG", str(debug))] if debug else [])
     w_gu = L.to_device_stream(device, L.gate_up_stream(gate, up, sh))
     w_dn = L.to_device_stream(device, L.down_stream(down, sh))
     g = torch.Generator().manual_seed(3)
     x = torch.randn(L.ROWS, L.HIDDEN, generator=g).to(torch.bfloat16).float()
+    if "x4" in probe:
+        x = round_bits(x, 4)
+    stage_name = "_".join([stage] + probe)
     ids, w = [2], torch.ones(L.ROWS, 1)
     op.set_inputs(x, ids, w)
     op(w_gu, w_dn)
@@ -227,9 +236,10 @@ def test_stage_accuracy(device, stage):
     want = {"gate": pg, "up": pu, "silu": torch.nn.functional.silu(pg), "act": L.swiglu(pg, pu)}[stage].float()
     got = out[:, : sh.channels]
     rel = ((got - want).abs() / want.abs().clamp(min=1e-3)).median().item()
+    stage = stage_name
     logger.info(f"HY4_MK5 stage {stage}: median relative error {rel:.3e}, rest of the output max {out[:, sh.channels:].abs().max().item():.3e}")
     dump = os.environ.get("HY4_MOE_DUMP")
     if dump:  # for offline analysis of the error
-        torch.save({"x": x, "gate": gate[2], "up": up[2], "out": out, "want": want}, f"{dump}/stage_{stage}.pt")
+        torch.save({"x": x, "gate": gate[2], "up": up[2], "out": out, "want": want}, f"{dump}/stage_{stage_name}.pt")
     logger.info(f"HY4_MK5 stage {stage}: row 0 device {[round(v, 4) for v in got[0, :6].tolist()]} exact {[round(v, 4) for v in want[0, :6].tolist()]}")
     check(f"stage {stage} (tp32, one expert) vs exact arithmetic on the BFP4 weights", want, got, 0.9)  # a diagnostic

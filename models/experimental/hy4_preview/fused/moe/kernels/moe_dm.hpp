@@ -97,6 +97,17 @@ inline bool grid_mcast_inc(
     return true;
 }
 
+// Wait (bounded) for the hub's release and clear this core's release words for the next launch.
+inline bool wait_release() {
+    volatile tt_l1_ptr uint32_t* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem(SEM_GO));
+    const bool released = wait_ge(go, 1);
+    if (released) {
+        go[0] = 0;
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem(SEM_X))[0] = 0;  // (the router's start, sent before)
+    }
+    return released;
+}
+
 // Write (my noc x, y, code) into status word `word` of the hub (scratch: 4 writable bytes of this core's L1).
 inline void report(uint32_t hub_x, uint32_t hub_y, uint32_t status_addr, uint32_t word, uint32_t code, uint32_t scratch) {
     volatile tt_l1_ptr uint32_t* s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);

@@ -26,6 +26,9 @@
 #endif
 
 void kernel_main() {
+#ifdef HY4_LAUNCH_ONLY  // measurement only: what launching this program costs
+    return;
+#endif
     const uint32_t k0 = get_arg_val<uint32_t>(0);
 #if PLAIN_TERMS > 1
     const uint32_t residue = get_arg_val<uint32_t>(1);

@@ -20,6 +20,9 @@
 #include "moe_dm.hpp"
 
 void kernel_main() {
+#ifdef HY4_LAUNCH_ONLY  // measurement only: what launching this program costs
+    return;
+#endif
     const uint32_t column = get_arg_val<uint32_t>(0);
     const uint32_t scores_addr = get_arg_val<uint32_t>(1);
 
@@ -31,11 +34,14 @@ void kernel_main() {
     constexpr uint32_t hub_y = get_compile_time_arg_val(5);
 
     volatile tt_l1_ptr uint32_t* ctl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ctl));
-    const uint32_t released =
-        hy4moe::wait_ge(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(hy4moe::SEM_X)), 1) ? 1 : 0;
+    volatile tt_l1_ptr uint32_t* start = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_X));
+    const uint32_t released = hy4moe::wait_ge(start, 1) ? 1 : 0;
+    if (released) {
+        start[0] = 0;  // seen: cleared for the next launch
+    }
     ctl[0] = released;  // the streamer's item count
     ctl[1] = 0xFFFFFFFF;  // no plain slots
-    noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(hy4moe::SEM_LOCAL)), 1);
+    noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_LOCAL)), 1);
     ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, released);
     ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, released);
     ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, released);
@@ -89,7 +95,7 @@ void kernel_main() {
     }
     // counted either way: the hub does not wait for a core that gave up
     if (hy4moe::atomic_buf_free()) {
-        noc_semaphore_inc(get_noc_addr(hub_x, hub_y, get_semaphore(hy4moe::SEM_SCORES)), 1);
+        noc_semaphore_inc(get_noc_addr(hub_x, hub_y, hy4moe::sem(hy4moe::SEM_SCORES)), 1);
         hy4moe::atomics_flushed();
     }
 }
