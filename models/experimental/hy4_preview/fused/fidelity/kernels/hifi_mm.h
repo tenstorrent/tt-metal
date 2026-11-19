@@ -1,0 +1,303 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// hifi_mm: the fused row matmul of the Hy4 decode kernels with the multiplier's fidelity phases as a parameter.
+//
+// Same operands, CB usage, DEST layouts and call shape as custom_mm (api/compute/experimental/custom_mm.h):
+//   in0   [{1, 2, 4, 8}, 32] row tiles, unpacked to SrcB, one tile per K tile
+//   in1   [32, 32] weight tiles, K-major (or column-major with read_transposed), unpacked to SrcA
+//   out   ct_dim [{1, 2, 4, 8}, 32] tiles accumulated in DEST over any number of calls (FP32 DEST as the pieces use
+//         it), in any CustomMmDestLayout; the SplitAcc layouts merge their partials when `finalize` is set
+// What is added is the template parameter `passes` (and `phase_step`): every (K tile, output tile) pair runs its
+// four MVMULs `passes` times on the SAME SrcA / SrcB contents with the multiplier's fidelity phase stepping
+// 0, phase_step, 2 phase_step, ... and all passes accumulating into the same DEST rows.
+//
+//   passes 1                   LoFi: what custom_mm does (the instruction stream is the same)
+//   passes 2, phase_step 1     HiFi2 (phases 0, 1)
+//   passes 3, phase_step 1     HiFi3 (phases 0, 1, 2)
+//   passes 4, phase_step 1     HiFi4 (phases 0, 1, 2, 3)
+//   passes 2, phase_step 2     phases 0 and 2
+// What each phase multiplies is measured in fused/fidelity/tests/test_phases.py and written up in
+// fused/fidelity/FIDELITY.md.
+//
+// Only the math thread differs from custom_mm: the unpack sequence (one SrcA tile per output tile, one SrcB tile per
+// K tile, data valid set once each) and the packer strides do not depend on how often the math thread reads the
+// source registers, so the unpack and pack halves below call the tree's custom_mm LLKs unchanged. The math half is
+// written on the open primitives (MVMUL, address mods, the MOP template, the replay buffer):
+//   * custom_mm's MOP is  outer 1 x inner ct_dim  of [3 MVMUL | last MVMUL]; here it is  outer ct_dim x inner
+//     passes: the last MVMUL of a pass returns SrcA, SrcB and DEST to the start of the tile and steps the phase
+//     (ADDR_MOD_4 with a fidelity increment), the last MVMUL of the tile's last pass releases SrcA and moves DEST to
+//     the next tile (ADDR_MOD_2, phase cleared), the last of the K tile also releases SrcB (ADDR_MOD_3).
+//   * the SplitAcc merge runs the earlier passes from the replay buffer, then the last pass and the merge; the phase
+//     is cleared by a SETRWC before the moves and adds of the merge.
+// Limits: in1 must be a full 4-face tile (the narrow [32, 16] form of custom_mm is not carried over);
+// passes * phase_step <= 4 (the phase counter has 2 bits).
+
+#pragma once
+
+#include <cstdint>
+
+#include "api/compute/common.h"
+#include "api/compute/experimental/custom_mm.h"
+
+namespace hy4fid {
+
+using ckernel::CustomMmDestLayout;
+
+constexpr bool hifi_mm_legal(const std::uint32_t passes, const std::uint32_t phase_step) {
+    return passes >= 1 && passes <= 4 && phase_step >= 1 && phase_step <= 3 && (passes - 1) * phase_step <= 3;
+}
+
+#if defined(TRISC_MATH) && defined(ARCH_BLACKHOLE)
+
+// Replay buffer of one output tile's last pass with the SplitAcc merge:
+// 4 MVMUL + SETRWC + 2 MOVD2B (4 for 8-row faces) + ZEROSRC + 2 ELWADD.
+constexpr std::uint32_t hifi_mm_replay_len(const std::uint32_t operandB_face_r_dim) {
+    return operandB_face_r_dim == 8 ? 12 : 10;
+}
+
+template <bool transpose, CustomMmDestLayout layout, std::uint32_t phase_step>
+inline void hifi_mm_configure_addrmod() {
+    using namespace ckernel;
+    constexpr bool split_acc = custom_mm_split_acc(layout);
+    constexpr bool compact = layout == CustomMmDestLayout::Compact;
+
+    constexpr std::uint8_t MOD_0_SRCA_INCR = transpose ? 32 : 16;
+    constexpr std::uint8_t MOD_0_DEST_INCR = compact ? 8 : 16;
+    constexpr std::uint8_t MOD_1_SRCA_INCR = transpose ? (64 - 16) : 16;
+    constexpr std::uint16_t MOD_1_DEST_INCR = (split_acc || compact) ? (1024 - 8) : (1024 - 16);
+    constexpr std::uint8_t MOD_2_DEST_INCR = custom_mm_tile_rows(layout);
+
+    // next face along the output width (face 2 instead of 1 with transpose)
+    addr_mod_t{
+        .srca = {.incr = MOD_0_SRCA_INCR, .clr = 0, .cr = 0},
+        .srcb = {.incr = 0, .clr = 0, .cr = 0},
+        .dest = {.incr = MOD_0_DEST_INCR, .clr = 0, .cr = 0},
+    }
+        .set(ADDR_MOD_0);
+
+    // next face along K: SrcB to its second face, DEST back to output face 0 (rows 8 / 24 with split partials)
+    addr_mod_t{
+        .srca = {.incr = MOD_1_SRCA_INCR, .clr = 0, .cr = 0},
+        .srcb = {.incr = 16, .clr = 0, .cr = 0},
+        .dest = {.incr = MOD_1_DEST_INCR, .clr = 0, .cr = 0},
+    }
+        .set(ADDR_MOD_1);
+
+    // end of an output tile: next tile in DEST, phase back to 0
+    addr_mod_t{
+        .srca = {.incr = 0, .clr = 1, .cr = 0},
+        .srcb = {.incr = 0, .clr = 1, .cr = 0},
+        .dest = {.incr = MOD_2_DEST_INCR, .clr = 0, .cr = 1},
+        .fidelity = {.incr = 0, .clr = 1},
+    }
+        .set(ADDR_MOD_2);
+
+    // end of a K tile: everything back to the start, phase back to 0
+    addr_mod_t{
+        .srca = {.incr = 0, .clr = 1, .cr = 0},
+        .srcb = {.incr = 0, .clr = 1, .cr = 0},
+        .dest = {.incr = 0, .clr = 1, .cr = 0},
+        .fidelity = {.incr = 0, .clr = 1},
+    }
+        .set(ADDR_MOD_3);
+
+    // end of a pass: SrcA, SrcB and DEST back to the start of this tile, next phase
+    addr_mod_t{
+        .srca = {.incr = 0, .clr = 1, .cr = 0},
+        .srcb = {.incr = 0, .clr = 1, .cr = 0},
+        .dest = {.incr = 0, .clr = 0, .cr = 1},
+        .fidelity = {.incr = static_cast<std::uint8_t>(phase_step), .clr = 0},
+    }
+        .set(ADDR_MOD_4);
+
+    // the merge of the split partials (as custom_mm): SrcB to row 32
+    addr_mod_t{
+        .srca = {.incr = 0, .clr = 0, .cr = 0},
+        .srcb = {.incr = 32, .clr = 0, .cr = 0},
+        .dest = {.incr = 0, .clr = 0, .cr = 0},
+    }
+        .set(ADDR_MOD_5);
+
+    // next face in all three
+    addr_mod_t{
+        .srca = {.incr = 16, .clr = 0, .cr = 0},
+        .srcb = {.incr = 16, .clr = 0, .cr = 0},
+        .dest = {.incr = 16, .clr = 0, .cr = 0},
+    }
+        .set(ADDR_MOD_6);
+
+    addr_mod_t{
+        .srca = {.incr = 0, .clr = 0, .cr = 0},
+        .srcb = {.incr = 0, .clr = 0, .cr = 0},
+        .dest = {.incr = 0, .clr = 0, .cr = 0},
+    }
+        .set(ADDR_MOD_7);
+}
+
+inline void hifi_mm_configure_mop(
+    const std::uint32_t operandB_face_r_dim, const std::uint32_t ct_dim, const std::uint32_t passes) {
+    using namespace ckernel;
+    load_replay_buf(ckernel::math::replay_buf_offset, hifi_mm_replay_len(operandB_face_r_dim), [operandB_face_r_dim] {
+        TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);  // B F0 x A F0 => rows 0
+        TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0);  // B F0 x A F1 (F2 with transpose) => rows 16
+        TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);  // B F1 x A F2 (F1) => rows 0 (8 with split partials)
+        TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0);  // B F1 x A F3 => rows 16 (24); end of a pass
+
+        // the merge of the split partials, after the tile's last pass (custom_mm's sequence)
+        TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_F);  // phase 0 for what follows
+        TTI_MOVD2B(0, 32, ADDR_MOD_5, p_movd2a::MOV_4_ROWS, 0 + 8);
+        TTI_MOVD2B(0, 16, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 16 + 8);
+        if (operandB_face_r_dim == 8) {
+            TTI_MOVD2B(0, 0 + 4, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 0 + 8 + 4);
+            TTI_MOVD2B(0, 16 + 4, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 16 + 8 + 4);
+        }
+        TTI_ZEROSRC(0, 1, 0, 1);
+        TTI_ELWADD(0, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_6, 0);
+        TTI_ELWADD(1, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_2, 0);
+    });
+
+    const std::uint32_t mvmul_base = lltt::replay_insn(ckernel::math::replay_buf_offset, 3);
+    const std::uint32_t mvmul_end_pass = TT_OP_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0);
+    const std::uint32_t mvmul_end_tile = TT_OP_MVMUL(p_setrwc::CLR_A, 0, ADDR_MOD_2, 0);
+    const std::uint32_t mvmul_end_block = TT_OP_MVMUL(p_setrwc::CLR_AB, 0, ADDR_MOD_3, 0);
+
+    // One MOP run = one K tile: per output tile (outer) the passes (inner). The template replaces the second
+    // instruction of the last inner iteration by the end-of-tile MVMUL, and by the end-of-K-tile one in the last
+    // outer iteration.
+    ckernel_template tmp = ckernel_template(ct_dim, passes, mvmul_base, mvmul_end_pass);
+    tmp.set_last_inner_loop_instr(mvmul_end_tile);
+    tmp.set_last_outer_loop_instr(mvmul_end_block);
+    tmp.program();
+}
+
+template <std::uint32_t passes, std::uint32_t phase_step, bool transpose, CustomMmDestLayout layout>
+inline void hifi_mm_math_init(const std::uint32_t operand0, const std::uint32_t operand1, const std::uint32_t ct_dim) {
+    using namespace ckernel;
+    static_assert(hifi_mm_legal(passes, phase_step), "hifi_mm: phases 0, step, .. must stay below 4");
+    // operand0 goes to SrcB and operand1 to SrcA, as in custom_mm
+    const std::uint32_t operandB_face_r_dim = get_operand_face_r_dim(get_operand_id(operand0));
+    LLK_ASSERT(get_operand_num_faces(get_operand_id(operand1)) == 4, "hifi_mm: in1 must be a [32, 32] tile");
+    LLK_ASSERT(ct_dim >= 1 && ct_dim <= CUSTOM_MM_MAX_CT_DIM, "hifi_mm: ct_dim must be 1 to 34");
+
+    hifi_mm_configure_addrmod<transpose, layout, phase_step>();
+    hifi_mm_configure_mop(operandB_face_r_dim, ct_dim, passes);
+    math::reset_counters(p_setrwc::SET_ABD_F);
+    math::_configure_default_zero_flag_state_();
+}
+
+template <std::uint32_t passes, CustomMmDestLayout layout, bool finalize>
+inline void hifi_mm_math(
+    const std::uint32_t operand0, const std::uint32_t dst_index, const std::uint32_t kt_dim, const std::uint32_t ct_dim) {
+    using namespace ckernel;
+    static_assert(!finalize || custom_mm_split_acc(layout), "hifi_mm: finalize merges split partials");
+    const std::uint32_t operandB_face_r_dim = get_operand_face_r_dim(get_operand_id(operand0));
+    LLK_ASSERT(
+        (custom_mm_fits_dest<DST_SYNC_MODE, layout>(dst_index, ct_dim)), "hifi_mm: the output tiles overrun DEST");
+    LLK_ASSERT(kt_dim >= 1 && kt_dim <= CUSTOM_MM_MAX_KT_DIM, "hifi_mm: kt_dim must be 1 to 256");
+
+    constexpr std::uint32_t tile_rows = custom_mm_tile_rows(layout);
+    constexpr DstTileShape dst_tile_shape =
+        tile_rows == 16 ? DstTileShape::Tile16x16 : (tile_rows == 32 ? DstTileShape::Tile32x16 : DstTileShape::Tile32x32);
+    math::set_dst_write_addr<dst_tile_shape, UnpackDestination::SrcRegs>(dst_index);
+
+    for (std::uint32_t i = 0; i < kt_dim - 1; i++) {
+        TTI_MOP(1, 0, 0);
+    }
+    if constexpr (finalize) {
+        const std::uint32_t replay_len = hifi_mm_replay_len(operandB_face_r_dim);
+        for (std::uint32_t c = 0; c < ct_dim; c++) {
+            for (std::uint32_t p = 0; p + 1 < passes; p++) {
+                lltt::replay(ckernel::math::replay_buf_offset, 4);  // a pass that ends in the phase step
+            }
+            if (c + 1 < ct_dim) {
+                lltt::replay(ckernel::math::replay_buf_offset, replay_len);  // last pass, merge, next tile
+            } else {
+                // last tile: the merge's last add releases both sources and returns everything to the start
+                lltt::replay(ckernel::math::replay_buf_offset, replay_len - 1);
+                TTI_ELWADD(3, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_3, 0);
+            }
+        }
+    } else {
+        TTI_MOP(1, 0, 0);
+    }
+}
+
+#endif  // TRISC_MATH && ARCH_BLACKHOLE
+
+}  // namespace hy4fid
+
+namespace ckernel {
+
+#if defined(ARCH_BLACKHOLE)
+
+// The three calls below take custom_mm's arguments (custom_mm.h has the tables) plus, first, `passes` and
+// `phase_step`. hifi_mm_block_uninit is custom_mm_block_uninit.
+
+template <
+    std::uint32_t passes,
+    std::uint32_t phase_step = 1,
+    bool transpose = false,
+    CustomMmDestLayout layout = CustomMmDestLayout::Default,
+    bool fp32_dest_acc_en = DST_ACCUM_MODE,
+    bool clear_src = true>
+ALWI void hifi_mm_block_init(
+    const std::uint32_t in0_cb_id,
+    const std::uint32_t in1_cb_id,
+    const std::uint32_t out_cb_id,
+    const std::uint32_t ct_dim = 1) {
+    UNPACK((llk_unpack_hw_configure<fp32_dest_acc_en>(in1_cb_id, in0_cb_id)));
+    UNPACK((llk_unpack_AB_custom_mm_init<transpose, clear_src>(in0_cb_id, in1_cb_id, ct_dim)));
+
+    MATH((llk_math_pack_sync_init<fp32_dest_acc_en>()));
+    MATH((llk_math_hw_configure<fp32_dest_acc_en>(in0_cb_id, in1_cb_id)));
+    MATH((hy4fid::hifi_mm_math_init<passes, phase_step, transpose, layout>(in0_cb_id, in1_cb_id, ct_dim)));
+
+    PACK((llk_pack_dest_init<fp32_dest_acc_en, PackMode::Default>(out_cb_id)));
+    PACK((llk_pack_hw_configure<fp32_dest_acc_en>(out_cb_id)));
+    PACK((llk_pack_init<PackMode::Default, false /* zero_output */>(out_cb_id)));
+    PACK((_llk_pack_custom_mm_init_<layout>(pack_src_format[get_output_id(out_cb_id)])));
+}
+
+template <
+    std::uint32_t passes,
+    std::uint32_t phase_step = 1,
+    bool transpose = false,
+    CustomMmDestLayout layout = CustomMmDestLayout::Default,
+    bool clear_src = true>
+ALWI void hifi_mm_block_init_short(
+    const std::uint32_t in0_cb_id,
+    const std::uint32_t in1_cb_id,
+    const std::uint32_t out_cb_id,
+    const std::uint32_t ct_dim = 1) {
+    UNPACK((llk_unpack_AB_custom_mm_init<transpose, clear_src>(in0_cb_id, in1_cb_id, ct_dim)));
+    MATH((hy4fid::hifi_mm_math_init<passes, phase_step, transpose, layout>(in0_cb_id, in1_cb_id, ct_dim)));
+    PACK((_llk_pack_custom_mm_init_<layout>(pack_src_format[get_output_id(out_cb_id)])));
+}
+
+template <
+    std::uint32_t passes,
+    CustomMmDestLayout layout = CustomMmDestLayout::Default,
+    bool finalize = custom_mm_split_acc(layout),
+    bool read_transposed = false>
+ALWI void hifi_mm_block(
+    const std::uint32_t in0_cb_id,
+    const std::uint32_t in1_cb_id,
+    const std::uint32_t in0_tile_index,
+    const std::uint32_t in1_tile_index,
+    const std::uint32_t dst_index,
+    const std::uint32_t kt_dim,
+    const std::uint32_t ct_dim = 1) {
+    UNPACK((llk_unpack_AB_custom_mm<read_transposed>(
+        in0_cb_id, in1_cb_id, in0_tile_index, in1_tile_index, kt_dim, ct_dim)));
+    MATH((hy4fid::hifi_mm_math<passes, layout, finalize>(in0_cb_id, dst_index, kt_dim, ct_dim)));
+}
+
+template <CustomMmDestLayout layout = CustomMmDestLayout::Default>
+ALWI void hifi_mm_block_uninit(const std::uint32_t out_cb_id) {
+    custom_mm_block_uninit<layout>(out_cb_id);
+}
+
+#endif  // ARCH_BLACKHOLE
+
+}  // namespace ckernel

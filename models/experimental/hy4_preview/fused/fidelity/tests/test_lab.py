@@ -1,0 +1,93 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""hifi_mm (kernels/hifi_mm.h) on one core against exact arithmetic, on operands every fidelity must multiply
+exactly: x with 3 significant bits, weights with 4, so any pass that added a wrong term, any tile that landed in the
+wrong DEST rows and any partial that was not merged shows as a wrong sum.
+
+Cases: the tree's custom_mm ("ref") and every pass schedule; the DEST layouts; the K range in one or several
+blocks (only the last block merges the split partials); 1 / 2 / 4 / 8 token rows; ct 1 to 8; row-major and
+column-major weight tiles; BFP8 / BFP4 / BF16 weights. On the mock Galaxy the programs are compiled only.
+
+Log lines start with HY4_MK9."""
+
+import pytest
+import torch
+from loguru import logger
+
+from models.experimental.hy4_preview.fused.fidelity import lab as LAB
+
+FID = LAB.FIDELITIES
+
+
+def exact_case(kt, ct, rows, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    x = torch.randint(-7, 8, (rows, LAB.TILE * kt), generator=g).float() / 4  # 3 significant bits
+    w = torch.randint(-3, 4, (LAB.TILE * kt, LAB.TILE * ct), generator=g).float() / 4  # exact in BFP4 too
+    w[0::16, 0::16] = 0.75  # every block's exponent is that of 0.75
+    return x, w
+
+
+def run_exact(device, name, kt, ct, rows=8, fmt="bfp8", fidelity="lofi", **kwargs):
+    passes, step = FID[fidelity]
+    op = LAB.Lab(device, kt, ct, fmt=fmt, rows=rows, passes=passes, step=step, **kwargs)
+    x, w = exact_case(kt, ct, rows)
+    op.set_w(w)
+    op.set_x(x)
+    op()
+    if LAB.MOCK:
+        return
+    out = op.read()
+    want = (x.double() @ LAB.stored(w, fmt).double()).float()
+    bad = (out != want).sum().item()
+    logger.info(
+        f"HY4_MK9 exact {name}: {bad} of {out.numel()} sums differ from exact arithmetic "
+        f"(max abs difference {(out - want).abs().max().item():.3e}, largest sum {want.abs().max().item():.3f})"
+    )
+    assert bad == 0, f"{name}: {bad} sums differ; first rows {out[0, :8].tolist()} want {want[0, :8].tolist()}"
+
+
+@pytest.mark.parametrize("which", ["ref", "lofi"])
+def test_first(device, which):
+    """The first board run of the kernel: custom_mm, then hifi_mm with one pass (the same instruction stream)."""
+    run_exact(device, f"first {which}", 2, 2, ref=which == "ref")
+
+
+@pytest.mark.parametrize("fidelity", ["hifi2", "hifi3", "hifi4", "p02"])
+def test_passes(device, fidelity):
+    run_exact(device, f"passes {fidelity}", 2, 2, fidelity=fidelity)
+
+
+@pytest.mark.parametrize("layout", ["default", "default_split", "dense", "dense_split", "compact"])
+@pytest.mark.parametrize("fidelity", ["lofi", "hifi2", "hifi4"])
+def test_layouts(device, fidelity, layout):
+    run_exact(device, f"layout {layout} {fidelity}", 6, 3, fidelity=fidelity, layout=layout, kb=2)
+
+
+@pytest.mark.parametrize("rows", [1, 2, 4, 8])
+@pytest.mark.parametrize("fidelity", ["lofi", "hifi2", "hifi4"])
+def test_rows(device, fidelity, rows):
+    run_exact(device, f"rows {rows} {fidelity}", 4, 2, rows=rows, fidelity=fidelity, kb=2)
+
+
+@pytest.mark.parametrize("ct", [1, 2, 4, 8])
+@pytest.mark.parametrize("fidelity", ["hifi2", "hifi4"])
+def test_ct(device, fidelity, ct):
+    run_exact(device, f"ct {ct} {fidelity}", 4, ct, fidelity=fidelity, kb=1)
+
+
+@pytest.mark.parametrize("fmt", ["bfp4", "bfp8", "bf16"])
+@pytest.mark.parametrize("fidelity", ["lofi", "hifi2", "hifi4", "p02"])
+def test_formats(device, fidelity, fmt):
+    run_exact(device, f"fmt {fmt} {fidelity}", 4, 2, fmt=fmt, fidelity=fidelity, kb=2)
+
+
+@pytest.mark.parametrize("layout", ["default_split", "dense_split"])
+@pytest.mark.parametrize("fidelity", ["lofi", "hifi2", "hifi4"])
+def test_column_major(device, fidelity, layout):
+    run_exact(device, f"column-major {layout} {fidelity}", 6, 4, fidelity=fidelity, layout=layout, column_major=True)
+
+
+def test_long_k(device):
+    """K = 6144 in 6 blocks of 32 K tiles, 2 output tiles, HiFi4: the unit the projections call q_a."""
+    run_exact(device, "K 6144 hifi4", 192, 2, fidelity="hifi4", kb=32)
