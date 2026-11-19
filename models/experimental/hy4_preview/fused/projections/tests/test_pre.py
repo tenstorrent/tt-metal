@@ -16,6 +16,10 @@ from models.experimental.hy4_preview.fused.projections import program as P
 from models.experimental.hy4_preview.fused.projections.tests.harness import check, random_input, random_reference, tables
 
 FORMATS = {"bfp8": ("bfp8", 1), "bfp4x2": ("bfp4", 2), "bfp4": ("bfp4", 1)}
+# pcc against the reference, by weight format. Measured on the board with these random weights (logs
+# mk7_all_board_1, mk7_final_board_1): BFP8 0.99976 to 0.99989 (custom_mm is LoFi: the multiplier cuts a BFP8 weight
+# to about 5 significant bits, gain 0.973 to 0.988), two BFP4 terms 0.9988 to 0.9996, one BFP4 term 0.987 to 0.994.
+THRESHOLD = {"bfp8": 0.9995, "bfp4x2": 0.998, "bfp4": 0.98}
 
 
 def stored_share(w, fmt, terms):
@@ -70,4 +74,4 @@ def test_pre_random(device, chip, full, fmt):
     op, w, y, scale = run_pre(device, chip, full, f, terms)
     if P.MOCK:
         return
-    check_pre(f"pre chip {chip} {'full' if full else 'shared'} {fmt}", op, w, y, scale, f, terms)
+    check_pre(f"pre chip {chip} {'full' if full else 'shared'} {fmt}", op, w, y, scale, f, terms, THRESHOLD[fmt])

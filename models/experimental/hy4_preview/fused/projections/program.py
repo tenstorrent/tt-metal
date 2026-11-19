@@ -33,6 +33,19 @@ result; weights are BFP8 as well as BFP4; finishing happens on the core that did
 leave DEST (the MoE's finisher takes FP32 partials through a circular buffer, which arrive at BF16 precision).
 
 Interfaces are in the builders' docstrings (pre_units, query_units, post_units).
+
+Measured on the board, one chip, 8 rows, 2026-11-19 (logs mk7_all_board_1, mk7_final_board_1; tests/):
+  * traced, us per program as a trace of its own / with 8 calls per trace (kernel binaries resident), BFP8, and the
+    same program with every kernel returning at once (its launch floor):
+        pre 42.2 / 24.4 (floor 21.0 / 14.1)    pre of a full layer 49.4 / 27.0 (26.3 / 18.0)
+        query 47.5 / 23.8 (28.1 / 19.0)        post 47.5 / 27.4 (30.7 / 21.9)
+    Two BFP4 terms cost 0.1 to 1.2 us more. The programs are bound by their launch and their hand-overs, not by DRAM
+    or the matmuls (pre: 5.8 us shorter without the DRAM reads, 1.8 us without the matmuls); fewer, larger units are
+    faster (pre with 6 units 38.6, query with 8 units 35.3 against 81 with 30, post with 28 units 42.7).
+  * custom_mm is LoFi (tests/test_probe.py): the left operand is rounded to 7 significant bits (1.99609375 comes
+    back as 2.0), a BFP8 weight is seen cut to about 5 significant bits (32% of the entries differ from the stored
+    value, gain 0.988), a BFP4 weight is seen as stored in 99.9% of the entries and one quantisation step off in the
+    rest (3% relative rms on random weights, whatever the block size of the stream).
 """
 
 from __future__ import annotations

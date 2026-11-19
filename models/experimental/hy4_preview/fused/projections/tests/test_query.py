@@ -17,7 +17,7 @@ from loguru import logger
 from models.experimental.hy4_preview.fused.projections import layout as L
 from models.experimental.hy4_preview.fused.projections import program as P
 from models.experimental.hy4_preview.fused.projections.tests.harness import check, random_input, random_reference, tables
-from models.experimental.hy4_preview.fused.projections.tests.test_pre import FORMATS, stored_share
+from models.experimental.hy4_preview.fused.projections.tests.test_pre import FORMATS, THRESHOLD, stored_share
 
 
 def query_inputs(lw, seed=1):
@@ -65,4 +65,4 @@ def test_query_random(device, chip, fmt):
     op, w, q_a, lanes, d_cos, d_sin = run_query(device, chip, f, terms)
     if P.MOCK:
         return
-    check_query(f"query chip {chip} {fmt}", op, w, q_a, lanes, d_cos, d_sin, f, terms)
+    check_query(f"query chip {chip} {fmt}", op, w, q_a, lanes, d_cos, d_sin, f, terms, THRESHOLD[fmt])

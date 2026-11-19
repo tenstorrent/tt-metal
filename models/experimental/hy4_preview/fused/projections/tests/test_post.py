@@ -16,7 +16,7 @@ from loguru import logger
 from models.experimental.hy4_preview.fused.projections import layout as L
 from models.experimental.hy4_preview.fused.projections import program as P
 from models.experimental.hy4_preview.fused.projections.tests.harness import check, random_input, random_reference
-from models.experimental.hy4_preview.fused.projections.tests.test_pre import FORMATS, stored_share
+from models.experimental.hy4_preview.fused.projections.tests.test_pre import FORMATS, THRESHOLD, stored_share
 
 
 def post_inputs(w, seed=2):
@@ -59,4 +59,4 @@ def test_post_random(device, chip, fmt):
     op, w, ctx, gate = run_post(device, chip, f, terms)
     if P.MOCK:
         return
-    check_post(f"post chip {chip} {fmt}", op, w, ctx, gate, f, terms)
+    check_post(f"post chip {chip} {fmt}", op, w, ctx, gate, f, terms, THRESHOLD[fmt])
