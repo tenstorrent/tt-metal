@@ -29,6 +29,12 @@
 //   - an op's number of routes with bit 8 set (OP_NO_OWN_SLOT): the payload goes to the routes only; this chip has
 //     no slot of its own in the landing and counts nothing here (a member of a reduce towards another chip).
 //   - no routes at all (compile-time arg 0) and no connections: every op is this chip's own copy (a one-chip run).
+//   - the first argument with bit 30 set (READY_HAS_SERVED; with bit 31 only): one more argument follows the four
+//     head arguments, the address of a second persistent L1 word on this core, the "served" word. When an op has
+//     been served (every packet handed to the routers and every NoC write out of its staging acknowledged) the
+//     sender adds bit `1 << op` to it by an atomic on itself: whoever handed the op over may then reuse the op's
+//     staging for another op. The reader of the word takes the bits it has seen off again (collective.hpp is not
+//     involved; fused/layer_common/sender.py Sender(served=...)).
 
 #include <cstdint>
 
@@ -53,6 +59,7 @@ static_assert(
     "the sender's routes exceed this RISC's share of the packet header pool");
 constexpr uint32_t header_slots = num_routes == 0 ? 1 : num_routes;
 constexpr uint32_t READY_IS_ADDRESS = 1u << 31;
+constexpr uint32_t READY_HAS_SERVED = 1u << 30;
 constexpr uint32_t OP_ROUTES_MASK = 0xFFu;
 constexpr uint32_t OP_NO_OWN_SLOT = 1u << 8;
 
@@ -78,10 +85,13 @@ struct Op {
 void kernel_main() {
     [[maybe_unused]] uint32_t stamps[5] = {hy4_collective::now(), 0, 0, 0, 0};  // start, open, ready, sent, closed
     size_t arg = 0;
-    const uint32_t ready_id = get_arg_val<uint32_t>(arg++);
+    const uint32_t ready_word = get_arg_val<uint32_t>(arg++);
     const uint32_t num_ops = get_arg_val<uint32_t>(arg++);
     const uint32_t num_connections = get_arg_val<uint32_t>(arg++);
     const uint32_t routes_given = get_arg_val<uint32_t>(arg++);
+    const bool has_served = (ready_word & READY_IS_ADDRESS) != 0 && (ready_word & READY_HAS_SERVED) != 0;
+    const uint32_t served_address = has_served ? get_arg_val<uint32_t>(arg++) : 0;
+    const uint32_t ready_id = has_served ? (ready_word & ~READY_HAS_SERVED) : ready_word;
     const size_t route_table = arg;
     arg += routes_given * ROUTE_ARGS;
 
@@ -198,6 +208,9 @@ void kernel_main() {
             }
             served_bits += 1u << (2 * k + parity);
             pending &= ~(1u << k);
+            if (has_served) {
+                noc_semaphore_inc(get_noc_addr(served_address), 1u << k);
+            }
             served = true;
         }
 #if HY4_COLLECTIVE_WAIT_LIMIT != 0

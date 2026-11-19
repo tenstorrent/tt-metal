@@ -178,7 +178,17 @@ class Transport:
         root_reduce_cores=None,
         wait_limit=cl.DEFAULT_WAIT_LIMIT,
         timing=False,
+        arena=None,
+        x_address=None,
+        served_word=None,
     ):
+        """arena: (tensor, {"staging": offset, "landing1": offset, "landing2": offset}): the staging and the two
+        landings are ranges of that L1 tensor (one over the whole worker grid, so that each core uses its copy for
+        its own role and the address space taken is the largest role instead of the sum: layer_attn/PLAN.md section
+        4) instead of tensors made here. x_address: the hub's x buffer as an L1 address on the hub core (a range of
+        the caller's own tensor) instead of a tensor. served_word: the index of a transport word the chip's sender
+        reports its served ops in (Sender(served=...); bit k = op k), or None: the sender as it always was."""
+        self.served_word = served_word
         self.mesh_device, self.topo = mesh_device, topology
         self.hub_core = tuple(hub_core)
         self._sender = {False: tuple(sender_core), True: tuple(root_sender_core or sender_core)}
@@ -199,11 +209,22 @@ class Transport:
         grid = mesh_device.compute_with_storage_grid_size()
         self.grid = (grid.x, grid.y)
         self.words = core_buffer(mesh_device, grid_set(mesh_device), 4 * WORDS, ttnn.uint32, width=WORDS)
-        self.staging = core_buffer(mesh_device, list(self._sender.values()), self.payload_bytes)
-        all_reduce = self._reduce[False] + self._reduce[True]
-        self.landing1 = core_buffer(mesh_device, all_reduce, cols * self.part_bytes)
-        self.landing2 = core_buffer(mesh_device, all_reduce, rows * self.part_bytes)
-        self.x = x if x is not None else core_buffer(mesh_device, [self.hub_core], self.payload_bytes)
+        self._arena = arena is not None
+        self._offset = {"staging": 0, "landing1": 0, "landing2": 0}
+        if self._arena:
+            tensor, offsets = arena
+            self.staging = self.landing1 = self.landing2 = tensor
+            self._offset = {k: int(offsets[k]) for k in self._offset}
+            assert all(v % 64 == 0 for v in self._offset.values())
+        else:
+            self.staging = core_buffer(mesh_device, list(self._sender.values()), self.payload_bytes)
+            all_reduce = self._reduce[False] + self._reduce[True]
+            self.landing1 = core_buffer(mesh_device, all_reduce, cols * self.part_bytes)
+            self.landing2 = core_buffer(mesh_device, all_reduce, rows * self.part_bytes)
+        if x_address is not None:
+            self.x = None
+        else:
+            self.x = x if x is not None else core_buffer(mesh_device, [self.hub_core], self.payload_bytes)
         self._words_zero = ttnn.from_torch(
             torch.zeros(grid.x * grid.y, WORDS, dtype=torch.int32),
             dtype=ttnn.uint32,
@@ -212,10 +233,10 @@ class Transport:
         )
         ttnn.synchronize_device(mesh_device)
         self.words_address = address(self.words)
-        self.staging_address = address(self.staging)
-        self.landing1_address = address(self.landing1)
-        self.landing2_address = address(self.landing2)
-        self.x_address = address(self.x)
+        self.staging_address = address(self.staging) + self._offset["staging"]
+        self.landing1_address = address(self.landing1) + self._offset["landing1"]
+        self.landing2_address = address(self.landing2) + self._offset["landing2"]
+        self.x_address = int(x_address) if x_address is not None else address(self.x)
         self.defines = [
             ("HY4L_WORDS", f"{self.words_address}u"),
             ("HY4L_WAIT_LIMIT", f"{self.wait_limit}u"),
@@ -241,6 +262,8 @@ class Transport:
         return self.words_address + 4 * index
 
     def io(self):
+        if self._arena:
+            return [self.words, self.staging] + ([self.x] if self.x is not None else [])
         return [self.words, self.staging, self.landing1, self.landing2, self.x]
 
     def l1_bytes(self) -> int:
@@ -274,28 +297,44 @@ class Transport:
     def add_sender(self, desc, coord):
         """Append the chip's sender kernel with its ops."""
         coord = tuple(coord)
-        topo = self.topo
-        sender = Sender(self.mesh_device, coord, self.sender_core(coord), self.word_address(W_READY), self.wait_limit)
-        if coord == topo.root:
-            op = sender.op(
-                self.staging_address, self.payload_bytes, min(self.chunk, self.payload_bytes), self.hub_core,
-                self.x_address, self.word_address(W_X), topo.x_routes(), own=True,
-            )
-            assert op == self.X_OP
+        served = None if self.served_word is None else self.word_address(self.served_word)
+        sender = Sender(
+            self.mesh_device, coord, self.sender_core(coord), self.word_address(W_READY), self.wait_limit, served=served
+        )
+        if coord == self.topo.root:
+            self.broadcast_op(sender)
         else:
-            head = topo.is_head(coord)
-            target = topo.root if head else topo.head(coord)
-            base = self.landing2_address + topo.idx2(coord) * self.part_bytes if head else (
-                self.landing1_address + topo.idx1(coord) * self.part_bytes
-            )
-            counter = self.word_address(W_S2 if head else W_S1)
-            for k, core in enumerate(self.reduce_cores(target)):
-                op = sender.op(
-                    self.staging_address + k * self.part_bytes, self.part_bytes, min(self.chunk, self.part_bytes),
-                    core, base, counter, [unicast(target)], own=False,
-                )
-                assert op == k
+            self.reduce_ops(sender, coord)
         return sender.finish(desc)
+
+    def broadcast_op(self, sender):
+        """The root's broadcast as the FIRST op of a caller's Sender (a program whose sender has further ops)."""
+        topo = self.topo
+        op = sender.op(
+            self.staging_address, self.payload_bytes, min(self.chunk, self.payload_bytes), self.hub_core,
+            self.x_address, self.word_address(W_X), topo.x_routes(), own=True,
+        )
+        assert op == self.X_OP
+        return op
+
+    def reduce_ops(self, sender, coord):
+        """The reduce's ops of a chip that is not the root as the FIRST ``parts`` ops of a caller's Sender: a chip
+        that is not a head sends its partial to its head, a head its row sum to the root."""
+        coord = tuple(coord)
+        topo = self.topo
+        assert coord != topo.root
+        head = topo.is_head(coord)
+        target = topo.root if head else topo.head(coord)
+        base = self.landing2_address + topo.idx2(coord) * self.part_bytes if head else (
+            self.landing1_address + topo.idx1(coord) * self.part_bytes
+        )
+        counter = self.word_address(W_S2 if head else W_S1)
+        for k, core in enumerate(self.reduce_cores(target)):
+            op = sender.op(
+                self.staging_address + k * self.part_bytes, self.part_bytes, min(self.chunk, self.part_bytes),
+                core, base, counter, [unicast(target)], own=False,
+            )
+            assert op == k
 
     def add_reduce(self, desc, coord, f_targets=None, f_address=0):
         """Append the reduce cores' kernels and buffers of a head. The root's write F to ``f_targets``: per reduce
@@ -324,11 +363,12 @@ class Transport:
                 format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=cb, data_format=ttnn.bfloat16, page_size=TILE_BYTES)],
             )
 
-        cbs = [over(CB_S1, landing1, 0, n1 * self.part_bytes)]
+        o1, o2 = self._offset["landing1"], self._offset["landing2"]
+        cbs = [over(CB_S1, landing1, o1, n1 * self.part_bytes)]
         if root:
             cbs += [
-                over(CB_SUM, landing2, topo.idx2(coord) * self.part_bytes, self.part_bytes),
-                over(CB_S2, landing2, 0, n2 * self.part_bytes),
+                over(CB_SUM, landing2, o2 + topo.idx2(coord) * self.part_bytes, self.part_bytes),
+                over(CB_S2, landing2, o2, n2 * self.part_bytes),
                 scratch(CB_F),
             ]
         else:
@@ -445,5 +485,5 @@ class Transport:
         ttnn.synchronize_device(self.mesh_device)
 
     def release(self):
-        for t in (self.words, self.staging, self.landing1, self.landing2):
+        for t in (self.words,) if self._arena else (self.words, self.staging, self.landing1, self.landing2):
             ttnn.deallocate(t)

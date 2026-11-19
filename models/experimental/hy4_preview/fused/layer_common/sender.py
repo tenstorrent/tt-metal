@@ -28,6 +28,7 @@ import ttnn
 from models.experimental.hy4_preview.fused.collective import collective as cl
 
 READY_IS_ADDRESS = 1 << 31
+READY_HAS_SERVED = 1 << 30
 OP_NO_OWN_SLOT = 1 << 8
 MAX_OPS = cl.MAX_OPS
 
@@ -66,11 +67,19 @@ class Sender:
 
     ``ready_address``: a persistent, host-zeroed L1 word on the sender core. A core hands an op over by writing the
     payload to ``staging`` on the sender core and then adding ``bit(k)`` to that word (one NoC atomic; several ops
-    in one add is fine)."""
+    in one add is fine).
 
-    def __init__(self, mesh_device, coord, sender_core, ready_address, wait_limit=cl.DEFAULT_WAIT_LIMIT, link=0):
+    ``served``: the address of a second persistent, host-zeroed L1 word on the sender core, or None. With it the
+    sender adds ``1 << k`` to that word (an atomic on itself) once op k is served: every packet handed to the
+    routers and every NoC write out of the op's staging acknowledged, so the staging may be reused for another op.
+    The reader takes the bits it has seen off the word again."""
+
+    def __init__(
+        self, mesh_device, coord, sender_core, ready_address, wait_limit=cl.DEFAULT_WAIT_LIMIT, link=0, served=None
+    ):
         self.mesh_device, self.coord, self.sender_core = mesh_device, tuple(coord), tuple(sender_core)
         self.ready_address, self.wait_limit, self.link = int(ready_address), int(wait_limit), link
+        self.served = None if served is None else int(served)
         self.ops = []
 
     @staticmethod
@@ -111,6 +120,9 @@ class Sender:
         num_routes = len(route_keys)
         assert num_routes <= cl.PACKET_HEADERS_PER_RISC, f"{num_routes} routes, {cl.PACKET_HEADERS_PER_RISC} packet headers"
         head = [self.ready_address | READY_IS_ADDRESS, len(self.ops), len(connection_nodes), num_routes]
+        if self.served is not None:
+            head[0] |= READY_HAS_SERVED
+            head.append(self.served)
         kernel = ttnn.KernelDescriptor(
             kernel_source=f"{cl.KERNELS}/collective_sender.cpp",
             core_ranges=cl.core_set([self.sender_core]),
