@@ -57,7 +57,7 @@ def test_precision_checkpoint(device, layer):
     q_a, lanes = query_inputs(lw, seed=10 + layer)
     _, _, d_cos, d_sin = tables()
     ctx, gate = post_inputs(w, seed=10 + layer)
-    pre_ref = L.pre_golden(y, scale, w)
+    pre_ref = L.pre_golden(y, scale, w, d_cos, d_sin)
     q_ref, _ = L.query_golden(q_a, lanes, d_cos, d_sin, w)
     post_ref, gated_ref = L.post_golden(ctx, gate, w)
 
@@ -69,7 +69,7 @@ def test_precision_checkpoint(device, layer):
         f, terms = FORMATS[fmt]
         cache = lambda group: prepare.stream_cache(prepare.DEFAULT_OUT, layer, fmt, CHIP, group)
         op = P.pre_program(device, w, fmt=f, terms=terms, cache=cache("pre"))
-        op.set_x(y)
+        op.set_x(torch.cat((y, L.rope_tile(d_cos), L.rope_tile(d_sin)), dim=1))
         op.set_params(scale=scale)
         op()
         if not P.MOCK:
@@ -81,7 +81,7 @@ def test_precision_checkpoint(device, layer):
             report("gate (after sigmoid)", fmt, pre_ref["gate"], out[:, P.PRE_GATE * L.TILE : P.PRE_IDX * L.TILE])
             report("q_a lane sums", fmt, pre_ref["lanes"], L.stat_tile_lanes(stat))
             if "idx_q" in w:
-                report("index query (fused weight)", fmt, pre_ref["idx_q"], out[:, P.PRE_IDX * L.TILE :])
+                report("index query (fused weight, RoPE, Hadamard)", fmt, pre_ref["idx_q_dev"], out[:, P.PRE_IDX * L.TILE :])
         op = P.query_program(device, w, fmt=f, terms=terms, cache=cache("query"))
         op.set_x(torch.cat((q_a, L.rope_tile(d_cos), L.rope_tile(d_sin)), dim=1))
         op.set_params(lanes=lanes)
@@ -110,7 +110,7 @@ def test_precision_checkpoint(device, layer):
         report(f"pool {L.pool_of(CHIP, lw.full)}", form, pre_ref["pool"], ttnn_matmul(device, xn, w["pool"]))
     report("gate (after sigmoid)", form, pre_ref["gate"], torch.sigmoid(ttnn_matmul(device, xn, w["gate"])))
     if "idx_q" in w:
-        report("index query (fused weight)", form, pre_ref["idx_q"], ttnn_matmul(device, xn, w["idx_q"]))
+        report("index query (fused weight, before RoPE)", form, pre_ref["idx_q"], ttnn_matmul(device, xn, w["idx_q"]))
     s = L.norm_scalar(lanes)
     qn = bf16(q_a * s[:, None])
     q_abs, q_rope = [], []

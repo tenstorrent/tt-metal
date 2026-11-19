@@ -43,7 +43,7 @@ def test_split_is_the_reference():
     cos, sin, d_cos, d_sin = tables()
     lw = L.layer_weights(ref.weights(), gamma, indexer.weights())
     shares = [L.chip_weights(lw, c) for c in range(L.CHIPS)]
-    pre = [L.pre_golden(y, scale, w) for w in shares]
+    pre = [L.pre_golden(y, scale, w, d_cos, d_sin) for w in shares]
 
     with torch.no_grad():
         r_q_a = F.linear(x, ref.q_a_proj)
@@ -69,6 +69,12 @@ def test_split_is_the_reference():
     idx = torch.cat([p["idx_q"] for p in pre], dim=1).reshape(L.ROWS, 32, 128)
     r_idx = F.linear(r_q_resid, indexer.wq_b).reshape(L.ROWS, 32, 128)[:, :, frames.index_key_perm(128, 64)]
     check("index queries before RoPE, times the norm scalar", r_idx, idx * s[:, None, None], 0.99999)
+
+    # ... and in the cache's frame (RoPE, Hadamard basis): frames.index_to_device of the reference's queries
+    idx_dev = torch.cat([p["idx_q_dev"] for p in pre], dim=1).reshape(L.ROWS, 32, 128)
+    with torch.no_grad():
+        r_idx_dev = frames.index_to_device(indexer.queries(r_q_resid, cos, sin), 64)
+    check("index queries in the cache's frame, times the norm scalar", r_idx_dev, idx_dev * s[:, None, None], 0.99999)
 
     # X3: the absorbed queries of every chip's heads, as the pages the sparse attention reads
     dec = Hy4AttentionDecode(ref)

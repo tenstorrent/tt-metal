@@ -14,9 +14,10 @@ Every program is a set of UNITS on separate cores plus the hub. A unit is
                    RoPE, the gate multiply, the lane sums of squares, rounding
     destination    ct tiles of the output buffer in the hub's L1, or of the activation buffer on every core
 
-and runs three kernels: the MoE piece's weight streamer unchanged (fused/moe/kernels/stream_reader.cpp with
-STREAM_FIXED: one fixed item per core), kernels/proj_compute.cpp and kernels/proj_writer.cpp. The hub
-(kernels/proj_hub.cpp, from the MoE piece's) multicasts the input buffer and the meta page and releases the cores.
+and runs three kernels: kernels/proj_reader.cpp (the weight streamer, from the MoE piece's), proj_compute.cpp and
+proj_writer.cpp. The hub (kernels/proj_hub.cpp, from the MoE piece's) multicasts the input buffer and the meta page
+and releases the cores. The programs have no program semaphores (they are rewritten on every core at each launch):
+the release is a word of a persistent L1 tensor, the hand-overs between stages are counters in the meta page.
 
     pre     x [8, 6144]                 -> q_a's 2 tiles (+ lane sums), the pool tile, the gate's 16 tiles (sigmoid),
                                            on full layers the index head's 4 query tiles
@@ -26,10 +27,10 @@ STREAM_FIXED: one fixed item per core), kernels/proj_compute.cpp and kernels/pro
                                            o_proj's rows of the 2 heads: the chip's partial [8, 6144]
 
 What was generalised from the MoE program: its gate|up, finisher and down roles are one unit type here (any K, any
-ct, the left operand from either buffer, the finishing as a mode), the streamer's "item" is a unit's whole block with
-both terms back to back (no union, so nothing of the routing words is used), weights are BFP8 as well as BFP4, and
-finishing happens on the core that did the matmul, on FP32 sums that never leave DEST (the MoE's finisher takes FP32
-partials through a circular buffer, which arrive at BF16 precision).
+ct, the left operand from either buffer, the finishing as a mode); the streamer reads one fixed run of bytes per core
+(a unit's block, both terms back to back) and therefore starts with the kernel instead of waiting for the routing
+result; weights are BFP8 as well as BFP4; finishing happens on the core that did the matmul, on FP32 sums that never
+leave DEST (the MoE's finisher takes FP32 partials through a circular buffer, which arrive at BF16 precision).
 
 Interfaces are in the builders' docstrings (pre_units, query_units, post_units).
 """
@@ -43,7 +44,6 @@ from pathlib import Path
 import torch
 
 import ttnn
-from models.experimental.hy4_preview.fused.moe.program import KERNEL_DIR as MOE_KERNELS
 from models.experimental.hy4_preview.fused.moe.program import _crs, hub_tensor, packets, place
 from models.experimental.hy4_preview.fused.projections import layout as L
 
@@ -77,14 +77,14 @@ class Unit:
     wait: tuple = (NO_WAIT, 0)  # (counter, how many stage-1 units must have delivered)
     ctr: int = 0  # the counter a unit with dst_act increments
     aux: int = 0
-    norm_n: int = 0
+    param: int = 0  # the finishing's parameter (kernels/proj_sfpu.hpp finish)
 
     @property
     def k_tiles(self):
         return self.wt.shape[0] // L.TILE
 
     def kind(self):
-        return (self.k_tiles, self.ct, self.fin, self.rnd, self.src_act, self.dst_act, self.norm_n)
+        return (self.k_tiles, self.ct, self.fin, self.rnd, self.src_act, self.dst_act, self.param)
 
 
 def cached_stream_exists(cache):
@@ -132,7 +132,7 @@ class ProjProgram:
         per_bank = -(-len(self.units) // nb)
         self.placement = pl = place(device, per_bank, self.banks, mode)
         self.hub = pl.spare[0]
-        self.defines = [("ROWS", str(L.ROWS)), ("STREAM_FIXED", "1")] + list(defines)
+        self.defines = [("ROWS", str(L.ROWS))] + list(defines)
         self.grid_crs = ttnn.CoreRangeSet(
             [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(pl.grid[0] - 1, pl.grid[1] - 1))]
         )
@@ -176,6 +176,19 @@ class ProjProgram:
         self.stat = hub_tensor(device, self.hub, z(1, 2 * 16 * L.ROWS), ttnn.float32)
         self.meta = hub_tensor(device, self.hub, torch.zeros(1, L.META_IN_WORDS, dtype=torch.int32), ttnn.uint16)
         self.status = hub_tensor(device, self.hub, torch.zeros(1, STATUS_WORDS, dtype=torch.int32), ttnn.uint32)
+        # the go word: 16 words per core of the grid at one L1 address, zero; the hub increments word 0 everywhere
+        n_cores = pl.grid[0] * pl.grid[1]
+        self.go = ttnn.from_torch(
+            torch.zeros(n_cores, 16, dtype=torch.int32),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=device,
+            memory_config=ttnn.MemoryConfig(
+                ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+                ttnn.BufferType.L1,
+                ttnn.ShardSpec(self.grid_crs, [1, 16], ttnn.ShardOrientation.ROW_MAJOR),
+            ),
+        )
         self.set_params()
         self._program = None
 
@@ -213,11 +226,9 @@ class ProjProgram:
         cbs = [  # the whole-grid buffers first: the same address on every core
             self._cb(CB_X, self.grid_crs, ttnn.bfloat16, ROW_TILE, self.x_tiles, row_tile=True),
             self._cb(CB_META, self.grid_crs, ttnn.uint32, META_PAGE, 1),
-            self._cb(CB_CTL, self.grid_crs, ttnn.uint32, 1024, 1),
         ]
         if self.act_tiles:
-            cbs.insert(2, self._cb(CB_ACT, self.grid_crs, ttnn.bfloat16, ROW_TILE, self.act_tiles, row_tile=True))
-        sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, self.grid_crs, 0) for i in range(5)]
+            cbs.append(self._cb(CB_ACT, self.grid_crs, ttnn.bfloat16, ROW_TILE, self.act_tiles, row_tile=True))
 
         dm = ttnn.DataMovementConfigDescriptor
         reader_cfg = dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0)
@@ -241,14 +252,15 @@ class ProjProgram:
 
         status_addr, out_addr, stat_addr = (t.buffer_address() for t in (self.status, self.out, self.stat))
         hub_rt = ttnn.RuntimeArgs()
-        hub_rt[self.hub.x][self.hub.y] = [self.x.buffer_address(), self.meta.buffer_address(), status_addr]
+        go_addr = self.go.buffer_address()
+        hub_rt[self.hub.x][self.hub.y] = [self.x.buffer_address(), self.meta.buffer_address(), status_addr, go_addr]
         kernels = [kernel(KERNEL_DIR / "proj_hub.cpp", h_crs, [CB_X, CB_META, self.x_tiles * ROW_TILE] + mc, hub_rt, writer_cfg)]
 
         kinds = {}
         for i, u in enumerate(self.units):
             kinds.setdefault(u.kind(), []).append(i)
         vcs = self._vcs()
-        for (k_tiles, ct, fin, rnd, src_act, dst_act, norm_n), members in kinds.items():
+        for (k_tiles, ct, fin, rnd, src_act, dst_act, param), members in kinds.items():
             cores = _crs([self.core_of[i] for i in members])
             kb = choose_kb(k_tiles, ct, self.tile_bytes)
             blocks_per_term = k_tiles // kb
@@ -257,7 +269,7 @@ class ProjProgram:
             block_bytes = block_tiles * self.tile_bytes
             cb_in = CB_ACT if src_act else CB_X
             in_push = self.act_tiles if src_act else self.x_tiles
-            has_const = L.FIN_SCALE <= fin <= L.FIN_NORM_ROPE
+            has_const = L.fin_has_const(fin)
             cbs += [
                 self._cb(CB_W, cores, DTYPES[self.fmt], self.tile_bytes, gr * block_tiles),
                 self._cb(CB_OUT, cores, ttnn.bfloat16, ROW_TILE, ct, row_tile=True),
@@ -269,22 +281,26 @@ class ProjProgram:
             r_rt, w_rt, c_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
             for i in members:
                 u, c = self.units[i], self.core_of[i]
-                r_rt[c.x][c.y] = [self.weights.buffer_address(), self.bank_of[i], vcs[i], 0, 1, self.offset_of[i]]
-                w_rt[c.x][c.y] = [u.out_tile, out_addr, status_addr, u.wait[0], u.wait[1], u.ctr, stat_addr]
+                r_rt[c.x][c.y] = [self.weights.buffer_address(), self.bank_of[i], vcs[i], self.offset_of[i]]
+                w_rt[c.x][c.y] = [u.out_tile, out_addr, status_addr, u.wait[0], u.wait[1], u.ctr, stat_addr, go_addr]
                 c_rt[c.x][c.y] = [u.in_first, u.aux]
-            item_bytes = n_blocks * block_bytes
-            reader_ct = [CB_W, CB_CTL, CB_META, 1, item_bytes, n_blocks, block_tiles, block_bytes]
-            reader_ct += [packets(block_bytes), gr, gx, 0]
+            reader_ct = [CB_W, n_blocks, block_tiles, block_bytes, packets(block_bytes), gr, gx]
             writer_ct = [cb_in, CB_META, CB_CTL, CB_SC, CB_OUT, CB_STAT, CB_ACT, in_push, n_blocks, fin, ct]
             writer_ct += [int(dst_act), hub_noc.x, hub_noc.y] + mc
-            compute_ct = [cb_in, CB_W, CB_OUT, CB_SC, CB_STAT, CB_X, in_push, kb, blocks_per_term, ct, fin, rnd, norm_n]
+            compute_ct = [cb_in, CB_W, CB_OUT, CB_SC, CB_STAT, CB_X, in_push, kb, blocks_per_term, ct, fin, rnd, param]
             kernels += [
-                kernel(MOE_KERNELS / "stream_reader.cpp", cores, reader_ct, r_rt, reader_cfg),
+                kernel(KERNEL_DIR / "proj_reader.cpp", cores, reader_ct, r_rt, reader_cfg),
                 kernel(KERNEL_DIR / "proj_writer.cpp", cores, writer_ct, w_rt, writer_cfg),
                 kernel(KERNEL_DIR / "proj_compute.cpp", cores, compute_ct, c_rt, compute_cfg),
             ]
-        program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
-        return program, [self.weights, self.x, self.meta, self.status, self.stat, self.out]
+        program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+        return program, [self.weights, self.x, self.meta, self.status, self.stat, self.go, self.out]
+
+    def reset(self):
+        """Zero the go word on every core: after a run in which a unit gave up before the hub's release arrived."""
+        n_cores = self.placement.grid[0] * self.placement.grid[1]
+        host = ttnn.from_torch(torch.zeros(n_cores, 16, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.copy_host_to_device_tensor(host, self.go)
 
     def _vcs(self):
         """A NOC0 virtual channel per unit, distinct from earlier units on the same row where possible."""
@@ -351,19 +367,30 @@ class ProjProgram:
 PRE_QA, PRE_POOL, PRE_GATE = 0, 2, 3
 PRE_GATE_TILES = L.HEADS_PER_CHIP * L.V // L.TILE  # 16
 PRE_IDX = PRE_GATE + PRE_GATE_TILES  # 19
-PRE_X_TILES = L.HIDDEN // L.TILE
+PRE_HIDDEN_TILES = L.HIDDEN // L.TILE
+PRE_X_TILES = PRE_HIDDEN_TILES + 2  # x | cos | sin
+IDX_TILES = L.IDX_DIM // L.TILE  # 4
 
 
-def pre_units(w, gate_ct=2, idx_ct=2):
+def f32_bits(v):
+    import struct
+
+    return struct.unpack("<I", struct.pack("<f", float(v)))[0]
+
+
+def pre_units(w, gate_ct=2):
     """The pre group: every unit takes the broadcast x.
 
     in    input buffer: x [8, 6144] as 192 BF16 row tiles, NOT normalised (what the iHC site's pre-mix leaves: its
-          ``y``, fused/ihc_site/op.py); parameter page: scale[8] = 1 / RMS per row (its ``stat``). The input norm's
-          weight is folded into the weights.
+          ``y``, fused/ihc_site/op.py), then one cos and one sin tile of the rows' positions (layout.rope_tile; used on
+          full layers); parameter page: scale[8] = 1 / RMS per row (its ``stat``). The input norm's weight is
+          folded into the weights.
     out   output buffer, tiles: 0..1 q_a's columns [64 c, 64 c + 64), rounded to 7 significant bits (the left
           operand of q_b) | 2 the chip's pool tile (layout.pool: a column of the raw latent row, of the raw index
           key, or the head weights) | 3..18 the gate of heads 2 c, 2 c + 1 after the sigmoid | 19..22 on full layers
-          the index head's query, before RoPE and the Hadamard basis.
+          index head c's query for the 8 rows, [8, 128] in the cache's frame (RoPE on the leading 64 dims, Hadamard
+          basis), without q_a's norm scalar and without the head weight (both are positive-or-signed per-row
+          factors the scan takes as multipliers: fused/indexer_scan/CONTRACT.md "fold = False").
           statistic tile (FP32): the lane sums of q_a's squares (layout.stat_tile_lanes).
     Tiles 0..2, 19..22 and the statistic tile are the chip's payload of Xa; the gate stays on the chip (post group).
     """
@@ -375,14 +402,28 @@ def pre_units(w, gate_ct=2, idx_ct=2):
         units.append(Unit(f"gate{n}", wt, gate_ct, fin=L.FIN_SIGMOID, out_tile=PRE_GATE + n))
     if "idx_q" in w:
         assert w["idx_q"].shape[0] == L.HIDDEN, "the pre group takes the fused index-query weight"
-        for n in range(0, L.IDX_DIM // L.TILE, idx_ct):
-            wt = w["idx_q"][:, L.TILE * n : L.TILE * (n + idx_ct)]
-            units.append(Unit(f"idx_q{n}", wt, idx_ct, fin=L.FIN_SCALE, out_tile=PRE_IDX + n))
+        sign, magnitude = L.hadamard_sign()
+        rope, rest = w["idx_q"][:, : L.ROPE], w["idx_q"][:, L.ROPE :]
+        units += [
+            Unit("idx.rope", rope, 2, fin=L.FIN_SCALE_ROPE, rnd=RND_7, dst_act=True, out_tile=0, aux=PRE_HIDDEN_TILES),
+            Unit("idx.pass", rest, 2, fin=L.FIN_SCALE, rnd=RND_7, dst_act=True, out_tile=2),
+            # the Hadamard basis: +-1 weights (exact in any format), the magnitude as the finishing's constant
+            Unit(
+                "idx.hadamard",
+                sign,
+                IDX_TILES,
+                fin=L.FIN_CONST,
+                src_act=True,
+                out_tile=PRE_IDX,
+                wait=(0, 2),
+                param=f32_bits(magnitude),
+            ),
+        ]
     return units
 
 
 def pre_out_tiles(w):
-    return PRE_IDX + (L.IDX_DIM // L.TILE if "idx_q" in w else 0)
+    return PRE_IDX + (IDX_TILES if "idx_q" in w else 0)
 
 
 Q_A_TILES = L.Q_LORA // L.TILE  # 64
@@ -416,7 +457,7 @@ def query_units(w, nope_ct=3, absorb_ct=4):
                     dst_act=True,
                     out_tile=NOPE_TILES * j + n,
                     ctr=j,
-                    norm_n=L.Q_LORA,
+                    param=L.Q_LORA,
                 )
             )
         units.append(
@@ -427,7 +468,7 @@ def query_units(w, nope_ct=3, absorb_ct=4):
                 fin=L.FIN_NORM_ROPE,
                 out_tile=LAT_TILES * j + ABS_TILES,
                 aux=Q_A_TILES,
-                norm_n=L.Q_LORA,
+                param=L.Q_LORA,
             )
         )
         for n in range(0, ABS_TILES, absorb_ct):
@@ -495,8 +536,9 @@ def post_units(w, value_ct=4, o_ct=4):
     return units
 
 
-def pre_program(device, w, gate_ct=2, idx_ct=2, **kw):
-    return ProjProgram(device, pre_units(w, gate_ct, idx_ct), PRE_X_TILES, pre_out_tiles(w), **kw)
+def pre_program(device, w, gate_ct=2, **kw):
+    act_tiles = IDX_TILES if "idx_q" in w else 0
+    return ProjProgram(device, pre_units(w, gate_ct), PRE_X_TILES, pre_out_tiles(w), act_tiles, **kw)
 
 
 def query_program(device, w, nope_ct=3, absorb_ct=4, **kw):

@@ -12,7 +12,7 @@
 // channel.
 //
 // A unit that is never released does not take its weights: the wait for room in the ring is bounded
-// (HY4_SPIN_LIMIT polls), after which the stream ends once its outstanding reads have landed.
+// (8 x HY4_SPIN_LIMIT polls), after which the stream ends once its outstanding reads have landed.
 //
 // runtime args: [w_addr, bank_id, vc, core_offset_bytes]
 // compile-time args: [cb_w, n_blocks, block_tiles, block_bytes, n_pk, ring_blocks, extra_in_flight]
@@ -23,11 +23,15 @@
 #include "proj_common.hpp"
 
 namespace {
-// Room for `tiles` more pages at the back of cb, polled so that a core nobody releases still ends.
+// Room for `tiles` more pages at the back of cb, polled so that a core nobody releases still ends. The bound is
+// several times the data-movement kernel's own (its wait for the release, then for its group's tiles): the stream
+// must outlast a unit that starts late.
 FORCE_INLINE bool room(uint32_t cb, uint32_t tiles) {
-    for (uint32_t spin = 0; spin < HY4_SPIN_LIMIT; ++spin) {
-        if (cb_pages_reservable_at_back(cb, tiles)) {
-            return true;
+    for (uint32_t round = 0; round < 8; ++round) {
+        for (uint32_t spin = 0; spin < HY4_SPIN_LIMIT; ++spin) {
+            if (cb_pages_reservable_at_back(cb, tiles)) {
+                return true;
+            }
         }
     }
     return false;

@@ -4,21 +4,20 @@
 // Control and output of one projection unit of the Hy4 decode projection programs (BRISC, NOC1)
 // (fused/projections/program.py).
 //
-// 1. Wait (bounded) for the hub's release: the left operand buffer and the meta page are in this core's L1. The
-//    weight streamer is started at once (control word + local semaphore), the block count goes to the compute
-//    threads (mailboxes).
+// 1. Wait (bounded) for the hub's release (the go word): the left operand buffer and the meta page are in this
+//    core's L1. The block count goes to the compute threads (mailboxes); the weight streamer runs on its own from
+//    the start of the kernel.
 // 2. The unit's constant page for the SFPU (proj_sfpu.hpp) is built from the meta page's parameters.
 // 3. A unit of a second stage reads its left operand from the activation buffer, which first-stage units fill by
 //    multicast: it waits (bounded) until its group's counter in the meta page reached `wait_need`.
-// 4. The unit's output tiles go either to the output buffer in the hub's L1 (then the hub's semaphore SEM_OUT is
-//    incremented), or by multicast to every core's activation buffer (then the group's counter is incremented by
+// 4. The unit's output tiles go either to the output buffer in the hub's L1, or by multicast to every core's activation buffer (then the group's counter is incremented by
 //    multicast). A statistic tile (FIN_STAT) goes to the hub's statistic buffer.
 //
 // Every wait on another core and on the NOC is bounded (proj_dm.hpp): a unit that times out reports in the hub's
 // status words and carries on with what it has, so the program always ends.
 //
-// runtime args: [out_tile0, out_addr, status_addr, wait_idx, wait_need, ctr_idx, stat_addr]
-// compile-time args: [cb_in, cb_meta, cb_ctl, cb_sc, cb_out, cb_stat, cb_act, in_push, n_blocks, fin, ct, dst_act,
+// runtime args: [out_tile0, out_addr, status_addr, wait_idx, wait_need, ctr_idx, stat_addr, go_addr]
+// compile-time args: [cb_in, cb_meta, cb_ctl (unused), cb_sc, cb_out, cb_stat, cb_act, in_push, n_blocks, fin, ct, dst_act,
 //                     hub_x, hub_y, mc_x0, mc_y0, mc_x1, mc_y1, mc_dests]
 
 #include <stdint.h>
@@ -29,6 +28,9 @@
 #include "proj_dm.hpp"
 
 void kernel_main() {
+#ifdef HY4_EMPTY  // measurement only: the launch floor of the program
+    return;
+#endif
     const uint32_t out_tile0 = get_arg_val<uint32_t>(0);
     const uint32_t out_addr = get_arg_val<uint32_t>(1);
     const uint32_t status_addr = get_arg_val<uint32_t>(2);
@@ -36,10 +38,10 @@ void kernel_main() {
     const uint32_t wait_need = get_arg_val<uint32_t>(4);
     const uint32_t ctr_idx = get_arg_val<uint32_t>(5);
     const uint32_t stat_addr = get_arg_val<uint32_t>(6);
+    const uint32_t go_addr = get_arg_val<uint32_t>(7);
 
     constexpr uint32_t cb_in = get_compile_time_arg_val(0);
     constexpr uint32_t cb_meta = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_ctl = get_compile_time_arg_val(2);
     constexpr uint32_t cb_sc = get_compile_time_arg_val(3);
     constexpr uint32_t cb_out = get_compile_time_arg_val(4);
     constexpr uint32_t cb_stat = get_compile_time_arg_val(5);
@@ -56,20 +58,18 @@ void kernel_main() {
     constexpr uint32_t mc_x1 = get_compile_time_arg_val(16);
     constexpr uint32_t mc_y1 = get_compile_time_arg_val(17);
     constexpr uint32_t mc_dests = get_compile_time_arg_val(18);
-    constexpr bool has_const = fin >= hy4proj::FIN_SCALE && fin <= hy4proj::FIN_NORM_ROPE;
+    constexpr bool has_const = hy4proj::fin_has_const(fin);
     constexpr uint32_t out_bytes = ct * hy4proj::ROW_TILE_BYTES;
 
     const uint32_t meta_l1 = get_write_ptr(cb_meta);
     const uint32_t scratch = meta_l1 + hy4proj::META_SCRATCH;
-    volatile tt_l1_ptr uint32_t* ctl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ctl));
+    volatile tt_l1_ptr uint32_t* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(go_addr);
     volatile tt_l1_ptr uint32_t* ctr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_l1 + hy4proj::META_CTR);
 
-    const bool released =
-        hy4proj::wait_ge(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(hy4proj::SEM_GO)), 1);
-    // the streamer: one item (this unit's block) or none
-    ctl[0] = released ? 1 : 0;
-    ctl[1] = 0;
-    noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(hy4proj::SEM_LOCAL)), 1);
+    const bool released = hy4proj::wait_ge(go, 1);
+    if (released) {
+        go[0] = 0;  // consumed: the word is zero again for the next run
+    }
     for (const auto thread :
          {ckernel::ThreadId::UnpackThreadId, ckernel::ThreadId::MathThreadId, ckernel::ThreadId::PackThreadId}) {
         ckernel::mailbox_write(thread, released ? n_blocks : 0);
@@ -129,10 +129,7 @@ void kernel_main() {
         if (!send_failed) {
             noc_async_write(
                 get_read_ptr(cb_out), get_noc_addr(hub_x, hub_y, out_addr + out_tile0 * hy4proj::ROW_TILE_BYTES), out_bytes);
-            send_failed = !hy4proj::writes_flushed() || !hy4proj::atomic_buf_free();
-        }
-        if (!send_failed) {
-            noc_semaphore_inc(get_noc_addr(hub_x, hub_y, get_semaphore(hy4proj::SEM_OUT)), 1);
+            send_failed = !hy4proj::writes_flushed();
         }
     }
     cb_pop_front(cb_out, ct);

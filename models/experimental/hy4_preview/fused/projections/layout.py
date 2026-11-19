@@ -78,6 +78,11 @@ NORM_EPS = 1e-6
 
 # finishing modes of a unit (kernels/proj_sfpu.hpp)
 FIN_NONE, FIN_SCALE, FIN_SIGMOID, FIN_STAT, FIN_NORM, FIN_NORM_ROPE, FIN_GATE, FIN_ROUND = range(8)
+FIN_SCALE_ROPE, FIN_CONST = 8, 9
+
+
+def fin_has_const(fin):
+    return FIN_SCALE <= fin <= FIN_NORM_ROPE or fin == FIN_SCALE_ROPE
 
 # meta page: where the hub's parameter words sit (kernels/proj_common.hpp)
 PARAM_SCALE_WORD = 128  # uint16 word of scale[0] (fp32, byte 256)
@@ -349,9 +354,17 @@ def trunc_bits(x, bits):
 # Goldens of a chip's share (fp32 references; `w` is chip_weights(...), stored() applied by the caller if wanted)
 
 
-def pre_golden(y, scale, w):
+def hadamard_sign(dim=IDX_DIM):
+    """The +-1 pattern of frames.hadamard and its (BF16-rounded) magnitude."""
+    h = frames.hadamard(dim)
+    return torch.sign(h), float(h[0, 0])
+
+
+def pre_golden(y, scale, w, cos=None, sin=None):
     """y [8, 6144] (the collapsed input, not normalised), scale [8] (1 / RMS): the chip's q_a columns [8, 64], their
-    lane sums [8, 8], its pool tile [8, 32] or None, its gate [8, 512] (sigmoid), its index query columns."""
+    lane sums [8, 8], its pool tile [8, 32] or None, its gate [8, 512] (sigmoid), and on a full layer its index
+    head's query [8, 128]: "idx_q" before RoPE, with cos / sin (the interleaved tables, [8, 64]) also "idx_q_dev",
+    the query in the cache's frame (RoPE on the leading 64 dims, Hadamard basis) without q_a's norm scalar."""
     s = scale.double()[:, None]
     yd = y.double()
     q_a = (yd @ w["q_a"].double()) * s
@@ -363,7 +376,11 @@ def pre_golden(y, scale, w):
     if "pool" in w:
         out["pool"] = ((yd @ w["pool"].double()) * s).float()
     if "idx_q" in w and w["idx_q"].shape[0] == HIDDEN:
-        out["idx_q"] = ((yd @ w["idx_q"].double()) * s).float()
+        q = (yd @ w["idx_q"].double()) * s
+        out["idx_q"] = q.float()
+        if cos is not None:
+            roped = torch.cat((interleaved_rope(q[:, :ROPE], cos.double(), sin.double()), q[:, ROPE:]), dim=1)
+            out["idx_q_dev"] = (roped @ frames.hadamard(IDX_DIM).double()).float()
     return out
 
 

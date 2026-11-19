@@ -12,7 +12,7 @@ ttnn form of the same stages (PERF.md 3.2, traced, per user, every chip working)
 
 Variants (HY4_LATENCY_VARIANTS, comma separated) show what bounds a program: "noread" (the streamers issue no DRAM
 reads), "nomath" (the matmuls are skipped), "timing" (every unit reports its cycles from the release to its last
-hand-over). Weights are random (the time does not depend on them). Board only. Log lines start with HY4_MK7."""
+hand-over), "empty" (every kernel returns at once: the launch floor of the program's shape). Weights are random (the time does not depend on them). Board only. Log lines start with HY4_MK7."""
 
 import os
 
@@ -28,7 +28,12 @@ from models.experimental.hy4_preview.fused.projections.tests.test_pre import FOR
 
 TRACE_REGION = 64 << 20
 CYCLE_NS = 1e3 / 1350  # the wall clock counts AICLK cycles (1350 MHz)
-VARIANTS = {"noread": ("HY4_NO_READ", "1"), "nomath": ("HY4_NO_MATH", "1"), "timing": ("HY4_TIMING", "1")}
+VARIANTS = {
+    "noread": ("HY4_NO_READ", "1"),
+    "nomath": ("HY4_NO_MATH", "1"),
+    "timing": ("HY4_TIMING", "1"),
+    "empty": ("HY4_EMPTY", "1"),
+}
 TTNN_US = {
     "pre": "latent 311 + gate's part of 119 (+ indexer 425 on full layers), per user",
     "query": "q_b's part of 119, per user",

@@ -74,12 +74,15 @@ sfpi_inline sfpi::vFloat round_to(sfpi::vFloat v) {
     }
 }
 
-// The unit's CT output tiles in place. FIN, RND: proj_common.hpp. NORM_N: the width the lane sums are a mean over.
-template <int CT, int FIN, int RND, int NORM_N>
+// The unit's CT output tiles in place. FIN, RND: proj_common.hpp. PARAM: the width the lane sums are a mean over
+// (FIN_NORM, FIN_NORM_ROPE), or the FP32 bits of the constant (FIN_CONST).
+template <int CT, int FIN, int RND, uint32_t PARAM>
 inline void finish() {
     constexpr bool norm = FIN == static_cast<int>(FIN_NORM) || FIN == static_cast<int>(FIN_NORM_ROPE);
-    constexpr bool scaled = FIN >= static_cast<int>(FIN_SCALE) && FIN <= static_cast<int>(FIN_NORM_ROPE);
+    constexpr bool rope = FIN == static_cast<int>(FIN_NORM_ROPE) || FIN == static_cast<int>(FIN_SCALE_ROPE);
+    constexpr bool scaled = fin_has_const(FIN);
     constexpr int U_MUL = norm ? U_NORM : U_CONST;
+    constexpr int NORM_N = norm ? static_cast<int>(PARAM) : 1;
 
     if constexpr (norm) {
 #pragma GCC unroll 2
@@ -115,7 +118,7 @@ inline void finish() {
             sfpi::dst_reg[U_STAT + 2 * g + 1] = z;
             sfpi::dst_reg[U_STAT + 8 + 2 * g] = z;
             sfpi::dst_reg[U_STAT + 8 + 2 * g + 1] = z;
-        } else if constexpr (FIN == static_cast<int>(FIN_NORM_ROPE)) {
+        } else if constexpr (rope) {
 #pragma GCC unroll 16
             for (int t = 0; t < CT; t++) {
 #pragma GCC unroll 2
@@ -149,6 +152,10 @@ inline void finish() {
                     }
                     if constexpr (FIN == static_cast<int>(FIN_SIGMOID)) {
                         v = ckernel::sfpu::_sfpu_sigmoid_<true>(v);
+                    }
+                    if constexpr (FIN == static_cast<int>(FIN_CONST)) {
+                        sfpi::vFloat k = sfpi::as<sfpi::vFloat>(sfpi::vUInt(PARAM));
+                        v = v * k;
                     }
                     if constexpr (FIN == static_cast<int>(FIN_GATE)) {
                         sfpi::vFloat gt = sfpi::dst_reg[U_GATE + 32 * t + 8 * (hp >> 1) + 2 * g + (hp & 1)];

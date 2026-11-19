@@ -4,7 +4,9 @@
 // Shared layout of the Hy4 decode projection programs (fused/projections/program.py).
 //
 // The "meta page" is one CB page at the same L1 address on every worker core of the chip. The hub fills it and
-// multicasts it before it releases the cores (program semaphore SEM_GO):
+// multicasts it before it releases the cores. The release is one multicast increment of the "go" word, a word of a
+// persistent L1 tensor at the same address on every core (not a program semaphore: those are rewritten on every core
+// at each launch); a unit consumes it by writing it back to zero.
 //   0     uint16 [128]            unused (word 0 = 1)
 //   256   fp32 scale[ROWS]        the per-row multiplier of a unit's finishing (the deferred input norm's 1 / RMS)
 //   288   fp32 lanes[ROWS][8]     lane sums of the squares of q_a (summed over the chips): the query units take
@@ -19,9 +21,6 @@
 
 #include <stdint.h>
 
-// the weight streamer is the decode MoE program's (fused/moe/kernels/stream_reader.cpp): its local semaphore
-#include "models/experimental/hy4_preview/fused/moe/kernels/moe_common.hpp"
-
 #ifndef ROWS
 #define ROWS 8
 #endif
@@ -32,11 +31,6 @@
 #endif
 
 namespace hy4proj {
-
-constexpr uint32_t SEM_GO = 0;     // hub -> every core: the input buffer and the meta page are in place
-constexpr uint32_t SEM_LOCAL = 1;  // BRISC -> NCRISC of the same core: the streamer's control words are valid
-constexpr uint32_t SEM_OUT = 4;    // units -> the hub: output tiles written
-static_assert(SEM_LOCAL == hy4moe::SEM_LOCAL, "the streamer waits on the MoE program's local semaphore");
 
 constexpr uint32_t PARAM_SCALE = 256;
 constexpr uint32_t PARAM_LANES = 288;
@@ -69,6 +63,11 @@ constexpr uint32_t FIN_NORM = 4;       // * scale[row] * rsqrt(sum(lanes[row]) /
 constexpr uint32_t FIN_NORM_ROPE = 5;  // RoPE on interleaved pairs (2 tiles = 64 dims), then as FIN_NORM
 constexpr uint32_t FIN_GATE = 6;       // * the gate tiles (elementwise)
 constexpr uint32_t FIN_ROUND = 7;      // rounding only
+constexpr uint32_t FIN_SCALE_ROPE = 8; // RoPE on interleaved pairs (2 tiles), then * scale[row]
+constexpr uint32_t FIN_CONST = 9;      // * one constant (the unit's `param`, FP32 bits)
+
+// whether a mode reads the constant page the unit's data-movement kernel builds
+constexpr bool fin_has_const(uint32_t fin) { return (fin >= FIN_SCALE && fin <= FIN_NORM_ROPE) || fin == FIN_SCALE_ROPE; }
 
 // rounding of a finished value before the packer cuts it to BF16
 constexpr uint32_t RND_NONE = 0;  // the packer truncates

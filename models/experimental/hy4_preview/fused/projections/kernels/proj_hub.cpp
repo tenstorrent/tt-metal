@@ -3,10 +3,10 @@
 
 // Hub of the Hy4 decode projection programs (BRISC, NOC1) (fused/projections/program.py), derived from
 // fused/moe/kernels/hub.cpp: the input buffer ([ROWS, 32] BF16 row tiles, in this core's L1) and the parameter page
-// go to every worker core of the chip in two multicasts, then one multicast semaphore increment releases them. In
-// a layer program this role is the landing of the cross-chip step that brings the input.
+// go to every worker core of the chip in two multicasts, then one multicast increment of the go word releases them.
+// In a layer program this role is the landing of the cross-chip step that brings the input.
 //
-// runtime args: [x_addr, meta_in_addr, status_addr]
+// runtime args: [x_addr, meta_in_addr, status_addr, go_addr]
 // compile-time args: [cb_x, cb_meta, x_bytes, mc_x0, mc_y0, mc_x1, mc_y1, mc_dests]
 
 #include <stdint.h>
@@ -15,9 +15,13 @@
 #include "proj_dm.hpp"
 
 void kernel_main() {
+#ifdef HY4_EMPTY  // measurement only: the launch floor of the program
+    return;
+#endif
     const uint32_t x_addr = get_arg_val<uint32_t>(0);
     const uint32_t meta_in_addr = get_arg_val<uint32_t>(1);
     const uint32_t status_addr = get_arg_val<uint32_t>(2);
+    const uint32_t go_addr = get_arg_val<uint32_t>(3);
 
     constexpr uint32_t cb_x = get_compile_time_arg_val(0);
     constexpr uint32_t cb_meta = get_compile_time_arg_val(1);
@@ -60,7 +64,7 @@ void kernel_main() {
         failed = 2;
     } else if (!hy4proj::writes_flushed()) {
         failed = 4;
-    } else if (!hy4proj::grid_mcast_inc(mc_x0, mc_y0, mc_x1, mc_y1, get_semaphore(hy4proj::SEM_GO), mc_dests)) {
+    } else if (!hy4proj::grid_mcast_inc(mc_x0, mc_y0, mc_x1, mc_y1, go_addr, mc_dests)) {
         failed = 3;
     } else if (!hy4proj::atomics_flushed()) {
         failed = 4;

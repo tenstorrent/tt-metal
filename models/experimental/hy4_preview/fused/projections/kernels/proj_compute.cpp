@@ -8,10 +8,10 @@
 // The weights arrive K-major in blocks of kb K tiles (per K tile the ct output tiles); with several terms the same
 // K range arrives again and accumulates into the same sums (a weight stored as the sum of two BFP4 terms).
 //
-// runtime args: [in_first, aux]   the unit's first left-operand tile; FIN_NORM_ROPE: the cos tile in cb_aux (sin is
+// runtime args: [in_first, aux]   the unit's first left-operand tile; RoPE modes: the cos tile in cb_aux (sin is
 //                                  the next one), FIN_GATE: the unit's first gate tile in cb_aux
 // compile-time args: [cb_in, cb_w, cb_out, cb_sc, cb_stat, cb_aux, in_wait, kb, blocks_per_term, ct, fin, rnd,
-//                     norm_n]
+//                     param]      param: proj_sfpu.hpp finish
 
 #include <cstdint>
 
@@ -30,6 +30,9 @@
 #include "proj_sfpu.hpp"
 
 void kernel_main() {
+#ifdef HY4_EMPTY  // measurement only: the launch floor of the program
+    return;
+#endif
     const uint32_t in_first = get_arg_val<uint32_t>(0);
     [[maybe_unused]] const uint32_t aux = get_arg_val<uint32_t>(1);
 
@@ -45,15 +48,16 @@ void kernel_main() {
     constexpr uint32_t ct = get_compile_time_arg_val(9);
     constexpr uint32_t fin = get_compile_time_arg_val(10);
     constexpr uint32_t rnd = get_compile_time_arg_val(11);
-    constexpr uint32_t norm_n = get_compile_time_arg_val(12);
+    constexpr uint32_t param = get_compile_time_arg_val(12);
 
-    constexpr bool has_const = fin >= hy4proj::FIN_SCALE && fin <= hy4proj::FIN_NORM_ROPE;
+    constexpr bool has_const = hy4proj::fin_has_const(fin);
+    constexpr bool has_rope = fin == hy4proj::FIN_NORM_ROPE || fin == hy4proj::FIN_SCALE_ROPE;
     constexpr bool has_sfpu = fin != hy4proj::FIN_NONE;
     constexpr bool transpose = false;
     constexpr auto dest_layout = CustomMmDestLayout::DenseSplitAcc;
     static_assert(ct >= 1 && ct <= 14, "the output tiles and the constant page share DEST");
     static_assert(fin != hy4proj::FIN_STAT || ct <= 12, "the statistic tile is in standard slot 6");
-    static_assert(fin != hy4proj::FIN_NORM_ROPE || ct == 2, "RoPE: the 64 rope dims are 2 tiles");
+    static_assert(!has_rope || ct == 2, "RoPE: the 64 rope dims are 2 tiles");
     static_assert(fin != hy4proj::FIN_GATE || ct <= 4, "the gate tiles sit in standard slots 2 .. 5");
 
     custom_mm_block_init<transpose, dest_layout>(cb_in, cb_w, cb_out, ct);
@@ -78,7 +82,7 @@ void kernel_main() {
         copy_init(cb_sc);
         copy_tile(cb_sc, 0, 7);
     }
-    if constexpr (fin == hy4proj::FIN_NORM_ROPE) {
+    if constexpr (has_rope) {
         reconfig_full_operand_srca(cb_aux);
         copy_init(cb_aux);
         copy_tile(cb_aux, aux, 5);
@@ -118,7 +122,7 @@ void kernel_main() {
             MATH((ckernel::sfpu::sqrt_init<false>()));
         }
         MATH((_llk_math_eltwise_unary_sfpu_params_(
-            hy4proj::finish<ct, fin, rnd, norm_n == 0 ? 1 : norm_n>, 0, VectorMode::RC_custom)));
+            hy4proj::finish<ct, fin, rnd, param>, 0, VectorMode::RC_custom)));
     }
     tile_regs_commit();
 

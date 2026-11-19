@@ -13,7 +13,7 @@ from loguru import logger
 
 from models.experimental.hy4_preview.fused.projections import layout as L
 from models.experimental.hy4_preview.fused.projections import program as P
-from models.experimental.hy4_preview.fused.projections.tests.harness import check, random_input, random_reference
+from models.experimental.hy4_preview.fused.projections.tests.harness import check, random_input, random_reference, tables
 
 FORMATS = {"bfp8": ("bfp8", 1), "bfp4x2": ("bfp4", 2), "bfp4": ("bfp4", 1)}
 
@@ -30,7 +30,8 @@ def run_pre(device, chip, full, fmt, terms, seed=0, seven_bits=False, **kw):
     w = L.chip_weights(lw, chip)
     y, scale = random_input(seven_bits=seven_bits)
     op = P.pre_program(device, w, fmt=fmt, terms=terms, **kw)
-    op.set_x(y)
+    _, _, d_cos, d_sin = tables()
+    op.set_x(torch.cat((y, L.rope_tile(d_cos), L.rope_tile(d_sin)), dim=1))
     op.set_params(scale=scale)
     op()
     return op, w, y, scale
@@ -40,8 +41,9 @@ def check_pre(label, op, w, y, scale, fmt, terms, threshold=0.999):
     out, stat, status = op.read()
     logger.info(f"HY4_MK7 {label} status {[hex(v) for v in status[:6]]} units {op.describe()}")
     op.check_status(status)
-    exact = L.pre_golden(y, scale, w)
-    rounded = L.pre_golden(y, scale, stored_share(w, fmt, terms))
+    _, _, d_cos, d_sin = tables()
+    exact = L.pre_golden(y, scale, w, d_cos, d_sin)
+    rounded = L.pre_golden(y, scale, stored_share(w, fmt, terms), d_cos, d_sin)
     dev = {
         "q_a": out[:, : 2 * L.TILE],
         "gate": out[:, P.PRE_GATE * L.TILE : P.PRE_IDX * L.TILE],
@@ -50,7 +52,7 @@ def check_pre(label, op, w, y, scale, fmt, terms, threshold=0.999):
     if "pool" in w:
         dev["pool"] = out[:, P.PRE_POOL * L.TILE : P.PRE_GATE * L.TILE]
     if "idx_q" in w:
-        dev["idx_q"] = out[:, P.PRE_IDX * L.TILE :]
+        dev["idx_q_dev"] = out[:, P.PRE_IDX * L.TILE :]
     results = {}
     for name, d in dev.items():
         check(f"{label} {name} vs exact arithmetic on the stored weights", rounded[name], d)
