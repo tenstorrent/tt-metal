@@ -9,9 +9,12 @@ Per case the log has one HY4_MK5 line: ms per replay, bytes of expert weights re
 the marginal GB/s between the smallest and the largest union of the sweep (which leaves out the program's fixed
 cost: launch, the x multicast, the tail).
 
-Variants (HY4_RATE_VARIANT, comma separated):  noread  the streamers issue no DRAM reads (compute on stale tiles)
-                                               nomath  the matmuls are skipped (reads only)
-Board only. HY4_RATE_CASES selects sweeps by name (comma separated)."""
+Sweeps (SWEEPS; HY4_RATE_CASES selects by name, comma separated) vary the union, the cores per bank, the banks, the
+placement mode and the streamers' ring, and run the variants that show what bounds the rate:
+    noread  the streamers issue no DRAM reads (compute on whatever the ring holds)
+    nomath  the matmuls are skipped (reads, the hand-overs and the packs remain)
+    timing  every core reports its cycles from the release to its first hand-over and to its end
+Board only."""
 
 import os
 import time
@@ -28,31 +31,44 @@ REPLAYS = 20
 TRACE_REGION = 64 << 20
 PEAK_GBS, TTNN_GBS, OTHER_GBS = 512.0, 200.0, 455.0
 
-# name: (share, experts in DRAM, unions, RoutedExperts kwargs)
+# name: (share, experts in DRAM, unions, RoutedExperts kwargs, variants)
 SWEEPS = {
-    "tp32": ("tp32", 64, [1, 8, 16, 32, 64], {}),
-    "tp8": ("tp8", 64, [1, 8, 16, 32, 64], {}),
-    "ep": ("ep", 8, [1, 2, 3, 4, 5, 6], {"max_slots": 8}),
-    # placement: cores per bank, which banks
-    "tp32_g4d6": ("tp32", 64, [8, 64], {"gate_up_per_bank": 4}),
-    "tp32_g5d6": ("tp32", 64, [8, 64], {"gate_up_per_bank": 5}),
-    "tp32_g6d3": ("tp32", 64, [8, 64], {"down_per_bank": 3}),
-    "tp32_g8d3": ("tp32", 64, [8, 64], {"gate_up_per_bank": 8, "down_per_bank": 3}),
-    "tp32_row": ("tp32", 64, [8, 64], {"mode": "row"}),
-    "tp32_any": ("tp32", 64, [8, 64], {"mode": "any"}),
-    "tp32_west": ("tp32", 64, [8, 64], {"banks": [0, 1, 2, 3]}),
-    "tp32_east": ("tp32", 64, [8, 64], {"banks": [4, 5, 6, 7]}),
-    "tp32_bank0": ("tp32", 64, [8, 64], {"banks": [0]}),
-    "tp32_bank5": ("tp32", 64, [8, 64], {"banks": [5]}),
-    "tp32_ring42": ("tp32", 64, [8, 64], {"gate_up_ring": (4, 2)}),
-    "tp32_ring63": ("tp32", 64, [8, 64], {"gate_up_ring": (6, 3)}),
+    "tp32": ("tp32", 64, [1, 8, 16, 32, 64], {}, ()),
+    "tp8": ("tp8", 64, [1, 8, 16, 32, 64], {}, ()),
+    "ep": ("ep", 8, [1, 2, 3, 4, 5, 6], {"max_slots": 8}, ()),
+    # what bounds it: no DRAM reads, no matmuls, per-core times
+    "tp32_noread": ("tp32", 64, [8, 64], {}, ("noread",)),
+    "tp32_nomath": ("tp32", 64, [8, 64], {}, ("nomath",)),
+    "tp32_noread_nomath": ("tp32", 64, [8, 64], {}, ("noread", "nomath")),
+    "tp32_timing": ("tp32", 64, [8, 64], {}, ("timing",)),
+    "tp8_noread": ("tp8", 64, [8, 64], {}, ("noread",)),
+    "tp8_nomath": ("tp8", 64, [8, 64], {}, ("nomath",)),
+    "tp8_timing": ("tp8", 64, [8, 64], {}, ("timing",)),
+    "ep_noread": ("ep", 8, [1, 6], {"max_slots": 8}, ("noread",)),
+    "ep_nomath": ("ep", 8, [1, 6], {"max_slots": 8}, ("nomath",)),
+    "ep_timing": ("ep", 8, [1, 6], {"max_slots": 8}, ("timing",)),
+    # placement: cores per bank, which banks, how the cores are chosen, the streamers' ring
+    "tp32_g4d6": ("tp32", 64, [8, 64], {"gate_up_per_bank": 4}, ()),
+    "tp32_g5d6": ("tp32", 64, [8, 64], {"gate_up_per_bank": 5}, ()),
+    "tp32_g6d3": ("tp32", 64, [8, 64], {"down_per_bank": 3}, ()),
+    "tp32_g8d3": ("tp32", 64, [8, 64], {"gate_up_per_bank": 8, "down_per_bank": 3}, ()),
+    "tp32_g9d3": ("tp32", 64, [8, 64], {"gate_up_per_bank": 9, "down_per_bank": 3}, ()),
+    "tp32_row": ("tp32", 64, [8, 64], {"mode": "row"}, ()),
+    "tp32_any": ("tp32", 64, [8, 64], {"mode": "any"}, ()),
+    "tp32_west": ("tp32", 64, [8, 64], {"banks": [0, 1, 2, 3]}, ()),
+    "tp32_east": ("tp32", 64, [8, 64], {"banks": [4, 5, 6, 7]}, ()),
+    "tp32_bank0": ("tp32", 64, [8, 64], {"banks": [0]}, ()),
+    "tp32_bank5": ("tp32", 64, [8, 64], {"banks": [5]}, ()),
+    "tp32_bank5_nomath": ("tp32", 64, [8, 64], {"banks": [5]}, ("nomath",)),
+    "tp32_ring42": ("tp32", 64, [8, 64], {"gate_up_ring": (4, 2)}, ()),
+    "tp32_ring63": ("tp32", 64, [8, 64], {"gate_up_ring": (6, 3)}, ()),
+    "tp8_g8d3": ("tp8", 64, [8, 64], {"gate_up_per_bank": 8, "down_per_bank": 3}, ()),
 }
 SHARES = {"tp32": L.tp_share(32), "tp8": L.tp_share(8), "ep": L.ep_share()}
 VARIANTS = {"noread": ("HY4_NO_READ", "1"), "nomath": ("HY4_NO_MATH", "1"), "timing": ("HY4_TIMING", "1")}
 CYCLE_NS = 1e3 / 1350  # the wall clock counts AICLK cycles (1350 MHz)
 
-_selected = [s for s in os.environ.get("HY4_RATE_CASES", "tp32,tp8,ep").split(",") if s]
-_variant = [v for v in os.environ.get("HY4_RATE_VARIANT", "").split(",") if v]
+_selected = [s for s in os.environ.get("HY4_RATE_CASES", ",".join(SWEEPS)).split(",") if s]
 
 
 def _streams(device, share, experts):
@@ -90,14 +106,14 @@ def replay_ms(device, fn, replays=REPLAYS):
 def test_rate(device, sweep):
     if MOCK:
         pytest.skip("timing needs the board")
-    share_name, experts, unions, kwargs = SWEEPS[sweep]
+    share_name, experts, unions, kwargs, _variant = SWEEPS[sweep]
     share = SHARES[share_name]
     defines = [VARIANTS[v] for v in _variant]
     op = RoutedExperts(device, share, defines=defines, **kwargs)
     w_gu, w_dn = _streams(device, share, experts)
     g = torch.Generator().manual_seed(1)
     x = torch.randn(L.ROWS, L.HIDDEN, generator=g)
-    tag = f"{sweep}{'+' + '+'.join(_variant) if _variant else ''}"
+    tag = sweep
     logger.info(f"HY4_MK5 rate {tag} placement {op.placement.describe()} hub {op.hub} finishers {op.fin}")
     points = []
     for U in unions:
