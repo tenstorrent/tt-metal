@@ -169,3 +169,29 @@ def coef_to_page(pre: torch.Tensor, post: torch.Tensor, lanes: str = None) -> to
 def stat_from_page(page: torch.Tensor, T: int = ROWS) -> torch.Tensor:
     """The statistic page -> 1 / RMS of the collapsed sublayer input per token row [T]: face 0, row r, column 0."""
     return page[:ROWS, 0][:T].contiguous()
+
+
+def _cells(page: torch.Tensor, unit0: int, step: int, lanes: str) -> torch.Tensor:
+    """Two cells (token rows 0..3 at unit0, 4..7 at unit0 + step) as [8 token rows, 8 lanes]."""
+    return torch.cat([unit_get(page, unit0, lanes), unit_get(page, unit0 + step, lanes)], dim=0)
+
+
+def debug_from_page(page: torch.Tensor, lanes: str = None) -> dict:
+    """A core's scratch page (kernels/ihc_sfpu.hpp U_SCR) -> its intermediates, each [8 token rows, 8 lanes]:
+    proj      this core's projection, lane o = output o: DEST [r][.] + [8 + r][.] of the projection face
+    part_mix  the same as the core sent it, part_ss the lane sums of squares of the streams as it sent them
+    ss, y2    the running lane sums of squares of the streams / of y
+    mix       the normalised mixes (all cores), g = pre | post (all cores)."""
+    cell = lambda g, h, p: 2 * (2 * h + g) + p
+    proj = torch.cat(
+        [unit_get(page, cell(g, 0, 0), lanes) + unit_get(page, cell(g, 1, 1), lanes) for g in range(2)], dim=0
+    )
+    return {
+        "proj": proj,
+        "part_mix": _cells(page, 8 + 0, 2, lanes),
+        "part_ss": _cells(page, 8 + 1, 2, lanes),
+        "ss": _cells(page, 16 + 0, 1, lanes),
+        "y2": _cells(page, 16 + 2, 1, lanes),
+        "mix": _cells(page, 24 + 0, 1, lanes),
+        "g": _cells(page, 24 + 2, 1, lanes),
+    }

@@ -65,6 +65,7 @@ constexpr uint32_t cb_y = get_named_compile_time_arg_val("cb_y");
 constexpr uint32_t cb_part = get_named_compile_time_arg_val("cb_part");
 constexpr uint32_t cb_coef_out = get_named_compile_time_arg_val("cb_coef_out");
 constexpr uint32_t cb_stat = get_named_compile_time_arg_val("cb_stat");
+constexpr uint32_t cb_dbg = get_named_compile_time_arg_val("cb_dbg");
 constexpr uint32_t K = get_named_compile_time_arg_val("num_cores");
 constexpr uint32_t px = get_named_compile_time_arg_val("x_pages");  // streams pages of this core
 constexpr uint32_t py = px / 4;                                     // rows pages of this core
@@ -77,6 +78,8 @@ constexpr uint32_t sem_stat = get_named_compile_time_arg_val("sem_stat");
 // stop after a stage (latency breakdown only): 0 = run everything, 1 = after post / ss, 2 = after project,
 // 3 = after param, 4 = after mix (no statistic)
 constexpr uint32_t stop_after = get_named_compile_time_arg_val("stop_after");
+// tests only: leave this core's scratch page (projection, partial sums, mixes, coefficients) in the debug tensor
+constexpr bool debug = get_named_compile_time_arg_val("debug") == 1;
 
 constexpr uint32_t xchg_pages = (K + 7) / 8;  // 8 cores' partials per exchange page
 constexpr uint32_t PART_BYTES = 512;          // face 1, rows 0..7 of the scratch page
@@ -363,6 +366,11 @@ void kernel_main() {
             pack_page(1, cb_stat);
             cb_pop_front(cb_xchg2, 1);
         }
+    }
+    if constexpr (do_pre && debug) {
+        tile_regs_acquire();
+        tile_regs_commit();
+        pack_page(5, cb_dbg);
     }
     cb_pop_front(cb_x, px);
     if constexpr (do_pre) {

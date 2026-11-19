@@ -46,7 +46,7 @@ PAGE = 4096  # fp32 page
 
 # CB ids
 CB_X, CB_XMM, CB_W, CB_F, CB_COEF, CB_CONST, CB_XCHG, CB_XCHG2 = 0, 1, 2, 3, 4, 5, 6, 7
-CB_XOUT, CB_Y, CB_PART, CB_COEF_OUT, CB_STAT = 16, 17, 18, 19, 20
+CB_XOUT, CB_Y, CB_PART, CB_COEF_OUT, CB_STAT, CB_DBG = 16, 17, 18, 19, 20, 21
 SEM_PART, SEM_STAT = 0, 1
 
 _BYTES = {ttnn.float32: 4, ttnn.bfloat16: 2}
@@ -108,6 +108,7 @@ class IhcSite:
         self.lanes = lanes or layout.SFPU_LANES
         self.coef = self._pages(torch.zeros(32, 32 * num_cores), ttnn.float32)
         self.stat = self._pages(torch.zeros(32, 32 * num_cores), ttnn.float32)
+        self.dbg = None  # tests: every core's scratch page after a pre run with debug=True
 
     # ------------------------------------------------------------------ tensors
     def _memory_config(self, width):
@@ -181,8 +182,9 @@ class IhcSite:
         fmt = ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.float32, page_size=PAGE)
         return ttnn.CBDescriptor(total_size=pages * PAGE, core_ranges=self.grid, format_descriptors=[fmt])
 
-    def program(self, streams, f=None, params: SiteParams = None, y=None, probe=False, stop_after=0):
-        """The program descriptor and its io tensors. f: post-mix; params (and y): pre-mix."""
+    def program(self, streams, f=None, params: SiteParams = None, y=None, probe=False, stop_after=0, debug=False):
+        """The program descriptor and its io tensors. f: post-mix; params (and y): pre-mix. debug (tests): every
+        core also leaves its scratch page in self.dbg (layout.debug_from_page)."""
         do_post, do_pre = f is not None, params is not None
         assert do_post or do_pre
         K = self.K
@@ -209,6 +211,11 @@ class IhcSite:
             if not probe:
                 cbs.append(self._cb(CB_Y, y, dtype=y.dtype))
                 io.append(y)
+            if debug:
+                if self.dbg is None:
+                    self.dbg = self._pages(torch.zeros(32, 32 * K), ttnn.float32)
+                cbs.append(self._cb(CB_DBG, self.dbg))
+                io.append(self.dbg)
         ct = [
             ("cb_x", CB_X),
             ("cb_xmm", CB_XMM),
@@ -223,6 +230,7 @@ class IhcSite:
             ("cb_part", CB_PART),
             ("cb_coef_out", CB_COEF_OUT),
             ("cb_stat", CB_STAT),
+            ("cb_dbg", CB_DBG),
             ("num_cores", K),
             ("x_pages", self.px),
             ("do_post", int(do_post)),
@@ -232,6 +240,7 @@ class IhcSite:
             ("sem_part", SEM_PART),
             ("sem_stat", SEM_STAT),
             ("stop_after", stop_after),
+            ("debug", int(debug)),
         ]
         config = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -268,10 +277,10 @@ class IhcSite:
         )
         return io, descriptor
 
-    def pre(self, streams, params: SiteParams, y=None, stop_after=0):
+    def pre(self, streams, params: SiteParams, y=None, stop_after=0, debug=False):
         """streams -> y (returned), with self.stat and self.coef updated."""
         y = y if y is not None else self.empty_rows()
-        _run(*self.program(streams, params=params, y=y, stop_after=stop_after))
+        _run(*self.program(streams, params=params, y=y, stop_after=stop_after, debug=debug))
         return y
 
     def post(self, streams, f):
@@ -279,11 +288,16 @@ class IhcSite:
         _run(*self.program(streams, f=f))
         return streams
 
-    def post_pre(self, streams, f, params: SiteParams, y=None, stop_after=0):
+    def post_pre(self, streams, f, params: SiteParams, y=None, stop_after=0, debug=False):
         """post of the sublayer whose output is ``f``, then pre of the site ``params``. Returns y."""
         y = y if y is not None else self.empty_rows()
-        _run(*self.program(streams, f=f, params=params, y=y, stop_after=stop_after))
+        _run(*self.program(streams, f=f, params=params, y=y, stop_after=stop_after, debug=debug))
         return y
+
+    def debug_to_torch(self, core: int = 0) -> dict:
+        """Core ``core``'s intermediates of the last pre run with debug=True (layout.debug_from_page)."""
+        page = self._matrix(self.dbg)[:, 32 * core : 32 * core + 32]
+        return layout.debug_from_page(page, self.lanes)
 
     def probe(self, page: torch.Tensor, const: torch.Tensor):
         """Run the SFPU probe (kernels/ihc_sfpu.hpp probe_cells) on one page per core; returns core 0's

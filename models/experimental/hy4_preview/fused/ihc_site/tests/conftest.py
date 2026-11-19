@@ -2,8 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Run the site's cases smallest first (RULES.md "Running"): the SFPU probe, the 256-wide cases on 1 and 2 cores,
-the Hy4 width on 2, 8 and 16 cores, the layer chain, and the latency cases last. With -x a kernel that is wrong on
-a small case never reaches a large one."""
+the Hy4 width on 2, 8 and 16 cores, the layer chain, and the latency cases last. A case that is numerically off
+does not stop the run (every case logs all its numbers and fails at its end); a device operation that times out
+does: the board is then unusable and every further case would only wait for its own timeout."""
+
+import pytest
 
 
 def _size(item) -> int:
@@ -29,3 +32,17 @@ def pytest_collection_modifyitems(config, items):
     ordered = sorted((items[i] for i in mine), key=_size)
     for slot, item in zip(mine, ordered):
         items[slot] = item
+
+
+_STOP = ("timed out", "timeout", "unrecoverable", "TT_METAL_OPERATION_TIMEOUT")
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    report = outcome.get_result()
+    if "ihc_site/tests" not in str(item.fspath) or not report.failed or call.excinfo is None:
+        return
+    text = str(call.excinfo.value).lower()
+    if any(word.lower() in text for word in _STOP):
+        pytest.exit(f"{item.name}: a device operation timed out, stopping the run", returncode=3)

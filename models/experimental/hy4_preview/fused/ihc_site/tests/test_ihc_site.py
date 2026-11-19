@@ -84,20 +84,68 @@ def _params(cfg, weights, seed):
     return _checkpoint_params(layer, site)
 
 
-def _report(name, ref, dev, threshold=PCC):
-    """PCC and max abs error of one output; returns the line's numbers."""
-    score = pcc(ref, dev)
-    err = (ref.double() - dev.double()).abs().max().item()
-    logger.info(f"HY4_IHC_SITE {name}: pcc={score:.7f} max_abs={err:.3e}")
-    assert score >= threshold, f"{name}: pcc={score:.7f} max_abs={err:.3e} (threshold {threshold})"
-    return score, err
+class Checks:
+    """Every comparison of a case is logged (lines start with HY4_IHC_SITE) and the case fails once, at the end, so
+    one board run shows every output even when one of them is off."""
+
+    def __init__(self, tag):
+        self.tag, self.failed = tag, []
+
+    def pcc(self, name, ref, dev, threshold=PCC):
+        ref, dev = ref.double(), dev.double()
+        err = (ref - dev).abs().max().item()
+        try:
+            score = pcc(ref, dev)
+        except AssertionError:
+            score = float("nan")
+        logger.info(f"HY4_IHC_SITE {self.tag} {name}: pcc={score:.7f} max_abs={err:.3e}")
+        if not score >= threshold:
+            self.failed.append(f"{name}: pcc={score:.7f} max_abs={err:.3e} (threshold {threshold})")
+        return score, err
+
+    def rel(self, name, ref, dev, bound):
+        err = ((dev.double() - ref.double()).abs() / ref.double().abs()).max().item()
+        logger.info(f"HY4_IHC_SITE {self.tag} {name}: max_rel={err:.3e} (bound {bound:.0e})")
+        if not err <= bound:
+            self.failed.append(f"{name}: max relative error {err:.3e} > {bound:.0e}")
+        return err
+
+    def true(self, name, ok):
+        if not ok:
+            logger.info(f"HY4_IHC_SITE {self.tag} {name}: FAILED")
+            self.failed.append(name)
+
+    def done(self):
+        assert not self.failed, f"{self.tag}: " + "; ".join(self.failed)
 
 
-def _rel(name, ref, dev, bound):
-    err = ((dev.double() - ref.double()).abs() / ref.double().abs()).max().item()
-    logger.info(f"HY4_IHC_SITE {name}: max_rel={err:.3e} (bound {bound:.0e})")
-    assert err <= bound, f"{name}: max relative error {err:.3e} > {bound:.0e}"
-    return err
+def _debug_report(tag, site, cfg, fn, x, T):
+    """The intermediates every core left (debug=True) against the host in float64: the FPU projection of the
+    core's own columns, its SFPU sums of squares, the normalised mixes and the parametrised coefficients."""
+    K, C = site.K, cfg.dim
+    xd = torch.zeros(layout.ROWS, cfg.n, C, dtype=torch.float64)
+    xd[:T] = x.double()
+    fnd = fn.double().reshape(8, cfg.n, C)
+    worst = {"proj": 0.0, "ss": 0.0}
+    scale = xd.reshape(layout.ROWS, -1).norm(dim=-1).max().item() * fnd.reshape(8, -1).norm(dim=-1).max().item()
+    for core in range(K):
+        d = site.debug_to_torch(core)
+        cols = slice(core * C // K, (core + 1) * C // K)
+        r_proj = torch.einsum("rjc,ojc->ro", xd[:, :, cols], fnd[:, :, cols])
+        r_ss = xd[:, :, cols].pow(2).sum(dim=(1, 2))
+        worst["proj"] = max(worst["proj"], (d["proj"].double() - r_proj).abs().max().item())
+        ss = d["ss"].double().sum(-1)
+        worst["ss"] = max(worst["ss"], ((ss - r_ss).abs() / r_ss.clamp_min(1e-30))[:T].max().item())
+        if core == 0:
+            flat = xd.reshape(layout.ROWS, -1)
+            r_mix = (flat @ fnd.reshape(8, -1).t()) * torch.rsqrt(flat.pow(2).mean(-1, keepdim=True) + cfg.norm_eps)
+            mix_err = (d["mix"].double() - r_mix)[:T].abs().max().item()
+            mix_rel = ((d["mix"].double() - r_mix)[:T].norm() / r_mix[:T].norm()).item()
+    logger.info(
+        f"HY4_IHC_SITE {tag} intermediates: projection per core max_abs={worst['proj']:.3e} "
+        f"(|x| |fn| = {scale:.3e}), sum of squares per core max_rel={worst['ss']:.3e}, "
+        f"normalised mixes max_abs={mix_err:.3e} rel={mix_rel:.3e}"
+    )
 
 
 # ---------------------------------------------------------------------------------------------
@@ -110,6 +158,12 @@ def _round32(v: torch.Tensor, mode: str) -> torch.Tensor:
         return f
     over = f.double().abs() > v.abs()
     return torch.where(over, torch.nextafter(f, torch.zeros_like(f)), f)
+
+
+def _round_bf16_truncate(v: torch.Tensor) -> torch.Tensor:
+    """fp32 -> BF16 by dropping the low 16 bits (truncation towards zero)."""
+    bits = v.float().contiguous().view(torch.int32) & ~0xFFFF
+    return bits.view(torch.float32)
 
 
 def _mad32(a, b, c, mode):
@@ -187,39 +241,44 @@ def test_probe_lanes(device):
     out, stat = site.probe(page, const)
     if MOCK:
         return
+    chk = Checks("probe")
     face_in, face_out = page[:16, :16], out[:16, :16]
+    logger.info(f"HY4_IHC_SITE probe in  rows 0..1: {face_in[0].tolist()} | {face_in[1].tolist()}")
+    for r in range(0, 16, 4):
+        logger.info(f"HY4_IHC_SITE probe out row {r}: {[round(v, 5) for v in face_out[r].tolist()]}")
+    logger.info(f"HY4_IHC_SITE probe stat row 0: {[round(v, 5) for v in stat[0, :16].tolist()]}")
     # unit 0 is stored where it was loaded from: its lane set is the columns that came back unchanged
-    same = [c for c in range(16) if torch.equal(face_out[0:4, c], face_in[0:4, c])]
+    same = tuple(c for c in range(16) if torch.equal(face_out[0:4, c], face_in[0:4, c]))
     logger.info(f"HY4_IHC_SITE probe lane set 0 columns: {same}")
-    lanes = {tuple(range(8)): "half", tuple(range(0, 16, 2)): "evenodd"}.get(tuple(same))
+    lanes = {tuple(range(8)): "half", tuple(range(0, 16, 2)): "evenodd"}.get(same)
     assert lanes is not None, f"unit 0 came back on columns {same}"
     logger.info(f"HY4_IHC_SITE probe SFPU lanes: {lanes}")
     a = layout.unit_get(page, 0, lanes)
-    assert torch.equal(layout.unit_get(out, 0, lanes), a)
     # the register loaded from unit 1 (stored to unit 2) is the other lane set of the same rows
-    assert torch.equal(layout.unit_get(out, 2, lanes), layout.unit_get(page, 1, lanes))
+    chk.true("unit 1 is the other lane set", torch.equal(layout.unit_get(out, 2, lanes), layout.unit_get(page, 1, lanes)))
     # rotation: lane l of the rotated register holds lane (l + shift) % 8 of the original
     rot = layout.unit_get(out, 1, lanes)
-    shift = [s for s in range(8) if torch.equal(rot, torch.roll(a, -s, dims=1))]
+    shift = [k for k in range(8) if torch.equal(rot, torch.roll(a, -k, dims=1))]
     logger.info(f"HY4_IHC_SITE probe rotate: lane l <- lane (l + {shift}) % 8")
-    assert len(shift) == 1 and shift[0] in (1, 7), f"rotation is not by one lane: {shift}"
+    chk.true("rotation by one lane within the 8 lanes of a row", len(shift) == 1 and shift[0] in (1, 7))
     hs = layout.unit_get(out, 3, lanes)
     ref = a.double().sum(dim=1, keepdim=True).expand(4, 8)
     err = ((hs.double() - ref).abs() / ref).max().item()
-    logger.info(f"HY4_IHC_SITE probe hsum8: max_rel={err:.3e} lanes equal={bool((hs == hs[:, :1]).all())}")
-    assert err < 1e-6
-    mad = layout.unit_get(out, 4, lanes)
-    assert torch.equal(mad, 4.0 * a), "x * 3 + x is exact in fp32"
-    assert torch.equal(layout.unit_get(out, 5, lanes), layout.unit_get(const, 0, lanes)), "DEST slot 7"
+    logger.info(f"HY4_IHC_SITE probe hsum8: max_rel={err:.3e} all lanes equal={bool((hs == hs[:, :1]).all())}")
+    chk.true("hsum8 leaves the row sum on every lane", err < 1e-6)
+    chk.true("x * 3 + x is exact", torch.equal(layout.unit_get(out, 4, lanes), 4.0 * a))
+    chk.true("DEST slot 7", torch.equal(layout.unit_get(out, 5, lanes), layout.unit_get(const, 0, lanes)))
     rs = layout.unit_get(out, 6, lanes)
     err_rs = ((rs.double() - a.double().rsqrt()).abs() * a.double().sqrt()).max().item()
     sg = layout.unit_get(out, 7, lanes)
     err_sg = (sg.double() - torch.sigmoid(a.double())).abs().max().item()
     logger.info(f"HY4_IHC_SITE probe rsqrt max_rel={err_rs:.3e} sigmoid max_abs={err_sg:.3e}")
-    assert err_rs < 1e-5 and err_sg < 1e-6
-    assert torch.equal(layout.unit_get(stat, 0, lanes), a), "DEST slot 6 kept across sections"
-    assert torch.equal(layout.unit_get(stat, 1, lanes), layout.unit_get(const, 1, lanes)), "DEST slot 7 kept"
-    assert lanes == layout.SFPU_LANES, f"layout.SFPU_LANES must be {lanes!r}"
+    chk.true("rsqrt", err_rs < 1e-5)
+    chk.true("sigmoid", err_sg < 1e-6)
+    chk.true("DEST slot 6 kept across sections", torch.equal(layout.unit_get(stat, 0, lanes), a))
+    chk.true("DEST slot 7 kept across sections", torch.equal(layout.unit_get(stat, 1, lanes), layout.unit_get(const, 1, lanes)))
+    chk.true(f"layout.SFPU_LANES is {lanes!r}", lanes == layout.SFPU_LANES)
+    chk.done()
 
 
 # ---------------------------------------------------------------------------------------------
@@ -252,6 +311,10 @@ def _inputs(cfg, T, seed):
     return x, f
 
 
+def _wname(weights):
+    return weights if weights == "random" else f"L{weights[0]}-{weights[1][3:-6]}"
+
+
 @pytest.mark.parametrize("T", [1, 8], ids=["T1", "T8"])
 @pytest.mark.parametrize("C, K, weights", CASES, ids=CASE_IDS)
 def test_pre(device, C, K, weights, T):
@@ -261,42 +324,47 @@ def test_pre(device, C, K, weights, T):
     site = IhcSite(device, cfg, num_cores=K, lanes=_lanes(device))
     params = site.site_params(fn, base, scale)
     d_x = site.streams_to_device(x)
-    d_y = site.pre(d_x, params)
+    d_y = site.pre(d_x, params, debug=True)
     if MOCK:
         return
+    chk = Checks(f"pre C{C} K{K} T{T} {_wname(weights)}")
     r_y, r_pre, r_post, r_stat = golden_pre(cfg, fn, base, scale, x)
     y = site.rows_to_torch(d_y, T)
     pre, post = site.coef_to_torch(T)
     stat = site.stat_to_torch(T)
-    tag = f"pre C{C} K{K} T{T} {weights}"
-    _report(f"{tag} y vs ref", r_y, y)
-    _report(f"{tag} pre vs ref", r_pre, pre) if T > 1 else None
-    _report(f"{tag} post vs ref", r_post, post) if T > 1 else None
+    _debug_report(chk.tag, site, cfg, fn, x, T)
+    chk.pcc("y vs ref", r_y, y)
     logger.info(
-        f"HY4_IHC_SITE {tag} coefficients vs ref: max_abs pre={(pre - r_pre).abs().max():.3e} "
+        f"HY4_IHC_SITE {chk.tag} coefficients vs ref: max_abs pre={(pre - r_pre).abs().max():.3e} "
         f"post={(post - r_post).abs().max():.3e}"
     )
-    _rel(f"{tag} 1/rms(y) vs ref", r_stat, stat, 5e-3)
+    chk.true("pre within 1e-3 of the reference", (pre - r_pre).abs().max().item() < 1e-3)
+    chk.true("post within 2e-3 of the reference", (post - r_post).abs().max().item() < 2e-3)
+    if T > 1:
+        chk.pcc("post vs ref", r_post, post)
+    chk.rel("1/rms(y) vs ref", r_stat, stat, 5e-3)
     # the statistic against the sum of squares of the y the site itself produced: the fp32 norm bound
-    _rel(f"{tag} 1/rms(y) vs own y", torch.rsqrt(y.double().pow(2).mean(-1) + cfg.norm_eps), stat, STAT_BOUND)
+    chk.rel("1/rms(y) vs own y", torch.rsqrt(y.double().pow(2).mean(-1) + cfg.norm_eps), stat, STAT_BOUND)
     # the mix itself, given the coefficients the device computed: fp32 multiply-adds
-    _report_sfpu(f"{tag} y", y, lambda mode: _sfpu_model_mix(x, pre, mode))
-    assert torch.equal(site.streams_to_torch(d_x, T), x), "pre must leave the streams untouched"
-    for core in range(1, K):
-        c_pre, c_post = site.coef_to_torch(T, core)
-        assert torch.equal(c_pre, pre) and torch.equal(c_post, post), f"core {core} holds other coefficients"
+    _report_sfpu(f"{chk.tag} y", y, lambda mode: _sfpu_model_mix(x, pre, mode))
+    chk.true("streams untouched", torch.equal(site.streams_to_torch(d_x, T), x))
+    same = all(
+        torch.equal(c_pre, pre) and torch.equal(c_post, post) for c_pre, c_post in map(lambda k: site.coef_to_torch(T, k), range(1, K))
+    )
+    chk.true("every core holds the same coefficients", same)
     # the ttnn form on the same inputs
     tt = TtForm(device, cfg, fn, base, scale)
     t_y, t_post, t_stat = tt.pre(tt.up_x(x))
     t_y = ttnn.to_torch(t_y).float()[0, 0]
     t_post = ttnn.to_torch(t_post).float()[0, 0]
     t_stat = ttnn.to_torch(t_stat).float()[0, 0, :, 0]
-    _report(f"{tag} y vs ttnn", t_y, y)
+    chk.pcc("y vs ttnn", t_y, y)
     logger.info(
-        f"HY4_IHC_SITE {tag} ttnn form vs ref: y pcc={pcc(r_y, t_y):.7f} max_abs={(r_y - t_y).abs().max():.3e} "
+        f"HY4_IHC_SITE {chk.tag} ttnn form vs ref: y pcc={pcc(r_y, t_y):.7f} max_abs={(r_y - t_y).abs().max():.3e} "
         f"post max_abs={(r_post - t_post).abs().max():.3e} "
         f"1/rms max_rel={((t_stat - r_stat).abs() / r_stat).max():.3e}"
     )
+    chk.done()
 
 
 @pytest.mark.parametrize("f_dtype", [ttnn.float32, ttnn.bfloat16], ids=["F-fp32", "F-bf16"])
@@ -316,16 +384,17 @@ def test_post(device, C, K, T, f_dtype):
     site.post(d_x, site.rows_to_device(f))
     if MOCK:
         return
+    chk = Checks(f"post C{C} K{K} T{T} F-{'fp32' if f_dtype == ttnn.float32 else 'bf16'}")
     out = site.streams_to_torch(d_x, T)
     ref = golden_post(cfg, x, f, post)
-    tag = f"post C{C} K{K} T{T}"
-    _report(f"{tag} streams vs ref", ref, out)
-    _report_sfpu(f"{tag} streams", out, lambda mode: _sfpu_model_post(x, f, post, mode))
+    chk.pcc("streams vs ref", ref, out)
+    _report_sfpu(f"{chk.tag} streams", out, lambda mode: _sfpu_model_post(x, f, post, mode))
     tt = TtForm(device, cfg, *_random_params(cfg, 1.0, seed=3))
     t_out = tt.post(tt.up_rows(f), tt.up_x(x), tt.up(post.reshape(1, 1, T, cfg.n)))
     t_out = ttnn.to_torch(t_out).float()[0, 0].reshape(T, cfg.n, C)
-    _report(f"{tag} streams vs ttnn", t_out, out)
-    logger.info(f"HY4_IHC_SITE {tag} ttnn form vs ref: max_abs={(ref - t_out).abs().max():.3e}")
+    chk.pcc("streams vs ttnn", t_out, out)
+    logger.info(f"HY4_IHC_SITE {chk.tag} ttnn form vs ref: max_abs={(ref - t_out).abs().max():.3e}")
+    chk.done()
 
 
 @pytest.mark.parametrize("y_dtype", [ttnn.float32, ttnn.bfloat16], ids=["y-fp32", "y-bf16"])
@@ -342,9 +411,12 @@ def test_post_pre(device, C, K, weights, T, y_dtype):
     params_b = site.site_params(fn_b, base_b, scale_b)
     d_x = site.streams_to_device(x)
     site.pre(d_x, params_a)
-    d_y = site.post_pre(d_x, site.rows_to_device(f), params_b)
+    if not MOCK:
+        _, post_a = site.coef_to_torch(T)
+    d_y = site.post_pre(d_x, site.rows_to_device(f), params_b, debug=True)
     if MOCK:
         return
+    chk = Checks(f"post_pre C{C} K{K} T{T} {_wname(weights)} y-{'bf16' if y_dtype == ttnn.bfloat16 else 'fp32'}")
     _, _, r_post_a, _ = golden_pre(cfg, fn_a, base_a, scale_a, x)
     r_x = golden_post(cfg, x, f, r_post_a)
     r_y, r_pre, r_post, r_stat = golden_pre(cfg, fn_b, base_b, scale_b, r_x)
@@ -352,19 +424,29 @@ def test_post_pre(device, C, K, weights, T, y_dtype):
     y = site.rows_to_torch(d_y, T)
     pre, post = site.coef_to_torch(T)
     stat = site.stat_to_torch(T)
-    tag = f"post_pre C{C} K{K} T{T} {weights} {'bf16' if y_dtype == ttnn.bfloat16 else 'fp32'}"
-    _report(f"{tag} streams vs ref", r_x, out)
-    _report(f"{tag} y vs ref", r_y, y)
+    _debug_report(chk.tag, site, cfg, fn_b, out, T)
+    chk.pcc("streams vs ref", r_x, out)
+    _report_sfpu(f"{chk.tag} streams", out, lambda mode: _sfpu_model_post(x, f, post_a, mode))
+    chk.pcc("y vs ref", r_y, y)
     logger.info(
-        f"HY4_IHC_SITE {tag} coefficients vs ref: max_abs pre={(pre - r_pre).abs().max():.3e} "
+        f"HY4_IHC_SITE {chk.tag} coefficients vs ref: max_abs pre={(pre - r_pre).abs().max():.3e} "
         f"post={(post - r_post).abs().max():.3e}"
     )
-    _rel(f"{tag} 1/rms(y) vs ref", r_stat, stat, 5e-3)
+    chk.true("pre within 1e-3 of the reference", (pre - r_pre).abs().max().item() < 1e-3)
+    chk.true("post within 2e-3 of the reference", (post - r_post).abs().max().item() < 2e-3)
+    chk.rel("1/rms(y) vs ref", r_stat, stat, 5e-3)
     if y_dtype == ttnn.float32:
-        _rel(f"{tag} 1/rms(y) vs own y", torch.rsqrt(y.double().pow(2).mean(-1) + cfg.norm_eps), stat, STAT_BOUND)
+        chk.rel("1/rms(y) vs own y", torch.rsqrt(y.double().pow(2).mean(-1) + cfg.norm_eps), stat, STAT_BOUND)
+        _report_sfpu(f"{chk.tag} y", y, lambda mode: _sfpu_model_mix(out, pre, mode))
     else:
-        step = (y - _bf16(r_y)).abs().max().item()
-        logger.info(f"HY4_IHC_SITE {tag} y vs BF16(ref y): max_abs={step:.3e}")
+        exact = _sfpu_model_mix(out, pre, "nearest")
+        near, trunc = _bf16(exact), _round_bf16_truncate(exact)
+        logger.info(
+            f"HY4_IHC_SITE {chk.tag} BF16 y vs the fp32 mix rounded: to nearest {100 * (y == near).float().mean():.2f}% "
+            f"bit-equal, truncated {100 * (y == trunc).float().mean():.2f}% bit-equal, "
+            f"max_abs vs nearest={(y - near).abs().max():.3e}"
+        )
+    chk.done()
 
 
 # ---------------------------------------------------------------------------------------------
@@ -372,9 +454,8 @@ def test_post_pre(device, C, K, weights, T, y_dtype):
 # ---------------------------------------------------------------------------------------------
 @pytest.mark.parametrize("width, K", [(256, 1), (C_HY4, 8)], ids=["proj256", f"proj{C_HY4}"])
 def test_precision_projection(device, width, K):
-    """The normalised mixes, recovered from the device's coefficients with scale 1 and base 0 (pre = sigmoid(m) +
-    eps, so m = logit(pre - eps)), against reference/ihc.py; tests/test_ihc.py's bound for the ttnn projection is
-    PCC 0.998. The ttnn form's own projection of the same input is logged next to it."""
+    """The normalised mixes with scale 1 and base 0 against reference/ihc.py; tests/test_ihc.py's bound for the
+    ttnn projection is PCC 0.998. The ttnn form's own projection of the same input is logged next to it."""
     cfg = IHCConfig(dim=width)
     T = 8
     g = torch.Generator().manual_seed(31)
@@ -382,25 +463,27 @@ def test_precision_projection(device, width, K):
     base, scale = torch.zeros(cfg.mix_hc), torch.ones(2)
     x = torch.randn(T, cfg.n, cfg.dim, generator=g)
     site = IhcSite(device, cfg, num_cores=K, lanes=_lanes(device))
-    site.pre(site.streams_to_device(x), site.site_params(fn, base, scale))
+    site.pre(site.streams_to_device(x), site.site_params(fn, base, scale), debug=True)
     if MOCK:
         return
-    pre, post = site.coef_to_torch(T)
+    chk = Checks(f"projection C{width} K{K}")
     flat = x.reshape(T, -1).double()
     r_mixes = (flat @ fn.double().t()) * torch.rsqrt(flat.pow(2).mean(-1, keepdim=True) + cfg.norm_eps)
-    mixes = torch.cat([torch.logit(pre.double() - cfg.eps), torch.logit((post.double() - cfg.eps) / cfg.magnitude)], -1)
-    score, err = _report(f"projection C{width} K{K} mixes vs ref", r_mixes, mixes, 0.998)
+    mixes = site.debug_to_torch(0)["mix"].double()[:T]
+    _debug_report(chk.tag, site, cfg, fn, x, T)
+    chk.pcc("mixes vs ref", r_mixes, mixes, 0.998)
     rel = ((mixes - r_mixes).norm() / r_mixes.norm()).item()
     ratio = (mixes.norm() / r_mixes.norm()).item()
-    logger.info(f"HY4_IHC_SITE projection C{width} K{K}: relative error {rel:.3e}, norm ratio {ratio:.6f}")
+    logger.info(f"HY4_IHC_SITE {chk.tag}: relative error {rel:.3e}, norm ratio {ratio:.6f}")
     tt = TtForm(device, cfg, fn, base, scale)
     t_mixes = ttnn.to_torch(tt.wrap.project(tt.up_x(x))).double()[0, 0]
     logger.info(
-        f"HY4_IHC_SITE projection C{width} ttnn form: pcc={pcc(r_mixes, t_mixes):.7f} "
+        f"HY4_IHC_SITE {chk.tag} ttnn form: pcc={pcc(r_mixes, t_mixes):.7f} "
         f"max_abs={(r_mixes - t_mixes).abs().max():.3e} "
         f"relative error {((t_mixes - r_mixes).norm() / r_mixes.norm()).item():.3e} "
         f"norm ratio {(t_mixes.norm() / r_mixes.norm()).item():.6f}"
     )
+    chk.done()
 
 
 # ---------------------------------------------------------------------------------------------
@@ -409,8 +492,8 @@ def test_precision_projection(device, width, K):
 @pytest.mark.parametrize("T", [8], ids=["T8"])
 def test_layers(device, T):
     """expand -> 6 x (attention site, MLP site) with the checkpoint's iHC parameters; every sublayer is the same
-    norm-preserving map applied on the host to the y the device produced, so what accumulates is the site's own
-    arithmetic: pre(L0 attn), then post(attn) + pre(MLP) and post(MLP) + pre(next attn) alternating."""
+    bounded map applied on the host to the y the device produced, so what accumulates is the site's own arithmetic:
+    pre(L0 attn), then post(attn) + pre(MLP) and post(MLP) + pre(next attn) alternating."""
     cfg = IHCConfig()
     K = 8
     site = IhcSite(device, cfg, num_cores=K, lanes=_lanes(device))
@@ -426,7 +509,9 @@ def test_layers(device, T):
     d_y = site.pre(d_x, params[0])
     if MOCK:
         site.post_pre(d_x, site.rows_to_device(emb), params[1])
+        site.post(d_x, site.rows_to_device(emb))
         return
+    chk = Checks("layers")
     for i, (layer, s) in enumerate(sites):
         r_y, _, r_post, r_stat = golden_pre(cfg, *weights[i], r_x)
         y = site.rows_to_torch(d_y, T)
@@ -438,10 +523,11 @@ def test_layers(device, T):
         else:
             site.post(d_x, site.rows_to_device(f))
         out = site.streams_to_torch(d_x, T)
-        tag = f"layers L{layer} {s[3:-6]}"
-        _report(f"{tag} y vs ref", r_y, y)
-        _report(f"{tag} streams vs ref", r_x, out)
-        _rel(f"{tag} 1/rms(y) vs ref", r_stat, stat, 5e-3)
+        tag = f"L{layer} {s[3:-6]}"
+        chk.pcc(f"{tag} y vs ref", r_y, y)
+        chk.pcc(f"{tag} streams vs ref", r_x, out)
+        chk.rel(f"{tag} 1/rms(y) vs ref", r_stat, stat, 5e-3)
+    chk.done()
 
 
 # ---------------------------------------------------------------------------------------------
@@ -449,6 +535,9 @@ def test_layers(device, T):
 # ---------------------------------------------------------------------------------------------
 @pytest.mark.parametrize("K", [2, 4, 8, 16], ids=lambda k: f"K{k}")
 def test_latency(device, K):
+    """Each program as a traced replay (20 back to back, one synchronize), and the pre program cut after each of
+    its stages for the breakdown. PERF.md 3.2, ttnn form on the 8x4 mesh, 8 rows, traced: pre-mix 0.303 ms,
+    norm 0.097 ms, post-mix 0.086 ms."""
     cfg = IHCConfig()
     T = 8
     fn, base, scale = _random_params(cfg, 0.01, seed=3)
@@ -456,20 +545,21 @@ def test_latency(device, K):
     site = IhcSite(device, cfg, num_cores=K, lanes=_lanes(device))
     params = site.site_params(fn, base, scale)
     d_x = site.streams_to_device(x)
-    d_f = site.rows_to_device(f * 1e-3)  # small, so 20+ replayed post-mixes keep the streams finite
+    d_f = site.rows_to_device(f * 1e-3)  # small, so the replayed post-mixes keep the streams finite
     d_y = site.empty_rows()
     programs = {
         "pre": lambda: site.pre(d_x, params, d_y),
         "post": lambda: site.post(d_x, d_f),
         "post_pre": lambda: site.post_pre(d_x, d_f, params, d_y),
-        "pre stop after ss": lambda: site.pre(d_x, params, d_y, stop_after=1),
-        "pre stop after project": lambda: site.pre(d_x, params, d_y, stop_after=2),
-        "pre stop after param": lambda: site.pre(d_x, params, d_y, stop_after=3),
-        "pre stop after mix": lambda: site.pre(d_x, params, d_y, stop_after=4),
+        "pre cut after ss": lambda: site.pre(d_x, params, d_y, stop_after=1),
+        "pre cut after project": lambda: site.pre(d_x, params, d_y, stop_after=2),
+        "pre cut after param": lambda: site.pre(d_x, params, d_y, stop_after=3),
+        "pre cut after mix": lambda: site.pre(d_x, params, d_y, stop_after=4),
+        "post_pre cut after post": lambda: site.post_pre(d_x, d_f, params, d_y, stop_after=1),
     }
     if MOCK:
-        for fn_ in programs.values():
-            fn_()
+        for run in programs.values():
+            run()
         return
     idle = tracing.idle_sync_ms(device)
     logger.info(f"HY4_IHC_SITE latency K{K}: idle synchronize {1e3 * idle:.1f} us")
