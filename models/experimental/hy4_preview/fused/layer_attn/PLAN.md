@@ -268,8 +268,54 @@ list of code paths never run on the board before every multi-chip rung)
 6. Latency by stage; then the full-indexer layer (scan, X2 hub form, cut) inside P2.
 Until rung 5 the new token's row is appended by the host before the step.
 
-## 12. Measured
-(nothing yet)
+## 12. Measured (2026-11-19, board; every log is /mnt/data/zni/hy4/logs/<name>.log)
+State: P1 runs on all 32 chips. P2 runs on one chip without partners; its two-chip parse-only rung hung (section
+14) and its ladder is waiting for the board. What changed against sections 1 to 11: fused/projections took the
+requests of section 10 as parameters (cores, hub, rect, hub_buffers, weights, done groups), so nothing is rewritten
+from outside; Xa is two ops (no append yet); the X4 merge keeps the own partial and the merge results in separate
+buffers (section 14).
+
+Rung 0, the sender's served word and its parse-only build (tests/test_served.py): parse-only on 1 and 2 chips (pages
+equal to the host tables: mk8a_parse_solo, _pair_row, _pair_col), then real sends on 2 and 32 chips with the
+transport on an arena (3 rounds each: x bit-equal, F exact, served words 0x1 / 0xF: mk8a_served_pair_row, _pair_col,
+_galaxy); the collective's own ladder (139 exact rounds, mk8a_coll_all) and the MLP half's transport and solo rungs
+with the changed sender (mk8a_mlp_xfer_solo, _galaxy, mk8a_mlp_solo).
+
+P1 (tests/test_p1.py), default fidelity (LoFi custom_mm), checkpoint site and norm of layer 1, random projections:
+| rung | result |
+|---|---|
+| solo, pair_row, pair_col, 32 chips, each at its first run (mk8a_p1_solo2, _pair_row, _pair_col, _galaxy), parse-only before each | y within 8.9e-8 of the reference pre-mix; x its BF16 rounding, bit-equal on every chip; Xa and X3 landings bit-equal to what the sending chips produced, on every chip; q_a / gate against exact arithmetic on the stored weights pcc >= 0.99986 / 0.99947 (gain 0.980 to 0.984 on q_a), query >= 0.99980 (gain 0.973 to 0.976); lane sums within 1.3e-7; words at rest |
+| traced, 32 chips, 8 rows (mk8a_p1_latency) | 118.9 us per call with 8 per trace, 146.9 as a trace of its own |
+Stages of P1 (stamps of the last replay; a chip's stages on its own clock, us):
+| stage | us |
+|---|---|
+| root: pre-mix + norm + x staged, broadcast op ready | 39.6 after its kernels start |
+| X1 send side (x in the root's own pre hub) | 8.0 (at 47.6) |
+| per chip after x arrived: pre hub has released its units (the piece's multicast of 99 KB to 16 cores) | 6.3 |
+| q_a and pool units done / Xa handed to the sender | 19.5 / 20.0 |
+| Xa complete on the chip (32 chips' q_a tiles and statistic tiles) | 29.8 to 37.5, median 33.5 |
+| query units released (lane sum of 32 Float32 pages, RoPE tiles, the piece's multicast) | median 43.1 |
+| query units done / X3 handed | 53.4 to 73.1, median 59.2 / 60.0 |
+| last X3 landing on the chip | 75.4 to 81.0, median 77.5 |
+Root start to the last X3 landing: about 125 us. Against the estimate (75 to 90): Xa and X3 are 2 to 3 times what
+was assumed, the hubs' multicasts and the lane sum add 16 us. Not optimised (lead: P2 first). Candidates and what
+each should take off (E): Xa as ONE op with the statistic tile in the same packet (4 to 6 us of the 13.5); the lane
+sum over 8 pages of 4 chips each instead of 32 pages, or from the gathered q_a (3 to 4 of the 9.6); x landing in the
+units' buffer without the hub's second multicast (5 of the 6.3, needs the broadcast to land on a rectangle); the
+query group's two stages on fewer, larger units and its hub's multicast (4 to 6 of the 16); X3 has no cheap fix:
+571 KB arrive on every chip (17.5 us).
+
+P2 on ONE chip, no partners, queries and gate written by the host ("recommended" fidelity; mk8a_p2_attn, mk8a_p2_solo,
+mk8a_p2_solo_timing; counts per user 64, 37, 128, 1, 200, 64, 0, 90 rows):
+- attention stage in layer form: partial O pcc 0.99944 against the torch partial of the same rows; the partials at
+  the fixed address bit-equal to the out tensor; counts right.
+- whole P2: ctx against the merge of the device partial and the sink pcc 0.999996; post partial against exact
+  arithmetic on the stored weights pcc 0.99999, gain 1.0002; F bit-equal to the reduce model.
+- us after the chip's kernels start (untraced run): the last user's partial on its merge core 31.6; sink merge,
+  division, ctx rows written 34.4; post units released 40.7; o_proj partial complete 50.6; handed to the reduce
+  52.5; F on the site cores 54.6.
+- L1 (mock, mk8a_p2_mock): 1,141,696 of 1,427,520 B on an attention core (its circular buffers 729,792 B).
+sparse_mla's own board tests after the additive changes: 17 passed (mk8a_sm_board).
 
 ## 13. Cost per additional row, and what limits rows per pass (E, from the pieces' numbers)
 | stage | 8 rows (E / piece) | per additional row | what holds 8 |
@@ -289,3 +335,30 @@ Sum for 8 rows: about 230 to 290 us (E), so the layer would be 500 to 570 us wit
 180 to 200 tokens/s for 8 rows over 78 layers. A row costs roughly 8 us more in this half up to 8 rows; the appends
 and the per-user stages are where 16 rows need work (S-blocks, merge cores, the selection table), the transports
 only bytes.
+
+## 14. Rules that came out of the first two-chip run of P2 (2026-11-19 23:42; for this and later pieces)
+What happened: the parse-only rung of P2 on (0,0)+(1,0) (no fabric connection, nothing sent) hit the operation
+timeout. The merge chain wrote its result back into the buffer the chip's own partial was in (as
+fused/merges/kernels/lse_merge_compute.cpp does). That buffer then had two producers, the merge core's data-movement
+kernel and the pack thread; the pack thread publishes its OWN count of pushed tiles
+(tt_metal/hw/ckernels/blackhole/metal/llk_io/llk_io_pack.h llk_push_to_brisc), so the shared count fell from 16 to 8
+and the unpack thread's next cb_wait_front never returned. One chip without partners had never done a merge other
+than the one with the sink. The next job then hung in its setup, inside the prefill stack's own pack programs,
+before any kernel of this piece ran, while data-movement-only jobs of another piece passed: a compute kernel that
+stops between acquiring DEST and receiving its sources seems to leave the Tensix compute side of its core in a state
+the next device open does not clear (not verified). So a stuck compute kernel is worse than a stuck data-movement
+kernel, with or without a fabric connection.
+1. **Every circular buffer has exactly one producer processor and one consumer processor.** `program.cb_audit`
+   lists, per core and buffer, the kernels that push and pop (from the kernels' own arguments, `_cb_roles`) and
+   raises on two of either; it runs in the mock tests of P1 and P2 for the root, a head and another chip
+   (log mk8a_audit_mock). A kernel that only reads a buffer's front without popping (the merge core's data-movement
+   kernel on cb_send) is not a consumer.
+2. **The full program on ONE chip with every partner's payload written by the host is a mandatory rung before any
+   multi-chip rung** (here: `AttnLayer(virtual=...)`, rung solo_x4: 7 column and 3 row partials per user in the
+   landings with their arrival counts, the column ops and the row op through the sender as own copies). The plain
+   solo rung does not count: it runs no merge, no pull, no served-word wait.
+3. A compute kernel must get every input it waits for on every path, also when a bounded wait of its data-movement
+   kernel runs out (the merge core delivers the missing partials as the buffer holds them).
+4. Parse-only before real sends for every new sender table stays (rung 0); it is what kept this hang free of open
+   fabric connections.
+

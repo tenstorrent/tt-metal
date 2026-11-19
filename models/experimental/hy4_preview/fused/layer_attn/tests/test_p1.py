@@ -224,6 +224,12 @@ def cb_report(mesh_device, a, build, names):
             for c in ttnn.corerange_to_cores(cb.core_ranges):
                 per_core[(c.x, c.y)] = per_core.get((c.x, c.y), 0) + cb.total_size
         worst = max(per_core, key=per_core.get)
+        rows = A.cb_audit(desc)  # one producer and one consumer processor per circular buffer
+        seen = {}
+        for core, cb, push, pop in rows:
+            seen.setdefault((cb, tuple(push), tuple(pop)), []).append(core)
+        for (cb, push, pop), cores in sorted(seen.items()):
+            logger.info(f"HY4_MK8A mock CB audit {name} chip: buffer {cb} on {len(cores)} core(s) from {cores[0]}: pushed by {list(push)}, popped by {list(pop)}")
         logger.info(
             f"HY4_MK8A mock L1 {name} chip: {len(desc.kernels)} kernels, {len(desc.cbs)} CBs, {len(desc.semaphores)} "
             f"program semaphores; largest CB set {per_core[worst]} B on core {worst}; with the tensors "

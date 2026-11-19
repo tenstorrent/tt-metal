@@ -147,6 +147,67 @@ def bytes_f32(raw) -> torch.Tensor:
     return torch.from_numpy(np.frombuffer(bytes(raw), dtype=np.float32).copy())
 
 
+def _cb_roles(kernel):
+    """(circular buffers the kernel pushes into, those it pops from) for the kernels of this piece and of
+    fused/layer_common, from the kernel's own arguments; None for a kernel of another piece (its buffers are that
+    piece's own business and are declared on its own cores)."""
+    name = Path(str(kernel.kernel_source)).name
+    ct = [int(v) for v in kernel.compile_time_args]
+    named = {k: int(v) for k, v in kernel.named_compile_time_args}
+    if name in ("attn_merge_dm.cpp", "attn_merge_compute.cpp"):
+        n_col, n_row = ct[0], ct[1]
+        acc, send, sink, final, cb_in = (ct[2], ct[3]), (ct[4], ct[5]), ct[6], ct[7], ct[8]
+        local = send if (n_col == 0 and n_row > 0) else acc
+        if name == "attn_merge_dm.cpp":
+            return {*local, sink, cb_in}, {final}
+        t = [(ct[9], ct[10]), (ct[11], ct[12])]
+        push, pop, run, k = {final}, {sink}, local, 0
+        for i in range(n_col):
+            to_send = n_row > 0 and i + 1 == n_col
+            cur = send if to_send else t[k]
+            pop |= {cb_in, *run}
+            push |= set(cur)
+            run, k = cur, k if to_send else k ^ 1
+        for _ in range(n_row):
+            pop |= {cb_in, *run}
+            push |= set(t[k])
+            run, k = t[k], k ^ 1
+        return push, pop | set(run)
+    if name == "attn_query_hub.cpp":
+        return {named["cb_land"]}, {named["cb_sum"]}
+    if name == "attn_lane_sum.cpp":
+        return {ct[1]}, {ct[0]}
+    if name in ("reduce_dm.cpp", "reduce_sum.cpp"):
+        s1, total, s2, f, root = ct[0], ct[1], ct[2], ct[3], ct[7]
+        dm = ({s1} | ({s2} if root else set()), {total} | ({f} if root else set()))
+        return dm if name == "reduce_dm.cpp" else (dm[1], dm[0])
+    if name.startswith("attn_") or name in ("collective_sender.cpp", "xfer_hub.cpp"):
+        return set(), set()  # (the hub wrappers push nothing of their own: proj_hub.cpp only takes addresses)
+    return None
+
+
+def cb_audit(desc):
+    """Every circular buffer has exactly ONE producer processor and ONE consumer processor (PLAN.md section 14): the
+    pack thread and a data-movement kernel each keep their own count of what they pushed, and the pack thread
+    publishes its own, so a second producer makes tiles vanish for the consumer, whose wait then never ends.
+    Returns the table [(core, buffer, producers, consumers)] over the kernels whose buffers this piece knows
+    (_cb_roles) and raises on a buffer with two producers or two consumers."""
+    table = {}
+    for kernel in desc.kernels:
+        roles = _cb_roles(kernel)
+        if roles is None:
+            continue
+        who = Path(str(kernel.kernel_source)).name
+        for kind, ids in zip(("push", "pop"), roles):
+            for core in ttnn.corerange_to_cores(kernel.core_ranges):
+                for cb in ids:
+                    table.setdefault(((core.x, core.y), cb), {"push": [], "pop": []})[kind].append(who)
+    rows = [(core, cb, v["push"], v["pop"]) for (core, cb), v in sorted(table.items())]
+    bad = [row for row in rows if len(row[2]) > 1 or len(row[3]) > 1]
+    assert not bad, f"circular buffers with two producers or two consumers: {bad[:6]}"
+    return rows
+
+
 class AttnLayer:
     """The programs and their persistent state. ``chips``: the chips that take part (default all 32; fewer only
     for bring-up: what the absent chips would have sent is then written into the landings by the host)."""
