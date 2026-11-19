@@ -15,7 +15,13 @@ from loguru import logger
 
 from models.experimental.hy4_preview.fused.projections import layout as L
 from models.experimental.hy4_preview.fused.projections import program as P
-from models.experimental.hy4_preview.fused.projections.tests.harness import check, random_input, random_reference
+from models.experimental.hy4_preview.fused.projections.tests.harness import (
+    FID_KW,
+    FID_TAG,
+    check,
+    random_input,
+    random_reference,
+)
 from models.experimental.hy4_preview.fused.projections.tests.test_pre import FORMATS, THRESHOLD, stored_share
 
 
@@ -56,7 +62,7 @@ def check_post(label, op, w, ctx, gate, fmt, terms, threshold=0.999):
 @pytest.mark.parametrize("chip", [0, 13], ids=["chip0", "chip13"])
 def test_post_random(device, chip, fmt):
     f, terms = FORMATS[fmt]
-    op, w, ctx, gate = run_post(device, chip, f, terms)
+    op, w, ctx, gate = run_post(device, chip, f, terms, **FID_KW)
     if P.MOCK:
         return
-    check_post(f"post chip {chip} {fmt}", op, w, ctx, gate, f, terms, THRESHOLD[fmt])
+    check_post(f"post chip {chip} {fmt}{FID_TAG}", op, w, ctx, gate, f, terms, THRESHOLD[fmt])

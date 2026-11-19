@@ -16,7 +16,14 @@ from loguru import logger
 
 from models.experimental.hy4_preview.fused.projections import layout as L
 from models.experimental.hy4_preview.fused.projections import program as P
-from models.experimental.hy4_preview.fused.projections.tests.harness import check, random_input, random_reference, tables
+from models.experimental.hy4_preview.fused.projections.tests.harness import (
+    FID_KW,
+    FID_TAG,
+    check,
+    random_input,
+    random_reference,
+    tables,
+)
 from models.experimental.hy4_preview.fused.projections.tests.test_pre import FORMATS, THRESHOLD, stored_share
 
 
@@ -62,7 +69,7 @@ def check_query(label, op, w, q_a, lanes, d_cos, d_sin, fmt, terms, threshold=0.
 @pytest.mark.parametrize("chip", [0, 13], ids=["chip0", "chip13"])
 def test_query_random(device, chip, fmt):
     f, terms = FORMATS[fmt]
-    op, w, q_a, lanes, d_cos, d_sin = run_query(device, chip, f, terms)
+    op, w, q_a, lanes, d_cos, d_sin = run_query(device, chip, f, terms, **FID_KW)
     if P.MOCK:
         return
-    check_query(f"query chip {chip} {fmt}", op, w, q_a, lanes, d_cos, d_sin, f, terms, THRESHOLD[fmt])
+    check_query(f"query chip {chip} {fmt}{FID_TAG}", op, w, q_a, lanes, d_cos, d_sin, f, terms, THRESHOLD[fmt])

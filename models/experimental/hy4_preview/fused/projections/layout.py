@@ -247,9 +247,21 @@ def stored(wt, fmt, terms=1):
     return q1 if terms == 1 else q1 + rnd(wt - q1)
 
 
-def term_list(wt, fmt, terms=1):
-    """The matrices to store, one per term: [wt] or [wt, wt - stored(wt)]."""
-    return [wt] if terms == 1 else [wt, wt - stored(wt, fmt, 1)]
+def term_list(wt, fmt, terms=1, pre_rounded=False):
+    """The matrices to store, one per term: [wt] or [wt, wt - stored(wt)]. pre_rounded: every term as the value
+    its own rounding gives (stored(term)), which the stream tensor then holds unchanged."""
+    out = [wt] if terms == 1 else [wt, wt - stored(wt, fmt, 1)]
+    return [stored(m, fmt, 1) for m in out] if pre_rounded else out
+
+
+def stored_stream(wt, fmt, terms=1, pre_rounded=False):
+    """wt as a program's weight stream holds it. The stream is a sharded tensor, and ttnn rounds float32 to BF16
+    before it packs a block format into one (ttnn/core/tensor/py_to_tt_tensor.cpp compute_host_dtype; read back
+    from the board in fused/fidelity/tests/test_stream_reference.py), so every term is BFP(BF16(term)), not
+    stored(term): 10 % of the BFP8 and 0.7 % of the BFP4 entries of a float32 weight differ by one step, and the
+    second of two BFP4 terms no longer completes the first (3.4 % from the weight instead of 0.9 %; fused/fidelity/
+    GUIDE.md section 3). With pre_rounded terms the stream holds stored(wt, fmt, terms)."""
+    return sum(stored(m.to(torch.bfloat16).float(), fmt, 1) for m in term_list(wt, fmt, terms, pre_rounded))
 
 
 def block_tiles(wt, ct):

@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The projections piece's programs (fused/projections/program.py) with their compute kernel replaced by
-kernels/proj_compute_hifi.cpp: the same units, streams, hub and writers, the matmul through hifi_mm.
+fused/projections/kernels/proj_compute_hifi.cpp at ONE pass schedule for every unit, whatever the program was built
+with: the instrument of tests/test_projpath.py. (The piece itself now takes ProjProgram(fidelity=...), with a
+schedule per unit.)
 
     op = P.pre_program(device, w, fmt="bfp8")
     use_hifi(op, "hifi2")          # before the first call
@@ -15,7 +17,8 @@ from pathlib import Path
 
 from models.experimental.hy4_preview.fused.fidelity.lab import FIDELITIES
 
-HIFI_COMPUTE = Path(__file__).parent / "kernels" / "proj_compute_hifi.cpp"
+# the projections piece's own hifi_mm compute kernel (ProjProgram(fidelity=...) uses it too)
+HIFI_COMPUTE = Path(__file__).parent.parent / "projections" / "kernels" / "proj_compute_hifi.cpp"
 
 
 SPLIT = {"plain": 0, "finalize": 1, "merge": 2}

@@ -24,6 +24,7 @@ from models.experimental.hy4_preview.fused.common.tracing import traced_ms
 from models.experimental.hy4_preview.fused.projections import layout as L
 from models.experimental.hy4_preview.fused.projections import program as P
 from models.experimental.hy4_preview.fused.projections.prepare import placeholder_share
+from models.experimental.hy4_preview.fused.projections.tests.harness import FID_KW, FID_TAG
 from models.experimental.hy4_preview.fused.projections.tests.test_pre import FORMATS
 
 TRACE_REGION = 64 << 20
@@ -79,7 +80,7 @@ def test_latency(device, case, fmt):
     # the variants on the default shapes with BFP8 only
     variants = _variants if fmt == "bfp8" and case in ("pre", "pre_full", "query", "post") else []
     for variant in [()] + [(v,) for v in variants]:
-        op = BUILD[group](device, w, fmt=f, terms=terms, defines=[VARIANTS[v] for v in variant], **kwargs)
+        op = BUILD[group](device, w, fmt=f, terms=terms, defines=[VARIANTS[v] for v in variant], **kwargs, **FID_KW)
         op.set_x(torch.randn(L.ROWS, L.TILE * op.x_tiles, generator=g))
         op.set_params(lanes=torch.full((L.ROWS, 8), 256.0))
         if P.MOCK:  # compile only (this also fills the kernel cache the board run uses)
@@ -88,7 +89,7 @@ def test_latency(device, case, fmt):
         t = traced_ms(device, op, calls=_calls)
         _, _, status = op.read()
         us = t["replay_ms"] * 1e3
-        tag = f"{case} {fmt}" + "".join(f" {v}" for v in variant)
+        tag = f"{case} {fmt}{FID_TAG}" + "".join(f" {v}" for v in variant)
         logger.info(
             f"HY4_MK7 latency {tag} ({_calls} per trace): {us:.1f} us per call (rounds {[round(v * 1e3, 1) for v in t['rounds_ms']]}), "
             f"{len(op.units)} units, {op.weight_bytes / 1e6:.2f} MB of weights, "

@@ -20,9 +20,9 @@ import ttnn
 from models.experimental.hy4_preview.fused.projections import layout as L
 from models.experimental.hy4_preview.fused.projections import prepare
 from models.experimental.hy4_preview.fused.projections import program as P
-from models.experimental.hy4_preview.fused.projections.tests.harness import check, random_input, tables
+from models.experimental.hy4_preview.fused.projections.tests.harness import FID_KW, FID_TAG, check, random_input, tables
 from models.experimental.hy4_preview.fused.projections.tests.test_post import post_inputs
-from models.experimental.hy4_preview.fused.projections.tests.test_pre import FORMATS
+from models.experimental.hy4_preview.fused.projections.tests.test_pre import FORMATS, stored_share
 from models.experimental.hy4_preview.fused.projections.tests.test_query import query_inputs
 from models.experimental.hy4_preview.tt.common import compute_config
 
@@ -61,28 +61,37 @@ def test_precision_checkpoint(device, layer):
     q_ref, _ = L.query_golden(q_a, lanes, d_cos, d_sin, w)
     post_ref, gated_ref = L.post_golden(ctx, gate, w)
 
-    def report(name, form, ref, dev):
+    def report(name, form, ref, dev, stored=None):
+        """dev against the reference (the checkpoint's weights) and, for the fused programs, against the same
+        arithmetic on the weights their streams hold."""
         if not P.MOCK:
             check(f"{tag} {name} [{form}]", ref, dev)
+            if stored is not None:
+                check(f"{tag} {name} [{form}] vs exact arithmetic on the stored weights", stored, dev)
 
     for fmt in _formats:
         f, terms = FORMATS[fmt]
         cache = lambda group: prepare.stream_cache(prepare.DEFAULT_OUT, layer, fmt, CHIP, group)
-        op = P.pre_program(device, w, fmt=f, terms=terms, cache=cache("pre"))
+        fmt = fmt + FID_TAG  # the label of the lines below
+        ws = stored_share(w, f, terms) if not P.MOCK else w
+        pre_st = L.pre_golden(y, scale, ws, d_cos, d_sin)
+        q_st, _ = L.query_golden(q_a, lanes, d_cos, d_sin, ws)
+        post_st, _ = L.post_golden(ctx, gate, ws)
+        op = P.pre_program(device, w, fmt=f, terms=terms, cache=cache("pre"), **FID_KW)
         op.set_x(torch.cat((y, L.rope_tile(d_cos), L.rope_tile(d_sin)), dim=1))
         op.set_params(scale=scale)
         op()
         if not P.MOCK:
             out, stat, status = op.read()
             op.check_status(status)
-            report("q_a", fmt, pre_ref["q_a"], out[:, : 2 * L.TILE])
+            report("q_a", fmt, pre_ref["q_a"], out[:, : 2 * L.TILE], pre_st["q_a"])
             if "pool" in w:
-                report(f"pool {L.pool_of(CHIP, lw.full)}", fmt, pre_ref["pool"], out[:, 2 * L.TILE : 3 * L.TILE])
-            report("gate (after sigmoid)", fmt, pre_ref["gate"], out[:, P.PRE_GATE * L.TILE : P.PRE_IDX * L.TILE])
-            report("q_a lane sums", fmt, pre_ref["lanes"], L.stat_tile_lanes(stat))
+                report(f"pool {L.pool_of(CHIP, lw.full)}", fmt, pre_ref["pool"], out[:, 2 * L.TILE : 3 * L.TILE], pre_st["pool"])
+            report("gate (after sigmoid)", fmt, pre_ref["gate"], out[:, P.PRE_GATE * L.TILE : P.PRE_IDX * L.TILE], pre_st["gate"])
+            report("q_a lane sums", fmt, pre_ref["lanes"], L.stat_tile_lanes(stat), pre_st["lanes"])
             if "idx_q" in w:
-                report("index query (fused weight, RoPE, Hadamard)", fmt, pre_ref["idx_q_dev"], out[:, P.PRE_IDX * L.TILE :])
-        op = P.query_program(device, w, fmt=f, terms=terms, cache=cache("query"))
+                report("index query (fused weight, RoPE, Hadamard)", fmt, pre_ref["idx_q_dev"], out[:, P.PRE_IDX * L.TILE :], pre_st["idx_q_dev"])
+        op = P.query_program(device, w, fmt=f, terms=terms, cache=cache("query"), **FID_KW)
         op.set_x(torch.cat((q_a, L.rope_tile(d_cos), L.rope_tile(d_sin)), dim=1))
         op.set_params(lanes=lanes)
         op()
@@ -90,15 +99,15 @@ def test_precision_checkpoint(device, layer):
             out, _, status = op.read()
             op.check_status(status)
             dev = out.reshape(L.ROWS, L.HEADS_PER_CHIP, L.LATENT).permute(1, 0, 2)
-            report("q_abs (q_b, norm, absorption)", fmt, q_ref[..., : L.KV_LORA], dev[..., : L.KV_LORA])
-            report("q_rope (q_b, norm, RoPE)", fmt, q_ref[..., L.KV_LORA :], dev[..., L.KV_LORA :])
-        op = P.post_program(device, w, fmt=f, terms=terms, cache=cache("post"))
+            report("q_abs (q_b, norm, absorption)", fmt, q_ref[..., : L.KV_LORA], dev[..., : L.KV_LORA], q_st[..., : L.KV_LORA])
+            report("q_rope (q_b, norm, RoPE)", fmt, q_ref[..., L.KV_LORA :], dev[..., L.KV_LORA :], q_st[..., L.KV_LORA :])
+        op = P.post_program(device, w, fmt=f, terms=terms, cache=cache("post"), **FID_KW)
         op.set_x(torch.cat((ctx[0], ctx[1], gate), dim=1))
         op()
         if not P.MOCK:
             out, _, status = op.read()
             op.check_status(status)
-            report("o_proj partial (kv_b value side, gate, o_proj)", fmt, post_ref, out)
+            report("o_proj partial (kv_b value side, gate, o_proj)", fmt, post_ref, out, post_st)
     if P.MOCK:
         return
 

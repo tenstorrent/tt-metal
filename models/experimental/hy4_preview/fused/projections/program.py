@@ -26,6 +26,14 @@ the release is a word of a persistent L1 tensor, the hand-overs between stages a
     post    ctx of the 2 heads | gate   -> per head ctx W_v^T times the gate (8 tiles to the activation buffer), then
                                            o_proj's rows of the 2 heads: the chip's partial [8, 6144]
 
+Fidelity (ProjProgram(fidelity=...), default "custom_mm" = the kernels as they were). With "recommended" every unit
+runs hifi_mm at the cheapest schedule that takes its operands whole: units fed by the broadcast x or by ctx (BF16)
+HiFi3 for BFP8 weights, units fed by tiles a unit before them rounded to 7 bits (q_b, the absorption, o_proj, the
+Hadamard basis: Unit.left7) HiFi2; with BFP4 weights phases {0, 2} and LoFi. The split accumulators are merged in
+FP32 in every case. The streams hold BFP(BF16(w)) (layout.stored_stream), which is what the tests' "exact arithmetic
+on the stored weights" is taken on; pre_rounded=True makes them hold layout.stored(w) (it matters for two BFP4
+terms).
+
 What was generalised from the MoE program: its gate|up, finisher and down roles are one unit type here (any K, any
 ct, the left operand from either buffer, the finishing as a mode); the streamer reads one fixed run of bytes per core
 (a unit's block, both terms back to back) and therefore starts with the kernel instead of waiting for the routing
@@ -71,6 +79,22 @@ NO_WAIT = 0xFFFF
 STATUS_WORDS = 16 + 2 * 160
 MAX_BLOCK_BYTES = 56 * 1024  # a streamed block: at most 4 NOC packets; the streamer's ring holds 3 blocks
 DTYPES = {"bfp8": ttnn.bfloat8_b, "bfp4": ttnn.bfloat4_b}
+# ProjProgram(fidelity=...). "custom_mm": every unit's matmul is the tree's LoFi custom_mm, as the kernels were
+# written. A key of FIDELITY: every unit through hifi_mm (fused/fidelity/kernels/hifi_mm.h) at that (passes, phase
+# step), the split accumulators added in FP32. "recommended": per unit, the cheapest schedule that takes its operands
+# whole (recommended_fidelity): the second pass is free (it hides under the unpack of the weights), the third costs
+# FPU time.
+FIDELITY = {"lofi": (1, 1), "hifi2": (2, 1), "hifi3": (3, 1), "hifi4": (4, 1), "p02": (2, 2)}
+
+
+def recommended_fidelity(fmt, left7):
+    """The multiplier takes 5 significant bits of the weight and 7 of the row operand per pass; phase 1 adds the
+    weight's low bits, phase 2 the operand's (GUIDE.md section 1). BFP8 has 7 bits, BFP4 3, a BF16 row operand 8, one
+    rounded by the unit before it (RND_7) 7."""
+    if fmt == "bfp8":
+        return "hifi2" if left7 else "hifi3"
+    return "lofi" if left7 else "p02"
+
 CYCLE_NS = 1.0  # wall-clock cycles of HY4_TIMING are 1 ns on Blackhole (1 GHz reference)
 
 
@@ -91,6 +115,8 @@ class Unit:
     ctr: int = 0  # the counter a unit with dst_act increments
     aux: int = 0
     param: int = 0  # the finishing's parameter (kernels/proj_sfpu.hpp finish)
+    left7: bool = False  # the left operand has 7 significant bits (it was rounded with RND_7 where it was made)
+    fidelity: str = None  # a key of FIDELITY for this unit, whatever the program's setting says
 
     @property
     def k_tiles(self):
@@ -133,10 +159,19 @@ class ProjProgram:
         banks=None,
         cache=None,
         max_block=MAX_BLOCK_BYTES,
+        fidelity="custom_mm",
+        pre_rounded=False,
     ):
         """cache: a file name the weight stream is kept under (ttnn.as_tensor's cache_file_name): when it exists the
-        stream is loaded from it and the units' wt are only used for their shapes."""
+        stream is loaded from it and the units' wt are only used for their shapes.
+        fidelity: "custom_mm" (default: the kernels as they were, bit for bit), "recommended" or a key of FIDELITY
+        (see there): the units' matmuls through hifi_mm with the FP32 merge (kernels/proj_compute_hifi.cpp).
+        pre_rounded: the stream is given every term already rounded (layout.term_list), so that it holds
+        layout.stored(wt, fmt, terms) instead of the BF16-then-BFP values of layout.stored_stream; a cache written
+        without it holds the other values, so give such a stream its own cache name."""
         assert fmt in DTYPES and terms in (1, 2) and (terms == 1 or fmt == "bfp4"), (fmt, terms)
+        assert fidelity in ("custom_mm", "recommended") or fidelity in FIDELITY, fidelity
+        self.fidelity, self.pre_rounded = fidelity, pre_rounded
         self.device, self.units = device, list(units)
         self.x_tiles, self.out_tiles, self.act_tiles = x_tiles, out_tiles, act_tiles
         self.fmt, self.terms, self.ring = fmt, terms, ring
@@ -212,10 +247,22 @@ class ProjProgram:
         longest bank."""
         blocks = [[] for _ in range(L.BANKS)]
         for i, u in enumerate(self.units):
-            terms = L.term_list(u.wt.float(), self.fmt, self.terms)
+            terms = L.term_list(u.wt.float(), self.fmt, self.terms, self.pre_rounded)
             blocks[self.bank_of[i]].append(torch.cat([L.block_tiles(m, u.ct) for m in terms], dim=0))
         stream, _ = L.bank_streams(blocks)
         return stream
+
+    def stored(self, wt):
+        """wt [32 a, 32 b] as this program's stream holds it (layout.stored_stream)."""
+        return L.stored_stream(wt.float().contiguous(), self.fmt, self.terms, self.pre_rounded)
+
+    def schedule(self, unit):
+        """The unit's pass schedule: None = custom_mm, or a key of FIDELITY."""
+        if unit.fidelity is not None:
+            return unit.fidelity
+        if self.fidelity == "custom_mm":
+            return None
+        return recommended_fidelity(self.fmt, unit.left7) if self.fidelity == "recommended" else self.fidelity
 
     # ------------------------------------------------------------------------------------------------------------
     def _noc(self, c):
@@ -273,9 +320,9 @@ class ProjProgram:
 
         kinds = {}
         for i, u in enumerate(self.units):
-            kinds.setdefault(u.kind(), []).append(i)
+            kinds.setdefault(u.kind() + (self.schedule(u),), []).append(i)
         vcs = self._vcs()
-        for (k_tiles, ct, fin, rnd, src_act, dst_act, param), members in kinds.items():
+        for (k_tiles, ct, fin, rnd, src_act, dst_act, param, schedule), members in kinds.items():
             cores = _crs([self.core_of[i] for i in members])
             kb = choose_kb(k_tiles, ct, self.tile_bytes, self.max_block)
             blocks_per_term = k_tiles // kb
@@ -306,8 +353,14 @@ class ProjProgram:
             kernels += [
                 kernel(KERNEL_DIR / "proj_reader.cpp", cores, reader_ct, r_rt, reader_cfg),
                 kernel(KERNEL_DIR / "proj_writer.cpp", cores, writer_ct, w_rt, writer_cfg),
-                kernel(KERNEL_DIR / "proj_compute.cpp", cores, compute_ct, c_rt, compute_cfg),
             ]
+            if schedule is None:
+                kernels.append(kernel(KERNEL_DIR / "proj_compute.cpp", cores, compute_ct, c_rt, compute_cfg))
+            else:  # the same unit through hifi_mm: split accumulators, FP32 merge
+                passes, step = FIDELITY[schedule]
+                k = kernel(KERNEL_DIR / "proj_compute_hifi.cpp", cores, compute_ct, c_rt, compute_cfg)
+                k.defines = self.defines + [("HY4_FID_PASSES", str(passes)), ("HY4_FID_STEP", str(step)), ("HY4_FID_SPLIT", "2")]
+                kernels.append(k)
         program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
         return program, [self.weights, self.x, self.meta, self.status, self.stat, self.go, self.out]
 
@@ -439,6 +492,7 @@ def pre_units(w, gate_ct=2):
                 out_tile=PRE_IDX,
                 wait=(0, 2),
                 param=f32_bits(magnitude),
+                left7=True,
             ),
         ]
     return units
@@ -480,6 +534,7 @@ def query_units(w, nope_ct=3, absorb_ct=4):
                     out_tile=NOPE_TILES * j + n,
                     ctr=j,
                     param=L.Q_LORA,
+                    left7=True,
                 )
             )
         units.append(
@@ -491,6 +546,7 @@ def query_units(w, nope_ct=3, absorb_ct=4):
                 out_tile=LAT_TILES * j + ABS_TILES,
                 aux=Q_A_TILES,
                 param=L.Q_LORA,
+                left7=True,
             )
         )
         for n in range(0, ABS_TILES, absorb_ct):
@@ -504,6 +560,7 @@ def query_units(w, nope_ct=3, absorb_ct=4):
                     in_first=NOPE_TILES * j,
                     out_tile=LAT_TILES * j + n,
                     wait=(j, NOPE_TILES // nope_ct),
+                    left7=True,
                 )
             )
     return units + out_units
@@ -553,6 +610,7 @@ def post_units(w, value_ct=4, o_ct=4):
                 src_act=True,
                 out_tile=n,
                 wait=(0, n_value),
+                left7=True,
             )
         )
     return units

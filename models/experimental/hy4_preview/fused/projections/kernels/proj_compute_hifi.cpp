@@ -1,10 +1,9 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// fused/projections/kernels/proj_compute.cpp with its matmul replaced by hifi_mm (fused/fidelity/kernels/hifi_mm.h):
-// the drop-in of fused/fidelity/GUIDE.md applied to the projections' compute kernel, used by fused/fidelity/tests to
-// run the projections' own programs at each pass schedule. Everything else is that file, unchanged: the same
-// arguments, circular buffers, finishing and pack.
+// proj_compute.cpp with its matmul through hifi_mm (fused/fidelity/kernels/hifi_mm.h, GUIDE.md): what a unit runs
+// when ProjProgram is given a fidelity other than "custom_mm" (program.py). Everything else is that file,
+// unchanged: the same arguments, circular buffers, finishing and pack.
 //
 // defines: HY4_FID_PASSES (default 1), HY4_FID_STEP (default 1): hifi_mm's pass schedule
 //          HY4_FID_SPLIT (default 2): 2 = DenseSplitAcc with hifi_mm_merge (the split accumulators added in FP32),
@@ -36,8 +35,8 @@
 #include "llk_math_eltwise_unary_sfpu_params.h"
 #endif
 #include "models/experimental/hy4_preview/fused/fidelity/kernels/hifi_mm.h"
-#include "models/experimental/hy4_preview/fused/projections/kernels/proj_common.hpp"
-#include "models/experimental/hy4_preview/fused/projections/kernels/proj_sfpu.hpp"
+#include "proj_common.hpp"
+#include "proj_sfpu.hpp"
 
 #ifndef HY4_FID_PASSES
 #define HY4_FID_PASSES 1

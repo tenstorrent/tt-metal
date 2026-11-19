@@ -13,6 +13,12 @@ from models.experimental.hy4_preview.tests.common import pcc
 from models.experimental.hy4_preview.tt import frames
 
 CFG = AttentionConfig()
+# ProjProgram(fidelity=...) of the tests: "custom_mm" (default), "recommended" or a pass schedule (program.FIDELITY)
+import os as _os
+
+FID = _os.environ.get("HY4_PROJ_FIDELITY", "custom_mm")
+FID_KW = {} if FID == "custom_mm" else {"fidelity": FID}
+FID_TAG = "" if FID == "custom_mm" else f" [{FID}]"
 POSITIONS = torch.tensor([3, 17, 1000, 4095, 65536, 131071, 500000, 1048575])  # one per user
 
 
