@@ -396,6 +396,20 @@ class AttnLayer:
             desc.cbs = list(desc.cbs) + list(s_desc.cbs)
             desc.semaphores = list(desc.semaphores) + list(s_desc.semaphores)
             io += s_io
+        if self.timing and not root:  # measurement: when the last chip of each head group has landed its queries
+            rt = ttnn.RuntimeArgs()
+            for g, (x, y) in enumerate(MERGE):
+                rt[x][y] = [sum(1 for c in topo.chips if topo.chip(c) // 4 == g)]
+            desc.kernels = list(desc.kernels) + [
+                ttnn.KernelDescriptor(
+                    kernel_source=str(KERNEL_DIR / "attn_watch.cpp"),
+                    core_ranges=rect_set((MERGE[0], MERGE[-1])),
+                    runtime_args=rt,
+                    defines=self.defines,
+                    config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
+                    compiler_include_paths=self.include_paths,
+                )
+            ]
         sender.finish(desc)
         self.parsed[("p1", coord)] = sender.parsed
         return desc, io

@@ -25,12 +25,14 @@ landings first, so every chip's query output is that of the whole layer. Checked
 """
 
 import os
+import statistics
 
 import pytest
 import torch
 from loguru import logger
 
 import ttnn
+from models.experimental.hy4_preview.fused.common import tracing
 from models.experimental.hy4_preview.fused.ihc_site.op import golden_pre
 from models.experimental.hy4_preview.fused.layer_attn import program as A
 from models.experimental.hy4_preview.fused.projections import layout as L
@@ -298,3 +300,80 @@ def test_parse(mesh_device, rung):
             wrong.append((c, [(i, hex(x), hex(y)) for i, (x, y) in enumerate(zip(page, want)) if x != y][:8]))
     a.reset()
     assert not wrong, f"{rung}: the sender parsed its table differently: {wrong}"
+
+
+CYCLE_NS = 1e3 / 1350  # the cores' wall clock counts AICLK cycles (1350 MHz), as fused/layer_mlp/tests/test_transport.py
+
+
+def us(ticks):
+    return (ticks & 0xFFFFFFFF) * CYCLE_NS / 1e3
+
+
+@galaxy
+def test_latency(mesh_device):
+    """P1 on 32 chips as a trace, 20 replays and one synchronize, 1 and 8 calls per trace, without and with stamps;
+    with stamps the stages of the last replay. P1 runs alone here: nobody takes X3's arrivals on the root (its
+    landing cores are its site cores in P1), so the words are zeroed between the measurements. The same chip's
+    stamps are on one clock; stages of a chip are given from the moment x arrived on it."""
+    hf = golden_layer(1)
+    streams = hf["streams_in"][slice(0, 8)].float()
+    fid = os.environ.get("HY4_ATTN_FIDELITY", "custom_mm")
+    out = {}
+    for timing in (False, True):
+        case = Case(mesh_device, timing=timing, fidelity=fid)
+        a = case.a
+        a.set_streams(streams)
+        ttnn.synchronize_device(mesh_device)
+        if A.is_mock():
+            a.run_p1()
+            continue
+        a.run_p1()
+        ttnn.synchronize_device(mesh_device)
+        if not timing:
+            check_p1(case, streams, f"p1 latency [{fid}] before the trace")
+        for calls in (1, 8):
+            a.reset_words()
+            r = tracing.traced_ms(mesh_device, a.run_p1, calls=calls)
+            out[(timing, calls)] = r["replay_ms"] * 1e3
+            logger.info(
+                f"HY4_MK8A p1 latency [{fid}] timing={timing} {calls} call(s) per trace: {r['replay_ms'] * 1e3:.1f} us per "
+                f"call (rounds {[round(v * 1e3, 1) for v in r['rounds_ms']]})"
+            )
+        status = {k: v for k, v in a.t.status().items()}
+        logger.info(f"HY4_MK8A p1 latency [{fid}] timing={timing}: transport words after the traces: {status or 'at rest'}")
+        if timing:
+            topo = a.topo
+            words = a.t.read_words()
+            five = lambda c, core: [int(v) for v in a.t.core_words(words[c], core)[[8, 9, 10, 11, 15]]]
+            pre = {c: five(c, A.PRE_HUB) for c in topo.chips}
+            qry = {c: five(c, A.QUERY_HUB) for c in topo.chips}
+            site = five(topo.root, A.SITE["origin"])
+            root_pre = pre[topo.root]
+            logger.info(
+                f"HY4_MK8A p1 stages [{fid}] root (us from its kernels' start): x staged and the broadcast op ready "
+                f"{us(site[1] - root_pre[0]):.1f}, x in the root's own pre hub {us(root_pre[1] - root_pre[0]):.1f}"
+            )
+            rows = {"pre released": [], "q_a units done": [], "Xa handed": [], "Xa complete": [], "query released": [],
+                    "query units done": [], "X3 handed": [], "last X3 landing": []}
+            for c in topo.chips:
+                p, q = pre[c], qry[c]
+                t0 = p[1]
+                rows["pre released"].append(us(p[2] - t0))
+                rows["q_a units done"].append(us(p[3] - t0))
+                rows["Xa handed"].append(us(p[4] - t0))
+                rows["Xa complete"].append(us(q[1] - t0))
+                rows["query released"].append(us(q[2] - t0))
+                rows["query units done"].append(us(q[3] - t0))
+                rows["X3 handed"].append(us(q[4] - t0))
+                if c != topo.root:
+                    rows["last X3 landing"].append(max(us(five(c, core)[1] - t0) for core in A.MERGE))
+            for name, v in rows.items():
+                logger.info(
+                    f"HY4_MK8A p1 stages [{fid}] per chip, us after x arrived on the chip: {name}: min {min(v):.1f} median "
+                    f"{statistics.median(v):.1f} max {max(v):.1f}"
+                )
+            logger.info(
+                f"HY4_MK8A p1 latency [{fid}]: traced {out[(False, 8)]:.1f} us per call without stamps (8 per trace), "
+                f"{out[(False, 1)]:.1f} as a trace of its own; with stamps {out[(True, 8)]:.1f}"
+            )
+        a.reset()
