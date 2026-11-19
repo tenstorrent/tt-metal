@@ -1030,6 +1030,13 @@ unit_tests_llk:
     env:
       TT_METAL_SLOW_DISPATCH_MODE: 1
 
+  # Compute kernel sentinel: the reconfig calls it records across a sequence of op inits.
+  - filter: "LLKMeshDeviceFixture.TensixComputeKernelSentinel"
+    config: 1x3
+    back2back: true
+    env:
+      TT_METAL_SLOW_DISPATCH_MODE: 1
+
   # Every typecast pair. The filter avoids the SingleCoreSfpu prefix so the
   # emulator nightly keeps it out of its SFPU op sweep section.
   - filter: "*.TensixSfpuTypecast/*"
