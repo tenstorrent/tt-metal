@@ -65,6 +65,10 @@ void kernel_main() {
     constexpr uint32_t rope_offset_16b = (LATENT + SCALE_BLOCKS * 4) / 16;
     static_assert(STRIDE % 64 == 0 && (LATENT + SCALE_BLOCKS * 4) % 16 == 0 && LATt % SCALE_BLOCKS == 0);
 
+    if (sm::role_from_position<get_named_compile_time_arg_val("x0_left"), get_named_compile_time_arg_val("x0_right")>()
+            .slot >= get_named_compile_time_arg_val("converters")) {
+        return;  // a core of the reader columns that holds no converter
+    }
     CircularBuffer rows(cb_rows), scale(cb_scale), lat(cb_lat), k(cb_k), ctrl(cb_ctrl);
 
     compute_kernel_hw_startup(cb_rows, cb_lat);

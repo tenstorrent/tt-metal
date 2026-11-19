@@ -53,6 +53,9 @@ void kernel_main() {
 #endif
     const uint32_t block = role.block;
     const uint32_t conv = role.slot;
+    if (conv >= NCONV) {
+        return;  // a core of the reader columns that holds no converter
+    }
     const uint32_t kv_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t sel_addr = get_common_arg_val<uint32_t>(1);
     const uint32_t layer = get_common_arg_val<uint32_t>(2);

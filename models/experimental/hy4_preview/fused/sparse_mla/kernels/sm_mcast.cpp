@@ -45,6 +45,9 @@ void kernel_main() {
         get_named_compile_time_arg_val("x0_left"),
         get_named_compile_time_arg_val("x0_right")>();
     const uint32_t conv = role.slot;
+    if (conv >= NCONV) {
+        return;  // a core of the reader columns that holds no converter
+    }
     const sm::Coords at = sm::block_coords(TBL, role.block);
     const uint32_t sel_addr = get_common_arg_val<uint32_t>(0);
 
@@ -61,33 +64,33 @@ void kernel_main() {
     sm::for_each_chunk<USERS, GROUPS, CHUNK>(counts, role.block, [&](uint32_t, uint32_t, uint32_t valid) {
         const uint32_t slabs = sm::ceil_div(valid, sm::TILE_ROWS);
         const uint32_t own = sm::own_slabs<NCONV>(slabs, conv);
-        if (own) {
-            cb_wait_front(cb_kout, own * DHt);
-        }
-        const uint32_t src = get_read_ptr(cb_kout);
         const uint32_t dst = k_base + (chunks % 2) * SLABS * slab_bytes;
         ++chunks;
         if (!sm::wait_min_bounded(ready, chunks * DESTS)) {
             // the receivers' I/O kernels report it in their status pages
             noc_semaphore_inc_multicast(rect | get_semaphore(sem_err), 16u, DESTS);
         }
+        // One slab at a time, as the converter delivers them: cb_kout is a FIFO of slabs, and the slabs of one
+        // chunk need not be contiguous in it (they may straddle its wrap).
         for (uint32_t i = 0; i < own; ++i) {
-            noc_async_write_multicast(
-                src + i * slab_bytes, rect | (dst + (conv + i * NCONV) * slab_bytes), slab_bytes, DESTS);
-        }
-        for (uint32_t slab = slabs; slab < SLABS; ++slab) {
-            // a slab nobody converted: filled by the converter it would belong to, or by converter 0 when that
-            // one has no slab of this chunk, with the sender's first slab
-            const uint32_t filler = sm::own_slabs<NCONV>(slabs, slab % NCONV) ? slab % NCONV : 0;
-            if (filler == conv) {
-                noc_async_write_multicast(src, rect | (dst + slab * slab_bytes), slab_bytes, DESTS);
+            cb_wait_front(cb_kout, DHt);
+            const uint32_t src = get_read_ptr(cb_kout);
+            noc_async_write_multicast(src, rect | (dst + (conv + i * NCONV) * slab_bytes), slab_bytes, DESTS);
+            if (i == 0) {
+                for (uint32_t slab = slabs; slab < SLABS; ++slab) {
+                    // a slab nobody converted: filled by the converter it would belong to, or by converter 0
+                    // when that one has no slab of this chunk, with the sender's first slab
+                    const uint32_t filler = sm::own_slabs<NCONV>(slabs, slab % NCONV) ? slab % NCONV : 0;
+                    if (filler == conv) {
+                        noc_async_write_multicast(src, rect | (dst + slab * slab_bytes), slab_bytes, DESTS);
+                    }
+                }
             }
+            noc_async_writes_flushed();  // the slab has left this core: the converter may reuse its memory
+            cb_pop_front(cb_kout, DHt);
         }
-        noc_async_write_barrier();
+        noc_async_write_barrier();  // every slab has landed before the receivers are told
         noc_semaphore_inc_multicast(rect | get_semaphore(sem_data), 1u, DESTS);
-        if (own) {
-            cb_pop_front(cb_kout, own * DHt);
-        }
     });
     noc_async_atomic_barrier();
 }

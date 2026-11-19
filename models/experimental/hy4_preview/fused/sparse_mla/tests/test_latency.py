@@ -172,3 +172,33 @@ def test_stage_split(device):
         logger.info(f"HY4_MK3 stage split {users} query rows x {n} rows per chip: " + " | ".join(line))
         for t in (sel, out):
             ttnn.deallocate(t)
+
+
+@trace_device
+def test_launch_shapes(device):
+    """What a program costs before any kernel does anything, over its shape: kernels that return at once
+    (kernels/sm_nop.cpp) on the attention cores (64 cores, two 4x8 rectangles) and on all 80 cores of the piece."""
+    cfg = lo.SparseMlaConfig(rows_per_slot=ROWS_PER_SLOT, num_layers=1)
+    op = SparseMla(cfg, device)
+    anchor = [hs.to_dev(torch.zeros(1, 1, 1, 32), device, ttnn.bfloat16) for _ in range(2)]  # generic_op wants two
+    one = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(1, 0), ttnn.CoreCoord(1, 0))])
+    row = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(1, 0), ttnn.CoreCoord(4, 0))])
+    shapes = [
+        ("1 core, 1 DM kernel", one, dict(dm=1)),
+        ("1 core, 2 DM + compute", one, dict(dm=2, compute=True)),
+        ("4 cores, 2 DM + compute", row, dict(dm=2, compute=True)),
+        ("64 cores, 1 DM kernel", op.attention, dict(dm=1)),
+        ("64 cores, 2 DM kernels", op.attention, dict(dm=2)),
+        ("64 cores, compute only", op.attention, dict(dm=0, compute=True)),
+        ("64 cores, 2 DM + compute", op.attention, dict(dm=2, compute=True)),
+        ("64 cores, 2 DM + compute, 16 CBs", op.attention, dict(dm=2, compute=True, cbs=16)),
+        ("64 cores, 2 DM + compute, 16 CBs, 6 semaphores", op.attention, dict(dm=2, compute=True, cbs=16, semaphores=6)),
+        ("80 cores, 2 DM + compute, 16 CBs, 6 semaphores", op.both, dict(dm=2, compute=True, cbs=16, semaphores=6)),
+    ]
+    for name, cores, kwargs in shapes:
+        program = op.nop_program(cores, **kwargs)
+        if hs.MOCK:
+            ttnn.experimental.prepare_generic_op(anchor, program)
+            continue
+        us = replay_us(device, lambda: ttnn.generic_op(anchor, program))
+        logger.info(f"HY4_MK3 launch shape {name}: {us:6.1f} us per program (traced, kernels return at once)")

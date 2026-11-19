@@ -52,7 +52,11 @@ class SparseMlaConfig:
     scale: float = 1.0 / 16.0  # (192 + 64) ** -0.5
     chunk_rows: int = 128  # rows per attention chunk
     groups: int = 8  # S-blocks: `converters` row readers / converters and heads / heads_per_core attention cores
-    converters: int = 2  # converter v of an S-block takes slabs v, v + converters, ... of each of its chunks
+    # Converter v of an S-block takes slabs v, v + converters, ... of each of its chunks. 2 halves the conversion
+    # time of a chunk, but converter 1 sits one row below the first row of its attention cores, so its NOC0
+    # multicast (which only goes east and south) wraps around the chip through the other S-blocks' rows: slower
+    # than 1 as soon as several S-blocks send (measured). It needs a sender north-west or, on NOC1, south-east.
+    converters: int = 1
     heads_per_core: int = 8
     shard_rows: int = 32  # rows per DRAM shard of the KV storage
     scale_block: int = 128  # latent values per FP8 scale
@@ -133,18 +137,20 @@ class SBlock:
 
 
 def sblocks(cfg: SparseMlaConfig) -> list[SBlock]:
-    """8 S-blocks, each 2 rows of one half of the worker grid: the 2 readers in the half's first column (the DRAM
-    banks are at the left edge of each half: bank -> nearest worker is (0, y) for banks 0..3, (7, y) for 4..7)
-    and the 4x2 attention cores next to them. Rows 0..7 of columns 0..4 and 7..11: 80 cores in four rectangles
-    (two of readers, two of attention cores), which is what keeps the launch short. kernels/sm_common.hpp
-    role_from_position is the inverse of this function."""
-    assert cfg.head_groups == 8 and cfg.groups == 8 and cfg.converters == 2
+    """8 S-blocks, each 2 rows of one half of the worker grid: the reader(s) in the half's first column (the DRAM
+    banks are at the left edge of each half: bank -> nearest worker is (0, y) for banks 0..3, (7, y) for 4..7),
+    reader v in the block's row v, and the 4x2 attention cores next to them. kernels/sm_common.hpp
+    role_from_position is the inverse of this function. The programs span rows 0..7 of columns 0..4 and 7..11 as
+    four rectangles (two reader columns, two attention blocks); a reader-column core without a reader returns
+    at once."""
+    assert cfg.head_groups == 8 and cfg.groups == 8 and cfg.converters in (1, 2)
     out = []
     for b in range(cfg.groups):
         x0 = X0_LEFT if b < 4 else X0_RIGHT
         y0 = 2 * (b % 4)
         att = tuple((x0 + 1 + g % 4, y0 + g // 4) for g in range(8))
-        out.append(SBlock(((x0, y0), (x0, y0 + 1)), att, ((x0 + 1, y0), (x0 + 4, y0 + 1))))
+        readers = tuple((x0, y0 + v) for v in range(cfg.converters))
+        out.append(SBlock(readers, att, ((x0 + 1, y0), (x0 + 4, y0 + 1))))
     return out
 
 

@@ -111,9 +111,13 @@ class SparseMla:
             for g, core in enumerate(blk.attention):
                 assert (noc(core).x, noc(core).y) == (a0.x + g % 4, a0.y + g // 4), "attention cores: not 4x2"
             self.coords += [r0.x, r0.y, a0.x, a0.y]
-        self.readers = core_set([c for blk in self.blocks for c in blk.readers])
+        # both reader columns whole, also the cores that hold no reader: rectangles launch faster than single cores
+        self.readers = core_set([(x0, y) for x0 in (X0_LEFT, X0_RIGHT) for y in range(cfg.groups)])
         self.attention = core_set([c for blk in self.blocks for c in blk.attention])
-        self.both = core_set([c for blk in self.blocks for c in (*blk.readers, *blk.attention)])
+        self.both = core_set(
+            [(x0, y) for x0 in (X0_LEFT, X0_RIGHT) for y in range(cfg.groups)]
+            + [c for blk in self.blocks for c in blk.attention]
+        )
         self.banks = device.dram_grid_size().x
         assert self.banks & (self.banks - 1) == 0
 
@@ -474,3 +478,33 @@ class SparseMla:
 
     def append(self, kv, rows, positions, layer: int, chip: int, **kwargs):
         return ttnn.generic_op([rows, positions, kv], self.append_program(kv, rows, positions, layer, chip, **kwargs))
+
+    # ---- launch cost ---------------------------------------------------------------------------------------------
+    def nop_program(self, cores, dm: int = 1, compute: bool = False, cbs: int = 0, semaphores: int = 0):
+        """Kernels that return at once on ``cores`` (a CoreRangeSet): ``dm`` data-movement kernels (1 or 2), a
+        compute kernel, ``cbs`` circular buffers of one [8, 32] tile and ``semaphores`` semaphores. Its traced
+        time is what a program of that shape costs before any kernel does anything."""
+        kernels = [
+            ttnn.KernelDescriptor(
+                kernel_source=KERNEL_DIR + "sm_nop.cpp",
+                core_ranges=cores,
+                config=_dm(processor, noc),
+            )
+            for processor, noc in [
+                (ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_0),
+                (ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_1),
+            ][:dm]
+        ]
+        if compute:
+            kernels.append(
+                ttnn.KernelDescriptor(
+                    kernel_source=KERNEL_DIR + "sm_nop.cpp",
+                    core_ranges=cores,
+                    config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.LoFi),
+                )
+            )
+        return ttnn.ProgramDescriptor(
+            kernels=kernels,
+            semaphores=[ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(semaphores)],
+            cbs=[_tiny_cb(cores, i, 1) for i in range(cbs)],
+        )

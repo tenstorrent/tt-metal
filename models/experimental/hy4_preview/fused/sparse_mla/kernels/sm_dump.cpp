@@ -30,6 +30,9 @@ void kernel_main() {
         get_named_compile_time_arg_val("x0_left"),
         get_named_compile_time_arg_val("x0_right")>();
     const uint32_t conv = role.slot;
+    if (conv >= NCONV) {
+        return;  // a core of the reader columns that holds no converter
+    }
     const uint32_t sel_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t out_addr = get_common_arg_val<uint32_t>(1);
 
@@ -45,20 +48,18 @@ void kernel_main() {
         if (own == 0) {
             return;
         }
-        cb_wait_front(cb_kout, own * DHt);
-#ifndef SM_DROP
-        const uint32_t src = get_read_ptr(cb_kout);
-        const uint32_t chunk_page = ((u * TOPK + c * CHUNK) / sm::TILE_ROWS) * DHt;
+        // one slab at a time: the slabs of a chunk need not be contiguous in the FIFO (they may straddle its wrap)
         for (uint32_t i = 0; i < own; ++i) {
+            cb_wait_front(cb_kout, DHt);
+#ifndef SM_DROP
+            const uint32_t src = get_read_ptr(cb_kout);
+            const uint32_t slab_page = ((u * TOPK + c * CHUNK) / sm::TILE_ROWS + conv + i * NCONV) * DHt;
             for (uint32_t t = 0; t < DHt; ++t) {
-                noc_async_write(
-                    src + (i * DHt + t) * tile_bytes,
-                    out.get_noc_addr(chunk_page + (conv + i * NCONV) * DHt + t),
-                    tile_bytes);
+                noc_async_write(src + t * tile_bytes, out.get_noc_addr(slab_page + t), tile_bytes);
             }
-        }
-        noc_async_write_barrier();
+            noc_async_write_barrier();
 #endif
-        cb_pop_front(cb_kout, own * DHt);
+            cb_pop_front(cb_kout, DHt);
+        }
     });
 }
