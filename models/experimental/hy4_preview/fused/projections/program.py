@@ -15,8 +15,8 @@ Every program is a set of UNITS on separate cores plus the hub. A unit is
     destination    ct tiles of the output buffer in the hub's L1, or of the activation buffer on every core
 
 and runs three kernels: the MoE piece's weight streamer unchanged (fused/moe/kernels/stream_reader.cpp with
-STREAM_FIXED: one fixed item per core), kernels/proj_compute.cpp and kernels/proj_writer.cpp. The hub is the MoE
-piece's (fused/moe/kernels/hub.cpp): it multicasts the input buffer and the meta page and releases the cores.
+STREAM_FIXED: one fixed item per core), kernels/proj_compute.cpp and kernels/proj_writer.cpp. The hub
+(kernels/proj_hub.cpp, from the MoE piece's) multicasts the input buffer and the meta page and releases the cores.
 
     pre     x [8, 6144]                 -> q_a's 2 tiles (+ lane sums), the pool tile, the gate's 16 tiles (sigmoid),
                                            on full layers the index head's 4 query tiles
@@ -43,21 +43,16 @@ from pathlib import Path
 import torch
 
 import ttnn
-from models.experimental.hy4_preview.fused.moe.program import (
-    KERNEL_DIR as MOE_KERNELS,
-    META_PAGE,
-    ROW_TILE,
-    ROW_TILE_F32,
-    _crs,
-    hub_tensor,
-    packets,
-    place,
-)
+from models.experimental.hy4_preview.fused.moe.program import KERNEL_DIR as MOE_KERNELS
+from models.experimental.hy4_preview.fused.moe.program import _crs, hub_tensor, packets, place
 from models.experimental.hy4_preview.fused.projections import layout as L
 
 KERNEL_DIR = Path(__file__).parent / "kernels"
 MOCK = bool(os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"))  # the mock Galaxy compiles and checks, runs nothing
 CB_X, CB_META, CB_ACT, CB_CTL, CB_W, CB_SC, CB_OUT, CB_STAT = 0, 1, 2, 4, 5, 6, 16, 17
+ROW_TILE = 2 * L.TILE * L.ROWS  # bytes of a [8, 32] BF16 tile
+ROW_TILE_F32 = 2 * ROW_TILE
+META_PAGE = 1536 + 4 * 16 + 64  # kernels/proj_common.hpp META_PAGE_BYTES
 RND_NONE, RND_BF16, RND_7 = 0, 1, 2
 NO_WAIT = 0xFFFF
 STATUS_WORDS = 16 + 2 * 160
@@ -92,6 +87,12 @@ class Unit:
         return (self.k_tiles, self.ct, self.fin, self.rnd, self.src_act, self.dst_act, self.norm_n)
 
 
+def cached_stream_exists(cache):
+    """Whether ttnn.as_tensor has a file for this cache name (it appends the dtype and layout)."""
+    p = Path(cache)
+    return any(p.parent.glob(p.name + "*"))
+
+
 def choose_kb(k_tiles, ct, tile_bytes):
     """K tiles per streamed block: the largest divisor of k_tiles whose block fits MAX_BLOCK_BYTES."""
     for kb in range(min(k_tiles, 256), 0, -1):
@@ -117,7 +118,10 @@ class ProjProgram:
         ring=(3, 1),
         defines=(),
         banks=None,
+        cache=None,
     ):
+        """cache: a file name the weight stream is kept under (ttnn.as_tensor's cache_file_name): when it exists the
+        stream is loaded from it and the units' wt are only used for their shapes."""
         assert fmt in DTYPES and terms in (1, 2) and (terms == 1 or fmt == "bfp4"), (fmt, terms)
         self.device, self.units = device, list(units)
         self.x_tiles, self.out_tiles, self.act_tiles = x_tiles, out_tiles, act_tiles
@@ -137,35 +141,33 @@ class ProjProgram:
         self.core_of = [pl.readers[self.bank_of[i]][i // nb] for i in range(len(self.units))]
 
         # the weight stream: per bank the blocks of its units, in unit order
-        blocks = [[] for _ in range(L.BANKS)]
+        self.offset_of, seen = [], [0] * L.BANKS
         for i, u in enumerate(self.units):
             assert u.wt.shape[1] == L.TILE * u.ct, (u.name, tuple(u.wt.shape), u.ct)
-            blocks[self.bank_of[i]].append(
-                torch.cat([L.block_tiles(m, u.ct) for m in L.term_list(u.wt.float(), fmt, terms)], dim=0)
-            )
-        stream, offsets = L.bank_streams(blocks)
-        seen = [0] * L.BANKS
-        self.offset_of = []
-        for i in range(len(self.units)):
             b = self.bank_of[i]
-            self.offset_of.append(offsets[b][seen[b]] * self.tile_bytes)
-            seen[b] += 1
+            self.offset_of.append(seen[b] * self.tile_bytes)
+            seen[b] += u.k_tiles * u.ct * terms
+        self.stream_rows = max(1, max(seen)) * L.TILE
         self.weight_bytes = sum(u.k_tiles * u.ct for u in self.units) * terms * self.tile_bytes
-        self.weights = ttnn.from_torch(
-            stream[None, None],
-            dtype=DTYPES[fmt],
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-            memory_config=ttnn.MemoryConfig(
-                ttnn.TensorMemoryLayout.WIDTH_SHARDED,
-                ttnn.BufferType.DRAM,
-                ttnn.ShardSpec(
-                    ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(L.BANKS - 1, 0))}),
-                    (stream.shape[0], L.TILE),
-                    ttnn.ShardOrientation.ROW_MAJOR,
-                ),
+        memory_config = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+            ttnn.BufferType.DRAM,
+            ttnn.ShardSpec(
+                ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(L.BANKS - 1, 0))}),
+                (self.stream_rows, L.TILE),
+                ttnn.ShardOrientation.ROW_MAJOR,
             ),
         )
+        kwargs = dict(dtype=DTYPES[fmt], layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config)
+        if cache is not None and cached_stream_exists(cache):
+            self.weights = ttnn.as_tensor(None, cache_file_name=cache, **kwargs)
+        else:
+            stream = self.host_stream()
+            assert stream.shape[0] == self.stream_rows
+            if cache is None:
+                self.weights = ttnn.from_torch(stream[None, None], **kwargs)
+            else:
+                self.weights = ttnn.as_tensor(stream[None, None], cache_file_name=cache, **kwargs)
 
         # the hub's buffers
         z = lambda n, w: torch.zeros(n, w)
@@ -176,6 +178,16 @@ class ProjProgram:
         self.status = hub_tensor(device, self.hub, torch.zeros(1, STATUS_WORDS, dtype=torch.int32), ttnn.uint32)
         self.set_params()
         self._program = None
+
+    def host_stream(self):
+        """[rows, 8 * 32]: per bank the blocks of its units (K-major tiles, one block per term), padded to the
+        longest bank."""
+        blocks = [[] for _ in range(L.BANKS)]
+        for i, u in enumerate(self.units):
+            terms = L.term_list(u.wt.float(), self.fmt, self.terms)
+            blocks[self.bank_of[i]].append(torch.cat([L.block_tiles(m, u.ct) for m in terms], dim=0))
+        stream, _ = L.bank_streams(blocks)
+        return stream
 
     # ------------------------------------------------------------------------------------------------------------
     def _noc(self, c):
@@ -230,7 +242,7 @@ class ProjProgram:
         status_addr, out_addr, stat_addr = (t.buffer_address() for t in (self.status, self.out, self.stat))
         hub_rt = ttnn.RuntimeArgs()
         hub_rt[self.hub.x][self.hub.y] = [self.x.buffer_address(), self.meta.buffer_address(), status_addr]
-        kernels = [kernel(MOE_KERNELS / "hub.cpp", h_crs, [CB_X, CB_META, self.x_tiles * ROW_TILE] + mc, hub_rt, writer_cfg)]
+        kernels = [kernel(KERNEL_DIR / "proj_hub.cpp", h_crs, [CB_X, CB_META, self.x_tiles * ROW_TILE] + mc, hub_rt, writer_cfg)]
 
         kinds = {}
         for i, u in enumerate(self.units):

@@ -14,7 +14,7 @@
 //    incremented), or by multicast to every core's activation buffer (then the group's counter is incremented by
 //    multicast). A statistic tile (FIN_STAT) goes to the hub's statistic buffer.
 //
-// Every wait on another core and on the NOC is bounded (moe_dm.hpp): a unit that times out reports in the hub's
+// Every wait on another core and on the NOC is bounded (proj_dm.hpp): a unit that times out reports in the hub's
 // status words and carries on with what it has, so the program always ends.
 //
 // runtime args: [out_tile0, out_addr, status_addr, wait_idx, wait_need, ctr_idx, stat_addr]
@@ -26,8 +26,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "ckernel.h"
 #include "ckernel_defs.h"
-#include "models/experimental/hy4_preview/fused/moe/kernels/moe_dm.hpp"
-#include "proj_common.hpp"
+#include "proj_dm.hpp"
 
 void kernel_main() {
     const uint32_t out_tile0 = get_arg_val<uint32_t>(0);
@@ -58,29 +57,29 @@ void kernel_main() {
     constexpr uint32_t mc_y1 = get_compile_time_arg_val(17);
     constexpr uint32_t mc_dests = get_compile_time_arg_val(18);
     constexpr bool has_const = fin >= hy4proj::FIN_SCALE && fin <= hy4proj::FIN_NORM_ROPE;
-    constexpr uint32_t out_bytes = ct * hy4moe::ROW_TILE_BYTES;
+    constexpr uint32_t out_bytes = ct * hy4proj::ROW_TILE_BYTES;
 
     const uint32_t meta_l1 = get_write_ptr(cb_meta);
-    const uint32_t scratch = meta_l1 + hy4moe::META_SCRATCH;
+    const uint32_t scratch = meta_l1 + hy4proj::META_SCRATCH;
     volatile tt_l1_ptr uint32_t* ctl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ctl));
-    volatile tt_l1_ptr uint32_t* ctr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_l1 + hy4moe::META_CTR_ACT);
+    volatile tt_l1_ptr uint32_t* ctr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_l1 + hy4proj::META_CTR);
 
     const bool released =
-        hy4moe::wait_ge(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(hy4moe::SEM_GO)), 1);
+        hy4proj::wait_ge(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(hy4proj::SEM_GO)), 1);
     // the streamer: one item (this unit's block) or none
     ctl[0] = released ? 1 : 0;
     ctl[1] = 0;
-    noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(hy4moe::SEM_LOCAL)), 1);
+    noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(hy4proj::SEM_LOCAL)), 1);
     for (const auto thread :
          {ckernel::ThreadId::UnpackThreadId, ckernel::ThreadId::MathThreadId, ckernel::ThreadId::PackThreadId}) {
         ckernel::mailbox_write(thread, released ? n_blocks : 0);
     }
     if (!released) {
-        hy4moe::report(hub_x, hub_y, status_addr, hy4moe::ST_GATE_UP, 1, scratch);
+        hy4proj::report(hub_x, hub_y, status_addr, hy4proj::ST_UNIT, 1, scratch);
         return;
     }
 #ifdef HY4_TIMING
-    const uint32_t t0 = hy4moe::now();
+    const uint32_t t0 = hy4proj::now();
 #endif
 
     if constexpr (has_const) {
@@ -104,55 +103,55 @@ void kernel_main() {
 
     bool timed_out = false;
     if (wait_idx != hy4proj::NO_WAIT) {
-        timed_out = !hy4moe::wait_ge(&ctr[wait_idx], wait_need);
+        timed_out = !hy4proj::wait_ge(&ctr[wait_idx], wait_need);
     }
     cb_push_back(cb_in, in_push);  // written by the hub's multicast, or by the first-stage units'
 
     cb_wait_front(cb_out, ct);
-    bool send_failed = !hy4moe::write_buf_free();
+    bool send_failed = !hy4proj::write_buf_free();
     if constexpr (dst_act) {
         const uint32_t act_l1 = get_write_ptr(cb_act);  // the same address on every core
         if (!send_failed) {
             send_failed =
-                !hy4moe::grid_mcast_write(
+                !hy4proj::grid_mcast_write(
                     get_read_ptr(cb_out),
                     mc_x0,
                     mc_y0,
                     mc_x1,
                     mc_y1,
-                    act_l1 + out_tile0 * hy4moe::ROW_TILE_BYTES,
+                    act_l1 + out_tile0 * hy4proj::ROW_TILE_BYTES,
                     out_bytes,
                     mc_dests) ||
-                !hy4moe::writes_flushed() ||
-                !hy4moe::grid_mcast_inc(mc_x0, mc_y0, mc_x1, mc_y1, meta_l1 + hy4moe::META_CTR_ACT + 4 * ctr_idx, mc_dests);
+                !hy4proj::writes_flushed() ||
+                !hy4proj::grid_mcast_inc(mc_x0, mc_y0, mc_x1, mc_y1, meta_l1 + hy4proj::META_CTR + 4 * ctr_idx, mc_dests);
         }
     } else {
         if (!send_failed) {
             noc_async_write(
-                get_read_ptr(cb_out), get_noc_addr(hub_x, hub_y, out_addr + out_tile0 * hy4moe::ROW_TILE_BYTES), out_bytes);
-            send_failed = !hy4moe::writes_flushed() || !hy4moe::atomic_buf_free();
+                get_read_ptr(cb_out), get_noc_addr(hub_x, hub_y, out_addr + out_tile0 * hy4proj::ROW_TILE_BYTES), out_bytes);
+            send_failed = !hy4proj::writes_flushed() || !hy4proj::atomic_buf_free();
         }
         if (!send_failed) {
-            noc_semaphore_inc(get_noc_addr(hub_x, hub_y, get_semaphore(hy4moe::SEM_OUT)), 1);
+            noc_semaphore_inc(get_noc_addr(hub_x, hub_y, get_semaphore(hy4proj::SEM_OUT)), 1);
         }
     }
     cb_pop_front(cb_out, ct);
 
     if constexpr (fin == hy4proj::FIN_STAT) {
         cb_wait_front(cb_stat, 1);
-        if (!send_failed && hy4moe::write_buf_free()) {
-            noc_async_write(get_read_ptr(cb_stat), get_noc_addr(hub_x, hub_y, stat_addr), hy4moe::ROW_TILE_BYTES_F32);
-            send_failed = !hy4moe::writes_flushed();
+        if (!send_failed && hy4proj::write_buf_free()) {
+            noc_async_write(get_read_ptr(cb_stat), get_noc_addr(hub_x, hub_y, stat_addr), hy4proj::ROW_TILE_BYTES_F32);
+            send_failed = !hy4proj::writes_flushed();
         } else {
             send_failed = true;
         }
         cb_pop_front(cb_stat, 1);
     }
-    send_failed = !hy4moe::atomics_flushed() || send_failed;
+    send_failed = !hy4proj::atomics_flushed() || send_failed;
 #ifdef HY4_TIMING
-    hy4moe::report_timing(hub_x, hub_y, status_addr, 0, hy4moe::now() - t0, scratch);
+    hy4proj::report_timing(hub_x, hub_y, status_addr, 0, hy4proj::now() - t0, scratch);
 #endif
     if (timed_out || send_failed) {
-        hy4moe::report(hub_x, hub_y, status_addr, hy4moe::ST_GATE_UP, send_failed ? 3 : 2, scratch);
+        hy4proj::report(hub_x, hub_y, status_addr, hy4proj::ST_UNIT, send_failed ? 3 : 2, scratch);
     }
 }

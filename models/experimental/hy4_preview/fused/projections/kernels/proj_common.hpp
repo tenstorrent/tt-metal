@@ -3,27 +3,62 @@
 
 // Shared layout of the Hy4 decode projection programs (fused/projections/program.py).
 //
-// The programs reuse the hub and the weight streamer of the decode MoE program (fused/moe/kernels/hub.cpp,
-// stream_reader.cpp) and its meta page: one CB page at the same L1 address on every worker core, filled and
-// multicast by the hub before it releases the cores (program semaphore hy4moe::SEM_GO). Of the page's routing words
-// only [0] = 1 (one stream item per core) is used here; the projections put their own parameters where the MoE
-// has its routing weights, and use its activation counters as the hand-over counters between stages:
+// The "meta page" is one CB page at the same L1 address on every worker core of the chip. The hub fills it and
+// multicasts it before it releases the cores (program semaphore SEM_GO):
+//   0     uint16 [128]            unused (word 0 = 1)
 //   256   fp32 scale[ROWS]        the per-row multiplier of a unit's finishing (the deferred input norm's 1 / RMS)
 //   288   fp32 lanes[ROWS][8]     lane sums of the squares of q_a (summed over the chips): the query units take
 //                                 rsqrt(sum / n + eps) of them
-//   ctr   uint32 [MAX_SLOTS]      hy4moe::META_CTR_ACT: counter i = stage-1 units of group i that have delivered
+//   1536  uint32 ctr[16]          hand-over counters between stages: counter i = first-stage units of group i that
+//                                 have delivered their tiles to the activation buffer (multicast increments). They
+//                                 travel as zeros in the hub's multicast, so they are zero on every core before any
+//                                 increment can land.
+//   1600  64 bytes of core-local scratch
 
 #pragma once
 
 #include <stdint.h>
 
+// the weight streamer is the decode MoE program's (fused/moe/kernels/stream_reader.cpp): its local semaphore
 #include "models/experimental/hy4_preview/fused/moe/kernels/moe_common.hpp"
 
+#ifndef ROWS
+#define ROWS 8
+#endif
+// Spins of a bounded wait (on another core, or on the NOC). A core that times out reports and carries on with what
+// it has, so the program always ends.
+#ifndef HY4_SPIN_LIMIT
+#define HY4_SPIN_LIMIT 10000000u
+#endif
+
 namespace hy4proj {
+
+constexpr uint32_t SEM_GO = 0;     // hub -> every core: the input buffer and the meta page are in place
+constexpr uint32_t SEM_LOCAL = 1;  // BRISC -> NCRISC of the same core: the streamer's control words are valid
+constexpr uint32_t SEM_OUT = 4;    // units -> the hub: output tiles written
+static_assert(SEM_LOCAL == hy4moe::SEM_LOCAL, "the streamer waits on the MoE program's local semaphore");
 
 constexpr uint32_t PARAM_SCALE = 256;
 constexpr uint32_t PARAM_LANES = 288;
 constexpr uint32_t LANES = 8;
+constexpr uint32_t META_IN_BYTES = 1536;  // what the hub's parameter tensor provides
+constexpr uint32_t META_CTR = META_IN_BYTES;
+constexpr uint32_t NUM_CTR = 16;
+constexpr uint32_t META_BYTES = META_CTR + 4 * NUM_CTR;  // multicast by the hub
+constexpr uint32_t META_SCRATCH = META_BYTES;
+constexpr uint32_t META_PAGE_BYTES = META_BYTES + 64;
+
+constexpr uint32_t ROW_TILE_BYTES = 64 * ROWS;  // one [ROWS, 32] BF16 tile
+constexpr uint32_t ROW_TILE_BYTES_F32 = 128 * ROWS;
+
+// status words (uint32) in the hub's status tensor
+constexpr uint32_t ST_RUNS = 0;
+constexpr uint32_t ST_UNIT = 1;  // last unit that timed out or could not send: noc x << 24 | y << 16 | code
+                                 // (1: no release, 2: its group's tiles did not arrive, 3: could not send)
+constexpr uint32_t ST_HUB = 5;   // the hub could not send (1: input, 2: meta page, 3: release, 4: acknowledgements)
+constexpr uint32_t ST_HUB_TIMING = 8;  // HY4_TIMING: hub cycles until the release was sent
+constexpr uint32_t ST_TIMING = 16;     // HY4_TIMING: 2 words per core (proj_dm.hpp report_timing)
+constexpr uint32_t ST_WORDS = 16 + 2 * 160;
 
 // finishing modes of a unit (layout.py FIN_*)
 constexpr uint32_t FIN_NONE = 0;       // the matmul's FP32 sums, packed as they are
