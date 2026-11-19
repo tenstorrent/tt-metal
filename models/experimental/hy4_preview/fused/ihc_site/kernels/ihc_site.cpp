@@ -9,6 +9,8 @@
 //   post     streams += post_j * F, in place, SFPU fp32; with do_pre the squares of the new streams are summed too
 //   ss       (do_pre without do_post) sum of squares of the streams, SFPU fp32
 //   project  streams @ fn^T, FPU HiFi4 with fp32 accumulation, one [16, 32] x [32, 16] matmul per pair of faces
+//            (19-bit operands: 5e-4 relative); or with sfpu_proj in the SFPU, fp32 throughout, one streams page
+//            against its four fn pages at a time
 //   exchange every core sends its partial (projection, sum of squares; 512 B) to every core; each core sums the K
 //            partials in core order, so all of them hold the same coefficients. With root_exchange (more than 16
 //            cores) the partials go to the root core only, which multicasts the coefficient page it derives.
@@ -97,6 +99,10 @@ constexpr bool low_unpack = get_named_compile_time_arg_val("low_unpack") == 1;
 // page (twice the multiplies; chosen by the tests if the [16, 32] x [32, 16] form is off on the device)
 constexpr bool mm32 = get_named_compile_time_arg_val("mm32") == 1;
 constexpr uint32_t mm_tiles = mm32 ? px : 2 * px;
+// the projection in the SFPU instead of the FPU: cb_w then holds fp32 fn pages, four per streams page
+// (layout.py fn_to_row_pages), and cb_xmm is not used
+constexpr bool sfpu_proj = get_named_compile_time_arg_val("sfpu_proj") == 1;
+constexpr uint32_t w_tiles = sfpu_proj ? 4 * px : mm_tiles;
 // fn^T and the constants of the site come from DRAM tensors that hold every site (the reader fetches this core's
 // pages of the site given by its runtime args) instead of from L1 tensors of one site
 constexpr bool site_dram = get_named_compile_time_arg_val("site_dram") == 1;
@@ -131,7 +137,8 @@ FORCE_INLINE void present(uint32_t cb, uint32_t pages) {
 // projection.
 template <uint32_t Base>
 FORCE_INLINE void fetch_site() {
-    constexpr uint32_t w_page = 2048;
+    constexpr uint32_t w_page = sfpu_proj ? 4096 : 2048;
+    constexpr uint32_t w_pages = sfpu_proj ? 4 * px : px;
     constexpr auto w_args = TensorAccessorArgs<Base>();
     constexpr auto c_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
     const auto consts = TensorAccessor(c_args, get_arg_val<uint32_t>(6), 4096);
@@ -141,13 +148,13 @@ FORCE_INLINE void fetch_site() {
     cb_push_back(cb_const, 1);
     const auto weights = TensorAccessor(w_args, get_arg_val<uint32_t>(5), w_page);
     const uint32_t page0 = get_arg_val<uint32_t>(7);
-    cb_reserve_back(cb_w, mm_tiles);
+    cb_reserve_back(cb_w, w_tiles);
     const uint32_t dst = get_write_ptr(cb_w);
-    for (uint32_t i = 0; i < px; ++i) {
+    for (uint32_t i = 0; i < w_pages; ++i) {
         noc_async_read(weights.get_noc_addr(page0 + i), dst + i * w_page, w_page);
     }
     noc_async_read_barrier();
-    cb_push_back(cb_w, mm_tiles);
+    cb_push_back(cb_w, w_tiles);
 }
 
 void kernel_main() {
@@ -169,11 +176,13 @@ void kernel_main() {
     }
     present(cb_x, px);
     if constexpr (do_pre) {
-        present(cb_xmm, mm_tiles);
+        if constexpr (!sfpu_proj) {
+            present(cb_xmm, mm_tiles);
+        }
         if constexpr (site_dram) {
             fetch_site<0>();
         } else {
-            present(cb_w, mm_tiles);
+            present(cb_w, w_tiles);
         }
         if constexpr (stop_after == 0 || stop_after >= 3) {
             if (!root_exchange || is_root) {
@@ -443,7 +452,42 @@ void kernel_main() {
         }
     }
 
-    if constexpr (do_pre && stop_after != 1) {
+    if constexpr (do_pre && stop_after != 1 && sfpu_proj) {
+        // ---- projection of this core's columns in the SFPU, then its partial sums to every core. One DEST section
+        // for the whole pass: nothing is packed before its end.
+        cb_wait_front(cb_w, w_tiles);
+        copy_from(cb_x);
+        sfpu_setup();
+        tile_regs_acquire();
+        for (uint32_t t = 0; t < px; ++t) {
+            // the streams page into slot 4, its four fn pages into slots 0..3
+            unpack_pages(1);
+            copy_tile(cb_x, t, 4);
+            if constexpr (block_unpack) {
+                unpack_pages(4);
+                UNPACK((ihc_unpack::run(cb_w, 4 * t)));
+                MATH((llk_math_eltwise_unary_datacopy<
+                      DataCopyType::A2D,
+                      DST_ACCUM_MODE,
+                      BroadcastType::NONE,
+                      UnpackToDestEn>(0, cb_w)));
+            } else {
+                for (uint32_t j = 0; j < 4; ++j) {
+                    copy_tile(cb_w, 4 * t + j, j);
+                }
+            }
+            IHC_SFPU(ihc::proj_page<0>);
+            IHC_SFPU(ihc::proj_page<1>);
+            IHC_SFPU(ihc::proj_page<2>);
+            IHC_SFPU(ihc::proj_page<3>);
+        }
+        IHC_SFPU(ihc::partial_cells_sfpu);
+        tile_regs_commit();
+        pack_page(5, cb_part);
+        cb_pop_front(cb_w, w_tiles);
+    }
+
+    if constexpr (do_pre && stop_after != 1 && !sfpu_proj) {
         // ---- projection of this core's columns, then its partial sums to every core
         cb_wait_front(cb_xmm, mm_tiles);
         cb_wait_front(cb_w, mm_tiles);

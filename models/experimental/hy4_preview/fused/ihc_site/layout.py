@@ -109,6 +109,32 @@ def fn_to_pages(fn: torch.Tensor, n: int = 4, lanes: str = None, mm32: bool = Fa
     return v.reshape(TILE, C).contiguous()
 
 
+def fn_to_row_pages(fn: torch.Tensor, n: int = 4, lanes: str = None) -> torch.Tensor:
+    """fn [2 n = 8, n C] -> the [32, 4 C] matrix whose TILE-layout bytes are the fn pages of the SFPU projection
+    (IhcSite(sfpu_proj=True)): fp32, four pages per streams page.
+
+    Page 4 t + j belongs to streams page t, stream j. Its unit 8 (2 h + p) + o is fn[o] at the 8 columns that
+    lane set p of column half h holds in the streams page, the same on all 4 rows: the SFPU multiplies a streams
+    cell (4 token rows x 8 columns) by it lane by lane and sums per output."""
+    lanes = lanes or SFPU_LANES
+    outs, nC = fn.shape
+    C = nC // n
+    assert outs == 8 and n == 4 and C % TILE == 0, (outs, n, C)
+    P = C // TILE
+    v = fn.float().reshape(outs, n, P, 2, FACE)  # o, j, t, h, c
+    out = torch.zeros(TILE, P, n, TILE)  # row, t, j, column
+    lane = torch.arange(8)
+    for h in range(2):
+        for p in range(2):
+            src = 8 * p + lane if lanes == "half" else 2 * lane + p  # the columns of lane set p
+            for o in range(outs):
+                unit = 8 * (2 * h + p) + o
+                rows, cols = unit_slices(unit, lanes)
+                block = v[o, :, :, h][:, :, src]  # j, t, lane
+                out[rows][:, :, :, cols] = block.permute(1, 0, 2).unsqueeze(0).expand(4, -1, -1, -1)
+    return out.reshape(TILE, P * n * TILE).contiguous()
+
+
 def unit_slices(unit: int, lanes: str = None):
     """(row slice, column index tensor) of a unit inside a [32, 32] page matrix: [4 rows, 8 lanes]."""
     lanes = lanes or SFPU_LANES

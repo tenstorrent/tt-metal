@@ -257,6 +257,60 @@ inline void partial_cells_mm32() {
     }
 }
 
+// SFPU projection (sfpu_proj in ihc_site.cpp): no value of the streams passes through the FPU's 19-bit operands.
+// One streams page sits in slot 4, its four fn pages (layout.py fn_to_row_pages, one per stream) in slots 0..3.
+// The running sums, per output o and token-row group g, are 16 cells of the constant page's free half (zero when
+// the page is unpacked): lane sums over the columns, fp32.
+constexpr int U_PACC = U_CONST + 2 * FACE;  // + 2 o + g
+
+// Outputs 2 OP and 2 OP + 1 of one streams page: sum += streams cell * fn cell, both token-row groups.
+template <int OP>
+inline void proj_page() {
+    constexpr int o0 = 2 * OP;
+    constexpr int o1 = 2 * OP + 1;
+    sfpi::vFloat a00 = sfpi::dst_reg[U_PACC + 2 * o0 + 0];
+    sfpi::vFloat a01 = sfpi::dst_reg[U_PACC + 2 * o0 + 1];
+    sfpi::vFloat a10 = sfpi::dst_reg[U_PACC + 2 * o1 + 0];
+    sfpi::vFloat a11 = sfpi::dst_reg[U_PACC + 2 * o1 + 1];
+#pragma GCC unroll 4
+    for (int j = 0; j < 4; j++) {
+#pragma GCC unroll 4
+        for (int hp = 0; hp < 4; hp++) {
+            sfpi::vFloat xa = sfpi::dst_reg[U_ROWS + j * FACE + cell(0, hp >> 1, hp & 1)];
+            sfpi::vFloat xb = sfpi::dst_reg[U_ROWS + j * FACE + cell(1, hp >> 1, hp & 1)];
+            sfpi::vFloat w = sfpi::dst_reg[j * SLOT + FACE * hp + o0];
+            a00 = xa * w + a00;
+            a01 = xb * w + a01;
+            w = sfpi::dst_reg[j * SLOT + FACE * hp + o1];
+            a10 = xa * w + a10;
+            a11 = xb * w + a11;
+        }
+    }
+    sfpi::dst_reg[U_PACC + 2 * o0 + 0] = a00;
+    sfpi::dst_reg[U_PACC + 2 * o0 + 1] = a01;
+    sfpi::dst_reg[U_PACC + 2 * o1 + 0] = a10;
+    sfpi::dst_reg[U_PACC + 2 * o1 + 1] = a11;
+}
+
+// This core's partial for the exchange from the SFPU projection: each output's lane sums added up and placed on
+// lane o of the mixes cell.
+inline void partial_cells_sfpu() {
+#pragma GCC unroll 2
+    for (int g = 0; g < 2; g++) {
+        sfpi::vFloat out = 0.0f;
+#pragma GCC unroll 8
+        for (int o = 0; o < 8; o++) {
+            sfpi::vFloat v = sfpi::dst_reg[U_PACC + 2 * o + g];
+            v = hsum8(v);
+            sfpi::vFloat e = sfpi::dst_reg[U_LANE + o];
+            out = v * e + out;
+        }
+        sfpi::dst_reg[U_PART + 2 * g] = out;
+        sfpi::vFloat s = sfpi::dst_reg[U_ACCS + g];
+        sfpi::dst_reg[U_PART + 2 * g + 1] = s;
+    }
+}
+
 // Sum the K cores' partials (exchange pages in slots 0.., 4 units per core: mixes g0, ss g0, mixes g1, ss g1) and
 // normalise the mixes: mixes * rsqrt(sum of squares / (n C) + eps). Needs sqrt_init<false>().
 template <int K>

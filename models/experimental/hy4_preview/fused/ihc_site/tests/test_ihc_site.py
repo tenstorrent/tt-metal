@@ -307,6 +307,48 @@ def _report_sfpu(tag, dev, model):
 
 
 # ---------------------------------------------------------------------------------------------
+# Relative errors against float64 and against the ttnn form
+# ---------------------------------------------------------------------------------------------
+def _fp64(cfg, fn, base, scale, x):
+    """reference/ihc.py's hc_pre and the RMSNorm statistic in float64, in the reference's order:
+    (P * inverse_rms) * scale + base, streams summed 0 first."""
+    n = cfg.n
+    flat = x.double().reshape(x.shape[0], -1)
+    mixes = (flat @ fn.double().t()) * torch.rsqrt(flat.pow(2).mean(-1, keepdim=True) + cfg.norm_eps)
+    pre = torch.sigmoid(mixes[:, :n] * float(scale[0]) + base.double()[:n]) + cfg.eps
+    post = cfg.magnitude * torch.sigmoid(mixes[:, n:] * float(scale[1]) + base.double()[n:]) + cfg.eps
+    y = torch.zeros(x.shape[0], cfg.dim, dtype=torch.float64)
+    for j in range(n):
+        y = y + pre[:, j : j + 1] * x.double()[:, j]
+    return {"1/rms": torch.rsqrt(y.pow(2).mean(-1) + cfg.norm_eps), "pre": pre, "post": post, "y": y, "mixes": mixes}
+
+
+def _max_rel(ref, dev):
+    return ((dev.double() - ref.double()).abs() / ref.double().abs()).max().item()
+
+
+def _row_err(ref, dev):
+    """Largest row error of a [T, C] output: |dev - ref| / |ref| per token row (tests/test_norm.py's measure)."""
+    return ((dev.double() - ref.double()).norm(dim=-1) / ref.double().norm(dim=-1)).max().item()
+
+
+def _precision_report(tag, ref, dev, ttf):
+    """1 / RMS, the pre and post coefficients and the collapsed output y: largest relative error of the site and of
+    the ttnn form against float64, and of the site against the ttnn form (y: largest row error). Returns the
+    site's errors against float64."""
+    out = {}
+    parts = []
+    for name in ("1/rms", "pre", "post", "y"):
+        err = _row_err if name == "y" else _max_rel
+        out[name] = err(ref[name], dev[name])
+        parts.append(
+            f"{name}: site {out[name]:.2e}, ttnn {err(ref[name], ttf[name]):.2e}, site vs ttnn {err(ttf[name], dev[name]):.2e}"
+        )
+    logger.info(f"HY4_IHC_SITE precision {tag} max relative error vs float64 | " + " | ".join(parts))
+    return out
+
+
+# ---------------------------------------------------------------------------------------------
 # The ttnn form of the same stages on the same chip (tt/ihc.py with no hidden split, tt/norm.py)
 # ---------------------------------------------------------------------------------------------
 class TtForm:
@@ -333,6 +375,15 @@ class TtForm:
 
     def post(self, d_f, d_x, d_post):
         return self.wrap.hc_post(d_f, d_x, d_post)
+
+    def pre_outputs(self, x):
+        """x [T, n, C] -> {"1/rms" [T], "pre" [T, n], "post" [T, n], "y" [T, C]} as the ttnn form computes them."""
+        n = self.cfg.n
+        d_x = self.up_x(x)
+        g = ttnn.to_torch(self.wrap.parametrize(self.wrap.project(d_x))).float()[0, 0]
+        y, _ = self.wrap.hc_pre(d_x)
+        stat = ttnn.to_torch(self.norm.inverse_rms(y)).float()[0, 0, :, 0]
+        return {"1/rms": stat, "pre": g[:, :n], "post": g[:, n:], "y": ttnn.to_torch(y).float()[0, 0]}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -513,11 +564,15 @@ def test_post(device, C, K, T, f_dtype):
 @pytest.mark.parametrize("C, K, weights", CASES, ids=CASE_IDS)
 def test_post_pre(device, C, K, weights, T, y_dtype):
     """post of site a with the coefficients its pre left, then pre of site b, as one program."""
+    _post_pre_case(device, C, K, weights, T, y_dtype)
+
+
+def _post_pre_case(device, C, K, weights, T, y_dtype, label="", **site_kw):
     cfg = IHCConfig(dim=C)
     fn_a, base_a, scale_a = _random_params(cfg, 0.01 if C == C_HY4 else 1.0, seed=11)
     fn_b, base_b, scale_b = _params(cfg, weights, seed=12)
     x, f = _inputs(cfg, T, seed=6)
-    site = _site(device, cfg, num_cores=K, y_dtype=y_dtype)
+    site = _site(device, cfg, num_cores=K, y_dtype=y_dtype, **site_kw)
     params_a = site.site_params(fn_a, base_a, scale_a)
     params_b = site.site_params(fn_b, base_b, scale_b)
     d_x = site.streams_to_device(x)
@@ -527,7 +582,7 @@ def test_post_pre(device, C, K, weights, T, y_dtype):
     d_y = site.post_pre(d_x, site.rows_to_device(f), params_b, debug=True)
     if MOCK:
         return
-    chk = Checks(f"post_pre C{C} K{K} T{T} {_wname(weights)} y-{'bf16' if y_dtype == ttnn.bfloat16 else 'fp32'}")
+    chk = Checks(f"post_pre{label} C{C} K{K} T{T} {_wname(weights)} y-{'bf16' if y_dtype == ttnn.bfloat16 else 'fp32'}")
     _, _, r_post_a, _ = golden_pre(cfg, fn_a, base_a, scale_a, x)
     r_x = golden_post(cfg, x, f, r_post_a)
     r_y, r_pre, r_post, r_stat = golden_pre(cfg, fn_b, base_b, scale_b, r_x)
@@ -601,17 +656,23 @@ def test_precision_projection(device, width, K):
 # ---------------------------------------------------------------------------------------------
 # Layers 0-5 of the checkpoint chained through the two fused programs
 # ---------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("proj", ["fpu", "sfpu"])
 @pytest.mark.parametrize("T", [8], ids=["T8"])
-def test_layers(device, T):
+def test_layers(device, T, proj):
     """expand -> 6 x (attention site, MLP site) with the checkpoint's iHC parameters; every sublayer is the same
     bounded map applied on the host to the y the device produced, so what accumulates is the site's own arithmetic:
     pre(L0 attn), then post(attn) + pre(MLP) and post(MLP) + pre(next attn) alternating."""
     cfg = IHCConfig()
     K = 8
-    site = _site(device, cfg, num_cores=K)
+    site = _site(device, cfg, num_cores=K, sfpu_proj=proj == "sfpu")
     sites = [(layer, s) for layer in range(6) for s in ("hc_attn_layer", "hc_mlp_layer")]
     weights = [_checkpoint_params(layer, s) for layer, s in sites]
-    params = [site.site_params(*w) for w in weights]
+    if proj == "sfpu":
+        # 12 sites of fp32 fn pages do not fit the cores' L1: they come from DRAM
+        table = site.site_table(weights)
+        params = [SiteRef(table, i) for i in range(len(sites))]
+    else:
+        params = [site.site_params(*w) for w in weights]
     g = torch.Generator().manual_seed(21)
     emb = torch.randn(T, cfg.dim, generator=g)
     perm = torch.randperm(cfg.dim, generator=g)
@@ -623,7 +684,7 @@ def test_layers(device, T):
         site.post_pre(d_x, site.rows_to_device(emb), params[1])
         site.post(d_x, site.rows_to_device(emb))
         return
-    chk = Checks("layers")
+    chk = Checks(f"layers {proj}")
     for i, (layer, s) in enumerate(sites):
         r_y, _, r_post, r_stat = golden_pre(cfg, *weights[i], r_x)
         y = site.rows_to_torch(d_y, T)
@@ -645,12 +706,12 @@ def test_layers(device, T):
 # ---------------------------------------------------------------------------------------------
 # Traced latency next to the ttnn form of the same stages
 # ---------------------------------------------------------------------------------------------
-def _latency(device, K, root_exchange, label):
+def _latency(device, K, root_exchange, label, **site_kw):
     cfg = IHCConfig()
     T = 8
     fn, base, scale = _random_params(cfg, 0.01, seed=3)
     x, f = _inputs(cfg, T, seed=0)
-    site = _site(device, cfg, num_cores=K, root_exchange=root_exchange)
+    site = _site(device, cfg, num_cores=K, root_exchange=root_exchange, **site_kw)
     params = site.site_params(fn, base, scale)
     d_x = site.streams_to_device(x)
     d_f = site.rows_to_device(f * 1e-3)  # small, so the replayed post-mixes keep the streams finite
@@ -669,7 +730,7 @@ def _latency(device, K, root_exchange, label):
     # The same programs unpacking the streams one page per unpacker run (IhcSite(block_unpack=False)): its own site
     # object (its own coefficient state) on the same tensors, checked bit for bit against the default before it is
     # timed.
-    paged = _site(device, cfg, num_cores=K, block_unpack=False, root_exchange=root_exchange)
+    paged = _site(device, cfg, num_cores=K, block_unpack=False, root_exchange=root_exchange, **site_kw)
     paged_programs = {
         "pre (one page per unpack)": lambda: paged.pre(d_x, params, d_y),
         "post (one page per unpack)": lambda: paged.post(d_x, d_f),
@@ -823,18 +884,18 @@ def test_mock_compiles_the_ttnn_form(device):
 # The sites' data from DRAM: one program for every site, the site as runtime arguments.
 # Runs after the cases above (tests/conftest.py).
 # ---------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("proj", ["fpu", "sfpu"])
 @pytest.mark.parametrize("C, K", [(256, 2), (C_HY4, 8)], ids=["C256-K2", f"C{C_HY4}-K8"])
-def test_site_dram(device, C, K):
+def test_site_dram(device, C, K, proj):
     """Three sites' fn^T and constants in two DRAM tensors; pre of site 2, then post + pre of site 0 and of site 1,
     each against the reference and against the same site's L1 tensors bit for bit."""
     cfg = IHCConfig(dim=C)
     T = 8
     weights = [_random_params(cfg, 0.01 if C == C_HY4 else 1.0, seed=40 + i) for i in range(3)]
     x, f = _inputs(cfg, T, seed=8)
-    site = _site(device, cfg, num_cores=K)
+    site = _site(device, cfg, num_cores=K, sfpu_proj=proj == "sfpu")
     table = site.site_table(weights)
-    local = [site.site_params(*w) for w in weights]
-    chk = Checks(f"site dram C{C} K{K}")
+    chk = Checks(f"site dram {proj} C{C} K{K}")
     d_x, d_l = site.streams_to_device(x), site.streams_to_device(x)
     d_f = site.rows_to_device(f)
     r_x = x
@@ -847,18 +908,22 @@ def test_site_dram(device, C, K):
             continue
         y, stat, coef = site.rows_to_torch(d_y, T), site.stat_to_torch(T), site.coef_to_torch(T)
         out = site.streams_to_torch(d_x, T)
-        # the same step with the site's L1 tensors, on a second copy of the streams
+        # the same step with the site's L1 tensors (one site at a time: they are large), on a second copy of
+        # the streams
+        local = site.site_params(*weights[index])
         if step == 0:
-            l_y = site.pre(d_l, local[index])
+            l_y = site.pre(d_l, local)
         else:
             site.coef_to_device(*prev_coef)
-            l_y = site.post_pre(d_l, d_f, local[index])
+            l_y = site.post_pre(d_l, d_f, local)
         same = (
             torch.equal(site.rows_to_torch(l_y, T), y)
             and torch.equal(site.stat_to_torch(T), stat)
             and all(torch.equal(a, b) for a, b in zip(site.coef_to_torch(T), coef))
             and torch.equal(site.streams_to_torch(d_l, T), out)
         )
+        for t in (local.w, local.const, l_y, d_y):
+            ttnn.deallocate(t)
         chk.true(f"site {index}: bit-equal to the L1 form", same)
         if step > 0:
             r_x = golden_post(cfg, r_x, f, r_post)
@@ -894,3 +959,61 @@ def test_latency_site_dram(device):
     for name, run in programs.items():
         t = tracing.traced_ms(device, run)
         logger.info(f"HY4_IHC_SITE latency K{K} {name}: {1e3 * t['replay_ms']:.1f} us per replay")
+
+
+# ---------------------------------------------------------------------------------------------
+# The fn projection in the SFPU (IhcSite(sfpu_proj=True)) next to the FPU one: relative errors of every output
+# against float64 and against the ttnn form, the fused program, and what it costs.
+# ---------------------------------------------------------------------------------------------
+PRECISION = [(256, 1, "random"), (C_HY4, 8, "random"), (C_HY4, 16, "random")] + [
+    (C_HY4, 8, (layer, site)) for layer in range(6) for site in ("hc_attn_layer", "hc_mlp_layer")
+]
+
+
+@pytest.mark.parametrize("proj", ["fpu", "sfpu"])
+@pytest.mark.parametrize("C, K, weights", PRECISION, ids=[f"C{c}-K{k}-{_wname(w)}" for c, k, w in PRECISION])
+def test_precision(device, C, K, weights, proj):
+    """pre for 8 rows: 1 / RMS, pre, post and y of the site and of the ttnn form against float64, and against each
+    other. With the FPU projection both carry its 19-bit operands (5e-4 on the mixes); with the SFPU projection the
+    site is fp32 throughout."""
+    cfg = IHCConfig(dim=C)
+    T = 8
+    fn, base, scale = _params(cfg, weights, seed=3)
+    x, _ = _inputs(cfg, T, seed=0)
+    site = _site(device, cfg, num_cores=K, sfpu_proj=proj == "sfpu")
+    d_y = site.pre(site.streams_to_device(x), site.site_params(fn, base, scale), debug=True)
+    if MOCK:
+        return
+    chk = Checks(f"{proj} C{C} K{K} {_wname(weights)}")
+    ref = _fp64(cfg, fn, base, scale, x)
+    pre, post = site.coef_to_torch(T)
+    dev = {"1/rms": site.stat_to_torch(T), "pre": pre, "post": post, "y": site.rows_to_torch(d_y, T)}
+    ttf = TtForm(device, cfg, fn, base, scale).pre_outputs(x)
+    found = _precision_report(chk.tag, ref, dev, ttf)
+    mixes = site.debug_to_torch(0)["mix"].double()[:T]
+    logger.info(
+        f"HY4_IHC_SITE precision {chk.tag} normalised mixes vs float64: max_rel "
+        f"{((mixes - ref['mixes']).abs() / ref['mixes'].abs()).max():.2e}, relative error "
+        f"{((mixes - ref['mixes']).norm() / ref['mixes'].norm()):.2e}"
+    )
+    # the reference module itself (fp32) against float64, for scale
+    r_y, r_pre, r_post, r_stat = golden_pre(cfg, fn, base, scale, x)
+    _precision_report(f"{chk.tag} [reference/ihc.py in fp32, in place of the site]", ref, {"1/rms": r_stat, "pre": r_pre, "post": r_post, "y": r_y}, ttf)
+    _stage_report(chk.tag, site, cfg, base, scale)
+    chk.pcc("y vs ref", ref["y"], dev["y"])
+    if proj == "sfpu":
+        for name, bound in (("1/rms", 2e-6), ("pre", 5e-6), ("post", 5e-6), ("y", 5e-6)):
+            chk.true(f"{name} within {bound:.0e} of float64 with the SFPU projection ({found[name]:.2e})", found[name] <= bound)
+    chk.done()
+
+
+@pytest.mark.parametrize("y_dtype", [ttnn.float32, ttnn.bfloat16], ids=["y-fp32", "y-bf16"])
+@pytest.mark.parametrize("C, K", [(256, 1), (256, 2), (C_HY4, 8), (C_HY4, 16)], ids=lambda v: str(v))
+def test_post_pre_sfpu_projection(device, C, K, y_dtype):
+    """The fused post + pre program with the SFPU projection, 8 rows, against the reference."""
+    _post_pre_case(device, C, K, "random", 8, y_dtype, label=" sfpu", sfpu_proj=True)
+
+
+@pytest.mark.parametrize("K", [8, 16, 24, 48], ids=lambda k: f"K{k}")
+def test_latency_sfpu_projection(device, K):
+    _latency(device, K, None, f"K{K} sfpu projection", sfpu_proj=True)

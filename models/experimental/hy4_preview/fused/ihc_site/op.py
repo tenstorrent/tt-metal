@@ -38,9 +38,10 @@ address on core k.
 IhcSite.program returns (io tensors, ProgramDescriptor): the kernels, CBs (ids 0..8 and 16..21) and semaphores
 (0..2) of the site cores, to run alone with ttnn.generic_op (pre / post / post_pre) or to merge into a layer program.
 
-Precision. Streams, both mixes, the coefficients and both sums of squares are fp32 in the SFPU; only the fn projection
-runs in the FPU (HiFi4, fp32 accumulation), whose operands are 19-bit, as in tt/ihc.py. fn is BF16, the checkpoint's
-dtype.
+Precision. Streams, both mixes, the coefficients and both sums of squares are fp32 in the SFPU. The fn projection
+runs either in the FPU (HiFi4, fp32 accumulation; its operands are 19-bit, as in tt/ihc.py: 5e-4 relative on the
+mixes; fn BF16, the checkpoint's dtype) or, with sfpu_proj, in the SFPU as well (fp32 throughout; fn as fp32 pages,
+four times the streams' size).
 """
 
 from __future__ import annotations
@@ -133,6 +134,7 @@ class IhcSite:
         root_exchange: bool = None,
         low_unpack: bool = False,
         mm32: bool = False,
+        sfpu_proj: bool = False,
     ):
         self.device = device
         # The 4 streams pages of a batch in one unpacker run (16 faces) rather than one run per page: bit-equal
@@ -143,6 +145,10 @@ class IhcSite:
         assert not (low_unpack and num_cores > 32), "low_unpack: the root core takes at most 4 exchange pages"
         # fallback: the projection as one full [32, 32] x [32, 32] matmul per page (layout.fn_to_pages mm32)
         self.mm32 = mm32
+        # The fn projection in the SFPU (fp32 throughout) instead of the FPU (19-bit operands, 5e-4 relative):
+        # fn as fp32 pages, four per streams page (layout.fn_to_row_pages, 3.1 MB per site for C = 6144).
+        self.sfpu_proj = sfpu_proj
+        assert not (sfpu_proj and (low_unpack or mm32)), "the SFPU projection has neither fallback"
         self.cfg = cfg or IHCConfig()
         assert self.cfg.n == 4, "the page layout holds 4 streams"
         self.C = self.cfg.dim
@@ -202,13 +208,20 @@ class IhcSite:
 
     def site_params(self, fn: torch.Tensor, base: torch.Tensor, scale: torch.Tensor) -> SiteParams:
         """One site's fn [8, 4 C], base [8], scale [2] -> its device data."""
-        w = self._pages(layout.fn_to_pages(fn, self.cfg.n, self.lanes, self.mm32), ttnn.bfloat16)
+        w = self._pages(*self._fn_pages(fn))
         page = layout.const_page(base, scale, self.cfg, self.lanes)
         return SiteParams(w=w, const=self._pages(page.repeat(1, self.K), ttnn.float32))
 
+    def _fn_pages(self, fn: torch.Tensor):
+        """(page matrix, dtype) of one site's fn for this site's projection."""
+        if self.sfpu_proj:
+            return layout.fn_to_row_pages(fn, self.cfg.n, self.lanes), ttnn.float32
+        return layout.fn_to_pages(fn, self.cfg.n, self.lanes, self.mm32), ttnn.bfloat16
+
     def site_table(self, sites) -> SiteTable:
         """[(fn, base, scale), ...] -> the DRAM tensors of all those sites; site s of it is SiteRef(table, s)."""
-        w = torch.cat([layout.fn_to_pages(fn, self.cfg.n, self.lanes, self.mm32) for fn, _, _ in sites], dim=1)
+        w_dtype = self._fn_pages(sites[0][0])[1]
+        w = torch.cat([self._fn_pages(fn)[0] for fn, _, _ in sites], dim=1)
         const = torch.cat([layout.const_page(base, scale, self.cfg, self.lanes) for _, base, scale in sites], dim=1)
 
         def dram(matrix, dtype):
@@ -220,7 +233,7 @@ class IhcSite:
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
 
-        return SiteTable(w=dram(w, ttnn.bfloat16), const=dram(const, ttnn.float32), sites=len(sites))
+        return SiteTable(w=dram(w, w_dtype), const=dram(const, ttnn.float32), sites=len(sites))
 
     def coef_to_torch(self, T: int = layout.ROWS, core: int = 0):
         """(pre [T, 4], post [T, 4]) as core ``core`` holds them."""
@@ -272,9 +285,14 @@ class IhcSite:
             io.append(f)
             fp32_copies += [CB_COEF] + ([CB_F] if f_fp32 else [])
         if do_pre:
-            w_tile = (32, 32) if self.mm32 else (32, 16)
+            w_tile = (32, 32) if (self.mm32 or self.sfpu_proj) else (32, 16)
+            w_dtype = ttnn.float32 if self.sfpu_proj else ttnn.bfloat16
+            w_bytes = self.px * (4 * PAGE if self.sfpu_proj else 2048)  # fn bytes of one core
+            if self.sfpu_proj:
+                fp32_copies.append(CB_W)
+            else:
+                cbs.append(self._cb(CB_XMM, streams, tile=(32, 32) if self.mm32 else (16, 32)))
             cbs += [
-                self._cb(CB_XMM, streams, tile=(32, 32) if self.mm32 else (16, 32)),
                 self._scratch_cb(CB_XCHG, (K + 7) // 8),
                 self._scratch_cb(CB_XCHG2, (K + 15) // 16),
                 self._scratch_cb(CB_PART, 1),
@@ -283,17 +301,17 @@ class IhcSite:
                 # the reader fills these from the DRAM tensors of all sites
                 w_fmt = ttnn.CBFormatDescriptor(
                     buffer_index=CB_W,
-                    data_format=ttnn.bfloat16,
-                    page_size=w_tile[0] * w_tile[1] * 2,
+                    data_format=w_dtype,
+                    page_size=w_tile[0] * w_tile[1] * _BYTES[w_dtype],
                     tile=ttnn.TileDescriptor(ttnn.Tile(list(w_tile))),
                 )
                 cbs += [
-                    ttnn.CBDescriptor(total_size=self.px * 2048, core_ranges=self.grid, format_descriptors=[w_fmt]),
+                    ttnn.CBDescriptor(total_size=w_bytes, core_ranges=self.grid, format_descriptors=[w_fmt]),
                     self._scratch_cb(CB_CONST, 1),
                 ]
                 io += [table.w, table.const]
             else:
-                cbs += [self._cb(CB_W, params.w, tile=w_tile, dtype=ttnn.bfloat16), self._cb(CB_CONST, params.const)]
+                cbs += [self._cb(CB_W, params.w, tile=w_tile, dtype=w_dtype), self._cb(CB_CONST, params.const)]
                 io += [params.w, params.const]
             fp32_copies += [CB_CONST, CB_XCHG, CB_XCHG2]
             if self.root_exchange:
@@ -339,6 +357,7 @@ class IhcSite:
             ("low_unpack", int(self.low_unpack)),
             ("mm32", int(self.mm32)),
             ("site_dram", int(site_dram)),
+            ("sfpu_proj", int(self.sfpu_proj)),
             ("empty_program", int(empty)),
         ]
         config = ttnn.ComputeConfigDescriptor(
@@ -358,11 +377,12 @@ class IhcSite:
             assert 0 <= params.index < table.sites
             reader_ct = list(ttnn.TensorAccessorArgs(table.w).get_compile_time_args())
             reader_ct += list(ttnn.TensorAccessorArgs(table.const).get_compile_time_args())
-            pages = self.C // 32  # fn^T pages of one site
+            per_page = 4 if self.sfpu_proj else 1  # fn pages per streams page
+            pages = per_page * self.C // 32  # fn pages of one site
             site_args = lambda k: [
                 table.w.buffer_address(),
                 table.const.buffer_address(),
-                params.index * pages + k * self.px,
+                params.index * pages + k * per_page * self.px,
                 params.index,
             ]
         per_core = PerCoreRuntimeArgsDescriptor(
@@ -417,7 +437,7 @@ class IhcSite:
         """Core ``core``'s intermediates of the last pre run with debug=True (layout.debug_from_page)."""
         page = self._matrix(self.dbg)[:, 32 * core : 32 * core + 32]
         out = layout.debug_from_page(page, self.lanes)
-        if self.mm32:
+        if self.mm32 or self.sfpu_proj:
             out["proj"] = out["part_mix"]  # the projection is accumulated outside the scratch page
         if self.root_exchange:
             # the root core keeps the mixes and pre | post in the free half of its coefficient page

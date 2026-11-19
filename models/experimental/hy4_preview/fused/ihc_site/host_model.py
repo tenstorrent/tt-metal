@@ -47,7 +47,7 @@ class HostSite(IhcSite):
     """IhcSite with torch page matrices for tensors and this module for programs."""
 
     def __init__(self, device=None, cfg: IHCConfig = None, num_cores=8, origin=(0, 0), y_dtype=ttnn.float32,
-                 f_dtype=ttnn.float32, lanes=None, block_unpack=True, root_exchange=None, low_unpack=False, mm32=False, rotate=1):
+                 f_dtype=ttnn.float32, lanes=None, block_unpack=True, root_exchange=None, low_unpack=False, mm32=False, sfpu_proj=False, rotate=1):
         self.device = None
         self.cfg = cfg or IHCConfig()
         self.C, self.K = self.cfg.dim, num_cores
@@ -58,6 +58,7 @@ class HostSite(IhcSite):
         self.lanes = lanes or layout.SFPU_LANES
         self.root_exchange = num_cores >= 16 if root_exchange is None else root_exchange
         self.mm32 = mm32
+        self.sfpu_proj = sfpu_proj
         self.rotate = rotate  # lane l of a rotated register holds lane (l + rotate) % 8
         self.coef = self._pages(torch.zeros(32, 32 * num_cores), ttnn.float32)
         self.stat = self._pages(torch.zeros(32, 32 * num_cores), ttnn.float32)
@@ -94,15 +95,17 @@ class HostSite(IhcSite):
                                 self._set(xp, 8 * j + c, (f * self._get(coef, 2 * (4 + j) + g) + x).float())
 
     def site_table(self, sites) -> SiteTable:
-        w = torch.cat([layout.fn_to_pages(fn, self.cfg.n, self.lanes, self.mm32) for fn, _, _ in sites], dim=1)
+        w_dtype = self._fn_pages(sites[0][0])[1]
+        w = torch.cat([self._fn_pages(fn)[0] for fn, _, _ in sites], dim=1)
         const = torch.cat([layout.const_page(base, scale, self.cfg, self.lanes) for _, base, scale in sites], dim=1)
-        return SiteTable(w=HostTensor(w, ttnn.bfloat16), const=HostTensor(const, ttnn.float32), sites=len(sites))
+        return SiteTable(w=HostTensor(w, w_dtype), const=HostTensor(const, ttnn.float32), sites=len(sites))
 
     def _pre(self, X, params, y: HostTensor, debug: bool):
         K, px = self.K, self.px
+        wc = (4 if self.sfpu_proj else 1) * self.C  # columns of one site's fn pages
         if isinstance(params, SiteRef):
             s, t = params.index, params.table
-            W = t.w.m[:, s * self.C : (s + 1) * self.C].double()
+            W = t.w.m[:, s * wc : (s + 1) * wc].double()
             const = t.const.m[:, 32 * s : 32 * s + 32].double()
         else:
             W, const = params.w.m.double(), params.const.m[:, :32].double()
@@ -110,11 +113,21 @@ class HostSite(IhcSite):
         for core in range(K):
             D = torch.zeros(16, 16, dtype=torch.float64)
             acc = [torch.zeros(4, 8, dtype=torch.float64) for _ in range(2)]
+            pacc = [[torch.zeros(4, 8, dtype=torch.float64) for _ in range(2)] for _ in range(8)]  # [o][g]
             for t in range(core * px, (core + 1) * px):
-                xp, wp = X[:, 32 * t : 32 * t + 32].double(), W[:, 32 * t : 32 * t + 32]
+                xp = X[:, 32 * t : 32 * t + 32].double()
                 for j in range(4):
-                    # mm32: the product's faces 0 and 3 are B00 A00 + B01 A10 and B10 A01 + B11 A11
-                    D += _face(xp, j) @ _face(wp, (0, 2, 1, 3)[j] if self.mm32 else j)
+                    if self.sfpu_proj:
+                        wp = W[:, 32 * (4 * t + j) : 32 * (4 * t + j) + 32]
+                        for g in range(2):
+                            for hp in range(4):
+                                x = self._get(xp, 8 * j + _cell(g, hp >> 1, hp & 1))
+                                for o in range(8):
+                                    pacc[o][g] += x * self._get(wp, 8 * hp + o)
+                    else:
+                        wp = W[:, 32 * t : 32 * t + 32]
+                        # mm32: the product's faces 0 and 3 are B00 A00 + B01 A10 and B10 A01 + B11 A11
+                        D += _face(xp, j) @ _face(wp, (0, 2, 1, 3)[j] if self.mm32 else j)
                     for g in range(2):
                         for hp in range(4):
                             acc[g] += self._get(xp, 8 * j + _cell(g, hp >> 1, hp & 1)) ** 2
@@ -122,7 +135,11 @@ class HostSite(IhcSite):
             s[:16, :16] = D.float()
             for g in range(2):
                 self._set(s, 16 + g, acc[g].float())
-                self._set(s, 8 + 2 * g, (self._get(s, _cell(g, 0, 0)) + self._get(s, _cell(g, 1, 1))).float())
+                if self.sfpu_proj:
+                    mix = torch.stack([pacc[o][g].sum(1) for o in range(8)], dim=1)  # [4 rows, 8 outputs]
+                else:
+                    mix = self._get(s, _cell(g, 0, 0)) + self._get(s, _cell(g, 1, 1))
+                self._set(s, 8 + 2 * g, mix.float())
                 self._set(s, 8 + 2 * g + 1, acc[g].float())
         coef = torch.zeros(32, 32)
         for g in range(2):

@@ -12,6 +12,8 @@ import pytest
 
 def _size(item) -> int:
     name = item.name
+    if "sfpu_projection" in name:
+        return 51 if name.startswith("test_latency") else 50
     if "site_dram" in name:
         return 41 if name.startswith("test_latency") else 40
     if "root_exchange" in name:

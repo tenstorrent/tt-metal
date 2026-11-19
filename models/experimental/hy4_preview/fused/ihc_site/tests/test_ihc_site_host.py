@@ -55,6 +55,10 @@ class HostTtForm:
         out = golden_post(self.cfg, d_x[0, 0].reshape(T, self.cfg.n, -1), d_f[0, 0], d_post[0, 0])
         return out.reshape(1, 1, T, -1)
 
+    def pre_outputs(self, x):
+        y, pre, post, stat = golden_pre(self.cfg, *self.params, x)
+        return {"1/rms": stat, "pre": pre, "post": post, "y": y}
+
 
 MM32 = {"on": False}
 
@@ -69,7 +73,7 @@ def host(request, monkeypatch):
     monkeypatch.setattr(dev, "TtForm", HostTtForm)
     monkeypatch.setattr(dev, "_probe", lambda device: {"lanes": lanes, "unpack_high": True, "mm32": MM32["on"]})
     monkeypatch.setattr(
-        dev, "ttnn", types.SimpleNamespace(to_torch=lambda t: t, float32=ttnn.float32, bfloat16=ttnn.bfloat16)
+        dev, "ttnn", types.SimpleNamespace(to_torch=lambda t: t, deallocate=lambda t: None, float32=ttnn.float32, bfloat16=ttnn.bfloat16)
     )
     return lanes
 
@@ -127,7 +131,7 @@ def test_hy4_width(host):
 def test_layers(host):
     if host == "half":
         pytest.skip("one lane layout is enough for the 12-site chain")
-    dev.test_layers(None, 8)
+    dev.test_layers(None, 8, "fpu")
 
 
 def test_root_exchange(host):
@@ -141,5 +145,17 @@ def test_mm32_projection(host, monkeypatch):
     dev.test_post_pre(None, 256, 1, "random", 8, ttnn.float32)
 
 
-def test_site_dram(host):
-    dev.test_site_dram(None, 256, 2)
+@pytest.mark.parametrize("proj", ["fpu", "sfpu"])
+def test_site_dram(host, proj):
+    dev.test_site_dram(None, 256, 2, proj)
+
+
+@pytest.mark.parametrize("C, K", [(256, 1), (256, 2), (512, 4)])
+def test_sfpu_projection(host, C, K):
+    """The fn page layout of the SFPU projection through pre and post + pre."""
+    dev.test_precision(None, C, K, "random", "sfpu")
+    dev.test_post_pre_sfpu_projection(None, C, K, ttnn.float32)
+
+
+def test_precision_fpu(host):
+    dev.test_precision(None, 256, 2, "random", "fpu")
