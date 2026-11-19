@@ -56,13 +56,13 @@ void kernel_main() {
             constexpr uint32_t K = 8;
             constexpr uint32_t bias_addr = get_compile_time_arg_val(7);
             constexpr uint32_t cand_addr = get_compile_time_arg_val(8);
-            const uint32_t scratch = get_write_ptr(cb_ctl);  // [8 control | 128 bias | candidates]
-            noc_async_read(get_noc_addr(hub_x, hub_y, bias_addr + column * 128), scratch + 8, 128);
+            const uint32_t scratch = get_write_ptr(cb_ctl);  // [16 control | 128 bias | candidates], all on 16-byte words
+            noc_async_read(get_noc_addr(hub_x, hub_y, bias_addr + column * 128), scratch + 16, 128);
             noc_async_read_barrier();
             invalidate_l1_cache();
-            const int32_t* bias = reinterpret_cast<const int32_t*>(scratch + 8);
+            const int32_t* bias = reinterpret_cast<const int32_t*>(scratch + 16);
             const uint32_t* tile = reinterpret_cast<const uint32_t*>(get_read_ptr(cb_out));
-            hy4moe::Candidate* cand = reinterpret_cast<hy4moe::Candidate*>(scratch + 136);
+            hy4moe::Candidate* cand = reinterpret_cast<hy4moe::Candidate*>(scratch + 144);
             for (uint32_t r = 0; r < ROWS; ++r) {
                 hy4moe::Candidate* best = cand + r * K;
                 for (uint32_t j = 0; j < K; ++j) {
@@ -81,7 +81,7 @@ void kernel_main() {
             constexpr uint32_t cand_bytes = ROWS * K * sizeof(hy4moe::Candidate);
             if (hy4moe::write_buf_free()) {
                 noc_async_write(
-                    scratch + 136, get_noc_addr(hub_x, hub_y, cand_addr + column * cand_bytes), cand_bytes);
+                    scratch + 144, get_noc_addr(hub_x, hub_y, cand_addr + column * cand_bytes), cand_bytes);
             }
         }
 #endif
