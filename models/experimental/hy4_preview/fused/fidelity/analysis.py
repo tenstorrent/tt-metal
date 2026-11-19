@@ -29,7 +29,8 @@ def load(directory=DEFAULT_DIR, prefix=""):
     out = {}
     for path in sorted(Path(directory).glob(f"{prefix}*.pt")):
         d = torch.load(path)
-        out[(d["name"], d["fidelity"])] = d
+        if "fidelity" in d:  # the files of tests/test_dense.py carry their form in the name
+            out[(d["name"], d["fidelity"])] = d
     return out
 
 

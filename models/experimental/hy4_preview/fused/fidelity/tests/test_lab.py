@@ -29,10 +29,10 @@ def exact_case(kt, ct, rows, seed=0):
     return x, w
 
 
-def run_exact(device, name, kt, ct, rows=8, fmt="bfp8", fidelity="lofi", **kwargs):
+def run_exact(device, name, kt, ct, rows=8, fmt="bfp8", fidelity="lofi", seed=0, **kwargs):
     passes, step = FID[fidelity]
     op = LAB.Lab(device, kt, ct, fmt=fmt, rows=rows, passes=passes, step=step, **kwargs)
-    x, w = exact_case(kt, ct, rows)
+    x, w = exact_case(kt, ct, rows, seed)
     try:
         op.set_w(w)
         op.set_x(x)
@@ -48,7 +48,10 @@ def run_exact(device, name, kt, ct, rows=8, fmt="bfp8", fidelity="lofi", **kwarg
         f"HY4_MK9 exact {name}: {bad} of {out.numel()} sums differ from exact arithmetic "
         f"(max abs difference {(out - want).abs().max().item():.3e}, largest sum {want.abs().max().item():.3f})"
     )
-    assert bad == 0, f"{name}: {bad} sums differ; first rows {out[0, :8].tolist()} want {want[0, :8].tolist()}"
+    where = [(r, c, out[r, c].item(), want[r, c].item()) for r, c in (out != want).nonzero()[:8].tolist()]
+    if bad:
+        logger.info(f"HY4_MK9 exact {name}: (row, column, device, exact) of the first differences: {where}")
+    assert bad == 0, f"{name}: {bad} sums differ: {where}"
 
 
 @pytest.mark.parametrize("which", ["ref", "lofi"])
@@ -90,6 +93,15 @@ def test_formats(device, fidelity, fmt):
 @pytest.mark.parametrize("fidelity", ["lofi", "hifi2", "hifi4"])
 def test_column_major(device, fidelity, layout):
     run_exact(device, f"column-major {layout} {fidelity}", 6, 4, fidelity=fidelity, layout=layout, column_major=True)
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2, 3])
+@pytest.mark.parametrize("which", ["ref", "lofi", "hifi4"])
+@pytest.mark.parametrize("rows", [4, 8])
+def test_seeds(device, rows, which, seed):
+    """More operand draws of the 4- and 8-row cases, through custom_mm and through hifi_mm."""
+    fidelity = "lofi" if which == "ref" else which
+    run_exact(device, f"seed {seed} rows {rows} {which}", 4, 2, rows=rows, fidelity=fidelity, kb=2, seed=seed, ref=which == "ref")
 
 
 def test_long_k(device):

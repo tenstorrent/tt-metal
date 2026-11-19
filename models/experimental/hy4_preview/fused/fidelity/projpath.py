@@ -1,0 +1,38 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The projections piece's programs (fused/projections/program.py) with their compute kernel replaced by
+kernels/proj_compute_hifi.cpp: the same units, streams, hub and writers, the matmul through hifi_mm.
+
+    op = P.pre_program(device, w, fmt="bfp8")
+    use_hifi(op, "hifi2")          # before the first call
+
+Nothing of fused/projections is edited: the program descriptor it builds is given another kernel source."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from models.experimental.hy4_preview.fused.fidelity.lab import FIDELITIES
+
+HIFI_COMPUTE = Path(__file__).parent / "kernels" / "proj_compute_hifi.cpp"
+
+
+def use_hifi(op, fidelity="lofi", split=False):
+    """Swap the compute kernel of a ProjProgram for the hifi_mm one. fidelity: lab.FIDELITIES; split: keep the
+    DenseSplitAcc layout of the original instead of Dense."""
+    passes, step = FIDELITIES[fidelity]
+    program, io = op.descriptor()
+    kernels = []
+    for k in program.kernels:
+        if str(k.kernel_source).endswith("proj_compute.cpp"):
+            k.kernel_source = str(HIFI_COMPUTE)
+            k.defines = list(k.defines) + [
+                ("HY4_FID_PASSES", str(passes)),
+                ("HY4_FID_STEP", str(step)),
+                ("HY4_FID_SPLIT", "1" if split else "0"),
+            ]
+        kernels.append(k)
+    program.kernels = kernels
+    op._program = (program, io)
+    return op
