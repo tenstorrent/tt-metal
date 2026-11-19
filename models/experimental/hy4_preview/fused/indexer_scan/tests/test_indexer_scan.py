@@ -74,12 +74,13 @@ def board_only(fn):
         except AssertionError:
             raise
         except Exception as e:
-            text = str(e)
-            if any(word in text for word in ("imeout", "TIMEOUT", "unrecoverable")):
-                BOARD["down"] = text[:200]
-                logger.info(f"HY4_SCAN BOARD DOWN: {text[:300]}")
-                if not isc.is_mock():
-                    BOARD_DOWN_FILE.write_text(f"{fn.__name__}: {text[:300]}")
+            # Anything that is not a failed check is treated as a program that did not come back (an operation
+            # timeout raises "device is unrecoverable"): no later test of this piece touches the board.
+            text = f"{type(e).__name__}: {e}"
+            BOARD["down"] = text[:200]
+            logger.info(f"HY4_SCAN BOARD DOWN: {text[:300]}")
+            if not isc.is_mock():
+                BOARD_DOWN_FILE.write_text(f"{fn.__name__}: {text[:300]}")
             raise
 
     return wrapper
