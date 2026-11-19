@@ -21,6 +21,7 @@ from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
     moe_transport_arg,
     routed_expert_combine_overlap_arg,
 )
+from models.demos.deepseek_v3_d_p.tt.moe.tt_mlp_2d import Mlp2DLayout, TtMlp2D, ffn_2d_layout, ffn_2d_tp
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe import TtMoe
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode, gate_bias_centered
 from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import (
@@ -58,6 +59,19 @@ PerAxisTopology = Tuple[ttnn.Topology, ttnn.Topology]
 TopologyArg = Union[ttnn.Topology, PerAxisTopology]
 
 
+def _check_ffn_2d_axis(model_cfg, mesh_device, tp_axis: int) -> None:
+    """A FFN_2D_TP model's 2D caches are named for its FFN_2D_MESH / FFN_2D_HIDDEN_AXIS; the block puts H on its TP
+    axis of this mesh."""
+    if not ffn_2d_tp(model_cfg):
+        return
+    want, have = ffn_2d_layout(model_cfg), Mlp2DLayout.of(mesh_device, tp_axis)
+    if want != have:
+        raise ValueError(
+            f"{model_cfg.__name__} runs its 2D FFN as {want.tag} (FFN_2D_MESH / FFN_2D_HIDDEN_AXIS), but this block "
+            f"is {have.tag} (TP axis {tp_axis})"
+        )
+
+
 class TtPrefillBlock(LightweightModule):
     """
     Single transformer block for DeepSeek V3 prefill.
@@ -87,8 +101,16 @@ class TtPrefillBlock(LightweightModule):
         *,
         model_cfg: type | None = None,
         routed_expert_weights_dtype: ttnn.DataType = DEFAULT_ROUTED_EXPERT_WEIGHTS_DTYPE,
+        kv_only: bool = False,
+        hf_config=None,
     ) -> bool:
         """Check if block cache is complete (norms + MLA + FFN/MoE).
+
+        ``kv_only``: the block is built kv-only (a ``kv_only_last_layer`` transformer's last layer). It reads
+        attn_norm and the KV projections and nothing else (no Q / output projections, FFN or MoE), plus its
+        indexer when it is a ``full`` indexer layer (it still writes the index keys decode reads). The indexer
+        files are only required when ``hf_config`` says so (``indexer_types``): GLM-5.3's last layer is
+        ``shared``, Hy4-preview's (77) is ``full``. Matches ``weight_categories.missing_trunk_categories``.
 
         ``model_cfg`` is optional but MUST be passed for a LatentMoE model (Kimi-K3): without it this
         cannot know to look for the latent-projection cache files, and would report a cache that is
@@ -103,6 +125,8 @@ class TtPrefillBlock(LightweightModule):
 
         if not TtDistributedRmsNorm.check_cache_complete(cache_path, f"{prefix}.attn_norm"):
             return False
+        if kv_only:
+            return TtPrefillBlock._kv_only_mla_cache_complete(cache_path, prefix, layer_idx, hf_config)
         if not ttMLA.check_cache_complete(
             cache_path,
             f"{prefix}.mla",
@@ -110,13 +134,20 @@ class TtPrefillBlock(LightweightModule):
             # loaded a `torch.empty` placeholder as the weights. Reading the flag off `model_cfg` keeps
             # every non-gated model's existing cache valid, since only Kimi-K3 sets USE_OUTPUT_GATE.
             has_output_gate=bool(getattr(model_cfg, "USE_OUTPUT_GATE", False)),
+            # Same reasoning for Hy4-preview's learnable sink: only a model_cfg with USE_LEARNABLE_SINK asks for it.
+            has_sink=bool(getattr(model_cfg, "USE_LEARNABLE_SINK", False)),
         ):
             return False
         if not TtDistributedRmsNorm.check_cache_complete(cache_path, f"{prefix}.ffn_norm"):
             return False
 
         if is_dense:
-            if not TtFfn.check_cache_complete(cache_path, f"{prefix}.ffn"):
+            # FFN_2D_TP (Hy4 SC1, #65890): the dense FFN caches as TtMlp2D, under its own file names.
+            if ffn_2d_tp(model_cfg):
+                ffn_ok = TtMlp2D.check_cache_complete(cache_path, f"{prefix}.ffn", ffn_2d_layout(model_cfg))
+            else:
+                ffn_ok = TtFfn.check_cache_complete(cache_path, f"{prefix}.ffn")
+            if not ffn_ok:
                 return False
         else:
             if not TtMoe.check_cache_complete(
@@ -128,10 +159,28 @@ class TtPrefillBlock(LightweightModule):
                 latent_use_norm=getattr(model_cfg, "LATENT_MOE_USE_NORM", True),
                 routed_expert_weights_dtype=routed_expert_weights_dtype,
                 gate_bias_centered=gate_bias_centered(model_cfg),
+                shared_expert_2d_tp=ffn_2d_tp(model_cfg),
+                shared_expert_2d_layout=ffn_2d_layout(model_cfg) if ffn_2d_tp(model_cfg) else None,
             ):
                 return False
 
         return True
+
+    @staticmethod
+    def _kv_only_mla_cache_complete(cache_path: Path, prefix: str, layer_idx: int, hf_config) -> bool:
+        from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer, indexer_layer_is_reused, resolve_has_indexer
+        from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import pattern_exists
+
+        for name in ("kv_a_layernorm", "kv_a_proj_with_mqa"):
+            if not pattern_exists(f"{prefix}.mla.{name}*.tensorbin", "MLA"):
+                logger.debug(f"TTNN cache missing: {prefix}.mla.{name}")
+                return False
+        owns_indexer = (
+            hf_config is not None
+            and resolve_has_indexer(hf_config)
+            and not indexer_layer_is_reused(hf_config, layer_idx)
+        )
+        return not owns_indexer or TtIndexer.check_cache_complete(cache_path, f"{prefix}.mla")
 
     @staticmethod
     def build_ttnn_cache(
@@ -214,6 +263,7 @@ class TtPrefillBlock(LightweightModule):
         )
 
         # Build FFN or MoE cache
+        _check_ffn_2d_axis(model_cfg, mesh_device, tp_axis)
         if is_moe:
             # Use static method (no device copy!)
             mesh_config = extract_mesh_config(mesh_device, sp_axis)
@@ -248,6 +298,19 @@ class TtPrefillBlock(LightweightModule):
                 latent_use_norm=getattr(model_cfg, "LATENT_MOE_USE_NORM", True),
                 gate_bias_centered=gate_bias_centered(model_cfg),
                 sp_axis=sp_axis,
+                shared_expert_2d_tp=ffn_2d_tp(model_cfg),
+            )
+        elif ffn_2d_tp(model_cfg):
+            # 2D TP: hidden over the TP axis (where the residual keeps it), intermediate over the SP axis.
+            TtMlp2D.build_ttnn_cache(
+                state_dict.get("ffn_weights"),
+                emb_dim=emb_dim,
+                hidden_dim=config.intermediate_size,
+                mesh_device=mesh_device,
+                hidden_axis=tp_axis,
+                weights_dtype=ttnn.bfloat8_b,
+                cache_path=cache_path,
+                cache_name_prefix=f"layer_{layer_idx}.ffn",
             )
         else:
             # Use static method (no device copy!)
@@ -320,6 +383,7 @@ class TtPrefillBlock(LightweightModule):
         tp_topology = topology[tp_axis] if isinstance(topology, tuple) else topology
         self.topology = tp_topology  # forward()'s dense-FFN all-gather is on the TP axis
         self.tp_axis = tp_axis
+        _check_ffn_2d_axis(model_cfg, mesh_device, tp_axis)
         self.kv_only = kv_only
         self.is_moe = layer_idx >= model_cfg.NUM_DENSE_LAYERS
 
@@ -448,23 +512,41 @@ class TtPrefillBlock(LightweightModule):
             _dense_ffn_kwargs = {}
             if getattr(config, "intermediate_size", None):
                 _dense_ffn_kwargs["hidden_dim"] = config.intermediate_size
-            self.ffn = TtFfn(
-                mesh_device=mesh_device,
-                torch_weights=state_dict.get("ffn_weights"),  # None if cache exists
-                emb_dim=emb_dim,
-                num_links=num_links,
-                topology=tp_topology,  # dense FFN all-gather/reduce-scatter run on the TP axis
-                tp_axis=tp_axis,
-                weight_cache_path=weight_cache_path,
-                cache_name_prefix=f"layer_{layer_idx}.ffn",
-                # Same rule as the MoE shared expert in _build_moe: only Kimi-K3 names a
-                # non-SiLU activation here (#53625).
-                activation=getattr(model_cfg, "DENSE_FFN_ACTIVATION", ACTIVATION_SILU),
-                situ_beta=getattr(model_cfg, "ACTIVATION_SITU_BETA", None),
-                situ_linear_beta=getattr(model_cfg, "ACTIVATION_SITU_LINEAR_BETA", None),
-                clamped_silu_glu_limit=getattr(model_cfg, "SWIGLU_LIMIT", None),
-                **_dense_ffn_kwargs,
-            )
+            self.ffn_2d_tp = ffn_2d_tp(model_cfg)
+            if self.ffn_2d_tp:
+                # FFN_2D_TP (Hy4 SC1, #65890): every weight sharded once; takes the block's [S/sp, H/tp] layout
+                # as is (no TP all-gather in _dense_ffn_path) and returns it.
+                self.ffn = TtMlp2D(
+                    mesh_device,
+                    emb_dim=emb_dim,
+                    hidden_dim=config.intermediate_size,
+                    hidden_axis=tp_axis,
+                    torch_weights=state_dict.get("ffn_weights"),
+                    activation=getattr(model_cfg, "DENSE_FFN_ACTIVATION", ACTIVATION_SILU),
+                    clamped_silu_glu_limit=getattr(model_cfg, "SWIGLU_LIMIT", None),
+                    num_links=num_links,
+                    topology=topology,
+                    weight_cache_path=weight_cache_path,
+                    cache_name_prefix=f"layer_{layer_idx}.ffn",
+                )
+            else:
+                self.ffn = TtFfn(
+                    mesh_device=mesh_device,
+                    torch_weights=state_dict.get("ffn_weights"),  # None if cache exists
+                    emb_dim=emb_dim,
+                    num_links=num_links,
+                    topology=tp_topology,  # dense FFN all-gather/reduce-scatter run on the TP axis
+                    tp_axis=tp_axis,
+                    weight_cache_path=weight_cache_path,
+                    cache_name_prefix=f"layer_{layer_idx}.ffn",
+                    # Same rule as the MoE shared expert in _build_moe: only Kimi-K3 names a
+                    # non-SiLU activation here (#53625).
+                    activation=getattr(model_cfg, "DENSE_FFN_ACTIVATION", ACTIVATION_SILU),
+                    situ_beta=getattr(model_cfg, "ACTIVATION_SITU_BETA", None),
+                    situ_linear_beta=getattr(model_cfg, "ACTIVATION_SITU_LINEAR_BETA", None),
+                    clamped_silu_glu_limit=getattr(model_cfg, "SWIGLU_LIMIT", None),
+                    **_dense_ffn_kwargs,
+                )
 
     @staticmethod
     def _build_moe(
@@ -572,6 +654,7 @@ class TtPrefillBlock(LightweightModule):
             routing_use_l1_small_for_semaphores=routing_use_l1_small_for_semaphores,
             is_balanced=is_balanced,
             sp_axis=sp_axis,
+            shared_expert_2d_tp=ffn_2d_tp(model_cfg),
         )
 
     def set_trace_controller(self, controller):
@@ -843,7 +926,10 @@ class TtPrefillBlock(LightweightModule):
         return moe_out
 
     def _dense_ffn_path(self, ffn_norm_out: ttnn.Tensor) -> ttnn.Tensor:
-        """Dense FFN path: all_gather to get full emb_dim → TtFfn (does reduce_scatter internally)."""
+        """Dense FFN path: all_gather to get full emb_dim → TtFfn (does reduce_scatter internally). The 2D-TP FFN
+        (TtMlp2D) takes the block's [S/sp, H/tp] layout as is and returns it."""
+        if getattr(self, "ffn_2d_tp", False):
+            return self.ffn(ffn_norm_out)
         if self.mesh_device.shape[self.tp_axis] > 1:
             gathered = ttnn.all_gather(
                 ffn_norm_out,

@@ -452,8 +452,11 @@ def test_prefill_then_decode(mesh_device, case):
 
 # The control of the tests above: the same first decode step with the prefilled rows taken away.
 # A step that did not read the cache (or read it only where it does not matter) would score the
-# same either way. Floors and ceilings set with the first run of this test; measured there:
-# see the test's log lines "control ...".
+# same either way. Both ceilings were written before the first run and held on it. Measured (L0
+# attn_out / lowest attn_out of the six layers / logits, against HF): the prefilled rows 0.999926 /
+# 0.997508 / 0.997937, the rows zeroed 0.440453 / -0.126938 / 0.744542, the rows put back the first
+# scores again. The next token is HF's in all three: on this prompt's first step the 6-layer cut
+# predicts the same token with no context at all, so "same token" alone shows little there.
 CONTROL_MAX_ATTN_OUT = 0.9  # layer 0's attention output over an emptied cache, against HF's
 CONTROL_MAX_LOGITS = 0.9
 
