@@ -855,6 +855,10 @@ struct GgufStream {
     static constexpr bool lookups = experimental::gguf::is_codebook<FMT>() && !expanded;
     static_assert(record_bytes == R::bytes, "a record is its scale rows then its codes parts");
 
+    // The page CB's write pointer in its ring of `ring` pages: a pass of a one- or two-page format pushes any number of
+    // pages, and the next pass's reads wrap from where it left off.
+    static inline uint32_t ring_start = 0;
+
     // Once, before the first pass: the stage CB's slots (never pushed).
     static FORCE_INLINE void reserve_stage() {
         if constexpr (staged) {
@@ -899,16 +903,26 @@ struct GgufStream {
         };
         if constexpr (P == 1) {
             gguf_reader::single_page_records<ring, unit, in_flight, page>(
-                noc, pages, total, [&](uint32_t offset, uint32_t trid) {
+                noc,
+                pages,
+                total,
+                [&](uint32_t offset, uint32_t trid) {
                     noc_async_read_set_trid(trid);
                     noc_async_read(record_address(), pages.get_write_ptr() + offset, record_bytes);
-                });
+                },
+                ring_start);
+            ring_start = (ring_start + total) % ring;
         } else if constexpr (FMT == Format::MXFP4) {
             gguf_reader::paired_page_records<FMT, ring, in_flight, page>(
-                noc, pages, total, [&](uint32_t offset, uint32_t trid) {
+                noc,
+                pages,
+                total,
+                [&](uint32_t offset, uint32_t trid) {
                     noc_async_read_set_trid(trid);
                     noc_async_read(record_address(), pages.get_write_ptr() + offset, record_bytes);
-                });
+                },
+                ring_start);
+            ring_start = (ring_start + 2 * total) % ring;
         } else {
             // Level tables of at most 1 KiB are copied to local memory; the larger ones (IQ2_S, IQ1_S, IQ1_M) stay in
             // L1, as this kernel's stack has no room for them.

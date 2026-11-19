@@ -81,9 +81,10 @@ FORCE_INLINE void single_page_records(
     ToWriter&& to_writer_of,
     Grant&& grant,
     WaitWriter&& wait_writer,
-    Read&& read) {
-    // idx pages past the write pointer, in the ring.
-    uint32_t pushed = 0;
+    Read&& read,
+    const uint32_t start = 0) {
+    // idx pages past the write pointer, in the ring; start: the write pointer's page in the ring when called
+    uint32_t pushed = start;
     auto offset = [&](uint32_t idx) { return (((pushed + idx) % ring) - (pushed % ring)) * page; };
     uint32_t issued = 0, pending = 0, units_issued = 0, units_done = 0, sizes[in_flight];
     bool by_writer[in_flight];
@@ -126,7 +127,8 @@ FORCE_INLINE void single_page_records(
 
 // single_page_records of a kernel that reads every record itself: read(offset, trid) the next record.
 template <uint32_t ring, uint32_t unit, uint32_t in_flight, uint32_t page, class Read>
-FORCE_INLINE void single_page_records(const Noc& noc, CircularBuffer& pages, const uint32_t total, Read&& read) {
+FORCE_INLINE void single_page_records(
+    const Noc& noc, CircularBuffer& pages, const uint32_t total, Read&& read, const uint32_t start = 0) {
     single_page_records<ring, unit, in_flight, page>(
         noc,
         pages,
@@ -135,7 +137,8 @@ FORCE_INLINE void single_page_records(const Noc& noc, CircularBuffer& pages, con
         [](uint32_t) { return false; },
         [](uint32_t) {},
         []() {},
-        [&](uint32_t, uint32_t, uint32_t offset, uint32_t trid, bool) { read(offset, trid); });
+        [&](uint32_t, uint32_t, uint32_t offset, uint32_t trid, bool) { read(offset, trid); },
+        start);
 }
 
 // MXFP4: a record is [codes of K tile 2g][the group's scale row][codes of K tile 2g + 1] (gguf_host_packing.cpp), read
@@ -143,16 +146,17 @@ FORCE_INLINE void single_page_records(const Noc& noc, CircularBuffer& pages, con
 // the second holds K tile 2g + 1's codes, whose scale row the compute kernel unpacks from the first
 // (paired_words_shift). Up to in_flight records in flight (transaction ids 1 .. in_flight). read(offset, trid): the
 // next record to pages' write pointer + offset (wrapping in the ring). FMT: MXFP4 (a kernel that names this call for
-// every format gets its checks only for MXFP4).
+// every format gets its checks only for MXFP4). start: the write pointer's page in the ring when called.
 template <experimental::gguf::Format FMT, uint32_t ring, uint32_t in_flight, uint32_t page, class Read>
-FORCE_INLINE void paired_page_records(const Noc& noc, CircularBuffer& pages, const uint32_t total, Read&& read) {
+FORCE_INLINE void paired_page_records(
+    const Noc& noc, CircularBuffer& pages, const uint32_t total, Read&& read, const uint32_t start = 0) {
     using namespace experimental::gguf;
     constexpr PageLayout L = page_layout<FMT>();
     static_assert(
         FMT != Format::MXFP4 ||
         (L.group_tiles / L.page_tiles == 2 && L.code_offset == 0 && L.scale_offset == L.code_bytes &&
          page == L.scale_offset + L.scale_rows * 64 && 2 * page >= Record<FMT>::bytes));
-    uint32_t pushed = 0, issued = 0, done = 0;
+    uint32_t pushed = start, issued = 0, done = 0;
     auto offset = [&](uint32_t idx) { return (((pushed + idx) % ring) - (pushed % ring)) * page; };
     auto issue = [&]() {
         const uint32_t at = 2 * (issued - done);

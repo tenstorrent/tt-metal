@@ -1461,6 +1461,40 @@ def test_moe_compute_single_card_gguf_w2_formats(mesh_device, mesh_shape, w2_ggu
     )
 
 
+# W2 as GGUF records at hidden = intermediate = 2880 (cores of 3 or 8 output tiles: passes of a one- or two-page format
+# that leave the page CB's write pointer mid-ring), several jobs per core from T = 4
+@pytest.mark.parametrize(
+    "device_params",
+    [{"dispatch_core_axis": ttnn.DispatchCoreAxis.ROW, "trace_region_size": 500000}],
+    indirect=True,
+)
+@pytest.mark.parametrize("tokens_per_device", [4, 32], ids=["t4", "t32"])
+@pytest.mark.parametrize("w2_gguf_dtype", [ttnn.gguf_mxfp4, ttnn.gguf_q8_0], ids=["MXFP4", "Q8_0"])
+@pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
+def test_moe_compute_single_card_gguf_w2_h2880(mesh_device, mesh_shape, w2_gguf_dtype, tokens_per_device):
+    """W2 as GGUF records with hidden and intermediate size 2880, BFLOAT4_B W0/W1, 16 experts, top-k 4, SWIGLU."""
+    if mesh_device.arch() != ttnn.device.Arch.BLACKHOLE:
+        pytest.skip("W2 as GGUF records runs on Blackhole")
+    _run_moe_compute_single_card_test(
+        mesh_device=mesh_device,
+        mesh_shape=mesh_shape,
+        experts_per_device=16,
+        tokens_per_device=tokens_per_device,
+        selected_experts_k=4,
+        N=2880,
+        hidden_size=2880,
+        output_height_shard_dim=4,
+        output_width_shard_dim=auto_output_width_shard_dim(2880),
+        dtype=ttnn.bfloat16,
+        activation_type=MoEActivationFunction.SWIGLU,
+        has_bias=False,
+        compute_only=False,
+        op_cluster_axis=0,
+        fp32_dest_acc_en=True,
+        w2_gguf_dtype=w2_gguf_dtype,
+    )
+
+
 # W0/W1 and W2 formats: each W2 format for both, Q4_K gate/up with a Q6_K down (as Q4_K_M files hold them), and the
 # IQ gate/up with IQ4_NL / Q2_0 down pairs of mixed low-bit files
 _GGUF_WEIGHT_FIRST = [ttnn.gguf_q4_k, ttnn.gguf_mxfp4]
