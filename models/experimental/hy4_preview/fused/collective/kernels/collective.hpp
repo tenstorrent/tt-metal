@@ -3,8 +3,8 @@
 
 #pragma once
 
-// The worker side of the in-program collective (fused/collective/collective.py). A data-movement kernel that
-// produces a payload includes this file and calls, per use of a site:
+// The landing-core side of the in-program collective (fused/collective/collective.py). The data-movement kernel of
+// a landing core includes this file and calls, per use of a site:
 //
 //     auto use = hy4_collective::read_use(arg);       // 10 per-core runtime args, see Use below
 //     hy4_collective::hand_over(use, payload_l1_addr);  // payload -> this chip's sender core -> every ring member
@@ -14,18 +14,18 @@
 //         or push them to the landing CB of that parity: cb_push_back(cb_landing[parity], members * tiles) ...
 //     hy4_collective::finish(use);                    // after the landing has been consumed, never before
 //
-// A site is a set of persistent L1 objects on one core of every chip (the landing core):
-//   ctrl     four uint32 words 16 bytes apart: arrival counter of parity 0, of parity 1, the round, the status.
-//   landing  2 parities x `members` slots; slot i holds the payload of ring member i.
+// A site is a set of persistent L1 objects at one address on its landing cores of every chip:
+//   ctrl     uint32 words 16 bytes apart: arrival counter of parity 0, of parity 1, the round, the status.
+//   landing  2 parities x `members` slots; slot i holds the payload (this core's part of it) of ring member i.
 // Chips start a program at different times. A member that has finished round r may send round r + 1 while a slower
 // member still reads round r, so rounds alternate between the two parities: a member cannot reach round r + 2
 // before every member has sent round r + 1, which a member does only after finish() of round r. The rule that
 // keeps this true: on one site, finish() of a use comes before hand_over() of the next use.
 // Counters are consumed by subtraction, never cleared: a peer may count the next round before this one is consumed.
 //
-// Waits are bounded when HY4_COLLECTIVE_WAIT_LIMIT is not 0 (polls, about 20 ns each): a wait that runs out writes
-// a code into the status word and returns false; the kernel is expected to finish so the program terminates, and
-// the host reads the status (Site.status in collective.py).
+// Waits are bounded when HY4_COLLECTIVE_WAIT_LIMIT is not 0 (polls; 10 ns each measured on Blackhole): a wait that
+// runs out writes a code into the status word and returns false; the kernel is expected to finish so the program
+// terminates, and the host reads the status (Site.read_ctrl / Site.check_idle in collective.py).
 
 #include <cstdint>
 

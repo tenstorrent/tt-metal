@@ -78,9 +78,9 @@ STAMPS = (
     "sender_sent",
     "sender_closed",
 )
-# Polls before a kernel's wait gives up and writes the status word; 0 waits for ever. The default suits a program
-# that is little more than the collective (chips start it within milliseconds of each other); a program in which a
-# member may be busy for long before it sends needs more, or 0.
+# Polls (10 ns each on the board) before a kernel's wait gives up and writes the status word; 0 waits for ever.
+# The default, a third of a second, suits a program that is little more than the collective (chips start it within
+# milliseconds of each other); a program in which a member may be busy for long before it sends needs more, or 0.
 DEFAULT_WAIT_LIMIT = 30_000_000
 
 # Default cores: the sender next to the first landing core. Landing cores are a row of ``parts`` cores from there.
@@ -550,7 +550,8 @@ class Collective:
     landing (``read`` takes it from there); "gather" also copies it into an output tensor of its own.
 
     The sum order of a reduce: within a ring ((slot 0 + slot 1) + slot 2) + ..., slots in ring order; a later
-    stage does the same over the earlier stage's sums. For Float32 the adds are the SFPU's, on unpack-to-dest data.
+    stage does the same over the earlier stage's sums. The adds are the SFPU's in Float32 (Float32 payloads are
+    unpacked to dest, so no mantissa bit is lost); a BFloat16 stage packs its Float32 sum once.
     """
 
     def __init__(self, mesh_device, sites, mode="reduce", wait_limit=DEFAULT_WAIT_LIMIT, timing=False):
@@ -716,7 +717,8 @@ class Collective:
 
 def to_bf16(x: torch.Tensor, rounding: str = "away") -> torch.Tensor:
     """Float32 values brought to BFloat16 precision (returned as Float32): "away" rounds a tie away from zero,
-    which is what the device's packer was seen to do; "even" is torch's own conversion."""
+    which is what the device's packer does with an FP32 accumulator (the BFloat16 sums of the tests match it bit
+    for bit); "even" is torch's own conversion."""
     if rounding == "even":
         return x.to(torch.bfloat16).to(torch.float32)
     bits = x.to(torch.float32).contiguous().view(torch.int32).to(torch.int64) & 0xFFFFFFFF

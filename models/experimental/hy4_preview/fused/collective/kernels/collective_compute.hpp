@@ -57,8 +57,10 @@ ALWI uint32_t wait_landing(uint32_t cb_parity0, uint32_t cb_parity1, uint32_t pa
 }
 
 // out[t] = ((slot 0 [t] + slot 1 [t]) + slot 2 [t]) + ...: the slots of landing buffer `cb` summed in ring order
-// through the SFPU, so every member gets the same bits. `cb` must hold members * tiles pages (wait_landing);
-// reserves and pushes `tiles` pages of cb_out. The caller pops `cb`.
+// through the SFPU, so every member gets the same bits. On the board a Float32 sum equals the host's Float32 adds
+// in that order bit for bit; a BFloat16 sum is that Float32 sum packed once, a tie rounded away from zero.
+// `cb` must hold members * tiles pages (wait_landing); reserves and pushes `tiles` pages of cb_out. The caller
+// pops `cb`.
 ALWI void sum_slots(uint32_t cb, uint32_t members, uint32_t tiles, uint32_t cb_out) {
     cb_reserve_back(cb_out, tiles);
     copy_init(cb);
