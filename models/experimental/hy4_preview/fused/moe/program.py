@@ -164,8 +164,26 @@ class RoutedExperts:
         down_ring=None,
         spin_limit=None,
         defines=(),
+        router=False,
+        num_experts=256,
+        expert_base=0,
+        expert_count=None,
+        n_plain=0,
+        plain_id0=None,
     ):
+        """router: the hub runs the router on the chip (8 router cores, one per 32 experts; set_router gives it the
+        weights) instead of taking the routing result from the host. expert_base / expert_count: the chip's own
+        experts among the router's num_experts (expert parallel; default all), numbered from expert_base in the
+        weight streams. n_plain / plain_id0: always-on plain slots the router appends to the union (the shared
+        expert: stream entry plain_id0)."""
         self.device, self.share = device, share
+        self.router = router
+        self.num_experts = num_experts
+        self.expert_base = expert_base
+        self.expert_count = num_experts if expert_count is None else expert_count
+        self.n_plain = n_plain
+        self.plain_id0 = self.expert_count if plain_id0 is None else plain_id0
+        self.router_cols = num_experts // TILE
         P, S = share.P, share.S
         self.max_slots = max_slots
         self.max_units = max_slots * P
@@ -176,9 +194,11 @@ class RoutedExperts:
         self.G, self.D, self.NF = gate_up_per_bank, down_per_bank, finishers
         self.banks = list(range(BANKS)) if banks is None else list(banks)
         self.placement = pl = place(device, self.G + self.D, self.banks, mode)
-        assert len(pl.spare) >= 1 + finishers, f"{len(pl.spare)} spare cores for the hub and {finishers} finishers"
+        n_router = self.router_cols if router else 0
+        assert len(pl.spare) >= 1 + finishers + n_router, f"{len(pl.spare)} spare cores: hub, finishers, router"
         self.hub = pl.spare[0]
         self.fin = pl.spare[1 : 1 + finishers]
+        self.r_cores = pl.spare[1 + finishers : 1 + finishers + n_router]
         self.g_cores = {b: pl.readers[b][: self.G] for b in self.banks}
         self.d_cores = {b: pl.readers[b][self.G :] for b in self.banks}
         self.all_g = [c for b in self.banks for c in self.g_cores[b]]
@@ -203,6 +223,11 @@ class RoutedExperts:
         self.out = hub_tensor(device, self.hub, torch.zeros(K_TILES, 2 * 16 * ROWS), ttnn.bfloat16)
         self.meta = hub_tensor(device, self.hub, torch.zeros(1, 640, dtype=torch.int32), ttnn.uint16)
         self.status = hub_tensor(device, self.hub, torch.zeros(1, 16, dtype=torch.int32), ttnn.uint32)
+        if router:
+            self.scores = hub_tensor(device, self.hub, torch.zeros(self.router_cols, 32 * ROWS), ttnn.float32)
+            self.bias = hub_tensor(device, self.hub, torch.zeros(1, num_experts, dtype=torch.int32), ttnn.int32)
+            self.picks = hub_tensor(device, self.hub, torch.zeros(ROWS, 16, dtype=torch.int32), ttnn.uint16)
+            self.w_router = None
 
     # ------------------------------------------------------------------------------------------------------------
     def _noc(self, c):
@@ -255,10 +280,7 @@ class RoutedExperts:
             self._cb(CB_SC, f_crs, ttnn.float32, ROW_TILE_F32, 2, row_tile=True),
             self._cb(CB_OUT, f_crs, ttnn.bfloat16, ROW_TILE, 2, row_tile=True),
         ]
-        sems = [
-            ttnn.SemaphoreDescriptor(0, ttnn.CoreType.WORKER, self.grid_crs, 0),
-            ttnn.SemaphoreDescriptor(1, ttnn.CoreType.WORKER, self.grid_crs, 0),
-        ]
+        sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, self.grid_crs, 0) for i in range(4)]
 
         status_addr, out_addr = self.status.buffer_address(), self.out.buffer_address()
         dm = ttnn.DataMovementConfigDescriptor
@@ -268,20 +290,25 @@ class RoutedExperts:
             math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True, math_approx_mode=False
         )
 
-        def kernel(name, cores, ct, rt, config):
+        def kernel(name, cores, ct, rt, config, defines=()):
             return ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / name),
                 core_ranges=cores,
                 compile_time_args=ct,
                 runtime_args=rt,
                 config=config,
-                defines=self.defines,
+                defines=self.defines + list(defines),
             )
 
         # hub
         hub_rt = ttnn.RuntimeArgs()
-        hub_rt[self.hub.x][self.hub.y] = [self.x.buffer_address(), self.meta.buffer_address(), status_addr]
-        kernels = [kernel("hub.cpp", h_crs, [CB_X, CB_META, K_TILES * ROW_TILE] + mc, hub_rt, writer_cfg)]
+        io = [w_gate_up, w_down, self.x, self.meta, self.status]
+        if not self.router:
+            hub_rt[self.hub.x][self.hub.y] = [self.x.buffer_address(), self.meta.buffer_address(), status_addr]
+            kernels = [kernel("hub.cpp", h_crs, [CB_X, CB_META, K_TILES * ROW_TILE] + mc, hub_rt, writer_cfg)]
+        else:
+            kernels = self._router_kernels(kernel, cbs, mc, hub_noc, h_crs, reader_cfg, writer_cfg, status_addr)
+            io += [self.w_router, self.scores, self.bias, self.picks]
 
         # gate | up
         g_list = [(c, b, j) for b in self.banks for j, c in enumerate(self.g_cores[b])]
@@ -332,7 +359,79 @@ class RoutedExperts:
             kernel("down_compute.cpp", d_crs, [CB_ACT, CB_W, CB_OUT, P, self.cols], [], compute_cfg),
         ]
         program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
-        return program, [w_gate_up, w_down, self.x, self.meta, self.status, self.out]
+        return program, io + [self.out]
+
+    def _router_kernels(self, kernel, cbs, mc, hub_noc, h_crs, reader_cfg, writer_cfg, status_addr):
+        """The hub with the router and the router cores: core c streams column c of the router weights (BF16 tiles,
+        bank c, blocks of 8 K tiles = one 16 KB packet) and computes the 32 experts' scores for the 8 rows."""
+        assert self.w_router is not None, "set_router first"
+        r_crs = _crs(self.r_cores)
+        kb, bf16_tile = 8, 2048
+        cbs += [
+            self._cb(CB_W, r_crs, ttnn.bfloat16, bf16_tile, 4 * kb),
+            self._cb(CB_OUT, r_crs, ttnn.float32, ROW_TILE_F32, 1, row_tile=True),
+        ]
+        hub_rt = ttnn.RuntimeArgs()
+        hub_rt[self.hub.x][self.hub.y] = [
+            self.x.buffer_address(),
+            status_addr,
+            self.scores.buffer_address(),
+            self.bias.buffer_address(),
+            self.picks.buffer_address(),
+        ]
+        hub_ct = [CB_X, CB_META, K_TILES * ROW_TILE] + mc
+        hub_ct += [len(self.r_cores), self.num_experts, 8, round(2.827 * 65536)]
+        hub_ct += [self.expert_base, self.expert_count, self.n_plain, self.plain_id0]
+        r_rt, w_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for c, core in enumerate(self.r_cores):
+            r_rt[core.x][core.y] = [self.w_router.buffer_address(), c % BANKS, c & 0x3, 0, 1, 0]
+            w_rt[core.x][core.y] = [c, self.scores.buffer_address()]
+        item = K_TILES * bf16_tile
+        reader_ct = [CB_W, CB_CTL, CB_META, 1, item, K_TILES // kb, kb, kb * bf16_tile, 1, 4, 2, 0]
+        hifi4 = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+        )
+        return [
+            kernel("hub_router.cpp", h_crs, hub_ct, hub_rt, writer_cfg),
+            kernel("stream_reader.cpp", r_crs, reader_ct, r_rt, reader_cfg, defines=[("STREAM_FIXED", "1")]),
+            kernel("router_writer.cpp", r_crs, [CB_X, CB_CTL, CB_OUT, K_TILES, hub_noc.x, hub_noc.y], w_rt, writer_cfg),
+            kernel("router_compute.cpp", r_crs, [CB_X, CB_W, CB_OUT, K_TILES, kb], [], hifi4),
+        ]
+
+    def set_router(self, weight, bias):
+        """The router's weight [E, 6144] (stored BF16, exact for the BF16 checkpoint: column c of weight.T in DRAM
+        bank c) and its selection bias [E] (as Q30 integers)."""
+        E = self.num_experts
+        assert tuple(weight.shape) == (E, K_TILES * TILE) and tuple(bias.shape) == (E,)
+        from .layout import stream_memory_config
+
+        self.w_router = ttnn.from_torch(
+            weight.float().T.contiguous()[None, None],
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+            memory_config=stream_memory_config(K_TILES * TILE),
+        )
+        q = torch.round(bias.double() * (1 << 30)).to(torch.int32).reshape(1, E)
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(q, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT), self.bias)
+
+    def set_x(self, x):
+        """Host -> the hub's x buffer: [8, 6144]."""
+        from .layout import to_row_tiles
+
+        host_x = ttnn.from_torch(to_row_tiles(x.float()), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.copy_host_to_device_tensor(host_x, self.x)
+
+    def read_router(self):
+        """What the router left for the host: scores [8, E] (FP32 sigmoid), the rows' picks [8, 8] (expert ids, best
+        first) and their weights [8, 8] (BF16)."""
+        from .layout import from_row_tiles
+
+        scores = from_row_tiles(ttnn.to_torch(self.scores).float())
+        picks = ttnn.to_torch(self.picks).to(torch.int32) & 0xFFFF
+        ids = picks[:, :8]
+        weights = picks[:, 8:].contiguous().to(torch.int16).view(torch.bfloat16).float()
+        return scores, ids, weights
 
     def set_inputs(self, x, ids, weights, n_plain=0):
         """Host -> the hub's buffers: x [8, 6144], the union's local expert ids, weights [8, U]; the last n_plain

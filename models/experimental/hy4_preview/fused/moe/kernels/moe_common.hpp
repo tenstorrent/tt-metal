@@ -30,6 +30,8 @@ namespace hy4moe {
 
 constexpr uint32_t SEM_GO = 0;     // hub -> every core: x and the meta page are in place
 constexpr uint32_t SEM_LOCAL = 1;  // BRISC -> NCRISC of the same core: the control words are valid
+constexpr uint32_t SEM_X = 2;       // hub -> every core: x is in place (the router cores start on it)
+constexpr uint32_t SEM_SCORES = 3;  // router cores -> hub: score tiles delivered
 
 constexpr uint32_t META_IDS = 2;
 constexpr uint32_t META_N_PLAIN = 252;
@@ -51,5 +53,6 @@ constexpr uint32_t ST_RUNS = 0;
 constexpr uint32_t ST_GATE_UP = 1;
 constexpr uint32_t ST_FINISH = 2;
 constexpr uint32_t ST_DOWN = 3;
+constexpr uint32_t ST_ROUTER = 4;
 
 }  // namespace hy4moe

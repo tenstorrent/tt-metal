@@ -46,7 +46,7 @@ void kernel_main() {
     const uint32_t cb_base = get_write_ptr(cb_w);  // the ring's first block (nothing reserved yet)
     const uint32_t cb_end = cb_base + ring_blocks * block_bytes;
     volatile tt_l1_ptr uint32_t* ctl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ctl));
-    volatile tt_l1_ptr uint16_t* ids =
+    [[maybe_unused]] volatile tt_l1_ptr uint16_t* ids =
         reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_meta) + hy4moe::META_IDS);
 
     // BRISC saw the hub's release (or gave up): ctl[0] = U
@@ -70,7 +70,11 @@ void kernel_main() {
     for (uint32_t v = residue; v < total; v += modulus) {
         const uint32_t slot = v / pb;
         const uint32_t t = v - slot * pb;
+#ifdef STREAM_FIXED  // one fixed item per unit of ctl[0] (the router's weights): no union ids
+        uint32_t src = slot * expert_stride + t * item_bytes + core_offset;
+#else
         uint32_t src = static_cast<uint32_t>(ids[slot]) * expert_stride + t * item_bytes + core_offset;
+#endif
         for (uint32_t blk = 0; blk < item_blocks; ++blk) {
 #ifndef HY4_NO_READ
             noc_async_read_set_trid(trid);

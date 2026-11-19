@@ -224,3 +224,28 @@ def partial_golden(x, ids, weights, gate, up, down, limit=10.0, n_plain=0):
         act = swiglu(x @ gate[e].double().T, x @ up[e].double().T, lim) * weights[:, i : i + 1].double()
         out += act @ down[e].double().T
     return out.float()
+
+
+def route_golden(x, router_weight, router_bias, top_k=8, scale=2.827):
+    """reference/moe.py Hy4MoE.route on its own: (scores [T, E], indices [T, top_k] best first, weights [T, top_k])."""
+    scores = torch.nn.functional.linear(x.float(), router_weight.float()).sigmoid()
+    indices = torch.topk(scores + router_bias.float(), k=top_k, dim=-1, sorted=True)[1]
+    weights = scores.gather(1, indices)
+    weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
+    return scores, indices, weights * scale
+
+
+def union_of(indices, weights, expert_base=0, expert_count=None):
+    """The union list (ascending ids, numbered from expert_base) and [T, U] weights of per-row picks, as the hub
+    builds them, restricted to the experts [expert_base, expert_base + expert_count)."""
+    T, K = indices.shape
+    hi = float("inf") if expert_count is None else expert_base + expert_count
+    ids = sorted({int(e) for e in indices.flatten().tolist() if expert_base <= e < hi})
+    slot = {e: i for i, e in enumerate(ids)}
+    w = torch.zeros(T, len(ids))
+    for r in range(T):
+        for j in range(K):
+            e = int(indices[r, j])
+            if e in slot:
+                w[r, slot[e]] = weights[r, j]
+    return [e - expert_base for e in ids], w

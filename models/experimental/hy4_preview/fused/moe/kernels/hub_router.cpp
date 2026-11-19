@@ -1,0 +1,221 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Hub of the Hy4 decode MoE program with the router on the chip (BRISC, NOC1) (fused/moe/program.py).
+//
+// 1. x (the 8 token rows as [ROWS, 32] BF16 row tiles, in this core's L1) goes to every worker core by multicast;
+//    a multicast increment of SEM_X starts the router cores.
+// 2. The router cores write sigmoid scores (FP32 [ROWS, 32] tiles, tile c = experts 32 c ..) into this core's score
+//    buffer and count themselves in SEM_SCORES (bounded wait).
+// 3. Per row: top-K of (score + bias) over the E experts in Q30 fixed point (the bias as Q30 integers from the host;
+//    an FP32 score converts exactly), ties to the lower expert id, always exactly K picks; weights
+//    score / sum(scores of the picks) * scale, rounded to BF16.
+// 4. The union of the rows' picks (ascending expert id), restricted to the chip's own experts
+//    [expert_base, expert_base + expert_count) and numbered from expert_base; per-row weights of every union slot
+//    (0 where the row did not pick it); then n_plain always-on plain slots (the shared expert) with weight 1.
+// 5. The meta page goes to every core by multicast, then SEM_GO releases the expert cores.
+// The per-row picks (ids, BF16 weights) are left in the picks buffer for the host: [ROWS][K ids | K weights] uint16.
+//
+// runtime args: [x_addr, status_addr, scores_addr, bias_addr, picks_addr]
+// compile-time args: [cb_x, cb_meta, x_bytes, mc_x0, mc_y0, mc_x1, mc_y1, mc_dests, router_cores, E, K, scale_q16,
+//                     expert_base, expert_count, n_plain, plain_id0]
+
+#include <stdint.h>
+
+#include "api/dataflow/dataflow_api.h"
+#include "moe_dm.hpp"
+
+namespace {
+// FP32 bits of a value in [0, 1] -> Q30
+FORCE_INLINE int32_t q30(uint32_t b) {
+    const uint32_t e = (b >> 23) & 0xFF;
+    if (e == 0 || (b >> 31)) {
+        return 0;
+    }
+    const uint32_t m = (b & 0x7FFFFF) | 0x800000;
+    if (e >= 120) {
+        return e > 127 ? (1 << 30) : static_cast<int32_t>(m << (e - 120));
+    }
+    return 120 - e > 31 ? 0 : static_cast<int32_t>(m >> (120 - e));
+}
+
+// value v * 2^-frac -> BF16 bits, round to nearest
+inline uint16_t to_bf16(uint64_t v, int32_t frac) {
+    if (v == 0) {
+        return 0;
+    }
+    int32_t msb = 63 - __builtin_clzll(v);
+    const int32_t shift = msb - 7;
+    uint32_t m = shift > 0 ? static_cast<uint32_t>((v + (1ull << (shift - 1))) >> shift)
+                           : static_cast<uint32_t>(v << -shift);
+    if (m >= 0x100) {
+        m >>= 1;
+        msb += 1;
+    }
+    return static_cast<uint16_t>(((127 + msb - frac) << 7) | (m & 0x7F));
+}
+}  // namespace
+
+void kernel_main() {
+    const uint32_t x_addr = get_arg_val<uint32_t>(0);
+    const uint32_t status_addr = get_arg_val<uint32_t>(1);
+    const uint32_t scores_addr = get_arg_val<uint32_t>(2);
+    const uint32_t bias_addr = get_arg_val<uint32_t>(3);
+    const uint32_t picks_addr = get_arg_val<uint32_t>(4);
+
+    constexpr uint32_t cb_x = get_compile_time_arg_val(0);
+    constexpr uint32_t cb_meta = get_compile_time_arg_val(1);
+    constexpr uint32_t x_bytes = get_compile_time_arg_val(2);
+    constexpr uint32_t mc_x0 = get_compile_time_arg_val(3);
+    constexpr uint32_t mc_y0 = get_compile_time_arg_val(4);
+    constexpr uint32_t mc_x1 = get_compile_time_arg_val(5);
+    constexpr uint32_t mc_y1 = get_compile_time_arg_val(6);
+    constexpr uint32_t mc_dests = get_compile_time_arg_val(7);
+    constexpr uint32_t router_cores = get_compile_time_arg_val(8);
+    constexpr uint32_t E = get_compile_time_arg_val(9);
+    constexpr uint32_t K = get_compile_time_arg_val(10);
+    constexpr uint32_t scale_q16 = get_compile_time_arg_val(11);
+    constexpr uint32_t expert_base = get_compile_time_arg_val(12);
+    constexpr uint32_t expert_count = get_compile_time_arg_val(13);
+    constexpr uint32_t n_plain = get_compile_time_arg_val(14);
+    constexpr uint32_t plain_id0 = get_compile_time_arg_val(15);
+    static_assert(E % 32 == 0 && E <= 256 && K <= 8, "router size");
+
+    const uint32_t x_l1 = get_write_ptr(cb_x);
+    const uint32_t meta_l1 = get_write_ptr(cb_meta);
+
+    invalidate_l1_cache();
+    volatile tt_l1_ptr uint32_t* status = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(status_addr);
+    const uint32_t runs = status[hy4moe::ST_RUNS];
+    for (uint32_t i = 0; i < 16; ++i) {
+        status[i] = 0;
+    }
+    status[hy4moe::ST_RUNS] = runs + 1;
+
+    // 1. x to every core; the router cores start
+    noc_async_write_multicast(x_addr, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, x_l1), x_bytes, mc_dests);
+    noc_async_write_barrier();
+    noc_semaphore_inc_multicast(
+        get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, get_semaphore(hy4moe::SEM_X)), 1, mc_dests);
+
+    // 2. the scores
+    if (!hy4moe::wait_ge(
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(hy4moe::SEM_SCORES)), router_cores)) {
+        status[hy4moe::ST_ROUTER] = 1;
+    }
+    invalidate_l1_cache();
+    const uint32_t* scores = reinterpret_cast<const uint32_t*>(scores_addr);
+    const int32_t* bias = reinterpret_cast<const int32_t*>(bias_addr);
+    volatile tt_l1_ptr uint16_t* picks = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(picks_addr);
+
+    // 3. per row: top-K by score + bias (Q30), weights
+    uint32_t mask[E / 32];
+    for (uint32_t i = 0; i < E / 32; ++i) {
+        mask[i] = 0;
+    }
+    uint16_t row_id[ROWS][K];
+    uint16_t row_w[ROWS][K];
+    for (uint32_t r = 0; r < ROWS; ++r) {
+        int32_t key[K];
+        uint32_t id[K];
+        int32_t sq[K];
+        for (uint32_t j = 0; j < K; ++j) {
+            key[j] = INT32_MIN;
+            id[j] = 0;
+            sq[j] = 0;
+        }
+        for (uint32_t c = 0; c < E / 32; ++c) {
+            for (uint32_t face = 0; face < 2; ++face) {
+                const uint32_t* w = scores + c * (hy4moe::ROW_TILE_BYTES_F32 / 4) + (face * ROWS + r) * 16;
+                for (uint32_t j = 0; j < 16; ++j) {
+                    const uint32_t e = c * 32 + face * 16 + j;
+                    const int32_t s = q30(w[j]);
+                    const int32_t k = s + bias[e];
+                    if (k > key[K - 1]) {  // strictly: an equal key keeps the lower expert id
+                        uint32_t p = K - 1;
+                        while (p > 0 && k > key[p - 1]) {
+                            key[p] = key[p - 1];
+                            id[p] = id[p - 1];
+                            sq[p] = sq[p - 1];
+                            --p;
+                        }
+                        key[p] = k;
+                        id[p] = e;
+                        sq[p] = s;
+                    }
+                }
+            }
+        }
+        // weights: s / sum(s) * scale. Q24 scores, the quotient by long division in 32 bits (Q23), BF16 out
+        uint32_t sum = 0;
+        uint32_t v[K];
+        for (uint32_t j = 0; j < K; ++j) {
+            v[j] = static_cast<uint32_t>(sq[j]) >> 6;
+            if (v[j] > 0xFFFFFF) {
+                v[j] = 0xFFFFFF;
+            }
+            sum += v[j];
+        }
+        for (uint32_t j = 0; j < K; ++j) {
+            uint32_t q = 0;
+            if (sum > 0) {
+                uint32_t n = v[j] << 8;
+                q = n / sum;
+                uint32_t rem = n - q * sum;
+                for (uint32_t step = 0; step < 3; ++step) {
+                    rem <<= 5;
+                    const uint32_t d = rem / sum;
+                    q = (q << 5) | d;
+                    rem -= d * sum;
+                }
+            }
+            row_id[r][j] = static_cast<uint16_t>(id[j]);
+            row_w[r][j] = to_bf16(static_cast<uint64_t>(q) * scale_q16, 39);
+            mask[id[j] >> 5] |= 1u << (id[j] & 31);
+            picks[r * 2 * K + j] = row_id[r][j];
+            picks[r * 2 * K + K + j] = row_w[r][j];
+        }
+    }
+
+    // 4. the union (this chip's experts), per-row weights by slot, the plain slots
+    volatile tt_l1_ptr uint32_t* meta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_l1);
+    for (uint32_t i = 0; i < hy4moe::META_BYTES / 4; ++i) {
+        meta[i] = 0;
+    }
+    volatile tt_l1_ptr uint16_t* meta16 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(meta_l1);
+    volatile tt_l1_ptr uint16_t* w16 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(meta_l1 + hy4moe::META_W);
+    uint8_t slot_of[E];
+    uint32_t U = 0;
+    for (uint32_t e = expert_base; e < expert_base + expert_count && e < E; ++e) {
+        if ((mask[e >> 5] >> (e & 31)) & 1) {
+            slot_of[e] = static_cast<uint8_t>(U);
+            meta16[1 + U] = static_cast<uint16_t>(e - expert_base);
+            ++U;
+        }
+    }
+    for (uint32_t r = 0; r < ROWS; ++r) {
+        for (uint32_t j = 0; j < K; ++j) {
+            const uint32_t e = row_id[r][j];
+            if (e >= expert_base && e < expert_base + expert_count) {
+                w16[r * hy4moe::MAX_SLOTS + slot_of[e]] = row_w[r][j];
+            }
+        }
+    }
+    for (uint32_t i = 0; i < n_plain && U < hy4moe::MAX_SLOTS; ++i) {
+        meta16[1 + U] = static_cast<uint16_t>(plain_id0 + i);
+        for (uint32_t r = 0; r < ROWS; ++r) {
+            w16[r * hy4moe::MAX_SLOTS + U] = 0x3F80;  // BF16 1.0
+        }
+        ++U;
+    }
+    meta16[0] = static_cast<uint16_t>(U);
+    meta16[hy4moe::META_N_PLAIN / 2] = static_cast<uint16_t>(n_plain);
+
+    // 5. the meta page to every core, then the release
+    noc_async_write_multicast(
+        meta_l1, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, meta_l1), hy4moe::META_BYTES, mc_dests);
+    noc_async_write_barrier();
+    noc_semaphore_inc_multicast(
+        get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, get_semaphore(hy4moe::SEM_GO)), 1, mc_dests);
+    noc_async_atomic_barrier();
+}
