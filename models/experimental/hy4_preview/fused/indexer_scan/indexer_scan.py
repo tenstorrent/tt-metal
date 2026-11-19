@@ -26,7 +26,9 @@ The scores go through the topk_xl LLK in its fused form: a 32-bit word = [bf16 s
 is the BF16 score's and equal scores are ordered by stamp (position). Precision is stated in ``Scan.precision``.
 
 The query a core takes is prepared by ``device_query``: by default the head weight's magnitude is folded into the
-query head (w relu(q . k) = sign(w) relu(|w| q . k)), which leaves the head sum with +-1 multipliers.
+query head (w relu(q . k) = sign(w) relu(|w| q . k)), which leaves the head sum with +-1 multipliers. Per-step
+scalars (context length, score centre, the 32 multipliers) come from a device tensor, one page per user, so a
+captured trace follows them. CONTRACT.md has the interfaces to the neighbouring pieces.
 
 Output per user (``Scan.read``): 2048 fused words in rank order, i.e. BF16 scores best first with their stripe
 rows; rows the query does not see carry NEG (or -inf padding) and are reported as invalid.

@@ -65,6 +65,8 @@ def board_only(fn):
             pytest.skip("nothing executes on the mock Galaxy")
         if not isc.is_mock() and BOARD_DOWN_FILE.is_file():
             BOARD["down"] = BOARD_DOWN_FILE.read_text()[:200]
+        if not isc.is_mock() and BOARD_DOWN_FILE.with_name("mk4_HOLD").is_file():
+            pytest.skip("held: a queued job waits for a fix (mk4_HOLD exists)")
         if BOARD["down"]:
             pytest.skip(f"an earlier program did not come back ({BOARD['down']}): no more device work")
         try:
@@ -154,7 +156,13 @@ def checkpoint_case(users, rows, seed, layer=1):
     return keys.bfloat16().float(), q.bfloat16().float(), w
 
 
+# ScanConfig fields applied to every scan a test builds, e.g. '{"selectors": "l1"}' (a JSON object)
+OVERRIDES = json.loads(os.environ.get("HY4_SCAN_OVERRIDES", "{}"))
+
+
 def build(mesh_device, users, rows, mode, keys_tensor, fidelity=FIDELITY, **kwargs):
+    kwargs = {**OVERRIDES, **kwargs}
+    fidelity = kwargs.pop("fidelity", fidelity)
     cfg = isc.ScanConfig(
         users=users, stripe_rows=rows, num_chips=NUM_CHIPS, chip_block=CHIP_BLOCK, mode=mode, fidelity=fidelity,
         **kwargs,
@@ -701,3 +709,41 @@ def test_fidelity(mesh_device, kind):
                 f"{eps_exact:.3e}; selection vs reference: missing {r['missing']} extra {r['extra']} near-ties "
                 f"{r['near_tie']} real {r['real']}"
             )
+
+
+def test_host_arithmetic():
+    """The layout arithmetic the kernels and the host share, against tt/kv_layout.py and against itself. No device."""
+    from models.experimental.hy4_preview.tt.kv_layout import BlockCyclicLayout
+
+    layout = BlockCyclicLayout(num_chips=NUM_CHIPS, block=CHIP_BLOCK)
+    for rows in (4096, 32768):
+        for chip in (0, 5, 31):
+            positions = isc.row_position(torch.arange(rows), chip, NUM_CHIPS, CHIP_BLOCK)
+            assert bool((layout.chip(positions) == chip).all()) and bool((layout.slot(positions) == torch.arange(rows)).all())
+            for context in (0, 1, chip * CHIP_BLOCK, chip * CHIP_BLOCK + 1, 4095, 4096, 70001, rows * NUM_CHIPS - 77, rows * NUM_CHIPS):
+                want = int((positions < context).sum())
+                assert isc.visible_rows(context, chip, NUM_CHIPS, CHIP_BLOCK, rows) == want, (rows, chip, context)
+                assert bool((positions[:want] < context).all()), "the visible rows are a prefix of the stripe"
+    # a tile page <-> to_torch's logical tile
+    tiles = torch.arange(2 * 1024).reshape(2, 32, 32)
+    raw = isc.raw_words(tiles)
+    r, c = torch.arange(32)[:, None].expand(32, 32), torch.arange(32)[None, :].expand(32, 32)
+    assert bool((raw[0][isc.tile_word(r, c)] == tiles[0]).all())
+    # rank order <-> word offset: a bijection on the survivor's 2048 words
+    assert sorted(isc.rank_word(torch.arange(isc.TOPK)).tolist()) == list(range(isc.TOPK))
+
+    for rows in (4096, 32768, 65536):
+        cfg = isc.ScanConfig(users=1, stripe_rows=rows)
+        scan = isc.Scan.__new__(isc.Scan)
+        scan.cfg = cfg
+        row = torch.arange(rows)
+        stamp = scan.row_stamp(row)
+        assert int(stamp.max()) < 1 << 16 and len(set(stamp.tolist())) == rows, "stamps are unique 16-bit values"
+        assert bool((scan.stamp_row(stamp) == row).all())
+        # a bank's stream order is the stamp order: [chunk | block | tile | position] grows with (tile, block, pos)
+        bank0 = row[(row // 32) % isc.BANKS == 0]
+        assert bool((scan.stamp_row(scan.row_stamp(bank0)) == bank0).all())
+    # the cut words
+    assert isc.cut_by_count(64) == (1 << 31) | 64
+    assert isc.cut_by_threshold(1.5, 3) == (3 << 16) | 0x3FC0
+    assert isc.cut_by_threshold(isc.NEG) & 0xFFFF == 0xF180

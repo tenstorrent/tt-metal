@@ -63,13 +63,31 @@ stamp decodes. Counts reach user 0's core through one program semaphore per user
 
 ## 4. Inputs of the scan (what the query producer has to provide)
 
-* `Scan.qt` `[users, 1, 128, 32]` BF16 tiles: the user's 32 query heads as COLUMNS, in the cache's frame
+* `Scan.qt` `[users, 1, 128, 32]` BF16 tiles in DRAM: the user's 32 query heads as COLUMNS, in the cache's frame
   (`tt/frames.py`: `[rope 64 interleaved | pass 64]`, Hadamard basis), with the head weight's magnitude folded in:
   `qt[u][:, h] = |w[u, h]| * q[u, h]` (`indexer_scan.device_query`).
-* `Scan.sel` `[users, 32, 32, 32]` BF16 tiles: tile `c` of a user holds `sign(w[u, h])` (+-1) in column `c`, row
-  `h`, zero elsewhere. It only depends on the 32 signs; the kernels would take real weights here just as well
-  (`device_query(fold=False)`), at the cost of the multiplier's precision.
-* `Scan.ctx` 64-byte DRAM page of uint32: word `u` = the number of positions user `u` sees (its query position
-  + 1; the query's own key is in the cache before the scan). The reader derives the chip's and the bank's visible
-  prefix from it with the block-cyclic arithmetic (128 tokens per chip per turn, 32 chips).
+* `Scan.step` uint32 `[1, 1, 8, 32]` ROW_MAJOR in DRAM: one 128-byte page per user, rewritten in place per step
+  (`kernels/scan_common.hpp step_*`):
+
+      word 4        positions the user sees (its query position + 1; the query's own key is in the cache
+                    before the scan). The reader derives the chip's and the bank's visible prefix from it with the
+                    block-cyclic arithmetic (128 tokens per chip per turn, 32 chips).
+      word 5        BF16 bits of the user's score centre c (0: none). Scores then leave as BF16(score - c), in the
+                    survivor, in the sorted list and in the cut's threshold alike. Every chip must be given the
+                    same c for a user; the user's global cut of the previous step is the natural value.
+      words 16..31  the 32 head-sum multipliers as BF16: sign(w[u, h]) = +-1 when the magnitude is folded into
+                    the query, else w[u, h] itself (`device_query(fold=False)`, at the multiplier's precision).
+
+* The head-sum selector tiles (32 per scan core: tile `c` holds the multipliers in column `c`, row = head, zeros
+  elsewhere) are either read from a DRAM tensor the host fills (`ScanConfig.selectors = "dram"`, `Scan.sel`
+  `[users, 32, 32, 32]` BF16) or live in an L1 tensor behind the selector CB, where the reader rewrites just the
+  32 x 32 multipliers from the step page every run (`"l1"`).
 * The key cache itself: the prefill stack's tensor, read in place; `slots[u] = user * 21 + full_rank(layer)`.
+
+## 5. As a fragment of a layer program
+
+`Scan.append_to(desc, coord, semaphore_base)` appends the piece to another program's descriptor for one chip:
+3 kernels on the 64 scan cores (which must carry nothing else), 11 circular buffers on them, 2 program
+semaphores. `Scan.io_tensors()` are the tensors to pass to `generic_op` along with the caller's. `Cut` is a
+separate small program today (it reads the survivor from DRAM); inside a layer program its kernel would run on the
+root scan cores after the merge and read the survivor from the root's own L1.
