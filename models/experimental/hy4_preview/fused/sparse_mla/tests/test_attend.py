@@ -188,3 +188,46 @@ def test_attend_checkpoint(device, layer, fidelity):
         f"on the stored rows, {worst_exact:.6f} on the unquantised latents"
     )
     assert worst_stored >= 0.99
+
+
+@pytest.mark.parametrize("fidelity", ["lofi"])
+def test_attend_merge_across_chips(device, fidelity):
+    """The partial contract end to end: a user's 2048 picks split over four "chips" (four launches on this chip,
+    each with its own share of the rows; one chip gets none for some users), the four device partials and the
+    sink merged on the host by log-sum-exp (layout.merge) against the reference core over all picks."""
+    cfg = lo.SparseMlaConfig(rows_per_slot=4096, num_layers=1)
+    latent, rope = hs.random_latents(cfg.users, cfg.rows_per_slot, cfg, seed=3)
+    kv, rows = hs.make_storage(device, cfg, cfg.users, latent, rope)
+    gen = torch.Generator().manual_seed(9)
+    q_lat = torch.randn(cfg.users, cfg.heads, cfg.width, generator=gen)
+    sink = torch.randn(cfg.heads, generator=gen)
+    picks = [hs.spread_ids(cfg, cfg.topk, seed=60 + u) for u in range(cfg.users)]
+    # user u's picks: 5/8, 2/8, 1/8 on chips 0..2 in an order that depends on u, and nothing on one chip
+    cuts = [0, 1280, 1792, 2048, 2048]
+    op = SparseMla(cfg, device)
+    partials = [[] for _ in range(cfg.users)]
+    for chip in range(4):
+        lists = []
+        for u in range(cfg.users):
+            k = (chip + u) % 4
+            lists.append(picks[u][cuts[k] : cuts[k + 1]])
+        got = run_attend(device, cfg, kv, rows, lists, q_lat, 0, FIDELITY[fidelity], op)
+        if got is None:
+            return
+        o, m, s, status = got
+        assert (status[:, :, 1] == 0).all()
+        for u in range(cfg.users):
+            partials[u].append((o[u], m[u], s[u]))
+    worst = 1.0
+    for u in range(cfg.users):
+        q = q_lat[u].to(torch.bfloat16).float()
+        ctx = lo.merge(partials[u], sink, cfg)
+        ref = lo.reference_ctx(q, rows[u][picks[u]].float(), sink, cfg)
+        score = pcc(ctx, ref)
+        worst = min(worst, score)
+        logger.info(
+            f"HY4_MK3 attend merge across 4 chips {fidelity} user {u}: ctx pcc {score:.6f} max abs "
+            f"{(ctx - ref).abs().max().item():.3e} (ref max abs {ref.abs().max().item():.3e})"
+        )
+    logger.info(f"HY4_MK3 attend merge across 4 chips {fidelity}: worst ctx pcc {worst:.6f}")
+    assert worst >= 0.99
