@@ -6,8 +6,8 @@
 Mock Galaxy (HY4_MOCK=1): every case compiles its programs and checks CB / L1 / kernel sizes; nothing runs.
 Board, smallest first, each new kernel build alone with -x and a short operation timeout:
 
-    TT_METAL_OPERATION_TIMEOUT_SECONDS=25 run_in_ktree.sh mk6_lse_solo   <this file> -x -k "test_lse and solo"
-    TT_METAL_OPERATION_TIMEOUT_SECONDS=25 run_in_ktree.sh mk6_lse_pairv  <this file> -x -k "test_lse and pairv"
+    TT_METAL_OPERATION_TIMEOUT_SECONDS=15 run_in_ktree.sh mk6_lse_solo   <this file> -x -k "test_lse and solo"
+    TT_METAL_OPERATION_TIMEOUT_SECONDS=15 run_in_ktree.sh mk6_lse_pairv  <this file> -x -k "test_lse and pairv"
     TT_METAL_OPERATION_TIMEOUT_SECONDS=25 run_in_ktree.sh mk6_lse_pairh  <this file> -x -k "test_lse and pairh"
     TT_METAL_OPERATION_TIMEOUT_SECONDS=25 run_in_ktree.sh mk6_lse_small  <this file> -x -k "test_lse and (quad or row0 or col0)"
     TT_METAL_OPERATION_TIMEOUT_SECONDS=25 run_in_ktree.sh mk6_lse_galaxy <this file> -x -k "test_lse and galaxy"
@@ -20,32 +20,43 @@ partials and the sink (lse_merge.merge_golden = sparse_mla layout.merge = the re
 HY4_MK6.
 
 Wait graph of the program, per chip: column sender S (BRISC), 8 merge cores M0..M7 (NCRISC + compute), row sender
-T (the collective's sender, BRISC); the ctx core runs nothing.
+T (the collective's sender, BRISC); the ctx core runs nothing. Fabric link 0 only. Waits on another CHIP are marked X.
 
-    S    DRAM reads of the 56 partials that leave      DRAM, always answers
-    S    4-byte read of M0's round word                M0's L1, always answers
-    S    fabric open / free slot / close               this chip's routers; packets end as L1 writes
+    S    DRAM reads of the 56 partials that leave,     DRAM / M0's L1: passive memory, always answers. Completed
+         16-byte read of M0's round word (barrier)     BEFORE the first fabric call.
+    S    fabric open (start, then finish)              this chip's routers on link 0, the calls and their order
+                                                       are collective_sender.cpp's. The fabric's own handshake:
+                                                       not bounded by a kernel (as in the collective).
+    S    per packet: writes flushed, a free slot in    the router's worker channel, which drains into the
+         the router's worker channel                   neighbour's router and ends as an L1 write + increment on
+                                                       the destination's merge core: a landing never pushes back
+    S    fabric close, full barrier                    this chip's routers
     M_u  DRAM read of its local partial                DRAM
-    M_u  column counter >= members - 1                 one fused write + increment from S of every OTHER chip of
-                                                       the column, which S sends unconditionally. Bounded.
-    M_u  (compute) pages of the column landing         M_u's NCRISC after the counter (also when the wait ran out)
-    M_u  cb_send from its compute kernel               the last column merge, which needs only that landing
-    T    ready bits of 8 ops                           M_u's hand-over after cb_send. Bounded (READY timeout).
-    M_u  row counter >= row members                    T's own-slot count and one fused write + increment per
+ X  M_u  column counter >= members - 1                 one fused write + increment from S of every OTHER chip of
+                                                       the column, which S sends unconditionally (S waits for
+                                                       nothing a merge core or another chip does). BOUNDED
+                                                       (HY4_COLLECTIVE_WAIT_LIMIT); status bit 0.
+    M_u  (compute) pages of the column landing         M_u's NCRISC, after the counter OR its bound
+    M_u  cb_send from its compute kernel               the last column merge, which needs only that landing.
+                                                       BOUNDED; status bit 2.
+    T    ready bits of 8 ops                           M_u's hand-over after cb_send (or its bound). BOUNDED
+                                                       (the collective's READY timeout, status in the site's ctrl).
+ X  M_u  row counter >= row members                    T's own-slot count and one fused write + increment per
                                                        other chip of the row, sent once that chip's M_u handed
-                                                       over: needs that chip's column stage, which needs only
-                                                       column senders. No cycle: column sends wait for nothing,
-                                                       row sends wait for column sends only. Bounded.
-    M_u  (compute) pages of the row landing, the sink  M_u's NCRISC
-    M_u  cb_final from its compute kernel              the last merge
-A wait that runs out sets a status bit, the pages are published all the same and the program ends.
-Not bounded: the fabric's own handshakes on S and T, and the LLK calls of the merge kernel.
+                                                       over: needs that chip's column stage (or its bounds),
+                                                       which needs only column senders. BOUNDED; status bit 1.
+    M_u  (compute) pages of the row landing, the sink  M_u's NCRISC, after the counter OR its bound
+    M_u  cb_final from its compute kernel              the last merge. BOUNDED; status bit 3 (no ctx is written).
+No cycle: column sends wait for nothing; row sends wait for column sends only; every wait on another chip is one of
+the two counters, both bounded, both with a status bit in the merge core's state tile (word 0; 0x100 = the kernel
+ended). Not bounded: the fabric's own handshakes on S and T, and the LLK calls inside the merge kernel (hence the
+"solo" rung: the merge kernel and S's fabric-free build on one chip first).
 
-STATE (2026-11-19): compiled on the mock only. The one board run, "pairv" with the senders on fabric link 1, hit
-the operation timeout (log mk6_lse_pairv) and all device work of this piece stopped there. Not known which wait
-it was: the column sender's handshake on link 1 (a link the mock lists and nothing had verified on the board) or
-the merge kernel's first sdpa_tail. The default link is now 0, the merge core's waits on the merge kernel are
-bounded, and "solo" (one chip, no fabric) is the rung to run first.
+STATE (2026-11-19): the first board run ever, "pairv" with the senders on fabric link 1, hit the operation timeout
+(log mk6_lse_pairv) and the board had to be reset: link 1 had only been read from the mock. Since then: link 0 only,
+S reads everything before its first fabric call and then follows collective_sender.cpp, the merge core's waits on
+the merge kernel are bounded, and the order of first runs is "solo" (one chip, no fabric), then "pairv" alone with
+-x and a 15 s operation timeout.
 """
 
 import json
