@@ -91,6 +91,11 @@ class SparseMla:
         assert spec is not None and list(spec.shard_shape) == [1, 1, cfg.shard_rows, cfg.row_bytes], spec
         assert cfg.rows_per_slot % cfg.shard_rows == 0
 
+    @property
+    def idx_scratch_bytes(self) -> int:
+        """The reader's scratch page: ids of the current chunk | ids of an early-fetched chunk | header."""
+        return 2 * self.cfg.chunk_rows * 4 + 64
+
     def _reader_named(self):
         cfg = self.cfg
         return [
@@ -127,7 +132,7 @@ class SparseMla:
             _cb(readers, R_SCALE, fp32, 4096, 2 * cfg.scale_blocks),
             _cb(readers, R_LAT, bf16, 2048, cfg.vdht),
             _cb(readers, R_CTRL, bf16, 16, 4),
-            _cb(readers, R_IDX, bf16, cfg.chunk_rows * 4, 1),
+            _cb(readers, R_IDX, bf16, self.idx_scratch_bytes, 1),
             _cb(readers, R_HDR, bf16, 64, 1),
         ]
 
@@ -210,7 +215,7 @@ class SparseMla:
             _cb(readers, R_ROWS, ttnn.bfloat16, cfg.row_stride, 2 * TILE),
             _cb(readers, R_SCALE, ttnn.float32, 4096, cfg.scale_blocks),
             _cb(readers, R_CTRL, ttnn.bfloat16, 16, 4),
-            _cb(readers, R_IDX, ttnn.bfloat16, cfg.chunk_rows * 4, 1),
+            _cb(readers, R_IDX, ttnn.bfloat16, self.idx_scratch_bytes, 1),
         ]
         return ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=cbs)
 
