@@ -211,7 +211,7 @@ void kernel_main() {
         }
         if (progress) {
             idle = 0;
-        } else if (++idle > sm::WAIT_SPINS) {
+        } else if (++idle > sm::POLL_SPINS) {
             if (status & 1u) {
                 status |= 2u;  // nothing left that this kernel can unblock
                 break;

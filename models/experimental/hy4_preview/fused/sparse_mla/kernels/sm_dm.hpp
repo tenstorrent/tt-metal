@@ -15,8 +15,11 @@ namespace sm {
 
 // Every semaphore wait of these kernels is bounded: on expiry the kernel goes on as if the event had happened, so
 // a protocol error ends in wrong numbers (which the tests catch) and not in a core that waits for ever and takes
-// the chip's command queue with it. The bound is some seconds of spinning, far above any real wait.
-constexpr uint32_t WAIT_SPINS = 40u * 1000u * 1000u;
+// the chip's command queue with it. The bounds are a fraction of a second to a few seconds of spinning: far above
+// any real wait (the whole program runs for tens to hundreds of microseconds) and, also when several expire one
+// after the other, below the host's operation timeout.
+constexpr uint32_t WAIT_SPINS = 10u * 1000u * 1000u;  // a loop that only reads one word
+constexpr uint32_t POLL_SPINS = 2u * 1000u * 1000u;   // a loop that polls several conditions
 
 template <typename Pred>
 inline __attribute__((always_inline)) bool wait_bounded(Pred&& done) {
