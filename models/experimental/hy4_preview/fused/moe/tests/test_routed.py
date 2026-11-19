@@ -15,7 +15,7 @@ from loguru import logger
 
 import ttnn
 from models.experimental.hy4_preview.fused.moe import layout as L
-from models.experimental.hy4_preview.fused.moe.program import MOCK, RoutedExperts
+from models.experimental.hy4_preview.fused.moe.program import MOCK, TRUNCATION_CORRECTION, RoutedExperts
 from models.experimental.hy4_preview.tests.common import pcc
 
 SHARES = {"tp32": L.tp_share(32), "tp8": L.tp_share(8), "ep": L.ep_share()}
@@ -131,8 +131,9 @@ def test_routed_ep_random(device, n):
         dict(down_per_bank=4, gate_up_per_bank=8),
         dict(gate_up_ring=(6, 3), mode="row"),
         dict(banks=[0, 5]),
+        dict(bias_correction=TRUNCATION_CORRECTION),
     ],
-    ids=["timing", "noread-nomath", "g8d3", "g8d4", "ring63-row", "banks05"],
+    ids=["timing", "noread-nomath", "g8d3", "g8d4", "ring63-row", "banks05", "correction"],
 )
 def test_variants_compile(device, kwargs):
     """The measurement variants (tests/test_rate.py) compile and fit; nothing runs."""
@@ -142,3 +143,36 @@ def test_variants_compile(device, kwargs):
     op.prepare(
         L.to_device_stream(device, L.gate_up_stream(gate, up, sh)), L.to_device_stream(device, L.down_stream(down, sh))
     )
+
+
+def round_bits(v, bits):
+    """v rounded to `bits` significant bits (to nearest)."""
+    m, e = torch.frexp(v.double())
+    return torch.ldexp(torch.round(m * 2**bits) / 2**bits, e).float()
+
+
+@pytest.mark.parametrize("share", ["tp32", "tp8"])
+def test_routed_gain(device, share):
+    """The gain (least-squares scale of the output against the golden with BFP4-rounded weights) of the LoFi path:
+    as is, with x rounded to 7 significant bits by the host (what its producer could do), with the finisher's
+    truncation corrections, and with both. PCC does not see a uniformly smaller output."""
+    sh = SHARES[share]
+    experts, U = 64, 16
+    gate, up, down = random_share_weights(sh, experts)
+    w_gu = L.to_device_stream(device, L.gate_up_stream(gate, up, sh))
+    w_dn = L.to_device_stream(device, L.down_stream(down, sh))
+    g = torch.Generator().manual_seed(3)
+    x = torch.randn(L.ROWS, L.HIDDEN, generator=g).to(torch.bfloat16).float()
+    ids, w = random_routing(experts, U)
+    rounded = [L.bfp4_round(t.transpose(1, 2)).transpose(1, 2) for t in (gate, up, down)]
+    golden = L.partial_golden(x, ids, w.to(torch.bfloat16).float(), *rounded)
+    for correction in ((1.0, 1.0), TRUNCATION_CORRECTION):
+        op = RoutedExperts(device, sh, bias_correction=correction)
+        for label, xin in (("x BF16", x), ("x rounded to 7 bits", round_bits(x, 7))):
+            op.set_inputs(xin, ids, w)
+            op(w_gu, w_dn)
+            if MOCK:
+                continue
+            out, status = op.read_output()
+            assert status[1:4] == [0, 0, 0], f"a core timed out: {[hex(v) for v in status[:4]]}"
+            check(f"gain {share} correction {correction[0]:.5f}/{correction[1]:.5f}, {label}", golden, out, 0.999)

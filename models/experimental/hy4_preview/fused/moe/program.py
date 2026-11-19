@@ -69,6 +69,13 @@ GATE_UP_KB = 48  # K tiles per gate | up block: 96 tiles = 55296 B = 4 packets o
 
 CB_X, CB_META, CB_ACT, CB_PART, CB_CTL, CB_W, CB_SC, CB_OUT = 0, 1, 2, 3, 4, 5, 6, 16
 
+# A float with uniformly distributed lower bits loses on average 2^-n * 0.7213 (= E[1 / mantissa]) of its value when it
+# is cut to n significant bits. The LoFi path cuts three times toward zero: x's 8th bit in the gate | up matmul
+# (2^-8), the FP32 partial sums when they are unpacked as BF16 (2^-8), and the activation when it is packed as BF16
+# and its 8th bit is dropped by the down matmul (2 * 2^-8). The corrections are the reciprocals of the mean loss.
+_CUT = 2.0**-8 * 0.7213
+TRUNCATION_CORRECTION = (1.0 / (1.0 - 2 * _CUT), 1.0 / (1.0 - 2 * _CUT))
+
 
 def f32_bits(v):
     return struct.unpack("<I", struct.pack("<f", float(v)))[0]
@@ -198,6 +205,7 @@ class RoutedExperts:
         n_plain=0,
         plain_id0=None,
         plain_terms=1,
+        bias_correction=(1.0, 1.0),
     ):
         """router: the hub runs the router on the chip (8 router cores, one per 32 experts; set_router gives it the
         weights) instead of taking the routing result from the host. expert_base / expert_count: the chip's own
@@ -205,7 +213,10 @@ class RoutedExperts:
         weight streams. n_plain / plain_id0: always-on plain slots the router appends to the union (the shared
         expert: stream entry plain_id0). plain_terms = 2: a plain slot's weights are stored as two consecutive
         stream entries, two BFP4 terms whose sum the matmuls accumulate (layout.two_terms): the accuracy of BFP8 at
-        LoFi, for the shared expert and the dense FFN."""
+        LoFi, for the shared expert and the dense FFN. bias_correction = (k_in, k_act): factors the finisher applies
+        to the gate / up sums and to the activation against the truncations of the LoFi path (TRUNCATION_CORRECTION;
+        1.0 = off)."""
+        self.bias_correction = bias_correction
         self.device, self.share = device, share
         self.router = router
         self.num_experts = num_experts
@@ -376,6 +387,7 @@ class RoutedExperts:
             f_rt[c.x][c.y] = [f]
         fin_ct = [CB_META, CB_PART, CB_SC, CB_OUT, CB_ACT, S, P, NF] + mc + [hub_noc.x, hub_noc.y, status_addr]
         fin_cc = [CB_PART, CB_SC, CB_OUT, S, f32_bits(10.0), f32_bits(-10.0), f32_bits(-3.0e38), P, NF]
+        fin_cc += [f32_bits(self.bias_correction[0]), f32_bits(self.bias_correction[1])]
         kernels += [
             kernel("finish_writer.cpp", f_crs, fin_ct, f_rt, writer_cfg),
             kernel("finish_compute.cpp", f_crs, fin_cc, f_rt, compute_cfg),

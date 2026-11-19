@@ -12,7 +12,7 @@
 // filled with w[r][slot] (the writer builds it).
 //
 // runtime args: [f] (this core finishes the units u = slot * P + pair with u % NF == f)
-// compile-time args: [cb_part, cb_sc, cb_act, S, limit, -limit, -big (float bits), P, NF]
+// compile-time args: [cb_part, cb_sc, cb_act, S, limit, -limit, -big (float bits), P, NF, k_in, k_act (float bits)]
 
 #include <cstdint>
 
@@ -21,6 +21,7 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/clamp.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/pack.h"
@@ -34,6 +35,16 @@ ALWI void clamp_rows(uint32_t idst, uint32_t lo, uint32_t hi) {
 ALWI void silu_rows(uint32_t idst) {
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_silu, (DST_ACCUM_MODE, kRowIters), idst, VectorMode::R));
+}
+ALWI void scale_rows(uint32_t idst, uint32_t s) {
+    MATH(SFPU_UNARY_CALL(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        calculate_binop_with_scalar,
+        (APPROX, MUL_UNARY, kRowIters, DST_ACCUM_MODE),
+        idst,
+        VectorMode::R,
+        s));
 }
 ALWI void mul_rows(uint32_t a, uint32_t b, uint32_t out) {
     MATH((SFPU_BINARY_CALL(
@@ -57,6 +68,12 @@ void kernel_main() {
     constexpr uint32_t neg_big = get_compile_time_arg_val(6);
     constexpr uint32_t P = get_compile_time_arg_val(7);
     constexpr uint32_t NF = get_compile_time_arg_val(8);
+    // Truncation bias corrections (float bits; 1.0 = off): k_in multiplies the gate and up sums (the LoFi matmul
+    // drops x's last bit and the partials arrive as truncated BF16), k_act the activation (packed as truncated BF16,
+    // and the down matmul drops its last bit).
+    constexpr uint32_t k_in = get_compile_time_arg_val(9);
+    constexpr uint32_t k_act = get_compile_time_arg_val(10);
+    constexpr uint32_t one = 0x3F800000;
 
     compute_kernel_hw_startup(cb_part, cb_sc, cb_act);
 
@@ -94,6 +111,11 @@ void kernel_main() {
         copy_init(cb_sc);
         copy_tile(cb_sc, 0, 2);
 
+        if constexpr (k_in != one) {
+            binop_with_scalar_tile_init();
+            scale_rows(0, k_in);
+            scale_rows(1, k_in);
+        }
         if ((f + n * NF) / P < first_plain) {
             clamp_tile_init();
             clamp_rows(0, neg_big, limit);
@@ -104,6 +126,10 @@ void kernel_main() {
         mul_binary_tile_init();
         mul_rows(0, 1, 0);
         mul_rows(0, 2, 0);
+        if constexpr (k_act != one) {
+            binop_with_scalar_tile_init();
+            scale_rows(0, k_act);
+        }
         tile_regs_commit();
 
         cb_reserve_back(cb_act, 1);
