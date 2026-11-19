@@ -1,0 +1,110 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// Sparse-MLA row reader (data movement, one per S-block). For every chunk this S-block serves it fetches the
+// chunk's row ids from the selection table and reads those packed rows straight out of the KV storage in DRAM,
+// one NoC read per row at the row's own address (sm_common.hpp kv_row_*): only pages that hold a selected row are
+// touched. Rows land in 32-row slabs at the DRAM page stride, the layout the converter tilizes in place; each
+// row's four block scales are copied into column 0 of four FP32 broadcast tiles. A slab with fewer than 32 rows is
+// zero-filled, a slab with none is not produced.
+//
+// Per chunk the converter gets one control page [valid slabs]; a page holding 0 ends the stream.
+
+#include <stdint.h>
+
+#include "api/dataflow/dataflow_api.h"
+#include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
+
+#include "sm_common.hpp"
+
+void kernel_main() {
+    constexpr uint32_t cb_rows = get_named_compile_time_arg_val("cb_rows");
+    constexpr uint32_t cb_scale = get_named_compile_time_arg_val("cb_scale");
+    constexpr uint32_t cb_ctrl = get_named_compile_time_arg_val("cb_ctrl");
+    constexpr uint32_t cb_idx = get_named_compile_time_arg_val("cb_idx");
+    constexpr uint32_t USERS = get_named_compile_time_arg_val("users");
+    constexpr uint32_t GROUPS = get_named_compile_time_arg_val("groups");
+    constexpr uint32_t CHUNK = get_named_compile_time_arg_val("chunk_rows");
+    constexpr uint32_t STRIDE = get_named_compile_time_arg_val("row_stride");
+    constexpr uint32_t LATENT = get_named_compile_time_arg_val("latent");
+    constexpr uint32_t SCALE_BLOCKS = get_named_compile_time_arg_val("scale_blocks");
+    constexpr uint32_t ROWS_PER_SLOT = get_named_compile_time_arg_val("rows_per_slot");
+    constexpr uint32_t SLOT_STRIDE = get_named_compile_time_arg_val("slot_stride");
+    constexpr uint32_t BANKS = get_named_compile_time_arg_val("banks");
+    constexpr uint32_t SHARD_ROWS = get_named_compile_time_arg_val("shard_rows");
+    static_assert(USERS <= sm::MAX_USERS && CHUNK % sm::TILE_ROWS == 0 && STRIDE % 64 == 0);
+
+    constexpr auto sel_args = TensorAccessorArgs<0>();
+
+    const uint32_t block = get_arg_val<uint32_t>(0);
+    const uint32_t kv_addr = get_common_arg_val<uint32_t>(0);
+    const uint32_t sel_addr = get_common_arg_val<uint32_t>(1);
+    const uint32_t layer = get_common_arg_val<uint32_t>(2);
+
+    const auto sel = TensorAccessor(sel_args, sel_addr);
+    Noc noc;
+    experimental::CB rows_cb(cb_rows);
+
+    // Scratch for the header and one chunk's ids (one page, reserved once and never pushed).
+    cb_reserve_back(cb_idx, 1);
+    volatile tt_l1_ptr uint32_t* idx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_idx));
+
+    noc_async_read(sel.get_noc_addr(0), reinterpret_cast<uint32_t>(idx), USERS * sizeof(uint32_t));
+    noc_async_read_barrier();
+    uint32_t counts[sm::MAX_USERS];
+    for (uint32_t u = 0; u < USERS; ++u) {
+        counts[u] = idx[u];
+    }
+
+    sm::for_each_chunk<USERS, GROUPS, CHUNK>(counts, block, [&](uint32_t u, uint32_t c, uint32_t valid) {
+        noc_async_read(
+            sel.get_noc_addr(1 + u, c * CHUNK * sizeof(uint32_t)),
+            reinterpret_cast<uint32_t>(idx),
+            valid * sizeof(uint32_t));
+        noc_async_read_barrier();
+
+        const uint32_t slabs = sm::ceil_div(valid, sm::TILE_ROWS);
+        cb_reserve_back(cb_ctrl, 1);
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ctrl))[0] = slabs;
+        cb_push_back(cb_ctrl, 1);
+
+        const uint32_t page_base = (u * SLOT_STRIDE + layer) * ROWS_PER_SLOT;
+        for (uint32_t slab = 0; slab < slabs; ++slab) {
+            const uint32_t first = slab * sm::TILE_ROWS;
+            const uint32_t rows = (valid - first) < sm::TILE_ROWS ? (valid - first) : sm::TILE_ROWS;
+
+            cb_reserve_back(cb_rows, sm::TILE_ROWS);
+            cb_reserve_back(cb_scale, SCALE_BLOCKS);
+            const uint32_t dst = get_write_ptr(cb_rows);
+            for (uint32_t r = 0; r < rows; ++r) {
+                const uint32_t page = page_base + idx[first + r];
+                const uint64_t src = get_noc_addr_from_bank_id<true>(
+                    sm::kv_row_bank<BANKS, SHARD_ROWS>(page),
+                    kv_addr + sm::kv_row_offset<BANKS, SHARD_ROWS>(page, STRIDE));
+                noc_async_read_one_packet(src, dst + r * STRIDE, STRIDE);
+            }
+            noc_async_read_barrier();
+
+            volatile tt_l1_ptr uint32_t* packed = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst);
+            volatile tt_l1_ptr uint32_t* scales =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_scale));
+            for (uint32_t r = 0; r < sm::TILE_ROWS; ++r) {
+                const uint32_t at = sm::tile_col0_offset(r);
+                for (uint32_t blk = 0; blk < SCALE_BLOCKS; ++blk) {
+                    scales[blk * 1024 + at] = r < rows ? packed[(r * STRIDE + LATENT) / 4 + blk] : 0;
+                }
+            }
+            if (rows < sm::TILE_ROWS) {
+                noc.async_write_zeros(rows_cb, (sm::TILE_ROWS - rows) * STRIDE, {.offset_bytes = rows * STRIDE});
+                noc.write_zeros_l1_barrier();
+            }
+            cb_push_back(cb_rows, sm::TILE_ROWS);
+            cb_push_back(cb_scale, SCALE_BLOCKS);
+        }
+    });
+
+    cb_reserve_back(cb_ctrl, 1);
+    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ctrl))[0] = 0;
+    cb_push_back(cb_ctrl, 1);
+}
