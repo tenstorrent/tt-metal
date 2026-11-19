@@ -337,6 +337,20 @@ def _relativize_to_model_root(path_str: str, model_root: Path) -> str:
     return path_str
 
 
+def _explicit_perf_in_tree(path_str: str, model_root: Path, model_root_in_tree: Path, tt_root: Path) -> str:
+    """An explicit --perf-test, named inside THIS run's tree and relative to tt_root.
+
+    It is typed against the operator's checkout, but the run marks and profiles its own tree: left
+    absolute it escapes that tree, so stage marks went into the operator's file while the profiler
+    ran an unmarked copy. A path with no model dir in it is returned unchanged (already tt-root-relative)."""
+    if not path_str:
+        return path_str
+    in_model = _relativize_to_model_root(path_str, model_root)
+    if in_model == path_str:
+        return path_str
+    return os.path.relpath(model_root_in_tree / in_model, tt_root)
+
+
 # ---- the driver --------------------------------------------------------------
 
 
@@ -914,6 +928,7 @@ def before_loop(
     )
     # perf test path: discovery returns model-root-relative; pytest runs from tt-metal root.
     _explicit_perf, _explicit_case = _split_explicit_perf_test(config.get("perf_test"), config.get("case"))
+    _explicit_perf = _explicit_perf_in_tree(_explicit_perf, model_root, model_root_in_tree, tt_root)
     perf_rel = _explicit_perf or os.path.relpath(model_root_in_tree / pathmap["perf_test"]["path"], tt_root)
     case = _explicit_case or pathmap["perf_test"]["case"]
     # SELF-HEAL the case: the discovery agent (or a stale config) can emit a case id that selects
