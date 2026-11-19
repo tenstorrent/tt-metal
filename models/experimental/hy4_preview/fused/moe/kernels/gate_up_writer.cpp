@@ -11,9 +11,9 @@
 //    ((slot / NF) * P + p) * S + q of its partial buffer), then the counter of unit u = slot * P + p on the finisher
 //    is incremented.
 //
-// runtime args: [residue, modulus, logical_bank]
+// The core's bank and its index among the bank's gate|up cores (the residue) are its sync words.
 // compile-time args: [cb_x, cb_meta, cb_ctl, cb_part, cb_out, x_tiles, pb, banks, S, P, NF, hub_x, hub_y, status_addr,
-//                     (finisher noc x, y) * NF]
+//                     modulus, (finisher noc x, y) * NF]
 
 #include <stdint.h>
 
@@ -26,9 +26,9 @@ void kernel_main() {
 #ifdef HY4_LAUNCH_ONLY  // measurement only: what launching this program costs
     return;
 #endif
-    const uint32_t residue = get_arg_val<uint32_t>(0);
-    const uint32_t modulus = get_arg_val<uint32_t>(1);
-    const uint32_t bank = get_arg_val<uint32_t>(2);
+    invalidate_l1_cache();
+    const uint32_t residue = hy4moe::cfg(hy4moe::CFG_INDEX);
+    const uint32_t bank = hy4moe::cfg(hy4moe::CFG_BANK);
 
     constexpr uint32_t cb_x = get_compile_time_arg_val(0);
     constexpr uint32_t cb_meta = get_compile_time_arg_val(1);
@@ -44,7 +44,8 @@ void kernel_main() {
     constexpr uint32_t hub_x = get_compile_time_arg_val(11);
     constexpr uint32_t hub_y = get_compile_time_arg_val(12);
     constexpr uint32_t status_addr = get_compile_time_arg_val(13);
-    constexpr uint32_t fin_ct = 14;
+    constexpr uint32_t modulus = get_compile_time_arg_val(14);
+    constexpr uint32_t fin_ct = 15;
     constexpr uint32_t part_bytes = 2 * hy4moe::ROW_TILE_BYTES_F32;
 
     const uint32_t meta_l1 = get_write_ptr(cb_meta);

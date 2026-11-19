@@ -11,9 +11,9 @@
 // With PLAIN_TERMS = 2 a plain slot (ctl[1] = the first one) is stored as two consecutive entries (the weight as
 // two BFP4 terms, layout.py two_terms): its item is followed by the same item of the next entry.
 //
-// runtime args: [w_addr, bank_id, vc, residue, modulus, core_offset_bytes]
+// The core's constants (stream address, bank, virtual channel, index) are its sync words (moe_common.hpp CFG_*).
 // compile-time args: [cb_w, cb_ctl, cb_meta, pb, item_bytes, item_blocks, block_tiles, block_bytes, n_pk, ring_blocks,
-//                     extra_in_flight, expert_stride_bytes]
+//                     extra_in_flight, expert_stride_bytes, modulus, residue_is_index, offset_per_index]
 
 #include <stdint.h>
 
@@ -28,12 +28,16 @@ void kernel_main() {
 #ifdef HY4_LAUNCH_ONLY  // measurement only: what launching this program costs
     return;
 #endif
-    const uint32_t w_addr = get_arg_val<uint32_t>(0);
-    const uint32_t bank_id = get_arg_val<uint32_t>(1);
-    const uint32_t vc = get_arg_val<uint32_t>(2);
-    const uint32_t residue = get_arg_val<uint32_t>(3);
-    const uint32_t modulus = get_arg_val<uint32_t>(4);
-    const uint32_t core_offset = get_arg_val<uint32_t>(5);
+    constexpr uint32_t modulus = get_compile_time_arg_val(12);
+    constexpr uint32_t residue_is_index = get_compile_time_arg_val(13);  // gate|up: the core's share of the items
+    constexpr uint32_t offset_per_index = get_compile_time_arg_val(14);  // down: the core's columns in the bank
+    invalidate_l1_cache();
+    const uint32_t w_addr = hy4moe::cfg(hy4moe::CFG_W_ADDR) << 5;  // (stored >> 5)
+    const uint32_t bank_id = hy4moe::cfg(hy4moe::CFG_BANK);
+    const uint32_t vc = hy4moe::cfg(hy4moe::CFG_VC);
+    const uint32_t index = hy4moe::cfg(hy4moe::CFG_INDEX);
+    const uint32_t residue = residue_is_index ? index : 0;
+    const uint32_t core_offset = index * offset_per_index;
 
     constexpr uint32_t cb_w = get_compile_time_arg_val(0);
     constexpr uint32_t cb_ctl = get_compile_time_arg_val(1);

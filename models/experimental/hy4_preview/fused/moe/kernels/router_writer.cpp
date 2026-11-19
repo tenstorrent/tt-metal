@@ -9,8 +9,8 @@
 // With ROUTER_CANDIDATES this core also cuts its 32 experts to the 8 best of every row (score + bias) and sends the
 // lists to the hub, which then only merges.
 //
-// runtime args: [column, scores_addr, bias_addr, candidates_addr]
-// compile-time args: [cb_x, cb_ctl, cb_out, x_tiles, hub_x, hub_y]
+// This core's column is its sync word CFG_INDEX.
+// compile-time args: [cb_x, cb_ctl, cb_out, x_tiles, hub_x, hub_y, scores_addr, bias_addr, candidates_addr]
 
 #include <stdint.h>
 
@@ -23,8 +23,9 @@ void kernel_main() {
 #ifdef HY4_LAUNCH_ONLY  // measurement only: what launching this program costs
     return;
 #endif
-    const uint32_t column = get_arg_val<uint32_t>(0);
-    const uint32_t scores_addr = get_arg_val<uint32_t>(1);
+    invalidate_l1_cache();
+    const uint32_t column = hy4moe::cfg(hy4moe::CFG_INDEX);
+    constexpr uint32_t scores_addr = get_compile_time_arg_val(6);
 
     constexpr uint32_t cb_x = get_compile_time_arg_val(0);
     constexpr uint32_t cb_ctl = get_compile_time_arg_val(1);
@@ -53,8 +54,8 @@ void kernel_main() {
         // hub's table while compute ran): best first, ties to the lower id
         {
             constexpr uint32_t K = 8;
-            const uint32_t bias_addr = get_arg_val<uint32_t>(2);
-            const uint32_t cand_addr = get_arg_val<uint32_t>(3);
+            constexpr uint32_t bias_addr = get_compile_time_arg_val(7);
+            constexpr uint32_t cand_addr = get_compile_time_arg_val(8);
             const uint32_t scratch = get_write_ptr(cb_ctl);  // [8 control | 128 bias | candidates]
             noc_async_read(get_noc_addr(hub_x, hub_y, bias_addr + column * 128), scratch + 8, 128);
             noc_async_read_barrier();

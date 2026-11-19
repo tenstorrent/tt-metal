@@ -297,6 +297,8 @@ class RoutedExperts:
             ),
         )
         self.defines.append(("HY4_SYNC", f"{self.sync.buffer_address()}u"))
+        self._core_words_key = None
+        self.w_router = None
         # the hub's buffers
         self.x = hub_tensor(device, self.hub, torch.zeros(K_TILES, 2 * 16 * ROWS), ttnn.bfloat16)
         self.out = hub_tensor(device, self.hub, torch.zeros(K_TILES, 2 * 16 * ROWS), ttnn.bfloat16)
@@ -309,7 +311,6 @@ class RoutedExperts:
             self.cand = hub_tensor(
                 device, self.hub, torch.zeros(self.router_cols, ROWS * 8 * 3, dtype=torch.int32), ttnn.int32
             )
-            self.w_router = None
 
     # ------------------------------------------------------------------------------------------------------------
     def _noc(self, c):
@@ -396,55 +397,46 @@ class RoutedExperts:
             io += [self.w_router, self.scores, self.bias, self.picks, self.cand]
 
         # gate | up
-        g_list = [(c, b, j) for b in self.banks for j, c in enumerate(self.g_cores[b])]
-        g_vcs = self._vcs(g_list)
-        r_rt, w_rt, c_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-        for (c, b, j), vc in zip(g_list, g_vcs):
-            r_rt[c.x][c.y] = [w_gate_up.buffer_address(), b, vc, j, self.G, 0]
-            w_rt[c.x][c.y] = [j, self.G, b]
-            c_rt[c.x][c.y] = [(b % S) * share.piece_k, j, self.G]
+        # per-core constants go into the cores' sync words (self._write_core_words), not into runtime arguments
+        self._write_core_words(w_gate_up, w_down)
         item_blocks = share.piece_k // GATE_UP_KB
         reader_ct = [CB_W, CB_CTL, CB_META, share.pb, share.piece_bytes, item_blocks, g_block_tiles, g_block]
-        reader_ct += [packets(g_block), gr, gx, share.gate_up_stride]
+        reader_ct += [packets(g_block), gr, gx, share.gate_up_stride, self.G, 1, 0]
         writer_ct = [CB_X, CB_META, CB_CTL, CB_PART, CB_OUT, K_TILES, share.pb, BANKS, S, P, NF]
-        writer_ct += [hub_noc.x, hub_noc.y, status_addr]
+        writer_ct += [hub_noc.x, hub_noc.y, status_addr, self.G]
         for c in self.fin:
             n = self._noc(c)
             writer_ct += [n.x, n.y]
         kernels += [
-            kernel("stream_reader.cpp", g_crs, reader_ct, r_rt, reader_cfg),
-            kernel("gate_up_writer.cpp", g_crs, writer_ct, w_rt, writer_cfg),
+            kernel("stream_reader.cpp", g_crs, reader_ct, [], reader_cfg),
+            kernel("gate_up_writer.cpp", g_crs, writer_ct, [], writer_cfg),
             kernel(
-                "gate_up_compute.cpp", g_crs, [CB_X, CB_W, CB_OUT, K_TILES, GATE_UP_KB, item_blocks, share.pb], c_rt, compute_cfg
+                "gate_up_compute.cpp",
+                g_crs,
+                [CB_X, CB_W, CB_OUT, K_TILES, GATE_UP_KB, item_blocks, share.pb, S, share.piece_k, self.G],
+                [],
+                compute_cfg,
             ),
         ]
 
         # finishers
-        f_rt = ttnn.RuntimeArgs()
-        for f, c in enumerate(self.fin):
-            f_rt[c.x][c.y] = [f]
         fin_ct = [CB_META, CB_PART, CB_SC, CB_OUT, CB_ACT, S, P, NF] + mc + [hub_noc.x, hub_noc.y, status_addr]
         fin_ct += [SL, ring_slots]
         fin_cc = [CB_PART, CB_SC, CB_OUT, S, f32_bits(10.0), f32_bits(-10.0), f32_bits(-3.0e38), P, NF]
         fin_cc += [f32_bits(self.bias_correction[0]), f32_bits(self.bias_correction[1])]
         kernels += [
-            kernel("finish_writer.cpp", f_crs, fin_ct, f_rt, writer_cfg),
-            kernel("finish_compute.cpp", f_crs, fin_cc, f_rt, compute_cfg),
+            kernel("finish_writer.cpp", f_crs, fin_ct, [], writer_cfg),
+            kernel("finish_compute.cpp", f_crs, fin_cc, [], compute_cfg),
         ]
 
         # down
-        d_list = [(c, b, d) for b in self.banks for d, c in enumerate(self.d_cores[b])]
-        d_vcs = self._vcs(d_list)
-        r_rt, w_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-        for (c, b, d), vc in zip(d_list, d_vcs):
-            r_rt[c.x][c.y] = [w_down.buffer_address(), b, vc, 0, 1, d * self.down_block]
-            w_rt[c.x][c.y] = [b * COLS_PER_BANK + d * self.cols, out_addr, status_addr]
         reader_ct = [CB_W, CB_CTL, CB_META, 1, self.down_block, 1, d_block_tiles, self.down_block]
-        reader_ct += [packets(self.down_block), dr, dx, share.down_stride]
+        reader_ct += [packets(self.down_block), dr, dx, share.down_stride, 1, 0, self.down_block]
         writer_ct = [CB_META, CB_CTL, CB_ACT, CB_OUT, P, self.cols, hub_noc.x, hub_noc.y, NF]
+        writer_ct += [out_addr, status_addr, COLS_PER_BANK]
         kernels += [
-            kernel("stream_reader.cpp", d_crs, reader_ct, r_rt, reader_cfg),
-            kernel("down_writer.cpp", d_crs, writer_ct, w_rt, writer_cfg),
+            kernel("stream_reader.cpp", d_crs, reader_ct, [], reader_cfg),
+            kernel("down_writer.cpp", d_crs, writer_ct, [], writer_cfg),
             kernel("down_compute.cpp", d_crs, [CB_ACT, CB_W, CB_OUT, P, self.cols, NF, SL], [], compute_cfg),
         ]
         program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
@@ -473,21 +465,17 @@ class RoutedExperts:
         hub_ct = [CB_X, CB_META, K_TILES * ROW_TILE] + mc
         hub_ct += [len(self.r_cores), self.num_experts, 8, round(2.827 * 65536)]
         hub_ct += [self.expert_base, self.expert_count, self.n_plain, self.plain_id0]
-        r_rt, w_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-        for c, core in enumerate(self.r_cores):
-            r_rt[core.x][core.y] = [self.w_router.buffer_address(), c % BANKS, c & 0x3, 0, 1, 0]
-            w_rt[core.x][core.y] = [c, self.scores.buffer_address(), self.bias.buffer_address(), self.cand.buffer_address()]
         item = K_TILES * bf16_tile
-        reader_ct = [CB_W, CB_CTL, CB_META, 1, item, K_TILES // kb, kb, kb * bf16_tile, 1, 4, 2, 0]
+        reader_ct = [CB_W, CB_CTL, CB_META, 1, item, K_TILES // kb, kb, kb * bf16_tile, 1, 4, 2, 0, 1, 0, 0]
+        router_ct = [CB_X, CB_CTL, CB_OUT, K_TILES, hub_noc.x, hub_noc.y]
+        router_ct += [self.scores.buffer_address(), self.bias.buffer_address(), self.cand.buffer_address()]
         hifi4 = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
         )
         return [
             kernel("hub_router.cpp", h_crs, hub_ct, hub_rt, writer_cfg, defines=rdef),
-            kernel("stream_reader.cpp", r_crs, reader_ct, r_rt, reader_cfg, defines=[("STREAM_FIXED", "1")]),
-            kernel(
-                "router_writer.cpp", r_crs, [CB_X, CB_CTL, CB_OUT, K_TILES, hub_noc.x, hub_noc.y], w_rt, writer_cfg, rdef
-            ),
+            kernel("stream_reader.cpp", r_crs, reader_ct, [], reader_cfg, defines=[("STREAM_FIXED", "1")]),
+            kernel("router_writer.cpp", r_crs, router_ct, [], writer_cfg, rdef),
             kernel("router_compute.cpp", r_crs, [CB_X, CB_W, CB_OUT, K_TILES, kb], [], hifi4),
         ]
 
@@ -550,13 +538,43 @@ class RoutedExperts:
             ttnn.generic_op(io, program)
         return self.out
 
+    def _core_words(self, w_gate_up, w_down):
+        """[cores, 16] sync words: 0..7 the hand-over words (zero), 8.. each core's constants (moe_common.hpp CFG_*):
+        its DRAM bank, its index in its role, the virtual channel of its DRAM reads, its weight stream's address."""
+        gx = self.placement.grid[0]
+        words = torch.zeros(self.placement.grid[0] * self.placement.grid[1], 16, dtype=torch.int64)
+
+        def put(core, bank, index, vc, addr):
+            assert addr % 32 == 0 and addr >> 5 < 1 << 31, hex(addr)  # stored >> 5: it stays a positive int32
+            words[core.y * gx + core.x, 8:12] = torch.tensor([bank, index, vc, addr >> 5])
+
+        g_list = [(c, b, j) for b in self.banks for j, c in enumerate(self.g_cores[b])]
+        for (c, b, j), vc in zip(g_list, self._vcs(g_list)):
+            put(c, b, j, vc, w_gate_up.buffer_address())
+        d_list = [(c, b, d) for b in self.banks for d, c in enumerate(self.d_cores[b])]
+        for (c, b, d), vc in zip(d_list, self._vcs(d_list)):
+            put(c, b, d, vc, w_down.buffer_address())
+        for f, c in enumerate(self.fin):
+            put(c, 0, f, 0, 0)
+        for col, c in enumerate(self.r_cores):
+            put(c, col % BANKS, col, col & 0x3, self.w_router.buffer_address() if self.w_router is not None else 0)
+        return words
+
+    def _write_core_words(self, w_gate_up, w_down):
+        """Host -> every core's sync words, when the streams (their addresses) changed. Also clears the hand-over
+        words."""
+        key = (w_gate_up.buffer_address(), w_down.buffer_address(), self.w_router.buffer_address() if self.router and self.w_router is not None else 0)
+        if key != self._core_words_key:
+            words = self._core_words(w_gate_up, w_down)
+            ttnn.copy_host_to_device_tensor(
+                ttnn.from_torch(words.to(torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), self.sync
+            )
+            self._core_words_key = key
+
     def reset_sync(self):
         """Clear the hand-over words on every core: after a run that reported a timeout a late hand-over may have
         left one set."""
-        zeros = torch.zeros(self.placement.grid[0] * self.placement.grid[1], 16, dtype=torch.int32)
-        ttnn.copy_host_to_device_tensor(
-            ttnn.from_torch(zeros, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), self.sync
-        )
+        self._core_words_key = None  # the next descriptor() writes the cores' words again, hand-over words zero
 
     def prepare(self, w_gate_up, w_down):
         """Compile the program and check its buffers without running it."""

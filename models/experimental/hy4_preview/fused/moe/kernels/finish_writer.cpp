@@ -14,7 +14,7 @@
 //    then this finisher's delivery counter in the meta page is incremented by the tile count, by multicast: the
 //    down cores start on slot f + n * NF when it reached (n + 1) * P.
 //
-// runtime args: [f]
+// This core's finisher index f is its sync word CFG_INDEX.
 // compile-time args: [cb_meta, cb_part, cb_sc, cb_act_out, cb_act, S, P, NF, mc_x0, mc_y0, mc_x1, mc_y1, mc_dests,
 //                     hub_x, hub_y, status_addr, SL, ring_slots]
 
@@ -29,7 +29,8 @@ void kernel_main() {
 #ifdef HY4_LAUNCH_ONLY  // measurement only: what launching this program costs
     return;
 #endif
-    const uint32_t f = get_arg_val<uint32_t>(0);
+    invalidate_l1_cache();
+    const uint32_t f = hy4moe::cfg(hy4moe::CFG_INDEX);
 
     constexpr uint32_t cb_meta = get_compile_time_arg_val(0);
     constexpr uint32_t cb_part = get_compile_time_arg_val(1);

@@ -198,7 +198,7 @@ def test_routed_gain(device, share):
             check(f"gain {share} correction {correction[0]:.5f}/{correction[1]:.5f}, {label}", golden, out, 0.999)
 
 
-@pytest.mark.parametrize("stage", ["gate", "up", "silu", "act", "gate_w1", "gate_x4", "gate_x4_w1"])
+@pytest.mark.parametrize("stage", ["gate", "up", "silu", "act", "gate_w1", "gate_x4", "gate_x4_w1", "gate_sparse", "gate_dense16"])
 def test_stage_accuracy(device, stage):
     """Where the device's arithmetic differs from exact arithmetic on the same BFP4 weights (tp32, one expert, row
     weights 1): the down weights are the identity on the chip's 64 intermediate channels, so output columns 0..63
@@ -222,6 +222,14 @@ def test_stage_accuracy(device, stage):
     x = torch.randn(L.ROWS, L.HIDDEN, generator=g).to(torch.bfloat16).float()
     if "x4" in probe:
         x = round_bits(x, 4)
+    if "sparse" in probe:  # one non-zero x per 16 columns: every MVMUL row sums a single product
+        keep = torch.zeros(L.HIDDEN)
+        keep[::16] = 1
+        x = x * keep * 4
+    if "dense16" in probe:  # x non-zero only in the first K tile: 2 MVMULs per output, 16 products each
+        keep = torch.zeros(L.HIDDEN)
+        keep[:32] = 1
+        x = x * keep * 8
     stage_name = "_".join([stage] + probe)
     ids, w = [2], torch.ones(L.ROWS, 1)
     op.set_inputs(x, ids, w)

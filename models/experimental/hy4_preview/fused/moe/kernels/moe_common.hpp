@@ -40,8 +40,15 @@ constexpr uint32_t SEM_LOCAL = 1;   // BRISC -> NCRISC of the same core: the con
 constexpr uint32_t SEM_X = 2;       // hub -> every core: x is in place (the router cores start on it)
 constexpr uint32_t SEM_SCORES = 3;  // router cores -> hub: score tiles delivered
 constexpr uint32_t SEM_OUT = 4;     // down cores -> the core that holds the output buffer: output tiles written
+// Words 8.. of the same buffer are the core's constants, written by the host (program.py): they are not runtime
+// arguments, because arguments that differ from core to core are dispatched core by core at every launch.
+constexpr uint32_t CFG_BANK = 8;    // the core's DRAM bank
+constexpr uint32_t CFG_INDEX = 9;   // its index among its role's cores of that bank (gate|up, down), or among its role
+constexpr uint32_t CFG_VC = 10;     // the NOC0 virtual channel of its DRAM reads
+constexpr uint32_t CFG_W_ADDR = 11; // the address of its weight stream in the bank, >> 5
 #ifdef HY4_SYNC
 constexpr uint32_t sem(uint32_t i) { return HY4_SYNC + 4 * i; }
+inline uint32_t cfg(uint32_t i) { return *reinterpret_cast<volatile uint32_t*>(HY4_SYNC + 4 * i); }
 #endif
 
 constexpr uint32_t MAX_SLOTS = 80;   // 64 routed (8 rows x 8 picks) and up to 16 plain slots

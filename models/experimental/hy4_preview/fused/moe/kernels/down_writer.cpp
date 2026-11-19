@@ -12,8 +12,8 @@
 //    buffer in the hub's L1; then the hub's semaphore SEM_OUT is incremented. With an empty union the tiles are
 //    zeros.
 //
-// runtime args: [col0, out_addr, status_addr]
-// compile-time args: [cb_meta, cb_ctl, cb_act, cb_out, P, cols, hub_x, hub_y, NF]
+// The core's bank and index are its sync words (moe_common.hpp CFG_*).
+// compile-time args: [cb_meta, cb_ctl, cb_act, cb_out, P, cols, hub_x, hub_y, NF, out_addr, status_addr, cols_per_bank]
 
 #include <stdint.h>
 
@@ -26,9 +26,13 @@ void kernel_main() {
 #ifdef HY4_LAUNCH_ONLY  // measurement only: what launching this program costs
     return;
 #endif
-    const uint32_t col0 = get_arg_val<uint32_t>(0);
-    const uint32_t out_addr = get_arg_val<uint32_t>(1);
-    const uint32_t status_addr = get_arg_val<uint32_t>(2);
+    constexpr uint32_t out_addr = get_compile_time_arg_val(9);
+    constexpr uint32_t status_addr = get_compile_time_arg_val(10);
+    constexpr uint32_t cols_per_bank = get_compile_time_arg_val(11);
+    invalidate_l1_cache();
+    // this core's first output tile: its bank's columns, then its index among the bank's down cores
+    const uint32_t col0 = hy4moe::cfg(hy4moe::CFG_BANK) * cols_per_bank +
+                          hy4moe::cfg(hy4moe::CFG_INDEX) * get_compile_time_arg_val(5);
 
     constexpr uint32_t cb_meta = get_compile_time_arg_val(0);
     constexpr uint32_t cb_ctl = get_compile_time_arg_val(1);
