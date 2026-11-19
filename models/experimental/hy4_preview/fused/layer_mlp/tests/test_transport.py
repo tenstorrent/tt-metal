@@ -48,8 +48,10 @@ RUNGS = {
     "pair_col": [(0, 0), (1, 0)],
     "row": [(0, c) for c in range(4)],
     "col": [(r, 0) for r in range(8)],
+    "galaxy_small": None,  # one packet per multicast branch: 4096 B on 2 reduce cores
     "galaxy": None,
 }
+SMALL = {"galaxy_small": (4096, 2)}  # rung -> (payload bytes, reduce cores)
 
 
 def site_cores():
@@ -79,23 +81,24 @@ class Setup:
     def __init__(self, mesh_device, rung, timing=False, wait_limit=30_000_000):
         self.mesh = mesh_device
         self.topo = tp.Topology(tuple(mesh_device.shape), (0, 0), RUNGS[rung])
+        self.payload, parts = SMALL.get(rung, (PAYLOAD, len(REDUCE)))
         self.t = tp.Transport(
-            mesh_device, self.topo, HUB, SENDER, REDUCE, PAYLOAD, root_reduce_cores=ROOT_REDUCE, timing=timing,
-            wait_limit=wait_limit,
+            mesh_device, self.topo, HUB, SENDER, REDUCE[:parts], self.payload, root_reduce_cores=ROOT_REDUCE[:parts],
+            timing=timing, wait_limit=wait_limit,
         )
-        self.source = tp.core_buffer(mesh_device, [HUB], PAYLOAD)
-        self.partial = tp.core_buffer(mesh_device, [HUB], PAYLOAD)
+        self.source = tp.core_buffer(mesh_device, [HUB], self.payload)
+        self.partial = tp.core_buffer(mesh_device, [HUB], self.payload)
         sites = site_cores()
-        per = len(sites) // len(REDUCE)
-        self.f = tp.core_buffer(mesh_device, site_set(), PAYLOAD // len(sites))
-        self.targets = [sites[k * per : (k + 1) * per] for k in range(len(REDUCE))]
+        per = len(sites) // parts
+        self.f = tp.core_buffer(mesh_device, site_set(), self.payload // len(sites), width=self.payload // len(sites) // 2)
+        self.targets = [sites[k * per : (k + 1) * per] for k in range(parts)]
         self.io, self.desc = self.t.xfer_program(self.source, self.partial, self.targets, tp.address(self.f))
         self.chips = mesh_device.get_num_devices()
 
     def set(self, seed):
         g = torch.Generator().manual_seed(seed)
-        x = (torch.randn(PAYLOAD // 512, 256, generator=g) * 3).to(torch.bfloat16).float()
-        partial = torch.randint(-3, 4, (self.chips, PAYLOAD // 512, 256), generator=g).float()
+        x = (torch.randn(self.payload // 512, 256, generator=g) * 3).to(torch.bfloat16).float()
+        partial = torch.randint(-3, 4, (self.chips, self.payload // 512, 256), generator=g).float()
         write_per_chip(self.mesh, self.source, x[None].repeat(self.chips, 1, 1))
         write_per_chip(self.mesh, self.partial, partial)
         ttnn.synchronize_device(self.mesh)
