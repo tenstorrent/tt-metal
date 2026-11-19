@@ -46,7 +46,22 @@ def random_routing(experts, U, seed=0):
     return ids, w
 
 
+def error_map(name, ref, dev):
+    """Where the error sits: relative rms error per row and per 32-column tile (the worst tiles by index)."""
+    rms = ref.double().pow(2).mean().sqrt().item()
+    err = (dev.double() - ref.double()).pow(2)
+    rows = (err.mean(dim=1).sqrt() / rms).tolist()
+    tiles = err.reshape(err.shape[0], -1, 32).mean(dim=(0, 2)).sqrt() / rms
+    worst = torch.argsort(tiles, descending=True)[:8].tolist()
+    logger.info(
+        f"HY4_MK5 {name}: relative rms error per row {[round(v, 3) for v in rows]}; median per tile "
+        f"{tiles.median().item():.3f}; worst tiles {[(t, round(tiles[t].item(), 3)) for t in worst]}"
+    )
+
+
 def check(name, ref, dev, threshold):
+    if ref.shape[-1] % 32 == 0 and ref.dim() == 2:
+        error_map(name, ref, dev)
     score = pcc(ref, dev)
     err = (ref - dev).abs().max().item()
     gain = (ref.double() * dev.double()).sum().item() / (ref.double() ** 2).sum().item()
