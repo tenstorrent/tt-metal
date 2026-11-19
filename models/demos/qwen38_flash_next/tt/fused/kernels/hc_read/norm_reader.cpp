@@ -8,9 +8,16 @@
 //
 // It also reads its tpc rows of W_di (ndi tiles each, contiguous pages) for the di partial, overlapped with the norm.
 //
-// Named compile-time args: tpc, cps, ndi, cb_x, cb_w, cb_scaler, cb_gather, cb_rin, cb_wdi, sem_gather, sem_r.
-// Compile-time args: TensorAccessorArgs of residual, norm scale, W_di, chained from 0.
-// Runtime args: 0 residual addr, 1 norm-scale addr, 2 first tile, 3 is reducer, 4 W_di addr.
+// fuse_write (Task 113, the boundary's write stage): the residual tiles go to cb_res instead of cb_x, with the block
+// output's tiles of the same hidden columns (cb_block) and the write's gains tile with the worker's stream column
+// copied into column 0 (cb_gain, as tt/fused/kernels/hc_write/reader.cpp); the compute makes h' = h + 2 g y into cb_x.
+//
+// Named compile-time args: tpc, cps, ndi, cb_x, cb_w, cb_scaler, cb_gather, cb_rin, cb_wdi, sem_gather, sem_r,
+// fuse_write, cb_res, cb_block, cb_gain.
+// Compile-time args: TensorAccessorArgs of residual, norm scale, W_di, block output, gains, chained from 0 (without
+// fuse_write the last two are placeholders, never read).
+// Runtime args: 0 residual addr, 1 norm-scale addr, 2 first tile, 3 is reducer, 4 W_di addr; fuse_write: 5 block
+// output addr, 6 gains addr, 7 the worker's stream, 8 its first hidden column (tile).
 
 #include <cstdint>
 
@@ -43,21 +50,58 @@ void kernel_main() {
     const auto w = TensorAccessor(w_args, w_addr);
     constexpr auto wdi_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
     const auto wdi = TensorAccessor(wdi_args, wdi_addr);
+    constexpr auto y_args = TensorAccessorArgs<wdi_args.next_compile_time_args_offset()>();
+    constexpr auto g_args = TensorAccessorArgs<y_args.next_compile_time_args_offset()>();
+    constexpr bool fuse_write = get_named_compile_time_arg_val("fuse_write") != 0;
+    constexpr uint32_t cb_res = get_named_compile_time_arg_val("cb_res");
+    constexpr uint32_t cb_block = get_named_compile_time_arg_val("cb_block");
+    constexpr uint32_t cb_gain = get_named_compile_time_arg_val("cb_gain");
+    constexpr uint32_t tile_row_words = 16;  // bf16 words in one row of a 16x16 face
+    constexpr uint32_t face_words = 256;     // bf16 words in a 16x16 face
 
     dataflow_kernel_lib::prepare_reduce_scaler<cb_scaler, ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW>(1.0f);
 
-    const uint32_t x_bytes = get_tile_size(cb_x);
+    // The residual's tiles: the norm's input itself (cb_x), or with fuse_write the write's (cb_res; the compute
+    // produces cb_x from them).
+    constexpr uint32_t cb_h = fuse_write ? cb_res : cb_x;
+    const uint32_t x_bytes = get_tile_size(cb_h);
     const uint32_t w_bytes = get_tile_size(cb_w);
-    cb_reserve_back(cb_x, tpc);
+    cb_reserve_back(cb_h, tpc);
     cb_reserve_back(cb_w, tpc);
-    const uint32_t x_l1 = get_write_ptr(cb_x);
+    const uint32_t x_l1 = get_write_ptr(cb_h);
     const uint32_t w_l1 = get_write_ptr(cb_w);
     for (uint32_t i = 0; i < tpc; ++i) {
         noc_async_read_page(first + i, h, x_l1 + i * x_bytes);
         noc_async_read_page(first + i, w, w_l1 + i * w_bytes);
     }
-    noc_async_read_barrier();
-    cb_push_back(cb_x, tpc);
+    if constexpr (fuse_write) {
+        const auto y = TensorAccessor(y_args, get_arg_val<uint32_t>(5));
+        const auto g = TensorAccessor(g_args, get_arg_val<uint32_t>(6));
+        const uint32_t stream = get_arg_val<uint32_t>(7);
+        const uint32_t column = get_arg_val<uint32_t>(8);
+        const uint32_t y_bytes = get_tile_size(cb_block);
+        cb_reserve_back(cb_block, tpc);
+        cb_reserve_back(cb_gain, 1);
+        const uint32_t y_l1 = get_write_ptr(cb_block);
+        const uint32_t g_l1 = get_write_ptr(cb_gain);
+        for (uint32_t i = 0; i < tpc; ++i) {
+            noc_async_read_page(column + i, y, y_l1 + i * y_bytes);
+        }
+        noc_async_read_page(0, g, g_l1);
+        noc_async_read_barrier();
+        // Column `stream` of the gains tile into column 0 of every row; the compute broadcasts column 0 along the
+        // rows. The gains live in columns 0..streams-1 (< 16): face 0 for rows 0-15, face 2 for rows 16-31.
+        volatile tt_l1_ptr uint16_t* words = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(g_l1);
+        for (uint32_t r = 0; r < 32; ++r) {
+            const uint32_t row_start = (r >> 4) * 2 * face_words + (r & 15) * tile_row_words;
+            words[row_start] = words[row_start + stream];
+        }
+        cb_push_back(cb_block, tpc);
+        cb_push_back(cb_gain, 1);
+    } else {
+        noc_async_read_barrier();
+    }
+    cb_push_back(cb_h, tpc);
     cb_push_back(cb_w, tpc);
 
     // W_di rows first..first+tpc-1: pages first*ndi .. (first+tpc)*ndi - 1 (row-major tiles). Issued now, waited for
