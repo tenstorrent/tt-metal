@@ -40,6 +40,8 @@ constexpr uint32_t stream_depth = get_compile_time_arg_val(8);
 constexpr uint32_t k_capacity_blocks = get_compile_time_arg_val(9);  // key blocks cb_k holds
 // Measurement only: push the key pages without reading them from DRAM.
 constexpr bool skip_key_reads = (get_compile_time_arg_val(6) & 1) != 0;
+// Measurement only: return at once (the launch floor of the program).
+constexpr bool return_at_once = (get_compile_time_arg_val(6) & 4) != 0;
 
 // Page `page` of an interleaved DRAM tensor at `base`.
 FORCE_INLINE uint64_t interleaved_page(uint32_t base, uint32_t page, uint32_t page_bytes) {
@@ -51,6 +53,9 @@ FORCE_INLINE uint32_t min_u32(uint32_t a, uint32_t b) { return a < b ? a : b; }
 }  // namespace
 
 void kernel_main() {
+    if constexpr (return_at_once) {
+        return;
+    }
     const uint32_t key_addr = get_arg_val<uint32_t>(0);
     const uint32_t bank = get_arg_val<uint32_t>(1);
     const uint32_t slot_offset = get_arg_val<uint32_t>(2);  // bytes from the buffer address to this slot, in a bank

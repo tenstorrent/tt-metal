@@ -40,6 +40,8 @@ constexpr bool scores_only = get_compile_time_arg_val(1) != 0;     // stop after
 constexpr uint32_t score_tiles_max = get_compile_time_arg_val(2);  // score tiles of a whole bank stream
 // Measurement only: consume the keys and push score tiles without computing them.
 constexpr bool skip_scoring = (get_compile_time_arg_val(3) & 2) != 0;
+// Measurement only: return at once (the launch floor of the program).
+constexpr bool return_at_once = (get_compile_time_arg_val(3) & 4) != 0;
 constexpr uint32_t K = topk;
 constexpr uint32_t blocks_per_tile = 32;
 constexpr uint32_t survivor_slot = 0;
@@ -177,6 +179,9 @@ FORCE_INLINE void settle_next_program() {
 }  // namespace
 
 void kernel_main() {
+    if constexpr (return_at_once) {
+        return;
+    }
     const uint32_t first_chunk = get_arg_val<uint32_t>(0);  // this bank's first chunk id in the user's stamps
     const uint32_t num_receives = get_arg_val<uint32_t>(1);  // tree levels at which a partner's survivor lands here
     const bool sends = get_arg_val<uint32_t>(2) != 0;        // not a root: the survivor leaves for a partner

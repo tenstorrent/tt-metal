@@ -129,7 +129,9 @@ class ScanConfig:
     # (user, bank), one rectangle per user (cheaper to launch for one user); "bank_rows": an earlier row heuristic
     placement: str = "rows"
     selectors: str = "l1"  # head-sum selector tiles: "l1" resident, rewritten in place | "dram": read from a tensor
-    ablate: int = 0  # measurement only: 1 = no key reads from DRAM, 2 = no scoring arithmetic (results are garbage)
+    # measurement only (results are garbage): 1 = no key reads from DRAM, 2 = no scoring arithmetic, 4 = every
+    # kernel returns at once (the program's launch floor), 8 = with 4: the program carries no semaphores
+    ablate: int = 0
 
     def __post_init__(self):
         assert self.mode in ("scores", "local", "tree"), self.mode
@@ -483,7 +485,7 @@ class Scan:
             ttnn.KernelDescriptor(
                 kernel_source=f"{KERNELS}/scan_writer.cpp",
                 core_ranges=cores,
-                compile_time_args=[scores_only, cfg.score_tiles, semaphore_base],
+                compile_time_args=[scores_only, cfg.score_tiles, semaphore_base, cfg.ablate],
                 runtime_args=writer_rt,
                 config=ttnn.WriterConfigDescriptor(),
                 compiler_include_paths=[str(KERNEL_DIR)],
@@ -499,7 +501,7 @@ class Scan:
         ]
         desc.kernels = list(desc.kernels) + kernels
         desc.cbs = list(desc.cbs) + cbs
-        desc.semaphores = list(desc.semaphores) + semaphores
+        desc.semaphores = list(desc.semaphores) + ([] if cfg.ablate & 8 else semaphores)
         return desc
 
     def descriptor(self):
