@@ -499,7 +499,8 @@ void bind_moe_compute_utils(nb::module_& mod) {
         W2 as GGUF records for moe_compute's expert rows path (``w2_gguf_dtype``). ``w2`` is a list of L * E host
         GGUF tensors (``ttnn.experimental.from_gguf``) of one GGUF dtype, (layer, expert) order, each
         ``[intermediate_size, hidden_size]``. Returns them on ``mesh_device``, the records of each ring position's
-        W2 output tiles in its DRAM bank; only bits move.
+        W2 output tiles in its DRAM bank; only bits move. ``b2``: the bias (moe_compute's ``has_bias``), L * E rows of
+        ``hidden_size`` values on the host.
         )doc",
         &ttnn::experimental::prepare_w2_gguf_tensor_for_moe_compute,
         nb::arg("mesh_device"),
@@ -508,7 +509,8 @@ void bind_moe_compute_utils(nb::module_& mod) {
         nb::arg("L"),
         nb::arg("E"),
         nb::arg("hidden_size"),
-        nb::arg("intermediate_size"));
+        nb::arg("intermediate_size"),
+        nb::arg("b2") = nb::none());
 
     ttnn::bind_function<"prepare_w0_w1_gguf_tensor_for_moe_compute", "ttnn.experimental.">(
         mod,
@@ -516,7 +518,8 @@ void bind_moe_compute_utils(nb::module_& mod) {
         W0/W1 as GGUF records for moe_compute's expert rows path (``w0_w1_gguf_dtype``). ``w0`` and ``w1`` are lists
         of L * E host GGUF tensors (``ttnn.experimental.from_gguf``) of one GGUF dtype, (layer, expert) order, each
         ``[hidden_size, intermediate_size]``. Returns them on ``mesh_device``, the records of each ring position's W0
-        and W1 column tiles in its DRAM bank; only bits move.
+        and W1 column tiles in its DRAM bank; only bits move. ``b0``, ``b1``: the biases (moe_compute's ``has_bias``),
+        L * E rows of ``intermediate_size`` values each on the host.
         )doc",
         &ttnn::experimental::prepare_w0_w1_gguf_tensor_for_moe_compute,
         nb::arg("mesh_device"),
@@ -526,7 +529,9 @@ void bind_moe_compute_utils(nb::module_& mod) {
         nb::arg("L"),
         nb::arg("E"),
         nb::arg("hidden_size"),
-        nb::arg("intermediate_size"));
+        nb::arg("intermediate_size"),
+        nb::arg("b0") = nb::none(),
+        nb::arg("b1") = nb::none());
 
     ttnn::bind_function<"prepare_w0_w1_tensor_with_bias", "ttnn.experimental.">(
         mod,

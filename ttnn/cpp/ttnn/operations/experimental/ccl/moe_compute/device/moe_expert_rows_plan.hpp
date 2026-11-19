@@ -229,6 +229,8 @@ struct GgufRecordLayout {
     uint32_t ring_pages = 0;        // pages of the reader's page CB
     uint32_t unit = 1;              // one-page records per unit of reads
     uint32_t in_flight = 1;         // units (one-page records) or records in flight from DRAM
+    uint32_t bias_offset = 0;       // with a bias: its bf16 tiles (one per N tile, row 0) from here in a slice; else 0
+    uint32_t bias_slots = 0;        // with a bias: group slots of the reader's bias CB (the most groups of a position)
     uint32_t slice_bytes = 0;       // per (layer, expert) in a bank
 };
 
@@ -244,11 +246,21 @@ std::optional<std::string> gguf_w0_w1_refusal(
     tt::tt_metal::DataType dtype, uint32_t hidden_tiles, uint32_t intermediate_tiles, bool has_bias);
 
 GgufRecordLayout gguf_w2_layout(
-    tt::tt_metal::DataType dtype, uint32_t hidden_tiles, uint32_t intermediate_tiles, uint32_t num_shards);
+    tt::tt_metal::DataType dtype,
+    uint32_t hidden_tiles,
+    uint32_t intermediate_tiles,
+    uint32_t num_shards,
+    bool has_bias = false);
 GgufRecordLayout gguf_w0_w1_layout(
-    tt::tt_metal::DataType dtype, uint32_t hidden_tiles, uint32_t intermediate_tiles, uint32_t num_shards);
+    tt::tt_metal::DataType dtype,
+    uint32_t hidden_tiles,
+    uint32_t intermediate_tiles,
+    uint32_t num_shards,
+    bool has_bias = false);
 
-// CB bytes per core of a GGUF weight reader: its page CB, and the staging slots of a staged record.
+// CB bytes per core of a GGUF weight reader: its page CB, the staging slots of a staged record, and with a bias its
+// bias CB.
+constexpr uint32_t kGgufBiasTileBytes = 2048;  // a bf16 tile
 uint32_t gguf_cb_bytes(const GgufRecordLayout& layout);
 
 // W0/W1 as GGUF records: one full-width slot of a column group's fp32 sums, before the activation.

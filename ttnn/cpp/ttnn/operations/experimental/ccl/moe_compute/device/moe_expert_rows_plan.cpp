@@ -675,14 +675,11 @@ namespace {
 
 // Why the expert rows path cannot take a weight of K = k_tiles tiles (`what`) as GGUF records of `dtype`, or nullopt.
 std::optional<std::string> gguf_refusal(
-    std::string_view what, tt::tt_metal::DataType dtype, uint32_t k_tiles, uint32_t n_tiles, bool has_bias) {
+    std::string_view what, tt::tt_metal::DataType dtype, uint32_t k_tiles, uint32_t n_tiles) {
     // TQ2_0's decode matmul is a kernel of its own, not the per-tile weight pipeline the expert rows kernels share;
     // the expanded layouts are not taken yet
     if (dtype == tt::tt_metal::DataType::GGUF_TQ2_0 || tt::tt_metal::experimental::is_gguf_expanded(dtype)) {
         return fmt::format("{} as GGUF records does not take {}", what, dtype);
-    }
-    if (has_bias) {
-        return fmt::format("{} as GGUF records takes no bias", what);
     }
     const tt::tt_metal::experimental::GgufTraits& f = tt::tt_metal::experimental::gguf_traits(dtype);
     if (k_tiles % f.group_tiles != 0 || (k_tiles * 32) % f.block_elems != 0) {
@@ -695,8 +692,9 @@ std::optional<std::string> gguf_refusal(
     return std::nullopt;
 }
 
-// Records of K = k_tiles tiles, at most most_tiles N tiles per ring position.
-GgufRecordLayout gguf_layout(tt::tt_metal::DataType dtype, uint32_t k_tiles, uint32_t most_tiles) {
+// Records of K = k_tiles tiles, at most most_tiles N tiles per ring position; with a bias, a bf16 tile per N tile after
+// them.
+GgufRecordLayout gguf_layout(tt::tt_metal::DataType dtype, uint32_t k_tiles, uint32_t most_tiles, bool has_bias) {
     const tt::tt_metal::experimental::GgufTraits& f = tt::tt_metal::experimental::gguf_traits(dtype);
     GgufRecordLayout layout;
     layout.dtype = dtype;
@@ -720,7 +718,13 @@ GgufRecordLayout gguf_layout(tt::tt_metal::DataType dtype, uint32_t k_tiles, uin
         layout.in_flight = 1;
         layout.ring_pages = 2 * layout.pages_per_record;
     }
-    layout.slice_bytes = tt::round_up(most_tiles * layout.k_groups * layout.record_stride, kGgufRowBytes);
+    const uint32_t record_bytes = most_tiles * layout.k_groups * layout.record_stride;
+    if (has_bias) {
+        layout.bias_offset = tt::round_up(record_bytes, kGgufRecordAlignment);
+        layout.bias_slots = tt::div_up(most_tiles, expert_rows::group_tiles);
+    }
+    layout.slice_bytes =
+        tt::round_up(has_bias ? layout.bias_offset + most_tiles * kGgufBiasTileBytes : record_bytes, kGgufRowBytes);
     return layout;
 }
 
@@ -728,37 +732,48 @@ GgufRecordLayout gguf_layout(tt::tt_metal::DataType dtype, uint32_t k_tiles, uin
 
 std::optional<std::string> gguf_w2_refusal(
     tt::tt_metal::DataType dtype, uint32_t hidden_tiles, uint32_t intermediate_tiles, bool has_bias) {
-    return gguf_refusal("W2", dtype, intermediate_tiles, hidden_tiles, has_bias);
+    (void)has_bias;  // a bias is taken: GgufRecordLayout::bias_offset
+    return gguf_refusal("W2", dtype, intermediate_tiles, hidden_tiles);
 }
 
 std::optional<std::string> gguf_w0_w1_refusal(
     tt::tt_metal::DataType dtype, uint32_t hidden_tiles, uint32_t intermediate_tiles, bool has_bias) {
-    return gguf_refusal("W0/W1", dtype, hidden_tiles, intermediate_tiles, has_bias);
+    (void)has_bias;
+    return gguf_refusal("W0/W1", dtype, hidden_tiles, intermediate_tiles);
 }
 
 GgufRecordLayout gguf_w2_layout(
-    tt::tt_metal::DataType dtype, uint32_t hidden_tiles, uint32_t intermediate_tiles, uint32_t num_shards) {
+    tt::tt_metal::DataType dtype,
+    uint32_t hidden_tiles,
+    uint32_t intermediate_tiles,
+    uint32_t num_shards,
+    bool has_bias) {
     uint32_t most_tiles = 0;
     for (const ShardLayout& shard : shard_layouts(hidden_tiles, intermediate_tiles, false, num_shards)) {
         most_tiles = std::max(most_tiles, shard.output_tiles);
     }
-    return gguf_layout(dtype, intermediate_tiles, most_tiles);
+    return gguf_layout(dtype, intermediate_tiles, most_tiles, has_bias);
 }
 
 GgufRecordLayout gguf_w0_w1_layout(
-    tt::tt_metal::DataType dtype, uint32_t hidden_tiles, uint32_t intermediate_tiles, uint32_t num_shards) {
+    tt::tt_metal::DataType dtype,
+    uint32_t hidden_tiles,
+    uint32_t intermediate_tiles,
+    uint32_t num_shards,
+    bool has_bias) {
     // a W0 and a W1 tile per intermediate column
     uint32_t most_tiles = 0;
     for (const ShardLayout& shard : shard_layouts(hidden_tiles, intermediate_tiles, false, num_shards)) {
         most_tiles = std::max(most_tiles, 2 * shard.columns);
     }
-    return gguf_layout(dtype, hidden_tiles, most_tiles);
+    return gguf_layout(dtype, hidden_tiles, most_tiles, has_bias);
 }
 
 uint32_t gguf_cb_bytes(const GgufRecordLayout& layout) {
     const uint32_t pages = layout.ring_pages * layout.page_bytes;
     const uint32_t stage = gguf_staged(layout) ? kGgufRecordSlots * layout.record_stride : 0;
-    return align_to_part(pages) + align_to_part(stage);
+    const uint32_t bias = layout.bias_slots * expert_rows::group_tiles * kGgufBiasTileBytes;
+    return align_to_part(pages) + align_to_part(stage) + align_to_part(bias);
 }
 
 void create_cb(

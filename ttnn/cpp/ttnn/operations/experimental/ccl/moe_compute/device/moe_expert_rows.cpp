@@ -90,7 +90,12 @@ std::optional<GgufRecordLayout> gguf_w2_layout_of(const MoEExpertRowsParams& arg
     if (!args.w2_gguf_dtype.has_value()) {
         return std::nullopt;
     }
-    return gguf_w2_layout(*args.w2_gguf_dtype, args.shape.hidden_tiles(), args.shape.intermediate_tiles(), num_shards);
+    return gguf_w2_layout(
+        *args.w2_gguf_dtype,
+        args.shape.hidden_tiles(),
+        args.shape.intermediate_tiles(),
+        num_shards,
+        args.shape.has_bias);
 }
 
 std::optional<GgufRecordLayout> gguf_w0_w1_layout_of(const MoEExpertRowsParams& args, uint32_t num_shards) {
@@ -98,7 +103,11 @@ std::optional<GgufRecordLayout> gguf_w0_w1_layout_of(const MoEExpertRowsParams& 
         return std::nullopt;
     }
     return gguf_w0_w1_layout(
-        *args.w0_w1_gguf_dtype, args.shape.hidden_tiles(), args.shape.intermediate_tiles(), num_shards);
+        *args.w0_w1_gguf_dtype,
+        args.shape.hidden_tiles(),
+        args.shape.intermediate_tiles(),
+        num_shards,
+        args.shape.has_bias);
 }
 
 std::array<uint32_t, 2> layer_weight_args(
@@ -286,10 +295,11 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
         const uint64_t slice_bytes = uint64_t{shape[-3]} * shape[-2] * shape[-1] * kWordBytes;
         TT_FATAL(
             slice_bytes == gguf_layout.slice_bytes,
-            "moe_compute expert rows: the GGUF {} records hold {} B per (layer, expert) in a bank, expected {}",
+            "moe_compute expert rows: the GGUF {} records hold {} B per (layer, expert) in a bank, expected {}{}",
             what,
             slice_bytes,
-            gguf_layout.slice_bytes);
+            gguf_layout.slice_bytes,
+            gguf_layout.bias_offset != 0 ? " (records prepared with the bias)" : "");
     };
     if (gguf.has_value()) {
         check_slice(tensor_args.w2_tensor, *gguf, "W2");
@@ -366,7 +376,9 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
         cb_gguf_stage,     // GGUF W2: records of several pages, staged
         cb_gguf_gu_pages,  // GGUF W0/W1: the decoder's pages of each record
         cb_gguf_gu_stage,  // GGUF W0/W1: records of several pages, staged
-        cb_gguf_gu_sums,   // GGUF W0/W1: a column group's fp32 sums before the activation
+        cb_gguf_sums,      // GGUF: a group's fp32 sums before its bias and activation (gate/up) or bias (down)
+        cb_gguf_bias,      // GGUF W2 with a bias: its bf16 bias tiles, one group slot each
+        cb_gguf_gu_bias,   // GGUF W0/W1 with a bias: their bf16 bias tiles, one group slot each
     };
     const CbSizes& cbs = plan.cbs;
     create_cb(desc, all_set, cb_x, cbs.x_chunks, tt::DataFormat::Float16_b, kTileBytesBf16);
@@ -392,7 +404,10 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
     }
 
     // GGUF records: the decoder's pages (UInt32 tiles of the decoder page's size: 4 B per datum) and the staging slots
-    auto add_gguf_cbs = [&](const GgufRecordLayout& gguf_layout, uint32_t pages_cb, uint32_t stage_cb) {
+    auto add_gguf_cbs = [&](const GgufRecordLayout& gguf_layout,
+                            uint32_t pages_cb,
+                            uint32_t stage_cb,
+                            uint32_t bias_cb) {
         const uint32_t l1_page_bytes = gguf_layout.l1_page_bytes;
         TT_FATAL(
             l1_page_bytes == 1024 || l1_page_bytes == 2048 || l1_page_bytes == 4096,
@@ -418,15 +433,26 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
             const uint32_t stage_bytes = kGgufRecordSlots * gguf_layout.record_stride;
             create_cb(desc, all_set, stage_cb, stage_bytes, tt::DataFormat::UInt32, stage_bytes);
         }
+        if (gguf_layout.bias_offset != 0) {
+            create_cb(
+                desc,
+                all_set,
+                bias_cb,
+                gguf_layout.bias_slots * expert_rows::group_tiles * kGgufBiasTileBytes,
+                tt::DataFormat::Float16_b,
+                kGgufBiasTileBytes);
+        }
     };
     if (gguf.has_value()) {
-        add_gguf_cbs(*gguf, cb_gguf_pages, cb_gguf_stage);
+        add_gguf_cbs(*gguf, cb_gguf_pages, cb_gguf_stage, cb_gguf_bias);
     }
     if (gguf_w0_w1.has_value()) {
-        add_gguf_cbs(*gguf_w0_w1, cb_gguf_gu_pages, cb_gguf_gu_stage);
-        // back into DEST exactly for the activation
-        create_cb(desc, all_set, cb_gguf_gu_sums, kGgufSumsBytes, tt::DataFormat::Float32, kGgufSumsBytes / 4);
-        unpack_to_dest[cb_gguf_gu_sums] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+        add_gguf_cbs(*gguf_w0_w1, cb_gguf_gu_pages, cb_gguf_gu_stage, cb_gguf_gu_bias);
+    }
+    if (gguf_w0_w1.has_value() || (gguf.has_value() && shape.has_bias)) {
+        // back into DEST exactly for the bias and the activation
+        create_cb(desc, all_set, cb_gguf_sums, kGgufSumsBytes, tt::DataFormat::Float32, kGgufSumsBytes / 4);
+        unpack_to_dest[cb_gguf_sums] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
     }
 
     // semaphores: routing (entries at the root, table ready), intermediate slots, x slots; with credits also those that
@@ -519,6 +545,10 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
         {"gguf_gu_ring_pages", gguf_w0_w1 ? gguf_w0_w1->ring_pages : 0u},
         {"gguf_gu_unit", gguf_w0_w1 ? gguf_w0_w1->unit : 0u},
         {"gguf_gu_in_flight", gguf_w0_w1 ? gguf_w0_w1->in_flight : 0u},
+        {"cb_gguf_bias", cb_gguf_bias},
+        {"cb_gguf_gu_bias", cb_gguf_gu_bias},
+        {"gguf_bias_offset", gguf ? gguf->bias_offset : 0u},
+        {"gguf_gu_bias_offset", gguf_w0_w1 ? gguf_w0_w1->bias_offset : 0u},
     };
     std::vector<uint32_t> reader_ct_pos;
     tt::tt_metal::TensorAccessorArgs(*tensor_args.expert_indices_tensor.buffer()).append_to(reader_ct_pos);
@@ -582,8 +612,10 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
         {"cb_partials", cb_partials},
         {"cb_gguf_pages", cb_gguf_pages},
         {"cb_gguf_gu_pages", cb_gguf_gu_pages},
-        {"cb_gguf_gu_sums", cb_gguf_gu_sums},
-        {"gguf_gu_sums_tiles", kGgufSumsBytes / tt::tile_size(tt::DataFormat::Float32)},
+        {"cb_gguf_sums", cb_gguf_sums},
+        {"gguf_sums_tiles", kGgufSumsBytes / tt::tile_size(tt::DataFormat::Float32)},
+        {"cb_gguf_bias", cb_gguf_bias},
+        {"cb_gguf_gu_bias", cb_gguf_gu_bias},
     };
     // GGUF W2 (and W0/W1): the decodes' formats and the code that reads and decodes the records
     tt::tt_metal::KernelDescriptor::Defines gguf_defines;

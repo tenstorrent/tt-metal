@@ -159,6 +159,10 @@ FORCE_INLINE void fill_ones_tile() {
     tile_regs_acquire();
     fill_tile_init();
     fill_tile(0, 1.f);
+#if MOE_W2_GGUF
+    // the fill's SFPU work is done before the pack thread's decodes can use the shared SFPU
+    MATH((TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU)));
+#endif
     tile_regs_commit();
     tile_regs_wait();
     cb_ones.reserve_back(1);
@@ -413,14 +417,53 @@ FORCE_INLINE void down_row_tiles(uint32_t job_row_tiles, const CoreGroups& group
 }
 
 #if MOE_W2_GGUF
+// GGUF: a group's fp32 sums (DEST 0..width-1 of the decoder's sections) round trip through cb_gguf_sums so that its
+// bias and activation run on whole DEST sections of their own. cb_gguf_sums is one full-width slot, half groups
+// included, so that the tiles a group reads back never cross the CB's end (tile indices do not wrap).
+namespace gguf_sums {
+constexpr uint32_t cb_sums_id = get_named_compile_time_arg_val("cb_gguf_sums");
+static_assert(get_named_compile_time_arg_val("gguf_sums_tiles") == group_tiles, "cb_gguf_sums is one group slot");
+
+// DEST 0..width-1 <- the group's sums from cb_gguf_sums, plus with a bias matmul(ones, bias) of the group's bias tiles
+// in cb_bias_id (rows_reader.cpp: one group slot each, row 0 the bias). Leaves srcA on cb_bias_id with a bias, else on
+// cb_gguf_sums.
+FORCE_INLINE void sums_to_dest(uint32_t cb_bias_id, uint32_t width) {
+    CircularBuffer cb_sums(cb_sums_id);
+    cb_sums.wait_front(group_tiles);
+    UNPACK(({
+        const LocalCBInterface& sums = get_local_cb_interface(cb_sums_id);
+        ASSERT(sums.fifo_rd_ptr + width * sums.fifo_page_size <= sums.fifo_limit);
+    }));
+    for (uint32_t group_tile = 0; group_tile < width; ++group_tile) {
+        copy_tile(cb_sums_id, group_tile, group_tile);
+    }
+    cb_sums.pop_front(group_tiles);
+    if constexpr (has_bias) {
+        CircularBuffer cb_bias(cb_bias_id);
+        reconfig_full_operand_srca(cb_sums_id, cb_bias_id);
+        cb_bias.wait_front(group_tiles);
+        if (width != 0) {  // a group past a core's last real output tile still takes its slots
+            matmul_block_init(
+                cb_ones_id, cb_bias_id, /*transpose=*/false, /*ct_dim=*/width, /*rt_dim=*/1, /*kt_dim=*/1);
+            matmul_block(cb_ones_id, cb_bias_id, 0, 0, 0, false, width, 1, 1);
+        }
+        cb_bias.pop_front(group_tiles);
+    }
+}
+
+constexpr uint32_t srca_after(uint32_t cb_bias_id) { return has_bias ? cb_bias_id : cb_sums_id; }
+}  // namespace gguf_sums
+
 // Down projection of a job of one row tile with W2 as GGUF records (MOE_W2_GGUF_FMT): each output tile in turn over
 // every intermediate column in order, its weight tiles decoded by the pack thread beside the math thread's matmul from
 // the decoder's pages in cb_gguf_pages (rows_reader.cpp), as the GGUF matmul does (gguf_decode_pipeline.hpp). DEST,
 // full sync, FP32: tile 0 the output tile's sum, the decode's two sets above it. The reader does every codebook lookup.
+// With a bias, each output group's sums go through cb_gguf_sums for the bias (gguf_sums).
 namespace gguf_w2 {
 constexpr uint32_t fmt = MOE_W2_GGUF_FMT;
 constexpr auto L = ckernel::gguf::page_layout<static_cast<ckernel::gguf::Format>(fmt)>();
 constexpr uint32_t cb_pages_id = get_named_compile_time_arg_val("cb_gguf_pages");
+constexpr uint32_t cb_bias_id = get_named_compile_time_arg_val("cb_gguf_bias");
 static_assert(intermediate_tiles % L.group_tiles == 0, "the intermediate size is whole K groups");
 static_assert(!weight_stationary, "W2 as GGUF records takes jobs of one row tile");
 using Lookups = gguf_pipeline::CodebookLookups<fmt, gguf_pipeline::LookupSplit{}, cb_pages_id>;
@@ -441,22 +484,51 @@ FORCE_INLINE void down_one_row_tile(
     tile_regs_release();
     reconfig_full_operand_srca(cb_w_id, cb_pages_id);
     gguf_pipeline::decode_matmul_init<fmt>(cb_intermediate_id, cb_pages_id);
+    constexpr uint32_t cb_sums_id = gguf_sums::cb_sums_id;
+    constexpr uint32_t cb_out_id = has_bias ? cb_sums_id : cb_rows_id;
+    if constexpr (has_bias) {
+        pack_reconfig_data_format(cb_rows_id, cb_sums_id);
+    }
     uint32_t tile = 0;
     for (uint32_t output_group = 0; output_group < groups.output_groups; ++output_group) {
-        const uint32_t width = groups.outputs().width(output_group);
-        cb_rows.reserve_back(group_tiles);
         // the slot's tiles past the core's real output tiles are not written out (rows_writer.cpp)
-        for (uint32_t j = 0; j < width && tile < output_tiles; ++j, ++tile) {
+        const uint32_t group_width = groups.outputs().width(output_group);
+        const uint32_t width = output_tiles - tile < group_width ? output_tiles - tile : group_width;
+        CircularBuffer(cb_out_id).reserve_back(group_tiles);
+        for (uint32_t j = 0; j < width; ++j) {
             tile_regs_acquire();
             uint32_t in0_ready = 0;  // the intermediate is in cb_intermediate already
             gguf_pipeline::decode_matmul<fmt, 32, intermediate_tiles, intermediate_tiles, 0>(
                 cb_pages_id, cb_intermediate_id, 0, intermediate_tiles, lookups, in0_ready);
             tile_regs_commit();
             tile_regs_wait();
-            pack_tile<true>(0, cb_rows_id, j);
+            pack_tile<true>(0, cb_out_id, j);
             tile_regs_release();
         }
-        cb_rows.push_back(group_tiles);
+        tile += width;
+        CircularBuffer(cb_out_id).push_back(group_tiles);
+        if constexpr (has_bias) {
+            ckernel::dest_srca_mm_uninit();
+            pack_reconfig_data_format(cb_sums_id, cb_rows_id);
+            reconfig_full_operand_srca(cb_pages_id, cb_sums_id);
+            copy_init(cb_sums_id);
+            tile_regs_acquire();
+            gguf_sums::sums_to_dest(cb_bias_id, width);
+            tile_regs_commit();
+            tile_regs_wait();
+            cb_rows.reserve_back(group_tiles);
+            for (uint32_t j = 0; j < width; ++j) {
+                pack_tile<true>(j, cb_rows_id, j);
+            }
+            cb_rows.push_back(group_tiles);
+            tile_regs_release();
+            pack_reconfig_data_format(cb_rows_id, cb_sums_id);
+            reconfig_full_operand_srca(cb_bias_id, cb_pages_id);
+            gguf_pipeline::decode_matmul_init<fmt>(cb_intermediate_id, cb_pages_id);
+        }
+    }
+    if constexpr (has_bias) {
+        pack_reconfig_data_format(cb_sums_id, cb_rows_id);
     }
     cb_intermediate.pop_front(row_tiles * intermediate_tiles);
     ckernel::dest_srca_mm_uninit();
@@ -469,17 +541,15 @@ FORCE_INLINE void down_one_row_tile(
 // Gate/up projection of a job of one row tile with W0/W1 as GGUF records (MOE_W0_W1_GGUF_FMT): per column group, each
 // of its tiles (W0 then W1 of its first column, then of its second; rows_reader.cpp) over every hidden tile of the
 // job's x, decoded and multiplied as the down's are (gguf_decode_pipeline.hpp) into DEST tile 0 and packed in FP32 to
-// the group's slot of cb_gguf_gu_sums; then the group's sums back into DEST and the activation on the pack thread ->
-// cb_activated. cb_gguf_gu_sums is one full-width slot, half groups included, so that the tiles a group reads back
-// never cross the CB's end (tile indices do not wrap). The
-// pack thread runs the decodes and the activation in its program order, each set up again after the other; the math
-// thread issues no SFPU work.
+// the group's slot of cb_gguf_sums; then the group's sums back into DEST, with a bias its bias (gguf_sums), and the
+// activation on the pack thread -> cb_activated. The pack thread runs the decodes and the activation in its program
+// order, each set up again after the other; the math thread issues no SFPU work.
 namespace gguf_gu {
 constexpr uint32_t fmt = MOE_W0_W1_GGUF_FMT;
 constexpr auto L = ckernel::gguf::page_layout<static_cast<ckernel::gguf::Format>(fmt)>();
 constexpr uint32_t cb_pages_id = get_named_compile_time_arg_val("cb_gguf_gu_pages");
-constexpr uint32_t cb_sums_id = get_named_compile_time_arg_val("cb_gguf_gu_sums");
-static_assert(get_named_compile_time_arg_val("gguf_gu_sums_tiles") == group_tiles, "cb_gguf_gu_sums is one group slot");
+constexpr uint32_t cb_sums_id = gguf_sums::cb_sums_id;
+constexpr uint32_t cb_bias_id = get_named_compile_time_arg_val("cb_gguf_gu_bias");
 static_assert(hidden_tiles % L.group_tiles == 0, "the hidden size is whole K groups");
 static_assert(single_chunks == 1, "W0/W1 as GGUF records takes x in one chunk");
 using Lookups = gguf_pipeline::CodebookLookups<fmt, gguf_pipeline::LookupSplit{}, cb_pages_id>;
@@ -517,19 +587,11 @@ FORCE_INLINE void gate_up_one_row_tile(const CoreGroups& groups, PackTarget& pac
             ::moe_activation::pack_init_activation<activation_function>();
         }
         tile_regs_acquire();
-        cb_sums.wait_front(group_tiles);
-        UNPACK(({
-            const LocalCBInterface& sums = get_local_cb_interface(cb_sums_id);
-            ASSERT(sums.fifo_rd_ptr + width * sums.fifo_page_size <= sums.fifo_limit);
-        }));
-        for (uint32_t group_tile = 0; group_tile < width; ++group_tile) {
-            copy_tile(cb_sums_id, group_tile, group_tile);
-        }
-        cb_sums.pop_front(group_tiles);
+        gguf_sums::sums_to_dest(cb_bias_id, width);
         tile_regs_commit();
         pack_activation(width, expert_rows::group_columns * column_group);
         tile_regs_release();
-        reconfig_full_operand_srca(cb_sums_id, cb_pages_id);
+        reconfig_full_operand_srca(gguf_sums::srca_after(cb_bias_id), cb_pages_id);
     }
     reconfig_full_operand_srca(cb_pages_id, cb_w_id);
     cb_x.pop_front(chunk_tiles * row_tiles);

@@ -826,7 +826,8 @@ FORCE_INLINE void stream_weights(
 // tiles), each tile's K groups in order, from the slice of that (layer, expert) in this ring position's bank
 // (moe_expert_rows_plan.hpp GgufRecordLayout), into the page CB as the decoder's pages, by the GGUF matmul's reader
 // loops (gguf_record_reader.hpp): one-page records directly, MXFP4's as two pages, larger ones staged in the stage CB.
-// The reader does every codebook lookup.
+// The reader does every codebook lookup. With a bias, the pass's bias tiles (one bf16 tile per N tile, after the
+// slice's records) first, into the bias CB, one group slot per group.
 alignas(4) std::uint16_t gguf_table_copy[1024 / 2];  // local_level_table
 
 template <
@@ -837,10 +838,12 @@ template <
     uint32_t record_stride,
     uint32_t k_groups,
     uint32_t slice_bytes,
-    uint32_t page,       // bytes per page CB page
-    uint32_t ring,       // page CB pages
-    uint32_t unit,       // one-page records per unit
-    uint32_t in_flight>  // units / records in flight
+    uint32_t page,         // bytes per page CB page
+    uint32_t ring,         // page CB pages
+    uint32_t unit,         // one-page records per unit
+    uint32_t in_flight,    // units / records in flight
+    uint32_t bias_cb,      // with a bias
+    uint32_t bias_offset>  // with a bias: of its tiles in a slice; else 0
 struct GgufStream {
     static constexpr auto FMT = static_cast<experimental::gguf::Format>(fmt);
     static constexpr bool expanded = false;
@@ -860,8 +863,34 @@ struct GgufStream {
     }
 
     static FORCE_INLINE void stream_pass(
-        const Noc& noc, uint32_t bank, uint32_t addr, uint32_t expert, uint32_t first_tile, uint32_t tiles) {
+        const Noc& noc,
+        uint32_t bank,
+        uint32_t addr,
+        uint32_t expert,
+        uint32_t first_tile,
+        uint32_t tiles,
+        uint32_t groups) {
         using namespace experimental::gguf;
+        if constexpr (has_bias) {
+            static_assert(bias_offset != 0, "a bias has its tiles in the slice");
+            constexpr uint32_t bias_tile_bytes = 2048;  // a bf16 tile
+            // one group slot at a time: the CB is whole slots, so a slot never crosses its end
+            CircularBuffer bias(bias_cb);
+            const uint32_t from = addr + expert * slice_bytes + bias_offset + first_tile * bias_tile_bytes;
+            for (uint32_t group = 0, tile = 0; group < groups; ++group) {
+                const uint32_t real = tiles - tile < expert_rows::group_tiles ? tiles - tile : expert_rows::group_tiles;
+                bias.reserve_back(expert_rows::group_tiles);
+                if (real != 0) {  // a core of a split ring position may have no tiles in a pass
+                    noc_async_read(
+                        get_noc_addr_from_bank_id<true>(bank, from + tile * bias_tile_bytes),
+                        bias.get_write_ptr(),
+                        real * bias_tile_bytes);
+                    noc_async_read_barrier();
+                }
+                bias.push_back(expert_rows::group_tiles);
+                tile += real;
+            }
+        }
         CircularBuffer pages(pages_cb);
         uint32_t next = first_tile * k_groups;
         const uint32_t total = tiles * k_groups;
@@ -927,7 +956,9 @@ using GgufW2 = GgufStream<
     get_named_compile_time_arg_val("gguf_page_bytes"),
     get_named_compile_time_arg_val("gguf_ring_pages"),
     get_named_compile_time_arg_val("gguf_unit"),
-    get_named_compile_time_arg_val("gguf_in_flight")>;
+    get_named_compile_time_arg_val("gguf_in_flight"),
+    get_named_compile_time_arg_val("cb_gguf_bias"),
+    get_named_compile_time_arg_val("gguf_bias_offset")>;
 #if MOE_W0_W1_GGUF
 using GgufW0W1 = GgufStream<
     MOE_W0_W1_GGUF_FMT,
@@ -940,7 +971,9 @@ using GgufW0W1 = GgufStream<
     get_named_compile_time_arg_val("gguf_gu_page_bytes"),
     get_named_compile_time_arg_val("gguf_gu_ring_pages"),
     get_named_compile_time_arg_val("gguf_gu_unit"),
-    get_named_compile_time_arg_val("gguf_gu_in_flight")>;
+    get_named_compile_time_arg_val("gguf_gu_in_flight"),
+    get_named_compile_time_arg_val("cb_gguf_gu_bias"),
+    get_named_compile_time_arg_val("gguf_gu_bias_offset")>;
 #endif
 #endif
 
@@ -1039,7 +1072,8 @@ void kernel_main() {
                 w0_w1_addr,
                 jobs.expert(pass.job),
                 expert_rows::group_tiles * first_column_group,
-                groups.columns().tiles());
+                groups.columns().tiles(),
+                column_groups);
 #else
             cursor.pass = pass_index;
             const uint32_t blocks = single_pass_blocks(groups, Projection::GateUp);
@@ -1048,7 +1082,13 @@ void kernel_main() {
 #endif
         } else {
             GgufW2::stream_pass(
-                noc, bank, w2_addr, jobs.expert(pass.job), expert_rows::group_tiles * first_output_group, output_tiles);
+                noc,
+                bank,
+                w2_addr,
+                jobs.expert(pass.job),
+                expert_rows::group_tiles * first_output_group,
+                output_tiles,
+                output_groups);
         }
     }
 #else

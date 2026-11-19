@@ -115,20 +115,22 @@ ttnn::Tensor prepare_w2_tensor_with_bias(
 // W2 as GGUF records for the expert rows path (moe_compute's w2_gguf_dtype). ``w2`` holds L * E host GGUF tensors of
 // one GGUF dtype in (layer, expert) order, each [intermediate_size, hidden_size] ([K, N], from_gguf). Returns them on
 // mesh_device in the layout the expert rows reader reads (expert_rows_host::GgufRecordLayout): per ring position's DRAM
-// bank, the records of its W2 output tiles; only bits move.
+// bank, the records of its W2 output tiles; only bits move. b2: the bias, L * E rows of hidden_size values on the host
+// (moe_compute's has_bias).
 ttnn::Tensor prepare_w2_gguf_tensor_for_moe_compute(
     ttnn::MeshDevice* mesh_device,
     const std::vector<ttnn::Tensor>& w2,
     uint32_t L,
     uint32_t E,
     uint32_t hidden_size,
-    uint32_t intermediate_size);
+    uint32_t intermediate_size,
+    const std::optional<ttnn::Tensor>& b2 = std::nullopt);
 
 // W0/W1 as GGUF records for the expert rows path (moe_compute's w0_w1_gguf_dtype). ``w0`` and ``w1`` hold L * E host
 // GGUF tensors each of one GGUF dtype in (layer, expert) order, each [hidden_size, intermediate_size] ([K, N],
 // from_gguf). Returns them on mesh_device in the layout the expert rows reader reads
 // (expert_rows_host::GgufRecordLayout): per ring position's DRAM bank, the records of its columns' W0 and W1 tiles;
-// only bits move.
+// only bits move. b0, b1: the biases, L * E rows of intermediate_size values each on the host (moe_compute's has_bias).
 ttnn::Tensor prepare_w0_w1_gguf_tensor_for_moe_compute(
     ttnn::MeshDevice* mesh_device,
     const std::vector<ttnn::Tensor>& w0,
@@ -136,7 +138,9 @@ ttnn::Tensor prepare_w0_w1_gguf_tensor_for_moe_compute(
     uint32_t L,
     uint32_t E,
     uint32_t hidden_size,
-    uint32_t intermediate_size);
+    uint32_t intermediate_size,
+    const std::optional<ttnn::Tensor>& b0 = std::nullopt,
+    const std::optional<ttnn::Tensor>& b1 = std::nullopt);
 
 // Round-trip a device tensor through host to change its dtype and optionally re-upload
 // it under the supplied memory config. Used to quantize the packed weight

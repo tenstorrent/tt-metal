@@ -440,17 +440,23 @@ std::optional<MoEExpertRowsParams> choose_path(
                 *args.w2_gguf_dtype, shape.hidden_tiles(), shape.intermediate_tiles(), shape.has_bias)) {
             return ring_with_reason(forced, *refusal);
         }
-        uint32_t gguf_cbs = gguf_cb_bytes(
-            gguf_w2_layout(*args.w2_gguf_dtype, shape.hidden_tiles(), shape.intermediate_tiles(), shard_banks.size()));
+        uint32_t gguf_cbs = gguf_cb_bytes(gguf_w2_layout(
+            *args.w2_gguf_dtype, shape.hidden_tiles(), shape.intermediate_tiles(), shard_banks.size(), shape.has_bias));
+        // the fp32 sums of a group before its bias (and the activation): gate/up as GGUF records, or a down with a bias
+        if (args.w0_w1_gguf_dtype.has_value() || shape.has_bias) {
+            gguf_cbs += kGgufSumsBytes;
+        }
         if (args.w0_w1_gguf_dtype.has_value()) {
             if (const auto refusal = gguf_w0_w1_refusal(
                     *args.w0_w1_gguf_dtype, shape.hidden_tiles(), shape.intermediate_tiles(), shape.has_bias)) {
                 return ring_with_reason(forced, *refusal);
             }
-            gguf_cbs +=
-                gguf_cb_bytes(gguf_w0_w1_layout(
-                    *args.w0_w1_gguf_dtype, shape.hidden_tiles(), shape.intermediate_tiles(), shard_banks.size())) +
-                kGgufSumsBytes;
+            gguf_cbs += gguf_cb_bytes(gguf_w0_w1_layout(
+                *args.w0_w1_gguf_dtype,
+                shape.hidden_tiles(),
+                shape.intermediate_tiles(),
+                shard_banks.size(),
+                shape.has_bias));
         }
         if (gguf_cbs >= budget) {
             return ring_with_reason(
