@@ -9,6 +9,8 @@ On the mock Galaxy (HY4_MOCK=1) every case compiles its kernels and checks CB / 
 Log lines start with HY4_MK5.
 """
 
+import os
+
 import pytest
 import torch
 from loguru import logger
@@ -226,5 +228,8 @@ def test_stage_accuracy(device, stage):
     got = out[:, : sh.channels]
     rel = ((got - want).abs() / want.abs().clamp(min=1e-3)).median().item()
     logger.info(f"HY4_MK5 stage {stage}: median relative error {rel:.3e}, rest of the output max {out[:, sh.channels:].abs().max().item():.3e}")
+    dump = os.environ.get("HY4_MOE_DUMP")
+    if dump:  # for offline analysis of the error
+        torch.save({"x": x, "gate": gate[2], "up": up[2], "out": out, "want": want}, f"{dump}/stage_{stage}.pt")
     logger.info(f"HY4_MK5 stage {stage}: row 0 device {[round(v, 4) for v in got[0, :6].tolist()]} exact {[round(v, 4) for v in want[0, :6].tolist()]}")
     check(f"stage {stage} (tp32, one expert) vs exact arithmetic on the BFP4 weights", want, got, 0.9)  # a diagnostic

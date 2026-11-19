@@ -35,6 +35,16 @@ PEAK_GBS, TTNN_GBS, OTHER_GBS = 512.0, 200.0, 455.0
 SWEEPS = {
     "tp32": ("tp32", 64, [1, 8, 16, 32, 64], {}, ()),
     "tp32_g8d4_first": ("tp32", 64, [1, 8, 16, 32, 64], {"gate_up_per_bank": 8, "down_per_bank": 4}, ()),
+    # the finishers: with neither reads nor matmuls the first sweep took as long, so the hand-over bounds it
+    "tp32_f12": ("tp32", 64, [1, 8, 64], {"finishers": 12}, ()),
+    "tp32_f16": ("tp32", 64, [1, 8, 16, 32, 64], {"finishers": 16}, ()),
+    "tp32_f22": ("tp32", 64, [1, 8, 64], {"finishers": 22}, ()),
+    "tp32_f16_noread_nomath": ("tp32", 64, [8, 64], {"finishers": 16}, ("noread", "nomath")),
+    "tp32_f16_nomath": ("tp32", 64, [8, 64], {"finishers": 16}, ("nomath",)),
+    "tp32_f16_noread": ("tp32", 64, [8, 64], {"finishers": 16}, ("noread",)),
+    "tp32_f16_timing": ("tp32", 64, [8, 64], {"finishers": 16}, ("timing",)),
+    "tp8_f16": ("tp8", 64, [1, 8, 16, 32, 64], {"finishers": 16}, ()),
+    "ep_f16": ("ep", 8, [1, 2, 3, 4, 5, 6], {"max_slots": 8, "finishers": 16}, ()),
     "tp8": ("tp8", 64, [1, 8, 16, 32, 64], {}, ()),
     "ep": ("ep", 8, [1, 2, 3, 4, 5, 6], {"max_slots": 8}, ()),
     # what bounds it: no DRAM reads, no matmuls, per-core times

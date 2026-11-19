@@ -151,8 +151,9 @@ inline void report_timing(
     volatile tt_l1_ptr uint32_t* s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
     s[0] = first;
     s[1] = done;
-    const uint32_t id = (static_cast<uint32_t>(my_y[noc_index]) - 2) * 16 + static_cast<uint32_t>(my_x[noc_index]);
-    if (write_buf_free()) {
+    // (NOC0 coordinates, the ones the host knows the core by; NOC1 numbers the cores the other way round)
+    const uint32_t id = (static_cast<uint32_t>(my_y[0]) - 2) * 16 + static_cast<uint32_t>(my_x[0]);
+    if (id < 160 && write_buf_free()) {
         noc_async_write(scratch, get_noc_addr(hub_x, hub_y, status_addr + 4 * (ST_TIMING + 2 * id)), 8);
         writes_flushed();
     }
