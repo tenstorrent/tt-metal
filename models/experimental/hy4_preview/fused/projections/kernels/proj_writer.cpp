@@ -10,7 +10,8 @@
 // 2. The unit's constant page for the SFPU (proj_sfpu.hpp) is built from the meta page's parameters.
 // 3. A unit of a second stage reads its left operand from the activation buffer, which first-stage units fill by
 //    multicast: it waits (bounded) until its group's counter in the meta page reached `wait_need`.
-// 4. The unit's output tiles go either to the output buffer in the hub's L1, or by multicast to every core's activation buffer (then the group's counter is incremented by
+// 4. The unit's output tiles go either to the output buffer in the hub's L1 (then word 1 of the hub's go tensor is
+//    incremented: the output buffer is complete when it equals the number of such units), or by multicast to every core's activation buffer (then the group's counter is incremented by
 //    multicast). A statistic tile (FIN_STAT) goes to the hub's statistic buffer.
 //
 // Every wait on another core and on the NOC is bounded (proj_dm.hpp): a unit that times out reports in the hub's
@@ -129,7 +130,12 @@ void kernel_main() {
         if (!send_failed) {
             noc_async_write(
                 get_read_ptr(cb_out), get_noc_addr(hub_x, hub_y, out_addr + out_tile0 * hy4proj::ROW_TILE_BYTES), out_bytes);
-            send_failed = !hy4proj::writes_flushed();
+            send_failed = !hy4proj::writes_flushed() || !hy4proj::atomic_buf_free();
+        }
+        // the consumer of the output buffer (the cross-chip step's sender) counts the units here: word 1 of the
+        // hub's go tensor, which the hub zeroes at its start
+        if (!send_failed) {
+            noc_semaphore_inc(get_noc_addr(hub_x, hub_y, go_addr + 4), 1);
         }
     }
     cb_pop_front(cb_out, ct);

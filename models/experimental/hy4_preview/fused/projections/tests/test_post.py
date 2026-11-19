@@ -43,6 +43,9 @@ def check_post(label, op, w, ctx, gate, fmt, terms, threshold=0.999):
     out, _, status = op.read()
     logger.info(f"HY4_MK7 {label} status {[hex(v) for v in status[:6]]} units {len(op.units)}")
     op.check_status(status)
+    done, units = op.out_units_done()
+    logger.info(f"HY4_MK7 {label} output units counted on the hub: {done} of {units}")
+    assert done == units
     exact, _ = L.post_golden(ctx, gate, w)
     rounded, _ = L.post_golden(ctx, gate, stored_share(w, fmt, terms))
     check(f"{label} partial vs exact arithmetic on the stored weights", rounded, out)

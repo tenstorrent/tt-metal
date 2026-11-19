@@ -93,10 +93,10 @@ def cached_stream_exists(cache):
     return any(p.parent.glob(p.name + "*"))
 
 
-def choose_kb(k_tiles, ct, tile_bytes):
-    """K tiles per streamed block: the largest divisor of k_tiles whose block fits MAX_BLOCK_BYTES."""
+def choose_kb(k_tiles, ct, tile_bytes, max_block=MAX_BLOCK_BYTES):
+    """K tiles per streamed block: the largest divisor of k_tiles whose block fits max_block bytes."""
     for kb in range(min(k_tiles, 256), 0, -1):
-        if k_tiles % kb == 0 and kb * ct * tile_bytes <= MAX_BLOCK_BYTES:
+        if k_tiles % kb == 0 and kb * ct * tile_bytes <= max_block:
             return kb
     raise ValueError((k_tiles, ct, tile_bytes))
 
@@ -119,6 +119,7 @@ class ProjProgram:
         defines=(),
         banks=None,
         cache=None,
+        max_block=MAX_BLOCK_BYTES,
     ):
         """cache: a file name the weight stream is kept under (ttnn.as_tensor's cache_file_name): when it exists the
         stream is loaded from it and the units' wt are only used for their shapes."""
@@ -126,6 +127,7 @@ class ProjProgram:
         self.device, self.units = device, list(units)
         self.x_tiles, self.out_tiles, self.act_tiles = x_tiles, out_tiles, act_tiles
         self.fmt, self.terms, self.ring = fmt, terms, ring
+        self.max_block = max_block  # bytes of a streamed block (it is read as equal NOC packets of at most 16 KB)
         self.tile_bytes = L.TILE_BYTES[fmt]
         self.banks = list(range(L.BANKS)) if banks is None else list(banks)
         nb = len(self.banks)
@@ -262,7 +264,7 @@ class ProjProgram:
         vcs = self._vcs()
         for (k_tiles, ct, fin, rnd, src_act, dst_act, param), members in kinds.items():
             cores = _crs([self.core_of[i] for i in members])
-            kb = choose_kb(k_tiles, ct, self.tile_bytes)
+            kb = choose_kb(k_tiles, ct, self.tile_bytes, self.max_block)
             blocks_per_term = k_tiles // kb
             n_blocks = blocks_per_term * self.terms
             block_tiles = kb * ct
@@ -342,6 +344,13 @@ class ProjProgram:
         stat = L.from_row_tiles(ttnn.to_torch(self.stat).float())
         status = [int(v) & 0xFFFFFFFF for v in ttnn.to_torch(self.status).flatten().tolist()]
         return out, stat, status
+
+    def out_units_done(self):
+        """Word 1 of the hub's go tensor: how many units have written their tiles into the output buffer (what a
+        cross-chip sender waits for), and how many units do."""
+        go = ttnn.to_torch(self.go).to(torch.int64).reshape(-1, 16)
+        hub = self.hub.y * self.placement.grid[0] + self.hub.x
+        return int(go[hub, 1]) & 0xFFFFFFFF, sum(not u.dst_act for u in self.units)
 
     def check_status(self, status):
         assert status[1:6] == [0, 0, 0, 0, 0], f"a core timed out or could not send: {[hex(v) for v in status[:6]]}"

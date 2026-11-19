@@ -12,7 +12,7 @@ ttnn form of the same stages (PERF.md 3.2, traced, per user, every chip working)
 
 Variants (HY4_LATENCY_VARIANTS, comma separated) show what bounds a program: "noread" (the streamers issue no DRAM
 reads), "nomath" (the matmuls are skipped), "timing" (every unit reports its cycles from the release to its last
-hand-over), "empty" (every kernel returns at once: the launch floor of the program's shape). Weights are random (the time does not depend on them). Board only. Log lines start with HY4_MK7."""
+hand-over), "empty" (every kernel returns at once: the launch floor of the program's shape). Weights are random (the time does not depend on them). On the mock Galaxy the programs are compiled only. Log lines start with HY4_MK7."""
 
 import os
 
@@ -56,6 +56,9 @@ BUILD = {"pre": P.pre_program, "query": P.query_program, "post": P.post_program}
 _cases = [c for c in os.environ.get("HY4_LATENCY_CASES", "pre,pre_full,query,post").split(",") if c]
 _variants = [v for v in os.environ.get("HY4_LATENCY_VARIANTS", "").split(",") if v]
 _formats = [f for f in os.environ.get("HY4_LATENCY_FORMATS", "bfp8,bfp4x2,bfp4").split(",") if f]
+# calls of the program per trace: 1 = the stage as a trace of its own (every replay sends the kernel binaries again,
+# what PERF.md's per-stage numbers are); more = what it costs inside a long trace
+_calls = int(os.environ.get("HY4_LATENCY_CALLS", "1"))
 
 
 def random_share(chip, full, seed=0):
@@ -69,22 +72,25 @@ def random_share(chip, full, seed=0):
 @pytest.mark.parametrize("fmt", _formats)
 @pytest.mark.parametrize("case", _cases)
 def test_latency(device, case, fmt):
-    if P.MOCK:
-        pytest.skip("timing needs the board")
     group, chip, full, kwargs = CASES[case]
     f, terms = FORMATS[fmt]
     w = random_share(chip, full)
     g = torch.Generator().manual_seed(1)
-    for variant in [()] + [(v,) for v in _variants]:
+    # the variants on the default shapes with BFP8 only
+    variants = _variants if fmt == "bfp8" and case in ("pre", "pre_full", "query", "post") else []
+    for variant in [()] + [(v,) for v in variants]:
         op = BUILD[group](device, w, fmt=f, terms=terms, defines=[VARIANTS[v] for v in variant], **kwargs)
         op.set_x(torch.randn(L.ROWS, L.TILE * op.x_tiles, generator=g))
         op.set_params(lanes=torch.full((L.ROWS, 8), 256.0))
-        t = traced_ms(device, op)
+        if P.MOCK:  # compile only (this also fills the kernel cache the board run uses)
+            op()
+            continue
+        t = traced_ms(device, op, calls=_calls)
         _, _, status = op.read()
         us = t["replay_ms"] * 1e3
         tag = f"{case} {fmt}" + "".join(f" {v}" for v in variant)
         logger.info(
-            f"HY4_MK7 latency {tag}: {us:.1f} us per replay (rounds {[round(v * 1e3, 1) for v in t['rounds_ms']]}), "
+            f"HY4_MK7 latency {tag} ({_calls} per trace): {us:.1f} us per call (rounds {[round(v * 1e3, 1) for v in t['rounds_ms']]}), "
             f"{len(op.units)} units, {op.weight_bytes / 1e6:.2f} MB of weights, "
             f"{op.weight_bytes / (us * 1e-6) / 1e9:.0f} GB/s over the whole program; ttnn form: {TTNN_US[group]} us"
         )

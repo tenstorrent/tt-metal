@@ -45,6 +45,9 @@ def check_query(label, op, w, q_a, lanes, d_cos, d_sin, fmt, terms, threshold=0.
     out, _, status = op.read()
     logger.info(f"HY4_MK7 {label} status {[hex(v) for v in status[:6]]} units {op.describe()}")
     op.check_status(status)
+    done, units = op.out_units_done()
+    logger.info(f"HY4_MK7 {label} output units counted on the hub: {done} of {units}")
+    assert done == units
     dev = out.reshape(L.ROWS, L.HEADS_PER_CHIP, L.LATENT).permute(1, 0, 2)  # [heads, 8, 576]
     exact, _ = L.query_golden(q_a, lanes, d_cos, d_sin, w)
     rounded, _ = L.query_golden(q_a, lanes, d_cos, d_sin, stored_share(w, fmt, terms))

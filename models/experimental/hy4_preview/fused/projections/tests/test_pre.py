@@ -41,6 +41,9 @@ def check_pre(label, op, w, y, scale, fmt, terms, threshold=0.999):
     out, stat, status = op.read()
     logger.info(f"HY4_MK7 {label} status {[hex(v) for v in status[:6]]} units {op.describe()}")
     op.check_status(status)
+    done, units = op.out_units_done()
+    logger.info(f"HY4_MK7 {label} output units counted on the hub: {done} of {units}")
+    assert done == units
     _, _, d_cos, d_sin = tables()
     exact = L.pre_golden(y, scale, w, d_cos, d_sin)
     rounded = L.pre_golden(y, scale, stored_share(w, fmt, terms), d_cos, d_sin)

@@ -42,6 +42,8 @@ void kernel_main() {
         status[i] = 0;
     }
     status[hy4proj::ST_RUNS] = runs + 1;
+    // units that have written their tiles into the output buffer (they increment it; proj_writer.cpp)
+    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(go_addr)[1] = 0;
 #ifdef HY4_TIMING
     const uint32_t t0 = hy4proj::now();
 #endif
