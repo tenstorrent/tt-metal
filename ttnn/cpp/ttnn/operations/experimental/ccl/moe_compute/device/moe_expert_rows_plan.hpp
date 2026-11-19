@@ -208,19 +208,20 @@ JobCycles job_cycles(
     tt::ARCH arch,
     tt::tt_metal::MathFidelity fidelity);
 
-// W2 held as GGUF records (MoEComputeParams::w2_gguf_dtype). The prepared tensor holds, in the bank of each ring
-// position and for each (layer, expert), the records of the position's W2 output tiles: N tile major, each N tile's K
-// groups in order, record_stride bytes apart, in a slice of slice_bytes (the most output tiles of any position). It is
-// a UINT32 row-major tensor of shape (num_cores, L, E, 1, slice_bytes / kGgufW2RowBytes, kGgufW2RowBytes / 4),
-// HEIGHT_SHARDED over the DRAM banks as the BFLOAT4_B weights are.
-constexpr uint32_t kGgufW2RowBytes = 128;
-constexpr uint32_t kGgufW2RecordAlignment = 64;  // DRAM read alignment of a record
-constexpr uint32_t kGgufW2RecordSlots = 3;       // records staged in L1 by the reader, one in flight from DRAM
+// Weights held as GGUF records (MoEComputeParams::w2_gguf_dtype, w0_w1_gguf_dtype). The prepared tensor holds, in the
+// bank of each ring position and for each (layer, expert), the records of the position's N tiles: W2's output tiles,
+// or W0/W1's column tiles in the order DEST takes them (per column group: W0 then W1 of its first column, then of its
+// second), N tile major, each N tile's K groups in order, record_stride bytes apart, in a slice of slice_bytes (the
+// most N tiles of any position). It is a UINT32 row-major tensor of shape (num_cores, L, E, 1, slice_bytes /
+// kGgufRowBytes, kGgufRowBytes / 4), HEIGHT_SHARDED over the DRAM banks as the BFLOAT4_B weights are.
+constexpr uint32_t kGgufRowBytes = 128;
+constexpr uint32_t kGgufRecordAlignment = 64;  // DRAM read alignment of a record
+constexpr uint32_t kGgufRecordSlots = 3;       // records staged in L1 by the reader, one in flight from DRAM
 
-struct GgufW2Layout {
+struct GgufRecordLayout {
     tt::tt_metal::DataType dtype = tt::tt_metal::DataType::INVALID;
     uint32_t record_bytes = 0;      // one record: 32 N columns by 32 * group_tiles K rows
-    uint32_t record_stride = 0;     // record_bytes rounded up to kGgufW2RecordAlignment
+    uint32_t record_stride = 0;     // record_bytes rounded up to kGgufRecordAlignment
     uint32_t k_groups = 0;          // records per N tile
     uint32_t pages_per_record = 0;  // decoder pages a record fills (group_tiles / page_tiles)
     uint32_t l1_page_bytes = 0;     // a decoder page in L1
@@ -232,19 +233,26 @@ struct GgufW2Layout {
 };
 
 // Whether the reader stages each record (several pages, not MXFP4's paired pages).
-inline bool gguf_w2_staged(const GgufW2Layout& layout) {
+inline bool gguf_staged(const GgufRecordLayout& layout) {
     return layout.pages_per_record > 1 && layout.dtype != tt::tt_metal::DataType::GGUF_MXFP4;
 }
 
-// Why the expert rows path cannot take W2 as GGUF records of `dtype`, or nullopt.
+// Why the expert rows path cannot take W2 (or W0/W1) as GGUF records of `dtype`, or nullopt.
 std::optional<std::string> gguf_w2_refusal(
     tt::tt_metal::DataType dtype, uint32_t hidden_tiles, uint32_t intermediate_tiles, bool has_bias);
+std::optional<std::string> gguf_w0_w1_refusal(
+    tt::tt_metal::DataType dtype, uint32_t hidden_tiles, uint32_t intermediate_tiles, bool has_bias);
 
-GgufW2Layout gguf_w2_layout(
+GgufRecordLayout gguf_w2_layout(
+    tt::tt_metal::DataType dtype, uint32_t hidden_tiles, uint32_t intermediate_tiles, uint32_t num_shards);
+GgufRecordLayout gguf_w0_w1_layout(
     tt::tt_metal::DataType dtype, uint32_t hidden_tiles, uint32_t intermediate_tiles, uint32_t num_shards);
 
-// CB bytes per core of the GGUF W2 reader: its page CB, and the staging slots of a staged record.
-uint32_t gguf_w2_cb_bytes(const GgufW2Layout& layout);
+// CB bytes per core of a GGUF weight reader: its page CB, and the staging slots of a staged record.
+uint32_t gguf_cb_bytes(const GgufRecordLayout& layout);
+
+// W0/W1 as GGUF records: one full-width slot of a column group's fp32 sums, before the activation.
+constexpr uint32_t kGgufSumsBytes = expert_rows::group_tiles * 4096;
 
 void create_cb(
     tt::tt_metal::ProgramDescriptor& desc,

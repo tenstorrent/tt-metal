@@ -21,6 +21,9 @@
 #if MOE_W2_GGUF
 #include "ttnn/operations/matmul/device/kernels/gguf/gguf_decode_pipeline.hpp"
 #endif
+#if MOE_W0_W1_GGUF
+#include "api/debug/assert.h"
+#endif
 
 namespace {
 
@@ -462,6 +465,81 @@ FORCE_INLINE void down_one_row_tile(
 }  // namespace gguf_w2
 #endif
 
+#if MOE_W0_W1_GGUF
+// Gate/up projection of a job of one row tile with W0/W1 as GGUF records (MOE_W0_W1_GGUF_FMT): per column group, each
+// of its tiles (W0 then W1 of its first column, then of its second; rows_reader.cpp) over every hidden tile of the
+// job's x, decoded and multiplied as the down's are (gguf_decode_pipeline.hpp) into DEST tile 0 and packed in FP32 to
+// the group's slot of cb_gguf_gu_sums; then the group's sums back into DEST and the activation on the pack thread ->
+// cb_activated. cb_gguf_gu_sums is one full-width slot, half groups included, so that the tiles a group reads back
+// never cross the CB's end (tile indices do not wrap). The
+// pack thread runs the decodes and the activation in its program order, each set up again after the other; the math
+// thread issues no SFPU work.
+namespace gguf_gu {
+constexpr uint32_t fmt = MOE_W0_W1_GGUF_FMT;
+constexpr auto L = ckernel::gguf::page_layout<static_cast<ckernel::gguf::Format>(fmt)>();
+constexpr uint32_t cb_pages_id = get_named_compile_time_arg_val("cb_gguf_gu_pages");
+constexpr uint32_t cb_sums_id = get_named_compile_time_arg_val("cb_gguf_gu_sums");
+static_assert(get_named_compile_time_arg_val("gguf_gu_sums_tiles") == group_tiles, "cb_gguf_gu_sums is one group slot");
+static_assert(hidden_tiles % L.group_tiles == 0, "the hidden size is whole K groups");
+static_assert(single_chunks == 1, "W0/W1 as GGUF records takes x in one chunk");
+using Lookups = gguf_pipeline::CodebookLookups<fmt, gguf_pipeline::LookupSplit{}, cb_pages_id>;
+
+FORCE_INLINE void gate_up_one_row_tile(const CoreGroups& groups, PackTarget& pack_target, Lookups& lookups) {
+    CircularBuffer cb_x(cb_x_id);
+    CircularBuffer cb_activated(cb_activated_id);
+    CircularBuffer cb_sums(cb_sums_id);
+    pack_target.select(false);
+    cb_x.wait_front(chunk_tiles * row_tiles);
+    cb_activated.reserve_back(row_tiles * activated_tiles);
+    reconfig_full_operand_srca(cb_w_id, cb_pages_id);
+    for (uint32_t column_group = 0; column_group < groups.column_groups; ++column_group) {
+        const uint32_t width = groups.columns().width(column_group);
+        gguf_pipeline::decode_matmul_init<fmt>(cb_x_id, cb_pages_id);
+        pack_reconfig_data_format(cb_activated_id, cb_sums_id);
+        cb_sums.reserve_back(group_tiles);
+        for (uint32_t group_tile = 0; group_tile < width; ++group_tile) {
+            tile_regs_acquire();
+            uint32_t in0_ready = 0;  // x is in cb_x already
+            gguf_pipeline::decode_matmul<fmt, 32, hidden_tiles, hidden_tiles, 0>(
+                cb_pages_id, cb_x_id, 0, hidden_tiles, lookups, in0_ready);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile<true>(0, cb_sums_id, group_tile);
+            tile_regs_release();
+        }
+        cb_sums.push_back(group_tiles);
+        ckernel::dest_srca_mm_uninit();
+        pack_reconfig_data_format(cb_sums_id, cb_activated_id);
+        reconfig_full_operand_srca(cb_pages_id, cb_sums_id);
+        copy_init(cb_sums_id);
+        // GELU initializes in PackActivation
+        if constexpr (activation_function != MoEActivationFunction::GELU) {
+            ::moe_activation::pack_init_activation<activation_function>();
+        }
+        tile_regs_acquire();
+        cb_sums.wait_front(group_tiles);
+        UNPACK(({
+            const LocalCBInterface& sums = get_local_cb_interface(cb_sums_id);
+            ASSERT(sums.fifo_rd_ptr + width * sums.fifo_page_size <= sums.fifo_limit);
+        }));
+        for (uint32_t group_tile = 0; group_tile < width; ++group_tile) {
+            copy_tile(cb_sums_id, group_tile, group_tile);
+        }
+        cb_sums.pop_front(group_tiles);
+        tile_regs_commit();
+        pack_activation(width, expert_rows::group_columns * column_group);
+        tile_regs_release();
+        reconfig_full_operand_srca(cb_sums_id, cb_pages_id);
+    }
+    reconfig_full_operand_srca(cb_pages_id, cb_w_id);
+    cb_x.pop_front(chunk_tiles * row_tiles);
+    cb_activated.push_back(row_tiles * activated_tiles);
+}
+}  // namespace gguf_gu
+
+gguf_gu::Lookups gguf_gu_lookups;
+#endif
+
 // row tiles of this group's job `job` (cb_ctl, rows_reader.cpp); always 1 with row_tiles = 1
 FORCE_INLINE uint32_t row_tiles_of_job(uint32_t job) {
     return weight_stationary ? CircularBuffer(cb_ctl_id).read_tile_value(0, 1 + job) : 1;
@@ -469,6 +547,10 @@ FORCE_INLINE uint32_t row_tiles_of_job(uint32_t job) {
 
 FORCE_INLINE void gate_up_projection(
     uint32_t job, const CoreGroups& groups, WeightStream& weights, PackTarget& pack_target) {
+#if MOE_W0_W1_GGUF
+    gguf_gu::gate_up_one_row_tile(groups, pack_target, gguf_gu_lookups);
+    return;
+#endif
     const uint32_t job_row_tiles = row_tiles_of_job(job);
     if (job_row_tiles == 1) {
         gate_up_one_row_tile(groups, weights, pack_target);

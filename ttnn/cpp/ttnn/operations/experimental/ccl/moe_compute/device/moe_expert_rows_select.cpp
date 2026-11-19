@@ -226,8 +226,10 @@ std::optional<std::string> input_layout_refusal(const MoEComputeParams& args, co
         {"W2", &tensor_args.matmul_w2_tensor},
     }};
     for (const auto& [name, tensor] : weights) {
-        // W2 as GGUF records: UINT32 words of the prepared records (prepare_w2_gguf_tensor_for_moe_compute)
-        const bool gguf = tensor == &tensor_args.matmul_w2_tensor && args.w2_gguf_dtype.has_value();
+        // GGUF records: UINT32 words of the prepared records (prepare_w2_gguf_tensor_for_moe_compute,
+        // prepare_w0_w1_gguf_tensor_for_moe_compute)
+        const bool gguf = (tensor == &tensor_args.matmul_w2_tensor && args.w2_gguf_dtype.has_value()) ||
+                          (tensor == &tensor_args.matmul_w0_w1_tensor && args.w0_w1_gguf_dtype.has_value());
         const DataType expected = gguf ? DataType::UINT32 : DataType::BFLOAT4_B;
         if (tensor->dtype() != expected) {
             return fmt::format("the {} weights are {}, expected {}", name, tensor->dtype(), expected);
@@ -388,8 +390,11 @@ namespace {
 std::optional<MoEExpertRowsParams> choose_path(
     const MoEComputeParams& args, const MoEComputeInputs& tensor_args, ForcedKernel forced, uint32_t budget) {
     auto* mesh_device = tensor_args.tilize_input_tensor.device();
-    // W2 as GGUF records: only the expert rows path decodes them, on Blackhole, with jobs of one row tile
+    // W2 (and W0/W1) as GGUF records: only the expert rows path decodes them, on Blackhole, with jobs of one row tile
     const bool gguf = args.w2_gguf_dtype.has_value();
+    TT_FATAL(
+        gguf || !args.w0_w1_gguf_dtype.has_value(),
+        "moe_compute: W0/W1 as GGUF records (w0_w1_gguf_dtype) needs W2 as GGUF records (w2_gguf_dtype)");
     if (gguf) {
         TT_FATAL(
             forced != ForcedKernel::Ring,
@@ -435,11 +440,21 @@ std::optional<MoEExpertRowsParams> choose_path(
                 *args.w2_gguf_dtype, shape.hidden_tiles(), shape.intermediate_tiles(), shape.has_bias)) {
             return ring_with_reason(forced, *refusal);
         }
-        const uint32_t gguf_cbs = gguf_w2_cb_bytes(
+        uint32_t gguf_cbs = gguf_cb_bytes(
             gguf_w2_layout(*args.w2_gguf_dtype, shape.hidden_tiles(), shape.intermediate_tiles(), shard_banks.size()));
+        if (args.w0_w1_gguf_dtype.has_value()) {
+            if (const auto refusal = gguf_w0_w1_refusal(
+                    *args.w0_w1_gguf_dtype, shape.hidden_tiles(), shape.intermediate_tiles(), shape.has_bias)) {
+                return ring_with_reason(forced, *refusal);
+            }
+            gguf_cbs +=
+                gguf_cb_bytes(gguf_w0_w1_layout(
+                    *args.w0_w1_gguf_dtype, shape.hidden_tiles(), shape.intermediate_tiles(), shard_banks.size())) +
+                kGgufSumsBytes;
+        }
         if (gguf_cbs >= budget) {
             return ring_with_reason(
-                forced, fmt::format("the GGUF W2 reader's CBs ({} B) exceed the {} B CB budget", gguf_cbs, budget));
+                forced, fmt::format("the GGUF weight readers' CBs ({} B) exceed the {} B CB budget", gguf_cbs, budget));
         }
         budget -= gguf_cbs;
     }
@@ -524,7 +539,8 @@ std::optional<MoEExpertRowsParams> choose_path(
         .activation_limit = args.activation_limit,
         .math_fidelity = args.math_fidelity,
         .fp32_dest_acc_en = fp32_dest_acc_en,
-        .w2_gguf_dtype = args.w2_gguf_dtype};
+        .w2_gguf_dtype = args.w2_gguf_dtype,
+        .w0_w1_gguf_dtype = args.w0_w1_gguf_dtype};
 }
 
 }  // namespace

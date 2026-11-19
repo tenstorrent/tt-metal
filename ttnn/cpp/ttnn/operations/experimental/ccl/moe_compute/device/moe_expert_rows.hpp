@@ -55,7 +55,8 @@ struct MoEExpertRowsParams {
     std::optional<float> activation_limit;
     tt::tt_metal::MathFidelity math_fidelity = tt::tt_metal::MathFidelity::LoFi;
     bool fp32_dest_acc_en = false;
-    std::optional<tt::tt_metal::DataType> w2_gguf_dtype;  // MoEComputeParams::w2_gguf_dtype
+    std::optional<tt::tt_metal::DataType> w2_gguf_dtype;     // MoEComputeParams::w2_gguf_dtype
+    std::optional<tt::tt_metal::DataType> w0_w1_gguf_dtype;  // MoEComputeParams::w0_w1_gguf_dtype
 
     auto attributes() const {
         using ttsl::reflection::Attribute;
@@ -80,6 +81,7 @@ struct MoEExpertRowsParams {
         attrs.emplace_back("math_fidelity", static_cast<uint32_t>(math_fidelity));
         attrs.emplace_back("fp32_dest_acc_en", fp32_dest_acc_en);
         attrs.emplace_back("w2_gguf_dtype", w2_gguf_dtype);
+        attrs.emplace_back("w0_w1_gguf_dtype", w0_w1_gguf_dtype);
         return attrs;
     }
 };

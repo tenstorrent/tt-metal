@@ -40,7 +40,8 @@ std::vector<ttnn::Tensor> moe_compute(
     const std::optional<float>& activation_limit = std::nullopt,
     tt::tt_metal::MathFidelity math_fidelity = tt::tt_metal::MathFidelity::LoFi,
     bool fp32_dest_acc_en = false,
-    const std::optional<tt::tt_metal::DataType>& w2_gguf_dtype = std::nullopt);
+    const std::optional<tt::tt_metal::DataType>& w2_gguf_dtype = std::nullopt,
+    const std::optional<tt::tt_metal::DataType>& w0_w1_gguf_dtype = std::nullopt);
 
 std::vector<ttnn::CoreCoord> get_moe_combine_cores(
     ttnn::MeshDevice* mesh_device,

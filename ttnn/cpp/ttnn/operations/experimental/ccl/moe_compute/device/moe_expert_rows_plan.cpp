@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <set>
+#include <string_view>
 
 #include <tt-metalium/experimental/gguf.hpp>
 #include <tt-metalium/discovery/hal.hpp>
@@ -670,38 +671,38 @@ CombineLayout combine_layout(uint32_t tokens, uint32_t top_k, uint32_t hidden_si
     return layout;
 }
 
-std::optional<std::string> gguf_w2_refusal(
-    tt::tt_metal::DataType dtype, uint32_t hidden_tiles, uint32_t intermediate_tiles, bool has_bias) {
+namespace {
+
+// Why the expert rows path cannot take a weight of K = k_tiles tiles (`what`) as GGUF records of `dtype`, or nullopt.
+std::optional<std::string> gguf_refusal(
+    std::string_view what, tt::tt_metal::DataType dtype, uint32_t k_tiles, uint32_t n_tiles, bool has_bias) {
     // TQ2_0's decode matmul is a kernel of its own, not the per-tile weight pipeline the expert rows kernels share;
     // the expanded layouts are not taken yet
     if (dtype == tt::tt_metal::DataType::GGUF_TQ2_0 || tt::tt_metal::experimental::is_gguf_expanded(dtype)) {
-        return fmt::format("W2 as GGUF records does not take {}", dtype);
+        return fmt::format("{} as GGUF records does not take {}", what, dtype);
     }
     if (has_bias) {
-        return std::string("W2 as GGUF records takes no bias");
+        return fmt::format("{} as GGUF records takes no bias", what);
     }
     const tt::tt_metal::experimental::GgufTraits& f = tt::tt_metal::experimental::gguf_traits(dtype);
-    if (intermediate_tiles % f.group_tiles != 0 || (intermediate_tiles * 32) % f.block_elems != 0) {
+    if (k_tiles % f.group_tiles != 0 || (k_tiles * 32) % f.block_elems != 0) {
         return fmt::format(
-            "intermediate size {} is not whole {} K groups of {} rows",
-            intermediate_tiles * 32,
-            dtype,
-            f.page_height());
+            "{}'s K of {} is not whole {} K groups of {} rows", what, k_tiles * 32, dtype, f.page_height());
     }
-    if (hidden_tiles == 0) {
-        return std::string("hidden size 0");
+    if (n_tiles == 0) {
+        return fmt::format("{} has no N tiles", what);
     }
     return std::nullopt;
 }
 
-GgufW2Layout gguf_w2_layout(
-    tt::tt_metal::DataType dtype, uint32_t hidden_tiles, uint32_t intermediate_tiles, uint32_t num_shards) {
+// Records of K = k_tiles tiles, at most most_tiles N tiles per ring position.
+GgufRecordLayout gguf_layout(tt::tt_metal::DataType dtype, uint32_t k_tiles, uint32_t most_tiles) {
     const tt::tt_metal::experimental::GgufTraits& f = tt::tt_metal::experimental::gguf_traits(dtype);
-    GgufW2Layout layout;
+    GgufRecordLayout layout;
     layout.dtype = dtype;
     layout.record_bytes = f.page_bytes();
-    layout.record_stride = tt::round_up(layout.record_bytes, kGgufW2RecordAlignment);
-    layout.k_groups = intermediate_tiles / f.group_tiles;
+    layout.record_stride = tt::round_up(layout.record_bytes, kGgufRecordAlignment);
+    layout.k_groups = k_tiles / f.group_tiles;
     layout.pages_per_record = f.group_tiles / f.page_tiles;
     layout.l1_page_bytes = f.l1_page_bytes();
     // the reader loops of the GGUF matmul (gguf_record_reader.hpp): MXFP4's records whole as two pages of a codes part
@@ -719,17 +720,44 @@ GgufW2Layout gguf_w2_layout(
         layout.in_flight = 1;
         layout.ring_pages = 2 * layout.pages_per_record;
     }
+    layout.slice_bytes = tt::round_up(most_tiles * layout.k_groups * layout.record_stride, kGgufRowBytes);
+    return layout;
+}
+
+}  // namespace
+
+std::optional<std::string> gguf_w2_refusal(
+    tt::tt_metal::DataType dtype, uint32_t hidden_tiles, uint32_t intermediate_tiles, bool has_bias) {
+    return gguf_refusal("W2", dtype, intermediate_tiles, hidden_tiles, has_bias);
+}
+
+std::optional<std::string> gguf_w0_w1_refusal(
+    tt::tt_metal::DataType dtype, uint32_t hidden_tiles, uint32_t intermediate_tiles, bool has_bias) {
+    return gguf_refusal("W0/W1", dtype, hidden_tiles, intermediate_tiles, has_bias);
+}
+
+GgufRecordLayout gguf_w2_layout(
+    tt::tt_metal::DataType dtype, uint32_t hidden_tiles, uint32_t intermediate_tiles, uint32_t num_shards) {
     uint32_t most_tiles = 0;
     for (const ShardLayout& shard : shard_layouts(hidden_tiles, intermediate_tiles, false, num_shards)) {
         most_tiles = std::max(most_tiles, shard.output_tiles);
     }
-    layout.slice_bytes = tt::round_up(most_tiles * layout.k_groups * layout.record_stride, kGgufW2RowBytes);
-    return layout;
+    return gguf_layout(dtype, intermediate_tiles, most_tiles);
 }
 
-uint32_t gguf_w2_cb_bytes(const GgufW2Layout& layout) {
+GgufRecordLayout gguf_w0_w1_layout(
+    tt::tt_metal::DataType dtype, uint32_t hidden_tiles, uint32_t intermediate_tiles, uint32_t num_shards) {
+    // a W0 and a W1 tile per intermediate column
+    uint32_t most_tiles = 0;
+    for (const ShardLayout& shard : shard_layouts(hidden_tiles, intermediate_tiles, false, num_shards)) {
+        most_tiles = std::max(most_tiles, 2 * shard.columns);
+    }
+    return gguf_layout(dtype, hidden_tiles, most_tiles);
+}
+
+uint32_t gguf_cb_bytes(const GgufRecordLayout& layout) {
     const uint32_t pages = layout.ring_pages * layout.page_bytes;
-    const uint32_t stage = gguf_w2_staged(layout) ? kGgufW2RecordSlots * layout.record_stride : 0;
+    const uint32_t stage = gguf_staged(layout) ? kGgufRecordSlots * layout.record_stride : 0;
     return align_to_part(pages) + align_to_part(stage);
 }
 

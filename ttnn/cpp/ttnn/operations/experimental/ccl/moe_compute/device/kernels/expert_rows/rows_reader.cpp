@@ -822,89 +822,126 @@ FORCE_INLINE void stream_weights(
 }
 
 #if MOE_W2_GGUF
-// W2 as GGUF records (MOE_W2_GGUF_FMT): per down pass, this core's output tiles of the job's expert, each tile's K
-// groups in order, from the slice of that (layer, expert) in this ring position's bank (moe_expert_rows_plan.hpp
-// GgufW2Layout), into cb_gguf_pages as the decoder's pages, by the GGUF matmul's reader loops
-// (gguf_record_reader.hpp): one-page records directly, MXFP4's as two pages, larger ones staged in cb_gguf_stage. The
-// reader does every codebook lookup.
-namespace gguf_w2 {
-using namespace experimental::gguf;
-constexpr auto FMT = static_cast<Format>(MOE_W2_GGUF_FMT);
-constexpr bool expanded = false;
-using R = gguf_reader::Record<FMT, expanded>;
-constexpr uint32_t P = R::pages;
-constexpr bool staged = P > 1 && FMT != Format::MXFP4;  // MXFP4's two pages are read whole (moe_expert_rows_plan.hpp)
-constexpr uint32_t record_bytes = get_named_compile_time_arg_val("gguf_record_bytes");
-constexpr uint32_t record_stride = get_named_compile_time_arg_val("gguf_record_stride");
-constexpr uint32_t k_groups = get_named_compile_time_arg_val("gguf_k_groups");
-constexpr uint32_t slice_bytes = get_named_compile_time_arg_val("gguf_slice_bytes");
-constexpr uint32_t page = get_named_compile_time_arg_val("gguf_page_bytes");      // bytes per cb_gguf_pages page
-constexpr uint32_t ring = get_named_compile_time_arg_val("gguf_ring_pages");      // cb_gguf_pages pages
-constexpr uint32_t unit = get_named_compile_time_arg_val("gguf_unit");            // one-page records per unit
-constexpr uint32_t in_flight = get_named_compile_time_arg_val("gguf_in_flight");  // units / records in flight
-constexpr uint32_t slots = 3;  // expert_rows_host::kGgufW2RecordSlots
-static_assert(record_bytes == R::bytes, "a record is its scale rows then its codes parts");
-constexpr bool lookups = is_codebook<FMT>() && !expanded;
+// Weights as GGUF records: per pass, this core's N tiles of the job's expert (W2: its output tiles; W0/W1: its column
+// tiles), each tile's K groups in order, from the slice of that (layer, expert) in this ring position's bank
+// (moe_expert_rows_plan.hpp GgufRecordLayout), into the page CB as the decoder's pages, by the GGUF matmul's reader
+// loops (gguf_record_reader.hpp): one-page records directly, MXFP4's as two pages, larger ones staged in the stage CB.
+// The reader does every codebook lookup.
+alignas(4) std::uint16_t gguf_table_copy[1024 / 2];  // local_level_table
 
-alignas(4) std::uint16_t table_copy[1024 / 2];  // local_level_table
+template <
+    uint32_t fmt,
+    uint32_t pages_cb,
+    uint32_t stage_cb,
+    uint32_t record_bytes,
+    uint32_t record_stride,
+    uint32_t k_groups,
+    uint32_t slice_bytes,
+    uint32_t page,       // bytes per page CB page
+    uint32_t ring,       // page CB pages
+    uint32_t unit,       // one-page records per unit
+    uint32_t in_flight>  // units / records in flight
+struct GgufStream {
+    static constexpr auto FMT = static_cast<experimental::gguf::Format>(fmt);
+    static constexpr bool expanded = false;
+    using R = gguf_reader::Record<FMT, expanded>;
+    static constexpr uint32_t P = R::pages;
+    // MXFP4's two pages are read whole (moe_expert_rows_plan.hpp)
+    static constexpr bool staged = P > 1 && FMT != experimental::gguf::Format::MXFP4;
+    static constexpr uint32_t slots = 3;  // expert_rows_host::kGgufRecordSlots
+    static constexpr bool lookups = experimental::gguf::is_codebook<FMT>() && !expanded;
+    static_assert(record_bytes == R::bytes, "a record is its scale rows then its codes parts");
 
-FORCE_INLINE void stream_pass(
-    const Noc& noc, uint32_t bank, uint32_t w2_addr, uint32_t expert, uint32_t first_tile, uint32_t tiles) {
-    CircularBuffer pages(get_named_compile_time_arg_val("cb_gguf_pages"));
-    uint32_t next = first_tile * k_groups;
-    const uint32_t total = tiles * k_groups;
-    auto record_address = [&]() {
-        return get_noc_addr_from_bank_id<true>(bank, w2_addr + expert * slice_bytes + next++ * record_stride);
-    };
-    if constexpr (P == 1) {
-        gguf_reader::single_page_records<ring, unit, in_flight, page>(
-            noc, pages, total, [&](uint32_t offset, uint32_t trid) {
-                noc_async_read_set_trid(trid);
-                noc_async_read(record_address(), pages.get_write_ptr() + offset, record_bytes);
-            });
-    } else if constexpr (FMT == Format::MXFP4) {
-        gguf_reader::paired_page_records<FMT, ring, in_flight, page>(
-            noc, pages, total, [&](uint32_t offset, uint32_t trid) {
-                noc_async_read_set_trid(trid);
-                noc_async_read(record_address(), pages.get_write_ptr() + offset, record_bytes);
-            });
-    } else {
-        // IQ2_S's 2 KiB level table is copied to the stack; the 4 KiB tables (IQ1_S, IQ1_M) stay in L1.
-        [[maybe_unused]] alignas(4) std::uint16_t stack_copy[table_entries<FMT>() == 1024 ? 1024 : 2];
-        [[maybe_unused]] const std::uint16_t* table = nullptr;
-        CircularBuffer stage(get_named_compile_time_arg_val("cb_gguf_stage"));
-        gguf_reader::staged_records<FMT, expanded, page, slots, in_flight>(
-            noc,
-            pages,
-            stage.get_write_ptr(),  // reserved once by kernel_main, never pushed
-            record_stride,
-            total,
-            [&](uint32_t slot, uint32_t trid) {
-                noc_async_read_set_trid(trid);
-                noc_async_read(record_address(), stage.get_write_ptr() + slot * record_stride, record_bytes);
-            },
-            [&]() {
-                if constexpr (lookups) {
-                    if constexpr (table_entries<FMT>() * 2 <= 1024) {
-                        table = local_level_table<FMT>(table_copy);
-                    } else if (total >= 3) {  // the copy pays off over a few records
-                        table = local_level_table<FMT, sizeof(stack_copy)>(stack_copy);
-                    } else {
-                        table = level_table<FMT>();
-                    }
-                }
-            },
-            [&](const uint32_t first, auto&& spread_scales) {
-                spread_scales();
-                if constexpr (lookups) {
-                    gguf_reader::lookup_pages<FMT, P>(first, page, table, 0, 1, 1);
-                    asm volatile("fence" ::: "memory");
-                }
-            });
+    // Once, before the first pass: the stage CB's slots (never pushed).
+    static FORCE_INLINE void reserve_stage() {
+        if constexpr (staged) {
+            CircularBuffer(stage_cb).reserve_back(1);
+        }
     }
-    noc_async_read_set_trid(0);
-}
-}  // namespace gguf_w2
+
+    static FORCE_INLINE void stream_pass(
+        const Noc& noc, uint32_t bank, uint32_t addr, uint32_t expert, uint32_t first_tile, uint32_t tiles) {
+        using namespace experimental::gguf;
+        CircularBuffer pages(pages_cb);
+        uint32_t next = first_tile * k_groups;
+        const uint32_t total = tiles * k_groups;
+        auto record_address = [&]() {
+            return get_noc_addr_from_bank_id<true>(bank, addr + expert * slice_bytes + next++ * record_stride);
+        };
+        if constexpr (P == 1) {
+            gguf_reader::single_page_records<ring, unit, in_flight, page>(
+                noc, pages, total, [&](uint32_t offset, uint32_t trid) {
+                    noc_async_read_set_trid(trid);
+                    noc_async_read(record_address(), pages.get_write_ptr() + offset, record_bytes);
+                });
+        } else if constexpr (FMT == Format::MXFP4) {
+            gguf_reader::paired_page_records<FMT, ring, in_flight, page>(
+                noc, pages, total, [&](uint32_t offset, uint32_t trid) {
+                    noc_async_read_set_trid(trid);
+                    noc_async_read(record_address(), pages.get_write_ptr() + offset, record_bytes);
+                });
+        } else {
+            // Level tables of at most 1 KiB are copied to local memory; the larger ones (IQ2_S, IQ1_S, IQ1_M) stay in
+            // L1, as this kernel's stack has no room for them.
+            [[maybe_unused]] const std::uint16_t* table = nullptr;
+            CircularBuffer stage(stage_cb);
+            gguf_reader::staged_records<FMT, expanded, page, slots, in_flight>(
+                noc,
+                pages,
+                stage.get_write_ptr(),  // reserved once (reserve_stage), never pushed
+                record_stride,
+                total,
+                [&](uint32_t slot, uint32_t trid) {
+                    noc_async_read_set_trid(trid);
+                    noc_async_read(record_address(), stage.get_write_ptr() + slot * record_stride, record_bytes);
+                },
+                [&]() {
+                    if constexpr (lookups) {
+                        if constexpr (table_entries<FMT>() * 2 <= 1024) {
+                            table = local_level_table<FMT>(gguf_table_copy);
+                        } else {
+                            table = level_table<FMT>();
+                        }
+                    }
+                },
+                [&](const uint32_t first, auto&& spread_scales) {
+                    spread_scales();
+                    if constexpr (lookups) {
+                        gguf_reader::lookup_pages<FMT, P>(first, page, table, 0, 1, 1);
+                        asm volatile("fence" ::: "memory");
+                    }
+                });
+        }
+        noc_async_read_set_trid(0);
+    }
+};
+
+using GgufW2 = GgufStream<
+    MOE_W2_GGUF_FMT,
+    get_named_compile_time_arg_val("cb_gguf_pages"),
+    get_named_compile_time_arg_val("cb_gguf_stage"),
+    get_named_compile_time_arg_val("gguf_record_bytes"),
+    get_named_compile_time_arg_val("gguf_record_stride"),
+    get_named_compile_time_arg_val("gguf_k_groups"),
+    get_named_compile_time_arg_val("gguf_slice_bytes"),
+    get_named_compile_time_arg_val("gguf_page_bytes"),
+    get_named_compile_time_arg_val("gguf_ring_pages"),
+    get_named_compile_time_arg_val("gguf_unit"),
+    get_named_compile_time_arg_val("gguf_in_flight")>;
+#if MOE_W0_W1_GGUF
+using GgufW0W1 = GgufStream<
+    MOE_W0_W1_GGUF_FMT,
+    get_named_compile_time_arg_val("cb_gguf_gu_pages"),
+    get_named_compile_time_arg_val("cb_gguf_gu_stage"),
+    get_named_compile_time_arg_val("gguf_gu_record_bytes"),
+    get_named_compile_time_arg_val("gguf_gu_record_stride"),
+    get_named_compile_time_arg_val("gguf_gu_k_groups"),
+    get_named_compile_time_arg_val("gguf_gu_slice_bytes"),
+    get_named_compile_time_arg_val("gguf_gu_page_bytes"),
+    get_named_compile_time_arg_val("gguf_gu_ring_pages"),
+    get_named_compile_time_arg_val("gguf_gu_unit"),
+    get_named_compile_time_arg_val("gguf_gu_in_flight")>;
+#endif
 #endif
 
 }  // namespace
@@ -935,7 +972,8 @@ void kernel_main() {
     const uint32_t device_id = get_arg_val<uint32_t>(arg++);
     const bool half_column = get_arg_val<uint32_t>(arg++) == 1;
     const bool half_output = get_arg_val<uint32_t>(arg++) == 1;
-    [[maybe_unused]] const uint32_t output_tiles = get_arg_val<uint32_t>(arg++);  // real W2 output tiles
+    [[maybe_unused]] const uint32_t output_tiles = get_arg_val<uint32_t>(arg++);        // real W2 output tiles
+    [[maybe_unused]] const uint32_t first_column_group = get_arg_val<uint32_t>(arg++);  // in this ring position
     const CommonArgs common = common_args();
     const bool root = core_index == 0;
 
@@ -982,22 +1020,34 @@ void kernel_main() {
     const uint32_t passes = 2 * jobs.count;
     StreamCursor cursor(jobs, groups, passes, w0_w1_addr, w2_addr, bank, common.piece_banks_arg);
 #if MOE_W2_GGUF
-    // the gate/up passes stream their BFLOAT4_B blocks into cb_w as without GGUF, each down pass its records
+    // the gate/up passes stream their BFLOAT4_B blocks into cb_w as without GGUF (W0/W1 as GGUF records: their
+    // records), each down pass its records
     static_assert(!weight_stationary, "W2 as GGUF records takes jobs of one row tile");
-    if constexpr (gguf_w2::staged) {
-        CircularBuffer(get_named_compile_time_arg_val("cb_gguf_stage")).reserve_back(1);
-    }
-    const uint32_t weight_slots = cb_w.get_write_ptr();
-    uint32_t streamed = 0;
+    GgufW2::reserve_stage();
+#if MOE_W0_W1_GGUF
+    GgufW0W1::reserve_stage();
+#endif
+    [[maybe_unused]] const uint32_t weight_slots = cb_w.get_write_ptr();
+    [[maybe_unused]] uint32_t streamed = 0;
     for (uint32_t pass_index = 0; pass_index < passes; ++pass_index) {
         const Pass pass = pass_at(pass_index, passes, jobs.count);
         if (pass.projection == Projection::GateUp) {
+#if MOE_W0_W1_GGUF
+            GgufW0W1::stream_pass(
+                noc,
+                bank,
+                w0_w1_addr,
+                jobs.expert(pass.job),
+                expert_rows::group_tiles * first_column_group,
+                groups.columns().tiles());
+#else
             cursor.pass = pass_index;
             const uint32_t blocks = single_pass_blocks(groups, Projection::GateUp);
             stream_weights(noc, cb_w, cursor, blocks, bank, weight_slots, streamed);
             streamed += blocks;
+#endif
         } else {
-            gguf_w2::stream_pass(
+            GgufW2::stream_pass(
                 noc, bank, w2_addr, jobs.expert(pass.job), expert_rows::group_tiles * first_output_group, output_tiles);
         }
     }

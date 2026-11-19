@@ -128,6 +128,10 @@ void bind_moe_compute(nb::module_& mod) {
           (``prepare_w2_gguf_tensor_for_moe_compute``), decoded on the device. Blackhole, the expert rows path only:
           a call that path cannot take fails. Part of the program cache key.
 
+        - ``w0_w1_gguf_dtype`` (optional): W0/W1 are GGUF records of this GGUF dtype
+          (``prepare_w0_w1_gguf_tensor_for_moe_compute``), decoded on the device; needs ``w2_gguf_dtype``. Part of the
+          program cache key.
+
         - ``compute_only`` (default ``False``): When ``True``, run only the expert
           matmuls and skip the A2A combine. The op then returns **5** tensors (the
           matmul output is the final output, slot 4) instead of 6, and all combine-path
@@ -280,7 +284,8 @@ void bind_moe_compute(nb::module_& mod) {
         nb::arg("activation_limit") = nb::none(),
         nb::arg("math_fidelity") = tt::tt_metal::MathFidelity::LoFi,
         nb::arg("fp32_dest_acc_en") = false,
-        nb::arg("w2_gguf_dtype") = nb::none());
+        nb::arg("w2_gguf_dtype") = nb::none(),
+        nb::arg("w0_w1_gguf_dtype") = nb::none());
 }
 
 void bind_get_moe_combine_cores(nb::module_& mod) {
@@ -499,6 +504,24 @@ void bind_moe_compute_utils(nb::module_& mod) {
         &ttnn::experimental::prepare_w2_gguf_tensor_for_moe_compute,
         nb::arg("mesh_device"),
         nb::arg("w2"),
+        nb::kw_only(),
+        nb::arg("L"),
+        nb::arg("E"),
+        nb::arg("hidden_size"),
+        nb::arg("intermediate_size"));
+
+    ttnn::bind_function<"prepare_w0_w1_gguf_tensor_for_moe_compute", "ttnn.experimental.">(
+        mod,
+        R"doc(
+        W0/W1 as GGUF records for moe_compute's expert rows path (``w0_w1_gguf_dtype``). ``w0`` and ``w1`` are lists
+        of L * E host GGUF tensors (``ttnn.experimental.from_gguf``) of one GGUF dtype, (layer, expert) order, each
+        ``[hidden_size, intermediate_size]``. Returns them on ``mesh_device``, the records of each ring position's W0
+        and W1 column tiles in its DRAM bank; only bits move.
+        )doc",
+        &ttnn::experimental::prepare_w0_w1_gguf_tensor_for_moe_compute,
+        nb::arg("mesh_device"),
+        nb::arg("w0"),
+        nb::arg("w1"),
         nb::kw_only(),
         nb::arg("L"),
         nb::arg("E"),
