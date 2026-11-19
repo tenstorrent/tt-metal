@@ -3,13 +3,34 @@
 
 """Program descriptors of the sparse-MLA piece, launched with ``ttnn.generic_op`` on one chip.
 
-    read_rows   the row reader alone: selected packed rows -> BF16 K tiles in a tensor (reader test, read rate)
+    read_rows   the row readers and converters alone: selected packed rows -> BF16 K tiles in a tensor
     attend      rows by id from DRAM -> partial (O, max, sum) per user and head (layout.py states the contract)
     append      one new packed row per user at a given position
 
-Tensors (all on the chip the program runs on):
-    kv    the prefill stack's packed KV storage, [slots, 1, R, 656] fp8_e4m3 ROW_MAJOR, ND-sharded in DRAM
-    sel   the selection table, uint32 [1, 1, 1 + users, topk] ROW_MAJOR (layout.selection_table)
+Cores (layout.sblocks): 8 S-blocks of 2 reader / converter cores and 8 attention cores (8 heads each). Chunk c
+(128 list entries) of user u is served by S-block (u + c) % 8, so 8 users with at most 128 rows each run side by
+side; a user's S-blocks merge their partials along a tree and the user's partial ends on S-block u.
+
+Interfaces to the other pieces of the decode layer
+---------------------------------------------------
+kv    (from prefill, and from ``append``) the prefill stack's packed KV storage of this chip,
+      [slots, 1, R, 656] fp8_e4m3 ROW_MAJOR, ND-sharded [1, 1, 32, 656] round-robin over the DRAM banks;
+      slot = user * num_layers + layer, ``layer`` is a common runtime argument of the readers.
+sel   (from the selection: pieces 4 and 6) uint32 [1, 1, 1 + users, topk] ROW_MAJOR, any buffer a TensorAccessor
+      reads: row 0 = how many of each user's picks this chip holds, row 1 + u = their rows in this chip's slab
+      of the user's slot (row(p) = (p // 4096) * 128 + p % 128), valid entries first, any order, no holes. It
+      must be complete when the program starts.
+q     (from the query all-to-all: piece 7) page (u, g) = the absorbed queries of heads 8g .. 8g + 7 of user u:
+      reference/attention_decode.py ``latent_queries`` (q_nope W_k | q_rope), [8, 576] BF16 as 18 tiles of
+      [8, 32], in the cache's frame (tt/frames.py tail_to_device) and NOT scaled (the softmax scale 1/16 is
+      applied in the exponent). Read once by attention core (b, g) for every user S-block b has a chunk of.
+out   (to the cross-chip merge: piece 6) page (u, g) = the partial of user u, heads 8g .. 8g + 7: O as 16 tiles
+      of [8, 32] BF16 (unnormalised, latent space), then one [8, 32] tile with max in column 0 and sum in column
+      1 (max of the UNSCALED logits), then a status page. Written by attention core (u, g), which also holds it
+      in its cb_final_o / cb_final_ms until it is written: a fused merge can take it from there. The sink is not
+      in it. A user without rows on the chip gets O = 0, sum = 0, max = layout.EMPTY_MAX.
+append: ``rows`` are packed rows (656 bytes) as the prefill stack packs them (per_token_cast_to_fp8 with
+      power-of-two scales, pack_scaled_fp8_kv_cache); ``positions`` come from a device tensor.
 """
 
 from __future__ import annotations
