@@ -48,23 +48,35 @@ void kernel_main() {
     Noc noc;
     experimental::CB rows_cb(cb_rows);
 
-    // Scratch for the header and one chunk's ids (one page, reserved once and never pushed).
+    // Scratch (one page, reserved once and never pushed): [ids of the current chunk | ids of chunk 0 of user
+    // `block` | header]. Chunk 0 of user `block` is this S-block's chunk whenever that user has a row, so its
+    // ids are fetched together with the header instead of after it.
     cb_reserve_back(cb_idx, 1);
-    volatile tt_l1_ptr uint32_t* idx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_idx));
+    volatile tt_l1_ptr uint32_t* ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_idx));
+    volatile tt_l1_ptr uint32_t* early_ids = ids + CHUNK;
+    volatile tt_l1_ptr uint32_t* header = ids + 2 * CHUNK;
+    const bool early = block < USERS;
 
-    noc_async_read(sel.get_noc_addr(0), reinterpret_cast<uint32_t>(idx), USERS * sizeof(uint32_t));
+    noc_async_read(sel.get_noc_addr(0), reinterpret_cast<uint32_t>(header), USERS * sizeof(uint32_t));
+    if (early) {
+        noc_async_read(sel.get_noc_addr(1 + block), reinterpret_cast<uint32_t>(early_ids), CHUNK * sizeof(uint32_t));
+    }
     noc_async_read_barrier();
     uint32_t counts[sm::MAX_USERS];
     for (uint32_t u = 0; u < USERS; ++u) {
-        counts[u] = idx[u];
+        counts[u] = header[u];
     }
 
     sm::for_each_chunk<USERS, GROUPS, CHUNK>(counts, block, [&](uint32_t u, uint32_t c, uint32_t valid) {
-        noc_async_read(
-            sel.get_noc_addr(1 + u, c * CHUNK * sizeof(uint32_t)),
-            reinterpret_cast<uint32_t>(idx),
-            valid * sizeof(uint32_t));
-        noc_async_read_barrier();
+        volatile tt_l1_ptr uint32_t* idx = early_ids;
+        if (!(early && u == block && c == 0)) {
+            idx = ids;
+            noc_async_read(
+                sel.get_noc_addr(1 + u, c * CHUNK * sizeof(uint32_t)),
+                reinterpret_cast<uint32_t>(idx),
+                valid * sizeof(uint32_t));
+            noc_async_read_barrier();
+        }
 
         const uint32_t slabs = sm::ceil_div(valid, sm::TILE_ROWS);
 #ifndef SM_READ_ONLY
