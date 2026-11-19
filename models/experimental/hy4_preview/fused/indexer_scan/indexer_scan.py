@@ -119,12 +119,16 @@ class ScanConfig:
     mode: str = "tree"  # "scores": store the scores | "local": every core's own top-2048 | "tree": the chip's
     fidelity: str = "hifi4"
     blocks_per_pass: int = 8  # key blocks per DEST pass (FP32 full-sync DEST holds 8 tiles)
-    blocks_per_read: int = 16  # key blocks per DRAM read (stream_depth > 0: per NOC packet, at most 3)
-    k_depth_reads: int = 2  # DRAM reads the key CB holds (stream_depth 0)
-    stream_depth: int = 0  # 0: one awaited read at a time; N: N packets in flight on their own transaction ids
-    reader_noc: int = 1  # NoC the key stream arrives on
-    placement: str = "grid"  # "grid": core (user, bank); "bank_rows" / "rows": a bank's cores by its DRAM endpoint
-    selectors: str = "dram"  # head-sum selector tiles: read from a DRAM tensor | "l1": resident, rewritten in place
+    # The key stream. stream_depth N > 0: NOC packets of blocks_per_read blocks (at most 3 = 13,056 bytes), N in
+    # flight on their own transaction ids. 0: one awaited read of blocks_per_read blocks at a time.
+    stream_depth: int = 4
+    blocks_per_read: int | None = None  # default: 3 per packet, or 16 per awaited read
+    k_depth_reads: int = 2  # awaited reads the key CB holds (stream_depth 0)
+    reader_noc: int = 0  # NoC the key stream arrives on
+    # "rows": a bank's cores on the worker row of its NOC0 DRAM endpoint (best at 8 users); "grid": core
+    # (user, bank), one rectangle per user (cheaper to launch for one user); "bank_rows": an earlier row heuristic
+    placement: str = "rows"
+    selectors: str = "l1"  # head-sum selector tiles: "l1" resident, rewritten in place | "dram": read from a tensor
     ablate: int = 0  # measurement only: 1 = no key reads from DRAM, 2 = no scoring arithmetic (results are garbage)
 
     def __post_init__(self):
@@ -134,6 +138,8 @@ class ScanConfig:
         assert self.stripe_rows % (TILE * BANKS) == 0, "every slot must start on DRAM bank 0"
         assert self.num_chips & (self.num_chips - 1) == 0 and self.chip_block & (self.chip_block - 1) == 0
         assert self.blocks_per_pass in (1, 2, 4, 8) and 0 <= self.stream_depth <= 8
+        if self.blocks_per_read is None:
+            self.blocks_per_read = 3 if self.stream_depth else 16
         if self.stream_depth:
             assert self.blocks_per_read * KEY_BLOCK_BYTES <= 16384, "a packet is one NOC burst (16,384 bytes)"
         else:

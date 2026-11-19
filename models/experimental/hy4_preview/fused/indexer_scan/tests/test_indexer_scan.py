@@ -491,7 +491,10 @@ def test_compile_cut_and_ablations(mesh_device, users, rows):
     isc.Cut(scan).compile()
     for mode, ablate in (("scores", 2), ("tree", 1), ("tree", 3)):
         build(mesh_device, users, rows, mode, keys, ablate=ablate).compile()
-    build(mesh_device, users, rows, "tree", keys, selectors="l1").compile()
+    # the earlier forms of the reader: awaited reads, selectors from DRAM
+    build(mesh_device, users, rows, "tree", keys, stream_depth=0, placement="grid", reader_noc=1).compile()
+    build(mesh_device, users, rows, "tree", keys, stream_depth=0, selectors="dram").compile()
+    build(mesh_device, users, rows, "tree", keys, selectors="dram").compile()
     for packet, depth in ((3, 4), (2, 6), (1, 8)):
         scan = build(
             mesh_device, users, rows, "tree", keys, selectors="l1", stream_depth=depth, blocks_per_read=packet,

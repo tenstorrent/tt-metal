@@ -193,17 +193,38 @@ void kernel_main() {
             padded_left -= first_pushed;
         }
 
+        if constexpr (stream_depth > 0) {
+            // The query first: the compute kernel starts on the key blocks as they land.
+            noc_async_read_barrier_with_trid(side_trid);
+            cb_push_back(cb_qt, key_block_tiles);
+        }
         if constexpr (selectors_in_l1) {
             // Selector tile c holds the 32 multipliers in column c (row = head) and zeros elsewhere; the zeros
-            // are the tensor's own and are never written.
+            // are the tensor's own and are never written. Element (h, c) is word (h / 16) * 512 + (c / 16) * 256
+            // + (h % 16) * 16 + c % 16 of its tile. Written 8 tiles at a time, the key stream served in between.
             volatile tt_l1_ptr uint16_t* weights = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(meta + step_weights);
-            volatile tt_l1_ptr uint16_t* sel = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_sel));
+            uint16_t multiplier[32];
             for (uint32_t h = 0; h < 32; ++h) {
-                const uint16_t value = weights[h];
-                for (uint32_t c = 0; c < 32; ++c) {
-                    sel[c * (bf16_tile_bytes / 2) + tile_word(h, c)] = value;
+                multiplier[h] = weights[h];
+            }
+            uint16_t* sel = reinterpret_cast<uint16_t*>(get_write_ptr(cb_sel));
+            for (uint32_t c = 0; c < 32; ++c) {
+                uint16_t* column = sel + c * (bf16_tile_bytes / 2) + ((c >> 4) << 8) + (c & 15);
+                for (uint32_t h = 0; h < 16; ++h) {
+                    column[h << 4] = multiplier[h];
+                    column[512 + (h << 4)] = multiplier[16 + h];
+                }
+                if constexpr (stream_depth > 0) {
+                    if ((c & 7) == 7 && issued_packets != landed_packets) {
+                        land_packet();
+                        while (issue_packet()) {
+                        }
+                    }
                 }
             }
+        }
+        if constexpr (stream_depth > 0) {
+            cb_push_back(cb_sel, 32);
         }
     }
 
@@ -220,12 +241,12 @@ void kernel_main() {
     const bool has_centred = minus_centre != 0 && (num_valid >> 10) != 0;
     if (has_masked) {
         cb_reserve_back(cb_mask, 2);
-        volatile tt_l1_ptr uint32_t* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_mask));
+        uint32_t* words = reinterpret_cast<uint32_t*>(get_write_ptr(cb_mask));
         for (uint32_t i = 0; i < 2 * bf16_tile_bytes / 4; ++i) {
             words[i] = 0;
         }
-        volatile tt_l1_ptr uint16_t* u_tile = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_mask));
-        volatile tt_l1_ptr uint16_t* m_tile = u_tile + bf16_tile_bytes / 2;
+        uint16_t* u_tile = reinterpret_cast<uint16_t*>(get_write_ptr(cb_mask));
+        uint16_t* m_tile = u_tile + bf16_tile_bytes / 2;
         const uint32_t whole_cols = in_tile >> 5;
         const uint32_t part_rows = in_tile & 31;
         const uint32_t seen_cols = whole_cols + (part_rows ? 1 : 0);
@@ -244,27 +265,23 @@ void kernel_main() {
     }
     if (has_centred) {
         cb_reserve_back(cb_centre, 2);
-        volatile tt_l1_ptr uint32_t* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_centre));
+        uint32_t* words = reinterpret_cast<uint32_t*>(get_write_ptr(cb_centre));
         for (uint32_t i = 0; i < 2 * bf16_tile_bytes / 4; ++i) {
             words[i] = 0;
         }
-        volatile tt_l1_ptr uint16_t* u_tile = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_centre));
-        volatile tt_l1_ptr uint16_t* m_tile = u_tile + bf16_tile_bytes / 2;
+        uint16_t* u_tile = reinterpret_cast<uint16_t*>(get_write_ptr(cb_centre));
+        uint16_t* m_tile = u_tile + bf16_tile_bytes / 2;
         for (uint32_t i = 0; i < 32; ++i) {
             u_tile[tile_word(i, 0)] = bf16_one;
             m_tile[tile_word(0, i)] = minus_centre;
         }
     }
 
-    if (num_blocks) {
-        if constexpr (stream_depth > 0) {
-            noc_async_read_barrier_with_trid(side_trid);
-        } else {
+    if constexpr (stream_depth == 0) {
+        if (num_blocks) {
             noc_async_read_barrier();
-        }
-        cb_push_back(cb_qt, key_block_tiles);
-        cb_push_back(cb_sel, 32);
-        if constexpr (stream_depth == 0) {
+            cb_push_back(cb_qt, key_block_tiles);
+            cb_push_back(cb_sel, 32);
             cb_push_back(cb_k, first_pushed * key_block_tiles);
         }
     }
