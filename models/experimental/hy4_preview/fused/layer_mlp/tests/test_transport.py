@@ -1,0 +1,186 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The layer program's two cross-chip steps with no compute between them (fused/layer_common/transport.py): the
+broadcast X1' of [8, 6144] BF16 from the root chip into every chip's hub buffer, and the reduce X6 of every chip's
+partial output to the root, landing as F on the cores of the root's iHC site.
+
+Rungs, smallest first (RULES.md; each alone and with -x on its first run):
+
+    HY4_MOCK=1 run_in_ktree.sh mk8b_xfer_mock <this file> -k "galaxy and exact"       (the mock runs whole-mesh programs only)
+    TT_METAL_OPERATION_TIMEOUT_SECONDS=15 run_in_ktree.sh mk8b_xfer_solo <this file> -x -k "solo and exact"
+    ... -k "pair_row and exact", "pair_col and exact", "row and exact", "col and exact", "galaxy and exact"
+    run_in_ktree.sh mk8b_xfer_latency <this file> -x -k latency
+
+exact: three rounds on fresh data; x bit-equal on every chip, F the exact sum (the partials are small integers, so
+every Float32 add and both roundings to BFloat16 are exact), every word at rest afterwards.
+latency: the program as a trace, 20 replays and one synchronize, 1 and 8 calls per trace; stage times from the
+cores' stamps (kernels built with timing). Log lines start with HY4_MK8."""
+
+import os
+
+import pytest
+import torch
+from loguru import logger
+
+import ttnn
+from models.experimental.hy4_preview.fused.common import tracing
+from models.experimental.hy4_preview.fused.layer_common import transport as tp
+from models.experimental.hy4_preview.tt import prefill_bridge as pb
+
+MESH = (8, 4)
+TRACE_REGION = 32 << 20
+PAYLOAD = 98304  # [8, 6144] BF16
+HUB, SENDER = (3, 2), (1, 6)
+REDUCE = [(2, 6), (3, 6), (4, 6), (5, 6), (6, 6), (5, 8), (6, 8), (11, 8)]
+SITE_ORIGIN, SITE_COLS, SITE_ROWS = (0, 4), 8, 3  # the root's iHC site cores: F lands there
+CYCLE_NS = float(os.environ.get("HY4_CYCLE_NS", "0.741"))  # one tick of the cores' wall clock (1350 MHz)
+
+galaxy = pytest.mark.parametrize(
+    "device_params, mesh_device", [(dict(pb.device_params(), trace_region_size=TRACE_REGION), MESH)], indirect=True, ids=["8x4"]
+)
+
+RUNGS = {
+    "solo": [(0, 0)],
+    "pair_row": [(0, 0), (0, 1)],
+    "pair_col": [(0, 0), (1, 0)],
+    "row": [(0, c) for c in range(4)],
+    "col": [(r, 0) for r in range(8)],
+    "galaxy": None,
+}
+
+
+def site_cores():
+    return [(SITE_ORIGIN[0] + x, SITE_ORIGIN[1] + y) for y in range(SITE_ROWS) for x in range(SITE_COLS)]
+
+
+def site_set():
+    x, y = SITE_ORIGIN
+    return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x + SITE_COLS - 1, y + SITE_ROWS - 1))])
+
+
+def bf16_host(data):
+    return ttnn.from_torch(data, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+
+
+def write_per_chip(mesh_device, tensor, data):
+    """data [chips, rows, 256] -> the hub buffer ``tensor`` of every chip."""
+    shards = [bf16_host(data[i]) for i in range(data.shape[0])]
+    ttnn.copy_host_to_device_tensor(ttnn.from_host_shards(shards, mesh_device.shape), tensor)
+
+
+def read_chip(tensor, chip):
+    return ttnn.to_torch(ttnn.get_device_tensors(tensor)[chip]).float()
+
+
+class Setup:
+    def __init__(self, mesh_device, rung, timing=False, wait_limit=30_000_000):
+        self.mesh = mesh_device
+        self.topo = tp.Topology(tuple(mesh_device.shape), (0, 0), RUNGS[rung])
+        self.t = tp.Transport(mesh_device, self.topo, HUB, SENDER, REDUCE, PAYLOAD, timing=timing, wait_limit=wait_limit)
+        self.source = tp.core_buffer(mesh_device, [HUB], PAYLOAD)
+        self.partial = tp.core_buffer(mesh_device, [HUB], PAYLOAD)
+        sites = site_cores()
+        per = len(sites) // len(REDUCE)
+        self.f = tp.core_buffer(mesh_device, site_set(), PAYLOAD // len(sites))
+        self.targets = [sites[k * per : (k + 1) * per] for k in range(len(REDUCE))]
+        self.io, self.desc = self.t.xfer_program(self.source, self.partial, self.targets, tp.address(self.f))
+        self.chips = mesh_device.get_num_devices()
+
+    def set(self, seed):
+        g = torch.Generator().manual_seed(seed)
+        x = (torch.randn(PAYLOAD // 512, 256, generator=g) * 3).to(torch.bfloat16).float()
+        partial = torch.randint(-3, 4, (self.chips, PAYLOAD // 512, 256), generator=g).float()
+        write_per_chip(self.mesh, self.source, x[None].repeat(self.chips, 1, 1))
+        write_per_chip(self.mesh, self.partial, partial)
+        ttnn.synchronize_device(self.mesh)
+        return x, partial
+
+    def run(self):
+        if tp.is_mock():
+            ttnn.experimental.prepare_generic_op(self.io, self.desc)
+        else:
+            ttnn.generic_op(self.io, self.desc)
+
+    def read_f(self):
+        return read_chip(self.f, self.topo.chip(self.topo.root)).reshape(-1, 256)
+
+    def check(self, x, partial, label):
+        status = self.t.status()
+        assert not status, f"{label}: words not at rest: {status}"
+        wrong_x = [c for c in self.topo.chips if not torch.equal(read_chip(self.t.x, self.topo.chip(c)).reshape(-1, 256), x)]
+        want = sum(partial[self.topo.chip(c)] for c in self.topo.chips)
+        got = self.read_f()
+        diff = int((got != want).sum())
+        logger.info(
+            f"HY4_MK8 xfer {label}: {len(self.topo.chips)} chips, x bit-equal on {len(self.topo.chips) - len(wrong_x)} of "
+            f"them, F elements wrong {diff} of {want.numel()} (max abs err {float((got - want).abs().max()):.3g})"
+        )
+        assert not wrong_x, f"{label}: x differs on {wrong_x}"
+        assert diff == 0, f"{label}: F is not the sum of the partials"
+
+
+@galaxy
+@pytest.mark.parametrize("rung", list(RUNGS), ids=list(RUNGS))
+def test_exact(mesh_device, rung):
+    if tp.is_mock() and RUNGS[rung] is not None:
+        pytest.skip("the mock runs whole-mesh programs only")
+    s = Setup(mesh_device, rung)
+    logger.info(
+        f"HY4_MK8 xfer {rung}: L1 per core for words, staging and landings {s.t.l1_bytes()} B, chunk {s.t.chunk}, "
+        f"routes of the broadcast {len(s.topo.x_routes())}, allocated per core "
+        f"{ttnn.get_memory_view(mesh_device, ttnn.BufferType.L1).total_bytes_allocated_per_bank}"
+    )
+    if tp.is_mock():
+        s.run()
+        return
+    for round_ in range(3):
+        x, partial = s.set(100 * round_ + len(rung))
+        s.run()
+        ttnn.synchronize_device(mesh_device)
+        try:
+            s.check(x, partial, f"{rung} round {round_}")
+        except AssertionError:
+            logger.info(f"HY4_MK8 xfer {rung} round {round_} FAILED: {s.t.status()}")
+            raise
+
+
+def us(ticks):
+    return (ticks & 0xFFFFFFFF) * CYCLE_NS / 1e3
+
+
+@galaxy
+@pytest.mark.parametrize("rung", ["pair_row", "row", "col", "galaxy"])
+def test_latency(mesh_device, rung):
+    if tp.is_mock():
+        pytest.skip("timing needs the board")
+    out = {}
+    for timing in (False, True):
+        s = Setup(mesh_device, rung, timing=timing)
+        x, partial = s.set(7)
+        s.run()
+        ttnn.synchronize_device(mesh_device)
+        s.check(x, partial, f"{rung} before the trace")
+        for calls in (1, 8):
+            r = tracing.traced_ms(mesh_device, s.run, calls=calls)
+            out[(timing, calls)] = r["replay_ms"] * 1e3
+            logger.info(
+                f"HY4_MK8 xfer latency {rung} timing={timing} {calls} call(s) per trace: {r['replay_ms'] * 1e3:.1f} us per "
+                f"call (rounds {[round(v * 1e3, 1) for v in r['rounds_ms']]})"
+            )
+        s.check(x, partial, f"{rung} after the traces")
+        if timing:
+            hubs = s.t.stamps(lambda c: HUB)
+            arrive = {c: us(v[1] - v[0]) for c, v in hubs.items()}
+            fed = {c: us(v[2] - v[1]) for c, v in hubs.items()}
+            red = s.t.stamps(lambda c: REDUCE[0] if s.topo.is_head(c) else None)
+            root = red[s.topo.root]
+            logger.info(
+                f"HY4_MK8 xfer stages {rung} (us, each core's own clock from its kernel's start): x arrives at the hub "
+                f"root {arrive[s.topo.root]:.1f}, others min {min(arrive.values()):.1f} max {max(arrive.values()):.1f}; "
+                f"hub feed {max(fed.values()):.1f} max; root reduce core 0: stage 1 landed {us(root[1] - root[0]):.1f}, "
+                f"stage 2 landed {us(root[2] - root[0]):.1f}, F written {us(root[3] - root[0]):.1f}"
+            )
+        for t in (s.source, s.partial, s.f, s.t.x):
+            ttnn.deallocate(t)
+        s.t.release()

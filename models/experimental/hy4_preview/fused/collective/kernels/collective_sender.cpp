@@ -20,6 +20,15 @@
 //              number of routes, then that many route indices
 //   then the routing plane connection manager's arguments (ttnn.setup_routing_plane_connection).
 // Compile-time args: the number of routes (one packet header each; ops over the same ring share them).
+//
+// Forms a program built outside collective.py's Fragment may ask for (fused/layer_common/sender.py), all off in a
+// Fragment's argument table:
+//   - the first argument with bit 31 set: the ready word is not a program semaphore but the persistent L1 word at
+//     that address (bits 0..30) on this core. The sender takes the bits it served off the word when it ends, so the
+//     word is zero again for the next launch (a program semaphore is rewritten by the launch itself).
+//   - an op's number of routes with bit 8 set (OP_NO_OWN_SLOT): the payload goes to the routes only; this chip has
+//     no slot of its own in the landing and counts nothing here (a member of a reduce towards another chip).
+//   - no routes at all (compile-time arg 0) and no connections: every op is this chip's own copy (a one-chip run).
 
 #include <cstdint>
 
@@ -40,8 +49,12 @@ using namespace tt::tt_fabric;
 constexpr uint32_t num_routes = get_compile_time_arg_val(0);
 constexpr uint32_t MAX_OPS = 16;  // two bits each in one ready word
 static_assert(
-    num_routes >= 1 && num_routes <= MEM_PACKET_HEADER_POOL_SIZE / MaxDMProcessorsPerCoreType / PACKET_HEADER_MAX_SIZE,
+    num_routes <= MEM_PACKET_HEADER_POOL_SIZE / MaxDMProcessorsPerCoreType / PACKET_HEADER_MAX_SIZE,
     "the sender's routes exceed this RISC's share of the packet header pool");
+constexpr uint32_t header_slots = num_routes == 0 ? 1 : num_routes;
+constexpr uint32_t READY_IS_ADDRESS = 1u << 31;
+constexpr uint32_t OP_ROUTES_MASK = 0xFFu;
+constexpr uint32_t OP_NO_OWN_SLOT = 1u << 8;
 
 namespace {
 
@@ -56,6 +69,7 @@ struct Op {
     uint32_t parity_stride;
     uint32_t ctrl;
     uint32_t num_routes;
+    uint32_t own_slot;    // 0: the payload goes to the routes only (OP_NO_OWN_SLOT)
     uint32_t route_args;  // index of this op's first route index argument
 };
 
@@ -81,7 +95,9 @@ void kernel_main() {
         op.slot = get_arg_val<uint32_t>(arg++);
         op.parity_stride = get_arg_val<uint32_t>(arg++);
         op.ctrl = get_arg_val<uint32_t>(arg++);
-        op.num_routes = get_arg_val<uint32_t>(arg++);
+        const uint32_t routes_word = get_arg_val<uint32_t>(arg++);
+        op.num_routes = routes_word & OP_ROUTES_MASK;
+        op.own_slot = (routes_word & OP_NO_OWN_SLOT) ? 0u : 1u;
         op.route_args = arg;
         arg += op.num_routes;
     }
@@ -92,8 +108,8 @@ void kernel_main() {
 
     // One packet header per route, routed once: the routes do not change over the program.
     PacketHeaderPool::reset();
-    volatile tt_l1_ptr PACKET_HEADER_TYPE* headers[num_routes];
-    uint8_t route_connection[num_routes];
+    volatile tt_l1_ptr PACKET_HEADER_TYPE* headers[header_slots];
+    uint8_t route_connection[header_slots];
     for (uint32_t r = 0; r < num_routes; ++r) {
         const size_t ra = route_table + r * ROUTE_ARGS;
         volatile tt_l1_ptr PACKET_HEADER_TYPE* header = PacketHeaderPool::allocate_header();
@@ -118,7 +134,10 @@ void kernel_main() {
     stamps[1] = hy4_collective::now();
     WAYPOINT("MKSR");
 
-    volatile tt_l1_ptr uint32_t* ready = hy4_collective::word(get_semaphore(ready_id));
+    const bool ready_is_address = (ready_id & READY_IS_ADDRESS) != 0;
+    volatile tt_l1_ptr uint32_t* ready =
+        hy4_collective::word(ready_is_address ? (ready_id & ~READY_IS_ADDRESS) : get_semaphore(ready_id));
+    uint32_t served_bits = 0;
     const uint32_t all_ops = num_ops >= 32 ? 0xFFFFFFFFu : ((1u << num_ops) - 1u);
     uint32_t pending = all_ops;
 #if HY4_COLLECTIVE_WAIT_LIMIT != 0
@@ -144,7 +163,9 @@ void kernel_main() {
                 get_noc_addr(lx, ly, op.ctrl + hy4_collective::CTRL_COUNTER + 16 * parity);
 
             // This chip's own slot.
-            noc_async_write(op.staging, get_noc_addr(lx, ly, slot), op.bytes);
+            if (op.own_slot) {
+                noc_async_write(op.staging, get_noc_addr(lx, ly, slot), op.bytes);
+            }
 
             for (uint32_t offset = 0; offset < op.bytes; offset += op.chunk) {
                 const bool last = offset + op.chunk >= op.bytes;
@@ -172,7 +193,10 @@ void kernel_main() {
             // landing core cannot see its round complete, and so cannot hand the next payload into the same
             // staging buffer, while a packet of this one is still being read from it.
             noc_async_write_barrier();
-            noc_semaphore_inc(counter, 1);
+            if (op.own_slot) {
+                noc_semaphore_inc(counter, 1);
+            }
+            served_bits += 1u << (2 * k + parity);
             pending &= ~(1u << k);
             served = true;
         }
@@ -202,6 +226,12 @@ void kernel_main() {
     noc_async_writes_flushed();
     fabric.close();
     noc_async_full_barrier();
+    if (ready_is_address && served_bits != 0) {
+        // A persistent ready word: what was served comes off it (an atomic of this core on itself: a hand-over
+        // of a later op may be adding to the word at this moment when a wait ran out).
+        noc_semaphore_inc(get_noc_addr(reinterpret_cast<uint32_t>(ready)), 0u - served_bits);
+        noc_async_atomic_barrier();
+    }
 #if HY4_COLLECTIVE_TIMING
     stamps[4] = hy4_collective::now();
     for (uint32_t i = 0; i < 5; ++i) {
