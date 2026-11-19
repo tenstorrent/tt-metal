@@ -8,7 +8,10 @@ The lab program (lab.py) runs `reps` matmuls in one launch; it is captured as a 
 back with one synchronize (fused/common/tracing.py), for reps = 1 and reps = 1 + N. (t(1 + N) - t(1)) / N is the time
 of one matmul without the launch; t(1) is the launch with one matmul and one pack.
 
-Units (8 token rows):
+Forms: custom_mm (the tree's, LoFi); "<schedule> merge / finalize / plain" for 8 token rows by how the split
+accumulators are handled; "rows16 <schedule>" for 16 token rows (hifi_mm16).
+
+Units:
     q_a           K 6144 (192 K tiles, blocks of 32) x 2 output tiles, BFP8: a projection unit of 64 columns
     q_a_bfp4      the same from BFP4
     gate_up       K 6144 x 2 output tiles (one gate tile, one up tile: a pair of a routed expert), BFP4
@@ -61,6 +64,12 @@ FORMS = {
     "hifi4 merge": ("hifi4", "dense_split_exact", False),
     "hifi4 finalize": ("hifi4", "dense_split", False),
     "hifi4 plain": ("hifi4", "dense", False),
+    # 16 token rows (hifi_mm16): the same weights, [16, 32] row tiles
+    "rows16 lofi": ("lofi", "dense", False),
+    "rows16 hifi2": ("hifi2", "dense", False),
+    "rows16 p02": ("p02", "dense", False),
+    "rows16 hifi3": ("hifi3", "dense", False),
+    "rows16 hifi4": ("hifi4", "dense", False),
 }
 _units = [u for u in os.environ.get("HY4_FID_COST_UNITS", ",".join(UNITS)).split(",") if u]
 _results = []
@@ -70,13 +79,14 @@ def timed(device, unit, form, reps):
     kt, ct, fmt, kb, column_major = UNITS[unit]
     fidelity, layout, ref = FORMS[form]
     passes, step = LAB.FIDELITIES[fidelity]
+    rows = 16 if form.startswith("rows16") else 8
     op = LAB.Lab(
-        device, kt, ct, fmt=fmt, passes=passes, step=step, kb=kb, reps=reps, ref=ref, column_major=column_major, layout=layout
+        device, kt, ct, fmt=fmt, rows=rows, passes=passes, step=step, kb=kb, reps=reps, ref=ref, column_major=column_major, layout=layout
     )
     try:
         g = torch.Generator().manual_seed(3)
         op.set_w(torch.randn(LAB.TILE * kt, LAB.TILE * ct, generator=g) * 0.05)
-        op.set_x(torch.randn(8, LAB.TILE * kt, generator=g))
+        op.set_x(torch.randn(rows, LAB.TILE * kt, generator=g))
         if LAB.MOCK:
             op()
             return None
@@ -94,8 +104,9 @@ def test_cost(device, unit, form):
         return
     kt, ct, fmt, kb, _ = UNITS[unit]
     per = (many - one) / EXTRA
-    mvmuls = 4 * kt * ct * LAB.FIDELITIES[FORMS[form][0]][0]
-    _results.append(dict(unit=unit, form=form, launch_and_one_us=one, per_matmul_us=per, mvmuls=mvmuls))
+    rows = 16 if form.startswith("rows16") else 8
+    mvmuls = 4 * (rows // 8) * kt * ct * LAB.FIDELITIES[FORMS[form][0]][0]
+    _results.append(dict(unit=unit, form=form, rows=rows, launch_and_one_us=one, per_matmul_us=per, mvmuls=mvmuls))
     logger.info(
         f"HY4_MK9 cost {unit} ({kt} K tiles x {ct}, {fmt}) [{form}]: {per:.2f} us per matmul "
         f"({1e3 * per / mvmuls:.2f} ns per MVMUL, {mvmuls} MVMULs); the launch with one matmul {one:.2f} us "

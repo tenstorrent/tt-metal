@@ -139,3 +139,29 @@ def test_projections_probe(device, fmt, layout, which):
                 )
     finally:
         op.close()
+
+
+@pytest.mark.parametrize("fidelity", ["lofi", "hifi2", "hifi4", "p02"])
+@pytest.mark.parametrize("fmt", ["bfp4", "bfp8"])
+def test_dense_rows16(device, fmt, fidelity):
+    """hifi_mm16 on the q_a-sized unit: 16 rows of BF16 x against random weights."""
+    g = torch.Generator().manual_seed(6)
+    w = torch.randn(6144, 64, generator=g) * 6144**-0.5
+    x = x_values(16, 6144, 8, seed=7)
+    passes, step = LAB.FIDELITIES[fidelity]
+    op = LAB.Lab(device, 192, 2, fmt=fmt, rows=16, passes=passes, step=step, kb=32)
+    try:
+        op.set_w(w)
+        op.set_x(x)
+        op()
+        if LAB.MOCK:
+            return
+        out = op.read()
+    finally:
+        op.close()
+    exact = x.double() @ LAB.stored(w, fmt).double()
+    err = out.double() - exact
+    logger.info(
+        f"HY4_MK9 dense rows16 K6144 x8 {fmt} {fidelity}: rel_rms={(err.pow(2).sum().sqrt() / exact.pow(2).sum().sqrt()).item():.3e} "
+        f"gain={((out.double() * exact).sum() / exact.pow(2).sum()).item():.5f}"
+    )

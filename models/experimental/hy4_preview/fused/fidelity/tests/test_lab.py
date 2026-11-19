@@ -150,3 +150,17 @@ def test_exact_merge(device, shape, fidelity, layout):
 @pytest.mark.parametrize("fidelity", ["lofi", "hifi2", "hifi4"])
 def test_exact_merge_column_major(device, fidelity):
     run_exact(device, f"merge column-major {fidelity}", 6, 4, fidelity=fidelity, layout="dense_split_exact", column_major=True)
+
+
+@pytest.mark.parametrize("layout", ["dense", "default"])
+@pytest.mark.parametrize("fidelity", ["lofi", "hifi2", "hifi4", "p02"])
+@pytest.mark.parametrize("shape", [(2, 2, 2, 1), (6, 3, 2, 3), (4, 1, 1, 1), (192, 2, 32, 1)])
+def test_rows16(device, shape, fidelity, layout):
+    """hifi_mm16: 16 token rows per pass over the weights. shape: (K tiles, ct, block, matmuls per launch)."""
+    kt, ct, kb, reps = shape
+    run_exact(device, f"rows 16 {shape} {fidelity} {layout}", kt, ct, rows=16, fidelity=fidelity, kb=kb, layout=layout, reps=reps)
+
+
+@pytest.mark.parametrize("fidelity", ["lofi", "hifi4"])
+def test_rows16_column_major(device, fidelity):
+    run_exact(device, f"rows 16 column-major {fidelity}", 6, 4, rows=16, fidelity=fidelity, column_major=True)

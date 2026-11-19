@@ -71,7 +71,7 @@ class Lab:
         x_fmt="bf16",
         core=(0, 0),
     ):
-        assert rows in (1, 2, 4, 8) and fmt in DTYPES and layout in LAYOUTS
+        assert rows in (1, 2, 4, 8, 16) and fmt in DTYPES and layout in LAYOUTS
         self.device, self.kt, self.ct, self.fmt, self.rows = device, kt, ct, fmt, rows
         self.kb = kt if kb is None else kb
         self.column_major = column_major
@@ -109,6 +109,9 @@ class Lab:
             defines.append(("LAB_MERGE", "1"))
         if column_major:
             defines.append(("LAB_COLUMN_MAJOR", "1"))
+        if rows == 16:  # hifi_mm16: two faces of 16 rows, no split accumulators
+            assert layout in ("dense", "default") and not ref, layout
+            defines.append(("LAB_ROWS16", "1"))
         compute = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True, math_approx_mode=False, dst_full_sync_en=True
         )

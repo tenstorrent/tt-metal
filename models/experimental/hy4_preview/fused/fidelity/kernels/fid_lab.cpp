@@ -14,6 +14,7 @@
 // defines: LAB_LAYOUT (0 Default, 1 DefaultSplitAcc, 2 Dense, 3 DenseSplitAcc, 4 Compact)
 //          LAB_COLUMN_MAJOR  the weight tiles are column-major (read_transposed); needs kb == kt
 //          LAB_REF           the tree's custom_mm instead of hifi_mm (passes must be 1)
+//          LAB_ROWS16        [16, 32] row tiles through hifi_mm16 (layout Dense or Default)
 //          LAB_MERGE         SplitAcc layouts: hifi_mm_merge (exact, SFPU) instead of the last block's finalize
 
 #include <cstdint>
@@ -61,7 +62,9 @@ void kernel_main() {
     static_assert(kt % kb == 0, "blocks of kb K tiles");
     constexpr uint32_t n_blocks = kt / kb;
 
-#ifdef LAB_REF
+#ifdef LAB_ROWS16
+    hifi_mm16_block_init<passes, phase_step, layout>(cb_x, cb_w, cb_out, ct);
+#elif defined(LAB_REF)
     static_assert(passes == 1, "custom_mm is LoFi");
     custom_mm_block_init<transpose, layout>(cb_x, cb_w, cb_out, ct);
 #else
@@ -76,7 +79,9 @@ void kernel_main() {
         tile_regs_acquire();
         for (uint32_t b = 0; b < n_blocks; ++b) {
             const uint32_t w0 = read_transposed ? 0 : b * kb * ct;
-#ifdef LAB_REF
+#ifdef LAB_ROWS16
+            hifi_mm16_block<layout, read_transposed>(cb_x, cb_w, b * kb, w0, 0, kb, ct);
+#elif defined(LAB_REF)
             if (split && b + 1 == n_blocks) {
                 custom_mm_block<layout, split, read_transposed>(cb_x, cb_w, b * kb, w0, 0, kb, ct);
             } else {
