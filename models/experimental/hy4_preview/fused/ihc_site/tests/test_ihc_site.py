@@ -161,6 +161,36 @@ def _debug_report(tag, site, cfg, fn, x, T):
     )
 
 
+def _stage_report(tag, site, cfg, base, scale_ab):
+    """Every stage after the projection against the host applied to the device's own inputs of that stage, so a
+    stage that is off shows by itself whatever the stages before it did: the exchange and normalisation (sum of the
+    cores' partials), the sigmoid parametrisation, the broadcast into the coefficient page, the statistic."""
+    K, C, n = site.K, cfg.dim, cfg.n
+    d = [site.debug_to_torch(core) for core in range(K)]
+    sent = max(
+        max((dk["part_mix"] - dk["proj"]).abs().max().item(), (dk["part_ss"] - dk["ss"]).abs().max().item()) for dk in d
+    )
+    mix_sum = sum(dk["part_mix"].double() for dk in d)
+    ss_sum = sum(dk["part_ss"].double() for dk in d).sum(-1, keepdim=True)
+    mix_exp = mix_sum * torch.rsqrt(ss_sum / (n * C) + cfg.norm_eps)
+    mix_dev, g_dev = d[0]["mix"].double(), d[0]["g"].double()
+    ones = torch.ones(n, dtype=torch.float64)
+    scale_row = torch.cat([ones * float(scale_ab[0]), ones * float(scale_ab[1])])
+    gain = torch.cat([ones, ones * float(cfg.magnitude)])
+    g_exp = torch.sigmoid(mix_dev * scale_row + base.double()) * gain + cfg.eps
+    pre, post = site.coef_to_torch(layout.ROWS)
+    y2 = sum(dk["y2"].double() for dk in d).sum(-1)
+    stat_exp = torch.rsqrt(y2 / C + cfg.norm_eps)
+    stat = site.stat_to_torch(layout.ROWS).double()
+    logger.info(
+        f"HY4_IHC_SITE {tag} stages on the device's own data: partial as sent max_abs={sent:.3e}, "
+        f"exchange + normalise max_abs={(mix_dev - mix_exp).abs().max():.3e}, "
+        f"sigmoid max_abs={(g_dev - g_exp).abs().max():.3e}, "
+        f"broadcast max_abs={(torch.cat([pre, post], -1).double() - g_dev).abs().max():.3e}, "
+        f"statistic max_rel={((stat - stat_exp).abs() / stat_exp).max():.3e}"
+    )
+
+
 # ---------------------------------------------------------------------------------------------
 # What the SFPU delivers in fp32: the mixes replayed on the host with one fp32 rounding per multiply-add
 # ---------------------------------------------------------------------------------------------
@@ -349,6 +379,7 @@ def test_pre(device, C, K, weights, T):
     pre, post = site.coef_to_torch(T)
     stat = site.stat_to_torch(T)
     _debug_report(chk.tag, site, cfg, fn, x, T)
+    _stage_report(chk.tag, site, cfg, base, scale)
     chk.pcc("y vs ref", r_y, y)
     logger.info(
         f"HY4_IHC_SITE {chk.tag} coefficients vs ref: max_abs pre={(pre - r_pre).abs().max():.3e} "
@@ -441,6 +472,7 @@ def test_post_pre(device, C, K, weights, T, y_dtype):
     pre, post = site.coef_to_torch(T)
     stat = site.stat_to_torch(T)
     _debug_report(chk.tag, site, cfg, fn_b, out, T)
+    _stage_report(chk.tag, site, cfg, base_b, scale_b)
     chk.pcc("streams vs ref", r_x, out)
     _report_sfpu(f"{chk.tag} streams", out, lambda mode: _sfpu_model_post(x, f, post_a, mode))
     chk.pcc("y vs ref", r_y, y)
@@ -675,6 +707,7 @@ def test_root_exchange(device, C, K):
     y, stat = site.rows_to_torch(d_y, T), site.stat_to_torch(T)
     pre, post = site.coef_to_torch(T)
     _debug_report(f"{chk.tag} pre", site, cfg, fn_a, x, T)
+    _stage_report(f"{chk.tag} pre", site, cfg, base_a, scale_a)
     chk.pcc("pre: y vs ref", r_y, y)
     chk.true("pre: coefficients within 2e-3 of the reference", max((pre - r_pre).abs().max().item(), (post - r_post_a).abs().max().item()) < 2e-3)
     chk.rel("pre: 1/rms(y) vs own y", torch.rsqrt(y.double().pow(2).mean(-1) + cfg.norm_eps), stat, STAT_BOUND)
@@ -688,6 +721,7 @@ def test_root_exchange(device, C, K):
     out, y, stat = site.streams_to_torch(d_x, T), site.rows_to_torch(d_y, T), site.stat_to_torch(T)
     pre, post = site.coef_to_torch(T)
     _debug_report(f"{chk.tag} post_pre", site, cfg, fn_b, out, T)
+    _stage_report(f"{chk.tag} post_pre", site, cfg, base_b, scale_b)
     chk.pcc("post_pre: streams vs ref", r_x, out)
     chk.pcc("post_pre: y vs ref", r_y, y)
     chk.true("post_pre: coefficients within 2e-3 of the reference", max((pre - r_pre).abs().max().item(), (post - r_post).abs().max().item()) < 2e-3)
