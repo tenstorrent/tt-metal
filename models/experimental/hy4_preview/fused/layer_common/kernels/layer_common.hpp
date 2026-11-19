@@ -34,7 +34,7 @@ constexpr uint32_t W_READY = 4;   // sender core: its ready word, two bits per o
 constexpr uint32_t W_STATUS = 5;  // any core: the last wait that ran out here (code << 24 | what it saw)
 constexpr uint32_t W_RUNS = 6;    // hub core: launches
 constexpr uint32_t W_FED = 7;     // hub core: partial outputs handed on
-constexpr uint32_t W_STAMP = 8;   // .. 11: wall-clock stamps of this core (HY4L_TIMING), low 32 bits
+constexpr uint32_t W_STAMP = 8;   // .. 11: wall-clock stamps of this core (HY4L_TIMING), low 32 bits; a fifth in 15
 // 12 .. 14 belong to the sender: an op that was never handed over is reported at its counter's address + 48
 // (collective.hpp CTRL_STATUS), which for the counters W_X, W_S1, W_S2 is word 12, 13, 14 of the landing core.
 
@@ -74,8 +74,24 @@ FORCE_INLINE void take_word(uint32_t i, uint32_t n) {
 
 FORCE_INLINE void stamp([[maybe_unused]] uint32_t n) {
 #if HY4L_TIMING
-    word(W_STAMP + n)[0] = get_timestamp_32b();
+    word(n < 4 ? W_STAMP + n : 15)[0] = get_timestamp_32b();
 #endif
+}
+
+// Poll until the word at `address` of this core's L1 (another piece's hand-over word) reaches `need`. False when
+// the bound ran out, with the code and what was seen in this core's status word.
+inline bool wait_address(uint32_t address, uint32_t need, uint32_t code) {
+    volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(address);
+    uint32_t seen = 0;
+    for (uint32_t polls = 0; polls < HY4L_WAIT_LIMIT; ++polls) {
+        invalidate_l1_cache();
+        seen = p[0];
+        if (seen >= need) {
+            return true;
+        }
+    }
+    word(W_STATUS)[0] = code | (seen & 0xFFFFFF);
+    return false;
 }
 #endif  // HY4L_WORDS
 

@@ -36,7 +36,7 @@ HUB, SENDER = (5, 9), (6, 9)
 REDUCE = [(5, 6), (5, 7), (5, 8), (6, 8)]
 ROOT_REDUCE = [(4, 6), (4, 7), (4, 8), (4, 9)]
 SITE_ORIGIN, SITE_COLS, SITE_ROWS = (5, 0), 2, 8  # the root's iHC site cores: F lands there
-CYCLE_NS = float(os.environ.get("HY4_CYCLE_NS", "0.741"))  # one tick of the cores' wall clock (1350 MHz)
+CYCLE_NS = 1e3 / 1350  # the cores' wall clock counts AICLK cycles (1350 MHz), as fused/moe/tests/test_rate.py
 
 galaxy = pytest.mark.parametrize(
     "device_params, mesh_device", [(dict(pb.device_params(), trace_region_size=TRACE_REGION), MESH)], indirect=True, ids=["8x4"]
@@ -160,8 +160,9 @@ def us(ticks):
 @galaxy
 @pytest.mark.parametrize("rung", ["pair_row", "row", "col", "galaxy"])
 def test_latency(mesh_device, rung):
-    if tp.is_mock():
-        pytest.skip("timing needs the board")
+    if tp.is_mock():  # the build with stamps compiles; nothing is timed
+        Setup(mesh_device, rung, timing=True).run()
+        return
     out = {}
     for timing in (False, True):
         s = Setup(mesh_device, rung, timing=timing)
@@ -178,16 +179,18 @@ def test_latency(mesh_device, rung):
             )
         s.check(x, partial, f"{rung} after the traces")
         if timing:
-            hubs = s.t.stamps(lambda c: HUB)
-            arrive = {c: us(v[1] - v[0]) for c, v in hubs.items()}
-            fed = {c: us(v[2] - v[1]) for c, v in hubs.items()}
-            red = s.t.stamps(lambda c: s.t.reduce_cores(c)[0] if s.topo.is_head(c) else None)
-            root = red[s.topo.root]
+            # stamps of the last replay; the root's are on one clock (its hub and its first reduce core start within
+            # the same launch). A chip that is not the root starts its next replay before the root does, so its own
+            # "x arrived" includes waiting for the root: not shown.
+            hub = s.t.stamps(lambda c: HUB)[s.topo.root]
+            red = s.t.stamps(lambda c: s.t.reduce_cores(c)[0] if s.topo.is_head(c) else None)[s.topo.root]
+            x_sent, s1, s2, f = us(hub[1] - hub[0]), us(red[1] - red[0]), us(red[2] - red[0]), us(red[3] - red[0])
             logger.info(
-                f"HY4_MK8 xfer stages {rung} (us, each core's own clock from its kernel's start): x arrives at the hub "
-                f"root {arrive[s.topo.root]:.1f}, others min {min(arrive.values()):.1f} max {max(arrive.values()):.1f}; "
-                f"hub feed {max(fed.values()):.1f} max; root reduce core 0: stage 1 landed {us(root[1] - root[0]):.1f}, "
-                f"stage 2 landed {us(root[2] - root[0]):.1f}, F written {us(root[3] - root[0]):.1f}"
+                f"HY4_MK8 xfer stages {rung} (us from the root's kernel start, {CYCLE_NS:.3f} ns a tick): X1' sent and "
+                f"the root's own copy counted {x_sent:.1f}; X6 stage 1 landed on the root {s1:.1f}, stage 2 landed "
+                f"{s2:.1f}, F written {f:.1f}  =>  X1' {x_sent:.1f} us (send side), X6 {f - x_sent:.1f} us (from the "
+                f"root's x to F, the other chips' x arrival included), both {f:.1f} us; traced "
+                f"{out[(False, 8)]:.1f} us per call without stamps"
             )
         for t in (s.source, s.partial, s.f, s.t.x):
             ttnn.deallocate(t)
