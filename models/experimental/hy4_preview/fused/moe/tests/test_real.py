@@ -69,8 +69,8 @@ def reference_sum(x, ids_rows, w_rows, gate_up, down, plain=False):
 
 def run_shares(device, layer, passes, after=None):
     """passes: [(op, setter(op, group), label)]. Runs every pass for every chip's share and every group of 8 rows
-    (the chip's streams are loaded once); returns {label: summed output [32, 6144]}. after(op, label, chip, group)
-    is called after each run."""
+    (the chip's streams are loaded once); returns {label: summed output [32, 6144]}. after(op, label, chip, group,
+    out) is called after each run."""
     sums = {label: torch.zeros(32, L.HIDDEN) for _, _, label in passes}
     for chip in CHIP_LIST:
         w_gu, w_dn = prepare.load_streams(device, STREAMS, layer, SPLIT, chip)
@@ -82,7 +82,7 @@ def run_shares(device, layer, passes, after=None):
                 assert status[1:6] == [0, 0, 0, 0, 0], f"{label} chip {chip}: a core timed out {[hex(v) for v in status[:6]]}"
                 sums[label][8 * g : 8 * g + 8] += out
                 if after is not None:
-                    after(op, label, chip, g)
+                    after(op, label, chip, g, out)
         ttnn.deallocate(w_gu)
         ttnn.deallocate(w_dn)
     return sums
@@ -126,8 +126,11 @@ def test_moe_real_tp32(device, layer):
     d_w = torch.zeros(32, 8)
     d_scores = torch.zeros(32, E)
     first = CHIP_LIST[0]
+    first_out = {label: torch.zeros(32, L.HIDDEN) for label in ("routed", "shared", "chip")}  # one share on its own
 
-    def after(o, label, chip, g):
+    def after(o, label, chip, g, out):
+        if chip == first:
+            first_out[label][8 * g : 8 * g + 8] = out
         if label != "chip":
             return
         scores, ids, weights = o.read_router()
@@ -142,7 +145,10 @@ def test_moe_real_tp32(device, layer):
     dump = os.environ.get("HY4_MOE_DUMP")
     if dump:  # for the comparison with exact arithmetic on the BFP4 weights, done off the board
         torch.save(
-            {"x": x, "r_idx": r_idx, "r_w": r_w, "d_idx": d_idx, "d_w": d_w, "d_scores": d_scores, **sums},
+            {
+                "x": x, "r_idx": r_idx, "r_w": r_w, "d_idx": d_idx, "d_w": d_w, "d_scores": d_scores, **sums,
+                "first_chip": first, **{f"first_{label}": v for label, v in first_out.items()},
+            },  # fmt: skip
             f"{dump}/real_L{layer}.pt",
         )
     score = pcc(r_routed, sums["routed"])

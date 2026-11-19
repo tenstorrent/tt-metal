@@ -27,6 +27,12 @@ cores, and the output buffer is complete when hand-over word SEM_OUT of the hub 
 48. x comes in already normalised. The descriptor is for one chip: a 32-chip program needs one RoutedExperts
 placement per chip (the banks' endpoint rows can differ between chips).
 
+Measured on one chip (traced, 20 replays, one synchronize, rectangular placement, share of 1/32): with the routing
+given by the host 44.0 / 59.7 / 83.8 / 136.9 us for unions of 8 / 16 / 32 / 64 experts (log mk5_board_10); with
+the router on the chip (router=True, router_candidates=True) and the shared expert as a two-term plain slot 98.0 /
+116.6 / 148.4 / 202.4 us (log mk5_latency_3), of which the hub releases the expert cores 63 to 68 us after it
+starts (scores back after 38 to 43 us, then the top 8 of 8 rows in software; log mk5_latency_4).
+
 Interface to the cross-chip reduce. The chip's partial output is [8, 6144] BF16 in the output buffer, one core's
 L1 (here the hub's; the down cores take its core and address as arguments): 192 row tiles of [8, 32], tile n = hidden
 columns [32 n, 32 n + 32) as 8 rows x 16 values of columns 0..15, then 8 x 16 of columns 16..31; 512 B a tile,
@@ -50,6 +56,17 @@ mk5_board_7, dumps of x / weights / output in /mnt/data/zni/hy4/logs/mk5_dump/st
   (3.3 %), so it is not the accumulation over K nor the 16-term sum;
 * a regression of the error on the weights' mantissa bits or 3-bit codes times x explains none of it, and no K tile
   is missing or doubled.
+With the checkpoint's weights the picture is different (tests/test_real.py, layers 1 to 5, the 32 shares of 1/32
+run one after the other on one chip and summed, logs mk5_real_3 and mk5_real_4): against exact arithmetic on the
+stored weights the sum has PCC 0.99998 (0.6 % rms) and a uniform gain of 0.9862 to 0.9867, for the routed experts
+(BFP4), the shared expert (two BFP4 terms) and the whole chip program alike. Against the reference the routed
+experts have PCC 0.9887 / 0.9877 / 0.9850 / 0.9825 / 0.9821, which is what the BFP4 format alone gives, and gain
+0.973 to 0.976 (the format's 0.986 to 0.990 times the device's 0.9865). So the 3 % above is a property of the
+random-weight probes (iid normal weights of std 0.006, one share on its own) that the checkpoint's weights do not
+show: errors of 5.7 % a share, independent between the shares, would leave the sum of 32 between 5.7 % (outputs
+that add like noise) and 1.0 % (outputs that add coherently) off, not 0.6 %. What in the random weights makes the
+difference is not known, and a single share with checkpoint weights has not been compared on its own: test_real.py
+dumps the first share's outputs (first_routed, first_shared, first_chip) next to the sums for that.
 The FP32 partial sums are unpacked as Tf32 (e8m10) by the finisher, not as BF16 (jit_build/genfiles.cpp:1074).
 bias_correction / TRUNCATION_CORRECTION exist for the truncations of a LoFi path but were written before these
 probes and are off; nothing here has been measured with them on.
@@ -89,15 +106,18 @@ from .layout import (
 
 KERNEL_DIR = Path(__file__).parent / "kernels"
 MOCK = bool(os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"))  # the mock Galaxy compiles and checks, runs nothing
-# State on 2026-11-19: this program has NOT completed on the board. Its first three runs (log mk5_board_1: tp32, a union
-# of 1, 8 and 64) hung chip 0 until the 120 s operation timeout: the hub's NOC1 multicast gave the rectangle's corners
-# in ascending order, which stalls the sender on Blackhole (kernels/moe_dm.hpp grid_mcast_addr has the rule and its
-# sources). The corners are fixed and every NOC wait of the data-movement kernels is bounded since, but only the mock
-# has seen that code. Running it on the board is an explicit decision:
+# State on 2026-11-19: the program runs on the board, one chip at a time (tensor-parallel shares of 1/32 and 1/8,
+# whole experts, with and without the router; checkpoint layers 1 to 5, logs mk5_real_3 and mk5_real_4). Its first
+# three runs (log mk5_board_1) hung chip 0 until the 120 s operation timeout: the hub's NOC1 multicast gave the
+# rectangle's corners in ascending order, which stalls the sender on Blackhole (kernels/moe_dm.hpp grid_mcast_addr has
+# the rule and its sources). Every NOC wait of the data-movement kernels is bounded since. A variant that has not run
+# on the board (another placement, new defines, more than one chip) is new kernel code there, so running on the
+# device stays an explicit decision:
 BOARD_GATE = (
-    "fused/moe has not completed on the board yet (see program.py: its first runs hung chip 0, log mk5_board_1; the "
-    "fix is compiled on the mock only). Set HY4_MOE_BOARD=1 to run it on the device, one chip, smallest case first "
-    "(tests/test_routed.py -k 'tp32 and U1'), and check the status words."
+    "fused/moe runs on the device only with HY4_MOE_BOARD=1 (see program.py: a hand-over that never arrives used to "
+    "hang the chip, log mk5_board_1). Run a variant that is new on the board alone, smallest case first "
+    "(tests/test_routed.py -k 'tp32 and U1'), with a short TT_METAL_OPERATION_TIMEOUT_SECONDS, and check the status "
+    "words."
 )
 ROW_TILE = 2 * TILE * ROWS  # bytes of a [8, 32] BF16 tile
 ROW_TILE_F32 = 2 * ROW_TILE
