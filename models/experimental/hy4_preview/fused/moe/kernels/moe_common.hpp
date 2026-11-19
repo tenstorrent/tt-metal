@@ -20,10 +20,12 @@
 #ifndef ROWS
 #define ROWS 8
 #endif
-// Spins of a bounded wait on another core (about 20 ns each); a core that times out reports and carries on with
-// what it has, so the program always ends.
+// Spins of a bounded wait (on another core, or on the NOC). The time of a spin is not measured yet (a load and a
+// compare: tens of ns is the estimate, so 10M spins is a few hundred ms against a program of about a ms and an
+// operation timeout of 120 s). A core that times out reports and carries on with what it has, so the program
+// always ends.
 #ifndef HY4_SPIN_LIMIT
-#define HY4_SPIN_LIMIT 40000000u
+#define HY4_SPIN_LIMIT 10000000u
 #endif
 
 namespace hy4moe {
