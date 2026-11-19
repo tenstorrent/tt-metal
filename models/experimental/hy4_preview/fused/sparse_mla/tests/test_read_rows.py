@@ -46,21 +46,27 @@ def test_read_rows(device, rows_per_slot, counts):
     op.read_rows(kv, sel, out, layer)
     got = ttnn.to_torch(out)[0, 0].to(torch.bfloat16)
 
-    pages, banks, total = set(), set(), 0
+    pages, banks, total, signed_zeros, zeros = set(), set(), 0, 0, 0
     for u, ids in enumerate(lists):
         n = ids.numel()
         want = rows[cfg.slot(u, layer)][ids]
         have = got[u * cfg.topk : u * cfg.topk + n]
-        assert torch.equal(have.view(torch.int16), want.view(torch.int16)), (
-            f"user {u}: {n} rows, {(have.view(torch.int16) != want.view(torch.int16)).sum().item()} values differ, "
-            f"max abs {(have.float() - want.float()).abs().max().item():.3e}"
+        bits = have.view(torch.int16) != want.view(torch.int16)
+        values = have.float() != want.float()
+        assert not values.any(), (
+            f"user {u}: {n} rows, {values.sum().item()} values differ, "
+            f"max abs {(have.float() - want.float()).abs().max().item():.3e}; first rows {values.any(-1).nonzero()[:4].flatten().tolist()}"
         )
+        signed_zeros += int(bits.sum())  # equal values with different bits can only be +0 against -0
+        zeros += int((want.float() == 0).sum())
         total += n
         for i in ids.tolist():
             bank, off = kv_row_location(cfg, cfg.slot(u, layer), i)
             pages.add((bank, off))
             banks.add(bank)
     logger.info(
-        f"HY4_MK3 read_rows counts={counts} R={rows_per_slot}: {total} rows bit-exact against the host unpack, "
+        f"HY4_MK3 read_rows counts={counts} R={rows_per_slot}: {total} rows equal to the host unpack "
+        f"({total * cfg.width} values, {zeros} zeros, {signed_zeros} with the other sign of zero), "
         f"{len(pages)} DRAM pages over {len(banks)} banks"
     )
+    assert signed_zeros == 0, "values equal, bits not: the sign of a zero differs from the host unpack"
