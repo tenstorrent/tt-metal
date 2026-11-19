@@ -75,6 +75,10 @@ void kernel_main() {
     uint32_t pushed = 0;
     uint32_t sent = 0;
     uint32_t spins = 0;
+#ifdef HY4_TIMING
+    const uint32_t t0 = hy4moe::now();
+    uint32_t t_first = t0;
+#endif
     while (sent < n_units) {
         if (pushed < n_units) {
             const uint32_t u = f + pushed * NF;
@@ -112,12 +116,21 @@ void kernel_main() {
                 1,
                 mc_dests);
             cb_pop_front(cb_act_out, 1);
+#ifdef HY4_TIMING
+            if (sent == 0) {
+                t_first = hy4moe::now();
+            }
+#endif
             ++sent;
             continue;
         }
         ++spins;
     }
     noc_async_atomic_barrier();
+#ifdef HY4_TIMING
+    hy4moe::report_timing(
+        hub_x, hub_y, status_addr, t_first - t0, hy4moe::now() - t0, meta_l1 + hy4moe::META_SCRATCH);
+#endif
     if (timed_out) {
         hy4moe::report(hub_x, hub_y, status_addr, hy4moe::ST_FINISH, released ? 2 : 1, meta_l1 + hy4moe::META_SCRATCH);
     }

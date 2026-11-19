@@ -68,6 +68,10 @@ void kernel_main() {
         return;
     }
     cb_push_back(cb_x, x_tiles);  // written by the hub's multicast
+#ifdef HY4_TIMING
+    const uint32_t t0 = hy4moe::now();
+    uint32_t t_first = t0;
+#endif
 
     for (uint32_t v = residue; v < total; v += modulus) {
         const uint32_t slot = v / pb;
@@ -84,6 +88,15 @@ void kernel_main() {
         noc_async_write_barrier();
         noc_semaphore_inc(get_noc_addr(fx, fy, meta_l1 + hy4moe::META_CTR_PART + 4 * u), 1);
         cb_pop_front(cb_out, 2);
+#ifdef HY4_TIMING
+        if (v == residue) {
+            t_first = hy4moe::now();
+        }
+#endif
     }
     noc_async_atomic_barrier();
+#ifdef HY4_TIMING
+    hy4moe::report_timing(
+        hub_x, hub_y, status_addr, t_first - t0, hy4moe::now() - t0, meta_l1 + hy4moe::META_SCRATCH);
+#endif
 }

@@ -55,11 +55,20 @@ void kernel_main() {
     ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, U);
 
     bool timed_out = !released;
+#ifdef HY4_TIMING
+    const uint32_t t0 = hy4moe::now();
+    uint32_t t_first = t0;
+#endif
     for (uint32_t i = 0; i < U; ++i) {
         if (!timed_out) {  // after one timeout nothing is waited for any more: the program only has to end
             timed_out = !hy4moe::wait_ge(&ctr_act[i], P);
         }
         cb_push_back(cb_act, P);
+#ifdef HY4_TIMING
+        if (i == 0) {
+            t_first = hy4moe::now();
+        }
+#endif
     }
 
     const uint64_t out_noc = get_noc_addr(hub_x, hub_y, out_addr + col0 * hy4moe::ROW_TILE_BYTES);
@@ -77,6 +86,10 @@ void kernel_main() {
         noc_async_write(z, out_noc, cols * hy4moe::ROW_TILE_BYTES);
         noc_async_write_barrier();
     }
+#ifdef HY4_TIMING
+    hy4moe::report_timing(
+        hub_x, hub_y, status_addr, t_first - t0, hy4moe::now() - t0, meta_l1 + hy4moe::META_SCRATCH);
+#endif
     if (timed_out) {
         hy4moe::report(hub_x, hub_y, status_addr, hy4moe::ST_DOWN, released ? 2 : 1, meta_l1 + hy4moe::META_SCRATCH);
     }

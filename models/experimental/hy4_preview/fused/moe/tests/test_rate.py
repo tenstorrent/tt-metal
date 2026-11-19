@@ -48,7 +48,8 @@ SWEEPS = {
     "tp32_ring63": ("tp32", 64, [8, 64], {"gate_up_ring": (6, 3)}),
 }
 SHARES = {"tp32": L.tp_share(32), "tp8": L.tp_share(8), "ep": L.ep_share()}
-VARIANTS = {"noread": ("HY4_NO_READ", "1"), "nomath": ("HY4_NO_MATH", "1")}
+VARIANTS = {"noread": ("HY4_NO_READ", "1"), "nomath": ("HY4_NO_MATH", "1"), "timing": ("HY4_TIMING", "1")}
+CYCLE_NS = 1e3 / 1350  # the wall clock counts AICLK cycles (1350 MHz)
 
 _selected = [s for s in os.environ.get("HY4_RATE_CASES", "tp32,tp8,ep").split(",") if s]
 _variant = [v for v in os.environ.get("HY4_RATE_VARIANT", "").split(",") if v]
@@ -113,6 +114,20 @@ def test_rate(device, sweep):
             f"{gbs:.1f} GB/s whole program, status {[hex(v) for v in status[1:4]]}"
         )
         assert status[1:4] == [0, 0, 0], f"a core timed out: {[hex(v) for v in status[:4]]}"
+        if "timing" in _variant:
+            t = op.read_timing()
+            us = lambda cycles: cycles * CYCLE_NS / 1e3
+            for role in ("gate_up", "down"):
+                per_bank = {b: f"{us(max(c[3] for c in cores)):.0f}" for b, cores in t[role].items()}
+                first = {b: f"{us(min(c[2] for c in cores)):.0f}" for b, cores in t[role].items()}
+                logger.info(f"HY4_MK5 timing {tag} U={U} {role}: us to the end, slowest core per bank {per_bank}")
+                logger.info(f"HY4_MK5 timing {tag} U={U} {role}: us to the first hand-over, fastest per bank {first}")
+            logger.info(
+                f"HY4_MK5 timing {tag} U={U} finishers: us to first / end "
+                f"{[(round(us(c[2])), round(us(c[3]))) for c in t['finish']]}; hub cycles {t['hub']}"
+            )
+            worst = max((c[3], role, b, c[0], c[1]) for role in ("gate_up", "down") for b in t[role] for c in t[role][b])
+            logger.info(f"HY4_MK5 timing {tag} U={U}: last core {worst[1]} bank {worst[2]} at {worst[3:]}: {us(worst[0]):.0f} us")
     (u0, ms0, b0), (u1, ms1, b1) = points[0], points[-1]
     if ms1 > ms0:
         marginal = (b1 - b0) / ((ms1 - ms0) * 1e-3) / 1e9

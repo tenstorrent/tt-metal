@@ -242,7 +242,7 @@ class RoutedExperts:
         self.x = hub_tensor(device, self.hub, torch.zeros(K_TILES, 2 * 16 * ROWS), ttnn.bfloat16)
         self.out = hub_tensor(device, self.hub, torch.zeros(K_TILES, 2 * 16 * ROWS), ttnn.bfloat16)
         self.meta = hub_tensor(device, self.hub, torch.zeros(1, META_IN_WORDS, dtype=torch.int32), ttnn.uint16)
-        self.status = hub_tensor(device, self.hub, torch.zeros(1, 16, dtype=torch.int32), ttnn.uint32)
+        self.status = hub_tensor(device, self.hub, torch.zeros(1, 16 + 2 * 160, dtype=torch.int32), ttnn.uint32)
         if router:
             self.scores = hub_tensor(device, self.hub, torch.zeros(self.router_cols, 32 * ROWS), ttnn.float32)
             self.bias = hub_tensor(device, self.hub, torch.zeros(1, num_experts, dtype=torch.int32), ttnn.int32)
@@ -475,6 +475,11 @@ class RoutedExperts:
             ttnn.generic_op(io, program)
         return self.out
 
+    def prepare(self, w_gate_up, w_down):
+        """Compile the program and check its buffers without running it."""
+        program, io = self.descriptor(w_gate_up, w_down)
+        ttnn.experimental.prepare_generic_op(io, program)
+
     def read_output(self):
         """The output buffer as [8, 6144] and the status words (word 0: runs; 1..3: last timeout of a gate|up /
         finisher / down core, 0 when none)."""
@@ -483,6 +488,23 @@ class RoutedExperts:
         out = from_row_tiles(ttnn.to_torch(self.out).float())
         status = ttnn.to_torch(self.status).flatten().tolist()
         return out, [int(v) & 0xFFFFFFFF for v in status]
+
+    def read_timing(self):
+        """With the HY4_TIMING define: per role, each core's (logical x, y, cycles from the release to its first
+        hand-over, cycles to its end), and the hub's cycles to (x sent, scores in, release sent)."""
+        words = [int(v) & 0xFFFFFFFF for v in ttnn.to_torch(self.status).flatten().tolist()]
+
+        def core(c):
+            n = self._noc(c)
+            i = 16 + 2 * ((n.y - 2) * 16 + n.x)
+            return (c.x, c.y, words[i], words[i + 1])
+
+        return {
+            "hub": words[8:11],
+            "gate_up": {b: [core(c) for c in self.g_cores[b]] for b in self.banks},
+            "down": {b: [core(c) for c in self.d_cores[b]] for b in self.banks},
+            "finish": [core(c) for c in self.fin],
+        }
 
     def bytes_read(self, n_slots):
         """Expert weight bytes the chip streams for a union of n_slots (with all banks active)."""

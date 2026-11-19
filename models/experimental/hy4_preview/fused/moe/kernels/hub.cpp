@@ -11,7 +11,7 @@
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
-#include "moe_common.hpp"
+#include "moe_dm.hpp"
 
 void kernel_main() {
     const uint32_t x_addr = get_arg_val<uint32_t>(0);
@@ -33,10 +33,13 @@ void kernel_main() {
     invalidate_l1_cache();
     volatile tt_l1_ptr uint32_t* status = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(status_addr);
     const uint32_t runs = status[hy4moe::ST_RUNS];
-    for (uint32_t i = 0; i < 16; ++i) {
+    for (uint32_t i = 0; i < hy4moe::ST_WORDS; ++i) {
         status[i] = 0;
     }
     status[hy4moe::ST_RUNS] = runs + 1;
+#ifdef HY4_TIMING
+    const uint32_t t0 = hy4moe::now();
+#endif
 
     volatile tt_l1_ptr uint32_t* meta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_l1);
     volatile tt_l1_ptr uint32_t* meta_in = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_in_addr);
@@ -54,4 +57,7 @@ void kernel_main() {
     noc_semaphore_inc_multicast(
         get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, get_semaphore(hy4moe::SEM_GO)), 1, mc_dests);
     noc_async_atomic_barrier();
+#ifdef HY4_TIMING
+    status[hy4moe::ST_HUB_TIMING + 2] = hy4moe::now() - t0;
+#endif
 }

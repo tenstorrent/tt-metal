@@ -54,5 +54,8 @@ constexpr uint32_t ST_GATE_UP = 1;
 constexpr uint32_t ST_FINISH = 2;
 constexpr uint32_t ST_DOWN = 3;
 constexpr uint32_t ST_ROUTER = 4;
+constexpr uint32_t ST_HUB_TIMING = 8;  // HY4_TIMING: hub cycles to x sent, scores in, release sent
+constexpr uint32_t ST_TIMING = 16;     // HY4_TIMING: 2 words per core (moe_dm.hpp report_timing)
+constexpr uint32_t ST_WORDS = 16 + 2 * 160;
 
 }  // namespace hy4moe

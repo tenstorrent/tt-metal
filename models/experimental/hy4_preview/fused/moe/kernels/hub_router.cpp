@@ -87,10 +87,13 @@ void kernel_main() {
     invalidate_l1_cache();
     volatile tt_l1_ptr uint32_t* status = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(status_addr);
     const uint32_t runs = status[hy4moe::ST_RUNS];
-    for (uint32_t i = 0; i < 16; ++i) {
+    for (uint32_t i = 0; i < hy4moe::ST_WORDS; ++i) {
         status[i] = 0;
     }
     status[hy4moe::ST_RUNS] = runs + 1;
+#ifdef HY4_TIMING
+    const uint32_t t0 = hy4moe::now();
+#endif
 
     // 1. x to every core; the router cores start
     noc_async_write_multicast(x_addr, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, x_l1), x_bytes, mc_dests);
@@ -98,11 +101,17 @@ void kernel_main() {
     noc_semaphore_inc_multicast(
         get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, get_semaphore(hy4moe::SEM_X)), 1, mc_dests);
 
+#ifdef HY4_TIMING
+    status[hy4moe::ST_HUB_TIMING] = hy4moe::now() - t0;
+#endif
     // 2. the scores
     if (!hy4moe::wait_ge(
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(hy4moe::SEM_SCORES)), router_cores)) {
         status[hy4moe::ST_ROUTER] = 1;
     }
+#ifdef HY4_TIMING
+    status[hy4moe::ST_HUB_TIMING + 1] = hy4moe::now() - t0;
+#endif
     invalidate_l1_cache();
     const uint32_t* scores = reinterpret_cast<const uint32_t*>(scores_addr);
     const int32_t* bias = reinterpret_cast<const int32_t*>(bias_addr);
@@ -218,4 +227,7 @@ void kernel_main() {
     noc_semaphore_inc_multicast(
         get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, get_semaphore(hy4moe::SEM_GO)), 1, mc_dests);
     noc_async_atomic_barrier();
+#ifdef HY4_TIMING
+    status[hy4moe::ST_HUB_TIMING + 2] = hy4moe::now() - t0;
+#endif
 }

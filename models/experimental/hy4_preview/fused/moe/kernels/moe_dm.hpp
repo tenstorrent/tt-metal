@@ -32,4 +32,19 @@ inline void report(uint32_t hub_x, uint32_t hub_y, uint32_t status_addr, uint32_
     noc_async_write_barrier();
 }
 
+#ifdef HY4_TIMING
+// Measurement only: wall-clock cycles of this core (low 32 bits), and (cycles from the release to the first
+// hand-over, to the end) into the hub's status tensor at words ST_TIMING + 2 * ((noc y - 2) * 16 + noc x).
+FORCE_INLINE uint32_t now() { return *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
+inline void report_timing(
+    uint32_t hub_x, uint32_t hub_y, uint32_t status_addr, uint32_t first, uint32_t done, uint32_t scratch) {
+    volatile tt_l1_ptr uint32_t* s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
+    s[0] = first;
+    s[1] = done;
+    const uint32_t id = (static_cast<uint32_t>(my_y[noc_index]) - 2) * 16 + static_cast<uint32_t>(my_x[noc_index]);
+    noc_async_write(scratch, get_noc_addr(hub_x, hub_y, status_addr + 4 * (ST_TIMING + 2 * id)), 8);
+    noc_async_write_barrier();
+}
+#endif
+
 }  // namespace hy4moe
