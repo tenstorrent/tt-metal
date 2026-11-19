@@ -71,8 +71,8 @@ def test_precision_checkpoint(device, layer):
 
     for fmt in _formats:
         f, terms = FORMATS[fmt]
-        cache = lambda group: prepare.stream_cache(prepare.DEFAULT_OUT, layer, fmt, CHIP, group)
-        fmt = fmt + FID_TAG  # the label of the lines below
+        cache = lambda group, name=fmt: prepare.stream_cache(prepare.DEFAULT_OUT, layer, name, CHIP, group)
+        fmt = fmt + FID_TAG  # the label of the lines below (not of the cache)
         ws = stored_share(w, f, terms) if not P.MOCK else w
         pre_st = L.pre_golden(y, scale, ws, d_cos, d_sin)
         q_st, _ = L.query_golden(q_a, lanes, d_cos, d_sin, ws)
@@ -131,3 +131,36 @@ def test_precision_checkpoint(device, layer):
     report("q_rope (q_b, norm, RoPE)", form, q_ref[..., L.KV_LORA :], torch.stack(q_rope))
     attn = torch.cat([ttnn_matmul(device, c, wv) for c, wv in zip(ctx, w["w_v"])], dim=1)
     report("o_proj partial (kv_b value side, gate, o_proj)", form, post_ref, ttnn_matmul(device, bf16(attn * gate), w["o"]))
+
+
+@pytest.mark.parametrize("layer", LAYERS)
+def test_precision_normalised(device, layer):
+    """The pre group without the deferred norm on the checkpoint's weights: x arrives normalised (the root applied
+    1 / RMS and the norm's weight, BF16), scale = 1, the streams of `prepare.py --normalised` (<format>_xn: no norm
+    weight folded in, pre-rounded terms, so they hold layout.stored of the weights). Against the reference of the
+    deferred form and against exact arithmetic on the stored weights."""
+    if not os.environ.get("HY4_HF_MODEL"):
+        pytest.skip("HY4_HF_MODEL is not set")
+    _, gamma, _ = prepare.checkpoint_layer(layer)
+    w_deferred = L.chip_weights(prepare.layer_weights(layer), CHIP)
+    w = L.chip_weights(prepare.layer_weights(layer, gamma=False), CHIP)
+    y, scale = random_input(seed=10 + layer)
+    _, _, d_cos, d_sin = tables()
+    xn = bf16(((y.double() * scale.double()[:, None]) * gamma.double()).float())
+    cache = prepare.stream_cache(prepare.DEFAULT_OUT, layer, "bfp8_xn", CHIP, "pre")
+    op = P.pre_program(device, w, fmt="bfp8", cache=cache, pre_rounded=True, **FID_KW)
+    op.set_x(torch.cat((xn, L.rope_tile(d_cos), L.rope_tile(d_sin)), dim=1))
+    op.set_params()
+    op()
+    if P.MOCK:
+        return
+    out, _, status = op.read()
+    op.check_status(status)
+    ref = L.pre_golden(y, scale, w_deferred, d_cos, d_sin)
+    held = {k: L.stored(v.float().contiguous(), "bfp8") if not isinstance(v, list) else v for k, v in w.items()}
+    here = L.pre_golden(xn, torch.ones(L.ROWS), held, d_cos, d_sin)
+    tag = f"precision L{layer} chip {CHIP} normalised x"
+    for name, dev in (("q_a", out[:, : 2 * L.TILE]), ("gate (after sigmoid)", out[:, P.PRE_GATE * L.TILE : P.PRE_IDX * L.TILE])):
+        key = name.split(" ")[0]
+        check(f"{tag} {name} [bfp8_xn{FID_TAG}]", ref[key], dev)
+        check(f"{tag} {name} [bfp8_xn{FID_TAG}] vs exact arithmetic on the stored weights", here[key], dev)

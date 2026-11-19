@@ -85,10 +85,28 @@ That is the whole of the three findings that were open:
   and BF16 conversion rounds it to 2.0. LoFi cuts x to 7 bits: 1.9921875 comes back as 1.984375.)
 
 It costs nothing against the true weights for one term (BFP4 11.31 % against 11.29 %, BFP8 0.76 % against 0.70 %),
-but it **breaks the two-term BFP4 form**: the second term is computed on the host for `BFP4(w)` while the device
-holds `BFP4(BF16(w))`, one step away in 0.7 % of the entries. Host arithmetic on q_a of layer 1, chip 13
-(`tests/test_two_terms_host.py`, log `mk9_host_two_terms`): two terms as modelled 0.88 % from the float32 weights,
-**as stored today 3.4 %**, with pre-rounded terms 0.88 % (BFP8: 0.72 %).
+but it **breaks the two-term BFP4 form wherever the stream is created as a sharded tensor from float32 values that
+are not BF16**: the second term is computed on the host for `BFP4(w)` while the device holds `BFP4(BF16(w))`, one
+step away in 0.7 % of the entries. Host arithmetic on q_a of layer 1, chip 13 (`tests/test_two_terms_host.py`, log
+`mk9_host_two_terms`): two terms as modelled 0.88 % from the float32 weights, **as stored 3.4 %**, with pre-rounded
+terms 0.88 % (BFP8: 0.72 %). On the board (projections, random weights, logs `mk9_proj_x2`, `mk9_proj_x2_pre`): the
+`bfp4x2` o_proj partial is 4.3e-2 from the reference as stored and 1.3e-2 with `ProjProgram(pre_rounded=True)`.
+
+Who is affected:
+* fused/projections: every stream (they are created with the sharded config, directly or through the cache, from
+  weights with a norm weight folded in, which are not BF16 values). One term: only the golden was off
+  (`layout.stored_stream` is the stream's value now). Two BFP4 terms: a real loss until the stream is built with
+  `pre_rounded=True`.
+* fused/moe with random float32 weights through `layout.to_device_stream` (its tests): the "3 % against exact
+  arithmetic" of program.py's notes. `to_device_stream(host_round=True)` packs on the host.
+* fused/moe with the prepared checkpoint streams: **not affected**. `prepare.py` packs on the host
+  (`prepare.host_stream`, one rounding) and the checkpoint's weights are BF16 values, so are `w - BFP4(w)`: the
+  prepared two-term streams already hold `BFP4(w)` and `BFP4(w - BFP4(w))`, and a sharded tensor of the same floats
+  would too (`fused/moe/tests/test_prerounded_host.py`, log `mk9_host_prerounded`: equal in every entry, and equal
+  to the files on disk). No new MoE streams are needed.
+
+The packer is not a source of loss either: an FP32 DEST value packed into a BF16 buffer is rounded to the nearest
+BF16, halves away from zero, not cut (`tests/test_lab.py` `test_packer_bf16`, log `mk9_board_packer`).
 
 Fix (in `layout.py` of both pieces, no kernel change): give the stream tensor values that are already
 representable, so that neither the BF16 hop nor the second rounding changes them:
@@ -128,12 +146,11 @@ Limits: weight tiles must be full [32, 32] tiles (the narrow [32, 16] form of `c
 `hifi_mm_merge` assumes the tiles start at DEST tile 0; math-thread code grows by the unrolled merge (4 SFPU
 operations per 4 x 8 values, 8 per output tile).
 
-`kernels/proj_compute_hifi.cpp` is `fused/projections/kernels/proj_compute.cpp` with exactly these changes;
-`projpath.use_hifi(op, "hifi3")` swaps it into a `ProjProgram`'s descriptor without touching the
+`fused/projections/kernels/proj_compute_hifi.cpp` is that piece's `proj_compute.cpp` with exactly these changes
+(`ProjProgram(fidelity=...)` selects it, section 8); `projpath.use_hifi(op, "hifi3")` swaps it into a `ProjProgram`'s descriptor without touching the
 piece.
 
-For the MoE kernels (not run inside the MoE program by this piece; the same call shapes are covered by the lab:
-Default SplitAcc with ct 2, Dense SplitAcc column-major with ct 4):
+For the MoE kernels (done: `fused/moe/kernels/gate_up_compute_hifi.cpp`, `down_compute_hifi.cpp`, section 8):
 * `gate_up_compute.cpp`: `hifi_mm_block_init<2, 2, transpose, dest_layout>`, `hifi_mm_merge_init()`; in the item
   loop every block `hifi_mm_block<2, dest_layout, false>`, then `hifi_mm_merge<2, dest_layout>()` before
   `tile_regs_commit()`.
@@ -224,14 +241,61 @@ With HiFi3 available the units no longer need to round their outputs to 7 bits f
 is left of q_a's error at HiFi3 in the pre program: 3.3e-3); BF16 rounding and HiFi3 downstream should be the more
 accurate pairing (not measured here).
 
-## 8. Tests
+## 8. The setting in the two pieces (2026-11-19, one chip; defaults unchanged)
 
-| test | what | board log |
-|---|---|---|
-| `tests/test_lab.py` | `hifi_mm`, `hifi_mm_merge`, `hifi_mm16` and `custom_mm` against exact arithmetic: schedules, layouts, rows, ct, formats, column-major, K 6144, several matmuls per launch | `mk9_board_all_2`, `mk9_board_rows16` |
-| `tests/test_probe.py`, `analysis.py` | the phase table of section 1 | `mk9_board_all_1` |
-| `tests/test_dense.py` | dense sums by layout and schedule; the projections' probe with FP32 readout | `mk9_board_all_2` |
-| `tests/test_stream_reference.py`, `tests/test_two_terms_host.py` | section 3 | `mk9_board_stream`, `mk9_host_two_terms` (mock) |
-| `tests/test_accuracy.py` | section 5 | `mk9_board_accuracy` |
-| `tests/test_cost.py` | section 6 | `mk9_board_all_2`, `mk9_board_rows16` |
-| `tests/test_projpath.py` | `hifi_mm` inside the projections' programs: stream probe, pre accuracy, pre latency | `mk9_board_stream`, `mk9_board_path` |
+`RoutedExperts(..., fidelity="p02")` (fused/moe/program.py; the integration piece: `moe_kwargs={"fidelity": "p02"}`)
+runs gate|up and down through hifi_mm at phases {0, 2} with the FP32 merge (kernels `gate_up_compute_hifi.cpp`,
+`down_compute_hifi.cpp`; hub, readers, writers, finishers, streams, output layout and SEM_OUT count as before).
+Checkpoint layers 1 to 5, the 32 shares summed (logs `mk9_moe_real2`, `mk9_host_real_exact_new`; today's numbers
+from the earlier dumps, log `mk9_host_real_exact_old`):
+
+| output | against | `custom_mm` (default) | `fidelity="p02"` |
+|---|---|---|---|
+| routed experts | exact arithmetic on the stored weights | PCC 0.99998, 1.5e-2, gain 0.9863-0.9866 | PCC 0.999996, 2.8-2.9e-3, gain 0.9991-0.9992 |
+| routed experts | the reference | PCC 0.9821-0.9887, gain 0.973-0.976 | PCC 0.9821-0.9887, gain 0.985-0.989 (the BFP4 format's own 0.986-0.990) |
+| shared expert (two terms) | exact arithmetic | 1.5e-2, gain 0.9861-0.9864 | 2.4-2.5e-3, gain 0.9992 |
+| shared expert | the reference | PCC 0.99985-0.99988, gain 0.986 | PCC 0.99986-0.99990, gain 0.9989-0.9990 |
+| chip program (router, experts, shared) | exact arithmetic | 1.5e-2, gain 0.9863-0.9865 | 2.3-2.5e-3, gain 0.9992 |
+| chip program | the reference | PCC 0.9854-0.9934, gain 0.978-0.980 | PCC 0.9854-0.9934, gain 0.990-0.992 |
+| picks | the reference's 8 per row | 32 / 32 rows | 32 / 32 rows, every layer |
+| dense FFN, layer 0 | the reference | | PCC 0.99987, gain 0.9990 |
+| traced, unions of 8 / 16 / 32 / 64 (+ shared) | | 100.2 / 116.6 / 151.2 / 207.9 us (same session; 98.0 / 116.6 / 148.4 / 202.4 earlier) | 99.4 / 115.8 / 154.9 / 205.5 us (99.2 / 117.2 / 148.5 / 198.7 in a second run) |
+
+`ProjProgram(..., fidelity="recommended")` (fused/projections/program.py; also `pre_program`, `query_program`,
+`post_program`) runs every unit through hifi_mm with the FP32 merge at the cheapest schedule that takes its operands
+whole: HiFi3 for the BFP8 units fed by x or ctx, HiFi2 for those fed by tiles rounded to 7 bits (q_b, absorption,
+o_proj, the Hadamard basis). Checkpoint layers 0 to 5, chip 13, BFP8, relative rms / gain (logs
+`mk9_proj_prec_custom2`, `mk9_proj_prec_rec3`):
+
+| output | default, vs stored weights | recommended, vs stored | default, vs reference | recommended, vs reference | `ttnn.matmul` HiFi2, vs reference |
+|---|---|---|---|---|---|
+| q_a | 1.9-2.1e-2 / 0.985 | 3.3-3.5e-3 / 1.000 | 2.1-2.3e-2 / 0.985 | 0.81-0.89e-2 / 1.000 | 0.82-0.90e-2 / 0.997 |
+| pool tile | 1.9-2.1e-2 / 0.985 | 1.5-1.8e-3 / 1.000 | 2.1-2.3e-2 | 0.77-0.85e-2 | 0.77-0.97e-2 / 0.997 |
+| gate (after sigmoid) | 3.7-4.3e-3 | 1.75-1.78e-3 | 3.9-4.6e-3 | 2.2-2.4e-3 | 1.4-1.7e-3 |
+| q_a lane sums | 3.0-3.2e-2 / 0.970 | 3.0-4.7e-3 / 1.000 | 3.1-3.4e-2 | 0.52-0.83e-2 | |
+| index query (full layers) | 1.9-2.2e-2 / 0.984 | 3.6-3.9e-3 / 1.000 | 2.0-2.4e-2 | 0.71-0.90e-2 | |
+| q_abs (q_b, norm, absorption) | 2.5-2.7e-2 / 0.976 | 1.9-3.2e-3 / 1.000 | 2.5-2.8e-2 / 0.976 | 0.32-0.74e-2 / 1.000 | 0.69-0.94e-2 / 0.994 |
+| q_rope | 1.4-1.5e-2 / 0.988 | 2.0-2.1e-3 / 1.000 | 1.4-1.5e-2 | 0.42-0.51e-2 | 0.53-0.60e-2 / 0.997 |
+| o_proj partial (value side, gate, o_proj) | 3.1-3.2e-2 / 0.973 | 3.4-3.6e-3 / 1.000 | 3.3-3.4e-2 / 0.973 | 1.0-1.2e-2 / 1.000 | 1.2-1.3e-2 / 0.994 |
+
+PCC against the stored weights: 0.9997-0.99999 at the default, 0.99993-0.999999 recommended. Two BFP4 terms
+(`bfp4x2`): 1.6-4.1e-3 against the stored weights with "recommended" (2.0e-3 to 1.0e-2 at the default), but still
+0.6-3.6e-2 against the reference until the streams are pre-rounded (section 3).
+Traced, 8 calls per trace (logs `mk9_proj_lat_custom`, `mk9_proj_lat_rec`): pre 24.4 -> 24.8 us, pre of a full
+layer 27.0 -> 27.6, query 24.2 -> 23.8, post 27.3 -> 27.3.
+
+16 rows in the projections' units needs restructuring, not a parameter. `hifi_mm16` is a drop-in for the matmul call
+and for the pack (Dense slots, the same SFPU unit numbering with four register groups a face instead of two), but
+the piece has 8 rows built into: `layout.ROWS` as a module constant behind every buffer shape and `to_row_tiles`;
+the parameter page (`scale[8]` at byte 256, `lanes[8][8]` at byte 288: 16 scales run into the lanes); the constant
+page the writer builds for the SFPU (face 0 rows 0..7 the scales, rows 8..15 the lane sums) and the `U_LANES` /
+`U_NORM` offsets of `proj_sfpu.hpp`; `finish`'s loops over two register groups. What has to change: ROWS as a
+program argument (Python and the `ROWS` define already reach the kernels), a parameter and constant page laid out
+for ROWS, `finish` looping over ROWS / 4 groups, `proj_compute*.cpp` calling `hifi_mm16_*` when ROWS is 16. The
+matmul of a 16-row unit is measured in section 6 (K 6144 x 2 tiles: 3.9 us at LoFi, 6.3 at two passes, 9.8 at
+three); a 16-row unit inside a streamed program was not run.
+
+## 9. Tests
+
+| `fused/moe/tests/test_real.py`, `test_real_exact_host.py`, `test_prerounded_host.py`, `test_latency.py`, `test_routed.py` with `HY4_MOE_FIDELITY=p02` | section 8 | `mk9_moe_real2`, `mk9_host_real_exact_new`, `mk9_host_prerounded`, `mk9_moe_latency2`, `mk9_moe_routed2` |
+| `fused/projections/tests/test_precision.py`, `test_latency.py`, `test_pre / query / post.py` with `HY4_PROJ_FIDELITY=recommended`; `test_interface.py` | section 8; the arguments for a caller's program | `mk9_proj_prec_rec3`, `mk9_proj_lat_rec`, `mk9_proj_if`, `mk9_proj_if_rec`, `mk9_proj_xn_rec` |

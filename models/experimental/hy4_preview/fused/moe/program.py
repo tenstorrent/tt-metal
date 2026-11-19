@@ -71,6 +71,19 @@ The FP32 partial sums are unpacked as Tf32 (e8m10) by the finisher, not as BF16 
 bias_correction / TRUNCATION_CORRECTION exist for the truncations of a LoFi path but were written before these
 probes and are off; nothing here has been measured with them on.
 
+What fused/fidelity found (its GUIDE.md; 2026-11-19): LoFi cuts the row operand to 7 significant bits (BFP4 weights
+pass whole), and custom_mm's merge of the split accumulators cuts the second one to BF16; the packer rounds FP32 to
+BF16 (it does not cut), and the 3 % of the random-weight probes above is the reference, not the matmul:
+layout.to_device_stream creates a sharded tensor, which ttnn rounds to BF16 before BFP4, so the device held other
+weights than bfp4_round (host_round=True avoids it; the prepared checkpoint streams are packed on the host and were
+never affected). With ``fidelity="p02"`` the expert matmuls run through hifi_mm at the multiplier's phases 0 and 2
+with an FP32 merge: against exact arithmetic on the stored weights the summed shares go from 1.5 % rms and gain
+0.9864 to 0.25 to 0.29 % and gain 0.9992 (layers 1 to 5: routed, shared and chip program alike), against the
+reference the routed gain from 0.973-0.976 to 0.985-0.989 with the PCC and the picks unchanged, at the same traced
+latency (99.4 / 115.8 / 154.9 / 205.5 us for unions of 8 / 16 / 32 / 64 against 100.2 / 116.6 / 151.2 / 207.9 in
+the same session; logs mk9_moe_real2, mk9_host_real_exact_new, mk9_moe_latency2, mk9_moe_latency_custom). The default
+stays custom_mm.
+
 Buffers at the same L1 address on every core (CBs declared on the whole grid, allocated first): x, the meta page,
 the activation buffer (by finisher, then its slots in order, P tiles each), the finishers' partial buffer. Cross-core
 hand-overs are counters in the meta page, zeroed by the hub's multicast and incremented by NOC atomics, and a few

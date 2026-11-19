@@ -34,6 +34,19 @@ FP32 in every case. The streams hold BFP(BF16(w)) (layout.stored_stream), which 
 on the stored weights" is taken on; pre_rounded=True makes them hold layout.stored(w) (it matters for two BFP4
 terms).
 
+Measured with "recommended" on checkpoint layers 0 to 5 (chip 13, BFP8, logs mk9_proj_prec_custom2 /
+mk9_proj_prec_rec3; fused/fidelity/GUIDE.md section 8 has the table): against exact arithmetic on the stored weights
+q_a 2.0e-2 (gain 0.985) -> 3.4e-3 (1.000), q_abs 2.6e-2 (0.976) -> 2.5e-3, the o_proj partial 3.2e-2 (0.973) ->
+3.5e-3; against the reference q_a 2.2e-2 -> 0.85e-2 and the o_proj partial 3.3e-2 -> 1.1e-2 (ttnn.matmul HiFi2:
+0.86e-2 and 1.25e-2). Traced, 8 calls per trace: pre 24.4 -> 24.8 us, query 24.2 -> 23.8, post 27.3 -> 27.3.
+
+For a caller's program (fused/layer_attn; tests/test_interface.py runs each on one chip, bit-equal to the
+stand-alone programs): ProjProgram(cores=, hub=, rect=, hub_buffers=, cb_base=, weights=), Unit.done /
+pre_program(gate_done=) with done_address(group) and done_units(group), combine([programs]), mesh_stream(mesh_device,
+shards) with host_shard(unit_stream(units, fmt), fmt) or prepare.load_host_stream(...) as shards, and the form
+without the deferred norm: layout.layer_weights(attention, None, indexer) / prepare.layer_weights(layer,
+gamma=False), set_params() (scale 1), the streams of `prepare.py --normalised` (<format>_xn).
+
 What was generalised from the MoE program: its gate|up, finisher and down roles are one unit type here (any K, any
 ct, the left operand from either buffer, the finishing as a mode); the streamer reads one fixed run of bytes per core
 (a unit's block, both terms back to back) and therefore starts with the kernel instead of waiting for the routing
