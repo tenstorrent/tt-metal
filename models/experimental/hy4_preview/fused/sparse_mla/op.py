@@ -160,20 +160,22 @@ class SparseMla:
         ]
 
     # ---- the reader alone ------------------------------------------------------------------------------------
-    def read_rows_program(self, kv, sel, out, layer: int):
+    def read_rows_program(self, kv, sel, out, layer: int, drop: bool = False, fidelity=ttnn.MathFidelity.HiFi4):
         """out: [1, 1, users * topk, width] BF16 TILE in DRAM; row ``u * topk + i`` receives list entry i of
-        user u (only slabs that hold a valid entry are written)."""
+        user u (only slabs that hold a valid entry are written). ``drop``: read and convert, write nothing
+        (stage timing)."""
         cfg = self.cfg
         self.check_kv(kv)
         readers = core_set([blk.reader for blk in self.blocks])
         rt = ttnn.RuntimeArgs()
         for b, blk in enumerate(self.blocks):
             rt[blk.reader[0]][blk.reader[1]] = [b]
-        kernels = self._reader_kernels(readers, kv, sel, layer)
+        kernels = self._reader_kernels(readers, kv, sel, layer, fidelity=fidelity)
         kernels.append(
             ttnn.KernelDescriptor(
                 kernel_source=KERNEL_DIR + "sm_dump.cpp",
                 core_ranges=readers,
+                defines=[("SM_DROP", "1")] if drop else [],
                 compile_time_args=list(ttnn.TensorAccessorArgs(sel).get_compile_time_args())
                 + list(ttnn.TensorAccessorArgs(out).get_compile_time_args()),
                 named_compile_time_args=self._reader_named(),
@@ -225,7 +227,9 @@ class SparseMla:
         """O tiles | max/sum tile | 64 bytes of status, in BF16 values."""
         return (self.cfg.vdht + 1) * TINY_ROWS * TILE + 32
 
-    def attend_program(self, kv, sel, q, out, layer: int, fidelity=ttnn.MathFidelity.LoFi):
+    def attend_program(
+        self, kv, sel, q, out, layer: int, fidelity=ttnn.MathFidelity.LoFi, convert_fidelity=ttnn.MathFidelity.HiFi4
+    ):
         """q:   [1, 1, users * head_groups, q_page_values] BF16 ROW_MAJOR; page (u, g) = the absorbed queries of
                 head group g of user u as DHt [8, 32] tiles (queries_to_pages).
         out: [1, 1, users * head_groups, out_page_values] BF16 ROW_MAJOR; page (u, g) = the partial of user u,
@@ -315,7 +319,7 @@ class SparseMla:
         sel_ct = list(ttnn.TensorAccessorArgs(sel).get_compile_time_args())
         io_ct = sel_ct + list(ttnn.TensorAccessorArgs(q).get_compile_time_args())
         io_ct += list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
-        kernels = self._reader_kernels(readers, kv, sel, layer) + [
+        kernels = self._reader_kernels(readers, kv, sel, layer, fidelity=convert_fidelity) + [
             ttnn.KernelDescriptor(
                 kernel_source=KERNEL_DIR + "sm_mcast.cpp",
                 core_ranges=readers,

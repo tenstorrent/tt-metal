@@ -5,6 +5,7 @@
 // Test-only consumer of the converter's K tiles: writes every valid slab to a TILE tensor [USERS * TOPK, DH] BF16
 // (row = user * TOPK + list position), so the host can compare the rows the reader delivers with the host unpack
 // of the same storage rows. The attention program replaces this kernel with the multicast sender (sm_mcast.cpp).
+// SM_DROP (stage timing): the chunks are popped and not written anywhere.
 
 #include <stdint.h>
 
@@ -47,10 +48,12 @@ void kernel_main() {
         const uint32_t src = get_read_ptr(cb_k);
         const uint32_t slabs = sm::ceil_div(valid, sm::TILE_ROWS);
         const uint32_t first_page = ((u * TOPK + c * CHUNK) / sm::TILE_ROWS) * DHt;
+#ifndef SM_DROP
         for (uint32_t t = 0; t < slabs * DHt; ++t) {
             noc_async_write(src + t * tile_bytes, out.get_noc_addr(first_page + t), tile_bytes);
         }
         noc_async_write_barrier();
+#endif
         cb_pop_front(cb_k, SLABS * DHt);
     });
 }

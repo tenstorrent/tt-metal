@@ -137,3 +137,40 @@ def test_append_latency(device):
         return
     us = replay_us(device, lambda: ttnn.generic_op([rows, pos, kv], program))
     logger.info(f"HY4_MK3 latency append: 8 packed rows written by one chip: {us:6.1f} us per program (traced)")
+
+
+@trace_device
+def test_stage_split(device):
+    """Where the time of the attention program goes: the reader alone, reader + converter (K tiles produced and
+    dropped), and the whole program, on the same lists."""
+    from models.experimental.hy4_preview.fused.sparse_mla.tests.test_attend import FIDELITY
+
+    cfg = lo.SparseMlaConfig(rows_per_slot=ROWS_PER_SLOT, num_layers=1)
+    op = SparseMla(cfg, device)
+    kv, _ = _storage(device, cfg)
+    gen = torch.Generator().manual_seed(7)
+    q = hs.to_dev(op.queries_to_pages(torch.randn(cfg.users, cfg.heads, cfg.width, generator=gen)), device, ttnn.bfloat16)
+    dump = hs.to_dev(torch.zeros(1, 1, cfg.users * cfg.topk, cfg.width), device, ttnn.bfloat16, ttnn.TILE_LAYOUT)
+    readers = [blk.reader for blk in op.blocks]
+    for users, n in [(8, 0), (1, 64), (8, 64), (8, 128), (8, 2048)]:
+        lists = [hs.spread_ids(cfg, n if u < users else 0, seed=30 + u) for u in range(cfg.users)]
+        sel = hs.make_selection(device, cfg, lists)
+        out = hs.to_dev(torch.zeros(1, 1, cfg.users * cfg.head_groups, op.out_page_values), device, ttnn.bfloat16)
+        programs = {
+            "read": ([kv, sel], op.read_only_program(kv, sel, 0, readers)),
+            "read+convert hifi4": ([kv, sel, dump], op.read_rows_program(kv, sel, dump, 0, drop=True)),
+            "read+convert lofi": (
+                [kv, sel, dump],
+                op.read_rows_program(kv, sel, dump, 0, drop=True, fidelity=ttnn.MathFidelity.LoFi),
+            ),
+            "attend": ([kv, sel, q, out], op.attend_program(kv, sel, q, out, 0, fidelity=FIDELITY["lofi"])),
+        }
+        line = []
+        for name, (tensors, program) in programs.items():
+            if hs.MOCK:
+                ttnn.experimental.prepare_generic_op(tensors, program)
+                continue
+            line.append(f"{name} {replay_us(device, lambda: ttnn.generic_op(tensors, program)):8.1f} us")
+        logger.info(f"HY4_MK3 stage split {users} query rows x {n} rows per chip: " + " | ".join(line))
+        for t in (sel, out):
+            ttnn.deallocate(t)

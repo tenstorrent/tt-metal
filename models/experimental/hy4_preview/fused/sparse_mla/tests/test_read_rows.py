@@ -28,8 +28,13 @@ def _counts(name, cfg):
 
 
 @pytest.mark.parametrize("rows_per_slot", [4096])
-@pytest.mark.parametrize("counts", ["mixed", "1", "37", "0"])
-def test_read_rows(device, rows_per_slot, counts):
+@pytest.mark.parametrize(
+    "counts, fidelity", [("mixed", "hifi4"), ("1", "hifi4"), ("37", "hifi4"), ("0", "hifi4"), ("mixed", "lofi")]
+)
+def test_read_rows(device, rows_per_slot, counts, fidelity):
+    """``fidelity`` is the converter's (the scale multiply): a power-of-two scale times a 4-bit significand is
+    exact at any fidelity, LoFi is one FPU pass instead of four."""
+    fidelity = {"hifi4": ttnn.MathFidelity.HiFi4, "lofi": ttnn.MathFidelity.LoFi}[fidelity]
     cfg = SparseMlaConfig(rows_per_slot=rows_per_slot, num_layers=LAYERS)
     layer = 1
     slots = cfg.users * LAYERS
@@ -41,9 +46,9 @@ def test_read_rows(device, rows_per_slot, counts):
 
     op = SparseMla(cfg, device)
     if hs.MOCK:
-        ttnn.experimental.prepare_generic_op([kv, sel, out], op.read_rows_program(kv, sel, out, layer))
+        ttnn.experimental.prepare_generic_op([kv, sel, out], op.read_rows_program(kv, sel, out, layer, fidelity=fidelity))
         return
-    op.read_rows(kv, sel, out, layer)
+    ttnn.generic_op([kv, sel, out], op.read_rows_program(kv, sel, out, layer, fidelity=fidelity))
     got = ttnn.to_torch(out)[0, 0].to(torch.bfloat16)
 
     pages, banks, total, signed_zeros, zeros = set(), set(), 0, 0, 0
@@ -65,7 +70,7 @@ def test_read_rows(device, rows_per_slot, counts):
             pages.add((bank, off))
             banks.add(bank)
     logger.info(
-        f"HY4_MK3 read_rows counts={counts} R={rows_per_slot}: {total} rows equal to the host unpack "
+        f"HY4_MK3 read_rows counts={counts} converter {fidelity} R={rows_per_slot}: {total} rows equal to the host unpack "
         f"({total * cfg.width} values, {zeros} zeros, {signed_zeros} with the other sign of zero), "
         f"{len(pages)} DRAM pages over {len(banks)} banks"
     )
