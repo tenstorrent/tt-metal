@@ -92,8 +92,10 @@ class IhcSite:
         y_dtype=ttnn.float32,
         f_dtype=ttnn.float32,
         lanes: str = None,
+        block_unpack: bool = False,
     ):
         self.device = device
+        self.block_unpack = block_unpack  # the 4 streams pages of a batch in one unpacker run (experiment)
         self.cfg = cfg or IHCConfig()
         assert self.cfg.n == 4, "the page layout holds 4 streams"
         self.C = self.cfg.dim
@@ -241,6 +243,7 @@ class IhcSite:
             ("sem_stat", SEM_STAT),
             ("stop_after", stop_after),
             ("debug", int(debug)),
+            ("block_unpack", int(self.block_unpack)),
         ]
         config = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4,

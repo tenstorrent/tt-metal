@@ -78,6 +78,8 @@ constexpr uint32_t sem_stat = get_named_compile_time_arg_val("sem_stat");
 // stop after a stage (latency breakdown only): 0 = run everything, 1 = after post / ss, 2 = after project,
 // 3 = after param, 4 = after mix (no statistic)
 constexpr uint32_t stop_after = get_named_compile_time_arg_val("stop_after");
+// the 4 streams pages of a batch in one unpacker run (16 faces) instead of 4 (latency experiment)
+constexpr bool block_unpack = get_named_compile_time_arg_val("block_unpack") == 1;
 // tests only: leave this core's scratch page (projection, partial sums, mixes, coefficients) in the debug tensor
 constexpr bool debug = get_named_compile_time_arg_val("debug") == 1;
 
@@ -176,7 +178,50 @@ void kernel_main() {
 // live there for the whole program.
 #define IHC_RELEASE() PACK((_llk_pack_dest_section_done_<DST_SYNC_MODE, DST_ACCUM_MODE, false>()))
 
+#ifdef TRISC_UNPACK
+namespace ihc_unpack {
+// The unpacker program of an fp32 page going straight to DEST is one UNPACR per face, each stepping the L1 side and
+// the DEST side by one face (llk_unpack_A.h, unpack_srca_to_dest). A page is 4 faces; consecutive pages in L1 and
+// consecutive DEST slots are consecutive faces on both sides, so `faces` = 16 moves 4 pages in one run.
+inline void program(uint32_t faces) {
+    static constexpr uint32_t unpack_face =
+        TT_OP_UNPACR(SrcA, 0b00010001, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+    ckernel::ckernel_template tmp(faces, 1, unpack_face);
+    tmp.program();
+}
+
+// Run the programmed unpack from page `tile_index` of `operand` (the DEST slot comes from the math thread).
+inline void run(uint32_t operand, uint32_t tile_index) {
+    const uint32_t id = get_operand_id(operand);
+    const uint32_t address =
+        get_local_cb_interface(id).fifo_rd_ptr - 1 + get_local_cb_interface(id).fifo_page_size * tile_index;
+    _llk_unpack_A_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, true>(
+        address, unpack_src_format[id], unpack_dst_format[id]);
+}
+}  // namespace ihc_unpack
+#endif
+
 namespace {
+// The 4 streams pages of batch b into DEST slots 0..3.
+ALWI void copy_streams(uint32_t b) {
+    if constexpr (block_unpack) {
+        UNPACK((ihc_unpack::run(cb_x, 4 * b)));
+        MATH((llk_math_eltwise_unary_datacopy<DataCopyType::A2D, DST_ACCUM_MODE, BroadcastType::NONE, UnpackToDestEn>(
+            0, cb_x)));
+    } else {
+        for (uint32_t k = 0; k < 4; ++k) {
+            copy_tile(cb_x, 4 * b + k, k);
+        }
+    }
+}
+
+// The unpacker program for copy_streams / for single pages (copy_tile).
+ALWI void unpack_pages(uint32_t pages) {
+    if constexpr (block_unpack) {
+        UNPACK((ihc_unpack::program(4 * pages)));
+    }
+}
+
 // A page CB as the source of copy_tile (fp32 pages go straight to DEST, BF16 ones through SrcA).
 ALWI void copy_from(uint32_t cb) {
     reconfig_full_operand_srca(cb);
@@ -260,13 +305,15 @@ void kernel_main() {
             if constexpr (!f_fp32) {
                 copy_from(cb_f);
             }
+            if constexpr (f_fp32) {
+                unpack_pages(1);
+            }
             copy_tile(cb_f, b, 4);
             if constexpr (!f_fp32) {
                 copy_from(cb_x);
             }
-            for (uint32_t k = 0; k < 4; ++k) {
-                copy_tile(cb_x, 4 * b + k, k);
-            }
+            unpack_pages(4);
+            copy_streams(b);
             IHC_SFPU(ihc::post_rows<0, do_pre>);
             IHC_SFPU(ihc::post_rows<1, do_pre>);
             tile_regs_commit();
@@ -281,11 +328,10 @@ void kernel_main() {
         // the streams are read again below: wait until the packer has written them back
         cb_wait_front(cb_xout, px);
     } else {
+        unpack_pages(4);
         for (uint32_t b = 0; b < py; ++b) {
             tile_regs_acquire();
-            for (uint32_t k = 0; k < 4; ++k) {
-                copy_tile(cb_x, 4 * b + k, k);
-            }
+            copy_streams(b);
             IHC_SFPU(ihc::ss_rows<0>);
             IHC_SFPU(ihc::ss_rows<1>);
             tile_regs_commit();
@@ -335,11 +381,10 @@ void kernel_main() {
         cb_reserve_back(cb_y, py);
         pack_reconfig_data_format(cb_y);
         copy_from(cb_x);
+        unpack_pages(4);
         for (uint32_t b = 0; b < py; ++b) {
             tile_regs_acquire();
-            for (uint32_t k = 0; k < 4; ++k) {
-                copy_tile(cb_x, 4 * b + k, k);
-            }
+            copy_streams(b);
             IHC_SFPU(ihc::mix_rows<0>);
             IHC_SFPU(ihc::mix_rows<1>);
             tile_regs_commit();

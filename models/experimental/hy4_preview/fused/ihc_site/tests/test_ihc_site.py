@@ -557,18 +557,52 @@ def test_latency(device, K):
         "pre cut after mix": lambda: site.pre(d_x, params, d_y, stop_after=4),
         "post_pre cut after post": lambda: site.post_pre(d_x, d_f, params, d_y, stop_after=1),
     }
+    # Experiment: the 4 streams pages of a batch in one unpacker run. Its own site object (its own coefficient
+    # state), on the same tensors; checked bit for bit against the default path before it is timed.
+    fast = IhcSite(device, cfg, num_cores=K, lanes=_lanes(device), block_unpack=True)
+    fast_programs = {
+        "pre (block unpack)": lambda: fast.pre(d_x, params, d_y),
+        "post (block unpack)": lambda: fast.post(d_x, d_f),
+        "post_pre (block unpack)": lambda: fast.post_pre(d_x, d_f, params, d_y),
+    }
     if MOCK:
-        for run in programs.values():
+        for run in list(programs.values()) + list(fast_programs.values()):
             run()
         return
     idle = tracing.idle_sync_ms(device)
     logger.info(f"HY4_IHC_SITE latency K{K}: idle synchronize {1e3 * idle:.1f} us")
-    for name, run in programs.items():
+
+    def timed(name, run):
         t = tracing.traced_ms(device, run)
         logger.info(
             f"HY4_IHC_SITE latency K{K} {name}: {1e3 * t['replay_ms']:.1f} us per replay "
             f"(rounds {[round(1e3 * v, 1) for v in t['rounds_ms']]})"
         )
+
+    for name, run in programs.items():
+        timed(name, run)
+
+    # block unpack against the default path on fresh streams
+    ttnn.deallocate(d_x)
+    d_x = site.streams_to_device(x)
+    d_xb = site.streams_to_device(x)
+    y_a = site.rows_to_torch(site.pre(d_x, params, d_y))
+    stat_a, coef_a = site.stat_to_torch(), site.coef_to_torch()
+    y_b = fast.rows_to_torch(fast.pre(d_x, params, d_y))
+    stat_b, coef_b = fast.stat_to_torch(), fast.coef_to_torch()
+    same_pre = torch.equal(y_a, y_b) and torch.equal(stat_a, stat_b) and all(torch.equal(a, b) for a, b in zip(coef_a, coef_b))
+    y_a = site.rows_to_torch(site.post_pre(d_x, d_f, params, d_y))
+    x_a = site.streams_to_torch(d_x)
+    y_b = fast.rows_to_torch(fast.post_pre(d_xb, d_f, params, d_y))
+    x_b = fast.streams_to_torch(d_xb)
+    same_fused = torch.equal(y_a, y_b) and torch.equal(x_a, x_b)
+    logger.info(
+        f"HY4_IHC_SITE latency K{K} block unpack bit-equal to the default path: pre {same_pre}, post_pre {same_fused} "
+        f"(max_abs y {(y_a - y_b).abs().max():.3e}, streams {(x_a - x_b).abs().max():.3e})"
+    )
+    ttnn.deallocate(d_xb)
+    for name, run in fast_programs.items():
+        timed(name + ("" if same_pre and same_fused else " [WRONG RESULTS]"), run)
 
 
 def test_latency_ttnn_form(device):

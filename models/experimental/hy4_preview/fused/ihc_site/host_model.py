@@ -47,7 +47,7 @@ class HostSite(IhcSite):
     """IhcSite with torch page matrices for tensors and this module for programs."""
 
     def __init__(self, device=None, cfg: IHCConfig = None, num_cores=8, origin=(0, 0), y_dtype=ttnn.float32,
-                 f_dtype=ttnn.float32, lanes=None, rotate=1):
+                 f_dtype=ttnn.float32, lanes=None, block_unpack=False, rotate=1):
         self.device = None
         self.cfg = cfg or IHCConfig()
         self.C, self.K = self.cfg.dim, num_cores
