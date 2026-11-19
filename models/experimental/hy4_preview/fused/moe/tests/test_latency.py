@@ -22,7 +22,7 @@ import ttnn
 from models.experimental.hy4_preview.fused.moe import layout as L
 from models.experimental.hy4_preview.fused.moe.program import MOCK, RoutedExperts
 from models.experimental.hy4_preview.fused.moe.tests.test_rate import CYCLE_NS, TRACE_REGION, replay_ms
-from models.experimental.hy4_preview.fused.moe.tests.test_routed import check, random_share_weights
+from models.experimental.hy4_preview.fused.moe.tests.test_routed import ROUNDED_PCC, check, random_share_weights
 
 E = 256
 TTNN_MS = {"router": 0.17, "experts": 0.85, "shared expert": 0.10}
@@ -102,4 +102,4 @@ def test_chip_latency(device, share, candidates):
         rounded = L.partial_golden(
             x, union + [E], torch.cat((w, torch.ones(L.ROWS, 1)), dim=1), g_gate, g_up, g_down, n_plain=1
         )
-        check(f"latency chip {share} U={U} output vs golden with BFP4-rounded weights", rounded, out, 0.999)
+        check(f"latency chip {share} U={U} output vs golden with BFP4-rounded weights", rounded, out, ROUNDED_PCC)
