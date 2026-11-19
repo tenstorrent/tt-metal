@@ -37,6 +37,7 @@ constexpr uint32_t KEY_REAL_MIN = 0x0F80;  // order key of -(2^98); the scan's c
 
 constexpr uint32_t FLAG_ALL = 1;      // fewer than topk visible entries in total: every chip keeps all of its own
 constexpr uint32_t FLAG_TIMEOUT = 2;  // a landing wait ran out: the result is not valid
+constexpr uint32_t FLAG_RECOUNT = 4;  // the cut's bucket was not the one counted ahead: round 1 was counted again
 
 // BF16 bits -> an unsigned key in the order of the values.
 FORCE_INLINE uint32_t order_key(uint32_t bits) { return (bits & 0x8000) ? 0xFFFF - bits : bits | 0x8000; }
@@ -152,7 +153,8 @@ FORCE_INLINE Landing landing_of(const hy4_collective::Use& use, uint32_t parity)
     return Landing{use.landing + parity * use.parity_stride, use.slot_stride, use.members};
 }
 
-// `words`: the survivor in L1. `payload`: 2 * (2^max(BITS) + 1) bytes of scratch, rounded up to 16 (use.bytes).
+// `words`: the survivor in L1. `payload`: two vectors of scratch, each 2 * (2^max(BITS) + 1) bytes rounded up to
+// 16 (use.bytes).
 // `chip`: this chip's slot. The two uses are of one site and in this order in the sender's table.
 template <uint32_t BITS0, uint32_t BITS1>
 inline Result merge(
@@ -174,6 +176,15 @@ inline Result merge(
     count_vector(words, vector, 0, BITS1, N0, 0, seen);
     result.stamps[0] = hy4_collective::now();
     hy4_collective::hand_over(use0, payload);
+    // While round 0 is on the fabric: the round 1 vector of the bucket this chip expects the cut in (that of its
+    // own entry of rank topk / members: the cut's, when the chips' lists are alike), ready if the landing agrees.
+    volatile tt_l1_ptr uint16_t* ahead = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(payload + use0.bytes);
+    uint32_t guess = N0;
+    if (seen != 0) {
+        const uint32_t share = topk / use0.members;
+        guess = key_at(words, share < seen ? share : seen - 1) >> BITS1;
+        count_vector(words, ahead, guess << BITS1, 0, N1, vector[guess + 1], vector[guess]);
+    }
     result.stamps[1] = hy4_collective::now();
     if (!hy4_collective::wait_landed(use0, parity)) {
         result.flags |= FLAG_TIMEOUT;
@@ -194,9 +205,14 @@ inline Result merge(
 
     // ---- round 1 ---- (a user that keeps everything still takes part: the sender waits for every hand-over)
     const uint32_t base = bucket << BITS1;
-    count_vector(words, vector, base, 0, N1, own_above, own_from);
+    uint32_t round1 = payload + use0.bytes;
+    if (bucket != guess) {
+        count_vector(words, vector, base, 0, N1, own_above, own_from);
+        round1 = payload;
+        result.flags |= FLAG_RECOUNT;
+    }
     result.stamps[3] = hy4_collective::now();
-    hy4_collective::hand_over(use1, payload);
+    hy4_collective::hand_over(use1, round1);
     result.stamps[4] = hy4_collective::now();
     if (!hy4_collective::wait_landed(use1, parity)) {
         result.flags |= FLAG_TIMEOUT;

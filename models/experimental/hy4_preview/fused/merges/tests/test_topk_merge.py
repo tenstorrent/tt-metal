@@ -141,8 +141,10 @@ def run_case(mesh_device, name, seeds=(0, 1, 2)):
         merge.set_survivors(words)
         merge()
         gold = check(name, merge, cut, words, f"seed {seed}")
+        recount = int(((merge.read()["flags"] & tm.FLAG_RECOUNT) != 0).sum())
         logger.info(
-            f"HY4_MK6 topk {name} seed {seed}: keep exact on {chips} chips x {merge.users} users "
+            f"HY4_MK6 topk {name} seed {seed}: round 1 counted again on {recount} of {chips * merge.users} cores; "
+            f"keep exact on {chips} chips x {merge.users} users "
             f"({[k for k in rotated[: merge.users]]}); selected per user {gold['keep'].sum(0).tolist()}, "
             f"ids exact (0 differences)"
         )

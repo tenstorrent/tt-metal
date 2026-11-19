@@ -9,8 +9,11 @@
 //       word 0  the cut word of fused/indexer_scan (bit 31 | keep)     word 1  cut key | flags << 16
 //       word 2  entries above the cut key, all chips                    word 3  tied entries on earlier chips
 //       words 4..9 the merge's timing stamps, 10 kernel start, 11 survivor loaded, 12 kernel end
-//   * the cut word in the mailbox of user 0's core (words 32 + user of its state tile; word 48 counts arrivals
-//     and is consumed by subtraction), which writes the chip's 64-byte cut page to DRAM for the cut program.
+//   * its words 0..3 in the mailbox of user 0's core (words 32 + 4 * user of its state tile; word 64 counts
+//     arrivals and is consumed by subtraction), which writes the chip's 64-byte cut page to DRAM for the cut
+//     program. A mailbox slot is 16 bytes at a 16-byte boundary, like its source: a NoC write takes its data from
+//     the source at the destination's offset within the 16-byte word (a 4-byte write to word 32 + user left the
+//     sender's word `user % 4` there on the board).
 // In a layer program the survivor is already in the root scan core's L1 and the cut runs on the same core:
 // hy4_topk::merge is called there and neither the DRAM read nor the mailbox exists.
 //
@@ -37,7 +40,7 @@ constexpr uint32_t cb_page = get_compile_time_arg_val(6);
 constexpr uint32_t word_tile_bytes = 4096;
 
 constexpr uint32_t ST_CUT = 0, ST_KEY = 1, ST_ABOVE = 2, ST_BEFORE = 3, ST_STAMPS = 4;
-constexpr uint32_t ST_START = 10, ST_LOADED = 11, ST_END = 12, ST_BOX = 32, ST_COUNT = 48;
+constexpr uint32_t ST_START = 10, ST_LOADED = 11, ST_END = 12, ST_BOX = 32, ST_BOX_WORDS = 4, ST_COUNT = 64;
 
 FORCE_INLINE uint64_t interleaved_page(uint32_t base, uint32_t page, uint32_t page_bytes) {
     return get_noc_addr_from_bank_id<true>(page % NUM_DRAM_BANKS, base + (page / NUM_DRAM_BANKS) * page_bytes);
@@ -94,7 +97,10 @@ void kernel_main() {
     if (user == 0) {
         st[ST_BOX] = st[ST_CUT];
     } else {
-        noc_async_write(state + 4 * ST_CUT, get_noc_addr(collector_x, collector_y, state + 4 * (ST_BOX + user)), 4);
+        noc_async_write(
+            state,
+            get_noc_addr(collector_x, collector_y, state + 4 * (ST_BOX + ST_BOX_WORDS * user)),
+            4 * ST_BOX_WORDS);
         noc_async_write_barrier();
     }
     noc_semaphore_inc(counter, 1);
@@ -110,7 +116,7 @@ void kernel_main() {
         invalidate_l1_cache();
         volatile tt_l1_ptr uint32_t* page = hy4_collective::word(get_write_ptr(cb_page));
         for (uint32_t u = 0; u < 16; ++u) {
-            page[u] = u < users ? st[ST_BOX + u] : 0;
+            page[u] = u < users ? st[ST_BOX + ST_BOX_WORDS * u] : 0;
         }
         noc_async_write(get_write_ptr(cb_page), get_noc_addr_from_bank_id<true>(0, cuts_addr), 64);
         noc_async_write_barrier();

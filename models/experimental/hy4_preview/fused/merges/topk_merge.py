@@ -41,9 +41,14 @@ round found.
 
 What can start before the scan has finished: nothing of round 0's arithmetic (it needs the final local list), but
 the sender core's fabric connections open at program start, and round 0 of a user starts when THAT user's root
-scan core has its survivor, not when the chip's last user has. Round 1 depends on round 0's landing. The row
-reader of the attention needs ``keep``; its queries, masks and the cut's stamp decode of ranks below a_c known
-after round 0 (entries above the bucket are certain winners) can run while round 1 is on the fabric.
+scan core has its survivor, not when the chip's last user has. Round 1 depends on round 0's landing, but while
+round 0 is on the fabric every user core already counts the round 1 vector of the bucket it expects the cut in
+(its own entry of rank k / chips); when round 0 lands on that bucket, round 1 leaves at once (FLAG_RECOUNT
+marks the cores that had to count again). The row reader of the attention needs ``keep``; its queries, masks
+and the cut's stamp decode of ranks below a_c known after round 0 (entries above the bucket are certain
+winners) can run while round 1 is on the fabric. Replacing round 0 by counts the scan cores take while they
+score, at thresholds around the previous step's cut (the score centre makes that cut the origin), would
+remove a fabric pass from the path after the scan; that needs the scan's compute kernel and is not built.
 
 As a piece of a layer program
 -----------------------------
@@ -56,8 +61,8 @@ kernel      kernels/topk_merge.hpp ``hy4_topk::merge`` is a function for a data-
 semaphores  none of its own; the collective's ``Fragment`` takes one program semaphore (the sender's ready word)
             on the sender and user cores and two per fabric direction on the sender core. The standalone
             program's own hand-off (cut words to user 0's core) uses a persistent L1 counter.
-CBs         on the user cores: the survivor (2 x 4096 B, standalone only), one payload page (528 B), one 64-byte
-            page (standalone only). None on the sender core.
+CBs         on the user cores: the survivor (2 x 4096 B, standalone only), two vectors of scratch (2 x 528 B),
+            one 64-byte page (standalone only). None on the sender core.
 L1          ``MeshSite``: landing 2 parities x 32 members x 528 B = 33.8 KB per user core, a ctrl tile, 4.2 KB of
             staging on the sender core, plus one state tile per user core (standalone). L1 buffers take their
             bytes on every core of the chip.
@@ -80,7 +85,7 @@ TILE = 32
 LIST = 2048
 BANKS = 8
 KEY_REAL_MIN = 0x0F80
-FLAG_ALL, FLAG_TIMEOUT = 1, 2
+FLAG_ALL, FLAG_TIMEOUT, FLAG_RECOUNT = 1, 2, 4
 CB_SURVIVOR, CB_PAYLOAD, CB_PAGE = 0, 1, 2
 SENDER_CORE = (0, 0)
 USER_CORE = (1, 0)  # user u on (1 + u, 0)
@@ -328,7 +333,7 @@ class TopkMerge:
                 format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.uint32, page_size=page)],
             )
 
-        return [cb(CB_SURVIVOR, 4096, 2), cb(CB_PAYLOAD, self.part_bytes, 1), cb(CB_PAGE, 64, 1)]
+        return [cb(CB_SURVIVOR, 4096, 2), cb(CB_PAYLOAD, self.part_bytes, 2), cb(CB_PAGE, 64, 1)]
 
     def append_to(self, desc, frag: cl.Fragment, coord):
         """Append the merge to ``desc``, the program of chip ``coord``, whose collective fragment is ``frag``
