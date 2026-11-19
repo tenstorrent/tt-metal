@@ -18,9 +18,10 @@
 #                   + post-test -glx_reset + triage (host_side + device_side)
 #                   + QSFP tests (ETH link, cabling and module state), if the host has the package
 #   weekly          3 resets (1x -r then 2x -glx_reset) + full GDDR patterns + eth link_up
-#                   + eth bandwidth + didt matmul and duty-cycle stress (pytest, galaxy mesh)
+#                   + eth bandwidth + didt matmul stress (bf16 and bf8) + fabric all-gather under matmul (pytest, galaxy mesh)
 #                   + gddr_act_c3 GDDR ACT screen (pytest); if it and gddr_retention passed:
 #                     -glx_reset + snapshot + both again, then 3 more rounds of gddr_retention alone
+#                   + tray HSC input-voltage and chip recount around the tests
 #                   + post-test -glx_reset + triage (host_side + device_side)
 #                   + QSFP tests (ETH link, cabling and module state), if the host has the package
 #   full            weekly with gddr_act_all in place of gddr_act_c3 (also rerun after -glx_reset)
@@ -53,10 +54,10 @@ Tiers:
   daily           2 resets + GDDR fast-pattern stress + eth link_up + eth bandwidth
                   + DIDT runner (minimal matmul) + post-test reset + triage + QSFP tests
   weekly          3 resets + full GDDR pattern set + eth link_up + eth bandwidth
-                  + didt matmul and duty-cycle stress (pytest) + gddr_act_c3 (pytest)
+                  + didt matmul stress + fabric all-gather under matmul (pytest) + gddr_act_c3 (pytest)
                   + if gddr_act_c3 and gddr_retention passed: both rerun after -glx_reset,
                     then gddr_retention 3 more times, each after -glx_reset
-                  + post-test reset + triage + QSFP tests
+                  + HSC and chip recount around the tests + post-test reset + triage + QSFP tests
   full            weekly with gddr_act_all in place of gddr_act_c3
                   + sys-triage: everything, for the logs on a DIIM ticket
   pre_bmc_reboot  Data collection before a BMC reboot: snapshot + triage + QSFP tests

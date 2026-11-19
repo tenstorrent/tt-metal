@@ -88,7 +88,7 @@ BMC_IP=... BMC_USER=... BMC_PASSWORD=... \
 |---|---|---|---|---|---|---|---|---|
 | `flash` | none | — | — | 2 reads, 30 s apart | — | yes, if installed and BMC credentials set | snapshot + 2 triage reads + 30 s + sys-triage | Quick ETH link health, the unit read as found |
 | `daily` | `tt-smi -r`, `tt-smi -glx_reset`, then `-glx_reset` after the tests | eth_link_up + eth_bandwidth + gddr_fast (DRAM_TEST_FAST=1)                | host_side + device_side | — | yes, if installed | — | ~5 min + triage + ~7 min | The scheduled fleet run |
-| `weekly` | `tt-smi -r`, `tt-smi -glx_reset` × 2, then `-glx_reset` after the tests | eth_link_up + eth_bandwidth + full gddr matrix (3 DramDeployment tests) + gddr_retention (pytest, ~42 s) + gddr_act_c3 (pytest, ~10.3 min) + didt_matmul_galaxy (pytest, ~5 min) + didt_duty_cycle_galaxy (pytest, ~1.5 min); if gddr_act_c3 and gddr_retention passed, `tt-smi -glx_reset`, a snapshot and both again (~12 min), then 3 more rounds of `tt-smi -glx_reset`, a snapshot and gddr_retention (~1.4 min each), so gddr_retention sees 5 boots | host_side + device_side | — | yes, if installed | — | ~41 min + triage + ~7 min | Every test, less often |
+| `weekly` | `tt-smi -r`, `tt-smi -glx_reset` × 2, then `-glx_reset` after the tests | eth_link_up + eth_bandwidth + full gddr matrix (3 DramDeployment tests) + gddr_retention (pytest, ~42 s) + gddr_act_c3 (pytest, ~10.3 min) + didt_matmul_galaxy (pytest, bf16 and bf8 variants, ~10 min) + fabric_all_gather_matmul_galaxy (pytest, ~3 min) + HSC input-voltage and chip recount around the tests; if gddr_act_c3 and gddr_retention passed, `tt-smi -glx_reset`, a snapshot and both again (~12 min), then 3 more rounds of `tt-smi -glx_reset`, a snapshot and gddr_retention (~1.4 min each), so gddr_retention sees 5 boots | host_side + device_side | — | yes, if installed | — | ~47 min + triage + ~7 min | Every test, less often |
 | `full` | as `weekly` | as `weekly`, with gddr_act_all (pytest, ~25.5 min) in place of gddr_act_c3, which the retest after the reset runs again too | host_side + device_side | — | yes, if installed | yes, if installed and BMC credentials set | `weekly` + ~30 min + sys-triage | A unit with an issue: everything, for the logs on its DIIM ticket |
 | `pre_bmc_reboot` | none | — | host_side + device_side | — | yes, if installed | yes, if installed and BMC credentials set | snapshot + triage + ~7 min + sys-triage | Collect data before a BMC reboot |
 | `post_bmc_reboot` | none | — | host_side + device_side | — | yes, if installed | yes, if installed and BMC credentials set | snapshot + triage + ~7 min + sys-triage | Collect data after a BMC reboot; for now the same as `pre_bmc_reboot` |
@@ -153,33 +153,36 @@ check does. A filter that matches nothing (one without the index wildcard, say)
 and a run whose tests all skip both exit 0 having tested nothing, and are
 recorded as FAIL with the `passed` / `failed` / `skipped` counts.
 
-`daily` ends with `didt_runner_daily` and `weekly` and `full` with `didt_runner_weekly`: each runs
-[`tests/didt/didt_runner.py`](../../../../tests/didt/README.md) with that tier's config from
-`tests/didt/runner_configs/`. `daily` is the minimal matmul screen (1000 iterations on the full galaxy mesh,
-determinism checked every 50); `weekly` is every DIDT ND/hang screen. A failing screen gets its fallbacks: a rerun
-at `TT_MM_THROTTLE_PERF=5`, and a rerun of each failing chip alone (or, for the per-chip multicast screens, a
-throttled rerun after a hang). The runner resets the galaxy before each of its attempts, which is why it runs after
-the gtests. Its output is `<output dir>/didt_runner_<tier>/LOG_*/status.json`, naming each failing chip by BDF,
-tray and ASIC, and its hung or non-deterministic cores; the check's `details` and `data.status_json` point there.
-The check passes only when the runner exits 0, its `status.json` exists, at least one screen passed and none
-failed or hung; a run that wrote no `status.json` or ran nothing is a FAIL. `passed` / `failed` count screens.
-The step has its own timeout (45 min daily, 120 min weekly): the runner gets SIGTERM, which stops its workloads,
-then SIGKILL.
+`weekly` and `full` also run `didt_matmul_galaxy`, a pytest-based dI/dt stress
+test: 1000 matmul iterations on the full (8, 4) mesh with a determinism
+re-check every 50, via the repo venv's pytest, in two variants (`bf16_HiFi2` and
+`bf8b_LoFi`, the lighter-math one that draws the larger current swings). Measured
+~9 min per variant on a BH galaxy (mostly cold bring-up + the 20 output
+readbacks); bump
+`--didt-workload-iterations` when triaging a suspect unit — a marginal chip
+that passed 1000 iterations failed under a 5000-iteration soak. `--timeout
+1200` overrides the repo-wide 300 s pytest-timeout (too short for this run)
+while still bounding a wedged run in standalone invocations, and
+zero-collected runs are recorded as FAIL, same trap as the zero-match gtest
+filters above. Needs the venv (`./create_venv.sh`) and standard mesh cabling —
+on torus-cabled units set `TT_MESH_GRAPH_DESC_PATH` to the matching descriptor
+or fabric mesh mapping fails.
 
-**Time.** Measured on BH galaxies: `didt_runner_daily` ~7 min when it passes; `didt_runner_weekly` ~28 min when
-every screen passes, plus one full-mesh VF sweep per step with new ND chips (each chip is swept once per run, and all
-sweeping in the run stops at 45 min, `budget_s`). `run_health_check.py`'s tier limits (`TIER_TIMEOUT_MINUTES`:
-weekly and deploy 180 min, full 210 min) cover the weekly step's whole 120-min timeout. `daily` gets 60 min, needed
-only when its screen finds a bad node and the fallbacks run (a throttled rerun, then each failing chip alone). The
-fleet's 30-minute wall does not cover either: the fleet caller must raise its timeout, or a failing unit's report is
-lost with the killed run.
+They then run `fabric_all_gather_matmul_galaxy`, the repo's existing fused
+all-gather + matmul test (`test_all_gather_minimal_matmul_fabric2d`, fabric 2D
+torus, (8, 4) mesh, the `kda_input_projection` and `sp_ring_8` cases): the
+Ethernet links carry all-gather traffic while the Tensix cores run matmuls, so a
+link that only fails with the chips drawing power shows up here, not in the
+link-only tests.
 
-They then run `didt_duty_cycle_galaxy`: all 32 chips alternate a LoFi matmul
-with a light eltwise op, 100 pairs per iteration, 200 iterations with a
-determinism re-check every 20. Board power steps up and down with each pair,
-which loads the bus bars and power stages the way bursty real workloads do; a
-weak one shows up as a chip that drops off PCIe, hangs, or returns a
-non-deterministic result.
+**Around the tests** (any tier with tests, live runs only, `--skip-reset`
+included): the eight tray HSCs' `STATUS_WORD` and `STATUS_INPUT` are read before
+and after, and the chips are recounted from a fresh `tt-smi` snapshot. The reads
+are `ipmitool raw 0x06 0x52` reads of those two registers only; nothing is
+written and the latches are not cleared. A weak bus bar often does not fail the
+test that sags it: the chip survives and the input under-voltage flag stays
+latched, or a chip drops off PCIe after the load. See `hsc_input_status` and
+`pcie_enum_count_after_tests` in the checks below.
 
 GDDR ACT screen (pytest, `tests/dram/test_dram_act_patterns.py`):
 
@@ -808,6 +811,12 @@ The detected rev is also recorded at the top of the JSON report as `detected_boa
 | `pcie_enum_count` | All 32 chips enumerated | **FAIL** |
 | `pcie_lane_width` | x8 on host-PCIe chips (`ASIC_LOCATION==0x6`); x1 elsewhere | **FAIL** |
 | `pcie_gen` | Host-PCIe (U6) chips trained to at least the rev's expected gen (Gen4 on RevA/B, Gen5 on RevC). Above-spec is rendered with `(^)` but doesn't degrade status; under-spec is rendered with `(!)` and WARNs. | **WARN** (known: occasional Gen1 fallback). **SKIP** when `board_rev` is indeterminate. |
+
+### Around the tests
+| Check | Rule | On fail |
+|---|---|---|
+| `hsc_input_status` | The 8 tray HSCs' `VIN_UV_WARN`, `VIN_UV_FAULT` and OFF flags, read before and after the tests (via `ipmitool raw`, as root or `sudo -n`). | **FAIL** on a flag newly set during the tests. **WARN** on a flag already set before them (cannot be told apart) or an HSC that did not answer. **SKIP** when none answered. |
+| `pcie_enum_count_after_tests` | All 32 chips enumerated in a fresh snapshot taken after the tests. | **FAIL** |
 
 ### GDDR
 | Check | Rule | On fail |

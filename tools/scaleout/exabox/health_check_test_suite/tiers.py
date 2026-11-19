@@ -113,7 +113,7 @@ _WEEKLY = Tier(
         "eth_link_up",
         "eth_bandwidth",
         "didt_matmul_galaxy",
-        "didt_duty_cycle_galaxy",
+        "fabric_all_gather_matmul_galaxy",
     ),
     retest=("gddr_act_c3", "gddr_retention"),
     # Each boot trains GDDR afresh. gddr_retention gets 5, 5.5 min of weekly on a
