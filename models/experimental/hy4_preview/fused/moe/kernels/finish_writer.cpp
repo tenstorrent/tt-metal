@@ -1,0 +1,117 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Finisher control of the Hy4 decode MoE program (BRISC, NOC1) (fused/moe/program.py). This core finishes the units
+// u = slot * P + pair with u % NF == f, in order.
+//
+// 1. Wait (bounded) for the hub's release; the unit count goes to the compute threads (mailboxes).
+// 2. Unit u is ready when its counter in the meta page reached S (the gate|up cores wrote its S partials into
+//    entry u / NF of the partial buffer and incremented it). Then its scale tile (row r = w[r][slot], FP32) and the
+//    partials are handed to compute.
+// 3. The unit's activation tile is multicast to every core of the chip (tile u of the activation buffer, the same
+//    address everywhere), then the slot's activation counter is incremented by multicast: the down cores start on a
+//    slot when it reached P.
+//
+// runtime args: [f]
+// compile-time args: [cb_meta, cb_part, cb_sc, cb_act_out, cb_act, S, P, NF, mc_x0, mc_y0, mc_x1, mc_y1, mc_dests,
+//                     hub_x, hub_y, status_addr]
+
+#include <stdint.h>
+
+#include "api/dataflow/dataflow_api.h"
+#include "ckernel.h"
+#include "ckernel_defs.h"
+#include "moe_dm.hpp"
+
+void kernel_main() {
+    const uint32_t f = get_arg_val<uint32_t>(0);
+
+    constexpr uint32_t cb_meta = get_compile_time_arg_val(0);
+    constexpr uint32_t cb_part = get_compile_time_arg_val(1);
+    constexpr uint32_t cb_sc = get_compile_time_arg_val(2);
+    constexpr uint32_t cb_act_out = get_compile_time_arg_val(3);
+    constexpr uint32_t cb_act = get_compile_time_arg_val(4);
+    constexpr uint32_t S = get_compile_time_arg_val(5);
+    constexpr uint32_t P = get_compile_time_arg_val(6);
+    constexpr uint32_t NF = get_compile_time_arg_val(7);
+    constexpr uint32_t mc_x0 = get_compile_time_arg_val(8);
+    constexpr uint32_t mc_y0 = get_compile_time_arg_val(9);
+    constexpr uint32_t mc_x1 = get_compile_time_arg_val(10);
+    constexpr uint32_t mc_y1 = get_compile_time_arg_val(11);
+    constexpr uint32_t mc_dests = get_compile_time_arg_val(12);
+    constexpr uint32_t hub_x = get_compile_time_arg_val(13);
+    constexpr uint32_t hub_y = get_compile_time_arg_val(14);
+    constexpr uint32_t status_addr = get_compile_time_arg_val(15);
+
+    const uint32_t meta_l1 = get_write_ptr(cb_meta);
+    const uint32_t act_l1 = get_write_ptr(cb_act);  // the same address on every core
+    volatile tt_l1_ptr uint16_t* meta16 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(meta_l1);
+    volatile tt_l1_ptr uint16_t* w = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(meta_l1 + hy4moe::META_W);
+    volatile tt_l1_ptr uint32_t* ctr_part =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_l1 + hy4moe::META_CTR_PART);
+
+    uint32_t U = 0;
+    const bool released =
+        hy4moe::wait_ge(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(hy4moe::SEM_GO)), 1);
+    if (released) {
+        U = meta16[0];
+        if (U > hy4moe::MAX_SLOTS) {
+            U = 0;
+        }
+    }
+    const uint32_t total = U * P;
+    const uint32_t n_units = total > f ? (total - f + NF - 1) / NF : 0;
+    ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, n_units);
+    ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, n_units);
+    ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, n_units);
+    bool timed_out = !released;
+
+    uint32_t pushed = 0;
+    uint32_t sent = 0;
+    uint32_t spins = 0;
+    while (sent < n_units) {
+        if (pushed < n_units) {
+            const uint32_t u = f + pushed * NF;
+            invalidate_l1_cache();
+            if (ctr_part[u] >= S || spins >= HY4_SPIN_LIMIT) {
+                timed_out = timed_out || ctr_part[u] < S;
+                spins = 0;
+                const uint32_t slot = u / P;
+                cb_reserve_back(cb_sc, 1);
+                volatile tt_l1_ptr uint32_t* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_sc));
+                for (uint32_t r = 0; r < ROWS; ++r) {
+                    const uint32_t v = static_cast<uint32_t>(w[r * hy4moe::MAX_SLOTS + slot]) << 16;  // BF16 -> FP32
+                    for (uint32_t c = 0; c < 16; ++c) {
+                        t[r * 16 + c] = v;           // face 0, row r
+                        t[(ROWS + r) * 16 + c] = v;  // face 1, row r
+                    }
+                }
+                cb_push_back(cb_sc, 1);
+                cb_push_back(cb_part, 2 * S);
+                ++pushed;
+                continue;
+            }
+        }
+        if (sent < pushed && cb_pages_available_at_front(cb_act_out, 1)) {
+            const uint32_t u = f + sent * NF;
+            noc_async_write_multicast(
+                get_read_ptr(cb_act_out),
+                get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, act_l1 + u * hy4moe::ROW_TILE_BYTES),
+                hy4moe::ROW_TILE_BYTES,
+                mc_dests);
+            noc_async_write_barrier();
+            noc_semaphore_inc_multicast(
+                get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, meta_l1 + hy4moe::META_CTR_ACT + 4 * (u / P)),
+                1,
+                mc_dests);
+            cb_pop_front(cb_act_out, 1);
+            ++sent;
+            continue;
+        }
+        ++spins;
+    }
+    noc_async_atomic_barrier();
+    if (timed_out) {
+        hy4moe::report(hub_x, hub_y, status_addr, hy4moe::ST_FINISH, released ? 2 : 1, meta_l1 + hy4moe::META_SCRATCH);
+    }
+}

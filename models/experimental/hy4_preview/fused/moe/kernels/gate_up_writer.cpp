@@ -1,0 +1,89 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// Gate|up core control and partial-sum forwarding of the Hy4 decode MoE program (BRISC, NOC1)
+// (fused/moe/program.py).
+//
+// 1. Wait (bounded) for the hub's release: x and the meta page are in this core's L1. U goes to the weight streamer
+//    (control word + local semaphore) and the item count to the compute threads (mailboxes).
+// 2. Per item v (v % modulus == residue): the piece g = (v % pb) * banks + bank is K quarter q = g % S of pair
+//    p = g / S of union slot v / pb; its two FP32 partial tiles go to the finisher of unit u = slot * P + p (core
+//    u % NF, entry (u / NF) * S + q of its partial buffer), then that unit's counter on the finisher is incremented.
+//
+// runtime args: [residue, modulus, logical_bank]
+// compile-time args: [cb_x, cb_meta, cb_ctl, cb_part, cb_out, x_tiles, pb, banks, S, P, NF, hub_x, hub_y, status_addr,
+//                     (finisher noc x, y) * NF]
+
+#include <stdint.h>
+
+#include "api/dataflow/dataflow_api.h"
+#include "ckernel.h"
+#include "ckernel_defs.h"
+#include "moe_dm.hpp"
+
+void kernel_main() {
+    const uint32_t residue = get_arg_val<uint32_t>(0);
+    const uint32_t modulus = get_arg_val<uint32_t>(1);
+    const uint32_t bank = get_arg_val<uint32_t>(2);
+
+    constexpr uint32_t cb_x = get_compile_time_arg_val(0);
+    constexpr uint32_t cb_meta = get_compile_time_arg_val(1);
+    constexpr uint32_t cb_ctl = get_compile_time_arg_val(2);
+    constexpr uint32_t cb_part = get_compile_time_arg_val(3);
+    constexpr uint32_t cb_out = get_compile_time_arg_val(4);
+    constexpr uint32_t x_tiles = get_compile_time_arg_val(5);
+    constexpr uint32_t pb = get_compile_time_arg_val(6);
+    constexpr uint32_t banks = get_compile_time_arg_val(7);
+    constexpr uint32_t S = get_compile_time_arg_val(8);
+    constexpr uint32_t P = get_compile_time_arg_val(9);
+    constexpr uint32_t NF = get_compile_time_arg_val(10);
+    constexpr uint32_t hub_x = get_compile_time_arg_val(11);
+    constexpr uint32_t hub_y = get_compile_time_arg_val(12);
+    constexpr uint32_t status_addr = get_compile_time_arg_val(13);
+    constexpr uint32_t fin_ct = 14;
+    constexpr uint32_t part_bytes = 2 * hy4moe::ROW_TILE_BYTES_F32;
+
+    const uint32_t meta_l1 = get_write_ptr(cb_meta);
+    const uint32_t part_l1 = get_write_ptr(cb_part);  // the same address on every core
+    volatile tt_l1_ptr uint32_t* ctl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ctl));
+
+    uint32_t U = 0;
+    const bool released =
+        hy4moe::wait_ge(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(hy4moe::SEM_GO)), 1);
+    if (released) {
+        U = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(meta_l1)[0];
+        if (U > hy4moe::MAX_SLOTS) {
+            U = 0;
+        }
+    }
+    const uint32_t total = U * pb;
+    const uint32_t n_items = total > residue ? (total - residue + modulus - 1) / modulus : 0;
+    ctl[0] = U;
+    noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(hy4moe::SEM_LOCAL)), 1);
+    ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, n_items);
+    ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, n_items);
+    ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, n_items);
+    if (!released) {
+        hy4moe::report(hub_x, hub_y, status_addr, hy4moe::ST_GATE_UP, 1, meta_l1 + hy4moe::META_SCRATCH);
+        return;
+    }
+    cb_push_back(cb_x, x_tiles);  // written by the hub's multicast
+
+    for (uint32_t v = residue; v < total; v += modulus) {
+        const uint32_t slot = v / pb;
+        const uint32_t g = (v - slot * pb) * banks + bank;
+        const uint32_t p = g / S;
+        const uint32_t q = g - p * S;
+        const uint32_t u = slot * P + p;
+        const uint32_t f = u % NF;
+        const uint32_t fx = kernel_compile_time_args[fin_ct + 2 * f];
+        const uint32_t fy = kernel_compile_time_args[fin_ct + 2 * f + 1];
+        cb_wait_front(cb_out, 2);
+        noc_async_write(
+            get_read_ptr(cb_out), get_noc_addr(fx, fy, part_l1 + ((u / NF) * S + q) * part_bytes), part_bytes);
+        noc_async_write_barrier();
+        noc_semaphore_inc(get_noc_addr(fx, fy, meta_l1 + hy4moe::META_CTR_PART + 4 * u), 1);
+        cb_pop_front(cb_out, 2);
+    }
+    noc_async_atomic_barrier();
+}
