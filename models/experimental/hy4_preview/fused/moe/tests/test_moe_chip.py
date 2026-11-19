@@ -17,7 +17,7 @@ from loguru import logger
 import ttnn
 from models.experimental.hy4_preview.fused.moe import layout as L
 from models.experimental.hy4_preview.fused.moe.program import MOCK, RoutedExperts
-from models.experimental.hy4_preview.fused.moe.tests.test_routed import check, random_share_weights
+from models.experimental.hy4_preview.fused.moe.tests.test_routed import ROUNDED_PCC, check, random_share_weights
 
 E = 256
 
@@ -65,14 +65,24 @@ def check_router(op, x, weight, bias, label):
     return ids, weights
 
 
+@pytest.mark.parametrize("mode", ["side", "rect"])
 @pytest.mark.parametrize("candidates", [False, True], ids=["scan", "candidates"])
 @pytest.mark.parametrize("share", ["tp32"])
-def test_chip_router_and_experts_random(device, share, candidates):
+def test_chip_router_and_experts_random(device, share, candidates, mode):
     sh = L.tp_share(int(share[2:]))
     gate, up, down = random_share_weights(sh, E + 1)  # the shared expert: stream entries E and E + 1 (two terms)
     weight, bias = random_router()
     op = RoutedExperts(
-        device, sh, router=True, num_experts=E, n_plain=1, plain_id0=E, plain_terms=2, router_candidates=candidates
+        device,
+        sh,
+        router=True,
+        num_experts=E,
+        n_plain=1,
+        plain_id0=E,
+        plain_terms=2,
+        router_candidates=candidates,
+        mode=mode,
+        down_per_bank=4 if mode == "rect" else 6,
     )
     terms = lambda w: torch.cat((w[:E], L.two_terms(w[E:])), dim=0)
     w_gu = L.to_device_stream(device, L.gate_up_stream(terms(gate), terms(up), sh))
@@ -99,7 +109,7 @@ def test_chip_router_and_experts_random(device, share, candidates):
     s_dev = L.partial_golden(x, *shared_only, value(gate), value(up), value(down), n_plain=1)
     s_ref = L.partial_golden(x, *shared_only, gate, up, down, n_plain=1)
     check(f"chip {share}: what two BFP4 terms cost the shared expert (host arithmetic)", s_ref, s_dev, 0.999)
-    check(f"chip {share} routed + shared vs golden with BFP4-rounded weights", rounded, out, 0.999)
+    check(f"chip {share} routed + shared vs golden with BFP4-rounded weights", rounded, out, ROUNDED_PCC)
     check(f"chip {share} routed + shared vs golden with exact weights", exact, out, 0.97)
 
 
@@ -135,4 +145,4 @@ def test_chip_router_and_experts_ep_random(device, base):
         L.bfp4_round(up.transpose(1, 2)).transpose(1, 2),
         L.bfp4_round(down.transpose(1, 2)).transpose(1, 2),
     )
-    check(f"chip ep experts {base}.. vs golden with BFP4-rounded weights", rounded, out, 0.999)
+    check(f"chip ep experts {base}.. vs golden with BFP4-rounded weights", rounded, out, ROUNDED_PCC)

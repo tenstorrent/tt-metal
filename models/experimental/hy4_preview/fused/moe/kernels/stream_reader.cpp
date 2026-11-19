@@ -67,7 +67,7 @@ void kernel_main() {
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_LOCAL)), 0);
     invalidate_l1_cache();
     const uint32_t total = ctl[0] * pb;
-    if (residue >= total) {
+    if (residue >= total || index == hy4moe::CFG_IDLE) {
         return;
     }
 #if PLAIN_TERMS > 1

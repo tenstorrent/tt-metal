@@ -33,6 +33,7 @@ void kernel_main() {
     // this core's first output tile: its bank's columns, then its index among the bank's down cores
     const uint32_t col0 = hy4moe::cfg(hy4moe::CFG_BANK) * cols_per_bank +
                           hy4moe::cfg(hy4moe::CFG_INDEX) * get_compile_time_arg_val(5);
+    const bool idle = hy4moe::cfg(hy4moe::CFG_INDEX) == hy4moe::CFG_IDLE;  // no columns: nothing to do
 
     constexpr uint32_t cb_meta = get_compile_time_arg_val(0);
     constexpr uint32_t cb_ctl = get_compile_time_arg_val(1);
@@ -53,7 +54,7 @@ void kernel_main() {
     const bool released = hy4moe::wait_release();
     if (released) {
         U = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(meta_l1)[0];
-        if (U > hy4moe::MAX_SLOTS) {
+        if (U > hy4moe::MAX_SLOTS || idle) {
             U = 0;
         }
     }
@@ -85,6 +86,12 @@ void kernel_main() {
 #endif
     }
 
+    if (idle) {
+        if (timed_out) {
+            hy4moe::report(hub_x, hub_y, status_addr, hy4moe::ST_DOWN, 1, meta_l1 + hy4moe::META_SCRATCH);
+        }
+        return;
+    }
     const uint64_t out_noc = get_noc_addr(hub_x, hub_y, out_addr + col0 * hy4moe::ROW_TILE_BYTES);
     uint32_t src = get_write_ptr(cb_out);
     if (U > 0) {

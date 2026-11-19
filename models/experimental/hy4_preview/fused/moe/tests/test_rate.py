@@ -49,6 +49,12 @@ SWEEPS = {
     "tp32_launch_sem5": ("tp32", 64, [1], {"finishers": 16, "dummy_semaphores": 5}, ("launch",)),
     "tp32_sem5": ("tp32", 64, [1, 64], {"finishers": 16, "dummy_semaphores": 5}, ()),
     # launch cost against the shape of the core sets: every role as whole rows, whatever the banks
+    # bank-local and rectangular (program.py place_rect): 6 gate|up and 4 down cores a bank
+    "tp32_launch_rect": ("tp32", 64, [1], {"mode": "rect", "down_per_bank": 4}, ("launch",)),
+    "tp32_rect": ("tp32", 64, [1, 8, 16, 32, 64], {"mode": "rect", "down_per_bank": 4}, ()),
+    "tp32_rect_f9": ("tp32", 64, [8, 32, 64], {"mode": "rect", "down_per_bank": 4, "finishers": 9}, ()),
+    "tp8_rect": ("tp8", 64, [1, 8, 64], {"mode": "rect", "down_per_bank": 4}, ()),
+    "ep_rect": ("ep", 8, [1, 6], {"max_slots": 8, "mode": "rect", "down_per_bank": 4}, ()),
     "tp32_launch_block": ("tp32", 64, [1], {"mode": "block"}, ("launch",)),
     "tp32_block": ("tp32", 64, [1, 8, 64], {"mode": "block"}, ()),
     "tp8": ("tp8", 64, [1, 8, 16, 32, 64], {}, ()),

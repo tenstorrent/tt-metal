@@ -153,8 +153,9 @@ def test_routed_ep_random(device, n):
         dict(banks=[0, 5]),
         dict(bias_correction=TRUNCATION_CORRECTION),
         dict(mode="block"),
+        dict(mode="rect", down_per_bank=4),
     ],
-    ids=["timing", "noread-nomath", "g8d3", "g8d4", "ring63-row", "banks05", "correction", "block"],
+    ids=["timing", "noread-nomath", "g8d3", "g8d4", "ring63-row", "banks05", "correction", "block", "rect"],
 )
 def test_variants_compile(device, kwargs):
     """The measurement variants (tests/test_rate.py) compile and fit; nothing runs."""
@@ -256,3 +257,32 @@ def test_stage_accuracy(device, stage):
         torch.save({"x": x, "gate": gate[2], "up": up[2], "out": out, "want": want}, f"{dump}/stage_{stage_name}.pt")
     logger.info(f"HY4_MK5 stage {stage}: row 0 device {[round(v, 4) for v in got[0, :6].tolist()]} exact {[round(v, 4) for v in want[0, :6].tolist()]}")
     check(f"stage {stage} (tp32, one expert) vs exact arithmetic on the BFP4 weights", want, got, 0.9)  # a diagnostic
+
+
+@pytest.mark.parametrize("U", [8, 64], ids=lambda u: f"U{u}")
+@pytest.mark.parametrize("share", ["tp32", "tp8"])
+def test_routed_rect_placement(device, share, U):
+    """The rectangular bank-local placement (program.py place_rect: 6 gate|up and 4 down cores a bank, idle cores
+    completing the rectangles) computes the same thing."""
+    sh = SHARES[share]
+    experts = 64
+    gate, up, down = random_share_weights(sh, experts)
+    op = RoutedExperts(device, sh, mode="rect", down_per_bank=4)
+    w_gu = L.to_device_stream(device, L.gate_up_stream(gate, up, sh))
+    w_dn = L.to_device_stream(device, L.down_stream(down, sh))
+    g = torch.Generator().manual_seed(3)
+    x = torch.randn(L.ROWS, L.HIDDEN, generator=g)
+    ids, w = random_routing(experts, U)
+    op.set_inputs(x, ids, w)
+    op(w_gu, w_dn)
+    if MOCK:
+        return
+    out, status = op.read_output()
+    assert status[1:6] == [0, 0, 0, 0, 0], f"a core timed out: {[hex(v) for v in status[:6]]}"
+    rounded = L.partial_golden(
+        x.to(torch.bfloat16).float(),
+        ids,
+        w.to(torch.bfloat16).float(),
+        *[L.bfp4_round(t.transpose(1, 2)).transpose(1, 2) for t in (gate, up, down)],
+    )
+    check(f"routed {share} U={U}, rectangular placement, vs golden with BFP4-rounded weights", rounded, out, ROUNDED_PCC)

@@ -44,6 +44,7 @@ constexpr uint32_t SEM_OUT = 4;     // down cores -> the core that holds the out
 // arguments, because arguments that differ from core to core are dispatched core by core at every launch.
 constexpr uint32_t CFG_BANK = 8;    // the core's DRAM bank
 constexpr uint32_t CFG_INDEX = 9;   // its index among its role's cores of that bank (gate|up, down), or among its role
+constexpr uint32_t CFG_IDLE = 0xFFFF; // CFG_INDEX of a core with no work: it only makes its role's core set a rectangle
 constexpr uint32_t CFG_VC = 10;     // the NOC0 virtual channel of its DRAM reads
 constexpr uint32_t CFG_W_ADDR = 11; // the address of its weight stream in the bank, >> 5
 #ifdef HY4_SYNC

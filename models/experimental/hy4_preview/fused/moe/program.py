@@ -97,6 +97,7 @@ ROW_TILE_F32 = 2 * ROW_TILE
 META_PAGE = 2 * META_IN_WORDS + 4 * MAX_SLOTS + 4 * MAX_UNITS + 64  # kernels/moe_common.hpp META_PAGE_BYTES
 MAX_PACKET = 16384
 GATE_UP_KB = 48  # K tiles per gate | up block: 96 tiles = 55296 B = 4 packets of 13824 B
+IDLE = 0xFFFF  # CFG_INDEX of a core that runs a role's kernels with no work (kernels/moe_common.hpp)
 
 CB_X, CB_META, CB_ACT, CB_PART, CB_CTL, CB_W, CB_SC, CB_OUT = 0, 1, 2, 3, 4, 5, 6, 16
 
@@ -137,6 +138,13 @@ class Placement:
     readers: dict
     spare: list
     noc: dict = field(default_factory=dict)
+    # mode "rect": idle cores that only make a role's core set a rectangle (they run the role's kernels with no
+    # work), and where the hub, the finishers and the router cores go so that each is one rectangle too
+    idle_gate_up: list = field(default_factory=list)
+    idle_down: list = field(default_factory=list)
+    hub: object = None
+    finisher_cells: list = field(default_factory=list)
+    router_cells: list = field(default_factory=list)
 
     def describe(self):
         return {b: [(c.x, c.y) for c in cs] for b, cs in self.readers.items()}
@@ -201,6 +209,65 @@ def place(device, per_bank, banks=None, mode="side", split=None):
             readers[b].append(ttnn.CoreCoord(*c))
     spare = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x) if (x, y) not in used]
     return Placement((grid.x, grid.y), readers, spare, noc)
+
+
+def place_rect(device, gate_up_cols=3, down_cols=2, rows_per_bank=2):
+    """Bank-local AND rectangular: launching a program costs time per core range of every kernel group (53.8 us for
+    this program with the readers nearest their banks in about 29 ranges, 9.8 us with every role as whole rows: log
+    mk5_board_9), so every role is a few rectangles here.
+
+    A side of the chip is the columns from a DRAM column's first worker column to the next DRAM column. On each
+    side the gate|up cores are the first gate_up_cols columns and the down cores the next down_cols columns, over ALL
+    rows: two rectangles per role. A bank owns rows_per_bank rows of its side: its endpoint's row and the next free
+    rows below it (NOC0 carries a read east along the endpoint's row, then south; the last bank of a side wraps to
+    the first free rows). Rows of a side that no bank owns hold idle cores: they run their role's kernels with an
+    empty work list, which costs nothing but keeps the role one rectangle. The hub, the finishers and the router
+    cores are columns of the first side's unused columns."""
+    grid = device.compute_with_storage_grid_size()
+    anchors = bank_anchors(device)
+    noc = {
+        (x, y): device.worker_core_from_logical_core(ttnn.CoreCoord(x, y)) for x in range(grid.x) for y in range(grid.y)
+    }
+    xs = [noc[(x, 0)].x for x in range(grid.x)]
+    ys = [noc[(0, y)].y for y in range(grid.y)]
+    assert xs == [x for x in range(xs[0], xs[-1] + 1) if x not in (8, 9)], f"worker columns are not a NOC box: {xs}"
+    assert ys == list(range(ys[0], ys[0] + grid.y)), f"worker rows are not a NOC box: {ys}"
+    side_cols = sorted({a.x for a in anchors})
+    readers, idle_g, idle_d, free_cols = {}, [], [], {}
+    for i, x0 in enumerate(side_cols):
+        x1 = side_cols[i + 1] if i + 1 < len(side_cols) else grid.x
+        assert x1 - x0 >= gate_up_cols + down_cols, f"side at column {x0} has {x1 - x0} columns"
+        g_cols = list(range(x0, x0 + gate_up_cols))
+        d_cols = list(range(x0 + gate_up_cols, x0 + gate_up_cols + down_cols))
+        free_cols[x0] = list(range(x0 + gate_up_cols + down_cols, x1))
+        mine = sorted((b for b in range(len(anchors)) if anchors[b].x == x0), key=lambda b: anchors[b].y)
+        assert len(mine) * rows_per_bank <= grid.y
+        taken = {anchors[b].y for b in mine}
+        rows = {b: [anchors[b].y] for b in mine}
+        for b in mine:  # the next free rows below the endpoint's row, wrapping
+            y = anchors[b].y
+            while len(rows[b]) < rows_per_bank:
+                y = (y + 1) % grid.y
+                if y not in taken:
+                    taken.add(y)
+                    rows[b].append(y)
+        for b in mine:
+            g = [ttnn.CoreCoord(x, y) for y in rows[b] for x in g_cols]
+            d = [ttnn.CoreCoord(x, y) for y in rows[b] for x in d_cols]
+            readers[b] = g + d
+        idle_rows = [y for y in range(grid.y) if y not in taken]
+        idle_g += [ttnn.CoreCoord(x, y) for y in idle_rows for x in g_cols]
+        idle_d += [ttnn.CoreCoord(x, y) for y in idle_rows for x in d_cols]
+    free = free_cols[side_cols[0]]
+    assert len(free) >= 2, "the hub, the finishers and the router cores need two free columns on the first side"
+    hub = ttnn.CoreCoord(free[0], grid.y - 1)
+    finisher_cells = [ttnn.CoreCoord(free[0], y) for y in range(grid.y - 1)]
+    router_cells = [ttnn.CoreCoord(free[1], y) for y in range(grid.y)]
+    used = {(c.x, c.y) for cs in readers.values() for c in cs} | {(c.x, c.y) for c in idle_g + idle_d}
+    spare = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x) if (x, y) not in used]
+    return Placement(
+        (grid.x, grid.y), readers, spare, noc, idle_g, idle_d, hub, finisher_cells, router_cells
+    )
 
 
 def _crs(cores):
@@ -283,16 +350,27 @@ class RoutedExperts:
         assert self.cols <= 8
         self.G, self.D, self.NF = gate_up_per_bank, down_per_bank, finishers
         self.banks = list(range(BANKS)) if banks is None else list(banks)
-        self.placement = pl = place(device, self.G + self.D, self.banks, mode, split=self.G)
         n_router = self.router_cols if router else 0
-        assert len(pl.spare) >= 1 + finishers + n_router, f"{len(pl.spare)} spare cores: hub, finishers, router"
-        self.hub = pl.spare[0]
-        self.fin = pl.spare[1 : 1 + finishers]
-        self.r_cores = pl.spare[1 + finishers : 1 + finishers + n_router]
+        if mode == "rect":
+            assert banks is None and self.G % 2 == 0 and self.D % 2 == 0, "mode rect: all banks, two rows a bank"
+            self.placement = pl = place_rect(device, self.G // 2, self.D // 2)
+            assert finishers <= len(pl.finisher_cells) and n_router <= len(pl.router_cells)
+            self.hub = pl.hub
+            self.fin = pl.finisher_cells[:finishers]
+            self.r_cores = pl.router_cells[:n_router]
+        else:
+            self.placement = pl = place(device, self.G + self.D, self.banks, mode, split=self.G)
+            assert len(pl.spare) >= 1 + finishers + n_router, f"{len(pl.spare)} spare cores: hub, finishers, router"
+            self.hub = pl.spare[0]
+            self.fin = pl.spare[1 : 1 + finishers]
+            self.r_cores = pl.spare[1 + finishers : 1 + finishers + n_router]
         self.g_cores = {b: pl.readers[b][: self.G] for b in self.banks}
         self.d_cores = {b: pl.readers[b][self.G :] for b in self.banks}
         self.all_g = [c for b in self.banks for c in self.g_cores[b]]
         self.all_d = [c for b in self.banks for c in self.d_cores[b]]
+        # the cores that run a role's kernels: the working ones and the idle ones that complete the rectangles
+        self.g_kernel_cores = self.all_g + list(pl.idle_gate_up)
+        self.d_kernel_cores = self.all_d + list(pl.idle_down)
         self.grid_crs = ttnn.CoreRangeSet(
             [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(pl.grid[0] - 1, pl.grid[1] - 1))]
         )
@@ -371,7 +449,8 @@ class RoutedExperts:
         hub_noc = self._noc(self.hub)
         lo, hi = pl.noc[(0, 0)], pl.noc[(pl.grid[0] - 1, pl.grid[1] - 1)]
         mc = [lo.x, lo.y, hi.x, hi.y, pl.grid[0] * pl.grid[1] - 1]
-        g_crs, d_crs, f_crs, h_crs = _crs(self.all_g), _crs(self.all_d), _crs(self.fin), _crs([self.hub])
+        g_crs, d_crs = _crs(self.g_kernel_cores), _crs(self.d_kernel_cores)
+        f_crs, h_crs = _crs(self.fin), _crs([self.hub])
         SL = -(-self.max_slots // NF)  # slots a finisher can own
         part_pages = SL * P * S * 2  # a finisher's slots x P units x S partials x 2 tiles
         ring_slots = min(8, SL)
@@ -583,6 +662,8 @@ class RoutedExperts:
         d_list = [(c, b, d) for b in self.banks for d, c in enumerate(self.d_cores[b])]
         for (c, b, d), vc in zip(d_list, self._vcs(d_list)):
             put(c, b, d, vc, w_down.buffer_address())
+        for c in self.placement.idle_gate_up + self.placement.idle_down:
+            put(c, 0, IDLE, 0, 0)
         for f, c in enumerate(self.fin):
             put(c, 0, f, 0, 0)
         for col, c in enumerate(self.r_cores):
