@@ -7,8 +7,9 @@
 // 1. Wait (bounded) for the hub's release: x and the meta page are in this core's L1. U goes to the weight streamer
 //    (control word + local semaphore) and the item count to the compute threads (mailboxes).
 // 2. Per item v (v % modulus == residue): the piece g = (v % pb) * banks + bank is K quarter q = g % S of pair
-//    p = g / S of union slot v / pb; its two FP32 partial tiles go to the finisher of unit u = slot * P + p (core
-//    u % NF, entry (u / NF) * S + q of its partial buffer), then that unit's counter on the finisher is incremented.
+//    p = g / S of union slot v / pb; its two FP32 partial tiles go to the slot's finisher (core slot % NF, entry
+//    ((slot / NF) * P + p) * S + q of its partial buffer), then the counter of unit u = slot * P + p on the finisher
+//    is incremented.
 //
 // runtime args: [residue, modulus, logical_bank]
 // compile-time args: [cb_x, cb_meta, cb_ctl, cb_part, cb_out, x_tiles, pb, banks, S, P, NF, hub_x, hub_y, status_addr,
@@ -85,14 +86,15 @@ void kernel_main() {
         const uint32_t p = g / S;
         const uint32_t q = g - p * S;
         const uint32_t u = slot * P + p;
-        const uint32_t f = u % NF;
+        const uint32_t f = slot % NF;  // a finisher owns whole slots
+        const uint32_t entry = ((slot / NF) * P + p) * S + q;
         const uint32_t fx = kernel_compile_time_args[fin_ct + 2 * f];
         const uint32_t fy = kernel_compile_time_args[fin_ct + 2 * f + 1];
         cb_wait_front(cb_out, 2);
         if (!send_failed) {  // (bounded: a core that cannot send stops sending; the finishers give up on their own)
             if (hy4moe::write_buf_free()) {
                 noc_async_write(
-                    get_read_ptr(cb_out), get_noc_addr(fx, fy, part_l1 + ((u / NF) * S + q) * part_bytes), part_bytes);
+                    get_read_ptr(cb_out), get_noc_addr(fx, fy, part_l1 + entry * part_bytes), part_bytes);
                 send_failed = !hy4moe::writes_flushed() || !hy4moe::atomic_buf_free();
             } else {
                 send_failed = true;

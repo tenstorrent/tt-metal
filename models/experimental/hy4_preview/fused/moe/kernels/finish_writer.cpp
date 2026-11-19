@@ -1,17 +1,17 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// Finisher control of the Hy4 decode MoE program (BRISC, NOC1) (fused/moe/program.py). This core finishes the units
-// u = slot * P + pair with u % NF == f, in order.
+// Finisher control of the Hy4 decode MoE program (BRISC, NOC1) (fused/moe/program.py). This core finishes the union
+// slots f, f + NF, ... in order, each as its P units (pairs of gate / up tile columns).
 //
 // 1. Wait (bounded) for the hub's release; the unit count and the first plain slot go to the compute threads
 //    (mailboxes).
-// 2. Unit u is ready when its counter in the meta page reached S (the gate|up cores wrote its S partials into
-//    entry u / NF of the partial buffer and incremented it). Then its scale tile (row r = w[r][slot], FP32) and the
-//    partials are handed to compute.
-// 3. The unit's activation tile is multicast to every core of the chip (tile u of the activation buffer, the same
-//    address everywhere), then the slot's activation counter is incremented by multicast: the down cores start on a
-//    slot when it reached P.
+// 2. Unit u = slot * P + pair is ready when its counter in the meta page reached S (the gate|up cores wrote its S
+//    partials into the partial buffer and incremented it). Then its partials, and with a slot's first unit the
+//    slot's scale tile (row r = w[r][slot], FP32), are handed to compute.
+// 3. A slot's P activation tiles are multicast together to every core of the chip (tiles slot * P .. of the
+//    activation buffer, the same address everywhere), then the slot's activation counter is incremented by P by
+//    multicast: the down cores start on a slot when it reached P.
 //
 // runtime args: [f]
 // compile-time args: [cb_meta, cb_part, cb_sc, cb_act_out, cb_act, S, P, NF, mc_x0, mc_y0, mc_x1, mc_y1, mc_dests,
@@ -60,8 +60,8 @@ void kernel_main() {
             U = 0;
         }
     }
-    const uint32_t total = U * P;
-    const uint32_t n_units = total > f ? (total - f + NF - 1) / NF : 0;
+    const uint32_t n_slots = U > f ? (U - f + NF - 1) / NF : 0;  // slots f, f + NF, ...
+    const uint32_t n_units = n_slots * P;
     // compute works out its units from U; the last n_plain slots get no clamp
     const uint32_t n_plain = released ? meta16[hy4moe::META_N_PLAIN / 2] : 0;
     const uint32_t first_plain = U > n_plain ? U - n_plain : 0;
@@ -82,10 +82,12 @@ void kernel_main() {
 #endif
     // Neither hand-over to compute may block here: compute needs this loop to take its activation tiles (cb_act_out)
     // before it can free a scale tile (cb_sc), so both are only attempted when they cannot wait.
+    // Unit n of this core is pair n % P of slot f + (n / P) * NF. A slot's P activation tiles go out together.
     while (sent < n_units) {
-        if (sent < pushed && cb_pages_available_at_front(cb_act_out, 1)) {
-            const uint32_t u = f + sent * NF;
-            // (bounded: a finisher that cannot send stops sending; the down cores give up on their own)
+        if (sent < pushed && cb_pages_available_at_front(cb_act_out, P)) {
+            const uint32_t slot = f + (sent / P) * NF;
+            // (bounded: a finisher that cannot send stops sending; the down cores give up on their own. The
+            // increment follows the tiles on the same NOC and virtual channel, so it lands after them.)
             if (!send_failed) {
                 send_failed =
                     !hy4moe::grid_mcast_write(
@@ -94,39 +96,41 @@ void kernel_main() {
                         mc_y0,
                         mc_x1,
                         mc_y1,
-                        act_l1 + u * hy4moe::ROW_TILE_BYTES,
-                        hy4moe::ROW_TILE_BYTES,
+                        act_l1 + slot * P * hy4moe::ROW_TILE_BYTES,
+                        P * hy4moe::ROW_TILE_BYTES,
                         mc_dests) ||
-                    !hy4moe::writes_flushed() ||
                     !hy4moe::grid_mcast_inc(
-                        mc_x0, mc_y0, mc_x1, mc_y1, meta_l1 + hy4moe::META_CTR_ACT + 4 * (u / P), mc_dests);
+                        mc_x0, mc_y0, mc_x1, mc_y1, meta_l1 + hy4moe::META_CTR_ACT + 4 * slot, P, mc_dests);
             }
-            cb_pop_front(cb_act_out, 1);
+            cb_pop_front(cb_act_out, P);
 #ifdef HY4_TIMING
             if (sent == 0) {
                 t_first = hy4moe::now();
             }
 #endif
-            ++sent;
+            sent += P;
             continue;
         }
-        if (pushed < n_units && cb_pages_reservable_at_back(cb_sc, 1)) {
-            const uint32_t u = f + pushed * NF;
+        if (pushed < n_units && (pushed % P != 0 || cb_pages_reservable_at_back(cb_sc, 1))) {
+            const uint32_t slot = f + (pushed / P) * NF;
+            const uint32_t u = slot * P + pushed % P;
             invalidate_l1_cache();
             // after one timeout nothing is waited for any more: the program only has to end
             if (ctr_part[u] >= S || timed_out || spins >= HY4_SPIN_LIMIT) {
                 timed_out = timed_out || ctr_part[u] < S;
                 spins = 0;
-                const uint32_t slot = u / P;
-                volatile tt_l1_ptr uint32_t* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_sc));
-                for (uint32_t r = 0; r < ROWS; ++r) {
-                    const uint32_t v = static_cast<uint32_t>(w[r * hy4moe::MAX_SLOTS + slot]) << 16;  // BF16 -> FP32
-                    for (uint32_t c = 0; c < 16; ++c) {
-                        t[r * 16 + c] = v;           // face 0, row r
-                        t[(ROWS + r) * 16 + c] = v;  // face 1, row r
+                if (pushed % P == 0) {  // the slot's scale tile: row r = w[r][slot]
+                    volatile tt_l1_ptr uint32_t* t =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_sc));
+                    for (uint32_t r = 0; r < ROWS; ++r) {
+                        const uint32_t v = static_cast<uint32_t>(w[r * hy4moe::MAX_SLOTS + slot]) << 16;  // BF16 -> FP32
+                        for (uint32_t c = 0; c < 16; ++c) {
+                            t[r * 16 + c] = v;           // face 0, row r
+                            t[(ROWS + r) * 16 + c] = v;  // face 1, row r
+                        }
                     }
+                    cb_push_back(cb_sc, 1);
                 }
-                cb_push_back(cb_sc, 1);
                 cb_push_back(cb_part, 2 * S);
                 ++pushed;
                 continue;

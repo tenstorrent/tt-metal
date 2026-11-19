@@ -8,10 +8,10 @@
 // packed as one BF16 [ROWS, 32] tile (the down cores' in0). The units of the slots from first_plain on (the shared
 // expert, the dense FFN) are plain SwiGLU: no clamp.
 //
-// cb_part: entry n = unit n's S partials, each [gate tile, up tile] (FP32). cb_sc: one FP32 tile per unit, row r
+// cb_part: entry n = unit n's S partials, each [gate tile, up tile] (FP32). cb_sc: one FP32 tile per slot, row r
 // filled with w[r][slot] (the writer builds it).
 //
-// runtime args: [f] (this core finishes the units u = slot * P + pair with u % NF == f)
+// runtime args: [f] (this core finishes the slots f, f + NF, ..., P units each)
 // compile-time args: [cb_part, cb_sc, cb_act, S, limit, -limit, -big (float bits), P, NF, k_in, k_act (float bits)]
 
 #include <cstdint>
@@ -132,7 +132,7 @@ void kernel_main() {
             scale_rows(0, k_in);
             scale_rows(1, k_in);
         }
-        if ((f + n * NF) / P < first_plain) {
+        if (f + (n / P) * NF < first_plain) {  // unit n is pair n % P of slot f + (n / P) * NF
             clamp_tile_init();
             clamp_rows(0, neg_big, limit);
             clamp_rows(1, neg_limit, limit);
@@ -154,6 +154,8 @@ void kernel_main() {
         pack_tile(0, cb_act);
         tile_regs_release();
         cb_push_back(cb_act, 1);
-        cb_pop_front(cb_sc, 1);
+        if (n % P == P - 1) {  // the slot's scale tile served its P units
+            cb_pop_front(cb_sc, 1);
+        }
     }
 }

@@ -59,7 +59,7 @@ void kernel_main() {
         failed = 2;
     } else if (!hy4moe::writes_flushed()) {
         failed = 4;
-    } else if (!hy4moe::grid_mcast_inc(mc_x0, mc_y0, mc_x1, mc_y1, get_semaphore(hy4moe::SEM_GO), mc_dests)) {
+    } else if (!hy4moe::grid_mcast_inc(mc_x0, mc_y0, mc_x1, mc_y1, get_semaphore(hy4moe::SEM_GO), 1, mc_dests)) {
         failed = 3;
     } else if (!hy4moe::atomics_flushed()) {
         failed = 4;

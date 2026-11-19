@@ -11,7 +11,8 @@ Core roles (kernels/):
                         custom_mm against x (LoFi, FP32 accumulation), send the two FP32 partial tiles to the unit's
                         finisher. A bank's cores take the bank's pieces of the union round-robin.
     finisher (NF)       sum a unit's S partials (FP32), silu(min(gate, 10)) * clamp(up, +-10) * w[row] -> one BF16
-                        [8, 32] activation tile, multicast to every core; unit u goes to finisher u % NF.
+                        [8, 32] activation tile; a slot's P tiles are multicast together to every core; slot i goes
+                        to finisher i % NF.
     down (D / bank)     own 24 / D output tile columns; per union slot (in order) stream their columns of the expert's
                         down weights and accumulate act . W into DST, which holds the columns for the whole union;
                         the tiles go to the hub's output buffer at the end.
@@ -323,7 +324,7 @@ class RoutedExperts:
         lo, hi = pl.noc[(0, 0)], pl.noc[(pl.grid[0] - 1, pl.grid[1] - 1)]
         mc = [lo.x, lo.y, hi.x, hi.y, pl.grid[0] * pl.grid[1] - 1]
         g_crs, d_crs, f_crs, h_crs = _crs(self.all_g), _crs(self.all_d), _crs(self.fin), _crs([self.hub])
-        part_pages = -(-self.max_units // NF) * S * 2
+        part_pages = -(-self.max_slots // NF) * P * S * 2  # a finisher's slots x P units x S partials x 2 tiles
         gr, gx = self.gate_up_ring
         dr, dx = self.down_ring
         g_block_tiles = GATE_UP_KB * 2
@@ -341,7 +342,7 @@ class RoutedExperts:
             self._cb(CB_W, d_crs, ttnn.bfloat4_b, BFP4_TILE_BYTES, dr * d_block_tiles),
             self._cb(CB_OUT, d_crs, ttnn.bfloat16, ROW_TILE, self.cols, row_tile=True),
             self._cb(CB_SC, f_crs, ttnn.float32, ROW_TILE_F32, 2, row_tile=True),
-            self._cb(CB_OUT, f_crs, ttnn.bfloat16, ROW_TILE, 2, row_tile=True),
+            self._cb(CB_OUT, f_crs, ttnn.bfloat16, ROW_TILE, 2 * P, row_tile=True),  # two slots of P tiles
         ]
         sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, self.grid_crs, 0) for i in range(5)]
 

@@ -86,13 +86,14 @@ inline bool grid_mcast_write(
     return true;
 }
 
-// One multicast atomic increment of the word at `addr` on every core of the grid rectangle. False when the atomic
+// One multicast atomic increment (by incr) of the word at `addr` on every core of the grid rectangle. False when the atomic
 // command buffer did not come free in time.
-inline bool grid_mcast_inc(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t addr, uint32_t dests) {
+inline bool grid_mcast_inc(
+    uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t addr, uint32_t incr, uint32_t dests) {
     if (!atomic_buf_free()) {
         return false;
     }
-    noc_semaphore_inc_multicast(grid_mcast_addr(x0, y0, x1, y1, addr), 1, dests);
+    noc_semaphore_inc_multicast(grid_mcast_addr(x0, y0, x1, y1, addr), incr, dests);
     return true;
 }
 

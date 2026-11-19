@@ -96,8 +96,8 @@ def test_addressing(name, share, cores, terms):
                         assert got == code(ids[slot] + term, kind, kx, p), (name, b, j, v, blk, k, c)
                     covered[(u, kx)] = covered.get((u, kx), 0) + 1
                 src += block_tiles * tile
-            entry = (u // NF) * S + q
-            seen = entries_seen.setdefault(u % NF, set())
+            entry = ((slot // NF) * P + p) * S + q
+            seen = entries_seen.setdefault(slot % NF, set())
             assert (entry, u) not in seen
             seen.add((entry, u))
     for slot in range(U):
@@ -105,9 +105,9 @@ def test_addressing(name, share, cores, terms):
         for p in range(P):
             assert all(covered.get((slot * P + p, k), 0) == want for k in range(L.K_TILES)), (name, slot, p)
     assert len(covered) == U * P * L.K_TILES
-    # ---- finishers: finish_writer.cpp takes unit u = f + n * NF from entries n * S .. n * S + S - 1
+    # ---- finishers: finish_writer.cpp's unit n is pair n % P of slot f + (n // P) * NF, entries n * S .. n * S + S - 1
     for f in range(NF):
-        units = list(range(f, U * P, NF))
+        units = [slot * P + p for slot in range(f, U, NF) for p in range(P)]
         got = sorted(entries_seen.get(f, set()))
         assert got == sorted((n * S + q, u) for n, u in enumerate(units) for q in range(S)), (name, f)
 
