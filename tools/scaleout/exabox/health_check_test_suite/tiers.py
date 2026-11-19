@@ -106,7 +106,15 @@ class Tier:
 
 _WEEKLY = Tier(
     resets=("-r", "-glx_reset", "-glx_reset"),
-    tests=("gddr_full", "gddr_retention", "gddr_act_c3", "eth_link_up", "eth_bandwidth", "didt_runner_weekly"),
+    tests=(
+        "gddr_full",
+        "gddr_retention",
+        "gddr_act_c3",
+        "eth_link_up",
+        "eth_bandwidth",
+        "didt_matmul_galaxy",
+        "didt_duty_cycle_galaxy",
+    ),
     retest=("gddr_act_c3", "gddr_retention"),
     # Each boot trains GDDR afresh. gddr_retention gets 5, 5.5 min of weekly on a
     # galaxy: ~42 s a run, and boots 3 to 5 each add a reset and a snapshot

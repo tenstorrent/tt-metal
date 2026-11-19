@@ -63,6 +63,43 @@ GTEST_ENV_KEYS = tuple(dict.fromkeys(k for spec in TESTS.values() for k in spec.
 # set for that run only ("{logs_dir}" in a value becomes the check's log
 # directory), recorded in the check as env_overrides like a gtest's.
 PYTESTS = {
+    "didt_matmul_galaxy": {
+        "target": "tests/didt/test_minimal_matmul.py::test_minimal_matmul",
+        "args": [
+            "-k",
+            "galaxy and bf16_HiFi2",
+            "--didt-workload-iterations",
+            "1000",
+            "--determinism-check-interval",
+            "50",
+            "-s",
+            # pytest.ini sets a repo-wide 300s pytest-timeout; this run always
+            # exceeds it (~545s measured). 1200s keeps >2x headroom while still
+            # bounding a standalone deploy run if a device test wedges (the
+            # test-infrastructure wrapper adds its own wall-clock timeout, but
+            # run_diag.sh / container entrypoints invoke this script directly).
+            "--timeout",
+            "1200",
+        ],
+    },
+    # didt_duty_cycle_galaxy: on all 32 chips at once, alternates a LoFi matmul with
+    # a light eltwise op, so board power steps up and down thousands of times; a
+    # bus bar or power stage that sags under those steps shows up as a chip that
+    # drops, hangs or gives a non-deterministic result.
+    "didt_duty_cycle_galaxy": {
+        "target": "tests/didt/test_duty_cycle.py::test_duty_cycle",
+        "args": [
+            "-k",
+            "galaxy and rep-100x and duty-1",
+            "--didt-workload-iterations",
+            "200",
+            "--determinism-check-interval",
+            "20",
+            "-s",
+            "--timeout",
+            "1200",
+        ],
+    },
     # SDPA K-read mimic: ctrl 3, then all 8 ctrls, 300 s each (~10.3 min). Catches the 64 MB alias
     # (bit 26) DramDeployment misses. A hit skips the remaining passes. Timeout is a marker on the test.
     "gddr_act_c3": {
