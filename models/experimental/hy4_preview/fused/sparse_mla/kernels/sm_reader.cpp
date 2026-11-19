@@ -10,6 +10,8 @@
 // zero-filled, a slab with none is not produced.
 //
 // Per chunk the converter gets one control page [valid slabs]; a page holding 0 ends the stream.
+//
+// SM_READ_ONLY (read-rate measurement): the rows are read into the slab buffer and dropped, nothing is handed on.
 
 #include <stdint.h>
 
@@ -65,9 +67,11 @@ void kernel_main() {
         noc_async_read_barrier();
 
         const uint32_t slabs = sm::ceil_div(valid, sm::TILE_ROWS);
+#ifndef SM_READ_ONLY
         cb_reserve_back(cb_ctrl, 1);
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ctrl))[0] = slabs;
         cb_push_back(cb_ctrl, 1);
+#endif
 
         const uint32_t page_base = (u * SLOT_STRIDE + layer) * ROWS_PER_SLOT;
         for (uint32_t slab = 0; slab < slabs; ++slab) {
@@ -85,7 +89,7 @@ void kernel_main() {
                 noc_async_read_one_packet(src, dst + r * STRIDE, STRIDE);
             }
             noc_async_read_barrier();
-
+#ifndef SM_READ_ONLY
             volatile tt_l1_ptr uint32_t* packed = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst);
             volatile tt_l1_ptr uint32_t* scales =
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_scale));
@@ -101,10 +105,13 @@ void kernel_main() {
             }
             cb_push_back(cb_rows, sm::TILE_ROWS);
             cb_push_back(cb_scale, SCALE_BLOCKS);
+#endif
         }
     });
 
+#ifndef SM_READ_ONLY
     cb_reserve_back(cb_ctrl, 1);
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ctrl))[0] = 0;
     cb_push_back(cb_ctrl, 1);
+#endif
 }

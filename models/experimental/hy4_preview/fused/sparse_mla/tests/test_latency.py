@@ -1,0 +1,118 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Traced latency of the sparse-MLA piece on one chip, at the 1M-context geometry (32768 rows of every user on the
+chip): each program captured as a trace of its own and replayed 20 times back to back with one synchronize at the
+end, the method of tests/test_perf_decode.py. Next to it, the ttnn-op form of the same stage as PERF.md 3.2
+measured it at 8 users x 1M (per user: row gather 1.207 ms + collect 0.184 ms + attention core 0.244 ms).
+
+Also the row read rate of the reader alone, over the number of reader cores.
+
+Mock Galaxy (HY4_MOCK=1): the programs are compiled, nothing is timed."""
+
+import time
+
+import pytest
+import torch
+from loguru import logger
+
+import ttnn
+from models.experimental.hy4_preview.fused.sparse_mla import layout as lo
+from models.experimental.hy4_preview.fused.sparse_mla.op import SparseMla
+from models.experimental.hy4_preview.fused.sparse_mla.tests import harness as hs
+from models.experimental.hy4_preview.fused.sparse_mla.tests.test_attend import check_partials
+
+REPLAYS = 20
+TTNN_FORM_MS_PER_USER = {"row gather": 1.207, "collect": 0.184, "attention core": 0.244}  # PERF.md 3.2, 8 users x 1M
+ROWS_PER_SLOT = 32768  # one user's rows on a chip at 1M context
+
+trace_device = pytest.mark.parametrize("device_params", [{"trace_region_size": 4 << 20}], indirect=True)
+
+
+def _sync(device) -> float:
+    ttnn.synchronize_device(device)
+    return time.perf_counter()
+
+
+def replay_us(device, fn) -> float:
+    """us per replay of ``fn`` captured as a trace: REPLAYS replays enqueued back to back, one synchronize."""
+    fn()  # compile and cache the program outside the capture
+    trace_id = ttnn.begin_trace_capture(device, cq_id=0)
+    fn()
+    ttnn.end_trace_capture(device, trace_id, cq_id=0)
+    ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
+    start = _sync(device)
+    for _ in range(REPLAYS):
+        ttnn.execute_trace(device, trace_id, cq_id=0, blocking=False)
+    us = 1e6 * (_sync(device) - start) / REPLAYS
+    ttnn.release_trace(device, trace_id)
+    return us
+
+
+def _storage(device, cfg):
+    latent, rope = hs.random_latents(cfg.users, cfg.rows_per_slot, cfg, seed=3)
+    return hs.make_storage(device, cfg, cfg.users, latent, rope)
+
+
+@trace_device
+@pytest.mark.parametrize("fidelity", ["lofi"])
+def test_attend_latency(device, fidelity):
+    from models.experimental.hy4_preview.fused.sparse_mla.tests.test_attend import FIDELITY
+
+    cfg = lo.SparseMlaConfig(rows_per_slot=ROWS_PER_SLOT, num_layers=1)
+    op = SparseMla(cfg, device)
+    kv, rows = _storage(device, cfg)
+    gen = torch.Generator().manual_seed(7)
+    q_lat = torch.randn(cfg.users, cfg.heads, cfg.width, generator=gen)
+    sink = torch.randn(cfg.heads, generator=gen)
+    q = hs.to_dev(op.queries_to_pages(q_lat), device, ttnn.bfloat16)
+    ttnn_ms = sum(TTNN_FORM_MS_PER_USER.values())
+
+    results = []
+    for users, n in [(1, 64), (1, 128), (1, 2048), (8, 64), (8, 128), (8, 512), (8, 2048)]:
+        lists = [hs.spread_ids(cfg, n if u < users else 0, seed=30 + u) for u in range(cfg.users)]
+        sel = hs.make_selection(device, cfg, lists)
+        out = hs.to_dev(torch.zeros(1, 1, cfg.users * cfg.head_groups, op.out_page_values), device, ttnn.bfloat16)
+        program = op.attend_program(kv, sel, q, out, 0, fidelity=FIDELITY[fidelity])
+        if hs.MOCK:
+            ttnn.experimental.prepare_generic_op([kv, sel, q, out], program)
+            continue
+        us = replay_us(device, lambda: ttnn.generic_op([kv, sel, q, out], program))
+        got = op.pages_to_partials(ttnn.to_torch(out))
+        check_partials(cfg, got, rows, lists, q_lat, sink, 0, f"latency {users}x{n}", floor=0.99)
+        results.append((users, n, us))
+        logger.info(
+            f"HY4_MK3 latency attend {fidelity}: {users} query rows x {n} rows per chip: {us:8.1f} us per program "
+            f"(traced, {REPLAYS} replays) | ttnn form {users} x {ttnn_ms:.3f} ms = {users * ttnn_ms * 1e3:.0f} us "
+            f"| x{users * ttnn_ms * 1e3 / us:.0f}"
+        )
+        for t in (sel, out):
+            ttnn.deallocate(t)
+
+
+@trace_device
+def test_read_rate(device):
+    cfg = lo.SparseMlaConfig(rows_per_slot=ROWS_PER_SLOT, num_layers=1)
+    op = SparseMla(cfg, device)
+    kv, _ = _storage(device, cfg)
+    lists = [hs.spread_ids(cfg, cfg.topk, seed=30 + u) for u in range(cfg.users)]
+    sel = hs.make_selection(device, cfg, lists)
+    empty = hs.make_selection(device, cfg, [hs.spread_ids(cfg, 0, seed=0)] * cfg.users)
+    total = cfg.users * cfg.topk
+    # readers in the two columns next to the DRAM banks first, then the columns beside them
+    order = [(x, y) for x in (0, 7, 1, 8, 2, 9) for y in range(8)]
+    for n in (1, 2, 4, 8, 16, 24, 32, 48):
+        cores = sorted(order[:n], key=lambda c: (c[1], c[0])) if n <= 16 else order[:n]
+        program = op.read_only_program(kv, sel, 0, cores)
+        idle = op.read_only_program(kv, empty, 0, cores)
+        if hs.MOCK:
+            ttnn.experimental.prepare_generic_op([kv, sel], program)
+            continue
+        us = replay_us(device, lambda: ttnn.generic_op([kv, sel], program))
+        floor = replay_us(device, lambda: ttnn.generic_op([kv, empty], idle))
+        rate = total / ((us - floor) * 1e-6)
+        logger.info(
+            f"HY4_MK3 read rate {n:2d} reader cores: {total} rows (8 users x {cfg.topk}, spread over the slab) in "
+            f"{us:8.1f} us, program with empty lists {floor:6.1f} us -> {rate / 1e6:6.2f} M rows/s = "
+            f"{rate * cfg.row_stride / 1e9:6.2f} GB/s of DRAM pages ({rate * cfg.row_bytes / 1e9:6.2f} GB/s of row bytes)"
+        )

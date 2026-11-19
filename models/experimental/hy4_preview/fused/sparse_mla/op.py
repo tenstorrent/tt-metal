@@ -181,6 +181,34 @@ class SparseMla:
         )
         return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=self._reader_cbs(readers, readers))
 
+    def read_only_program(self, kv, sel, layer: int, cores):
+        """The row reader with nothing behind it, on ``cores``: every chunk's rows are read from DRAM into L1 and
+        dropped. Chunk c of user u goes to core (u + c) % len(cores). Measures the row read rate."""
+        cfg = self.cfg
+        self.check_kv(kv)
+        readers = core_set(cores)
+        named = [(k, len(cores) if k == "groups" else v) for k, v in self._reader_named()]
+        rt = ttnn.RuntimeArgs()
+        for b, (x, y) in enumerate(cores):
+            rt[x][y] = [b]
+        kernel = ttnn.KernelDescriptor(
+            kernel_source=KERNEL_DIR + "sm_reader.cpp",
+            core_ranges=readers,
+            compile_time_args=list(ttnn.TensorAccessorArgs(sel).get_compile_time_args()),
+            named_compile_time_args=named,
+            defines=[("SM_READ_ONLY", "1")],
+            runtime_args=rt,
+            common_runtime_args=[kv.buffer_address(), sel.buffer_address(), layer],
+            config=_dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_1),
+        )
+        cbs = [
+            _cb(readers, R_ROWS, ttnn.bfloat16, cfg.row_stride, 2 * TILE),
+            _cb(readers, R_SCALE, ttnn.float32, 4096, cfg.scale_blocks),
+            _cb(readers, R_CTRL, ttnn.bfloat16, 16, 4),
+            _cb(readers, R_IDX, ttnn.bfloat16, cfg.chunk_rows * 4, 1),
+        ]
+        return ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=cbs)
+
     def read_rows(self, kv, sel, out, layer: int):
         return ttnn.generic_op([kv, sel, out], self.read_rows_program(kv, sel, out, layer))
 
@@ -356,3 +384,48 @@ class SparseMla:
             torch.stack(s).reshape(shape).float(),
             torch.stack(status).reshape(cfg.users, cfg.head_groups, 4),
         )
+
+    # ---- single-row append -------------------------------------------------------------------------------------
+    def append_program(self, kv, rows, positions, layer: int, chip: int, core=(5, 0), stripe_block=128, chips=32):
+        """rows: [users, 1, 1, 656] fp8_e4m3 ROW_MAJOR, the packed row of each user's new token (the prefill
+        stack's pack); positions: uint32 [1, 1, 1, users]; ``chip`` is this chip's linear index in the stripe
+        (4 * mesh row + mesh column). The row of user u is written when this chip owns positions[u]."""
+        cfg = self.cfg
+        self.check_kv(kv)
+        assert rows.dtype == ttnn.fp8_e4m3 and rows.layout == ttnn.ROW_MAJOR_LAYOUT
+        assert tuple(rows.shape) == (cfg.users, 1, 1, cfg.row_bytes), tuple(rows.shape)
+        assert tuple(positions.shape) == (1, 1, 1, cfg.users) and positions.dtype == ttnn.uint32
+        cores = core_set([core])
+        named = [
+            ("cb_row", 0),
+            ("cb_pos", 1),
+            ("users", cfg.users),
+            ("row_bytes", cfg.row_bytes),
+            ("row_stride", cfg.row_stride),
+            ("rows_per_slot", cfg.rows_per_slot),
+            ("slot_stride", cfg.num_layers),
+            ("banks", self.banks),
+            ("shard_rows", cfg.shard_rows),
+            ("stripe_block", stripe_block),
+            ("stripe_chips", chips),
+        ]
+        rt = ttnn.RuntimeArgs()
+        rt[core[0]][core[1]] = [chip]
+        kernel = ttnn.KernelDescriptor(
+            kernel_source=KERNEL_DIR + "sm_append.cpp",
+            core_ranges=cores,
+            compile_time_args=list(ttnn.TensorAccessorArgs(rows).get_compile_time_args())
+            + list(ttnn.TensorAccessorArgs(positions).get_compile_time_args()),
+            named_compile_time_args=named,
+            runtime_args=rt,
+            common_runtime_args=[kv.buffer_address(), rows.buffer_address(), positions.buffer_address(), layer],
+            config=_dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_0),
+        )
+        cbs = [
+            _cb(cores, 0, ttnn.bfloat16, cfg.row_stride, cfg.users),
+            _cb(cores, 1, ttnn.bfloat16, 64, 1),
+        ]
+        return ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=cbs)
+
+    def append(self, kv, rows, positions, layer: int, chip: int, **kwargs):
+        return ttnn.generic_op([rows, positions, kv], self.append_program(kv, rows, positions, layer, chip, **kwargs))
