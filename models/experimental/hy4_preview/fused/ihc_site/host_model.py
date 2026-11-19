@@ -17,7 +17,7 @@ import torch
 
 import ttnn
 from models.experimental.hy4_preview.fused.ihc_site import layout
-from models.experimental.hy4_preview.fused.ihc_site.op import IhcSite, SiteParams
+from models.experimental.hy4_preview.fused.ihc_site.op import IhcSite, SiteParams, SiteRef, SiteTable
 from models.experimental.hy4_preview.reference.ihc import IHCConfig
 
 PAGE = layout.TILE
@@ -93,9 +93,19 @@ class HostSite(IhcSite):
                                 x = self._get(xp, 8 * j + c)
                                 self._set(xp, 8 * j + c, (f * self._get(coef, 2 * (4 + j) + g) + x).float())
 
-    def _pre(self, X, params: SiteParams, y: HostTensor, debug: bool):
+    def site_table(self, sites) -> SiteTable:
+        w = torch.cat([layout.fn_to_pages(fn, self.cfg.n, self.lanes, self.mm32) for fn, _, _ in sites], dim=1)
+        const = torch.cat([layout.const_page(base, scale, self.cfg, self.lanes) for _, base, scale in sites], dim=1)
+        return SiteTable(w=HostTensor(w, ttnn.bfloat16), const=HostTensor(const, ttnn.float32), sites=len(sites))
+
+    def _pre(self, X, params, y: HostTensor, debug: bool):
         K, px = self.K, self.px
-        W, const = params.w.m.double(), params.const.m[:, :32].double()
+        if isinstance(params, SiteRef):
+            s, t = params.index, params.table
+            W = t.w.m[:, s * self.C : (s + 1) * self.C].double()
+            const = t.const.m[:, 32 * s : 32 * s + 32].double()
+        else:
+            W, const = params.w.m.double(), params.const.m[:, :32].double()
         scratch = [torch.zeros(32, 32, dtype=torch.float64) for _ in range(K)]
         for core in range(K):
             D = torch.zeros(16, 16, dtype=torch.float64)

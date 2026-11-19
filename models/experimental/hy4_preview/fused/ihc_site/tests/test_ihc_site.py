@@ -27,6 +27,7 @@ from models.experimental.hy4_preview.fused.common import tracing
 from models.experimental.hy4_preview.fused.ihc_site import layout
 from models.experimental.hy4_preview.fused.ihc_site.op import (
     IhcSite,
+    SiteRef,
     probe_device,
     probe_projection,
     golden_post,
@@ -758,3 +759,80 @@ def test_mock_compiles_the_ttnn_form(device):
             tt.post(tt.up_rows(f), tt.up_x(x), post)
             tt.wrap.project(tt.up_x(x))
             tt.norm(tt.up_rows(f))
+
+
+# ---------------------------------------------------------------------------------------------
+# The sites' data from DRAM: one program for every site, the site as runtime arguments.
+# Runs after the cases above (tests/conftest.py).
+# ---------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("C, K", [(256, 2), (C_HY4, 8)], ids=["C256-K2", f"C{C_HY4}-K8"])
+def test_site_dram(device, C, K):
+    """Three sites' fn^T and constants in two DRAM tensors; pre of site 2, then post + pre of site 0 and of site 1,
+    each against the reference and against the same site's L1 tensors bit for bit."""
+    cfg = IHCConfig(dim=C)
+    T = 8
+    weights = [_random_params(cfg, 0.01 if C == C_HY4 else 1.0, seed=40 + i) for i in range(3)]
+    x, f = _inputs(cfg, T, seed=8)
+    site = _site(device, cfg, num_cores=K)
+    table = site.site_table(weights)
+    local = [site.site_params(*w) for w in weights]
+    chk = Checks(f"site dram C{C} K{K}")
+    d_x, d_l = site.streams_to_device(x), site.streams_to_device(x)
+    d_f = site.rows_to_device(f)
+    r_x = x
+    for step, index in enumerate((2, 0, 1)):
+        if step == 0:
+            d_y = site.pre(d_x, SiteRef(table, index))
+        else:
+            d_y = site.post_pre(d_x, d_f, SiteRef(table, index))
+        if MOCK:
+            continue
+        y, stat, coef = site.rows_to_torch(d_y, T), site.stat_to_torch(T), site.coef_to_torch(T)
+        out = site.streams_to_torch(d_x, T)
+        # the same step with the site's L1 tensors, on a second copy of the streams
+        if step == 0:
+            l_y = site.pre(d_l, local[index])
+        else:
+            site.coef_to_device(*prev_coef)
+            l_y = site.post_pre(d_l, d_f, local[index])
+        same = (
+            torch.equal(site.rows_to_torch(l_y, T), y)
+            and torch.equal(site.stat_to_torch(T), stat)
+            and all(torch.equal(a, b) for a, b in zip(site.coef_to_torch(T), coef))
+            and torch.equal(site.streams_to_torch(d_l, T), out)
+        )
+        chk.true(f"site {index}: bit-equal to the L1 form", same)
+        if step > 0:
+            r_x = golden_post(cfg, r_x, f, r_post)
+        r_y, _, r_post, r_stat = golden_pre(cfg, *weights[index], r_x)
+        chk.pcc(f"site {index}: y vs ref", r_y, y)
+        chk.pcc(f"site {index}: streams vs ref", r_x, out)
+        chk.rel(f"site {index}: 1/rms(y) vs ref", r_stat, stat, 5e-3)
+        prev_coef = coef
+    if not MOCK:
+        chk.done()
+
+
+def test_latency_site_dram(device):
+    """pre and post + pre with the site's data fetched from DRAM, next to the L1 form, 8 cores."""
+    cfg = IHCConfig()
+    K, T = 8, 8
+    weights = [_random_params(cfg, 0.01, seed=40 + i) for i in range(2)]
+    x, f = _inputs(cfg, T, seed=0)
+    site = _site(device, cfg, num_cores=K)
+    table = site.site_table(weights)
+    local = site.site_params(*weights[1])
+    d_x, d_f, d_y = site.streams_to_device(x), site.rows_to_device(f * 1e-3), site.empty_rows()
+    programs = {
+        "pre, site data in L1": lambda: site.pre(d_x, local, d_y),
+        "pre, site data from DRAM": lambda: site.pre(d_x, SiteRef(table, 1), d_y),
+        "post_pre, site data in L1": lambda: site.post_pre(d_x, d_f, local, d_y),
+        "post_pre, site data from DRAM": lambda: site.post_pre(d_x, d_f, SiteRef(table, 1), d_y),
+    }
+    if MOCK:
+        for run in programs.values():
+            run()
+        return
+    for name, run in programs.items():
+        t = tracing.traced_ms(device, run)
+        logger.info(f"HY4_IHC_SITE latency K{K} {name}: {1e3 * t['replay_ms']:.1f} us per replay")

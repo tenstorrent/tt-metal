@@ -97,6 +97,9 @@ constexpr bool low_unpack = get_named_compile_time_arg_val("low_unpack") == 1;
 // page (twice the multiplies; chosen by the tests if the [16, 32] x [32, 16] form is off on the device)
 constexpr bool mm32 = get_named_compile_time_arg_val("mm32") == 1;
 constexpr uint32_t mm_tiles = mm32 ? px : 2 * px;
+// fn^T and the constants of the site come from DRAM tensors that hold every site (the reader fetches this core's
+// pages of the site given by its runtime args) instead of from L1 tensors of one site
+constexpr bool site_dram = get_named_compile_time_arg_val("site_dram") == 1;
 // tests only: leave this core's scratch page (projection, partial sums, mixes, coefficients) in the debug tensor
 constexpr bool debug = get_named_compile_time_arg_val("debug") == 1;
 
@@ -118,6 +121,32 @@ FORCE_INLINE void present(uint32_t cb, uint32_t pages) {
 }
 }  // namespace
 
+// The site's constants page and this core's fn^T pages from the DRAM tensors of all sites. A template on the
+// position of the tensor accessor arguments, so that it is only compiled into a program that has them.
+// Runtime args 5..8: address of the fn^T tensor, of the constants tensor, this core's first fn^T page of the site,
+// the site's constants page. The constants first (the compute starts with them); fn^T is not needed before the
+// projection.
+template <uint32_t Base>
+FORCE_INLINE void fetch_site() {
+    constexpr uint32_t w_page = 2048;
+    constexpr auto w_args = TensorAccessorArgs<Base>();
+    constexpr auto c_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
+    const auto consts = TensorAccessor(c_args, get_arg_val<uint32_t>(6), 4096);
+    cb_reserve_back(cb_const, 1);
+    noc_async_read(consts.get_noc_addr(get_arg_val<uint32_t>(8)), get_write_ptr(cb_const), 4096);
+    noc_async_read_barrier();
+    cb_push_back(cb_const, 1);
+    const auto weights = TensorAccessor(w_args, get_arg_val<uint32_t>(5), w_page);
+    const uint32_t page0 = get_arg_val<uint32_t>(7);
+    cb_reserve_back(cb_w, mm_tiles);
+    const uint32_t dst = get_write_ptr(cb_w);
+    for (uint32_t i = 0; i < px; ++i) {
+        noc_async_read(weights.get_noc_addr(page0 + i), dst + i * w_page, w_page);
+    }
+    noc_async_read_barrier();
+    cb_push_back(cb_w, mm_tiles);
+}
+
 void kernel_main() {
     const uint32_t is_root = get_arg_val<uint32_t>(0);
     if constexpr (probe) {
@@ -125,7 +154,7 @@ void kernel_main() {
         present(cb_const, 1);
         return;
     }
-    if constexpr (do_pre) {
+    if constexpr (do_pre && !site_dram) {
         present(cb_const, 1);
     }
     if constexpr (do_post) {
@@ -135,7 +164,11 @@ void kernel_main() {
     present(cb_x, px);
     if constexpr (do_pre) {
         present(cb_xmm, mm_tiles);
-        present(cb_w, mm_tiles);
+        if constexpr (site_dram) {
+            fetch_site<0>();
+        } else {
+            present(cb_w, mm_tiles);
+        }
         if constexpr (stop_after == 0 || stop_after >= 3) {
             if (!root_exchange || is_root) {
                 cb_reserve_back(cb_xchg, xchg_pages);

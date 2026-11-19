@@ -29,9 +29,11 @@ address on core k.
               widened exactly), complete in the site cores' L1 before the program starts.
     coef      fp32 [1, 1, 32, 32 K], one page per core (every core the same): the pre and post coefficients of
               the last pre, each on all lanes of its own cell. The state post reads; it never leaves the chip.
-    fn^T      BF16 [1, 1, 32, C] per site, layout.fn_to_pages; const: fp32 [1, 1, 32, 32 K] per site,
-              layout.const_page (scale, base, magnitude, the epsilons, 1 / (n C), 1 / C as SFPU lane vectors).
-              Both are L1 tensors here; for 78 layers they have to be streamed from DRAM per site (393 + 4 KB).
+    fn^T      BF16 [1, 1, 32, C] per site, layout.fn_to_pages; const: fp32, one page per site, layout.const_page
+              (scale, base, magnitude, the epsilons, 1 / (n C), 1 / C as SFPU lane vectors). Either L1 tensors of
+              one site (site_params: 393 KB + 4 K KB) or, for many sites, two DRAM tensors of all of them
+              (site_table / SiteRef): the reader of each core then fetches its pages of the site named by its
+              runtime arguments, and one program serves every site.
 
 IhcSite.program returns (io tensors, ProgramDescriptor): the kernels, CBs (ids 0..8 and 16..21) and semaphores
 (0..2) of the site cores, to run alone with ttnn.generic_op (pre / post / post_pre) or to merge into a layer program.
@@ -82,6 +84,25 @@ class SiteParams:
 
     w: object
     const: object
+
+
+@dataclass
+class SiteTable:
+    """Every site's data in two DRAM tensors (IhcSite.site_table): fn^T of site s is pages [s C / 32, (s + 1) C / 32)
+    of ``w``, its constants page s of ``const``. A program takes the site as runtime arguments, so one program serves
+    all of them."""
+
+    w: object
+    const: object
+    sites: int
+
+
+@dataclass
+class SiteRef:
+    """Site ``index`` of a SiteTable, in place of a SiteParams."""
+
+    table: SiteTable
+    index: int
 
 
 def site_cores(num_cores: int, origin=(0, 0), per_row: int = 8):
@@ -182,6 +203,22 @@ class IhcSite:
         page = layout.const_page(base, scale, self.cfg, self.lanes)
         return SiteParams(w=w, const=self._pages(page.repeat(1, self.K), ttnn.float32))
 
+    def site_table(self, sites) -> SiteTable:
+        """[(fn, base, scale), ...] -> the DRAM tensors of all those sites; site s of it is SiteRef(table, s)."""
+        w = torch.cat([layout.fn_to_pages(fn, self.cfg.n, self.lanes, self.mm32) for fn, _, _ in sites], dim=1)
+        const = torch.cat([layout.const_page(base, scale, self.cfg, self.lanes) for _, base, scale in sites], dim=1)
+
+        def dram(matrix, dtype):
+            return ttnn.from_torch(
+                matrix.float().reshape(1, 1, *matrix.shape).contiguous(),
+                dtype=dtype,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+
+        return SiteTable(w=dram(w, ttnn.bfloat16), const=dram(const, ttnn.float32), sites=len(sites))
+
     def coef_to_torch(self, T: int = layout.ROWS, core: int = 0):
         """(pre [T, 4], post [T, 4]) as core ``core`` holds them."""
         page = self._matrix(self.coef)[:, 32 * core : 32 * core + 32]
@@ -218,6 +255,8 @@ class IhcSite:
         do_post, do_pre = f is not None, params is not None
         assert do_post or do_pre
         K = self.K
+        site_dram = isinstance(params, SiteRef)
+        table = params.table if site_dram else None
         io = [streams, self.coef, self.stat]
         cbs = [self._cb(CB_X, streams), self._cb(CB_COEF_OUT, self.coef), self._cb(CB_STAT, self.stat)]
         fp32_copies = [CB_X]
@@ -228,15 +267,29 @@ class IhcSite:
             io.append(f)
             fp32_copies += [CB_COEF] + ([CB_F] if f_fp32 else [])
         if do_pre:
+            w_tile = (32, 32) if self.mm32 else (32, 16)
             cbs += [
                 self._cb(CB_XMM, streams, tile=(32, 32) if self.mm32 else (16, 32)),
-                self._cb(CB_W, params.w, tile=(32, 32) if self.mm32 else (32, 16), dtype=ttnn.bfloat16),
-                self._cb(CB_CONST, params.const),
                 self._scratch_cb(CB_XCHG, (K + 7) // 8),
                 self._scratch_cb(CB_XCHG2, (K + 15) // 16),
                 self._scratch_cb(CB_PART, 1),
             ]
-            io += [params.w, params.const]
+            if site_dram:
+                # the reader fills these from the DRAM tensors of all sites
+                w_fmt = ttnn.CBFormatDescriptor(
+                    buffer_index=CB_W,
+                    data_format=ttnn.bfloat16,
+                    page_size=w_tile[0] * w_tile[1] * 2,
+                    tile=ttnn.TileDescriptor(ttnn.Tile(list(w_tile))),
+                )
+                cbs += [
+                    ttnn.CBDescriptor(total_size=self.px * 2048, core_ranges=self.grid, format_descriptors=[w_fmt]),
+                    self._scratch_cb(CB_CONST, 1),
+                ]
+                io += [table.w, table.const]
+            else:
+                cbs += [self._cb(CB_W, params.w, tile=w_tile, dtype=ttnn.bfloat16), self._cb(CB_CONST, params.const)]
+                io += [params.w, params.const]
             fp32_copies += [CB_CONST, CB_XCHG, CB_XCHG2]
             if self.root_exchange:
                 cbs.append(self._cb(CB_COEF2, self.coef))
@@ -280,6 +333,7 @@ class IhcSite:
             ("block_unpack", int(self.block_unpack)),
             ("low_unpack", int(self.low_unpack)),
             ("mm32", int(self.mm32)),
+            ("site_dram", int(site_dram)),
         ]
         config = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -293,14 +347,29 @@ class IhcSite:
         config.unpack_to_dest_mode = modes
         root, first, last = self.noc[0], self.noc[0], self.noc[-1]
         peers = [v for p in self.noc for v in (p.x, p.y)]
+        reader_ct, site_args = [], lambda k: []
+        if site_dram:
+            assert 0 <= params.index < table.sites
+            reader_ct = list(ttnn.TensorAccessorArgs(table.w).get_compile_time_args())
+            reader_ct += list(ttnn.TensorAccessorArgs(table.const).get_compile_time_args())
+            pages = self.C // 32  # fn^T pages of one site
+            site_args = lambda k: [
+                table.w.buffer_address(),
+                table.const.buffer_address(),
+                params.index * pages + k * self.px,
+                params.index,
+            ]
         per_core = PerCoreRuntimeArgsDescriptor(
-            ncrisc_args=[(c, [int(k == 0), first.x, first.y, last.x, last.y]) for k, c in enumerate(self.cores)],
+            ncrisc_args=[
+                (c, [int(k == 0), first.x, first.y, last.x, last.y] + site_args(k)) for k, c in enumerate(self.cores)
+            ],
             brisc_args=[(c, [k, root.x, root.y] + peers) for k, c in enumerate(self.cores)],
             trisc_args=[(c, [int(k == 0)]) for k, c in enumerate(self.cores)],
         )
         kernel = UnifiedKernelDescriptor(
             kernel_source=KERNEL,
             core_ranges=self.grid,
+            ncrisc_compile_time_args=reader_ct,
             ncrisc_named_compile_time_args=ct,
             brisc_named_compile_time_args=ct,
             trisc_named_compile_time_args=ct,

@@ -12,6 +12,8 @@ import pytest
 
 def _size(item) -> int:
     name = item.name
+    if "site_dram" in name:
+        return 41 if name.startswith("test_latency") else 40
     if "root_exchange" in name:
         # the only cases with a NoC multicast: after every other case, their latency last of all
         return 30 if name.startswith("test_latency") else 20 + ("C256" not in name)

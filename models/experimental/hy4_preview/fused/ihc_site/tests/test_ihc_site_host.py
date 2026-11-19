@@ -139,3 +139,7 @@ def test_mm32_projection(host, monkeypatch):
     monkeypatch.setitem(MM32, "on", True)
     dev.test_pre(None, 256, 2, "random", 8)
     dev.test_post_pre(None, 256, 1, "random", 8, ttnn.float32)
+
+
+def test_site_dram(host):
+    dev.test_site_dram(None, 256, 2)
