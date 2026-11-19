@@ -48,6 +48,44 @@ constexpr uint32_t chunks_here(uint32_t n_u, uint32_t b, uint32_t u) {
     return first < nch ? (nch - first + GROUPS - 1) / GROUPS : 0;
 }
 
+// ---- converters of an S-block ----
+// An S-block has NCONV row reader / converter cores; converter v takes the slabs v, v + NCONV, ... of every chunk
+// of the S-block, so the slabs of a chunk are read and converted side by side.
+template <uint32_t NCONV>
+constexpr uint32_t own_slabs(uint32_t slabs, uint32_t v) {
+    return slabs > v ? (slabs - v + NCONV - 1) / NCONV : 0;
+}
+constexpr uint32_t CTRL_END = 0xFFFFFFFFu;  // reader -> converter: no more chunks
+
+// ---- which core am I ----
+// The layout is fixed (layout.py sblocks): two halves of the worker grid starting at logical columns X0_LEFT and
+// X0_RIGHT; in each half 4 S-blocks of 2 rows; column x0 holds the block's two reader / converter cores, columns
+// x0 + 1 .. x0 + 4 its 8 attention cores (head group g at column x0 + 1 + g % 4, row 2 * (block % 4) + g / 4).
+// Every core finds its role from its own logical position, so the kernels need no per-core runtime arguments
+// (per-core arguments are written to each core separately at every launch).
+struct Role {
+    uint32_t block;
+    uint32_t slot;  // converter index on a reader core, head group on an attention core
+};
+#if defined(KERNEL_BUILD)
+template <uint32_t X0_LEFT, uint32_t X0_RIGHT>
+inline __attribute__((always_inline)) Role role_from_position() {
+    const uint32_t x = get_absolute_logical_x();
+    const uint32_t y = get_absolute_logical_y();
+    const bool right = x >= X0_RIGHT;
+    const uint32_t x0 = right ? X0_RIGHT : X0_LEFT;
+    return Role{(right ? 4u : 0u) + y / 2, x == x0 ? y % 2 : (x - x0 - 1) + 4 * (y % 2)};
+}
+#endif
+// NoC coordinates, one entry of 4 words per S-block in the common runtime arguments:
+// [reader 0 x, reader 0 y, attention group 0 x, attention group 0 y]. Reader v is at (x, y + v), attention group
+// g at (x + g % 4, y + g / 4): the host checks that the device's coordinates are laid out this way.
+constexpr uint32_t COORD_WORDS = 4;
+
+// Any receive due on S-block b for any user? If not, the merge slots are not used at all.
+template <uint32_t USERS, uint32_t GROUPS, uint32_t CHUNK>
+constexpr bool any_receive(const uint32_t* n, uint32_t b);
+
 // ---- merge tree of one user over the S-blocks that hold its chunks ----
 // Relative index r = (b - u) mod GROUPS; active S-blocks are r < n_act = min(chunks, GROUPS). r = 0 is the root:
 // the user's partial ends on S-block u. Step s merges r + 2^s into r for every r that is a multiple of 2^(s + 1).
@@ -79,6 +117,19 @@ constexpr uint32_t num_receives(uint32_t r, uint32_t n_act) {
     }
     return k;
 }
+
+template <uint32_t USERS, uint32_t GROUPS, uint32_t CHUNK>
+constexpr bool any_receive(const uint32_t* n, uint32_t b) {
+    for (uint32_t u = 0; u < USERS; ++u) {
+        if (num_receives(rel<GROUPS>(b, u), active_blocks<GROUPS, CHUNK>(n[u])) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Counts are handed to the compute kernels two per word (a count is at most TOPK < 65536).
+constexpr uint32_t COUNT_WORDS = MAX_USERS / 2;
 
 // ---- where a packed row is in DRAM ----
 // The prefill stack's KV storage is [slots, 1, R, 656] fp8_e4m3 ROW_MAJOR, one row per page, pages padded to

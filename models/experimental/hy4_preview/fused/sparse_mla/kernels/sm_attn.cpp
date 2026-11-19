@@ -25,6 +25,9 @@
 #include "sm_common.hpp"
 
 void kernel_main() {
+#ifdef SM_NOP
+    return;
+#endif
     constexpr uint32_t cb_q = get_named_compile_time_arg_val("cb_q");
     constexpr uint32_t cb_k = get_named_compile_time_arg_val("cb_k");
     constexpr uint32_t cb_mask = get_named_compile_time_arg_val("cb_mask");
@@ -65,14 +68,23 @@ void kernel_main() {
     constexpr uint32_t num_blocks = vDHt / dst_size;
     constexpr uint32_t block_size = vDHt / num_blocks;
 
-    const uint32_t block = get_arg_val<uint32_t>(0);
+    const uint32_t block = sm::role_from_position<
+                               get_named_compile_time_arg_val("x0_left"),
+                               get_named_compile_time_arg_val("x0_right")>()
+                               .block;
 
     deepseek_compute_kernel_init();
 
     cb_wait_front(cb_ctrl, 1);
     uint32_t counts[sm::MAX_USERS];
-    for (uint32_t u = 0; u < USERS; ++u) {
-        counts[u] = ckernel::read_tile_value(cb_ctrl, 0, u);
+    for (uint32_t w = 0; w < sm::COUNT_WORDS; ++w) {  // two counts per word
+        const uint32_t word = ckernel::read_tile_value(cb_ctrl, 0, w);
+        if (2 * w < USERS) {
+            counts[2 * w] = word & 0xFFFF;
+        }
+        if (2 * w + 1 < USERS) {
+            counts[2 * w + 1] = word >> 16;
+        }
     }
     cb_pop_front(cb_ctrl, 1);
 
@@ -158,6 +170,9 @@ void kernel_main() {
     }
 
     // ---- phase 2: merge ----
+    if (!sm::any_receive<USERS, GROUPS, CHUNK>(counts, block)) {
+        return;  // nothing is due on this core: the I/O kernel publishes no receive slot
+    }
     reconfig_full_operand_srca(cb_ms_in);
     exp_tile_init<exp_approx_mode, scale_fp32>();
     for (uint32_t u = 0; u < USERS; ++u) {

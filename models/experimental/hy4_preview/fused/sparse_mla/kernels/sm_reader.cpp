@@ -2,16 +2,17 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// Sparse-MLA row reader (data movement, one per S-block). For every chunk this S-block serves it fetches the
-// chunk's row ids from the selection table and reads those packed rows straight out of the KV storage in DRAM,
-// one NoC read per row at the row's own address (sm_common.hpp kv_row_*): only pages that hold a selected row are
-// touched. Rows land in 32-row slabs at the DRAM page stride, the layout the converter tilizes in place; each
-// row's four block scales are copied into column 0 of four FP32 broadcast tiles. A slab with fewer than 32 rows is
-// zero-filled, a slab with none is not produced.
+// Sparse-MLA row reader (data movement, on every reader / converter core). For every chunk its S-block serves it
+// fetches the chunk's row ids from the selection table and reads the rows of its own slabs (sm_common.hpp
+// own_slabs) straight out of the KV storage in DRAM, one NoC read per row at the row's own address (kv_row_*):
+// only pages that hold a selected row are touched. Rows land in 32-row slabs at the DRAM page stride, the layout
+// the converter tilizes in place; each row's four block scales are copied into column 0 of four FP32 broadcast
+// tiles. A slab with fewer than 32 rows is zero-filled, a slab with none is not produced.
 //
-// Per chunk the converter gets one control page [valid slabs]; a page holding 0 ends the stream.
+// Per chunk with own slabs the converter gets one control page [own slabs]; CTRL_END ends the stream.
 //
 // SM_READ_ONLY (read-rate measurement): the rows are read into the slab buffer and dropped, nothing is handed on.
+// SM_ROLE_FROM_ARGS: the S-block index is runtime argument 0 (any set of cores, one converter per S-block).
 
 #include <stdint.h>
 
@@ -21,12 +22,16 @@
 #include "sm_common.hpp"
 
 void kernel_main() {
+#ifdef SM_NOP
+    return;
+#endif
     constexpr uint32_t cb_rows = get_named_compile_time_arg_val("cb_rows");
     constexpr uint32_t cb_scale = get_named_compile_time_arg_val("cb_scale");
     constexpr uint32_t cb_ctrl = get_named_compile_time_arg_val("cb_ctrl");
     constexpr uint32_t cb_idx = get_named_compile_time_arg_val("cb_idx");
     constexpr uint32_t USERS = get_named_compile_time_arg_val("users");
     constexpr uint32_t GROUPS = get_named_compile_time_arg_val("groups");
+    constexpr uint32_t NCONV = get_named_compile_time_arg_val("converters");
     constexpr uint32_t CHUNK = get_named_compile_time_arg_val("chunk_rows");
     constexpr uint32_t STRIDE = get_named_compile_time_arg_val("row_stride");
     constexpr uint32_t LATENT = get_named_compile_time_arg_val("latent");
@@ -39,7 +44,15 @@ void kernel_main() {
 
     constexpr auto sel_args = TensorAccessorArgs<0>();
 
-    const uint32_t block = get_arg_val<uint32_t>(0);
+#ifdef SM_ROLE_FROM_ARGS
+    const sm::Role role{get_arg_val<uint32_t>(0), 0};
+#else
+    const sm::Role role = sm::role_from_position<
+        get_named_compile_time_arg_val("x0_left"),
+        get_named_compile_time_arg_val("x0_right")>();
+#endif
+    const uint32_t block = role.block;
+    const uint32_t conv = role.slot;
     const uint32_t kv_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t sel_addr = get_common_arg_val<uint32_t>(1);
     const uint32_t layer = get_common_arg_val<uint32_t>(2);
@@ -68,6 +81,10 @@ void kernel_main() {
     }
 
     sm::for_each_chunk<USERS, GROUPS, CHUNK>(counts, block, [&](uint32_t u, uint32_t c, uint32_t valid) {
+        const uint32_t own = sm::own_slabs<NCONV>(sm::ceil_div(valid, sm::TILE_ROWS), conv);
+        if (own == 0) {
+            return;
+        }
         volatile tt_l1_ptr uint32_t* idx = early_ids;
         if (!(early && u == block && c == 0)) {
             idx = ids;
@@ -77,17 +94,15 @@ void kernel_main() {
                 valid * sizeof(uint32_t));
             noc_async_read_barrier();
         }
-
-        const uint32_t slabs = sm::ceil_div(valid, sm::TILE_ROWS);
 #ifndef SM_READ_ONLY
         cb_reserve_back(cb_ctrl, 1);
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ctrl))[0] = slabs;
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ctrl))[0] = own;
         cb_push_back(cb_ctrl, 1);
 #endif
 
         const uint32_t page_base = (u * SLOT_STRIDE + layer) * ROWS_PER_SLOT;
-        for (uint32_t slab = 0; slab < slabs; ++slab) {
-            const uint32_t first = slab * sm::TILE_ROWS;
+        for (uint32_t i = 0; i < own; ++i) {
+            const uint32_t first = (conv + i * NCONV) * sm::TILE_ROWS;
             const uint32_t rows = (valid - first) < sm::TILE_ROWS ? (valid - first) : sm::TILE_ROWS;
 
             cb_reserve_back(cb_rows, sm::TILE_ROWS);
@@ -123,7 +138,7 @@ void kernel_main() {
 
 #ifndef SM_READ_ONLY
     cb_reserve_back(cb_ctrl, 1);
-    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ctrl))[0] = 0;
+    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ctrl))[0] = sm::CTRL_END;
     cb_push_back(cb_ctrl, 1);
 #endif
 }

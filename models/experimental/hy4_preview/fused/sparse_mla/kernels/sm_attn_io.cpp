@@ -37,6 +37,9 @@ inline uint16_t bf16_of(uint32_t n) {
 }
 
 void kernel_main() {
+#ifdef SM_NOP
+    return;
+#endif
     constexpr uint32_t cb_q = get_named_compile_time_arg_val("cb_q");
     constexpr uint32_t cb_mask = get_named_compile_time_arg_val("cb_mask");
     constexpr uint32_t cb_ctrl = get_named_compile_time_arg_val("cb_ctrl_a");
@@ -56,14 +59,18 @@ void kernel_main() {
     constexpr uint32_t sem_merge = get_named_compile_time_arg_val("sem_merge");
     constexpr uint32_t sem_err = get_named_compile_time_arg_val("sem_err");
     constexpr uint32_t EMPTY_MAX_BF16 = get_named_compile_time_arg_val("empty_max_bf16");
+    constexpr uint32_t TBL = get_named_compile_time_arg_val("tbl_io");
     constexpr uint32_t SLOTS = USERS * sm::MERGE_STEPS;
 
     constexpr auto sel_args = TensorAccessorArgs<0>();
     constexpr auto q_args = TensorAccessorArgs<sel_args.next_compile_time_args_offset()>();
     constexpr auto out_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
 
-    const uint32_t block = get_arg_val<uint32_t>(0);
-    const uint32_t group = get_arg_val<uint32_t>(1);
+    const sm::Role role = sm::role_from_position<
+        get_named_compile_time_arg_val("x0_left"),
+        get_named_compile_time_arg_val("x0_right")>();
+    const uint32_t block = role.block;
+    const uint32_t group = role.slot;
     const uint32_t sel_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t q_addr = get_common_arg_val<uint32_t>(1);
     const uint32_t out_addr = get_common_arg_val<uint32_t>(2);
@@ -84,8 +91,10 @@ void kernel_main() {
     cb_reserve_back(cb_ctrl, 1);
     {
         volatile tt_l1_ptr uint32_t* ctrl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ctrl));
-        for (uint32_t u = 0; u < USERS; ++u) {
-            ctrl[u] = counts[u];
+        for (uint32_t w = 0; w < sm::COUNT_WORDS; ++w) {  // two counts per word
+            const uint32_t lo = 2 * w < USERS ? counts[2 * w] : 0;
+            const uint32_t hi = 2 * w + 1 < USERS ? counts[2 * w + 1] : 0;
+            ctrl[w] = lo | (hi << 16);
         }
     }
     cb_push_back(cb_ctrl, 1);
@@ -121,10 +130,11 @@ void kernel_main() {
     }
 
     // ---- merge tree and output ----
-    uint32_t partner_x[GROUPS], partner_y[GROUPS];
+    uint32_t partner_x[GROUPS], partner_y[GROUPS];  // head group `group` of every S-block
     for (uint32_t b = 0; b < GROUPS; ++b) {
-        partner_x[b] = get_arg_val<uint32_t>(2 + 2 * b);
-        partner_y[b] = get_arg_val<uint32_t>(3 + 2 * b);
+        const sm::Coords at = sm::block_coords(TBL, b);
+        partner_x[b] = at.att_x + group % 4;
+        partner_y[b] = at.att_y + group / 4;
     }
     volatile tt_l1_ptr uint32_t* sem[sm::MERGE_STEPS];
     for (uint32_t s = 0; s < sm::MERGE_STEPS; ++s) {
@@ -148,7 +158,10 @@ void kernel_main() {
     const bool has_root = block < USERS;
     const uint32_t out_page = block * HEAD_GROUPS + group;
 
-    uint32_t recv_k = 0, send_i = 0, idle = 0, status = 0;
+    // No partial is due on this core for any user (the common case: at most one chunk per user): the receive
+    // slots are not used, and the attention kernel, which decides the same way, does not wait for them.
+    uint32_t recv_k = sm::any_receive<USERS, GROUPS, CHUNK>(counts, block) ? 0 : SLOTS;
+    uint32_t send_i = 0, idle = 0, status = 0;
     bool final_done = !has_root;
     if (has_root && counts[block] == 0) {
         Noc noc;
@@ -228,7 +241,7 @@ void kernel_main() {
         page[0] = STATUS_MAGIC_BF16;
         invalidate_l1_cache();
         page[1] = bf16_of((status | *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_err))) & 0xFF);
-        page[2] = bf16_of(recv_k);
+        page[2] = bf16_of(recv_k);  // SLOTS when all receive slots were published or none was needed
         page[3] = bf16_of(send_i);
         noc_async_write(reinterpret_cast<uint32_t>(scratch), out.get_noc_addr(out_page, o_bytes + ms_bytes), 8);
     }

@@ -51,7 +51,8 @@ class SparseMlaConfig:
     num_layers: int = 78  # slot = user * num_layers + layer
     scale: float = 1.0 / 16.0  # (192 + 64) ** -0.5
     chunk_rows: int = 128  # rows per attention chunk
-    groups: int = 8  # S-blocks: one row reader/converter and heads / heads_per_core attention cores each
+    groups: int = 8  # S-blocks: `converters` row readers / converters and heads / heads_per_core attention cores
+    converters: int = 2  # converter v of an S-block takes slabs v, v + converters, ... of each of its chunks
     heads_per_core: int = 8
     shard_rows: int = 32  # rows per DRAM shard of the KV storage
     scale_block: int = 128  # latent values per FP8 scale
@@ -121,24 +122,29 @@ def kv_row_location(cfg: SparseMlaConfig, slot: int, row: int, banks: int = 8) -
 # ---------------------------------------------------------------------------------------------------------------
 # Core layout on a Blackhole worker grid (logical coordinates)
 # ---------------------------------------------------------------------------------------------------------------
+X0_LEFT, X0_RIGHT = 0, 7  # first logical column of the two halves of a Blackhole worker grid (7 + 5 columns)
+
+
 @dataclass(frozen=True)
 class SBlock:
-    reader: tuple[int, int]  # the row reader / converter core
+    readers: tuple[tuple[int, int], ...]  # the row reader / converter cores, converter v at readers[v]
     attention: tuple[tuple[int, int], ...]  # head group g -> core
     rect: tuple[tuple[int, int], tuple[int, int]]  # the attention cores' rectangle (multicast target)
 
 
 def sblocks(cfg: SparseMlaConfig) -> list[SBlock]:
-    """8 S-blocks. The worker grid is two halves (logical columns 0..6 and 7..11) with the DRAM banks at the left
-    edge of each (bank -> nearest worker: (0, y) for banks 0..3, (7, y) for 4..7), so a reader sits in column 0 or
-    7 and its 4x2 attention cores next to it. Rows 0..7, columns 0..4 and 7..11: 72 cores."""
-    assert cfg.head_groups == 8
+    """8 S-blocks, each 2 rows of one half of the worker grid: the 2 readers in the half's first column (the DRAM
+    banks are at the left edge of each half: bank -> nearest worker is (0, y) for banks 0..3, (7, y) for 4..7)
+    and the 4x2 attention cores next to them. Rows 0..7 of columns 0..4 and 7..11: 80 cores in four rectangles
+    (two of readers, two of attention cores), which is what keeps the launch short. kernels/sm_common.hpp
+    role_from_position is the inverse of this function."""
+    assert cfg.head_groups == 8 and cfg.groups == 8 and cfg.converters == 2
     out = []
     for b in range(cfg.groups):
-        x0 = 0 if b < 4 else 7
+        x0 = X0_LEFT if b < 4 else X0_RIGHT
         y0 = 2 * (b % 4)
-        att = tuple((x0 + 1 + i % 4, y0 + i // 4) for i in range(8))
-        out.append(SBlock((x0, y0), att, ((x0 + 1, y0), (x0 + 4, y0 + 1))))
+        att = tuple((x0 + 1 + g % 4, y0 + g // 4) for g in range(8))
+        out.append(SBlock(((x0, y0), (x0, y0 + 1)), att, ((x0 + 1, y0), (x0 + 4, y0 + 1))))
     return out
 
 

@@ -48,4 +48,16 @@ inline __attribute__((always_inline)) void read_counts(const Accessor& sel, uint
     }
 }
 
+// One S-block's entry of the NoC coordinate table that starts at common runtime argument `tbl`.
+struct Coords {
+    uint32_t reader_x, reader_y, att_x, att_y;
+};
+inline __attribute__((always_inline)) Coords block_coords(uint32_t tbl, uint32_t b) {
+    return Coords{
+        get_common_arg_val<uint32_t>(tbl + COORD_WORDS * b),
+        get_common_arg_val<uint32_t>(tbl + COORD_WORDS * b + 1),
+        get_common_arg_val<uint32_t>(tbl + COORD_WORDS * b + 2),
+        get_common_arg_val<uint32_t>(tbl + COORD_WORDS * b + 3)};
+}
+
 }  // namespace sm

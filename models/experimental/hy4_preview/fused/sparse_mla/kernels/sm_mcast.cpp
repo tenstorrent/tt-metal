@@ -2,13 +2,16 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// Sparse-MLA K sender (data movement, one per S-block, on the reader core): multicasts every converted chunk of K
-// tiles to the S-block's attention cores. cb_k has the same L1 address and the same FIFO history on the sender
-// and on every receiver, so a chunk goes from address A here to address A there. Slabs past the valid ones were
-// not converted: slab 0 of the chunk is sent in their place, which is finite data under the mask.
+// Sparse-MLA K sender (data movement, on every reader / converter core): multicasts the slabs this core
+// converted to the S-block's 8 attention cores, into their cb_k. A chunk occupies SLABS slabs of cb_k on the
+// receivers, at cb_k's base + (chunk index % 2) * chunk bytes: cb_k has the same L1 address on every core (it is
+// one CB over the readers and the attention cores; the readers use it for its address only) and the receivers
+// reserve and publish it one chunk at a time. Slabs past the valid ones of a chunk are never converted:
+// converter 0 sends its slab 0 in their place, which is finite data under the mask.
 //
-// Per chunk: wait for the converter, wait until all receivers have reserved the space (`sem_ready`, counted up by
-// them), send, then publish the chunk count through `sem_data`.
+// Per chunk of the S-block: wait for this core's own slabs, wait until all receivers have reserved the chunk
+// (`sem_ready`, counted up by them on every converter), send, wait for the writes to land, count the chunk up on
+// the receivers (`sem_data`, one increment per converter).
 
 #include <stdint.h>
 
@@ -17,25 +20,32 @@
 #include "sm_dm.hpp"
 
 void kernel_main() {
+#ifdef SM_NOP
+    return;
+#endif
     constexpr uint32_t cb_k = get_named_compile_time_arg_val("cb_k");
+    constexpr uint32_t cb_kout = get_named_compile_time_arg_val("cb_kout");
     constexpr uint32_t cb_hdr = get_named_compile_time_arg_val("cb_hdr");
     constexpr uint32_t USERS = get_named_compile_time_arg_val("users");
     constexpr uint32_t GROUPS = get_named_compile_time_arg_val("groups");
+    constexpr uint32_t NCONV = get_named_compile_time_arg_val("converters");
     constexpr uint32_t CHUNK = get_named_compile_time_arg_val("chunk_rows");
     constexpr uint32_t DHt = get_named_compile_time_arg_val("dht");
     constexpr uint32_t DESTS = get_named_compile_time_arg_val("head_groups");
     constexpr uint32_t sem_ready = get_named_compile_time_arg_val("sem_ready");
     constexpr uint32_t sem_data = get_named_compile_time_arg_val("sem_data");
     constexpr uint32_t sem_err = get_named_compile_time_arg_val("sem_err");
+    constexpr uint32_t TBL = get_named_compile_time_arg_val("tbl_mcast");
     constexpr uint32_t SLABS = CHUNK / sm::TILE_ROWS;
+    static_assert(DESTS == 8, "the attention cores of an S-block are a 4 x 2 rectangle");
 
     constexpr auto sel_args = TensorAccessorArgs<0>();
 
-    const uint32_t block = get_arg_val<uint32_t>(0);
-    const uint32_t x0 = get_arg_val<uint32_t>(1);
-    const uint32_t y0 = get_arg_val<uint32_t>(2);
-    const uint32_t x1 = get_arg_val<uint32_t>(3);
-    const uint32_t y1 = get_arg_val<uint32_t>(4);
+    const sm::Role role = sm::role_from_position<
+        get_named_compile_time_arg_val("x0_left"),
+        get_named_compile_time_arg_val("x0_right")>();
+    const uint32_t conv = role.slot;
+    const sm::Coords at = sm::block_coords(TBL, role.block);
     const uint32_t sel_addr = get_common_arg_val<uint32_t>(0);
 
     const auto sel = TensorAccessor(sel_args, sel_addr);
@@ -43,29 +53,38 @@ void kernel_main() {
     sm::read_counts<USERS>(sel, cb_hdr, counts);
 
     volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_ready));
-    volatile tt_l1_ptr uint32_t* sent = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_data));
-    const uint64_t rect = get_noc_multicast_addr(x0, y0, x1, y1, 0);
-    const uint32_t slab_bytes = DHt * get_tile_size(cb_k);
+    const uint64_t rect = get_noc_multicast_addr(at.att_x, at.att_y, at.att_x + 3, at.att_y + 1, 0);
+    const uint32_t slab_bytes = DHt * get_tile_size(cb_kout);
+    const uint32_t k_base = get_write_ptr(cb_k);  // nothing is ever pushed to cb_k on this core
 
     uint32_t chunks = 0;
-    sm::for_each_chunk<USERS, GROUPS, CHUNK>(counts, block, [&](uint32_t, uint32_t, uint32_t valid) {
-        cb_wait_front(cb_k, SLABS * DHt);
-        const uint32_t src = get_read_ptr(cb_k);
+    sm::for_each_chunk<USERS, GROUPS, CHUNK>(counts, role.block, [&](uint32_t, uint32_t, uint32_t valid) {
         const uint32_t slabs = sm::ceil_div(valid, sm::TILE_ROWS);
+        const uint32_t own = sm::own_slabs<NCONV>(slabs, conv);
+        if (own) {
+            cb_wait_front(cb_kout, own * DHt);
+        }
+        const uint32_t src = get_read_ptr(cb_kout);
+        const uint32_t dst = k_base + (chunks % 2) * SLABS * slab_bytes;
         ++chunks;
         if (!sm::wait_min_bounded(ready, chunks * DESTS)) {
             // the receivers' I/O kernels report it in their status pages
             noc_semaphore_inc_multicast(rect | get_semaphore(sem_err), 16u, DESTS);
         }
-        for (uint32_t slab = 0; slab < SLABS; ++slab) {
+        for (uint32_t i = 0; i < own; ++i) {
             noc_async_write_multicast(
-                src + (slab < slabs ? slab : 0) * slab_bytes, rect | (src + slab * slab_bytes), slab_bytes, DESTS);
+                src + i * slab_bytes, rect | (dst + (conv + i * NCONV) * slab_bytes), slab_bytes, DESTS);
         }
-        noc_semaphore_set(sent, chunks);
-        noc_semaphore_set_multicast(reinterpret_cast<uint32_t>(sent), rect | reinterpret_cast<uint32_t>(sent), DESTS);
-        noc_async_writes_flushed();
-        cb_pop_front(cb_k, SLABS * DHt);
+        if (conv == 0) {
+            for (uint32_t slab = slabs; slab < SLABS; ++slab) {
+                noc_async_write_multicast(src, rect | (dst + slab * slab_bytes), slab_bytes, DESTS);
+            }
+        }
+        noc_async_write_barrier();
+        noc_semaphore_inc_multicast(rect | get_semaphore(sem_data), 1u, DESTS);
+        if (own) {
+            cb_pop_front(cb_kout, own * DHt);
+        }
     });
-    noc_async_write_barrier();
     noc_async_atomic_barrier();
 }

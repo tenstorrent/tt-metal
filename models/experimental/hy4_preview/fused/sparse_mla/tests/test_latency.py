@@ -141,8 +141,9 @@ def test_append_latency(device):
 
 @trace_device
 def test_stage_split(device):
-    """Where the time of the attention program goes: the reader alone, reader + converter (K tiles produced and
-    dropped), and the whole program, on the same lists."""
+    """Where the time of the attention program goes: the readers alone (16 cores), readers + converters (K tiles
+    produced and dropped), the attention program with kernels that return at once (what its launch on 80 cores
+    costs), and the whole program, on the same lists."""
     from models.experimental.hy4_preview.fused.sparse_mla.tests.test_attend import FIDELITY
 
     cfg = lo.SparseMlaConfig(rows_per_slot=ROWS_PER_SLOT, num_layers=1)
@@ -151,18 +152,15 @@ def test_stage_split(device):
     gen = torch.Generator().manual_seed(7)
     q = hs.to_dev(op.queries_to_pages(torch.randn(cfg.users, cfg.heads, cfg.width, generator=gen)), device, ttnn.bfloat16)
     dump = hs.to_dev(torch.zeros(1, 1, cfg.users * cfg.topk, cfg.width), device, ttnn.bfloat16, ttnn.TILE_LAYOUT)
-    readers = [blk.reader for blk in op.blocks]
+    readers = [c for blk in op.blocks for c in blk.readers]
     for users, n in [(8, 0), (1, 64), (8, 64), (8, 128), (8, 2048)]:
         lists = [hs.spread_ids(cfg, n if u < users else 0, seed=30 + u) for u in range(cfg.users)]
         sel = hs.make_selection(device, cfg, lists)
         out = hs.to_dev(torch.zeros(1, 1, cfg.users * cfg.head_groups, op.out_page_values), device, ttnn.bfloat16)
         programs = {
             "read": ([kv, sel], op.read_only_program(kv, sel, 0, readers)),
-            "read+convert hifi4": ([kv, sel, dump], op.read_rows_program(kv, sel, dump, 0, drop=True)),
-            "read+convert lofi": (
-                [kv, sel, dump],
-                op.read_rows_program(kv, sel, dump, 0, drop=True, fidelity=ttnn.MathFidelity.LoFi),
-            ),
+            "read+convert": ([kv, sel, dump], op.read_rows_program(kv, sel, dump, 0, drop=True)),
+            "launch (kernels return at once)": ([kv, sel, q, out], op.attend_program(kv, sel, q, out, 0, nop=True)),
             "attend": ([kv, sel, q, out], op.attend_program(kv, sel, q, out, 0, fidelity=FIDELITY["lofi"])),
         }
         line = []

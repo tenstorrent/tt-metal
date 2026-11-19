@@ -9,9 +9,8 @@
 // the trick sparse_sdpa's compute kernel uses), multiplied per 128-wide block by the row's scale (FP32 tiles with
 // the scale in column 0, built by the reader) and packed as BF16; the RoPE field is tilized from its byte offset.
 // Every value is exact: an e4m3 value has four significant bits, the scale is a power of two, BF16 holds eight.
-// Output per slab: DHt = (LATENT + ROPE) / 32 tiles, latent first, into cb_k at [slab * DHt, (slab + 1) * DHt).
-// A chunk is SLABS slabs; the slabs past the valid ones are advanced over without being written (the consumer
-// never reads them unmasked and the sender fills them with finite data).
+// Output per slab: DHt = (LATENT + ROPE) / 32 tiles, latent first, pushed to cb_kout (this core's own FIFO of
+// converted slabs; the sender on this core forwards them).
 
 #include <cstdint>
 
@@ -43,19 +42,20 @@ ALWI void tilize_packed_field(uint32_t out_index) {
 }
 
 void kernel_main() {
+#ifdef SM_NOP
+    return;
+#endif
     constexpr uint32_t cb_rows = get_named_compile_time_arg_val("cb_rows");
     constexpr uint32_t cb_rope_rm = get_named_compile_time_arg_val("cb_rope_rm");
     constexpr uint32_t cb_scale = get_named_compile_time_arg_val("cb_scale");
     constexpr uint32_t cb_lat = get_named_compile_time_arg_val("cb_lat");
-    constexpr uint32_t cb_k = get_named_compile_time_arg_val("cb_k");
+    constexpr uint32_t cb_k = get_named_compile_time_arg_val("cb_kout");
     constexpr uint32_t cb_ctrl = get_named_compile_time_arg_val("cb_ctrl");
-    constexpr uint32_t CHUNK = get_named_compile_time_arg_val("chunk_rows");
     constexpr uint32_t STRIDE = get_named_compile_time_arg_val("row_stride");
     constexpr uint32_t LATENT = get_named_compile_time_arg_val("latent");
     constexpr uint32_t ROPE = get_named_compile_time_arg_val("rope");
     constexpr uint32_t SCALE_BLOCKS = get_named_compile_time_arg_val("scale_blocks");
 
-    constexpr uint32_t SLABS = CHUNK / sm::TILE_ROWS;
     constexpr uint32_t LATt = LATENT / 32;
     constexpr uint32_t ROPEt = ROPE / 32;
     constexpr uint32_t DHt = LATt + ROPEt;
@@ -73,7 +73,7 @@ void kernel_main() {
         ctrl.wait_front(1);
         const uint32_t slabs = ckernel::read_tile_value(cb_ctrl, 0, 0);
         ctrl.pop_front(1);
-        if (slabs == 0) {
+        if (slabs == sm::CTRL_END) {
             break;
         }
         for (uint32_t slab = 0; slab < slabs; ++slab) {
@@ -108,10 +108,6 @@ void kernel_main() {
             k.push_back(DHt);
             scale.pop_front(SCALE_BLOCKS);
             rows.pop_front(sm::TILE_ROWS);
-        }
-        for (uint32_t slab = slabs; slab < SLABS; ++slab) {
-            k.reserve_back(DHt);
-            k.push_back(DHt);
         }
     }
 }

@@ -24,6 +24,8 @@ import ttnn._ttnn.program_descriptor as _pd
 from models.experimental.hy4_preview.fused.sparse_mla.layout import (
     EMPTY_MAX_BF16,
     TILE,
+    X0_LEFT,
+    X0_RIGHT,
     SparseMlaConfig,
     pack_tiny,
     sblocks,
@@ -33,8 +35,9 @@ from models.experimental.hy4_preview.fused.sparse_mla.layout import (
 KERNEL_DIR = "models/experimental/hy4_preview/fused/sparse_mla/kernels/"
 assert (Path(__file__).parent / "kernels").is_dir()
 
-# CB ids of a reader core. cb_k has the same id and the same L1 address on the attention cores.
-R_ROWS, R_K, R_SCALE, R_LAT, R_ROPE_RM, R_CTRL, R_IDX, R_HDR = range(8)
+# CB ids of a reader core. R_K is the attention cores' K buffer: declared on the readers too so that it has one L1
+# address everywhere; a reader sends its converted slabs (R_KOUT) into it.
+R_ROWS, R_K, R_SCALE, R_LAT, R_ROPE_RM, R_CTRL, R_IDX, R_HDR, R_KOUT = range(9)
 # CB ids of an attention core (A_Q must be 0: the compute kernel's hardware startup is seeded from CB 0).
 (A_Q, A_K, A_MASK, A_MS_IN, A_OUT_IN, A_SEND_O, A_SEND_MS, A_FINAL_O, A_FINAL_MS) = range(9)
 (A_PART_O, A_PART_MS, A_TMP_O, A_TMP_MS, A_CTRL, A_HDR_IO, A_HDR_K) = range(9, 16)
@@ -76,9 +79,20 @@ class SparseMla:
         self.device = device
         self.blocks = sblocks(cfg)
         grid = device.compute_with_storage_grid_size()
+        noc = lambda c: device.worker_core_from_logical_core(ttnn.CoreCoord(*c))
+        self.coords = []  # per S-block: reader 0 and attention group 0, NoC coordinates (kernels/sm_common.hpp)
         for blk in self.blocks:
-            for x, y in (blk.reader, *blk.attention):
+            for x, y in (*blk.readers, *blk.attention):
                 assert x < grid.x and y < grid.y, f"core ({x}, {y}) is outside the {grid.x}x{grid.y} worker grid"
+            r0, a0 = noc(blk.readers[0]), noc(blk.attention[0])
+            for v, core in enumerate(blk.readers):
+                assert (noc(core).x, noc(core).y) == (r0.x, r0.y + v), "reader cores are not stacked in NoC space"
+            for g, core in enumerate(blk.attention):
+                assert (noc(core).x, noc(core).y) == (a0.x + g % 4, a0.y + g // 4), "attention cores: not 4x2"
+            self.coords += [r0.x, r0.y, a0.x, a0.y]
+        self.readers = core_set([c for blk in self.blocks for c in blk.readers])
+        self.attention = core_set([c for blk in self.blocks for c in blk.attention])
+        self.both = core_set([c for blk in self.blocks for c in (*blk.readers, *blk.attention)])
         self.banks = device.dram_grid_size().x
         assert self.banks & (self.banks - 1) == 0
 
@@ -101,6 +115,7 @@ class SparseMla:
         return [
             ("cb_rows", R_ROWS),
             ("cb_k", R_K),
+            ("cb_kout", R_KOUT),
             ("cb_scale", R_SCALE),
             ("cb_lat", R_LAT),
             ("cb_rope_rm", R_ROPE_RM),
@@ -109,6 +124,8 @@ class SparseMla:
             ("cb_hdr", R_HDR),
             ("users", cfg.users),
             ("groups", cfg.groups),
+            ("converters", cfg.converters),
+            ("head_groups", cfg.head_groups),
             ("chunk_rows", cfg.chunk_rows),
             ("topk", cfg.topk),
             ("row_stride", cfg.row_stride),
@@ -120,15 +137,22 @@ class SparseMla:
             ("slot_stride", cfg.num_layers),
             ("banks", self.banks),
             ("shard_rows", cfg.shard_rows),
+            ("x0_left", X0_LEFT),
+            ("x0_right", X0_RIGHT),
+            ("sem_ready", SEM_READY),
+            ("sem_data", SEM_DATA),
+            ("sem_err", SEM_ERR),
+            ("tbl_mcast", 1),  # index of the coordinate table in the sender's common runtime arguments
         ]
 
-    def _reader_cbs(self, readers, k_cores):
+    def _reader_cbs(self, readers):
         cfg = self.cfg
         bf16, fp32 = ttnn.bfloat16, ttnn.float32
+        own = -(-cfg.slabs // cfg.converters)  # slabs of a chunk one converter makes
         return [
             # two 32-row slabs of packed rows; the BF16 id is a second view of the same memory for the RoPE field
             _cb(readers, R_ROWS, ttnn.fp8_e4m3, cfg.row_stride, 2 * TILE, extra=[(R_ROPE_RM, bf16)]),
-            _cb(k_cores, R_K, bf16, 2048, 2 * cfg.slabs * cfg.dht),
+            _cb(readers, R_KOUT, bf16, 2048, 2 * own * cfg.dht),
             _cb(readers, R_SCALE, fp32, 4096, 2 * cfg.scale_blocks),
             _cb(readers, R_LAT, bf16, 2048, cfg.vdht),
             _cb(readers, R_CTRL, bf16, 16, 4),
@@ -136,11 +160,10 @@ class SparseMla:
             _cb(readers, R_HDR, bf16, 64, 1),
         ]
 
-    def _reader_kernels(self, readers, kv, sel, layer, fidelity=ttnn.MathFidelity.HiFi4):
+    def _reader_kernels(self, kv, sel, layer, fidelity=ttnn.MathFidelity.LoFi, defines=()):
+        """The row reader and the converter on every reader core. ``fidelity`` is the converter's scale multiply:
+        a power-of-two scale times a 4-bit significand is exact at any fidelity (tests/test_read_rows.py)."""
         named = self._reader_named()
-        rt = ttnn.RuntimeArgs()
-        for b, blk in enumerate(self.blocks):
-            rt[blk.reader[0]][blk.reader[1]] = [b]
         # an FP8 CB on the core requires a 32-bit DEST (program.cpp: "Fp8_e4m3 / Lf8 require fp32_dest_acc_en")
         compute = ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True, math_approx_mode=False)
         modes = [_pd.UnpackToDestMode.Default] * 64
@@ -149,55 +172,51 @@ class SparseMla:
         return [
             ttnn.KernelDescriptor(
                 kernel_source=KERNEL_DIR + "sm_reader.cpp",
-                core_ranges=readers,
+                core_ranges=self.readers,
                 compile_time_args=list(ttnn.TensorAccessorArgs(sel).get_compile_time_args()),
                 named_compile_time_args=named,
-                runtime_args=rt,
+                defines=list(defines),
                 common_runtime_args=[kv.buffer_address(), sel.buffer_address(), layer],
                 config=_dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_1),
             ),
             ttnn.KernelDescriptor(
                 kernel_source=KERNEL_DIR + "sm_convert.cpp",
-                core_ranges=readers,
+                core_ranges=self.readers,
                 named_compile_time_args=named,
+                defines=list(defines),
                 config=compute,
             ),
         ]
 
     # ---- the reader alone ------------------------------------------------------------------------------------
-    def read_rows_program(self, kv, sel, out, layer: int, drop: bool = False, fidelity=ttnn.MathFidelity.HiFi4):
+    def read_rows_program(self, kv, sel, out, layer: int, drop: bool = False, fidelity=ttnn.MathFidelity.LoFi):
         """out: [1, 1, users * topk, width] BF16 TILE in DRAM; row ``u * topk + i`` receives list entry i of
         user u (only slabs that hold a valid entry are written). ``drop``: read and convert, write nothing
         (stage timing)."""
-        cfg = self.cfg
         self.check_kv(kv)
-        readers = core_set([blk.reader for blk in self.blocks])
-        rt = ttnn.RuntimeArgs()
-        for b, blk in enumerate(self.blocks):
-            rt[blk.reader[0]][blk.reader[1]] = [b]
-        kernels = self._reader_kernels(readers, kv, sel, layer, fidelity=fidelity)
+        kernels = self._reader_kernels(kv, sel, layer, fidelity=fidelity)
         kernels.append(
             ttnn.KernelDescriptor(
                 kernel_source=KERNEL_DIR + "sm_dump.cpp",
-                core_ranges=readers,
+                core_ranges=self.readers,
                 defines=[("SM_DROP", "1")] if drop else [],
                 compile_time_args=list(ttnn.TensorAccessorArgs(sel).get_compile_time_args())
                 + list(ttnn.TensorAccessorArgs(out).get_compile_time_args()),
                 named_compile_time_args=self._reader_named(),
-                runtime_args=rt,
                 common_runtime_args=[sel.buffer_address(), out.buffer_address()],
                 config=_dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_0),
             )
         )
-        return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=self._reader_cbs(readers, readers))
+        return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=self._reader_cbs(self.readers))
 
     def read_only_program(self, kv, sel, layer: int, cores):
-        """The row reader with nothing behind it, on ``cores``: every chunk's rows are read from DRAM into L1 and
-        dropped. Chunk c of user u goes to core (u + c) % len(cores). Measures the row read rate."""
+        """The row reader with nothing behind it, on any ``cores``: every chunk's rows are read from DRAM into L1
+        and dropped. Chunk c of user u goes to core (u + c) % len(cores). Measures the row read rate."""
         cfg = self.cfg
         self.check_kv(kv)
         readers = core_set(cores)
-        named = [(k, len(cores) if k == "groups" else v) for k, v in self._reader_named()]
+        override = {"groups": len(cores), "converters": 1}
+        named = [(k, override.get(k, v)) for k, v in self._reader_named()]
         rt = ttnn.RuntimeArgs()
         for b, (x, y) in enumerate(cores):
             rt[x][y] = [b]
@@ -206,7 +225,7 @@ class SparseMla:
             core_ranges=readers,
             compile_time_args=list(ttnn.TensorAccessorArgs(sel).get_compile_time_args()),
             named_compile_time_args=named,
-            defines=[("SM_READ_ONLY", "1")],
+            defines=[("SM_READ_ONLY", "1"), ("SM_ROLE_FROM_ARGS", "1")],
             runtime_args=rt,
             common_runtime_args=[kv.buffer_address(), sel.buffer_address(), layer],
             config=_dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_1),
@@ -233,21 +252,22 @@ class SparseMla:
         return (self.cfg.vdht + 1) * TINY_ROWS * TILE + 32
 
     def attend_program(
-        self, kv, sel, q, out, layer: int, fidelity=ttnn.MathFidelity.LoFi, convert_fidelity=ttnn.MathFidelity.HiFi4
+        self, kv, sel, q, out, layer: int, fidelity=ttnn.MathFidelity.LoFi, convert_fidelity=ttnn.MathFidelity.LoFi,
+        nop: bool = False,
     ):
         """q:   [1, 1, users * head_groups, q_page_values] BF16 ROW_MAJOR; page (u, g) = the absorbed queries of
                 head group g of user u as DHt [8, 32] tiles (queries_to_pages).
         out: [1, 1, users * head_groups, out_page_values] BF16 ROW_MAJOR; page (u, g) = the partial of user u,
-                heads 8g .. 8g + 7 (pages_to_partials)."""
+                heads 8g .. 8g + 7 (pages_to_partials).
+        ``fidelity`` reaches the merges of partials only: the two matmuls of the flash-attention LLKs run their
+        MVMUL at LoFi whatever the kernel's fidelity. ``nop``: every kernel returns at once (the launch alone)."""
         cfg = self.cfg
         self.check_kv(kv)
         assert cfg.users == cfg.groups, "user u's partial ends on S-block u"
         assert tuple(q.shape) == (1, 1, cfg.users * cfg.head_groups, self.q_page_values), tuple(q.shape)
         assert tuple(out.shape) == (1, 1, cfg.users * cfg.head_groups, self.out_page_values), tuple(out.shape)
-        readers = core_set([blk.reader for blk in self.blocks])
-        att = core_set([c for blk in self.blocks for c in blk.attention])
-        both = core_set([blk.reader for blk in self.blocks] + [c for blk in self.blocks for c in blk.attention])
-        noc_xy = lambda c: self.device.worker_core_from_logical_core(ttnn.CoreCoord(*c))
+        att, both = self.attention, self.both
+        defines = [("SM_NOP", "1")] if nop else []
 
         named_a = [
             ("cb_q", A_Q),
@@ -268,27 +288,29 @@ class SparseMla:
             ("cb_hdr_k", A_HDR_K),
             ("users", cfg.users),
             ("groups", cfg.groups),
+            ("converters", cfg.converters),
             ("head_groups", cfg.head_groups),
             ("chunk_rows", cfg.chunk_rows),
             ("dht", cfg.dht),
             ("vdht", cfg.vdht),
+            ("x0_left", X0_LEFT),
+            ("x0_right", X0_RIGHT),
             ("sem_ready", SEM_READY),
             ("sem_data", SEM_DATA),
             ("sem_err", SEM_ERR),
             ("sem_merge", SEM_MERGE),
+            ("tbl_krecv", 1),  # index of the coordinate table in the kernel's common runtime arguments
+            ("tbl_io", 3),
             ("scale_fp32", int.from_bytes(struct.pack("<f", cfg.scale), "little")),
             ("dst_size", 8),
             ("empty_max_bf16", EMPTY_MAX_BF16),
         ]
-        named_r = self._reader_named() + [
-            ("head_groups", cfg.head_groups),
-            ("sem_ready", SEM_READY),
-            ("sem_data", SEM_DATA),
-            ("sem_err", SEM_ERR),
-        ]
+        named_r = self._reader_named()
 
-        users, hg, steps = cfg.users, cfg.head_groups, 3
-        cbs = self._reader_cbs(readers, both) + [
+        users, steps = cfg.users, 3
+        cbs = self._reader_cbs(self.readers) + [
+            # two chunks of K tiles on every attention core; on the readers it only fixes the address
+            _cb(both, A_K, ttnn.bfloat16, 2048, 2 * cfg.slabs * cfg.dht),
             _tiny_cb(att, A_Q, users * cfg.dht),
             _tiny_cb(att, A_MASK, users),
             _tiny_cb(att, A_MS_IN, users * steps),
@@ -305,35 +327,19 @@ class SparseMla:
             _cb(att, A_HDR_IO, ttnn.bfloat16, 64, 1),
             _cb(att, A_HDR_K, ttnn.bfloat16, 64, 1),
         ]
-        semaphores = [
-            ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, both, 0) for i in range(SEM_ERR + 1)
-        ]
-
-        mcast_rt, krecv_rt, io_rt, attn_rt = (ttnn.RuntimeArgs() for _ in range(4))
-        for b, blk in enumerate(self.blocks):
-            lo, hi = noc_xy(blk.rect[0]), noc_xy(blk.rect[1])
-            mcast_rt[blk.reader[0]][blk.reader[1]] = [b, lo.x, lo.y, hi.x, hi.y]
-            reader = noc_xy(blk.reader)
-            for g, (x, y) in enumerate(blk.attention):
-                krecv_rt[x][y] = [b, reader.x, reader.y]
-                peers = []
-                for other in self.blocks:
-                    p = noc_xy(other.attention[g])
-                    peers += [p.x, p.y]
-                io_rt[x][y] = [b, g] + peers
-                attn_rt[x][y] = [b]
+        semaphores = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, both, 0) for i in range(SEM_ERR + 1)]
 
         sel_ct = list(ttnn.TensorAccessorArgs(sel).get_compile_time_args())
         io_ct = sel_ct + list(ttnn.TensorAccessorArgs(q).get_compile_time_args())
         io_ct += list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
-        kernels = self._reader_kernels(readers, kv, sel, layer, fidelity=convert_fidelity) + [
+        kernels = self._reader_kernels(kv, sel, layer, fidelity=convert_fidelity, defines=defines) + [
             ttnn.KernelDescriptor(
                 kernel_source=KERNEL_DIR + "sm_mcast.cpp",
-                core_ranges=readers,
+                core_ranges=self.readers,
                 compile_time_args=sel_ct,
                 named_compile_time_args=named_r,
-                runtime_args=mcast_rt,
-                common_runtime_args=[sel.buffer_address()],
+                defines=defines,
+                common_runtime_args=[sel.buffer_address()] + self.coords,
                 config=_dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_0),
             ),
             ttnn.KernelDescriptor(
@@ -341,8 +347,8 @@ class SparseMla:
                 core_ranges=att,
                 compile_time_args=sel_ct,
                 named_compile_time_args=named_a,
-                runtime_args=krecv_rt,
-                common_runtime_args=[sel.buffer_address()],
+                defines=defines,
+                common_runtime_args=[sel.buffer_address()] + self.coords,
                 config=_dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_0),
             ),
             ttnn.KernelDescriptor(
@@ -350,15 +356,15 @@ class SparseMla:
                 core_ranges=att,
                 compile_time_args=io_ct,
                 named_compile_time_args=named_a,
-                runtime_args=io_rt,
-                common_runtime_args=[sel.buffer_address(), q.buffer_address(), out.buffer_address()],
+                defines=defines,
+                common_runtime_args=[sel.buffer_address(), q.buffer_address(), out.buffer_address()] + self.coords,
                 config=_dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_1),
             ),
             ttnn.KernelDescriptor(
                 kernel_source=KERNEL_DIR + "sm_attn.cpp",
                 core_ranges=att,
                 named_compile_time_args=named_a,
-                runtime_args=attn_rt,
+                defines=defines,
                 config=ttnn.ComputeConfigDescriptor(
                     math_fidelity=fidelity, fp32_dest_acc_en=False, math_approx_mode=False
                 ),
