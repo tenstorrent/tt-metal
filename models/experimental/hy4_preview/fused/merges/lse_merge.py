@@ -191,8 +191,13 @@ class LseMerge:
         partials=None,
         wait_limit: int = cl.DEFAULT_WAIT_LIMIT,
         timing: bool = False,
+        dry_sender_groups=(),
     ):
+        """``dry_sender_groups``: with a rectangle of one row (no column stage), run the column sender all the
+        same, without its fabric calls, as if it had to send these head groups: its DRAM reads and staging on a
+        chip before it ever opens a connection (``read()["dry"]``)."""
         mesh_rows, mesh_cols = tuple(mesh_device.shape)
+        self.dry_sender_groups = list(dry_sender_groups)
         self.mesh_device, self.users, self.scale, self.fidelity = mesh_device, users, scale, fidelity
         self.rows = list(range(mesh_rows)) if rows is None else list(rows)
         self.cols = list(range(mesh_cols)) if cols is None else list(cols)
@@ -387,6 +392,36 @@ class LseMerge:
         ]
         desc.kernels = list(desc.kernels) + kernels
 
+        if self.col_site is None and self.dry_sender_groups and not nop:
+            sender = cl.core_set([self.sender_core])
+            groups = self.dry_sender_groups
+            desc.cbs = list(desc.cbs) + [
+                ttnn.CBDescriptor(
+                    total_size=size, core_ranges=sender,
+                    format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.bfloat16, page_size=size)],
+                )
+                for index, size in ((CB_STAGING, len(groups) * users * PART_BYTES), (CB_SCRATCH, 64))
+            ]
+            rt = ttnn.RuntimeArgs()
+            x, y = self.sender_core
+            # the arguments of the real sender, with nothing to route to, then the state tile's address
+            rt[x][y] = (
+                [on_chip(self.partials).buffer_address(), slot_row, xy(self.merge_cores[0]),
+                 on_chip(self.state).buffer_address(), 0, 0, PART_BYTES]
+                + [xy(core) for core in self.merge_cores] + [0] + [a for g in groups for a in (g, 0, 0)]
+                + [on_chip(self.state).buffer_address()]
+            )
+            desc.kernels = list(desc.kernels) + [
+                ttnn.KernelDescriptor(
+                    kernel_source=str(KERNEL_DIR / "lse_sender.cpp"),
+                    core_ranges=sender,
+                    compile_time_args=[users, len(groups), CB_STAGING, CB_SCRATCH] + accessor,
+                    defines=defines + [("HY4_LSE_DRY", "1")],
+                    runtime_args=rt,
+                    config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
+                    compiler_include_paths=include,
+                )
+            ]
         if self.col_site is not None:
             site = self.col_site
             sender = cl.core_set([self.sender_core])
@@ -457,7 +492,7 @@ class LseMerge:
         [members, users, 8]."""
         ttnn.synchronize_device(self.mesh_device)
         ctx, state = ttnn.get_device_tensors(self.ctx), ttnn.get_device_tensors(self.state)
-        out = {"ctx": [], "status": [], "stamps": []}
+        out = {"ctx": [], "status": [], "stamps": [], "dry": []}
         for coord in self.coords:
             d = self.device_index[coord]
             raw = tiles_to_raw(ttnn.to_torch(ctx[d]).float().reshape(self.ctx_tiles * TILE, TILE))
@@ -466,6 +501,7 @@ class LseMerge:
             words = ttnn.to_torch(state[d]).reshape(self.users, TILE, TILE).to(torch.int64) & 0xFFFFFFFF
             out["status"].append(words[:, 0, 0])
             out["stamps"].append(words[:, 0, 4:12])
+            out["dry"].append(words[0, 1, 0:4])  # merge core 0, words 16..19: the dry sender's report
         return {k: torch.stack(v) for k, v in out.items()}
 
     def golden(self, o, m, s, sink) -> torch.Tensor:

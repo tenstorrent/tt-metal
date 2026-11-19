@@ -87,6 +87,23 @@ RECTANGLES = {
 }
 
 
+DRY_GROUPS = (1, 5)
+
+
+def staged_checksum(inputs, users):
+    """The sum of the uint32 words the column sender stages for DRY_GROUPS on the first chip: per group and user
+    the max / sum tile, then the 16 O tiles (kernels/lse_sender.cpp)."""
+    pages = lm.partial_pages(inputs[0][0], inputs[1][0], inputs[2][0])  # [users * 8, PAGE_VALUES]
+    bits = pages.to(torch.bfloat16).view(torch.int16).to(torch.int64) & 0xFFFF
+    total = 0
+    for group in DRY_GROUPS:
+        for u in range(users):
+            page = bits[u * 8 + group]
+            staged = torch.cat([page[16 * 256 : 17 * 256], page[: 16 * 256]])
+            total += int((staged[0::2] | (staged[1::2] << 16)).sum())
+    return total & 0xFFFFFFFF
+
+
 def synthetic(chips, users, seed):
     """Partials as BF16 values: O [chips, users, 64, 512], max / sum [chips, users, 64], sink [64]."""
     g = torch.Generator().manual_seed(seed)
@@ -131,7 +148,8 @@ def compare(name, merge, inputs, tag, floor):
 
 def run_case(mesh_device, name, fidelity="hifi4", seeds=(0, 1, 2), floor=0.9999):
     rows, cols = RECTANGLES[name]
-    merge = lm.LseMerge(mesh_device, rows, cols, fidelity=fidelity)
+    # "solo" also runs the column sender without its fabric calls, as if it had head groups 1 and 5 to send
+    merge = lm.LseMerge(mesh_device, rows, cols, fidelity=fidelity, dry_sender_groups=DRY_GROUPS if name == "solo" else ())
     moved = merge.bytes_moved()
     logger.info(
         f"HY4_MK6 lse {name}: {merge.R} x {merge.C} chips, {merge.heads_out} heads out per chip; per chip: column "
@@ -149,6 +167,11 @@ def run_case(mesh_device, name, fidelity="hifi4", seeds=(0, 1, 2), floor=0.9999)
         merge.set_sink(inputs[3])
         merge()
         compare(name, merge, inputs, f"{fidelity} seed {seed}", floor)
+        if name == "solo":
+            report = merge.read()["dry"][0].tolist()
+            want = staged_checksum(inputs, merge.users)
+            logger.info(f"HY4_MK6 lse solo seed {seed}: dry column sender report {[hex(x) for x in report]}, checksum wanted {want:#x}")
+            assert report[0] == 0x4C534452 and report[3] == want, "the dry column sender did not stage the partials it would send"
 
 
 @galaxy
