@@ -6,25 +6,34 @@ with the decode side of the indexer, #65888).
 
 Mirrors the pure-torch ground truth in ../reference/attention_decode.py. It adds no weights: it
 composes the attention sublayer (tt/attention.py), the indexer (tt/indexer.py) and the
-context-parallel cache (tt/kv_cache.py) for one new token of one user.
+context-parallel cache (tt/kv_cache.py) for one new token of each of U users, the users being the
+rows of one call (U = 1 is the single-user step, with the shapes below at U = 1).
 
-    new token   latent()                 q_resid and the 576-wide latent, whole on every chip
+    new token   latent()                 q_resid and the 576-wide latent, whole on every chip, a row
+                                         per user
                 indexer()                index key, 32 query heads, head weights (full layers)
-                cache.write_decode       latent and index key land on the one chip that owns the position
-    select      full layer:   indexer.select over the index-key stripes -> top-2048 positions,
+                cache.write_decode       every user's latent and index key land on the one chip that
+                                         owns that user's position: one write per kind
+    select      full layer:   indexer.select, every user's queries over that user's index-key
+                              stripes ([1, U, slots, 128], the users as the batch dim of the score
+                              matmul; users whose contexts reach different numbers of stripe rows
+                              in a group each) -> top-2048 positions per user, [1, 1, U, 2048],
                               the same list on every chip, kept in the TtHy4IndexCache
-                shared layer: the list the full layer below made in this step
-    locate      cache.locate             position -> this chip's storage row, and a 0/1 "mine" flag;
-                                         done once per selection, reused by the shared layers
-    gather      cache.gather             every chip reads 2048 rows of its own stripe; a row it does
-                                         not own is some other row, zeroed with the flag
+                shared layer: the lists the full layer below made in this step
+    locate      cache.locate             position -> this chip's storage row (the user's stripe
+                                         offset added), and a 0/1 "mine" flag; done once per
+                                         selection, reused by the shared layers
+    gather      cache.gather             every chip reads U x 2048 rows of its own stripes in one
+                                         read; a row it does not own is some other row, zeroed with
+                                         the flag
     collect     two all-reduces          each selected row is non-zero on exactly one chip, so the
-                                         sum over the mesh IS the row: the 2048 selected latents,
-                                         [1, 1, 2048, 576], whole on every chip, in pick order
-    attend      head parallel            each chip runs its own 8 heads over the 2048 rows, with the
-                                         sink; gate and o_proj as in prefill
+                                         sum over the mesh IS the row: the selected latents,
+                                         [1, U, 2048, 576], whole on every chip, in pick order
+    attend      head parallel            each chip runs its own 8 heads over every user's 2048 rows
+                                         (users on the batch dim), with the sink; gate and o_proj as
+                                         in prefill
 
-The output is [1, 1, 1, hidden / 4], split over the hidden axis like the input.
+The output is [1, 1, U, hidden / 4], split over the hidden axis like the input.
 
 Mesh and frame. SC1 runs on the Galaxy's own 8x4 mesh (tt/common.py MeshPlan: heads over mesh
 axis 0, 8 chips; hidden over mesh axis 1, 4 chips), chips counted row-major, which is the chip
@@ -105,12 +114,21 @@ each is closed by a synchronize, which adds time of its own, so they add up to m
 
 What is not here
 ----------------
-* One user per call. The cache already holds ``max_users`` stripes and a step names its user. A
-  batch of users in one call needs: the selection scored per user (indexer.select takes S queries
-  but one set of stripes; per-user stripes are a batch dim on the score matmul), cache.locate with
-  a row offset per user instead of one ``user`` argument, the collect on [1, users, 2048, 576],
-  and the core with the users on the batch dim ([users, heads, 1, .] against [users, 1, 2048, .]).
-  The projections, the gate and o_proj already take one row per user.
+* ``core="expand"`` for a batch: the dense core of tt/attention.py takes one set of keys, so the
+  expanded core runs the users one after the other (everything around it is batched). The
+  absorbed core, the default, has the users on the batch dim.
+* Shapes that follow the context: a full layer scores the stripe rows a context reaches
+  (cache.stripes(length=)), so the scoring, the local top-k and its gathers change shape every
+  4096 positions of a context, and users whose contexts reach different numbers of rows are
+  selected in groups (``select``), so the number of scorings follows the batch as well.
+  ``score_whole_stripe`` makes all of it fixed: one scoring over every row of the stripes, and
+  every shape of a step then depends on the cache's geometry and the number of users only. (A
+  user's picks are then the same positions, listed in another order than its own-length
+  selection lists them.)
+* A row of a batch is that user's single-user step, bit for bit, in everything measured
+  (tests/test_attention_decode_batch.py, tests/test_model_batch_vs_loop.py). Two things were
+  needed for that beyond taking the users as rows: the selection by groups above, and the logits'
+  fp32 all-reduce on stacked rows (``absorbed_logits``).
 * What still comes from the host on every token, with what would replace it:
     cos / sin of the position       rope_cos_sin on the host, two uploads. On the device:
                                     position x inverse frequencies in fp32, then ttnn.cos / ttnn.sin,
@@ -140,8 +158,8 @@ What is not here
 What a step needs from the cache
 --------------------------------
 For whoever fills the cache this step reads (host tests, or a bridge from the prefill stack's
-storage). The step goes through TtHy4KvCache only, for one user, at ``step.position = N``, the
-length of the user's context before this token.
+storage). The step goes through TtHy4KvCache only; for each of its users, ``N`` is that user's
+entry of ``step.positions``, the length of the user's context before this token.
 
 * Container. ``cache.latent[layer]`` for every layer that runs, ``cache.index_key[layer]`` for
   every full layer: per chip ``[max_users, 1, slots, width]``, TILE, DRAM, bfloat8_b or bfloat16
@@ -170,11 +188,11 @@ length of the user's context before this token.
 * The cache keeps no lengths. The caller owns N and passes it as ``position``.
 * ``begin_decode_step`` reads no device tensor. It takes ``cache.cfg.max_users`` and
   ``cache.cfg.capacity`` (asserts), the layout (through ``cache.append_indices``), and uploads
-  four small host tensors: cos and sin of N (interleaved tables), the per-chip append indices and
-  the query position.
+  four small host tensors for the whole batch: cos and sin of every user's N (interleaved tables,
+  a row per user), the per-chip append indices and the query positions.
 * A step then calls, per layer: ``cache.pack``, ``cache.write_decode`` (rows N of both kinds),
-  ``cache.stripe(layer, INDEX_KEY, user, length=N + 1)`` and ``cache.locate`` (full layers), and
-  ``cache.gather(layer, rows, LATENT)``.
+  ``cache.stripes(layer, INDEX_KEY, users, length=max N + 1)`` and ``cache.locate`` (full
+  layers), and ``cache.gather(layer, rows, LATENT)``.
 """
 
 from __future__ import annotations
@@ -212,13 +230,29 @@ def _as(x, dtype):
     return x if x.dtype == dtype else ttnn.typecast(x, dtype)
 
 
+def _take(x, rows, dim):
+    """Entries ``rows`` (ascending) of ``x`` along ``dim``: one slice when they are neighbours, else a
+    slice each and a concat."""
+    shape = list(x.shape)
+
+    def cut(first, last):
+        start, end = [0] * len(shape), list(shape)
+        start[dim], end[dim] = first, last + 1
+        return ttnn.slice(x, start, end)
+
+    if rows == list(range(rows[0], rows[0] + len(rows))):
+        return x if len(rows) == shape[dim] else cut(rows[0], rows[-1])
+    return ttnn.concat([cut(row, row) for row in rows], dim=dim)
+
+
 @dataclass
 class Selection:
-    """A full layer's picks in the form this step's attention reads them, per chip.
+    """A full layer's picks in the form this step's attention reads them, per chip, for the U
+    users of the step.
 
-    ``rows``  uint32 row major [1, K]: the storage row of every pick on this chip (cache.locate).
-    ``own``   bf16 [1, 1, K, 1]: 1 where this chip holds the pick and the pick is real, else 0.
-    ``mask``  fp32 [1, 1, 1, K]: additive, 0 on a real pick and MASKED elsewhere; the same on every chip.
+    ``rows``  uint32 row major [U, K]: the storage row of every pick on this chip (cache.locate).
+    ``own``   bf16 [1, U, K, 1]: 1 where this chip holds the pick and the pick is real, else 0.
+    ``mask``  fp32 [1, U, 1, K]: additive, 0 on a real pick and MASKED elsewhere; the same on every chip.
     """
 
     layer: int
@@ -238,15 +272,17 @@ class Selection:
 
 @dataclass
 class DecodeStep:
-    """What the layers of one decode step share: the token's position and user, the position's
-    cos / sin ([1, 1, 1, rope]), the cache's append indices, and the selection of the last full layer.
+    """What the layers of one decode step share, for the U users that take a token in it (row i of
+    every tensor is ``users[i]``, whose token goes to ``positions[i]``): the positions' cos / sin
+    ([1, 1, U, rope]), the cache's append indices, the query positions ([1, 1, U, 1]) and the
+    selection of the last full layer. ``position`` / ``user`` name the one user of a single-user step.
 
     ``seconds`` is filled when the step was begun with ``profile=True``: wall time per STAGES entry,
     each closed by a device synchronize, summed over the layers that ran.
     """
 
-    position: int
-    user: int
+    positions: tuple
+    users: tuple
     cos: ttnn.Tensor
     sin: ttnn.Tensor
     indices: ttnn.Tensor
@@ -256,6 +292,20 @@ class DecodeStep:
     selection: Selection | None = None
     seconds: dict = field(default_factory=dict)
     _last: float = 0.0
+
+    @property
+    def num_users(self) -> int:
+        return len(self.users)
+
+    @property
+    def position(self) -> int:
+        assert len(self.positions) == 1, f"a step of {len(self.positions)} users has no single position"
+        return self.positions[0]
+
+    @property
+    def user(self) -> int:
+        assert len(self.users) == 1, f"a step of {len(self.users)} users has no single user"
+        return self.users[0]
 
     def start(self):
         if self.profile:
@@ -279,41 +329,59 @@ class DecodeStep:
             t.deallocate(True)
 
 
-def begin_decode_step(
-    plan: MeshPlan, cache: TtHy4KvCache, cfg, position: int, user: int = 0, profile: bool = False
-) -> DecodeStep:
-    """The per-step inputs every layer of the step takes. ``cfg`` is the attention config (RoPE);
-    ``position`` is where the new token goes in ``user``'s context, which must already hold every
-    position below it."""
-    assert 0 <= user < cache.cfg.max_users, f"user {user} of {cache.cfg.max_users}"
-    assert 0 <= position < cache.cfg.capacity, f"position {position} is outside the cache ({cache.cfg.capacity})"
+def begin_decode_step(plan: MeshPlan, cache: TtHy4KvCache, cfg, position, user=0, profile: bool = False) -> DecodeStep:
+    """The per-step inputs every layer of the step takes. ``cfg`` is the attention config (RoPE).
+
+    One user: ``position`` is where the new token goes in ``user``'s context, which must already
+    hold every position below it. A batch: ``position`` and ``user`` are sequences of the same
+    length, one entry per row of the step's input; the users are distinct. Either way the step is
+    four uploads: cos, sin and the query positions with a row per user, and the append indices."""
+    if isinstance(position, (list, tuple)):
+        positions = tuple(int(p) for p in position)
+        assert not isinstance(user, int), "a batch of positions needs the user of each"
+        users = tuple(int(u) for u in user)
+    else:
+        positions, users = (int(position),), (int(user),)
+    assert len(positions) == len(users) >= 1, f"{len(positions)} positions for {len(users)} users"
+    assert len(set(users)) == len(users), f"a user takes one token per step: {users}"
+    appended = [-1] * cache.cfg.max_users
+    for u, p in zip(users, positions):
+        assert 0 <= u < cache.cfg.max_users, f"user {u} of {cache.cfg.max_users}"
+        assert 0 <= p < cache.cfg.capacity, f"position {p} is outside the cache ({cache.cfg.capacity})"
+        appended[u] = p
     # TtHy4Attention takes the interleaved tables of the cache's frame (tt/frames.py)
-    cos, sin = frames.rope_tables(*rope_cos_sin(torch.tensor([position]), cfg))
+    cos, sin = frames.rope_tables(*rope_cos_sin(torch.tensor(positions), cfg))
 
     def replicated(t, dtype):
         return ttnn.from_torch(t.float(), layout=ttnn.TILE_LAYOUT, device=plan.mesh_device, dtype=dtype)
 
+    rows = len(users)
     return DecodeStep(
-        position=position,
-        user=user,
-        cos=replicated(cos.reshape(1, 1, 1, -1), ttnn.bfloat16),
-        sin=replicated(sin.reshape(1, 1, 1, -1), ttnn.bfloat16),
-        indices=cache.append_indices([position if u == user else -1 for u in range(cache.cfg.max_users)]),
-        query_position=replicated(torch.tensor([float(position)]).reshape(1, 1, 1, 1), ttnn.float32),
+        positions=positions,
+        users=users,
+        cos=replicated(cos.reshape(1, 1, rows, -1), ttnn.bfloat16),
+        sin=replicated(sin.reshape(1, 1, rows, -1), ttnn.bfloat16),
+        indices=cache.append_indices(appended),
+        query_position=replicated(torch.tensor([float(p) for p in positions]).reshape(1, 1, rows, 1), ttnn.float32),
         mesh_device=plan.mesh_device,
         profile=profile,
     )
 
 
 class TtHy4AttentionDecode(LightweightModule):
-    """The decode step of one layer.
+    """The decode step of one layer, for every user of the step in one call (users are rows).
 
     ``attention`` is the layer's TtHy4Attention (its weights are used as they are), ``cache`` the
     engine's TtHy4KvCache, ``index_cache`` the engine's TtHy4IndexCache (one for all layers), and
     ``indexer`` the layer's TtHy4Indexer on a full layer, None on a shared one.
 
     ``core``: "absorb" (kv_b folded into the query and the output) or "expand" (kv_b on every
-    selected row, then the dense core of tt/attention.py); see the module docstring.
+    selected row, then the dense core of tt/attention.py; one user at a time); see the module
+    docstring.
+
+    ``score_whole_stripe`` (an attribute, False by default): a full layer scores every row of the
+    stripes instead of the rows the longest context of the step reaches, so that no shape of a step
+    depends on the positions (the indexer masks by position either way).
     """
 
     def __init__(
@@ -334,6 +402,7 @@ class TtHy4AttentionDecode(LightweightModule):
         self.index_cache = index_cache
         self.indexer = indexer
         self.core = core
+        self.score_whole_stripe = False
         self.cfg = c = attention.cfg
         self.heads = attention.heads
 
@@ -361,23 +430,37 @@ class TtHy4AttentionDecode(LightweightModule):
             self.w_v = _cols(w, c.qk_nope_head_dim, c.kv_b_head_dim)
             # one sink logit per head, down the rows like the logits: [1, 1, heads, 1]
             self.sinks = _as(ttnn.reshape(attention.sinks, [1, 1, self.heads, 1]), ttnn.float32)
+        self._sink_rows = {}  # U -> the sinks once per user, [1, U, heads, 1]
 
     # ------------------------------------------------------------------------------------------
     # The new token
     # ------------------------------------------------------------------------------------------
-    def _per_user(self, row, step: DecodeStep):
-        """[1, 1, 1, width] -> the [1, 1, max_users, width] write_decode takes. Only ``step.user``'s
-        row is written (the other users' append index is -1), so every row carries the same values."""
+    def _per_user(self, rows, step: DecodeStep):
+        """[1, 1, U, width], a row per user of the step -> the [1, 1, max_users, width] write_decode
+        takes, row u being cache user u. A user that is not in the step has append index -1 and is
+        not written, so its row carries some other user's values."""
         users = self.cache.cfg.max_users
-        return row if users == 1 else ttnn.repeat(row, [1, 1, users, 1])
+        if step.users == tuple(range(users)):
+            return rows
+        if step.num_users == 1:
+            return ttnn.repeat(rows, [1, 1, users, 1])
+        width = rows.shape[-1]
+        row_of = {user: row for row, user in enumerate(step.users)}
+        order = [row_of.get(user, 0) for user in range(users)]
+        return ttnn.concat([ttnn.slice(rows, [0, 0, r, 0], [1, 1, r + 1, width]) for r in order], dim=2)
 
     def new_token(self, x, step: DecodeStep):
-        """x: [1, 1, 1, hidden / htp]. Appends the token's latent (and index key) to the cache.
+        """x: [1, 1, U, hidden / htp], a row per user. Appends every user's latent (and index key) to
+        the cache, one write per kind.
 
-        Returns (q_resid [1, 1, 1, q_lora], index_q, index_w): the last two are the indexer's query
-        heads [1, 1, heads, head_dim] and head weights [1, 1, 1, heads] on a full layer, else None.
+        Returns (q_resid [1, 1, U, q_lora], index_q, index_w): the last two are the indexer's query
+        heads [1, U, heads, head_dim] and head weights [1, 1, U, heads] on a full layer, else None.
         """
-        assert tuple(x.shape)[:3] == (1, 1, 1), f"a decode step takes one token, got {tuple(x.shape)}"
+        assert tuple(x.shape)[:3] == (
+            1,
+            1,
+            step.num_users,
+        ), f"a decode step takes one token per user ({step.num_users}), got {tuple(x.shape)}"
         q_resid, k_pass, k_rope = self.attention.latent(x, step.cos, step.sin)
         latent = self.cache.pack(k_pass, k_rope)
         index_key = index_q = index_w = None
@@ -391,19 +474,70 @@ class TtHy4AttentionDecode(LightweightModule):
     # Selection
     # ------------------------------------------------------------------------------------------
     def select(self, index_q, index_w, step: DecodeStep) -> Picks:
-        """The top-k positions of the new token over this layer's index-key stripes, which already
-        hold the token's own key. Only the rows a context of this length can reach are scored."""
+        """The top-k positions of every user's new token over that user's index-key stripes, which
+        already hold the token's own key: one scoring, one local top-k and one merge for the users
+        whose contexts reach the same number of stripe rows (all of them, at the end of a long
+        cache, or with ``score_whole_stripe``).
+
+        Only the rows a context can reach are scored, so users whose contexts reach different
+        numbers of rows are selected group by group, each over its own rows. Scoring them together
+        over the longest context's rows would pick the same positions (the rest is masked by
+        position), but list them in another order where they tie in the top-k's bf16 ranking, and
+        the softmax over the list, which runs in bf16, is not exact under a permutation. Group by
+        group, every user's list is the list of its own single-user step."""
         assert self.indexer is not None, f"layer {self.layer} is a shared layer"
-        stripes = self.cache.stripe(self.layer, INDEX_KEY, user=step.user, length=step.position + 1)
-        return self.indexer.select(index_q, index_w, step.query_position, stripes)
+        if self.score_whole_stripe:
+            stripes = self.cache.stripes(self.layer, INDEX_KEY, step.users, length=None)
+            return self.indexer.select(index_q, index_w, step.query_position, stripes)
+        layout, chips, topk = self.cache.layout, self.indexer.num_chips, self.indexer.cfg.topk
+        groups = {}  # stripe rows a context reaches -> the step's rows with such a context
+        for row, position in enumerate(step.positions):
+            groups.setdefault(layout.slots(position + 1), []).append(row)
+        if len({min(topk, chips * slots) for slots in groups}) > 1:
+            groups = {max(groups): list(range(step.num_users))}  # lists of different widths do not stack
+        if len(groups) == 1:
+            stripes = self.cache.stripes(self.layer, INDEX_KEY, step.users, length=max(step.positions) + 1)
+            return self.indexer.select(index_q, index_w, step.query_position, stripes)
+        found = {}  # row of the step -> (its group's picks, its row in them)
+        parts = []
+        for rows in groups.values():
+            stripes = self.cache.stripes(
+                self.layer,
+                INDEX_KEY,
+                [step.users[row] for row in rows],
+                length=max(step.positions[row] for row in rows) + 1,
+            )
+            picks = self.indexer.select(
+                _take(index_q, rows, 1), _take(index_w, rows, 2), _take(step.query_position, rows, 2), stripes
+            )
+            parts.append(picks)
+            for index, row in enumerate(rows):
+                found[row] = (picks, index)
+        K = parts[0].width
+
+        def in_step_order(name):
+            rows = []
+            for row in range(step.num_users):
+                picks, index = found[row]
+                rows.append(ttnn.slice(getattr(picks, name), [0, 0, index, 0], [1, 1, index + 1, K]))
+            return ttnn.concat(rows, dim=2)
+
+        merged = Picks(positions=in_step_order("positions"), valid=in_step_order("valid"), num_queries=step.num_users)
+        for picks in parts:
+            picks.deallocate()
+        return merged
 
     def locate(self, picks: Picks, step: DecodeStep, layer: int | None = None) -> Selection:
-        """Picks -> where every chip finds them in its stripe, and which entries count."""
-        assert picks.num_queries == 1, f"a decode step has one query, got {picks.num_queries}"
-        rows, mine = self.cache.locate(picks.positions, user=step.user)
-        own = ttnn.multiply(mine, picks.valid)  # [1,1,1,K]: this chip holds it, and it is a real pick
-        own = _as(ttnn.transpose(own, -2, -1), ttnn.bfloat16)  # [1,1,K,1], one flag per gathered row
+        """Picks -> where every chip finds them in each user's stripe, and which entries count."""
+        U, K = step.num_users, picks.width
+        assert picks.num_queries == U, f"a decode step has one query per user ({U}), got {picks.num_queries}"
+        rows, mine = self.cache.locate(picks.positions, user=step.user if U == 1 else step.users)
+        own = ttnn.multiply(mine, picks.valid)  # [1,1,U,K]: this chip holds it, and it is a real pick
         mask = ttnn.multiply(ttnn.subtract(picks.valid, 1.0), -MASKED)  # 0 where valid, MASKED where not
+        if U > 1:  # a user per batch entry
+            own = ttnn.reshape(own, [1, U, 1, K])
+            mask = ttnn.reshape(mask, [1, U, 1, K])
+        own = _as(ttnn.transpose(own, -2, -1), ttnn.bfloat16)  # [1,U,K,1], one flag per gathered row
         return Selection(self.layer if layer is None else layer, picks, rows, own, mask)
 
     def selection(self, step: DecodeStep, index_q=None, index_w=None) -> Selection:
@@ -429,14 +563,15 @@ class TtHy4AttentionDecode(LightweightModule):
     # The selected rows
     # ------------------------------------------------------------------------------------------
     def gather(self, selection: Selection):
-        """Every chip's read of its own stripe at the selection's rows: bf16 [1, 1, K, latent] per
-        chip, zero on the rows the chip does not own and on entries that are not real picks."""
+        """Every chip's read of its own stripes at the selection's rows, all users in one read:
+        bf16 [1, U, K, latent] per chip, zero on the rows the chip does not own and on entries that
+        are not real picks."""
         rows = self.cache.gather(self.layer, selection.rows, LATENT)
         return ttnn.multiply(rows, selection.own)
 
     def collect(self, gathered):
-        """Sum over the mesh. A row is non-zero on one chip only, so the sum is exact: the K selected
-        latents, [1, 1, K, latent], whole and identical on every chip, in pick order."""
+        """Sum over the mesh. A row is non-zero on one chip only, so the sum is exact: every user's K
+        selected latents, [1, U, K, latent], whole and identical on every chip, in pick order."""
         plan = self.plan
         return plan.all_reduce(plan.all_reduce(gathered, plan.head_axis), plan.hidden_axis)
 
@@ -453,8 +588,8 @@ class TtHy4AttentionDecode(LightweightModule):
     # Attention over the selected rows, this chip's heads
     # ------------------------------------------------------------------------------------------
     def query_gate(self, x, q_resid):
-        """q_b and the gate for the new token, this chip's heads: (q [1,1,1,heads*qk],
-        gate logits [1,1,1,heads*v]), head-major. One all-reduce over the hidden axis carries both."""
+        """q_b and the gate for the new tokens, this chip's heads: (q [1,1,U,heads*qk],
+        gate logits [1,1,U,heads*v]), head-major. One all-reduce over the hidden axis carries both."""
         a, c, plan, h = self.attention, self.cfg, self.plan, self.heads
         q_p = a._matmul(plan.partition(q_resid, 3, plan.hidden_axis), a.w_q_b)
         g_p = a._matmul(x, a.w_gate)
@@ -465,50 +600,92 @@ class TtHy4AttentionDecode(LightweightModule):
         return _cols(both, 0, q_w), _cols(both, q_w, q_w + g_w)
 
     def expanded_core(self, q, selected, mask):
-        """kv_b on every selected row, then the dense core. q: [1,heads,1,qk]; selected:
-        [1,1,K,latent]; mask: [1,1,1,K]. Returns [1,heads,1,v]."""
-        a, c, plan = self.attention, self.cfg, self.plan
+        """kv_b on every selected row, then the dense core. q: [1,heads,U,qk]; selected:
+        [1,U,K,latent]; mask: [1,U,1,K]. Returns [1,heads,U,v]. The dense core takes one set of
+        keys, so the users run one after the other."""
+        a, c, plan, h = self.attention, self.cfg, self.plan, self.heads
+        U, K = selected.shape[1], selected.shape[2]
+        if U > 1:
+            outs = [
+                self.expanded_core(
+                    ttnn.slice(q, [0, 0, u, 0], [1, h, u + 1, c.qk_head_dim]),
+                    ttnn.slice(selected, [0, u, 0, 0], [1, u + 1, K, c.latent_dim]),
+                    ttnn.slice(mask, [0, u, 0, 0], [1, u + 1, 1, K]),
+                )
+                for u in range(U)
+            ]
+            return ttnn.concat(outs, dim=2)
         k_pass = _cols(selected, 0, c.kv_lora_rank)
         k_rope = _cols(selected, c.kv_lora_rank, c.latent_dim)
         kv = plan.all_reduce(a._matmul(plan.partition(k_pass, 3, plan.hidden_axis), a.w_kv_b), plan.hidden_axis)
         keys, values = a.keys_values(kv, k_rope)
         return a.core(q, keys, values, _as(mask, a.dtype))
 
+    def _users_major(self, t):
+        """[1, heads, U, width] -> [1, U, heads, width]: the users on the batch dim."""
+        h, U, width = t.shape[1], t.shape[2], t.shape[3]
+        return ttnn.reshape(t, [1, 1, h, width]) if U == 1 else ttnn.permute(t, (0, 2, 1, 3))
+
+    def _heads_major(self, t):
+        """[1, U, heads, width] -> [1, heads, U, width]: the heads on the batch dim."""
+        U, h, width = t.shape[1], t.shape[2], t.shape[3]
+        return ttnn.reshape(t, [1, h, 1, width]) if U == 1 else ttnn.permute(t, (0, 2, 1, 3))
+
+    def _sinks(self, U):
+        """The sink logits down the head rows of every user: [1, U, heads, 1]."""
+        if U == 1:
+            return self.sinks
+        if U not in self._sink_rows:
+            self._sink_rows[U] = ttnn.repeat(self.sinks, [1, U, 1, 1])
+        return self._sink_rows[U]
+
     def absorbed_logits(self, q, selected, mask):
-        """q: [1,heads,1,qk] -> (logits fp32 [1,1,heads,K], scaled and masked, without the sink;
-        this chip's hidden slice of the selected k_pass, [1,1,K,in])."""
+        """q: [1,heads,U,qk]; selected: [1,U,K,latent]; mask: [1,U,1,K] -> (logits fp32 [1,U,heads,K],
+        scaled and masked, without the sink; this chip's hidden slice of the selected k_pass,
+        [1,U,K,in]). The users are the batch dim of every matmul against the selected rows."""
         a, c, plan, h = self.attention, self.cfg, self.plan, self.heads
-        K = selected.shape[-2]
+        U, K = selected.shape[1], selected.shape[-2]
         k_slice = plan.partition(_cols(selected, 0, c.kv_lora_rank), 3, plan.hidden_axis)
         k_rope = _cols(selected, c.kv_lora_rank, c.latent_dim)
         # q_nope W_k: this chip's slice of the query in latent space, complete without a collective
         q_abs = ttnn.matmul(_cols(q, 0, c.qk_nope_head_dim), self.w_k, compute_kernel_config=a.ckc, dtype=a.dtype)
-        q_abs = ttnn.reshape(q_abs, [1, 1, h, self.in_slice])
+        q_abs = self._users_major(q_abs)  # [1,U,heads,in]
         nope = ttnn.matmul(q_abs, ttnn.transpose(k_slice, -2, -1), compute_kernel_config=a.core_ckc, dtype=ttnn.float32)
-        nope = plan.all_reduce(nope, plan.hidden_axis)  # [1,1,heads,K]: the sum over the 512 latent dims
-        q_rope = ttnn.reshape(_cols(q, c.qk_nope_head_dim, c.qk_head_dim), [1, 1, h, c.qk_rope_head_dim])
+        # The sum over the 512 latent dims, [1,U,heads,K]. For a batch the users' head rows are stacked
+        # for the all-reduce, [1,1,U*heads,K]: an fp32 all-reduce is not exact (about 1e-3 of the
+        # largest value), and on the torus fabric it rounds a user's sums in [1,U,heads,K] differently
+        # from that user's own [1,1,heads,K], while the stacked rows come out bit-equal to it
+        # (tests/test_attention_decode_batch.py test_reduce_shapes).
+        if U > 1:
+            nope = ttnn.reshape(nope, [1, 1, U * h, K])
+        nope = plan.all_reduce(nope, plan.hidden_axis)
+        if U > 1:
+            nope = ttnn.reshape(nope, [1, U, h, K])
+        q_rope = self._users_major(_cols(q, c.qk_nope_head_dim, c.qk_head_dim))  # [1,U,heads,rope]
         rope = ttnn.matmul(q_rope, ttnn.transpose(k_rope, -2, -1), compute_kernel_config=a.core_ckc, dtype=ttnn.float32)
         logits = ttnn.add(ttnn.multiply(ttnn.add(nope, rope), c.scaling), mask)
-        assert tuple(logits.shape) == (1, 1, h, K), tuple(logits.shape)
+        assert tuple(logits.shape) == (1, U, h, K), tuple(logits.shape)
         return logits, k_slice
 
     def absorbed_core(self, q, selected, mask):
-        """The same attention without expanding a key or a value. Returns [1,heads,1,v]."""
+        """The same attention without expanding a key or a value. Returns [1,heads,U,v]."""
         a, c, plan, h = self.attention, self.cfg, self.plan, self.heads
-        K = selected.shape[-2]
+        U, K = selected.shape[1], selected.shape[-2]
         logits, k_slice = self.absorbed_logits(q, selected, mask)
-        combined = ttnn.concat([logits, self.sinks], dim=-1)  # [1,1,heads,K+1]
+        combined = ttnn.concat([logits, self._sinks(U)], dim=-1)  # [1,U,heads,K+1]
         probs = ttnn.softmax(_as(combined, a.dtype), dim=-1)
-        probs = ttnn.slice(probs, [0, 0, 0, 0], [1, 1, h, K])  # the sink's share is dropped
-        ctx = ttnn.matmul(probs, k_slice, compute_kernel_config=a.core_ckc)  # [1,1,heads,in]
-        ctx = ttnn.reshape(ctx, [1, h, 1, self.in_slice])
-        out = ttnn.matmul(ctx, self.w_v, compute_kernel_config=a.ckc, dtype=ttnn.float32)  # [1,heads,1,v]
-        out = plan.all_reduce(ttnn.reshape(out, [1, 1, h, c.v_head_dim]), plan.hidden_axis)
-        return ttnn.reshape(_as(out, a.dtype), [1, h, 1, c.v_head_dim])
+        probs = ttnn.slice(probs, [0, 0, 0, 0], [1, U, h, K])  # the sink's share is dropped
+        ctx = ttnn.matmul(probs, k_slice, compute_kernel_config=a.core_ckc)  # [1,U,heads,in]
+        ctx = self._heads_major(ctx)
+        out = ttnn.matmul(ctx, self.w_v, compute_kernel_config=a.ckc, dtype=ttnn.float32)  # [1,heads,U,v]
+        if U == 1:
+            out = plan.all_reduce(ttnn.reshape(out, [1, 1, h, c.v_head_dim]), plan.hidden_axis)
+            return ttnn.reshape(_as(out, a.dtype), [1, h, 1, c.v_head_dim])
+        return _as(plan.all_reduce(out, plan.hidden_axis), a.dtype)
 
     def attend(self, x, q_resid, selected, selection: Selection, step: DecodeStep):
-        """x: [1,1,1,hidden/htp]; selected: [1,1,K,latent] whole on every chip. Returns the sublayer
-        output [1,1,1,hidden/htp], split over the hidden axis."""
+        """x: [1,1,U,hidden/htp]; selected: [1,U,K,latent] whole on every chip. Returns the sublayer
+        output [1,1,U,hidden/htp], split over the hidden axis."""
         a = self.attention
         q, gate = self.query_gate(x, q_resid)
         q = a.queries(q, step.cos, step.sin)
@@ -517,10 +694,10 @@ class TtHy4AttentionDecode(LightweightModule):
 
     # ------------------------------------------------------------------------------------------
     def forward(self, x, step: DecodeStep, picks: Picks | None = None):
-        """One new token through this layer's attention sublayer.
+        """One new token of every user of the step through this layer's attention sublayer.
 
-        x: [1, 1, 1, hidden / htp], the layer's pre-normed input for the token at ``step.position``,
-        split over the hidden axis. Returns [1, 1, 1, hidden / htp].
+        x: [1, 1, U, hidden / htp], row i the layer's pre-normed input for ``step.users[i]``'s token
+        at ``step.positions[i]``, split over the hidden axis. Returns [1, 1, U, hidden / htp].
 
         The layers of a step run bottom-up with the same ``step``. ``picks`` overrides the selection
         (a test hands in a hand-made list; the caller keeps ownership of it): the layer then runs

@@ -346,20 +346,18 @@ def _measure_latency(engine, label, context, users=(0,), profile=True) -> dict:
             for layer in ls:
                 for stage, seconds in timing["layers"][layer].items():
                     total[stage] = total.get(stage, 0.0) + seconds / len(ls)
-            # every user's attention step ends each of its stages with a synchronize
-            inner = {
-                k.split(" / ")[1]: 1e3 * v - count * sync_ms for k, v in total.items() if k.startswith("attention / ")
-            }
+            # the batch's attention step ends each of its stages with a synchronize
+            inner = {k.split(" / ")[1]: 1e3 * v - sync_ms for k, v in total.items() if k.startswith("attention / ")}
             inner = {stage: ms for stage, ms in inner.items() if total[f"attention / {stage}"] > 0}
             ms = {}
             for stage in LAYER_STAGES:
-                syncs = total[f"laps / {stage}"] + (count * (len(inner) + 1) if stage == "attention" else 0)
+                syncs = total[f"laps / {stage}"] + (len(inner) + 1 if stage == "attention" else 0)
                 ms[stage] = 1e3 * total[stage] - syncs * sync_ms
             logger.info(
                 f"MEASURED {label} {count} user(s), context {context}, {kind}, split of a layer (ms, staged, an idle "
                 f"synchronize of {sync_ms:.2f} ms taken off each piece): "
                 + ", ".join(f"{stage} {ms[stage]:.2f}" for stage in LAYER_STAGES)
-                + "; inside attention, summed over the users: "
+                + "; inside attention, the batch in one call: "
                 + ", ".join(f"{stage} {value:.2f}" for stage, value in inner.items())
             )
     return out

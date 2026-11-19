@@ -287,19 +287,19 @@ def _log_profile(label, profiles, users, sync_ms):
                     total[stage] = total.get(stage, 0.0) + seconds
         count = len(profiles) * len(layers)
         mean = {stage: value / count for stage, value in total.items()}
-        inner = {k.split(" / ")[1]: 1e3 * v - users * sync_ms for k, v in mean.items() if k.startswith("attention / ")}
+        inner = {k.split(" / ")[1]: 1e3 * v - sync_ms for k, v in mean.items() if k.startswith("attention / ")}
         inner = {stage: ms for stage, ms in inner.items() if mean[f"attention / {stage}"] > 0}
         ms = {}
         for stage in LAYER_STAGES:
             syncs = mean[f"laps / {stage}"]
-            if stage == "attention":  # every user's step: one synchronize at its start, one per stage it marks
-                syncs += users * (len(inner) + 1)
+            if stage == "attention":  # the batch's step: one synchronize at its start, one per stage it marks
+                syncs += len(inner) + 1
             ms[stage] = 1e3 * mean[stage] - syncs * sync_ms
         logger.info(
             f"MEASURED {label} {users} user(s), {kind}, split of a layer (ms, staged, idle synchronize of "
             f"{sync_ms:.2f} ms taken off each piece): "
             + ", ".join(f"{stage} {ms[stage]:.2f}" for stage in LAYER_STAGES)
-            + "; inside attention, summed over the users: "
+            + "; inside attention, the batch in one call: "
             + ", ".join(f"{stage} {value:.2f}" for stage, value in inner.items())
         )
 

@@ -239,6 +239,7 @@ class TtHy4Indexer(LightweightModule):
         self.hadamard = replicated(frames.hadamard(c.head_dim), (1, 1, c.head_dim, c.head_dim))
 
         self._slot_positions = {}  # slots -> [1, 1, 1, slots] fp32 per chip
+        self._slot_position_rows = {}  # (slots, S) -> the same on S rows, [1, 1, S, slots]
         self._block_masks = {}  # S -> [1, 1, S * heads, S] fp32
 
     # ------------------------------------------------------------------------------------------
@@ -354,6 +355,21 @@ class TtHy4Indexer(LightweightModule):
             )
         return self._slot_positions[slots]
 
+    # The largest number of queries whose repeated slot positions are kept: a decode batch. A prefill
+    # block (thousands of queries) builds its own every time, as before.
+    KEPT_QUERY_ROWS = 32
+
+    def slot_position_rows(self, slots: int, S: int):
+        """slot_positions(slots) on S rows, per chip [1, 1, S, slots] fp32: what a gather of every
+        query's candidates reads the positions from. Kept per (slots, S) for a decode batch."""
+        if S == 1:
+            return self.slot_positions(slots)
+        if S > self.KEPT_QUERY_ROWS:
+            return ttnn.repeat(self.slot_positions(slots), [1, 1, S, 1])
+        if (slots, S) not in self._slot_position_rows:
+            self._slot_position_rows[slots, S] = ttnn.repeat(self.slot_positions(slots), [1, 1, S, 1])
+        return self._slot_position_rows[slots, S]
+
     def query_positions(self, positions):
         """Sequence positions of S queries (ints) -> [1, 1, S, 1] fp32, the same on every chip."""
         positions = torch.as_tensor(positions).reshape(1, 1, -1, 1)
@@ -374,11 +390,16 @@ class TtHy4Indexer(LightweightModule):
 
     def scores(self, q, w, stripes):
         """Every chip scores its own stripe. q: [1,S,heads,head_dim]; w: [1,1,S,heads];
-        stripes: [1,1,slots,head_dim] per chip. Returns [1,1,S,slots] fp32 per chip, unmasked."""
+        stripes: [1,1,slots,head_dim] per chip, one stripe for every query, or [1,S,slots,head_dim],
+        a stripe per query (decode: query s is a user, scored over that user's stripe).
+        Returns [1,1,S,slots] fp32 per chip, unmasked."""
         c = self.cfg
         S, H = q.shape[1], c.num_heads
+        assert stripes.shape[1] in (1, S), f"{stripes.shape[1]} stripes for {S} queries"
         if self.head_sum == "fp32":
             return self._scores_fp32_sum(q, w, stripes)
+        if stripes.shape[1] > 1:
+            return self._scores_per_query_stripe(q, w, stripes)
         q_t = ttnn.transpose(ttnn.reshape(q, [1, 1, S * H, c.head_dim]), -2, -1)  # [1,1,head_dim,S*H]
         per_head = ttnn.matmul(stripes, q_t, compute_kernel_config=self.ckc, dtype=ttnn.float32)
         per_head = ttnn.relu(per_head)  # [1,1,slots,S*H]
@@ -388,10 +409,21 @@ class TtHy4Indexer(LightweightModule):
         scores = ttnn.matmul(per_head, w, compute_kernel_config=self.ckc, dtype=ttnn.float32)  # [1,1,slots,S]
         return ttnn.transpose(scores, -2, -1)
 
+    def _scores_per_query_stripe(self, q, w, stripes):
+        """scores() with ``head_sum="matmul"`` over a stripe per query: both matmuls batched over the
+        queries, [1,S,slots,head_dim] @ [1,S,head_dim,heads] and [1,S,slots,heads] @ [1,S,heads,1]."""
+        c = self.cfg
+        S, H, slots = q.shape[1], c.num_heads, stripes.shape[-2]
+        per_head = ttnn.matmul(stripes, ttnn.transpose(q, -2, -1), compute_kernel_config=self.ckc, dtype=ttnn.float32)
+        per_head = ttnn.relu(per_head)  # [1,S,slots,heads]
+        w = ttnn.reshape(_as(w, ttnn.float32), [1, S, H, 1])
+        scores = ttnn.matmul(per_head, w, compute_kernel_config=self.ckc, dtype=ttnn.float32)  # [1,S,slots,1]
+        return ttnn.reshape(ttnn.transpose(scores, -2, -1), [1, 1, S, slots])
+
     def _scores_fp32_sum(self, q, w, stripes):
         """scores() with the head-weighted sum in elementwise fp32 (``head_sum="fp32"``): the stripe
-        is scored against every query's heads in one batched matmul, [1,S,slots,heads], and the
-        heads are weighted and summed without a second matmul."""
+        (or every query's own stripe) is scored against every query's heads in one batched matmul,
+        [1,S,slots,heads], and the heads are weighted and summed without a second matmul."""
         c = self.cfg
         S, H, slots = q.shape[1], c.num_heads, stripes.shape[-2]
         q_t = ttnn.transpose(q, -2, -1)  # [1,S,head_dim,heads]
@@ -438,9 +470,7 @@ class TtHy4Indexer(LightweightModule):
         c, chips = self.cfg, self.num_chips
         S, slots = q.shape[1], stripes.shape[-2]
         masked = self.masked_scores(q, w, positions, stripes)  # [1,1,S,slots] fp32
-        slot_position = self.slot_positions(slots)
-        if S > 1:
-            slot_position = ttnn.repeat(slot_position, [1, 1, S, 1])
+        slot_position = self.slot_position_rows(slots, S)
 
         # the chip's candidates, as (score, position)
         if slots <= c.topk:
@@ -471,7 +501,8 @@ class TtHy4Indexer(LightweightModule):
         q: [1,S,heads,head_dim] and w: [1,1,S,heads] from forward() (whole on every chip);
         positions: the queries' sequence positions, ints or a [1,1,S,1] fp32 device tensor;
         stripes: [1,1,slots,head_dim] per chip, the index-key cache of this layer, which must
-        already hold the keys of every position up to the last query's.
+        already hold the keys of every position up to the last query's; or [1,S,slots,head_dim],
+        a stripe per query (a decode step of S users, each scored over its own context).
 
         Decode is S = 1. A block of queries is processed in chunks that keep the per-head score
         intermediate under ``max_per_head_elements``.
@@ -483,6 +514,7 @@ class TtHy4Indexer(LightweightModule):
         if S <= chunk:
             return self._select(q, w, positions, stripes)
         H, D = self.cfg.num_heads, self.cfg.head_dim
+        assert stripes.shape[1] == 1, "a stripe per query is for a decode batch, which fits one chunk"
         parts = []
         for start in range(0, S, chunk):
             end = min(start + chunk, S)
@@ -533,9 +565,18 @@ class TtHy4IndexCache:
     """
 
     def __init__(self, indexer_types):
+        self.indexer_types = list(indexer_types)
         self.source = picks_source(indexer_types)
         self._layer = None
         self._picks = None
+        self._users = {}
+
+    def for_user(self, user: int) -> "TtHy4IndexCache":
+        """A cache of its own for one user, for a step that runs its users one after the other: each
+        user's shared layers then find that user's picks. Made on first use and kept."""
+        if user not in self._users:
+            self._users[user] = TtHy4IndexCache(self.indexer_types)
+        return self._users[user]
 
     def is_full(self, layer: int) -> bool:
         return self.source[layer] == layer
@@ -558,3 +599,5 @@ class TtHy4IndexCache:
         if self._picks is not None:
             self._picks.deallocate()
         self._layer = self._picks = None
+        for cache in self._users.values():
+            cache.clear()

@@ -40,12 +40,16 @@ back bit-identical. The new latent arrives as it does in prefill, whole on every
 ``[1, 1, users, width]``.
 
 Reading.
-* ``stripe`` is the storage itself, for the indexer: every chip scores its own rows.
+* ``stripe`` is the storage itself, for the indexer: every chip scores its own rows. ``stripes`` is
+  the same for several users at once, ``[1, U, rows, width]``, the users as a batch dim (a decode
+  step of U users scores each over its own stripe in one matmul).
 * ``slot_position`` (per chip ``[1, 1, 1, slots]`` fp32, the position each slot holds) and
   ``filled`` say which slots hold a position below a context length, on the device.
 * ``locate`` turns selected positions (the indexer's merged top-k, ``[1, 1, S, K]`` for S queries,
   the same on every chip) into the rows this chip holds, and ``gather`` reads those rows: every
   chip returns ``K`` rows per query plus a 0/1 ``mine`` mask, 1 on exactly one chip per position.
+  The queries may belong to one user or to a user each (a row offset per query), and one
+  ``gather`` reads the rows of all of them.
   Sparse attention attends per chip over the rows flagged 1 and merges the partial outputs.
   ``gather`` is ttnn.embedding with the stripe as its table, and that op wants a row-major bf16
   table: given the TILE storage it first untilizes ALL of it (users x slots rows, to bf16) into a
@@ -233,8 +237,10 @@ def locate_rows(ops, positions, chip_id, layout: BlockCyclicLayout, row_offset: 
     """kv_layout's chip and slot of ``positions``, in fp32 elementwise ops: (rows, mine).
 
     ``mine`` is 1 where ``chip_id`` owns the position; ``rows`` is its slot there (plus
-    ``row_offset``) and ``row_offset`` alone elsewhere. ``ops`` supplies floor, multiply, subtract,
-    add and eq: ttnn on the device, and the host test runs these same lines on torch fp32 tensors.
+    ``row_offset``) and ``row_offset`` alone elsewhere. ``row_offset`` is a number, or a tensor that
+    broadcasts against ``positions`` (one offset per query row). ``ops`` supplies floor, multiply,
+    subtract, add and eq: ttnn on the device, and the host test runs these same lines on torch fp32
+    tensors.
     Exact while the block and the chip count are powers of two (the divisions are exact scalings)
     and positions and rows stay below 2**24 (every intermediate is an integer fp32 holds).
     """
@@ -247,7 +253,9 @@ def locate_rows(ops, positions, chip_id, layout: BlockCyclicLayout, row_offset: 
     # slot = round * block + position % block
     slot = ops.add(ops.subtract(positions, ops.multiply(blocks, float(block))), ops.multiply(rounds, float(block)))
     rows = ops.multiply(slot, mine)
-    if row_offset:
+    if not isinstance(row_offset, (int, float)):
+        rows = ops.add(rows, row_offset)  # one offset per query row, [.., S, 1]
+    elif row_offset:
         rows = ops.add(rows, float(row_offset))
     return rows, mine
 
@@ -284,6 +292,7 @@ class TtHy4KvCache:
         self.slot_position = self._per_chip(slot_position.float().reshape(num_chips, 1, 1, 1, cfg.slots), ttnn.float32)
         self.chip_id = self._per_chip(chips.float().reshape(num_chips, 1, 1, 1, 1), ttnn.float32)
         self._token_memory_configs = {}
+        self._row_offsets = {}  # users -> [1, 1, U, 1] fp32, the first storage row of each user
 
     # ----------------------------------------------------------------------------------------
     # storage
@@ -322,6 +331,9 @@ class TtHy4KvCache:
             storages.clear()
         self.slot_position.deallocate(True)
         self.chip_id.deallocate(True)
+        for tensor in self._row_offsets.values():
+            tensor.deallocate(True)
+        self._row_offsets.clear()
 
     # ----------------------------------------------------------------------------------------
     # write: prefill
@@ -469,6 +481,31 @@ class TtHy4KvCache:
         rows = self.cfg.slots if length is None else self.layout.slots(length)
         return ttnn.slice(storage, [users[0], 0, 0, 0], [users[1], 1, rows, self.cfg.width(kind)])
 
+    def stripes(self, layer: int, kind: str, users, length: int | None = None):
+        """The stripes of several users as the rows of one tensor: per chip [1, U, rows, width] in the
+        cache dtype, entry ``i`` being ``users[i]``'s stripe cut to the ``layout.slots(length)`` rows
+        a context of ``length`` positions can reach (all of them when ``length`` is None).
+
+        Every user of the cache in order at full length is the storage itself under another shape
+        (a view: do not deallocate it); a run of consecutive users is one slice; anything else is a
+        slice per user and a concat. One user is ``stripe(layer, kind, user, length)``.
+        """
+        users = tuple(users)
+        if len(users) == 1:
+            return self.stripe(layer, kind, user=users[0], length=length)
+        storage = self._storage(layer, kind)
+        width = self.cfg.width(kind)
+        rows = self.cfg.slots if length is None else self.layout.slots(length)
+        assert all(0 <= u < self.cfg.max_users for u in users), f"users {users} of {self.cfg.max_users}"
+        if users == tuple(range(users[0], users[0] + len(users))):
+            if len(users) == self.cfg.max_users and rows == self.cfg.slots:
+                cut = storage
+            else:
+                cut = ttnn.slice(storage, [users[0], 0, 0, 0], [users[0] + len(users), 1, rows, width])
+        else:
+            cut = ttnn.concat([ttnn.slice(storage, [u, 0, 0, 0], [u + 1, 1, rows, width]) for u in users], dim=0)
+        return ttnn.reshape(cut, [1, len(users), rows, width])
+
     def filled(self, lengths):
         """Which slots hold a position below a context length: fp32 0/1, per chip.
 
@@ -487,22 +524,41 @@ class TtHy4KvCache:
             )
         return ttnn.lt(self.slot_position, lengths)
 
-    def locate(self, positions, user: int = 0):
+    def row_offsets(self, users):
+        """[1, 1, U, 1] fp32, the same on every chip: the first storage row of each of ``users``
+        (``user * slots``), which ``locate`` adds to a slot. Built once per set of users."""
+        users = tuple(int(u) for u in users)
+        if users not in self._row_offsets:
+            assert all(0 <= u < self.cfg.max_users for u in users), f"users {users} of {self.cfg.max_users}"
+            offsets = torch.tensor([u * self.cfg.slots for u in users], dtype=torch.float32).reshape(1, 1, -1, 1)
+            self._row_offsets[users] = ttnn.from_torch(
+                offsets, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.mesh_device
+            )
+        return self._row_offsets[users]
+
+    def locate(self, positions, user=0):
         """Selected positions -> where this chip holds them.
 
         positions: fp32 [1, 1, S, K], the same on every chip: K picks for each of S queries (the
-        merged top-k of the indexer; S = 1 at decode). Every entry must be a position inside the
-        cache's capacity, also the entries the indexer flags as not valid.
-        Returns (rows, mine): ``rows`` uint32 row major [S, K], the storage row of ``user`` each
-        position has on this chip, and ``mine`` fp32 0/1 [1, 1, S, K], 1 on the one chip that owns
-        the position. Where ``mine`` is 0 ``rows`` points at the user's slot 0, so ``gather`` stays in
-        range and the caller masks the row. One result serves every layer that shares the selection.
+        merged top-k of the indexer; at decode one query per user of the step). Every entry must be
+        a position inside the cache's capacity, also the entries the indexer flags as not valid.
+        ``user``: the user every query belongs to, or one user per query (a sequence of S).
+        Returns (rows, mine): ``rows`` uint32 row major [S, K], the storage row of the query's user
+        each position has on this chip, and ``mine`` fp32 0/1 [1, 1, S, K], 1 on the one chip that
+        owns the position. Where ``mine`` is 0 ``rows`` points at the user's slot 0, so ``gather``
+        stays in range and the caller masks the row. One result serves every layer that shares the
+        selection.
 
         The arithmetic is locate_rows: kv_layout's, exact in fp32.
         """
-        assert 0 <= user < self.cfg.max_users, f"user {user} of {self.cfg.max_users}"
         assert tuple(positions.shape)[:2] == (1, 1), f"positions: got {tuple(positions.shape)}"
-        rows, mine = locate_rows(ttnn, positions, self.chip_id, self.layout, user * self.cfg.slots)
+        if isinstance(user, int):
+            assert 0 <= user < self.cfg.max_users, f"user {user} of {self.cfg.max_users}"
+            offset = user * self.cfg.slots
+        else:
+            assert len(user) == positions.shape[-2], f"{len(user)} users for {positions.shape[-2]} queries"
+            offset = self.row_offsets(user)
+        rows, mine = locate_rows(ttnn, positions, self.chip_id, self.layout, offset)
         rows = ttnn.typecast(rows, ttnn.uint32)
         rows = ttnn.reshape(ttnn.to_layout(rows, ttnn.ROW_MAJOR_LAYOUT), [positions.shape[-2], positions.shape[-1]])
         return rows, mine

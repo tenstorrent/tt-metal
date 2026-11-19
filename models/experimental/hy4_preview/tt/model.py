@@ -17,10 +17,10 @@ One decode step, for a batch of users (one new token each), composes the modules
     4 streams             ihc_expand                        [1, 1, U, 4 * hidden/4]
     per layer             TtHy4DecoderLayer                 iHC pre / post, both norms, dense FFN or MoE:
                                                             all users in one call
-      its attention       TtHy4AttentionDecode              new token's rows appended to the cache,
+      its attention       TtHy4AttentionDecode              new tokens' rows appended to the cache,
                                                             top-2048 selection (full layers) or the
                                                             full layer's picks (shared layers), row
-                                                            gather, attention: ONE USER PER CALL
+                                                            gather, attention: all users in one call
     head readout          TtIHCHead                         [1, 1, U, hidden/4]
     final norm, LM head   TtHy4LMHead                       [1, 1, U, vocab/32] per chip, fp32
     next token            TtHy4LMHead.greedy / top_k        on the device; ttnn.sampling is not used
@@ -31,34 +31,37 @@ step 0 is ``decode_step([ids[N - 1]], [N - 1])``. It rewrites row N - 1 of every
 own values, attends over positions [0, N - 1] and predicts token N; step j feeds token N - 1 + j.
 The caller owns every user's position: the caches keep no length.
 
-Users are rows. Everything outside attention takes the users as the rows of one tensor, which is
-how the modules were built (T tokens down the tile rows). The attention sublayer does not:
-TtHy4AttentionDecode takes one user's token, one user's stripes and one position per call, so a
-layer slices each user's row out, runs the users one after the other and concatenates the
-outputs. That loop is the gap between this model and the target (8 users x 1M context at 75
-tokens per second per user is one step of the whole batch in 13.3 ms, 0.17 ms per layer): it
-needs the indexer's score over a users batch dim, cache.locate with a row offset per user, the
-row collect on [1, U, 2048, 576] and the attention core with users on the batch dim
-(tt/attention_decode.py lists the same). Each user has its own TtHy4IndexCache, because a shared
-layer must find its own user's picks. Rows of a batch are not bit-identical: two users with the
+Users are rows. Every module takes the users as the rows of one tensor, which is how they were
+built (T tokens down the tile rows), and so does the attention sublayer: one DecodeStep carries
+every user's position, TtHy4AttentionDecode appends, selects, gathers and attends for all of them
+in one call (the indexer's score over a users batch dim, cache.locate with a row offset per user,
+the row collect on [1, U, 2048, 576], the attention core with the users on the batch dim), and
+one TtHy4IndexCache holds a full layer's picks with a row per user. ``decode_step`` can still run
+attention one user at a time (``users_one_by_one``), which is how it ran before; the two give the
+same step bit for bit (tests/test_model_batch_vs_loop.py: every recorded stage of six layers and
+the logits, eight users at two context lengths). The "What a step costs today" numbers below were
+measured with attention looping over the users; tests/test_bench_decode.py is the current
+measurement (8 users x 1M: 1.82 s for a step of 78 layers against 6.81 s, a shared layer 18 ms
+against 70, a full layer 37 against 134). Rows of a batch are not bit-identical: two users with the
 same prompt at the same position come out one fp32 unit apart in the streams within a step or
 two (first seen after an iHC post-mix), and since the MoE router is a discrete choice that can
 end in a different expert pick and logits a few tenths apart (measured; the next token was the
 same on every step checked).
 
 What still goes through the host on every token, each with what would replace it:
-    begin_decode_step, per user     cos / sin of the position (2 uploads), the cache's append indices
-                                    (a host table and an upload), the query position (an upload).
+    begin_decode_step, per step     cos / sin of the positions (2 uploads, a row per user), the
+                                    cache's append indices (a host table and an upload), the query
+                                    positions (an upload).
                                     On the device: position x inverse frequencies and ttnn.cos / sin,
                                     kv_cache.locate_rows on a position tensor, a counter. See
                                     tt/attention_decode.py.
     the token id                    none when the token is the device's own (``greedy`` output fed to
                                     ``decode_step``: TtHy4Embedding.table_rows). A token id handed in
                                     from the host (the first step, a forced token) is one upload.
-    the users loop                  Python, U iterations per layer (above).
-    the context length              a host int per user; the selection's shapes follow it (a new
-                                    program every 4096 positions). A traced step has to score the
-                                    whole stripe.
+    the context length              a host int per user; the selection's shapes follow the longest
+                                    of the step (a new program every 4096 positions). A traced step
+                                    has to score the whole stripe (TtHy4AttentionDecode
+                                    ``score_whole_stripe``).
 Nothing is read back to the host inside a step unless ``record`` or ``profile`` is given.
 
 Weights. A layer's tensors are read from the checkpoint and converted inside the modules'
@@ -485,14 +488,17 @@ def build_layer(
     ckpt: Checkpoint,
     cache: TtHy4KvCache,
     layer: int,
-    index_caches: list,
+    index_cache,
     weights: WeightCache | None = None,
     weight_dtype=ttnn.bfloat8_b,
     expert_dtype=None,
     core: str = "absorb",
     head_sum: str = "fp32",
 ):
-    """(TtHy4AttentionDecode, TtHy4DecoderLayer) of one layer, from the checkpoint or the weight cache."""
+    """(TtHy4AttentionDecode, TtHy4DecoderLayer) of one layer, from the checkpoint or the weight cache.
+    ``index_cache`` is the model's TtHy4IndexCache (a list of them is taken as its first entry)."""
+    if isinstance(index_cache, (list, tuple)):
+        index_cache = index_cache[0]
     d = cfg.decoder
     dense = d.is_dense(layer)
     with _group(weights, layer_group(layer)) as cached:
@@ -501,14 +507,14 @@ def build_layer(
         indexer = None
         if cfg.is_full(layer):
             indexer = TtHy4Indexer(plan, cfg.indexer, ckpt.indexer(layer), layout=cache.layout, head_sum=head_sum)
-        decode = TtHy4AttentionDecode(plan, attention, cache, layer, index_caches[0], indexer, core=core)
+        decode = TtHy4AttentionDecode(plan, attention, cache, layer, index_cache, indexer, core=core)
         decoder_layer = TtHy4DecoderLayer(
             plan,
             d,
             tensors,
             dense=dense,
             weight_dtype=weight_dtype,
-            attention=_UsersAttention(decode, index_caches),
+            attention=_UsersAttention(decode),
             expert_dtype=expert_dtype,
         )
         del tensors
@@ -543,7 +549,7 @@ def build_weight_cache(
     cache = TtHy4KvCache(
         plan.mesh_device, KvCacheConfig(num_layers=cfg.num_layers, indexer_layers=full, max_context=4096), layers=layers
     )
-    index_caches = [TtHy4IndexCache(list(cfg.indexer_types))]
+    index_cache = TtHy4IndexCache(list(cfg.indexer_types))
     report = {}
 
     def allocated_gb():
@@ -571,28 +577,51 @@ def build_weight_cache(
         for layer in layers:
             build(
                 layer_group(layer),
-                lambda: build_layer(plan, cfg, ckpt, cache, layer, index_caches, weights, weight_dtype, expert_dtype),
+                lambda: build_layer(plan, cfg, ckpt, cache, layer, index_cache, weights, weight_dtype, expert_dtype),
             )
     finally:
         cache.deallocate()
     return report
 
 
-class _UsersAttention:
-    """The attention callable of a decoder layer in decode: rows are users, each run as its own step."""
+class UsersOneByOne(list):
+    """Single-user DecodeSteps, one per row of a layer's input: handed to a layer as ``steps``, its
+    attention runs the users one after the other instead of as a batch."""
 
-    def __init__(self, decode: TtHy4AttentionDecode, index_caches: list):
+
+class _UsersAttention:
+    """The attention callable of a decoder layer in decode: the rows of ``x`` are the users of the
+    step, all taken by one TtHy4AttentionDecode call. ``steps`` is the batch's DecodeStep.
+
+    ``steps`` may also be a UsersOneByOne list of single-user DecodeSteps, one per row: the users
+    then run one after the other, each over an index cache of its own, which is how attention ran
+    before it took a batch. That form is kept as the reference a batch is compared with
+    (TtHy4Model.decode_step ``users_one_by_one``); it costs a sublayer per user. A plain list is
+    refused, so that code written for the loop does not run it without saying so."""
+
+    def __init__(self, decode: TtHy4AttentionDecode):
         self.decode = decode
-        self.index_caches = index_caches
 
     def __call__(self, x, steps):
+        if not isinstance(steps, UsersOneByOne):
+            assert not isinstance(steps, (list, tuple)), (
+                "attention takes the users of a step as rows: pass the batch's DecodeStep "
+                "(begin_decode_step(plan, cache, cfg, positions, user=users)), or UsersOneByOne(steps) to run "
+                "single-user steps one after the other"
+            )
+            assert x.shape[-2] == steps.num_users, f"{x.shape[-2]} rows for {steps.num_users} users"
+            return self.decode(x, steps)
         rows, width = x.shape[-2], x.shape[-1]
         assert rows == len(steps), f"{rows} rows for {len(steps)} steps"
+        batch_cache = self.decode.index_cache
         outs = []
-        for row, step in enumerate(steps):
-            xu = x if rows == 1 else ttnn.slice(x, [0, 0, row, 0], [1, 1, row + 1, width])
-            self.decode.index_cache = self.index_caches[step.user]
-            outs.append(self.decode(xu, step))
+        try:
+            for row, step in enumerate(steps):
+                xu = x if rows == 1 else ttnn.slice(x, [0, 0, row, 0], [1, 1, row + 1, width])
+                self.decode.index_cache = batch_cache.for_user(step.user)
+                outs.append(self.decode(xu, step))
+        finally:
+            self.decode.index_cache = batch_cache
         return outs[0] if rows == 1 else ttnn.concat(outs, dim=2)
 
 
@@ -628,7 +657,8 @@ class TtHy4Model(LightweightModule):
         assert all(layer in cache.latent for layer in range(cfg.num_layers)), "the cache does not hold every layer"
         self.weights = weights = weight_cache_for(plan, weight_cache, weight_dtype, expert_dtype)
         self.seconds = {"layers": []}
-        self.index_caches = [TtHy4IndexCache(list(cfg.indexer_types)) for _ in range(cache.cfg.max_users)]
+        # one for the batch: a full layer's picks hold a row per user of the step
+        self.index_cache = TtHy4IndexCache(list(cfg.indexer_types))
 
         t0 = time.perf_counter()
         self.embedding, self.hc_head, self.lm_head = build_head(plan, cfg, ckpt, weights)
@@ -639,7 +669,7 @@ class TtHy4Model(LightweightModule):
         for layer in range(cfg.num_layers):
             t0 = time.perf_counter()
             decode, decoder_layer = build_layer(
-                plan, cfg, ckpt, cache, layer, self.index_caches, weights, weight_dtype, expert_dtype, core, head_sum
+                plan, cfg, ckpt, cache, layer, self.index_cache, weights, weight_dtype, expert_dtype, core, head_sum
             )
             self.decodes.append(decode)
             self.layers.append(decoder_layer)
@@ -691,6 +721,7 @@ class TtHy4Model(LightweightModule):
         record: list | None = None,
         profile: dict | None = None,
         layer_inputs: list | None = None,
+        users_one_by_one: bool = False,
     ):
         """One new token for each of ``users`` (default: every user of the cache).
 
@@ -703,7 +734,7 @@ class TtHy4Model(LightweightModule):
         ([U, ...]) and, on a full layer, ``picks``: per user (positions int64 [K], valid bool [K]).
         ``profile``, a dict, receives the wall times: "layers" (one dict per layer: LAYER_STAGES,
         "laps / <stage>" for the synchronizes each includes, and "attention / <stage>" for the
-        tt/attention_decode.py STAGES inside the attention time, summed over the users, each of
+        tt/attention_decode.py STAGES inside the attention time, for the batch, each of
         which ends in a synchronize too), "embedding", "head". Both add synchronizes and host
         readbacks that a plain step has none of; ``layer_times`` is the measurement without them.
 
@@ -712,6 +743,10 @@ class TtHy4Model(LightweightModule):
         the output of the layer below. The step still appends the rows and makes the selections in
         order, so with ``record`` every layer's own error shows on the reference's input, free of
         what the layers below it did. The head is applied to the last layer's output.
+
+        ``users_one_by_one`` runs the attention sublayer once per user, as it ran before it took
+        the users as rows (everything else is the same step): the reference a batch is compared
+        with, at the cost of a sublayer per user.
         """
         cache, plan, n = self.cache, self.plan, self.cfg.decoder.ihc.n
         assert record is None or profile is None, "record and profile do not combine: a timed layer keeps nothing"
@@ -732,23 +767,30 @@ class TtHy4Model(LightweightModule):
             profile["embedding"] = time.perf_counter() - t0
             profile["layers"] = []
         attention_cfg = self.cfg.decoder.attention
-        steps = [
-            begin_decode_step(plan, cache, attention_cfg, int(position), user=user, profile=profile is not None)
-            for user, position in zip(users, positions)
-        ]
+        if users_one_by_one:
+            steps = UsersOneByOne(
+                begin_decode_step(plan, cache, attention_cfg, int(position), user=user, profile=profile is not None)
+                for user, position in zip(users, positions)
+            )
+            step = steps
+        else:
+            step = begin_decode_step(
+                plan, cache, attention_cfg, [int(p) for p in positions], user=users, profile=profile is not None
+            )
+            steps = [step]
         assert layer_inputs is None or len(layer_inputs) == len(self.layers), "one input per layer"
         for index, layer in enumerate(self.layers):
             rec = None if record is None else {}
             if layer_inputs is not None:
                 streams = streams_to_device(plan, layer_inputs[index])
             if profile is None:
-                streams = layer(streams, record=rec, steps=steps)
+                streams = layer(streams, record=rec, steps=step)
             else:
-                before = [dict(step.seconds) for step in steps]
+                before = [dict(one.seconds) for one in steps]
                 seconds = {}
-                streams = self._timed_layer(layer, streams, steps, seconds)
-                for step, old in zip(steps, before):
-                    for stage, total in step.seconds.items():
+                streams = self._timed_layer(layer, streams, step, seconds)
+                for one, old in zip(steps, before):
+                    for stage, total in one.seconds.items():
                         name = f"attention / {stage}"
                         seconds[name] = seconds.get(name, 0.0) + total - old.get(stage, 0.0)
                 profile["layers"].append(seconds)
@@ -761,10 +803,12 @@ class TtHy4Model(LightweightModule):
                         host[key] = hidden_to_torch(plan, rec[key])
                 if self.cfg.is_full(index):
                     indexer = self.decodes[index].indexer
-                    host["picks"] = []
-                    for step in steps:
-                        picked, valid = indexer.picked(self.index_caches[step.user].picks(index))
-                        host["picks"].append((picked[0], valid[0]))
+                    if users_one_by_one:
+                        each = [indexer.picked(self.index_cache.for_user(user).picks(index)) for user in users]
+                        host["picks"] = [(picked[0], valid[0]) for picked, valid in each]
+                    else:
+                        picked, valid = indexer.picked(self.index_cache.picks(index))
+                        host["picks"] = [(picked[row], valid[row]) for row in range(len(users))]
                 record.append(host)
 
         t0 = time.perf_counter()
@@ -775,8 +819,8 @@ class TtHy4Model(LightweightModule):
         if profile is not None:
             self._sync()
             profile["head"] = time.perf_counter() - t0
-        for step in steps:
-            step.end()
+        for one in steps:
+            one.end()
         return logits
 
     def layer_times(self, tokens, positions, users=None, repeats: int = 4) -> dict:
@@ -801,13 +845,12 @@ class TtHy4Model(LightweightModule):
         out = {"layers": []}
         streams, out["embedding"] = timed(lambda: ihc_expand(self.embedding(self.embedding.host_table_rows(tokens)), n))
         attention_cfg = self.cfg.decoder.attention
-        steps = [begin_decode_step(plan, cache, attention_cfg, int(p), user=u) for u, p in zip(users, positions)]
+        step = begin_decode_step(plan, cache, attention_cfg, [int(p) for p in positions], user=users)
         for layer in self.layers:
-            streams, seconds = timed(lambda: layer(streams, steps=steps))
+            streams, seconds = timed(lambda: layer(streams, steps=step))
             out["layers"].append(seconds)
         _, out["head"] = timed(lambda: self.greedy(self.lm_head(self.hc_head(streams))))
-        for step in steps:
-            step.end()
+        step.end()
         return out
 
     def greedy(self, logits):
