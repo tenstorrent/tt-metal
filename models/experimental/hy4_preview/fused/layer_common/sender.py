@@ -72,11 +72,29 @@ class Sender:
     ``served``: the address of a second persistent, host-zeroed L1 word on the sender core, or None. With it the
     sender adds ``1 << k`` to that word (an atomic on itself) once op k is served: every packet handed to the
     routers and every NoC write out of the op's staging acknowledged, so the staging may be reused for another op.
-    The reader takes the bits it has seen off the word again."""
+    The reader takes the bits it has seen off the word again.
+
+    ``parse_page``: an L1 address on the sender core with room for PARSE_PAGE_BYTES. The kernel is then built
+    parse-only (HY4_COLLECTIVE_PARSE_ONLY): it reads its argument table as the real build does, writes what it
+    parsed to that page and returns without opening a fabric connection or sending anything; ``parsed`` (set by
+    finish) is what the page must hold. The rung every change of the sender's argument layout gets on the board."""
+
+    PARSE_PAGE_BYTES = 4096
+    PARSE_MAGIC, PARSE_END = 0x50415253, 0x454E4421
 
     def __init__(
-        self, mesh_device, coord, sender_core, ready_address, wait_limit=cl.DEFAULT_WAIT_LIMIT, link=0, served=None
+        self,
+        mesh_device,
+        coord,
+        sender_core,
+        ready_address,
+        wait_limit=cl.DEFAULT_WAIT_LIMIT,
+        link=0,
+        served=None,
+        parse_page=None,
     ):
+        self.parse_page = None if parse_page is None else int(parse_page)
+        self.parsed = None
         self.mesh_device, self.coord, self.sender_core = mesh_device, tuple(coord), tuple(sender_core)
         self.ready_address, self.wait_limit, self.link = int(ready_address), int(wait_limit), link
         self.served = None if served is None else int(served)
@@ -99,7 +117,7 @@ class Sender:
         mesh = self.mesh_device
         node = lambda coord: mesh.get_fabric_node_id(ttnn.MeshCoordinate(*coord))
         src = node(self.coord)
-        directions, connection_nodes, route_keys, route_table, op_table = [], [], [], [], []
+        directions, connection_nodes, route_keys, route_table, op_table, parsed_ops = [], [], [], [], [], []
         for staging, nbytes, chunk, landing_core, slot, counter, routes, own in self.ops:
             route_ids = []
             for towards, kind, dst, hops in routes:
@@ -117,18 +135,32 @@ class Sender:
             # parity stride 0 and the counter as the control block: the kernel's parity is always 0 here
             op_table += [staging, nbytes, chunk, landing.x | (landing.y << 16), slot, 0, counter]
             op_table += [len(route_ids) | (0 if own else OP_NO_OWN_SLOT)] + route_ids
+            parsed_ops += [staging, nbytes, chunk, landing.x | (landing.y << 16), slot, 0, counter, len(route_ids), int(own)]
+            parsed_ops += route_ids
         num_routes = len(route_keys)
         assert num_routes <= cl.PACKET_HEADERS_PER_RISC, f"{num_routes} routes, {cl.PACKET_HEADERS_PER_RISC} packet headers"
         head = [self.ready_address | READY_IS_ADDRESS, len(self.ops), len(connection_nodes), num_routes]
         if self.served is not None:
             head[0] |= READY_HAS_SERVED
             head.append(self.served)
+        self.parsed = (
+            [self.PARSE_MAGIC, self.ready_address | READY_IS_ADDRESS, int(self.served is not None), self.served or 0]
+            + [len(self.ops), len(connection_nodes), num_routes]
+            + route_table
+            + parsed_ops
+            + [len(head) + len(route_table) + len(op_table), self.PARSE_END]
+        )
+        assert 4 * len(self.parsed) <= self.PARSE_PAGE_BYTES
+        parse_defines = []
+        if self.parse_page is not None:
+            parse_defines = [("HY4_COLLECTIVE_PARSE_ONLY", "1"), ("HY4_COLLECTIVE_PARSE_PAGE", f"{self.parse_page}u")]
         kernel = ttnn.KernelDescriptor(
             kernel_source=f"{cl.KERNELS}/collective_sender.cpp",
             core_ranges=cl.core_set([self.sender_core]),
             compile_time_args=[num_routes],
             # (with connections ttnn.setup_routing_plane_connection adds the fabric's defines itself)
             defines=cl.kernel_defines(self.wait_limit, False)
+            + parse_defines
             + ([] if connection_nodes else [tuple(d) for d in ttnn.get_fabric_kernel_defines("Linear")]),
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
             compiler_include_paths=[str(cl.KERNEL_DIR)],

@@ -8,6 +8,8 @@ landings as ranges of one arena tensor (Transport(arena=...)), the two things pr
 builds on.
 
     HY4_MOCK=1 run_in_ktree.sh mk8a_served_mock <this file> -k galaxy
+    TT_METAL_OPERATION_TIMEOUT_SECONDS=15 run_in_ktree.sh mk8a_parse_pair_row <this file> -x -k "parse and pair_row"
+    (the PARSE-ONLY rung, before any build of a changed sender sends on those chips: test_parse)
     TT_METAL_OPERATION_TIMEOUT_SECONDS=15 run_in_ktree.sh mk8a_served_solo <this file> -x -k solo
     ... -k pair_row, -k pair_col, -k galaxy   (each multi-chip rung after a note to the lead)
 
@@ -126,3 +128,57 @@ def test_served(mesh_device, rung):
         assert diff == 0, f"{rung}: F is not the sum of the partials"
         assert served == want, f"{rung}: served words {served}"
         t.reset()
+
+
+PARSE_OFFSET = 196_608  # on the sender core, behind the staging
+
+
+@galaxy
+@pytest.mark.parametrize("rung", list(RUNGS), ids=list(RUNGS))
+def test_parse(mesh_device, rung):
+    """The sender's argument table as the kernel reads it, on the chips of the rung, with NO fabric connection opened
+    and nothing sent (collective_sender.cpp HY4_COLLECTIVE_PARSE_ONLY): every chip's sender writes what it parsed
+    (head arguments, served word, routes, ops, where the fabric arguments start) to a page, and the page must equal
+    the table the host built. The other kernels of the transport's program run into their bounded waits (nothing
+    arrives), which is expected; the words are zeroed afterwards."""
+    if tp.is_mock() and RUNGS[rung] is not None and not os.environ.get("HY4_XFER_MOCK_ALL"):
+        pytest.skip("the mock runs whole-mesh programs only")
+    topo = tp.Topology(tuple(mesh_device.shape), (0, 0), RUNGS[rung])
+    arena = tp.core_buffer(mesh_device, tp.grid_set(mesh_device), ARENA, ttnn.uint32)
+    base = tp.address(arena)
+    t = tp.Transport(
+        mesh_device, topo, HUB, SENDER, REDUCE, PAYLOAD, wait_limit=2_000_000,
+        arena=(arena, {"staging": 0, "landing1": 0, "landing2": 98304}), x_address=base, served_word=SERVED_WORD,
+        parse_page=base + PARSE_OFFSET,
+    )
+    source = tp.core_buffer(mesh_device, [HUB], PAYLOAD)
+    partial = tp.core_buffer(mesh_device, [HUB], PAYLOAD)
+    f = tp.core_buffer(mesh_device, site_set(), PAYLOAD // 16, width=PAYLOAD // 32)
+    sites = site_cores()
+    targets = [sites[4 * k : 4 * k + 4] for k in range(len(REDUCE))]
+    io, desc = t.xfer_program(source, partial, targets, tp.address(f))
+    io = [tensor for tensor in io if tensor is not None]
+    if tp.is_mock():
+        ttnn.experimental.prepare_generic_op(io, desc)
+        return
+    ttnn.generic_op(io, desc)
+    ttnn.synchronize_device(mesh_device)
+    sender_index = SENDER[1] * t.grid[0] + SENDER[0]
+    wrong = []
+    for c in topo.chips:
+        want = t.parsed[c]
+        image = ttnn.to_torch(ttnn.get_device_tensors(arena)[topo.chip(c)]).to(torch.int64) & 0xFFFFFFFF
+        page = image.reshape(t.grid[0] * t.grid[1], -1)[sender_index][PARSE_OFFSET // 4 : PARSE_OFFSET // 4 + len(want)].tolist()
+        same = page == want
+        logger.info(
+            f"HY4_MK8A parse {rung} chip {c}: {len(want)} words, {'equal to the host table' if same else 'DIFFERENT'}; "
+            f"ops {want[4]}, connections {want[5]}, routes {want[6]}, fabric arguments from index {want[-2]}; "
+            f"page {[hex(v) for v in page]}"
+        )
+        if not same:
+            wrong.append((c, [(i, hex(a), hex(b)) for i, (a, b) in enumerate(zip(page, want)) if a != b][:8]))
+    served = {c: int(t.core_words(t.read_words()[c], SENDER)[SERVED_WORD]) for c in topo.chips}
+    logger.info(f"HY4_MK8A parse {rung}: served words {served} (nothing was sent: 0 expected)")
+    t.reset()
+    assert not wrong, f"{rung}: the sender parsed its table differently: {wrong}"
+    assert not any(served.values()), f"{rung}: served words {served}"

@@ -181,6 +181,7 @@ class Transport:
         arena=None,
         x_address=None,
         served_word=None,
+        parse_page=None,
     ):
         """arena: (tensor, {"staging": offset, "landing1": offset, "landing2": offset}): the staging and the two
         landings are ranges of that L1 tensor (one over the whole worker grid, so that each core uses its copy for
@@ -189,6 +190,9 @@ class Transport:
         the caller's own tensor) instead of a tensor. served_word: the index of a transport word the chip's sender
         reports its served ops in (Sender(served=...); bit k = op k), or None: the sender as it always was."""
         self.served_word = served_word
+        # parse_page: an L1 address on the sender core: the senders are built parse-only (Sender(parse_page=...)) and
+        # send nothing; parsed[coord] is what each chip's page must hold after a run
+        self.parse_page, self.parsed = parse_page, {}
         self.mesh_device, self.topo = mesh_device, topology
         self.hub_core = tuple(hub_core)
         self._sender = {False: tuple(sender_core), True: tuple(root_sender_core or sender_core)}
@@ -299,13 +303,16 @@ class Transport:
         coord = tuple(coord)
         served = None if self.served_word is None else self.word_address(self.served_word)
         sender = Sender(
-            self.mesh_device, coord, self.sender_core(coord), self.word_address(W_READY), self.wait_limit, served=served
+            self.mesh_device, coord, self.sender_core(coord), self.word_address(W_READY), self.wait_limit, served=served,
+            parse_page=self.parse_page,
         )
         if coord == self.topo.root:
             self.broadcast_op(sender)
         else:
             self.reduce_ops(sender, coord)
-        return sender.finish(desc)
+        index = sender.finish(desc)
+        self.parsed[coord] = sender.parsed
+        return index
 
     def broadcast_op(self, sender):
         """The root's broadcast as the FIRST op of a caller's Sender (a program whose sender has further ops)."""

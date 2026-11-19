@@ -46,6 +46,16 @@
 
 #include "collective.hpp"
 
+// HY4_COLLECTIVE_PARSE_ONLY (with HY4_COLLECTIVE_PARSE_PAGE, an L1 address on this core): the sender reads its whole
+// argument table exactly as the real build does (head arguments, served word, every route, every op), writes what
+// it parsed to that page and returns WITHOUT opening a fabric connection and without sending. The host compares the
+// page with the table it built (fused/layer_common/sender.py Sender(parse_page=...), Sender.parsed). Every change of
+// this kernel's argument layout is run this way on the board before a build that sends: a mis-parsed route with
+// connections open does not recover by the operation timeout.
+// Page (uint32): 0x50415253, ready word (bit 30 stripped), has served word, served word address, ops, connections,
+// routes; 4 words per route; per op: staging, bytes, chunk, landing x | y << 16, slot, parity stride, control words,
+// routes, own slot, then its route indices; the index of the first fabric argument; 0x454E4421.
+
 #if !defined(FABRIC_2D)
 #error "the collective sender routes by chip id and by 2D multicast walks: it needs a 2D fabric"
 #endif
@@ -112,6 +122,42 @@ void kernel_main() {
         arg += op.num_routes;
     }
 
+#ifdef HY4_COLLECTIVE_PARSE_ONLY
+    {
+        volatile tt_l1_ptr uint32_t* page = hy4_collective::word(HY4_COLLECTIVE_PARSE_PAGE);
+        uint32_t n = 0;
+        page[n++] = 0x50415253u;
+        page[n++] = ready_id;
+        page[n++] = has_served ? 1u : 0u;
+        page[n++] = served_address;
+        page[n++] = num_ops;
+        page[n++] = num_connections;
+        page[n++] = routes_given;
+        for (uint32_t r = 0; r < routes_given; ++r) {
+            for (uint32_t i = 0; i < ROUTE_ARGS; ++i) {
+                page[n++] = get_arg_val<uint32_t>(route_table + r * ROUTE_ARGS + i);
+            }
+        }
+        for (uint32_t k = 0; k < num_ops; ++k) {
+            const Op& op = ops[k];
+            page[n++] = op.staging;
+            page[n++] = op.bytes;
+            page[n++] = op.chunk;
+            page[n++] = op.landing_xy;
+            page[n++] = op.slot;
+            page[n++] = op.parity_stride;
+            page[n++] = op.ctrl;
+            page[n++] = op.num_routes;
+            page[n++] = op.own_slot;
+            for (uint32_t i = 0; i < op.num_routes; ++i) {
+                page[n++] = get_arg_val<uint32_t>(op.route_args + i);
+            }
+        }
+        page[n++] = static_cast<uint32_t>(arg);
+        page[n++] = 0x454E4421u;
+        return;
+    }
+#endif
     WAYPOINT("MKSO");
     auto fabric = RoutingPlaneConnectionManager::build_from_args<
         RoutingPlaneConnectionManager::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg, num_connections);
