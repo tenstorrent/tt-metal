@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The sparse row reader: rows selected by id, read from the packed KV storage in DRAM and delivered as BF16
-tiles, must equal the prefill stack's host unpack of the same rows bit for bit.
+tiles, must equal the prefill stack's host unpack of the same rows bit for bit, except the latent values whose FP8
+code is subnormal (below 2**-6 of the block's scale): the device's unpacker reads those as zero.
 
 Mock Galaxy (HY4_MOCK=1): the program is compiled and its CBs / kernel sizes checked, nothing is compared."""
 
@@ -51,17 +52,22 @@ def test_read_rows(device, rows_per_slot, counts, fidelity):
     ttnn.generic_op([kv, sel, out], op.read_rows_program(kv, sel, out, layer, fidelity=fidelity))
     got = ttnn.to_torch(out)[0, 0].to(torch.bfloat16)
 
-    pages, banks, total, signed_zeros, zeros = set(), set(), 0, 0, 0
+    subnormal = hs.fp8_subnormal(kv, device, cfg)
+    pages, banks, total, signed_zeros, zeros, flushed, flushed_max = set(), set(), 0, 0, 0, 0, 0.0
     for u, ids in enumerate(lists):
         n = ids.numel()
         want = rows[cfg.slot(u, layer)][ids]
         have = got[u * cfg.topk : u * cfg.topk + n]
-        bits = have.view(torch.int16) != want.view(torch.int16)
-        values = have.float() != want.float()
+        sub = subnormal[cfg.slot(u, layer)][ids]
+        bits = (have.view(torch.int16) != want.view(torch.int16)) & ~sub
+        values = (have.float() != want.float()) & ~sub
         assert not values.any(), (
             f"user {u}: {n} rows, {values.sum().item()} values differ, "
             f"max abs {(have.float() - want.float()).abs().max().item():.3e}; first rows {values.any(-1).nonzero()[:4].flatten().tolist()}"
         )
+        assert (have.float()[sub] == 0).all(), f"user {u}: an FP8 subnormal is neither decoded nor flushed to zero"
+        flushed += int(sub.sum())
+        flushed_max = max(flushed_max, want.float()[sub].abs().max().item() if sub.any() else 0.0)
         signed_zeros += int(bits.sum())  # equal values with different bits can only be +0 against -0
         zeros += int((want.float() == 0).sum())
         total += n
@@ -71,7 +77,8 @@ def test_read_rows(device, rows_per_slot, counts, fidelity):
             banks.add(bank)
     logger.info(
         f"HY4_MK3 read_rows counts={counts} converter {fidelity} R={rows_per_slot}: {total} rows equal to the host unpack "
-        f"({total * cfg.width} values, {zeros} zeros, {signed_zeros} with the other sign of zero), "
+        f"({total * cfg.width} values, {zeros} zeros, {signed_zeros} with the other sign of zero; {flushed} "
+        f"FP8-subnormal latent values read as 0, largest {flushed_max:.3e}), "
         f"{len(pages)} DRAM pages over {len(banks)} banks"
     )
     assert signed_zeros == 0, "values equal, bits not: the sign of a zero differs from the host unpack"

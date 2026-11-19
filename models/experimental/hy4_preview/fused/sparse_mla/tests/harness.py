@@ -67,6 +67,18 @@ def read_storage(storage, device, cfg: SparseMlaConfig) -> torch.Tensor:
     return reconstruct_scaled_fp8_kv_cache(physical, geometry)[:, 0]
 
 
+def fp8_subnormal(storage, device, cfg: SparseMlaConfig) -> torch.Tensor:
+    """bool [slots, R, 576]: latent values whose stored FP8 e4m3 code is subnormal (0 < |code value| < 2**-6).
+    The host unpack decodes them; the device's unpacker flushes them to zero (a Tensix register holds no
+    subnormals), so these are the only values a row read on the device may differ in."""
+    from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import unpack_scaled_fp8_kv_cache
+
+    physical = ttnn.to_torch(storage, mesh_composer=ttnn.ConcatMeshToTensor(device, dim=0))
+    fp8, _, rope = unpack_scaled_fp8_kv_cache(physical, MlaKvCacheGeometry(latent_dim=cfg.latent, rope_dim=cfg.rope))
+    sub = (fp8 != 0) & (fp8.abs() < 2.0**-6)
+    return torch.cat([sub, torch.zeros_like(rope, dtype=torch.bool)], dim=-1)[:, 0]
+
+
 def random_latents(slots: int, rows: int, cfg: SparseMlaConfig, seed: int):
     """Latents with block magnitudes spread over three decades (so every scale block gets its own scale) and a
     unit-scale RoPE part."""
