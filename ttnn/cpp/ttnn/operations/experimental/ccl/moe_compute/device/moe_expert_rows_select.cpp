@@ -476,7 +476,8 @@ std::optional<MoEExpertRowsParams> choose_path(
                 shape.index_page_bytes));
     }
     const tt::DataFormat partials = partials_format(fp32_dest_acc_en);
-    auto first = plan_expert_rows(mesh_device, shape, shard_banks, budget, 1, partials);
+    auto first = plan_expert_rows(
+        mesh_device, shape, shard_banks, budget, 1, partials, step_costs(args.w0_w1_gguf_dtype, args.w2_gguf_dtype));
     if (const auto* refusal = std::get_if<std::string>(&first)) {
         return ring_with_reason(forced, *refusal);
     }

@@ -149,6 +149,19 @@ struct ExpertRowsPlan : Buffering {
 // The plan, or why there is none.
 using PlanOrRefusal = std::variant<ExpertRowsPlan, std::string>;
 
+// Cost of one K-tile step of a core's gate/up and down phases, for splitting a ring position's W2 output groups among
+// its cores. Not weighted (BFLOAT4_B weights): the split of tile counts.
+struct StepCosts {
+    uint32_t gate_up_ns = 1;
+    uint32_t down_ns = 1;
+    bool weighted = false;
+};
+
+// The step costs of the weight formats (nullopt: BFLOAT4_B).
+StepCosts step_costs(
+    const std::optional<tt::tt_metal::DataType>& w0_w1_gguf_dtype,
+    const std::optional<tt::tt_metal::DataType>& w2_gguf_dtype);
+
 // The plan for `shape` with jobs of `row_tiles` row tiles within `cb_budget` CB bytes per core, or why there is none.
 // shard_banks[r] is the DRAM bank of the prepared weights' shard r (moe_compute ring position r).
 PlanOrRefusal plan_expert_rows(
@@ -157,7 +170,8 @@ PlanOrRefusal plan_expert_rows(
     const std::vector<uint32_t>& shard_banks,
     uint32_t cb_budget,
     uint32_t row_tiles,
-    tt::DataFormat partials);
+    tt::DataFormat partials,
+    const StepCosts& costs = {});
 
 std::vector<uint32_t> shard_banks_of(const ttnn::Tensor& weights);
 

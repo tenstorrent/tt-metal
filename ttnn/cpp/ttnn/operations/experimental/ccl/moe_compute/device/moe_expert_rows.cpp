@@ -261,7 +261,13 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
     const auto shard_banks = shard_banks_of(tensor_args.w0_w1_tensor);
     const uint32_t num_shards = shard_banks.size();
     const auto result = plan_expert_rows(
-        mesh_device, shape, shard_banks, args.cb_budget, args.row_tiles, partials_format(args.fp32_dest_acc_en));
+        mesh_device,
+        shape,
+        shard_banks,
+        args.cb_budget,
+        args.row_tiles,
+        partials_format(args.fp32_dest_acc_en),
+        step_costs(args.w0_w1_gguf_dtype, args.w2_gguf_dtype));
     TT_FATAL(
         std::holds_alternative<ExpertRowsPlan>(result), "moe_compute expert rows: {}", std::get<std::string>(result));
     TT_FATAL(

@@ -231,6 +231,18 @@ std::vector<uint32_t> split_output_groups(
     return outputs;
 }
 
+// The busiest member's cost of a split of output groups (split_output_groups' inputs).
+uint64_t busiest_member(
+    const std::vector<uint64_t>& gate_up,
+    const std::vector<uint64_t>& output_prefix,
+    const std::vector<uint32_t>& outputs) {
+    uint64_t busiest = 0;
+    for (uint32_t member = 0, first = 0; member < gate_up.size(); first += outputs[member++]) {
+        busiest = std::max(busiest, gate_up[member] + output_prefix[first + outputs[member]] - output_prefix[first]);
+    }
+    return busiest;
+}
+
 // The plan search of one call: the core splits, their placement and their buffering.
 struct Planner {
     const MoEExpertRowsShape& shape;
@@ -241,6 +253,7 @@ struct Planner {
     uint32_t partial_tile_bytes = 0;
     const std::vector<ShardLayout>& layouts;
     const PreparedLayout& prepared;
+    StepCosts costs;
 
     uint32_t grid_cores() const { return grid.x * grid.y; }
 
@@ -270,7 +283,23 @@ struct Planner {
                 output_prefix[output_group + 1] =
                     output_prefix[output_group] + prepared.w2_groups.width(output_group) * w2_k_rows;
             }
-            const std::vector<uint32_t> member_outputs = split_output_groups(gate_up_tiles, output_prefix);
+            std::vector<uint32_t> member_outputs = split_output_groups(gate_up_tiles, output_prefix);
+            if (costs.weighted) {
+                // each member's gate/up and down steps at their costs: the weighted split where it lowers the busiest
+                // member's cost, else the split of tile counts
+                std::vector<uint64_t> gate_up_cost(readers), output_cost(output_groups + 1);
+                for (uint32_t reader = 0; reader < readers; ++reader) {
+                    gate_up_cost[reader] = gate_up_tiles[reader] * costs.gate_up_ns;
+                }
+                for (uint32_t output_group = 0; output_group <= output_groups; ++output_group) {
+                    output_cost[output_group] = output_prefix[output_group] * costs.down_ns;
+                }
+                std::vector<uint32_t> weighted = split_output_groups(gate_up_cost, output_cost);
+                if (busiest_member(gate_up_cost, output_cost, weighted) <
+                    busiest_member(gate_up_cost, output_cost, member_outputs)) {
+                    member_outputs = std::move(weighted);
+                }
+            }
             uint32_t first_group = 0, first_output = 0;
             for (uint32_t reader = 0; reader < readers; ++reader) {
                 ExpertRowsCore member;
@@ -488,7 +517,8 @@ PlanOrRefusal plan_expert_rows(
     const std::vector<uint32_t>& shard_banks,
     uint32_t cb_budget,
     uint32_t row_tiles,
-    tt::DataFormat partials) {
+    tt::DataFormat partials,
+    const StepCosts& costs) {
     const uint32_t hidden_tiles = shape.hidden_tiles();
     const uint32_t intermediate_tiles = shape.intermediate_tiles();
     const std::vector<CoreCoord> optimal =
@@ -563,7 +593,8 @@ PlanOrRefusal plan_expert_rows(
         .cb_budget = cb_budget,
         .partial_tile_bytes = tt::tile_size(partials),
         .layouts = layouts,
-        .prepared = prepared};
+        .prepared = prepared,
+        .costs = costs};
     for (const uint32_t block_packets : packet_counts) {
         for (const uint32_t readers : readers_options) {
             const uint32_t block_tiles =
@@ -767,6 +798,35 @@ GgufRecordLayout gguf_w0_w1_layout(
         most_tiles = std::max(most_tiles, 2 * shard.columns);
     }
     return gguf_layout(dtype, hidden_tiles, most_tiles, has_bias);
+}
+
+namespace {
+
+// ns per K-tile step of the slowest core of each phase, measured on BH p150b at 1350 MHz with the device profiler at
+// E128, N768, H2048, top_k 8, T=1; a GGUF format not listed here was not measured and takes kGgufStepNs.
+constexpr uint32_t kBf4GateUpStepNs = 79, kBf4DownStepNs = 169, kGgufStepNs = 270;
+
+uint32_t gguf_step_ns(tt::tt_metal::DataType dtype, bool down) {
+    switch (dtype) {
+        case tt::tt_metal::DataType::GGUF_Q6_K: return down ? 271 : kGgufStepNs;
+        case tt::tt_metal::DataType::GGUF_Q4_K: return down ? kGgufStepNs : 214;
+        case tt::tt_metal::DataType::GGUF_MXFP4: return down ? 286 : 248;
+        default: return kGgufStepNs;
+    }
+}
+
+}  // namespace
+
+StepCosts step_costs(
+    const std::optional<tt::tt_metal::DataType>& w0_w1_gguf_dtype,
+    const std::optional<tt::tt_metal::DataType>& w2_gguf_dtype) {
+    if (!w0_w1_gguf_dtype.has_value() && !w2_gguf_dtype.has_value()) {
+        return {};
+    }
+    return {
+        .gate_up_ns = w0_w1_gguf_dtype ? gguf_step_ns(*w0_w1_gguf_dtype, false) : kBf4GateUpStepNs,
+        .down_ns = w2_gguf_dtype ? gguf_step_ns(*w2_gguf_dtype, true) : kBf4DownStepNs,
+        .weighted = true};
 }
 
 uint32_t gguf_cb_bytes(const GgufRecordLayout& layout) {
