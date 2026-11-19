@@ -95,3 +95,81 @@ def test_attend_random(device, counts, fidelity):
     got = run_attend(device, cfg, kv, rows, lists, q_lat, layer, FIDELITY[fidelity])
     if got is not None:
         check_partials(cfg, got, rows, lists, q_lat, sink, layer, f"random {counts} {fidelity}", floor=0.99)
+
+
+def _checkpoint_reference(layer):
+    """reference/attention_decode.py with layer ``layer``'s attention weights from the checkpoint."""
+    from models.experimental.hy4_preview.reference.attention import AttentionConfig, Hy4Attention
+    from models.experimental.hy4_preview.reference.attention_decode import Hy4AttentionDecode
+    from models.experimental.hy4_preview.tests.common import hy4_tensors
+
+    prefix = f"model.layers.{layer}.self_attn."
+    names = [prefix + n + ("" if n == "learnable_sink_param" else ".weight") for n in Hy4Attention.PARAMETER_NAMES]
+    attention = Hy4Attention(AttentionConfig()).eval()
+    with torch.no_grad():
+        for name, value in zip(Hy4Attention.PARAMETER_NAMES, hy4_tensors(names)):
+            getattr(attention, name).copy_(value.reshape(getattr(attention, name).shape))
+    return Hy4AttentionDecode(attention, None)
+
+
+@pytest.mark.parametrize("fidelity", ["lofi"])
+@pytest.mark.parametrize("layer", [10])
+def test_attend_checkpoint(device, layer, fidelity):
+    """Cache rows and queries as the model makes them: the reference attention of a checkpoint layer applied to
+    random pre-normed inputs, the latents packed by the prefill stack's pack, the queries absorbed by the
+    reference (latent_queries). The device result, merged with the layer's sink, against absorbed_stages."""
+    from models.demos.deepseek_v3_d_p.tt.hy4.kv_cache import KvStripe
+    from models.experimental.hy4_preview.reference.attention import rope_cos_sin
+    from models.experimental.hy4_preview.tt import frames
+
+    cfg = lo.SparseMlaConfig(rows_per_slot=1024, num_layers=1)  # a 32768-token cache
+    stripe, chip = KvStripe(sp=8, tp=4), 3
+    with torch.no_grad():
+        ref = _checkpoint_reference(layer)
+        acfg = ref.cfg
+        gen = torch.Generator().manual_seed(layer)
+        positions = stripe.local_positions(chip, cfg.rows_per_slot)  # the positions this chip's rows hold
+        cos, sin = rope_cos_sin(positions, acfg)
+        latents, tokens, xs = [], [], []
+        for u in range(cfg.users):
+            x = torch.randn(cfg.rows_per_slot, acfg.hidden_size, generator=gen)
+            _, k_pass, k_rope = ref.attention.latent(x, cos, sin)
+            latents.append(torch.cat([k_pass, k_rope], dim=-1))
+            xq = torch.randn(1, acfg.hidden_size, generator=gen)
+            xs.append(xq)
+            tokens.append(ref.new_token(xq, cfg.rows_per_slot * stripe.num_chips + 17 * u))
+        held = torch.stack([frames.tail_to_device(l, acfg.qk_rope_head_dim) for l in latents])  # the cache's frame
+        q_ref = torch.stack([ref.latent_queries(t) for t in tokens])  # [users, heads, 576], HF frame
+        q_lat = frames.tail_to_device(q_ref, acfg.qk_rope_head_dim)
+        sink = ref.attention.learnable_sink_param.detach().float()
+
+    kv, rows = hs.make_storage(device, cfg, cfg.users, held[..., : cfg.latent], held[..., cfg.latent :])
+    lists = [hs.spread_ids(cfg, min(n, cfg.rows_per_slot), seed=40 + u) for u, n in enumerate(COUNTS["mixed"])]
+    got = run_attend(device, cfg, kv, rows, lists, q_lat, 0, FIDELITY[fidelity])
+    if got is None:
+        return
+    check_partials(cfg, got, rows, lists, q_lat, sink, 0, f"checkpoint layer {layer} {fidelity}", floor=0.99)
+
+    o, m, s, _ = got
+    worst_stored, worst_exact = 1.0, 1.0
+    with torch.no_grad():
+        for u, ids in enumerate(lists):
+            if ids.numel() == 0:
+                continue
+            ctx = lo.merge([(o[u], m[u], s[u])], sink, cfg)
+            stored = frames.tail_from_device(rows[u][ids].float(), acfg.qk_rope_head_dim)  # what the chip read
+            want = ref.absorbed_stages(xs[u], tokens[u], stored)["ctx"].double()
+            exact = ref.absorbed_stages(xs[u], tokens[u], latents[u][ids])["ctx"].double()  # before FP8
+            p_stored, p_exact = pcc(ctx, want), pcc(ctx, exact)
+            worst_stored, worst_exact = min(worst_stored, p_stored), min(worst_exact, p_exact)
+            logger.info(
+                f"HY4_MK3 attend checkpoint layer {layer} {fidelity} user {u} rows {ids.numel()}: ctx against "
+                f"absorbed_stages on the stored rows pcc {p_stored:.6f} max abs {(ctx - want).abs().max().item():.3e} "
+                f"(ref max abs {want.abs().max().item():.3e}); on the unquantised latents pcc {p_exact:.6f}; "
+                f"FP8 storage alone pcc {pcc(want, exact):.6f}"
+            )
+    logger.info(
+        f"HY4_MK3 attend checkpoint layer {layer} {fidelity}: worst ctx pcc {worst_stored:.6f} against the reference "
+        f"on the stored rows, {worst_exact:.6f} on the unquantised latents"
+    )
+    assert worst_stored >= 0.99
