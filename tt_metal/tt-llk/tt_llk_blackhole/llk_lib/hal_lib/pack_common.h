@@ -189,7 +189,7 @@ inline void reconfigure_exp_threshold(const std::uint32_t pack_dst_format)
 
 template <bool is_fp32_dest_acc_en>
 inline void set_packer_config(
-    const std::uint32_t pack_src_format, const std::uint32_t pack_dst_format, const std::uint32_t num_faces = 4, const bool partial_face = false)
+    const std::uint32_t pack_src_format, const std::uint32_t pack_dst_format, const std::uint32_t face_r_dim = FACE_R_DIM, const std::uint32_t num_faces = 4)
 {
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
     constexpr auto R1 = cfg::Thcon[cfg::Reg1];
@@ -204,7 +204,7 @@ inline void set_packer_config(
     const std::uint32_t exp_section_size =
         ((pack_output_dst_format == to_underlying(DataFormat::Lf8)) || (pack_output_dst_format == to_underlying(DataFormat::Int8)))
             ? 0
-            : (partial_face ? 1 : num_faces); // set to num_faces as exp section size is not used for non-bfp formats except for lf8/int8
+            : bfp_exp_section_size(face_r_dim, num_faces); // not used for non-bfp formats except lf8/int8
 
     const std::uint32_t config_word0 = place<R1.Exp_section_size>(exp_section_size);
     const std::uint32_t config_word2 =
@@ -237,7 +237,7 @@ inline void set_packer_config(
     // Save to GPR for quick data format reconfig
     namespace scalar = hal::scalar;
     scalar::set<scalar::Access::MMIO, scalar::Completion::Wait>(
-        hal::gpr<p_gpr_pack::EXP0_SEC_SIZE_BFP>(), (partial_face ? 1 : num_faces) << THCON_SEC0_REG8_Exp_section_size_SHAMT);
+        hal::gpr<p_gpr_pack::EXP0_SEC_SIZE_BFP>(), bfp_exp_section_size(face_r_dim, num_faces) << THCON_SEC0_REG8_Exp_section_size_SHAMT);
 }
 
 template <bool is_fp32_dest_acc_en, PackMode pack_mode = PackMode::Default>
@@ -245,11 +245,11 @@ inline void configure_pack(
     const std::uint32_t pack_src_format,
     const std::uint32_t pack_dst_format,
     const std::uint32_t tile_size,
-    [[maybe_unused]] const std::uint32_t face_r_dim = FACE_R_DIM,
-    const std::uint32_t tile_c_dim                  = TILE_C_DIM,
-    const std::uint32_t num_faces                   = 4,
-    const bool partial_face                         = false,
-    const std::uint32_t relu_config                 = 0)
+    const std::uint32_t face_r_dim           = FACE_R_DIM,
+    const std::uint32_t tile_c_dim           = TILE_C_DIM,
+    const std::uint32_t num_faces            = 4,
+    [[maybe_unused]] const bool partial_face = false,
+    const std::uint32_t relu_config          = 0)
 {
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
     LLK_ASSERT(
@@ -298,7 +298,7 @@ inline void configure_pack(
 
     sync::mutex::release<sync::Mutex::M0>(); // mutex::REG_RMW
 
-    set_packer_config<is_fp32_dest_acc_en>(pack_src_format, pack_dst_format, num_faces, partial_face);
+    set_packer_config<is_fp32_dest_acc_en>(pack_src_format, pack_dst_format, face_r_dim, num_faces);
 
     // Number of reads per face used for resetting tile position generator for edge masks.
     // pack_counters word: only pack_reads_per_xy_plane = 1 (disable auto last generation)
@@ -347,9 +347,9 @@ __attribute__((noinline)) inline void reconfig_packer_data_format(
     const std::uint32_t pack_src_format,
     const std::uint32_t pack_dst_format,
     const std::uint32_t tile_size,
+    const std::uint32_t face_r_dim,
     const std::uint32_t tile_c_dim,
-    const std::uint32_t num_faces,
-    const bool partial_face)
+    const std::uint32_t num_faces)
 {
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
     constexpr auto R1 = cfg::Thcon[cfg::Reg1];
@@ -400,7 +400,7 @@ __attribute__((noinline)) inline void reconfig_packer_data_format(
 
     if (IS_BFP_FORMAT(pack_output_dst_format))
     {
-        cfg::write<cfg::Access::TensixCfgUnit, R1.Exp_section_size, cfg::Sec::S0>(partial_face ? 1 : num_faces);
+        cfg::write<cfg::Access::TensixCfgUnit, R1.Exp_section_size, cfg::Sec::S0>(bfp_exp_section_size(face_r_dim, num_faces));
     }
     else if ((pack_output_dst_format == to_underlying(DataFormat::Lf8)) || (pack_output_dst_format == to_underlying(DataFormat::Int8)))
     {
