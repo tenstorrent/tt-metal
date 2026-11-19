@@ -14,6 +14,7 @@
 // defines: LAB_LAYOUT (0 Default, 1 DefaultSplitAcc, 2 Dense, 3 DenseSplitAcc, 4 Compact)
 //          LAB_COLUMN_MAJOR  the weight tiles are column-major (read_transposed); needs kb == kt
 //          LAB_REF           the tree's custom_mm instead of hifi_mm (passes must be 1)
+//          LAB_MERGE         SplitAcc layouts: hifi_mm_merge (exact, SFPU) instead of the last block's finalize
 
 #include <cstdint>
 
@@ -66,6 +67,10 @@ void kernel_main() {
 #else
     hifi_mm_block_init<passes, phase_step, transpose, layout>(cb_x, cb_w, cb_out, ct);
 #endif
+#ifdef LAB_MERGE
+    static_assert(split, "LAB_MERGE needs a SplitAcc layout");
+    hifi_mm_merge_init();
+#endif
 
     for (uint32_t rep = 0; rep < reps; ++rep) {
         tile_regs_acquire();
@@ -78,13 +83,20 @@ void kernel_main() {
                 custom_mm_block<layout, false, read_transposed>(cb_x, cb_w, b * kb, w0, 0, kb, ct);
             }
 #else
+#ifdef LAB_MERGE
+            hifi_mm_block<passes, layout, false, read_transposed>(cb_x, cb_w, b * kb, w0, 0, kb, ct);
+#else
             if (split && b + 1 == n_blocks) {
                 hifi_mm_block<passes, layout, split, read_transposed>(cb_x, cb_w, b * kb, w0, 0, kb, ct);
             } else {
                 hifi_mm_block<passes, layout, false, read_transposed>(cb_x, cb_w, b * kb, w0, 0, kb, ct);
             }
 #endif
+#endif
         }
+#ifdef LAB_MERGE
+        hifi_mm_merge<ct, layout>();
+#endif
         tile_regs_commit();
         tile_regs_wait();
         for (uint32_t c = 0; c < ct; ++c) {

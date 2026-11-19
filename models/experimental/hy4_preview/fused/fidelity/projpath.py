@@ -18,9 +18,13 @@ from models.experimental.hy4_preview.fused.fidelity.lab import FIDELITIES
 HIFI_COMPUTE = Path(__file__).parent / "kernels" / "proj_compute_hifi.cpp"
 
 
-def use_hifi(op, fidelity="lofi", split=False):
-    """Swap the compute kernel of a ProjProgram for the hifi_mm one. fidelity: lab.FIDELITIES; split: keep the
-    DenseSplitAcc layout of the original instead of Dense."""
+SPLIT = {"plain": 0, "finalize": 1, "merge": 2}
+
+
+def use_hifi(op, fidelity="lofi", split="merge"):
+    """Swap the compute kernel of a ProjProgram for the hifi_mm one. fidelity: lab.FIDELITIES; split: "merge"
+    (DenseSplitAcc with the FP32 merge), "finalize" (DenseSplitAcc with custom_mm's merge, as the original) or
+    "plain" (Dense)."""
     passes, step = FIDELITIES[fidelity]
     program, io = op.descriptor()
     kernels = []
@@ -30,7 +34,7 @@ def use_hifi(op, fidelity="lofi", split=False):
             k.defines = list(k.defines) + [
                 ("HY4_FID_PASSES", str(passes)),
                 ("HY4_FID_STEP", str(step)),
-                ("HY4_FID_SPLIT", "1" if split else "0"),
+                ("HY4_FID_SPLIT", str(SPLIT[split])),
             ]
         kernels.append(k)
     program.kernels = kernels

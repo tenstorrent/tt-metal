@@ -15,6 +15,7 @@ Units (8 token rows):
     gate_up_piece 48 K tiles x 2 output tiles, BFP4: what one core holds of a pair in the TP 32 split
     down          2 K tiles x 8 output tiles, BFP4, column-major: a down core's columns of one expert
     o_proj        16 K tiles x 4 output tiles, BFP8
+    wide          K 6144 x 4 output tiles, BFP8 (the merge's cost grows with the output tiles)
 
 One HY4_MK9 line per (unit, form); all of them also go to $HY4_PROBE_DIR/cost.json. On the mock Galaxy the programs
 are compiled only."""
@@ -44,18 +45,22 @@ UNITS = {
     "gate_up_piece": (48, 2, "bfp4", 48, False),
     "down": (2, 8, "bfp4", 2, True),
     "o_proj": (16, 4, "bfp8", 16, False),
+    "wide": (192, 4, "bfp8", 16, False),
 }
-# form: (pass schedule, DEST layout, the tree's custom_mm)
+# form: (pass schedule, DEST layout of lab.LAYOUTS, the tree's custom_mm): "merge" = split accumulators with the FP32
+# merge, "finalize" = with custom_mm's merge, "plain" = no split accumulators
 FORMS = {
     "custom_mm": ("lofi", "dense_split", True),
-    "lofi split": ("lofi", "dense_split", False),
-    "lofi": ("lofi", "dense", False),
-    "hifi2": ("hifi2", "dense", False),
-    "hifi2 split": ("hifi2", "dense_split", False),
-    "hifi3": ("hifi3", "dense", False),
-    "hifi4": ("hifi4", "dense", False),
-    "hifi4 split": ("hifi4", "dense_split", False),
-    "p02": ("p02", "dense", False),
+    "lofi finalize": ("lofi", "dense_split", False),
+    "lofi merge": ("lofi", "dense_split_exact", False),
+    "lofi plain": ("lofi", "dense", False),
+    "hifi2 merge": ("hifi2", "dense_split_exact", False),
+    "hifi2 plain": ("hifi2", "dense", False),
+    "p02 merge": ("p02", "dense_split_exact", False),
+    "hifi3 merge": ("hifi3", "dense_split_exact", False),
+    "hifi4 merge": ("hifi4", "dense_split_exact", False),
+    "hifi4 finalize": ("hifi4", "dense_split", False),
+    "hifi4 plain": ("hifi4", "dense", False),
 }
 _units = [u for u in os.environ.get("HY4_FID_COST_UNITS", ",".join(UNITS)).split(",") if u]
 _results = []

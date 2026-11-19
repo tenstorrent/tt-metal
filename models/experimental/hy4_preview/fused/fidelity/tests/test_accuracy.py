@@ -39,15 +39,17 @@ pytestmark = pytest.mark.use_module_device
 OUT_DIR = Path(os.environ.get("HY4_PROBE_DIR", "/mnt/data/zni/hy4/logs/mk9_probe"))
 CHIP = int(os.environ.get("HY4_FID_CHIP", "13"))
 LAYERS = [int(v) for v in os.environ.get("HY4_FID_LAYERS", "0,1,2,3,4,5").split(",")]
-# form: (pass schedule, DEST layout, the tree's custom_mm). "custom_mm" is what the fused pieces run today.
+# form: (pass schedule, DEST layout of lab.LAYOUTS, the tree's custom_mm). "custom_mm" is what the fused pieces run
+# today; the pass schedules run on the split accumulators with the FP32 merge (hifi_mm_merge).
 FORMS = {
     "custom_mm": ("lofi", "dense_split", True),
-    "lofi": ("lofi", "dense", False),
-    "hifi2": ("hifi2", "dense", False),
-    "hifi3": ("hifi3", "dense", False),
-    "hifi4": ("hifi4", "dense", False),
-    "p02": ("p02", "dense", False),
-    "hifi4 split": ("hifi4", "dense_split", False),
+    "lofi": ("lofi", "dense_split_exact", False),
+    "hifi2": ("hifi2", "dense_split_exact", False),
+    "hifi3": ("hifi3", "dense_split_exact", False),
+    "hifi4": ("hifi4", "dense_split_exact", False),
+    "p02": ("p02", "dense_split_exact", False),
+    "hifi4 plain": ("hifi4", "dense", False),
+    "hifi4 finalize": ("hifi4", "dense_split", False),
 }
 FIDELITIES = [f for f in os.environ.get("HY4_FID_FORMS", ",".join(FORMS)).split(",") if f]
 TTNN_FIDELITIES = {

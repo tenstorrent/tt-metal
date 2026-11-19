@@ -17,8 +17,18 @@
 //   passes 3, phase_step 1     HiFi3 (phases 0, 1, 2)
 //   passes 4, phase_step 1     HiFi4 (phases 0, 1, 2, 3)
 //   passes 2, phase_step 2     phases 0 and 2
-// What each phase multiplies is measured in fused/fidelity/tests/test_phases.py and written up in
-// fused/fidelity/FIDELITY.md.
+// What each phase multiplies was measured with fused/fidelity/tests/test_probe.py and is written up in
+// fused/fidelity/GUIDE.md: phase bit 0 selects the low bits of SrcA (the weight), phase bit 1 the low bits of SrcB
+// (the row operand); LoFi multiplies the top 5 significant bits of the weight by the top 7 of the row operand.
+//
+// The SplitAcc layouts and their merge. With a SplitAcc layout the four MVMULs of a tile write four different DEST
+// row groups (the second K face of the tile accumulates in rows 8.. and 24..), which lets the FPU run them back to
+// back: about 1 ns per MVMUL against 2 ns with the plain layouts, where every second MVMUL waits for the row group
+// it shares (fused/fidelity/tests/test_cost.py). custom_mm's `finalize` merges the two accumulators by moving the
+// second one through SrcB (MOVD2B of the upper 16 bits of the FP32 DEST datum), which cuts it to BF16: 8
+// significant bits, 2e-3 relative rms on the sum whatever the fidelity (tests/test_dense.py). hifi_mm keeps that
+// `finalize` for compatibility and adds an exact one: call every block with finalize = false and then
+// hifi_mm_merge<ct, layout>(), which adds the two accumulators of every output tile in the SFPU in FP32.
 //
 // Only the math thread differs from custom_mm: the unpack sequence (one SrcA tile per output tile, one SrcB tile per
 // K tile, data valid set once each) and the packer strides do not depend on how often the math thread reads the
@@ -39,6 +49,10 @@
 
 #include "api/compute/common.h"
 #include "api/compute/experimental/custom_mm.h"
+#if defined(TRISC_MATH) && defined(ARCH_BLACKHOLE)
+#include "llk_math_eltwise_unary_sfpu_params.h"
+#include "sfpi.h"
+#endif
 
 namespace hy4fid {
 
@@ -186,6 +200,24 @@ inline void hifi_mm_math_init(const std::uint32_t operand0, const std::uint32_t 
     math::_configure_default_zero_flag_state_();
 }
 
+// The exact merge of the split accumulators: one SFPU register is 4 DEST rows x 8 lanes (the even or the odd
+// columns), sfpi::dst_reg index u = DEST rows 2 u .. (the layout fused/projections/kernels/proj_sfpu.hpp works with).
+// Output tile t starts at index TILE_UNITS * t; its output faces are indices 0..3 and 8..11, their split partners
+// 4 indices (8 rows) further.
+template <std::uint32_t CT, std::uint32_t TILE_UNITS>
+inline void hifi_mm_merge_fn() {
+#pragma GCC unroll 34
+    for (std::uint32_t t = 0; t < CT; t++) {
+#pragma GCC unroll 8
+        for (std::uint32_t i = 0; i < 8; i++) {
+            const int u = static_cast<int>(TILE_UNITS * t + 8 * (i >> 2) + (i & 3));
+            sfpi::vFloat main_acc = sfpi::dst_reg[u];
+            sfpi::vFloat split_acc = sfpi::dst_reg[u + 4];
+            sfpi::dst_reg[u] = main_acc + split_acc;
+        }
+    }
+}
+
 template <std::uint32_t passes, CustomMmDestLayout layout, bool finalize>
 inline void hifi_mm_math(
     const std::uint32_t operand0, const std::uint32_t dst_index, const std::uint32_t kt_dim, const std::uint32_t ct_dim) {
@@ -291,6 +323,20 @@ ALWI void hifi_mm_block(
     UNPACK((llk_unpack_AB_custom_mm<read_transposed>(
         in0_cb_id, in1_cb_id, in0_tile_index, in1_tile_index, kt_dim, ct_dim)));
     MATH((hy4fid::hifi_mm_math<passes, layout, finalize>(in0_cb_id, dst_index, kt_dim, ct_dim)));
+}
+
+// The exact merge of a SplitAcc layout's accumulators, in place of custom_mm's `finalize`: after the last
+// hifi_mm_block of the sums (all of them called with finalize = false) and before the pack or any SFPU finishing.
+// The output tiles are those hifi_mm_block wrote from dst_index 0. Another hifi_mm_block may follow without a new
+// init (the next sums after a pack): the merge leaves the address mods, the MOP and the replay buffer alone.
+// hifi_mm_merge_init once per kernel, after hifi_mm_block_init (it resets the address counters).
+ALWI void hifi_mm_merge_init() { MATH((_llk_math_eltwise_unary_sfpu_init_<SfpuType::unused>())); }
+
+template <std::uint32_t ct_dim, CustomMmDestLayout layout>
+ALWI void hifi_mm_merge() {
+    static_assert(custom_mm_split_acc(layout), "hifi_mm_merge: only the SplitAcc layouts have partials to merge");
+    MATH((_llk_math_eltwise_unary_sfpu_params_(
+        hy4fid::hifi_mm_merge_fn<ct_dim, custom_mm_tile_rows(layout) / 2>, 0, VectorMode::RC_custom)));
 }
 
 template <CustomMmDestLayout layout = CustomMmDestLayout::Default>

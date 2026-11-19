@@ -34,16 +34,18 @@ OUT_DIR = Path(os.environ.get("HY4_PROBE_DIR", "/mnt/data/zni/hy4/logs/mk9_probe
 CHIP = int(os.environ.get("HY4_FID_CHIP", "13"))
 LAYERS = [int(v) for v in os.environ.get("HY4_FID_LAYERS", "0,1,2,3,4,5").split(",")]
 TRACE_REGION = 64 << 20
-# form: (fidelity or None for the piece's own kernel, split layout)
+# form: (fidelity or None for the piece's own kernel, how the split accumulators are handled: projpath.SPLIT)
 FORMS = {
-    "custom_mm": (None, True),
-    "lofi split": ("lofi", True),
-    "lofi": ("lofi", False),
-    "hifi2": ("hifi2", False),
-    "hifi3": ("hifi3", False),
-    "hifi4": ("hifi4", False),
-    "p02": ("p02", False),
-    "hifi4 split": ("hifi4", True),
+    "custom_mm": (None, None),
+    "lofi finalize": ("lofi", "finalize"),
+    "lofi": ("lofi", "merge"),
+    "hifi2": ("hifi2", "merge"),
+    "hifi3": ("hifi3", "merge"),
+    "hifi4": ("hifi4", "merge"),
+    "p02": ("p02", "merge"),
+    "hifi2 plain": ("hifi2", "plain"),
+    "hifi4 plain": ("hifi4", "plain"),
+    "hifi4 finalize": ("hifi4", "finalize"),
 }
 _forms = [f for f in os.environ.get("HY4_FID_PATH_FORMS", ",".join(FORMS)).split(",") if f]
 K_TILES = 8
@@ -54,7 +56,7 @@ def apply(op, form):
     return op if fidelity is None else use_hifi(op, fidelity, split)
 
 
-@pytest.mark.parametrize("form", ["custom_mm", "lofi split", "lofi", "hifi2", "hifi4"])
+@pytest.mark.parametrize("form", ["custom_mm", "lofi finalize", "lofi", "hifi2", "hifi4", "hifi4 plain"])
 @pytest.mark.parametrize("fmt", ["bfp8", "bfp4"])
 def test_stream_probe(device, fmt, form):
     g = torch.Generator().manual_seed(4)
@@ -76,7 +78,7 @@ def test_stream_probe(device, fmt, form):
         op.check_status(status)
         seen[rows] = out
     cut5 = PR.trunc_sig(stored, 5)
-    want = cut5 if form in ("custom_mm", "lofi split", "lofi") else stored
+    want = cut5 if form in ("custom_mm", "lofi finalize", "lofi") else stored
     odd = seen != want
     logger.info(
         f"HY4_MK9 stream probe {fmt} [{form}]: against the weights a sharded tensor holds (BF16, then {fmt}): equal "

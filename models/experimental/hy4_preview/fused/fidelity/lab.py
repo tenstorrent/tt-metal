@@ -14,7 +14,8 @@ of unpack + multiply alone (``reps`` matmuls in one launch).
 
 ``passes`` / ``step``: kernels/hifi_mm.h (1: LoFi, 2: HiFi2, 3: HiFi3, 4: HiFi4; passes 2 with step 2: phases 0
 and 2). ``ref=True`` runs the tree's custom_mm instead (LoFi). ``layout``: the CustomMmDestLayout; the SplitAcc ones
-cut the second K face's accumulator to BF16 when they merge it (tests/test_dense.py), the plain ones do not.
+cut the second K face's accumulator to BF16 when custom_mm's finalize merges it (tests/test_dense.py), the plain
+ones have nothing to merge, and "<split layout>_exact" merges with hifi_mm_merge (FP32).
 
 set_w / stored() convert float32 to the block format on the host in one rounding. A tensor created directly with a
 SHARDED memory config is rounded to BF16 first (ttnn/core/tensor/py_to_tt_tensor.cpp compute_host_dtype), which is
@@ -35,6 +36,8 @@ TILE = 32
 DTYPES = {"bfp8": ttnn.bfloat8_b, "bfp4": ttnn.bfloat4_b, "bf16": ttnn.bfloat16, "fp32": ttnn.float32}
 TILE_BYTES = {"bfp8": 1088, "bfp4": 576, "bf16": 2048, "fp32": 4096}
 LAYOUTS = {"default": 0, "default_split": 1, "dense": 2, "dense_split": 3, "compact": 4}
+# "<split layout>_exact": the SplitAcc layout with hifi_mm_merge (FP32, SFPU) instead of custom_mm's finalize
+LAYOUTS.update({"default_split_exact": 1, "dense_split_exact": 3})
 CB_X, CB_W, CB_OUT = 0, 1, 16
 FIDELITIES = {"lofi": (1, 1), "hifi2": (2, 1), "hifi3": (3, 1), "hifi4": (4, 1), "p02": (2, 2)}
 
@@ -100,8 +103,10 @@ class Lab:
 
         defines = [("LAB_LAYOUT", str(LAYOUTS[layout]))]
         if ref:
-            assert passes == 1
+            assert passes == 1 and not layout.endswith("_exact")
             defines.append(("LAB_REF", "1"))
+        if layout.endswith("_exact"):
+            defines.append(("LAB_MERGE", "1"))
         if column_major:
             defines.append(("LAB_COLUMN_MAJOR", "1"))
         compute = ttnn.ComputeConfigDescriptor(

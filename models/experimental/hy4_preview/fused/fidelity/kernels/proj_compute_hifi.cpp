@@ -7,8 +7,9 @@
 // arguments, circular buffers, finishing and pack.
 //
 // defines: HY4_FID_PASSES (default 1), HY4_FID_STEP (default 1): hifi_mm's pass schedule
-//          HY4_FID_SPLIT (default 0): 1 = the DenseSplitAcc layout of the original (its merge cuts the second
-//          accumulator to BF16), 0 = Dense (every pass accumulates in FP32, nothing to merge)
+//          HY4_FID_SPLIT (default 2): 2 = DenseSplitAcc with hifi_mm_merge (the split accumulators added in FP32),
+//          1 = DenseSplitAcc with custom_mm's finalize as in the original (the second accumulator is cut to BF16),
+//          0 = Dense (nothing to merge; every second MVMUL waits for its DEST rows)
 //
 // One projection unit of the Hy4 decode projection programs (TRISC) (fused/projections/program.py): the 8 token rows
 // ([ROWS, 32] BF16 row tiles, resident in L1) times this core's `ct` output tile columns of a weight streamed from
@@ -45,7 +46,7 @@
 #define HY4_FID_STEP 1
 #endif
 #ifndef HY4_FID_SPLIT
-#define HY4_FID_SPLIT 0
+#define HY4_FID_SPLIT 2
 #endif
 
 void kernel_main() {
@@ -80,7 +81,8 @@ void kernel_main() {
 #else
     constexpr auto dest_layout = CustomMmDestLayout::Dense;
 #endif
-    constexpr bool split = custom_mm_split_acc(dest_layout);
+    constexpr bool finalize = HY4_FID_SPLIT == 1;  // custom_mm's merge, with the last block
+    constexpr bool exact_merge = HY4_FID_SPLIT == 2;
     static_assert(ct >= 1 && ct <= 14, "the output tiles and the constant page share DEST");
     static_assert(fin != hy4proj::FIN_STAT || ct <= 12, "the statistic tile is in standard slot 6");
     static_assert(!has_rope || ct == 2, "RoPE: the 64 rope dims are 2 tiles");
@@ -130,8 +132,8 @@ void kernel_main() {
         const uint32_t k0 = in_first + (b % blocks_per_term) * kb;
         cb_wait_front(cb_w, kb * ct);
 #ifndef HY4_NO_MATH
-        if (split && b + 1 == n_blocks) {
-            hifi_mm_block<passes, dest_layout, split>(cb_in, cb_w, k0, 0, 0, kb, ct);
+        if (finalize && b + 1 == n_blocks) {
+            hifi_mm_block<passes, dest_layout, finalize>(cb_in, cb_w, k0, 0, 0, kb, ct);
         } else {
             hifi_mm_block<passes, dest_layout, false>(cb_in, cb_w, k0, 0, 0, kb, ct);
         }
@@ -139,6 +141,10 @@ void kernel_main() {
         cb_pop_front(cb_w, kb * ct);
     }
 
+    if constexpr (exact_merge) {
+        hifi_mm_merge_init();
+        hifi_mm_merge<ct, dest_layout>();
+    }
     if constexpr (has_sfpu) {
         MATH((_llk_math_eltwise_unary_sfpu_init_<SfpuType::unused>()));
         if constexpr (fin == hy4proj::FIN_SIGMOID) {

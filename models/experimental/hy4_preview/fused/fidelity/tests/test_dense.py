@@ -70,7 +70,7 @@ def run(device, name, x, w, fmt, fidelity, layout, kb=None, ref=False):
     return out
 
 
-@pytest.mark.parametrize("layout", ["dense", "dense_split"])
+@pytest.mark.parametrize("layout", ["dense", "dense_split", "dense_split_exact"])
 @pytest.mark.parametrize("fidelity", ["lofi", "hifi2", "hifi4", "p02"])
 @pytest.mark.parametrize("fmt", ["bfp4", "bfp8"])
 @pytest.mark.parametrize("bits", [3, 7, 8])

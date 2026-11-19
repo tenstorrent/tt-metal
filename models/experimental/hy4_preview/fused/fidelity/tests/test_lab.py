@@ -57,7 +57,7 @@ def run_exact(device, name, kt, ct, rows=8, fmt="bfp8", fidelity="lofi", seed=0,
     where = [(r, c, out[r, c].item(), want[r, c].item()) for r, c in (out != want).nonzero()[:8].tolist()]
     if bad:
         logger.info(f"HY4_MK9 exact {name}: (row, column, device, exact) of the first differences: {where}")
-    if kwargs.get("layout", "dense").endswith("_split"):
+    if kwargs.get("layout", "dense").endswith("_split"):  # custom_mm's finalize
         bound = (x.double().abs() @ stored.double().abs()) * 2.0**-7
         assert ((out.double() - want.double()).abs() <= bound).all(), f"{name}: beyond the BF16 cut of the merge: {where}"
     else:
@@ -133,3 +133,20 @@ def test_long_k(device):
 
 def test_long_k_split(device):
     run_exact(device, "K 6144 hifi4 dense_split", 192, 2, fidelity="hifi4", kb=32, layout="dense_split")
+
+
+@pytest.mark.parametrize("layout", ["default_split_exact", "dense_split_exact"])
+@pytest.mark.parametrize("fidelity", ["lofi", "hifi2", "hifi4", "p02"])
+@pytest.mark.parametrize("shape", [(4, 2, 8, 2, 1), (4, 2, 4, 2, 1), (6, 3, 8, 2, 3), (2, 8, 8, 1, 2), (192, 2, 8, 32, 1)])
+def test_exact_merge(device, shape, fidelity, layout):
+    """SplitAcc layouts with hifi_mm_merge: every sum exact. shape: (K tiles, ct, rows, block, matmuls per launch:
+    with more than one, the matmul after a merge and a pack must still be right)."""
+    kt, ct, rows, kb, reps = shape
+    if layout.startswith("default") and ct > 4:
+        pytest.skip("4 FP32 tiles of 64 rows fit DEST")
+    run_exact(device, f"merge {shape} {fidelity} {layout}", kt, ct, rows=rows, fidelity=fidelity, kb=kb, layout=layout, reps=reps)
+
+
+@pytest.mark.parametrize("fidelity", ["lofi", "hifi2", "hifi4"])
+def test_exact_merge_column_major(device, fidelity):
+    run_exact(device, f"merge column-major {fidelity}", 6, 4, fidelity=fidelity, layout="dense_split_exact", column_major=True)
