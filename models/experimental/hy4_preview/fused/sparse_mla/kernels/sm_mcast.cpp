@@ -6,8 +6,8 @@
 // converted to the S-block's 8 attention cores, into their cb_k. A chunk occupies SLABS slabs of cb_k on the
 // receivers, at cb_k's base + (chunk index % 2) * chunk bytes: cb_k has the same L1 address on every core (it is
 // one CB over the readers and the attention cores; the readers use it for its address only) and the receivers
-// reserve and publish it one chunk at a time. Slabs past the valid ones of a chunk are never converted:
-// converter 0 sends its slab 0 in their place, which is finite data under the mask.
+// reserve and publish it one chunk at a time. Slabs past the valid ones of a chunk are never converted: a
+// converter sends its first slab in their place, which is finite data under the mask.
 //
 // Per chunk of the S-block: wait for this core's own slabs, wait until all receivers have reserved the chunk
 // (`sem_ready`, counted up by them on every converter), send, wait for the writes to land, count the chunk up on
@@ -75,8 +75,11 @@ void kernel_main() {
             noc_async_write_multicast(
                 src + i * slab_bytes, rect | (dst + (conv + i * NCONV) * slab_bytes), slab_bytes, DESTS);
         }
-        if (conv == 0) {
-            for (uint32_t slab = slabs; slab < SLABS; ++slab) {
+        for (uint32_t slab = slabs; slab < SLABS; ++slab) {
+            // a slab nobody converted: filled by the converter it would belong to, or by converter 0 when that
+            // one has no slab of this chunk, with the sender's first slab
+            const uint32_t filler = sm::own_slabs<NCONV>(slabs, slab % NCONV) ? slab % NCONV : 0;
+            if (filler == conv) {
                 noc_async_write_multicast(src, rect | (dst + slab * slab_bytes), slab_bytes, DESTS);
             }
         }
