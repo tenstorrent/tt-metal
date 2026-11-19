@@ -148,23 +148,26 @@ def test_moe_real_tp32(device, layer):
     )
     check(f"real L{layer} shared expert (2 BFP4 terms, TP32 shares summed) vs reference", r_shared, sums["shared"], 0.99)
 
-    # router: exact picks per row against the reference's (reference/moe.py route on the same x)
-    score_err = (d_scores - r_scores).abs().max().item()
-    same = [set(d_idx[r].tolist()) == set(r_idx[r].tolist()) for r in range(32)]
-    ordered = sum(d_idx[r].tolist() == r_idx[r].tolist() for r in range(32))
-    biased = r_scores + router_b.float()
+    # router: exact picks per row against the host router (reference/moe.py route) on the x the device has (BF16)
+    b_scores, b_idx, _ = L.route_golden(x.to(torch.bfloat16).float(), router_w, router_b)
+    score_err = (d_scores - b_scores).abs().max().item()
+    same = [set(d_idx[r].tolist()) == set(b_idx[r].tolist()) for r in range(32)]
+    ordered = sum(d_idx[r].tolist() == b_idx[r].tolist() for r in range(32))
+    unrounded = sum(set(d_idx[r].tolist()) == set(r_idx[r].tolist()) for r in range(32))
+    biased = b_scores + router_b.float()
     top9 = biased.topk(9, dim=-1).values
     margins = top9[:, 7] - top9[:, 8]
     cut = top9[:, 7]
     below = (cut - biased.gather(1, d_idx).min(dim=-1).values).max().item()
-    r_w_for = r_scores.gather(1, d_idx)
+    r_w_for = b_scores.gather(1, d_idx)
     r_w_for = r_w_for / r_w_for.sum(dim=-1, keepdim=True) * 2.827
     w_off = ((d_w - r_w_for).abs() / r_w_for).max().item()
     logger.info(
         f"HY4_MK5 real L{layer} router: {sum(same)}/32 rows have exactly the reference's 8 picks ({ordered}/32 in the "
         f"same order); score max_abs_err={score_err:.2e}; smallest reference margin 8th-9th {margins.min().item():.2e}; "
         f"margins of the rows that differ {[f'{margins[r].item():.1e}' for r in range(32) if not same[r]]}; the worst "
-        f"device pick is {below:.2e} below the reference's cut; weights within {w_off:.2e} relative (BF16)"
+        f"device pick is {below:.2e} below the reference's cut; weights within {w_off:.2e} relative (BF16); "
+        f"against the router on the unrounded x {unrounded}/32"
     )
     r_followed = reference_sum(x, d_idx, r_w_for, gate_up, down) + r_shared
     check(
