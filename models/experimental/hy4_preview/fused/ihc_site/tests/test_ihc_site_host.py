@@ -64,7 +64,7 @@ def host(request, monkeypatch):
     monkeypatch.setattr(dev, "MOCK", False)
     monkeypatch.setattr(dev, "IhcSite", lambda device, cfg, **kw: HostSite(None, cfg, **kw))
     monkeypatch.setattr(dev, "TtForm", HostTtForm)
-    monkeypatch.setattr(dev, "_lanes", lambda device: lanes)
+    monkeypatch.setattr(dev, "_probe", lambda device: {"lanes": lanes, "unpack_high": True})
     monkeypatch.setattr(
         dev, "ttnn", types.SimpleNamespace(to_torch=lambda t: t, float32=ttnn.float32, bfloat16=ttnn.bfloat16)
     )

@@ -27,7 +27,7 @@ from models.experimental.hy4_preview.fused.common import tracing
 from models.experimental.hy4_preview.fused.ihc_site import layout
 from models.experimental.hy4_preview.fused.ihc_site.op import (
     IhcSite,
-    detect_lanes,
+    probe_device,
     golden_post,
     golden_pre,
     probe_pages,
@@ -47,15 +47,28 @@ TRACE_REGION_BYTES = 8 << 20
 # One device for the whole module (every case is one chip; the latency cases need the trace region).
 pytestmark = pytest.mark.use_module_device({"trace_region_size": TRACE_REGION_BYTES})
 
-_LANES = {}
+_PROBE = {}
+
+
+def _probe(device) -> dict:
+    """What the SFPU probe finds on this device (once per run; the first program a run executes)."""
+    if not _PROBE:
+        _PROBE.update(probe_device(device))
+        logger.info(f"HY4_IHC_SITE SFPU lanes on this device: {_PROBE['lanes']}; unpacker reaches DEST slots 4..7: {_PROBE['unpack_high']}")
+    return _PROBE
 
 
 def _lanes(device) -> str:
-    """The SFPU lane layout measured on this device (once per run): the first program a run executes is the probe."""
-    if "lanes" not in _LANES:
-        _LANES["lanes"] = detect_lanes(device)
-        logger.info(f"HY4_IHC_SITE SFPU lanes on this device: {_LANES['lanes']}")
-    return _LANES["lanes"]
+    return _probe(device)["lanes"]
+
+
+def _site(device, cfg, **kw):
+    """An IhcSite laid out as the probe says this device needs it."""
+    found = _probe(device)
+    low = not found["unpack_high"] or bool(os.environ.get("HY4_IHC_LOW_UNPACK"))  # the variable: mock compile of it
+    if low and kw.get("num_cores", 8) > 32:
+        pytest.skip("low_unpack: the root core takes at most 4 exchange pages (32 cores)")
+    return IhcSite(device, cfg, lanes=found["lanes"], low_unpack=low, **kw)
 
 
 def _bf16(t: torch.Tensor) -> torch.Tensor:
@@ -267,7 +280,10 @@ def test_probe_lanes(device):
     logger.info(f"HY4_IHC_SITE probe hsum8: max_rel={err:.3e} all lanes equal={bool((hs == hs[:, :1]).all())}")
     chk.true("hsum8 leaves the row sum on every lane", err < 1e-6)
     chk.true("x * 3 + x is exact", torch.equal(layout.unit_get(out, 4, lanes), 4.0 * a))
-    chk.true("DEST slot 7", torch.equal(layout.unit_get(out, 5, lanes), layout.unit_get(const, 0, lanes)))
+    high = torch.equal(layout.unit_get(out, 5, lanes), layout.unit_get(const, 0, lanes))
+    logger.info(f"HY4_IHC_SITE probe unpacker reaches DEST slot 7: {high} (if not, the cases run with low_unpack)")
+    for unit, slot in ((8, 7), (9, 5), (10, 4)):
+        chk.true(f"SFPU store and load in DEST slot {slot}", torch.equal(layout.unit_get(out, unit, lanes), a))
     rs = layout.unit_get(out, 6, lanes)
     err_rs = ((rs.double() - a.double().rsqrt()).abs() * a.double().sqrt()).max().item()
     sg = layout.unit_get(out, 7, lanes)
@@ -321,7 +337,7 @@ def test_pre(device, C, K, weights, T):
     cfg = IHCConfig(dim=C)
     fn, base, scale = _params(cfg, weights, seed=3)
     x, _ = _inputs(cfg, T, seed=0)
-    site = IhcSite(device, cfg, num_cores=K, lanes=_lanes(device))
+    site = _site(device, cfg, num_cores=K)
     params = site.site_params(fn, base, scale)
     d_x = site.streams_to_device(x)
     d_y = site.pre(d_x, params, debug=True)
@@ -378,7 +394,7 @@ def test_post(device, C, K, T, f_dtype):
     g = torch.Generator().manual_seed(5)
     pre = torch.sigmoid(torch.randn(T, cfg.n, generator=g)) + cfg.eps
     post = cfg.magnitude * torch.sigmoid(torch.randn(T, cfg.n, generator=g)) + cfg.eps
-    site = IhcSite(device, cfg, num_cores=K, f_dtype=f_dtype, lanes=_lanes(device))
+    site = _site(device, cfg, num_cores=K, f_dtype=f_dtype)
     site.coef_to_device(pre, post)
     d_x = site.streams_to_device(x)
     site.post(d_x, site.rows_to_device(f))
@@ -406,7 +422,7 @@ def test_post_pre(device, C, K, weights, T, y_dtype):
     fn_a, base_a, scale_a = _random_params(cfg, 0.01 if C == C_HY4 else 1.0, seed=11)
     fn_b, base_b, scale_b = _params(cfg, weights, seed=12)
     x, f = _inputs(cfg, T, seed=6)
-    site = IhcSite(device, cfg, num_cores=K, y_dtype=y_dtype, lanes=_lanes(device))
+    site = _site(device, cfg, num_cores=K, y_dtype=y_dtype)
     params_a = site.site_params(fn_a, base_a, scale_a)
     params_b = site.site_params(fn_b, base_b, scale_b)
     d_x = site.streams_to_device(x)
@@ -462,7 +478,7 @@ def test_precision_projection(device, width, K):
     fn = _bf16(torch.randn(cfg.mix_hc, cfg.n * cfg.dim, generator=g) * 0.02)
     base, scale = torch.zeros(cfg.mix_hc), torch.ones(2)
     x = torch.randn(T, cfg.n, cfg.dim, generator=g)
-    site = IhcSite(device, cfg, num_cores=K, lanes=_lanes(device))
+    site = _site(device, cfg, num_cores=K)
     site.pre(site.streams_to_device(x), site.site_params(fn, base, scale), debug=True)
     if MOCK:
         return
@@ -496,7 +512,7 @@ def test_layers(device, T):
     pre(L0 attn), then post(attn) + pre(MLP) and post(MLP) + pre(next attn) alternating."""
     cfg = IHCConfig()
     K = 8
-    site = IhcSite(device, cfg, num_cores=K, lanes=_lanes(device))
+    site = _site(device, cfg, num_cores=K)
     sites = [(layer, s) for layer in range(6) for s in ("hc_attn_layer", "hc_mlp_layer")]
     weights = [_checkpoint_params(layer, s) for layer, s in sites]
     params = [site.site_params(*w) for w in weights]
@@ -538,7 +554,7 @@ def _latency(device, K, root_exchange, label):
     T = 8
     fn, base, scale = _random_params(cfg, 0.01, seed=3)
     x, f = _inputs(cfg, T, seed=0)
-    site = IhcSite(device, cfg, num_cores=K, lanes=_lanes(device), root_exchange=root_exchange)
+    site = _site(device, cfg, num_cores=K, root_exchange=root_exchange)
     params = site.site_params(fn, base, scale)
     d_x = site.streams_to_device(x)
     d_f = site.rows_to_device(f * 1e-3)  # small, so the replayed post-mixes keep the streams finite
@@ -555,7 +571,7 @@ def _latency(device, K, root_exchange, label):
     }
     # Experiment: the 4 streams pages of a batch in one unpacker run. Its own site object (its own coefficient
     # state), on the same tensors; checked bit for bit against the default path before it is timed.
-    fast = IhcSite(device, cfg, num_cores=K, lanes=_lanes(device), block_unpack=True, root_exchange=root_exchange)
+    fast = _site(device, cfg, num_cores=K, block_unpack=True, root_exchange=root_exchange)
     fast_programs = {
         "pre (block unpack)": lambda: fast.pre(d_x, params, d_y),
         "post (block unpack)": lambda: fast.post(d_x, d_f),
@@ -646,7 +662,7 @@ def test_root_exchange(device, C, K):
     fn_a, base_a, scale_a = _random_params(cfg, 0.01 if C == C_HY4 else 1.0, seed=11)
     fn_b, base_b, scale_b = _random_params(cfg, 0.01 if C == C_HY4 else 1.0, seed=12)
     x, f = _inputs(cfg, T, seed=6)
-    site = IhcSite(device, cfg, num_cores=K, lanes=_lanes(device), root_exchange=True)
+    site = _site(device, cfg, num_cores=K, root_exchange=True)
     params_a = site.site_params(fn_a, base_a, scale_a)
     params_b = site.site_params(fn_b, base_b, scale_b)
     d_x = site.streams_to_device(x)

@@ -110,9 +110,13 @@ class IhcSite:
         lanes: str = None,
         block_unpack: bool = False,
         root_exchange: bool = None,
+        low_unpack: bool = False,
     ):
         self.device = device
         self.block_unpack = block_unpack  # the 4 streams pages of a batch in one unpacker run (experiment)
+        # fallback: unpack into DEST slots 0..3 only (probe_device: whether the unpacker reaches the upper slots)
+        self.low_unpack = low_unpack
+        assert not (low_unpack and num_cores > 32), "low_unpack: the root core takes at most 4 exchange pages"
         self.cfg = cfg or IHCConfig()
         assert self.cfg.n == 4, "the page layout holds 4 streams"
         self.C = self.cfg.dim
@@ -271,6 +275,7 @@ class IhcSite:
             ("stop_after", stop_after),
             ("debug", int(debug)),
             ("block_unpack", int(self.block_unpack)),
+            ("low_unpack", int(self.low_unpack)),
         ]
         config = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -354,18 +359,25 @@ def probe_pages():
     return 0.5 + index / 256.0, 100.0 + index
 
 
-def detect_lanes(device) -> str:
-    """Which columns one SFPU register loads, measured on the device: "half" or "evenodd" (layout.SFPU_LANES).
-    On the mock Galaxy nothing runs: returns the documented value."""
+def probe_device(device) -> dict:
+    """What the SFPU probe finds on the device:
+        lanes        which columns one SFPU register loads: "half" or "evenodd" (layout.SFPU_LANES)
+        unpack_high  whether the unpacker writes fp32 pages into DEST slots above 3 (if not: IhcSite(low_unpack=True))
+    On the mock Galaxy nothing runs: the documented values."""
     site = IhcSite(device, IHCConfig(dim=128), num_cores=1)
     page, const = probe_pages()
     out, _ = site.probe(page, const)
     if os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"):
-        return layout.SFPU_LANES
+        return {"lanes": layout.SFPU_LANES, "unpack_high": True}
     same = tuple(c for c in range(16) if torch.equal(out[0:4, c], page[0:4, c]))
     lanes = {tuple(range(8)): "half", tuple(range(0, 16, 2)): "evenodd"}.get(same)
     assert lanes is not None, f"SFPU probe: unit 0 came back on columns {same}"
-    return lanes
+    high = torch.equal(layout.unit_get(out, 5, lanes), layout.unit_get(const, 0, lanes))
+    return {"lanes": lanes, "unpack_high": high}
+
+
+def detect_lanes(device) -> str:
+    return probe_device(device)["lanes"]
 
 
 # ---------------------------------------------------------------------- golden

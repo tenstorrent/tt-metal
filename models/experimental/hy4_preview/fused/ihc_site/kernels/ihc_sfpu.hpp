@@ -85,6 +85,17 @@ sfpi_inline sfpi::vFloat hsum8(sfpi::vFloat v) {
     return v;
 }
 
+// A whole page from DEST slot FROM to slot TO (the low_unpack fallback of ihc_site.cpp: pages are unpacked into
+// slots 0..3 only and moved up by the SFPU).
+template <int FROM, int TO>
+inline void copy_page() {
+#pragma GCC unroll 32
+    for (int u = 0; u < SLOT; u++) {
+        sfpi::vFloat v = sfpi::dst_reg[FROM * SLOT + u];
+        sfpi::dst_reg[TO * SLOT + u] = v;
+    }
+}
+
 // The running sums start at zero; the projection accumulates into face 0 of the scratch slot.
 inline void zero_state() {
     sfpi::vFloat z = 0.0f;
@@ -297,7 +308,8 @@ inline void stat_cells() {
 // Probe (test_probe_lanes): what one SFPU register holds and what the lane rotation does. In: a page in slot 0.
 // Out (slot 6): unit 0 = the register loaded from unit 0, 1 = that register rotated once, 2 = the register loaded
 // from unit 1, 3 = hsum8 of the unit 0 register, 4 = unit 0 register * 3 + its own value (one multiply-add),
-// 5 = unit 0 of slot 7 (the page unpacked there), 6 = rsqrt, 7 = sigmoid of the unit 0 register.
+// 5 = unit 0 of slot 7 (the page unpacked there), 6 = rsqrt, 7 = sigmoid of the unit 0 register, 8..10 = the
+// unit 0 register after an SFPU store to and load from slots 7, 5, 4.
 inline void probe_cells() {
     sfpi::vFloat a = sfpi::dst_reg[0];
     sfpi::dst_reg[U_COEF + 0] = a;
@@ -310,6 +322,17 @@ inline void probe_cells() {
     sfpi::dst_reg[U_COEF + 4] = a * three + a;
     sfpi::vFloat c = sfpi::dst_reg[U_CONST];
     sfpi::dst_reg[U_COEF + 5] = c;
+    // units 8..10: the unit 0 register stored to slots 7, 5 and 4 by the SFPU and read back (SFPU access to the
+    // upper slots, apart from whether the unpacker reaches them)
+    sfpi::dst_reg[U_CONST + 2 * FACE] = a;
+    sfpi::dst_reg[U_SCR] = a;
+    sfpi::dst_reg[U_ROWS] = a;
+    sfpi::vFloat b7 = sfpi::dst_reg[U_CONST + 2 * FACE];
+    sfpi::dst_reg[U_COEF + 8] = b7;
+    sfpi::vFloat b5 = sfpi::dst_reg[U_SCR];
+    sfpi::dst_reg[U_COEF + 9] = b5;
+    sfpi::vFloat b4 = sfpi::dst_reg[U_ROWS];
+    sfpi::dst_reg[U_COEF + 10] = b4;
 }
 
 // Second DEST section of the probe: slots 6 and 7 as the first section left them (nothing clears DEST in between).

@@ -90,6 +90,9 @@ constexpr bool root_exchange = get_named_compile_time_arg_val("root_exchange") =
 constexpr uint32_t stop_after = get_named_compile_time_arg_val("stop_after");
 // the 4 streams pages of a batch in one unpacker run (16 faces) instead of 4 (latency experiment)
 constexpr bool block_unpack = get_named_compile_time_arg_val("block_unpack") == 1;
+// fallback, chosen from the probe: unpack pages into DEST slots 0..3 only and move those that belong higher with
+// the SFPU (the unpacker's reach beyond slot 3 of an fp32 DEST is what the probe checks)
+constexpr bool low_unpack = get_named_compile_time_arg_val("low_unpack") == 1;
 // tests only: leave this core's scratch page (projection, partial sums, mixes, coefficients) in the debug tensor
 constexpr bool debug = get_named_compile_time_arg_val("debug") == 1;
 
@@ -273,6 +276,17 @@ ALWI void copy_from(uint32_t cb) {
 
 ALWI void sfpu_setup() { MATH((_llk_math_eltwise_unary_sfpu_init_<SfpuType::unused>())); }
 
+// One page of `cb` into DEST slot `slot` (4..7): straight there, or through slot `via` (0..3) with low_unpack.
+template <int SLOT_TO, int VIA>
+ALWI void copy_page_to(uint32_t cb, uint32_t tile) {
+    if constexpr (low_unpack) {
+        copy_tile(cb, tile, VIA);
+        IHC_SFPU(ihc::copy_page<VIA, SLOT_TO>);
+    } else {
+        copy_tile(cb, tile, SLOT_TO);
+    }
+}
+
 // An empty DEST section: gives the packer the section the math thread just committed.
 ALWI void pack_page(uint32_t slot, uint32_t cb) {
     cb_reserve_back(cb, 1);
@@ -326,10 +340,10 @@ void kernel_main() {
     tile_regs_acquire();
     copy_from(cb_x);
     if constexpr (do_pre) {
-        copy_tile(cb_const, 0, 7);
+        copy_page_to<7, 0>(cb_const, 0);
     }
     if constexpr (do_post) {
-        copy_tile(cb_coef, 0, 6);
+        copy_page_to<6, 0>(cb_coef, 0);
     }
     IHC_SFPU(ihc::zero_state);
     tile_regs_commit();
@@ -351,7 +365,7 @@ void kernel_main() {
             if constexpr (f_fp32) {
                 unpack_pages(1);
             }
-            copy_tile(cb_f, b, 4);
+            copy_page_to<4, 3>(cb_f, b);
             if constexpr (!f_fp32) {
                 copy_from(cb_x);
             }
@@ -426,7 +440,7 @@ void kernel_main() {
             cb_wait_front(cb_coef2, 1);
             tile_regs_acquire();
             copy_from(cb_coef2);
-            copy_tile(cb_coef2, 0, 6);
+            copy_page_to<6, 0>(cb_coef2, 0);
             tile_regs_commit();
             tile_regs_wait();
             IHC_RELEASE();
