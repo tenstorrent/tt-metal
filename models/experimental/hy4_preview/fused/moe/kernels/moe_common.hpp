@@ -6,6 +6,8 @@
 // The "meta page" is one CB page at the same L1 address on every worker core of the chip. The hub core fills it and
 // multicasts it before it releases the cores (program semaphore SEM_GO):
 //   0     uint16 U, uint16 ids[U]          the union of the rows' picked experts (local expert ids of this chip)
+//   252   uint16 n_plain                   the last n_plain slots are plain SwiGLU (no clamp): the shared expert, the
+//                                          dense FFN's slices
 //   256   bf16 w[ROWS][64]                 row r's routing weight of union slot i (0 when the row did not pick it)
 //   1280  uint32 ctr_act[64]               per union slot: activation tiles delivered (multicast increments)
 //   1536  uint32 ctr_part[512]             per unit (slot * P + pair): gate|up partial sums delivered to its finisher
@@ -30,6 +32,7 @@ constexpr uint32_t SEM_GO = 0;     // hub -> every core: x and the meta page are
 constexpr uint32_t SEM_LOCAL = 1;  // BRISC -> NCRISC of the same core: the control words are valid
 
 constexpr uint32_t META_IDS = 2;
+constexpr uint32_t META_N_PLAIN = 252;
 constexpr uint32_t META_W = 256;
 constexpr uint32_t META_CTR_ACT = 1280;
 constexpr uint32_t META_CTR_PART = 1536;

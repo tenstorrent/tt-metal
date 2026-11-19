@@ -72,15 +72,21 @@ void kernel_main() {
         const uint32_t t = v - slot * pb;
         uint32_t src = static_cast<uint32_t>(ids[slot]) * expert_stride + t * item_bytes + core_offset;
         for (uint32_t blk = 0; blk < item_blocks; ++blk) {
+#ifndef HY4_NO_READ
             noc_async_read_set_trid(trid);
             for (uint32_t p = 0; p < n_pk; ++p) {
                 noc_async_read_one_packet_with_state_with_trid(w_base, src, l1_write, trid);
                 src += pkt;
                 l1_write += pkt;
             }
+#else  // measurement only: hand compute whatever the ring holds
+            l1_write += block_bytes;
+#endif
             ++issued;
             if (free_blocks == ring_blocks - extra_in_flight) {
+#ifndef HY4_NO_READ
                 noc_async_read_barrier_with_trid(trid_to_wait);
+#endif
                 cb_push_back(cb_w, block_tiles);
                 trid_to_wait = trid_to_wait == ring_blocks ? 1 : trid_to_wait + 1;
                 cb_reserve_back(cb_w, block_tiles * (extra_in_flight + 1));
@@ -96,7 +102,9 @@ void kernel_main() {
     // blocks issued but not yet pushed
     const uint32_t pending = issued < extra_in_flight ? issued : extra_in_flight;
     for (uint32_t i = 0; i < pending; ++i) {
+#ifndef HY4_NO_READ
         noc_async_read_barrier_with_trid(trid_to_wait);
+#endif
         cb_push_back(cb_w, block_tiles);
         trid_to_wait = trid_to_wait == ring_blocks ? 1 : trid_to_wait + 1;
     }

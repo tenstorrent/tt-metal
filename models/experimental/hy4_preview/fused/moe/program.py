@@ -310,10 +310,10 @@ class RoutedExperts:
         for f, c in enumerate(self.fin):
             f_rt[c.x][c.y] = [f]
         fin_ct = [CB_META, CB_PART, CB_SC, CB_OUT, CB_ACT, S, P, NF] + mc + [hub_noc.x, hub_noc.y, status_addr]
-        fin_cc = [CB_PART, CB_SC, CB_OUT, S, f32_bits(10.0), f32_bits(-10.0), f32_bits(-3.0e38)]
+        fin_cc = [CB_PART, CB_SC, CB_OUT, S, f32_bits(10.0), f32_bits(-10.0), f32_bits(-3.0e38), P, NF]
         kernels += [
             kernel("finish_writer.cpp", f_crs, fin_ct, f_rt, writer_cfg),
-            kernel("finish_compute.cpp", f_crs, fin_cc, [], compute_cfg),
+            kernel("finish_compute.cpp", f_crs, fin_cc, f_rt, compute_cfg),
         ]
 
         # down
@@ -334,12 +334,15 @@ class RoutedExperts:
         program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
         return program, [w_gate_up, w_down, self.x, self.meta, self.status, self.out]
 
-    def set_inputs(self, x, ids, weights):
-        """Host -> the hub's buffers: x [8, 6144], the union's local expert ids, weights [8, U]."""
+    def set_inputs(self, x, ids, weights, n_plain=0):
+        """Host -> the hub's buffers: x [8, 6144], the union's local expert ids, weights [8, U]; the last n_plain
+        slots are plain SwiGLU (no clamp)."""
         from .layout import meta_words, to_row_tiles
 
         host_x = ttnn.from_torch(to_row_tiles(x.float()), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
-        host_meta = ttnn.from_torch(meta_words(ids, weights), dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT)
+        host_meta = ttnn.from_torch(
+            meta_words(ids, weights, n_plain), dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT
+        )
         ttnn.copy_host_to_device_tensor(host_x, self.x)
         ttnn.copy_host_to_device_tensor(host_meta, self.meta)
 

@@ -4,7 +4,8 @@
 // Finisher control of the Hy4 decode MoE program (BRISC, NOC1) (fused/moe/program.py). This core finishes the units
 // u = slot * P + pair with u % NF == f, in order.
 //
-// 1. Wait (bounded) for the hub's release; the unit count goes to the compute threads (mailboxes).
+// 1. Wait (bounded) for the hub's release; the unit count and the first plain slot go to the compute threads
+//    (mailboxes).
 // 2. Unit u is ready when its counter in the meta page reached S (the gate|up cores wrote its S partials into
 //    entry u / NF of the partial buffer and incremented it). Then its scale tile (row r = w[r][slot], FP32) and the
 //    partials are handed to compute.
@@ -61,9 +62,14 @@ void kernel_main() {
     }
     const uint32_t total = U * P;
     const uint32_t n_units = total > f ? (total - f + NF - 1) / NF : 0;
-    ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, n_units);
-    ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, n_units);
-    ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, n_units);
+    // compute works out its units from U; the last n_plain slots get no clamp
+    const uint32_t n_plain = released ? meta16[hy4moe::META_N_PLAIN / 2] : 0;
+    const uint32_t first_plain = U > n_plain ? U - n_plain : 0;
+    for (const auto thread :
+         {ckernel::ThreadId::UnpackThreadId, ckernel::ThreadId::MathThreadId, ckernel::ThreadId::PackThreadId}) {
+        ckernel::mailbox_write(thread, n_units);
+        ckernel::mailbox_write(thread, first_plain);
+    }
     bool timed_out = !released;
 
     uint32_t pushed = 0;
@@ -73,7 +79,8 @@ void kernel_main() {
         if (pushed < n_units) {
             const uint32_t u = f + pushed * NF;
             invalidate_l1_cache();
-            if (ctr_part[u] >= S || spins >= HY4_SPIN_LIMIT) {
+            // after one timeout nothing is waited for any more: the program only has to end
+            if (ctr_part[u] >= S || timed_out || spins >= HY4_SPIN_LIMIT) {
                 timed_out = timed_out || ctr_part[u] < S;
                 spins = 0;
                 const uint32_t slot = u / P;

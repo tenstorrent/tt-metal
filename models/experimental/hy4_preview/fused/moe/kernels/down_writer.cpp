@@ -56,7 +56,9 @@ void kernel_main() {
 
     bool timed_out = !released;
     for (uint32_t i = 0; i < U; ++i) {
-        timed_out = !hy4moe::wait_ge(&ctr_act[i], P) || timed_out;
+        if (!timed_out) {  // after one timeout nothing is waited for any more: the program only has to end
+            timed_out = !hy4moe::wait_ge(&ctr_act[i], P);
+        }
         cb_push_back(cb_act, P);
     }
 

@@ -5,12 +5,14 @@
 // pair of gate / up tile columns) sum the S FP32 partial sums the gate|up cores delivered, apply the routed expert's
 // activation and the rows' routing weights:
 //     act = silu(min(gate, limit)) * clamp(up, -limit, limit) * w[row]
-// packed as one BF16 [ROWS, 32] tile (the down cores' in0).
+// packed as one BF16 [ROWS, 32] tile (the down cores' in0). The units of the slots from first_plain on (the shared
+// expert, the dense FFN) are plain SwiGLU: no clamp.
 //
 // cb_part: entry n = unit n's S partials, each [gate tile, up tile] (FP32). cb_sc: one FP32 tile per unit, row r
 // filled with w[r][slot] (the writer builds it).
 //
-// compile-time args: [cb_part, cb_sc, cb_act, S, limit, -limit, -big] (float bits)
+// runtime args: [f] (this core finishes the units u = slot * P + pair with u % NF == f)
+// compile-time args: [cb_part, cb_sc, cb_act, S, limit, -limit, -big (float bits), P, NF]
 
 #include <cstdint>
 
@@ -53,13 +55,20 @@ void kernel_main() {
     constexpr uint32_t limit = get_compile_time_arg_val(4);
     constexpr uint32_t neg_limit = get_compile_time_arg_val(5);
     constexpr uint32_t neg_big = get_compile_time_arg_val(6);
+    constexpr uint32_t P = get_compile_time_arg_val(7);
+    constexpr uint32_t NF = get_compile_time_arg_val(8);
 
     compute_kernel_hw_startup(cb_part, cb_sc, cb_act);
 
+    const uint32_t f = get_arg_val<uint32_t>(0);
     uint32_t n_units = 0;
+    uint32_t first_plain = 0;  // slots from here on are plain SwiGLU (no clamp)
     UNPACK(n_units = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     MATH(n_units = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     PACK(n_units = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+    UNPACK(first_plain = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+    MATH(first_plain = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+    PACK(first_plain = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
 
     for (uint32_t n = 0; n < n_units; ++n) {
         const uint32_t base = n * 2 * S;
@@ -85,9 +94,11 @@ void kernel_main() {
         copy_init(cb_sc);
         copy_tile(cb_sc, 0, 2);
 
-        clamp_tile_init();
-        clamp_rows(0, neg_big, limit);
-        clamp_rows(1, neg_limit, limit);
+        if ((f + n * NF) / P < first_plain) {
+            clamp_tile_init();
+            clamp_rows(0, neg_big, limit);
+            clamp_rows(1, neg_limit, limit);
+        }
         silu_tile_init();
         silu_rows(0);
         mul_binary_tile_init();

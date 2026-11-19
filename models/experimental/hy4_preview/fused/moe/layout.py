@@ -187,14 +187,15 @@ def from_row_tiles(t, rows=ROWS):
     return t.reshape(n_tiles, 2, rows, 16).permute(2, 0, 1, 3).reshape(rows, n_tiles * TILE)
 
 
-def meta_words(ids, weights):
-    """The routing result as the hub takes it: uint16 [1, 640] = [U, ids (local expert ids), 0.. | BF16 bits of
-    w[ROWS][64]], weights [ROWS, U]."""
+def meta_words(ids, weights, n_plain=0):
+    """The routing result as the hub takes it: uint16 [1, 640] = [U, ids (local expert ids), 0.., n_plain at word
+    126 | BF16 bits of w[ROWS][64]], weights [ROWS, U]. The last n_plain slots are plain SwiGLU (no clamp)."""
     U = len(ids)
     assert U <= 64 and tuple(weights.shape) == (ROWS, U), (U, weights.shape)
     head = torch.zeros(128, dtype=torch.int32)
     head[0] = U
     head[1 : 1 + U] = torch.as_tensor(ids, dtype=torch.int32)
+    head[126] = n_plain
     w = torch.zeros(ROWS, 64)
     w[:, :U] = weights
     bits = w.to(torch.bfloat16).view(torch.int16).to(torch.int32) & 0xFFFF
@@ -210,14 +211,16 @@ def swiglu(gate, up, limit=10.0):
     return torch.nn.functional.silu(gate.clamp(max=limit)) * up.clamp(min=-limit, max=limit)
 
 
-def partial_golden(x, ids, weights, gate, up, down, limit=10.0):
+def partial_golden(x, ids, weights, gate, up, down, limit=10.0, n_plain=0):
     """The chip's partial output [ROWS, 6144]: sum over the union slots i of
     w[:, i] * swiglu(x @ gate[ids[i]].T, x @ up[ids[i]].T) @ down[ids[i]].T, with the chip's share of the weights
     (gate, up: [E, I_c, 6144]; down: [E, 6144, I_c]). Summed over the chips of a tensor-parallel split, or over the
-    chips' experts, this is reference/moe.py Hy4MoE.routed."""
+    chips' experts, this is reference/moe.py Hy4MoE.routed. The last n_plain slots are plain SwiGLU (the shared
+    expert, the dense FFN: reference/moe.py Hy4FFN)."""
     out = torch.zeros(x.shape[0], down.shape[1], dtype=torch.float64)
     x = x.double()
     for i, e in enumerate(ids):
-        act = swiglu(x @ gate[e].double().T, x @ up[e].double().T, limit) * weights[:, i : i + 1].double()
+        lim = limit if i < len(ids) - n_plain else float("inf")
+        act = swiglu(x @ gate[e].double().T, x @ up[e].double().T, lim) * weights[:, i : i + 1].double()
         out += act @ down[e].double().T
     return out.float()
