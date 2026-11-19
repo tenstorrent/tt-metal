@@ -87,10 +87,20 @@ void kernel_main() {
 #endif
 
     // 1. x to every core; the router cores start
-    noc_async_write_multicast(x_addr, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, x_l1), x_bytes, mc_dests);
-    noc_async_write_barrier();
-    noc_semaphore_inc_multicast(
-        get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, get_semaphore(hy4moe::SEM_X)), 1, mc_dests);
+    // Every NOC wait is bounded: a hub that cannot send says so in the status words and ends; the other cores then
+    // give up on their own bounded waits.
+    uint32_t failed = 0;
+    if (!hy4moe::grid_mcast_write(x_addr, mc_x0, mc_y0, mc_x1, mc_y1, x_l1, x_bytes, mc_dests)) {
+        failed = 1;
+    } else if (!hy4moe::writes_flushed()) {
+        failed = 4;
+    } else if (!hy4moe::grid_mcast_inc(mc_x0, mc_y0, mc_x1, mc_y1, get_semaphore(hy4moe::SEM_X), mc_dests)) {
+        failed = 3;
+    }
+    if (failed) {
+        status[hy4moe::ST_HUB] = failed;
+        return;
+    }
 
 #ifdef HY4_TIMING
     status[hy4moe::ST_HUB_TIMING] = hy4moe::now() - t0;
@@ -215,12 +225,16 @@ void kernel_main() {
     meta16[hy4moe::META_N_PLAIN / 2] = static_cast<uint16_t>(n_plain);
 
     // 5. the meta page to every core, then the release
-    noc_async_write_multicast(
-        meta_l1, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, meta_l1), hy4moe::META_BYTES, mc_dests);
-    noc_async_write_barrier();
-    noc_semaphore_inc_multicast(
-        get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, get_semaphore(hy4moe::SEM_GO)), 1, mc_dests);
-    noc_async_atomic_barrier();
+    if (!hy4moe::grid_mcast_write(meta_l1, mc_x0, mc_y0, mc_x1, mc_y1, meta_l1, hy4moe::META_BYTES, mc_dests)) {
+        failed = 2;
+    } else if (!hy4moe::writes_flushed()) {
+        failed = 4;
+    } else if (!hy4moe::grid_mcast_inc(mc_x0, mc_y0, mc_x1, mc_y1, get_semaphore(hy4moe::SEM_GO), mc_dests)) {
+        failed = 3;
+    } else if (!hy4moe::atomics_flushed()) {
+        failed = 4;
+    }
+    status[hy4moe::ST_HUB] = failed;
 #ifdef HY4_TIMING
     status[hy4moe::ST_HUB_TIMING + 2] = hy4moe::now() - t0;
 #endif

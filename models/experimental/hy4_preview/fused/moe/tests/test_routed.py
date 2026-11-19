@@ -68,8 +68,8 @@ def test_routed_tp_random(device, share, U):
     if MOCK:
         return
     out, status = op.read_output()
-    logger.info(f"HY4_MK5 routed {share} U={U} status {status[:4]}")
-    assert status[1:4] == [0, 0, 0], f"a core timed out: {[hex(v) for v in status[:4]]}"
+    logger.info(f"HY4_MK5 routed {share} U={U} status {status[:6]}")
+    assert status[1:6] == [0, 0, 0, 0, 0], f"a core timed out: {[hex(v) for v in status[:6]]}"
     xb = x.to(torch.bfloat16).float()
     wb = w.to(torch.bfloat16).float()
     rounded = L.partial_golden(
@@ -102,8 +102,8 @@ def test_routed_ep_random(device, n):
     if MOCK:
         return
     out, status = op.read_output()
-    logger.info(f"HY4_MK5 routed ep picked={n} status {status[:4]}")
-    assert status[1:4] == [0, 0, 0], f"a core timed out: {[hex(v) for v in status[:4]]}"
+    logger.info(f"HY4_MK5 routed ep picked={n} status {status[:6]}")
+    assert status[1:6] == [0, 0, 0, 0, 0], f"a core timed out: {[hex(v) for v in status[:6]]}"
     if n == 0:
         assert out.abs().max().item() == 0.0
         return
@@ -174,5 +174,5 @@ def test_routed_gain(device, share):
             if MOCK:
                 continue
             out, status = op.read_output()
-            assert status[1:4] == [0, 0, 0], f"a core timed out: {[hex(v) for v in status[:4]]}"
+            assert status[1:6] == [0, 0, 0, 0, 0], f"a core timed out: {[hex(v) for v in status[:6]]}"
             check(f"gain {share} correction {correction[0]:.5f}/{correction[1]:.5f}, {label}", golden, out, 0.999)

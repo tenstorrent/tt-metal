@@ -74,8 +74,8 @@ def test_chip_router_and_experts_random(device, share, candidates):
     if MOCK:
         return
     out, status = op.read_output()
-    logger.info(f"HY4_MK5 chip {share} status {[hex(v) for v in status[:5]]}")
-    assert status[1:5] == [0, 0, 0, 0], f"a core timed out: {[hex(v) for v in status[:5]]}"
+    logger.info(f"HY4_MK5 chip {share} status {[hex(v) for v in status[:6]]}")
+    assert status[1:6] == [0, 0, 0, 0, 0], f"a core timed out: {[hex(v) for v in status[:6]]}"
     ids, weights = check_router(op, x, weight, bias, f"{share} random")
     union, w = L.union_of(ids, weights)
     w = torch.cat((w, torch.ones(L.ROWS, 1)), dim=1)
@@ -111,7 +111,7 @@ def test_chip_router_and_experts_ep_random(device, base):
     if MOCK:
         return
     out, status = op.read_output()
-    assert status[1:5] == [0, 0, 0, 0], f"a core timed out: {[hex(v) for v in status[:5]]}"
+    assert status[1:6] == [0, 0, 0, 0, 0], f"a core timed out: {[hex(v) for v in status[:6]]}"
     ids, weights = check_router(op, x, weight, bias, f"ep experts {base}..{base + 7}")
     union, w = L.union_of(ids, weights, expert_base=base, expert_count=8)
     logger.info(f"HY4_MK5 chip ep: {len(union)} of the chip's 8 experts picked: {union}")

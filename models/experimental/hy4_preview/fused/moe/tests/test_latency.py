@@ -65,7 +65,7 @@ def test_chip_latency(device, share):
         op.set_x(x)
         ms = replay_ms(device, lambda: op(w_gu, w_dn))
         out, status = op.read_output()
-        assert status[1:5] == [0, 0, 0, 0], f"a core timed out: {[hex(v) for v in status[:5]]}"
+        assert status[1:6] == [0, 0, 0, 0, 0], f"a core timed out: {[hex(v) for v in status[:6]]}"
         _, ids, weights = op.read_router()
         assert all(sorted(ids[r].tolist()) == picks[r] for r in range(L.ROWS)), ids
         union, w = L.union_of(ids, weights)

@@ -72,17 +72,24 @@ void kernel_main() {
                 }
             }
             constexpr uint32_t cand_bytes = ROWS * K * sizeof(hy4moe::Candidate);
-            noc_async_write(scratch + 136, get_noc_addr(hub_x, hub_y, cand_addr + column * cand_bytes), cand_bytes);
+            if (hy4moe::write_buf_free()) {
+                noc_async_write(
+                    scratch + 136, get_noc_addr(hub_x, hub_y, cand_addr + column * cand_bytes), cand_bytes);
+            }
         }
 #endif
-        noc_async_write(
-            get_read_ptr(cb_out),
-            get_noc_addr(hub_x, hub_y, scores_addr + column * hy4moe::ROW_TILE_BYTES_F32),
-            hy4moe::ROW_TILE_BYTES_F32);
-        noc_async_write_barrier();
+        if (hy4moe::write_buf_free()) {  // (bounded NOC waits)
+            noc_async_write(
+                get_read_ptr(cb_out),
+                get_noc_addr(hub_x, hub_y, scores_addr + column * hy4moe::ROW_TILE_BYTES_F32),
+                hy4moe::ROW_TILE_BYTES_F32);
+            hy4moe::writes_flushed();
+        }
         cb_pop_front(cb_out, 1);
     }
     // counted either way: the hub does not wait for a core that gave up
-    noc_semaphore_inc(get_noc_addr(hub_x, hub_y, get_semaphore(hy4moe::SEM_SCORES)), 1);
-    noc_async_atomic_barrier();
+    if (hy4moe::atomic_buf_free()) {
+        noc_semaphore_inc(get_noc_addr(hub_x, hub_y, get_semaphore(hy4moe::SEM_SCORES)), 1);
+        hy4moe::atomics_flushed();
+    }
 }

@@ -73,6 +73,7 @@ void kernel_main() {
         return;
     }
     cb_push_back(cb_x, x_tiles);  // written by the hub's multicast
+    bool send_failed = false;
 #ifdef HY4_TIMING
     const uint32_t t0 = hy4moe::now();
     uint32_t t_first = t0;
@@ -88,10 +89,18 @@ void kernel_main() {
         const uint32_t fx = kernel_compile_time_args[fin_ct + 2 * f];
         const uint32_t fy = kernel_compile_time_args[fin_ct + 2 * f + 1];
         cb_wait_front(cb_out, 2);
-        noc_async_write(
-            get_read_ptr(cb_out), get_noc_addr(fx, fy, part_l1 + ((u / NF) * S + q) * part_bytes), part_bytes);
-        noc_async_write_barrier();
-        noc_semaphore_inc(get_noc_addr(fx, fy, meta_l1 + hy4moe::META_CTR_PART + 4 * u), 1);
+        if (!send_failed) {  // (bounded: a core that cannot send stops sending; the finishers give up on their own)
+            if (hy4moe::write_buf_free()) {
+                noc_async_write(
+                    get_read_ptr(cb_out), get_noc_addr(fx, fy, part_l1 + ((u / NF) * S + q) * part_bytes), part_bytes);
+                send_failed = !hy4moe::writes_flushed() || !hy4moe::atomic_buf_free();
+            } else {
+                send_failed = true;
+            }
+            if (!send_failed) {
+                noc_semaphore_inc(get_noc_addr(fx, fy, meta_l1 + hy4moe::META_CTR_PART + 4 * u), 1);
+            }
+        }
         cb_pop_front(cb_out, 2);
 #ifdef HY4_TIMING
         if (v == residue) {
@@ -99,9 +108,12 @@ void kernel_main() {
         }
 #endif
     }
-    noc_async_atomic_barrier();
+    send_failed = !hy4moe::atomics_flushed() || send_failed;
 #ifdef HY4_TIMING
     hy4moe::report_timing(
         hub_x, hub_y, status_addr, t_first - t0, hy4moe::now() - t0, meta_l1 + hy4moe::META_SCRATCH);
 #endif
+    if (send_failed) {
+        hy4moe::report(hub_x, hub_y, status_addr, hy4moe::ST_GATE_UP, 3, meta_l1 + hy4moe::META_SCRATCH);
+    }
 }

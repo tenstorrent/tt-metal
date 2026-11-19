@@ -78,28 +78,37 @@ void kernel_main() {
     }
 
     const uint64_t out_noc = get_noc_addr(hub_x, hub_y, out_addr + col0 * hy4moe::ROW_TILE_BYTES);
+    uint32_t src = get_write_ptr(cb_out);
     if (U > 0) {
         cb_wait_front(cb_out, cols);
-        noc_async_write(get_read_ptr(cb_out), out_noc, cols * hy4moe::ROW_TILE_BYTES);
-        noc_async_write_barrier();
-        cb_pop_front(cb_out, cols);
+        src = get_read_ptr(cb_out);
     } else {
-        const uint32_t z = get_write_ptr(cb_out);
-        volatile tt_l1_ptr uint32_t* zw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(z);
+        volatile tt_l1_ptr uint32_t* zw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src);
         for (uint32_t i = 0; i < cols * hy4moe::ROW_TILE_BYTES / 4; ++i) {
             zw[i] = 0;
         }
-        noc_async_write(z, out_noc, cols * hy4moe::ROW_TILE_BYTES);
-        noc_async_write_barrier();
+    }
+    // (bounded NOC waits: a core that cannot send reports it and ends)
+    bool send_failed = !hy4moe::write_buf_free();
+    if (!send_failed) {
+        noc_async_write(src, out_noc, cols * hy4moe::ROW_TILE_BYTES);
+        send_failed = !hy4moe::writes_flushed() || !hy4moe::atomic_buf_free();
+    }
+    if (U > 0) {
+        cb_pop_front(cb_out, cols);
     }
     // the consumer of the output buffer (the cross-chip reduce's sender) counts the down cores here
-    noc_semaphore_inc(get_noc_addr(hub_x, hub_y, get_semaphore(hy4moe::SEM_OUT)), 1);
-    noc_async_atomic_barrier();
+    if (!send_failed) {
+        noc_semaphore_inc(get_noc_addr(hub_x, hub_y, get_semaphore(hy4moe::SEM_OUT)), 1);
+        send_failed = !hy4moe::atomics_flushed();
+    }
+    timed_out = timed_out || send_failed;
 #ifdef HY4_TIMING
     hy4moe::report_timing(
         hub_x, hub_y, status_addr, t_first - t0, hy4moe::now() - t0, meta_l1 + hy4moe::META_SCRATCH);
 #endif
     if (timed_out) {
-        hy4moe::report(hub_x, hub_y, status_addr, hy4moe::ST_DOWN, released ? 2 : 1, meta_l1 + hy4moe::META_SCRATCH);
+        hy4moe::report(
+            hub_x, hub_y, status_addr, hy4moe::ST_DOWN, send_failed ? 3 : (released ? 2 : 1), meta_l1 + hy4moe::META_SCRATCH);
     }
 }

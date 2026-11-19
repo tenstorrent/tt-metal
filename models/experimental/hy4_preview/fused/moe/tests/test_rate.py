@@ -131,9 +131,9 @@ def test_rate(device, sweep):
         points.append((U, ms, nbytes))
         logger.info(
             f"HY4_MK5 rate {tag} U={U}: {ms * 1e3:.1f} us per replay, {nbytes / 1e6:.2f} MB read, "
-            f"{gbs:.1f} GB/s whole program, status {[hex(v) for v in status[1:4]]}"
+            f"{gbs:.1f} GB/s whole program, status {[hex(v) for v in status[1:6]]}"
         )
-        assert status[1:4] == [0, 0, 0], f"a core timed out: {[hex(v) for v in status[:4]]}"
+        assert status[1:6] == [0, 0, 0, 0, 0], f"a core timed out: {[hex(v) for v in status[:6]]}"
         if "timing" in _variant:
             t = op.read_timing()
             us = lambda cycles: cycles * CYCLE_NS / 1e3

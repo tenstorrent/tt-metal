@@ -24,12 +24,86 @@ FORCE_INLINE bool wait_ge(volatile tt_l1_ptr uint32_t* p, uint32_t need) {
     return false;
 }
 
+// The multicast rectangle (x0, y0) .. (x1, y1), corners in ascending order, for this kernel's NOC. NOC1 runs from
+// high to low coordinates on Blackhole, so its rectangle is given end corner first; with the corners in ascending
+// order a NOC1 multicast stalls its sender (the hang of 2026-11-19, log mk5_board_1). Same rule as
+// ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_multicore_reuse_mcast_dram_sharded_program_factory.cpp
+// (the swap for NOC_1) and models/demos/deepseek_v3_b1/unified_kernels/mcast.hpp (get_noc_multicast_addr<noc>).
+FORCE_INLINE uint64_t grid_mcast_addr(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t addr) {
+    return noc_index == 0 ? get_noc_multicast_addr(x0, y0, x1, y1, addr) : get_noc_multicast_addr(x1, y1, x0, y0, addr);
+}
+
+// Bounded forms of the NOC waits a data-movement kernel would otherwise sit in for ever: the write / atomic command
+// buffer free, all non-posted writes acknowledged, all atomics acknowledged. False when HY4_SPIN_LIMIT spins passed:
+// the caller reports and stops sending instead of hanging the chip.
+FORCE_INLINE bool write_buf_free() {
+    for (uint32_t spin = 0; spin < HY4_SPIN_LIMIT; ++spin) {
+        if (noc_cmd_buf_ready(noc_index, write_cmd_buf)) {
+            return true;
+        }
+    }
+    return false;
+}
+FORCE_INLINE bool atomic_buf_free() {
+    for (uint32_t spin = 0; spin < HY4_SPIN_LIMIT; ++spin) {
+        if (noc_cmd_buf_ready(noc_index, write_at_cmd_buf)) {
+            return true;
+        }
+    }
+    return false;
+}
+FORCE_INLINE bool writes_flushed() {
+    for (uint32_t spin = 0; spin < HY4_SPIN_LIMIT; ++spin) {
+        if (ncrisc_noc_nonposted_writes_flushed(noc_index)) {
+            invalidate_l1_cache();
+            return true;
+        }
+    }
+    return false;
+}
+FORCE_INLINE bool atomics_flushed() {
+    for (uint32_t spin = 0; spin < HY4_SPIN_LIMIT; ++spin) {
+        if (ncrisc_noc_nonposted_atomics_flushed(noc_index)) {
+            invalidate_l1_cache();
+            return true;
+        }
+    }
+    return false;
+}
+
+// `bytes` from local L1 to `addr` on every core of the grid rectangle, one packet (at most 16 KB) at a time, each
+// issued only once the command buffer is free. False when a packet could not be issued in time.
+inline bool grid_mcast_write(
+    uint32_t src, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t addr, uint32_t bytes, uint32_t dests) {
+    for (uint32_t done = 0; done < bytes;) {
+        const uint32_t n = bytes - done < NOC_MAX_BURST_SIZE ? bytes - done : NOC_MAX_BURST_SIZE;
+        if (!write_buf_free()) {
+            return false;
+        }
+        noc_async_write_multicast_one_packet(src + done, grid_mcast_addr(x0, y0, x1, y1, addr + done), n, dests);
+        done += n;
+    }
+    return true;
+}
+
+// One multicast atomic increment of the word at `addr` on every core of the grid rectangle. False when the atomic
+// command buffer did not come free in time.
+inline bool grid_mcast_inc(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t addr, uint32_t dests) {
+    if (!atomic_buf_free()) {
+        return false;
+    }
+    noc_semaphore_inc_multicast(grid_mcast_addr(x0, y0, x1, y1, addr), 1, dests);
+    return true;
+}
+
 // Write (my noc x, y, code) into status word `word` of the hub (scratch: 4 writable bytes of this core's L1).
 inline void report(uint32_t hub_x, uint32_t hub_y, uint32_t status_addr, uint32_t word, uint32_t code, uint32_t scratch) {
     volatile tt_l1_ptr uint32_t* s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
     s[0] = (static_cast<uint32_t>(my_x[noc_index]) << 24) | (static_cast<uint32_t>(my_y[noc_index]) << 16) | code;
-    noc_async_write(scratch, get_noc_addr(hub_x, hub_y, status_addr + 4 * word), 4);
-    noc_async_write_barrier();
+    if (write_buf_free()) {
+        noc_async_write(scratch, get_noc_addr(hub_x, hub_y, status_addr + 4 * word), 4);
+        writes_flushed();
+    }
 }
 
 // FP32 bits of a value in [0, 1] -> Q30 (exact for values of 2^-6 and above)
@@ -78,8 +152,10 @@ inline void report_timing(
     s[0] = first;
     s[1] = done;
     const uint32_t id = (static_cast<uint32_t>(my_y[noc_index]) - 2) * 16 + static_cast<uint32_t>(my_x[noc_index]);
-    noc_async_write(scratch, get_noc_addr(hub_x, hub_y, status_addr + 4 * (ST_TIMING + 2 * id)), 8);
-    noc_async_write_barrier();
+    if (write_buf_free()) {
+        noc_async_write(scratch, get_noc_addr(hub_x, hub_y, status_addr + 4 * (ST_TIMING + 2 * id)), 8);
+        writes_flushed();
+    }
 }
 #endif
 

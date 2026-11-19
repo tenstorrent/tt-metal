@@ -61,6 +61,16 @@ from .layout import (
 
 KERNEL_DIR = Path(__file__).parent / "kernels"
 MOCK = bool(os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"))  # the mock Galaxy compiles and checks, runs nothing
+# State on 2026-11-19: this program has NOT completed on the board. Its first three runs (log mk5_board_1: tp32, a union
+# of 1, 8 and 64) hung chip 0 until the 120 s operation timeout: the hub's NOC1 multicast gave the rectangle's corners
+# in ascending order, which stalls the sender on Blackhole (kernels/moe_dm.hpp grid_mcast_addr has the rule and its
+# sources). The corners are fixed and every NOC wait of the data-movement kernels is bounded since, but only the mock
+# has seen that code. Running it on the board is an explicit decision:
+BOARD_GATE = (
+    "fused/moe has not completed on the board yet (see program.py: its first runs hung chip 0, log mk5_board_1; the "
+    "fix is compiled on the mock only). Set HY4_MOE_BOARD=1 to run it on the device, one chip, smallest case first "
+    "(tests/test_routed.py -k 'tp32 and U1'), and check the status words."
+)
 ROW_TILE = 2 * TILE * ROWS  # bytes of a [8, 32] BF16 tile
 ROW_TILE_F32 = 2 * ROW_TILE
 META_PAGE = 2 * META_IN_WORDS + 4 * MAX_SLOTS + 4 * MAX_UNITS + 64  # kernels/moe_common.hpp META_PAGE_BYTES
@@ -512,6 +522,8 @@ class RoutedExperts:
         if MOCK:
             ttnn.experimental.prepare_generic_op(io, program)
         else:
+            if os.environ.get("HY4_MOE_BOARD") != "1":
+                raise RuntimeError(BOARD_GATE)
             ttnn.generic_op(io, program)
         return self.out
 
@@ -521,8 +533,8 @@ class RoutedExperts:
         ttnn.experimental.prepare_generic_op(io, program)
 
     def read_output(self):
-        """The output buffer as [8, 6144] and the status words (word 0: runs; 1..3: last timeout of a gate|up /
-        finisher / down core, 0 when none)."""
+        """The output buffer as [8, 6144] and the status words (word 0: runs; 1..4: last timeout or failed send of
+        a gate|up / finisher / down / router core, 5: the hub could not send; 0 when none)."""
         from .layout import from_row_tiles
 
         out = from_row_tiles(ttnn.to_torch(self.out).float())

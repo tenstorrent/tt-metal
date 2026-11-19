@@ -78,7 +78,7 @@ def run_shares(device, layer, passes):
                 setter(op, g)
                 op(w_gu, w_dn)
                 out, status = op.read_output()
-                assert status[1:5] == [0, 0, 0, 0], f"{label} chip {chip}: a core timed out {[hex(v) for v in status[:5]]}"
+                assert status[1:6] == [0, 0, 0, 0, 0], f"{label} chip {chip}: a core timed out {[hex(v) for v in status[:6]]}"
                 sums[label][8 * g : 8 * g + 8] += out
         ttnn.deallocate(w_gu)
         ttnn.deallocate(w_dn)
@@ -131,7 +131,7 @@ def test_moe_real_tp32(device, layer):
             op_r.set_x(x[8 * g : 8 * g + 8])
             op_r(w_gu, w_dn)
             o, status = op_r.read_output()
-            assert status[1:5] == [0, 0, 0, 0], f"chip {chip}: a core timed out {[hex(v) for v in status[:5]]}"
+            assert status[1:6] == [0, 0, 0, 0, 0], f"chip {chip}: a core timed out {[hex(v) for v in status[:6]]}"
             out[8 * g : 8 * g + 8] += o
             if chip == CHIP_LIST[0]:
                 scores, ids, weights = op_r.read_router()

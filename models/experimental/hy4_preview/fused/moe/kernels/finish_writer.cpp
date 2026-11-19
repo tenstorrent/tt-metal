@@ -75,6 +75,7 @@ void kernel_main() {
     uint32_t pushed = 0;
     uint32_t sent = 0;
     uint32_t spins = 0;
+    bool send_failed = false;
 #ifdef HY4_TIMING
     const uint32_t t0 = hy4moe::now();
     uint32_t t_first = t0;
@@ -84,16 +85,22 @@ void kernel_main() {
     while (sent < n_units) {
         if (sent < pushed && cb_pages_available_at_front(cb_act_out, 1)) {
             const uint32_t u = f + sent * NF;
-            noc_async_write_multicast(
-                get_read_ptr(cb_act_out),
-                get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, act_l1 + u * hy4moe::ROW_TILE_BYTES),
-                hy4moe::ROW_TILE_BYTES,
-                mc_dests);
-            noc_async_write_barrier();
-            noc_semaphore_inc_multicast(
-                get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, meta_l1 + hy4moe::META_CTR_ACT + 4 * (u / P)),
-                1,
-                mc_dests);
+            // (bounded: a finisher that cannot send stops sending; the down cores give up on their own)
+            if (!send_failed) {
+                send_failed =
+                    !hy4moe::grid_mcast_write(
+                        get_read_ptr(cb_act_out),
+                        mc_x0,
+                        mc_y0,
+                        mc_x1,
+                        mc_y1,
+                        act_l1 + u * hy4moe::ROW_TILE_BYTES,
+                        hy4moe::ROW_TILE_BYTES,
+                        mc_dests) ||
+                    !hy4moe::writes_flushed() ||
+                    !hy4moe::grid_mcast_inc(
+                        mc_x0, mc_y0, mc_x1, mc_y1, meta_l1 + hy4moe::META_CTR_ACT + 4 * (u / P), mc_dests);
+            }
             cb_pop_front(cb_act_out, 1);
 #ifdef HY4_TIMING
             if (sent == 0) {
@@ -127,12 +134,13 @@ void kernel_main() {
             ++spins;  // waiting for the unit's partials
         }
     }
-    noc_async_atomic_barrier();
+    send_failed = !hy4moe::atomics_flushed() || send_failed;
 #ifdef HY4_TIMING
     hy4moe::report_timing(
         hub_x, hub_y, status_addr, t_first - t0, hy4moe::now() - t0, meta_l1 + hy4moe::META_SCRATCH);
 #endif
-    if (timed_out) {
-        hy4moe::report(hub_x, hub_y, status_addr, hy4moe::ST_FINISH, released ? 2 : 1, meta_l1 + hy4moe::META_SCRATCH);
+    if (timed_out || send_failed) {
+        hy4moe::report(
+            hub_x, hub_y, status_addr, hy4moe::ST_FINISH, send_failed ? 3 : (released ? 2 : 1), meta_l1 + hy4moe::META_SCRATCH);
     }
 }
