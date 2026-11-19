@@ -124,13 +124,15 @@ class Placement:
         return {b: [(c.x, c.y) for c in cs] for b, cs in self.readers.items()}
 
 
-def place(device, per_bank, banks=None, mode="side"):
+def place(device, per_bank, banks=None, mode="side", split=None):
     """per_bank reader cores for each DRAM bank in ``banks`` (default all).
 
     NOC0 routes a DRAM read's data east along the row of the bank's endpoint, then south down the reader's column.
     mode "side": a bank takes cores on its own side of the chip (the columns from its anchor to the next DRAM
     column), rows at and below its anchor row first (the short way round for NOC0), nearest first. mode "row": the
     anchor's row first across the whole chip, then the rows below. mode "any": nearest by wrap-around NOC0 distance.
+    mode "block" (measurement only): cores in grid order regardless of the banks, the first `split` of every bank
+    in one block of rows and the rest in the next.
     Banks pick in turn, one core each, so no bank is left with only far cores.
     """
     grid = device.compute_with_storage_grid_size()
@@ -165,7 +167,16 @@ def place(device, per_bank, banks=None, mode="side"):
 
     order = {b: sorted(((x, y) for x in range(grid.x) for y in range(grid.y)), key=lambda c: cost(b, *c)) for b in banks}
     used, readers = set(), {b: [] for b in banks}
-    for _ in range(per_bank):
+    if mode == "block":
+        # measurement only: the cores in grid order, whatever their bank's endpoint: each role is whole rows
+        cells = [(x, y) for y in range(grid.y) for x in range(grid.x)]
+        first = split if split is not None else per_bank // 2
+        n1, n2 = first * len(banks), (per_bank - first) * len(banks)
+        for i, b in enumerate(banks):
+            mine = cells[i * first : (i + 1) * first] + cells[n1 + i * (per_bank - first) : n1 + (i + 1) * (per_bank - first)]
+            readers[b] = [ttnn.CoreCoord(*c) for c in mine]
+            used.update(mine)
+    for _ in range(per_bank if mode != "block" else 0):
         for b in banks:
             c = next(c for c in order[b] if c not in used)
             used.add(c)
@@ -254,7 +265,7 @@ class RoutedExperts:
         assert self.cols <= 8
         self.G, self.D, self.NF = gate_up_per_bank, down_per_bank, finishers
         self.banks = list(range(BANKS)) if banks is None else list(banks)
-        self.placement = pl = place(device, self.G + self.D, self.banks, mode)
+        self.placement = pl = place(device, self.G + self.D, self.banks, mode, split=self.G)
         n_router = self.router_cols if router else 0
         assert len(pl.spare) >= 1 + finishers + n_router, f"{len(pl.spare)} spare cores: hub, finishers, router"
         self.hub = pl.spare[0]

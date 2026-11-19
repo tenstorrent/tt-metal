@@ -8,6 +8,8 @@ Checks: the router's scores, the picks as exact ids per row against reference/mo
 the BF16 weights, and the partial output against the golden for the device's own picks. On the mock Galaxy
 (HY4_MOCK=1) the kernels are compiled and the buffers checked; nothing runs. Log lines start with HY4_MK5."""
 
+import os
+
 import pytest
 import torch
 from loguru import logger
@@ -32,6 +34,15 @@ def check_router(op, x, weight, bias, label):
     scores, ids, weights = op.read_router()
     r_scores, r_ids, r_weights = L.route_golden(x, weight, bias)
     err = (scores - r_scores).abs().max().item()
+    dump = os.environ.get("HY4_MOE_DUMP")
+    if dump:  # for offline analysis
+        torch.save({"x": x, "weight": weight, "bias": bias, "scores": scores, "ids": ids, "weights": weights}, f"{dump}/router_{label.replace(' ', '_')}.pt")
+    logit = lambda s: torch.log(s.clamp(1e-6, 1 - 1e-6) / (1 - s.clamp(1e-6, 1 - 1e-6)))
+    lerr = (logit(scores) - logit(r_scores)).abs()
+    logger.info(
+        f"HY4_MK5 router {label}: logit error per row {[round(v, 3) for v in lerr.mean(dim=1).tolist()]}, per column "
+        f"tile {[round(v, 3) for v in lerr.reshape(lerr.shape[0], -1, 32).mean(dim=(0, 2)).tolist()]}"
+    )
     same = sum(set(ids[r].tolist()) == set(r_ids[r].tolist()) for r in range(L.ROWS))
     ordered = sum(ids[r].tolist() == r_ids[r].tolist() for r in range(L.ROWS))
     biased = r_scores + bias

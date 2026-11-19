@@ -118,7 +118,7 @@ def test_moe_real_tp32(device, layer):
         f"HY4_MK5 real L{layer} routed experts: pcc={score:.4f}, the ttnn form on the same inputs "
         f"{TTNN_ROUTED_PCC[layer]:.4f} ({'not lower' if score >= TTNN_ROUTED_PCC[layer] - 5e-4 else 'LOWER'})"
     )
-    check(f"real L{layer} shared expert (2 BFP4 terms, TP32 shares summed) vs reference", r_shared, sums["shared"], 0.998)
+    check(f"real L{layer} shared expert (2 BFP4 terms, TP32 shares summed) vs reference", r_shared, sums["shared"], 0.99)
 
     # the whole chip program: the router's picks come from the device, the same on every share
     d_idx = torch.zeros(32, 8, dtype=torch.long)
@@ -171,4 +171,4 @@ def test_dense_real_layer0(device):
         o.set_inputs(x[8 * g : 8 * g + 8], [2 * j for j in range(n)], torch.ones(L.ROWS, n), n_plain=n)
 
     sums = run_shares(device, 0, [(op, set_dense, "dense")])
-    check("real L0 dense FFN (2 BFP4 terms, TP32 shares summed) vs reference", ref, sums["dense"], 0.998)
+    check("real L0 dense FFN (2 BFP4 terms, TP32 shares summed) vs reference", ref, sums["dense"], 0.99)

@@ -48,6 +48,9 @@ SWEEPS = {
     "tp32_launch": ("tp32", 64, [1], {"finishers": 16}, ("launch",)),
     "tp32_launch_sem5": ("tp32", 64, [1], {"finishers": 16, "dummy_semaphores": 5}, ("launch",)),
     "tp32_sem5": ("tp32", 64, [1, 64], {"finishers": 16, "dummy_semaphores": 5}, ()),
+    # launch cost against the shape of the core sets: every role as whole rows, whatever the banks
+    "tp32_launch_block": ("tp32", 64, [1], {"mode": "block"}, ("launch",)),
+    "tp32_block": ("tp32", 64, [1, 8, 64], {"mode": "block"}, ()),
     "tp8": ("tp8", 64, [1, 8, 16, 32, 64], {}, ()),
     "ep": ("ep", 8, [1, 2, 3, 4, 5, 6], {"max_slots": 8}, ()),
     # what bounds it: no DRAM reads, no matmuls, per-core times
