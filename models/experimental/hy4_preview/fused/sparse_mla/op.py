@@ -14,17 +14,33 @@ Tensors (all on the chip the program runs on):
 
 from __future__ import annotations
 
+import struct
 from pathlib import Path
+
+import torch
 
 import ttnn
 import ttnn._ttnn.program_descriptor as _pd
-from models.experimental.hy4_preview.fused.sparse_mla.layout import TILE, SparseMlaConfig, sblocks
+from models.experimental.hy4_preview.fused.sparse_mla.layout import (
+    EMPTY_MAX_BF16,
+    TILE,
+    SparseMlaConfig,
+    pack_tiny,
+    sblocks,
+    unpack_tiny,
+)
 
 KERNEL_DIR = "models/experimental/hy4_preview/fused/sparse_mla/kernels/"
 assert (Path(__file__).parent / "kernels").is_dir()
 
 # CB ids of a reader core. cb_k has the same id and the same L1 address on the attention cores.
 R_ROWS, R_K, R_SCALE, R_LAT, R_ROPE_RM, R_CTRL, R_IDX, R_HDR = range(8)
+# CB ids of an attention core (A_Q must be 0: the compute kernel's hardware startup is seeded from CB 0).
+(A_Q, A_K, A_MASK, A_MS_IN, A_OUT_IN, A_SEND_O, A_SEND_MS, A_FINAL_O, A_FINAL_MS) = range(9)
+(A_PART_O, A_PART_MS, A_TMP_O, A_TMP_MS, A_CTRL, A_HDR_IO, A_HDR_K) = range(9, 16)
+assert A_K == R_K
+SEM_READY, SEM_DATA, SEM_MERGE = 0, 1, 2  # SEM_MERGE .. SEM_MERGE + 2: one per merge step
+TINY_ROWS = 8
 
 
 def core_set(cores) -> ttnn.CoreRangeSet:
@@ -39,6 +55,16 @@ def _cb(cores, index, dtype, page, pages, extra=()):
     formats = [ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page)]
     formats += [ttnn.CBFormatDescriptor(buffer_index=i, data_format=d, page_size=page) for i, d in extra]
     return ttnn.CBDescriptor(total_size=page * pages, core_ranges=cores, format_descriptors=formats)
+
+
+def _tiny_cb(cores, index, pages):
+    """A CB of [8, 32] BF16 tiles (512 bytes): the tile shape of the 8-head flash-attention LLKs."""
+    tile = ttnn.Tile((TINY_ROWS, TILE))
+    page = tile.get_tile_size(ttnn.bfloat16)
+    fmt = ttnn.CBFormatDescriptor(
+        buffer_index=index, data_format=ttnn.bfloat16, page_size=page, tile=ttnn.TileDescriptor(tile)
+    )
+    return ttnn.CBDescriptor(total_size=page * pages, core_ranges=cores, format_descriptors=[fmt])
 
 
 class SparseMla:
@@ -157,3 +183,176 @@ class SparseMla:
 
     def read_rows(self, kv, sel, out, layer: int):
         return ttnn.generic_op([kv, sel, out], self.read_rows_program(kv, sel, out, layer))
+
+    # ---- attention -------------------------------------------------------------------------------------------
+    @property
+    def q_page_values(self) -> int:
+        return self.cfg.dht * TINY_ROWS * TILE
+
+    @property
+    def out_page_values(self) -> int:
+        """O tiles | max/sum tile | 64 bytes of status, in BF16 values."""
+        return (self.cfg.vdht + 1) * TINY_ROWS * TILE + 32
+
+    def attend_program(self, kv, sel, q, out, layer: int, fidelity=ttnn.MathFidelity.LoFi):
+        """q:   [1, 1, users * head_groups, q_page_values] BF16 ROW_MAJOR; page (u, g) = the absorbed queries of
+                head group g of user u as DHt [8, 32] tiles (queries_to_pages).
+        out: [1, 1, users * head_groups, out_page_values] BF16 ROW_MAJOR; page (u, g) = the partial of user u,
+                heads 8g .. 8g + 7 (pages_to_partials)."""
+        cfg = self.cfg
+        self.check_kv(kv)
+        assert cfg.users == cfg.groups, "user u's partial ends on S-block u"
+        assert tuple(q.shape) == (1, 1, cfg.users * cfg.head_groups, self.q_page_values), tuple(q.shape)
+        assert tuple(out.shape) == (1, 1, cfg.users * cfg.head_groups, self.out_page_values), tuple(out.shape)
+        readers = core_set([blk.reader for blk in self.blocks])
+        att = core_set([c for blk in self.blocks for c in blk.attention])
+        both = core_set([blk.reader for blk in self.blocks] + [c for blk in self.blocks for c in blk.attention])
+        noc_xy = lambda c: self.device.worker_core_from_logical_core(ttnn.CoreCoord(*c))
+
+        named_a = [
+            ("cb_q", A_Q),
+            ("cb_k", A_K),
+            ("cb_mask", A_MASK),
+            ("cb_ms_in", A_MS_IN),
+            ("cb_out_in", A_OUT_IN),
+            ("cb_send_o", A_SEND_O),
+            ("cb_send_ms", A_SEND_MS),
+            ("cb_final_o", A_FINAL_O),
+            ("cb_final_ms", A_FINAL_MS),
+            ("cb_part_o", A_PART_O),
+            ("cb_part_ms", A_PART_MS),
+            ("cb_tmp_o", A_TMP_O),
+            ("cb_tmp_ms", A_TMP_MS),
+            ("cb_ctrl_a", A_CTRL),
+            ("cb_hdr_io", A_HDR_IO),
+            ("cb_hdr_k", A_HDR_K),
+            ("users", cfg.users),
+            ("groups", cfg.groups),
+            ("head_groups", cfg.head_groups),
+            ("chunk_rows", cfg.chunk_rows),
+            ("dht", cfg.dht),
+            ("vdht", cfg.vdht),
+            ("sem_ready", SEM_READY),
+            ("sem_data", SEM_DATA),
+            ("sem_merge", SEM_MERGE),
+            ("scale_fp32", int.from_bytes(struct.pack("<f", cfg.scale), "little")),
+            ("dst_size", 8),
+            ("empty_max_bf16", EMPTY_MAX_BF16),
+        ]
+        named_r = self._reader_named() + [
+            ("head_groups", cfg.head_groups),
+            ("sem_ready", SEM_READY),
+            ("sem_data", SEM_DATA),
+        ]
+
+        users, hg, steps = cfg.users, cfg.head_groups, 3
+        cbs = self._reader_cbs(readers, both) + [
+            _tiny_cb(att, A_Q, users * cfg.dht),
+            _tiny_cb(att, A_MASK, users),
+            _tiny_cb(att, A_MS_IN, users * steps),
+            _tiny_cb(att, A_OUT_IN, users * steps * cfg.vdht),
+            _tiny_cb(att, A_SEND_O, users * cfg.vdht),
+            _tiny_cb(att, A_SEND_MS, users),
+            _tiny_cb(att, A_FINAL_O, cfg.vdht),
+            _tiny_cb(att, A_FINAL_MS, 1),
+            _tiny_cb(att, A_PART_O, users * cfg.vdht),
+            _tiny_cb(att, A_PART_MS, users),
+            _tiny_cb(att, A_TMP_O, cfg.vdht),
+            _tiny_cb(att, A_TMP_MS, 1),
+            _cb(att, A_CTRL, ttnn.bfloat16, 64, 1),
+            _cb(att, A_HDR_IO, ttnn.bfloat16, 64, 1),
+            _cb(att, A_HDR_K, ttnn.bfloat16, 64, 1),
+        ]
+        semaphores = [
+            ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, both, 0) for i in range(SEM_MERGE + steps)
+        ]
+
+        mcast_rt, krecv_rt, io_rt, attn_rt = (ttnn.RuntimeArgs() for _ in range(4))
+        for b, blk in enumerate(self.blocks):
+            lo, hi = noc_xy(blk.rect[0]), noc_xy(blk.rect[1])
+            mcast_rt[blk.reader[0]][blk.reader[1]] = [b, lo.x, lo.y, hi.x, hi.y]
+            reader = noc_xy(blk.reader)
+            for g, (x, y) in enumerate(blk.attention):
+                krecv_rt[x][y] = [b, reader.x, reader.y]
+                peers = []
+                for other in self.blocks:
+                    p = noc_xy(other.attention[g])
+                    peers += [p.x, p.y]
+                io_rt[x][y] = [b, g] + peers
+                attn_rt[x][y] = [b]
+
+        sel_ct = list(ttnn.TensorAccessorArgs(sel).get_compile_time_args())
+        io_ct = sel_ct + list(ttnn.TensorAccessorArgs(q).get_compile_time_args())
+        io_ct += list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+        kernels = self._reader_kernels(readers, kv, sel, layer) + [
+            ttnn.KernelDescriptor(
+                kernel_source=KERNEL_DIR + "sm_mcast.cpp",
+                core_ranges=readers,
+                compile_time_args=sel_ct,
+                named_compile_time_args=named_r,
+                runtime_args=mcast_rt,
+                common_runtime_args=[sel.buffer_address()],
+                config=_dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_0),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=KERNEL_DIR + "sm_krecv.cpp",
+                core_ranges=att,
+                compile_time_args=sel_ct,
+                named_compile_time_args=named_a,
+                runtime_args=krecv_rt,
+                common_runtime_args=[sel.buffer_address()],
+                config=_dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_0),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=KERNEL_DIR + "sm_attn_io.cpp",
+                core_ranges=att,
+                compile_time_args=io_ct,
+                named_compile_time_args=named_a,
+                runtime_args=io_rt,
+                common_runtime_args=[sel.buffer_address(), q.buffer_address(), out.buffer_address()],
+                config=_dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_1),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=KERNEL_DIR + "sm_attn.cpp",
+                core_ranges=att,
+                named_compile_time_args=named_a,
+                runtime_args=attn_rt,
+                config=ttnn.ComputeConfigDescriptor(
+                    math_fidelity=fidelity, fp32_dest_acc_en=False, math_approx_mode=False
+                ),
+            ),
+        ]
+        return ttnn.ProgramDescriptor(kernels=kernels, semaphores=semaphores, cbs=cbs)
+
+    def attend(self, kv, sel, q, out, layer: int, **kwargs):
+        return ttnn.generic_op([kv, sel, q, out], self.attend_program(kv, sel, q, out, layer, **kwargs))
+
+    # ---- host side of the attention tensors -----------------------------------------------------------------------
+    def queries_to_pages(self, q_lat: torch.Tensor) -> torch.Tensor:
+        """Absorbed queries [users, heads, width] (reference latent_queries, one row per head) -> the q tensor's
+        pages [1, 1, users * head_groups, q_page_values] bf16."""
+        cfg = self.cfg
+        assert tuple(q_lat.shape) == (cfg.users, cfg.heads, cfg.width), tuple(q_lat.shape)
+        groups = q_lat.to(torch.bfloat16).reshape(cfg.users * cfg.head_groups, cfg.heads_per_core, cfg.width)
+        return torch.stack([pack_tiny(g) for g in groups])[None, None]
+
+    def pages_to_partials(self, pages: torch.Tensor):
+        """The out tensor [1, 1, users * head_groups, out_page_values] -> (O [users, heads, latent],
+        m [users, heads], s [users, heads], status [users, head_groups, 4] int32)."""
+        cfg = self.cfg
+        pages = pages.reshape(cfg.users * cfg.head_groups, self.out_page_values).to(torch.bfloat16)
+        tile = TINY_ROWS * TILE
+        o, m, s, status = [], [], [], []
+        for page in pages:
+            o.append(unpack_tiny(page[: cfg.vdht * tile], TINY_ROWS))
+            ms = unpack_tiny(page[cfg.vdht * tile : (cfg.vdht + 1) * tile], TINY_ROWS)
+            m.append(ms[:, 0])
+            s.append(ms[:, 1])
+            status.append(page[(cfg.vdht + 1) * tile :].contiguous().view(torch.int32)[:4])
+        shape = (cfg.users, cfg.heads)
+        return (
+            torch.stack(o).reshape(*shape, cfg.latent).float(),
+            torch.stack(m).reshape(shape).float(),
+            torch.stack(s).reshape(shape).float(),
+            torch.stack(status).reshape(cfg.users, cfg.head_groups, 4),
+        )

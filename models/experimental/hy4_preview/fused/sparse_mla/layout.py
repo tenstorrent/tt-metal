@@ -26,14 +26,16 @@ follow (other pieces).
 
 from __future__ import annotations
 
+import struct
 from dataclasses import dataclass
 
 import torch
 
 TILE = 32
 # max of a user that has no valid row on the chip: finite (so that two empty peers merge to 0 * exp(0), not NaN)
-# and below any real logit.
-EMPTY_MAX = -1.0e30
+# and below any real logit. The value is the bf16 0xF149, about -9.95e29.
+EMPTY_MAX_BF16 = 0xF149
+EMPTY_MAX = struct.unpack("<f", struct.pack("<I", EMPTY_MAX_BF16 << 16))[0]
 
 
 @dataclass(frozen=True)

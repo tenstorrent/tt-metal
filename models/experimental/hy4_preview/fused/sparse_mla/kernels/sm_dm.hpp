@@ -1,0 +1,48 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// Data-movement helpers of the sparse-MLA kernels.
+#pragma once
+
+#include <stdint.h>
+
+#include "api/dataflow/dataflow_api.h"
+
+#include "sm_common.hpp"
+
+namespace sm {
+
+// Every semaphore wait of these kernels is bounded: on expiry the kernel goes on as if the event had happened, so
+// a protocol error ends in wrong numbers (which the tests catch) and not in a core that waits for ever and takes
+// the chip's command queue with it. The bound is some seconds of spinning, far above any real wait.
+constexpr uint32_t WAIT_SPINS = 40u * 1000u * 1000u;
+
+template <typename Pred>
+inline __attribute__((always_inline)) bool wait_bounded(Pred&& done) {
+    for (uint32_t i = 0; i < WAIT_SPINS; ++i) {
+        invalidate_l1_cache();
+        if (done()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline __attribute__((always_inline)) bool wait_min_bounded(volatile tt_l1_ptr uint32_t* sem, uint32_t value) {
+    return wait_bounded([&]() { return *sem >= value; });
+}
+
+// The per-user valid counts, row 0 of the selection table, through `scratch_cb` (one page, never pushed).
+template <uint32_t USERS, typename Accessor>
+inline __attribute__((always_inline)) void read_counts(const Accessor& sel, uint32_t scratch_cb, uint32_t* counts) {
+    cb_reserve_back(scratch_cb, 1);
+    volatile tt_l1_ptr uint32_t* hdr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(scratch_cb));
+    noc_async_read(sel.get_noc_addr(0), reinterpret_cast<uint32_t>(hdr), USERS * sizeof(uint32_t));
+    noc_async_read_barrier();
+    for (uint32_t u = 0; u < USERS; ++u) {
+        counts[u] = hdr[u];
+    }
+}
+
+}  // namespace sm
