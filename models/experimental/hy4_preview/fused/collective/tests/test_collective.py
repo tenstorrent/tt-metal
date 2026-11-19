@@ -13,6 +13,7 @@ BFloat16 sums as the Float32 sum rounded to BFloat16 half away from zero (see co
     run_in_ktree.sh mk1_galaxy <this file> -k "test_collective and (axis or both)"
     run_in_ktree.sh mk1_stale  <this file> -k test_stale_state
     run_in_ktree.sh mk1_latency <this file> -k test_latency
+    run_in_ktree.sh mk1_timing <this file> -k test_timing_first     (alone, before the first test_breakdown)
     run_in_ktree.sh mk1_breakdown <this file> -k test_breakdown
     run_in_ktree.sh mk1_marginal <this file> -k test_marginal
     run_in_ktree.sh mk1_all    <this file> -k test_collective_pair_to_galaxy   (all of it in one mesh open)
@@ -283,12 +284,13 @@ def test_collective(mesh_device, group):
             run_case(mesh_device, case)
 
 
-def stale_state(mesh_device, case="row0-64B-fp32-unicast-reduce"):
+def stale_state(mesh_device, case="row0-64B-fp32-unicast-reduce", timing=False):
+    """The stale-state story (test_stale_state). Returns the core clock's rate in Hz when the kernels are built
+    with ``timing`` (the wait that runs out is then also measured in clock ticks), else 0."""
     kind, payload, dtype, routes, mode, parts = case_of(case)
-    # A short bound: this runs into it on purpose (a second or so of polling per waiting core). The kernels stamp
-    # the wall clock, so the wait that runs out also gives the clock's rate and the cost of a poll.
+    # A short bound: this runs into it on purpose (a second or so of polling per waiting core).
     polls = 20_000_000
-    sites, collective = build(mesh_device, kind, payload, dtype, routes, mode, parts, wait_limit=polls, timing=True)
+    sites, collective = build(mesh_device, kind, payload, dtype, routes, mode, parts, wait_limit=polls, timing=timing)
     site = sites[0]
     if mock():
         collective.compile(collective.new_input())
@@ -313,12 +315,18 @@ def stale_state(mesh_device, case="row0-64B-fp32-unicast-reduce"):
     started = tracing.sync(mesh_device)
     collective(x)
     seconds = tracing.sync(mesh_device) - started
-    waited = sorted(((c[0]["finish"] - c[0]["handed"]) & 0xFFFFFFFF) for c in site.read_stamps().values())
-    hertz = waited[len(waited) // 2] / seconds if seconds > 0 else 0.0
+    hertz = 0.0
     logger.info(
-        f"HY4_COLLECTIVE stale rounds: {polls} polls ran out in {seconds:.3f} s of host time, {waited[0]} to "
-        f"{waited[-1]} clock ticks on the landing cores: about {hertz / 1e6:.0f} MHz, {1e9 * seconds / polls:.1f} ns per poll"
+        f"HY4_COLLECTIVE stale rounds: {polls} polls ran out in {seconds:.3f} s of host time, "
+        f"{1e9 * seconds / polls:.1f} ns per poll at most"
     )
+    if timing:
+        waited = sorted(((c[0]["finish"] - c[0]["handed"]) & 0xFFFFFFFF) for c in site.read_stamps().values())
+        hertz = waited[len(waited) // 2] / seconds if seconds > 0 else 0.0
+        logger.info(
+            f"HY4_COLLECTIVE stale rounds: the wait took {waited[0]} to {waited[-1]} clock ticks on the landing "
+            f"cores: about {hertz / 1e6:.0f} MHz"
+        )
     words = [w for cores in site.read_ctrl().values() for w in cores]
     logger.info(f"HY4_COLLECTIVE stale rounds: the kernels gave up and left {site.summary()}")
     expect(all(w["status"] >> 24 == 0xA1 for w in words), f"every member reports a landing timeout: {words}")
@@ -552,11 +560,34 @@ def test_marginal(mesh_device):
 
 
 @galaxy
+def test_timing_first(mesh_device):
+    """The kernels built with timing stamps on two chips and 64 bytes: the first board run of that build, to be
+    run alone before test_breakdown. The sum is exact, the site idle, and every stamp of both chips was written."""
+    sites, collective = build(mesh_device, "pair", 64, FP32, "unicast", "reduce", timing=True)
+    x = collective.new_input()
+    if mock():
+        collective.compile(x)
+        return
+    chips = mesh_device.get_num_devices()
+    for round_ in range(2):
+        data = random_data(chips, sites[0].tiles, FP32, seed=round_)
+        collective.write_input(x, data)
+        collective(x)
+        ttnn.synchronize_device(mesh_device)
+        compare("timing build", collective, sites, data, 64, FP32, "reduce")
+        expect(is_idle(sites[0], round_ + 1), f"timing build: {sites[0].summary()}")
+    stamps = sites[0].read_stamps()
+    logger.info(f"HY4_COLLECTIVE timing build on two chips: stamps {stamps}")
+    expect(all(value != 0 for cores in stamps.values() for value in cores[0].values()), f"a stamp is missing: {stamps}")
+
+
+@galaxy
 def test_breakdown(mesh_device):
-    """The time of a collective by phase, from the kernels' own clock (see breakdown)."""
+    """The time of a collective by phase, from the kernels' own clock (see breakdown). Run test_timing_first, alone,
+    before the first run of this on a new build of the kernels."""
     if mock():
         pytest.skip("the breakdown needs the board")
-    hertz = stale_state(mesh_device)
+    hertz = stale_state(mesh_device, timing=True)
     breakdown(mesh_device, hertz)
 
 
@@ -573,9 +604,9 @@ def test_latency(mesh_device):
 
 @galaxy
 def test_collective_pair_to_galaxy(mesh_device):
-    """Everything above in ONE mesh open, smallest first, for a board with a long queue: the cases of every group,
-    the stale-state story, then as much of the latency table as fits the time budget ($HY4_COLLECTIVE_BUDGET_S,
-    default 480 s). A case with wrong results is logged and the rest goes on (a route kind that failed is left out
+    """Everything above but the timing build (test_timing_first, test_breakdown) in ONE mesh open, smallest first,
+    for a board with a long queue: the cases of every group, the stale-state story, then as much of the latency
+    tables as fits the time budget ($HY4_COLLECTIVE_BUDGET_S, default 480 s). A case with wrong results is logged and the rest goes on (a route kind that failed is left out
     of the latency table); anything else, a device timeout above all, stops the test at once. Fails at the end if
     any case failed."""
     start = time.perf_counter()
@@ -599,10 +630,9 @@ def test_collective_pair_to_galaxy(mesh_device):
     if mock():
         return
     logger.info(f"HY4_COLLECTIVE functional cases done after {time.perf_counter() - start:.0f} s, failed: {failed}")
-    hertz = 0.0
     if "unicast" not in broken_routes:
         try:
-            hertz = stale_state(mesh_device, "axis1-64B-fp32-unicast-reduce" if DRY else "row0-64B-fp32-unicast-reduce")
+            stale_state(mesh_device, "axis1-64B-fp32-unicast-reduce" if DRY else "row0-64B-fp32-unicast-reduce")
         except AssertionError as failure:
             failed.append("stale state")
             logger.info(f"HY4_COLLECTIVE stale state FAILED: {str(failure)[:600]}")
@@ -610,7 +640,6 @@ def test_collective_pair_to_galaxy(mesh_device):
     for name, part in (
         ("latency, what a fused layer would use", lambda: latency(mesh_device, deadline, broken_routes, tiers=(1,))),
         ("marginal cost", lambda: marginal(mesh_device, deadline) if not broken_routes else None),
-        ("breakdown", lambda: breakdown(mesh_device, hertz, deadline) if not broken_routes else None),
         ("latency, the other forms", lambda: latency(mesh_device, deadline, broken_routes, tiers=(2,))),
     ):
         try:
