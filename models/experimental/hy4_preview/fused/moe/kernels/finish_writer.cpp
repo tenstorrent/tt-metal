@@ -79,30 +79,9 @@ void kernel_main() {
     const uint32_t t0 = hy4moe::now();
     uint32_t t_first = t0;
 #endif
+    // Neither hand-over to compute may block here: compute needs this loop to take its activation tiles (cb_act_out)
+    // before it can free a scale tile (cb_sc), so both are only attempted when they cannot wait.
     while (sent < n_units) {
-        if (pushed < n_units) {
-            const uint32_t u = f + pushed * NF;
-            invalidate_l1_cache();
-            // after one timeout nothing is waited for any more: the program only has to end
-            if (ctr_part[u] >= S || timed_out || spins >= HY4_SPIN_LIMIT) {
-                timed_out = timed_out || ctr_part[u] < S;
-                spins = 0;
-                const uint32_t slot = u / P;
-                cb_reserve_back(cb_sc, 1);
-                volatile tt_l1_ptr uint32_t* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_sc));
-                for (uint32_t r = 0; r < ROWS; ++r) {
-                    const uint32_t v = static_cast<uint32_t>(w[r * hy4moe::MAX_SLOTS + slot]) << 16;  // BF16 -> FP32
-                    for (uint32_t c = 0; c < 16; ++c) {
-                        t[r * 16 + c] = v;           // face 0, row r
-                        t[(ROWS + r) * 16 + c] = v;  // face 1, row r
-                    }
-                }
-                cb_push_back(cb_sc, 1);
-                cb_push_back(cb_part, 2 * S);
-                ++pushed;
-                continue;
-            }
-        }
         if (sent < pushed && cb_pages_available_at_front(cb_act_out, 1)) {
             const uint32_t u = f + sent * NF;
             noc_async_write_multicast(
@@ -124,7 +103,29 @@ void kernel_main() {
             ++sent;
             continue;
         }
-        ++spins;
+        if (pushed < n_units && cb_pages_reservable_at_back(cb_sc, 1)) {
+            const uint32_t u = f + pushed * NF;
+            invalidate_l1_cache();
+            // after one timeout nothing is waited for any more: the program only has to end
+            if (ctr_part[u] >= S || timed_out || spins >= HY4_SPIN_LIMIT) {
+                timed_out = timed_out || ctr_part[u] < S;
+                spins = 0;
+                const uint32_t slot = u / P;
+                volatile tt_l1_ptr uint32_t* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_sc));
+                for (uint32_t r = 0; r < ROWS; ++r) {
+                    const uint32_t v = static_cast<uint32_t>(w[r * hy4moe::MAX_SLOTS + slot]) << 16;  // BF16 -> FP32
+                    for (uint32_t c = 0; c < 16; ++c) {
+                        t[r * 16 + c] = v;           // face 0, row r
+                        t[(ROWS + r) * 16 + c] = v;  // face 1, row r
+                    }
+                }
+                cb_push_back(cb_sc, 1);
+                cb_push_back(cb_part, 2 * S);
+                ++pushed;
+                continue;
+            }
+            ++spins;  // waiting for the unit's partials
+        }
     }
     noc_async_atomic_barrier();
 #ifdef HY4_TIMING
