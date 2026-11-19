@@ -89,3 +89,38 @@ def test_chip_router_and_experts_random(device, share):
     exact = L.partial_golden(x, union, w, gate, up, down, n_plain=1)
     check(f"chip {share} routed + shared vs golden with BFP4-rounded weights", rounded, out, 0.999)
     check(f"chip {share} routed + shared vs golden with exact weights", exact, out, 0.97)
+
+
+@pytest.mark.parametrize("base", [40, 128], ids=lambda b: f"experts{b}")
+def test_chip_router_and_experts_ep_random(device, base):
+    """Expert parallel: the chip owns the 8 whole experts [base, base + 8); the router runs over all 256 and the
+    chip streams those of its own that the 8 rows picked."""
+    sh = L.ep_share()
+    gate, up, down = random_share_weights(sh, 8)
+    weight, bias = random_router()
+    bias[base : base + 4] += 0.3  # some of the chip's experts get picked
+    op = RoutedExperts(device, sh, router=True, num_experts=E, expert_base=base, expert_count=8)
+    w_gu = L.to_device_stream(device, L.gate_up_stream(gate, up, sh))
+    w_dn = L.to_device_stream(device, L.down_stream(down, sh))
+    op.set_router(weight, bias)
+    g = torch.Generator().manual_seed(3)
+    x = torch.randn(L.ROWS, L.HIDDEN, generator=g).to(torch.bfloat16).float()
+    op.set_x(x)
+    op(w_gu, w_dn)
+    if MOCK:
+        return
+    out, status = op.read_output()
+    assert status[1:5] == [0, 0, 0, 0], f"a core timed out: {[hex(v) for v in status[:5]]}"
+    ids, weights = check_router(op, x, weight, bias, f"ep experts {base}..{base + 7}")
+    union, w = L.union_of(ids, weights, expert_base=base, expert_count=8)
+    logger.info(f"HY4_MK5 chip ep: {len(union)} of the chip's 8 experts picked: {union}")
+    assert len(union) > 0
+    rounded = L.partial_golden(
+        x,
+        union,
+        w,
+        L.bfp4_round(gate.transpose(1, 2)).transpose(1, 2),
+        L.bfp4_round(up.transpose(1, 2)).transpose(1, 2),
+        L.bfp4_round(down.transpose(1, 2)).transpose(1, 2),
+    )
+    check(f"chip ep experts {base}.. vs golden with BFP4-rounded weights", rounded, out, 0.999)
