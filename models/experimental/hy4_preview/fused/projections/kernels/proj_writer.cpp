@@ -10,14 +10,15 @@
 // 2. The unit's constant page for the SFPU (proj_sfpu.hpp) is built from the meta page's parameters.
 // 3. A unit of a second stage reads its left operand from the activation buffer, which first-stage units fill by
 //    multicast: it waits (bounded) until its group's counter in the meta page reached `wait_need`.
-// 4. The unit's output tiles go either to the output buffer in the hub's L1 (then word 1 of the hub's go tensor is
-//    incremented: the output buffer is complete when it equals the number of such units), or by multicast to every core's activation buffer (then the group's counter is incremented by
-//    multicast). A statistic tile (FIN_STAT) goes to the hub's statistic buffer.
+// 4. The unit's output tiles go either to the output buffer in the hub's L1 (then word `done_word` of the hub's go
+//    tensor is incremented: word 1 unless the unit was given another done group; the units of a group have all
+//    written when the word equals their number), or by multicast to every core's activation buffer (then the group's
+//    counter is incremented by multicast). A statistic tile (FIN_STAT) goes to the hub's statistic buffer.
 //
 // Every wait on another core and on the NOC is bounded (proj_dm.hpp): a unit that times out reports in the hub's
 // status words and carries on with what it has, so the program always ends.
 //
-// runtime args: [out_tile0, out_addr, status_addr, wait_idx, wait_need, ctr_idx, stat_addr, go_addr]
+// runtime args: [out_tile0, out_addr, status_addr, wait_idx, wait_need, ctr_idx, stat_addr, go_addr, done_word]
 // compile-time args: [cb_in, cb_meta, cb_ctl (unused), cb_sc, cb_out, cb_stat, cb_act, in_push, n_blocks, fin, ct, dst_act,
 //                     hub_x, hub_y, mc_x0, mc_y0, mc_x1, mc_y1, mc_dests]
 
@@ -40,6 +41,7 @@ void kernel_main() {
     const uint32_t ctr_idx = get_arg_val<uint32_t>(5);
     const uint32_t stat_addr = get_arg_val<uint32_t>(6);
     const uint32_t go_addr = get_arg_val<uint32_t>(7);
+    const uint32_t done_word = get_arg_val<uint32_t>(8);
 
     constexpr uint32_t cb_in = get_compile_time_arg_val(0);
     constexpr uint32_t cb_meta = get_compile_time_arg_val(1);
@@ -132,10 +134,10 @@ void kernel_main() {
                 get_read_ptr(cb_out), get_noc_addr(hub_x, hub_y, out_addr + out_tile0 * hy4proj::ROW_TILE_BYTES), out_bytes);
             send_failed = !hy4proj::writes_flushed() || !hy4proj::atomic_buf_free();
         }
-        // the consumer of the output buffer (the cross-chip step's sender) counts the units here: word 1 of the
-        // hub's go tensor, which the hub zeroes at its start
+        // the consumer of the output buffer (the cross-chip step's sender) counts the units here: a word of the
+        // hub's go tensor (1, or 1 + the unit's done group), which the hub zeroes at its start
         if (!send_failed) {
-            noc_semaphore_inc(get_noc_addr(hub_x, hub_y, go_addr + 4), 1);
+            noc_semaphore_inc(get_noc_addr(hub_x, hub_y, go_addr + 4 * done_word), 1);
         }
     }
     cb_pop_front(cb_out, ct);

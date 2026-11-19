@@ -72,9 +72,20 @@ def checkpoint_layer(layer):
     return attention, gamma, indexer
 
 
-def layer_weights(layer):
-    attention, gamma, indexer = checkpoint_layer(layer)
-    return L.layer_weights(attention, gamma, indexer)
+def layer_weights(layer, gamma=True):
+    """gamma=False: the input norm's weight is NOT folded into the x-fed weights (q_a, kv_a, gate, the index key and
+    head weights): for a layer program whose root applies the whole norm and sends x normalised (scale = 1)."""
+    attention, gamma_in, indexer = checkpoint_layer(layer)
+    return L.layer_weights(attention, gamma_in if gamma else None, indexer)
+
+
+def load_host_stream(out, layer, fmt_name, chip, group):
+    """The prepared stream of one chip and group as a host tensor (a shard of program.mesh_stream)."""
+    import ttnn
+
+    p = Path(stream_cache(out, layer, fmt_name, chip, group))
+    (path,) = sorted(p.parent.glob(p.name + "*.tensorbin"))
+    return ttnn.load_tensor(str(path))
 
 
 def stream_cache(out, layer, fmt_name, chip, group):
@@ -108,23 +119,31 @@ def main():
     ap.add_argument("--chips", type=int, nargs="+", default=list(range(L.CHIPS)))
     ap.add_argument("--formats", nargs="+", default=["bfp8"])
     ap.add_argument("--out", default=DEFAULT_OUT)
+    ap.add_argument(
+        "--normalised",
+        action="store_true",
+        help="streams for x that arrives normalised: no input-norm weight folded in, every term pre-rounded (the "
+        "stream holds layout.stored of the weight); written to <format>_xn",
+    )
     args = ap.parse_args()
     assert os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"), "host only: set TT_METAL_MOCK_CLUSTER_DESC_PATH"
     device = ttnn.open_device(device_id=0)
     try:
         for layer in args.layers:
             t0 = time.time()
-            lw = layer_weights(layer)
+            lw = layer_weights(layer, gamma=not args.normalised)
             t_read = time.time() - t0
             for fmt_name in args.formats:
                 fmt, terms = FORMATS[fmt_name]
+                if args.normalised:
+                    fmt_name += "_xn"
                 Path(stream_cache(args.out, layer, fmt_name, 0, "pre")).parent.mkdir(parents=True, exist_ok=True)
                 nbytes = 0
                 for chip in args.chips:
                     w = L.chip_weights(lw, chip)
                     for group, build in (("pre", P.pre_program), ("query", P.query_program), ("post", P.post_program)):
                         cache = stream_cache(args.out, layer, fmt_name, chip, group)
-                        op = build(device, w, fmt=fmt, terms=terms, cache=cache)
+                        op = build(device, w, fmt=fmt, terms=terms, cache=cache, pre_rounded=args.normalised)
                         nbytes += op.weight_bytes
                 manifest = {
                     "layer": layer,

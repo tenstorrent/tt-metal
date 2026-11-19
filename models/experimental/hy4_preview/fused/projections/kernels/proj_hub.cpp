@@ -7,7 +7,9 @@
 // In a layer program this role is the landing of the cross-chip step that brings the input.
 //
 // runtime args: [x_addr, meta_in_addr, status_addr, go_addr]
-// compile-time args: [cb_x, cb_meta, x_bytes, mc_x0, mc_y0, mc_x1, mc_y1, mc_dests]
+// compile-time args: [cb_x, cb_meta, x_bytes, mc_x0, mc_y0, mc_x1, mc_y1, mc_dests, done_words]
+//                     done_words: the units' done counters, words 1 .. done_words of the go tensor (1 unless the
+//                     program has several done groups)
 
 #include <stdint.h>
 
@@ -31,6 +33,7 @@ void kernel_main() {
     constexpr uint32_t mc_x1 = get_compile_time_arg_val(5);
     constexpr uint32_t mc_y1 = get_compile_time_arg_val(6);
     constexpr uint32_t mc_dests = get_compile_time_arg_val(7);
+    constexpr uint32_t done_words = get_compile_time_arg_val(8);
 
     const uint32_t x_l1 = get_write_ptr(cb_x);
     const uint32_t meta_l1 = get_write_ptr(cb_meta);
@@ -43,7 +46,9 @@ void kernel_main() {
     }
     status[hy4proj::ST_RUNS] = runs + 1;
     // units that have written their tiles into the output buffer (they increment it; proj_writer.cpp)
-    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(go_addr)[1] = 0;
+    for (uint32_t i = 1; i <= done_words; ++i) {
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(go_addr)[i] = 0;
+    }
 #ifdef HY4_TIMING
     const uint32_t t0 = hy4proj::now();
 #endif

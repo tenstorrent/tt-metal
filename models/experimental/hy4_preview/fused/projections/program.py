@@ -71,6 +71,7 @@ from models.experimental.hy4_preview.fused.projections import layout as L
 KERNEL_DIR = Path(__file__).parent / "kernels"
 MOCK = bool(os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"))  # the mock Galaxy compiles and checks, runs nothing
 CB_X, CB_META, CB_ACT, CB_CTL, CB_W, CB_SC, CB_OUT, CB_STAT = 0, 1, 2, 4, 5, 6, 16, 17
+CB_IDS = dict(x=CB_X, meta=CB_META, act=CB_ACT, ctl=CB_CTL, w=CB_W, sc=CB_SC, out=CB_OUT, stat=CB_STAT)  # + cb_base
 ROW_TILE = 2 * L.TILE * L.ROWS  # bytes of a [8, 32] BF16 tile
 ROW_TILE_F32 = 2 * ROW_TILE
 META_PAGE = 1536 + 4 * 16 + 64  # kernels/proj_common.hpp META_PAGE_BYTES
@@ -116,6 +117,7 @@ class Unit:
     aux: int = 0
     param: int = 0  # the finishing's parameter (kernels/proj_sfpu.hpp finish)
     left7: bool = False  # the left operand has 7 significant bits (it was rounded with RND_7 where it was made)
+    done: int = 0  # done group of a unit that writes the output buffer: it counts in word 1 + done of the hub's go tensor
     fidelity: str = None  # a key of FIDELITY for this unit, whatever the program's setting says
 
     @property
@@ -140,6 +142,51 @@ def choose_kb(k_tiles, ct, tile_bytes, max_block=MAX_BLOCK_BYTES):
     raise ValueError((k_tiles, ct, tile_bytes))
 
 
+def stream_memory_config(rows):
+    """A weight stream's memory config: one [rows, 32] shard of tiles per DRAM bank."""
+    return ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        ttnn.BufferType.DRAM,
+        ttnn.ShardSpec(
+            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(L.BANKS - 1, 0))}),
+            (rows, L.TILE),
+            ttnn.ShardOrientation.ROW_MAJOR,
+        ),
+    )
+
+
+def unit_stream(units, fmt, terms=1, pre_rounded=False, banks=None):
+    """The [rows, 8 * 32] stream of a list of units as a ProjProgram lays it out (unit i in bank banks[i % n], a
+    bank's blocks in unit order, K-major tiles, one block per term, banks padded to the longest): no device
+    needed, e.g. for the shards of mesh_stream."""
+    banks = list(range(L.BANKS)) if banks is None else list(banks)
+    blocks = [[] for _ in range(L.BANKS)]
+    for i, u in enumerate(units):
+        parts = L.term_list(u.wt.float(), fmt, terms, pre_rounded)
+        blocks[banks[i % len(banks)]].append(torch.cat([L.block_tiles(m, u.ct) for m in parts], dim=0))
+    stream, _ = L.bank_streams(blocks)
+    return stream
+
+
+def host_shard(stream, fmt):
+    """A program's stream ([rows, 8 * 32] torch, ProjProgram.host_stream) packed on the host: one rounding, so the
+    device holds layout.stored of it (a tensor created directly with the sharded config is BF16 first)."""
+    return ttnn.from_torch(stream[None, None].float().contiguous(), dtype=DTYPES[fmt], layout=ttnn.TILE_LAYOUT)
+
+
+def mesh_stream(mesh_device, shards):
+    """One device tensor holding every chip's weight stream: shards = one host tensor per chip of the mesh, in
+    row-major mesh order (host_shard(...), or ttnn.load_tensor of a prepared stream), all of one shape. Give it to
+    the chips' ProjPrograms as ``weights=``: the buffer address is the same on every chip."""
+    rows = shards[0].shape[-2]
+    assert all(tuple(s.shape) == tuple(shards[0].shape) for s in shards)
+    host = shards[0] if len(shards) == 1 else ttnn.from_host_shards(list(shards), mesh_device.shape)
+    return ttnn.to_device(host, mesh_device, memory_config=stream_memory_config(rows))
+
+
+HUB_BUFFERS = ("x", "out", "stat", "meta", "status")
+
+
 class ProjProgram:
     """A set of units on one chip. x_tiles: tiles of the input buffer; out_tiles: of the output buffer; act_tiles:
     of the activation buffer (0: no second stage). fmt / terms: how the weights are stored."""
@@ -161,8 +208,30 @@ class ProjProgram:
         max_block=MAX_BLOCK_BYTES,
         fidelity="custom_mm",
         pre_rounded=False,
+        cores=None,
+        hub=None,
+        rect=None,
+        hub_buffers=None,
+        cb_base=0,
+        weights=None,
     ):
-        """cache: a file name the weight stream is kept under (ttnn.as_tensor's cache_file_name): when it exists the
+        """For a caller that puts the units into a program of its own (fused/layer_attn); every default is the
+        stand-alone program as it was:
+        cores: the units' cores in unit order ((x, y) logical); default: next to the units' DRAM banks (place).
+        hub: the hub core (x, y); default: the placement's first spare core.
+        rect: (x0, y0, x1, y1) logical, inclusive: the multicast rectangle and the cores that get the "whole-grid"
+              buffers (x, meta page, activation buffer, go words); the hub and every unit must be inside. Default:
+              the whole worker grid.
+        hub_buffers: {"x", "out", "stat", "meta", "status": L1 address on the hub core} of buffers the caller owns
+              (hub_buffer_bytes() gives their sizes); the program then allocates none of them and set_x, set_params
+              and read are the caller's. Default: tensors of its own.
+        cb_base: added to every circular-buffer id (0, 1, 2, 4, 5, 6, 16, 17), so that two groups fit one program.
+        weights: a device tensor that holds this program's stream (mesh_stream: one shard per chip); default: built
+              from the units' wt, or loaded from `cache`.
+        With these, descriptor() returns the kernels, buffers and io tensors a caller appends to its own program
+        (combine() joins several ProjPrograms into one ProgramDescriptor).
+
+        cache: a file name the weight stream is kept under (ttnn.as_tensor's cache_file_name): when it exists the
         stream is loaded from it and the units' wt are only used for their shapes.
         fidelity: "custom_mm" (default: the kernels as they were, bit for bit), "recommended" or a key of FIDELITY
         (see there): the units' matmuls through hifi_mm with the FP32 merge (kernels/proj_compute_hifi.cpp).
@@ -181,14 +250,25 @@ class ProjProgram:
         nb = len(self.banks)
         per_bank = -(-len(self.units) // nb)
         self.placement = pl = place(device, per_bank, self.banks, mode)
-        self.hub = pl.spare[0]
+        self.hub = pl.spare[0] if hub is None else ttnn.CoreCoord(*hub)
         self.defines = [("ROWS", str(L.ROWS))] + list(defines)
-        self.grid_crs = ttnn.CoreRangeSet(
-            [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(pl.grid[0] - 1, pl.grid[1] - 1))]
-        )
+        self.rect = (0, 0, pl.grid[0] - 1, pl.grid[1] - 1) if rect is None else tuple(rect)
+        x0, y0, x1, y1 = self.rect
+        assert 0 <= x0 <= x1 < pl.grid[0] and 0 <= y0 <= y1 < pl.grid[1], self.rect
+        self.grid_crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x0, y0), ttnn.CoreCoord(x1, y1))])
         # unit i -> bank i % nb, that bank's (i // nb)-th nearest core
         self.bank_of = [self.banks[i % nb] for i in range(len(self.units))]
-        self.core_of = [pl.readers[self.bank_of[i]][i // nb] for i in range(len(self.units))]
+        if cores is None:
+            self.core_of = [pl.readers[self.bank_of[i]][i // nb] for i in range(len(self.units))]
+        else:
+            assert len(cores) == len(self.units), (len(cores), len(self.units))
+            self.core_of = [ttnn.CoreCoord(*c) for c in cores]
+            assert len({(c.x, c.y) for c in self.core_of} | {(self.hub.x, self.hub.y)}) == len(self.units) + 1
+        for c in self.core_of + [self.hub]:
+            assert x0 <= c.x <= x1 and y0 <= c.y <= y1, f"core ({c.x}, {c.y}) is outside the rectangle {self.rect}"
+        self.cb = {name: cb_base + i for name, i in CB_IDS.items()}
+        self.done_words = 1 + max([u.done for u in self.units if not u.dst_act], default=0)
+        assert self.done_words <= 15, "the go tensor has 16 words a core"
 
         # the weight stream: per bank the blocks of its units, in unit order
         self.offset_of, seen = [], [0] * L.BANKS
@@ -199,17 +279,12 @@ class ProjProgram:
             seen[b] += u.k_tiles * u.ct * terms
         self.stream_rows = max(1, max(seen)) * L.TILE
         self.weight_bytes = sum(u.k_tiles * u.ct for u in self.units) * terms * self.tile_bytes
-        memory_config = ttnn.MemoryConfig(
-            ttnn.TensorMemoryLayout.WIDTH_SHARDED,
-            ttnn.BufferType.DRAM,
-            ttnn.ShardSpec(
-                ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(L.BANKS - 1, 0))}),
-                (self.stream_rows, L.TILE),
-                ttnn.ShardOrientation.ROW_MAJOR,
-            ),
-        )
+        memory_config = stream_memory_config(self.stream_rows)
         kwargs = dict(dtype=DTYPES[fmt], layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config)
-        if cache is not None and cached_stream_exists(cache):
+        if weights is not None:
+            assert cache is None and weights.shape[-2] >= self.stream_rows, (tuple(weights.shape), self.stream_rows)
+            self.weights = weights
+        elif cache is not None and cached_stream_exists(cache):
             self.weights = ttnn.as_tensor(None, cache_file_name=cache, **kwargs)
         else:
             stream = self.host_stream()
@@ -219,15 +294,22 @@ class ProjProgram:
             else:
                 self.weights = ttnn.as_tensor(stream[None, None], cache_file_name=cache, **kwargs)
 
-        # the hub's buffers
-        z = lambda n, w: torch.zeros(n, w)
-        self.x = hub_tensor(device, self.hub, z(x_tiles, 2 * 16 * L.ROWS), ttnn.bfloat16)
-        self.out = hub_tensor(device, self.hub, z(out_tiles, 2 * 16 * L.ROWS), ttnn.bfloat16)
-        self.stat = hub_tensor(device, self.hub, z(1, 2 * 16 * L.ROWS), ttnn.float32)
-        self.meta = hub_tensor(device, self.hub, torch.zeros(1, L.META_IN_WORDS, dtype=torch.int32), ttnn.uint16)
-        self.status = hub_tensor(device, self.hub, torch.zeros(1, STATUS_WORDS, dtype=torch.int32), ttnn.uint32)
-        # the go word: 16 words per core of the grid at one L1 address, zero; the hub increments word 0 everywhere
-        n_cores = pl.grid[0] * pl.grid[1]
+        # the hub's buffers: tensors of this program, or addresses the caller gives
+        if hub_buffers is None:
+            z = lambda n, w: torch.zeros(n, w)
+            self.x = hub_tensor(device, self.hub, z(x_tiles, 2 * 16 * L.ROWS), ttnn.bfloat16)
+            self.out = hub_tensor(device, self.hub, z(out_tiles, 2 * 16 * L.ROWS), ttnn.bfloat16)
+            self.stat = hub_tensor(device, self.hub, z(1, 2 * 16 * L.ROWS), ttnn.float32)
+            self.meta = hub_tensor(device, self.hub, torch.zeros(1, L.META_IN_WORDS, dtype=torch.int32), ttnn.uint16)
+            self.status = hub_tensor(device, self.hub, torch.zeros(1, STATUS_WORDS, dtype=torch.int32), ttnn.uint32)
+            self.hub_addr = {name: getattr(self, name).buffer_address() for name in HUB_BUFFERS}
+        else:
+            assert set(hub_buffers) == set(HUB_BUFFERS), sorted(hub_buffers)
+            assert all(a % 16 == 0 for a in hub_buffers.values()), "NOC writes: 16-byte aligned addresses"
+            self.x = self.out = self.stat = self.meta = self.status = None
+            self.hub_addr = dict(hub_buffers)
+        # the go word: 16 words per core of the rectangle at one L1 address, zero; the hub increments word 0 everywhere
+        n_cores = (x1 - x0 + 1) * (y1 - y0 + 1)
         self.go = ttnn.from_torch(
             torch.zeros(n_cores, 16, dtype=torch.int32),
             dtype=ttnn.uint32,
@@ -239,18 +321,32 @@ class ProjProgram:
                 ttnn.ShardSpec(self.grid_crs, [1, 16], ttnn.ShardOrientation.ROW_MAJOR),
             ),
         )
-        self.set_params()
+        if hub_buffers is None:
+            self.set_params()
         self._program = None
+
+    def hub_buffer_bytes(self):
+        """Bytes of each hub buffer (what `hub_buffers` addresses must have room for)."""
+        return {
+            "x": self.x_tiles * ROW_TILE,
+            "out": self.out_tiles * ROW_TILE,
+            "stat": ROW_TILE_F32,
+            "meta": 2 * L.META_IN_WORDS,
+            "status": 4 * STATUS_WORDS,
+        }
+
+    def done_address(self, group=0):
+        """L1 address, on the hub core, of the word that counts the units of done group `group` that have written
+        their tiles into the output buffer; done_units(group) is its final value."""
+        return self.go.buffer_address() + 4 * (1 + group)
+
+    def done_units(self, group=0):
+        return sum(1 for u in self.units if not u.dst_act and u.done == group)
 
     def host_stream(self):
         """[rows, 8 * 32]: per bank the blocks of its units (K-major tiles, one block per term), padded to the
         longest bank."""
-        blocks = [[] for _ in range(L.BANKS)]
-        for i, u in enumerate(self.units):
-            terms = L.term_list(u.wt.float(), self.fmt, self.terms, self.pre_rounded)
-            blocks[self.bank_of[i]].append(torch.cat([L.block_tiles(m, u.ct) for m in terms], dim=0))
-        stream, _ = L.bank_streams(blocks)
-        return stream
+        return unit_stream(self.units, self.fmt, self.terms, self.pre_rounded, self.banks)
 
     def stored(self, wt):
         """wt [32 a, 32 b] as this program's stream holds it (layout.stored_stream)."""
@@ -280,10 +376,12 @@ class ProjProgram:
         """The ProgramDescriptor and its io tensors (the output buffer last)."""
         pl = self.placement
         hub_noc = self._noc(self.hub)
-        lo, hi = pl.noc[(0, 0)], pl.noc[(pl.grid[0] - 1, pl.grid[1] - 1)]
-        mc = [lo.x, lo.y, hi.x, hi.y, pl.grid[0] * pl.grid[1] - 1]
+        x0, y0, x1, y1 = self.rect
+        lo, hi = pl.noc[(x0, y0)], pl.noc[(x1, y1)]
+        mc = [lo.x, lo.y, hi.x, hi.y, (x1 - x0 + 1) * (y1 - y0 + 1) - 1]
         h_crs = _crs([self.hub])
         gr, gx = self.ring
+        CB_X, CB_META, CB_ACT, CB_CTL, CB_W, CB_SC, CB_OUT, CB_STAT = (self.cb[name] for name in CB_IDS)
 
         cbs = [  # the whole-grid buffers first: the same address on every core
             self._cb(CB_X, self.grid_crs, ttnn.bfloat16, ROW_TILE, self.x_tiles, row_tile=True),
@@ -312,11 +410,12 @@ class ProjProgram:
                 defines=self.defines,
             )
 
-        status_addr, out_addr, stat_addr = (t.buffer_address() for t in (self.status, self.out, self.stat))
+        status_addr, out_addr, stat_addr = (self.hub_addr[name] for name in ("status", "out", "stat"))
         hub_rt = ttnn.RuntimeArgs()
         go_addr = self.go.buffer_address()
-        hub_rt[self.hub.x][self.hub.y] = [self.x.buffer_address(), self.meta.buffer_address(), status_addr, go_addr]
-        kernels = [kernel(KERNEL_DIR / "proj_hub.cpp", h_crs, [CB_X, CB_META, self.x_tiles * ROW_TILE] + mc, hub_rt, writer_cfg)]
+        hub_rt[self.hub.x][self.hub.y] = [self.hub_addr["x"], self.hub_addr["meta"], status_addr, go_addr]
+        hub_ct = [CB_X, CB_META, self.x_tiles * ROW_TILE] + mc + [self.done_words]
+        kernels = [kernel(KERNEL_DIR / "proj_hub.cpp", h_crs, hub_ct, hub_rt, writer_cfg)]
 
         kinds = {}
         for i, u in enumerate(self.units):
@@ -344,7 +443,7 @@ class ProjProgram:
             for i in members:
                 u, c = self.units[i], self.core_of[i]
                 r_rt[c.x][c.y] = [self.weights.buffer_address(), self.bank_of[i], vcs[i], self.offset_of[i]]
-                w_rt[c.x][c.y] = [u.out_tile, out_addr, status_addr, u.wait[0], u.wait[1], u.ctr, stat_addr, go_addr]
+                w_rt[c.x][c.y] = [u.out_tile, out_addr, status_addr, u.wait[0], u.wait[1], u.ctr, stat_addr, go_addr, 1 + u.done]
                 c_rt[c.x][c.y] = [u.in_first, u.aux]
             reader_ct = [CB_W, n_blocks, block_tiles, block_bytes, packets(block_bytes), gr, gx]
             writer_ct = [cb_in, CB_META, CB_CTL, CB_SC, CB_OUT, CB_STAT, CB_ACT, in_push, n_blocks, fin, ct]
@@ -362,11 +461,12 @@ class ProjProgram:
                 k.defines = self.defines + [("HY4_FID_PASSES", str(passes)), ("HY4_FID_STEP", str(step)), ("HY4_FID_SPLIT", "2")]
                 kernels.append(k)
         program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
-        return program, [self.weights, self.x, self.meta, self.status, self.stat, self.go, self.out]
+        own = [t for t in (self.x, self.meta, self.status, self.stat) if t is not None]
+        return program, [self.weights] + own + [self.go] + ([self.out] if self.out is not None else [])
 
     def reset(self):
         """Zero the go word on every core: after a run in which a unit gave up before the hub's release arrived."""
-        n_cores = self.placement.grid[0] * self.placement.grid[1]
+        n_cores = (self.rect[2] - self.rect[0] + 1) * (self.rect[3] - self.rect[1] + 1)
         host = ttnn.from_torch(torch.zeros(n_cores, 16, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
         ttnn.copy_host_to_device_tensor(host, self.go)
 
@@ -384,12 +484,14 @@ class ProjProgram:
     # ------------------------------------------------------------------------------------------------------------
     def set_x(self, x):
         """Host -> the hub's input buffer: [8, 32 * x_tiles]."""
+        assert self.x is not None, "the hub buffers are the caller's (hub_buffers)"
         assert tuple(x.shape) == (L.ROWS, L.TILE * self.x_tiles), tuple(x.shape)
         host = ttnn.from_torch(L.to_row_tiles(x.float()), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
         ttnn.copy_host_to_device_tensor(host, self.x)
 
     def set_params(self, scale=None, lanes=None):
         """Host -> the hub's parameter page (layout.meta_words)."""
+        assert self.meta is not None, "the hub buffers are the caller's (hub_buffers)"
         host = ttnn.from_torch(L.meta_words(scale, lanes), dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT)
         ttnn.copy_host_to_device_tensor(host, self.meta)
 
@@ -406,17 +508,22 @@ class ProjProgram:
 
     def read(self):
         """(output buffer [8, 32 * out_tiles], statistic tile [8, 32] fp32, status words)."""
+        assert self.out is not None, "the hub buffers are the caller's (hub_buffers)"
         out = L.from_row_tiles(ttnn.to_torch(self.out).float())
         stat = L.from_row_tiles(ttnn.to_torch(self.stat).float())
         status = [int(v) & 0xFFFFFFFF for v in ttnn.to_torch(self.status).flatten().tolist()]
         return out, stat, status
 
-    def out_units_done(self):
-        """Word 1 of the hub's go tensor: how many units have written their tiles into the output buffer (what a
-        cross-chip sender waits for), and how many units do."""
+    def out_units_done(self, group=None):
+        """Word 1 + group of the hub's go tensor: how many units of that done group have written their tiles into
+        the output buffer (what a cross-chip sender waits for), and how many units do. group=None: all groups."""
         go = ttnn.to_torch(self.go).to(torch.int64).reshape(-1, 16)
-        hub = self.hub.y * self.placement.grid[0] + self.hub.x
-        return int(go[hub, 1]) & 0xFFFFFFFF, sum(not u.dst_act for u in self.units)
+        hub = (self.hub.y - self.rect[1]) * (self.rect[2] - self.rect[0] + 1) + (self.hub.x - self.rect[0])
+        groups = range(self.done_words) if group is None else [group]
+        return (
+            sum(int(go[hub, 1 + g]) & 0xFFFFFFFF for g in groups),
+            sum(self.done_units(g) for g in groups),
+        )
 
     def check_status(self, status):
         assert status[1:6] == [0, 0, 0, 0, 0], f"a core timed out or could not send: {[hex(v) for v in status[:6]]}"
@@ -453,7 +560,7 @@ def f32_bits(v):
     return struct.unpack("<I", struct.pack("<f", float(v)))[0]
 
 
-def pre_units(w, gate_ct=2):
+def pre_units(w, gate_ct=2, gate_done=0):
     """The pre group: every unit takes the broadcast x.
 
     in    input buffer: x [8, 6144] as 192 BF16 row tiles, NOT normalised (what the iHC site's pre-mix leaves: its
@@ -474,7 +581,7 @@ def pre_units(w, gate_ct=2):
         units.append(Unit("pool", w["pool"], 1, fin=L.FIN_SCALE, out_tile=PRE_POOL))
     for n in range(0, PRE_GATE_TILES, gate_ct):
         wt = w["gate"][:, L.TILE * n : L.TILE * (n + gate_ct)]
-        units.append(Unit(f"gate{n}", wt, gate_ct, fin=L.FIN_SIGMOID, out_tile=PRE_GATE + n))
+        units.append(Unit(f"gate{n}", wt, gate_ct, fin=L.FIN_SIGMOID, out_tile=PRE_GATE + n, done=gate_done))
     if "idx_q" in w:
         assert w["idx_q"].shape[0] == L.HIDDEN, "the pre group takes the fused index-query weight"
         sign, magnitude = L.hadamard_sign()
@@ -616,9 +723,26 @@ def post_units(w, value_ct=4, o_ct=4):
     return units
 
 
-def pre_program(device, w, gate_ct=2, **kw):
+def pre_program(device, w, gate_ct=2, gate_done=0, **kw):
+    """gate_done: the done group of the gate units (default 0: one count for all output units). With 1, done group 0
+    is the units whose tiles are Xa's payload (q_a, the pool tile, the index query) and group 1 the gate units, which
+    stay on the chip for the post group."""
     act_tiles = IDX_TILES if "idx_q" in w else 0
-    return ProjProgram(device, pre_units(w, gate_ct), PRE_X_TILES, pre_out_tiles(w), act_tiles, **kw)
+    return ProjProgram(device, pre_units(w, gate_ct, gate_done), PRE_X_TILES, pre_out_tiles(w), act_tiles, **kw)
+
+
+def combine(programs):
+    """Several ProjPrograms (disjoint rectangles and circular-buffer ids: rect, cb_base) as ONE program:
+    (ProgramDescriptor, io tensors)."""
+    kernels, cbs, io = [], [], []
+    ids = [set(p.cb.values()) for p in programs]
+    assert all(ids[i].isdisjoint(ids[j]) for i in range(len(ids)) for j in range(i)), "cb_base: the ids overlap"
+    for p in programs:
+        program, tensors = p.descriptor()
+        kernels += list(program.kernels)
+        cbs += list(program.cbs)
+        io += [t for t in tensors if not any(t is u for u in io)]
+    return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs), io
 
 
 def query_program(device, w, nope_ct=3, absorb_ct=4, **kw):
