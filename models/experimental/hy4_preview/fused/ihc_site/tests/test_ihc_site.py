@@ -683,3 +683,19 @@ def test_root_exchange(device, C, K):
 @pytest.mark.parametrize("K", [8, 16, 24, 48], ids=lambda k: f"K{k}")
 def test_latency_root_exchange(device, K):
     _latency(device, K, True, f"K{K} root exchange")
+
+
+def test_mock_compiles_the_ttnn_form(device):
+    """Mock Galaxy only: run the ttnn form of every shape the board cases compare against, so that its kernels are
+    in the JIT cache before a board run (which then spends its time on the site, not on compiling ttnn ops)."""
+    if not MOCK:
+        pytest.skip("mock Galaxy only")
+    for C in (256, C_HY4):
+        cfg = IHCConfig(dim=C)
+        for T in (1, 8):
+            x, f = _inputs(cfg, T, seed=0)
+            tt = TtForm(device, cfg, *_random_params(cfg, 1.0, seed=3))
+            _, post, _ = tt.pre(tt.up_x(x))
+            tt.post(tt.up_rows(f), tt.up_x(x), post)
+            tt.wrap.project(tt.up_x(x))
+            tt.norm(tt.up_rows(f))

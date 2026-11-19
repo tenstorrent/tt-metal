@@ -12,13 +12,29 @@ kernels on the Tensix cores of ONE chip (DESIGN.md decision 3; kernels/ihc_site.
 
 Mirrors reference/ihc.py IHCWrap (hc_pre / hc_post) and the RMSNorm statistic of reference.attention.rms_norm.
 
-Where things live (all L1 of the K site cores, width sharded: core k owns hidden columns [k C / K, (k + 1) C / K)):
-    streams   fp32 [1, 1, 32, C]        layout.streams_to_pages     persistent, updated in place by post
-    y, F      fp32 or BF16 [1, 1, 32, C / 4]   layout.rows_to_pages  (bytes of an [8, C] tensor of [8, 32] tiles)
-    coef      fp32 [1, 1, 32, 32 K]     one page per core: pre and post of the last pre, every core holds the same
-    stat      fp32 [1, 1, 32, 32 K]     core 0's page: 1 / RMS(y) of token row r at face 0, row r (all 8 lanes)
-    fn^T      BF16 [1, 1, 32, C]        layout.fn_to_pages          per site
-    const     fp32 [1, 1, 32, 32 K]     layout.const_page           per site, one page per core
+Interface for the layer. Everything is L1 of the K site cores (a rectangle of cores, row major), width sharded: core
+k owns hidden columns [k C / K, (k + 1) C / K) of every row and stream. A sharded tensor has the same L1 address on
+each of its cores (tensor.buffer_address()), so a fragment of the layer program reaches core k's part at that
+address on core k.
+
+    streams   fp32 [1, 1, 32, C]   layout.streams_to_pages. 786 KB for C = 6144, 786 / K KB per core. Lives here for
+              the whole decode step; post updates it in place; nothing else reads it.
+    y         what pre leaves for the broadcast: fp32 or BF16 [1, 1, 32, C / 4], layout.rows_to_pages. Core k's
+              shard is the bytes of the [8, C / K] slice as [8, 32] tiles (two faces of [8, 16]) back to back:
+              4 (or 2) * 8 * C / K bytes, 196.6 KB (98.3 KB BF16) over the K cores. Not normalised: the norm is
+              deferred into the consumers, which take
+    stat      1 / RMS(y) per token row, fp32, on site core 0 only (self.stat's first page): token row r is the
+              fp32 word at byte 64 r of that page (and the 7 lanes after it, layout.SFPU_LANES). 8 scalars.
+    F         what post expects back: the sublayer output in the layout and sharding of y, fp32 or BF16 (BF16 is
+              widened exactly), complete in the site cores' L1 before the program starts.
+    coef      fp32 [1, 1, 32, 32 K], one page per core (every core the same): the pre and post coefficients of
+              the last pre, each on all lanes of its own cell. The state post reads; it never leaves the chip.
+    fn^T      BF16 [1, 1, 32, C] per site, layout.fn_to_pages; const: fp32 [1, 1, 32, 32 K] per site,
+              layout.const_page (scale, base, magnitude, the epsilons, 1 / (n C), 1 / C as SFPU lane vectors).
+              Both are L1 tensors here; for 78 layers they have to be streamed from DRAM per site (393 + 4 KB).
+
+IhcSite.program returns (io tensors, ProgramDescriptor): the kernels, CBs (ids 0..8 and 16..21) and semaphores
+(0..2) of the site cores, to run alone with ttnn.generic_op (pre / post / post_pre) or to merge into a layer program.
 
 Precision. Streams, both mixes, the coefficients and both sums of squares are fp32 in the SFPU; only the fn projection
 runs in the FPU (HiFi4, fp32 accumulation), whose operands are 19-bit, as in tt/ihc.py. fn is BF16, the checkpoint's
