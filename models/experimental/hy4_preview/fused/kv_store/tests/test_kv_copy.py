@@ -28,12 +28,16 @@ from models.experimental.hy4_preview.fused.common import tracing
 from models.experimental.hy4_preview.fused.kv_store import copy as kc
 from models.experimental.hy4_preview.fused.kv_store import device as dv
 from models.experimental.hy4_preview.fused.kv_store import frames as fr
-from models.experimental.hy4_preview.fused.kv_store.manager import KvStore
+from models.experimental.hy4_preview.tt import prefill_bridge as pb
 
 MOCK = bool(os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"))
 TRACE_REGION = 8 << 20
 one_chip = pytest.mark.parametrize("device_params, mesh_device", [({"trace_region_size": TRACE_REGION}, (1, 1))], indirect=True, ids=["1x1"])
-galaxy = pytest.mark.parametrize("device_params, mesh_device", [({"trace_region_size": TRACE_REGION}, (8, 4))], indirect=True, ids=["8x4"])
+# the 8x4 mesh as every other piece opens it on the board (the prefill stack's torus fabric); this piece's
+# programs use no fabric
+galaxy = pytest.mark.parametrize(
+    "device_params, mesh_device", [(dict(pb.device_params(), trace_region_size=TRACE_REGION), (8, 4))], indirect=True, ids=["8x4"]
+)
 RESULTS = Path("/mnt/data/zni/hy4/logs/mk10_kv_copy.json")
 KINDS = (fr.LATENT, fr.INDEX)
 
@@ -82,7 +86,7 @@ def compare(mesh_device, mirrors, what):
                 raise AssertionError(f"{what}: device {dev}, {m.geometry.kind.name} tensor differs in slots {bad[:12]} ({len(bad)} slots)")
 
 
-def bytes_scenario(mesh_device, configs, pool_frames=8, bench_frames=6):
+def bytes_scenario(mesh_device, configs, pool_frames=8, bench_frames=6, steps=None):
     pool = {k: Mirror(mesh_device, fr.Geometry.pool(k), pool_frames, seed=20 + i) for i, k in enumerate(KINDS)}
     bench = {k: Mirror(mesh_device, fr.Geometry.contiguous(k, bench_frames), 1, seed=30 + i) for i, k in enumerate(KINDS)}
     mirrors = list(pool.values()) + list(bench.values())
@@ -93,7 +97,7 @@ def bytes_scenario(mesh_device, configs, pool_frames=8, bench_frames=6):
     }
     # a conversation with frames [5, 2, 7]: its prefix goes to the workbench, 3 workbench frames come back to
     # other pool frames, 2 pool frames are forked; frame numbers out of order everywhere
-    steps = [
+    steps = steps or [
         ("in", [(5, 0), (2, 1), (7, 2)]),
         ("out", [(1, 0), (2, 3), (0, 6)]),
         ("pool", [(5, 1), (2, 4)]),
@@ -120,8 +124,8 @@ def bytes_scenario(mesh_device, configs, pool_frames=8, bench_frames=6):
             copied += c.bytes_per_chip()
         logger.info(
             f"HY4_MK10 kv_copy bytes {config} on {mesh_device.get_num_devices()} chip(s): {len(steps)} plans "
-            f"(pool -> workbench, workbench -> pool, inside the pool, empty), {copied / 1e6:.1f} MB per chip copied, "
-            f"all four tensors byte-equal to the host mirror after every plan"
+            f"({', '.join(name for name, _ in steps)}: pool -> workbench, workbench -> pool, inside the pool), "
+            f"{copied / 1e6:.1f} MB per chip copied, all four tensors of every chip byte-equal to the host mirror after every plan"
         )
 
 
@@ -260,21 +264,52 @@ def test_copy_galaxy(mesh_device):
     devices = mesh_device.get_num_devices()
     one = json.loads(RESULTS.read_text()).get("one_chip", {}).get("best") if RESULTS.is_file() else None
     config = one or dict()
-    bytes_scenario(mesh_device, [config], pool_frames=8, bench_frames=6)
+    # 89 MB per chip of raw twins, read back from all 32 chips after every plan
+    steps = [("in", [(3, 0), (1, 1)]), ("out", [(0, 2), (1, 0)]), ("pool", [(3, 1)])]
+    bytes_scenario(mesh_device, [config, dict(config, placement="own")], pool_frames=4, bench_frames=2, steps=steps)
     frames = 64
     kinds = rate_tensors(mesh_device, frames)
+    rows, cols = tuple(mesh_device.shape)
+    coords = [(r, c) for r in range(rows) for c in range(cols)]
+    own = dict(config, placement="own")
     if MOCK:
         kc.KvCopy(mesh_device, kinds, **config).compile()
+        kc.KvCopy(mesh_device, kinds, **own).compile()
+        kc.KvCopy(mesh_device, kinds, coords=[(3, 2)], **config).compile()
         return
     results = {}
-    for n in (1, 12, 64):
-        copy = kc.KvCopy(mesh_device, kinds, **config)
-        ms, gbs = timed(mesh_device, copy, plan(frames, n), repeats=10)
-        wall = wall_ms(mesh_device, copy)
-        results[f"{n}f"] = [ms, gbs, wall]
-        logger.info(
-            f"HY4_MK10 kv_copy galaxy {devices} chips, {n} frame(s) x 99 slots = {copy.bytes_per_chip() / 1e6:.1f} MB per chip "
-            f"({devices * copy.bytes_per_chip() / 1e9:.2f} GB in all), {config}: {ms:.3f} ms, {gbs:.1f} GB/s per chip, "
-            f"{devices * gbs:.0f} GB/s over the mesh (traced); one awaited launch, not traced: {wall:.3f} ms"
-        )
-    record(f"galaxy_{devices}", {"config": config, "results": results})
+    # --- all chips at once
+    for name, cfg in (("one placement for all chips", config), ("each chip its own placement", own)):
+        for n in (1, 12, 64):
+            copy = kc.KvCopy(mesh_device, kinds, **cfg)
+            ms, gbs = timed(mesh_device, copy, plan(frames, n), repeats=10)
+            wall = wall_ms(mesh_device, copy)
+            results[f"{n}f {name}"] = [ms, gbs, wall]
+            logger.info(
+                f"HY4_MK10 kv_copy galaxy {devices} chips at once, {name}, {n} frame(s) x 99 slots = {copy.bytes_per_chip() / 1e6:.1f} MB per chip "
+                f"({devices * copy.bytes_per_chip() / 1e9:.2f} GB in all): {ms:.3f} ms until the last chip is done = {gbs:.1f} GB/s per chip, "
+                f"{devices * gbs:.0f} GB/s over the mesh (traced); one awaited launch, not traced: {wall:.3f} ms"
+            )
+    # --- chip by chip (the program on one chip of the mesh at a time), 12 frames; the chips differ in where the
+    # right-hand DRAM banks' nearest worker column is
+    column = {coord: max(x for x, _ in kc.bank_workers(mesh_device, coord)) for coord in coords}
+    per_chip = {}
+    for name, cfg in (("rows", config), ("own", own)):
+        for coord in coords:
+            copy = kc.KvCopy(mesh_device, kinds, coords=[coord], **cfg)
+            ms, gbs = timed(mesh_device, copy, plan(frames, 12), repeats=10)
+            per_chip[(name, coord)] = gbs
+    for name in ("rows", "own"):
+        for col in sorted(set(column.values())):
+            chips = [c for c in coords if column[c] == col]
+            rates = sorted(per_chip[(name, c)] for c in chips)
+            logger.info(
+                f"HY4_MK10 kv_copy galaxy per chip, placement {name}, right-hand bank column {col}: {len(chips)} chips, "
+                f"12 frames: {rates[0]:.1f} / {rates[len(rates) // 2]:.1f} / {rates[-1]:.1f} GB/s (min / median / max)"
+            )
+        logger.info(f"HY4_MK10 kv_copy galaxy per chip, placement {name}: " + " ".join(f"{c[0]}{c[1]}:c{column[c]}:{per_chip[(name, c)]:.0f}" for c in coords))
+    record(
+        f"galaxy_{devices}",
+        {"config": config, "results": results, "column": {f"{c[0]},{c[1]}": column[c] for c in coords},
+         "per_chip_gbs": {name: {f"{c[0]},{c[1]}": per_chip[(name, c)] for c in coords} for name in ("rows", "own")}},
+    )

@@ -50,19 +50,60 @@ def row_cores(mesh_device, lanes: int):
     return {bank: [(c.x, c.y) for c in placed[bank]] for bank in range(fr.BANKS)}
 
 
+def bank_workers(mesh_device, coord):
+    """[(x, y)] per DRAM bank: the worker core nearest the bank's NOC0 endpoint on chip ``coord``. The chips of a
+    Galaxy differ in it (the right-hand banks' column is 6 on some and 7 on others)."""
+    a = mesh_device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0, ttnn.MeshCoordinate(*coord))
+    workers = [a[b] for b in sorted(a)] if isinstance(a, dict) else list(a)
+    return [(w.x, w.y) for w in workers]
+
+
+def own_row_cores(mesh_device, coord, lanes: int):
+    """Placement "own": as "rows", but from THIS chip's bank workers: a bank's lanes on its worker's row, nearest
+    its worker first, inside its segment of the row (from its worker to the next bank's worker on that row; the
+    first bank of a row starts at column 0), then what the row has left."""
+    grid = mesh_device.compute_with_storage_grid_size()
+    workers = bank_workers(mesh_device, coord)
+    used, out = set(), {b: [] for b in range(fr.BANKS)}
+    segments = {}
+    for b, (wx, wy) in enumerate(workers):
+        mates = sorted(x for x, y in workers if y == wy)
+        k = mates.index(wx)
+        segments[b] = (wx if k else 0, mates[k + 1] if k + 1 < len(mates) else grid.x)
+    for phase in range(2):
+        for b, (wx, wy) in enumerate(workers):
+            lo, hi = segments[b] if phase == 0 else (0, grid.x)
+            for x in sorted(range(lo, hi), key=lambda x: (abs(x - wx), x)):
+                if len(out[b]) < lanes and (x, wy) not in used:
+                    used.add((x, wy))
+                    out[b].append((x, wy))
+    assert all(len(v) == lanes for v in out.values()), f"chip {coord}: no room for {lanes} lanes per bank on the banks' rows"
+    return out
+
+
 class KvCopy:
-    def __init__(self, mesh_device, kinds, lanes: int = 4, depth: int = 2, write_batch: int = 1, placement: str = "rows", mode: int = 0):
+    def __init__(self, mesh_device, kinds, lanes: int = 4, depth: int = 2, write_batch: int = 1, placement: str = "rows", mode: int = 0, coords=None):
         """``kinds``: up to two (source tensor, source geometry, destination tensor, destination geometry).
         The defaults are the fastest measured on one chip (tests/test_kv_copy.py test_copy_rate: 4 lanes per bank
-        on the bank's own worker row, 193 to 198 GB/s per chip; 8 lanes on the same rows 127, a 4 x 8 grid 112)."""
+        on the bank's own worker row, 193 to 198 GB/s per chip; 8 lanes on the same rows 127, a 4 x 8 grid 112).
+        ``placement``: "grid" | "rows" (one placement for every chip, from the mesh's reference chip) | "own"
+        (each chip's from its own bank workers: one program per chip). ``coords``: the chips that run it (default
+        all)."""
         assert 1 <= len(kinds) <= MAX_KINDS and 1 <= depth <= 8 and write_batch >= 1
         self.mesh_device, self.kinds, self.lanes, self.depth, self.write_batch = mesh_device, list(kinds), lanes, depth, write_batch
         self.mode = mode
         grid = mesh_device.compute_with_storage_grid_size()
-        self.cores = {"grid": lambda: grid_cores(lanes), "rows": lambda: row_cores(mesh_device, lanes)}[placement]()
-        flat = [c for bank in range(fr.BANKS) for c in self.cores[bank]]
-        assert len(set(flat)) == lanes * fr.BANKS and all(x < grid.x and y < grid.y for x, y in flat), flat
-        self.flat = flat
+        rows, cols = tuple(mesh_device.shape)
+        self.coords = [(r, c) for r in range(rows) for c in range(cols)] if coords is None else [tuple(c) for c in coords]
+        self.placement = placement
+        if placement == "own":
+            self.cores_of = {coord: own_row_cores(mesh_device, coord, lanes) for coord in self.coords}
+        else:
+            shared = {"grid": lambda: grid_cores(lanes), "rows": lambda: row_cores(mesh_device, lanes)}[placement]()
+            self.cores_of = {coord: shared for coord in self.coords}
+        for cores in self.cores_of.values():
+            flat = [c for bank in range(fr.BANKS) for c in cores[bank]]
+            assert len(set(flat)) == lanes * fr.BANKS and all(x < grid.x and y < grid.y for x, y in flat), flat
         for src, sg, dst, dg in self.kinds:
             assert sg.kind == dg.kind
             assert sg.kind.shard_bytes % self.packets(sg.kind) == 0
@@ -109,7 +150,9 @@ class KvCopy:
         n = len(self.pairs) if pairs is None else pairs
         return n * sum(sg.kind.frame_bytes_per_chip for _, sg, _, _ in self.kinds)
 
-    def program(self):
+    def program(self, coord=None):
+        placed = self.cores_of[self.coords[0] if coord is None else coord]
+        flat = [c for bank in range(fr.BANKS) for c in placed[bank]]
         capacity = self.depth + self.write_batch
         named = [
             ("kinds", len(self.kinds)),
@@ -123,7 +166,7 @@ class KvCopy:
             ("cb_data1", CB_DATA0 + 1),
         ]
         src_addr, dst_addr = [0] * MAX_KINDS, [0] * MAX_KINDS
-        cores = core_set(self.flat)
+        cores = core_set(flat)
 
         def cb(index, page, pages):
             return ttnn.CBDescriptor(
@@ -149,7 +192,7 @@ class KvCopy:
             named += [(f"k{k}_{n}", v) for n, v in zip(names, values)]
         rt = ttnn.RuntimeArgs()
         for bank in range(fr.BANKS):
-            for lane, (x, y) in enumerate(self.cores[bank]):
+            for lane, (x, y) in enumerate(placed[bank]):
                 rt[x][y] = [bank, lane, self.lanes, (bank + lane) & 3]
         common = [self.plan.buffer_address()] + src_addr + dst_addr
         plan_ct = list(ttnn.TensorAccessorArgs(self.plan).get_compile_time_args())
@@ -172,11 +215,15 @@ class KvCopy:
         return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
 
     def descriptor(self):
-        """The same program on every chip of the mesh."""
+        """One program for the whole mesh when every chip runs the same one, else one per chip."""
         rows, cols = tuple(self.mesh_device.shape)
         mesh_desc = ttnn.MeshProgramDescriptor()
-        whole = ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(0, 0), ttnn.MeshCoordinate(rows - 1, cols - 1))
-        mesh_desc[whole] = self.program()
+        if self.placement != "own" and len(self.coords) == rows * cols:
+            whole = ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(0, 0), ttnn.MeshCoordinate(rows - 1, cols - 1))
+            mesh_desc[whole] = self.program()
+            return mesh_desc
+        for coord in self.coords:
+            mesh_desc[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(*coord), ttnn.MeshCoordinate(*coord))] = self.program(coord)
         return mesh_desc
 
     def io(self):
