@@ -210,6 +210,19 @@ DRAM bank endpoints differ between chips on this board (probe, log mk8b_mlp_late
 worker column is 7 on 15 chips and 6 on 17), and the MoE placement is computed from chip (0, 0); the slow chips are
 not only those 17.
 
+Layer 0's dense FFN (`MlpLayer(dense=True)`: the MoE piece's given-routing form, 9 always-on plain slots of two BFP4
+terms, no router; tests/test_mlp_layer.py test_dense): the root alone passes (log mk8b_dense_solo, the dense path's
+first board run: partial against exact arithmetic on its two-term BFP4 share PCC 0.99998, gain 0.9867).
+Two chips of a row, two of a column and all 32 pass too, one step of golden rows 0..7 each (logs mk8b_dense_pair_row,
+_pair_col, _first). On 32 chips: x bit-equal on every chip, F bit-equal to the two-stage sum, partials against exact
+arithmetic on each chip's share PCC 0.99998, gain 0.9855 to 0.9906; F against the reference (Hy4FFN, checkpoint
+weights) PCC 0.99997, gain 0.9878; against exact arithmetic on the two-term weights PCC 0.99999, gain 0.9879;
+streams against the golden streams_out PCC 0.99990, update PCC 0.99996, gain 0.9877. Its latency is not measured.
+
+The pieces' own tests after the additive changes: ihc_site on the board 188 passed, 1 skipped (log mk8b_ihc_board),
+on the mock 241 passed; collective on the mock 12 passed (its board ladder was run by the lead with the changed
+sender in the tree); merges on the mock 66 passed.
+
 L1 (mock, log mk8b_mlp_mock): persistent tensors 702,720 B of address space per core; largest CB set 568,704 B (a
 root site core): 1,271,424 of 1,427,520 B on the root, 1,224,320 B on the other chips.
 
@@ -246,15 +259,16 @@ For `fused/layer_attn`, from `fused/layer_common/`:
 |---|---|---|
 | transport (X1', X6) | nothing: payload bytes | a parameter (196,608 B). Time about x 2: X1' send 8 -> 14 us, X6 38 -> about 60 us with 4 reduce cores. L1: staging + landings 393 KB -> 786 KB, which does not fit; with 8 reduce cores 491 KB |
 | iHC site | the page layout: a face is one [8 rows, 32 columns] row tile; coefficients, statistic and exchange partials are per 8 rows (two groups of 4 in the SFPU) | two row blocks through the same sweeps: a loop over blocks around each stage, a second coefficient / statistic page, partials of 1 KB. fn is fetched once. Streams, y, F, x double in L1 (about +75 KB per site core at 16 cores). Kernel work, not a rewrite |
-| MoE x and activations | `[8, 32]` row tiles as custom_mm's left operand (row counts 1 / 2 / 4 / 8) | two tiles side by side: gate|up and router matmuls run twice on each weight block (the block is streamed once), two partial tiles per unit, two activation tiles per pair |
-| MoE down | one DST acquire holds a core's output tiles for the whole union: 6 columns a core today, 8 fp32 tiles at most | 12 tiles for 16 rows do not fit: 6 down cores per bank with 4 columns each (and 4 gate|up cores per bank: the rect layout has room for exactly that), or the down weights streamed twice |
+| MoE x and activations | `[8, 32]` row tiles as custom_mm's left operand (row counts 1 / 2 / 4 / 8) | a kernel swap, now that it exists: fused/fidelity's `hifi_mm16` takes [16, 32] tiles (two faces of 16 rows) in one pass over the weights (board, log mk9_board_rows16: a 48 K tile x 2 BFP4 unit, one gate|up piece here, 0.78 us at LoFi, 1.63 us at {0, 2}). Row tiles become 1024 B; the finisher's SFPU step works on 16 rows instead of 8 |
+| MoE down | one DST acquire holds a core's output tiles for the whole union: 6 columns a core today | fits: `hifi_mm16`'s dense layout holds 16 output tiles of 16 rows in DEST (fidelity GUIDE.md section 6) |
 | MoE router | 8 rows of scores per tile; the hub's top-8 software is per row (about 3.4 us a row) | two score tiles; the hub's software doubles (28 -> 55 us) unless the rows are spread over the router cores |
 | MoE union tables and buffers | MAX_SLOTS 80, MAX_UNITS 640; the activation and partial buffers hold every slot of the run and scale with slots x rows | a rewrite of those hand-overs: for about 130 slots and 16 rows the partial buffer alone would be 721 KB. They have to become rings |
 | L1 | 1.27 MB of 1.43 MB on the root | does not fit as it is: x 196 KB as hub tensor AND as a CB on every core, the output buffer 196 KB, transport 491 KB. Needs the down cores writing straight into the sender's staging / the reduce cores' slots (drops the output buffer and 2 us) and the broadcast landing in the hub's x CB |
 Estimate of a 16-row pass of this half from the measured stages (E; union of 16 rows about 80 experts, from the 8-row
 unions' 81 % of a uniform draw): site 33 -> 43, X1' 8 -> 14, router phase 69 -> 100 (75 with the top-8 spread over
 cores), experts 91 median / 126 max at 49 slots -> 150 / 190 at 81 slots if the stream stays the bound (1.8 us a
-slot; the matmuls double, which is not measured), X6 38 -> 60 (35 with 8 reduce cores and the sum on arrival),
+slot; fused/fidelity measured the 16-row matmul at +0.15 to +0.85 us per K 6144 unit at LoFi, a doubling only from
+two passes on), X6 38 -> 60 (35 with 8 reduce cores and the sum on arrival),
 launch and close 8: about 410 us, 360 with the two cheaper variants. Rows per second of this half: 29.0 k at 8
 rows, 39 k to 44 k at 16: 1.35x to 1.5x.
 

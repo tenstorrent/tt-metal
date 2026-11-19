@@ -26,7 +26,8 @@ State (2026-11-19, board): runs on all 32 chips with checkpoint weights of layer
 numbers and the logs): 188 / 204 / 244 / 276 / 302 us per call traced for unions of 8 / 16 / 32 / 48 / 64 experts
 against 1752 us for the ttnn form of the same stages; picks as a host router's on 223 of 224 rows (one near tie);
 F against exact arithmetic on the BFP4 weights PCC 0.99998, gain 0.986 to 0.988 (LoFi custom_mm), against the
-reference PCC 0.9917 to 0.9991 (the BFP4 format's own). Not built: layer 0's dense FFN, the post-mix of this
+reference PCC 0.9917 to 0.9991 (the BFP4 format's own). Layer 0's dense FFN (dense=True) passes one step on 32 chips
+(F against the reference PCC 0.99997, gain 0.988); its latency is not measured. Not built: the post-mix of this
 program's F inside the same program (it is the next program's leading pass, post_program here).
 
 Precision: the iHC pass and the norm are fp32 (SFPU); x travels as BF16; the MoE piece's matmuls are custom_mm at LoFi
