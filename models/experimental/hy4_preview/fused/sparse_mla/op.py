@@ -64,6 +64,7 @@ R_ROWS, R_K, R_SCALE, R_LAT, R_ROPE_RM, R_CTRL, R_IDX, R_HDR, R_KOUT = range(9)
 (A_PART_O, A_PART_MS, A_TMP_O, A_TMP_MS, A_CTRL, A_HDR_IO, A_HDR_K) = range(9, 16)
 assert A_K == R_K
 SEM_READY, SEM_DATA, SEM_MERGE, SEM_ERR = 0, 1, 2, 5  # SEM_MERGE .. SEM_MERGE + 2: one per merge step
+NUM_SEMAPHORES = 6
 TINY_ROWS = 8
 # Columns of the [8, 32] max/sum tile the flash-attention LLKs pack (row = head).
 MS_MAX_COL, MS_SUM_COL = 0, 1
@@ -120,6 +121,16 @@ class SparseMla:
         )
         self.banks = device.dram_grid_size().x
         assert self.banks & (self.banks - 1) == 0
+        # Global semaphores (persistent L1 words on every core of the piece), not program semaphores: the
+        # dispatcher initialises a program semaphore on every core at every launch, about 4 us each on these
+        # cores (tests/test_latency.py test_launch_shapes). The kernels leave them at zero.
+        self.semaphores = [ttnn.create_global_semaphore(device, self.both, 0) for _ in range(NUM_SEMAPHORES)]
+        self.sem = [ttnn.get_global_semaphore_address(s) for s in self.semaphores]
+
+    def reset_semaphores(self):
+        """After a launch that did not end cleanly (a wait expired): counters may be left non-zero."""
+        for s in self.semaphores:
+            ttnn.reset_global_semaphore_value(s, 0)
 
     # ---- shared pieces -------------------------------------------------------------------------------------
     def check_kv(self, kv):
@@ -164,9 +175,9 @@ class SparseMla:
             ("shard_rows", cfg.shard_rows),
             ("x0_left", X0_LEFT),
             ("x0_right", X0_RIGHT),
-            ("sem_ready", SEM_READY),
-            ("sem_data", SEM_DATA),
-            ("sem_err", SEM_ERR),
+            ("sem_ready", self.sem[SEM_READY]),
+            ("sem_data", self.sem[SEM_DATA]),
+            ("sem_err", self.sem[SEM_ERR]),
             ("tbl_mcast", 1),  # index of the coordinate table in the sender's common runtime arguments
         ]
 
@@ -320,10 +331,12 @@ class SparseMla:
             ("vdht", cfg.vdht),
             ("x0_left", X0_LEFT),
             ("x0_right", X0_RIGHT),
-            ("sem_ready", SEM_READY),
-            ("sem_data", SEM_DATA),
-            ("sem_err", SEM_ERR),
-            ("sem_merge", SEM_MERGE),
+            ("sem_ready", self.sem[SEM_READY]),
+            ("sem_data", self.sem[SEM_DATA]),
+            ("sem_err", self.sem[SEM_ERR]),
+            ("sem_merge0", self.sem[SEM_MERGE]),
+            ("sem_merge1", self.sem[SEM_MERGE + 1]),
+            ("sem_merge2", self.sem[SEM_MERGE + 2]),
             ("tbl_krecv", 1),  # index of the coordinate table in the kernel's common runtime arguments
             ("tbl_io", 3),
             ("scale_fp32", int.from_bytes(struct.pack("<f", cfg.scale), "little")),
@@ -352,7 +365,6 @@ class SparseMla:
             _cb(att, A_HDR_IO, ttnn.bfloat16, 64, 1),
             _cb(att, A_HDR_K, ttnn.bfloat16, 64, 1),
         ]
-        semaphores = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, both, 0) for i in range(SEM_ERR + 1)]
 
         sel_ct = list(ttnn.TensorAccessorArgs(sel).get_compile_time_args())
         io_ct = sel_ct + list(ttnn.TensorAccessorArgs(q).get_compile_time_args())
@@ -395,7 +407,7 @@ class SparseMla:
                 ),
             ),
         ]
-        return ttnn.ProgramDescriptor(kernels=kernels, semaphores=semaphores, cbs=cbs)
+        return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
 
     def attend(self, kv, sel, q, out, layer: int, **kwargs):
         return ttnn.generic_op([kv, sel, q, out], self.attend_program(kv, sel, q, out, layer, **kwargs))

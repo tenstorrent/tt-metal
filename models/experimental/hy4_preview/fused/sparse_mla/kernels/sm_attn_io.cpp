@@ -56,7 +56,10 @@ void kernel_main() {
     constexpr uint32_t CHUNK = get_named_compile_time_arg_val("chunk_rows");
     constexpr uint32_t DHt = get_named_compile_time_arg_val("dht");
     constexpr uint32_t vDHt = get_named_compile_time_arg_val("vdht");
-    constexpr uint32_t sem_merge = get_named_compile_time_arg_val("sem_merge");
+    constexpr uint32_t sem_merge[sm::MERGE_STEPS] = {
+        get_named_compile_time_arg_val("sem_merge0"),
+        get_named_compile_time_arg_val("sem_merge1"),
+        get_named_compile_time_arg_val("sem_merge2")};
     constexpr uint32_t sem_err = get_named_compile_time_arg_val("sem_err");
     constexpr uint32_t EMPTY_MAX_BF16 = get_named_compile_time_arg_val("empty_max_bf16");
     constexpr uint32_t TBL = get_named_compile_time_arg_val("tbl_io");
@@ -138,7 +141,7 @@ void kernel_main() {
     }
     volatile tt_l1_ptr uint32_t* sem[sm::MERGE_STEPS];
     for (uint32_t s = 0; s < sm::MERGE_STEPS; ++s) {
-        sem[s] = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_merge + s));
+        sem[s] = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_merge[s]);
     }
     // The attention kernel pushes the partials it sends in this order: first the users it does not receive for
     // (while it attends), then the ones it merges (afterwards), users ascending in both.
@@ -240,11 +243,16 @@ void kernel_main() {
         volatile tt_l1_ptr uint16_t* page = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scratch);
         page[0] = STATUS_MAGIC_BF16;
         invalidate_l1_cache();
-        page[1] = bf16_of((status | *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_err))) & 0xFF);
+        page[1] = bf16_of((status | *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_err)) & 0xFF);
         page[2] = bf16_of(recv_k);  // SLOTS when all receive slots were published or none was needed
         page[3] = bf16_of(send_i);
         noc_async_write(reinterpret_cast<uint32_t>(scratch), out.get_noc_addr(out_page, o_bytes + ms_bytes), 8);
     }
     noc_async_write_barrier();
     noc_async_atomic_barrier();
+    // global semaphores: zero again for the next launch (every partial that was due has arrived)
+    for (uint32_t s = 0; s < sm::MERGE_STEPS; ++s) {
+        noc_semaphore_set(sem[s], 0);
+    }
+    noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_err), 0);
 }

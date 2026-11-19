@@ -41,14 +41,14 @@ void kernel_main() {
     uint32_t counts[sm::MAX_USERS];
     sm::read_counts<USERS>(sel, cb_hdr, counts);
 
-    volatile tt_l1_ptr uint32_t* sent = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_data));
-    volatile tt_l1_ptr uint32_t* errors = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_err));
+    volatile tt_l1_ptr uint32_t* sent = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_data);
+    volatile tt_l1_ptr uint32_t* errors = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_err);
 
     uint32_t chunks = 0;
     sm::for_each_chunk<USERS, GROUPS, CHUNK>(counts, role.block, [&](uint32_t, uint32_t, uint32_t) {
         cb_reserve_back(cb_k, SLABS * DHt);
         for (uint32_t v = 0; v < NCONV; ++v) {
-            noc_semaphore_inc(get_noc_addr(at.reader_x, at.reader_y + v, get_semaphore(sem_ready)), 1);
+            noc_semaphore_inc(get_noc_addr(at.reader_x, at.reader_y + v, sem_ready), 1);
         }
         ++chunks;
         if (!sm::wait_min_bounded(sent, chunks * NCONV)) {
@@ -57,4 +57,5 @@ void kernel_main() {
         cb_push_back(cb_k, SLABS * DHt);
     });
     noc_async_atomic_barrier();
+    noc_semaphore_set(sent, 0);  // every increment has been waited for: zero again for the next launch
 }

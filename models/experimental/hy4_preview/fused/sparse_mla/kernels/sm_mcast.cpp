@@ -12,6 +12,11 @@
 // Per chunk of the S-block: wait for this core's own slabs, wait until all receivers have reserved the chunk
 // (`sem_ready`, counted up by them on every converter), send, wait for the writes to land, count the chunk up on
 // the receivers (`sem_data`, one increment per converter).
+//
+// The semaphores are global semaphores (persistent L1 words, their addresses compile-time arguments), not program
+// semaphores: a program semaphore is initialised by the dispatcher on every core at every launch, about 4 us of
+// launch time each on these cores (tests/test_latency.py test_launch_shapes). They are zero between launches:
+// whoever waits on one sets it back to zero when it has seen every increment.
 
 #include <stdint.h>
 
@@ -55,7 +60,7 @@ void kernel_main() {
     uint32_t counts[sm::MAX_USERS];
     sm::read_counts<USERS>(sel, cb_hdr, counts);
 
-    volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_ready));
+    volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_ready);
     const uint64_t rect = get_noc_multicast_addr(at.att_x, at.att_y, at.att_x + 3, at.att_y + 1, 0);
     const uint32_t slab_bytes = DHt * get_tile_size(cb_kout);
     const uint32_t k_base = get_write_ptr(cb_k);  // nothing is ever pushed to cb_k on this core
@@ -68,7 +73,7 @@ void kernel_main() {
         ++chunks;
         if (!sm::wait_min_bounded(ready, chunks * DESTS)) {
             // the receivers' I/O kernels report it in their status pages
-            noc_semaphore_inc_multicast(rect | get_semaphore(sem_err), 16u, DESTS);
+            noc_semaphore_inc_multicast(rect | sem_err, 16u, DESTS);
         }
         // One slab at a time, as the converter delivers them: cb_kout is a FIFO of slabs, and the slabs of one
         // chunk need not be contiguous in it (they may straddle its wrap).
@@ -90,7 +95,8 @@ void kernel_main() {
             cb_pop_front(cb_kout, DHt);
         }
         noc_async_write_barrier();  // every slab has landed before the receivers are told
-        noc_semaphore_inc_multicast(rect | get_semaphore(sem_data), 1u, DESTS);
+        noc_semaphore_inc_multicast(rect | sem_data, 1u, DESTS);
     });
     noc_async_atomic_barrier();
+    noc_semaphore_set(ready, 0);  // every increment has been waited for: zero again for the next launch
 }
