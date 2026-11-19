@@ -100,6 +100,9 @@ constexpr uint32_t mm_tiles = mm32 ? px : 2 * px;
 // fn^T and the constants of the site come from DRAM tensors that hold every site (the reader fetches this core's
 // pages of the site given by its runtime args) instead of from L1 tensors of one site
 constexpr bool site_dram = get_named_compile_time_arg_val("site_dram") == 1;
+// latency breakdown only: every kernel returns at once, which leaves the cost of launching the program on the
+// site cores
+constexpr bool empty_program = get_named_compile_time_arg_val("empty_program") == 1;
 // tests only: leave this core's scratch page (projection, partial sums, mixes, coefficients) in the debug tensor
 constexpr bool debug = get_named_compile_time_arg_val("debug") == 1;
 
@@ -148,6 +151,9 @@ FORCE_INLINE void fetch_site() {
 }
 
 void kernel_main() {
+    if constexpr (empty_program) {
+        return;
+    }
     const uint32_t is_root = get_arg_val<uint32_t>(0);
     if constexpr (probe) {
         present(cb_x, 1);
@@ -208,7 +214,7 @@ void kernel_main() {
 #elif defined(COMPILE_FOR_BRISC)
 
 void kernel_main() {
-    if constexpr (do_pre && !probe && (stop_after == 0 || stop_after >= 3)) {
+    if constexpr (do_pre && !probe && !empty_program && (stop_after == 0 || stop_after >= 3)) {
         // runtime args: [index of this core, root noc x, root noc y, (noc x, noc y) of every site core]
         const uint32_t index = get_arg_val<uint32_t>(0);
         {
@@ -336,6 +342,9 @@ ALWI void pack_page(uint32_t slot, uint32_t cb) {
 }  // namespace
 
 void kernel_main() {
+    if constexpr (empty_program) {
+        return;
+    }
     const uint32_t is_root = get_arg_val<uint32_t>(0);
     compute_kernel_hw_startup(cb_x, cb_xout);
 

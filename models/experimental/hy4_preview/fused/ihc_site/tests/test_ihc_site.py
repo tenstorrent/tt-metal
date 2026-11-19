@@ -142,9 +142,17 @@ class Checks:
         assert not self.failed, f"{self.tag}: " + "; ".join(self.failed)
 
 
+def _scratch_kept(site) -> bool:
+    """With the root exchange and more than 40 cores the root core's sixth exchange page passes through its scratch
+    slot, so its debug page no longer holds its own partial sums: the intermediates are not reported then."""
+    return not (site.root_exchange and site.K > 40)
+
+
 def _debug_report(tag, site, cfg, fn, x, T):
     """The intermediates every core left (debug=True) against the host in float64: the FPU projection of the
     core's own columns, its SFPU sums of squares, the normalised mixes and the parametrised coefficients."""
+    if not _scratch_kept(site):
+        return
     K, C = site.K, cfg.dim
     xd = torch.zeros(layout.ROWS, cfg.n, C, dtype=torch.float64)
     xd[:T] = x.double()
@@ -175,6 +183,8 @@ def _stage_report(tag, site, cfg, base, scale_ab):
     """Every stage after the projection against the host applied to the device's own inputs of that stage, so a
     stage that is off shows by itself whatever the stages before it did: the exchange and normalisation (sum of the
     cores' partials), the sigmoid parametrisation, the broadcast into the coefficient page, the statistic."""
+    if not _scratch_kept(site):
+        return
     K, C, n = site.K, cfg.dim, cfg.n
     d = [site.debug_to_torch(core) for core in range(K)]
     sent = max(
@@ -222,6 +232,47 @@ def _round_bf16_truncate(v: torch.Tensor) -> torch.Tensor:
 def _mad32(a, b, c, mode):
     """a * b + c with one rounding (the product of two fp32 values is exact in float64)."""
     return _round32(a.double() * b.double() + c.double(), mode)
+
+
+def _keep_bits(v: torch.Tensor, bits: int, nearest: bool) -> torch.Tensor:
+    """A float64 value cut to ``bits`` significant bits, truncated towards zero or rounded to nearest."""
+    m, e = torch.frexp(v)
+    scaled = m * float(2**bits)
+    scaled = torch.round(scaled) if nearest else torch.trunc(scaled)
+    return torch.ldexp(scaled / float(2**bits), e)
+
+
+def _report_mad(tag, a, b, c, dev):
+    """One SFPU multiply-add a * b + c against host models of how it rounds: the exact product added and rounded
+    once (a fused multiply-add), or the product first cut to 24 + g bits (truncated or rounded), then the sum rounded
+    to nearest or truncated. The share of bit-equal results per model; a model that is the hardware's gives 100 %."""
+    exact = a.double() * b.double()
+    cd = c.double()
+    models = {"fused, to nearest": _round32(exact + cd, "nearest"), "fused, truncated": _round32(exact + cd, "truncate")}
+    for g in (0, 1, 2, 3, 4, 8):
+        models[f"product truncated to {24 + g} bits, sum to nearest"] = _round32(_keep_bits(exact, 24 + g, False) + cd, "nearest")
+        models[f"product rounded to {24 + g} bits, sum to nearest"] = _round32(_keep_bits(exact, 24 + g, True) + cd, "nearest")
+    models["product truncated to 24 bits, sum truncated"] = _round32(_keep_bits(exact, 24, False) + cd, "truncate")
+    scores = {name: (dev == value).float().mean().item() for name, value in models.items()}
+    best = sorted(scores.items(), key=lambda kv: -kv[1])
+    logger.info(
+        f"HY4_IHC_SITE {tag} SFPU multiply-add, bit-equal results per model: "
+        + "; ".join(f"{name}: {100 * score:.3f}%" for name, score in best[:6])
+    )
+    fused = models["fused, to nearest"]
+    off = dev != fused
+    if off.any():
+        ulp = (torch.nextafter(fused.abs(), torch.full_like(fused, float("inf"))) - fused.abs()).double()
+        steps = ((dev.double() - fused.double()) / ulp)[off]
+        # how far apart the exponents of product and addend are where the result differs from the fused one
+        gap = (torch.frexp(exact)[1] - torch.frexp(cd)[1])[off].double()
+        logger.info(
+            f"HY4_IHC_SITE {tag} SFPU multiply-add where it differs from fused-to-nearest ({100 * off.float().mean():.3f}%): "
+            f"difference in ulps min {steps.min():.1f} median {steps.median():.1f} max {steps.max():.1f}, "
+            f"share below the fused result {100 * (steps < 0).float().mean():.1f}%, "
+            f"exponent(product) - exponent(addend) min {gap.min():.0f} median {gap.median():.0f} max {gap.max():.0f}"
+        )
+    return scores
 
 
 def _ulps(ref: torch.Tensor, dev: torch.Tensor):
@@ -446,6 +497,9 @@ def test_post(device, C, K, T, f_dtype):
     ref = golden_post(cfg, x, f, post)
     chk.pcc("streams vs ref", ref, out)
     _report_sfpu(f"{chk.tag} streams", out, lambda mode: _sfpu_model_post(x, f, post, mode))
+    if T == 8 and f_dtype == ttnn.float32:
+        # one multiply-add per value: stream j = F * post_j + stream j
+        _report_mad(chk.tag, f.float().unsqueeze(1).expand(-1, cfg.n, -1), post.float().unsqueeze(-1).expand(-1, -1, C), x.float(), out)
     tt = TtForm(device, cfg, *_random_params(cfg, 1.0, seed=3))
     t_out = tt.post(tt.up_rows(f), tt.up_x(x), tt.up(post.reshape(1, 1, T, cfg.n)))
     t_out = ttnn.to_torch(t_out).float()[0, 0].reshape(T, cfg.n, C)
@@ -602,6 +656,7 @@ def _latency(device, K, root_exchange, label):
     d_f = site.rows_to_device(f * 1e-3)  # small, so the replayed post-mixes keep the streams finite
     d_y = site.empty_rows()
     programs = {
+        "empty program (launch only)": lambda: site.empty(d_x, d_f, params, d_y),
         "pre": lambda: site.pre(d_x, params, d_y),
         "post": lambda: site.post(d_x, d_f),
         "post_pre": lambda: site.post_pre(d_x, d_f, params, d_y),
@@ -611,16 +666,17 @@ def _latency(device, K, root_exchange, label):
         "pre cut after mix": lambda: site.pre(d_x, params, d_y, stop_after=4),
         "post_pre cut after post": lambda: site.post_pre(d_x, d_f, params, d_y, stop_after=1),
     }
-    # Experiment: the 4 streams pages of a batch in one unpacker run. Its own site object (its own coefficient
-    # state), on the same tensors; checked bit for bit against the default path before it is timed.
-    fast = _site(device, cfg, num_cores=K, block_unpack=True, root_exchange=root_exchange)
-    fast_programs = {
-        "pre (block unpack)": lambda: fast.pre(d_x, params, d_y),
-        "post (block unpack)": lambda: fast.post(d_x, d_f),
-        "post_pre (block unpack)": lambda: fast.post_pre(d_x, d_f, params, d_y),
+    # The same programs unpacking the streams one page per unpacker run (IhcSite(block_unpack=False)): its own site
+    # object (its own coefficient state) on the same tensors, checked bit for bit against the default before it is
+    # timed.
+    paged = _site(device, cfg, num_cores=K, block_unpack=False, root_exchange=root_exchange)
+    paged_programs = {
+        "pre (one page per unpack)": lambda: paged.pre(d_x, params, d_y),
+        "post (one page per unpack)": lambda: paged.post(d_x, d_f),
+        "post_pre (one page per unpack)": lambda: paged.post_pre(d_x, d_f, params, d_y),
     }
     if MOCK:
-        for run in list(programs.values()) + list(fast_programs.values()):
+        for run in list(programs.values()) + list(paged_programs.values()):
             run()
         return
     idle = tracing.idle_sync_ms(device)
@@ -636,35 +692,37 @@ def _latency(device, K, root_exchange, label):
     for name, run in programs.items():
         timed(name, run)
 
-    # block unpack against the default path on fresh streams
+    # one page per unpack against the default path, on fresh streams
     ttnn.deallocate(d_x)
     d_x = site.streams_to_device(x)
     d_xb = site.streams_to_device(x)
     y_a = site.rows_to_torch(site.pre(d_x, params, d_y))
     stat_a, coef_a = site.stat_to_torch(), site.coef_to_torch()
-    y_b = fast.rows_to_torch(fast.pre(d_x, params, d_y))
-    stat_b, coef_b = fast.stat_to_torch(), fast.coef_to_torch()
+    y_b = paged.rows_to_torch(paged.pre(d_x, params, d_y))
+    stat_b, coef_b = paged.stat_to_torch(), paged.coef_to_torch()
     same_pre = torch.equal(y_a, y_b) and torch.equal(stat_a, stat_b) and all(torch.equal(a, b) for a, b in zip(coef_a, coef_b))
     y_a = site.rows_to_torch(site.post_pre(d_x, d_f, params, d_y))
     x_a = site.streams_to_torch(d_x)
-    y_b = fast.rows_to_torch(fast.post_pre(d_xb, d_f, params, d_y))
-    x_b = fast.streams_to_torch(d_xb)
+    y_b = paged.rows_to_torch(paged.post_pre(d_xb, d_f, params, d_y))
+    x_b = paged.streams_to_torch(d_xb)
     same_fused = torch.equal(y_a, y_b) and torch.equal(x_a, x_b)
     logger.info(
-        f"HY4_IHC_SITE latency {label} block unpack bit-equal to the default path: pre {same_pre}, post_pre {same_fused} "
-        f"(max_abs y {(y_a - y_b).abs().max():.3e}, streams {(x_a - x_b).abs().max():.3e})"
+        f"HY4_IHC_SITE latency {label} one page per unpack bit-equal to the default path: pre {same_pre}, "
+        f"post_pre {same_fused} (max_abs y {(y_a - y_b).abs().max():.3e}, streams {(x_a - x_b).abs().max():.3e})"
     )
     ttnn.deallocate(d_xb)
-    for name, run in fast_programs.items():
-        timed(name + ("" if same_pre and same_fused else " [WRONG RESULTS]"), run)
+    for name, run in paged_programs.items():
+        timed(name + ("" if same_pre and same_fused else " [DIFFERENT RESULTS]"), run)
+    assert same_pre and same_fused, "the two unpack paths must agree bit for bit"
 
 
 @pytest.mark.parametrize("K", [2, 4, 8, 16], ids=lambda k: f"K{k}")
 def test_latency(device, K):
-    """Each program as a traced replay (20 back to back, one synchronize), and the pre program cut after each of
-    its stages for the breakdown. PERF.md 3.2, ttnn form on the 8x4 mesh, 8 rows, traced: pre-mix 0.303 ms,
-    norm 0.097 ms, post-mix 0.086 ms."""
-    _latency(device, K, False, f"K{K}")
+    """Each program as a traced replay (20 back to back, one synchronize), the pre program cut after each of its
+    stages for the breakdown, and the program with empty kernels for the launch floor; every core sends its partial
+    to every core. PERF.md 3.2, ttnn form on the 8x4 mesh, 8 rows, traced: pre-mix 0.303 ms, norm 0.097 ms,
+    post-mix 0.086 ms."""
+    _latency(device, K, False, f"K{K} all-to-all")
 
 
 def test_latency_ttnn_form(device):

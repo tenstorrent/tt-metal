@@ -129,13 +129,15 @@ class IhcSite:
         y_dtype=ttnn.float32,
         f_dtype=ttnn.float32,
         lanes: str = None,
-        block_unpack: bool = False,
+        block_unpack: bool = True,
         root_exchange: bool = None,
         low_unpack: bool = False,
         mm32: bool = False,
     ):
         self.device = device
-        self.block_unpack = block_unpack  # the 4 streams pages of a batch in one unpacker run (experiment)
+        # The 4 streams pages of a batch in one unpacker run (16 faces) rather than one run per page: bit-equal
+        # and 5 to 16 % faster on the board (tests/test_ihc_site.py test_latency).
+        self.block_unpack = block_unpack
         # fallback: unpack into DEST slots 0..3 only (probe_device: whether the unpacker reaches the upper slots)
         self.low_unpack = low_unpack
         assert not (low_unpack and num_cores > 32), "low_unpack: the root core takes at most 4 exchange pages"
@@ -147,9 +149,10 @@ class IhcSite:
         self.K = num_cores
         assert self.C % (128 * num_cores) == 0, f"{num_cores} cores do not split C = {self.C} into whole rows pages"
         assert num_cores <= 48, "the root core takes 6 exchange pages of 8 cores' partials"
-        # Up to 16 cores every core sends its partial to every core; beyond, to the root core only, which
-        # multicasts the coefficients (kernels/ihc_site.cpp).
-        self.root_exchange = num_cores > 16 if root_exchange is None else root_exchange
+        # From 16 cores the partials go to the root core only, which multicasts the coefficients; below, every
+        # core sends its partial to every core (kernels/ihc_site.cpp). On the board the two are level at 8 cores
+        # and the root exchange is 0.5 us ahead at 16.
+        self.root_exchange = num_cores >= 16 if root_exchange is None else root_exchange
         assert self.root_exchange or num_cores <= 16, "the all-to-all exchange holds 16 cores"
         self.px = self.C // 32 // num_cores  # streams pages per core
         self.py = self.px // 4
@@ -249,7 +252,9 @@ class IhcSite:
         fmt = ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.float32, page_size=PAGE)
         return ttnn.CBDescriptor(total_size=pages * PAGE, core_ranges=self.grid, format_descriptors=[fmt])
 
-    def program(self, streams, f=None, params: SiteParams = None, y=None, probe=False, stop_after=0, debug=False):
+    def program(
+        self, streams, f=None, params: SiteParams = None, y=None, probe=False, stop_after=0, debug=False, empty=False
+    ):
         """The program descriptor and its io tensors. f: post-mix; params (and y): pre-mix. debug (tests): every
         core also leaves its scratch page in self.dbg (layout.debug_from_page)."""
         do_post, do_pre = f is not None, params is not None
@@ -334,6 +339,7 @@ class IhcSite:
             ("low_unpack", int(self.low_unpack)),
             ("mm32", int(self.mm32)),
             ("site_dram", int(site_dram)),
+            ("empty_program", int(empty)),
         ]
         config = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -391,6 +397,10 @@ class IhcSite:
         y = y if y is not None else self.empty_rows()
         _run(*self.program(streams, params=params, y=y, stop_after=stop_after, debug=debug))
         return y
+
+    def empty(self, streams, f, params, y):
+        """The post + pre program with kernels that return at once (its launch cost on the site cores)."""
+        _run(*self.program(streams, f=f, params=params, y=y, empty=True))
 
     def post(self, streams, f):
         """streams += post * F with the coefficients of the last pre (self.coef), in place."""
