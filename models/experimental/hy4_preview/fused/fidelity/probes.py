@@ -69,7 +69,9 @@ def float_grid(sig_bits, exponents, seed=11, shape=(ROWS, 64), density=1.0):
     """Random values with `sig_bits` significant bits (leading one included, the last bit free), exponents drawn from
     `exponents`, random signs; a fraction 1 - density of the entries is zero."""
     g = torch.Generator().manual_seed(seed)
-    n = shape[0] * shape[1]
+    n = 1
+    for d in shape:
+        n *= d
     m = torch.randint(2 ** (sig_bits - 1), 2**sig_bits, (n,), generator=g)
     e = torch.tensor(exponents)[torch.randint(0, len(exponents), (n,), generator=g)]
     sign = torch.randint(0, 2, (n,), generator=g) * 2 - 1

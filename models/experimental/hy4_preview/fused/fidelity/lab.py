@@ -27,15 +27,15 @@ import ttnn
 KERNEL = Path(__file__).parent / "kernels" / "fid_lab.cpp"
 MOCK = bool(os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"))  # the mock Galaxy compiles and checks, runs nothing
 TILE = 32
-DTYPES = {"bfp8": ttnn.bfloat8_b, "bfp4": ttnn.bfloat4_b, "bf16": ttnn.bfloat16}
-TILE_BYTES = {"bfp8": 1088, "bfp4": 576, "bf16": 2048}
+DTYPES = {"bfp8": ttnn.bfloat8_b, "bfp4": ttnn.bfloat4_b, "bf16": ttnn.bfloat16, "fp32": ttnn.float32}
+TILE_BYTES = {"bfp8": 1088, "bfp4": 576, "bf16": 2048, "fp32": 4096}
 LAYOUTS = {"default": 0, "default_split": 1, "dense": 2, "dense_split": 3, "compact": 4}
 CB_X, CB_W, CB_OUT = 0, 1, 16
 FIDELITIES = {"lofi": (1, 1), "hifi2": (2, 1), "hifi3": (3, 1), "hifi4": (4, 1), "p02": (2, 2)}
 
 
 def stored(w, fmt):
-    """w [32 a, 32 b] as the device holds it: ttnn's host rounding to BFP8 / BFP4 tiles."""
+    """w [32 a, 32 b] as the device holds it: ttnn's host rounding to BFP8 / BFP4 / BF16 tiles."""
     t = ttnn.from_torch(w.reshape(1, 1, *w.shape).float().contiguous(), dtype=DTYPES[fmt], layout=ttnn.TILE_LAYOUT)
     return ttnn.to_torch(t).float().reshape(w.shape)
 
@@ -55,14 +55,14 @@ class Lab:
         reps=1,
         ref=False,
         column_major=False,
-        x_dtype=ttnn.bfloat16,
+        x_fmt="bf16",
         core=(0, 0),
     ):
         assert rows in (1, 2, 4, 8) and fmt in DTYPES and layout in LAYOUTS
         self.device, self.kt, self.ct, self.fmt, self.rows = device, kt, ct, fmt, rows
         self.kb = kt if kb is None else kb
         self.column_major = column_major
-        self.x_dtype = x_dtype
+        self.x_dtype = DTYPES[x_fmt]
         core = ttnn.CoreCoord(*core)
         self.cores = ttnn.CoreRangeSet({ttnn.CoreRange(core, core)})
         self.row_tile = ttnn.Tile([rows, TILE])
@@ -150,3 +150,8 @@ class Lab:
 
     def read(self):
         return ttnn.to_torch(self.out).float().reshape(self.rows, TILE * self.ct)
+
+    def close(self):
+        """Free the three L1 tensors (a device shared by several tests has one core's L1 for all of them)."""
+        for t in self.io:
+            ttnn.deallocate(t)

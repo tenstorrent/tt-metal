@@ -18,6 +18,7 @@ from loguru import logger
 from models.experimental.hy4_preview.fused.fidelity import lab as LAB
 
 FID = LAB.FIDELITIES
+pytestmark = pytest.mark.use_module_device
 
 
 def exact_case(kt, ct, rows, seed=0):
@@ -32,12 +33,15 @@ def run_exact(device, name, kt, ct, rows=8, fmt="bfp8", fidelity="lofi", **kwarg
     passes, step = FID[fidelity]
     op = LAB.Lab(device, kt, ct, fmt=fmt, rows=rows, passes=passes, step=step, **kwargs)
     x, w = exact_case(kt, ct, rows)
-    op.set_w(w)
-    op.set_x(x)
-    op()
-    if LAB.MOCK:
-        return
-    out = op.read()
+    try:
+        op.set_w(w)
+        op.set_x(x)
+        op()
+        if LAB.MOCK:
+            return
+        out = op.read()
+    finally:
+        op.close()
     want = (x.double() @ LAB.stored(w, fmt).double()).float()
     bad = (out != want).sum().item()
     logger.info(
