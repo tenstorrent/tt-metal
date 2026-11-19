@@ -48,6 +48,21 @@ FORCE_INLINE void publish(uint32_t cb, uint32_t pages) {
     cb_reserve_back(cb, pages);
     cb_push_back(cb, pages);
 }
+
+// Wait for `pages` pages of the merge kernel's output, bounded like the collective's waits.
+inline bool wait_pages(uint32_t cb, uint32_t pages) {
+#if HY4_COLLECTIVE_WAIT_LIMIT != 0
+    for (uint32_t polls = 0; polls < HY4_COLLECTIVE_WAIT_LIMIT; ++polls) {
+        if (cb_pages_available_at_front(cb, pages)) {
+            return true;
+        }
+    }
+    return false;
+#else
+    cb_wait_front(cb, pages);
+    return true;
+#endif
+}
 }  // namespace
 
 void kernel_main() {
@@ -103,8 +118,9 @@ void kernel_main() {
         // The column-merged partial (or the local one): to the other chips of the row, and kept as the first
         // operand of the row merges. The merge kernel does not touch it before the row landing is published.
         WAYPOINT("LSRH");
-        cb_wait_front(cb_send_ms, 1);
-        cb_wait_front(cb_send_o, O_TILES);
+        if (!wait_pages(cb_send_ms, 1) || !wait_pages(cb_send_o, O_TILES)) {
+            status |= 4;  // the merge kernel did not deliver: what is handed over is not the column result
+        }
         st[ST_STAMPS + 3] = hy4_collective::now();
         const uint32_t sx = row_use.sender_xy & 0xFFFF;
         const uint32_t sy = row_use.sender_xy >> 16;
@@ -127,10 +143,13 @@ void kernel_main() {
 
     // The normalised result of the head group: rows = heads. This chip owns `heads_out` of them.
     WAYPOINT("LSFW");
-    cb_wait_front(cb_final, O_TILES);
+    const bool merged = wait_pages(cb_final, O_TILES);
+    if (!merged) {
+        status |= 8;  // the merge kernel did not deliver: no ctx is written
+    }
     st[ST_STAMPS + 6] = hy4_collective::now();
     const uint32_t result = get_read_ptr(cb_final);
-    for (uint32_t j = 0; j < heads_out; ++j) {
+    for (uint32_t j = 0; merged && j < heads_out; ++j) {
         const uint32_t head_row = col * heads_out + j;
         for (uint32_t t = 0; t < O_TILES; ++t) {
             for (uint32_t face = 0; face < 2; ++face) {
@@ -142,7 +161,9 @@ void kernel_main() {
         }
     }
     noc_async_write_barrier();
-    cb_pop_front(cb_final, O_TILES);
+    if (merged) {
+        cb_pop_front(cb_final, O_TILES);
+    }
     if constexpr (col_members > 1) {
         hy4_collective::finish(col_use);
     }

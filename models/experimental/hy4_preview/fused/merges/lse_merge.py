@@ -46,8 +46,11 @@ cores       per chip: one column sender core (BRISC: kernels/lse_sender.cpp), ``
             row (NCRISC: lse_merge_dm.cpp, TRISCs: lse_merge_compute.cpp), one row sender core (the collective's
             sender), and the core that holds ctx (any core of the post stage).
 fabric      the column sender holds link ``link`` north and south, the row sender link ``link`` east and west, for
-            the whole program. With ``link = 1`` (default) they can share a program with the top-k merge's sender
-            on link 0.
+            the whole program (default link 0, the one fused/collective and the top-k merge are proven on). The
+            only board run of this program so far used link 1, which the MOCK lists
+            (ttnn.get_forwarding_link_indices: [0, 1]) and nothing had verified on the board, and it hit the
+            operation timeout (log mk6_lse_pairv): whether a second link per direction can be used, so that this
+            merge and the top-k merge's sender share a program, is open.
 semaphores  none of its own; the collective's Fragment takes one program semaphore (ready word) on the row
             sender and the merge cores, and two per fabric direction on each sender core. All waits on other
             cores are on persistent L1 counters (collective.hpp), bounded.
@@ -184,7 +187,7 @@ class LseMerge:
         merge_core=MERGE_CORE,
         row_sender_core=ROW_SENDER_CORE,
         ctx_core=CTX_CORE,
-        link: int = 1,
+        link: int = 0,
         partials=None,
         wait_limit: int = cl.DEFAULT_WAIT_LIMIT,
         timing: bool = False,
@@ -194,7 +197,7 @@ class LseMerge:
         self.rows = list(range(mesh_rows)) if rows is None else list(rows)
         self.cols = list(range(mesh_cols)) if cols is None else list(cols)
         self.R, self.C = len(self.rows), len(self.cols)
-        assert 1 <= self.R <= HEAD_GROUPS and self.C in (1, 2, 4, 8) and self.R * self.C >= 2
+        assert 1 <= self.R <= HEAD_GROUPS and self.C in (1, 2, 4, 8)  # 1 x 1: one chip, its partial and the sink
         self.heads_out = GROUP // self.C
         self.coords = [(r, c) for r in self.rows for c in self.cols]
         self.device_index = {(r, c): r * mesh_cols + c for r in range(mesh_rows) for c in range(mesh_cols)}

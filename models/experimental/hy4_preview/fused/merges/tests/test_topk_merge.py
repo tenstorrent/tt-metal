@@ -10,6 +10,8 @@ short operation timeout:
     TT_METAL_OPERATION_TIMEOUT_SECONDS=25 run_in_ktree.sh mk6_topk_pair   <this file> -x -k "test_topk and pair"
     TT_METAL_OPERATION_TIMEOUT_SECONDS=25 run_in_ktree.sh mk6_topk_lines  <this file> -x -k "test_topk and (row0 or col0)"
     TT_METAL_OPERATION_TIMEOUT_SECONDS=25 run_in_ktree.sh mk6_topk_galaxy <this file> -x -k "test_topk and galaxy"
+    TT_METAL_OPERATION_TIMEOUT_SECONDS=25 run_in_ktree.sh mk6_hub_pair    <this file> -x -k "test_topk_hub and pair-8"
+    TT_METAL_OPERATION_TIMEOUT_SECONDS=25 run_in_ktree.sh mk6_hub_ladder  <this file> -x -k "hub"
     run_in_ktree.sh mk6_topk_latency <this file> -x -k test_latency
 
 A case runs the merge on lists with many exact ties, short contexts and chips with nothing visible (tests/cases.py)
@@ -36,6 +38,22 @@ collective's sender on BRISC; nothing else runs):
     S    fabric close                                 this chip's routers
 A member that never runs the program, or members that disagree on the site's round (state left by a run that
 stopped: TopkMerge.reset), cannot be waited out: the bounded waits then end the program and the flags say so.
+
+Wait graph of the hub form (per chip: hub core H and user cores U0..U7 with one kernel each on NCRISC, sender S):
+
+    U_u  DRAM read of its survivor                    DRAM
+    U_u  NoC write of its vector to S's staging       S's L1, always answers; then it counts on H
+    H    users' count >= users (round r)              round 0: every U_u, unconditionally. Round r > 0: every U_u
+                                                      after H's record of round r - 1. Bounded.
+    S    the round's ready bit (one op per round)     H, after the users' count. Bounded.
+    H    arrival counter >= members                   S's own-slot count and one fused write + increment per other
+                                                      member's S, sent when that chip's H raised its ready bit,
+                                                      which needs only that chip's users (and, for r > 0, that
+                                                      chip's landing of round r - 1). Bounded.
+    U_u  record count >= 1                            H, after it decided the round for all users. Bounded.
+A user core writes its next vector into S's staging only after H's record, and H writes records only after the
+landing completed, which S's own-slot count ends: S has by then read the staging buffer for the last time.
+No wait is on a later event of the same or another chip: user -> hub -> sender -> hubs -> users, round by round.
 """
 
 import json

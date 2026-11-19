@@ -6,6 +6,7 @@
 Mock Galaxy (HY4_MOCK=1): every case compiles its programs and checks CB / L1 / kernel sizes; nothing runs.
 Board, smallest first, each new kernel build alone with -x and a short operation timeout:
 
+    TT_METAL_OPERATION_TIMEOUT_SECONDS=25 run_in_ktree.sh mk6_lse_solo   <this file> -x -k "test_lse and solo"
     TT_METAL_OPERATION_TIMEOUT_SECONDS=25 run_in_ktree.sh mk6_lse_pairv  <this file> -x -k "test_lse and pairv"
     TT_METAL_OPERATION_TIMEOUT_SECONDS=25 run_in_ktree.sh mk6_lse_pairh  <this file> -x -k "test_lse and pairh"
     TT_METAL_OPERATION_TIMEOUT_SECONDS=25 run_in_ktree.sh mk6_lse_small  <this file> -x -k "test_lse and (quad or row0 or col0)"
@@ -38,6 +39,13 @@ T (the collective's sender, BRISC); the ctx core runs nothing.
     M_u  (compute) pages of the row landing, the sink  M_u's NCRISC
     M_u  cb_final from its compute kernel              the last merge
 A wait that runs out sets a status bit, the pages are published all the same and the program ends.
+Not bounded: the fabric's own handshakes on S and T, and the LLK calls of the merge kernel.
+
+STATE (2026-11-19): compiled on the mock only. The one board run, "pairv" with the senders on fabric link 1, hit
+the operation timeout (log mk6_lse_pairv) and all device work of this piece stopped there. Not known which wait
+it was: the column sender's handshake on link 1 (a link the mock lists and nothing had verified on the board) or
+the merge kernel's first sdpa_tail. The default link is now 0, the merge core's waits on the merge kernel are
+bounded, and "solo" (one chip, no fabric) is the rung to run first.
 """
 
 import json
@@ -69,6 +77,7 @@ galaxy = pytest.mark.parametrize(
 
 # name -> (mesh rows, mesh columns) of the merged rectangle
 RECTANGLES = {
+    "solo": ([0], [0]),  # one chip: its own partial and the sink, no fabric (the merge kernels alone)
     "pairv": ([0, 1], [0]),
     "pairh": ([0], [0, 1]),
     "quad": ([0, 1], [0, 1]),

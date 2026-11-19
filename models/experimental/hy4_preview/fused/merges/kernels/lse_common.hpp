@@ -23,7 +23,8 @@ constexpr uint32_t FACE_BYTES = TINY_BYTES / 2;                    // an [8, 16]
 constexpr uint32_t ROW_BYTES = 32;                                 // one row of a face
 
 // State tile of a merge core (uint32 words, persistent L1; read by the host).
-constexpr uint32_t ST_STATUS = 0;  // bit 0: the column landing timed out, bit 1: the row landing, bit 8: done
+constexpr uint32_t ST_STATUS = 0;  // bit 0: the column landing timed out, bit 1: the row landing, bits 2, 3: the
+                                   // merge kernel's column / final result did not arrive, bit 8: the kernel ended
 constexpr uint32_t ST_STAMPS = 4;  // start, local loaded, column landed, column merged, row handed, row landed,
                                    // final ready, written
 
