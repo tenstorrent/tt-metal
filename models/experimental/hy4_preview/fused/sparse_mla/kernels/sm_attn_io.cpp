@@ -10,7 +10,8 @@
 //     (u, step) of its partner and raises bit u of the partner's step semaphore; the receive slots are published
 //     to the attention kernel in slot order, the ones no partial is due in as dummies;
 //   * writes the root partial of user u = b to the output page (u, g): O tiles | max/sum tile | status. A user
-//     with no valid row gets the empty partial (O = 0, sum = 0, max = EMPTY_MAX).
+//     with no valid row gets the empty partial (O = 0, sum = 0, max = EMPTY_MAX). Status flags: 1, 2 a wait of
+//     this kernel expired; 4 one of the K receiver on this core; 16 and up one of the S-block's K sender.
 // The three duties are polled in one loop, so none can block another.
 
 #include <stdint.h>
@@ -53,6 +54,7 @@ void kernel_main() {
     constexpr uint32_t DHt = get_named_compile_time_arg_val("dht");
     constexpr uint32_t vDHt = get_named_compile_time_arg_val("vdht");
     constexpr uint32_t sem_merge = get_named_compile_time_arg_val("sem_merge");
+    constexpr uint32_t sem_err = get_named_compile_time_arg_val("sem_err");
     constexpr uint32_t EMPTY_MAX_BF16 = get_named_compile_time_arg_val("empty_max_bf16");
     constexpr uint32_t SLOTS = USERS * sm::MERGE_STEPS;
 
@@ -224,7 +226,8 @@ void kernel_main() {
         // status page, four BF16 values: magic, wait flags (0 = no wait expired), receive slots published, sends
         volatile tt_l1_ptr uint16_t* page = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scratch);
         page[0] = STATUS_MAGIC_BF16;
-        page[1] = bf16_of(status);
+        invalidate_l1_cache();
+        page[1] = bf16_of((status | *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_err))) & 0xFF);
         page[2] = bf16_of(recv_k);
         page[3] = bf16_of(send_i);
         noc_async_write(reinterpret_cast<uint32_t>(scratch), out.get_noc_addr(out_page, o_bytes + ms_bytes), 8);

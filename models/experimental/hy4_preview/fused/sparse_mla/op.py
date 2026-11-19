@@ -39,7 +39,7 @@ R_ROWS, R_K, R_SCALE, R_LAT, R_ROPE_RM, R_CTRL, R_IDX, R_HDR = range(8)
 (A_Q, A_K, A_MASK, A_MS_IN, A_OUT_IN, A_SEND_O, A_SEND_MS, A_FINAL_O, A_FINAL_MS) = range(9)
 (A_PART_O, A_PART_MS, A_TMP_O, A_TMP_MS, A_CTRL, A_HDR_IO, A_HDR_K) = range(9, 16)
 assert A_K == R_K
-SEM_READY, SEM_DATA, SEM_MERGE = 0, 1, 2  # SEM_MERGE .. SEM_MERGE + 2: one per merge step
+SEM_READY, SEM_DATA, SEM_MERGE, SEM_ERR = 0, 1, 2, 5  # SEM_MERGE .. SEM_MERGE + 2: one per merge step
 TINY_ROWS = 8
 # Columns of the [8, 32] max/sum tile the flash-attention LLKs pack (row = head).
 MS_MAX_COL, MS_SUM_COL = 0, 1
@@ -274,6 +274,7 @@ class SparseMla:
             ("vdht", cfg.vdht),
             ("sem_ready", SEM_READY),
             ("sem_data", SEM_DATA),
+            ("sem_err", SEM_ERR),
             ("sem_merge", SEM_MERGE),
             ("scale_fp32", int.from_bytes(struct.pack("<f", cfg.scale), "little")),
             ("dst_size", 8),
@@ -283,6 +284,7 @@ class SparseMla:
             ("head_groups", cfg.head_groups),
             ("sem_ready", SEM_READY),
             ("sem_data", SEM_DATA),
+            ("sem_err", SEM_ERR),
         ]
 
         users, hg, steps = cfg.users, cfg.head_groups, 3
@@ -304,7 +306,7 @@ class SparseMla:
             _cb(att, A_HDR_K, ttnn.bfloat16, 64, 1),
         ]
         semaphores = [
-            ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, both, 0) for i in range(SEM_MERGE + steps)
+            ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, both, 0) for i in range(SEM_ERR + 1)
         ]
 
         mcast_rt, krecv_rt, io_rt, attn_rt = (ttnn.RuntimeArgs() for _ in range(4))

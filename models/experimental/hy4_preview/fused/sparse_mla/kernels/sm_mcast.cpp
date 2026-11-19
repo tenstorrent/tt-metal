@@ -26,6 +26,7 @@ void kernel_main() {
     constexpr uint32_t DESTS = get_named_compile_time_arg_val("head_groups");
     constexpr uint32_t sem_ready = get_named_compile_time_arg_val("sem_ready");
     constexpr uint32_t sem_data = get_named_compile_time_arg_val("sem_data");
+    constexpr uint32_t sem_err = get_named_compile_time_arg_val("sem_err");
     constexpr uint32_t SLABS = CHUNK / sm::TILE_ROWS;
 
     constexpr auto sel_args = TensorAccessorArgs<0>();
@@ -52,7 +53,10 @@ void kernel_main() {
         const uint32_t src = get_read_ptr(cb_k);
         const uint32_t slabs = sm::ceil_div(valid, sm::TILE_ROWS);
         ++chunks;
-        sm::wait_min_bounded(ready, chunks * DESTS);
+        if (!sm::wait_min_bounded(ready, chunks * DESTS)) {
+            // the receivers' I/O kernels report it in their status pages
+            noc_semaphore_inc_multicast(rect | get_semaphore(sem_err), 16u, DESTS);
+        }
         for (uint32_t slab = 0; slab < SLABS; ++slab) {
             noc_async_write_multicast(
                 src + (slab < slabs ? slab : 0) * slab_bytes, rect | (src + slab * slab_bytes), slab_bytes, DESTS);
@@ -63,4 +67,5 @@ void kernel_main() {
         cb_pop_front(cb_k, SLABS * DHt);
     });
     noc_async_write_barrier();
+    noc_async_atomic_barrier();
 }

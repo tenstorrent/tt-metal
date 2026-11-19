@@ -21,6 +21,7 @@ void kernel_main() {
     constexpr uint32_t DHt = get_named_compile_time_arg_val("dht");
     constexpr uint32_t sem_ready = get_named_compile_time_arg_val("sem_ready");
     constexpr uint32_t sem_data = get_named_compile_time_arg_val("sem_data");
+    constexpr uint32_t sem_err = get_named_compile_time_arg_val("sem_err");
     constexpr uint32_t SLABS = CHUNK / sm::TILE_ROWS;
 
     constexpr auto sel_args = TensorAccessorArgs<0>();
@@ -35,6 +36,7 @@ void kernel_main() {
     sm::read_counts<USERS>(sel, cb_hdr, counts);
 
     volatile tt_l1_ptr uint32_t* sent = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_data));
+    volatile tt_l1_ptr uint32_t* errors = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_err));
     const uint64_t ready = get_noc_addr(reader_x, reader_y, get_semaphore(sem_ready));
 
     uint32_t chunks = 0;
@@ -42,7 +44,9 @@ void kernel_main() {
         cb_reserve_back(cb_k, SLABS * DHt);
         noc_semaphore_inc(ready, 1);
         ++chunks;
-        sm::wait_min_bounded(sent, chunks);
+        if (!sm::wait_min_bounded(sent, chunks)) {
+            *errors = *errors | 4u;  // read by the I/O kernel of this core into the status page
+        }
         cb_push_back(cb_k, SLABS * DHt);
     });
     noc_async_atomic_barrier();
