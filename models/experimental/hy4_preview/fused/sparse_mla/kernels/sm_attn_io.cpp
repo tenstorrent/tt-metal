@@ -13,6 +13,16 @@
 //     with no valid row gets the empty partial (O = 0, sum = 0, max = EMPTY_MAX). Status flags: 1, 2 a wait of
 //     this kernel expired; 4 one of the K receiver on this core; 16 and up one of the S-block's K sender.
 // The three duties are polled in one loop, so none can block another.
+//
+// SM_LAYER (fused/sparse_mla/op.py LayerIo: the program is a part of a layer program): the queries are not read from
+// the q tensor. The core waits (bounded) for the word l_qgo, which the landing core of its head group counts when
+// the 4 chips that own the group's heads have landed their absorbed queries there, and takes 1 off it. The landing
+// holds the heads as the query units pack them, [head][tile][face][user] in 32-byte pieces ([8 users, 32] tiles);
+// the page (u, g) the attention kernel needs is [tile][face][head] ([8 heads, 32] tiles): 16 x DHt pieces per
+// page, each read straight into its place in cb_q. The root partial is not written to the out tensor (unless
+// SM_LAYER_OUT): it stays where the attention kernel packed it (cb_final_ms | cb_final_o are laid over a fixed
+// address) and is counted: on merge core u when its head group is the chip's own, else in the group's word on the
+// sender core. Status flag 32: no go for the queries.
 
 #include <stdint.h>
 
@@ -75,11 +85,36 @@ void kernel_main() {
     const uint32_t block = role.block;
     const uint32_t group = role.slot;
     const uint32_t sel_addr = get_common_arg_val<uint32_t>(0);
-    const uint32_t q_addr = get_common_arg_val<uint32_t>(1);
+    [[maybe_unused]] const uint32_t q_addr = get_common_arg_val<uint32_t>(1);
     const uint32_t out_addr = get_common_arg_val<uint32_t>(2);
+    [[maybe_unused]] uint32_t layer_status = 0;
+#ifdef SM_LAYER
+    constexpr uint32_t l_qgo = get_named_compile_time_arg_val("l_qgo");
+    constexpr uint32_t l_qland = get_named_compile_time_arg_val("l_qland");
+    constexpr uint32_t l_local = get_named_compile_time_arg_val("l_local");
+    constexpr uint32_t l_cgroup = get_named_compile_time_arg_val("l_cgroup");
+    constexpr uint32_t TBL_L = get_named_compile_time_arg_val("tbl_layer");
+    const uint32_t own_group = get_common_arg_val<uint32_t>(TBL_L);
+    // the final partial of (user `block`, this group) is packed: count it where it is merged or sent from
+    auto count_final = [&]() {
+        if (group == own_group) {
+            noc_semaphore_inc(
+                get_noc_addr(
+                    get_common_arg_val<uint32_t>(TBL_L + 3 + 2 * block),
+                    get_common_arg_val<uint32_t>(TBL_L + 4 + 2 * block),
+                    l_local),
+                1);
+        } else {
+            noc_semaphore_inc(
+                get_noc_addr(
+                    get_common_arg_val<uint32_t>(TBL_L + 1), get_common_arg_val<uint32_t>(TBL_L + 2), l_cgroup + 4 * group),
+                1);
+        }
+    };
+#endif
 
     const auto sel = TensorAccessor(sel_args, sel_addr);
-    const auto q = TensorAccessor(q_args, q_addr);
+    [[maybe_unused]] const auto q = TensorAccessor(q_args, q_addr);
     const auto out = TensorAccessor(out_args, out_addr);
 
     const uint32_t tile_bytes = get_tile_size(cb_q);  // one [8, 32] BF16 tile
@@ -106,12 +141,40 @@ void kernel_main() {
     {
         const uint32_t q_base = get_write_ptr(cb_q);
         uint32_t items = 0;
+#ifdef SM_LAYER
+        {
+            volatile tt_l1_ptr uint32_t* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l_qgo);
+            if (sm::wait_min_bounded(go, 1)) {
+                noc_semaphore_inc(get_noc_addr(l_qgo), 0u - 1u);
+            } else {
+                layer_status |= 32u;  // the pages are assembled from whatever the landing holds
+            }
+        }
+        const uint32_t land_x = get_common_arg_val<uint32_t>(TBL_L + 3 + 2 * group);
+        const uint32_t land_y = get_common_arg_val<uint32_t>(TBL_L + 4 + 2 * group);
+        constexpr uint32_t PIECE = 32;  // one row of a face of an [8, 32] BF16 tile
+        const uint32_t face_bytes = tile_bytes / 2;
+        for (uint32_t u = 0; u < USERS; ++u) {
+            if (sm::chunks_here<GROUPS, CHUNK>(counts[u], block, u)) {
+                const uint32_t page = q_base + items * q_bytes;
+                for (uint32_t h = 0; h < 8; ++h) {
+                    const uint32_t head = l_qland + h * q_bytes + u * PIECE;
+                    for (uint32_t tf = 0; tf < 2 * DHt; ++tf) {
+                        noc_async_read_one_packet(
+                            get_noc_addr(land_x, land_y, head + tf * face_bytes), page + tf * face_bytes + h * PIECE, PIECE);
+                    }
+                }
+                ++items;
+            }
+        }
+#else
         for (uint32_t u = 0; u < USERS; ++u) {
             if (sm::chunks_here<GROUPS, CHUNK>(counts[u], block, u)) {
                 noc_async_read(q.get_noc_addr(u * HEAD_GROUPS + group), q_base + items * q_bytes, q_bytes);
                 ++items;
             }
         }
+#endif
         noc_async_read_barrier();
         for (uint32_t i = 0; i < items; ++i) {
             cb_reserve_back(cb_q, DHt);
@@ -175,8 +238,13 @@ void kernel_main() {
         for (uint32_t i = 0; i < ms_bytes / 2; ++i) {
             ms[i] = (i % 16 == 0 && i < ms_bytes / 4) ? EMPTY_MAX_BF16 : 0;  // column 0 of every row; sum = 0
         }
+#if !defined(SM_LAYER) || defined(SM_LAYER_OUT)
         noc_async_write(get_write_ptr(cb_final_o), out.get_noc_addr(out_page), o_bytes);
         noc_async_write(get_write_ptr(cb_final_ms), out.get_noc_addr(out_page, o_bytes), ms_bytes);
+#endif
+#ifdef SM_LAYER
+        count_final();
+#endif
         final_done = true;
     }
     while (recv_k < SLOTS || send_i < n_send || !final_done) {
@@ -219,9 +287,14 @@ void kernel_main() {
         }
         if (!final_done && cb_pages_available_at_front(cb_final_ms, 1) &&
             cb_pages_available_at_front(cb_final_o, vDHt)) {
+#if !defined(SM_LAYER) || defined(SM_LAYER_OUT)
             noc_async_write(get_read_ptr(cb_final_o), out.get_noc_addr(out_page), o_bytes);
             noc_async_write(get_read_ptr(cb_final_ms), out.get_noc_addr(out_page, o_bytes), ms_bytes);
             noc_async_write_barrier();
+#endif
+#ifdef SM_LAYER
+            count_final();
+#endif
             cb_pop_front(cb_final_ms, 1);
             cb_pop_front(cb_final_o, vDHt);
             final_done = true;
@@ -243,7 +316,7 @@ void kernel_main() {
         volatile tt_l1_ptr uint16_t* page = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scratch);
         page[0] = STATUS_MAGIC_BF16;
         invalidate_l1_cache();
-        page[1] = bf16_of((status | *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_err)) & 0xFF);
+        page[1] = bf16_of((status | layer_status | *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_err)) & 0xFF);
         page[2] = bf16_of(recv_k);  // SLOTS when all receive slots were published or none was needed
         page[3] = bf16_of(send_i);
         noc_async_write(reinterpret_cast<uint32_t>(scratch), out.get_noc_addr(out_page, o_bytes + ms_bytes), 8);

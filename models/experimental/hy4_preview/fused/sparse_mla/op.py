@@ -95,10 +95,40 @@ def _tiny_cb(cores, index, pages):
     return ttnn.CBDescriptor(total_size=page * pages, core_ranges=cores, format_descriptors=[fmt])
 
 
+class LayerIo:
+    """attend_program as a part of a layer program (fused/layer_attn): where the queries come from and where the
+    partials go, instead of the q and out tensors.
+
+    arena, final_offset   an L1 tensor over the attention cores and the offset in it at which every attention core
+                          packs its final partial: [max / sum tile | 16 O tiles], 8,704 B (cb_final_ms and
+                          cb_final_o are laid over it)
+    q_go                  L1 address of the word (on every attention core) that says the group's queries are on its
+                          landing core; the core takes 1 off it
+    q_landing             L1 address, on the landing core of a head group, of that group's absorbed queries as the
+                          query units pack them: [head 8 g .. 8 g + 7][18 tiles of [8 users, 32]]
+    merge_cores           8 logical cores: core g is the landing core of head group g, core u the merge core of user u
+    local_word            L1 address of the word on merge core u counted when (u, own group) is packed
+    sender_core, group_words   the chip's sender core and the L1 address there of 8 words, one per head group,
+                          counted when a partial of another group is packed
+    own_group             the head group this chip keeps (its mesh row)
+    keep_out              also write the partial to the out tensor (tests)"""
+
+    def __init__(self, arena, final_offset, q_go, q_landing, merge_cores, local_word, sender_core, group_words, own_group, keep_out=False):
+        self.arena, self.final_offset = arena, int(final_offset)
+        self.q_go, self.q_landing, self.local_word, self.group_words = int(q_go), int(q_landing), int(local_word), int(group_words)
+        self.merge_cores, self.sender_core = [tuple(c) for c in merge_cores], tuple(sender_core)
+        self.own_group, self.keep_out = int(own_group), keep_out
+
+
 class SparseMla:
-    def __init__(self, cfg: SparseMlaConfig, device):
+    def __init__(self, cfg: SparseMlaConfig, device, k_first: bool = False):
+        """k_first: declare the K buffer before the readers' own buffers. It is one buffer over readers and
+        attention cores, and a buffer over several core ranges starts above everything declared before it on any of
+        them: declared after the readers' 406,720 B it leaves a hole of that size on every attention core
+        (1,145,216 B of circular buffers there against 738,496 B). False: the order the piece was measured with."""
         self.cfg = cfg
         self.device = device
+        self.k_first = k_first
         self.blocks = sblocks(cfg)
         grid = device.compute_with_storage_grid_size()
         noc = lambda c: device.worker_core_from_logical_core(ttnn.CoreCoord(*c))
@@ -289,14 +319,16 @@ class SparseMla:
 
     def attend_program(
         self, kv, sel, q, out, layer: int, fidelity=ttnn.MathFidelity.LoFi, convert_fidelity=ttnn.MathFidelity.LoFi,
-        nop: bool = False,
+        nop: bool = False, layer_io: LayerIo = None,
     ):
         """q:   [1, 1, users * head_groups, q_page_values] BF16 ROW_MAJOR; page (u, g) = the absorbed queries of
                 head group g of user u as DHt [8, 32] tiles (queries_to_pages).
         out: [1, 1, users * head_groups, out_page_values] BF16 ROW_MAJOR; page (u, g) = the partial of user u,
                 heads 8g .. 8g + 7 (pages_to_partials).
         ``fidelity`` reaches the merges of partials only: the two matmuls of the flash-attention LLKs run their
-        MVMUL at LoFi whatever the kernel's fidelity. ``nop``: every kernel returns at once (the launch alone)."""
+        MVMUL at LoFi whatever the kernel's fidelity. ``nop``: every kernel returns at once (the launch alone).
+        ``layer_io``: the program is a part of a layer program (LayerIo): q is not read, out receives the status
+        pages only (and the partials with keep_out)."""
         cfg = self.cfg
         self.check_kv(kv)
         assert cfg.users == cfg.groups, "user u's partial ends on S-block u"
@@ -346,17 +378,41 @@ class SparseMla:
         named_r = self._reader_named()
 
         users, steps = cfg.users, 3
-        cbs = self._reader_cbs(self.readers) + [
-            # two chunks of K tiles on every attention core; on the readers it only fixes the address
-            _cb(both, A_K, ttnn.bfloat16, 2048, 2 * cfg.slabs * cfg.dht),
+        # two chunks of K tiles on every attention core; on the readers it only fixes the address
+        k_cb = _cb(both, A_K, ttnn.bfloat16, 2048, 2 * cfg.slabs * cfg.dht)
+        if layer_io is None:
+            final_cbs = [_tiny_cb(att, A_FINAL_O, cfg.vdht), _tiny_cb(att, A_FINAL_MS, 1)]
+        else:
+            tile = ttnn.Tile((TINY_ROWS, TILE))
+            page = tile.get_tile_size(ttnn.bfloat16)
+            final_cbs = []
+            for index, offset, pages in ((A_FINAL_MS, 0, 1), (A_FINAL_O, page, cfg.vdht)):
+                cb = ttnn.cb_descriptor_from_sharded_tensor(
+                    index, layer_io.arena, address_offset=layer_io.final_offset + offset, total_size=pages * page
+                )
+                cb.core_ranges = att
+                cb.format_descriptors = [
+                    ttnn.CBFormatDescriptor(
+                        buffer_index=index, data_format=ttnn.bfloat16, page_size=page, tile=ttnn.TileDescriptor(tile)
+                    )
+                ]
+                final_cbs.append(cb)
+            noc = lambda c: self.device.worker_core_from_logical_core(ttnn.CoreCoord(*c))
+            named_a += [
+                ("l_qgo", layer_io.q_go),
+                ("l_qland", layer_io.q_landing),
+                ("l_local", layer_io.local_word),
+                ("l_cgroup", layer_io.group_words),
+                ("tbl_layer", 3 + len(self.coords)),
+            ]
+        cbs = ([k_cb] if self.k_first else []) + self._reader_cbs(self.readers) + ([] if self.k_first else [k_cb]) + [
             _tiny_cb(att, A_Q, users * cfg.dht),
             _tiny_cb(att, A_MASK, users),
             _tiny_cb(att, A_MS_IN, users * steps),
             _tiny_cb(att, A_OUT_IN, users * steps * cfg.vdht),
             _tiny_cb(att, A_SEND_O, users * cfg.vdht),
             _tiny_cb(att, A_SEND_MS, users),
-            _tiny_cb(att, A_FINAL_O, cfg.vdht),
-            _tiny_cb(att, A_FINAL_MS, 1),
+            *final_cbs,
             _tiny_cb(att, A_PART_O, users * cfg.vdht),
             _tiny_cb(att, A_PART_MS, users),
             _tiny_cb(att, A_TMP_O, cfg.vdht),
@@ -369,6 +425,13 @@ class SparseMla:
         sel_ct = list(ttnn.TensorAccessorArgs(sel).get_compile_time_args())
         io_ct = sel_ct + list(ttnn.TensorAccessorArgs(q).get_compile_time_args())
         io_ct += list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+        io_defines, io_rt = list(defines), [sel.buffer_address(), q.buffer_address(), out.buffer_address()] + self.coords
+        if layer_io is not None:
+            io_defines += [("SM_LAYER", "1")] + ([("SM_LAYER_OUT", "1")] if layer_io.keep_out else [])
+            sender = noc(layer_io.sender_core)
+            io_rt += [layer_io.own_group, sender.x, sender.y]
+            for core in layer_io.merge_cores:
+                io_rt += [noc(core).x, noc(core).y]
         kernels = self._reader_kernels(kv, sel, layer, fidelity=convert_fidelity, defines=defines) + [
             ttnn.KernelDescriptor(
                 kernel_source=KERNEL_DIR + "sm_mcast.cpp",
@@ -393,8 +456,8 @@ class SparseMla:
                 core_ranges=att,
                 compile_time_args=io_ct,
                 named_compile_time_args=named_a,
-                defines=defines,
-                common_runtime_args=[sel.buffer_address(), q.buffer_address(), out.buffer_address()] + self.coords,
+                defines=io_defines,
+                common_runtime_args=io_rt,
                 config=_dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_1),
             ),
             ttnn.KernelDescriptor(
