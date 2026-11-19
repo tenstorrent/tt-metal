@@ -115,7 +115,9 @@ class Sender:
             kernel_source=f"{cl.KERNELS}/collective_sender.cpp",
             core_ranges=cl.core_set([self.sender_core]),
             compile_time_args=[num_routes],
-            defines=cl.kernel_defines(self.wait_limit, False),
+            # (with connections ttnn.setup_routing_plane_connection adds the fabric's defines itself)
+            defines=cl.kernel_defines(self.wait_limit, False)
+            + ([] if connection_nodes else [tuple(d) for d in ttnn.get_fabric_kernel_defines("Linear")]),
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
             compiler_include_paths=[str(cl.KERNEL_DIR)],
         )

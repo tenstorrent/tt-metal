@@ -31,9 +31,11 @@ from models.experimental.hy4_preview.tt import prefill_bridge as pb
 MESH = (8, 4)
 TRACE_REGION = 32 << 20
 PAYLOAD = 98304  # [8, 6144] BF16
-HUB, SENDER = (3, 2), (1, 6)
-REDUCE = [(2, 6), (3, 6), (4, 6), (5, 6), (6, 6), (5, 8), (6, 8), (11, 8)]
-SITE_ORIGIN, SITE_COLS, SITE_ROWS = (0, 4), 8, 3  # the root's iHC site cores: F lands there
+# the cores of the MLP layer program (layer_mlp/PLAN.md section 2)
+HUB, SENDER = (5, 9), (6, 9)
+REDUCE = [(5, 6), (5, 7), (5, 8), (6, 8)]
+ROOT_REDUCE = [(4, 6), (4, 7), (4, 8), (4, 9)]
+SITE_ORIGIN, SITE_COLS, SITE_ROWS = (5, 0), 2, 8  # the root's iHC site cores: F lands there
 CYCLE_NS = float(os.environ.get("HY4_CYCLE_NS", "0.741"))  # one tick of the cores' wall clock (1350 MHz)
 
 galaxy = pytest.mark.parametrize(
@@ -77,7 +79,10 @@ class Setup:
     def __init__(self, mesh_device, rung, timing=False, wait_limit=30_000_000):
         self.mesh = mesh_device
         self.topo = tp.Topology(tuple(mesh_device.shape), (0, 0), RUNGS[rung])
-        self.t = tp.Transport(mesh_device, self.topo, HUB, SENDER, REDUCE, PAYLOAD, timing=timing, wait_limit=wait_limit)
+        self.t = tp.Transport(
+            mesh_device, self.topo, HUB, SENDER, REDUCE, PAYLOAD, root_reduce_cores=ROOT_REDUCE, timing=timing,
+            wait_limit=wait_limit,
+        )
         self.source = tp.core_buffer(mesh_device, [HUB], PAYLOAD)
         self.partial = tp.core_buffer(mesh_device, [HUB], PAYLOAD)
         sites = site_cores()
@@ -123,7 +128,7 @@ class Setup:
 @galaxy
 @pytest.mark.parametrize("rung", list(RUNGS), ids=list(RUNGS))
 def test_exact(mesh_device, rung):
-    if tp.is_mock() and RUNGS[rung] is not None:
+    if tp.is_mock() and RUNGS[rung] is not None and not os.environ.get("HY4_XFER_MOCK_ALL"):
         pytest.skip("the mock runs whole-mesh programs only")
     s = Setup(mesh_device, rung)
     logger.info(
@@ -173,7 +178,7 @@ def test_latency(mesh_device, rung):
             hubs = s.t.stamps(lambda c: HUB)
             arrive = {c: us(v[1] - v[0]) for c, v in hubs.items()}
             fed = {c: us(v[2] - v[1]) for c, v in hubs.items()}
-            red = s.t.stamps(lambda c: REDUCE[0] if s.topo.is_head(c) else None)
+            red = s.t.stamps(lambda c: s.t.reduce_cores(c)[0] if s.topo.is_head(c) else None)
             root = red[s.topo.root]
             logger.info(
                 f"HY4_MK8 xfer stages {rung} (us, each core's own clock from its kernel's start): x arrives at the hub "
