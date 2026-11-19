@@ -25,6 +25,13 @@ SHARES = {"tp32": L.tp_share(32), "tp8": L.tp_share(8), "ep": L.ep_share()}
 # mk5_board_2) gave 0.9982 with gain 0.979; test_stage_accuracy shows where the difference comes from.
 ROUNDED_PCC = 0.997
 
+# RoutedExperts(fidelity=...) of these tests: "custom_mm" (the kernels as they were) or a hifi_mm pass schedule
+# ("p02"). With a hifi_mm fidelity the random-weight streams are packed on the host (one rounding: what the goldens'
+# bfp4_round is), see layout.to_device_stream.
+FID = os.environ.get("HY4_MOE_FIDELITY", "custom_mm")
+FID_KW = {} if FID == "custom_mm" else {"fidelity": FID}
+HOST_ROUND = FID != "custom_mm"
+
 
 def random_share_weights(share, experts, seed=0):
     """gate, up [E, 32 P, 6144] and down [E, 6144, 32 P] with the reference's init (std 0.006)."""
@@ -77,9 +84,9 @@ def test_routed_tp_random(device, share, U):
     sh = SHARES[share]
     experts = 64
     gate, up, down = random_share_weights(sh, experts)
-    op = RoutedExperts(device, sh)
-    w_gu = L.to_device_stream(device, L.gate_up_stream(gate, up, sh))
-    w_dn = L.to_device_stream(device, L.down_stream(down, sh))
+    op = RoutedExperts(device, sh, **FID_KW)
+    w_gu = L.to_device_stream(device, L.gate_up_stream(gate, up, sh), host_round=HOST_ROUND)
+    w_dn = L.to_device_stream(device, L.down_stream(down, sh), host_round=HOST_ROUND)
     g = torch.Generator().manual_seed(3)
     x = torch.randn(L.ROWS, L.HIDDEN, generator=g)
     ids, w = random_routing(experts, U)
@@ -88,6 +95,7 @@ def test_routed_tp_random(device, share, U):
     if MOCK:
         return
     out, status = op.read_output()
+    share = share if FID == "custom_mm" else f"{share} [{FID}]"
     logger.info(f"HY4_MK5 routed {share} U={U} status {status[:6]}")
     assert status[1:6] == [0, 0, 0, 0, 0], f"a core timed out: {[hex(v) for v in status[:6]]}"
     xb = x.to(torch.bfloat16).float()
@@ -267,9 +275,9 @@ def test_routed_rect_placement(device, share, U):
     sh = SHARES[share]
     experts = 64
     gate, up, down = random_share_weights(sh, experts)
-    op = RoutedExperts(device, sh, mode="rect", down_per_bank=4)
-    w_gu = L.to_device_stream(device, L.gate_up_stream(gate, up, sh))
-    w_dn = L.to_device_stream(device, L.down_stream(down, sh))
+    op = RoutedExperts(device, sh, mode="rect", down_per_bank=4, **FID_KW)
+    w_gu = L.to_device_stream(device, L.gate_up_stream(gate, up, sh), host_round=HOST_ROUND)
+    w_dn = L.to_device_stream(device, L.down_stream(down, sh), host_round=HOST_ROUND)
     g = torch.Generator().manual_seed(3)
     x = torch.randn(L.ROWS, L.HIDDEN, generator=g)
     ids, w = random_routing(experts, U)
@@ -278,6 +286,7 @@ def test_routed_rect_placement(device, share, U):
     if MOCK:
         return
     out, status = op.read_output()
+    share = share if FID == "custom_mm" else f"{share} [{FID}]"
     assert status[1:6] == [0, 0, 0, 0, 0], f"a core timed out: {[hex(v) for v in status[:6]]}"
     rounded = L.partial_golden(
         x.to(torch.bfloat16).float(),

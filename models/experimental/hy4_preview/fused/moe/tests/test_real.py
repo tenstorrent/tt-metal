@@ -27,7 +27,7 @@ import ttnn
 from models.experimental.hy4_preview.fused.moe import layout as L
 from models.experimental.hy4_preview.fused.moe import prepare
 from models.experimental.hy4_preview.fused.moe.program import MOCK, RoutedExperts
-from models.experimental.hy4_preview.fused.moe.tests.test_routed import check
+from models.experimental.hy4_preview.fused.moe.tests.test_routed import FID, FID_KW, check
 from models.experimental.hy4_preview.tests.common import pcc
 
 STREAMS = os.environ.get("HY4_MOE_STREAMS", prepare.DEFAULT_OUT)
@@ -106,6 +106,8 @@ def test_moe_real_tp32(device, layer):
     r_shared = reference_sum(x, shared_ids, torch.ones(32, 1), gate_up, down, plain=True)
 
     kw = dict(mode="rect", down_per_bank=4) if os.environ.get("HY4_MOE_RECT", "1") == "1" else {}
+    kw.update(FID_KW)  # HY4_MOE_FIDELITY: the expert matmuls through hifi_mm (program.py FIDELITY)
+    tag = "" if FID == "custom_mm" else f" [{FID}]"
     op = RoutedExperts(device, share, plain_terms=2, **kw)
     op_r = RoutedExperts(device, share, router=True, num_experts=E, n_plain=1, plain_id0=E, plain_terms=2, **kw)
     op_r.set_router(router_w, router_b)
@@ -152,13 +154,14 @@ def test_moe_real_tp32(device, layer):
             f"{dump}/real_L{layer}.pt",
         )
     score = pcc(r_routed, sums["routed"])
-    check(f"real L{layer} routed experts (TP32 shares summed) vs reference", r_routed, sums["routed"], 0.975)
+    check(f"real L{layer}{tag} routed experts (TP32 shares summed) vs reference", r_routed, sums["routed"], 0.975)
     logger.info(
-        f"HY4_MK5 real L{layer} routed experts: pcc={score:.4f} gain={gain(r_routed, sums['routed']):.4f}; the BFP4 "
+        f"HY4_MK5 real L{layer}{tag} routed experts: pcc={score:.4f} gain={gain(r_routed, sums['routed']):.4f}; the BFP4 "
         f"format alone (exact arithmetic) and the ttnn form on the same inputs: {TTNN_ROUTED_PCC[layer]:.4f} "
         f"({'not lower' if score >= TTNN_ROUTED_PCC[layer] - 5e-4 else 'LOWER'})"
     )
-    check(f"real L{layer} shared expert (2 BFP4 terms, TP32 shares summed) vs reference", r_shared, sums["shared"], 0.99)
+    check(f"real L{layer}{tag} shared expert (2 BFP4 terms, TP32 shares summed) vs reference", r_shared, sums["shared"], 0.99)
+    logger.info(f"HY4_MK5 real L{layer}{tag} shared expert: gain={gain(r_shared, sums['shared']):.4f}")
 
     # router: exact picks per row against the host router (reference/moe.py route) on the x the device has (BF16)
     b_scores, b_idx, _ = L.route_golden(x.to(torch.bfloat16).float(), router_w, router_b)
@@ -175,7 +178,7 @@ def test_moe_real_tp32(device, layer):
     r_w_for = r_w_for / r_w_for.sum(dim=-1, keepdim=True) * 2.827
     w_off = ((d_w - r_w_for).abs() / r_w_for).max().item()
     logger.info(
-        f"HY4_MK5 real L{layer} router: {sum(same)}/32 rows have exactly the reference's 8 picks ({ordered}/32 in the "
+        f"HY4_MK5 real L{layer}{tag} router: {sum(same)}/32 rows have exactly the reference's 8 picks ({ordered}/32 in the "
         f"same order); score max_abs_err={score_err:.2e}; smallest reference margin 8th-9th {margins.min().item():.2e}; "
         f"margins of the rows that differ {[f'{margins[r].item():.1e}' for r in range(32) if not same[r]]}; the worst "
         f"device pick is {below:.2e} below the reference's cut; weights within {w_off:.2e} relative (BF16); "
@@ -183,9 +186,9 @@ def test_moe_real_tp32(device, layer):
     )
     r_followed = reference_sum(x, d_idx, r_w_for, gate_up, down) + r_shared
     check(
-        f"real L{layer} chip program (router + experts + shared, TP32 shares summed) vs reference", r_followed, sums["chip"], 0.975
+        f"real L{layer}{tag} chip program (router + experts + shared, TP32 shares summed) vs reference", r_followed, sums["chip"], 0.975
     )
-    logger.info(f"HY4_MK5 real L{layer} chip program: gain={gain(r_followed, sums['chip']):.4f}")
+    logger.info(f"HY4_MK5 real L{layer}{tag} chip program: gain={gain(r_followed, sums['chip']):.4f}")
 
 
 def test_dense_real_layer0(device):
@@ -196,10 +199,15 @@ def test_dense_real_layer0(device):
     n = gate_up.shape[0]
     ids = torch.arange(n).repeat(32, 1)
     ref = reference_sum(x, ids, torch.ones(32, n), gate_up, down, plain=True)
-    op = RoutedExperts(device, L.tp_share(32), plain_terms=2)
+    op = RoutedExperts(device, L.tp_share(32), plain_terms=2, **FID_KW)
 
     def set_dense(o, g):  # slice j is stream entries 2 j (first term) and 2 j + 1
         o.set_inputs(x[8 * g : 8 * g + 8], [2 * j for j in range(n)], torch.ones(L.ROWS, n), n_plain=n)
 
     sums = run_shares(device, 0, [(op, set_dense, "dense")])
-    check("real L0 dense FFN (2 BFP4 terms, TP32 shares summed) vs reference", ref, sums["dense"], 0.99)
+    tag = "" if FID == "custom_mm" else f" [{FID}]"
+    check(f"real L0{tag} dense FFN (2 BFP4 terms, TP32 shares summed) vs reference", ref, sums["dense"], 0.99)
+    logger.info(f"HY4_MK5 real L0{tag} dense FFN: gain={gain(ref, sums['dense']):.4f}")
+    dump = os.environ.get("HY4_MOE_DUMP")
+    if dump:
+        torch.save({"x": x, "dense": sums["dense"]}, f"{dump}/real_L0.pt")

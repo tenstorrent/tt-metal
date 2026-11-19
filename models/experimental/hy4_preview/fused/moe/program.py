@@ -127,6 +127,12 @@ GATE_UP_KB = 48  # K tiles per gate | up block: 96 tiles = 55296 B = 4 packets o
 IDLE = 0xFFFF  # CFG_INDEX of a core that runs a role's kernels with no work (kernels/moe_common.hpp)
 
 CB_X, CB_META, CB_ACT, CB_PART, CB_CTL, CB_W, CB_SC, CB_OUT = 0, 1, 2, 3, 4, 5, 6, 16
+# RoutedExperts(fidelity=...): "custom_mm" is the tree's LoFi matmul as the kernels were written; the others run the
+# expert matmuls through hifi_mm (fused/fidelity/kernels/hifi_mm.h, GUIDE.md) with (passes, phase step) and add the
+# split accumulators in FP32. "p02" (the multiplier's phases 0 and 2) takes a BFP4 weight and a BF16 row operand
+# whole: it is the setting for this program, and it costs about as much as LoFi (the second pass hides under the
+# unpack of the weights).
+FIDELITY = {"lofi": (1, 1), "hifi2": (2, 1), "hifi3": (3, 1), "hifi4": (4, 1), "p02": (2, 2)}
 
 # A float with uniformly distributed lower bits loses on average 2^-n * 0.7213 (= E[1 / mantissa]) of its value when it
 # is cut to n significant bits. The LoFi path cuts three times toward zero: x's 8th bit in the gate | up matmul
@@ -344,6 +350,8 @@ class RoutedExperts:
         bias_correction=(1.0, 1.0),
         router_candidates=False,
         dummy_semaphores=0,
+        fidelity="custom_mm",
+        round_bf16=None,
     ):
         """router: the hub runs the router on the chip (8 router cores, one per 32 experts; set_router gives it the
         weights) instead of taking the routing result from the host. expert_base / expert_count: the chip's own
@@ -353,7 +361,18 @@ class RoutedExperts:
         stream entries, two BFP4 terms whose sum the matmuls accumulate (layout.two_terms): the accuracy of BFP8 at
         LoFi, for the shared expert and the dense FFN. bias_correction = (k_in, k_act): factors the finisher applies
         to the gate / up sums and to the activation against the truncations of the LoFi path (TRUNCATION_CORRECTION;
-        1.0 = off)."""
+        1.0 = off).
+        fidelity: "custom_mm" (default: the kernels as they were, bit for bit) or a key of FIDELITY: the gate|up and
+        down matmuls through hifi_mm at that pass schedule with the FP32 merge of the split accumulators
+        (kernels/gate_up_compute_hifi.cpp, down_compute_hifi.cpp); "p02" is the one to use. round_bf16 (default: on
+        with a hifi_mm fidelity, off with custom_mm): the activation and the output sums are rounded to the nearest
+        BF16 before they are packed instead of being cut toward zero by the packer
+        (kernels/finish_compute_hifi.cpp). Nothing else changes: the same cores, buffers, streams, hand-overs and
+        output layout."""
+        assert fidelity == "custom_mm" or fidelity in FIDELITY, fidelity
+        self.fidelity = fidelity
+        self.round_bf16 = (fidelity != "custom_mm") if round_bf16 is None else bool(round_bf16)
+        assert fidelity != "custom_mm" or not self.round_bf16, "round_bf16 comes with a hifi_mm fidelity"
         self.bias_correction = bias_correction
         # the router cores cut their 32 experts to each row's 8 best; the hub merges 8 lists instead of scanning 256
         self.router_candidates = router_candidates
@@ -531,6 +550,21 @@ class RoutedExperts:
             kernels = self._router_kernels(kernel, cbs, mc, hub_noc, h_crs, reader_cfg, writer_cfg, status_addr)
             io += [self.w_router, self.scores, self.bias, self.picks, self.cand]
 
+        # the expert matmuls: the original kernels, or the hifi_mm ones at the chosen pass schedule
+        if self.fidelity == "custom_mm":
+            gate_up_compute, down_compute, finish_compute, fid_defines = (
+                "gate_up_compute.cpp", "down_compute.cpp", "finish_compute.cpp", [],
+            )  # fmt: skip
+        else:
+            passes, step = FIDELITY[self.fidelity]
+            gate_up_compute, down_compute = "gate_up_compute_hifi.cpp", "down_compute_hifi.cpp"
+            finish_compute = "finish_compute_hifi.cpp" if self.round_bf16 else "finish_compute.cpp"
+            fid_defines = [
+                ("HY4_FID_PASSES", str(passes)),
+                ("HY4_FID_STEP", str(step)),
+                ("HY4_FID_ROUND", "1" if self.round_bf16 else "0"),
+            ]
+
         # gate | up
         # per-core constants go into the cores' sync words (self._write_core_words), not into runtime arguments
         self._write_core_words(w_gate_up, w_down)
@@ -546,11 +580,12 @@ class RoutedExperts:
             kernel("stream_reader.cpp", g_crs, reader_ct, [], reader_cfg),
             kernel("gate_up_writer.cpp", g_crs, writer_ct, [], writer_cfg),
             kernel(
-                "gate_up_compute.cpp",
+                gate_up_compute,
                 g_crs,
                 [CB_X, CB_W, CB_OUT, K_TILES, GATE_UP_KB, item_blocks, share.pb, S, share.piece_k, self.G],
                 [],
                 compute_cfg,
+                fid_defines,
             ),
         ]
 
@@ -561,7 +596,7 @@ class RoutedExperts:
         fin_cc += [f32_bits(self.bias_correction[0]), f32_bits(self.bias_correction[1])]
         kernels += [
             kernel("finish_writer.cpp", f_crs, fin_ct, [], writer_cfg),
-            kernel("finish_compute.cpp", f_crs, fin_cc, [], compute_cfg),
+            kernel(finish_compute, f_crs, fin_cc, [], compute_cfg),
         ]
 
         # down
@@ -572,7 +607,7 @@ class RoutedExperts:
         kernels += [
             kernel("stream_reader.cpp", d_crs, reader_ct, [], reader_cfg),
             kernel("down_writer.cpp", d_crs, writer_ct, [], writer_cfg),
-            kernel("down_compute.cpp", d_crs, [CB_ACT, CB_W, CB_OUT, P, self.cols, NF, SL], [], compute_cfg),
+            kernel(down_compute, d_crs, [CB_ACT, CB_W, CB_OUT, P, self.cols, NF, SL], [], compute_cfg, fid_defines),
         ]
         program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
         return program, io + [self.out]
