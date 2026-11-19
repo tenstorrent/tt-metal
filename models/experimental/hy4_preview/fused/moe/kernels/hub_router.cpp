@@ -9,14 +9,15 @@
 //    buffer and count themselves in SEM_SCORES (bounded wait).
 // 3. Per row: top-K of (score + bias) over the E experts in Q30 fixed point (the bias as Q30 integers from the host;
 //    an FP32 score converts exactly), ties to the lower expert id, always exactly K picks; weights
-//    score / sum(scores of the picks) * scale, rounded to BF16.
+//    score / sum(scores of the picks) * scale, rounded to BF16. With ROUTER_CANDIDATES every router core has already
+//    cut its 32 experts to the K best of each row (router_writer.cpp), and the hub merges 8 lists of K per row.
 // 4. The union of the rows' picks (ascending expert id), restricted to the chip's own experts
 //    [expert_base, expert_base + expert_count) and numbered from expert_base; per-row weights of every union slot
 //    (0 where the row did not pick it); then n_plain always-on plain slots (the shared expert) with weight 1.
 // 5. The meta page goes to every core by multicast, then SEM_GO releases the expert cores.
 // The per-row picks (ids, BF16 weights) are left in the picks buffer for the host: [ROWS][K ids | K weights] uint16.
 //
-// runtime args: [x_addr, status_addr, scores_addr, bias_addr, picks_addr]
+// runtime args: [x_addr, status_addr, scores_addr, bias_addr, picks_addr, candidates_addr (ROUTER_CANDIDATES)]
 // compile-time args: [cb_x, cb_meta, x_bytes, mc_x0, mc_y0, mc_x1, mc_y1, mc_dests, router_cores, E, K, scale_q16,
 //                     expert_base, expert_count, n_plain, plain_id0]
 
@@ -26,19 +27,6 @@
 #include "moe_dm.hpp"
 
 namespace {
-// FP32 bits of a value in [0, 1] -> Q30
-FORCE_INLINE int32_t q30(uint32_t b) {
-    const uint32_t e = (b >> 23) & 0xFF;
-    if (e == 0 || (b >> 31)) {
-        return 0;
-    }
-    const uint32_t m = (b & 0x7FFFFF) | 0x800000;
-    if (e >= 120) {
-        return e > 127 ? (1 << 30) : static_cast<int32_t>(m << (e - 120));
-    }
-    return 120 - e > 31 ? 0 : static_cast<int32_t>(m >> (120 - e));
-}
-
 // value v * 2^-frac -> BF16 bits, round to nearest
 inline uint16_t to_bf16(uint64_t v, int32_t frac) {
     if (v == 0) {
@@ -62,6 +50,9 @@ void kernel_main() {
     const uint32_t scores_addr = get_arg_val<uint32_t>(2);
     const uint32_t bias_addr = get_arg_val<uint32_t>(3);
     const uint32_t picks_addr = get_arg_val<uint32_t>(4);
+#ifdef ROUTER_CANDIDATES
+    const uint32_t cand_addr = get_arg_val<uint32_t>(5);
+#endif
 
     constexpr uint32_t cb_x = get_compile_time_arg_val(0);
     constexpr uint32_t cb_meta = get_compile_time_arg_val(1);
@@ -113,8 +104,8 @@ void kernel_main() {
     status[hy4moe::ST_HUB_TIMING + 1] = hy4moe::now() - t0;
 #endif
     invalidate_l1_cache();
-    const uint32_t* scores = reinterpret_cast<const uint32_t*>(scores_addr);
-    const int32_t* bias = reinterpret_cast<const int32_t*>(bias_addr);
+    [[maybe_unused]] const uint32_t* scores = reinterpret_cast<const uint32_t*>(scores_addr);
+    [[maybe_unused]] const int32_t* bias = reinterpret_cast<const int32_t*>(bias_addr);
     volatile tt_l1_ptr uint16_t* picks = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(picks_addr);
 
     // 3. per row: top-K by score + bias (Q30), weights
@@ -125,35 +116,38 @@ void kernel_main() {
     uint16_t row_id[ROWS][K];
     uint16_t row_w[ROWS][K];
     for (uint32_t r = 0; r < ROWS; ++r) {
-        int32_t key[K];
-        uint32_t id[K];
-        int32_t sq[K];
+        hy4moe::Candidate best[K];
         for (uint32_t j = 0; j < K; ++j) {
-            key[j] = INT32_MIN;
-            id[j] = 0;
-            sq[j] = 0;
+            best[j].key = INT32_MIN;
+            best[j].score = 0;
+            best[j].id = 0;
         }
+#ifdef ROUTER_CANDIDATES
+        // every router core left its column's K best of this row (best first, ties to the lower id): merge them
+        for (uint32_t c = 0; c < E / 32; ++c) {
+            const hy4moe::Candidate* cand =
+                reinterpret_cast<const hy4moe::Candidate*>(cand_addr) + (c * ROWS + r) * K;
+            for (uint32_t j = 0; j < K; ++j) {
+                hy4moe::insert_candidate<K>(best, cand[j].key, cand[j].score, cand[j].id);
+            }
+        }
+#else
         for (uint32_t c = 0; c < E / 32; ++c) {
             for (uint32_t face = 0; face < 2; ++face) {
                 const uint32_t* w = scores + c * (hy4moe::ROW_TILE_BYTES_F32 / 4) + (face * ROWS + r) * 16;
                 for (uint32_t j = 0; j < 16; ++j) {
                     const uint32_t e = c * 32 + face * 16 + j;
-                    const int32_t s = q30(w[j]);
-                    const int32_t k = s + bias[e];
-                    if (k > key[K - 1]) {  // strictly: an equal key keeps the lower expert id
-                        uint32_t p = K - 1;
-                        while (p > 0 && k > key[p - 1]) {
-                            key[p] = key[p - 1];
-                            id[p] = id[p - 1];
-                            sq[p] = sq[p - 1];
-                            --p;
-                        }
-                        key[p] = k;
-                        id[p] = e;
-                        sq[p] = s;
-                    }
+                    const int32_t s = hy4moe::q30(w[j]);
+                    hy4moe::insert_candidate<K>(best, s + bias[e], s, e);
                 }
             }
+        }
+#endif
+        uint32_t id[K];
+        int32_t sq[K];
+        for (uint32_t j = 0; j < K; ++j) {
+            id[j] = best[j].id;
+            sq[j] = best[j].score;
         }
         // weights: s / sum(s) * scale. Q24 scores, the quotient by long division in 32 bits (Q23), BF16 out
         uint32_t sum = 0;

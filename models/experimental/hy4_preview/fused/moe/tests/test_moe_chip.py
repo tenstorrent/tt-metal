@@ -54,12 +54,15 @@ def check_router(op, x, weight, bias, label):
     return ids, weights
 
 
+@pytest.mark.parametrize("candidates", [False, True], ids=["scan", "candidates"])
 @pytest.mark.parametrize("share", ["tp32"])
-def test_chip_router_and_experts_random(device, share):
+def test_chip_router_and_experts_random(device, share, candidates):
     sh = L.tp_share(int(share[2:]))
     gate, up, down = random_share_weights(sh, E + 1)  # the shared expert: stream entries E and E + 1 (two terms)
     weight, bias = random_router()
-    op = RoutedExperts(device, sh, router=True, num_experts=E, n_plain=1, plain_id0=E, plain_terms=2)
+    op = RoutedExperts(
+        device, sh, router=True, num_experts=E, n_plain=1, plain_id0=E, plain_terms=2, router_candidates=candidates
+    )
     terms = lambda w: torch.cat((w[:E], L.two_terms(w[E:])), dim=0)
     w_gu = L.to_device_stream(device, L.gate_up_stream(terms(gate), terms(up), sh))
     w_dn = L.to_device_stream(device, L.down_stream(terms(down), sh))

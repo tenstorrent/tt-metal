@@ -206,6 +206,7 @@ class RoutedExperts:
         plain_id0=None,
         plain_terms=1,
         bias_correction=(1.0, 1.0),
+        router_candidates=False,
     ):
         """router: the hub runs the router on the chip (8 router cores, one per 32 experts; set_router gives it the
         weights) instead of taking the routing result from the host. expert_base / expert_count: the chip's own
@@ -217,6 +218,8 @@ class RoutedExperts:
         to the gate / up sums and to the activation against the truncations of the LoFi path (TRUNCATION_CORRECTION;
         1.0 = off)."""
         self.bias_correction = bias_correction
+        # the router cores cut their 32 experts to each row's 8 best; the hub merges 8 lists instead of scanning 256
+        self.router_candidates = router_candidates
         self.device, self.share = device, share
         self.router = router
         self.num_experts = num_experts
@@ -274,6 +277,9 @@ class RoutedExperts:
             self.scores = hub_tensor(device, self.hub, torch.zeros(self.router_cols, 32 * ROWS), ttnn.float32)
             self.bias = hub_tensor(device, self.hub, torch.zeros(1, num_experts, dtype=torch.int32), ttnn.int32)
             self.picks = hub_tensor(device, self.hub, torch.zeros(ROWS, 16, dtype=torch.int32), ttnn.uint16)
+            self.cand = hub_tensor(
+                device, self.hub, torch.zeros(self.router_cols, ROWS * 8 * 3, dtype=torch.int32), ttnn.int32
+            )
             self.w_router = None
 
     # ------------------------------------------------------------------------------------------------------------
@@ -319,7 +325,7 @@ class RoutedExperts:
             self._cb(CB_META, self.grid_crs, ttnn.uint32, META_PAGE, 1),
             self._cb(CB_ACT, self.grid_crs, ttnn.bfloat16, ROW_TILE, self.max_units, row_tile=True),
             self._cb(CB_PART, self.grid_crs, ttnn.float32, ROW_TILE_F32, part_pages, row_tile=True),
-            self._cb(CB_CTL, self.grid_crs, ttnn.uint32, 64, 1),
+            self._cb(CB_CTL, self.grid_crs, ttnn.uint32, 1024, 1),  # control words; a router core's scratch
             self._cb(CB_W, g_crs, ttnn.bfloat4_b, BFP4_TILE_BYTES, gr * g_block_tiles),
             self._cb(CB_OUT, g_crs, ttnn.float32, ROW_TILE_F32, 4, row_tile=True),
             self._cb(CB_W, d_crs, ttnn.bfloat4_b, BFP4_TILE_BYTES, dr * d_block_tiles),
@@ -355,7 +361,7 @@ class RoutedExperts:
             kernels = [kernel("hub.cpp", h_crs, [CB_X, CB_META, K_TILES * ROW_TILE] + mc, hub_rt, writer_cfg)]
         else:
             kernels = self._router_kernels(kernel, cbs, mc, hub_noc, h_crs, reader_cfg, writer_cfg, status_addr)
-            io += [self.w_router, self.scores, self.bias, self.picks]
+            io += [self.w_router, self.scores, self.bias, self.picks, self.cand]
 
         # gate | up
         g_list = [(c, b, j) for b in self.banks for j, c in enumerate(self.g_cores[b])]
@@ -421,6 +427,7 @@ class RoutedExperts:
             self._cb(CB_W, r_crs, ttnn.bfloat16, bf16_tile, 4 * kb),
             self._cb(CB_OUT, r_crs, ttnn.float32, ROW_TILE_F32, 1, row_tile=True),
         ]
+        rdef = [("ROUTER_CANDIDATES", "1")] if self.router_candidates else []
         hub_rt = ttnn.RuntimeArgs()
         hub_rt[self.hub.x][self.hub.y] = [
             self.x.buffer_address(),
@@ -428,6 +435,7 @@ class RoutedExperts:
             self.scores.buffer_address(),
             self.bias.buffer_address(),
             self.picks.buffer_address(),
+            self.cand.buffer_address(),
         ]
         hub_ct = [CB_X, CB_META, K_TILES * ROW_TILE] + mc
         hub_ct += [len(self.r_cores), self.num_experts, 8, round(2.827 * 65536)]
@@ -435,16 +443,18 @@ class RoutedExperts:
         r_rt, w_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for c, core in enumerate(self.r_cores):
             r_rt[core.x][core.y] = [self.w_router.buffer_address(), c % BANKS, c & 0x3, 0, 1, 0]
-            w_rt[core.x][core.y] = [c, self.scores.buffer_address()]
+            w_rt[core.x][core.y] = [c, self.scores.buffer_address(), self.bias.buffer_address(), self.cand.buffer_address()]
         item = K_TILES * bf16_tile
         reader_ct = [CB_W, CB_CTL, CB_META, 1, item, K_TILES // kb, kb, kb * bf16_tile, 1, 4, 2, 0]
         hifi4 = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
         )
         return [
-            kernel("hub_router.cpp", h_crs, hub_ct, hub_rt, writer_cfg),
+            kernel("hub_router.cpp", h_crs, hub_ct, hub_rt, writer_cfg, defines=rdef),
             kernel("stream_reader.cpp", r_crs, reader_ct, r_rt, reader_cfg, defines=[("STREAM_FIXED", "1")]),
-            kernel("router_writer.cpp", r_crs, [CB_X, CB_CTL, CB_OUT, K_TILES, hub_noc.x, hub_noc.y], w_rt, writer_cfg),
+            kernel(
+                "router_writer.cpp", r_crs, [CB_X, CB_CTL, CB_OUT, K_TILES, hub_noc.x, hub_noc.y], w_rt, writer_cfg, rdef
+            ),
             kernel("router_compute.cpp", r_crs, [CB_X, CB_W, CB_OUT, K_TILES, kb], [], hifi4),
         ]
 

@@ -6,7 +6,10 @@
 // (its 32 experts for the 8 rows) to tile `column` of the hub's score buffer and count it in the hub's semaphore
 // SEM_SCORES.
 //
-// runtime args: [column, scores_addr]
+// With ROUTER_CANDIDATES this core also cuts its 32 experts to the 8 best of every row (score + bias) and sends the
+// lists to the hub, which then only merges.
+//
+// runtime args: [column, scores_addr, bias_addr, candidates_addr]
 // compile-time args: [cb_x, cb_ctl, cb_out, x_tiles, hub_x, hub_y]
 
 #include <stdint.h>
@@ -39,6 +42,39 @@ void kernel_main() {
     if (released) {
         cb_push_back(cb_x, x_tiles);  // written by the hub's multicast
         cb_wait_front(cb_out, 1);
+#ifdef ROUTER_CANDIDATES
+        // this column's K best experts of every row, by score + bias (Q30; the bias of the 32 experts read from the
+        // hub's table while compute ran): best first, ties to the lower id
+        {
+            constexpr uint32_t K = 8;
+            const uint32_t bias_addr = get_arg_val<uint32_t>(2);
+            const uint32_t cand_addr = get_arg_val<uint32_t>(3);
+            const uint32_t scratch = get_write_ptr(cb_ctl);  // [8 control | 128 bias | candidates]
+            noc_async_read(get_noc_addr(hub_x, hub_y, bias_addr + column * 128), scratch + 8, 128);
+            noc_async_read_barrier();
+            invalidate_l1_cache();
+            const int32_t* bias = reinterpret_cast<const int32_t*>(scratch + 8);
+            const uint32_t* tile = reinterpret_cast<const uint32_t*>(get_read_ptr(cb_out));
+            hy4moe::Candidate* cand = reinterpret_cast<hy4moe::Candidate*>(scratch + 136);
+            for (uint32_t r = 0; r < ROWS; ++r) {
+                hy4moe::Candidate* best = cand + r * K;
+                for (uint32_t j = 0; j < K; ++j) {
+                    best[j].key = INT32_MIN;
+                    best[j].score = 0;
+                    best[j].id = 0;
+                }
+                for (uint32_t face = 0; face < 2; ++face) {
+                    const uint32_t* w = tile + (face * ROWS + r) * 16;
+                    for (uint32_t j = 0; j < 16; ++j) {
+                        const int32_t s = hy4moe::q30(w[j]);
+                        hy4moe::insert_candidate<K>(best, s + bias[face * 16 + j], s, column * 32 + face * 16 + j);
+                    }
+                }
+            }
+            constexpr uint32_t cand_bytes = ROWS * K * sizeof(hy4moe::Candidate);
+            noc_async_write(scratch + 136, get_noc_addr(hub_x, hub_y, cand_addr + column * cand_bytes), cand_bytes);
+        }
+#endif
         noc_async_write(
             get_read_ptr(cb_out),
             get_noc_addr(hub_x, hub_y, scores_addr + column * hy4moe::ROW_TILE_BYTES_F32),
