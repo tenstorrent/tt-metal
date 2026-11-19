@@ -119,13 +119,17 @@ def site_cores(num_cores: int, origin=(0, 0), per_row: int = 8):
 
 
 class IhcSite:
-    """The site on one chip. ``num_cores`` must divide C / 128 (a core owns whole rows pages)."""
+    """The site on one chip. ``num_cores`` must divide C / 128 (a core owns whole rows pages).
+
+    Cores, measured (traced, 8 rows, C = 6144, us per post + pre program, of which 5 to 6 are the program's launch):
+    SFPU projection 32.3 / 21.1 / 17.6 / 15.6 on 8 / 16 / 24 / 48 cores; FPU projection 46.7 / 26.9 / 17.7 / 13.6 /
+    12.6 / 12.9 on 2 / 4 / 8 / 16 / 24 / 48. Default: 24 cores (three rows of 8), SFPU projection."""
 
     def __init__(
         self,
         device,
         cfg: IHCConfig = None,
-        num_cores: int = 8,
+        num_cores: int = 24,
         origin=(0, 0),
         y_dtype=ttnn.float32,
         f_dtype=ttnn.float32,
@@ -134,7 +138,7 @@ class IhcSite:
         root_exchange: bool = None,
         low_unpack: bool = False,
         mm32: bool = False,
-        sfpu_proj: bool = False,
+        sfpu_proj: bool = True,
     ):
         self.device = device
         # The 4 streams pages of a batch in one unpacker run (16 faces) rather than one run per page: bit-equal
@@ -145,8 +149,11 @@ class IhcSite:
         assert not (low_unpack and num_cores > 32), "low_unpack: the root core takes at most 4 exchange pages"
         # fallback: the projection as one full [32, 32] x [32, 32] matmul per page (layout.fn_to_pages mm32)
         self.mm32 = mm32
-        # The fn projection in the SFPU (fp32 throughout) instead of the FPU (19-bit operands, 5e-4 relative):
-        # fn as fp32 pages, four per streams page (layout.fn_to_row_pages, 3.1 MB per site for C = 6144).
+        # The fn projection in the SFPU (fp32 throughout) rather than the FPU (19-bit operands): fn as fp32 pages,
+        # four per streams page (layout.fn_to_row_pages, 3.1 MB per site for C = 6144). On the board, 8 rows, the
+        # checkpoint's layers 0-5: coefficients within 6e-7 of float64 against 3e-3 with the FPU (the ttnn form:
+        # 2e-3), for 7.5 us more per program on 16 cores, 5.0 on 24, 2.7 on 48 (tests/test_ihc_site.py
+        # test_precision, test_latency_sfpu_projection). False: the FPU projection (needs 1 / 8 of the fn bytes).
         self.sfpu_proj = sfpu_proj
         assert not (sfpu_proj and (low_unpack or mm32)), "the SFPU projection has neither fallback"
         self.cfg = cfg or IHCConfig()
@@ -162,6 +169,9 @@ class IhcSite:
         assert self.root_exchange or num_cores <= 16, "the all-to-all exchange holds 16 cores"
         self.px = self.C // 32 // num_cores  # streams pages per core
         self.py = self.px // 4
+        # a core's streams, its y and F shards and one site's fn pages against its L1 (about 1.4 MB)
+        core_bytes = self.px * (PAGE + 2 * 1024) + self.px * (4 * PAGE if sfpu_proj else 2048)
+        assert core_bytes < 1300 * 1024, f"{num_cores} cores: {core_bytes >> 10} KB per core do not fit L1; use more"
         self.grid, self.cores = site_cores(num_cores, origin)
         self.noc = [device.worker_core_from_logical_core(c) for c in self.cores]
         self.y_dtype, self.f_dtype = y_dtype, f_dtype
@@ -469,7 +479,7 @@ def probe_device(device) -> dict:
         lanes        which columns one SFPU register loads: "half" or "evenodd" (layout.SFPU_LANES)
         unpack_high  whether the unpacker writes fp32 pages into DEST slots above 3 (if not: IhcSite(low_unpack=True))
     On the mock Galaxy nothing runs: the documented values."""
-    site = IhcSite(device, IHCConfig(dim=128), num_cores=1)
+    site = IhcSite(device, IHCConfig(dim=128), num_cores=1, sfpu_proj=False)
     page, const = probe_pages()
     out, _ = site.probe(page, const)
     if os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"):
@@ -491,7 +501,7 @@ def probe_projection(device, lanes: str, low_unpack: bool) -> dict:
     ref = x.reshape(layout.ROWS, -1).double() @ fn.double().t()
     found = {}
     for name, mm32 in (("mm16", False), ("mm32", True)):
-        site = IhcSite(device, cfg, num_cores=1, lanes=lanes, low_unpack=low_unpack, mm32=mm32)
+        site = IhcSite(device, cfg, num_cores=1, lanes=lanes, low_unpack=low_unpack, mm32=mm32, sfpu_proj=False)
         params = site.site_params(fn, torch.zeros(8), torch.ones(2))
         site.pre(site.streams_to_device(x), params, debug=True)
         if os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"):

@@ -73,12 +73,15 @@ def _lanes(device) -> str:
 
 
 def _site(device, cfg, **kw):
-    """An IhcSite laid out as the probe says this device needs it."""
+    """An IhcSite laid out as the probe says this device needs it. The cases name their projection: without
+    sfpu_proj=True it is the FPU one (the ttnn form's), which is not IhcSite's default."""
+    kw.setdefault("sfpu_proj", False)
     found = _probe(device)
     low = not found["unpack_high"] or bool(os.environ.get("HY4_IHC_LOW_UNPACK"))  # the variable: mock compile of it
     if low and kw.get("num_cores", 8) > 32:
         pytest.skip("low_unpack: the root core takes at most 4 exchange pages (32 cores)")
-    return IhcSite(device, cfg, lanes=found["lanes"], low_unpack=low, mm32=found["mm32"], **kw)
+    fallbacks = {} if kw["sfpu_proj"] else {"low_unpack": low, "mm32": found["mm32"]}
+    return IhcSite(device, cfg, lanes=found["lanes"], **fallbacks, **kw)
 
 
 def _bf16(t: torch.Tensor) -> torch.Tensor:
@@ -391,7 +394,7 @@ class TtForm:
 # ---------------------------------------------------------------------------------------------
 def test_probe_lanes(device):
     cfg = IHCConfig(dim=128)
-    site = IhcSite(device, cfg, num_cores=1)
+    site = IhcSite(device, cfg, num_cores=1, sfpu_proj=False)
     page, const = probe_pages()
     out, stat = site.probe(page, const)
     if MOCK:
