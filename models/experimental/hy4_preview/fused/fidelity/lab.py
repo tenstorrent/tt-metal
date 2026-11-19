@@ -70,7 +70,11 @@ class Lab:
         column_major=False,
         x_fmt="bf16",
         core=(0, 0),
+        full_sync=True,
+        round_bf16=False,
     ):
+        """full_sync: DEST in SyncFull (512 FP32 rows) or SyncHalf (256: what fused/moe runs with). round_bf16: with
+        a "_exact" layout, the merged sums rounded to the nearest BF16 (still read back as FP32)."""
         assert rows in (1, 2, 4, 8, 16) and fmt in DTYPES and layout in LAYOUTS
         self.device, self.kt, self.ct, self.fmt, self.rows = device, kt, ct, fmt, rows
         self.kb = kt if kb is None else kb
@@ -107,13 +111,16 @@ class Lab:
             defines.append(("LAB_REF", "1"))
         if layout.endswith("_exact"):
             defines.append(("LAB_MERGE", "1"))
+        if round_bf16:
+            assert layout.endswith("_exact")
+            defines.append(("LAB_ROUND", "1"))
         if column_major:
             defines.append(("LAB_COLUMN_MAJOR", "1"))
         if rows == 16:  # hifi_mm16: two faces of 16 rows, no split accumulators
             assert layout in ("dense", "default") and not ref, layout
             defines.append(("LAB_ROWS16", "1"))
         compute = ttnn.ComputeConfigDescriptor(
-            math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True, math_approx_mode=False, dst_full_sync_en=True
+            math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True, math_approx_mode=False, dst_full_sync_en=full_sync
         )
         kernel = ttnn.KernelDescriptor(
             kernel_source=str(KERNEL),

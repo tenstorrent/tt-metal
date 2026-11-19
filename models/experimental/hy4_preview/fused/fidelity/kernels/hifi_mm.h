@@ -320,7 +320,9 @@ inline void hifi_mm16_math(const std::uint32_t dst_index, const std::uint32_t kt
 // columns), sfpi::dst_reg index u = DEST rows 2 u .. (the layout fused/projections/kernels/proj_sfpu.hpp works with).
 // Output tile t starts at index TILE_UNITS * t; its output faces are indices 0..3 and 8..11, their split partners
 // 4 indices (8 rows) further.
-template <std::uint32_t CT, std::uint32_t TILE_UNITS>
+// ROUND_BF16: the sum is also rounded to the nearest BF16 (halves away from zero), for sums that are packed into a
+// BF16 buffer next: the packer cuts FP32 to BF16 toward zero, which costs 0.28 % of gain on its own.
+template <std::uint32_t CT, std::uint32_t TILE_UNITS, bool ROUND_BF16>
 inline void hifi_mm_merge_fn() {
 #pragma GCC unroll 34
     for (std::uint32_t t = 0; t < CT; t++) {
@@ -329,7 +331,32 @@ inline void hifi_mm_merge_fn() {
             const int u = static_cast<int>(TILE_UNITS * t + 8 * (i >> 2) + (i & 3));
             sfpi::vFloat main_acc = sfpi::dst_reg[u];
             sfpi::vFloat split_acc = sfpi::dst_reg[u + 4];
-            sfpi::dst_reg[u] = main_acc + split_acc;
+            main_acc = main_acc + split_acc;
+            if constexpr (ROUND_BF16) {
+                sfpi::vUInt bits = sfpi::as<sfpi::vUInt>(main_acc);
+                bits = bits + 0x8000;
+                bits = bits >> 16;
+                bits = bits << 16;
+                main_acc = sfpi::as<sfpi::vFloat>(bits);
+            }
+            sfpi::dst_reg[u] = main_acc;
+        }
+    }
+}
+
+// The rows of output tiles in a plain layout (no split partners) rounded to the nearest BF16 in place.
+template <std::uint32_t CT, std::uint32_t TILE_UNITS>
+inline void hifi_mm_round_fn() {
+#pragma GCC unroll 34
+    for (std::uint32_t t = 0; t < CT; t++) {
+#pragma GCC unroll 8
+        for (std::uint32_t i = 0; i < 8; i++) {
+            const int u = static_cast<int>(TILE_UNITS * t + 8 * (i >> 2) + (i & 3));
+            sfpi::vUInt bits = sfpi::as<sfpi::vUInt>(sfpi::vFloat(sfpi::dst_reg[u]));
+            bits = bits + 0x8000;
+            bits = bits >> 16;
+            bits = bits << 16;
+            sfpi::dst_reg[u] = sfpi::as<sfpi::vFloat>(bits);
         }
     }
 }
@@ -448,11 +475,20 @@ ALWI void hifi_mm_block(
 // hifi_mm_merge_init once per kernel, after hifi_mm_block_init (it resets the address counters).
 ALWI void hifi_mm_merge_init() { MATH((_llk_math_eltwise_unary_sfpu_init_<SfpuType::unused>())); }
 
-template <std::uint32_t ct_dim, CustomMmDestLayout layout>
+template <std::uint32_t ct_dim, CustomMmDestLayout layout, bool round_bf16 = false>
 ALWI void hifi_mm_merge() {
     static_assert(custom_mm_split_acc(layout), "hifi_mm_merge: only the SplitAcc layouts have partials to merge");
     MATH((_llk_math_eltwise_unary_sfpu_params_(
-        hy4fid::hifi_mm_merge_fn<ct_dim, custom_mm_tile_rows(layout) / 2>, 0, VectorMode::RC_custom)));
+        hy4fid::hifi_mm_merge_fn<ct_dim, custom_mm_tile_rows(layout) / 2, round_bf16>, 0, VectorMode::RC_custom)));
+}
+
+// `ct_dim` tiles of up to 8 rows from DEST tile 0, spaced `tile_rows` DEST rows apart (64: the standard tile slot),
+// rounded to the nearest BF16 in place: before a pack into a BF16 buffer (the packer cuts toward zero). After
+// hifi_mm_merge_init.
+template <std::uint32_t ct_dim, std::uint32_t tile_rows = 64>
+ALWI void hifi_mm_round_bf16() {
+    MATH((_llk_math_eltwise_unary_sfpu_params_(
+        hy4fid::hifi_mm_round_fn<ct_dim, tile_rows / 2>, 0, VectorMode::RC_custom)));
 }
 
 // 16 token rows: in0 and out are [16, 32] tiles, layout Dense or Default. Otherwise as hifi_mm_block_init / _block

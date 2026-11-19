@@ -164,3 +164,47 @@ def test_rows16(device, shape, fidelity, layout):
 @pytest.mark.parametrize("fidelity", ["lofi", "hifi4"])
 def test_rows16_column_major(device, fidelity):
     run_exact(device, f"rows 16 column-major {fidelity}", 6, 4, rows=16, fidelity=fidelity, column_major=True)
+
+
+@pytest.mark.parametrize("fidelity", ["lofi", "p02", "hifi4"])
+@pytest.mark.parametrize(
+    "shape",
+    [("default_split_exact", 4, 2, 2, 3, False), ("default_split_exact", 4, 4, 2, 1, False), ("dense_split_exact", 2, 8, 2, 2, True), ("dense_split_exact", 2, 4, 2, 1, True)],
+)
+def test_exact_merge_sync_half(device, shape, fidelity):
+    """hifi_mm_merge with DEST in SyncHalf, the shapes of fused/moe: gate|up (Default layout, 2 tiles) and down
+    (column-major; 4 Default or 8 Dense tiles fill the half)."""
+    layout, kt, ct, kb, reps, column_major = shape
+    kb = kt if column_major else kb
+    run_exact(
+        device, f"merge half {shape} {fidelity}", kt, ct, fidelity=fidelity, kb=kb, layout=layout, reps=reps,
+        column_major=column_major, full_sync=False,
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize("layout", ["default_split_exact", "dense_split_exact"])
+def test_merge_round_bf16(device, layout):
+    """hifi_mm_merge<.., round_bf16 = true>: every sum is the exact sum rounded to the nearest BF16 (halves away
+    from zero)."""
+    kt, ct = 6, 3
+    passes, step = FID["hifi4"]
+    op = LAB.Lab(device, kt, ct, passes=passes, step=step, layout=layout, kb=2, round_bf16=True, full_sync=False)
+    x, w = exact_case(kt, ct, 8, seed=5)  # sums are multiples of 1/16 up to about 30: many need more than 8 bits
+    try:
+        op.set_w(w)
+        op.set_x(x)
+        op()
+        if LAB.MOCK:
+            return
+        out = op.read()
+    finally:
+        op.close()
+    exact = (x.double() @ LAB.stored(w, "bfp8").double()).float()
+    bits = exact.view(torch.int32)
+    want = ((bits + 0x8000) & ~0xFFFF).view(torch.float32)
+    bad = (out != want).sum().item()
+    logger.info(
+        f"HY4_MK9 exact merge with BF16 rounding {layout}: {bad} of {out.numel()} sums differ from round(exact); "
+        f"{int((want != exact).sum())} sums are changed by the rounding"
+    )
+    assert bad == 0

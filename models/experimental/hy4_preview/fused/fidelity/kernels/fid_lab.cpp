@@ -16,6 +16,7 @@
 //          LAB_REF           the tree's custom_mm instead of hifi_mm (passes must be 1)
 //          LAB_ROWS16        [16, 32] row tiles through hifi_mm16 (layout Dense or Default)
 //          LAB_MERGE         SplitAcc layouts: hifi_mm_merge (exact, SFPU) instead of the last block's finalize
+//          LAB_ROUND         with LAB_MERGE: the merged sums rounded to BF16 (hifi_mm_merge<.., true>)
 
 #include <cstdint>
 
@@ -100,7 +101,11 @@ void kernel_main() {
 #endif
         }
 #ifdef LAB_MERGE
+#ifdef LAB_ROUND
+        hifi_mm_merge<ct, layout, true>();
+#else
         hifi_mm_merge<ct, layout>();
+#endif
 #endif
         tile_regs_commit();
         tile_regs_wait();
