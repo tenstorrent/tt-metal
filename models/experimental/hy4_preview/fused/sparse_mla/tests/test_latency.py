@@ -116,3 +116,24 @@ def test_read_rate(device):
             f"{us:8.1f} us, program with empty lists {floor:6.1f} us -> {rate / 1e6:6.2f} M rows/s = "
             f"{rate * cfg.row_stride / 1e9:6.2f} GB/s of DRAM pages ({rate * cfg.row_bytes / 1e9:6.2f} GB/s of row bytes)"
         )
+
+
+@trace_device
+def test_append_latency(device):
+    """The single-row append of 8 users (all 8 positions owned by this chip: the worst case for one chip)."""
+    cfg = lo.SparseMlaConfig(rows_per_slot=ROWS_PER_SLOT, num_layers=1)
+    op = SparseMla(cfg, device)
+    kv, _ = _storage(device, cfg)
+    chip = 9
+    gen = torch.Generator().manual_seed(2)
+    rows = hs.pack_rows(
+        device, torch.randn(cfg.users, 1, 1, cfg.latent, generator=gen), torch.randn(cfg.users, 1, 1, cfg.rope, generator=gen)
+    )
+    positions = [(100 + 3 * u) * 4096 + chip * 128 + 5 * u for u in range(cfg.users)]
+    pos = hs.to_dev(torch.tensor(positions, dtype=torch.int32).reshape(1, 1, 1, -1), device, ttnn.uint32)
+    program = op.append_program(kv, rows, pos, 0, chip)
+    if hs.MOCK:
+        ttnn.experimental.prepare_generic_op([rows, pos, kv], program)
+        return
+    us = replay_us(device, lambda: ttnn.generic_op([rows, pos, kv], program))
+    logger.info(f"HY4_MK3 latency append: 8 packed rows written by one chip: {us:6.1f} us per program (traced)")
