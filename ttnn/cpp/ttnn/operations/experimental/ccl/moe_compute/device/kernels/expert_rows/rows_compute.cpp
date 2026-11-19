@@ -19,9 +19,7 @@
 #include "../moe_activation.h"
 #include "expert_rows_common.h"
 #if MOE_W2_GGUF
-#include "api/compute/experimental/dest_srca_mm.h"
-#include "api/compute/experimental/gguf_decode.h"
-#include "experimental/ckernel_gguf_page.h"
+#include "ttnn/operations/matmul/device/kernels/gguf/gguf_decode_pipeline.hpp"
 #endif
 
 namespace {
@@ -413,70 +411,33 @@ FORCE_INLINE void down_row_tiles(uint32_t job_row_tiles, const CoreGroups& group
 
 #if MOE_W2_GGUF
 // Down projection of a job of one row tile with W2 as GGUF records (MOE_W2_GGUF_FMT): each output tile in turn over
-// every intermediate column in order, its weight tiles decoded on the math thread's SFPU from the decoder's pages in
-// cb_gguf_pages (rows_reader.cpp) and fed from DEST to the matmul (dest_srca_mm). DEST, full sync, FP32: tile 0 the
-// output tile's sum; per K tile the decoded tile, its page and the decoder's scratch in tiles 1-3 or 4-6, alternating,
-// the next K tile's page copied into the other set before the matmul of this one.
+// every intermediate column in order, its weight tiles decoded by the pack thread beside the math thread's matmul from
+// the decoder's pages in cb_gguf_pages (rows_reader.cpp), as the GGUF matmul does (gguf_decode_pipeline.hpp). DEST,
+// full sync, FP32: tile 0 the output tile's sum, the decode's two sets above it. The reader does every codebook lookup.
 namespace gguf_w2 {
 constexpr uint32_t fmt = MOE_W2_GGUF_FMT;
 constexpr auto L = ckernel::gguf::page_layout<static_cast<ckernel::gguf::Format>(fmt)>();
 constexpr uint32_t cb_pages_id = get_named_compile_time_arg_val("cb_gguf_pages");
-static_assert(!ckernel::gguf::bfp_codes<fmt>, "block-float codes formats place their codes elsewhere in DEST");
 static_assert(intermediate_tiles % L.group_tiles == 0, "the intermediate size is whole K groups");
 static_assert(!weight_stationary, "W2 as GGUF records takes jobs of one row tile");
-constexpr uint32_t sum = 0;
-FORCE_INLINE constexpr uint32_t out_of(uint32_t set) { return set ? 4 : 1; }
-FORCE_INLINE constexpr uint32_t page_of(uint32_t set) { return out_of(set) + 1; }
+using Lookups = gguf_pipeline::CodebookLookups<fmt, gguf_pipeline::LookupSplit{}, cb_pages_id>;
 
-// One output tile: DEST tile `sum` <- intermediate row tile . W2 column; consumes its K groups' pages.
-FORCE_INLINE void output_tile() {
-    CircularBuffer pages(cb_pages_id);
-    ckernel::gguf_zero_tile(sum);
-    pages.wait_front(1);
-    ckernel::dest_srca_mm_page_to_dest(cb_pages_id, 0, page_of(0));
-    uint32_t set = 0;
-    for (uint32_t kt = 0; kt < intermediate_tiles; ++kt) {
-        const uint32_t out = out_of(set), t = kt % L.group_tiles;
-        if constexpr (ckernel::gguf::group_scales<fmt>) {
-            if (t == 0) {
-                // the group's params into both sets
-                ckernel::gguf_decode_group<fmt, ckernel::GgufDecodeThread::Math, int(out_of(1)) - int(out_of(0))>(
-                    out_of(0));
-            }
-        }
-        ckernel::gguf_decode_tile<fmt>(out, t);
-        ckernel::dest_srca_mm_unpack(cb_intermediate_id, kt);
-        if (kt + 1 < intermediate_tiles) {
-            // the page has been read into DEST and the unpacker has moved on: it goes once its K tiles are decoded
-            if ((kt + 1) % L.page_tiles == 0) {
-                pages.pop_front(1);
-                pages.wait_front(1);
-            }
-            ckernel::dest_srca_mm_page_to_dest(cb_pages_id, 0, page_of(set ^ 1));
-        }
-        ckernel::dest_srca_mm_math(out, sum);
-        set ^= 1;
-    }
-    pages.pop_front(1);
-}
-
-FORCE_INLINE void down_one_row_tile(const CoreGroups& groups, uint32_t output_tiles, PackTarget& pack_target) {
+FORCE_INLINE void down_one_row_tile(
+    const CoreGroups& groups, uint32_t output_tiles, PackTarget& pack_target, Lookups& lookups) {
     CircularBuffer cb_intermediate(cb_intermediate_id);
     CircularBuffer cb_rows(cb_rows_id);
     pack_target.select(false);
     cb_intermediate.wait_front(row_tiles * intermediate_tiles);
-    // The pack thread and the math thread share the SFPU (registers, constants, load macros). The pack thread's
-    // activation of the job before (kernel_main's step order) may still run: an empty DEST section, released once that
-    // SFPU work is done, before the decode's SFPU setup. The pack thread's next SFPU work, the next job's activation,
-    // waits for that job's gate/up tiles, which the math thread starts after this decode.
+    // The SFPU (registers, constants, load macros) is one for all threads. An empty DEST section, released once the
+    // pack thread's SFPU is done with the activation of the job before (kernel_main's step order), before the decoder's
+    // SFPU setup.
     tile_regs_acquire();
     tile_regs_commit();
     tile_regs_wait();
     PACK((TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU)));
     tile_regs_release();
     reconfig_full_operand_srca(cb_w_id, cb_pages_id);
-    ckernel::gguf_decode_init<fmt>();
-    ckernel::dest_srca_mm_init(cb_intermediate_id, cb_pages_id);
+    gguf_pipeline::decode_matmul_init<fmt>(cb_intermediate_id, cb_pages_id);
     uint32_t tile = 0;
     for (uint32_t output_group = 0; output_group < groups.output_groups; ++output_group) {
         const uint32_t width = groups.outputs().width(output_group);
@@ -484,10 +445,12 @@ FORCE_INLINE void down_one_row_tile(const CoreGroups& groups, uint32_t output_ti
         // the slot's tiles past the core's real output tiles are not written out (rows_writer.cpp)
         for (uint32_t j = 0; j < width && tile < output_tiles; ++j, ++tile) {
             tile_regs_acquire();
-            output_tile();
+            uint32_t in0_ready = 0;  // the intermediate is in cb_intermediate already
+            gguf_pipeline::decode_matmul<fmt, 32, intermediate_tiles, intermediate_tiles, 0>(
+                cb_pages_id, cb_intermediate_id, 0, intermediate_tiles, lookups, in0_ready);
             tile_regs_commit();
             tile_regs_wait();
-            pack_tile<true>(sum, cb_rows_id, j);
+            pack_tile<true>(0, cb_rows_id, j);
             tile_regs_release();
         }
         cb_rows.push_back(group_tiles);
@@ -514,10 +477,14 @@ FORCE_INLINE void gate_up_projection(
     }
 }
 
+#if MOE_W2_GGUF
+gguf_w2::Lookups gguf_lookups;
+#endif
+
 FORCE_INLINE void down_projection(
     uint32_t job, const CoreGroups& groups, WeightStream& weights, PackTarget& pack_target) {
 #if MOE_W2_GGUF
-    gguf_w2::down_one_row_tile(groups, groups.output_tiles, pack_target);
+    gguf_w2::down_one_row_tile(groups, groups.output_tiles, pack_target, gguf_lookups);
     return;
 #endif
     const uint32_t job_row_tiles = row_tiles_of_job(job);
@@ -553,6 +520,9 @@ void kernel_main() {
     reconfig_data_format_srcb(cb_x_id);
     reconfig_data_format_srca(cb_w_id);
     MATH((ckernel::zeroacc()));
+#if MOE_W2_GGUF
+    ckernel::gguf_decode_overlap_init();
+#endif
     WeightStream weights;
     PackTarget pack_target;
     // step s: the gate/up projection of job s, then the down projection of job s - 1, whose intermediate the writers

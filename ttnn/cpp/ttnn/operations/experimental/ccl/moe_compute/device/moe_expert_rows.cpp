@@ -330,20 +330,21 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
     }
 
     if (gguf.has_value()) {
-        const uint32_t page_bytes = gguf->page_bytes;
+        const uint32_t l1_page_bytes = gguf->l1_page_bytes;
         TT_FATAL(
-            page_bytes == 1024 || page_bytes == 2048 || page_bytes == 4096,
+            l1_page_bytes == 1024 || l1_page_bytes == 2048 || l1_page_bytes == 4096,
             "moe_compute expert rows: a GGUF decoder page of {} B",
-            page_bytes);
-        // UInt32 tiles of the page's size: 4 B per datum
+            l1_page_bytes);
+        // UInt32 tiles of the decoder page's size: 4 B per datum
         tt::tt_metal::TileDescriptor page_tile(32, 32, false);
-        if (page_bytes == 1024) {
+        if (l1_page_bytes == 1024) {
             page_tile = tt::tt_metal::TileDescriptor(16, 16, false);
-        } else if (page_bytes == 2048) {
+        } else if (l1_page_bytes == 2048) {
             page_tile = tt::tt_metal::TileDescriptor(16, 32, false);
         }
+        const uint32_t page_bytes = gguf->page_bytes;
         desc.cbs.push_back(tt::tt_metal::CBDescriptor{
-            .total_size = 2 * gguf->pages_per_record * page_bytes,
+            .total_size = gguf->ring_pages * page_bytes,
             .core_ranges = all_set,
             .format_descriptors = {{tt::tt_metal::CBFormatDescriptor{
                 .buffer_index = static_cast<uint8_t>(cb_gguf_pages),
@@ -352,7 +353,7 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
                 .tile = page_tile,
             }}},
         });
-        if (gguf->pages_per_record > 1) {
+        if (gguf_w2_staged(*gguf)) {
             const uint32_t stage_bytes = kGgufW2RecordSlots * gguf->record_stride;
             create_cb(desc, all_set, cb_gguf_stage, stage_bytes, tt::DataFormat::UInt32, stage_bytes);
         }
@@ -434,6 +435,10 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
         {"gguf_record_stride", gguf ? gguf->record_stride : 0u},
         {"gguf_k_groups", gguf ? gguf->k_groups : 0u},
         {"gguf_slice_bytes", gguf ? gguf->slice_bytes : 0u},
+        {"gguf_page_bytes", gguf ? gguf->page_bytes : 0u},
+        {"gguf_ring_pages", gguf ? gguf->ring_pages : 0u},
+        {"gguf_unit", gguf ? gguf->unit : 0u},
+        {"gguf_in_flight", gguf ? gguf->in_flight : 0u},
     };
     std::vector<uint32_t> reader_ct_pos;
     tt::tt_metal::TensorAccessorArgs(*tensor_args.expert_indices_tensor.buffer()).append_to(reader_ct_pos);

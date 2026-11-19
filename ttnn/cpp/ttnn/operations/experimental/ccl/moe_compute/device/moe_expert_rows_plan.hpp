@@ -223,9 +223,18 @@ struct GgufW2Layout {
     uint32_t record_stride = 0;     // record_bytes rounded up to kGgufW2RecordAlignment
     uint32_t k_groups = 0;          // records per N tile
     uint32_t pages_per_record = 0;  // decoder pages a record fills (group_tiles / page_tiles)
-    uint32_t page_bytes = 0;        // a decoder page in L1
+    uint32_t l1_page_bytes = 0;     // a decoder page in L1
+    uint32_t page_bytes = 0;        // a page of the reader's page CB (MXFP4: a codes part and the scale row)
+    uint32_t ring_pages = 0;        // pages of the reader's page CB
+    uint32_t unit = 1;              // one-page records per unit of reads
+    uint32_t in_flight = 1;         // units (one-page records) or records in flight from DRAM
     uint32_t slice_bytes = 0;       // per (layer, expert) in a bank
 };
+
+// Whether the reader stages each record (several pages, not MXFP4's paired pages).
+inline bool gguf_w2_staged(const GgufW2Layout& layout) {
+    return layout.pages_per_record > 1 && layout.dtype != tt::tt_metal::DataType::GGUF_MXFP4;
+}
 
 // Why the expert rows path cannot take W2 as GGUF records of `dtype`, or nullopt.
 std::optional<std::string> gguf_w2_refusal(
@@ -234,8 +243,7 @@ std::optional<std::string> gguf_w2_refusal(
 GgufW2Layout gguf_w2_layout(
     tt::tt_metal::DataType dtype, uint32_t hidden_tiles, uint32_t intermediate_tiles, uint32_t num_shards);
 
-// CB bytes per core of the GGUF W2 reader: two records of decoder pages, and the staging slots of a record of several
-// pages.
+// CB bytes per core of the GGUF W2 reader: its page CB, and the staging slots of a staged record.
 uint32_t gguf_w2_cb_bytes(const GgufW2Layout& layout);
 
 void create_cb(

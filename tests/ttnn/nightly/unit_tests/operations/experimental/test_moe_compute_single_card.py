@@ -167,24 +167,42 @@ def _xfail_on_short_wormhole_grid(mesh_device, num_combine_cores):
 @torch.no_grad()
 def _gguf_w2(dtype, num_layers, experts_per_device, N, hidden_size, seed=0):
     """W2 as GGUF blocks of `dtype` per (layer, expert): host GGUF tensors [N, hidden_size] ([K, N],
-    ttnn.experimental.from_gguf), and their dequantization as the golden's (L, E, N, hidden_size) W2. The blocks are random
-    with scale fields that keep the weights within about +-0.5, as create_torch_w2's are."""
+    ttnn.experimental.from_gguf), and their dequantization as the golden's (L, E, N, hidden_size) W2. Q6_K: random blocks with
+    scale fields that keep the weights within about +-0.5, as create_torch_w2's are; the other formats: the GGUF
+    tests' blocks (gguf_test_utils.blocks), their scales times a power of two where that keeps the weights' standard
+    deviation at most about 1, within the combine check's absolute tolerance."""
     gguf = pytest.importorskip("gguf")
     import numpy as np
 
-    assert dtype == ttnn.gguf_q6_k, f"no GGUF W2 generator for {dtype}"
-    qtype = gguf.GGMLQuantizationType.Q6_K
+    from tests.ttnn.unit_tests.tensor.gguf_test_utils import FP16_FIELDS, blocks as gguf_blocks, fmt as gguf_fmt
+    from tests.ttnn.unit_tests.tensor.gguf_test_utils import qtype as gguf_qtype
+
+    qtype = gguf_qtype(dtype)
     block_elems, block_bytes = gguf.GGML_QUANT_SIZES[qtype]
     rng = np.random.default_rng(seed)
     tensors, weights = [], []
-    for _ in range(num_layers * experts_per_device):
-        blocks = rng.integers(0, 256, size=(hidden_size * N // block_elems, block_bytes), dtype=np.uint8)
-        # Q6_K: ql[128], qh[64], int8 scales[16], fp16 d: |d * scale * q| <= 2^-9 * 8 * 32
-        blocks[:, 192:208] = rng.integers(-8, 9, size=(blocks.shape[0], 16), dtype=np.int8).view(np.uint8)
-        blocks[:, 208:210] = (
-            (rng.uniform(0.5, 1.0, size=(blocks.shape[0], 1)) * 2.0**-9).astype(np.float16).view(np.uint8)
-        )
-        blocks = blocks.reshape(hidden_size, -1)
+    for i in range(num_layers * experts_per_device):
+        if dtype == ttnn.gguf_q6_k:
+            blocks = rng.integers(0, 256, size=(hidden_size * N // block_elems, block_bytes), dtype=np.uint8)
+            # Q6_K: ql[128], qh[64], int8 scales[16], fp16 d: |d * scale * q| <= 2^-9 * 8 * 32
+            blocks[:, 192:208] = rng.integers(-8, 9, size=(blocks.shape[0], 16), dtype=np.int8).view(np.uint8)
+            blocks[:, 208:210] = (
+                (rng.uniform(0.5, 1.0, size=(blocks.shape[0], 1)) * 2.0**-9).astype(np.float16).view(np.uint8)
+            )
+            blocks = blocks.reshape(hidden_size, -1)
+        else:
+            blocks = gguf_blocks(dtype, N, hidden_size, seed=seed + i)
+            shift = int(np.ceil(np.log2(gguf.quants.dequantize(blocks, qtype).std())))
+            name = gguf_fmt(dtype)
+            if shift > 0 and (name == "NVFP4" or name in FP16_FIELDS):
+                flat = blocks.reshape(-1, block_bytes).copy()
+                if name == "NVFP4":  # four UE4M3 scales, exponent in bits 3..6 (5..8 in gguf_test_utils.blocks)
+                    flat[:, :4] -= np.uint8(shift << 3)
+                else:
+                    for offset in FP16_FIELDS[name]:
+                        field = flat[:, offset : offset + 2].copy().view(np.float16) * np.float16(2.0**-shift)
+                        flat[:, offset : offset + 2] = field.astype(np.float16).view(np.uint8)
+                blocks = flat.reshape(blocks.shape)
         tensors.append(ttnn.experimental.from_gguf(blocks, (N, hidden_size), dtype))
         values = gguf.quants.dequantize(blocks, qtype).reshape(hidden_size, N).T
         weights.append(torch.from_numpy(np.ascontiguousarray(values)))
@@ -1352,6 +1370,41 @@ def test_moe_compute_single_card_gguf_w2(mesh_device, mesh_shape, experts_per_de
         op_cluster_axis=0,
         fp32_dest_acc_en=True,
         w2_gguf_dtype=ttnn.gguf_q6_k,
+    )
+
+
+# The GGUF formats W2 may take besides Q6_K: all but TQ2_0 (a decode matmul of its own)
+_GGUF_W2_OTHER_DTYPES = [d for d in ttnn.GGUF_DTYPES if d not in (ttnn.gguf_q6_k, ttnn.gguf_tq2_0)]
+
+
+@pytest.mark.parametrize(
+    "device_params",
+    [{"dispatch_core_axis": ttnn.DispatchCoreAxis.ROW, "trace_region_size": 500000}],
+    indirect=True,
+)
+@pytest.mark.parametrize("w2_gguf_dtype", _GGUF_W2_OTHER_DTYPES, ids=lambda d: d.name.removeprefix("GGUF_"))
+@pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
+def test_moe_compute_single_card_gguf_w2_formats(mesh_device, mesh_shape, w2_gguf_dtype):
+    """W2 as GGUF records of each other format, as test_moe_compute_single_card_gguf_w2 at E=16, T=1, N=512."""
+    if mesh_device.arch() != ttnn.device.Arch.BLACKHOLE:
+        pytest.skip("W2 as GGUF records runs on Blackhole")
+    _run_moe_compute_single_card_test(
+        mesh_device=mesh_device,
+        mesh_shape=mesh_shape,
+        experts_per_device=16,
+        tokens_per_device=1,
+        selected_experts_k=8,
+        N=512,
+        hidden_size=2048,
+        output_height_shard_dim=4,
+        output_width_shard_dim=auto_output_width_shard_dim(2048),
+        dtype=ttnn.bfloat16,
+        activation_type=MoEActivationFunction.SILU,
+        has_bias=False,
+        compute_only=False,
+        op_cluster_axis=0,
+        fp32_dest_acc_en=True,
+        w2_gguf_dtype=w2_gguf_dtype,
     )
 
 
