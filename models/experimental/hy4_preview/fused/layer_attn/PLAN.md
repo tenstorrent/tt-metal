@@ -1,0 +1,291 @@
+# The attention half of a decoder layer on the 8x4 mesh: plan
+
+State of this file: written before any kernel of this piece exists (2026-11-19). Figures marked (mock) come from the
+mock Galaxy (log mk8a_probe_mock), (piece) from the pieces' own board logs (DESIGN.md sections 8 to 17), (A) are
+arithmetic, (E) estimates. Nothing here is measured on these programs yet; what is measured goes into section 12.
+
+## 1. What is computed, and the two decisions that differ from DESIGN.md section 2
+For the 8 token rows of a step (8 users, one row each), shared-indexer layer first:
+
+    root, site cores       iHC pass (post of the sublayer before + pre) and the input RMSNorm on the same cores
+                           (IhcSite.program(norm_out=...), as the MLP half): x [8, 6144] BF16, NORMALISED
+    X1                     root sender -> the pre hub's x buffer on all 32 chips (layer_common broadcast)
+    every chip, pre        fused/projections pre units: q_a's 2 tiles + the lane sums of their squares, the chip's
+                           pool tile (kv_a column), the gate of its 2 heads (stays on the chip for the post stage)
+    Xa                     three small sender ops per chip, all-gather: q_a tiles -> the query hub's x buffer, the
+                           statistic tile -> the query hub's lane landing, the pool tile -> the append core
+    owner chips            finish the latent row (kv norm, RoPE, FP8 pack) and write it at the user's position
+    every chip, query      lane sums of the 32 chips added (FP32, SFPU) -> parameter page; query units: q_b, RoPE,
+                           absorption of its 2 heads -> [2 heads, 8 users, 576] BF16
+    X3                     one sender op per chip, all-to-all: the 18.4 KB land on the landing core of its head group
+                           (4 chips per group) on every chip
+    every chip, attention  fused/sparse_mla: each attention core assembles its query page from the landing (users <->
+                           heads), rows by id from DRAM, 64 heads x 8 users -> partial (O, max, sum) per (user, group)
+    X4                     column stage: the partials of head group g go to the chip of mesh row g in the same column
+                           (7 unicast ops), merged there as they arrive; row stage: the 4 chips of a row exchange the
+                           column results (1 multicast op); sink + division; ctx of heads 2c, 2c + 1 stays on chip c
+    every chip, post       fused/projections post units: kv_b value side, gate, o_proj partial of all 6144 outputs
+    X5                     layer_common reduce (two stages) -> F on the root's site cores
+
+Decisions:
+1. **The norm is applied on the root, x travels normalised, no scalars travel.** DESIGN.md section 2 defers the norm
+   (gamma folded into the weights, 1 / RMS as 8 scalars beside x). The MLP half already built and proved the other
+   form on the board (`norm_out`: bit-equal to the fp32 model, log mk8b_norm_board), it costs one BF16 rounding of x
+   either way, and it removes the scalar hand-over into three parameter pages. The projections take it without a
+   change: `layout.layer_weights(attention, gamma_in=None)` and scale = 1. Deferred form later: one 64-byte op.
+2. **Two programs under one trace**, P1 = [site, X1, pre, Xa, append, query, X3 send] and P2 = [query assembly,
+   attention, X4, post, X5] (section 3 says why not one and why not three).
+
+## 2. Why two programs
+Core demand per chip if nothing is shared: attention 80 (72 working, as 4 rectangles), pre 10 (13 on a full layer),
+query 14, post 20 (4 value units and 16 o_proj units at 12 tile columns each; 52 at 4 columns), 3 hubs, 8 merge
+cores, sender, 4 reduce cores on the heads: 140, and 16 to 24 more on the root. 120 exist.
+- **One program** needs the projection units of the three groups (and on the root the site) to run one after the
+  other on the same cores. The kernel-config limit does not forbid it: binaries are small (mock build, text + data:
+  a projection unit core 5.5 KB for its three kernels, an attention core 21.4 KB for five, the sender 8.7 KB; the
+  limit is 69 KiB per core). What forbids it today is that a core runs one kernel source per processor per program
+  and the unit kernels take their shape from compile-time arguments: a unit chain is a rewrite of
+  fused/projections' three kernels (not ours), and on the root also of the site's.
+- **Three programs** (pre | query | attention + post) would need no change at all in fused/projections (two
+  ProjPrograms in one program collide on circular buffer ids 0, 1, 2, 5, 6, 16, 17), at one more launch.
+- **Two programs**: P1 has room for pre and query side by side (50 cores used), P2 for attention and post (116).
+  The price is one launch and one hand-over through persistent L1. The launch of P2 is not all on the critical path:
+  it runs while X3 is in transit (E: X3 8 to 12 us; launch floors measured: 4.4 to 5.9 us for the site alone, 8.8 us
+  for the attention program, 12.4 us for the MoE's 115 cores as rectangles, 14 to 22 us for the projection programs
+  with their units scattered next to the DRAM banks). Units are placed in rectangles here, which is what took the
+  MoE from 53.8 to 12.4 us.
+Expected cost of the split against one program: 0 to 6 us (E). The MLP half follows as a third program.
+What P1 needs from outside fused/projections to hold two ProjPrograms: its circular-buffer ids moved for one of
+them, its multicast rectangle and whole-grid buffers restricted to the group's own cores, its hub buffers at given
+addresses. Done here by rewriting the descriptor it returns (section 10 lists it as a request).
+
+## 3. Cores (logical; worker grid 12 x 10 (mock))
+P1, every chip (the root adds the site):
+| cores | role |
+|---|---|
+| (0..3, 0..3) | pre rectangle: 10 units (13 on a full layer) and the pre hub (3, 3) |
+| (7..10, 0..3) | query rectangle: 14 units and the query hub (10, 3); the hub core's compute processors add the lane sums |
+| (11, 0) | append core: the pool landing, the latent row's finishing, the DRAM write |
+| (6, 8) | sender (the collective's sender kernel): X1 (root), Xa x 3, X3 |
+| root: (5..6, 0..7) | iHC site, 16 cores, as in the MLP half |
+
+P2, every chip (the root is like the other heads; its site cores only receive F):
+| cores | role |
+|---|---|
+| (0, 0..7), (7, 0..7) | sparse_mla reader / converter columns (8 working) |
+| (1..4, 0..7), (8..11, 0..7) | sparse_mla attention cores: (S-block b, head group g) |
+| (5, 0..7) | merge core of user u = row; also the landing core of query group g = row, of the column stage's source row = row and of the row stage's source column = row (0..3); its second data-movement processor relays arrivals |
+| (0..11, 8..9) | post rectangle: (0..4, 8..9) and (7..11, 8..9) the 20 units, (5, 8) the post hub |
+| (6, 8) | sender; its second data-movement processor is the X4 coordinator |
+| (6, 4..7) | reduce cores on the heads |
+| (5, 9), (6, 0..3), (6, 9) | free (4 + 2) |
+
+## 4. L1 (1,427,520 B per core (mock)). What has to give
+A circular buffer costs L1 on its own cores only; a persistent L1 tensor costs its bytes of address space on EVERY core
+of every chip (the allocator runs all cores in step). Added up as the pieces are today:
+| | B |
+|---|---|
+| sparse_mla attention core, circular buffers (mock) | 1,145,216 |
+| transport as the MLP half has it (staging, two landings; without the hub's x) | 393,280 |
+| projections' hub buffers, three programs (mock: pre 113,024) | about 280,000 |
+| iHC site, 16 cores (MLP half: 702,720 - 393,280 - 215,168) | 94,272 |
+| X3 landing 589,824; X4 column staging 487,424 and landing 487,424, row 69,632 + 208,896 | 1,843,200 |
+which is 2.6 times the core. Three things give, none of them an attention buffer's size:
+1. **The declaration order of sparse_mla's buffers.** The K buffer is declared over readers and attention cores
+   after the readers' own 406,720 B, so it starts above them on the attention cores too: a hole. K first:
+   1,145,216 -> 738,496 B on an attention core (A), 701,632 unchanged on a reader. No kernel changes.
+2. **One arena.** Every persistent buffer of this half that is not a piece's fixed state is a range of ONE L1 tensor
+   over the whole grid; each core uses its copy for its own role (staging on the sender, landings on the landing
+   cores, hub buffers on the hubs), and circular buffers that must sit at a known address are laid over it. The
+   address space taken is the largest role, not the sum.
+3. **X4's column stage is pulled, and landings are spread.** An attention core packs its final partial at a fixed
+   arena address of its own (8,704 B); the coordinator pulls the 8 partials of one destination group into one of two
+   staging slots (2 x 69,632 B instead of 7), makes the op ready, and reuses a slot only after the sender has said
+   that op is served. That needs ONE addition to the collective's sender: a "served" word (section 6). Each source
+   lands on its own landing core (one slot of 69,632 B there) instead of 7 slots on one core.
+Arena by role (A): sender (6, 8) 139,264 + 69,632 (row) + 98,304 (X5 or a head's row sum) = 307,200; reduce core
+294,912; merge core 69,632 (column slot) + 73,728 (query group) + 69,632 (row slot, 4 of them) + 8,704 + 10,240 =
+231,936; pre hub 112,128; root sender in P1 119,296; attention core 8,704. Arena 307,200 B.
+Budget on the tightest core (attention): 738,496 + 307,200 + 94,272 (site) + about 8,000 (words, global semaphores,
+parameter and status pages) = 1,147,968 of 1,427,520 B: 279 KB free (A; the real figure comes from the mock compile
+of P2 and goes into section 12).
+Fallback if the served word is refused: 7 static column slots (arena 655,360) do not fit by 68,608 B; a 24-core
+site (-28 KB) with a second sender core for the east / west links (-70 KB) would, or sparse_mla's 24 receive slots
+compacted to the 7 that can ever be due on a core (-148 KB).
+Not used: the allocator's HYBRID mode (per-core L1 tensors, `TT_METAL_ALLOCATOR_MODE_HYBRID`,
+tt_metal/impl/program/program.cpp:2601): it would do the same without an arena, but it is a device-open mode nobody
+here has run on the board.
+
+## 5. Cross-chip steps as `Sender` ops (16 ops and 12 routes per chip; fabric payload 12,352 B (mock, the prefill
+stack's setting))
+| step | program | ops per chip | payload | routes | lands on | counter |
+|---|---|---|---|---|---|---|
+| X1 | P1 | root: 1 (transport's op 0) | 98,304 | 4 multicast branches | pre hub x buffer | W_X on the pre hub |
+| Xa q_a | P1 | 1 | 1,024 | the same 4 | query hub x buffer, tiles 2c, 2c + 1 | A_QA on the query hub (32) |
+| Xa stat | P1 | 1 | 1,024 (FP32 tile) | the same 4 | query hub lane landing, slot c | A_LANES (32) |
+| Xa pool | P1 | 1 on chips 0..17 (0..22 full) | 512 | the same 4 | append core, tile c | A_POOL (18) |
+| X3 | P1 | 1 | 18,432 | the same 4 | merge core (5, c // 4), slot c % 4 | A_QARR there (4) |
+| X4 column | P2 | 7 | 69,632 each | 7 unicasts in the column | merge core (5, source row), one slot | A_COLARR there (1) |
+| X4 row | P2 | 1 | 69,632 | east and west branches | merge core (5, source column), one slot | A_ROWARR there (1) |
+| X5 | P2 | 4 (transport's ops 0..3) | 24,576 each | 1 unicast (to the head, or to the root) | reduce cores | W_S1 / W_S2 |
+P1: at most 5 ops (root 6) on 4 routes. P2: 12 ops on at most 10 routes (7 column unicasts, 2 row branches, 1 to
+the head; a head's route to the root is one of its column unicasts). Every route is of a kind already run on the
+board: the four mesh branches (transport broadcast, top-k merge), a unicast to any chip, the east and west row
+branches alone (the first two of the four). Link 0 only.
+
+X3 in bytes (A): a chip injects 4 x 18,432 B (2.2 us at the 33 KB/us the transport's broadcast measured from one
+sender core); a row link carries 16 chips' payloads, 295 KB per direction (7.4 us at 40 KB/us). Estimate 8 to 12 us.
+X4 column in bytes: 487 KB out and in per chip, on its column ring only; a ring link carries about 557 KB per
+direction (14 us), the sender core is the other bound (487 KB at 33 KB/us = 15 us). Row stage 139 KB injected (4 us).
+
+**X4 whose L1 fits** (the merges piece asked for 310 KB on every core next to 1.26 MB):
+- attention core (u, g): its final partial is packed into `cb_final_ms | cb_final_o` laid over the arena: [max, sum
+  tile | 16 O tiles] = 8,704 B at one address on all 64 cores. Then one count: group g == own mesh row: A_LOCAL on
+  merge core u; else C_GROUP[g] on the sender core.
+- coordinator (sender core, second processor, NOC1): for the 7 destination groups in order: wait C_GROUP[g] == 8,
+  wait for the slot's previous op in the served word, pull the 8 partials (8 NoC reads) into staging slot k % 2, add
+  the op's ready bit. Later it does the same for the row op (C_ROW == 8, written by the merge cores).
+- merge core u (NCRISC: new kernel on layer_common's words; TRISCs: the merges piece's chain of `sdpa_tail`, proven
+  on one chip, with the wait for a whole landing replaced by a wait per partial): pulls the local partial; pulls the
+  partial of user u from landing core (5, r) whenever bit r of A_COLMASK appears and merges it in ARRIVAL order (the
+  merge is a commutative sum up to rounding; nothing has to be bit-equal across chips here), so the chain of 7
+  merges runs under the column stage's transit instead of after it; hands the result to the sender's row staging
+  and counts C_ROW; pulls the 3 row partials as A_ROWMASK shows them; sink and division; writes the rows of the
+  chip's 2 heads into the post hub's x buffer (64 writes of 32 B) and counts A_CTX there.
+- relay (merge core, BRISC): turns an arrival counter of its own core (which only the landing core can poll) into
+  a go for the consumers: A_QARR == 4 -> A_QGO on the 8 attention cores of its group; A_COLARR -> bit in A_COLMASK
+  of the 8 merge cores; A_ROWARR -> bit in A_ROWMASK.
+- nothing of the merges piece's own sender (`lse_sender.cpp`), sites or parities is used.
+
+X3's users <-> heads transposition: a query unit packs [8 users, 32] tiles per head; an attention core needs
+[8 heads, 32] tiles per user. The landing keeps the senders' layout ([head][tile][face][user] in 32-byte pieces);
+attention core (b, g) reads the 288 pieces of each page it needs straight into its query buffer (stateful
+one-packet NoC reads from the group's landing core; E: 10 to 20 us per page on one processor, half with the K
+receiver's processor taking 9 of the 18 tiles while it waits for rows). A page is one user; a core needs one page
+unless a user has more than 128 selected rows on the chip. This is the stage most worth a better idea (an untilize
+on the query side and a tilize on the attention side would make it 4 reads per page).
+
+## 6. The one addition to the collective's sender
+`collective_sender.cpp`, off unless asked for: first argument bit 30 set -> one more head argument, the address of
+a persistent word on the sender core; after an op is served (all its packets handed to the routers and its NoC
+writes acknowledged) the sender adds bit `1 << op` to it by an atomic on itself. Nothing else changes; a table
+without the bit runs the code it runs today. To be proven with the transport's own 2-chip rungs before P2 uses it.
+
+## 7. Hand-overs inside a chip (persistent words; no program semaphores of ours)
+Transport words as in the MLP half (W_X, W_S1, W_S2, W_GATHER, W_READY, W_STATUS, stamps). A second word tensor of
+this piece, 32 uint32 on every core, host-zeroed: A_QA, A_LANES, A_POOL, A_QARR, A_QGO, A_COLARR, A_COLMASK,
+A_ROWARR, A_ROWMASK, A_LOCAL, A_CTX, C_GROUP[8], C_ROW, A_SERVED, A_STATUS, stamps. A count is taken off by an atomic
+of the waiting core on itself, never cleared. The pieces keep their own: projections' go words and meta-page
+counters, sparse_mla's 6 global semaphores, the site's 3 program semaphores (root, P1), 2 per fabric direction on
+the sender (allocated by `ttnn.setup_routing_plane_connection`).
+P1 -> P2 through persistent L1 only: the gate tiles in the pre hub's out buffer (arena, a core with no P2 role in
+that range), the query landings and A_QARR, the appended row in DRAM, the selection table (DRAM; host-written on a
+shared layer in this build, kept from the last full layer later).
+
+## 8. Wait graph across chips, and why it has no cycle
+Nodes are (chip, role); A <- B: A waits for something only B produces. c ranges over all chips.
+
+    P1  root.site           <- nothing (its own exchanges: the site's graph, board-proven)
+        root.sender(X1)     <- root.site
+        c.pre hub           <- root.sender (W_X)
+        c.pre units         <- c.pre hub (go word)
+        c.pre hub (feed Xa) <- c.pre units (units-done count)
+        c.sender(Xa)        <- c.pre hub (ready bits)
+        c.query hub         <- every sender(Xa) (A_QA, A_LANES = 32), its own lane-sum compute
+        c.append            <- senders(Xa) of chips 0..17 (A_POOL)
+        c.query units       <- c.query hub
+        c.query hub (feed)  <- c.query units
+        c.sender(X3)        <- c.query hub
+        (the root's sender serves X1, Xa and X3 in the order they become ready; it waits for nothing else)
+    P2  c.readers           <- nothing (selection table and rows are in DRAM before the step)
+        c.relay(g)          <- the 4 senders(X3) of group g (A_QARR), of P1
+        c.attention(b, g)   <- c.relay(g) (A_QGO), c.readers (K chunks), each other (in-chip merge tree: the piece's graph)
+        c.coordinator       <- c.attention (C_GROUP), c.sender (served word), c.merge (C_ROW)
+        c.sender(column)    <- c.coordinator
+        c.relay(column r)   <- sender(column) of the chip in mesh row r of c's column
+        c.merge(u)          <- c.attention(u, own row) (A_LOCAL), c.relays (A_COLMASK, A_ROWMASK)
+        c.sender(row)       <- c.coordinator <- c.merge (column chain done)
+        c.relay(row c')     <- sender(row) of the chip in column c' of c's row
+        c.post hub          <- c.merge (A_CTX = 8)
+        c.post units        <- c.post hub;   c.post hub (feed) <- c.post units
+        X5: the transport's graph (layer_common/transport.py): senders of chips that are not heads <- post hub;
+            stage 1 of a head <- its row; senders of the heads <- stage 1; stage 2 on the root <- every head
+Rank: site 0, X1 1, pre hubs 2, pre units 3, Xa feeds 4, Xa sends 5, query hubs and append 6, query units 7, X3
+feeds 8, X3 sends 9 | relays(query) 10, attention 11, coordinators (column part) 12, column sends 13, column
+relays 14, merges (column part) 15, coordinators (row part) 16, row sends 17, row relays 18, merges (row part,
+final) 19, post hubs 20, post units 21, X5 feeds 22 and on as in the transport. A role that appears twice
+(coordinator, merge, sender) waits at its later rank only for earlier ranks, and its first part never waits for its
+second. Every edge points to a lower rank: no cycle. Across the programs: P2 waits for P1 only through A_QARR, which
+P1's senders count whether or not the receiving chip has started P2 (a fabric packet is an L1 write on arrival).
+Between steps: the root starts step n + 1 (its P1) only after its P2 of step n ended, which needs F, which needs
+every chip's partial, which needs every chip's merges, which need every column and row payload of step n to have
+landed and been read. X1 of step n + 1 reaches a chip after that, so no landing of step n is still being read when
+step n + 1 writes it, and one buffer per landing is enough (the argument of the MLP half). The pre hub's x buffer and
+the query landings of step n are read in P1 and early P2 of step n only.
+One exception to watch: a chip may still be in P2 of step n (its sender closing) when x of step n + 1 lands in its
+pre hub's buffer: nothing in P2 reads that buffer or W_X.
+
+## 9. Bounds
+Every wait on a word is bounded: HY4L_WAIT_LIMIT polls (30 M, about 0.3 s) in our kernels, HY4_COLLECTIVE_WAIT_LIMIT
+in the sender, HY4_SPIN_LIMIT in the projections, WAIT_SPINS / POLL_SPINS in sparse_mla. A wait that runs out writes
+a code into the core's status word and the kernel carries on with what it has, so both programs end; the tests read
+every status (transport, this piece's words, the projections' status pages, sparse_mla's status pages) and stop at
+the first one, and `reset()` zeroes the words with the mesh idle. Not bounded, as in the MLP half: the fabric's own
+open / close handshakes, and circular-buffer waits between the processors of one core.
+Operation timeout 15 s for every first run.
+
+## 10. What each piece gets, and what we ask of fused/projections
+Ours, additive (defaults unchanged, the pieces' tests keep passing):
+- sparse_mla: the K buffer declared first (`SparseMla(k_first=True)`); `attend_program(layer_io=...)`: the query
+  pages from the landing after A_QGO, the final partial into the arena and one count, instead of the q and out
+  tensors (kernel code under `#ifdef SM_LAYER`).
+- layer_common: `Transport(arena=...)` (staging, landings and x as ranges of a given tensor), its ops added to a
+  caller's `Sender` (`sender_ops`), `Sender(served=...)`.
+- collective: the served word (section 6).
+- merges: nothing changed; `lse_merge_compute.cpp` is the template of this piece's merge chain.
+- ihc_site: nothing changed.
+Asked of fused/projections (done from outside meanwhile, by rewriting the descriptor a ProjProgram returns):
+1. hub buffers at caller-given L1 addresses (x, out, stat, meta, status), instead of tensors of its own;
+2. the multicast rectangle and the "whole-grid" buffers limited to a rectangle the caller names; units on
+   caller-given cores (we overwrite `core_of` and `hub`);
+3. a circular-buffer id base, so two groups can share a program;
+4. one mesh weight stream with a shard per chip (`ttnn.from_host_shards`), as layer_mlp does for the MoE;
+5. the count of finished output units per group that the caller names (Xa could leave before the gate units end);
+6. later: a unit that leaves row-major rows (pack_untilize), which would make X3's transposition 4 reads per page.
+
+## 11. Rungs (each on the mock first; first board run of each alone, -x, 15 s; the lead gets the wait graph and the
+list of code paths never run on the board before every multi-chip rung)
+0. sender with the served word: transport's solo, pair_row, pair_col rungs with a consumer of the word.
+1. P1 solo: the root alone without a fabric connection; the other 31 chips' Xa payloads written into the landings by
+   the host, so the chip's query output is checked against the golden. Then P1 pair_row, pair_col, 32 chips (X3
+   landings bit-equal on every chip).
+2. sparse_mla with `k_first` and with `layer_io` on one chip (its own tests, plus the query assembly and the arena
+   partial against the tensor form).
+3. P2 solo: one chip, the other chips' column and row payloads written into the landings by the host; ctx, the
+   chip's partial and F against the golden. Then pair_col (column stage), pair_row (row stage), 32 chips.
+4. P1 + P2 under one trace on 32 chips, random weights then checkpoint layers 0 to 5 with rows from a prefill.
+5. The latent append on the owner chips (the finishing kernel), stored row bit-equal to the prefill stack's pack.
+6. Latency by stage; then the full-indexer layer (scan, X2 hub form, cut) inside P2.
+Until rung 5 the new token's row is appended by the host before the step.
+
+## 12. Measured
+(nothing yet)
+
+## 13. Cost per additional row, and what limits rows per pass (E, from the pieces' numbers)
+| stage | 8 rows (E / piece) | per additional row | what holds 8 |
+|---|---|---|---|
+| root site + norm | 33 us (MLP half) | about 1.2 us (two row blocks through the same sweeps) | page layout of the site |
+| X1 | 8 us | 0.75 us (bytes) | nothing |
+| pre, query, post matmuls | 10 to 15 us each after their input | 0.05 to 0.1 us per unit (16-row matmul: +0.15 to +0.85 us per K 6144 unit for 8 more rows) | [8, 32] row tiles; hifi_mm16 exists |
+| Xa | 3 to 6 us | bytes: 2.6 KB per chip for 8 rows | nothing |
+| X3 | 8 to 12 us | 1 us (2.3 KB per chip and row) | nothing |
+| query assembly | 10 to 20 us | 0 while every row is its own user on its own S-block; a 9th user doubles one S-block's pages | 8 S-blocks |
+| row read + attention | 26 us (8 x 64 rows per chip), 22.5 for 1 | 0.56 us up to 8; beyond 8 two users share an S-block: about +3 us each (E) | 8 S-blocks, 8 users in the selection table |
+| X4 | 35 to 50 us | 2 to 3 us: 61 KB more per chip in the column stage (the sender's 33 KB/us) and 7 + 3 + 1 merges on one more merge core | 8 merge cores (16 fit), staging slots by rows |
+| post | 15 to 20 us | as the matmuls | row tiles |
+| X5 | 36 to 40 us | 2.5 us (bytes, two sums) | L1 of the landings at 16 rows (MLP PLAN section 12) |
+| launches | 2 programs | 0 | |
+Sum for 8 rows: about 230 to 290 us (E), so the layer would be 500 to 570 us with the MLP half's 276: about
+180 to 200 tokens/s for 8 rows over 78 layers. A row costs roughly 8 us more in this half up to 8 rows; the appends
+and the per-user stages are where 16 rows need work (S-blocks, merge cores, the selection table), the transports
+only bytes.
