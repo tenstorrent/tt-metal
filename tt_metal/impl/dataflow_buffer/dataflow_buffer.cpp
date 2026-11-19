@@ -639,6 +639,10 @@ static DfbSideTensors dfb_dm_side_tensors(
             if (dm_kernel == nullptr) {
                 continue;
             }
+            // Device slots repeat across DFBs on disjoint nodes, so only a kernel on this DFB's nodes can bind it.
+            if (!kernel->core_range_set().intersects(dfb.core_ranges)) {
+                continue;
+            }
             uint16_t kernel_mask = 0;
             for (const auto proc : dm_kernel->get_dm_processors()) {
                 kernel_mask |= static_cast<uint16_t>(1u << static_cast<uint32_t>(proc));
@@ -762,6 +766,39 @@ static uint32_t dfb_dm_side_counter_share(const DataflowBufferImpl& dfb, bool is
         }
     }
     return dfb_dm_side_credits_split(dfb, is_producer) ? 0u : 1u;
+}
+
+// A bank run of more than one page needs entry_size to be a multiple of the DRAM alignment, so that the pages of one
+// DRAM bank sit entry_size apart. Checked again when a run overrides entry_size.
+static void validate_implicit_bank_runs_aligned(const DataflowBufferImpl& dfb) {
+    const auto& hal = MetalContext::instance(dfb.get_context_id()).hal();
+    if (!hal.has_tile_counter_registers()) {
+        return;
+    }
+    const DataflowBufferConfig& config = dfb.config;
+    if (!config.enable_producer_implicit_sync && !config.enable_consumer_implicit_sync) {
+        return;
+    }
+    const auto check_side = [&](bool is_producer) {
+        if (!dfb_dm_side_implicit_blocked(dfb, is_producer)) {
+            return;
+        }
+        const uint32_t block = dfb_effective_block_entries(dfb, is_producer);
+        const uint32_t runs = is_producer ? dfb.producer_runs_per_block : dfb.consumer_runs_per_block;
+        const bool bank_runs =
+            runs != 0u && dfb.block_banks > 1u && runs == ::dfb::bank_major_num_runs(block, dfb.block_banks);
+        TT_FATAL(
+            !(bank_runs && ::dfb::bank_major_run_length(block, runs, 0) > 1u) ||
+                config.entry_size % hal.get_alignment(HalMemType::DRAM) == 0u,
+            "DFB {}: entry_size {} is not a multiple of the DRAM alignment ({} B), so the pages of one DRAM bank are "
+            "not entry_size apart and the implicit-sync BLOCKED {} cannot move a block one bank at a time",
+            dfb.id,
+            config.entry_size,
+            hal.get_alignment(HalMemType::DRAM),
+            is_producer ? "producer" : "consumer");
+    };
+    check_side(/*is_producer=*/true);
+    check_side(/*is_producer=*/false);
 }
 
 size_t serialize_dfb_config_for_core(
@@ -2083,6 +2120,7 @@ void DataflowBufferImpl::update_size(std::optional<uint32_t> new_entry_size, std
 
     std::tie(capacity, stride_in_entries) = compute_capacity_and_stride(*this);
     validate_ring_extent(*this);
+    validate_implicit_bank_runs_aligned(*this);
 
     if (configs_finalized && MetalContext::instance(context_id_).hal().has_tile_counter_registers()) {
         const bool producer_is_tensix_only =
