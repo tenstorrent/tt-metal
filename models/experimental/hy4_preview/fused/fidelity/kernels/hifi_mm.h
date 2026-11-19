@@ -320,8 +320,10 @@ inline void hifi_mm16_math(const std::uint32_t dst_index, const std::uint32_t kt
 // columns), sfpi::dst_reg index u = DEST rows 2 u .. (the layout fused/projections/kernels/proj_sfpu.hpp works with).
 // Output tile t starts at index TILE_UNITS * t; its output faces are indices 0..3 and 8..11, their split partners
 // 4 indices (8 rows) further.
-// ROUND_BF16: the sum is also rounded to the nearest BF16 (halves away from zero), for sums that are packed into a
-// BF16 buffer next: the packer cuts FP32 to BF16 toward zero, which costs 0.28 % of gain on its own.
+// ROUND_BF16: the sum is also rounded to the nearest BF16 (halves away from zero). Not needed before a pack into a
+// BF16 buffer: the packer rounds an FP32 DEST value the same way (measured: fused/fidelity/tests/test_lab.py
+// test_packer_bf16; the MoE's outputs are the same with and without it). It is for sums that stay FP32 and must
+// carry BF16 values.
 template <std::uint32_t CT, std::uint32_t TILE_UNITS, bool ROUND_BF16>
 inline void hifi_mm_merge_fn() {
 #pragma GCC unroll 34
@@ -483,8 +485,8 @@ ALWI void hifi_mm_merge() {
 }
 
 // `ct_dim` tiles of up to 8 rows from DEST tile 0, spaced `tile_rows` DEST rows apart (64: the standard tile slot),
-// rounded to the nearest BF16 in place: before a pack into a BF16 buffer (the packer cuts toward zero). After
-// hifi_mm_merge_init.
+// rounded to the nearest BF16 in place (halves away from zero: what the packer does when it packs FP32 into a BF16
+// buffer). After hifi_mm_merge_init.
 template <std::uint32_t ct_dim, std::uint32_t tile_rows = 64>
 ALWI void hifi_mm_round_bf16() {
     MATH((_llk_math_eltwise_unary_sfpu_params_(

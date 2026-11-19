@@ -2,10 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // down_compute.cpp with its matmul through hifi_mm (RoutedExperts(fidelity=...), fused/moe/program.py): the pass
-// schedule is a parameter, the split accumulators are added in FP32 (hifi_mm_merge) and, with HY4_FID_ROUND, the
-// sums are rounded to the nearest BF16 before the pack (the packer cuts toward zero). Arguments, buffers and the
-// packed tiles are those of the original (where the text below says custom_mm, LoFi, read hifi_mm at the schedule
-// of the defines).
+// schedule is a parameter and the split accumulators are added in FP32 (hifi_mm_merge) instead of through
+// custom_mm's finalize, which cuts the second one to BF16. Arguments, buffers and the packed tiles are those of the
+// original (where the text below says custom_mm, LoFi, read hifi_mm at the schedule of the defines).
 //
 // Down projection of the Hy4 decode MoE program (TRISC) (fused/moe/program.py). Derived from
 // models/demos/gpt_oss/tt/fused_decode/kernels/stream_down_union_compute.cpp.
@@ -19,7 +18,6 @@
 // compile-time args: [cb_act, cb_w, cb_out, P, cols, NF, SL]
 // defines: HY4_FID_PASSES, HY4_FID_STEP: hifi_mm's pass schedule (fused/fidelity/kernels/hifi_mm.h; 2 and 2 = the
 //          multiplier's phases 0 and 2, which take a BFP4 weight and a BF16 row operand whole)
-//          HY4_FID_ROUND (default 1): round the output sums to BF16
 
 #include <cstdint>
 
@@ -33,9 +31,6 @@
 #endif
 #ifndef HY4_FID_STEP
 #define HY4_FID_STEP 2
-#endif
-#ifndef HY4_FID_ROUND
-#define HY4_FID_ROUND 1
 #endif
 
 #ifndef PLAIN_TERMS
@@ -95,7 +90,7 @@ void kernel_main() {
             }
         }
 #ifndef HY4_NO_MATH
-        hifi_mm_merge<cols, dest_layout, HY4_FID_ROUND != 0>();
+        hifi_mm_merge<cols, dest_layout>();  // the packer rounds the FP32 sums to the nearest BF16
 #endif
         tile_regs_commit();
         cb_reserve_back(cb_out, cols);

@@ -208,3 +208,31 @@ def test_merge_round_bf16(device, layout):
         f"{int((want != exact).sum())} sums are changed by the rounding"
     )
     assert bad == 0
+
+
+@pytest.mark.parametrize("full_sync", [True, False], ids=["sync_full", "sync_half"])
+def test_packer_bf16(device, full_sync):
+    """What the packer does to FP32 sums that go into a BF16 buffer: cut toward zero, or rounded?"""
+    kt, ct = 6, 3
+    x, w = exact_case(kt, ct, 8, seed=5)
+    op = LAB.Lab(device, kt, ct, layout="dense_split_exact", kb=2, out_fmt="bf16", full_sync=full_sync)
+    try:
+        op.set_w(w)
+        op.set_x(x)
+        op()
+        if LAB.MOCK:
+            return
+        out = op.read()
+    finally:
+        op.close()
+    exact = (x.double() @ LAB.stored(w, "bfp8").double()).float()
+    bits = exact.view(torch.int32)
+    cut = (bits & ~0xFFFF).view(torch.float32)
+    away = ((bits + 0x8000) & ~0xFFFF).view(torch.float32)
+    even = exact.to(torch.bfloat16).float()
+    need = cut != exact
+    logger.info(
+        f"HY4_MK9 packer FP32 -> BF16: of {int(need.sum())} sums that need more than 8 bits, {int((out == cut)[need].sum())} "
+        f"come back cut toward zero, {int((out == away)[need].sum())} rounded to nearest (halves away from zero), "
+        f"{int((out == even)[need].sum())} rounded to nearest even; the others exact: {bool((out == exact)[~need].all())}"
+    )

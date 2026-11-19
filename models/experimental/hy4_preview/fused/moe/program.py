@@ -351,7 +351,6 @@ class RoutedExperts:
         router_candidates=False,
         dummy_semaphores=0,
         fidelity="custom_mm",
-        round_bf16=None,
     ):
         """router: the hub runs the router on the chip (8 router cores, one per 32 experts; set_router gives it the
         weights) instead of taking the routing result from the host. expert_base / expert_count: the chip's own
@@ -364,15 +363,10 @@ class RoutedExperts:
         1.0 = off).
         fidelity: "custom_mm" (default: the kernels as they were, bit for bit) or a key of FIDELITY: the gate|up and
         down matmuls through hifi_mm at that pass schedule with the FP32 merge of the split accumulators
-        (kernels/gate_up_compute_hifi.cpp, down_compute_hifi.cpp); "p02" is the one to use. round_bf16 (default: on
-        with a hifi_mm fidelity, off with custom_mm): the activation and the output sums are rounded to the nearest
-        BF16 before they are packed instead of being cut toward zero by the packer
-        (kernels/finish_compute_hifi.cpp). Nothing else changes: the same cores, buffers, streams, hand-overs and
-        output layout."""
+        (kernels/gate_up_compute_hifi.cpp, down_compute_hifi.cpp); "p02" is the one to use. Nothing else changes:
+        the same cores, buffers, streams, hand-overs, finishers and output layout."""
         assert fidelity == "custom_mm" or fidelity in FIDELITY, fidelity
         self.fidelity = fidelity
-        self.round_bf16 = (fidelity != "custom_mm") if round_bf16 is None else bool(round_bf16)
-        assert fidelity != "custom_mm" or not self.round_bf16, "round_bf16 comes with a hifi_mm fidelity"
         self.bias_correction = bias_correction
         # the router cores cut their 32 experts to each row's 8 best; the hub merges 8 lists instead of scanning 256
         self.router_candidates = router_candidates
@@ -552,18 +546,11 @@ class RoutedExperts:
 
         # the expert matmuls: the original kernels, or the hifi_mm ones at the chosen pass schedule
         if self.fidelity == "custom_mm":
-            gate_up_compute, down_compute, finish_compute, fid_defines = (
-                "gate_up_compute.cpp", "down_compute.cpp", "finish_compute.cpp", [],
-            )  # fmt: skip
+            gate_up_compute, down_compute, fid_defines = "gate_up_compute.cpp", "down_compute.cpp", []
         else:
             passes, step = FIDELITY[self.fidelity]
             gate_up_compute, down_compute = "gate_up_compute_hifi.cpp", "down_compute_hifi.cpp"
-            finish_compute = "finish_compute_hifi.cpp" if self.round_bf16 else "finish_compute.cpp"
-            fid_defines = [
-                ("HY4_FID_PASSES", str(passes)),
-                ("HY4_FID_STEP", str(step)),
-                ("HY4_FID_ROUND", "1" if self.round_bf16 else "0"),
-            ]
+            fid_defines = [("HY4_FID_PASSES", str(passes)), ("HY4_FID_STEP", str(step))]
 
         # gate | up
         # per-core constants go into the cores' sync words (self._write_core_words), not into runtime arguments
@@ -596,7 +583,7 @@ class RoutedExperts:
         fin_cc += [f32_bits(self.bias_correction[0]), f32_bits(self.bias_correction[1])]
         kernels += [
             kernel("finish_writer.cpp", f_crs, fin_ct, [], writer_cfg),
-            kernel(finish_compute, f_crs, fin_cc, [], compute_cfg),
+            kernel("finish_compute.cpp", f_crs, fin_cc, [], compute_cfg),
         ]
 
         # down

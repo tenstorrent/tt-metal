@@ -16,6 +16,7 @@ from models.experimental.hy4_preview.fused.projections import program as P
 from models.experimental.hy4_preview.fused.projections.tests.harness import (
     FID_KW,
     FID_TAG,
+    PRE_ROUNDED,
     check,
     random_input,
     random_reference,
@@ -32,7 +33,7 @@ THRESHOLD = {"bfp8": 0.9995, "bfp4x2": 0.998, "bfp4": 0.98}
 def stored_share(w, fmt, terms):
     """The chip's share with every weight as the program's stream holds it (layout.stored_stream: a sharded tensor
     is BF16 first, then the block format)."""
-    f = lambda m: L.stored_stream(m.float().contiguous(), fmt, terms)
+    f = lambda m: L.stored_stream(m.float().contiguous(), fmt, terms, PRE_ROUNDED)
     return {k: [f(m) for m in v] if isinstance(v, list) else f(v) for k, v in w.items()}
 
 

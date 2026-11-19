@@ -72,9 +72,11 @@ class Lab:
         core=(0, 0),
         full_sync=True,
         round_bf16=False,
+        out_fmt="fp32",
     ):
         """full_sync: DEST in SyncFull (512 FP32 rows) or SyncHalf (256: what fused/moe runs with). round_bf16: with
-        a "_exact" layout, the merged sums rounded to the nearest BF16 (still read back as FP32)."""
+        a "_exact" layout, the merged sums rounded to the nearest BF16 (still read back as FP32). out_fmt "bf16":
+        the sums are packed into a BF16 buffer by the packer (what the packer does to an FP32 DEST value)."""
         assert rows in (1, 2, 4, 8, 16) and fmt in DTYPES and layout in LAYOUTS
         self.device, self.kt, self.ct, self.fmt, self.rows = device, kt, ct, fmt, rows
         self.kb = kt if kb is None else kb
@@ -98,7 +100,7 @@ class Lab:
         self.w = self._w_tensor(torch.zeros(TILE * kt, TILE * ct), device)
         self.out = ttnn.from_torch(
             torch.zeros(rows, TILE * ct),
-            dtype=ttnn.float32,
+            dtype=DTYPES[out_fmt],
             layout=ttnn.TILE_LAYOUT,
             device=device,
             memory_config=self.out_config,

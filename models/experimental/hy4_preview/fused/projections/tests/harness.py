@@ -19,6 +19,12 @@ import os as _os
 FID = _os.environ.get("HY4_PROJ_FIDELITY", "custom_mm")
 FID_KW = {} if FID == "custom_mm" else {"fidelity": FID}
 FID_TAG = "" if FID == "custom_mm" else f" [{FID}]"
+# HY4_PROJ_PRE_ROUNDED=1: the streams are given pre-rounded terms (ProjProgram(pre_rounded=True)); not with the
+# prepared caches, which hold the other values
+PRE_ROUNDED = _os.environ.get("HY4_PROJ_PRE_ROUNDED") == "1"
+if PRE_ROUNDED:
+    FID_KW = dict(FID_KW, pre_rounded=True)
+    FID_TAG += " [pre-rounded]"
 POSITIONS = torch.tensor([3, 17, 1000, 4095, 65536, 131071, 500000, 1048575])  # one per user
 
 
