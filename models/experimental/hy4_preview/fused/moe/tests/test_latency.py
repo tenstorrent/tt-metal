@@ -45,14 +45,28 @@ def crafted(U, seed=0):
 
 
 @pytest.mark.parametrize("device_params", [{"trace_region_size": TRACE_REGION}], indirect=True)
+@pytest.mark.parametrize("candidates", [True, False], ids=["candidates", "scan"])
 @pytest.mark.parametrize("share", ["tp32", "tp8"])
-def test_chip_latency(device, share):
+def test_chip_latency(device, share, candidates):
     if MOCK:
         pytest.skip("timing needs the board")
     sh = L.tp_share(int(share[2:]))
     gate, up, down = random_share_weights(sh, E + 1)
     defines = [("HY4_TIMING", "1")] if _timing else []
-    op = RoutedExperts(device, sh, router=True, num_experts=E, n_plain=1, plain_id0=E, plain_terms=2, defines=defines)
+    op = RoutedExperts(
+        device,
+        sh,
+        router=True,
+        num_experts=E,
+        n_plain=1,
+        plain_id0=E,
+        plain_terms=2,
+        defines=defines,
+        mode="rect",
+        down_per_bank=4,
+        router_candidates=candidates,
+    )
+    share = f"{share} {'candidates' if candidates else 'scan'}"
     terms = lambda w: torch.cat((w[:E], L.two_terms(w[E:])), dim=0)
     value = lambda w: torch.cat((L.bfp4_round(w[:E].transpose(1, 2)).transpose(1, 2), L.two_terms_value(w[E:])), dim=0)
     w_gu = L.to_device_stream(device, L.gate_up_stream(terms(gate), terms(up), sh))
