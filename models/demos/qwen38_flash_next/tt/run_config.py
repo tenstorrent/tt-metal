@@ -26,6 +26,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_SPLIT_MIN_TOKENS       | shortest prompt that takes the row split   | 2048    |
 | QWEN38_SPARSE_FABRIC2D        | fabric-2D dispatch / combine (sparse MoE)  | 1       |
 | QWEN38_FABRIC_PAYLOAD_BYTES   | fabric packet payload (bytes, experiments) | -       |
+| QWEN38_DECODE_MATMUL_CONFIGS  | tuned program configs of decode matmuls    | 1       |
 | QWEN38_TRACE_REGION_SIZE      | trace region the traced decode needs       | 700 MB  |
 | QWEN38_HF_OVERRIDES           | RoPE without vLLM (none: config.json's)    | YaRN    |
 | QWEN38_PREFIX_CACHE           | prefix caching on the vLLM server          | 0       |
@@ -99,6 +100,9 @@ SPARSE_FABRIC2D_ENV = "QWEN38_SPARSE_FABRIC2D"
 # The fabric packet payload demo.open_galaxy opens the mesh with, overriding the one the fabric-2D MoE needs: an
 # experiment switch (e.g. to measure the larger packets alone), unset normally.
 FABRIC_PAYLOAD_BYTES_ENV = "QWEN38_FABRIC_PAYLOAD_BYTES"
+# Program configs for the skinny decode matmuls from tt/matmul_configs.py (DECODE_CONFIGS) instead of the default
+# matmul program; prefill keeps the default.
+DECODE_MATMUL_CONFIGS_ENV = "QWEN38_DECODE_MATMUL_CONFIGS"
 GDN_STATE_BF16_ENV = "QWEN35_GDN_STATE_BF16"
 GDN_DECODE_BF16_ENV = "QWEN35_GDN_DECODE_BF16"
 # Prefix caching on the vLLM server (tt/prefix_cache.py), opt-in until it is validated on the Galaxy: the vLLM wrapper
@@ -134,6 +138,7 @@ SWITCH_ENVS = (
     FABRIC_PAYLOAD_BYTES_ENV,
     PREFIX_CACHE_ENV,
     PREFIX_CACHE_SNAPSHOTS_ENV,
+    DECODE_MATMUL_CONFIGS_ENV,
 )
 
 # The model card's YaRN (factor 4 over 262,144 positions = 1,048,576), as the serving spec's --hf-overrides.
@@ -352,6 +357,10 @@ class RunConfig:
     # with sparse_moe.fabric2d_router_config(): demo.open_galaxy and tests/galaxy.py do; serving needs vllm-tt-plugin's
     # fabric_router_config hook (plugin PR #4), else the fabric-2D MoE cannot be built.
     sparse_fabric2d: bool = True
+    # Decode matmuls on the configs of tt/matmul_configs.py (see DECODE_MATMUL_CONFIGS_ENV): the routed down projection,
+    # router, QSA q/k and shared-expert matmuls. Each config was swept on the Galaxy at its serving-decode shape and is
+    # bit-identical or at PCC >= 0.99999 against the default program; prefill keeps its configs.
+    decode_matmul_configs: bool = True
 
     @classmethod
     def from_env(cls, environ=None):
@@ -391,6 +400,7 @@ class RunConfig:
             slot_prefill_cache=env_flag(SLOT_PREFILL_CACHE_ENV, environ=environ),
             split_min_tokens=int(_environ(environ).get(SPLIT_MIN_TOKENS_ENV) or cls.split_min_tokens),
             sparse_fabric2d=env_flag(SPARSE_FABRIC2D_ENV, default=True, environ=environ),
+            decode_matmul_configs=env_flag(DECODE_MATMUL_CONFIGS_ENV, default=True, environ=environ),
         )
 
     def apply_to_args(self, args):
@@ -412,6 +422,8 @@ class RunConfig:
         args.moe_decode_glue = self.moe_decode_glue
         args.boundary_fused = self.fused_boundary
         args.moe_sparse_fabric2d = self.sparse_fabric2d
+        args.moe_decode_matmul_configs = self.decode_matmul_configs
+        args.decode_matmul_configs = self.decode_matmul_configs  # the QSA indexer (IndexerConfig.from_args)
 
     def as_dict(self):
         return asdict(self)
@@ -530,6 +542,7 @@ def active_config(model, traced, sample_on_device=False):
         "ngram_preload": _on_off(getattr(model, "ngram_preload", None) is not None),
         # The DecodeBoundary mode the layers run (staged / fused), off without one.
         "fused_boundary": _same(_boundary_mode(layer) for layer in layers) or "n/a",
+        "decode_matmul_configs": _on_off(_same(c.decode_matmul_configs for c in moe)),
         # n/a with one user per chip: the async all-reduce needs one decode token per row (check_async_tp_reduce).
         "async_tp_reduce": "n/a" if model.slots is not None else _on_off(model.async_tp_reducer.enabled),
         "gdn_decode_fused": _on_off(_same(bool(g.decode_fused) for g in gdn)),

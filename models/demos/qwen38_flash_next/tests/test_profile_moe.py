@@ -10,13 +10,14 @@ composed (three linears) or fused (one linear over [gate | up | scale | 0], DRAM
 Case ids: shared-expert (only the shared expert, Qwen38MoE._shared_partial) or full-moe (the whole block, forward);
 separate-matmuls (gate / up / scale as three linears) or fused-matmul (one linear over the fused weight);
 decode1 / decode32 (N tokens per row), slot32 (the one-user-per-chip decode of 32 users: 4 tokens per row) or
-prefill128; standard-router (BF16 ttnn.topk) or multicore-router (multicore TopK16, topk_large_indices).
+prefill128; standard-router (BF16 ttnn.topk) or multicore-router (multicore TopK16, topk_large_indices);
+default-configs or decode-configs (QWEN38_DECODE_MATMUL_CONFIGS: tt/matmul_configs.py for the decode matmuls).
 2 warm-up calls, then 3 profiled calls between the PROFILE_START / PROFILE_END signposts. Run each case in its own
 process (Tracy post-processing fails on mixed runs); the tracy wrapper drops the quotes, so -k takes one word, a
 piece of the case id, then summarize with perf/analyze_profile_moe.py, passing PROFILED_CALLS as --calls:
 
     python -m tracy -r -p --no-op-info-cache -m pytest \
-        models/demos/qwen38_flash_next/tests/test_profile_moe.py -k shared-expert-fused-matmul-decode32
+        models/demos/qwen38_flash_next/tests/test_profile_moe.py -k shared-expert-fused-matmul-decode32-default-configs
     python -m tracy -r -p --no-op-info-cache -m pytest \
         models/demos/qwen38_flash_next/tests/test_profile_moe.py -k full-moe-fused-matmul-slot32-multicore-router
     python models/demos/qwen38_flash_next/perf/analyze_profile_moe.py --calls 3 generated/profiler/reports/<run>
@@ -67,6 +68,9 @@ def _profile(mesh_device, call):
     "multicore_router", [pytest.param(False, id="standard-router"), pytest.param(True, id="multicore-router")]
 )
 @pytest.mark.parametrize(
+    "decode_matmul_configs", [pytest.param(False, id="default-configs"), pytest.param(True, id="decode-configs")]
+)
+@pytest.mark.parametrize(
     "tokens",
     [1, SLOT_DECODE_TOKENS_PER_ROW, 32, 128],
     ids=["decode1", "slot32", "decode32", "prefill128"],
@@ -75,7 +79,7 @@ def _profile(mesh_device, call):
     "fused_shared_expert", [pytest.param(False, id="separate-matmuls"), pytest.param(True, id="fused-matmul")]
 )
 @pytest.mark.parametrize("target", [pytest.param("shared", id="shared-expert"), pytest.param("moe", id="full-moe")])
-def test_profile_moe(mesh_device, target, fused_shared_expert, tokens, multicore_router):
+def test_profile_moe(mesh_device, target, fused_shared_expert, decode_matmul_configs, tokens, multicore_router):
     if target == "shared" and multicore_router:
         pytest.skip("the shared expert does not route: the standard-router case profiles it")
     rows = mesh_device.shape[0]
@@ -94,6 +98,7 @@ def test_profile_moe(mesh_device, target, fused_shared_expert, tokens, multicore
             fused_shared_expert=fused_shared_expert,
             fused_routed_swiglu=os.getenv("TT_QWEN38_FUSED_ROUTED_SWIGLU", "0") == "1",
             fused_routed_swiglu_min_m=int(os.getenv("TT_QWEN38_FUSED_ROUTED_SWIGLU_MIN_M", "256")),
+            decode_matmul_configs=decode_matmul_configs,
         ),
         ref.state_dict(hf_moe),
     )

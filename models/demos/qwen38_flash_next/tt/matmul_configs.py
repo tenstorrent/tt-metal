@@ -1,0 +1,298 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Program configs for the skinny serving-decode matmuls, and the host-side checks each config must pass.
+
+In serving decode (one user per chip, 32 users) every matmul has at most one tile row (M <= 32) and streams a weight
+of 4-170 MB from DRAM. With 2·M FLOPs per weight element, about 60 FLOP/B for bf8_b, these matmuls are bound by
+DRAM bandwidth (512 GB/s per Blackhole chip), not by compute. The fastest possible call reads the weight once at
+peak: floor_us(). A program config cannot reduce those bytes. It can only bring the achieved bandwidth closer to
+the peak.
+
+This module holds:
+- DECODE_MATMULS: the serving-decode matmuls at their per-chip shapes;
+- the builders of the candidate configs (1D in0-multicast, 2D);
+- check(): the constraints that otherwise only fail on the device (K blocks, output coverage, dest-register subblock
+  limit, device grid, estimated L1);
+- sweep_variants(): the candidates tests/test_decode_matmul_sweep.py measures. tests/test_matmul_configs.py checks
+  them on the host.
+- DECODE_CONFIGS: the configs the model runs with QWEN38_DECODE_MATMUL_CONFIGS (tt/run_config.py, on by default),
+  selected at each call site by decode_program_config().
+"""
+
+from dataclasses import dataclass
+
+import ttnn
+from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
+
+TILE = ttnn.TILE_SIZE
+DRAM_PEAK_BYTES_PER_S = 512e9  # Blackhole: 8 GDDR6 banks, ~64 GB/s each
+# Bytes per 32x32 tile: bf8_b stores 1024 B of mantissas plus 64 B of shared exponents (one per 16 values).
+TILE_BYTES = {ttnn.bfloat4_b: 576, ttnn.bfloat8_b: 1088, ttnn.bfloat16: 2048, ttnn.float32: 4096}
+# out_subblock_h * out_subblock_w limit: fp32 dest accumulation halves the 8-tile dest register.
+MAX_DEST_TILES = {True: 4, False: 8}
+# Estimated L1 per core available for the matmul's circular buffers. A core has ~1.5 MB, but kernels, semaphores and
+# other tensors share it. check() rejects configs above this estimate before they reach the device; the device
+# still makes the final decision.
+L1_CB_BUDGET_BYTES = 1 << 20
+
+# Candidate sweep axes. Grids are (columns, rows), wide first: a short in0 multicast column was ~2% faster on
+# Blackhole (qwen36 tp_common.create_matmul_1d_decode_progcfg). The list spans 20 to 110 cores, including
+# qwen36's 11x4 and the full Blackhole worker grid 11x10. Grids larger than the device grid are dropped.
+GRIDS_1D = ((10, 2), (8, 4), (8, 5), (10, 4), (11, 4), (8, 8), (10, 8), (11, 8), (11, 10))
+IN0_BLOCK_W = (5, 8, 10, 20, 40)  # K tiles per step, those that divide kt
+# Variants run with fp32 accumulation off, or with the output in L1, for these grids only (at the largest
+# in0_block_w that fits).
+SIDE_GRIDS = ((11, 4), (10, 8), (11, 10))
+
+
+@dataclass(frozen=True)
+class DecodeMatmul:
+    """One decode matmul at its per-chip shape: [batch, m, k] x [batch, k, n]. batch > 1 means one weight per batch
+    entry, as in the routed down projection, one per local expert."""
+
+    name: str
+    m: int
+    k: int
+    n: int
+    weight_dtype: object
+    math_fidelity: object
+    batch: int = 1
+    activation: str | None = None  # fused into the matmul in the model (HC W_up: sigmoid)
+    calls_per_step: int = 1  # per decode step of the 48-layer model
+
+    @property
+    def tiles(self):
+        """(mt, kt, nt): M rounded up to whole tiles."""
+        return -(-self.m // TILE), self.k // TILE, self.n // TILE
+
+    @property
+    def weight_bytes(self):
+        _, kt, nt = self.tiles
+        return self.batch * kt * nt * TILE_BYTES[self.weight_dtype]
+
+    def floor_us(self):
+        """The weight read once at the DRAM peak: no program config is faster."""
+        return self.weight_bytes / DRAM_PEAK_BYTES_PER_S * 1e6
+
+
+# Serving decode, per chip: 4 tokens per mesh row, dispatched over the 8 rows of a column -> m = 32 rows for the
+# routed experts (tt/moe.py _routed_partial); 512 experts / 32 chips = 16 local experts of intermediate 640, packed
+# side by side for gate / up (n = 16 * 640). HC W_up: [N, 320] x [320, 4 * 2560], bf16, sigmoid fused, HiFi4 (two
+# hyper-connections per layer). The routed up projection has the shape of the gate projection: its result applies.
+DECODE_MATMULS = {
+    mm.name: mm
+    for mm in (
+        DecodeMatmul("routed_gate", 32, 2560, 16 * 640, ttnn.bfloat8_b, ttnn.MathFidelity.HiFi2, calls_per_step=48),
+        DecodeMatmul(
+            "routed_down", 32, 640, 2560, ttnn.bfloat8_b, ttnn.MathFidelity.HiFi2, batch=16, calls_per_step=48
+        ),
+        DecodeMatmul(
+            "hc_up", 32, 320, 4 * 2560, ttnn.bfloat16, ttnn.MathFidelity.HiFi4, activation="sigmoid", calls_per_step=96
+        ),
+        # The routed experts at 1 token per mesh row (m = 1 x 8 rows), the row-layout decode at batch 1. The slot
+        # decode keeps m = 32 at any batch (4 slots per row, idle ones padded). m = 8 pads to the same single tile
+        # row: on the Galaxy (2026-11-17) every variant timed like at m = 32.
+        DecodeMatmul("routed_gate_m8", 8, 2560, 16 * 640, ttnn.bfloat8_b, ttnn.MathFidelity.HiFi2, calls_per_step=48),
+        DecodeMatmul(
+            "routed_down_m8", 8, 640, 2560, ttnn.bfloat8_b, ttnn.MathFidelity.HiFi2, batch=16, calls_per_step=48
+        ),
+        # The other decode matmuls that ran the TTNN default program.
+        # Router logits [N, H] x [H, E], replicated bf16 weight (the model asks for fp32 output; the sweep runs bf16).
+        DecodeMatmul("router", 32, 2560, 512, ttnn.bfloat16, ttnn.MathFidelity.HiFi4, calls_per_step=48),
+        # QSA indexer q/k projection [N, H] x [H, (4 + 1) * 128], replicated bf16, the 12 full-attention layers.
+        DecodeMatmul("qsa_qk", 32, 2560, 640, ttnn.bfloat16, ttnn.MathFidelity.HiFi4, calls_per_step=12),
+        # Shared expert, TP over the 4 mesh columns (640 / 4 = 160 per chip), bf8_b; gate and up have one shape.
+        DecodeMatmul("shared_gate", 32, 2560, 160, ttnn.bfloat8_b, ttnn.MathFidelity.HiFi2, calls_per_step=96),
+        DecodeMatmul("shared_down", 32, 160, 2560, ttnn.bfloat8_b, ttnn.MathFidelity.HiFi2, calls_per_step=48),
+        # HC W_di [N, 4H] x [4H, 320 + 32], bf16. NOTE: the model runs hyper_connection.di_program_config here, not
+        # the TTNN default, so "default" in this sweep is not the model's baseline for this one.
+        DecodeMatmul("hc_di", 32, 4 * 2560, 352, ttnn.bfloat16, ttnn.MathFidelity.HiFi4, calls_per_step=96),
+    )
+}
+
+
+def compute_config(mm, fp32_acc=True):
+    """The model's compute config for mm (its math fidelity, fp32 dest accumulation), or the same with fp32 off."""
+    return ttnn.types.BlackholeComputeKernelConfig(
+        math_fidelity=mm.math_fidelity, math_approx_mode=False, fp32_dest_acc_en=fp32_acc, packer_l1_acc=PACKER_L1_ACC
+    )
+
+
+def _largest_divisor(n, at_most):
+    return max(d for d in range(1, at_most + 1) if n % d == 0)
+
+
+def _subblock(per_core_m, per_core_n, fp32_acc):
+    cap = MAX_DEST_TILES[fp32_acc]
+    w = _largest_divisor(per_core_n, cap)
+    return _largest_divisor(per_core_m, cap // w), w
+
+
+def _fused_activation(mm):
+    return None if mm.activation is None else ttnn.UnaryWithParam(ttnn.UnaryOpType[mm.activation.upper()])
+
+
+def mcast_1d_config(mm, grid, in0_block_w, fp32_acc=True):
+    """1D config on grid (cols, rows): in0 (one tile row) is multicast to every core, and each core computes
+    ceil(nt / cores) output tile columns from its slice of the interleaved weight, in steps of in0_block_w K tiles."""
+    cols, rows = grid
+    mt, _, nt = mm.tiles
+    per_core_n = -(-nt // (cols * rows))
+    sub_h, sub_w = _subblock(mt, per_core_n, fp32_acc)
+    return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+        compute_with_storage_grid_size=ttnn.CoreCoord(cols, rows),
+        in0_block_w=in0_block_w,
+        out_subblock_h=sub_h,
+        out_subblock_w=sub_w,
+        per_core_M=mt,
+        per_core_N=per_core_n,
+        fuse_batch=mm.batch == 1,  # one weight per batch entry cannot fold the batch into M
+        fused_activation=_fused_activation(mm),
+        mcast_in0=True,
+    )
+
+
+def mcast_2d_config(mm, grid, in0_block_w, fp32_acc=True):
+    """2D config on grid (cols, rows): M split over the grid rows, N over the grid columns. With one tile row only one
+    grid row has work, so the batched down projection uses grids of one row."""
+    cols, rows = grid
+    mt, _, nt = mm.tiles
+    per_core_m, per_core_n = -(-mt // rows), -(-nt // cols)
+    sub_h, sub_w = _subblock(per_core_m, per_core_n, fp32_acc)
+    return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+        compute_with_storage_grid_size=ttnn.CoreCoord(cols, rows),
+        in0_block_w=in0_block_w,
+        out_subblock_h=sub_h,
+        out_subblock_w=sub_w,
+        per_core_M=per_core_m,
+        per_core_N=per_core_n,
+        transpose_mcast=False,
+        fused_activation=_fused_activation(mm),
+        fuse_batch=False,
+    )
+
+
+def l1_estimate(config, weight_dtype, in0_dtype=ttnn.bfloat16, out_dtype=ttnn.bfloat16, fp32_acc=True):
+    """Estimated circular-buffer bytes per core: double-buffered in0 and in1 blocks, the output block and, with fp32
+    accumulation, the fp32 partials of the output block. The program adds small buffers on top."""
+    in0 = 2 * config.per_core_M * config.in0_block_w * TILE_BYTES[in0_dtype]
+    in1 = 2 * config.in0_block_w * config.per_core_N * TILE_BYTES[weight_dtype]
+    out_tiles = config.per_core_M * config.per_core_N
+    return in0 + in1 + out_tiles * (TILE_BYTES[out_dtype] + (TILE_BYTES[ttnn.float32] if fp32_acc else 0))
+
+
+def check(mm, config, device_grid, fp32_acc=True):
+    """Host-side problems of config for mm on a chip whose compute grid is device_grid (CoreCoord), as strings; []
+    when it passes every check."""
+    problems = []
+    mt, kt, nt = mm.tiles
+    grid = config.compute_with_storage_grid_size
+    if grid.x > device_grid.x or grid.y > device_grid.y:
+        problems.append(f"grid {grid.x}x{grid.y} exceeds the device grid {device_grid.x}x{device_grid.y}")
+    if kt % config.in0_block_w:
+        problems.append(f"in0_block_w {config.in0_block_w} does not divide kt {kt}")
+    if config.out_subblock_h * config.out_subblock_w > MAX_DEST_TILES[fp32_acc]:
+        problems.append(
+            f"subblock {config.out_subblock_h}x{config.out_subblock_w} exceeds {MAX_DEST_TILES[fp32_acc]} dest tiles"
+        )
+    if config.per_core_M % config.out_subblock_h or config.per_core_N % config.out_subblock_w:
+        problems.append("subblock does not divide the per-core block")
+    if isinstance(config, ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig):
+        if config.per_core_M != mt:
+            problems.append(f"1D per_core_M {config.per_core_M} != mt {mt}")
+        if config.per_core_N * grid.x * grid.y < nt:
+            problems.append(f"{grid.x * grid.y} cores x per_core_N {config.per_core_N} do not cover nt {nt}")
+    else:
+        if config.per_core_M * grid.y < mt or config.per_core_N * grid.x < nt:
+            problems.append("2D grid does not cover the output")
+    l1 = l1_estimate(config, mm.weight_dtype, fp32_acc=fp32_acc)
+    if l1 > L1_CB_BUDGET_BYTES:
+        problems.append(f"estimated L1 {l1 >> 10} KB per core exceeds {L1_CB_BUDGET_BYTES >> 10} KB")
+    return problems
+
+
+@dataclass(frozen=True)
+class Variant:
+    """One sweep case. name: one word, used in Tracy signposts and reports. config None = the default program, run as
+    the model runs it today."""
+
+    name: str
+    config: object = None
+    fp32_acc: bool = True
+    out_l1: bool = False
+
+
+def _candidates(mm, device_grid):
+    """(grid, in0_block_w, config builder) of the main 1D / 2D sweep, before the checks."""
+    _, kt, nt = mm.tiles
+    blocks = [b for b in IN0_BLOCK_W if kt % b == 0] or [kt]
+    # The device's own full grid too, whatever its width (Blackhole chips may expose 11, 12 or 13 columns).
+    full = (device_grid.x, device_grid.y)
+    grids = GRIDS_1D + (() if full in GRIDS_1D else (full,))
+    one_d = [(g, b, mcast_1d_config) for g in grids for b in blocks]
+    if mm.batch == 1:
+        return one_d
+    # Batched (routed down): the 1D grids too (the default program is 1D in0-multicast on the full grid with
+    # in0_block_w 2), plus 2D on one grid row, N split over the columns (one tile row leaves other grid rows idle).
+    cols = [c for c in range(4, device_grid.x + 1) if nt % c == 0]
+    return one_d + [((c, 1), b, mcast_2d_config) for c in cols for b in blocks]
+
+
+def sweep_variants(mm, device_grid):
+    """The cases tests/test_decode_matmul_sweep.py runs for mm on a chip with device_grid (CoreCoord). The default
+    program comes first; every variant is compared with it. Only configs that pass check() are returned."""
+    variants = [Variant("default")]
+    best_block = {}
+    for grid, block, build in _candidates(mm, device_grid):
+        config = build(mm, grid, block)
+        if check(mm, config, device_grid):
+            continue
+        kind = "1d" if build is mcast_1d_config else "2d"
+        variants.append(Variant(f"{kind}_g{grid[0]}x{grid[1]}_k{block}", config))
+        if kind == "1d":
+            best_block[grid] = block  # blocks are ascending: the last one that fits is the largest
+    for grid in SIDE_GRIDS:
+        if grid not in best_block:
+            continue
+        block = best_block[grid]
+        nofp32 = mcast_1d_config(mm, grid, block, fp32_acc=False)
+        if not check(mm, nofp32, device_grid, fp32_acc=False):
+            variants.append(Variant(f"1d_g{grid[0]}x{grid[1]}_k{block}_nofp32", nofp32, fp32_acc=False))
+        variants.append(
+            Variant(f"1d_g{grid[0]}x{grid[1]}_k{block}_outl1", mcast_1d_config(mm, grid, block), out_l1=True)
+        )
+    return variants
+
+
+# (grid, in0_block_w) per matmul for QWEN38_DECODE_MATMUL_CONFIGS: the fastest variant with the output in DRAM of
+# tests/test_decode_matmul_sweep.py on the Galaxy (2026-11-17, one chip, device time per call, median of 5), at the
+# serving-decode shapes of DECODE_MATMULS. Speedups over the TTNN default program:
+#   routed_down  203.5 -> 84.7 us (48 calls/step, -5.7 ms), bit-identical. In the whole MoE block (Tracy, 32 chips)
+#                203.5 -> 115.9 us and the block 1229 -> 1132 us per layer, output bit-identical.
+#   router        35.7 -> 11.0 us (48 calls, -1.2 ms), PCC 0.999997 (fp32 accumulation order).
+#   qsa_qk        35.7 -> 11.3 us (12 calls, -0.3 ms), PCC 0.999997.
+#   shared_gate   30.5 ->  7.8 us (gate and up, 96 calls, -2.2 ms), bit-identical. The separate shared-expert path
+#                only: the fused shared expert (QWEN38_FUSED_SHARED_EXPERT) runs its own DRAM-sharded config.
+#   shared_down    8.4 ->  3.4 us (48 calls, -0.2 ms), bit-identical.
+# Not here: routed_gate (gate and up): the default program (75.6 us, 72% of the DRAM peak) beat every 1D config, e.g.
+# 11x4 in0_block_w 8 at 81.8 us. hc_up: 25.2 -> 22.9 us at most (-0.2 ms). hc_di: the model already runs
+# hyper_connection.di_program_config, the swept best.
+DECODE_CONFIGS = {
+    "routed_down": ((8, 5), 10),
+    "router": ((8, 4), 20),
+    "qsa_qk": ((10, 2), 20),
+    "shared_gate": ((8, 4), 40),
+    "shared_down": ((11, 8), 5),
+}
+
+
+def decode_program_config(name, m, k, n, weight_dtype, device_grid, batch=1):
+    """Program config of the decode matmul `name` (a DECODE_CONFIGS key) at the call's shape [batch, m, k] x
+    [batch, k, n], or None (the caller keeps its own program) when m is more than one tile row (prefill) or the
+    config fails check() for this shape on this device."""
+    mm = DecodeMatmul(name, m, k, n, weight_dtype, DECODE_MATMULS[name].math_fidelity, batch=batch)
+    if mm.tiles[0] != 1:
+        return None
+    grid, in0_block_w = DECODE_CONFIGS[name]
+    config = mcast_1d_config(mm, grid, in0_block_w)
+    return None if check(mm, config, device_grid) else config

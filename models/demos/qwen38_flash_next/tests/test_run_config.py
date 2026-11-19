@@ -48,6 +48,7 @@ def test_defaults_without_any_variable():
         "slot_prefill_cache": False,
         "split_min_tokens": 2048,
         "sparse_fabric2d": True,
+        "decode_matmul_configs": True,
     }
     assert rc.trace_region_size({}) == rc.DEFAULT_TRACE_REGION_SIZE == 700 << 20
     assert rc.hf_overrides({}) is None
@@ -71,6 +72,7 @@ def test_defaults_without_any_variable():
         (rc.ROW_SPLIT_ENV, "row_split"),
         (rc.SPARSE_FABRIC2D_ENV, "sparse_fabric2d"),
         (rc.SLOT_PREFILL_CACHE_ENV, "slot_prefill_cache"),
+        (rc.DECODE_MATMUL_CONFIGS_ENV, "decode_matmul_configs"),
     ],
 )
 def test_each_switch_reads_its_variable(env, field):
@@ -296,6 +298,7 @@ def _layer(linear, decode_fused=False, ple=None, kv_dtype=None, sparse_prefill=F
         fused_shared_expert=False,
         decode_l1=False,
         decode_glue=False,
+        decode_matmul_configs=False,
     )
     attention = (
         SimpleNamespace(decode_fused=decode_fused, _row_rec=SimpleNamespace(dtype=ttnn.float32))
@@ -350,6 +353,7 @@ def test_active_config_reads_the_built_model(monkeypatch):
         "fused_projections": "off",
         "ngram_preload": "off",
         "fused_boundary": "off",
+        "decode_matmul_configs": "off",
         "async_tp_reduce": "n/a",
         "gdn_decode_fused": "on",
         "decode_matmul_1d": "off",
@@ -625,3 +629,20 @@ def test_measured_prefill_costs_choose_as_measured():
     assert resume(196608, 1024) == pytest.approx(4.83) and resume(262144, 1024) == pytest.approx(4.98)
     assert resume(196608, 8192) < split(196608 + 8192)
     assert resume(196608, 16384) > split(196608 + 16384)
+
+
+def test_the_decode_matmul_configs_switch():
+    """On by default; reaches the MoE config and the QSA indexer's args."""
+    assert rc.DECODE_MATMUL_CONFIGS_ENV in rc.SWITCH_ENVS
+    args = SimpleNamespace(
+        dim=2560,
+        moe_num_experts=512,
+        moe_top_k=10,
+        moe_intermediate_size=640,
+        moe_shared_intermediate_size=640,
+        moe_norm_topk_prob=True,
+    )
+    RunConfig.from_env({}).apply_to_args(args)
+    assert MoEConfig.from_args(args).decode_matmul_configs and args.decode_matmul_configs
+    RunConfig.from_env({rc.DECODE_MATMUL_CONFIGS_ENV: "0"}).apply_to_args(args)
+    assert not MoEConfig.from_args(args).decode_matmul_configs and not args.decode_matmul_configs

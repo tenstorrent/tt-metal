@@ -79,6 +79,8 @@ FUSED_SHARED_CASES = [
 ]
 # Fused vs separate shared expert: gate / up keep their bf8_b weights, only the scale logit drops from bf16 to bf8_b.
 FUSED_SHARED_MIN_PCC = 0.999
+# Decode matmul configs vs the default program: same weights and math, only the K blocking and the core split change.
+DECODE_CONFIGS_MIN_PCC = 0.999
 
 
 def _moe_config(
@@ -395,6 +397,27 @@ def test_fused_shared_expert_matches_composed(mesh_device, tokens):
         f"fused shared expert N={tokens}: PCC {worst[0]:.6f} < {FUSED_SHARED_MIN_PCC} "
         f"on chip (row {worst[1]}, col {worst[2]})"
     )
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize("tokens", [1, 4], ids=["decode1", "decode4"])
+def test_decode_matmul_configs_match_default(mesh_device, tokens):
+    """QWEN38_DECODE_MATMUL_CONFIGS: the MoE with the decode matmul configs (tt/matmul_configs.py) vs the HF block
+    and vs the same MoE on the default matmul program. 512 experts (16 per chip, the serving shape); 4 tokens per row
+    is the serving decode."""
+    cfg, hf_moe, default, x, x_tt = _setup(mesh_device, 512, tokens)
+    tuned = Qwen38MoE(mesh_device, dataclasses.replace(default.cfg, decode_matmul_configs=True), ref.state_dict(hf_moe))
+    idx_tt, _ = tuned.route(x_tt)
+    idx = per_device(mesh_device, ttnn.typecast(idx_tt, ttnn.uint32)).long()
+    expected = per_device(mesh_device, default.forward(x_tt))
+    actual = per_device(mesh_device, tuned.forward(x_tt))
+    rows, cols = mesh_device.shape
+    reference = torch.stack([ref.run_moe(hf_moe, x[r], indices=idx[r, 0]) for r in range(rows)])
+    assert_rows_match(actual, reference, 0.99, f"MoE decode configs N={tokens}")
+    worst = min((pcc(actual[r, c], expected[r, c]), r, c) for r in range(rows) for c in range(cols))
+    print(f"decode configs vs default N={tokens}: worst PCC {worst[0]:.6f}, identical {torch.equal(actual, expected)}")
+    assert worst[0] >= DECODE_CONFIGS_MIN_PCC, f"decode configs N={tokens}: PCC {worst[0]:.6f} vs the default program"
 
 
 @torch.no_grad()
