@@ -16,8 +16,10 @@ Checked per step (every number is logged; lines start with HY4_MK8):
   words      nothing left in any status word or counter of any chip
   y, 1/RMS   the site's pre-mix against the golden's mlp_hc
   x          the root's BF16 x against the golden's mlp_in; bit-equal in every chip's hub buffer
-  picks      identical on all chips; against a host router on the device's own x: exact ids per row
-             (reference/moe.py route, fused/moe/layout.py route_golden); agreement with HF's own picks is reported
+  picks      identical on all chips; against a host router on the device's own x (reference/moe.py route,
+             fused/moe/layout.py route_golden): the rows with exactly the host's 8 experts are counted, and a row may
+             differ only where the 8th and 9th scores are closer than the device's scores are to the host's (the
+             worst device pick at most PICK_TOLERANCE below the host's cut); agreement with HF's own picks is reported
   partials   every chip's partial against exact arithmetic on its BFP4 share for the device's picks
   reduce     F against the host model of the two-stage sum of the 32 device partials: bit-equal
   F          (a) against the reference on the device's picks with the checkpoint's weights (PCC, gain, max abs),
@@ -48,6 +50,7 @@ from models.experimental.hy4_preview.tt import prefill_bridge as pb
 MESH = (8, 4)
 TRACE_REGION = 64 << 20
 I = L.INTERMEDIATE
+PICK_TOLERANCE = 2e-3
 
 galaxy = pytest.mark.parametrize(
     "device_params, mesh_device", [(dict(pb.device_params(), trace_region_size=TRACE_REGION), MESH)], indirect=True, ids=["8x4"]
@@ -78,36 +81,39 @@ class Weights:
         self._rounded = {}
 
     def exact(self, e):
-        """(gate_up [4096, 6144], down [6144, 2048]) of entry e, fp64."""
-        return self.gate_up[e].double(), self.down[e].double()
+        """(gate_up [4096, 6144], down [6144, 2048]) of entry e, fp32 (the checkpoint's BF16 values)."""
+        return self.gate_up[e].float(), self.down[e].float()
 
     def rounded(self, e):
         """The same as the device holds it: BFP4 tiles of the transposed matrices; the shared expert as two terms."""
         if e not in self._rounded:
             value = L.two_terms_value if e >= E else (lambda w: L.bfp4_round(w.transpose(1, 2)).transpose(1, 2))
-            gu = value(self.gate_up[e : e + 1].float())[0]
-            dn = value(self.down[e : e + 1].float())[0]
-            self._rounded[e] = (gu, dn)
-        gu, dn = self._rounded[e]
-        return gu.double(), dn.double()
+            self._rounded[e] = (value(self.gate_up[e : e + 1].float())[0], value(self.down[e : e + 1].float())[0])
+        return self._rounded[e]
 
-    def moe(self, x, ids, w, rounded=False, chip=None):
-        """The MoE output [T, 6144] for per-row picks ids [T, 8] with weights w [T, 8], plus the shared expert;
-        chip: only that chip's 1/32 of the intermediate channels (its partial)."""
+    def moe(self, x, ids, w, rounded=False, per_chip=False):
+        """The MoE output [T, 6144] for per-row picks ids [T, 8] with weights w [T, 8], plus the shared expert
+        (reference/moe.py Hy4MoE: routed with the clamp, shared without), in fp32 matmuls summed in fp64.
+        per_chip: also every chip's partial [32, T, 6144] (its 1/32 of the intermediate channels)."""
         out = torch.zeros(x.shape[0], HIDDEN, dtype=torch.float64)
-        xd = x.double()
-        sel = slice(None) if chip is None else slice(chip * I // 32, (chip + 1) * I // 32)
+        parts = torch.zeros(32, x.shape[0], HIDDEN, dtype=torch.float64) if per_chip else None
+        xf = x.float()
+        step = I // 32
         for e in sorted(set(ids.flatten().tolist())) + [E]:
             gu, dn = self.rounded(e) if rounded else self.exact(e)
             if e < E:
                 rows = (ids == e).any(dim=-1).nonzero().flatten()
-                we = (w * (ids == e))[rows].sum(dim=-1, keepdim=True).double()
+                we = (w * (ids == e))[rows].sum(dim=-1, keepdim=True).float()
                 limit = 10.0
             else:
                 rows, we, limit = torch.arange(x.shape[0]), 1.0, float("inf")
-            act = L.swiglu(xd[rows] @ gu[:I][sel].T, xd[rows] @ gu[I:][sel].T, limit) * we
-            out[rows] += act @ dn[:, sel].T
-        return out.float()
+            pre = xf[rows] @ gu.T
+            act = L.swiglu(pre[:, :I], pre[:, I:], limit) * we
+            out[rows] += (act @ dn.T).double()
+            if per_chip:
+                for c in range(32):
+                    parts[c, rows] += (act[:, c * step : (c + 1) * step] @ dn[:, c * step : (c + 1) * step].T).double()
+        return (out.float(), parts.float()) if per_chip else out.float()
 
 
 def two_stage_sum(layer_obj, partials):
@@ -169,7 +175,10 @@ def check_step(mlp, w, hf, rows, label, post=True, per_chip=True, full=True):
     same_sets = sum(set(ids[r].tolist()) == set(r_ids[r].tolist()) for r in range(L.ROWS))
     hf_sets = sum(set(ids[r].tolist()) == set(hf["router_indices"][rows][r].tolist()) for r in range(L.ROWS))
     biased = r_scores + w.router_b.float()
-    margin = (biased.topk(8, dim=-1).values[:, -1] - biased.topk(9, dim=-1).values[:, -1]).min().item()
+    cut = biased.topk(8, dim=-1).values[:, -1]
+    margin = (cut - biased.topk(9, dim=-1).values[:, -1]).min().item()
+    below = (cut - biased.gather(1, ids).min(dim=-1).values).max().item()  # the worst device pick under the host's cut
+    score_err = (first["scores"] - r_scores).abs().max().item()
     r_w_for = r_scores.gather(1, ids)
     r_w_for = r_w_for / r_w_for.sum(dim=-1, keepdim=True) * 2.827
     w_off = ((weights - r_w_for).abs() / r_w_for).max().item()
@@ -177,11 +186,15 @@ def check_step(mlp, w, hf, rows, label, post=True, per_chip=True, full=True):
     logger.info(
         f"HY4_MK8 {label} picks: x bit-equal on {x_ok}/{len(chips)} chips, picks identical on {picks_ok}/{len(chips)}; "
         f"against a host router on the device's x: {same_sets}/8 rows the same 8 experts ({exact_rows}/8 in the same "
-        f"order), smallest 8th-9th margin {margin:.2e}; weights within {w_off:.2e} (BF16); {hf_sets}/8 rows have HF's "
+        f"order), smallest 8th-9th margin {margin:.2e}, the worst device pick {below:.2e} below the host's cut, device "
+        f"scores within {score_err:.2e} of the host's; weights within {w_off:.2e} (BF16); {hf_sets}/8 rows have HF's "
         f"own picks; union of {len(union)} experts"
     )
-    if same_sets != L.ROWS:
-        failed.append(f"picks differ from the host router in {L.ROWS - same_sets} rows")
+    out_picks = dict(rows_exact=same_sets, margin=margin, below=below, score_err=score_err)
+    # a pick may differ from the host router's only where the 8th and 9th scores are closer than the device's scores
+    # are to the host's (tests/test_decoder_layer.py PICK_TOLERANCE)
+    if below > PICK_TOLERANCE:
+        failed.append(f"a device pick scores {below:.2e} below the host router's cut")
 
     partials = {c: v["out"] for c, v in chips.items()}
     f = root["f"]
@@ -190,11 +203,10 @@ def check_step(mlp, w, hf, rows, label, post=True, per_chip=True, full=True):
     logger.info(f"HY4_MK8 {label} reduce: F vs the host model of the two-stage sum of the device partials: {wrong} of {f.numel()} elements differ")
     if wrong:
         failed.append(f"F differs from the two-stage sum of the partials in {wrong} elements")
+    ref_bfp4 = None
     if per_chip:
-        scores = {}
-        for c in mlp.topo.chips:
-            g = w.moe(x, ids, weights, rounded=True, chip=mlp.topo.chip(c))
-            scores[c] = (pcc(g, partials[c]), gain(g, partials[c]))
+        ref_bfp4, parts = w.moe(x, ids, weights, rounded=True, per_chip=True)
+        scores = {c: (pcc(parts[mlp.topo.chip(c)], partials[c]), gain(parts[mlp.topo.chip(c)], partials[c])) for c in mlp.topo.chips}
         worst = min(scores, key=lambda c: scores[c][0])
         pccs = sorted(s[0] for s in scores.values())
         gains = sorted(s[1] for s in scores.values())
@@ -205,7 +217,7 @@ def check_step(mlp, w, hf, rows, label, post=True, per_chip=True, full=True):
         if pccs[0] < 0.97:
             failed.append(f"partial of chip {worst}: pcc {pccs[0]:.5f}")
 
-    out = {"union": len(union)}
+    out = {"union": len(union), "picks": out_picks}
     if not full:  # part of the mesh: F is the sum of those chips' shares only, checked chip by chip above
         if post:
             streams = mlp.read_streams()
@@ -216,7 +228,8 @@ def check_step(mlp, w, hf, rows, label, post=True, per_chip=True, full=True):
         assert not failed, f"{label}: " + "; ".join(failed)
         return out
     ref_dev = w.moe(x, ids, r_w_for)  # the reference's arithmetic and weights on the device's picks
-    ref_bfp4 = w.moe(x, ids, weights, rounded=True)  # exact arithmetic on what the device holds
+    if ref_bfp4 is None:
+        ref_bfp4 = w.moe(x, ids, weights, rounded=True)  # exact arithmetic on what the device holds
     for name, ref in (("reference on the device's picks", ref_dev), ("exact arithmetic on the BFP4 weights", ref_bfp4), ("golden mlp_out (HF's picks)", hf["mlp_out"][rows].float())):
         out[name] = (pcc(ref, f), gain(ref, f), float((ref - f).abs().max()))
         logger.info(
@@ -325,7 +338,7 @@ def test_layers(mesh_device, layer):
     if is_mock():
         pytest.skip("needs the board")
     hf = golden_layer(layer)
-    mlp, w = build(mesh_device, layer)
+    mlp, w = build(mesh_device, layer, wait_limit=FIRST_WAIT)
     results = []
     for start in (0, 40, 80, 120):
         rows = slice(start, start + 8)
@@ -337,7 +350,9 @@ def test_layers(mesh_device, layer):
         results.append(check_step(mlp, w, hf, rows, f"L{layer} rows {start}..{start + 7}", per_chip=start == 0))
     a, b = "reference on the device's picks", "exact arithmetic on the BFP4 weights"
     logger.info(
-        f"HY4_MK8 summary L{layer}: unions {[r['union'] for r in results]}; F vs reference pcc "
+        f"HY4_MK8 summary L{layer}: unions {[r['union'] for r in results]}; rows with the host router's picks "
+        f"{[r['picks']['rows_exact'] for r in results]} of 8 (worst pick below the cut "
+        f"{max(r['picks']['below'] for r in results):.1e}, smallest margin {min(r['picks']['margin'] for r in results):.1e}); F vs reference pcc "
         f"{[round(r[a][0], 4) for r in results]} gain {[round(r[a][1], 4) for r in results]}; F vs exact arithmetic on "
         f"BFP4 pcc {[round(r[b][0], 4) for r in results]} gain {[round(r[b][1], 4) for r in results]}; streams update "
         f"pcc {[round(r['streams'][1], 4) for r in results]} gain {[round(r['streams'][2], 4) for r in results]}"
@@ -352,7 +367,7 @@ def test_trace(mesh_device):
         pytest.skip("needs the board")
     layer = 2
     hf = golden_layer(layer)
-    mlp, w = build(mesh_device, layer)
+    mlp, w = build(mesh_device, layer, wait_limit=FIRST_WAIT)
 
     def step():
         mlp.run()

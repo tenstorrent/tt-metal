@@ -292,7 +292,7 @@ class MlpLayer:
 
     def read_chip(self, coord):
         """A chip's hub buffers: x as it arrived [8, 6144], its partial output [8, 6144], the MoE piece's status
-        words, the router's picks [8, 8] and weights [8, 8]."""
+        words, the router's scores [8, 256] (sigmoid, FP32), picks [8, 8] and weights [8, 8]."""
         chip = self.topo.chip(coord)
         dev = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[chip])
         picks = dev(self.op.picks).to(torch.int32) & 0xFFFF
@@ -300,6 +300,7 @@ class MlpLayer:
             "x": L.from_row_tiles(dev(self.op.x).float()),
             "out": L.from_row_tiles(dev(self.op.out).float()),
             "status": [int(v) & 0xFFFFFFFF for v in dev(self.op.status).flatten().tolist()],
+            "scores": L.from_row_tiles(dev(self.op.scores).float()),
             "ids": picks[:, :8],
             "weights": picks[:, 8:].contiguous().to(torch.int16).view(torch.bfloat16).float(),
         }
