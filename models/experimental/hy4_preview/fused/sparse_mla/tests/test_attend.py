@@ -36,9 +36,9 @@ COUNTS = {
 }
 
 
-def run_attend(device, cfg, kv, rows, lists, q_lat, layer, fidelity):
+def run_attend(device, cfg, kv, rows, lists, q_lat, layer, fidelity, op=None):
     """One launch. Returns the device partials (O, m, s) and the per-core status words."""
-    op = SparseMla(cfg, device)
+    op = op or SparseMla(cfg, device)
     sel = hs.make_selection(device, cfg, lists)
     q = hs.to_dev(op.queries_to_pages(q_lat), device, ttnn.bfloat16)
     out = hs.to_dev(torch.zeros(1, 1, cfg.users * cfg.head_groups, op.out_page_values), device, ttnn.bfloat16)
@@ -49,8 +49,9 @@ def run_attend(device, cfg, kv, rows, lists, q_lat, layer, fidelity):
     return op.pages_to_partials(ttnn.to_torch(out))
 
 
-def check_partials(cfg, got, rows, lists, q_lat, sink, layer, tag, floor):
+def check_partials(cfg, got, rows, lists, q_lat, sink, layer, tag, floor, op=None):
     o, m, s, status = got
+    first_user = next((u for u, ids in enumerate(lists) if ids.numel()), None)
     assert (status[:, :, 0] == 0x4D4B3353).all(), f"{tag}: a root core did not write its status page"
     assert (status[:, :, 1] == 0).all(), f"{tag}: a wait expired on a core: {status[:, :, 1].tolist()}"
     worst = {"o": 1.0, "ctx": 1.0}
@@ -62,6 +63,13 @@ def check_partials(cfg, got, rows, lists, q_lat, sink, layer, tag, floor):
             assert torch.equal(o[u], torch.zeros_like(o[u])) and torch.equal(s[u], torch.zeros_like(s[u]))
             assert torch.allclose(m[u].double(), rm), f"{tag}: user {u} empty partial max {m[u][:4].tolist()}"
             continue
+        if u == first_user and op is not None:
+            tile = op.last_ms[u, 0]
+            logger.info(
+                f"HY4_MK3 attend {tag} user {u} head 0: reference max {rm[0].item():.5f} sum {rs[0].item():.5f}; raw "
+                f"max/sum tile row 0, columns 0..7 and 16..19: {[round(v, 4) for v in tile[0, :8].tolist()]} "
+                f"{[round(v, 4) for v in tile[0, 16:20].tolist()]}"
+            )
         m_err = (m[u].double() - rm).abs().max().item()
         s_err = ((s[u].double() - rs).abs() / rs).max().item()
         o_pcc = pcc(o[u], ro)
@@ -92,9 +100,10 @@ def test_attend_random(device, counts, fidelity):
     gen = torch.Generator().manual_seed(7)
     q_lat = torch.randn(cfg.users, cfg.heads, cfg.width, generator=gen)
     sink = torch.randn(cfg.heads, generator=gen)
-    got = run_attend(device, cfg, kv, rows, lists, q_lat, layer, FIDELITY[fidelity])
+    op = SparseMla(cfg, device)
+    got = run_attend(device, cfg, kv, rows, lists, q_lat, layer, FIDELITY[fidelity], op)
     if got is not None:
-        check_partials(cfg, got, rows, lists, q_lat, sink, layer, f"random {counts} {fidelity}", floor=0.99)
+        check_partials(cfg, got, rows, lists, q_lat, sink, layer, f"random {counts} {fidelity}", floor=0.99, op=op)
 
 
 def _checkpoint_reference(layer):
@@ -145,10 +154,11 @@ def test_attend_checkpoint(device, layer, fidelity):
 
     kv, rows = hs.make_storage(device, cfg, cfg.users, held[..., : cfg.latent], held[..., cfg.latent :])
     lists = [hs.spread_ids(cfg, min(n, cfg.rows_per_slot), seed=40 + u) for u, n in enumerate(COUNTS["mixed"])]
-    got = run_attend(device, cfg, kv, rows, lists, q_lat, 0, FIDELITY[fidelity])
+    op = SparseMla(cfg, device)
+    got = run_attend(device, cfg, kv, rows, lists, q_lat, 0, FIDELITY[fidelity], op)
     if got is None:
         return
-    check_partials(cfg, got, rows, lists, q_lat, sink, 0, f"checkpoint layer {layer} {fidelity}", floor=0.99)
+    check_partials(cfg, got, rows, lists, q_lat, sink, 0, f"checkpoint layer {layer} {fidelity}", floor=0.99, op=op)
 
     o, m, s, _ = got
     worst_stored, worst_exact = 1.0, 1.0

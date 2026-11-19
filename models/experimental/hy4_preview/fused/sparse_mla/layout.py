@@ -212,3 +212,23 @@ def reference_ctx(q_lat: torch.Tensor, rows: torch.Tensor, sink: torch.Tensor, c
     combined = torch.cat([logits, sink.double().reshape(-1, 1)], dim=-1)
     probs = torch.softmax(combined - combined.max(dim=-1, keepdim=True).values, dim=-1)[:, :-1]
     return probs @ rows.double()[:, : cfg.latent]
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The merge tree of one user over the S-blocks that hold its chunks (mirrors kernels/sm_common.hpp)
+# ---------------------------------------------------------------------------------------------------------------
+MERGE_STEPS = 3
+
+
+def active_blocks(cfg: SparseMlaConfig, n: int) -> int:
+    return min(cfg.chunks(n), cfg.groups)
+
+
+def receives(r: int, n_act: int, s: int) -> bool:
+    """Does relative block r (= (block - user) % groups) receive a partial at step s?"""
+    return r < n_act and r % (2 << s) == 0 and r + (1 << s) < n_act
+
+
+def send_step(r: int) -> int:
+    """The step at which relative block r > 0 sends its partial to r - 2**step."""
+    return (r & -r).bit_length() - 1
