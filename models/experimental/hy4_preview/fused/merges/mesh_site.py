@@ -15,7 +15,11 @@ unchanged; what it adds to ``Site``:
 Members ``coords`` are (row, col) in the order that numbers the slots: member i's payload is in slot i on every
 member. Routes by the shape of the member set: the whole mesh -> "mesh" (four branches); a whole mesh row or
 column -> the collective's two walks; anything else (two chips, a few chips) -> one unicast route per other
-member, at most 12.
+member, at most 12. ``coords`` may also be several rings of one size (a list of lists: the rows or the columns of
+a rectangle of chips), as ``Site`` takes them; a chip is in at most one.
+
+``staging=False`` leaves the sender-side staging out: for a landing that a sender of another kind fills (the
+log-sum-exp merge's column stage), with only the landing-core protocol of collective.hpp in use.
 """
 
 from __future__ import annotations
@@ -37,21 +41,27 @@ class MeshSite(cl.Site):
         sender_core=cl.SENDER_CORE,
         dtype=ttnn.bfloat16,
         name: str = "mesh_site",
+        staging: bool = True,
     ):
         # Not Site.__init__: the slot stride and the buffer sizes differ. Every attribute Site's methods and
         # Fragment read is set here.
         self.mesh_device, self.name, self.dtype = mesh_device, name, dtype
         self.mesh_shape = tuple(mesh_device.shape)
         rows, cols = self.mesh_shape
-        ring = [tuple(c) for c in coords]
-        assert len(set(ring)) == len(ring) >= 2, "two or more distinct chips"
-        self.rings = [ring]
+        coords = list(coords)
+        many = isinstance(coords[0][0], (tuple, list))
+        self.rings = [[tuple(c) for c in ring] for ring in (coords if many else [coords])]
+        ring = self.rings[0]
         self.members = len(ring)
-        self.where = {coord: (ring, index) for index, coord in enumerate(ring)}
-        whole_mesh = ring == [(r, c) for r in range(rows) for c in range(cols)]
-        line = ring in (
-            [[(r, c) for c in range(cols)] for r in range(rows)] + [[(r, c) for r in range(rows)] for c in range(cols)]
-        )
+        assert self.members >= 2 and all(len(r) == self.members for r in self.rings), "rings of one size >= 2"
+        self.where = {}
+        for one in self.rings:
+            for index, coord in enumerate(one):
+                assert coord not in self.where, f"{coord} is in two rings of {name}"
+                self.where[coord] = (one, index)
+        whole_mesh = not many and ring == [(r, c) for r in range(rows) for c in range(cols)]
+        lines = [[(r, c) for c in range(cols)] for r in range(rows)] + [[(r, c) for r in range(rows)] for c in range(cols)]
+        line = all(one in lines for one in self.rings)
         self.routes = "mesh" if whole_mesh and rows > 1 and cols > 1 else "multicast" if line else "unicast"
         assert self.routes != "unicast" or self.members - 1 <= cl.PACKET_HEADERS_PER_RISC, "too many unicast routes"
 
@@ -71,7 +81,7 @@ class MeshSite(cl.Site):
         max_payload = int(ttnn.get_tt_fabric_max_payload_size_bytes())
         self.chunk_bytes = min(self.part_bytes, max_payload - max_payload % 16)
         self.landing_tiles = -(-2 * self.parity_stride // self.tile_bytes)  # per landing core
-        self.staging_tiles = -(-self.parts * self.slot_stride // self.tile_bytes)
+        self.staging_tiles = -(-self.parts * self.slot_stride // self.tile_bytes) if staging else 1
         self.tiles = -(-self.part_bytes // self.tile_bytes)
 
         self.landing = cl.tile_column(mesh_device, self.landing_core, self.landing_tiles, dtype, cores=self.parts)
