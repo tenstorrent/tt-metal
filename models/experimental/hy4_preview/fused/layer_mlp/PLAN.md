@@ -1,6 +1,7 @@
 # The MLP half of a decoder layer as one program on the 8x4 mesh: plan
 
-State of this file: written before the first board run (2026-11-19 21:40). Figures marked (mock) come from the mock
+State of this file: sections 1 to 9 written before the first board run (2026-11-19 21:40); section 10 on has what was
+measured since. Figures marked (mock) come from the mock
 Galaxy, (piece) from the pieces' own board logs (DESIGN.md section 8), (E) are estimates. Nothing here is measured
 on this program yet; the measured results go into the tests' docstrings and the report.
 
@@ -131,4 +132,140 @@ in section 10.
 Before the first board run of every multi-chip rung the lead gets the wait graph and the list of code paths that
 have never run on the board (RULES.md standing restriction).
 
-## 10. Measured (filled in as the rungs pass)
+## 10. Measured (2026-11-19, board; every log is /mnt/data/zni/hy4/logs/<name>.log)
+State: the program runs on all 32 chips with checkpoint weights of layers 1 to 5. Sections 1 to 9 are the plan as
+written before the first run; what changed since: the MoE piece is built with `router_candidates=True` (25 us of hub
+software instead of 82), and the site hands x over with two optional stamps.
+
+Transport alone (tests/test_transport.py; x bit-equal on every chip, F the exact sum, all words at rest, 3 rounds):
+| rung | chips | us per call, 8 calls per trace / own trace | X1' send side | X6 (root has x -> F on the site cores) |
+|---|---|---|---|---|
+| pair_row | 2 | 20.7 / 27.7 | 5.9 | 10.1 |
+| row | 4 | 31.4 / 37.8 | 10.2 | 16.6 |
+| col | 8 | 55.5 / 61.7 | 19.7 | 32.4 |
+| 8x4 | 32 | 62.1 / 68.9 | 11.9 | 45.1 (stage 1 landed 20.6, stage 2 landed 43.5, F written 57.0 us after the root's start) |
+Logs mk8b_xfer_{solo,pair_row,pair_col,row,col,galaxy_small,galaxy} (exact) and mk8b_xfer_lat_{pair,row,col,galaxy}.
+
+iHC norm stage on one chip (ihc_site/tests/test_norm_out.py, log mk8b_norm_board): x in the sender's staging is
+bit-equal to the fp32 model ((y * 1/RMS) * gamma rounded to BF16) on all 49152 elements, both site layouts, pre and
+post + pre, random and checkpoint parameters.
+
+The MLP program (tests/test_mlp_layer.py): rungs solo (root alone), pair_row, pair_col, 32 chips, each passing at
+its first run (logs mk8b_mlp_solo, _pair_row, _pair_col, _first, _first_cand). Checkpoint layers 1 to 5, four steps
+of 8 golden rows each (log mk8b_mlp_layers), and 8 steps of layer 2 replayed from ONE trace of [program, post
+program] with the root's streams rewritten in place between replays (log mk8b_mlp_trace):
+| | layers 1 to 5, 20 steps |
+|---|---|
+| y (pre-mix) against the reference on the same streams | max abs 2e-7 |
+| x against the reference norm | its BF16 rounding, nothing more |
+| x in the hub buffers; picks | bit-equal on 32 of 32 chips; identical on 32 of 32 |
+| picks against a host router on the device's x | 159 of 160 rows the host's 8 experts in the host's order; the one other row has an 8th-to-9th margin of 1.5e-5 and its worst pick is 2e-5 below the host's cut (device scores are within 1e-4 of the host's) |
+| each chip's partial against exact arithmetic on its BFP4 share | PCC 0.99997 or more, gain 0.982 to 0.993 |
+| F against the host model of the two-stage sum of the 32 device partials | bit-equal, every step |
+| F against the reference on the device's picks (checkpoint weights) | PCC 0.9917 to 0.9990, gain 0.973 to 0.984 |
+| F against exact arithmetic on the BFP4 weights (two terms for the shared expert) | PCC 0.99999, gain 0.986 to 0.988 |
+| what BFP4 alone costs (host: exact arithmetic on BFP4 against the reference) | PCC 0.9970 to 0.9974, gain 0.986 to 0.990 on layer 1 |
+| streams after the post against the golden streams_out; the layer update | PCC 0.9973 to 0.9999; update PCC 0.9905 to 0.9995, gain 0.971 to 0.985 |
+The gain of 0.986 to 0.988 against exact arithmetic on the stored weights is the LoFi `custom_mm` loss (the MoE
+piece measured the same on one chip); the rest of the distance to the reference is the BFP4 format.
+The ttnn layer on the same golden (tests/test_decoder_layer.py, BFP4 experts, recorded lowest values over layers 0 to
+5): mlp_out 0.9917, streams 0.9977, update 0.9925, |gain - 1| up to 0.019.
+
+Latency of the program, 8 rows, traced, 20 replays and one synchronize (tests/test_mlp_latency.py, log
+mk8b_mlp_latency2; zero expert weights, crafted router so the union is known; the form with the leading post is the
+same within 1 us):
+| union (+ the shared expert) | us per call, 8 calls per trace | as a trace of its own | rows per second of this half |
+|---|---|---|---|
+| 8 | 188 | 207 | 42.6 k |
+| 16 | 204 | 222 | 39.2 k |
+| 32 | 244 | 263 | 32.8 k |
+| 48 (what 8 real rows produce: 33 to 54 seen on layers 1 to 5) | 276 | 293 | 29.0 k |
+| 64 | 302 | 320 | 26.5 k |
+| 16 on 4 rows, 4 idle rows (union 24) | 221 | 239 | 18.1 k (4 rows) |
+| 32 on 4 rows, 4 idle rows (union 40) | 257 | 275 | 15.6 k (4 rows) |
+ttnn form of the same stages: 1752 us (PERF.md 3.2: pre-mix 302 + norm 96 + MoE input gather 20 + router 170 +
+dispatch 51 + experts 848 + combine 83 + shared expert 97 + post-mix 85): 5.8x to 9.3x. As tokens per second if all
+78 layers were this half alone: 8 / (78 x 276 us) = 372 tokens/s at a union of 48.
+An additional active row costs its new experts: 2.04 us per union slot ((302.8 - 188.3) / 56), 8 slots for a row
+that shares nothing, about 5 on average at real overlaps. An idle row (zero streams) costs nothing by itself, but
+the router always picks 8 experts per row, so idle rows together add one group of 8 slots (the 8 highest biases):
+12 to 16 us measured. Making them free needs a row mask in the MoE hub.
+
+Stages at a union of 48 (stamps of the last replay, us; the root's stages on the root's clock):
+| stage | us |
+|---|---|
+| root site: iHC pass + norm + 16 staging writes | 33.3 |
+| X1' send side (all packets handed to the routers, own copy counted) | 7.9 (x on the root's hub at 41.2) |
+| per chip: x multicast, router scores, top-8 merge, union, meta page, release | 69 to 71 (scores back at 41, the rest software on the hub) |
+| per chip: experts + shared expert (release to partial complete) | root 73 (4 gate|up cores per bank), others 77 to 126, median 91 |
+| per chip: partial handed on | 2 |
+| slowest chip, x to partial | 195 (a different chip every run; 143 to 195 over the 32 chips) |
+| root reduce: stage 1 landed / stage 2 landed / F written | 208 / 263 / 277 |
+| X6 from the last partial ready to F on the site cores (includes the broadcast's transit to that chip) | 36 to 40 |
+The root with 4 gate|up cores per bank is not the slowest chip. The spread between chips (the slowest is 20 to 30 %
+over the median, and not the same chip from run to run) sets the pass time: X6 starts when the last partial is in.
+DRAM bank endpoints differ between chips on this board (probe, log mk8b_mlp_latency2: the right-hand banks' nearest
+worker column is 7 on 15 chips and 6 on 17), and the MoE placement is computed from chip (0, 0); the slow chips are
+not only those 17.
+
+L1 (mock, log mk8b_mlp_mock): persistent tensors 702,720 B of address space per core; largest CB set 568,704 B (a
+root site core): 1,271,424 of 1,427,520 B on the root, 1,224,320 B on the other chips.
+
+## 11. What was adapted in each piece, and what the attention half reuses
+Adapted, without editing the piece unless said:
+- fused/moe (not edited): two `RoutedExperts` instances sharing the hub tensors (the root's with 4 gate|up cores per
+  bank and its hub / finishers / router cores moved by assigning `hub`, `fin`, `r_cores` before `descriptor()`); the
+  hub kernel swapped for `kernels/mlp_hub.cpp`, which renames `kernel_main` of `hub_router.cpp` and includes it; the
+  cores' constants (`_core_words`) and the router bias written with a replicating mesh mapper and `_core_words_key`
+  set, because the piece's own host writes are for one device; the weight streams as one mesh tensor from
+  `ttnn.from_host_shards`. It relies on these attribute names staying.
+- fused/ihc_site (edited, additive; its 241 mock cases pass): `norm_out` (the norm in the SFPU on the site cores,
+  the hand-over to the sender, `NormOut`), `per_row` (site shape), `cb_base` / `sem_base` (ids next to another
+  piece's buffers), `gamma_to_device`. Its three program semaphores are still there.
+- fused/collective (edited, additive; its 12 mock cases and its board ladder pass): `collective_sender.cpp` takes a
+  persistent ready word (first argument, bit 31), ops without an own slot (bit 8 of the route count), and a table
+  without routes. `Site` and `Fragment` are untouched.
+For `fused/layer_attn`, from `fused/layer_common/`:
+- `transport.Topology` / `Transport`: the persistent words, the staging and landings, `x_source_args()` (what the
+  root's x source needs to feed the broadcast), `feed_args(coord)` + `hy4l::feed_reduce` (a hub hands its chip's
+  partial on), `add_sender(desc, coord)`, `add_reduce(desc, coord, f_targets, f_address)`, `status()` / `reset()` /
+  `stamps()`. X1 and X5 of the attention program are this broadcast and this reduce (X5 is a sum to the root).
+- `sender.Sender`: any further op of the chip's one sender core (Xa, X3, X4 as explicit ops: landing core, address,
+  counter word, routes), 16 ops per chip.
+- `kernels/layer_common.hpp`: the words, bounded waits, `take_word`, stamps; `kernels/xfer_hub.cpp` as the
+  smallest hub.
+- `IhcSite.program(norm_out=NormOut(...))` on the root for the leading iHC pass of either program.
+- the per-chip assembly pattern of `layer_mlp/program.py` `_chip_program`: take a piece's ProgramDescriptor, swap or
+  wrap its hub, append reduce cores, the root's site and the sender (the sender last, after every other semaphore).
+- the launch / hand-over scheme of section 4 and the rung ladder of `tests/test_transport.py`.
+
+## 12. What limits a pass to 8 rows, and what 16 rows would need (analysis only, nothing built)
+| link of the chain | what holds 8 | 16 rows is |
+|---|---|---|
+| transport (X1', X6) | nothing: payload bytes | a parameter (196,608 B). Time about x 2: X1' send 8 -> 14 us, X6 38 -> about 60 us with 4 reduce cores. L1: staging + landings 393 KB -> 786 KB, which does not fit; with 8 reduce cores 491 KB |
+| iHC site | the page layout: a face is one [8 rows, 32 columns] row tile; coefficients, statistic and exchange partials are per 8 rows (two groups of 4 in the SFPU) | two row blocks through the same sweeps: a loop over blocks around each stage, a second coefficient / statistic page, partials of 1 KB. fn is fetched once. Streams, y, F, x double in L1 (about +75 KB per site core at 16 cores). Kernel work, not a rewrite |
+| MoE x and activations | `[8, 32]` row tiles as custom_mm's left operand (row counts 1 / 2 / 4 / 8) | two tiles side by side: gate|up and router matmuls run twice on each weight block (the block is streamed once), two partial tiles per unit, two activation tiles per pair |
+| MoE down | one DST acquire holds a core's output tiles for the whole union: 6 columns a core today, 8 fp32 tiles at most | 12 tiles for 16 rows do not fit: 6 down cores per bank with 4 columns each (and 4 gate|up cores per bank: the rect layout has room for exactly that), or the down weights streamed twice |
+| MoE router | 8 rows of scores per tile; the hub's top-8 software is per row (about 3.4 us a row) | two score tiles; the hub's software doubles (28 -> 55 us) unless the rows are spread over the router cores |
+| MoE union tables and buffers | MAX_SLOTS 80, MAX_UNITS 640; the activation and partial buffers hold every slot of the run and scale with slots x rows | a rewrite of those hand-overs: for about 130 slots and 16 rows the partial buffer alone would be 721 KB. They have to become rings |
+| L1 | 1.27 MB of 1.43 MB on the root | does not fit as it is: x 196 KB as hub tensor AND as a CB on every core, the output buffer 196 KB, transport 491 KB. Needs the down cores writing straight into the sender's staging / the reduce cores' slots (drops the output buffer and 2 us) and the broadcast landing in the hub's x CB |
+Estimate of a 16-row pass of this half from the measured stages (E; union of 16 rows about 80 experts, from the 8-row
+unions' 81 % of a uniform draw): site 33 -> 43, X1' 8 -> 14, router phase 69 -> 100 (75 with the top-8 spread over
+cores), experts 91 median / 126 max at 49 slots -> 150 / 190 at 81 slots if the stream stays the bound (1.8 us a
+slot; the matmuls double, which is not measured), X6 38 -> 60 (35 with 8 reduce cores and the sum on arrival),
+launch and close 8: about 410 us, 360 with the two cheaper variants. Rows per second of this half: 29.0 k at 8
+rows, 39 k to 44 k at 16: 1.35x to 1.5x.
+
+## 13. Open, in order of what it would take off the 276 us
+1. The slowest chip: 195 us x-to-partial against a median of 160. Per-chip placement (the bank endpoints differ
+   between chips) and whatever makes single chips late in single passes.
+2. The router phase, 69 us on every chip. Moving the router to one chip and broadcasting its result does NOT shorten
+   the path: the root's router takes the same 69 us and its result then needs a broadcast (about 8 us) where today
+   every chip starts its own router when x arrives; it would free 8 cores and 3 MB of DRAM reads per chip (room for 8
+   reduce cores). What shortens it is the router itself (scores back at 41 us, 28 us of software).
+3. X6, 36 to 40 us after the last partial: the stage-2 sum of 8 slots x 12 tiles is 13.5 us, the stage-1 sum about
+   6 us. Summing each slot as it lands (a counter word per slot, an fp32 running sum) leaves one slot's work after
+   the last arrival: about 15 us less. 8 reduce cores halve both sums.
+4. The root's site, 33 us, of which the fn pages from DRAM are a large part (the site alone is 21 us at 16 cores
+   with resident parameters).
+5. Idle rows: a row mask in the hub (12 to 16 us when some rows are idle).

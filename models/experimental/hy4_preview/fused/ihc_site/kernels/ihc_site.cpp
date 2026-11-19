@@ -265,6 +265,7 @@ void kernel_main() {
 #elif defined(COMPILE_FOR_BRISC)
 
 void kernel_main() {
+    [[maybe_unused]] const uint32_t started = norm_out ? get_timestamp_32b() : 0;
     if constexpr (do_pre && !probe && !empty_program && (stop_after == 0 || stop_after >= 3)) {
         // runtime args: [index of this core, root noc x, root noc y, (noc x, noc y) of every site core]
         const uint32_t index = get_arg_val<uint32_t>(0);
@@ -309,7 +310,8 @@ void kernel_main() {
         }
         if constexpr (norm_out && stop_after == 0) {
             // runtime args from 3 + 2 K: sender core NoC x | y << 16, this core's place in its staging, the sender's
-            // ready word, the op's ready bit, the gather word (on the root core), the status word (on the root core)
+            // ready word, the op's ready bit, the gather word (on the root core), the status word (on the root core),
+            // where the root core leaves two stamps (0: nowhere)
             constexpr uint32_t base = 3 + 2 * K;
             const uint32_t sender = get_arg_val<uint32_t>(base);
             const uint32_t sx = sender & 0xFFFF;
@@ -341,6 +343,13 @@ void kernel_main() {
                 }
                 noc_semaphore_inc(get_noc_addr(sx, sy, get_arg_val<uint32_t>(base + 2)), get_arg_val<uint32_t>(base + 3));
                 noc_async_atomic_barrier();
+                // measurement: this kernel's start and the moment the op was made ready (wall clock, low words)
+                const uint32_t stamps = get_arg_val<uint32_t>(base + 6);
+                if (stamps != 0) {
+                    volatile tt_l1_ptr uint32_t* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stamps);
+                    t[0] = started;
+                    t[1] = get_timestamp_32b();
+                }
             }
         }
     }

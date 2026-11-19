@@ -97,7 +97,11 @@ class MlpLayer:
         self.timing = timing
         share = L.tp_share(32)
         defines = list(moe_defines) + ([("HY4_TIMING", "1")] if timing else [])
-        kwargs = dict(router=True, num_experts=E, n_plain=1, plain_id0=E, plain_terms=2, mode="rect", down_per_bank=4)
+        # the MoE piece's measured best: rectangular placement, 4 down cores per bank, the router cores cutting
+        # their 32 experts to each row's 8 best so that the hub merges 8 short lists (25 us of software against 82)
+        kwargs = dict(
+            router=True, num_experts=E, n_plain=1, plain_id0=E, plain_terms=2, mode="rect", down_per_bank=4, router_candidates=True
+        )
         kwargs.update(moe_kwargs or {})
         self.op = moe.RoutedExperts(mesh_device, share, defines=defines, **kwargs)
         self.op_root = moe.RoutedExperts(mesh_device, share, defines=defines, **dict(kwargs, gate_up_per_bank=root_gate_up))
@@ -196,6 +200,7 @@ class MlpLayer:
             gather=self.t.word_address(tp.W_GATHER),
             status=self.t.word_address(tp.W_STATUS),
             wait_limit=self.t.wait_limit,
+            stamps=self.t.word_address(tp.W_STAMP) if self.timing else 0,
         )
 
     def _chip_program(self, coord, post):

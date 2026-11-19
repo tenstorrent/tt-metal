@@ -125,6 +125,7 @@ class NormOut:
     gather: int
     status: int
     wait_limit: int = 30_000_000
+    stamps: int = 0  # measurement: two L1 words on site core 0 for (writer start, op made ready), wall clock; 0: none
 
 
 def site_cores(num_cores: int, origin=(0, 0), per_row: int = 8):
@@ -462,7 +463,7 @@ class IhcSite:
         norm_args = lambda k: (
             []
             if norm_out is None or not do_pre
-            else [norm_out.sender, norm_out.staging + k * shard, norm_out.ready, norm_out.ready_bit, norm_out.gather, norm_out.status]
+            else [norm_out.sender, norm_out.staging + k * shard, norm_out.ready, norm_out.ready_bit, norm_out.gather, norm_out.status, norm_out.stamps]
         )
         per_core = PerCoreRuntimeArgsDescriptor(
             ncrisc_args=[

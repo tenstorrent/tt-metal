@@ -39,3 +39,21 @@ def test_probe_grid(mesh_device):
             f"L1 tensors {l1(mesh_device)[1] - before} B; sync at {op.sync.buffer_address():#x}"
         )
         logger.info(f"HY4_MK8 probe MoE G={G} D={D} readers {op.placement.describe()}")
+
+
+@galaxy
+def test_probe_anchors(mesh_device):
+    """The DRAM banks' nearest worker cores chip by chip: the MoE piece places its readers by chip (0, 0)'s."""
+    rows, cols = tuple(mesh_device.shape)
+    seen = {}
+    for r in range(rows):
+        for c in range(cols):
+            try:
+                a = mesh_device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0, ttnn.MeshCoordinate(r, c))
+            except TypeError as e:
+                logger.info(f"HY4_MK8 probe anchors: no per-chip query ({e})")
+                return
+            key = tuple((v.x, v.y) for v in ([a[b] for b in sorted(a)] if isinstance(a, dict) else list(a)))
+            seen.setdefault(key, []).append((r, c))
+    for key, chips in seen.items():
+        logger.info(f"HY4_MK8 probe anchors {list(key)}: {len(chips)} chips {chips if len(chips) < 32 else 'all'}")
