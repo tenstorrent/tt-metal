@@ -153,7 +153,7 @@ class Stack:
         # every host write into an L1 tensor from here on is registered (hostwrites.py): the restore list after
         # something else wrote over the step's L1. (An AttnLayer handed in was built before: its tensors show up as
         # unregistered.)
-        self.hw = hostwrites.install()
+        self.hw = hostwrites.install(mesh_device)
         if attn is None:
             # (sink_args: a layer's sink peer is 8 runtime arguments of the merge cores' kernel, no L1 tensor)
             attn = A.AttnLayer(
@@ -161,6 +161,17 @@ class Stack:
                 **dict(dict(sink_args=True), **(attn_kwargs or {})),
             )
         self.a = attn
+        # the arena is scratch (fused/layer_attn PLAN.md: every data range is written by a step before the step reads
+        # it; this model's PLAN.md section 26, run A2, is the evidence) but the three groups' status words, which must be
+        # zero at rest
+        from models.experimental.hy4_preview.fused.projections import program as PJ
+
+        if attn.arena.is_allocated() and not self.hw.unregistered({"arena": attn.arena}):
+            self.hw.scratch(
+                attn.arena,
+                [(hub, off, 4 * PJ.STATUS_WORDS) for hub, off in ((A.PRE_HUB, A.A_PRE_STATUS), (A.QUERY_HUB, A.A_Q_STATUS), (A.POST_HUB, A.A_POST_STATUS))],
+                "fused/model/PLAN.md section 26",
+            )
         self.chips = None if attn.topo.whole_mesh else list(attn.topo.chips)
         self.topo = attn.topo
         self.site = attn.site

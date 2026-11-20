@@ -18,8 +18,10 @@ ttnn.create_global_semaphore; a call from this model's modules whose target is a
     unregistered(tensors)   L1 tensors (model/reserve.py device_tensors) the host never wrote: a step must write
                 them before it reads them (a trace's own temporaries are such)
 
-What is NOT decided here by hand: nothing is left out because it "is written by the step anyway": the arena's 307 KB
-per core are rewritten with their zeros as well. That is the cost of the mechanical list: bytes() per chip.
+What is NOT decided here by hand: nothing is left out because it "is written by the step anyway". One tensor carries a
+declaration of its owner's design instead: scratch(tensor, zero_ranges, defined) (the attention's arena: data ranges a
+step writes before it reads them, and status words that must be zero at rest). The host's restore rewrites it whole
+all the same; plan() is what a program on the device writes.
 """
 
 from __future__ import annotations
@@ -31,7 +33,7 @@ from loguru import logger
 
 import ttnn
 
-SCOPE = "models.experimental.hy4_preview"
+SCOPE = "models.experimental.hy4_preview.fused"  # the fused model's packages: only their writes are registered
 ITEM = {"UINT32": 4, "INT32": 4, "FLOAT32": 4, "BFLOAT16": 2, "UINT16": 2, "UINT8": 1}
 
 _installed = None
@@ -42,6 +44,7 @@ class Entry:
         self.tensor, self.host, self.where, self.address = tensor, host, where, address
         self.writes = 1
         self.per_step = False
+        self.scratch = None  # (zero ranges [(core, offset, bytes)], where that is defined): see HostWrites.scratch
 
     def live(self) -> bool:
         try:
@@ -84,6 +87,7 @@ class HostWrites:
         self.semaphores = []  # (semaphore, initial value, where)
         self.orig = {}
         self.enabled = True
+        self.refused = {}  # calling line outside the fused model's packages -> count of L1 writes not registered
 
     # ------------------------------------------------------------------------------------------ the wrappers
     def _register(self, tensor, host, where):
@@ -91,8 +95,19 @@ class HostWrites:
         old = self.entries.get(address)
         entry = Entry(tensor, host, where, address)
         if old is not None and old.live() and old.tensor is tensor:
-            entry.writes, entry.per_step = old.writes + 1, old.per_step
+            entry.writes, entry.per_step, entry.scratch = old.writes + 1, old.per_step, old.scratch
         self.entries[address] = entry
+
+    def _mine(self, depth=3):
+        """(the caller is one of the fused model's modules, where). A host write into an L1 tensor from elsewhere is
+        refused (not registered) and logged once per calling line: it is not this model's to restore."""
+        module, where = _caller(depth)
+        if module.startswith(SCOPE):
+            return True, where
+        if where not in self.refused:
+            logger.warning(f"HY4 host write into an L1 tensor from outside the fused model ({where}): not registered")
+        self.refused[where] = self.refused.get(where, 0) + 1
+        return False, where
 
     def install(self):
         orig_from_torch, orig_to_device = ttnn.from_torch, ttnn.to_device
@@ -107,8 +122,8 @@ class HostWrites:
             out = orig_from_torch(*args, **kw)
             device = kw.get("device")
             if reg.enabled and device is not None and _is_l1(out):
-                module, where = _caller()
-                if module.startswith(SCOPE):
+                mine, where = reg._mine()
+                if mine:
                     host_kw = {k: v for k, v in kw.items() if k in ("dtype", "layout", "pad_value", "tile")}
                     if len(args) > 1:
                         host_kw["dtype"] = args[1]
@@ -119,24 +134,23 @@ class HostWrites:
         def to_device(tensor, *args, **kw):
             out = orig_to_device(tensor, *args, **kw)
             if reg.enabled and _is_l1(out):
-                module, where = _caller()
-                if module.startswith(SCOPE):
+                mine, where = reg._mine()
+                if mine:
                     reg._register(out, tensor, where)
             return out
 
         def copy_host_to_device_tensor(host, device_tensor, *args, **kw):
             out = orig_copy(host, device_tensor, *args, **kw)
             if reg.enabled and _is_l1(device_tensor):
-                module, where = _caller()
-                if module.startswith(SCOPE):
+                mine, where = reg._mine()
+                if mine:
                     reg._register(device_tensor, host, where)
             return out
 
         def create_global_semaphore(device, cores, initial_value, *args, **kw):
             sem = orig_semaphore(device, cores, initial_value, *args, **kw)
-            module, where = _caller()
-            if reg.enabled and module.startswith(SCOPE):
-                reg.semaphores.append((sem, int(initial_value), where))
+            if reg.enabled and reg._mine()[0]:
+                reg.semaphores.append((sem, int(initial_value), _caller()[1]))
             return sem
 
         ttnn.from_torch, ttnn.to_device = from_torch, to_device
@@ -158,6 +172,38 @@ class HostWrites:
         for t in tensors:
             if t is not None and _is_l1(t) and _address(t) in self.live():
                 self.entries[_address(t)].per_step = True
+
+    def scratch(self, tensor, zero_ranges, defined):
+        """``tensor`` is scratch: every range of it is written by a step before the step reads it, EXCEPT
+        ``zero_ranges`` [(core (x, y), offset, bytes)], which must be zero at rest. ``defined``: where the piece says
+        so. A property of the piece that owns the tensor, declared where the Stack takes the tensor over; the host's
+        restore still rewrites the whole tensor (its last host-written contents: zeros), a program on the device
+        zeroes the ranges only (plan())."""
+        entry = self.live().get(_address(tensor))
+        assert entry is not None, "scratch: the host never wrote this tensor"
+        entry.scratch = ([(tuple(c), int(o), int(n)) for c, o, n in zero_ranges], defined)
+
+    def plan(self) -> dict:
+        """What a restore on the device writes, per chip: {"zero": [(address, where, cores or None for every core of
+        the tensor, offset, bytes)], "store": [(address, where, bytes per chip)], "semaphores": n, "bytes": {...}}.
+        A tensor whose last host-written contents are all zero is zeroed whole; a scratch tensor only in its ranges."""
+        zero, store = [], []
+        for e in self.live().values():
+            if e.per_step:
+                continue
+            if e.scratch is not None:
+                for core, offset, n in e.scratch[0]:
+                    zero.append((e.address, e.where, [core], offset, n))
+                continue
+            shards = ttnn.get_device_tensors(e.host)
+            if all(not bool(ttnn.to_torch(sh).contiguous().view(torch.uint8).any()) for sh in shards):
+                zero.append((e.address, e.where, None, 0, e.bytes()))
+            else:
+                store.append((e.address, e.where, e.bytes()))
+        return {
+            "zero": zero, "store": store, "semaphores": len(self.semaphores),
+            "bytes": {"zero": sum(z[4] for z in zero), "store": sum(x[2] for x in store)},
+        }
 
     def bytes(self, per_step=False) -> int:
         return sum(e.bytes() for e in self.live().values() if per_step or not e.per_step)
@@ -212,10 +258,14 @@ class HostWrites:
         return bad
 
 
-def install() -> HostWrites:
-    """The process's registry (made and installed at the first call)."""
+def install(mesh_device) -> HostWrites:
+    """The process's registry (made and installed at the first call). A registry belongs to one opened mesh: with
+    another one (the next test of a session) it starts empty: the tensors and semaphores of a closed mesh are gone."""
     global _installed
     if _installed is None:
         _installed = HostWrites().install()
         logger.debug("HY4 host writes into L1 are registered from here on")
+    if getattr(_installed, "mesh", None) is not mesh_device:
+        _installed.entries, _installed.semaphores, _installed.refused = {}, [], {}
+        _installed.mesh = mesh_device
     return _installed
