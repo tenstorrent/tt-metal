@@ -1503,6 +1503,18 @@ TABLE = {
         "write every position up to actual_end (only what is served is clamped at cap). Only the serving runtime reads "
         "it; the model's own layer calls take the end they are given",
     ),
+    "COMPRESS_KV_SERVE": Setting(
+        "sources",
+        ("sources", "alias"),
+        "Migration-configs open point 8 (decode's review: reuse layers get compressed KV through alias_rows too). How "
+        "1_compress_kv_r2 / 3_compress_kv_r1 serve the compressed-KV reuse layers (3-7 -> 2, 9-13 -> 8, 15-19 -> 14, "
+        "21-39 -> 20; every layer of a source's ratio whose kv_source_of is that source). sources (the default, the "
+        "path before) = the table lists those configs on the KV sources only; decode must then run "
+        "DSV41_MIGRATION_COMPRESS_KV=sources to pair, and its reuse layers resume without compressed history. alias = "
+        "the reuse layers' entries are their source's records (same noc_addr, size, positions and device group, as "
+        "REINDEX_SERVE=alias does for the index keys): no slab of their own, nothing written for them; decode pairs "
+        "with its default DSV41_MIGRATION_COMPRESS_KV=all and the KV Manager fills each reuse layer from its source",
+    ),
     "REINDEX_SERVE": Setting(
         "alias",
         ("alias", "copy"),

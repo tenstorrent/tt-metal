@@ -57,7 +57,7 @@ import torch
 import ttnn
 
 from ..attention import SNAP, WindowGeometry, snapshot_cap, window_keep
-from ..compressor import FP8_ROW_BYTES, fp8_rows_decode, index_k_fp8, reindex_alias, reindex_layers
+from ..compressor import FP8_ROW_BYTES, compress_kv_alias, fp8_rows_decode, index_k_fp8, reindex_alias, reindex_layers
 from ..served import CacheSlab, alloc_served
 
 RECORD = 32  # tokens per record (tools/launch_harness/tables.py: chunk_n_tokens)
@@ -95,7 +95,16 @@ def served_configs(cfg, layer_ids: list[int], keep: str | None = None) -> list[d
     for r, (cn, ik) in ((2, CONFIG_ORDER[1:3]), (1, CONFIG_ORDER[3:5])):
         src = [i for i in layer_ids if cfg.is_kv_source(i) and cfg.ratio(i) == r]
         if src:
-            out.append(dict(name=cn, kind="compress_kv", ratio=r, width=cfg.head_dim, dedup=True, layers=src))
+            ckv = dict(name=cn, kind="compress_kv", ratio=r, width=cfg.head_dim, dedup=True, layers=src)
+            if compress_kv_alias():  # COMPRESS_KV_SERVE=alias (open point 8): reuse layers' entries are their source's
+                users = {
+                    j: cfg.kv_source_of(j)
+                    for j in layer_ids
+                    if cfg.ratio(j) == r and not cfg.is_kv_source(j) and cfg.kv_source_of(j) in src
+                }
+                if users:
+                    ckv.update(layers=sorted(src + list(users)), of=users, alias=True, alloc=list(src))
+            out.append(ckv)
             idx = dict(name=ik, kind="index_k", ratio=r, width=cfg.index_dim, dedup=False, layers=src)
             if fp8:  # P.39: Blaze's rows, also under the re-index layers reading these keys (source of each: "of")
                 mirrors = {j: i for i in src for j in reindex_layers(cfg, layer_ids, i)}
