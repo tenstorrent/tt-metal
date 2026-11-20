@@ -898,7 +898,9 @@ The append core needs 31 us after its tiles arrive (4 to lay them out, 27 for th
 the write) and is done 9 to 16 us BEFORE the chip's last X3 landing on every chip: it is not on P1's critical path.
 The 6.4 us it adds to the traced P1 are therefore not its arithmetic but what the bigger program costs at launch
 (3 more kernels, 20 more buffers and a frame-table buffer on one more core) and one more sender op per pool chip;
-what of that remains in the P1 + P2 trace of the layer is not measured yet.
+in the P1 + P2 trace of the layer (tests/test_layer.py test_latency, 32 chips, 8 per trace, logs mk8a_layer_lat_plain,
+mk8a_layer_lat_append) it is 3.0 us: 275.1 us per step without the append, 278.1 us with it (303.6 and 308.7 as
+traces of their own).
 
 If the truncating cast's bias is undone by ONE scalar at read instead (lead, 2026-11-20; a host control is running
 in the model piece): c = 1 / 0.959 on the FP8 part of every stored row. In this half the stored k_pass is read in

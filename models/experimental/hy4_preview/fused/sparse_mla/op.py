@@ -165,6 +165,7 @@ class SparseMla:
         # frames: the row reader takes a row's address from fused/kv_store's frame table of its user instead of the
         # slot arithmetic (kernels/sm_reader.cpp SM_FRAMES). True: today's slot-major store (identity tables: the
         # same bytes); a kv_store Geometry: that layout (a frame-major pool), tables from set_frames.
+        self.device, self.mcast_defines, self.timing = device, [], None
         self.geometry = self.frame_tables = None
         if frames is None:
             frames = FRAMES_DEFAULT
@@ -181,6 +182,21 @@ class SparseMla:
             self.frame_tables = kv_device.FrameTables(device, reader_cores, rows=cfg.users)
             if frames.frame_stride == 1:
                 self.set_frames([frames.identity_table(u) for u in range(cfg.users)])
+
+    def mcast_timing(self):
+        """Measurement only: build the K sender with stamps around its multicasts (kernels/sm_mcast.cpp
+        SM_MCAST_TIMING) from now on; read_mcast_timing() returns them."""
+        from models.experimental.hy4_preview.fused.layer_common import transport as tp
+
+        self.reader_cores = [(x0, y) for x0 in (X0_LEFT, X0_RIGHT) for y in range(self.cfg.groups)]
+        self.timing = tp.core_buffer(self.device, self.reader_cores, 64, ttnn.uint32, width=16)
+        ttnn.synchronize_device(self.device)
+        self.mcast_defines = [("SM_MCAST_TIMING", f"{tp.address(self.timing)}u")]
+
+    def read_mcast_timing(self, device_index: int = 0) -> torch.Tensor:
+        """[reader cores (left column rows 0..7, then right), 16] int64: the K sender's words of the last launch."""
+        t = ttnn.to_torch(ttnn.get_device_tensors(self.timing)[device_index]).to(torch.int64) & 0xFFFFFFFF
+        return t.reshape(len(self.reader_cores), 16)
 
     def set_frames(self, tables):
         """tables: 8 x 128 frame bases, one table per user (kv_store's KvStore.table). In place."""
@@ -477,7 +493,7 @@ class SparseMla:
                 core_ranges=self.readers,
                 compile_time_args=sel_ct,
                 named_compile_time_args=named_r,
-                defines=defines,
+                defines=list(defines) + self.mcast_defines,
                 common_runtime_args=[sel.buffer_address()] + self.coords,
                 config=_dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_0),
             ),
