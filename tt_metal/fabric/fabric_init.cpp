@@ -111,6 +111,9 @@ std::unique_ptr<tt::tt_metal::Program> compile_fabric_program(
     if (env_impl.get_control_plane().get_fabric_context().get_rtoptions().get_generate_fabric_manifest()) {
         build.builder->publish_manifest_chip();
     }
+    if (const auto& extension = env_impl.get_fabric_program_extension()) {
+        extension(device, *build.program);
+    }
     build.program->impl().compile(
         device, env_impl.get_control_plane().get_fabric_context().get_rtoptions().get_fast_dispatch());
     return std::move(build.program);
