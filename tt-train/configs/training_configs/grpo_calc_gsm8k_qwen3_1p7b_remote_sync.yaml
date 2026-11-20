@@ -1,0 +1,52 @@
+# Two-rank Qwen3-1.7B GRPO on Calc-gsm8k with the calculator tool: 2 TTML training chips (rank 0)
+# + 2 TTT rollout chips (rank 1), 4 chips on one host.
+# Launch with grpo/run_remote_rollout.sh --example calc_gsm8k.
+
+training_config:
+  model_config: "${TT_METAL_RUNTIME_ROOT}/tt-train/configs/model_configs/qwen3_17b.yaml"
+
+  # HuggingFace Hub id of the tool-calling SFT checkpoint of Qwen3-1.7B-Base (the GRPO starting point).
+  model_source: "<SFT_HUB_ID>"
+  seed: 42
+
+  optimizer:
+    type: MorehAdamW
+    lr: 1.0e-6
+    beta1: 0.9
+    beta2: 0.999
+    epsilon: 1.0e-8
+    weight_decay: 0.0
+    amsgrad: false
+    kahan_summation: false
+
+  grpo_config:
+    rollout_backend: "ttt_remote_sync"
+    epsilon: 0.2
+    per_device_train_batch_size: 4
+    num_iterations: 1
+    gradient_accumulation_steps: 8    # 2 chips x 4 x 8 = 64 completions = 8 prompts x 8
+    logging_steps: 1
+    checkpointing: true
+    checkpoint_interval: 50
+    prompts_to_train: 2400            # 300 optimizer steps x 8 prompts
+    temperature: 1.0
+    max_completion_length: 1024       # all turns and tool responses
+    num_generations: 8
+    lr_scheduler_type: "constant_with_warmup"
+    warmup_steps: 5
+    use_clip_grad_norm: true
+    clip_grad_norm_max_norm: 1.0
+    multi_turn:
+      max_turns: 16
+
+device_config:
+  enable_ddp: true
+  mesh_shape: [1, 2]
+  device_ids: [0, 1]
+
+# Rollout rank (rank 1) settings. max_batch_size covers one generate call
+# (64 completions over the 2 rollout chips).
+remote_rollout_config:
+  mesh_shape: [1, 2]
+  max_batch_size: 32
+  max_seq_len: 2048
