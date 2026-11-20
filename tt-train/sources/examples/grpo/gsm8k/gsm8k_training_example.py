@@ -12,9 +12,7 @@ from typing import List
 from datasets import load_dataset
 from ttml.common.config import DeviceConfig, TrainingConfig, get_model_config, load_config
 from ttml.common.utils import get_tt_metal_runtime_root, set_seed
-from ttml.trainers import GRPOTrainer, get_grpo_config
-
-from gsm8k_utils import (
+from ttml.datasets.gsm8k import (
     ANSWER_CLOSE,
     ANSWER_OPEN,
     FORMAT_RE,
@@ -25,6 +23,7 @@ from gsm8k_utils import (
     extract_tag_answer,
     format_prompt,
 )
+from ttml.trainers import GRPOTrainer, get_grpo_config
 
 
 def correctness_reward(completions, answer, **kwargs) -> List[float]:

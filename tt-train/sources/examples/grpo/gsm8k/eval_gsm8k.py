@@ -34,10 +34,7 @@ import ttnn
 from datasets import load_dataset
 from transformers import AutoConfig, AutoTokenizer
 from ttml.common.utils import get_tt_metal_runtime_root
-from ttml.trainers.grpo_trainer.remote_rollout.ttt_presets import bf16_attn_bfp8_mlp_optimizations, stop_and_pad
-from ttml.trainers.grpo_trainer.remote_rollout.ttt_rollout_sampler import TTTRolloutSampler
-
-from gsm8k_utils import (
+from ttml.datasets.gsm8k import (
     ANSWER_CLOSE,
     ANSWER_OPEN,
     FORMAT_RE,
@@ -48,6 +45,8 @@ from gsm8k_utils import (
     extract_tag_answer,
     format_prompt,
 )
+from ttml.trainers.grpo_trainer.remote_rollout.ttt_presets import bf16_attn_bfp8_mlp_optimizations, stop_and_pad
+from ttml.trainers.grpo_trainer.remote_rollout.ttt_rollout_sampler import TTTRolloutSampler
 
 TAGS = (THINK_OPEN, THINK_CLOSE, ANSWER_OPEN, ANSWER_CLOSE)
 TOP_K = 32
