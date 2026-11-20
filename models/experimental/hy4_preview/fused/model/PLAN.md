@@ -139,6 +139,178 @@ Latency: one trace of the whole step, 20 replays and one synchronize; per progra
 halves' own figures; tokens/s = 8 / step time; extrapolation to 78 layers = 21 full-indexer layers still missing
 their scan, stated as such.
 
-## 9. 78 layers (plan only; filled in with the measured numbers in section 12)
-Per-layer L1 state must go to DRAM, and the MLP program must become one program: both are changes inside the
-pieces (requests, section 11).
+## 9. What changed against sections 1 to 8 while building
+- A canary was added on the lead's request (`kernels/canary.cpp`, the only kernel of this piece; data movement
+  only, NoC reads inside a chip, bounded polls): on core (6, 9) of the 7 heads but the root, inside P2 it polls the
+  chip's sender served word until the 4 X5 ops are served and then reads the MLP transport's stage-1 arrival counters
+  on the chip's 4 MLP reduce cores; inside the MLP program it polls the MLP sender's ready word until the 4 row-sum
+  parts are staged and then reads the next P1's X3 arrival counters on (5, 6), (5, 7). An arrival found, or a poll
+  that ran out, is counted in words the host reads (`Stack.read_canary`). It costs nothing measurable (3.015 ms per
+  step with it, 3.012 without).
+- The rung ladder became: mock; one chip (MoE, then dense); parse-only on 32 chips; two chips of a column; 32 chips
+  with custom_mm experts; 32 chips with "p02"; the other layers; six layers untraced; one trace with ONE replay; the
+  replays and the latency. A health pair (one-chip compute test, 32-chip collective test) after each first.
+- The six-layer accuracy runs on the decode golden `hy4_decode_L6_P31_T32` (4 steps of 8 users) and on
+  `hy4_decode_L6_P1022_T6`; a host-only control (`tests/test_chain.py::test_control`) runs the reference with exact
+  weights over the rows the chips held.
+
+## 10. Measured (2026-11-20, board; every log is /mnt/data/zni/hy4/logs/<name>.log)
+State: one layer and six chained layers run on all 32 chips, untraced and as one trace, with checkpoint weights of
+layers 0 to 5. Every rung passed at its first run; no timeout; all words at rest after every run.
+
+L1 (mock, mk11_mock_1, mk11_mock_6; the board's allocation is the same): tensors 442,880 B per core for one layer,
+616,512 B for six (34,624 B per additional layer, section 4's arithmetic); with the attention cores' 729,792 B of
+circular buffers in P2: 254,848 B free for one layer, 81,216 B for six. Largest CB sets: P1 263,808, P2 729,792,
+MLP 568,704 (root site core) / 521,600.
+Program cache (mk11_mock_6, mk11_chain_acc): P1 two entries (without / with the leading post), P2 one, for all six
+layers; the MLP program one per layer; POST one: 10 entries for the 19 programs. So a trace does take a layer's
+addresses as rewritten runtime arguments and CB addresses of one cached program (the layers' outputs differ and are
+right, which confirms the read of the source in section 4).
+
+Rungs (tests/test_solo.py, tests/test_layer.py):
+| rung | log | result |
+|---|---|---|
+| one chip, P1, P2 with host-written partners, MLP + post, POST, two steps | mk11_solo, mk11_solo_dense | streams after each post-mix within 1.2e-7 of the reference post-mix of the device's own F; x bit-equal in the hub's arena range; picks 8/8; partial against exact arithmetic on its BFP4 share pcc 1.00000, gain 0.999 |
+| parse-only, 32 chips, P1 / P2 / MLP | mk11_parse | 32 + 32 + 32 sender pages equal to the host's tables |
+| (0,0) + (1,0), custom_mm, two steps | mk11_pair_col | streams within 1.7e-7; F the two-stage sum; canary 2 checks per program, none found |
+| 32 chips, layer 1, custom_mm, then "p02" | mk11_layer_first, mk11_layer_p02 | all checks of both halves' own tests; health pairs mk11_health_1a/b, 2a/b |
+| 32 chips, layers 1, 0, 2..5, "p02" | mk11_layer_acc | table below |
+
+One layer at a time, fed the golden's streams (128-token golden, rows 120..127; mk11_layer_acc), against HF:
+| layer | attn_out pcc / gain | mlp_out pcc / gain | rows with HF's 8 experts (picks shared) | streams_out pcc | layer update pcc / gain |
+|---|---|---|---|---|---|
+| 0 (dense) | 0.99992 / 0.955 | 0.99936 / 0.999 | - | 0.99895 | 0.9995 / 0.985 |
+| 1 | 0.99939 / 0.954 | 0.99766 / 0.986 | 6 of 8 (62 of 64) | 0.99800 | 0.9973 / 1.010 |
+| 2 | 0.99985 / 0.953 | 0.99839 / 0.988 | 7 of 8 (63) | 0.99981 | 0.9984 / 1.036 |
+| 3 | 0.99928 / 0.953 | 0.99364 / 0.988 | 7 of 8 (63) | 0.99997 | 0.9964 / 0.990 |
+| 4 | 0.99922 / 0.947 | 0.99364 / 0.985 | 6 of 8 (62) | 0.99991 | 0.9927 / 0.987 |
+| 5 | 0.99880 / 0.951 | 0.99133 / 0.982 | 8 of 8 (64) | 0.99991 | 0.9972 / 0.960 |
+A host router on the device's own x gives the device's picks on 40 of 40 rows. Error sources, each measured in the
+same job:
+- FP8 cached rows: the stored latent part is the reference's cut TOWARD ZERO: gain 0.9587 to 0.9591 on all six
+  layers, 97.0 % of the stored values not larger in magnitude than the reference's, pcc 0.9996; the RoPE part (BF16)
+  gain 1.0000. A 3-bit mantissa cut toward zero loses ln 2 / 16 = 4.33 % on average. So the 4.5 to 5 % of attn_out's
+  gain is the cast (`ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8`, the prefill stack's op) truncating
+  instead of rounding to nearest: F against the reference on the SAME stored rows has gain 0.994 to 1.000 (pcc
+  0.9989 to 0.9999), against the reference on the unquantised rows 0.947 to 0.955.
+- the merge chain X4: device ctx against a float64 merge of the device's own partials gain 0.9925 to 0.9944.
+- projections at "recommended": F against exact arithmetic on the stored weights for the device's ctx and gate pcc
+  0.999995, gain 1.0003 to 1.0004.
+- BFP4 experts: exact arithmetic on the BFP4 weights against the reference pcc 0.9918 to 0.9990, gain 0.991 to
+  0.994 (the format's own); "p02" on 32 chips: F against exact arithmetic on the BFP4 weights pcc 1.00000, gain
+  0.9993 to 1.0000 (custom_mm: 0.9866).
+- router: near ties only; on HF's own input 4 of 40 rows differ from HF's picks by one or two experts.
+
+Six layers free-running from HF's embedding (tests/test_chain.py; mk11_chain_acc: `hy4_decode_L6_P31_T32`, 4 steps
+x 8 users = 32 rows, 0 to 2 cached rows per chip and user; mk11_chain1022_acc: `hy4_decode_L6_P1022_T6`, 6 distinct
+steps, 30 to 35 rows per chip and user), 19 programs launched one by one:
+| | P31, 32 rows | P1022, 6 steps | ttnn 6-layer model (tests/test_model_prefill_decode.py, P1022 / P5118) |
+|---|---|---|---|
+| logits pcc against HF | 0.9956 (per step min 0.9946, per row min 0.9855) | 0.99708 (per row min 0.99627) | >= 0.9953 |
+| greedy token equal to HF's | 30 of 32 rows (HF's token in the top 5 on 32; the two misses at HF margins 0.18 and 0.34) | every row | every step |
+| head readout pcc | >= 0.9953 | 0.99732 | >= 0.9956 |
+| streams after layers 0..5, pcc (min over steps) | 0.9994, 0.9962, 0.9968, 0.9968, 0.9966, 0.9962 | 0.9991, 0.9977, 0.9979, 0.9980, 0.9979, 0.9977 | >= 0.9959 |
+| streams' gain after layers 0..5 | 0.993, 1.019, 1.024, 1.025, 1.026, 1.025 | 0.988, 1.017, 1.027, 1.029, 1.030, 1.029 | not logged |
+| attn_out pcc (min) / gain | >= 0.9979 / 0.950 to 0.972 | >= 0.9977 / 0.935 to 0.967 | >= 0.9960 |
+| mlp_out pcc (min over steps) | 0.9996, 0.9926, 0.9927, 0.9817, 0.9715, 0.9292 | 0.9995, 0.9968, 0.9961, 0.9907, 0.9903, 0.9708 | 0.98 where the picks are HF's |
+| rows with HF's 8 experts, layers 1..5 | 24, 19, 20, 17, 11 of 32 (91 of 160 = 57 %) | 7, 4, 5, 6, 3 of 8 | - |
+| picks shared with HF | 1197 of 1280 (93.5 %) | 304 of 320 (95.0 %) | 97.2 % of ... (top-2048 picks, another quantity) |
+| rows with a host router's picks on the device's own x | 160 of 160 | 40 of 40 | - |
+The streams' gain moves at layer 1 and stays put: the low attention update does not compound over six layers.
+Host control (mk11_chain_control, mk11_chain1022_control; the reference with exact weights, fp32, free-running):
+| P31, 32 rows | reference on HF's rows vs HF | reference on the stored FP8 rows vs HF ("FP8 rows alone") | device vs the reference on the stored rows ("everything else of ours") |
+|---|---|---|---|
+| attn_out gain, layers 0..5 | 1.000 | 0.958, 0.970, 0.963, 0.954, 0.954, 0.949 | 0.995, 1.003, 0.994, 0.997, 1.001, 1.000 |
+| streams_out gain | 1.000 | 0.994, 1.023, 1.027, 1.028, 1.029, 1.029 | 0.998, 0.9945, 0.9950, 0.9947, 0.9947, 0.9946 |
+| streams_out pcc | >= 0.99986 | 0.9997, 0.9996, 0.9995, 0.9995, 0.9994, 0.9992 | 0.9999, 0.9978, 0.9982, 0.9981, 0.9978, 0.9975 |
+| rows with HF's 8 experts, layers 1..5 | 31, 30, 31, 29, 28 | 26, 23, 27, 22, 19 | (device vs HF: 24, 19, 20, 17, 11) |
+| logits pcc vs HF; top-1 | 0.99976; 32 of 32 | 0.99859; 32 of 32 | device vs HF 0.99557; 30 of 32 |
+P1022: logits vs HF 0.99994 / 0.99881 / 0.99708, top-1 8 of 8 in all three.
+Reading: the stream-gain shift is entirely the truncating cast; this piece's own part is a steady -0.5 % of gain
+and most of the PCC loss, and that PCC loss is expert picks flipped by the perturbed MoE input (even the fp32
+reference on HF's own rows loses 1 to 4 rows of 32 per layer to HF's BF16 arithmetic).
+
+One trace (tests/test_chain.py::test_trace; mk11_trace_a: capture and one replay; mk11_trace_b: replays and
+latency; mk11_trace_c: without the canary; no stamped build):
+| | |
+|---|---|
+| step of 6 layers, 8 rows, 19 programs, 20 replays back to back, one synchronize | 3.015 ms (rounds 3.036, 3.015, 3.018) = 502 us per layer = 2653 tokens/s over 6 layers |
+| a single replay from the embedding (host write, synchronize, replay, synchronize; the synchronize taken off) | 3.21 ms |
+| per layer, by prefixes of the trace (layers 0..k) | 445 (layer 0, dense FFN), 494, 553, 513, 488, 507 us |
+| the 12 attention programs as a trace of their own / the 6 MLP programs + POST | 279 us per layer / 252 us per layer (sum 531 against 500 in the chain) |
+| 78 layers at this rate | 39.2 ms per step = 204 tokens/s for 8 rows (25.5 per user); without the scan, merge and cut of the 21 full-indexer layers and without the step's ends |
+| traced step against the untraced one | streams pcc 0.99967 (not bit-equal); against HF 0.99756, logits 0.99675, the same 7 of 8 tokens |
+| run to run, the same trace from the same embedding | streams pcc 0.9995 to 0.9999 between replays (rows down to 0.9987), 0.9973 to 0.9979 against HF: the attention half merges in arrival order and an expert pick flips after it |
+| status after one replay and after 65 more steps | empty: both halves' words, every layer's MoE status, the projection groups' and sparse_mla's status pages on 32 chips |
+| canary | 2898 checks per program kind (7 heads x 414 runs): 0 arrivals found, 0 polls ran out |
+| trace buffer for the 19 programs | 32,768 B per bank x 8 banks per chip |
+A trace capture runs nothing (the canary's run counters show it): programs must have run once before.
+The contexts here are short (0 to 2 rows per chip and user); the attention half's own latency test with 2048 picks
+per user (36 to 89 rows per chip and user) gave 274 us against 279 here, so the layer time carries over to long
+contexts on shared-indexer layers.
+
+## 11. What the pieces had to change, and what they still need (the concrete list)
+Changed in a piece for this build: nothing. Replaced from outside while an `MlpLayer` is constructed (and so fragile
+against renames): `layer_mlp.program.tp` (Transport), `layer_mlp.program.IhcSite`, `moe.program.hub_tensor`;
+`IhcSite.site_table` for the duration of `MlpLayer.set_layer`; `AttnLayer._p2_chip` / `MlpLayer._chip_program`
+(the canary); attributes assigned: `AttnLayer.pre / query / post / sink / sink_peer / gamma / table / site_index /
+cache_layer / _programs`. Requests, each with where it lands:
+| # | item, per layer in L1 today | what moves it out of L1 or behind a runtime argument | piece, file |
+|---|---|---|---|
+| 1 | norm gamma, 2 x 12,288 B (fp32 rows pages behind CB_GAMMA) | a third tensor of the site's DRAM table (per site the 48 rows pages of gamma, or one [6144] row the kernel spreads); the reader of each site core fetches its pages with fn and the constants into a program CB | `fused/ihc_site/op.py` (`site_table`, `program(norm_out=...)`: `CB_GAMMA` becomes a scratch CB when `site_dram`), `kernels/ihc_site.cpp` (the NCRISC reader's `site_dram` branch) |
+| 2 | sink peer, 8,704 B (tensor behind `M_SINK` on the merge cores) | 8 BF16 values per chip (the chip's head group) as runtime arguments of the merge core's data-movement kernel, which builds the max / sum tile in a program CB (sum = 1 and O = 0 are constants) | `fused/layer_attn/kernels/attn_merge_dm.cpp`, `program.py` (`set_sink`, `_p2_chip`) |
+| 3 | MoE stream and router-weight addresses: host-written sync words, 2 x 64 B, and the reason the MLP program is one program per layer (`HY4_SYNC` is a define) | the three addresses as the hub's runtime arguments, carried to the cores in the meta page the hub multicasts every step (or as common runtime arguments of the reader kernels); the sync tensor then holds only hand-over words and constants and is one for all layers | `fused/moe/program.py` (`_core_words`, `_write_core_words`, `descriptor`), `kernels/stream_reader.cpp`, `hub_router.cpp`, `hub.cpp`, `moe_common.hpp`; `fused/layer_mlp/program.py` (`set_layer`) |
+| 4 | router bias, 1,024 B (hub tensor; its address is a compile-time argument of the router kernels) | one more row of the router's DRAM stream, read by the hub with the scores; address as a runtime argument | `fused/moe/program.py` (`_router_kernels`, `set_router`), `kernels/hub_router.cpp` |
+| 5 | go words of the projection groups, 3 x 64 B (a tensor per `ProjProgram`) | `ProjProgram(go=...)`: one go tensor per group for all layers (they are zero between programs) | `fused/projections/program.py` (`__init__`), `fused/layer_attn/program.py` (`_group`) |
+| 6 | the dense FFN's meta page (layer 0 only) | stays (one layer) | - |
+With 1 to 5 the per-layer L1 state is zero and the step is 5 programs for any number of layers (P1 without and with
+the leading post, P2, the MoE MLP program, the dense MLP program, POST).
+For the composition itself (so that nothing is replaced from outside):
+| # | request | piece, file |
+|---|---|---|
+| 7 | `MlpLayer(site=, streams=, f=, y=, xn=, transport=, table=)`: take the shared site state, an arena transport and a site table instead of making its own | `fused/layer_mlp/program.py` |
+| 8 | `RoutedExperts(hub_buffers={x, out, ...: L1 address})` as `ProjProgram` has it, and io lists without them | `fused/moe/program.py` |
+| 9 | `AttnLayer`: a layer's set (groups, sink, gamma, site index, cache slot) as an object that `p1()` / `p2()` take, instead of attributes; `set_weights` that does not free the set before | `fused/layer_attn/program.py` |
+| 10 | the cast `per_token_cast_to_fp8` rounding to nearest instead of cutting (4.5 % of every attention output's gain, +2.5 % of the streams) ; until then a factor 1 / 0.9567 on the stored latents' read side would take the mean off | the prefill stack's op (owner: dwadhwaniTT); decode side: `fused/sparse_mla` |
+| 11 | the merge in arrival order makes a step irreproducible run to run (pcc 0.9995): merging in a fixed order would cost the overlap with the column stage's transit | `fused/layer_attn/kernels/attn_merge_dm.cpp` (the attention implementer's call) |
+
+## 12. 78 layers on the same chips (plan; not built)
+Programs. With requests 1 to 5: 5 programs, 235 launches per step (78 x 3 + 1), each launch's addresses in its
+runtime arguments. The per-layer address table IS the trace: a launch's command stream holds that layer's runtime
+arguments (projection streams: address, bank, offset per unit core; KV, selection, slot; site index; MoE stream
+addresses once request 3 is in). Measured trace buffer: 262,144 B per chip for 19 launches (rounded to pages), so
+about 3.3 MB per chip for 235 (A) against the 16 MB per bank region used here and the 256 MB the prefill trace
+takes. Without request 3 the 77 MoE layers are 77 program objects (same kernels, another define): it works, it costs
+77 sets of binaries and their JIT compile, and it is not needed once 3 is in.
+L1. Today 34,624 B per layer and 81 KB free at six layers: 8 layers fit, 78 do not. With requests 1 to 5: 0 B per
+layer; the six-layer figure becomes the one-layer figure (254 KB free on an attention core in P2).
+DRAM per chip (34.18 GB: 8 banks of 4 GiB), decode side, measured file sizes of the prepared streams:
+| kind | per layer per chip | 78 layers |
+|---|---|---|
+| routed experts + shared expert, BFP4, 1/32 of every expert (`weights/moe/layerN/tp32`) | 171.2 MB | 13.18 GB (77 layers) |
+| dense FFN of layer 0, two BFP4 terms | 11.9 MB | 0.012 GB |
+| router weight, BF16, whole on every chip | 3.15 MB | 0.24 GB |
+| attention projections, BFP8 (`weights/projections/layerN/bfp8_xn`: pre 6.7, query 1.9, post 3.9 MB) | 12.5 MB | 0.97 GB (+ 0.56 MB on each of the 21 full-indexer layers) |
+| iHC site table: fn as fp32 rows pages, 3.15 MB per site, 2 sites per layer | 6.3 MB | 0.49 GB, read on the root only: as a mesh tensor it is on every chip; a root-only tensor (or BF16 fn with the FPU projection, 1/8 of the bytes, at 3e-3 instead of 6e-7) gives it back on 31 chips |
+| gamma (request 1), sink, bias | 0.4 MB | 0.03 GB |
+| embedding + LM head (ttnn modules) | - | 0.09 GB |
+| trace, kernel binaries | - | < 0.01 GB |
+| sum | | 15.0 GB |
+Against the KV store (KV_STORE.md: 1,805 B per token and chip over 78 layers; 16 client slots need 6 M tokens =
+10.8 GB, 32 slots 8 M = 14.4 GB): decode alone leaves 19.2 GB = 10.6 M tokens. What decides is the prefill stack's
+own state beside it (KV_STORE.md states (A) 11.2 GB free = 6.2 M tokens with ONE copy of the experts and prefill's
+replicated dense weights, (B) 16.0 GB = 8.9 M with prefill in tp32): the experts must be one copy in one layout for
+both sides (DESIGN.md section 20, open), and this plan's 13.18 GB of tp32 streams is that copy only if prefill reads
+it.
+Loading. 78 layers x 32 shards x 2 expert streams from files: this build loads a MoE layer in 2 s (page cache) and
+a full six-layer stack with caches and programs compiled in 20 s; 78 layers are about 422 GB of files in all, so a
+cold start is bound by the disk, not by the device.
+Latency. 39.2 ms at the measured 502 us per layer; the 21 full-indexer layers add their scan, top-k merge and cut
+(the attention implementer's piece; E: 55 us scan at the AgentX contexts + 59 us merge, about 2.4 ms per step); the
+ends through the ttnn modules and the host are in section 13. About 42 ms = 190 tokens/s for 8 rows (E) before any
+of the halves' own open items (MLP PLAN section 13, attention PLAN section 12).
+Order of work for 78 layers: (1) requests 3 and 4 (one MoE program), (2) request 1 (gamma), (3) 2 and 5, (4) the
+full-indexer layer from the attention implementer in place of the host selection, (5) the append kernel in place of
+the host's rows, (6) the ends on the device: the embedding row broadcast into the root's streams and the head
+readout on the site cores (a pre-mix without a sublayer), the final norm as `norm_out`, the LM head as one more
+broadcast + per-chip matmul + arg-max reduce.

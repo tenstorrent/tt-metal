@@ -452,6 +452,14 @@ def test_trace(mesh_device):
         chain.reset_streams()
         trace_id, _ = tracing.capture(mesh, step)
         ttnn.synchronize_device(mesh)
+        try:
+            view = ttnn.get_memory_view(mesh, ttnn.BufferType.TRACE)
+            logger.info(
+                f"HY4_MK11 {label} trace of {len(programs)} programs (canary {'on' if st.canary is not None else 'off'}): trace buffer "
+                f"{view.total_bytes_allocated_per_bank} B allocated per bank x {view.num_banks} banks per chip (region {view.total_bytes_per_bank} B per bank)"
+            )
+        except Exception as error:  # the view of the trace region is a convenience, not part of the test
+            logger.info(f"HY4_MK11 {label} trace buffer size not readable: {str(error)[:200]}")
         status = st.status()
         assert not status, f"words not at rest after the capture: {status}"
         try:
