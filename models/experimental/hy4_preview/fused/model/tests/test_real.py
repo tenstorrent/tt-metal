@@ -73,18 +73,63 @@ def gb(mesh):
     return round(pb.dram(mesh)["allocated_gb"], 3)
 
 
-def own_rows(mesh, kv, cfg, layout, positions, layers):
-    """{(layer, user): the stored row [576] of the user's decode position}, read back through the stack's unpack."""
+def all_rows(mesh, kv, cfg):
+    """Every stored row of the prefill stack's storage, [chips, slots, rows per slot, 576], read back through the
+    stack's unpack."""
     from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheGeometry, reconstruct_scaled_fp8_kv_cache
 
     ttnn.synchronize_device(mesh)
     physical = ttnn.to_torch(kv, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0))
     geometry = MlaKvCacheGeometry(latent_dim=cfg.latent, rope_dim=cfg.rope)
-    rows = reconstruct_scaled_fp8_kv_cache(physical, geometry)[:, 0].float().reshape(TC.CHIPS, -1, cfg.rows_per_slot, cfg.width)
-    return {
-        (layer, u): rows[layout.chip(p), cfg.slot(u, layer), layout.slot(p)].clone()
-        for layer in range(layers) for u, p in enumerate(positions)
-    }
+    return reconstruct_scaled_fp8_kv_cache(physical, geometry)[:, 0].float().reshape(TC.CHIPS, -1, cfg.rows_per_slot, cfg.width)
+
+
+def row_index(cfg, layout, layer, user, position):
+    return layout.chip(position), cfg.slot(user, layer), layout.slot(position)
+
+
+def append_check(rows_before, rows_after, cfg, layout, positions, layers, label):
+    """What a step with the append did to the storage: the rows of the decode positions (rewritten by P1: each must
+    be near the row the prefill stack wrote there, pcc > 0.999), their neighbours in the same shard on the owner chips
+    (layers 0, 2, 5: must not have changed), and every other row of every slot, layer and chip (must not have
+    changed). Returns the failures."""
+    failed = []
+    own = torch.zeros(rows_before.shape[:3], dtype=torch.bool)
+    for layer in range(layers):
+        idx = [row_index(cfg, layout, layer, u, p) for u, p in enumerate(positions)]
+        for i in idx:
+            own[i] = True
+        b = torch.stack([rows_before[i] for i in idx])
+        a = torch.stack([rows_after[i] for i in idx])
+        same = sum(torch.equal(x, y) for x, y in zip(b, a))
+        logger.info(
+            f"HY4_MK11 {label} append layer {layer}: the rows of the 8 decode positions, rewritten by P1, against the prefill "
+            f"stack's own: {same} of {len(idx)} equal, pcc {TC.pcc(b, a):.6f}, gain {TC.gain(b, a):.4f}"
+        )
+        # (not bit-equal, layer 0 included: "truncate" is the prefill stack's PACK bit for bit on the same BF16 row; the
+        # row before the pack comes from two stacks' arithmetic. Measured 2026-11-20: pcc 0.99988 to 0.99998.)
+        if TC.pcc(b, a) < 0.999:
+            failed.append(f"layer {layer}: the appended rows against the prefill stack's: pcc {TC.pcc(b, a):.6f}")
+    for layer in sorted({0, 2, layers - 1} & set(range(layers))):
+        near = [row_index(cfg, layout, layer, u, q) for u, p in enumerate(positions) for q in (p - 1, p + 1)
+                if q not in positions and layout.chip(q) == layout.chip(p)]
+        changed = sum(not torch.equal(rows_before[i], rows_after[i]) for i in near)
+        logger.info(
+            f"HY4_MK11 {label} append layer {layer}: the rows just below and above the decode positions in the same shard on "
+            f"the owner chips ({len(near)} rows that are no decode position of this step): {changed} changed"
+        )
+        if changed:
+            failed.append(f"layer {layer}: {changed} neighbour rows changed")
+    differ = (rows_before != rows_after).any(dim=-1)  # [chips, slots, rows]
+    stray = differ & ~own
+    logger.info(
+        f"HY4_MK11 {label} append: rows of the whole storage that changed: {int(differ.sum())} of {differ.numel()} "
+        f"({int(own.sum())} are decode positions of this step); changed rows that are NOT decode positions: {int(stray.sum())} "
+        f"{stray.nonzero()[:6].tolist()}"
+    )
+    if int(stray.sum()):
+        failed.append(f"{int(stray.sum())} rows changed that the append must not touch")
+    return failed
 
 
 def l1_view(mesh):
@@ -195,13 +240,14 @@ def test_real(mesh_device):
         cfg = chain.cfg
         rows_before = None
         if APPEND and not is_mock():
-            rows_before = own_rows(mesh, kv, cfg, layout, chain.positions, n)
+            rows_before = all_rows(mesh, kv, cfg)
         if is_mock():
             Stack.launch(st.step_programs(audit=True))
             return
         label = (
             f"real path, {n} layers, P{TC.PROMPT} [{TC.MOE_FIDELITY}], rows by the prefill stack"
-            + (f", append {APPEND}" if APPEND else "") + (f", latent scale {TC.LATENT_SCALE}" if TC.LATENT_SCALE else "")
+            + (f", append {APPEND}" if APPEND else "") + (", reader frames" if READER_FRAMES else "")
+            + (f", latent scale {TC.LATENT_SCALE}" if TC.LATENT_SCALE else "")
         )
         head, lm = TC.head_reference()
         records = []
@@ -209,16 +255,9 @@ def test_real(mesh_device):
         out = TC.run_step_untraced(chain, label, records)
         heads = [TC.check_logits(chain, head, lm, out[(n - 1, "streams_out")], label)]
         mark("6 the fused step, untraced, with the host's reads", t0)
+        append_failed = []
         if APPEND:
-            rows_after = own_rows(mesh, kv, cfg, layout, chain.positions, n)
-            for layer in range(n):
-                same = sum(torch.equal(rows_before[(layer, u)], rows_after[(layer, u)]) for u in range(USERS))
-                both = lambda rows: torch.stack([rows[(layer, u)] for u in range(USERS)])
-                logger.info(
-                    f"HY4_MK11 real append [{APPEND}] layer {layer}: the rows of the 8 decode positions, rewritten by P1, against "
-                    f"the prefill stack's own: {same} of {USERS} equal, pcc {TC.pcc(both(rows_before), both(rows_after)):.6f}, "
-                    f"gain {TC.gain(both(rows_before), both(rows_after)):.4f}"
-                )
+            append_failed = append_check(rows_before, all_rows(mesh, kv, cfg), cfg, layout, chain.positions, n, label)
         TC.table(records, heads, label)
         canary = st.canary_summary()
         logger.info(
@@ -227,6 +266,7 @@ def test_real(mesh_device):
         )
         for kind, v in canary.items():
             assert v["found"] == 0 and v["timeouts"] == 0 and v["checks"] == v["runs"], f"canary {kind}: {v}"
+        assert not append_failed, append_failed
     finally:
         if chain is not None and chain.sel is not None:
             ttnn.deallocate(chain.sel)

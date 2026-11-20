@@ -45,7 +45,7 @@ from models.experimental.hy4_preview.fused.projections import prepare as PP
 from models.experimental.hy4_preview.fused.sparse_mla import layout as SL
 from models.experimental.hy4_preview.fused.sparse_mla.tests import harness as hs
 from models.experimental.hy4_preview.reference import hf_harness
-from models.experimental.hy4_preview.reference.attention import AttentionConfig, rope_cos_sin
+from models.experimental.hy4_preview.reference.attention import AttentionConfig, rope_cos_sin, rope_pairing
 from models.experimental.hy4_preview.reference.ihc import IHCConfig, IHCHead
 from models.experimental.hy4_preview.reference.lm_head import Hy4LMHead, LMHeadConfig
 from models.experimental.hy4_preview.tests.common import hy4_tensors, pcc
@@ -62,8 +62,13 @@ BLOCK = 1 if PROMPT < 512 else 4
 MOE_FIDELITY = os.environ.get("HY4_MOE_FIDELITY", "p02")
 LATENT_SCALE = float(os.environ["HY4_LATENT_SCALE"]) if os.environ.get("HY4_LATENT_SCALE") else None
 JOB = os.environ.get("HY4_CHAIN_TRACE_JOB", "A")  # A: capture and one replay, then stop; B: the replays and the latency
-DUMP = f"/mnt/data/zni/hy4/logs/mk11_chain{'' if LAYERS == 6 else f'_L{LAYERS}'}_P{PROMPT}_{MOE_FIDELITY}{'' if LATENT_SCALE is None else '_scaled'}.pt"
-GOLDEN_STEPS = {31: 32, 33: 32, 1022: 6, 5118: 6}
+# (the dumps of the two RoPE pairings, reference/attention.py rope_pairing, are different models' numbers)
+PAIRING = rope_pairing()
+DUMP = (
+    f"/mnt/data/zni/hy4/logs/mk11_chain{'' if LAYERS == 6 else f'_L{LAYERS}'}_P{PROMPT}_{MOE_FIDELITY}"
+    f"{'' if LATENT_SCALE is None else '_scaled'}{'' if PAIRING == 'half_split' else '_' + PAIRING}.pt"
+)
+GOLDEN_STEPS = {31: 32, 33: 32, 1000: 6, 1022: 6, 5118: 6}
 galaxy = pytest.mark.parametrize(
     "device_params, mesh_device", [(dict(pb.device_params(), trace_region_size=TRACE_REGION), MESH)], indirect=True, ids=["8x4"]
 )
