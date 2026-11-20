@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
+from models.common.sdpa_precision import sdpa_precision_for
 
 try:
     from models.common.tt_ccl import TT_CCL
@@ -167,6 +168,8 @@ class GraniteDecoder(LightweightModule):
             fp32_dest_acc_en=policy.get("sdpa_prefill_fp32", policy.get("sdpa_fp32", True)),
             packer_l1_acc=True,
         )
+        # Prefill SDPA ignores compute_kernel_config: sdpa_precision_for gives the recipe it ran.
+        obj.prefill_attention_precision = sdpa_precision_for(obj.prefill_attention_compute)
         prefix = f"model.layers.{layer_idx}."
 
         def get(key):
@@ -513,6 +516,7 @@ class GraniteDecoder(LightweightModule):
                 exp_approx_mode=False,
             ),
             compute_kernel_config=self.prefill_attention_compute,
+            precision=self.prefill_attention_precision,
         )
         return self.finish(x, ttnn.experimental.nlp_concat_heads(a))
 
