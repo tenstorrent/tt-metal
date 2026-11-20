@@ -402,6 +402,26 @@ Sum for 8 rows: about 230 to 290 us (E), so the layer would be 500 to 570 us wit
 and the per-user stages are where 16 rows need work (S-blocks, merge cores, the selection table), the transports
 only bytes.
 
+The merge chain's own error (tests/test_p2.py logs ctx against a float64 merge of the SAME device partials and the
+sink; one chip, mk8a_p2_gain_solo, _solo_x4, mk8a_fp32_solo, _solo_x4): the 2 % of ctx above is not in a chip's
+partial (O against the torch partial of the same rows: gain 0.989 to 0.999; O / sum 0.994 to 1.000: mk8a_layer_gain)
+but in the chain of unnormalised sdpa_tail merges:
+| merge kernel's DEST | 1 merge (own + sink) | 11 merges (7 + 3 + sink) |
+|---|---|---|
+| 16-bit (as the merges piece and sparse_mla run the LLK) | 0.9989 | 1.0180 |
+| Float32, blocks of 4 tiles (the default since) | 0.9979 | 0.9943 |
+With the 16-bit DEST the SFPU stores the running sum and the weights truncated to BF16 (+0.19 % of O / sum per
+merge); with the Float32 DEST the sum is exact and O is multiplied by a weight held with 10 mantissa bits as a
+source operand (-0.05 % per merge). Two forms that would take it to about 0.1 %, neither built (lead: decide after
+the whole layer is checked against HF over several layers):
+(a) scale once, then add: with a stage's max / sum tiles on the merge core, the global max and every partial's
+    weight once in the SFPU (Float32), each partial's O multiplied by its weight ONCE and added in Float32
+    (collective sum_slots): one truncated multiply per partial, about -0.05 % in all. A merge can then no longer
+    start when its partial lands (only when the stage's last has): +5 to +10 us on the slowest chip's path (E).
+(b) a merge tree instead of a chain (a partial passes 4 merges, not 10): about -0.2 % with the Float32 DEST.
+sparse_mla's in-chip merges (a user with more than 128 rows on a chip) run the same LLK with a 16-bit DEST: to get
+the same switch and a measurement of the 8 x 512 and 8 x 2048 cases.
+
 ## 14. Rules that came out of the first two-chip run of P2 (2026-11-19 23:42; for this and later pieces)
 What happened: the parse-only rung of P2 on (0,0)+(1,0) (no fabric connection, nothing sent) hit the operation
 timeout. The merge chain wrote its result back into the buffer the chip's own partial was in (as

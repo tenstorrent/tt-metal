@@ -230,7 +230,7 @@ class AttnLayer:
         parse_only=False,
         virtual=None,
         watch_x3=False,
-        merge_fp32=False,
+        merge_fp32=True,
     ):
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
@@ -239,7 +239,8 @@ class AttnLayer:
         # watch_x3 (with timing, and ONLY when P1 runs alone): a measurement kernel on the landing cores of X3 stamps
         # the last arrival and takes the arrival counts, which are P2's relays' to take when P2 follows
         self.watch_x3 = watch_x3
-        # merge_fp32: X4's merge kernel with a Float32 DEST (kernels/attn_merge_compute.cpp says why)
+        # merge_fp32: X4's merge kernel with a Float32 DEST (kernels/attn_merge_compute.cpp says why; the default:
+        # ctx then drifts -0.05 % per merge against a float64 merge of the same partials instead of +0.19 %)
         self.merge_fp32 = merge_fp32
         self.feeds = {}  # (program, coord) -> [(compute kernel, buffer, tiles it waits for, tiles pushed in every outcome)]
         # virtual: (mesh rows, mesh columns) of partners that do not take part, for ONE chip without a fabric
