@@ -74,11 +74,12 @@ def test_layer(mesh_device, layer):
     w = MT.DenseWeights(0) if dense else MT.Weights(layer)
     fidelity = os.environ.get("HY4_MOE_FIDELITY", "p02")
     st = Stack(mesh_device, attn=a, wait_limit=FIRST_WAIT, moe_fidelity=fidelity)
-    st.set_sites([case.site, w.site])
+    st.set_sites([case.site, w.site], [case.gamma, w.gamma])
     state = st.add_layer(
-        layer, None, None, None, 0, w.gamma, 1, dense=dense,
+        layer, None, case.sink, 0, 1, dense=dense,
         router_weight=None if dense else w.router_w, router_bias=None if dense else w.router_b,
     )
+    a.set_sink(torch.zeros_like(case.sink))  # the layer's sink peer must now come from P1's sink writer
     m, cfg = state.mlp, a.cfg
     audit = st.cb_audit(state, post=False)
     report = st.l1_report(state)

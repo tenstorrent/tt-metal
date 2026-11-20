@@ -65,10 +65,15 @@ def check_router(op, x, weight, bias, label):
     return ids, weights
 
 
+@pytest.mark.parametrize("args", ["sync", "launch"])
 @pytest.mark.parametrize("mode", ["side", "rect"])
 @pytest.mark.parametrize("candidates", [False, True], ids=["scan", "candidates"])
 @pytest.mark.parametrize("share", ["tp32"])
-def test_chip_router_and_experts_random(device, share, candidates, mode):
+def test_chip_router_and_experts_random(device, share, candidates, mode, args):
+    """args "launch": the streams' addresses and the router's bias travel as runtime arguments of the launch
+    (RoutedExperts(stream_rt, bias_rt): one program for many layers). To show that nothing else is read, the cores'
+    sync words are written for zero decoy streams and the hub's bias buffer is zeroed before the run."""
+    launch = args == "launch"
     sh = L.tp_share(int(share[2:]))
     gate, up, down = random_share_weights(sh, E + 1)  # the shared expert: stream entries E and E + 1 (two terms)
     weight, bias = random_router()
@@ -83,11 +88,22 @@ def test_chip_router_and_experts_random(device, share, candidates, mode):
         router_candidates=candidates,
         mode=mode,
         down_per_bank=4 if mode == "rect" else 6,
+        stream_rt=launch,
+        bias_rt=launch,
     )
     terms = lambda w: torch.cat((w[:E], L.two_terms(w[E:])), dim=0)
-    w_gu = L.to_device_stream(device, L.gate_up_stream(terms(gate), terms(up), sh))
-    w_dn = L.to_device_stream(device, L.down_stream(terms(down), sh))
+    s_gu, s_dn = L.gate_up_stream(terms(gate), terms(up), sh), L.down_stream(terms(down), sh)
+    w_gu = L.to_device_stream(device, s_gu)
+    w_dn = L.to_device_stream(device, s_dn)
     op.set_router(weight, bias)
+    if launch:
+        real_router = op.w_router
+        op.set_router(torch.zeros_like(weight), bias)  # a decoy router stream ...
+        decoys = (L.to_device_stream(device, torch.zeros_like(s_gu)), L.to_device_stream(device, torch.zeros_like(s_dn)))
+        op._write_core_words(*decoys)  # ... and decoy expert streams in the cores' sync words (written once)
+        op.w_router = real_router
+        zero = ttnn.from_torch(torch.zeros(1, E, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.copy_host_to_device_tensor(zero, op.bias)
     g = torch.Generator().manual_seed(3)
     x = torch.randn(L.ROWS, L.HIDDEN, generator=g).to(torch.bfloat16).float()
     op.set_x(x)

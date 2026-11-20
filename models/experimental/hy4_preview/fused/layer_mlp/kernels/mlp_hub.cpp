@@ -32,7 +32,11 @@
 constexpr uint32_t hy4_mlp_base = 3;
 #else
 #include "hub_router.cpp"
+#ifdef HY4_MLP_BASE  // (the MoE hub's runtime arguments are longer: its bias follows the six addresses)
+constexpr uint32_t hy4_mlp_base = HY4_MLP_BASE;
+#else
 constexpr uint32_t hy4_mlp_base = 6;
+#endif
 #endif
 #undef kernel_main
 

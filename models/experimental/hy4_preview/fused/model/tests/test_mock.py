@@ -40,7 +40,7 @@ def build_random(mesh_device, layers, dense_first=True, small_streams=True, moe_
     of checkpoint layer moe_layer0 + n)."""
     g = torch.Generator().manual_seed(1)
     st = Stack(mesh_device, **kw)
-    st.set_sites([random_site(g) for _ in range(2 * layers)])
+    st.set_sites([random_site(g) for _ in range(2 * layers)], [torch.ones(A.HIDDEN) for _ in range(2 * layers)])
     small = lambda: ML.to_device_stream(mesh_device, torch.zeros(64, 256))
     for n in range(layers):
         ref, _, _ = random_reference(n, False)
@@ -48,7 +48,7 @@ def build_random(mesh_device, layers, dense_first=True, small_streams=True, moe_
         sink = torch.randn(64, generator=g)
         dense = dense_first and n == 0
         st.add_layer(
-            n, lw, sink, torch.ones(A.HIDDEN), 2 * n, torch.ones(A.HIDDEN), 2 * n + 1, cache_layer=n, dense=dense,
+            n, lw, sink, 2 * n, 2 * n + 1, cache_layer=n, dense=dense,
             router_weight=None if dense else torch.randn(256, A.HIDDEN, generator=g) * 0.01,
             router_bias=None if dense else torch.zeros(256),
             streams=None if dense or not small_streams else (small(), small()),

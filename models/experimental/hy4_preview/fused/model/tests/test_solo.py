@@ -44,7 +44,7 @@ from models.experimental.hy4_preview.fused.model.program import Stack, is_mock
 from models.experimental.hy4_preview.fused.moe import layout as ML
 from models.experimental.hy4_preview.fused.projections.tests.harness import tables
 from models.experimental.hy4_preview.reference.attention import rms_norm
-from models.experimental.hy4_preview.tests.common import pcc
+from models.experimental.hy4_preview.tests.common import hy4_tensors, pcc
 from models.experimental.hy4_preview.tt import prefill_bridge as pb
 
 MESH = (8, 4)
@@ -73,11 +73,13 @@ def test_solo(mesh_device, rung, dense):
     case = Case2(mesh_device, chips=chips, wait_limit=FIRST_WAIT, **virtual)
     a = case.a
     st = Stack(mesh_device, attn=a, wait_limit=FIRST_WAIT, moe_fidelity=os.environ.get("HY4_MOE_FIDELITY", "p02"))
-    st.set_sites([site_attn, w.site])
+    (gamma_attn,) = hy4_tensors(["model.layers.1.input_layernorm.weight"])  # (the attention case's norm)
+    st.set_sites([site_attn, w.site], [gamma_attn, w.gamma])
     state = st.add_layer(
-        LAYER, None, None, None, 0, w.gamma, 1, dense=dense,
+        LAYER, None, case.sink, 0, 1, dense=dense,
         router_weight=None if dense else w.router_w, router_bias=None if dense else w.router_b,
     )
+    a.set_sink(torch.zeros_like(case.sink))  # the layer's sink peer must now come from P1's sink writer
     _, _, cos, sin = tables()
     st.set_rope(cos, sin)
     m, cfg = state.mlp, a.cfg

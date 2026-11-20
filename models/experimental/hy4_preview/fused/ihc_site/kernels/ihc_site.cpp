@@ -124,6 +124,9 @@ constexpr uint32_t w_tiles = sfpu_proj ? 4 * px : mm_tiles;
 // fn^T and the constants of the site come from DRAM tensors that hold every site (the reader fetches this core's
 // pages of the site given by its runtime args) instead of from L1 tensors of one site
 constexpr bool site_dram = get_named_compile_time_arg_val("site_dram") == 1;
+// norm_out with the norm's weight in a third DRAM tensor of all sites (its rows pages, per site): the reader fetches
+// this core's pages into cb_gamma, which is then a buffer of the program instead of an L1 tensor of one norm
+constexpr bool gamma_dram = get_named_compile_time_arg_val("gamma_dram") == 1;
 // latency breakdown only: every kernel returns at once, which leaves the cost of launching the program on the
 // site cores
 constexpr bool empty_program = get_named_compile_time_arg_val("empty_program") == 1;
@@ -154,7 +157,8 @@ FORCE_INLINE void present(uint32_t cb, uint32_t pages) {
 // position of the tensor accessor arguments, so that it is only compiled into a program that has them.
 // Runtime args 5..8: address of the fn^T tensor, of the constants tensor, this core's first fn^T page of the site,
 // the site's constants page. The constants first (the compute starts with them); fn^T is not needed before the
-// projection.
+// projection. gamma_dram: runtime args 9, 10: address of the gamma tensor, this core's first gamma page of the site;
+// its py pages are read with fn^T (the norm is the last stage).
 template <uint32_t Base>
 FORCE_INLINE void fetch_site() {
     constexpr uint32_t w_page = sfpu_proj ? 4096 : 2048;
@@ -173,8 +177,21 @@ FORCE_INLINE void fetch_site() {
     for (uint32_t i = 0; i < w_pages; ++i) {
         noc_async_read(weights.get_noc_addr(page0 + i), dst + i * w_page, w_page);
     }
+    if constexpr (gamma_dram) {
+        constexpr auto g_args = TensorAccessorArgs<c_args.next_compile_time_args_offset()>();
+        const auto gammas = TensorAccessor(g_args, get_arg_val<uint32_t>(9), 4096);
+        const uint32_t g0 = get_arg_val<uint32_t>(10);
+        cb_reserve_back(cb_gamma, py);
+        const uint32_t g_dst = get_write_ptr(cb_gamma);
+        for (uint32_t i = 0; i < py; ++i) {
+            noc_async_read(gammas.get_noc_addr(g0 + i), g_dst + i * 4096, 4096);
+        }
+    }
     noc_async_read_barrier();
     cb_push_back(cb_w, w_tiles);
+    if constexpr (gamma_dram) {
+        cb_push_back(cb_gamma, py);
+    }
 }
 
 void kernel_main() {
@@ -238,7 +255,9 @@ void kernel_main() {
             }
         }
         if constexpr (norm_out && stop_after == 0) {
-            present(cb_gamma, py);
+            if constexpr (!gamma_dram) {
+                present(cb_gamma, py);
+            }
             if (is_root) {
                 cb_wait_front(cb_stat, 1);  // the root's compute packed 1 / RMS(y)
                 if constexpr (K > 1) {

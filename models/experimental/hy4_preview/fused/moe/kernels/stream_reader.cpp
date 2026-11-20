@@ -32,7 +32,11 @@ void kernel_main() {
     constexpr uint32_t residue_is_index = get_compile_time_arg_val(13);  // gate|up: the core's share of the items
     constexpr uint32_t offset_per_index = get_compile_time_arg_val(14);  // down: the core's columns in the bank
     invalidate_l1_cache();
+#ifdef HY4_STREAM_RT  // the stream's address is this launch's common runtime argument 0 (one program for many layers)
+    const uint32_t w_addr = get_common_arg_val<uint32_t>(0);
+#else
     const uint32_t w_addr = hy4moe::cfg(hy4moe::CFG_W_ADDR) << 5;  // (stored >> 5)
+#endif
     const uint32_t bank_id = hy4moe::cfg(hy4moe::CFG_BANK);
     const uint32_t vc = hy4moe::cfg(hy4moe::CFG_VC);
     const uint32_t index = hy4moe::cfg(hy4moe::CFG_INDEX);

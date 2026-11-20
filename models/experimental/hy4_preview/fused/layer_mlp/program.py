@@ -101,7 +101,22 @@ class MlpLayer:
         wait_limit=30_000_000,
         moe_defines=(),
         moe_kwargs=None,
+        layer_args=False,
+        site=None,
+        site_tensors=None,
+        transport=None,
+        hub_tensors=None,
     ):
+        """For a caller that chains layers (fused/model); every default is the half as it was:
+        layer_args: ONE MlpLayer serves many layers: the expert and router streams' addresses and the router's bias
+            travel as runtime arguments of each launch (RoutedExperts(stream_rt, bias_rt)), so descriptors built
+            after different set_layer calls are the same program; nothing per layer is left in L1 but the norm's
+            gamma, which set_layer(gamma=None) takes from the site table (IhcSite.site_table(gammas=...)).
+        site / site_tensors: an IhcSite and its {"streams", "f", "y", "xn"} tensors that another half already has
+            (the root's site state is one for the whole layer), instead of making them.
+        transport: a function (mesh_device, topology, hub, x) -> Transport, in place of a transport of this half's
+            own (for one on another half's arena).
+        hub_tensors: RoutedExperts(hub_tensors=...) for the chips' instance (the root's takes the same ones)."""
         self.mesh = mesh_device
         self.topo = tp.Topology(tuple(mesh_device.shape), root, chips)
         self.timing = timing
@@ -118,29 +133,41 @@ class MlpLayer:
         if dense:
             kwargs = dict(router=False, plain_terms=2, mode="rect", down_per_bank=4)
         kwargs.update(moe_kwargs or {})
-        self.op = moe.RoutedExperts(mesh_device, share, defines=defines, **kwargs)
-        self.op_root = moe.RoutedExperts(mesh_device, share, defines=defines, **dict(kwargs, gate_up_per_bank=root_gate_up))
+        self.layer_args = layer_args
+        if layer_args:
+            kwargs.update(stream_rt=True, bias_rt=not dense)
+        self.op = moe.RoutedExperts(mesh_device, share, defines=defines, hub_tensors=hub_tensors, **kwargs)
+        self._hub_names = ("x", "out", "meta", "status") + (("scores", "bias", "picks", "cand") if self.op.router else ())
+        # (the root's instance takes the first one's hub tensors: given to it at once, nothing to free)
+        root_tensors = {name: getattr(self.op, name) for name in self._hub_names}
+        self.op_root = moe.RoutedExperts(
+            mesh_device, share, defines=defines, hub_tensors=root_tensors, **dict(kwargs, gate_up_per_bank=root_gate_up)
+        )
         self._adopt_root()
         hub = (self.op.hub.x, self.op.hub.y)
-        self.t = tp.Transport(
-            mesh_device,
-            self.topo,
-            hub,
-            SENDER,
-            REDUCE,
-            PAYLOAD,
-            x=self.op.x,
-            root_reduce_cores=ROOT_REDUCE,
-            wait_limit=wait_limit,
-            timing=timing,
-        )
+        if transport is not None:
+            self.t = transport(mesh_device, self.topo, hub, self.op.x)
+        else:
+            self.t = tp.Transport(
+                mesh_device,
+                self.topo,
+                hub,
+                SENDER,
+                REDUCE,
+                PAYLOAD,
+                x=self.op.x,
+                root_reduce_cores=ROOT_REDUCE,
+                wait_limit=wait_limit,
+                timing=timing,
+            )
         self.cfg = IHCConfig(dim=HIDDEN)
-        self.site = IhcSite(mesh_device, self.cfg, f_dtype=ttnn.bfloat16, **SITE)
+        self.site = site if site is not None else IhcSite(mesh_device, self.cfg, f_dtype=ttnn.bfloat16, **SITE)
         self._check_cores()
-        self.xn = self.site.empty_rows(ttnn.bfloat16)
-        self.y = self.site.empty_rows(ttnn.float32)
-        self.f = self.site.empty_rows(ttnn.bfloat16)
-        self.streams = self.site.streams_to_device(torch.zeros(L.ROWS, 4, HIDDEN))
+        given = site_tensors or {}
+        self.xn = given["xn"] if "xn" in given else self.site.empty_rows(ttnn.bfloat16)
+        self.y = given["y"] if "y" in given else self.site.empty_rows(ttnn.float32)
+        self.f = given["f"] if "f" in given else self.site.empty_rows(ttnn.bfloat16)
+        self.streams = given["streams"] if "streams" in given else self.site.streams_to_device(torch.zeros(L.ROWS, 4, HIDDEN))
         self.gamma = None
         self.table = None
         self.w_gate_up = self.w_down = None
@@ -152,9 +179,8 @@ class MlpLayer:
         """The root's MoE instance: its hub on the common hub core, its finishers and router cores out of the
         site's way, and the first instance's hub tensors in place of its own."""
         op, root = self.op, self.op_root
-        for name in ("x", "out", "meta", "status") + (("scores", "bias", "picks", "cand") if op.router else ()):
-            ttnn.deallocate(getattr(root, name))
-            setattr(root, name, getattr(op, name))
+        for name in self._hub_names:
+            assert getattr(root, name) is getattr(op, name)
         cc = lambda cores: [ttnn.CoreCoord(*c) for c in cores]
         root.hub = op.hub
         root.fin = cc(ROOT_FINISHERS)[: root.NF]
@@ -175,13 +201,16 @@ class MlpLayer:
         return len((self.op_root if tuple(coord) == self.topo.root else self.op).all_d)
 
     # ------------------------------------------------------------------------------------------ weights
-    def set_layer(self, layer, sites, site_index, gamma, router_weight=None, router_bias=None, streams=None):
+    def set_layer(self, layer, sites, site_index, gamma, router_weight=None, router_bias=None, streams=None, table=None):
         """The layer's data: ``sites`` [(fn, base, scale), ...] the iHC sites in the DRAM table (``site_index``: the
         MLP site of this layer), ``gamma`` the pre-norm's weight [6144], the router's weight [256, 6144] and bias
-        [256], and the expert weight streams (default: the prepared files of ``layer``)."""
+        [256], and the expert weight streams (default: the prepared files of ``layer``).
+        table: a site table that exists (IhcSite.site_table) in place of ``sites``; gamma None: that table holds the
+        norms' weights too. With layer_args the object can be given one layer after another: ``layer_state()``
+        returns what a later ``use(state)`` puts back before that layer's descriptors are built."""
         self.site_index = site_index
-        self.table = self.site.site_table(sites)
-        self.gamma = self.site.gamma_to_device(gamma)
+        self.table = table if table is not None else self.site.site_table(sites)
+        self.gamma = self.site.gamma_to_device(gamma) if gamma is not None else None
         op = self.op
         if self.dense:
             ids = [2 * j for j in range(DENSE_SLICES)]  # slice j: stream entries 2 j and 2 j + 1 (its two terms)
@@ -194,7 +223,9 @@ class MlpLayer:
         for one in (self.op, self.op_root):  # the cores' constants: hand-over words zero, roles, stream addresses
             words = one._core_words(self.w_gate_up, self.w_down).to(torch.int32)
             ttnn.copy_host_to_device_tensor(replicated(self.mesh, words, ttnn.uint32), one.sync)
-            one._core_words_key = (self.w_gate_up.buffer_address(), self.w_down.buffer_address(), router_address)
+            one._core_words_key = (
+                ("stream_rt",) if one.stream_rt else (self.w_gate_up.buffer_address(), self.w_down.buffer_address(), router_address)
+            )
         self._programs = {}
         ttnn.synchronize_device(self.mesh)
 
@@ -210,6 +241,7 @@ class MlpLayer:
         q = torch.round(router_bias.double() * (1 << 30)).to(torch.int32).reshape(1, E)
         ttnn.copy_host_to_device_tensor(replicated(self.mesh, q, ttnn.int32), op.bias)
         self.op_root.w_router = op.w_router
+        op.bias_values = self.op_root.bias_values = q.flatten().tolist()
 
     # ------------------------------------------------------------------------------------------ programs
     def _norm_out(self):
@@ -243,6 +275,10 @@ class MlpLayer:
         else:
             rt = [op.x.buffer_address(), op.status.buffer_address(), op.scores.buffer_address(), op.bias.buffer_address()]
             rt += [op.picks.buffer_address(), op.cand.buffer_address()]
+            if op.bias_rt:  # the bias follows the six addresses; this half's own arguments move behind it
+                assert len(rt) == op.BIAS_ARG
+                rt += op.bias_args()
+                hub.defines = list(hub.defines) + [("HY4_MLP_BASE", str(len(rt)))]
         rt += [self.n_down(coord), op.out.buffer_address()] + t.feed_args(coord)
         hub.runtime_args[op.hub.x][op.hub.y] = rt
         if topo.is_head(coord):
@@ -262,6 +298,22 @@ class MlpLayer:
             io = io + s_io
         t.add_sender(desc, coord)
         return desc, io
+
+    def layer_state(self):
+        """layer_args: what set_layer left, to be put back with use() before another layer's descriptors are built."""
+        op = self.op
+        return dict(
+            site_index=self.site_index, table=self.table, gamma=self.gamma, w_gate_up=self.w_gate_up, w_down=self.w_down,
+            w_router=None if self.dense else op.w_router, bias_values=None if self.dense else list(op.bias_values),
+        )
+
+    def use(self, state):
+        assert self.layer_args, "one MlpLayer for many layers needs layer_args"
+        self.site_index, self.table, self.gamma = state["site_index"], state["table"], state["gamma"]
+        self.w_gate_up, self.w_down = state["w_gate_up"], state["w_down"]
+        for one in (self.op, self.op_root):
+            one.w_router, one.bias_values = state["w_router"], state["bias_values"]
+        self._programs = {}
 
     def program(self, post=False):
         """(io tensors, MeshProgramDescriptor). post: the root's leading iHC pass also does the post-mix of the F in

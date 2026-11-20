@@ -339,6 +339,8 @@ class RoutedExperts:
     """The program of one chip. ``share``: what the chip holds of an expert (layout.Share); ``max_slots``: the
     largest union it is built for (buffer sizes)."""
 
+    BIAS_ARG = 6  # bias_rt: the hub's runtime arguments 6 .. 6 + E - 1 are the bias
+
     def __init__(
         self,
         device,
@@ -364,6 +366,9 @@ class RoutedExperts:
         router_candidates=False,
         dummy_semaphores=0,
         fidelity="custom_mm",
+        stream_rt=False,
+        bias_rt=False,
+        hub_tensors=None,
     ):
         """router: the hub runs the router on the chip (8 router cores, one per 32 experts; set_router gives it the
         weights) instead of taking the routing result from the host. expert_base / expert_count: the chip's own
@@ -380,6 +385,15 @@ class RoutedExperts:
         the same cores, buffers, streams, hand-overs, finishers and output layout."""
         assert fidelity == "custom_mm" or fidelity in FIDELITY, fidelity
         self.fidelity = fidelity
+        # One program for many layers (fused/model). stream_rt: every stream reader takes its stream's address as a
+        # common runtime argument of the launch (the gate|up, down and router streams given to descriptor() / held
+        # in w_router) instead of from its sync words. bias_rt: the hub takes the router's bias as runtime arguments
+        # (bias_values, set by set_router or by the caller) and writes its bias buffer itself.
+        # hub_tensors: {"x", "out", "meta", "status", "scores", "bias", "picks", "cand": tensor or an object with
+        # buffer_address()} the caller owns (another instance's, or ranges of its own L1); the rest are made here.
+        self.stream_rt, self.bias_rt = stream_rt, bias_rt
+        self.bias_values = None
+        self._given = dict(hub_tensors or {})
         self.bias_correction = bias_correction
         # the router cores cut their 32 experts to each row's 8 best; the hub merges 8 lists instead of scanning 256
         self.router_candidates = router_candidates
@@ -460,17 +474,18 @@ class RoutedExperts:
         self._core_words_key = None
         self.w_router = None
         # the hub's buffers
-        self.x = hub_tensor(device, self.hub, torch.zeros(K_TILES, 2 * 16 * ROWS), ttnn.bfloat16)
-        self.out = hub_tensor(device, self.hub, torch.zeros(K_TILES, 2 * 16 * ROWS), ttnn.bfloat16)
-        self.meta = hub_tensor(device, self.hub, torch.zeros(1, META_IN_WORDS, dtype=torch.int32), ttnn.uint16)
-        self.status = hub_tensor(device, self.hub, torch.zeros(1, 16 + 2 * 160, dtype=torch.int32), ttnn.uint32)
+        def own(name, data, dtype):
+            return self._given[name] if name in self._given else hub_tensor(device, self.hub, data, dtype)
+
+        self.x = own("x", torch.zeros(K_TILES, 2 * 16 * ROWS), ttnn.bfloat16)
+        self.out = own("out", torch.zeros(K_TILES, 2 * 16 * ROWS), ttnn.bfloat16)
+        self.meta = own("meta", torch.zeros(1, META_IN_WORDS, dtype=torch.int32), ttnn.uint16)
+        self.status = own("status", torch.zeros(1, 16 + 2 * 160, dtype=torch.int32), ttnn.uint32)
         if router:
-            self.scores = hub_tensor(device, self.hub, torch.zeros(self.router_cols, 32 * ROWS), ttnn.float32)
-            self.bias = hub_tensor(device, self.hub, torch.zeros(1, num_experts, dtype=torch.int32), ttnn.int32)
-            self.picks = hub_tensor(device, self.hub, torch.zeros(ROWS, 16, dtype=torch.int32), ttnn.uint16)
-            self.cand = hub_tensor(
-                device, self.hub, torch.zeros(self.router_cols, ROWS * 8 * 3, dtype=torch.int32), ttnn.int32
-            )
+            self.scores = own("scores", torch.zeros(self.router_cols, 32 * ROWS), ttnn.float32)
+            self.bias = own("bias", torch.zeros(1, num_experts, dtype=torch.int32), ttnn.int32)
+            self.picks = own("picks", torch.zeros(ROWS, 16, dtype=torch.int32), ttnn.uint16)
+            self.cand = own("cand", torch.zeros(self.router_cols, ROWS * 8 * 3, dtype=torch.int32), ttnn.int32)
 
     # ------------------------------------------------------------------------------------------------------------
     def _noc(self, c):
@@ -537,7 +552,11 @@ class RoutedExperts:
             math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True, math_approx_mode=False
         )
 
-        def kernel(name, cores, ct, rt, config, defines=()):
+        def kernel(name, cores, ct, rt, config, defines=(), stream=None):
+            extra = {}
+            if stream is not None and self.stream_rt:  # a stream reader: its stream's address with the launch
+                defines = list(defines) + [("HY4_STREAM_RT", "1")]
+                extra["common_runtime_args"] = [stream.buffer_address()]
             return ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / name),
                 core_ranges=cores,
@@ -545,17 +564,19 @@ class RoutedExperts:
                 runtime_args=rt,
                 config=config,
                 defines=self.defines + list(defines),
+                **extra,
             )
 
         # hub
         hub_rt = ttnn.RuntimeArgs()
         io = [w_gate_up, w_down, self.x, self.meta, self.status, self.sync]
+        io = [t for t in io if isinstance(t, ttnn.Tensor)]  # (hub buffers given as bare addresses are not tensors)
         if not self.router:
             hub_rt[self.hub.x][self.hub.y] = [self.x.buffer_address(), self.meta.buffer_address(), status_addr]
             kernels = [kernel("hub.cpp", h_crs, [CB_X, CB_META, K_TILES * ROW_TILE] + mc, hub_rt, writer_cfg)]
         else:
             kernels = self._router_kernels(kernel, cbs, mc, hub_noc, h_crs, reader_cfg, writer_cfg, status_addr)
-            io += [self.w_router, self.scores, self.bias, self.picks, self.cand]
+            io += [t for t in (self.w_router, self.scores, self.bias, self.picks, self.cand) if isinstance(t, ttnn.Tensor)]
 
         # the expert matmuls: the original kernels, or the hifi_mm ones at the chosen pass schedule
         if self.fidelity == "custom_mm":
@@ -577,7 +598,7 @@ class RoutedExperts:
             n = self._noc(c)
             writer_ct += [n.x, n.y]
         kernels += [
-            kernel("stream_reader.cpp", g_crs, reader_ct, [], reader_cfg),
+            kernel("stream_reader.cpp", g_crs, reader_ct, [], reader_cfg, stream=w_gate_up),
             kernel("gate_up_writer.cpp", g_crs, writer_ct, [], writer_cfg),
             kernel(
                 gate_up_compute,
@@ -605,12 +626,12 @@ class RoutedExperts:
         writer_ct = [CB_META, CB_CTL, CB_ACT, CB_OUT, P, self.cols, hub_noc.x, hub_noc.y, NF]
         writer_ct += [out_addr, status_addr, COLS_PER_BANK]
         kernels += [
-            kernel("stream_reader.cpp", d_crs, reader_ct, [], reader_cfg),
+            kernel("stream_reader.cpp", d_crs, reader_ct, [], reader_cfg, stream=w_down),
             kernel("down_writer.cpp", d_crs, writer_ct, [], writer_cfg),
             kernel(down_compute, d_crs, [CB_ACT, CB_W, CB_OUT, P, self.cols, NF, SL], [], compute_cfg, fid_defines),
         ]
         program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
-        return program, io + [self.out]
+        return program, io + ([self.out] if isinstance(self.out, ttnn.Tensor) else [])
 
     def _router_kernels(self, kernel, cbs, mc, hub_noc, h_crs, reader_cfg, writer_cfg, status_addr):
         """The hub with the router and the router cores: core c streams column c of the router weights (BF16 tiles,
@@ -623,8 +644,7 @@ class RoutedExperts:
             self._cb(CB_OUT, r_crs, ttnn.float32, ROW_TILE_F32, 1, row_tile=True),
         ]
         rdef = [("ROUTER_CANDIDATES", "1")] if self.router_candidates else []
-        hub_rt = ttnn.RuntimeArgs()
-        hub_rt[self.hub.x][self.hub.y] = [
+        hub_args = [
             self.x.buffer_address(),
             status_addr,
             self.scores.buffer_address(),
@@ -632,6 +652,11 @@ class RoutedExperts:
             self.picks.buffer_address(),
             self.cand.buffer_address(),
         ]
+        if self.bias_rt:
+            hub_args += self.bias_args()
+            rdef = rdef + [("HY4_BIAS_ARG", str(self.BIAS_ARG))]
+        hub_rt = ttnn.RuntimeArgs()
+        hub_rt[self.hub.x][self.hub.y] = hub_args
         hub_ct = [CB_X, CB_META, K_TILES * ROW_TILE] + mc
         hub_ct += [len(self.r_cores), self.num_experts, 8, round(2.827 * 65536)]
         hub_ct += [self.expert_base, self.expert_count, self.n_plain, self.plain_id0]
@@ -644,10 +669,15 @@ class RoutedExperts:
         )
         return [
             kernel("hub_router.cpp", h_crs, hub_ct, hub_rt, writer_cfg, defines=rdef),
-            kernel("stream_reader.cpp", r_crs, reader_ct, [], reader_cfg, defines=[("STREAM_FIXED", "1")]),
-            kernel("router_writer.cpp", r_crs, router_ct, [], writer_cfg, rdef),
+            kernel("stream_reader.cpp", r_crs, reader_ct, [], reader_cfg, defines=[("STREAM_FIXED", "1")], stream=self.w_router),
+            kernel("router_writer.cpp", r_crs, router_ct, [], writer_cfg, [d for d in rdef if d[0] != "HY4_BIAS_ARG"]),
             kernel("router_compute.cpp", r_crs, [CB_X, CB_W, CB_OUT, K_TILES, kb], [], hifi4),
         ]
+
+    def bias_args(self):
+        """bias_rt: the bias as the hub's runtime arguments BIAS_ARG .. (Q30 words)."""
+        assert self.bias_values is not None and len(self.bias_values) == self.num_experts, "bias_rt: set_router first"
+        return [int(v) & 0xFFFFFFFF for v in self.bias_values]
 
     def set_router(self, weight, bias):
         """The router's weight [E, 6144] (stored BF16, exact for the BF16 checkpoint: column c of weight.T in DRAM
@@ -664,6 +694,7 @@ class RoutedExperts:
             memory_config=stream_memory_config(K_TILES * TILE),
         )
         q = torch.round(bias.double() * (1 << 30)).to(torch.int32).reshape(1, E)
+        self.bias_values = q.flatten().tolist()
         ttnn.copy_host_to_device_tensor(ttnn.from_torch(q, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT), self.bias)
 
     def set_x(self, x):
@@ -736,6 +767,8 @@ class RoutedExperts:
         """Host -> every core's sync words, when the streams (their addresses) changed. Also clears the hand-over
         words."""
         key = (w_gate_up.buffer_address(), w_down.buffer_address(), self.w_router.buffer_address() if self.router and self.w_router is not None else 0)
+        if self.stream_rt:  # the words hold no address a kernel reads: written once
+            key = ("stream_rt",)
         if key != self._core_words_key:
             words = self._core_words(w_gate_up, w_down)
             ttnn.copy_host_to_device_tensor(

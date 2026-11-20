@@ -106,21 +106,22 @@ class Chain:
         self.acfg = AttentionConfig()
         self.st = st = Stack(mesh_device, moe_fidelity=MOE_FIDELITY, timing=timing, wait_limit=wait_limit, canary=canary)
         t0 = time.perf_counter()
-        st.set_sites([s for n in range(layers) for s in (site(n, "hc_attn_layer"), site(n, "hc_mlp_layer"))])
+        prefix = "model.layers.{}."
+        gammas = hy4_tensors([prefix.format(n) + name for n in range(layers) for name in ("input_layernorm.weight", "post_attention_layernorm.weight")])
+        st.set_sites([s for n in range(layers) for s in (site(n, "hc_attn_layer"), site(n, "hc_mlp_layer"))], gammas)
         self.router = {}
         for n in range(layers):
-            attention, gamma_attn, _ = PP.checkpoint_layer(n)
+            attention, _, _ = PP.checkpoint_layer(n)
             lw = L.layer_weights(attention, None, None)  # the shared-indexer form: the selection comes from the host
             sink = attention["learnable_sink_param"].float().flatten()
-            prefix = f"model.layers.{n}."
-            (gamma_mlp,) = hy4_tensors([prefix + "post_attention_layernorm.weight"])
             dense = n == 0
             rw = rb = None
             if not dense:
-                rw, rb = hy4_tensors([prefix + "mlp.gate.weight", prefix + "mlp.gate.e_score_correction_bias"])
+                rw, rb = hy4_tensors([prefix.format(n) + "mlp.gate.weight", prefix.format(n) + "mlp.gate.e_score_correction_bias"])
                 self.router[n] = (rw, rb)
-            st.add_layer(n, lw, sink, gamma_attn, 2 * n, gamma_mlp, 2 * n + 1, cache_layer=n, dense=dense, router_weight=rw, router_bias=rb)
-            logger.info(f"HY4_MK11 chain: layer {n} loaded ({time.perf_counter() - t0:.0f} s), L1 tensors {st.l1_bytes()} B per core")
+            st.add_layer(n, lw, sink, 2 * n, 2 * n + 1, cache_layer=n, dense=dense, router_weight=rw, router_bias=rb)
+            if n < 6 or n % 6 == 5:
+                logger.info(f"HY4_MK11 chain: layer {n} loaded ({time.perf_counter() - t0:.0f} s), L1 tensors {st.l1_bytes()} B per core")
         max_rows = row_of(self.N + g["meta"]["steps"] - 2) + 1
         self.cfg = SL.SparseMlaConfig(rows_per_slot=32 * -(-max_rows // 32), num_layers=layers)
         self.kv = self.sel = None

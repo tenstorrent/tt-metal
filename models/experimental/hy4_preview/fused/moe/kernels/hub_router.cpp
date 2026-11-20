@@ -70,6 +70,16 @@ void kernel_main() {
     constexpr uint32_t K = get_compile_time_arg_val(10);
     constexpr uint32_t scale_q16 = get_compile_time_arg_val(11);
     constexpr uint32_t expert_base = get_compile_time_arg_val(12);
+#ifdef HY4_BIAS_ARG
+    // The layer's selection bias as E runtime arguments (Q30 words) from this index on: copied into the bias buffer
+    // before x goes out, so before the router cores or this core read it (one program for many layers).
+    {
+        volatile tt_l1_ptr uint32_t* bias_words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(bias_addr);
+        for (uint32_t e = 0; e < E; ++e) {
+            bias_words[e] = get_arg_val<uint32_t>(HY4_BIAS_ARG + e);
+        }
+    }
+#endif
     constexpr uint32_t expert_count = get_compile_time_arg_val(13);
     constexpr uint32_t n_plain = get_compile_time_arg_val(14);
     constexpr uint32_t plain_id0 = get_compile_time_arg_val(15);

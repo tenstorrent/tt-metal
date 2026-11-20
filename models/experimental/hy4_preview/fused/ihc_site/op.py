@@ -97,6 +97,7 @@ class SiteTable:
     w: object
     const: object
     sites: int
+    gamma: object = None  # the norms' weights, one per site (site_table(gammas=...)); None: NormOut.gamma is an L1 tensor
 
 
 @dataclass
@@ -116,7 +117,9 @@ class NormOut:
     the word at ``ready`` on the sender core. ``gather`` / ``status``: two persistent host-zeroed L1 words on site
     core 0 (the count of shards; a code when the bounded wait for them ran out)."""
 
-    gamma: object  # fp32 rows pages of the norm's weight (IhcSite.gamma_to_device)
+    # fp32 rows pages of the norm's weight (IhcSite.gamma_to_device), or None: the site table holds it
+    # (IhcSite.site_table(gammas=...)) and every site core fetches its pages with fn^T
+    gamma: object
     xn: object  # BF16 rows tensor (IhcSite.empty_rows(ttnn.bfloat16))
     sender: int  # NoC x | y << 16
     staging: int
@@ -257,8 +260,10 @@ class IhcSite:
             return layout.fn_to_row_pages(fn, self.cfg.n, self.lanes), ttnn.float32
         return layout.fn_to_pages(fn, self.cfg.n, self.lanes, self.mm32), ttnn.bfloat16
 
-    def site_table(self, sites) -> SiteTable:
-        """[(fn, base, scale), ...] -> the DRAM tensors of all those sites; site s of it is SiteRef(table, s)."""
+    def site_table(self, sites, gammas=None) -> SiteTable:
+        """[(fn, base, scale), ...] -> the DRAM tensors of all those sites; site s of it is SiteRef(table, s).
+        gammas: per site the weight [C] of the RMSNorm that follows its pre-mix (NormOut(gamma=None) then takes it
+        from here: no L1 tensor per norm)."""
         w_dtype = self._fn_pages(sites[0][0])[1]
         w = torch.cat([self._fn_pages(fn)[0] for fn, _, _ in sites], dim=1)
         const = torch.cat([layout.const_page(base, scale, self.cfg, self.lanes) for _, base, scale in sites], dim=1)
@@ -272,7 +277,12 @@ class IhcSite:
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
 
-        return SiteTable(w=dram(w, w_dtype), const=dram(const, ttnn.float32), sites=len(sites))
+        gamma = None
+        if gammas is not None:
+            assert len(gammas) == len(sites)
+            rows = [layout.rows_to_pages(g.float().reshape(1, -1).expand(layout.ROWS, -1)) for g in gammas]
+            gamma = dram(torch.cat(rows, dim=1), ttnn.float32)
+        return SiteTable(w=dram(w, w_dtype), const=dram(const, ttnn.float32), sites=len(sites), gamma=gamma)
 
     def gamma_to_device(self, weight: torch.Tensor):
         """An RMSNorm weight [C] -> its fp32 rows pages (NormOut.gamma)."""
@@ -334,6 +344,8 @@ class IhcSite:
         SEM_PART, SEM_STAT, SEM_COEF = (self.sem_base + i for i in range(3))
         site_dram = isinstance(params, SiteRef)
         table = params.table if site_dram else None
+        gamma_dram = do_pre and norm_out is not None and norm_out.gamma is None
+        assert not gamma_dram or (site_dram and table.gamma is not None), "NormOut(gamma=None) needs site_table(gammas=...)"
         io = [streams, self.coef, self.stat]
         cbs = [self._cb(CB_X, streams), self._cb(CB_COEF_OUT, self.coef), self._cb(CB_STAT, self.stat)]
         fp32_copies = [CB_X]
@@ -384,10 +396,10 @@ class IhcSite:
                 assert y.dtype == ttnn.float32, "the norm reads y back as fp32"
                 cbs += [
                     self._cb(CB_STAT_IN, self.stat),
-                    self._cb(CB_GAMMA, norm_out.gamma),
+                    self._scratch_cb(CB_GAMMA, self.py) if gamma_dram else self._cb(CB_GAMMA, norm_out.gamma),
                     self._cb(CB_XN, norm_out.xn, dtype=ttnn.bfloat16),
                 ]
-                io += [norm_out.gamma, norm_out.xn]
+                io += [table.gamma if gamma_dram else norm_out.gamma, norm_out.xn]
                 fp32_copies += [CB_STAT_IN, CB_GAMMA, CB_Y]
             if debug:
                 if self.dbg is None:
@@ -429,6 +441,7 @@ class IhcSite:
             ("sfpu_proj", int(self.sfpu_proj)),
             ("empty_program", int(empty)),
             ("norm_out", int(norm_out is not None)),
+            ("gamma_dram", int(gamma_dram)),
             ("cb_stat_in", CB_STAT_IN),
             ("cb_gamma", CB_GAMMA),
             ("cb_xn", CB_XN),
@@ -451,14 +464,17 @@ class IhcSite:
             assert 0 <= params.index < table.sites
             reader_ct = list(ttnn.TensorAccessorArgs(table.w).get_compile_time_args())
             reader_ct += list(ttnn.TensorAccessorArgs(table.const).get_compile_time_args())
+            if gamma_dram:
+                reader_ct += list(ttnn.TensorAccessorArgs(table.gamma).get_compile_time_args())
             per_page = 4 if self.sfpu_proj else 1  # fn pages per streams page
             pages = per_page * self.C // 32  # fn pages of one site
+            g_pages = self.C // 4 // 32  # rows pages of one site's gamma
             site_args = lambda k: [
                 table.w.buffer_address(),
                 table.const.buffer_address(),
                 params.index * pages + k * per_page * self.px,
                 params.index,
-            ]
+            ] + ([table.gamma.buffer_address(), params.index * g_pages + k * self.py] if gamma_dram else [])
         shard = self.py * 2048  # a core's BF16 shard of the rows
         norm_args = lambda k: (
             []

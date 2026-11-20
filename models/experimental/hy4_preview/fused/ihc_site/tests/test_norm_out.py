@@ -49,9 +49,12 @@ def params_of(weights, cfg):
     return (fn, base, scale), gamma
 
 
+@pytest.mark.parametrize("gamma_from", ["l1", "table"])
 @pytest.mark.parametrize("weights", ["random", "checkpoint"])
 @pytest.mark.parametrize("where", list(LAYOUTS))
-def test_norm_out(device, where, weights):
+def test_norm_out(device, where, weights, gamma_from):
+    """gamma_from "table": the norm's weight comes from the site table in DRAM (site_table(gammas=...),
+    NormOut(gamma=None)), as site 1 of two so that the page arithmetic is exercised."""
     cfg = IHCConfig(dim=C)
     T = 8
     (fn, base, scale), gamma = params_of(weights, cfg)
@@ -59,14 +62,20 @@ def test_norm_out(device, where, weights):
     x = torch.randn(T, cfg.n, C, generator=g)
     f = torch.randn(T, C, generator=g)
     site = IhcSite(device, cfg, **LAYOUTS[where])
-    table = site.site_table([(fn, base, scale)])
+    index = 0
+    if gamma_from == "table":
+        other = (fn.flip(1), base.flip(0), scale)
+        table = site.site_table([other, (fn, base, scale)], gammas=[gamma.flip(0) * 3.0, gamma])
+        index = 1
+    else:
+        table = site.site_table([(fn, base, scale)])
     words = tp.core_buffer(device, tp.grid_set(device), 4 * tp.WORDS, ttnn.uint32, width=tp.WORDS)
     staging = tp.core_buffer(device, [SENDER], 2 * 8 * C)
     grid = device.compute_with_storage_grid_size()
     sender = device.worker_core_from_logical_core(ttnn.CoreCoord(*SENDER))
     w = words.buffer_address()
     norm = NormOut(
-        gamma=site.gamma_to_device(gamma),
+        gamma=site.gamma_to_device(gamma) if gamma_from == "l1" else None,
         xn=site.empty_rows(ttnn.bfloat16),
         sender=sender.x | (sender.y << 16),
         staging=staging.buffer_address(),
@@ -83,7 +92,7 @@ def test_norm_out(device, where, weights):
     failed = []
     r_x = x
     for step in ("pre", "post_pre"):
-        io, desc = site.program(d_x, f=d_f if step == "post_pre" else None, params=SiteRef(table, 0), y=d_y, norm_out=norm)
+        io, desc = site.program(d_x, f=d_f if step == "post_pre" else None, params=SiteRef(table, index), y=d_y, norm_out=norm)
         run(io, desc)
         if MOCK:
             continue
@@ -103,7 +112,7 @@ def test_norm_out(device, where, weights):
         gather = int(wd[root.y * grid.x + root.x, tp.W_GATHER])
         status = int(wd[root.y * grid.x + root.x, tp.W_STATUS])
         logger.info(
-            f"HY4_MK8 norm_out {where} {weights} {step}: x vs reference norm pcc={pcc(ref, got):.7f} "
+            f"HY4_MK8 norm_out {where} {weights} gamma from {gamma_from} {step}: x vs reference norm pcc={pcc(ref, got):.7f} "
             f"max_abs={(ref - got).abs().max():.3e} (BF16 rounding of the reference itself: "
             f"{(ref - ref.to(torch.bfloat16).float()).abs().max():.3e}); vs the fp32 model of the device's own y and "
             f"statistic: {differ} of {got.numel()} elements differ, {beyond} by more than one BF16 step; "
