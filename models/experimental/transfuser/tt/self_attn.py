@@ -4,6 +4,7 @@
 import ttnn
 import math
 from models.common.lightweightmodule import LightweightModule
+from models.common.sdpa_precision import sdpa_precision_for
 
 
 class TTSelfAttention(LightweightModule):
@@ -24,6 +25,8 @@ class TTSelfAttention(LightweightModule):
         self.dtype = dtype
         self.memory_config = memory_config
         self.compute_kernel_config = compute_kernel_config
+        # Prefill SDPA ignores compute_kernel_config: sdpa_precision_for gives the recipe it ran.
+        self.sdpa_precision = sdpa_precision_for(compute_kernel_config)
         self.use_optimized = parameters["use_optimized"]
 
     def forward(self, x):
@@ -57,6 +60,7 @@ class TTSelfAttention(LightweightModule):
                 scale=None,
                 program_config=None,
                 compute_kernel_config=self.compute_kernel_config,
+                precision=self.sdpa_precision,
                 memory_config=self.memory_config,
             )
 
