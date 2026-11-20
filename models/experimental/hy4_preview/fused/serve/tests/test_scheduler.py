@@ -248,27 +248,21 @@ def test_cancel():
 
 
 def test_first_burst_then_oldest_first():
-    cfg, eng, sched, client = make(rows=2, row_quantum=2, first_burst=3, kv_tokens=64 * FRAME)
+    cfg = ServeConfig.load(time_scale=0.0, rows=2, row_quantum=2, first_burst=3, kv_tokens=64 * FRAME)
+    eng = CheckedEngine(cfg)
+    sched = Scheduler(cfg, eng)
+    client = Client(sched)
     rng = np.random.default_rng(7)
-    order = []
-    reqs = []
-    for i in range(5):
-        req = None
-
-        def emit(tok, fin, i=i):
-            if tok is not None:
-                order.append(i)
-
-        reqs.append(client.send(rng.integers(0, 120000, 4200).astype(np.int32), 30))
+    reqs = [client.send(rng.integers(0, 120000, 4200).astype(np.int32), 30) for _ in range(5)]
+    sched.start()  # all five are there when the device thread starts
     client.wait(*reqs)
     assert all(len(client.out[r.rid]) == 30 for r in reqs)
     done = sorted(reqs, key=lambda r: r.t_done)
-    # completion is in admission order (rows go to the oldest), yet every request had its first tokens long
-    # before the ones admitted before it ended
+    # completion is in admission order (rows go to the oldest), yet every request had its first tokens before
+    # the first of them ended
     assert [r.admit_seq for r in done] == sorted(r.admit_seq for r in reqs)
     last = max(reqs, key=lambda r: r.admit_seq)
-    first_done = min(r.t_done for r in reqs)
-    assert last.t_first < first_done and sched.stats()["rebinds"] > 0
+    assert last.t_first < min(r.t_done for r in reqs) and sched.stats()["rebinds"] > 0
     sched.store.check()
     sched.stop()
     assert sched.fatal is None

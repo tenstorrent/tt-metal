@@ -35,6 +35,9 @@ class ServeConfig:
     copy_per_frame_s: float = 0.000085
     table_write_s: float = 0.0036  # the two L1 frame tables, per change of binding or mapping
     time_scale: float = 1.0  # every emulated latency is multiplied by this (0: tests)
+    # An operation that the loop starts within this long of the previous one's end counts as started AT that end
+    # (the host's work between two passes overlaps the device's, as with a queued launch); 0: it starts when called.
+    absorb_loop_s: float = 0.0
 
     # ---- the scheduler -------------------------------------------------------------------------------------------
     policy: str = "prefill_first"  # prefill_first | decode_first | ratio | fill_rows

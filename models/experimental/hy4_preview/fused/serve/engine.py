@@ -62,13 +62,17 @@ class EmulatedEngine:
         self.busy_s = {"prefill": 0.0, "decode": 0.0, "copy": 0.0, "tables": 0.0}
         self.count = {"prefill": 0, "decode": 0, "copy_in": 0, "copy_out": 0, "copy_pool": 0, "tables": 0}
         self.frames_copied = 0
+        self._last_end = 0.0
         self.late_s = 0.0  # how much later than start + cost the operations ended, in all
         self.tables_written = None
 
     def _spend(self, kind: str, seconds: float) -> None:
         t0 = time.perf_counter()
+        if 0.0 < t0 - self._last_end <= self.cfg.absorb_loop_s:
+            t0 = self._last_end
         seconds = self.cfg.scaled(seconds)
         end = t0 + seconds
+        self._last_end = end
         while True:
             left = end - time.perf_counter()
             if left <= 0:
@@ -80,7 +84,7 @@ class EmulatedEngine:
             elif left > self.SPIN_S:
                 time.sleep(left - self.SPIN_S)
         self.busy_s[kind] += seconds
-        self.late_s += time.perf_counter() - end
+        self.late_s += max(time.perf_counter() - end, 0.0)
 
     def copy_in(self, pairs) -> None:
         self.count["copy_in"] += 1
