@@ -387,3 +387,40 @@ def test_router_drain(device):
         assert torch.equal(got[1], first[1]) and torch.equal(got[2], first[2]), f"{name}: picks or weights differ from the launch before"
         assert torch.equal(got[0], first[0]), f"{name}: the output differs from the launch before"
     logger.info("HY4_MLPT router drain: the two normal launches after it give the picks, weights and output of the one before, bit for bit")
+
+
+def test_relay_given(device):
+    """fin_count="relay" in the given-routing form (hub.cpp: layer 0's dense FFN and the expert-only tests use it):
+    the output for a host-given union against the same program with the finishers multicasting themselves, bit for
+    bit, with random weights; then two plain slots of two terms (the dense FFN's kind)."""
+    from models.experimental.hy4_preview.fused.moe.tests.test_routed import random_routing, random_share_weights
+
+    sh = L.tp_share(32)
+    n_exp = 24
+    gate, up, down = random_share_weights(sh, n_exp)
+    w_gu = L.to_device_stream(device, L.gate_up_stream(gate, up, sh))
+    w_dn = L.to_device_stream(device, L.down_stream(down, sh))
+    x = torch.randn(L.ROWS, L.HIDDEN, generator=torch.Generator().manual_seed(5)).to(torch.bfloat16).float()
+    outs = {}
+    for name, kw in (("atomic", {}), ("relay", dict(fin_count="relay"))):
+        op = RoutedExperts(device, sh, mode="rect", down_per_bank=4, plain_terms=2, **kw, **FID_KW)
+        for case, (U, n_plain) in (("routed", (16, 0)), ("plain", (4, 2))):
+            ids, weights = random_routing(n_exp, U, seed=U)
+            if n_plain:  # a plain slot's two terms are consecutive stream entries: even ids, the next one its second term
+                ids = [2 * i for i in range(U)]
+            op.set_inputs(x, ids, weights, n_plain=n_plain)
+            op(w_gu, w_dn)
+            if MOCK:
+                continue
+            out, status = op.read_output()
+            assert status[1:6] == [0, 0, 0, 0, 0], f"{name} {case}: a core timed out: {[hex(v) for v in status[:6]]}"
+            outs[(name, case)] = out
+    if MOCK:
+        return
+    for case in ("routed", "plain"):
+        a, b = outs[("atomic", case)], outs[("relay", case)]
+        logger.info(
+            f"HY4_MLPT relay given-routing {case} [{FID}]: output against the finishers' own multicasts max_abs="
+            f"{(a - b).abs().max().item():.3e} (rms {a.pow(2).mean().sqrt().item():.3e})"
+        )
+        assert torch.equal(a, b), f"{case}: the relay's output differs"
