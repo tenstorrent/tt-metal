@@ -1366,3 +1366,26 @@ with the old golden of the same prompt (whose misses on the device were at margi
 | picks shared with the reference; rows with its 8 experts | 88.9 %; 41.9 % | 84 % |
 One prompt, 8 rows, 6 distinct steps: on the corrected (confident) model the format losses did not flip a token
 here. The reference's own spread at 78 layers, the other contexts and the host controls follow below.
+
+P31, 4 x 8 rows (mk11_b78_P31, 2026-11-20 07:34 UTC; every status empty, canary clean): greedy token = the
+reference's on 29 of 32 rows, its token in the device's top 5 on 32; logits pcc per batch 0.9483, 0.9706, 0.9846
+and above (worst single row 0.8189); picks shared 91.7 %. Depth, the minimum over the four batches: attn_out pcc per
+block of 6: 0.9982 0.9971 0.9974 0.9959 0.9966 0.9949 0.9909 0.9754 0.9765 0.9799 0.9732 0.9284 0.9497; streams pcc
+after layers 5, 11, .., 77: 0.9980 0.9970 0.9961 0.9959 0.9937 0.9931 0.9780 0.9772 0.9739 0.9698 0.9616 0.9461
+0.8296. The misses (step, reference, device, the reference's margin in logits): (0, 802, 3061, 1.658),
+(23, 60984, 40790, 0.240), (27, 9297, 17298, 0.346).
+Step 0 is not a near-tie (the row with logits pcc 0.819 and streams gain 1.12 after layer 77): the re-run of the
+last prompt token, the token that ends the chat template. From the dump, that row against step 1 (a row that is
+fine), streams pcc against the reference:
+| layer | 0 | 12 | 24 | 36 | 48 | 54 | 60 | 66 | 70 | 74 | 75 | 76 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| step 0 | 1.000 | 0.997 | 0.996 | 0.994 | 0.991 | 0.987 | 0.966 | 0.930 | 0.897 | 0.861 | 0.861 | 0.884 |
+| step 1 | 1.000 | 0.997 | 0.994 | 0.987 | 0.966 | 0.966 | 0.958 | 0.935 | 0.920 | 0.906 | 0.912 | 0.968 |
+A slow drift in both, no step at one layer; the experts drift, not the attention (step 0: attn_out 0.88 at its
+worst layer and 0.92 or better elsewhere, mlp_out 0.68 to 0.74 at layers 70 to 74; step 1: mlp_out 0.77 to 0.80 at
+its worst). The rows part in the model's last two layers: the reference's own update at layers 76 and 77 is 2.55
+and 1.12 times the streams entering the layer for step 1 (they rewrite the streams, and with them most of the
+drift) and 0.61 and 0.77 for step 0, whose output therefore keeps the accumulated residual. Nothing in the test
+builds step 0 differently (every row reads the golden's cache rows up to and including its own position; no append
+in these runs; the row of position 30 comes from the reference's prefill pass, the others' from its cached steps).
+Whether the drift that reaches the logits there is the formats' or ours: the host controls on this dump (below).
