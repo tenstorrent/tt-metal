@@ -127,14 +127,20 @@ def feed_audit(op, U, n_plain=None, released=True):
 
 def router_feed_audit(op, x_arrived=True):
     """The router cores' buffers: (kernel, buffer, waited for, pushed). x_arrived False: the hub's start word never
-    came (router_writer.cpp's bounded wait ran out)."""
+    came (router_writer.cpp's bounded wait ran out). Without router_prefetch the reader's item count is that word
+    and compute returns at once; with it the reader streams every block whatever happens and compute takes every
+    block (ROUTER_DRAIN)."""
     r = 1 if x_arrived else 0
     kb = 8
+    rb = 16 if op.router_prefetch else kb
+    stream = 1 if op.router_prefetch else r
     rows = [
         ("router_compute", "cb_x", K_TILES * r, K_TILES * r),  # router_writer.cpp pushes x when it saw the start
-        ("router_compute", "cb_w", K_TILES * r, (K_TILES // kb) * kb * r),  # the reader's item count is `released`
+        ("router_compute", "cb_w", (K_TILES // kb) * kb * stream, (K_TILES // rb) * rb * stream),
         ("router_writer", "cb_out", r, r),
     ]
     bad = [row for row in rows if row[2] != row[3]]
     assert not bad, bad
+    if op.router_prefetch:  # the ring holds whole blocks of the reader and of compute
+        assert op.router_prefetch % rb == 0 and op.router_prefetch % kb == 0
     return rows

@@ -66,11 +66,18 @@ void kernel_main() {
     [[maybe_unused]] volatile tt_l1_ptr uint16_t* ids =
         reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_meta) + hy4moe::META_IDS);
 
+#ifdef STREAM_EARLY
+    // (program.py router_prefetch: the router's weights) The one item is streamed whatever happens and from the
+    // kernel's start: nothing here depends on the layer's input, and the compute kernel takes every block.
+    [[maybe_unused]] volatile tt_l1_ptr uint32_t* unused_ctl = ctl;
+    const uint32_t total = pb;
+#else
     // BRISC saw the hub's release (or gave up): ctl[0] = U
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_LOCAL)), 1);
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_LOCAL)), 0);
     invalidate_l1_cache();
     const uint32_t total = ctl[0] * pb;
+#endif
     if (residue >= total || index == hy4moe::CFG_IDLE) {
         return;
     }

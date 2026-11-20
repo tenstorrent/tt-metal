@@ -121,6 +121,16 @@ void kernel_main() {
 #ifdef HY4_TIMING
     status[hy4moe::ST_HUB_TIMING] = hy4moe::now() - t0;
 #endif
+#ifdef ROUTER_ROWS
+    // (program.py router_rows) the meta page is cleared while the router cores work: the union is all that is left
+    // to this core once their rows are in
+    {
+        volatile tt_l1_ptr uint32_t* early = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_l1);
+        for (uint32_t i = 0; i < hy4moe::META_BYTES / 4; ++i) {
+            early[i] = 0;
+        }
+    }
+#endif
     // 2. the scores
     volatile tt_l1_ptr uint32_t* delivered =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_SCORES));
@@ -161,6 +171,21 @@ void kernel_main() {
             }
             continue;
         }
+#ifdef ROUTER_ROWS
+        // router core r finished row r: [K ids | K weights] is in the picks buffer (router_writer.cpp)
+        (void)scale_q16;
+#ifdef ROUTER_CANDIDATES
+        (void)cand_addr;
+#endif
+        for (uint32_t j = 0; j < K; ++j) {
+            const uint32_t e = picks[r * 2 * K + j];
+            row_id[r][j] = static_cast<uint16_t>(e);
+            row_w[r][j] = picks[r * 2 * K + K + j];
+            if (e < E) {
+                mask[e >> 5] |= 1u << (e & 31);
+            }
+        }
+#else
         hy4moe::Candidate best[K];
         for (uint32_t j = 0; j < K; ++j) {
             best[j].key = INT32_MIN;
@@ -223,13 +248,16 @@ void kernel_main() {
             picks[r * 2 * K + j] = row_id[r][j];
             picks[r * 2 * K + K + j] = row_w[r][j];
         }
+#endif  // ROUTER_ROWS
     }
 
     // 4. the union (this chip's experts), per-row weights by slot, the plain slots
+#ifndef ROUTER_ROWS
     volatile tt_l1_ptr uint32_t* meta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_l1);
     for (uint32_t i = 0; i < hy4moe::META_BYTES / 4; ++i) {
         meta[i] = 0;
     }
+#endif
     volatile tt_l1_ptr uint16_t* meta16 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(meta_l1);
     volatile tt_l1_ptr uint16_t* w16 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(meta_l1 + hy4moe::META_W);
     uint8_t slot_of[E];

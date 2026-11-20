@@ -56,6 +56,14 @@ VARIANTS = {
     "plain4": (dict(router_mm="hifi4_plain"), True),
     "hifi4_noread": (dict(router_mm="hifi4", probes=("router_noread",)), False),
     "fcw_hifi4": (dict(fin_count="write", router_mm="hifi4"), True),
+    # the router, step by step: stamps on its cores; the matmul; the weights buffered before x; the rows on the cores
+    "rbase": (dict(probes=("router_stamps",)), True),
+    "rplain": (dict(probes=("router_stamps",), router_mm="hifi4_plain"), True),
+    "rpre96": (dict(probes=("router_stamps",), router_mm="hifi4_plain", router_prefetch=96), True),
+    "rpre160": (dict(probes=("router_stamps",), router_mm="hifi4_plain", router_prefetch=160), True),
+    "rrows": (dict(probes=("router_stamps",), router_mm="hifi4_plain", router_rows=True), True),
+    "rall": (dict(probes=("router_stamps",), router_mm="hifi4_plain", router_prefetch=160, router_rows=True), True),
+    "rall_launch": (dict(probes=("router_stamps",), router_mm="hifi4_plain", router_prefetch=160, router_rows=True, stream_rt=True, bias_rt=True, row_mask=True), True),
 }
 STALL_US = 5.0  # a multicast that took longer than this to issue is a stall
 
@@ -94,6 +102,7 @@ def one_sample(op):
         "gate_up": max(end(v) for v in t["gate_up"].values()),
         "finish": [us(c[3]) for c in t["finish"]],
         "finish_first": [us(c[2]) for c in t["finish"]],
+        "router": [(us(c[2]), us(c[3])) for c in t["router"]],
         "down": max(end(v) for v in t["down"].values()),
         "prof": [(us(a), us(b), us(c), n, k) for a, b, c, n, k in op.read_fin_prof()],
         "events": events(op) if "events" in op.probes else None,
@@ -156,6 +165,12 @@ def report(label, samples):
         f"scores in {mmm(hub[1])}; release sent {mmm(hub[2])}; scores phase {mmm([b - a for a, b in zip(hub[0], hub[1])])}; "
         f"software after the scores {mmm([c - b for b, c in zip(hub[1], hub[2])])}"
     )
+    if any(v[1] for v in samples[0]["router"]):  # probe "router_stamps"
+        logger.info(
+            f"HY4_MLPT {label} router cores, us after they saw x: score tile packed (the latest core) "
+            f"{mmm([max(v[0] for v in s['router']) for s in samples])}; their end (the latest core) "
+            f"{mmm([max(v[1] for v in s['router']) for s in samples])}"
+        )
     last = [max(s["finish"]) for s in samples]
     logger.info(
         f"HY4_MLPT {label} experts, us after the release: latest gate|up core {mmm([s['gate_up'] for s in samples])}; the "

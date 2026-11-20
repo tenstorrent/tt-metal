@@ -11,7 +11,8 @@ job. The expert matmuls run at fidelity "p02" throughout (the reference configur
     run_in_ktree.sh mlpt_<opt>_layers <this file> -x -k "layers and <opt>"
     run_in_ktree.sh mlpt_<opt>_latency <this file> -x -k "latency and (base or <opt>)"
 
-OPTIONS: "base" nothing; "mask" row_mask (rows that do not decode pick nothing). ``form``: "sync" the half's default
+OPTIONS: "base" nothing; "mask" row_mask (rows that do not decode pick nothing); "r4" the router's matmul through
+hifi_mm (router_mm="hifi4_plain"); "mask_r4" both. ``form``: "sync" the half's default
 build, "launch" stream addresses and the router's bias as runtime arguments of the launch (MlpLayer(layer_args)).
 
 rung / layers   test_mlp_layer.py's check_step on golden rows (every row decoding): words at rest, x bit-equal and
@@ -25,8 +26,8 @@ rung / layers   test_mlp_layer.py's check_step on golden rows (every row decodin
 latency         checkpoint layer LAT_LAYER, golden rows LAT_ROWS (a union of 48 with every row decoding), the pre
                 form (with real expert weights F is not zero, and the post + pre form would move the streams from
                 replay to replay), traced: 8 calls per trace and 1, 20 replays back to back, one synchronize.
-                Cases: every row decoding; 7 and 4 decoding rows, the others idle (zero streams; with "mask" also
-                masked out). The stamped build (HY4_MLPT_STAMPS=1, its own parameter) gives the stages.
+                Cases: every row decoding; 7, 4, 2 and 1 decoding rows, the others idle (zero streams; with
+                "mask" also masked out). The stamped build (HY4_MLPT_STAMPS=1, its own parameter) gives the stages.
 Log lines start with HY4_MLPT."""
 
 import pytest
@@ -54,11 +55,13 @@ FIDELITY = "p02"
 OPTIONS = {
     "base": {},
     "mask": dict(row_mask=True),
+    "r4": dict(router_mm="hifi4_plain"),  # the router's matmul through hifi_mm, scores bit-equal to the standard one
+    "mask_r4": dict(row_mask=True, router_mm="hifi4_plain"),
 }
 MASK = 0x5A
 LAT_LAYER, LAT_ROWS = 2, slice(56, 64)
 # (name, decoding rows): the other rows are idle (zero streams)
-LAT_CASES = [("8 rows", 8), ("7 rows + 1 idle", 7), ("4 rows + 4 idle", 4)]
+LAT_CASES = [("8 rows", 8), ("7 rows + 1 idle", 7), ("4 rows + 4 idle", 4), ("2 rows + 6 idle", 2), ("1 row + 7 idle", 1)]
 
 
 def build(mesh_device, layer, opt, form="sync", **kw):
