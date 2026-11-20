@@ -1407,7 +1407,7 @@ constexpr std::size_t receiver_channel_forwards_on_vc(std::size_t vc, bool cross
 #define FABRIC_COUNTER_BASE MEM_DISPATCH_FABRIC_COUNTER_BASE
 #elif defined(KERAUNOS_CCE)
 // A Keraunos CCE reads the host-written table through its uncached alias. It has no connection lock or fabric counters.
-#define FABRIC_CONNECTIONS_BASE (MEM_IERISC_FABRIC_CONNECTIONS_BASE + MEM_IERISC_UNCACHED_BASE)
+#define FABRIC_CONNECTIONS_BASE (MEM_IERISC_FABRIC_CONNECTIONS_BASE + MEM_L1_UNCACHED_BASE)
 #else
 #define FABRIC_CONNECTIONS_BASE MEM_TENSIX_FABRIC_CONNECTIONS_BASE
 #define FABRIC_CONNECTION_LOCK_BASE MEM_FABRIC_CONNECTION_LOCK_BASE
