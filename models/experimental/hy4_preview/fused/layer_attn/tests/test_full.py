@@ -152,9 +152,7 @@ class FullCase(Case2):
             raw = A.bytes_bf16(a.arena_bytes(image, core, A.A_M_QUERY, n * A.ROW_TILE), (n, A.ROW_TILE // 2))
             groups.append(L.from_row_tiles(raw).reshape(L.ROWS, 8, L.LATENT).permute(1, 0, 2))
         q = torch.cat(groups)
-        mine = torch.zeros(64, dtype=torch.bool)
-        for r, c in a.topo.chips:
-            mine[8 * r + 2 * c : 8 * r + 2 * c + 2] = True
+        mine = self.landed(coord)
         if not mine.all():  # (a rung with absent chips: what their heads' queries are, since the max's error scales with them)
             logger.info(
                 f"HY4_MK8A full chip {coord}: landed queries, largest magnitude over the {int(mine.sum())} heads of the chips "
@@ -164,6 +162,12 @@ class FullCase(Case2):
 
     def gate(self, coord, image):
         return self.a.read_p1(coord, image)["gate"]
+
+    def landed(self, coord):
+        mine = torch.zeros(64, dtype=torch.bool)
+        for r, c in self.a.topo.chips:
+            mine[8 * r + 2 * c : 8 * r + 2 * c + 2] = True
+        return mine
 
     def select(self):
         self.scan()

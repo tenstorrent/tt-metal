@@ -122,6 +122,10 @@ class Case2:
         """[8, 512]: the chip's gate as its pre hub holds it."""
         return self.gates[coord]
 
+    def landed(self, coord):
+        """bool [64]: the heads whose queries the step itself put into the chip's landings."""
+        return torch.ones(64, dtype=torch.bool)
+
     def stored_rows(self):
         """The storage's logical rows [slots, R, 576] as chip 0 holds them (every chip holds the same)."""
         if self.rows is None:
@@ -187,7 +191,7 @@ def check_p2(case, stage, label):
         failed.append(f"words not at rest: {status}")
     images = {c: a.read_arena(c) for c in topo.chips}
     got = {c: a.read_p2(c, images[c]) for c in topo.chips}
-    worst_o, worst_ms = 1.0, 0.0
+    worst_o, worst_ms, worst_other = 1.0, 0.0, 0.0
     for coord in topo.chips:
         v = got[coord]
         o, m, s, st = a.sm.pages_to_partials(ttnn.to_torch(ttnn.get_device_tensors(a.out)[topo.chip(coord)]))
@@ -207,12 +211,18 @@ def check_p2(case, stage, label):
                 continue
             p = pcc(v["o"][u], ro.float())
             worst_o = min(worst_o, p)
-            worst_ms = max(worst_ms, float((v["max"][u].double() - rm).abs().max()), float(((v["sum"][u].double() - rs).abs() / rs).max()))
+            err = torch.maximum((v["max"][u].double() - rm).abs(), (v["sum"][u].double() - rs).abs() / rs)  # per head
+            mine = case.landed(coord)
+            worst_ms = max(worst_ms, float(err[mine].max()))
+            if not bool(mine.all()):
+                worst_other = max(worst_other, float(err[~mine].max()))
             if p < 0.99:
                 failed.append(f"chip {coord} user {u}: partial O pcc {p:.5f}")
     logger.info(
         f"HY4_MK8A {label} partials on {len(topo.chips)} chips: O pcc min {worst_o:.6f} against the torch partial of the "
-        f"same rows, max / sum error at most {worst_ms:.3e}; equal to the out tensor's pages"
+        f"same rows, max / sum error at most {worst_ms:.3e}"
+        + (f" on the heads whose queries were landed in the step, {worst_other:.3e} on the others" if worst_other else "")
+        + "; equal to the out tensor's pages"
     )
     if stage != "all":
         assert not failed, f"{label}: " + "; ".join(failed[:10])
