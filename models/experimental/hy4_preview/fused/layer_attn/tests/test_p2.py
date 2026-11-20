@@ -33,6 +33,7 @@ from loguru import logger
 import ttnn
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheGeometry, reconstruct_scaled_fp8_kv_cache
 from models.experimental.hy4_preview.fused.collective.collective import to_bf16
+from models.experimental.hy4_preview.fused.common import tracing
 from models.experimental.hy4_preview.fused.layer_attn import program as A
 from models.experimental.hy4_preview.fused.layer_attn.tests.test_p1 import ALL, CYCLE_NS, cb_report, gain, galaxy, rel_rms, site_params, stored_share, us
 from models.experimental.hy4_preview.fused.projections import layout as L
@@ -72,6 +73,10 @@ class Case2:
             kw["merge_fp32"] = MERGE_FP32 == "1"
         if SINK_ARGS is not None:
             kw.setdefault("sink_args", SINK_ARGS == "1")
+        self.n_rows = kw.get("rows", L.ROWS)  # token rows a pass (16: PLAN.md section 19)
+        self.mask = kw.pop("mask", (1 << self.n_rows) - 1)  # 16 rows: the pass's live rows
+        if self.n_rows != L.ROWS and len(counts) == L.ROWS:
+            counts = list(counts) + list(counts[::-1])
         self.a = a = A.AttnLayer(mesh_device, chips=chips, fidelity=FID, **kw)
         a.set_site([site_params(1)], 0, hy4_tensors(["model.layers.1.input_layernorm.weight"])[0])
         a.set_weights(self.lw)
@@ -82,7 +87,7 @@ class Case2:
         self.q_lat = torch.randn(cfg.heads, cfg.users, cfg.width, generator=g).to(torch.bfloat16).float()
         self.sink = torch.randn(cfg.heads, generator=g)
         self.gates = {
-            c: torch.sigmoid(torch.randn(L.ROWS, L.HEADS_PER_CHIP * L.V, generator=g)).to(torch.bfloat16).float() for c in ALL
+            c: torch.sigmoid(torch.randn(self.n_rows, L.HEADS_PER_CHIP * L.V, generator=g)).to(torch.bfloat16).float() for c in ALL
         }
         a.set_cache(cfg, self.kv, self.sel, 0, keep_out=keep_out)
         a.set_sink(self.sink)
@@ -103,7 +108,7 @@ class Case2:
     def make_storage(self, counts):
         """Sets cfg, kv (the packed rows, the same on every chip), lists (every user's rows, the same on every
         chip) and sel (the selection table)."""
-        self.cfg = cfg = SL.SparseMlaConfig(rows_per_slot=1024, num_layers=1)
+        self.cfg = cfg = SL.SparseMlaConfig(rows_per_slot=1024, num_layers=1, users=getattr(self, "n_rows", L.ROWS))
         latent, rope = hs.random_latents(cfg.users, cfg.rows_per_slot, cfg, seed=3)
         packed = hs.pack_rows(self.mesh, latent[:, None], rope[:, None])
         self.kv = ttnn.to_memory_config(packed, hs.kv_memory_config(self.mesh, cfg))
@@ -140,13 +145,18 @@ class Case2:
     def prefill(self):
         updates, words = self.a.p2_prefill(self.q_lat, {c: self.gates[c] for c in self.a.topo.chips})
         if self.virtual is not None:
-            more, more_words = self.a.p2_virtual_prefill(self.v_col, self.v_row)
+            more, more_words = self.a.p2_virtual_prefill(self.v_col, self.v_row, self.mask)
             for key, items in more.items():
                 updates.setdefault(key, []).extend(items)
             for key, values in more_words.items():
                 words.setdefault(key, {}).update(values)
         self.a.write_arena(updates)
         self.a.write_words(words)
+        if self.n_rows != L.ROWS:
+            self.a.set_mask(self.mask)
+
+    def live(self, user) -> bool:
+        return bool((self.mask >> user) & 1)
 
     def share(self, chip):
         if chip not in self._shares:
@@ -174,10 +184,27 @@ def check_p2(case, stage, label):
     topo = a.topo
     failed = []
     status = a.status()
+    if case.n_rows != L.ROWS and stage == "all":
+        # the sender's own count of the hand-overs it closed, per op (word 3 of an op's hand-over words), against
+        # what the program asks of it: with the ready word at rest, every hand-over was taken exactly once
+        words = a.read_words()
+        sender = A.SENDER[1] * a.grid[0] + A.SENDER[0]
+        for coord, asked in a.hand_overs.items():
+            closed = [int(words[coord][sender][A.W_HAND + 4 * k + 3]) for k in range(len(asked))]
+            if closed != asked:
+                failed.append(f"chip {coord}: the sender closed {closed} hand-overs per op, asked {asked}")
+        logger.info(
+            f"HY4_MK8A {label}: hand-overs asked per op on {len(a.hand_overs)} chips {sorted(set(map(tuple, a.hand_overs.values())))}; "
+            f"chips whose sender closed another number: {sum(1 for f in failed if 'hand-overs per op' in f)}"
+        )
     if stage != "all":  # nobody takes the partials' counts: one per merge core, 8 per other head group on the sender
+        # (16 rows: byte p of a count word counts the live rows of sub-pass p)
+        subs = [(case.mask >> (8 * p)) & 0xFF for p in range(case.n_rows // 8)]
+        local = lambda i: hex(sum(((m >> i) & 1) << (8 * p) for p, m in enumerate(subs)))
+        group = hex(sum(bin(m).count("1") << (8 * p) for p, m in enumerate(subs)))
         for coord in topo.chips:
-            want = {(coord, core, "attn"): {A.W_LOCAL: "0x1"} for core in A.MERGE}
-            want[(coord, A.SENDER, "attn")] = {A.W_CGROUP + g: "0x8" for g in range(8) if g != coord[0]}
+            want = {(coord, core, "attn"): {A.W_LOCAL: local(i)} for i, core in enumerate(A.MERGE) if local(i) != "0x0"}
+            want[(coord, A.SENDER, "attn")] = {A.W_CGROUP + g: group for g in range(8) if g != coord[0]}
             for key, value in want.items():
                 if status.get(key) == value:
                     del status[key]
@@ -186,7 +213,8 @@ def check_p2(case, stage, label):
         a.reset_words()
     if case.virtual is not None and stage == "all":  # the sends to the virtual partners were counted on core VIRT
         (coord,) = topo.chips
-        want = {A.W_COLARR: hex(len(case.virtual[0])), A.W_ROWARR: hex(int(bool(case.virtual[1])))}
+        payloads = sum(1 for p in range(case.n_rows // 8) if (case.mask >> (8 * p)) & 0xFF)  # per op: sub-passes with a live row
+        want = {A.W_COLARR: hex(payloads * len(case.virtual[0])), A.W_ROWARR: hex(payloads * int(bool(case.virtual[1])))}
         if status.pop((coord, A.VIRT, "attn"), None) != {k: v for k, v in want.items() if v != "0x0"}:
             failed.append(f"sends to the virtual partners: counts on {A.VIRT} are not {want}")
         a.reset_words()
@@ -202,10 +230,11 @@ def check_p2(case, stage, label):
             failed.append(f"chip {coord}: a root core did not write its status page")
         if not (st[:, :, 1] == 0).all():
             failed.append(f"chip {coord}: sparse_mla wait flags {st[:, :, 1].tolist()}")
-        if not (torch.equal(o, v["o"]) and torch.equal(m, v["max"]) and torch.equal(s, v["sum"])):
+        alive = [u for u in range(cfg.users) if case.live(u)]  # (a row that is not live leaves no partial anywhere)
+        if not (torch.equal(o[alive], v["o"][alive]) and torch.equal(m[alive], v["max"][alive]) and torch.equal(s[alive], v["sum"][alive])):
             failed.append(f"chip {coord}: the partials at the fixed address differ from the out tensor")
         q_lat = case.queries(coord, images[coord])
-        for u in range(cfg.users):
+        for u in alive:
             ids, rows = case.selected(coord, u)
             ro, rm, rs = SL.partial(q_lat[:, u], rows, cfg)
             if ids.numel() == 0:
@@ -245,6 +274,8 @@ def check_p2(case, stage, label):
             peers += [(r, k)] + [(g, k) for g in a.p2_sources((r, k))[0]]
         heads = [8 * r + 2 * c, 8 * r + 2 * c + 1]
         for u in range(cfg.users):
+            if not case.live(u):  # (its ctx rows are whatever the buffer held: nothing reads them)
+                continue
             parts = [(got[p]["o"][u][heads], got[p]["max"][u][heads], got[p]["sum"][u][heads]) for p in peers]
             if case.virtual is not None:
                 own = [2 * c, 2 * c + 1]  # the chip's heads as rows of the group's partial
@@ -274,7 +305,7 @@ def check_p2(case, stage, label):
         if p < 0.999:
             failed.append(f"chip {coord}: post partial pcc {p:.5f}")
         partials[coord] = v["out"]
-    if case.virtual is not None and case.virtual[0]:
+    if case.virtual is not None and case.virtual[0] and case.n_rows == L.ROWS:
         # the last column op's own copy on core VIRT: this chip's partials of that head group, as they were sent
         (coord,) = topo.chips
         g = case.virtual[0][-1]
@@ -320,7 +351,63 @@ def test_mock(mesh_device):
     a.run_p2()
     a.run_p1(post=True)
     cb_report(mesh_device, a, lambda c: a._p2_chip(c, "all"), (("root", (0, 0)), ("head", (1, 0)), ("other", (0, 1))), program="p2")
+    for program, build in (("p1", lambda c: a._p1_chip(c, True)), ("p2", lambda c: a._p2_chip(c, "all"))):
+        for coord in ((0, 0), (0, 1)):
+            for name, proc, noc, cores in A.noc_audit(build(coord)[0]):
+                logger.info(f"HY4_MK8A {program} mock chip {coord} NoC: {name} on RISC {proc}, NoC {noc}, {cores} cores")
     logger.info("HY4_MK8A p2 mock: P2 and its attention stage compiled")
+
+
+@galaxy
+def test_mock16(mesh_device):
+    """P2 at 16 token rows (two sub-passes of 8, a row mask; PLAN.md section 19): compiles the 32 programs and
+    checks every buffer against L1; the arena's use by role and the worst core."""
+    if not A.is_mock():
+        pytest.skip("the mock's compile and size check")
+    before = ttnn.get_memory_view(mesh_device, ttnn.BufferType.L1).total_bytes_allocated_per_bank
+    case = Case2(mesh_device, rows=16, sink_args=True)
+    a = case.a
+    logger.info(
+        f"HY4_MK8A p2 mock 16 rows: arena {a.lay.arena} B (by role {a.lay.roles}), words {4 * a.n_words} B, L1 address "
+        f"space taken by persistent tensors {a.l1_bytes()} B per core ({before} B before the layer was built)"
+    )
+    a.run_p2("attention")
+    a.run_p2()
+    cb_report(mesh_device, a, lambda c: a._p2_chip(c, "all"), (("root", (0, 0)), ("head", (1, 0)), ("other", (0, 1))), program="p2")
+    for coord in ((0, 0), (1, 0), (0, 1)):
+        for name, proc, noc, cores in A.noc_audit(a._p2_chip(coord, "all")[0]):
+            logger.info(f"HY4_MK8A p2 mock 16 rows chip {coord} NoC: {name} on RISC {proc}, NoC {noc}, {cores} cores")
+        ops = a.parsed.get(("p2", coord))
+        logger.info(f"HY4_MK8A p2 mock 16 rows chip {coord}: sender ops {ops[5] if ops else 0} of 16")
+    logger.info("HY4_MK8A p2 mock 16 rows: P2 and its attention stage compiled")
+
+
+@galaxy
+def test_mock_shared(mesh_device):
+    """The 8-row programs on the 16-row layout: a second AttnLayer(rows=8, host=the 16-row layer) with the host's
+    arena (at the 16-row offsets), words, rope tiles, site and weight streams. Compiles its P1 and P2 for 32 chips
+    beside the 16-row P2 and reports what L1 address space the second program set takes."""
+    if not A.is_mock():
+        pytest.skip("the mock's compile and size check")
+    l1 = lambda: ttnn.get_memory_view(mesh_device, ttnn.BufferType.L1).total_bytes_allocated_per_bank
+    case16 = Case2(mesh_device, rows=16, sink_args=True)
+    with16 = l1()
+    case16.a.run_p2()
+    case8 = Case2(mesh_device, host=case16.a, sink_args=True)
+    a = case8.a
+    assert a.arena is case16.a.arena and a.words is case16.a.words and a.site is case16.a.site
+    assert a.post.weights is case16.a.post.weights and a.lay.arena == case16.a.lay.arena
+    logger.info(
+        f"HY4_MK8A shared mock: persistent L1 per core with the 16-row layer {with16} B, with the 8-row program set "
+        f"beside it {l1()} B (+ {l1() - with16} B); the 8-row set's offsets: column staging {a.lay.col}, row staging "
+        f"{a.lay.row_stage}, column / row landing {a.lay.m_col} / {a.lay.m_row}, post out {a.lay.post_out}"
+    )
+    a.run_p2()
+    a.run_p1(post=True)
+    case16.a.run_p2()
+    cb_report(mesh_device, a, lambda c: a._p2_chip(c, "all"), (("root", (0, 0)), ("other", (0, 1))), program="p2")
+    cb_report(mesh_device, a, lambda c: a._p1_chip(c, True), (("root", (0, 0)), ("other", (0, 1))), program="p1")
+    logger.info("HY4_MK8A shared mock: the 8-row P1 and P2 compiled on the 16-row layout beside the 16-row P2")
 
 
 def stage_times(case, label):
@@ -373,6 +460,135 @@ def test_rung(mesh_device, rung):
     a.run_p2(stage)
     ttnn.synchronize_device(mesh_device)
     check_p2(case, stage, f"p2 {rung} step 2")
+
+
+LIVE16 = {"16": 0xFFFF, "9": 0x01FF, "8 on one sub-pass": 0x00FF, "4": 0x000F, "1": 0x0001}
+LIVE8 = {"8": 0xFF, "4": 0x0F, "1": 0x01}
+
+
+def spread_selection(case, live):
+    """Every LIVE row's 2,048 picks spread at random over the 32 chips (Binomial(2048, 1 / 32) rows per chip and
+    row), no pick for a row that is not live: the case's selection table, set on the layer."""
+    cfg, a = case.cfg, case.a
+    g = torch.Generator().manual_seed(11)
+    owner = torch.randint(0, A.CHIPS, (cfg.users, cfg.topk), generator=g)
+    per_chip = [[int((owner[u] == c).sum()) if (live >> u) & 1 else 0 for u in range(cfg.users)] for c in range(A.CHIPS)]
+    tables = [
+        SL.selection_table(cfg, [hs.spread_ids(cfg, n, seed=100 * c + u) for u, n in enumerate(per_chip[c])])
+        for c in range(A.CHIPS)
+    ]
+    shards = [ttnn.from_torch(t[None, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT) for t in tables]
+    ttnn.deallocate(case.sel)
+    case.sel = ttnn.to_device(ttnn.from_host_shards(shards, case.mesh.shape), case.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    a.set_cache(cfg, case.kv, case.sel, 0, keep_out=False)
+    flat = [n for row in per_chip for n in row if n]
+    return (min(flat), max(flat), sum(flat) / len(flat)) if flat else (0, 0, 0.0)
+
+
+@galaxy
+def test_latency16(mesh_device):
+    """P2 ALONE as a trace on 32 chips (AttnLayer(p2_alone=True): the relays do not wait for X3's arrival counts, so
+    the program can be replayed on the queries and gates one prefill left), 8 launches per trace: the 16-row P2
+    against the number of live rows, and the 8-row P2 in the same job; without and with stamps."""
+    out = {}
+    for rows, masks in ((16, LIVE16), (8, LIVE8)):
+        for timing in (False, True):
+            kw = dict(rows=rows) if rows != L.ROWS else {}
+            case = Case2(mesh_device, counts=[64] * rows, timing=timing, keep_out=False, sink_args=True, p2_alone=True, **kw)
+            a = case.a
+            for name, live in masks.items():
+                # 16 rows: the mask says which rows are live (the table keeps every row's picks); 8 rows: a row
+                # that is not live has no picks
+                lo, hi, mean = spread_selection(case, 0xFFFF if rows != L.ROWS else live)
+                case.mask = live if rows != L.ROWS else case.mask
+                case.prefill()
+                ttnn.synchronize_device(mesh_device)
+                a.run_p2()
+                if A.is_mock():
+                    continue
+                ttnn.synchronize_device(mesh_device)
+                status = a.status()
+                assert not status, f"{rows} rows, {name} live: words not at rest after a launch: {status}"
+                r = tracing.traced_ms(mesh_device, a.run_p2, calls=8)
+                out[(rows, name, timing)] = r["replay_ms"] * 1e3
+                logger.info(
+                    f"HY4_MK8A p2 latency [{FID}] {rows}-row P2, {name} live row(s), timing={timing}: "
+                    f"{r['replay_ms'] * 1e3:.1f} us per launch, 8 launches per trace (rounds "
+                    f"{[round(v * 1e3, 1) for v in r['rounds_ms']]}); selected rows per chip and live row {lo} to {hi}, mean {mean:.1f}"
+                )
+                status = a.status()
+                assert not status, f"{rows} rows, {name} live: words not at rest after the traces: {status}"
+                if timing:
+                    stage_times(case, f"p2 latency [{FID}] {rows}-row P2, {name} live")
+            ttnn.deallocate(case.kv)
+            ttnn.deallocate(case.sel)
+            a.release()
+    for (rows, name, timing), us in out.items():
+        if not timing:
+            n = int(name.split()[0])
+            logger.info(
+                f"HY4_MK8A p2 latency summary [{FID}]: {rows}-row P2 with {name} live: {us:.1f} us (with stamps "
+                f"{out[(rows, name, True)]:.1f}) = {us / n:.1f} us per live row; {n / (78 * us * 1e-6):.0f} tokens/s if a pass "
+                f"were 78 launches of this program alone"
+            )
+
+
+MASKS16 = {"all": 0xFFFF, "nine": 0x01FF, "sparse": 0xA5C3, "second": 0xFF00, "one": 0x0100}
+
+
+@galaxy
+@pytest.mark.parametrize("mask", list(MASKS16))
+@pytest.mark.parametrize("rung", ["attn_solo", "solo", "solo_x4", "pair_col", "pair_row", "square", "galaxy"])
+def test_rung16(mesh_device, rung, mask):
+    """P2 at 16 token rows (two sub-passes of 8 and a row mask; PLAN.md section 19), the rungs of test_rung. Masks:
+    every row; 9 rows (the least the host gives the 16-row programs when it packs live rows low); rows scattered
+    over both sub-passes; the second sub-pass only and a single row of it (a first sub-pass without a live row: its
+    ops are handed over with 0 bytes)."""
+    chips, stage = RUNGS[rung]
+    kw = dict(virtual=(list(range(1, 8)), [1, 2, 3])) if rung == "solo_x4" else {}
+    case = Case2(mesh_device, chips=chips, rows=16, mask=MASKS16[mask], sink_args=True, **kw)
+    a = case.a
+    for step in ("", " step 2"):  # the second step: the same inputs through the same words, landings and stagings
+        case.prefill()
+        ttnn.synchronize_device(mesh_device)
+        a.run_p2(stage)
+        if A.is_mock():
+            return
+        ttnn.synchronize_device(mesh_device)
+        check_p2(case, stage, f"p2 16 rows {rung} mask {mask}{step}")
+
+
+@galaxy
+@pytest.mark.parametrize("rung", ["solo", "solo_x4"])
+def test_chain2(mesh_device, rung):
+    """The second chain of a merge core's launch against the same chain run alone: with every row live a merge core
+    runs the chain of row i and then the chain of row 8 + i; with only rows 8..15 live it runs the latter alone. ctx
+    of rows 8..15 (and the post partial's rows 8..15, which depend on nothing else) must be the same bit for bit:
+    anything the first chain's normalising merge left in the merge kernel would show here."""
+    chips, stage = RUNGS[rung]
+    kw = dict(virtual=(list(range(1, 8)), [1, 2, 3])) if rung == "solo_x4" else {}
+    case = Case2(mesh_device, chips=chips, rows=16, mask=0xFFFF, sink_args=True, **kw)
+    a = case.a
+    got = {}
+    for name, mask in (("both", 0xFFFF), ("alone", 0xFF00), ("both again", 0xFFFF)):
+        case.mask = mask
+        case.prefill()
+        ttnn.synchronize_device(mesh_device)
+        a.run_p2(stage)
+        if A.is_mock():
+            return
+        ttnn.synchronize_device(mesh_device)
+        check_p2(case, stage, f"p2 16 rows {rung} chain2 {name}")
+        got[name] = a.read_p2(chips[0])
+    for name in ("alone", "both again"):
+        ctx = (got[name]["ctx"][:, 8:] != got["both"]["ctx"][:, 8:]).sum().item()
+        out = (got[name]["out"][8:] != got["both"]["out"][8:]).sum().item()
+        worst = (got[name]["ctx"][:, 8:] - got["both"]["ctx"][:, 8:]).abs().max().item()
+        logger.info(
+            f"HY4_MK8A p2 16 rows {rung} chain2: rows 8..15, '{name}' against 'both': ctx differs in {ctx} of "
+            f"{got['both']['ctx'][:, 8:].numel()} values (largest difference {worst:.3e}), the post partial in {out}"
+        )
+        assert ctx == 0 and out == 0, f"{rung}: rows 8..15 differ between '{name}' and 'both' (ctx {ctx}, post {out})"
 
 
 @galaxy

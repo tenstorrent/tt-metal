@@ -69,6 +69,7 @@ KV_STORE_KERNELS = str(Path(__file__).parent.parent / "kv_store" / "kernels")
 (A_Q, A_K, A_MASK, A_MS_IN, A_OUT_IN, A_SEND_O, A_SEND_MS, A_FINAL_O, A_FINAL_MS) = range(9)
 (A_PART_O, A_PART_MS, A_TMP_O, A_TMP_MS, A_CTRL, A_HDR_IO, A_HDR_K) = range(9, 16)
 A_EMPTY = 16  # SM_ROWS: the empty partial of a user without rows (the io kernel's own buffer)
+A_FINAL2_MS, A_FINAL2_O = 17, 18  # SM_LAYER_ROWS: the final partial of user b + groups (LayerIo with 16 token rows)
 RECEIVE_SLOTS = 7  # SM_ROWS: merge partials that can be due on one S-block for 8 users (relative indices 0..7)
 assert A_K == R_K
 SEM_READY, SEM_DATA, SEM_MERGE, SEM_ERR = 0, 1, 2, 5  # SEM_MERGE .. SEM_MERGE + 2: one per merge step
@@ -119,9 +120,20 @@ class LayerIo:
     sender_core, group_words   the chip's sender core and the L1 address there of 8 words, one per head group,
                           counted when a partial of another group is packed
     own_group             the head group this chip keeps (its mesh row)
-    keep_out              also write the partial to the out tensor (tests)"""
+    keep_out              also write the partial to the out tensor (tests)
+    mask                  L1 address (the same on every core) of the pass's row mask, a host-written word with bit r
+                          set when token row r is live, or None (every row is live)
 
-    def __init__(self, arena, final_offset, q_go, q_landing, merge_cores, local_word, sender_core, group_words, own_group, keep_out=False):
+    With 2 x groups users (16 token rows queued on the 8 S-blocks; kernels built with SM_LAYER_ROWS): an attention
+    core packs TWO final partials, the one of user b at final_offset and the one of user b + groups 8,704 B behind
+    it, and counts each in its own byte of the word (byte 0: user b, byte 1: user b + groups); the landing holds
+    [16 users, 32] tiles; a row that is not live leaves no partial and no count."""
+
+    def __init__(
+        self, arena, final_offset, q_go, q_landing, merge_cores, local_word, sender_core, group_words, own_group,
+        keep_out=False, mask=None,
+    ):
+        self.mask = None if mask is None else int(mask)
         self.arena, self.final_offset = arena, int(final_offset)
         self.q_go, self.q_landing, self.local_word, self.group_words = int(q_go), int(q_landing), int(local_word), int(group_words)
         self.merge_cores, self.sender_core = [tuple(c) for c in merge_cores], tuple(sender_core)
@@ -392,14 +404,18 @@ class SparseMla:
         pages only (and the partials with keep_out)."""
         cfg = self.cfg
         self.check_kv(kv)
-        assert cfg.users == cfg.groups or (self.rows and cfg.users % cfg.groups == 0 and layer_io is None), (
-            "user u's partial ends on S-block u % groups; the layer form hands over one partial per attention core"
-        )
+        assert cfg.users == cfg.groups or (
+            self.rows and cfg.users % cfg.groups == 0 and (layer_io is None or cfg.users == 2 * cfg.groups)
+        ), "user u's partial ends on S-block u % groups; the layer form hands over one or two partials per attention core"
+        layer_rows = layer_io is not None and self.rows
         roots = cfg.users // cfg.groups
         assert tuple(q.shape) == (1, 1, cfg.users * cfg.head_groups, self.q_page_values), tuple(q.shape)
         assert tuple(out.shape) == (1, 1, cfg.users * cfg.head_groups, self.out_page_values), tuple(out.shape)
         att, both = self.attention, self.both
         defines = ([("SM_NOP", "1")] if nop else []) + self.rows_defines
+        defines += [("SM_LAYER_ROWS", "1")] if layer_rows else []
+        if layer_io is not None and layer_io.mask is not None:
+            defines += [("SM_MASK", f"{layer_io.mask}u")]
 
         named_a = [
             ("cb_q", A_Q),
@@ -411,7 +427,9 @@ class SparseMla:
             ("cb_send_ms", A_SEND_MS),
             ("cb_final_o", A_FINAL_O),
             ("cb_final_ms", A_FINAL_MS),
-        ] + ([("cb_empty", A_EMPTY)] if self.rows else []) + [
+        ] + ([("cb_empty", A_EMPTY)] if self.rows else []) + (
+            [("cb_final2_o", A_FINAL2_O), ("cb_final2_ms", A_FINAL2_MS)] if layer_rows else []
+        ) + [
             ("cb_part_o", A_PART_O),
             ("cb_part_ms", A_PART_MS),
             ("cb_tmp_o", A_TMP_O),
@@ -453,7 +471,11 @@ class SparseMla:
             tile = ttnn.Tile((TINY_ROWS, TILE))
             page = tile.get_tile_size(ttnn.bfloat16)
             final_cbs = []
-            for index, offset, pages in ((A_FINAL_MS, 0, 1), (A_FINAL_O, page, cfg.vdht)):
+            slots = [(A_FINAL_MS, 0, 1), (A_FINAL_O, page, cfg.vdht)]
+            if layer_rows:
+                part = (1 + cfg.vdht) * page
+                slots += [(A_FINAL2_MS, part, 1), (A_FINAL2_O, part + page, cfg.vdht)]
+            for index, offset, pages in slots:
                 cb = ttnn.cb_descriptor_from_sharded_tensor(
                     index, layer_io.arena, address_offset=layer_io.final_offset + offset, total_size=pages * page
                 )
@@ -472,6 +494,13 @@ class SparseMla:
                 ("l_cgroup", layer_io.group_words),
                 ("tbl_layer", 3 + len(self.coords)),
             ]
+        # Partials an attention core may hold before they are sent or merged: one per user. The layer form with 16
+        # rows sizes the two buffers by what can be due on one S-block (its L1 is short): a partial is SENT for a
+        # user whose relative index r = (block - user) mod 8 is not 0 (all but the block's `roots` users), and
+        # held for a MERGE here only for a user with an even r (a block receives at step s when 2^(s + 1) divides
+        # r: sm_common.hpp receives), half the users.
+        n_send = users - roots if layer_rows else users
+        n_part = users // 2 if layer_rows else users
         # (chip: in a mesh program, the chip whose frame tables lie under the readers' buffer)
         cbs = ([k_cb] if self.k_first else []) + self._reader_cbs(self.readers, chip) + ([] if self.k_first else [k_cb]) + [
             _tiny_cb(att, A_Q, users * cfg.dht),
@@ -479,11 +508,11 @@ class SparseMla:
             # the merge partials' receive slots: one per (user, step); SM_ROWS: only the pairs in which one is due
             _tiny_cb(att, A_MS_IN, roots * RECEIVE_SLOTS if self.rows else users * steps),
             _tiny_cb(att, A_OUT_IN, (roots * RECEIVE_SLOTS if self.rows else users * steps) * cfg.vdht),
-            _tiny_cb(att, A_SEND_O, users * cfg.vdht),
-            _tiny_cb(att, A_SEND_MS, users),
+            _tiny_cb(att, A_SEND_O, n_send * cfg.vdht),
+            _tiny_cb(att, A_SEND_MS, n_send),
             *final_cbs,
-            _tiny_cb(att, A_PART_O, users * cfg.vdht),
-            _tiny_cb(att, A_PART_MS, users),
+            _tiny_cb(att, A_PART_O, n_part * cfg.vdht),
+            _tiny_cb(att, A_PART_MS, n_part),
             _tiny_cb(att, A_TMP_O, cfg.vdht),
             _tiny_cb(att, A_TMP_MS, 1),
             _cb(att, A_CTRL, ttnn.bfloat16, 64, 1),

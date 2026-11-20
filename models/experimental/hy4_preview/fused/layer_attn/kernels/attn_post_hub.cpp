@@ -27,7 +27,11 @@
 #include "proj_hub.cpp"
 #undef kernel_main
 
+#ifdef HY4A_ROWS16
+#include "attn_rows_dm.hpp"
+#else
 #include "attn_common.hpp"
+#endif
 
 void kernel_main() {
     constexpr uint32_t base = 4;
@@ -36,7 +40,12 @@ void kernel_main() {
     const uint32_t n_out = get_arg_val<uint32_t>(base);
     const uint32_t done_addr = get_arg_val<uint32_t>(base + 1);
     const uint32_t out_addr = get_arg_val<uint32_t>(base + 2);
+#ifdef HY4A_ROWS16
+    // 16 token rows: a merge core counts once per sub-pass in which its row is live (attn_rows.hpp)
+    const uint32_t merges = hy4r::live_rows(hy4a::row_mask());
+#else
     const uint32_t merges = get_arg_val<uint32_t>(base + 3);
+#endif
     const uint32_t pre_hub = get_arg_val<uint32_t>(base + 4);
     const uint32_t gate_addr = get_arg_val<uint32_t>(base + 5);
     const uint32_t gate_bytes = get_arg_val<uint32_t>(base + 6);

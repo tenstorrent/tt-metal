@@ -101,6 +101,9 @@ void kernel_main() {
     for (uint32_t u = 0; u < USERS; ++u) {
         counts[u] = sm::clamp_count(header[u]);
     }
+#ifdef SM_MASK
+    sm::apply_row_mask<USERS>(counts);
+#endif
 
     sm::for_each_chunk<USERS, GROUPS, CHUNK>(counts, block, [&](uint32_t u, uint32_t c, uint32_t valid) {
         const uint32_t own = sm::own_slabs<NCONV>(sm::ceil_div(valid, sm::TILE_ROWS), conv);
