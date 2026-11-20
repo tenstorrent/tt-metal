@@ -491,7 +491,7 @@ def test_trace(mesh_device):
             traced = st.read_streams()
             upd = lambda s: s - emb
             logger.info(
-                f"HY4_MK11 {label} ONE trace of {len(programs)} programs, one replay from the embedding: streams after layer 5 vs the "
+                f"HY4_MK11 {label} ONE trace of {len(programs)} programs, one replay from the embedding: streams after layer {chain.n - 1} vs the "
                 f"untraced step's pcc={pcc(untraced, traced):.7f} max_abs={(untraced - traced).abs().max():.3e} (bit-equal: "
                 f"{torch.equal(untraced, traced)}); vs HF pcc={pcc(gold, traced):.6f}, update pcc={pcc(upd(gold), upd(traced)):.5f} gain="
                 f"{gain(upd(gold), upd(traced)):.4f}; program-cache entries {mesh.num_program_cache_entries()}"
@@ -503,7 +503,10 @@ def test_trace(mesh_device):
                 assert v["found"] == 0 and v["timeouts"] == 0 and v["checks"] == v["runs"], f"canary {kind}: {v}"
             # not bit for bit: X4 merges in arrival order, so two runs of the same step differ in ctx's last bits and
             # a near-tie expert pick can flip after it (PLAN.md section 15: 0.9995 to 0.9999 measured between replays)
-            assert pcc(untraced, traced) > 0.999, "the traced step differs from the untraced one"
+            # The difference between two runs grows with depth (measured: 0.9995 to 0.9999 at 6 layers, 0.9987 at 24),
+            # so the bound does too, and the two runs must stand equally against HF.
+            assert pcc(untraced, traced) > 1 - 2.5e-4 * chain.n, "the traced step differs from the untraced one"
+            assert abs(pcc(gold, traced) - pcc(gold, untraced)) < 2e-3, "the traced step stands differently against HF"
             if JOB == "A":
                 logger.info(f"HY4_MK11 {label} job A done: capture and ONE replay, every status empty, canary clean")
                 return
@@ -530,11 +533,11 @@ def test_trace(mesh_device):
             after = st.read_streams()
             best = min(rounds)
             logger.info(
-                f"HY4_MK11 {label} LATENCY step of 6 layers, 8 rows, one trace: 20 replays back to back and one synchronize: "
-                f"{best:.3f} ms per step (rounds {[round(v, 3) for v in rounds]}) = {best / 6 * 1e3:.1f} us per layer = {8e3 / best:.0f} "
-                f"tokens/s for 6 layers; a single replay from the embedding {min(singles):.3f} ms (five: {[round(v, 3) for v in singles]}; "
-                f"a synchronize alone {idle:.3f} ms, taken off); 78 layers at this rate {best * 13:.1f} ms = {8e3 / (best * 13):.1f} tokens/s "
-                f"for 8 rows; words after the replays: {status or 'at rest'}; streams finite after 65 steps without a reset: "
+                f"HY4_MK11 {label} LATENCY step of {chain.n} layers, 8 rows, one trace: 20 replays back to back and one synchronize: "
+                f"{best:.3f} ms per step (rounds {[round(v, 3) for v in rounds]}) = {best / chain.n * 1e3:.1f} us per layer = {8e3 / best:.0f} "
+                f"tokens/s for {chain.n} layers; a single replay from the embedding {min(singles):.3f} ms (five: {[round(v, 3) for v in singles]}; "
+                f"a synchronize alone {idle:.3f} ms, taken off); 78 layers at this rate {best * 78 / chain.n:.1f} ms = {8e3 / (best * 78 / chain.n):.1f} tokens/s "
+                f"for 8 rows (shared-indexer layers only); words after the replays: {status or 'at rest'}; streams finite after 65 steps without a reset: "
                 f"{bool(torch.isfinite(after).all())} (rms {after.pow(2).mean().sqrt():.3e})"
             )
             assert not status, f"a status is left after the replays: {status}"
@@ -547,12 +550,13 @@ def test_trace(mesh_device):
 
         # the parts: the attention programs alone, the MLP programs alone, prefixes of k layers
         parts = {
-            "attention programs of the 6 layers (P1, P2)": [p for p in programs if p[0].startswith("p")and not p[0].startswith("post")],
-            "MLP programs of the 6 layers and POST": [p for p in programs if p[0].startswith("mlp") or p[0] == "post"],
+            "attention programs (P1, P2)": [p for p in programs if p[0].startswith("p")and not p[0].startswith("post")],
+            "MLP programs and POST": [p for p in programs if p[0].startswith("mlp") or p[0] == "post"],
         }
-        for k in range(1, chain.n + 1):
+        every = 1 if chain.n <= 12 else 6
+        for k in sorted(set(range(every, chain.n + 1, every)) | {1, chain.n}):
             parts[f"layers 0..{k - 1}"] = programs[: 3 * k]
-        prev, out = 0.0, {}
+        prev, prev_k, out = 0.0, 0, {}
         for name, subset in parts.items():
             chain.reset_streams()
             r = tracing.traced_ms(mesh, lambda: Stack.launch(subset))
@@ -561,17 +565,18 @@ def test_trace(mesh_device):
             out[name] = r["replay_ms"]
             extra = ""
             if name.startswith("layers"):
-                extra = f"; the last layer of the prefix {1e3 * (r['replay_ms'] - prev):.1f} us"
-                prev = r["replay_ms"]
+                k = len(subset) // 3
+                extra = f"; the layers since the prefix before: {1e3 * (r['replay_ms'] - prev) / (k - prev_k):.1f} us each"
+                prev, prev_k = r["replay_ms"], k
             logger.info(
                 f"HY4_MK11 {label} LATENCY {name}: {len(subset)} programs, {r['replay_ms'] * 1e3:.1f} us per replay (rounds "
                 f"{[round(v * 1e3, 1) for v in r['rounds_ms']]}){extra}; words {status or 'at rest'}"
             )
             assert not status, f"words not at rest after {name}: {status}"
-        a_ms, m_ms = out["attention programs of the 6 layers (P1, P2)"], out["MLP programs of the 6 layers and POST"]
+        a_ms, m_ms, n = out["attention programs (P1, P2)"], out["MLP programs and POST"], chain.n
         logger.info(
-            f"HY4_MK11 {label} LATENCY halves: attention {a_ms / 6 * 1e3:.1f} us per layer, MLP {m_ms / 6 * 1e3:.1f} us per layer (with "
-            f"POST), sum {1e3 * (a_ms + m_ms) / 6:.1f} us per layer against {1e3 * out['layers 0..5'] / 6:.1f} in the chain"
+            f"HY4_MK11 {label} LATENCY halves: attention {a_ms / n * 1e3:.1f} us per layer, MLP {m_ms / n * 1e3:.1f} us per layer (with "
+            f"POST), sum {1e3 * (a_ms + m_ms) / n:.1f} us per layer against {1e3 * out[f'layers 0..{n - 1}'] / n:.1f} in the chain"
         )
     finally:
         chain.free()

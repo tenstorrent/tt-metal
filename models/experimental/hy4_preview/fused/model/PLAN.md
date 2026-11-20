@@ -452,3 +452,41 @@ The canary in this job: its MLP-side count shows 6,405 "arrivals found". They ar
 prefixes that end in a P1, after their first run (7 heads x 62 runs x 15 MLP programs - the first run's 105): a P1
 without its P2 leaves its X3 arrival counts on the landing cores, which is what that check reads. In every trace of
 whole layers the count is 0 (section 10).
+
+## 17. The form without per-layer L1 state (2026-11-20, from 01:40 UTC; supersedes sections 4 and 11 where they differ)
+On the lead's order the requests 1, 3, 4 and the constructor parameters were made in the pieces, defaults unchanged:
+| what | where | how a layer's data arrives now |
+|---|---|---|
+| norm gamma | `ihc_site/op.py` `site_table(gammas=)`, `NormOut(gamma=None)`; `kernels/ihc_site.cpp` reader (`gamma_dram`) | a third DRAM tensor of the site table; each site core fetches its 3 pages with fn |
+| expert / router stream addresses | `moe/program.py` `RoutedExperts(stream_rt=)`; `kernels/stream_reader.cpp` (`HY4_STREAM_RT`) | common runtime argument 0 of the three reader kernels |
+| router bias | `RoutedExperts(bias_rt=)`; `kernels/hub_router.cpp` (`HY4_BIAS_ARG`) | 256 runtime arguments of the hub, copied into its bias buffer before x goes out |
+| hub tensors of another owner | `RoutedExperts(hub_tensors=)` | tensors or bare L1 addresses from the caller |
+| one MlpLayer for many layers | `layer_mlp/program.py` `MlpLayer(layer_args=, site=, site_tensors=, transport=, hub_tensors=)`, `layer_state()` / `use()`; `kernels/mlp_hub.cpp` (`HY4_MLP_BASE`) | - |
+| go words | from outside: every layer's `ProjProgram.go` re-pointed to the first layer's | - |
+| sink peer | `fused/model/kernels/sink_write.cpp` inside P1 on core (6, 9) of every chip: the layer's max / sum tile (128 runtime-argument words) NoC-written to the 8 merge cores' ONE sink buffer | until `AttnLayer(sink_args=True)` (the attention implementer's form of request 2) is proven on 32 chips; then the two are compared and one is kept |
+fused/model no longer replaces anything inside the MLP half: one `MlpLayer` for the MoE layers, one for the dense
+FFN, both on the attention's site, arena transport and arena ranges for the hub's x / output.
+Pieces' own tests after the changes: ihc_site mock 249 passed, board 188 passed + test_norm_out 8 passed (gamma from
+the table, site 1 of 2: 0 of 49,152 elements differ from the fp32 model; mk11_ihc_norm_board, mk11_ihc_board); moe
+mock + board 10 passed on one chip, the launch-argument form with decoy zero streams in the sync words and a zeroed
+bias buffer giving the default form's output to the last digit (mk11_moe_chip_board, _board2); layer_mlp's own
+one-chip rungs in the default form (mk11_mlp_solo_board); moe + layer_mlp + model mock 81 passed (mk11_pieces_mock).
+Measured in this form (32 chips unless said):
+| | |
+|---|---|
+| L1 tensors per core | 422,080 B for 2, 6, 12 and 24 layers (0 B per layer); 275,648 B free on an attention core in P2 |
+| program-cache entries | 6 for any depth: P1 without / with the leading post, P2, MoE MLP, dense MLP, POST |
+| DRAM per chip | 0.999 GB at 6 layers, 2.160 at 12, 4.482 at 24: 0.1935 GB per layer, 14.93 GB at 78 (A) |
+| trace buffer per bank | 32,768 B for 19 programs, 65,536 for 37, 131,072 for 73 |
+| untraced launches, back to back | 42.8 ms for 19, 56.1 for 37, 116.0 for 73 |
+| load on the board | 14 / 26 / 55 s for 6 / 12 / 24 layers |
+| rungs | one chip MoE and dense (mk11_solo2), parse-only (mk11_parse2), pair_col (mk11_pair_col2), layer 1 (mk11_layer2_first): the numbers of the old form |
+| 6 layers, P31, 32 rows (mk11_chain2_acc, mk11_trace2_a, _b) | logits pcc min 0.99456, 31 of 32 tokens, top-5 32 of 32, picks shared 94.0 %: mk11_chain_acc within the run-to-run tolerance; one trace 2.992 ms = 498.6 us per layer |
+| 12 layers, L12_P1022_T6 (mk11_chain12_acc, mk11_trace12) | logits pcc 0.99435 (row min 0.98997), 7 of 8 tokens (miss at an HF margin of 0.075), top-5 8 of 8, streams pcc after layer 11 0.99597 (gain 1.029), picks shared 94.5 %; one trace 5.984 ms = 498.7 us per layer |
+| 24 layers, L24_P1022_T6 (mk11_chain24_acc, mk11_trace24b) | logits pcc 0.99308 (row min 0.98887), 6 of 8 tokens (misses at HF margins 0.037 and 0.193), top-5 8 of 8, streams pcc after layer 23 0.99278 (gain 1.005), picks shared 92.8 %; one trace 12.596 ms = 524.9 us per layer (layers 0..11: 496, 12..17: 556, 18..23: 530 us each; attention 273, MLP 272 us per layer as traces of their own) |
+| canary | 2,898 / 5,796 / 11,592 checks per program kind at 6 / 12 / 24 layers, 0 arrivals found, 0 polls ran out |
+Run to run with depth: replays of the same trace from the same embedding differ by streams pcc 0.9995 to 0.9999 at
+6 layers and 0.9982 to 0.9985 at 24 (rows down to 0.9952), each replay standing at 0.9925 to 0.9927 against HF at
+24. The tests' bound between two runs is therefore 1 - 2.5e-4 x layers together with |pcc against HF of the two
+runs| < 2e-3 (mk11_trace24 failed on the old fixed bound of 0.999 with every status empty).
+All per-layer latencies here are shared-indexer layers (the selection is the host's on every layer).
