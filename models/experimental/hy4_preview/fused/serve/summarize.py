@@ -117,6 +117,8 @@ def client_side(run: Path) -> dict:
     osl, isl = vals("output_sequence_length"), vals("input_sequence_length")
     gaps = [max(r["metrics"]["inter_chunk_latency"]["value"]) / 1e3 for r in ok if r["metrics"].get("inter_chunk_latency", {}).get("value")]
     ttft, itl = [v / 1e3 for v in vals("time_to_first_token")], vals("inter_token_latency")
+    lat = [v / 1e3 for v in vals("request_latency")]
+    out.update(latency_p50=pct(lat, 0.5), latency_p90=pct(lat, 0.9), latency_mean=statistics.fmean(lat))
     out.update(
         window_s=(t1 - t0) / 1e9, output_tokens=sum(osl), input_tokens=sum(isl), isl_p50=pct(isl, 0.5), isl_mean=statistics.fmean(isl),
         osl_p50=pct(osl, 0.5), osl_mean=statistics.fmean(osl), ttft_p50=pct(ttft, 0.5), ttft_p90=pct(ttft, 0.9),
@@ -227,6 +229,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("runs", nargs="+")
     ap.add_argument("--json")
+    ap.add_argument("--table", action="store_true", help="a markdown table of the runs at the end")
     args = ap.parse_args(argv)
     allout = {}
     for name in args.runs:
@@ -275,6 +278,21 @@ def main(argv=None):
                   f"{r['chunk_passes']} prefill passes; evictions {r['evictions']}")  # fmt: skip
     if args.json:
         Path(args.json).write_text(json.dumps(allout, indent=1, default=str))
+    if args.table:
+        print()
+        print("| run | pass ms | KV M | prefill policy / queue | rows | client tok/s | sim | diff | emitted tok/s | sim | diff | completed | cancelled (tokens) | TTFT p50 / p90 / p99 s | ITL p50 / p90 ms | longest gap p90 / max s | request p50 / p90 s | prefill | rows/pass | evictions |")
+        print("|" + "---|" * 20)
+        for name, o in allout.items():
+            cfg, c, w, sim = o["config"], o["client"], o["server_profiling"], o["sim"]
+            if not c.get("ok"):
+                continue
+            r = sim["loop_rules"]
+            polname = cfg["policy"] + (f" 1:{cfg['policy_k']}" if cfg["policy"] in ("ratio", "fill_rows") else "") + (f" <= {cfg['max_wait_s']:g} s" if cfg["policy"] == "decode_first" else "")
+            rows = f"burst {cfg['first_burst']}" if cfg.get("first_burst") else (f"quantum {cfg['row_quantum']}" if cfg["row_quantum"] else "kept")
+            print(f"| `{name}` | {cfg['decode_pass_s'] * 1e3:g} | {cfg['kv_tokens'] / 1e6:g} | {polname} / {cfg['queue']} | {rows} | {c['aiperf_output_token_throughput']:.1f} | "
+                  f"{r['client_tokens_per_s']:.1f} | {r['measured_vs_sim']:+.1%} | {w['emitted_per_s']:.1f} | {r['emitted_in_profiling']:.1f} | {r['emitted_vs_sim']:+.1%} | {c['ok']} | "
+                  f"{c['cancelled_at_end']} ({c['cancelled_tokens']}) | {c['ttft_p50']:.2f} / {c['ttft_p90']:.1f} / {c['ttft_p99']:.1f} | {c['itl_p50_ms']:.0f} / {c['itl_p90_ms']:.0f} | "
+                  f"{c['gap_p90']:.1f} / {c['gap_max']:.1f} | {c['latency_p50']:.0f} / {c['latency_p90']:.0f} | {w['share_prefill']:.0%} | {w['rows_per_pass']:.2f} | {w['evictions']} |")  # fmt: skip
 
 
 if __name__ == "__main__":

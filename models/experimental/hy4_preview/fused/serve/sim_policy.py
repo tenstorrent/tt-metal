@@ -211,7 +211,8 @@ class PolicySim(base.Sim):
             full = all(b is not None for b in self.bound)
             if cfg.first_burst > 0:
                 want, key = pol.rows_wanted([b for b in self.bound if b is not None], self.ready, cfg.rows,
-                                            cfg.first_burst, generated=lambda r: r.out)  # fmt: skip
+                                            cfg.first_burst, generated=lambda r: r.out, short=cfg.short_first,
+                                            remaining=lambda r: r.req.osl - r.out)  # fmt: skip
                 if self.ready and full and self.passes_since_tables >= max(q, 1):
                     keep = {id(r) for r in want}
                     for i, run in enumerate(self.bound):
@@ -304,6 +305,7 @@ class PolicySim(base.Sim):
         ttft = [x.first - x.arrive for x in self.runs if x.first is not None and x.first <= T]
         itl = [(x.done - x.first) / (x.req.osl - 1) for x in done if x.req.osl > 1]
         gap = [x.max_gap for x in done if x.req.osl > 1]
+        lat = [x.done - x.arrive for x in done]
         if self.stop_arrivals_at is not None:
             D = self.stop_arrivals_at
             counted = [x for x in self.runs if x.done is not None and x.done <= D + self.grace]
@@ -322,6 +324,7 @@ class PolicySim(base.Sim):
             itl_p90_ms=1e3 * pct(itl, 0.9) if itl else None, table_writes=self.n_table, swaps=self.n_swap,
             rebinds=self.n_rebind, store_s=self.t_store, completed=len(done),
             gap_p50=pct(gap, 0.5), gap_p90=pct(gap, 0.9), gap_max=max(gap, default=None),
+            latency_p50=pct(lat, 0.5), latency_p90=pct(lat, 0.9),
             output_tokens_completed=sum(x.req.osl for x in done),
         )  # fmt: skip
         return r
@@ -359,6 +362,11 @@ VARIANTS = [  # label, ServeConfig overrides, PolicySim options
     ("prefill_first, burst 8", dict(policy="prefill_first", row_quantum=8, first_burst=8), {}),
     ("prefill_first, burst 32", dict(policy="prefill_first", row_quantum=8, first_burst=32), {}),
     ("prefill_first, srpt, burst 8", dict(policy="prefill_first", queue="srpt", row_quantum=8, first_burst=8), {}),
+    ("fill_rows 1:4, srpt, burst 8, short 128", dict(policy="fill_rows", policy_k=4, queue="srpt", row_quantum=8, first_burst=8, short_first=128), {}),
+    ("fill_rows 1:4, srpt, burst 8, short 512", dict(policy="fill_rows", policy_k=4, queue="srpt", row_quantum=8, first_burst=8, short_first=512), {}),
+    ("fill_rows 1:4, srpt, burst 8, short 2048", dict(policy="fill_rows", policy_k=4, queue="srpt", row_quantum=8, first_burst=8, short_first=2048), {}),
+    ("fill_rows 1:4, srpt, burst 8, short 100000", dict(policy="fill_rows", policy_k=4, queue="srpt", row_quantum=8, first_burst=8, short_first=100000), {}),
+    ("prefill_first, burst 8, short 512", dict(policy="prefill_first", row_quantum=8, first_burst=8, short_first=512), {}),
     ("ratio 1:4, srpt, burst 8", dict(policy="ratio", policy_k=4, queue="srpt", row_quantum=8, first_burst=8), {}),
     ("ratio 1:12, srpt, burst 8", dict(policy="ratio", policy_k=12, queue="srpt", row_quantum=8, first_burst=8), {}),
     ("fill_rows 1:4, srpt, burst 8", dict(policy="fill_rows", policy_k=4, queue="srpt", row_quantum=8, first_burst=8), {}),

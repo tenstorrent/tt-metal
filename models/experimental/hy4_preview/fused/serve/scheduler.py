@@ -393,7 +393,8 @@ class Scheduler:
         burst = self.cfg.first_burst
         full = all(r is not None for r in self.rows)
         if burst > 0:
-            want, key = pol.rows_wanted([r for r in self.rows if r is not None], self.ready, self.cfg.rows, burst)
+            want, key = pol.rows_wanted([r for r in self.rows if r is not None], self.ready, self.cfg.rows, burst,
+                                        short=self.cfg.short_first)  # fmt: skip
             if self.ready and full and self._passes_since_tables >= max(q, 1):
                 keep = {id(r) for r in want}
                 for req in [r for r in self.rows if id(r) not in keep]:  # newcomers in, the youngest holders out

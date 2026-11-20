@@ -128,10 +128,22 @@ def pick_prefill(queue, order: str):
     raise ValueError(f"unknown queue order {order!r}")
 
 
-def rows_wanted(bound, ready, rows: int, burst: int, generated=lambda r: r.generated):
-    """Burst mode: which requests should hold the ``rows`` decode rows now. First the requests that have not had
-    their first ``burst`` tokens yet (the stream starts at once), then the oldest by admission, which keep their
-    rows until they end: at any moment as few requests as possible are part-way through (the client counts only
-    requests that complete)."""
-    key = lambda r: (0 if generated(r) < burst else 1, r.admit_seq)  # noqa: E731
+def rows_wanted(bound, ready, rows: int, burst: int, generated=lambda r: r.generated, short: int = 0,
+                remaining=lambda r: r.max_new - r.generated):
+    """Burst mode: which requests should hold the ``rows`` decode rows now, in three classes:
+      0  requests that have not had their first ``burst`` tokens yet (the stream starts at once);
+      1  with ``short`` > 0, requests with at most ``short`` tokens left, fewest first: they end soon whatever
+         their age, and a long request that is nearly done is in this class too;
+      2  the others, oldest admission first, which keep their rows until they end.
+    Long requests do not take turns with each other, so at any moment as few of them as possible are part-way
+    through (the client counts only requests that complete); short ones do not wait behind them."""
+
+    def key(r):
+        if generated(r) < burst:
+            return (0, r.admit_seq, 0)
+        left = remaining(r)
+        if short > 0 and left <= short:
+            return (1, left, r.admit_seq)
+        return (2, r.admit_seq, 0)
+
     return sorted(list(bound) + list(ready), key=key)[:rows], key

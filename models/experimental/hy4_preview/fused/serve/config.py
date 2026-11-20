@@ -44,6 +44,8 @@ class ServeConfig:
     row_quantum: int = 0  # passes between two rounds of row hand-overs (0: a row is kept to the end)
     first_burst: int = 0  # > 0: a request gets this many tokens as soon as it is prefilled, then rows go to the
     #                       OLDEST requests until they end (no round robin); hand-overs every row_quantum passes
+    short_first: int = 0  # with first_burst: a request with at most this many tokens left to generate goes before
+    #                       the long ones (shortest first); 0: off. The length is known: max_tokens with ignore_eos
     trim: bool = True  # give back the frames of the generated tokens when a request ends
 
     # ---- host ----------------------------------------------------------------------------------------------------
