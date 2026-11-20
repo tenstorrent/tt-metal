@@ -1,0 +1,41 @@
+# blx06 job 757, /home/smarton/fasth3/data/t701/out_cold/run.log (1052 lines, mtime 2026-11-20 11:15:39 UTC)
+## first error line
+164:/home/smarton/fasth3/tt-metal/tt-project/worktrees/t701/runtime/sfpi/compiler/bin/riscv-tt-elf-g++ -O2 -std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -
+## first RuntimeError line
+1025:>               raise RuntimeError("audio CCL is not prepared for this decoder/shape; warm before capture")
+## active-trace warning
+459:2026-11-20 11:14:39.026 | warning  |           Metal | Allocating device buffers is potentially unsafe due to the existence of an active trace. These buffers may be corrupted once a trace is executed if they are not released before then. Use the trace allocation tracker to verify. (allocator.cpp
+## driver lines
+[t701] dense ladder: 26 -> 74 rungs
+[t701] pipeline built in 51.9s; reuse in tree: True
+[t701] gen w A seed 100: wall 208.15s | encoder 25.82 denoising 56.42 vae 37.09 audio 88.72 | steps 49.65 2.22 2.25 2.25 | sha v a28d6826e9fa a 26642a5f0e7a
+[t701] stamps w: preamble 14.37257 rung_rebuilt 1 index_rebuilt 2 | prepare_static_sources 1x 13.5558 | _device_metadata 1x 0.5820 | update 14x 0.0642 | build_rope_tables 1x 0.0624 | prepare_rope_tabl
+[t701] gen a0 A seed 0: wall 10.92s | encoder 0.25 denoising 9.12 vae 1.37 audio 0.10 | steps 2.35 2.24 2.25 2.25 | sha v 4312765727ee a 554ddbd1066a
+[t701] stamps a0: preamble 0.1355 rung_rebuilt 0 index_rebuilt 0 | update 4x 0.0703 | _pad_host_rows 3x 0.0274 | prepare_static_sources 1x 0.0225 | build_slot_routing 1x 0.0056 | digest 1x 0.0016
+[t701] gen a1 A seed 1: wall 10.99s | encoder 0.26 denoising 9.19 vae 1.37 audio 0.10 | steps 2.38 2.26 2.27 2.25 | sha v 67bbd5898645 a d361c043694f
+[t701] stamps a1: preamble 0.14154 rung_rebuilt 0 index_rebuilt 0 | update 4x 0.0688 | _pad_host_rows 3x 0.0320 | prepare_static_sources 1x 0.0253 | build_slot_routing 1x 0.0056 | digest 1x 0.0016
+[t701] gen b2 B seed 2: wall 11.20s | encoder 0.25 denoising 9.44 vae 1.36 audio 0.08 | steps 2.63 2.26 2.26 2.25 | sha v 8ca0580203f1 a 0a4c9d2d39fd
+[t701] stamps b2: preamble 0.38723 rung_rebuilt 1 index_rebuilt 2 | _device_metadata 1x 0.1596 | update 14x 0.0601 | prepare_rope_tables 1x 0.0586 | build_rope_tables 1x 0.0564 | _row_indices 4x 0.027
+## last 20 lines
+models/tt_dit/tests/models/minimax_h3/test_t701_drive.py::test_t701_eros[blackhole-4x8]
+  <frozen importlib._bootstrap>:241: DeprecationWarning: builtin type SwigPyObject has no __module__ attribute
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+- generated xml file: /home/smarton/fasth3/data/t701/out_cold/generated/test_reports/most_recent_tests.xml -
+============================= slowest 25 durations =============================
+315.58s call     models/tt_dit/tests/models/minimax_h3/test_t701_drive.py::test_t701_eros[blackhole-4x8]
+13.38s setup    models/tt_dit/tests/models/minimax_h3/test_t701_drive.py::test_t701_eros[blackhole-4x8]
+0.15s teardown models/tt_dit/tests/models/minimax_h3/test_t701_drive.py::test_t701_eros[blackhole-4x8]
+=========================== short test summary info ============================
+FAILED ../../../tt-metal/tt-project/worktrees/t701/models/tt_dit/tests/models/minimax_h3/test_t701_drive.py::test_t701_eros[blackhole-4x8] - RuntimeError: audio CCL is not prepared for this decoder/shape; warm before capture
+================== 1 failed, 2 warnings in 329.34s (0:05:29) ===================
+sys:1: DeprecationWarning: builtin type swigvarlink has no __module__ attribute
+2026-11-20 11:15:37.817 | info     |    BuildKernels | JIT cache stats: 0/1411 hits (0.0%) [0 cached, 13881 build-once dedup, 0 merged artifacts, 0 merged genfiles] (build_cache_telemetry.cpp:362)
+2026-11-20 11:15:37.817 | info     |    BuildKernels | JIT telemetry: 52 registered TelemetryTokens (build_cache_telemetry.cpp:510)
+2026-11-20 11:15:38.065 | info     |          Device | Closing user mode device drivers (tt_cluster.cpp:623)
+2026-11-20 11:15:38.065 | info     |             UMD | Closing devices in cluster (cluster.cpp:1496)
+2026-11-20 11:15:39.801 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1506)
+2026-11-20 11:15:39.801 | info     |             UMD | Cluster destructor started. (cluster.cpp:1227)
+2026-11-20 11:15:39.802 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1240)
+## the raising lines (pytest 'E' lines and the file:line under them)
+1026:E               RuntimeError: audio CCL is not prepared for this decoder/shape; warm before capture

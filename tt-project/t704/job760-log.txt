@@ -1,0 +1,42 @@
+# blx06 job 760, /home/smarton/fasth3/data/t702/out_hifi2/hifi2.log (1470 lines, mtime 2026-11-20 11:27:36 UTC)
+## first error line
+197:2026-11-20 11:25:32.155 | warning  |              Op | all_gather of tensor dim 0 along mesh axis 0 would interleave the shards of a tensor that shards dim 0 on more than one axis of mesh MeshShape([4, 8]) (label TensorTopology(distribution_shape=MeshShape([32]), placements=SmallVector([Placemen
+## first RuntimeError line
+1239:            except RuntimeError as err:
+## active-trace warning
+257:2026-11-20 11:25:42.365 | warning  |           Metal | Allocating device buffers is potentially unsafe due to the existence of an active trace. These buffers may be corrupted once a trace is executed if they are not released before then. Use the trace allocation tracker to verify. (allocator.cpp
+## driver lines
+[t702] MINIMAX_H3_SDPA_MM_FIDELITY=None -> None
+[t702] dense ladder: 26 -> 74 rungs
+[t702] pipeline built in 32.3s
+[t702] gen t2v_warm: wall 37.13s | encoder 3.64 denoising 12.76 vae 12.70 audio 7.98 | steps 5.971 2.251 2.249 2.251 | video 347462a68e
+[t702] gen t2v_ex1_s0: wall 10.99s | encoder 0.25 denoising 9.24 vae 1.35 audio 0.07 | steps 2.458 2.254 2.258 2.255 | video 36cf07f55b
+[t702] gen t2v_ex1_s1: wall 11.03s | encoder 0.24 denoising 9.28 vae 1.36 audio 0.08 | steps 2.461 2.268 2.261 2.272 | video 972c5a71cf
+[t702] gen t2v_ex1_s2: wall 11.22s | encoder 0.24 denoising 9.46 vae 1.36 audio 0.08 | steps 2.623 2.272 2.257 2.267 | video 86bc960442
+[t702] gen t2v_ex2_s0: wall 10.93s | encoder 0.22 denoising 9.21 vae 1.34 audio 0.08 | steps 2.401 2.256 2.263 2.262 | video aca3f11269
+[t702] gen t2v_ex2_s1: wall 11.11s | encoder 0.22 denoising 9.38 vae 1.37 audio 0.07 | steps 2.577 2.258 2.256 2.258 | video 0ff82a9b34
+[t702] gen t2v_ex2_s2: wall 11.18s | encoder 0.24 denoising 9.44 vae 1.36 audio 0.07 | steps 2.629 2.259 2.254 2.263 | video 4446ba9304
+[t702] gen fl2v_warm: wall 21.67s | encoder 5.77 vae_encode 2.51 denoising 11.85 vae 1.36 audio 0.08 | steps 3.866 2.648 2.652 2.652 | video ea22fa53da
+## last 20 lines
+models/tt_dit/tests/models/minimax_h3/test_t702_drive.py::test_t702_arm[blackhole-4x8]
+  <frozen importlib._bootstrap>:241: DeprecationWarning: builtin type SwigPyObject has no __module__ attribute
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+- generated xml file: /home/smarton/fasth3/data/t702/out_hifi2/generated/test_reports/most_recent_tests.xml -
+============================= slowest 25 durations =============================
+177.13s call     models/tt_dit/tests/models/minimax_h3/test_t702_drive.py::test_t702_arm[blackhole-4x8]
+8.31s setup    models/tt_dit/tests/models/minimax_h3/test_t702_drive.py::test_t702_arm[blackhole-4x8]
+0.16s teardown models/tt_dit/tests/models/minimax_h3/test_t702_drive.py::test_t702_arm[blackhole-4x8]
+=========================== short test summary info ============================
+FAILED ../../../tt-metal/tt-project/worktrees/t702/models/tt_dit/tests/models/minimax_h3/test_t702_drive.py::test_t702_arm[blackhole-4x8] - RuntimeError: 618 of 2016 video conditioning rows changed during denoising; the loop's write mask is wrong and the conditioning is not being honoured
+================== 1 failed, 2 warnings in 186.39s (0:03:06) ===================
+sys:1: DeprecationWarning: builtin type swigvarlink has no __module__ attribute
+2026-11-20 11:27:34.369 | info     |    BuildKernels | JIT cache stats: 1956/1956 hits (100.0%) [1956 cached, 15982 build-once dedup, 0 merged artifacts, 0 merged genfiles] (build_cache_telemetry.cpp:362)
+2026-11-20 11:27:34.369 | info     |    BuildKernels | JIT telemetry: 39 registered TelemetryTokens (build_cache_telemetry.cpp:510)
+2026-11-20 11:27:34.617 | info     |          Device | Closing user mode device drivers (tt_cluster.cpp:623)
+2026-11-20 11:27:34.617 | info     |             UMD | Closing devices in cluster (cluster.cpp:1496)
+2026-11-20 11:27:36.264 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1506)
+2026-11-20 11:27:36.264 | info     |             UMD | Cluster destructor started. (cluster.cpp:1227)
+2026-11-20 11:27:36.264 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1240)
+## the raising lines (pytest 'E' lines and the file:line under them)
+1444:E           RuntimeError: 618 of 2016 video conditioning rows changed during denoising; the loop's write mask is wrong and the conditioning is not being honoured
