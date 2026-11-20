@@ -716,6 +716,42 @@ def test_query_rung(mesh_device, rung):
 
 
 @galaxy
+def test_query_latency(mesh_device):
+    """The full-indexer half with nothing of the selection from the host (FullQueryCase), 32 chips, 8 rows at the
+    AgentX contexts, traced: the five programs per step, 8 steps per trace and as a trace of its own; and P1 + P2 of
+    the same layer alone (the table as the last cut left it)."""
+    case = FullQueryCase(mesh_device, keep_out=False)
+    if A.is_mock():
+        case.compile()
+        return
+    a = case.a
+    case.step()
+    ttnn.synchronize_device(mesh_device)
+    assert not a.status(), f"words not at rest: {a.status()}"
+    out = {}
+
+    def layer_alone():
+        a.run_p1()
+        a.run_p2()
+
+    for name, fn in (("P1 | scan | merge | cut | P2", case.step), ("P1 and P2 alone", layer_alone)):
+        for calls in (1, 8):
+            out[(name, calls)] = tracing.traced_ms(mesh_device, fn, calls=calls)["replay_ms"] * 1e3
+        logger.info(
+            f"HY4_MK8A full query latency {name}: {out[(name, 8)]:.1f} us per step with 8 per trace, {out[(name, 1)]:.1f} as a "
+            f"trace of its own (32 chips; P1 of a full layer with the latent append, the key append and the index query)"
+        )
+    whole = out[("P1 | scan | merge | cut | P2", 8)]
+    logger.info(
+        f"HY4_MK8A full query latency: the attention half of a full-indexer layer with nothing from the host: {whole:.1f} us "
+        f"per step = {8 / (78 * whole * 1e-6):.0f} tokens/s for 8 rows if all 78 layers were this half alone; the selection "
+        f"(scan, merge, cut) {whole - out[('P1 and P2 alone', 8)]:.1f} us of it; words after the traces: {a.status() or 'at rest'}"
+    )
+    failed = case.read_selection()
+    assert not failed, "after the traces: " + "; ".join(failed[:6])
+
+
+@galaxy
 def test_overlap(mesh_device):
     """Measurement for PLAN.md section 15 (the pair): the query hub's q_a buffer (arena offset A_Q_X = 0 on the query
     hub core, 64 tiles: 2 per chip) as P1 leaves it in step 1 and in step 2, against the final partial P2 leaves at
