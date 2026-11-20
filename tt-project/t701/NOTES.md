@@ -78,3 +78,12 @@ based on origin/ltx-rt ba46fbe2627 (checked 2026-11-20 02:09 PST: still the tip)
   relaunch `ttp detach chain701 --idle-ok "waits on the blx06 broker" -- bash tt-project/t701/chain701.sh`.
 - Also pending from run 2731: `ttp checks --result tt-project/state/runs/2731` (the 10 exact CPU test ids
   on 80f95488283) and `tt-project/state/runs/2731/slop701.log` (ttp slop on the diff).
+
+## 2026-11-20 03:55 PST, from #704: job 757 failed on a driver fault, fixed
+- Cause and fix: `tt-project/t704/NOTES.md`. The driver now installs sulphur's audio trace guard
+  (`h3_serving_guard.py` here) right after `create_pipeline`, as sulphur's worker does on every build.
+- "Expected in the new arm" above assumed no guard. With it each clip's audio decode is untraced, a capture or
+  a replay as the guard decides (`PERF|audio_trace_*` lines in `run.log`), so which requests reuse may differ.
+  The byte compare still stands: both arms run the same guard. If only an audio sha256 differs, compare the
+  arms' `PERF|audio_trace_*` lines before blaming the cache.
+- The chain was not relaunched: its driver never ended and `cold2` runs the fixed driver.

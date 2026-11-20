@@ -48,3 +48,9 @@ Order o80, user #796. Branch `ttp/t702-10eros-h3-ring-attention-qk-pv-matmuls-a`
 3. PSNR under 40 dB anywhere: view `cmp/stills/<clip>_side.png` and judge; say whether VBench on 5 seeds is needed.
 4. `git fetch origin ltx-rt`; rebase if it moved. Read `checks.rc` and `slop702.log`. Hand off (no `ttp push`):
    verdict, per-seed table, ms per step of both arms, broker job ids, stills, video paths, follow-ups.
+
+## 2026-11-20 03:55 PST, from #704: jobs 756 and 760 failed on driver faults, fixed
+- Cause and fix: `tt-project/t704/NOTES.md`. The driver now installs sulphur's audio trace guard
+  (`h3_serving_guard.py` here) right after `create_pipeline`, and the warm-clip room check asks for 150 s.
+- The chain was not relaunched: its driver never ended and `hifi2.1.3` (job 764) runs the fixed driver.
+- A valid arm's log has `[t702] audio trace guard installed` and `PERF|audio_trace_*` lines.
