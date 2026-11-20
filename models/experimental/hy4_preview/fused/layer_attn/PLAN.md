@@ -1335,5 +1335,20 @@ P2 solo after each and the 32-chip collective test after the three fabric rungs 
 | host-written partners, masks 0x01FF (9 rows), 0xA5C3, 0xFF00 (first sub-pass without a live row: its 8 ops handed over with 0 bytes), 0x0100 (one row) | `mk8a_p2r16_solo_x4_nine`, `_sparse`, `_second`, `_one` | each: hand-overs closed 2 per op as asked, counts and arrival bits at rest, ctx pcc min 0.999980 / 0.999978 / 0.999974 / 0.999980, post 0.999992 to 0.999994, F exact; two steps each |
 | the full chain (7 column, 3 row partials, sink) run twice against the second run alone | `mk8a_p2r16_chain2_solo_x4` | ctx and the post partial of rows 8..15 bit-equal (0 of 8,192 ctx values differ), also when run with both again |
 P2 solo (8 rows, main tree) passed after every job, the one-chip attention case after the first two-chain run and
-after the last. Not run yet: two real chips and more (X4's payloads over the fabric into per-sub-pass landing slots,
-arrivals counted by the fabric at different times, X5 through 8 reduce cores).
+after the last.
+
+**P2 at 16 rows on real chips** (two steps each; every check asserts on every chip that the sender closed as many
+hand-overs per op as were asked; P2 solo and the 32-chip collective test passed after each):
+| rung, mask | log | chips | ctx pcc min (gain) | post partial pcc min | F against the two-stage sum |
+|---|---|---|---|---|---|
+| column pair, all | `mk8a_p2r16_pair_col_all` | 2 | 0.999996 (0.9973) | 0.999993 | 0 of 98,304 differ |
+| row pair, all | `mk8a_p2r16_pair_row_all` | 2 | 0.999996 (0.9971) | 0.999993 | 0 |
+| square, all | `mk8a_p2r16_square_all` | 4 | 0.999994 | 0.999993 | 0 |
+| galaxy, all | `mk8a_p2r16_galaxy_all` | 32 | 0.999946 (0.9968 over 448 chip-row results) | 0.999992 | 0 |
+| galaxy, 0x0100 (one row, second sub-pass: every X4 op's first hand-over is a 0-byte one) | `mk8a_p2r16_galaxy_one` | 32 | 0.999970 (0.9979) | 0.999992 | 0 |
+| galaxy, 0x01FF (9 rows) | `mk8a_p2r16_galaxy_nine` | 32 | 0.999952 (0.9968) | 0.999992 | 0 |
+| galaxy, 0xA5C3 | `mk8a_p2r16_galaxy_sparse` | 32 | 0.999958 (0.9971) | 0.999993 | 0 |
+On 32 chips every chip that is not the root has 16 sender ops (8 X5 handed over once, 7 column and the row op
+twice), the root 8; all closed as asked in every run. ctx is compared with the float64 merge of the device's own
+partials and the sink (the gain is the BF16 merges' known drift); the attention partials themselves: O pcc min
+0.999354 against the torch partial of the same rows, as at 8 rows.
