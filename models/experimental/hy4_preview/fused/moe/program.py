@@ -454,7 +454,8 @@ class RoutedExperts:
         # "end_marks" the router cores' reader and compute leave a word when they end (read_end_marks).
         # "stream_stamps" (with router_stamps, not router_cut2): the router cores' reader leaves its clock when its
         # last block is pushed and when compute has taken every block (read_stream_steps).
-        assert set(probes) <= {"fin_prof", "router_noread", "events", "router_stamps", "no_start", "end_marks", "stream_stamps"}, probes
+        # "late_x" (test only): the hub sends x 60 us after its start, as in the layer program.
+        assert set(probes) <= {"fin_prof", "router_noread", "events", "router_stamps", "no_start", "end_marks", "stream_stamps", "late_x"}, probes
         assert "stream_stamps" not in probes or ("router_stamps" in probes and not router_cut2)
         self.probes = tuple(probes)
         self.bias_correction = bias_correction
@@ -775,6 +776,8 @@ class RoutedExperts:
         hub_def += self._probe_defines() if self.fin_count == "relay" else []
         if "no_start" in self.probes:
             hub_def.append(("HY4_PROBE_NO_START", "1"))
+        if "late_x" in self.probes:
+            hub_def.append(("HY4_PROBE_LATE_X", "81000u"))  # cycles: 60 us at 1350 MHz
         if "end_marks" in self.probes:
             r_end = [("HY4_END_MARKS", "1")]
             c_def_end = r_end

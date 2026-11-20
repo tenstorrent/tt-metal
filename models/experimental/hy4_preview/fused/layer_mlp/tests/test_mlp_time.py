@@ -298,3 +298,49 @@ def test_latency(mesh_device, opt, timing):
         f"HY4_MLPT latency {opt} [{FIDELITY}] stamps={timing} summary, us per call (8 calls per trace / own trace; union): "
         + ", ".join(f"{name}: {v[0]:.1f} / {v[1]:.1f}; {v[2]}" for name, v in table.items())
     )
+
+
+@galaxy
+@pytest.mark.parametrize("opt", ["base", "all"])
+def test_dump(mesh_device, opt):
+    """Mock only: the root chip's program of the root-alone rung as it is built (kernels, their cores, arguments and
+    defines, the circular buffers of one core per role, the router cores' constants), for reading."""
+    if not is_mock():
+        pytest.skip("the mock: a listing")
+    from pathlib import Path
+
+    from models.experimental.hy4_preview.fused.layer_mlp.program import E, HIDDEN
+
+    g = torch.Generator().manual_seed(1)
+    mlp = MlpLayer(mesh_device, chips=[(0, 0)], moe_kwargs=dict(fidelity=FIDELITY, **OPTIONS[opt]))
+    site = ((torch.randn(8, 4 * HIDDEN, generator=g) * 0.02), torch.randn(8, generator=g), torch.tensor([0.01, 0.005]))
+    small = lambda: L.to_device_stream(mesh_device, torch.zeros(64, 256))
+    mlp.set_layer(1, [site], 0, torch.ones(HIDDEN), torch.randn(E, HIDDEN, generator=g) * 0.01, torch.zeros(E), streams=(small(), small()))
+    desc, _ = mlp._chip_program((0, 0), post=False)
+    op = mlp.op_root
+    n = op._noc(op.hub)
+    logger.info(
+        f"HY4_DUMP {opt} root: hub {(op.hub.x, op.hub.y)} noc {(n.x, n.y)}; finishers {[(c.x, c.y) for c in op.fin]}; router "
+        f"{[(c.x, c.y) for c in op.r_cores]} noc {[(op._noc(c).x, op._noc(c).y) for c in op.r_cores]}; site {[(c.x, c.y) for c in mlp.site.cores]}"
+    )
+    for k in desc.kernels:
+        cores = ttnn.corerange_to_cores(k.core_ranges)
+        ct = [int(v) for v in k.compile_time_args]
+        defs = [d for d in k.defines if d[0] != "ROWS"]
+        logger.info(
+            f"HY4_DUMP {opt} kernel {Path(str(k.kernel_source)).name}: {len(cores)} cores {(cores[0].x, cores[0].y)}..{(cores[-1].x, cores[-1].y)}; "
+            f"ct[{len(ct)}] {ct[:44]}; defines {defs}"
+        )
+    per = {}
+    for cb in desc.cbs:
+        for c in ttnn.corerange_to_cores(cb.core_ranges):
+            for f in cb.format_descriptors:
+                per.setdefault((c.x, c.y), []).append((f.buffer_index, cb.total_size))
+    for name, core in (("router", (11, 0)), ("finisher", (4, 0)), ("hub", (5, 9)), ("gate|up", (0, 0)), ("down", (2, 0)), ("site", (5, 0)), ("reduce", (4, 6)), ("sender", (6, 9))):
+        logger.info(f"HY4_DUMP {opt} CBs of the {name} core {core}: {sorted(per.get(core, []))}")
+    words = op._core_words(mlp.w_gate_up, mlp.w_down)
+    gx = op.placement.grid[0]
+    logger.info(
+        f"HY4_DUMP {opt} sync words of the router cores: {[words[c.y * gx + c.x].tolist() for c in op.r_cores[:3]]}; sync at "
+        f"{op.sync.buffer_address():#x}" + (f", row buffer at {op.rowbuf.buffer_address():#x}, mask word at {op.rows.buffer_address():#x}" if opt == "all" else "")
+    )

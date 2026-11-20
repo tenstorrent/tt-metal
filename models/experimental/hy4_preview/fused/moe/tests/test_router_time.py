@@ -70,6 +70,13 @@ VARIANTS = {
 VARIANTS["rsplit144"] = (dict(probes=("router_stamps",), router_mm="hifi4", router_prefetch=144), True)
 VARIANTS["rcut2"] = (dict(probes=("router_stamps",), router_mm="hifi4_plain", router_prefetch=144, router_rows=True, router_cut2=True), True)
 VARIANTS["rstream"] = (dict(probes=("router_stamps", "stream_stamps"), router_mm="hifi4_plain", router_prefetch=144), True)
+# x late (the hub waits 60 us before it sends x): the router cores' readers are parked on a full ring when x comes
+VARIANTS["late1"] = (dict(probes=("router_stamps", "late_x"), router_mm="hifi4_plain", router_prefetch=144), True)
+VARIANTS["late_all"] = (
+    dict(probes=("router_stamps", "late_x"), router_mm="hifi4_plain", router_prefetch=144, router_rows=True, router_cut2=True,
+         fin_count="relay", row_mask=True),
+    True,
+)  # fmt: skip
 DRAIN = dict(probes=("end_marks",), router_mm="hifi4_plain", router_prefetch=144, router_rows=True)
 STALL_US = 5.0  # a multicast that took longer than this to issue is a stall
 

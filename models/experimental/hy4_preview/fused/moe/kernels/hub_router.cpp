@@ -105,6 +105,16 @@ void kernel_main() {
     const uint32_t t0 = hy4moe::now();
 #endif
 
+#ifdef HY4_PROBE_LATE_X
+    // (test only, probe "late_x": this core's wall clock, a data-movement kernel) x goes out HY4_PROBE_LATE_X cycles
+    // after this kernel started, as in the layer program, where x arrives tens of microseconds after the launch:
+    // the router cores' readers have then filled their ring and are parked on it.
+    {
+        const uint32_t late_t0 = *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+        while (*reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L) - late_t0 < HY4_PROBE_LATE_X) {
+        }
+    }
+#endif
     // 1. x to every core; the router cores start
     // Every NOC wait is bounded: a hub that cannot send says so in the status words and ends; the other cores then
     // give up on their own bounded waits.
