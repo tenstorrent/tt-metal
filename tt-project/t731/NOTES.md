@@ -1,0 +1,35 @@
+# t731 notes (batch b731: lead #731, member #730) — written 2026-11-20 13:10 PST
+
+## #731 step 1: ref2v quality check (running)
+- Detached chain `chain731` (kit: tt-project/t731, commit 71f52941851 on fasth3-opt), blx06 broker, one job at a time.
+  Log tt-project/state/runs/2806/chain731.log, rc file chain731.rc beside it, job ids in tt-project/t731/chain731.state.
+  Wake check: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/2806/chain731.rc`.
+- Progress at 13:05 PST: hifi2 job 954 ended exit 0 with 9 of 10 clips (32 chips after); job 957 resumes it. Then lofi, then
+  post731.sh on blx06 (PSNR/PCC, audio), fetch, vb731.sh on blx04 (VBench, about 1 h) and ref731.py.
+- Chain exit code (tt-project/t731/chain731.done): 0 ok; 21/22 an arm did not finish in 5 jobs; 30 post failed; 31 VBench or
+  ref check failed; 40 chip count changed. A failed device job: quote the last 20 lines and first error line of
+  /home/smarton/fasth3/data/t731/out_<arm>/<arm>.log before naming a cause.
+- Results to read (blx04): /home/smarton/fasth3/data/t731/cmp/table.txt (needs "0 clips byte-identical"),
+  vb/vbench.txt, cmp/audio.txt, cmp/ref.txt, stills cmp/stills/ref2v_<case>_s<seed>_{hifi2,lofi,side}.png.
+- Verdict rule (as #707): a row passes when |lofi - hifi2| <= hifi2's seed-to-seed sd, or the gap is not significant.
+
+## #731 step 2 (prepared for a pass)
+- Branch ttp/t731-10eros-h3-ref2v-lofi-ring-quality-check-, head f7838db0744 = c792a2c68de (#720) with review #725's cuts,
+  on origin/ltx-rt e6de7f07de2. Its 3 CPU tests pass (tt-project/t731/cpu-tests.log).
+- Pass: add the ref2v result to the commit message (amend), `ttp slop --diff origin/ltx-rt..HEAD`, `ttp checks`, hand off done.
+- Fail: replace it with a t2v/fl2v-only default (the pipeline decides from the task and passes it down; ref2v stays HiFi2),
+  with a CPU test that ref2v stays HiFi2.
+- git fetch fails on blx04 (no ssh agent), so the base is the local origin/ltx-rt; the landing push rebases.
+
+## #730: draft PR to main (queued)
+- Worktree tt-project/worktrees/t731-main, branch ttp/t730-minimax-h3-ring-sdpa-fidelity-flag, head 57a777682a0 on
+  origin/main a3f2867b12f (3 files, +68/-1). 8 CPU tests pass; pre-commit passes (logs in tt-project/t730).
+- `ttp push --own` refuses this branch from a #731 run, so it went through `ttp push --publish` (workstation queue), and
+  `gh pr create --draft` through `ttp gh-queue`. Both were queued at 13:05 PST (exit 75).
+- Next: `bash tt-project/t730/open-pr.sh` re-runs the same two calls and prints their answers once the workstation ran them.
+  If pr create answered before the branch was there, run it again. Record the PR URL, head sha and CI state.
+
+## At the end
+- blx06 staging is ledger entry #5655 (expires 2026-11-27): undo with
+  `ssh -o BatchMode=yes g14blx06 'rm -rf -- /home/smarton/fasth3/tt-metal/tt-project/worktrees/t731 /home/smarton/fasth3/tt-metal/tt-project/t731 /home/smarton/fasth3/data/t731'`
+  then `ttp machines change close 5655` (the review's e2e does not use these files).

@@ -1,0 +1,34 @@
+============================= test session starts ==============================
+platform linux -- Python 3.10.19, pytest-9.0.3, pluggy-1.7.0 -- /home/smarton/fasth3/tt-metal/python_env/bin/python
+benchmark: 5.2.3 (defaults: timer=time.perf_counter disable_gc=False min_rounds=5 min_time=0.000005 max_time=1.0 calibration_precision=10 warmup=False warmup_iterations=100000)
+rootdir: /home/smarton/fasth3/tt-metal/tt-project/worktrees/t731
+configfile: pytest.ini
+plugins: split-0.11.0, cov-7.0.0, anyio-4.15.1, repeat-0.9.4, timeout-2.4.0, dash-2.15.0, github-actions-annotate-failures-0.3.0, benchmark-5.2.3
+timeout: 300.0s
+timeout method: signal
+timeout func_only: False
+collecting ... 2026-11-20 21:06:23.535 | DEBUG    | ttnn:<module>:78 - Initial ttnn.CONFIG:
+Config{cache_path=/home/smarton/.cache/ttnn,model_cache_path=/home/smarton/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_graph_python_stack_traces=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,std::nullopt}
+collected 3 items
+
+models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_ring_sdpa_default[True-MathFidelity.LoFi] PASSED
+models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_ring_sdpa_default[False-None] PASSED
+models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_ring_sdpa_flag_beats_default PASSED
+
+==================================== PASSES ====================================
+- generated xml file: /home/smarton/fasth3/tt-metal/tt-project/worktrees/t731/generated/test_reports/most_recent_tests.xml -
+============================= slowest 25 durations =============================
+0.00s call     models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_ring_sdpa_flag_beats_default
+0.00s setup    models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_ring_sdpa_default[True-MathFidelity.LoFi]
+0.00s call     models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_ring_sdpa_default[True-MathFidelity.LoFi]
+0.00s setup    models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_ring_sdpa_default[False-None]
+0.00s teardown models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_ring_sdpa_default[True-MathFidelity.LoFi]
+0.00s call     models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_ring_sdpa_default[False-None]
+0.00s setup    models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_ring_sdpa_flag_beats_default
+0.00s teardown models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_ring_sdpa_flag_beats_default
+0.00s teardown models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_ring_sdpa_default[False-None]
+=========================== short test summary info ============================
+PASSED models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_ring_sdpa_default[True-MathFidelity.LoFi]
+PASSED models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_ring_sdpa_default[False-None]
+PASSED models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_ring_sdpa_flag_beats_default
+============================== 3 passed in 2.41s ===============================
