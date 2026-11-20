@@ -811,6 +811,25 @@ the row at tile row r % 32, reading the row's 32-row block (4,352 B) at `locate(
 replacing 2 x 16 mantissa bytes and 2 exponent bytes per tile, writing the block back; before the chip's P1 ends,
 so that this step's scan sees position P.
 
+Every buffer operation of the append core's compute kernel, against what feeds it at that moment (read from the
+sources, 2026-11-20; the one library helper is `compute_kernel_lib::reduce`, ttnn/cpp/ttnn/kernel_lib/
+reduce_helpers_compute.inl, called as `reduce<SUM, REDUCE_ROW, cb_sq, cb_mean, cb_stat>(single())`, i.e. input
+policy WaitAndPopPerTile, no accumulator, Ht = Wt = 1; every other call is the kernel's own `cb_*` or an LLK call
+that takes a buffer id and performs no buffer operation: copy_tile, mul_tiles, mul_tiles_bcast_cols, reduce_tile,
+pack_tile, pack_untilize_dest):
+| where | waits | pops | reserves / pushes | provided by, at that moment |
+|---|---|---|---|---|
+| start | cb_mean 1, cb_one 1, cb_w 16, cb_cs 4, cb_raw 20 | - | - | the feeder: the scalers at its start, w and cs after its DRAM reads, raw after its BOUNDED wait for the pool tiles, in every outcome |
+| 1. squares | - | - | cb_sq 1 / 1 | - |
+| the library reduce (lines 408, 539 to 541, 562 to 567) | cb_mean 1 (line 408), cb_sq 1 | cb_sq 1 (never cb_mean) | cb_stat 1 / 1 | cb_mean present since the start; cb_sq pushed by step 1 |
+| 2. rsqrt | cb_stat 1 | cb_stat 1 | cb_inv 1 / 1 | the library reduce's push |
+| 3. k_pass | cb_inv 1; per block cb_tmp 4 | cb_tmp 4 per block; cb_inv 1 at the end | cb_lat 16 and cb_keep 16 reserved before the loop, pushed after it; cb_tmp 4 / 4 per block | its own pushes; cb_keep is popped only by the row writer, at its end (capacity 16) |
+| 4. rotation | - | cb_raw 20, cb_w 16, cb_cs 4, cb_mean 1 | cb_rope 2 / 2 | - |
+| 5. cast, per block of 4 | cb_lat 16 (once); cb_tile 4; cb_abs 4; cb_invs 1 | cb_abs 4, cb_tile 4, cb_invs 1; at the end cb_lat 16, cb_one 1 | cb_tile 4 / 4, cb_abs 4 / 4, cb_scale 1 / 1, cb_invs 1 / 1, cb_e4m3 4 / 4 | its own pushes; cb_scale (capacity 4) and cb_e4m3 (16 pages) take all 4 blocks without the row writer having popped |
+The row writer waits for cb_keep 16, cb_rope 2, cb_scale 4, cb_e4m3 16, all pushed by the compute kernel whatever
+the data, and pops them at its end. No buffer is waited for by two processors or pushed by two; no count depends on
+the data, the positions or the frame table.
+
 L1 (A): arena on the append core 2 x 9,216 B (inside the arena's 307,200); CBs on the append core about 190 KB
 (18 + 16 + 2 standard BF16 tiles in, 16 + 2 out, 4 Float32 tiles of work, the cast's small ones, 4 x 4 KB of
 e4m3 rows); the frame tables 4 KB on every core. P1's worst core today: 825,216 of 1,427,520 B with the tensors.
