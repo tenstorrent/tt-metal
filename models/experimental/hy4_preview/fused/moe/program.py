@@ -415,7 +415,10 @@ class RoutedExperts:
         # buffer behind the other finishers' multicasts, a write does not; kernels/finish_writer.cpp FIN_COUNT_WRITE.
         # "write_flush" / "atomic_flush": the counter's multicast only once every core has acknowledged the tiles'
         # (a bounded wait for the acknowledgements between the two).
-        assert fin_count in ("atomic", "write", "write_flush", "atomic_flush"), fin_count
+        # "relay": the finishers do not multicast at all. Each sends its slots and its running total to the hub by
+        # unicast writes and the hub, one core, multicasts them (kernels/fin_relay.hpp): several cores' multicasts in
+        # flight at once are what holds a slot back for 5 to 63 us; a lone multicaster's take 0.6 us.
+        assert fin_count in ("atomic", "write", "write_flush", "atomic_flush", "relay"), fin_count
         self.fin_count = fin_count
         # router_mm: the router cores' matmul. "matmul": the standard matmul at HiFi4 (as it was; 31 us for the 192 K
         # tiles with the weights resident: its own instruction stream is the bound, log mlpt_rt_noread). "hifi4":
@@ -654,7 +657,7 @@ class RoutedExperts:
             io.append(self.rowbuf)
         if not self.router:
             hub_rt[self.hub.x][self.hub.y] = [self.x.buffer_address(), self.meta.buffer_address(), status_addr]
-            kernels = [kernel("hub.cpp", h_crs, [CB_X, CB_META, K_TILES * ROW_TILE] + mc, hub_rt, writer_cfg)]
+            kernels = [kernel("hub.cpp", h_crs, [CB_X, CB_META, K_TILES * ROW_TILE] + mc, hub_rt, writer_cfg, self._relay_defines())]
         else:
             kernels = self._router_kernels(kernel, cbs, mc, hub_noc, h_crs, reader_cfg, writer_cfg, status_addr)
             io += [t for t in (self.w_router, self.scores, self.bias, self.picks, self.cand) if isinstance(t, ttnn.Tensor)]
@@ -703,7 +706,8 @@ class RoutedExperts:
                 "finish_writer.cpp", f_crs, fin_ct, [], writer_cfg,
                 ([("HY4_FIN_PROF", "1")] if "fin_prof" in self.probes else []) + self._probe_defines()
                 + ([("FIN_COUNT_WRITE", "1")] if self.fin_count.startswith("write") else [])
-                + ([("FIN_COUNT_FLUSH", "1")] if self.fin_count.endswith("_flush") else []),
+                + ([("FIN_COUNT_FLUSH", "1")] if self.fin_count.endswith("_flush") else [])
+                + ([("FIN_RELAY", "1")] if self.fin_count == "relay" else []),
             ),  # fmt: skip
             kernel("finish_compute.cpp", f_crs, fin_cc, [], compute_cfg),
         ]
@@ -753,7 +757,7 @@ class RoutedExperts:
             rdef = rdef + [("HY4_BIAS_ARG", str(self.BIAS_ARG))]
         hub_rt = ttnn.RuntimeArgs()
         hub_rt[self.hub.x][self.hub.y] = hub_args
-        hub_def = list(rdef)  # (the hub's own defines; rdef also goes to the router cores)
+        hub_def = list(rdef) + self._relay_defines()  # (the hub's own defines; rdef also goes to the router cores)
         if self.row_mask:
             hub_def.append(("HY4_ROW_MASK", f"{self.rows.buffer_address()}u"))
         hub_ct = [CB_X, CB_META, K_TILES * ROW_TILE] + mc
@@ -939,11 +943,23 @@ class RoutedExperts:
 
         return {
             "hub": words[8:11],
+            # fin_count="relay": forwards, the longest in cycles, forwards over 5 us, slots in the largest
+            "relay": words[11:15],
             "gate_up": {b: [core(c) for c in self.g_cores[b]] for b in self.banks},
             "down": {b: [core(c) for c in self.d_cores[b]] for b in self.banks},
             "finish": [core(c) for c in self.fin],
             "router": [core(c) for c in self.r_cores],  # (probe "router_stamps": x to its score tile, to its end)
         }
+
+    def _relay_defines(self):
+        """fin_count="relay": what the hub's kernel needs to forward the finishers' slots (kernels/fin_relay.hpp)."""
+        if self.fin_count != "relay":
+            return []
+        SL = -(-self.max_slots // self.NF)
+        return [
+            ("FIN_RELAY_HUB", "1"), ("FIN_RELAY_CB_ACT", str(CB_ACT)), ("FIN_RELAY_NF", str(self.NF)),
+            ("FIN_RELAY_SL", str(SL)), ("FIN_RELAY_P", str(self.share.P)),
+        ]  # fmt: skip
 
     def _probe_defines(self):
         return [("HY4_EVENTS", f"{self.events.buffer_address()}u")] if "events" in self.probes else []

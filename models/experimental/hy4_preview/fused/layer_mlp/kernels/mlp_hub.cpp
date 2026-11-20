@@ -26,6 +26,12 @@
 
 // HY4_MLP_GIVEN: the routing is given (the piece's hub.cpp, 3 runtime args): layer 0's dense FFN, whose slots are
 // the same on every step and sit in the hub's meta buffer.
+#ifdef FIN_RELAY_HUB
+// (fused/moe fin_count="relay") the MoE hub goes on after the release, forwarding the finishers' activation tiles:
+// stamp 2 is taken by a hook at the release instead of after its return.
+static inline void hy4_mlp_released();
+#define HY4_HUB_RELEASED_HOOK hy4_mlp_released();
+#endif
 #define kernel_main hy4_moe_hub_main
 #ifdef HY4_MLP_GIVEN
 #include "hub.cpp"
@@ -42,6 +48,10 @@ constexpr uint32_t hy4_mlp_base = 6;
 
 #include "layer_common.hpp"
 
+#ifdef FIN_RELAY_HUB
+static inline void hy4_mlp_released() { hy4l::stamp(2); }
+#endif
+
 void kernel_main() {
     constexpr uint32_t base = hy4_mlp_base;
     hy4l::stamp(0);
@@ -52,7 +62,9 @@ void kernel_main() {
     }
     hy4l::stamp(1);
     hy4_moe_hub_main();
+#ifndef FIN_RELAY_HUB
     hy4l::stamp(2);
+#endif
     hy4l::wait_address(hy4moe::sem(hy4moe::SEM_OUT), get_arg_val<uint32_t>(base), hy4l::ST_OUT);
     hy4l::stamp(3);
     hy4l::feed_reduce(base + 2, get_arg_val<uint32_t>(base + 1));

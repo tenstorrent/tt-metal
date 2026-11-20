@@ -26,6 +26,9 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "moe_dm.hpp"
+#ifdef FIN_RELAY_HUB
+#include "fin_relay.hpp"
+#endif
 
 namespace {
 // value v * 2^-frac -> BF16 bits, round to nearest
@@ -298,7 +301,37 @@ void kernel_main() {
         failed = 4;
     }
     status[hy4moe::ST_HUB] = failed;
+#ifdef FIN_RELAY_HUB
+    // (program.py fin_count="relay") this core forwards the finishers' activation tiles: kernels/fin_relay.hpp
+#ifdef HY4_HUB_RELEASED_HOOK
+    HY4_HUB_RELEASED_HOOK
+#endif
 #ifdef HY4_TIMING
     status[hy4moe::ST_HUB_TIMING + 2] = hy4moe::now() - t0;
+#endif
+    if (!failed &&
+        !hy4moe::relay_activations(
+            meta_l1,
+            get_write_ptr(FIN_RELAY_CB_ACT),
+            FIN_RELAY_NF,
+            FIN_RELAY_SL,
+            FIN_RELAY_P,
+            U,
+            mc_x0,
+            mc_y0,
+            mc_x1,
+            mc_y1,
+            mc_dests,
+#ifdef HY4_TIMING
+            &status[hy4moe::ST_HUB_TIMING + 3])) {
+#else
+            nullptr)) {
+#endif
+        status[hy4moe::ST_HUB] = 6;
+    }
+#else
+#ifdef HY4_TIMING
+    status[hy4moe::ST_HUB_TIMING + 2] = hy4moe::now() - t0;
+#endif
 #endif
 }

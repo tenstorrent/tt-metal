@@ -24,6 +24,9 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "moe_dm.hpp"
+#ifdef FIN_RELAY
+#include "fin_relay.hpp"
+#endif
 
 #ifdef FIN_COUNT_WRITE
 // (program.py fin_count="write") This finisher's delivery counter goes to every core as a multicast WRITE of its
@@ -52,6 +55,29 @@ FORCE_INLINE bool fin_count_write(
 #endif
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(counter_addr)[0] = total;
     noc_async_write_multicast_one_packet(counter_addr, hy4moe::grid_mcast_addr(x0, y0, x1, y1, counter_addr), 4, dests);
+    return true;
+}
+#endif
+
+#ifdef FIN_RELAY
+// (program.py fin_count="relay"; kernels/fin_relay.hpp) A batch of this finisher's slots to the hub, which
+// multicasts them: the tiles into the hub's copy of the activation buffer, then this core's running total into the
+// hub's copy of its delivery counter, both by unicast writes through the one command buffer. False when a write
+// could not be issued in time.
+FORCE_INLINE bool fin_relay_tiles(uint32_t src, uint32_t hub_x, uint32_t hub_y, uint32_t dst, uint32_t bytes) {
+    if (!hy4moe::write_buf_free()) {
+        return false;
+    }
+    noc_async_write(src, get_noc_addr(hub_x, hub_y, dst), bytes);
+    return true;
+}
+FORCE_INLINE bool fin_relay_count(uint32_t meta_l1, uint32_t hub_x, uint32_t hub_y, uint32_t counter, uint32_t total) {
+    if (!hy4moe::write_buf_free()) {  // (the tiles have left this core's L1, and the count before has left the stage)
+        return false;
+    }
+    const uint32_t stage = hy4moe::relay_stage(meta_l1, counter);
+    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stage)[0] = total;
+    noc_async_write(stage, get_noc_addr(hub_x, hub_y, counter), 4);
     return true;
 }
 #endif
@@ -113,7 +139,7 @@ void kernel_main() {
     uint32_t sent = 0;
     uint32_t spins = 0;
     bool send_failed = false;
-#ifdef FIN_COUNT_WRITE
+#if defined(FIN_COUNT_WRITE) || defined(FIN_RELAY)
     uint32_t delivered = 0;  // activation tiles this core has delivered: its counter's value on every core
 #endif
 #ifdef HY4_TIMING
@@ -172,6 +198,20 @@ void kernel_main() {
 #if defined(HY4_EVENTS) && defined(HY4_TIMING)
             const uint32_t ev_ready = hy4moe::now() - t0;
             uint32_t ev_write = ev_ready;
+#ifdef FIN_RELAY
+            if (!send_failed) {
+                send_failed = !fin_relay_tiles(
+                    get_read_ptr(cb_act_out),
+                    hub_x,
+                    hub_y,
+                    act_l1 + (f * SL + n0) * P * hy4moe::ROW_TILE_BYTES,
+                    k * P * hy4moe::ROW_TILE_BYTES);
+                ev_write = hy4moe::now() - t0;
+                delivered += k * P;
+                send_failed = send_failed ||
+                              !fin_relay_count(meta_l1, hub_x, hub_y, meta_l1 + hy4moe::META_CTR_ACT + 4 * f, delivered);
+            }
+#else
             if (!send_failed) {
                 send_failed = !hy4moe::grid_mcast_write(
                     get_read_ptr(cb_act_out),
@@ -195,12 +235,26 @@ void kernel_main() {
                                                  mc_x0, mc_y0, mc_x1, mc_y1, meta_l1 + hy4moe::META_CTR_ACT + 4 * f, k * P, mc_dests);
 #endif
             }
+#endif  // FIN_RELAY
             if (n_events < 15) {
                 events[1 + 4 * n_events] = ev_ready;
                 events[2 + 4 * n_events] = ev_write;
                 events[3 + 4 * n_events] = hy4moe::now() - t0;
                 events[4 + 4 * n_events] = k;
                 events[0] = ++n_events;
+            }
+#else
+#ifdef FIN_RELAY
+            if (!send_failed) {
+                delivered += k * P;
+                send_failed =
+                    !fin_relay_tiles(
+                        get_read_ptr(cb_act_out),
+                        hub_x,
+                        hub_y,
+                        act_l1 + (f * SL + n0) * P * hy4moe::ROW_TILE_BYTES,
+                        k * P * hy4moe::ROW_TILE_BYTES) ||
+                    !fin_relay_count(meta_l1, hub_x, hub_y, meta_l1 + hy4moe::META_CTR_ACT + 4 * f, delivered);
             }
 #else
             if (!send_failed) {
@@ -236,6 +290,7 @@ void kernel_main() {
                         mc_x0, mc_y0, mc_x1, mc_y1, meta_l1 + hy4moe::META_CTR_ACT + 4 * f, k * P, mc_dests);
 #endif
             }
+#endif  // FIN_RELAY
 #endif
             cb_pop_front(cb_act_out, k * P);
 #ifdef HY4_FIN_PROF_ON
@@ -291,7 +346,7 @@ void kernel_main() {
         words[3] = prof_batches | (prof_largest << 16);
     }
 #endif
-#ifdef FIN_COUNT_WRITE
+#if defined(FIN_COUNT_WRITE) || defined(FIN_RELAY)
     send_failed = !hy4moe::writes_flushed() || send_failed;  // (the last counter write is acknowledged)
 #else
     send_failed = !hy4moe::atomics_flushed() || send_failed;

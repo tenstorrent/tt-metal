@@ -28,6 +28,8 @@ OPTIONS = {
     "root": dict(gate_up_per_bank=4),  # (the MLP program's root chip)
     "given": dict(router=False, n_plain=0),
     "fcw": dict(fin_count="write"),
+    "relay": dict(fin_count="relay"),
+    "relay_given": dict(fin_count="relay", router=False, n_plain=0),
     "hifi4": dict(router_mm="hifi4"),
     "plain4": dict(router_mm="hifi4_plain"),
     "prefetch": dict(router_prefetch=160),

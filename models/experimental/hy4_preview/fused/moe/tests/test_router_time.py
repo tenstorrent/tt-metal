@@ -51,6 +51,8 @@ VARIANTS = {
     "fcw": (dict(probes=("events",), fin_count="write"), True),
     "fcwf": (dict(probes=("events",), fin_count="write_flush"), True),
     "fcaf": (dict(probes=("events",), fin_count="atomic_flush"), True),
+    "relay": (dict(probes=("events",), fin_count="relay"), True),
+    "relay_noev": (dict(fin_count="relay"), True),
     # the router's matmul through hifi_mm
     "hifi4": (dict(router_mm="hifi4"), True),
     "plain4": (dict(router_mm="hifi4_plain"), True),
@@ -103,6 +105,7 @@ def one_sample(op):
         "finish": [us(c[3]) for c in t["finish"]],
         "finish_first": [us(c[2]) for c in t["finish"]],
         "router": [(us(c[2]), us(c[3])) for c in t["router"]],
+        "relay": (t["relay"][0], us(t["relay"][1]), t["relay"][2], t["relay"][3]),
         "down": max(end(v) for v in t["down"].values()),
         "prof": [(us(a), us(b), us(c), n, k) for a, b, c, n, k in op.read_fin_prof()],
         "events": events(op) if "events" in op.probes else None,
@@ -170,6 +173,13 @@ def report(label, samples):
             f"HY4_MLPT {label} router cores, us after they saw x: score tile packed (the latest core) "
             f"{mmm([max(v[0] for v in s['router']) for s in samples])}; their end (the latest core) "
             f"{mmm([max(v[1] for v in s['router']) for s in samples])}"
+        )
+    if samples[0]["relay"][0]:  # fin_count="relay": the hub's forwards
+        logger.info(
+            f"HY4_MLPT {label} the hub's forwards (tiles and counter of a finisher's new slots, both multicasts issued): "
+            f"{min(s['relay'][0] for s in samples)}..{max(s['relay'][0] for s in samples)} a launch, the longest of a "
+            f"launch {mmm([s['relay'][1] for s in samples])} us, over 5 us: {sum(s['relay'][2] for s in samples)} in all, "
+            f"at most {max(s['relay'][3] for s in samples)} slots in one"
         )
     last = [max(s["finish"]) for s in samples]
     logger.info(
