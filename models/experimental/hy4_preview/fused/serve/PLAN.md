@@ -1,6 +1,7 @@
 # `fused/serve`: the serving loop, host side
 
-State of this file: sections 1 to 6 written 2026-11-20 01:00 UTC before any code of this piece ran, from
+State of this file: sections 1 to 6 written 2026-11-20 00:55 UTC before any code of this piece ran (section 4's row
+rule and section 5's tokeniser call corrected 01:25 UTC after the first measurements), from
 `AGENTX_SHAPE.md`, `agentx_model/`, `fused/kv_store/README.md` + `manager.py`, `handback/prefill_stack.md`,
 `DESIGN.md` 14 / 18 / 19 / 24 / 25 and the AgentX client's source. What this piece measures is in `RESULTS.md`.
 CPU only: nothing here opens the device; the engine behind the interface is emulated (it sleeps for the measured
@@ -89,8 +90,10 @@ Second dimension, the order of the prefill queue: `fifo` (the simulator), or `sr
 first; a long first-turn prefill, up to 185 passes = 100 s, is put aside at a chunk boundary: one copy-out and
 later one copy-in more).
 Third, decode rows when more requests are prefilled than there are rows: the simulator round-robins every pass
-for free; on the store a change of binding is a table rewrite (3.6 ms). `row_quantum` passes: a row is handed
-to the longest-waiting request after its holder had it for that many passes (0: a row is kept to the end).
+for free; on the store a change of binding is a table rewrite (3.6 ms). `row_quantum` = q passes: when every
+row is taken and requests wait, rows are handed over (longest holder first, as many as requests wait), all
+hand-overs of a round in ONE table write, and a round starts no sooner than q passes after the last table
+write (0: a row is kept to the end of its request).
 
 The same policy objects drive the trace simulator (`sim_policy.py`, a subclass of `agentx_model/sim.Sim` that
 replaces its `_kick`), so a policy is compared in the simulator and under the real client with one code.
@@ -100,9 +103,11 @@ replaces its `_kick`), so a policy is compared in the simulator and under the re
 Measured first (`bench_host.py`), then designed: JSON, template, tokenising, prefix search, detokenising, at
 37K / 94K / 225K / 756K tokens. If the full tokenisation is not negligible against a 0.5 s pass: per
 conversation keep the rendered text and its ids; a new prompt is rendered, compared with the stored text,
-and only the part after the last special token before the first difference is tokenised (special tokens are
-not normalised and split the text before the BPE, so the ids before one do not depend on what follows it).
-Verified against the full tokenisation on consecutive turns captured from the client.
+and only the part after the last turn-start token before the first difference is tokenised (special tokens
+are not normalised and split the text before the BPE, so the ids before one do not depend on what follows it).
+Verified against the full tokenisation on consecutive turns captured from the client (`tests/test_prompt.py`).
+A whole tokenisation goes through `encode_batch_fast`, which releases the GIL (`encode` does not: it would stop
+the device thread for 1.5 s at 700K tokens).
 
 ## 6. HTTP surface (`server.py`)
 

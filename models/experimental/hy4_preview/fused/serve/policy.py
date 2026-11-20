@@ -21,6 +21,7 @@ class View:
     rows_free: int  # rows nobody would use in a decode pass now
     ready: int  # prefilled requests that wait for a row (all rows taken)
     decode_since_prefill: int  # decode passes since the last prefill pass
+    next_prefill_passes: int = 0  # passes the request that would get the next prefill pass still needs
 
     @property
     def can_decode(self) -> bool:
@@ -84,22 +85,25 @@ class Ratio(Policy):
 
 
 class FillRows(Policy):
-    """Prefill-first while a decode row is free and nothing prefilled is waiting to take it; when every row is
-    busy a prefill only produces a request that waits for a row, so it is rationed to one pass per ``k`` decode
-    passes."""
+    """Fill the rows, without letting a long prefill hold up what is ready: while a decode row is free and the
+    next prefill is short (``short`` passes or fewer left), prefill first: a pass or two more and another row
+    produces tokens in every pass. Otherwise (the rows are full, so a prefill only produces a request that
+    waits for a row; or the next prefill is a long one) at most one prefill pass per ``k`` decode passes."""
 
     name = "fill_rows"
 
-    def __init__(self, k: int = 12):
-        self.k = k
+    def __init__(self, k: int = 12, short: int = 2):
+        self.k, self.short = k, short
 
     def choose(self, v: View) -> str:
-        if v.prefill_waiting and (v.rows_free > 0 or not v.can_decode or v.decode_since_prefill >= self.k):
-            return PREFILL
+        if v.prefill_waiting:
+            fill = v.rows_free > 0 and v.next_prefill_passes <= self.short
+            if not v.can_decode or fill or v.decode_since_prefill >= self.k:
+                return PREFILL
         return DECODE if v.can_decode else IDLE
 
     def describe(self) -> str:
-        return f"fill_rows(1 prefill : {self.k} decode when the rows are full)"
+        return f"fill_rows(prefill first while a row is free and the prefill has <= {self.short} passes; else 1 prefill : {self.k} decode)"
 
 
 def make(name: str, k: int = 12, max_wait_s: float = 2.0) -> Policy:

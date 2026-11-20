@@ -1,0 +1,175 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""One AgentX run against the serving loop (a directory made by ``run_agentx.sh``): what the client measured,
+what the server did, and what the trace simulator predicts for the same workload and the same parameters.
+
+    PYTHONPATH=<tree> python summarize.py <run dir> [<run dir> ...] [--json out.json]
+
+The simulator is run on the workload of the RUN'S OWN export (``agentx_model/workload.load``: streams, trees,
+dependencies and gaps as the client issued them, prompt and output lengths as this server counted them), with the
+run's configuration (``server/config.json``), in two forms: the simulator's own rules (every prefilled request
+takes turns on the rows free of charge, no store costs) and the loop's rules (``sim_policy.PolicySim``).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import statistics
+import sys
+from pathlib import Path
+
+from models.experimental.hy4_preview.fused.serve import sim_policy
+from models.experimental.hy4_preview.fused.serve.config import ServeConfig
+
+workload = sim_policy.workload
+
+
+def pct(a, q):
+    a = sorted(a)
+    return a[min(len(a) - 1, int(len(a) * q))] if a else None
+
+
+def load_workload(export: str):
+    """``workload.load`` + what the warmup left in the cache: the longest prompt a stream sent in the warmup
+    phase (``workload.load`` reads it from ``error_isl`` only, which a warmup request that succeeded lacks)."""
+    reqs, trees = workload.load(export)
+    warm = {}
+    for line in open(export):
+        r = json.loads(line)
+        m = r["metadata"]
+        if m["benchmark_phase"] != "warmup":
+            continue
+        x = r["metrics"]
+        isl = x.get("input_sequence_length", x.get("error_isl", {})).get("value", 0)
+        warm[m["x_correlation_id"]] = max(warm.get(m["x_correlation_id"], 0), int(isl))
+    first = {}
+    for q in reqs:
+        first.setdefault(q.stream, q)
+    for sid, q in first.items():
+        q.warm_isl = min(warm.get(sid, 0), q.isl)
+    return reqs, trees
+
+
+def client_side(run: Path) -> dict:
+    export = run / "agentx" / "profile_export.jsonl"
+    recs = [json.loads(line) for line in open(export)]
+    prof = [r for r in recs if r["metadata"]["benchmark_phase"] == "profiling"]
+    ok = [r for r in prof if not r.get("error") and "output_sequence_length" in r["metrics"]]
+    out = {"records": len(recs), "warmup": len(recs) - len(prof), "profiling": len(prof), "ok": len(ok),
+           "errors": len([r for r in prof if r.get("error")]), "cancelled": sum(bool(r["metadata"].get("was_cancelled")) for r in prof)}  # fmt: skip
+    if not ok:
+        return out
+
+    def vals(tag):
+        return [r["metrics"][tag]["value"] for r in ok if tag in r["metrics"]]
+
+    t0 = min(r["metadata"]["request_start_ns"] for r in prof)
+    t1 = max(r["metadata"]["request_end_ns"] for r in prof)
+    osl, isl = vals("output_sequence_length"), vals("input_sequence_length")
+    gaps = [max(r["metrics"]["inter_chunk_latency"]["value"]) / 1e3 for r in ok if r["metrics"].get("inter_chunk_latency", {}).get("value")]
+    ttft, itl = [v / 1e3 for v in vals("time_to_first_token")], vals("inter_token_latency")
+    out.update(
+        window_s=(t1 - t0) / 1e9, output_tokens=sum(osl), input_tokens=sum(isl), isl_p50=pct(isl, 0.5), isl_mean=statistics.fmean(isl),
+        osl_p50=pct(osl, 0.5), osl_mean=statistics.fmean(osl), ttft_p50=pct(ttft, 0.5), ttft_p90=pct(ttft, 0.9),
+        ttft_p99=pct(ttft, 0.99), ttft_mean=statistics.fmean(ttft), itl_p50_ms=pct(itl, 0.5), itl_p90_ms=pct(itl, 0.9),
+        gap_p50=pct(gaps, 0.5), gap_p90=pct(gaps, 0.9), gap_max=max(gaps, default=None),
+        osl_mismatch_nonzero=sum(1 for v in vals("osl_mismatch_diff_pct") if v),
+        streams=len({r["metadata"]["x_correlation_id"] for r in prof}),
+    )  # fmt: skip
+    try:
+        summary = json.load(open(run / "agentx" / "profile_export_aiperf.json"))
+        for tag in ("output_token_throughput", "request_throughput", "request_count", "benchmark_duration"):
+            blk = summary.get(tag)
+            if isinstance(blk, dict) and "avg" in blk:
+                out[f"aiperf_{tag}"] = blk["avg"]
+    except FileNotFoundError:
+        out["aiperf_summary"] = "missing"
+    return out
+
+
+def server_side(run: Path) -> dict:
+    p = run / "server" / "stats_at_end.json"
+    if not p.exists() or not p.read_text().strip():
+        p = run / "server" / "stats_final.json"
+    s = json.loads(p.read_text())
+    reqs = [json.loads(line) for line in open(run / "server" / "requests.jsonl")]
+    done = [r for r in reqs if r["reason"] == "length"]
+    host = [r["host"]["total"] for r in done]
+    cont = [r["host"]["total"] for r in done if r["host"].get("reused_tokens")]
+    whole = [r["host"]["total"] for r in done if not r["host"].get("reused_tokens")]
+    wall = s["wall_s"]
+    e = s["engine_s"]
+    return {
+        "wall_s": wall, "share_prefill": e["prefill"] / wall, "share_decode": e["decode"] / wall,
+        "share_copies": e["copy"] / wall, "share_tables": e["tables"] / wall, "share_idle": s["idle_s"] / wall,
+        "share_loop": s["loop_s"] / wall, "engine_late_s": s.get("engine_late_s"),
+        "rows_per_pass": s["rows_served"] / max(s["decode_passes"], 1), "decode_passes": s["decode_passes"],
+        "prefill_passes": s["prefill_passes"], "table_writes": s["table_writes"], "swaps": s["swaps"],
+        "rebinds": s["rebinds"], "requests": s["done"], "cancelled": s["cancelled"], "tokens": s["tokens"],
+        "kinds": {k: s[k] for k in ("new", "continued", "forks", "after_eviction")}, "kv_waits": s["kv_waits"],
+        "evictions": s["store"]["evictions"], "reprefill_tokens": s["store"]["reprefill_tokens"],
+        "peak_kv_tokens": s["store"]["peak_frames"] * 8192, "peak_conversations": s["store"]["peak_conversations"],
+        "prompt_tokens": s["prompt_tokens"], "prefill_tokens": s["prefill_tokens"],
+        "host_p50_ms": 1e3 * pct(host, 0.5) if host else None, "host_p90_ms": 1e3 * pct(host, 0.9) if host else None,
+        "host_max_ms": 1e3 * max(host, default=0), "host_incremental_p50_ms": 1e3 * pct(cont, 0.5) if cont else None,
+        "host_whole_p50_ms": 1e3 * pct(whole, 0.5) if whole else None, "host_whole_n": len(whole),
+        "host_total_s": s["host_s"], "encoder": s["encoder"],
+    }  # fmt: skip
+
+
+def simulate(run: Path, duration: float, concurrency: int = 16) -> dict:
+    cfg = ServeConfig.load(str(run / "server" / "config.json"))
+    reqs, trees = load_workload(str(run / "agentx" / "profile_export.jsonl"))
+    out = {"requests_in_workload": len(reqs), "trees": len(trees)}
+    kw = dict(hold_truncated=True)
+    # the simulator's own rules at the run's parameters
+    r = sim_policy.run(reqs, trees, ServeConfig.load(None, **{**vars(cfg), "policy": "prefill_first", "queue": "fifo", "row_quantum": 0, "trim": False}),
+                       concurrency, duration, round_robin=True, store_costs=False, fix_compaction=False, **kw)  # fmt: skip
+    out["sim_rules"] = r
+    out["loop_rules"] = sim_policy.run(reqs, trees, cfg, concurrency, duration, **kw)
+    return out
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("runs", nargs="+")
+    ap.add_argument("--json")
+    args = ap.parse_args(argv)
+    allout = {}
+    for name in args.runs:
+        run = Path(name)
+        c, s = client_side(run), server_side(run)
+        cfg = json.loads((run / "server" / "config.json").read_text())
+        dur = c.get("aiperf_benchmark_duration") or 900.0
+        sim = simulate(run, dur) if c.get("ok") else {}
+        allout[run.name] = {"config": cfg, "client": c, "server": s, "sim": sim}
+        print(f"\n== {run.name}: decode pass {cfg['decode_pass_s'] * 1e3:g} ms, KV {cfg['kv_tokens'] / 1e6:g} M, {cfg['policy']}"
+              f"{'(' + str(cfg['policy_k']) + ')' if cfg['policy'] in ('ratio', 'fill_rows') else ''} / {cfg['queue']} / quantum {cfg['row_quantum']}")  # fmt: skip
+        if not c.get("ok"):
+            print("  no successful profiling request", c)
+            continue
+        tps = c.get("aiperf_output_token_throughput")
+        print(f"  client: {tps:.1f} tok/s (aiperf), {c['output_tokens'] / dur:.1f} = {c['output_tokens']} tokens of {c['ok']} requests / {dur:g} s; "
+              f"errors {c['errors']}, cancelled {c['cancelled']}, output-length mismatches {c['osl_mismatch_nonzero']}")  # fmt: skip
+        print(f"          prompt p50 {c['isl_p50']:.0f} mean {c['isl_mean']:.0f}, output p50 {c['osl_p50']:.0f} mean {c['osl_mean']:.0f}, {c['streams']} conversations; "
+              f"TTFT p50 {c['ttft_p50']:.2f} p90 {c['ttft_p90']:.1f} p99 {c['ttft_p99']:.1f} s; ITL p50 {c['itl_p50_ms']:.1f} p90 {c['itl_p90_ms']:.1f} ms; "
+              f"longest gap in a request p50 {c['gap_p50']:.2f} p90 {c['gap_p90']:.1f} max {c['gap_max']:.1f} s")  # fmt: skip
+        print(f"  server: prefill {s['share_prefill']:.1%} decode {s['share_decode']:.1%} copies {s['share_copies']:.2%} tables {s['share_tables']:.2%} "
+              f"loop {s['share_loop']:.2%} idle {s['share_idle']:.1%} of {s['wall_s']:.0f} s (warmup included); rows/pass {s['rows_per_pass']:.2f}; "
+              f"{s['table_writes']} table writes, {s['swaps']} swaps, {s['rebinds']} hand-overs; {s['kinds']}; evictions {s['evictions']} "
+              f"({s['reprefill_tokens']} tokens again), KV waits {s['kv_waits']}, peak {s['peak_kv_tokens'] / 1e6:.2f} M in {s['peak_conversations']} conversations")  # fmt: skip
+        print(f"          host per request p50 {s['host_p50_ms']:.1f} p90 {s['host_p90_ms']:.1f} max {s['host_max_ms']:.0f} ms "
+              f"(incremental p50 {s['host_incremental_p50_ms'] or 0:.1f}, whole p50 {s['host_whole_p50_ms'] or 0:.0f} ms x {s['host_whole_n']}); {s['encoder']}")  # fmt: skip
+        for label, key in (("simulator's rules", "sim_rules"), ("loop's rules", "loop_rules")):
+            r = sim[key]
+            print(f"  sim, {label:17s}: {r['tokens_per_s_completed_requests']:.1f} tok/s of completed requests ({tps / r['tokens_per_s_completed_requests'] - 1:+.1%} measured against it), "
+                  f"{r['tokens_per_s']:.1f} emitted; {r['completed']} requests; TTFT p50 {r['ttft_p50']:.2f} p90 {r['ttft_p90']:.1f}; ITL p50 {r['itl_p50_ms']:.1f}; "
+                  f"prefill {r['share_prefill']:.0%} idle {r['share_idle']:.0%} rows {r['rows_per_pass']:.2f} evictions {r['evictions']}")  # fmt: skip
+    if args.json:
+        Path(args.json).write_text(json.dumps(allout, indent=1, default=str))
+
+
+if __name__ == "__main__":
+    main()

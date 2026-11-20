@@ -128,7 +128,10 @@ class PolicySim(base.Sim):
         else:
             want = sum(b is not None for b in self.bound) + len(self.ready)
         active = min(self.cfg.rows, want)
+        for q in self.pfq:
+            q.passes_left = -(-q.pf_left // self.cfg.chunk)
         return pol.View(
+            next_prefill_passes=pol.pick_prefill(self.pfq, self.cfg.queue).passes_left if self.pfq else 0,
             prefill_waiting=len(self.pfq),
             oldest_wait_s=max((self.now - q.t_admit for q in self.pfq), default=0.0),
             rows_active=active, rows_free=self.cfg.rows - active, ready=want - active,

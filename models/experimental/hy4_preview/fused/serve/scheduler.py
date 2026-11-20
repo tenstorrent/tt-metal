@@ -215,6 +215,7 @@ class Scheduler:
             rows_free=self.cfg.rows - active,
             ready=want - active,
             decode_since_prefill=self._decode_since_prefill,
+            next_prefill_passes=pol.pick_prefill(self.pfq, self.cfg.queue).passes_left if self.pfq else 0,
         )
 
     def _take_incoming(self) -> None:
