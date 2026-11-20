@@ -2102,14 +2102,32 @@ wt-attn2's stamps first; the coordinator must become a polled loop with the merg
 "custom_mm" (LoFi) projections give q_a a gain of 0.985 against exact arithmetic on the stored weights (log
 `mk7_final_board_1`; the model piece runs "recommended"); a Float32 DEST under SyncHalf holds 4 tiles (RULES.md).
 
-## 24. State (2026-11-20, 12:25 UTC)
-**Item 1 of the hand-over's list is done**: the index query on the chips (section 21.4), board-proven to 32 chips,
-the full-indexer half as one traced unit with nothing of the selection from the host at the AgentX contexts, and on
-the corrected goldens' P3000 case with checkpoint weights. In hy4-kernel/dev as one off-by-default commit after the
-mock regression (its log and the comparison of fused/model's lines are named in the commit message).
-**Next, in this order:** (1) rung (c), P1 at 16 rows (19.x; the index query's landing, ops and kernel take the row
-tile's size: `Layout.idx_*`, `attn_idx_rows.hpp` is tested for 16 rows; the idx cores then hold 16 rows: 2 a
-processor, or 8 cores); (2) blocks; (3) the fixed merge order of 19.14 if the lead wants it before (4) the
-interleaved chains (wt-attn2's stamps first, rebased). (3) is built and measured: 19.14; the scan's centre is planned in 21.5.
-**Open, in view:** the chained full-indexer form at 16 rows does not fit in L1 (19.8); the scan's score centre is
-never fed back (21.4: near-ties of a cut at |score| 6); `AttnLayer.release()` leaves 384 B per layer (19.13).
+## 24. State at the hand-back (2026-11-20, 13:40 UTC)
+**In hy4-kernel/dev**, each as an off-by-default form after a mock regression from a clean checkout (fused/model's
+logged lines equal dev's):
+- 168f41c56ed + 6706573de4c: the index query on the chips (21.4); the full-indexer half as one traced unit with
+  nothing of the selection from the host; `LayerSet` key fields; `Scan.descriptor(slots=, rank=)`. Regression
+  `mk8a_query_regress` (337 passed).
+- 27fbcdc9f9e: the fixed merge order of X4 (19.14), `AttnLayer(fixed_order=True)`: the model piece's configuration
+  of record (lead), this piece's default unchanged. Regression `mk8a_order_regress` (315 passed).
+Nothing of this piece is running or queued on the board; the last jobs were health checks, all passed.
+**Worktrees.** `/mnt/data/zni/hy4/kernel/wt-attn`, branch hy4-kernel/attn-order: its files of this piece equal dev's
+(work from here, a new branch per item; hy4-kernel/attn-query is fully in dev). `/mnt/data/zni/hy4/kernel/wt-attn2`,
+branch hy4-kernel/attn-rows-dev (00669c641c5): the 16-row data-movement stamps, mock-built, never run, NOT rebased.
+**Next, in this order (lead):**
+1. Rung (c): P1 at 16 rows, with the true alternation of the 8-row and the 16-row step on one arena (19.x). For the
+   index query at 16 rows, what is a parameter and what is not: `Layout.idx_*` and `attn_idx_rows.hpp` take the row
+   tile's size (the header is host-tested for 16 rows) and `attn_idx_dm.cpp` takes `rows`; but `_p1_chip`'s two ops,
+   `idx_prefill` and `read_idx` use the 8-row ROW_TILE, `_idx_chip` asserts 8 rows = 4 cores x 2 processors (16 rows:
+   two rows a processor, 17 us by the measured 8.3 us a row, still inside the window, or 8 idx cores), the pre hub's
+   staging offset HY4A_XA_IDX_TILE = 12 row tiles holds at 16 rows (the staging is 16,384 B there), and a scan
+   launch takes 8 users' pages. When stamps are taken in the layer's trace: 19.14's open question.
+2. The scan's centre (21.5): measured on real keys at an AgentX length first, then built (the hub core writes it,
+   the reader reads it; the failure mode named there gets its status and a deliberate run).
+3. Blocks (19.2). 4. The interleaved chains in the fixed-order-per-chain form (19.12 to 19.14; wt-attn2's stamps
+   first, rebased).
+**Open, in view:** the chained full-indexer form at 16 rows does not fit in L1 (19.8); `AttnLayer.release()` leaves
+384 B per layer (19.13); the query's 6.9 us and the appends' 3.3 us on the traced P1 are launch and sender ops, not
+work on the critical path: a leaner program (the idx kernels as one group with the key core's, fewer ops) is the
+place to look if P1 of a full layer matters; no own position reached a final table in the AgentX test's random
+keys (the golden case shows it); the corrected goldens stop at 3,005 positions.
