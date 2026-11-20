@@ -278,7 +278,9 @@ void kernel_main() {
     }
     while (recv_k < SLOTS || send_i < n_send || !final_done) {
 #else
-    uint32_t send_i = 0, idle = 0, status = 0, final_i = 0;
+    uint32_t send_i = 0, idle = 0, status = 0, final_i = 0, due_k = 0;
+    const sm::DueList<USERS, GROUPS, CHUNK> due(counts, block);
+    static_assert(sm::MERGE_STEPS == 3);
 #ifdef SM_LAYER
     if (counts[block] == 0) {  // (the layer form: the empty partial at the fixed address of cb_final_*, one user here)
         const uint32_t out_page = block * HEAD_GROUPS + group;
@@ -327,12 +329,12 @@ void kernel_main() {
     while (recv_k < SLOTS || send_i < n_send || final_i < n_final) {
 #endif
         bool progress = false;
+#ifndef SM_ROWS
         if (recv_k < SLOTS) {
             const uint32_t u = recv_k / sm::MERGE_STEPS, s = recv_k % sm::MERGE_STEPS;
             const bool due =
                 sm::receives(sm::rel<GROUPS>(block, u), sm::active_blocks<GROUPS, CHUNK>(counts[u]), s);
             invalidate_l1_cache();
-#ifndef SM_ROWS
             if (!due || ((*sem[s] >> u) & 1u) || (status & 1u)) {
                 cb_reserve_back(cb_ms_in, 1);
                 cb_push_back(cb_ms_in, 1);
@@ -341,20 +343,26 @@ void kernel_main() {
                 ++recv_k;
                 progress = true;
             }
+        }
 #else
-            if (!due) {
-                ++recv_k;  // no slot for a pair in which nothing is due
-                progress = true;
-            } else if (((*sem[s] >> u) & 1u) || (status & 1u)) {
+        if (due_k < due.n) {
+            // the next slot of the S-block's list of due pairs (sm_common.hpp DueList), in the list's order: the
+            // compute kernel consumes exactly these slots in exactly this order
+            invalidate_l1_cache();
+            const uint32_t arrived[sm::MERGE_STEPS] = {*sem[0], *sem[1], *sem[2]};
+            if (due.publishable(due_k, arrived, (status & 1u) != 0)) {
                 cb_reserve_back(cb_ms_in, 1);
                 cb_push_back(cb_ms_in, 1);
                 cb_reserve_back(cb_out_in, vDHt);
                 cb_push_back(cb_out_in, vDHt);
-                ++recv_k;
+                ++due_k;
+                if (due_k == due.n) {
+                    recv_k = SLOTS;  // (the status page's "every receive slot is published")
+                }
                 progress = true;
             }
-#endif
         }
+#endif
         if (send_i < n_send && cb_pages_available_at_front(cb_send_ms, 1) &&
             cb_pages_available_at_front(cb_send_o, vDHt)) {
             const uint32_t u = send_user[send_i];
@@ -364,7 +372,8 @@ void kernel_main() {
 #ifndef SM_ROWS
             const uint32_t slot = u * sm::MERGE_STEPS + s;
 #else
-            const uint32_t slot = sm::due_slot<USERS, GROUPS, CHUNK>(counts, pb, u, s);  // the partner's slot of (u, s)
+            // the partner's slot of (u, s): its place in the partner's list of due pairs
+            const uint32_t slot = sm::DueList<USERS, GROUPS, CHUNK>(counts, pb).slot(u, s);
 #endif
             noc_async_write(
                 get_read_ptr(cb_send_ms),

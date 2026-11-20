@@ -133,21 +133,45 @@ constexpr bool any_receive(const uint32_t* n, uint32_t b) {
 }
 
 #ifdef SM_ROWS
-// The receive slots of S-block b are the (user, step) pairs in which a partial is due there, users ascending, steps
-// ascending: the slot of (u, s) is the number of due pairs before it. Only those are published, sent to and consumed
-// (at most 7 per user that ends on the S-block with 8 S-blocks: 3 + 1 + 2 + 1 over the relative indices 0, 2, 4, 6).
+// The receive slots of S-block b: the (user, step) pairs in which a merge partial is due there, users ascending,
+// steps ascending (at most 7 per 8 users with 8 S-blocks: 3 + 1 + 2 + 1 over the relative indices 0, 2, 4, 6). ONE
+// list for the three places that must agree on it: the io kernel publishes the slots in this order (publishable),
+// the compute kernel consumes them in this order, and a sender numbers its partner's slot by it (slot).
+// tests/test_due_slots.py compiles this header on the host and checks the three against each other.
 template <uint32_t USERS, uint32_t GROUPS, uint32_t CHUNK>
-constexpr uint32_t due_slot(const uint32_t* n, uint32_t b, uint32_t u, uint32_t s) {
-    uint32_t slot = 0;
-    for (uint32_t v = 0; v <= u; ++v) {
-        const uint32_t r = rel<GROUPS>(b, v);
-        const uint32_t n_act = active_blocks<GROUPS, CHUNK>(n[v]);
-        for (uint32_t t = 0; t < (v == u ? s : MERGE_STEPS); ++t) {
-            slot += receives(r, n_act, t) ? 1 : 0;
+struct DueList {
+    uint8_t user[MAX_USERS * MERGE_STEPS];
+    uint8_t step[MAX_USERS * MERGE_STEPS];
+    uint32_t n = 0;
+
+    DueList(const uint32_t* counts, uint32_t b) {
+        for (uint32_t u = 0; u < USERS; ++u) {
+            const uint32_t r = rel<GROUPS>(b, u);
+            const uint32_t n_act = active_blocks<GROUPS, CHUNK>(counts[u]);
+            for (uint32_t s = 0; s < MERGE_STEPS; ++s) {
+                if (receives(r, n_act, s)) {
+                    user[n] = static_cast<uint8_t>(u);
+                    step[n] = static_cast<uint8_t>(s);
+                    ++n;
+                }
+            }
         }
     }
-    return slot;
-}
+    // The slot of (u, s); n when nothing is due in it.
+    uint32_t slot(uint32_t u, uint32_t s) const {
+        for (uint32_t k = 0; k < n; ++k) {
+            if (user[k] == u && step[k] == s) {
+                return k;
+            }
+        }
+        return n;
+    }
+    // May slot k be published now? Its partial has arrived (bit `user` of the step's arrival word), or the io
+    // kernel has given up waiting (the slot is then published as it is, so that the compute kernel ends).
+    bool publishable(uint32_t k, const uint32_t* arrived, bool gave_up) const {
+        return gave_up || ((arrived[step[k]] >> user[k]) & 1u) != 0;
+    }
+};
 #endif
 
 // Counts are handed to the compute kernels two per word (a count is at most TOPK < 65536).

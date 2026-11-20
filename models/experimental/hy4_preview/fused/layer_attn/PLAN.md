@@ -1089,3 +1089,26 @@ when users > groups: with the switch off the three kernel files are the committe
 Tests: `tests/test_attend.py::test_attend_rows16` (all 16 live; 4 live each alone on its S-block; every way two
 rows meet on a root, with empty ones and 2,048-row ones; a mix), every user's partial against the torch partial of
 its rows; `tests/test_latency.py::test_rows16_latency`. Mock: compiled, within L1.
+Before the board: the io kernel, the compute kernel and the senders take their receive slots from ONE list in the
+header (`sm::DueList`), and `tests/test_due_slots.py` compiles that header on the host: 100,000 count rows of 16
+users (zeros, 1, 2,047, 2,048, values above the capacity, all empty, one live) x 8 S-blocks, 5.2 million due pairs,
+longest list 14 (what the buffers hold): the sequence the io kernel publishes (partials arriving in any order, and
+when it gives up waiting part-way) equals the sequence the compute kernel consumes, every slot has exactly one
+sender, and the lists equal a model written independently on 20,000 rows.
+Measured (one chip, run from the worktree /mnt/data/zni/hy4/kernel/wt-attn; logs mk8a_rows16_*): the unchanged 17
+cases with the switch off pass; `test_attend_rows16` live4, all_64, pairs, mixed pass at their first run (every
+user's partial against the torch partial of its rows: O pcc >= 0.9992, status pages on both users' pages, no wait
+flag); sparse_mla's attend and the layer's P2 solo as health checks after them pass. The attend program, traced, 64
+selected rows per live row (mk8a_rows16_latency2; the first job's 148 us for the old form did not repeat):
+| token rows | live rows | us |
+|---|---|---|
+| 8 (the old form) | 8 | 26.2 to 27.3 |
+| 8 | 1 | 22.7 |
+| 16 | 16 | 38.9 |
+| 16 | 8 (rows 0..7, each alone on its S-block) | 27.1 |
+| 16 | 4, each alone on its S-block | 24.6 |
+| 16 | 4, as two pairs on two S-blocks | 32.5 |
+| 16 | 0 | 16.4 |
+So 16 rows cost 12 us more than 8 in this stage (1.5 us per additional row), a pass of 16 with 8 or 4 live rows
+costs what 8 or 4 rows cost today when the live rows are spread over the S-blocks, and two live rows that share an
+S-block cost about 4 us per pair more than two that do not: live rows should be placed on different rows modulo 8.
