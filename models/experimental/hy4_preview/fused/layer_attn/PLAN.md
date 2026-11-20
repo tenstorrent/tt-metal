@@ -2102,7 +2102,7 @@ wt-attn2's stamps first; the coordinator must become a polled loop with the merg
 "custom_mm" (LoFi) projections give q_a a gain of 0.985 against exact arithmetic on the stored weights (log
 `mk7_final_board_1`; the model piece runs "recommended"); a Float32 DEST under SyncHalf holds 4 tiles (RULES.md).
 
-## 24. State at the hand-back (2026-11-20, 13:40 UTC)
+## 24. State at the hand-back (2026-11-20, 13:35 UTC)
 **In hy4-kernel/dev**, each as an off-by-default form after a mock regression from a clean checkout (fused/model's
 logged lines equal dev's):
 - 168f41c56ed + 6706573de4c: the index query on the chips (21.4); the full-indexer half as one traced unit with
@@ -2111,8 +2111,8 @@ logged lines equal dev's):
 - 27fbcdc9f9e: the fixed merge order of X4 (19.14), `AttnLayer(fixed_order=True)`: the model piece's configuration
   of record (lead), this piece's default unchanged. Regression `mk8a_order_regress` (315 passed).
 Nothing of this piece is running or queued on the board; the last jobs were health checks, all passed.
-**Worktrees.** `/mnt/data/zni/hy4/kernel/wt-attn`, branch hy4-kernel/attn-order: its files of this piece equal dev's
-(work from here, a new branch per item; hy4-kernel/attn-query is fully in dev). `/mnt/data/zni/hy4/kernel/wt-attn2`,
+**Worktrees.** `/mnt/data/zni/hy4/kernel/wt-attn`, branch hy4-kernel/attn-next = dev's head at the hand-back, clean
+(work from here, a new branch per item; hy4-kernel/attn-query and hy4-kernel/attn-order are fully in dev). `/mnt/data/zni/hy4/kernel/wt-attn2`,
 branch hy4-kernel/attn-rows-dev (00669c641c5): the 16-row data-movement stamps, mock-built, never run, NOT rebased.
 **Next, in this order (lead):**
 1. Rung (c): P1 at 16 rows, with the true alternation of the 8-row and the 16-row step on one arena (19.x). For the
