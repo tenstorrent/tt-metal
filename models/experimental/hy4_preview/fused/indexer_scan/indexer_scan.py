@@ -45,6 +45,9 @@ import torch
 import ttnn
 
 KERNEL_DIR = Path(__file__).parent / "kernels"
+KV_STORE_KERNELS = str(Path(__file__).parent.parent / "kv_store" / "kernels")
+CB_FRAMES = 7  # the frame tables under the key reader (free in kernels/scan_common.hpp)
+FRAMES_DEFAULT = os.environ.get("HY4_SCAN_FRAMES") == "1"  # tests: every Scan reads its keys through frame tables
 KERNELS = "models/experimental/hy4_preview/fused/indexer_scan/kernels"
 
 TILE = 32
@@ -288,7 +291,7 @@ class Scan:
         "equal scores by stamp"
     )
 
-    def __init__(self, mesh_device, cfg: ScanConfig, keys, slots, coords=None, chip_index=None, core_of=None):
+    def __init__(self, mesh_device, cfg: ScanConfig, keys, slots, coords=None, chip_index=None, core_of=None, frames=None):
         self.mesh_device, self.cfg, self.keys = mesh_device, cfg, keys
         self.reader_noc = ttnn.NOC.NOC_1 if cfg.reader_noc else ttnn.NOC.NOC_0
         if core_of is None:
@@ -310,6 +313,29 @@ class Scan:
         assert len(set(self.cores)) == len(self.cores) and all(x < grid.x and y < grid.y for x, y in self.cores), (
             f"scan cores do not fit the {grid.x}x{grid.y} worker grid"
         )
+        # frames: the key reader takes its block addresses from fused/kv_store's frame tables (kernels/scan_reader.cpp
+        # HY4_SCAN_FRAMES). (layers, rank): today's slot-major cache with ``layers`` slots per user, this scan on slot
+        # user * layers + rank, identity tables (the same bytes, the same packets). (Geometry, rank): that layout
+        # (a frame-major pool), tables from set_frames.
+        if frames is None and FRAMES_DEFAULT and cfg.stream_depth > 0 and cfg.stripe_rows % 256 == 0:
+            frames = (shape[0] // cfg.users, self.slots[0])  # (the awaited-read form and odd stripes stay as they are)
+        self.geometry = self.frame_tables = None
+        if frames is not None:
+            from models.experimental.hy4_preview.fused.kv_store import device as kv_device
+            from models.experimental.hy4_preview.fused.kv_store import frames as kv_frames
+
+            geometry, self.rank = frames
+            assert cfg.stream_depth > 0, "the paged key stream is the pipelined one"
+            if isinstance(geometry, int):
+                layers = geometry
+                assert self.slots == [u * layers + self.rank for u in range(cfg.users)], (self.slots, layers, self.rank)
+                assert cfg.stripe_rows % kv_frames.FRAME_ROWS == 0, "a frame is 256 stripe rows"
+                kind = kv_frames.Kind("index", layers, KEY_DIM, KEY_BLOCK_BYTES, 0)
+                geometry = kv_frames.Geometry.contiguous(kind, cfg.stripe_rows // kv_frames.FRAME_ROWS)
+            self.geometry = geometry
+            self.frame_tables = kv_device.FrameTables(mesh_device, self.cores, rows=cfg.users)
+            if geometry.frame_stride == 1:
+                self.set_frames([geometry.identity_table(u) for u in range(cfg.users)])
 
         U = cfg.users
         dram = ttnn.DRAM_MEMORY_CONFIG
@@ -354,6 +380,10 @@ class Scan:
         self._descriptor = None
 
     # inputs -------------------------------------------------------------------------------------
+    def set_frames(self, tables):
+        """tables: one table of 128 frame bases per user (kv_store's KvStore.table). In place."""
+        self.frame_tables.write([v for t in tables for v in t])
+
     def _write(self, tensor, value: torch.Tensor, dtype, layout):
         host = ttnn.from_torch(value.contiguous(), dtype=dtype, layout=layout)
         ttnn.copy_host_to_device_tensor(host, tensor)
@@ -440,6 +470,8 @@ class Scan:
             cbs.append(ttnn.cb_descriptor_from_sharded_tensor(CB_SEL, on_chip(self.sel_l1)))
         else:
             cbs.append(cb(CB_SEL, ttnn.bfloat16, BF16_TILE_BYTES, 32))
+        if self.geometry is not None:
+            cbs.append(ttnn.cb_descriptor_from_sharded_tensor(CB_FRAMES, on_chip(self.frame_tables.tensor)))
         semaphores = [
             ttnn.SemaphoreDescriptor(id=semaphore_base + i, core_ranges=cores, initial_value=0) for i in range(2)
         ]
@@ -456,6 +488,8 @@ class Scan:
         pages_per_core = cfg.score_tiles if scores_only else 2
         for user in range(cfg.users):
             slot_offset = self.slots[user] * (cfg.bank_blocks * KEY_BLOCK_BYTES)
+            if self.geometry is not None:  # the layer's slot step; the user's part is in its frame table
+                slot_offset = self.geometry.slot_bytes(self.rank)
             for bank in range(BANKS):
                 x, y = self.core_of(user, bank)
                 reader_rt[x][y] = [
@@ -481,8 +515,9 @@ class Scan:
                 core_ranges=cores,
                 compile_time_args=reader_ct,
                 runtime_args=reader_rt,
+                defines=[("HY4_SCAN_FRAMES", "1")] if self.geometry is not None else [],
                 config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=self.reader_noc),
-                compiler_include_paths=[str(KERNEL_DIR)],
+                compiler_include_paths=[str(KERNEL_DIR)] + ([KV_STORE_KERNELS] if self.geometry is not None else []),
             ),
             ttnn.KernelDescriptor(
                 kernel_source=f"{KERNELS}/scan_writer.cpp",
@@ -520,6 +555,7 @@ class Scan:
 
     def _io(self):
         extra = [self.sel_l1] if self.sel_l1 is not None else []
+        extra += [self.frame_tables.tensor] if self.geometry is not None else []
         return [self.keys, self.qt, self.sel, self.step] + extra + [self.out]
 
     def compile(self):

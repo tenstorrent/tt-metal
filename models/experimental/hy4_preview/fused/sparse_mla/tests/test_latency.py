@@ -75,9 +75,9 @@ def test_attend_latency(device, fidelity):
         out = hs.to_dev(torch.zeros(1, 1, cfg.users * cfg.head_groups, op.out_page_values), device, ttnn.bfloat16)
         program = op.attend_program(kv, sel, q, out, 0, fidelity=FIDELITY[fidelity])
         if hs.MOCK:
-            ttnn.experimental.prepare_generic_op([kv, sel, q, out], program)
+            ttnn.experimental.prepare_generic_op([kv, sel, q, out] + op.io_extra(), program)
             continue
-        us = replay_us(device, lambda: ttnn.generic_op([kv, sel, q, out], program))
+        us = replay_us(device, lambda: ttnn.generic_op([kv, sel, q, out] + op.io_extra(), program))
         got = op.pages_to_partials(ttnn.to_torch(out))
         check_partials(cfg, got, rows, lists, q_lat, sink, 0, f"latency {users}x{n}", floor=0.99)
         results.append((users, n, us))

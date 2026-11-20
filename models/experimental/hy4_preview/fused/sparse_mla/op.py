@@ -37,6 +37,7 @@ append: ``rows`` are packed rows (656 bytes) as the prefill stack packs them (pe
 
 from __future__ import annotations
 
+import os
 import struct
 from pathlib import Path
 
@@ -61,6 +62,9 @@ assert (Path(__file__).parent / "kernels").is_dir()
 # CB ids of a reader core. R_K is the attention cores' K buffer: declared on the readers too so that it has one L1
 # address everywhere; a reader sends its converted slabs (R_KOUT) into it.
 R_ROWS, R_K, R_SCALE, R_LAT, R_ROPE_RM, R_CTRL, R_IDX, R_HDR, R_KOUT = range(9)
+R_FRAMES = 9  # the frame tables of fused/kv_store (an L1 tensor) under the row reader, with ``frames``
+FRAMES_DEFAULT = os.environ.get("HY4_SM_FRAMES") == "1"  # tests: every SparseMla reads rows through frame tables
+KV_STORE_KERNELS = str(Path(__file__).parent.parent / "kv_store" / "kernels")
 # CB ids of an attention core (A_Q must be 0: the compute kernel's hardware startup is seeded from CB 0).
 (A_Q, A_K, A_MASK, A_MS_IN, A_OUT_IN, A_SEND_O, A_SEND_MS, A_FINAL_O, A_FINAL_MS) = range(9)
 (A_PART_O, A_PART_MS, A_TMP_O, A_TMP_MS, A_CTRL, A_HDR_IO, A_HDR_K) = range(9, 16)
@@ -123,7 +127,7 @@ class LayerIo:
 
 
 class SparseMla:
-    def __init__(self, cfg: SparseMlaConfig, device, k_first: bool = False):
+    def __init__(self, cfg: SparseMlaConfig, device, k_first: bool = False, frames=None):
         """k_first: declare the K buffer before the readers' own buffers. It is one buffer over readers and
         attention cores, and a buffer over several core ranges starts above everything declared before it on any of
         them: declared after the readers' 406,720 B it leaves a hole of that size on every attention core
@@ -158,6 +162,33 @@ class SparseMla:
         # cores (tests/test_latency.py test_launch_shapes). The kernels leave them at zero.
         self.semaphores = [ttnn.create_global_semaphore(device, self.both, 0) for _ in range(NUM_SEMAPHORES)]
         self.sem = [ttnn.get_global_semaphore_address(s) for s in self.semaphores]
+        # frames: the row reader takes a row's address from fused/kv_store's frame table of its user instead of the
+        # slot arithmetic (kernels/sm_reader.cpp SM_FRAMES). True: today's slot-major store (identity tables: the
+        # same bytes); a kv_store Geometry: that layout (a frame-major pool), tables from set_frames.
+        self.geometry = self.frame_tables = None
+        if frames is None:
+            frames = FRAMES_DEFAULT
+        if frames:
+            from models.experimental.hy4_preview.fused.kv_store import device as kv_device
+            from models.experimental.hy4_preview.fused.kv_store import frames as kv_frames
+
+            if frames is True:
+                assert cfg.rows_per_slot % kv_frames.FRAME_ROWS == 0, "a frame is 256 stripe rows"
+                kind = kv_frames.Kind("latent", cfg.num_layers, cfg.row_bytes, cfg.shard_rows * cfg.row_stride, cfg.row_stride)
+                frames = kv_frames.Geometry.contiguous(kind, cfg.rows_per_slot // kv_frames.FRAME_ROWS)
+            self.geometry = frames
+            reader_cores = [(x0, y) for x0 in (X0_LEFT, X0_RIGHT) for y in range(cfg.groups)]
+            self.frame_tables = kv_device.FrameTables(device, reader_cores, rows=cfg.users)
+            if frames.frame_stride == 1:
+                self.set_frames([frames.identity_table(u) for u in range(cfg.users)])
+
+    def set_frames(self, tables):
+        """tables: 8 x 128 frame bases, one table per user (kv_store's KvStore.table). In place."""
+        self.frame_tables.write([v for t in tables for v in t])
+
+    def _frames_tensor(self, chip=None):
+        t = self.frame_tables.tensor
+        return t if chip is None else ttnn.get_device_tensors(t)[chip]
 
     def reset_semaphores(self):
         """After a launch that did not end cleanly (a wait expired): counters may be left non-zero."""
@@ -211,9 +242,9 @@ class SparseMla:
             ("sem_data", self.sem[SEM_DATA]),
             ("sem_err", self.sem[SEM_ERR]),
             ("tbl_mcast", 1),  # index of the coordinate table in the sender's common runtime arguments
-        ]
+        ] + ([("cb_frames", R_FRAMES), ("slot_bytes", self.geometry.slot_bytes(1))] if self.geometry is not None else [])
 
-    def _reader_cbs(self, readers):
+    def _reader_cbs(self, readers, chip=None):
         cfg = self.cfg
         bf16, fp32 = ttnn.bfloat16, ttnn.float32
         own = -(-cfg.slabs // cfg.converters)  # slabs of a chunk one converter makes
@@ -226,7 +257,7 @@ class SparseMla:
             _cb(readers, R_CTRL, bf16, 16, 4),
             _cb(readers, R_IDX, bf16, self.idx_scratch_bytes, 1),
             _cb(readers, R_HDR, bf16, 64, 1),
-        ]
+        ] + ([ttnn.cb_descriptor_from_sharded_tensor(R_FRAMES, self._frames_tensor(chip))] if self.geometry is not None else [])
 
     def _reader_kernels(self, kv, sel, layer, fidelity=ttnn.MathFidelity.LoFi, defines=()):
         """The row reader and the converter on every reader core. ``fidelity`` is the converter's scale multiply:
@@ -243,9 +274,10 @@ class SparseMla:
                 core_ranges=self.readers,
                 compile_time_args=list(ttnn.TensorAccessorArgs(sel).get_compile_time_args()),
                 named_compile_time_args=named,
-                defines=list(defines),
+                defines=list(defines) + ([("SM_FRAMES", "1")] if self.geometry is not None else []),
                 common_runtime_args=[kv.buffer_address(), sel.buffer_address(), layer],
                 config=_dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_1),
+                **({"compiler_include_paths": [KV_STORE_KERNELS]} if self.geometry is not None else {}),
             ),
             ttnn.KernelDescriptor(
                 kernel_source=KERNEL_DIR + "sm_convert.cpp",
@@ -277,6 +309,10 @@ class SparseMla:
         )
         return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=self._reader_cbs(self.readers))
 
+    def io_extra(self):
+        """Tensors every program with the row reader needs in its io list beside its own."""
+        return [self.frame_tables.tensor] if self.geometry is not None else []
+
     def read_only_program(self, kv, sel, layer: int, cores):
         """The row reader with nothing behind it, on any ``cores``: every chunk's rows are read from DRAM into L1
         and dropped. Chunk c of user u goes to core (u + c) % len(cores). Measures the row read rate."""
@@ -307,7 +343,7 @@ class SparseMla:
         return ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=cbs)
 
     def read_rows(self, kv, sel, out, layer: int):
-        return ttnn.generic_op([kv, sel, out], self.read_rows_program(kv, sel, out, layer))
+        return ttnn.generic_op([kv, sel, out] + self.io_extra(), self.read_rows_program(kv, sel, out, layer))
 
     # ---- attention -------------------------------------------------------------------------------------------
     @property
@@ -321,7 +357,7 @@ class SparseMla:
 
     def attend_program(
         self, kv, sel, q, out, layer: int, fidelity=ttnn.MathFidelity.LoFi, convert_fidelity=ttnn.MathFidelity.LoFi,
-        nop: bool = False, layer_io: LayerIo = None,
+        nop: bool = False, layer_io: LayerIo = None, chip=None,
     ):
         """q:   [1, 1, users * head_groups, q_page_values] BF16 ROW_MAJOR; page (u, g) = the absorbed queries of
                 head group g of user u as DHt [8, 32] tiles (queries_to_pages).
@@ -407,7 +443,8 @@ class SparseMla:
                 ("l_cgroup", layer_io.group_words),
                 ("tbl_layer", 3 + len(self.coords)),
             ]
-        cbs = ([k_cb] if self.k_first else []) + self._reader_cbs(self.readers) + ([] if self.k_first else [k_cb]) + [
+        # (chip: in a mesh program, the chip whose frame tables lie under the readers' buffer)
+        cbs = ([k_cb] if self.k_first else []) + self._reader_cbs(self.readers, chip) + ([] if self.k_first else [k_cb]) + [
             _tiny_cb(att, A_Q, users * cfg.dht),
             _tiny_cb(att, A_MASK, users),
             _tiny_cb(att, A_MS_IN, users * steps),
@@ -475,7 +512,7 @@ class SparseMla:
         return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
 
     def attend(self, kv, sel, q, out, layer: int, **kwargs):
-        return ttnn.generic_op([kv, sel, q, out], self.attend_program(kv, sel, q, out, layer, **kwargs))
+        return ttnn.generic_op([kv, sel, q, out] + self.io_extra(), self.attend_program(kv, sel, q, out, layer, **kwargs))
 
     # ---- host side of the attention tensors -----------------------------------------------------------------------
     def queries_to_pages(self, q_lat: torch.Tensor) -> torch.Tensor:

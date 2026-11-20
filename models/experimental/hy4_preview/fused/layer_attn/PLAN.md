@@ -844,3 +844,22 @@ For the record (lead, 2026-11-20): after the append, the pass-time study's items
 candidates and q_a on 4 cores; row-major query landing with early row read; X4 on two sender processors: item 8
 needs the lead's go before any second fabric-opening core). The frame-table patch for sm_reader.cpp and
 scan_reader.cpp goes behind a switch, default off; sparse_mla's Float32 merges last.
+
+## 18. The frame-table switch of the row reader and of the key reader (fused/kv_store/PATCH.md; mock and host, 2026-11-20)
+The patch's kernel changes are in, each behind a define that is OFF by default (the old lines stay, textually
+unchanged and exactly once, so fused/kv_store's own patch test still applies to the files):
+- `sparse_mla/kernels/sm_reader.cpp`, `SM_FRAMES`: a row's address is `kv_frames::locate(table of the user, layer x
+  slot_bytes, row, 704)`. `SparseMla(cfg, device, frames=True)` (identity tables on today's slot-major store) or
+  `frames=<kv_store Geometry>` with `set_frames(tables)`; `AttnLayer(reader_frames=True)` passes it on; the table
+  tensor (4 KB of L1 under buffer 9 of the reader cores) joins the io lists (`SparseMla.io_extra()`).
+- `indexer_scan/kernels/scan_reader.cpp`, `HY4_SCAN_FRAMES`: block j of a (user, bank) key stream is read at
+  table[j], a packet is cut where consecutive frames are not back to back in the bank and at the end of cb_k.
+  `Scan(..., frames=(layers, rank))` (identity tables on today's slot-major key cache) or `(Geometry, rank)`.
+- `sm_append.cpp` is not patched: the layer's own append (section 17) resolves its address through `locate`.
+Tests: the environment switches HY4_SM_FRAMES=1 / HY4_SCAN_FRAMES=1 turn the frames on in every existing test of the
+two pieces and of the layer (mock: both off and both on compile, logs mk8a_frames_mock_*, mk8a_sframes_mock_*);
+host: `sparse_mla/tests/test_layout_host.py::test_frame_identity_addresses`, the slot arithmetic and `locate` with
+identity tables give the same (bank, offset) for every row sampled of five store shapes. The patched kernels as
+copies ran on one chip in the kv_store piece (bit-equal outputs, PATCH.md section 4). Board proof of the switch
+inside these pieces' own programs: the existing one-chip tests of both pieces with the switch on, bit-equal to the
+runs with it off, then the layer's P2 ladder and the chained full-indexer rung; pending, after the append's rungs.

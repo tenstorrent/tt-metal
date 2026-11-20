@@ -47,7 +47,7 @@ def run_attend(device, cfg, kv, rows, lists, q_lat, layer, fidelity, op=None):
     q = hs.to_dev(op.queries_to_pages(q_lat), device, ttnn.bfloat16)
     out = hs.to_dev(torch.zeros(1, 1, cfg.users * cfg.head_groups, op.out_page_values), device, ttnn.bfloat16)
     if hs.MOCK:
-        ttnn.experimental.prepare_generic_op([kv, sel, q, out], op.attend_program(kv, sel, q, out, layer, fidelity=fidelity))
+        ttnn.experimental.prepare_generic_op([kv, sel, q, out] + op.io_extra(), op.attend_program(kv, sel, q, out, layer, fidelity=fidelity))
         return None
     op.attend(kv, sel, q, out, layer, fidelity=fidelity)
     return op.pages_to_partials(ttnn.to_torch(out))
@@ -141,7 +141,7 @@ def test_count_clamp(device, fidelity):
         sel = hs.to_dev(table[None, None], device, ttnn.uint32)
         out = hs.to_dev(torch.zeros(1, 1, cfg.users * cfg.head_groups, op.out_page_values), device, ttnn.bfloat16)
         if hs.MOCK:
-            ttnn.experimental.prepare_generic_op([kv, sel, q, out], op.attend_program(kv, sel, q, out, layer, fidelity=FIDELITY[fidelity]))
+            ttnn.experimental.prepare_generic_op([kv, sel, q, out] + op.io_extra(), op.attend_program(kv, sel, q, out, layer, fidelity=FIDELITY[fidelity]))
             return
         back = ttnn.to_torch(sel).to(torch.int64).reshape(1 + cfg.users, cfg.topk)[0, : cfg.users] & 0xFFFFFFFF
         assert back.tolist() == (CLAMP_COUNTS if name == "bad" else [min(n, cfg.topk) for n in CLAMP_COUNTS]), back.tolist()

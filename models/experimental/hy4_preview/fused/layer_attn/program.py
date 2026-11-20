@@ -267,6 +267,7 @@ class AttnLayer:
         sink_args=False,
         append=None,
         append_keep=True,
+        reader_frames=False,
     ):
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
@@ -286,6 +287,9 @@ class AttnLayer:
         # "nearest" (PLAN.md section 17). append_keep: the finished BF16 rows stay in the append core's arena.
         assert append in (None, "truncate", "nearest"), append
         self.append, self.append_keep = append, append_keep
+        # reader_frames: sparse_mla's row reader takes its addresses from fused/kv_store's frame tables (identity
+        # tables on today's store) instead of the slot arithmetic
+        self.reader_frames = reader_frames
         self.feeds = {}  # (program, coord) -> [(compute kernel, buffer, tiles it waits for, tiles pushed in every outcome)]
         # virtual: (mesh rows, mesh columns) of partners that do not take part, for ONE chip without a fabric
         # connection: P2 then runs its whole X4 as if they did. Their partials are written into the landings by the
@@ -455,7 +459,7 @@ class AttnLayer:
         [1, 1, 1 + users, topk] per chip: sparse_mla's contract) and the layer's index in the storage's slots.
         keep_out: the attention cores also write their partials to the ``out`` tensor (tests)."""
         if self.sm is None or self.sm.cfg != cfg:
-            self.sm = SparseMla(cfg, self.mesh, k_first=True)
+            self.sm = SparseMla(cfg, self.mesh, k_first=True, frames=True if self.reader_frames else None)
             dram = lambda n, w: ttnn.from_torch(
                 torch.zeros(1, 1, n, w), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
@@ -833,7 +837,7 @@ class AttnLayer:
             arena, A_ATT_FINAL, self.aword(W_QGO), self.at(A_M_QUERY), MERGE, self.aword(W_LOCAL), SENDER,
             self.aword(W_CGROUP), own_group=r, keep_out=self.keep_out,
         )
-        d = sm.attend_program(self.kv, self.sel, self.q, self.out, self.cache_layer, layer_io=lio)
+        d = sm.attend_program(self.kv, self.sel, self.q, self.out, self.cache_layer, layer_io=lio, chip=chip)
         desc.kernels = list(desc.kernels) + list(d.kernels)
         desc.cbs = list(desc.cbs) + list(d.cbs)
         # relays on the landing cores
@@ -843,7 +847,7 @@ class AttnLayer:
             head = [q_need, int(stage == "all" and i in rows), int(stage == "all" and i in cols), i]
             rt[x][y] = head + [att(b, i) for b in range(len(sm.blocks))] + merge_words
         desc.kernels = list(desc.kernels) + [self._dm("attn_relay.cpp", merge_set, rt, b0, ttnn.NOC.NOC_0)]
-        io = [self.kv, self.sel, self.q, self.out]
+        io = [self.kv, self.sel, self.q, self.out] + sm.io_extra()
         if stage != "all":
             return desc, io
 
