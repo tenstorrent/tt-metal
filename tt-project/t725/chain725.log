@@ -1,0 +1,7 @@
+[chain] 2026-11-20 19:39:24 cap.1: submitted job 932
+[chain] 2026-11-20 20:04:54 cap.1: job 932 ended: status failed exit 1
+[chain] 2026-11-20 20:06:03 cap.2: submit refused (try 1): a FastH3 job is already running or queued on blx06 
+[chain] 2026-11-20 20:08:06 cap.2: submit refused (try 2): a FastH3 job is already running or queued on blx06 
+[chain] 2026-11-20 20:10:09 cap.2: submit refused (try 3): a FastH3 job is already running or queued on blx06 
+[chain] 2026-11-20 20:12:30 cap.2: submitted job 941
+[chain] 2026-11-20 20:36:02 cap.2: job 941 ended: status expired exit -

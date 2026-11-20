@@ -11,7 +11,7 @@ $H/bin/fasth3-box-health blx06 >/dev/null 2>&1 || { echo "blx06 box health rc $?
 st=$($SH tt-device-mcp status 12) || { echo "blx06 broker status failed"; exit 75; }
 echo "$st" | sed -n '/^RUNNING/,/^RECENT/p' | grep -q 'fasth3/' && { echo "a FastH3 job is already running or queued on blx06"; exit 75; }
 $H/templates/device-lint.sh g14blx06 --workdir $WD --env $ENVF --timeout 600 \
-  --needs $D2/test_t702_drive.py,$P/python_env/bin/activate,/home/smarton/models/minimax-h3/transformer t725 $CMD \
+  --needs $D/test_t725_drive.py,$P/python_env/bin/activate,/home/smarton/models/minimax-h3/transformer t725 $CMD \
   || { echo "device lint refused (rc $?)"; exit 1; }
 out=$(ttp lock blx06-device -- $SH tt-device-mcp run-bg -w $WD -e $ENVF -t 600 --preemptable "'$CMD'" 2>&1); rc=$?
 echo "$out" | tail -5 | cut -c1-300

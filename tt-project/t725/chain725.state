@@ -1,0 +1,12 @@
+cap.1	pending
+cap.1	job	932
+cap.1	end	932	failed	1
+cap.2	pending
+cap.2	refused
+cap.2	pending
+cap.2	refused
+cap.2	pending
+cap.2	refused
+cap.2	pending
+cap.2	job	941
+cap.2	end	941	expired	-

@@ -1,0 +1,4 @@
+2026-11-20 11:13:17 PST start: blx06 chips 32 boot 7863fa52-8c12-4ffa-9d9d-9cad590529ff
+2026-11-20 12:05:30 PST cap.1: blx06 job 932 (cap) status failed exit 1 complete=no chips_after=32 boot=7863fa52-8c12-4ffa-9d9d-9cad590529ff
+2026-11-20 12:36:38 PST cap.2: blx06 job 941 (cap) status expired exit - complete=no chips_after=32 boot=b71d979f-f278-414b-8abb-4126b2acf658
+2026-11-20 12:36:38 PST cap never completed

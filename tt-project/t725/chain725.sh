@@ -39,7 +39,7 @@ job() { # job <key> <arm>: 0 when the job left its complete marker
 }
 n=$(chips); note "start: blx06 chips $n boot $(boot)"
 [ "$n" = "$CHIPS0" ] || { note "STOP: blx06 shows $n chips before any job of mine"; exit 40; }
-job cap.1 cap || job cap.2 cap || { note "cap never completed"; exit 21; }
+job cap.3 cap || job cap.4 cap || { note "cap never completed"; exit 21; }
 $CHAIN_SSH "bash $D/post725.sh" > $D/post725.log 2>&1; rc=$?
 fetch cmp
 cat $R/cmp/table.txt 2>/dev/null | tee -a $RES
