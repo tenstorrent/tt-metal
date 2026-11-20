@@ -53,6 +53,9 @@ void kernel_main() {
 #if defined(HY4_TIMING) && defined(ROUTER_STAMPS)
     const uint32_t t0 = hy4moe::now();  // (measurement only: this core's cycles from x to its score tile, to its end)
     uint32_t t_scores = t0;
+#ifdef STREAM_STAMPS
+    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(7))[0] = t0;  // (for the reader's stamps: the same clock)
+#endif
 #endif
     ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, released);
     ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, released);

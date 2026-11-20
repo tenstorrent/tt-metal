@@ -452,7 +452,10 @@ class RoutedExperts:
         # "router_stamps" (with HY4_TIMING): every router core's cycles from x to its score tile and to its end.
         # Test only: "no_start" the hub does not send the router cores' start word (their bounded wait runs out);
         # "end_marks" the router cores' reader and compute leave a word when they end (read_end_marks).
-        assert set(probes) <= {"fin_prof", "router_noread", "events", "router_stamps", "no_start", "end_marks"}, probes
+        # "stream_stamps" (with router_stamps, not router_cut2): the router cores' reader leaves its clock when its
+        # last block is pushed and when compute has taken every block (read_stream_steps).
+        assert set(probes) <= {"fin_prof", "router_noread", "events", "router_stamps", "no_start", "end_marks", "stream_stamps"}, probes
+        assert "stream_stamps" not in probes or ("router_stamps" in probes and not router_cut2)
         self.probes = tuple(probes)
         self.bias_correction = bias_correction
         # the router cores cut their 32 experts to each row's 8 best; the hub merges 8 lists instead of scanning 256
@@ -812,6 +815,9 @@ class RoutedExperts:
         if self.router_prefetch:
             r_reader_def.append(("STREAM_EARLY", "1"))
         r_reader_def += r_end + r_cut
+        if "stream_stamps" in self.probes:
+            r_reader_def.append(("STREAM_STAMPS", "1"))
+            w_def.append(("STREAM_STAMPS", "1"))
         c_def = c_def + c_def_end
         if self.router_mm == "matmul":
             r_compute = kernel("router_compute.cpp", r_crs, [CB_X, CB_W, CB_OUT, K_TILES, kc], [], hifi4, c_def)
@@ -1062,6 +1068,18 @@ class RoutedExperts:
         words = ttnn.to_torch(self.sync).reshape(-1, 16).to(torch.int64) & 0xFFFFFFFF
         gx = self.placement.grid[0]
         return [[int(v) for v in words[c.y * gx + c.x, 12:16]] for c in self.r_cores]
+
+    def read_stream_steps(self):
+        """probes "stream_stamps": per router core, cycles after its BRISC saw x to (the last
+        weight block pushed by the reader: negative as a signed number when it was before x; every block taken by
+        the compute kernel)."""
+        words = ttnn.to_torch(self.sync).reshape(-1, 16).to(torch.int64) & 0xFFFFFFFF
+        gx = self.placement.grid[0]
+        signed = lambda v: int(v) - (1 << 32) if int(v) >= 1 << 31 else int(v)
+        return [
+            [signed((words[c.y * gx + c.x, i] - words[c.y * gx + c.x, 7]) & 0xFFFFFFFF) for i in (5, 6)]
+            for c in self.r_cores
+        ]
 
     def read_end_marks(self):
         """probes "end_marks": per router core (the reader's word: 0xE0D0 | blocks issued; compute's: 0xE0D1 | tiles

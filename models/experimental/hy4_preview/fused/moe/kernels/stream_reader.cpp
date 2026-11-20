@@ -154,6 +154,23 @@ void kernel_main() {
         cb_push_back(cb_w, block_tiles);
         trid_to_wait = trid_to_wait == ring_blocks ? 1 : trid_to_wait + 1;
     }
+#if defined(STREAM_STAMPS) && defined(HY4_TIMING)
+    // Measurement only (probe "router_stamps", a router core, data movement side): the core's wall clock when the
+    // last weight block was pushed (sync word 5) and when the compute kernel has taken every block (word 6: the
+    // ring is empty again; a bounded wait). With the BRISC's clock at x (word 7) and its stamp of the score tile
+    // this brackets the compute kernel's phases from outside.
+    {
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(5))[0] =
+            *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+        for (uint32_t spin = 0; spin < HY4_SPIN_LIMIT; ++spin) {
+            if (cb_pages_reservable_at_back(cb_w, ring_blocks * block_tiles)) {
+                break;
+            }
+        }
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(6))[0] =
+            *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+    }
+#endif
 #ifdef STREAM_THEN_CUT
     // (program.py router_cut2: a router core) With the weights in, this RISC has nothing left to do: it cuts the
     // upper half of the rows of this core's score tile for the BRISC (router_writer.cpp ROUTER_CUT2), which gives it
