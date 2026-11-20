@@ -791,3 +791,48 @@ gain): L5 0.9977 / 1.024; 92.8 %; 0.953 | L11 0.9961 / 1.021; 93.5; 0.955 | L17 
 78-layer prefill stack writes for the deep layers are its own (its BFP4 experts, its arithmetic), not HF's, and the
 step read through them drifts further: the attention's gain falls to 0.88 to 0.90 in the last blocks where HF's
 rows gave 0.92 to 0.93.
+
+## 26. The coexistence experiment in L1 (direction (d); plan and note, not run)
+At 6 layers (both weight sets fit in DRAM), one process, in the order of section 24: prefill stack built through
+its adapter in trace mode as fused/kv_store/tests/test_engine.py builds it (`PrefillRunParams(use_trace=True)`,
+`runtime.compile`, eager warm-up) -> our decode weights in DRAM -> `runtime.capture_trace(kv_caches)` -> our L1
+state -> our step compiled and captured -> decode step A against HF -> a prefill pass by replay for another slot
+(`StackPrefill`, a second chunk) WITH our tensors allocated -> the restore -> decode step B against HF -> the
+prefill's rows of that pass against the same pass run before our tensors existed.
+What each outcome means: the replay throws: the enqueue-time check also guards replays, and coexistence needs the
+check's owner; the replay runs and step B is right after the restore: coexistence with no change on either side,
+at the price of the restore per prefill pass; step B is wrong although the restore ran: the replay wrote more of
+ours than section 24 lists (its L1 temporaries on other cores, or DRAM), found by comparing every persistent
+tensor of ours before and after the replay (the words, sync words, go words, semaphores, frame tables, hub tensors
+in L1; a checksum of the weight streams in DRAM).
+The restore as a program of ours (`restore.cpp`, not written): one data-movement kernel on every worker core, no
+NoC traffic, no wait: runtime arguments [n ranges, (L1 address, bytes) ...] to zero (the attention's words, both
+transports' words, the three go-word tensors, the MoE sync words' hand-over half, sparse_mla's 6 global
+semaphores) and [n words, (address, value) ...] to store (the core's 4 MoE constants); the frame tables come back
+from their DRAM twin through the store's own program. One launch on 120 cores x 32 chips: about 10 to 40 us (E)
+against a prefill pass of 0.43 s. Until it exists `Stack.reset()` does the same from the host.
+The note to the lead before it runs: no new fabric path; the prefill replay is the stack's own; the one new thing
+is a replayed program writing L1 the allocator has given to someone else, which is the question.
+
+## 27. The ends: where the 2.96 ms go, and what MiMo does (reading only; no breakdown measured yet)
+Our ends at 78 layers cost 2.96 ms of 44.0 (1.81 ms beside 6 layers). Known parts (PERF.md, traced): embedding
+0.110, head readout 0.284, LM head 0.174, greedy 0.645 ms; the rest is this piece's conversions (the two
+`all_reduce` pairs, one of them over 786 KB of fp32 streams, and about 35 small ops) and whatever a long trace adds.
+A stamp-free breakdown is one job: the trace of [IN], [IN, layers], [IN, layers, OUT without the head], ... as
+prefixes, as section 16 did for the programs.
+MiMo (`/mnt/data/zni/mm/tt-metal/models/experimental/mimo_v2_6_flash/tt/greedy_head.py`, `generator.py`,
+read-only):
+- its greedy head replaces the top-k path (per-chip top-32, two all_gathers, a top-1, untilize / reshape / typecast:
+  about 200 us there) by three small launches: a scan kernel on 32 cores reads the users' logits rows and leaves
+  per core (sort key, index); ONE all_gather of the partials; a merge kernel on one core picks the first strict
+  maximum in (chip, core) order and writes the token row into a persistent `next_tokens` buffer and straight into
+  the decode trace's token input;
+- its decode loop is resident on the device (`decode_steps`): each step's argmax feeds the next step's input,
+  positions advance on the device, the host only enqueues replays (and the step's cos / sin) and reads tokens
+  every few steps.
+For Hy4, in that style (E): the greedy as scan + all_gather + merge (generic_op, about 60 to 100 us instead of 645);
+the head readout as a pre-mix on the root's site with the head's site entry and the final norm as `norm_out`
+(about 35 us instead of 284, and it removes the OUT conversion: x leaves the root by X1 as every layer's does); the
+LM head then needs its input broadcast (X1 does that) and stays a ttnn matmul or becomes a streamed unit. The IN
+side is small already. Order of gain: the readout on the site (it also deletes the 786 KB all_reduce pair), then
+the greedy. Together they would bring the ends from 2.96 ms to roughly 0.6 to 0.9 ms (E).
