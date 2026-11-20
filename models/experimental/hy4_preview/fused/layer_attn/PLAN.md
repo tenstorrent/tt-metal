@@ -1640,6 +1640,23 @@ banks at the same time (E: 3.3 MB at the 200 to 350 GB/s a chip's DRAM gives = 9
 measurements put its work with L1-resident data at about 15 us of the 38). The 32 unicast counts into one gather
 word and the 768 writes of 256 B into the sender core are the other two candidates (E: under 3 us together: 196 KB
 into one core at the 33 KB/us one core takes is 6 us for either form).
+**The fetch, stamped** (`tests/test_p1.py test_site_fetch`: the site's reader and writer built with
+`HY4_IHC_FETCH_STAMPS`, data-movement side only, default text identical; one chip, log `mk8a_site_fetch`), us after
+a core's reader started, min / median / max over a site's 16 cores:
+| | 8 rows | 16 rows, site 0 | 16 rows, site 1 |
+|---|---|---|---|
+| the constants page landed | 1.3 / 3.9 / 6.5 | 1.0 / 4.1 / 9.5 | 4.6 / 9.5 / 10.6 |
+| the core's fn^T and gamma pages landed | 14.0 / 19.4 / 23.0 | 17.0 / 27.2 / 32.0 | 19.0 / 26.0 / 32.2 |
+| the projection's partial seen by the writer | 22.6 / 28.0 / 31.6 | 25.5 / 35.8 / 40.5 | 27.6 / 34.6 / 40.8 |
+| the mix's sum seen | 34.2 / 35.0 / 35.0 | 43.3 / 44.1 / 44.1 | 43.5 / 44.3 / 44.3 |
+| x seen (the norm done) | 37.7 / 37.8 / 38.0 | 46.8 / 46.9 / 47.1 | 47.0 / 47.0 / 47.2 |
+| the shard written to the sender | 38.0 / 38.5 / 39.1 | 47.6 / 48.9 / 49.9 | 48.5 / 49.0 / 49.7 |
+| the broadcast's op ready (site core 0's writer) | 39.5 | 50.3 | |
+So: (a) the fetch BOUNDS the site already at 8 rows: on every core the projection's partial follows the core's own
+pages by 8.6 us (the compute waits for them), and the stage is the last core's pages (23.0) + 8.6 + 7.9 (exchange
+and coefficients, mix, norm, hand-over); (b) at 16 rows the last pages land 9.0 us later on both sites (the same
+pages fetched twice at once) and everything behind keeps its distance; the 24 writes of 256 B a core cost 1.6 us
+more than the one write (x seen -> shard written 2.9 against 1.3). 9 of the 12 us are the doubled fetch.
 What would remove it, with its cost (nothing built; no build before the step's figures, lead):
 1. **The second site reads the first site's L1 copy.** Core k of both sites needs the same pages (the same columns).
    Under the row-block switch the second site's READER (data movement; no compute kernel changes) does not go to
@@ -1665,6 +1682,10 @@ What would remove it, with its cost (nothing built; no build before the step's f
    DRAM forms side by side). Named here because it is larger than the 16-row question; it is the site piece's
    design, not this rung's.
 
+   After the stamps: remedy 3 gives the 16-row step what remedy 1 would at best (the two sites then fetch together
+   what one site fetches today) and takes about 10 us off every 8-row site program if the SrcA copies cost less
+   than the fetch they save; remedy 1 is looked at again after it. The note for remedy 3 is with the lead.
+
 **Wait graph, what P1 at 16 rows adds to section 8:** `root.sender(X1) <- site core 0 of block 0 (its writer's
 bounded wait for 32 counts) <- every site core's writer of BOTH sites <- that core's compute (cb_xn) <- its own
 site's exchange` (each site's own graph, unchanged, on its own semaphores: the two sites wait for nothing of each
@@ -1673,6 +1694,39 @@ other). Everything else is section 8 with larger payloads.
 kernel's text and arguments are the 8-row ones). The writer assembles a row with 164 word copies (2.1 us a row by
 the measured 13 ns a word): 16 rows on ONE owner chip (a block of one conversation) are 34 us behind the compute,
 on a core that ends 9 to 16 us before P1 at 8 rows: to be stamped when blocks are built (item 3).
+
+### 19.16 Blocks: 1 + k rows of one conversation in a pass (2026-11-20; first form, 8 token rows; `tests/test_block.py`)
+19.2's reading, checked against the code as it is now: **nothing has to be built for the first form.** A block is a
+choice of per-row inputs on the full-indexer half as built (21.4), with both readers on frame tables:
+| what a block needs | where it is | state |
+|---|---|---|
+| k + 1 token rows on one conversation's rows and keys | the row's FRAME TABLE: `AttnLayer(reader_frames=True)` + `sm.set_frames`, `set_frames` (latent append), `set_key_frames` (key append), `Scan(frames=...)` + `set_frames`: the block's rows carry the same table (the slot arithmetic, row u <-> slot u, cannot say it) | exists; the four tables are the caller's |
+| the scan's k + 1 chains over the same keys | a scan "user" is a token row: its own query tiles and step page (P1's idx kernel writes them per token row), its own chain of 8 banks; k + 1 rows with one table read the same key blocks independently | exists (the first form: independent chains; one key stream feeding k + 1 scoring cores is the later form, 19.2) |
+| the per-row visible length | `scan.set_contexts` (position + 1 per token row): the scan masks what a row may not see, the merge and the cut are per row | exists |
+| the keys of k + 1 rows of one 32-row block by ONE read and write | `attn_key_write.cpp` groups the pass's rows by block (20.2; proven with 2 rows of a block) | exists |
+| the latent rows of this pass visible to the block's later rows | every chip's append drains before its P1 ends; a row is read only by its owner chip's reader in P2 | exists (section 17) |
+| rows beyond a row's own position invisible to it | the selection: the cut's table holds what the scan saw | exists |
+So item 3 is a TEST, and what it must show is what no test showed yet: rows written by THIS pass's P1 are seen by
+the block's rows that may see them (keys in the scan, latent rows in P2) and by no other; the rows of rejected
+drafts are overwritten by the next pass and invisible meanwhile.
+**The test** (`BlockCase`, on `test_full.py`'s `FullQueryCase`, whose slot arithmetic got a `slot_of` hook): token
+rows 0..3 = one conversation (slot 0) at positions B .. B + 3, rows 4..7 four other conversations at AgentX
+contexts. The block's conversation is short (B = 92 on one chip: everything on chip 0; B = 1,500 on 32 chips: rows
+on chips 0..11, the block's positions on chip 11), so every position a row may see is in its table and what P2
+reads is known exactly. Pass 2 is the pass after ONE accepted draft: positions B + 1 .. B + 4, i.e. the rows of the
+rejected drafts B + 1 .. B + 3 are written again by other token rows with other contents, and the block crosses a
+32-row block of the key store (two groups). Before pass 1 every key row the two passes write, and B + 5 (a draft
+nobody accepts), holds a planted key that outscores every real row for each of the block's queries. Checks beyond
+`FullQueryCase`'s: each block row's tables on all chips hold exactly the positions up to its own; the scan's score
+of every block position up to the row's own is the exact score on the key store as it is AFTER the pass (a planted
+or a stale key scores differently); the key core's groups are the block's rows by 32-row block; on the heads where
+this pass's latent rows carry weight (the row's attention over the chip's rows moves by more than 20 % when they
+replace what the store held), the device's partial is the one of the rows as they are after the pass; after pass
+2, B + 5 still holds its planted key.
+**Limits of the first form** (not built): the block's rows are scanned by k + 1 full chains (cost: each row a row,
+as today; the shared key stream of 19.2 is the remedy when the scan's time matters); one position given to two
+token rows is the caller's error (status 0xDE, 20.2); a block at 16 rows needs the full-indexer layer at 16 rows
+(19.17).
 
 ## 20. The index-key side of the append, one row a user (PLAN ONLY, 2026-11-20; nothing built)
 What serving at 8 rows needs on the 21 full-indexer layers: a decode step's own position must be in the layer's

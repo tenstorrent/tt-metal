@@ -475,13 +475,12 @@ def test_site_fetch(mesh_device):
             for b, site in enumerate(sites):
                 per = [words[c.y * a.grid[0] + c.x] for c in site.cores]
                 for i, name in zip((1, 2, 3, 4, 5, 6, 7), names):
-                    v = [us(int(w[i]) - int(w[0])) for w in per]
+                    # (signed: a core's writer may start before its reader)
+                    v = [((int(w[i]) - int(w[0]) + (1 << 31)) % (1 << 32) - (1 << 31)) * CYCLE_NS / 1e3 for w in per]
                     logger.info(
                         f"HY4_MK8A p1 site fetch, one chip, {rows} rows, site {b} ({len(per)} cores), us after the core's reader "
                         f"started: {name}: min {min(v):.1f} median {statistics.median(v):.1f} max {max(v):.1f}"
                     )
-                start = [us(int(w[0]) - int(per[0][0])) for w in per]
-                logger.info(f"HY4_MK8A p1 site fetch, one chip, {rows} rows, site {b}: its cores' reader starts relative to site 0 core 0's... own first core: {min(start):.1f} to {max(start):.1f} us; against site 0's first core {us(int(per[0][0]) - int(words[A.SITE['origin'][1] * a.grid[0] + A.SITE['origin'][0]][0])):.1f} us")
         ttnn.deallocate(stamps)
         a.release()
 
