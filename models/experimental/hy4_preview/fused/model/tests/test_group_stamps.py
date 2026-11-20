@@ -44,6 +44,17 @@ def test_group_stamps(mesh_device, monkeypatch):
     st, mesh = chain.st, mesh_device
     try:
         chain.set_batch(0)
+        if (
+            not is_mock()
+        ):  # the L1 of the step as it is compiled here: tensors on the board, the programs' largest buffer sets
+            report = st.l1_report(st.layers[-1])
+            logger.info(
+                f"HY4_TP8 stamps L1 on the board ({TC.MLP_SPLIT}, MLP stamp build): tensors {report['tensors']} of {report['core']} B per core; "
+                + "; ".join(
+                    f"{name} chip {coord}: largest buffer set {v[0]} B on core {v[1]}, {report['core'] - report['tensors'] - v[0]} B free"
+                    for (name, coord), v in ((k, v) for k, v in report.items() if isinstance(k, tuple))
+                )
+            )
         programs = st.step_programs()
         label = f"stamps {chain.label} {chain.n} layers"
         root_chip = st.topo.chip(st.topo.root)

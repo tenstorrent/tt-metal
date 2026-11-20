@@ -482,7 +482,7 @@ every buffer dirty, F against exact arithmetic on the BFP4 weights PCC 0.99998 i
 F tp32 PCC 0.999985. Layers 1 to 5, four steps each, in the window (tp8_mlp_layers): x and picks identical in the
 two layouts on 20 of 20 steps; F tp8g4 against F tp32 PCC 0.999982 to 0.999992, gain 0.9965 to 1.0015; against
 exact arithmetic on the BFP4 weights tp32 PCC 0.999984 to 0.999994, tp8g4 0.999983 to 0.999994; against the
-reference PCC 0.9917 to 0.9990 in both. The repeat of the 32-chip correctness jobs on a quiet board was NOT run.
+reference PCC 0.9917 to 0.9990 in both. (The 32-chip correctness jobs repeated on a quiet board: 15.14.)
 Latency of the half, quiet board (tp8_mlp_latency3; traced, 20 replays, one synchronize; recorded picks, zero
 expert weights, custom_mm, arena form for both; us per call with 8 calls per trace / as a trace of its own):
 | union (routed experts per group) | tp32 | tp8g4 | busiest chip MB tp32 -> tp8g4 |
@@ -499,7 +499,7 @@ chip costs about 82 us + 4.6 us a slot of 2.65 MB (the shared expert about 12), 
 slot of 0.66 MB with a tail of 20 to 30 %: the stream is not the bound at tp32, the work per slot is (hand-overs,
 the finishers' multicasts), and tp8g4 has a third of the slots on its busiest chip and no tail to speak of.
 The worst case (all 64 picks in one group: about 82 + 65 x 4.6 = 380 us x to partial by that slope, against 216
-for tp32 at a union of 64) is NOT timed: the case is in the test, the job did not run.
+for tp32 at a union of 64) is timed in 15.14: 496 and 519 us for the half.
 The 6-layer step of fused/model, quiet board (tests/test_ends_fused.py test_step; real weights, "p02" kernels, the
 mixed goldens 31:0,31:1,1022:2,1022:3,1000:4,1000:5,3000:0,3000:1, one step a trace, fused ends, corrected
 reference; logs tp8_step_mix_L6_tp32_b, tp8_step_mix_L6_tp8g4_b):
@@ -515,3 +515,62 @@ reference; logs tp8_step_mix_L6_tp32_b, tp8_step_mix_L6_tp8g4_b):
 the 46.2 ms pass of model/PLAN.md section 51 (E; not measured: the 77 layers are not converted).
 Mock regression (tp8_regress_mock: model/tests/test_mock.py, layer_mlp/tests, moe/tests, ihc_site/tests in one
 process): 383 passed, 89 skipped, 0 failed.
+
+### 15.14 78 layers, both layouts (2026-11-20 19:58 to 21:06 UTC; every job on a quiet board, checked before and after)
+All 77 MoE layers converted to tp8g4 (model/convert.py --split tp8g4: 431,639,814,144 B, 27.9 to 41.0 s a layer;
+`--verify` re-hashed 77 of 77; host only, no device opened; logs tp8_convert_1, tp8_convert_78, tp8_convert_verify).
+Health pair before the jobs clean (tp8_health_1a / 1b). No timeout, no device error, every status empty in every job.
+The step in fused/model's form of record (tests/test_ends_fused.py test_step: one trace with the fused ends, fixed
+order, corrected goldens, latent scale 1.0430, three rounds of 20 replays; tp32 re-measured in the same session):
+| golden (steps a trace) | union mean | tp32 ms (three rounds) | tp8g4 ms (three rounds) | difference | a MoE layer | tokens tp32 / tp8g4 |
+|---|---|---|---|---|---|---|
+| mixed 31:0,31:1,1022:2,1022:3,1000:4,1000:5,3000:0,3000:1 (1) | 48.55 / 48.49 | 46.158 (46.158, 46.182, 46.208) | 43.888 (43.892, 43.888, 43.896) | - 2.270 ms: 173.3 -> 182.3 tokens/s | - 29.5 us | 8 of 8 / 7 of 8 |
+| P3000 (1) | 33.52 | 43.697 (43.711, 43.705, 43.697) | 42.176 (42.207, 42.183, 42.176) | - 1.521 ms: 183.1 -> 189.7 | - 19.8 us | 8 of 8 / 8 of 8 |
+| P31 (2) | 37.71 / 37.58 | 44.364 (44.364, 44.367, 44.378) | 42.555 (42.555, 42.558, 42.573) | - 1.809 ms: 180.3 -> 188.0 | - 23.5 us | 8, 8 of 8 / 7, 7 of 8 |
+Logs tp8_L78_{mix,P3000,P31}_{tp32,tp8g4}(_b). tp32 today equals model/PLAN.md's figures (46.165, 43.691, 44.351).
+6 layers again on the quiet board: 3.572 against 3.442 ms (tp8_L6_mix_*_c). The gain grows with the union.
+Streams after layer 77 / device logits against the goldens (PCC), tp32 then tp8g4: mixed 0.989563 / 0.960607 and
+0.989486 / 0.960192; P3000 0.987511 / 0.994715 and 0.987853 / 0.994743; P31 step 1 0.978819 / 0.948130 and
+0.978107 / 0.947022. 20 single replays bit-equal in all six jobs; the ends' logits against the reference tail on
+the step's own streams 0.999996 or more.
+The token (test_step's ROW FACTS): ONE row, the same in the mixed step and in P31: P31's step-0 row (streams PCC
+0.853 against its golden; model/PLAN.md section 38). Golden token 802, the golden's own margin 1.658 logits. tp32:
+802 at 22.743, 3061 at 22.726: kept by 0.017. tp8g4: 3061 at 22.770, 802 at 22.638: lost by 0.132. The row's picks
+differ between the layouts in 2 of 77 MoE layers (first at layer 6); the other rows' in 4 to 42 layers, all with
+their goldens' tokens (margins 1.5 to 15). Deterministic in both layouts (a run of tp8g4 overlapped by a foreign job
+gave the same bits). In P31's second step that user's row is fed the wrong token and stays off. The row is 1.6
+logits away from the reference's margin in both layouts; which side of zero it falls on is the order of the sums.
+32 rows untraced (tests/test_chain.py accuracy, P31, host tail on the device's streams; tp8_L78_acc_P31_*):
+tp32 31 of 32 (the miss at a golden margin of 0.346), tp8g4 29 of 32 (that row, the step-0 row of the paragraph
+above, and one at a margin of 0.24); HF's token in the device's top 5 on 32 of 32 in both; picks shared with HF 91.96 % against 91.81 %; logits
+PCC min 0.948149 against 0.947022. (tp32's own earlier run of this test, mk11_b78_P31, had 29 of 32 with the three
+rows tp8g4 has today.)
+The board as loaded for the 78-layer step: L1 tensors 412,864 of 1,427,520 B per core in both layouts; the
+programs' largest buffer sets as compiled on the board (Stack.l1_report in tp8_stamps_L6_tp8g4): MLP root site core
+(5, 0) 783,744 B: 230,912 B free; MLP on the other chips 724,352 B on a gate|up core: 290,304 free; P2 729,792:
+284,864 free: the mock's figures. DRAM 15.24 GB a chip against 14.934 GB with tp32; load 132 to 176 s.
+Which group a layer waits for (tests/test_group_stamps.py: ONE untraced step of the mixed goldens, the MLP half's
+hub stamps of all 32 chips after every MoE layer; MLP stamp build, not a latency figure; tp8_stamps_L78_*):
+| x arrived -> partial complete, us, over the 77 MoE layers | tp32 | tp8g4 |
+|---|---|---|
+| the slowest chip of a layer, mean (max) | 219.3 (239) | 184.4 (215) |
+| the median chip of a layer, mean | 185.3 | 165.6 |
+| a group's median chip, mean over the layers, groups 0 to 3 | 186.3, 187.3, 187.1, 186.6 | 159.4, 160.7, 159.7, 171.7 |
+| layers on which the slowest chip is in group 0 / 1 / 2 / 3 | 16 / 26 / 17 / 18 | 14 / 18 / 13 / 32 |
+| busiest group, routed experts, mean (max) | 15.36 (20) | 15.35 (20) |
+The slowest chip is 35 us earlier with tp8g4, which is the step's 29.5 us a layer. The shared expert's group is the
+slowest on 32 of 77 layers and 12 us behind the others on average: its two entries are where the next few us are
+(a per-layer choice of that group, 15.2; not built).
+The owed repeats on the quiet board: the half's latency (tp8_mlp_latency5: tp32 243.3 / 274.7 / 280.6 / 303.1,
+tp8g4 220.5 / 245.1 / 256.7 / 270.8 us at unions 33 / 48 / 53 / 64: section 15.9's table within 1 us), the crafted
+ends (tp8_mlp_crafted2) and layers 1 to 5 in both layouts (tp8_mlp_layers2: 20 of 20 steps with identical x and
+picks, F tp8g4 against F tp32 PCC 0.999982 to 0.999992): the figures of 15.9 to the last digit.
+THE WORST CASE, timed (tp8_mlp_latency5; crafted, zero weights): all 64 picks in one group: tp8g4 496.1 us (the
+root's group) and 519.0 us (the shared expert's group, 65 slots) against tp32 301.6 / 300.6: + 195 to + 218 us for
+that layer; the busy group's chips 408 to 433 us from x to partial, the idle groups' 68 to 70 (87 with the shared
+expert alone). The recorded picks' busiest group never held more than 29 (about 215 us from x to partial by the
+slope, tp32's time at a union of 64); the steps above had at most 20.
+Not covered: a quiet-board repeat of the one-chip cases and the four rungs (they ran inside the foreign-job window;
+the 32-chip jobs that contain them were repeated); 8 rows of 8 different texts at 78 layers (no such goldens);
+idle rows; the full-indexer layers; 16 rows; a serving run (vLLM, AgentX) with this layout; prefill reading the same
+copy (the layout's purpose) is the other owner's side and nothing of it was run here.

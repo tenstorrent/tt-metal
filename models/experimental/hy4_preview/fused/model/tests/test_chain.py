@@ -67,9 +67,10 @@ LATENT_SCALE = float(os.environ["HY4_LATENT_SCALE"]) if os.environ.get("HY4_LATE
 JOB = os.environ.get("HY4_CHAIN_TRACE_JOB", "A")  # A: capture and one replay, then stop; B: the replays and the latency
 # (the dumps of the two RoPE pairings, reference/attention.py rope_pairing, are different models' numbers)
 PAIRING = rope_pairing()
-DUMP = (
+DUMP = os.environ.get("HY4_CHAIN_DUMP") or (
     f"/mnt/data/zni/hy4/logs/mk11_chain{'' if LAYERS == 6 else f'_L{LAYERS}'}_P{PROMPT}_{MOE_FIDELITY}"
-    f"{'' if LATENT_SCALE is None else '_scaled'}{'' if PAIRING == 'half_split' else '_' + PAIRING}.pt"
+    f"{'' if LATENT_SCALE is None else '_scaled'}{'' if PAIRING == 'half_split' else '_' + PAIRING}"
+    f"{'' if MLP_SPLIT == 'tp32' else '_' + MLP_SPLIT}.pt"
 )
 GOLDEN_STEPS = {31: 32, 33: 32, 1000: 6, 1022: 6, 3000: 6, 5118: 6}
 # A MIXED step: the 8 rows from different goldens, "prompt:step" per row (Chain(mix=...)), e.g.
