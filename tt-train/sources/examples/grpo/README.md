@@ -130,6 +130,45 @@ HuggingFace format first, then pass the output directory to `--models`:
 python3 ../convert_ttml_ckpt_to_hf.py <run dir>/checkpoints/grpo_step_100 <out dir>
 ```
 
+### calc-gsm8k with tool calling (Qwen3-1.7B, remote rollouts)
+
+[`calc_gsm8k/calc_gsm8k_grpo.py`](calc_gsm8k/calc_gsm8k_grpo.py) trains with multi-turn rollouts that call a
+calculator tool (see [Multi-turn tool calling](../../../docs/GRPO_TRAINER.md#multi-turn-tool-calling)). It starts
+from a tool-calling SFT checkpoint of `Qwen/Qwen3-1.7B-Base` (40 steps on the same data) and trains on the
+`MU-NLPC/Calc-gsm8k` train split, with a correctness reward (1.0) and a tool-use reward (0.1: the rollout called
+the calculator, no call failed, and no step was computed inline). The model writes each step as
+`<think>…</think>` + `<tool_call>{"name": "calculator", …}</tool_call>`, and the final answer as
+`<answer>N</answer>`.
+
+[`grpo_calc_gsm8k_qwen3_1p7b_remote_sync.yaml`](../../../configs/training_configs/grpo_calc_gsm8k_qwen3_1p7b_remote_sync.yaml):
+8 prompts x 8 rollouts per optimizer step, 300 steps, lr 1e-6, 1,024 tokens for all turns and tool responses,
+up to 16 turns. Rank 0 trains on 2 chips (DDP), rank 1 generates on 2 chips (`split_2_2`):
+
+```bash
+./tt-train/sources/examples/grpo/run_remote_rollout.sh --example calc_gsm8k
+# asynchronous rollouts:
+./tt-train/sources/examples/grpo/run_remote_rollout.sh --example calc_gsm8k \
+    --config tt-train/configs/training_configs/grpo_calc_gsm8k_qwen3_1p7b_remote_async.yaml
+```
+
+[`calc_gsm8k/eval_calc_gsm8k.py`](calc_gsm8k/eval_calc_gsm8k.py) prints the pass@k tables on the Calc-gsm8k
+test split and on all of `reasoning-machines/gsm-hard` (eval only), with 16 samples, T 1.0, the same tool loop,
+on 4 chips. Convert the GRPO checkpoints first:
+
+```bash
+cd tt-train/sources/examples/grpo/calc_gsm8k
+python3 ../convert_ttml_ckpt_to_hf.py <run dir>/checkpoints/grpo_step_300 <out dir>
+python3 eval_calc_gsm8k.py --models Qwen/Qwen3-1.7B-Base=base <sft repo id>=sft <out dir>=grpo300
+```
+
+Reference pass@1 of the same recipe on a GPU (TRL, LoRA r=32, Dr. GRPO loss), 1,319 questions x 16 samples:
+
+| Model | Calc-gsm8k test | gsm-hard |
+|---|---|---|
+| Qwen3-1.7B-Base, tool prompt | 28.3% | 12.1% |
+| Base + SFT (40 steps) | 39.6% | 22.8% |
+| Base + SFT + GRPO (300 steps) | 76.7% | 49.4% |
+
 ---
 
 ## Device Config
