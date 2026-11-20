@@ -53,6 +53,22 @@ def _np(x):
     return x.detach().cpu().numpy() if isinstance(x, torch.Tensor) else np.asarray(x)
 
 
+def _serving_guard(pipeline):
+    """sulphur's audio trace guard, which build_h3_pipeline installs on every build it serves (worker.py:742).
+    Without it the audio trace of the first clip is replayed over what a later clip of another mode or length
+    allocated: fl2v after t2v failed 'video conditioning rows changed' (blx06 job 760) and a second length
+    raised 'audio CCL is not prepared for this decoder/shape' (job 757). FastH3 #704."""
+    import importlib.util
+
+    path = os.environ.get("T702_GUARD", "/home/smarton/fasth3/tt-metal/tt-project/t702/h3_serving_guard.py")
+    spec = importlib.util.spec_from_file_location("h3_serving_guard", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod._h3_guard_audio_trace(pipeline)
+    assert getattr(pipeline._decode_audio, "_h3_guarded", False), "the audio trace guard did not install"
+    print(f"[t702] audio trace guard installed from {path}", flush=True)
+
+
 def _dense_ladder(pipeline):
     """sulphur's h3_dense_ladder (worker.py): a denoise bucket every 2048 rows."""
     ladder, sp, step = getattr(pipeline, "bucket_ladder", None), getattr(pipeline, "sp_factor", None), 2048
@@ -165,6 +181,7 @@ def test_t702_arm(mesh_device):
         vae_output_type="yuv420",
         warmup=False,
     )
+    _serving_guard(pipeline)
     _dense_ladder(pipeline)
     load_s = time.perf_counter() - t
     print(f"[t702] pipeline built in {load_s:.1f}s", flush=True)
@@ -177,7 +194,8 @@ def test_t702_arm(mesh_device):
     done, last_wall, stopped = [], None, None
     try:
         for mode, case, seed, tag, save in plan:
-            need = 300 if not save else 1.5 * (last_wall or 12) + 45
+            # a warm clip with a warm kernel cache takes under 40 s; 300 s here stopped job 756 before fl2v_warm
+            need = (150 if SEEDS else 300) if not save else 1.5 * (last_wall or 12) + 45
             if not _room(need):
                 stopped = f"no room for {tag}: need {need:.0f}s, {END - time.time():.0f}s left"
                 print(f"[t702] {stopped}", flush=True)

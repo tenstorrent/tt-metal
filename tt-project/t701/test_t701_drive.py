@@ -125,6 +125,22 @@ def _digest(obj):
     return h.hexdigest()
 
 
+def _serving_guard(pipeline):
+    """sulphur's audio trace guard, which build_h3_pipeline installs on every build it serves (worker.py:742).
+    Without it the audio trace of the first clip is replayed over what a later clip of another mode or length
+    allocated: fl2v after t2v failed 'video conditioning rows changed' (blx06 job 760) and a second length
+    raised 'audio CCL is not prepared for this decoder/shape' (job 757). FastH3 #704."""
+    import importlib.util
+
+    path = os.environ.get("T701_GUARD", "/home/smarton/fasth3/tt-metal/tt-project/t701/h3_serving_guard.py")
+    spec = importlib.util.spec_from_file_location("h3_serving_guard", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod._h3_guard_audio_trace(pipeline)
+    assert getattr(pipeline._decode_audio, "_h3_guarded", False), "the audio trace guard did not install"
+    print(f"[t701] audio trace guard installed from {path}", flush=True)
+
+
 def _dense_ladder(pipeline):
     """sulphur's h3_dense_ladder (worker.py:785-812): a denoise bucket every 2048 rows."""
     ladder = getattr(pipeline, "bucket_ladder", None)
@@ -220,6 +236,7 @@ def test_t701_eros(mesh_device):
         vae_output_type="yuv420",
         warmup=False,
     )
+    _serving_guard(pipeline)
     _dense_ladder(pipeline)
     _install_stamps(pm, pipeline)
     load_s = time.perf_counter() - t
