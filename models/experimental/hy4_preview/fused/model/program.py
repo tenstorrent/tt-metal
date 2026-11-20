@@ -238,17 +238,20 @@ class Stack:
         """One layer: ``lw`` the attention's projections (projections/layout.py layer_weights, gamma not folded),
         ``sink`` [64], the two norms' weights and site indices (into set_sites' table), the layer's slot in the KV
         storage; the MLP half: the dense FFN or router weight [256, 6144] and bias [256], and the expert streams
-        (default: the prepared files of checkpoint layer ``moe_layer``)."""
+        (default: the prepared files of checkpoint layer ``moe_layer``). ``lw`` / ``sink`` / ``gamma_attn`` None:
+        what the AttnLayer holds already (a test case of fused/layer_attn set it) is this layer's."""
         assert self.table is not None, "set_sites first"
         a = self.a
         # the attention half's own set: groups, sink, gamma (AttnLayer.set_weights would free the layer before's)
-        a.pre = a.query = a.post = None
-        a.set_weights(lw)
-        if not self._first_sink:
-            a.sink = tp.core_buffer(self.mesh, A.MERGE, A.PART)
+        if lw is not None:
+            a.pre = a.query = a.post = None
+            a.set_weights(lw)
+        if sink is not None:
+            if not self._first_sink:
+                a.sink = tp.core_buffer(self.mesh, A.MERGE, A.PART)
+            a.set_sink(sink)
         self._first_sink = False
-        a.set_sink(sink)
-        gamma = self.site.gamma_to_device(gamma_attn)
+        gamma = self.site.gamma_to_device(gamma_attn) if gamma_attn is not None else a.gamma
         # the MLP half
         m = self._mlp(dense)
         self._set_mlp(m, key if moe_layer is None else moe_layer, gamma_mlp, site_mlp, router_weight, router_bias, streams)
