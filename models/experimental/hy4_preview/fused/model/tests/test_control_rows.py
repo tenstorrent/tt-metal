@@ -19,6 +19,12 @@ A variant is "<rows>.<experts>":
                      dense FFN two terms
            2tA-B     bfp4, the routed experts of layers A..B with a SECOND BFP4 term (2tall: every layer)
            shx       bfp4 routed experts, the shared expert and the dense FFN exact
+           f:<format>:A-B   bfp4, the routed experts of layers A..B in <format> (expert_value below): b4s (one term,
+                     block exponents by least squared error), b4+b2, b4+b4, gu2 / dn2 (the second term on gate|up or on
+                     down only), b4+b4top50 (the second term on the half of the intermediate channels that weigh most) ...
+tests/test_control_rows.py::test_expert_formats: one layer at a time, the golden's inputs and picks: every format's MoE
+output against the exact weights' (what a format buys before any free-running control is run), and the host model of
+the BFP rounding against ttnn's own conversion.
 Only the experts a row picks are read from the checkpoint (a slice per expert), so a layer costs seconds.
 HY4_CTL_ROWS: rows of the dump (batch * 8 + user), default all; HY4_CTL_KEEP: rows whose stages are saved in full.
 """
@@ -74,20 +80,118 @@ def store(rows, mode="trunc"):
 
 
 def routed_format(experts, layer):
-    """0 exact, 1 one BFP4 term, 2 two terms: the routed experts of ``layer`` under the variant's experts part."""
+    """The format (expert_value) of the routed experts of ``layer`` under the variant's experts part."""
     if experts == "exact":
-        return 0
+        return "x"
     if experts.startswith("2t"):
         if experts == "2tall":
-            return 2
+            return "b4+b4"
         a, b = (int(v) for v in experts[2:].split("-"))
-        return 2 if a <= layer <= b else 1
-    return 1
+        return "b4+b4" if a <= layer <= b else "b4"
+    if experts.startswith("f:"):
+        _, fmt, span = experts.split(":")
+        a, b = (int(v) for v in span.split("-"))
+        return fmt if a <= layer <= b else "b4"
+    return "b4"
 
 
 def plain_format(experts):
-    """The shared expert and the dense FFN: 0 exact, 2 two BFP4 terms."""
-    return 0 if experts in ("exact", "shx") else 2
+    """The shared expert and the dense FFN: exact, or two BFP4 terms."""
+    return "x" if experts in ("exact", "shx") else "b4+b4"
+
+
+BFP_BITS = {"b2": 2, "b4": 4, "b8": 8}
+
+
+def bfp_term(w, bits, mode="max"):
+    """w [a, b] as ONE block-float term the way the device stores a matrix (tiles of w.T: a shared exponent per 16
+    consecutive values of a row of w.T, sign + (bits - 1) mantissa bits, round to nearest even, the mantissa clamped
+    at its maximum): the host model of tt_metal/impl/data_format/blockfloat_common.cpp convert_u32_to_bfp. mode "max":
+    the block's exponent is its largest value's (ttnn's converter); "sse": of the exponents max - 1, max, max + 1 the
+    one with the least squared error of the block (the same format, another choice at conversion time)."""
+    # (fp32 is exact here: the values are BF16, the steps powers of two, and a value far below its block's step rounds
+    # to zero; test_expert_formats compares with ttnn's conversion value by value)
+    t = w.t().contiguous().float()
+    blocks = t.reshape(-1, 16)
+    mag = blocks.abs()
+    amax = mag.amax(-1, keepdim=True)
+    e = torch.floor(torch.log2(amax.clamp(min=1e-30)))
+    top = float((1 << (bits - 1)) - 1)
+
+    def quant(exp):
+        step = torch.pow(2.0, exp - (bits - 2))
+        return torch.round(mag / step).clamp_(max=top).mul_(step)
+
+    if mode == "max":
+        q = quant(e)
+    else:
+        best = None
+        for d in (-1.0, 0.0, 1.0):
+            cand = quant(e + d)
+            err = (cand - mag).pow_(2).sum(-1, keepdim=True)
+            if best is None:
+                q, best = cand, err
+            else:
+                better = err < best
+                q, best = torch.where(better, cand, q), torch.where(better, err, best)
+    q = torch.where(amax > 0, q, torch.zeros_like(q)) * torch.sign(blocks)
+    return q.reshape(t.shape).t().contiguous()
+
+
+def bfp_sum(w, fmt):
+    """w as a sum of block-float terms, each the rounding of what the terms before left: "b4", "b4s" (s: exponents by
+    least squared error), "b4+b4", "b4+b2", "b4s+b2s", "b8" ..."""
+    q = torch.zeros_like(w)
+    for part in fmt.split("+"):
+        mode = "sse" if part.endswith("s") else "max"
+        q = q + bfp_term(w - q, BFP_BITS[part.rstrip("s")], mode)
+    return q
+
+
+def expert_value(gu, dn, fmt):
+    """(gate_up [4096, 6144], down [6144, 2048]) exact -> the values a format computes with.
+      x                exact
+      b4, b4+b4        ttnn's own conversion (ML.bfp4_round, ML.two_terms_value): what the streams hold today / with a
+                       second term
+      gu2, dn2         the second term on gate|up only, on down only (gub2, dnb2: that second term as BFP2)
+      <sum>            bfp_sum on both matrices (b4s, b4+b2, b4s+b2s, b8, ...)
+      gu=<sum>,dn=<sum>   per matrix
+      <sum>topNN       the terms after the first only on the NN % of the intermediate channels with the largest
+                       |up row| x |down column| (a channel: its gate row, its up row, its down column)
+      <sum>*g          as <sum>, then gate, up and down each multiplied by the scalar that makes its rounding's
+                       projection on the exact matrix 1 (a gain folded into the weights)"""
+    one = lambda w: ML.bfp4_round(w.t().contiguous()).t().contiguous()
+    two = lambda w: ML.two_terms_value(w[None])[0]
+    if fmt == "x":
+        return gu, dn
+    if fmt == "b4":
+        return one(gu), one(dn)
+    if fmt == "b4+b4":
+        return two(gu), two(dn)
+    if fmt == "gu2":
+        return two(gu), one(dn)
+    if fmt == "dn2":
+        return one(gu), two(dn)
+    if fmt in ("gub2", "dnb2"):  # the second term as BFP2, on gate|up only / on down only
+        return bfp_sum(gu, "b4+b2" if fmt == "gub2" else "b4"), bfp_sum(dn, "b4+b2" if fmt == "dnb2" else "b4")
+    if fmt.endswith("*g"):
+        qg, qd = expert_value(gu, dn, fmt[:-2])
+        fit = lambda w, q: q * float((w.double() * q.double()).sum() / (q.double() * q.double()).sum())
+        return torch.cat((fit(gu[:I], qg[:I]), fit(gu[I:], qg[I:])), dim=0), fit(dn, qd)
+    if "top" in fmt:
+        base, share = fmt.split("top")
+        first = base.split("+")[0]
+        g1, d1 = bfp_sum(gu, first), bfp_sum(dn, first)
+        g2, d2 = bfp_sum(gu, base), bfp_sum(dn, base)
+        weight = gu[I:].norm(dim=1) * dn.norm(dim=0)  # [2048]
+        chosen = torch.zeros(I, dtype=torch.bool)
+        chosen[weight.topk(int(I * int(share) / 100)).indices] = True
+        rows = torch.cat((chosen, chosen))
+        return torch.where(rows[:, None], g2, g1), torch.where(chosen[None, :], d2, d1)
+    if fmt.startswith("gu="):
+        f_gu, f_dn = (part.split("=")[1] for part in fmt.split(","))
+        return bfp_sum(gu, f_gu), bfp_sum(dn, f_dn)
+    return bfp_sum(gu, fmt), bfp_sum(dn, fmt)
 
 
 class Experts:
@@ -110,7 +214,7 @@ class Experts:
         self.cache = {}
 
     def _exact(self, e):
-        if (e, 0) not in self.cache:
+        if (e, "x") not in self.cache:
             if e < E:
                 gu, dn = (f.get_slice(n)[e : e + 1][0].float() for f, n in zip(self.files, self.names))
             else:
@@ -118,19 +222,13 @@ class Experts:
 
                 g, u, d = [safetensors.safe_open(p, framework="pt").get_tensor(n).float() for p, n in zip(self.shared_files, self.shared_names)]
                 gu, dn = torch.cat((g, u), dim=0), d
-            self.cache[(e, 0)] = (gu, dn)
-        return self.cache[(e, 0)]
+            self.cache[(e, "x")] = (gu, dn)
+        return self.cache[(e, "x")]
 
     def get(self, e, fmt):
-        """(gate_up [4096, 6144], down [6144, 2048]) of expert e (256: the shared) as format fmt, fp32."""
+        """(gate_up [4096, 6144], down [6144, 2048]) of expert e (256: the shared) as format fmt (expert_value), fp32."""
         if (e, fmt) not in self.cache:
-            gu, dn = self._exact(e)
-            if fmt == 1:
-                one = lambda w: ML.bfp4_round(w.t().contiguous()).t().contiguous()
-                self.cache[(e, 1)] = (one(gu), one(dn))
-            elif fmt == 2:
-                two = lambda w: ML.two_terms_value(w[None])[0]
-                self.cache[(e, 2)] = (two(gu), two(dn))
+            self.cache[(e, fmt)] = expert_value(*self._exact(e), fmt)
         return self.cache[(e, fmt)]
 
     def moe(self, x, ids, w, routed, plain):
@@ -235,7 +333,7 @@ def test_control_rows():
                 experts = name.split(".")[1]
                 st_ = stage[name]
                 if layer == 0:
-                    f_mlp, _ = w.ffn(st_["mlp_in"], rounded=plain_format(experts) == 2)
+                    f_mlp, _ = w.ffn(st_["mlp_in"], rounded=plain_format(experts) != "x")
                 else:
                     f_mlp = w.moe(st_["mlp_in"], st_["ids"], st_["weights"], routed_format(experts, layer), plain_format(experts))
                 st_["mlp_out"] = f_mlp
@@ -314,3 +412,102 @@ def test_control_rows():
     path = DUMP[:-3] + f"_ctlrows{TAG}.pt"
     torch.save(keep, path)
     logger.info(f"HY4_MK11 ctlrows P{PROMPT}: metrics of {n} rows x {len(VARIANTS)} variants, the stages of rows {keep_rows} and the logits saved to {path}")
+
+
+FORMATS = os.environ.get(
+    "HY4_FMT_FORMATS",
+    "b4,b4s,b4*g,b4s*g,gu=b4s,dn=b4,gu=b4,dn=b4s,gu2,dn2,b4+b2,b4s+b2s,gu=b4+b2,dn=b4,gu=b4,dn=b4+b2,b4+b4top50,b4+b4top25,b4+b2top50,b4+b4,b8",
+)
+
+
+def split_formats(text):
+    """A comma list of formats, where a per-matrix format "gu=..,dn=.." holds a comma itself."""
+    out, parts = [], text.split(",")
+    while parts:
+        part = parts.pop(0)
+        out.append(part + "," + parts.pop(0) if part.startswith("gu=") else part)
+    return out
+
+
+def test_expert_formats():
+    """Host only. Per layer of HY4_FMT_LAYERS, on the golden's own MLP inputs and picks of HY4_FMT_ROWS decode steps:
+    the routed experts' summed output under every format of HY4_FMT_FORMATS against the exact weights' (pcc, gain, the
+    squared error relative to one BFP4 term's), and each matrix's own rounding error and gain. First: the host model of
+    the rounding against ttnn's conversion on one expert."""
+    torch.set_num_threads(int(os.environ.get("HY4_CTL_THREADS", "8")))
+    g = hf_harness.find_decode_golden(LAYERS, PROMPT)
+    layers = [int(v) for v in os.environ.get("HY4_FMT_LAYERS", "10,30,45,55,65,72").split(",")]
+    steps = g["layers"][1]["mlp_in"].shape[0]
+    rows = [int(v) for v in os.environ.get("HY4_FMT_ROWS", ",".join(str(v) for v in range(min(steps, 12)))).split(",")]
+    formats = split_formats(FORMATS)
+    table = {}
+    for n, layer in enumerate(layers):
+        w = Experts(layer)
+        x = g["layers"][layer]["mlp_in"][rows].float()
+        hf_ids = g["layers"][layer]["router_indices"][rows]
+        _, ids, weights = ML.route_golden(x, w.router_w, w.router_b)
+        union = sorted(set(ids.flatten().tolist()))
+        if n == 0:
+            gu, dn = w._exact(union[0])
+            for name, mine, theirs in (
+                ("gate|up b4", bfp_term(gu, 4), ML.bfp4_round(gu.t().contiguous()).t()), ("down b4", bfp_term(dn, 4), ML.bfp4_round(dn.t().contiguous()).t()),
+                ("gate|up b4+b4", bfp_sum(gu, "b4+b4"), ML.two_terms_value(gu[None])[0]),
+            ):
+                logger.info(
+                    f"HY4_MK11 formats: the host model of the rounding against ttnn's conversion, layer {layer} expert {union[0]}, {name}: "
+                    f"values that differ {int((mine != theirs).sum())} of {mine.numel()}, max abs {float((mine - theirs).abs().max()):.3e}"
+                )
+        for e in union:
+            w._exact(e)
+
+        def routed(fmt):
+            with ThreadPoolExecutor(8) as pool:
+                list(pool.map(lambda e: w.get(e, fmt), union))
+            out = torch.zeros(x.shape[0], HIDDEN, dtype=torch.float64)
+            for e in union:
+                gu, dn = w.get(e, fmt)
+                sel = (ids == e).any(dim=-1).nonzero().flatten()
+                we = (weights * (ids == e))[sel].sum(dim=-1, keepdim=True).float()
+                pre = x[sel] @ gu.T
+                out[sel] += ((ML.swiglu(pre[:, :I], pre[:, I:], 10.0) * we) @ dn.T).double()
+            for e in union:
+                if fmt != "x":
+                    del w.cache[(e, fmt)]
+            return out
+
+        exact = routed("x")
+        base = None
+        stats = {}
+        for fmt in formats:
+            # the matrices' own error, over the union: |q - w|^2 / |w|^2 and the projection of q on w
+            num = {"gu": 0.0, "dn": 0.0}
+            den = {"gu": 0.0, "dn": 0.0}
+            dot = {"gu": 0.0, "dn": 0.0}
+            for e in union[:8]:
+                (gu, dn), (qg, qd) = w._exact(e), w.get(e, fmt)
+                for key, a, q in (("gu", gu, qg), ("dn", dn, qd)):
+                    num[key] += float((q - a).double().pow(2).sum())
+                    den[key] += float(a.double().pow(2).sum())
+                    dot[key] += float((q.double() * a.double()).sum())
+            out = routed(fmt)
+            err = float((out - exact).pow(2).sum() / exact.pow(2).sum())
+            base = err if base is None else base
+            rows_pcc = [pcc(exact[r], out[r]) for r in range(len(rows))]
+            stats[fmt] = {
+                "pcc": pcc(exact, out), "pcc_min": min(rows_pcc), "gain": gain(exact, out), "err": err, "rel": err / base,
+                "w_err": {k: num[k] / den[k] for k in num}, "w_gain": {k: dot[k] / den[k] for k in num},
+            }
+            logger.info(
+                f"HY4_MK11 formats P{PROMPT} layer {layer}, {len(rows)} rows, {len(union)} experts (the router on the golden's x: the golden's "
+                f"8 on {sum(set(ids[r].tolist()) == set(hf_ids[r].tolist()) for r in range(len(rows)))} rows), routed output vs exact weights "
+                f"[{fmt}]: pcc {stats[fmt]['pcc']:.5f} (row min {min(rows_pcc):.5f}) gain {stats[fmt]['gain']:.4f}, squared error "
+                f"{err:.3e} = {err / base:.3f} of one BFP4 term's; the matrices' own: gate|up error {num['gu'] / den['gu']:.3e} gain "
+                f"{dot['gu'] / den['gu']:.4f}, down error {num['dn'] / den['dn']:.3e} gain {dot['dn'] / den['dn']:.4f}"
+            )
+        table[layer] = stats
+        del w
+    logger.info(
+        f"HY4_MK11 formats P{PROMPT} TABLE (squared error of the routed output relative to one BFP4 term's, layers {layers}): "
+        + "; ".join(f"{fmt}: " + " ".join(f"{table[layer][fmt]['rel']:.3f}" for layer in layers) for fmt in formats)
+    )
+    torch.save(table, DUMP[:-3] + "_formats.pt")
