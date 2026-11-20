@@ -368,6 +368,14 @@ def test_pool_mix(mesh_device, monkeypatch):
             logits = b.lm_head(b.hc_head(ends.streams_from_pages(b.plan, pages, b.mask)))
             return pages, logits, b.lm_head.greedy(logits)
 
+        ends_seen = {"steps": 0, "off": []}
+        tail_cache = []
+
+        def tail_reference():
+            if not tail_cache:
+                tail_cache.append(TC.head_reference())
+            return tail_cache[0]
+
         def check(results, what, reference=None, same=()):
             """Every row against its own golden's step; rows ``same`` also against ``reference`` (an earlier check)."""
             ttnn.synchronize_device(mesh)
@@ -376,6 +384,14 @@ def test_pool_mix(mesh_device, monkeypatch):
             got = ttnn.to_torch(ttnn.get_device_tensors(ids)[0]).flatten()[:USERS].long()
             dev = b.lm_head.to_torch(logits)
             status = st.status()
+            # (PLAN.md section 42: the ttnn ends hand the LM head a wrong chunk of the hidden state on one mesh row in 1
+            # to 16 % of steps; such a step is counted and named here, not averaged into the figures)
+            tail = TC.host_logits(*tail_reference(), streams)[1]
+            off = ends.off_shards(dev, tail)
+            ends_seen["steps"] += 1
+            if off:
+                ends_seen["off"].append((what, off))
+                logger.warning(f"HY4_MK11 {label} {what}: ENDS OFF on this step: chips' shards of the vocabulary that leave the reference tail on the step's own streams {off}")
             per_row = []
             for u, c in enumerate(rows):
                 gl, want = c.g["logits"][c.step].float(), int(c.g["cached_logits_argmax"][c.step])
@@ -554,6 +570,7 @@ def test_pool_mix(mesh_device, monkeypatch):
             logger.info(f"HY4_MK11 {label} SPREAD: OFF replays per way {[(m, len(v[0])) for m, v in summary.items()]} of {REPEATS} each; kept {len(keep['off'])} with the replay before each; status {status}")
             assert not status
         if STAGE < 2:
+            logger.info(f"HY4_MK11 {label} ENDS: steps read through the device's ends {ends_seen['steps']}, off {len(ends_seen['off'])}: {ends_seen['off']}")
             for which, v in st.canary_summary().items():
                 assert v["found"] == 0 and v["timeouts"] == 0, f"canary {which}: {v}"
             return
@@ -631,6 +648,7 @@ def test_pool_mix(mesh_device, monkeypatch):
                 f"after it {ms:.3f} ms"
             )
         rep("after the rounds")
+        logger.info(f"HY4_MK11 {label} ENDS: steps read through the device's ends {ends_seen['steps']}, off {len(ends_seen['off'])}: {ends_seen['off']}")
         canary = st.canary_summary()
         logger.info(
             f"HY4_MK11 {label} REQUESTS: decode replay before any request {ms_a:.3f} ms; per request (key, tokens, frames, evicted, "

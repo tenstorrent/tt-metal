@@ -157,6 +157,9 @@ def test_step(mesh_device):
                 gl, want = g["logits"][jk].float(), g["cached_logits_argmax"][jk]
                 gold = g["layers"][chain.n - 1]["streams_out"][jk].float()
                 _, ref_logits = host_logits(head, lm, streams)
+                off = ends.off_shards(dev_logits, ref_logits)
+                if off:  # (PLAN.md section 42)
+                    logger.warning(f"HY4_MK11 {label} {what} step {k + 1}: ENDS OFF: chips' shards of the vocabulary that leave the reference tail on the step's own streams {off}")
                 fed = "HF's tokens" if k == 0 else f"the device's tokens of step 1 ({int((out[0] == g['cached_logits_argmax'][J]).sum())} of 8 are HF's)"
                 logger.info(
                     f"HY4_MK11 {label} {what} step {k + 1} (fed {fed}): streams after the last layer vs HF pcc={pcc(gold, streams):.6f}; "

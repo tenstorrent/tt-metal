@@ -80,3 +80,20 @@ def streams_from_pages(plan, pages, mask):
             streams.append(ttnn.reshape(s, [1, 1, ROWS, width]))
     out = ttnn.concat(streams, dim=3)  # j-major, then the chip's hidden slice
     return ttnn.to_layout(out, ttnn.TILE_LAYOUT)
+
+
+def off_shards(device_logits: torch.Tensor, tail_logits: torch.Tensor, chips: int = 32, floor: float = 0.999):
+    """The detector of PLAN.md section 42. device_logits [T, vocab] as the ttnn ends gave them, tail_logits the
+    reference tail (host) on the SAME step's streams. Returns [(chip, min pcc over the rows)] of the chips whose
+    shard of the vocabulary (vocab / chips consecutive ids) leaves the tail below ``floor``: empty on a step whose
+    ends were right; one mesh row of four chips at 0.96 to 0.99 when a ring collective of the ends handed the LM
+    head a wrong chunk of the hidden state."""
+    shard = device_logits.shape[1] // chips
+    out = []
+    for c in range(chips):
+        a, b = device_logits[:, c * shard : (c + 1) * shard].double(), tail_logits[:, c * shard : (c + 1) * shard].double()
+        a, b = a - a.mean(-1, keepdim=True), b - b.mean(-1, keepdim=True)
+        pcc = (a * b).sum(-1) / (a.norm(dim=-1) * b.norm(dim=-1)).clamp(min=1e-30)
+        if float(pcc.min()) < floor:
+            out.append((c, round(float(pcc.min()), 4)))
+    return out

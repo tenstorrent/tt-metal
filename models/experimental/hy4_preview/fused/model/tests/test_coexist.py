@@ -616,6 +616,13 @@ def test_coexist_trace(mesh_device, monkeypatch):
                 streams = ihc_layout.pages_to_streams(ttnn.to_torch(ttnn.get_device_tensors(pages)[0]).float()[0, 0])
                 got = ttnn.to_torch(ttnn.get_device_tensors(ids)[0]).flatten()[:8].long()
                 dev_logits = b.lm_head.to_torch(logits)
+                # (PLAN.md section 42: a step whose ttnn ends were off is named, not averaged in)
+                off = ends.off_shards(dev_logits, TC.host_logits(head, lm, streams)[1])
+                b.ends_seen = getattr(b, "ends_seen", [0, []])
+                b.ends_seen[0] += 1
+                if off:
+                    b.ends_seen[1].append((what, off))
+                    logger.warning(f"HY4_MK11 {label} {what}: ENDS OFF on this step: chips' shards of the vocabulary that leave the reference tail on the step's own streams {off}")
             else:
                 streams = st.read_streams()
                 _, dev_logits = TC.host_logits(head, lm, streams)
@@ -817,6 +824,8 @@ def test_coexist_trace(mesh_device, monkeypatch):
                    f"{1e3 * (pair_ms - alone_ms):.0f} us" if with_ends else "")
                 + "; the host restore (Stack.restore) measured 25 to 36 ms"
             )
+        if getattr(b, "ends_seen", None):
+            logger.info(f"HY4_MK11 {label} ENDS: steps read through the device's ends {b.ends_seen[0]}, off {len(b.ends_seen[1])}: {b.ends_seen[1]}")
         after = storage(mesh, b.bridge)
         if POOL:
             b.base, after = {"kvpe": b.base["bench"]}, {"kvpe": after["kvpe"]}
