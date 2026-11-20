@@ -1278,6 +1278,18 @@ real path untraced at 6 layers with the host's queries from the device's x (sele
 the chips' own survivors and against HF's picks), then the trace with the golden's queries, then the pool with the
 index tables (Scan(frames=...), the store's index pool).
 
+Addendum (07:25 UTC, from indexer_scan.py): what "one Scan for all full layers" touches. A Scan holds one set of
+per-step inputs: `qt` (the query matrix), `sel` (the head-sum selectors) and `step` (one page per row: context
+length, score centre, multipliers), all DRAM tensors written by set_query / set_contexts, with `_step` as the host's
+shadow; their addresses and the layer's slot step (`geometry.slot_bytes(rank)`) are runtime arguments of the key
+reader. Several full layers in ONE trace need a query per layer, so the Stack keeps, per full layer, its own three
+DRAM tensors and the rank, and puts them on the Scan (scan.qt, scan.sel, scan.step, scan._step, scan.rank;
+scan._descriptor = None) before it builds that layer's scan program: the same move as LayerState.sel for the
+selection table, from outside, no change in the piece (a `layer_state() / use()` on Scan as MlpLayer has would be
+the clean form: its owner's). The survivor, the cut words and the cut's table are one each for all layers (a full
+layer's cut rewrites the table the shared layers behind it read). Per full layer the step gains three programs
+between P1 and P2: scan, merge, cut; LayerState gains `full` (the layer's scan inputs or None). Not built.
+
 ## 35. The corrected reference: goldens, the device at 6 layers (2026-11-20 06:47 to 07:19 UTC)
 
 The reference-health probes found HF's hy_v4 here pairing the roped dims half-split where the checkpoint is
