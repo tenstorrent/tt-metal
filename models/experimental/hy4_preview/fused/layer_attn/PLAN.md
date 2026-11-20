@@ -614,6 +614,46 @@ trace of its own. From the second step on the 4 landed heads' queries are 5e3 in
 is off by its BF16 step (1.5e3): the arena constraint of section 4 with 30 chips absent, not a property of the
 32-chip program.
 
+Measured, rung 3 (32 chips; log mk8a_full_galaxy; P2 solo health and the 32-chip collective test after it clean):
+the guard passed on all 32 tables before P2 (merge flags 0, site idle; a later round counted again on 59 of 256
+user cores); 0 tables differ from the host's cut of the chips' own survivors, 2,048 picks per user, 40 to 84 rows
+per chip and user; partials O pcc >= 0.99951, ctx against the float64 merge of the device partials gain 0.9940,
+post gain 0.9998 to 1.0003, F bit-equal to the two-stage sum, words at rest, every head's landed query at the first
+step's magnitude; the same after the back-to-back step and after the five programs as one trace.
+
+Measured, rung 4, latency (32 chips, 8 rows at the AgentX contexts; log mk8a_full_latency; traced, a replay ends
+when the slowest chip has; no stamped build of the scan exists, so there is no per-chip split of it here):
+| | us per call, 8 per trace | as a trace of its own |
+|---|---|---|
+| the whole half: P1, scan, merge, cut, P2 | 389.4 | 416.2 |
+| P1 and P2 alone, same rows (40 to 84 per chip and user) | 272.9 | 301.0 |
+| scan, 8 users | 56.0 | 62.7 |
+| merge (hub form, rounds of 6 + 5 + 5 bits) | 61.8 | 70.3 |
+| cut | 5.0 | 32.1 |
+The selection costs 116.5 us per full-indexer layer (the parts sum to 122.8; 6 us overlap between chips), not the
+156 estimated: the cut inside a trace is 5 us, not 45. The scan one user at a time (the others see no row), us per
+call with 8 per trace against the user's visible rows per chip:
+| context | 45,609 | 71,284 | 92,682 | 115,666 | 144,011 | 175,480 | 215,110 | 535,958 |
+|---|---|---|---|---|---|---|---|---|
+| visible rows | 1,536 | 2,304 | 2,944 | 3,712 | 4,608 | 5,504 | 6,784 | 16,768 |
+| scan us | 24.8 | 28.0 | 27.6 | 28.8 | 29.9 | 30.9 | 32.5 | 50.5 |
+So the scan is about 23 us + 1.7 us per 1,000 visible rows of its longest user, and the 535,958 context alone sets
+the 8-user figure (56.0): without that user the scan would be about 33 us.
+Tokens/s: 389.4 us = 263 tokens/s for 8 rows if all 78 layers were this half alone. With the MLP half's 276 us a
+full-indexer layer is 665 us and a shared-indexer layer 549 us; with 21 full layers of 78 the average layer is 580 us
+= 177 tokens/s for 8 rows (the model piece's own per-layer figures are in fused/model/PLAN.md).
+
+What the fused form would save (E, not built; lead decides). Today the table exists 122 us after P1 has ended on the
+slowest chip. The scan needs only the index query, which in the fused form lands with Xa, about 82 us into P1; the
+rest of P1 (query hub, query units, X3: 43 us) and P2's query assembly do not depend on the selection. Run beside
+them, the scan hides 40 to 45 of its 56 us; three program launches go (10 to 15 us); the cut's 5 us stay. About
+50 to 60 us per full-indexer layer, 1.1 to 1.3 ms per 78-layer pass (2.5 to 3 % of a 45 ms pass). It needs 64 scan
+cores that are idle in the second half of P1 (67 of the 120 cores are, but not the ones the scan's placement was
+measured on) and the index-query path in P1 (pre units, Xa tiles, the scan's input assembly: about +3 KB per chip on
+Xa). The merge's 62 us is the larger item and is not touched by fusing: one fabric round is about 20 us, and round 0
+could be replaced by counts the scan cores take while they score, at thresholds around the previous step's cut
+(merges' own note; needs the scan's compute kernel).
+
 The count row and the rows' reader (lead, 2026-11-20). Row 0 of the selection table is read from DRAM by four
 data-movement kernels of sparse_mla, each at its own start (sm_reader; sm_mcast, sm_krecv and sm_attn_io through
 `sm::read_counts`), and the attention compute kernel takes sm_attn_io's copy, two counts of 16 bits per word. All
