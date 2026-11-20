@@ -160,16 +160,20 @@ def test_handover(mesh_device, rung):
             wrong = int((got != want).sum())
             seen = [int(land[(A_COUNT + 64 * k) // 4]) for k in range(3)]
             sender_status = [int(land[(A_COUNT + 64 * k) // 4 + 12]) for k in range(3)]
+            # the sender's own count of the hand-overs it closed, per op (word 3 of the op's hand-over words)
+            closed = [int(sender[A_WORDS // 4 + W_TABLE + 4 * k + 3]) for k in range(3)]
+            asked = [sum(1 for h in HANDOVERS if h[0] == k) for k in range(3)]
             ok = wrong == 0 and seen == counts and words[W_READY] == 0 and words[W_SERVED] == 0 and words[W_STATUS] == 0
-            ok = ok and not any(sender_status)
+            ok = ok and not any(sender_status) and closed == asked
             logger.info(
                 f"HY4_MK8A handover {rung} round {round_} chip {coord}: landing words wrong {wrong} of {want.numel()}, "
                 f"arrivals {seen} (wanted {counts}), ready {words[W_READY]:#x}, served {words[W_SERVED]:#x}, "
-                f"status {words[W_STATUS]:#x}, sender status {[hex(v) for v in sender_status]}"
+                f"status {words[W_STATUS]:#x}, sender status {[hex(v) for v in sender_status]}, hand-overs the sender "
+                f"closed per op {closed} (asked {asked})"
             )
             if not ok:
                 first = [(i, hex(int(a)), hex(int(b))) for i, (a, b) in enumerate(zip(got.tolist(), want.tolist())) if a != b][:6]
-                bad.append((coord, wrong, seen, words[:3], first))
+                bad.append((coord, wrong, seen, words[:3], closed, first))
         assert not bad, f"{rung} round {round_}: {bad}"
 
 
@@ -203,5 +207,6 @@ def test_parse(mesh_device, rung):
         )
         if not same:
             wrong.append((coord, [(i, hex(a), hex(b)) for i, (a, b) in enumerate(zip(page, want)) if a != b][:8]))
-        assert words[W_SERVED] == 0, f"{rung} chip {coord}: a parse-only sender served something: {words}"
+        closed = [int(sender[A_WORDS // 4 + W_TABLE + 4 * k + 3]) for k in range(3)]
+        assert words[W_SERVED] == 0 and closed == [0, 0, 0], f"{rung} chip {coord}: a parse-only sender served something: {words} {closed}"
     assert not wrong, f"{rung}: the sender parsed its table differently: {wrong}"

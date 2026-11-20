@@ -81,7 +81,9 @@ constexpr uint32_t OP_NO_OWN_SLOT = 1u << 8;
 //     word 4 k        1 << 31 | the payload bytes of this hand-over (0 .. the op's bytes)
 //     word 4 k + 1    a byte offset added to the op's landing slot for this hand-over
 //     word 4 k + 2    a byte offset added to the op's staging address for this hand-over
-//     (word 4 k + 3 is not read)
+//     word 4 k + 3    NOT the hander's: the sender adds 1 to it for every hand-over of the op it has closed (a
+//                     count for tests: with the ready and served words at zero it shows that every hand-over was
+//                     taken exactly once)
 // A first word without bit 31 means the op's own bytes, slot and staging. A hand-over of 0 bytes sends nothing, copies
 // nothing and counts no arrival anywhere: it only ends that hand-over of the op (a payload none of whose rows is
 // live). After every hand-over the sender takes the op's ready bit off the ready word itself, then adds the
@@ -333,6 +335,8 @@ void kernel_main() {
                 if (--left[k] == 0) {
                     pending &= ~(1u << k);
                 }
+                volatile tt_l1_ptr uint32_t* words = hy4_collective::word(handover_table + 16 * k);
+                words[3] = words[3] + 1;
             } else {
                 served_bits += 1u << (2 * k + parity);
                 pending &= ~(1u << k);

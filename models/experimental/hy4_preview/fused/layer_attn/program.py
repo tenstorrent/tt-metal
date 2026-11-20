@@ -394,7 +394,7 @@ class AttnLayer:
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
         holds what each chip's page must be. The other kernels run into their bounded waits."""
-        self.parse_only, self.parsed = parse_only, {}
+        self.parse_only, self.parsed, self.hand_overs = parse_only, {}, {}
         # watch_x3 (with timing, and ONLY when P1 runs alone): a measurement kernel on the landing cores of X3 stamps
         # the last arrival and takes the arrival counts, which are P2's relays' to take when P2 follows
         self.watch_x3 = watch_x3
@@ -1148,6 +1148,7 @@ class AttnLayer:
         if sender.ops:  # (the root alone has nothing to send)
             sender.finish(desc)
             self.parsed[("p2", coord)] = sender.parsed
+            self.hand_overs[coord] = list(sender.op_handovers)  # per op: how often it is handed over in a pass
         return desc, io
 
     def p2(self, stage="all", layer=None):

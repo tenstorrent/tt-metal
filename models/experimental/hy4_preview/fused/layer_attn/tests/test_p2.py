@@ -183,6 +183,16 @@ def check_p2(case, stage, label):
     topo = a.topo
     failed = []
     status = a.status()
+    if case.n_rows != L.ROWS and stage == "all":
+        # the sender's own count of the hand-overs it closed, per op (word 3 of an op's hand-over words), against
+        # what the program asks of it: with the ready word at rest, every hand-over was taken exactly once
+        words = a.read_words()
+        sender = A.SENDER[1] * a.grid[0] + A.SENDER[0]
+        for coord, asked in a.hand_overs.items():
+            closed = [int(words[coord][sender][A.W_HAND + 4 * k + 3]) for k in range(len(asked))]
+            if closed != asked:
+                failed.append(f"chip {coord}: the sender closed {closed} hand-overs per op, asked {asked}")
+        logger.info(f"HY4_MK8A {label}: hand-overs closed per op as asked on {len(a.hand_overs)} chips: {sorted(set(map(tuple, a.hand_overs.values())))}")
     if stage != "all":  # nobody takes the partials' counts: one per merge core, 8 per other head group on the sender
         # (16 rows: byte p of a count word counts the live rows of sub-pass p)
         subs = [(case.mask >> (8 * p)) & 0xFF for p in range(case.n_rows // 8)]
@@ -443,6 +453,39 @@ def test_rung16(mesh_device, rung, mask):
             return
         ttnn.synchronize_device(mesh_device)
         check_p2(case, stage, f"p2 16 rows {rung} mask {mask}{step}")
+
+
+@galaxy
+@pytest.mark.parametrize("rung", ["solo", "solo_x4"])
+def test_chain2(mesh_device, rung):
+    """The second chain of a merge core's launch against the same chain run alone: with every row live a merge core
+    runs the chain of row i and then the chain of row 8 + i; with only rows 8..15 live it runs the latter alone. ctx
+    of rows 8..15 (and the post partial's rows 8..15, which depend on nothing else) must be the same bit for bit:
+    anything the first chain's normalising merge left in the merge kernel would show here."""
+    chips, stage = RUNGS[rung]
+    kw = dict(virtual=(list(range(1, 8)), [1, 2, 3])) if rung == "solo_x4" else {}
+    case = Case2(mesh_device, chips=chips, rows=16, mask=0xFFFF, sink_args=True, **kw)
+    a = case.a
+    got = {}
+    for name, mask in (("both", 0xFFFF), ("alone", 0xFF00), ("both again", 0xFFFF)):
+        case.mask = mask
+        case.prefill()
+        ttnn.synchronize_device(mesh_device)
+        a.run_p2(stage)
+        if A.is_mock():
+            return
+        ttnn.synchronize_device(mesh_device)
+        check_p2(case, stage, f"p2 16 rows {rung} chain2 {name}")
+        got[name] = a.read_p2(chips[0])
+    for name in ("alone", "both again"):
+        ctx = (got[name]["ctx"][:, 8:] != got["both"]["ctx"][:, 8:]).sum().item()
+        out = (got[name]["out"][8:] != got["both"]["out"][8:]).sum().item()
+        worst = (got[name]["ctx"][:, 8:] - got["both"]["ctx"][:, 8:]).abs().max().item()
+        logger.info(
+            f"HY4_MK8A p2 16 rows {rung} chain2: rows 8..15, '{name}' against 'both': ctx differs in {ctx} of "
+            f"{got['both']['ctx'][:, 8:].numel()} values (largest difference {worst:.3e}), the post partial in {out}"
+        )
+        assert ctx == 0 and out == 0, f"{rung}: rows 8..15 differ between '{name}' and 'both' (ctx {ctx}, post {out})"
 
 
 @galaxy
