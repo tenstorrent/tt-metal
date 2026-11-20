@@ -1635,3 +1635,69 @@ text's own: the quarter most used elsewhere takes 27 to 35 % of a text's picks, 
 fixed subset of experts with a second term would therefore cost its DRAM and cover about its own share of the
 picks: no gain over a second term on fewer layers. (A subset chosen per conversation is a cache, not a format.)
 Not run free-running for that reason; the format (p:<K>:<format>:A-B, HY4_CTL_POPULAR) is in the test.
+
+## 41. Conversations of different lengths, one to three frames, in the pool under the traced step (tests/test_pool.py; plan and mock, 2026-11-20 10:40 UTC; nothing of it on the board yet)
+
+What section 33 left: every conversation there was the same 1,027 tokens (one frame, stripe rows below 128), the
+rebinding re-created the same conversation, and nothing was evicted because something else needed the room.
+The form (the programs and traces of section 33 unchanged: prefill trace, the fused step with its ends as one
+trace, the restore trace; append "truncate", reader_frames; 6 layers; HF's half-split pairing, the prefill
+stack's):
+- THE MIX: the AgentX contexts x 1 / 22: 2,073 3,240 4,213 5,258 6,546 7,976 9,778 24,362 tokens = 1, 1, 1, 1, 1,
+  1, 2, 3 frames (11 of a pool of 13); each a 6-layer golden of its own, all prefixes of one text (BOS +
+  /usr/lib/python3.10/_pydecimal.py; mk11_scripts/mk11_goldens_pool.sh, into /mnt/data/zni/hy4/golden); row u
+  decodes step u mod 6 of its golden. The workbench is 3 frames (the stack built with max_seq_len 24,576); the 8
+  requests go through it one after the other (1 to 6 passes of 4,096 by replay each, 19 in all), so it holds a
+  longer or a shorter conversation before every request; each conversation's pool frames are compared with an
+  ordinary slot prefilled alone (the store's compare program), as before.
+- BEYOND THE FIRST FRAME: sparse_mla's reader and the append address a stripe row through the row's frame table
+  (kv_frames::locate: table[row >> 8]); nothing in a kernel bounds the row by rows_per_slot in the frame form
+  (sm_reader.cpp uses ROWS_PER_SLOT only without SM_FRAMES; attn_append_write.cpp asks kv_frames::mapped). What
+  bounds it is on the host: SparseMla.check_kv wants the storage's row count = cfg.rows_per_slot, and
+  layout.selection_table wants every id below it. So the pool form keeps cfg.rows_per_slot = 256 (a frame is a
+  slot: the pool's geometry, slot stride 1, as in section 33) and the test writes the selection tables itself
+  (the same layout, ids below 128 frames x 256): no edit in the attention half. A serving loop needs the same
+  from sparse_mla: a selection_table that takes the table's reach, not the slot's.
+- THE SELECTION: every context is above the top-k, so a row reads by the reference indexer's picks of its step
+  (the golden's topk_indices), one table per full-indexer layer (0, 1, 5; layers 2 to 4 read by layer 1's):
+  three DRAM tensors made before our capture, rewritten in place when a row's conversation changes (with the ids
+  of the embedding's input, in place too; the tables through Stack.set_frame_tables: both of the attention's table
+  tensors and the restore image in one call).
+- A REQUEST WHILE THE ROWS DECODE: the engine's prefill callable is wrapped: after every pass of the request (a
+  replay into the workbench) one replay of the restore trace (the registry read back), the per-step inputs, DECODES
+  decode replays back to back, and every row's token and logits against the run before the request. When the
+  request is in the pool (its frames against slot 1 prefilled alone; the pool against its snapshot: only the
+  request's frames and the decode rows changed) the conversation takes a decode row; the one that leaves has no
+  request in flight any more and can be evicted. NO ROW IS EVER IDLE and no frame is reused while a row's table
+  still names it: a row keeps its conversation until the next one is in the pool. (An idle row, with no table and
+  no selection, is a path of P2 that has not run: all 32 chips with nothing to read for a user.)
+- THE SCRIPT (pool of 13 frames, 11 used): 1. "x1", 2 frames, into the 2 free frames; takes row 7 (the 3-frame
+  conversation leaves). 2. "x2", 3 frames: no free frame; the store evicts the least recently used conversation
+  without a row (the 3-frame one) and x2 gets its frames; takes row 0. 3. "x3", 2 frames: one evictable frame
+  only: begin returns None, no frame list changes, no pass runs (the request waits). 4. "x4", 1 frame: evicts the
+  conversation that left row 0; takes row 6 (the 2-frame one leaves). 5. "x3" again: evicts that one, fits; takes
+  row 1.
+Asserted: every status empty and the registry equal after each restore; the rows a request did not touch give the
+tokens of the run before it (logits pcc above 0.9995); the pool changes only at mapped decode positions and in a
+request's own frames; decode never writes the bench; the start-up rule (section 24) before the first replay; the
+canary. Measured, not asserted beyond 0.9: each row's logits against its golden (rows the PREFILL STACK wrote for
+contexts above the top-k, read by the golden's picks: a first).
+Mock (mk11_pool_mock0, the form with the goldens that existed): 417,216 B of L1 tensors per core, the registry's
+28 tensors, the restore's 21 zeroed ranges, 8 stored tensors (102,912 B per chip) and 6 semaphores, all as in
+section 33's form; the start-up assert empty; a rebinding with tables, selections and ids in place.
+Agreed with the lead (10:50 UTC): two stages (HY4_POOL_STAGE), each alone, -x, 30 s. Stage 1 ends after decode
+replay A and its checks: the stack with the 3-frame workbench beside our L1 state, the 8 conversations through the
+one workbench against slots prefilled alone, the per-layer selections, the in-place writes once with unchanged
+contents, every row against its golden, the pool changed only at mapped decode positions (the proof that frame
+index 1 and 2 work in the reader and in the append's write). Stage 2: the requests. Since the test writes the
+selection tables itself, validate() asserts on the host before every launch and replay, from what the host LAST
+WROTE to the device (tables, selections, positions): at most top-k ids a row; every id the stripe row of a position
+at or below the row's own; every id's frame mapped in that row's table (a reader sent to an unmapped frame would
+read through a garbage address); the frame of the row's own position mapped (the append). The run is the OLD
+(half-split) reference end to end and says so in its log: the prefill stack writes half-split rows.
+A GAP OF THE SERVING STEP, left out of this run on purpose: an IDLE decode row. A pass in serving has rows with no
+conversation in almost every step; what P2 does when all 32 chips have nothing to read for a user (count 0 in every
+chip's selection table, an unmapped table, position 0xFFFFFFFF for the append) has not run in this chain (a chip
+with nothing to read for a user has: the short contexts; all chips at once has not). It needs a rung of its own
+(mock, then the 8-row step with one and with seven idle rows) before a serving loop relies on it; the 16-row P2's
+row mask is the attention half's answer for 16 rows and is not in the 8-row programs this chain runs.

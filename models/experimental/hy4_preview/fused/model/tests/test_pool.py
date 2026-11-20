@@ -51,6 +51,9 @@ POOL_FRAMES = int(os.environ.get("HY4_POOL_FRAMES", "13"))
 MAX_SEQ = int(os.environ.get("HY4_POOL_MAX_SEQ", "24576"))  # the workbench: three frames
 DECODES = int(os.environ.get("HY4_POOL_DECODES", "4"))  # decode replays back to back after a prefill pass
 ROUNDS = int(os.environ.get("HY4_POOL_ROUNDS", "5"))  # requests of the script below
+# 1: stop after decode replay A and its checks (the stack with a 3-frame workbench beside our L1 state, the conversations
+# of 1 to 3 frames, the per-layer selections, rows of the 2nd and 3rd frame read and appended); 2: the requests too
+STAGE = int(os.environ.get("HY4_POOL_STAGE", "1"))
 MIN_PCC = float(os.environ.get("HY4_POOL_MIN_PCC", "0.9"))  # a row's logits against its golden's (a measurement here)
 USERS = 8
 TOPK = 2048
@@ -136,7 +139,16 @@ def test_pool_mix(mesh_device, monkeypatch):
     rows = [convs[u] for u in range(USERS)]  # the conversation of each decode row
     frames_of = lambda conv: fr.frames_for(len(conv.tokens) + conv.steps)
     assert all(frames_of(c) * fr.FRAME_TOKENS <= MAX_SEQ for c in rows), "a conversation is longer than the workbench"
+    from models.experimental.hy4_preview.reference.attention import rope_pairing
+
     label = f"pool mix, {n} layers, contexts {MIX}, pool of {POOL_FRAMES} frames, workbench {MAX_SEQ} tokens"
+    # the prefill stack writes rows with HF's half-split pairing: this run is the OLD reference end to end (goldens,
+    # weights' row order, RoPE tiles): a regression and a test of the mechanics, not accuracy
+    assert rope_pairing() == "half_split", "the prefill stack's rows are half-split: run this test without HY4_ROPE_PAIRING"
+    logger.info(
+        f"HY4_MK11 {label}: stage {STAGE}; RoPE pairing {rope_pairing()} (the prefill stack's; goldens under {hf_harness.GOLDEN_ROOT}: "
+        f"the OLD reference, so 'against its golden' below is a regression figure)"
+    )
     marks = {}
     mark = CX.marker(mesh, marks)
     b = CX.Both()
@@ -262,9 +274,11 @@ def test_pool_mix(mesh_device, monkeypatch):
             kv = ttnn.to_memory_config(packed, hs.kv_memory_config(mesh, cfg))
         b.kv = kv
         sels, counts = [], []
-        for layer in full:
+        written = {"sel": {}, "table": None, "positions": None}  # what the host last wrote, for validate()
+        for i, layer in enumerate(full):
             tables, count = selection_tables(cfg, rows, layer)
             sels.append(ttnn.to_device(host_tables(tables, mesh), mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG))
+            written["sel"][i] = tables
             counts.append(count)
         chain.sel, b.sels = sels[0], sels
         st.set_cache(cfg, kv, sels[0])
@@ -275,28 +289,68 @@ def test_pool_mix(mesh_device, monkeypatch):
             f"visible positions per row {[c.position + 1 for c in rows]}; stripe rows up to {max(fr.stripe_row(c.position) for c in rows)}"
         )
 
+        def frame_tables():
+            table = list(store.table(pool_g))
+            st.set_frame_tables(table)
+            written["table"] = table
+
         def inputs():
             """What the host gives a step: the rows' positions (the append), their RoPE tiles; at rest otherwise."""
             chain.positions = [c.position for c in rows]
             chain.J = [c.step for c in rows]
             st.a.set_positions(chain.positions)
+            written["positions"] = list(chain.positions)
             TR.set_rope(chain)
             ttnn.synchronize_device(mesh)
+
+        def validate(what):
+            """Before any launch or replay, from what the host LAST WROTE to the device (tables, selections,
+            positions): what sparse_mla's selection_table asserts, for the frame form. Per row and chip: at most top-k
+            ids; every id a stripe row of a position the row may see (at or below its own); every id's frame mapped in
+            the row's table (a reader sent to an unmapped frame would read through a garbage address); and the frame of
+            the row's own position mapped (the append)."""
+            table, positions = written["table"], written["positions"]
+            assert table is not None and positions is not None and len(table) == USERS * fr.TABLE_FRAMES
+            ids_seen = frames_seen = 0
+            for u, p in enumerate(positions):
+                row_table = table[u * fr.TABLE_FRAMES : (u + 1) * fr.TABLE_FRAMES]
+                assert row_table[fr.stripe_row(p) >> 8] != fr.UNMAPPED, f"{what}: row {u}: the frame of its own position {p} is not mapped"
+                for i, tables in written["sel"].items():
+                    total = 0
+                    for chip, t in enumerate(tables):
+                        count = int(t[0, u])
+                        assert 0 <= count <= cfg.topk, (what, u, chip, count)
+                        ids = t[1 + u, :count].long()
+                        if count:
+                            assert int(ids.min()) >= 0 and len(set(ids.tolist())) == count, (what, u, chip, "ids")
+                            seen = torch.tensor([fr.position_of(chip, int(r)) for r in ids.tolist()])
+                            assert int(seen.max()) <= p, f"{what}: row {u} chip {chip} table {i}: a position {int(seen.max())} beyond its own {p}"
+                            frames = set((ids >> 8).tolist())
+                            unmapped = [f for f in frames if f >= fr.TABLE_FRAMES or row_table[f] == fr.UNMAPPED]
+                            assert not unmapped, f"{what}: row {u} chip {chip} table {i}: ids in frames {unmapped} that its table does not map"
+                            frames_seen = max(frames_seen, max(frames) + 1)
+                        total += count
+                    assert total <= cfg.topk, (what, u, i, total)
+                    ids_seen += total
+            return ids_seen, frames_seen
 
         def bindings():
             """After a row's conversation changed: the tables (both of the attention's tensors and the restore image, one
             call), the selections and the token ids, each written in place."""
-            st.set_frame_tables(store.table(pool_g))
+            frame_tables()
             for i, layer in enumerate(full):
                 tables, _ = selection_tables(cfg, rows, layer)
                 ttnn.copy_host_to_device_tensor(host_tables(tables, mesh), sels[i])
+                written["sel"][i] = tables
             ids = torch.tensor([int(c.g["input_ids"][c.position]) for c in rows], dtype=torch.int32).reshape(1, 1, 1, -1)
             host = ttnn.from_torch(ids, layout=ttnn.TILE_LAYOUT, dtype=ttnn.uint32, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
             ttnn.copy_host_to_device_tensor(host, b.ids_in)
             ttnn.synchronize_device(mesh)
 
-        st.set_frame_tables(store.table(pool_g))
+        frame_tables()
         inputs()
+        seen = validate("before the eager step")
+        logger.info(f"HY4_MK11 {label}: the selections, tables and positions as written: {seen[0]} ids over the {len(full)} tables, all at or below their row's position and in mapped frames; frames a row reads from: up to {seen[1]}")
         if not is_mock():
             b.pool_rows = TR.all_rows(mesh, kv, cfg)
             b.base["bench"] = CX.storage(mesh, bridge)["kvpe"]
@@ -389,11 +443,13 @@ def test_pool_mix(mesh_device, monkeypatch):
             rows[7] = convs["x"]
             bindings()
             inputs()
+            validate("the mock's rebinding")
             assert not any(r.stale() for r in getattr(st, "restores", []))
             logger.info(f"HY4_MK11 {label} mock: restore wrote (tensors, bytes per chip) {st.restore()}; tables after a rebinding {[store.frame_ids(u)[:3] for u in range(USERS)]}")
             return
 
         def decode():
+            validate("before a decode replay")
             return tracing.replay_ms(mesh, b.trace_id, DECODES) if DECODES > 1 else tracing.replay_ms(mesh, b.trace_id, 1)
 
         def restore():
@@ -433,12 +489,22 @@ def test_pool_mix(mesh_device, monkeypatch):
             logger.info(f"HY4_MK11 {label} bench after {what}: bytes that changed {changed}")
             assert changed == 0, f"{what}: decode wrote the bench"
 
+        bindings()  # (the same tables, selections and ids again, in place: the writes a rebinding makes)
         inputs()
         ms_a = decode()
         ref = check(b.results, f"decode replay A ({DECODES} back to back)")
         pool_check("the eager step and decode replay A", fresh=set(range(USERS)))
         bench_check("the eager step and decode replay A")
         rep("decode replay A")
+        beyond = [(u, c.position, fr.stripe_row(c.position), store.conversation(c.key).frames[c.position // fr.FRAME_TOKENS]) for u, c in enumerate(rows) if c.position >= fr.FRAME_TOKENS]
+        logger.info(
+            f"HY4_MK11 {label} STAGE 1: decode replay A {ms_a:.3f} ms per replay; rows whose own position lies beyond the first frame "
+            f"(row, position, stripe row, pool frame the append wrote): {beyond}; canary {st.canary_summary()}; phases {marks}"
+        )
+        if STAGE < 2:
+            for which, v in st.canary_summary().items():
+                assert v["found"] == 0 and v["timeouts"] == 0, f"canary {which}: {v}"
+            return
 
         # the requests: (key, the mix entry of its prompt, the row it takes, the golden step it decodes, does it fit)
         script = [("x1", 6, 7, 2, True), ("x2", 7, 0, 3, True), ("x3", 6, None, 4, False), ("x4", 0, 6, 4, True), ("x3", 6, 1, 5, True)][:ROUNDS]
