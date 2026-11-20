@@ -84,6 +84,50 @@ def all_rows(mesh, kv, cfg):
     return reconstruct_scaled_fp8_kv_cache(physical, geometry)[:, 0].float().reshape(TC.CHIPS, -1, cfg.rows_per_slot, cfg.width)
 
 
+def all_fields(mesh, kv, cfg):
+    """The storage's three fields as stored: (e4m3 latent values before their scales [.., 512], the 4 scales of a row,
+    the RoPE part in BF16 [.., 64]), each [chips, slots, rows per slot, n]."""
+    from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheGeometry, unpack_scaled_fp8_kv_cache
+
+    ttnn.synchronize_device(mesh)
+    physical = ttnn.to_torch(kv, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0))
+    geometry = MlaKvCacheGeometry(latent_dim=cfg.latent, rope_dim=cfg.rope)
+    return tuple(t[:, 0].float().reshape(TC.CHIPS, -1, cfg.rows_per_slot, t.shape[-1]) for t in unpack_scaled_fp8_kv_cache(physical, geometry))
+
+
+def append_parts(rows_before, rows_after, fields_before, fields_after, finished, cfg, layout, positions, layers, label, gold=None):
+    """Where the appended rows' gain against the prefill stack's rows comes from. Per layer, over the 8 decode rows:
+    the RoPE part (BF16 in both stacks, no cast: a difference there is before the cast), the 4 scales of a row (the
+    maxima of its groups before the cast), the latent part as stored, and our BF16 row BEFORE the cast (the append
+    core's finished row) against our own stored row (the cast alone) and against the stack's stored row."""
+    lat = cfg.latent
+    for layer in range(layers):
+        idx = [row_index(cfg, layout, layer, u, p) for u, p in enumerate(positions)]
+        pick = lambda t: torch.stack([t[i] for i in idx])
+        b, a = pick(rows_before), pick(rows_after)
+        pg = lambda x, y: f"{TC.pcc(x, y):.6f}/{TC.gain(x, y):.4f}"
+        sb, sa = pick(fields_before[1]), pick(fields_after[1])
+        text = (
+            f"stack's stored row vs ours stored (pcc/gain): RoPE part {pg(b[:, lat:], a[:, lat:])}, latent part {pg(b[:, :lat], a[:, :lat])}; "
+            f"scales ours / the stack's: mean {float((sa / sb).mean()):.4f} (min {float((sa / sb).min()):.4f}, max {float((sa / sb).max()):.4f})"
+        )
+        if finished.get(layer) is not None:
+            f = finished[layer]
+            text += (
+                f"; our row BEFORE the cast vs our stored row: latent {pg(f[:, :lat], a[:, :lat])}, RoPE part equal "
+                f"{bool(torch.equal(f[:, lat:], a[:, lat:]))}; the stack's stored row vs our row before the cast: latent "
+                f"{pg(b[:, :lat], f[:, :lat])}"
+            )
+        if gold is not None:  # the golden's own rows of those positions (HF's cache, in the device frame)
+            h = gold(layer)
+            text += (
+                f"; against the golden's rows: RoPE part the stack's {pg(h[:, lat:], b[:, lat:])}, ours {pg(h[:, lat:], a[:, lat:])}; "
+                f"latent part the stack's stored {pg(h[:, :lat], b[:, :lat])}, ours stored {pg(h[:, :lat], a[:, :lat])}"
+                + (f", ours before the cast {pg(h[:, :lat], finished[layer][:, :lat])}" if finished.get(layer) is not None else "")
+            )
+        logger.info(f"HY4_MK11 {label} append parts layer {layer}: {text}")
+
+
 def row_index(cfg, layout, layer, user, position):
     return layout.chip(position), cfg.slot(user, layer), layout.slot(position)
 
@@ -238,9 +282,23 @@ def test_real(mesh_device):
         # 6. the step on the prefill stack's storage
         kv = prepare_step(chain, mesh, kv, N, steps, layout)
         cfg = chain.cfg
-        rows_before = None
+        rows_before = fields_before = None
+        finished = {}
         if APPEND and not is_mock():
-            rows_before = all_rows(mesh, kv, cfg)
+            rows_before, fields_before = all_rows(mesh, kv, cfg), all_fields(mesh, kv, cfg)
+
+        def keep_finished(kind, layer):
+            """After a layer's P1: the BF16 rows its append core finished (before the cast), from the owner chips."""
+            if not (APPEND and kind == "p1" and not is_mock()):
+                return
+            rows = torch.zeros(USERS, cfg.width)
+            images = {}
+            for u, p in enumerate(chain.positions):
+                coord = next(c for c in st.topo.chips if st.topo.chip(c) == layout.chip(p))
+                if coord not in images:
+                    images[coord] = st.a.read_append(coord)["rows"]
+                rows[u] = images[coord][u]
+            finished[layer] = rows
         if is_mock():
             Stack.launch(st.step_programs(audit=True))
             return
@@ -252,12 +310,20 @@ def test_real(mesh_device):
         head, lm = TC.head_reference()
         records = []
         t0 = time.perf_counter()
-        out = TC.run_step_untraced(chain, label, records)
+        out = TC.run_step_untraced(chain, label, records, after_program=keep_finished)
         heads = [TC.check_logits(chain, head, lm, out[(n - 1, "streams_out")], label)]
         mark("6 the fused step, untraced, with the host's reads", t0)
         append_failed = []
         if APPEND:
-            append_failed = append_check(rows_before, all_rows(mesh, kv, cfg), cfg, layout, chain.positions, n, label)
+            rows_after = all_rows(mesh, kv, cfg)
+            append_failed = append_check(rows_before, rows_after, cfg, layout, chain.positions, n, label)
+            gold_rows = lambda layer: torch.stack(
+                [frames.tail_to_device(g["cache"][layer]["latent"][p].float(), chain.acfg.qk_rope_head_dim) for p in chain.positions]
+            )
+            append_parts(
+                rows_before, rows_after, fields_before, all_fields(mesh, kv, cfg), finished, cfg, layout, chain.positions, n, label,
+                gold=gold_rows,
+            )
         TC.table(records, heads, label)
         canary = st.canary_summary()
         logger.info(

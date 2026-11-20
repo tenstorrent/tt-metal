@@ -273,8 +273,9 @@ def host_logits(head, lm, streams):
         return h.float(), lm(h).float()
 
 
-def run_step_untraced(chain, label, records):
-    """One step, program by program, the host reading between them. Appends one record per (layer, quantity)."""
+def run_step_untraced(chain, label, records, after_program=None):
+    """One step, program by program, the host reading between them. Appends one record per (layer, quantity).
+    after_program(kind, layer): called after each program has finished, before this function's own reads."""
     st, a, mesh = chain.st, chain.st.a, chain.mesh
     programs = st.step_programs(audit=True)
     emb = chain.gold(0, "streams_in")
@@ -284,6 +285,8 @@ def run_step_untraced(chain, label, records):
         ttnn.synchronize_device(mesh)
         kind = name.split("[")[0]
         layer = int(name.split("[")[1][:-1]) if "[" in name else chain.n
+        if after_program is not None:
+            after_program(kind, layer)
         if kind == "p1":
             status = a.status(p1_only=True)
             # (P2's relays take the X3 arrivals: they stay counted here, and must not be reset)

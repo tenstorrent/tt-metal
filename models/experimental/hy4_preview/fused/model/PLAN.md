@@ -1151,3 +1151,41 @@ owner's; tt/prefill_bridge.py passes no pairing and the stack reads none from it
 piece's accuracy runs.
 Cost of the goldens this piece uses, from their own meta (generate + record, CPU): L6 P1022 15 s, L6 P31 37 s,
 L78 P1022 1,496 s, L78 P31 832 s: about 40 minutes plus two loads of the 78-layer model.
+
+## 32. The append "truncate" and reader_frames in the chain (2026-11-20 06:13 to 06:29 UTC; 6 layers, P1022; regressions against the present goldens)
+
+Real path, order (a), one step program by program (tests/test_real.py with HY4_REAL_APPEND=truncate
+HY4_REAL_READER_FRAMES=1; mk11_real_append_L6, _L6b, _L6c; health pairs 27a/b, 29a/b): every status empty, canary 0,
+logits against the golden 0.996779, 8 of 8 tokens (0.99670 without the append). The whole storage read before and
+after on 32 chips (48 slots, 393,216 rows): exactly 48 rows changed, the 8 decode rows of each of the 6 layers; no
+other row; the rows just below and above each decode position on the owner chips unchanged.
+The appended rows against the rows the prefill stack had written at the same positions: NOT bit-equal at any layer,
+layer 0 included (pcc 0.99988 to 0.99998, gain 0.9886 to 0.9964): "truncate" is the stack's pack bit for bit on the
+same BF16 row (the append's own test), and two stacks do not compute the same BF16 row. (The first run failed on an
+assertion of mine that expected bit-equality at layer 0; it now asks pcc > 0.999.) Where the gain comes from
+(_L6b, _L6c: the stored fields, our BF16 rows before the cast from the append core, the golden's own rows):
+| layer | scales ours / the stack's | RoPE part (BF16, no cast): the stack's row vs ours, pcc / gain | RoPE part against the golden's row: the stack's, ours (gain) | latent part against the golden's: the stack's stored, ours stored, ours before the cast (gain) |
+|---|---|---|---|---|
+| 0 | 1.0000 | 0.999985 / 0.9959 | 1.0041, 1.0001 | 0.9533, 0.9565, 0.9993 |
+| 1 | 1.0000 | 0.999975 / 0.9912 | 0.9944, 0.9857 | 0.9503, 0.9576, 0.9990 |
+| 2 | 1.0000 | 0.999955 / 0.9886 | 0.9940, 0.9827 | 0.9519, 0.9561, 0.9966 |
+| 3 | 1.0000 | 0.999968 / 0.9930 | 0.9939, 0.9867 | 0.9590, 0.9571, 0.9980 |
+| 4 | 1.0312 (one scale of one row doubled) | 0.999958 / 0.9956 | 1.0043, 0.9996 | 0.9526, 0.9565, 0.9983 |
+| 5 | 1.0000 | 0.999964 / 0.9965 | 1.0139, 1.0106 | 0.9545, 0.9575, 0.9984 |
+The difference between the two stacks' rows is before any cast and in the RoPE part (BF16 in both; our stored RoPE
+part is bit-equal to the append core's finished row); the scales are the same; the latent parts as stored differ by
+under 1 % and ours before the cast is the golden's within 0.3 % (the cast then takes it to 0.957, as it does for
+the stack). At layer 0, where the input is the golden's own, OUR RoPE part is the golden's (gain 1.0001) and the
+stack's is 0.4 % high; at layers 1 to 3 ours is 1.3 to 1.7 % low against the golden and the stack's 0.6 % low,
+each stack on its own free-running input (ours: attn_in gain 0.9975 to 0.9996 at those layers, so the input does
+not explain 1.5 %). Not separated further: it is in the attention half's kv_a rope columns or their rotation at
+layers above 0 (its owner's), not in the pack.
+
+Traced coexistence form (mk11_coexist_append, form "ends_first" with the restore trace, one round; health 28a/b):
+the frame tables are L1 tensors the store writes from the host: the registry holds them (28 L1 tensors) and the
+restore program stores them from its image (8 stored tensors, 102,912 B per chip; 27 tensors restored, read back
+equal). Decode replay A 8 of 8; prefill pass 29.7 ms; restore replay; RoPE tiles and positions from the host 1.4 ms;
+decode replay: tokens equal to A's 8 of 8, logits pcc 0.999839, status empty; the check of section 24 empty; the
+decode replay with the append back to back 4.694 ms (4.67 without). The prefill stack's latent cache after it
+differs from the start in 11,618 bytes on 2 chips in all 8 slots (the decode rows our replays rewrote), its index
+cache not at all.
