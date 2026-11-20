@@ -1409,3 +1409,36 @@ first step after the chat template) they do. Three contexts at 78 layers, tokens
 8 rows (6 of 6 steps), P31 29 of 32, the clean P1000 8 of 8 (6 of 6).
 Host control, P1022 at 78 layers, exact weights (mk11_ctl78_P1022): on the golden's rows logits 0.99196 (row min
 0.96701), on the stored rows 0.99619 (0.99359), both 8 of 8 tokens; the device 0.98393.
+
+The traced step at 78 layers on the clean P1000 (mk11_b78_P1000_traceA, 08:19 UTC; health 43a/b): ONE trace of 235
+programs, one replay from the embedding: tokens 8 of 8 = the reference's, logits pcc 0.99035 (row min 0.98110),
+streams after layer 77 against the untraced step's 0.99946, every status empty, canary clean.
+The reference against itself at 78 layers on P31 (the second recording: the recorded pass on a batch of 2 rows):
+full-pass argmax equal on 32 of 32 steps; logits pcc 0.99260 (row min 0.96279, step 11; eight rows between 0.963
+and 0.990); step 0: 0.98825 (streams 0.9915 at layer 75). The device's step 0 (0.819; streams 0.861 at layer 75)
+is outside the reference's own spread: 29 of 32 against 32 of 32. The reference's experts drift against themselves
+too (rows with the same 8 experts in the two recordings: 26 of 32 at layer 23, 16 at layer 71, 12 at layer 77),
+without costing it a token.
+Host controls at 78 layers, P1022 (8 rows), logits pcc (row min); all 8 of 8 tokens: exact weights on the golden's
+rows 0.99196 (0.96701); on the stored rows 0.99619 (0.99359); stored x 1.0430 0.99712 (0.99459); the device 0.98393
+(0.96399). The BFP4 control of P1022 and all controls of P31 (the ones that decide whether P31's step 0 is the
+formats' or ours) were still running at the hand-over: logs mk11_ctl78_P1022_bfp4, mk11_ctl78_P31,
+mk11_ctl78_P31_scaled, mk11_ctl78_P31_bfp4 (lines "HY4_MK11 control ... head on ...").
+
+## 37. State at the hand-over (2026-11-20 08:30 UTC)
+
+Running detached, CPU only, they end by themselves: the goldens' queue (mk11_goldens.log: the clean L78 P1000's
+second recording into /mnt/data/zni/hy4/golden_interleaved_b2, then the 78-layer P3000 into
+/mnt/data/zni/hy4/golden_interleaved, mk11_goldens_long78.log); the host controls above. Nothing of this piece is
+running or queued on the board: the chain that would have launched the 78-layer P3000 run when its golden lands was
+stopped while it was waiting (no job of it was running). That run is
+`HY4_ROPE_PAIRING=interleaved HY4_GOLDEN_DIR=/mnt/data/zni/hy4/golden_interleaved HY4_LATENT_SCALE=1.0430
+HY4_CHAIN_LAYERS=78 HY4_CHAIN_PROMPT=3000 TT_METAL_OPERATION_TIMEOUT_SECONDS=30 run_in_ktree.sh mk11_b78_P3000
+models/experimental/hy4_preview/fused/model/tests/test_chain.py -x -k accuracy`, health pair after (pre-approved by
+the lead as the same job with data only changed). The helper scripts of this session are kept in
+/mnt/data/zni/hy4/kernel/mk11_scripts/ (goldens, the job chains, the controls, the probe check, the depth table).
+Open, in the lead's order: the P31 step-0 question (controls); the 78-layer P3000 on the device; the full-indexer
+layers in the chain (section 34: plan and what it touches; nothing built); conversations longer than one frame and
+of different lengths in the pool; more rounds with a rebinding per round and an eviction under pressure; the ends'
+time breakdown and the MiMo-style head (section 27); the real path and the coexistence form on corrected rows wait
+for the prefill stack's pairing (its owner's); 78-layer coexistence waits for the shared expert layout.
