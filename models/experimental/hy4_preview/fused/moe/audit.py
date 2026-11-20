@@ -51,14 +51,17 @@ def _roles(kernel):
     raise AssertionError(f"cb_audit does not know {name}")
 
 
-def cb_audit(desc, known=None):
-    """[(core, buffer, producers, consumers)] over the MoE kernels of ``desc`` (kernels of other pieces, whose file
-    names are in ``known``, are skipped); raises on a buffer with two producers or two consumers, or with a
-    consumer and no producer."""
+MOE_KERNELS = {p.name for p in (Path(__file__).parent / "kernels").glob("*.cpp")} | {"mlp_hub.cpp"}
+
+
+def cb_audit(desc):
+    """[(core, buffer, producers, consumers)] over the MoE kernels of ``desc`` (a composed program's kernels of other
+    pieces are skipped: their buffers are on their own cores); raises on a buffer without exactly one producer and
+    one consumer."""
     table = {}
     for kernel in desc.kernels:
         name = Path(str(kernel.kernel_source)).name
-        if known is not None and name in known:
+        if name not in MOE_KERNELS:
             continue
         roles = _roles(kernel)
         if roles is None:
