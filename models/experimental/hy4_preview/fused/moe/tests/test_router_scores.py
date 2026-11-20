@@ -37,6 +37,7 @@ FORMS = {
     # router cores; and the same in the launch-argument form with the row mask (every row decoding)
     "router": dict(router_mm="hifi4_plain", router_prefetch=144, router_rows=True),
     "router_launch": dict(router_mm="hifi4_plain", router_prefetch=144, router_rows=True, stream_rt=True, bias_rt=True, row_mask=True),
+    "cut2": dict(router_mm="hifi4_plain", router_prefetch=144, router_rows=True, router_cut2=True),
     "all": dict(router_mm="hifi4_plain", router_prefetch=144, router_rows=True, fin_count="relay", row_mask=True),
 }
 DUMP = Path("/mnt/data/zni/hy4/logs/mlpt_hist")

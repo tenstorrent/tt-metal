@@ -378,6 +378,7 @@ class RoutedExperts:
         router_mm="matmul",
         router_prefetch=0,
         router_rows=False,
+        router_cut2=False,
     ):
         """router: the hub runs the router on the chip (8 router cores, one per 32 experts; set_router gives it the
         weights) instead of taking the routing result from the host. expert_base / expert_count: the chip's own
@@ -438,6 +439,10 @@ class RoutedExperts:
         # merge and the weight arithmetic are the hub's, statement for statement: the same picks, order and weights.
         assert not router_rows or (router and router_candidates and num_experts // TILE == ROWS), "router_rows: 8 router cores, 8 rows"
         self.router_rows = router_rows
+        # router_cut2 (with router_rows): a router core's NCRISC, idle once the weights are in, cuts the upper half
+        # of the rows while its BRISC cuts and sends the lower half (the cut of 256 candidates is 19 us on one RISC).
+        assert not router_cut2 or router_rows, "router_cut2 is a form of router_rows"
+        self.router_cut2 = router_cut2
         # probes: measurement only. "fin_prof" (with the HY4_TIMING define): every finisher leaves where its time
         # went in its own sync words (read_fin_prof). "router_noread": the router cores' stream reader hands compute
         # whatever its ring holds without reading (the scores are then meaningless: what the scores cost without
@@ -793,6 +798,11 @@ class RoutedExperts:
                 router_ct += [n.x, n.y]
         if self.router_rows:
             w_def.append(("HY4_ROWBUF", f"{self.rowbuf.buffer_address()}u"))
+        if self.router_cut2:
+            w_def.append(("ROUTER_CUT2", "1"))
+            r_cut = [("STREAM_THEN_CUT", "1"), ("HY4_ROWBUF", f"{self.rowbuf.buffer_address()}u")]
+        else:
+            r_cut = []
         if "router_stamps" in self.probes:
             w_def.append(("ROUTER_STAMPS", "1"))
         if "compute_stamps" in self.probes:
@@ -807,7 +817,7 @@ class RoutedExperts:
         r_reader_def = [("STREAM_FIXED", "1")] + ([("HY4_NO_READ", "1")] if "router_noread" in self.probes else [])
         if self.router_prefetch:
             r_reader_def.append(("STREAM_EARLY", "1"))
-        r_reader_def += r_end
+        r_reader_def += r_end + r_cut
         c_def = c_def + c_def_end
         if self.router_mm == "matmul":
             r_compute = kernel("router_compute.cpp", r_crs, [CB_X, CB_W, CB_OUT, K_TILES, kc], [], hifi4, c_def)

@@ -34,6 +34,7 @@ OPTIONS = {
     "plain4": dict(router_mm="hifi4_plain"),
     "prefetch": dict(router_prefetch=144),
     "rows": dict(router_rows=True),
+    "cut2": dict(router_mm="hifi4_plain", router_prefetch=144, router_rows=True, router_cut2=True),
     "router": dict(router_mm="hifi4_plain", router_prefetch=144, router_rows=True),
     "router_launch": dict(router_mm="hifi4_plain", router_prefetch=144, router_rows=True, stream_rt=True, bias_rt=True, row_mask=True),
 }

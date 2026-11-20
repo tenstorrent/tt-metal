@@ -70,6 +70,7 @@ VARIANTS = {
 VARIANTS["rsplit144"] = (dict(probes=("router_stamps",), router_mm="hifi4", router_prefetch=144), True)
 VARIANTS["rcs_plain"] = (dict(probes=("router_stamps", "compute_stamps"), router_mm="hifi4_plain", router_prefetch=144), True)
 VARIANTS["rcs_split"] = (dict(probes=("router_stamps", "compute_stamps"), router_mm="hifi4", router_prefetch=144), True)
+VARIANTS["rcut2"] = (dict(probes=("router_stamps",), router_mm="hifi4_plain", router_prefetch=144, router_rows=True, router_cut2=True), True)
 DRAIN = dict(probes=("end_marks",), router_mm="hifi4_plain", router_prefetch=144, router_rows=True)
 STALL_US = 5.0  # a multicast that took longer than this to issue is a stall
 

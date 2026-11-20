@@ -96,38 +96,55 @@ void kernel_main() {
 #endif
         // 1. this column's K best of every row; row r's list to router core r
         bool sending = true;
-        for (uint32_t r = 0; r < ROWS; ++r) {
+        // (a row's list to its core: two writes through the same command buffer to the same core, so the tag lands
+        // after the list)
+        auto send_row = [&](uint32_t r) {
+            if (r == column || !sending) {
+                return;
+            }
             const uint32_t slot = rowbuf + hy4moe::ROW_SEND + r * hy4moe::ROW_SLOT;
-            hy4moe::Candidate* best = reinterpret_cast<hy4moe::Candidate*>(slot);
-            for (uint32_t j = 0; j < K; ++j) {
-                best[j].key = INT32_MIN;
-                best[j].score = 0;
-                best[j].id = 0;
-            }
-            for (uint32_t face = 0; face < 2; ++face) {
-                const uint32_t* w = tile + (face * ROWS + r) * 16;
-                for (uint32_t j = 0; j < 16; ++j) {
-                    const int32_t s = hy4moe::q30(w[j]);
-                    hy4moe::insert_candidate<K>(best, s + bias[face * 16 + j], s, column * 32 + face * 16 + j);
-                }
-            }
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot + hy4moe::ROW_LIST_BYTES)[0] = 1;  // the tag
-            if (r != column && sending) {
-                const uint32_t px = kernel_compile_time_args[peers_ct + 2 * r];
-                const uint32_t py = kernel_compile_time_args[peers_ct + 2 * r + 1];
-                const uint32_t dst = rowbuf + hy4moe::ROW_RECV + column * hy4moe::ROW_SLOT;
-                // (two writes through the same command buffer to the same core: the tag lands after the list)
+            const uint32_t px = kernel_compile_time_args[peers_ct + 2 * r];
+            const uint32_t py = kernel_compile_time_args[peers_ct + 2 * r + 1];
+            const uint32_t dst = rowbuf + hy4moe::ROW_RECV + column * hy4moe::ROW_SLOT;
+            sending = hy4moe::write_buf_free();
+            if (sending) {
+                noc_async_write(slot, get_noc_addr(px, py, dst), hy4moe::ROW_LIST_BYTES);
                 sending = hy4moe::write_buf_free();
-                if (sending) {
-                    noc_async_write(slot, get_noc_addr(px, py, dst), hy4moe::ROW_LIST_BYTES);
-                    sending = hy4moe::write_buf_free();
-                }
-                if (sending) {
-                    noc_async_write(
-                        slot + hy4moe::ROW_LIST_BYTES, get_noc_addr(px, py, dst + hy4moe::ROW_LIST_BYTES), 4);
-                }
             }
+            if (sending) {
+                noc_async_write(slot + hy4moe::ROW_LIST_BYTES, get_noc_addr(px, py, dst + hy4moe::ROW_LIST_BYTES), 4);
+            }
+        };
+#ifdef ROUTER_CUT2
+        // The NCRISC of this core (stream_reader.cpp STREAM_THEN_CUT), idle once the weights are in, cuts the upper
+        // half of the rows while this RISC cuts and sends the lower half: the same function on the same tile and
+        // bias, so the same lists. It is started by the tile's address in SEM_CUT_GO and answers in SEM_CUT_DONE
+        // (bounded: without its answer the upper rows are cut here).
+        volatile tt_l1_ptr uint32_t* cut_go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_CUT_GO));
+        volatile tt_l1_ptr uint32_t* cut_done =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_CUT_DONE));
+        cut_done[0] = 0;
+        cut_go[0] = reinterpret_cast<uint32_t>(tile);
+        for (uint32_t r = 0; r < ROWS / 2; ++r) {
+            hy4moe::cut_rows<K>(tile, bias, column, rowbuf, r, r + 1);
+            send_row(r);
         }
+        if (!hy4moe::wait_ge(cut_done, 1)) {
+            cut_go[0] = 0;  // (the NCRISC gave up before it was asked: nothing stays set for the next launch)
+            hy4moe::cut_rows<K>(tile, bias, column, rowbuf, ROWS / 2, ROWS);
+            hy4moe::report(hub_x, hub_y, status_addr, hy4moe::ST_ROUTER, 8, scratch);
+        }
+        cut_done[0] = 0;
+        invalidate_l1_cache();
+        for (uint32_t r = ROWS / 2; r < ROWS; ++r) {
+            send_row(r);
+        }
+#else
+        for (uint32_t r = 0; r < ROWS; ++r) {
+            hy4moe::cut_rows<K>(tile, bias, column, rowbuf, r, r + 1);
+            send_row(r);
+        }
+#endif
 #if defined(HY4_TIMING) && defined(ROUTER_STAMPS)
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(13))[0] = hy4moe::now() - t0;
 #endif
@@ -251,6 +268,11 @@ void kernel_main() {
         cb_pop_front(cb_out, 1);
     }
 #endif  // ROUTER_ROWS
+#ifdef ROUTER_CUT2
+    if (!released) {  // (the NCRISC waits for a tile or for this)
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(hy4moe::SEM_CUT_GO))[0] = 0xFFFFFFFFu;
+    }
+#endif
 #if defined(ROUTER_EARLY) || defined(ROUTER_ROWS)
     if (!released) {  // (the start word never came: said in the status words, which the forms before did not)
         hy4moe::report(hub_x, hub_y, get_compile_time_arg_val(11), hy4moe::ST_ROUTER, 7, get_write_ptr(cb_ctl));
