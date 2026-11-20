@@ -447,6 +447,7 @@ class AttnLayer:
         host=None,
         key_dry=False,
         index_query=False,
+        fixed_order=False,
     ):
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
@@ -461,6 +462,10 @@ class AttnLayer:
         # sink_args: the sink peer reaches the merge cores as 8 runtime arguments of attn_merge_dm.cpp (the chip's
         # head group's max values; the kernel builds the peer in a program buffer) instead of an L1 tensor per layer
         self.sink_args = sink_args
+        # fixed_order (PLAN.md section 19.14): X4's merge cores take their partners' partials in index order whatever
+        # order they land in (attn_merge_dm.cpp / attn_merge16_dm.cpp under HY4A_FIXED_ORDER): a traced step's merges
+        # are then one sequence on every replay. Default: arrival order.
+        self.fixed_order = bool(fixed_order)
         # append: None (the host writes the new token's cache row before the step), or the rounding of the row's
         # e4m3 pack when P1 writes it on the owner chips: "truncate" (the prefill stack's pack, bit for bit) or
         # "nearest" (PLAN.md section 17). append_keep: the finished BF16 rows stay in the append core's arena.
@@ -1357,7 +1362,8 @@ class AttnLayer:
             self._dm(
                 "attn_merge16_dm.cpp" if r16 else "attn_merge_dm.cpp", merge_set, rt, b1, ttnn.NOC.NOC_1,
                 ct=ct + ([M_CTL] if r16 else []),
-                defines=[("HY4A_SINK_ARGS", "1")] if self.sink_args else [],
+                defines=([("HY4A_SINK_ARGS", "1")] if self.sink_args else [])
+                + ([("HY4A_FIXED_ORDER", "1")] if self.fixed_order else []),
             ),
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / ("attn_merge16_compute.cpp" if r16 else "attn_merge_compute.cpp")),
