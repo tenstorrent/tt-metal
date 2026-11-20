@@ -730,8 +730,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("INIT")
         // Every DEST tile is packed as uint16: the test compares bit patterns, so nothing may be
         // reformatted on the way out. Small ids are bf16 denormals and a float pack path would flush them.
-        _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(ID_FORMAT, ID_FORMAT, pack_size, FACE_R_DIM, TILE_C_DIM, num_faces);
-        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(ID_FORMAT, FACE_R_DIM, TILE_C_DIM, num_faces);
+        _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
+            ID_FORMAT, ID_FORMAT, pack_size, FACE_R_DIM, ((num_faces == 1) ? FACE_C_DIM : TILE_C_DIM), num_faces);
+        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(ID_FORMAT, FACE_R_DIM, ((num_faces == 1) ? FACE_C_DIM : TILE_C_DIM), num_faces);
         _llk_pack_dest_init_wrapper_<dest_sync, is_fp32_dest_acc_en, PackMode::Default>();
         PROFILER_SYNC();
     }
