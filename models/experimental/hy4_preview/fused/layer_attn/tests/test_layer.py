@@ -461,6 +461,92 @@ def test_latent_scale(mesh_device, layer):
         )
 
 
+def spread_case(mesh_device, **kw):
+    """test_latency's case: random projection weights and rows, every user's 2,048 picks spread at random over the 32
+    chips (Binomial(2048, 1 / 32) rows per chip and user), layer 1's site on the golden's streams."""
+    case = Case2(mesh_device, counts=[64] * 8, keep_out=False, **kw)
+    a = case.a
+    g = torch.Generator().manual_seed(11)
+    owner = torch.randint(0, CHIPS, (case.cfg.users, case.cfg.topk), generator=g)
+    per_chip = [[int((owner[u] == c).sum()) for u in range(case.cfg.users)] for c in range(CHIPS)]
+    tables_ = [
+        SL.selection_table(case.cfg, [hs.spread_ids(case.cfg, n, seed=100 * c + u) for u, n in enumerate(per_chip[c])])
+        for c in range(CHIPS)
+    ]
+    shards = [ttnn.from_torch(t[None, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT) for t in tables_]
+    ttnn.deallocate(case.sel)
+    case.sel = ttnn.to_device(ttnn.from_host_shards(shards, mesh_device.shape), mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    a.set_cache(case.cfg, case.kv, case.sel, 0, keep_out=False)
+    a.set_streams(golden_layer(1)["streams_in"][slice(0, 8)].float())
+    from models.experimental.hy4_preview.fused.projections.tests.harness import tables
+
+    _, _, cos, sin = tables()
+    a.set_rope(cos, sin)
+    ttnn.synchronize_device(mesh_device)
+    return case
+
+
+@galaxy
+@pytest.mark.parametrize("order", ["arrival", "fixed"])
+def test_replays(mesh_device, order):
+    """Is a traced step the same from replay to replay (PLAN.md section 19.14)? P1 + P2 as ONE trace on 32 chips, 8
+    rows, 2,048 picks a row spread over the chips, replayed REPLAYS times with a blocking replay and a read of the
+    root's F after each: how many distinct F there are, which token rows differ and by how much. "arrival": X4's
+    merge cores take their partners' partials as they land (the default); "fixed": in index order
+    (AttnLayer(fixed_order=True)), where every replay must give the first one's F bit for bit; if one does not, the
+    chips' ctx rows of that replay are compared with the first replay's to say where the order still enters."""
+    replays = int(os.environ.get("HY4_ATTN_REPLAYS", "50"))
+    case = spread_case(mesh_device, fixed_order=order == "fixed")
+    a = case.a
+
+    def step():
+        a.run_p1()
+        a.run_p2()
+
+    step()
+    if A.is_mock():
+        return
+    ttnn.synchronize_device(mesh_device)
+    assert not a.status(), f"words not at rest after a step: {a.status()}"
+    merge = [k for k in a._p2_chip((0, 1), "all")[0].kernels if str(k.kernel_source).endswith("attn_merge_dm.cpp")]
+    defines = [tuple(d) for d in merge[0].defines if "FIXED" in str(d[0])]
+    assert bool(defines) == (order == "fixed"), defines
+    trace_id, _ = tracing.capture(mesh_device, step)
+    results, first_ctx, where = [], None, None
+    try:
+        for i in range(replays):
+            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+            ttnn.synchronize_device(mesh_device)
+            f = a.read_root()["f"].clone()
+            results.append(f)
+            if i == 0:
+                first_ctx = {c: a.read_p2(c)["ctx"].clone() for c in a.topo.chips}
+            elif where is None and order == "fixed" and not torch.equal(f, results[0]):
+                ctx = {c: a.read_p2(c)["ctx"] for c in a.topo.chips}
+                where = (i, sorted(c for c in a.topo.chips if not torch.equal(ctx[c], first_ctx[c])))
+    finally:
+        ttnn.release_trace(mesh_device, trace_id)
+    status = a.status()
+    distinct = []
+    for f in results:
+        if not any(torch.equal(f, d) for d in distinct):
+            distinct.append(f)
+    differ = [i for i, f in enumerate(results) if not torch.equal(f, results[0])]
+    rows = sorted({int(u) for i in differ for u in (results[i] != results[0]).any(dim=1).nonzero().flatten()})
+    worst = min((pcc(results[0][u], results[i][u]) for i in differ for u in rows), default=1.0)
+    rel = max((rel_rms(results[0], results[i]) for i in differ), default=0.0)
+    logger.info(
+        f"HY4_MK8A layer replays [{FID}, {order} order, merge kernel defines {defines}]: {replays} replays of P1 + P2 as one "
+        f"trace, 2,048 picks a row: {len(distinct)} distinct F; {len(differ)} replays differ from the first, on token rows "
+        f"{rows}; worst row pcc against the first replay's {worst:.6f}, largest relative rms difference of F {rel:.3e}; words "
+        f"after the replays: {status or 'at rest'}"
+        + (f"; first differing replay {where[0]}: chips whose ctx rows differ from the first replay's: {where[1]}" if where else "")
+    )
+    assert not status, f"words not at rest after the replays: {status}"
+    if order == "fixed":
+        assert len(distinct) == 1, f"{len(distinct)} distinct F in the fixed order: {where}"
+
+
 @galaxy
 def test_latency(mesh_device):
     """P1 + P2 as one trace on 32 chips, 8 rows: per call with 1 and 8 steps per trace, without and with stamps."""

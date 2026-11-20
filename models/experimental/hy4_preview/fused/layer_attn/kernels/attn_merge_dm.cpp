@@ -34,6 +34,9 @@
 #include "api/dataflow/dataflow_api.h"
 
 #include "attn_common.hpp"
+#ifdef HY4A_FIXED_ORDER
+#include "attn_order.hpp"
+#endif
 
 constexpr uint32_t n_col = get_compile_time_arg_val(0);
 constexpr uint32_t n_row = get_compile_time_arg_val(1);
@@ -74,6 +77,35 @@ inline bool wait_pages(uint32_t cb, uint32_t pages) {
 // kernel waits for count * PART_TILES tiles of cb_in in this stage and must get them whatever happens (a compute
 // kernel left waiting cannot be recovered without a board reset: RULES.md, fourth batch).
 inline void pull_stage(uint32_t w, uint32_t mask, uint32_t address, uint32_t user, uint32_t code, uint32_t count) {
+#ifdef HY4A_FIXED_ORDER
+    // HY4A_FIXED_ORDER (PLAN.md section 19.14): the partners in index order whatever order they land in (the stage
+    // waits for the lowest one still missing), by attn_order.hpp's loop, which the host test runs: one sequence of
+    // merges on every replay of a traced step. The counts delivered and the status are those of the loop below.
+    {
+        const uint32_t missing = attn_order::stage<true>(
+            mask, count, HY4L_WAIT_LIMIT,
+            [&]() {
+                invalidate_l1_cache();
+                return hy4a::word(w)[0];
+            },
+            [&](uint32_t r) {
+                cb_reserve_back(cb_in, PART_TILES);
+                noc_async_read(core_addr(get_arg_val<uint32_t>(MERGE_ARGS + r), address + user * PART_BYTES), get_write_ptr(cb_in), PART_BYTES);
+                noc_async_read_barrier();
+                cb_push_back(cb_in, PART_TILES);
+            },
+            [&]() {
+                cb_reserve_back(cb_in, PART_TILES);
+                cb_push_back(cb_in, PART_TILES);
+            });
+        if (missing != 0) {
+            hy4a::fail(code, missing);
+        } else if (mask != 0) {
+            hy4a::take_word(w, mask);
+        }
+        return;
+    }
+#endif
     uint32_t remaining = mask;
     uint32_t pushed = 0;
     uint32_t polls = 0;

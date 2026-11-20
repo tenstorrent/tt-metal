@@ -150,6 +150,18 @@ KEY_TILE_BYTES, KEY_BLOCK_BYTES = 1088, 4 * 1088  # a BFP8 tile; the 32-row bloc
 (KY_RAW, KY_SUM, KY_WB, KY_CS, KY_H, KY_MEAN, KY_STAT, KY_CEN, KY_SQ, KY_VAR, KY_INV, KY_TMP, KY_NW, KY_K, KY_ROT,
  KY_KEEP, KY_BFP, KY_BLOCKS, KY_POS, KY_FRAMES) = range(20)
 
+# the index query of a full-indexer layer (PLAN.md section 21.3): 4 idx cores beside the append and the key core.
+# Every chip's 4 index-query tiles (the pre group's output tiles 19..22: its index head's query for the token rows)
+# land on the first of them with one more Xa op, chip 22's pool tile (the head weights) with its pool op; the 8
+# data-movement processors of the 4 cores read one token row's pieces each from that landing into the scan's 4
+# tiles and write them and the row's 32 multipliers into the scan's own DRAM tensors (kernels/attn_idx_dm.cpp).
+IDX_CORES = [(11, 2), (11, 3), (11, 4), (11, 5)]
+IDX = IDX_CORES[0]  # the landing core
+W_IDX, W_IDXW, W_IDXGO = 0, 2, 10  # an idx core's words: chips' tiles landed, the head-weight tile, go to a processor
+XA_IDX_TILE = 12  # where a chip's 4 index-query tiles sit in Xa's staging, in row tiles from its start
+IDX_QUERY_BYTES = 4 * 2048  # a token row's query for the scan: 4 standard BF16 tiles
+ST_IDX, ST_IDXW, ST_IDXGO = 0xDF << 24, 0xE0 << 24, 0xE1 << 24  # the idx core's status codes (attn_idx_dm.cpp)
+
 # ---- 16 token rows a pass (PLAN.md section 19): two sub-passes of 8 with a row mask ---------------------------------
 REDUCE16 = [(6, y) for y in range(8)]  # 8 reduce cores: a part of the doubled payload is what a part of 8 rows was
 M_CTL = 11  # merge cores: the number of chains, data-movement kernel -> merge kernel (attn_merge16_*.cpp)
@@ -218,6 +230,14 @@ class Layout:
         post = self.post_status + 4 * P.STATUS_WORDS
         # attention cores: one final partial per sub-pass
         self.att_final = 0
+        # idx cores (a full layer with the index query): on the first the chips' index-query tiles [chip][tile] and
+        # the head-weight tile; on each its two token rows' queries (4 standard tiles each) and their multiplier
+        # words (64 B each)
+        self.idx_land = 32_768
+        self.idx_w = self.idx_land + CHIPS * P.IDX_TILES * t
+        self.idx_work = -(-(self.idx_w + t) // 4096) * 4096
+        self.idx_mult = self.idx_work + 2 * IDX_QUERY_BYTES
+        self.idx_end = self.idx_mult + 4096
         self.roles = dict(sender=sender, reduce=reduce, merge=merge, query=query, post=post,
                           pre=self.pre_status + 4 * P.STATUS_WORDS, attention=k * PART)
         if cap == L.ROWS:
@@ -231,6 +251,7 @@ class Layout:
             assert self.payload == PAYLOAD and self.landing2 == A_LANDING2 and reduce <= ARENA_BYTES
         else:
             self.arena = -(-max(self.roles.values()) // 4096) * 4096
+        assert k * PART <= self.idx_land and self.idx_end <= self.arena, (self.idx_end, self.arena)
 
 
 def is_mock() -> bool:
@@ -387,7 +408,9 @@ class LayerSet:
     and the descriptors built for them. ``p1(layer=...)`` / ``p2(layer=...)`` build and run with a set without the
     caller touching the AttnLayer's attributes."""
 
-    FIELDS = ("pre", "query", "post", "sink", "sink_peer", "gamma", "table", "site_index", "cache_layer", "kv_norm")
+    # (key_wb, key_rank: a full layer's key LayerNorm tensor and its rank among the key store's layer slots)
+    FIELDS = ("pre", "query", "post", "sink", "sink_peer", "gamma", "table", "site_index", "cache_layer", "kv_norm",
+              "key_wb", "key_rank")
 
     def __init__(self, **kw):
         assert set(kw) == set(self.FIELDS), sorted(set(kw) ^ set(self.FIELDS))
@@ -423,6 +446,8 @@ class AttnLayer:
         p2_alone=False,
         host=None,
         key_dry=False,
+        index_query=False,
+        fixed_order=False,
     ):
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
@@ -437,6 +462,10 @@ class AttnLayer:
         # sink_args: the sink peer reaches the merge cores as 8 runtime arguments of attn_merge_dm.cpp (the chip's
         # head group's max values; the kernel builds the peer in a program buffer) instead of an L1 tensor per layer
         self.sink_args = sink_args
+        # fixed_order (PLAN.md section 19.14): X4's merge cores take their partners' partials in index order whatever
+        # order they land in (attn_merge_dm.cpp / attn_merge16_dm.cpp under HY4A_FIXED_ORDER): a traced step's merges
+        # are then one sequence on every replay. Default: arrival order.
+        self.fixed_order = bool(fixed_order)
         # append: None (the host writes the new token's cache row before the step), or the rounding of the row's
         # e4m3 pack when P1 writes it on the owner chips: "truncate" (the prefill stack's pack, bit for bit) or
         # "nearest" (PLAN.md section 17). append_keep: the finished BF16 rows stay in the append core's arena.
@@ -553,6 +582,17 @@ class AttnLayer:
         # key_dry (bring-up): the key core reads and keeps the blocks its rows would go to and writes nothing
         self.key_dry = key_dry
         self.key_rank, self.key_eps = 0, 1e-5
+        # index_query (a full layer; PLAN.md section 21.3): P1 writes the scan's query. The pre hub gives the pre
+        # group the step's cos / sin tiles (so the index-query tiles' rope dims are valid) and hands the chip's 4
+        # index-query tiles to the sender; one more Xa op per chip and chip 22's pool op (the head weights) land on
+        # the first idx core; the 8 data-movement processors of the 4 idx cores write the 8 token rows' query tiles into
+        # ``Scan.qt`` and their 32 multipliers into the step pages (set_scan) before the chip's P1 ends.
+        self.index_query = bool(index_query)
+        assert not self.index_query or (full and rows == L.ROWS), "the index query: a full layer, 8 token rows"
+        self.scan_qt = self.scan_step = None
+        # idx_expect (bring-up only): the arrivals of index-query tiles the idx core waits for, instead of the chips
+        # that take part (one more than can come: its wait runs out, the status path of attn_idx_dm.cpp)
+        self.idx_expect = None
         if append is not None and full:
             from models.experimental.hy4_preview.tt import frames as tt_frames
 
@@ -761,6 +801,7 @@ class AttnLayer:
     def release_set(self, layer):
         """Free a set's own tensors (its groups' streams and go words, its norm weight, its sink tensor)."""
         tensors = [layer.gamma] + ([layer.sink] if layer.sink is not self.sink else [])
+        tensors += [layer.key_wb] if layer.key_wb is not self.key_wb else []
         for prog in (layer.pre, layer.query, layer.post):
             if prog is not None and prog not in (self.pre, self.query, self.post):
                 tensors += [prog.weights, prog.go]
@@ -808,11 +849,11 @@ class AttnLayer:
             stamps=self.t.word_address(tp.W_STAMP) if self.timing else 0,
         )
 
-    def _wrap_hub(self, prog, desc, source, extra_rt, named_ct=()):
+    def _wrap_hub(self, prog, desc, source, extra_rt, named_ct=(), defines=()):
         hub = desc.kernels[0]
         assert str(hub.kernel_source).endswith("proj_hub.cpp"), hub.kernel_source
         hub.kernel_source = str(KERNEL_DIR / source)
-        hub.defines = list(hub.defines) + self.defines
+        hub.defines = list(hub.defines) + self.defines + list(defines)
         hub.compiler_include_paths = self.include_paths
         if named_ct:
             hub.named_compile_time_args = list(named_ct)
@@ -857,6 +898,23 @@ class AttnLayer:
                 self.aword(W_POOL), routes, own=True,
             )
             xa_bits |= Sender.bit(op_pool)
+        if self.index_query:
+            # chip 22's pool tile, the head weights [token rows, 32 heads], and every chip's 4 index-query tiles: to
+            # the idx core of every chip
+            if (L.pool_of(chip, True) or ("", 0))[0] == "head_w":
+                assert not has_pool
+                has_pool = True
+                op_w = sender.op(
+                    self.at(lay.xa) + 2 * ROW_TILE, ROW_TILE, ROW_TILE, IDX, self.at(lay.idx_w), self.aword(W_IDXW),
+                    routes, own=True,
+                )
+                xa_bits |= Sender.bit(op_w)
+            idx_bytes = P.IDX_TILES * ROW_TILE
+            op_idx = sender.op(
+                self.at(lay.xa) + XA_IDX_TILE * ROW_TILE, idx_bytes, idx_bytes, IDX, self.at(lay.idx_land) + chip * idx_bytes,
+                self.aword(W_IDX), routes, own=True,
+            )
+            xa_bits |= Sender.bit(op_idx)
 
         desc = ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[])
         io = []
@@ -865,7 +923,9 @@ class AttnLayer:
         self._wrap_hub(
             self.pre, d, "attn_pre_hub.cpp",
             [self.pre.done_units(0), self.pre.done_address(0), self.at(lay.pre_out), self.at(lay.pre_stat),
-             self.noc_word(SENDER), self.at(lay.xa), ready, xa_bits, int(has_pool)],
+             self.noc_word(SENDER), self.at(lay.xa), ready, xa_bits, int(has_pool)]
+            + ([self.noc_word(QUERY_HUB), self.rope.buffer_address(), P.PRE_HIDDEN_TILES] if self.index_query else []),
+            defines=[("HY4A_PRE_IDX", str(P.PRE_IDX)), ("HY4A_XA_IDX_TILE", str(XA_IDX_TILE))] if self.index_query else (),
         )
         desc.kernels = list(desc.kernels) + list(d.kernels)
         desc.cbs = list(desc.cbs) + list(d.cbs)
@@ -930,6 +990,10 @@ class AttnLayer:
                     ("attn_key_compute.cpp", "Hadamard matrix", 16, 16),
                     ("attn_key_compute.cpp", "the reduce scaler", 1, 1),
                 ]
+        if self.index_query:
+            k, a_io = self._idx_chip(coord)
+            desc.kernels = list(desc.kernels) + k
+            io += a_io
         if root:
             s_io, s_desc = self.site.program(
                 self.streams, f=self.f if post else None, params=SiteRef(self.table, self.site_index), y=self.y,
@@ -1083,6 +1147,33 @@ class AttnLayer:
             ),
         ]
         return kernels, cbs, [self.key_wb, self.key_h, self.cs, self.positions, self.keys, self.key_frames.tensor]
+
+    def _idx_chip(self, coord):
+        """(kernels, io tensors) of the index query's assembly on the chip's idx cores (PLAN.md 21.3): the same
+        kernel on both data-movement processors of the 4 cores, one token row per processor; processor 0 of the
+        first core waits for the arrivals and releases the others. No circular buffer and no compute kernel."""
+        assert self.scan_qt is not None, "set_scan first"
+        topo, lay = self.topo, self.lay
+        chip = topo.chip(coord)
+        assert len(IDX_CORES) * 2 == L.ROWS and [c[0] for c in IDX_CORES] == [IDX[0]] * len(IDX_CORES)
+        cores = rect_set((IDX_CORES[0], IDX_CORES[-1]))
+        n_idx = len(topo.chips) if self.idx_expect is None else int(self.idx_expect)
+        n_w = sum(1 for c in topo.chips if (L.pool_of(topo.chip(c), True) or ("", 0))[0] == "head_w")
+        dev = lambda tensor: ttnn.get_device_tensors(tensor)[chip].buffer_address()
+        assert dev(self.scan_qt) % 64 == 0 and dev(self.scan_step) % 64 == 0, "NoC writes: source and destination congruent mod 16"
+        nocs = [self.noc_word(c) for c in IDX_CORES]
+        kernels = []
+        for part, (proc, noc) in enumerate((
+            (ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_0), (ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_1),
+        )):
+            rt = ttnn.RuntimeArgs()
+            for k, (x, y) in enumerate(IDX_CORES):
+                rt[x][y] = [
+                    2 * k, int(k == 0), n_idx, n_w, nocs[0], self.at(lay.idx_land), self.at(lay.idx_w),
+                    self.at(lay.idx_work), self.at(lay.idx_mult), dev(self.scan_qt), dev(self.scan_step),
+                ] + nocs
+            kernels.append(self._dm("attn_idx_dm.cpp", cores, rt, proc, noc, ct=[part, self.rows]))
+        return kernels, [self.scan_qt, self.scan_step]
 
     def read_parsed(self, coord, n):
         """The first ``n`` words of a chip's sender parse page."""
@@ -1271,7 +1362,8 @@ class AttnLayer:
             self._dm(
                 "attn_merge16_dm.cpp" if r16 else "attn_merge_dm.cpp", merge_set, rt, b1, ttnn.NOC.NOC_1,
                 ct=ct + ([M_CTL] if r16 else []),
-                defines=[("HY4A_SINK_ARGS", "1")] if self.sink_args else [],
+                defines=([("HY4A_SINK_ARGS", "1")] if self.sink_args else [])
+                + ([("HY4A_FIXED_ORDER", "1")] if self.fixed_order else []),
             ),
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / ("attn_merge16_compute.cpp" if r16 else "attn_merge_compute.cpp")),
@@ -1452,10 +1544,52 @@ class AttnLayer:
         self.set_key_frames(tables)
         self._programs = {k: v for k, v in self._programs.items() if k[0] != "p1"}
 
+    def set_key_rank(self, rank):
+        """The current layer's rank among the key store's layer slots (set_keys gave the store; a LayerSet taken
+        with layer_set() keeps its own rank and its own key LayerNorm tensor)."""
+        assert self.key_geometry is not None and 0 <= int(rank) < self.key_geometry.kind.layers
+        self.key_rank = int(rank)
+        self._programs = {k: v for k, v in self._programs.items() if k[0] != "p1"}
+
     def set_key_frames(self, tables=None):
         if tables is None:
             tables = [self.key_geometry.identity_table(u) for u in range(L.ROWS)]
         self.key_frames.write([v for t in tables for v in t])
+
+    # ------------------------------------------------------------------------------------------ the index query
+    def set_scan(self, scan):
+        """The scan whose query P1 writes (fused/indexer_scan Scan with ScanConfig(query_rows=True), 8 users = the 8
+        token rows): its query tensor (per user 4 BF16 tiles [32 heads x 32 dims]) and its step tensor (a 128-byte
+        page per user; P1 writes words 16..31, the 32 head-sum multipliers = the head weights, unfolded; words 4, 5,
+        the context length and the centre, stay the host's)."""
+        assert self.index_query, "AttnLayer(index_query=True)"
+        assert scan.cfg.query_rows and scan.cfg.users == L.ROWS and scan.cfg.selectors == "l1", scan.cfg
+        self.scan_qt, self.scan_step = scan.qt, scan.step
+        self._programs = {k: v for k, v in self._programs.items() if k[0] != "p1"}
+
+    def idx_prefill(self, coord, query, head_w=None):
+        """What an ABSENT chip ``coord`` would have landed on the idx cores with Xa, as arena updates for every chip
+        that takes part: its index head's query for the token rows [8, 128] (BF16 values, the pre group's tiles
+        19..22) and, for chip 22, its pool tile, the head weights [8, 32]."""
+        chip = self.topo.chip(coord)
+        items = [(self.lay.idx_land + chip * P.IDX_TILES * ROW_TILE, bf16_bytes(L.to_row_tiles(query)))]
+        if head_w is not None:
+            assert L.pool_of(chip, True)[0] == "head_w"
+            items.append((self.lay.idx_w, bf16_bytes(L.to_row_tiles(head_w))))
+        return {(c, IDX): list(items) for c in self.topo.chips}
+
+    def read_idx(self, coord, image=None):
+        """ "landed": the 32 chips' index-query tiles as they landed on the chip's idx core, [32 heads, 8 token rows,
+        128] (the device's frame: RoPE on the leading 64 dims, Hadamard basis); "head_w": the head-weight tile as it
+        landed, [8 token rows, 32 heads]; "own": the chip's own tiles in its pre hub's output buffer, [8, 128]."""
+        image = self.read_arena(coord) if image is None else image
+        tiles = lambda core, off, n: L.from_row_tiles(bytes_bf16(self.arena_bytes(image, core, off, n * ROW_TILE), (n, ROW_TILE // 2)))
+        landed = tiles(IDX, self.lay.idx_land, CHIPS * P.IDX_TILES).reshape(L.ROWS, CHIPS, L.IDX_DIM).permute(1, 0, 2)
+        return {
+            "landed": landed.contiguous(),
+            "head_w": tiles(IDX, self.lay.idx_w, 1),
+            "own": tiles(PRE_HUB, self.lay.pre_out + P.PRE_IDX * ROW_TILE, P.IDX_TILES),
+        }
 
     def key_prefill(self, coord, tile):
         """What an ABSENT chip ``coord`` (one of chips 18..21 of a full layer) would have landed with Xa's pool op,
