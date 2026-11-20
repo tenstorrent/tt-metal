@@ -342,6 +342,7 @@ def test_shared_step(mesh_device):
 
     layer = 1
     l1 = lambda: ttnn.get_memory_view(mesh_device, ttnn.BufferType.L1).total_bytes_allocated_per_bank
+    rel = lambda x, y: float((x.double() - y.double()).pow(2).sum().sqrt() / y.double().pow(2).sum().sqrt())
     case16 = Case2(mesh_device, rows=16, mask=0x01FF, sink_args=True, p2_alone=True)
     with16 = l1()
     case8 = LayerCase(mesh_device, layer, host=case16.a)
@@ -357,8 +358,10 @@ def test_shared_step(mesh_device):
             assert not status, f"turn {turn}: words not at rest after the 8-row step: {status}"
             shared_f.append(a8.read_root()["f"].clone())
             differ = int((shared_f[-1] != shared_f[0]).sum())
-            logger.info(f"HY4_MK8A shared step turn {turn}: the 8-row step's F differs from turn 0's in {differ} of {shared_f[0].numel()} elements")
-            assert differ == 0, f"turn {turn}: the 8-row step gives another F after a 16-row launch ({differ} elements)"
+            logger.info(
+                f"HY4_MK8A shared step turn {turn}: the 8-row step's F against turn 0's: {differ} of {shared_f[0].numel()} "
+                f"elements differ, relative rms difference {rel(shared_f[-1], shared_f[0]):.3e}, largest {float((shared_f[-1] - shared_f[0]).abs().max()):.3e}"
+            )
         if mask is None:
             break
         case16.mask = mask
@@ -384,15 +387,28 @@ def test_shared_step(mesh_device):
         f"HY4_MK8A shared step: persistent L1 per core: {with16} B with the 16-row layer, {both} with the 8-row set "
         f"beside it, {released} after their release, {l1()} with the 8-row layer of its own"
     )
-    a.run_p1()
-    a.run_p2()
-    if not A.is_mock():
+    own_f = []
+    for run in range(3):  # (the step's own run-to-run difference: the merges take the partials in arrival order)
+        a.run_p1()
+        a.run_p2()
+        if A.is_mock():
+            break
         ttnn.synchronize_device(mesh_device)
+        status = a.status()
+        assert not status, f"own layer, run {run}: words not at rest: {status}"
+        own_f.append(a.read_root()["f"].clone())
+    if not A.is_mock():
         check_layer(case, f"shared step: layer {layer} on a layer of its own")
-        f = a.read_root()["f"]
-        differ = int((f != shared_f[0]).sum())
-        logger.info(f"HY4_MK8A shared step: F on a layer of its own differs from F on the shared layout in {differ} of {f.numel()} elements")
-        assert differ == 0, f"the 8-row step on the shared layout gives another F than on a layer of its own ({differ} elements)"
+        own = max(rel(own_f[i], own_f[0]) for i in (1, 2))
+        between = max(rel(f, own_f[0]) for f in shared_f)
+        turns = max(rel(f, shared_f[0]) for f in shared_f[1:])
+        logger.info(
+            f"HY4_MK8A shared step: relative rms difference of F: between runs of the step on a layer of its own {own:.3e} "
+            f"({[int((own_f[i] != own_f[0]).sum()) for i in (1, 2)]} elements differ); between the turns on the shared "
+            f"layout {turns:.3e}; shared layout against own layer {between:.3e}"
+        )
+        # the step on the shared layout must be the step on its own layer up to what two runs of the latter differ by
+        assert between <= max(4 * own, 1e-6) and turns <= max(4 * own, 1e-6), (own, turns, between)
     ttnn.deallocate(case.kv)
     ttnn.deallocate(case.sel)
     a.release()

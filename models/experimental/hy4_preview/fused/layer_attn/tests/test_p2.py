@@ -66,7 +66,9 @@ class Case2:
     def __init__(self, mesh_device, chips=None, seed=0, counts=COUNTS, **kw):
         self.mesh = mesh_device
         ref, _, _ = random_reference(seed, False)
-        self.lw = L.layer_weights(ref.weights(), None)
+        # (lw: the weights object another case of the same layer already holds: a second program set then reads the
+        # host's streams instead of packing its own)
+        self.lw = kw.pop("lw", None) or L.layer_weights(ref.weights(), None)
         self.virtual = kw.get("virtual")
         keep_out = kw.pop("keep_out", True)  # the attention cores also write their partials to the out tensor
         if MERGE_FP32 is not None:
@@ -395,7 +397,7 @@ def test_mock_shared(mesh_device):
     case16 = Case2(mesh_device, rows=16, sink_args=True)
     with16 = l1()
     case16.a.run_p2()
-    case8 = Case2(mesh_device, host=case16.a, sink_args=True)
+    case8 = Case2(mesh_device, host=case16.a, sink_args=True, lw=case16.lw)
     a = case8.a
     assert a.arena is case16.a.arena and a.words is case16.a.words and a.site is case16.a.site
     assert a.post.weights is case16.a.post.weights and a.lay.arena == case16.a.lay.arena
