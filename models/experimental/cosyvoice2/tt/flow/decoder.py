@@ -92,6 +92,7 @@ import torch.nn.functional as F
 from loguru import logger
 
 import ttnn
+from models.common.sdpa_precision import sdpa_precision_for
 
 from ..hifigan.conv import TtConv1d, accurate_compute_config
 from .encoder import CHUNK_SIZE_UP, chunk_causal_bias_torch, subsequent_chunk_mask_torch
@@ -667,6 +668,8 @@ class TtBasicTransformerBlock:
         self.fused_qkv = flow_fused_qkv()
         self.fused_sdpa = flow_fused_sdpa()
         self.cc = flow_matmul_config(device)
+        # Prefill SDPA ignores compute_kernel_config: sdpa_precision_for gives the recipe it ran.
+        self.sdpa_precision = sdpa_precision_for(self.cc)
         self.sdpa_program_config = (
             ttnn.SDPAProgramConfig(
                 compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
@@ -732,6 +735,7 @@ class TtBasicTransformerBlock:
             scale=self.scale,
             program_config=self.sdpa_program_config,
             compute_kernel_config=self.cc,
+            precision=self.sdpa_precision,
         )
         return out if dt == ttnn.bfloat16 else ttnn.typecast(out, dt)
 
