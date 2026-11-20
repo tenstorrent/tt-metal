@@ -4,7 +4,8 @@
 """RoutedExperts(row_mask=True) on one chip: rows that do not decode in a pass pick nothing and cost nothing.
 
     HY4_MOCK=1 run_in_ktree.sh mlpt_mask_mock <this file>
-    HY4_MOE_BOARD=1 TT_METAL_OPERATION_TIMEOUT_SECONDS=15 run_in_ktree.sh mlpt_mask_chip <this file> -x
+    HY4_MOE_BOARD=1 TT_METAL_OPERATION_TIMEOUT_SECONDS=15 run_in_ktree.sh mlpt_mask_chip <this file> -x -k chip
+    ... mlpt_mask_none <this file> -x -k none      (no row decodes: its own job, the last one)
 
 The chip program of tests/test_moe_chip.py (router on the chip, routed experts + the shared expert as two BFP4 terms,
 random weights, rectangular placement) with the mask word set to MASKS in turn, x the same random rows every time
@@ -29,7 +30,10 @@ from models.experimental.hy4_preview.fused.moe.tests.test_routed import FID, FID
 from models.experimental.hy4_preview.tests.common import pcc
 
 E = 256
-MASKS = [0xFF, 0x0F, 0xA5, 0x80, 0x00, 0xFF]  # (all rows again at the end: the word is state, not a latch)
+MASKS = [0xFF, 0x0F, 0xA5, 0x80, 0xFF]  # (all rows again at the end: the word is state, not a latch)
+# No row decodes: the union is the plain slot alone (U = 1) with weight 0 on every row. A case of its own, run last
+# and alone (test_row_mask_none): U = 1 has run on the board in the given-routing build only.
+NONE = [0xFF, 0x00, 0xFF]
 
 
 def expect(x, mask, ids, weights, gate, up, down):
@@ -47,6 +51,15 @@ def expect(x, mask, ids, weights, gate, up, down):
 
 @pytest.mark.parametrize("args", ["sync", "launch"])
 def test_row_mask_chip(device, args):
+    run_masks(device, args, MASKS)
+
+
+@pytest.mark.parametrize("args", ["sync", "launch"])
+def test_row_mask_none(device, args):
+    run_masks(device, args, NONE)
+
+
+def run_masks(device, args, masks):
     launch = args == "launch"
     sh = L.tp_share(32)
     gate, up, down = random_share_weights(sh, E + 1)  # the shared expert: stream entries E and E + 1 (two terms)
@@ -68,7 +81,7 @@ def test_row_mask_chip(device, args):
     g_gate, g_up, g_down = (value(gate), value(up), value(down)) if not MOCK else (None, None, None)
     r_scores, r_ids, r_w = L.route_golden(x, weight, bias)
     full = None
-    for n, mask in enumerate(MASKS):
+    for n, mask in enumerate(masks):
         op.set_rows(mask)
         op(w_gu, w_dn)
         if MOCK:
