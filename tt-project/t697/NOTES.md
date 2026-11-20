@@ -164,3 +164,67 @@ speed-relevant.
 - VAE decode profile lines: device (dispatch) 0.71 s, readback_join 0.42 s of the 2.35 s; the remainder is waiting
   for the device inside the 13 waves.
 - Rows: t2v 73659 -> bucket 73728 (9216 per device); fl2v -> 77824.
+
+## Run 2723 (2026-11-19 23:24 PST to 2026-11-20): baseline, A/B, profile attempt
+
+blx06 after its soft reboot (booted 22:34:58 PST 11-19): 32 x 1 GiB hugepages (`Hugetlb 33554432 kB`, 2 MB pool 0).
+Every job below ran on that boot except cold 660 (pre-reboot, pre-hugepages). base 675 was cut by the reboot and
+resubmitted once as 681. Chips after every job: 32. Job outcomes: `chain697.results`. Table: `python3 -I times697.py`.
+
+```
+job tag wall enc denoise step1 steps2-4 vae audio other ops video_sha
+cold warm0 253.35 24.68 51.54 44.82 2.21/2.24/2.24 88.83 88.28 0.03 24981 a28d6826e9
+base seed0 11.07 0.23 9.33 2.55 2.25/2.25/2.25 1.36 0.08 0.07 12576 4312765727
+base seed1 11.17 0.24 9.41 2.61 2.25/2.26/2.26 1.36 0.08 0.08 12576 67bbd58986
+base seed2 11.17 0.23 9.43 2.62 2.26/2.26/2.25 1.36 0.07 0.07 12576 af7a75577c
+base warm0 36.94 3.92 12.50 5.73 2.24/2.24/2.24 12.60 7.84 0.08 24243 a28d6826e9
+base8k seed0 11.01 0.24 9.28 2.51 2.25/2.25/2.25 1.33 0.09 0.07 12576 4312765727
+base8k seed1 10.93 0.24 9.25 2.44 2.26/2.26/2.26 1.34 0.07 0.03 12576 67bbd58986
+base8k seed2 11.14 0.24 9.40 2.60 2.25/2.26/2.25 1.35 0.08 0.07 12576 af7a75577c
+base8k warm0 64.65 15.06 26.24 19.55 2.19/2.23/2.23 14.35 8.92 0.08 24243 a28d6826e9
+base2 seed0 10.99 0.27 9.22 2.44 2.25/2.25/2.25 1.35 0.08 0.07 12576 4312765727
+base2 seed1 11.23 0.24 9.47 2.64 2.26/2.27/2.26 1.36 0.07 0.08 12576 67bbd58986
+base2 seed2 11.01 0.23 9.32 2.51 2.26/2.26/2.25 1.36 0.07 0.03 12576 af7a75577c
+base2 warm0 35.47 3.46 12.43 5.70 2.22/2.23/2.24 11.51 7.98 0.08 24243 a28d6826e9
+prof seed0 11.16 0.23 9.40 2.62 2.24/2.25/2.25 1.36 0.09 0.08 12576 4312765727
+prof warm0 227.46 26.82 62.50 55.74 2.22/2.24/2.25 38.79 99.25 0.10 24243 a28d6826e9
+names seed0 11.32 0.39 9.42 2.61 2.26/2.25/2.26 1.37 0.07 0.07 12576 4312765727
+names warm0 37.81 3.74 13.39 6.61 2.24/2.25/2.25 11.83 8.76 0.09 24243 a28d6826e9
+```
+
+Findings (steady clip = seeds after the warm gen, 10Eros t2v 10 s, 243 frames 1344x768, 4 forwards):
+- Steady clip wall 10.93-11.23 s (9 clips, 3 jobs). Denoise 9.2-9.5 s (84%): 4 steps, steady step 2.25 s (4 x 2.25 = 9.0 s,
+  81%), step 1 costs 0.2-0.4 s more. VAE 1.33-1.36 s (12%; `readback_join` 0.48 s of it, 0.61 GB read back).
+  Encoder 0.23 s, audio 0.08 s. Program cache misses 0 on warm clips. 12576 ops per clip: encoder 1957, step 1 1231,
+  steps 2-4 1193 each, VAE 5806, audio 3 (op-id ranges in `gen_*.json`).
+- Output is deterministic: seed-0 mp4 sha256 4312765727... in base, base8k, base2, prof and names.
+- 8192-byte fabric packets (base8k 689) against the served 4352 (base 681, base2 694), A-B-A on one boot: no difference
+  (steady step 2.25 s in all three; wall 10.93-11.14 against 10.99-11.23). Dropped as a candidate.
+- Profiler overhead on a steady clip: about 0-1% (prof 11.16 s, names 11.32 s; steps 2.24-2.26 s). First profiled gen
+  recompiles kernels (prof warm0 227 s; cache now in `jit_prof`).
+- OPEN: ops CSV empty. In prof (683) and names (695) the test PASSED, the last log lines are the clock solver's
+  ("link sync precision over 128 of 128 links ..."), then the process never exits and the broker ends the job as hung
+  about 5 min later; `ops.csv` is 0 bytes (the file is opened in the consumer's constructor, `ops_csv.cpp:19`; rows are
+  written only by `write_csv()` after `Service::detach_receiver`'s `wait_acks`, `service.cpp:183-199`). The 10-op smoke
+  (647) wrote its CSV. So the stall is in the profiler teardown before the CSV write: a slow drain or a deadlock.
+- `out_names/names.tracy` on g14blx06 (95 MB) has the host op records (names per GLOBAL CALL COUNT; no device zones).
+
+Chain `chain697b` (detached from run 2723, rc file `state/runs/2723/chain697b.rc`): blx06 job 702 = `run697.sh prof2`,
+the prof job again with a watch: after PASSED it prints every 30 s the ops.csv size, RSS and the 10 busiest threads
+(name, state, CPU ticks), which keeps the broker's no-output timer off and gives the teardown about 1000 s.
+Results: `chain697b.results`, `/home/smarton/fasth3/data/t697/out_prof2/` (ops.csv over 400 MB stays on g14blx06).
+
+Next steps (continuation):
+1. Read job 702's log (`out_prof2/*.log`, lines "watch +"): ops.csv size at the end; which threads gained ticks
+   (`sp-con:ops-csv` busy = slow drain, give it less data: `T697_WARM=0`, or one stage; all asleep = deadlock, report it).
+2. With a CSV: device time per op = DEVICE KERNEL DURATION [ns], key (DEVICE ID, GLOBAL CALL COUNT); op names from
+   names.tracy (`<tree>/build/tools/profiler/bin/tracy-csvexport -m -s ";"`; last number of a TT_DNN_DEVICE_OP message
+   = (GLOBAL CALL COUNT << 10) + DEVICE ID; ids repeat run to run: op counts are identical). Sum per stage with the
+   op-id ranges in `out_prof2/gen_*.json`; top 15 ops; compare device time per step with the 2.25 s step wall.
+3. Host side without a device job: timestamps of the device-0 TT_DNN_DEVICE_OP messages in names.tracy give wall time
+   per op name per stage (time to the next op); `-u -t <zone>` gives LaunchProgramAsync, WriteRuntimeArgsToDevice,
+   FDMeshCommandQueue::finish totals inside a step.
+4. Candidates (leads, not yet sized with device data or checked against the Tried ledger, GAINS.md, t412/t407 plans):
+   the 4 host-dispatched denoise steps (9.0 s, 1193 ops each, not traced on 4x8); step-1 extra 0.2-0.4 s;
+   VAE readback_join 0.48 s. Then send the ranked list to sulphur (`ttp note --reply 8cc1199f21149232`).
+5. Skill report: part 2 sent in run 2723 (below); add job 702's result.

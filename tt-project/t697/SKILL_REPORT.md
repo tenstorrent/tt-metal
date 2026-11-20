@@ -24,3 +24,13 @@ Wrong or missing
 - Examples use `./your_program`. A pytest line would help: `TT_METAL_STREAMING_PROFILER=1 TT_METAL_STREAMING_PROFILER_OPS_CSV=ops.csv pytest <test id>`.
 
 Not tested yet: the profiler on the full 10Eros pipeline and its overhead. That run is next in the blx06 queue; I will add its result.
+
+## Part 2 (2026-11-20, full 10Eros H3 pipeline, blx06, 32 chips)
+
+- `TT_METAL_STREAMING_PROFILER=1` with `_OPS_CSV` ran the full pipeline (about 37,000 programs) with about 0-1%
+  overhead on a steady clip (11.16 s against 10.99-11.23 s without it) and the same output video (same sha256).
+- The ops CSV was empty in 2 of 2 jobs (blx06 683, 695): after the test passed the process never exited, and the
+  broker ended it as hung 5 min later. The CSV is written only at teardown, so nothing was saved. The 10-op smoke
+  run on the same mesh wrote its CSV. Cause not yet known (slow drain or deadlock in the profiler teardown);
+  job 702 reruns it with a thread watch and about 1000 s for the teardown.
+- The op-name join through Tracy (`TTNN_OP_PROFILER=1`, tracy-capture, `tracy-csvexport -m`) worked on the full run.

@@ -35,7 +35,7 @@ run() { # run <test> <log name>: one pytest process, interrupted (mesh closed) 3
   say "start $log ($left s left)"
   T697_END=$((END - 60)) timeout --foreground -s INT -k 20 $((left - 30)) python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv \
     -p no:cacheprovider --timeout=$((left - 45)) "$DRV::$test" > >(tee -a $OUT/$log.log) 2>&1 &
-  child=$!; wait $child; rc=$?
+  child=$!; echo $child > $OUT/$log.pid; wait $child; rc=$?
   while kill -0 $child 2>/dev/null; do wait $child; rc=$?; done
   child=
   say "end $log rc=$rc"
@@ -52,6 +52,22 @@ capture_end() { # the capture tool saves and exits once the client disconnects
   say "capture file: $(ls -la $OUT/$1.tracy 2>&1 | cut -c1-120)"
 }
 
+watch() { # watch <log name>: once the test has passed, print the process's busiest threads every 30 s (state, CPU ticks).
+  # Jobs 683 and 695 never exited after PASSED and left ops.csv empty: this keeps the broker's no-output timer off and
+  # shows whether the profiler's teardown is draining (threads gain ticks) or stuck (all asleep).
+  local log=$1 tpid py t0 t
+  while [ ! -s $OUT/$log.pid ]; do sleep 2; done
+  tpid=$(cat $OUT/$log.pid)
+  while kill -0 $tpid 2>/dev/null && ! grep -q PASSED $OUT/$log.log 2>/dev/null; do sleep 5; done
+  py=$(ps -o pid= --ppid $tpid | head -n 1 | tr -d ' '); t0=$(date +%s)
+  while [ -n "$py" ] && kill -0 $py 2>/dev/null; do
+    say "watch +$(( $(date +%s) - t0 ))s after PASSED: pid $py, ops.csv $(stat -c %s $OUT/ops.csv 2>/dev/null) bytes, rss $(awk '/VmRSS/ {print $2}' /proc/$py/status 2>/dev/null) kB"
+    for t in /proc/$py/task/*; do
+      echo "$(tr ' ' '_' < $t/comm 2>/dev/null) $(awk '{n=split($0,a,") "); split(a[n],b," "); print b[1], b[12]+b[13]}' $t/stat 2>/dev/null)"
+    done | sort | uniq -c | sort -k4 -rn | head -n 10
+    sleep 30
+  done
+}
 case $J in
 smoke) # the tt-profiler skill's streaming commands on a few ops, same mesh and fabric as the served model
   export TT_METAL_CACHE=$R/jit_prof
@@ -109,6 +125,12 @@ prof) # streaming profiler with the ops CSV: one warm gen, then seed 0
     T697_WARM=1 T697_SEEDS=0 run test_t697_eros prof; rc=$?
   say "ops.csv: $(wc -l < $OUT/ops.csv 2>/dev/null) lines, $(stat -c %s $OUT/ops.csv 2>/dev/null) bytes"
   ;;
+prof2) # prof again with the teardown watch (jobs 683 and 695 hung after PASSED with an empty ops.csv)
+  watch prof2 & wpid=$!
+  TT_METAL_CACHE=$R/jit_prof TT_METAL_STREAMING_PROFILER=1 TT_METAL_STREAMING_PROFILER_OPS_CSV=$OUT/ops.csv \
+    T697_WARM=1 T697_SEEDS=0 run test_t697_eros prof2; rc=$?
+  kill $wpid 2>/dev/null || true; wait $wpid 2>/dev/null || true
+  say "ops.csv $(stat -c %s $OUT/ops.csv 2>/dev/null) bytes" ;;
 names) # the same plus host op records to a Tracy capture, to name each GLOBAL CALL COUNT
   capture_start names
   TT_METAL_CACHE=$R/jit_prof TRACY_PORT=$port TTNN_OP_PROFILER=1 TT_METAL_STREAMING_PROFILER=1 \
