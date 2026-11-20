@@ -199,7 +199,8 @@ same job:
 - BFP4 experts: exact arithmetic on the BFP4 weights against the reference pcc 0.9918 to 0.9990, gain 0.991 to
   0.994 (the format's own); "p02" on 32 chips: F against exact arithmetic on the BFP4 weights pcc 1.00000, gain
   0.9993 to 1.0000 (custom_mm: 0.9866).
-- router: near ties only; on HF's own input 4 of 40 rows differ from HF's picks by one or two experts.
+- router: near ties only: with each layer fed HF's streams, 6 of the 40 rows differ from HF's picks by one or two
+  experts (314 of 320 picks shared), and a host router on the device's own x gives the device's picks on all 40.
 
 Six layers free-running from HF's embedding (tests/test_chain.py; mk11_chain_acc: `hy4_decode_L6_P31_T32`, 4 steps
 x 8 users = 32 rows, 0 to 2 cached rows per chip and user; mk11_chain1022_acc: `hy4_decode_L6_P1022_T6`, 6 distinct
