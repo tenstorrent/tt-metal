@@ -8,6 +8,9 @@ row=$(grep " $J: blx06 job " "$D/chain716.results" 2>/dev/null | tail -1)
 v=$(tail -1 "$C" 2>/dev/null)
 case "$row" in *"complete=yes chips_after=32 tree=restored"*) ;; *) echo "t716 $J: job not complete: ${row:-no result row}"; exit 1 ;; esac
 case "$v" in "VERDICT: PASS "* | "VERDICT: STOP "*) ;; *) echo "t716 $J: no verdict: $v"; exit 1 ;; esac
+K=/home/smarton/fasth3/tt-metal/tt-project/state/runs/2781
+[ -n "$2" ] || /home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp checks --result $K --passed >/dev/null 2>&1 ||
+  { echo "t716 $J: ttp checks on 2aa2c934a83 have not passed (see $K/checks.out)"; exit 1; }
 python3 - "$C" "$row" "${TTP_RESULT:?}" "$J" <<'EOF'
 import json, re, sys
 
