@@ -77,3 +77,45 @@ core with 8 cores reading), then spends 19 us in software on its BRISC (cutting 
 256 candidates at about 60 ns each), then the hub merges 8 rows in 26 us. With the weights buffered before x the
 tile comes at 13 us whatever the matmul (standard, hifi_mm with one or two accumulators, 8 or 48 K tiles a call).
 The cores' RISCs are slow: count instructions, not operations, when software is on the critical path.
+
+## Status words, and what a broken hand-over does to the chip and to the 32-chip program
+
+The hub's status tensor (`read_output`, `MlpLayer.status()`): word 0 launches; 1 ST_GATE_UP, 2 ST_FINISH, 3 ST_DOWN,
+4 ST_ROUTER as `noc x << 24 | noc y << 16 | code` of the last core of that role that reported; 5 ST_HUB.
+| word | code | meaning |
+|---|---|---|
+| ST_GATE_UP, ST_FINISH, ST_DOWN | 1 | the core's wait for the hub's release ran out: it ended with an empty work list |
+| | 2 | a wait for another core's hand-over ran out after the release |
+| | 3 | a NoC send could not be issued or was not acknowledged in time |
+| ST_ROUTER | 1 (written by the hub) | the hub's wait for the router cores' rows / scores ran out |
+| | 5 | router_rows: a row's list could not be sent |
+| | 6 | router_rows: another column's list did not arrive; the row was merged from what was there |
+| | 7 | router_prefetch / router_rows: the core's start word never came |
+| | 8 | router_cut2: the core's NCRISC did not answer; the BRISC cut the rows itself |
+| ST_HUB | 1 to 4 | the hub could not send x / the meta page / the release / was not acknowledged |
+| | 6 | fin_count="relay": not every finisher's total arrived (or a forward could not be issued) |
+
+**Every bound of the piece is the same number of polls (HY4_SPIN_LIMIT) and most of them start at launch.** So one
+missing hand-over early in the chain ends the whole chip's program with a status on every later stage, at about the
+same moment: run on purpose on one chip (`tests/test_router_time.py::test_router_drain`, a hub that does not send
+the router cores' start word; log `mlpt_rt_drain`): ST_ROUTER code 7, and ST_GATE_UP / ST_FINISH / ST_DOWN code 1,
+because the expert cores' wait for the release ran out while the hub was still waiting for the router cores. Every
+core ended; the router cores' readers had streamed every block and their compute kernels had taken every block
+without a matmul (end marks on all eight); nothing was left waiting on a circular buffer. After such a launch the
+host clears the hand-over words (`reset_sync` / `MlpLayer.reset`): late counts may have been left in them.
+
+**What the 32-chip MLP program does when ONE chip's router fails (read from the source, not provoked):**
+1. that chip's expert cores report code 1 and end; its down cores, released or not, write their output tiles (zeros
+   for an empty union, `down_writer.cpp`) and count themselves in SEM_OUT;
+2. its hub returns from the MoE part by its own bounds (with the relay: ST_HUB 6 after the relay loop's bound),
+   finds SEM_OUT complete and hands the chip's partial, which is ZERO, to the transport as usual
+   (`layer_mlp/kernels/mlp_hub.cpp`);
+3. so the root's reduce sees a partial from every chip and no wait of the transport runs out: F is the sum of the
+   other 31 shares, about 3 % short, and NOTHING on the root says so. The only record is that chip's MoE status
+   words, which `MlpLayer.status()` reads;
+4. and the hub clears its status words at the start of every launch. In a traced step of many layers the next MLP
+   program therefore erases them: after the step the host cannot tell that a layer ran with a chip missing.
+What would close 3 and 4 (not built, the default path of the hubs would change): a word the hub does NOT clear,
+counting the launches that ended with any of words 1 to 5 set (folded in before the words are zeroed at the next
+launch), read by the host once per step; and, if a wrong F must never travel, the hub handing its status to the
+transport with the partial so that the root's reduce can mark F.
