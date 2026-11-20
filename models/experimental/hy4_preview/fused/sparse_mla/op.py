@@ -19,7 +19,9 @@ kv    (from prefill, and from ``append``) the prefill stack's packed KV storage 
 sel   (from the selection: pieces 4 and 6) uint32 [1, 1, 1 + users, topk] ROW_MAJOR, any buffer a TensorAccessor
       reads: row 0 = how many of each user's picks this chip holds, row 1 + u = their rows in this chip's slab
       of the user's slot (row(p) = (p // 4096) * 128 + p % 128), valid entries first, any order, no holes. It
-      must be complete when the program starts.
+      must be complete when the program starts: four kernels read the count row, each at its own start. Each
+      clamps a count to topk at the read (kernels/sm_dm.hpp COUNT_CAP), so a count row holding anything gives
+      the same chunks on every core.
 q     (from the query all-to-all: piece 7) page (u, g) = the absorbed queries of heads 8g .. 8g + 7 of user u:
       reference/attention_decode.py ``latent_queries`` (q_nope W_k | q_rope), [8, 576] BF16 as 18 tiles of
       [8, 32], in the cache's frame (tt/frames.py tail_to_device) and NOT scaled (the softmax scale 1/16 is

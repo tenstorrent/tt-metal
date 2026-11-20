@@ -20,6 +20,7 @@
 #include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
 
 #include "sm_common.hpp"
+#include "sm_dm.hpp"
 
 void kernel_main() {
 #ifdef SM_NOP
@@ -78,9 +79,11 @@ void kernel_main() {
         noc_async_read(sel.get_noc_addr(1 + block), reinterpret_cast<uint32_t>(early_ids), CHUNK * sizeof(uint32_t));
     }
     noc_async_read_barrier();
+    // (clamped to the table's capacity like every other reader of the count row: sm_dm.hpp COUNT_CAP)
+    static_assert(get_named_compile_time_arg_val("topk") == sm::COUNT_CAP);
     uint32_t counts[sm::MAX_USERS];
     for (uint32_t u = 0; u < USERS; ++u) {
-        counts[u] = header[u];
+        counts[u] = sm::clamp_count(header[u]);
     }
 
     sm::for_each_chunk<USERS, GROUPS, CHUNK>(counts, block, [&](uint32_t u, uint32_t c, uint32_t valid) {

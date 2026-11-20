@@ -36,6 +36,14 @@ inline __attribute__((always_inline)) bool wait_min_bounded(volatile tt_l1_ptr u
     return wait_bounded([&]() { return *sem >= value; });
 }
 
+// A row of the selection table holds COUNT_CAP ids (the op's "topk"; sm_reader.cpp asserts that they agree). Every
+// kernel that reads the count row clamps to it, so all of them (the row reader, the K sender and receiver, the
+// attention core's io kernel) hold the same counts whatever the table holds, and the copy the io kernel hands to
+// the compute kernel, two counts of 16 bits per word, is exact: no count can make the reader and the compute
+// kernel disagree about the chunks.
+constexpr uint32_t COUNT_CAP = 2048;
+constexpr uint32_t clamp_count(uint32_t n) { return n > COUNT_CAP ? COUNT_CAP : n; }
+
 // The per-user valid counts, row 0 of the selection table, through `scratch_cb` (one page, never pushed).
 template <uint32_t USERS, typename Accessor>
 inline __attribute__((always_inline)) void read_counts(const Accessor& sel, uint32_t scratch_cb, uint32_t* counts) {
@@ -44,7 +52,7 @@ inline __attribute__((always_inline)) void read_counts(const Accessor& sel, uint
     noc_async_read(sel.get_noc_addr(0), reinterpret_cast<uint32_t>(hdr), USERS * sizeof(uint32_t));
     noc_async_read_barrier();
     for (uint32_t u = 0; u < USERS; ++u) {
-        counts[u] = hdr[u];
+        counts[u] = clamp_count(hdr[u]);
     }
 }
 
