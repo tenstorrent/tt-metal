@@ -219,7 +219,8 @@ class Chain:
             f"{ {k: round(v, 3) if isinstance(v, float) else v for k, v in dram.items()} }; program-cache entries {mesh_device.num_program_cache_entries()}"
         )
         # (the storage is sized for the longest row: a row's golden holds its positions up to N + steps - 2)
-        max_rows = max(row_of(g["meta"]["prompt_len"] + g["meta"]["steps"] - 2, block) + 1 for g, _, block in self._rows(0))
+        spans = [(self.goldens[P], block_of(P)) for P, _ in self.mix] if self.mix else [(self.g, BLOCK)]
+        max_rows = max(row_of(g["meta"]["prompt_len"] + g["meta"]["steps"] - 2, block) + 1 for g, block in spans)
         self.cfg = SL.SparseMlaConfig(rows_per_slot=32 * -(-max_rows // 32), num_layers=layers)
 
     def set_batch(self, batch, steps=1):

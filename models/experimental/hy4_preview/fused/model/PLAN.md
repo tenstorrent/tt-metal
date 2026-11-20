@@ -2254,3 +2254,45 @@ Lessons of this stretch (rules for whoever continues):
 - Every Bash call is a new shell: the commit identity goes on the same command line as the commit.
 - pytest's own timeout (run_in_ktree.sh: 900 s by default) would kill a long device job in mid-run: set
   HY4_TEST_TIMEOUT and HY4_JOB_TIMEOUT above the job's length before a long acceptance run.
+
+## 50. The coexistence form on the fused ends (2026-11-20 14:15 to 15:00 UTC; tests/test_coexist.py form "fused", tests/test_pool.py; worktree branch hy4-kernel/model-coexist)
+
+The traced coexistence tests no longer build the ttnn-module ends; the forms "ends_first" and "ends_late" are gone
+from tests/test_coexist.py (section 28 keeps their record), "no_ends" stays, "fused" is the default.
+THE FORM. Nothing of ours exists before the prefill capture. After it, with the plugs in and the ballast out:
+Chain(head_site=True, wait_limit 30 M polls: test_step's), the weights, then `FusedEnds` (test_coexist.py: EndsIn
+with the checkpoint's table, the head's 32 streams, EndsHead, two id tensors T0 / T1, one kept-logits tensor), the
+eager step IN | 3 N layer programs | HEAD, the restore program made, launched and captured, our trace captured (ONE
+step: ids T0 -> T1, so a replay is idempotent with no host write), the plugs out, the start-up assert, the replays.
+A read of a step is `FusedEnds.read()`: the streams tensor itself (HEAD's site pass leaves the final streams there),
+the kept logits, T1 on the root. No trace output tensor exists.
+| what | value (mock mk11_cxf_mock1, mk11_poolf_mock1; board mk11_cxf_rp, mk11_poolf_s1b) |
+|---|---|
+| the reserve of 3 GB a chip | holds: 2,418 MB used (57 buffers; 2,419 MB in the pool form): fused weights 0.96 GB, the table 185,597,952 B a bank = 1.485 GB, the head stream 5,898,240 B a bank, constants and ids; 0 buffers outside |
+| the start-up assert on the board, before any replay | empty in all four classes; L1_SMALL 25 buffers = the prefill stack's 25 at its capture; L1 buffers that are neither the stack's (90) nor registered: 0 in every phase |
+| the registry | 28 L1 tensors (pool form 30): one more than the Stack's: `EndsHead.sync` (7,680 B a chip, written twice: zeros at allocation, then its words) |
+| the restore's plan | 21 zeroed ranges, 581,696 B a chip (unchanged); 7 stored tensors, 40,960 B (pool form 9 / 110,592 B): + `sync`; 6 semaphores; at most 45 runtime arguments on a core |
+| the streams tensor | declared scratch with no zero range (`hw.scratch(st.a.streams, [])` in FusedEnds: IN writes it whole before layer 0's P1 reads it): neither zeroed nor stored. (With the ttnn ends the test freed it; without the declaration its last host-written contents, 786 KB a chip, would enter the image.) |
+| L1 tensors per core beside the prefill stack | 418,688 B (the stack's 5,760 in it), largest free block 1,008,832 B; pool form 435,072 B (the stack's and the engine's 13,952 in it), 992,448 B |
+| gone with the ttnn ends | their 38 semaphore buffers in L1_SMALL, 10 counters in ordinary L1, 9 DRAM buffers, the order "the ends before the prefill stack", the L1 streams pages kept as a trace output |
+BOARD (6 layers, the prefill stack's rows = the OLD pairing and the old goldens: mechanics and regression; each job
+alone, -x, 30 s; health pairs 75 to 79 clean; no timeout):
+| job | result |
+|---|---|
+| mk11_cxf_rp: one round, the restore program | eager step = decode replay A = the replay after [prefill replay 29.5 ms, restore replay, RoPE tiles] in every bit of streams, logits and ids on 8 of 8 rows; registry read back equal after the restore (27 items, 622,656 B a chip); tokens 8 of 8, device logits vs the golden 0.996686, vs the reference tail on own streams 0.999993 (max abs 0.040); HEAD's canary 50 checks a step, 0 failed; the layers' canary clean; the stack's caches unchanged on 32 chips; restore 30 us as a trace of its own, 33 to 40 us enqueued before a decode replay |
+| mk11_cxf_multi: 5 rounds x [prefill replay, restore replay, inputs, 32 decode replays back to back, 4 single replays each read] | every round's last replay and 20 of 20 single replays bit-equal to replay A on 8 rows; 3.333, 3.332, 3.326, 3.330, 3.324 ms per decode replay, 3.327 before any prefill pass (4.67 with the ttnn ends; the units also write the kept logits here: a regression figure); 28 steps read through the ends, 0 off |
+| mk11_poolf_s1b: the pool mix, stage 1 | 8 conversations of 1 to 3 frames through the 3-frame workbench, 0 rows differ against slots prefilled alone; eager step = replay A bit for bit; tokens 8 of 8, per-row logits vs own golden 0.99594 to 0.99795; 48 pool rows changed, all at mapped decode positions (rows 6 and 7 in their 2nd / 3rd frame); bench 0 bytes; 3.550 ms per replay (4.923 with the ttnn ends) |
+| mk11_poolf_s2: stage 2, the five requests | as section 42's (frames, 3 evictions, 1 wait, 0 rows differ against slot 1); after every pass of a request [restore replay, registry read back, inputs, 4 decode replays]: 8 of 8 rows bit-equal to the run before (13 checks); after each of the 4 rebindings: the 7 rows that kept their conversation bit-equal to the run before (28 of 28), the row that changed against its golden only; 3.50 to 3.60 ms per decode replay throughout; binding 215 to 220 ms from the host (unchanged: the image rebuilt whole and three tables in Python) |
+BIT-EQUALITY, where it holds and where it cannot be asked. With `AttnLayer(fixed_order=True)` every comparison "against
+replay A / the run before" in both tests is now equality of every bit of the streams after the last layer, the
+logits and the ids, per row (`same_rows`); HY4_POOL_MIN_PCC is left only for a row against its GOLDEN. It holds:
+between the untraced eager step and the traced replay; between replays, single or back to back; across a prefill
+pass and the restore; for a row whose OWN cache rows another prefill made again in other frames (test_coexist's
+pool form is not rerun here; test_pool's rows are never re-made); and for a row that kept its conversation while
+ANOTHER row of the pass changed its own (other picks, another expert union in every MoE layer: the hub's union is in
+ascending expert order and a row's weights are zero on the slots it did not pick, so the row's sums do not see the
+others). It cannot be asked of the row that takes a new conversation. So a row's result does not depend on what
+shares its pass (6 layers, this mix; section 51 asks it again at 78 layers).
+A host-side failure on the way (mk11_poolf_s1, 62 s): KeyError in the Chain's storage sizing for a prompt that is not
+in its step table (2,073), before any fused program but the sanity one. The mock regression had run test_pool with
+the default prompt. Rule: the mock run before a board job uses the board job's own environment, whole.
