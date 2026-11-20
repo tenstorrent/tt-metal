@@ -72,6 +72,8 @@ POSITIONS = [5, 4096 + 3, 128 + 9, 20 * 4096 + 4 * 128 + 127, 10 * 4096 + 17 * 1
 
 class QueryCase(KeyCase):
     def __init__(self, mesh_device, chips=None, dry=False, **kw):
+        # (the projection groups at the fidelity the model piece runs, unless the environment says otherwise)
+        kw.setdefault("fidelity", os.environ.get("HY4_ATTN_FIDELITY", "recommended"))
         g = torch.Generator().manual_seed(17)
         slots = L.ROWS * Q_LAYERS
         keys_host = torch.randn(slots, Q_ROWS, L.IDX_DIM, generator=g).bfloat16().float()
@@ -148,6 +150,7 @@ def check_query(case, streams, label):
     ones = torch.ones(L.ROWS)
     h_mat = frames.hadamard(L.IDX_DIM).double()
     worst = {"rope": 1.0, "pass": 1.0, "all": 1.0}
+    gains = []
     own_equal = 0
     w_pcc = None
     for c in topo.chips:
@@ -159,6 +162,7 @@ def check_query(case, streams, label):
         # (the Hadamard matrix is symmetric and orthonormal up to its entries' BF16 rounding: @ H leads back)
         back, want_back = own.double() @ h_mat, want @ h_mat
         worst["all"] = min(worst["all"], pcc(want.float(), own))
+        gains.append(gain(want, own))
         worst["rope"] = min(worst["rope"], pcc(want_back[:, : L.ROPE].float(), back[:, : L.ROPE].float()))
         worst["pass"] = min(worst["pass"], pcc(want_back[:, L.ROPE :].float(), back[:, L.ROPE :].float()))
         if (L.pool_of(chip, True) or ("", 0))[0] == "head_w":
@@ -181,7 +185,7 @@ def check_query(case, streams, label):
     logger.info(
         f"HY4_MK8A {label}: status {status or 'empty'}; landed tiles the same on {same} of {len(topo.chips)} chips, own tiles "
         f"bit-equal to the pre group's output on {own_equal}; a chip's index query vs exact arithmetic on its stored weights: "
-        f"pcc min {worst['all']:.6f} (before the Hadamard basis: rope dims {worst['rope']:.6f}, pass dims {worst['pass']:.6f}); "
+        f"pcc min {worst['all']:.6f}, gain {min(gains):.4f} to {max(gains):.4f} (before the Hadamard basis: rope dims {worst['rope']:.6f}, pass dims {worst['pass']:.6f}); "
         f"head weights vs exact arithmetic on chip 22's stored weights: {'chip 22 absent' if w_pcc is None else f'pcc {w_pcc:.6f}'}; "
         f"vs the reference (Hy4Indexer.queries, index_to_device; heads of the chips that take part): pcc per token row "
         f"{min(rows_pcc):.6f} to {max(rows_pcc):.6f}, gain x q_a's norm scalar {min(rows_gain):.4f} to {max(rows_gain):.4f}; "
@@ -214,9 +218,9 @@ def check_query(case, streams, label):
     return dev_q, first["head_w"].clone(), images
 
 
-def check_scan(case, dev_q, head_w, images, before, label):
+def check_scan(case, dev_q, head_w, images, before, label, rewritten=False):
     """The module's "key" and "scan". ``before``: {coord: the chip's key store before this step}. Returns the stores
-    after it."""
+    after it. rewritten: the launch before wrote the same rows from the same input (no row of the store changes)."""
     a, scan, cfg = case.a, case.scan, case.scan_cfg
     topo = a.topo
     mesh = case.mesh
@@ -241,7 +245,7 @@ def check_scan(case, dev_q, head_w, images, before, label):
         f"HY4_MK8A {label}: own positions written by chips that take part {sorted((u, topo.chip(c), r) for u, (c, r) in own.items())}: "
         f"{written} of {len(own)} rows hold the packed key; rows changed per chip {sorted(changed.values())}"
     )
-    if sum(changed.values()) != len(own):
+    if sum(changed.values()) != (0 if rewritten else len(own)):
         failed.append(f"{sum(changed.values())} rows of the stores changed, {len(own)} wanted")
     # scan: launched with nothing from the host
     scan()
@@ -340,8 +344,9 @@ def test_mock(mesh_device):
     lay = a.lay
     logger.info(
         f"HY4_MK8A idx query mock: sender ops per chip {ops}; persistent L1 {a.l1_bytes()} B per core (the layer's and the "
-        f"scan's); idx core {A.IDX}: landing at arena offset {lay.idx_land}, head weights {lay.idx_w}, the rows' query "
-        f"buffers {lay.idx_work}, their multiplier words {lay.idx_mult}, end {lay.idx_end} of {lay.arena} B"
+        f"scan's); idx cores {A.IDX_CORES}: on the first the landing at arena offset {lay.idx_land} and the head weights at "
+        f"{lay.idx_w}; on each its two rows' query buffers at {lay.idx_work}, their multiplier words {lay.idx_mult}, end "
+        f"{lay.idx_end} of {lay.arena} B"
     )
 
 
@@ -404,12 +409,94 @@ def test_rung(mesh_device, rung):
 
 
 @galaxy
+def test_missing(mesh_device):
+    """The idx core's status path, which a clean run never takes: one chip, three launches of P1 with the scan
+    behind each. (1) clean. (2) the idx core is told to wait for one arrival of index-query tiles more than can come
+    (AttnLayer.idx_expect): the master's bounded wait must run out with status 0xDF << 24 | the arrivals it saw,
+    the count is left in its word, ALL 8 processors must still be released and write their token row's query (Scan.qt read back equal
+    to the host's assembly of the landing as it is, the step pages' multiplier words likewise), every other kernel of
+    P1 must end (the program returns; the key core's packed keys and the store's own rows as in a clean step) and
+    the scan after it must run and return. (3) the words zeroed, the count as it should be: a clean launch again."""
+    hf = golden_layer(1)
+    case = QueryCase(mesh_device, chips=RUNGS["solo"], wait_limit=2_000_000)
+    a = case.a
+    if A.is_mock():
+        a.idx_expect, a._programs = 2, {}
+        a.set_streams(hf["streams_in"][slice(0, 8)].float())
+        a.run_p1()
+        return
+    (coord,) = a.topo.chips
+    before = {c: case.chip_keys(c) for c in a.topo.chips}
+
+    def launch(step, rows):
+        case.set_step(step)
+        streams = hf["streams_in"][rows].float()
+        a.set_streams(streams)
+        _, _, x = case.golden_x(streams)
+        case.prefill_absent(x.to(torch.bfloat16).float())
+        ttnn.synchronize_device(mesh_device)
+        a.run_p1()
+        ttnn.synchronize_device(mesh_device)
+        return streams
+
+    streams = launch(1, slice(0, 8))
+    dev_q, head_w, images = check_query(case, streams, "idx query missing arrival, launch 1 (clean)")
+    before = check_scan(case, dev_q, head_w, images, before, "idx query missing arrival, launch 1 (clean)")
+    a.reset_words()
+
+    a.idx_expect, a._programs = 2, {}
+    launch(2, slice(8, 16))
+    label = "idx query missing arrival, launch 2 (one arrival short)"
+    status = a.status(p1_only=True)
+    want = {(coord, A.IDX, "attn"): {A.W_IDX: hex(1), A.W_ASTATUS: hex(A.ST_IDX | 1)}}
+    image = a.read_arena(coord)
+    got = a.read_idx(coord, image)
+    dev_q = got["landed"].permute(1, 0, 2).contiguous()
+    d = a.topo.chip(coord)
+    qt = ttnn.to_torch(ttnn.get_device_tensors(case.scan.qt)[d]).float().reshape(L.ROWS, isc.HEADS, L.IDX_DIM)
+    page = (ttnn.to_torch(ttnn.get_device_tensors(case.scan.step)[d]).to(torch.int64) & 0xFFFFFFFF).reshape(8, 32)
+    rows_ok = [bool(torch.equal(qt[u], dev_q[u])) for u in range(L.ROWS)]
+    words_ok = bool(torch.equal(page[:, 16:], mult_words(got["head_w"])))
+    own_ok = bool(torch.equal(got["landed"][d], got["own"]))
+    after = {c: case.chip_keys(c) for c in a.topo.chips}
+    packed = KB.values(a.read_key(coord, image)["packed"])[: L.ROWS]
+    wrote = []
+    for chip, blocks in case.writes().items():
+        for where, rows in blocks.items():
+            slot, r0 = case.block_rows(where)
+            wrote += [bool(np.array_equal(after[coord][slot, r0 + r].double().numpy(), packed[u])) for r, u in rows.items()]
+    case.scan()
+    ttnn.synchronize_device(mesh_device)
+    sv = case.scan.read(d)
+    counts = [int(sv["valid"][u].sum()) for u in range(L.ROWS)]
+    wanted = [min(isc.TOPK, isc.visible_rows(case.contexts[u], d, CHIPS, 128, Q_ROWS)) for u in range(L.ROWS)]
+    logger.info(
+        f"HY4_MK8A {label}: status {status} (wanted {want}); P1 returned; this chip's own tiles in the landing: {own_ok}; "
+        f"token rows whose query in Scan.qt is the assembly of the landing as it is: {rows_ok} (one "
+        f"processor each); multiplier words as the landed head weights: {words_ok}; the key core's rows in the store "
+        f"{wrote}; the scan after it returned: survivors per user {counts} (visible rows cut at 2,048: {wanted})"
+    )
+    assert status == want, f"{label}: status {status}, wanted {want}"
+    assert all(rows_ok) and words_ok and own_ok and all(wrote) and wrote, label
+    assert counts == wanted, f"{label}: the scan's survivor counts {counts}, wanted {wanted}"
+    before = after
+
+    a.reset()
+    a.idx_expect, a._programs = None, {}
+    streams = launch(2, slice(8, 16))
+    label = "idx query missing arrival, launch 3 (clean again)"
+    dev_q, head_w, images = check_query(case, streams, label)
+    check_scan(case, dev_q, head_w, images, before, label, rewritten=True)
+    a.reset_words()
+
+
+@galaxy
 def test_latency(mesh_device):
     """What the index query costs P1 of a full layer (PLAN.md 21.3, measured): P1 on 32 chips as a trace (8 per trace
     and as a trace of its own) with the latent and the key append, without and with the index query, in the same
-    process; then the stamped build of the latter: on every chip, from the moment x arrived on it, when the idx core
-    had every chip's tiles, when each of its processors had its 4 token rows' query and multipliers in DRAM (the
-    writes drained), beside the key core's and the append core's last stamps, the chip's X3 hand-over and its last X3
+    process; then the stamped build of the latter: on every chip, from the moment x arrived on it, when the first idx
+    core had every chip's tiles, when the 8 processors of the idx cores had their token row's query and multipliers in
+    DRAM (the writes drained), beside the key core's and the append core's last stamps, the chip's X3 hand-over and its last X3
     landing (where P1 ends without the appends and the query). The writers keep nothing (append_keep=False). P1 runs
     alone, so the words are zeroed between the measurements."""
     from models.experimental.hy4_preview.fused.common import tracing
@@ -433,8 +520,9 @@ def test_latency(mesh_device):
                 a.release()
                 continue
             ttnn.synchronize_device(mesh_device)
-            status = a.status(p1_only=True)
-            assert not status, f"{name}: words after P1: {status}"
+            if not timing:  # (the stamped build's watch kernel takes X3's arrival counts itself)
+                status = a.status(p1_only=True)
+                assert not status, f"{name}: words after P1: {status}"
             for calls in (1, 8):
                 a.reset_words()
                 r = tracing.traced_ms(mesh_device, a.run_p1, calls=calls)
@@ -448,30 +536,31 @@ def test_latency(mesh_device):
                 words = a.t.read_words()
                 five = lambda c, core: [int(v) for v in a.t.core_words(words[c], core)[[8, 9, 10, 11, 15]]]
                 rows = {
-                    "Xa handed over (pre hub)": [], "every chip's index tiles on the idx core": [],
-                    "processor 0: its 4 rows' query in DRAM": [], "processor 1 released": [],
-                    "processor 1: its 4 rows' query in DRAM": [], "the copies and writes, processor 0": [],
-                    "the copies and writes, processor 1": [], "key blocks written": [], "latent rows written": [],
-                    "X3 handed over": [], "last X3 landing": [], "query in DRAM after the last X3 landing": [],
+                    "Xa handed over (pre hub)": [], "every chip's index tiles on the first idx core (the master's release)": [],
+                    "the last of the 8 processors released": [], "the first row's query in DRAM": [],
+                    "the last row's query in DRAM": [], "one processor: its row's piece reads and writes, drained": [],
+                    "key blocks written": [], "latent rows written": [], "X3 handed over": [], "last X3 landing": [],
+                    "the last row's query in DRAM after the last X3 landing": [],
                 }
                 for c in topo.chips:
-                    p, q, ap, ky, ix = (five(c, core) for core in (A.PRE_HUB, A.QUERY_HUB, A.APPEND, A.KEY, A.IDX))
+                    p, q, ap, ky = (five(c, core) for core in (A.PRE_HUB, A.QUERY_HUB, A.APPEND, A.KEY))
+                    ix = [five(c, core) for core in A.IDX_CORES]
                     t0 = p[1]
-                    done = max(us(ix[2] - t0), us(ix[4] - t0))
+                    released = [us(w[i] - t0) for w in ix for i in (1, 3)]
+                    done = [us(w[i] - t0) for w in ix for i in (2, 4)]
                     rows["Xa handed over (pre hub)"].append(us(p[4] - t0))
-                    rows["every chip's index tiles on the idx core"].append(us(ix[1] - t0))
-                    rows["processor 0: its 4 rows' query in DRAM"].append(us(ix[2] - t0))
-                    rows["processor 1 released"].append(us(ix[3] - t0))
-                    rows["processor 1: its 4 rows' query in DRAM"].append(us(ix[4] - t0))
-                    rows["the copies and writes, processor 0"].append(us(ix[2] - ix[1]))
-                    rows["the copies and writes, processor 1"].append(us(ix[4] - ix[3]))
+                    rows["every chip's index tiles on the first idx core (the master's release)"].append(us(ix[0][1] - t0))
+                    rows["the last of the 8 processors released"].append(max(released))
+                    rows["the first row's query in DRAM"].append(min(done))
+                    rows["the last row's query in DRAM"].append(max(done))
+                    rows["one processor: its row's piece reads and writes, drained"] += [us(w[b] - w[a]) for w in ix for a, b in ((1, 2), (3, 4))]
                     rows["key blocks written"].append(us(ky[4] - t0))
                     rows["latent rows written"].append(us(ap[4] - t0))
                     rows["X3 handed over"].append(us(q[4] - t0))
                     if c != topo.root:
                         last = max(us(five(c, core)[1] - t0) for core in A.MERGE)
                         rows["last X3 landing"].append(last)
-                        rows["query in DRAM after the last X3 landing"].append(done - last)
+                        rows["the last row's query in DRAM after the last X3 landing"].append(max(done) - last)
                 for key, v in rows.items():
                     logger.info(
                         f"HY4_MK8A idx query stages [{fid}] per chip, us after x arrived on the chip: {key}: min {min(v):.1f} "

@@ -150,13 +150,14 @@ KEY_TILE_BYTES, KEY_BLOCK_BYTES = 1088, 4 * 1088  # a BFP8 tile; the 32-row bloc
 (KY_RAW, KY_SUM, KY_WB, KY_CS, KY_H, KY_MEAN, KY_STAT, KY_CEN, KY_SQ, KY_VAR, KY_INV, KY_TMP, KY_NW, KY_K, KY_ROT,
  KY_KEEP, KY_BFP, KY_BLOCKS, KY_POS, KY_FRAMES) = range(20)
 
-# the index query of a full-indexer layer (PLAN.md section 21.3): an idx core beside the append and the key core.
+# the index query of a full-indexer layer (PLAN.md section 21.3): 4 idx cores beside the append and the key core.
 # Every chip's 4 index-query tiles (the pre group's output tiles 19..22: its index head's query for the token rows)
-# land there with one more Xa op, chip 22's pool tile (the head weights) with its pool op; the core's two
-# data-movement processors assemble each token row's query as the scan's 4 tiles and write them and the 32
-# multipliers into the scan's own DRAM tensors (kernels/attn_idx_dm.cpp).
-IDX = (11, 2)
-W_IDX, W_IDXW, W_IDXGO = 0, 2, 10  # the idx core's words: chips' tiles landed, the head-weight tile, go to processor 1
+# land on the first of them with one more Xa op, chip 22's pool tile (the head weights) with its pool op; the 8
+# data-movement processors of the 4 cores read one token row's pieces each from that landing into the scan's 4
+# tiles and write them and the row's 32 multipliers into the scan's own DRAM tensors (kernels/attn_idx_dm.cpp).
+IDX_CORES = [(11, 2), (11, 3), (11, 4), (11, 5)]
+IDX = IDX_CORES[0]  # the landing core
+W_IDX, W_IDXW, W_IDXGO = 0, 2, 10  # an idx core's words: chips' tiles landed, the head-weight tile, go to a processor
 XA_IDX_TILE = 12  # where a chip's 4 index-query tiles sit in Xa's staging, in row tiles from its start
 IDX_QUERY_BYTES = 4 * 2048  # a token row's query for the scan: 4 standard BF16 tiles
 ST_IDX, ST_IDXW, ST_IDXGO = 0xDF << 24, 0xE0 << 24, 0xE1 << 24  # the idx core's status codes (attn_idx_dm.cpp)
@@ -229,12 +230,13 @@ class Layout:
         post = self.post_status + 4 * P.STATUS_WORDS
         # attention cores: one final partial per sub-pass
         self.att_final = 0
-        # idx core (a full layer with the index query): the chips' index-query tiles [chip][tile], the head-weight
-        # tile, a token row's assembled query each (4 standard tiles), the rows' multiplier words (64 B each)
+        # idx cores (a full layer with the index query): on the first the chips' index-query tiles [chip][tile] and
+        # the head-weight tile; on each its two token rows' queries (4 standard tiles each) and their multiplier
+        # words (64 B each)
         self.idx_land = 32_768
         self.idx_w = self.idx_land + CHIPS * P.IDX_TILES * t
         self.idx_work = -(-(self.idx_w + t) // 4096) * 4096
-        self.idx_mult = self.idx_work + L.ROWS * IDX_QUERY_BYTES
+        self.idx_mult = self.idx_work + 2 * IDX_QUERY_BYTES
         self.idx_end = self.idx_mult + 4096
         self.roles = dict(sender=sender, reduce=reduce, merge=merge, query=query, post=post,
                           pre=self.pre_status + 4 * P.STATUS_WORDS, attention=k * PART)
@@ -576,11 +578,14 @@ class AttnLayer:
         # index_query (a full layer; PLAN.md section 21.3): P1 writes the scan's query. The pre hub gives the pre
         # group the step's cos / sin tiles (so the index-query tiles' rope dims are valid) and hands the chip's 4
         # index-query tiles to the sender; one more Xa op per chip and chip 22's pool op (the head weights) land on
-        # the idx core, whose two data-movement processors write the 8 token rows' query tiles into ``Scan.qt`` and
-        # their 32 multipliers into the step pages (set_scan) before the chip's P1 ends.
+        # the first idx core; the 8 data-movement processors of the 4 idx cores write the 8 token rows' query tiles into
+        # ``Scan.qt`` and their 32 multipliers into the step pages (set_scan) before the chip's P1 ends.
         self.index_query = bool(index_query)
         assert not self.index_query or (full and rows == L.ROWS), "the index query: a full layer, 8 token rows"
         self.scan_qt = self.scan_step = None
+        # idx_expect (bring-up only): the arrivals of index-query tiles the idx core waits for, instead of the chips
+        # that take part (one more than can come: its wait runs out, the status path of attn_idx_dm.cpp)
+        self.idx_expect = None
         if append is not None and full:
             from models.experimental.hy4_preview.tt import frames as tt_frames
 
@@ -1136,29 +1141,30 @@ class AttnLayer:
         return kernels, cbs, [self.key_wb, self.key_h, self.cs, self.positions, self.keys, self.key_frames.tensor]
 
     def _idx_chip(self, coord):
-        """(kernels, io tensors) of the index query's assembly on the chip's idx core (PLAN.md 21.3): the same kernel
-        on both data-movement processors, 4 token rows each; processor 0 waits for the arrivals and releases
-        processor 1. No circular buffer and no compute kernel."""
+        """(kernels, io tensors) of the index query's assembly on the chip's idx cores (PLAN.md 21.3): the same
+        kernel on both data-movement processors of the 4 cores, one token row per processor; processor 0 of the
+        first core waits for the arrivals and releases the others. No circular buffer and no compute kernel."""
         assert self.scan_qt is not None, "set_scan first"
         topo, lay = self.topo, self.lay
         chip = topo.chip(coord)
-        cores = tp.core_set([IDX])
-        x, y = IDX
-        n_idx = len(topo.chips)
+        assert len(IDX_CORES) * 2 == L.ROWS and [c[0] for c in IDX_CORES] == [IDX[0]] * len(IDX_CORES)
+        cores = rect_set((IDX_CORES[0], IDX_CORES[-1]))
+        n_idx = len(topo.chips) if self.idx_expect is None else int(self.idx_expect)
         n_w = sum(1 for c in topo.chips if (L.pool_of(topo.chip(c), True) or ("", 0))[0] == "head_w")
         dev = lambda tensor: ttnn.get_device_tensors(tensor)[chip].buffer_address()
         assert dev(self.scan_qt) % 64 == 0 and dev(self.scan_step) % 64 == 0, "NoC writes: source and destination congruent mod 16"
-        per = L.ROWS // 2
+        nocs = [self.noc_word(c) for c in IDX_CORES]
         kernels = []
         for part, (proc, noc) in enumerate((
             (ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_0), (ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_1),
         )):
             rt = ttnn.RuntimeArgs()
-            rt[x][y] = [
-                n_idx, n_w, self.at(lay.idx_land), self.at(lay.idx_w), self.at(lay.idx_work), self.at(lay.idx_mult),
-                dev(self.scan_qt), dev(self.scan_step),
-            ]
-            kernels.append(self._dm("attn_idx_dm.cpp", cores, rt, proc, noc, ct=[part, part * per, per, self.rows]))
+            for k, (x, y) in enumerate(IDX_CORES):
+                rt[x][y] = [
+                    2 * k, int(k == 0), n_idx, n_w, nocs[0], self.at(lay.idx_land), self.at(lay.idx_w),
+                    self.at(lay.idx_work), self.at(lay.idx_mult), dev(self.scan_qt), dev(self.scan_step),
+                ] + nocs
+            kernels.append(self._dm("attn_idx_dm.cpp", cores, rt, proc, noc, ct=[part, self.rows]))
         return kernels, [self.scan_qt, self.scan_step]
 
     def read_parsed(self, coord, n):

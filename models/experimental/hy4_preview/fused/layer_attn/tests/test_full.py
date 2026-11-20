@@ -61,6 +61,22 @@ WEIGHT_SCALE = 0.1
 RUNGS = {"solo": [(0, 0)], "pair": [(0, 0), (0, 1)], "galaxy": None}
 
 
+def layer_streams():
+    """The input streams of the 8 token rows, [8, 4, 6144] (layer 1's: the site's checkpoint parameters are that
+    layer's): the prefill golden's first 8 rows, or, when the process runs the corrected pairing
+    (HY4_ROPE_PAIRING=interleaved with HY4_GOLDEN_DIR, which has decode goldens only), the 6 decode rows of its
+    6-layer golden of a 1,000-token prompt and the first two once more."""
+    from models.experimental.hy4_preview.reference import hf_harness
+    from models.experimental.hy4_preview.reference.attention import rope_pairing
+
+    if rope_pairing() == "interleaved":
+        golden = hf_harness.find_decode_golden(6, 1000)
+        if golden is None:
+            pytest.skip(f"no 6-layer decode golden of a 1000-token prompt under {hf_harness.GOLDEN_ROOT}")
+        return golden["layers"][1]["streams_in"][[0, 1, 2, 3, 4, 5, 0, 1]].float()
+    return golden_layer(1)["streams_in"][slice(0, 8)].float()
+
+
 def make_slab(mesh):
     """The cached rows of every chip: (cfg, the packed storage [8, 1, SLAB, 656] as ONE output of the prefill
     stack's pack on every chip, the logical rows [8, SMALL, 576] of slab rows 0 .. SMALL - 1 as the host decodes
@@ -91,12 +107,15 @@ def make_slab(mesh):
 class FullCase(Case2):
     """Case2 (P2's inputs; here P1 runs too) with a selection the chips make themselves."""
 
-    def __init__(self, mesh_device, chips=None, timing=False, keep_out=True):
+    scan_kw = {}  # more arguments of the ScanConfig (a case whose query P1 writes: query_rows)
+    host_query = True  # the scan's query and multipliers are the host's (Scan.set_query)
+
+    def __init__(self, mesh_device, chips=None, timing=False, keep_out=True, **kw):
         self.scan_coords = [(r, c) for r in range(8) for c in range(4)] if chips is None else list(chips)
-        super().__init__(mesh_device, chips=chips, timing=timing, keep_out=keep_out, counts=None)
+        self.contexts = list(CONTEXTS)
+        super().__init__(mesh_device, chips=chips, timing=timing, keep_out=keep_out, counts=None, **kw)
         a = self.a
-        hf = golden_layer(1)
-        a.set_streams(hf["streams_in"][slice(0, 8)].float())
+        a.set_streams(layer_streams())
         _, _, cos, sin = tables()
         a.set_rope(cos, sin)
         ttnn.synchronize_device(mesh_device)
@@ -120,15 +139,17 @@ class FullCase(Case2):
         for chip in range(CHIPS):
             keys = base.clone()
             keys[:, :visible] = torch.roll(base[:, :visible], shifts=37 * chip, dims=1) * signs[chip]
+            self.edit_keys(chip, keys)
             shards.append(ttnn.from_torch(keys.reshape(cfg.users, 1, ROWS, isc.KEY_DIM), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT))
         self.keys = ttnn.to_device(ttnn.from_host_shards(shards, mesh.shape), mesh, memory_config=isc.key_memory_config(mesh))
         self.q = torch.randn(cfg.users, isc.HEADS, isc.KEY_DIM, generator=g).bfloat16().float()
         self.w = torch.randn(cfg.users, isc.HEADS, generator=g) * WEIGHT_SCALE
-        self.scan_cfg = isc.ScanConfig(users=cfg.users, stripe_rows=ROWS, num_chips=CHIPS, chip_block=128, mode="tree")
+        self.scan_cfg = isc.ScanConfig(users=cfg.users, stripe_rows=ROWS, num_chips=CHIPS, chip_block=128, mode="tree", **self.scan_kw)
         self.scan = isc.Scan(mesh, self.scan_cfg, self.keys, list(range(cfg.users)), coords=self.scan_coords)
         self.qt, self.s = isc.device_query(self.q, self.w)
-        self.scan.set_query(self.qt, self.s)
-        self.scan.set_contexts(CONTEXTS)
+        if self.host_query:
+            self.scan.set_query(self.qt, self.s)
+        self.scan.set_contexts(self.contexts)
         self.cut = isc.Cut(self.scan)
         self.hub = None
         if len(self.scan_coords) > 1:
@@ -138,6 +159,14 @@ class FullCase(Case2):
         self.sel = self.cut.table
         self.lists_of = {}
         self.q_mag, self.q_off = {}, []
+
+    def edit_keys(self, chip, keys):
+        """A chip's index keys [users, ROWS, 128] before they are packed (a case that plants rows)."""
+
+    def exact_pairs(self):
+        """[(coord, user)]: the survivors read_selection checks against exact scores."""
+        chips = self.scan_coords
+        return [(c, u) for c in chips[:1] + chips[len(chips) // 2 : len(chips) // 2 + 1] for u in (0, self.cfg.users - 1)]
 
     def selected(self, coord, user):
         ids = self.lists_of[coord][user]
@@ -207,7 +236,7 @@ class FullCase(Case2):
             counts, rows = self.cut.read(d)
             valid = self.scan.read(d)["valid"].sum(-1)
             for u in range(cfg.users):
-                n, vis = int(counts[u]), isc.visible_rows(CONTEXTS[u], d, CHIPS, 128, ROWS)
+                n, vis = int(counts[u]), isc.visible_rows(self.contexts[u], d, CHIPS, 128, ROWS)
                 if n > isc.TOPK or n > vis or n > int(valid[u]):
                     failed.append(f"chip {c} user {u}: count {n} (capacity {isc.TOPK}, visible rows {vis}, valid survivors {int(valid[u])})")
                     continue
@@ -285,16 +314,15 @@ class FullCase(Case2):
             failed.append(f"picks per user {total.tolist()}, wanted {want_total}")
         # two chips' survivors against exact arithmetic on the device's operands: every kept row is visible and
         # scores at least the chip's 2048th best exact score, up to the scores' BF16 step
-        held = None
-        for c in chips[:1] + chips[len(chips) // 2 : len(chips) // 2 + 1]:
+        pairs = self.exact_pairs()
+        for c in dict.fromkeys(c for c, _ in pairs):
             d = self.device_index(c)
-            if held is None:
-                held = {}
             keys = ttnn.to_torch(ttnn.get_device_tensors(self.keys)[d]).float()[:, 0]
-            for u in (0, cfg.users - 1):
-                vis = isc.visible_rows(CONTEXTS[u], d, CHIPS, 128, ROWS)
+            for u in [u for cc, u in pairs if cc == c]:
+                vis = isc.visible_rows(self.contexts[u], d, CHIPS, 128, ROWS)
                 exact = isc.golden_scores(self.qt[u], self.s[u], keys[u, :vis])
                 sv = survivors[c]
+                self.check_own(c, u, exact, sv, failed)
                 rows = sv["row"][u][sv["valid"][u]]
                 if rows.numel() != min(isc.TOPK, vis) or (rows.numel() and int(rows.max()) >= vis):
                     failed.append(f"chip {c} user {u}: {rows.numel()} survivors of {vis} visible rows")
@@ -308,6 +336,228 @@ class FullCase(Case2):
                 )
                 if worst > 2 * step:
                     failed.append(f"chip {c} user {u}: a survivor scores {worst:.3e} below the exact cut")
+        return failed
+
+    def check_own(self, coord, user, exact, survivors, failed):
+        """More checks of a (chip, user) pair's survivors against its exact scores (a case whose P1 writes keys)."""
+
+
+class FullQueryCase(FullCase):
+    """The full-indexer layer with NOTHING of the selection from the host (PLAN.md section 21.3): P1 is a full
+    layer's (AttnLayer(full=True, append="truncate", index_query=True)): it writes the step's own latent row and
+    index key into the stores and the scan's query tiles and multipliers into the scan's tensors; the scan runs with
+    query_rows and the head weights as its multipliers. Per pass the host gives the positions (the append's, the RoPE
+    tiles, the scan's context lengths = position + 1) and the streams.
+
+    Step s (1, 2): user u is at position CONTEXTS[u] - 2 + s. Before step 1 the key rows of BOTH steps' positions hold
+    a PLANTED key, built from the reference's estimate of the step's query so that it outscores every other row the
+    user sees on that chip several times over: a scan that read a row before P1's key had replaced it has it as its
+    best survivor. Step 1 must not see step 2's planted row at all (it is the first row beyond the visible ones)."""
+
+    scan_kw = dict(query_rows=True)
+    host_query = False
+    PLANT = 3.0  # a planted key's estimated score, in units of the best other visible row's
+
+    def __init__(self, mesh_device, chips=None, timing=False, keep_out=True):
+        from models.experimental.hy4_preview.fused.projections.tests.harness import random_reference
+
+        self.ref, _, self.indexer = random_reference(0, True)
+        lw = L.layer_weights(self.ref.weights(), None, self.indexer.weights())
+        self.step_no, self.appended, self.planted, self.own_lines = 1, {}, {}, []
+        super().__init__(mesh_device, chips=chips, timing=timing, keep_out=keep_out, lw=lw, full=True, append="truncate", index_query=True)
+        a = self.a
+        a.set_keys(self.keys, 0, 1)
+        a.set_scan(self.scan)
+        self.set_step(1)
+
+    @staticmethod
+    def positions_of(step):
+        return [c - 2 + step for c in CONTEXTS]
+
+    @staticmethod
+    def owner(position):
+        """(chip, stripe row) of a position."""
+        return (position // 128) % CHIPS, (position // 4096) * 128 + position % 128
+
+    def rope_of(self, step):
+        from models.experimental.hy4_preview.reference.attention import AttentionConfig, rope_cos_sin
+        from models.experimental.hy4_preview.tt import frames
+
+        cos, sin = rope_cos_sin(torch.tensor(self.positions_of(step)), AttentionConfig())
+        return (cos, sin), frames.rope_tables(cos, sin)
+
+    def set_step(self, step):
+        self.step_no = step
+        self.positions = self.positions_of(step)
+        self.contexts = [p + 1 for p in self.positions]
+        _, (cos, sin) = self.rope_of(step)
+        self.a.set_rope(cos, sin)
+        self.a.set_positions(self.positions)
+        self.scan.set_contexts(self.contexts)
+        ttnn.synchronize_device(self.mesh)
+
+    def make_storage(self, counts):
+        # the reference's estimate of each step's query and head weights on the golden's input (the device's query is
+        # this up to its formats and a positive factor per token row): what the planted keys are built from
+        from models.experimental.hy4_preview.fused.ihc_site.op import golden_pre
+        from models.experimental.hy4_preview.fused.layer_attn.tests.test_p1 import site_params
+        from models.experimental.hy4_preview.reference.attention import rms_norm
+        from models.experimental.hy4_preview.tests.common import hy4_tensors
+        from models.experimental.hy4_preview.tt import frames
+
+        streams = layer_streams()
+        (gamma,) = hy4_tensors(["model.layers.1.input_layernorm.weight"])
+        y, _, _, _ = golden_pre(self.a.cfg, *site_params(1), streams)
+        x = rms_norm(y, gamma.float(), self.a.cfg.norm_eps).to(torch.bfloat16).float()
+        self.estimate = {}
+        with torch.no_grad():
+            w = self.indexer.head_weights(x)
+            for step in (1, 2):
+                (cos, sin), _ = self.rope_of(step)
+                q_resid, _, _ = self.ref.latent(x, cos, sin)
+                q = frames.index_to_device(self.indexer.queries(q_resid, cos, sin), L.ROPE)  # [8, 32, 128]
+                self.estimate[step] = (q.transpose(1, 2).contiguous(), w)  # (device_query's form [8, 128, 32], [8, 32])
+        super().make_storage(counts)
+
+    def edit_keys(self, chip, keys):
+        for step in (1, 2):
+            qt, w = self.estimate[step]
+            for u, position in enumerate(self.positions_of(step)):
+                owner, row = self.owner(position)
+                if owner != chip:
+                    continue
+                vis = isc.visible_rows(position + 1, chip, CHIPS, 128, ROWS)
+                assert row == vis - 1, (position, row, vis)
+                others = isc.golden_scores(qt[u], w[u], keys[u, : vis - 1 - (step - 1)])
+                plant = (qt[u].double() * torch.relu(w[u].double())[None, :]).sum(dim=1)  # the heads of positive weight
+                score = float(isc.golden_scores(qt[u], w[u], plant[None])[0])
+                assert score > 0, (u, step, score)
+                plant = (plant * (self.PLANT * float(others.max()) / score)).float()
+                keys[u, row] = plant
+                self.planted[(u, step)] = plant
+
+    def exact_pairs(self):
+        present = {self.device_index(c): c for c in self.scan_coords}
+        pairs = super().exact_pairs()
+        for step in range(1, self.step_no + 1):
+            for u, position in enumerate(self.positions_of(step)):
+                chip, _ = self.owner(position)
+                if chip in present and (present[chip], u) not in pairs:
+                    pairs.append((present[chip], u))
+        return pairs
+
+    def check_own(self, coord, user, exact, sv, failed):
+        d = self.device_index(coord)
+        valid = sv["valid"][user]
+        rows, scores = sv["row"][user][valid], sv["score"][user][valid]
+        step_bf16 = float(exact.abs().max()) / 128
+        for step in range(1, self.step_no + 1):
+            position = self.positions_of(step)[user]
+            chip, row = self.owner(position)
+            if chip != d:
+                continue
+            planted = float(isc.golden_scores(self.qt[user], self.s[user], self.planted[(user, step)][None].double())[0])
+            best = float(exact.max())
+            at = (rows == row).nonzero().flatten()
+            rank = int((exact > exact[row]).sum())
+            seen = f"{float(scores[at[0]]):+.3f} at rank {int(at[0])}" if at.numel() else "not among the survivors"
+            self.own_lines.append(
+                f"user {user} step {step} position {position} (chip {d}, row {row}): exact score with the key P1 wrote "
+                f"{float(exact[row]):+.3f} (rank {rank} of {exact.numel()} visible), the planted key would score {planted:+.3f} "
+                f"(best visible row {best:+.3f}); the scan: {seen}"
+            )
+            if planted < 1.5 * best:
+                failed.append(f"user {user} step {step}: the planted key would not stand out ({planted:.3f} against {best:.3f})")
+            if at.numel() and abs(float(scores[at[0]]) - float(exact[row])) > 2 * step_bf16:
+                failed.append(f"chip {coord} user {user}: the score of position {position} is not the one of the key P1 wrote (a planted key read?)")
+            if not at.numel() and rank < isc.TOPK - 64:
+                failed.append(f"chip {coord} user {user}: position {position} (exact rank {rank}) is not among the survivors")
+
+    def read_query(self):
+        """The query and multipliers the scan read (Scan.qt and the step pages, from DRAM): the same on every chip,
+        and the host's assembly of the tiles as they landed on the first chip's idx core. Sets qt, s (what the
+        exact scores are taken with). Returns the failures."""
+        failed = []
+        a, scan = self.a, self.scan
+        qts, pages = [], []
+        for c in self.scan_coords:
+            d = self.device_index(c)
+            qts.append(ttnn.to_torch(ttnn.get_device_tensors(scan.qt)[d]).float().reshape(L.ROWS, isc.HEADS, isc.KEY_DIM))
+            pages.append((ttnn.to_torch(ttnn.get_device_tensors(scan.step)[d]).to(torch.int64) & 0xFFFFFFFF).reshape(8, 32))
+        same = sum(torch.equal(q, qts[0]) and torch.equal(p, pages[0]) for q, p in zip(qts, pages))
+        got = a.read_idx(self.scan_coords[0])
+        dev_q = got["landed"].permute(1, 0, 2).contiguous()
+        bits = got["head_w"].to(torch.bfloat16).view(torch.int16).to(torch.int64) & 0xFFFF
+        want = torch.zeros(8, 32, dtype=torch.int64)
+        want[:, 4] = torch.tensor(self.contexts)
+        want[:, 16:] = bits[:, 0::2] | (bits[:, 1::2] << 16)
+        ok_q, ok_w = torch.equal(qts[0], dev_q), torch.equal(pages[0], want)
+        est_q, est_w = self.estimate[self.step_no]
+        mine = self.landed(self.scan_coords[0])[0::2]  # (index head h is chip h's: the heads of the chips that take part)
+        from models.experimental.hy4_preview.tests.common import pcc
+
+        logger.info(
+            f"HY4_MK8A full query step {self.step_no}: Scan.qt and the step pages the same on {same} of {len(qts)} chips; "
+            f"Scan.qt {'equals' if ok_q else 'DIFFERS from'} the assembly of the landed tiles, the step pages (context, "
+            f"multipliers = the landed head weights, nothing else) {'as wanted' if ok_w else 'DIFFER'}; the device's query "
+            f"against the reference's on the golden input (heads of the chips that take part) pcc "
+            f"{pcc(est_q.transpose(1, 2)[:, mine], dev_q[:, mine]):.5f}, head weights {pcc(est_w, got['head_w']):.5f}"
+        )
+        if same != len(qts) or not ok_q or not ok_w:
+            failed.append(f"the scan's query tensors: the same on {same} of {len(qts)} chips, assembly {ok_q}, step pages {ok_w}")
+        self.qt, self.s = dev_q.transpose(1, 2).contiguous(), got["head_w"].clone()
+        return failed
+
+    def refresh_rows(self):
+        """The latent rows P1's append has written so far (the own positions of the steps run), as their owner
+        chips' stores hold them: what ``selected`` gives for those ids instead of the slab's repeated rows."""
+        present = {self.device_index(c): c for c in self.scan_coords}
+        geometry = MlaKvCacheGeometry(latent_dim=self.cfg.latent, rope_dim=self.cfg.rope)
+        want = {}
+        for step in range(1, self.step_no + 1):
+            for u, position in enumerate(self.positions_of(step)):
+                chip, row = self.owner(position)
+                if chip in present:
+                    want.setdefault(chip, []).append((u, row))
+        changed = 0
+        for chip, items in want.items():
+            physical = ttnn.to_torch(ttnn.get_device_tensors(self.kv)[chip])
+            for u, row in items:
+                value = reconstruct_scaled_fp8_kv_cache(physical[u : u + 1, :, row : row + 1], geometry).float().reshape(-1)
+                changed += int(not torch.equal(value, self.small_rows[u][row % SMALL]))
+                self.appended.setdefault((chip, u), {})[row] = value
+        logger.info(
+            f"HY4_MK8A full query step {self.step_no}: latent rows of the own positions read back from their owner chips' "
+            f"stores: {sum(len(v) for v in want.values())}, of which {changed} differ from the slab's row (written by P1's append)"
+        )
+
+    def selected(self, coord, user):
+        ids, rows = super().selected(coord, user)
+        mine = self.appended.get((self.device_index(coord), user))
+        if mine:
+            rows = rows.clone()
+            for row, value in mine.items():
+                rows[ids == row] = value
+        return ids, rows
+
+    def read_selection(self):
+        self.own_lines = []
+        failed = self.read_query()
+        self.refresh_rows()
+        failed += super().read_selection()
+        for line in self.own_lines:
+            logger.info(f"HY4_MK8A full query own position: {line}")
+        picked = []
+        for step in range(1, self.step_no + 1):
+            for u, position in enumerate(self.positions_of(step)):
+                chip, row = self.owner(position)
+                for c in self.scan_coords:
+                    if self.device_index(c) == chip:
+                        picked.append((u, step, bool((self.lists_of[c][u] == row).any())))
+        logger.info(
+            f"HY4_MK8A full query step {self.step_no}: own positions in the final tables (user, the step that wrote the key, "
+            f"picked): {picked}"
+        )
         return failed
 
 
@@ -412,6 +662,28 @@ def test_rung(mesh_device, rung):
     r = tracing.traced_ms(mesh_device, case.step, repeats=5, rounds=2, calls=1)
     run_and_check(case, f"full {rung} after the replays of the step as one trace", step=False)
     logger.info(f"HY4_MK8A full {rung}: the step as a trace of its own {r['replay_ms'] * 1e3:.1f} us per replay")
+
+
+@galaxy
+@pytest.mark.parametrize("rung", list(RUNGS))
+def test_query_rung(mesh_device, rung):
+    """The full-indexer half with nothing of the selection from the host (FullQueryCase): step 1 program by program
+    with the host's guard before P2, step 2 one position further back to back (its scan sees the key step 1's P1
+    wrote and the one its own P1 writes), then step 2 as ONE trace, replayed, and the checks on what the last replay
+    left."""
+    case = FullQueryCase(mesh_device, chips=RUNGS[rung])
+    if A.is_mock():
+        case.compile()
+        return
+    run_and_check(case, f"full query {rung} step 1", guarded=True)
+    case.set_step(2)
+    run_and_check(case, f"full query {rung} step 2")
+    r = tracing.traced_ms(mesh_device, case.step, repeats=5, rounds=2, calls=1)
+    run_and_check(case, f"full query {rung} after the replays of step 2 as one trace", step=False)
+    logger.info(
+        f"HY4_MK8A full query {rung}: P1 (latent append, key append, index query) | scan | "
+        f"{'merge | ' if case.hub is not None else ''}cut | P2 as a trace of its own {r['replay_ms'] * 1e3:.1f} us per replay"
+    )
 
 
 @galaxy

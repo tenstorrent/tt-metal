@@ -36,19 +36,26 @@ constexpr uint32_t dst_word(uint32_t h, uint32_t t, uint32_t f) {
 }
 constexpr uint32_t weight_word(uint32_t rows, uint32_t f, uint32_t u) { return f * PIECE_WORDS * rows + u * PIECE_WORDS; }
 
-// Token row u's query: landing (words) -> 4 standard tiles (words).
-template <typename Src, typename Dst>
-inline void assemble(Src landing, uint32_t rows, uint32_t u, Dst query) {
+// Token row u's 256 pieces: f(word offset of the piece in the landing, its word offset in the query's 4 tiles).
+template <typename F>
+inline void pieces(uint32_t rows, uint32_t u, F f) {
     for (uint32_t h = 0; h < HEADS; ++h) {
         for (uint32_t t = 0; t < TILES; ++t) {
-            for (uint32_t f = 0; f < 2; ++f) {
-                const uint32_t a = src_word(rows, h, t, f, u), b = dst_word(h, t, f);
-                for (uint32_t i = 0; i < PIECE_WORDS; ++i) {
-                    query[b + i] = landing[a + i];
-                }
+            for (uint32_t half = 0; half < 2; ++half) {
+                f(src_word(rows, h, t, half, u), dst_word(h, t, half));
             }
         }
     }
+}
+
+// Token row u's query: landing (words) -> 4 standard tiles (words).
+template <typename Src, typename Dst>
+inline void assemble(Src landing, uint32_t rows, uint32_t u, Dst query) {
+    pieces(rows, u, [&](uint32_t a, uint32_t b) {
+        for (uint32_t i = 0; i < PIECE_WORDS; ++i) {
+            query[b + i] = landing[a + i];
+        }
+    });
 }
 
 // Token row u's 32 multipliers: the head-weight row tile (words) -> the 16 words of the step page.
