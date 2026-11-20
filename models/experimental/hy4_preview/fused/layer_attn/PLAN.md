@@ -1569,6 +1569,75 @@ op is handed over first changes when a payload leaves, not what is merged with w
 is wanted for the accuracy runs: the define at 8 rows first (one latency run, the replay test of fused/model 42
 again), then the interleave built on it.
 
+### 19.15 Rung (c): P1 at 16 rows (2026-11-20, from 13:40 UTC; branch hy4-kernel/attn-p1r16 in wt-attn)
+**P1 has no sub-passes.** Its units are the 16-row units (one pass of the weights' stream for [16, 32] row tiles),
+so every remote-written landing of P1 is written ONCE a pass and sized by the row tile: X1's x buffer, Xa's q_a
+tiles, lane pages, pool tiles and index tiles, X3's query landing (which P2 at 16 rows already reads as [16, 32]
+tiles: 19.8). "A landing slot per sub-pass where a remote chip writes" is P2's rule (X4); in P1 nothing is written
+twice.
+**What was a parameter and what was not** (read from the sources before any change):
+| part | already follows the row tile | did not (now does, behind `rows=16`; default text and values unchanged) |
+|---|---|---|
+| root site | nothing: a rows page is 4 faces of [8 rows x 32 columns] and the SFPU sweeps address 8 token rows | see below: two sites side by side |
+| X1 | `Transport(payload=lay.payload)`, `Layout.staging / pre_x` | - |
+| pre / query groups | `ProjProgram(rows=16)` (19.7), the hubs' wrappers through ROWS / `hy4proj::ROW_TILE_BYTES` (statistic tile at 4 row tiles of Xa's staging, the query hub's 16 x 8 lane sums from face 0 of the Float32 sum, the RoPE tiles) | `_p1_chip`'s Xa and X3 ops (ROW_TILE, QUERY_OUT, the statistic's offset 2,048), `set_rope`, `read_p1`, `xa_prefill` |
+| latent append | the compute kernel (standard 32-row tiles, no row count), the positions tensor (16 words), `kv_frames` | the feeder's small tile (TINY = 512) and the writer's USERS = 8 and TINY: `HY4A_APPEND_ROWS`; the landing offsets (16,384 is inside the second final partial an attention core holds at 16 rows: `Layout.ap_raw / ap_lat`), the row pages, the frame tables' rows, the cos / sin rows |
+| key append | `attn_key_rows.hpp` (templates over the row count; a packed row at tile row u <= 15 is in faces 0, 1), the compute kernel (standard tiles) | `attn_key_dm.cpp` TINY = 512, `attn_key_write.cpp` USERS = 8 and its keep offsets, `KY_BLOCKS` pages, the key frame tables' rows, `key_prefill / read_key`: NOT yet changed (a full layer at 16 rows is asserted off) |
+| index query | `Layout.idx_*`, `attn_idx_rows.hpp`, `attn_idx_dm.cpp`'s `rows` | `_p1_chip`'s two ops (now the row tile's size); `_idx_chip`: 4 cores x 2 processors x ONE row, and its destination: a `Scan` is 8 users (item 5: the selection chain at 16 rows): NOT yet changed |
+**The root's site at 16 rows: two sites side by side, not two blocks through one site.** Token rows 0..7 stay on
+the site as it is ((5..6, 0..7), its tensors, shared with the 8-row program set and with fused/model); rows 8..15
+get a second `IhcSite` on 16 cores that are free in P1, (0..3, 4..7), running the SAME kernel text at the same
+time. Why not a second row block through the same kernels: (1) the site's compute kernel keeps its constants,
+coefficients and running sums in DEST for the whole program and is paced by three program semaphores and two
+multicasts: a second block is a change of that compute kernel and of every wait in it; side by side nothing in a
+compute kernel changes; (2) time: side by side costs one site's time (E), in turn 39.6 -> about 49 us (19.1); (3)
+the L1 is the same either way.
+- **L1: no address space.** The second site's rows are ranges of the root's ARENA on its 16 cores (`ihc_site.op.View`:
+  a site tensor as a range of another L1 tensor; `IhcSite(coef=, stat=)`): streams 49,152 B, y 12,288, x 6,144,
+  coefficient page 4,096, statistic page 4,096 per core, arena [32,768, 108,544) on (0..3, 4..7). Those cores are
+  sparse_mla's in P2 (readers (0, 4..7): no arena use; attention cores (1..3, 4..7): the two final partials,
+  [0, 17,408)) and nothing's in the 8-row set's P1. As tensors of its own the second site would take 76 KB on
+  every core; 57 KB are free (19.11).
+- **Decision (lead, 2026-11-20): they stay arena ranges, and the arena stays scratch.** Two of those ranges
+  outlive a program: the second block's streams (read and updated by every site program of the step) and its
+  coefficient page (a pre-mix's, read by the post-mix after the sublayer). Both are state WITHIN a step and never
+  across steps: the step's first program (the embedding) writes the streams of both sites, the coefficients are
+  computed in the step before they are read, and a pass of other programs (a prefill) falls between steps, never
+  inside one. So nothing of them is restored. **For the model piece's `hw.scratch(...)`, in its words:** "the
+  attention's arena is scratch: every range of it is written by a step before the step reads it. At 16 rows this
+  includes, on the ROOT chip, the second site's rows on cores (0..3, 4..7) (`AttnLayer.site2`; arena offsets
+  `Layout.s2_x` .. `s2_end` = [32,768, 108,544): streams 49,152 B, y 12,288, x 6,144, coefficient page 4,096,
+  statistic page 4,096 per core). The rule that makes it true: the step's FIRST program writes the streams of BOTH
+  sites (rows 8..15 into `s2_x` on those cores) before any program of the step reads them; y, x and the statistic
+  are written by every pre-mix before its norm reads them; the coefficient page by the pre-mix before the post-mix
+  of the same sublayer. No range of the second site must be zero at rest (no addition to `zero_ranges`). The MLP
+  half keeps its arena ranges off those cores' [32,768, 108,544)." The check: `tests/test_step16.py test_scribble`
+  (a step; random bytes over all five ranges on all 16 cores; the streams written again; the step again: F bit for
+  bit, fixed order). In this piece's tests `set_streams` stands for the embedding: it writes rows 8..15 through
+  `write_arena` (a whole-arena host write: before a step, never between P1 and P2).
+- **The hand-over (`HY4_IHC_ROW_BLOCK`, the site's data-movement side only; `NormOut(block=, blocks=,
+  gather_core=)`; default text of ihc_site.cpp identical with the define off, checked).** X1's staging holds
+  [16, 32] tiles: a tile is two faces of [16, 16], a face the two blocks' [8, 16] halves in turn. A site core's
+  shard is 12 [8, 32] tiles of two halves: each half goes to its place by a NoC write of its own (24 writes of 256
+  B a core in place of one of 6,144 B; `tests/test_row_blocks_host.py` replays the writes on bytes: the staging is
+  x [16, 6144] as `to_row_tiles` lays it out, every byte written once). Every core of both sites counts itself in
+  the gather word of site core 0 of block 0, which alone waits (bounded as before, status 0xC5) for 32 counts and
+  makes the broadcast's op ready.
+- The norm's weight comes from the site table for both sites at 16 rows (`site_table(gammas=)`, the form
+  fused/model runs): no L1 tensor per norm.
+- **Not built:** the post-mix at 16 rows (`p1(post=True)` asserts). F of a 16-row P2 lies as [16, 32] tiles on the
+  FIRST site's cores (19.8); each site needs its 8 rows as rows pages: the same 24 halves a core, read by the
+  site's reader before it presents cb_f (data movement only, the same switch). It belongs with the 16-row MLP
+  half (whose F it is in a chain) and has no consumer before that.
+**Wait graph, what P1 at 16 rows adds to section 8:** `root.sender(X1) <- site core 0 of block 0 (its writer's
+bounded wait for 32 counts) <- every site core's writer of BOTH sites <- that core's compute (cb_xn) <- its own
+site's exchange` (each site's own graph, unchanged, on its own semaphores: the two sites wait for nothing of each
+other). Everything else is section 8 with larger payloads.
+**Latent append at 16 rows:** as the table says (`HY4A_APPEND_ROWS=16` on the feeder and the writer; the compute
+kernel's text and arguments are the 8-row ones). The writer assembles a row with 164 word copies (2.1 us a row by
+the measured 13 ns a word): 16 rows on ONE owner chip (a block of one conversation) are 34 us behind the compute,
+on a core that ends 9 to 16 us before P1 at 8 rows: to be stamped when blocks are built (item 3).
+
 ## 20. The index-key side of the append, one row a user (PLAN ONLY, 2026-11-20; nothing built)
 What serving at 8 rows needs on the 21 full-indexer layers: a decode step's own position must be in the layer's
 key store before THAT step's scan runs (the key at position P is visible to the query at P), so the key is written

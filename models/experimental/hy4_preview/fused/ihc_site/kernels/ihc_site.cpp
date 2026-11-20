@@ -339,6 +339,44 @@ void kernel_main() {
             const uint32_t ry = get_arg_val<uint32_t>(2);
             const uint32_t gather = get_arg_val<uint32_t>(base + 4);
             cb_wait_front(cb_xn, py);
+#ifdef HY4_IHC_ROW_BLOCK
+            // Row blocks (op.py NormOut.block; the define's value is this site's block): a pass of 16 token rows is
+            // two sites side by side, each with 8 rows on its own cores. The staging holds [16, 32] row tiles: a
+            // tile is two faces of [16, 16] (1,024 B), a face the two blocks' [8, 16] halves in turn (256 B each).
+            // A rows page of this core is 4 [8, 32] tiles of 2 halves: each half goes to its place by a write of
+            // its own. Two more runtime args: the core that gathers (site core 0 of block 0), how many it waits
+            // for (the cores of all blocks); every core of every block counts itself there, and that core alone
+            // makes the op ready.
+            const uint32_t gather_core = get_arg_val<uint32_t>(base + 7);
+            const uint32_t gather_need = get_arg_val<uint32_t>(base + 8);
+            {
+                constexpr uint32_t HALF = 256;  // [8, 16] BF16
+                const uint32_t src = get_read_ptr(cb_xn);
+                const uint32_t dst = get_arg_val<uint32_t>(base + 1) + HY4_IHC_ROW_BLOCK * HALF;
+                for (uint32_t t = 0; t < 4 * py; ++t) {
+                    for (uint32_t h = 0; h < 2; ++h) {
+                        noc_async_write(
+                            src + (2 * t + h) * HALF, get_noc_addr(sx, sy, dst + (2 * t + h) * 2 * HALF), HALF);
+                    }
+                }
+            }
+            noc_async_write_barrier();
+            noc_semaphore_inc(get_noc_addr(gather_core & 0xFFFF, gather_core >> 16, gather), 1);
+            noc_async_atomic_barrier();
+            cb_pop_front(cb_xn, py);
+            if (index == 0 && HY4_IHC_ROW_BLOCK == 0) {
+                volatile tt_l1_ptr uint32_t* gathered = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gather);
+                uint32_t seen = 0;
+                bool all = false;
+                for (uint32_t polls = 0; polls < norm_wait_limit && !all; ++polls) {
+                    invalidate_l1_cache();
+                    seen = gathered[0];
+                    all = seen >= gather_need;
+                }
+                if (all) {
+                    noc_semaphore_inc(get_noc_addr(gather), 0u - gather_need);
+                } else {
+#else
             noc_async_write(
                 get_read_ptr(cb_xn), get_noc_addr(sx, sy, get_arg_val<uint32_t>(base + 1)), py * ROW_PAGE_BF16);
             noc_async_write_barrier();
@@ -357,6 +395,7 @@ void kernel_main() {
                 if (all) {
                     noc_semaphore_inc(get_noc_addr(gather), 0u - K);  // taken off: zero again for the next launch
                 } else {
+#endif
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(base + 5))[0] =
                         (0xC5u << 24) | (seen & 0xFFFFFF);
                 }
