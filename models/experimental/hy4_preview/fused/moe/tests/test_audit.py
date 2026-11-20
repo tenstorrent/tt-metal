@@ -32,10 +32,10 @@ OPTIONS = {
     "relay_given": dict(fin_count="relay", router=False, n_plain=0),
     "hifi4": dict(router_mm="hifi4"),
     "plain4": dict(router_mm="hifi4_plain"),
-    "prefetch": dict(router_prefetch=160),
+    "prefetch": dict(router_prefetch=144),
     "rows": dict(router_rows=True),
-    "router": dict(router_mm="hifi4_plain", router_prefetch=160, router_rows=True),
-    "router_launch": dict(router_mm="hifi4_plain", router_prefetch=160, router_rows=True, stream_rt=True, bias_rt=True, row_mask=True),
+    "router": dict(router_mm="hifi4_plain", router_prefetch=144, router_rows=True),
+    "router_launch": dict(router_mm="hifi4_plain", router_prefetch=144, router_rows=True, stream_rt=True, bias_rt=True, row_mask=True),
 }
 
 

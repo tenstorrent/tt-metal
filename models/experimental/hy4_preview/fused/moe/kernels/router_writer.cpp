@@ -86,6 +86,11 @@ void kernel_main() {
         invalidate_l1_cache();
         const int32_t* bias = reinterpret_cast<const int32_t*>(scratch + 16);
         const uint32_t* tile = reinterpret_cast<const uint32_t*>(get_read_ptr(cb_out));
+        // (measurement only, this core's sync words 12..15: cycles after x to the bias in hand, the lists cut and
+        // sent, the other columns' lists in, the row's result sent)
+#if defined(HY4_TIMING) && defined(ROUTER_STAMPS)
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(12))[0] = hy4moe::now() - t0;
+#endif
         // 1. this column's K best of every row; row r's list to router core r
         bool sending = true;
         for (uint32_t r = 0; r < ROWS; ++r) {
@@ -120,6 +125,9 @@ void kernel_main() {
                 }
             }
         }
+#if defined(HY4_TIMING) && defined(ROUTER_STAMPS)
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(13))[0] = hy4moe::now() - t0;
+#endif
         // 2. the other columns' lists of this core's row (bounded: a list that never comes leaves what the slot
         //    held, valid candidates of an earlier launch or zeros, and a code in the status words)
         bool all = false;
@@ -134,6 +142,9 @@ void kernel_main() {
                 }
             }
         }
+#if defined(HY4_TIMING) && defined(ROUTER_STAMPS)
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(14))[0] = hy4moe::now() - t0;
+#endif
         // 3. the merge in column order (ties to the lower id), the weights, the row's result to the hub
         hy4moe::Candidate best[K];
         for (uint32_t j = 0; j < K; ++j) {
@@ -169,6 +180,9 @@ void kernel_main() {
         if (hy4moe::write_buf_free()) {
             noc_async_write(stage, get_noc_addr(hub_x, hub_y, dst), 4 * K);
         }
+#if defined(HY4_TIMING) && defined(ROUTER_STAMPS)
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(15))[0] = hy4moe::now() - t0;
+#endif
         if (hy4moe::write_buf_free()) {  // the FP32 scores, for the host
             noc_async_write(
                 get_read_ptr(cb_out),

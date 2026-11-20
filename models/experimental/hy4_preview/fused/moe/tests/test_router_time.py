@@ -61,13 +61,14 @@ VARIANTS = {
     # the router, step by step: stamps on its cores; the matmul; the weights buffered before x; the rows on the cores
     "rbase": (dict(probes=("router_stamps",)), True),
     "rplain": (dict(probes=("router_stamps",), router_mm="hifi4_plain"), True),
-    "rpre96": (dict(probes=("router_stamps",), router_mm="hifi4_plain", router_prefetch=96), True),
-    "rpre160": (dict(probes=("router_stamps",), router_mm="hifi4_plain", router_prefetch=160), True),
+    "rpre192b": (dict(probes=("router_stamps",), router_mm="hifi4_plain", router_prefetch=192), True),
+    "rpre144": (dict(probes=("router_stamps",), router_mm="hifi4_plain", router_prefetch=144), True),
     "rrows": (dict(probes=("router_stamps",), router_mm="hifi4_plain", router_rows=True), True),
-    "rall": (dict(probes=("router_stamps",), router_mm="hifi4_plain", router_prefetch=160, router_rows=True), True),
-    "rall_launch": (dict(probes=("router_stamps",), router_mm="hifi4_plain", router_prefetch=160, router_rows=True, stream_rt=True, bias_rt=True, row_mask=True), True),
+    "rall": (dict(probes=("router_stamps",), router_mm="hifi4_plain", router_prefetch=144, router_rows=True), True),
+    "rall_launch": (dict(probes=("router_stamps",), router_mm="hifi4_plain", router_prefetch=144, router_rows=True, stream_rt=True, bias_rt=True, row_mask=True), True),
 }
-DRAIN = dict(probes=("end_marks",), router_mm="hifi4_plain", router_prefetch=160, router_rows=True)
+VARIANTS["rsplit144"] = (dict(probes=("router_stamps",), router_mm="hifi4", router_prefetch=144), True)
+DRAIN = dict(probes=("end_marks",), router_mm="hifi4_plain", router_prefetch=144, router_rows=True)
 STALL_US = 5.0  # a multicast that took longer than this to issue is a stall
 
 
@@ -106,6 +107,7 @@ def one_sample(op):
         "finish": [us(c[3]) for c in t["finish"]],
         "finish_first": [us(c[2]) for c in t["finish"]],
         "router": [(us(c[2]), us(c[3])) for c in t["router"]],
+        "steps": [[us(v) for v in core] for core in op.read_router_steps()] if op.router_rows and "router_stamps" in op.probes else None,
         "relay": (t["relay"][0], us(t["relay"][1]), t["relay"][2], t["relay"][3]),
         "down": max(end(v) for v in t["down"].values()),
         "prof": [(us(a), us(b), us(c), n, k) for a, b, c, n, k in op.read_fin_prof()],
@@ -181,6 +183,12 @@ def report(label, samples):
             f"{min(s['relay'][0] for s in samples)}..{max(s['relay'][0] for s in samples)} a launch, the longest of a "
             f"launch {mmm([s['relay'][1] for s in samples])} us, over 5 us: {sum(s['relay'][2] for s in samples)} in all, "
             f"at most {max(s['relay'][3] for s in samples)} slots in one"
+        )
+    if samples[0].get("steps"):
+        names = ("the bias in hand", "lists cut and sent", "the other columns' lists in", "the row's result sent")
+        logger.info(
+            f"HY4_MLPT {label} router cores' steps, us after they saw x (the latest core; min / median / max): "
+            + "; ".join(f"{name} {mmm([max(core[i] for core in s['steps']) for s in samples])}" for i, name in enumerate(names))
         )
     last = [max(s["finish"]) for s in samples]
     logger.info(

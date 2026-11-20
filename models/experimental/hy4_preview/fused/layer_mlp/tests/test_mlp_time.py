@@ -58,8 +58,8 @@ OPTIONS = {
     "r4": dict(router_mm="hifi4_plain"),  # the router's matmul through hifi_mm, scores bit-equal to the standard one
     "mask_r4": dict(row_mask=True, router_mm="hifi4_plain"),
     "relay": dict(fin_count="relay"),  # the hub is the only multicaster of activation tiles
-    "router": dict(router_mm="hifi4_plain", router_prefetch=160, router_rows=True),
-    "all": dict(row_mask=True, fin_count="relay", router_mm="hifi4_plain", router_prefetch=160, router_rows=True),
+    "router": dict(router_mm="hifi4_plain", router_prefetch=144, router_rows=True),
+    "all": dict(row_mask=True, fin_count="relay", router_mm="hifi4_plain", router_prefetch=144, router_rows=True),
 }
 MASK = 0x5A
 LAT_LAYER, LAT_ROWS = 2, slice(56, 64)

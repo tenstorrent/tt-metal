@@ -427,11 +427,11 @@ class RoutedExperts:
         # order). The products are the same whole BF16 x BF16 products; the order of the FP32 additions differs.
         assert router_mm in ("matmul", "hifi4", "hifi4_plain"), router_mm
         self.router_mm = router_mm
-        # router_prefetch: K tiles of the router's weights (a multiple of 16, at most 192; 0 = off, as it was) a
+        # router_prefetch: K tiles of the router's weights (a multiple of 48, at most 192; 0 = off, as it was) a
         # router core's reader buffers from the kernel's START instead of streaming after x has arrived: the weights do
         # not depend on x and a chip waits 24 to 138 us for it. The reader then streams whatever happens and the
         # compute kernel always takes every block (ROUTER_DRAIN), also when the start word never came.
-        assert router_prefetch % 16 == 0 and 0 <= router_prefetch <= K_TILES, router_prefetch
+        assert router_prefetch % 48 == 0 and 0 <= router_prefetch <= K_TILES, router_prefetch
         self.router_prefetch = router_prefetch
         # router_rows (with router_candidates): the top 8 of row r is finished on router core r, the 8 rows at once,
         # instead of one after the other on the hub (kernels/router_writer.cpp ROUTER_ROWS, router_pick.hpp). The
@@ -736,7 +736,10 @@ class RoutedExperts:
         kb, bf16_tile = 8, 2048
         # the weight ring: 4 blocks of 8 K tiles (16 KB, one packet), 3 in flight; with router_prefetch that many K
         # tiles in blocks of 16 (two packets), 4 in flight
+        # (compute takes kc K tiles a call: 8 as it was; 48 with the prefetch, whose ring holds whole such blocks:
+        # a call costs about 0.3 us beside its tiles, and 24 calls were 13 us for the 192 tiles, logs mlpt_rt_rpre*)
         rb = 16 if self.router_prefetch else kb
+        kc = 48 if self.router_prefetch else kb
         ring = self.router_prefetch // rb if self.router_prefetch else 4
         flight = 3 if self.router_prefetch else 2
         assert flight + 2 <= ring <= 15, f"router_prefetch {self.router_prefetch}: a ring of {ring} blocks"
@@ -801,13 +804,13 @@ class RoutedExperts:
         r_reader_def += r_end
         c_def = c_def + c_def_end
         if self.router_mm == "matmul":
-            r_compute = kernel("router_compute.cpp", r_crs, [CB_X, CB_W, CB_OUT, K_TILES, kb], [], hifi4, c_def)
+            r_compute = kernel("router_compute.cpp", r_crs, [CB_X, CB_W, CB_OUT, K_TILES, kc], [], hifi4, c_def)
         else:  # hifi_mm sets the phases itself: the expert kernels' compute configuration
             lofi = ttnn.ComputeConfigDescriptor(
                 math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True, math_approx_mode=False
             )
             r_compute = kernel(
-                "router_compute_hifi.cpp", r_crs, [CB_X, CB_W, CB_OUT, K_TILES, kb], [], lofi,
+                "router_compute_hifi.cpp", r_crs, [CB_X, CB_W, CB_OUT, K_TILES, kc], [], lofi,
                 c_def + ([("ROUTER_PLAIN", "1")] if self.router_mm == "hifi4_plain" else []),
             )  # fmt: skip
         return [
@@ -1042,6 +1045,13 @@ class RoutedExperts:
     def expected_counters(self, U):
         """A finisher's delivery counter after a union of U slots: its slots x P."""
         return [((U - f + self.NF - 1) // self.NF if U > f else 0) * self.share.P for f in range(self.NF)]
+
+    def read_router_steps(self):
+        """probes "router_stamps" with router_rows: per router core, cycles after x to (the bias in hand, the lists
+        cut and sent, the other columns' lists in, the row's result sent)."""
+        words = ttnn.to_torch(self.sync).reshape(-1, 16).to(torch.int64) & 0xFFFFFFFF
+        gx = self.placement.grid[0]
+        return [[int(v) for v in words[c.y * gx + c.x, 12:16]] for c in self.r_cores]
 
     def read_end_marks(self):
         """probes "end_marks": per router core (the reader's word: 0xE0D0 | blocks issued; compute's: 0xE0D1 | tiles
