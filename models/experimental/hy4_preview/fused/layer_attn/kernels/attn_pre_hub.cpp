@@ -50,6 +50,24 @@ void kernel_main() {
     hy4l::stamp(0);
     volatile tt_l1_ptr uint32_t* runs = hy4a::word(hy4a::A_RUNS);
     runs[0] = runs[0] + 1;
+#ifdef HY4A_PRE_IDX
+    // HY4A_PRE_IDX (a full-indexer layer whose P1 writes the scan's query; PLAN.md section 21.3; its value is the
+    // first of the group's 4 index-query output tiles): the hub reads the step's cos | sin row tiles from the query
+    // hub core's RoPE tensor into the two tiles behind x in its x buffer (the idx.rope unit's aux tiles; X1 writes x
+    // only), so the index query's rope dims are rotated; in step 5 the 4 index-query tiles go to the sender's
+    // staging too, at row tile HY4A_XA_IDX_TILE of it (the caller's ready bits hold the op's). Three more runtime
+    // args: the query hub core's NoC x | y << 16, the RoPE tensor's address, the row tile of the x buffer the cos
+    // tile goes to.
+    {
+        const uint32_t rope_core = get_arg_val<uint32_t>(base + 9);
+        const uint32_t rope_addr = get_arg_val<uint32_t>(base + 10);
+        const uint32_t rope_tile = get_arg_val<uint32_t>(base + 11);
+        noc_async_read(
+            get_noc_addr(rope_core & 0xFFFF, rope_core >> 16, rope_addr),
+            get_arg_val<uint32_t>(0) + rope_tile * hy4proj::ROW_TILE_BYTES, 2 * hy4proj::ROW_TILE_BYTES);
+        noc_async_read_barrier();
+    }
+#endif
     volatile tt_l1_ptr uint32_t* meta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_in);
     meta[0] = 1;
     for (uint32_t r = 0; r < ROWS; ++r) {
@@ -86,6 +104,9 @@ void kernel_main() {
         noc_async_write(out_addr + 2 * tile, get_noc_addr(sx, sy, staging + 2 * tile), tile);
     }
     noc_async_write(stat_addr, get_noc_addr(sx, sy, staging + 4 * tile), hy4proj::ROW_TILE_BYTES_F32);
+#ifdef HY4A_PRE_IDX
+    noc_async_write(out_addr + HY4A_PRE_IDX * tile, get_noc_addr(sx, sy, staging + HY4A_XA_IDX_TILE * tile), 4 * tile);
+#endif
     noc_async_write_barrier();
     noc_semaphore_inc(get_noc_addr(sx, sy, ready), bits);
     noc_async_atomic_barrier();
