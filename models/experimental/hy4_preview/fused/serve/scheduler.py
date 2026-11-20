@@ -128,6 +128,7 @@ class Scheduler:
         self._admit_seq = 0
         self._kv_dirty = True
         self._decode_since_prefill = 0
+        self._passes_since_tables = 0
         self.t_start = time.perf_counter()
         self.fatal = None
         self.c = {  # counters
@@ -164,6 +165,7 @@ class Scheduler:
         out = dict(self.c)
         out.update(
             wall_s=wall, engine_s=dict(e.busy_s), engine_count=dict(e.count), frames_copied=e.frames_copied,
+            engine_late_s=getattr(e, "late_s", 0.0),
             loop_s=wall - busy - self.c["idle_s"], waiting_kv=len(self.wait_kv), waiting_prefill=len(self.pfq),
             waiting_row=len(self.ready), rows_bound=sum(r is not None for r in self.rows),
             kv_used_tokens=self.store.used_tokens, kv_capacity_tokens=self.store.capacity_tokens,
@@ -385,9 +387,10 @@ class Scheduler:
 
     def _decode_pass(self) -> None:
         q = self.cfg.row_quantum
-        if q > 0 and self.ready and all(r is not None for r in self.rows):
-            # hand rows whose holders had them for a quantum to the requests that wait, longest holder first
-            holders = sorted((r for r in self.rows if r.row_passes >= q), key=lambda r: -r.row_passes)
+        if q > 0 and self.ready and self._passes_since_tables >= q and all(r is not None for r in self.rows):
+            # every row is taken and requests wait: hand rows over, longest holder first. All hand-overs of a
+            # round go into ONE table write, and a round starts no sooner than a quantum after the last write.
+            holders = sorted((r for r in self.rows if r.row_passes >= 1), key=lambda r: -r.row_passes)
             for req in holders[: len(self.ready)]:
                 self._unbind(req.row)
                 req.state = "ready"
@@ -400,6 +403,7 @@ class Scheduler:
         if self._tables_written != self.store.table_version:
             self.engine.write_tables(self.store.tables())
             self._tables_written = self.store.table_version
+            self._passes_since_tables = 0
             self.c["table_writes"] += 1
         active = [r for r in self.rows if r is not None]
         steps = [(r.row, r.next_token, r.n - 1 + r.generated) for r in active]
@@ -407,6 +411,7 @@ class Scheduler:
         now = time.perf_counter()
         self.c["decode_passes"] += 1
         self.c["rows_served"] += len(active)
+        self._passes_since_tables += 1
         self._decode_since_prefill += 1
         for req, tok in zip(active, tokens):
             req.generated += 1

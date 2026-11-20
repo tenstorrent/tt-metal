@@ -77,7 +77,7 @@ def common_prefix_chars(a: str, b: str, start: int = 0, block: int = 65536) -> i
     """Length of the common prefix of two strings that are known to agree on [0, start)."""
     n = min(len(a), len(b))
     k = start
-    while k < n and a[k : k + block] == b[k : k + block]:
+    while k < n and a[k : min(k + block, n)] == b[k : min(k + block, n)]:
         k += block
     if k >= n:
         return n

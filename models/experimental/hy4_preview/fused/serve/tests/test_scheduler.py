@@ -7,6 +7,7 @@
         models/experimental/hy4_preview/fused/serve/tests/test_scheduler.py
 """
 
+import subprocess
 import sys
 import threading
 
@@ -94,7 +95,13 @@ def make(**kw):
 
 
 def test_no_ttnn():
-    assert "ttnn" not in sys.modules and "torch" not in sys.modules
+    """The serving loop imports neither ttnn nor torch (a fresh interpreter: other tests may have loaded them)."""
+    code = (
+        "import sys; import models.experimental.hy4_preview.fused.serve.server, "
+        "models.experimental.hy4_preview.fused.serve.sim_policy; "
+        "sys.exit(int('ttnn' in sys.modules or 'torch' in sys.modules))"
+    )
+    assert subprocess.run([sys.executable, "-c", code]).returncode == 0
 
 
 def test_block_chain_is_the_store_chain():
@@ -196,10 +203,9 @@ def test_pool_full_waits_and_evicts():
     assert r.kind == "evicted" and r.restart == 0 and r.key == ra.key
     assert sched.store.stats.reprefill_tokens == len(a) // CHUNK * CHUNK
     sched.store.check()
-    with pytest.raises(AssertionError):  # larger than the pool: answered with an error, not queued for ever
-        big = client.send(rng.integers(0, 120000, 7 * FRAME).astype(np.int32), 4)
-        assert client.wait(big) == ["length"]
-    assert client.done[big.rid].startswith("error")
+    big = client.send(rng.integers(0, 120000, 7 * FRAME).astype(np.int32), 4)
+    (answer,) = client.wait(big)  # larger than the pool: answered with an error, not queued for ever
+    assert answer.startswith("error")
     sched.stop()
     assert sched.fatal is None
 

@@ -51,6 +51,8 @@ class EmulatedEngine:
     A sleep ends at the operation's start + cost, so the Python inside an operation does not lengthen it; what the
     loop does between two operations is the loop's own time. ``clock`` / ``sleep`` can be replaced (tests)."""
 
+    SPIN_S = 0.0005
+
     def __init__(self, cfg: ServeConfig, filler_ids: Sequence[int] = (0,), eos_id: int | None = None):
         self.cfg = cfg
         self.rows, self.chunk = cfg.rows, cfg.chunk
@@ -60,6 +62,7 @@ class EmulatedEngine:
         self.busy_s = {"prefill": 0.0, "decode": 0.0, "copy": 0.0, "tables": 0.0}
         self.count = {"prefill": 0, "decode": 0, "copy_in": 0, "copy_out": 0, "copy_pool": 0, "tables": 0}
         self.frames_copied = 0
+        self.late_s = 0.0  # how much later than start + cost the operations ended, in all
         self.tables_written = None
 
     def _spend(self, kind: str, seconds: float) -> None:
@@ -70,8 +73,14 @@ class EmulatedEngine:
             left = end - time.perf_counter()
             if left <= 0:
                 break
-            time.sleep(left)
+            # a sleep alone ends late (measured on this host: 2.9 ms after 0.57 s, 0.27 ms after 43 ms): sleep to
+            # 10 ms before the end, then to SPIN_S before it, then spin
+            if left > 0.02:
+                time.sleep(left - 0.01)
+            elif left > self.SPIN_S:
+                time.sleep(left - self.SPIN_S)
         self.busy_s[kind] += seconds
+        self.late_s += time.perf_counter() - end
 
     def copy_in(self, pairs) -> None:
         self.count["copy_in"] += 1
