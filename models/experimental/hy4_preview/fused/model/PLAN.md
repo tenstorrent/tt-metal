@@ -2158,3 +2158,99 @@ the fused ends would "cost" 2.2 ms (and 0.44 ms at 6 layers), which is what the 
 (mk11_fends_step78_b, mk11_fends_step_b2). The measure from here on: the trace without HEAD on the step's own data.
 And 44.0 ms was the step on the OLD reference's rows (02:55 UTC); on the corrected reference the same step with
 the ttnn ends is 45.3 ms.
+
+## 49. Fixed order, the step's time per golden with its expert union, and the state at the hand-over (2026-11-20 14:10 to 14:09 UTC)
+
+`AttnLayer(fixed_order=True)` (the attention half's X4 merge in index order; dev 27fbcdc9f9e) is the Stack's default
+(HY4_FIXED_ORDER=0: the arrival order). The fused ends and this default are in hy4-kernel/dev (5f607ea4dad) after
+the mock regression of fused/model with dev merged (mk11_fends_regress_mock: 42 passed, 2 skipped).
+REPLAY AGAINST REPLAY (mk11_fends_fo_L6: 6 layers, P31 corrected, two steps per trace, 200 single replays, each
+read): replays whose streams after the last layer, logits or ids differ in any bit from the first replay's: 0 in
+both steps; one distinct streams tensor per step. The whole step is reproducible bit for bit: the MoE half, the
+site and the ends bring no order of their own (the HEAD's merges take units and chips by index). The detector in
+the same job: 0 of 400 off, lowest shard pcc 0.999992. The tolerances that sections 15 and 42 introduced "because
+replays differ" (test_pool's HY4_POOL_MIN_PCC and its "against the run before" lines, test_coexist's 0.9995) can go
+back to bit-equality with fixed order: NOT done yet (those tests still run the ttnn ends; they change with the
+coexistence rerun below).
+
+THE STEP'S TIME, the form of record: the trace of whole steps with the fused ends on a golden's data, fixed order,
+3 x 20 replays back to back, 8 rows; the union is the device's own picks per MoE layer, read in the untraced step
+(78 layers, corrected reference, latent_scale 1.0430; a health pair after each job, 70 to 74 clean):
+| golden (rows) | cached rows read per row | mean union per MoE layer (min .. max) | ms per step | tokens/s | HEAD inside the step | tokens = the golden's |
+|---|---|---|---|---|---|---|
+| P31, 8 consecutive positions, two steps per trace (mk11_fends_fo_L78_P31) | 31 to 39 | 37.71 (26 .. 56) | 44.351 (44.379, 44.351, 44.365) | 180.4 | 187 us | 8 of 8 in both steps |
+| P1022, 6 positions + 2 repeated (mk11_fends_fo_L78_P1022) | 1,022 to 1,027 | 34.45 (24 .. 43) | 43.883 (43.883, 43.893, 43.894) | 182.3 | 194 us | 8 of 8 |
+| P1000, the same shape (mk11_fends_fo_L78_P1000) | 1,000 to 1,005 | 32.82 (17 .. 46) | 43.568 (43.584, 43.568, 43.596) | 183.6 | 172 us | 8 of 8 |
+| P3000, the same shape, the golden's picks per full layer (mk11_fends_fo_L78_P3000) | 2,048 of 3,000 to 3,005 | 33.52 (20 .. 45) | 43.691 (43.725, 43.704, 43.691) | 183.1 | 157 us | 8 of 8 |
+On these four the step's time follows the union and nothing else that shows: 0.16 ms per unit of mean union (P31
+against P1000: + 0.78 ms for + 4.9; 2.1 us per expert and layer, the MLP half's own slope), and the context does not
+show at all (2,048 picked rows a row against 1,000 to 1,005: + 0.12 ms, which the + 0.7 of union accounts for).
+Carried to a mean union of 53 to 56 (below): 46.8 to 47.3 ms per step, 169 to 171 tokens/s for 8 rows (E; to be
+measured by the mixed-golden step). In every job: every status empty, both canaries clean, device logits against
+the reference tail on the step's own streams 0.99999 (max abs 0.05 to 0.10), no shard off.
+(6 layers, P31: 3.521 ms with fixed order, 3.478 in arrival order: + 7 us a layer; 78 layers P31 in arrival order
+43.911 ms: fixed order costs + 0.44 ms = + 5.6 us a layer.)
+The goldens' 8 rows are 8 consecutive positions of ONE context (P31) or 6 consecutive positions with two repeated
+(the T6 goldens): their unions are small. From the reference router's picks at every position of three texts
+(mk11_picks.pt; mk11 scratch arithmetic, host only): 8 consecutive positions of one text 37.3 to 41.7 per layer; 8
+random positions of the same text 45.1 to 48.9; 8 rows from three different texts 53.2 (per-step means 47.3 to
+56.1; single layers 37 to 64). 8 unrelated conversations therefore sit near 53 to 56 of 64, and by the MLP half's
+slope (188 to 302 us for unions 8 to 64: about 2.0 us per expert) the pass is about 2.4 ms longer there than on
+P31's rows (E). The measurement the lead decided on: one 78-layer step whose 8 rows come from DIFFERENT goldens
+(`Chain.set_batch` taking a (golden, step) per row; cache rows, selection and token of each row from its own
+golden; storage sized for the longest; each row checked against its own golden). Not built.
+
+STATE AT THE HAND-OVER (14:09 UTC). Nothing of this piece is running, on the board or on the host. Last board job
+mk11_fends_fo_L78_P3000; health pairs 50 to 74 clean; the next pair is 75. Dev: 5f607ea4dad (the fused ends, fixed
+order as the default) plus this section's commit. The branch hy4-kernel/model-ends (worktree
+/mnt/data/zni/hy4/kernel/wt-model) holds the same files with the step-by-step history; it has dev merged up to
+9993a7f687d. Helper scripts: /mnt/data/zni/hy4/kernel/mk11_scripts/mk11_step_chain.sh (test_step jobs one after the
+other with a health pair after each; it stops for good at the first job that does not pass), mk11_head_rungs.sh,
+mk11_unions.py.
+Done of the lead's list: 1 (a) the plan (46), 1 (b) the build and the acceptance (47, 48), fixed order (this
+section). Open, in the lead's order:
+1. THE COEXISTENCE FORM WITH THE FUSED ENDS (1 (c) on the board; tests/test_coexist.py still builds the ttnn ends,
+   form "ends_first"). What a form "fused" has to do: no end is built before the prefill stack; after the prefill
+   capture, inside the reserve: EndsIn (the table: 1.485 GB a chip as a replicated mesh tensor: the 3 GB ballast of
+   the 6-layer form holds 0.96 GB of fused weights + 1.49 + 0.05 GB of head stream: check; the constants; the id
+   tensors) and EndsHead (the stream, `sync`, the stand-in logits tensor, any kept tensor), all BEFORE our capture
+   (a tensor made inside a capture is refused: "Writes are not supported during trace capture", mk11_fends_step_b);
+   IN and HEAD launched once eagerly with the other fused programs. What the registry gains: ONE L1 tensor,
+   `EndsHead.sync` (64 B a core; host constants: a stored tensor of 7,680 B a chip in the restore image; restoring
+   it also zeroes the units' hand-over words and the hub's canary counters); nothing zeroed in addition (the HEAD's
+   counters are the MLP transport's words, already in the plan); no semaphore; nothing in L1_SMALL; the ttnn ends'
+   38 + 10 carried semaphores and 9 DRAM buffers are gone, and the start-up assert should come out empty with no
+   "ends_first". Expected to differ from the registry after decode replays, by design: `sync` on the cores that
+   are no units (the hub's release is a multicast increment over the grid; only units clear their word) and on the
+   hub (the canary's counters): verify right after the restore, as the tests do. The ids are DRAM and survive a
+   prefill pass; after a restore the host writes what it writes today (RoPE tiles, positions) and nothing for the
+   ends. Then tighten test_coexist's and test_pool's "against the run before" tolerances to bit-equality.
+2. THE MIXED-GOLDEN STEP at 78 layers (above): the pass time at the union of 8 unrelated rows, each row checked
+   against its own golden.
+3. THE FULL-INDEXER LAYERS IN THE CHAIN, on the mock first (section 34 and its addendum; the caller's instructions
+   are fused/layer_attn/PLAN.md section 23, current with dev 6706573de4c): `AttnLayer(full=True, append="truncate",
+   index_query=True)`, `set_keys`, ONE `Scan(ScanConfig(users=8, query_rows=True), keys, slots)` with `set_scan`,
+   per full layer a LayerSet with `set_key_rank` and `scan.descriptor(slots=...)`, per step P1 | scan | merge | cut |
+   P2; `scan.set_contexts` is a per-pass host write (per-step input after a restore, like the RoPE tiles; P1's idx
+   cores write the head-weight words of the same step pages); `Scan.qt` is written by P1 every step and is not
+   state. The scan's scores are not centred: 10 to 38 picks a row are near-ties against the reference at 3,000
+   tokens. Nothing of it is in the Stack yet.
+4. The gaps of sections 41 and 45: the idle decode row (nothing built; for the ends an idle row is a row whose id
+   is whatever the tensor holds: the HEAD computes all 8 rows always); the host cost of a rebinding; sparse_mla's
+   selection_table / check_kv for the pool form.
+Not built in the ends, by decision or for later: K > 1 (the parameter is in the writer, the op and the merges; only
+K = 1 has run; up to 16 fits the hub's arena ranges as they are); sampling (section 46); the stream prefetch before
+x arrives (section 47; a rung of its own); the table on the root alone instead of a replicated mesh tensor (1.485 GB
+of DRAM address space on every chip today: a serving item once the prefill stack is resident); the tuning of the LM
+head's stream (136 us a chip at 345 GB/s against 104 to 122 planned; HEAD is 157 to 194 us inside the step).
+Lessons of this stretch (rules for whoever continues):
+- A step's time is quoted only from the trace of whole steps on a golden's data, with the golden and the union
+  named. "With the ends minus the layers alone" compared two workloads (section 48).
+- Jobs queued one behind the other go through ONE script that stops itself at the first job that does not pass
+  (mk11_step_chain.sh). Two commands joined by ";" start the second whatever the first did; a process cannot be
+  paused from here (the request to stop a queueing shell was refused), so the guard has to be in the queue itself.
+- A tensor a launch needs (even as a stand-in for its accessor arguments) is made at construction, never lazily: a
+  trace capture refuses device writes.
+- Every Bash call is a new shell: the commit identity goes on the same command line as the commit.
+- pytest's own timeout (run_in_ktree.sh: 900 s by default) would kill a long device job in mid-run: set
+  HY4_TEST_TIMEOUT and HY4_JOB_TIMEOUT above the job's length before a long acceptance run.
