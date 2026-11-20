@@ -1895,3 +1895,162 @@ Lessons of this stretch (rules for whoever continues):
 - "Unchanged against the run before" is not a pcc of 0.9995 on a traced step: the replay's own spread (X4's
   arrival order) moves a near-tie row to 0.992 at 2,048 picked rows; assert the golden and firm tokens, log the
   rest; and read EVERY replay you count on, not the last of N.
+
+## 46. The fused ends: plan (2026-11-20 12:30 UTC; read against MiMo; nothing built, every time an estimate with its basis)
+
+Two programs of ours replace the ttnn-module ends: IN (root only) before layer 0's P1, HEAD (all 32 chips) after
+the last layer's MLP program in place of POST. A step of N layers is then 3 N + 2 programs; no ttnn op, no ttnn
+collective, no carried semaphore anywhere in the step.
+
+What MiMo does and what is taken from it (greedy_head.py, device_sampler.py, generator.py, kernels/greedy_scan.cpp,
+greedy_merge.cpp, sample_*.cpp; read only): its embedding is `ttnn.embedding` and its LM head a `ttnn.matmul` on a
+BFP8 head (both chip-local in its TP layout); its greedy head is three launches: a scan kernel on 32 cores reads
+the logits tiles back from DRAM and leaves (sort key, index) per core, ONE ttnn all_gather brings the partials
+together, a merge kernel on one core takes the first strict maximum in (chip, core) order (the lowest id on ties,
+as torch.argmax) and writes the token row into a persistent buffer AND into the decode trace's token input, so the
+loop is resident on the device (`decode_steps`: the host only enqueues replays and reads tokens every few steps).
+Taken: the sort key on the fp32 bits (integer compares on a data-movement core), strict maximum in id order, the
+merge writing the next step's token input, the token history read late. Not taken: the all_gather (the kind of
+collective that fails here under traced replay) and the scan as a launch of its own: here the argmax is taken by
+the core that made the logits tile, as the tile leaves the packer, and the partials travel as sender ops.
+
+### IN: token ids -> the root's four streams
+The 4 streams of a token are 4 copies of its embedding row (ihc_expand). The form: the embedding as F and a
+post-mix with coefficient 1 on zeroed streams: new_j = 1 x F + 0. Layer 0's P1 is then launched with post=True (the
+form every other layer's P1 already runs), and `fused/ihc_site` is used unchanged: F is BF16 rows pages ("widened
+exactly"), so the streams come out bit-equal to today's IN.
+- The table: the checkpoint's [120,832, 6,144] BF16, row-major in DRAM (one page = one token's row = 12,288 B, whole
+  in one bank): 1.485 GB, used on the root only. First build: a mesh tensor (the same bytes of DRAM address space on
+  every chip); the serving form allocates it on the root alone (a 1 x 1 submesh; to be shown not to disturb
+  reserve.DramReserve). Format BF16 = the checkpoint's own values.
+- The gather: ONE data-movement kernel on the root's 16 site cores (`kernels/ends_in.cpp`, new), no circular buffer
+  wait, no semaphore, nothing over the fabric. Each core: (1) 12 reads of a zero page from a small DRAM constants
+  tensor into its 12 streams pages (49,152 B) and one read of a "post = 1" coefficient page into its coefficient
+  page; (2) one read of the 8 ids (64 B, DRAM); (3) one read of 6,144 B from the table: core k takes token row
+  k mod 8 and the hidden half the OTHER eight site cores own; (4) 192 NoC writes of 32 B into the F tensor on those
+  eight cores (a token's 16 values of tile t, face half h go to byte t x 512 + (8 h + r) x 32 of the owner's F
+  shard: rows of different tokens interleave at 32 B, so 32 B is the largest piece that moves whole). Source and
+  destination offsets are multiples of 32 (congruent mod 16); every DRAM read is 64-aligned in address and length.
+  No RISC word copy, no read of a core's own L1 through the NoC (no precedent in the tree), no 32-byte DRAM read
+  (its alignment behaviour is unproven; with it the scratch hop would go: later, behind a probe).
+- Where the ids come from: a DRAM tensor of 16 uint32 on the root (`ids_in`, a runtime argument of the launch).
+  DRAM because every prefill pass overwrites all of our L1 (section 26) and DRAM survives it. The HEAD of step t
+  writes the 8 ids into `ids_out` (a runtime argument too): serving launches with ids_in = ids_out; a two-step
+  trace with T0 -> T1 -> T2, so that a replay is idempotent with no host write between replays. Rows whose next
+  token is not the device's (a new request, the first step after a prefill, a stop): the host writes those rows of
+  a second 64-byte DRAM tensor `force` (id | valid bit) before the step and clears it after (two queued writes
+  around the replay; nothing when no row changes); the gather takes a valid forced id over the fed-back one.
+- Reused unchanged: `IhcSite` (F, streams, coefficient page: their addresses), P1(post=True). New: ends_in.cpp.
+  L1: none persistent (one 6,144 B program buffer per site core). DRAM: table 1.485 GB (root), constants 53 KB.
+- Time (E): launch about 5 us (a 2 x 8 rectangle, one kernel; RULES: 4.7 us for a contiguous column) + ids and
+  zero pages about 5 us (49 KB at a core's 10 GB/s, DESIGN 610) + the 192 pieces 8 to 15 us (256 one-packet pieces
+  took 10 to 20 us on one processor in X3's assembly, layer_attn PLAN 21) = 18 to 25 us; layer 0's P1 gains the
+  post-mix, about 8 us (E; the site's post + pre is 21 us on 16 cores). Today: 0.110 ms of embedding ops + the IN
+  conversion.
+
+### OUT: the root's final streams -> logits on every chip -> 8 ids on the root
+One program, built like the MLP program (layer_mlp/program.py is the pattern, piece by piece):
+1. Root, 16 site cores: `IhcSite.program(streams, f=F, params=SiteRef(table, HEAD), y, norm_out)`: the post-mix
+   of the last MLP output (what POST does today), the pre-mix of the HEAD's site and the final norm, x as BF16
+   into the root sender's staging. `fused/ihc_site` CAN do the head as it is, no option needed: the head is site
+   2 N of the site table with fn = [hc_head_fn; 0] (4 zero rows where a layer's site has its post rows), base =
+   [hc_head_base; 0], scale = (hc_head_scale, 1), and the final norm's weight as that site's gamma. IHCHead is
+   exactly a pre-mix without post (same sigmoid + eps, same RMS of the flattened streams, eps 1e-5), and
+   HYV4RMSNorm with rms_norm_eps 1e-5 is what norm_out applies. The unused post coefficients come out as
+   2 sigmoid(0) + 1e-6 and are overwritten by IN's coefficient page. Precision as every layer's norm: fp32 in the
+   SFPU, rounded to BF16 once (HF: readout to BF16, normalise, to BF16, x weight; the present ttnn ends also
+   normalise the fp32 readout). Time: 33.3 us measured for this same pass in the MLP program (layer_mlp PLAN 10)
+   against POST's 13.7 us as a program of its own: + 20 us.
+2. X1': `Transport.broadcast_op` of the MLP half's transport as it is (the same sender core, ready word, hub x
+   buffer in the arena): 7.9 us send side, measured there.
+3. Every chip, hub core (5, 9), `kernels/head_hub.cpp` (new, data movement; includes moe_dm.hpp and
+   layer_common.hpp unchanged): waits W_X (bounded), multicasts x to the chip's cores and releases the units
+   (the MoE hub's two calls; ONE multicaster), later merges (below).
+4. The LM head as a streamed matmul, 64 unit cores a chip (8 per DRAM bank), each one or two of the chip's 120 tile
+   columns of the vocabulary shard (118 real, 2 of padding; 15 per bank): the MoE router's unit, which is this
+   computation at 8 columns (x [8, 32] BF16 row tiles resident, W as BF16 [32, 32] tiles streamed K-major in 16 KB
+   blocks, `matmul_block` at HiFi4, Float32 DEST, one Float32 [8, 32] tile out per column: one tile in DEST).
+   - reader: `fused/moe/kernels/stream_reader.cpp` UNCHANGED (STREAM_FIXED: item = one column = 393,216 B,
+     expert_stride = one item, offset_per_index = two items; bank, index, virtual channel and stream address from
+     the core's sync words: a sync tensor of this piece in the MoE's format);
+   - compute: `kernels/head_compute.cpp` (new: router_compute.cpp without the sigmoid, looped over the core's
+     columns);
+   - writer: `kernels/head_unit.cpp` (new, from router_writer.cpp): waits for the release (bounded), starts
+     reader and compute, and per finished tile takes each row's maximum (sort key of the fp32 bits, strict, ids
+     ascending, padding ids skipped), writes the tile into the hub's logits range (and into a kept DRAM tensor
+     when the launch names one: the acceptance test's logits; the sampler's input later), then its 8 (key, id)
+     pairs (64 B) into its slot on the hub and one count.
+   Bytes and format: the shard is [6,144, 3,776] BF16 = 46.4 MB a chip (47.2 MB with the padding), the
+   checkpoint's own values: 1.51 GB on the Galaxy, what the ttnn head holds today. Precision: the product decides
+   a discrete choice. `enable_lm_head_fp32` in config.json is never read by HF; what the fp32 head buys is the fp32
+   SUM over 6,144 terms (tt/lm_head.py's measurement: BF16 head + BF16 state + fp32 logits = HF's recipe; BF16
+   logits move them by up to 0.12 and lose 0.4 to 2.3 % of top-1; a BFP8 head moves them by 0.09 and loses up to
+   0.8 %). So: BF16 weights, BF16 x, HiFi4 (a BF16 operand has 8 significant bits; the multiplier takes 5 of the
+   weight and 7 of the row operand per phase, so only all four phases give the whole product: fidelity GUIDE 1),
+   Float32 accumulation and Float32 logits. `hifi_mm` is not needed: the standard matmul at HiFi4 is exact per
+   product and has the same floor as ttnn.matmul (sums inside one MVMUL rounded at about 2^-10 of the largest:
+   1.7e-4 to 4.1e-4 relative rms; 6.7e-3 max on logits in the ttnn head's own test, top-1 equal on 768 of 768).
+   Time: DRAM-bound. 47.2 MB at the 387 to 455 GB/s a chip has reached (the scan's key stream; the experts'
+   marginal rate) = 104 to 122 us; the FPU side is 2 columns x 31 to 37 us a core (the router's 192 HiFi4 tile
+   products, mlpt logs) = 62 to 74 us, under the DRAM time. At the 165 to 200 GB/s of a placement that is not
+   bank-local it would be 240 to 290 us: the first form takes the MoE piece's placement function and is measured
+   before it is tuned. (ttnn head today: 174 us traced, plus its gathers.)
+5. Greedy on the chip: the hub waits for 64 counts (bounded), merges 64 x 8 pairs (512 compares, about 6 us E) and
+   adds the chip's vocabulary offset.
+6. The (max, id) reduce to the root with our sender: the chip's 8 pairs are ONE 64-byte sender op, in the two
+   stages the sum reduce uses (row members -> the row's head -> the root; unicast routes the collective and both
+   halves run on the board; 64-byte unicast ops are the collective's own test cases). The "max" is taken by the
+   hub of the head (7 landed slots + its own) and of the root (3 landed + its own) in the same data-movement
+   kernel: strict maximum in chip order. So a max-reduce needs NOTHING new in `collective_sender.cpp`,
+   `fused/collective` or `fused/layer_common`: the ops are `Sender.op(staging, 64, 64, hub, slot, counter,
+   [unicast(target)], own=False)` after `Transport.broadcast_op` on the root, the reduction is a kernel of this
+   piece on the landing core, no compute kernel (reduce_dm / reduce_sum are not used). Staging: the arena's
+   staging range on the sender core (free on a chip that is not the root); landings and logits: ranges of the
+   arena on the hub core beside x; counters and status: 16 words of this piece per core. Time (E): 15 to 20 us
+   for both stages (X6 takes 36 to 40 us with 98 KB payloads and two Float32 sums of 6 and 13.5 us).
+7. The root's hub writes the 8 ids to `ids_out` (DRAM, 64 B): the next step's gather reads them with no host.
+To the host per step: nothing on the critical path. The 8 ids are read from `ids_out` (64 B from one chip), late:
+the serving form keeps a ring of the last H steps' ids on the root (the hub writes slot runs mod H) that the host
+reads every few steps, as MiMo's token history.
+Sum (E): HEAD about 190 us (33 + 8 + 7 + 110..125 + 6 + 15..20), IN 18 to 25, P1's post-mix + 8, POST's 13.7
+gone: the ends about 0.21 to 0.24 ms against 2.96 ms; a 78-layer step 44.0 -> about 41.3 ms = 194 tokens/s for
+the 8 rows (181.8 today). An additional row costs nothing in the ends up to 8 (they are built for 8 rows).
+Waits (the MLP program's graph with other consumers): root site -> root sender (X1') -> every hub (W_X) -> its
+units (release) -> hub (64 counts) -> senders of chips that are not heads -> hubs of the heads (their row's
+counts) -> senders of the heads -> the root's hub. Every wait bounded with a status code; each circular buffer
+one producer (x: the hub's multicast, pushed by the unit's writer; W: the reader; out: the packer); the compute
+kernel waits only on x (pushed before it is started, or it is not started) and on the reader, which streams a
+fixed number of blocks and ends. Only collective_sender.cpp opens connections.
+L1: persistent + 128 B a core (the ends' 16 words; the units' sync words); everything else is program buffers
+(x 98,304 B on the grid, W ring 65,536 B and 3 KB on a unit core) or arena ranges on the hub (x, logits 122,880 B,
+slots 5,120 B).
+
+### Sampling at temperature 0.9 / top-p on top of greedy (not built; greedy first)
+MiMo's device sampler is the model. Additive here: (1) the unit's writer keeps each row's K best (key, id)
+instead of one (the router's `insert_candidate`), K = 32; (2) the softmax normaliser: the unit's compute kernel
+adds, per tile, sum exp((logit - the tile's row maximum) / T) in the SFPU before it packs (the one change inside a
+compute kernel; MiMo: sample_norm_compute.cpp), the hub and the stage merges rescale and add the sums in fixed
+point (sample_fixed.hpp is the model); (3) the chip's payload grows from 64 B to K x 8 rows x 8 B + 8 sums =
+2.1 KB, the same sender ops, the stage merges keep the K best of their lists instead of the maximum; (4) the root
+cuts the nucleus (keep a candidate while the mass ranked above it is below top-p) and draws by inverse CDF with
+one uniform per row from a splitmix64 state resident on the root (host-seeded; keyed by (seed, position));
+(5) per-row parameters (1 / T, top-p, top-k, greedy flag) in a small DRAM tensor the host rewrites when a row's
+request changes. Exact whenever the nucleus has at most K tokens (MiMo: 99.7 % of GPQA reasoning rows at K = 32).
+Until it exists a sampled run draws on the host from the kept logits (3.9 MB a step: a test path, not serving).
+
+### The start-up rule (section 24)
+IN and HEAD are generic_op programs: compiled once eagerly inside the reserve after the prefill capture and before
+ours, like P1 / P2 / MLP; compiling them allocates nothing. What they add: DRAM (inside the reserve): the table
+(1.485 GB on the root), the head stream (47.2 MB a chip), the constants, the id tensors; L1: two registered
+tensors (the ends' words, zero at rest: one more zeroed range of 7,680 B a chip in the restore plan; the units'
+sync words, host constants: one more stored tensor of 7,680 B a chip in the restore image); L1_SMALL: nothing.
+What goes away with the ttnn ends: their 38 carried semaphores in L1_SMALL and 10 counters in ordinary L1, their
+9 DRAM buffers, and the form "ends_first" (nothing of the step has to be built before the prefill stack any more).
+
+### Build order (each first board run alone, -x, 15 s, a note before it, a health pair after)
+IN: mock -> the root alone (data movement only): IN + the site's post program, streams bit-equal to the host's.
+HEAD: mock with cb_audit / feed_audit -> the root alone with no fabric connection (site pass, own copy of x, hub,
+units, merge, ids; logits against the host on the device's x; the first run of head_compute.cpp) -> parse-only on
+32 chips -> one chip with its partners' slots and counts written by the host (a head, then the root) -> pair ->
+square -> 32 chips -> two steps as one trace (test_ends_trace with the fused ends, HY4_ENDS_REPEATS) -> 2,000
+steps, latency against 44.0 ms.
