@@ -532,6 +532,23 @@ decode cache, and every decode position's row is its own, appended in BFP8 (roun
 the decode positions' too, is HF's row through the truncating pack, and the 8 rows of a step are 8 positions of one
 conversation, each over rows that are all truncated.
 
+Host control at 78 layers (mk11_chain78_control; the reference with exact weights, fp32, free-running, 32 rows; 22
+minutes of CPU):
+| | reference on HF's rows vs HF (the control's own floor) | reference on the stored FP8 rows vs HF ("FP8 rows alone") | device vs the reference on the stored rows ("everything else of ours") | device vs HF |
+|---|---|---|---|---|
+| logits pcc; top-1; top-5 | 0.99344 (row min 0.971); 32 of 32; 32 | 0.98927 (row min 0.962); 32 of 32; 32 | - | 0.97613 (row min 0.910); 31 of 32; 32 |
+| streams_out pcc / gain after layer 5 | 0.99994 / 1.000 | 0.99944 / 1.029 | 0.99848 / 0.996 | 0.99799 / 1.025 |
+| layer 23 | 0.99956 / 0.999 | 0.99837 / 1.016 | 0.99645 / 0.990 | 0.99590 / 1.007 |
+| layer 41 | 0.99743 / 0.999 | 0.99152 / 0.980 | 0.98620 / 0.976 | 0.98430 / 0.963 |
+| layer 59 | 0.99387 / 0.993 | 0.98372 / 0.959 | 0.97214 / 0.970 | 0.96566 / 0.939 |
+| layer 71 | 0.98597 / 0.983 | 0.96775 / 0.944 | 0.95535 / 0.954 | 0.94132 / 0.917 |
+| layer 77 | 0.99755 / 0.997 | 0.99483 / 0.966 | 0.98818 / 1.005 | 0.98640 / 0.974 |
+| rows with HF's 8 experts of 32 at layers 5, 23, 41, 59, 77 | 28, 26, 22, 12, 14 | 18, 20, 15, 11, 10 | (device vs that reference: 27, 20, 17, 7, 7) | 15, 14, 14, 5, 4 |
+Reading: even exact fp32 arithmetic on HF's own rows drifts from HF's BF16 run at this depth (streams 0.986 at
+layer 71, half the rows with other experts): a 78-layer free-running comparison has that floor. The truncating FP8
+cast takes the logits from 0.9934 to 0.9893 and the streams' gain to 0.94 to 0.97 in the deep layers; everything
+else of ours takes them from 0.9893 to 0.9761 and costs the one token.
+
 As ONE trace of 235 programs (the one-replay checks, then 60 replays; no stamped build):
 | | |
 |---|---|
@@ -584,6 +601,24 @@ Risks: the prefill runtime's teardown must release its L1 and its program state 
 allocated afterwards (allocation order matters: section 2); an untraced step holds every chip between programs for
 the host hops, which the bounded waits tolerate only up to their limit (0.3 s at the default: FIRST_WAIT for that
 run); 21 frozen queries are a timing device, not a serving form.
+
+What changes in this plan once the append (P1 writes the new token's row and, on full layers, its key, through
+`kv_frames::locate`) and `AttnLayer(reader_frames=True)` exist:
+- storage: the paged pool instead of 8 fixed slots of the longest user: 2.5 GB per chip at the AgentX mix instead
+  of 7.9; the prefill writes its workbench slot and `kv_copy` moves the frames out (fused/kv_store Engine), the frame
+  tables are L1 tensors the readers and the append resolve rows through; the manager must reserve prompt + maximum
+  output at `begin` (the patched append skips rows beyond the mapped frames).
+- the step is no longer limited to "step 0 re-runs the last prompt token": that step's append rewrites the row the
+  prefill wrote (a check by itself: the stored row and key must not change), and steps 1, 2, ... write their own
+  rows, so the two-step trace of section 20 (greedy ids of step t feeding step t + 1) runs on rows the device
+  wrote, with no host-written row left; the per-step host writes shrink to the RoPE tiles and, until the index
+  query is computed on the chips, the 21 queries.
+- in fused/model: P1's per-chip program gains the append core's kernels (one program still: the slot, the layer
+  and the frame table address are runtime arguments), `set_cache` takes the frame tables, the Stack's `LayerState`
+  gains the layer's key tensor on full layers; L1 grows by the frame tables and the append's buffers (their figure,
+  to be read from the attention half's mock when it lands) on top of the 571,584 B above.
+- time of the run: unchanged (12 minutes) plus the copies (milliseconds); time to build: the same, minus the
+  striping work (the pool's layout is the append's and the readers' own).
 
 ## 20. The step's ends on the device, in the trace (2026-11-20 02:48 to 03:00 UTC; `ends.py`, tests/test_ends_trace.py)
 Form A of section 13, built from ttnn ops only (no kernel of ours):
