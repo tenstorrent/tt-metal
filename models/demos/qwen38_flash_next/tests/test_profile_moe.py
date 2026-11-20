@@ -20,6 +20,14 @@ piece of the case id, then summarize with perf/analyze_profile_moe.py, passing P
     python -m tracy -r -p --no-op-info-cache -m pytest \
         models/demos/qwen38_flash_next/tests/test_profile_moe.py -k full-moe-fused-matmul-slot32-multicore-router
     python models/demos/qwen38_flash_next/perf/analyze_profile_moe.py --calls 3 generated/profiler/reports/<run>
+
+test_profile_sparse_moe profiles the whole block through the sparse prefill experts (fabric-2D dispatch / combine)
+at 512 / 1024 / 2048 tokens per row, with the sparse threshold lowered so every case takes the sparse path (Task 93:
+the fixed cost of the per-expert programs); the analyzer then also sums the expert programs' kernel time and the
+gaps before them:
+
+    python -m tracy -r -p --no-op-info-cache -m pytest \
+        models/demos/qwen38_flash_next/tests/test_profile_moe.py -k sparse-prefill1024
 """
 import pytest
 import torch
@@ -30,6 +38,7 @@ import ttnn
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tests.galaxy import GALAXY_MESH, parametrize_galaxy, to_rows
 from models.demos.qwen38_flash_next.tt.moe import MoEConfig, Qwen38MoE
+from models.demos.qwen38_flash_next.tt.sparse_moe import fabric2d_router_config
 
 # One user per chip: a mesh row's users side by side, one decode token each.
 SLOT_DECODE_TOKENS_PER_ROW = GALAXY_MESH[1]
@@ -41,10 +50,14 @@ def _profile(mesh_device, call):
     for _ in range(WARMUP_CALLS):
         ttnn.deallocate(call())
     ttnn.synchronize_device(mesh_device)
+    # Drain the device profiler's DRAM buffers between calls: a call with many zones per core (the sparse experts'
+    # 16 programs) fills them within a few calls, and the profiler then drops the profiled calls' markers.
+    ttnn.ReadDeviceProfiler(mesh_device)
     signpost("PROFILE_START")
     for _ in range(PROFILED_CALLS):
         ttnn.deallocate(call())
-    ttnn.synchronize_device(mesh_device)
+        ttnn.synchronize_device(mesh_device)
+        ttnn.ReadDeviceProfiler(mesh_device)
     signpost("PROFILE_END")
 
 
@@ -113,3 +126,36 @@ def test_profile_moe(mesh_device, target, fused_shared_expert, tokens, multicore
         )
     else:
         _profile(mesh_device, lambda: call(x))
+
+
+# Below the sparse threshold (SPARSE_MIN_TOKENS_PER_ROW), so the 512-token case takes the sparse path too.
+SPARSE_PROFILE_MIN_TOKENS = 512
+
+
+@torch.no_grad()
+@parametrize_galaxy(fabric_router_config=fabric2d_router_config())
+@pytest.mark.parametrize(
+    "tokens", [512, 1024, 2048], ids=["sparse-prefill512", "sparse-prefill1024", "sparse-prefill2048"]
+)
+def test_profile_sparse_moe(mesh_device, tokens):
+    rows = mesh_device.shape[0]
+    cfg = ref.text_config()
+    hf_moe = ref.moe(cfg)
+    moe = Qwen38MoE(
+        mesh_device,
+        MoEConfig(
+            hidden=cfg.hidden_size,
+            n_experts=cfg.num_experts,
+            top_k=cfg.num_experts_per_tok,
+            inter=cfg.moe_intermediate_size,
+            shared_inter=cfg.shared_expert_intermediate_size,
+            norm_topk_prob=cfg.norm_topk_prob,
+            sparse_prefill=True,
+            sparse_fabric2d=True,
+            sparse_min_tokens=SPARSE_PROFILE_MIN_TOKENS,
+        ),
+        ref.state_dict(hf_moe),
+    )
+    assert moe.uses_sparse_experts(tokens), f"{tokens} tokens per row would not take the sparse path"
+    x = to_rows(mesh_device, torch.randn(rows, 1, tokens, cfg.hidden_size).to(torch.bfloat16))
+    _profile(mesh_device, lambda: moe.forward(x))

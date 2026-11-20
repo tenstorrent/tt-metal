@@ -25,11 +25,13 @@ import ttnn
 
 # masked_bincount needs a multiple of 64 tokens per chip; other token counts stay dense.
 SPARSE_TOKEN_MULTIPLE = 64
-# Fewest tokens per row that take the sparse experts. Each local expert's unified_routed_expert_moe call costs ~150 us
-# whatever its token count (16 per chip: a ~2.4 ms floor), while the dense experts grow ~23 us per token, so the MoE
-# module alone is faster sparse from 192 tokens per row (Galaxy, 512 experts, random weights). The full model gains
-# nothing measurable at 512 (TTFT within run-to-run spread) while its logits drift further from the dense path
-# (PCC 0.93), and gains 44% TTFT at 1920 (PCC 0.95): sparse from 1024.
+# Fewest tokens per row that take the sparse experts (QWEN38_SPARSE_MIN_TOKENS overrides it, tt/run_config.py). Each
+# local expert's unified_routed_expert_moe program costs ~60-80 us of device time at 512-2048 tokens per row (16 per
+# chip: ~1.0-1.2 ms per layer; ~150 us before TEN-93 skipped the expert kernel's all-padding down block), while the
+# dense experts grow ~23 us per token. The full model gains nothing measurable from a lower threshold: with the row
+# split on, TTFT at 256 / 512 / 1024 is within run-to-run spread (~1%) at batch 32 ISL 8192 and batch 1 ISL 32768, as
+# the eager prefill is bound by host dispatch (~70 us per op), and at 512 the logits drift further from the dense path
+# (PCC 0.93), while sparse beats dense by 44% TTFT at 1920 (PCC 0.95): sparse from 1024.
 SPARSE_MIN_TOKENS_PER_ROW = 16 * SPARSE_TOKEN_MULTIPLE
 
 

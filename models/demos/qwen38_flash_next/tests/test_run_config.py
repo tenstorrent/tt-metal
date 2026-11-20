@@ -31,6 +31,7 @@ def test_defaults_without_any_variable():
     assert RunConfig().as_dict() == {
         "gdn_decode_fused": True,
         "sparse_prefill": True,
+        "sparse_min_tokens": 1024,
         "multicore_router": True,
         "fused_shared_expert": True,
         "fused_hc": False,
@@ -98,6 +99,30 @@ def test_the_row_split_threshold(monkeypatch):
 
     assert RunConfig().split_min_tokens == PREFILL_CHUNK_TOKENS
     assert RunConfig.from_env({rc.SPLIT_MIN_TOKENS_ENV: "4096"}).split_min_tokens == 4096
+
+
+def test_the_sparse_moe_threshold(expect_error):
+    """QWEN38_SPARSE_MIN_TOKENS overrides the sparse MoE threshold, whose default is sparse_moe's, and reaches
+    MoEConfig through the model args; it must be a positive multiple of the sparse token multiple."""
+    from models.demos.qwen38_flash_next.tt.sparse_moe import SPARSE_MIN_TOKENS_PER_ROW, SPARSE_TOKEN_MULTIPLE
+
+    assert RunConfig().sparse_min_tokens == SPARSE_MIN_TOKENS_PER_ROW
+    assert rc.SPARSE_TOKEN_MULTIPLE == SPARSE_TOKEN_MULTIPLE
+    config = RunConfig.from_env({rc.SPARSE_MIN_TOKENS_ENV: "256"})
+    assert config.sparse_min_tokens == 256
+    args = SimpleNamespace(
+        dim=2560,
+        moe_num_experts=512,
+        moe_top_k=10,
+        moe_intermediate_size=640,
+        moe_shared_intermediate_size=640,
+        moe_norm_topk_prob=True,
+    )
+    config.apply_to_args(args)
+    assert MoEConfig.from_args(args).sparse_min_tokens == 256
+    for bad in ("0", "100"):
+        with expect_error(ValueError, "must be a positive multiple of 64"):
+            RunConfig.from_env({rc.SPARSE_MIN_TOKENS_ENV: bad})
 
 
 def test_bf16_gdn_state_needs_the_unfused_decode(expect_error):

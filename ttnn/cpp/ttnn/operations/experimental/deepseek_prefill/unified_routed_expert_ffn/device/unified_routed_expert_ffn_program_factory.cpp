@@ -392,7 +392,12 @@ UnifiedRoutedExpertFfnProgramFactory::cached_program_t UnifiedRoutedExpertFfnPro
     const uint32_t d_in0_subblock_num_tiles = d_out_subblock_h * in0_block_w_d;
     const uint32_t d_in1_block_num_tiles = in0_block_w_d * per_core_N_d;
     const uint32_t d_in1_block_w = per_core_N_d;
-    const uint32_t d_num_blocks = K_down_tiles_padded / in0_block_w_d;
+    // Down K-blocks: only those holding real down-K tiles. When the gate N padding spans a whole block (e.g.
+    // intermediate 640 = 20 tiles over 11 columns of 2), that block is skipped: its column's activated tiles are pure
+    // padding. The partial last block (if any) is tail-skipped by the compute. With no block of padding left, the
+    // readers never zero-fill padding weight tiles (down_k_tail_skip), which costs ~20 us per gate/up K-block.
+    const uint32_t d_num_blocks = (K_down_tiles + in0_block_w_d - 1) / in0_block_w_d;
+    const uint32_t K_down_tiles_loop = d_num_blocks * in0_block_w_d;
     const uint32_t d_out_block_num_tiles = per_core_M * per_core_N_d;
 
     // -------------------------- compute grid ------------------------------
@@ -653,9 +658,9 @@ UnifiedRoutedExpertFfnProgramFactory::cached_program_t UnifiedRoutedExpertFfnPro
         // GRID_X — M-row mcast group size, used for both num_dests and the
         // NoC-table endpoint index.
         GRID_X,
-        // K_down_tiles_padded — phase-4 K-loop bound. K dim of down is
-        // padded to N_gate_padded so per-K-block sender = gx == kb holds.
-        K_down_tiles_padded,
+        // K_down_tiles_loop — phase-4 K-loop bound (d_num_blocks * in0_block_w_d).
+        // Per-K-block sender = gx == kb holds, as in0_block_w_d == per_core_N_gu.
+        K_down_tiles_loop,
         // reader_reads_up — 1 only in LEGACY (reader issues the up DRAM read).
         static_cast<uint32_t>(reader_reads_up),
         // reader_mcasts_up — 1 in LEGACY and UP_SPLIT (reader NoC-0 mcasts up).
@@ -752,7 +757,7 @@ UnifiedRoutedExpertFfnProgramFactory::cached_program_t UnifiedRoutedExpertFfnPro
         // K padding, the down matmul never reduces the N-OOB hidden columns, so
         // the writer's `up` read can skip zero-filling them. Must match the
         // reader's identically-derived constexpr.
-        static_cast<uint32_t>((K_down_tiles_padded - K_down_tiles) < in0_block_w_d),  // 24 down_k_tail_skip
+        static_cast<uint32_t>((K_down_tiles_loop - K_down_tiles) < in0_block_w_d),  // 24 down_k_tail_skip
     };
     // Accessor compile-arg stream order MUST match the writer kernel:
     // out, then start (direct-write), then up (UP_SPLIT).

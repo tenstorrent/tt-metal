@@ -225,6 +225,7 @@ Every switch that changes what the model runs is read in one place, [`tt/run_con
 |---|---|---|
 | `QWEN38_GDN_DECODE_FUSED` | Fused `gdn_decode` kernel for the GDN decode | `1` |
 | `QWEN38_SPARSE_PREFILL` | Sparse MoE experts in prefill | `1` |
+| `QWEN38_SPARSE_MIN_TOKENS` | Fewest tokens per mesh row of a prefill pass that takes the sparse experts (a multiple of 64) | `1024` |
 | `QWEN38_MULTICORE_ROUTER` | Multicore TopK MoE router | `0` |
 | `QWEN38_FUSED_SHARED_EXPERT` | Shared expert gate / up / scale as one linear | `0` |
 | `QWEN38_FUSED_HC` | Fused hyper-connections in decode (`tt/fused/`): the read as two programs, the write as one (bitwise equal to the chain), instead of about 33 ttnn programs per hyper-connection; prefill keeps the chain. On the 4-layer profile, decode hyper-connection device time 1.34 → 0.97 ms and 977 → 737 programs per chip | `0` |

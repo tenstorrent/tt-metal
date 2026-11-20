@@ -10,6 +10,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 |-------------------------------|--------------------------------------------|---------|
 | QWEN38_GDN_DECODE_FUSED       | fused gdn_decode kernel for the GDN decode | 1       |
 | QWEN38_SPARSE_PREFILL         | sparse MoE experts in prefill              | 1       |
+| QWEN38_SPARSE_MIN_TOKENS      | fewest tokens per row of a sparse MoE pass | 1024    |
 | QWEN38_MULTICORE_ROUTER       | multicore TopK MoE router                  | 1       |
 | QWEN38_FUSED_SHARED_EXPERT    | shared expert gate/up/scale as one linear  | 1       |
 | QWEN38_FUSED_HC               | fused hyper-connection programs in decode  | 0       |
@@ -56,6 +57,10 @@ from loguru import logger
 
 GDN_DECODE_FUSED_ENV = "QWEN38_GDN_DECODE_FUSED"
 SPARSE_PREFILL_ENV = "QWEN38_SPARSE_PREFILL"
+# The fewest tokens per mesh row of a prefill pass that takes the sparse experts (MoEConfig.sparse_min_tokens): a
+# multiple of sparse_moe.SPARSE_TOKEN_MULTIPLE, for tuning the threshold against the dense path.
+SPARSE_MIN_TOKENS_ENV = "QWEN38_SPARSE_MIN_TOKENS"
+SPARSE_TOKEN_MULTIPLE = 64  # sparse_moe.SPARSE_TOKEN_MULTIPLE (this module does not import ttnn)
 MULTICORE_ROUTER_ENV = "QWEN38_MULTICORE_ROUTER"
 FUSED_SHARED_EXPERT_ENV = "QWEN38_FUSED_SHARED_EXPERT"
 # The hyper-connections' fused decode programs (tt/fused/), HyperConnection(fused=...).
@@ -105,6 +110,7 @@ PREFIX_CACHE_SNAPSHOTS_ENV = "QWEN38_PREFIX_CACHE_SNAPSHOTS"
 SWITCH_ENVS = (
     GDN_DECODE_FUSED_ENV,
     SPARSE_PREFILL_ENV,
+    SPARSE_MIN_TOKENS_ENV,
     MULTICORE_ROUTER_ENV,
     FUSED_SHARED_EXPERT_ENV,
     FUSED_HC_ENV,
@@ -228,6 +234,7 @@ class RunConfig:
     # The routed experts of a prefill pass run sparsely (tt/sparse_moe.py) from SPARSE_MIN_TOKENS_PER_ROW tokens per
     # row, in both layouts; shorter passes and decode stay dense.
     sparse_prefill: bool = True
+    sparse_min_tokens: int = 1024  # SPARSE_MIN_TOKENS_PER_ROW (tt/sparse_moe.py)
     multicore_router: bool = True
     fused_shared_expert: bool = True
     fused_hc: bool = False
@@ -260,6 +267,11 @@ class RunConfig:
             raise ValueError(
                 f"{GDN_STATE_BF16_ENV}=1 needs {GDN_DECODE_FUSED_ENV}=0: the fused GDN decode keeps fp32 state"
             )
+        sparse_min_tokens = int(_environ(environ).get(SPARSE_MIN_TOKENS_ENV) or cls.sparse_min_tokens)
+        if sparse_min_tokens < SPARSE_TOKEN_MULTIPLE or sparse_min_tokens % SPARSE_TOKEN_MULTIPLE:
+            raise ValueError(
+                f"{SPARSE_MIN_TOKENS_ENV}={sparse_min_tokens}: must be a positive multiple of {SPARSE_TOKEN_MULTIPLE}"
+            )
         fused_hc = env_flag(FUSED_HC_ENV, environ=environ)
         fused_boundary = env_flag(FUSED_BOUNDARY_ENV, environ=environ)
         if fused_boundary and not fused_hc:
@@ -269,6 +281,7 @@ class RunConfig:
         return cls(
             gdn_decode_fused=gdn_decode_fused,
             sparse_prefill=env_flag(SPARSE_PREFILL_ENV, default=True, environ=environ),
+            sparse_min_tokens=sparse_min_tokens,
             multicore_router=env_flag(MULTICORE_ROUTER_ENV, default=True, environ=environ),
             fused_shared_expert=env_flag(FUSED_SHARED_EXPERT_ENV, default=True, environ=environ),
             fused_hc=fused_hc,
@@ -297,6 +310,7 @@ class RunConfig:
         args.ngram_preload = self.ngram_preload
         args.ngram_preload_wait_s = self.ngram_preload_wait_s
         args.moe_sparse_prefill = self.sparse_prefill
+        args.moe_sparse_min_tokens = self.sparse_min_tokens
         args.moe_multicore_router = self.multicore_router
         args.moe_fused_shared_expert = self.fused_shared_expert
         args.hc_fused = self.fused_hc
