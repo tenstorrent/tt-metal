@@ -21,6 +21,7 @@ import torch
 
 import ttnn
 from models.tt_dit.utils.matmul import get_matmul_config
+from models.common.sdpa_precision import sdpa_precision_for
 
 from ..common import rope as rope_mod
 from ..common.config import DIT, DiTConfig
@@ -574,6 +575,7 @@ class QwenImageDiT:
                 scale=self.sdpa_scale,
                 program_config=self._sdpa_cfg(TILE, TILE, exp_approx_mode=True),
                 compute_kernel_config=self.ck_sdpa,
+                precision=sdpa_precision_for(self.ck_sdpa),
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
             ttnn.deallocate(q)
@@ -726,6 +728,7 @@ class QwenImageDiT:
                 scale=self.sdpa_scale,
                 program_config=self._sdpa_cfg(qchunk, chunk, exp_approx_mode=True),
                 compute_kernel_config=self.ck_sdpa,
+                precision=sdpa_precision_for(self.ck_sdpa),
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
             ttnn.deallocate(q)
@@ -831,6 +834,7 @@ class QwenImageDiT:
                         self.prec.sdpa_mask_q_chunk, self.prec.sdpa_mask_k_chunk, exp_approx_mode=True
                     ),
                     compute_kernel_config=self.ck_sdpa,
+                    precision=sdpa_precision_for(self.ck_sdpa),
                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 )
                 ttnn.deallocate(q)
@@ -883,6 +887,7 @@ class QwenImageDiT:
                         self.prec.sdpa_q_chunk, self.prec.sdpa_k_chunk, exp_approx_mode=False
                     ),
                     compute_kernel_config=self.ck_sdpa,
+                    precision=sdpa_precision_for(self.ck_sdpa),
                 )
                 ttnn.deallocate(_joint)
                 ttnn.deallocate(q)
@@ -906,6 +911,7 @@ class QwenImageDiT:
                         self.prec.sdpa_mask_q_chunk, self.prec.sdpa_mask_k_chunk, exp_approx_mode=True
                     ),
                     compute_kernel_config=self.ck_sdpa,
+                    precision=sdpa_precision_for(self.ck_sdpa),
                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 )
                 ttnn.deallocate(q)

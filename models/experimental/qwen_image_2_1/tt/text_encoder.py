@@ -16,6 +16,7 @@ from typing import List, Optional
 import torch
 
 import ttnn
+from models.common.sdpa_precision import sdpa_precision_for
 
 from ..common import rope as rope_mod
 from ..common.config import TE, TextEncoderConfig
@@ -212,6 +213,7 @@ class Qwen3VLTextEncoder:
                 scale=1.0 / math.sqrt(c.head_dim),
                 program_config=sdpa_cfg,
                 compute_kernel_config=self.ck_sdpa,
+                precision=sdpa_precision_for(self.ck_sdpa),
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
             ttnn.deallocate(qr)
