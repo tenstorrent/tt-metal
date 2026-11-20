@@ -60,6 +60,8 @@ import ttnn
 from models.experimental.hy4_preview.fused.collective import collective as cl
 from models.experimental.hy4_preview.fused.ihc_site import layout as ihc_layout
 from models.experimental.hy4_preview.fused.ihc_site.op import IhcSite, NormOut, SiteRef
+from models.experimental.hy4_preview.fused.kv_store import device as kv_device
+from models.experimental.hy4_preview.fused.kv_store import frames as kv_frames
 from models.experimental.hy4_preview.fused.layer_common import transport as tp
 from models.experimental.hy4_preview.fused.layer_common.sender import Sender, mesh_branches, unicast
 from models.experimental.hy4_preview.fused.projections import layout as L
@@ -123,6 +125,14 @@ A_WORDS = 32
 # zero after a run that completed (the served word keeps the last launch's bits: the coordinator zeroes it)
 REST_WORDS = list(range(11)) + list(range(12, 19)) + list(range(20, 29))
 CB_LAND, CB_SUM = 24, 25  # on the query hub core
+# the latent append (PLAN.md section 17): the append core, its two arena ranges (the pool tiles' landing; the BF16
+# rows it finished, kept for tests) and its buffers
+APPEND = (11, 0)
+A_AP_RAW, A_AP_LAT = 16_384, 32_768
+AP_TILES = L.LATENT // L.TILE  # 18 pool tiles: 16 of k_pass, 2 of k_rope
+(AP_RAW, AP_W, AP_CS, AP_MEAN, AP_ONE, AP_SQ, AP_STAT, AP_INV, AP_TMP, AP_LAT, AP_KEEP, AP_ROPE, AP_TILE, AP_ABS,
+ AP_SCALE, AP_INVS, AP_E4M3, AP_ROWS, AP_POS, AP_FRAMES) = range(20)
+KV_STORE_KERNELS = Path(__file__).parent.parent / "kv_store" / "kernels"
 
 
 def is_mock() -> bool:
@@ -181,6 +191,13 @@ def _cb_roles(kernel):
         return push, pop | set(run)
     if name == "attn_query_hub.cpp":
         return {named["cb_land"]}, {named["cb_sum"]}
+    if name == "attn_append_dm.cpp":
+        return set(ct[:5]), set()
+    if name == "attn_append_write.cpp":
+        return set(), set(ct[:4])
+    if name == "attn_append_compute.cpp":  # raw, w, cs, mean, one in; e4m3, scale, rope, keep out; the rest its own
+        own = set(ct[5:10]) | {ct[12], ct[13], ct[15]}
+        return own | {ct[10], ct[11], ct[14], ct[16]}, set(ct[:5]) | own
     if name == "attn_lane_sum.cpp":
         return {ct[1]}, {ct[0]}
     if name in ("reduce_dm.cpp", "reduce_sum.cpp"):
@@ -220,7 +237,7 @@ class LayerSet:
     and the descriptors built for them. ``p1(layer=...)`` / ``p2(layer=...)`` build and run with a set without the
     caller touching the AttnLayer's attributes."""
 
-    FIELDS = ("pre", "query", "post", "sink", "sink_peer", "gamma", "table", "site_index", "cache_layer")
+    FIELDS = ("pre", "query", "post", "sink", "sink_peer", "gamma", "table", "site_index", "cache_layer", "kv_norm")
 
     def __init__(self, **kw):
         assert set(kw) == set(self.FIELDS), sorted(set(kw) ^ set(self.FIELDS))
@@ -248,6 +265,8 @@ class AttnLayer:
         watch_x3=False,
         merge_fp32=True,
         sink_args=False,
+        append=None,
+        append_keep=True,
     ):
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
@@ -262,6 +281,11 @@ class AttnLayer:
         # sink_args: the sink peer reaches the merge cores as 8 runtime arguments of attn_merge_dm.cpp (the chip's
         # head group's max values; the kernel builds the peer in a program buffer) instead of an L1 tensor per layer
         self.sink_args = sink_args
+        # append: None (the host writes the new token's cache row before the step), or the rounding of the row's
+        # e4m3 pack when P1 writes it on the owner chips: "truncate" (the prefill stack's pack, bit for bit) or
+        # "nearest" (PLAN.md section 17). append_keep: the finished BF16 rows stay in the append core's arena.
+        assert append in (None, "truncate", "nearest"), append
+        self.append, self.append_keep = append, append_keep
         self.feeds = {}  # (program, coord) -> [(compute kernel, buffer, tiles it waits for, tiles pushed in every outcome)]
         # virtual: (mesh rows, mesh columns) of partners that do not take part, for ONE chip without a fabric
         # connection: P2 then runs its whole X4 as if they did. Their partials are written into the landings by the
@@ -316,6 +340,16 @@ class AttnLayer:
         self.sink = None if sink_args else tp.core_buffer(mesh_device, MERGE, PART)
         self.sink_peer = None
         self.cache_layer = 0
+        self.kv_norm = self.cs = self.positions = self.frames = None
+        self.kv_norm_eps = 1e-6
+        if append is not None:
+            dram = lambda shape, dtype, layout: ttnn.from_torch(
+                torch.zeros(shape, dtype=torch.float32 if dtype == ttnn.bfloat16 else torch.int32), dtype=dtype,
+                layout=layout, device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            self.cs = dram((1, 1, 32, 4 * L.TILE), ttnn.bfloat16, ttnn.TILE_LAYOUT)  # cos 0, cos 1, sin 0, sin 1
+            self.positions = dram((1, 1, 1, 16), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+            self.frames = kv_device.FrameTables(mesh_device, [APPEND], rows=L.ROWS)
         self._check_cores()
         self._programs = {}
         self._shadow = None
@@ -408,6 +442,12 @@ class AttnLayer:
             cores=POST_CORES, o_ct=POST_O_CT,
         )
         self._programs = {}
+        if self.append is not None:  # the layer's kv norm weight goes where the latent row is finished
+            from models.experimental.hy4_preview.reference.attention import AttentionConfig
+
+            if free and self.kv_norm is not None:
+                ttnn.deallocate(self.kv_norm)
+            self.set_kv_norm(lw.kv_norm, AttentionConfig().norm_eps)
         ttnn.synchronize_device(self.mesh)
 
     def set_cache(self, cfg: SL.SparseMlaConfig, kv, sel, layer, keep_out=False):
@@ -424,6 +464,8 @@ class AttnLayer:
             self.out = dram(cfg.users * cfg.head_groups, self.sm.out_page_values)  # status pages (and partials)
         self.kv, self.sel, self.cache_layer, self.keep_out = kv, sel, int(layer), keep_out
         self._programs = {}
+        if self.append is not None:
+            self.set_frames()
 
     def set_sink(self, sink, new=False):
         """sink [64]: the layer's per-head sink logit. The merge cores of a chip get the peer of the chip's head
@@ -554,6 +596,14 @@ class AttnLayer:
             self.at(A_X3), QUERY_OUT, min(t.chunk, QUERY_OUT), MERGE[chip // 4],
             self.at(A_M_QUERY) + (chip % 4) * QUERY_OUT, self.aword(W_QARR), routes, own=True,
         )
+        xa_bits = Sender.bit(op_qa) | Sender.bit(op_stat)
+        has_pool = self.append is not None and L.pool_of(chip, self.full) is not None
+        if has_pool:  # the chip's tile column of the raw latent row, to the append core of every chip
+            op_pool = sender.op(
+                self.at(A_XA) + 2 * ROW_TILE, ROW_TILE, ROW_TILE, APPEND, self.at(A_AP_RAW) + chip * ROW_TILE,
+                self.aword(W_POOL), routes, own=True,
+            )
+            xa_bits |= Sender.bit(op_pool)
 
         desc = ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[])
         io = []
@@ -562,7 +612,7 @@ class AttnLayer:
         self._wrap_hub(
             self.pre, d, "attn_pre_hub.cpp",
             [self.pre.done_units(0), self.pre.done_address(0), self.at(A_PRE_OUT), self.at(A_PRE_STAT),
-             self.noc_word(SENDER), self.at(A_XA), ready, Sender.bit(op_qa) | Sender.bit(op_stat), 0],
+             self.noc_word(SENDER), self.at(A_XA), ready, xa_bits, int(has_pool)],
         )
         desc.kernels = list(desc.kernels) + list(d.kernels)
         desc.cbs = list(desc.cbs) + list(d.cbs)
@@ -600,6 +650,19 @@ class AttnLayer:
         desc.kernels = list(desc.kernels) + list(d.kernels) + [lane_sum]
         desc.cbs = list(desc.cbs) + list(d.cbs) + [land, total]
         io += [self.query.weights, self.query.go]
+        if self.append is not None:
+            k, c, a_io = self._append_chip(coord)
+            desc.kernels = list(desc.kernels) + k
+            desc.cbs = list(desc.cbs) + c
+            io += a_io
+            # (the append's buffers hold fixed tile counts; the feeder pushes all of them whether or not its wait
+            # for the pool tiles ran out)
+            self.feeds[("p1", coord)] += [
+                ("attn_append_compute.cpp", "pool tiles (18) and the swapped rope tiles (2)", AP_TILES + 2, AP_TILES + 2),
+                ("attn_append_compute.cpp", "kv norm weight", 16, 16),
+                ("attn_append_compute.cpp", "cos / sin", 4, 4),
+                ("attn_append_compute.cpp", "the two reduce scalers", 2, 2),
+            ]
         if root:
             s_io, s_desc = self.site.program(
                 self.streams, f=self.f if post else None, params=SiteRef(self.table, self.site_index), y=self.y,
@@ -626,6 +689,69 @@ class AttnLayer:
         sender.finish(desc)
         self.parsed[("p1", coord)] = sender.parsed
         return desc, io
+
+    def _append_chip(self, coord):
+        """(kernels, circular buffers, io tensors) of the latent append on the chip's append core (PLAN.md 17)."""
+        assert self.kv_norm is not None and self.sm is not None, "set_kv_norm and set_cache first"
+        topo, sm = self.topo, self.sm
+        chip = topo.chip(coord)
+        cores = tp.core_set([APPEND])
+        x, y = APPEND
+        bf16, f32 = 2 * L.TILE * L.TILE, 4 * L.TILE * L.TILE
+        cb = lambda index, dtype, page, pages: ttnn.CBDescriptor(
+            total_size=page * pages, core_ranges=cores,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page)],
+        )
+        cbs = [
+            cb(AP_RAW, ttnn.bfloat16, bf16, AP_TILES + 2), cb(AP_W, ttnn.bfloat16, bf16, 16), cb(AP_CS, ttnn.bfloat16, bf16, 4),
+            cb(AP_MEAN, ttnn.bfloat16, bf16, 1), cb(AP_ONE, ttnn.float32, f32, 1), cb(AP_SQ, ttnn.float32, f32, 1),
+            cb(AP_STAT, ttnn.float32, f32, 1), cb(AP_INV, ttnn.float32, f32, 1), cb(AP_TMP, ttnn.float32, f32, 4),
+            cb(AP_LAT, ttnn.bfloat16, bf16, 16), cb(AP_KEEP, ttnn.bfloat16, bf16, 16), cb(AP_ROPE, ttnn.bfloat16, bf16, 2),
+            cb(AP_TILE, ttnn.float32, f32, 4), cb(AP_ABS, ttnn.float32, f32, 4), cb(AP_SCALE, ttnn.float32, f32, 4),
+            cb(AP_INVS, ttnn.float32, f32, 1), cb(AP_E4M3, ttnn.fp8_e4m3, L.TILE * L.TILE, 16),
+            cb(AP_ROWS, ttnn.uint32, sm.cfg.row_stride, L.ROWS), cb(AP_POS, ttnn.uint32, 64, 1),
+        ]
+        frames = ttnn.cb_descriptor_from_sharded_tensor(AP_FRAMES, ttnn.get_device_tensors(self.frames.tensor)[chip])
+        cbs.append(frames)
+        n_pool = sum(1 for c in topo.chips if L.pool_of(topo.chip(c), self.full) is not None)
+        dev = lambda tensor: ttnn.get_device_tensors(tensor)[chip].buffer_address()
+        feed = ttnn.RuntimeArgs()
+        feed[x][y] = [n_pool, self.at(A_AP_RAW), dev(self.kv_norm), dev(self.cs)]
+        write = ttnn.RuntimeArgs()
+        write[x][y] = [
+            chip, dev(self.positions), dev(self.kv), self.append_geometry().slot_bytes(self.cache_layer),
+            self.at(A_AP_LAT) if self.append_keep else 0,
+        ]
+        eps = int.from_bytes(np.float32(self.kv_norm_eps).tobytes(), "little")
+        kernels = [
+            self._dm(
+                "attn_append_dm.cpp", cores, feed, ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_0,
+                ct=[AP_RAW, AP_W, AP_CS, AP_MEAN, AP_ONE],
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=str(KERNEL_DIR / "attn_append_write.cpp"),
+                core_ranges=cores,
+                compile_time_args=[AP_E4M3, AP_SCALE, AP_ROPE, AP_KEEP, AP_ROWS, AP_POS, AP_FRAMES],
+                runtime_args=write,
+                defines=self.defines,
+                config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1),
+                compiler_include_paths=self.include_paths + [str(KV_STORE_KERNELS)],
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=str(KERNEL_DIR / "attn_append_compute.cpp"),
+                core_ranges=cores,
+                compile_time_args=[
+                    AP_RAW, AP_W, AP_CS, AP_MEAN, AP_ONE, AP_SQ, AP_STAT, AP_INV, AP_TMP, AP_LAT, AP_KEEP, AP_ROPE,
+                    AP_TILE, AP_ABS, AP_SCALE, AP_INVS, AP_E4M3, eps,
+                ],
+                defines=[("HY4A_FP8_NEAREST", "1")] if self.append == "nearest" else [],
+                config=ttnn.ComputeConfigDescriptor(
+                    math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+                ),
+                compiler_include_paths=self.include_paths,
+            ),
+        ]
+        return kernels, cbs, [self.kv_norm, self.cs, self.positions, self.kv, self.frames.tensor]
 
     def read_parsed(self, coord, n):
         """The first ``n`` words of a chip's sender parse page."""
@@ -889,6 +1015,59 @@ class AttnLayer:
         """The interleaved RoPE tables of the 8 rows' positions ([8, 64] each, tt/frames.py rope_tables)."""
         tiles = L.to_row_tiles(torch.cat((L.rope_tile(cos), L.rope_tile(sin)), dim=1))
         ttnn.copy_host_to_device_tensor(self._replicated(tiles, ttnn.bfloat16), self.rope)
+        if self.append is not None:  # the append's own copy: plain [32, 32] tiles, rows 0..7 the token rows
+            cs = torch.zeros(1, 1, 32, 4 * L.TILE)
+            cs[0, 0, : L.ROWS] = torch.cat((cos, sin), dim=1).float()
+            ttnn.copy_host_to_device_tensor(self._replicated(cs, ttnn.bfloat16, ttnn.TILE_LAYOUT), self.cs)
+
+    # ------------------------------------------------------------------------------------------ the latent append
+    def set_kv_norm(self, weight, eps=1e-6):
+        """The layer's kv_a_layernorm weight [512] (a DRAM tensor of 16 tiles, the weight on every row) and eps."""
+        assert self.append is not None and tuple(weight.shape) == (L.KV_LORA,)
+        tiles = weight.float().reshape(1, 1, 1, L.KV_LORA).expand(1, 1, 32, L.KV_LORA).contiguous()
+        self.kv_norm = ttnn.from_torch(
+            tiles, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        self.kv_norm_eps = float(eps)
+        self._programs = {k: v for k, v in self._programs.items() if k[0] != "p1"}
+
+    def set_positions(self, positions):
+        """positions [8]: the token rows' sequence positions of this step (0xFFFFFFFF: an idle row). In place."""
+        value = torch.zeros(16, dtype=torch.int64)
+        value[: L.ROWS] = torch.as_tensor(positions, dtype=torch.int64) & 0xFFFFFFFF
+        value = torch.where(value >= 1 << 31, value - (1 << 32), value).to(torch.int32).reshape(1, 1, 1, 16)
+        ttnn.copy_host_to_device_tensor(self._replicated(value, ttnn.uint32), self.positions)
+
+    def append_geometry(self):
+        """fused/kv_store's geometry of the store set_cache gave: slot-major, ``rows_per_slot / 256`` frames a slot."""
+        cfg = self.sm.cfg
+        assert cfg.rows_per_slot % kv_frames.FRAME_ROWS == 0, "the frame table addresses frames of 256 stripe rows"
+        kind = kv_frames.Kind("latent", cfg.num_layers, cfg.row_bytes, cfg.shard_rows * cfg.row_stride, cfg.row_stride)
+        return kv_frames.Geometry.contiguous(kind, cfg.rows_per_slot // kv_frames.FRAME_ROWS)
+
+    def set_frames(self, tables=None):
+        """The frame tables of the 8 token rows (``tables``: 8 x 128 frame bases; default: the identity tables of
+        the slot-major store, under which the append writes where sparse_mla's reader reads)."""
+        if tables is None:
+            g = self.append_geometry()
+            tables = [g.identity_table(u) for u in range(L.ROWS)]
+        self.frames.write([v for t in tables for v in t])
+
+    def pool_prefill(self, coord, tile):
+        """What an ABSENT chip ``coord`` (one of chips 0..17) would have landed with Xa's pool op, as arena updates
+        for every chip that takes part: its pool tile [8, 32] (BF16 values)."""
+        chip = self.topo.chip(coord)
+        assert L.pool_of(chip, self.full) is not None
+        item = (A_AP_RAW + chip * ROW_TILE, bf16_bytes(L.to_row_tiles(tile)))
+        return {(c, APPEND): [item] for c in self.topo.chips}
+
+    def read_append(self, coord, image=None):
+        """ "raw": the pool tiles as they landed, [8, 576] (kv_a(x): k_pass | k_rope before the norm and the
+        rotation); "rows": the rows the append core finished, BF16 [8, 576] (k_pass after the kv norm | k_rope after
+        the rotation): what its cast saw and what it stored as the RoPE part (append_keep)."""
+        image = self.read_arena(coord) if image is None else image
+        tiles = lambda off: L.from_row_tiles(bytes_bf16(self.arena_bytes(image, APPEND, off, AP_TILES * ROW_TILE), (AP_TILES, ROW_TILE // 2)))
+        return {"raw": tiles(A_AP_RAW), "rows": tiles(A_AP_LAT)}
 
     def _core_index(self, core) -> int:
         return core[1] * self.grid[0] + core[0]
@@ -1108,6 +1287,7 @@ class AttnLayer:
         ttnn.synchronize_device(self.mesh)
         tensors = [self.arena, self.words, self.rope, self.sink, self.parse, self.t.words, self.xn, self.y, self.f]
         tensors += [self.streams, self.gamma, self.site.coef, self.site.stat, self.q, self.out]
+        tensors += [self.kv_norm, self.cs, self.positions, self.frames.tensor if self.frames is not None else None]
         for prog in (self.pre, self.query, self.post):
             if prog is not None:
                 tensors += [prog.weights, prog.go]
