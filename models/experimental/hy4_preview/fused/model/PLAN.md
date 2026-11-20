@@ -491,6 +491,60 @@ Run to run with depth: replays of the same trace from the same embedding differ 
 runs| < 2e-3 (mk11_trace24 failed on the old fixed bound of 0.999 with every status empty).
 All per-layer latencies here are shared-indexer layers (the selection is the host's on every layer).
 
+## 18. All 78 layers (2026-11-20 02:20 to 02:40 UTC; logs mk11_chain78_mock, mk11_chain78_acc, mk11_trace78; health pairs mk11_health_7a/b, 8a/b clean)
+Weights: the expert streams of all 78 layers converted on the CPU (`fused/model/convert.py`: 32 to 35 s and 5.48 GB
+a layer, 42 minutes and 422.2 GB in all; `--verify` re-hashed 78 of 78 layers against their manifests). The
+projections are built from the checkpoint when a layer is loaded. Load on the board: 170 s (241 s with a host job
+competing for the page cache). DRAM per chip 14.931 GB of 34.045; L1 tensors 422,080 B per core; 6 program-cache
+entries; 235 launches per step.
+Selection and cached rows are the host's on every layer (the golden's contexts are below the top-k), so every figure
+is for shared-indexer layers.
+
+Untraced, 235 programs launched one by one, every program's status read, HF's 78-layer decode golden
+`hy4_decode_L78_P31_T32`, 4 steps x 8 users, cached rows HF's own through the prefill stack's FP8 pack:
+| | |
+|---|---|
+| status | empty after every one of the 940 program runs; nothing not finite |
+| greedy token against HF's 32 | equal on 31 of 32 rows (the miss: step 17, HF's top-1 margin 0.2 logits); HF's token in the device's top 5 on 32 of 32 |
+| logits pcc against HF, steps 0..3 | 0.9602, 0.9869, 0.9808, 0.9807 (per row min 0.910) |
+| head readout pcc, steps 0..3 | 0.9320, 0.9880, 0.9738, 0.9856 |
+| picks | shared with HF 17,723 of 19,712 (89.9 %); rows with HF's 8 experts 1,020 of 2,464 (41 %); a host router on the device's own x: the device's picks on 2,463 of 2,464 rows (the other within 2.6e-5 of its cut) |
+| the 235 launches untraced, back to back | 339 ms |
+Depth trend (mean over the 4 steps unless said; the block columns are over the 6 layers ending there):
+| after layer | streams pcc min / mean | streams gain | picks shared with HF in the block | rows with HF's 8 experts | attn_out gain | mlp_out pcc |
+|---|---|---|---|---|---|---|
+| 5 | 0.9978 / 0.9980 | 1.025 | 95.1 % | 102 of 160 | 0.954 | 0.993 |
+| 11 | 0.9968 / 0.9972 | 1.022 | 95.2 % | 121 of 192 | 0.951 | 0.982 |
+| 17 | 0.9956 / 0.9966 | 1.010 | 93.8 % | 106 | 0.950 | 0.978 |
+| 23 | 0.9948 / 0.9960 | 1.007 | 93.0 % | 96 | 0.942 | 0.971 |
+| 29 | 0.9916 / 0.9934 | 0.995 | 93.8 % | 106 | 0.945 | 0.973 |
+| 35 | 0.9900 / 0.9930 | 0.985 | 93.9 % | 105 | 0.940 | 0.972 |
+| 41 | 0.9826 / 0.9843 | 0.963 | 92.8 % | 98 | 0.938 | 0.956 |
+| 47 | 0.9800 / 0.9822 | 0.956 | 91.5 % | 87 | 0.937 | 0.938 |
+| 53 | 0.9596 / 0.9747 | 0.946 | 86.8 % | 59 | 0.919 | 0.909 |
+| 59 | 0.9449 / 0.9653 | 0.939 | 86.0 % | 48 | 0.928 | 0.894 |
+| 65 | 0.9101 / 0.9509 | 0.928 | 83.3 % | 34 | 0.925 | 0.881 |
+| 71 | 0.8998 / 0.9413 | 0.917 | 80.7 % | 27 | 0.922 | 0.862 |
+| 77 | 0.9564 / 0.9770 | 0.963 | 83.8 % | 31 | 0.929 | 0.931 |
+The ttnn path's 32 of 32 on a 31-token prompt (tests/test_model_full.py test_generate) is not like for like: it
+decodes from rows the prefill stack computed and packed itself (the same truncating FP8 pack) carried into its BFP8
+decode cache, and every decode position's row is its own, appended in BFP8 (rounded to nearest); here every row,
+the decode positions' too, is HF's row through the truncating pack, and the 8 rows of a step are 8 positions of one
+conversation, each over rows that are all truncated.
+
+As ONE trace of 235 programs (the one-replay checks, then 60 replays; no stamped build):
+| | |
+|---|---|
+| step of 78 layers, 8 rows, 20 replays back to back, one synchronize | 41.001 ms (rounds 41.366, 41.083, 41.001) = 525.7 us per layer = 195 tokens/s for 8 rows |
+| a single replay from the embedding | 42.2 ms (five: 42.2 to 42.5) = 190 tokens/s |
+| attention programs as a trace of their own / MLP programs + POST | 272.0 / 237.0 us per layer |
+| per layer, from prefixes every 6 layers (layers 0, 1..5, 6..11, ...) | 447, 506, 510, 540, 559, 500, 475, 484, 572, 623, 651, 396, 517, 452 us (the replays run on the streams the replay before left, so the expert unions are not the golden's) |
+| traced step against the untraced one | streams pcc 0.99746; against HF 0.98265 (untraced 0.98244); logits 0.95976, 8 of 8 tokens of step 0 |
+| run to run at 78 layers | streams pcc 0.9982 between replays (rows down to 0.974), 0.9814 to 0.9838 against HF |
+| status after the replay and after 65 more steps | empty (both halves' words, the MoE status, the projection groups' and sparse_mla's status pages, 32 chips) |
+| canary | 37,674 checks per program kind (7 heads x 5,382 runs), 0 arrivals found, 0 polls ran out |
+| trace buffer | 417,792 B per bank x 8 banks per chip |
+
 ## 19. A 78-layer step on a REAL context, in the smallest form that avoids the weight-coexistence problem (plan; not built)
 The prefill stack's weights (20.94 GB per chip) and the decode weights (14.93 GB) do not fit together in 33.9 GB,
 so one process does three things in turn and the KV tensors live through all of them:
