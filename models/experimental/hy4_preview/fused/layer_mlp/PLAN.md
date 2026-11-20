@@ -406,3 +406,112 @@ plain slot of two terms (PLAIN_TERMS at pb 1: 8 blocks an item); U = 0 behind th
 hifi_mm kernels (the model's "p02") at P 8; chips of one program running different lists; the stand-alone half on
 its own arena. Order: one chip (test_group_chip.py: empty first, alone), the half's rungs solo / pair_row /
 pair_col / 32 chips, crafted ends, layers 1 to 5 in both layouts, latency, then the 6-layer step.
+
+### 15.10 L1 at 78 layers (mock, log tp8_model_mock_78; the lead's question)
+No L1 tensor grows with the number of layers in the form fused/model builds since its section 17 (one MlpLayer for
+all MoE layers, stream addresses and bias as launch arguments, gammas in the DRAM site table): the mock's Stack has
+412,480 B of tensors after layer 1 and after layer 77, 412,864 B with the programs built, in both layouts, and
+9 program-cache entries at 78 layers as at 6. So the 6-layer figures are the 78-layer figures:
+| 78 layers, mock | tp32 | tp8g4 |
+|---|---|---|
+| root site core in the MLP program | 993,856 (433,664 free) | 1,196,608 (230,912 free) |
+| tightest core that is not the root's: an attention core in P2 | 1,142,656 (284,864 free) | the same: P2 does not change |
+| a gate\|up core in the MLP program (any chip) | 934,464 (493,056 free) | 1,137,216 (290,304 free) |
+With what a serving process has beside the Stack (model/PLAN.md section 50: 435,072 B of tensors in the pool form,
+the prefill stack's and the ends' in it) the root site core has 208,704 B free and the P2 core 262,656 B (E: the
+mock's buffer sets on that section's tensor figure). What would take more is not depth but the full-indexer program
+set (model/PLAN.md section 52: about 561 KB of tensors expected, not built): the root site core would then have
+about 82 KB free in the MLP program at tp8g4 against 285 KB at tp32 (E).
+
+### 15.11 Why the activation buffer is on every core, and what restricting it takes (not built)
+The piece declares four buffers on the WHOLE worker grid, first, so that each has one L1 address on every core
+(moe/program.py `descriptor`: x, the meta page, the activation buffer, the finishers' partial buffer). For the
+activation buffer the reason is the hand-over: a finisher MULTICASTS a slot's tiles over the grid's NoC rectangle
+(finish_writer.cpp, `grid_mcast_write` with the rectangle of all 120 cores), and a multicast writes the same address
+on every core of its rectangle, reader or not. Only the down cores read it (32 working ones of 120); on the hub,
+router, sender, reduce, site and idle cores the range is address space that must merely not hold anything else.
+Restricting it: the multicast over the down cores' two rectangles (one per side of the chip) instead of the grid,
+the buffer declared on the down cores only, and its address handed to the finishers as an argument (today each
+takes `get_write_ptr` of its own copy): finish_writer.cpp and program.py, data movement only, no compute kernel.
+It would give 270,336 B back on every core that is not a down core (the root site core: 230,912 -> 501,248 B
+free), and fewer destinations per multicast. The partial buffer (180,224 B, both layouts) is on the grid for the
+address alone: it is written by unicast and read by the finishers only; declared on the finishers with its address
+as an argument of gate_up_writer.cpp it gives 180,224 B back on every other core, in tp32 too.
+
+### 15.12 16 rows with this layout (accounting; nothing built)
+A [16, 32] row tile is 1,024 B (2,048 B in Float32). A group has 64 experts, so a chip's list stays at most 65
+slots whatever the rows: the union tables (MAX_SLOTS 80, MAX_UNITS 640) hold as they are, where tp32 at 16 rows
+needs about 130 slots and section 12's rewrite of those hand-overs. But the buffers double with the tile: on every
+core x 196,608 B, the activation buffer 540,672 B, the partial buffer 360,448 B, meta and control 6,784 B:
+1,104,512 B before a role's own buffers (gate|up + 174,080) and the tensors (412,864 B at 8 rows, more at 16):
+about 1.69 MB of 1.43 MB. So as it is the MLP half at 16 rows has NO place in L1 with this layout (nor with tp32:
+section 12). With 15.11's two restrictions it has: gate|up cores 0.38 MB of buffers, finishers 0.63 MB, down cores
+0.83 MB (0.64 MB if x is not multicast to them either), the root's site cores about 0.5 MB, beside tensors of 0.45
+to 0.55 MB (E). The matmul and the finisher at 16 rows are section 12's (hifi_mm16, a kernel swap).
+
+### 15.13 DRAM a chip at 78 layers, and the shared expert's zeros (accounting)
+Routed experts: 64 x 2,654,208 B = 256 x 663,552 B = 169.87 MB a chip and layer in both layouts. The shared
+expert's two terms: 1.33 MB on every chip at tp32; 5.31 MB at tp8g4, real on the 8 chips of group 3 and zeros on
+the other 24. Over the 77 MoE layers: 13.182 GB a chip at tp32, 13.489 GB at tp8g4 (+0.307 GB, + 2.3 %), of
+which 0.409 GB are zeros on each of 24 chips; with the rest of the model's DRAM (model/PLAN.md section 18: 14.931 GB
+a chip at 78 layers) 15.24 of 34.05 GB. Layer 0 is unchanged (11.9 MB a chip).
+The two BFP4 terms on two different groups (n_plain = 1, plain_terms = 1 on each): the plain-slot code would build
+and run it, and the result would be WRONG: the two terms are one weight. gate_up_compute accumulates both terms'
+products into the same gate / up sums before the finisher's activation, and the down matmul multiplies the one
+activation by both terms; two groups each running one term compute swiglu(x q1) d1 + swiglu(x q2) d2, not
+swiglu(x (q1 + q2)) (d1 + d2). Only the down side is linear in its terms, and it needs the full activation, i.e.
+both gate|up terms (2/3 of the bytes) on both groups. What would remove the zeros is a second, small stream tensor
+for the plain entries on the chips that hold them (the stream readers take one address a kernel today: a
+data-movement change), or the one-copy layout's own answer for the shared expert.
+
+### 15.9 Measured (2026-11-20 17:40 to 18:26 UTC; logs /mnt/data/zni/hy4/logs/tp8_*.log)
+A foreign user's device jobs (gpt_oss prefill on chips 0, 1, 4, 5, outside the Hy4 lock) ran on this Galaxy from
+about 17:48 to 18:09 and again from 18:11:39 and 18:25:56. Every board job of this section before 18:09 falls in
+that window (none failed); the figures of record below are from jobs with a quiet board checked before and after.
+Host (tp8_host_2): the 32 chips' partial goldens with `chip_union` sum to reference routed + shared (random
+router, all picks in one group, one group avoided; shared on group 0 or 3); layer 1's files of chips 0, 6, 7, 31
+are bit-equal to the streams built from the checkpoint. Conversion: 28 to 31 s and 5.606 GB a layer (layers 1 to 5).
+One chip, in the window (tp8_chip_custom64b, _custom192, _p02; 24 cases, each passing at its first run): U = 0
+behind the router leaves a zero partial over a stale output buffer; 1, 15 / 16, 64 and 65 slots against the
+BFP4-rounded golden PCC 0.99853 to 0.99864, gain 0.985 to 0.990 (custom_mm), PCC 0.999997, gain 0.9991 to 0.9994 (p02).
+The half on 1 / 2 / 2 / 32 chips, in the window, each at its first run (tp8_mlp_solo, _pair_row, _pair_col,
+_first): words at rest, F = the two-stage sum bit for bit, partials PCC 0.99998 or more against each chip's own
+BFP4 share. Crafted ends, in the window (tp8_mlp_crafted): 64 slots on the root's group with 16 idle chips, 65
+slots on the shared expert's group with 24 idle chips, one idle group: idle partials zero after a step that left
+every buffer dirty, F against exact arithmetic on the BFP4 weights PCC 0.99998 in both layouts, F tp8g4 against
+F tp32 PCC 0.999985. Layers 1 to 5, four steps each, in the window (tp8_mlp_layers): x and picks identical in the
+two layouts on 20 of 20 steps; F tp8g4 against F tp32 PCC 0.999982 to 0.999992, gain 0.9965 to 1.0015; against
+exact arithmetic on the BFP4 weights tp32 PCC 0.999984 to 0.999994, tp8g4 0.999983 to 0.999994; against the
+reference PCC 0.9917 to 0.9990 in both. The repeat of the 32-chip correctness jobs on a quiet board was NOT run.
+Latency of the half, quiet board (tp8_mlp_latency3; traced, 20 replays, one synchronize; recorded picks, zero
+expert weights, custom_mm, arena form for both; us per call with 8 calls per trace / as a trace of its own):
+| union (routed experts per group) | tp32 | tp8g4 | busiest chip MB tp32 -> tp8g4 |
+|---|---|---|---|
+| 33 (11, 9, 6, 7) | 242.2 / 261.4 | 220.1 / 237.6 | 23.2 -> 29.2 |
+| 48 (14, 11, 15, 8) | 275.6 / 294.1 | 244.9 / 263.8 | 33.2 -> 39.8 |
+| 53 (16, 10, 11, 16) | 281.6 / 300.6 | 256.8 / 276.4 | 36.5 -> 47.8 |
+| 64 (14, 12, 20, 18) | 302.5 / 320.7 | 271.4 / 290.0 | 43.8 -> 53.1 |
+tp8g4 is 22 to 31 us FASTER, although its busiest chip streams 1.2 to 1.3 x the bytes; two passes inside the
+window gave the same within 1 us (tp8_mlp_latency2, _latency_stamps). Stamps (x to partial, us, min / median / max
+over a group's 8 chips): tp8g4 at union 53: 152 / 154 / 155 (16 slots), 122 / 123 / 126 (10), 126 / 132 / 139 (11),
+163 / 166 / 171 (16 and the shared expert); tp32, 55 entries on every chip: 154 to 198 over the 32 chips. A tp8g4
+chip costs about 82 us + 4.6 us a slot of 2.65 MB (the shared expert about 12), a tp32 chip about 70 us + 1.8 us a
+slot of 0.66 MB with a tail of 20 to 30 %: the stream is not the bound at tp32, the work per slot is (hand-overs,
+the finishers' multicasts), and tp8g4 has a third of the slots on its busiest chip and no tail to speak of.
+The worst case (all 64 picks in one group: about 82 + 65 x 4.6 = 380 us x to partial by that slope, against 216
+for tp32 at a union of 64) is NOT timed: the case is in the test, the job did not run.
+The 6-layer step of fused/model, quiet board (tests/test_ends_fused.py test_step; real weights, "p02" kernels, the
+mixed goldens 31:0,31:1,1022:2,1022:3,1000:4,1000:5,3000:0,3000:1, one step a trace, fused ends, corrected
+reference; logs tp8_step_mix_L6_tp32_b, tp8_step_mix_L6_tp8g4_b):
+| | tp32 | tp8g4 |
+|---|---|---|
+| ms per step (three rounds) | 3.575 (3.575, 3.580, 3.584) | 3.440 (3.442, 3.440, 3.442) |
+| without the HEAD | 3.406 | 3.271 |
+| tokens = the goldens' | 8 of 8 | 8 of 8 |
+| streams / logits PCC against the goldens | 0.998097 / 0.997100 | 0.998039 / 0.996931 |
+| expert union per MoE layer (device picks) | 54, 52, 50, 46, 47 | the same |
+| 20 single replays | 0 bits differ, statuses empty | 0 bits differ, statuses empty |
+- 0.135 ms over 5 MoE layers = 27 us a MoE layer, the half's own figure. Carried to 77 MoE layers: about - 2.1 ms on
+the 46.2 ms pass of model/PLAN.md section 51 (E; not measured: the 77 layers are not converted).
+Mock regression (tp8_regress_mock: model/tests/test_mock.py, layer_mlp/tests, moe/tests, ihc_site/tests in one
+process): 383 passed, 89 skipped, 0 failed.

@@ -421,17 +421,22 @@ def test_layers(mesh_device, layer, split):
 # latency on recorded picks
 
 
-def recorded_cases(unions=UNIONS, samples=60000, seed=0):
+def recorded_cases(unions=UNIONS, samples=200000, seed=0):
     """{union: (picks [8][8], group counts, (text, position, MoE layer index) per row, how the case stands among the
     samples of that union)}: 8 rows of HF's recorded picks at one random MoE layer whose union has the wanted size
     and whose busiest group holds the median number of experts of all samples with that union. The rows are from
-    the three texts in turn (3 + 3 + 2 rows) at random positions; a union no such sample has (33: rows of different
-    texts share too little) is taken from 8 consecutive positions of one text."""
+    the three texts in turn (3 + 3 + 2 rows) at random positions; a union no such sample comes near (33: rows of
+    different texts share too little) is taken from 8 consecutive positions of one text. A wanted union without an
+    exact sample is replaced by the nearest one that has samples (the key is the union the case really has).
+    The search is kept in the dump directory (test_recorded_cases makes it on the host, before a board job)."""
+    cache = DUMP / f"recorded_cases_{samples}_{seed}.pt"
+    if cache.is_file():
+        return torch.load(cache)
     d = torch.load(PICKS)
     names = list(d)
     P = {k: d[k]["picks"].long() for k in names}
     rng = random.Random(seed)
-    found = {kind: {u: [] for u in unions} for kind in ("mixed", "consecutive")}
+    found = {"mixed": {}, "consecutive": {}}
     for n in range(samples):
         layer = rng.randrange(P[names[0]].shape[1])
         mixed = [
@@ -442,13 +447,15 @@ def recorded_cases(unions=UNIONS, samples=60000, seed=0):
         for kind, where in (("mixed", mixed), ("consecutive", [(text, start + i, layer) for i in range(L.ROWS)])):
             picks = [P[k][p, layer].tolist() for k, p, _ in where]
             u = len({e for row in picks for e in row})
-            if u in found[kind]:
-                found[kind][u].append((picks, where))
+            if min(abs(u - t) for t in unions) <= 2:
+                found[kind].setdefault(u, []).append((picks, where))
     out = {}
-    for u in unions:
-        kind = "mixed" if found["mixed"][u] else "consecutive"
+    for want in unions:
+        near = lambda kind: min(found[kind], key=lambda u: abs(u - want), default=None)
+        kind = "mixed" if near("mixed") is not None and abs(near("mixed") - want) <= 2 else "consecutive"
+        u = near(kind)
+        assert u is not None and abs(u - want) <= 2, f"no sample of 8 recorded rows with a union near {want}"
         cases = found[kind][u]
-        assert cases, f"no sample of 8 recorded rows with a union of {u}"
         busiest = sorted(max(group_counts(p)) for p, _ in cases)
         median = busiest[len(busiest) // 2]
         picks, where = next(c for c in cases if max(group_counts(c[0])) == median)
@@ -459,7 +466,16 @@ def recorded_cases(unions=UNIONS, samples=60000, seed=0):
             where,
             f"{rows}: {len(cases)} of {samples} samples, busiest group {busiest[0]} .. {busiest[-1]}, median {median}",
         )
+    DUMP.mkdir(parents=True, exist_ok=True)
+    torch.save(out, cache)
     return out
+
+
+def test_recorded_cases():
+    """Host only: the search for the latency cases, kept for the board job."""
+    for u, (picks, groups, where, standing) in recorded_cases().items():
+        assert len({e for row in picks for e in row}) == u and sum(groups) == u
+        logger.info(f"HY4_TP8 recorded case union {u}: groups {groups}; {standing}; rows {where}")
 
 
 @galaxy
@@ -476,10 +492,15 @@ def test_latency(mesh_device, split, timing):
     if is_mock():
         mlp.run(post=True)
         return
-    cases = recorded_cases()
+    cases = dict(recorded_cases())
+    # the layout's worst case next to them: all 64 picks in one group (crafted, not recorded: the recorded picks'
+    # busiest group never held more than 29)
+    for key in ("full_g0", "full_g3"):
+        cases[key] = (CRAFTED[key], group_counts(CRAFTED[key]), "crafted", "crafted: every pick in one group")
     table = {}
     share = mlp.op.share
     for U, (picks, groups, where, standing) in cases.items():
+        U = len({e for row in picks for e in row})
         name = f"U={U} groups {groups}"
         mlp.set_streams(crafted_streams(picks))
         mlp.set_f(torch.zeros(L.ROWS, HIDDEN))
@@ -505,7 +526,7 @@ def test_latency(mesh_device, split, timing):
         else:
             slots = [U + 2] * 4
         mb = [s * share.expert_bytes / 1e6 for s in slots]
-        table[U] = (eight, one, groups, max(mb))
+        table[name] = (eight, one, groups, max(mb))
         logger.info(
             f"HY4_TP8 latency {split} {name} stamps={timing}: {eight:.1f} us per call with 8 calls per trace, {one:.1f} us as a trace of "
             f"its own; stream entries per chip by group {slots} = {[round(v, 1) for v in mb]} MB; the rows: {where}; among the recorded "
@@ -532,5 +553,5 @@ def test_latency(mesh_device, split, timing):
             logger.info(f"HY4_TP8 x-to-partial by chip {split} {name} (us, mesh rows x columns): {grid}")
     logger.info(
         f"HY4_TP8 latency {split} stamps={timing} summary, us per call (8 calls per trace / own trace; busiest chip MB): "
-        + ", ".join(f"U={u} {v[2]}: {v[0]:.1f} / {v[1]:.1f}; {v[3]:.1f} MB" for u, v in table.items())
+        + ", ".join(f"{u}: {v[0]:.1f} / {v[1]:.1f}; {v[3]:.1f} MB" for u, v in table.items())
     )

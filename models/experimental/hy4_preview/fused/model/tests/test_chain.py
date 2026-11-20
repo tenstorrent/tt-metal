@@ -60,6 +60,9 @@ FIRST_WAIT = 100_000_000
 PROMPT = int(os.environ.get("HY4_CHAIN_PROMPT", "31"))
 BLOCK = 1 if PROMPT < 512 else 4
 MOE_FIDELITY = os.environ.get("HY4_MOE_FIDELITY", "p02")
+# the MoE layers' expert layout (Stack(mlp_split=)): tp32, or tp8g4 = 8 chips per group (fused/layer_mlp/PLAN.md 15;
+# its streams must be converted: convert.py --split tp8g4)
+MLP_SPLIT = os.environ.get("HY4_MLP_SPLIT", "tp32")
 LATENT_SCALE = float(os.environ["HY4_LATENT_SCALE"]) if os.environ.get("HY4_LATENT_SCALE") else None
 JOB = os.environ.get("HY4_CHAIN_TRACE_JOB", "A")  # A: capture and one replay, then stop; B: the replays and the latency
 # (the dumps of the two RoPE pairings, reference/attention.py rope_pairing, are different models' numbers)
@@ -166,8 +169,12 @@ class Chain:
         if LATENT_SCALE is not None:  # AttnLayer(latent_scale=): one scalar on the stored rows' latent part, in the weights
             attn_kwargs = dict(attn_kwargs or {}, latent_scale=LATENT_SCALE)
         self.st = st = Stack(
-            mesh_device, moe_fidelity=MOE_FIDELITY, timing=timing, wait_limit=wait_limit, canary=canary, attn_kwargs=attn_kwargs
+            mesh_device, moe_fidelity=MOE_FIDELITY, timing=timing, wait_limit=wait_limit, canary=canary, attn_kwargs=attn_kwargs,
+            mlp_split=MLP_SPLIT,
         )
+        if MLP_SPLIT != "tp32":
+            self.label += f" [{MLP_SPLIT}]"
+            logger.info(f"HY4_MK11 chain: the MoE layers' experts are laid out as {MLP_SPLIT}")
         # head_site: the site table gets one more entry behind the layers' 2 N: the model's hc_head with the final
         # norm's weight as its gamma (ends_fused.head_site; index 2 N), for the fused ends' HEAD program
         self.head_site = head_site

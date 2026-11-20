@@ -9,6 +9,8 @@ compiled (nothing runs), audited, and its L1 need and the number of program-cach
 Lines start with HY4_MK11.
 """
 
+import os
+
 import pytest
 import torch
 from loguru import logger
@@ -24,6 +26,8 @@ from models.experimental.hy4_preview.fused.sparse_mla.tests import harness as hs
 from models.experimental.hy4_preview.tt import prefill_bridge as pb
 
 MESH = (8, 4)
+# HY4_MOCK_LAYERS=78: one more depth for test_mock (random weights and placeholder streams: no file is read)
+DEPTHS = [1, 2, 6] + ([int(os.environ["HY4_MOCK_LAYERS"])] if os.environ.get("HY4_MOCK_LAYERS") else [])
 TRACE_REGION = 64 << 20
 galaxy = pytest.mark.parametrize(
     "device_params, mesh_device", [(dict(pb.device_params(), trace_region_size=TRACE_REGION), MESH)], indirect=True, ids=["8x4"]
@@ -74,7 +78,7 @@ def build_random(mesh_device, layers, dense_first=True, small_streams=True, moe_
 
 @galaxy
 @pytest.mark.parametrize("split", ["tp32", "tp8g4"])
-@pytest.mark.parametrize("layers", [1, 2, 6], ids=["one", "two", "six"])
+@pytest.mark.parametrize("layers", DEPTHS, ids=lambda n: {1: "one", 2: "two", 6: "six"}.get(n, f"L{n}"))
 def test_mock(mesh_device, layers, split):
     """split: the MoE layers' expert layout (Stack(mlp_split=); fused/layer_mlp/PLAN.md section 15); tp32 is the
     default and its lines are the ones this test always logged."""
