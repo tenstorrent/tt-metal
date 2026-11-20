@@ -26,6 +26,7 @@ from loguru import logger
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
+from models.common.sdpa_precision import sdpa_precision_for
 from models.demos.gemma4.tt.vision.rms_norm import RMSNorm
 from models.demos.gemma4.tt.vision.vision_model_config import tp_all_reduce
 from models.tt_transformers.tt.common import Mode
@@ -206,6 +207,8 @@ class VisionAttention(LightweightModule):
         self.sdpa_prefill_compute_kernel_cfg = self.decoders_optimizations.get_math_fidelity(
             decoder_id=layer_num, op=OpGroup.SDPA_PREFILL, configuration=configuration
         )
+        # Prefill SDPA ignores compute_kernel_config: sdpa_precision_for gives the recipe it ran.
+        self.sdpa_prefill_precision = sdpa_precision_for(self.sdpa_prefill_compute_kernel_cfg)
         self.li_qkv_prefill_compute_kernel_cfg = self.decoders_optimizations.get_math_fidelity(
             decoder_id=layer_num, op=OpGroup.LI_QKV_PREFILL, configuration=configuration
         )
@@ -615,6 +618,7 @@ class VisionAttention(LightweightModule):
                 is_causal=False,
                 scale=self.scale,
                 compute_kernel_config=self.sdpa_prefill_compute_kernel_cfg,
+                precision=self.sdpa_prefill_precision,
                 program_config=self.configuration.get_attn_sdpa_program_config(Mode.PREFILL, seq_len, None, None),
             )
         else:
@@ -625,6 +629,7 @@ class VisionAttention(LightweightModule):
                 is_causal=False,
                 scale=self.scale,
                 compute_kernel_config=self.sdpa_prefill_compute_kernel_cfg,
+                precision=self.sdpa_prefill_precision,
                 program_config=self.configuration.get_attn_sdpa_program_config(Mode.PREFILL, seq_len, None, None),
             )
 

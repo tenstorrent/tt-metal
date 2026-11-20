@@ -22,6 +22,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.common.sdpa_precision import sdpa_precision_for
 from models.common.utility_functions import is_blackhole
 from models.demos.gemma4.custom_ops.grid import compute_grid
 from models.demos.gemma4.custom_ops.sdpa_prefill_splitk.op import SdpaPrefillSplitK
@@ -633,6 +634,7 @@ def chunked_prefill_sdpa(
                 scale=scale,
                 program_config=program_config,
                 compute_kernel_config=compute_kernel_config,
+                precision=sdpa_precision_for(compute_kernel_config),
                 paged_cache_geometry=paged_cache_geometry,
             )
             chunk_start_t.deallocate(True)
@@ -684,6 +686,7 @@ def chunked_prefill_sdpa(
                 scale=scale,
                 program_config=program_config,
                 compute_kernel_config=compute_kernel_config,
+                precision=sdpa_precision_for(compute_kernel_config),
                 paged_cache_geometry=paged_cache_geometry,
             )
             if start:
@@ -716,6 +719,7 @@ def chunked_prefill_sdpa(
                 scale=scale,
                 program_config=program_config,
                 compute_kernel_config=compute_kernel_config,
+                precision=sdpa_precision_for(compute_kernel_config),
                 paged_cache_geometry=paged_cache_geometry,
             )
         q_chunk.deallocate(True)
@@ -817,6 +821,7 @@ def chunked_prefill_sdpa_sliding(tt_q, tt_k, tt_v, sliding_window, head_dim, sca
                     head_dim, slice_len, sliding_window=None, num_heads=nh, device_grid=sdpa_device_grid(tt_q)
                 ),
                 compute_kernel_config=compute_kernel_config,
+                precision=sdpa_precision_for(compute_kernel_config),
             )
         else:
             o = ttnn.transformer.scaled_dot_product_attention(
@@ -830,6 +835,7 @@ def chunked_prefill_sdpa_sliding(tt_q, tt_k, tt_v, sliding_window, head_dim, sca
                     head_dim, slice_len, sliding_window=sliding_window, num_heads=nh, device_grid=sdpa_device_grid(tt_q)
                 ),
                 compute_kernel_config=compute_kernel_config,
+                precision=sdpa_precision_for(compute_kernel_config),
             )
         q_slice.deallocate(True)
         k_slice.deallocate(True)
