@@ -95,6 +95,15 @@ class Tier:
     # its resets or post-test resets.
     glx_reset_only: bool = False
 
+    # Judge the new PCIe AER errors per chip over the whole run (diag/aer.py
+    # AerWindow): marked before the first load and before each reset.
+    aer_diff: bool = False
+
+    # With --mode: the galaxy load phases after the tests (diag/busbar.py, then
+    # diag/links.py), inside the AER window. Needs glx_reset_only: the links
+    # phase's sweep resets with -glx_reset.
+    busbar: bool = False
+
     # Collect the syseng sys-triage bundle. It is the record of a unit's state
     # taken before the BMC power cycles it, and its vuart and scratch reads are
     # worth most on a unit that has not been reset since it misbehaved.
@@ -166,12 +175,17 @@ TIERS: dict[str, Tier] = {
     # What a caller that runs its own load wants of the unit's health: the
     # snapshot checks (chips by BDF, tray and ASIC, thermal, telemetry), a
     # -glx_reset (callers pass --skip-reset to read the unit as found), and the
-    # host-side triage. No tests and no ETH status reads; like every tier it
-    # ends with the read-only ERISC debug dump.
+    # host-side triage with its AER diff and the ETH status read. With --mode
+    # it also runs the bus-bar and links phases (the galaxy load); its AER diff
+    # then spans them. Like every tier it ends with the read-only ERISC debug
+    # dump.
     "galaxy": Tier(
         resets=("-glx_reset",),
         triage=("host_side",),
+        eth_status=True,
+        aer_diff=True,
         glx_reset_only=True,
+        busbar=True,
         erisc_debug=True,
     ),
     # Data collection before a BMC reboot. No resets and no tests: a reset
@@ -223,6 +237,8 @@ def _validate() -> None:
         if tier.retest_reset not in RESET_FLAGS:
             problems.append(f"{name}: unknown retest reset flag {tier.retest_reset!r}")
         problems += [f"{name}: unknown triage tool {t!r}" for t in tier.triage if t not in TRIAGE_TOOLS]
+        if tier.busbar and not tier.glx_reset_only:
+            problems.append(f"{name}: busbar needs glx_reset_only")
         if tier.eth_summary and not tier.eth_status:
             problems.append(f"{name}: eth_summary needs eth_status")
     problems += [
