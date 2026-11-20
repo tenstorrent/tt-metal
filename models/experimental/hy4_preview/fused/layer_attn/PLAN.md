@@ -421,6 +421,19 @@ the whole layer is checked against HF over several layers):
 (b) a merge tree instead of a chain (a partial passes 4 merges, not 10): about -0.2 % with the Float32 DEST.
 sparse_mla's in-chip merges (a user with more than 128 rows on a chip) run the same LLK with a 16-bit DEST: to get
 the same switch and a measurement of the 8 x 512 and 8 x 2048 cases.
+With the Float32-DEST merge as the default (32 chips: mk8a_p2_parse_pair_col, mk8a_p2_pair_col, mk8a_p2_galaxy
+re-run, ctx against the float64 merge of the device partials gain 0.9966 on 2 chips and 0.9972 on 32; accuracy on
+layers 0 to 5, "recommended" projections, log mk8a_layer_acc_fp32; before -> after):
+| | 16-bit DEST merge | Float32 DEST merge |
+|---|---|---|
+| ctx against the host merge of the device partials, gain | 1.0145 to 1.0186 | 0.9926 to 0.9944 |
+| ctx against the reference on the stored rows | pcc 0.99876 to 0.99998, gain 1.019 to 1.025 | pcc 0.99872 to 0.99999, gain 0.9936 to 1.0005 |
+| F against the reference on the stored rows | gain 1.021 to 1.023 | pcc 0.99885 to 0.99993, gain 0.9942 to 0.9992 |
+| F against HF's attn_out | pcc 0.99882 to 0.99993, gain 0.969 to 0.980 | pcc 0.99880 to 0.99992, gain 0.947 to 0.955 |
+So the half now follows the reference on the rows it reads to within 0.6 %, and what is left against HF is the
+stored rows: the reference on the FP8 rows is 4.2 to 4.5 % below the reference on the unquantised latents in ctx
+(gain 0.955 to 0.958, measured in the same log; the rows themselves agree at pcc 0.9999+, gain 0.9998). Yesterday's
+0.969 to 0.980 against HF was that deficit with the merge chain's +1.8 % on top of it.
 
 ## 14. Rules that came out of the first two-chip run of P2 (2026-11-19 23:42; for this and later pieces)
 What happened: the parse-only rung of P2 on (0,0)+(1,0) (no fabric connection, nothing sent) hit the operation
