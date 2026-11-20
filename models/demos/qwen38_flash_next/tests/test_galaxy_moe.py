@@ -550,3 +550,30 @@ def test_moe_loads_weights_from_device_cache(mesh_device, tmp_path, fused_shared
     out_first = per_device(mesh_device, first.forward(x_tt))
     out_cached = per_device(mesh_device, cached.forward(x_tt))
     torch.testing.assert_close(out_cached, out_first, rtol=0, atol=0)
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize("n_experts", [64, 512])
+@pytest.mark.parametrize("tokens", [1024, 1025, 1056, 1087, 1088])
+def test_sparse_moe_sparse_padding_matches_hf(mesh_device, n_experts, tokens):
+    """Sparse MoE: automatic sparse MoE selection matches HF."""
+
+    cfg, hf_moe, moe, x, x_tt = _setup(mesh_device, n_experts, tokens, sparse_prefill=True)
+
+    # Verify automatic sparse execution, including unaligned token counts.
+    assert moe.uses_sparse_experts(tokens)
+
+    idx_tt, _ = moe.route(x_tt)
+    idx = per_device(mesh_device, ttnn.typecast(idx_tt, ttnn.uint32)).long()
+
+    actual = per_device(mesh_device, moe.forward(x_tt))
+
+    reference = torch.stack([ref.run_moe(hf_moe, x[r], indices=idx[r, 0]) for r in range(mesh_device.shape[0])])
+
+    assert_rows_match(
+        actual,
+        reference,
+        0.99,
+        f"Sparse MoE padded sparse E={n_experts} N={tokens}",
+    )
