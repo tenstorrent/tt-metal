@@ -86,11 +86,14 @@ class Client:
         return [self.done[r.rid] for r in reqs]
 
 
-def make(**kw):
+def make(start=True, **kw):
+    """``start=False``: the caller submits first and starts the device thread itself, so that what it asserts
+    about the order of things does not depend on how fast requests arrive."""
     cfg = ServeConfig.load(time_scale=0.0, **kw)
     eng = CheckedEngine(cfg)
     sched = Scheduler(cfg, eng)
-    sched.start()
+    if start:
+        sched.start()
     return cfg, eng, sched, Client(sched)
 
 
@@ -158,7 +161,7 @@ def test_turns_of_several_conversations(policy, queue):
 
 
 def test_decode_contract_and_rows():
-    cfg, eng, sched, client = make(rows=4, kv_tokens=64 * FRAME)
+    cfg, eng, sched, client = make(start=False, rows=4, kv_tokens=64 * FRAME)
     seen = []
     orig = eng.decode_pass
 
@@ -169,6 +172,7 @@ def test_decode_contract_and_rows():
     eng.decode_pass = spy
     rng = np.random.default_rng(2)
     reqs = [client.send(rng.integers(0, 120000, 4100 + 10 * i).astype(np.int32), 6) for i in range(7)]
+    sched.start()
     client.wait(*reqs)
     assert max(len(s) for s in seen) == 4  # never more rows than the pass has
     per_row = {}
@@ -211,9 +215,10 @@ def test_pool_full_waits_and_evicts():
 
 
 def test_row_quantum_shares_rows():
-    cfg, eng, sched, client = make(rows=2, row_quantum=4, kv_tokens=64 * FRAME)
+    cfg, eng, sched, client = make(start=False, rows=2, row_quantum=4, kv_tokens=64 * FRAME)
     rng = np.random.default_rng(4)
     reqs = [client.send(rng.integers(0, 120000, 4200).astype(np.int32), 40) for _ in range(5)]
+    sched.start()
     client.wait(*reqs)
     assert all(len(client.out[r.rid]) == 40 for r in reqs)
     assert sched.stats()["rebinds"] > 0
@@ -248,10 +253,7 @@ def test_cancel():
 
 
 def test_first_burst_then_oldest_first():
-    cfg = ServeConfig.load(time_scale=0.0, rows=2, row_quantum=2, first_burst=3, kv_tokens=64 * FRAME)
-    eng = CheckedEngine(cfg)
-    sched = Scheduler(cfg, eng)
-    client = Client(sched)
+    cfg, eng, sched, client = make(start=False, rows=2, row_quantum=2, first_burst=3, kv_tokens=64 * FRAME)
     rng = np.random.default_rng(7)
     reqs = [client.send(rng.integers(0, 120000, 4200).astype(np.int32), 30) for _ in range(5)]
     sched.start()  # all five are there when the device thread starts
