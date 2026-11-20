@@ -175,23 +175,32 @@ void kernel_main() {
     }
     reconfig_full_operand_srca(cb_ms_in);
     exp_tile_init<exp_approx_mode, scale_fp32>();
+#ifdef SM_ROWS
+    // one merge per receive slot, in the order of the S-block's list of due pairs (sm_common.hpp DueList): the io
+    // kernel publishes exactly these slots in exactly this order
+    const sm::DueList<USERS, GROUPS, CHUNK> due(counts, block);
+    uint32_t done = 0;
+    for (uint32_t k = 0; k < due.n; ++k) {
+        const uint32_t u = due.user[k];
+        if (k == 0 || due.user[k - 1] != u) {
+            done = 0;
+        }
+        const uint32_t r = sm::rel<GROUPS>(block, u);
+        const uint32_t total = sm::num_receives(r, sm::active_blocks<GROUPS, CHUNK>(counts[u]));
+        {
+#else
     for (uint32_t u = 0; u < USERS; ++u) {
         const uint32_t r = sm::rel<GROUPS>(block, u);
         const uint32_t n_act = sm::active_blocks<GROUPS, CHUNK>(counts[u]);
         const uint32_t total = sm::num_receives(r, n_act);
         uint32_t done = 0;
         for (uint32_t s = 0; s < sm::MERGE_STEPS; ++s) {
-#ifndef SM_ROWS
             if (!sm::receives(r, n_act, s)) {
                 cb_wait_front(cb_ms_in, 1);
                 cb_pop_front(cb_ms_in, 1);
                 cb_wait_front(cb_out_in, vDHt);
                 cb_pop_front(cb_out_in, vDHt);
                 continue;
-            }
-#else
-            if (!sm::receives(r, n_act, s)) {
-                continue;  // nothing is due in (u, s): no slot was published for it (sm_common.hpp due_slot)
             }
 #endif
             const bool first = done == 0;
