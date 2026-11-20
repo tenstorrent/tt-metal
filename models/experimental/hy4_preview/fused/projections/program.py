@@ -227,6 +227,7 @@ class ProjProgram:
         hub_buffers=None,
         cb_base=0,
         weights=None,
+        rows=L.ROWS,
     ):
         """For a caller that puts the units into a program of its own (fused/layer_attn); every default is the
         stand-alone program as it was:
@@ -264,7 +265,12 @@ class ProjProgram:
         per_bank = -(-len(self.units) // nb)
         self.placement = pl = place(device, per_bank, self.banks, mode)
         self.hub = pl.spare[0] if hub is None else ttnn.CoreCoord(*hub)
-        self.defines = [("ROWS", str(L.ROWS))] + list(defines)
+        # rows: token rows of a row tile, 8 or 16. 16 = one pass of the weights' stream for two row tiles: [16, 32]
+        # tiles through hifi_mm16 (kernels/proj_compute_hifi.cpp), so only with a fidelity that goes through hifi_mm.
+        assert rows in (L.ROWS, 2 * L.ROWS) and (rows == L.ROWS or fidelity != "custom_mm"), (rows, fidelity)
+        self.rows = rows
+        self.row_tile = 2 * L.TILE * rows
+        self.defines = [("ROWS", str(rows))] + list(defines)
         self.rect = (0, 0, pl.grid[0] - 1, pl.grid[1] - 1) if rect is None else tuple(rect)
         x0, y0, x1, y1 = self.rect
         assert 0 <= x0 <= x1 < pl.grid[0] and 0 <= y0 <= y1 < pl.grid[1], self.rect
@@ -310,9 +316,9 @@ class ProjProgram:
         # the hub's buffers: tensors of this program, or addresses the caller gives
         if hub_buffers is None:
             z = lambda n, w: torch.zeros(n, w)
-            self.x = hub_tensor(device, self.hub, z(x_tiles, 2 * 16 * L.ROWS), ttnn.bfloat16)
-            self.out = hub_tensor(device, self.hub, z(out_tiles, 2 * 16 * L.ROWS), ttnn.bfloat16)
-            self.stat = hub_tensor(device, self.hub, z(1, 2 * 16 * L.ROWS), ttnn.float32)
+            self.x = hub_tensor(device, self.hub, z(x_tiles, 2 * 16 * rows), ttnn.bfloat16)
+            self.out = hub_tensor(device, self.hub, z(out_tiles, 2 * 16 * rows), ttnn.bfloat16)
+            self.stat = hub_tensor(device, self.hub, z(1, 2 * 16 * rows), ttnn.float32)
             self.meta = hub_tensor(device, self.hub, torch.zeros(1, L.META_IN_WORDS, dtype=torch.int32), ttnn.uint16)
             self.status = hub_tensor(device, self.hub, torch.zeros(1, STATUS_WORDS, dtype=torch.int32), ttnn.uint32)
             self.hub_addr = {name: getattr(self, name).buffer_address() for name in HUB_BUFFERS}
@@ -341,9 +347,9 @@ class ProjProgram:
     def hub_buffer_bytes(self):
         """Bytes of each hub buffer (what `hub_buffers` addresses must have room for)."""
         return {
-            "x": self.x_tiles * ROW_TILE,
-            "out": self.out_tiles * ROW_TILE,
-            "stat": ROW_TILE_F32,
+            "x": self.x_tiles * self.row_tile,
+            "out": self.out_tiles * self.row_tile,
+            "stat": 2 * self.row_tile,
             "meta": 2 * L.META_IN_WORDS,
             "status": 4 * STATUS_WORDS,
         }
@@ -380,7 +386,7 @@ class ProjProgram:
     def _cb(self, index, cores, dtype, page, pages, row_tile=False):
         kwargs = dict(buffer_index=index, data_format=dtype, page_size=page)
         if row_tile:
-            kwargs["tile"] = ttnn.TileDescriptor(ttnn.Tile([L.ROWS, L.TILE]))
+            kwargs["tile"] = ttnn.TileDescriptor(ttnn.Tile([self.rows, L.TILE]))
         return ttnn.CBDescriptor(
             total_size=page * pages, core_ranges=cores, format_descriptors=[ttnn.CBFormatDescriptor(**kwargs)]
         )
@@ -397,11 +403,11 @@ class ProjProgram:
         CB_X, CB_META, CB_ACT, CB_CTL, CB_W, CB_SC, CB_OUT, CB_STAT = (self.cb[name] for name in CB_IDS)
 
         cbs = [  # the whole-grid buffers first: the same address on every core
-            self._cb(CB_X, self.grid_crs, ttnn.bfloat16, ROW_TILE, self.x_tiles, row_tile=True),
+            self._cb(CB_X, self.grid_crs, ttnn.bfloat16, self.row_tile, self.x_tiles, row_tile=True),
             self._cb(CB_META, self.grid_crs, ttnn.uint32, META_PAGE, 1),
         ]
         if self.act_tiles:
-            cbs.append(self._cb(CB_ACT, self.grid_crs, ttnn.bfloat16, ROW_TILE, self.act_tiles, row_tile=True))
+            cbs.append(self._cb(CB_ACT, self.grid_crs, ttnn.bfloat16, self.row_tile, self.act_tiles, row_tile=True))
 
         dm = ttnn.DataMovementConfigDescriptor
         reader_cfg = dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0)
@@ -427,7 +433,7 @@ class ProjProgram:
         hub_rt = ttnn.RuntimeArgs()
         go_addr = self.go.buffer_address()
         hub_rt[self.hub.x][self.hub.y] = [self.hub_addr["x"], self.hub_addr["meta"], status_addr, go_addr]
-        hub_ct = [CB_X, CB_META, self.x_tiles * ROW_TILE] + mc + [self.done_words]
+        hub_ct = [CB_X, CB_META, self.x_tiles * self.row_tile] + mc + [self.done_words]
         kernels = [kernel(KERNEL_DIR / "proj_hub.cpp", h_crs, hub_ct, hub_rt, writer_cfg)]
 
         kinds = {}
@@ -446,12 +452,12 @@ class ProjProgram:
             has_const = L.fin_has_const(fin)
             cbs += [
                 self._cb(CB_W, cores, DTYPES[self.fmt], self.tile_bytes, gr * block_tiles),
-                self._cb(CB_OUT, cores, ttnn.bfloat16, ROW_TILE, ct, row_tile=True),
+                self._cb(CB_OUT, cores, ttnn.bfloat16, self.row_tile, ct, row_tile=True),
             ]
             if has_const:
                 cbs.append(self._cb(CB_SC, cores, ttnn.float32, 4096, 1))
             if fin == L.FIN_STAT:
-                cbs.append(self._cb(CB_STAT, cores, ttnn.float32, ROW_TILE_F32, 1, row_tile=True))
+                cbs.append(self._cb(CB_STAT, cores, ttnn.float32, 2 * self.row_tile, 1, row_tile=True))
             r_rt, w_rt, c_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
             for i in members:
                 u, c = self.units[i], self.core_of[i]
@@ -498,14 +504,14 @@ class ProjProgram:
     def set_x(self, x):
         """Host -> the hub's input buffer: [8, 32 * x_tiles]."""
         assert self.x is not None, "the hub buffers are the caller's (hub_buffers)"
-        assert tuple(x.shape) == (L.ROWS, L.TILE * self.x_tiles), tuple(x.shape)
+        assert tuple(x.shape) == (self.rows, L.TILE * self.x_tiles), tuple(x.shape)
         host = ttnn.from_torch(L.to_row_tiles(x.float()), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
         ttnn.copy_host_to_device_tensor(host, self.x)
 
     def set_params(self, scale=None, lanes=None):
         """Host -> the hub's parameter page (layout.meta_words)."""
         assert self.meta is not None, "the hub buffers are the caller's (hub_buffers)"
-        host = ttnn.from_torch(L.meta_words(scale, lanes), dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT)
+        host = ttnn.from_torch(L.meta_words(scale, lanes, rows=self.rows), dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT)
         ttnn.copy_host_to_device_tensor(host, self.meta)
 
     def __call__(self):

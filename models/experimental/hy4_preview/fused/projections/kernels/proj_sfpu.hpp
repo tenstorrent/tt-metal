@@ -37,7 +37,14 @@
 namespace hy4proj {
 
 constexpr int U_CONST = 7 * 32;
+#if ROWS == 8
 constexpr int U_LANES = U_CONST + 4;  // rows 8 .. 15 of the constant page's face 0
+#else
+// 16 token rows (hifi_mm16): an output tile fills the 32 rows of the slot the 8-row form already gives it, so every
+// address below holds with the row group g running to 4; the constant page's face 0 is all scales (rows 0 .. 15)
+// and its lane sums sit in face 2 (page rows 16 + r).
+constexpr int U_LANES = U_CONST + 16;
+#endif
 constexpr int U_NORM = U_CONST + 8;   // scratch (face 1 of the constant page): the row multipliers of FIN_NORM
 constexpr int U_COS = 5 * 32;
 constexpr int U_SIN = 6 * 32;
@@ -85,8 +92,13 @@ inline void finish() {
     constexpr int NORM_N = norm ? static_cast<int>(PARAM) : 1;
 
     if constexpr (norm) {
+#if ROWS == 8
 #pragma GCC unroll 2
         for (int g = 0; g < 2; g++) {
+#else
+#pragma GCC unroll 4
+        for (int g = 0; g < 4; g++) {
+#endif
             sfpi::vFloat a = sfpi::dst_reg[U_LANES + 2 * g];
             a = hsum8(a);
             a = a * (1.0f / NORM_N) + 1e-6f;
@@ -96,8 +108,13 @@ inline void finish() {
         }
     }
 
+#if ROWS == 8
 #pragma GCC unroll 2
     for (int g = 0; g < 2; g++) {
+#else
+#pragma GCC unroll 4
+    for (int g = 0; g < 4; g++) {
+#endif
         if constexpr (FIN == static_cast<int>(FIN_STAT)) {
             sfpi::vFloat acc = 0.0f;
 #pragma GCC unroll 16

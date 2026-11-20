@@ -296,28 +296,29 @@ def bank_streams(blocks_per_bank):
 def to_row_tiles(x):
     """[ROWS, n] -> [n / 32, 2 * 16 * ROWS]: tile t = columns [32 t, 32 t + 32) as two faces of [ROWS, 16]."""
     rows, n = x.shape
-    assert rows == ROWS and n % TILE == 0, tuple(x.shape)
+    assert rows in (ROWS, 2 * ROWS) and n % TILE == 0, tuple(x.shape)  # (16 rows: a program built with rows=16)
     return x.reshape(rows, n // TILE, 2, 16).permute(1, 2, 0, 3).reshape(n // TILE, 2 * 16 * rows).contiguous()
 
 
 def from_row_tiles(t):
-    n_tiles = t.shape[0]
-    return t.reshape(n_tiles, 2, ROWS, 16).permute(2, 0, 1, 3).reshape(ROWS, n_tiles * TILE)
+    n_tiles, rows = t.shape[0], t.shape[1] // TILE
+    return t.reshape(n_tiles, 2, rows, 16).permute(2, 0, 1, 3).reshape(rows, n_tiles * TILE)
 
 
 def rope_tile(table):
     """An interleaved cos or sin table [ROWS, 64] (frames.rope_tables) -> [ROWS, 32], laid out for the SFPU: element
     (r, 16 t + 2 l + h) is the value of pair 16 t + 8 h + l, so that the register (tile t of the rope dims, face h)
     finds its 8 pairs on its 8 lanes (kernels/proj_sfpu.hpp)."""
-    assert table.shape == (ROWS, ROPE), tuple(table.shape)
+    rows = table.shape[0]
+    assert rows in (ROWS, 2 * ROWS) and table.shape[1] == ROPE, tuple(table.shape)
     per_pair = table[:, 0::2]  # [ROWS, 32], both dims of a pair carry the same value
-    return per_pair.reshape(ROWS, 2, 2, 8).permute(0, 1, 3, 2).reshape(ROWS, TILE).contiguous()
+    return per_pair.reshape(rows, 2, 2, 8).permute(0, 1, 3, 2).reshape(rows, TILE).contiguous()
 
 
 def lane_sums(v):
     """[ROWS, n] -> [ROWS, 8]: lane l = sum of v^2 over the columns with (column % 16) // 2 == l, the partial sums
     a unit leaves in its statistic tile (their sum over the lanes is the row's sum of squares)."""
-    return v.double().pow(2).reshape(ROWS, -1, 8, 2).sum(dim=(1, 3)).float()
+    return v.double().pow(2).reshape(v.shape[0], -1, 8, 2).sum(dim=(1, 3)).float()
 
 
 def stat_tile_lanes(tile):
@@ -335,17 +336,21 @@ def f32_words(values):
     return out
 
 
-def meta_words(scale=None, lanes=None, n_plain=0):
+def meta_words(scale=None, lanes=None, n_plain=0, rows=None):
     """The hub's parameter page (uint16 [1, 768]): [U = 1, id 0 | ... | scale[ROWS] fp32 at byte 256 | lanes
     [ROWS][8] fp32 at byte 288]. scale: the per-row multiplier of the finishing modes (default 1); lanes: the lane
     sums of q_a's squares, summed over the chips (FIN_NORM / FIN_NORM_ROPE)."""
     words = torch.zeros(META_IN_WORDS, dtype=torch.int32)
     words[0] = 1
     words[126] = n_plain
-    scale = torch.ones(ROWS) if scale is None else scale
-    words[PARAM_SCALE_WORD : PARAM_SCALE_WORD + 2 * ROWS] = torch.tensor(f32_words(scale.tolist()))
+    rows = ROWS if rows is None else rows  # (16: the lane sums follow the 16 scales, kernels/proj_common.hpp)
+    lanes_word = PARAM_SCALE_WORD + 2 * rows
+    assert rows != ROWS or lanes_word == PARAM_LANES_WORD
+    scale = torch.ones(rows) if scale is None else scale
+    assert scale.numel() == rows and (lanes is None or lanes.shape == (rows, 8)), (rows, tuple(scale.shape))
+    words[PARAM_SCALE_WORD : PARAM_SCALE_WORD + 2 * rows] = torch.tensor(f32_words(scale.tolist()))
     if lanes is not None:
-        words[PARAM_LANES_WORD : PARAM_LANES_WORD + 2 * ROWS * 8] = torch.tensor(f32_words(lanes.flatten().tolist()))
+        words[lanes_word : lanes_word + 2 * rows * 8] = torch.tensor(f32_words(lanes.flatten().tolist()))
     return words.reshape(1, META_IN_WORDS)
 
 

@@ -87,7 +87,13 @@ void kernel_main() {
     static_assert(!has_rope || ct == 2, "RoPE: the 64 rope dims are 2 tiles");
     static_assert(fin != hy4proj::FIN_GATE || ct <= 4, "the gate tiles sit in standard slots 2 .. 5");
 
+#if ROWS == 16
+    // 16 token rows: [16, 32] row tiles through hifi_mm16 (8 MVMULs per tile pair and pass on the same weight tile,
+    // the whole 32-row slot of an output tile written directly: no split accumulators, nothing to merge)
+    hifi_mm16_block_init<passes, phase_step, CustomMmDestLayout::Dense>(cb_in, cb_w, cb_out, ct);
+#else
     hifi_mm_block_init<passes, phase_step, transpose, dest_layout>(cb_in, cb_w, cb_out, ct);
+#endif
 
     uint32_t n_blocks = 0;  // 0: the core was not released, nothing to do
     UNPACK(n_blocks = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
@@ -124,26 +130,36 @@ void kernel_main() {
     }
     if constexpr (has_const || fin == hy4proj::FIN_GATE) {
         reconfig_full_operand(cb_w, cb_in);
+#if ROWS == 16
+        hifi_mm16_block_init_short<passes, phase_step, CustomMmDestLayout::Dense>(cb_in, cb_w, cb_out, ct);
+#else
         hifi_mm_block_init_short<passes, phase_step, transpose, dest_layout>(cb_in, cb_w, cb_out, ct);
+#endif
     }
 
     for (uint32_t b = 0; b < n_blocks; ++b) {
         const uint32_t k0 = in_first + (b % blocks_per_term) * kb;
         cb_wait_front(cb_w, kb * ct);
 #ifndef HY4_NO_MATH
+#if ROWS == 16
+        hifi_mm16_block<CustomMmDestLayout::Dense, transpose>(cb_in, cb_w, k0, 0, 0, kb, ct);
+#else
         if (finalize && b + 1 == n_blocks) {
             hifi_mm_block<passes, dest_layout, finalize>(cb_in, cb_w, k0, 0, 0, kb, ct);
         } else {
             hifi_mm_block<passes, dest_layout, false>(cb_in, cb_w, k0, 0, 0, kb, ct);
         }
 #endif
+#endif
         cb_pop_front(cb_w, kb * ct);
     }
 
+#if ROWS != 16
     if constexpr (exact_merge) {
         hifi_mm_merge_init();
         hifi_mm_merge<ct, dest_layout>();
     }
+#endif
     if constexpr (has_sfpu) {
         MATH((_llk_math_eltwise_unary_sfpu_init_<SfpuType::unused>()));
         if constexpr (fin == hy4proj::FIN_SIGMOID) {
@@ -176,5 +192,9 @@ void kernel_main() {
     if constexpr (fin == hy4proj::FIN_STAT) {
         cb_push_back(cb_stat, 1);
     }
+#if ROWS == 16
+    hifi_mm_block_uninit<CustomMmDestLayout::Dense>(cb_out);
+#else
     hifi_mm_block_uninit<dest_layout>(cb_out);
+#endif
 }
