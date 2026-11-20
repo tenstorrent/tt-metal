@@ -463,7 +463,7 @@ On the lead's order the requests 1, 3, 4 and the constructor parameters were mad
 | hub tensors of another owner | `RoutedExperts(hub_tensors=)` | tensors or bare L1 addresses from the caller |
 | one MlpLayer for many layers | `layer_mlp/program.py` `MlpLayer(layer_args=, site=, site_tensors=, transport=, hub_tensors=)`, `layer_state()` / `use()`; `kernels/mlp_hub.cpp` (`HY4_MLP_BASE`) | - |
 | go words | from outside: every layer's `ProjProgram.go` re-pointed to the first layer's | - |
-| sink peer | `fused/model/kernels/sink_write.cpp` inside P1 on core (6, 9) of every chip: the layer's max / sum tile (128 runtime-argument words) NoC-written to the 8 merge cores' ONE sink buffer | until `AttnLayer(sink_args=True)` (the attention implementer's form of request 2) is proven on 32 chips; then the two are compared and one is kept |
+| sink peer | `AttnLayer(sink_args=True)` (the attention implementer's form of request 2: 8 runtime arguments of the merge cores' kernel) | compared with this piece's own `sink_write.cpp` (a kernel in P1 writing one sink buffer) in the six-layer trace: L1 tensors 412,864 against 422,080 B per core, 2.988 against 2.992 ms per step, attention programs 279.6 against 280.3 us per layer (mk11_trace3_b against mk11_trace2_b); theirs is kept, `sink_write.cpp` is removed; a layer's attention state is now `AttnLayer.layer_set()` |
 fused/model no longer replaces anything inside the MLP half: one `MlpLayer` for the MoE layers, one for the dense
 FFN, both on the attention's site, arena transport and arena ranges for the hub's x / output.
 Pieces' own tests after the changes: ihc_site mock 249 passed, board 188 passed + test_norm_out 8 passed (gamma from
@@ -548,6 +548,25 @@ Reading: even exact fp32 arithmetic on HF's own rows drifts from HF's BF16 run a
 layer 71, half the rows with other experts): a 78-layer free-running comparison has that floor. The truncating FP8
 cast takes the logits from 0.9934 to 0.9893 and the streams' gain to 0.94 to 0.97 in the deep layers; everything
 else of ours takes them from 0.9893 to 0.9761 and costs the one token.
+
+A scalar on the stored latent part (mk11_chain78_control_scaled; the same reference, the FP8 latent part of every
+stored row, not its 64 RoPE values, multiplied at read by 1.0430 for every layer, or by 1 / that layer's measured
+gain: 1.0422 to 1.0463), against HF over the 32 rows:
+| | HF's own rows | stored rows as they are | stored x 1.0430 | stored x per-layer factor |
+|---|---|---|---|---|
+| logits pcc (row min); top-1; top-5 | 0.99344 (0.971); 32; 32 | 0.98927 (0.962); 32; 32 | 0.99304 (0.935); 32; 32 | 0.99299 (0.935); 32; 32 |
+| streams_out pcc / gain after layer 5 | 0.99994 / 1.000 | 0.99944 / 1.029 | 0.99993 / 1.000 | 0.99993 / 1.001 |
+| layer 23 | 0.99956 / 0.999 | 0.99837 / 1.016 | 0.99949 / 0.999 | 0.99948 / 1.000 |
+| layer 41 | 0.99743 / 0.999 | 0.99152 / 0.980 | 0.99648 / 0.997 | 0.99638 / 0.997 |
+| layer 59 | 0.99387 / 0.993 | 0.98372 / 0.959 | 0.99150 / 0.993 | 0.99154 / 0.993 |
+| layer 71 | 0.98597 / 0.983 | 0.96775 / 0.944 | 0.97853 / 0.979 | 0.97858 / 0.979 |
+| layer 77 | 0.99755 / 0.997 | 0.99483 / 0.966 | 0.99663 / 0.997 | 0.99663 / 0.998 |
+| attn_out gain at layers 5, 23, 41, 59, 71, 77 | 1.000 (within 0.001) | 0.955, 0.955, 0.937, 0.951, 0.912, 0.962 | 1.000, 0.999, 0.997, 0.990, 0.973, 1.004 | 1.000, 0.999, 0.997, 0.991, 0.973, 1.007 |
+| rows with HF's 8 experts of 32 at layers 5, 23, 41, 59, 77 | 28, 26, 22, 12, 14 | 18, 20, 15, 11, 10 | 29, 25, 19, 10, 13 | 29, 25, 19, 11, 13 |
+One global scalar on the latent part at read takes the reference on the truncated rows from 0.9893 back to 0.9930
+in logits pcc (HF's own rows: 0.9934) and the streams' gain back to that of HF's own rows at every depth; a factor
+per layer does no better. One row is further off than without the scalar (row min 0.935 against 0.962): the
+spread of the truncation is not removed, only its mean.
 
 As ONE trace of 235 programs (the one-replay checks, then 60 replays; no stamped build):
 | | |
