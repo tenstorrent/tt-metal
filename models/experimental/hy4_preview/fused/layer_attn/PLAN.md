@@ -116,6 +116,21 @@ Not used: the allocator's HYBRID mode (per-core L1 tensors, `TT_METAL_ALLOCATOR_
 tt_metal/impl/program/program.cpp:2601): it would do the same without an arena, but it is a device-open mode nobody
 here has run on the board.
 
+CONSTRAINT of the arena: a core has one role in P1 and another in P2, and two of P1's hub buffers start at the same
+arena offset as P2's final partial on that core (A_ATT_FINAL = 0, 17 tiles = 8,704 B):
+- the pre hub core (3, 3): A_PRE_X = 0. After P2 the first 17 tiles of x hold the core's partial. Correct because
+  X1 rewrites all of x on every chip before the pre group reads it.
+- the query hub core (10, 3): A_Q_X = 0, the q_a row of all chips (64 tiles, 2 per chip). After P2 the tiles of
+  chips 0 to 7 and the first tile of chip 8 hold the core's partial. Correct ONLY because Xa rewrites all 64 tiles
+  (every chip's two) before the query group reads them. With absent chips (bring-up rungs) or a step that skipped
+  Xa, the q_a statistic and the query projection run over the stale partial and the queries of the chips that DO
+  take part come out wrong (measured on the pair, log mk8a_full_overlap: after P1 of step 1 the absent chips' tiles
+  are zero; after P1 of step 2 tiles 4..16 are step 1's partial byte for byte, tiles 17..63 zero, the present
+  chips' tiles 0..3 unchanged; the landed queries then reach 5e3 against 3.6 in step 1). P1's own one- and
+  two-chip rungs do not show it (the host writes the absent chips' Xa, and no P2 runs before a second P1).
+  `tests/test_full.py` asserts on 32 chips that every head's landed query keeps the first step's magnitude.
+Any new form (a P1 without Xa, a chip subset, a buffer moved) has to keep both statements true or move the partial.
+
 ## 5. Cross-chip steps as `Sender` ops (16 ops and 12 routes per chip; fabric payload 12,352 B (mock, the prefill
 stack's setting))
 | step | program | ops per chip | payload | routes | lands on | counter |
@@ -589,6 +604,15 @@ selected rows with the queries as they landed (12 to 16 chunks per user), ctx ag
 0.9972 / 0.9993, post gain 0.9998 / 1.0001, F bit-equal, words at rest; the same after a second back-to-back step
 and after 12 replays of the four programs as one trace: 619.8 us per replay as a trace of its own (one chip
 attends 8 x 2,048 rows here: sparse_mla alone is 288 us at that shape).
+
+Measured, rung 2 (the pair (0, 0), (0, 1); logs mk8a_full_pair, mk8a_full_overlap; P2 solo health after each):
+the guard passed before P2 (merge flags 0, site idle; a later round counted again on 4 of 16 user cores); 0 tables
+differ from the host's, 2,048 picks per user, 989 to 1,059 rows per chip and user (8 to 9 chunks); partials O pcc
+>= 0.99973 with the queries as landed, ctx gain 0.9971 / 0.9988 against the float64 merge, F bit-equal, words at
+rest; the same after the back-to-back step and after the five programs as one trace: 533.6 us per replay as a
+trace of its own. From the second step on the 4 landed heads' queries are 5e3 instead of 3.6 and the partial's max
+is off by its BF16 step (1.5e3): the arena constraint of section 4 with 30 chips absent, not a property of the
+32-chip program.
 
 The count row and the rows' reader (lead, 2026-11-20). Row 0 of the selection table is read from DRAM by four
 data-movement kernels of sparse_mla, each at its own start (sm_reader; sm_mcast, sm_krecv and sm_attn_io through

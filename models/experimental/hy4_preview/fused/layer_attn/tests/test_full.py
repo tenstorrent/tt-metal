@@ -137,6 +137,7 @@ class FullCase(Case2):
             self.cut.set_cuts([isc.cut_by_count(isc.TOPK)] * cfg.users)
         self.sel = self.cut.table
         self.lists_of = {}
+        self.q_mag, self.q_off = {}, []
 
     def selected(self, coord, user):
         ids = self.lists_of[coord][user]
@@ -153,6 +154,13 @@ class FullCase(Case2):
             groups.append(L.from_row_tiles(raw).reshape(L.ROWS, 8, L.LATENT).permute(1, 0, 2))
         q = torch.cat(groups)
         mine = self.landed(coord)
+        # every landed head's query keeps the magnitude of the first step's (P1 computes the same queries from the
+        # same streams every step; with ALL chips taking part a change means a stage of P1 read something stale)
+        mag = q.abs().amax(dim=(1, 2))
+        first = self.q_mag.setdefault(coord, mag)
+        off = [h for h in range(64) if mine[h] and not (0.5 * float(first[h]) <= float(mag[h]) <= 2.0 * float(first[h]))]
+        if off:
+            self.q_off.append(f"chip {coord}: heads {off[:8]} max |q| {[round(float(mag[h]), 3) for h in off[:8]]} against {[round(float(first[h]), 3) for h in off[:8]]} in the first step")
         if not mine.all():  # (a rung with absent chips: what their heads' queries are, since the max's error scales with them)
             logger.info(
                 f"HY4_MK8A full chip {coord}: landed queries, largest magnitude over the {int(mine.sum())} heads of the chips "
@@ -315,6 +323,10 @@ def run_and_check(case, label, step=True, guarded=False):
     failed = case.read_selection()
     assert not failed, f"{label}: " + "; ".join(failed[:8])
     check_p2(case, "all", label)
+    if case.a.topo.whole_mesh:
+        assert not case.q_off, f"{label}: landed queries changed magnitude between steps: " + "; ".join(case.q_off[:4])
+    elif case.q_off:
+        logger.info(f"HY4_MK8A {label}: landed queries whose magnitude left the first step's (absent chips: PLAN.md 15): {case.q_off[:2]}")
 
 
 def cb_peak(desc):
@@ -398,6 +410,55 @@ def test_rung(mesh_device, rung):
     r = tracing.traced_ms(mesh_device, case.step, repeats=5, rounds=2, calls=1)
     run_and_check(case, f"full {rung} after the replays of the step as one trace", step=False)
     logger.info(f"HY4_MK8A full {rung}: the step as a trace of its own {r['replay_ms'] * 1e3:.1f} us per replay")
+
+
+@galaxy
+def test_overlap(mesh_device):
+    """Measurement for PLAN.md section 15 (the pair): the query hub's q_a buffer (arena offset A_Q_X = 0 on the query
+    hub core, 64 tiles: 2 per chip) as P1 leaves it in step 1 and in step 2, against the final partial P2 leaves at
+    the same offset (A_ATT_FINAL = 0: the core is an attention core in P2). Predicted: the tiles of the chips that
+    take part are the same in both steps; the absent chips' tiles are zero in step 1; in step 2 the absent tiles
+    among the first 17 hold step 1's partial, byte for byte, and the others are still zero."""
+    case = FullCase(mesh_device, chips=RUNGS["pair"])
+    if A.is_mock():
+        case.compile()
+        return
+    a, mesh = case.a, mesh_device
+    tile, n = A.ROW_TILE, 64
+    grab = lambda c: bytes(a.arena_bytes(a.read_arena(c), A.QUERY_HUB, A.A_Q_X, n * tile))
+    tiles = lambda raw: [raw[i * tile : (i + 1) * tile] for i in range(n)]
+    seen = {}
+    for step in (1, 2):
+        a.run_p1()
+        ttnn.synchronize_device(mesh)
+        seen[("p1", step)] = {c: tiles(grab(c)) for c in a.topo.chips}
+        case.select()
+        ttnn.synchronize_device(mesh)
+        failed = case.guard_table()
+        assert not failed, f"overlap step {step}: P2 NOT launched: " + "; ".join(failed[:8])
+        a.run_p2()
+        ttnn.synchronize_device(mesh)
+        seen[("p2", step)] = {c: tiles(grab(c)) for c in a.topo.chips}
+    assert not a.status(), f"words not at rest: {a.status()}"
+    zero = bytes(tile)
+    present = sorted(a.topo.chip(c) for c in a.topo.chips)
+    own = [2 * chip + k for chip in present for k in (0, 1)]
+    part = A.PART // tile  # 17 tiles
+    wrong = []
+    for c in a.topo.chips:
+        one, two, left = seen[("p1", 1)][c], seen[("p1", 2)][c], seen[("p2", 1)][c]
+        nonzero1 = [i for i in range(n) if i not in own and one[i] != zero]
+        nonzero2 = [i for i in range(n) if i not in own and two[i] != zero]
+        own_same = all(one[i] == two[i] for i in own)
+        stale = [i for i in nonzero2 if i < part and two[i] == left[i]]
+        logger.info(
+            f"HY4_MK8A full overlap chip {c}: q_a tiles of the chips that take part ({own}) equal in step 1 and step 2: "
+            f"{own_same}; other tiles non-zero after P1 of step 1: {nonzero1}; after P1 of step 2: {nonzero2}, of which "
+            f"equal to the partial P2 of step 1 left at the same offset: {stale}; P2's partial covers tiles 0..{part - 1}"
+        )
+        if not own_same or nonzero1 or nonzero2 != [i for i in range(part) if i not in own] or stale != nonzero2:
+            wrong.append(str(c))
+    assert not wrong, f"the q_a buffer is not as predicted on chips {wrong}"
 
 
 @galaxy
