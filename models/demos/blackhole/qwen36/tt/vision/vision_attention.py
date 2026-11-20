@@ -24,6 +24,7 @@ import torch
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
+from models.common.sdpa_precision import sdpa_precision_for
 from models.tt_transformers.tt.ccl import tt_all_reduce
 from models.tt_transformers.tt.common import Mode
 from models.tt_transformers.tt.model_config import OpGroup, TensorGroup
@@ -123,6 +124,8 @@ class VisionAttention(LightweightModule):
         self.sdpa_prefill_compute_kernel_cfg = self.decoders_optimizations.get_math_fidelity(
             decoder_id=layer_num, op=OpGroup.SDPA_PREFILL, configuration=configuration
         )
+        # Prefill SDPA ignores compute_kernel_config: sdpa_precision_for gives the recipe it ran.
+        self.sdpa_prefill_precision = sdpa_precision_for(self.sdpa_prefill_compute_kernel_cfg)
         self.li_qkv_prefill_compute_kernel_cfg = self.decoders_optimizations.get_math_fidelity(
             decoder_id=layer_num, op=OpGroup.LI_QKV_PREFILL, configuration=configuration
         )
@@ -385,6 +388,7 @@ class VisionAttention(LightweightModule):
             cu_window_seqlens=cu_window_seqlens,
             scale=self.scale,
             compute_kernel_config=self.sdpa_prefill_compute_kernel_cfg,
+            precision=self.sdpa_prefill_precision,
             program_config=self.configuration.get_attn_sdpa_program_config(Mode.PREFILL, seq_len, None, None),
         )
 
