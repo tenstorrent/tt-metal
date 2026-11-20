@@ -12,6 +12,7 @@ paged update, decode-assisted continuation and long-context accurate attention.
 import math
 
 import ttnn
+from models.common.sdpa_precision import sdpa_precision_for
 from models.common.tt_ccl import TT_CCL
 
 from .collective_buffers import DecodeCollectiveBuffers
@@ -649,6 +650,7 @@ class MultichipDecoder(OptimizedDecoder):
                 page_table,
                 chunk_start_idx=start_pos,
                 compute_kernel_config=self.attention_compute,
+                precision=sdpa_precision_for(self.attention_compute),
                 program_config=ttnn.SDPAProgramConfig(
                     compute_with_storage_grid_size=(11, 10),
                     q_chunk_size=min(sdpa_chunk, self.stock_prefill_q_chunk),
