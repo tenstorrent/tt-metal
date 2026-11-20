@@ -1,7 +1,7 @@
 # t701: 10Eros H3 denoise preamble cache (notes for the next run)
 
 Worktree `tt-project/worktrees/t701`, branch `ttp/t701-10eros-h3-cache-the-denoise-preamble-by-`,
-based on origin/ltx-rt ba46fbe2627 (checked 2026-11-20 ~02:40 PST: still the tip).
+based on origin/ltx-rt ba46fbe2627 (checked 2026-11-20 02:09 PST: still the tip).
 
 ## Build
 - `ttp detach build701 --cores 32 -- bash tt-project/t701/build701.sh` (run 2731).
@@ -19,7 +19,7 @@ based on origin/ltx-rt ba46fbe2627 (checked 2026-11-20 ~02:40 PST: still the tip
 - Trace safety: a replay may overwrite any buffer allocated after that trace's capture. The audio
   decoder trace is kept (MINIMAX_H3_RECAPTURE_KEEPS_AUDIO default 1) when a new rung binds, so a
   buffer bound then can be overwritten by the audio replay; today's per-request upload heals it.
-  So `StateTensor` records at each (re)bind whether any trace was live (`Tracer._traces_live`);
+  So `StateTensor` records at each (re)bind whether any trace was captured (`live_tracers()` / `trace_captured`);
   a hit is honoured only when every tensor of the group was bound with no trace live.
   With sulphur's warmup every rung is bound before any trace is captured, so all are safe.
 - Weights reload: `_prepare_transformer` drops the cache when it actually loads (`not is_loaded()`).
@@ -27,13 +27,33 @@ based on origin/ltx-rt ba46fbe2627 (checked 2026-11-20 ~02:40 PST: still the tip
 - Hit-rate limit: the layout depends on the prompt's token count (text rows shift the media clock),
   so only a repeat of the same token count on the same canvas hits. Say so in the hand-off.
 
-## Device test plan (blx06 broker, one arm per job, -t 1400 --preemptable)
-- Driver set adapted from `tt-project/t697/` (run697.sh, test_t697_drive.py, blx06-submit.sh,
-  stage697.sh, env697.yaml, chain697b.sh). Stamps are monkeypatched from the driver (not in the tree).
-- Trees on blx06: `worktrees/t701` (new) and a hardlink copy with the changed .py files at base.
-  Record the staging in the blx06 change ledger.
-- Sequence (same in both arms): warm A, A s0, A s1, B (same canvas, longer prompt) s2, A s0 again,
-  C (other rung) s4, A s0, C s5, A s1. Compare video+audio sha256 per request across arms.
+## Device test (blx06 broker, one arm per job, -t 1400 --preemptable)
+- Driver set in this folder, adapted from `tt-project/t697/`: `run701.sh <cold|base|new>`,
+  `test_t701_drive.py`, `blx06-submit.sh`, `blx06-sh.sh`, `env701.yaml`, `stage701.sh`,
+  `chain701.sh`, `compare701.py`, `arm/{base,new}/` + `arm/{base,new}.sha256`, `COMMIT`.
+- One tree on blx06 (`worktrees/t701`, rsync of the worktree at COMMIT). Each job installs its arm's
+  three source files (tracing.py, packing.py, pipeline_minimax_h3.py) from `arm/<arm>/` and checks
+  their sha256; the job's exit puts the new arm back. Same build, env and caches for both arms.
+- Data on blx06 and blx04: `/home/smarton/fasth3/data/t701` (`out_<job>`, `jit`, `dit_cache/eros` =
+  hardlink copy of t697's). blx06 staging is in the blx06 change ledger.
+- Shapes: A = served request (243 frames, 1344x768); B = same canvas, longer prompt; C = 209 frames.
+  Plan, same in both arms: w:A:100, a0..a3 (A seeds 0-3), b2:B:2, a0r:A:0, c4:C:4, a0s:A:0, c5:C:5,
+  a1r:A:1, c4r:C:4. The cold job (new arm) runs w, a0, a1, b2, c4, c5 to fill the kernel cache.
+- The preamble stamps are wrappers the driver installs (nothing in the tree). Each gen_<tag>.json has
+  wall, sections, steps, preamble_s, stamps, rung_rebuilt, index_rebuilt, video/audio sha256.
+- Expected in the new arm (driver uses warmup=False): a0..a3 reuse everything; b2 and a0r rebuild in
+  place; C binds under the live audio trace so it never reuses, and from c4 on the shared index
+  tensors are rewritten per request; a0s and a1r still reuse the rung part.
+- Chain: `ttp detach chain701 --idle-ok "waits on the blx06 broker" -- bash tt-project/t701/chain701.sh`.
+  It runs cold, base, new (each once more as <name>2 if it left no `complete` marker), fetches
+  `out_<job>` to blx04, then writes `compare.txt` (exit 0 = all sha256 equal) and
+  `data/t701/out_new*/a1_t3s.png`. Done marker `chain701.done`; job ids in `chain701.state` and
+  `chain701.results`.
+- After a blx04 reboot (planned about 07:00 PST 2026-11-20): relaunch the same command; chain_job
+  adopts the recorded jobs.
 
 ## State
-- (fill in: commits, job ids, results)
+- Code: 80f95488283 (one commit on ba46fbe2627), 5 files. CPU tests by exact id pass: 6 new
+  (`models/tt_dit/tests/unit/test_minimax_h3_shape_cache.py`), packing and trace-release ids.
+- Not pushed with `ttp push` (target is ltx-rt through the review, no_push in the hand-off).
+- Device jobs: see `chain701.results` (job ids) and `compare.txt` (results).
