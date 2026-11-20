@@ -1,0 +1,155 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""One chip: where the router phase and the tail of the expert phase go, variant by variant (fused/moe/program.py).
+
+    HY4_MOCK=1 run_in_ktree.sh mlpt_rt_mock <this file>
+    HY4_MOE_BOARD=1 TT_METAL_OPERATION_TIMEOUT_SECONDS=15 run_in_ktree.sh mlpt_rt_<variant> <this file> -x -k <variant>
+
+The chip program of tests/test_latency.py (router on the chip with the crafted weight, union of UNION + the shared
+expert, rectangular placement, zero expert weights: the reads and the matmuls are the same) built with the timing
+words and, per variant, the options of VARIANTS. One trace of one call; SINGLES blocking replays with the words read
+after each, then the traced latency (20 replays back to back, one synchronize, best of 3 rounds).
+Per variant:
+  hub        x sent, scores in, release sent (us after the hub's start): min / median / max over the replays
+  experts    after the release: the latest gate|up core, every finisher's end, the latest down core
+  finishers  ("fin_prof" probe) per finisher where its loop's time went: multicast of activation tiles (the wait for
+             the command buffers included), waiting for partial sums, waiting for compute; for the replays whose
+             last finisher is the latest, that finisher's split
+  picks      the crafted rows' picks (not with "noread", whose scores mean nothing)
+Log lines start with HY4_MLPT."""
+
+import os
+
+import pytest
+import torch
+from loguru import logger
+
+import ttnn
+from models.experimental.hy4_preview.fused.common import tracing
+from models.experimental.hy4_preview.fused.moe import layout as L
+from models.experimental.hy4_preview.fused.moe.program import MOCK, RoutedExperts
+from models.experimental.hy4_preview.fused.moe.tests.test_latency import crafted
+from models.experimental.hy4_preview.fused.moe.tests.test_rate import CYCLE_NS, TRACE_REGION
+from models.experimental.hy4_preview.fused.moe.tests.test_routed import FID, FID_KW
+
+E = 256
+UNION = int(os.environ.get("HY4_MLPT_UNION", "48"))
+SINGLES = int(os.environ.get("HY4_MLPT_SINGLES", "24"))
+# variant -> (RoutedExperts options, the picks are meaningful)
+VARIANTS = {
+    "base": ({}, True),
+    "noread": (dict(probes=("router_noread",)), False),  # measurement only: the scores without the weight stream
+    "launch": (dict(stream_rt=True, bias_rt=True), True),
+    "mask": (dict(row_mask=True), True),
+}
+
+
+def us(cycles):
+    return (int(cycles) & 0xFFFFFFFF) * CYCLE_NS / 1e3
+
+
+def mmm(values):
+    v = sorted(values)
+    return f"{v[0]:.1f} / {v[len(v) // 2]:.1f} / {v[-1]:.1f}"
+
+
+def build(device, variant, extra=None):
+    kwargs, _ = VARIANTS[variant]
+    kwargs = dict(kwargs)
+    probes = tuple(kwargs.pop("probes", ())) + ("fin_prof",)
+    kwargs.update(extra or {})
+    sh = L.tp_share(32)
+    op = RoutedExperts(
+        device, sh, router=True, num_experts=E, n_plain=1, plain_id0=E, plain_terms=2, router_candidates=True,
+        mode="rect", down_per_bank=4, defines=[("HY4_TIMING", "1")], probes=probes, **kwargs, **FID_KW,
+    )  # fmt: skip
+    rows = lambda stride: 64 if MOCK else (E + 2) * stride // L.BFP4_TILE_BYTES * L.TILE
+    w_gu = L.to_device_stream(device, torch.zeros(rows(sh.gate_up_stride), 256))
+    w_dn = L.to_device_stream(device, torch.zeros(rows(sh.down_stride), 256))
+    op.set_router(torch.eye(E, L.HIDDEN), torch.zeros(E))
+    return op, w_gu, w_dn
+
+
+def one_sample(op):
+    t = op.read_timing()
+    end = lambda cores: max(us(c[3]) for c in cores)
+    return {
+        "hub": [us(v) for v in t["hub"]],
+        "gate_up": max(end(v) for v in t["gate_up"].values()),
+        "finish": [us(c[3]) for c in t["finish"]],
+        "finish_first": [us(c[2]) for c in t["finish"]],
+        "down": max(end(v) for v in t["down"].values()),
+        "prof": [(us(a), us(b), us(c), n, k) for a, b, c, n, k in op.read_fin_prof()],
+    }
+
+
+def report(label, samples):
+    hub = list(zip(*[s["hub"] for s in samples]))
+    logger.info(
+        f"HY4_MLPT {label} hub, us after its start (min / median / max over {len(samples)} replays): x sent {mmm(hub[0])}; "
+        f"scores in {mmm(hub[1])}; release sent {mmm(hub[2])}; scores phase {mmm([b - a for a, b in zip(hub[0], hub[1])])}; "
+        f"software after the scores {mmm([c - b for b, c in zip(hub[1], hub[2])])}"
+    )
+    last = [max(s["finish"]) for s in samples]
+    logger.info(
+        f"HY4_MLPT {label} experts, us after the release: latest gate|up core {mmm([s['gate_up'] for s in samples])}; the "
+        f"first finisher to end {mmm([min(s['finish']) for s in samples])}; the last finisher {mmm(last)}; latest down "
+        f"core {mmm([s['down'] for s in samples])}; whole chip program (hub start to the last down core) "
+        f"{mmm([s['hub'][2] + s['down'] for s in samples])}"
+    )
+    nf = len(samples[0]["finish"])
+    per = []
+    for f in range(nf):
+        p = [s["prof"][f] for s in samples]
+        per.append(
+            f"f{f}: end {mmm([s['finish'][f] for s in samples])}, multicast {mmm([v[0] for v in p])}, partials "
+            f"{mmm([v[1] for v in p])}, compute {mmm([v[2] for v in p])}, multicasts {min(v[3] for v in p)}..{max(v[3] for v in p)} "
+            f"(largest {max(v[4] for v in p)} slots)"
+        )
+    logger.info(f"HY4_MLPT {label} finishers (us; min / median / max): " + "; ".join(per))
+    rows = []
+    for i, s in enumerate(samples):
+        f = s["finish"].index(max(s["finish"]))
+        a, b, c, n, k = s["prof"][f]
+        rows.append(f"#{i} f{f} first {s['finish_first'][f]:.0f} end {s['finish'][f]:.0f}: multicast {a:.0f} partials {b:.0f} compute {c:.0f} in {n} multicasts")
+    logger.info(f"HY4_MLPT {label} the last finisher of each replay: " + " | ".join(rows))
+    return last
+
+
+@pytest.mark.parametrize("device_params", [{"trace_region_size": TRACE_REGION}], indirect=True)
+@pytest.mark.parametrize("variant", list(VARIANTS))
+def test_router_time(device, variant):
+    op, w_gu, w_dn = build(device, variant)
+    _, checked = VARIANTS[variant]
+    x, picks = crafted(UNION)
+    op.set_x(x)
+    run = lambda: op(w_gu, w_dn)
+    run()
+    if MOCK:
+        return
+    ttnn.synchronize_device(device)
+
+    def check(where):
+        _, status = op.read_output()
+        assert status[1:6] == [0, 0, 0, 0, 0], f"{variant} {where}: a core timed out: {[hex(v) for v in status[:6]]}"
+        if checked:
+            _, ids, _ = op.read_router()
+            assert all(sorted(ids[r].tolist()) == picks[r] for r in range(L.ROWS)), f"{variant} {where}: picks {ids.tolist()}"
+
+    check("first run")
+    trace_id, _ = tracing.capture(device, run)
+    samples = []
+    try:
+        ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
+        for _ in range(SINGLES):
+            ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
+            ttnn.synchronize_device(device)
+            samples.append(one_sample(op))
+        rounds = [tracing.replay_ms(device, trace_id, 20) * 1e3 for _ in range(3)]
+    finally:
+        ttnn.release_trace(device, trace_id)
+    check("after the replays")
+    label = f"chip {variant} U={UNION} [{FID}]"
+    logger.info(f"HY4_MLPT {label} traced, 20 replays back to back: {min(rounds):.1f} us per replay (rounds {[round(v, 1) for v in rounds]})")
+    report(label, samples)

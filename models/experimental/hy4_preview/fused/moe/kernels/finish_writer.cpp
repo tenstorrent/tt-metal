@@ -86,11 +86,34 @@ void kernel_main() {
     const uint32_t t0 = hy4moe::now();
     uint32_t t_first = t0;
 #endif
+#if defined(HY4_FIN_PROF) && defined(HY4_TIMING)
+    // Measurement only: where this loop's time goes, in cycles, left in this core's own sync words 12..15 (nothing
+    // is sent): in the multicast of activation tiles (the wait for the command buffers included), waiting for a
+    // unit's partial sums, waiting for compute (nothing to push, nothing to send); the rest is the pushes.
+    #define HY4_FIN_PROF_ON 1
+    uint32_t prof[3] = {0, 0, 0};  // multicast, partials, compute
+    uint32_t prof_batches = 0;
+    uint32_t prof_largest = 0;
+    uint32_t prof_last = t0;
+    uint32_t prof_kind = 3;  // what the iteration that just ended was: 0..2 as above, 3 a push
+    #define HY4_FIN_PROF_MARK(kind)                         \
+        {                                                   \
+            const uint32_t prof_now = hy4moe::now();        \
+            if (prof_kind < 3) {                            \
+                prof[prof_kind] += prof_now - prof_last;    \
+            }                                               \
+            prof_last = prof_now;                           \
+            prof_kind = (kind);                             \
+        }
+#else
+    #define HY4_FIN_PROF_MARK(kind)
+#endif
     // Neither hand-over to compute may block here: compute needs this loop to take its activation tiles (cb_act_out)
     // before it can free a scale tile (cb_sc), so both are only attempted when they cannot wait.
     // Unit n of this core is pair n % P of slot f + (n / P) * NF. A slot's P activation tiles go out together.
     while (sent < n_units) {
         if (sent < pushed && cb_pages_available_at_front(cb_act_out, P)) {
+            HY4_FIN_PROF_MARK(0)
             // Every slot compute has finished goes out in one multicast (as far as the tiles are contiguous in the
             // ring), so a busy NOC makes the batches larger instead of the queue longer. This finisher's n-th slot
             // is slot f + n * NF; its tiles are tiles (f * SL + n) * P .. of the activation buffer.
@@ -118,6 +141,10 @@ void kernel_main() {
                         mc_x0, mc_y0, mc_x1, mc_y1, meta_l1 + hy4moe::META_CTR_ACT + 4 * f, k * P, mc_dests);
             }
             cb_pop_front(cb_act_out, k * P);
+#ifdef HY4_FIN_PROF_ON
+            ++prof_batches;
+            prof_largest = k > prof_largest ? k : prof_largest;
+#endif
 #ifdef HY4_TIMING
             if (sent == 0) {
                 t_first = hy4moe::now();
@@ -132,6 +159,7 @@ void kernel_main() {
             invalidate_l1_cache();
             // after one timeout nothing is waited for any more: the program only has to end
             if (ctr_part[u] >= S || timed_out || spins >= HY4_SPIN_LIMIT) {
+                HY4_FIN_PROF_MARK(3)
                 timed_out = timed_out || ctr_part[u] < S;
                 spins = 0;
                 if (pushed % P == 0) {  // the slot's scale tile: row r = w[r][slot]
@@ -151,8 +179,21 @@ void kernel_main() {
                 continue;
             }
             ++spins;  // waiting for the unit's partials
+            HY4_FIN_PROF_MARK(1)
+        } else {
+            HY4_FIN_PROF_MARK(2)
         }
     }
+#ifdef HY4_FIN_PROF_ON
+    HY4_FIN_PROF_MARK(3)
+    {
+        volatile tt_l1_ptr uint32_t* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(12));
+        words[0] = prof[0];
+        words[1] = prof[1];
+        words[2] = prof[2];
+        words[3] = prof_batches | (prof_largest << 16);
+    }
+#endif
     send_failed = !hy4moe::atomics_flushed() || send_failed;
 #ifdef HY4_TIMING
     hy4moe::report_timing(

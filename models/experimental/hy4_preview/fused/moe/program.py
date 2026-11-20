@@ -371,6 +371,7 @@ class RoutedExperts:
         bias_rt=False,
         hub_tensors=None,
         row_mask=False,
+        probes=(),
     ):
         """router: the hub runs the router on the chip (8 router cores, one per 32 experts; set_router gives it the
         weights) instead of taking the routing result from the host. expert_base / expert_count: the chip's own
@@ -402,6 +403,12 @@ class RoutedExperts:
         # zero and its picks read ROW_IDLE. Without it every row picks 8 experts whatever it holds.
         assert not row_mask or router, "row_mask is the router's"
         self.row_mask = row_mask
+        # probes: measurement only. "fin_prof" (with the HY4_TIMING define): every finisher leaves where its time
+        # went in its own sync words (read_fin_prof). "router_noread": the router cores' stream reader hands compute
+        # whatever its ring holds without reading (the scores are then meaningless: what the scores cost without
+        # the stream).
+        assert set(probes) <= {"fin_prof", "router_noread"}, probes
+        self.probes = tuple(probes)
         self.bias_correction = bias_correction
         # the router cores cut their 32 experts to each row's 8 best; the hub merges 8 lists instead of scanning 256
         self.router_candidates = router_candidates
@@ -628,7 +635,7 @@ class RoutedExperts:
         fin_cc = [CB_PART, CB_SC, CB_OUT, S, f32_bits(10.0), f32_bits(-10.0), f32_bits(-3.0e38), P, NF]
         fin_cc += [f32_bits(self.bias_correction[0]), f32_bits(self.bias_correction[1])]
         kernels += [
-            kernel("finish_writer.cpp", f_crs, fin_ct, [], writer_cfg),
+            kernel("finish_writer.cpp", f_crs, fin_ct, [], writer_cfg, [("HY4_FIN_PROF", "1")] if "fin_prof" in self.probes else []),
             kernel("finish_compute.cpp", f_crs, fin_cc, [], compute_cfg),
         ]
 
@@ -682,9 +689,10 @@ class RoutedExperts:
         hifi4 = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
         )
+        r_reader_def = [("STREAM_FIXED", "1")] + ([("HY4_NO_READ", "1")] if "router_noread" in self.probes else [])
         return [
             kernel("hub_router.cpp", h_crs, hub_ct, hub_rt, writer_cfg, defines=hub_def),
-            kernel("stream_reader.cpp", r_crs, reader_ct, [], reader_cfg, defines=[("STREAM_FIXED", "1")], stream=self.w_router),
+            kernel("stream_reader.cpp", r_crs, reader_ct, [], reader_cfg, defines=r_reader_def, stream=self.w_router),
             kernel("router_writer.cpp", r_crs, router_ct, [], writer_cfg, [d for d in rdef if d[0] != "HY4_BIAS_ARG"]),
             kernel("router_compute.cpp", r_crs, [CB_X, CB_W, CB_OUT, K_TILES, kb], [], hifi4),
         ]
@@ -832,6 +840,18 @@ class RoutedExperts:
             "down": {b: [core(c) for c in self.d_cores[b]] for b in self.banks},
             "finish": [core(c) for c in self.fin],
         }
+
+    def read_fin_prof(self, sync=None):
+        """probes "fin_prof": per finisher (multicast of activation tiles, waiting for partial sums, waiting for
+        compute) in cycles, the number of multicasts and the largest one in slots. sync: this chip's sync words
+        [cores, 16] when the caller has read them (a mesh)."""
+        words = (ttnn.to_torch(self.sync) if sync is None else sync).reshape(-1, 16).to(torch.int64) & 0xFFFFFFFF
+        gx = self.placement.grid[0]
+        out = []
+        for c in self.fin:
+            w = [int(v) for v in words[c.y * gx + c.x, 12:16]]
+            out.append((w[0], w[1], w[2], w[3] & 0xFFFF, w[3] >> 16))
+        return out
 
     def bytes_read(self, n_slots, n_plain=0):
         """Expert weight bytes the chip streams for a union of n_slots, n_plain of them plain (with all banks
