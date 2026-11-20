@@ -667,3 +667,18 @@ prefill, a stop; the `ttnn.where` for it is not built), (b) the 8 positions' RoP
 (d) the new token's cache rows; (b) to (d) end with the append and the full-indexer layer of the attention half and
 a RoPE table on the device.
 Shared-indexer layers only, as everywhere in this file.
+
+## 21. Where the step assumes "one row = one conversation" (for a verify pass of 1 + k rows on ONE conversation; change list only)
+A verify pass would bind 1 + k token rows to one conversation with visible lengths L + 1 .. L + 1 + k, and add the
+MTP layer as a 79th layer with rows of its own. Row by row through the step:
+| place | the assumption today | what a shared conversation needs |
+|---|---|---|
+| KV slot of a row (sparse_mla reader, the append) | row r reads and writes slot `r x layers + layer`: the row index IS the user | a row -> conversation binding: the frame tables of `reader_frames` / the append already resolve a row's positions through a table per token row, and fused/kv_store's `bind(row, key)` can give several rows the same frames; without frames nothing can share a slot |
+| visible length of a row | the selection table of row r lists the stripe rows it may read (host today; the scan's context word per user later) | per ROW, not per conversation: rows L + 1 .. L + 1 + k of one conversation differ only in that length; the host selection does this already (it is how these tests put 8 positions of one conversation in a step), the scan needs its context word per row |
+| rows written in the same pass | a row's own new row is appended in P1 and read in P2 of the same layer | row L + 2 must also see row L + 1's row of the same pass: it does, if its selection names that position (every append of a layer's P1 is in DRAM before any P2 of that layer starts on a chip; across chips P2 of a reader chip can start before the owner chip's append has been acknowledged: to be checked with the attention half's owner, it is the one ordering a shared conversation adds) |
+| rejected drafts | rows of positions that are later rewritten | the next pass's appends overwrite them (as a prefill overwrites decode rows today); the store's lengths must not advance past the accepted position |
+| S-blocks, merge cores, landings of the attention half | one per row; rows never interact | unchanged: 1 + k <= 8 rows are 1 + k S-blocks |
+| MoE, iHC site, the transports | rows are independent | unchanged |
+| ends | 8 ids in, 8 greedy ids out, row by row | the verify needs, per row, the main model's token against the draft in the next row: a compare of two id rows on the device (or the host: it reads the ids anyway) |
+| the MTP layer | - | a 79th `LayerState` (its own projection streams, expert streams, site entries, cache slot index; `num_layers` 79 in the store) if it has a decoder layer's structure; whether it reads the hidden state before or after the head readout decides whether it is a layer of the chain or a branch after it |
+| this piece's tests | `Chain.set_batch` gives each row its own slot filled with the same conversation's rows | one slot bound to all rows once the frame tables are in |
