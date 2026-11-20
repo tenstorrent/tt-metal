@@ -61,6 +61,7 @@ MOE_CASES = [
     pytest.param(64, 1, id="E64-decode"),
     pytest.param(64, 32, id="E64-prefill32"),
     pytest.param(512, 1, id="E512-decode"),
+    pytest.param(512, 4, id="E512-slot-decode"),  # one user per chip: a row's 4 users, one token each
     pytest.param(512, 32, id="E512-prefill32"),
     pytest.param(64, 2048, id="E64-prefill2048"),
     pytest.param(512, 2048, id="E512-prefill2048"),
