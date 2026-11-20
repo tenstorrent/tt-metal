@@ -79,3 +79,10 @@ All times PST. Continues #714 (tt-project/t714/NOTES.md).
   - wall_s: control 11.1019, fix 10.8902: 0.212 s per clip saved, fix lower on 24/24 (the cap also trims
     encoder 0.033 s, audio 0.019 s and vae 0.008 s; steps 2..n unchanged, 2.2613 vs 2.2618 s).
 - Commit 2aa2c934a83 is ready to land; the review lands it (no `ttp push` here).
+- Checked beside the script: all 100 hash fields are 64-hex; a0, a1, a2, b2 each match out_base in both modes
+  (video and audio); the blx04 copy equals blx06's (same sha256 over the 50 gen files and summary.json, C
+  locale order); at 10:27 PST blx06's t701 tree was still restored and broker job 882 read completed, exit 0.
+- `ttp checks` passed on 2aa2c934a839 (4 checks, run 2787).
+- Still open (10:23 PST): blx06 stopped answering ssh right after that read (10:28 PST "Connection refused", then
+  "No route to host"), so the staged files are still there. When it is back, run the undo commands of machine
+  changes #5633 and #5635 (both only remove our own files) and close both; they end by themselves 2026-11-27.
