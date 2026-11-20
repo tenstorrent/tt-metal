@@ -2255,7 +2255,7 @@ Lessons of this stretch (rules for whoever continues):
 - pytest's own timeout (run_in_ktree.sh: 900 s by default) would kill a long device job in mid-run: set
   HY4_TEST_TIMEOUT and HY4_JOB_TIMEOUT above the job's length before a long acceptance run.
 
-## 50. The coexistence form on the fused ends (2026-11-20 14:15 to 15:00 UTC; tests/test_coexist.py form "fused", tests/test_pool.py; worktree branch hy4-kernel/model-coexist)
+## 50. The coexistence form on the fused ends (2026-11-20; board jobs 14:33 to 14:52 UTC; tests/test_coexist.py form "fused", tests/test_pool.py; worktree branch hy4-kernel/model-coexist)
 
 The traced coexistence tests no longer build the ttnn-module ends; the forms "ends_first" and "ends_late" are gone
 from tests/test_coexist.py (section 28 keeps their record), "no_ends" stays, "fused" is the default.
@@ -2298,7 +2298,7 @@ A host-side failure on the way (mk11_poolf_s1, 62 s): KeyError in the Chain's st
 in its step table (2,073), before any fused program but the sanity one. The mock regression had run test_pool with
 the default prompt. Rule: the mock run before a board job uses the board job's own environment, whole.
 
-## 51. The mixed-golden step: 8 rows from different goldens at 78 layers (2026-11-20 15:02 to 15:13 UTC; tests/test_chain.py Chain(mix=), tests/test_ends_fused.py test_step; logs mk11_mix_L6, mk11_mix_L78; health 80, 81 clean)
+## 51. The mixed-golden step: 8 rows from different goldens at 78 layers (2026-11-20; board jobs 14:53 to 15:00 UTC; tests/test_chain.py Chain(mix=), tests/test_ends_fused.py test_step; logs mk11_mix_L6, mk11_mix_L78; health 80, 81 clean)
 
 `Chain(mix=[(prompt, step)] x 8)` / HY4_CHAIN_MIX="31:0,31:1,...": `set_batch` takes each row's cache rows,
 selection, token and position from ITS golden (`Chain.rows`: golden, step, striping block per row; `gold`, `gold_top`,
@@ -2347,7 +2347,7 @@ and section 50's four rebindings on the pool mix (28 of 28 row checks). With fix
 conversation the same tokens whatever shares its pass, as far as these runs reach: 8 rows, greedy, rows that are
 ALL live (an idle row has never run: section 41), one row a conversation.
 
-## 52. State at the pause (2026-11-20 15:20 UTC; the project owner paused the work)
+## 52. State at the pause (2026-11-20 15:10 UTC by `date -u`; the project owner paused the work)
 
 Nothing of this piece is running, on the board or on the host. Last board job mk11_mix_L78 (passed), health pairs 75
 to 81 clean; the next pair is 82. No timeout in this stretch.
