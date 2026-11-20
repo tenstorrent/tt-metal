@@ -1618,3 +1618,20 @@ Lessons of the hour: `-k control_rows` selects every test of test_control_rows.p
 name): two finished control jobs went on into the 19-format test for an hour; use `-k "not expert_formats"`. For
 32 rows a layer costs 60 to 150 s on the loaded host (the union of the variants' picks is 150 to 170 experts): a
 32-row run takes few variants and no format that every layer needs.
+
+Expert use, measured (mk11_picks.py: the router at every position of three texts through HF's corrected model, one
+full pass each; mk11_popular.py; logs mk11_picks, mk11_popular; 2026-11-20 10:36 UTC): heapq.py (1,000 tokens), the
+GPL's text (1,000), the reference-health GPQA chat with the model's own reasoning (433).
+| | heapq | GPL | GPQA chat |
+|---|---|---|---|
+| experts a layer uses at all, of 256 (mean over layers) | 242 | 232 | 215 |
+| experts covering 50 % / 80 % / 95 % of a layer's picks | 41 / 105 / 172 | 39 / 99 / 161 | 28 / 80 / 144 |
+| the same in layers 42..77 | 29 / 84 / 150 | 31 / 84 / 143 | 22 / 68 / 129 |
+| share of its picks on ITS OWN 64 most used experts | 0.640 | 0.655 | 0.738 |
+| share of its picks on the 64 experts most used on the OTHER two texts | 0.329 | 0.353 | 0.274 |
+| ... on the 128 most used on the other two (a uniform router: 0.25 and 0.50) | 0.574 | 0.633 | 0.532 |
+Within a text the use is skewed (a quarter of the experts take two thirds of the picks), but WHICH experts is the
+text's own: the quarter most used elsewhere takes 27 to 35 % of a text's picks, hardly more than any quarter. A
+fixed subset of experts with a second term would therefore cost its DRAM and cover about its own share of the
+picks: no gain over a second term on fewer layers. (A subset chosen per conversation is a cache, not a format.)
+Not run free-running for that reason; the format (p:<K>:<format>:A-B, HY4_CTL_POPULAR) is in the test.
