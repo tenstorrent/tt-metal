@@ -2115,3 +2115,46 @@ consumed before the MLP partials existed. The canary on it (head_hub.cpp; `EndsH
 a count it must be exactly what the step delivers (x: 1; stage 1: n1 - 1; stage 2: n2 - 1), and when it ends its
 stage words must be zero; checks and failures are counted in the hub core's own sync words (5 checks a launch on
 the root, 3 on a head, 1 on another chip).
+
+## 48. The fused ends in the step: the acceptance run, the step-2 selection defect, the latency like for like (2026-11-20 13:15 to 14:10 UTC; tests/test_ends_fused.py test_step)
+
+The step: IN(ids T[k]) -> P1(post=True) of layer 0 .. MLP of the last layer (3 N programs, no POST) -> HEAD(ids to
+T[k + 1]); two steps per trace with T0 -> T1 -> T2 (DRAM id tensors: a replay is idempotent with no host write);
+checkpoint weights, the head as site 2 N, the checkpoint's embedding table (1.485 GB, a replicated mesh tensor: 5 s
+to write) and head (32 streams: 4 s), corrected reference (interleaved pairing, golden_interleaved, latent_scale
+1.0430), P31. In the checking trace each step also keeps its logits (the units' second write) and one copy of the
+streams tensor (`ttnn.to_memory_config`, as the old ends' trace); the latency trace has neither.
+| job (6 layers unless said) | result |
+|---|---|
+| one trace, one replay (mk11_fends_step_a3) | every status empty, both canaries clean; step 1 (fed the golden's tokens): streams vs the golden 0.99800, device logits vs the golden 0.99725, vs the reference tail on the step's own streams 0.999993 (max abs 0.040: the fp32 readout where HF rounds it to BF16); token = the golden's on 7 of 8 and the HOST tail on the device's streams gives the same 7 (the row lost: the golden's step 4, margin 0.019 logits); step 2 (fed the device's tokens): 6 of 8 = the host tail's 6 (the row fed the other token; the 0.019 step again); ids = the first maximum of the device's own logits on every row |
+| ACCEPTANCE: 1,000 single replays, every replay read (mk11_fends_step_r1000, 286 s) | steps whose device logits leave the reference tail on their own streams in a chip's shard (below 0.999): 0 of 2,000; lowest shard pcc of 64,000: 0.999990; lowest logits pcc 0.9999924; ids not the first maximum: 0 of 16,000 rows; status empty; the HEAD's canary 100,200 checks, 0 failed; the layers' canary 84,168 checks per kind, 0 found (the ttnn ends: 32 off of 400, shards at 0.96 to 0.99) |
+| 78 layers, one trace (mk11_fends_step78_b2) | both steps 7 of 8 = the golden's = the host tail's on the device's streams (the row lost: the golden's step 0, the BFP4 format loss of section 38; in step 2 the row fed that token); logits vs the reference tail on own streams 0.999996 (max abs 0.046); no shard off |
+
+A DEFECT OF THE TWO-STEP TESTS, older than the ends, found here and fixed: since the per-layer selections came in
+(section 35) `Stack._use` puts the Stack's own selection table (`_sel`) back before every layer's descriptors, so
+`Chain.use_step(k)` no longer changed the selection: step 2 of every two-step trace ran on step 1's table, i.e. its
+rows did not read their own position (streams 0.990 to 0.997 on rows with the right input where the same golden
+steps give 0.996 to 0.998 as rows of step 1; mk11_fends_step_a2 against _a3). `use_step` now sets `_sel` too. It
+touches step 2 of test_ends_trace's runs after 06:50 UTC (mk11_ends_off_plain among them; the detector compares with
+the tail on the step's own streams, so its counts stand) and no one-step result.
+
+LATENCY, like for like (78 layers, P31 on the corrected reference, two steps per trace, 3 x 20 replays back to
+back; mk11_fends_step78_b2, mk11_ttnnends_step78_b):
+| | ms per step | tokens/s, 8 rows |
+|---|---|---|
+| the ttnn-module ends (test_ends_trace, the same Chain) | 45.319 (45.319, 45.338, 45.323) | 176.5 |
+| the fused ends | 43.911 (43.925, 43.927, 43.911) | 182.2 |
+| the same two steps without their HEADs (IN + 234 layer programs on the step's own data) | 43.722 | |
+| IN as a trace of its own / HEAD as a trace of its own | 0.0196 / 0.2105 | |
+HEAD costs 189 us inside the step, IN about 20: the fused ends are 0.21 ms a step (section 46 estimated 0.21 to
+0.24), the ttnn ends 1.62 ms on the same data. At 6 layers (mk11_fends_step_b2): 3.478 ms per step with the fused
+ends.
+THE "LAYERS ALONE" FIGURES OF THIS FILE ARE ANOTHER WORKLOAD. Sections 20, 27 and 42 to 46 quote the ends' cost as
+"the step with its ends minus the layers alone" (2.96 ms at 78 layers, 1.81 at 6; 41.04 ms for the 78 layers). The
+layers-alone trace runs the layer programs on whatever streams the trace before left, with no embedding between
+steps; a MoE layer's time goes with the union of the rows' experts (188 to 302 us), so that trace is not the
+step's layers: here it gives 41.69 to 41.79 ms where the layers of the real step take 43.7. By the same subtraction
+the fused ends would "cost" 2.2 ms (and 0.44 ms at 6 layers), which is what the first latency job reported
+(mk11_fends_step78_b, mk11_fends_step_b2). The measure from here on: the trace without HEAD on the step's own data.
+And 44.0 ms was the step on the OLD reference's rows (02:55 UTC); on the corrected reference the same step with
+the ttnn ends is 45.3 ms.

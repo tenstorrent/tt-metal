@@ -156,10 +156,15 @@ class Stack:
         # unregistered.)
         self.hw = hostwrites.install(mesh_device)
         if attn is None:
-            # (sink_args: a layer's sink peer is 8 runtime arguments of the merge cores' kernel, no L1 tensor)
+            # (sink_args: a layer's sink peer is 8 runtime arguments of the merge cores' kernel, no L1 tensor.
+            # fixed_order: X4's merge cores take their partners' partials in index order, so that a replay of the
+            # same trace gives the same bits: the configuration of record; HY4_FIXED_ORDER=0 for the arrival order)
+            import os
+
+            defaults = dict(sink_args=True, fixed_order=os.environ.get("HY4_FIXED_ORDER", "1") != "0")
             attn = A.AttnLayer(
                 mesh_device, chips=chips, fidelity=fidelity, timing=timing, wait_limit=wait_limit,
-                **dict(dict(sink_args=True), **(attn_kwargs or {})),
+                **dict(defaults, **(attn_kwargs or {})),
             )
         self.a = attn
         # the arena is scratch (fused/layer_attn PLAN.md: every data range is written by a step before the step reads

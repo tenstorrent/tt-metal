@@ -702,12 +702,20 @@ def test_step(mesh_device):
             repeats = int(os.environ.get("HY4_ENDS_REPEATS", "0"))
             if repeats:
                 off, worst, wrong_ids, low = [], 1.0, 0, 1.0
+                first, differ, distinct = {}, {0: [0, 0, 0], 1: [0, 0, 0]}, {0: set(), 1: set()}
                 t0 = time.perf_counter()
                 for i in range(repeats):
                     ttnn.execute_trace(mesh, trace_id, cq_id=0, blocking=False)
                     ttnn.synchronize_device(mesh)
                     for k in range(2):
                         streams, dev, got = read(k, results)
+                        # replay against replay: with AttnLayer(fixed_order=True) the same trace must give the same
+                        # bits (streams after the last layer, logits, ids)
+                        if k not in first:
+                            first[k] = (streams, dev, got)
+                        for n, (now, then) in enumerate(zip((streams, dev, got), first[k])):
+                            differ[k][n] += int(not torch.equal(now, then))
+                        distinct[k].add(hash(streams.numpy().tobytes()))
                         _, ref = TC.host_logits(ref_head, lm, streams)
                         shard = dev.shape[1] // 32
                         a, b = dev.reshape(8, 32, shard).double(), ref.reshape(8, 32, shard).double()
@@ -729,6 +737,11 @@ def test_step(mesh_device):
                     f"steps whose device logits leave the reference tail on their own streams in some chip's shard of the vocabulary (below 0.999): "
                     f"{len(off)}: (replay, step, chips, the shard's min pcc) {off[:20]}; the lowest shard pcc of all steps {worst:.6f}; the lowest "
                     f"logits pcc {low:.7f}; rows whose id is not the first maximum of the step's own device logits {wrong_ids}; status {status}"
+                )
+                logger.info(
+                    f"HY4_MK11 {label} REPLAY AGAINST REPLAY over {repeats} replays (fixed_order {st.a.fixed_order}): replays whose (streams after the "
+                    f"last layer, logits, ids) differ in any bit from the first replay's: step 1 {differ[0]}, step 2 {differ[1]}; distinct streams "
+                    f"step 1 {len(distinct[0])}, step 2 {len(distinct[1])}"
                 )
                 hc = head.canary_summary()
                 logger.info(f"HY4_MK11 {label} the HEAD's canary on its landings after the replays: {hc}; the layers' canary {st.canary_summary()}")
