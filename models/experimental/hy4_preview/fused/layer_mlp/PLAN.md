@@ -349,6 +349,17 @@ Per live row: 34 us at 4 rows, 19 to 21 at 8, 14 to 16 at 16, 10 to 12 at 32: th
 from 4 to 32 rows. The experts are the part that scales with the union alone; everything else is the price of the
 geometry. (The union for mixed blocks, "4 conversations x 4", is my interpolation between the two measured cases.)
 
+Basis of 14.2's figures, as of 2026-11-20 04:35 UTC. Measured (M): site 33, X1' 7.9 + 3.8, X6 40 with 4 reduce cores
+(32 chips, mk8b_mlp_latency2); the stream's 1.25 us per slot and the experts' tail of 9 us with the relay (one chip:
+61.3 us for 49 slots, last down core at 70.2 us; mlpt_rt_relay); the router phase 38.5 us with the router set and cut2
+(one chip, mlpt_b2a). Estimates (E): the router phase of 30 us in the table (it assumes the cut moved off the BRISCs;
+38.5 is what is measured), X6 at 28 us (8 reduce cores: not built, not this piece's), every 16- and 32-row line, the
+unions of mixed blocks, and ALL of it as a 32-chip figure: relay and the router options have not run in the layer
+program on the board (the ladder stopped at its first rung, a stall whose cause is not found: fused/moe/README.md).
+With the measured pieces only, 8 unrelated rows at a union of 48 would be 33 + 12 + 38.5 + 70 + 40 = about 194 us
+if the one-chip figures carry over to 32 chips, against 299 measured today with real weights (276 in the first
+table with zero weights).
+
 ### 14.3 The form that was decided (lead, 2026-11-20): sub-passes of 8 rows, the experts streamed once
 R = 16 is TWO sub-passes of 8 rows through the same buffers inside one program (one launch, one set of fabric
 connections and weight streams), R = 32 four; a row mask per pass; a sub-pass with no live row costs its launch

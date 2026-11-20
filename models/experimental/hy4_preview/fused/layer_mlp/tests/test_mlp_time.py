@@ -14,7 +14,10 @@ job. The expert matmuls run at fidelity "p02" throughout (the reference configur
 OPTIONS: "base" nothing; "mask" row_mask (rows that do not decode pick nothing); "r4" the router's matmul through
 hifi_mm (router_mm="hifi4_plain"); "mask_r4" both; "relay" the hub as the only multicaster of activation tiles
 (fin_count="relay"); "router" the router's matmul through hifi_mm, its weights buffered before x, the rows finished
-on the router cores by both of their data-movement RISCs; "all" the mask, the relay and the router. ``form``: "sync" the half's default
+on the router cores by both of their data-movement RISCs (cut2); "all" the mask, the relay and the router without
+cut2; "fast" the relay and the router with cut2, no mask. NONE of relay / router / all / fast has run in this program
+on the board: the first rung of the earlier "all" (which had the mask AND cut2) timed out on the root alone, and the
+ladder stopped there. ``form``: "sync" the half's default
 build, "launch" stream addresses and the router's bias as runtime arguments of the launch (MlpLayer(layer_args)).
 
 rung / layers   test_mlp_layer.py's check_step on golden rows (every row decoding): words at rest, x bit-equal and
@@ -61,9 +64,11 @@ OPTIONS = {
     "mask_r4": dict(row_mask=True, router_mm="hifi4_plain"),
     "relay": dict(fin_count="relay"),  # the hub is the only multicaster of activation tiles
     "router": dict(router_mm="hifi4_plain", router_prefetch=144, router_rows=True, router_cut2=True),
-    "all": dict(
-        row_mask=True, fin_count="relay", router_mm="hifi4_plain", router_prefetch=144, router_rows=True, router_cut2=True
-    ),
+    # everything that may be combined: the mask, the relay and the router WITHOUT cut2 (row_mask with router_cut2
+    # stalls a chip, cause not found: fused/moe/README.md; on one chip this set passed 80 launches, mlpt_scores_all)
+    "all": dict(row_mask=True, fin_count="relay", router_mm="hifi4_plain", router_prefetch=144, router_rows=True),
+    # no mask, with cut2: the fastest set that passes on one chip (mlpt_b2a)
+    "fast": dict(fin_count="relay", router_mm="hifi4_plain", router_prefetch=144, router_rows=True, router_cut2=True),
 }
 MASK = 0x5A
 LAT_LAYER, LAT_ROWS = 2, slice(56, 64)

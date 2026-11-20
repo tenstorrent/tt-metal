@@ -69,14 +69,115 @@ What did NOT help, for the record: replacing the atomic by a write (same stalls,
 for the tiles' acknowledgement before the counter (costs 0.57 us per slot and stalls as before), fewer finishers
 (one finisher has no stalls but needs 97 us for the 98 units).
 
-## The router: three things of about the same size
+## The router phase: 67.5 -> 38.5 us on one chip, with the same scores bit for bit
 
-The router phase was 68 us on a chip (hub start to the release). Per-core stamps (`mlpt_rt_rbase`, `_noread`,
-`_rpre*`, `_rall`): a router core has its score tile 18.5 us after x (bound by its stream of 394 KB: 21 GB/s for one
-core with 8 cores reading), then spends 19 us in software on its BRISC (cutting its 32 experts to each row's 8 best:
-256 candidates at about 60 ns each), then the hub merges 8 rows in 26 us. With the weights buffered before x the
-tile comes at 13 us whatever the matmul (standard, hifi_mm with one or two accumulators, 8 or 48 K tiles a call).
-The cores' RISCs are slow: count instructions, not operations, when software is on the critical path.
+Per-core stamps, one chip, union of 48 (`tests/test_router_time.py`; logs `mlpt_rt_rbase`, `_noread`, `_rplain`,
+`_rpre*`, `_rsplit*`, `_rrows`, `_rall2`, `_rcut2`, `_rstream`, `mlpt_b2a`). The phase is hub start to the release.
+| build | score tile after the core saw x | router core's end | hub: scores in / release | chip program, traced |
+|---|---|---|---|---|
+| as it was | 18.5 us | 37.8 | 41.6 / 67.5 | 170 to 173 us |
+| router_mm="hifi4_plain" alone | 18.6 | 37.8 | 41.5 / 67.4 | 172 |
+| + router_prefetch=144 | 13.0 to 14.7 | 32 to 34 | 36.5 / 62.3 | 167 to 170 |
+| + router_rows | 14.2 | 36.6 | 40.9 / 46.7 | 152 |
+| + router_cut2 | 14.5 | 28.7 | 32.9 / 38.7 | 144 |
+| + fin_count="relay" (no mask) | | | 32.8 / 38.5 | 123.4 |
+What each line says:
+* The 37 us of "scores" were never one thing. A router core has its tile 18.5 us after x, bound by its stream of
+  394 KB (21 GB/s for one core while 8 read); with no stream the standard matmul needs about 12 us; then the core's
+  BRISC spends 19 us cutting its 32 experts to each row's 8 best (256 candidates at about 37 instructions, 2 ns
+  each: the RISCs are slow, count instructions when software is on the critical path), and the hub 26 us merging.
+* hifi_mm in place of the standard matmul changes nothing by itself (the stream bounds), and neither do split
+  accumulators or 48 K tiles a call once the weights are buffered: with the reader's and the BRISC's stamps as the
+  only clocks, the last weight block is taken 7.8 us after x and the tile is packed at 14.8 (the last block's
+  matmul, the non-approximate sigmoid, the pack). "hifi4_plain" is kept because the prefetch needs it to matter
+  and because its scores are BIT-equal to the standard matmul's.
+* The prefetch (the reader starts with the kernel, not with x) takes the stream out: 5 us.
+* The rows on the router cores (each core merges one row; hand-over by plain writes with a tag) take the hub from
+  25.9 to 5.7 us; the cut stays, 19 us on one RISC.
+* cut2 gives half of the cut to the core's NCRISC, idle after its stream: 19.0 -> 10.7 us.
+Scores and picks, every option set against the program as it was, on the HF golden's 640 rows (layers 1 to 5,
+checkpoint router weights; `tests/test_router_scores.py`, logs `mlpt_scores_*`, `mlpt_scores_cmp2`): scores bit-equal
+on 640 of 640 rows, the same 8 experts in the same order and the same BF16 weights on 640, for hifi4_plain alone,
+for the router set with and without cut2, in the launch-argument form with the mask, and with the relay and the
+mask. (hifi4 with split accumulators: scores within 2.0e-6, the same picks and order on 640, one weight differs.)
+All of them: 640 of 640 rows with a host router's 8 experts on the device's x.
+Not done: the cut is still 10.7 us (the three compute RISCs of a router core are idle too; or the rows on idle expert
+cores); the 14 us from x to the tile; none of it has run inside the layer program on the board (below).
+
+## The configuration to use while the stall below is open
+
+    RoutedExperts(..., row_mask=True, fin_count="relay", router_mm="hifi4_plain", router_prefetch=144, router_rows=True)
+
+i.e. everything but cut2 (through fused/layer_mlp: the same as `moe_kwargs`, option set "all" of
+layer_mlp/tests/test_mlp_time.py). One chip: 80 launches on the golden's 640 rows with scores, picks, order and
+weights bit-equal to the program as it was (`mlpt_scores_all`); without the mask the same set is 131.2 us traced for
+the chip program at a union of 48 (`mlpt_b2c`: release 46.7 us after the hub's start, last finisher 66 us after the
+release) against 170 to 173 as it was. With cut2 instead of the mask: 123.4 us (`mlpt_b2a`).
+NOT yet run in the layer program on the board, root alone or 32 chips, in either form: the first rung of the ladder
+was the set WITH cut2 and stalled; nothing was run after it. A layout-dependent cause would not be excluded for this
+set by its one-chip passes; treat its first run in the layer program as a first run (root alone, 120 s operation
+timeout so that a bounded ending shows its status words, health pair after it).
+
+## KNOWN STALL: row_mask together with router_cut2 (cause not found)
+
+Every program built with both stalled at its first launch: a device timeout, nothing readable afterwards (the two
+"physical cores" the message names, 15-3 and 15-2, are the dispatch cores in teardown: they say nothing).
+| when (UTC, 2026-11-20) | program | options | log |
+|---|---|---|---|
+| 04:03 | layer program, root alone | mask + relay + plain + prefetch + rows + cut2, p02 | `mlpt_all_solo` |
+| 04:16 | MoE chip program, one chip | the same + router stamps, p02 | `mlpt_x1_allopt_p02` |
+| 04:19 | the same | the same, custom_mm | `mlpt_b1_allopt_custom` |
+What passes on one chip, each as its own job: the same without the mask (`mlpt_b2a`); the same without cut2
+(`mlpt_b2c` without the mask, `mlpt_scores_all` with it, 80 launches); cut2 without relay and mask (`mlpt_rt_rcut2`);
+the mask alone, and with rows / prefetch in both argument forms. Not run: mask + cut2 without the relay (the run
+that would say pair or triple was refused by the session's permission system after four timeouts of this piece).
+What it is not: the expert fidelity (both stall; the two builds differ only in the two matmul kernels,
+`tests/test_audit.py::test_fidelity_handover`); the root or a late x (it reproduces on one chip with x on time); a
+deadlock of the router core's counters (a host model of reader, BRISC and compute with x at any time has none:
+836 states); bounded waits adding up (the longest chain is about 4 s against a 15 s operation timeout).
+What I could not find: any word, buffer, NoC or moment the two share. The mask is one word the hub reads after the
+router cores are done and one 64-byte L1 tensor allocated last; cut2 is two sync words and the NCRISC of the router
+cores before that.
+Every board run of the new options, as a table (one chip = the MoE chip program alone; T = the timing words and
+the finisher profile; S = the router cores' stamps; fid = the experts' matmul):
+| log | where | mask | relay | plain | prefetch | rows | cut2 | T | S | form | fid | result |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| mlpt_mask_chip, _none | one chip | x | | | | | | | | both | custom | pass |
+| mlpt_mask_solo, _first | root alone, 32 chips | x | | | | | | | | both | p02 | pass |
+| mlpt_rt_relay, _relay_noev | one chip | | x | | | | | x | | sync | custom | pass (85 launches) |
+| mlpt_rt_relay_given | one chip, given routing | | x | | | | | | | - | custom | pass |
+| mlpt_rt_rplain, mlpt_scores_plain4 | one chip | | | x | | | | x / - | x / - | sync | custom | pass |
+| mlpt_rt_rpre144, _rpre192b | one chip | | | x | x | | | x | x | sync | custom | pass |
+| mlpt_rt_rall2 | one chip | | | x | x | x | | x | x | sync | custom | pass |
+| mlpt_rt_rall_launch | one chip | x | | x | x | x | | x | x | launch | custom | pass |
+| mlpt_scores_router, _router_launch | one chip | - / x | | x | x | x | | | | sync / launch | custom | pass (80 launches each) |
+| mlpt_rt_rcut2, mlpt_scores_cut2 | one chip | | | x | x | x | x | x / - | x / - | sync | custom | pass |
+| mlpt_rt_drain2 | one chip | | | x | x | x | | | | sync | custom | pass (the error path on purpose) |
+| mlpt_scores_all | one chip | x | x | x | x | x | | | | sync | custom | pass (80 launches) |
+| mlpt_b2c | one chip | | x | x | x | x | | x | | sync | custom | pass |
+| mlpt_b2a | one chip | | x | x | x | x | x | x | | sync | custom | pass |
+| mlpt_x1_allopt_p02 | one chip | x | x | x | x | x | x | x | x | sync | p02 | STALL |
+| mlpt_b1_allopt_custom | one chip | x | x | x | x | x | x | x | x | sync | custom | STALL |
+| mlpt_all_solo | layer program, root alone | x | x | x | x | x | x | | | sync | p02 | STALL |
+Read from the table: the mask and cut2 are together in all three stalls and in no pass; the router stamps are in
+two of the three stalls only, so they are not needed; relay is in all three stalls, and relay with cut2 passes
+without the mask (mlpt_b2a), relay with the mask passes without cut2 (mlpt_scores_all). The smallest sets the table
+allows are {mask, cut2} and {mask, relay, cut2}; the run that separates them has not been made.
+Layout (mock, `tests/test_audit.py::test_layout`): the tensors of the three builds around the stall sit at the same
+addresses; the mask is one more 64-byte tensor at the lowest address, 0x14b000, directly below the hub's `cand`
+buffer (0x14b040; not written in the rows form) and 595 KB above the largest circular-buffer set (a router core's
+647,552 B); the circular buffers of every core role are the same in the three builds. Every access of cut2 and of
+the relay, checked against its buffer at byte level: the tile (256 words of a 1024 B page), the bias (128 B at
+16..144 of the 1024 B control buffer), the send slots (8 x 112 B from 896; a list is 96 B and its tag 4), the
+receive slots (8 x 112 B from 0), the staging of a row's result (32 B at 1792 of 1856), the hub's picks (8 x 32 B of
+256), the relay's staging word (bytes 32..50 of the 64 B meta scratch), the relay's tiles (at most tile 132 of the
+132-tile activation buffer): none leaves its buffer. I did not find the layout dependence the symptom suggests.
+`RoutedExperts` refuses the combination (HY4_MOE_ALLOW_MASK_CUT2=1 lifts it for the run that looks for the cause).
+Next steps when such a run is allowed: mask + router set without the relay; a hub that checks ids, weights and the
+union count before the release and counts violations into a status word; the watcher on the failing build, whose
+log gives every RISC's last waypoint.
+(A third timeout of the day, 03:44, `mlpt_rt_rcs_plain`, was my own probe: compute threads reading the wall-clock
+register and storing marks. Removed. No compute thread reads RISCV_DEBUG_REG_WALL_CLOCK_L in this tree.)
 
 ## Status words, and what a broken hand-over does to the chip and to the 32-chip program
 

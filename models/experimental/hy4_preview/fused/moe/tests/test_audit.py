@@ -10,6 +10,8 @@ Per option set the program is compiled, then: one producer and one consumer per 
 slot plain; released or not) each compute kernel is fed what it waits for (feed_audit; router_feed_audit).
 Log lines start with HY4_MLPT."""
 
+import os
+
 import pytest
 import torch
 from loguru import logger
@@ -82,7 +84,11 @@ def test_fidelity_handover(device):
     opts = dict(BASE, row_mask=True, fin_count="relay", router_mm="hifi4_plain", router_prefetch=144, router_rows=True, router_cut2=True)
     built = {}
     for fid in ("custom_mm", "p02"):
-        op = RoutedExperts(device, L.tp_share(32), fidelity=fid, **opts)
+        os.environ["HY4_MOE_ALLOW_MASK_CUT2"] = "1"  # (the set that stalls, built on the mock only: it is what is compared)
+        try:
+            op = RoutedExperts(device, L.tp_share(32), fidelity=fid, **opts)
+        finally:
+            os.environ.pop("HY4_MOE_ALLOW_MASK_CUT2", None)
         w_gu = L.to_device_stream(device, torch.zeros(64, 256))
         w_dn = L.to_device_stream(device, torch.zeros(64, 256))
         op.set_router(torch.eye(E, L.HIDDEN), torch.zeros(E))
@@ -117,3 +123,57 @@ def test_fidelity_handover(device):
         (cores_a, ct_a, _), (cores_b, ct_b, _) = ka[a][0], kb[b][0]
         assert cores_a == cores_b and ct_a == ct_b, (a, ct_a, ct_b)
     logger.info("HY4_MLPT fidelity hand-over: the two matmul kernels of each build run on the same cores with the same compile-time arguments")
+
+
+def test_layout(device):
+    """Mock only: the L1 address ranges of every tensor of the chip program, for the option set that stalls (row_mask
+    with router_cut2) next to the same set without the mask and without cut2: what the mask word becomes the
+    neighbour of, and what moves."""
+    if not MOCK:
+        pytest.skip("the mock: a listing")
+    import os
+
+    import ttnn
+
+    router = dict(router_mm="hifi4_plain", router_prefetch=144, router_rows=True)
+    sets = {
+        "relay + router + cut2 (passes, mlpt_b2a)": dict(router, router_cut2=True, fin_count="relay"),
+        "mask + relay + router (passes, mlpt_scores_all)": dict(router, fin_count="relay", row_mask=True),
+        "mask + relay + router + cut2 (stalls)": dict(router, router_cut2=True, fin_count="relay", row_mask=True),
+    }
+    os.environ["HY4_MOE_ALLOW_MASK_CUT2"] = "1"  # (built, never run: this is the mock)
+    try:
+        view = ttnn.get_memory_view(device, ttnn.BufferType.L1)
+        logger.info(f"HY4_LAYOUT L1 per core: {view.total_bytes_per_bank} B")
+        for label, opts in sets.items():
+            before = ttnn.get_memory_view(device, ttnn.BufferType.L1).total_bytes_allocated_per_bank
+            op = RoutedExperts(device, L.tp_share(32), **dict(BASE, **opts))
+            names = ["sync", "rowbuf", "x", "out", "meta", "status", "scores", "bias", "picks", "cand"] + (["rows"] if op.row_mask else [])
+            size = lambda t: t.volume() * {ttnn.bfloat16: 2, ttnn.uint16: 2}.get(t.dtype, 4)
+            rows = []
+            for n in names:
+                t = getattr(op, n)
+                per_core = size(t) // (op.placement.grid[0] * op.placement.grid[1]) if n in ("sync", "rowbuf") else size(t)
+                rows.append((t.buffer_address(), t.buffer_address() + per_core, n))
+            rows.sort()
+            after = ttnn.get_memory_view(device, ttnn.BufferType.L1).total_bytes_allocated_per_bank
+            gaps = [(rows[i + 1][0] - rows[i][1], rows[i][2], rows[i + 1][2]) for i in range(len(rows) - 1)]
+            logger.info(
+                f"HY4_LAYOUT {label}: tensors (address, end, name; hub tensors live on the hub core, sync and rowbuf on every "
+                f"core) {[(hex(a), hex(b), n) for a, b, n in rows]}; gaps between neighbours {gaps}; L1 address space taken "
+                f"{after - before} B; lowest tensor address {rows[0][0]:#x} = {rows[0][0]}"
+            )
+            w_gu = L.to_device_stream(device, torch.zeros(64, 256))
+            w_dn = L.to_device_stream(device, torch.zeros(64, 256))
+            op.set_router(torch.eye(E, L.HIDDEN), torch.zeros(E))
+            desc, _ = op.descriptor(w_gu, w_dn)
+            per = {}
+            for cb in desc.cbs:
+                for c in ttnn.corerange_to_cores(cb.core_ranges):
+                    per[(c.x, c.y)] = per.get((c.x, c.y), 0) + cb.total_size
+            roles = {"router": op.r_cores[0], "hub": op.hub, "finisher": op.fin[0], "gate|up": op.all_g[0], "down": op.all_d[0]}
+            logger.info(f"HY4_LAYOUT {label}: circular buffers per core role, B: { {k: per[(c.x, c.y)] for k, c in roles.items()} }")
+            for n in names:
+                ttnn.deallocate(getattr(op, n))
+    finally:
+        os.environ.pop("HY4_MOE_ALLOW_MASK_CUT2", None)

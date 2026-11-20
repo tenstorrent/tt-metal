@@ -442,6 +442,14 @@ class RoutedExperts:
         # router_cut2 (with router_rows): a router core's NCRISC, idle once the weights are in, cuts the upper half
         # of the rows while its BRISC cuts and sends the lower half (the cut of 256 candidates is 19 us on one RISC).
         assert not router_cut2 or router_rows, "router_cut2 is a form of router_rows"
+        # NOT TOGETHER WITH row_mask. Every build that had both stalled a chip at its first launch (one chip, twice,
+        # with either expert fidelity; the root alone in the layer program; logs mlpt_all_solo, mlpt_x1_allopt_p02,
+        # mlpt_b1_allopt_custom: a device timeout with no status word), while each passes without the other in every
+        # form tried. The cause is not found (README.md). HY4_MOE_ALLOW_MASK_CUT2=1 lifts the guard for the run that
+        # looks for it.
+        assert not (router_cut2 and row_mask) or os.environ.get("HY4_MOE_ALLOW_MASK_CUT2") == "1", (
+            "row_mask with router_cut2 stalls a chip (cause not found, fused/moe/README.md): build without one of them"
+        )
         self.router_cut2 = router_cut2
         # probes: measurement only. "fin_prof" (with the HY4_TIMING define): every finisher leaves where its time
         # went in its own sync words (read_fin_prof). "router_noread": the router cores' stream reader hands compute
