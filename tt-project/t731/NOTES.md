@@ -33,3 +33,15 @@
 - blx06 staging is ledger entry #5655 (expires 2026-11-27): undo with
   `ssh -o BatchMode=yes g14blx06 'rm -rf -- /home/smarton/fasth3/tt-metal/tt-project/worktrees/t731 /home/smarton/fasth3/tt-metal/tt-project/t731 /home/smarton/fasth3/data/t731'`
   then `ttp machines change close 5655` (the review's e2e does not use these files).
+
+## Verdict, 2026-11-20 15:25 PST: ref2v LoFi PASS (step 2a)
+- chain731 ended rc 0 (blx06 jobs 954, 957 hifi2; 961 lofi; 32 chips before and after each). 0 of 10 clips byte-identical.
+- VBench 5/5 rows, audio 8/8 rows and reference similarity 2/2 rows (DINO, colour histogram against the reference image)
+  are within hifi2's seed spread. Same-seed PSNR is low (16.5-21.6 dB): the two arms are different samples of the same
+  scene, not a degraded copy (looked at cmp/stills/ref2v_ex1_s3_worst_side.jpg, the clip with the largest audio gap and
+  the one dynamic_degree flip: both arms clean). Speed: 1377 -> 1205 ms/step (-12.5%).
+- Candidate stays f7838db0744 (= #720's c792a2c68de with review #725's cuts, checked by diff). Its 3 CPU tests pass
+  (state/runs/2825/cpu-tests.log); `ttp checks --detach` runs in state/runs/2825. The tests need #702's built tree:
+  `B=tt-project/worktrees/t702; env PYTHONPATH=.:$B/ttnn:$B/tools LD_LIBRARY_PATH=$B/build_Release/lib TT_METAL_HOME=$B TTP_NO_DEVICE=1 python_env/bin/python -m pytest --rootdir=. --confcutdir=. -q -p no:cacheprovider <ids>`.
+- blx06 staging removed and ledger #5655 closed. #730's publish and `gh pr create` are still queued for the workstation
+  (exit 75 at 15:20 PST): `bash tt-project/t730/open-pr.sh` prints their answers once it ran them.
