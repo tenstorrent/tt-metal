@@ -368,6 +368,8 @@ def test_mock(mesh_device):
             f"largest CB set {size} B on core {core}; with the tensors {size + held} of {total} B"
         )
         assert size + held <= total, f"{name} does not fit beside the persistent tensors"
+        for kernel, proc, noc, cores in A.noc_audit(desc):
+            logger.info(f"HY4_MK8A full mock {name} NoC: {kernel} on RISC {proc}, NoC {noc}, {cores} cores")
     logger.info("HY4_MK8A full mock: the five programs compiled (the cut: 16,448 B of CBs on the users' root scan cores)")
 
 
