@@ -1,0 +1,422 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Whole Hy4-preview decoder layers for 8 token rows on the 8x4 mesh, several of them under one trace (PLAN.md has
+the plan and the numbers; this builds it). A step of N layers is 3 N + 1 programs, every one a program of
+fused/layer_attn or fused/layer_mlp, built by that piece's own code and unmodified:
+
+    per layer   P1    root site: post-mix of the sublayer before (from the second layer on) + pre-mix and norm of the
+                      attention site; X1, pre projections, Xa, query, X3
+                P2    attention, X4, post projections, X5: the attention output F lands on the root's site cores
+                MLP   root site: post-mix of the attention output + pre-mix and norm of the MLP site; X1', router and
+                      experts (the dense FFN on layer 0), X6: the MLP output F lands on the root's site cores
+    then        POST  root site alone: the post-mix of the last MLP output
+
+What this module adds is the state the programs share and the per-layer state they are launched with:
+  one iHC site     one IhcSite object, one streams tensor, one F, y and xn tensor for both halves and all layers; one
+                   DRAM table of all sites (the site is a runtime argument)
+  one arena        the attention's L1 arena also carries the MLP half's transport (staging and landings) and the MoE
+                   hub's x and output buffers (on the hub core, which has no arena role in P1 / P2)
+  per layer        attention: its three projection groups (streams in DRAM, 64 B of go words each), its sink tensor,
+                   its gamma tensor, its site index and cache slot, swapped into the one AttnLayer before the layer's
+                   descriptors are built: P1 and P2 are ONE program each for all layers, launched with each layer's
+                   runtime arguments and buffer addresses (generic_op hashes neither).
+                   MLP: an MlpLayer object of its own (two RoutedExperts: their sync words hold the stream addresses
+                   and the sync tensor's address is a define, so it is one program per layer), sharing every hub
+                   buffer but the router bias (and the dense layer's meta page).
+
+The pieces are not edited. While an MlpLayer is constructed three names it uses are replaced (Stack._building):
+layer_mlp.program.tp (so that every MlpLayer gets the one arena transport), layer_mlp.program.IhcSite (the shared
+site) and moe.program.hub_tensor (the pool of hub buffers).
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+
+import numpy as np
+import torch
+
+import ttnn
+from models.experimental.hy4_preview.fused.ihc_site import layout as ihc_layout
+from models.experimental.hy4_preview.fused.layer_attn import program as A
+from models.experimental.hy4_preview.fused.layer_common import transport as tp
+from models.experimental.hy4_preview.fused.layer_mlp import program as M
+from models.experimental.hy4_preview.fused.moe import layout as ML
+from models.experimental.hy4_preview.fused.moe import program as moe
+
+ROWS = ML.ROWS
+HIDDEN = A.HIDDEN
+PAYLOAD = A.PAYLOAD  # x and F: [8, 6144] BF16
+# arena ranges the MLP half uses (the attention's own are in layer_attn/program.py)
+MLP_STAGING, MLP_LANDING1, MLP_LANDING2 = A.A_STAGING, A.A_LANDING1, A.A_LANDING2  # sender / reduce cores
+HUB_X, HUB_OUT = 0, PAYLOAD  # the MoE hub core
+HUB_NAMES = {True: ["x", "out", "meta", "status", "scores", "bias", "picks", "cand"], False: ["x", "out", "meta", "status"]}
+
+
+def is_mock() -> bool:
+    return tp.is_mock()
+
+
+class Alias:
+    """A buffer that is a range of the arena on one core: what a piece asks of a hub tensor when it only builds
+    descriptors is its address."""
+
+    def __init__(self, address: int, nbytes: int):
+        self.address, self.nbytes = int(address), int(nbytes)
+
+    def buffer_address(self) -> int:
+        return self.address
+
+
+class _Forward:
+    """A module with some names replaced."""
+
+    def __init__(self, module, **replaced):
+        self.__dict__["_module"] = module
+        self.__dict__.update(replaced)
+
+    def __getattr__(self, name):
+        return getattr(self._module, name)
+
+
+class _SiteStandIn:
+    """The shared IhcSite as an MlpLayer's constructor sees it: the tensors it would allocate are the shared ones."""
+
+    def __init__(self, site, rows, streams):
+        self.__dict__.update(_site=site, _rows=list(rows), _streams=streams)
+
+    def __getattr__(self, name):
+        return getattr(self._site, name)
+
+    def empty_rows(self, dtype=None):
+        tensor = self._rows.pop(0)
+        assert tensor.dtype == dtype, (tensor.dtype, dtype)
+        return tensor
+
+    def streams_to_device(self, x):
+        return self._streams
+
+
+@dataclass
+class LayerState:
+    """What one layer's three programs are launched with."""
+
+    key: object
+    pre: object
+    query: object
+    post: object
+    sink: object
+    sink_peer: object
+    gamma: object  # the attention norm's
+    site_attn: int
+    site_mlp: int
+    cache_layer: int
+    mlp: object  # MlpLayer
+
+
+class Stack:
+    """The shared state and the layers. ``chips`` / ``virtual``: as AttnLayer's (bring-up on one chip). ``attn``: an
+    AttnLayer that exists already (a test case of fused/layer_attn built it); else one is made with ``attn_kwargs``."""
+
+    def __init__(
+        self,
+        mesh_device,
+        chips=None,
+        attn=None,
+        fidelity="recommended",
+        moe_fidelity="p02",
+        timing=False,
+        wait_limit=30_000_000,
+        attn_kwargs=None,
+        alias_hub=True,
+    ):
+        assert M.SITE == A.SITE, "the two halves place the root's site differently"
+        assert M.PAYLOAD == A.PAYLOAD
+        self.mesh = mesh_device
+        self.moe_fidelity, self.timing, self.wait_limit = moe_fidelity, timing, int(wait_limit)
+        if attn is None:
+            attn = A.AttnLayer(
+                mesh_device, chips=chips, fidelity=fidelity, timing=timing, wait_limit=wait_limit, **(attn_kwargs or {})
+            )
+        self.a = attn
+        self.chips = None if attn.topo.whole_mesh else list(attn.topo.chips)
+        self.topo = attn.topo
+        self.site = attn.site
+        self.alias_hub = alias_hub
+        self.hub = None  # the MoE hub core (the same on every chip and for every MlpLayer)
+        self.mt = None  # the MLP half's transport, on the arena
+        self._pool = {}
+        self.table = None
+        self.layers = []  # LayerState, in the order they run
+        self._first_sink = True
+        self._check_ranges()
+
+    # ------------------------------------------------------------------------------------------ construction
+    def _check_ranges(self):
+        """The arena ranges of the MLP half against the arena and against each other (PLAN.md section 2)."""
+        rows, cols = self.topo.mesh_shape
+        parts = len(M.REDUCE)
+        part = PAYLOAD // parts
+        assert MLP_STAGING + PAYLOAD <= A.ARENA_BYTES
+        assert MLP_LANDING1 + cols * part <= MLP_LANDING2 and MLP_LANDING2 + rows * part <= A.ARENA_BYTES
+        assert HUB_X + PAYLOAD <= HUB_OUT and HUB_OUT + PAYLOAD <= A.ARENA_BYTES
+        mlp_cores = {M.SENDER} | set(M.REDUCE) | set(M.ROOT_REDUCE)
+        assert len(mlp_cores) == 1 + 2 * parts, "the MLP half's sender and reduce cores are not distinct"
+
+    @contextmanager
+    def _building(self, router: bool):
+        """While an MlpLayer is constructed: its transport, its site and its RoutedExperts' hub tensors are the
+        shared ones."""
+        a = self.a
+        names = HUB_NAMES[router]
+        calls = [0]
+        real_hub_tensor, real_tp, real_site = moe.hub_tensor, M.tp, M.IhcSite
+
+        def hub_tensor(device, hub, data, dtype):
+            index = calls[0]
+            calls[0] += 1
+            name = names[index % len(names)]
+            if index >= len(names):
+                # the root's instance: MlpLayer._adopt_root frees these and takes the first instance's (and its hub)
+                return real_hub_tensor(device, hub, torch.zeros(1, 16, dtype=torch.int32), ttnn.uint32)
+            core = (hub.x, hub.y)
+            assert self.hub in (None, core), f"MoE hub core {core}, another layer's is {self.hub}"
+            self.hub = core
+            assert core not in ({M.SENDER} | set(M.REDUCE) | set(M.ROOT_REDUCE) | {A.SENDER} | set(A.MERGE) | set(A.REDUCE))
+            nbytes = data.numel() * {ttnn.bfloat16: 2, ttnn.uint16: 2, ttnn.float32: 4, ttnn.uint32: 4, ttnn.int32: 4}[dtype]
+            if name in ("x", "out") and self.alias_hub:
+                assert nbytes == PAYLOAD, (name, nbytes)
+                return Alias(a.at(HUB_X if name == "x" else HUB_OUT), nbytes)
+            if name == "bias" or (name == "meta" and not router):
+                return real_hub_tensor(device, hub, data, dtype)  # a layer's own
+            key = (name, nbytes)
+            if key not in self._pool:
+                self._pool[key] = real_hub_tensor(device, hub, data, dtype)
+            return self._pool[key]
+
+        def transport(mesh_device, topo, hub, sender, reduce, payload, x=None, root_reduce_cores=None, wait_limit=None, timing=False):
+            if self.mt is None:
+                self.mt = tp.Transport(
+                    mesh_device, topo, hub, sender, reduce, payload, root_reduce_cores=root_reduce_cores,
+                    wait_limit=wait_limit, timing=timing,
+                    arena=(a.arena, {"staging": MLP_STAGING, "landing1": MLP_LANDING1, "landing2": MLP_LANDING2}),
+                    x_address=x.buffer_address(),
+                )
+            assert tuple(hub) == self.mt.hub_core and x.buffer_address() == self.mt.x_address
+            return self.mt
+
+        def site(*args, **kwargs):
+            return _SiteStandIn(self.site, [a.xn, a.y, a.f], a.streams)
+
+        moe.hub_tensor, M.tp, M.IhcSite = hub_tensor, _Forward(real_tp, Transport=transport), site
+        try:
+            yield
+        finally:
+            moe.hub_tensor, M.tp, M.IhcSite = real_hub_tensor, real_tp, real_site
+
+    def _mlp(self, dense: bool):
+        kwargs = {} if self.moe_fidelity in (None, "custom_mm") else {"fidelity": self.moe_fidelity}
+        with self._building(router=not dense):
+            m = M.MlpLayer(
+                self.mesh, chips=self.chips, dense=dense, timing=self.timing, wait_limit=self.wait_limit, moe_kwargs=kwargs
+            )
+        m.site = self.site
+        assert m.streams is self.a.streams and m.f is self.a.f and m.y is self.a.y and m.xn is self.a.xn
+        return m
+
+    def set_sites(self, sites):
+        """Every iHC site of the layers, [(fn, base, scale), ...]: one DRAM table; a layer names its two by index."""
+        self.table = self.site.site_table(sites)
+        ttnn.synchronize_device(self.mesh)
+
+    def add_layer(
+        self, key, lw, sink, gamma_attn, site_attn, gamma_mlp, site_mlp, cache_layer=0, dense=False,
+        router_weight=None, router_bias=None, streams=None, moe_layer=None,
+    ):
+        """One layer: ``lw`` the attention's projections (projections/layout.py layer_weights, gamma not folded),
+        ``sink`` [64], the two norms' weights and site indices (into set_sites' table), the layer's slot in the KV
+        storage; the MLP half: the dense FFN or router weight [256, 6144] and bias [256], and the expert streams
+        (default: the prepared files of checkpoint layer ``moe_layer``)."""
+        assert self.table is not None, "set_sites first"
+        a = self.a
+        # the attention half's own set: groups, sink, gamma (AttnLayer.set_weights would free the layer before's)
+        a.pre = a.query = a.post = None
+        a.set_weights(lw)
+        if not self._first_sink:
+            a.sink = tp.core_buffer(self.mesh, A.MERGE, A.PART)
+        self._first_sink = False
+        a.set_sink(sink)
+        gamma = self.site.gamma_to_device(gamma_attn)
+        # the MLP half
+        m = self._mlp(dense)
+        self._set_mlp(m, key if moe_layer is None else moe_layer, gamma_mlp, site_mlp, router_weight, router_bias, streams)
+        state = LayerState(key, a.pre, a.query, a.post, a.sink, a.sink_peer, gamma, site_attn, site_mlp, int(cache_layer), m)
+        self.layers.append(state)
+        ttnn.synchronize_device(self.mesh)
+        return state
+
+    def _set_mlp(self, m, layer, gamma, site_index, router_weight, router_bias, streams):
+        """MlpLayer.set_layer with the shared site table in place of a table of its own."""
+        table, site_table = self.table, self.site.site_table
+        self.site.site_table = lambda sites: table
+        try:
+            m.set_layer(layer, None, site_index, gamma, router_weight, router_bias, streams=streams)
+        finally:
+            del self.site.site_table
+        assert self.site.site_table.__func__ is site_table.__func__ and m.table is table
+
+    def set_cache(self, cfg, kv, sel, keep_out=False):
+        self.a.set_cache(cfg, kv, sel, 0, keep_out=keep_out)
+
+    # ------------------------------------------------------------------------------------------ programs
+    def _use(self, state):
+        a = self.a
+        a.pre, a.query, a.post = state.pre, state.query, state.post
+        a.sink, a.sink_peer = state.sink, state.sink_peer
+        a.gamma, a.table, a.site_index = state.gamma, self.table, state.site_attn
+        a.cache_layer = state.cache_layer
+        a._programs = {}
+
+    def layer_programs(self, state, post: bool, audit: bool = False):
+        """[(name, io tensors, MeshProgramDescriptor)] of the layer's P1, P2 and MLP program. post: P1's leading
+        pass also does the post-mix of the F on the site cores (a layer before left it)."""
+        a = self.a
+        self._use(state)
+        p1 = a.p1(post=post)
+        p2 = a.p2()
+        if audit:
+            self.audits = getattr(self, "audits", [])
+            for coord in self._audit_coords():
+                self.audits.append((state.key, "p1", coord, a.feed_audit("p1", coord)))
+                self.audits.append((state.key, "p2", coord, a.feed_audit("p2", coord)))
+        a._programs = {}
+        io, desc = state.mlp.program(post=True)
+        io = [t for t in io if not isinstance(t, Alias)]
+        return [("p1", *p1), ("p2", *p2), ("mlp", io, desc)]
+
+    def _audit_coords(self):
+        chips = self.topo.chips
+        picks = [self.topo.root] + [c for c in chips if self.topo.is_head(c) and c != self.topo.root][:1]
+        return picks + [c for c in chips if not self.topo.is_head(c)][:1]
+
+    def cb_audit(self, state, post: bool):
+        """layer_attn's cb_audit (one producer and one consumer processor per circular buffer) on the per-chip
+        programs of the layer as this module assembles them: root, a head, another chip. Returns the table rows."""
+        a = self.a
+        self._use(state)
+        rows = []
+        for coord in self._audit_coords():
+            for name, desc in (
+                ("p1", a._p1_chip(coord, post)[0]),
+                ("p2", a._p2_chip(coord, "all")[0]),
+                ("mlp", state.mlp._chip_program(coord, True)[0]),
+            ):
+                rows += [(state.key, name, coord) + row for row in A.cb_audit(desc)]
+                # no buffer id is declared twice on a core inside one program
+                seen = {}
+                for cb in desc.cbs:
+                    for fmt in cb.format_descriptors:
+                        for core in ttnn.corerange_to_cores(cb.core_ranges):
+                            k = (core.x, core.y, fmt.buffer_index)
+                            assert k not in seen, f"{name} {coord}: circular buffer {fmt.buffer_index} twice on core {(core.x, core.y)}"
+                            seen[k] = True
+        a._programs = {}
+        return rows
+
+    def post_program(self):
+        """The post-mix of the last MLP output, alone on the root: (io, MeshProgramDescriptor)."""
+        return self.layers[-1].mlp.post_program()
+
+    def step_programs(self, first_post=False, last_post=True, audit=False):
+        """Every program of a step over all layers, in order."""
+        out = []
+        for n, state in enumerate(self.layers):
+            for name, io, desc in self.layer_programs(state, post=first_post or n > 0, audit=audit):
+                out.append((f"{name}[{state.key}]", io, desc))
+        if last_post:
+            out.append(("post", *self.post_program()))
+        return out
+
+    @staticmethod
+    def launch(programs):
+        for _, io, desc in programs:
+            (ttnn.experimental.prepare_generic_op if is_mock() else ttnn.generic_op)(io, desc)
+
+    # ------------------------------------------------------------------------------------------ host side
+    def set_streams(self, x):
+        self.a.set_streams(x)
+
+    def set_rope(self, cos, sin):
+        self.a.set_rope(cos, sin)
+
+    def read_streams(self):
+        return self.a.read_streams()
+
+    def read_root(self):
+        return self.a.read_root()
+
+    def read_mlp_chip(self, state, coord, image=None):
+        """A chip's MoE hub buffers after the layer's MLP program: x as it arrived [8, 6144], the chip's partial
+        output [8, 6144], and on a MoE layer the router's scores [8, 256], picks [8, 8] and weights [8, 8]."""
+        a, op = self.a, state.mlp.op
+        chip = self.topo.chip(coord)
+        image = a.read_arena(coord) if image is None else image
+        tiles = lambda off: ML.from_row_tiles(A.bytes_bf16(a.arena_bytes(image, self.hub, off, PAYLOAD), (PAYLOAD // 512, 256)))
+        dev = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[chip])
+        if self.alias_hub:
+            out = {"x": tiles(HUB_X), "out": tiles(HUB_OUT)}
+        else:
+            out = {"x": ML.from_row_tiles(dev(op.x).float()), "out": ML.from_row_tiles(dev(op.out).float())}
+        if state.mlp.dense:
+            return out
+        picks = dev(op.picks).to(torch.int32) & 0xFFFF
+        return {
+            **out,
+            "scores": ML.from_row_tiles(dev(op.scores).float()),
+            "ids": picks[:, :8],
+            "weights": picks[:, 8:].contiguous().to(torch.int16).view(torch.bfloat16).float(),
+        }
+
+    def status(self) -> dict:
+        """Everything that is not at rest in either half after a step. Empty when the step completed."""
+        out = {("attn",) + tuple(k if isinstance(k, tuple) else (k,)): v for k, v in self.a.status().items()}
+        for state in self.layers:
+            for k, v in state.mlp.status().items():
+                out[("mlp", state.key) + tuple(k if isinstance(k, tuple) else (k,))] = v
+        return out
+
+    def l1_bytes(self) -> int:
+        return ttnn.get_memory_view(self.mesh, ttnn.BufferType.L1).total_bytes_allocated_per_bank
+
+    def l1_report(self, programs_of=None) -> dict:
+        """Persistent L1 tensors per core, and per kind of chip the largest set of program-allocated circular
+        buffers of each of the layer's programs (tensor-backed ones take nothing more)."""
+        view = ttnn.get_memory_view(self.mesh, ttnn.BufferType.L1)
+        out = {
+            "tensors": view.total_bytes_allocated_per_bank,
+            "core": view.total_bytes_per_bank,
+            "largest_free": getattr(view, "largest_contiguous_bytes_free_per_bank", None),
+        }
+        if programs_of is None:
+            return out
+        a = self.a
+        self._use(programs_of)
+        for coord in self._audit_coords():
+            for name, desc in (
+                ("p1", a._p1_chip(coord, True)[0]),
+                ("p2", a._p2_chip(coord, "all")[0]),
+                ("mlp", programs_of.mlp._chip_program(coord, True)[0]),
+            ):
+                per_core = {}
+                for cb in desc.cbs:
+                    backed = cb.has_buffer() if callable(cb.has_buffer) else cb.has_buffer
+                    if backed:
+                        continue
+                    for c in ttnn.corerange_to_cores(cb.core_ranges):
+                        per_core[(c.x, c.y)] = per_core.get((c.x, c.y), 0) + cb.total_size
+                worst = max(per_core, key=per_core.get)
+                out[(name, coord)] = (per_core[worst], worst, len(desc.kernels), len(desc.cbs))
+        a._programs = {}
+        return out
