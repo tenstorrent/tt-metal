@@ -18,6 +18,7 @@ from dataclasses import dataclass
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
+from models.common.sdpa_precision import sdpa_precision_for
 
 PROJECTION_GEOMETRY = {
     "qkv": {"cores": 8, "block": 16, "readers": 1},
@@ -251,6 +252,8 @@ class LlamaDecoder(LightweightModule):
 
         self.compute = compute(p["compute_fidelities"]["norm_rope"], p["accumulation"]["norm_rope_fp32"])
         self.sdpa_compute = compute(p["compute_fidelities"]["sdpa"], p["accumulation"]["sdpa_fp32"], False)
+        # Prefill SDPA ignores compute_kernel_config: sdpa_precision_for gives the recipe it ran.
+        self.sdpa_precision = sdpa_precision_for(self.sdpa_compute)
         self.decode_sdpa_compute = compute(
             p["compute_fidelities"]["sdpa"], p["accumulation"]["sdpa_fp32"], False, dst_full_sync_en=True
         )
@@ -660,6 +663,7 @@ class LlamaDecoder(LightweightModule):
                         exp_approx_mode=False,
                     ),
                     compute_kernel_config=self.sdpa_compute,
+                    precision=self.sdpa_precision,
                 )
                 attention = ttnn.experimental.nlp_concat_heads(
                     attention,
