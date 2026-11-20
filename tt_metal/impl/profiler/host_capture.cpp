@@ -233,7 +233,7 @@ void release(MetalContext& ctx) {
         }
         std::lock_guard<std::mutex> lock(dev->mutex);
         // A program nobody waited for ends now, so its rows and everything a family opened end like any other launch.
-        if (const auto open = dev->tracker.take()) {
+        if (const auto open = dev->tracker.take(); open && !ctx.skip_hw_teardown_after_quiesce()) {
             close(ctx, key.second, *dev, *open, Close::NotFinished, false);
         }
     }

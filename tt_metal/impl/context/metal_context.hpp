@@ -245,6 +245,17 @@ public:
     std::string device_error_message() const;
     void clear_device_error();
 
+    enum class QuiesceContextState : uint8_t {
+        None,
+        QuiescedForSoftReset,
+        QuiesceTimedOut,
+    };
+
+    QuiesceContextState quiesce_context_state() const { return quiesce_context_state_.load(std::memory_order_acquire); }
+    void set_quiesce_context_state(QuiesceContextState state);
+    bool skip_hw_teardown_after_quiesce() const { return quiesce_context_state() != QuiesceContextState::None; }
+    void detach_debug_servers_for_quiesce();
+
 private:
     friend class ttsl::Indestructible<MetalContext>;
 
@@ -289,6 +300,7 @@ private:
     mutable std::mutex device_error_mutex_;
     std::string device_error_message_;
     std::atomic<bool> device_error_detected_{false};
+    std::atomic<QuiesceContextState> quiesce_context_state_{QuiesceContextState::None};
 
     // The MetalEnv is normally owned by the user
     // For the legacy code, we will initialize it in the MetalContext constructor and own the env
