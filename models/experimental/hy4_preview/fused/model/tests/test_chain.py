@@ -37,6 +37,7 @@ from loguru import logger
 import ttnn
 from models.experimental.hy4_preview.fused.common import tracing
 from models.experimental.hy4_preview.fused.layer_attn import program as A
+from models.experimental.hy4_preview.fused.layer_common import transport as tp
 from models.experimental.hy4_preview.fused.model.program import Stack, is_mock
 from models.experimental.hy4_preview.fused.moe import layout as ML
 from models.experimental.hy4_preview.fused.projections import layout as L
@@ -133,18 +134,21 @@ class Chain:
         self.kv = self.sel = None
         self.J = None
 
-    def set_batch(self, batch):
-        """The cache rows, the selection, the RoPE tables and the embedding streams of the 8 users of ``batch``."""
+    def set_batch(self, batch, steps=1):
+        """The cache rows, the selection, the RoPE tables and the embedding streams of the 8 users of ``batch``.
+        steps > 1: the storage also holds HF's rows of the next steps - 1 positions of every user, and ``step_inputs``
+        holds, per following step, its selection table and RoPE tensor (use_step puts them in place)."""
         g, cfg, mesh = self.g, self.cfg, self.mesh
         self.J = J = step_indices(batch)
         self.positions = [self.N - 1 + j for j in J]
         users, n = len(J), self.n
         lat = torch.zeros(CHIPS, users * n, cfg.rows_per_slot, cfg.latent)
         rope = torch.zeros(CHIPS, users * n, cfg.rows_per_slot, cfg.rope)
+        stored = {(c, u): [p for p in range(p_u + steps) if chip_of(p) == c] for c in range(CHIPS) for u, p_u in enumerate(self.positions)}
         mine = {(c, u): [p for p in range(p_u + 1) if chip_of(p) == c] for c in range(CHIPS) for u, p_u in enumerate(self.positions)}
         for layer in range(n):
             held = frames.tail_to_device(g["cache"][layer]["latent"].float(), self.acfg.qk_rope_head_dim)
-            for (c, u), ps in mine.items():
+            for (c, u), ps in stored.items():
                 rows = torch.tensor([row_of(p) for p in ps], dtype=torch.long)
                 lat[c, cfg.slot(u, layer), rows] = held[ps, : cfg.latent]
                 rope[c, cfg.slot(u, layer), rows] = held[ps, cfg.latent :]
@@ -169,6 +173,19 @@ class Chain:
                 ttnn.deallocate(t)
         cos, sin = rope_cos_sin(torch.tensor(self.positions), self.acfg)
         self.st.set_rope(*frames.rope_tables(cos, sin))
+        a = self.st.a
+        self.step_inputs = [(self.sel, a.rope)]
+        for k in range(1, steps):  # the following steps: every user one position on
+            seen = {(c, u): [p for p in range(p_u + k + 1) if chip_of(p) == c] for c in range(CHIPS) for u, p_u in enumerate(self.positions)}
+            tabs = [SL.selection_table(cfg, [torch.tensor([row_of(p) for p in seen[(c, u)]], dtype=torch.long) for u in range(users)]) for c in range(CHIPS)]
+            sh = [ttnn.from_torch(t[None, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT) for t in tabs]
+            sel = ttnn.to_device(ttnn.from_host_shards(sh, mesh.shape), mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            first = a.rope
+            a.rope = tp.core_buffer(mesh, [A.QUERY_HUB], 2 * A.ROW_TILE)
+            cos, sin = rope_cos_sin(torch.tensor([p + k for p in self.positions]), self.acfg)
+            self.st.set_rope(*frames.rope_tables(cos, sin))
+            self.step_inputs.append((sel, a.rope))
+            a.rope = first
         self.rows_per_chip = [len(v) for v in mine.values()]
         self.reset_streams()
         ttnn.synchronize_device(mesh)
@@ -188,6 +205,12 @@ class Chain:
                 held = torch.stack([rows[chip_of(p), cfg.slot(u, layer), row_of(p)] for p in range(p_u + 1)])
                 out[(layer, u)] = frames.tail_from_device(held, self.acfg.qk_rope_head_dim).to(torch.float32)
         return out
+
+    def use_step(self, k):
+        """Put step k's selection table and RoPE tensor in place (before that step's descriptors are built)."""
+        a = self.st.a
+        a.sel, a.rope = self.step_inputs[k]
+        a._programs = {}
 
     def reset_streams(self):
         self.st.set_streams(self.gold(0, "streams_in"))
@@ -626,6 +649,13 @@ def test_control():
     dev = lambda layer, stage: torch.cat([steps[b]["out"][(layer, stage)] for b in range(len(steps))])
     emb = gold(0, "streams_in")
     variants = {"hf_rows": emb.clone(), "stored_rows": emb.clone()}
+    # HY4_CONTROL_SCALED=1: two more variants, the stored rows with their FP8 latent part (not the 64 RoPE values)
+    # multiplied by one scalar at read: 1.0430 for every layer, and per layer 1 / (the measured gain of that layer's
+    # stored latent part against HF's): what a factor folded into the weights would do to the truncating cast's bias
+    scaled = os.environ.get("HY4_CONTROL_SCALED") == "1"
+    if scaled:
+        variants = {"stored_x1.0430": emb.clone(), "stored_x_per_layer": emb.clone()}
+    LAT = 512
     result = {}
     for layer in range(LAYERS):
         ref = _checkpoint_reference(layer)
@@ -633,6 +663,11 @@ def test_control():
         s_attn, s_mlp = site(layer, "hc_attn_layer"), site(layer, "hc_mlp_layer")
         w = DenseWeights(0) if layer == 0 else Weights(layer)
         stage = {}
+        c_layer = 1.0
+        if scaled:
+            ref_lat = torch.cat([g["cache"][layer]["latent"][: steps[b]["positions"][u] + 1, :LAT].float() for b, u in rows])
+            got_lat = torch.cat([steps[b]["stored"][(layer, u)][:, :LAT] for b, u in rows])
+            c_layer = 1.0 / gain(ref_lat, got_lat)
         for name, streams in variants.items():
             y, _, post, _ = golden_pre(cfg, *s_attn, streams)
             x = rms_norm(y, gamma_attn.float(), cfg.norm_eps)
@@ -640,7 +675,10 @@ def test_control():
             with torch.no_grad():
                 for i, (b, u) in enumerate(rows):
                     p = steps[b]["positions"][u]
-                    lat = steps[b]["stored"][(layer, u)] if name == "stored_rows" else g["cache"][layer]["latent"][: p + 1].float()
+                    lat = steps[b]["stored"][(layer, u)] if name.startswith("stored") else g["cache"][layer]["latent"][: p + 1].float()
+                    if name.startswith("stored_x"):
+                        lat = lat.clone()
+                        lat[:, :LAT] *= 1.0430 if name == "stored_x1.0430" else c_layer
                     token = ref.new_token(x[i : i + 1], p)
                     outs.append(ref.absorbed_stages(x[i : i + 1], token, lat)["out"].float())
             f_attn = torch.cat(outs)
@@ -658,6 +696,17 @@ def test_control():
         del w
         pg = lambda a, b: f"{pcc(a, b):.5f}/{gain(a, b):.4f}"
         upd = lambda s: s - emb
+        if scaled:
+            hf_ids = g["layers"][layer]["router_indices"][J] if layer else None
+            same = lambda a, b: sum(set(a[r].tolist()) == set(b[r].tolist()) for r in range(len(rows)))
+            text = "; ".join(
+                f"{name}: attn_out {pg(gold(layer, 'attn_out'), st_['attn_out'])}, mlp_out {pg(gold(layer, 'mlp_out'), st_['mlp_out'])}, "
+                f"streams_out {pg(gold(layer, 'streams_out'), st_['streams_out'])}"
+                + (f", rows with HF's 8 experts {same(hf_ids, st_['ids'])}/{len(rows)}" if layer else "")
+                for name, st_ in stage.items()
+            )
+            logger.info(f"HY4_MK11 control scaled P{PROMPT} layer {layer} (vs HF, pcc/gain over {len(rows)} rows; per-layer factor {c_layer:.4f}): {text}")
+            continue
         line = []
         for what in ("attn_out", "mlp_out", "streams_out"):
             line.append(

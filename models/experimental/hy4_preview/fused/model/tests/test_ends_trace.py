@@ -83,6 +83,131 @@ def test_layout(mesh_device):
         f"HY4_MK11 ends layout IN: the embedding as streams pages equal to the host's on {equal} of {len(got)} chips (max abs "
         f"{max(float((v - want).abs().max()) for v in got):.3e}); memory config of the result {pages.memory_config().memory_layout}; "
         f"OUT: the root's streams back in the modules' layout: equal to the host's {torch.equal(back, streams)} (max abs "
-        f"{float((back - streams).abs().max()):.3e})"
+        f"{float((back - streams).abs().max()):.3e}, pcc {pcc(streams, back):.8f}, largest relative error "
+        f"{float(((back - streams).abs() / streams.abs().clamp_min(1e-3)).max()):.3e}; the BF16 rounding HF itself applies "
+        f"to the streams before the head: {float((streams - streams.to(torch.bfloat16).float()).abs().max()):.3e})"
     )
-    assert equal == len(got) and torch.equal(back, streams)
+    # IN is exact. OUT is the layout exactly, but the fp32 values pass ttnn.multiply and ttnn.all_reduce, which carry
+    # an fp32 operand at the FPU's reduced mantissa: below the BF16 rounding HF applies to the streams before the head
+    assert equal == len(got)
+    assert pcc(streams, back) > 0.999999 and float((back - streams).abs().max()) < 2.0**-7 * float(streams.abs().max())
+
+
+def use_streams(st, tensor):
+    """The fused programs' streams tensor from now on (the site's CBs are bound to it when descriptors are built)."""
+    st.a.streams = tensor
+    st.a._programs = {}
+    for m in st.mlps.values():
+        m.streams = tensor
+        m._programs = {}
+
+
+@galaxy
+def test_step(mesh_device):
+    """Two decode steps as ONE trace with nothing from the host between embedding, layers, head and the next step:
+    ids -> embedding -> root streams -> the fused layers -> head -> greedy ids -> (step 2) embedding -> ...
+    The cache rows of both steps are HF's (the append is not built), each step has its selection table and RoPE
+    tensor (host-written before the trace). Checked: every status, the canary, the tokens and logits of both steps
+    against HF's; then the time of the trace against the same layers without the ends."""
+    chain = Chain(mesh_device, wait_limit=30_000_000)
+    st, mesh = chain.st, mesh_device
+    plan, embedding, hc_head, lm_head = build_ends(mesh, chain.n)
+    try:
+        chain.set_batch(0, steps=2)
+        mask = ends.root_mask(mesh)
+        config = st.site._memory_config(C)
+        ttnn.deallocate(st.a.streams)  # (the streams tensor is the embedding's output from here on)
+        g, J = chain.g, chain.J
+        tokens = g["input_ids"][chain.positions]
+        ids_in = embedding.host_token_ids(tokens)
+        layer_programs = {}
+
+        def step(ids, k):
+            pages = ends.pages_from_embedding(ends.embedding_whole(plan, embedding, ids), config)
+            use_streams(st, pages)
+            chain.use_step(k)
+            layer_programs[k] = st.step_programs()
+            Stack.launch(layer_programs[k])
+            logits = lm_head(hc_head(ends.streams_from_pages(plan, pages, mask)))
+            return pages, logits, lm_head.greedy(logits)
+
+        def two_steps():
+            first = step(ids_in, 0)
+            second = step(first[2], 1)
+            return first, second
+
+        label = f"ends in the trace, {chain.n} layers P{PROMPT} [{MOE_FIDELITY}]"
+        t0 = time.perf_counter()
+        results = two_steps()
+        if is_mock():
+            return
+        ttnn.synchronize_device(mesh)
+        untraced_s = time.perf_counter() - t0
+        status = st.status()
+        assert not status, f"words not at rest after the untraced steps: {status}"
+        head, lm = head_reference()
+
+        def check(results, what):
+            out = []
+            for k, (pages, logits, ids) in enumerate(results):
+                streams = ihc_layout.pages_to_streams(ttnn.to_torch(ttnn.get_device_tensors(pages)[0]).float()[0, 0])
+                got = ttnn.to_torch(ttnn.get_device_tensors(ids)[0]).flatten()[:8].long()
+                dev_logits = lm_head.to_torch(logits)
+                jk = [j + k for j in J]
+                gl, want = g["logits"][jk].float(), g["cached_logits_argmax"][jk]
+                gold = g["layers"][chain.n - 1]["streams_out"][jk].float()
+                _, ref_logits = host_logits(head, lm, streams)
+                fed = "HF's tokens" if k == 0 else f"the device's tokens of step 1 ({int((out[0] == g['cached_logits_argmax'][J]).sum())} of 8 are HF's)"
+                logger.info(
+                    f"HY4_MK11 {label} {what} step {k + 1} (fed {fed}): streams after the last layer vs HF pcc={pcc(gold, streams):.6f}; "
+                    f"device logits vs HF pcc={pcc(gl, dev_logits):.6f}, vs the reference tail on the same streams {pcc(ref_logits, dev_logits):.6f}; "
+                    f"greedy token = HF's on {int((got == want).sum())} of 8 rows, = the reference tail's on {int((got == ref_logits.argmax(-1)).sum())} of 8"
+                )
+                assert bool(torch.isfinite(streams).all())
+                out.append(got)
+            return out
+
+        check(results, "untraced")
+        for pages, logits, ids in results:
+            ttnn.deallocate(pages)
+        results = None
+        trace_id, results = tracing.capture(mesh, two_steps)
+        ttnn.synchronize_device(mesh)
+        try:
+            view = ttnn.get_memory_view(mesh, ttnn.BufferType.TRACE)
+            logger.info(f"HY4_MK11 {label}: trace buffer {view.total_bytes_allocated_per_bank} B per bank; untraced the two steps took {1e3 * untraced_s:.0f} ms")
+            ttnn.execute_trace(mesh, trace_id, cq_id=0, blocking=True)
+            ttnn.synchronize_device(mesh)
+            status = full_status(chain)
+            assert not status, f"a status is left after the traced steps: {status}"
+            tokens_out = check(results, "ONE trace")
+            canary = st.canary_summary()
+            logger.info(f"HY4_MK11 {label} canary: {canary}")
+            for kind, v in canary.items():
+                assert v["found"] == 0 and v["timeouts"] == 0 and v["checks"] == v["runs"], f"canary {kind}: {v}"
+            if os.environ.get("HY4_CHAIN_TRACE_JOB", "A") == "A":
+                logger.info(f"HY4_MK11 {label} job A done: two steps with their ends as one trace, every status empty")
+                return
+            rounds = [tracing.replay_ms(mesh, trace_id, 20) / 2 for _ in range(3)]
+            ttnn.synchronize_device(mesh)
+            status = full_status(chain)
+            assert not status, f"a status is left after the replays: {status}"
+            check(results, "after 61 replays")
+        finally:
+            ttnn.release_trace(mesh, trace_id)
+        # the same two steps' layers alone, on the streams tensor the trace left
+        both = layer_programs[0] + layer_programs[1]
+        r = tracing.traced_ms(mesh, lambda: Stack.launch(both))
+        layers_ms = r["replay_ms"] / 2
+        best = min(rounds)
+        logger.info(
+            f"HY4_MK11 {label} LATENCY per step, 8 rows, two steps per trace, 20 replays back to back: WITH the ends {best:.3f} ms "
+            f"(rounds {[round(v, 3) for v in rounds]}) = {8e3 / best:.1f} tokens/s; the layers alone {layers_ms:.3f} ms = "
+            f"{8e3 / layers_ms:.1f} tokens/s; the ends {1e3 * (best - layers_ms):.0f} us per step; at 78 layers by these rates "
+            f"{best * 78 / chain.n:.1f} ms with a {chain.n}-layer step's ends scaled (not meaningful unless this IS 78 layers); "
+            f"host per step: none inside the trace (the ids of every step are on the device for a read-back)"
+        )
+        status = st.status()
+        assert not status, f"words not at rest after the layers-only trace: {status}"
+    finally:
+        chain.free()

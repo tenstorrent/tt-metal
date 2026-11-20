@@ -584,3 +584,32 @@ Risks: the prefill runtime's teardown must release its L1 and its program state 
 allocated afterwards (allocation order matters: section 2); an untraced step holds every chip between programs for
 the host hops, which the bounded waits tolerate only up to their limit (0.3 s at the default: FIRST_WAIT for that
 run); 21 frozen queries are a timing device, not a serving form.
+
+## 20. The step's ends on the device, in the trace (2026-11-20 02:48 to 03:00 UTC; `ends.py`, tests/test_ends_trace.py)
+Form A of section 13, built from ttnn ops only (no kernel of ours):
+- IN: greedy ids (uint32 on every chip) -> `TtHy4Embedding.table_rows` / `lookup` -> two `all_reduce` (the whole row
+  on every chip) -> typecast, reshape [8, 192, 2, 16], permute, concat (the two faces), reshape, concat (the two
+  stream pairs) -> `to_memory_config` into the site's width-sharded L1 layout. No second embedding table was needed.
+  The result IS the streams tensor of the step: the fused programs' descriptors are built on it (the site's CBs are
+  tensor-backed, so its address goes into each launch), the Stack's own streams tensor is freed.
+- OUT: that tensor -> DRAM -> x a root mask (the other 31 chips hold the untouched embedding pages) -> two
+  `all_reduce` -> `mesh_partition` over the hidden axis -> reshape [4, 8, 48, 32], 8 slices, 5 concats -> the
+  modules' streams layout -> `TtIHCHead`, `TtHy4LMHead` (norm, head), `greedy`.
+- step t + 1: its ids are step t's greedy ids, on the device; its selection table and RoPE tensor are tensors of
+  their own, written before the trace (`Chain.set_batch(steps=2)`, `use_step`); its cache rows are HF's (no append).
+Measured:
+| | |
+|---|---|
+| the two conversions alone against the host (mk11_ends_layout2) | IN: equal to the host's pages bit for bit on 32 of 32 chips. OUT: the layout exactly; values pcc 0.99999998, largest relative error 9.7e-4 (`ttnn.multiply` and `ttnn.all_reduce` carry an fp32 operand at the FPU's reduced mantissa), below the BF16 rounding HF applies to the streams before the head (1.5e-2 abs against 3.7e-3) |
+| 6 layers, two steps as one trace (mk11_endsstep_a, _b; health pair mk11_health_9a/b) | step 1: logits vs HF 0.99706, 7 of 8 tokens (the row of section 10); step 2 fed the device's 8 tokens (7 of them HF's): the device's tokens equal the reference tail's on its own streams on 8 of 8 rows in both steps; every status empty, canary clean, the same after 61 replays; per step WITH the ends 4.832 ms, the layers alone 3.024 ms: the ends 1.81 ms |
+| 78 layers, two steps as one trace (mk11_endsstep78; health pair mk11_health_10a/b) | both steps: greedy token = HF's on 8 of 8 rows (step 2 fed the device's own tokens); logits vs HF 0.960 / 0.968, vs the reference tail on the same streams 0.999995; every status empty, canary 2,184 checks per kind, none found; the same after 61 replays; trace buffer 1,007,616 B per bank for the two steps |
+| 78 layers, per step, 8 rows, 20 replays back to back | WITH the ends 44.004 ms (rounds 44.004, 44.033, 44.054) = 181.8 tokens/s; the layers alone 41.041 ms = 194.9 tokens/s; the ends 2.96 ms per step |
+The ends cost 1.81 ms beside 6 layers and 2.96 ms beside 78 (the estimate was 1.4): not broken down here (no
+stamps); the ttnn modules alone are 1.21 ms traced in PERF.md, the conversions add about 35 ops.
+What the host still does per step in this form: nothing inside the trace. Around it: read the 8 ids to stream them
+(0.47 ms measured, off the critical path through a second command queue or one step late), and write before a step
+(a) the ids and a row mask for rows whose next token is not the greedy one (a new request, the first step after a
+prefill, a stop; the `ttnn.where` for it is not built), (b) the 8 positions' RoPE tiles, (c) the selection tables,
+(d) the new token's cache rows; (b) to (d) end with the append and the full-indexer layer of the attention half and
+a RoPE table on the device.
+Shared-indexer layers only, as everywhere in this file.
