@@ -48,6 +48,7 @@ schedule that takes the operands whole) on BFP8 weights (layout.stored); the lan
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 
 import os
 from pathlib import Path
@@ -268,6 +269,7 @@ class AttnLayer:
         append=None,
         append_keep=True,
         reader_frames=False,
+        latent_scale=None,
     ):
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
@@ -290,6 +292,12 @@ class AttnLayer:
         # reader_frames: sparse_mla's row reader takes its addresses from fused/kv_store's frame tables (identity
         # tables on today's store) instead of the slot arithmetic
         self.reader_frames = reader_frames
+        # latent_scale: ONE scalar c on the FP8 part of every stored row at read, folded into the weights that read it
+        # (set_weights: the absorption w_k for the scores' content columns, w_v on the value side). It undoes the
+        # mean of the truncating cast's bias (1.0430: PLAN.md sections 12a, 17); every row must then carry that bias,
+        # so the append stays "truncate".
+        self.latent_scale = None if latent_scale is None else float(latent_scale)
+        assert not (self.latent_scale is not None and append == "nearest"), "a 'nearest' row would be over-corrected"
         self.feeds = {}  # (program, coord) -> [(compute kernel, buffer, tiles it waits for, tiles pushed in every outcome)]
         # virtual: (mesh rows, mesh columns) of partners that do not take part, for ONE chip without a fabric
         # connection: P2 then runs its whole X4 as if they did. Their partials are written into the landings by the
@@ -422,12 +430,19 @@ class AttnLayer:
     def chip_share(self, lw, chip):
         return self._share(L.chip_weights(lw, chip))
 
+    def scaled(self, lw: L.LayerWeights) -> L.LayerWeights:
+        """lw as the groups' streams hold it: with latent_scale folded into w_k and w_v (lw itself otherwise)."""
+        if self.latent_scale is None:
+            return lw
+        return dataclasses.replace(lw, w_k=lw.w_k * self.latent_scale, w_v=lw.w_v * self.latent_scale)
+
     def set_weights(self, lw: L.LayerWeights, free=True):
         """The layer's projections (layout.layer_weights WITHOUT the input norm's weight folded in: x arrives
         normalised) as one mesh stream per group, a shard per chip, packed on the host: a stream holds
         layout.stored(w, fmt), which the tests' "exact arithmetic on the stored weights" is taken on.
         free=False: the groups set before stay allocated (a LayerSet taken with layer_set() owns them)."""
         assert lw.full == self.full
+        lw = self.scaled(lw)
         for prog in (self.pre, self.query, self.post):
             if prog is not None and free:
                 ttnn.deallocate(prog.weights)

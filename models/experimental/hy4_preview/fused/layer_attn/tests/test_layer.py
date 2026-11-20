@@ -70,7 +70,7 @@ def row_of(p):
 
 
 class LayerCase:
-    def __init__(self, mesh_device, layer, timing=False):
+    def __init__(self, mesh_device, layer, timing=False, latent_scale=None):
         self.mesh, self.layer = mesh_device, layer
         self.hf = hf = golden_layer(layer)
         self.ref = ref = _checkpoint_reference(layer)
@@ -111,7 +111,7 @@ class LayerCase:
             tables.append(SL.selection_table(cfg, lists))
         self.per_chip_rows = [[len([p for p in range(p_u + 1) if chip_of(p) == c]) for p_u in POSITIONS] for c in range(CHIPS)]
         # (the layer's L1 tensors first: the pack ops below leave the L1 allocator where a later arena does not fit)
-        self.a = a = A.AttnLayer(mesh_device, fidelity=FID, timing=timing, append=APPEND)
+        self.a = a = A.AttnLayer(mesh_device, fidelity=FID, timing=timing, append=APPEND, latent_scale=latent_scale)
         a.set_site([self.site], 0, gamma)
         a.set_weights(self.lw)
         mesh_bf16 = lambda t: ttnn.from_torch(
@@ -156,7 +156,8 @@ class LayerCase:
 
     def share(self, chip):
         if chip not in self._shares:
-            self._shares[chip] = stored_share(self.a, self.a.chip_share(self.lw, chip))
+            # (the shares as the streams hold them: with the read-side scalar folded in, if one is set)
+            self._shares[chip] = stored_share(self.a, self.a.chip_share(self.a.scaled(self.lw), chip))
         return self._shares[chip]
 
 
@@ -322,6 +323,52 @@ def test_accuracy(mesh_device, layer):
         ttnn.deallocate(case.kv)
         ttnn.deallocate(case.sel)
         a.release()
+
+
+LATENT_SCALE = 1.0430  # the read-side scalar for the truncating cast's bias (PLAN.md 12a, 17; the 78-layer control)
+
+
+@galaxy
+@pytest.mark.parametrize("layer", [0, 1, 2, 3, 4, 5], ids=[f"L{i}" for i in range(6)])
+def test_latent_scale(mesh_device, layer):
+    """The half without and with `latent_scale` in the same job: F against HF's attn_out. Also what the scaled
+    weights' own storage does to the scalar: the streams hold stored(c w), compared with c w and with c stored(w)."""
+    out = {}
+    for scale in (None, LATENT_SCALE):
+        case = LayerCase(mesh_device, layer, latent_scale=scale)
+        a = case.a
+        try:
+            a.run_p1()
+            a.run_p2()
+            if A.is_mock():
+                continue
+            ttnn.synchronize_device(mesh_device)
+            out[scale] = check_layer(case, f"layer {layer}{'' if scale is None else f' latent_scale {scale}'}")
+            if scale is not None:
+                w0, w1 = stored_share(a, a.chip_share(case.lw, 0)), case.share(0)
+                rows = []
+                for key in ("w_k", "w_v"):
+                    if key not in w0:
+                        continue
+                    cat = lambda v: torch.cat([m.flatten() for m in v]) if isinstance(v, list) else v.flatten()
+                    plain, folded = cat(w0[key]).double(), cat(w1[key]).double()
+                    exact = cat(a.chip_share(case.lw, 0)[key]).double() * scale
+                    rows.append(
+                        f"{key}: stored(c w) against c w gain {gain(exact, folded):.5f} rel rms {rel_rms(exact, folded):.2e}; "
+                        f"stored(w) against w rel rms {rel_rms(exact / scale, plain):.2e}; stored(c w) / stored(w) = "
+                        f"{gain(plain, folded):.5f}"
+                    )
+                logger.info(f"HY4_MK8A layer {layer} latent_scale {scale}: chip 0's shares as the streams hold them: {'; '.join(rows) or sorted(w0)}")
+        finally:
+            ttnn.deallocate(case.kv)
+            ttnn.deallocate(case.sel)
+            a.release()
+    if out:
+        hf_name = "the golden attn_out (HF)"
+        logger.info(
+            f"HY4_MK8A layer {layer} latent_scale: F against HF's attn_out without the scalar pcc {out[None][hf_name][0]:.6f} gain "
+            f"{out[None][hf_name][1]:.4f}; with {LATENT_SCALE}: pcc {out[LATENT_SCALE][hf_name][0]:.6f} gain {out[LATENT_SCALE][hf_name][1]:.4f}"
+        )
 
 
 @galaxy
