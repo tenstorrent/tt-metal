@@ -260,7 +260,8 @@ def test_rows16_latency(device):
     with 64 selected rows per live row: 8 live of 8 (today), 16 of 16, 8 of 16 (rows 0..7), 4 of 16 (each alone on its
     S-block), 4 of 16 as two pairs on two S-blocks, and nothing live."""
     results = []
-    for users, live in ((8, list(range(8))), (16, list(range(16))), (16, list(range(8))), (16, [0, 3, 9, 14]), (16, [0, 8, 3, 11]), (16, [])):
+    # (the old form twice, first and last: the first traced program of a process has measured slow here)
+    for users, live in ((8, list(range(8))), (16, list(range(16))), (16, list(range(8))), (16, [0, 3, 9, 14]), (16, [0, 8, 3, 11]), (16, []), (8, list(range(8))), (8, [0])):
         cfg = lo.SparseMlaConfig(rows_per_slot=4096, num_layers=1, users=users)
         op = SparseMla(cfg, device)
         kv, rows = _storage(device, cfg)
