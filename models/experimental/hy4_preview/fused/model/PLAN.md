@@ -1231,3 +1231,49 @@ sync_tables() once the Stack exists, since that host write would enter the regis
 should be one set: either the attention takes the Engine's tensors (a constructor argument of AttnLayer /
 SparseMla) or the Engine takes the attention's (its latent_table_cores / a tables argument), and for the scan
 cores the same with Scan(frames=...).
+
+## 34. The full-indexer layers in the chain (plan from the pieces' sources, 2026-11-20 06:50 UTC; nothing built)
+
+The checkpoint's schedule (config.json indexer_types): 21 full-indexer layers of 78: 0, 1, then every fourth (5, 9,
+.., 77). In a 6-layer chain: layers 0, 1 and 5 are full, 2 to 4 shared (they read by layer 1's selection).
+The attention implementer's first form (fused/layer_attn PLAN 15, tests/test_full.py) on a full layer:
+P1 | Scan | TopkMergeHub (rounds of 6, 5, 5 bits) | Cut | P2: fused/indexer_scan's Scan(mesh, ScanConfig, keys,
+slots, frames=...) scores every chip's stripe of each row's index keys and keeps its top-2048 (the survivor, DRAM),
+fused/merges' TopkMergeHub(survivors=scan.out, cuts=cut.cuts) finds each chip's share of the global top-2048 over
+the fabric, indexer_scan's Cut(scan) writes the chip's winners as sparse_mla's selection table (DRAM), which is
+P2's `sel` on that layer and on the shared layers after it. A step of N layers with F full ones is 3 N + 1 + 3 F
+programs: 28 at 6 layers, 298 at 78.
+What the Stack has to gain (all in this piece; the pieces' kernels unchanged):
+- one Scan / TopkMergeHub / Cut for all full layers, the layer as runtime state: the keys tensor is one for all
+  layers (the prefill stack's index cache, or the store's index pool), a layer is a rank in it
+  (Scan(frames=(geometry, rank)): the key reader takes the frame's address from the store's index tables and adds
+  the rank), so "which layer" is one number per launch, as the cache layer is for P2: in the frames form the
+  layer's slot step is a runtime argument of the key reader (indexer_scan.py: slot_offset =
+  geometry.slot_bytes(rank) in reader_rt), so one program-cache entry of the scan serves the 21 layers.
+- the selection: `sel` of a LayerState becomes the cut's table for full layers and for the shared layers behind
+  them (one DRAM tensor, rewritten by each full layer's cut in the step; the host's selection table of today is for
+  runs without the scan).
+- L1: the three pieces' persistent tensors were 561,408 B per core in their test (the layer's 411,904 + the merge
+  site's landing 83,968 + the scan's 65,536) against 412,864 here; P2's largest buffer set 729,792 B then leaves
+  about 130 KB under the 1,427,520 B of a core with the prefill stack's and the ends' buffers present (to be
+  measured on the mock: Stack.l1_report).
+- the rule of section 24: Scan, merge and cut are programs of ours with L1 tensors and global semaphores of their
+  own, made after the prefill capture like the rest of the fused state: the registry takes their host-written
+  tensors and semaphores (they are created from modules of the fused model), the restore program writes them;
+  compiled once eagerly inside the reserve before our capture. Nothing of them has to precede the prefill capture.
+What does not exist and what the step does meanwhile:
+- the INDEX QUERY on the device (the index projections' units in P1, their Xa tiles, the scan's input): not built
+  (the first form takes the query from the host, Scan.set_query). A query of layer L is a function of that layer's
+  input, which only exists on the device in the middle of the step: in an untraced step the host can compute it
+  from the device's own x read back between programs; in a TRACE it cannot, and the test would write the GOLDEN's
+  queries of that step before the replay (the reference indexer on the golden's attn_in): teacher-forced in the
+  query only. A served step needs the query path on the device: the attention half's fused form.
+- the index-KEY side of the append: not built (layer_attn PLAN 17/18): on a full layer nobody writes the key of
+  the token a decode step appends, so the scan cannot see decode-written positions. In the tests the prefill stack
+  has written the keys of the golden's continuation (the tests prefill prompt + continuation), so the scan sees
+  them; in serving it would not see generated tokens: host-written keys for the decode positions, or the append's
+  key side, is needed and is said here so that nobody takes a passing test for a served step.
+Order of work: the mock (a chain with layers 0, 1, 5 full: L1 report, program-cache entries, the cb audit), the
+real path untraced at 6 layers with the host's queries from the device's x (selection against the host's cut of
+the chips' own survivors and against HF's picks), then the trace with the golden's queries, then the pool with the
+index tables (Scan(frames=...), the store's index pool).
