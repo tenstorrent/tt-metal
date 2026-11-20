@@ -50,9 +50,24 @@
   both arms run the same guard. If only an audio sha256 differs, compare the arms' `PERF|audio_trace_*`
   lines before blaming the cache.
 
+## 04:20 PST 11-20: the fix holds on device (job 764)
+- blx06 job 764 (chain702 hifi2.1.3): completed, exit 0, `complete=yes`, 32 chips, 311.7 s. Its log has
+  `[t702] audio trace guard installed`, 14 `[t702] gen` lines and `1 passed in 294.45s`.
+- chain702 went on to `lofi.1.1`; chain701 is on `cold2` (try 11). Both drivers never ended, so nothing was relaunched.
+- The staged t701 driver on blx06 matches blx04's (md5 57b2490c...) and installs the same guard file as t702.
+- Both submits now wait for the shared lock `blx06-device`, held by Quad #13447 since 04:00 PST (its job 767 is
+  queued behind sulphur's yield guard 766). Both passed the "no FastH3 job queued" check before waiting, so
+  two FastH3 jobs may sit in the broker queue at once when the lock frees. The broker still runs them one at a time.
+- chain701's result lines (`cold2: blx06 job ...`, `compare rc=`) go to `t701/chain701.results`, not
+  `t701/chain701.log`. #703's start gate greps the log, so the coordinator was told to re-point it (`ttp note`).
+
 ## Next step
-1. `cat tt-project/t702/chain702.state tt-project/t701/chain701.state`; job 764's log is
-   `/home/smarton/fasth3/data/t702/out_hifi2/hifi2.log` on blx06 (`bash tt-project/t702/blx06-sh.sh '<cmd>'`).
-   Good: `[t702] audio trace guard installed`, 14 `[t702] gen` lines, `1 passed`, `complete` in `out_hifi2/`.
-2. 764 failed: quote its last 20 log lines and first error line, find what the guard does not cover.
-3. Both done markers exist (`chain702.done`, `chain701.done`): hand off done with the job ids.
+The task waits on chain701's end: `ttp detach --check tt-project/state/runs/2731/chain701` (or 08:00 PST).
+`t704/onpass.sh` then writes the done hand-off if `chain701.results` has a `compare rc=` line.
+If it wakes the task instead:
+1. chain701 stopped with exit 41-43: read the failed job's `run.log` under `/home/smarton/fasth3/data/t701/out_<job>/`
+   on blx06 (`bash tt-project/t701/blx06-sh.sh '<cmd>'`), first error line and last 20 lines.
+2. chain701 is gone with no `chain701.done` (blx04 rebooted): relaunch it,
+   `ttp detach chain701 -- bash tt-project/t701/chain701.sh`. It adopts the jobs in `chain701.state`.
+   chain702 is #702's to relaunch.
+3. Still running at 08:00 PST: report the queue state and wait again.
