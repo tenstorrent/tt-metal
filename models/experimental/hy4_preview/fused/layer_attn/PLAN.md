@@ -742,3 +742,86 @@ form), pair_col (0.9966), 32 chips two steps (0.9972, F bit-equal), the collecti
 rung: 389.2 us for the whole full-indexer half and 273.5 for P1 + P2 alone, against 389.4 and 272.9 with the tensor
 form: the peer built by the kernel costs nothing measurable. The default stays the tensor form until the model
 piece's owner switches.
+
+## 17. The latent append on the owner chips (rung 5; plan, 2026-11-20)
+Is it on this step's critical path? YES, by the reference (reference/attention_decode.py, the module's own
+account and `new_token` / `DecodeCache.append` / `select`): the new token's row and index key go into the cache
+BEFORE the selection, the selection is over every cached key "the new token's included", and the attention reads
+the selected rows from the cache; a shared layer uses the picks the nearest full layer below made in this same
+step. So the row of position P must be readable by the owner chip's row reader in THIS step's P2, and on a
+full-indexer layer the key of position P must be in the key cache before THIS step's scan. Today the host writes
+the row before the step (test_layer.py). The append therefore belongs to P1, and P1 on a chip does not end before
+its append kernel has ended and drained its write; P2's readers start after P1 has ended on that chip, so no word
+or wait is needed between the two. What it may cost: nothing, if it is done before the chip's P1 ends anyway (the
+last X3 landing, about 125 us): the pool tiles land with Xa at about 82 us, which leaves 43 us for finishing and
+writing 8 rows (E: 15 to 25 us; stamped in the latency rung).
+
+What exists already: every chip 0..17 computes one [8, 32] tile column of the RAW latent row kv_a(x) (its "pool"
+unit; columns 0..15 are k_pass, 16..17 k_rope) and the pre hub already copies it into the sender's Xa staging
+(A_XA + 1024); the sender op that carries it, the word A_POOL and the append core (11, 0) are in the plan of
+section 5 and are not built.
+
+Stages (all in P1; `AttnLayer(append="truncate" | "nearest")`, default None = today's programs):
+1. Xa pool: one more sender op on chips 0..17: 512 B from the Xa staging to the append core of all 32 chips,
+   arena offset A_AP_RAW + 512 x column, counted in A_POOL there (18). The pre hub's ready bits get the op's bit.
+2. `attn_append_dm.cpp` (append core, data movement 0): waits (bounded) for A_POOL = 18 and takes it; lays the 18
+   [8, 32] tiles out as standard [32, 32] tiles for the compute kernel (rows 0..7 = the 8 users, rows 8..31 zero:
+   a tile's first 8 rows of faces 0 and 1 are the small tile's two halves, so this is two 256-byte copies per
+   tile); reads the layer's kv norm weight (16 tiles from a DRAM tensor, address a runtime argument: no per-layer
+   L1) and the step's cos / sin tiles from the query hub core (the host-written `rope` tensor); pushes them.
+3. `attn_append_compute.cpp` (append core, Float32 DEST), on standard tiles with the LLKs the prefill stack's own
+   kernels use: sum of squares of the 16 pass tiles per row, 1 / sqrt(mean + eps), x . that . weight -> k_pass,
+   packed to BF16; k_rope' = k_rope cos + rotate_half(k_rope) sin on the 2 rope tiles -> BF16; then the cast, call
+   for call the sequence of `per_token_cast_to_fp8`'s compute kernel (block maximum, clamp at 1e-4, / 448, up to a
+   power of two, reciprocal, multiply, pack-untilize to e4m3): 4 blocks of 4 tiles.
+   "truncate": exactly that. "nearest": before the pack, in the SFPU, half a step of the value's own binade is
+   added to its magnitude (2^(e - 4), 2^-10 below 2^-6), so the packer's truncation rounds half away from zero.
+4. `attn_append_write.cpp` (append core, data movement 1): for every user whose position this chip owns
+   ((P / 128) % 32 = chip) and whose frame is mapped: the 656-byte row [512 e4m3 | 4 Float32 scales | 64 BF16
+   RoPE values] assembled from the compute kernel's outputs and written to
+   `kv_frames::locate(table of the user, layer x slot_bytes, row(P), 704)` (fused/kv_store/kernels/kv_frames.hpp),
+   row(P) = (P / 4096) x 128 + P % 128; write barrier before the kernel ends. Every chip computes all 8 rows and
+   writes only its own (0 to 8 of them): the buffers' tile counts do not depend on the positions.
+Positions: a host-written uint32 tensor [8] per step (as the selection and the scan's step tensor), read by the
+write kernel at its start. Frame table: `kv_store.device.FrameTables` over the append core (8 rows x 128 words, 4
+KB of L1), written by the host; with today's slot-major storage it is `Geometry.contiguous(LATENT, C).identity_table
+(user)` and slot_bytes = C x 22,528, so the append writes the very bytes sparse_mla's reader reads today; with the
+frame-major pool only the table and slot_bytes change. (rows per slot must then be a multiple of 256: the tests
+use 256 or more.) sparse_mla's `sm_append.cpp` (a packed row from a tensor) is superseded by this.
+
+The row's exact bytes against the prefill writer's:
+- the roundings before the cast: x arrives BF16 (the root's norm output); the pool unit packs kv_a(x) to BF16
+  (packer: to nearest); the append packs k_pass after the kv norm to BF16 (to nearest) and k_rope after RoPE to
+  BF16. Those BF16 values are the cast's input, and they are also kept in the arena (A_AP_LAT) for the tests.
+- "truncate" must give, for those BF16 values, the bytes `per_token_cast_to_fp8(round_scale_to_power_of_two=True)`
+  + `pack_scaled_fp8_kv_cache` give: test = the BF16 values read from the arena, packed by the prefill ops on the
+  same chip, against the row read back from the storage, 656 bytes per row, bit for bit.
+- "nearest": same scales, same format; e4m3 codes may differ by one step. Host emulation on BF16 inputs: stored
+  magnitude +0.21 % on average (half away from zero; ties are 1 value in 16 with a BF16 input), against -4.11 %
+  for "truncate" and -0.10 % for ties-to-even (rms 2.7 % against 4.9 %).
+- against the reference's k_pass (float): pcc and gain reported per layer in both modes, and the half's accuracy
+  against HF with decode-written rows in each mode (the default is decided by the prefill writer's owner's answer).
+
+The index key of the 21 full-indexer layers (not built with this rung; it needs the full layer's index units in
+P1, which E's first form replaces by a host-written query): on a full layer the pool has 5 more columns (chips
+18..22: the raw key's 4 tiles and the head weights), which the same Xa op carries. The key cache holds BFP8 tiles
+(4 tiles of [32, 32] per 32-row block; a tile row is 2 face rows of 16 mantissas with one exponent each, so a row
+does not share an exponent with another row). Appending row r = packing the finished key into BFP8 tiles with
+the row at tile row r % 32, reading the row's 32-row block (4,352 B) at `locate(table, slot_bytes, row, 0)`,
+replacing 2 x 16 mantissa bytes and 2 exponent bytes per tile, writing the block back; before the chip's P1 ends,
+so that this step's scan sees position P.
+
+L1 (A): arena on the append core 2 x 9,216 B (inside the arena's 307,200); CBs on the append core about 190 KB
+(18 + 16 + 2 standard BF16 tiles in, 16 + 2 out, 4 Float32 tiles of work, the cast's small ones, 4 x 4 KB of
+e4m3 rows); the frame tables 4 KB on every core. P1's worst core today: 825,216 of 1,427,520 B with the tensors.
+Sender: P1 has 3 to 4 ops per chip today, 4 to 5 with this one (16 allowed); its argument table changes, so the
+parse-only rung comes first.
+Rungs (mock first; each first board run alone, 15 s, a note before): parse-only on the pair; solo (root alone, the
+17 absent chips' pool tiles written into the append core's landing by the host: the full program on one chip with
+host-written partners) with the bit-equality test in "truncate" and the same rows in "nearest"; pair_row; pair_col;
+32 chips one step, then two; then test_layer.py with the append instead of the host's row (accuracy, both modes)
+and the stamped P1 for its time.
+For the record (lead, 2026-11-20): after the append, the pass-time study's items 5, 7 and 8 are this piece's (P1's
+candidates and q_a on 4 cores; row-major query landing with early row read; X4 on two sender processors: item 8
+needs the lead's go before any second fabric-opening core). The frame-table patch for sm_reader.cpp and
+scan_reader.cpp goes behind a switch, default off; sparse_mla's Float32 merges last.
