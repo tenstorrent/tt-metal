@@ -2287,12 +2287,139 @@ BIT-EQUALITY, where it holds and where it cannot be asked. With `AttnLayer(fixed
 replay A / the run before" in both tests is now equality of every bit of the streams after the last layer, the
 logits and the ids, per row (`same_rows`); HY4_POOL_MIN_PCC is left only for a row against its GOLDEN. It holds:
 between the untraced eager step and the traced replay; between replays, single or back to back; across a prefill
-pass and the restore; for a row whose OWN cache rows another prefill made again in other frames (test_coexist's
-pool form is not rerun here; test_pool's rows are never re-made); and for a row that kept its conversation while
+pass and the restore; and for a row that kept its conversation while
 ANOTHER row of the pass changed its own (other picks, another expert union in every MoE layer: the hub's union is in
 ascending expert order and a row's weights are zero on the slots it did not pick, so the row's sums do not see the
-others). It cannot be asked of the row that takes a new conversation. So a row's result does not depend on what
+others). It cannot be asked of the row that takes a new conversation. NOT MEASURED: a row whose own cache rows another
+prefill made again in other frames (test_coexist's pool form, HY4_COEXIST_POOL=1, section 33: the test logs that row
+and asserts its token only; not rerun with the fused ends). So a row's result does not depend on what
 shares its pass (6 layers, this mix; section 51 asks it again at 78 layers).
 A host-side failure on the way (mk11_poolf_s1, 62 s): KeyError in the Chain's storage sizing for a prompt that is not
 in its step table (2,073), before any fused program but the sanity one. The mock regression had run test_pool with
 the default prompt. Rule: the mock run before a board job uses the board job's own environment, whole.
+
+## 51. The mixed-golden step: 8 rows from different goldens at 78 layers (2026-11-20 15:02 to 15:13 UTC; tests/test_chain.py Chain(mix=), tests/test_ends_fused.py test_step; logs mk11_mix_L6, mk11_mix_L78; health 80, 81 clean)
+
+`Chain(mix=[(prompt, step)] x 8)` / HY4_CHAIN_MIX="31:0,31:1,...": `set_batch` takes each row's cache rows,
+selection, token and position from ITS golden (`Chain.rows`: golden, step, striping block per row; `gold`, `gold_top`,
+`tokens`, `gold_unions` read per row; `g` and `N` are None in a mixed Chain so that an unconverted reader fails).
+The storage is sized for the longest row; a row keeps the striping of its own golden's runs (1 position a chip and
+turn below 512 tokens, 4 above), so with the mix chosen here ROW u IS THE ROW THAT STEP HAS IN ITS OWN GOLDEN'S RUN:
+the same user slot, positions, cache rows, selection (the golden's picks per full layer wherever any row's context is
+above the top-k: one table set for all 8 rows, 21 tables at 78 layers) and token. Only data changed: no note.
+The mix: 31:0, 31:1, 1022:2, 1022:3, 1000:4, 1000:5, 3000:0, 3000:1 (positions 30, 31, 1,023, 1,024, 1,003, 1,004,
+2,999, 3,000; 31 to 2,048 cached rows read a row). THE FOUR GOLDENS ARE THREE TEXTS: P1000's prompt is the first
+1,000 tokens of P3000's (P31 and P1022 are two other texts), and each golden gives two CONSECUTIVE positions.
+THE STEP IN THE FORM OF RECORD (trace of whole steps with the fused ends, fixed order, ONE step per trace as every
+T6 golden's run, 3 x 20 replays back to back, 8 rows, corrected reference, latent_scale 1.0430; mk11_mix_L78):
+| | the mixed step | for comparison (section 49) |
+|---|---|---|
+| mean expert union per MoE layer, the device's own picks (min .. max) | 48.55 (36 .. 56); the goldens' own picks on the host: 48.53 (37 .. 56) | P31 37.71, P1022 34.45, P1000 32.82, P3000 33.52; host arithmetic for 8 rows of three texts 53.2 |
+| ms per step (the three rounds) | 46.165 (46.185, 46.165, 46.202) | 44.351, 43.883, 43.568, 43.691 |
+| tokens/s, 8 rows | 173.3 | 180.4 to 183.6 |
+| HEAD inside the step | 157 us | 157 to 194 us |
+| tokens = each row's golden's | 8 of 8 (device ids = the first maximum of the device's logits = the host tail's on the device's streams) | 8 of 8 each |
+The union is 48.5 and not 53 because the rows are four PAIRS of consecutive positions and two of the pairs share a
+text; eight rows of eight conversations stay unmeasured (no fourth and later corrected text exists at 78 layers).
+The time follows the union at the slope the four goldens gave: against P31, + 1.814 ms for + 10.84 of mean union =
+0.167 ms per unit = 2.17 us per expert and layer (77 MoE layers; section 49: 0.16). Carried to a union of 53: 46.9 ms,
+170.6 tokens/s; to 56: 47.4 ms (E, by that slope).
+PER ROW, next to the same row's figures in its own golden's run (mk11_fends_fo_L78_P31 / _P1022 / _P1000 / _P3000,
+"ONE trace step 1 per row"; the figures as logged, 5 digits):
+| row | 0 (31:0) | 1 (31:1) | 2 (1022:2) | 3 (1022:3) | 4 (1000:4) | 5 (1000:5) | 6 (3000:0) | 7 (3000:1) |
+|---|---|---|---|---|---|---|---|---|
+| streams pcc vs its golden, mixed | 0.85302 | 0.95261 | 0.97922 | 0.99901 | 0.98962 | 0.98768 | 0.99047 | 0.99027 |
+| the same row in its own golden's run | 0.85302 | 0.95261 | 0.97922 | 0.99901 | 0.98962 | 0.98768 | 0.99047 | 0.99027 |
+| logits pcc vs its golden, mixed | 0.82129 | 0.91518 | 0.97785 | 0.98164 | 0.98986 | 0.98765 | 0.99586 | 0.99345 |
+| the same row in its own golden's run | 0.82129 | 0.91518 | 0.97785 | 0.98164 | 0.98986 | 0.98765 | 0.99586 | 0.99345 |
+| token = the golden's (its margin in logits) | yes (1.658) | yes (7.54) | yes (2.255) | yes (1.467) | yes (11.908) | yes (12.56) | yes (14.56) | yes (12.132) |
+Every figure is the own-golden run's to the last printed digit: a row's accuracy is its own, whatever shares the
+pass. (Row 0 is the P31 step-0 row of section 38: the routed experts' BFP4 term.) Over all 8 rows: streams 0.989563,
+device logits vs the goldens 0.960607, vs the reference tail on the step's own streams 0.999997 (max abs 0.044); 20
+single replays: 0 steps off, 0 replays with any bit different from the first; both canaries clean.
+DOES A ROW'S RESULT DEPEND ON THE OTHER ROWS OF ITS PASS? (the lead's question; HY4_CHAIN_MIX2, in the same process:
+a second mix 31:0, 31:1, 1022:2, 1022:3, 3000:4, 3000:5, 1000:0, 1000:1 keeps rows 0..3 and gives rows 4..7 other
+conversations; its untraced step against the first mix's traced replay.) NO, at 78 layers on the corrected
+reference: rows 0, 1, 2, 3 are equal in EVERY BIT of the streams after the last layer, the logits and the id, while
+the expert union differs in 69 of the 77 MoE layers (mean 49.52 against 48.55); the second mix's tokens 8 of 8. At
+6 layers the same (mk11_mix_L6: 4 of 5 unions differ; rows 0..3 bit-equal; 3.575 ms per step at a union of 49.8),
+and section 50's four rebindings on the pool mix (28 of 28 row checks). With fixed order, serving can promise a
+conversation the same tokens whatever shares its pass, as far as these runs reach: 8 rows, greedy, rows that are
+ALL live (an idle row has never run: section 41), one row a conversation.
+
+## 52. State at the pause (2026-11-20 15:20 UTC; the project owner paused the work)
+
+Nothing of this piece is running, on the board or on the host. Last board job mk11_mix_L78 (passed), health pairs 75
+to 81 clean; the next pair is 82. No timeout in this stretch.
+DONE since section 49, in the lead's order: item 1, the coexistence form on the fused ends (section 50: one round,
+five rounds, the pool mix in both stages; bit-equality in place of every "against the run before" tolerance); item
+2, the mixed-golden step at 78 layers (section 51).
+NOT STARTED ON THE DEVICE OR IN CODE: item 3, the full-indexer layers in the chain. What the reading of the pieces
+gave (fused/layer_attn PLAN 20 to 23, program.py, tests/test_full.py, test_full_golden.py, test_idx_query.py
+test_sets; fused/indexer_scan; fused/merges topk_merge.py), as the plan to build from; NOTHING of it is written:
+- ONE AttnLayer cannot hold both kinds: `set_weights` asserts `lw.full == self.full`, and P1 of a full layer has
+  other units and kernels (the index units, the key core (11, 1), the idx cores (11, 2..5)). The Stack needs a
+  SECOND program set for the full layers on the first one's arena: `AttnLayer(full=True, append="truncate",
+  index_query=True, host=st.a, ...)` (the form 19.11 built for 8 rows on a 16-row layer; `host=` asserts 8 rows
+  and takes the host's arena, words, site, y, xn, F and streams; the set owns its transport's words, its rope
+  tiles, its groups' go words and, with the append, its own positions / cos-sin / frame-table tensors and the key
+  store's frame tables). A full set hosted by a shared 8-row set has not been built by anyone: mock first.
+  `self.full` is read only in P1's code (program.py 892, 979, 1047); P2 is the same program for both kinds, but
+  the owner's tests run a full layer's P2 from the full AttnLayer and the Stack should too.
+- The append is then on in EVERY layer (`Stack(attn_kwargs=dict(append="truncate"))`: a full layer's P1 writes the
+  latent row and the index key of the step's own position; a shared layer's must write its row too), and the
+  storage is in the MODEL's striping (128 positions a chip and turn; latent slots of 256 stripe rows; a key store
+  of [users x F, 1, 4,096, 128] BFP8 a chip, F = the full layers, slot = user x F + rank), not test_chain's
+  (BLOCK 1 / 4, no append): a builder of its own over the golden's cache as tests/test_full_golden.py GoldenCase
+  makes it for one layer (the own position's row zero in both stores before the step; later positions present and
+  not to be seen), for all N layers.
+- Stack: `LayerState` gains its AttnLayer (`a` or the full set) and the full layer's rank; `_use`, `layer_programs`,
+  `_p2_chip` (the canary), `cb_audit`, `l1_report`, `status`, `reset` take the state's AttnLayer; per full layer the
+  programs are P1 | scan (`scan.io_tensors()`, `scan.descriptor(slots=[u x F + rank])`, or `rank=` with frame
+  tables) | merge (`TopkMergeHub(coords, users=8, bits=(6, 5, 5), survivors=scan.out, cuts=cut.cuts)`) | cut
+  (`Cut(scan)`) | P2 | MLP: 3 N + 3 F + 2 programs with the fused ends (29 at 6 layers, 299 at 78). The selection of
+  EVERY layer is `cut.table` (a shared layer reads the table the full layer before it left). The full set can take
+  the first set's SparseMla (`af.sm, af.q, af.out = a.sm, a.q, a.out` before `af.set_cache(cfg, kv, cut.table, 0)`:
+  set_cache makes a new one only when the config differs), so that there is one set of 6 global semaphores.
+- Per pass from the host, AFTER a restore and before the trace: `set_positions` and `set_rope` on BOTH sets (each has
+  its own tensors), `scan.set_contexts([p + 1 ...])` (DRAM; it rewrites the whole step pages from the host's copy,
+  so never between P1 and the scan). Nothing else: no selection, no query.
+- L1, to be measured on the mock (Stack.l1_report, and per program the worst core's buffers as test_full.py cb_peak
+  does): persistent beside today's 412,928 B a core (435,072 in the pool form, the stack's and the engine's 13,952
+  in it): the scan's selector tiles `sel_l1` 65,536 B on its 64 scan cores and its frame tables when on, the merge
+  site's landing (bits (6, 5, 5): 74 to 84 KB), ctrl, staging and state, the full set's own words / rope / frame
+  tables. Their unit had 561,408 B persistent and P2's largest buffer set 729,792 B: about 130 KB would be left of
+  1,427,520 before the ends' and the prefill stack's share; the owner's own figure for P1 of a full layer with
+  everything is 751,488 B on the worst core beside one scan.
+- The registry and the restore: every tensor above is made by modules under fused/ after the Stack exists, so
+  hostwrites registers it. Expected, to be read off the mock: `sel_l1` host-written zeros and kernel-written
+  multipliers = a ZEROED tensor of 4.19 MB a chip in the restore plan (64 cores x 65,536 B: a RISC zero loop of
+  16,384 words a core, about 0.2 ms by the 13 ns a word of RULES.md, where the restore takes 30 us today: to be
+  measured, and if it matters the selectors "dram" form or a scratch declaration with the diagonal's ranges);
+  the merge site's ctrl / state (counters and round parity that kernels carry from launch to launch, host-written
+  zeros: a restore to zero on all chips at once is what `TopkMerge.reset()` does; to be confirmed that zero is a
+  consistent state between two launches); the key store's and the scan's frame tables as STORED tensors (they must
+  reach `set_frame_tables` with the latent ones: one call for a binding); `Scan.qt`, `Scan.step`, `Cut.table`,
+  `Cut.cuts`, `Scan.out` are DRAM (inside the reserve; `qt` and the multipliers are written by P1 every step).
+- Board order (the lead's): after the mock and a note: 6 layers on the corrected P3000 golden untraced, the
+  device's selection against the golden's picks per full layer (0, 1, 5: read each cut's tables between programs;
+  the owner's one-layer figures: 2,029 to 2,043 of 2,048 shared, the differences near-ties) and the tokens; then as
+  a trace; then 78 layers. Never run on the board in this composition: a full program set on a shared set's arena
+  (`host=`), full and shared layers alternating in one step, the scan / merge / cut between the fused step's
+  programs, the append in every layer of a golden-built store, one Scan with a descriptor per layer in a chain.
+OPEN after item 3 (item 4): the idle decode row (never run; serving has idle rows in every pass; for the full set
+positions 0xFFFFFFFF and context 0 are its idle row by the owner's section 23); the host cost of a rebinding (215 to
+220 ms: the restore image rebuilt whole, three selection tables in Python: cut to the changed pages; the tables go
+away with the scan; `fused/sparse_mla/layout.py selection_table_frames` replaces test_pool's own writer when it
+lands in dev with the attention half's rung (c)); the LM head's stream (136 us a chip against 104 to 122 planned;
+HEAD 157 us inside the step). Smaller: test_coexist's pool form (HY4_COEXIST_POOL=1, section 33) has not been rerun
+with the fused ends (on the mock its pool branches do not execute); a 16-row model step is not this piece's
+to start (the lead).
+FILES of this stretch: tests/test_coexist.py (`FusedEnds`, `same_rows`, form "fused"; HY4_COEXIST_SINGLES),
+tests/test_pool.py (the fused ends; `violations`, HY4_POOL_STRICT_OTHERS), tests/test_chain.py (`Chain(mix=)`,
+`block_of`, `parse_mix`, `row_goldens`, `gold_top`, `tokens`, `gold_unions`), tests/test_ends_fused.py (test_step on
+the Chain's accessors; HY4_CHAIN_MIX2). Helper: /mnt/data/zni/hy4/kernel/mk11_scripts/mk11_health.sh <n> (the pair;
+b only if a passed). Jobs through mk11_step_chain.sh take HY4_KTREE=wt-model from the script.
+Rules of this stretch: the mock run before a board job uses the board job's whole environment (section 50); a
+check that only runs off the mock (everything behind `if is_mock(): return`) is first run at the smallest depth
+(mk11_mix_L6 before mk11_mix_L78), not at 78 layers.
