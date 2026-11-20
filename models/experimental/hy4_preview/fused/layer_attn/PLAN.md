@@ -1404,3 +1404,41 @@ streams; it owns its transport's words and its groups' go words. `tests/test_p2.
 | worst core, 16-row P2 | 772,800 + 597,696 = 1,370,496 of 1,427,520 (57,024 free) |
 | worst core, 8-row P2 / 8-row P1 on the shared layout | 1,327,488 / 861,504 |
 Not run on the board: the proven 8-row programs with every arena offset changed (the kernels are the same text).
+
+### 19.12 The two sub-passes' merge chains interleaved on one merge core (ESTIMATE ONLY, 2026-11-20; nothing built)
+The question (lead): instead of 16 merge cores, can a merge core take the second sub-pass's local partial and column
+partials as they arrive and interleave the two chains' merges, so that the second chain is not queued behind the
+first chain's waits?
+**The DEST budget is not what limits it.** The running partial of a chain does not live in DEST between merges:
+every merge (`sdpa_tail`) takes the running partial from a circular buffer, the arriving one from another, and packs
+the result into a third (4 blocks of 4 O tiles through a Float32 DEST, then the max / sum tile); DEST is empty
+between two merges. A second chain therefore needs no second accumulator in DEST, only its own set of buffers: own
+partial, the two alternating results, the column result (cb_send), the final ctx: 5 buffers of 16 or 17 tiles =
+about 43 KB (51 KB with a sink peer of its own), on a core whose buffers are 69 KB today beside 598 KB of tensors
+(1,427 KB of L1): no L1 question.
+**What has to change is who decides the order.** A compute kernel can only wait; it cannot look at two buffers and
+take whichever has a tile. So the data-movement kernel becomes the scheduler: it already sees every arrival bit of
+both sub-passes; it delivers the next partial of WHICHEVER chain has one ready into the one input buffer and puts
+one control word per delivery (chain, stage) into the control buffer that today carries the chain count; the merge
+kernel reads a control word (its only wait besides the partial itself), runs that merge on that chain's running
+partial and keeps two small states (where the chain's running partial is, how many merges it has had). One producer
+and one consumer per buffer as now. `attn_merge16_dm.cpp` turns from a sequence into a polled state machine over
+two chains (local partial, column partials, the column result to row staging p once its pages are there, row
+partials, sink, ctx rows), about the size of the present file; the merge kernel changes by a few tens of lines. The
+host check grows by the scheduler's fairness and by "every control word has its partial".
+**What it would save, from the stamps of 19.10** (medians, 16 live rows; estimates, not measurements):
+- today the second chain takes its local partial at 127 us, finishes its column stage 8 us later (7 merges with
+  everything landed: 1.2 us a merge), its row stage at 160, ctx at 164; the first chain's ctx is at about 96 (the
+  8-row timeline; not stamped at 16 rows). The second chain's 11 merges are about 13 us of work; 22 merges in the
+  first chain's 70 us window do not make the merge core the bound.
+- interleaved, the second sub-pass ends when ITS partials arrive, which is bounded by the attention's queue (16 rows
+  38.9 us against 26.2 for 8: + 13 us) and by the sender serving sub-pass 1's column ops after sub-pass 0's (487 KB
+  at the 33 KB/us measured for one sender: + 15 us; the row op + 4 us): its ctx about 15 to 20 us after the first
+  chain's instead of 68. P2 with 16 live rows about 150 to 158 us instead of 202.6 (9.4 to 9.9 us a row).
+- "the first row of the second sub-pass" (25.4 us today, 140.0 -> 165.4): with one row the second chain's partials
+  are 8.7 KB per op behind sub-pass 0's payloads (about 2 us of sender time over the 7 column ops), so that row
+  would cost about 5 us (3 to 8) instead of 25.4.
+- against 16 merge cores: the same overlap, without 8 more cores and their landings; the sender's serial bytes
+  bound both variants alike.
+Not known and to be stamped before building: when the first chain ends at 16 rows, when the attention's queue hands
+over each sub-pass's final partials, when each hand-over is served (three stamps in kernels that exist).
