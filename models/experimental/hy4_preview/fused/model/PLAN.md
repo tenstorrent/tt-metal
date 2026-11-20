@@ -1389,3 +1389,23 @@ drift) and 0.61 and 0.77 for step 0, whose output therefore keeps the accumulate
 builds step 0 differently (every row reads the golden's cache rows up to and including its own position; no append
 in these runs; the row of position 30 comes from the reference's prefill pass, the others' from its cached steps).
 Whether the drift that reaches the logits there is the formats' or ours: the host controls on this dump (below).
+
+The clean P1000 at 78 layers (mk11_b78_P1000, 2026-11-20 08:06 UTC; every status empty, canary clean). The
+reference: the prompt ends "...Heaps are also very useful in big disk" and its continuation is the file's own
+" sorts.  You most probably" (6 tokens), each at top-1 probability 1.000 and 11.7 to 12.6 logits above the
+runner-up. The device: greedy token = the reference's on 8 of 8 rows (6 of 6 steps), top 5 on 8 of 8; logits pcc
+0.98995 (row min 0.98140); picks shared 93.3 %.
+| per block of 6 layers | |
+|---|---|
+| attn_out pcc, min | 0.9984 0.9984 0.9979 0.9967 0.9970 0.9964 0.9965 0.9964 0.9969 0.9907 0.9881 0.9881 0.9930 |
+| attn_out gain, mean | 0.988 0.992 0.989 0.990 0.985 0.986 0.988 0.987 0.990 0.982 0.985 0.987 0.985 |
+| mlp_out pcc, min | 0.9891 0.9785 0.9713 0.9691 0.9669 0.9707 0.9660 0.9741 0.9630 0.9414 0.9438 0.9493 0.9517 |
+| streams pcc after layers 5, 11, .., 77 | 0.9978 0.9971 0.9968 0.9966 0.9948 0.9947 0.9960 0.9962 0.9946 0.9890 0.9846 0.9863 0.9884 |
+| streams gain after layers 5, 11, .., 77 | 0.991 0.990 0.989 0.989 0.985 0.976 0.980 0.985 0.984 0.977 0.975 0.979 0.984 |
+On this context the streams never fall below pcc 0.9846 and the experts' outputs stay at 0.94 or better at every
+depth (P1022: streams 0.913 at layer 71, experts 0.63 at their worst layer; P31's worst row 0.83): where the model
+is sure of the text the deep layers do not amplify the format losses; where it is not (a made-up continuation, the
+first step after the chat template) they do. Three contexts at 78 layers, tokens against the reference: P1022 8 of
+8 rows (6 of 6 steps), P31 29 of 32, the clean P1000 8 of 8 (6 of 6).
+Host control, P1022 at 78 layers, exact weights (mk11_ctl78_P1022): on the golden's rows logits 0.99196 (row min
+0.96701), on the stored rows 0.99619 (0.99359), both 8 of 8 tokens; the device 0.98393.
