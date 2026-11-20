@@ -352,6 +352,7 @@ pcc 0.99990 to 0.999997: the FP8 pack's rounding, or the softmax's sensitivity w
 2 to 3 % low at "recommended". The ttnn form's recorded |gain - 1| of attn_out is 0.008 to 0.019
 (tests/test_decoder_layer.py). The stored rows and the selection are the
 host's in this test (the append kernel is not built; the selection is every cached position).
+(Both since explained: the 2 % is the merge chain, table below; the 4 % is the pack's truncation, section 12a.)
 
 The attention half as ONE trace, P1 then P2, 32 chips, 8 rows (tests/test_layer.py test_latency, log
 mk8a_layer_latency; "recommended" projections, random weights and rows, every user's 2048 picks spread at random
@@ -382,6 +383,71 @@ and X5 starts when the last partial is in (118 against a median of 101).
 A run of the stamped build with a measurement kernel that took P2's arrival counts left status words on 31 chips
 and every kernel still ended (same log): the bounded-wait path with garbage through attention and the merges ends
 the program.
+
+## 12a. Why attention over the stored rows is 4 to 5 % below attention over the unquantised rows (host, 2026-11-20)
+Host only, the reference's arithmetic in float64, layers 0 to 5 of the checkpoint on the golden prompt, 8 users at
+positions 120 to 127 (121 to 128 rows each), 64 heads: `tests/host_fp8_rows.py`, log mk8a_fp8_decompose. The pack is
+emulated in torch: BF16 input (as test_layer.py feeds the cast), 4 power-of-two scales per row
+(2^ceil(log2(max(|block|, 1e-4) / 448))), e4m3 with the mantissa TRUNCATED toward zero (what the cast's own
+description says its packer does), the RoPE part in BF16. The emulation reproduces what test_layer.py measured on the
+device's stored rows to four digits on every layer (ctx gain 0.9584 / 0.9561 / 0.9587 / 0.9524 / 0.9470 / 0.9548;
+row gain 0.9998 / 0.9998 / 1.0000 / 0.9987 / 0.9965 / 0.9999), so the numbers below are the device's rows'.
+
+**Answer: the packer's truncation, through the VALUES.** Every stored latent value is the exact one with its
+magnitude cut down to 3 mantissa bits: mean of (|stored| - |exact|) / |exact| is -4.1 % on every layer (rms 4.9 %,
+97 % of the elements are smaller in magnitude, none is larger by more than 0.35 %, which is the BF16 input). ctx is
+a convex combination of exactly these 512 values per row (the RoPE part is not a value), so it is 4.1 % short
+whatever the weights are. A pack that rounds to nearest has mean -0.1 %, rms 2.7 %, and a ctx gain of 0.998 to
+0.999. The row comparison did not show it because the 512 FP8 values hold 0.1 to 8.5 % of a row's energy and the 64
+RoPE values (BF16, unbiased) the rest: whole-row gain = 1 - 0.041 x that share.
+
+| layer | FP8 part: gain, mean magnitude error | its share of the row's energy | exact scores, stored values | stored scores, exact values | both (= device-measured) | nearest-rounding pack, both |
+|---|---|---|---|---|---|---|
+| 0 | 0.9589, -4.12 % | 0.67 % | 0.9582 | 1.0001 | 0.9584 | 0.9993 |
+| 1 | 0.9590, -4.11 % | 0.28 % | 0.9589 | 0.9971 | 0.9561 | 0.9992 |
+| 2 | 0.9587, -4.13 % | 0.13 % | 0.9587 | 1.0000 | 0.9587 | 0.9988 |
+| 3 | 0.9591, -4.11 % | 3.27 % | 0.9590 | 0.9932 | 0.9524 | 0.9987 |
+| 4 | 0.9588, -4.12 % | 8.53 % | 0.9588 | 0.9877 | 0.9470 | 0.9976 |
+| 5 | 0.9587, -4.11 % | 0.17 % | 0.9587 | 0.9959 | 0.9548 | 0.9993 |
+(ctx gain against ctx of the unquantised rows, pooled over users, heads and the 512 columns.)
+
+1. Values. "Exact scores, stored values" is 0.957 to 0.963 on EVERY head of every layer and 0.9578 to 0.9595 on
+   every user: a scalar, as measured. It is the whole of the deficit on layers 0 and 2 and 4.1 of the 4.4 to 5.3 %
+   on the others.
+2. Scores (the rest: 0 to -1.2 %). The same truncation multiplies the content part of every logit by 0.959 (gain of
+   the stored FP8 part of the logits against the exact one, every layer); that part has a std of 0.27 to 0.91 logit
+   units against 1.3 to 5.3 for the RoPE part, so the logit error is small: mean -0.004 to +0.005, rms 0.014 to
+   0.041, largest 0.08 to 0.45. Its effect is not a scalar: per head the "stored scores, exact values" gain is
+   1.000 +- 0.0005 on layer 2, 0.96 to 1.03 on layers 0, 1, 5, and 0.78 to 1.01 / 0.69 to 1.05 on layers 3 / 4
+   (median head 0.995 / 0.985). Swapping the two parts of the rows separately: FP8 part stored with RoPE exact gives
+   the same numbers as both stored (0.9934 / 0.9881 on layers 3 / 4); FP8 part exact with the RoPE part in BF16 gives
+   0.9996 to 1.0006 (logit error rms 0.003 to 0.012, no sign).
+3. The sink. Its mean share of the softmax mass moves by at most 0.003 (0.1996 -> 0.1993, 0.4082 -> 0.4090,
+   0.0204 -> 0.0203, 0.5136 -> 0.5152, 0.5737 -> 0.5766, 0.5793 -> 0.5803; largest change in one head 0.011 to
+   0.036). The rows' unnormalised mass against the sink (geometric mean over heads and users; range): x1.002
+   (0.92 to 1.11), x0.992 (0.95 to 1.04), x0.998 (0.94 to 1.02), x0.982 (0.73 to 1.03), x0.951 (0.66 to 1.10),
+   x0.994 (0.96 to 1.02). This is the score term of item 2 on layers 3 and 4, not the scalar: layer 2 has a sink
+   share of 0.02 and the full 4.1 %.
+4. The scales are applied as the writer means: block maximum / scale lies between 225 and 448 (448 is the format's
+   largest value) in every block, nothing saturates, 0.003 % of the values become zero and 0.006 to 0.04 % are
+   subnormal codes. From an FP32 input the same pack would be 0.25 % lower still (gain 0.9566, mean -4.37 %: a BF16
+   input has only 4 bits below the kept ones).
+5. Number of rows. The value term does not depend on it: 0.957 to 0.960 with the last 4, 16, 64 or all rows of the
+   golden prompt, and with 513 and 2049 rows of random pre-normed inputs, on every layer. The score term does not
+   depend on it on the golden prompt (layer 4: 0.9857 / 0.9841 / 0.9859 / 0.9877 for 4 / 16 / 64 / all rows; layer
+   3: 0.9938 / 0.9927 / 0.9923 / 0.9932). With 2049 rows of RANDOM inputs it is 0.9985 to 0.9996 on layers 0, 1, 2,
+   5 and 0.952 / 0.922 on layers 3 / 4 (total 0.912 / 0.883; a nearest-rounding pack: 0.997 / 0.999), so on a layer
+   whose ctx is a contrast between many rows by content logits the truncation can cost several % more through the
+   scores. Random inputs are not a real context; no golden longer than 128 positions exists here, so the score term
+   at a real top-2048 is not measured. The 4.1 % holds there.
+
+The prefill stack's own attention must show the same deficit wherever it reads this storage: the bias is in the
+stored bytes (the numbers above come from the stack's own host decode of them, `reconstruct_scaled_fp8_kv_cache`),
+the decode is exact, and its sparse path takes its rows from the same `kvpe_cache.storage`. Against HF that is ctx,
+and so the attention's output, 4.1 % low on every layer plus the score term; a measurement of that stack that does
+not show it is not reading the SCALED_FP8 storage. The remedy is on the writing side only (round to nearest in
+`per_token_cast_to_fp8`'s pack; no change of format, scales or reader) and is the same choice for the append of
+rung 5, which as planned reproduces the prefill pack. Nothing was changed on this account.
 
 ## 13. Cost per additional row, and what limits rows per pass (E, from the pieces' numbers)
 | stage | 8 rows (E / piece) | per additional row | what holds 8 |
