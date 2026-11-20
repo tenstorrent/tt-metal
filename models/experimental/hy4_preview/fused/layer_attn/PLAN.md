@@ -868,6 +868,38 @@ of 6 bit-equal to the prefill stack's pack of the same BF16 rows; "nearest" the 
 bytes, every e4m3 value within half a step of the BF16 value, mean magnitude error +0.30 %; in both no other byte of
 the 32 stores changed, words at rest.
 
+The half with decode-written rows (tests/test_layer.py, layers 0 to 5 of the checkpoint on the golden prompt, 32
+chips, "recommended" projections; the new token's row of each of the 8 users written by P1's append and read by the
+same step's P2; the other 120 to 127 rows per user are the host's, through the prefill pack; logs
+mk8a_layer_acc_host, mk8a_layer_acc_truncate, mk8a_layer_acc_nearest):
+| | new rows written by the host (as before) | append "truncate" | append "nearest" |
+|---|---|---|---|
+| the 8 new rows before the cast (BF16) against the reference's latent | - | pcc 0.999997, k_pass gain 0.9992 to 0.9994, k_rope gain 1.0000 to 1.0004 | the same |
+| the 8 new rows as stored, k_pass against the reference | (prefill pack: gain 0.959) | pcc 0.99960 to 0.99962, gain 0.9567 to 0.9593 | pcc 0.99963 to 0.99964, gain 1.0008 to 1.0022 |
+| F against HF's attn_out, pcc | 0.99880 to 0.99992 | 0.99887 to 0.99992 | 0.99878 to 0.99991 |
+| F against HF's attn_out, gain | 0.9471 to 0.9546 | 0.9467 to 0.9546 | 0.9510 to 0.9570 |
+So the append reproduces the host's rows ("truncate": the half is unchanged to the fourth digit) and "nearest"
+removes the cut's bias from the rows it writes (stored k_pass gain 1.001 to 1.002 instead of 0.957 to 0.959); with
+one decode-written row among about 125 the half's gain against HF moves by +0.1 to +0.4 %. A whole context of
+"nearest" rows needs the prefill writer to round the same way (or decode to have written every row).
+
+What the append costs (tests/test_append.py test_latency, 32 chips, log mk8a_append_latency): P1 alone as a trace,
+8 per trace: 120.1 us without the append, 126.5 us with it (148.4 and 156.1 as traces of their own). Stamps of the
+build with the append, us after x arrived on the chip, min / median / max over the 32 chips:
+| | us |
+|---|---|
+| pool tiles arrived on the append core | 33.8 / 37.0 / 40.9 |
+| tiles laid out and handed to the compute kernel | 37.9 / 41.3 / 45.3 |
+| rows written (the write drained) | 65.3 / 68.3 / 75.5 |
+| the chip's X3 handed over | 59.2 / 63.9 / 71.4 |
+| the chip's last X3 landing (where P1 ended without the append) | 75.7 / 80.1 / 82.7 |
+| rows written, relative to the last X3 landing | -15.8 / -11.3 / -8.6 |
+The append core needs 31 us after its tiles arrive (4 to lay them out, 27 for the norm, the rotation, the cast and
+the write) and is done 9 to 16 us BEFORE the chip's last X3 landing on every chip: it is not on P1's critical path.
+The 6.4 us it adds to the traced P1 are therefore not its arithmetic but what the bigger program costs at launch
+(3 more kernels, 20 more buffers and a frame-table buffer on one more core) and one more sender op per pool chip;
+what of that remains in the P1 + P2 trace of the layer is not measured yet.
+
 If the truncating cast's bias is undone by ONE scalar at read instead (lead, 2026-11-20; a host control is running
 in the model piece): c = 1 / 0.959 on the FP8 part of every stored row. In this half the stored k_pass is read in
 exactly two places, both inside sparse_mla's attention and both linear in it:
