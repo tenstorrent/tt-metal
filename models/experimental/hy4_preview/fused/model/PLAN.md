@@ -1075,3 +1075,26 @@ after a prefill pass: their values survived (they lie above everything the stack
 So the traced form WITH the ends stands at 6 layers when the rule is kept in full, and C's stall came from breaking
 it (the ends compiled after the prefill capture and / or our capture's temporaries outside the reserve: E-B removed
 both; which of the two it was is not separated, and need not be while the rule is asserted).
+
+## 29. The restore as a program (kernels/restore.cpp, restore.py; tests/test_restore.py, tests/test_coexist.py)
+
+One data-movement kernel on every core that holds any of the fused step's L1 state (120 cores a chip): it zeroes
+the tensors and ranges that are zero at rest, stores the global semaphores' initial values, and reads every buffer
+with contents from a copy of it in this chip's DRAM (the restore image, 256-byte pages, made from the registry's
+host tensors). What it writes is hostwrites.plan(), nothing chosen by hand: at 6 layers 21 tensors or ranges zeroed
+(581,696 B per chip), 6 tensors stored (33,280 B per chip: the four MoE sync-word tensors, the dense slots, the
+last host-written bias), 6 semaphores; at most 42 runtime arguments on a core. No circular buffer, no semaphore
+wait, no fabric, no NoC write to another core.
+| rung (2026-11-20, 05:36 to 05:47 UTC) | result |
+|---|---|
+| one chip (mk11_restore_solo; health 23a/b) | random bytes from the host into all 24 registered tensors; after ONE launch 0 not at rest (read-back); the arena zero in its three status ranges and still the random bytes elsewhere; the other chips untouched |
+| 32 chips (mk11_restore_all; health 24a/b) | 800 of 800 tensor-chip pairs differ after the random bytes, 0 after one launch; the arena's data ranges untouched; a launch from the host costs 10.7 ms (dispatch of 32 chips) |
+| the traced form "ends_first" with the program as the ONLY restore (mk11_coexist_rp; health 25a/b) | made, launched once and captured as a trace of its own inside the reserve (the check of section 24 empty); after a prefill pass: one replay of it, no host write, no semaphore reset from the host; read-back all equal (the arena in its ranges); the decode replay after it: tokens 8 of 8 = replay A = HF, logits pcc 0.999745 against A, status empty |
+Cost where it is used: as a trace of its own 29 us per replay back to back; enqueued between a prefill replay and
+a decode replay it adds 17 us ([restore replay + decode replay] 4.703 ms against the decode replay alone 4.686 ms,
+6 layers with the ends); launched untraced from the host 15.4 ms; the host's Stack.restore() 25 to 36 ms. So the
+restore is one trace replay after every prefill pass (or the first command of the decode trace, at 17 us a step,
+if a step may not depend on the caller remembering it: not done, it would zero the canary's counters every step).
+A registered tensor that kernels keep up to date across steps is not this program's (Restore(hooks=...)): none in
+the forms built so far; the frame tables are written by the store from the host and only read by kernels, so their
+last host-written contents are their contents at rest (to be confirmed by the registry's listing with the append).

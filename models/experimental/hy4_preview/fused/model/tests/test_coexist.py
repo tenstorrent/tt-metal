@@ -401,6 +401,13 @@ ROUNDS = int(os.environ.get("HY4_COEXIST_ROUNDS", "3"))
 #                 the ends built after the prefill capture, our capture after the plugs were freed. Not to be run again
 #                 as it is.
 FORM = os.environ.get("HY4_COEXIST_FORM", "no_ends")
+# "1": after a prefill pass the fused step's L1 is restored by ONE program on the device (kernels/restore.cpp,
+# model/restore.py, made and launched once inside the reserve) and no host write; else Stack.restore() from the host
+RESTORE_PROGRAM = os.environ.get("HY4_COEXIST_RESTORE_PROGRAM") == "1"
+# decode replays back to back between two prefill passes (and before the first: the run without a prefill pass that
+# the rounds are compared with). More than one needs the ends: without them a replay starts from the streams the one
+# before left (the site updates them in place)
+DECODES = int(os.environ.get("HY4_COEXIST_DECODES", "1"))
 
 
 @TR.galaxy
@@ -501,6 +508,18 @@ def test_coexist_trace(mesh_device, monkeypatch):
             if with_ends:
                 ttnn.deallocate(b.first[0])
             rep("the eager step")
+            st.hw.mark_per_step(st.a.rope, *([] if with_ends else [st.a.streams]))  # (written by the host before every step)
+            if RESTORE_PROGRAM:
+                from models.experimental.hy4_preview.fused.model.restore import Restore
+
+                b.restore_program = Restore(mesh, st.hw)  # (its DRAM image inside the reserved range)
+                b.restore_program.launch()  # (compiled here, before our capture; the step is at rest: it changes nothing)
+                ttnn.synchronize_device(mesh)
+                logger.info(f"HY4_MK11 coexist trace [{FORM}]: {b.restore_program.summary()}")
+                if not is_mock():  # (as a trace of its own: one command between a prefill replay and a decode replay)
+                    b.restore_trace, _ = tracing.capture(mesh, b.restore_program.launch)
+                    ttnn.synchronize_device(mesh)
+                rep("the restore program made, launched once and captured")
             if FORM != "ends_late" and not (is_mock() and with_ends):  # (the mock cannot capture ttnn ops)
                 capture()  # (its temporaries inside the reserved range)
 
@@ -544,8 +563,6 @@ def test_coexist_trace(mesh_device, monkeypatch):
         build_both(b, mesh, monkeypatch, mark, during_reserve=in_reserve)
         rep("reserve closed, plugs freed")
         chain, st, prefill, tokens = b.chain, b.chain.st, b.prefill, b.tokens
-        per_step = [st.a.rope] + ([] if with_ends else [st.a.streams])
-        st.hw.mark_per_step(*per_step)  # (the host writes these before every step)
         plan = st.hw.plan()
         logger.info(
             f"HY4_MK11 {label}: the registry: {st.hw.summary()}; L1 tensors of the Stack the host never wrote: "
@@ -577,7 +594,12 @@ def test_coexist_trace(mesh_device, monkeypatch):
             logger.info(f"HY4_MK11 {label} mock: restore wrote (tensors, bytes per chip) {st.restore()}")
             return
 
+        assert DECODES == 1 or with_ends, "several decode replays back to back: a form with the ends"
+
         def decode():
+            """ms per decode replay: one blocking replay, or DECODES replays enqueued back to back and one wait."""
+            if DECODES > 1:
+                return tracing.replay_ms(mesh, b.trace_id, DECODES)
             t = time.perf_counter()
             ttnn.execute_trace(mesh, b.trace_id, cq_id=0, blocking=True)
             ttnn.synchronize_device(mesh)
@@ -591,37 +613,75 @@ def test_coexist_trace(mesh_device, monkeypatch):
 
         inputs()
         ms_a = decode()
-        streams_a, logits_a, tokens_a = check(b.results, "decode replay A")
+        streams_a, logits_a, tokens_a = check(b.results, f"decode replay A ({DECODES} back to back, no prefill pass before)")
         rep("decode replay A")
+        per_round = []
         for r in range(ROUNDS):
             p = prefill(1, 0, len(tokens), tokens)
             ttnn.synchronize_device(mesh)
             logger.info(f"HY4_MK11 {label} round {r + 1}: the prefill pass by replay after our replay: {pass_text(p)} ms")
             t = time.perf_counter()
-            count, nbytes = st.restore()
+            if RESTORE_PROGRAM:
+                ttnn.execute_trace(mesh, b.restore_trace, cq_id=0, blocking=False)
+                ttnn.synchronize_device(mesh)
+                count, nbytes = len(b.restore_program.stamp), b.restore_program.counts["zero_bytes"] + b.restore_program.counts["store_bytes"]
+            else:
+                count, nbytes = st.restore()
             ms_restore = (time.perf_counter() - t) * 1e3
             t = time.perf_counter()
-            bad = st.hw.verify(mesh)
+            bad = st.hw.verify(mesh, ranges_only=RESTORE_PROGRAM)
             ms_verify = (time.perf_counter() - t) * 1e3
             assert not bad, f"round {r}: registered tensors that are not what the host last wrote after the restore: {bad[:8]}"
             t = time.perf_counter()
             inputs()
             ms_inputs = (time.perf_counter() - t) * 1e3
             ms_b = decode()
-            streams_b, logits_b, tokens_b = check(b.results, f"decode replay after prefill pass {r + 1}")
+            streams_b, logits_b, tokens_b = check(b.results, f"{DECODES} decode replay(s) after prefill pass {r + 1}")
+            per_round.append((p["chunk_s"] * 1e3, ms_restore, ms_inputs, ms_b))
             line = (
-                f"prefill pass {pass_text(p)} ms, restore {count} tensors / {nbytes} B per chip {ms_restore:.1f} ms (read back "
-                f"and compared in {ms_verify:.0f} ms: all equal), per-step inputs from the host {ms_inputs:.1f} ms, decode replay "
-                f"{ms_b:.1f} ms; vs replay A: streams pcc {TC.pcc(streams_a, streams_b):.6f}, logits pcc {TC.pcc(logits_a, logits_b):.6f}, "
+                f"prefill pass {pass_text(p)} ms, restore [{'ONE program on the device, launched from the host' if RESTORE_PROGRAM else 'host writes'}] "
+                f"{count} tensors / {nbytes} B per chip {ms_restore:.1f} ms (read back "
+                f"and compared in {ms_verify:.0f} ms: all equal), per-step inputs from the host {ms_inputs:.1f} ms, {DECODES} decode "
+                f"replay(s) {ms_b:.3f} ms each; vs replay A: streams pcc {TC.pcc(streams_a, streams_b):.6f}, logits pcc {TC.pcc(logits_a, logits_b):.6f}, "
                 f"tokens equal {int((tokens_a == tokens_b).sum())} of 8"
             )
             logger.info(f"HY4_MK11 {label} round {r + 1}: {line}")
             assert int((tokens_a == tokens_b).sum()) == 8 and TC.pcc(logits_a, logits_b) > 0.9995, line
         rep("after the rounds")
+        if RESTORE_PROGRAM:
+            # the restore's cost where it will be used: enqueued between a prefill replay and a decode replay
+            n = 20
+            t0 = tracing.sync(mesh)
+            for _ in range(n):
+                b.restore_program.launch()
+            eager_us = 1e6 * (tracing.sync(mesh) - t0) / n
+            traced_us = 1e3 * tracing.replay_ms(mesh, b.restore_trace, n)
+            alone_ms = tracing.replay_ms(mesh, b.trace_id, n) if with_ends else None
+            pair_ms = None
+            if with_ends:
+                t0 = tracing.sync(mesh)
+                for _ in range(n):
+                    ttnn.execute_trace(mesh, b.restore_trace, cq_id=0, blocking=False)
+                    ttnn.execute_trace(mesh, b.trace_id, cq_id=0, blocking=False)
+                pair_ms = 1e3 * (tracing.sync(mesh) - t0) / n
+            check(b.results, "after the restore timings")
+            logger.info(
+                f"HY4_MK11 {label} RESTORE as a program: {n} launches back to back from the host {eager_us:.0f} us each; as a trace "
+                f"of its own, {n} replays back to back {traced_us:.0f} us each; "
+                + (f"decode replay alone {alone_ms:.3f} ms, [restore replay + decode replay] {pair_ms:.3f} ms: the restore in place costs "
+                   f"{1e3 * (pair_ms - alone_ms):.0f} us" if with_ends else "")
+                + "; the host restore (Stack.restore) measured 25 to 36 ms"
+            )
         after = storage(mesh, b.bridge)
         canary = st.canary_summary()
+        col = lambda i: [round(v[i], 3) for v in per_round]
         logger.info(
-            f"HY4_MK11 {label}: decode replay A {ms_a:.1f} ms (blocking, with the host's wait); the prefill stack's caches after "
+            f"HY4_MK11 {label} ROUNDS: {ROUNDS} x [prefill pass, restore, per-step inputs, {DECODES} decode replays back to back]; "
+            f"ms per round: prefill pass {col(0)}, restore {col(1)}, inputs {col(2)}, per decode replay {col(3)}; per decode replay "
+            f"before any prefill pass {ms_a:.3f}"
+        )
+        logger.info(
+            f"HY4_MK11 {label}: decode replay A {ms_a:.3f} ms ({'back to back' if DECODES > 1 else 'blocking, with the host wait'}); the prefill stack's caches after "
             f"{ROUNDS} passes between our replays against before anything of ours existed: {slot_differences(b.base, after, TR.USERS)}; "
             f"canary since the last restore {canary}; phases {marks}"
         )
@@ -630,4 +690,8 @@ def test_coexist_trace(mesh_device, monkeypatch):
     finally:
         if b.trace_id is not None:
             ttnn.release_trace(mesh, b.trace_id)
+        if getattr(b, "restore_trace", None) is not None:
+            ttnn.release_trace(mesh, b.restore_trace)
+        if getattr(b, "restore_program", None) is not None:
+            b.restore_program.free()
         free_both(b)
