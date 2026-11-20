@@ -362,4 +362,6 @@ total, no lever on record).
 Question the data cannot answer: how ring attention's 30.5 ms splits into matmul compute and ring transfer wait.
 No separate rerun is proposed: candidate 1's A/B is the smallest job that answers it.
 
-Sent: sulphur note 3181292f3974fdde (ranked list, reply to 8cc1199f21149232); o80 progress and phase-1 receipt.
+Sent: sulphur note 3181292f3974fdde (ranked list, reply to 8cc1199f21149232); ttproject note 0457e32607d98f66 and a
+user notify (skill verdict). The o80 progress record and phase-1 receipt were refused by the daemon ("task #700 is
+not a required owner of o80", daemon.log 2026-11-20 00:44 PST); the coordinator has to attach #700 or record them.
