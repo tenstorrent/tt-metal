@@ -29,7 +29,9 @@ CORE_COUNTS = (8, 16, 22, 33, 40, 44, 55, 66, 80, 88, 96, 104, 110, 120, 130)
 # name: (K, N, compute config, the core budget tt/decode_matmul.py starts from; None: the whole grid)
 SHAPES = {
     "gdn_qkvz": (2560, 4096, tpc.COMPUTE_HIFI2, dm.GDN_QKVZ_CORE_BUDGET),
-    "gdn_qkvzab_fused": (2560, 4120, tpc.COMPUTE_HIFI2, 44),  # qwen36 gdn_qkvz_decode_1d_progcfg (not used by Qwen3.8)
+    # qwen36's gdn_qkvz_decode_1d_progcfg budget. The folded [qkv | z | a | b] weight (a / b folded in, _fuse_ab) runs
+    # the TTNN default: this row decides whether it should take a 1D config as well.
+    "gdn_qkvzab_fused": (2560, 4120, tpc.COMPUTE_HIFI2, 44),
     "gdn_out": (1536, 2560, tpc.COMPUTE_HIFI2, dm.GDN_OUT_CORE_BUDGET),
     "slot_qg": (2560, 12288, tpc.COMPUTE_HIFI2, 96),  # TTNN default kept (no gain)
     "slot_kv": (2560, 512, tpc.COMPUTE_HIFI2, dm.SLOT_KV_CORE_BUDGET),

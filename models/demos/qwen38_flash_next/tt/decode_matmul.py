@@ -33,7 +33,6 @@ default, which the 1D config does not beat: slot q+gate (88.6 vs 92.8 at best), 
 101.5) and the LM head (494 vs 495).
 """
 
-import math
 from dataclasses import dataclass
 
 import ttnn
@@ -50,11 +49,9 @@ SLOT_WO_CORE_BUDGET = 16
 
 def decode_1d_config(k, n, core_budget, grid):
     """1D mcast_in0 config of a decode matmul [1 tile, k] x [k, n] on a wide-first grid of about core_budget cores
-    inside grid (the device's compute_with_storage_grid_size); None when the grid cannot hold it."""
+    inside grid (the device's compute_with_storage_grid_size). A budget larger than grid is clamped to the whole grid,
+    whose wide-first shape (cols = grid width) then always fits."""
     core_budget = min(core_budget, grid.x * grid.y)
-    cols = min(grid.x, core_budget)
-    if math.ceil(core_budget / cols) > grid.y:
-        return None
     return tpc.create_matmul_1d_decode_progcfg(TILE, k, n, core_budget, grid_w=grid.x)
 
 
@@ -83,10 +80,17 @@ def decode_matmul_configs(args, grid):
     )
 
 
-def decode_configs(args, x):
-    """args' DecodeMatmulConfigs when x is a decode step's activation (one tile of rows), else None (also with the
-    switch off)."""
+def active_configs(args):
+    """args' DecodeMatmulConfigs while the switch (args.decode_matmul_1d) is on, else None. The configs are built once
+    with the args (on the 2D mesh only); the switch is read at each call, so RunConfig.apply_to_args on built args
+    turns them on or off."""
     configs = getattr(args, "decode_projection_configs", None)
+    return configs if configs is not None and getattr(args, "decode_matmul_1d", False) else None
+
+
+def decode_configs(args, x):
+    """active_configs(args) when x is a decode step's activation (one tile of rows), else None."""
+    configs = active_configs(args)
     return configs if configs is not None and is_decode(x) else None
 
 

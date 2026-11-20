@@ -187,12 +187,16 @@ class Qwen38FlashNextModelArgs(Qwen36ModelArgs):
             self._init_tp_config(mesh_device)
 
     def _decode_matmul_configs(self, mesh_device):
-        """The 1D configs of the validated decode projections (QWEN38_DECODE_MATMUL_1D, tt/decode_matmul.py), or None:
-        every decode projection keeps its qwen36 path. Only on the 2D mesh, where qwen36 turns its own decode configs
-        off; proj_1d_decode stays as qwen36 set it (each Qwen3.8 projection selects its config itself)."""
+        """The 1D configs of the validated decode projections (tt/decode_matmul.py), or None: every decode projection
+        keeps its qwen36 path. Built only on the 2D mesh, where qwen36 turns its own decode configs off, whatever
+        QWEN38_DECODE_MATMUL_1D says: each call site reads the switch (decode_matmul.active_configs). proj_1d_decode
+        stays as qwen36 set it (each Qwen3.8 projection selects its config itself)."""
         qwen36_decode_configs_off = mesh_device is not None and self.num_devices > 1 and self.is_2d_tp
-        if not (qwen36_decode_configs_off and self.decode_matmul_1d):
+        if not qwen36_decode_configs_off:
             return None
+        # The GDN out config replaces qwen36's _row_proj, skipping its DRAM-sharded branch (_out_sharded): it needs the
+        # interleaved out weight qwen36 loads on the 2D mesh.
+        assert getattr(self, "gdn_out_weight_memcfg", None) is None, "the GDN out 1D config needs an interleaved weight"
         return decode_matmul.decode_matmul_configs(self, mesh_device.compute_with_storage_grid_size())
 
     def checkpoint(self):

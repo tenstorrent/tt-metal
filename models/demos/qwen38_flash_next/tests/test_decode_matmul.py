@@ -102,7 +102,7 @@ def _mesh(grid=GALAXY_GRID):
     "mesh, num_devices, is_2d_tp, switch, built",
     [
         (_mesh(), 32, True, True, True),  # Galaxy, switch on
-        (_mesh(), 32, True, False, False),  # switch off
+        (_mesh(), 32, True, False, True),  # switch off: built, not active (decode_matmul.active_configs)
         (_mesh(), 4, False, True, False),  # 1D mesh: qwen36's own decode configs stay in charge
         (None, 1, False, True, False),  # host only
     ],
@@ -116,6 +116,25 @@ def test_model_args_build_the_configs_on_the_2d_mesh_only(mesh, num_devices, is_
     assert args.proj_1d_decode is False  # qwen36's other decode branches stay off
     if built:  # the program configs compare by identity: compare their fields as printed
         assert {k: repr(v) for k, v in vars(configs).items()} == {k: repr(v) for k, v in vars(_configs()).items()}
+    args.decode_projection_configs = configs
+    assert (dm.active_configs(args) is not None) == (built and switch)
+
+
+def test_the_switch_turns_built_configs_on_and_off():
+    """RunConfig.apply_to_args on args that already hold the configs: the call sites follow it both ways."""
+    from models.demos.qwen38_flash_next.tt.run_config import RunConfig
+
+    args = SimpleNamespace(decode_projection_configs=_configs(), decode_matmul_1d=True)
+    for switch in (False, True, False):
+        RunConfig(decode_matmul_1d=switch).apply_to_args(args)
+        assert (dm.decode_configs(args, _x(TILE)) is args.decode_projection_configs) == switch
+
+
+def test_a_sharded_gdn_out_weight_is_refused(expect_error):
+    """The GDN out config skips qwen36's DRAM-sharded _row_proj branch: it needs the interleaved weight."""
+    args = SimpleNamespace(**vars(ARGS), num_devices=32, is_2d_tp=True, gdn_out_weight_memcfg="dram sharded")
+    with expect_error(AssertionError, "interleaved"):
+        Qwen38FlashNextModelArgs._decode_matmul_configs(args, _mesh())
 
 
 def test_full_heads_keep_qwen36s_decode_branches_off():
@@ -145,7 +164,8 @@ def calls(monkeypatch):
 
 
 def _args(on):
-    return SimpleNamespace(decode_projection_configs=_configs() if on else None)
+    """Args built on the 2D mesh (the configs are there) with the switch on or off."""
+    return SimpleNamespace(decode_projection_configs=_configs(), decode_matmul_1d=on)
 
 
 def _gdn(on, fuse_ab=False):

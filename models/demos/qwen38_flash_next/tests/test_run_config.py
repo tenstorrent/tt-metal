@@ -298,6 +298,16 @@ def test_async_tp_reduce_is_for_the_row_layout_only(monkeypatch):
     assert rc.active_config(row, traced=False)["async_tp_reduce"] == "on"
 
 
+def test_the_decode_matmul_line_follows_the_switch(monkeypatch):
+    """decode_matmul_1d reads the configs the args were built with and the switch they run with now."""
+    monkeypatch.setattr(rc, "tt_metal_commit", lambda: "x")
+    model = _model(_cycle())
+    model.args.decode_projection_configs = object()  # built on the 2D mesh
+    for switch, line in ((True, "on"), (False, "off")):
+        RunConfig(decode_matmul_1d=switch).apply_to_args(model.args)
+        assert rc.active_config(model, traced=False)["decode_matmul_1d"] == line
+
+
 def test_a_layer_that_differs_shows_as_mixed(monkeypatch):
     """A test that switches one layer (e.g. decode_fused on a single GDN) is visible in the line."""
     monkeypatch.setattr(rc, "tt_metal_commit", lambda: "x")

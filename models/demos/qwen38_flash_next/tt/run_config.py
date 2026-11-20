@@ -340,6 +340,7 @@ def _state_dtype(gdn):
 def active_config(model, traced, sample_on_device=False):
     """What the built model runs, read from its layers (so a test that changes a layer shows here too).
     traced: the decode replays captured traces. sample_on_device: tokens are selected on the device."""
+    from models.demos.qwen38_flash_next.tt import decode_matmul
     from models.demos.qwen38_flash_next.tt.slot_trace import TRACE_REGION_SIZE, trace_region_bytes
 
     layers = model.layers
@@ -371,8 +372,8 @@ def active_config(model, traced, sample_on_device=False):
         # n/a with one user per chip: the async all-reduce needs one decode token per row (check_async_tp_reduce).
         "async_tp_reduce": "n/a" if model.slots is not None else _on_off(model.async_tp_reducer.enabled),
         "gdn_decode_fused": _on_off(_same(bool(g.decode_fused) for g in gdn)),
-        # Read from the args the layers were built with (the configs live there, tt/decode_matmul.py).
-        "decode_matmul_1d": _on_off(getattr(args, "decode_projection_configs", None) is not None),
+        # Read from the args the layers run with (the configs and the switch live there, tt/decode_matmul.py).
+        "decode_matmul_1d": _on_off(decode_matmul.active_configs(args) is not None),
         "gdn_state": _same(_state_dtype(g) for g in gdn) or "n/a",
         "tiled_ple": _on_off(_same(bool(p.use_tiled_conv) for p in ple)),
         "kv_cache": _same(str(d).split(".")[-1].lower() for d in kv if d is not None) or "n/a",
