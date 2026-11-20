@@ -242,7 +242,7 @@ def test_rung(mesh_device, rung, mode):
 
 
 @galaxy
-@pytest.mark.parametrize("rung", ["pair_row"])
+@pytest.mark.parametrize("rung", ["pair_row", "galaxy"])
 def test_parse(mesh_device, rung):
     """The senders' argument tables of P1 with the pool op, as the kernel reads them on the chips of the rung, with
     no fabric connection opened and nothing sent (the collective sender's parse-only build): every chip's page must
@@ -269,3 +269,75 @@ def test_parse(mesh_device, rung):
             wrong.append((c, [(i, hex(x), hex(y)) for i, (x, y) in enumerate(zip(page, want)) if x != y][:8]))
     a.reset()
     assert not wrong, f"{rung}: the sender parsed its table differently: {wrong}"
+
+
+@galaxy
+@pytest.mark.parametrize("mode", ["nearest"])
+def test_latency(mesh_device, mode):
+    """Does the append lengthen P1? P1 on 32 chips as a trace (8 per trace and as a trace of its own), without the
+    append and with it, in the same process; then the stamped build with the append: on every chip, from the moment x
+    arrived on it, when the pool tiles had arrived on the append core, when the compute kernel had its tiles, when
+    the rows were written, against when the chip handed over X3 and when its last X3 landing arrived (the end of P1
+    without the append). P1 runs alone here, so the words are zeroed between the measurements."""
+    import statistics
+
+    from models.experimental.hy4_preview.fused.common import tracing
+    from models.experimental.hy4_preview.fused.layer_attn.tests.test_p1 import us
+
+    hf = golden_layer(1)
+    streams = hf["streams_in"][slice(0, 8)].float()
+    fid = os.environ.get("HY4_ATTN_FIDELITY", "recommended")
+    out = {}
+    for name, make in (
+        ("without the append", lambda timing: Case(mesh_device, timing=timing, fidelity=fid, watch_x3=True)),
+        ("with the append", lambda timing: AppendCase(mesh_device, mode, timing=timing, fidelity=fid, watch_x3=True, append_keep=False)),
+    ):
+        for timing in (False, True) if name == "with the append" else (False,):
+            case = make(timing)
+            a = case.a
+            a.set_streams(streams)
+            ttnn.synchronize_device(mesh_device)
+            a.run_p1()
+            if A.is_mock():
+                a.release()
+                continue
+            ttnn.synchronize_device(mesh_device)
+            for calls in (1, 8):
+                a.reset_words()
+                r = tracing.traced_ms(mesh_device, a.run_p1, calls=calls)
+                out[(name, timing, calls)] = r["replay_ms"] * 1e3
+            logger.info(
+                f"HY4_MK8A append latency [{fid}, {mode}] P1 {name}, timing={timing}: {out[(name, timing, 8)]:.1f} us per call "
+                f"with 8 per trace, {out[(name, timing, 1)]:.1f} as a trace of its own; transport words after: {a.t.status() or 'at rest'}"
+            )
+            if timing:
+                topo = a.topo
+                words = a.t.read_words()
+                five = lambda c, core: [int(v) for v in a.t.core_words(words[c], core)[[8, 9, 10, 11, 15]]]
+                rows = {"pool tiles arrived": [], "tiles handed to the compute kernel": [], "rows written": [],
+                        "X3 handed over": [], "last X3 landing": [], "rows written after the last X3 landing": []}
+                for c in topo.chips:
+                    p, q, ap = five(c, A.PRE_HUB), five(c, A.QUERY_HUB), five(c, A.APPEND)
+                    t0 = p[1]
+                    rows["pool tiles arrived"].append(us(ap[2] - t0))
+                    rows["tiles handed to the compute kernel"].append(us(ap[3] - t0))
+                    rows["rows written"].append(us(ap[4] - t0))
+                    rows["X3 handed over"].append(us(q[4] - t0))
+                    if c != topo.root:
+                        last = max(us(five(c, core)[1] - t0) for core in A.MERGE)
+                        rows["last X3 landing"].append(last)
+                        rows["rows written after the last X3 landing"].append(us(ap[4] - t0) - last)
+                for key, v in rows.items():
+                    logger.info(
+                        f"HY4_MK8A append stages [{fid}, {mode}] per chip, us after x arrived on the chip: {key}: min "
+                        f"{min(v):.1f} median {statistics.median(v):.1f} max {max(v):.1f}"
+                    )
+            a.reset()
+            ttnn.deallocate(case.kv) if hasattr(case, "kv") else None
+            a.release()
+    if out:
+        logger.info(
+            f"HY4_MK8A append latency [{fid}, {mode}]: P1 {out[('without the append', False, 8)]:.1f} us without and "
+            f"{out[('with the append', False, 8)]:.1f} us with the append (8 per trace); "
+            f"{out[('without the append', False, 1)]:.1f} and {out[('with the append', False, 1)]:.1f} as traces of their own"
+        )
