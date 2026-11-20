@@ -225,12 +225,82 @@ def emitted_in(run: Path, t0: float, seconds: float) -> float:
     return (at(t0 + seconds) - at(t0)) / seconds
 
 
+def goal_row(run: Path) -> dict:
+    """What the client allowed in a run: its throughput, the requests behind it, how long its lanes waited between
+    turns, the per-user rate it saw, and the server's own count."""
+    export = run / "agentx" / "profile_export.jsonl"
+    recs = [json.loads(line) for line in open(export)]
+    prof = [r for r in recs if r["metadata"]["benchmark_phase"] == "profiling" and "output_sequence_length" in r["metrics"] and not r.get("error")]
+    cfg = json.loads((run / "server" / "config.json").read_text())
+    argv = (run / "run.log").read_text()
+    lanes = int(argv.split("--concurrency ")[1].split()[0])
+    D = float(argv.split("--benchmark-duration ")[1].split()[0])
+    summary = json.load(open(run / "agentx" / "profile_export_aiperf.json"))
+    t0 = min(r["metadata"]["request_start_ns"] for r in prof) / 1e9
+
+    def val(r, tag):
+        return r["metrics"][tag]["value"]
+
+    streams = {}
+    for r in prof:
+        streams.setdefault(r["metadata"]["x_correlation_id"], []).append(r)
+    gaps = []
+    for v in streams.values():
+        v.sort(key=lambda r: r["metadata"]["request_start_ns"])
+        for a, b in zip(v, v[1:]):
+            gaps.append((b["metadata"]["request_start_ns"] - a["metadata"]["request_end_ns"]) / 1e9)
+    osl = [val(r, "output_sequence_length") for r in prof]
+    lat = [val(r, "request_latency") / 1e3 for r in prof]
+    per_user = [val(r, "output_token_throughput_per_user") for r in prof if "output_token_throughput_per_user" in r["metrics"]]
+    ttft = [val(r, "time_to_first_token") / 1e3 for r in prof]
+    srv = [json.loads(line) for line in open(run / "server" / "requests.jsonl")]
+    cut = [q for q in srv if q["reason"] == "cancelled" and q["max_new"] > 1]
+    w = server_window(run, t0, t0 + D)
+    host = [q["host"]["total"] for q in srv if q["max_new"] > 1]
+    tps = summary["output_token_throughput"]["avg"]
+    return {
+        "run": run.name, "lanes": lanes, "decode_pass_ms": cfg["decode_pass_s"] * 1e3, "rows": cfg["rows"],
+        "prefill_pass_s": cfg["prefill_pass_s"], "client_tok_s": tps, "requests": len(prof), "mean_osl": statistics.fmean(osl),
+        "p50_osl": pct(osl, 0.5), "mean_isl": statistics.fmean(val(r, "input_sequence_length") for r in prof),
+        "mean_gap_s": statistics.fmean(gaps) if gaps else None, "p50_gap_s": pct(gaps, 0.5), "turn_pairs": len(gaps),
+        "mean_latency_s": statistics.fmean(lat), "p50_latency_s": pct(lat, 0.5),
+        "lane_idle_per_request_s": (lanes * D - sum(lat)) / len(prof),
+        "per_user_p50": pct(per_user, 0.5), "per_user_mean": statistics.fmean(per_user) if per_user else None,
+        "ttft_p50": pct(ttft, 0.5), "ttft_mean": statistics.fmean(ttft), "cancelled": len(cut),
+        "cancelled_tokens": sum(q["generated"] for q in cut), "phase_s": sum(osl) / tps,
+        "server_emitted_tok_s": emitted_in(run, t0, D), "server_tokens_completed": sum(q["generated"] for q in srv if q["reason"] == "length" and q["max_new"] > 1),
+        "rows_per_pass": w.get("rows_per_pass"), "share_prefill": w.get("share_prefill"), "share_decode": w.get("share_decode"),
+        "share_idle": w.get("share_idle"), "share_loop": w.get("share_loop"), "late_s": w.get("late_s"),
+        "decode_passes": w.get("decode_passes"), "host_p50_ms": 1e3 * pct(host, 0.5), "host_mean_ms": 1e3 * statistics.fmean(host),
+        "in_flight_mean": sum(lat) / D,
+    }  # fmt: skip
+
+
+def goal_table(runs) -> None:
+    rows = [goal_row(Path(r)) for r in runs]
+    print("| run | lanes | decode pass ms | prefill pass | client tok/s | requests completed | mean output tokens / request | mean (p50) gap return -> next send s | "
+          "per-user rate the client saw, p50 tok/s | TTFT p50 s | request p50 s | cancelled at the end (tokens) | server: emitted tok/s in the profiling time | "
+          "server: tokens of completed requests | rows / pass | device prefill / decode / idle | host per request p50 ms |")
+    print("|" + "---|" * 17)
+    for g in rows:
+        print(f"| `{g['run']}` | {g['lanes']} | {g['decode_pass_ms']:g} | {g['prefill_pass_s'] * 1e3:.0f} ms | **{g['client_tok_s']:.1f}** | {g['requests']} | {g['mean_osl']:.0f} | "
+              f"{g['mean_gap_s']:.1f} ({g['p50_gap_s']:.1f}) | {g['per_user_p50']:.0f} | {g['ttft_p50']:.2f} | {g['p50_latency_s']:.1f} | {g['cancelled']} ({g['cancelled_tokens']}) | "
+              f"{g['server_emitted_tok_s']:.1f} | {g['server_tokens_completed']} | {g['rows_per_pass']:.2f} | {g['share_prefill']:.0%} / {g['share_decode']:.0%} / {g['share_idle']:.0%} | {g['host_p50_ms']:.0f} |")  # fmt: skip
+    return rows
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("runs", nargs="+")
+    ap.add_argument("--goal", action="store_true", help="only the table of what the client allowed (no simulation)")
     ap.add_argument("--json")
     ap.add_argument("--table", action="store_true", help="a markdown table of the runs at the end")
     args = ap.parse_args(argv)
+    if args.goal:
+        rows = goal_table(args.runs)
+        if args.json:
+            Path(args.json).write_text(json.dumps(rows, indent=1))
+        return
     allout = {}
     for name in args.runs:
         run = Path(name)
