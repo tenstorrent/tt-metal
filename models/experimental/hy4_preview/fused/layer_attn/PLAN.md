@@ -935,3 +935,97 @@ identity tables give the same (bank, offset) for every row sampled of five store
 copies ran on one chip in the kv_store piece (bit-equal outputs, PATCH.md section 4). Board proof of the switch
 inside these pieces' own programs: the existing one-chip tests of both pieces with the switch on, bit-equal to the
 runs with it off, then the layer's P2 ladder and the chained full-indexer rung; pending, after the append's rungs.
+
+## 19. Rows per pass and blocks (PLAN ONLY, 2026-11-20; nothing below is built; for the lead to read before any code)
+Why: speculative decoding with the checkpoint's own MTP layer verifies 1 + k rows of ONE conversation per pass, and
+it buys nothing while a pass holds 8 rows (/mnt/data/zni/hy4/kernel/AGGRESSIVE.md section 0). R = rows per pass.
+
+### 19.1 What the attention half needs for R = 16 and R = 32
+Everything is laid out in [8, 32] row tiles (8 token rows per tile); "x2 / x4" = tiles or bytes at R = 16 / 32.
+Times: M = measured at R = 8 (sections 12, 15, 17), E = estimate from the per-row slopes of section 13.
+| stage | R = 8 (M) | what scales with R | R = 16 / 32 (E) | what is built for 8 |
+|---|---|---|---|---|
+| root site + norm | 39.6 us | one more row block through the same sweeps per 8 rows | 49 / 68 us | the site's rows pages (y, x, F, the statistic) hold 8 rows; fused/ihc_site |
+| X1 | 8.0 us, 98 KB | bytes: 12,288 B per row | 14 / 26 us; 197 / 393 KB | pre hub x buffer and the sender's staging: 98 KB each in the 307 KB arena |
+| pre units (q_a, pool, gate) | 20 us | a 16-row matmul per unit per 8 more rows (+0.15 to +0.85 us per K-6144 unit); output tiles x2 / x4 | 24 / 32 us | row tiles of 8; projections has hifi_mm16 |
+| Xa | 13.5 us | q_a 1,024 B, pool 512 B per chip and 8 rows; the statistic page | 15 / 18 us | query hub x buffer 64 tiles (32 KB) |
+| query hub + units | 26 us | as the pre units; the lane sums per row | 30 / 38 us | [2 heads, 8 rows, 576] = 36 tiles per chip |
+| X3 | 17.5 us, 18.4 KB per chip, 571 KB land per chip | bytes x2 / x4 | 26 / 42 us; 1.1 / 2.3 MB land per chip | the landing: 73.7 KB on each of the 8 landing cores |
+| the append | off the critical path | nothing up to 32 rows: its standard tiles have 32 rows, 8 are used today | the same 31 us after the tiles arrive | positions tensor, frame tables and the row writer's loop are 8 wide |
+| attention (rows + cores) | 30.6 us at about 64 rows per chip and row | a row's chunks go to S-block (row + chunk) % 8: 16 / 32 rows put 2 / 4 rows on every S-block, one after the other | 50 / 90 us | 8 S-blocks, MAX_USERS = 8 (count row copy, two counts per word), table of 9 rows |
+| X4 column stage | 34.3 us (22 to 47), 7 x 69.6 KB out and in | 8,704 B per row and head group; one merge core per row | 55 / 100 us; 7 x 139 / 278 KB | 8 merge cores, 2 staging slots of 69.6 KB, a 69.6 KB landing per partner |
+| X4 row stage, sink, ctx | 16.3 us | as the column stage per row | 22 / 34 us | the same |
+| post hub + units | 18.6 us | row tiles; the gate and ctx rows | 23 / 32 us | row tiles of 8 |
+| X5 | 22.6 us, 4 x 24.6 KB | bytes x2 / x4, two sums | 43 / 83 us | the reduce landings' L1 (layer_mlp PLAN 12) |
+| selection chain, full layers | +116.5 us | section 15: scan cores 64 = 8 rows x 8 banks; merge decisions serial per row | +140 to 180 / not sized | 64 scan cores of 120; the merge site's landing in L1 |
+Half, shared-indexer layer: 274 us at R = 8 (34 us per row), about 340 at 16 (21 per row), about 470 at 32 (15
+per row) IF the structural limits are solved, which are, in order of difficulty:
+1. **L1.** P2's worst core has 136 KB free today. At R = 16 the query landing (+74 KB per landing core), the
+   column landings and staging (+70 KB each), the X1 buffers (+98 KB) and X5's landings all double. The arena
+   (307 KB on every core, sized by its largest role) would be about 600 KB at 16 and does not fit at 32 at all. Way
+   out: two SUB-PASSES of 8 rows through the same buffers inside one program (the site, X1 and the units already
+   work on a row tile at a time; the transports would send tile by tile), i.e. R = 16 as 2 x 8 sharing launches,
+   fabric connections and the weights' streams (the projections' K blocks are read once per program, not once per 8
+   rows: that is where the gain is), rather than every buffer doubled.
+2. **The attention cores' loop.** sparse_mla serves 8 rows side by side on 8 S-blocks. More rows queue on the same
+   S-blocks (time x2 / x4 in that stage) unless the 64 + 16 cores are re-cut; MAX_USERS, the count row's 16-bit
+   pairs and the selection table's 9 rows are constants to widen.
+3. **Merge cores**: one per row; 16 fit in the column they use, 32 do not.
+4. **The selection chain** (section 15: 16 rows need a second way of sharing the 64 scan cores and a smaller merge
+   landing).
+Smallest rungs that show 16 rows on one chip, in this order: (a) sparse_mla alone, 16 rows x 64 selected rows on
+one chip against 8 x 64 (26 us today): the stage whose structure is hard-wired for 8; (b) P2 on one chip with
+host-written partners at 16 rows (merge cores, staging, post at 16); (c) P1 on one chip at 16 rows (site with two
+row blocks, units at 16, the three Xa ops and X3 as own copies). (a) needs only fused/sparse_mla.
+
+### 19.2 A block: 1 + k rows bound to one conversation, visible lengths L + 1 .. L + 1 + k
+What already holds:
+- Every per-row input is per row today: the position (RoPE tiles, the append's position word), the frame table
+  (fused/kv_store: one table per DECODE ROW, so k + 1 rows simply carry the same table), the scan's visible length
+  (its step page per row), the selection table's count and ids. The slot arithmetic (row u <-> slot u) cannot
+  express two rows on one store slot; the frame-table path can (`reader_frames=True`, `Scan(frames=...)`,
+  section 18): blocks need the switch ON.
+- The append writes each row at `locate(table of the row, layer, stripe_row(position))`: k + 1 rows of one
+  conversation are k + 1 different positions, hence different rows of the store, usually on the same owner chip
+  (128 consecutive positions per chip) and in the same 32-row shard; each is its own 656-byte write. Nothing in
+  the append's kernels assumes distinct conversations.
+- Row j must see the rows of positions <= its own that THIS pass's P1 wrote: every chip's append drains its writes
+  before its P1 ends, and P2's readers start after that (section 17); a row written by ANOTHER chip's append
+  is read only by that chip's reader, so no cross-chip ordering is involved.
+- Row j must NOT see the rows of positions > its own, although they are in the store when P2 reads: that is the
+  selection's job. On a full layer the scan masks by the row's visible length; a shared layer uses the picks the
+  full layer below made for the same row. (Tests with "every cached position" must cut at the row's own position.)
+What changes:
+- The scan reads the same keys k + 1 times (each row has its own query, so the scores differ: "once with k + 1
+  cuts" is not available). First form: k + 1 independent chains as today. Later: one key stream per bank feeding
+  k + 1 scoring cores (the stream is about half of a chain's time, mk4_agentx: 24 of 56 us).
+- The index-key append (full layers, not built): a key row is patched into its 32-row BFP8 block by read, modify,
+  write. Two rows of one block in one pass (the normal case in a block) must be patched into ONE read of the block
+  and written once; two independent read-modify-writes would lose one of them.
+- The frame of position L + 1 + k must be mapped before the pass (the host reserves it; an unmapped frame is
+  skipped by the append, as tested).
+Rejected drafts. A row written for position P whose draft is rejected stays in the store and is overwritten by the
+next pass that writes position P: the address depends on (table, layer, P) only, the write is the whole 656-byte
+row, so nothing of the stale row survives; until then it is invisible, because every selection is cut at its row's
+visible length and no visible length of a later pass exceeds the accepted length + its own block. The same holds
+for a key row on a full layer (its two exponent bytes and 32 mantissa bytes per tile are all rewritten), with the
+one-read rule above. Not safe would be only a reader that takes rows by "everything in the frame"; none does.
+
+### 19.3 Live rows (4 to 32 of R) as the normal case
+What an idle row costs today (R = 8; an idle row = no selected rows, position idle):
+| stage | does an idle row cost? | why |
+|---|---|---|
+| site, pre / query / post units | yes, fully | a row tile of 8 rows is one matmul; the 8 rows are not separable |
+| X1, Xa, X3, X4, X5 | yes, fully | fixed payloads: 12,288 B (X1), 2,304 B (X3) and 8,704 B per head group and op (X4) per row |
+| row read + attention | no | a count of 0 makes no chunk (1 row: 22.5 us, 8 rows: 26 us, sparse_mla alone) |
+| merges | partly | the empty partial is merged like any other |
+| append | no write; the arithmetic runs | fixed tile counts |
+| scan, merge of the selection | the launch floor only | a row that sees nothing reads no key |
+So at R = 8 an idle row saves about 0.5 us today. What a row mask (one word per pass, read by the hubs and the
+senders) would save, per idle row (E): X4 8,704 B x 8 ops = 2 to 3 us, X3 1 us, X1 0.75 us, X5 2.5 us, the merges
+about 1 us: about 8 us, the per-row slope of section 13 turned around; with 4 live rows of 8 about 30 us of 274
+(the MLP half measured 12 to 16 us for its hub's mask). The units' arithmetic is saved only by whole row tiles:
+at R = 16 with at most 8 live rows the second tile of every unit, transport and sub-pass is skipped, which is the
+large case (a pass of 16 at the price of a pass of 8). So: build R > 8 as sub-passes of 8 (19.1) with live rows
+packed into the first tiles, and the mask as "number of live row tiles" first, per-row trimming of the
+transports second.
