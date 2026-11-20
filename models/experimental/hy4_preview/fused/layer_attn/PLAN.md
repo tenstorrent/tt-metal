@@ -1176,3 +1176,39 @@ merge cores, post hub, reduce), over all 65,536 masks.
 Decisions asked of the lead: (1) remote-written landings per sub-pass (L1 above) instead of a cross-chip
 acknowledgement; (2) the attention as one queue over 16 rows (rung (a)) rather than twice 8; (3) who changes
 fused/projections for 16 rows (a 16-row unit, or a second run per program).
+
+### 19.6 The projections' 16-row unit (lead's decisions of 2026-11-20; what the unit needs around hifi_mm16)
+Decisions: remote-written landings get one slot per sub-pass (no cross-chip acknowledgement); the attention is one
+queue over 16 rows; fused/projections is this implementer's now, changed additively in the worktree: a 16-row UNIT
+(one pass of the weight stream for two row tiles), `layout.ROWS` 8 by default, the piece's tests unchanged with the
+switch off. Order: this unit on one chip first, then rung (b), then (c), then blocks.
+Read from the piece's sources (fused/projections/kernels, fused/fidelity/kernels/hifi_mm.h):
+- The matmul. `hifi_mm16_block` takes [16, 32] row tiles (two faces of 16 rows) against the same [32, 32] weight
+  tiles and runs 8 MVMULs per (K tile, output tile) and pass where the 8-row form runs 4. It writes the whole 32-row
+  DEST slot of an output tile (Dense layout): no split accumulators, so no merge step. The weights' stream, its
+  reader and the block structure (kb K tiles x ct output tiles) are untouched: that is the "one pass for two row
+  tiles".
+- DEST. The 8-row form already gives every output tile a 32-row slot (Dense layout, its two faces' 8 rows at rows 0
+  and 16 of the slot), and the finishing addresses a tile as unit 16 t + 8 h + 2 g + p with row group g < 2. With
+  16 rows the same formula holds with g < 4: the output tiles, the gate tiles (slots 2..), cos / sin (slots 5, 6),
+  the statistic tile (slot 6) and the limit ct <= 14 stay where they are. Only the constant page changes: its face
+  0 holds scale[row] in rows 0..7 and the lane sums in rows 8..15; with 16 rows the scales take all 16 rows of face
+  0, so the lane sums move to face 2 (and the norm's scratch stays in face 1).
+- The finishing (`proj_sfpu.hpp finish`): its two loops over g run to ROWS / 4; nothing else in it knows the row
+  count.
+- The compute kernel (`proj_compute_hifi.cpp`): with ROWS == 16 the three hifi_mm calls become the hifi_mm16 ones
+  and the merge is dropped; arguments, buffers and the pack are the same ([16, 32] output tiles of 1,024 B).
+  `proj_compute.cpp` (the "custom_mm" fidelity) has no 16-row form: 16 rows need a fidelity that goes through
+  hifi_mm.
+- The meta page: scale[ROWS] at 256 and lanes[ROWS][8] behind it (288 at 8 rows = 256 + 4 ROWS, the same formula);
+  the unit's data-movement kernel builds the constant page from it (to be changed for the new place of the lane
+  sums); the hub multicasts x and the page by sizes that follow ROW_TILE_BYTES = 64 ROWS (a macro already).
+- Python: `layout.ROWS` is a module constant used by the tile helpers, the goldens and the buffer sizes; the 16-row
+  form needs it as a parameter of ProjProgram (a `rows=` argument that reaches the kernels as the ROWS define, the
+  tile descriptors and the parameter page), with 8 as the default everywhere.
+- Cost (E): the FPU part of a unit doubles (8 MVMULs instead of 4 per tile pair and pass), the stream does not:
+  +0.15 to +0.85 us per K-6144 unit as section 13 has it; L1: the x buffer and every unit's input and output
+  tiles double (x: 98 -> 197 KB on the cores that hold it).
+Proof before P2 uses it: the piece's own tests with the switch off (text of the default path unchanged), then its
+one-chip cases with rows = 16 against exact arithmetic on the stored weights at "recommended" fidelity (pre, query,
+post groups: the same thresholds as at 8 rows), each first board run with a note.
