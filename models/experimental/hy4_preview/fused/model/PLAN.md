@@ -792,6 +792,26 @@ gain): L5 0.9977 / 1.024; 92.8 %; 0.953 | L11 0.9961 / 1.021; 93.5; 0.955 | L17 
 step read through them drifts further: the attention's gain falls to 0.88 to 0.90 in the last blocks where HF's
 rows gave 0.92 to 0.93.
 
+Run to run on the real path: the unscaled 78-layer job repeated (mk11_real_L78_rep, 660 s, 2026-11-20 04:15 UTC;
+health pair mk11_health_15a/b):
+| unscaled, L78_P1022_T6 | first run | repeat |
+|---|---|---|
+| logits pcc (row min) | 0.9544 (0.934) | 0.9500 (0.914) |
+| greedy = HF's of 6 distinct; top-5 of 8 rows | 4; 7 | 4 (the same two missed); 7 |
+| attn_out gain per block of 6 | 0.953, 0.955, 0.954, 0.932, 0.922, 0.918, 0.929, 0.918, 0.878, 0.911, 0.904, 0.898, 0.882 | 0.953, 0.955, 0.954, 0.933, 0.921, 0.917, 0.929, 0.918, 0.878, 0.909, 0.904, 0.899, 0.887 |
+| streams gain after layers 5, 11, .., 77 | 1.024, 1.021, 1.005, 1.003, 0.994, 0.975, 0.956, 0.951, 0.922, 0.896, 0.863, 0.844, 0.866 | 1.024, 1.021, 1.006, 1.003, 0.994, 0.974, 0.955, 0.951, 0.922, 0.897, 0.864, 0.845, 0.892 |
+| streams pcc after layers 5, 11, .., 77 | 0.9977, 0.9961, 0.9953, 0.9935, 0.9800, 0.9810, 0.9677, 0.9746, 0.9632, 0.9399, 0.9085, 0.8813, 0.9258 | 0.9977, 0.9961, 0.9953, 0.9935, 0.9801, 0.9810, 0.9676, 0.9746, 0.9627, 0.9391, 0.9078, 0.8805, 0.9163 |
+| picks shared with HF | 84.01 % | 83.91 % |
+The spread between two runs of the same job is below 0.001 in streams pcc and 0.002 in gain up to layer 71, about
+0.01 in the last block's streams pcc (0.03 in its gain) and 0.0044 in the logits pcc. Two corrections to the reading
+above follow: the scaled run's lower streams pcc at layers 41 to 65 (0.9555 against 0.9677, 0.9662 against 0.9746,
+0.9574 against 0.9632, 0.9350 against 0.9399, 0.8980 against 0.9085) is ten times the spread, so it is NOT run-to-run
+noise: with the scalar the step takes another trajectory at depth (other near-tie picks) which here ends slightly
+further from HF's in direction while nearer in gain; and the logits' 0.9544 -> 0.9575 is within one spread (0.9500
+to 0.9544 unscaled), so a gain in the logits from the scalar is not established by one run each on the device.
+What IS established on the device: attn_out's gain (+0.04 to +0.05 at every depth, twenty times the spread) and
+the streams' gain to layer 35.
+
 ## 26. The coexistence experiment in L1 (direction (d); plan and note, not run)
 At 6 layers (both weight sets fit in DRAM), one process, in the order of section 24: prefill stack built through
 its adapter in trace mode as fused/kv_store/tests/test_engine.py builds it (`PrefillRunParams(use_trace=True)`,
@@ -811,6 +831,26 @@ transports' words, the three go-word tensors, the MoE sync words' hand-over half
 semaphores) and [n words, (address, value) ...] to store (the core's 4 MoE constants); the frame tables come back
 from their DRAM twin through the store's own program. One launch on 120 cores x 32 chips: about 10 to 40 us (E)
 against a prefill pass of 0.43 s. Until it exists `Stack.reset()` does the same from the host.
+What the build found (2026-11-20 04:10 UTC, tests/test_coexist.py, model/reserve.py; mock mk11_coexist_mock): the
+order "our DRAM weights (3), the capture (4), our L1 state (5)" of section 24 cannot be written with the Stack as it
+is: AttnLayer allocates its L1 state in its constructor and a layer's DRAM streams only through that object
+(set_weights builds the group's program on the arena's address). Without editing fused/layer_attn the same
+guarantee is given by ADDRESS (reserve.DramReserve): before the capture a ballast tensor holds the DRAM range the
+fused step will take (3 GB per chip at 6 layers; 959 MB used); after the capture every free DRAM block is taken by
+plug tensors (allocator calls on the host, nothing written), the ballast is freed, the Stack and its weights are
+made (the reserved range is the only free DRAM, so nothing of ours can land where a temporary of the capture was;
+checked afterwards buffer by buffer through ttnn's buffer report: 41 of 41 DRAM buffers in the range on the mock),
+the plugs are freed. For the serving form this is either kept (it needs the size of the fused step's DRAM in
+advance: 15.0 GB per chip at 78 layers) or replaced by a constructor of AttnLayer that takes the streams first and
+the L1 state later (the attention half's owner; not asked for yet).
+The experiment's reads (reserve.device_tensors / snapshot / differences): every device tensor reachable from the
+Stack: 27 in L1 (read on all chips, kept: 1.3 GB) and 41 in DRAM (checksums; streams above 64 M elements on three
+chips), plus 6 global semaphores of 4 B that are L1 buffers and no tensors (Stack.reset() rewrites them); the
+prefill stack's two caches on all 32 chips. The restore of the first run: Stack.reset(), a list of what then
+still differs from the contents after step A, and the host writing those contents back, so that step B starts
+from L1 contents equal to step A's end whatever the replay wrote: an upper bound of what a restore must write, from
+which restore.cpp's list is cut. The decode steps are untraced (program by program, the host reading between
+them): the fused step's own trace is one thing less in the first run.
 The note to the lead before it runs: no new fabric path; the prefill replay is the stack's own; the one new thing
 is a replayed program writing L1 the allocator has given to someone else, which is the question.
 

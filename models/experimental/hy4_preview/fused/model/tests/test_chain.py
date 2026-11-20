@@ -671,6 +671,14 @@ def test_control():
     scaled = os.environ.get("HY4_CONTROL_SCALED") == "1"
     if scaled:
         variants = {"stored_x1.0430": emb.clone(), "stored_x_per_layer": emb.clone()}
+    # HY4_CONTROL_BFP4=1: the experts rounded to BFP4 as the decode streams hold them (routed experts one BFP4 term,
+    # the shared expert and layer 0's dense FFN two; Weights.moe(rounded=True), the rounding ttnn's own host
+    # conversion), everything else exact: on HF's own rows, and on the stored rows with the 1.0430 scalar
+    bfp4 = os.environ.get("HY4_CONTROL_BFP4") == "1"
+    if bfp4:
+        variants = {"hf_rows_bfp4": emb.clone(), "stored_x1.0430_bfp4": emb.clone()}
+        scaled = False
+    tag = "bfp4 experts" if bfp4 else "scaled"
     LAT = 512
     result = {}
     for layer in range(LAYERS):
@@ -694,25 +702,32 @@ def test_control():
                     lat = steps[b]["stored"][(layer, u)] if name.startswith("stored") else g["cache"][layer]["latent"][: p + 1].float()
                     if name.startswith("stored_x"):
                         lat = lat.clone()
-                        lat[:, :LAT] *= 1.0430 if name == "stored_x1.0430" else c_layer
+                        lat[:, :LAT] *= 1.0430 if name.startswith("stored_x1.0430") else c_layer
                     token = ref.new_token(x[i : i + 1], p)
                     outs.append(ref.absorbed_stages(x[i : i + 1], token, lat)["out"].float())
             f_attn = torch.cat(outs)
             mid = golden_post(cfg, streams, f_attn, post)
             y2, _, post2, _ = golden_pre(cfg, *s_mlp, mid)
             x2 = rms_norm(y2, w.gamma.float(), cfg.norm_eps)
+            rounded = name.endswith("_bfp4")
             if layer == 0:
-                f_mlp, _ = w.ffn(x2)
+                f_mlp, _ = w.ffn(x2, rounded=rounded)
                 ids = None
             else:
                 _, ids, weights = ML.route_golden(x2, w.router_w, w.router_b)
-                f_mlp = w.moe(x2, ids, weights)
+                if rounded:  # the picked experts and the shared one, rounded once per layer, 16 at a time
+                    from concurrent.futures import ThreadPoolExecutor
+
+                    todo = [e for e in sorted(set(ids.flatten().tolist())) + [256] if e not in w._rounded]  # (256: the shared)
+                    with ThreadPoolExecutor(16) as pool:
+                        list(pool.map(w.rounded, todo))
+                f_mlp = w.moe(x2, ids, weights, rounded=rounded)
             variants[name] = golden_post(cfg, mid, f_mlp, post2)
             stage[name] = {"attn_in": x, "attn_out": f_attn, "streams_mid": mid, "mlp_in": x2, "mlp_out": f_mlp, "streams_out": variants[name], "ids": ids}
         del w
         pg = lambda a, b: f"{pcc(a, b):.5f}/{gain(a, b):.4f}"
         upd = lambda s: s - emb
-        if scaled:
+        if scaled or bfp4:
             hf_ids = g["layers"][layer]["router_indices"][J] if layer else None
             same = lambda a, b: sum(set(a[r].tolist()) == set(b[r].tolist()) for r in range(len(rows)))
             text = "; ".join(
@@ -721,7 +736,7 @@ def test_control():
                 + (f", rows with HF's 8 experts {same(hf_ids, st_['ids'])}/{len(rows)}" if layer else "")
                 for name, st_ in stage.items()
             )
-            logger.info(f"HY4_MK11 control scaled P{PROMPT} layer {layer} (vs HF, pcc/gain over {len(rows)} rows; per-layer factor {c_layer:.4f}): {text}")
+            logger.info(f"HY4_MK11 control {tag} P{PROMPT} layer {layer} (vs HF, pcc/gain over {len(rows)} rows; per-layer factor {c_layer:.4f}): {text}")
             continue
         line = []
         for what in ("attn_out", "mlp_out", "streams_out"):

@@ -79,6 +79,59 @@ def l1_view(mesh):
     return v.total_bytes_allocated_per_bank, v.largest_contiguous_bytes_free_per_bank
 
 
+def run_sanity(mesh, when):
+    """A program of ours that cannot stall anything, before the first fused program: one data-movement kernel on one
+    core of every chip, which counts."""
+    from models.experimental.hy4_preview.fused.layer_common import transport as tp
+    from models.experimental.hy4_preview.fused.model import program as MP
+
+    words = tp.core_buffer(mesh, [MP.CANARY_CORE], 256, ttnn.uint32, width=16)
+    ttnn.synchronize_device(mesh)
+    before = MP.sanity_counts(words)
+    Stack.launch([("sanity", *MP.sanity_program(mesh, words))])
+    ttnn.synchronize_device(mesh)
+    after = MP.sanity_counts(words)
+    ok = sum(a[0] == b[0] + 1 and a[1] == b[1] + 1 for a, b in zip(after, before))
+    logger.info(f"HY4_MK11 real sanity program {when}: ran and counted on {ok} of {len(after)} chips")
+    assert ok == len(after), f"the sanity program {when}: {after}"
+    ttnn.deallocate(words)
+
+
+def prepare_step(chain, mesh, kv, N, steps, layout):
+    """Everything a decode step of the 8 rows needs on the device beside the weights: row j decodes step j of the
+    golden (position N - 1 + j) in user slot j of ``kv`` (the prefill stack's storage; the mock: random rows), its
+    selection every position up to its own. Returns the storage."""
+    st, n = chain.st, chain.n
+    chain.cfg = cfg = SL.SparseMlaConfig(rows_per_slot=MAX_SEQ // 32, num_layers=n)
+    chain.J = J = [j % steps for j in range(USERS)]
+    chain.positions = [N - 1 + j for j in J]
+    if is_mock():
+        latent, rope = hs.random_latents(cfg.users * n, cfg.rows_per_slot, cfg, seed=3)
+        packed = hs.pack_rows(mesh, latent[:, None], rope[:, None])
+        kv = ttnn.to_memory_config(packed, hs.kv_memory_config(mesh, cfg))
+    tables = []
+    for chip in range(TC.CHIPS):
+        lists = []
+        for p_u in chain.positions:
+            mine = [p for p in range(p_u + 1) if layout.chip(p) == chip]
+            lists.append(torch.tensor([layout.slot(p) for p in mine], dtype=torch.long))
+        tables.append(SL.selection_table(cfg, lists))
+    shards = [ttnn.from_torch(t[None, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT) for t in tables]
+    chain.sel = ttnn.to_device(ttnn.from_host_shards(shards, mesh.shape), mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    st.set_cache(cfg, kv, chain.sel)
+    if APPEND:
+        st.a.set_positions(chain.positions)
+    set_rope(chain)
+    chain.reset_streams()
+    ttnn.synchronize_device(mesh)
+    return kv
+
+
+def set_rope(chain):
+    cos, sin = rope_cos_sin(torch.tensor(chain.positions), chain.acfg)
+    chain.st.set_rope(*frames.rope_tables(cos, sin))
+
+
 @galaxy
 @pytest.mark.timeout(0)
 def test_real(mesh_device):
@@ -116,21 +169,7 @@ def test_real(mesh_device):
             bridge.release_model()
             mark("3 prefill weights released", t0)
             kv = bridge.kv_caches.kvpe.storage
-            # a program of ours that cannot stall anything, before the first fused program: one data-movement kernel
-            # on one core of every chip
-            from models.experimental.hy4_preview.fused.layer_common import transport as tp
-            from models.experimental.hy4_preview.fused.model import program as MP
-
-            words = tp.core_buffer(mesh, [MP.CANARY_CORE], 256, ttnn.uint32, width=16)
-            ttnn.synchronize_device(mesh)
-            before = MP.sanity_counts(words)
-            Stack.launch([("sanity", *MP.sanity_program(mesh, words))])
-            ttnn.synchronize_device(mesh)
-            after = MP.sanity_counts(words)
-            ok = sum(a[0] == b[0] + 1 and a[1] == b[1] + 1 for a, b in zip(after, before))
-            logger.info(f"HY4_MK11 real sanity program after the release: ran and counted on {ok} of {len(after)} chips")
-            assert ok == len(after), f"the sanity program after the prefill stack's release: {after}"
-            ttnn.deallocate(words)
+            run_sanity(mesh, "after the release")
         # 4. the fused step's L1 state and the decode weights
         t0 = time.perf_counter()
         chain = TC.Chain(mesh, load=False, attn_kwargs=dict(append=APPEND) if APPEND else None)
@@ -140,32 +179,11 @@ def test_real(mesh_device):
         chain.load_layers()
         mark("5 fused decode weights loaded", t0)
         # 6. the step on the prefill stack's storage
-        chain.cfg = cfg = SL.SparseMlaConfig(rows_per_slot=MAX_SEQ // 32, num_layers=n)
-        chain.J = J = [j % steps for j in range(USERS)]
-        chain.positions = [N - 1 + j for j in J]
-        if is_mock():
-            latent, rope = hs.random_latents(cfg.users * n, cfg.rows_per_slot, cfg, seed=3)
-            packed = hs.pack_rows(mesh, latent[:, None], rope[:, None])
-            kv = ttnn.to_memory_config(packed, hs.kv_memory_config(mesh, cfg))
-        tables = []
-        for chip in range(TC.CHIPS):
-            lists = []
-            for p_u in chain.positions:
-                mine = [p for p in range(p_u + 1) if layout.chip(p) == chip]
-                lists.append(torch.tensor([layout.slot(p) for p in mine], dtype=torch.long))
-            tables.append(SL.selection_table(cfg, lists))
-        shards = [ttnn.from_torch(t[None, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT) for t in tables]
-        chain.sel = ttnn.to_device(ttnn.from_host_shards(shards, mesh.shape), mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        st.set_cache(cfg, kv, chain.sel)
+        kv = prepare_step(chain, mesh, kv, N, steps, layout)
+        cfg = chain.cfg
         rows_before = None
-        if APPEND:
-            st.a.set_positions(chain.positions)
-            if not is_mock():
-                rows_before = own_rows(mesh, kv, cfg, layout, chain.positions, n)
-        cos, sin = rope_cos_sin(torch.tensor(chain.positions), chain.acfg)
-        st.set_rope(*frames.rope_tables(cos, sin))
-        chain.reset_streams()
-        ttnn.synchronize_device(mesh)
+        if APPEND and not is_mock():
+            rows_before = own_rows(mesh, kv, cfg, layout, chain.positions, n)
         if is_mock():
             Stack.launch(st.step_programs(audit=True))
             return
