@@ -31,6 +31,52 @@ def pct(a, q):
     return a[min(len(a) - 1, int(len(a) * q))] if a else None
 
 
+def merged_export(run: Path) -> str:
+    """The client's export + the requests it cancelled at the end of the run, which it does not record but which
+    took the engine's time: taken from the server's request log (prompt, requested output length, arrival) and
+    written as export records. Returns the path of the merged file (in the run's server directory)."""
+    export = run / "agentx" / "profile_export.jsonl"
+    lines = open(export).read().splitlines()
+    recs = [json.loads(line) for line in lines]
+    known = {r["metadata"]["x_request_id"] for r in recs}
+    by_stream = {}
+    for r in recs:
+        by_stream.setdefault(r["metadata"]["x_correlation_id"], []).append(r["metadata"])
+    snap = json.loads(open(run / "server" / "stats.jsonl").readline())
+    epoch0 = snap["time"] - snap["wall_s"]  # clock time of the scheduler's start
+    prof = [r["metadata"]["request_start_ns"] for r in recs if r["metadata"]["benchmark_phase"] == "profiling"]
+    t_prof = min(prof) / 1e9 if prof else 0.0
+    added = 0
+    for line in open(run / "server" / "requests.jsonl"):
+        q = json.loads(line)
+        rid = q["host"].get("x_request_id")
+        start = epoch0 + q["t_submit"] - q["host"]["total"]
+        if rid in known or q["reason"] != "cancelled" or start < t_prof:
+            continue
+        sid = q["host"]["x_correlation_id"]
+        sibs = by_stream.get(sid, [])
+        ref = sibs[-1] if sibs else {}
+        meta = {
+            "x_request_id": rid, "x_correlation_id": sid, "benchmark_phase": "profiling",
+            "root_correlation_id": ref.get("root_correlation_id", sid), "agent_depth": ref.get("agent_depth", 0),
+            "turn_index": max((m["turn_index"] for m in sibs), default=-1) + 1, "request_start_ns": int(start * 1e9),
+            "cancelled_by_client": True,
+        }  # fmt: skip
+        if ref.get("parent_correlation_id"):
+            meta["parent_correlation_id"] = ref["parent_correlation_id"]
+        latency = (q["done"] or 0.0) + q["host"]["total"]
+        ttft = (q["first"] + q["host"]["total"]) if q["first"] is not None else latency
+        metrics = {
+            "input_sequence_length": {"value": q["prompt"]}, "output_sequence_length": {"value": q["max_new"]},
+            "time_to_first_token": {"value": ttft * 1e3}, "request_latency": {"value": latency * 1e3},
+        }  # fmt: skip
+        lines.append(json.dumps({"metadata": meta, "metrics": metrics}))
+        added += 1
+    out = run / "server" / "merged_export.jsonl"
+    out.write_text("\n".join(lines) + "\n")
+    return str(out), added
+
+
 def load_workload(export: str):
     """``workload.load`` + what the warmup left in the cache: the longest prompt a stream sent in the warmup
     phase (``workload.load`` reads it from ``error_isl`` only, which a warmup request that succeeded lacks)."""
@@ -143,18 +189,38 @@ def server_window(run: Path, t0: float, t1: float) -> dict:
 
 
 def simulate(run: Path, duration: float, concurrency: int = 16) -> dict:
-    """``duration``: the client's profiling time (it issues nothing after it and waits for what is in flight)."""
+    """``duration``: the client's profiling time. The simulator ends the run as the client does (``PolicySim``:
+    nothing issued after it, 30 s of grace, the rest cancelled and not counted)."""
     cfg = ServeConfig.load(str(run / "server" / "config.json"))
-    reqs, trees = load_workload(str(run / "agentx" / "profile_export.jsonl"))
-    out = {"requests_in_workload": len(reqs), "trees": len(trees)}
+    path, added = merged_export(run)
+    reqs, trees = load_workload(path)
+    out = {"requests_in_workload": len(reqs), "trees": len(trees), "cancelled_requests_added": added}
     kw = dict(hold_truncated=True, stop_arrivals_at=duration)
-    duration = duration + 7200.0
+    T = duration + 30.0
     # the simulator's own rules at the run's parameters
-    r = sim_policy.run(reqs, trees, ServeConfig.load(None, **{**vars(cfg), "policy": "prefill_first", "queue": "fifo", "row_quantum": 0, "trim": False}),
-                       concurrency, duration, round_robin=True, store_costs=False, fix_compaction=False, **kw)  # fmt: skip
-    out["sim_rules"] = r
-    out["loop_rules"] = sim_policy.run(reqs, trees, cfg, concurrency, duration, **kw)
+    rules = {**vars(cfg), "policy": "prefill_first", "queue": "fifo", "row_quantum": 0, "first_burst": 0, "trim": False}
+    out["sim_rules"] = sim_policy.run(reqs, trees, ServeConfig.load(None, **rules), concurrency, T,
+                                      round_robin=True, store_costs=False, fix_compaction=False, **kw)  # fmt: skip
+    out["loop_rules"] = sim_policy.run(reqs, trees, cfg, concurrency, T, **kw)
     return out
+
+
+def emitted_in(run: Path, t0: float, seconds: float) -> float:
+    """Tokens per second the server emitted in [t0, t0 + seconds] (the 10 s snapshots, interpolated)."""
+    snaps = [json.loads(line) for line in open(run / "server" / "stats.jsonl")]
+
+    def at(t):
+        prev = snaps[0]
+        for s in snaps:
+            if s["time"] >= t:
+                if s is prev or s["time"] == prev["time"]:
+                    return s["rows_served"]
+                f = (t - prev["time"]) / (s["time"] - prev["time"])
+                return prev["rows_served"] + f * (s["rows_served"] - prev["rows_served"])
+            prev = s
+        return snaps[-1]["rows_served"]
+
+    return (at(t0 + seconds) - at(t0)) / seconds
 
 
 def main(argv=None):
@@ -171,20 +237,27 @@ def main(argv=None):
         argv = (run / "run.log").read_text()
         profiling = float(argv.split("--benchmark-duration ")[1].split()[0]) if "--benchmark-duration " in argv else 900.0
         sim = simulate(run, profiling) if c.get("ok") else {}
-        w = server_window(run, c["t0"], c["t1"]) if c.get("ok") else {}
+        w = server_window(run, c["t0"], c["t0"] + profiling) if c.get("ok") else {}
+        if c.get("ok"):
+            w["emitted_per_s"] = emitted_in(run, c["t0"], profiling)
+            srv = [json.loads(line) for line in open(run / "server" / "requests.jsonl")]
+            cut = [q for q in srv if q["reason"] == "cancelled" and q["max_new"] > 1]
+            c.update(cancelled_at_end=len(cut), cancelled_tokens=sum(q["generated"] for q in cut))
         allout[run.name] = {"config": cfg, "client": c, "server": s, "server_profiling": w, "sim": sim}
         print(f"\n== {run.name}: decode pass {cfg['decode_pass_s'] * 1e3:g} ms, KV {cfg['kv_tokens'] / 1e6:g} M, {cfg['policy']}"
-              f"{'(' + str(cfg['policy_k']) + ')' if cfg['policy'] in ('ratio', 'fill_rows') else ''} / {cfg['queue']} / quantum {cfg['row_quantum']}")  # fmt: skip
+              f"{'(' + str(cfg['policy_k']) + ')' if cfg['policy'] in ('ratio', 'fill_rows') else ''} / {cfg['queue']} / "
+              f"rows: {'burst ' + str(cfg.get('first_burst')) if cfg.get('first_burst') else ('quantum ' + str(cfg['row_quantum']) if cfg['row_quantum'] else 'kept')}")  # fmt: skip
         if not c.get("ok"):
             print("  no successful profiling request", c)
             continue
         tps = c.get("aiperf_output_token_throughput")
-        print(f"  client: {tps:.1f} tok/s (aiperf), {c['output_tokens'] / dur:.1f} = {c['output_tokens']} tokens of {c['ok']} requests / {dur:g} s; "
-              f"errors {c['errors']}, cancelled {c['cancelled']}, output-length mismatches {c['osl_mismatch_nonzero']}")  # fmt: skip
+        phase = c["output_tokens"] / tps
+        print(f"  client: {tps:.1f} tok/s (aiperf) = {c['output_tokens']} tokens of {c['ok']} completed requests / {phase:.1f} s; cancelled at the end "
+              f"{c['cancelled_at_end']} requests with {c['cancelled_tokens']} tokens generated; errors {c['errors']}, output-length mismatches {c['osl_mismatch_nonzero']}")  # fmt: skip
         print(f"          prompt p50 {c['isl_p50']:.0f} mean {c['isl_mean']:.0f}, output p50 {c['osl_p50']:.0f} mean {c['osl_mean']:.0f}, {c['streams']} conversations; "
               f"TTFT p50 {c['ttft_p50']:.2f} p90 {c['ttft_p90']:.1f} p99 {c['ttft_p99']:.1f} s; ITL p50 {c['itl_p50_ms']:.1f} p90 {c['itl_p90_ms']:.1f} ms; "
               f"longest gap in a request p50 {c['gap_p50']:.2f} p90 {c['gap_p90']:.1f} max {c['gap_max']:.1f} s")  # fmt: skip
-        print(f"  server, profiling phase ({w['seconds']:.0f} s): prefill {w['share_prefill']:.1%} decode {w['share_decode']:.1%} copies {w['share_copies']:.2%} "
+        print(f"  server, the {profiling:g} s of profiling: {w['emitted_per_s']:.1f} tok/s emitted; prefill {w['share_prefill']:.1%} decode {w['share_decode']:.1%} copies {w['share_copies']:.2%} "
               f"tables {w['share_tables']:.2%} loop {w['share_loop']:.2%} idle {w['share_idle']:.1%}; rows/pass {w['rows_per_pass']:.2f}; {w['prefill_passes']} prefill passes "
               f"for {w['prefill_tokens']} of {w['prompt_tokens']} prompt tokens; {w['table_writes']} table writes, {w['swaps']} swaps, {w['rebinds']} hand-overs; "
               f"evictions {w['evictions']} ({w['reprefill_tokens']} tokens again); passes ended {w['late_s'] * 1e3:.0f} ms late in all")  # fmt: skip
@@ -192,17 +265,14 @@ def main(argv=None):
               f"peak {s['peak_kv_tokens'] / 1e6:.2f} M in {s['peak_conversations']} conversations")  # fmt: skip
         print(f"          host per request p50 {s['host_p50_ms']:.1f} p90 {s['host_p90_ms']:.1f} max {s['host_max_ms']:.0f} ms "
               f"(incremental p50 {s['host_incremental_p50_ms'] or 0:.1f}, whole p50 {s['host_whole_p50_ms'] or 0:.0f} ms x {s['host_whole_n']}); {s['encoder']}")  # fmt: skip
-        # the client divides by the time from the start of the phase to its end, which is some seconds after the
-        # last response; the simulator's figure gets the same tail
-        tail = c["output_tokens"] / tps - c["window_s"]
-        print(f"  client's time base: last response at {c['window_s']:.1f} s, phase end {tail:.1f} s later")
         for label, key in (("simulator's rules", "sim_rules"), ("loop's rules", "loop_rules")):
             r = sim[key]
-            r["aiperf_equivalent"] = r["output_tokens_completed"] / (r["client_duration"] + tail)
-            r["measured_vs_sim"] = tps / r["aiperf_equivalent"] - 1
-            print(f"  sim, {label:17s}: {r['aiperf_equivalent']:.1f} tok/s ({r['measured_vs_sim']:+.1%} measured against it): {r['output_tokens_completed']} tokens of "
-                  f"{r['completed']} requests, last response at {r['client_duration']:.1f} s; TTFT p50 {r['ttft_p50']:.2f} p90 {r['ttft_p90']:.1f}; ITL p50 {r['itl_p50_ms']:.1f} p90 {r['itl_p90_ms']:.1f}; "
-                  f"gap p50 {r['gap_p50']:.2f} p90 {r['gap_p90']:.1f}; rows {r['rows_per_pass']:.2f}; {r['chunk_passes']} prefill passes; evictions {r['evictions']}")  # fmt: skip
+            r["measured_vs_sim"] = tps / r["client_tokens_per_s"] - 1
+            r["emitted_vs_sim"] = w["emitted_per_s"] / r["emitted_in_profiling"] - 1
+            print(f"  sim, {label:17s}: client {r['client_tokens_per_s']:.1f} tok/s (measured {r['measured_vs_sim']:+.1%}): {r['client_tokens']} tokens of {r['client_requests']} requests, "
+                  f"{r['client_cancelled']} cancelled with {r['client_cancelled_tokens']} tokens; emitted {r['emitted_in_profiling']:.1f} (measured {r['emitted_vs_sim']:+.1%}); "
+                  f"TTFT p50 {r['ttft_p50']:.2f} p90 {r['ttft_p90']:.1f}; ITL p50 {r['itl_p50_ms']:.1f} p90 {r['itl_p90_ms']:.1f}; rows {r['rows_per_pass']:.2f}; "
+                  f"{r['chunk_passes']} prefill passes; evictions {r['evictions']}")  # fmt: skip
     if args.json:
         Path(args.json).write_text(json.dumps(allout, indent=1, default=str))
 
