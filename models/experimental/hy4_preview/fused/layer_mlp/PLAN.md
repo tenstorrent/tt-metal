@@ -294,3 +294,115 @@ rows, 39 k to 44 k at 16: 1.35x to 1.5x.
 4. The root's site, 33 us, of which the fn pages from DRAM are a large part (the site alone is 21 us at 16 cores
    with resident parameters).
 5. Idle rows: a row mask in the hub (12 to 16 us when some rows are idle).
+
+## 15. A second expert layout: 8 chips per group (`MlpLayer(split="tp8g4")`; note written 2026-11-20 17:30 UTC, before any board run)
+(Section 14 is on the unmerged branch hy4-kernel/mlp-time; the number is kept free for it.)
+Why: prefill and decode hold the routed experts twice and the two sets do not fit at 78 layers; the direction is one
+copy with every routed expert split over 8 chips. This section is the decode side of that layout, next to tp32, off
+by default. No kernel text changes: the build is Python (fused/moe/prepare.py, layer_mlp/program.py,
+model/program.py, model/convert.py) and compile-time arguments the kernels already have.
+
+### 15.1 The map and the files
+Mesh 8 rows x 4 columns, chips row-major (chip c = 4 row + column). Group g = mesh COLUMN g = chips {4 k + g}; it
+owns the routed experts [64 g, 64 g + 64) and nobody else holds them. Chip (row k, column g) holds slice k of each
+of its group's experts: intermediate channels [256 k, 256 k + 256), `layout.tp_share(8)` = P 8, S 1 (one gate|up
+pair of 221,184 B per bank and expert; expert 2,654,208 B a chip against 663,552 B at tp32).
+`prepare.chip_group("tp8g4", c)` = (c % 4, c // 4); `MlpLayer.group(coord)` = (column, row).
+Files `<out>/layer<L>/tp8g4/chipNN.{gate_up,down}.tensorbin`, per chip 66 entries: local ids 0..63 = experts
+64 g .. 64 g + 63, then two entries for the shared expert's two BFP4 terms (15.2), ZERO on the groups that do not
+hold it (never read; a mesh tensor needs one shape for all its shards): 175 MB a chip and layer, 5.6 GB a layer on
+disk and in DRAM, against 171 MB / 5.48 GB at tp32 (the padding is 3 % of it).
+The layout is a parameter: `MlpLayer(split=)`, `Stack(mlp_split=)`, `convert.py --split`; tp32 is the default
+everywhere and its descriptors are built by the same lines as before.
+Each chip's hub runs the whole router and builds the union of ITS group only: `hub_router.cpp`'s compile-time
+arguments 12 (expert_base = 64 g), 13 (expert_count = 64), 14 (n_plain), 15 (plain_id0 = 64), set chip by chip in
+`MlpLayer._group_args`; `prepare.chip_union` is the host mirror (`layout.union_of(base, count)` plus the plain slot).
+
+### 15.2 The shared expert: option (a), built
+It lives on ONE group at P 8 (`prepare.GROUP_SHARED` = 3, not the root's column): n_plain = 1 on those 8 chips,
+0 on the other 24; entries 64, 65 of their streams. No kernel change, and the shared expert is stored once.
+Cost from the recorded picks (mk11_picks.pt, 8 rows from the three texts, 77 layers, 154,000 (step, layer) samples):
+mean union 53.2; the busiest group holds 16.7 routed experts on average (median 17, p99 22, max 29 of 64); with the
+shared expert's 2 entries on a fixed group the busiest chip streams 17.4 entries (17.37 to 17.41 whichever group):
+46.1 MB a layer against 36.7 MB at tp32 (53.2 + 2 entries x 0.66 MB): x 1.26.
+Not built: (b) two shares in one program (kernel work); (c) zero-padded to P 8 everywhere (the 4 x bytes on every
+chip: +5.3 MB on the busiest chip where (a) adds 1.8). Rotating the group by layer is not proposed: the expected
+busiest chip is the same for every fixed group, and choosing per layer the group the recorded picks load least
+gives 17.1 entries instead of 17.4 (-0.8 MB, 1.7 %) at the price of one MoE program per choice (n_plain is a
+compile-time argument: 4 programs instead of 1) or of a kernel change.
+
+### 15.3 Layer 0's dense FFN stays tp32
+`Stack._mlp(dense=True)` is a second `MlpLayer` with its own program already (no router, given routing, 9 plain
+entries of two terms): it keeps split tp32 and its files. Cost: nothing new. L1: its buffers are the tp32 sizes
+(below) and its tensors are the shared ones; compile variants: the dense program never shared a binary with the MoE
+program (other defines, its own sync words). Dealing the 9 slices over the groups (3 / 2 / 2 / 2 at P 8) would
+make group 0's chips stream 15.9 MB where every chip streams 11.9 MB today, for one layer of 78: not proposed.
+
+### 15.4 Program variants
+Kernel binaries of the half over the 32 chips (mock, log tp8_mlp_mock_2): 32 at tp32, 35 at tp8g4. The three more
+are `mlp_hub.cpp`: one per group for the 31 chips (expert_base, n_plain) and the root's (group 0, its own instance),
+5 instead of 2. Every other source keeps its count; all of them are new binaries once (P 8, S 1). Kernels per chip
+are unchanged (13 / 15 / 18), so nothing is added to a launch. Compile: the mock session that first built the
+tp8g4 half took 30 s for the two layouts against 5 s with the cache warm (tp8_mlp_mock_1 against _2): about 25 s,
+once. Program-cache entries of the model are the same in both layouts (one MoE MLP program for all layers).
+base / count / n_plain as runtime arguments would save 3 hub binaries and nothing at run time; they would only be
+needed for a shared group chosen per layer (15.2). Kept compile-time.
+
+### 15.5 L1 at P 8, S 1 (mock; logs tp8_mlp_mock_2, tp8_model_mock_1)
+The gate|up weight ring does NOT grow: a 221 KB pair is streamed as 4 blocks of 55,296 B into the same ring of 3
+blocks. What grows is the activation buffer, on EVERY core (it is at one address for the finishers' multicast):
+NF x SL x P tiles = 67,584 B at P 2, 270,336 B at P 8 (+202,752); the down ring 69,120 -> 82,944 B and the
+finisher's output ring 8,192 -> 32,768 B. Circular buffers per core role, B (tp32 -> tp8g4):
+| role | tp32 | tp8g4 |
+|---|---|---|
+| hub, sender, cores without a role | 351,616 | 554,368 |
+| gate\|up | 521,600 | 724,352 |
+| down | 423,808 | 640,384 |
+| finisher | 361,856 | 589,184 |
+| router | 418,176 | 620,928 |
+| reduce (heads) | 376,192 | 578,944 |
+| root site core, half alone / in the model | 568,704 / 580,992 | 771,456 / 783,744 |
+With the persistent tensors:
+| form | tensors | worst core tp32 | worst core tp8g4 |
+|---|---|---|---|
+| the half alone, its own tensors (702,720 B) | 702,720 | root site 1,271,424 (156,096 free) | root site 1,474,176: 46,656 B OVER; other chips' gate\|up 1,427,072 (448 free) |
+| the half alone, `MlpLayer(arena=True)` | 407,808 | 976,512 | root site 1,179,264 (248,256 free) |
+| the model (6 layers, mock) | 412,864 | P2 1,142,656 (284,864 free); MLP root 993,856 | MLP root site 1,196,608 (230,912 free); other chips 1,137,216 |
+So in the form that serves (fused/model: transport and hub x / output on the arena) it fits, and the MLP program on
+the root becomes the tightest program of the step (230,912 B free against P2's 284,864). The half ALONE with its own
+tensors does not fit the root: what gives is where the stand-alone half keeps its transport and hub buffers, not S
+or the cores per bank: `MlpLayer(arena=True)` puts them on one L1 tensor of 294,912 B with the model's ranges
+(staging, landings, hub x / out; five different cores: model/PLAN.md section 2), and is the default for a grouped
+split. tests/test_split.py runs BOTH layouts in that form, so the comparison is like for like.
+Units: 65 slots x 8 = 520 of MAX_UNITS 640; max_slots 65 of MAX_SLOTS 80.
+
+### 15.6 Uneven work and the wait graph
+A chip's list is its group's part of the union: 0 slots (nobody picked the group, and it is not the shared
+expert's) up to 65 (8 rows x 8 picks all in the shared expert's group). In the recorded picks no group was ever
+empty; both ends are tests (crafted picks: tests/test_split.py test_crafted; one chip: moe/tests/test_group_chip.py).
+With U = 0 a chip does what the piece does for an empty union (down_writer.cpp: zero tiles to the output buffer and
+its count on SEM_OUT; gate|up and finishers have no items; the router ran as always): its partial is zero and it
+hands it on as any other, about a router phase after x.
+Section 6's graph holds unchanged, because no wait in it is on a LIST: every wait is on a count of cores or parts
+(SEM_OUT = the chip's down cores, W_S1 = the row's 4 chips x parts, W_S2 = 8 heads x parts, ready bits), and every
+edge still goes to a lower rank. What changes is only the times: an idle chip is ready about 70 us after x, the
+busiest later than today. An early partial is a plain L1 write into the head's stage-1 landing (reduce cores, which
+the MoE does not use) and its count; the head sums when all four are in, as today when chips finish 143 to 195 us
+apart. Launch order is as today (a head is launched before its row's members, the root first), so a count cannot
+be zeroed after it landed. Bounds: a full group is about 4 x today's largest stream on that chip (172 MB): well
+under a ms against bounded waits of 0.1 s and more (HY4_SPIN_LIMIT, HY4L_WAIT_LIMIT, the model's canary limit).
+
+### 15.7 What assumed "every chip carries the same list"
+In the kernels, the transport and the reduce: nothing (partials are [8, 6144] BF16 whatever made them; the picks
+buffer on every hub still holds all 8 picks of every row). On the host: the per-chip golden of
+tests/test_mlp_layer.py (`Weights.moe(per_chip=True)`: now by split) and its PCC of a partial, which does not exist
+for a zero partial (now: such a chip's partial must be zero bit for bit). The latency test's "bytes per chip".
+
+### 15.8 Paths that have never run on the board, and the order
+New on the board (compile-time variants of code that has run; no new kernel text): the router hub with
+expert_base / expert_count at P 8 (expert parallel ran base / count at P 64; tp8 ran with the host's routing);
+P 8, S 1 with the rectangular placement, 4 down cores per bank (6 output columns a core, DenseSplitAcc) and the
+plain slot of two terms (PLAIN_TERMS at pb 1: 8 blocks an item); U = 0 behind the router; 65 slots x 8 units; the
+hifi_mm kernels (the model's "p02") at P 8; chips of one program running different lists; the stand-alone half on
+its own arena. Order: one chip (test_group_chip.py: empty first, alone), the half's rungs solo / pair_row /
+pair_col / 32 chips, crafted ends, layers 1 to 5 in both layouts, latency, then the 6-layer step.

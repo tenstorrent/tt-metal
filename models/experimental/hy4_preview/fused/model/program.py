@@ -142,11 +142,15 @@ class Stack:
         alias_hub=True,
         canary=True,
         parse_only=False,
+        mlp_split="tp32",
     ):
         """canary: the heads but the root carry kernels/canary.cpp in P2 and in the MLP program (read_canary).
         parse_only: every sender of the three programs is built parse-only (it writes its argument table as it read
         it to a page and sends nothing; the other kernels run into their bounded waits): ``attn_kwargs`` must then
-        hold parse_only=True for the attention half; check_parsed compares the pages."""
+        hold parse_only=True for the attention half; check_parsed compares the pages.
+        mlp_split: the MoE layers' expert layout (MlpLayer(split=): "tp32" or "tp8g4", fused/layer_mlp/PLAN.md section
+        15); the dense FFN of layer 0 keeps tp32."""
+        self.mlp_split = mlp_split
         assert M.SITE == A.SITE, "the two halves place the root's site differently"
         assert M.PAYLOAD == A.PAYLOAD
         self.mesh = mesh_device
@@ -240,7 +244,7 @@ class Stack:
             self.mlps[dense] = M.MlpLayer(
                 self.mesh, chips=self.chips, dense=dense, timing=self.timing, wait_limit=self.wait_limit, moe_kwargs=kwargs,
                 layer_args=True, site=self.site, site_tensors=dict(streams=a.streams, f=a.f, y=a.y, xn=a.xn),
-                transport=self._transport, hub_tensors=hub,
+                transport=self._transport, hub_tensors=hub, split="tp32" if dense else self.mlp_split,
             )
         return self.mlps[dense]
 

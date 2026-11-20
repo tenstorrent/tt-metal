@@ -73,11 +73,16 @@ def build_random(mesh_device, layers, dense_first=True, small_streams=True, moe_
 
 
 @galaxy
+@pytest.mark.parametrize("split", ["tp32", "tp8g4"])
 @pytest.mark.parametrize("layers", [1, 2, 6], ids=["one", "two", "six"])
-def test_mock(mesh_device, layers):
+def test_mock(mesh_device, layers, split):
+    """split: the MoE layers' expert layout (Stack(mlp_split=); fused/layer_mlp/PLAN.md section 15); tp32 is the
+    default and its lines are the ones this test always logged."""
     if not is_mock():
         pytest.skip("the mock's compile and size check")
-    st = build_random(mesh_device, layers, dense_first=layers > 1)
+    st = build_random(mesh_device, layers, dense_first=layers > 1, mlp_split=split)
+    if split != "tp32":
+        logger.info(f"HY4_MK11 mock {layers} layer(s): the lines that follow are with the MoE layers' experts as {split}")
     programs = st.step_programs(audit=True)
     entries = []
     for name, io, desc in programs:

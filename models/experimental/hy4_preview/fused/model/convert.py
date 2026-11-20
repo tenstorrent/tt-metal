@@ -13,6 +13,8 @@ module writes <out>/layer<L>/tp32/files.json: {"layer", "split", "complete": tru
 sha256]}}. A layer whose files.json says complete and whose files have the recorded sizes is skipped (--verify
 also re-hashes every file and reports the layers that differ). A layer that was interrupted has no files.json and
 is converted again.
+--split tp8g4 writes the "8 chips per group" layout of the MoE layers (fused/moe/prepare.py, layer_mlp/PLAN.md
+section 15) under <out>/layer<L>/tp8g4/ in the same way; layer 0 (the dense FFN) has no such form and is skipped.
 
 The attention projections are not converted here: AttnLayer.set_weights builds a layer's three streams from the
 checkpoint when the layer is loaded (about 2 s a layer), in its own unit layout, which is not the layout
@@ -33,8 +35,8 @@ SPLIT = "tp32"
 CHIPS = 32
 
 
-def layer_dir(out, layer) -> Path:
-    return Path(out) / f"layer{layer}" / SPLIT
+def layer_dir(out, layer, split=SPLIT) -> Path:
+    return Path(out) / f"layer{layer}" / split
 
 
 def expected_files():
@@ -58,9 +60,9 @@ def hash_files(directory: Path, threads: int) -> dict:
     return {n: [(directory / n).stat().st_size, d] for n, d in zip(names, digests)}
 
 
-def state(out, layer, rehash=False, threads=8):
+def state(out, layer, rehash=False, threads=8, split=SPLIT):
     """("complete" | "missing" | "broken: ...", manifest or None) of a layer on disk."""
-    d = layer_dir(out, layer)
+    d = layer_dir(out, layer, split)
     path = d / "files.json"
     if not path.is_file():
         return "missing", None
@@ -92,15 +94,20 @@ def main():
     ap.add_argument("--layers", default="0-77")
     ap.add_argument("--out", default="/mnt/data/zni/hy4/kernel/weights/moe")
     ap.add_argument("--threads", type=int, default=16)
+    ap.add_argument("--split", default=SPLIT, help="tp32 (default) or tp8g4 (MoE layers only)")
     ap.add_argument("--verify", action="store_true", help="no conversion: check every layer's files against its manifest")
     ap.add_argument("--adopt", action="store_true", help="write files.json for layers that were converted before this module")
     args = ap.parse_args()
     layers = parse_layers(args.layers)
+    split = args.split
+    tag = "" if split == SPLIT else f" [{split}]"
+    if split != SPLIT:  # (layer 0's dense FFN stays tp32)
+        layers = [layer for layer in layers if layer != 0]
     if args.verify:
-        report = {layer: state(args.out, layer, rehash=True, threads=args.threads)[0] for layer in layers}
+        report = {layer: state(args.out, layer, rehash=True, threads=args.threads, split=split)[0] for layer in layers}
         bad = {k: v for k, v in report.items() if v != "complete"}
-        total = sum(sum(s for s, _ in state(args.out, k)[1]["files"].values()) for k, v in report.items() if v == "complete")
-        print(f"HY4_MK11 convert verify: {len(report) - len(bad)} of {len(report)} layers complete, {total} B; not complete: {bad}", flush=True)
+        total = sum(sum(s for s, _ in state(args.out, k, split=split)[1]["files"].values()) for k, v in report.items() if v == "complete")
+        print(f"HY4_MK11 convert verify{tag}: {len(report) - len(bad)} of {len(report)} layers complete, {total} B; not complete: {bad}", flush=True)
         return
     assert os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"), "host only: set TT_METAL_MOCK_CLUSTER_DESC_PATH"
     import torch
@@ -109,10 +116,10 @@ def main():
     from models.experimental.hy4_preview.fused.moe import prepare
 
     for layer in layers:
-        d = layer_dir(args.out, layer)
-        found, _ = state(args.out, layer)
+        d = layer_dir(args.out, layer, split)
+        found, _ = state(args.out, layer, split=split)
         if found == "complete":
-            print(f"HY4_MK11 convert layer {layer}: complete, skipped", flush=True)
+            print(f"HY4_MK11 convert{tag} layer {layer}: complete, skipped", flush=True)
             continue
         t0 = time.time()
         old = d / "manifest.json"
@@ -121,17 +128,17 @@ def main():
             info = json.loads(old.read_text())
         else:
             (d / "files.json").unlink(missing_ok=True)
-            info = prepare.prepare_layer(args.out, layer, SPLIT, dense=layer == 0)
+            info = prepare.prepare_layer(args.out, layer, split, dense=layer == 0)
         files = hash_files(d, args.threads)
         assert sum(s for s, _ in files.values()) == info["bytes"], (layer, info["bytes"])
         manifest = {
-            "layer": layer, "split": SPLIT, "complete": True, "entries": info["entries"], "bytes": info["bytes"],
+            "layer": layer, "split": split, "complete": True, "entries": info["entries"], "bytes": info["bytes"],
             "seconds": round(time.time() - t0, 1), "adopted": bool(args.adopt and have_all), "files": files,
         }
         tmp = d / "files.json.tmp"
         tmp.write_text(json.dumps(manifest, indent=1))
         tmp.replace(d / "files.json")
-        print(f"HY4_MK11 convert layer {layer}: {info['bytes']} B in {len(files)} files, {manifest['seconds']} s{' (adopted)' if manifest['adopted'] else ''}", flush=True)
+        print(f"HY4_MK11 convert{tag} layer {layer}: {info['bytes']} B in {len(files)} files, {manifest['seconds']} s{' (adopted)' if manifest['adopted'] else ''}", flush=True)
 
 
 if __name__ == "__main__":
