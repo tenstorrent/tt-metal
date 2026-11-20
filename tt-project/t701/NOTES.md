@@ -57,3 +57,24 @@ based on origin/ltx-rt ba46fbe2627 (checked 2026-11-20 02:09 PST: still the tip)
   (`models/tt_dit/tests/unit/test_minimax_h3_shape_cache.py`), packing and trace-release ids.
 - Not pushed with `ttp push` (target is ltx-rt through the review, no_push in the hand-off).
 - Device jobs: see `chain701.results` (job ids) and `compare.txt` (results).
+
+## Resume (2026-11-20 02:17 PST; budget spent, so the wake does only this)
+- Waiting on `chain701` (detached from run 2731): cold, base, new on blx06's broker, then the compare.
+  Done marker: `tt-project/t701/chain701.done` (the chain's exit code); detach rc:
+  `tt-project/state/runs/2731/chain701.rc`. Broker job ids: `tt-project/t701/chain701.state` and
+  `chain701.results` (one line per job: id, status, exit, complete marker, chips after).
+- When it ends, read `tt-project/t701/compare.txt` (the chain wrote it). To rerun the compare:
+  `python3 tt-project/t701/compare701.py /home/smarton/fasth3/data/t701/out_base /home/smarton/fasth3/data/t701/out_new`
+  (use `out_base2` / `out_new2` if `chain701.results` says the rerun was the one that completed).
+- Expected: chain exit 0; last line of compare.txt `bit-identical across arms for all 12 requests: yes`;
+  rows a0..a3 show `0 0` (nothing rebuilt in the new arm) and a lower preamble in the new column;
+  the line before the last gives the mean clip and preamble times of both arms for those requests.
+  Video `/home/smarton/fasth3/data/t701/out_new/a1.mp4`, still `.../out_new/a1_t3s.png`.
+- Then hand off: compare passes -> done with commit 80f95488283, the job ids, the compare result and
+  the time saved per clip as logged (cells: cold, base, new, compare). A job or the compare fails ->
+  failed, with the error (last 20 log lines of `data/t701/out_<job>/run.log`, first error line). No debugging.
+- Chain exit codes: 40 chip count changed (stop, tell the coordinator), 41/42/43 cold/base/new did not
+  complete twice, 1 a sha256 differs. If blx04 rebooted under it (no done marker, chain not running):
+  relaunch `ttp detach chain701 --idle-ok "waits on the blx06 broker" -- bash tt-project/t701/chain701.sh`.
+- Also pending from run 2731: `ttp checks --result tt-project/state/runs/2731` (the 10 exact CPU test ids
+  on 80f95488283) and `tt-project/state/runs/2731/slop701.log` (ttp slop on the diff).
