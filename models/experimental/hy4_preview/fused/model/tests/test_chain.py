@@ -725,6 +725,8 @@ def test_control():
     tag = "bfp4 experts" if bfp4 else "scaled"
     LAT = 512
     result = {}
+    kind = "bfp4" if bfp4 else ("scaled" if scaled else "exact")
+    keep = {"J": J, "rows": rows, "layers": {}, "logits": {}}  # per row, for reading single rows afterwards
     for layer in range(LAYERS):
         ref = _checkpoint_reference(layer)
         (gamma_attn,) = hy4_tensors([f"model.layers.{layer}.input_layernorm.weight"])
@@ -769,6 +771,9 @@ def test_control():
             variants[name] = golden_post(cfg, mid, f_mlp, post2)
             stage[name] = {"attn_in": x, "attn_out": f_attn, "streams_mid": mid, "mlp_in": x2, "mlp_out": f_mlp, "streams_out": variants[name], "ids": ids}
         del w
+        keep["layers"][layer] = {
+            name: {k: st_[k] for k in ("attn_out", "mlp_in", "mlp_out", "streams_out", "ids")} for name, st_ in stage.items()
+        }
         pg = lambda a, b: f"{pcc(a, b):.5f}/{gain(a, b):.4f}"
         upd = lambda s: s - emb
         if scaled or bfp4:
@@ -816,6 +821,20 @@ def test_control():
             f"{min(pcc(gl[r], logits[r]) for r in range(len(rows))):.6f}); top-1 equal to HF's on {int((logits.argmax(-1) == want).sum())} of "
             f"{len(rows)} rows, HF's token in the top 5 on {top5}"
         )
+        got = logits.argmax(-1)
+        margin = lambda r: float(gl[r].topk(2).values[0] - gl[r].topk(2).values[1])
+        logger.info(
+            f"HY4_MK11 control P{PROMPT} head on {name}, per row: differing (step, HF, got, HF's margin, row logits pcc) "
+            f"{[(int(J[r]), int(want[r]), int(got[r]), round(margin(r), 3), round(pcc(gl[r], logits[r]), 4)) for r in range(len(rows)) if got[r] != want[r]]}; "
+            f"row logits pcc {[round(pcc(gl[r], logits[r]), 4) for r in range(len(rows))]}"
+        )
+        keep["logits"][name] = logits
+    try:
+        path = DUMP[:-3] + f"_control_{kind}.pt"
+        torch.save(keep, path)
+        logger.info(f"HY4_MK11 control P{PROMPT}: per-row stages of {list(variants)} and the logits saved to {path}")
+    except Exception as error:  # the lines above are the result; the file is for later reading
+        logger.warning(f"HY4_MK11 control: per-row stages not saved: {error}")
 
 
 @galaxy
