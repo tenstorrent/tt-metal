@@ -22,17 +22,9 @@
 #include "api/compute/pack.h"
 #include "models/experimental/hy4_preview/fused/fidelity/kernels/hifi_mm.h"
 
-// Measurement only (probe "compute_stamps"): the core's wall clock at this kernel's steps, by the thread that takes
-// the step, into the core's sync words (local stores): 5 unpack: the start word read; 6 unpack: x there; 12 unpack:
-// the last block handed to the FPU; 13 math: the matmul's instructions issued; 14 math: the sigmoid's; 15 pack: the
-// score tile pushed. (router_writer.cpp leaves its own clock at x in word 7.)
-#ifdef ROUTER_CSTAMPS
-#define RC_MARK(THREAD, word) \
-    THREAD((*reinterpret_cast<volatile uint32_t*>(HY4_SYNC + 4 * (word)) = \
-                *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L)));
-#else
-#define RC_MARK(THREAD, word)
-#endif
+// (A probe that stamped the wall clock from these threads timed out on the board at its first run, 2026-11-20
+// 03:44 UTC, log mlpt_rt_rcs_plain: do not read RISCV_DEBUG_REG_WALL_CLOCK_L or store into L1 words from a compute
+// thread here without first proving it in a kernel of its own. It is removed.)
 
 void kernel_main() {
 #ifdef HY4_LAUNCH_ONLY  // measurement only: what launching this program costs
@@ -71,30 +63,24 @@ void kernel_main() {
         return;
     }
 
-    RC_MARK(UNPACK, 5)
     cb_wait_front(cb_x, x_tiles);
-    RC_MARK(UNPACK, 6)
     tile_regs_acquire();
     for (uint32_t k0 = 0; k0 < x_tiles; k0 += kb) {
         cb_wait_front(cb_w, kb);
         hifi_mm_block<passes, dest_layout, false>(cb_x, cb_w, k0, 0, 0, kb, 1);
         cb_pop_front(cb_w, kb);
     }
-    RC_MARK(UNPACK, 12)
-    RC_MARK(MATH, 13)
 #ifndef ROUTER_PLAIN
     hifi_mm_merge<1, dest_layout>();
 #endif
     sigmoid_tile_init();
     sigmoid_tile<VectorMode::R, false, DST_ACCUM_MODE, ROWS <= 4 ? 2 : ROWS / 2>(0);
-    RC_MARK(MATH, 14)
     tile_regs_commit();
     cb_reserve_back(cb_out, 1);
     tile_regs_wait();
     pack_tile(0, cb_out);
     tile_regs_release();
     cb_push_back(cb_out, 1);
-    RC_MARK(PACK, 15)
 #ifdef HY4_END_MARKS  // (test only) the unpack thread ended after the matmul
     UNPACK((*reinterpret_cast<volatile uint32_t*>(HY4_SYNC + 4 * 13) = 0xE0D20000u | x_tiles));
 #endif

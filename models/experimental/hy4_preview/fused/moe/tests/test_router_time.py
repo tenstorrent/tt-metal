@@ -68,8 +68,6 @@ VARIANTS = {
     "rall_launch": (dict(probes=("router_stamps",), router_mm="hifi4_plain", router_prefetch=144, router_rows=True, stream_rt=True, bias_rt=True, row_mask=True), True),
 }
 VARIANTS["rsplit144"] = (dict(probes=("router_stamps",), router_mm="hifi4", router_prefetch=144), True)
-VARIANTS["rcs_plain"] = (dict(probes=("router_stamps", "compute_stamps"), router_mm="hifi4_plain", router_prefetch=144), True)
-VARIANTS["rcs_split"] = (dict(probes=("router_stamps", "compute_stamps"), router_mm="hifi4", router_prefetch=144), True)
 VARIANTS["rcut2"] = (dict(probes=("router_stamps",), router_mm="hifi4_plain", router_prefetch=144, router_rows=True, router_cut2=True), True)
 DRAIN = dict(probes=("end_marks",), router_mm="hifi4_plain", router_prefetch=144, router_rows=True)
 STALL_US = 5.0  # a multicast that took longer than this to issue is a stall
@@ -111,7 +109,6 @@ def one_sample(op):
         "finish_first": [us(c[2]) for c in t["finish"]],
         "router": [(us(c[2]), us(c[3])) for c in t["router"]],
         "steps": [[us(v) for v in core] for core in op.read_router_steps()] if op.router_rows and "router_stamps" in op.probes else None,
-        "csteps": [[us(v) for v in core] for core in op.read_compute_steps()] if "compute_stamps" in op.probes else None,
         "relay": (t["relay"][0], us(t["relay"][1]), t["relay"][2], t["relay"][3]),
         "down": max(end(v) for v in t["down"].values()),
         "prof": [(us(a), us(b), us(c), n, k) for a, b, c, n, k in op.read_fin_prof()],
@@ -187,12 +184,6 @@ def report(label, samples):
             f"{min(s['relay'][0] for s in samples)}..{max(s['relay'][0] for s in samples)} a launch, the longest of a "
             f"launch {mmm([s['relay'][1] for s in samples])} us, over 5 us: {sum(s['relay'][2] for s in samples)} in all, "
             f"at most {max(s['relay'][3] for s in samples)} slots in one"
-        )
-    if samples[0].get("csteps"):
-        names = ("start word read", "x there", "last block handed to the FPU", "matmul issued", "sigmoid issued", "score tile pushed")
-        logger.info(
-            f"HY4_MLPT {label} router cores' compute steps, us after the core saw x (the latest core; min / median / max): "
-            + "; ".join(f"{name} {mmm([max(core[i] for core in s['csteps']) for s in samples])}" for i, name in enumerate(names))
         )
     if samples[0].get("steps"):
         names = ("the bias in hand", "lists cut and sent", "the other columns' lists in", "the row's result sent")

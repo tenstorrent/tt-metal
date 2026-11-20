@@ -452,10 +452,7 @@ class RoutedExperts:
         # "router_stamps" (with HY4_TIMING): every router core's cycles from x to its score tile and to its end.
         # Test only: "no_start" the hub does not send the router cores' start word (their bounded wait runs out);
         # "end_marks" the router cores' reader and compute leave a word when they end (read_end_marks).
-        # "compute_stamps" (with router_stamps, a hifi router_mm, not router_rows): the router cores' compute threads
-        # leave their clock at each step (read_compute_steps).
-        assert set(probes) <= {"fin_prof", "router_noread", "events", "router_stamps", "no_start", "end_marks", "compute_stamps"}, probes
-        assert "compute_stamps" not in probes or ("router_stamps" in probes and router_mm != "matmul" and not router_rows)
+        assert set(probes) <= {"fin_prof", "router_noread", "events", "router_stamps", "no_start", "end_marks"}, probes
         self.probes = tuple(probes)
         self.bias_correction = bias_correction
         # the router cores cut their 32 experts to each row's 8 best; the hub merges 8 lists instead of scanning 256
@@ -805,9 +802,6 @@ class RoutedExperts:
             r_cut = []
         if "router_stamps" in self.probes:
             w_def.append(("ROUTER_STAMPS", "1"))
-        if "compute_stamps" in self.probes:
-            w_def.append(("ROUTER_CSTAMPS", "1"))
-            c_def.append(("ROUTER_CSTAMPS", "1"))
         if self.router_prefetch:
             w_def.append(("ROUTER_EARLY", "1"))
             c_def.append(("ROUTER_DRAIN", "1"))
@@ -1068,18 +1062,6 @@ class RoutedExperts:
         words = ttnn.to_torch(self.sync).reshape(-1, 16).to(torch.int64) & 0xFFFFFFFF
         gx = self.placement.grid[0]
         return [[int(v) for v in words[c.y * gx + c.x, 12:16]] for c in self.r_cores]
-
-    def read_compute_steps(self):
-        """probes "compute_stamps": per router core, cycles after its BRISC saw x to: the start word read by the
-        unpack thread, x there, the last block handed to the FPU, the matmul's instructions issued, the sigmoid's,
-        the score tile pushed."""
-        words = ttnn.to_torch(self.sync).reshape(-1, 16).to(torch.int64) & 0xFFFFFFFF
-        gx = self.placement.grid[0]
-        out = []
-        for c in self.r_cores:
-            w = words[c.y * gx + c.x]
-            out.append([int((w[i] - w[7]) & 0xFFFFFFFF) for i in (5, 6, 12, 13, 14, 15)])
-        return out
 
     def read_end_marks(self):
         """probes "end_marks": per router core (the reader's word: 0xE0D0 | blocks issued; compute's: 0xE0D1 | tiles
