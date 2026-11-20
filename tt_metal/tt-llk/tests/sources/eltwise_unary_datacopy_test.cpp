@@ -38,6 +38,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     const std::uint32_t num_tiles           = NUM_BLOCKS * NUM_TILES_IN_BLOCK;
     const std::uint32_t src_handshake_iters = LOOP_FACTOR * _perf_src_handshake_iters_(tilize_en, num_tiles, num_faces);
+    const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces);
 
     static_assert(!(REINIT_PER_TILE && tilize_en), "per-tile init reissue covers the unpack_A copy only");
     const auto unpack_A_init = [&]()
@@ -110,12 +111,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         for (std::uint32_t j = 0; j < BLOCK_CT_DIM; j++)
                         {
                             _llk_unpack_tilize_wrapper_(
-                                L1_ADDRESS(buffer_A[read_offset]),
-                                j,
-                                formats.unpack_A_src,
-                                formats.unpack_A_dst,
-                                0 /* block_ct_dim */,
-                                ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces));
+                                L1_ADDRESS(buffer_A[read_offset]), j, formats.unpack_A_src, formats.unpack_A_dst, 0 /* block_ct_dim */, tensor_shape);
                         }
                     }
                 }
@@ -125,7 +121,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     }
     if constexpr (tilize_en)
     {
-        _llk_unpack_tilize_uninit_wrapper_(formats.unpack_A_dst, ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces));
+        _llk_unpack_tilize_uninit_wrapper_(formats.unpack_A_dst, tensor_shape);
     }
 }
 
@@ -158,7 +154,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     const std::uint32_t num_tiles           = NUM_BLOCKS * NUM_TILES_IN_BLOCK;
     const std::uint32_t src_handshake_iters = LOOP_FACTOR * _perf_src_handshake_iters_(tilize_en, num_tiles, num_faces);
-
     const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces);
 
     const auto datacopy_init = [&]()
