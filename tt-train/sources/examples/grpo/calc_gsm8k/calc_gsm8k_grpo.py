@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""GRPO on Calc-gsm8k with the calculator tool, from a tool-calling SFT checkpoint of Qwen3-1.7B-Base."""
+
+import argparse
+import logging
+import os
+from datetime import datetime, timezone
+
+from ttml.common.config import DeviceConfig, TrainingConfig, get_model_config, load_config
+from ttml.common.utils import get_tt_metal_runtime_root, set_seed
+from ttml.trainers import GRPOTrainer, get_grpo_config
+
+from calc_gsm8k_utils import CalculatorTool, correctness_reward, load_calc_gsm8k, tool_use_reward
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="GRPO calc-gsm8k tool-calling example")
+    parser.add_argument(
+        "--config",
+        default="tt-train/configs/training_configs/grpo_calc_gsm8k_qwen3_1p7b_remote_sync.yaml",
+        help="Training config path, relative to TT_METAL_RUNTIME_ROOT or absolute.",
+    )
+    args, _ = parser.parse_known_args()
+    return args
+
+
+if __name__ == "__main__":
+    logging.basicConfig(
+        level=os.environ.get("GRPO_LOGLEVEL", "INFO").upper(),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        force=True,
+    )
+
+    args = parse_args()
+
+    tt_metal_root = get_tt_metal_runtime_root()
+    config_path = args.config if os.path.isabs(args.config) else os.path.join(tt_metal_root, args.config)
+    raw = load_config(config_path)
+    training_config = TrainingConfig(raw)
+    set_seed(training_config.seed)
+
+    output_dir = os.path.join(
+        tt_metal_root,
+        "generated/tt-train/grpo_calc_gsm8k_run",
+        datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S"),
+    )
+
+    grpo_trainer = GRPOTrainer(
+        transformer_config=get_model_config(training_config.model_config),
+        device_config=DeviceConfig(raw),
+        model_source=raw["training_config"]["model_source"],
+        dataset_func=lambda: load_calc_gsm8k("train").shuffle(seed=training_config.seed),
+        config=get_grpo_config(raw, output_dir=output_dir),
+        reward_funcs=[correctness_reward, tool_use_reward],
+        optimizer_dict=raw["training_config"]["optimizer"],
+        tools=[CalculatorTool()],
+    )
+    grpo_trainer.train()
+    logging.info("CALC-GSM8K GRPO TRAINING COMPLETE")

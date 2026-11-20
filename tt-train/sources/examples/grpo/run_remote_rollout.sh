@@ -6,7 +6,7 @@
 # Both ranks run the same script; the ttt_remote_sync config makes rank 1
 # serve rollouts.
 #
-# Usage: run_remote_rollout.sh --example boolq|gsm8k [--split <dir in configurations/>]
+# Usage: run_remote_rollout.sh --example boolq|gsm8k|calc_gsm8k [--split <dir in configurations/>]
 #        [--config <yaml>] [--script <py>] [--hostfile <file>] [--rank-bindings <yaml>]
 
 set -euo pipefail
@@ -57,8 +57,13 @@ case "${EXAMPLE}" in
         : "${SCRIPT:=${GRPO_DIR}/gsm8k/gsm8k_training_example.py}"
         : "${CONFIG:=tt-train/configs/training_configs/grpo_gsm8k_qwen3_p6b_remote_rollout.yaml}"
         ;;
+    calc_gsm8k)
+        : "${SPLIT:=split_2_2}"
+        : "${SCRIPT:=${GRPO_DIR}/calc_gsm8k/calc_gsm8k_grpo.py}"
+        : "${CONFIG:=tt-train/configs/training_configs/grpo_calc_gsm8k_qwen3_1p7b_remote_sync.yaml}"
+        ;;
     *)
-        echo "--example must be boolq or gsm8k, got '${EXAMPLE}'" >&2
+        echo "--example must be boolq, gsm8k or calc_gsm8k, got '${EXAMPLE}'" >&2
         exit 1
         ;;
 esac
