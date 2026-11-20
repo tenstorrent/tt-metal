@@ -184,7 +184,7 @@ def build_both(b, mesh, monkeypatch, mark, during_reserve=None):
     reserve.plug()
     reserve.open()
     t_plug = time.perf_counter() - t_plug
-    chain = b.chain = TC.Chain(mesh, load=False)
+    chain = b.chain = TC.Chain(mesh, load=False, attn_kwargs=TR.attn_kwargs())
     st = chain.st
     mark("e1 fused L1 state", t0)
     t0 = time.perf_counter()
@@ -531,7 +531,11 @@ def test_coexist_trace(mesh_device, monkeypatch):
             rep("the ends built and run once")
         b.after_prefill_capture = lambda: rep("prefill stack built, captured, slots filled")
         J, gl, want, gold = None, None, None, None
-        label = f"coexist trace [{FORM}], {TC.LAYERS} layers, P{TC.PROMPT} [{TC.MOE_FIDELITY}]"
+        label = (
+            f"coexist trace [{FORM}], {TC.LAYERS} layers, P{TC.PROMPT} [{TC.MOE_FIDELITY}]"
+            + (f", append {TR.APPEND}" if TR.APPEND else "") + (", reader frames" if TR.READER_FRAMES else "")
+            + (f", latent scale {TC.LATENT_SCALE}" if TC.LATENT_SCALE else "")
+        )
         head, lm = TC.head_reference() if not is_mock() else (None, None)
 
         def check(results, what):
@@ -607,6 +611,8 @@ def test_coexist_trace(mesh_device, monkeypatch):
 
         def inputs():
             TR.set_rope(chain)
+            if TR.APPEND:
+                st.a.set_positions(chain.positions)
             if not with_ends:
                 chain.reset_streams()
             ttnn.synchronize_device(mesh)

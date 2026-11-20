@@ -1098,3 +1098,56 @@ if a step may not depend on the caller remembering it: not done, it would zero t
 A registered tensor that kernels keep up to date across steps is not this program's (Restore(hooks=...)): none in
 the forms built so far; the frame tables are written by the store from the host and only read by kernels, so their
 last host-written contents are their contents at rest (to be confirmed by the registry's listing with the append).
+
+## 30. Several rounds, several decode replays (mk11_coexist_multi, 2026-11-20 05:56 UTC, 135 s, passed; health 26a/b)
+
+Form "ends_first" with the restore trace, 6 layers, P1022, both models built: first 32 decode replays back to back
+with no prefill pass (the run the rounds are compared with), then 5 rounds of [a prefill pass by replay, one replay
+of the restore trace, the RoPE tiles from the host, 32 decode replays back to back and one wait]. Every replay
+decodes the same step (the ids input is not fed back in this trace).
+| | before any prefill pass | round 1 | 2 | 3 | 4 | 5 |
+|---|---|---|---|---|---|---|
+| ms per decode replay, 32 back to back (the step with its ends, 8 rows) | 4.676 | 4.675 | 4.675 | 4.669 | 4.665 | 4.667 |
+| prefill pass by replay, ms (+ its input) | | 30.7 (+1.2) | 29.7 (+5.4) | 30.4 (+3.8) | 29.8 (+1.3) | 29.8 (+3.0) |
+| restore replay with the host's wait, ms | | 3.8 | 0.2 | 0.3 | 0.2 | 0.2 |
+| RoPE tiles from the host, ms | | 1.0 | 0.9 | 0.9 | 1.1 | 0.8 |
+| tokens of the last replay equal to the reference run's (and to the golden's) | | 8 of 8 | 8 | 8 | 8 | 8 |
+| logits pcc against the reference run | | 0.999843 | 0.999886 | 0.999748 | 0.999751 | 0.999865 |
+Every status empty, the registry read back equal after each restore, canary 0, the prefill stack's caches after the
+five passes bit-equal to before anything of ours existed. No drift: a decode replay costs the same after a prefill
+pass as before one. The restore in place: 30 us ([restore + decode] 4.699 ms against 4.669 ms); 39 us as its own
+replay. (Comparisons with the golden here and in sections 26 to 29 are regressions against the goldens recorded
+with HF's half-split pairing: section 31.)
+
+## 31. The pairing of the RoPE dimensions as one switch (host only; nothing run on the board)
+
+The reference-health probes found that HF's modeling_hy_v4.py as it runs here pairs the roped dims half-split
+(i, i + d/2) while the checkpoint is trained interleaved (2i, 2i + 1) (DESIGN.md section 49): the goldens, the
+device and the prefill stack all follow HF's. On our side the pairing was fixed in two functions and is now one
+parameter, HY4_ROPE_PAIRING ("half_split" by default, "interleaved"), read at every call:
+- reference/attention.py: rope_pairing(), rope_cos_sin (cat(freqs, freqs) or each frequency twice in a row),
+  apply_rope (rotate_half or rotate_pairs). reference/indexer.py, attention_decode.py, decoder.py, mtp.py and the
+  host controls' reference (sparse_mla's _checkpoint_reference) go through these.
+- tt/frames.py: interleave_perm (the half-split-to-interleaved permutation, or the identity). attention_weights and
+  indexer_weights (the projections' row order: what fused/projections' layer_weights takes), rope_tables,
+  tail_to_device / index_to_device and their inverses all go through it. The device always rotates interleaved
+  pairs of ITS frame; under "interleaved" no row of a projection moves and the cached k_rope is in the
+  checkpoint's order.
+- this piece: tests/test_chain.rope_tiles (the one place the tests make the tiles) and the golden cache's rows
+  (frames.tail_to_device) follow without an edit.
+Checked on the host: tests/test_pairing.py (both pairings: the device's computation in its frame equals the
+reference's carried into it, q . k is the reference's, the default permutation unchanged, under "interleaved" pair
+(2i, 2i + 1) turns by frequency i and no weight row moves); the frames' own tests (tests/test_frames_host.py
+attention_frame and indexer_frame) pass under both; test_perms_and_constants there holds a literal of the old
+permutation and fails under "interleaved", as it should until it is parameterised.
+No edit falls in fused/projections or fused/layer_attn: their kernels rotate interleaved pairs of the device frame
+and take the rows' order from frames. What does change with the switch and is not in this repository's Python:
+every golden (recorded by reference/hf_harness.py from HF with the pairing switched in-process, as
+/mnt/data/zni/hy4/kernel/refhealth/rope_fix.py does; a golden should carry the pairing in its meta and be refused
+by find_decode_golden under the other one), the ttnn decode model's weight cache of the attention groups
+(decode-cache: rows stored permuted), the prefill stack's Hy4 conversion (its runners/hy4_checkpoint.py
+half_split_to_interleaved_perm / mla_rope_to_device_frame / index_k_device_perm and its weight cache: its
+owner's; tt/prefill_bridge.py passes no pairing and the stack reads none from its config), and every dump of this
+piece's accuracy runs.
+Cost of the goldens this piece uses, from their own meta (generate + record, CPU): L6 P1022 15 s, L6 P31 37 s,
+L78 P1022 1,496 s, L78 P31 832 s: about 40 minutes plus two loads of the 78-layer model.

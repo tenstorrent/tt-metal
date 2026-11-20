@@ -50,6 +50,19 @@ USERS = int(os.environ.get("HY4_REAL_USERS", "8"))
 # is the prefill stack's own (layer 0); "" (default): the rows of the decode positions stay the prefill stack's
 APPEND = os.environ.get("HY4_REAL_APPEND") or None
 MAX_SEQ = int(os.environ.get("HY4_REAL_MAX_SEQ", "8192"))
+# "1": sparse_mla's row reader takes its addresses from fused/kv_store's frame tables (AttnLayer(reader_frames=True):
+# identity tables on the prefill stack's slot-major storage)
+READER_FRAMES = os.environ.get("HY4_REAL_READER_FRAMES") == "1"
+
+
+def attn_kwargs():
+    """The attention half's switches of this run (the latent scale is test_chain's: HY4_LATENT_SCALE)."""
+    kw = {}
+    if APPEND:
+        kw["append"] = APPEND
+    if READER_FRAMES:
+        kw["reader_frames"] = True
+    return kw or None
 TRACE_REGION = 256 << 20
 galaxy = pytest.mark.parametrize(
     "device_params, mesh_device", [(dict(pb.device_params(), trace_region_size=TRACE_REGION), TC.MESH)], indirect=True, ids=["8x4"]
@@ -171,7 +184,7 @@ def test_real(mesh_device):
             run_sanity(mesh, "after the release")
         # 4. the fused step's L1 state and the decode weights
         t0 = time.perf_counter()
-        chain = TC.Chain(mesh, load=False, attn_kwargs=dict(append=APPEND) if APPEND else None)
+        chain = TC.Chain(mesh, load=False, attn_kwargs=attn_kwargs())
         st = chain.st
         mark("4 fused L1 state (arena 307,200 B and the rest)", t0)
         t0 = time.perf_counter()
