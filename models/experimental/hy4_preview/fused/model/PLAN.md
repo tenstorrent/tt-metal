@@ -836,3 +836,20 @@ the head readout as a pre-mix on the root's site with the head's site entry and 
 LM head then needs its input broadcast (X1 does that) and stays a ttnn matmul or becomes a streamed unit. The IN
 side is small already. Order of gain: the readout on the site (it also deletes the 786 KB all_reduce pair), then
 the greedy. Together they would bring the ends from 2.96 ms to roughly 0.6 to 0.9 ms (E).
+
+The same 78-layer job with `AttnLayer(latent_scale=1.0430)` (mk11_real_L78_scaled, 646 s; health pair
+mk11_health_14a/b), side by side with the run without it and with the host control's columns (section 18: the
+reference on stored rows 0.98927 without the scalar, 0.99304 with, 0.99344 on HF's own rows, on the P31 golden):
+| rows from the prefill stack, L78_P1022_T6 | without the scalar | latent_scale 1.0430 |
+|---|---|---|
+| logits pcc (row min) | 0.9544 (0.934) | 0.9575 (0.944) |
+| greedy token = HF's, of the 6 distinct steps; top-5 of 8 rows | 4 (misses at HF margins 0.017, 0.049); 7 | 4 (the same two); 8 |
+| attn_out gain per block of 6 layers | 0.953, 0.955, 0.954, 0.932, 0.922, 0.918, 0.929, 0.918, 0.878, 0.911, 0.904, 0.898, 0.882 | 0.993, 0.998, 0.997, 0.979, 0.967, 0.964, 0.969, 0.961, 0.926, 0.949, 0.954, 0.943, 0.933 |
+| streams gain after layers 5, 11, .., 77 | 1.024, 1.021, 1.005, 1.003, 0.994, 0.975, 0.956, 0.951, 0.922, 0.896, 0.863, 0.844, 0.866 | 0.999, 1.001, 0.996, 0.994, 0.991, 0.980, 0.959, 0.968, 0.954, 0.915, 0.879, 0.868, 0.949 |
+| streams pcc after layers 5, 11, .., 77 | 0.9977, 0.9961, 0.9953, 0.9935, 0.9800, 0.9811, 0.9677, 0.9746, 0.9632, 0.9399, 0.9085, 0.8813, 0.9258 | 0.9986, 0.9975, 0.9968, 0.9952, 0.9828, 0.9814, 0.9555, 0.9662, 0.9574, 0.9350, 0.8980, 0.8801, 0.9092 |
+| picks shared with HF | 83.9 % | 84.4 % |
+On the device the scalar gives the attention its gain back (0.95 -> 0.99 to 1.00 in the first 18 layers, +0.04 to
++0.05 everywhere) and the streams theirs up to about layer 35; the logits move from 0.9544 to 0.9575 and HF's token
+enters the top 5 on the eighth row; the two near-tie tokens stay missed, and the deep layers' streams pcc is not
+better (the drift there is picks and the prefill stack's own deep rows, section 25, not the cast's bias). One
+8-row step each: differences of this size at depth are inside the run-to-run spread of section 17.
