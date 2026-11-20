@@ -13,6 +13,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.common.sdpa_precision import sdpa_precision_for
 from models.demos.gemma4.custom_ops.qkv_norm_rope_prefill import QkvNormRopePrefill
 from models.demos.gemma4.tt.compute_config import (
     global_prefill_sdpa_fidelity,
@@ -1053,6 +1054,7 @@ def _sdpa_single_chunk(tt_q, tt_k, tt_v, config, seq_len, sliding_window, comput
                 device_grid=sdpa_device_grid(tt_q),
             ),
             compute_kernel_config=compute_kernel_config,
+            precision=sdpa_precision_for(compute_kernel_config),
         )
     return ttnn.transformer.scaled_dot_product_attention(
         tt_q,
@@ -1069,6 +1071,7 @@ def _sdpa_single_chunk(tt_q, tt_k, tt_v, config, seq_len, sliding_window, comput
             device_grid=sdpa_device_grid(tt_q),
         ),
         compute_kernel_config=compute_kernel_config,
+        precision=sdpa_precision_for(compute_kernel_config),
     )
 
 
@@ -1926,6 +1929,7 @@ def _prefill_forward_single(
                         device_grid=sdpa_device_grid(q_cat),
                     ),
                     compute_kernel_config=sdpa_ckc,
+                    precision=sdpa_precision_for(sdpa_ckc),
                 )
             else:
                 sdpa_full = ttnn.transformer.scaled_dot_product_attention(
@@ -1943,6 +1947,7 @@ def _prefill_forward_single(
                         device_grid=sdpa_device_grid(q_cat),
                     ),
                     compute_kernel_config=sdpa_ckc,
+                    precision=sdpa_precision_for(sdpa_ckc),
                 )
             q_cat.deallocate(True)
             k_cat.deallocate(True)
@@ -2522,6 +2527,7 @@ def prefill_forward(
             device_grid=sdpa_device_grid(tt_q),
         ),
         compute_kernel_config=sdpa_compute_kernel_config,
+        precision=sdpa_precision_for(sdpa_compute_kernel_config),
     )
     tt_q.deallocate(True)
     kept_kv = None
