@@ -1099,7 +1099,7 @@ A registered tensor that kernels keep up to date across steps is not this progra
 the forms built so far; the frame tables are written by the store from the host and only read by kernels, so their
 last host-written contents are their contents at rest (to be confirmed by the registry's listing with the append).
 
-## 30. Several rounds, several decode replays (mk11_coexist_multi, 2026-11-20 05:56 UTC, 135 s, passed; health 26a/b)
+## 30. Several rounds, several decode replays (mk11_coexist_multi, 2026-11-20 05:54 UTC, 135 s, passed; health 26a/b)
 
 Form "ends_first" with the restore trace, 6 layers, P1022, both models built: first 32 decode replays back to back
 with no prefill pass (the run the rounds are compared with), then 5 rounds of [a prefill pass by replay, one replay
