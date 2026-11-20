@@ -372,6 +372,8 @@ class RoutedExperts:
         hub_tensors=None,
         row_mask=False,
         probes=(),
+        fin_count="atomic",
+        router_mm="matmul",
     ):
         """router: the hub runs the router on the chip (8 router cores, one per 32 experts; set_router gives it the
         weights) instead of taking the routing result from the host. expert_base / expert_count: the chip's own
@@ -403,11 +405,26 @@ class RoutedExperts:
         # zero and its picks read ROW_IDLE. Without it every row picks 8 experts whatever it holds.
         assert not row_mask or router, "row_mask is the router's"
         self.row_mask = row_mask
+        # fin_count: how a finisher tells the chip that a slot's activation tiles are in place. "atomic" (as it was): a
+        # multicast atomic increment of its counter; "write": a multicast write of the counter's new value (the
+        # finisher is the counter's only writer). With six finishers a multicast atomic waits 5 to 65 us in its command
+        # buffer behind the other finishers' multicasts, a write does not; kernels/finish_writer.cpp FIN_COUNT_WRITE.
+        assert fin_count in ("atomic", "write"), fin_count
+        self.fin_count = fin_count
+        # router_mm: the router cores' matmul. "matmul": the standard matmul at HiFi4 (as it was; 31 us for the 192 K
+        # tiles with the weights resident: its own instruction stream is the bound, log mlpt_rt_noread). "hifi4":
+        # the experts' row matmul at all four fidelity phases with split accumulators and the FP32 merge
+        # (kernels/router_compute_hifi.cpp); "hifi4_plain": the same with one accumulator (every K tile added in
+        # order). The products are the same whole BF16 x BF16 products; the order of the FP32 additions differs.
+        assert router_mm in ("matmul", "hifi4", "hifi4_plain"), router_mm
+        self.router_mm = router_mm
         # probes: measurement only. "fin_prof" (with the HY4_TIMING define): every finisher leaves where its time
         # went in its own sync words (read_fin_prof). "router_noread": the router cores' stream reader hands compute
         # whatever its ring holds without reading (the scores are then meaningless: what the scores cost without
         # the stream).
-        assert set(probes) <= {"fin_prof", "router_noread"}, probes
+        # "events" (with HY4_TIMING): every finisher's multicasts and every gate|up core's hand-overs with their wall
+        # clock, in a probe buffer of 64 words a core (read_events).
+        assert set(probes) <= {"fin_prof", "router_noread", "events"}, probes
         self.probes = tuple(probes)
         self.bias_correction = bias_correction
         # the router cores cut their 32 experts to each row's 8 best; the hub merges 8 lists instead of scanning 256
@@ -486,6 +503,18 @@ class RoutedExperts:
             ),
         )
         self.defines.append(("HY4_SYNC", f"{self.sync.buffer_address()}u"))
+        if "events" in self.probes:
+            self.events = ttnn.from_torch(
+                torch.zeros(n_cores, 64, dtype=torch.int32),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=device,
+                memory_config=ttnn.MemoryConfig(
+                    ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+                    ttnn.BufferType.L1,
+                    ttnn.ShardSpec(self.grid_crs, [1, 64], ttnn.ShardOrientation.ROW_MAJOR),
+                ),
+            )
         self._core_words_key = None
         self.w_router = None
         # the hub's buffers
@@ -588,6 +617,8 @@ class RoutedExperts:
         hub_rt = ttnn.RuntimeArgs()
         io = [w_gate_up, w_down, self.x, self.meta, self.status, self.sync]
         io = [t for t in io if isinstance(t, ttnn.Tensor)]  # (hub buffers given as bare addresses are not tensors)
+        if "events" in self.probes:
+            io.append(self.events)
         if not self.router:
             hub_rt[self.hub.x][self.hub.y] = [self.x.buffer_address(), self.meta.buffer_address(), status_addr]
             kernels = [kernel("hub.cpp", h_crs, [CB_X, CB_META, K_TILES * ROW_TILE] + mc, hub_rt, writer_cfg)]
@@ -618,7 +649,7 @@ class RoutedExperts:
             writer_ct += [n.x, n.y]
         kernels += [
             kernel("stream_reader.cpp", g_crs, reader_ct, [], reader_cfg, stream=w_gate_up),
-            kernel("gate_up_writer.cpp", g_crs, writer_ct, [], writer_cfg),
+            kernel("gate_up_writer.cpp", g_crs, writer_ct, [], writer_cfg, self._probe_defines()),
             kernel(
                 gate_up_compute,
                 g_crs,
@@ -635,7 +666,11 @@ class RoutedExperts:
         fin_cc = [CB_PART, CB_SC, CB_OUT, S, f32_bits(10.0), f32_bits(-10.0), f32_bits(-3.0e38), P, NF]
         fin_cc += [f32_bits(self.bias_correction[0]), f32_bits(self.bias_correction[1])]
         kernels += [
-            kernel("finish_writer.cpp", f_crs, fin_ct, [], writer_cfg, [("HY4_FIN_PROF", "1")] if "fin_prof" in self.probes else []),
+            kernel(
+                "finish_writer.cpp", f_crs, fin_ct, [], writer_cfg,
+                ([("HY4_FIN_PROF", "1")] if "fin_prof" in self.probes else []) + self._probe_defines()
+                + ([("FIN_COUNT_WRITE", "1")] if self.fin_count == "write" else []),
+            ),  # fmt: skip
             kernel("finish_compute.cpp", f_crs, fin_cc, [], compute_cfg),
         ]
 
@@ -690,11 +725,21 @@ class RoutedExperts:
             math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
         )
         r_reader_def = [("STREAM_FIXED", "1")] + ([("HY4_NO_READ", "1")] if "router_noread" in self.probes else [])
+        if self.router_mm == "matmul":
+            r_compute = kernel("router_compute.cpp", r_crs, [CB_X, CB_W, CB_OUT, K_TILES, kb], [], hifi4)
+        else:  # hifi_mm sets the phases itself: the expert kernels' compute configuration
+            lofi = ttnn.ComputeConfigDescriptor(
+                math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True, math_approx_mode=False
+            )
+            r_compute = kernel(
+                "router_compute_hifi.cpp", r_crs, [CB_X, CB_W, CB_OUT, K_TILES, kb], [], lofi,
+                [("ROUTER_PLAIN", "1")] if self.router_mm == "hifi4_plain" else [],
+            )  # fmt: skip
         return [
             kernel("hub_router.cpp", h_crs, hub_ct, hub_rt, writer_cfg, defines=hub_def),
             kernel("stream_reader.cpp", r_crs, reader_ct, [], reader_cfg, defines=r_reader_def, stream=self.w_router),
             kernel("router_writer.cpp", r_crs, router_ct, [], writer_cfg, [d for d in rdef if d[0] != "HY4_BIAS_ARG"]),
-            kernel("router_compute.cpp", r_crs, [CB_X, CB_W, CB_OUT, K_TILES, kb], [], hifi4),
+            r_compute,
         ]
 
     def bias_args(self):
@@ -840,6 +885,27 @@ class RoutedExperts:
             "down": {b: [core(c) for c in self.d_cores[b]] for b in self.banks},
             "finish": [core(c) for c in self.fin],
         }
+
+    def _probe_defines(self):
+        return [("HY4_EVENTS", f"{self.events.buffer_address()}u")] if "events" in self.probes else []
+
+    def read_events(self):
+        """probes "events": {"finish": per finisher [(ready, write issued, increment issued, slots)], "gate_up":
+        {bank: per core [(packed, handed)]}}, cycles after each core's release."""
+        words = ttnn.to_torch(self.events).reshape(-1, 64).to(torch.int64) & 0xFFFFFFFF
+        gx = self.placement.grid[0]
+        row = lambda c: [int(v) for v in words[c.y * gx + c.x]]
+        fin = []
+        for c in self.fin:
+            w = row(c)
+            fin.append([tuple(w[1 + 4 * i : 5 + 4 * i]) for i in range(min(w[0], 15))])
+        gu = {}
+        for b in self.banks:
+            gu[b] = []
+            for c in self.g_cores[b]:
+                w = row(c)
+                gu[b].append([tuple(w[1 + 2 * i : 3 + 2 * i]) for i in range(min(w[0], 31))])
+        return {"finish": fin, "gate_up": gu}
 
     def read_fin_prof(self, sync=None):
         """probes "fin_prof": per finisher (multicast of activation tiles, waiting for partial sums, waiting for

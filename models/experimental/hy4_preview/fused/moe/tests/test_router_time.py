@@ -42,7 +42,20 @@ VARIANTS = {
     "noread": (dict(probes=("router_noread",)), False),  # measurement only: the scores without the weight stream
     "launch": (dict(stream_rt=True, bias_rt=True), True),
     "mask": (dict(row_mask=True), True),
+    # the finishers' multicasts one by one ("events" probe), with 6, 3, 2 and 1 finisher cores
+    "ev6": (dict(probes=("events",)), True),
+    "ev3": (dict(probes=("events",), finishers=3, max_slots=49), True),
+    "ev2": (dict(probes=("events",), finishers=2, max_slots=49), True),
+    "ev1": (dict(probes=("events",), finishers=1, max_slots=49), True),
+    # the finishers' counters by a multicast write instead of a multicast atomic increment
+    "fcw": (dict(probes=("events",), fin_count="write"), True),
+    # the router's matmul through hifi_mm
+    "hifi4": (dict(router_mm="hifi4"), True),
+    "plain4": (dict(router_mm="hifi4_plain"), True),
+    "hifi4_noread": (dict(router_mm="hifi4", probes=("router_noread",)), False),
+    "fcw_hifi4": (dict(fin_count="write", router_mm="hifi4"), True),
 }
+STALL_US = 5.0  # a multicast that took longer than this to issue is a stall
 
 
 def us(cycles):
@@ -81,7 +94,54 @@ def one_sample(op):
         "finish_first": [us(c[2]) for c in t["finish"]],
         "down": max(end(v) for v in t["down"].values()),
         "prof": [(us(a), us(b), us(c), n, k) for a, b, c, n, k in op.read_fin_prof()],
+        "events": events(op) if "events" in op.probes else None,
     }
+
+
+def events(op):
+    ev = op.read_events()
+    return {
+        "finish": [[(us(a), us(b), us(c), k) for a, b, c, k in f] for f in ev["finish"]],
+        "gate_up": {b: [[(us(a), us(c)) for a, c in core] for core in cores] for b, cores in ev["gate_up"].items()},
+    }
+
+
+def report_events(label, samples):
+    """Every multicast that took more than STALL_US to issue: which finisher, which of its multicasts, in which half
+    (the write of the tiles: ready -> write issued; the counter increment: write issued -> increment issued), when,
+    for how long, and what the other cores did meanwhile (multicasts the other finishers issued inside the window,
+    hand-overs the gate|up cores completed inside it)."""
+    stalls, clean = [], 0
+    for i, s in enumerate(samples):
+        fin = s["events"]["finish"]
+        gu = [h for cores in s["events"]["gate_up"].values() for core in cores for h in core]
+        found = False
+        for f, evs in enumerate(fin):
+            for n, (ready, write, inc, k) in enumerate(evs):
+                for half, t0, t1 in (("write", ready, write), ("inc", write, inc)):
+                    if t1 - t0 > STALL_US:
+                        found = True
+                        others = sum(1 for g, e in enumerate(fin) if g != f for (_, w2, i2, _) in e if t0 < w2 < t1 or t0 < i2 < t1)
+                        hand = sum(1 for (_, done) in gu if t0 < done < t1)
+                        stalls.append((i, f, n, half, t0, t1 - t0, others, hand, len(evs)))
+        clean += not found
+    durations = sorted(round(v[5], 1) for v in stalls)
+    logger.info(
+        f"HY4_MLPT {label} multicast stalls over {len(samples)} replays: {len(stalls)} multicasts took more than {STALL_US} us "
+        f"to issue ({clean} replays without one); durations (us) {durations}"
+    )
+    logger.info(
+        f"HY4_MLPT {label} each stall (replay, finisher, its n-th multicast of N, half, start us after the release, us, "
+        f"multicasts the other finishers issued inside it, gate|up hand-overs completed inside it): "
+        + " | ".join(f"#{i} f{f} {n}/{N} {half} at {t0:.1f} for {d:.1f}: {o} multicasts, {h} hand-overs" for i, f, n, half, t0, d, o, h, N in stalls)
+    )
+    normal = sorted(t1 - t0 for s in samples for e in s["events"]["finish"] for (t0, w, t1, _) in e if t1 - t0 <= STALL_US)
+    if normal:
+        logger.info(
+            f"HY4_MLPT {label} a multicast without a stall (ready -> both issued): min {normal[0]:.2f} median "
+            f"{normal[len(normal) // 2]:.2f} max {normal[-1]:.2f} us over {len(normal)}; batches of slots: "
+            f"{sorted({k for s in samples for e in s['events']['finish'] for (_, _, _, k) in e})}"
+        )
 
 
 def report(label, samples):
@@ -153,3 +213,6 @@ def test_router_time(device, variant):
     label = f"chip {variant} U={UNION} [{FID}]"
     logger.info(f"HY4_MLPT {label} traced, 20 replays back to back: {min(rounds):.1f} us per replay (rounds {[round(v, 1) for v in rounds]})")
     report(label, samples)
+    if samples[0]["events"] is not None:
+        report_events(label, samples)
+        torch.save(samples, f"/mnt/data/zni/hy4/logs/mlpt_hist/events_{variant}.pt")

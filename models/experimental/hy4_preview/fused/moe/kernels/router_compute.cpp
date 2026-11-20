@@ -36,6 +36,12 @@ void kernel_main() {
     MATH(go = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     PACK(go = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     if (go == 0) {
+#ifdef ROUTER_DRAIN  // (program.py router_prefetch) the reader streams whatever happens: take its blocks so that it ends
+        for (uint32_t k0 = 0; k0 < x_tiles; k0 += kb) {
+            cb_wait_front(cb_w, kb);
+            cb_pop_front(cb_w, kb);
+        }
+#endif
         return;
     }
 
