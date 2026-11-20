@@ -615,25 +615,46 @@ def test_step(mesh_device):
             f"HY4_MK11 fused ends step: the embedding table to the device in {t1 - t0:.0f} s, the head's 32 streams in "
             f"{time.perf_counter() - t1:.0f} s; L1 tensors {st.l1_bytes()} B per core; program-cache entries {mesh.num_program_cache_entries()}"
         )
-        chain.set_batch(0, steps=2)
+        STEPS = int(os.environ.get("HY4_FENDS_STEPS", "2"))  # (1: a golden of 6 steps has no step behind its last row's)
+        chain.set_batch(0, steps=STEPS)
         J = chain.J
         tokens = [int(v) for v in g["input_ids"][chain.positions]]
-        T = [EF.id_tensor(mesh), EF.id_tensor(mesh), EF.id_tensor(mesh)]
+        T = [EF.id_tensor(mesh) for _ in range(STEPS + 1)]
         ein.write_ids(T[0], tokens)
-        kept = [EF.logits_tensor(mesh), EF.logits_tensor(mesh)]
+        kept = [EF.logits_tensor(mesh) for _ in range(STEPS)]
         layer_programs = {}
+        unions = []
 
-        def step(k, keep):
+        def launch_reading_unions(programs):
+            """The layer programs one by one; after every MoE layer's program the rows' picked experts are read from
+            the root's hub (the router is the same on every chip): the union of the 8 rows' 8 picks."""
+            root_chip = st.topo.chip(st.topo.root)
+            for n, state in enumerate(st.layers):
+                Stack.launch(programs[3 * n : 3 * n + 3])
+                if not state.mlp.dense:
+                    ttnn.synchronize_device(mesh)
+                    picks = ttnn.to_torch(ttnn.get_device_tensors(state.mlp.op.picks)[root_chip]).to(torch.int32) & 0xFFFF
+                    unions.append(len(set(picks[:, :8].flatten().tolist())))
+
+        def step(k, keep, read_unions=False):
             ein.launch(T[k])
             chain.use_step(k)
             layer_programs[k] = st.step_programs(first_post=True, last_post=False)
-            Stack.launch(layer_programs[k])
+            if read_unions:
+                launch_reading_unions(layer_programs[k])
+            else:
+                Stack.launch(layer_programs[k])
             head.launch(T[k + 1], kept[k] if keep else None)
             return ttnn.to_memory_config(st.a.streams, ttnn.DRAM_MEMORY_CONFIG) if keep else None
 
         label = f"fused ends in the trace, {chain.n} layers P{TC.PROMPT} [{TC.MOE_FIDELITY}]"
         t0 = time.perf_counter()
-        results = [step(0, True), step(1, True)]
+        results = [step(k, True, read_unions=k == 0 and not is_mock()) for k in range(STEPS)]
+        if unions:
+            logger.info(
+                f"HY4_MK11 {label} EXPERT UNION of the 8 rows per MoE layer in step 1 (the device's own picks, untraced): mean "
+                f"{sum(unions) / len(unions):.2f}, min {min(unions)}, max {max(unions)}; per layer {unions}"
+            )
         if is_mock():
             logger.info(f"HY4_MK11 {label}: compiled on the mock; program-cache entries {mesh.num_program_cache_entries()}; L1 tensors {st.l1_bytes()} B per core")
             return
@@ -651,7 +672,7 @@ def test_step(mesh_device):
 
         def check(copies, what):
             out = []
-            for k in range(2):
+            for k in range(STEPS):
                 streams, dev_logits, got = read(k, copies)
                 jk = [j + k for j in J]
                 gl, want = g["logits"][jk].float(), g["cached_logits_argmax"][jk]
@@ -684,7 +705,7 @@ def test_step(mesh_device):
         check(results, "untraced")
         for t in results:
             ttnn.deallocate(t)
-        trace_id, results = tracing.capture(mesh, lambda: [step(0, True), step(1, True)])
+        trace_id, results = tracing.capture(mesh, lambda: [step(k, True) for k in range(STEPS)])
         ttnn.synchronize_device(mesh)
         try:
             view = ttnn.get_memory_view(mesh, ttnn.BufferType.TRACE)
@@ -702,12 +723,12 @@ def test_step(mesh_device):
             repeats = int(os.environ.get("HY4_ENDS_REPEATS", "0"))
             if repeats:
                 off, worst, wrong_ids, low = [], 1.0, 0, 1.0
-                first, differ, distinct = {}, {0: [0, 0, 0], 1: [0, 0, 0]}, {0: set(), 1: set()}
+                first, differ, distinct = {}, {k: [0, 0, 0] for k in range(STEPS)}, {k: set() for k in range(STEPS)}
                 t0 = time.perf_counter()
                 for i in range(repeats):
                     ttnn.execute_trace(mesh, trace_id, cq_id=0, blocking=False)
                     ttnn.synchronize_device(mesh)
-                    for k in range(2):
+                    for k in range(STEPS):
                         streams, dev, got = read(k, results)
                         # replay against replay: with AttnLayer(fixed_order=True) the same trace must give the same
                         # bits (streams after the last layer, logits, ids)
@@ -733,15 +754,15 @@ def test_step(mesh_device):
                                 )
                 status = TC.full_status(chain)
                 logger.info(
-                    f"HY4_MK11 {label} ENDS over {repeats} single replays of the two-step trace ({2 * repeats} steps, {time.perf_counter() - t0:.0f} s): "
+                    f"HY4_MK11 {label} ENDS over {repeats} single replays of the {STEPS}-step trace ({STEPS * repeats} steps, {time.perf_counter() - t0:.0f} s): "
                     f"steps whose device logits leave the reference tail on their own streams in some chip's shard of the vocabulary (below 0.999): "
                     f"{len(off)}: (replay, step, chips, the shard's min pcc) {off[:20]}; the lowest shard pcc of all steps {worst:.6f}; the lowest "
                     f"logits pcc {low:.7f}; rows whose id is not the first maximum of the step's own device logits {wrong_ids}; status {status}"
                 )
                 logger.info(
                     f"HY4_MK11 {label} REPLAY AGAINST REPLAY over {repeats} replays (fixed_order {st.a.fixed_order}): replays whose (streams after the "
-                    f"last layer, logits, ids) differ in any bit from the first replay's: step 1 {differ[0]}, step 2 {differ[1]}; distinct streams "
-                    f"step 1 {len(distinct[0])}, step 2 {len(distinct[1])}"
+                    f"last layer, logits, ids) differ in any bit from the first replay's, per step {[differ[k] for k in range(STEPS)]}; distinct streams "
+                    f"per step {[len(distinct[k]) for k in range(STEPS)]}"
                 )
                 hc = head.canary_summary()
                 logger.info(f"HY4_MK11 {label} the HEAD's canary on its landings after the replays: {hc}; the layers' canary {st.canary_summary()}")
@@ -754,9 +775,9 @@ def test_step(mesh_device):
             logger.info(f"HY4_MK11 {label} job A done: two steps with the fused ends as one trace, every status empty")
             return
         # latency: the same two steps without the kept copies; then their layers alone
-        trace_id, _ = tracing.capture(mesh, lambda: [step(0, False), step(1, False)])
+        trace_id, _ = tracing.capture(mesh, lambda: [step(k, False) for k in range(STEPS)])
         try:
-            rounds = [tracing.replay_ms(mesh, trace_id, 20) / 2 for _ in range(3)]
+            rounds = [tracing.replay_ms(mesh, trace_id, 20) / STEPS for _ in range(3)]
             ttnn.synchronize_device(mesh)
             status = TC.full_status(chain)
             assert not status, f"a status is left after the replays: {status}"
@@ -770,20 +791,21 @@ def test_step(mesh_device):
             ein.launch(T[k])
             Stack.launch(layer_programs[k])
 
-        r = tracing.traced_ms(mesh, lambda: [no_head(0), no_head(1)])
-        no_head_ms = r["replay_ms"] / 2
+        r = tracing.traced_ms(mesh, lambda: [no_head(k) for k in range(STEPS)])
+        no_head_ms = r["replay_ms"] / STEPS
         status = st.status()
         assert not status, f"words not at rest after the trace without HEAD: {status}"
-        both = layer_programs[0] + layer_programs[1]
+        both = [p for k in range(STEPS) for p in layer_programs[k]]
         r = tracing.traced_ms(mesh, lambda: Stack.launch(both))
-        layers_ms = r["replay_ms"] / 2
+        layers_ms = r["replay_ms"] / STEPS
         best = min(rounds)
         logger.info(
-            f"HY4_MK11 {label} LATENCY per step on the step's own data: IN + layers + HEAD {best:.3f} ms; IN + layers (no HEAD) {no_head_ms:.3f} ms: "
+            f"HY4_MK11 {label} LATENCY per step on the step's own data (golden P{TC.PROMPT}, {STEPS} step(s) per trace, fixed_order {st.a.fixed_order}, "
+            f"mean expert union of step 1 {sum(unions) / max(len(unions), 1):.2f}): IN + layers + HEAD {best:.3f} ms; IN + layers (no HEAD) {no_head_ms:.3f} ms: "
             f"HEAD costs {1e3 * (best - no_head_ms):.0f} us inside the step"
         )
         logger.info(
-            f"HY4_MK11 {label} LATENCY per step, 8 rows, two steps per trace, 20 replays back to back: WITH the fused ends {best:.3f} ms "
+            f"HY4_MK11 {label} LATENCY per step, 8 rows, {STEPS} step(s) per trace, 20 replays back to back: WITH the fused ends {best:.3f} ms "
             f"(rounds {[round(v, 3) for v in rounds]}) = {8e3 / best:.1f} tokens/s; the layers alone on the streams the last trace left (another workload: no embedding between steps) "
             f"{layers_ms:.3f} ms = {8e3 / layers_ms:.1f} tokens/s; the ends {1e3 * (best - layers_ms):.0f} us per step"
         )
