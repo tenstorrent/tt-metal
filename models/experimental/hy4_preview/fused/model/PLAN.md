@@ -1821,3 +1821,77 @@ with margins of 0.24 and 0.35 in play a token of 32 is not a measure (the refere
 upper half (from layer 42), then widen the range or go to a BFP4 residual; none of it is built (it needs the MoE
 piece's stream to carry a second term for some layers: 0.556 of a term's bytes behind each expert's stream, a
 LoFi multiply of a sign-and-one-bit mantissa, and the layer's flag).
+
+## 44. Which results came through the device's ends, and the detector (2026-11-20 12:15 UTC)
+
+The event of section 42 can be in any figure whose logits or tokens were read from the DEVICE's ends
+(`lm_head.to_torch(logits)`, the greedy ids): tests/test_ends.py and test_ends_trace.py (section 20), the traced
+coexistence forms WITH the ends (sections 28 E-B, 29, 30, 32's traced part, 33) and test_pool (section 42). Their
+token counts and "logits pcc against the run before" were read on one replay in 1, 4 or 32, so most are of a right
+step, but none was checked for it; a 7-of-8 there may be this event as well as a near tie.
+Clean, because the tail is the host's on the device's streams (TC.host_logits): test_chain's accuracy, trace and
+control runs (sections 10, 18, 35, 36, 38, 39: every 78-layer accuracy figure), test_real, the untraced
+test_coexist, the form "no_ends".
+From commit 44d257b3fda `ends.off_shards(device logits, the reference tail on the step's own streams)` returns the
+chips whose shard of the vocabulary leaves the tail (floor 0.999; on the kept replays: [(8, 0.9669), (9, 0.9636),
+(10, 0.9661), (11, 0.9645)] for an off one, [] for a normal one); test_pool, test_coexist_trace and test_ends_trace
+call it on every step they read and log "ENDS OFF" and a count at the end. With HY4_ENDS_REPEATS=N test_ends_trace
+is the acceptance test of the ends to come: N replays of the two-step trace, the steps below the floor listed
+(today 32 of 400; the lead's bar for the fused ends: 0 in at least 2,000 steps).
+
+## 45. State at the hand-over (2026-11-20 12:20 UTC)
+
+Nothing of this piece is running, on the board or on the host. Last board job mk11_ends_off_plain, health pair
+mk11_health_49a/b clean; the next pair is 50. Dev head when this was written: 44d257b3fda (this piece's) on top of
+the attention half's 44708492376 (index-key append, off by default) and 3183df45072 (the scan's transposed query).
+Done since section 37: the P31 step-0 verdict (38), the 78-layer P3000 and the control tables (39), the cheaper
+expert formats on the host (40, 43), the pool mix in two stages on the board (41, 42), the off replays of the ttnn
+ends located (42, 44).
+DECIDED by the lead (12:10 UTC): the ends become programs of ours in fused/model; the ttnn-module ends stay as the
+comparison. The order of work from here:
+1. THE PLAN SECTION FOR THE FUSED ENDS, before any code, read against MiMo first
+   (/mnt/data/zni/mm/tt-metal/models/experimental/mimo_v2_6_flash/tt/greedy_head.py, device_sampler.py and their
+   kernels, read only; section 27 has the first reading). The lead's outline: (IN) token ids -> embedding rows ->
+   the root's streams: where the embedding table lives (the root's DRAM: then a data-movement kernel of ours gathers
+   8 rows of 6,144 and writes the 4 equal streams into the site's pages, no collective); (OUT) the root's final
+   streams -> the iHC head's readout and the final norm on the root (can fused/ihc_site's pre-mix do it with the
+   head's coefficients and the final norm's weight as norm_out?) -> x broadcast by the existing X1 transport -> the
+   LM head as a streamed matmul on all chips (vocabulary shards per chip as today: 3,776 ids x 6,144 per chip;
+   bytes, format, time at the measured stream rates) -> greedy: per-chip argmax of its shard, then (max, id) pairs
+   reduced to the root with OUR collective (max in place of sum: what the sender / reduce kernels need) -> the ids
+   on the root -> the next step's embedding gather without the host. Per stage: the pieces reused unchanged, the
+   new kernels, L1, the estimated time with its basis, what goes to the host per step (the 8 ids, off the critical
+   path); one paragraph on sampling (temperature 0.9, top-p: the model card's mode for reasoning tasks) on top of
+   greedy.
+2. The build on the usual ladder, a note before each first board run; acceptance: test_ends_trace's detector
+   (HY4_ENDS_REPEATS), two steps per trace, 0 off steps in at least 2,000.
+3. The full-indexer layers in the chain on the mock (section 34 and its addendum; fused/layer_attn PLAN 20, 21):
+   `AttnLayer(full=True, append="truncate")` + `set_keys(keys, rank, layers, geometry=None, tables=None)` is in dev
+   (+4,096 B persistent L1 per core for the key store's frame tables); the index QUERY tiles a full layer's pre
+   group computes are not valid yet, so a full layer's selection is still Scan.set_query from the host; the key
+   append behind a real scan has not been run by anyone. What the lead wants reported: what the registry and the
+   restore see of the key store's tables.
+Open, not started: the idle decode row (section 41: a rung of its own before serving relies on it); the binding's
+host cost (215 to 244 ms: the restore image rebuilt whole, selection tables in Python); sparse_mla's
+selection_table and check_kv for the pool form (the test writes its tables itself and validates them on the
+host); the 78-layer coexistence (waits for the shared expert layout) and the real path on corrected rows (waits
+for the prefill stack's pairing); the BFP2 residual in the MoE's stream if GPQA asks for it (section 43).
+Files of this stretch: tests/test_control_rows.py (host controls and formats; both tests skip unless asked for),
+tests/test_pool.py (HY4_POOL_STAGE, HY4_POOL_REPEATS), ends.off_shards, tests/test_ends_trace.py
+(HY4_ENDS_REPEATS); helper scripts in /mnt/data/zni/hy4/kernel/mk11_scripts/ (mk11_spread.py, mk11_picks.py,
+mk11_popular.py, mk11_goldens_pool.sh, mk11_read_ctl.py, mk11_margins.py, mk11_last_layers.py, mk11_ends_off*.py).
+Goldens added: /mnt/data/zni/hy4/golden_interleaved/hy4_decode_L78_P3000_*, golden_interleaved_b2/..L78_P1000_*,
+and the 6-layer half-split goldens of 2,073 3,240 4,213 5,258 6,546 7,976 9,778 16,500 tokens in
+/mnt/data/zni/hy4/golden.
+Lessons of this stretch (rules for whoever continues):
+- A script that is running is not edited: bash reads it as it goes (the goldens' queue died on a parse error and
+  the chain behind it would have waited for ever). Copy, or start a second script.
+- `pytest -k name` also matches the FILE name: `-k control_rows` ran every test of test_control_rows.py; two
+  finished jobs burned 12 cores for an hour.
+- `pgrep -f pattern` inside a command matches that command's own shell: kill by a pid read from `ps`, never by
+  `$(pgrep -f ...)` (it killed the shell that ran it; the target survived).
+- Two full-model HF processes at once thrash the page cache (the checkpoint is 1.5 TB of experts against 566 GB of
+  RAM): run them one after the other; SIGSTOP / SIGCONT is a clean way to queue one that has started.
+- "Unchanged against the run before" is not a pcc of 0.9995 on a traced step: the replay's own spread (X4's
+  arrival order) moves a near-tie row to 0.992 at 2,048 picked rows; assert the golden and firm tokens, log the
+  rest; and read EVERY replay you count on, not the last of N.
