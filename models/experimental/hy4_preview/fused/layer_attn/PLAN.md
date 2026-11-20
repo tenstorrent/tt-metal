@@ -579,6 +579,17 @@ Expected (E, from the pieces at these contexts): P1 + P2 274 us, scan 56 to 60 (
 59 (mk6_hub_ladder), cut about 45 as a program of its own: about 430 us for the half, 706 with the MLP half; with
 21 full-indexer layers of 78 that is an average layer of 592 us = 173 tokens/s for 8 rows.
 
+Measured, rung 1 (one chip; logs mk8a_full_setup, mk8a_full_solo; health checks after it: mk8a_full_solo_health,
+mk8a_full_solo_coll): the setup alone (the pack of 8 x 17,408 rows on 32 chips in one call, the storages read back:
+chip 0 and chip 31 hold row r % 1,024 of the small pack bit for bit) is a job of 9.5 s; the read-back of the 32
+storages takes 1.8 s. The rung: after P1, the scan and the cut the table passed the host's guard and P2 was
+launched; ids exact (picks 1,536 / 2,048 x 7 = everything the chip's survivors hold; the worst survivor 0.018
+below the exact 2,048th score at a BF16 step of 0.135); partials O pcc >= 0.9998 against the torch partial of the
+selected rows with the queries as they landed (12 to 16 chunks per user), ctx against the float64 merge gain
+0.9972 / 0.9993, post gain 0.9998 / 1.0001, F bit-equal, words at rest; the same after a second back-to-back step
+and after 12 replays of the four programs as one trace: 619.8 us per replay as a trace of its own (one chip
+attends 8 x 2,048 rows here: sparse_mla alone is 288 us at that shape).
+
 The count row and the rows' reader (lead, 2026-11-20). Row 0 of the selection table is read from DRAM by four
 data-movement kernels of sparse_mla, each at its own start (sm_reader; sm_mcast, sm_krecv and sm_attn_io through
 `sm::read_counts`), and the attention compute kernel takes sm_attn_io's copy, two counts of 16 bits per word. All

@@ -151,7 +151,16 @@ class FullCase(Case2):
         for core in A.MERGE:
             raw = A.bytes_bf16(a.arena_bytes(image, core, A.A_M_QUERY, n * A.ROW_TILE), (n, A.ROW_TILE // 2))
             groups.append(L.from_row_tiles(raw).reshape(L.ROWS, 8, L.LATENT).permute(1, 0, 2))
-        return torch.cat(groups)
+        q = torch.cat(groups)
+        mine = torch.zeros(64, dtype=torch.bool)
+        for r, c in a.topo.chips:
+            mine[8 * r + 2 * c : 8 * r + 2 * c + 2] = True
+        if not mine.all():  # (a rung with absent chips: what their heads' queries are, since the max's error scales with them)
+            logger.info(
+                f"HY4_MK8A full chip {coord}: landed queries, largest magnitude over the {int(mine.sum())} heads of the chips "
+                f"that take part {float(q[mine].abs().max()):.3e}, over the other heads {float(q[~mine].abs().max()):.3e}"
+            )
+        return q
 
     def gate(self, coord, image):
         return self.a.read_p1(coord, image)["gate"]
@@ -173,6 +182,14 @@ class FullCase(Case2):
         the chip and at most the chip's valid survivors; every id is a row the user sees, inside the slab."""
         failed = []
         cfg = self.cfg
+        if self.hub is not None:  # the merge: no wait ran out, its site is idle
+            flags = self.hub.read()["flags"]
+            if bool((flags & tm.FLAG_TIMEOUT).any()):
+                failed.append(f"the merge: a wait ran out, flags {flags.tolist()}")
+            try:
+                self.hub.site.check_idle()
+            except AssertionError as e:
+                failed.append(f"the merge's site is not idle: {str(e)[:300]}")
         for c in self.scan_coords:
             d = self.device_index(c)
             counts, rows = self.cut.read(d)
@@ -246,6 +263,12 @@ class FullCase(Case2):
         )
         if wrong:
             failed.append(f"{wrong} selection tables differ from the host's")
+        if self.hub is not None:
+            got = self.hub.read()
+            recount = int(got["recounts"].sum())
+            logger.info(f"HY4_MK8A full merge: flags {sorted(set(got['flags'].flatten().tolist()))}; a later round counted again on {recount} of {len(chips) * cfg.users} user cores")
+            if bool((got["flags"] & tm.FLAG_TIMEOUT).any()):
+                failed.append("the merge: a wait ran out")
         if total.tolist() != want_total:
             failed.append(f"picks per user {total.tolist()}, wanted {want_total}")
         # two chips' survivors against exact arithmetic on the device's operands: every kept row is visible and
