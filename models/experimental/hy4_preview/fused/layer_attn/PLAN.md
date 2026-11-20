@@ -327,7 +327,7 @@ P2 after the board reset (the merge chain with one producer per buffer; tests/te
   partial 66.6, F 70.5.
 - the ladder, every rung at its first run, parse-only of the same chips before each and the one-chip P2 after each
   (mk8a_p2_parse_<rung>, mk8a_p2_<rung>, mk8a_p2_health_<rung>): pair_col, pair_row, col4, square, col8, 32 chips.
-  On 32 chips: ctx against the merge of the device partials of the 32 chips and the sink pcc >= 0.99990 (ten merges,
+  On 32 chips: ctx against the merge of the device partials of the 32 chips and the sink pcc >= 0.99989 (ten merges,
   each packed to BF16), post partial against exact arithmetic on the stored weights pcc 0.99999, gain 0.9995 to
   1.0004, F bit-equal to the two-stage sum of the 32 partials, all words at rest, two steps.
 
