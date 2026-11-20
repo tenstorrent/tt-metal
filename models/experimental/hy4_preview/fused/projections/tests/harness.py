@@ -53,10 +53,10 @@ def random_reference(seed=0, full=False):
     return ref, gamma, indexer
 
 
-def random_input(seed=1, bf16=True, seven_bits=False):
+def random_input(seed=1, bf16=True, seven_bits=False, rows=L.ROWS):
     """(y [8, 6144] the collapsed input before the norm, scale [8] = 1 / RMS(y) with the model's eps)."""
     g = torch.Generator().manual_seed(seed)
-    y = torch.randn(L.ROWS, L.HIDDEN, generator=g) * (0.5 + torch.rand(L.ROWS, 1, generator=g) * 4)
+    y = torch.randn(rows, L.HIDDEN, generator=g) * (0.5 + torch.rand(rows, 1, generator=g) * 4)
     if bf16:
         y = y.to(torch.bfloat16).float()
     if seven_bits:
@@ -65,9 +65,11 @@ def random_input(seed=1, bf16=True, seven_bits=False):
     return y, scale
 
 
-def tables():
-    """(cos, sin) of POSITIONS in the HF frame and in the device's (interleaved), [8, 64] each."""
-    cos, sin = rope_cos_sin(POSITIONS, CFG)
+def tables(rows=L.ROWS):
+    """(cos, sin) of POSITIONS in the HF frame and in the device's (interleaved), [8, 64] each (16 rows: the 8
+    positions and 8 more)."""
+    positions = POSITIONS if rows == L.ROWS else torch.cat((POSITIONS, POSITIONS // 3 + 7))
+    cos, sin = rope_cos_sin(positions, CFG)
     d_cos, d_sin = frames.rope_tables(cos, sin)
     return cos, sin, d_cos, d_sin
 

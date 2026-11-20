@@ -33,7 +33,14 @@
 namespace hy4proj {
 
 constexpr uint32_t PARAM_SCALE = 256;
+#if ROWS == 8
 constexpr uint32_t PARAM_LANES = 288;
+#else
+// (16 token rows: one pass of the weights for two row tiles, proj_compute_hifi.cpp with hifi_mm16) the lane sums
+// follow the 16 scales
+constexpr uint32_t PARAM_LANES = PARAM_SCALE + 4 * ROWS;
+static_assert(ROWS == 16, "a unit's row tile is [8, 32] or [16, 32]");
+#endif
 constexpr uint32_t LANES = 8;
 constexpr uint32_t META_IN_BYTES = 1536;  // what the hub's parameter tensor provides
 constexpr uint32_t META_CTR = META_IN_BYTES;

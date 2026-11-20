@@ -96,10 +96,19 @@ void kernel_main() {
             for (uint32_t c = 0; c < 16; ++c) {
                 page[r * 16 + c] = s;
             }
+#if ROWS == 8
             for (uint32_t l = 0; l < hy4proj::LANES; ++l) {
                 page[(8 + r) * 16 + 2 * l] = lanes[r * hy4proj::LANES + l];
                 page[(8 + r) * 16 + 2 * l + 1] = 0;
             }
+#else
+            // (16 token rows: the scales fill face 0; the lane sums of token row r are row r of face 2, which starts
+            // 512 words into the FP32 page)
+            for (uint32_t l = 0; l < hy4proj::LANES; ++l) {
+                page[512 + r * 16 + 2 * l] = lanes[r * hy4proj::LANES + l];
+                page[512 + r * 16 + 2 * l + 1] = 0;
+            }
+#endif
         }
         cb_push_back(cb_sc, 1);
     }
