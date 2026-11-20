@@ -640,6 +640,16 @@ bool DeviceManager::is_dispatch_firmware_active() const {
     return it != initializers_.end() && it->second->is_initialized();
 }
 
+bool DeviceManager::quiesce_fabric(std::optional<std::chrono::steady_clock::time_point> deadline) {
+    auto it = initializers_.find(FabricFirmwareInitializer::key);
+    if (it == initializers_.end() || !init_done_.contains(FabricFirmwareInitializer::key)) {
+        return true;
+    }
+    auto* fabric_init = dynamic_cast<FabricFirmwareInitializer*>(it->second.get());
+    TT_ASSERT(fabric_init != nullptr, "Expected FabricFirmwareInitializer");
+    return fabric_init->quiesce_fabric(deadline);
+}
+
 bool DeviceManager::is_rt_profiler_device_init_complete(ChipId chip_id) const {
     std::lock_guard<std::mutex> lock(lock_);
     return rt_profiler_device_init_complete_.contains(chip_id);
@@ -702,8 +712,10 @@ bool DeviceManager::close_devices(const std::vector<Device*>& devices, bool /*sk
 
     // The command queues are drained by now, and the fabric still runs, so the last snapshot of a run sees neither
     // undelivered traffic nor the teardown of the routers.
-    for (const auto& dev_id : devices_to_close) {
-        host_capture::end_run(ctx_, *this->get_active_device(dev_id));
+    if (!ctx_.skip_hw_teardown_after_quiesce()) {
+        for (const auto& dev_id : devices_to_close) {
+            host_capture::end_run(ctx_, *this->get_active_device(dev_id));
+        }
     }
 
     // Teardown in reverse initialization order.  Dispatch/Fabric/Profiler are

@@ -657,8 +657,10 @@ bool Device::close() {
         TT_THROW("Cannot close device {} that has not been initialized!", this->id_);
     }
 
-    host_capture::end_run(MetalContext::instance(this->get_context_id()), *this);
-    this->invalidate_smc_dispatch_telemetry_control();
+    if (!context_->skip_hw_teardown_after_quiesce()) {
+        host_capture::end_run(MetalContext::instance(this->get_context_id()), *this);
+        this->invalidate_smc_dispatch_telemetry_control();
+    }
 
     tt::tt_metal::MetalContext::instance(this->get_context_id())
         .get_service_core_manager()
