@@ -59,7 +59,14 @@ void kernel_main() {
     constexpr uint32_t cb_send_o = get_named_compile_time_arg_val("cb_send_o");
     constexpr uint32_t cb_send_ms = get_named_compile_time_arg_val("cb_send_ms");
     constexpr uint32_t cb_final_o = get_named_compile_time_arg_val("cb_final_o");
+#ifndef SM_ROWS
     constexpr uint32_t cb_final_ms = get_named_compile_time_arg_val("cb_final_ms");
+#else
+    constexpr uint32_t cb_final_ms = get_named_compile_time_arg_val("cb_final_ms");
+#ifndef SM_LAYER
+    constexpr uint32_t cb_empty = get_named_compile_time_arg_val("cb_empty");  // the empty partial's 17 tiles
+#endif
+#endif
     constexpr uint32_t USERS = get_named_compile_time_arg_val("users");
     constexpr uint32_t GROUPS = get_named_compile_time_arg_val("groups");
     constexpr uint32_t HEAD_GROUPS = get_named_compile_time_arg_val("head_groups");
@@ -219,14 +226,36 @@ void kernel_main() {
             }
         }
     }
+#ifndef SM_ROWS
     const uint32_t ms_in_base = get_write_ptr(cb_ms_in);
     const uint32_t out_in_base = get_write_ptr(cb_out_in);
     const bool has_root = block < USERS;
     const uint32_t out_page = block * HEAD_GROUPS + group;
+#else
+    const uint32_t ms_in_base = get_write_ptr(cb_ms_in);
+    const uint32_t out_in_base = get_write_ptr(cb_out_in);
+    // The users whose partial ends on this S-block: u % GROUPS == block (one with USERS == GROUPS, more when token
+    // rows queue on the S-blocks). Those with rows, in the order the attention kernel pushes their final partials:
+    // first the ones it does not merge for (while it attends), then the merged ones, users ascending in both.
+    uint32_t final_user[sm::MAX_USERS];
+    uint32_t n_final = 0;
+    for (uint32_t pass = 0; pass < 2; ++pass) {
+        for (uint32_t u = block; u < USERS; u += GROUPS) {
+            const uint32_t n_act = sm::active_blocks<GROUPS, CHUNK>(counts[u]);
+            if (counts[u] != 0 && (sm::num_receives(0, n_act) != 0) == (pass == 1)) {
+                final_user[n_final++] = u;
+            }
+        }
+    }
+#ifdef SM_LAYER
+    static_assert(USERS <= GROUPS, "the layer form hands over one final partial per attention core");
+#endif
+#endif
 
     // No partial is due on this core for any user (the common case: at most one chunk per user): the receive
     // slots are not used, and the attention kernel, which decides the same way, does not wait for them.
     uint32_t recv_k = sm::any_receive<USERS, GROUPS, CHUNK>(counts, block) ? 0 : SLOTS;
+#ifndef SM_ROWS
     uint32_t send_i = 0, idle = 0, status = 0;
     bool final_done = !has_root;
     if (has_root && counts[block] == 0) {
@@ -248,12 +277,62 @@ void kernel_main() {
         final_done = true;
     }
     while (recv_k < SLOTS || send_i < n_send || !final_done) {
+#else
+    uint32_t send_i = 0, idle = 0, status = 0, final_i = 0;
+#ifdef SM_LAYER
+    if (counts[block] == 0) {  // (the layer form: the empty partial at the fixed address of cb_final_*, one user here)
+        const uint32_t out_page = block * HEAD_GROUPS + group;
+        Noc noc;
+        experimental::CB final_o(cb_final_o);
+        noc.async_write_zeros(final_o, o_bytes, {.offset_bytes = 0});
+        noc.write_zeros_l1_barrier();
+        volatile tt_l1_ptr uint16_t* ms = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_final_ms));
+        for (uint32_t i = 0; i < ms_bytes / 2; ++i) {
+            ms[i] = (i % 16 == 0 && i < ms_bytes / 4) ? EMPTY_MAX_BF16 : 0;  // column 0 of every row; sum = 0
+        }
+#if defined(SM_LAYER_OUT)
+        noc_async_write(get_write_ptr(cb_final_o), out.get_noc_addr(out_page), o_bytes);
+        noc_async_write(get_write_ptr(cb_final_ms), out.get_noc_addr(out_page, o_bytes), ms_bytes);
+#endif
+        count_final();
+    }
+#else
+    {
+        // a user of this S-block without rows: the empty partial (O = 0, sum = 0, max = EMPTY_MAX), made in a buffer of
+        // its own (the attention kernel may be packing another user's final partial into cb_final_* at this moment)
+        bool made = false;
+        for (uint32_t u = block; u < USERS; u += GROUPS) {
+            if (counts[u] != 0) {
+                continue;
+            }
+            const uint32_t empty = get_write_ptr(cb_empty);
+            if (!made) {
+                cb_reserve_back(cb_empty, vDHt + 1);
+                Noc noc;
+                experimental::CB empty_cb(cb_empty);
+                noc.async_write_zeros(empty_cb, o_bytes, {.offset_bytes = 0});
+                noc.write_zeros_l1_barrier();
+                volatile tt_l1_ptr uint16_t* ms = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(empty + o_bytes);
+                for (uint32_t i = 0; i < ms_bytes / 2; ++i) {
+                    ms[i] = (i % 16 == 0 && i < ms_bytes / 4) ? EMPTY_MAX_BF16 : 0;  // column 0 of every row; sum = 0
+                }
+                made = true;
+            }
+            noc_async_write(empty, out.get_noc_addr(u * HEAD_GROUPS + group), o_bytes);
+            noc_async_write(empty + o_bytes, out.get_noc_addr(u * HEAD_GROUPS + group, o_bytes), ms_bytes);
+        }
+        noc_async_write_barrier();
+    }
+#endif
+    while (recv_k < SLOTS || send_i < n_send || final_i < n_final) {
+#endif
         bool progress = false;
         if (recv_k < SLOTS) {
             const uint32_t u = recv_k / sm::MERGE_STEPS, s = recv_k % sm::MERGE_STEPS;
             const bool due =
                 sm::receives(sm::rel<GROUPS>(block, u), sm::active_blocks<GROUPS, CHUNK>(counts[u]), s);
             invalidate_l1_cache();
+#ifndef SM_ROWS
             if (!due || ((*sem[s] >> u) & 1u) || (status & 1u)) {
                 cb_reserve_back(cb_ms_in, 1);
                 cb_push_back(cb_ms_in, 1);
@@ -262,6 +341,19 @@ void kernel_main() {
                 ++recv_k;
                 progress = true;
             }
+#else
+            if (!due) {
+                ++recv_k;  // no slot for a pair in which nothing is due
+                progress = true;
+            } else if (((*sem[s] >> u) & 1u) || (status & 1u)) {
+                cb_reserve_back(cb_ms_in, 1);
+                cb_push_back(cb_ms_in, 1);
+                cb_reserve_back(cb_out_in, vDHt);
+                cb_push_back(cb_out_in, vDHt);
+                ++recv_k;
+                progress = true;
+            }
+#endif
         }
         if (send_i < n_send && cb_pages_available_at_front(cb_send_ms, 1) &&
             cb_pages_available_at_front(cb_send_o, vDHt)) {
@@ -269,7 +361,11 @@ void kernel_main() {
             const uint32_t r = sm::rel<GROUPS>(block, u);
             const uint32_t s = sm::send_step(r);
             const uint32_t pb = (u + r - (1u << s)) % GROUPS;
+#ifndef SM_ROWS
             const uint32_t slot = u * sm::MERGE_STEPS + s;
+#else
+            const uint32_t slot = sm::due_slot<USERS, GROUPS, CHUNK>(counts, pb, u, s);  // the partner's slot of (u, s)
+#endif
             noc_async_write(
                 get_read_ptr(cb_send_ms),
                 get_noc_addr(partner_x[pb], partner_y[pb], ms_in_base + slot * ms_bytes),
@@ -285,6 +381,7 @@ void kernel_main() {
             ++send_i;
             progress = true;
         }
+#ifndef SM_ROWS
         if (!final_done && cb_pages_available_at_front(cb_final_ms, 1) &&
             cb_pages_available_at_front(cb_final_o, vDHt)) {
 #if !defined(SM_LAYER) || defined(SM_LAYER_OUT)
@@ -292,13 +389,30 @@ void kernel_main() {
             noc_async_write(get_read_ptr(cb_final_ms), out.get_noc_addr(out_page, o_bytes), ms_bytes);
             noc_async_write_barrier();
 #endif
+#else
+        if (final_i < n_final && cb_pages_available_at_front(cb_final_ms, 1) &&
+            cb_pages_available_at_front(cb_final_o, vDHt)) {
+#if !defined(SM_LAYER) || defined(SM_LAYER_OUT)
+            const uint32_t out_page = final_user[final_i] * HEAD_GROUPS + group;
+            noc_async_write(get_read_ptr(cb_final_o), out.get_noc_addr(out_page), o_bytes);
+            noc_async_write(get_read_ptr(cb_final_ms), out.get_noc_addr(out_page, o_bytes), ms_bytes);
+            noc_async_write_barrier();
+#endif
+#endif
 #ifdef SM_LAYER
             count_final();
 #endif
+#ifndef SM_ROWS
             cb_pop_front(cb_final_ms, 1);
             cb_pop_front(cb_final_o, vDHt);
             final_done = true;
             progress = true;
+#else
+            cb_pop_front(cb_final_ms, 1);
+            cb_pop_front(cb_final_o, vDHt);
+            ++final_i;
+            progress = true;
+#endif
         }
         if (progress) {
             idle = 0;
@@ -311,8 +425,14 @@ void kernel_main() {
             idle = 0;
         }
     }
+#ifndef SM_ROWS
     if (has_root) {
         // status page, four BF16 values: magic, wait flags (0 = no wait expired), receive slots published, sends
+#else
+    for (uint32_t u = block; u < USERS; u += GROUPS) {
+        const uint32_t out_page = u * HEAD_GROUPS + group;
+        // status page, four BF16 values: magic, wait flags (0 = no wait expired), receive slots published, sends
+#endif
         volatile tt_l1_ptr uint16_t* page = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scratch);
         page[0] = STATUS_MAGIC_BF16;
         invalidate_l1_cache();

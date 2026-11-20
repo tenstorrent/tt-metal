@@ -17,7 +17,11 @@
 namespace sm {
 
 constexpr uint32_t TILE_ROWS = 32;
+#ifndef SM_ROWS
 constexpr uint32_t MAX_USERS = 8;
+#else
+constexpr uint32_t MAX_USERS = 16;  // token rows; rows u and u + GROUPS queue on the same S-blocks
+#endif
 constexpr uint32_t MERGE_STEPS = 3;  // log2(GROUPS), GROUPS == 8
 
 constexpr uint32_t ceil_div(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
@@ -127,6 +131,24 @@ constexpr bool any_receive(const uint32_t* n, uint32_t b) {
     }
     return false;
 }
+
+#ifdef SM_ROWS
+// The receive slots of S-block b are the (user, step) pairs in which a partial is due there, users ascending, steps
+// ascending: the slot of (u, s) is the number of due pairs before it. Only those are published, sent to and consumed
+// (at most 7 per user that ends on the S-block with 8 S-blocks: 3 + 1 + 2 + 1 over the relative indices 0, 2, 4, 6).
+template <uint32_t USERS, uint32_t GROUPS, uint32_t CHUNK>
+constexpr uint32_t due_slot(const uint32_t* n, uint32_t b, uint32_t u, uint32_t s) {
+    uint32_t slot = 0;
+    for (uint32_t v = 0; v <= u; ++v) {
+        const uint32_t r = rel<GROUPS>(b, v);
+        const uint32_t n_act = active_blocks<GROUPS, CHUNK>(n[v]);
+        for (uint32_t t = 0; t < (v == u ? s : MERGE_STEPS); ++t) {
+            slot += receives(r, n_act, t) ? 1 : 0;
+        }
+    }
+    return slot;
+}
+#endif
 
 // Counts are handed to the compute kernels two per word (a count is at most TOPK < 65536).
 constexpr uint32_t COUNT_WORDS = MAX_USERS / 2;

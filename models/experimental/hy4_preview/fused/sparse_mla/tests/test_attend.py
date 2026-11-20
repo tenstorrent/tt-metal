@@ -111,6 +111,33 @@ def test_attend_random(device, counts, fidelity):
         check_partials(cfg, got, rows, lists, q_lat, sink, layer, f"random {counts} {fidelity}", floor=0.99, op=op)
 
 
+# 16 token rows on the 8 S-blocks (PLAN.md of layer_attn, section 19): rows u and u + 8 queue on the same S-blocks
+ROWS16 = {
+    "all_64": [64] * 16,
+    "live4": [64, 0, 0, 64, 0, 0, 0, 0, 0, 64, 0, 0, 0, 0, 64, 0],  # 4 live rows, each alone on its S-block
+    "pairs": [64, 0, 300, 1, 0, 128, 37, 2048, 200, 64, 0, 0, 5, 129, 2048, 1],  # every way two rows meet on a root
+    "mixed": [1, 37, 512, 2048, 0, 64, 129, 300, 64, 0, 128, 1, 2048, 0, 37, 200],
+}
+
+
+@pytest.mark.parametrize("fidelity", ["lofi"])
+@pytest.mark.parametrize("counts", list(ROWS16))
+def test_attend_rows16(device, counts, fidelity):
+    """16 users on one chip: every user's partial against the torch partial of its rows, as with 8."""
+    cfg = lo.SparseMlaConfig(rows_per_slot=4096, num_layers=1, users=16)
+    layer = 0
+    latent, rope = hs.random_latents(cfg.users, cfg.rows_per_slot, cfg, seed=3)
+    kv, rows = hs.make_storage(device, cfg, cfg.users, latent, rope)
+    lists = [hs.spread_ids(cfg, n, seed=20 + u) for u, n in enumerate(ROWS16[counts])]
+    gen = torch.Generator().manual_seed(7)
+    q_lat = torch.randn(cfg.users, cfg.heads, cfg.width, generator=gen)
+    sink = torch.randn(cfg.heads, generator=gen)
+    op = SparseMla(cfg, device)
+    got = run_attend(device, cfg, kv, rows, lists, q_lat, layer, FIDELITY[fidelity], op)
+    if got is not None:
+        check_partials(cfg, got, rows, lists, q_lat, sink, layer, f"rows16 {counts} {fidelity}", floor=0.99, op=op)
+
+
 # what a selection that went wrong could leave in the count row: one above the capacity, the largest count the
 # 16-bit copy for the compute kernel holds, the first it does not, and all ones; then four ordinary users
 CLAMP_COUNTS = [2049, 65535, 65536, 0xFFFFFFFF, 64, 0, 300, 2048]

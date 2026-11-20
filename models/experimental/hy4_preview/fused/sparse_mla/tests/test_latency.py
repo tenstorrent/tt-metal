@@ -252,3 +252,35 @@ def test_mcast_timing(device):
             )
         e = sorted(x[0] for x in ends)
         logger.info(f"HY4_MK3 mcast timing, {users} user(s): the K sender's kernel start to end: min {e[0]:.1f} median {statistics.median(e):.1f} max {e[-1]:.1f} us")
+
+
+@trace_device
+def test_rows16_latency(device):
+    """16 token rows on the 8 S-blocks against 8 (layer_attn PLAN.md section 19, rung a): the attend program traced
+    with 64 selected rows per live row: 8 live of 8 (today), 16 of 16, 8 of 16 (rows 0..7), 4 of 16 (each alone on its
+    S-block), 4 of 16 as two pairs on two S-blocks, and nothing live."""
+    results = []
+    for users, live in ((8, list(range(8))), (16, list(range(16))), (16, list(range(8))), (16, [0, 3, 9, 14]), (16, [0, 8, 3, 11]), (16, [])):
+        cfg = lo.SparseMlaConfig(rows_per_slot=4096, num_layers=1, users=users)
+        op = SparseMla(cfg, device)
+        kv, rows = _storage(device, cfg)
+        gen = torch.Generator().manual_seed(7)
+        q_lat = torch.randn(cfg.users, cfg.heads, cfg.width, generator=gen)
+        q = hs.to_dev(op.queries_to_pages(q_lat), device, ttnn.bfloat16)
+        lists = [hs.spread_ids(cfg, 64 if u in live else 0, seed=30 + u) for u in range(cfg.users)]
+        sel = hs.make_selection(device, cfg, lists)
+        out = hs.to_dev(torch.zeros(1, 1, cfg.users * cfg.head_groups, op.out_page_values), device, ttnn.bfloat16)
+        program = op.attend_program(kv, sel, q, out, 0)
+        io = [kv, sel, q, out] + op.io_extra()
+        if hs.MOCK:
+            ttnn.experimental.prepare_generic_op(io, program)
+        else:
+            us = replay_us(device, lambda: ttnn.generic_op(io, program))
+            _, _, _, status = op.pages_to_partials(ttnn.to_torch(out))
+            assert (status[:, :, 1] == 0).all(), f"a wait expired: {status[:, :, 1].tolist()}"
+            results.append((users, live, us))
+            logger.info(f"HY4_MK3 rows16 latency: {users} token rows, live rows {live} x 64 selected rows: {us:.1f} us per program (traced, {REPLAYS} replays)")
+        for t in (kv, sel, q, out):
+            ttnn.deallocate(t)
+    if results:
+        logger.info("HY4_MK3 rows16 latency: " + "; ".join(f"{len(l)} live of {u}: {t:.1f} us" for u, l, t in results))

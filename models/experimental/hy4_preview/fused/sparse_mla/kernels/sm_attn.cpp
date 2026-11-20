@@ -181,6 +181,7 @@ void kernel_main() {
         const uint32_t total = sm::num_receives(r, n_act);
         uint32_t done = 0;
         for (uint32_t s = 0; s < sm::MERGE_STEPS; ++s) {
+#ifndef SM_ROWS
             if (!sm::receives(r, n_act, s)) {
                 cb_wait_front(cb_ms_in, 1);
                 cb_pop_front(cb_ms_in, 1);
@@ -188,6 +189,11 @@ void kernel_main() {
                 cb_pop_front(cb_out_in, vDHt);
                 continue;
             }
+#else
+            if (!sm::receives(r, n_act, s)) {
+                continue;  // nothing is due in (u, s): no slot was published for it (sm_common.hpp due_slot)
+            }
+#endif
             const bool first = done == 0;
             const bool last = done == total - 1;
             const uint32_t prev_o = first ? cb_part_o : cb_tmp_o;

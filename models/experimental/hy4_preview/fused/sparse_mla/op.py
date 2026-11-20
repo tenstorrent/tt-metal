@@ -68,6 +68,8 @@ KV_STORE_KERNELS = str(Path(__file__).parent.parent / "kv_store" / "kernels")
 # CB ids of an attention core (A_Q must be 0: the compute kernel's hardware startup is seeded from CB 0).
 (A_Q, A_K, A_MASK, A_MS_IN, A_OUT_IN, A_SEND_O, A_SEND_MS, A_FINAL_O, A_FINAL_MS) = range(9)
 (A_PART_O, A_PART_MS, A_TMP_O, A_TMP_MS, A_CTRL, A_HDR_IO, A_HDR_K) = range(9, 16)
+A_EMPTY = 16  # SM_ROWS: the empty partial of a user without rows (the io kernel's own buffer)
+RECEIVE_SLOTS = 7  # SM_ROWS: merge partials that can be due on one S-block for 8 users (relative indices 0..7)
 assert A_K == R_K
 SEM_READY, SEM_DATA, SEM_MERGE, SEM_ERR = 0, 1, 2, 5  # SEM_MERGE .. SEM_MERGE + 2: one per merge step
 NUM_SEMAPHORES = 6
@@ -166,6 +168,11 @@ class SparseMla:
         # slot arithmetic (kernels/sm_reader.cpp SM_FRAMES). True: today's slot-major store (identity tables: the
         # same bytes); a kv_store Geometry: that layout (a frame-major pool), tables from set_frames.
         self.device, self.mcast_defines, self.timing = device, [], None
+        # More token rows than S-blocks (16 on 8; layer_attn PLAN.md section 19): rows u and u + groups queue on the
+        # same S-blocks, a user's partial ends on S-block u % groups, and only the (user, step) pairs in which a merge
+        # partial is due get a receive slot. The kernels' other form (SM_ROWS); with users == groups nothing changes.
+        self.rows = cfg.users > cfg.groups
+        self.rows_defines = [("SM_ROWS", "1")] if self.rows else []
         self.geometry = self.frame_tables = None
         if frames is None:
             frames = FRAMES_DEFAULT
@@ -385,11 +392,14 @@ class SparseMla:
         pages only (and the partials with keep_out)."""
         cfg = self.cfg
         self.check_kv(kv)
-        assert cfg.users == cfg.groups, "user u's partial ends on S-block u"
+        assert cfg.users == cfg.groups or (self.rows and cfg.users % cfg.groups == 0 and layer_io is None), (
+            "user u's partial ends on S-block u % groups; the layer form hands over one partial per attention core"
+        )
+        roots = cfg.users // cfg.groups
         assert tuple(q.shape) == (1, 1, cfg.users * cfg.head_groups, self.q_page_values), tuple(q.shape)
         assert tuple(out.shape) == (1, 1, cfg.users * cfg.head_groups, self.out_page_values), tuple(out.shape)
         att, both = self.attention, self.both
-        defines = [("SM_NOP", "1")] if nop else []
+        defines = ([("SM_NOP", "1")] if nop else []) + self.rows_defines
 
         named_a = [
             ("cb_q", A_Q),
@@ -401,6 +411,7 @@ class SparseMla:
             ("cb_send_ms", A_SEND_MS),
             ("cb_final_o", A_FINAL_O),
             ("cb_final_ms", A_FINAL_MS),
+        ] + ([("cb_empty", A_EMPTY)] if self.rows else []) + [
             ("cb_part_o", A_PART_O),
             ("cb_part_ms", A_PART_MS),
             ("cb_tmp_o", A_TMP_O),
@@ -435,7 +446,9 @@ class SparseMla:
         # two chunks of K tiles on every attention core; on the readers it only fixes the address
         k_cb = _cb(both, A_K, ttnn.bfloat16, 2048, 2 * cfg.slabs * cfg.dht)
         if layer_io is None:
-            final_cbs = [_tiny_cb(att, A_FINAL_O, cfg.vdht), _tiny_cb(att, A_FINAL_MS, 1)]
+            final_cbs = [_tiny_cb(att, A_FINAL_O, roots * cfg.vdht), _tiny_cb(att, A_FINAL_MS, roots)]
+            if self.rows:
+                final_cbs.append(_tiny_cb(att, A_EMPTY, cfg.vdht + 1))
         else:
             tile = ttnn.Tile((TINY_ROWS, TILE))
             page = tile.get_tile_size(ttnn.bfloat16)
@@ -463,8 +476,9 @@ class SparseMla:
         cbs = ([k_cb] if self.k_first else []) + self._reader_cbs(self.readers, chip) + ([] if self.k_first else [k_cb]) + [
             _tiny_cb(att, A_Q, users * cfg.dht),
             _tiny_cb(att, A_MASK, users),
-            _tiny_cb(att, A_MS_IN, users * steps),
-            _tiny_cb(att, A_OUT_IN, users * steps * cfg.vdht),
+            # the merge partials' receive slots: one per (user, step); SM_ROWS: only the pairs in which one is due
+            _tiny_cb(att, A_MS_IN, roots * RECEIVE_SLOTS if self.rows else users * steps),
+            _tiny_cb(att, A_OUT_IN, (roots * RECEIVE_SLOTS if self.rows else users * steps) * cfg.vdht),
             _tiny_cb(att, A_SEND_O, users * cfg.vdht),
             _tiny_cb(att, A_SEND_MS, users),
             *final_cbs,
