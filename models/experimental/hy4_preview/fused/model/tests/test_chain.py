@@ -1,0 +1,485 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Checkpoint layers 0 to 5 chained on the 8x4 mesh (fused/model/program.py), free-running from the embedding, against
+HF's decode golden of the 6-layer model (reference/hf_harness.py record_decode_golden: every layer's stages at the
+decode positions, HF's own cache rows, the head readout, the logits and the greedy token).
+
+    HY4_MOCK=1 run_in_ktree.sh mk11_chain_mock <this file>
+    TT_METAL_OPERATION_TIMEOUT_SECONDS=15 run_in_ktree.sh mk11_chain_acc <this file> -x -k accuracy
+    run_in_ktree.sh mk11_chain_trace <this file> -x -k trace          (only after the untraced run and the lead's answer)
+
+A step: 8 users = 8 decode positions of the golden (HY4_CHAIN_PROMPT=31, the default: positions 30 .. 61 in four steps
+of 8; 1022: positions 1021 .. 1026, the golden tests/test_model_prefill_decode.py reports on, as users 0..5, users 6
+and 7 repeating the first two). User u's cache holds, in every layer, HF's cache rows of positions 0 .. P_u (its own
+row included: the append kernel is not built) packed by the prefill stack's ops into ONE packed-row storage of
+8 users x 6 layers; the selection is every cached position on every layer (the contexts are shorter than the top-k:
+what the reference indexer picks on layers 0, 1 and 5 too); rows are striped over the chips in blocks of BLOCK
+positions so that every chip holds rows. The streams start as HF's expanded embedding of the 8 tokens.
+
+accuracy   the 19 programs launched one by one, the host reading between them: per layer x against attn_in / mlp_in,
+           F against attn_out / mlp_out (PCC and gain), the streams after each sublayer, the router's picks against
+           HF's and against a host router on the device's own x; then head readout, final norm and LM head
+           (reference/ihc.py, reference/lm_head.py on the host, from the device's streams): logits and the greedy token
+           against HF's. Aggregates over all rows and layers at the end (lines HY4_MK11 ... TABLE).
+trace      the same step as ONE trace: final streams against the untraced step's and HF's, the canary, then latency:
+           the whole step, the attention programs alone, the MLP programs alone, and prefixes of 1 .. 6 layers.
+"""
+
+import os
+import statistics
+import time
+
+import pytest
+import torch
+from loguru import logger
+
+import ttnn
+from models.experimental.hy4_preview.fused.common import tracing
+from models.experimental.hy4_preview.fused.layer_attn import program as A
+from models.experimental.hy4_preview.fused.model.program import Stack, is_mock
+from models.experimental.hy4_preview.fused.moe import layout as ML
+from models.experimental.hy4_preview.fused.projections import layout as L
+from models.experimental.hy4_preview.fused.projections import prepare as PP
+from models.experimental.hy4_preview.fused.sparse_mla import layout as SL
+from models.experimental.hy4_preview.fused.sparse_mla.tests import harness as hs
+from models.experimental.hy4_preview.reference import hf_harness
+from models.experimental.hy4_preview.reference.attention import AttentionConfig, rope_cos_sin
+from models.experimental.hy4_preview.reference.ihc import IHCConfig, IHCHead
+from models.experimental.hy4_preview.reference.lm_head import Hy4LMHead, LMHeadConfig
+from models.experimental.hy4_preview.tests.common import hy4_tensors, pcc
+from models.experimental.hy4_preview.tt import frames
+from models.experimental.hy4_preview.tt import prefill_bridge as pb
+
+MESH = (8, 4)
+CHIPS = 32
+LAYERS = 6
+TRACE_REGION = 128 << 20
+FIRST_WAIT = 100_000_000
+PROMPT = int(os.environ.get("HY4_CHAIN_PROMPT", "31"))
+BLOCK = 1 if PROMPT < 512 else 4
+MOE_FIDELITY = os.environ.get("HY4_MOE_FIDELITY", "p02")
+galaxy = pytest.mark.parametrize(
+    "device_params, mesh_device", [(dict(pb.device_params(), trace_region_size=TRACE_REGION), MESH)], indirect=True, ids=["8x4"]
+)
+
+
+def gain(ref, dev):
+    ref, dev = ref.double().flatten(), dev.double().flatten()
+    return float((ref * dev).sum() / (ref * ref).sum())
+
+
+def chip_of(p):
+    return (p // BLOCK) % CHIPS
+
+
+def row_of(p):
+    return (p // (BLOCK * CHIPS)) * BLOCK + p % BLOCK
+
+
+def step_indices(batch):
+    """The golden's step indices of the 8 users of batch ``batch``."""
+    golden_steps = {31: 32, 1022: 6}[PROMPT]
+    if golden_steps >= 8 * (batch + 1):
+        return list(range(8 * batch, 8 * batch + 8))
+    assert batch == 0
+    return [j % golden_steps for j in range(8)]
+
+
+def site(layer, name):
+    prefix = f"model.layers.{layer}.{name}.hc_pre."
+    return tuple(hy4_tensors([prefix + "hc_fn", prefix + "hc_base", prefix + "hc_scale"]))
+
+
+class Chain:
+    """The six layers' weights on the device and the golden. ``set_batch`` loads a step's 8 users."""
+
+    def __init__(self, mesh_device, layers=LAYERS, timing=False, wait_limit=FIRST_WAIT, canary=True):
+        self.mesh, self.n = mesh_device, layers
+        self.g = g = hf_harness.find_decode_golden(LAYERS, PROMPT)
+        if g is None:
+            pytest.skip(f"no decode golden of a {PROMPT}-token prompt under {hf_harness.GOLDEN_ROOT}")
+        self.N = g["meta"]["prompt_len"]
+        assert all(sum(layer["dsa_dropped_rows"]) == 0 for layer in g["layers"]), "the picks drop visible keys"
+        self.acfg = AttentionConfig()
+        self.st = st = Stack(mesh_device, moe_fidelity=MOE_FIDELITY, timing=timing, wait_limit=wait_limit, canary=canary)
+        t0 = time.perf_counter()
+        st.set_sites([s for n in range(layers) for s in (site(n, "hc_attn_layer"), site(n, "hc_mlp_layer"))])
+        self.router = {}
+        for n in range(layers):
+            attention, gamma_attn, _ = PP.checkpoint_layer(n)
+            lw = L.layer_weights(attention, None, None)  # the shared-indexer form: the selection comes from the host
+            sink = attention["learnable_sink_param"].float().flatten()
+            prefix = f"model.layers.{n}."
+            (gamma_mlp,) = hy4_tensors([prefix + "post_attention_layernorm.weight"])
+            dense = n == 0
+            rw = rb = None
+            if not dense:
+                rw, rb = hy4_tensors([prefix + "mlp.gate.weight", prefix + "mlp.gate.e_score_correction_bias"])
+                self.router[n] = (rw, rb)
+            st.add_layer(n, lw, sink, gamma_attn, 2 * n, gamma_mlp, 2 * n + 1, cache_layer=n, dense=dense, router_weight=rw, router_bias=rb)
+            logger.info(f"HY4_MK11 chain: layer {n} loaded ({time.perf_counter() - t0:.0f} s), L1 tensors {st.l1_bytes()} B per core")
+        max_rows = row_of(self.N + g["meta"]["steps"] - 2) + 1
+        self.cfg = SL.SparseMlaConfig(rows_per_slot=32 * -(-max_rows // 32), num_layers=layers)
+        self.kv = self.sel = None
+        self.J = None
+
+    def set_batch(self, batch):
+        """The cache rows, the selection, the RoPE tables and the embedding streams of the 8 users of ``batch``."""
+        g, cfg, mesh = self.g, self.cfg, self.mesh
+        self.J = J = step_indices(batch)
+        self.positions = [self.N - 1 + j for j in J]
+        users, n = len(J), self.n
+        lat = torch.zeros(CHIPS, users * n, cfg.rows_per_slot, cfg.latent)
+        rope = torch.zeros(CHIPS, users * n, cfg.rows_per_slot, cfg.rope)
+        mine = {(c, u): [p for p in range(p_u + 1) if chip_of(p) == c] for c in range(CHIPS) for u, p_u in enumerate(self.positions)}
+        for layer in range(n):
+            held = frames.tail_to_device(g["cache"][layer]["latent"].float(), self.acfg.qk_rope_head_dim)
+            for (c, u), ps in mine.items():
+                rows = torch.tensor([row_of(p) for p in ps], dtype=torch.long)
+                lat[c, cfg.slot(u, layer), rows] = held[ps, : cfg.latent]
+                rope[c, cfg.slot(u, layer), rows] = held[ps, cfg.latent :]
+        tables = [SL.selection_table(cfg, [torch.tensor([row_of(p) for p in mine[(c, u)]], dtype=torch.long) for u in range(users)]) for c in range(CHIPS)]
+        mesh_bf16 = lambda t: ttnn.from_torch(
+            t.to(torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0),
+        )
+        tt_lat = mesh_bf16(lat.reshape(CHIPS * users * n, 1, cfg.rows_per_slot, cfg.latent))
+        tt_rope = mesh_bf16(rope.reshape(CHIPS * users * n, 1, cfg.rows_per_slot, cfg.rope))
+        fp8, scales = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(tt_lat, round_scale_to_power_of_two=True)
+        packed = ttnn.experimental.deepseek_prefill.pack_scaled_fp8_kv_cache(fp8, scales, tt_rope)
+        old = (self.kv, self.sel)
+        self.kv = ttnn.to_memory_config(packed, hs.kv_memory_config(mesh, cfg))
+        for t in (tt_lat, tt_rope, fp8, scales, packed):
+            ttnn.deallocate(t)
+        shards = [ttnn.from_torch(t[None, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT) for t in tables]
+        self.sel = ttnn.to_device(ttnn.from_host_shards(shards, mesh.shape), mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        self.st.set_cache(cfg, self.kv, self.sel)
+        for t in old:
+            if t is not None:
+                ttnn.deallocate(t)
+        cos, sin = rope_cos_sin(torch.tensor(self.positions), self.acfg)
+        self.st.set_rope(*frames.rope_tables(cos, sin))
+        self.rows_per_chip = [len(v) for v in mine.values()]
+        self.reset_streams()
+        ttnn.synchronize_device(mesh)
+
+    def reset_streams(self):
+        self.st.set_streams(self.gold(0, "streams_in"))
+
+    def gold(self, layer, stage):
+        return self.g["layers"][layer][stage][self.J].float()
+
+    def free(self):
+        for t in (self.kv, self.sel):
+            if t is not None:
+                ttnn.deallocate(t)
+
+
+def head_reference():
+    """(IHCHead, Hy4LMHead in HF's dtypes) with the checkpoint's parameters, on the host."""
+    fn, base, scale, norm_w, head_w = hy4_tensors(
+        ["model.hc_head.hc_head_fn", "model.hc_head.hc_head_base", "model.hc_head.hc_head_scale", "model.norm.weight", "lm_head.weight"]
+    )
+    head = IHCHead(IHCConfig()).eval()
+    lm = Hy4LMHead(LMHeadConfig(), init=False).eval()
+    with torch.no_grad():
+        head.fn.copy_(fn), head.base.copy_(base), head.scale.copy_(scale.reshape(head.scale.shape))
+        lm.norm_weight.copy_(norm_w)
+        lm.weight = torch.nn.Parameter(head_w, requires_grad=False)
+    return head, lm.as_hf_bf16()
+
+
+def host_logits(head, lm, streams):
+    """HF's tail on the device's streams [8, 4, 6144]: (head readout, logits), BF16 hidden state as HF holds it."""
+    with torch.no_grad():
+        h = head(streams.to(torch.bfloat16).unsqueeze(0))[0]
+        return h.float(), lm(h).float()
+
+
+def run_step_untraced(chain, label, records):
+    """One step, program by program, the host reading between them. Appends one record per (layer, quantity)."""
+    st, a, mesh = chain.st, chain.st.a, chain.mesh
+    programs = st.step_programs(audit=True)
+    emb = chain.gold(0, "streams_in")
+    out = {}
+    for name, io, desc in programs:
+        Stack.launch([(name, io, desc)])
+        ttnn.synchronize_device(mesh)
+        kind = name.split("[")[0]
+        layer = int(name.split("[")[1][:-1]) if "[" in name else chain.n
+        if kind == "p1":
+            status = a.status(p1_only=True)
+            # (P2's relays take the X3 arrivals: they stay counted here, and must not be reset)
+            assert not status, f"{label} {name}: words not at rest: {status}"
+            root = a.read_root()
+            out[(layer, "attn_in")] = root["x"]
+            if layer > 0:
+                out[(layer - 1, "streams_out")] = st.read_streams()
+        elif kind == "p2":
+            status = a.status()
+            assert not status, f"{label} {name}: words not at rest: {status}"
+            out[(layer, "attn_out")] = a.read_root()["f"]
+        elif kind == "mlp":
+            status = st.layers[layer].mlp.status()
+            assert not status, f"{label} {name}: words not at rest: {status}"
+            root = a.read_root()
+            out[(layer, "streams_mid")] = st.read_streams()
+            out[(layer, "mlp_in")] = root["x"]
+            out[(layer, "mlp_out")] = root["f"]
+            if layer in chain.router:
+                out[(layer, "picks")] = st.read_mlp_chip(st.layers[layer], st.topo.root)
+        else:
+            out[(chain.n - 1, "streams_out")] = st.read_streams()
+    status = st.status()
+    assert not status, f"{label}: words not at rest after the step: {status}"
+    for layer in range(chain.n):
+        g = lambda stage: chain.gold(layer, stage)
+        rec = {"layer": layer, "label": label}
+        for stage in ("attn_in", "attn_out", "streams_mid", "mlp_in", "mlp_out", "streams_out"):
+            rec[stage] = (pcc(g(stage), out[(layer, stage)]), gain(g(stage), out[(layer, stage)]))
+        rec["rows_pcc"] = {
+            stage: [pcc(g(stage)[r], out[(layer, stage)][r]) for r in range(8)] for stage in ("attn_out", "mlp_out", "streams_out")
+        }
+        upd_g, upd_d = g("streams_out") - emb, out[(layer, "streams_out")] - emb
+        rec["update"] = (pcc(upd_g, upd_d), gain(upd_g, upd_d))
+        own_g, own_d = g("streams_out") - g("streams_in"), out[(layer, "streams_out")] - (out[(layer - 1, "streams_out")] if layer else emb)
+        rec["own_update"] = (pcc(own_g, own_d), gain(own_g, own_d))
+        text = ""
+        if layer in chain.router:
+            picks = out[(layer, "picks")]
+            ids = picks["ids"].long()
+            hf_ids = chain.g["layers"][layer]["router_indices"][chain.J]
+            rw, rb = chain.router[layer]
+            r_scores, r_ids, _ = ML.route_golden(out[(layer, "mlp_in")], rw, rb)
+            biased = r_scores + rb.float()
+            cut = biased.topk(8, dim=-1).values[:, -1]
+            rec["rows_hf"] = [set(ids[r].tolist()) == set(hf_ids[r].tolist()) for r in range(8)]
+            rec["shared_hf"] = sum(len(set(ids[r].tolist()) & set(hf_ids[r].tolist())) for r in range(8))
+            rec["rows_host"] = sum(set(ids[r].tolist()) == set(r_ids[r].tolist()) for r in range(8))
+            rec["below"] = float((cut - biased.gather(1, ids).min(dim=-1).values).max())
+            rec["margin"] = float((cut - biased.topk(9, dim=-1).values[:, -1]).min())
+            rec["union"] = len(set(ids.flatten().tolist()))
+            same = [r for r in range(8) if rec["rows_hf"][r]]
+            rec["mlp_out_same_picks"] = pcc(g("mlp_out")[same], out[(layer, "mlp_out")][same]) if same else None
+            text = (
+                f"; picks: {sum(rec['rows_hf'])}/8 rows HF's 8 experts ({rec['shared_hf']}/64 shared), {rec['rows_host']}/8 rows a host "
+                f"router's on the device's x (worst pick {rec['below']:.1e} below its cut, smallest 8th-9th margin {rec['margin']:.1e}), "
+                f"union {rec['union']}; mlp_out on the rows with HF's picks pcc "
+                f"{rec['mlp_out_same_picks'] if rec['mlp_out_same_picks'] is None else round(rec['mlp_out_same_picks'], 5)}"
+            )
+        logger.info(
+            f"HY4_MK11 {label} layer {layer} vs HF (free-running): attn_in pcc={rec['attn_in'][0]:.6f}; attn_out pcc="
+            f"{rec['attn_out'][0]:.5f} gain={rec['attn_out'][1]:.4f}; streams_mid pcc={rec['streams_mid'][0]:.6f}; mlp_in pcc="
+            f"{rec['mlp_in'][0]:.6f}; mlp_out pcc={rec['mlp_out'][0]:.5f} gain={rec['mlp_out'][1]:.4f}; streams_out pcc="
+            f"{rec['streams_out'][0]:.6f}; update since the embedding pcc={rec['update'][0]:.5f} gain={rec['update'][1]:.4f}; the "
+            f"layer's own update pcc={rec['own_update'][0]:.5f} gain={rec['own_update'][1]:.4f}{text}"
+        )
+        records.append(rec)
+    return out[(chain.n - 1, "streams_out")]
+
+
+def check_logits(chain, head, lm, streams, label):
+    g, J = chain.g, chain.J
+    h, logits = host_logits(head, lm, streams)
+    gh, gl = g["hc_head"][J].float(), g["logits"][J].float()
+    want = g["cached_logits_argmax"][J]
+    got = logits.argmax(-1)
+    _, ref_logits = host_logits(head, lm, chain.gold(chain.n - 1, "streams_out"))
+    top5 = [int(want[r]) in logits[r].topk(5).indices.tolist() for r in range(8)]
+    margins = [float(gl[r].topk(2).values[0] - gl[r].topk(2).values[1]) for r in range(8)]
+    rows = [pcc(gl[r], logits[r]) for r in range(8)]
+    res = {
+        "readout": pcc(gh, h), "logits": pcc(gl, logits), "logits_min_row": min(rows), "tokens": int((got == want).sum()),
+        "top5": sum(top5), "rows": len(J), "wrong": [(int(J[r]), int(want[r]), int(got[r]), round(margins[r], 3)) for r in range(8) if got[r] != want[r]],
+    }
+    logger.info(
+        f"HY4_MK11 {label} head (reference tail on the device's streams): readout pcc={res['readout']:.6f}; logits pcc="
+        f"{res['logits']:.6f} (per row min {min(rows):.6f}); greedy token equal to HF's on {res['tokens']} of 8 rows (HF's token in "
+        f"the device's top 5 on {res['top5']}); differing rows (step, HF, device, HF's top-1 margin in logits) {res['wrong']}; the "
+        f"reference tail on HF's own streams gives HF's logits at pcc {pcc(gl, ref_logits):.6f}"
+    )
+    return res
+
+
+def table(records, heads, label):
+    """Aggregates over all rows and layers."""
+    stages = ("attn_in", "attn_out", "streams_mid", "mlp_in", "mlp_out", "streams_out", "update", "own_update")
+    for layer in sorted({r["layer"] for r in records}):
+        rows = [r for r in records if r["layer"] == layer]
+        cell = lambda s: f"{min(r[s][0] for r in rows):.5f}/{statistics.mean(r[s][1] for r in rows):.4f}"
+        picks = ""
+        if "rows_hf" in rows[0]:
+            picks = (
+                f" | picks: rows with HF's 8 experts {sum(sum(r['rows_hf']) for r in rows)}/{8 * len(rows)}, picks shared "
+                f"{sum(r['shared_hf'] for r in rows)}/{64 * len(rows)}, rows with a host router's picks on the device's x "
+                f"{sum(r['rows_host'] for r in rows)}/{8 * len(rows)}, unions {[r['union'] for r in rows]}"
+            )
+        logger.info(f"HY4_MK11 {label} TABLE layer {layer} (min pcc / mean gain over {len(rows)} steps): " + " ".join(f"{s}={cell(s)}" for s in stages) + picks)
+    moe = [r for r in records if "rows_hf" in r]
+    if moe:
+        logger.info(
+            f"HY4_MK11 {label} TABLE picks over {8 * len(moe)} (row, layer) pairs: rows with HF's 8 experts "
+            f"{sum(sum(r['rows_hf']) for r in moe)} ({100 * sum(sum(r['rows_hf']) for r in moe) / (8 * len(moe)):.1f} %), picks shared with HF "
+            f"{sum(r['shared_hf'] for r in moe)}/{64 * len(moe)} ({100 * sum(r['shared_hf'] for r in moe) / (64 * len(moe)):.2f} %), rows with a host "
+            f"router's picks on the device's own x {sum(r['rows_host'] for r in moe)}/{8 * len(moe)}; worst device pick "
+            f"{max(r['below'] for r in moe):.1e} below a host router's cut"
+        )
+    if heads:
+        logger.info(
+            f"HY4_MK11 {label} TABLE head over {sum(h['rows'] for h in heads)} rows: readout pcc min {min(h['readout'] for h in heads):.6f}; "
+            f"logits pcc min {min(h['logits'] for h in heads):.6f} (per row min {min(h['logits_min_row'] for h in heads):.6f}); greedy token "
+            f"equal to HF's on {sum(h['tokens'] for h in heads)} of {sum(h['rows'] for h in heads)} rows, HF's token in the device's top 5 on "
+            f"{sum(h['top5'] for h in heads)}; differing {[w for h in heads for w in h['wrong']]}"
+        )
+
+
+@galaxy
+def test_accuracy(mesh_device):
+    chain = Chain(mesh_device)
+    st = chain.st
+    batches = int(os.environ.get("HY4_CHAIN_BATCHES", "4" if PROMPT == 31 else "1"))
+    try:
+        if is_mock():
+            chain.set_batch(0)
+            Stack.launch(st.step_programs(audit=True))
+            return
+        head, lm = head_reference()
+        records, heads = [], []
+        for batch in range(batches):
+            chain.set_batch(batch)
+            label = f"chain P{PROMPT} [{MOE_FIDELITY}] step {batch} (positions {chain.positions[0]}..{chain.positions[-1]})"
+            if batch == 0:
+                report = st.l1_report(st.layers[-1])
+                logger.info(
+                    f"HY4_MK11 chain: L1 tensors {report['tensors']} of {report['core']} B per core, largest free block "
+                    f"{report['largest_free']}, largest CB set of P2 {report[('p2', (0, 0))][0]}; rows per chip and user "
+                    f"{min(chain.rows_per_chip)} to {max(chain.rows_per_chip)}; program-cache entries {mesh_device.num_program_cache_entries()}"
+                )
+            streams = run_step_untraced(chain, label, records)
+            heads.append(check_logits(chain, head, lm, streams, label))
+            canary = st.canary_summary()
+            logger.info(f"HY4_MK11 {label} canary on the 7 heads, totals so far: {canary}")
+            for kind, v in canary.items():
+                assert v["found"] == 0 and v["timeouts"] == 0 and v["checks"] == v["runs"], f"{label}: canary {kind}: {v}"
+        logger.info(f"HY4_MK11 chain: program-cache entries after {batches} steps {mesh_device.num_program_cache_entries()}")
+        table(records, heads, f"chain P{PROMPT} [{MOE_FIDELITY}] untraced")
+    finally:
+        chain.free()
+
+
+def single_replay_ms(chain, trace_id, repeats=5):
+    """ms of ONE replay that starts from the embedding streams (host write, synchronize, replay, synchronize), with
+    the cost of a synchronize alone taken off."""
+    mesh = chain.mesh
+    idle = tracing.idle_sync_ms(mesh)
+    times = []
+    for _ in range(repeats):
+        chain.reset_streams()
+        start = tracing.sync(mesh)
+        ttnn.execute_trace(mesh, trace_id, cq_id=0, blocking=False)
+        times.append(1e3 * (tracing.sync(mesh) - start) - idle)
+    return times, idle
+
+
+@galaxy
+def test_trace(mesh_device):
+    """The step of 6 layers (19 programs) as ONE trace; then its latency and that of its parts."""
+    chain = Chain(mesh_device, wait_limit=int(os.environ.get("HY4_CHAIN_WAIT", "30000000")), canary=os.environ.get("HY4_CHAIN_CANARY", "1") == "1")
+    st, mesh = chain.st, mesh_device
+    try:
+        chain.set_batch(0)
+        programs = st.step_programs(audit=True)
+        step = lambda: Stack.launch(programs)
+        step()
+        if is_mock():
+            return
+        ttnn.synchronize_device(mesh)
+        status = st.status()
+        assert not status, f"words not at rest after the untraced step: {status}"
+        untraced = st.read_streams()
+        head, lm = head_reference()
+        label = f"chain P{PROMPT} [{MOE_FIDELITY}]"
+        gold = chain.gold(chain.n - 1, "streams_out")
+        emb = chain.gold(0, "streams_in")
+        logger.info(f"HY4_MK11 {label} untraced step: streams vs HF pcc={pcc(gold, untraced):.6f}; canary {st.canary_summary()}")
+
+        chain.reset_streams()
+        trace_id, _ = tracing.capture(mesh, step)
+        ttnn.synchronize_device(mesh)
+        status = st.status()
+        assert not status, f"words not at rest after the capture: {status}"
+        try:
+            chain.reset_streams()
+            ttnn.execute_trace(mesh, trace_id, cq_id=0, blocking=True)
+            ttnn.synchronize_device(mesh)
+            status = st.status()
+            assert not status, f"words not at rest after the traced step: {status}"
+            traced = st.read_streams()
+            upd = lambda s: s - emb
+            logger.info(
+                f"HY4_MK11 {label} ONE trace of {len(programs)} programs, one replay from the embedding: streams after layer 5 vs the "
+                f"untraced step's pcc={pcc(untraced, traced):.7f} max_abs={(untraced - traced).abs().max():.3e} (bit-equal: "
+                f"{torch.equal(untraced, traced)}); vs HF pcc={pcc(gold, traced):.6f}, update pcc={pcc(upd(gold), upd(traced)):.5f} gain="
+                f"{gain(upd(gold), upd(traced)):.4f}; program-cache entries {mesh.num_program_cache_entries()}"
+            )
+            res = check_logits(chain, head, lm, traced, f"{label} traced")
+            canary = st.canary_summary()
+            logger.info(f"HY4_MK11 {label} canary on the 7 heads after the untraced step, the capture and one replay: {canary}; per head {st.read_canary()}")
+            for kind, v in canary.items():
+                assert v["found"] == 0 and v["timeouts"] == 0 and v["checks"] == v["runs"], f"canary {kind}: {v}"
+            assert pcc(untraced, traced) > 0.999, "the traced step differs from the untraced one"
+
+            # latency of the whole step
+            singles, idle = single_replay_ms(chain, trace_id)
+            rounds = [tracing.replay_ms(mesh, trace_id, 20) for _ in range(3)]
+            ttnn.synchronize_device(mesh)
+            status = st.status()
+            after = st.read_streams()
+            best = min(rounds)
+            logger.info(
+                f"HY4_MK11 {label} LATENCY step of 6 layers, 8 rows, one trace: 20 replays back to back and one synchronize: "
+                f"{best:.3f} ms per step (rounds {[round(v, 3) for v in rounds]}) = {best / 6 * 1e3:.1f} us per layer = {8e3 / best:.0f} "
+                f"tokens/s for 6 layers; a single replay from the embedding {min(singles):.3f} ms (five: {[round(v, 3) for v in singles]}; "
+                f"a synchronize alone {idle:.3f} ms, taken off); 78 layers at this rate {best * 13:.1f} ms = {8e3 / (best * 13):.1f} tokens/s "
+                f"for 8 rows; words after the replays: {status or 'at rest'}; streams finite after 65 steps without a reset: "
+                f"{bool(torch.isfinite(after).all())} (rms {after.pow(2).mean().sqrt():.3e})"
+            )
+            assert not status, f"words not at rest after the replays: {status}"
+            canary = st.canary_summary()
+            logger.info(f"HY4_MK11 {label} canary after {canary.get('p2', {}).get('runs', 0) // 7 if canary else 0} P2 / MLP runs per head: {canary}")
+            for kind, v in canary.items():
+                assert v["found"] == 0 and v["timeouts"] == 0 and v["checks"] == v["runs"], f"canary {kind}: {v}"
+        finally:
+            ttnn.release_trace(mesh, trace_id)
+
+        # the parts: the attention programs alone, the MLP programs alone, prefixes of k layers
+        parts = {
+            "attention programs of the 6 layers (P1, P2)": [p for p in programs if p[0].startswith("p")and not p[0].startswith("post")],
+            "MLP programs of the 6 layers and POST": [p for p in programs if p[0].startswith("mlp") or p[0] == "post"],
+        }
+        for k in range(1, chain.n + 1):
+            parts[f"layers 0..{k - 1}"] = programs[: 3 * k]
+        prev, out = 0.0, {}
+        for name, subset in parts.items():
+            chain.reset_streams()
+            r = tracing.traced_ms(mesh, lambda: Stack.launch(subset))
+            ttnn.synchronize_device(mesh)
+            status = st.status()
+            out[name] = r["replay_ms"]
+            extra = ""
+            if name.startswith("layers"):
+                extra = f"; the last layer of the prefix {1e3 * (r['replay_ms'] - prev):.1f} us"
+                prev = r["replay_ms"]
+            logger.info(
+                f"HY4_MK11 {label} LATENCY {name}: {len(subset)} programs, {r['replay_ms'] * 1e3:.1f} us per replay (rounds "
+                f"{[round(v * 1e3, 1) for v in r['rounds_ms']]}){extra}; words {status or 'at rest'}"
+            )
+            assert not status, f"words not at rest after {name}: {status}"
+        a_ms, m_ms = out["attention programs of the 6 layers (P1, P2)"], out["MLP programs of the 6 layers and POST"]
+        logger.info(
+            f"HY4_MK11 {label} LATENCY halves: attention {a_ms / 6 * 1e3:.1f} us per layer, MLP {m_ms / 6 * 1e3:.1f} us per layer (with "
+            f"POST), sum {1e3 * (a_ms + m_ms) / 6:.1f} us per layer against {1e3 * out['layers 0..5'] / 6:.1f} in the chain"
+        )
+    finally:
+        chain.free()
