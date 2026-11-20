@@ -856,6 +856,18 @@ BF16 rows; "nearest": the prefill pack's scales and RoPE bytes, every e4m3 value
 value, mean of (|stored| - |value|) / |value| +0.06 % on these two rows; in both, no other byte of the 32 stores
 changed (the unmapped frame, the idle row and the absent chips' positions are left alone) and the words are at rest.
 
+Measured, more chips (logs mk8a_append_pair_row_truncate, mk8a_append_pair_col_truncate, mk8a_append_parse_galaxy,
+mk8a_append_galaxy_truncate, mk8a_append_galaxy_nearest; the P2 solo health check after each, the collective test
+after the last): pair_row and pair_col: 3 of 3 owned rows bit-equal to the prefill pack, written by chips 0 and 1 /
+0 and 4. Parse-only on 32 chips: all 32 senders' tables as the host built them (4 ops on a pool chip, 3 on the
+others, 5 on the root). 32 chips, two steps each: the same 18 landed tiles and the same finished rows on 32 of 32
+chips (k_pass against float64 on the landed tiles pcc 0.999997 gain 0.9996, k_rope pcc 0.999999 gain 1.0000; a
+chip's own pool tile against exact arithmetic on its stored weights 0.99987 to 0.99993, which is the pre unit's
+figure); the 6 rows that have an owner and a mapped frame are written by chips 0, 0, 1, 4, 17 and 31: "truncate" 6
+of 6 bit-equal to the prefill stack's pack of the same BF16 rows; "nearest" the prefill pack's scales and RoPE
+bytes, every e4m3 value within half a step of the BF16 value, mean magnitude error +0.30 %; in both no other byte of
+the 32 stores changed, words at rest.
+
 If the truncating cast's bias is undone by ONE scalar at read instead (lead, 2026-11-20; a host control is running
 in the model piece): c = 1 / 0.959 on the FP8 part of every stored row. In this half the stored k_pass is read in
 exactly two places, both inside sparse_mla's attention and both linear in it:
