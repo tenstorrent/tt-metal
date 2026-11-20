@@ -161,7 +161,12 @@ FORCE_INLINE void present(uint32_t cb, uint32_t pages) {
 // its py pages are read with fn^T (the norm is the last stage).
 template <uint32_t Base>
 FORCE_INLINE void fetch_site() {
+#ifdef HY4_IHC_W_BF16
+    // (op.py IhcSite(w_bf16=True): the SFPU projection's fn pages as BF16 in the table, half the bytes)
+    constexpr uint32_t w_page = 2048;
+#else
     constexpr uint32_t w_page = sfpu_proj ? 4096 : 2048;
+#endif
     constexpr uint32_t w_pages = sfpu_proj ? 4 * px : px;
     constexpr auto w_args = TensorAccessorArgs<Base>();
     constexpr auto c_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
@@ -637,6 +642,18 @@ void kernel_main() {
         sfpu_setup();
         tile_regs_acquire();
         for (uint32_t t = 0; t < px; ++t) {
+#ifdef HY4_IHC_W_BF16
+            // fn^T as BF16 pages (the checkpoint's dtype; op.py IhcSite(w_bf16=True)): the four fn pages of the
+            // streams page go to slots 0..3 through SrcA, widened exactly (as a BF16 F does in the post-mix above),
+            // then the streams page straight to slot 4 as before.
+            copy_from(cb_w);
+            for (uint32_t j = 0; j < 4; ++j) {
+                copy_tile(cb_w, 4 * t + j, j);
+            }
+            copy_from(cb_x);
+            unpack_pages(1);
+            copy_tile(cb_x, t, 4);
+#else
             // the streams page into slot 4, its four fn pages into slots 0..3
             unpack_pages(1);
             copy_tile(cb_x, t, 4);
@@ -653,6 +670,7 @@ void kernel_main() {
                     copy_tile(cb_w, 4 * t + j, j);
                 }
             }
+#endif
             IHC_SFPU(ihc::proj_page<0>);
             IHC_SFPU(ihc::proj_page<1>);
             IHC_SFPU(ihc::proj_page<2>);

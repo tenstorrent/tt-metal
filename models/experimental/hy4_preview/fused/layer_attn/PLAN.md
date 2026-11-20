@@ -1695,6 +1695,60 @@ kernel's text and arguments are the 8-row ones). The writer assembles a row with
 the measured 13 ns a word): 16 rows on ONE owner chip (a block of one conversation) are 34 us behind the compute,
 on a core that ends 9 to 16 us before P1 at 8 rows: to be stamped when blocks are built (item 3).
 
+**Rung (c) on the board (2026-11-20, 14:05 to 14:50 UTC; from wt-attn, every job alone, 15 s operation timeout, each
+at its first run with no timeout; the 8-row P2 solo from the main tree after every job, sparse_mla's all_64 after
+the first, the 32-chip collective test after every multi-chip job: all passed).** Two steps a job.
+| rung | log | result |
+|---|---|---|
+| P1 at 16 rows, one chip (the absent chips' Xa host-written) | `mk8a_p1r16_solo` | both sites' y against the reference pre-mix 9e-8 / 2e-7, 1 / RMS 6e-7, x = the BF16 rounding of the reference norm; q_a and query against exact arithmetic on the stored weights pcc 0.999994 (rel rms 3.3e-3), gate 0.99962, lane sums 1e-7; Xa and X3 landings bit-equal |
+| parse-only, 32 chips | `mk8a_p1r16_parse_galaxy` | 32 of 32 sender pages equal the host's tables |
+| P1 row pair, column pair, 32 chips | `mk8a_p1r16_pair_row`, `_pair_col`, `_galaxy` | the same figures on 32 chips (q_a 0.999994, gate 0.99958, query 0.999994); x bit-equal in 32 of 32 pre hubs; every chip's Xa tiles and every head group's X3 landing bit-equal on every chip |
+| the append at 16 rows, one chip, 32 chips | `mk8a_app16_solo`, `_galaxy` | 4 of 4 / 13 of 13 owned rows bit-equal to the prefill stack's pack of the same BF16 rows (three rows on chip 0 in three slots, one in a second frame, an unmapped frame and two idle rows not written); 0 bytes changed elsewhere in the 32 stores; k_pass gain 0.9996, k_rope 1.0001; the same rows on 32 of 32 append cores |
+| the STEP (P1 + P2), one chip, column pair, row pair | `mk8a_step16_solo_all`, `_pair_col_all`, `_pair_row_all` | with P1's own queries and gates: partials O pcc min 0.99987, ctx 0.999990, post 0.999993, F = the two-stage sum (0 of 98,304), hand-overs closed as asked |
+| the step on 32 chips, masks all / 0x01FF / 0xA5C3 / 0x0100 | `mk8a_step16_galaxy_all`, `_nine`, `_sparse`, `_one` | partials O pcc min 0.99947 to 0.99961 against the torch partial of the same rows; ctx against the float64 merge of the device partials pcc min 0.999930 (gain 0.9961 to 0.9971 over 32 to 448 chip-row results); post 0.999992; F = the two-stage sum; every sender closed 1 hand-over of its 8 X5 ops and 2 of its 7 column ops and its row op; every word at rest; the second step with nothing written by the host |
+| the second site's ranges scribbled between two steps (fixed order) | `mk8a_step16_scribble_solo`, `_galaxy` | random bytes over all 75,776 B on each of its 16 cores (read back from the device), the streams written again: 0 of 98,304 elements of F differ, on one chip and on 32 |
+On a part of the mesh a second step needs the arena image written again: P2 leaves an attention core's partial
+where the query hub holds the ABSENT chips' host-written q_a tiles (section 4's constraint; on the one-chip rung
+the landed queries' max / sum error went from 0.8 to 60 in the second step before the test did so).
+**The alternation** (`tests/test_step16.py test_alternation`; `AttnLayer(rows=16)` and its 8-row program set
+`AttnLayer(rows=8, host=)`, both `fixed_order=True`; logs `mk8a_alt_solo`, `mk8a_alt_galaxy2`): on 32 chips the host
+writes its inputs once; then 16, 16, 8, 16, 8, 16, 8 with nothing but launches between them: every 16-row F equals
+the first (0 of 98,304 elements differ in the 3 later runs), every 8-row F equals the first (0 of 49,152 in 2);
+[8-row step, 16-row step] as ONE trace, 20 replays: 0 replays whose 8-row or whose 16-row F differs from the
+untraced one; words at rest after everything, hand-overs closed as asked (2 per launch on the twice-handed ops, 24
+launches); then, with both released, the 8-row step on a layer of its own: 0 of 49,152 elements of F differ from
+the shared layout's. On one chip the same sequence with the arena image rewritten before every step (the two
+sets' host-written Xa of the absent chips share the query hub's buffer): all equal. (A trace capture launches
+nothing: the first 32-chip run failed in the test's own count of launches.)
+**Latency** (`test_step16.py test_latency`, `test_p1.py test_latency16`; 32 chips, traced, 8 steps per trace,
+"recommended", 2,048 picks a live row spread over the chips, 36 to 89 rows per chip and row; logs
+`mk8a_step16_latency`, `_fixed`, `_stamps`, `_stamps_fixed`, `mk8a_p1_latency16`), us per step:
+| live rows | 16-row step, arrival / fixed order | the 8-row program set on the same layout, arrival / fixed | tokens/s if a pass were 78 of this half (arrival) |
+|---|---|---|---|
+| 16 | 388.8 / 395.3 (24.3 us a row) | two 8-row steps: 549.6 / 561.6 | 528 against 373 |
+| 9 | 355.1 / 361.6 | an 8-row step and one with 1 live: 533.6 / 546.1 | 325 |
+| 8 | 328.3 / 334.3 | 274.8 / 280.8 (34.4 us a row) | 312 against 373 |
+| 4 | 297.4 / 301.6 | 263.8 / 269.6 | 172 against 194 |
+| 1 | 285.9 / 289.2 | 258.8 / 265.3 | 45 against 50 |
+- From 9 live rows the 16-row step saves 160 to 180 us (29 %) against two 8-row steps; with 8 or fewer the 8-row
+  set is 27 to 54 us faster: the host picks the set by the pass's live rows (19.8), now for the whole step.
+- The 16-row step costs 116.4 us more than the 8-row step for 8 more rows: 14.5 us an additional row; inside the
+  16-row program a live row costs 2.4 to 4.2 us in the first sub-pass (285.9 -> 297.4 -> 328.3), the first row of
+  the second sub-pass 26.8 us (item 4's figure, 25.4 in P2 alone), rows 10 to 16 4.8 us each.
+- The fixed order costs + 6.5 us at 16 live rows and + 6.0 at 8 rows in the step's trace (19.14 measured + 5.9).
+  19.14's open question (P2 alone paid twice that): from the stamps of this trace the tail is NOT waiting for
+  something else; the last chip's ctx is itself only that much later (8 rows: column partials merged, slowest chip
+  86.9 -> 89.8, row partials 98.5 -> 102.8, ctx written 102.6 -> 107.9, partial handed to the reduce 122.4 -> 127.9;
+  16 rows: ctx written 166.0 -> 175.9). The waits for the partner next in the order are shorter in the step than
+  in P2 replayed alone, where every chip's attention starts at once on queries that are already there.
+- P1 alone, traced: 8 rows 120.4 us, 16 rows 150.2 us. Where the 29.8 us are (stamps): the site 38.4 -> 50.1 us
+  (+ 11.7: the fetch, above); the broadcast of twice the bytes, op ready -> x in the root's pre hub 7.9 -> 15.4;
+  per chip after x arrived: q_a units done 19.9 -> 24.0, Xa complete 34.0 -> 38.4, query units released 43.5 ->
+  50.6 (the query hub copies the two RoPE tiles word by word: 512 words, 6.9 us at 16 rows against 3.4: a NoC read
+  would take it off both), query units done 61.2 -> 70.8, last X3 landing 79.1 -> 98.5 (X3's transit 17 -> 27 us).
+**Not built at 16 rows:** the post-mix (above); the key append and the index query (a full layer at 16 rows:
+19.17); the remedies of the site's fetch.
+
 ### 19.16 Blocks: 1 + k rows of one conversation in a pass (2026-11-20; first form, 8 token rows; `tests/test_block.py`)
 19.2's reading, checked against the code as it is now: **nothing has to be built for the first form.** A block is a
 choice of per-row inputs on the full-indexer half as built (21.4), with both readers on frame tables:
@@ -1727,6 +1781,33 @@ replace what the store held), the device's partial is the one of the rows as the
 as today; the shared key stream of 19.2 is the remedy when the scan's time matters); one position given to two
 token rows is the caller's error (status 0xDE, 20.2); a block at 16 rows needs the full-indexer layer at 16 rows
 (19.17).
+
+### 19.17 The full-indexer layer at 16 rows: L1 (NOTES ONLY, 2026-11-20; the design section is not written; nothing built, nothing run)
+What is known when the work was paused, for whoever writes the section (item 5; no build before the lead answers):
+- The figures of record have moved since 19.8 / 19.11: with the norm's weight from the site table the 16-row layer
+  holds 572,480 B of persistent tensors, 586,432 B with the 8-row program set beside it; the worst core (an
+  attention core of the 16-row P2, 772,800 B of buffers) is at 1,359,232 of 1,427,520 B: 68,288 B free (19.15's
+  mock, log `mk8a_step16_mock`). The selection chain's persistent tensors were 149,504 B at 8 rows (19.8, `test_full.py
+  test_mock`): 81,216 B more than is free, before anything a full layer adds at 16 rows (two frame-table tensors of
+  16 rows, 8 KiB each).
+- Three reserves were named (19.8 two, the lead's brief the third); what this session adds to them: (1) one row
+  staging with a wait inside the chip: - 49,152 B on every core (the arena is then the merge core's 425,984 B);
+  (2) the site's rows into the arena: the mechanism exists now (`ihc_site.op.View`, 19.15) and carries the second
+  site; the FIRST site's cores (5..6, 0..7) are P2's merge and reduce cores, whose arena copies are full at 16 rows
+  on the merge cores (49,152 B free, 0 after reserve 1), so its rows fit only on other cores, and the site is
+  shared with fused/model and the MLP half; (3) the selection chain in its 8-row form twice inside the 16-row step:
+  no second set of the chain's tensors, at the price of the chain's time twice (109.6 us each at 8 rows, 21.4).
+  A fourth, in the piece's own spirit: the chain's persistent L1 tensors (the merge site's landing is most of the
+  149,504 B) as ranges of the arena on their cores, as every other buffer of the half is (fused/merges and
+  fused/indexer_scan are this piece's owner's): to be sized from the mock.
+- `tests/test_full16_mock.py` (WRITTEN, NEVER RUN, not even on the mock) puts what exists side by side on the mock
+  and names every tensor of the selection chain with its bytes: the 16-row layer, a full-indexer layer's 8-row
+  program set on its layout (`FullQueryCase(host=)`: also never built), the scan, the merge, the cut, and every
+  program's largest buffer set against what is left. Run it first.
+- What P1 of a full layer needs at 16 rows beside L1 (19.15's table): the key core's feeder and writer under a row
+  count (as the latent append got), the idx kernel for 16 rows (two rows a processor on the 4 idx cores, or 8 idx
+  cores (11, 2..9): free in P1) with its destination settled by the choice above (two 8-user scans' tensors for
+  reserve 3).
 
 ## 20. The index-key side of the append, one row a user (PLAN ONLY, 2026-11-20; nothing built)
 What serving at 8 rows needs on the 21 full-indexer layers: a decode step's own position must be in the layer's
@@ -2363,3 +2444,57 @@ branch hy4-kernel/attn-rows-dev (00669c641c5): the 16-row data-movement stamps, 
 work on the critical path: a leaner program (the idx kernels as one group with the key core's, fewer ops) is the
 place to look if P1 of a full layer matters; no own position reached a final table in the AgentX test's random
 keys (the golden case shows it); the corrected goldens stop at 3,005 positions.
+
+## 25. State at the pause (2026-11-20, 15:00 UTC; the project owner paused the work)
+**In hy4-kernel/dev: nothing of this session.** Dev's head is ef12abf6ab0 (fused/model's commits); this piece's last
+commits in it are 27fbcdc9f9e (the fixed merge order) and the PLAN commits 31ef17d01df, 9993a7f687d.
+**Only in worktrees** (all local, nothing pushed):
+- `/mnt/data/zni/hy4/kernel/wt-attn`, branch `hy4-kernel/attn-p1r16` (based on 9993a7f687d): everything of this
+  session as work-in-progress commits; the files there are the newest of everything.
+- `/mnt/data/zni/hy4/kernel/wt-reg-new`, branch `hy4-kernel/attn-p1r16-land` = dev ef12abf6ab0 + what is meant for
+  dev, one commit an item: (1) fused/sparse_mla `layout.selection_table_frames` (host-tested); (2) rung (c): P1 at 16
+  rows (fused/ihc_site `View`, `NormOut.block` / HY4_IHC_ROW_BLOCK, the fetch stamps HY4_IHC_FETCH_STAMPS; layer_attn
+  `AttnLayer(rows=16)` P1, the latent append at 16 rows, the tests); (3) the scan's centre measured (host scripts)
+  with this file. To enter dev it needs: the mock regression from that checkout over fused/model, collective,
+  projections, sparse_mla, layer_attn, indexer_scan, ihc_site (log `mk8a_p1r16_regress`), its fused/model lines
+  compared with dev's own (`mk8a_p1r16_regress_base`: 42 passed, 2 skipped, 249 HY4_MK11 lines) with wall-clock
+  figures, source line numbers in labels and the order of one set of addresses masked; dev must still be at
+  ef12abf6ab0 or the branch is rebased and the regression repeated. Whether that regression had ended and compared
+  clean at the pause: see the last lines of this section.
+- `/mnt/data/zni/hy4/kernel/wt-reg-base`: a clean checkout of dev at ef12abf6ab0 (detached; throwaway).
+- `/mnt/data/zni/hy4/kernel/wt-attn2`, branch `hy4-kernel/attn-rows-dev` (00669c641c5): untouched (item 4's stamps).
+**Built and proven on the board this session** (19.15; every job at its first run, no timeout, health checks after
+each): P1 at 16 rows, the latent append at 16 rows and the 16-row step on 1, 2 and 32 chips; the scribble check;
+the alternation of the 8-row and the 16-row step bit for bit, also as one trace; the latency by live rows in both
+merge orders; the site's fetch stamps. Measured on the host: the scan's centre (21.6: closed, nothing to build).
+**Built, mock only, NEVER on the board:**
+- fn^T as BF16 pages in the site table (`IhcSite(w_bf16=True)`, HY4_IHC_W_BF16 in the site's reader and COMPUTE
+  kernel, default text identical with the three defines off, checked; `fused/ihc_site/tests/test_w_bf16.py`; mock
+  log `mk8a_wbf16_mock`). The lead approved the note; the ladder: `test_w_bf16.py -k equal` on one chip, alone, -x,
+  15 s (acceptance: y, coefficients, 1 / RMS and streams bit-equal to the fp32-table form), all_64 and the P2
+  solo after it; then `-k time` (the three forms as traces, the fetch stamps of both table forms); report the
+  site's time to the lead BEFORE going further; P1 solo and 32 chips at 8 rows, then 16, only if it is faster (the
+  SrcA copies of 48 pages a core under about 10 us); `AttnLayer` has no switch for it yet (`SITE` / `SITE2` take
+  `w_bf16` through `IhcSite(**SITE)`; the table's dtype follows the site). If it loses: say what a block copy of 4
+  pages in one unpacker run would need. Its first board job was queued behind another owner's job at the pause and
+  was cancelled before it started (no log exists).
+- `tests/test_block.py` (19.16) with the `slot_of` hook and `**kw` in `tests/test_full.py`: mock-built (log
+  `mk8a_block_mock`); one chip (`-k "rung and solo"`), then 32 chips, each with a note to the lead first (every
+  kernel form in it has run; new are four token rows on one frame table in both readers, the appends and the scan).
+- `tests/test_full16_mock.py`: written, never run (19.17).
+**What was running at the pause and how it ended:** no board job of this piece was running; the last ones were the
+three step-latency jobs (`mk8a_step16_latency_fixed`, `_stamps`, `_stamps_fixed`), each followed by a passing P2 solo
+and 32-chip collective test. The queued BF16 job was cancelled by its own pids while it waited for the lock.
+**Order of what remains (lead, 2026-11-20):**
+1. Rung (c) into dev from `hy4-kernel/attn-p1r16-land` (above), one message to the lead when it is in.
+2. The BF16 fn^T form on the board by its ladder; the site's time to the lead; then remedy 1 of 19.15 (the second
+   site reading the first's L1 copy) looked at again with the BF16 fetch as the baseline.
+3. The block test on the board with its note (19.16); its results into 19.16; then into dev with the regression.
+4. The interleaved merge chains in the fixed-order-per-chain form (19.12 to 19.14): cherry-pick 00669c641c5 (the
+   data-movement stamps) onto dev first; the scheduler's host check over every arrival order before any board run;
+   the figure to beat is the first row of the second sub-pass: 26.8 us in the step (19.15), 25.4 in P2 alone.
+5. The design section for the full-indexer layer at 16 rows (19.17's notes; L1 from the mock; no build before
+   the lead answers).
+Smaller things in view: the key append and the index query at 16 rows (19.15's table); the post-mix at 16 rows
+(19.15); the query hub's word copy of the RoPE tiles (3.4 us at 8 rows, 6.9 at 16, on P1's path: a NoC read);
+`AttnLayer.release()`'s 384 B (19.13).

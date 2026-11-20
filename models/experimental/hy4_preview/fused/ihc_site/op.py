@@ -194,6 +194,7 @@ class IhcSite:
         sem_base: int = 0,
         coef: View = None,
         stat: View = None,
+        w_bf16: bool = False,
     ):
         """per_row: site cores per grid row (the site is a rectangle of cores, row major). cb_base / sem_base: added
         to every CB id (0..10, 16..22) and semaphore id (0..2) of the site's programs, for a program that has other
@@ -216,6 +217,11 @@ class IhcSite:
         # test_precision, test_latency_sfpu_projection). False: the FPU projection (needs 1 / 8 of the fn bytes).
         self.sfpu_proj = sfpu_proj
         assert not (sfpu_proj and (low_unpack or mm32)), "the SFPU projection has neither fallback"
+        # w_bf16 (with sfpu_proj): the projection's fn pages are kept as BF16 (the checkpoint's dtype: the values are
+        # the same), half the bytes a core holds and fetches; the kernel takes them to DEST through SrcA, widened
+        # exactly (kernels/ihc_site.cpp HY4_IHC_W_BF16). Default: fp32 pages, straight to DEST.
+        self.w_bf16 = bool(w_bf16)
+        assert sfpu_proj or not w_bf16, "w_bf16 is a form of the SFPU projection's pages"
         self.cfg = cfg or IHCConfig()
         assert self.cfg.n == 4, "the page layout holds 4 streams"
         self.C = self.cfg.dim
@@ -290,7 +296,9 @@ class IhcSite:
     def _fn_pages(self, fn: torch.Tensor):
         """(page matrix, dtype) of one site's fn for this site's projection."""
         if self.sfpu_proj:
-            return layout.fn_to_row_pages(fn, self.cfg.n, self.lanes), ttnn.float32
+            if self.w_bf16:
+                assert torch.equal(fn.float(), fn.to(torch.bfloat16).float()), "w_bf16: fn must hold BF16 values"
+            return layout.fn_to_row_pages(fn, self.cfg.n, self.lanes), ttnn.bfloat16 if self.w_bf16 else ttnn.float32
         return layout.fn_to_pages(fn, self.cfg.n, self.lanes, self.mm32), ttnn.bfloat16
 
     def site_table(self, sites, gammas=None) -> SiteTable:
@@ -396,9 +404,9 @@ class IhcSite:
             fp32_copies += [CB_COEF] + ([CB_F] if f_fp32 else [])
         if do_pre:
             w_tile = (32, 32) if (self.mm32 or self.sfpu_proj) else (32, 16)
-            w_dtype = ttnn.float32 if self.sfpu_proj else ttnn.bfloat16
-            w_bytes = self.px * (4 * PAGE if self.sfpu_proj else 2048)  # fn bytes of one core
-            if self.sfpu_proj:
+            w_dtype = ttnn.float32 if self.sfpu_proj and not self.w_bf16 else ttnn.bfloat16
+            w_bytes = self.px * (4 * PAGE if self.sfpu_proj else 2048) // (2 if self.w_bf16 else 1)  # fn bytes of one core
+            if self.sfpu_proj and not self.w_bf16:
                 fp32_copies.append(CB_W)
             else:
                 cbs.append(self._cb(CB_XMM, streams, tile=(32, 32) if self.mm32 else (16, 32)))
@@ -542,7 +550,8 @@ class IhcSite:
             trisc_compute_config=config,
             per_core_runtime_args_descriptor=per_core,
             defines=([("HY4_IHC_ROW_BLOCK", str(norm_out.block))] if blocked else [])
-            + ([("HY4_IHC_FETCH_STAMPS", f"{int(self.fetch_stamps)}u")] if self.fetch_stamps is not None else []),
+            + ([("HY4_IHC_FETCH_STAMPS", f"{int(self.fetch_stamps)}u")] if self.fetch_stamps is not None else [])
+            + ([("HY4_IHC_W_BF16", "1")] if self.w_bf16 and do_pre else []),
         )
         semaphores = [
             ttnn.SemaphoreDescriptor(int(SEM_PART), ttnn.CoreType.WORKER, self.grid, 0),
