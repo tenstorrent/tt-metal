@@ -313,3 +313,50 @@ def test_copy_galaxy(mesh_device):
         {"config": config, "results": results, "column": {f"{c[0]},{c[1]}": column[c] for c in coords},
          "per_chip_gbs": {name: {f"{c[0]},{c[1]}": per_chip[(name, c)] for c in coords} for name in ("rows", "own")}},
     )
+
+
+@one_chip
+def test_compare(mesh_device):
+    """KvCompare against what the host knows: equal after a copy, the rows counted; a frame that was not copied is
+    found; rows of positions beyond the given length are not looked at."""
+    pool = {k: Mirror(mesh_device, fr.Geometry.pool(k), 8, seed=50 + i) for i, k in enumerate(KINDS)}
+    bench = {k: Mirror(mesh_device, fr.Geometry.contiguous(k, 6), 1, seed=60 + i) for i, k in enumerate(KINDS)}
+    kinds = [(pool[k].tensor, pool[k].geometry, bench[k].tensor, bench[k].geometry) for k in KINDS]
+    copy, cmp = kc.KvCopy(mesh_device, kinds), kc.KvCompare(mesh_device, kinds, chip_index=lambda coord: 5)
+    copy.set_pairs([(5, 0), (2, 1)])
+    cmp.set_pairs([(5, 0), (2, 1), (7, 2)], 3 * fr.FRAME_TOKENS)
+    if MOCK:
+        copy.compile()
+        cmp.compile()
+        return
+    copy()
+    per_frame = fr.LATENT.layers * fr.FRAME_ROWS + fr.INDEX.layers * fr.BANKS  # latent rows + index-key blocks
+    cmp()
+    r = cmp.read()
+    assert r["rows"] == 3 * per_frame and r["bad"] == per_frame, r  # frame 7 was not copied: all of it differs
+    assert r["first"][3] == 2, r
+    cmp.set_pairs([(5, 0), (2, 1), (7, 2)], 2 * fr.FRAME_TOKENS)  # the conversation ends with its second frame
+    cmp()
+    r2 = cmp.read()
+    assert r2["rows"] == 2 * per_frame and r2["bad"] == 0, r2
+    # a length inside the third frame: chip 5 holds positions [640, 768) of every 4096: 128 + 64 of its rows there
+    cmp.set_pairs([(5, 0), (2, 1), (7, 2)], 2 * fr.FRAME_TOKENS + 4096 + 640 + 64)
+    cmp()
+    r3 = cmp.read()
+    shards = (128 + 64) // 32
+    assert r3["visible"][0] == 512 + 128 + 64 and r3["rows"] == 2 * per_frame + shards * (fr.LATENT.layers * 32 + fr.INDEX.layers), r3
+    assert r3["bad"] == r3["rows"] - 2 * per_frame
+    # one byte changed in a copied frame is one row
+    host_copy(pool[fr.LATENT], bench[fr.LATENT], [(5, 0), (2, 1)])
+    host = bench[fr.LATENT].host.clone()
+    dv.frame_view(bench[fr.LATENT].geometry, host, 1, 40)[77, 655] ^= 1
+    changed = dv.raw_to_device(mesh_device, bench[fr.LATENT].geometry, host)
+    cmp1 = kc.KvCompare(mesh_device, [(pool[fr.LATENT].tensor, pool[fr.LATENT].geometry, changed, bench[fr.LATENT].geometry)], chip_index=lambda coord: 5)
+    cmp1.set_pairs([(5, 0), (2, 1)], 2 * fr.FRAME_TOKENS)
+    cmp1()
+    r4 = cmp1.read()
+    assert r4["bad"] == 1 and r4["first"][3] == 1, r4
+    logger.info(
+        f"HY4_MK10 kv_compare: {r2['rows']} rows / blocks of 2 copied frames equal on the device; an uncopied frame: {r['bad']} "
+        f"differ; a length inside a frame: {r3['rows']} compared; one flipped bit: {r4['bad']} row, pair {r4['first'][3]}"
+    )

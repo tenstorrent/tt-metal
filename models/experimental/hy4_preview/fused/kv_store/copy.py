@@ -239,3 +239,107 @@ class KvCopy:
         if self._descriptor is None:
             self._descriptor = self.descriptor()
         return ttnn.generic_op(self.io(), self._descriptor)
+
+
+class KvCompare(KvCopy):
+    """Compare frames of two tensors on the device (``kernels/kv_compare.cpp``): what ``KvCopy`` would move for a
+    plan is read from both and compared in L1, on every chip, and only counts come back to the host.
+
+        cmp = KvCompare(mesh, [(pool, pool_geometry, slot_tensor, slot_geometry), ...])
+        cmp.set_pairs(pairs, positions)     # the frames of ONE conversation in order; positions: a multiple of 32
+        cmp();  stats = cmp.read()          # {"rows": compared, "bad": rows that differ, "first": ...}
+
+    Latent rows are compared on their 656 bytes (the page padding is not the tensor's); a 32-row index-key block as
+    a whole."""
+
+    def __init__(self, mesh_device, kinds, lanes: int = 4, chip_index=None):
+        super().__init__(mesh_device, kinds, lanes=lanes, placement="rows")
+        cols = tuple(mesh_device.shape)[1]
+        self.chip_index = chip_index or (lambda coord: coord[0] * cols + coord[1])
+        self.result = ttnn.from_torch(
+            torch.zeros(1, 1, fr.BANKS * lanes, 16, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        self.positions = 0
+
+    def set_pairs(self, pairs, positions: int) -> None:
+        assert positions % 32 == 0 and positions <= len(pairs) * fr.FRAME_TOKENS
+        pairs = [(int(s), int(d)) for s, d in pairs]
+        assert len(pairs) <= MAX_PAIRS
+        host = torch.zeros(PLAN_WORDS, dtype=torch.int32)
+        host[0], host[1] = len(pairs), positions
+        if pairs:
+            host[PLAN_HEADER : PLAN_HEADER + 2 * len(pairs)] = torch.tensor(pairs, dtype=torch.int32).reshape(-1)
+        t = ttnn.from_torch(host.reshape(1, 1, 1, PLAN_WORDS), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.copy_host_to_device_tensor(t, self.plan)
+        self.pairs, self.positions = pairs, positions
+
+    def program(self, coord=None):
+        coord = self.coords[0] if coord is None else coord
+        placed = self.cores_of[coord]
+        flat = [c for bank in range(fr.BANKS) for c in placed[bank]]
+        cores = core_set(flat)
+        named = [("kinds", len(self.kinds)), ("cb_plan_reader", CB_PLAN_READER), ("cb_data0", CB_DATA0), ("cb_data1", CB_DATA0 + 1)]
+        a_addr, b_addr, page = [0] * MAX_KINDS, [0] * MAX_KINDS, 64
+        names = ["shard_bytes", "packets", "slots", "src_frame", "src_slot", "dst_frame", "dst_slot", "row_stride", "row_bytes"]
+        for k in range(MAX_KINDS):
+            if k < len(self.kinds):
+                src, sg, dst, dg = self.kinds[k]
+                kind = sg.kind
+                packets = self.packets(kind)
+                pkt = kind.shard_bytes // packets
+                stride = kind.row_stride or pkt
+                row_bytes = kind.width if kind.row_stride else pkt
+                assert pkt % stride == 0 and row_bytes % 4 == 0
+                values = [kind.shard_bytes, packets, kind.layers, sg.frame_base(1), sg.slot_bytes(1), dg.frame_base(1), dg.slot_bytes(1), stride, row_bytes]
+                a_addr[k], b_addr[k] = src.buffer_address(), dst.buffer_address()
+                page = max(page, pkt)
+            else:
+                values = [64, 1, 0, 0, 0, 0, 0, 64, 64]
+            named += [(f"k{k}_{n}", v) for n, v in zip(names, values)]
+
+        def cb(index, size):
+            return ttnn.CBDescriptor(
+                total_size=size, core_ranges=cores,
+                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.uint8, page_size=size)],
+            )
+
+        rt = ttnn.RuntimeArgs()
+        for bank in range(fr.BANKS):
+            for lane, (x, y) in enumerate(placed[bank]):
+                rt[x][y] = [bank, lane, self.lanes, self.chip_index(coord)]
+        kernel = ttnn.KernelDescriptor(
+            kernel_source=KERNEL_DIR + "kv_compare.cpp",
+            core_ranges=cores,
+            compile_time_args=list(ttnn.TensorAccessorArgs(self.plan).get_compile_time_args())
+            + list(ttnn.TensorAccessorArgs(self.result).get_compile_time_args()),
+            named_compile_time_args=named,
+            runtime_args=rt,
+            common_runtime_args=[self.plan.buffer_address()] + a_addr + b_addr + [self.result.buffer_address()],
+            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0),
+            compiler_include_paths=INCLUDE,
+        )
+        return ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=[cb(CB_PLAN_READER, PLAN_WORDS * 4), cb(CB_DATA0, page), cb(CB_DATA0 + 1, page)])
+
+    def descriptor(self):
+        mesh_desc = ttnn.MeshProgramDescriptor()
+        for coord in self.coords:  # the chip index is a per-chip argument: one program per chip
+            mesh_desc[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(*coord), ttnn.MeshCoordinate(*coord))] = self.program(coord)
+        return mesh_desc
+
+    def io(self):
+        return super().io() + [self.result]
+
+    def read(self) -> dict:
+        """Counts over all chips and cores. ``first``: (device, bank, lane, pair, kind, source offset) of a row
+        that differs, or None."""
+        devices = self.mesh_device.get_num_devices()
+        t = ttnn.to_torch(self.result, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh_device, dim=0)).to(torch.int64) & 0xFFFFFFFF
+        t = t.reshape(devices, fr.BANKS * self.lanes, 16)
+        assert bool((t[:, :, 0] == 0x4B564350).all()), "a compare core did not report"
+        bad = t[:, :, 3]
+        first = None
+        if int(bad.sum()):
+            dev, core = (bad > 0).nonzero()[0].tolist()
+            first = (dev, core // self.lanes, core % self.lanes, int(t[dev, core, 4]), int(t[dev, core, 5]), int(t[dev, core, 6]))
+        return {"packets": int(t[:, :, 1].sum()), "rows": int(t[:, :, 2].sum()), "bad": int(bad.sum()), "first": first, "visible": t[:, 0, 7].tolist()}
