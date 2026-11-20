@@ -69,6 +69,10 @@ DUMP = (
     f"{'' if LATENT_SCALE is None else '_scaled'}{'' if PAIRING == 'half_split' else '_' + PAIRING}.pt"
 )
 GOLDEN_STEPS = {31: 32, 33: 32, 1000: 6, 1022: 6, 3000: 6, 5118: 6}
+# A MIXED step: the 8 rows from different goldens, "prompt:step" per row (Chain(mix=...)), e.g.
+# HY4_CHAIN_MIX=31:0,31:1,1022:2,1022:3,1000:4,1000:5,3000:0,3000:1 : row u is the row that step has in its own golden's
+# batch 0 (same user slot, position, cache rows, striping, selection and token), beside rows of other conversations
+MIX = os.environ.get("HY4_CHAIN_MIX")
 galaxy = pytest.mark.parametrize(
     "device_params, mesh_device", [(dict(pb.device_params(), trace_region_size=TRACE_REGION), MESH)], indirect=True, ids=["8x4"]
 )
@@ -88,12 +92,24 @@ def gain(ref, dev):
     return float((ref * dev).sum() / (ref * ref).sum())
 
 
-def chip_of(p):
-    return (p // BLOCK) % CHIPS
+def block_of(prompt):
+    """Positions per chip in a row's striping: every chip holds rows of a short context too."""
+    return 1 if prompt < 512 else 4
 
 
-def row_of(p):
-    return (p // (BLOCK * CHIPS)) * BLOCK + p % BLOCK
+def chip_of(p, block=BLOCK):
+    return (p // block) % CHIPS
+
+
+def row_of(p, block=BLOCK):
+    return (p // (block * CHIPS)) * block + p % block
+
+
+def parse_mix(text):
+    """"31:0,1022:2,..." -> [(prompt, step), ...] (8 rows)."""
+    rows = [tuple(int(v) for v in item.split(":")) for item in text.split(",")]
+    assert len(rows) == 8, f"a mixed step has 8 rows: {text}"
+    return rows
 
 
 def step_indices(batch):
@@ -113,17 +129,38 @@ def site(layer, name):
 class Chain:
     """The six layers' weights on the device and the golden. ``set_batch`` loads a step's 8 users."""
 
-    def __init__(self, mesh_device, layers=LAYERS, timing=False, wait_limit=FIRST_WAIT, canary=True, load=True, attn_kwargs=None, head_site=False):
+    def __init__(
+        self, mesh_device, layers=LAYERS, timing=False, wait_limit=FIRST_WAIT, canary=True, load=True, attn_kwargs=None, head_site=False,
+        mix=None,
+    ):
         """load=False: only the Stack and both MlpLayers (every L1 tensor of the step) are made; ``load_layers()``
-        brings the weights later (a caller that runs something else on the device in between)."""
+        brings the weights later (a caller that runs something else on the device in between).
+        mix: [(prompt, step)] x 8 (default: HY4_CHAIN_MIX): the rows of batch 0 come from DIFFERENT goldens, each row
+        with its own cache rows, selection and token; ``g`` and ``N`` are then None (a row's golden: ``rows``; use
+        gold / gold_top / tokens)."""
         self.mesh, self.n = mesh_device, layers
-        self.g = g = hf_harness.find_decode_golden(LAYERS, PROMPT)
-        if g is None:
-            pytest.skip(f"no decode golden of a {PROMPT}-token prompt under {hf_harness.GOLDEN_ROOT}")
-        self.N = g["meta"]["prompt_len"]
+        self.mix = mix if mix is not None else (parse_mix(MIX) if MIX else None)
+        if self.mix:
+            self.goldens = {P: hf_harness.find_decode_golden(LAYERS, P) for P in sorted({P for P, _ in self.mix})}
+            missing = [P for P, g in self.goldens.items() if g is None]
+            if missing:
+                pytest.skip(f"no decode golden of {missing} tokens under {hf_harness.GOLDEN_ROOT}")
+            for P, j in self.mix:
+                assert 0 <= j < self.goldens[P]["meta"]["steps"], f"the golden of {P} tokens has no step {j}"
+            self.g, self.N = None, None
+            all_goldens = list(self.goldens.values())
+            self.label = "MIX " + ",".join(f"{P}:{j}" for P, j in self.mix)
+        else:
+            self.g = g = hf_harness.find_decode_golden(LAYERS, PROMPT)
+            if g is None:
+                pytest.skip(f"no decode golden of a {PROMPT}-token prompt under {hf_harness.GOLDEN_ROOT}")
+            self.N = g["meta"]["prompt_len"]
+            all_goldens = [g]
+            self.label = f"P{PROMPT}"
+        self.rows = None  # per row (its golden, its step, its striping block): set_batch
         # a context above the top-k: the reference's indexer drops visible keys, and each layer reads by ITS picks
         # (the golden's topk_indices: computed on the full-indexer layers, repeated on the shared layers behind them)
-        self.picked = any(sum(layer["dsa_dropped_rows"]) for layer in g["layers"])
+        self.picked = any(sum(layer["dsa_dropped_rows"]) for g_ in all_goldens for layer in g_["layers"])
         self.sels = []
         self.acfg = AttentionConfig()
         if LATENT_SCALE is not None:  # AttnLayer(latent_scale=): one scalar on the stored rows' latent part, in the weights
@@ -143,9 +180,15 @@ class Chain:
             for dense in (True, False)[: 2 if layers > 1 else 1]:
                 st._mlp(dense)
 
+    def _rows(self, batch):
+        """[(golden, step, striping block)] of the 8 rows of ``batch``."""
+        if self.mix:
+            assert batch == 0, "a mixed step is batch 0"
+            return [(self.goldens[P], j, block_of(P)) for P, j in self.mix]
+        return [(self.g, j, BLOCK) for j in step_indices(batch)]
+
     def load_layers(self):
         st, layers, mesh_device = self.st, self.n, self.mesh
-        g = self.g
         t0 = time.perf_counter()
         prefix = "model.layers.{}."
         gammas = hy4_tensors([prefix.format(n) + name for n in range(layers) for name in ("input_layernorm.weight", "post_attention_layernorm.weight")])
@@ -175,28 +218,39 @@ class Chain:
             f"HY4_MK11 chain: {layers} layers loaded in {time.perf_counter() - t0:.0f} s; L1 tensors {st.l1_bytes()} B per core; DRAM "
             f"{ {k: round(v, 3) if isinstance(v, float) else v for k, v in dram.items()} }; program-cache entries {mesh_device.num_program_cache_entries()}"
         )
-        max_rows = row_of(self.N + g["meta"]["steps"] - 2) + 1
+        # (the storage is sized for the longest row: a row's golden holds its positions up to N + steps - 2)
+        spans = [(self.goldens[P], block_of(P)) for P, _ in self.mix] if self.mix else [(self.g, BLOCK)]
+        max_rows = max(row_of(g["meta"]["prompt_len"] + g["meta"]["steps"] - 2, block) + 1 for g, block in spans)
         self.cfg = SL.SparseMlaConfig(rows_per_slot=32 * -(-max_rows // 32), num_layers=layers)
 
     def set_batch(self, batch, steps=1):
         """The cache rows, the selection, the RoPE tables and the embedding streams of the 8 users of ``batch``.
         steps > 1: the storage also holds HF's rows of the next steps - 1 positions of every user, and ``step_inputs``
         holds, per following step, its selection table and RoPE tensor (use_step puts them in place)."""
-        g, cfg, mesh = self.g, self.cfg, self.mesh
-        self.J = J = step_indices(batch)
-        self.positions = [self.N - 1 + j for j in J]
+        cfg, mesh = self.cfg, self.mesh
+        self.rows = batch_rows = self._rows(batch)
+        self.J = J = [j for _, j, _ in batch_rows]
+        self.positions = [g["meta"]["prompt_len"] - 1 + j for g, j, _ in batch_rows]
+        blocks = [block for _, _, block in batch_rows]
         users, n = len(J), self.n
         lat = torch.zeros(CHIPS, users * n, cfg.rows_per_slot, cfg.latent)
         rope = torch.zeros(CHIPS, users * n, cfg.rows_per_slot, cfg.rope)
-        stored = {(c, u): [p for p in range(p_u + steps) if chip_of(p) == c] for c in range(CHIPS) for u, p_u in enumerate(self.positions)}
-        mine = {(c, u): [p for p in range(p_u + 1) if chip_of(p) == c] for c in range(CHIPS) for u, p_u in enumerate(self.positions)}
+        stored = {(c, u): [p for p in range(p_u + steps) if chip_of(p, blocks[u]) == c] for c in range(CHIPS) for u, p_u in enumerate(self.positions)}
+        mine = {(c, u): [p for p in range(p_u + 1) if chip_of(p, blocks[u]) == c] for c in range(CHIPS) for u, p_u in enumerate(self.positions)}
         for layer in range(n):
-            held = frames.tail_to_device(g["cache"][layer]["latent"].float(), self.acfg.qk_rope_head_dim)
+            held_of = {}  # (each row's cache rows from ITS golden)
             for (c, u), ps in stored.items():
-                rows = torch.tensor([row_of(p) for p in ps], dtype=torch.long)
+                g = batch_rows[u][0]
+                if id(g) not in held_of:
+                    held_of[id(g)] = frames.tail_to_device(g["cache"][layer]["latent"].float(), self.acfg.qk_rope_head_dim)
+                held = held_of[id(g)]
+                rows = torch.tensor([row_of(p, blocks[u]) for p in ps], dtype=torch.long)
                 lat[c, cfg.slot(u, layer), rows] = held[ps, : cfg.latent]
                 rope[c, cfg.slot(u, layer), rows] = held[ps, cfg.latent :]
-        tables = [SL.selection_table(cfg, [torch.tensor([row_of(p) for p in mine[(c, u)]], dtype=torch.long) for u in range(users)]) for c in range(CHIPS)]
+        tables = [
+            SL.selection_table(cfg, [torch.tensor([row_of(p, blocks[u]) for p in mine[(c, u)]], dtype=torch.long) for u in range(users)])
+            for c in range(CHIPS)
+        ]
         mesh_bf16 = lambda t: ttnn.from_torch(
             t.to(torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
             memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0),
@@ -222,14 +276,18 @@ class Chain:
             assert steps == 1, "per-layer selections: one step"
             self.pick_counts = []
             for layer in range(n):
-                picks = g["layers"][layer]["topk_indices"][J]  # [users, top-k]
-                if layer and torch.equal(picks, g["layers"][layer - 1]["topk_indices"][J]):
+                picks = [g["layers"][layer]["topk_indices"][j] for g, j, _ in batch_rows]  # per row [top-k or fewer]
+                if layer and all(torch.equal(picks[u], g["layers"][layer - 1]["topk_indices"][j]) for u, (g, j, _) in enumerate(batch_rows)):
                     self.st.layers[layer].sel = self.st.layers[layer - 1].sel
                     self.pick_counts.append(self.pick_counts[-1])
                     continue
                 chosen = [sorted(set(int(v) for v in picks[u].tolist() if 0 <= int(v) <= p_u)) for u, p_u in enumerate(self.positions)]
+                # (a row below the top-k reads every position up to its own; one above it exactly top-k)
+                assert all(len(chosen[u]) == min(p_u + 1, 2048) for u, p_u in enumerate(self.positions)), [len(c) for c in chosen]
                 tabs = [
-                    SL.selection_table(cfg, [torch.tensor([row_of(q) for q in chosen[u] if chip_of(q) == c], dtype=torch.long) for u in range(users)])
+                    SL.selection_table(
+                        cfg, [torch.tensor([row_of(q, blocks[u]) for q in chosen[u] if chip_of(q, blocks[u]) == c], dtype=torch.long) for u in range(users)]
+                    )
                     for c in range(CHIPS)
                 ]
                 sh = [ttnn.from_torch(t[None, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT) for t in tabs]
@@ -245,8 +303,11 @@ class Chain:
         a = self.st.a
         self.step_inputs = [(self.sel, a.rope)]
         for k in range(1, steps):  # the following steps: every user one position on
-            seen = {(c, u): [p for p in range(p_u + k + 1) if chip_of(p) == c] for c in range(CHIPS) for u, p_u in enumerate(self.positions)}
-            tabs = [SL.selection_table(cfg, [torch.tensor([row_of(p) for p in seen[(c, u)]], dtype=torch.long) for u in range(users)]) for c in range(CHIPS)]
+            seen = {(c, u): [p for p in range(p_u + k + 1) if chip_of(p, blocks[u]) == c] for c in range(CHIPS) for u, p_u in enumerate(self.positions)}
+            tabs = [
+                SL.selection_table(cfg, [torch.tensor([row_of(p, blocks[u]) for p in seen[(c, u)]], dtype=torch.long) for u in range(users)])
+                for c in range(CHIPS)
+            ]
             sh = [ttnn.from_torch(t[None, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT) for t in tabs]
             sel = ttnn.to_device(ttnn.from_host_shards(sh, mesh.shape), mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             first = a.rope
@@ -270,7 +331,8 @@ class Chain:
         out = {}
         for layer in range(self.n):
             for u, p_u in enumerate(self.positions):
-                held = torch.stack([rows[chip_of(p), cfg.slot(u, layer), row_of(p)] for p in range(p_u + 1)])
+                block = self.rows[u][2]
+                held = torch.stack([rows[chip_of(p, block), cfg.slot(u, layer), row_of(p, block)] for p in range(p_u + 1)])
                 out[(layer, u)] = frames.tail_from_device(held, self.acfg.qk_rope_head_dim).to(torch.float32)
         return out
 
@@ -286,8 +348,33 @@ class Chain:
     def reset_streams(self):
         self.st.set_streams(self.gold(0, "streams_in"))
 
-    def gold(self, layer, stage):
-        return self.g["layers"][layer][stage][self.J].float()
+    def row_goldens(self):
+        """[(golden, step)] per row. One golden: the rows are its steps ``J`` (a caller may have set J itself, as
+        tests/test_real.py prepare_step does); a mixed step: as set_batch left them."""
+        if self.mix:
+            return [(g, j) for g, j, _ in self.rows]
+        return [(self.g, j) for j in self.J]
+
+    def gold(self, layer, stage, k=0):
+        """[8, ...]: each row's golden's ``stage`` of ``layer`` at the row's step + k."""
+        return torch.stack([g["layers"][layer][stage][j + k] for g, j in self.row_goldens()]).float()
+
+    def gold_top(self, name, k=0):
+        """[8, ...]: each row's golden's top-level tensor ("logits", "cached_logits_argmax", "hc_head") at its step + k."""
+        return torch.stack([g[name][j + k] for g, j in self.row_goldens()])
+
+    def tokens(self, k=0):
+        """The token each row is fed at its step + k (its golden's input id at its position)."""
+        return [int(g["input_ids"][g["meta"]["prompt_len"] - 1 + j + k]) for g, j in self.row_goldens()]
+
+    def gold_unions(self):
+        """Per MoE layer: the number of distinct experts the 8 rows' goldens pick (the reference router's)."""
+        out = []
+        rows = self.row_goldens()
+        for layer in range(self.n):
+            if "router_indices" in rows[0][0]["layers"][layer]:
+                out.append(len({int(v) for g, j in rows for v in g["layers"][layer]["router_indices"][j].flatten().tolist()}))
+        return out
 
     def free(self):
         for t in [self.kv, self.sel] + self.sels:
