@@ -64,7 +64,11 @@ def test_real(mesh_device):
 
     def mark(name, t0):
         marks[name] = (round(time.perf_counter() - t0, 1), gb(mesh))
-        logger.info(f"HY4_MK11 real {name}: {marks[name][0]} s, DRAM per chip {marks[name][1]} GB, L1 tensors {st.l1_bytes()} B per core")
+        l1 = ttnn.get_memory_view(mesh, ttnn.BufferType.L1)
+        logger.info(
+            f"HY4_MK11 real {name}: {marks[name][0]} s, DRAM per chip {marks[name][1]} GB, L1 tensors "
+            f"{l1.total_bytes_allocated_per_bank} B per core, largest free L1 block {l1.largest_contiguous_bytes_free_per_bank} B"
+        )
 
     # 1. the fused step's L1 state
     t0 = time.perf_counter()
@@ -92,6 +96,14 @@ def test_real(mesh_device):
             bridge.release_model()
             mark("4 prefill weights released", t0)
             kv = bridge.kv_caches.kvpe.storage
+            # a program of ours that cannot stall anything, before the first fused program: one data-movement kernel
+            # on one core of every chip
+            before = st.sanity_counts()
+            Stack.launch([("sanity", *st.sanity_program())])
+            after = st.sanity_counts()
+            ok = sum(a[0] == b[0] + 1 and a[1] == b[1] + 1 for a, b in zip(after, before))
+            logger.info(f"HY4_MK11 real sanity program after the release: ran and counted on {ok} of {len(after)} chips")
+            assert ok == len(after), f"the sanity program after the prefill stack's release: {after}"
         # 5. the decode weights
         t0 = time.perf_counter()
         chain.load_layers()

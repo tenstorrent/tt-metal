@@ -293,6 +293,38 @@ class Stack:
             config=ttnn.DataMovementConfigDescriptor(processor=processor, noc=noc),
         )
 
+    def sanity_program(self):
+        """A program that cannot stall anything: the canary kernel alone on one core of every chip, with a condition
+        that is met at once and no counter to read (data movement, one NoC read inside the chip). (io, descriptor).
+        After it every chip's canary word 5 (runs) and word 0 (checks) have gone up by one: sanity_counts()."""
+        assert self.canary is not None
+        base = tp.address(self.canary)
+        mesh_desc = ttnn.MeshProgramDescriptor()
+        x, y = CANARY_CORE
+        for coord in self.topo.chips:
+            rt = ttnn.RuntimeArgs()
+            rt[x][y] = [self.a.noc_word(CANARY_CORE), base + 192, 0, 4, base + 128, base + 224, 0]
+            kernel = ttnn.KernelDescriptor(
+                kernel_source=str(KERNEL_DIR / "canary.cpp"),
+                core_ranges=tp.core_set([CANARY_CORE]),
+                compile_time_args=[],
+                runtime_args=rt,
+                defines=[],
+                config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
+            )
+            desc = ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=[])
+            mesh_desc[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(*coord), ttnn.MeshCoordinate(*coord))] = desc
+        return [self.canary], mesh_desc
+
+    def sanity_counts(self):
+        """Per chip (checks, runs) of the sanity program's words."""
+        ttnn.synchronize_device(self.mesh)
+        out = []
+        for t in ttnn.get_device_tensors(self.canary):
+            words = (ttnn.to_torch(t).to(torch.int64) & 0xFFFFFFFF).reshape(-1, 16)
+            out.append((int(words[2][0]), int(words[2][5])))
+        return out
+
     def _has_canary(self, coord) -> bool:
         coord = tuple(coord)
         return self.canary is not None and self.mt is not None and self.topo.is_head(coord) and coord != self.topo.root

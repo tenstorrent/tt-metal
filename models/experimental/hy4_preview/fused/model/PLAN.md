@@ -682,3 +682,42 @@ MTP layer as a 79th layer with rows of its own. Row by row through the step:
 | ends | 8 ids in, 8 greedy ids out, row by row | the verify needs, per row, the main model's token against the draft in the next row: a compare of two id rows on the device (or the host: it reads the ids anyway) |
 | the MTP layer | - | a 79th `LayerState` (its own projection streams, expert streams, site entries, cache slot index; `num_layers` 79 in the store) if it has a decoder layer's structure; whether it reads the hidden state before or after the head readout decides whether it is a layer of the chain or a branch after it |
 | this piece's tests | `Chain.set_batch` gives each row its own slot filled with the same conversation's rows | one slot bound to all rows once the frame tables are in |
+
+## 22. The real path's first rung, and what stopped it (2026-11-20 03:23 UTC; tests/test_real.py, log mk11_real_L6)
+Order tried, in one process: the fused step's L1 state (412,288 B of tensors per core) -> `PrefillBridge.build()` ->
+prefill -> `release_model()` -> decode weights -> the step. It stopped inside the bridge's build, before any
+program of ours: the prefill stack's `ttnn.experimental.ring_indexer_score_dsa` (tt/mla/indexer.py:944) could not
+be compiled: "Statically allocated circular buffers ... clash with L1 buffers on core range [0-0 - 10-3]. L1 buffer
+allocated at 1123840 and static circular buffer region ends at 1350592". That op's circular buffers on its 44
+cores end 226,752 B above where our lowest tensor starts: it fits beside at most 185,536 B of persistent L1. A
+host-side error; health pair clean (mk11_health_11a/b). Nothing was reordered (the lead's condition): in serving
+both sides are resident, and this is the constraint: the prefill stack's index-score ring and the fused step's
+412 KB of L1 tensors (arena 307,200, site state 82 KB, words) do not fit on those cores together.
+Ways out (none started): our L1 state made after the prefill stack's release (the swap flow only); the prefill
+op's buffers reduced by its owner; our arena off the cores it has no role on (per-core tensors, the allocator's
+hybrid mode: not run on the board by anyone here); or our tensors freed around a prefill pass and re-made at the
+same addresses.
+
+## 23. Decode reading the prefill stack's own expert tensors (for a serving run before the two owners agree on one layout; figures only)
+What the prefill stack holds (models/demos/deepseek_v3_d_p/tt/moe/tt_routed_expert.py): per chip 8 whole experts,
+each as three BFP4 TILE tensors, gate^T and up^T [6144, 2048] and down^T [2048, 6144], in DRAM interleaved or
+ND-sharded as one-tile-row shards rotating over the banks (`routed_expert_weight_memory_config`), placed over the
+mesh by `ExpertMapping`; the shared expert separately.
+What the fused MoE reads: per chip two per-bank streams (gate | up interleaved by K block, and down) of its 1/32 of
+EVERY expert. Its expert-parallel form exists (`RoutedExperts(expert_base=, expert_count=)`, whole experts in its
+own stream format; DESIGN.md section 12: 143 us for one expert on a chip to 344 us for six).
+The smallest change that reads the prefill tensors in place:
+1. a second address front-end in `moe/kernels/stream_reader.cpp`: tiles of a tiled matrix in the prefill placement
+   (tile-row shards rotating over the banks) instead of a contiguous per-bank stream, gate and up from two tensors
+   alternately; the units, finishers, hub and router stay;
+2. per chip and layer the 24 tensor addresses (8 experts x gate / up / down) and the shared expert's, as runtime
+   arguments or in the meta page (the launch-argument path of section 17 carries them), and the chip's 8 expert ids
+   from `ExpertMapping` as `expert_base` / a list;
+3. the hub's union restricted to the chip's own experts (the EP form does this).
+About 2 to 3 days with the rungs; no change to the prefill stack.
+Time (E, from the EP measurement): 64 picks of 8 rows land unevenly, about 2 experts on an average chip and 5 to 6
+on the busiest, and the busiest chip sets the pass: the expert stage becomes about 344 us where the 1/32 split
+takes 91 (median) to 126; the MLP program about 500 us instead of 250; +250 us on each of the 77 MoE layers = +19
+ms: a pass of about 60 ms instead of 41, 133 tokens/s for 8 rows instead of 195 (shared-indexer layers, no ends).
+Memory: decode then adds 1.85 GB per chip to the prefill stack's 20.94 (section 14): 11.1 GB = 6.15 M tokens for
+the KV pool, both sides resident. The L1 constraint of section 22 is separate and stays.
