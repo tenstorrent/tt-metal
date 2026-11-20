@@ -19,6 +19,7 @@ from typing import Callable, Optional
 
 import numpy as np
 
+from models.experimental.hy4_preview.fused.kv_store.frames import FRAME_TOKENS, KINDS, UNMAPPED, Geometry
 from models.experimental.hy4_preview.fused.kv_store.manager import KvStore, PrefixIndex
 from models.experimental.hy4_preview.fused.serve import policy as pol
 from models.experimental.hy4_preview.fused.serve.config import ServeConfig
@@ -56,6 +57,21 @@ class ChainIndex(PrefixIndex):
                 break
             best = (hit[0], hit[1] * self.block, len(self._chains[hit[0]]))
         return best
+
+
+def max_pool_frames() -> int:
+    """Frames a pool can have: a table entry is a frame's byte offset inside a DRAM bank as uint32
+    (``KvStore.table``), so the offset of the last frame must stay below 2**32 for every kind (2,443 frames =
+    20.0 M tokens with 78 latent layers). ``KvStore.for_budget`` accepts more and ``tables()`` then raises
+    OverflowError on the first bound row that holds such a frame."""
+    lo, hi = 1, 1 << 20
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if all(Geometry.pool(kind).frame_base(mid - 1) < UNMAPPED for kind in KINDS):
+            lo = mid
+        else:
+            hi = mid
+    return lo
 
 
 def common_prefix(a: np.ndarray, b: np.ndarray) -> int:
@@ -112,7 +128,8 @@ class Scheduler:
     def __init__(self, cfg: ServeConfig, engine, eos_id: Optional[int] = None, on_done: Optional[Callable] = None):
         self.cfg, self.engine, self.eos_id, self.on_done = cfg, engine, eos_id, on_done
         self.policy = pol.make(cfg.policy, cfg.policy_k, cfg.max_wait_s)
-        self.store = KvStore.for_budget(cfg.kv_tokens, rows=cfg.rows, on_evict=self._evicted)
+        budget = min(cfg.kv_tokens, max_pool_frames() * FRAME_TOKENS)  # what a row's table can address
+        self.store = KvStore.for_budget(budget, rows=cfg.rows, on_evict=self._evicted)
         self.index = ChainIndex(cfg.chunk)
         self.prompts = {}  # key -> ids of the prompt whose rows are valid in the pool
         self._keys = 0

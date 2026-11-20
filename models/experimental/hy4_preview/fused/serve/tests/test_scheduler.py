@@ -268,3 +268,15 @@ def test_first_burst_then_oldest_first():
     sched.store.check()
     sched.stop()
     assert sched.fatal is None
+
+
+def test_pool_is_capped_at_what_a_table_addresses():
+    from models.experimental.hy4_preview.fused.kv_store.frames import LATENT, Geometry
+    from models.experimental.hy4_preview.fused.serve.scheduler import max_pool_frames
+
+    n = max_pool_frames()
+    assert Geometry.pool(LATENT).frame_base(n - 1) < 2**32 - 1 <= Geometry.pool(LATENT).frame_base(n)
+    cfg, eng, sched, client = make(start=False, kv_tokens=1e9)
+    assert sched.store.num_frames == n
+    sched.start()
+    sched.stop()
