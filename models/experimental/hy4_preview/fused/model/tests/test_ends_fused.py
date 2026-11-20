@@ -574,4 +574,178 @@ def test_head_mesh(mesh_device, rung):
     logger.info(f"HY4_MK11 fused ends HEAD [{rung}]: 20 launches back to back, untraced: {(time.perf_counter() - t0) / 20 * 1e6:.0f} us each from the host")
     assert not st.status()
     check("after 20 more launches")
+    canary = head.canary_summary()
+    per = {EF.MODE_ROOT: 5, EF.MODE_HEAD: 3, EF.MODE_CHIP: 1}
+    expect = 21 * sum(per[head._roles(c)[0]] for c in st.topo.chips)
+    logger.info(f"HY4_MK11 fused ends HEAD [{rung}] canary on the landings after 21 launches: {canary} (checks expected {expect})")
+    assert canary["failed"] == 0 and canary["checks"] == expect
     log_stamps(st, head, rung)
+
+
+# ------------------------------------------------------------------------------------------------ the whole step
+@galaxy
+def test_step(mesh_device):
+    """Two decode steps as ONE trace with the fused ends: ids (DRAM) -> IN -> P1(post) .. MLP of every layer ->
+    HEAD -> ids -> (step 2) IN -> ... Checkpoint weights, the golden's cache rows (tests/test_chain.py Chain), each
+    step's selection table and RoPE tensor written before the trace. Per step: every status, the canary, the tokens
+    and logits against the golden's and against the reference tail on the step's OWN streams (kept by one copy op
+    per step in the checking trace), per chip's shard of the vocabulary (ends.off_shards: the acceptance test of
+    PLAN.md section 44; HY4_ENDS_REPEATS replays). Then the latency of a trace without the kept copies against the
+    layers alone.
+        HY4_ROPE_PAIRING=interleaved HY4_GOLDEN_DIR=/mnt/data/zni/hy4/golden_interleaved HY4_LATENT_SCALE=1.0430 \\
+        TT_METAL_OPERATION_TIMEOUT_SECONDS=30 run_in_ktree.sh mk11_fends_step <this file> -x -k test_step"""
+    from models.experimental.hy4_preview.fused.common import tracing
+    from models.experimental.hy4_preview.fused.model import ends
+    from models.experimental.hy4_preview.fused.model.tests import test_chain as TC
+    from models.experimental.hy4_preview.tests.common import hy4_tensors
+
+    mesh = mesh_device
+    chain = TC.Chain(mesh, wait_limit=30_000_000, head_site=True)
+    st, g = chain.st, chain.g
+    try:
+        t0 = time.perf_counter()
+        table, head_w = hy4_tensors(["model.embed_tokens.weight", "lm_head.weight"])
+        ein = EF.EndsIn(st, table)
+        ttnn.synchronize_device(mesh)
+        t1 = time.perf_counter()
+        stream = EF.head_stream(mesh, lambda c: head_w[c * EF.VOCAB_PER_CHIP : (c + 1) * EF.VOCAB_PER_CHIP])
+        head = EF.EndsHead(st, 2 * chain.n, stream, K=K)
+        ttnn.synchronize_device(mesh)
+        logger.info(
+            f"HY4_MK11 fused ends step: the embedding table to the device in {t1 - t0:.0f} s, the head's 32 streams in "
+            f"{time.perf_counter() - t1:.0f} s; L1 tensors {st.l1_bytes()} B per core; program-cache entries {mesh.num_program_cache_entries()}"
+        )
+        chain.set_batch(0, steps=2)
+        J = chain.J
+        tokens = [int(v) for v in g["input_ids"][chain.positions]]
+        T = [EF.id_tensor(mesh), EF.id_tensor(mesh), EF.id_tensor(mesh)]
+        ein.write_ids(T[0], tokens)
+        kept = [EF.logits_tensor(mesh), EF.logits_tensor(mesh)]
+        layer_programs = {}
+
+        def step(k, keep):
+            ein.launch(T[k])
+            chain.use_step(k)
+            layer_programs[k] = st.step_programs(first_post=True, last_post=False)
+            Stack.launch(layer_programs[k])
+            head.launch(T[k + 1], kept[k] if keep else None)
+            return ttnn.to_memory_config(st.a.streams, ttnn.DRAM_MEMORY_CONFIG) if keep else None
+
+        label = f"fused ends in the trace, {chain.n} layers P{TC.PROMPT} [{TC.MOE_FIDELITY}]"
+        t0 = time.perf_counter()
+        results = [step(0, True), step(1, True)]
+        if is_mock():
+            logger.info(f"HY4_MK11 {label}: compiled on the mock; program-cache entries {mesh.num_program_cache_entries()}; L1 tensors {st.l1_bytes()} B per core")
+            return
+        ttnn.synchronize_device(mesh)
+        untraced_s = time.perf_counter() - t0
+        status = TC.full_status(chain)
+        assert not status, f"words not at rest after the untraced steps: {status}"
+        ref_head, lm = TC.head_reference()
+        root = st.topo.chip(st.topo.root)
+
+        def read(k, copies):
+            streams = ihc_layout.pages_to_streams(ttnn.to_torch(ttnn.get_device_tensors(copies[k])[root]).float()[0, 0])
+            dev = EF.read_logits(kept[k]).permute(1, 0, 2).reshape(8, -1)  # the chips' shards in the order of their ids
+            return streams, dev, torch.tensor(EF.read_ids(T[k + 1]))
+
+        def check(copies, what):
+            out = []
+            for k in range(2):
+                streams, dev_logits, got = read(k, copies)
+                jk = [j + k for j in J]
+                gl, want = g["logits"][jk].float(), g["cached_logits_argmax"][jk]
+                gold = g["layers"][chain.n - 1]["streams_out"][jk].float()
+                _, ref_logits = TC.host_logits(ref_head, lm, streams)
+                off = ends.off_shards(dev_logits, ref_logits)
+                if off:
+                    logger.warning(f"HY4_MK11 {label} {what} step {k + 1}: ENDS OFF: chips' shards that leave the reference tail on the step's own streams {off}")
+                fed = "HF's tokens" if k == 0 else f"the device's tokens of step 1 ({int((out[0] == g['cached_logits_argmax'][J]).sum())} of 8 are HF's)"
+                logger.info(
+                    f"HY4_MK11 {label} {what} step {k + 1} (fed {fed}): streams after the last layer vs the golden pcc={pcc(gold, streams):.6f}; "
+                    f"device logits vs the golden pcc={pcc(gl, dev_logits):.6f}, vs the reference tail on the same streams {pcc(ref_logits, dev_logits):.6f} "
+                    f"(max abs {float((ref_logits - dev_logits).abs().max()):.3f}); greedy token = the golden's on {int((got == want).sum())} of 8 rows, = "
+                    f"the reference tail's on {int((got == ref_logits.argmax(-1)).sum())} of 8, = the first maximum of the device's own logits on "
+                    f"{int((got == dev_logits.argmax(-1)).sum())} of 8; shards off {off}"
+                )
+                assert bool(torch.isfinite(streams).all()) and not off
+                assert int((got == dev_logits.argmax(-1)).sum()) == 8, "the ids are not the argmax of the device's logits"
+                out.append(got)
+            return out
+
+        check(results, "untraced")
+        for t in results:
+            ttnn.deallocate(t)
+        trace_id, results = tracing.capture(mesh, lambda: [step(0, True), step(1, True)])
+        ttnn.synchronize_device(mesh)
+        try:
+            view = ttnn.get_memory_view(mesh, ttnn.BufferType.TRACE)
+            logger.info(f"HY4_MK11 {label}: trace buffer {view.total_bytes_allocated_per_bank} B per bank; untraced the two steps took {1e3 * untraced_s:.0f} ms")
+            ttnn.execute_trace(mesh, trace_id, cq_id=0, blocking=True)
+            ttnn.synchronize_device(mesh)
+            status = TC.full_status(chain)
+            assert not status, f"a status is left after the traced steps: {status}"
+            check(results, "ONE trace")
+            canary = st.canary_summary()
+            logger.info(f"HY4_MK11 {label} canary: {canary}; the HEAD's canary on its landings: {head.canary_summary()}")
+            assert head.canary_summary()["failed"] == 0
+            for kind, v in canary.items():
+                assert v["found"] == 0 and v["timeouts"] == 0 and v["checks"] == v["runs"], f"canary {kind}: {v}"
+            repeats = int(os.environ.get("HY4_ENDS_REPEATS", "0"))
+            if repeats:
+                off, worst, wrong_ids, low = [], 1.0, 0, 1.0
+                t0 = time.perf_counter()
+                for i in range(repeats):
+                    ttnn.execute_trace(mesh, trace_id, cq_id=0, blocking=False)
+                    ttnn.synchronize_device(mesh)
+                    for k in range(2):
+                        streams, dev, got = read(k, results)
+                        _, ref = TC.host_logits(ref_head, lm, streams)
+                        shard = dev.shape[1] // 32
+                        a, b = dev.reshape(8, 32, shard).double(), ref.reshape(8, 32, shard).double()
+                        a, b = a - a.mean(-1, keepdim=True), b - b.mean(-1, keepdim=True)
+                        per = ((a * b).sum(-1) / (a.norm(dim=-1) * b.norm(dim=-1)).clamp(min=1e-30)).min(0).values  # per chip
+                        worst = min(worst, float(per.min()))
+                        low = min(low, pcc(ref, dev))
+                        wrong_ids += int((got != dev.argmax(-1)).sum())
+                        if float(per.min()) < 0.999:
+                            off.append((i, k, [c for c in range(32) if float(per[c]) < 0.999], round(float(per.min()), 4)))
+                status = TC.full_status(chain)
+                logger.info(
+                    f"HY4_MK11 {label} ENDS over {repeats} single replays of the two-step trace ({2 * repeats} steps, {time.perf_counter() - t0:.0f} s): "
+                    f"steps whose device logits leave the reference tail on their own streams in some chip's shard of the vocabulary (below 0.999): "
+                    f"{len(off)}: (replay, step, chips, the shard's min pcc) {off[:20]}; the lowest shard pcc of all steps {worst:.6f}; the lowest "
+                    f"logits pcc {low:.7f}; rows whose id is not the first maximum of the step's own device logits {wrong_ids}; status {status}"
+                )
+                hc = head.canary_summary()
+                logger.info(f"HY4_MK11 {label} the HEAD's canary on its landings after the replays: {hc}; the layers' canary {st.canary_summary()}")
+                assert not status and not off and wrong_ids == 0 and hc["failed"] == 0
+        finally:
+            ttnn.release_trace(mesh, trace_id)
+        for t in results:
+            ttnn.deallocate(t)
+        if os.environ.get("HY4_CHAIN_TRACE_JOB", "A") == "A":
+            logger.info(f"HY4_MK11 {label} job A done: two steps with the fused ends as one trace, every status empty")
+            return
+        # latency: the same two steps without the kept copies; then their layers alone
+        trace_id, _ = tracing.capture(mesh, lambda: [step(0, False), step(1, False)])
+        try:
+            rounds = [tracing.replay_ms(mesh, trace_id, 20) / 2 for _ in range(3)]
+            ttnn.synchronize_device(mesh)
+            status = TC.full_status(chain)
+            assert not status, f"a status is left after the replays: {status}"
+        finally:
+            ttnn.release_trace(mesh, trace_id)
+        both = layer_programs[0] + layer_programs[1]
+        r = tracing.traced_ms(mesh, lambda: Stack.launch(both))
+        layers_ms = r["replay_ms"] / 2
+        best = min(rounds)
+        logger.info(
+            f"HY4_MK11 {label} LATENCY per step, 8 rows, two steps per trace, 20 replays back to back: WITH the fused ends {best:.3f} ms "
+            f"(rounds {[round(v, 3) for v in rounds]}) = {8e3 / best:.1f} tokens/s; the layers alone (P1 of layer 0 with its post-mix, no POST) "
+            f"{layers_ms:.3f} ms = {8e3 / layers_ms:.1f} tokens/s; the ends {1e3 * (best - layers_ms):.0f} us per step"
+        )
+        status = st.status()
+        assert not status, f"words not at rest after the layers-only trace: {status}"
+    finally:
+        chain.free()

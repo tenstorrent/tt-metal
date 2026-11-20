@@ -101,6 +101,25 @@ inline void merge(Pair* dst, const Pair* own, uint32_t src, uint32_t n, uint32_t
     }
 }
 
+// The canary on the landings (PLAN.md section 47): the hub core's own sync words 8..10 (it is no unit): checks made,
+// checks that failed, the code of the last failure. What is checked is the order the landings rely on: when a
+// count is taken it is EXACTLY what this step must deliver (a larger one is a second x, or a list of the next step
+// that landed before this step's lists were merged), and when the kernel ends the stage words are zero again
+// (nothing of the next step can have arrived: its x leaves the root only after the ids of this step exist).
+constexpr uint32_t CANARY = 8;
+FORCE_INLINE void canary(bool ok, uint32_t code) {
+    volatile tt_l1_ptr uint32_t* c = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(CANARY));
+    c[0] = c[0] + 1;
+    if (!ok) {
+        c[1] = c[1] + 1;
+        c[2] = code;
+    }
+}
+FORCE_INLINE uint32_t now(uint32_t word) {
+    invalidate_l1_cache();
+    return hy4l::word(word)[0];
+}
+
 FORCE_INLINE void take(uint32_t word, uint32_t n) {
     if (n != 0) {
         hy4l::take_word(word, n);
@@ -148,6 +167,7 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* runs = hy4l::word(hy4l::W_RUNS);
     runs[0] = runs[0] + 1;
     if (hy4l::wait_word(hy4l::W_X, 1, hy4l::ST_X)) {
+        canary(now(hy4l::W_X) == 1, 1);
         hy4l::take_word(hy4l::W_X, 1);
     }
     hy4l::stamp(1);
@@ -180,6 +200,7 @@ void kernel_main() {
     const Pair* out = chip;
     if (mode != 0) {
         if (hy4l::wait_word(hy4l::W_S1, n1 - 1, ST_ROW)) {
+            canary(now(hy4l::W_S1) == n1 - 1, 2);
             take(hy4l::W_S1, n1 - 1);
         }
         merge<K>(row, chip, land1, n1, idx1, 0);
@@ -187,6 +208,7 @@ void kernel_main() {
     }
     if (mode == 2) {
         if (hy4l::wait_word(hy4l::W_S2, n2 - 1, ST_HEADS)) {
+            canary(now(hy4l::W_S2) == n2 - 1, 4);
             take(hy4l::W_S2, n2 - 1);
         }
         merge<K>(all, row, land2, n2, idx2, 0);
@@ -216,6 +238,13 @@ void kernel_main() {
         // (the bit is added even after a failed write: the sender must not be left waiting for its op)
         noc_semaphore_inc(get_noc_addr(sx, sy, ready), ready_bit);
         noc_async_atomic_barrier();
+    }
+    // (a bring-up head's own op lands in its own stage-2 slot: there the stage-2 word is not checked)
+    if (mode != 0) {
+        canary(now(hy4l::W_S1) == 0, 3);
+    }
+    if (mode == 2) {
+        canary(now(hy4l::W_S2) == 0, 5);
     }
     volatile tt_l1_ptr uint32_t* fed = hy4l::word(hy4l::W_FED);
     fed[0] = fed[0] + 1;

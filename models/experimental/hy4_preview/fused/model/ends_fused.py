@@ -296,6 +296,23 @@ class EndsHead:
         ttnn.copy_host_to_device_tensor(ttnn.from_host_shards(shards, self.mesh.shape), mt.words)
         ttnn.synchronize_device(self.mesh)
 
+    def read_canary(self) -> dict:
+        """{coord: (checks, failed, code of the last failure)} of every hub's canary on the landings
+        (kernels/head_hub.cpp): 1 the x count was not 1, 2 / 4 a stage count was not what the step delivers, 3 / 5 a
+        stage word was not zero when the hub ended."""
+        ttnn.synchronize_device(self.mesh)
+        tensors = ttnn.get_device_tensors(self.sync)
+        row = self.hub[1] * self.grid[0] + self.hub[0]
+        out = {}
+        for coord in self.topo.chips:
+            words = ttnn.to_torch(tensors[self.topo.chip(coord)]).to(torch.int64).reshape(-1, 16)[row] & 0xFFFFFFFF
+            out[coord] = (int(words[8]), int(words[9]), int(words[10]))
+        return out
+
+    def canary_summary(self) -> dict:
+        rows = list(self.read_canary().values())
+        return {"checks": sum(r[0] for r in rows), "failed": sum(r[1] for r in rows), "codes": sorted({r[2] for r in rows if r[1]})}
+
     def read_parsed(self, coord):
         """After a parse-only run: (what the chip's sender wrote to its page, what the host built)."""
         want = self.parsed[tuple(coord)]
