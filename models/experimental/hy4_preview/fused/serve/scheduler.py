@@ -147,6 +147,8 @@ class Scheduler:
         self._stop = True
         self._wake.set()
         self.thread.join(timeout=30)
+        for req in list(self._incoming) + list(self.wait_kv) + list(self.pfq) + list(self.ready) + [r for r in self.rows if r is not None]:
+            req.emit(None, "error: the server is stopping")  # so that no HTTP handler waits for ever
 
     def submit(self, req: Request) -> None:
         req.chunk = self.cfg.chunk

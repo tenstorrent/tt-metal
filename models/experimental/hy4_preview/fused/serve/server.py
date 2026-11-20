@@ -146,6 +146,10 @@ class Server:
                 if tok is not None:
                     piece = detok.step(tok)
                     await resp.write(sse({**base, "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}]}))
+                elif finish.startswith("error"):  # after the stream began: cut it, so the client counts an error
+                    if request.transport is not None:
+                        request.transport.close()
+                    return resp
                 else:
                     await resp.write(sse({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}))
                     break
