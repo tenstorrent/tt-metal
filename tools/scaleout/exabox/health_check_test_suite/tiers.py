@@ -21,9 +21,8 @@ of the report when there is nothing to run.
 Where the steps a tier can name are defined:
 
     resets, post_test_resets,
-    retest_reset              tt-smi flags: "-r" or "-glx_reset"
-    tests, retest             TESTS (gtest), PYTESTS (pytest) and DIDT_RUNNERS (tests/didt/didt_runner.py)
-                              in diag/device_tests.py
+    retest_reset              tt-smi flags: "-r" or "-glx_reset" (never "-r" in a glx_reset_only tier)
+    tests, retest             TESTS (gtest) and PYTESTS (pytest) in diag/device_tests.py
     triage                    TRIAGE_TOOLS in diag/triage.py
 
 A name that isn't defined there fails at import, so a typo stops
@@ -91,6 +90,14 @@ class Tier:
     # Collect a tt-bh-glx-cluster-debug ETH dump and check it. A minutes-long
     # ETH sweep; it sits in the same slot as triage, after the post-test reset.
     qsfp_tests: bool = False
+
+    # Judge the new PCIe AER errors per chip between the start of the run and the
+    # end of the triage phase (diag/aer.py). Needs triage.
+    aer_diff: bool = False
+
+    # The only reset the tier may run is -glx_reset. _validate() rejects a -r in
+    # its resets or post-test resets.
+    glx_reset_only: bool = False
 
     # Collect the syseng sys-triage bundle. It is the record of a unit's state
     # taken before the BMC power cycles it, and its vuart and scratch reads are
@@ -160,6 +167,18 @@ TIERS: dict[str, Tier] = {
         retest=tuple("gddr_act_all" if t == "gddr_act_c3" else t for t in _WEEKLY.retest),
         sys_triage=True,
     ),
+    # What a caller that runs its own load wants of the unit's health: the
+    # snapshot checks (chips by BDF, tray and ASIC, thermal, telemetry), a
+    # -glx_reset (callers pass --skip-reset to read the unit as found), and the
+    # host-side triage with its AER before/after diff. No tests and no ETH
+    # status reads; like every tier it ends with the read-only ERISC debug dump.
+    "galaxy": Tier(
+        resets=("-glx_reset",),
+        triage=("host_side",),
+        aer_diff=True,
+        glx_reset_only=True,
+        erisc_debug=True,
+    ),
     # Data collection before a BMC reboot. No resets and no tests: a reset
     # would wipe the state the triage, QSFP and sys-triage phases are there to
     # record, and a stress test on a unit already headed for a power cycle only
@@ -198,11 +217,11 @@ def _validate() -> None:
         problems += [
             f"{name}: unknown post-test reset flag {f!r}" for f in tier.post_test_resets if f not in RESET_FLAGS
         ]
-        problems += [
-            f"{name}: unknown test {t!r}"
-            for t in tier.tests
-            if t not in TESTS and t not in PYTESTS and t not in DIDT_RUNNERS
-        ]
+        if tier.glx_reset_only:
+            problems += [f"{name}: -r is not allowed" for f in (*tier.resets, *tier.post_test_resets) if f == "-r"]
+        if tier.aer_diff and not tier.triage:
+            problems.append(f"{name}: aer_diff needs triage")
+        problems += [f"{name}: unknown test {t!r}" for t in tier.tests if t not in TESTS and t not in PYTESTS]
         problems += [f"{name}: retest {t!r} is not in its tests" for t in tier.retest if t not in tier.tests]
         problems += [
             f"{name}: retest_boots {t!r} is not in its retest" for t, _ in tier.retest_boots if t not in tier.retest

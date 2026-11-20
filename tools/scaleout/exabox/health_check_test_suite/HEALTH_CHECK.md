@@ -90,6 +90,7 @@ BMC_IP=... BMC_USER=... BMC_PASSWORD=... \
 | `daily` | `tt-smi -r`, `tt-smi -glx_reset`, then `-glx_reset` after the tests | eth_link_up + eth_bandwidth + gddr_fast (DRAM_TEST_FAST=1)                | host_side + device_side | — | yes, if installed | — | ~5 min + triage + ~7 min | The scheduled fleet run |
 | `weekly` | `tt-smi -r`, `tt-smi -glx_reset` × 2, then `-glx_reset` after the tests | eth_link_up + eth_bandwidth + full gddr matrix (3 DramDeployment tests) + gddr_retention (pytest, ~42 s) + gddr_act_c3 (pytest, ~10.3 min) + didt_matmul_galaxy (pytest, bf16 and bf8 variants, ~12 min measured) + fabric_all_gather_matmul_galaxy (pytest, ~1 min measured) + HSC input-voltage and chip recount around the tests; if gddr_act_c3 and gddr_retention passed, `tt-smi -glx_reset`, a snapshot and both again (~12 min), then 3 more rounds of `tt-smi -glx_reset`, a snapshot and gddr_retention (~1.4 min each), so gddr_retention sees 5 boots | host_side + device_side | — | yes, if installed | — | ~44 min + triage + ~7 min | Every test, less often |
 | `full` | as `weekly` | as `weekly`, with gddr_act_all (pytest, ~25.5 min) in place of gddr_act_c3, which the retest after the reset runs again too | host_side + device_side | — | yes, if installed | yes, if installed and BMC credentials set | `weekly` + ~30 min + sys-triage | A unit with an issue: everything, for the logs on its DIIM ticket |
+| `galaxy` | `tt-smi -glx_reset` only (`-r` is rejected) | — | host_side + AER before/after diff | — | — | — | snapshot + one reset + triage | A caller that runs its own load and needs the unit's health: chips by BDF, tray and ASIC, thermal, telemetry |
 | `pre_bmc_reboot` | none | — | host_side + device_side | — | yes, if installed | yes, if installed and BMC credentials set | snapshot + triage + ~7 min + sys-triage | Collect data before a BMC reboot |
 | `post_bmc_reboot` | none | — | host_side + device_side | — | yes, if installed | yes, if installed and BMC credentials set | snapshot + triage + ~7 min + sys-triage | Collect data after a BMC reboot; for now the same as `pre_bmc_reboot` |
 
@@ -765,7 +766,7 @@ per core) and `erisc_debug.log` (command, exit code and stderr), so
 
 | Flag | Default | Purpose |
 |---|---|---|
-| `--tier {flash,daily,weekly,full,pre_bmc_reboot,post_bmc_reboot}` | required | Selects reset cadence + gtest matrix |
+| `--tier {flash,daily,weekly,full,galaxy,pre_bmc_reboot,post_bmc_reboot}` | required | Selects reset cadence + gtest matrix |
 | `--dry-run` | off | Print intended subprocess calls; skip destructive steps |
 | `--skip-reset` | off | Skip every reset: the reset loop, the retest and the post-test reset |
 | `--skip-tests` | off | Skip the tests and the retest |
@@ -815,6 +816,8 @@ The detected rev is also recorded at the top of the JSON report as `detected_boa
 | Check | Rule | On fail |
 |---|---|---|
 | `pcie_enum_count` | All 32 chips enumerated | **FAIL** |
+| `recount_N` (reset loop) | After reset N, `lspci` lists all 32 chips; each missing one is named by BDF, tray and ASIC (`data.missing`) | **FAIL** |
+| `pcie_aer_delta` (triage phase, `galaxy` tier) | New AER errors per chip since the tests started, or since `--aer-baseline`'s report. Any uncorrectable: **FAIL**. Correctable: **WARN** at 2 or more and 6 or more per hour. | **FAIL** / **WARN** |
 | `pcie_lane_width` | x8 on host-PCIe chips (`ASIC_LOCATION==0x6`); x1 elsewhere | **FAIL** |
 | `pcie_gen` | Host-PCIe (U6) chips trained to at least the rev's expected gen (Gen4 on RevA/B, Gen5 on RevC). Above-spec is rendered with `(^)` but doesn't degrade status; under-spec is rendered with `(!)` and WARNs. | **WARN** (known: occasional Gen1 fallback). **SKIP** when `board_rev` is indeterminate. |
 
@@ -860,8 +863,8 @@ while `eth_links_up` reads the `ETH_LIVE_STATUS` telemetry from the snapshot.
 | `gddr_fw_consistent` (5.1+) | Same `gddr_fw` (M-RISC fw) on all chips | **WARN** |
 | `dm_app_fw_consistent`, `dm_bl_fw_consistent` | — | always **SKIP** (DMC not applicable to Galaxy) |
 
-### Thermal (JSON-only)
-`asic_thermal_precheck` records the hottest chip / temp vs `thm_limit` for forensics.
+### Thermal and telemetry
+`asic_thermal_precheck` judges each chip's `asic_temperature` against its own `thm_limit`: **FAIL** at the limit, **WARN** within 20 C of it. A reading that is not plausible (0, a 65535 sentinel, text) is listed in `data.ignored` and never judged. `c8_telemetry` is **WARN** only: a chip at 75 C, 320 W or 400 A or more, or under 0.66 V, named by BDF, tray and ASIC.
 
 ### ETH status (flash)
 
@@ -1032,6 +1035,8 @@ tools/scaleout/exabox/health_check_test_suite/
 ├── diag/               # the phases and what they share
 │   ├── model.py            # Check / Phase result model
 │   ├── common.py           # subprocess, console and path helpers
+│   ├── naming.py           # how a finding names a chip: BDF, tray 1-4, ASIC 1-8
+│   ├── aer.py              # PCIe AER counters per chip and the before/after judgement
 │   ├── galaxy.py           # BH Galaxy topology: BDF <-> UBB/ASIC, ETH wiring and UBB port map, board revs
 │   ├── snapshot.py         # phase 1: tt-smi snapshot capture, BMC FRU inventory
 │   ├── snapshot_checks.py  # phase 1: the checks over a snapshot
