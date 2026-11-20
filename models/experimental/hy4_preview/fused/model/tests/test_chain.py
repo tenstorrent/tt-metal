@@ -481,6 +481,8 @@ def test_trace(mesh_device):
             logger.info(f"HY4_MK11 {label} canary on the 7 heads after the untraced step and one replay (a capture runs nothing): {canary}; per head {st.read_canary()}")
             for kind, v in canary.items():
                 assert v["found"] == 0 and v["timeouts"] == 0 and v["checks"] == v["runs"], f"canary {kind}: {v}"
+            # not bit for bit: X4 merges in arrival order, so two runs of the same step differ in ctx's last bits and
+            # a near-tie expert pick can flip after it (PLAN.md section 15: 0.9995 to 0.9999 measured between replays)
             assert pcc(untraced, traced) > 0.999, "the traced step differs from the untraced one"
             if JOB == "A":
                 logger.info(f"HY4_MK11 {label} job A done: capture and ONE replay, every status empty, canary clean")

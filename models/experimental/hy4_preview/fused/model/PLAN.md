@@ -314,3 +314,110 @@ full-indexer layer from the attention implementer in place of the host selection
 the host's rows, (6) the ends on the device: the embedding row broadcast into the root's streams and the head
 readout on the site cores (a pre-mix without a sublayer), the final norm as `norm_out`, the LM head as one more
 broadcast + per-chip matmul + arg-max reduce.
+
+## 13. The step's ends (measured through the host; the plan without it)
+Measured (tests/test_ends.py, mk11_ends; health pair mk11_health_4a/b clean), the ttnn modules built beside the six
+fused layers' L1 state (616,384 B of tensors per core), every stage followed by a synchronize, best of 5:
+| stage | ms | what it is |
+|---|---|---|
+| `TtHy4Embedding` (ids up, lookup, spread) | 1.24 untraced (PERF.md: 0.110 traced) | 12 ttnn ops: the row on its owner chip, two all_reduce, a partition over the hidden axis |
+| hand-over IN | 1.78 = 0.76 + 1.02 | the embedding [8, 6144] read from the 4 chips of a mesh row; the host makes the 4 streams (4 copies) in the site's page layout and writes the root's streams tensor (786 KB, replicated to all chips by the mapper) |
+| the 19 programs | 3.0 traced | section 10 |
+| hand-over OUT | 2.04 = 0.98 + 1.06 | the root's streams tensor read (one chip, 786 KB); the host undoes the page layout and writes [1, 1, 8, 4 x 6144 / 4] to every chip in the ttnn modules' layout |
+| `TtIHCHead` + final norm + LM head + greedy | 10.94 untraced (PERF.md: 0.284 + 0.174 + 0.645 = 1.10 traced) | 35 ttnn ops |
+| token ids to the host | 0.47 | 8 uint32 |
+Numerics: the streams from the ttnn embedding equal the golden's bit for bit; the ttnn tail on the fused layers'
+streams gives the reference tail's logits at pcc 0.999993 and its 8 greedy tokens; against HF logits 0.99670, 7 of
+8 tokens (the same row as section 10).
+So through the host a step pays 3.8 ms of hand-over, more than the six layers. A serving step must have none.
+Plan without the host (E = estimate; nothing of this section is built):
+A. The ttnn modules inside the same trace, reading and writing the root's streams tensor in place.
+   IN: greedy ids (device) -> `table_rows` -> lookup -> all_reduce over both axes (the whole row on every chip, the
+   root among them) -> the site's page layout -> the streams tensor. The page layout of 4 equal streams is
+   page[ja * 16 + h * 8 + r, t * 32 + jb * 16 + c] = e[r, t * 32 + h * 16 + c]: per face h a fixed column gather,
+   so a second embedding table with every tile's two faces spread ([A | B], 2 x 6144 columns per token, 1.5 GB more
+   over the Galaxy) makes it lookup, one permute of [8, 2, 6144], a concat with itself, a typecast, a move into the
+   16-core width-sharded L1 layout and a copy into the existing tensor. OPEN: which ttnn op writes a preallocated
+   width-sharded L1 tensor (binary ops take `output_tensor`; to be probed on one chip). E: 18 ops, 0.17 ms traced.
+   OUT: the streams tensor on the non-root chips stays zero in a device-only flow, so all_reduce over both axes of
+   the tensor moved to DRAM is the broadcast from the root; inverse page layout (one permute), partition over the
+   hidden axis, then the modules as they are. E: 0.1 + 1.10 = 1.2 ms traced.
+   Sum about 1.4 ms per step (E) = 3.5 % of a 39 ms step.
+B. Programs of ours. IN: the embedding as a sublayer whose F is the embedding: on the token's owner chip a gather
+   kernel reads the row from the DRAM table into the chip's partial (zero elsewhere), the transport's reduce brings
+   the sum to the root's F (45 us measured for X6), and layer 0's P1 starts with "expand" (the 4 streams = F)
+   instead of a post-mix: about 65 us (E), needs an expand mode in `ihc_site.cpp` and a gather kernel. OUT: the
+   head readout is a pre-mix with the head's site (fn [4, 4 C]) and the final norm is `norm_out` (33 us), X1 (8 us),
+   the LM head as a streamed matmul per chip over its 3,776 vocab rows (23 MB BFP8 per chip: 60 us at the scan's
+   387 GB/s, 130 to 230 us at the projection units' rates), a top-1 per row and chip, an all-gather of 8 (value, id)
+   pairs as Xa (13 us), the arg-max on the root and a broadcast of the 8 ids into an id buffer on every chip (8 us):
+   150 to 300 us (E), four new kernels and an arg-max form of the reduce.
+   Sum 0.2 to 0.4 ms per step (E).
+Choice: A first (existing modules, about 1 ms per step dearer than B, i.e. 2.6 % of the tokens per second at 39 ms);
+B when a layer is under 200 us. Token feedback without the host: `TtHy4LMHead.greedy` leaves uint32 ids on every
+chip and `TtHy4Embedding.table_rows` takes them on the device (PERF.md), so step t + 1 can follow step t inside
+one trace for rows that continue. What the host still does per step: read the 8 ids to stream them (0.47 ms, off the
+critical path if it goes through a second command queue or lags a step), and for rows whose next token is not the
+greedy one (a new request, the first step after a prefill, a stop) write their ids and a row mask before the step
+(one `ttnn.where` in the trace). Three more per-step host writes exist in this build and need a device form before a
+step is host-free: the RoPE tiles of the 8 positions (`AttnLayer.set_rope`, 2 tiles to every chip's query hub), the
+new token's cache row (until the append kernel) and the selection tables (until the scan and the kept selection).
+
+## 14. The 78-layer step as a change list (figures; nothing converted, nothing built)
+(a) Per-layer L1 state, 34,624 B per layer today (section 11 has the files):
+| item | B per layer | goes to | kind |
+|---|---|---|---|
+| gamma of the two norms | 24,576 | the site's DRAM table, fetched by each site core with fn and the constants | a shared table indexed by the site (2 per layer) |
+| sink peer | 8,704 | 8 BF16 values per chip | runtime arguments of the merge cores' kernel |
+| MoE stream / router-weight addresses (sync words) | 128 | the hub's runtime arguments, carried in the meta page | runtime arguments |
+| router bias | 1,024 | a row of the router's DRAM stream | DRAM with a per-layer fetch (the address a runtime argument) |
+| go words of the projection groups | 192 | one tensor per group for all layers | shared |
+(b) Programs and trace: 235 launches per step. Program-cache entries today 3 (P1 without / with post, P2) + 1 (POST)
++ 1 (dense MLP) + 77 (one MoE MLP program per layer) = 82; with the sync-word and bias changes 6. Trace buffer:
+measured 262,144 B per chip for 19 launches (32,768 B per bank, rounded to pages) = at most 13.8 KB per launch, so
+about 3.3 MB per chip (410 KB per bank) for 235 launches.
+(c) Weights. Conversion (from the six layers' files and their write times): MoE tp32 5.48 GB per layer on disk
+(171.2 MB per chip), 36 to 41 s per layer end to end: 77 layers = 422 GB and about 50 minutes; layer 0's dense FFN
+0.38 GB; projections `bfp8_xn` 0.40 GB per layer, a few seconds each: 31 GB and under 10 minutes (the 21
+full-indexer layers a little more: their index weights). /mnt/data has 15 TB free. Not started.
+DRAM per chip (33.9 GB in all, the prefill stack's 20.94 GB beside it):
+| decode weights, 78 layers | GB per chip |
+|---|---|
+| routed + shared experts, tp32 BFP4 (77 x 171.2 MB) + dense FFN | 13.19 |
+| router weights (77 x 3.15 MB, whole on every chip) | 0.24 |
+| projections (78 x 12.5 MB + index weights) | 0.99 |
+| iHC site table (156 sites x 3.15 MB of fp32 fn pages; read on the root only) and gamma | 0.52 |
+| embedding + head (ttnn), trace, binaries | 0.10 |
+| sum / without the experts | 15.04 / 1.85 |
+- with ONE copy of the experts that both sides read (the open joint decision of DESIGN.md section 20): 33.9 - 20.94
+  - 1.85 = 11.1 GB for the KV pool = 6.15 M tokens at 1,805 B per token and chip: just the 6 M the store wants;
+  0.47 GB of that comes back if the site table is on the root alone.
+- with decode's own tp32 copy beside prefill's experts: 20.94 + 15.04 = 35.98 GB: does NOT fit, with no KV at all.
+- decode alone (prefill weights swapped out): 18.9 GB = 10.4 M tokens.
+So a 78-layer step with prefill resident needs the expert layout decision first; a 78-layer decode-only run for
+latency and accuracy fits today.
+(d) Per-layer program objects: P1 and P2 none (verified: one cache entry each for six layers, two for P1's two
+forms); the MLP program one per layer until the stream addresses and the bias leave the defines / compile-time
+arguments. Cost of the 77 objects: 77 cache entries, 77 x 2 `RoutedExperts` in Python, their kernels JIT-compiled
+once per distinct define (the mock compiled the five MoE layers' programs in about 25 s: about 6 minutes for 77,
+cached afterwards as long as the L1 addresses repeat), no L1 beyond the 128 + 1,024 B per layer above, no latency.
+
+## 15. Run to run: the same trace is not bit-equal between replays (for the attention half's owner)
+Measured (mk11_trace_b, mk11_trace_c): three replays of the 19-program trace from the same embedding give streams
+after layer 5 at pcc 0.99951 to 0.99993 against each other (rows down to 0.9987, other rows 0.99998), each 0.9973
+to 0.9979 against HF; the untraced step against a replay 0.99958 to 0.99967. Greedy tokens were the same in every
+run here.
+Where the order enters: X4 in P2. A merge core pulls the column partners' partials from the landing cores as their
+bits appear in A_COLMASK and merges them in ARRIVAL order, then the row partners' as A_ROWMASK shows them
+(layer_attn/PLAN.md section 5, "merges it in ARRIVAL order"; `kernels/attn_merge_dm.cpp` pull_stage decides the
+order, `attn_merge_compute.cpp` packs every intermediate to BF16). The merge is commutative only up to that
+rounding, so ctx differs in its last bits between runs; everything after it is deterministic (the two-stage reduces
+are bit-equal to their host model in every run), but the MoE input moves by about 1e-3 relative and a near-tie expert
+pick flips in a later layer, which is what takes single rows to 0.9987. A fixed merge order would give bit-equal
+replays and costs the overlap of the merges with the column stage's transit; a serving stack can live without it.
+For tests of this piece: no comparison against "the untraced step" or between replays is bit for bit; test_trace
+asserts streams pcc > 0.999 between the traced and the untraced step with this as the reason, and accuracy is judged
+against HF over many rows (section 10).
+
+Wherever 502 us per layer is quoted: shared-indexer layers only (the selection comes from the host on layers 0, 1
+and 5 too); the full-indexer layer's scan, top-k merge and cut are not in it.
