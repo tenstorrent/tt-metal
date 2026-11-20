@@ -1608,3 +1608,34 @@ mock and parse-only for the two new ops; one chip (P1 full then the scan, the ho
 with `Hy4Indexer.queries` in the device frame); 2 chips; 32 chips: P1 | scan | merge | cut | P2 with no host query,
 every chip's table against the host's cut as in section 15; then with section 20's key append in the same step:
 the step's own position in the selection.
+
+### 21.1 The unfolded query, measured first (2026-11-20; nothing of the routing is built)
+The risk named above, settled with the scan as it is and host-written queries (`device_query(fold=False)`, by
+`HY4_SCAN_FOLD=0`: the multipliers are the head weights themselves; a path the scan's own fidelity test ran before):
+| run | folded | unfolded |
+|---|---|---|
+| one chip, the AgentX shape, 8 users, random keys, hifi4 (`test_agentx` chips 0 and 16; logs `mk8a_scan_fold_agentx`, `mk8a_scan_unfold_agentx`): score error against the reference | max 1.120e-2 (2.47e-3 of the largest sum of terms), pcc 0.9999952 | max 1.209e-2 (2.66e-3), pcc 0.9999954 |
+| the same: selection against the reference's | real errors 0; near-ties 28 of 15,872 and 28 of 15,744 picks | real errors 0; near-ties 22 and 24 |
+| the same: top-2048 against the top-k of the device's own scores; the cut's row lists | 0 rows differ; match | 0 rows differ; match |
+| 32 chips, the full-indexer form P1, scan, merge, cut, P2 (`test_full.py` galaxy; `mk8a_full_galaxy`, `mk8a_full_galaxy_unfold`): tables against the host's cut of the chips' own survivors | 0 of 256 differ, 2,048 picks a user | 0 of 256 differ, 2,048 picks a user |
+| the same: the worst survivor below the exact 2,048th score (a BF16 step of the scores is 0.12 to 0.13) | 1.80e-2, 6.98e-3 | 7.96e-3, 1.01e-2 |
+| one user, checkpoint weights, 32,768 positions, hifi4 (an earlier run, `mk4_board_d2`) | max error 6.33e-3; near-ties 12, real 0 | 6.87e-3; near-ties 8, real 0 |
+So the unfolded form selects as the folded one does: no real error in any run, differences from the reference's
+selection only among near-ties, in both forms. The Xa op can be designed around it; no broadcast of the weights
+with every query and no extra multiply on the scan cores is needed. Not yet measured: the transposed-in1 switch
+(the scan's own one-chip test first), and the unfolded form on checkpoint weights at the AgentX contexts (the
+corrected goldens in /mnt/data/zni/hy4/golden_interleaved include a 3,000-token case that exercises the indexer).
+
+### 20.1 Host tests under the key append (2026-11-20; worktree, `tests/test_key_row_host.py`: 5 passed)
+- A row of a BFP8 tile is its own (ttnn's own packer and unpacker on host tensors): with one row of a 32-row block
+  replaced, the other 31 rows' stored values are unchanged; and the replaced row's stored values equal those of
+  the same row packed at tile row 0, 3 or 7 among other keys (rows 0, 7, 15, 16, 31 as targets, rows of very
+  different magnitudes around them). So a row packed at tile row u can be moved to tile row P % 32 of its block.
+- The key's arithmetic in the device's order (raw key in the device's column order, LayerNorm with the permuted
+  weight and bias, rotation of interleaved pairs with tt/frames.py's tables, the Hadamard basis) equals
+  `Hy4Indexer.keys` + `frames.index_to_device` to 1e-5, under HY4_ROPE_PAIRING = half_split and = interleaved (run
+  in a checkout that has the switch).
+- NOT covered on the host: the BYTES of a row in a tile (ttnn gives no raw view of a BFP8 host tensor). The layout
+  is read from tt_metal/impl/data_format/blockfloat_common.cpp (64 exponent bytes, one per face row, then the
+  mantissas face by face) and is to be confirmed by the first one-chip rung: a raw dump of a block the prefill
+  stack wrote, before anything is patched.
