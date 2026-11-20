@@ -2,15 +2,15 @@
 # t725 chain: one 10Eros H3 e2e (run725.sh cap) on blx06 through its broker, at most 2 tries, then the CPU compare
 # on blx06 against #707's hifi2 arm (post725.sh). Small results come back to blx04 data/t725.
 # Exit 0: the arm completed and every clip matches. 21: the arm never completed. 22: the compare failed or a clip
-# differs. 40: chip drop. It waits on the broker most of its life. Safe to rerun: chain_job adopts recorded jobs.
+# differs. 40: chip drop. The second launch (tries cap.3, cap.4) writes chain725b.* files. It waits on the broker most of its life. Safe to rerun: chain_job adopts recorded jobs.
 set -o pipefail
 D=$(cd "$(dirname "$0")" && pwd)
 P=/home/smarton/fasth3/tt-metal; R=/home/smarton/fasth3/data/t725
 source "${CHAINLIB:-$P/tt-project/harness/templates/chain/chainlib.sh}"
-M=$D/chain725.done; rm -f "$M"
-CHAIN_STATE=$D/chain725.state; CHAIN_LOG=$D/chain725.log; CHAIN_SSH=$P/tt-project/t702/blx06-sh.sh; CHAIN_POLL=30
+M=$D/chain725b.done; rm -f "$M"
+CHAIN_STATE=$D/chain725b.state; CHAIN_LOG=$D/chain725b.log; CHAIN_SSH=$P/tt-project/t702/blx06-sh.sh; CHAIN_POLL=30
 CHAIN_SUBMIT_TRIES=120; CHAIN_SUBMIT_WAIT=90   # refused while another FastH3 job is queued
-RES=$D/chain725.results
+RES=$D/chain725b.results
 CHIPS0=${CHIPS0:-32}
 trap 'echo $? > "$M"' EXIT
 cd $P
