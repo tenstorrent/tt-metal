@@ -169,7 +169,10 @@ def test_real(mesh_device):
         if is_mock():
             Stack.launch(st.step_programs(audit=True))
             return
-        label = f"real path, {n} layers, P{TC.PROMPT} [{TC.MOE_FIDELITY}], rows by the prefill stack"
+        label = (
+            f"real path, {n} layers, P{TC.PROMPT} [{TC.MOE_FIDELITY}], rows by the prefill stack"
+            + (f", append {APPEND}" if APPEND else "") + (f", latent scale {TC.LATENT_SCALE}" if TC.LATENT_SCALE else "")
+        )
         head, lm = TC.head_reference()
         records = []
         t0 = time.perf_counter()

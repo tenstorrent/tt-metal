@@ -60,8 +60,9 @@ FIRST_WAIT = 100_000_000
 PROMPT = int(os.environ.get("HY4_CHAIN_PROMPT", "31"))
 BLOCK = 1 if PROMPT < 512 else 4
 MOE_FIDELITY = os.environ.get("HY4_MOE_FIDELITY", "p02")
+LATENT_SCALE = float(os.environ["HY4_LATENT_SCALE"]) if os.environ.get("HY4_LATENT_SCALE") else None
 JOB = os.environ.get("HY4_CHAIN_TRACE_JOB", "A")  # A: capture and one replay, then stop; B: the replays and the latency
-DUMP = f"/mnt/data/zni/hy4/logs/mk11_chain{'' if LAYERS == 6 else f'_L{LAYERS}'}_P{PROMPT}_{MOE_FIDELITY}.pt"
+DUMP = f"/mnt/data/zni/hy4/logs/mk11_chain{'' if LAYERS == 6 else f'_L{LAYERS}'}_P{PROMPT}_{MOE_FIDELITY}{'' if LATENT_SCALE is None else '_scaled'}.pt"
 GOLDEN_STEPS = {31: 32, 33: 32, 1022: 6, 5118: 6}
 galaxy = pytest.mark.parametrize(
     "device_params, mesh_device", [(dict(pb.device_params(), trace_region_size=TRACE_REGION), MESH)], indirect=True, ids=["8x4"]
@@ -108,6 +109,8 @@ class Chain:
         self.N = g["meta"]["prompt_len"]
         assert all(sum(layer["dsa_dropped_rows"]) == 0 for layer in g["layers"]), "the picks drop visible keys"
         self.acfg = AttentionConfig()
+        if LATENT_SCALE is not None:  # AttnLayer(latent_scale=): one scalar on the stored rows' latent part, in the weights
+            attn_kwargs = dict(attn_kwargs or {}, latent_scale=LATENT_SCALE)
         self.st = st = Stack(
             mesh_device, moe_fidelity=MOE_FIDELITY, timing=timing, wait_limit=wait_limit, canary=canary, attn_kwargs=attn_kwargs
         )

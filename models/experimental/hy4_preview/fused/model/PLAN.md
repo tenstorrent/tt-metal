@@ -754,3 +754,40 @@ includes nothing the prefill stack keeps allocated (5,760 B per core while built
 Measured so far: order "prefill built and run, released, then 5" gives the arena its 307,200 B contiguous (largest
 free L1 block 1,421,760 -> 1,011,520 B; the stack leaves 3,200 B of L1 tensors after `release_model`). Not yet
 measured: a prefill replay with 5 allocated (the experiment of section 25).
+
+## 25. The real path, order (a): a decode step on rows the prefill stack wrote, weights swapped in one process (tests/test_real.py; logs mk11_real_L6b, mk11_real_L78, mk11_real_L78_scaled; health pairs mk11_health_12a/b, 13a/b)
+One process: the prefill stack built and run (nothing of ours on the device) -> `release_model()` -> a sanity
+program of ours (the canary kernel alone on one core of every chip) -> the fused step's L1 state -> the decode
+weights -> one step for 8 users at positions N - 1 .. (the golden's steps), `set_cache` on the prefill stack's own
+storage tensor in its layout (slot = user x layers + layer, 128-token stripes: the 1027 rows of a user on 9 chips,
+up to 128 per chip), selection every position up to the user's own (host), programs launched one by one with
+every status read. Prompt: the golden's 1022 tokens + HF's own 5 continuation tokens, prefilled into each of the 8
+slots. No append, no frame tables, no full-indexer chain yet.
+| phase | 6 layers: s / DRAM GB per chip / L1 tensors B / largest free L1 block B | 78 layers |
+|---|---|---|
+| prefill stack built (its weight cache) | 8.7 / 1.727 / 5,760 / 1,421,760 | 213.6 / 21.001 / 5,760 / 1,421,760 |
+| prefill of 1027 tokens into 8 slots | 0.8 / 1.727 | 10.6 / 21.001 |
+| `release_model()` | 0.3 / 0.013 / 3,200 / 1,421,760 | 0.6 / 0.124 / 3,200 / 1,421,760 |
+| sanity program | counted on 32 of 32 chips | 32 of 32 |
+| the fused L1 state | 0.2 / 0.013 / 415,488 / 1,011,520 | 0.9 / 0.124 / 415,488 / 1,011,520 |
+| decode weights | 29.8 / 1.012 | 292.4 / 15.054 |
+| the step, untraced, with the host's reads | 10.5 | 57.1 |
+The arena gets its 307,200 B contiguous after the prefill ops (the stack leaves 3,200 B of L1 tensors). DRAM
+high-water: the prefill phase (21.0 GB at 78 layers).
+Against HF (L6_P1022_T6 / L78_P1022_T6; 6 distinct steps, users 6 and 7 repeat steps 0 and 1):
+| | 6 layers, prefill stack's rows | 6 layers, HF's rows through the same pack (section 10) | 78 layers, prefill stack's rows | 78 layers, HF's rows (mk11_chain78_1022) |
+|---|---|---|---|---|
+| logits pcc (row min) | 0.99670 (0.99564) | 0.99708 (0.99627) | 0.9544 (0.934) | 0.9653 (0.944) |
+| greedy token = HF's | every row | every row | 4 of the 6 distinct steps (misses at HF margins 0.017, 0.049); top-5 on 7 of 8 rows | 3 of 6 (margins 0.049, 0.017, 0.049); top-5 all |
+| streams after the last layer, pcc / gain | 0.99749 / 1.032 | 0.99772 / 1.029 | 0.9258 / 0.866 | 0.9413 / 0.978 |
+| picks shared with HF | 93.75 % | 95.0 % | 83.9 % | 84.0 % |
+| host router on the device's own x | 40 of 40 rows | 40 of 40 | 616 of 616 | 612 of 616 |
+Depth, 78 layers, rows from the prefill stack (streams pcc / gain; picks shared in the block of 6 layers; attn_out
+gain): L5 0.9977 / 1.024; 92.8 %; 0.953 | L11 0.9961 / 1.021; 93.5; 0.955 | L17 0.9953 / 1.005; 92.2; 0.954 | L23
+0.9935 / 1.003; 89.6; 0.932 | L29 0.9800 / 0.994; 85.4; 0.922 | L35 0.9811 / 0.975; 89.3; 0.918 | L41 0.9677 /
+0.956; 90.4; 0.929 | L47 0.9746 / 0.951; 87.8; 0.918 | L53 0.9632 / 0.922; 79.7; 0.878 | L59 0.9399 / 0.896; 72.4;
+0.911 | L65 0.9085 / 0.863; 77.1; 0.904 | L71 0.8813 / 0.844; 69.0; 0.898 | L77 0.9258 / 0.866; 73.2; 0.882.
+(With HF's rows, section 18's P31 run: L5 0.9980 / 1.025 ... L71 0.9413 / 0.917, L77 0.9770 / 0.963.) The rows a
+78-layer prefill stack writes for the deep layers are its own (its BFP4 experts, its arithmetic), not HF's, and the
+step read through them drifts further: the attention's gain falls to 0.88 to 0.90 in the last blocks where HF's
+rows gave 0.92 to 0.93.
