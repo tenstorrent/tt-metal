@@ -108,8 +108,14 @@ def _first(value):
     return value[0] if isinstance(value, (tuple, list)) else value
 
 
+# Rows of the batch a recorded pass runs (the prompt repeated; row 0 is recorded). 1 everywhere but in a recording
+# made to see the reference's own spread: the BF16 CPU model does not reproduce itself across batch shapes
+# (REFERENCE_HEALTH.md), so a golden says in its meta which shapes it was recorded with.
+_RECORD = {"rows": 1}
+
+
 def _unbatch(t: torch.Tensor) -> torch.Tensor:
-    assert t.shape[0] == 1, f"the recorder takes one prompt at a time, got a batch of {t.shape[0]}"
+    assert t.shape[0] == _RECORD["rows"], f"the recorder expects a batch of {_RECORD['rows']}, got {t.shape[0]}"
     return t[0].detach().clone()
 
 
@@ -155,9 +161,9 @@ def record_layer(layer, first_row: int = 0):
     if hasattr(layer.mlp, "gate"):  # HYV4TopkRouter returns (logits, weights, indices), tokens flattened
         handles.append(
             layer.mlp.gate.register_forward_hook(
-                lambda m, args, out: rec.update(
-                    router_weights=out[1][first_row:].detach().clone(),
-                    router_indices=out[2][first_row:].detach().clone(),
+                lambda m, args, out: rec.update(  # (tokens flattened batch-major: row 0 is the first S of them)
+                    router_weights=out[1][: out[1].shape[0] // _RECORD["rows"]][first_row:].detach().clone(),
+                    router_indices=out[2][: out[2].shape[0] // _RECORD["rows"]][first_row:].detach().clone(),
                 )
             )
         )
@@ -422,6 +428,7 @@ def record_decode_golden(
     dtype=torch.bfloat16,
     root=None,
     recompute: bool = False,
+    batch_rows: int = 1,
 ) -> dict:
     """What HF computes for a prompt of N tokens and ``steps`` decode steps after it, with the model
     cut to ``num_layers`` layers (the head, the final norm and the LM head applied to the cut stack).
@@ -444,6 +451,10 @@ def record_decode_golden(
         hc_head, hidden, logits   [steps, hidden] x 2 and [steps, vocab] fp32: the stream-collapsing
                      head, the final norm, and lm_head (fp32, as HYV4ForCausalLM applies it).
         cached_logits_argmax      [steps] what HF's cached generation picked (= input_ids[N:]).
+
+    Batch shapes (meta["batch"]): the generation runs [1, N] and then [1, 1] cached steps; the recorded pass runs
+    [batch_rows, S] (the sequence repeated, row 0 recorded). batch_rows = 1 is the golden; another value is a second
+    recording of the same tokens that shows the reference's own spread across batch shapes.
     """
     import time
 
@@ -499,8 +510,10 @@ def record_decode_golden(
         with torch.no_grad(), ExitStack() as stack:
             # Only the decode positions are kept as the pass runs (record_layer first_row).
             records = [stack.enter_context(record_layer(layer, N - 1)) for layer in model.layers[:num_layers]]
-            model(input_ids=ids[None, :S], use_cache=False)
+            _RECORD["rows"] = int(batch_rows)
+            model(input_ids=ids[None, :S].repeat(int(batch_rows), 1), use_cache=False)
     finally:
+        _RECORD["rows"] = 1
         for hook in hooks:
             hook.remove()
     layers = []
@@ -525,6 +538,8 @@ def record_decode_golden(
             "prompt_len": N,
             "steps": steps,
             "rope_pairing": model.rope_pairing,
+            "batch": {"generate": [1, N], "cached_steps": [1, 1], "record_pass": [int(batch_rows), S]},
+            "threads": torch.get_num_threads(),
             "positions": list(range(N - 1, S)),
             "mlp_layer_types": list(model.config.mlp_layer_types),
             "indexer_types": list(model.config.indexer_types),
@@ -579,11 +594,19 @@ def main():
         "tokens under another pairing; it is read whatever pairing it was recorded with",
     )
     parser.add_argument(
+        "--batch-rows", type=int, default=1,
+        help="rows of the recorded pass (the sequence repeated, row 0 recorded): 1 for a golden; another value "
+        "records the same tokens with another batch shape (give another --root)",
+    )
+    parser.add_argument("--threads", type=int, default=None, help="torch threads (recorded in the meta)")
+    parser.add_argument(
         "--pairing", default=None, help="RoPE pairing of this run: half_split | interleaved (default: $HY4_ROPE_PAIRING)"
     )
     args = parser.parse_args()
     if args.pairing:
         os.environ[ROPE_PAIRING_ENV] = args.pairing
+    if args.threads:
+        torch.set_num_threads(args.threads)
     print(f"RoPE pairing: {rope_pairing()}; goldens under {args.root or GOLDEN_ROOT}")
     if args.decode_steps:
         if args.prompt_golden:
@@ -594,7 +617,8 @@ def main():
         else:
             ids = prompt_ids_from_text(args.prompt_file, args.seq_len, args.model)
         golden = record_decode_golden(
-            ids, args.decode_steps, args.layers, args.model, root=args.root, recompute=args.recompute
+            ids, args.decode_steps, args.layers, args.model, root=args.root, recompute=args.recompute,
+            batch_rows=args.batch_rows,
         )
         print(decode_golden_path(args.layers, args.seq_len, args.decode_steps, ids, root=args.root))
         print(f"seconds: {golden['meta']['seconds']}")
