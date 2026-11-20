@@ -19,10 +19,30 @@ Times are PST. Measurements and notes only; no code lands (`no_push`).
   `smoke.done` once the smoke job ended, `chain697.done` (exit code) at the end.
 - Results come back to blx04 under `/home/smarton/fasth3/data/t697/out_<job>/` (tracy files and files over 400 MB
   stay on blx06 in the same path).
-- Next: when `smoke.done` exists, read `out_smoke/smoke_summary.txt` and the three `smoke_*.log`, then send the
-  skill report at once (`ttp notify --severity normal` and `ttp note --to ttproject`). When `chain697.done` exists:
-  analysis (per-stage times from `gen_*.json`, `ops.csv` grouped by the op-id ranges in `gen_seed0.json`, names from
-  the Tracy capture of the names job with `tracy-csvexport -m`), candidates, reply to sulphur note 8cc1199f21149232.
+- Next: when `chain697.done` exists: analysis (per-stage times from `gen_*.json`, `ops.csv` grouped by the op-id
+  ranges in `gen_seed0.json`, names from the Tracy capture of the names job with `tracy-csvexport -m`), candidates,
+  reply to sulphur note 8cc1199f21149232, and the full-model addition to the skill report (see the 21:05 section).
+
+## Run 2721, 21:05 PST 11-19: smoke done, skill report sent
+
+- smoke = blx06 broker job 647: completed, exit 0, 32 chips after. It got the 4x8 mesh (test id `[blackhole-4x8]`,
+  32 devices in the ops CSV), so no note to sulphur was needed. All three arms passed (plain 185.6 s with the
+  kernel compiles, CSV 170.4 s, Tracy 165.3 s). Results: `/home/smarton/fasth3/data/t697/out_smoke/`
+  (`smoke_summary.txt`; `smoke.tracy` stays on blx06).
+- Skill report, part 1: `t697/SKILL_REPORT.md`. Sent with `ttp notify --severity normal` (delivered when run 2721
+  ends) and to ttproject (note 936cbcbc1b95ce99). `ttp obligation progress o80` recorded.
+- Op-name join, checked on all 320 smoke rows: the last number of a `TT_DNN_DEVICE_OP` message is
+  (GLOBAL CALL COUNT << 10) + DEVICE ID. Message fields: op name, program hash, device id, cache hit, that id.
+- `references/op-report.md` and `references/csv-format.md` do exist on the skill branch (the first run did not fetch
+  them); neither mentions the streaming profiler.
+- blx06 queue at 20:57 PST: sulphur yield_guard and tray-test jobs 653-659 ahead of cold (job 660). Each of our jobs
+  queues at the tail (smoke: 29 min from submit to end), so the chain likely ends 00:00-02:00 PST 11-20.
+- `prog697.sh` (detached as 2721/prog697, idle by design) sends one `ttp obligation progress o80` and one `ttp note`
+  per new line of `chain697.results`; it ends with the chain. State: `prog697.seen`.
+- Left for the wake after `chain697.done`: cells baseline-e2e, profile, candidates; then add to the skill report
+  whether the profiler ran on the full 10Eros pipeline and its overhead (notify + `ttp note --to ttproject`), reply
+  to sulphur note 8cc1199f21149232 with the candidates, `ttp obligation receipt o80` is not due (phase 1 only:
+  `ttp obligation progress`), result.json with one follow-up per candidate.
 
 ## Hand-off 20:25 PST 11-19 (run 2715 ended on budget; a continuation picks up here)
 
