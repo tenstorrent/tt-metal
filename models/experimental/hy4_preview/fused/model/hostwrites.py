@@ -238,7 +238,7 @@ class HostWrites:
         return count, nbytes
 
     def verify(self, mesh, ranges_only=False, chips=None) -> list:
-        """[(where, chip, bytes that differ)] of the registered tensors (but the per_step ones) whose contents on the
+        """[(where, chip, bytes that differ, L1 address)] of the registered tensors (but the per_step ones) whose contents on the
         device are not what the host last wrote. ranges_only: a scratch tensor is compared in its zero ranges only
         (after a restore on the device, which leaves the rest alone). chips: only these (linear indices)."""
         from models.experimental.hy4_preview.fused.model import reserve as RS
@@ -258,7 +258,7 @@ class HostWrites:
                     for core, offset, n in e.scratch[0]:
                         start = cores.index(tuple(core)) * per + offset
                         if bool(got[start : start + n].any()):
-                            bad.append((e.where, chip, f"range {core} {offset}+{n}: {int((got[start : start + n] != 0).sum())}"))
+                            bad.append((e.where, chip, f"range {core} {offset}+{n}: {int((got[start : start + n] != 0).sum())}", e.address))
                 continue
             shards = ttnn.get_device_tensors(e.host)
             parts = ttnn.get_device_tensors(e.tensor)
@@ -269,9 +269,9 @@ class HostWrites:
                 got = ttnn.to_torch(part).contiguous()
                 a, b = want.view(torch.uint8).flatten(), got.view(torch.uint8).flatten()
                 if a.numel() != b.numel():
-                    bad.append((e.where, chip, f"sizes {a.numel()} / {b.numel()}"))
+                    bad.append((e.where, chip, f"sizes {a.numel()} / {b.numel()}", e.address))
                 elif not torch.equal(a, b):
-                    bad.append((e.where, chip, int((a != b).sum())))
+                    bad.append((e.where, chip, int((a != b).sum()), e.address))
         return bad
 
 

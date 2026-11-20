@@ -74,15 +74,22 @@ def test_restore(mesh_device, rung):
     r = Restore(mesh, hw, chips=coords)
     logger.info(f"HY4_MK11 restore [{rung}]: {hw.summary()}; {r.summary()}; unregistered L1 tensors of the Stack: {sorted(hw.unregistered(RS.device_tensors(st)))}")
     try:
+        chips = list(range(mesh.get_num_devices())) if coords is None else [st.topo.chip(c) for c in coords]
         if is_mock():
+            garbage(mesh, hw, chips[:2])  # (the host side of the test: nothing lands on the mock)
+            hw.verify(mesh, chips=chips[:1])
+            hw.verify(mesh, ranges_only=True, chips=chips[:1])
             r.launch()
             return
-        chips = list(range(mesh.get_num_devices())) if coords is None else [st.topo.chip(c) for c in coords]
         kept = garbage(mesh, hw, chips)
         before = hw.verify(mesh, chips=chips)
         entries = [e for e in hw.live().values() if not e.per_step]
-        logger.info(f"HY4_MK11 restore [{rung}]: after the host's random bytes {len(set(w for w, _, _ in before))} of {len(entries)} registered tensors differ on the rung's chips")
-        assert len(set((w, c) for w, c, _ in before)) >= len(chips) * (len(entries) - 2), "the random bytes did not land"
+        differ = {(address, c) for _, c, _, address in before}
+        logger.info(
+            f"HY4_MK11 restore [{rung}]: after the host's random bytes {len({a for a, _ in differ})} of {len(entries)} registered "
+            f"tensors differ from their contents at rest on the rung's chips ({len(differ)} tensor-chip pairs of {len(entries) * len(chips)})"
+        )
+        assert len(differ) == len(entries) * len(chips), "the random bytes did not land everywhere"
         t0 = time.perf_counter()
         r.launch()
         ttnn.synchronize_device(mesh)
