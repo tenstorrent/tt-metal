@@ -269,8 +269,8 @@ list of code paths never run on the board before every multi-chip rung)
 Until rung 5 the new token's row is appended by the host before the step.
 
 ## 12. Measured (2026-11-19, board; every log is /mnt/data/zni/hy4/logs/<name>.log)
-State: P1 runs on all 32 chips. P2 runs on one chip without partners; its two-chip parse-only rung hung (section
-14) and its ladder is waiting for the board. What changed against sections 1 to 11: fused/projections took the
+State: P1 and P2 run on all 32 chips, and together with checkpoint weights of layers 0 to 5 against the reference
+and HF. (P2's first two-chip rung hung the board: section 14.) What changed against sections 1 to 11: fused/projections took the
 requests of section 10 as parameters (cores, hub, rect, hub_buffers, weights, done groups), so nothing is rewritten
 from outside; Xa is two ops (no append yet); the X4 merge keeps the own partial and the merge results in separate
 buffers (section 14).
@@ -316,6 +316,42 @@ mk8a_p2_solo_timing; counts per user 64, 37, 128, 1, 200, 64, 0, 90 rows):
   52.5; F on the site cores 54.6.
 - L1 (mock, mk8a_p2_mock): 1,141,696 of 1,427,520 B on an attention core (its circular buffers 729,792 B).
 sparse_mla's own board tests after the additive changes: 17 passed (mk8a_sm_board).
+
+P2 after the board reset (the merge chain with one producer per buffer; tests/test_p2.py):
+- ONE chip with host-written partners (rung solo_x4, mk8a_p2_solo_x4): all of X4 without the fabric: 7 column and 3
+  row partials per user merged in arrival order, 7 column ops through the two staging slots with the served word,
+  the row op: ctx against the merge of the device partial, the 10 partners and the sink pcc 0.99998; the last column
+  op's payload equal to the chip's partials; F bit-equal; two steps. Stage times there (us after the kernels start,
+  mk8a_p2_solo_x4_timing): own partial 32.3, column partials delivered 39.2, row partials 43.9, ctx written 48.7 (the
+  7 + 3 + 1 merges, the row hand-over and the ctx writes take 16.4 together), post units released 55.0, o_proj
+  partial 66.6, F 70.5.
+- the ladder, every rung at its first run, parse-only of the same chips before each and the one-chip P2 after each
+  (mk8a_p2_parse_<rung>, mk8a_p2_<rung>, mk8a_p2_health_<rung>): pair_col, pair_row, col4, square, col8, 32 chips.
+  On 32 chips: ctx against the merge of the device partials of the 32 chips and the sink pcc >= 0.99990 (ten merges,
+  each packed to BF16), post partial against exact arithmetic on the stored weights pcc 0.99999, gain 0.9995 to
+  1.0004, F bit-equal to the two-stage sum of the 32 partials, all words at rest, two steps.
+
+The half with checkpoint weights, layers 0 to 5, on 32 chips (tests/test_layer.py; P1 then P2; 8 users = the golden
+prompt read up to positions 120..127, the reference's rows packed by the prefill stack's ops, 0 to 4 rows per chip
+and user; logs mk8a_layer_acc_rec ("recommended" projections) and mk8a_layer_acc_lofi (custom_mm)):
+| | recommended | custom_mm (LoFi) |
+|---|---|---|
+| x against the golden attn_in | pcc 0.999994 to 0.999996 | the same |
+| absorbed queries against the reference, per chip | pcc >= 0.99997, gain 0.9995 to 1.0005 | pcc >= 0.99990, gain 0.973 to 0.984 |
+| ctx (64 heads, merged over 32 chips and the sink) against the reference on the stored rows | pcc 0.99876 to 0.99998, gain 1.019 to 1.025 | pcc 0.99818 to 0.99998, gain 1.019 to 1.023 |
+| F against the reference on the stored rows | pcc 0.99891 to 0.99994, gain 1.021 to 1.023 | pcc 0.99834 to 0.99981, gain 0.988 to 1.001 |
+| F against the golden attn_out (HF) | pcc 0.99882 to 0.99993, gain 0.969 to 0.980 | pcc 0.99820 to 0.99979, gain 0.946 to 0.957 |
+| F against exact arithmetic on the stored weights for the device's ctx and gate | pcc 0.99998 to 0.999995, gain 1.0003 to 1.0006 | pcc 0.99977 to 0.99995, gain 0.974 |
+| F against the two-stage sum of the 32 device partials | bit-equal | bit-equal |
+Reading: the projections at "recommended" add nothing measurable (queries and the post stage are at gain 1.000);
+what is left is the attention itself. Two things are not explained here: ctx comes out 2 % LARGER than the
+reference computes from the same stored rows, on every layer (sparse_mla's flash-attention LLKs run their two
+matmuls at LoFi; not investigated), and the reference on the stored rows is itself about 4 % below the reference on
+the unquantised latents and HF (derived from the two gains of F, not measured directly), although the rows agree at
+pcc 0.99990 to 0.999997: the FP8 pack's rounding, or the softmax's sensitivity with the sink. Against HF the half is
+2 to 3 % low at "recommended". The ttnn form's recorded |gain - 1| of attn_out is 0.008 to 0.019
+(tests/test_decoder_layer.py). The stored rows and the selection are the
+host's in this test (the append kernel is not built; the selection is every cached position).
 
 ## 13. Cost per additional row, and what limits rows per pass (E, from the pieces' numbers)
 | stage | 8 rows (E / piece) | per additional row | what holds 8 |

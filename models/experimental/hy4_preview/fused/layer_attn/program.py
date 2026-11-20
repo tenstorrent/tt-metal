@@ -24,7 +24,11 @@ cores, the L1 arena and the wait graph; this builds it). Two programs under one 
          every chip, post group     fused/projections post units: value side of kv_b, gate, o_proj partial
          X5                         the transport's reduce to the root; F lands on the root's site cores
 
-State (2026-11-19): P1 runs on 32 chips on the board (tests/test_p1.py has the numbers); P2 is mock-compiled.
+State (2026-11-20): both programs run on all 32 chips on the board, every multi-chip rung after a parse-only run of
+its senders (tests/test_p1.py, test_p2.py), and together with checkpoint weights of layers 0 to 5 (tests/
+test_layer.py): F against HF's attn_out PCC 0.9988 to 0.9999. PLAN.md section 12 has the numbers and the logs.
+Not built: the latent append on the owner chips (the host writes the new token's row), the full-indexer layer (scan,
+X2, cut: the selection table comes from the host), the post-mix of this half's F (the next program's leading pass).
 
 Pieces, used through their interfaces:
   fused/projections  one ProjProgram per group for the whole mesh (cores=, hub=, rect=, hub_buffers=, weights=): its

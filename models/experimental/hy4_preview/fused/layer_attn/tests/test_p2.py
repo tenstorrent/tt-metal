@@ -65,6 +65,7 @@ class Case2:
         ref, _, _ = random_reference(seed, False)
         self.lw = L.layer_weights(ref.weights(), None)
         self.virtual = kw.get("virtual")
+        keep_out = kw.pop("keep_out", True)  # the attention cores also write their partials to the out tensor
         self.a = a = A.AttnLayer(mesh_device, chips=chips, fidelity=FID, **kw)
         a.set_site([site_params(1)], 0, hy4_tensors(["model.layers.1.input_layernorm.weight"])[0])
         a.set_weights(self.lw)
@@ -81,7 +82,7 @@ class Case2:
         self.gates = {
             c: torch.sigmoid(torch.randn(L.ROWS, L.HEADS_PER_CHIP * L.V, generator=g)).to(torch.bfloat16).float() for c in ALL
         }
-        a.set_cache(cfg, self.kv, self.sel, 0, keep_out=True)
+        a.set_cache(cfg, self.kv, self.sel, 0, keep_out=keep_out)
         a.set_sink(self.sink)
         self.rows = None
         self._shares = {}

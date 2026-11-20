@@ -24,8 +24,9 @@ layer, both programs' words at rest (every number is logged; lines start with HY
              golden's attn_out (HF), and against exact arithmetic on the stored projection weights for the device's
              own ctx and gate (what the post group and the reduce add)
 latency: P1 and P2 as ONE trace, 20 replays and one synchronize, 8 rows; random projection weights and rows; every
-user has about 64 selected rows on every chip (2048 picks spread evenly over 32 chips), ids spread over the chip's
-slab; stage times from the cores' stamps.
+user's 2048 picks are spread at random over the 32 chips (about 64 rows per chip and user), ids spread over a slab of
+1024 rows per user and chip; stage times from the cores' stamps. On a shared-indexer layer the context length enters
+only through which rows are read, so this is the program of the AgentX contexts and of 8 x 1M alike.
 """
 
 import os
@@ -180,6 +181,7 @@ def check_layer(case, label):
         on_stored = [ref.absorbed_stages(case.x_new[u], case.tokens[u], stored[u]) for u in range(users)]
         exact = [ref.absorbed_stages(case.x_new[u], case.tokens[u], case.latents[u]) for u in range(users)]
     fp8 = min(pcc(stored[u], case.latents[u]) for u in range(users))
+    fp8_gain = [gain(case.latents[u], stored[u]) for u in range(users)]
     # queries: [chip][2 heads][8 users][576] in the device frame
     q_ref = torch.stack([frames.tail_to_device(on_stored[u]["q_lat"].float(), case.acfg.qk_rope_head_dim) for u in range(users)])  # [u, 64, 576]
     q_pcc, q_gain = [], []
@@ -209,8 +211,8 @@ def check_layer(case, label):
         f"HY4_MK8A {label} [{FID}] ctx (64 heads x 512, merged over 32 chips and the sink): vs the reference on the "
         f"stored rows pcc {pcc(ctx_stored, ctx_dev):.6f} (per user min {min(per_user):.6f}), gain "
         f"{gain(ctx_stored, ctx_dev):.4f}, rel rms {rel_rms(ctx_stored, ctx_dev):.3e}; vs the reference on the "
-        f"unquantised latents pcc {pcc(ctx_exact, ctx_dev):.6f}; FP8 storage alone (rows) pcc {fp8:.6f}, (ctx) "
-        f"{pcc(ctx_exact, ctx_stored):.6f}; rows per chip and user {min(min(r) for r in case.per_chip_rows)} to "
+        f"unquantised latents pcc {pcc(ctx_exact, ctx_dev):.6f}; FP8 storage alone (rows) pcc {fp8:.6f} gain {min(fp8_gain):.4f} to {max(fp8_gain):.4f}, (ctx) "
+        f"{pcc(ctx_exact, ctx_stored):.6f} gain {gain(ctx_exact, ctx_stored):.4f}; rows per chip and user {min(min(r) for r in case.per_chip_rows)} to "
         f"{max(max(r) for r in case.per_chip_rows)}"
     )
     f = root["f"]
@@ -267,8 +269,22 @@ def test_latency(mesh_device):
     out = {}
     counts = [64] * 8
     for timing in (False, True):
-        case = Case2(mesh_device, counts=counts, timing=timing)
+        case = Case2(mesh_device, counts=counts, timing=timing, keep_out=False)
         a = case.a
+        # every user's 2048 picks spread at random over the 32 chips: Binomial(2048, 1 / 32) rows per chip and user
+        g = torch.Generator().manual_seed(11)
+        owner = torch.randint(0, CHIPS, (case.cfg.users, case.cfg.topk), generator=g)
+        per_chip = [[int((owner[u] == c).sum()) for u in range(case.cfg.users)] for c in range(CHIPS)]
+        tables = [
+            SL.selection_table(case.cfg, [hs.spread_ids(case.cfg, n, seed=100 * c + u) for u, n in enumerate(per_chip[c])])
+            for c in range(CHIPS)
+        ]
+        shards = [ttnn.from_torch(t[None, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT) for t in tables]
+        ttnn.deallocate(case.sel)
+        case.sel = ttnn.to_device(ttnn.from_host_shards(shards, mesh_device.shape), mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        a.set_cache(case.cfg, case.kv, case.sel, 0, keep_out=False)
+        flat = [n for row in per_chip for n in row]
+        logger.info(f"HY4_MK8A layer latency: selected rows per chip and user {min(flat)} to {max(flat)}, mean {sum(flat) / len(flat):.1f}")
         hf = golden_layer(1)
         a.set_streams(hf["streams_in"][slice(0, 8)].float())
         from models.experimental.hy4_preview.fused.projections.tests.harness import tables
