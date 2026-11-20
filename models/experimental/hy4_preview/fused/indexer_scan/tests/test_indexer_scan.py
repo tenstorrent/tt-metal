@@ -871,3 +871,41 @@ def test_agentx_latency(mesh_device, monkeypatch):
     if table:
         previous = json.loads(RESULTS.read_text()) if RESULTS.is_file() else []
         RESULTS.write_text(json.dumps(previous + table, indent=1))
+
+
+@one_chip
+@pytest.mark.parametrize("case", ["u8-r4096-random-ragged", "u8-r32768-random-agentx", "u1-r32768-checkpoint-full"])
+@board_only
+def test_query_rows(mesh_device, case):
+    """ScanConfig(query_rows=True): the query's tiles as [32 heads x 32 dims], transposed by the unpacker
+    (scan_compute.cpp under HY4_SCAN_QT_ROWS; what a query assembled on the chips from per-head pieces is,
+    layer_attn/PLAN.md section 21). The same inputs through both forms in one process: the score tiles (mode
+    "scores": every BF16 score of the visible rows) and the chip's top-2048 (mode "tree": the fused words, score and
+    stamp) must be bit-equal."""
+    users, rows, kind, ctx_kind = CASES[case]
+    keys, q, w = (random_case if kind == "random" else checkpoint_case)(users, rows, seed=len(case) + rows)
+    contexts = contexts_for(users, rows, ctx_kind)
+    keys_tensor = isc.keys_to_device(mesh_device, keys)
+    visible = torch.stack(
+        [torch.arange(rows) < isc.visible_rows(c, CHIP, NUM_CHIPS, CHIP_BLOCK, rows) for c in contexts]
+    )
+    qt, s = isc.device_query(q, w)
+    got = {}
+    for query_rows in (False, True):
+        for mode in ("scores", "tree"):
+            scan = build(mesh_device, users, rows, mode, keys_tensor, query_rows=query_rows)
+            scan.set_query(qt, s)
+            scan.set_contexts(contexts, torch.zeros(users))
+            scan()
+            ttnn.synchronize_device(mesh_device)
+            got[(query_rows, mode)] = scan.read_scores() if mode == "scores" else scan.read()
+    a, b = got[(False, "scores")], got[(True, "scores")]
+    differ = int((a.bfloat16().view(torch.int16) != b.bfloat16().view(torch.int16))[visible].sum())
+    words = int((got[(False, "tree")]["word"] != got[(True, "tree")]["word"]).sum())
+    valid = int(got[(False, "tree")]["valid"].sum())
+    logger.info(
+        f"HY4_SCAN {case} query as rows against query as columns: {differ} of {int(visible.sum())} visible scores "
+        f"differ in their BF16 bits (largest difference {float((a - b)[visible].abs().max()) if int(visible.sum()) else 0.0:.3e}); "
+        f"{words} of {got[(False, 'tree')]['word'].numel()} words of the top-2048 differ ({valid} valid picks)"
+    )
+    assert differ == 0 and words == 0, (case, differ, words)

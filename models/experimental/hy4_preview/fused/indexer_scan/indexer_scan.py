@@ -134,6 +134,10 @@ class ScanConfig:
     # earlier row heuristic.
     placement: str = "grid"
     selectors: str = "l1"  # head-sum selector tiles: "l1" resident, rewritten in place | "dram": read from a tensor
+    # the query's 4 tiles as [32 heads x 32 dims] (a head a row), transposed by the unpacker, instead of
+    # [32 dims x 32 heads]: what a query assembled on the chips from per-head pieces is (layer_attn/PLAN.md section
+    # 21). Default (None): off, unless HY4_SCAN_QT_ROWS=1 (tests: every case of the piece in this form).
+    query_rows: bool | None = None
     # measurement only (results are garbage): 1 = no key reads from DRAM, 2 = no scoring arithmetic, 4 = every
     # kernel returns at once (the program's launch floor), 8 = with 4: the program carries no semaphores
     ablate: int = 0
@@ -141,6 +145,8 @@ class ScanConfig:
     def __post_init__(self):
         assert self.mode in ("scores", "local", "tree"), self.mode
         assert self.selectors in ("dram", "l1"), self.selectors
+        if self.query_rows is None:
+            self.query_rows = os.environ.get("HY4_SCAN_QT_ROWS") == "1"
         assert 1 <= self.users <= 8
         assert self.stripe_rows % (TILE * BANKS) == 0, "every slot must start on DRAM bank 0"
         assert self.num_chips & (self.num_chips - 1) == 0 and self.chip_block & (self.chip_block - 1) == 0
@@ -344,8 +350,8 @@ class Scan:
         U = cfg.users
         dram = ttnn.DRAM_MEMORY_CONFIG
         self.qt = ttnn.from_torch(
-            torch.zeros(U, 1, KEY_DIM, HEADS), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device,
-            memory_config=dram,
+            torch.zeros((U, 1, HEADS, KEY_DIM) if cfg.query_rows else (U, 1, KEY_DIM, HEADS)), dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT, device=mesh_device, memory_config=dram,
         )
         self.sel = ttnn.from_torch(
             torch.zeros(U, HEADS, TILE, TILE), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device,
@@ -399,7 +405,10 @@ class Scan:
         """qt [U, 128, 32], s [U, 32] from device_query. Rewrites the device tensors in place (a trace follows)."""
         U = self.cfg.users
         assert tuple(qt.shape) == (U, KEY_DIM, HEADS) and tuple(s.shape) == (U, HEADS)
-        self._write(self.qt, qt.reshape(U, 1, KEY_DIM, HEADS).float(), ttnn.bfloat16, ttnn.TILE_LAYOUT)
+        if self.cfg.query_rows:  # (tile t: the heads' dims 32 t .., a head a row)
+            self._write(self.qt, qt.transpose(1, 2).reshape(U, 1, HEADS, KEY_DIM).float().contiguous(), ttnn.bfloat16, ttnn.TILE_LAYOUT)
+        else:
+            self._write(self.qt, qt.reshape(U, 1, KEY_DIM, HEADS).float(), ttnn.bfloat16, ttnn.TILE_LAYOUT)
         bits = s.bfloat16().view(torch.int16).to(torch.int32) & 0xFFFF
         packed = bits[:, 0::2] | (bits[:, 1::2] << 16)
         self._step[:U, 16:32] = torch.where(packed >= 1 << 31, packed - (1 << 32), packed).to(torch.int32)
@@ -536,6 +545,7 @@ class Scan:
                 core_ranges=cores,
                 compile_time_args=[cfg.blocks_per_pass, scores_only, cfg.score_tiles, cfg.ablate],
                 runtime_args=compute_rt,
+                defines=[("HY4_SCAN_QT_ROWS", "1")] if cfg.query_rows else [],
                 config=compute_config,
                 compiler_include_paths=[str(KERNEL_DIR)],
             ),
