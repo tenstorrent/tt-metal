@@ -721,7 +721,7 @@ merge's user cores (they hold the survivor: no second DRAM read, no program laun
 kernels of P2 started by P1's index-query landing instead of the host's query, and the selection kept on the chip
 for the shared layers that follow.
 
-## 16. For the 78-layer step (fused/model/PLAN.md section 11, items 2 and 9; mock 2026-11-20, board proof pending)
+## 16. For the 78-layer step (fused/model/PLAN.md section 11, items 2 and 9; board-proven 2026-11-20)
 - `AttnLayer(sink_args=True)`: the sink peer is no L1 tensor per layer but 8 runtime arguments of the merge cores'
   data-movement kernel (the max values of the chip's head group as BF16 bits, arguments 20 to 27 of
   attn_merge_dm.cpp); the kernel builds the peer (max, sum = 1, O = 0) in a program buffer of 17 tiles at its start,
@@ -735,3 +735,10 @@ for the shared layers that follow.
   `set_sink(sink, new=True)` gives the tensor form a tensor of its own, `release_set(layer)` frees a set.
   Every method keeps its old call form. `tests/test_p2.py::test_sets` runs two sets (other weights, another sink)
   on one AttnLayer in the order A, B, A, each against its own golden, in both sink forms.
+Board proof (each a job of its own, the default-form P2 solo between rungs; logs mk8a_sets_*, mk8a_sinkargs_*):
+P2 solo in the default form; test_sets in both sink forms (A, B, A again: every run against its own golden, ctx
+gain 0.9979, F bit-equal); with the argument form P2 solo, solo_x4 (ctx gain 0.9943 over 11 merges, as the tensor
+form), pair_col (0.9966), 32 chips two steps (0.9972, F bit-equal), the collective test after it, and E's latency
+rung: 389.2 us for the whole full-indexer half and 273.5 for P1 + P2 alone, against 389.4 and 272.9 with the tensor
+form: the peer built by the kernel costs nothing measurable. The default stays the tensor form until the model
+piece's owner switches.
