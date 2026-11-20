@@ -66,7 +66,7 @@ All times PST. Continues #714 (tt-project/t714/NOTES.md).
 - Still open at the end: remove the staged files on blx06 with the undo commands of machine changes #5633 and
   #5635, then close both (they end by themselves on 2026-11-27).
 
-## 10:30 PST (#722, finishes #716): compare fixed, verdict PASS
+## 10:19 PST (#722, finishes #716): compare fixed, verdict PASS
 - Job 882 (key ab2) completed, exit 0, 48 scored clips, 32 chips after, tree restored. The compare had crashed
   on its host line: summary.json's `cpus_allowed` is a count, and compare716.py took its `len()`. Fixed that
   one line and reran on the fetched copy /home/smarton/fasth3/data/t701/out_t716_ab2 (blx04).
@@ -81,8 +81,8 @@ All times PST. Continues #714 (tt-project/t714/NOTES.md).
 - Commit 2aa2c934a83 is ready to land; the review lands it (no `ttp push` here).
 - Checked beside the script: all 100 hash fields are 64-hex; a0, a1, a2, b2 each match out_base in both modes
   (video and audio); the blx04 copy equals blx06's (same sha256 over the 50 gen files and summary.json, C
-  locale order); at 10:27 PST blx06's t701 tree was still restored and broker job 882 read completed, exit 0.
+  locale order); at 10:20 PST blx06's t701 tree was still restored and broker job 882 read completed, exit 0.
 - `ttp checks` passed on 2aa2c934a839 (4 checks, run 2787).
-- Still open (10:23 PST): blx06 stopped answering ssh right after that read (10:28 PST "Connection refused", then
+- Still open (10:23 PST): blx06 stopped answering ssh right after that read (10:20 PST "Connection refused", 10:22 PST
   "No route to host"), so the staged files are still there. When it is back, run the undo commands of machine
   changes #5633 and #5635 (both only remove our own files) and close both; they end by themselves 2026-11-27.
