@@ -165,6 +165,8 @@ class LayerWeights:
     key: torch.Tensor | None = None  # [6144, 128]  (rope 64 interleaved | pass 64), before the LayerNorm
     head_w: torch.Tensor | None = None  # [6144, 32], both scales folded
     idx_q: torch.Tensor | None = None  # [2048, 32 * 128] per head (rope | pass)
+    key_norm_w: torch.Tensor | None = None  # [128] the key LayerNorm's weight, in the key's column order
+    key_norm_b: torch.Tensor | None = None  # [128] its bias (both applied where the key row is finished)
 
     @property
     def full(self):
@@ -203,6 +205,7 @@ def layer_weights(attention: dict, gamma_in=None, indexer: dict | None = None, c
         out.key = (iw["wk.weight"] * g).t().contiguous()
         out.head_w = (iw["weights_proj.weight"] * g * idx_cfg.weight_scale).t().contiguous()
         out.idx_q = (iw["wq_b.weight"] * gq).t().contiguous()
+        out.key_norm_w, out.key_norm_b = iw["k_norm.weight"].contiguous(), iw["k_norm.bias"].contiguous()
     return out
 
 

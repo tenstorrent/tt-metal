@@ -77,12 +77,18 @@ def stored_share(layer, share):
 class Case:
     """A layer with checkpoint site parameters of ``layer`` and random projection weights."""
 
-    def __init__(self, mesh_device, layer=1, chips=None, seed=0, **kw):
+    def __init__(self, mesh_device, layer=1, chips=None, seed=0, full=False, **kw):
         self.layer = layer
         self.site = site_params(layer)
         (self.gamma,) = hy4_tensors([f"model.layers.{layer}.input_layernorm.weight"])
-        ref, _, _ = random_reference(seed, False)
-        self.lw = L.layer_weights(ref.weights(), None)
+        ref, _, indexer = random_reference(seed, full)
+        if full:  # a full-indexer layer: its indexer, with a key LayerNorm that is not the identity
+            g = torch.Generator().manual_seed(seed + 100)
+            with torch.no_grad():
+                indexer.k_norm_weight.copy_(1.0 + 0.25 * torch.randn(indexer.k_norm_weight.shape, generator=g))
+                indexer.k_norm_bias.copy_(0.3 * torch.randn(indexer.k_norm_bias.shape, generator=g))
+            kw = dict(kw, full=True)
+        self.lw = L.layer_weights(ref.weights(), None, indexer.weights() if full else None)
         if os.environ.get("HY4_ATTN_SHARED") == "1":
             # the 8-row programs on the 16-row layout (PLAN.md 19.11): a 16-row layer holds the arena, the words and
             # the site; the layer under test is its second program set

@@ -134,6 +134,21 @@ AP_TILES = L.LATENT // L.TILE  # 18 pool tiles: 16 of k_pass, 2 of k_rope
 (AP_RAW, AP_W, AP_CS, AP_MEAN, AP_ONE, AP_SQ, AP_STAT, AP_INV, AP_TMP, AP_LAT, AP_KEEP, AP_ROPE, AP_TILE, AP_ABS,
  AP_SCALE, AP_INVS, AP_E4M3, AP_ROWS, AP_POS, AP_FRAMES) = range(20)
 KV_STORE_KERNELS = Path(__file__).parent.parent / "kv_store" / "kernels"
+# the index-key append of a full-indexer layer (PLAN.md section 20): a core of its own beside the append core (its
+# kernels run beside the latent row's, not behind them), its arena ranges (the 4 key tiles' landing; kept for tests:
+# the BF16 keys before the Hadamard basis, 4 small tiles, and behind them the 4 packed BFP8 tiles) and its buffers
+KEY = (11, 1)
+A_KEY_RAW, A_KEY_KEEP = 16_384, 20_480
+# (attn_key_write.cpp's keep area: the keys before the Hadamard basis | the packed tiles | 16 words | the blocks as
+# read, 8 slots | the blocks as DRAM holds them after the pass, 8 slots)
+K_ROT, K_PACKED, K_INFO, K_BEFORE, K_AFTER = 0, 2048, 6400, 6464, 6464 + 8 * 4352
+# the key core's status word (W_ASTATUS) when two token rows of a pass were given the same stripe row of one block
+# (attn_key_write.cpp): this code | u | v << 8. The pass completes; token row v's key is the one stored.
+ST_KEY_SAME_ROW = 0xDE << 24
+KEY_TILES = L.IDX_DIM // L.TILE  # 4
+KEY_TILE_BYTES, KEY_BLOCK_BYTES = 1088, 4 * 1088  # a BFP8 tile; the 32-row block of a key store (4 tiles)
+(KY_RAW, KY_SUM, KY_WB, KY_CS, KY_H, KY_MEAN, KY_STAT, KY_CEN, KY_SQ, KY_VAR, KY_INV, KY_TMP, KY_NW, KY_K, KY_ROT,
+ KY_KEEP, KY_BFP, KY_BLOCKS, KY_POS, KY_FRAMES) = range(20)
 
 # ---- 16 token rows a pass (PLAN.md section 19): two sub-passes of 8 with a row mask ---------------------------------
 REDUCE16 = [(6, y) for y in range(8)]  # 8 reduce cores: a part of the doubled payload is what a part of 8 rows was
@@ -286,6 +301,13 @@ def _cb_roles(kernel):
     if name == "attn_append_compute.cpp":  # raw, w, cs, mean, one in; e4m3, scale, rope, keep out; the rest its own
         own = set(ct[5:10]) | {ct[12], ct[13], ct[15]}
         return own | {ct[10], ct[11], ct[14], ct[16]}, set(ct[:5]) | own
+    if name == "attn_key_dm.cpp":
+        return set(ct[:6]), set()
+    if name == "attn_key_write.cpp":
+        return set(), set(ct[:2])
+    if name == "attn_key_compute.cpp":  # raw, sum, wb, cs, h, mean in; keep, bfp out; the rest its own
+        own = set(ct[6:15])
+        return own | {ct[15], ct[16]}, set(ct[:6]) | own
     if name == "attn_lane_sum.cpp":
         return {ct[1]}, {ct[0]}
     if name in ("reduce_dm.cpp", "reduce_sum.cpp"):
@@ -400,6 +422,7 @@ class AttnLayer:
         rows=L.ROWS,
         p2_alone=False,
         host=None,
+        key_dry=False,
     ):
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
@@ -435,7 +458,9 @@ class AttnLayer:
         # the row op) goes through the sender as own copies into the arena of core VIRT, counted in its words.
         self.virtual = virtual
         assert virtual is None or (chips is not None and len(chips) == 1), "virtual partners: one chip"
-        assert not full, "the full-indexer layer is not built yet"
+        # full: a full-indexer layer. Built so far (PLAN.md section 20): the pre group with the layer's index units
+        # and, with ``append``, the index KEY of the step's own position written into the key store by P1 (set_keys).
+        # Not built: the index query's way to the scan (section 21): the selection is the caller's.
         self.mesh = mesh_device
         self.topo = tp.Topology(tuple(mesh_device.shape), root, chips)
         self.full, self.timing, self.wait_limit, self.fmt = full, timing, int(wait_limit), fmt
@@ -524,6 +549,19 @@ class AttnLayer:
             self.cs = dram((1, 1, 32, 4 * L.TILE), ttnn.bfloat16, ttnn.TILE_LAYOUT)  # cos 0, cos 1, sin 0, sin 1
             self.positions = dram((1, 1, 1, 16), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
             self.frames = kv_device.FrameTables(mesh_device, [APPEND], rows=L.ROWS)
+        self.keys = self.key_wb = self.key_h = self.key_frames = self.key_geometry = None
+        # key_dry (bring-up): the key core reads and keeps the blocks its rows would go to and writes nothing
+        self.key_dry = key_dry
+        self.key_rank, self.key_eps = 0, 1e-5
+        if append is not None and full:
+            from models.experimental.hy4_preview.tt import frames as tt_frames
+
+            self.key_frames = kv_device.FrameTables(mesh_device, [KEY], rows=L.ROWS)
+            # the Hadamard matrix the keys are stored in (tt/frames.py: BF16 entries, as the prefill indexer loads it)
+            self.key_h = ttnn.from_torch(
+                tt_frames.hadamard(L.IDX_DIM).reshape(1, 1, L.IDX_DIM, L.IDX_DIM), dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT, device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
         self._check_cores()
         self._programs = {}
         self._shadow = None
@@ -651,6 +689,12 @@ class AttnLayer:
             if free and self.kv_norm is not None:
                 ttnn.deallocate(self.kv_norm)
             self.set_kv_norm(lw.kv_norm, AttentionConfig().norm_eps)
+            if self.full:  # the key LayerNorm's weight and bias go where the key row is finished
+                from models.experimental.hy4_preview.reference.indexer import IndexerConfig
+
+                if free and self.key_wb is not None:
+                    ttnn.deallocate(self.key_wb)
+                self.set_key_norm(lw.key_norm_w, lw.key_norm_b, IndexerConfig().norm_eps)
         ttnn.synchronize_device(self.mesh)
 
     def set_cache(self, cfg: SL.SparseMlaConfig, kv, sel, layer, keep_out=False):
@@ -801,10 +845,15 @@ class AttnLayer:
             self.at(lay.m_query) + (chip % 4) * QUERY_OUT, self.aword(W_QARR), routes, own=True,
         )
         xa_bits = Sender.bit(op_qa) | Sender.bit(op_stat)
-        has_pool = self.append is not None and L.pool_of(chip, self.full) is not None
-        if has_pool:  # the chip's tile column of the raw latent row, to the append core of every chip
+        # the chip's pool tile: a tile column of the raw latent row to the append core of every chip, or (full
+        # layers, chips 18..21) of the raw index key to the key core of every chip. (Chip 22's tile, the head
+        # weights, has no op yet: PLAN.md section 21.)
+        pool = L.pool_of(chip, self.full) if self.append is not None else None
+        has_pool = pool is not None and pool[0] in ("kv", "key")
+        if has_pool:
+            core, landing = (APPEND, A_AP_RAW) if pool[0] == "kv" else (KEY, A_KEY_RAW)
             op_pool = sender.op(
-                self.at(lay.xa) + 2 * ROW_TILE, ROW_TILE, ROW_TILE, APPEND, self.at(A_AP_RAW) + chip * ROW_TILE,
+                self.at(lay.xa) + 2 * ROW_TILE, ROW_TILE, ROW_TILE, core, self.at(landing) + pool[1] * ROW_TILE,
                 self.aword(W_POOL), routes, own=True,
             )
             xa_bits |= Sender.bit(op_pool)
@@ -867,6 +916,20 @@ class AttnLayer:
                 ("attn_append_compute.cpp", "cos / sin", 4, 4),
                 ("attn_append_compute.cpp", "the two reduce scalers", 2, 2),
             ]
+            if self.full:
+                k, c, a_io = self._key_chip(coord)
+                desc.kernels = list(desc.kernels) + k
+                desc.cbs = list(desc.cbs) + c
+                io += a_io
+                # (as the append's: fixed tile counts, pushed whether or not the wait for the key tiles ran out)
+                self.feeds[("p1", coord)] += [
+                    ("attn_key_compute.cpp", "key tiles (4) and the rope tiles' twins (2)", KEY_TILES + 2, KEY_TILES + 2),
+                    ("attn_key_compute.cpp", "key tiles for the mean", KEY_TILES, KEY_TILES),
+                    ("attn_key_compute.cpp", "LayerNorm weight | bias", 12, 12),
+                    ("attn_key_compute.cpp", "cos / sin", 4, 4),
+                    ("attn_key_compute.cpp", "Hadamard matrix", 16, 16),
+                    ("attn_key_compute.cpp", "the reduce scaler", 1, 1),
+                ]
         if root:
             s_io, s_desc = self.site.program(
                 self.streams, f=self.f if post else None, params=SiteRef(self.table, self.site_index), y=self.y,
@@ -917,7 +980,7 @@ class AttnLayer:
         ]
         frames = ttnn.cb_descriptor_from_sharded_tensor(AP_FRAMES, ttnn.get_device_tensors(self.frames.tensor)[chip])
         cbs.append(frames)
-        n_pool = sum(1 for c in topo.chips if L.pool_of(topo.chip(c), self.full) is not None)
+        n_pool = sum(1 for c in topo.chips if (L.pool_of(topo.chip(c), self.full) or ("", 0))[0] == "kv")
         dev = lambda tensor: ttnn.get_device_tensors(tensor)[chip].buffer_address()
         feed = ttnn.RuntimeArgs()
         feed[x][y] = [n_pool, self.at(A_AP_RAW), dev(self.kv_norm), dev(self.cs)]
@@ -956,6 +1019,70 @@ class AttnLayer:
             ),
         ]
         return kernels, cbs, [self.kv_norm, self.cs, self.positions, self.kv, self.frames.tensor]
+
+    def _key_chip(self, coord):
+        """(kernels, circular buffers, io tensors) of the index-key append on the chip's key core (PLAN.md 20)."""
+        assert self.key_wb is not None and self.keys is not None, "set_weights (a full layer's) and set_keys first"
+        topo = self.topo
+        chip = topo.chip(coord)
+        cores = tp.core_set([KEY])
+        x, y = KEY
+        bf16, f32 = 2 * L.TILE * L.TILE, 4 * L.TILE * L.TILE
+        cb = lambda index, dtype, page, pages: ttnn.CBDescriptor(
+            total_size=page * pages, core_ranges=cores,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page)],
+        )
+        all_tiles = KEY_TILES + 2  # the key's 4 tiles and the twins of its 2 rope tiles
+        cbs = [
+            cb(KY_RAW, ttnn.bfloat16, bf16, all_tiles), cb(KY_SUM, ttnn.bfloat16, bf16, KEY_TILES),
+            cb(KY_WB, ttnn.bfloat16, bf16, 2 * all_tiles), cb(KY_CS, ttnn.bfloat16, bf16, 4),
+            cb(KY_H, ttnn.bfloat16, bf16, KEY_TILES * KEY_TILES), cb(KY_MEAN, ttnn.bfloat16, bf16, 1),
+            cb(KY_STAT, ttnn.float32, f32, 1), cb(KY_CEN, ttnn.float32, f32, all_tiles),
+            cb(KY_SQ, ttnn.float32, f32, KEY_TILES), cb(KY_VAR, ttnn.float32, f32, 1), cb(KY_INV, ttnn.float32, f32, 1),
+            cb(KY_TMP, ttnn.float32, f32, all_tiles), cb(KY_NW, ttnn.float32, f32, all_tiles),
+            cb(KY_K, ttnn.bfloat16, bf16, all_tiles), cb(KY_ROT, ttnn.bfloat16, bf16, KEY_TILES),
+            cb(KY_KEEP, ttnn.bfloat16, bf16, KEY_TILES), cb(KY_BFP, ttnn.bfloat8_b, KEY_TILE_BYTES, KEY_TILES),
+            cb(KY_BLOCKS, ttnn.uint32, KEY_BLOCK_BYTES, L.ROWS), cb(KY_POS, ttnn.uint32, 64, 1),
+        ]
+        cbs.append(ttnn.cb_descriptor_from_sharded_tensor(KY_FRAMES, ttnn.get_device_tensors(self.key_frames.tensor)[chip]))
+        n_key = sum(1 for c in topo.chips if (L.pool_of(topo.chip(c), True) or ("", 0))[0] == "key")
+        dev = lambda tensor: ttnn.get_device_tensors(tensor)[chip].buffer_address()
+        feed = ttnn.RuntimeArgs()
+        feed[x][y] = [n_key, self.at(A_KEY_RAW), dev(self.key_wb), dev(self.cs), dev(self.key_h)]
+        write = ttnn.RuntimeArgs()
+        write[x][y] = [
+            chip, dev(self.positions), dev(self.keys), self.key_geometry.slot_bytes(self.key_rank),
+            self.at(A_KEY_KEEP) if self.append_keep else 0,
+        ]
+        eps = int.from_bytes(np.float32(self.key_eps).tobytes(), "little")
+        kernels = [
+            self._dm(
+                "attn_key_dm.cpp", cores, feed, ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_0,
+                ct=[KY_RAW, KY_SUM, KY_WB, KY_CS, KY_H, KY_MEAN],
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=str(KERNEL_DIR / "attn_key_write.cpp"),
+                core_ranges=cores,
+                compile_time_args=[KY_BFP, KY_KEEP, KY_BLOCKS, KY_POS, KY_FRAMES],
+                runtime_args=write,
+                defines=self.defines + ([("HY4A_KEY_DRY", "1")] if self.key_dry else []),
+                config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1),
+                compiler_include_paths=self.include_paths + [str(KV_STORE_KERNELS)],
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=str(KERNEL_DIR / "attn_key_compute.cpp"),
+                core_ranges=cores,
+                compile_time_args=[
+                    KY_RAW, KY_SUM, KY_WB, KY_CS, KY_H, KY_MEAN, KY_STAT, KY_CEN, KY_SQ, KY_VAR, KY_INV, KY_TMP, KY_NW,
+                    KY_K, KY_ROT, KY_KEEP, KY_BFP, eps,
+                ],
+                config=ttnn.ComputeConfigDescriptor(
+                    math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+                ),
+                compiler_include_paths=self.include_paths,
+            ),
+        ]
+        return kernels, cbs, [self.key_wb, self.key_h, self.cs, self.positions, self.keys, self.key_frames.tensor]
 
     def read_parsed(self, coord, n):
         """The first ``n`` words of a chip's sender parse page."""
@@ -1289,11 +1416,89 @@ class AttnLayer:
             tables = [g.identity_table(u) for u in range(L.ROWS)]
         self.frames.write([v for t in tables for v in t])
 
+    # ------------------------------------------------------------------------------------------ the index-key append
+    def set_key_norm(self, weight, bias, eps=1e-5):
+        """The layer's key LayerNorm weight and bias [128] in the key's column order (tt/frames.py indexer_weights:
+        [rope 64, interleaved | pass 64]) and eps, as a DRAM tensor of 12 tiles, every row the same: weight | bias,
+        6 tiles each: the key's 4, then those of the rope tiles' twins (the key core normalises the rope tiles a
+        second time with the members of every pair exchanged; twin column j takes sign(j) w[j ^ 1] and
+        sign(j) b[j ^ 1], sign = -1 on even columns, so the normalised twin is (-k[2 i + 1], k[2 i]), the second
+        operand of the rotation)."""
+        assert self.append is not None and self.full and tuple(weight.shape) == tuple(bias.shape) == (L.IDX_DIM,)
+        swap = torch.arange(L.ROPE) ^ 1
+        sign = torch.where(torch.arange(L.ROPE) % 2 == 0, -1.0, 1.0)
+        twin = lambda v: v.float()[: L.ROPE][swap] * sign
+        row = torch.cat((weight.float(), twin(weight), bias.float(), twin(bias)))
+        tiles = row.reshape(1, 1, 1, -1).expand(1, 1, 32, row.numel()).contiguous()
+        self.key_wb = ttnn.from_torch(
+            tiles, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        self.key_eps = float(eps)
+        self._programs = {k: v for k, v in self._programs.items() if k[0] != "p1"}
+
+    def set_keys(self, keys, rank, layers, geometry=None, tables=None):
+        """The index-key store (the prefill stack's tensor or indexer_scan.keys_to_device's: per chip
+        [slots, 1, stripe rows, 128] BFP8 tiles, a 32-row block of 4 tiles per DRAM bank in turn), this layer's
+        ``rank`` among the store's ``layers`` layer slots a user, and the frame tables of the 8 token rows (default:
+        the identity tables of the slot-major store, slot = user * layers + rank; ``geometry``: fused/kv_store's,
+        default slot-major)."""
+        assert self.full and self.append is not None, "the key append is P1's on a full layer with append="
+        rows = keys.shape[2]
+        assert rows % kv_frames.FRAME_ROWS == 0, "the frame table addresses frames of 256 stripe rows"
+        kind = kv_frames.Kind("index", int(layers), L.IDX_DIM, KEY_BLOCK_BYTES, 0)
+        self.key_geometry = kv_frames.Geometry.contiguous(kind, rows // kv_frames.FRAME_ROWS) if geometry is None else geometry
+        self.keys, self.key_rank = keys, int(rank)
+        assert 0 <= self.key_rank < self.key_geometry.kind.layers
+        self.set_key_frames(tables)
+        self._programs = {k: v for k, v in self._programs.items() if k[0] != "p1"}
+
+    def set_key_frames(self, tables=None):
+        if tables is None:
+            tables = [self.key_geometry.identity_table(u) for u in range(L.ROWS)]
+        self.key_frames.write([v for t in tables for v in t])
+
+    def key_prefill(self, coord, tile):
+        """What an ABSENT chip ``coord`` (one of chips 18..21 of a full layer) would have landed with Xa's pool op,
+        as arena updates for every chip that takes part: its tile of the raw key [8, 32] (BF16 values)."""
+        pool = L.pool_of(self.topo.chip(coord), True)
+        assert pool is not None and pool[0] == "key"
+        item = (A_KEY_RAW + pool[1] * ROW_TILE, bf16_bytes(L.to_row_tiles(tile)))
+        return {(c, KEY): [item] for c in self.topo.chips}
+
+    def read_key(self, coord, image=None):
+        """ "raw": the key tiles as they landed, [8, 128] (wk(x) in the device's column order); "rot": the keys the
+        key core finished before the Hadamard basis, BF16 [8, 128] (LayerNorm, rotation: what its matmul saw);
+        "packed": the 4 BFP8 tiles it packed, bytes [4352] (the token rows are tile rows 0..7); "where": per token
+        row the block it was written to on this chip as (DRAM bank, byte offset in the bank) or None; "groups": the
+        blocks of the pass, each {"where", "rows": its token rows, "before": the block's bytes as the writer read
+        them, "after": as DRAM holds them after the pass (read again by the writer after its writes drained)}.
+        (append_keep)"""
+        image = self.read_arena(coord) if image is None else image
+        tiles = lambda off: L.from_row_tiles(bytes_bf16(self.arena_bytes(image, KEY, off, KEY_TILES * ROW_TILE), (KEY_TILES, ROW_TILE // 2)))
+        raw = lambda off, n: np.frombuffer(self.arena_bytes(image, KEY, A_KEY_KEEP + off, n), dtype=np.uint8).copy()
+        info = raw(K_INFO, 64).view(np.uint32)
+        where = [None if int(w) == 0xFFFFFFFF else (int(w) & 15, int(w) & ~15) for w in info[1 : 1 + L.ROWS]]
+        groups = []
+        for u, w in enumerate(where):  # (attn_key_rows.hpp group_rows: a group per distinct block, in token-row order)
+            if w is None:
+                continue
+            for g in groups:
+                if g["where"] == w:
+                    g["rows"].append(u)
+                    break
+            else:
+                n = len(groups)
+                groups.append({"where": w, "rows": [u], "before": raw(K_BEFORE + n * KEY_BLOCK_BYTES, KEY_BLOCK_BYTES),
+                               "after": raw(K_AFTER + n * KEY_BLOCK_BYTES, KEY_BLOCK_BYTES)})
+        assert int(info[0]) == len(groups), (int(info[0]), len(groups))
+        return {"raw": tiles(A_KEY_RAW), "rot": tiles(A_KEY_KEEP + K_ROT), "packed": raw(K_PACKED, KEY_BLOCK_BYTES),
+                "where": where, "groups": groups}
+
     def pool_prefill(self, coord, tile):
         """What an ABSENT chip ``coord`` (one of chips 0..17) would have landed with Xa's pool op, as arena updates
         for every chip that takes part: its pool tile [8, 32] (BF16 values)."""
         chip = self.topo.chip(coord)
-        assert L.pool_of(chip, self.full) is not None
+        assert (L.pool_of(chip, self.full) or ("", 0))[0] == "kv"
         item = (A_AP_RAW + chip * ROW_TILE, bf16_bytes(L.to_row_tiles(tile)))
         return {(c, APPEND): [item] for c in self.topo.chips}
 
@@ -1543,6 +1748,7 @@ class AttnLayer:
         ttnn.synchronize_device(self.mesh)
         tensors = [self.sink, self.parse, self.t.words, self.gamma, self.q, self.out, self.mask, self.rope]
         tensors += [self.kv_norm, self.cs, self.positions, self.frames.tensor if self.frames is not None else None]
+        tensors += [self.key_wb, self.key_h, self.key_frames.tensor if self.key_frames is not None else None]
         tensors += [self.f] if self.f is not self.site_f else []
         if self.host is None:  # (a second program set leaves its host's tensors and the streams it reads alone)
             tensors += [self.arena, self.words, self.xn, self.y, self.site_f, self.streams]
