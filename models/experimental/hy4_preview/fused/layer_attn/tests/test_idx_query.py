@@ -87,6 +87,7 @@ class QueryCase(KeyCase):
         self.scan_cfg = isc.ScanConfig(users=L.ROWS, stripe_rows=Q_ROWS, num_chips=CHIPS, chip_block=128, mode="tree", query_rows=True)
         self.scan = isc.Scan(mesh_device, self.scan_cfg, self.keys, [self.slot(u) for u in range(L.ROWS)], coords=coords)
         a.set_scan(self.scan)
+        self._scans = {}
         self.set_step(1)
 
     def set_step(self, step):
@@ -118,6 +119,12 @@ class QueryCase(KeyCase):
                 updates.setdefault(key, []).extend(items)
         if updates:
             self.a.write_arena(updates)
+
+    def run_scan(self):
+        """The scan on the current rank's slots (a descriptor per rank over the one Scan's tensors)."""
+        if self.rank not in self._scans:
+            self._scans[self.rank] = self.scan.descriptor(slots=[self.slot(u) for u in range(L.ROWS)])
+        return ttnn.generic_op(self.scan.io_tensors(), self._scans[self.rank])
 
     def chip_keys(self, coord):
         """[slots, stripe rows, 128]: a chip's key store as ttnn reads it."""
@@ -248,7 +255,7 @@ def check_scan(case, dev_q, head_w, images, before, label, rewritten=False):
     if sum(changed.values()) != (0 if rewritten else len(own)):
         failed.append(f"{sum(changed.values())} rows of the stores changed, {len(own)} wanted")
     # scan: launched with nothing from the host
-    scan()
+    case.run_scan()
     ttnn.synchronize_device(mesh)
     qt = dev_q.transpose(1, 2).contiguous()  # [token row, 128, 32]: device_query's form
     got = {c: scan.read(topo.chip(c)) for c in topo.chips}
@@ -313,7 +320,7 @@ def check_scan(case, dev_q, head_w, images, before, label, rewritten=False):
     scan.set_query(qt, head_w)
     scan.set_contexts(case.contexts)
     ttnn.synchronize_device(mesh)
-    scan()
+    case.run_scan()
     ttnn.synchronize_device(mesh)
     differ = sum(int((scan.read(topo.chip(c))["word"] != words[c]).sum()) for c in topo.chips)
     logger.info(f"HY4_MK8A {label}: the scan on the same query written by the host (Scan.set_query): {differ} survivor words differ")
@@ -405,6 +412,52 @@ def test_rung(mesh_device, rung):
         label = f"idx query {rung} step {step}"
         dev_q, head_w, images = check_query(case, streams, label)
         before = check_scan(case, dev_q, head_w, images, before, label)
+        a.reset_words()
+
+
+@galaxy
+def test_sets(mesh_device):
+    """Two full-indexer layers on ONE AttnLayer and ONE Scan (what a chain of full layers is made of): LayerSet A
+    (the case's weights, rank 1 of the key store's 2 layer slots) and LayerSet B (other projection and indexer
+    weights, rank 0), run in the order A, B, A on one chip, each P1 with the scan of its rank behind it (a scan
+    descriptor per rank over the same query, step and survivor tensors): every launch against its own layer's
+    weights and its own slot of the key store, and the other rank's slots untouched by it."""
+    hf = golden_layer(1)
+    case = QueryCase(mesh_device, chips=RUNGS["solo"])
+    a = case.a
+    weights = {"A": (case.lw, case.ref, case.indexer, Q_RANK)}
+    ref_b, _, indexer_b = random_reference(5, True)
+    weights["B"] = (L.layer_weights(ref_b.weights(), None, indexer_b.weights()), ref_b, indexer_b, 0)
+    sets = {"A": a.layer_set()}
+    a.set_weights(weights["B"][0], free=False)
+    a.set_key_rank(0)
+    sets["B"] = a.layer_set()
+    streams = hf["streams_in"][slice(0, 8)].float()
+    a.set_streams(streams)
+    if A.is_mock():
+        for name in ("A", "B"):
+            a.run_p1(layer=sets[name])
+            ttnn.experimental.prepare_generic_op(case.scan.io_tensors(), case.scan.descriptor(slots=[u * Q_LAYERS + weights[name][3] for u in range(L.ROWS)]))
+        assert sets["A"].key_wb is not sets["B"].key_wb and (sets["A"].key_rank, sets["B"].key_rank) == (Q_RANK, 0)
+        return
+    _, _, x = case.golden_x(streams)
+    before = {c: case.chip_keys(c) for c in a.topo.chips}
+    for step, name in enumerate(("A", "B", "A"), start=1):
+        case.lw, case.ref, case.indexer, case.rank = weights[name]
+        case._shares = {}
+        case.set_step(step)
+        case.prefill_absent(x.to(torch.bfloat16).float())
+        ttnn.synchronize_device(mesh_device)
+        a.run_p1(layer=sets[name])
+        ttnn.synchronize_device(mesh_device)
+        label = f"idx query sets, launch {step}: set {name} (rank {case.rank})"
+        dev_q, head_w, images = check_query(case, streams, label)
+        other = [u * Q_LAYERS + (1 - case.rank) for u in range(L.ROWS)]
+        after = check_scan(case, dev_q, head_w, images, before, label)
+        untouched = all(torch.equal(after[c][other], before[c][other]) for c in a.topo.chips)
+        logger.info(f"HY4_MK8A {label}: the other rank's slots of the key store unchanged: {untouched}")
+        assert untouched, label
+        before = after
         a.reset_words()
 
 

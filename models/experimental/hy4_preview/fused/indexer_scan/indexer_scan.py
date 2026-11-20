@@ -445,12 +445,17 @@ class Scan:
         low = (bank & -bank).bit_length() - 1
         return low, bank - (1 << low)
 
-    def append_to(self, desc, coord, semaphore_base: int = 0):
+    def append_to(self, desc, coord, semaphore_base: int = 0, slots=None, rank=None):
         """Append this piece to ``desc``, the ProgramDescriptor of chip ``coord`` (a layer program that also holds
         other pieces): 3 kernels on the 64 scan cores, their circular buffers and 2 program semaphores with ids
         ``semaphore_base`` and ``semaphore_base + 1``. The scan cores must not carry other kernels. The caller
-        passes ``io_tensors()`` to generic_op along with its own."""
+        passes ``io_tensors()`` to generic_op along with its own.
+        slots (default: the object's): the users' slots in the key cache for THIS descriptor; rank (with frame
+        tables): the layer's rank. One Scan (one query tensor, one step tensor, one survivor tensor) then serves
+        every full-indexer layer of a step, a descriptor per layer."""
         cfg, mesh = self.cfg, self.mesh_device
+        slots = self.slots if slots is None else list(slots)
+        assert len(slots) == cfg.users and max(slots) < tuple(self.keys.shape)[0], slots
         scores_only = 1 if cfg.mode == "scores" else 0
         cores = _core_set(self.cores)
         noc = {core: mesh.worker_core_from_logical_core(ttnn.CoreCoord(*core)) for core in self.cores}
@@ -500,9 +505,9 @@ class Scan:
         reader_rt, compute_rt, writer_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         pages_per_core = cfg.score_tiles if scores_only else 2
         for user in range(cfg.users):
-            slot_offset = self.slots[user] * (cfg.bank_blocks * KEY_BLOCK_BYTES)
+            slot_offset = slots[user] * (cfg.bank_blocks * KEY_BLOCK_BYTES)
             if self.geometry is not None:  # the layer's slot step; the user's part is in its frame table
-                slot_offset = self.geometry.slot_bytes(self.rank)
+                slot_offset = self.geometry.slot_bytes(self.rank if rank is None else rank)
             for bank in range(BANKS):
                 x, y = self.core_of(user, bank)
                 reader_rt[x][y] = [
@@ -555,11 +560,12 @@ class Scan:
         desc.semaphores = list(desc.semaphores) + ([] if cfg.ablate & 8 else semaphores)
         return desc
 
-    def descriptor(self):
-        """The MeshProgramDescriptor of the piece on its own: one program per chip of ``coords``."""
+    def descriptor(self, slots=None, rank=None):
+        """The MeshProgramDescriptor of the piece on its own: one program per chip of ``coords`` (slots, rank: see
+        append_to)."""
         mesh_desc = ttnn.MeshProgramDescriptor()
         for coord in self.coords:
-            desc = self.append_to(ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[]), coord)
+            desc = self.append_to(ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[]), coord, slots=slots, rank=rank)
             mesh_desc[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(*coord), ttnn.MeshCoordinate(*coord))] = desc
         return mesh_desc
 

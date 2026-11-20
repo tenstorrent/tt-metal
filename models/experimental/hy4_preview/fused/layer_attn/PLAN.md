@@ -1495,6 +1495,40 @@ query (32 heads x 128 per user, the head weight's magnitude folded in, the signs
 from a landing instead of `Scan.set_query`. The rope rows of keys and queries go through tt/frames.py
 (HY4_ROPE_PAIRING); corrected goldens are in /mnt/data/zni/hy4/golden_interleaved.
 
+### 19.14 A fixed merge order in X4: what it costs (ESTIMATE from existing stamps, 2026-11-20; nothing built)
+The question (lead; fused/model/PLAN.md 42): the traced step is not the same from replay to replay at contexts above
+the top-k, and the order of arrival enters in one place: a merge core takes the partners' partials as their arrival
+bits appear (`attn_merge_dm.cpp pull_stage`: the lowest bit SEEN) and every merge packs to BF16.
+**The change:** `pull_stage` takes the lowest bit still MISSING and waits for it (two lines behind a define; the
+bounded wait, the top-up to `count` and the status are as they are). The chain of a row is then: own partial, the
+7 column partners in mesh-row order, the 3 row partners in column order, the sink: one sequence on every replay.
+**What it costs.** A merge is 1.2 us (19.12: 7 merges in 8 us with everything landed). In arrival order a stage
+ends one merge after its last arrival; in index order it ends (partners behind the last arrival in the order + 1)
+merges after it: at most 6 merges later in the column stage (7.2 us, when the first partner in the order lands
+last), at most 2 in the row stage (2.4 us), nothing when the last to land is the last in the order. A chip's 7
+column payloads leave their senders in the same op slot (every partner serves its destination rows in ascending
+order, so the payloads FOR one chip are each partner's op of about the same index), which is why their order is a
+matter of hops and jitter, and why waiting for a given one costs merges, not transit.
+| | 8 rows (stamps of section 12) | 16 rows (19.10) |
+|---|---|---|
+| column partials merged, median / slowest chip today | 64.9 / 83.8 us | first chain as at 8 rows; second chain 135.4 (median) |
+| + fixed order, a chip with the last arrival placed at random | + 3.6 us (0 to 7.2) | the first chain the same; the second chain's partials have all landed when it starts and are already taken in index order: + 0 of its own |
+| row partials merged | + 1.2 us (0 to 2.4) on top | the same per chain |
+| P2 (ends with the slowest of 256 merge cores; the worst case of the two bounds is likely somewhere) | 124.0 -> about 130 to 134 us (E) | 202.6 -> about 209 to 212 us (E) |
+So about 5 % of P2 at 8 rows and 3 to 5 % at 16, per layer (6 to 10 us x 78 = 0.5 to 0.75 ms a pass at 8 rows), for a
+step that gives the same answer twice. Not known from the stamps: how often the last arrival really is early in
+the order (the bound assumes nothing), so the first latency run of the define is the measurement.
+**The interleaved chains (19.12, 19.13).** Yes: the scheduler form can keep a fixed order WITHIN a chain and
+interleave only BETWEEN chains, and that is deterministic per chain: each chain has its own running partial and
+buffers and DEST is empty between two merges, so a chain's result depends only on the sequence of its own merges;
+the data-movement kernel offers per chain its next partner in index order and delivers whichever chain's next one
+has landed; the control word (chain, stage) is what the merge kernel needs either way. It costs each chain the same
+bounds as above and makes the host check simpler (per chain one sequence, for every arrival order, instead of
+every interleaving of arrivals within a chain). The same holds for the coordinator's polled loop: which sub-pass's
+op is handed over first changes when a payload leaves, not what is merged with what. Order of work if determinism
+is wanted for the accuracy runs: the define at 8 rows first (one latency run, the replay test of fused/model 42
+again), then the interleave built on it.
+
 ## 20. The index-key side of the append, one row a user (PLAN ONLY, 2026-11-20; nothing built)
 What serving at 8 rows needs on the 21 full-indexer layers: a decode step's own position must be in the layer's
 key store before THAT step's scan runs (the key at position P is visible to the query at P), so the key is written
@@ -1788,6 +1822,121 @@ byte range). The scan then runs with `query_rows=True` and the unfolded multipli
    Per-layer state of the scan in a chain: unchanged from section 21 (one `Scan`, the reader's layer argument per
    descriptor); the query and multipliers are no longer per-layer tensors at all (P1 rewrites them every layer).
 
+### 21.4 The index query as built and measured (2026-11-20, 11:00 to 12:20 UTC; `AttnLayer(index_query=True)`, `set_scan`)
+21.3's design, with one change the measurement forced: the pieces are moved by the NoC on 4 idx cores, not copied
+by two RISCs on one.
+**What is built** (off by default; no existing kernel's default text changes: `attn_pre_hub.cpp` with its
+`#ifdef HY4A_PRE_IDX` groups resolved is the committed text, checked):
+- `attn_pre_hub.cpp` under HY4A_PRE_IDX: at its start one NoC read of the step's cos | sin row tiles (1,024 B) from
+  the query hub core's RoPE tensor into tiles 192, 193 of its x buffer (the idx.rope unit's aux; X1 writes x only),
+  so the index query's rope dims are rotated; at Xa's hand-over the output tiles 19..22 (the chip's index head's
+  query for the 8 token rows) go to the sender's staging at + 12 row tiles.
+- Sender: one more Xa op on every chip (2,048 B; own copy and the 4 mesh branches of Xa's other ops) to the first
+  idx core (11, 2), arena offset 32,768 + chip x 2,048, counted in its word 0; chip 22's pool op (the head weights,
+  512 B) to the same core at 98,304, counted in its word 2. Ops: 6 on the root, 5 on chips 1..22, 4 on the other 9.
+- `kernels/attn_idx_dm.cpp` on the idx cores (11, 2..5), both data-movement processors of each (RISC 0 on NoC 0,
+  RISC 1 on NoC 1; noc_audit), ONE token row per processor, no circular buffer, no compute kernel. The master
+  (RISC 0 of (11, 2)) waits (bounded) for word 0 == chips that take part and word 2 == 1, takes the counts off and
+  releases the other 7 processors by one atomic per idx core into its word 10 (1 on its own core, 2 on each other);
+  a released processor takes 1 off on its own NoC (its bound is three of the master's). Every processor reads its
+  token row's 256 pieces of 32 B (`attn_idx_rows.hpp pieces`: chip h, tile t, half f, row u -> tile t, face
+  2 (h / 16) + f, row h % 16) by `noc_async_read_one_packet` from the landing straight into the row's 4 tiles in its
+  own arena copy (the call `sm_attn_io.cpp` assembles its query pages with), and the head-weight row's 2 pieces;
+  read barrier; 4 x 2,048 B to user u's pages 4 u .. 4 u + 3 of `Scan.qt` and 64 B to bytes 64..127 of user u's
+  page of `Scan.step` (its words 16..31; words 4, 5 stay the host's); write barrier; end.
+- The scan is unchanged: `ScanConfig(query_rows=True)`, selectors "l1", the multipliers the head weights (unfolded).
+- For a chain of full layers on ONE AttnLayer and ONE Scan: `LayerSet` carries the layer's key LayerNorm tensor and
+  its rank in the key store (`key_wb`, `key_rank`; `set_key_rank`), and `Scan.descriptor(slots=, rank=)` /
+  `append_to(..., slots=, rank=)` build a descriptor per layer over the one query, step and survivor tensor.
+**The order (the lead's requirement).** A chip's scan reads `Scan.qt` and its step pages from DRAM at its start. On
+every chip the master's wait is for the 32 arrivals in a word of ITS OWN core; an arrival is the fused write +
+increment of the last packet of the source chip's op (the own chip: counted after its NoC copy is acknowledged), so
+a count follows its data; all 8 processors end only after `noc_async_write_barrier`; a program ends on a chip when
+all its kernels have, and the scan is that chip's next program. A late or missing arrival: the master's wait runs
+out (`wait_limit` polls), status word 18 of (11, 2) = 0xDF << 24 | arrivals seen (0xE0: the head weights; 0xE1 on a
+core whose processor was not released), the counts are NOT taken, all 8 processors are still released and write
+what the landing holds: the scan runs on a query that is partly the step before's (wrong ids), nothing waits for
+ever. Run deliberately on one chip (`test_missing`, `AttnLayer.idx_expect`: one arrival more awaited than can
+come): status {word 0: 1, word 18: 0xdf000001} as asserted, P1 returned, 8 of 8 rows of `Scan.qt` equal the
+assembly of the landing as it was, the key core's rows in the store, the scan after it ran and returned; after
+`reset()` the next launch clean in every check (logs `mk8a_idxq_missing`, `mk8a_idxq4_missing`).
+**The copy, measured** (`tests/test_idx_query.py test_latency`, 32 chips, traced, "recommended"; stamps on the
+data-movement side, us after x arrived on the chip, min / median / max over the chips):
+| | first form: 1 idx core, 2 RISCs copying 4 rows each (`mk8a_idxq_latency2`) | as built: 4 idx cores, 8 processors, NoC piece reads (`mk8a_idxq4_latency`) |
+|---|---|---|
+| every chip's index tiles on the idx core | 44.7 / 46.9 / 50.8 | 43.6 / 47.3 / 50.1 |
+| a processor's work until its writes drained | 109.9 / 110.2 / 110.3 (4 rows: 8,192 words: 13.4 ns a word) | 6.0 / 8.3 / 9.4 (1 row: 258 reads, 5 writes) |
+| the last row's query in DRAM | 154.7 / 157.1 / 160.9 | 52.9 / 56.5 / 59.4 |
+| the chip's last X3 landing (where P1 ends otherwise) | 83.5 / 88.3 / 92.5 | 82.5 / 87.5 / 90.8 |
+| the query in DRAM relative to it | + 65.4 / + 69.3 / + 72.1 | - 32.8 / - 31.4 / - 28.3 |
+| P1 of a full layer with both appends, traced, 8 per trace (a trace of its own) | 126.7 (161.5) | 126.2 (161.7) |
+| the same with the index query | 214.8 (249.4) | 133.1 (170.3) |
+PLAN 21.3's "20 us on two processors" was wrong by a factor of 5.5: a word copied by a RISC costs 13.4 ns
+(RULES.md has the lesson; the key core's 128-word loop shows the same rate). As built the query is in DRAM 9 us
+after the tiles are complete and 28 to 33 us before the chip's last X3 landing on every chip: not on P1's critical
+path. The 6.9 us it adds to the traced P1 are the larger program (2 more kernel groups on 4 cores, 1 or 2 more
+sender ops a chip, 2 KB more of Xa a chip), as the appends' 3.3 us were. A piece read costs about 30 ns with 8
+processors reading one core's L1 (8.3 us for 258 reads and the writes). Not tried, and not needed at 8 rows: the
+transposition done by whoever sends (it cannot be: a face row of the scan's tile is one chip, a row tile of a chip
+is 8 users, and a fabric op lands one contiguous range), or by a matmul with a selector on an idx compute kernel.
+**Ladder** (`tests/test_idx_query.py`; P1 of a full layer with the latent append, the key append and the query,
+then the scan with nothing from the host but the context lengths; key store 16 slots x 4,096 stripe rows, the scan
+reading the tensor the key append writes; two steps, the second one position on; every job alone, first run of
+each, no timeout; P2 solo after each, sparse_mla's all_64 after the first, the collective test after multi-chip):
+| rung | first form | as built | result (as built) |
+|---|---|---|---|
+| one chip, host-written partners | `mk8a_idxq_solo` | `mk8a_idxq4_solo` | below; own tiles bit-equal to the pre group's output |
+| the missing arrival, one chip | `mk8a_idxq_missing` | `mk8a_idxq4_missing` | above |
+| parse-only, 32 chips | `mk8a_idxq_parse_galaxy` | (tables unchanged) | 32 of 32 pages equal the host's tables |
+| row pair | `mk8a_idxq_pair_row` | `mk8a_idxq4_pair_row` | as below on 2 chips, 3 own rows |
+| 32 chips | `mk8a_idxq_galaxy` | `mk8a_idxq4_galaxy` | below |
+| two LayerSets on one AttnLayer and one Scan, order A, B, A, one chip | - | `mk8a_idxq_sets` | each launch against its own weights and its own rank's slots; the other rank's slots unchanged |
+32 chips, both steps: the landed tiles and head weights the same on 32 of 32 chips; `Scan.qt` read back bit-equal to
+the host's assembly of the landed tiles on 32 of 32, the step pages as wanted (multipliers = the landed head
+weights, context the host's, nothing else); a chip's index query against exact arithmetic on its stored weights
+pcc 0.999992, gain 0.9994 to 1.0004 (its rope dims alone, before the Hadamard basis, 0.999991: they are rotated
+now); against the reference (`Hy4Indexer.queries`, `index_to_device`) pcc 0.99997 per token row, gain x q_a's norm
+scalar 0.9998 to 1.0002; head weights against the reference 0.99998. The scan behind P1: survivors against exact
+arithmetic on the device's own query and the key store AFTER the step: score error at most 2.2e-3 of the user's
+largest sum of terms, the worst survivor 0.18 BF16 steps below the exact 2,048th on the 64 (chip, user) pairs with
+a cut; the score of the step's OWN position is the exact score with the key P1 wrote in that step on all 6 owned
+rows of both steps (the key the row held before scores differently); the same scan on the same query written by
+the host (`Scan.set_query`): 0 survivor words differ. (At "custom_mm" the query's gain is 0.979 to 0.983: the
+LoFi units' known loss; the rungs run "recommended", as the model piece does.)
+**The full-indexer half as ONE traced unit with nothing of the selection from the host** (`tests/test_full.py
+FullQueryCase`, `test_query_rung`; corrected pairing, input streams from the corrected goldens; logs
+`mk8a_fullq_solo3`, `mk8a_fullq_galaxy2`): P1 (latent append, key append, query) | scan | merge | cut | P2 on 32
+chips at the AgentX contexts, 8 users, step 1 program by program with the guard, step 2 one position on back to
+back, then step 2 as one trace, replayed: in all three 0 of 256 tables differ from the host's cut of the chips'
+own survivors, 2,048 picks a user, 41 to 86 rows per chip and user; merge flags 0; partials O pcc >= 0.99949, ctx
+gain 0.9945, post 0.999993, F bit-equal to the two-stage sum, every status at rest; 435.3 us per replay as a trace
+of its own (416.2 with a shared layer's P1 and the host's query, section 15). The key rows of both steps' own
+positions held a PLANTED key before step 1 (3 times the best other visible row's score under the reference's
+estimate of the query): no survivor list ever shows one. On the 16 (user, step) own rows the scan either has the
+exact score of the key P1 wrote (8, at the exact rank within 9) or the row is rightly below the chip's cut (exact
+rank 2,199 to 4,247 in step 2); step 2's scan scores step 1's position with the key step 1's P1 wrote. NOT shown by this
+test: an own position in the final table (none of the 16 is in a global top-2,048 here; the golden case shows it).
+**Checkpoint weights on the corrected goldens' P3000 case** (`tests/test_full_golden.py`; HY4_ROPE_PAIRING =
+interleaved with /mnt/data/zni/hy4/golden_interleaved, `latent_scale` 1.0430, "recommended"; the layer given the
+golden's own input; every user's stores hold the golden's cache of the layer, positions 0 .. 3,004 striped as the
+model stripes them, the own position's row zero in both stores before the step; 8 token rows = the 6 decode steps
+at positions 2,999 .. 3,004 and steps 0, 1 again on two more slots; logs `mk8a_fullgold_L1`, `mk8a_fullgold_L0_L5`):
+| full layer | device's index query vs the reference's, pcc | picks shared with the reference indexer's top-2,048, per row | of the differences: near-ties of the cut / real | own position picked (device, reference, recorded) | F vs HF's attn_out: pcc (per row), gain |
+|---|---|---|---|---|---|
+| 0 | 0.99999 | 2,036 to 2,043 | 10 to 24 / 0 | 8 of 8 on all three | 0.999911 (0.999904 to 0.999924), 0.9971 |
+| 1 | 0.99999 | 2,029 to 2,040 | 16 to 38 / 0 | 8 of 8 | 0.999619 (0.999516 to 0.999788), 0.9911 |
+| 5 | 0.99999 | 2,032 to 2,037 | 22 to 32 / 0 | 8 of 8 | 0.998358 (0.994872 to 0.999566), 0.9889 |
+0 of 256 tables differ from the host's cut of the chips' own survivors on every layer; the two repeated rows' picks
+equal their originals'; the same step again (the stores now holding the rows the first run wrote) gives the same
+figures. "Near-tie": the reference score within |cut| / 64 of the reference's 2,048th score (the device ranks BF16
+scores that are not centred: a step is |score| / 256 to / 128, and the cut sits at -4.2 to -9.4 here, 6.0 to 8.2
+below the best score); a centre (the scan's step word 5) would sharpen it and is not fed back by anything yet. The
+recomputed reference differs from the golden's recorded picks by 0 to 10 positions a row (the reference's own
+spread between its cached and its full-sequence pass). Here the own position IS picked, so P2 reads in the same
+step the latent row P1's append wrote.
+**Not done:** the whole half's time with 8 steps per trace in this form (the trace of its own is 435.3 us); the
+query at 16 rows (the landing, the ops and the kernel take the row tile's size; rung (c)); a score centre.
+
 ## 22. The RoPE part of decode-appended rows in a chain: 1.3 to 1.7 % low at layers 1 to 3 is the layer's input (host, 2026-11-20)
 The model piece's question (fused/model/PLAN.md 32): in the chained real path the append's rows have the golden's
 RoPE part at layer 0 (gain 1.0001) and 1.3 to 1.7 % less at layers 1 to 3, at pcc 0.9999, before any cast.
@@ -1825,12 +1974,31 @@ from here). `/mnt/data/zni/hy4/kernel/wt-attn2`, branch hy4-kernel/attn-rows-dev
 stamps of the 16-row merge chains and the coordinator, mock-built, never run, NOT rebased on dev (it predates the
 host fix; rebase before use). `/mnt/data/zni/hy4/kernel/wt-merge2`: the clean checkout the regressions ran from
 (detached; throwaway). Branch hy4-kernel/attn-rows is fully in dev.
-**What a caller of `AttnLayer(full=True)` must know today:** the key of the step's own position is written by P1
-(with `append=` and `set_keys`); the index QUERY tiles a full layer's pre group computes are not valid yet (their
-rope dims are zero: the pre hub does not give the group its cos / sin tiles, 21.3 step 1) and go nowhere; chip 22's
-head-weight tile has no Xa op. The selection of a full layer is therefore still the caller's (`Scan.set_query` from
-the host), with the scan seeing the key the same step's P1 wrote.
-**Next, in this order** (sections 21.3, 19): (1) 21.3 steps 1 to 4: the pre hub's rope tiles and index tiles under
+**What a caller of `AttnLayer(full=True)` must do** (the one place; current as of section 21.4):
+- Build: `AttnLayer(full=True, append="truncate", index_query=True, ...)`; `set_weights(lw)` with a full layer's
+  `LayerWeights` (the key LayerNorm goes with it); `set_cache(cfg, kv, sel=cut.table, layer)`; `set_keys(keys, rank,
+  layers[, geometry, tables])` with the key store the scan reads; `set_scan(scan)` with ONE
+  `Scan(ScanConfig(users=8, query_rows=True), keys, slots)` (selectors "l1"); the merge and the cut over that scan
+  as in section 15. Nobody calls `Scan.set_query`.
+- Several full layers on one AttnLayer: a `LayerSet` per layer (`set_weights(lw, free=False)`, `set_key_rank(rank)`,
+  `layer_set()`); it carries the layer's key LayerNorm and rank. The scan of layer L is `scan.descriptor(slots=[user x
+  layers + rank(L) ...])` (with frame tables: `rank=`) over the same Scan's tensors: one query tensor, one step
+  tensor, one survivor tensor for all full layers (`test_idx_query.py test_sets`).
+- Per pass, from the host, before the trace: the positions (`set_positions`; 0xFFFFFFFF = idle row), the RoPE tiles
+  of those positions (`set_rope` with `tt/frames.py rope_tables`: the pairing is the process's), the scan's context
+  lengths (`scan.set_contexts`: position + 1, a query sees the key of its own position; 0 for an idle row; the
+  centre stays 0), the frames of the positions mapped in both stores' tables. `set_contexts` rewrites the whole
+  step pages from the host's copy: it belongs before P1, never between P1 and the scan.
+- Per step, back to back under one trace on every chip: P1 | scan | merge | cut | P2. P1 writes the row and the key
+  of the step's own position into the stores and the query tiles and multipliers into the scan's tensors; all of
+  it has drained on a chip before that chip's P1 ends. A shared layer after it reads the same `cut.table`.
+- After a run that left a status (a late arrival: word 18 of core (11, 2) on a chip): `reset()` before the next
+  launch; the counts of the arrivals that came late are in the words.
+- Limits: 8 token rows (16: rung (c)); one row a conversation (blocks: the key writer groups rows of a block, the
+  scan's per-row chains over one slot and the per-row visible length are open); the idx cores (11, 2..5), the append
+  core (11, 0) and the key core (11, 1) are P1's on a full layer; L1 as the mock gives it (P1 of a full layer with
+  everything: worst core 751,488 of 1,427,520 B beside one scan).
+**Next at the hand-over (done or carried on in section 24)** (sections 21.3, 19): (1) 21.3 steps 1 to 4: the pre hub's rope tiles and index tiles under
 a define, the Xa idx op and chip 22's op (parse-only first), `attn_idx_dm.cpp` on (11, 2) writing `Scan.qt` and the
 step pages, the one-chip rung with the scan behind P1, pair, 32 chips, then `test_full.py` with a full layer's P1
 and nothing from the host, exact ids against the host's cut, on the corrected goldens' P3000 case where the
@@ -1840,3 +2008,15 @@ wt-attn2's stamps first; the coordinator must become a polled loop with the merg
 **Findings for other pieces:** the prefill indexer's key LayerNorm uses epsilon 1e-6, the reference 1e-5 (20.2);
 "custom_mm" (LoFi) projections give q_a a gain of 0.985 against exact arithmetic on the stored weights (log
 `mk7_final_board_1`; the model piece runs "recommended"); a Float32 DEST under SyncHalf holds 4 tiles (RULES.md).
+
+## 24. State (2026-11-20, 12:25 UTC)
+**Item 1 of the hand-over's list is done**: the index query on the chips (section 21.4), board-proven to 32 chips,
+the full-indexer half as one traced unit with nothing of the selection from the host at the AgentX contexts, and on
+the corrected goldens' P3000 case with checkpoint weights. In hy4-kernel/dev as one off-by-default commit after the
+mock regression (its log and the comparison of fused/model's lines are named in the commit message).
+**Next, in this order:** (1) rung (c), P1 at 16 rows (19.x; the index query's landing, ops and kernel take the row
+tile's size: `Layout.idx_*`, `attn_idx_rows.hpp` is tested for 16 rows; the idx cores then hold 16 rows: 2 a
+processor, or 8 cores); (2) blocks; (3) the fixed merge order of 19.14 if the lead wants it before (4) the
+interleaved chains (wt-attn2's stamps first, rebased).
+**Open, in view:** the chained full-indexer form at 16 rows does not fit in L1 (19.8); the scan's score centre is
+never fed back (21.4: near-ties of a cut at |score| 6); `AttnLayer.release()` leaves 384 B per layer (19.13).

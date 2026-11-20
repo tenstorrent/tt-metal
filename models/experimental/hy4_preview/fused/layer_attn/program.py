@@ -408,7 +408,9 @@ class LayerSet:
     and the descriptors built for them. ``p1(layer=...)`` / ``p2(layer=...)`` build and run with a set without the
     caller touching the AttnLayer's attributes."""
 
-    FIELDS = ("pre", "query", "post", "sink", "sink_peer", "gamma", "table", "site_index", "cache_layer", "kv_norm")
+    # (key_wb, key_rank: a full layer's key LayerNorm tensor and its rank among the key store's layer slots)
+    FIELDS = ("pre", "query", "post", "sink", "sink_peer", "gamma", "table", "site_index", "cache_layer", "kv_norm",
+              "key_wb", "key_rank")
 
     def __init__(self, **kw):
         assert set(kw) == set(self.FIELDS), sorted(set(kw) ^ set(self.FIELDS))
@@ -794,6 +796,7 @@ class AttnLayer:
     def release_set(self, layer):
         """Free a set's own tensors (its groups' streams and go words, its norm weight, its sink tensor)."""
         tensors = [layer.gamma] + ([layer.sink] if layer.sink is not self.sink else [])
+        tensors += [layer.key_wb] if layer.key_wb is not self.key_wb else []
         for prog in (layer.pre, layer.query, layer.post):
             if prog is not None and prog not in (self.pre, self.query, self.post):
                 tensors += [prog.weights, prog.go]
@@ -1533,6 +1536,13 @@ class AttnLayer:
         self.keys, self.key_rank = keys, int(rank)
         assert 0 <= self.key_rank < self.key_geometry.kind.layers
         self.set_key_frames(tables)
+        self._programs = {k: v for k, v in self._programs.items() if k[0] != "p1"}
+
+    def set_key_rank(self, rank):
+        """The current layer's rank among the key store's layer slots (set_keys gave the store; a LayerSet taken
+        with layer_set() keeps its own rank and its own key LayerNorm tensor)."""
+        assert self.key_geometry is not None and 0 <= int(rank) < self.key_geometry.kind.layers
+        self.key_rank = int(rank)
         self._programs = {k: v for k, v in self._programs.items() if k[0] != "p1"}
 
     def set_key_frames(self, tables=None):
