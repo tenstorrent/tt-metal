@@ -1,0 +1,124 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Which pass the device runs next: a prefill pass (one conversation, about 0.45 to 0.55 s, every decode row
+waits) or a decode pass (one token for every bound row). Pure functions of a small view of the scheduler's
+state, so the same objects drive the serving loop (``scheduler.py``) and the trace simulator (``sim_policy.py``).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+PREFILL, DECODE, IDLE = "prefill", "decode", "idle"
+
+
+@dataclass
+class View:
+    prefill_waiting: int  # requests that need a prefill pass
+    oldest_wait_s: float  # how long the oldest of them has waited since it was admitted
+    rows_active: int  # rows that will produce a token in a decode pass now (bound + what can be bound)
+    rows_free: int  # rows nobody would use in a decode pass now
+    ready: int  # prefilled requests that wait for a row (all rows taken)
+    decode_since_prefill: int  # decode passes since the last prefill pass
+
+    @property
+    def can_decode(self) -> bool:
+        return self.rows_active > 0
+
+
+class Policy:
+    name = "policy"
+
+    def choose(self, v: View) -> str:
+        raise NotImplementedError
+
+    def describe(self) -> str:
+        return self.name
+
+
+class PrefillFirst(Policy):
+    """A prefill pass whenever a request waits for one (the simulator's baseline, ``decode_share = 0``)."""
+
+    name = "prefill_first"
+
+    def choose(self, v: View) -> str:
+        if v.prefill_waiting:
+            return PREFILL
+        return DECODE if v.can_decode else IDLE
+
+
+class DecodeFirst(Policy):
+    """Decode passes while a row is active; a prefill pass when no row is active, or when the oldest request has
+    waited ``max_wait_s`` for its prefill (then prefill passes run until no request is that old)."""
+
+    name = "decode_first"
+
+    def __init__(self, max_wait_s: float = 2.0):
+        self.max_wait_s = max_wait_s
+
+    def choose(self, v: View) -> str:
+        if v.prefill_waiting and (not v.can_decode or v.oldest_wait_s >= self.max_wait_s):
+            return PREFILL
+        return DECODE if v.can_decode else IDLE
+
+    def describe(self) -> str:
+        return f"decode_first(max_wait {self.max_wait_s:g} s)"
+
+
+class Ratio(Policy):
+    """At most one prefill pass per ``k`` decode passes while rows are active (k = 0 is prefill-first)."""
+
+    name = "ratio"
+
+    def __init__(self, k: int = 12):
+        self.k = k
+
+    def choose(self, v: View) -> str:
+        if v.prefill_waiting and (not v.can_decode or v.decode_since_prefill >= self.k):
+            return PREFILL
+        return DECODE if v.can_decode else IDLE
+
+    def describe(self) -> str:
+        return f"ratio(1 prefill : {self.k} decode)"
+
+
+class FillRows(Policy):
+    """Prefill-first while a decode row is free and nothing prefilled is waiting to take it; when every row is
+    busy a prefill only produces a request that waits for a row, so it is rationed to one pass per ``k`` decode
+    passes."""
+
+    name = "fill_rows"
+
+    def __init__(self, k: int = 12):
+        self.k = k
+
+    def choose(self, v: View) -> str:
+        if v.prefill_waiting and (v.rows_free > 0 or not v.can_decode or v.decode_since_prefill >= self.k):
+            return PREFILL
+        return DECODE if v.can_decode else IDLE
+
+    def describe(self) -> str:
+        return f"fill_rows(1 prefill : {self.k} decode when the rows are full)"
+
+
+def make(name: str, k: int = 12, max_wait_s: float = 2.0) -> Policy:
+    if name == "prefill_first":
+        return PrefillFirst()
+    if name == "decode_first":
+        return DecodeFirst(max_wait_s)
+    if name == "ratio":
+        return Ratio(k)
+    if name == "fill_rows":
+        return FillRows(k)
+    raise ValueError(f"unknown policy {name!r}")
+
+
+def pick_prefill(queue, order: str):
+    """The request of the prefill queue that gets the next pass. ``queue``: objects with ``passes_left`` and
+    ``admit_seq``; ``fifo``: the oldest; ``srpt``: the fewest passes left (the oldest among equals)."""
+    if order == "fifo":
+        return min(queue, key=lambda q: q.admit_seq)
+    if order == "srpt":
+        return min(queue, key=lambda q: (q.passes_left, q.admit_seq))
+    raise ValueError(f"unknown queue order {order!r}")
