@@ -1549,11 +1549,14 @@ trace: column partials merged 66.5 / 82.4 -> 71.5 / 96.3, row partials merged 77
 196.0. Against the estimate above: the layer's traced step pays what was estimated (+ 5.9 against "about + 5"); P2
 replayed ALONE pays about twice that, + 11 to + 12.5 us whatever the live rows, a little over the bound of 9.6 us
 derived from 1.2 us a merge: a delivery in a waiting chain is the pull (a NoC read of 8.7 KB and its barrier) and
-the merge, nearer 1.5 to 1.8 us, and the bound took the merge alone. Why the layer's trace hides half of it is not
-shown by these stamps (P2 starts under X3 there; the arrival pattern is another). For a 78-layer step: + 0.46 ms
+the merge, nearer 1.5 to 1.8 us, and the bound took the merge alone. OPEN: why the layer's trace hides half of it
+(P2 starts under X3 there; the arrival pattern is another). To look at with the next stamps taken in the layer's
+trace (rung (c) takes them): whether P2's tail was already waiting for something else there (the post hub, the
+reduce), so that a later ctx costs less than its own delay. For a 78-layer step: + 0.46 ms
 a pass at 8 rows if every layer pays the layer trace's + 5.9 us.
-**Not in dev yet** at the time of writing: branch hy4-kernel/attn-order; it goes in as its own off-by-default
-commit after its mock regression.
+**Decision (lead, 2026-11-20):** the fixed order is the configuration of record for the step (the model piece
+passes `fixed_order=True`); `AttnLayer`'s own default stays arrival order, so nothing of this piece changes text or
+figures by default.
 
 **The interleaved chains (19.12, 19.13).** Yes: the scheduler form can keep a fixed order WITHIN a chain and
 interleave only BETWEEN chains, and that is deterministic per chain: each chain has its own running partial and
