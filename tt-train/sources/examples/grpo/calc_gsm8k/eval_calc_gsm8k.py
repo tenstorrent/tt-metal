@@ -10,7 +10,7 @@ Every ``--models`` entry must be a HuggingFace-format checkpoint directory or re
 checkpoint with ../convert_ttml_ckpt_to_hf.py first.
 
 Usage:
-    python eval_calc_gsm8k.py --models Qwen/Qwen3-1.7B-Base=base <sft repo id>=sft <converted dir>=grpo300
+    python eval_calc_gsm8k.py --models Qwen/Qwen3-1.7B-Base=base ichovpanTT/qwen3-1.7b-calc-gsm8k-sft40=sft <converted dir>=grpo300
 """
 
 from __future__ import annotations
