@@ -44,6 +44,7 @@ from models.experimental.hy4_preview.fused.layer_attn import program as A
 from models.experimental.hy4_preview.fused.layer_common import transport as tp
 from models.experimental.hy4_preview.fused.layer_common.sender import Sender
 from models.experimental.hy4_preview.fused.layer_mlp import program as M
+from models.experimental.hy4_preview.fused.model import hostwrites
 from models.experimental.hy4_preview.fused.moe import layout as ML
 from models.experimental.hy4_preview.fused.sparse_mla import layout as SL
 
@@ -149,6 +150,10 @@ class Stack:
         assert M.PAYLOAD == A.PAYLOAD
         self.mesh = mesh_device
         self.moe_fidelity, self.timing, self.wait_limit = moe_fidelity, timing, int(wait_limit)
+        # every host write into an L1 tensor from here on is registered (hostwrites.py): the restore list after
+        # something else wrote over the step's L1. (An AttnLayer handed in was built before: its tensors show up as
+        # unregistered.)
+        self.hw = hostwrites.install()
         if attn is None:
             # (sink_args: a layer's sink peer is 8 runtime arguments of the merge cores' kernel, no L1 tensor)
             attn = A.AttnLayer(
@@ -408,6 +413,12 @@ class Stack:
         if a.sm is not None:
             a.sm.reset_semaphores()
         ttnn.synchronize_device(self.mesh)
+
+    def restore(self):
+        """After a program that is not the step's wrote over the step's L1 (a prefill pass by trace replay): every L1
+        tensor the host ever wrote gets its last host-written contents again, the global semaphores their initial
+        values. Returns (tensors written, bytes per chip). The per-step inputs (hw.mark_per_step) are the caller's."""
+        return self.hw.restore(self.mesh)
 
     def _audit_coords(self):
         chips = self.topo.chips

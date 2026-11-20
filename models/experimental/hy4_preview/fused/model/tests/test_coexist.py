@@ -38,6 +38,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.experimental.hy4_preview.fused.layer_attn import program as A
 from models.experimental.hy4_preview.fused.model import reserve as RS
 from models.experimental.hy4_preview.fused.model.program import Stack, is_mock
 from models.experimental.hy4_preview.fused.model.tests import test_chain as TC
@@ -46,6 +47,12 @@ from models.experimental.hy4_preview.tt import prefill_bridge as pb
 from models.experimental.hy4_preview.tt.kv_layout import BlockCyclicLayout
 
 RESERVE = int(float(os.environ.get("HY4_COEXIST_RESERVE_GB", "3")) * (1 << 30))
+# "full": after Stack.reset() the host writes step A's contents back into every L1 tensor that still differs (the upper
+# bound of a restore); "cut": Stack.reset() and zeros in the status buffers and the canary's counters only, everything
+# else stays as the replay left it (the restore PLAN.md section 26 reads from the first run's list); "registry": no
+# Stack.reset(): Stack.restore() rewrites every L1 tensor the host ever wrote with what it last wrote (hostwrites.py),
+# read back and compared before step B
+RESTORE = os.environ.get("HY4_COEXIST_RESTORE", "full")
 
 
 def storage(mesh, bridge):
@@ -71,6 +78,36 @@ def slot_differences(a, b, slots):
             "bytes": int((x != y).sum()),
         }
     return out
+
+
+def cut_restore(mesh, chain, tensors, ours_l1, snap, rest):
+    """The cut restore's host writes beside Stack.reset(): zeros in the three projection groups' status words (arena
+    ranges on their hubs), in the MoE status buffers and in the canary's counters; and the dense FFN's slot words (its
+    hub's meta buffer: the host writes them once when the layer is set, MlpLayer.set_layer, and no step rewrites
+    them: mk11_coexist_cut ran without this and layer 0's MLP output came out at gain 0.88, 5 chips' slots gone).
+    ``snap``: the L1 contents now; ``rest``: the contents after a step."""
+    from models.experimental.hy4_preview.fused.projections import program as PJ
+
+    a = chain.st.a
+    state = chain.st.layers[0].attn
+    address = lambda t: int(ttnn.get_device_tensors(t)[0].buffer_address())
+    dense_meta = {address(m.op.meta) for m in chain.st.mlps.values() if m.dense}
+    cut = {}
+    for path in ours_l1:
+        if address(ours_l1[path]) in dense_meta:
+            cut[path] = rest[path]
+            continue
+        if path.endswith(".a.arena"):
+            raws = [r.clone() for r in snap[path]["raw"]]
+            for prog in (state.pre, state.query, state.post):
+                start = a._core_index((prog.hub.x, prog.hub.y)) * A.ARENA_BYTES + prog.offsets["status"]
+                for r in raws:
+                    r[start : start + 4 * PJ.STATUS_WORDS] = 0
+            cut[path] = dict(snap[path], raw=raws)
+        elif path.endswith(".status") or path.endswith(".canary"):
+            cut[path] = dict(snap[path], raw=[torch.zeros_like(r) for r in snap[path]["raw"]])
+    RS.write_back(mesh, tensors, cut, list(cut))
+    return sorted(cut)
 
 
 @TR.galaxy
@@ -121,14 +158,15 @@ def test_coexist(mesh_device, monkeypatch):
             # d. prefill by replay
             prefill = StackPrefill(runtime, caches, mesh, pb.MESH, trace=True)
             t0 = time.perf_counter()
-            for user in range(TR.USERS):
-                prefill(user, 0, len(tokens), tokens)
+            passes = [prefill(user, 0, len(tokens), tokens) for user in range(TR.USERS)]
             mark(f"d prefill of {len(tokens)} tokens into {TR.USERS} slots by replay", t0)
             first = storage(mesh, bridge)
             t0 = time.perf_counter()
-            prefill(1, 0, len(tokens), tokens)
+            passes.append(prefill(1, 0, len(tokens), tokens))
             ttnn.synchronize_device(mesh)
             pass_ms = (time.perf_counter() - t0) * 1e3
+            ms = lambda r: f"{r['chunk_s'] * 1e3:.1f} (+ input {r['prep_s'] * 1e3:.1f})"
+            logger.info(f"HY4_MK11 coexist d: the replayed passes before anything of ours exists, ms each: {[ms(r) for r in passes]}")
             base = storage(mesh, bridge)
             again = {k: slot_differences({k: first[k]}, {k: base[k]}, 1)[k] for k in first}
             logger.info(
@@ -171,8 +209,12 @@ def test_coexist(mesh_device, monkeypatch):
             f"HY4_MK11 coexist e: {len(ours_l1)} L1 tensors and {len(ours_dram)} DRAM tensors of ours; L1 buffers of ours that "
             f"are not tensors of the step's objects (global semaphores and the like: restored by Stack.reset()): {unwalked}"
         )
+        st.hw.mark_per_step(st.a.rope, st.a.streams)  # (the host writes these before every untraced step)
+        missing = st.hw.unregistered(ours_l1)
+        logger.info(f"HY4_MK11 coexist e: the host-write registry: {st.hw.summary()}; L1 tensors of ours the host never wrote: {sorted(missing)}")
         if is_mock():
             Stack.launch(st.step_programs(audit=True))
+            logger.info(f"HY4_MK11 coexist mock: registry restore wrote (tensors, bytes per chip) {st.restore()}; after the launch: {st.hw.summary()}")
             some = dict(list(ours_l1.items())[:27:3])
             snap = RS.snapshot(mesh, some)
             assert not RS.differences(tensors, snap, snap)
@@ -184,6 +226,7 @@ def test_coexist(mesh_device, monkeypatch):
             assert len(diff) == len(some) and all(d["bytes"] == 1 for d in diff.values()), diff
             logger.info(f"HY4_MK11 coexist mock: {RS.describe(diff)}")
             RS.write_back(mesh, tensors, snap, list(diff))
+            logger.info(f"HY4_MK11 coexist mock: the cut restore writes {cut_restore(mesh, chain, tensors, ours_l1, *[RS.snapshot(mesh, ours_l1)] * 2)}")
             return
         label = f"coexist, {n} layers, P{TC.PROMPT} [{TC.MOE_FIDELITY}], rows by the prefill stack's replay"
         head, lm = TC.head_reference()
@@ -216,8 +259,9 @@ def test_coexist(mesh_device, monkeypatch):
         # g. the prefill pass with our tensors allocated
         t0 = time.perf_counter()
         try:
-            prefill(1, 0, len(tokens), tokens)
+            r = prefill(1, 0, len(tokens), tokens)
             ttnn.synchronize_device(mesh)
+            logger.info(f"HY4_MK11 coexist g: the replayed pass with our tensors allocated: {ms(r)} ms")
         except Exception as e:
             text = str(e)
             origin = "the enqueue-time clash check" if "clash with L1 buffers" in text else "elsewhere"
@@ -249,7 +293,8 @@ def test_coexist(mesh_device, monkeypatch):
         )
         # i. the restore from the host and step B
         t0 = time.perf_counter()
-        st.reset()
+        if RESTORE != "registry":
+            st.reset()
         t_reset = time.perf_counter() - t0
         l1_r = RS.snapshot(mesh, ours_l1)
         d_reset = RS.differences(tensors, l1_f, l1_r)
@@ -261,17 +306,35 @@ def test_coexist(mesh_device, monkeypatch):
         for line in RS.describe(d_reset):
             logger.info(f"HY4_MK11 coexist i still differs: {line}")
         t_write = time.perf_counter()
-        RS.write_back(mesh, tensors, l1_f, list(d_reset))
+        if RESTORE == "cut":
+            wrote = cut_restore(mesh, chain, tensors, ours_l1, l1_r, l1_f)
+        elif RESTORE == "registry":
+            count, nbytes = st.restore()
+            t_restore = time.perf_counter() - t_write
+            t_verify = time.perf_counter()
+            bad = st.hw.verify(mesh)
+            logger.info(
+                f"HY4_MK11 coexist i [registry]: Stack.restore() wrote {count} tensors, {nbytes} B per chip, in {t_restore * 1e3:.1f} ms; "
+                f"read back and compared in {(time.perf_counter() - t_verify) * 1e3:.0f} ms: {len(bad)} differ {bad[:8]}"
+            )
+            assert not bad, f"registered tensors that are not what the host last wrote after the restore: {bad[:8]}"
+            wrote = [e.where for e in st.hw.live().values() if not e.per_step]
+            t_write = time.perf_counter() - t_restore  # (the line below then reports the restore's time alone)
+        else:
+            RS.write_back(mesh, tensors, l1_f, list(d_reset))
+            wrote = sorted(d_reset)
         t_write = time.perf_counter() - t_write
         logger.info(
-            f"HY4_MK11 coexist i: wall time of Stack.reset() {t_reset * 1e3:.1f} ms, of the host's write-back of "
-            f"{len(d_reset)} tensors {t_write * 1e3:.1f} ms (through the host, all chips; a program of ours would replace both)"
+            f"HY4_MK11 coexist i [{RESTORE}]: wall time of Stack.reset() {t_reset * 1e3:.1f} ms, of the host's writes into "
+            f"{len(wrote)} tensors {t_write * 1e3:.1f} ms (through the host, all chips; a program of ours would replace both)"
         )
-        # (Stack.reset() also zeroes words that were not at zero after step A on purpose: counters; they are back now)
         l1_w = RS.snapshot(mesh, ours_l1)
         left = RS.differences(tensors, l1_f, l1_w)
-        mark("i Stack.reset() and the host's write-back", t0)
-        assert not left, f"the write-back left differences: {RS.describe(left)}"
+        mark(f"i Stack.reset() and the host's writes [{RESTORE}]", t0)
+        if RESTORE != "full":
+            logger.info(f"HY4_MK11 coexist i [{RESTORE}]: wrote {wrote}; step B starts with {len(left)} L1 tensors as the replay left them: {sorted(left)}")
+        else:
+            assert not left, f"the write-back left differences: {RS.describe(left)}"
         out_b, res_b = step("B")
         key = (n - 1, "streams_out")
         logger.info(

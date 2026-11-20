@@ -581,6 +581,30 @@ As ONE trace of 235 programs (the one-replay checks, then 60 replays; no stamped
 | canary | 37,674 checks per program kind (7 heads x 5,382 runs), 0 arrivals found, 0 polls ran out |
 | trace buffer | 417,792 B per bank x 8 banks per chip |
 
+The experts' format alone (host control mk11_control_bfp4_L78, 2026-11-20 04:12 to 04:46 UTC, 34 minutes on 16
+threads; the same free-running reference, 32 rows of the P31 golden, with the routed experts rounded to one BFP4
+term and the shared expert and layer 0's dense FFN to two, as the decode streams hold them, through ttnn's own host
+conversion; router, norms, attention, sites exact):
+| | exact weights, HF's rows | exact, stored rows | exact, stored x 1.0430 | BFP4 experts, HF's rows | BFP4 experts, stored x 1.0430 | device (stored rows, no scalar) |
+|---|---|---|---|---|---|---|
+| logits pcc (row min); top-1; top-5 of 32 | 0.99344 (0.971); 32; 32 | 0.98927 (0.962); 32; 32 | 0.99304 (0.935); 32; 32 | 0.97970 (0.909); 31; 32 | 0.97874 (0.908); 31; 32 | 0.97613 (0.910); 31; 32 |
+| streams_out pcc / gain after layer 5 | 0.99994 / 1.000 | 0.99944 / 1.029 | 0.99993 / 1.000 | 0.99857 / 0.995 | 0.99858 / 0.996 | 0.99799 / 1.025 |
+| layer 23 | 0.99956 / 0.999 | 0.99837 / 1.016 | 0.99949 / 0.999 | 0.99676 / 0.991 | 0.99680 / 0.992 | 0.99590 / 1.007 |
+| layer 41 | 0.99743 / 0.999 | 0.99152 / 0.980 | 0.99648 / 0.997 | 0.98895 / 0.981 | 0.98795 / 0.980 | 0.98430 / 0.963 |
+| layer 59 | 0.99387 / 0.993 | 0.98372 / 0.959 | 0.99150 / 0.993 | 0.97350 / 0.970 | 0.97074 / 0.969 | 0.96566 / 0.939 |
+| layer 71 | 0.98597 / 0.983 | 0.96775 / 0.944 | 0.97853 / 0.979 | 0.95233 / 0.948 | 0.94925 / 0.947 | 0.94132 / 0.917 |
+| layer 77 | 0.99755 / 0.997 | 0.99483 / 0.966 | 0.99663 / 0.997 | 0.98894 / 1.018 | 0.98954 / 1.003 | 0.98640 / 0.974 |
+| rows with HF's 8 experts of 32 at layers 5, 23, 41, 59, 77 | 28, 26, 22, 12, 14 | 18, 20, 15, 11, 10 | 29, 25, 19, 10, 13 | 22, 21, 16, 8, 9 | 23, 19, 16, 7, 8 | 15, 14, 14, 5, 4 |
+With BFP4 experts the layer's own mlp_out against HF falls from 0.989 (layers 1 to 5, the worst of the block) through
+0.969 (18 to 23), 0.932 (42 to 47), 0.904 (54 to 59) to 0.861 (66 to 71); at 6 layers (mk11_control_bfp4_L6) the
+logits are 0.99721 with BFP4 experts against 0.99976 exact and 0.9956 on the device.
+Reading: the control with BFP4 experts lands at the device's figure, not near 0.99: 0.9934 (exact) -> 0.9797 with
+the experts in BFP4 alone, and the device stands at 0.9761 with, in addition, the truncated FP8 rows (worth 0.004 in
+the exact control) and everything else of ours. The device is at its formats' floor at 78 layers; what is left to
+chase in the kernels (arrival order, the merge, picks) is at most the 0.003 between 0.979 and 0.976, of which the
+scalar would recover part. The experts' format is the lever: the shared expert and the dense FFN already carry
+two BFP4 terms; the 256 routed experts carry one.
+
 ## 19. A 78-layer step on a REAL context, in the smallest form that avoids the weight-coexistence problem (plan; not built)
 The prefill stack's weights (20.94 GB per chip) and the decode weights (14.93 GB) do not fit together in 33.9 GB,
 so one process does three things in turn and the KV tensors live through all of them:
@@ -899,6 +923,29 @@ not yet verified by a run of its own):
   candidates / bias: each is written by the step before it is read (the streams by the step's ends or the host).
   Stack.reset() from the host does the first two groups but the status words and the canary, in 21 ms; restore.cpp
   would do all of it in one launch.
+
+The cut tried (run A, mk11_coexist_cut, 2026-11-20 04:36 UTC): Stack.reset() + zeros in the status buffers and the
+canary, nothing else. No timeout, every status empty, canary clean, and step B WRONG: logits vs HF 0.9868 against
+step A's 0.9967, 7 of 8 tokens. Layer 0's attention half identical to step A's, layer 0's mlp_out at gain 0.88:
+the dense FFN's 9 slot words are written by the HOST once when the layer is set (layer_mlp/program.py:124,
+217-218) into the hub's meta buffer and no step rewrites them; the replay had changed them on 5 chips. The role
+reading above was wrong for that buffer ("meta" is step-written only on a MoE layer). Run A2 (mk11_coexist_cut2,
+04:46 UTC; health pair mk11_health_19a/b): the cut + that buffer written back: step B logits 0.996690, 8 of 8
+(step A 0.996697), every status empty. The replayed prefill pass with our tensors allocated: 29.7 ms, the 9 passes
+before they existed 29.6 to 30.4 ms: no slowdown (run A's 33.1 ms was one sample).
+The lesson, and the form from here on (model/hostwrites.py): a restore list read from the code for roles fails
+silently on the item it misses. The list is now taken where the writes happen: Stack.__init__ installs wrappers
+around ttnn.from_torch (with a device), ttnn.to_device, ttnn.copy_host_to_device_tensor and
+ttnn.create_global_semaphore; every call from this model's modules whose target is an L1 tensor registers (tensor,
+the host tensor written, the calling line). No piece is edited. Stack.restore() rewrites every registered tensor
+with its last host-written contents, except those marked as written by the host before every step (hw.mark_per_step:
+the RoPE tiles, the streams of an untraced step), and resets the registered semaphores; hw.verify() reads all of
+them back and compares; hw.unregistered() lists L1 tensors the host never wrote (those a step must write before it
+reads: none among the Stack's 27; a trace's own temporaries are such). On the mock: 27 of the Stack's 27 L1 tensors
+registered, 6 semaphores; the restore writes 25 tensors = 37,474,944 B per chip, of which 36,864,000 B are the arena's
+zeros (nothing is left out because "the step writes it anyway": that would be a classification by hand again; A2 is
+the evidence that the arena's data could be, if the cost matters). Host cost: about 1.1 s for the 1.2 GB (the
+write-back of the first run), 27 ms without the arena; restore.cpp writes the same list on the device.
 
 ## 27. The ends: where the 2.96 ms go, and what MiMo does (reading only; no breakdown measured yet)
 Our ends at 78 layers cost 2.96 ms of 44.0 (1.81 ms beside 6 layers). Known parts (PERF.md, traced): embedding

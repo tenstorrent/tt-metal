@@ -1,0 +1,221 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Every L1 tensor the HOST writes in this process, with what it last wrote: the restore list after something else
+(a prefill pass by trace replay, PLAN.md section 26) has written over the fused step's L1.
+
+A reading of the pieces for "what must be restored" misses items silently (run mk11_coexist_cut: the dense FFN's slot
+words, host-written once, were classified as written by the step; step B came out wrong with every status empty).
+So the list is taken where the writes happen: install() wraps the three ways the pieces put host data into a device
+tensor (ttnn.from_torch with a device, ttnn.to_device, ttnn.copy_host_to_device_tensor) and
+ttnn.create_global_semaphore; a call from this model's modules whose target is an L1 tensor is registered as
+(tensor, the host tensor written, where from). No piece is edited.
+
+    restore()   rewrites every registered tensor that is still allocated with its last host-written contents (but
+                those marked per_step: the host writes them before every step anyway) and every global semaphore
+                with its initial value
+    verify()    reads every registered tensor back and compares it with those contents
+    unregistered(tensors)   L1 tensors (model/reserve.py device_tensors) the host never wrote: a step must write
+                them before it reads them (a trace's own temporaries are such)
+
+What is NOT decided here by hand: nothing is left out because it "is written by the step anyway": the arena's 307 KB
+per core are rewritten with their zeros as well. That is the cost of the mechanical list: bytes() per chip.
+"""
+
+from __future__ import annotations
+
+import sys
+
+import torch
+from loguru import logger
+
+import ttnn
+
+SCOPE = "models.experimental.hy4_preview"
+ITEM = {"UINT32": 4, "INT32": 4, "FLOAT32": 4, "BFLOAT16": 2, "UINT16": 2, "UINT8": 1}
+
+_installed = None
+
+
+class Entry:
+    def __init__(self, tensor, host, where, address):
+        self.tensor, self.host, self.where, self.address = tensor, host, where, address
+        self.writes = 1
+        self.per_step = False
+
+    def live(self) -> bool:
+        try:
+            return self.tensor.is_allocated() and _address(self.tensor) == self.address
+        except Exception:
+            return False
+
+    def bytes(self) -> int:
+        """Per chip."""
+        n = 1
+        for d in tuple(ttnn.get_device_tensors(self.tensor)[0].shape):
+            n *= int(d)
+        return n * ITEM.get(str(self.tensor.dtype).split(".")[-1], 4)
+
+
+def _address(tensor) -> int:
+    return int(ttnn.get_device_tensors(tensor)[0].buffer_address())
+
+
+def _is_l1(tensor) -> bool:
+    try:
+        return (
+            isinstance(tensor, ttnn.Tensor)
+            and tensor.storage_type() == ttnn.StorageType.DEVICE
+            and tensor.memory_config().buffer_type == ttnn.BufferType.L1
+        )
+    except Exception:
+        return False
+
+
+def _caller(depth=2):
+    frame = sys._getframe(depth)
+    module = frame.f_globals.get("__name__", "")
+    return module, f"{module.split('.')[-2]}.{module.split('.')[-1]}:{frame.f_code.co_name}:{frame.f_lineno}" if "." in module else module
+
+
+class HostWrites:
+    def __init__(self):
+        self.entries = {}  # L1 address -> Entry
+        self.semaphores = []  # (semaphore, initial value, where)
+        self.orig = {}
+        self.enabled = True
+
+    # ------------------------------------------------------------------------------------------ the wrappers
+    def _register(self, tensor, host, where):
+        address = _address(tensor)
+        old = self.entries.get(address)
+        entry = Entry(tensor, host, where, address)
+        if old is not None and old.live() and old.tensor is tensor:
+            entry.writes, entry.per_step = old.writes + 1, old.per_step
+        self.entries[address] = entry
+
+    def install(self):
+        orig_from_torch, orig_to_device = ttnn.from_torch, ttnn.to_device
+        orig_copy, orig_semaphore = ttnn.copy_host_to_device_tensor, ttnn.create_global_semaphore
+        self.orig = dict(
+            from_torch=orig_from_torch, to_device=orig_to_device, copy_host_to_device_tensor=orig_copy,
+            create_global_semaphore=orig_semaphore,
+        )
+        reg = self
+
+        def from_torch(*args, **kw):
+            out = orig_from_torch(*args, **kw)
+            device = kw.get("device")
+            if reg.enabled and device is not None and _is_l1(out):
+                module, where = _caller()
+                if module.startswith(SCOPE):
+                    host_kw = {k: v for k, v in kw.items() if k in ("dtype", "layout", "pad_value", "tile")}
+                    if len(args) > 1:
+                        host_kw["dtype"] = args[1]
+                    host = orig_from_torch(args[0], mesh_mapper=kw.get("mesh_mapper") or ttnn.ReplicateTensorToMesh(device), **host_kw)
+                    reg._register(out, host, where)
+            return out
+
+        def to_device(tensor, *args, **kw):
+            out = orig_to_device(tensor, *args, **kw)
+            if reg.enabled and _is_l1(out):
+                module, where = _caller()
+                if module.startswith(SCOPE):
+                    reg._register(out, tensor, where)
+            return out
+
+        def copy_host_to_device_tensor(host, device_tensor, *args, **kw):
+            out = orig_copy(host, device_tensor, *args, **kw)
+            if reg.enabled and _is_l1(device_tensor):
+                module, where = _caller()
+                if module.startswith(SCOPE):
+                    reg._register(device_tensor, host, where)
+            return out
+
+        def create_global_semaphore(device, cores, initial_value, *args, **kw):
+            sem = orig_semaphore(device, cores, initial_value, *args, **kw)
+            module, where = _caller()
+            if reg.enabled and module.startswith(SCOPE):
+                reg.semaphores.append((sem, int(initial_value), where))
+            return sem
+
+        ttnn.from_torch, ttnn.to_device = from_torch, to_device
+        ttnn.copy_host_to_device_tensor, ttnn.create_global_semaphore = copy_host_to_device_tensor, create_global_semaphore
+        return self
+
+    def uninstall(self):
+        for name, fn in self.orig.items():
+            setattr(ttnn, name, fn)
+        self.orig = {}
+
+    # ------------------------------------------------------------------------------------------ the list
+    def live(self) -> dict:
+        self.entries = {a: e for a, e in self.entries.items() if e.live()}
+        return self.entries
+
+    def mark_per_step(self, *tensors):
+        """The host writes these before every step: restore() leaves them alone."""
+        for t in tensors:
+            if t is not None and _is_l1(t) and _address(t) in self.live():
+                self.entries[_address(t)].per_step = True
+
+    def bytes(self, per_step=False) -> int:
+        return sum(e.bytes() for e in self.live().values() if per_step or not e.per_step)
+
+    def summary(self) -> str:
+        live = self.live()
+        rows = sorted(live.values(), key=lambda e: -e.bytes())
+        return (
+            f"{len(live)} L1 tensors written by the host, {self.bytes(per_step=True)} B per chip ({self.bytes()} B without the "
+            f"{sum(e.per_step for e in rows)} written before every step), {len(self.semaphores)} global semaphores; largest: "
+            + ", ".join(f"{e.where} {e.bytes()} B x{e.writes}{' (per step)' if e.per_step else ''}" for e in rows[:6])
+        )
+
+    def unregistered(self, tensors: dict) -> dict:
+        """{path: tensor} of the L1 tensors in ``tensors`` that the host never wrote."""
+        live = self.live()
+        return {p: t for p, t in tensors.items() if _is_l1(t) and _address(t) not in live}
+
+    # ------------------------------------------------------------------------------------------ restore, verify
+    def restore(self, mesh) -> tuple:
+        """Returns (tensors written, bytes per chip)."""
+        copy = self.orig.get("copy_host_to_device_tensor", ttnn.copy_host_to_device_tensor)
+        count = nbytes = 0
+        for e in self.live().values():
+            if e.per_step:
+                continue
+            copy(e.host, e.tensor)
+            count, nbytes = count + 1, nbytes + e.bytes()
+        for sem, value, _ in self.semaphores:
+            ttnn.reset_global_semaphore_value(sem, value)
+        ttnn.synchronize_device(mesh)
+        return count, nbytes
+
+    def verify(self, mesh) -> list:
+        """[(where, chip, bytes that differ)] of the registered tensors (but the per_step ones) whose contents on the
+        device are not what the host last wrote."""
+        ttnn.synchronize_device(mesh)
+        bad = []
+        for e in self.live().values():
+            if e.per_step:
+                continue
+            shards = ttnn.get_device_tensors(e.host)
+            parts = ttnn.get_device_tensors(e.tensor)
+            for chip, part in enumerate(parts):
+                want = ttnn.to_torch(shards[chip if len(shards) > 1 else 0]).contiguous()
+                got = ttnn.to_torch(part).contiguous()
+                a, b = want.view(torch.uint8).flatten(), got.view(torch.uint8).flatten()
+                if a.numel() != b.numel():
+                    bad.append((e.where, chip, f"sizes {a.numel()} / {b.numel()}"))
+                elif not torch.equal(a, b):
+                    bad.append((e.where, chip, int((a != b).sum())))
+        return bad
+
+
+def install() -> HostWrites:
+    """The process's registry (made and installed at the first call)."""
+    global _installed
+    if _installed is None:
+        _installed = HostWrites().install()
+        logger.debug("HY4 host writes into L1 are registered from here on")
+    return _installed
