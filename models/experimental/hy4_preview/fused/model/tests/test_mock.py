@@ -34,8 +34,10 @@ def random_site(g):
     return (torch.randn(8, 4 * A.HIDDEN, generator=g) * 0.02, torch.randn(8, generator=g), torch.tensor([0.01, 0.005]))
 
 
-def build_random(mesh_device, layers, dense_first=True, small_streams=True, **kw):
-    """A Stack of ``layers`` layers with random parameters (layer 0 the dense FFN when dense_first)."""
+def build_random(mesh_device, layers, dense_first=True, small_streams=True, moe_layer0=0, **kw):
+    """A Stack of ``layers`` layers with random parameters (layer 0 the dense FFN when dense_first). small_streams:
+    placeholder expert streams (the mock only: a board run reads the picked experts, so it takes the prepared streams
+    of checkpoint layer moe_layer0 + n)."""
     g = torch.Generator().manual_seed(1)
     st = Stack(mesh_device, **kw)
     st.set_sites([random_site(g) for _ in range(2 * layers)])
@@ -50,7 +52,7 @@ def build_random(mesh_device, layers, dense_first=True, small_streams=True, **kw
             router_weight=None if dense else torch.randn(256, A.HIDDEN, generator=g) * 0.01,
             router_bias=None if dense else torch.zeros(256),
             streams=None if dense or not small_streams else (small(), small()),
-            moe_layer=n,
+            moe_layer=moe_layer0 + n,
         )
         logger.info(f"HY4_MK11 mock: layer {n} added, L1 tensors {st.l1_bytes()} B per core")
     cfg = SL.SparseMlaConfig(rows_per_slot=64, num_layers=layers)

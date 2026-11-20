@@ -34,6 +34,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -42,11 +43,17 @@ import ttnn
 from models.experimental.hy4_preview.fused.ihc_site import layout as ihc_layout
 from models.experimental.hy4_preview.fused.layer_attn import program as A
 from models.experimental.hy4_preview.fused.layer_common import transport as tp
+from models.experimental.hy4_preview.fused.layer_common.sender import Sender
 from models.experimental.hy4_preview.fused.layer_mlp import program as M
 from models.experimental.hy4_preview.fused.moe import layout as ML
 from models.experimental.hy4_preview.fused.moe import program as moe
 
+KERNEL_DIR = Path(__file__).parent / "kernels"
 ROWS = ML.ROWS
+# the canary's words on the MLP half's sender core of a head (kernels/canary.cpp): row 0 the check inside P2, row 1
+# the check inside the MLP program, rows 2 and 3 their scratch
+CANARY_CORE = M.SENDER
+C_CHECKS, C_FOUND, C_SEEN, C_TIMEOUTS, C_POLLS, C_RUNS = range(6)
 HIDDEN = A.HIDDEN
 PAYLOAD = A.PAYLOAD  # x and F: [8, 6144] BF16
 # arena ranges the MLP half uses (the attention's own are in layer_attn/program.py)
@@ -131,7 +138,13 @@ class Stack:
         wait_limit=30_000_000,
         attn_kwargs=None,
         alias_hub=True,
+        canary=True,
+        parse_only=False,
     ):
+        """canary: the heads but the root carry kernels/canary.cpp in P2 and in the MLP program (read_canary).
+        parse_only: every sender of the three programs is built parse-only (it writes its argument table as it read
+        it to a page and sends nothing; the other kernels run into their bounded waits): ``attn_kwargs`` must then
+        hold parse_only=True for the attention half; check_parsed compares the pages."""
         assert M.SITE == A.SITE, "the two halves place the root's site differently"
         assert M.PAYLOAD == A.PAYLOAD
         self.mesh = mesh_device
@@ -150,6 +163,13 @@ class Stack:
         self._pool = {}
         self.table = None
         self.layers = []  # LayerState, in the order they run
+        self.parse_only = parse_only
+        assert parse_only == bool(attn.parse_only), "parse_only: both halves or neither"
+        self.mparse = tp.core_buffer(mesh_device, [M.SENDER], Sender.PARSE_PAGE_BYTES, ttnn.uint32) if parse_only else None
+        heads = [c for c in self.topo.chips if self.topo.is_head(c) and c != self.topo.root]
+        self.canary = tp.core_buffer(mesh_device, [CANARY_CORE], 256, ttnn.uint32, width=16) if canary and heads else None
+        self.canary_limit = max(1000, self.wait_limit // 50)  # polls of about 0.5 us
+        ttnn.synchronize_device(mesh_device)
         self._first_sink = True
         self._check_ranges()
 
@@ -203,6 +223,7 @@ class Stack:
                     wait_limit=wait_limit, timing=timing,
                     arena=(a.arena, {"staging": MLP_STAGING, "landing1": MLP_LANDING1, "landing2": MLP_LANDING2}),
                     x_address=x.buffer_address(),
+                    parse_page=tp.address(self.mparse) if self.parse_only else None,
                 )
             assert tuple(hub) == self.mt.hub_core and x.buffer_address() == self.mt.x_address
             return self.mt
@@ -288,16 +309,124 @@ class Stack:
         a = self.a
         self._use(state)
         p1 = a.p1(post=post)
-        p2 = a.p2()
+        a._p2_chip = self._p2_chip
+        try:
+            p2 = a.p2()
+        finally:
+            del a._p2_chip
         if audit:
             self.audits = getattr(self, "audits", [])
             for coord in self._audit_coords():
                 self.audits.append((state.key, "p1", coord, a.feed_audit("p1", coord)))
                 self.audits.append((state.key, "p2", coord, a.feed_audit("p2", coord)))
         a._programs = {}
-        io, desc = state.mlp.program(post=True)
+        m = state.mlp
+        m._chip_program = lambda coord, post_: self._mlp_chip(m, coord, post_)
+        try:
+            io, desc = m.program(post=True)
+        finally:
+            del m._chip_program
         io = [t for t in io if not isinstance(t, Alias)]
         return [("p1", *p1), ("p2", *p2), ("mlp", io, desc)]
+
+    # the two per-chip programs that carry a canary on the heads but the root
+    def _canary_kernel(self, kind):
+        a, mt = self.a, self.mt
+        base = tp.address(self.canary)
+        if kind == "p2":  # finished: this chip's sender has served its 4 X5 ops (P2's last read of the reused ranges)
+            done = [a.noc_word(A.SENDER), a.aword(A.W_SERVED), (1 << len(A.REDUCE)) - 1]
+            counters = [(a.noc_word(c), mt.word_address(tp.W_S1)) for c in M.REDUCE]  # the MLP's stage-1 arrivals
+            words, scratch, processor, noc = base, base + 128, ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_0
+        else:  # finished: the reduce cores have staged the row sum (the MLP's last read of its stage-1 landing)
+            done = [a.noc_word(M.SENDER), mt.word_address(tp.W_READY), sum(Sender.bit(k) for k in range(len(M.REDUCE)))]
+            overlap = [c for c in A.MERGE if c in M.REDUCE]  # landing cores of the next P1's X3
+            counters = [(a.noc_word(c), a.aword(A.W_QARR)) for c in overlap]
+            words, scratch, processor, noc = base + 64, base + 192, ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_1
+        assert scratch % 16 == 0
+        rt = ttnn.RuntimeArgs()
+        x, y = CANARY_CORE
+        rt[x][y] = done + [self.canary_limit, words, scratch, len(counters)] + [v for pair in counters for v in pair]
+        return ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / "canary.cpp"),
+            core_ranges=tp.core_set([CANARY_CORE]),
+            compile_time_args=[],
+            runtime_args=rt,
+            defines=[],
+            config=ttnn.DataMovementConfigDescriptor(processor=processor, noc=noc),
+        )
+
+    def _has_canary(self, coord) -> bool:
+        coord = tuple(coord)
+        return self.canary is not None and self.mt is not None and self.topo.is_head(coord) and coord != self.topo.root
+
+    def _p2_chip(self, coord, stage="all"):
+        desc, io = type(self.a)._p2_chip(self.a, coord, stage)
+        if stage == "all" and self._has_canary(coord):
+            desc.kernels = list(desc.kernels) + [self._canary_kernel("p2")]
+            io = io + [self.canary]
+        return desc, io
+
+    def _mlp_chip(self, m, coord, post):
+        desc, io = type(m)._chip_program(m, coord, post)
+        if self._has_canary(coord):
+            desc.kernels = list(desc.kernels) + [self._canary_kernel("mlp")]
+            io = [self.canary] + io
+        return desc, io
+
+    def read_canary(self) -> dict:
+        """{head coord: {"p2": [checks, found, seen, timeouts, polls of the last check, runs], "mlp": the same}}."""
+        if self.canary is None:
+            return {}
+        ttnn.synchronize_device(self.mesh)
+        tensors = ttnn.get_device_tensors(self.canary)
+        out = {}
+        for coord in self.topo.chips:
+            if self._has_canary(coord):
+                words = (ttnn.to_torch(tensors[self.topo.chip(coord)]).to(torch.int64) & 0xFFFFFFFF).reshape(-1, 16)
+                out[coord] = {"p2": [int(v) for v in words[0][:6]], "mlp": [int(v) for v in words[1][:6]]}
+        return out
+
+    def canary_summary(self) -> dict:
+        """Totals over the heads: checks, checks that found an arrival, polls that ran out, runs, per program."""
+        out = {}
+        for kind in ("p2", "mlp"):
+            rows = [v[kind] for v in self.read_canary().values()]
+            out[kind] = {
+                "checks": sum(r[C_CHECKS] for r in rows), "found": sum(r[C_FOUND] for r in rows),
+                "timeouts": sum(r[C_TIMEOUTS] for r in rows), "runs": sum(r[C_RUNS] for r in rows),
+                "max_polls": max([r[C_POLLS] for r in rows], default=0),
+            }
+        return out
+
+    def check_parsed(self, name, coords=None) -> list:
+        """After a parse-only run of program ``name`` ("p1", "p2", "mlp"): the chips whose sender page differs from
+        the table the host built, as [(coord, [(index, read, wanted), ...])]."""
+        a, wrong = self.a, []
+        ttnn.synchronize_device(self.mesh)
+        for c in coords or self.topo.chips:
+            if name == "mlp":
+                want = self.mt.parsed[c]
+                page = ttnn.to_torch(ttnn.get_device_tensors(self.mparse)[self.topo.chip(c)]).to(torch.int64) & 0xFFFFFFFF
+                page = [int(v) for v in page.flatten()[: len(want)]]
+            else:
+                want = a.parsed.get((name, c))
+                if want is None:
+                    continue
+                page = a.read_parsed(c, len(want))
+            if page != want:
+                wrong.append((c, [(i, hex(x), hex(y)) for i, (x, y) in enumerate(zip(page, want)) if x != y][:8]))
+        return wrong
+
+    def reset(self):
+        """After a run that left a status (a parse-only run does): every hand-over word of both halves to zero."""
+        a = self.a
+        for state in self.layers:
+            a.pre, a.query, a.post = state.pre, state.query, state.post
+            a.reset()
+            state.mlp.reset()
+        if a.sm is not None:
+            a.sm.reset_semaphores()
+        ttnn.synchronize_device(self.mesh)
 
     def _audit_coords(self):
         chips = self.topo.chips
@@ -313,8 +442,8 @@ class Stack:
         for coord in self._audit_coords():
             for name, desc in (
                 ("p1", a._p1_chip(coord, post)[0]),
-                ("p2", a._p2_chip(coord, "all")[0]),
-                ("mlp", state.mlp._chip_program(coord, True)[0]),
+                ("p2", self._p2_chip(coord, "all")[0]),
+                ("mlp", self._mlp_chip(state.mlp, coord, True)[0]),
             ):
                 rows += [(state.key, name, coord) + row for row in A.cb_audit(desc)]
                 # no buffer id is declared twice on a core inside one program
@@ -409,8 +538,8 @@ class Stack:
         for coord in self._audit_coords():
             for name, desc in (
                 ("p1", a._p1_chip(coord, True)[0]),
-                ("p2", a._p2_chip(coord, "all")[0]),
-                ("mlp", programs_of.mlp._chip_program(coord, True)[0]),
+                ("p2", self._p2_chip(coord, "all")[0]),
+                ("mlp", self._mlp_chip(programs_of.mlp, coord, True)[0]),
             ):
                 per_core = {}
                 for cb in desc.cbs:
