@@ -68,7 +68,7 @@ DUMP = (
     f"/mnt/data/zni/hy4/logs/mk11_chain{'' if LAYERS == 6 else f'_L{LAYERS}'}_P{PROMPT}_{MOE_FIDELITY}"
     f"{'' if LATENT_SCALE is None else '_scaled'}{'' if PAIRING == 'half_split' else '_' + PAIRING}.pt"
 )
-GOLDEN_STEPS = {31: 32, 33: 32, 1000: 6, 1022: 6, 5118: 6}
+GOLDEN_STEPS = {31: 32, 33: 32, 1000: 6, 1022: 6, 3000: 6, 5118: 6}
 galaxy = pytest.mark.parametrize(
     "device_params, mesh_device", [(dict(pb.device_params(), trace_region_size=TRACE_REGION), MESH)], indirect=True, ids=["8x4"]
 )
@@ -121,7 +121,10 @@ class Chain:
         if g is None:
             pytest.skip(f"no decode golden of a {PROMPT}-token prompt under {hf_harness.GOLDEN_ROOT}")
         self.N = g["meta"]["prompt_len"]
-        assert all(sum(layer["dsa_dropped_rows"]) == 0 for layer in g["layers"]), "the picks drop visible keys"
+        # a context above the top-k: the reference's indexer drops visible keys, and each layer reads by ITS picks
+        # (the golden's topk_indices: computed on the full-indexer layers, repeated on the shared layers behind them)
+        self.picked = any(sum(layer["dsa_dropped_rows"]) for layer in g["layers"])
+        self.sels = []
         self.acfg = AttentionConfig()
         if LATENT_SCALE is not None:  # AttnLayer(latent_scale=): one scalar on the stored rows' latent part, in the weights
             attn_kwargs = dict(attn_kwargs or {}, latent_scale=LATENT_SCALE)
@@ -198,9 +201,35 @@ class Chain:
         shards = [ttnn.from_torch(t[None, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT) for t in tables]
         self.sel = ttnn.to_device(ttnn.from_host_shards(shards, mesh.shape), mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         self.st.set_cache(cfg, self.kv, self.sel)
-        for t in old:
+        for t in list(old) + self.sels:
             if t is not None:
                 ttnn.deallocate(t)
+        self.sels = []
+        if self.picked:
+            # per layer: every row's picks (positions up to its own, as the reference's indexer chose them) as each
+            # chip's stripe rows; the picks of a shared layer are those of the full layer before it (one table)
+            assert steps == 1, "per-layer selections: one step"
+            self.pick_counts = []
+            for layer in range(n):
+                picks = g["layers"][layer]["topk_indices"][J]  # [users, top-k]
+                if layer and torch.equal(picks, g["layers"][layer - 1]["topk_indices"][J]):
+                    self.st.layers[layer].sel = self.st.layers[layer - 1].sel
+                    self.pick_counts.append(self.pick_counts[-1])
+                    continue
+                chosen = [sorted(set(int(v) for v in picks[u].tolist() if 0 <= int(v) <= p_u)) for u, p_u in enumerate(self.positions)]
+                tabs = [
+                    SL.selection_table(cfg, [torch.tensor([row_of(q) for q in chosen[u] if chip_of(q) == c], dtype=torch.long) for u in range(users)])
+                    for c in range(CHIPS)
+                ]
+                sh = [ttnn.from_torch(t[None, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT) for t in tabs]
+                self.sels.append(ttnn.to_device(ttnn.from_host_shards(sh, mesh.shape), mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG))
+                self.st.layers[layer].sel = self.sels[-1]
+                self.pick_counts.append([len(c) for c in chosen])
+            logger.info(
+                f"HY4_MK11 chain: a context above the top-k: per-layer selections from the golden's picks (the reference's indexer): "
+                f"{len(self.sels)} tables for {n} layers; positions picked per row, per layer {self.pick_counts}; visible positions "
+                f"per row {[p + 1 for p in self.positions]}"
+            )
         self.st.set_rope(*rope_tiles(self.positions, self.acfg))
         a = self.st.a
         self.step_inputs = [(self.sel, a.rope)]
@@ -247,7 +276,7 @@ class Chain:
         return self.g["layers"][layer][stage][self.J].float()
 
     def free(self):
-        for t in (self.kv, self.sel):
+        for t in [self.kv, self.sel] + self.sels:
             if t is not None:
                 ttnn.deallocate(t)
 

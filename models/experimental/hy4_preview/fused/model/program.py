@@ -122,6 +122,7 @@ class LayerState:
     cache_layer: int
     mlp: object  # the MlpLayer of the layer's kind
     mlp_state: dict  # MlpLayer.layer_state()
+    sel: object = None  # the layer's own selection table (DRAM; None: the one set_cache gave)
 
 
 class Stack:
@@ -279,13 +280,18 @@ class Stack:
         return state
 
     def set_cache(self, cfg, kv, sel, keep_out=False):
+        """The KV storage and the selection table of every layer. A layer whose selection is its own (a context above
+        the top-k: the picks differ between full-indexer layers) carries it as LayerState.sel."""
         self.a.set_cache(cfg, kv, sel, 0, keep_out=keep_out)
+        self._sel = sel
 
     # ------------------------------------------------------------------------------------------ programs
     def _use(self, state):
         a = self.a
         for k in A.LayerSet.FIELDS:  # the layer's set as the AttnLayer's current one (AttnLayer.layer_set())
             setattr(a, k, getattr(state.attn, k))
+        if getattr(self, "_sel", None) is not None:  # (the table's address is the descriptor's: no new program)
+            a.sel = state.sel if state.sel is not None else self._sel
         state.attn.programs = {}
         a._programs = {}
         state.mlp.use(state.mlp_state)

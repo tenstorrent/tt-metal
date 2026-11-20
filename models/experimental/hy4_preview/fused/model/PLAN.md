@@ -1277,3 +1277,61 @@ Order of work: the mock (a chain with layers 0, 1, 5 full: L1 report, program-ca
 real path untraced at 6 layers with the host's queries from the device's x (selection against the host's cut of
 the chips' own survivors and against HF's picks), then the trace with the golden's queries, then the pool with the
 index tables (Scan(frames=...), the store's index pool).
+
+## 35. The corrected reference: goldens, the device at 6 layers (2026-11-20 06:47 to 07:19 UTC)
+
+The reference-health probes found HF's hy_v4 here pairing the roped dims half-split where the checkpoint is
+interleaved (section 31; /mnt/data/zni/hy4/kernel/REFERENCE_HEALTH.md). From here on: HY4_ROPE_PAIRING=interleaved
+and HY4_GOLDEN_DIR=/mnt/data/zni/hy4/golden_interleaved together; everything before this section was measured
+against goldens of the wrong reference (regressions, not accuracy).
+The harness (reference/hf_harness.py): set_hf_rope_pairing (the in-process switch), meta["rope_pairing"], a golden
+of the other pairing refused, meta["batch"] (the generation runs [1, N] then [1, 1] cached steps, the recorded pass
+[rows, S]) and meta["threads"], --prompt-golden (the same prompt ids again), --batch-rows (a second recording of
+the same tokens with another batch shape: the reference's own spread). Check before recording anything: one row of
+the reference-health conversation (256 filler tokens, 479 tokens, four questions) through
+load_truncated_model(78 layers, "interleaved"): fact p 0.995, copy 20 of 20, multiple choice p 1.000, recall 7 of 7
+(their run of the same row in a batch of five: 0.989, 20 of 20, 1.000, 7 of 7).
+Goldens at 6 layers (the same prompt ids as before for P31 and P1022; P1000 and P3000: BOS + the head of
+/usr/lib/python3.10/heapq.py): against the old goldens of the same prompts the corrected ones share 1 of 32 (P31)
+and 2 of 6 (P1022) continuation tokens and their logits correlate at 0.23 and 0.45: another model. A 6-layer cut
+does not continue text (p of its top token 0.15 to 0.5), so these goldens test arithmetic, not language; the
+78-layer ones are the model. The reference against itself (the recorded pass with a batch of 2 rows against 1):
+P31: full-pass argmax equal on 30 of 32 steps, logits pcc 0.999924 (row min 0.998275), streams after layer 5
+0.999928; P1000: 6 of 6, logits pcc 0.999988.
+What changes on the board with the switch: data only (the projections' stream bytes: no permutation of the 64 rope
+rows; the stored rows' RoPE part in the checkpoint's order; the goldens). Same programs, same L1, same latency.
+The device, 6 layers, latent_scale 1.0430, rows packed from the corrected golden's cache (tests/test_chain.py;
+logs mk11_b1_L6_P31, mk11_b2_L6_P1022 / _P1000 / _P3000, mk11_b3_L6_traceA / _traceB; a health pair after each,
+mk11_health_31a/b to 36a/b, all clean):
+| | P31, 32 rows | P1022, 8 rows | P1000 (clean code), 8 rows | P3000 (clean code, above the top-k), 8 rows |
+|---|---|---|---|---|
+| attn_out vs the golden, min pcc / mean gain per layer 0..5 | 0.99991/0.994, 0.99938/0.994, 0.99975/0.994, 0.99908/0.993, 0.99880/0.997, 0.99829/0.992 | 0.99988/0.993 .. 0.99819/0.984 | 0.99990/0.994 .. 0.99899/0.986 | 0.99991/0.996 .. 0.99829/0.992 |
+| mlp_out, min pcc per layer | 0.99992, 0.99532, 0.99581, 0.98702, 0.98213, 0.97912 | 0.99989 .. 0.98075 | 0.99991 .. 0.98410 | 0.99992 .. 0.99103 |
+| streams after layer 5, pcc / gain | 0.99711 / 0.995 | 0.99789 / 0.989 | 0.99753 / 0.996 | 0.99823 / 0.991 |
+| picks shared with the golden; rows with its 8 experts | 96.5 %; 116 of 160 | 97.2 %; 34 of 40 | 95.3 %; 27 of 40 | 98.1 %; 34 of 40 |
+| logits pcc (row min) | 0.99600 to 0.99742 per batch (0.99280) | 0.99752 (0.99513) | 0.99660 (0.99118) | 0.99771 (0.99717) |
+| greedy token = the golden's; its token in the device's top 5 | 28 of 32 (misses at margins 0.019, 0.095, 0.155, 0.031 in logits); 32 | 8 of 8; 8 | 8 of 8; 8 | 8 of 8; 8 |
+The stop rule (a layer's attn_out below pcc 0.99: a place that fixes the pairing outside frames.interleave_perm)
+did not fire: every layer's attention is at 0.998 or better on all four contexts.
+P3000 is the first context above the top-k: the reference's indexer drops 952 to 957 visible positions per row,
+each layer reads by ITS picks. In this test the selection is the host's: per layer, each row's picks from the
+golden (topk_indices: computed on the full-indexer layers 0, 1, 5, repeated on 2 to 4) as every chip's stripe rows
+(LayerState.sel: three tables for the six layers); the device's attention then runs on 2,048 picked positions out
+of 3,000 to 3,005 cached ones per row. The scan on the chips is not in the chain yet (section 34).
+As one trace on P1022 (jobs A and B): tokens 8 of 8, logits 0.99742; 2.987 ms per step (497.8 us per layer), as
+before the switch.
+Host controls at 6 layers on the corrected reference (P31, 32 rows; mk11_ctl_inter_L6, _scaled, _bfp4); logits pcc
+(row min); top-1; top-5:
+| the reference to itself (batch of 2 against 1) | 0.999924 (0.99828); 30 of 32 | |
+|---|---|---|
+| exact weights, the golden's rows | 0.999670 (0.99685); 31; 32 | |
+| exact, stored rows | 0.998491 (0.99472); 29; 32 | |
+| exact, stored rows x 1.0430 | 0.999446 (0.99683); 31; 32 | |
+| BFP4 experts, the golden's rows | 0.997446 (0.99400); 30; 32 | |
+| BFP4 experts, stored rows x 1.0430 | 0.997469 (0.99403); 30; 32 | |
+| device (stored rows, latent_scale 1.0430) | 0.996928 (0.99280); 28; 32 | |
+Reading at 6 layers: the reference agrees with itself on 30 of 32 tokens, the exact-weights control with the
+scalar on 31, the control with BFP4 experts on 30, the device on 28: the device is two tokens (both at margins
+under 0.16) and 0.0005 in logits pcc below its formats' floor, and the floor itself is at the reference's own
+spread in tokens. The scalar takes the stored rows' control from 0.99849 back to 0.99945 (the golden's rows:
+0.99967), as on the old reference.
