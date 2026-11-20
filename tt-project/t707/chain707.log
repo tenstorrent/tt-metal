@@ -1,0 +1,9 @@
+[chain] 2026-11-20 14:02:56 hifi2.1: submitted job 812
+[chain] 2026-11-20 14:10:00 hifi2.1: job 812 ended: status completed exit 0
+[chain] 2026-11-20 14:10:03 lofi.1: submit refused (try 1): a FastH3 job is already running or queued on blx06 
+[chain] 2026-11-20 14:15:06 lofi.1: submit refused (try 2): a FastH3 job is already running or queued on blx06 
+[chain] 2026-11-20 14:20:09 lofi.1: submit refused (try 3): a FastH3 job is already running or queued on blx06 
+[chain] 2026-11-20 14:29:41 hifi2.1: job 812 already ended (recorded); not submitting again
+[chain] 2026-11-20 14:29:41 hifi2.1: job 812 ended: status completed exit 0
+[chain] 2026-11-20 14:29:44 lofi.1: submitted job 821
+[chain] 2026-11-20 14:53:58 lofi.1: job 821 ended: status completed exit 0
