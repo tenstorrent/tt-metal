@@ -328,7 +328,7 @@ def test_latency(mesh_device):
     fid = os.environ.get("HY4_ATTN_FIDELITY", "custom_mm")
     out = {}
     for timing in (False, True):
-        case = Case(mesh_device, timing=timing, fidelity=fid)
+        case = Case(mesh_device, timing=timing, fidelity=fid, watch_x3=True)
         a = case.a
         a.set_streams(streams)
         ttnn.synchronize_device(mesh_device)

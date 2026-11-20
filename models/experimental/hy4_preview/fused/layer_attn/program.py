@@ -229,11 +229,15 @@ class AttnLayer:
         proj_defines=(),
         parse_only=False,
         virtual=None,
+        watch_x3=False,
     ):
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
         holds what each chip's page must be. The other kernels run into their bounded waits."""
         self.parse_only, self.parsed = parse_only, {}
+        # watch_x3 (with timing, and ONLY when P1 runs alone): a measurement kernel on the landing cores of X3 stamps
+        # the last arrival and takes the arrival counts, which are P2's relays' to take when P2 follows
+        self.watch_x3 = watch_x3
         self.feeds = {}  # (program, coord) -> [(compute kernel, buffer, tiles it waits for, tiles pushed in every outcome)]
         # virtual: (mesh rows, mesh columns) of partners that do not take part, for ONE chip without a fabric
         # connection: P2 then runs its whole X4 as if they did. Their partials are written into the landings by the
@@ -538,7 +542,7 @@ class AttnLayer:
             desc.cbs = list(desc.cbs) + list(s_desc.cbs)
             desc.semaphores = list(desc.semaphores) + list(s_desc.semaphores)
             io += s_io
-        if self.timing and not root:  # measurement: when the last chip of each head group has landed its queries
+        if self.timing and self.watch_x3 and not root:  # measurement: the last landing of each head group's queries
             rt = ttnn.RuntimeArgs()
             for g, (x, y) in enumerate(MERGE):
                 rt[x][y] = [sum(1 for c in topo.chips if topo.chip(c) // 4 == g)]

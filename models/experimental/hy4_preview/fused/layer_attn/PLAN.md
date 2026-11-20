@@ -353,6 +353,20 @@ pcc 0.99990 to 0.999997: the FP8 pack's rounding, or the softmax's sensitivity w
 (tests/test_decoder_layer.py). The stored rows and the selection are the
 host's in this test (the append kernel is not built; the selection is every cached position).
 
+The attention half as ONE trace, P1 then P2, 32 chips, 8 rows (tests/test_layer.py test_latency, log
+mk8a_layer_latency; "recommended" projections, random weights and rows, every user's 2048 picks spread at random
+over the chips: 36 to 89 rows per chip and user, a slab of 1024 rows per user and chip; on a shared-indexer layer the
+context length enters only through which rows are read):
+| | us per step |
+|---|---|
+| 8 steps per trace | 274.3 |
+| a trace of its own | 303.2 |
+374 tokens/s for 8 rows if all 78 layers were this half alone; with the MLP half's 276 us the layer is 550 us:
+186 tokens/s for 8 rows. The ttnn form of the same stages: PERF.md's attention rows (not re-measured here).
+A run of the stamped build with a measurement kernel that took P2's arrival counts left status words on 31 chips
+and every kernel still ended (same log): the bounded-wait path with garbage through attention and the merges ends
+the program.
+
 ## 13. Cost per additional row, and what limits rows per pass (E, from the pieces' numbers)
 | stage | 8 rows (E / piece) | per additional row | what holds 8 |
 |---|---|---|---|
