@@ -1347,3 +1347,22 @@ scalar on 31, the control with BFP4 experts on 30, the device on 28: the device 
 under 0.16) and 0.0005 in logits pcc below its formats' floor, and the floor itself is at the reference's own
 spread in tokens. The scalar takes the stored rows' control from 0.99849 back to 0.99945 (the golden's rows:
 0.99967), as on the old reference.
+
+## 36. 78 layers on the corrected reference (from 2026-11-20 07:21 UTC; test_chain -k accuracy, untraced, latent_scale 1.0430)
+
+The corrected 78-layer golden of the P1022 prompt continues text: after the prompt's `is_decode_mode="False` it
+writes `",` newline `)` newline, closes the code fence and starts a sentence ("The `"); its top-1 probability is
+0.52 on average (min 0.205), its top-1 margins 0.569 to about 1.5 in logits (median 0.819); it shares 0 of 6 tokens
+with the old golden of the same prompt (whose misses on the device were at margins 0.017 and 0.049).
+| P1022 T6, 8 rows (mk11_b78_P1022, 424 s; every status empty, canary clean) | corrected reference | the old reference (sections 18, 25) |
+|---|---|---|
+| greedy token = the reference's (of the 6 distinct steps); its token in the device's top 5 | 8 of 8 rows (6 of 6); 8 of 8 | 3 to 4 of 6; 7 to 8 of 8 |
+| logits pcc (row min) | 0.98393 (0.96399) | 0.9653 (chain), 0.9544 to 0.9575 (real path) |
+| attn_out gain per block of 6 layers | 0.991 0.996 0.996 0.974 0.978 0.985 0.983 0.975 0.986 0.965 0.978 0.964 0.964 | 0.993 .. 0.933 (real path, scaled) |
+| attn_out pcc, min per block | 0.9980 0.9981 0.9966 0.9960 0.9967 0.9952 0.9927 0.9719 0.9659 0.9687 0.9604 0.8832 0.9351 | |
+| mlp_out pcc, min per block | 0.9900 0.9860 0.9719 0.9681 0.9338 0.9642 0.9652 0.9274 0.8902 0.8824 0.7071 0.6300 0.8507 | |
+| streams pcc after layers 5, 11, .., 77 | 0.9988 0.9981 0.9977 0.9974 0.9947 0.9952 0.9912 0.9839 0.9784 0.9689 0.9432 0.9132 0.9978 | 0.9986 .. 0.8801, 0.9092 |
+| streams gain after layers 5, 11, .., 77 | 0.994 0.991 0.991 0.990 0.984 0.987 0.986 0.971 0.977 0.963 0.932 0.894 0.997 | |
+| picks shared with the reference; rows with its 8 experts | 88.9 %; 41.9 % | 84 % |
+One prompt, 8 rows, 6 distinct steps: on the corrected (confident) model the format losses did not flip a token
+here. The reference's own spread at 78 layers, the other contexts and the host controls follow below.
