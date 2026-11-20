@@ -294,3 +294,87 @@ rows, 39 k to 44 k at 16: 1.35x to 1.5x.
 4. The root's site, 33 us, of which the fn pages from DRAM are a large part (the site alone is 21 us at 16 cores
    with resident parameters).
 5. Idle rows: a row mask in the hub (12 to 16 us when some rows are idle).
+
+## 14. Rows per pass: what R = 16 and R = 32 take in this half (plan; nothing built, 2026-11-20)
+Why: block verification of drafted tokens needs 16 to 32 rows a pass, of which 4 to 32 are live; the figure of merit
+is the half's time against LIVE rows and union, with the row mask as the normal case. (M) measured in this piece
+today, (X) measured elsewhere, (E) estimate from the stamps' scaling.
+
+### 14.1 What is built for 8 rows, and what R rows change
+| item | today (8 rows) | R = 16 | R = 32 | kind of change |
+|---|---|---|---|---|
+| row tile | [8, 32] BF16, 512 B; `ROWS` is a define in every MoE kernel and `layout.ROWS` in Python | [16, 32], 1024 B | [32, 32], 2048 B (an ordinary tile) | the kernels take ROWS already; the matmul call and the SFPU row loops do not |
+| expert matmuls (gate\|up, down) | custom_mm / hifi_mm: 8 rows per MVMUL | `hifi_mm16` (fused/fidelity, board-proven in its lab kernel: [16, 32] tiles, 8 MVMULs per K tile and pass, Dense / Default layout, no split accumulators, no merge) | not built: four SrcB faces, 16 MVMULs per K tile and pass, 64 DEST rows per output tile (fidelity GUIDE 6) | a kernel variant per R (gate_up_compute, down_compute); p02 stays exact for BFP4 |
+| their cost per weight tile (X, GUIDE 6) | max(unpack 7.5 ns, 4.2 ns x passes) = 8.3 ns at p02 | 16.6 ns | 33 ns (E) | a gate\|up piece (96 tiles): 0.8 / 1.6 / 3.2 us against 6.9 us of stream per piece (M: 61 us for 49 slots on 48 cores): still stream-bound at 32 rows |
+| down DEST | 4 output tiles of a core in 4 FP32 DEST slots, 6 with DenseSplitAcc | 16 tiles of 16 rows fit (Dense) | 8 tiles of 32 rows fit; a core has 6 | fits |
+| finisher | per unit: 8 partial tiles unpacked, clamp / silu / 2 mul over 8 rows, pack; 6 cores keep up (their loop waits 44 to 51 of 62 us for partial sums, 1 to 2 us for compute, M) | SFPU work x 2, tiles x 2 | x 4 | a finisher has about 3 us per unit before it becomes the bound; x 2 is on the edge, x 4 is not: 12 finisher cores at R = 32 (the relay makes more finishers free of the multicast problem) |
+| x on the chip | hub tensor 98 KB + the same as a CB on EVERY core | 196 KB | 393 KB | does not fit as it is (a gate\|up core: 521 KB of CBs + 702 KB of tensors of 1,427 KB): x must stop being a whole-grid CB at full size. Only the gate\|up and router cores need it; the down cores and finishers do not (allocate it per role: -98 KB x R / 8 on 46 cores is not the issue, the 48 gate\|up cores are): at R = 32 a gate\|up core holds 393 KB of x + 166 KB weight ring + buffers: about 660 KB of CBs if the partial and activation buffers below shrink |
+| partial buffer (FP32, every slot of the run, whole grid) | 180 KB | 360 KB | 721 KB | must become a ring on the finisher cores only (a finisher's slots in flight, not all 11): 8 slots x P x S x 2 tiles = 64 tiles: 64 / 128 / 256 KB on 6 to 12 cores |
+| activation buffer (whole grid) | 68 KB | 135 KB | 270 KB | needed on the down cores (and on the hub with the relay) only |
+| meta page | w[8][80] BF16 + counters, 4.4 KB | w[16][160]: 8.3 KB | w[32][160]: 13.4 KB | MAX_SLOTS 80 -> 160 (union of 32 unrelated rows about 139 + 2, X), MAX_UNITS 640 unchanged at P = 2; one more multicast packet |
+| router scores | one FP32 [8, 32] tile per column | 2 (or one [16, 32]) | 4 (or one [32, 32]) | the router matmul through hifi_mm16 / the 32-row form; its 13 us from x to the tile (M) is not the matmul's own time, see 14.3 |
+| top-8 per row | router_rows: 8 router cores, row r on core r; a core's cut of 256 candidates 19 us (M) | 2 rows a core: cut 38 us | 4 rows a core: 76 us | the cut scales with R on 8 cores: it must leave the router cores' BRISCs (14.3) |
+| hub union | 8 rows read from the picks buffer, 5.7 us with the meta multicast and the release (M) | about 8 us (E) | about 12 us (E) | a loop bound |
+| row mask | one word, 8 bits | 16 bits | 32 bits | none |
+| output buffer on the hub | 98 KB | 196 KB | 393 KB | the down cores should write straight into the sender's staging / the head's landing (PLAN 12): the buffer and its 2 us go |
+| X1' (x from the root to 32 chips) | 98 KB: 7.9 us send side, 3.8 us multicast on the chip (M) | 196 KB: 11 + 7.6 (E: 33 KB / us on the sender, 26 GB/s on the chip) | 393 KB: 17 + 15 | payload parameter; staging on the sender core x R / 8 |
+| X6 (32 partials to the root) | 98 KB a chip: 40 us after the last partial with 4 reduce cores (M) | about 60 (35 with 8 reduce cores and the sum on arrival, E) | about 100 (60, E) | landings: 12 x 24.6 KB per reduce core today: x 2 does not fit with 4 reduce cores, 8 reduce cores at R = 32 need 491 KB x 2 |
+| root site (iHC post + pre + norm) | 33 us for 8 rows, of which about 15 is per-row work on 16 cores (M: 21 with resident fn, launch 5) | about 48 (E) | about 78 (E) | row blocks through the same sweeps (PLAN 12); streams, y, F, x per site core x R / 8 |
+
+### 14.2 The time against live rows and union (E from today's stamps; "all" = row mask, relay, router options)
+Today's half with everything on (32 chips, 8 rows built) is F + e x (U + 2) with e = 1.25 us per slot at the stream's
+rate (M: 61 us for 49 slots on a chip; 2.04 in the first 32-chip table, which had the finisher tail in it) and
+F = site + X1' + router phase + finisher / down tail + X6. A masked row costs nothing in U; it still costs its share of
+everything that moves [R, 32] tiles (site, X1', the x multicast, X6), because those are sized by R, not by live rows.
+So with R = 32 built and 4 live rows the fixed part is the 32-row one. Two ways to make it follow the live rows:
+* (a) row blocks: R = 8 B, the pass's geometry chosen per pass as B_live = ceil(live / 8) blocks with the live rows
+  packed into the lowest blocks by the scheduler; transports and the site move B_live x 98 KB; the matmul form is the
+  one for 8 B_live rows. Needs the three matmul forms (8, 16, 32 rows) in one kernel binary (size) or one program
+  per B (program cache entries x 3: the launch-argument form keeps that at 3 x 3 programs for all layers).
+* (b) one geometry R with a masked tail: simplest, but 4 live rows pay the 32-row site and transports.
+Estimates (E), union from the measured sharing (X, AGGRESSIVE.md: 4 consecutive tokens of one conversation 21, 8: 34,
+16: 53, 32: 66 to 71; unrelated rows 48 / 87 / 139 for 8 / 16 / 32), one program per B as in (a), 8 reduce cores, the
+router cut moved off the BRISCs (14.3), us per call:
+| live rows | geometry | union | site | X1' + x multicast | router phase | experts (1.25 x (U + 2) + 4) | X6 | half |
+|---|---|---|---|---|---|---|---|---|
+| 4, one conversation | 8 | 21 | 33 | 12 | 30 | 33 | 28 | about 136 |
+| 8, one conversation | 8 | 34 | 33 | 12 | 30 | 49 | 28 | about 152 |
+| 8 unrelated | 8 | 48 | 33 | 12 | 30 | 67 | 28 | about 170 |
+| 16, 4 conversations x 4 | 16 | about 60 | 48 | 19 | 36 | 82 | 35 | about 220 |
+| 16 unrelated | 16 | 87 | 48 | 19 | 36 | 115 | 35 | about 253 |
+| 32, 8 conversations x 4 | 32 | about 100 | 78 | 32 | 48 | 132 | 60 | about 350 |
+| 32, one conversation | 32 | 68 | 78 | 32 | 48 | 92 | 60 | about 310 |
+| 32 unrelated | 32 | 139 | 78 | 32 | 48 | 180 | 60 | about 398 |
+Per live row: 34 us at 4 rows, 19 to 21 at 8, 14 to 16 at 16, 10 to 12 at 32: the half's rows per second rise 3 x
+from 4 to 32 rows. The experts are the part that scales with the union alone; everything else is the price of the
+geometry. (The union for mixed blocks, "4 conversations x 4", is my interpolation between the two measured cases.)
+
+### 14.3 What has to be solved first (in this order)
+1. The router cores' cut. 19 us for 8 rows today, all of it instructions on one BRISC per column (256 candidates at
+   about 37 instructions, 2 ns each). It scales with R. Candidates: (a) the NCRISC of the same core, idle once the
+   weights are in, takes half of the rows (bit-equal lists, one local hand-over word); (b) the bias added and the
+   comparison key formed in the SFPU (FP32 bits compare as integers; the tie rule becomes the host router's FP32
+   one instead of Q30: picks must be re-measured on the 640 rows); (c) rows finished on idle expert cores (R cores
+   for R rows, 256 candidates each from raw score rows: 13 us whatever R). (c) is the one that does not grow with R.
+2. L1: x as a per-role buffer, the partial buffer as a ring on the finishers, the activation buffer on the down
+   cores and the hub only, the output written straight to the transport. Without these R = 16 does not fit on a
+   gate|up core; with them R = 32 leaves about 300 KB (E; the mock gives the real figure).
+3. Finisher count against R (6 / 6 to 8 / 12) with the relay.
+4. MAX_SLOTS 160 and the meta page.
+5. The transports' landings with 8 reduce cores (layer_common: not this piece's).
+
+### 14.4 The smallest rung that shows a 16-row MoE chip program
+One chip, given routing (hub.cpp, no router), TP 32 share, `RoutedExperts(rows=16)` as a new constructor parameter
+(default 8: every buffer shape, `to_row_tiles`, `meta_words`, the ROWS define), max_slots 33:
+* kernels: gate_up_compute_hifi.cpp and down_compute_hifi.cpp calling `hifi_mm16_block_init` / `hifi_mm16_block`
+  when ROWS is 16 (Default / Dense layout, no merge); finish_compute.cpp's SFPU row loops over ROWS / 2 register
+  groups a face (four instead of two; projections' note in fidelity GUIDE 8 lists the same change) and the
+  finisher's scale tile for 16 rows; nothing else: readers, writers, hubs and the relay move bytes and counts.
+* L1 on one chip with max_slots 33: x 196 KB as hub tensor and CB, partial buffer 6 slots x 16 tiles x 2 KB = 190 KB,
+  activation 68 KB: fits without the restructuring of 14.3 (2).
+* checks: the output of 16 rows against `partial_golden` with BFP4-rounded weights (the 8-row threshold), rows
+  0..7 bit-equal to the 8-row program on the same x and union (the 16-row matmul accumulates each row on its own),
+  the static audits, then the traced latency for unions of 16 / 32 against the 8-row program: the per-slot cost at
+  16 rows (expected: unchanged while the stream bounds it).
+* ladder: mock; one chip (a new compute form: health test after it); then the router with 16 rows as its own rung.
+Not in the rung: the transports and the site at 16 rows (other pieces), 32 rows (needs the matmul form first).

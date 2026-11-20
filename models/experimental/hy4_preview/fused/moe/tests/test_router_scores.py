@@ -28,7 +28,17 @@ from models.experimental.hy4_preview.fused.moe.program import MOCK, RoutedExpert
 from models.experimental.hy4_preview.reference import hf_harness
 
 E = 256
-FORMS = ["matmul", "hifi4", "hifi4_plain"]
+# form -> RoutedExperts options ("matmul": the program as it was)
+FORMS = {
+    "matmul": {},
+    "hifi4": dict(router_mm="hifi4"),
+    "hifi4_plain": dict(router_mm="hifi4_plain"),
+    # everything of the router: the weights buffered before x, 48 K tiles a matmul call, the rows finished on the
+    # router cores; and the same in the launch-argument form with the row mask (every row decoding)
+    "router": dict(router_mm="hifi4_plain", router_prefetch=144, router_rows=True),
+    "router_launch": dict(router_mm="hifi4_plain", router_prefetch=144, router_rows=True, stream_rt=True, bias_rt=True, row_mask=True),
+    "all": dict(router_mm="hifi4_plain", router_prefetch=144, router_rows=True, fin_count="relay", row_mask=True),
+}
 DUMP = Path("/mnt/data/zni/hy4/logs/mlpt_hist")
 LAYERS = range(1, 6)
 
@@ -36,14 +46,14 @@ LAYERS = range(1, 6)
 def build(device, form, **kw):
     op = RoutedExperts(
         device, L.tp_share(32), router=True, num_experts=E, n_plain=1, plain_id0=E, plain_terms=2, router_candidates=True,
-        mode="rect", down_per_bank=4, router_mm=form, **kw,
+        mode="rect", down_per_bank=4, **FORMS[form], **kw,
     )  # fmt: skip
     sh = op.share
     rows = lambda stride: 64 if MOCK else (E + 2) * stride // L.BFP4_TILE_BYTES * L.TILE
     return op, L.to_device_stream(device, torch.zeros(rows(sh.gate_up_stride), 256)), L.to_device_stream(device, torch.zeros(rows(sh.down_stride), 256))
 
 
-@pytest.mark.parametrize("form", FORMS)
+@pytest.mark.parametrize("form", list(FORMS))
 def test_board(device, form):
     op, w_gu, w_dn = build(device, form)
     if MOCK:
