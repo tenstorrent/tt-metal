@@ -1,0 +1,114 @@
+######## T1=
+loadavg (42.37646484375, 52.7333984375, 56.4013671875) cpus 64
+torch 2.11.0+cpu threads 32 prompt tokens of t701 shape A: 33
+== 1344x768 10s t2va (243f): L=33 -> seq 73419, L=41 -> seq 73427, rung 73728/73728
+  host build_packed_sequence       1.04 ms
+  host digest                      1.70 ms
+  host build_rope_tables           6.56 ms
+  host prepare_rope_tables        16.71 ms
+  host build_slot_routing          0.04 ms
+  host adaln_indices               0.09 ms
+  host tilerow_remap               0.38 ms
+  host sum                       26.52 ms
+  cos       rows that differ at the same row: 72600 = 98.47%   media rows that differ after shifting by dL: 100.0%
+  sin       rows that differ at the same row: 72600 = 98.47%   media rows that differ after shifting by dL: 100.0%
+  adaln     rows that differ at the same row: 16 =  0.02%   media rows that differ after shifting by dL:   0.0%
+  tsi       rows that differ at the same row: 16 =  0.02%   media rows that differ after shifting by dL:   0.0%
+  tile_map  entries that differ:   0.0%
+  expanded  entries that differ:   0.2%
+== 1344x768 10s fl2va first+last (243f): L=33 -> seq 75435, L=41 -> seq 75443, rung 75520/75520
+  host build_packed_sequence       1.13 ms
+  host digest                      1.70 ms
+  host build_rope_tables          13.30 ms
+  host prepare_rope_tables        16.66 ms
+  host build_slot_routing          0.05 ms
+  host adaln_indices               0.10 ms
+  host tilerow_remap               0.48 ms
+  host sum                       33.42 ms
+  cos       rows that differ at the same row: 74616 = 98.80%   media rows that differ after shifting by dL: 100.0%
+  sin       rows that differ at the same row: 74616 = 98.80%   media rows that differ after shifting by dL: 100.0%
+  adaln     rows that differ at the same row: 24 =  0.03%   media rows that differ after shifting by dL:   0.0%
+  tsi       rows that differ at the same row: 24 =  0.03%   media rows that differ after shifting by dL:   0.0%
+  tile_map  entries that differ:   0.0%
+  expanded  entries that differ:   0.4%
+== 1344x768 6s t2va (141f): L=33 -> seq 42839, L=41 -> seq 42847, rung 63488/63488
+  host build_packed_sequence       1.21 ms
+  host digest                      1.12 ms
+  host build_rope_tables          13.17 ms
+  host prepare_rope_tables        11.61 ms
+  host build_slot_routing          0.03 ms
+  host adaln_indices               0.10 ms
+  host tilerow_remap               0.45 ms
+  host sum                       27.70 ms
+  cos       rows that differ at the same row: 42360 = 66.72%   media rows that differ after shifting by dL: 100.0%
+  sin       rows that differ at the same row: 42360 = 66.72%   media rows that differ after shifting by dL: 100.0%
+  adaln     rows that differ at the same row: 16 =  0.03%   media rows that differ after shifting by dL:   0.0%
+  tsi       rows that differ at the same row: 16 =  0.03%   media rows that differ after shifting by dL:   0.0%
+  tile_map  entries that differ:   0.0%
+  expanded  entries that differ:   0.2%
+#### with one CPU-bound Python thread running (GIL contention)
+  host build_packed_sequence     259.18 ms   (quiet 1.04)
+  host digest                     27.30 ms   (quiet 1.70)
+  host build_rope_tables         223.28 ms   (quiet 6.56)
+  host prepare_rope_tables       146.03 ms   (quiet 16.71)
+  host build_slot_routing         15.48 ms   (quiet 0.04)
+  host adaln_indices              43.83 ms   (quiet 0.09)
+  host tilerow_remap             586.73 ms   (quiet 0.38)
+  host sum                     1301.83 ms   (quiet 26.52)
+######## T1=1
+loadavg (41.44287109375, 51.89599609375, 56.05029296875) cpus 64
+torch 2.11.0+cpu threads 1 prompt tokens of t701 shape A: 33
+== 1344x768 10s t2va (243f): L=33 -> seq 73419, L=41 -> seq 73427, rung 73728/73728
+  host build_packed_sequence       1.15 ms
+  host digest                      1.69 ms
+  host build_rope_tables          37.37 ms
+  host prepare_rope_tables        74.87 ms
+  host build_slot_routing          0.02 ms
+  host adaln_indices               0.10 ms
+  host tilerow_remap               0.34 ms
+  host sum                      115.53 ms
+  cos       rows that differ at the same row: 72600 = 98.47%   media rows that differ after shifting by dL: 100.0%
+  sin       rows that differ at the same row: 72600 = 98.47%   media rows that differ after shifting by dL: 100.0%
+  adaln     rows that differ at the same row: 16 =  0.02%   media rows that differ after shifting by dL:   0.0%
+  tsi       rows that differ at the same row: 16 =  0.02%   media rows that differ after shifting by dL:   0.0%
+  tile_map  entries that differ:   0.0%
+  expanded  entries that differ:   0.2%
+== 1344x768 10s fl2va first+last (243f): L=33 -> seq 75435, L=41 -> seq 75443, rung 75520/75520
+  host build_packed_sequence       1.36 ms
+  host digest                      1.71 ms
+  host build_rope_tables          46.85 ms
+  host prepare_rope_tables        51.54 ms
+  host build_slot_routing          0.04 ms
+  host adaln_indices               0.10 ms
+  host tilerow_remap               0.37 ms
+  host sum                      101.96 ms
+  cos       rows that differ at the same row: 74616 = 98.80%   media rows that differ after shifting by dL: 100.0%
+  sin       rows that differ at the same row: 74616 = 98.80%   media rows that differ after shifting by dL: 100.0%
+  adaln     rows that differ at the same row: 24 =  0.03%   media rows that differ after shifting by dL:   0.0%
+  tsi       rows that differ at the same row: 24 =  0.03%   media rows that differ after shifting by dL:   0.0%
+  tile_map  entries that differ:   0.0%
+  expanded  entries that differ:   0.4%
+== 1344x768 6s t2va (141f): L=33 -> seq 42839, L=41 -> seq 42847, rung 63488/63488
+  host build_packed_sequence       0.65 ms
+  host digest                      0.96 ms
+  host build_rope_tables          30.14 ms
+  host prepare_rope_tables        61.18 ms
+  host build_slot_routing          0.02 ms
+  host adaln_indices               0.06 ms
+  host tilerow_remap               0.31 ms
+  host sum                       93.32 ms
+  cos       rows that differ at the same row: 42360 = 66.72%   media rows that differ after shifting by dL: 100.0%
+  sin       rows that differ at the same row: 42360 = 66.72%   media rows that differ after shifting by dL: 100.0%
+  adaln     rows that differ at the same row: 16 =  0.03%   media rows that differ after shifting by dL:   0.0%
+  tsi       rows that differ at the same row: 16 =  0.03%   media rows that differ after shifting by dL:   0.0%
+  tile_map  entries that differ:   0.0%
+  expanded  entries that differ:   0.2%
+#### with one CPU-bound Python thread running (GIL contention)
+  host build_packed_sequence     360.34 ms   (quiet 1.15)
+  host digest                     22.46 ms   (quiet 1.69)
+  host build_rope_tables         236.21 ms   (quiet 37.37)
+  host prepare_rope_tables       219.54 ms   (quiet 74.87)
+  host build_slot_routing         15.29 ms   (quiet 0.02)
+  host adaln_indices              46.11 ms   (quiet 0.10)
+  host tilerow_remap             505.18 ms   (quiet 0.34)
+  host sum                     1405.13 ms   (quiet 115.53)
