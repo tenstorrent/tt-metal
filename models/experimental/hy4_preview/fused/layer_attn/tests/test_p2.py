@@ -382,6 +382,34 @@ def test_mock16(mesh_device):
     logger.info("HY4_MK8A p2 mock 16 rows: P2 and its attention stage compiled")
 
 
+@galaxy
+def test_mock_shared(mesh_device):
+    """The 8-row programs on the 16-row layout: a second AttnLayer(rows=8, host=the 16-row layer) with the host's
+    arena (at the 16-row offsets), words, rope tiles, site and weight streams. Compiles its P1 and P2 for 32 chips
+    beside the 16-row P2 and reports what L1 address space the second program set takes."""
+    if not A.is_mock():
+        pytest.skip("the mock's compile and size check")
+    l1 = lambda: ttnn.get_memory_view(mesh_device, ttnn.BufferType.L1).total_bytes_allocated_per_bank
+    case16 = Case2(mesh_device, rows=16, sink_args=True)
+    with16 = l1()
+    case16.a.run_p2()
+    case8 = Case2(mesh_device, host=case16.a, sink_args=True)
+    a = case8.a
+    assert a.arena is case16.a.arena and a.words is case16.a.words and a.site is case16.a.site
+    assert a.post.weights is case16.a.post.weights and a.lay.arena == case16.a.lay.arena
+    logger.info(
+        f"HY4_MK8A shared mock: persistent L1 per core with the 16-row layer {with16} B, with the 8-row program set "
+        f"beside it {l1()} B (+ {l1() - with16} B); the 8-row set's offsets: column staging {a.lay.col}, row staging "
+        f"{a.lay.row_stage}, column / row landing {a.lay.m_col} / {a.lay.m_row}, post out {a.lay.post_out}"
+    )
+    a.run_p2()
+    a.run_p1(post=True)
+    case16.a.run_p2()
+    cb_report(mesh_device, a, lambda c: a._p2_chip(c, "all"), (("root", (0, 0)), ("other", (0, 1))), program="p2")
+    cb_report(mesh_device, a, lambda c: a._p1_chip(c, True), (("root", (0, 0)), ("other", (0, 1))), program="p1")
+    logger.info("HY4_MK8A shared mock: the 8-row P1 and P2 compiled on the 16-row layout beside the 16-row P2")
+
+
 def stage_times(case, label):
     """Stamps of the last run (HY4L_TIMING builds), per chip on its own clock, us after its kernels started."""
     a = case.a
