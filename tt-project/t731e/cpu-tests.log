@@ -1,0 +1,12 @@
+2026-11-20 23:22:25.748 | DEBUG    | ttnn:<module>:78 - Initial ttnn.CONFIG:
+Config{cache_path=/home/smarton/.cache/ttnn,model_cache_path=/home/smarton/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_graph_python_stack_traces=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,std::nullopt}
+ImportError while loading conftest '/home/smarton/fasth3/tt-metal/tt-project/worktrees/t731/conftest.py'.
+conftest.py:22: in <module>
+    from models.ttt_compat.demo.trace_region_config import get_logical_sku, get_supported_trace_region_size
+models/ttt_compat/demo/trace_region_config.py:11: in <module>
+    from models.common.utility_functions import is_blackhole, is_quasar, is_wormhole_b0
+models/common/utility_functions.py:9: in <module>
+    from tt_py_test_utils_common import utility_functions as _impl
+tt_py_test_utils_common/utility_functions.py:18: in <module>
+    from ttnn.comparison import comp_pcc, comp_ulp, ulp
+E   ModuleNotFoundError: No module named 'ttnn.comparison'
