@@ -2445,22 +2445,31 @@ work on the critical path: a leaner program (the idx kernels as one group with t
 place to look if P1 of a full layer matters; no own position reached a final table in the AgentX test's random
 keys (the golden case shows it); the corrected goldens stop at 3,005 positions.
 
-## 25. State at the pause (2026-11-20, 15:00 UTC; the project owner paused the work)
-**In hy4-kernel/dev: nothing of this session.** Dev's head is ef12abf6ab0 (fused/model's commits); this piece's last
-commits in it are 27fbcdc9f9e (the fixed merge order) and the PLAN commits 31ef17d01df, 9993a7f687d.
+## 25. State at the pause (2026-11-20, 15:00 to 16:30 UTC; the project owner paused the work; no board job since)
+**In hy4-kernel/dev** (landed during the pause at the lead's word, mock only): on top of beadae2e035, one commit an
+item: 1af17042d0d fused/sparse_mla `layout.selection_table_frames` (host-tested); 75387cb318e rung (c): P1 at 16 rows
+(fused/ihc_site `View`, `NormOut.block` / HY4_IHC_ROW_BLOCK, the fetch stamps HY4_IHC_FETCH_STAMPS; layer_attn
+`AttnLayer(rows=16)` P1, the latent append at 16 rows, the tests); and the commit that holds this section (the
+scan's centre measured, the host scripts, this file). Regression before it: from a clean checkout of dev
+ef12abf6ab0 with the three commits, one mock session over fused/model, collective, projections, sparse_mla,
+layer_attn, indexer_scan and ihc_site (log `mk8a_p1r16_regress`): fused/model's 249 logged lines equal dev's own
+(`mk8a_p1r16_regress_base`) once wall-clock figures, source line numbers in labels and the print order of one set of
+addresses are masked; 503 passed, 49 skipped; the 148 failures were all fused/ihc_site's cases finding the mock's
+L1 full (dev's own behaviour in a mixed session: fused/model's host-write registry stayed installed and held every
+L1 tensor written from the host; fixed in dev by beadae2e035; fused/ihc_site alone from the same checkout: 250
+passed, `mk8a_p1r16_regress_ihc`). Then the three commits replayed onto beadae2e035 without a conflict and one more
+mock session on that tree with fused/model's test_mock.py, layer_attn and ihc_site together (log
+`mk8a_p1r16_regress2`): 460 passed, 18 skipped, no failure, ihc_site's cases among them. (A control on dev
+ef12abf6ab0, `test_p2.py` then ihc_site in one session without fused/model, `mk8a_p1r16_regress_base_p2_ihc`: 312
+passed, 1 skipped: the 16-row mock cases of test_p2.py that return without releasing their layer are not a second
+holder of L1.) Default text of the three changed kernels identical to dev's
+with their switches off.
 **Only in worktrees** (all local, nothing pushed):
-- `/mnt/data/zni/hy4/kernel/wt-attn`, branch `hy4-kernel/attn-p1r16` (based on 9993a7f687d): everything of this
-  session as work-in-progress commits; the files there are the newest of everything.
-- `/mnt/data/zni/hy4/kernel/wt-reg-new`, branch `hy4-kernel/attn-p1r16-land` = dev ef12abf6ab0 + what is meant for
-  dev, one commit an item: (1) fused/sparse_mla `layout.selection_table_frames` (host-tested); (2) rung (c): P1 at 16
-  rows (fused/ihc_site `View`, `NormOut.block` / HY4_IHC_ROW_BLOCK, the fetch stamps HY4_IHC_FETCH_STAMPS; layer_attn
-  `AttnLayer(rows=16)` P1, the latent append at 16 rows, the tests); (3) the scan's centre measured (host scripts)
-  with this file. To enter dev it needs: the mock regression from that checkout over fused/model, collective,
-  projections, sparse_mla, layer_attn, indexer_scan, ihc_site (log `mk8a_p1r16_regress`), its fused/model lines
-  compared with dev's own (`mk8a_p1r16_regress_base`: 42 passed, 2 skipped, 249 HY4_MK11 lines) with wall-clock
-  figures, source line numbers in labels and the order of one set of addresses masked; dev must still be at
-  ef12abf6ab0 or the branch is rebased and the regression repeated. Whether that regression had ended and compared
-  clean at the pause: see the last lines of this section.
+- `/mnt/data/zni/hy4/kernel/wt-attn`, branch `hy4-kernel/attn-p1r16` (based on 9993a7f687d, NOT rebased): the
+  session's work-in-progress commits; what it has that dev has not: the BF16 form of fn^T, `tests/test_block.py`
+  with the `slot_of` hook and `**kw` in `tests/test_full.py`, `tests/test_full16_mock.py`. Take those files from
+  its tip onto a new branch from dev; everything else of it is in dev.
+- `/mnt/data/zni/hy4/kernel/wt-reg-new`, branch `hy4-kernel/attn-p1r16-land`: what was landed (equal to dev).
 - `/mnt/data/zni/hy4/kernel/wt-reg-base`: a clean checkout of dev at ef12abf6ab0 (detached; throwaway).
 - `/mnt/data/zni/hy4/kernel/wt-attn2`, branch `hy4-kernel/attn-rows-dev` (00669c641c5): untouched (item 4's stamps).
 **Built and proven on the board this session** (19.15; every job at its first run, no timeout, health checks after
@@ -2486,7 +2495,7 @@ merge orders; the site's fetch stamps. Measured on the host: the scan's centre (
 three step-latency jobs (`mk8a_step16_latency_fixed`, `_stamps`, `_stamps_fixed`), each followed by a passing P2 solo
 and 32-chip collective test. The queued BF16 job was cancelled by its own pids while it waited for the lock.
 **Order of what remains (lead, 2026-11-20):**
-1. Rung (c) into dev from `hy4-kernel/attn-p1r16-land` (above), one message to the lead when it is in.
+1. (done: rung (c) is in dev.)
 2. The BF16 fn^T form on the board by its ladder; the site's time to the lead; then remedy 1 of 19.15 (the second
    site reading the first's L1 copy) looked at again with the BF16 fetch as the baseline.
 3. The block test on the board with its note (19.16); its results into 19.16; then into dev with the regression.
