@@ -56,6 +56,11 @@ def gb(mesh):
     return round(pb.dram(mesh)["allocated_gb"], 3)
 
 
+def l1_view(mesh):
+    v = ttnn.get_memory_view(mesh, ttnn.BufferType.L1)
+    return v.total_bytes_allocated_per_bank, v.largest_contiguous_bytes_free_per_bank
+
+
 @galaxy
 @pytest.mark.timeout(0)
 def test_real(mesh_device):
@@ -63,48 +68,56 @@ def test_real(mesh_device):
     marks = {}
 
     def mark(name, t0):
-        marks[name] = (round(time.perf_counter() - t0, 1), gb(mesh))
-        l1 = ttnn.get_memory_view(mesh, ttnn.BufferType.L1)
+        marks[name] = (round(time.perf_counter() - t0, 1), gb(mesh)) + l1_view(mesh)
         logger.info(
-            f"HY4_MK11 real {name}: {marks[name][0]} s, DRAM per chip {marks[name][1]} GB, L1 tensors "
-            f"{l1.total_bytes_allocated_per_bank} B per core, largest free L1 block {l1.largest_contiguous_bytes_free_per_bank} B"
+            f"HY4_MK11 real {name}: {marks[name][0]} s, DRAM per chip {marks[name][1]} GB, L1 tensors {marks[name][2]} B per core, "
+            f"largest free L1 block {marks[name][3]} B"
         )
 
-    # 1. the fused step's L1 state
-    t0 = time.perf_counter()
-    chain = TC.Chain(mesh, load=False)
-    st, g, N, n = chain.st, chain.g, chain.N, chain.n
-    steps = g["meta"]["steps"]
-    mark("1 fused L1 state", t0)
+    g = TC.hf_harness.find_decode_golden(TC.LAYERS, TC.PROMPT)
+    N, n, steps = g["meta"]["prompt_len"], TC.LAYERS, g["meta"]["steps"]
     layout = BlockCyclicLayout()
-    bridge = None
+    tokens = [int(v) for v in g["input_ids"][: N + steps - 1]]
+    bridge = chain = None
+    kv = None
     try:
-        tokens = [int(v) for v in g["input_ids"][: N + steps - 1]]
+        mark("0 mesh open", time.perf_counter())
         if not is_mock():
-            # 2. the prefill stack
+            # 1. the prefill stack, with nothing of ours on the device
             t0 = time.perf_counter()
             bridge = pb.PrefillBridge(mesh, num_layers=n, num_users=USERS, max_seq_len=MAX_SEQ)
             bridge.build()
-            mark("2 prefill stack built", t0)
-            # 3. prefill
+            mark("1 prefill stack built", t0)
+            # 2. prefill
             t0 = time.perf_counter()
             for user in range(USERS):
                 bridge.prefill(tokens, user=user)
-            mark(f"3 prefill of {len(tokens)} tokens into {USERS} slots", t0)
-            # 4. the swap
+            mark(f"2 prefill of {len(tokens)} tokens into {USERS} slots", t0)
+            # 3. the swap
             t0 = time.perf_counter()
             bridge.release_model()
-            mark("4 prefill weights released", t0)
+            mark("3 prefill weights released", t0)
             kv = bridge.kv_caches.kvpe.storage
             # a program of ours that cannot stall anything, before the first fused program: one data-movement kernel
             # on one core of every chip
-            before = st.sanity_counts()
-            Stack.launch([("sanity", *st.sanity_program())])
-            after = st.sanity_counts()
+            from models.experimental.hy4_preview.fused.layer_common import transport as tp
+            from models.experimental.hy4_preview.fused.model import program as MP
+
+            words = tp.core_buffer(mesh, [MP.CANARY_CORE], 256, ttnn.uint32, width=16)
+            ttnn.synchronize_device(mesh)
+            before = MP.sanity_counts(words)
+            Stack.launch([("sanity", *MP.sanity_program(mesh, words))])
+            ttnn.synchronize_device(mesh)
+            after = MP.sanity_counts(words)
             ok = sum(a[0] == b[0] + 1 and a[1] == b[1] + 1 for a, b in zip(after, before))
             logger.info(f"HY4_MK11 real sanity program after the release: ran and counted on {ok} of {len(after)} chips")
             assert ok == len(after), f"the sanity program after the prefill stack's release: {after}"
-        # 5. the decode weights
+            ttnn.deallocate(words)
+        # 4. the fused step's L1 state and the decode weights
+        t0 = time.perf_counter()
+        chain = TC.Chain(mesh, load=False)
+        st = chain.st
+        mark("4 fused L1 state (arena 307,200 B and the rest)", t0)
         t0 = time.perf_counter()
         chain.load_layers()
         mark("5 fused decode weights loaded", t0)
@@ -142,11 +155,14 @@ def test_real(mesh_device):
         mark("6 the fused step, untraced, with the host's reads", t0)
         TC.table(records, heads, label)
         canary = st.canary_summary()
-        logger.info(f"HY4_MK11 real canary: {canary}; phases (s, DRAM GB per chip): {marks}; high-water {max(v[1] for v in marks.values())} GB")
+        logger.info(
+            f"HY4_MK11 real canary: {canary}; phases (s, DRAM GB per chip, L1 tensors B, largest free L1 block B): {marks}; DRAM "
+            f"high-water {max(v[1] for v in marks.values())} GB"
+        )
         for kind, v in canary.items():
             assert v["found"] == 0 and v["timeouts"] == 0 and v["checks"] == v["runs"], f"canary {kind}: {v}"
     finally:
-        if chain.sel is not None:
+        if chain is not None and chain.sel is not None:
             ttnn.deallocate(chain.sel)
         if bridge is not None:
             bridge.close()
