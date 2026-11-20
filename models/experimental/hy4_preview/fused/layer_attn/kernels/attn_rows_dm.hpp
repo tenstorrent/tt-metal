@@ -39,4 +39,14 @@ FORCE_INLINE void take_field(uint32_t i, uint32_t p, uint32_t n) {
     noc_async_atomic_barrier();
 }
 
+// Stamps of the 16-row kernels beyond layer_common's five (HY4L_TIMING builds only; the low 32 bits of the wall
+// clock): words A_STAMPS .. of this piece's words on the core that stamps (free on every core but the sender core,
+// whose words from 32 on are the hand-over words).
+constexpr uint32_t A_STAMPS = 32;
+FORCE_INLINE void stamp16([[maybe_unused]] uint32_t n) {
+#if HY4L_TIMING
+    word(A_STAMPS + n)[0] = get_timestamp_32b();
+#endif
+}
+
 }  // namespace hy4a

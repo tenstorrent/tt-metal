@@ -18,6 +18,13 @@
 //                 staging p themselves), take n off, hand the row op over (n partials; landing slot p; staging p).
 // A wait that runs out leaves its code in this core's status word and the kernel carries on, so the program ends.
 //
+// Stamps (HY4L_TIMING; layer_common's five on this core): 0 start; per sub-pass p: 1 + 2 p its last column op handed
+// over (the attention's final partials of every head group were packed and pulled), 2 + 2 p its row op handed over
+// (every live merge core's column result was in the row staging). In that build the kernel also
+// leaves in this piece's words 29 and 30 what byte 1 of the next head group's count word held when sub-pass 0's
+// column hand-overs were done and when its row op was handed over: how many of sub-pass 1's final partials were
+// already packed then.
+//
 // Runtime args: own group, partial address on an attention core, partial bytes, column staging address, slot bytes,
 // ready word address, row op (0xFFFF: none), hand-over table address, then per group 0..7 its op (0xFFFF: none),
 // then per S-block 0..7 the NoC x | y << 16 of its attention core of group 0 (group g is at x + g % 4, y + g / 4).
@@ -78,6 +85,7 @@ void kernel_main() {
 
     uint32_t last[2] = {NONE, NONE};  // the op that last used each column staging slot
     uint32_t sent = 0;
+    hy4l::stamp(0);
     for (uint32_t p = 0; p < hy4r::SUBPASSES; ++p) {
         const uint32_t n = hy4r::live_count(mask, p);
         for (uint32_t g = 0; g < GROUPS; ++g) {
@@ -107,6 +115,13 @@ void kernel_main() {
             last[slot] = op;
             ++sent;
         }
+        hy4l::stamp(1 + 2 * p);
+#if HY4L_TIMING
+        if (p == 0) {  // sub-pass 1's final partials of the next head group that are packed by now
+            invalidate_l1_cache();
+            hy4a::word(29)[0] = hy4r::field(hy4a::word(hy4a::C_GROUP + (own + 1) % GROUPS)[0], 1);
+        }
+#endif
         if (row_op != NONE) {
             if (n != 0 && hy4a::wait_field(hy4a::C_ROW, p, n, hy4a::ST_ROW)) {
                 hy4a::take_field(hy4a::C_ROW, p, n);
@@ -114,5 +129,12 @@ void kernel_main() {
             settle(row_op);
             hand_over(row_op, n * part_bytes, p * slot_bytes, p * slot_bytes);
         }
+        hy4l::stamp(2 + 2 * p);
+#if HY4L_TIMING
+        if (p == 0) {
+            invalidate_l1_cache();
+            hy4a::word(30)[0] = hy4r::field(hy4a::word(hy4a::C_GROUP + (own + 1) % GROUPS)[0], 1);
+        }
+#endif
     }
 }

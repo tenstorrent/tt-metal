@@ -15,6 +15,9 @@
 // Every wait on another core is bounded as in attn_merge_dm.cpp, and every chain delivers exactly the partials the
 // merge kernel waits for whatever happens.
 //
+// Stamps (HY4L_TIMING): layer_common's 0 start and 4 end; per chain (sub-pass p) in this piece's words 32 + 4 p ..:
+// local partial in, column partials in, row partials in, ctx written.
+//
 // Compile-time args: n_col, n_row, cb_acc_ms, cb_acc_o, cb_send_ms, cb_send_o, cb_sink, cb_final, cb_in, cb_ctl.
 // Runtime args: merge core index, own column, expected column sources (bits), expected row sources, attention core
 // (i, own group) NoC x | y << 16, partial address there, column landing address, row landing address, sender core,
@@ -166,12 +169,14 @@ void kernel_main() {
         cb_push_back(cb_sink, PART_TILES);
 #endif
         hy4l::stamp(1);
+        hy4a::stamp16(4 * p);
 
         if constexpr (n_col > 0) {
             pull_stage(
                 hy4a::A_COLMASK, col_mask << shift, shift, col_landing + p * GROUP_BYTES, place, hy4a::ST_COL, n_col);
         }
         hy4l::stamp(2);
+        hy4a::stamp16(4 * p + 1);
 
         if constexpr (n_row > 0) {
             // the column result (or the local partial): to the other chips of the row, and kept as the first operand
@@ -189,6 +194,7 @@ void kernel_main() {
                 hy4a::A_ROWMASK, row_mask << shift, shift, row_landing + p * GROUP_BYTES, place, hy4a::ST_ROW, n_row);
         }
         hy4l::stamp(3);
+        hy4a::stamp16(4 * p + 2);
 
         // the normalised result of the head group: rows = heads; this chip owns heads 2 col and 2 col + 1 of it
         const bool merged = wait_pages(cb_final, O_TILES);
@@ -211,6 +217,7 @@ void kernel_main() {
         }
         noc_semaphore_inc(core_addr(post_hub, hy4a::word_addr(hy4a::A_CTX)), 1);
         noc_async_atomic_barrier();
+        hy4a::stamp16(4 * p + 3);
     }
     hy4l::stamp(4);
 }

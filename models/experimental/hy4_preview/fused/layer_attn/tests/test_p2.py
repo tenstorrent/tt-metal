@@ -439,6 +439,45 @@ def stage_times(case, label):
     )
 
 
+def chain_times(case, label):
+    """The 16-row kernels' own stamps of the last launch (HY4L_TIMING builds; data-movement kernels only): per merge
+    core and chain (sub-pass) when its local partial was in, its column partials, its row partials, its ctx rows
+    written, us after that core's kernel started; the coordinator's column and row hand-overs of each sub-pass, us
+    after its start, and how many of sub-pass 1's final partials of one head group were packed at two of them."""
+    a = case.a
+    us = lambda ticks: (int(ticks) & 0xFFFFFFFF) * CYCLE_NS / 1000.0
+    tw, aw = a.t.read_words(), a.read_words()
+    index = lambda core: core[1] * a.grid[0] + core[0]
+    names = ("local partial in", "column partials in", "row partials in", "ctx written")
+    for p in range(2):
+        rows = {n: [] for n in names}
+        for c in a.topo.chips:
+            for i, m in enumerate(A.MERGE):
+                if not case.live(8 * p + i):
+                    continue
+                t0 = int(a.t.core_words(tw[c], m)[8])
+                for k, n in enumerate(names):
+                    rows[n].append(us(int(aw[c][index(m)][32 + 4 * p + k]) - t0))
+        for n, v in rows.items():
+            if v:
+                logger.info(f"HY4_MK8A {label} chain of sub-pass {p}, us after the merge core's kernel started: {n}: min {min(v):.1f} median {statistics.median(v):.1f} max {max(v):.1f}")
+    coord = {n: [] for n in ("sub-pass 0 column ops handed over", "sub-pass 0 row op handed over", "sub-pass 1 column ops handed over", "sub-pass 1 row op handed over")}
+    seen = {"column": [], "row": []}
+    for c in a.topo.chips:
+        w = [int(v) for v in a.t.core_words(tw[c], A.SENDER)[[8, 9, 10, 11, 15]]]
+        for k, n in enumerate(coord):
+            coord[n].append(us(w[k + 1] - w[0]))
+        seen["column"].append(int(aw[c][index(A.SENDER)][29]))
+        seen["row"].append(int(aw[c][index(A.SENDER)][30]))
+    for n, v in coord.items():
+        logger.info(f"HY4_MK8A {label} coordinator, us after its start: {n}: min {min(v):.1f} median {statistics.median(v):.1f} max {max(v):.1f}")
+    logger.info(
+        f"HY4_MK8A {label} coordinator: final partials of sub-pass 1 (one head group, of {bin((case.mask >> 8) & 0xFF).count('1')}) already "
+        f"packed when sub-pass 0's column ops were handed over: min {min(seen['column'])} median {statistics.median(seen['column'])}; "
+        f"when its row op was: min {min(seen['row'])} median {statistics.median(seen['row'])}"
+    )
+
+
 @galaxy
 @pytest.mark.parametrize("rung", list(RUNGS))
 def test_rung(mesh_device, rung):
@@ -522,6 +561,8 @@ def test_latency16(mesh_device):
                 assert not status, f"{rows} rows, {name} live: words not at rest after the traces: {status}"
                 if timing:
                     stage_times(case, f"p2 latency [{FID}] {rows}-row P2, {name} live")
+                    if rows != L.ROWS:
+                        chain_times(case, f"p2 latency [{FID}] {rows}-row P2, {name} live")
             ttnn.deallocate(case.kv)
             ttnn.deallocate(case.sel)
             a.release()
