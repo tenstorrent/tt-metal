@@ -8,6 +8,7 @@ P=/home/smarton/fasth3/tt-metal; W=$P/tt-project/worktrees/t697; D=$P/tt-project
 T0=$(date +%s); END=$((T0 + ${T697_BUDGET:-1180}))
 say() { echo "[t697 $(date +%H:%M:%S)] $*"; }
 use=$(df --output=pcent /home | tail -1 | tr -dc 0-9); [ "$use" -le 85 ] || { say "/home at ${use}%"; exit 5; }
+gb=$(timeout 120 du -sxBG /home/smarton/fasth3/data | cut -f1 | tr -dc 0-9); [ "${gb:-0}" -le 700 ] || { say "~/fasth3/data ${gb}G"; exit 5; }
 [ -s $D/COMMIT ] && [ "$(cat $W/T697_COMMIT 2>/dev/null)" = "$(cat $D/COMMIT)" ] || { say "tree commit stamp mismatch"; exit 4; }
 source $P/python_env/bin/activate
 export LD_LIBRARY_PATH=$W/build_Release/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
