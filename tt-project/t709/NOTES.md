@@ -45,3 +45,11 @@ ba46fbe2627. Worktree: `tt-project/worktrees/t708` (never edit it; `ttp push` al
    no visible fault), so it stays off in serving until FastH3's VBench verdict (#707). Do not change the default.
 5. Hand off `done` with the landed sha. The staged tree and data on blx06 (ledger #5622) can go after the landing:
    run the entry's undo, then `ttp machines change close 5622`.
+
+## Result (2026-11-20 06:45 PST)
+- Job 813 (blx06, flag unset): exit 0, pytest passed, 32 chips after. 5 of 6 clips ran; fl2v_ex2_s0 did
+  not fit the 540 s budget because the kernel cache was cold for the new tree path (warm clip 209 s).
+- The 3 measured clips (t2v_ex1_s0, t2v_ex2_s0, fl2v_ex1_s0) are byte-identical to job 764, video and audio.
+- Landed with plain `ttp push`: origin/ltx-rt 5da8a9af63e -> 62b9774ca86f13d3f2353599c3aa2c09977b5b6a.
+- Reply to sulphur's note 15e5ac0b1ab3eded sent as a34ec73823c2c49e. Staged tree on blx06 removed (ledger #5622).
+- Log: /home/smarton/fasth3/data/t709/out_e2e/e2e.log (blx04).
