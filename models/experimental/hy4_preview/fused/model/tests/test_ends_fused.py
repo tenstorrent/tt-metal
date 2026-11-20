@@ -493,6 +493,19 @@ def test_head_parse(mesh_device):
         f"{len(st.topo.chips) - len(wrong)} chips; words left by the bounded waits on {len(status)} cores (expected: nothing travelled)"
     )
     assert not wrong, f"sender pages differ: {wrong[:3]}"
+    # what the bounded waits must have left, and nothing else: on every hub the code of its LAST wait that ran out
+    # (no x: 0xC1; a head then its row's lists: 0xD2; the root then the heads' lists: 0xD3), each with 0 seen; on
+    # every sender core the ready bit of the one op that was handed over to a sender that had already returned
+    expected = {}
+    for coord in st.topo.chips:
+        code = 0xD3 if coord == st.topo.root else (0xD2 if st.topo.is_head(coord) else 0xC1)
+        expected[(coord, head.hub)] = {EF.tp.W_STATUS: hex(code << 24)}
+        expected[(coord, tuple(head.sender_core))] = {EF.tp.W_READY: hex(EF.Sender.bit(0))}
+    got = {k[-2:]: val for k, val in status.items()}
+    extra = {k: val for k, val in got.items() if expected.get(k) != val}
+    missing = {k: val for k, val in expected.items() if k not in got}
+    logger.info(f"HY4_MK11 fused ends HEAD parse-only: statuses as expected on {len(expected) - len(missing)} of {len(expected)} cores; others {extra}; missing {missing}")
+    assert not extra and not missing
     st.reset()
     head.reset()
     ttnn.synchronize_device(mesh)
