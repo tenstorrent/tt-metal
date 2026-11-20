@@ -36,6 +36,11 @@ with VBench, an audio metric and stills. No default changes in this task; no pus
 - 05:34 PST: launched from run 2749, both detached and resumable:
   `chain707` (log and rc in `tt-project/state/runs/2749/`) and `vb707a` (`vb707.sh 0 1 2`).
 
+- 05:36 PST: the chain's first submit waits for the `blx06-device` lock (Quad task #13447's reset series holds it
+  for each of its jobs); the broker queue then had 797 and 798 (sulphur yield guards), 799 (tray test) and 802
+  (Quad) ahead. The first VBench clip passed the DINO and CLIP downloads and was in motion_smoothness after 2 min.
+  Hand-off: waiting on `ttp detach --check` of `chain707.rc` and `vb707a.rc` (run 2749).
+
 ## Next step
 
 Wait for `chain707.done` (0 = all done). Then read `chain707.results`, `data/t707/cmp/table.txt`, `cmp/audio.txt`,
