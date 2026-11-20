@@ -1025,8 +1025,8 @@ PREFILL PASS BY REPLAY after our replay did not return: "Timeout detected" after
 hang detected, the device is unrecoverable", every device's teardown waiting 30 s for the dispatch cores (16 minutes
 in all; the process was left to it; the lead's health pair afterwards passed without a reset).
 What differed from the three runs where a prefill replay after our UNTRACED step was clean (section 26): the ends'
-programs were compiled after the prefill capture (38 new L1_SMALL semaphore buffers, 28 of them in slots the prefill
-stack had used and freed before; 10 carried counters in ordinary L1 at 1,120,832 .. 1,121,792), and our capture
+programs were compiled after the prefill capture (38 new L1_SMALL semaphore buffers at 1,566,976 .. 1,569,344, below
+the stack's own 25 at 1,569,408 .. 1,572,804; 10 carried counters in ordinary L1 at 1,120,832 .. 1,121,792), and our capture
 allocated its temporaries after the plugs were freed, anywhere in free DRAM. The log has no addresses for the
 latter, so no overlap can be shown; reserve.report() now logs every allocator class after every phase.
 What the prefill trace holds across replays (read in its source): allocated and persistent: its inputs and metadata
@@ -1045,3 +1045,12 @@ Also learnt for the restore list: the ends' ttnn collectives keep carried counte
 made inside ttnn's C++ factories: the registry's Python wrapper cannot see them, the buffer report does. Made before
 the prefill stack is built (E-B) they sit above everything; whether the prefill replay's buffers reach them is read
 from E-B's report.
+
+E-A run (mk11_coexist_EA, 2026-11-20 05:36 UTC, 104 s, passed; health pair mk11_health_20a/b): form "no_ends", 6
+layers, P1022, one round. Our trace of the 19 fused programs captured inside the reserve after the prefill trace
+(0.1 s, one trace buffer of 32,768 B per bank, nothing else allocated); the assert of section 24 empty in all four
+classes; decode replay A 0.996739 / 8 of 8; the prefill pass by replay after it returned in 29.5 ms; Stack.restore()
+25 tensors, 37,474,944 B per chip, 36.1 ms from the host; all of them read back equal (1,029 ms); RoPE tiles and
+streams from the host 25.3 ms; decode replay 3.4 ms (blocking): streams pcc 0.999909 and logits pcc 0.999845 against
+replay A, 8 of 8 tokens, status empty, canary 0; the prefill stack's caches unchanged on 32 chips. Two traces can
+be interleaved; the stall of C came with the ends.
