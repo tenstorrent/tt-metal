@@ -153,7 +153,8 @@ class Case2:
             for key, values in more_words.items():
                 words.setdefault(key, {}).update(values)
         self.a.write_arena(updates)
-        self.a.write_words(words)
+        if words or not self.a.p2_alone:  # (P2 alone without partners' counts: the words stay as the device left them)
+            self.a.write_words(words)
         if self.n_rows != L.ROWS:
             self.a.set_mask(self.mask)
 
@@ -194,6 +195,7 @@ def check_p2(case, stage, label):
         sender = A.SENDER[1] * a.grid[0] + A.SENDER[0]
         for coord, asked in a.hand_overs.items():
             closed = [int(words[coord][sender][A.W_HAND + 4 * k + 3]) for k in range(len(asked))]
+            asked = [n * getattr(case, "launches", 1) for n in asked]  # (launches since the words were last written)
             if closed != asked:
                 failed.append(f"chip {coord}: the sender closed {closed} hand-overs per op, asked {asked}")
         logger.info(
@@ -559,6 +561,34 @@ def test_rung16(mesh_device, rung, mask):
             return
         ttnn.synchronize_device(mesh_device)
         check_p2(case, stage, f"p2 16 rows {rung} mask {mask}{step}")
+
+
+@galaxy
+@pytest.mark.parametrize("rung", ["solo", "solo_x4", "pair_col", "pair_row", "galaxy"])
+def test_shared(mesh_device, rung):
+    """The two program sets of one layer in turn on the same arena, words and site (PLAN.md 19.11): the 8-row P2 at
+    the 16-row layout's offsets (AttnLayer(rows=8, host=)) and the 16-row P2: 8 rows, 16 rows with 9 live, 8 rows,
+    16 rows with all live, each checked as in test_rung / test_rung16. Between the launches the host writes only
+    what a P2 run alone has no P1 for (the set's queries and gates, an arena write; the mask); the WORDS are never
+    written after the layer was built (P2 alone, AttnLayer(p2_alone=True), needs no arrival count), so every
+    words-at-rest check is on what the device left. (solo_x4: the virtual partners' arrival counts are words, so
+    there the words are written with every prefill.)"""
+    chips, stage = RUNGS[rung]
+    kw = dict(virtual=(list(range(1, 8)), [1, 2, 3])) if rung == "solo_x4" else dict(p2_alone=True)
+    case16 = Case2(mesh_device, chips=chips, rows=16, mask=0x01FF, sink_args=True, **kw)
+    case8 = Case2(mesh_device, chips=chips, host=case16.a, sink_args=True, **kw)
+    assert case8.a.arena is case16.a.arena and case8.a.lay.cap == 16 and case8.a.lay.m_col == case16.a.lay.m_col
+    for step, (case, mask) in enumerate(((case8, None), (case16, 0x01FF), (case8, None), (case16, 0xFFFF))):
+        if mask is not None:
+            case.mask = mask
+            case.launches = 1 if rung == "solo_x4" else step // 2 + 1
+        case.prefill()
+        ttnn.synchronize_device(mesh_device)
+        case.a.run_p2(stage)
+        if A.is_mock():
+            continue
+        ttnn.synchronize_device(mesh_device)
+        check_p2(case, stage, f"p2 shared {rung} step {step}: {case.n_rows} rows" + (f" mask {mask:#06x}" if mask else ""))
 
 
 @galaxy

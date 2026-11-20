@@ -83,6 +83,11 @@ class Case:
         (self.gamma,) = hy4_tensors([f"model.layers.{layer}.input_layernorm.weight"])
         ref, _, _ = random_reference(seed, False)
         self.lw = L.layer_weights(ref.weights(), None)
+        if os.environ.get("HY4_ATTN_SHARED") == "1":
+            # the 8-row programs on the 16-row layout (PLAN.md 19.11): a 16-row layer holds the arena, the words and
+            # the site; the layer under test is its second program set
+            self.host = A.AttnLayer(mesh_device, chips=chips, rows=16, fidelity="recommended")
+            kw = dict(kw, host=self.host)
         self.a = A.AttnLayer(mesh_device, chips=chips, **kw)
         self.a.set_site([self.site], 0, self.gamma)
         self.a.set_weights(self.lw)

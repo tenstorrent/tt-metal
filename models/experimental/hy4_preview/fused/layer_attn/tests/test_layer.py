@@ -70,7 +70,7 @@ def row_of(p):
 
 
 class LayerCase:
-    def __init__(self, mesh_device, layer, timing=False, latent_scale=None):
+    def __init__(self, mesh_device, layer, timing=False, latent_scale=None, host=None):
         self.mesh, self.layer = mesh_device, layer
         self.hf = hf = golden_layer(layer)
         self.ref = ref = _checkpoint_reference(layer)
@@ -111,7 +111,11 @@ class LayerCase:
             tables.append(SL.selection_table(cfg, lists))
         self.per_chip_rows = [[len([p for p in range(p_u + 1) if chip_of(p) == c]) for p_u in POSITIONS] for c in range(CHIPS)]
         # (the layer's L1 tensors first: the pack ops below leave the L1 allocator where a later arena does not fit)
-        self.a = a = A.AttnLayer(mesh_device, fidelity=FID, timing=timing, append=APPEND, latent_scale=latent_scale)
+        shared = {} if host is None else dict(host=host)
+        if host is None and os.environ.get("HY4_ATTN_SHARED") == "1":  # the 8-row programs on the 16-row layout (PLAN.md 19.11)
+            self.host = A.AttnLayer(mesh_device, rows=16, fidelity="recommended")
+            shared = dict(host=self.host)
+        self.a = a = A.AttnLayer(mesh_device, fidelity=FID, timing=timing, append=APPEND, latent_scale=latent_scale, **shared)
         a.set_site([self.site], 0, gamma)
         a.set_weights(self.lw)
         mesh_bf16 = lambda t: ttnn.from_torch(
@@ -324,6 +328,91 @@ def test_accuracy(mesh_device, layer):
         ttnn.deallocate(case.kv)
         ttnn.deallocate(case.sel)
         a.release()
+
+
+@galaxy
+def test_shared_step(mesh_device):
+    """The 8-row step (P1 + P2, layer 1) as a program set of a 16-row layer (PLAN.md 19.11), in turn with the 16-row
+    P2, as serving switches sets from pass to pass: 8-row step | 16-row P2 with 9 live | 8-row step | 16-row P2 with
+    16 live | 8-row step. No host write goes between the launches except the inputs the 16-row P2 has no P1 for yet
+    (its queries and gates: an arena write; its mask); the words are never written, and they must be at rest after
+    every launch. Then, in the same process, the same step on a layer of its own: the 8-row step's F must be the
+    same bit for bit every time, on the shared layout and alone (the same kernels on the same data). (The shared
+    pair is built first: it needs the L1 address space unfragmented.)"""
+    from models.experimental.hy4_preview.fused.layer_attn.tests.test_p2 import Case2, check_p2
+
+    layer = 1
+    l1 = lambda: ttnn.get_memory_view(mesh_device, ttnn.BufferType.L1).total_bytes_allocated_per_bank
+    rel = lambda x, y: float((x.double() - y.double()).pow(2).sum().sqrt() / y.double().pow(2).sum().sqrt())
+    case16 = Case2(mesh_device, rows=16, mask=0x01FF, sink_args=True, p2_alone=True)
+    with16 = l1()
+    case8 = LayerCase(mesh_device, layer, host=case16.a)
+    a8, a16 = case8.a, case16.a
+    both = l1()
+    shared_f = []
+    for turn, mask in enumerate((0x01FF, 0xFFFF, None)):
+        a8.run_p1()
+        a8.run_p2()
+        if not A.is_mock():
+            ttnn.synchronize_device(mesh_device)
+            status = a8.status()
+            assert not status, f"turn {turn}: words not at rest after the 8-row step: {status}"
+            shared_f.append(a8.read_root()["f"].clone())
+            differ = int((shared_f[-1] != shared_f[0]).sum())
+            logger.info(
+                f"HY4_MK8A shared step turn {turn}: the 8-row step's F against turn 0's: {differ} of {shared_f[0].numel()} "
+                f"elements differ, relative rms difference {rel(shared_f[-1], shared_f[0]):.3e}, largest {float((shared_f[-1] - shared_f[0]).abs().max()):.3e}"
+            )
+        if mask is None:
+            break
+        case16.mask = mask
+        case16.launches = turn + 1
+        case16.prefill()
+        ttnn.synchronize_device(mesh_device)
+        a16.run_p2()
+        if not A.is_mock():
+            ttnn.synchronize_device(mesh_device)
+            check_p2(case16, "all", f"shared step turn {turn}: 16-row P2 mask {mask:#06x}")
+    if not A.is_mock():
+        check_layer(case8, f"shared step: layer {layer} on the shared layout, last turn")
+    for case in (case8, case16):
+        ttnn.deallocate(case.kv)
+        ttnn.deallocate(case.sel)
+    a8.release()
+    a16.release()
+    released = l1()
+
+    case = LayerCase(mesh_device, layer)
+    a = case.a
+    logger.info(
+        f"HY4_MK8A shared step: persistent L1 per core: {with16} B with the 16-row layer, {both} with the 8-row set "
+        f"beside it, {released} after their release, {l1()} with the 8-row layer of its own"
+    )
+    own_f = []
+    for run in range(3):  # (the step's own run-to-run difference: the merges take the partials in arrival order)
+        a.run_p1()
+        a.run_p2()
+        if A.is_mock():
+            break
+        ttnn.synchronize_device(mesh_device)
+        status = a.status()
+        assert not status, f"own layer, run {run}: words not at rest: {status}"
+        own_f.append(a.read_root()["f"].clone())
+    if not A.is_mock():
+        check_layer(case, f"shared step: layer {layer} on a layer of its own")
+        own = max(rel(own_f[i], own_f[0]) for i in (1, 2))
+        between = max(rel(f, own_f[0]) for f in shared_f)
+        turns = max(rel(f, shared_f[0]) for f in shared_f[1:])
+        logger.info(
+            f"HY4_MK8A shared step: relative rms difference of F: between runs of the step on a layer of its own {own:.3e} "
+            f"({[int((own_f[i] != own_f[0]).sum()) for i in (1, 2)]} elements differ); between the turns on the shared "
+            f"layout {turns:.3e}; shared layout against own layer {between:.3e}"
+        )
+        # the step on the shared layout must be the step on its own layer up to what two runs of the latter differ by
+        assert between <= max(4 * own, 1e-6) and turns <= max(4 * own, 1e-6), (own, turns, between)
+    ttnn.deallocate(case.kv)
+    ttnn.deallocate(case.sel)
+    a.release()
 
 
 LATENT_SCALE = 1.0430  # the read-side scalar for the truncating cast's bias (PLAN.md 12a, 17; the 78-layer control)

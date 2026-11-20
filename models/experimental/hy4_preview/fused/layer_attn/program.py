@@ -447,8 +447,8 @@ class AttnLayer:
         # again and again (a trace of P2 without P1) on the queries and gates a prefill left
         self.p2_alone = p2_alone
         # host: another AttnLayer (of more rows) on the same mesh whose persistent tensors this one uses: its arena
-        # (at the host's offsets), its words, its rope tiles, its site. This layer is then the host's second program
-        # set (8 rows on a 16-row layer); it owns only its transport's words and its groups' go words.
+        # (at the host's offsets), its words, its site. This layer is then the host's second program set (8 rows on
+        # a 16-row layer); it owns only its transport's words, its rope tiles and its groups' go words.
         self.host = host
         assert host is None or (host.mesh is mesh_device and host.rows >= rows and rows == L.ROWS), "a host has the larger layout"
         self.rows, self.lay = rows, Layout(rows, None if host is None else host.rows)
@@ -457,9 +457,10 @@ class AttnLayer:
             self.n_words = A_WORDS if rows == L.ROWS else WORDS16
             self.arena = tp.core_buffer(mesh_device, tp.grid_set(mesh_device), self.lay.arena, ttnn.uint32, width=256)
             self.words = tp.core_buffer(mesh_device, tp.grid_set(mesh_device), 4 * self.n_words, ttnn.uint32, width=self.n_words)
-            self.rope = tp.core_buffer(mesh_device, [QUERY_HUB], 2 * self.lay.row_tile)  # cos | sin tiles of the rows' positions
         else:
-            self.n_words, self.arena, self.words, self.rope = host.n_words, host.arena, host.words, host.rope
+            self.n_words, self.arena, self.words = host.n_words, host.arena, host.words
+        # cos | sin tiles of the rows' positions (a program set's own: a host write per pass, in its rows' tiles)
+        self.rope = tp.core_buffer(mesh_device, [QUERY_HUB], 2 * self.lay.row_tile)
         # the pass's row mask (16 rows): one word, the same on every core; bit r = token row r is live
         self.mask = None if rows == L.ROWS else tp.core_buffer(mesh_device, tp.grid_set(mesh_device), 64, ttnn.uint32, width=16)
         self.parse = tp.core_buffer(mesh_device, [SENDER], Sender.PARSE_PAGE_BYTES, ttnn.uint32) if parse_only else None
@@ -1540,11 +1541,11 @@ class AttnLayer:
     def release(self):
         """Free this layer's L1 and weight tensors (a second layer in the same process does not fit beside them)."""
         ttnn.synchronize_device(self.mesh)
-        tensors = [self.sink, self.parse, self.t.words, self.gamma, self.q, self.out, self.mask]
+        tensors = [self.sink, self.parse, self.t.words, self.gamma, self.q, self.out, self.mask, self.rope]
         tensors += [self.kv_norm, self.cs, self.positions, self.frames.tensor if self.frames is not None else None]
         tensors += [self.f] if self.f is not self.site_f else []
         if self.host is None:  # (a second program set leaves its host's tensors and the streams it reads alone)
-            tensors += [self.arena, self.words, self.rope, self.xn, self.y, self.site_f, self.streams]
+            tensors += [self.arena, self.words, self.xn, self.y, self.site_f, self.streams]
             tensors += [self.site.coef, self.site.stat]
         for prog in (self.pre, self.query, self.post):
             if prog is not None:
