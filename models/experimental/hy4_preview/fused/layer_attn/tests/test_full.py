@@ -472,14 +472,34 @@ def test_latency(mesh_device):
     ttnn.synchronize_device(mesh_device)
     assert not a.status(), f"words not at rest: {a.status()}"
     out = {}
-    for name, fn in (("whole half (P1, scan, merge, cut, P2)", case.step), ("scan", case.scan), ("merge", case.hub), ("cut", case.cut)):
+
+    def shared():
+        a.run_p1()
+        a.run_p2()
+
+    for name, fn in (
+        ("whole half (P1, scan, merge, cut, P2)", case.step), ("P1 and P2 alone (the table as the last cut left it)", shared),
+        ("scan", case.scan), ("merge", case.hub), ("cut", case.cut),
+    ):
         for calls in (1, 8):
             r = tracing.traced_ms(mesh_device, fn, calls=calls)
             out[(name, calls)] = r["replay_ms"] * 1e3
         logger.info(
             f"HY4_MK8A full latency {name}: {out[(name, 8)]:.1f} us per call with 8 per trace, {out[(name, 1)]:.1f} as a "
-            f"trace of its own"
+            f"trace of its own (32 chips; a replay ends when the slowest chip has)"
         )
+    # the scan, one user at a time (the other users see no row): its time against that user's visible rows
+    per_user = []
+    for u in range(case.cfg.users):
+        case.scan.set_contexts([c if v == u else 0 for v, c in enumerate(CONTEXTS)])
+        ttnn.synchronize_device(mesh_device)
+        r = tracing.traced_ms(mesh_device, case.scan, calls=8)
+        vis = [isc.visible_rows(CONTEXTS[u], d, CHIPS, 128, ROWS) for d in range(CHIPS)]
+        per_user.append(f"user {u} (context {CONTEXTS[u]}, {min(vis)} to {max(vis)} visible rows per chip): {r['replay_ms'] * 1e3:.1f}")
+    logger.info(f"HY4_MK8A full latency scan, one user at a time, us per call with 8 per trace: {'; '.join(per_user)}")
+    case.scan.set_contexts(CONTEXTS)
+    case.step()
+    ttnn.synchronize_device(mesh_device)
     whole = out[("whole half (P1, scan, merge, cut, P2)", 8)]
     logger.info(
         f"HY4_MK8A full latency: the attention half of a full-indexer layer, 8 rows at the AgentX contexts: {whole:.1f} us "
