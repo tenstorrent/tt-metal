@@ -638,7 +638,7 @@ call with 8 per trace against the user's visible rows per chip:
 | visible rows | 1,536 | 2,304 | 2,944 | 3,712 | 4,608 | 5,504 | 6,784 | 16,768 |
 | scan us | 24.8 | 28.0 | 27.6 | 28.8 | 29.9 | 30.9 | 32.5 | 50.5 |
 So the scan is about 23 us + 1.7 us per 1,000 visible rows of its longest user, and the 535,958 context alone sets
-the 8-user figure (56.0): without that user the scan would be about 33 us.
+the 8-user figure (56.0): without that user the scan piece measured 37.6 us on one chip (mk4_agentx, short_only).
 Tokens/s: 389.4 us = 263 tokens/s for 8 rows if all 78 layers were this half alone. With the MLP half's 276 us a
 full-indexer layer is 665 us and a shared-indexer layer 549 us; with 21 full layers of 78 the average layer is 580 us
 = 177 tokens/s for 8 rows (the model piece's own per-layer figures are in fused/model/PLAN.md).
