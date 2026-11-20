@@ -363,6 +363,22 @@ context length enters only through which rows are read):
 | a trace of its own | 303.2 |
 374 tokens/s for 8 rows if all 78 layers were this half alone; with the MLP half's 276 us the layer is 550 us:
 186 tokens/s for 8 rows. The ttnn form of the same stages: PERF.md's attention rows (not re-measured here).
+Stages of P2 inside that trace (the stamped build, log mk8a_layer_latency2: 274.1 us per step; us after each chip's
+P2 kernels start, min / median / max over the 32 chips):
+| stage | us |
+|---|---|
+| the last user's own partial on its merge core (X3 landed, query assembly, row read, FP8 conversion, attention) | 25.5 / 30.6 / 36.7 |
+| column partials delivered to the merge kernel (X4 column stage: 7 x 69.6 KB in, merged as they land) | 47.9 / 64.9 / 83.8 |
+| row partials delivered (row hand-over, row op, 3 more) | 61.2 / 77.2 / 96.5 |
+| sink merge, division, ctx rows written | 65.1 / 81.2 / 100.4 |
+| post units released (gate read, the piece's multicast) | 71.4 / 87.6 / 106.6 |
+| o_proj partial complete / handed to the reduce | 81.5 / 99.8 / 116.7 and 83.4 / 101.4 / 118.3 |
+| root reduce: stage 1 landed / stage 2 landed / F written (root's clock) | 95.8 / 127.6 / 140.9 |
+So of the 274 us about 125 are P1 up to the last X3 landing (site 40, X1 8, pre 20, Xa 13.5, query hub 10, query units
+16, X3 17.5) and about 141 are P2 on the root's clock, whose launch hides under X3: attention 31, X4 column stage 34
+at the median chip and 47 at the slowest, row stage 12, sink and ctx 4, post hub 6, post units 12, X5 23 after the
+last partial. The slowest chip sets the pace twice: the column stage ends at 83.8 us on it against a median of 64.9,
+and X5 starts when the last partial is in (118 against a median of 101).
 A run of the stamped build with a measurement kernel that took P2's arrival counts left status words on 31 chips
 and every kernel still ended (same log): the bounded-wait path with garbage through attention and the merges ends
 the program.
