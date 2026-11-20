@@ -1212,3 +1212,104 @@ Read from the piece's sources (fused/projections/kernels, fused/fidelity/kernels
 Proof before P2 uses it: the piece's own tests with the switch off (text of the default path unchanged), then its
 one-chip cases with rows = 16 against exact arithmetic on the stored weights at "recommended" fidelity (pre, query,
 post groups: the same thresholds as at 8 rows), each first board run with a note.
+
+### 19.7 The 16-row unit: built and measured (2026-11-20; fused/projections `ProjProgram(rows=16)`, commit 2fe816eb731)
+What 19.6 lists, behind `rows=` (default 8; with 8 the four kernel files are the text they were, checked by resolving
+their `#if ROWS` groups). One chip, the piece's own programs, pre / query / post on chips 13 and 0, bfp8, fidelity
+"recommended" (`fused/projections/tests/test_rows16.py`; logs `mk8a_proj16_a`, `_b`; the 8-row cases from the same
+tree `mk8a_proj16_c8`; all passed first time; health cases between and after). Relative rms error against exact
+arithmetic on the stored weights:
+| output | 16 rows | 8 rows |
+|---|---|---|
+| q_a | 3.37e-3 .. 3.44e-3 | 3.35e-3 .. 3.42e-3 |
+| gate | 1.62e-3 | 1.61e-3 .. 1.63e-3 |
+| lane sums | 3.1e-3 .. 3.9e-3 | 3.2e-3 .. 4.4e-3 |
+| pool | 1.65e-3 .. 1.84e-3 | 1.69e-3 .. 1.70e-3 |
+| q_abs / q_rope | 3.72e-3 .. 3.82e-3 / 2.04e-3 .. 2.07e-3 | 3.79e-3 .. 3.94e-3 / 2.04e-3 .. 2.09e-3 |
+| post partial | 3.75e-3 .. 3.76e-3 | 3.71e-3 .. 3.76e-3 |
+Rows 0..7 and 8..15 alike. Not measured: its latency inside a group (the lab's matmul table in fused/fidelity's
+GUIDE is all there is).
+
+### 19.8 Rung (b) as built on the mock (2026-11-20; worktree branch hy4-kernel/attn-rows; NOTHING of it has run)
+Decisions it follows (lead, 2026-11-20): remote-written landings get a slot per sub-pass and nothing is
+acknowledged across chips; the attention is one queue of 16 rows; the projection groups are 16-row units; the host
+picks the program by live count (up to 8 live rows: today's 8-row programs; 9 to 16: the 16-row programs), so tiles
+carry all 16 rows where rows are interleaved (pre / query / Xa / X3, post / X5) and the mask skips rows only where
+they are separate objects (attention queue, X4, merges, ctx).
+
+**What P2 at 16 rows is** (`AttnLayer(rows=16)`; `Layout` in program.py has every size and offset):
+| stage | 8 rows | 16 rows |
+|---|---|---|
+| queries | landing of [8, 32] tiles per head group | one landing of [16, 32] tiles (X3 once a pass) |
+| attention | sparse_mla, layer form | its SM_ROWS queue in the layer form (`SM_LAYER_ROWS`): an attention core packs the final partial of row b at the fixed address and the one of row 8 + b 8,704 B behind it (two pairs of buffers, so neither is overwritten before it is fetched) and counts each in byte p of the word that counted it |
+| X4 column | 7 ops, one hand-over each, 2 staging slots | the same 7 ops handed over once per sub-pass (the sender's hand-over words, below): payload = the sub-pass's LIVE rows in row order, landing slot p on the receiver, staging slots still used in turn |
+| X4 row | 1 op | the same op handed over once per sub-pass: row staging p, landing slot p |
+| merge core i | one chain, row i | a chain per sub-pass in which row 8 p + i is live (`attn_merge16_dm.cpp` runs them one after the other and tells `attn_merge16_compute.cpp` how many through a one-word buffer) |
+| ctx | rows of [8, 32] tiles of the post hub's x | rows 8 p + i of [16, 32] tiles; a row that is not live is not written (it keeps what the buffer held: finite, read by nobody) |
+| post, X5, F | [8, 32] tiles, 4 reduce cores | [16, 32] tiles once; 8 reduce cores ((6, 0..7); a part is 24,576 B as before); F in a buffer of its own on the site's cores (the site at 16 rows is rung (c)) |
+The row mask is one host-written word, the same on every core (`AttnLayer.set_mask`, an L1 tensor of its own so that a
+write between passes touches no count). `kernels/attn_rows.hpp` holds everything two kernels must agree on (live
+rows of a sub-pass, a row's place in a payload, which arrival is which sub-pass, the bytes of a count word), and
+`tests/host_rows.cpp` runs the parties against each other with that header for all 65,536 masks and 7, 3 and 1
+sources (`tests/test_rows_host.py`: passes; waits and partials equal a model written separately in Python; two
+seeded errors in the header are caught). sparse_mla applies the mask where the count row is read (`SM_MASK`, in
+`sm::read_counts` and the row reader), so a row that is not live has no rows for any of its kernels whatever the
+table holds.
+
+**The sender's hand-over words** (fused/collective `collective_sender.cpp`, `HY4_COLLECTIVE_HANDOVERS`; without the
+define the file is byte for byte the committed one; `layer_common.sender.Sender(handovers=...)`). There is no
+per-pass payload length in the sender as it is: an op's bytes are a runtime argument, the ready word has two bits an
+op, an op is served once. The form: a persistent, host-zeroed table on the sender core, 4 words per op, written by
+whoever hands the op over BEFORE it adds the ready bit: `1 << 31 | payload bytes` (0: nothing is copied, sent or
+counted), an offset added to the op's landing slot, an offset added to its staging address; bits 16..23 of the op's
+routes word: how many more times than once the op is handed over. After each hand-over the sender takes the op's
+ready bit off the word itself and then adds its served bit; the next hand-over of the same op is made only after
+the served bit was seen and taken off, so neither word gets the same bit twice. An op whose words were never
+written (X5's) is served as before. Test: `tests/test_handover.py` with `kernels/attn_handover_test.cpp` (three
+hand-overs of one op: whole payload | 0 bytes | half a payload from a second staging into a third slot; one op with
+words, one without), parse-only case first; mock-compiled.
+
+**L1, from the mock build** (`tests/test_p2.py::test_mock16`, log `mk8a_p2_16_mock2`; 8-row figures: `test_mock`):
+| | 8 rows | 16 rows |
+|---|---|---|
+| arena | 307,200 B | 475,136 B: sender 475,136 (X5 staging 196,608, two column staging slots 139,264, a row staging per sub-pass 139,264), merge core 425,984 (query landing 147,456, column landing 2 x 69,632, row landing 2 x 69,632), reduce core 294,912, post hub 248,640, query hub 238,464, pre hub 227,136, attention core 17,408 |
+| persistent tensors per core | 411,904 B | 572,480 B |
+| worst core (an attention core): buffers | 729,792 B | 772,800 B |
+| with the tensors | 1,141,696 of 1,427,520 B | 1,345,280 of 1,427,520 B (82,240 B free) |
+| sender ops, chip that is not the root | 12 | 16 of 16 (8 X5, 7 column, 1 row); root 8 |
+Two figures of 19.5 were wrong and are replaced by these. (1) "reduce landings + 196,608, arena 491,520": with 4
+reduce cores BOTH landings double (589,824 B on a reduce core); 8 reduce cores keep them at 294,912. (2) "P2's
+worst core 1,326,016": that left the attention cores' buffers at their 8-row size, which one queue of 16 rows does
+not: as first built they were 859,840 B and the program did NOT fit (4,800 B over). It fits because two buffers of
+the 16-row layer form are sized by what can be due on an S-block instead of one partial per row: partials held for a
+merge 8 (only rows with an even relative index are merged on a block), partials to send 14 (all but the block's own
+two); no wait was added.
+**The chained full-indexer form does not fit as things stand.** It adds 149,504 B of persistent tensors at 8 rows
+(the scan's and the merge site's: `test_full.py::test_mock`), 67,264 B more than is free, and the selection chain
+for 16 rows (scan cores are 8 users x 8 banks) is not designed. Reserves, none built: one row staging with a wait
+inside the chip for the row op's first hand-over (- 49,152 B: the arena is then the merge cores' 425,984); the
+site's three row tensors (98,304 B of address space on every core for 16 cores' use) moved into the arena on the
+site's cores (an interface change of fused/ihc_site).
+
+**NoC index per processor**, from the built descriptors (`program.noc_audit`, which asserts that no two processors of
+a core are on one NoC index; logged by the mock tests):
+| cores | RISC 0 (BRISC) | RISC 1 (NCRISC) |
+|---|---|---|
+| sender core | collective_sender.cpp, NoC 0 | attn_coord.cpp / attn_coord16.cpp, NoC 1 |
+| merge cores | attn_relay.cpp / attn_relay16.cpp, NoC 0 | attn_merge_dm.cpp / attn_merge16_dm.cpp, NoC 1 |
+| sparse_mla reader cores | sm_mcast.cpp, NoC 0 | sm_reader.cpp, NoC 1 |
+| sparse_mla attention cores | sm_krecv.cpp, NoC 0 | sm_attn_io.cpp, NoC 1 |
+| reduce cores | - | reduce_dm.cpp, NoC 1 |
+| projection units (pre, query, post) | proj_writer.cpp, NoC 1 | proj_reader.cpp, NoC 0 |
+| hubs (attn_pre_hub, attn_query_hub, attn_post_hub) | NoC 1 | - |
+| site cores (P1) | ihc_site.cpp, NoC 1 | ihc_site.cpp, NoC 0 |
+| scan cores | scan_writer.cpp, NoC 1 | scan_reader.cpp, NoC 0 |
+| top-k merge: hub and user cores; its sender core | - ; collective_sender.cpp, NoC 0 | topk_hub.cpp / topk_user.cpp, NoC 1 ; - |
+| append core (from its descriptors' source; not in these builds) | attn_append_dm.cpp, NoC 0 | attn_append_write.cpp, NoC 1 |
+(`layer_common/transport.py`'s xfer_hub.cpp, RISC 0 on NoC 1, is alone on its core; it is the MLP half's.) From
+Python these enums do not compare equal to their module constants; the audit reads their names.
+
+**Not built**: the 8-row programs on the 16-row layout (they share the arena and every persistent tensor: the
+16-row offsets with the 8-row sizes; two traces of the step, one per program set: fused/model/PLAN.md measured
+417,792 B of trace buffer per bank for a 78-layer step, so a second trace is that much DRAM again and no L1); P1 at
+16 rows (rung (c)); the selection chain at 16 rows; latency of anything here.
