@@ -83,6 +83,12 @@ VARIANTS["allopt"] = (
          fin_count="relay", row_mask=True),
     True,
 )  # fmt: skip
+# the bisect of the stall of the whole option set (allopt times out at its first launch, custom_mm and p02 alike)
+_ROUTER = dict(router_mm="hifi4_plain", router_prefetch=144, router_rows=True, router_cut2=True)
+VARIANTS["b2a"] = (dict(_ROUTER, fin_count="relay"), True)  # relay with the router set, no mask, no router stamps
+VARIANTS["b2b"] = (dict(_ROUTER, row_mask=True), True)  # the mask with the router set, no relay
+VARIANTS["b2c"] = (dict(router_mm="hifi4_plain", router_prefetch=144, router_rows=True, fin_count="relay"), True)  # b2a without cut2
+VARIANTS["b2d"] = (dict(router_rows=True, router_cut2=True, fin_count="relay"), True)  # relay + rows + cut2, standard matmul, no prefetch
 DRAIN = dict(probes=("end_marks",), router_mm="hifi4_plain", router_prefetch=144, router_rows=True)
 STALL_US = 5.0  # a multicast that took longer than this to issue is a stall
 

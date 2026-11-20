@@ -67,3 +67,53 @@ def test_audit(device, name):
         f"one consumer; {feeds} feed rows over unions of 0..{op.max_slots}, all fed as consumed; the union of the plain "
         f"slot alone (U = 1): {[r for r in one if r[3] or r[4]]}"
     )
+
+
+def test_fidelity_handover(device):
+    """Mock only: what differs between the custom_mm and the p02 build of the same option set, kernel by kernel and
+    circular buffer by circular buffer: the hand-over the relay copies and counts (a slot's P activation tiles, their
+    format and addresses, the units per slot) must not depend on the expert matmuls' fidelity."""
+    if not MOCK:
+        pytest.skip("the mock's static checks")
+    from pathlib import Path
+
+    import ttnn
+
+    opts = dict(BASE, row_mask=True, fin_count="relay", router_mm="hifi4_plain", router_prefetch=144, router_rows=True, router_cut2=True)
+    built = {}
+    for fid in ("custom_mm", "p02"):
+        op = RoutedExperts(device, L.tp_share(32), fidelity=fid, **opts)
+        w_gu = L.to_device_stream(device, torch.zeros(64, 256))
+        w_dn = L.to_device_stream(device, torch.zeros(64, 256))
+        op.set_router(torch.eye(E, L.HIDDEN), torch.zeros(E))
+        desc, _ = op.descriptor(w_gu, w_dn)
+        base = {"sync": op.sync.buffer_address(), "rowbuf": op.rowbuf.buffer_address(), "rows": op.rows.buffer_address()}
+        for name in ("x", "out", "meta", "status", "scores", "bias", "picks", "cand"):
+            base[name] = getattr(op, name).buffer_address()
+        kernels = {}
+        for k in desc.kernels:
+            cores = sorted((c.x, c.y) for c in ttnn.corerange_to_cores(k.core_ranges))
+            # (addresses of this instance's own tensors as names, so that two instances can be compared)
+            sub = lambda v: next((n for n, a in base.items() if int(v) == a), int(v))
+            defs = sorted((d[0], next((n for n, a in base.items() if d[1] == f"{a}u"), d[1])) for d in k.defines)
+            kernels.setdefault(Path(str(k.kernel_source)).name, []).append((cores, [sub(v) for v in k.compile_time_args], defs))
+        cbs = sorted(
+            (f.buffer_index, cb.total_size, f.page_size, tuple(sorted((c.x, c.y) for c in ttnn.corerange_to_cores(cb.core_ranges))))
+            for cb in desc.cbs
+            for f in cb.format_descriptors
+        )
+        built[fid] = (kernels, cbs, dict(NF=op.NF, P=op.share.P, S=op.share.S, max_slots=op.max_slots, relay=op._relay_defines()))
+    (ka, ca, pa), (kb, cb_, pb) = built["custom_mm"], built["p02"]
+    only_a, only_b = sorted(set(ka) - set(kb)), sorted(set(kb) - set(ka))
+    differ = sorted(n for n in set(ka) & set(kb) if ka[n] != kb[n])
+    logger.info(
+        f"HY4_MLPT fidelity hand-over: kernels only in the custom_mm build {only_a}, only in the p02 build {only_b}; kernels "
+        f"in both whose cores, compile-time arguments or defines differ: {differ}; circular buffers (id, bytes, page, "
+        f"cores; the formats are set by the same calls) equal: {ca == cb_}; relay constants {pa} / {pb}"
+    )
+    assert only_a == ["down_compute.cpp", "gate_up_compute.cpp"] and only_b == ["down_compute_hifi.cpp", "gate_up_compute_hifi.cpp"]
+    assert not differ and ca == cb_ and pa == pb
+    for a, b in (("gate_up_compute.cpp", "gate_up_compute_hifi.cpp"), ("down_compute.cpp", "down_compute_hifi.cpp")):
+        (cores_a, ct_a, _), (cores_b, ct_b, _) = ka[a][0], kb[b][0]
+        assert cores_a == cores_b and ct_a == ct_b, (a, ct_a, ct_b)
+    logger.info("HY4_MLPT fidelity hand-over: the two matmul kernels of each build run on the same cores with the same compile-time arguments")
