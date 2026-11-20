@@ -1639,3 +1639,204 @@ corrected goldens in /mnt/data/zni/hy4/golden_interleaved include a 3,000-token 
   is read from tt_metal/impl/data_format/blockfloat_common.cpp (64 exponent bytes, one per face row, then the
   mantissas face by face) and is to be confirmed by the first one-chip rung: a raw dump of a block the prefill
   stack wrote, before anything is patched.
+
+### 20.2 The key append as built (2026-11-20; branch hy4-kernel/attn-idx; mock and host only so far)
+`AttnLayer(full=True, append="truncate")` + `set_keys(keys, rank, layers, tables=)`: P1 of a full-indexer layer with
+the pre group's index units, the latent append as before and the index-key append. The default path is untouched:
+no existing kernel file changed; the new arguments default to off; a layer without `full=` allocates what it did.
+**A core of its own, (11, 1), not the append core's kernels grown.** Three reasons, from the buffers and the
+stamps: (1) the append core is busy for 31 us after its tiles land and ends 9 to 16 us before P1 does (section 17):
+the key's work behind it would sit on P1's end; on its own core it runs beside it; (2) the two compute kernels
+together need 37 buffers on one core; (3) no text of the latent append changes. The Xa pool op is the same op with
+another landing: chips 0..17 (the latent row's columns) land on the append core, chips 18..21 (the key's 4 tiles)
+on the key core, each counted in word A_POOL of its landing core; chip 22's tile (the head weights) has no op yet
+(section 21). The latent feeder's count is now "chips with a kv column" (18), not "chips with a pool tile" (23).
+**Kernels** (`kernels/attn_key_dm.cpp`, `attn_key_compute.cpp`, `attn_key_write.cpp`, `attn_key_rows.hpp`):
+- feeder (RISC 0, NoC 0): the reduce scaler 1 / 128; from DRAM the LayerNorm's weight | bias (12 BF16 tiles), the
+  step's cos / sin (the latent append's tensor: the same positions and the same tables from tt/frames.py), the
+  Hadamard matrix (16 BF16 tiles, `frames.hadamard`); a bounded wait for the 4 key tiles; lays them out as standard
+  tiles twice (once for the mean's reduce, which pops them) and makes the two rope tiles' TWINS with the members of
+  every pair exchanged (integer operations, no sign).
+- compute (HiFi4, Float32 DEST): mean over 128 (the library reduce over a row of 4 tiles, scaler 1 / 128); x - mean
+  (column broadcast); variance (squares of the 4 key tiles, the same reduce); 1 / sqrt(var + eps); times that, times
+  weight, plus bias: 6 tiles, the twins with weight sign(j) w[j ^ 1] and bias sign(j) b[j ^ 1] (sign -1 on even
+  columns), so that the normalised twin IS the rotation's second operand (-k[2 i + 1], k[2 i]): the rotation needs
+  no permutation in the compute kernel, as for the latent row; rotation of tiles 0, 1 (the key's rope dims come
+  first in the device order); the 4 tiles packed to BF16 (the matmul's input, and a copy for the tests); @ H with
+  the standard `matmul_tiles` (16 calls), packed straight to BFP8 as the prefill indexer's `ttnn.matmul(...,
+  dtype=bfloat8_b)` does. A Float32 DEST holds FOUR [32, 32] tiles, not eight (ckernel.h `get_dest_max_tiles`:
+  SyncHalf with 32-bit accumulation): the 6 tiles go through in two batches of 3.
+- writer (RISC 1, NoC 1): positions and frame tables as the latent writer; `kv_frames::locate(table, slot bytes of
+  the layer's rank, stripe row, 0)` = the row's 32-row block (4 BFP8 tiles, 4,352 B, one DRAM bank of the owner
+  chip). **Block by block from the start:** the token rows of the pass are grouped by block (`key_rows::group_rows`),
+  ONE read per block (issued at the kernel's start, while the compute kernel works), every row of the group moved
+  from the packed tiles (tile row u) to its tile row P % 32 of the block's copy (2 exponent bytes and 2 x 16
+  mantissa bytes per tile: `key_rows::move_row`), ONE write per block, drained before the kernel ends.
+**Two decode rows of one pass in one block: GROUPED.** They share the read and the write and both are in the block
+that is written (the blocks case of 19.2 needs nothing more from this kernel). Two token rows at the SAME stripe
+row of the same block (one position given to two token rows of a conversation: the caller's error): the pass
+completes, the higher token row's key stays, and the key core's status word holds 0xDE << 24 | u | v << 8 for the
+first such pair (`key_rows::same_row`, `program.ST_KEY_SAME_ROW`; the test asserts the word in that case and an
+empty status otherwise). Host proof with the kernel's own header: `tests/test_key_rows_host.py` (1,200 passes: one row a
+user; 1 + k rows of one conversation; the same row twice; anything): every touched block read once and written
+once, the store after the pass equal to a model written separately, every byte outside the patched rows unchanged.
+**A block is on ONE chip.** A 32-row block is 32 consecutive stripe rows of one chip's share of a slot, one ND
+shard in one DRAM bank (fused/kv_store Kind INDEX); no block has parts on two chips. The test reads the touched
+blocks on their owner chips and every chip's whole store.
+**Where the bytes are checked** (`tests/test_key_append.py`; ttnn gives a host no raw view of a BFP8 tile, so the
+raw bytes come from the writer itself): with `append_keep` the writer leaves in its core's arena every block as it
+READ it and every block as DRAM holds it after its writes drained (a second read). The test decodes those bytes
+with a model of the tile written separately (`tests/key_bytes.py`) and requires: the values of the bytes read ==
+ttnn's own read of those rows of the store before the pass (the byte layout of a tile, and the address); after
+the pass each patched row's bytes == the packed row's, and the other rows' bytes of the block bit-equal to the
+bytes read before; the values of the bytes after == ttnn's read after; and through ttnn on all 32 chips nothing
+changed outside the patched rows. First rung "dry" (`AttnLayer(key_dry=True)`): the writer reads and keeps the
+blocks and writes nothing: the layout check before anything is patched.
+**Mock** (logs `mk8a_key_mock`, `mk8a_key_mock_rungs`): P1 of a full layer with both appends compiles for 32 chips;
+40 kernels on the root, 37 elsewhere; sender ops 5 on the root, 4 on a chip with a latent or key column, 3 on the
+others (chip 22 included); persistent L1 420,096 B per core (the key store's frame tables are 4,096 B more), worst
+core 685,952 of 1,427,520 B; the key core's buffers 258,368 B; one producer and one consumer per buffer
+(cb_audit), RISC 0 on NoC 0 and RISC 1 on NoC 1 on the key core (noc_audit).
+**Found on the way:** the prefill indexer normalises its keys with `epsilon=1e-6`
+(models/demos/deepseek_v3_d_p/tt/mla/indexer.py:728) where the reference and this append use the model's 1e-5
+(reference/indexer.py). Keys have variance of order 1, so the difference is of order 5e-6 relative; reported, not
+changed (the prefill stack is not this piece's).
+
+### 20.3 The key append on the board (2026-11-20, 09:30 to 10:05 UTC; every job alone, at its first run, no timeout)
+Each rung two steps; P2 solo (main tree) after every job, sparse_mla's `all_64` compute case after the first, the
+32-chip collective test after every multi-chip job; all passed.
+| rung | log | blocks read (chip: bank, offset) | rows patched | other rows of those blocks, bytes before = after | rows changed elsewhere in 32 stores | status |
+|---|---|---|---|---|---|---|
+| one chip, dry | `mk8a_key_dry` | 2 on chip 0 | 0 (nothing written) | 64 of 64 | 0 | empty |
+| one chip, one row a user | `mk8a_key_solo_single` | 2 on chip 0 | 2 | 62 of 62 | 0 | empty |
+| one chip, block | `mk8a_key_solo_block` | 3 on chip 0 | 4 (rows 5, 6 of one block by one read and one write; row 37; the row given twice) | 92 of 92 | 0 | key core: 0xde000403, as asserted |
+| row pair | `mk8a_key_pair_row` | 3 on chips 0, 1 | 3 | 93 of 93 | 0 | empty |
+| parse only, 32 chips | `mk8a_key_parse_galaxy` | - | - | - | - | all 32 sender pages equal the host's tables: 5 ops on the root, 4 on 21 chips, 3 on 10 |
+| 32 chips, dry | `mk8a_key_galaxy_dry` | 6 on chips 0, 0, 1, 4, 17, 31 | 0 | 192 of 192 | 0 | empty |
+| 32 chips, one row a user | `mk8a_key_galaxy_single` | 6 | 6 | 186 of 186 | 0 | empty |
+| 32 chips, block | `mk8a_key_galaxy_block` | 4 on chips 0, 31 | 5 | 123 of 123 | 0 | 0xde000403 on chip 0 |
+| the PREFILL STACK's own index tensor, chip (0, 0), dry / patch | `mk8a_key_prefill_dry`, `_patch` | 2 (bank 0 offset 4,352; bank 3 offset 17,408) | 0 / 2 | 64 of 64 / 62 of 62 | 0 | empty |
+In every run: the bytes of each block as the writer read them decode (tests/key_bytes.py) to exactly the values
+ttnn reads for those 32 rows, and the bytes read back after the pass to the values ttnn reads afterwards; on 32
+chips all 32 key cores hold the same key tiles, finished keys and packed tiles; the latent append's own checks pass
+on the same step (6 of 6 rows bit-equal to the prefill pack on 32 chips).
+**The byte layout against a block the prefill stack wrote** (the plan's first open item): the stack built for layers
+0..5 (its index tensor per chip [24, 256, 128]: 8 users x the full layers 0, 1, 5), 300 tokens prefilled into users 0
+and 1, weights freed; the key core with the stack's tensor as its store (rank 1): the bytes of the two blocks, packed
+by the device in the stack's own program, decode to the stack's reader's values (rms 1.13 where it wrote, 0 beyond);
+patched, the 62 rows the stack wrote around the two new rows are bit-equal before and after.
+**Arithmetic.** Key tiles of chips 18..21 against exact arithmetic on the stored weights pcc 0.99991 (the pre
+unit's figure). Finished keys before the Hadamard basis against float64 on the landed tiles: pcc 0.999996, gain
+0.9990 to 0.9994, median relative error 2.2e-3 (the BF16 step). The packed keys are BIT-EQUAL in value to
+`ttnn.matmul(k, H, dtype=bfloat8_b)` of the same BF16 keys on the device (0 of 1,024 values differ, every run): the
+prefill indexer's last operation; both are up to 0.76 of a step of the face row's exponent from float64 (mean 0.27
+to 0.29): the device's BFP8 pack does not round to nearest.
+**Latency** (`mk8a_key_latency`, 32 chips, traced, fidelity "recommended"): P1 of a full layer 123.0 us without any
+append, 126.3 us with the latent and the key append (8 per trace; 155.2 and 160.8 as traces of their own). Stamps,
+us after x arrived on the chip, min / median / max over the chips: key tiles arrived 33.2 / 38.4 / 43.0; handed to
+the compute kernel 35.8 / 41.0 / 45.6; key blocks written 42.3 / 47.4 / 54.7; latent rows written 60.5 / 64.1 / 69.8;
+X3 handed over 60.9 / 65.0 / 72.7; last X3 landing 76.4 / 80.7 / 84.6. The key core is done 29.6 to 37.3 us before
+the chip's P1 would end and 17 us before the latent rows: not on P1's critical path on any chip; +3.3 us on the
+traced P1 for both appends together (launch: 6 more kernels on 2 cores, and the pool ops).
+**Not done:** the key append at 16 rows (rung (c)); the key store as a frame-major pool (only `geometry=` differs;
+not run); in a chain behind a real scan (section 21: the step's own position in the selection).
+
+### 21.2 The transposed query in the scan: bit-equal (2026-11-20; `ScanConfig(query_rows=)`, `HY4_SCAN_QT_ROWS=1`)
+`scan_compute.cpp` under HY4_SCAN_QT_ROWS: the transpose argument of `matmul_block_init` and `matmul_block` of
+K @ Qt is 1; the host writes the query's 4 tiles as [32 heads x 32 dims] (the same 4 pages a user; reader, buffers and
+waits untouched; without the define the file's text is what it was). One chip: the first case alone
+(`mk8a_scan_qtrows_first`), health, then the 10 cases of `test_scan` with the switch and without it from the same
+tree (`mk8a_scan_qtrows_all`, `mk8a_scan_qtcols_all`): the 40 logged lines identical; and
+`tests/test_indexer_scan.py::test_query_rows` (`mk8a_scan_qtrows_equal`): both forms on the same inputs in one
+process, three cases (8 users ragged, 8 users at the AgentX shape, 1 user on checkpoint weights): 0 of 16,180 /
+43,915 / 32,768 visible scores differ in their BF16 bits, 0 words of the top-2048 differ. The unpacker's transpose
+only reorders what the matmul reads.
+
+### 21.3 The rest of the path: P1 writes the scan's own inputs (PLAN DETAIL, 2026-11-20; nothing below is built)
+Changed against section 21's sketch after reading the scan's reader: the scan reads its query (`Scan.qt`, 4 BF16
+tiles a user) and its step pages (`Scan.step`, 128 B a user: words 16..31 the 32 multipliers as BF16 pairs) from
+DRAM tensors at every launch. So the scan needs NO landing of its own and no kernel change beyond 21.2: **a core of
+P1 assembles the 8 users' query tiles and writes them into `Scan.qt`, and writes row u of the head-weight tile into
+words 16..31 of user u's step page** (64 B, the tile row's own bytes: `set_query` packs the same BF16 pairs). The
+order is the key append's: P1 ends on a chip after that core's write barrier, the scan is the chip's next program.
+Context length and centre stay the host's words 4, 5 of the page (other bytes of the same page; a NoC write is a
+byte range). The scan then runs with `query_rows=True` and the unfolded multipliers (21.1, 21.2: both proven).
+1. `attn_pre_hub.cpp` under a define (full layers; the file's default text unchanged): the step's cos / sin row
+   tiles into its x buffer's tiles 192, 193 before the units are released (a NoC read of the query hub's rope
+   tensor: the idx.rope unit's aux; today those tiles are never written, they hold zeros, so the rope dims of the
+   index query a full layer's P1 computes are ZERO: nothing reads that query yet, and nobody may until this is in); after the units are done, output tiles 19..22 (the
+   chip's head's query for the 8 rows) to the Xa staging at + 6,144 (the 2,048 B the staging has free at 8 rows).
+2. Sender: one more Xa op on EVERY chip (the 4 tiles, 2,048 B, to the idx core of every chip, landing
+   `[chip h] x 2,048 B`, counted in a word there: 32 arrivals) and chip 22's pool op (the head weights) to the idx
+   core as chips 18..21's go to the key core. Ops: 6 on the root, 5 on chips with a pool column, 4 elsewhere.
+   New over the fabric: parse-only first.
+3. `attn_idx_dm.cpp` on an idx core, (11, 2), both data-movement processors (users 0..3 and 4..7; no compute
+   kernel): a bounded wait for the 33 arrivals; per user the 256 pieces of 32 B (chip h, tile t, half f, row u ->
+   tile t, face 2 (h / 16) + f, row h % 16: a head a row, the form 21.2 proved) by word copies into a buffer, 4 x
+   2,048 B written to the user's 4 pages of `Scan.qt`; the 2 x 32 B of the head-weight row to the step page.
+   The pieces are intrinsic (a face row of the final tile holds one head = one chip); 2,048 of them for 8 users is
+   about 40 us of copying on one processor (E), about 20 on two, inside the 43 us between Xa's landing and P1's end
+   (E; to be stamped). The piece arithmetic in a header compiled on the host, as `attn_key_rows.hpp` is.
+   Written against the row tile's size: at 16 rows a tile row is 64 B apart and the landing doubles; a scan launch
+   takes its 8 users' pages.
+4. Tests: host (the header against `Hy4Indexer.queries` + `frames.index_to_device` laid out by `device_query(fold=
+   False)` in the rows form); one chip with the 31 absent chips' tiles host-written: `Scan.qt` and the step pages
+   read back against the host's assembly of the landed tiles, then the scan launched behind P1 with nothing from the
+   host: its top-2048 against the host's top-k of exact scores on the device's own query; parse-only; pair; 32 chips:
+   `test_full.py` with a full layer's P1 (key append and query), scan, merge, cut, P2: every chip's table against the
+   host's cut, and the step's own position among the picks; then on the corrected goldens' 6-layer P3000 case.
+   Per-layer state of the scan in a chain: unchanged from section 21 (one `Scan`, the reader's layer argument per
+   descriptor); the query and multipliers are no longer per-layer tensors at all (P1 rewrites them every layer).
+
+## 22. The RoPE part of decode-appended rows in a chain: 1.3 to 1.7 % low at layers 1 to 3 is the layer's input (host, 2026-11-20)
+The model piece's question (fused/model/PLAN.md 32): in the chained real path the append's rows have the golden's
+RoPE part at layer 0 (gain 1.0001) and 1.3 to 1.7 % less at layers 1 to 3, at pcc 0.9999, before any cast.
+Answer: it is not made by kv_a's rope columns (the pool units of chips 16, 17) nor by the rotation; it is in x.
+`tests/host_rope_gain.py` (host only): kv_a's rows from the checkpoint, exact, float64, applied to the device's own
+attn_in of each layer (the dumps of fused/model's chained runs, /mnt/data/zni/hy4/logs) against the same rows applied
+to the golden's attn_in; gain over the 8 rows, layers 0 to 5, prompt P1022:
+| | raw k_rope | raw k_pass | k_pass after the kv norm | attn_in itself |
+|---|---|---|---|---|
+| old golden, no latent scalar (`mk11_chain_P1022_p02.pt`) | 1.0001 / 0.9877 / 0.9832 / 0.9874 / 0.9982 / 1.0101 | 1.0001 / 1.0172 / 0.9812 / 1.0068 / 1.0025 / 1.0008 | 1.0000 / 0.9996 / 0.9999 / 0.9989 / 0.9988 / 0.9988 | 1.0001 / 0.9996 / 0.9994 / 0.9977 / 0.9981 / 0.9982 |
+| measured on the board in that form (fused/model 32, the append's rows against the golden's) | 1.0001 / 0.9857 / 0.9827 / 0.9867 / 0.9996 / 1.0106 | | | |
+| corrected golden, latent_scale 1.0430 (`mk11_chain_P1022_p02_scaled_interleaved.pt`) | 1.0000 / 1.0004 / 0.9969 / 1.0013 / 1.0023 / 1.0061 | 1.0000 / 1.0014 / 0.9999 / 0.9993 / 0.9996 / 1.0002 | 1.0000 / 0.9997 / 1.0000 / 0.9991 / 0.9993 / 0.9990 | 1.0001 / 0.9996 / 0.9995 / 0.9984 / 0.9987 / 0.9980 |
+The host's arithmetic on the device's input reproduces the board's figure to 0.2 % with nothing of the pool unit or
+the append in it. Mechanism: without the scalar the attention outputs of the layers below are 4 to 5 % low (the
+truncating cast of the stored rows, section 12a); that is one component of the stream with gain 0.95 while x as a
+whole keeps gain 0.9994 to 0.9996. The rope rows read 15 to 29 % of |x|^2 and 4 to 9 % of the error's energy, and
+nothing normalises their output; the pass rows take the same hit before their norm (raw gain up to 1.7 % off) and
+the kv norm removes it. With the scalar folded in (the corrected runs) the component is no longer low and the RoPE
+part is within 0.3 % at layers 1 to 3 (+0.6 % at layer 5, where the MLP's own losses are in x).
+The append's own arithmetic was measured in section 17: k_rope against float64 on the landed tiles gain 1.0000; and
+1.0000 to 1.0004 against the reference at layers 0 to 5 when each layer is given the golden's input.
+Not measured: the appended rows themselves on the board on the corrected goldens in a chain (needs the prefill
+stack on the corrected pairing, or a chained run that keeps the append core's rows).
+
+## 23. State at the hand-over (2026-11-20, 10:15 UTC)
+**In hy4-kernel/dev** (each after a mock regression from a clean checkout, fused/model's logged figures compared with
+dev's line by line): the shared-layout tests and a set's own rope tiles; `release()` dropping the sparse
+attention's semaphores; `HY4_SCAN_FOLD`; the key-row host tests (4 commits, regression `mk8a_idx_regress`); then, as
+off-by-default forms: the index-key append (`AttnLayer(full=True, append=)`, `set_keys`: section 20.2, 20.3) and the
+scan's transposed query (`ScanConfig(query_rows=)`: 21.2), with `kernels/attn_idx_rows.hpp` and the host tests
+(regression `mk8a_key_regress`). Board-proven: everything in 20.3 and 21.2. Nothing of this piece is running or
+queued on the board; the last jobs were health checks, all passed.
+**Worktrees.** `/mnt/data/zni/hy4/kernel/wt-attn`, branch hy4-kernel/attn-idx: equal to dev after the merge (work
+from here). `/mnt/data/zni/hy4/kernel/wt-attn2`, branch hy4-kernel/attn-rows-dev (00669c641c5): the data-movement
+stamps of the 16-row merge chains and the coordinator, mock-built, never run, NOT rebased on dev (it predates the
+host fix; rebase before use). `/mnt/data/zni/hy4/kernel/wt-merge2`: the clean checkout the regressions ran from
+(detached; throwaway). Branch hy4-kernel/attn-rows is fully in dev.
+**What a caller of `AttnLayer(full=True)` must know today:** the key of the step's own position is written by P1
+(with `append=` and `set_keys`); the index QUERY tiles a full layer's pre group computes are not valid yet (their
+rope dims are zero: the pre hub does not give the group its cos / sin tiles, 21.3 step 1) and go nowhere; chip 22's
+head-weight tile has no Xa op. The selection of a full layer is therefore still the caller's (`Scan.set_query` from
+the host), with the scan seeing the key the same step's P1 wrote.
+**Next, in this order** (sections 21.3, 19): (1) 21.3 steps 1 to 4: the pre hub's rope tiles and index tiles under
+a define, the Xa idx op and chip 22's op (parse-only first), `attn_idx_dm.cpp` on (11, 2) writing `Scan.qt` and the
+step pages, the one-chip rung with the scan behind P1, pair, 32 chips, then `test_full.py` with a full layer's P1
+and nothing from the host, exact ids against the host's cut, on the corrected goldens' P3000 case where the
+reference is compared; (2) rung (c), P1 at 16 rows; (3) blocks (the key writer already groups rows by block; the
+scan's k + 1 chains and the visible-length cut per row are the open parts); (4) the interleaved merge chains (take
+wt-attn2's stamps first; the coordinator must become a polled loop with the merge kernel).
+**Findings for other pieces:** the prefill indexer's key LayerNorm uses epsilon 1e-6, the reference 1e-5 (20.2);
+"custom_mm" (LoFi) projections give q_a a gain of 0.985 against exact arithmetic on the stored weights (log
+`mk7_final_board_1`; the model piece runs "recommended"); a Float32 DEST under SyncHalf holds 4 tiles (RULES.md).
