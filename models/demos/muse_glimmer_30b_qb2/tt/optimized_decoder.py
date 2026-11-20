@@ -23,6 +23,7 @@ import math
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
+from models.common.sdpa_precision import sdpa_precision_for
 
 
 class OptimizedDecoder(LightweightModule):
@@ -741,6 +742,7 @@ class OptimizedDecoder(LightweightModule):
             sliding_window_size=self.window,
             program_config=sdpa,
             compute_kernel_config=self.attention_ck,
+            precision=sdpa_precision_for(self.attention_ck),
         )
         attn = ttnn.reshape(ttnn.transformer.concatenate_heads(attn), (1, 1, length, 4096))
         return self._finish(x, normalized, attn, attention_gate)
