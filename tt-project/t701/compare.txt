@@ -1,0 +1,77 @@
+base out_base: ['w', 'a0', 'a1', 'a2', 'a3', 'b2', 'a0r', 'c4', 'a0s', 'c5', 'a1r', 'c4r']
+new  out_new: ['w', 'a0', 'a1', 'a2', 'a3', 'b2', 'a0r', 'c4', 'a0s', 'c5', 'a1r', 'c4r']
+tag shape seed | video audio | wall base/new | denoise base/new | step1 base/new | preamble base/new | new: rung, index rebuilt
+w A 100 | same same | 34.11/33.72 | 12.92/12.79 | 6.144/6.046 | 1.218/1.187 | 1 2
+   sha video a28d6826e9fab1855a0f6ea6f8c27a17e3143de2e95ea49db81b386b7f8bc20a audio 26642a5f0e7a5c297721307fe9ca8346f110bde3775c2601ce98ac008793052a
+   base log: preamble 1.2s (rope 0.2s) | first step 4.3s | steady 6.7s over 3 steps (2245 ms/step)
+   new  log: preamble 1.2s (rope 0.2s) | first step 4.2s | steady 6.7s over 3 steps (2232 ms/step)
+   base stamps: prepare_static_sources 1x 0.8520, _device_metadata 1x 0.1581, update 14x 0.0648, build_rope_tables 1x 0.0563, prepare_rope_tables 1x 0.0457, _pad_host_rows 3x 0.0295, _row_indices 4x 0.0245, tilerow_remap 1x 0.0214, _assembly_indices 1x 0.0189, _output_indices 2x 0.0179, adaln_indices 1x 0.0150, build_slot_routing 1x 0.0056, _logical_length 1x 0.0002
+   new  stamps: prepare_static_sources 1x 0.8165, _device_metadata 1x 0.1524, update 14x 0.0637, build_rope_tables 1x 0.0569, prepare_rope_tables 1x 0.0450, _pad_host_rows 3x 0.0295, _row_indices 4x 0.0245, tilerow_remap 1x 0.0244, adaln_indices 1x 0.0216, _assembly_indices 1x 0.0188, _output_indices 2x 0.0180, build_slot_routing 1x 0.0056, digest 1x 0.0016, _logical_length 1x 0.0002
+a0 A 0 | same same | 14.44/14.42 | 9.27/9.15 | 2.459/2.353 | 0.231/0.130 | 0 0
+   sha video 4312765727ee49f3c5a27e87e13595c701adf5bceeeacca51a52fc569370f2c6 audio 554ddbd1066adfb0b1b3353d4a4c8a2a1517db1f880bb82bf9bf5de4d89c9008
+   base log: preamble 0.2s (rope 0.1s) | first step 2.2s | steady 6.8s over 3 steps (2254 ms/step)
+   new  log: preamble 0.1s (rope 0.0s) | first step 2.2s | steady 6.7s over 3 steps (2250 ms/step)
+   base stamps: _device_metadata 1x 0.1246, update 14x 0.0597, build_rope_tables 1x 0.0570, prepare_rope_tables 1x 0.0259, prepare_static_sources 1x 0.0245, build_slot_routing 1x 0.0056, _output_indices 2x 0.0023, _pad_host_rows 3x 0.0023, _assembly_indices 1x 0.0015, _row_indices 4x 0.0014, tilerow_remap 1x 0.0006, adaln_indices 1x 0.0004, _logical_length 1x 0.0002
+   new  stamps: update 4x 0.0597, _pad_host_rows 3x 0.0319, prepare_static_sources 1x 0.0223, build_slot_routing 1x 0.0056, digest 1x 0.0016
+a1 A 1 | same same | 11.18/10.97 | 9.41/9.18 | 2.612/2.373 | 0.370/0.139 | 0 0
+   sha video 67bbd58986453fabbd4c7cda859510df88926c1c2026b71db5320889c470ac01 audio d361c043694f123abdcec5e4ce787a2fec0a7d6f73cad09c86ad6f0019785503
+   base log: preamble 0.4s (rope 0.1s) | first step 2.2s | steady 6.8s over 3 steps (2257 ms/step)
+   new  log: preamble 0.1s (rope 0.0s) | first step 2.2s | steady 6.8s over 3 steps (2252 ms/step)
+   base stamps: _device_metadata 1x 0.1303, update 14x 0.0631, build_rope_tables 1x 0.0544, prepare_rope_tables 1x 0.0379, _pad_host_rows 3x 0.0267, tilerow_remap 1x 0.0264, _row_indices 4x 0.0245, prepare_static_sources 1x 0.0231, _assembly_indices 1x 0.0219, _output_indices 2x 0.0194, adaln_indices 1x 0.0155, build_slot_routing 1x 0.0056, _logical_length 1x 0.0003
+   new  stamps: update 4x 0.0624, _pad_host_rows 3x 0.0361, prepare_static_sources 1x 0.0251, build_slot_routing 1x 0.0056, digest 1x 0.0016
+a2 A 2 | same same | 11.18/10.96 | 9.43/9.16 | 2.632/2.365 | 0.389/0.125 | 0 0
+   sha video af7a75577ceb614e36a00aae5b671409e3e87d7b655a953ad35c1c1150ec7fcf audio 22ca7b75a0ed5a9b52d16e2223fd4c7aa8f55aa9b5f55a1d982a1d0ca0babce4
+   base log: preamble 0.4s (rope 0.1s) | first step 2.2s | steady 6.8s over 3 steps (2257 ms/step)
+   new  log: preamble 0.1s (rope 0.0s) | first step 2.2s | steady 6.8s over 3 steps (2253 ms/step)
+   base stamps: _device_metadata 1x 0.1358, update 14x 0.0627, build_rope_tables 1x 0.0599, prepare_rope_tables 1x 0.0480, _pad_host_rows 3x 0.0411, _row_indices 4x 0.0245, tilerow_remap 1x 0.0244, prepare_static_sources 1x 0.0219, _output_indices 2x 0.0218, _assembly_indices 1x 0.0198, adaln_indices 1x 0.0180, build_slot_routing 1x 0.0056, _logical_length 1x 0.0003
+   new  stamps: update 4x 0.0567, _pad_host_rows 3x 0.0284, prepare_static_sources 1x 0.0249, build_slot_routing 1x 0.0056, digest 1x 0.0016
+a3 A 3 | same same | 10.97/10.93 | 9.23/9.17 | 2.442/2.364 | 0.202/0.121 | 0 0
+   sha video 0fbf5cb566f061d095bbf965d58b286eace207dbad5157bced3f86deaf5b3f72 audio 36cd9d05f917bc639c7d3f7d27be25d49d40a97ce94a7e3abab9049a57b102f7
+   base log: preamble 0.2s (rope 0.1s) | first step 2.2s | steady 6.8s over 3 steps (2256 ms/step)
+   new  log: preamble 0.1s (rope 0.0s) | first step 2.2s | steady 6.8s over 3 steps (2258 ms/step)
+   base stamps: _device_metadata 1x 0.0939, update 14x 0.0623, build_rope_tables 1x 0.0463, prepare_static_sources 1x 0.0234, prepare_rope_tables 1x 0.0058, build_slot_routing 1x 0.0056, _output_indices 2x 0.0024, _pad_host_rows 3x 0.0022, _row_indices 4x 0.0017, _assembly_indices 1x 0.0014, tilerow_remap 1x 0.0005, _logical_length 1x 0.0003, adaln_indices 1x 0.0002
+   new  stamps: update 4x 0.0558, _pad_host_rows 3x 0.0255, prepare_static_sources 1x 0.0246, build_slot_routing 1x 0.0056, digest 1x 0.0016
+b2 B 2 | same same | 10.94/11.04 | 9.16/9.28 | 2.379/2.475 | 0.140/0.236 | 1 2
+   sha video 8ca0580203f1c96b86c72eb9bc90b41fe16bc8eb860bfd34238505cb1b553513 audio 0a4c9d2d39fd1bb0976e79a68d17c6aecd53706665814c1dd1c7c024454ffe7a
+   base log: preamble 0.1s (rope 0.0s) | first step 2.2s | steady 6.8s over 3 steps (2253 ms/step)
+   new  log: preamble 0.2s (rope 0.1s) | first step 2.2s | steady 6.8s over 3 steps (2257 ms/step)
+   base stamps: update 14x 0.0558, _device_metadata 1x 0.0410, prepare_static_sources 1x 0.0227, prepare_rope_tables 1x 0.0060, build_rope_tables 1x 0.0043, build_slot_routing 1x 0.0036, _output_indices 2x 0.0021, _pad_host_rows 3x 0.0021, _row_indices 4x 0.0017, _assembly_indices 1x 0.0014, tilerow_remap 1x 0.0005, _logical_length 1x 0.0003, adaln_indices 1x 0.0002
+   new  stamps: _device_metadata 1x 0.0717, update 14x 0.0567, prepare_static_sources 1x 0.0216, build_rope_tables 1x 0.0177, tilerow_remap 1x 0.0174, adaln_indices 1x 0.0152, _pad_host_rows 3x 0.0144, _row_indices 4x 0.0138, prepare_rope_tables 1x 0.0057, build_slot_routing 1x 0.0056, _output_indices 2x 0.0020, digest 1x 0.0016, _assembly_indices 1x 0.0014, _logical_length 1x 0.0003
+a0r A 0 | same same | 11.20/10.94 | 9.40/9.19 | 2.614/2.402 | 0.375/0.161 | 1 2
+   sha video 4312765727ee49f3c5a27e87e13595c701adf5bceeeacca51a52fc569370f2c6 audio 554ddbd1066adfb0b1b3353d4a4c8a2a1517db1f880bb82bf9bf5de4d89c9008
+   base log: preamble 0.4s (rope 0.1s) | first step 2.2s | steady 6.8s over 3 steps (2254 ms/step)
+   new  log: preamble 0.2s (rope 0.1s) | first step 2.2s | steady 6.8s over 3 steps (2252 ms/step)
+   base stamps: _device_metadata 1x 0.1396, update 14x 0.0642, build_rope_tables 1x 0.0544, prepare_rope_tables 1x 0.0477, _pad_host_rows 3x 0.0260, _row_indices 4x 0.0245, tilerow_remap 1x 0.0244, prepare_static_sources 1x 0.0226, _assembly_indices 1x 0.0206, adaln_indices 1x 0.0186, _output_indices 2x 0.0158, build_slot_routing 1x 0.0056, _logical_length 1x 0.0003
+   new  stamps: update 14x 0.0569, _device_metadata 1x 0.0566, prepare_static_sources 1x 0.0233, prepare_rope_tables 1x 0.0070, build_slot_routing 1x 0.0056, build_rope_tables 1x 0.0039, _output_indices 2x 0.0024, _pad_host_rows 3x 0.0022, _row_indices 4x 0.0017, digest 1x 0.0016, _assembly_indices 1x 0.0014, tilerow_remap 1x 0.0005, _logical_length 1x 0.0003, adaln_indices 1x 0.0002
+c4 C 4 | same same | 13.75/13.71 | 7.84/7.90 | 2.608/2.666 | 0.233/0.291 | 1 2
+   sha video 4b1b0188e18de6c33b380f44e477d32e6f98c543330d5085a75e21b1f612b2aa audio 7cd5d0b7273ae46f360a837e4842abe55f67a29d5bfd8c76820cdffb945071fc
+   base log: preamble 0.2s (rope 0.1s) | first step 2.4s | steady 5.2s over 3 steps (1734 ms/step)
+   new  log: preamble 0.3s (rope 0.1s) | first step 2.4s | steady 5.2s over 3 steps (1740 ms/step)
+   base stamps: _device_metadata 1x 0.1174, update 14x 0.0621, build_rope_tables 1x 0.0394, prepare_rope_tables 1x 0.0336, prepare_static_sources 1x 0.0223, _pad_host_rows 3x 0.0115, build_slot_routing 1x 0.0056, _output_indices 2x 0.0023, _row_indices 4x 0.0016, _assembly_indices 1x 0.0012, tilerow_remap 1x 0.0005, adaln_indices 1x 0.0003, _logical_length 1x 0.0002
+   new  stamps: _device_metadata 1x 0.1126, update 14x 0.0657, build_rope_tables 1x 0.0480, prepare_static_sources 1x 0.0226, tilerow_remap 1x 0.0224, adaln_indices 1x 0.0185, prepare_rope_tables 1x 0.0176, _row_indices 4x 0.0138, _pad_host_rows 3x 0.0118, build_slot_routing 1x 0.0056, _output_indices 2x 0.0022, digest 1x 0.0014, _assembly_indices 1x 0.0011, _logical_length 1x 0.0003
+a0s A 0 | same same | 11.44/11.35 | 9.41/9.27 | 2.624/2.489 | 0.389/0.259 | 1 2
+   sha video 4312765727ee49f3c5a27e87e13595c701adf5bceeeacca51a52fc569370f2c6 audio 554ddbd1066adfb0b1b3353d4a4c8a2a1517db1f880bb82bf9bf5de4d89c9008
+   base log: preamble 0.4s (rope 0.1s) | first step 2.2s | steady 6.7s over 3 steps (2250 ms/step)
+   new  log: preamble 0.3s (rope 0.1s) | first step 2.2s | steady 6.7s over 3 steps (2250 ms/step)
+   base stamps: _device_metadata 1x 0.1456, build_rope_tables 1x 0.0544, update 14x 0.0541, prepare_rope_tables 1x 0.0506, _row_indices 4x 0.0305, _pad_host_rows 3x 0.0292, tilerow_remap 1x 0.0264, prepare_static_sources 1x 0.0245, adaln_indices 1x 0.0214, _assembly_indices 1x 0.0194, _output_indices 2x 0.0170, build_slot_routing 1x 0.0056, _logical_length 1x 0.0003
+   new  stamps: _device_metadata 1x 0.1460, update 14x 0.0572, build_rope_tables 1x 0.0543, prepare_rope_tables 1x 0.0427, prepare_static_sources 1x 0.0229, adaln_indices 1x 0.0094, build_slot_routing 1x 0.0056, _pad_host_rows 3x 0.0022, _output_indices 2x 0.0022, digest 1x 0.0016, _row_indices 4x 0.0014, _assembly_indices 1x 0.0014, tilerow_remap 1x 0.0005, _logical_length 1x 0.0002
+c5 C 5 | same same | 12.02/12.15 | 7.15/7.15 | 1.882/1.876 | 0.156/0.145 | 1 2
+   sha video bf46b040f67fe26d1c6f6eab8a33f6e51a7400e53d548ce6a2dcfb18d030adbf audio e17e2810db8fad5b748a2705fdf22e01453bc2c19d721ae6565f824d7d4f8c04
+   base log: preamble 0.2s (rope 0.0s) | first step 1.7s | steady 5.2s over 3 steps (1747 ms/step)
+   new  log: preamble 0.1s (rope 0.0s) | first step 1.7s | steady 5.2s over 3 steps (1747 ms/step)
+   base stamps: update 14x 0.0547, _device_metadata 1x 0.0411, prepare_static_sources 1x 0.0245, _pad_host_rows 3x 0.0151, adaln_indices 1x 0.0061, prepare_rope_tables 1x 0.0060, build_rope_tables 1x 0.0039, _output_indices 2x 0.0024, _row_indices 4x 0.0016, _assembly_indices 1x 0.0012, tilerow_remap 1x 0.0006, _logical_length 1x 0.0002, build_slot_routing 1x 0.0001
+   new  stamps: update 14x 0.0583, _device_metadata 1x 0.0449, prepare_static_sources 1x 0.0230, prepare_rope_tables 1x 0.0053, build_rope_tables 1x 0.0032, _output_indices 2x 0.0023, _pad_host_rows 3x 0.0023, _row_indices 4x 0.0015, digest 1x 0.0015, _assembly_indices 1x 0.0012, tilerow_remap 1x 0.0006, adaln_indices 1x 0.0005, _logical_length 1x 0.0002, build_slot_routing 1x 0.0002
+a1r A 1 | same same | 11.23/11.33 | 9.16/9.18 | 2.382/2.393 | 0.146/0.154 | 0 2
+   sha video 67bbd58986453fabbd4c7cda859510df88926c1c2026b71db5320889c470ac01 audio d361c043694f123abdcec5e4ce787a2fec0a7d6f73cad09c86ad6f0019785503
+   base log: preamble 0.1s (rope 0.0s) | first step 2.2s | steady 6.8s over 3 steps (2254 ms/step)
+   new  log: preamble 0.2s (rope 0.0s) | first step 2.2s | steady 6.8s over 3 steps (2254 ms/step)
+   base stamps: update 14x 0.0544, _device_metadata 1x 0.0473, prepare_static_sources 1x 0.0230, build_rope_tables 1x 0.0078, build_slot_routing 1x 0.0056, prepare_rope_tables 1x 0.0056, _output_indices 2x 0.0023, _pad_host_rows 3x 0.0022, _row_indices 4x 0.0017, _assembly_indices 1x 0.0015, tilerow_remap 1x 0.0005, _logical_length 1x 0.0003, adaln_indices 1x 0.0002
+   new  stamps: update 7x 0.0578, _pad_host_rows 3x 0.0319, prepare_static_sources 1x 0.0244, _output_indices 2x 0.0243, build_slot_routing 1x 0.0056, digest 1x 0.0016, _logical_length 1x 0.0004
+c4r C 4 | same same | 9.15/9.04 | 7.24/7.15 | 1.968/1.883 | 0.236/0.149 | 0 2
+   sha video 4b1b0188e18de6c33b380f44e477d32e6f98c543330d5085a75e21b1f612b2aa audio 7cd5d0b7273ae46f360a837e4842abe55f67a29d5bfd8c76820cdffb945071fc
+   base log: preamble 0.2s (rope 0.1s) | first step 1.7s | steady 5.2s over 3 steps (1748 ms/step)
+   new  log: preamble 0.1s (rope 0.0s) | first step 1.7s | steady 5.2s over 3 steps (1746 ms/step)
+   base stamps: _device_metadata 1x 0.0769, _output_indices 2x 0.0612, build_rope_tables 1x 0.0532, update 14x 0.0531, prepare_static_sources 1x 0.0246, build_slot_routing 1x 0.0056, _pad_host_rows 3x 0.0026, prepare_rope_tables 1x 0.0025, _row_indices 4x 0.0016, _assembly_indices 1x 0.0014, tilerow_remap 1x 0.0005, _logical_length 1x 0.0003, adaln_indices 1x 0.0002
+   new  stamps: update 7x 0.0592, _pad_host_rows 3x 0.0262, _output_indices 2x 0.0242, prepare_static_sources 1x 0.0232, build_slot_routing 1x 0.0056, digest 1x 0.0014, _logical_length 1x 0.0005
+requests that reused everything in the new arm (a0, a1, a2, a3): mean clip 11.94s base, 11.82s new; mean preamble 0.298s base, 0.129s new
+bit-identical across arms for all 12 requests: yes

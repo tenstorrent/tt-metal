@@ -87,3 +87,27 @@ based on origin/ltx-rt ba46fbe2627 (checked 2026-11-20 02:09 PST: still the tip)
   The byte compare still stands: both arms run the same guard. If only an audio sha256 differs, compare the
   arms' `PERF|audio_trace_*` lines before blaming the cache.
 - The chain was not relaunched: its driver never ended and `cold2` runs the fixed driver.
+
+## Result (2026-11-20 06:00 PST, run 2755): bit-identical yes; head cdb45996201
+- chain701 ended rc 0. blx06 broker jobs: 757 cold (failed, driver fault, see below), 771 cold2, 781 base
+  (ltx-rt ba46fbe2627), 794 new (80f95488283). 32 chips after each. `chain701.results`, `compare.txt`.
+- Byte compare: all 12 requests have the same video and audio sha256 in both arms (`compare.txt` lists them;
+  the sha256 is of the output frames and samples, `_digest` in `test_t701_drive.py`). a1: video 67bbd58986…,
+  audio d361c04369….
+- Preamble, requests that reused everything in the new arm (a0-a3): base 0.231/0.370/0.389/0.202 s (mean
+  0.298), new 0.130/0.139/0.125/0.121 s (mean 0.129). Clip wall a1-a3: base 11.18/11.18/10.97, new
+  10.97/10.96/10.93 s (a0 is 14.4 s in both arms, the first clip after the warm-up). Steady step time is
+  unchanged (2254-2257 against 2250-2258 ms).
+- A request whose shape differs from the last one on its rung rebuilds as before (b2, a0r, c4, a0s, c5):
+  preamble 0.14-0.39 s base, 0.15-0.29 s new, no gain. The base preamble itself swings 0.14-0.39 s.
+- Hit-rate limit, unchanged: the shape includes the prompt's token count, so only a request with the same
+  canvas, frame count and token count as the last one on that rung reuses.
+- Video `/home/smarton/fasth3/data/t701/out_new/a1.mp4`, still at t=3s `.../out_new/a1_t3s.png` (looked at: a
+  fox walking on snow, no fault).
+- Job 757: `RuntimeError: audio CCL is not prepared for this decoder/shape; warm before capture`
+  (`data/t701/out_cold/run.log:1026`). The driver lacked sulphur's audio trace guard (#704); 771 ran the fixed one.
+- cdb45996201 (test only, on 80f95488283): `test_ltx_prompt_handoff.py` execs `StateTensor` alone, and
+  80f95488283 made it call `live_tracers()`, so 3 tests raised NameError. The stub now loads `live_tracers`.
+  The three device-tested files are unchanged. With #706's 5da8a9af63e on a scratch copy,
+  `ltx-unit-tests.sh` gives 180 passed, 0 failed; `ltx-ref-tests.sh` 127 passed; the 10 exact ids pass.
+- Not pushed. Review #703 lands the branch on ltx-rt; it needs #706's fix on ltx-rt first.
