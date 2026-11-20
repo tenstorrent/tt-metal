@@ -53,6 +53,9 @@ from models.experimental.hy4_preview.tests.common import hy4_tensors, pcc
 from models.experimental.hy4_preview.tt import frames
 
 FID = os.environ.get("HY4_ATTN_FIDELITY", "recommended")
+# "truncate" / "nearest": the new token's cache row is written by P1's append on its owner chip (PLAN.md section 17)
+# with that rounding of the e4m3 pack; unset: by the host before the step, through the prefill stack's pack
+APPEND = os.environ.get("HY4_ATTN_APPEND")
 POSITIONS = list(range(120, 128))  # one per user: the golden prompt read up to that position
 BLOCK = 4  # stripe block of this test: chip(p) = (p // 4) % 32, row(p) = p % 4 on that chip
 CHIPS = 32
@@ -76,7 +79,8 @@ class LayerCase:
         self.gamma = gamma
         self.site = site_params(layer)
         self.lw = L.layer_weights(attention, None, None)  # a shared-indexer form of the layer: no index weights
-        self.cfg = cfg = SL.SparseMlaConfig(rows_per_slot=32, num_layers=1)
+        # (with the append the store is addressed through frame tables: a slot is a whole frame of 256 rows)
+        self.cfg = cfg = SL.SparseMlaConfig(rows_per_slot=256 if APPEND else 32, num_layers=1)
         users = len(POSITIONS)
         # the reference's cache rows and new tokens
         self.x_new, self.tokens, self.latents = [], [], []
@@ -98,6 +102,8 @@ class LayerCase:
             for u, p_u in enumerate(POSITIONS):
                 mine = [p for p in range(p_u + 1) if chip_of(p) == c]
                 held = frames.tail_to_device(self.latents[u][mine], acfg.qk_rope_head_dim)
+                if APPEND and p_u in mine:  # the new token's own row: the device writes it in P1
+                    held[mine.index(p_u)] = 0.0
                 rows = torch.tensor([row_of(p) for p in mine], dtype=torch.long)
                 lat[c, u, rows] = held[:, : cfg.latent]
                 rope[c, u, rows] = held[:, cfg.latent :]
@@ -105,7 +111,7 @@ class LayerCase:
             tables.append(SL.selection_table(cfg, lists))
         self.per_chip_rows = [[len([p for p in range(p_u + 1) if chip_of(p) == c]) for p_u in POSITIONS] for c in range(CHIPS)]
         # (the layer's L1 tensors first: the pack ops below leave the L1 allocator where a later arena does not fit)
-        self.a = a = A.AttnLayer(mesh_device, fidelity=FID, timing=timing)
+        self.a = a = A.AttnLayer(mesh_device, fidelity=FID, timing=timing, append=APPEND)
         a.set_site([self.site], 0, gamma)
         a.set_weights(self.lw)
         mesh_bf16 = lambda t: ttnn.from_torch(
@@ -123,6 +129,8 @@ class LayerCase:
         self.sel = ttnn.to_device(ttnn.from_host_shards(shards, mesh_device.shape), mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
         a.set_cache(cfg, self.kv, self.sel, 0, keep_out=True)
+        if APPEND:  # the append's positions in the real stripe (128 positions per chip and turn) of this test's rows
+            a.set_positions([chip_of(p) * 128 + row_of(p) for p in POSITIONS])
         self.sink = ref.attention.learnable_sink_param.detach().float().flatten()
         a.set_sink(self.sink)
         cos, sin = rope_cos_sin(torch.tensor(POSITIONS), acfg)
@@ -180,6 +188,20 @@ def check_layer(case, label):
     with torch.no_grad():
         on_stored = [ref.absorbed_stages(case.x_new[u], case.tokens[u], stored[u]) for u in range(users)]
         exact = [ref.absorbed_stages(case.x_new[u], case.tokens[u], case.latents[u]) for u in range(users)]
+    if APPEND:  # the rows P1 appended (the last of each user), as the store holds them, against the reference's
+        new_dev = torch.stack([stored[u][-1] for u in range(users)])
+        new_ref = torch.stack([case.latents[u][-1] for u in range(users)])
+        kept = a.read_append(topo.chips[0])["rows"]  # BF16, device frame
+        kept_ref = frames.tail_to_device(new_ref, case.acfg.qk_rope_head_dim)
+        logger.info(
+            f"HY4_MK8A {label} [append {APPEND}] the 8 new rows: BF16 rows before the cast vs the reference's latent pcc "
+            f"{pcc(kept_ref, kept):.6f} gain {gain(kept_ref, kept):.4f} (k_pass gain {gain(kept_ref[:, :512], kept[:, :512]):.4f}); as "
+            f"stored vs the reference: k_pass pcc {pcc(new_ref[:, :512], new_dev[:, :512]):.6f} gain "
+            f"{gain(new_ref[:, :512], new_dev[:, :512]):.4f}, k_rope pcc {pcc(new_ref[:, 512:], new_dev[:, 512:]):.6f} gain "
+            f"{gain(new_ref[:, 512:], new_dev[:, 512:]):.4f}"
+        )
+        if pcc(new_ref, new_dev) < 0.999:
+            failed.append(f"the appended rows: pcc {pcc(new_ref, new_dev):.5f} against the reference")
     fp8 = min(pcc(stored[u], case.latents[u]) for u in range(users))
     fp8_gain = [gain(case.latents[u], stored[u]) for u in range(users)]
     # queries: [chip][2 heads][8 users][576] in the device frame
