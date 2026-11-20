@@ -1,0 +1,6 @@
+[chain] 2026-11-20 19:02:39 ring.1: submitted job 924
+[chain] 2026-11-20 19:09:23 ring.1: job 924 ended: status completed exit 0
+[chain] 2026-11-20 19:39:11 ffup.1: submitted job 931
+[chain] 2026-11-20 20:03:59 ffup.1: job 931 ended: status completed exit 0
+[chain] 2026-11-20 20:05:27 qkv.1: submitted job 938
+[chain] 2026-11-20 20:11:58 qkv.1: job 938 ended: status completed exit 0

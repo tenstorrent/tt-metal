@@ -1,0 +1,137 @@
+2026-11-20 20:12:51.612 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/ring/fl2v_ex1_s0.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:12:53.986 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/ring/fl2v_ex1_s1.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:12:56.121 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/ring/fl2v_ex1_s2.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:12:58.216 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/ring/fl2v_ex2_s0.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:13:00.558 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/ring/fl2v_ex2_s1.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:13:03.059 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/ring/fl2v_ex2_s2.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:13:05.166 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/ring/t2v_ex1_s0.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:13:07.608 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/ring/t2v_ex1_s1.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:13:09.952 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/ring/t2v_ex1_s2.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:13:12.282 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/ring/t2v_ex2_s0.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:13:14.662 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/ring/t2v_ex2_s1.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:13:17.030 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/ring/t2v_ex2_s2.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:13:43.382 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/ffup/fl2v_ex1_s0.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:13:45.687 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/ffup/fl2v_ex1_s1.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:13:47.902 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/ffup/fl2v_ex1_s2.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:13:50.082 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/ffup/fl2v_ex2_s0.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:13:52.304 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/ffup/fl2v_ex2_s1.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:13:54.531 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/ffup/fl2v_ex2_s2.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:13:56.881 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/ffup/t2v_ex1_s0.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:13:59.172 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/ffup/t2v_ex1_s1.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:14:01.372 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/ffup/t2v_ex1_s2.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:14:03.602 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/ffup/t2v_ex2_s0.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:14:05.835 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/ffup/t2v_ex2_s1.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:14:08.091 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/ffup/t2v_ex2_s2.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:14:34.781 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/qkv/fl2v_ex1_s0.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:14:36.999 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/qkv/fl2v_ex1_s1.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:14:39.280 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/qkv/fl2v_ex1_s2.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:14:41.491 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/qkv/fl2v_ex2_s0.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:14:43.806 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/qkv/fl2v_ex2_s1.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:14:46.086 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/qkv/fl2v_ex2_s2.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:14:48.372 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/qkv/t2v_ex1_s0.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:14:50.652 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/qkv/t2v_ex1_s1.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:14:52.826 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/qkv/t2v_ex1_s2.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:14:55.135 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/qkv/t2v_ex2_s0.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:14:57.534 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/qkv/t2v_ex2_s1.mp4 (243f @ 24fps, yuv420p fast path)
+2026-11-20 20:14:59.750 | INFO     | models.tt_dit.utils.video:finish:275 - Saved: /home/smarton/fasth3/data/t720/cmp/videos/qkv/t2v_ex2_s2.mp4 (243f @ 24fps, yuv420p fast path)
+speed, median of the saved clips per mode (the warm clip is left out)
+arm      mode  clips   clip s  denoise s  ms/step   vae s
+ring     t2v       6     9.53       7.76     1902    1.36
+ring     fl2v      6    11.41       9.22     2261    1.35
+ffup     t2v       6     9.38       7.59     1856    1.37
+ffup     fl2v      6    12.78       9.30     2216    1.36
+qkv      t2v       6     9.44       7.62     1865    1.36
+qkv      fl2v      6    12.85       9.37     2233    1.38
+
+ring: fidelity: ring SDPA MathFidelity.LoFi (exp ring path False), FF up MathFidelity.HiFi2, to_qkv MathFidelity.HiFi2, FF down MathFidelity.HiFi2 | env {'MINIMAX_H3_SDPA_MM_FIDELITY': 'lofi', 'MINIMAX_H3_FF_UP_MM_FIDELITY': None, 'MINIMAX_H3_QKV_MM_FIDELITY': None}
+ffup: fidelity: ring SDPA MathFidelity.LoFi (exp ring path False), FF up MathFidelity.LoFi, to_qkv MathFidelity.HiFi2, FF down MathFidelity.HiFi2 | env {'MINIMAX_H3_SDPA_MM_FIDELITY': 'lofi', 'MINIMAX_H3_FF_UP_MM_FIDELITY': 'lofi', 'MINIMAX_H3_QKV_MM_FIDELITY': None}
+qkv: fidelity: ring SDPA MathFidelity.LoFi (exp ring path False), FF up MathFidelity.HiFi2, to_qkv MathFidelity.LoFi, FF down MathFidelity.HiFi2 | env {'MINIMAX_H3_SDPA_MM_FIDELITY': 'lofi', 'MINIMAX_H3_FF_UP_MM_FIDELITY': None, 'MINIMAX_H3_QKV_MM_FIDELITY': 'lofi'}
+
+ffup against ring, t2v: +46 ms/step, denoise +0.17 s, clip +0.15 s saved
+ffup against ring, fl2v: +44 ms/step, denoise -0.08 s, clip -1.37 s saved
+ffup: +0.04 s of denoise saved per clip (stop rule: under 0.15 s is shelved)
+qkv against ring, t2v: +37 ms/step, denoise +0.14 s, clip +0.09 s saved
+qkv against ring, fl2v: +28 ms/step, denoise -0.15 s, clip -1.43 s saved
+qkv: -0.01 s of denoise saved per clip (stop rule: under 0.15 s is shelved)
+
+clips against their references, same case, seed and prompt (PSNR in dB, peak 255)
+arm      against  clip            PSNR yuv   PSNR Y  worst Y frame       PCC  audio PCC same bytes
+ring     lofi702  fl2v_ex1_s0    same video same audio
+ring     lofi702  fl2v_ex1_s1    same video same audio
+ring     lofi702  fl2v_ex1_s2    same video same audio
+ring     lofi702  fl2v_ex2_s0    same video same audio
+ring     lofi702  fl2v_ex2_s1    same video same audio
+ring     lofi702  fl2v_ex2_s2    same video same audio
+ring     lofi702  t2v_ex1_s0     same video same audio
+ring     lofi702  t2v_ex1_s1     same video same audio
+ring     lofi702  t2v_ex1_s2     same video same audio
+ring     lofi702  t2v_ex2_s0     same video same audio
+ring     lofi702  t2v_ex2_s1     same video same audio
+ring     lofi702  t2v_ex2_s2     same video same audio
+ring against lofi702: 12 of 12 clips byte-identical
+ring     hifi2    fl2v_ex1_s0        15.84    14.15     9.74 (f170)  0.764425   0.135490 
+ring     hifi2    fl2v_ex1_s1        14.11    12.40     8.30 (f212)  0.647563   0.232663 
+ring     hifi2    fl2v_ex1_s2        17.01    15.32    10.83 (f 48)  0.781964   0.466672 
+ring     hifi2    fl2v_ex2_s0        23.80    22.24    19.20 (f 47)  0.944081   0.434218 
+ring     hifi2    fl2v_ex2_s1        22.15    20.56    16.50 (f 72)  0.917271   0.699057 
+ring     hifi2    fl2v_ex2_s2        17.57    15.99    13.95 (f156)  0.762313   0.519460 
+ring     hifi2    t2v_ex1_s0         17.59    15.89    15.46 (f226)  0.643400   0.496129 
+ring     hifi2    t2v_ex1_s1         19.21    17.51    16.83 (f151)  0.764990   0.625182 
+ring     hifi2    t2v_ex1_s2         22.12    20.44    19.58 (f172)  0.884790   0.668226 
+ring     hifi2    t2v_ex2_s0         21.36    19.73    18.07 (f226)  0.895129   0.538214 
+ring     hifi2    t2v_ex2_s1         18.39    16.73    15.87 (f125)  0.787922   0.338933 
+ring     hifi2    t2v_ex2_s2         21.77    20.15    17.74 (f216)  0.897938   0.652382 
+ring against hifi2: 0 of 12 clips byte-identical; PSNR of the others 14.11 to 23.80 dB (median 19.21)
+ffup     ring     fl2v_ex1_s0        16.66    14.96     9.82 (f170)  0.804007   0.134674 
+ffup     ring     fl2v_ex1_s1        15.14    13.45     8.37 (f211)  0.723044   0.286367 
+ffup     ring     fl2v_ex1_s2        20.02    18.35    13.74 (f 51)  0.892857   0.171008 
+ffup     ring     fl2v_ex2_s0        21.31    19.77    16.75 (f129)  0.900721   0.583284 
+ffup     ring     fl2v_ex2_s1        22.52    20.95    17.81 (f 78)  0.924512   0.869282 
+ffup     ring     fl2v_ex2_s2        16.99    15.40    13.25 (f157)  0.726845   0.367619 
+ffup     ring     t2v_ex1_s0         17.47    15.78    15.39 (f210)  0.628525   0.538053 
+ffup     ring     t2v_ex1_s1         20.04    18.34    17.91 (f137)  0.806304   0.619580 
+ffup     ring     t2v_ex1_s2         20.41    18.71    17.92 (f175)  0.829316   0.633972 
+ffup     ring     t2v_ex2_s0         21.41    19.79    18.63 (f112)  0.897957   0.621714 
+ffup     ring     t2v_ex2_s1         19.60    17.95    16.99 (f136)  0.841795   0.405135 
+ffup     ring     t2v_ex2_s2         20.72    19.10    18.08 (f242)  0.871745   0.747851 
+ffup against ring: 0 of 12 clips byte-identical; PSNR of the others 15.14 to 22.52 dB (median 20.04)
+ffup     hifi2    fl2v_ex1_s0        17.60    15.94    11.76 (f 21)  0.844610   0.524930 
+ffup     hifi2    fl2v_ex1_s1        16.15    14.46    10.58 (f 42)  0.780550   0.523383 
+ffup     hifi2    fl2v_ex1_s2        17.44    15.75    11.51 (f 35)  0.805391   0.224077 
+ffup     hifi2    fl2v_ex2_s0        21.07    19.51    17.13 (f129)  0.895511   0.464705 
+ffup     hifi2    fl2v_ex2_s1        22.14    20.56    17.16 (f 50)  0.917850   0.785691 
+ffup     hifi2    fl2v_ex2_s2        18.31    16.75    15.07 (f159)  0.797480   0.623018 
+ffup     hifi2    t2v_ex1_s0         20.55    18.86    17.51 (f212)  0.817391   0.628311 
+ffup     hifi2    t2v_ex1_s1         18.56    16.87    16.39 (f151)  0.730169   0.545338 
+ffup     hifi2    t2v_ex1_s2         21.99    20.31    19.12 (f 15)  0.881188   0.556892 
+ffup     hifi2    t2v_ex2_s0         20.69    19.08    18.07 (f112)  0.878425   0.634982 
+ffup     hifi2    t2v_ex2_s1         19.22    17.56    16.69 (f  5)  0.824769   0.732092 
+ffup     hifi2    t2v_ex2_s2         20.81    19.19    16.77 (f215)  0.876024   0.814897 
+ffup against hifi2: 0 of 12 clips byte-identical; PSNR of the others 16.15 to 22.14 dB (median 20.55)
+qkv      ring     fl2v_ex1_s0        16.66    14.98    11.57 (f 22)  0.802304   0.274380 
+qkv      ring     fl2v_ex1_s1        17.73    16.05    12.41 (f 41)  0.843871   0.447071 
+qkv      ring     fl2v_ex1_s2        18.56    16.88    12.60 (f 26)  0.845531   0.238491 
+qkv      ring     fl2v_ex2_s0        21.36    19.80    16.68 (f 97)  0.902248   0.484785 
+qkv      ring     fl2v_ex2_s1        20.65    19.07    15.07 (f 73)  0.883398   0.748348 
+qkv      ring     fl2v_ex2_s2        17.85    16.30    14.09 (f175)  0.780597   0.507816 
+qkv      ring     t2v_ex1_s0         19.61    17.90    17.34 (f109)  0.776694   0.579422 
+qkv      ring     t2v_ex1_s1         18.76    17.05    16.18 (f151)  0.738701   0.690424 
+qkv      ring     t2v_ex1_s2         21.73    20.05    18.51 (f 15)  0.874682   0.617033 
+qkv      ring     t2v_ex2_s0         20.73    19.10    18.01 (f242)  0.881091   0.440949 
+qkv      ring     t2v_ex2_s1         20.67    19.02    18.71 (f176)  0.877104   0.728482 
+qkv      ring     t2v_ex2_s2         19.95    18.32    16.34 (f242)  0.840385   0.756868 
+qkv against ring: 0 of 12 clips byte-identical; PSNR of the others 16.66 to 21.73 dB (median 19.95)
+qkv      hifi2    fl2v_ex1_s0        17.09    15.42     9.94 (f171)  0.823748   0.131743 
+qkv      hifi2    fl2v_ex1_s1        14.46    12.76     8.41 (f213)  0.672769   0.350841 
+qkv      hifi2    fl2v_ex1_s2        16.96    15.27    11.09 (f 63)  0.776032   0.205154 
+qkv      hifi2    fl2v_ex2_s0        21.39    19.82    17.20 (f 96)  0.903236   0.148940 
+qkv      hifi2    fl2v_ex2_s1        21.63    20.05    16.61 (f 31)  0.907121   0.599759 
+qkv      hifi2    fl2v_ex2_s2        16.50    14.93    12.96 (f166)  0.698103   0.628224 
+qkv      hifi2    t2v_ex1_s0         16.58    14.87    14.52 (f226)  0.551787   0.505045 
+qkv      hifi2    t2v_ex1_s1         19.40    17.70    17.28 (f 84)  0.776451   0.647561 
+qkv      hifi2    t2v_ex1_s2         20.90    19.21    17.94 (f 16)  0.847647   0.496912 
+qkv      hifi2    t2v_ex2_s0         19.44    17.80    16.86 (f  1)  0.838590   0.334656 
+qkv      hifi2    t2v_ex2_s1         17.64    15.98    15.48 (f126)  0.749249   0.375460 
+qkv      hifi2    t2v_ex2_s2         19.46    17.83    16.02 (f217)  0.824517   0.732050 
+qkv against hifi2: 0 of 12 clips byte-identical; PSNR of the others 14.46 to 21.63 dB (median 19.40)
+[post720] cmp rc=0

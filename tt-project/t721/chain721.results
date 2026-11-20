@@ -1,0 +1,32 @@
+2026-11-20 11:02:36 PST start: blx06 chips 32 boot 7863fa52-8c12-4ffa-9d9d-9cad590529ff
+2026-11-20 11:09:59 PST ring.1: blx06 job 924 (ring) status completed exit 0 complete=yes chips_after=32 boot=7863fa52-8c12-4ffa-9d9d-9cad590529ff
+2026-11-20 12:04:36 PST ffup.1: blx06 job 931 (ffup) status completed exit 0 complete=yes chips_after=32 boot=7863fa52-8c12-4ffa-9d9d-9cad590529ff
+2026-11-20 12:12:35 PST qkv.1: blx06 job 938 (qkv) status completed exit 0 complete=yes chips_after=32 boot=7863fa52-8c12-4ffa-9d9d-9cad590529ff
+speed, median of the saved clips per mode (the warm clip is left out)
+arm      mode  clips   clip s  denoise s  ms/step   vae s
+ring     t2v       6     9.53       7.76     1902    1.36
+ring     fl2v      6    11.41       9.22     2261    1.35
+ffup     t2v       6     9.38       7.59     1856    1.37
+ffup     fl2v      6    12.78       9.30     2216    1.36
+qkv      t2v       6     9.44       7.62     1865    1.36
+qkv      fl2v      6    12.85       9.37     2233    1.38
+
+ring: fidelity: ring SDPA MathFidelity.LoFi (exp ring path False), FF up MathFidelity.HiFi2, to_qkv MathFidelity.HiFi2, FF down MathFidelity.HiFi2 | env {'MINIMAX_H3_SDPA_MM_FIDELITY': 'lofi', 'MINIMAX_H3_FF_UP_MM_FIDELITY': None, 'MINIMAX_H3_QKV_MM_FIDELITY': None}
+ffup: fidelity: ring SDPA MathFidelity.LoFi (exp ring path False), FF up MathFidelity.LoFi, to_qkv MathFidelity.HiFi2, FF down MathFidelity.HiFi2 | env {'MINIMAX_H3_SDPA_MM_FIDELITY': 'lofi', 'MINIMAX_H3_FF_UP_MM_FIDELITY': 'lofi', 'MINIMAX_H3_QKV_MM_FIDELITY': None}
+qkv: fidelity: ring SDPA MathFidelity.LoFi (exp ring path False), FF up MathFidelity.HiFi2, to_qkv MathFidelity.LoFi, FF down MathFidelity.HiFi2 | env {'MINIMAX_H3_SDPA_MM_FIDELITY': 'lofi', 'MINIMAX_H3_FF_UP_MM_FIDELITY': None, 'MINIMAX_H3_QKV_MM_FIDELITY': 'lofi'}
+
+ffup against ring, t2v: +46 ms/step, denoise +0.17 s, clip +0.15 s saved
+ffup against ring, fl2v: +44 ms/step, denoise -0.08 s, clip -1.37 s saved
+ffup: +0.04 s of denoise saved per clip (stop rule: under 0.15 s is shelved)
+qkv against ring, t2v: +37 ms/step, denoise +0.14 s, clip +0.09 s saved
+qkv against ring, fl2v: +28 ms/step, denoise -0.15 s, clip -1.43 s saved
+qkv: -0.01 s of denoise saved per clip (stop rule: under 0.15 s is shelved)
+
+clips against their references, same case, seed and prompt (PSNR in dB, peak 255)
+ring against lofi702: 12 of 12 clips byte-identical
+ring against hifi2: 0 of 12 clips byte-identical; PSNR of the others 14.11 to 23.80 dB (median 19.21)
+ffup against ring: 0 of 12 clips byte-identical; PSNR of the others 15.14 to 22.52 dB (median 20.04)
+ffup against hifi2: 0 of 12 clips byte-identical; PSNR of the others 16.15 to 22.14 dB (median 20.55)
+qkv against ring: 0 of 12 clips byte-identical; PSNR of the others 16.66 to 21.73 dB (median 19.95)
+qkv against hifi2: 0 of 12 clips byte-identical; PSNR of the others 14.46 to 21.63 dB (median 19.40)
+2026-11-20 12:15:12 PST chain finished: 0
