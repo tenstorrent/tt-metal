@@ -1,0 +1,23 @@
+records: 50 gens, 24 complete (shape, seed) pairs, 0 unpaired
+host: 32 CPUs allowed of 64, torch threads 32 (conftest had set 64), omp env {}, stopped=None
+bit-identity: control vs fix differ on 0 of 24 pairs []; vs out_base: 5 pairs compared (need a0 a1 a2 b2), 0 differ []
+control: torch threads in the call [32], grad on in the call [False], threads after the call [32], rung_rebuilt [1], index_rebuilt [2]
+fix: torch threads in the call [8], grad on in the call [False], threads after the call [32], rung_rebuilt [1], index_rebuilt [2]
+per mode, n=24 clips each (paired by shape and seed):
+preamble_s             control mean   0.2835 median   0.3310 min   0.1385 max   0.3944 | fix mean   0.1665 median   0.1653 min   0.1588 max   0.1758 | control-fix +0.1170 +-0.0196 s (median +0.1604, fix lower on 19/24)
+wall_s                 control mean  11.1019 median  11.1349 min  10.9050 max  11.2459 | fix mean  10.8902 median  10.8843 min  10.8352 max  10.9414 | control-fix +0.2117 +-0.0218 s (median +0.2329, fix lower on 24/24)
+section audio          control mean   0.0820 median   0.0824 min   0.0775 max   0.0884 | fix mean   0.0633 median   0.0623 min   0.0620 max   0.0671 | control-fix +0.0188 +-0.0007 s (median +0.0193, fix lower on 24/24)
+section denoising      control mean   9.3644 median   9.4046 min   9.1881 max   9.4871 | fix mean   9.2396 median   9.2370 min   9.1967 max   9.2720 | control-fix +0.1248 +-0.0197 s (median +0.1482, fix lower on 21/24)
+section encoder        control mean   0.2364 median   0.2356 min   0.2257 max   0.2580 | fix mean   0.2031 median   0.2011 min   0.1985 max   0.2179 | control-fix +0.0332 +-0.0020 s (median +0.0328, fix lower on 24/24)
+section vae            control mean   1.3477 median   1.3498 min   1.3317 max   1.3589 | fix mean   1.3401 median   1.3381 min   1.3308 max   1.3794 | control-fix +0.0075 +-0.0024 s (median +0.0102, fix lower on 19/24)
+step 1 (has preamble)  control mean   2.5480 median   2.5937 min   2.4011 max   2.6544 | fix mean   2.4297 median   2.4296 min   2.4176 max   2.4386 | control-fix +0.1184 +-0.0197 s (median +0.1574, fix lower on 19/24)
+steps 2..n mean        control mean   2.2613 median   2.2615 min   2.2513 max   2.2699 | fix mean   2.2618 median   2.2619 min   2.2509 max   2.2718 | control-fix -0.0005 +-0.0009 s (median -0.0003, fix lower on 12/24)
+sched wait_ms          control mean 817.6816 median 825.1720 min  79.9600 max 3060.0270 | fix mean  73.1285 median  64.6620 min  33.8620 max 182.0030 | control-fix +744.5531 +-150.9327 ms (median +766.2715, fix lower on 23/24)
+sched max_wait_ms      control mean  76.0624 median  70.2360 min  18.1470 max 139.1020 | fix mean  21.6504 median  21.4645 min  16.9390 max  25.3720 | control-fix +54.4120 +-8.8045 ms (median +49.4935, fix lower on 20/24)
+sched run_ms           control mean 5893.8342 median 7206.0220 min 1532.9880 max 8785.2360 | fix mean 904.4209 median 908.9585 min 839.4810 max 959.0910 | control-fix +4989.4133 +-570.3363 ms (median +6314.0580, fix lower on 24/24)
+threads that ran       control mean  70.0833 median  70.0000 min  70.0000 max  71.0000 | fix mean  46.0000 median  46.0000 min  46.0000 max  46.0000 | control-fix +24.0833 +-0.0576  (median +24.0000, fix lower on 24/24)
+machine busy jiffies   control mean 628.2917 median 760.0000 min 165.0000 max 1104.0000 | fix mean 115.1250 median  96.0000 min  83.0000 max 230.0000 | control-fix +513.1667 +-60.7696  (median +622.0000, fix lower on 24/24)
+load (1 min) before    control mean   7.1954 median   7.3150 min   5.0200 max   9.8000 | fix mean   7.4050 median   7.4750 min   4.7900 max  10.0500 | control-fix -0.2096 +-0.3450  (median -0.6250, fix lower on 10/24)
+preamble stamps, mean seconds per clip (control, fix): _assembly_indices 0.0120/0.0014, _device_metadata 0.1056/0.0662, _logical_length 0.0002/0.0002, _output_indices 0.0115/0.0019, _pad_host_rows 0.0172/0.0048, _row_indices 0.0155/0.0015, adaln_indices 0.0110/0.0002, build_rope_tables 0.0423/0.0174, build_slot_routing 0.0029/0.0001, digest 0.0016/0.0017, prepare_rope_tables 0.0320/0.0232, prepare_static_sources 0.0223/0.0217, tilerow_remap 0.0144/0.0004, update 0.0586/0.0591
+stop checks: bit-identical PASS; preamble saving 0.1170 s per clip (PASS, needs >= 0.05); mean wall_s fix 10.8902 vs control 11.1019 (PASS, fix must not be worse)
+VERDICT: PASS bitid=yes saving_preamble_s=0.1170+-0.0196 saving_wall_s=0.2117+-0.0218 pairs=24

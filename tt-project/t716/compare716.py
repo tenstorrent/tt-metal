@@ -20,7 +20,7 @@ print(f"records: {len(gens)} gens, {len(pairs)} complete (shape, seed) pairs, {l
 if (out / "summary.json").exists():
     s = json.loads((out / "summary.json").read_text())
     h = s["host"]
-    print(f"host: {len(h['cpus_allowed'])} CPUs allowed of {h['cpu_count']}, torch threads {h['torch_threads']} "
+    print(f"host: {h['cpus_allowed']} CPUs allowed of {h['cpu_count']}, torch threads {h['torch_threads']} "
           f"(conftest had set {h['conftest_torch_threads']}), omp env {h['omp_env']}, stopped={s['stopped']}")
 if len(pairs) < 8:
     print("VERDICT: INCOMPLETE (fewer than 8 pairs)")

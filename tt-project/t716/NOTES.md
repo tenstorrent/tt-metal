@@ -65,3 +65,17 @@ All times PST. Continues #714 (tt-project/t714/NOTES.md).
   `tt-device-mcp logs <job id>` on blx06 (job id in /home/smarton/fasth3/tt-metal/tt-project/t716/chain716.state).
 - Still open at the end: remove the staged files on blx06 with the undo commands of machine changes #5633 and
   #5635, then close both (they end by themselves on 2026-11-27).
+
+## 10:30 PST (#722, finishes #716): compare fixed, verdict PASS
+- Job 882 (key ab2) completed, exit 0, 48 scored clips, 32 chips after, tree restored. The compare had crashed
+  on its host line: summary.json's `cpus_allowed` is a count, and compare716.py took its `len()`. Fixed that
+  one line and reran on the fetched copy /home/smarton/fasth3/data/t701/out_t716_ab2 (blx04).
+- /home/smarton/fasth3/tt-metal/tt-project/t716/compare_ab2.txt, exit 0:
+  `VERDICT: PASS bitid=yes saving_preamble_s=0.1170+-0.0196 saving_wall_s=0.2117+-0.0218 pairs=24`
+  - sha256: control and fix match on 24 of 24 pairs (video and audio); both match out_base a0, a1, a2, b2
+    (and a3). 24 distinct video hashes over the 24 pairs.
+  - preamble_s: control 0.2835 (32 threads), fix 0.1665 (8 threads): 0.117 s per clip saved, fix lower on 19/24.
+    Unstalled, 32 threads is about 0.02 s faster (control min 0.1385); the stalls cost far more.
+  - wall_s: control 11.1019, fix 10.8902: 0.212 s per clip saved, fix lower on 24/24 (the cap also trims
+    encoder 0.033 s, audio 0.019 s and vae 0.008 s; steps 2..n unchanged, 2.2613 vs 2.2618 s).
+- Commit 2aa2c934a83 is ready to land; the review lands it (no `ttp push` here).
