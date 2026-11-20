@@ -71,9 +71,9 @@ def parse_args(argv=None):
     p.add_argument("--batch", default="8,32", help="users per run, comma-separated (supported: 1..32, one per chip)")
     p.add_argument(
         "--trace",
-        default=None,
-        help="trace modes, comma-separated (off: eager decode, on: traced); default off,on, and off with --profile "
-        "(which profiles one mode)",
+        choices=("on", "off"),
+        default="on",
+        help="decode mode: on (default) traced, as the server runs it; off eager",
     )
     p.add_argument(
         "--token-select",
@@ -131,11 +131,7 @@ def parse_args(argv=None):
     a = p.parse_args(argv)
     a.isl = [int(x) for x in a.isl.split(",")]
     a.batch = [int(x) for x in a.batch.split(",")]
-    a.trace = [x.strip() for x in (a.trace or ("off" if a.profile else "off,on")).split(",")]
-    if not set(a.trace) <= {"off", "on"}:
-        p.error(f"--trace: off and/or on, not {a.trace}")
-    if a.profile and len(a.trace) != 1:
-        p.error("--profile profiles one decode mode: give --trace off or --trace on")
+    a.trace = [a.trace]
     a.golden_logit_steps = [int(x) for x in a.golden_logit_steps.split(",")]
     if a.golden and a.record_golden:
         p.error("--golden teacher-forces the run, --record-golden records a free-running one: give one of them")

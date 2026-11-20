@@ -311,14 +311,12 @@ def test_osl_must_leave_room_for_a_prefill(expect_error):
 
 
 def test_trace_modes(expect_error):
-    """The matrix runs both decode modes by default; a profile runs one (eager unless --trace on)."""
-    assert bench.parse_args([]).trace == ["off", "on"]
-    assert bench.parse_args(["--profile"]).trace == ["off"]
-    assert bench.parse_args(["--profile", "--trace", "on"]).trace == ["on"]
+    """Traced decode by default (as the server runs it), the profile too; --trace off for an eager decode."""
+    assert bench.parse_args([]).trace == ["on"]
+    assert bench.parse_args(["--profile"]).trace == ["on"]
+    assert bench.parse_args(["--trace", "off"]).trace == ["off"]
     with expect_error(SystemExit, "2"):
-        bench.parse_args(["--profile", "--trace", "off,on"])
-    with expect_error(SystemExit, "2"):
-        bench.parse_args(["--trace", "maybe"])
+        bench.parse_args(["--trace", "off,on"])
 
 
 def test_profile_without_device_cycles():

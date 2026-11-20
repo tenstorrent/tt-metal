@@ -217,7 +217,7 @@ vllm-tt-plugin registers `Qwen4ExpForConditionalGeneration` to `tt/qwen38_vllm.p
 
 ### Run configuration
 
-The vLLM server, the bench and the demo run the same path: one user per chip (`slot_users=True`, `prefill_slots` / `decode_slots`), traced decode. The one-user-per-mesh-row path (`prefill()`, `decode()`, `prefill_one_prompt()`) is used by tests only, so a speedup that only works there does not reach serving. Compare numbers from `perf/bench.py --trace on`, which runs what the server runs.
+The vLLM server, the bench and the demo run the same path: one user per chip (`slot_users=True`, `prefill_slots` / `decode_slots`), traced decode. The one-user-per-mesh-row path (`prefill()`, `decode()`, `prefill_one_prompt()`) is used by tests only, so a speedup that only works there does not reach serving. Compare numbers from `perf/bench.py`, whose default (`--trace on`) runs what the server runs.
 
 Every switch that changes what the model runs is read in one place, [`tt/run_config.py`](tt/run_config.py) (`tests/test_run_config.py` fails if another module reads one). `Qwen38FlashNextModelArgs` takes a `RunConfig` (`RunConfig.from_env()` by default), so every entry point applies the same values the same way:
 
@@ -258,7 +258,7 @@ python models/demos/qwen38_flash_next/perf/bench.py --label <name> \
 python models/demos/qwen38_flash_next/perf/compare.py <baseline>/timing <new>/timing
 ```
 
-- Use `--trace on` only: the `stack` step of `run_bench.sh` runs `--trace off`, which the server never does.
+- Keep the default `--trace on`: `--trace off` runs an eager decode, which the server never does.
 - A change counts only beyond the run-to-run spread (`compare.py`, at least 2 repetitions); check accuracy with `--golden` (recorded once on the baseline with `--record-golden`, `min_pcc` ≥ 0.95).
 - `trace events` must show `timed_captures: 0`: a trace captured inside a measured step adds seconds.
 - On the server the log must show `replaying the captured decode trace`, not `running op by op`, and the same `Flash-Next config` line.
