@@ -425,6 +425,30 @@ class Stack:
             a.sm.reset_semaphores()
         ttnn.synchronize_device(self.mesh)
 
+    def make_restore(self, chips=None, hooks=()):
+        """The restore of the step's L1 as a program (restore.py Restore), remembered by the Stack: a host write this
+        Stack makes into a stored tensor afterwards (set_frame_tables) refreshes its image in the same call."""
+        from models.experimental.hy4_preview.fused.model.restore import Restore
+
+        self.restores = getattr(self, "restores", [])
+        self.restores.append(Restore(self.mesh, self.hw, chips=chips, hooks=hooks))
+        return self.restores[-1]
+
+    def set_frame_tables(self, table):
+        """The frame tables of the 8 decode rows (fused/kv_store KvStore.table of the latent pool's geometry: one flat
+        sequence of 8 x 128 frame bases) into BOTH of the attention's table tensors (sparse_mla's row readers', the
+        append's), and the image of every restore program of this Stack refreshed: after this call the registry and
+        the restore programs hold the new tables as the contents at rest. The one way a binding reaches the step."""
+        a = self.a
+        table = list(table)
+        assert a.sm is not None and a.sm.frame_tables is not None, "set_cache with AttnLayer(reader_frames=True) first"
+        a.sm.frame_tables.write(table)
+        if a.frames is not None:
+            a.frames.write(table)
+        ttnn.synchronize_device(self.mesh)
+        for r in getattr(self, "restores", []):
+            r.refresh()
+
     def restore(self):
         """After a program that is not the step's wrote over the step's L1 (a prefill pass by trace replay): every L1
         tensor the host ever wrote gets its last host-written contents again, the global semaphores their initial

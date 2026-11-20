@@ -1189,3 +1189,45 @@ decode replay: tokens equal to A's 8 of 8, logits pcc 0.999839, status empty; th
 decode replay with the append back to back 4.694 ms (4.67 without). The prefill stack's latent cache after it
 differs from the start in 11,618 bytes on 2 chips in all 8 slots (the decode rows our replays rewrote), its index
 cache not at all.
+
+## 33. The paged pool in the traced coexistence form (mk11_coexist_pool, 2026-11-20 06:40 UTC, 124 s, passed; health 30a/b; a regression against the present goldens)
+
+fused/kv_store's Engine beside both stacks and both traces, 6 layers: the prefill stack's slot 0 is the workbench,
+every conversation lives in a pool of 12 frames, decode reads and appends in the POOL through the store's tables
+(tests/test_coexist.py with HY4_COEXIST_POOL=1, form "ends_first", append "truncate", reader_frames, the restore
+trace).
+Order as executed: the ends once -> prefill runtime -> its caches -> the Engine (pool, plans, its two L1 table
+tensors, the zero-fill) -> the stack's compile -> engine.warm() (copy-in, copy-out and both compares launched once)
+-> ballast -> the prefill trace captured -> 8 requests through the engine (one pass by replay into the workbench,
+kv_copy out to one pool frame each: copy-out 1.2 to 1.9 ms) -> decode row u bound to conversation u -> plugs, the
+fused state, weights, set_cache(kv = the pool's latent tensor), Stack.set_frame_tables(store.table(pool geometry))
+-> eager step -> the restore program made and captured -> our trace captured -> plugs freed -> the check of
+section 24 (empty in all four classes: nothing of the store is compiled or allocated after the capture; a request
+rewrites a plan tensor in place).
+No change in the attention half was needed: with rows_per_slot = 256 the slot-major geometry that
+AttnLayer(reader_frames=True) builds addresses as the pool geometry does (frame base + layer x shard bytes), and
+sparse_mla checks the storage's row shape, not its slot count.
+| check | result |
+|---|---|
+| each conversation's pool frames against an ordinary slot prefilled alone (the store's compare program) | 0 rows differ (6,336 latent rows and 99 index rows per conversation) |
+| after the eager step and decode replay A: rows of the pool that changed | 48 of 589,824, all in the frames the store's manager maps the decode positions to (frame id from the manager against where the changed row was found); none outside; 0 bytes of the bench changed |
+| decode replay A | tokens 8 of 8, status empty; 4.691 ms per replay back to back |
+| a request with a REBINDING: conversation 1 unbound, evicted, another conversation created (takes frame 1), conversation 1 created again (frame 8), prefilled through the engine, bound again | one pass by replay 29.4 ms, copy-out 0.9 ms; the new tables into both of the attention's table tensors and the restore image refreshed, one call: 42.6 ms from the host |
+| the restore replay after it | 27 tensors read back equal to the registry, the NEW tables among them |
+| the decode replay after it | tokens equal to replay A's 8 of 8 (row 1 from frame 8), logits pcc 0.99991, status empty, canary 0 |
+| rows of the pool that changed in that replay | 41, all at mapped decode positions (conversation 1's six rows in frame 8 among them; seven rows our step had written before came out bit-equal); none outside; 0 bytes of the bench |
+A binding reaches the step through ONE call, Stack.set_frame_tables(table): it writes both of the attention's table
+tensors (the row readers', the append's) and refreshes the image of every restore program the Stack made
+(Stack.make_restore), so a rebinding that updates the tables and not the image cannot be written; Restore.stale()
+refusing to launch is the backstop. FrameTables.write is a host write from fused/kv_store/device.py: the registry
+holds the new tables as the contents at rest. The 42.6 ms are the host rebuilding the whole image (every stored
+tensor read from its host copy) for two tensors that changed: to be cut to the changed pages when it matters.
+One table set, a question for the two pieces: there are two today. The Engine makes its own (latent tables on its
+default reader cores, index tables on the scan grid: 4,096 B each per core, L1, made before the Stack) and writes
+them in sync_tables(); the attention half makes its own (sparse_mla's on the reader columns, the append's) and its
+kernels read only those. In this form the Engine's are read by no kernel, overwritten by every prefill pass, not
+registered and not restored (the buffer report lists them under their own heading; the test does not call
+sync_tables() once the Stack exists, since that host write would enter the registry as state). The end state
+should be one set: either the attention takes the Engine's tensors (a constructor argument of AttnLayer /
+SparseMla) or the Engine takes the attention's (its latent_table_cores / a tables argument), and for the scan
+cores the same with Scan(frames=...).

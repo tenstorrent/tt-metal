@@ -136,11 +136,31 @@ def build_both(b, mesh, monkeypatch, mark, during_reserve=None):
 
         params = AD.PrefillRunParams
         monkeypatch.setattr(AD, "PrefillRunParams", lambda **kw: params(**dict(kw, use_trace=True)))
+        if POOL:
+            # the store's Engine between the stack's cache allocation and its compile: its two L1 table tensors must
+            # exist before the stack's programs size their buffers (kv_store's own test builds in this order)
+            from models.experimental.hy4_preview.fused.kv_store.engine import Engine
+            from models.experimental.hy4_preview.fused.kv_store.manager import KvStore
+
+            adapter = AD.get_adapter("hy4_preview")
+            allocate = adapter.allocate_kv_cache
+
+            def allocate_with_engine(**kw):
+                caches = allocate(**kw)
+                b.store = KvStore(POOL_FRAMES, rows=TR.USERS)
+                b.engine = Engine(mesh, b.store, caches.kvpe.storage, caches.index, None, bench_users=TR.USERS)
+                return caches
+
+            monkeypatch.setattr(adapter, "allocate_kv_cache", allocate_with_engine)
         t0 = time.perf_counter()
         bridge = b.bridge = pb.PrefillBridge(mesh, num_layers=n, num_users=TR.USERS, max_seq_len=TR.MAX_SEQ)
         bridge.build()
         monkeypatch.undo()
         mark("a prefill stack built in trace mode, warmed", t0)
+        if POOL:
+            t0 = time.perf_counter()
+            b.engine.warm()
+            mark(f"a2 the store's engine warmed (pool of {POOL_FRAMES} frames, its copy and compare programs launched once)", t0)
     # b. the reserve
     t0 = time.perf_counter()
     reserve = b.reserve = RS.DramReserve(mesh, RESERVE // banks)
@@ -154,23 +174,51 @@ def build_both(b, mesh, monkeypatch, mark, during_reserve=None):
         mark(f"c prefill trace captured ({runtime._controller.num_segments} segments, {runtime._controller.trace_bytes()} B)", t0)
         # d. prefill by replay
         prefill = b.prefill = StackPrefill(runtime, caches, mesh, pb.MESH, trace=True)
-        t0 = time.perf_counter()
-        passes = [prefill(user, 0, len(tokens), tokens) for user in range(TR.USERS)]
-        mark(f"d prefill of {len(tokens)} tokens into {TR.USERS} slots by replay", t0)
-        first = storage(mesh, bridge)
-        t0 = time.perf_counter()
-        passes.append(prefill(1, 0, len(tokens), tokens))
-        ttnn.synchronize_device(mesh)
-        pass_ms = (time.perf_counter() - t0) * 1e3
-        logger.info(f"HY4_MK11 coexist d: the replayed passes before anything of ours exists, ms each: {[pass_text(r) for r in passes]}")
-        b.base = storage(mesh, bridge)
-        again = {k: slot_differences({k: first[k]}, {k: b.base[k]}, 1)[k] for k in first}
-        logger.info(
-            f"HY4_MK11 coexist d: slot 1's pass repeated before anything of ours exists ({pass_ms:.0f} ms with its "
-            f"input): the caches against the first pass (bytes that differ, chips): {again}"
-        )
-        del first
-        kv = caches.kvpe.storage
+        if POOL:
+            # d (pool). 8 requests through the engine: passes by replay into the workbench (user slot 0), kv_copy out to
+            # the conversation's pool frames; decode row u serves conversation u
+            engine, store = b.engine, b.store
+            engine.prefill = prefill
+            t0 = time.perf_counter()
+            recs = [engine.begin(u, tokens, max_new=steps) for u in range(TR.USERS)]
+            assert all(r is not None for r in recs), "the pool has no room for the 8 conversations"
+            for u in range(TR.USERS):
+                store.bind(u, u)
+            engine.sync_tables()
+            mark(f"d {TR.USERS} requests of {len(tokens)} tokens through the engine (workbench, then pool frames)", t0)
+            # each conversation's pool frames against an ordinary slot prefilled alone (the store's compare program)
+            cmp = {}
+            for u in range(TR.USERS):
+                engine.reference(u, 1)
+                cmp[u] = engine.compare(u, 1)
+            bad = {u: {k: v for k, v in c.items() if isinstance(v, dict) and v.get("bad")} for u, c in cmp.items()}
+            logger.info(
+                f"HY4_MK11 coexist d (pool): requests: {[(r['frames'], len(r['passes']), round(1e3 * r['copy_out_s'], 1)) for r in recs]} "
+                f"(frames, passes, copy-out ms); frames of the conversations {[list(store.conversation(u).frames) for u in range(TR.USERS)]}; "
+                f"each conversation's pool frames against slot 1 prefilled alone: {cmp[0]}; conversations with rows that differ: "
+                f"{ {u: v for u, v in bad.items() if v} }"
+            )
+            assert not any(bad.values()), bad
+            kv = engine.pool[engine.latent]
+            b.base = {"bench": storage(mesh, bridge)["kvpe"]}
+        else:
+            t0 = time.perf_counter()
+            passes = [prefill(user, 0, len(tokens), tokens) for user in range(TR.USERS)]
+            mark(f"d prefill of {len(tokens)} tokens into {TR.USERS} slots by replay", t0)
+            first = storage(mesh, bridge)
+            t0 = time.perf_counter()
+            passes.append(prefill(1, 0, len(tokens), tokens))
+            ttnn.synchronize_device(mesh)
+            pass_ms = (time.perf_counter() - t0) * 1e3
+            logger.info(f"HY4_MK11 coexist d: the replayed passes before anything of ours exists, ms each: {[pass_text(r) for r in passes]}")
+            b.base = storage(mesh, bridge)
+            again = {k: slot_differences({k: first[k]}, {k: b.base[k]}, 1)[k] for k in first}
+            logger.info(
+                f"HY4_MK11 coexist d: slot 1's pass repeated before anything of ours exists ({pass_ms:.0f} ms with its "
+                f"input): the caches against the first pass (bytes that differ, chips): {again}"
+            )
+            del first
+            kv = caches.kvpe.storage
         TR.run_sanity(mesh, "after the capture and the replays, the prefill model built")
     if getattr(b, "after_prefill_capture", None) is not None:
         b.after_prefill_capture()
@@ -190,6 +238,12 @@ def build_both(b, mesh, monkeypatch, mark, during_reserve=None):
     t0 = time.perf_counter()
     chain.load_layers()
     kv = b.kv = TR.prepare_step(chain, mesh, kv, N, steps, layout)
+    if POOL and not is_mock():
+        # the store's tables in place of the identity tables: the one call through which a binding reaches the step
+        st.set_frame_tables(b.store.table(b.engine.pool_g[b.engine.latent]))
+        # (the pool and the bench before any decode step of ours has appended)
+        b.pool_rows = TR.all_rows(mesh, kv, chain.cfg)
+        b.base["bench"] = storage(mesh, b.bridge)["kvpe"]
     if during_reserve is not None:
         during_reserve(b)
     t_close = time.perf_counter()
@@ -408,6 +462,11 @@ RESTORE_PROGRAM = os.environ.get("HY4_COEXIST_RESTORE_PROGRAM") == "1"
 # the rounds are compared with). More than one needs the ends: without them a replay starts from the streams the one
 # before left (the site updates them in place)
 DECODES = int(os.environ.get("HY4_COEXIST_DECODES", "1"))
+# "1": every conversation lives in fused/kv_store's paged pool: the prefill passes go into the workbench slot (user 0 of
+# the stack's caches) and are copied out to pool frames, decode reads and appends in the POOL through the store's frame
+# tables (needs HY4_REAL_APPEND and HY4_REAL_READER_FRAMES). HY4_COEXIST_POOL_FRAMES: the pool's size.
+POOL = os.environ.get("HY4_COEXIST_POOL") == "1"
+POOL_FRAMES = int(os.environ.get("HY4_COEXIST_POOL_FRAMES", "12"))
 
 
 @TR.galaxy
@@ -439,6 +498,8 @@ def test_coexist_trace(mesh_device, monkeypatch):
         now = reports[label] = RS.report(mesh, f"{FORM}: {label}", prev=prev)
         if label == "prefill stack built, captured, slots filled":
             b.prefill_l1 = {a for a in now["L1"] if prev is None or a not in prev["L1"]}
+            if getattr(b, "engine", None) is not None:
+                b.prefill_l1 -= {int(ttnn.get_device_tensors(t.tensor)[0].buffer_address()) for t in (b.engine.latent_tables, b.engine.index_tables)}
         if getattr(b, "prefill_l1", None) is not None:
             # every L1 buffer that is neither the prefill stack's, nor a registered tensor or semaphore of the fused
             # step: the ends' carried counters (made inside ttnn's factories) and whatever else nobody restores
@@ -446,10 +507,18 @@ def test_coexist_trace(mesh_device, monkeypatch):
             if b.chain is not None:
                 hw = b.chain.st.hw
                 declared = set(hw.live()) | {int(ttnn.get_global_semaphore_address(sem)) for sem, _, _, _ in hw.semaphores}
-            other = {a: n for a, n in sorted(now["L1"].items()) if a not in b.prefill_l1 and a not in declared}
+            address = lambda t: int(ttnn.get_device_tensors(t)[0].buffer_address())
+            engine = getattr(b, "engine", None)
+            own = {} if engine is None else {
+                address(engine.latent_tables.tensor): "latent tables", address(engine.index_tables.tensor): "index tables"
+            }
+            other = {a: n for a, n in sorted(now["L1"].items()) if a not in b.prefill_l1 and a not in declared and a not in own}
             logger.info(
                 f"HY4_MK11 buffers [{FORM}: {label}]: L1 buffers that are neither the prefill stack's ({len(b.prefill_l1)}) nor "
                 f"registered by the fused step ({len(declared)}): {len(other)} {other}"
+                + (f"; the store engine's OWN two table tensors (made before the Stack, written by the engine, read by no "
+                   f"kernel of this form, overwritten by every prefill pass and not restored: NOT state): "
+                   f"{ {a: (name, now['L1'].get(a)) for a, name in own.items()} }" if own else "")
             )
 
     try:
@@ -510,9 +579,7 @@ def test_coexist_trace(mesh_device, monkeypatch):
             rep("the eager step")
             st.hw.mark_per_step(st.a.rope, *([] if with_ends else [st.a.streams]))  # (written by the host before every step)
             if RESTORE_PROGRAM:
-                from models.experimental.hy4_preview.fused.model.restore import Restore
-
-                b.restore_program = Restore(mesh, st.hw)  # (its DRAM image inside the reserved range)
+                b.restore_program = st.make_restore()  # (its DRAM image inside the reserved range)
                 b.restore_program.launch()  # (compiled here, before our capture; the step is at rest: it changes nothing)
                 ttnn.synchronize_device(mesh)
                 logger.info(f"HY4_MK11 coexist trace [{FORM}]: {b.restore_program.summary()}")
@@ -534,7 +601,7 @@ def test_coexist_trace(mesh_device, monkeypatch):
         label = (
             f"coexist trace [{FORM}], {TC.LAYERS} layers, P{TC.PROMPT} [{TC.MOE_FIDELITY}]"
             + (f", append {TR.APPEND}" if TR.APPEND else "") + (", reader frames" if TR.READER_FRAMES else "")
-            + (f", latent scale {TC.LATENT_SCALE}" if TC.LATENT_SCALE else "")
+            + (f", latent scale {TC.LATENT_SCALE}" if TC.LATENT_SCALE else "") + (f", pool of {POOL_FRAMES} frames" if POOL else "")
         )
         head, lm = TC.head_reference() if not is_mock() else (None, None)
 
@@ -596,6 +663,10 @@ def test_coexist_trace(mesh_device, monkeypatch):
             assert not any(late.values()), f"allocated after the first capture outside what was declared: {late}"
         if is_mock():
             logger.info(f"HY4_MK11 {label} mock: restore wrote (tensors, bytes per chip) {st.restore()}")
+            if TR.APPEND and TR.READER_FRAMES:  # (the host side of a rebinding: the tables and the restore image in one call)
+                g_ = st.a.append_geometry()
+                st.set_frame_tables([v for u in reversed(range(TR.USERS)) for v in g_.identity_table(u)])
+                assert not any(r.stale() for r in getattr(st, "restores", []))
             return
 
         assert DECODES == 1 or with_ends, "several decode replays back to back: a form with the ends"
@@ -609,6 +680,38 @@ def test_coexist_trace(mesh_device, monkeypatch):
             ttnn.synchronize_device(mesh)
             return (time.perf_counter() - t) * 1e3
 
+        def pool_rows_check(what, fresh):
+            """After decode replays on the pool: the rows that changed in the POOL lie only at the decode positions IN
+            THE FRAMES THE STORE'S MANAGER MAPS THEM TO (frame id from the manager against where a changed row was
+            found), and the bench (the stack's own slots, the workbench among them) did not change. ``fresh``: the
+            decode rows whose rows were prefill-written before (their appended rows must all have changed; a row our
+            own step wrote before may come out bit-equal again)."""
+            engine, store, cfg, layout = b.engine, b.store, chain.cfg, b.layout
+            now_rows = TR.all_rows(mesh, b.kv, cfg)  # [chips, frames * layers, 256, width]
+            differ = (b.pool_rows != now_rows).any(dim=-1)
+            found = {tuple(i) for i in differ.nonzero().tolist()}
+            want, must = set(), set()
+            for u, p in enumerate(chain.positions):
+                frames = store.conversation(store.binding[u]).frames
+                frame = frames[p // engine.store.frame_tokens]
+                for layer in range(b.n):
+                    want.add((layout.chip(p), frame * b.n + layer, layout.slot(p) % 256))
+                    if u in fresh:
+                        must.add((layout.chip(p), frame * b.n + layer, layout.slot(p) % 256))
+            bench_now = storage(mesh, b.bridge)["kvpe"]
+            bench_diff = int((bench_now != b.base["bench"]).sum())
+            logger.info(
+                f"HY4_MK11 {label} pool after {what}: rows of the pool that changed {len(found)} of {differ.numel()}; the decode "
+                f"positions' rows in the frames the manager maps them to: {len(want)}; changed rows outside them: "
+                f"{sorted(found - want)[:6]}; rows of decode rows {sorted(fresh)} (prefill-written before) that did not change: "
+                f"{sorted(must - found)[:6]}; frames by decode row "
+                f"{[list(store.conversation(store.binding[u]).frames) for u in range(TR.USERS)]}; bytes of the bench that changed: "
+                f"{bench_diff}"
+            )
+            assert found <= want and must <= found, (sorted(found - want)[:6], sorted(must - found)[:6])
+            assert bench_diff == 0, "decode wrote the bench"
+            b.pool_rows, b.base["bench"] = now_rows, bench_now
+
         def inputs():
             TR.set_rope(chain)
             if TR.APPEND:
@@ -617,14 +720,48 @@ def test_coexist_trace(mesh_device, monkeypatch):
                 chain.reset_streams()
             ttnn.synchronize_device(mesh)
 
+        if POOL:
+            assert TR.APPEND and TR.READER_FRAMES, "the pool: HY4_REAL_APPEND and HY4_REAL_READER_FRAMES"
         inputs()
         ms_a = decode()
         streams_a, logits_a, tokens_a = check(b.results, f"decode replay A ({DECODES} back to back, no prefill pass before)")
         rep("decode replay A")
         per_round = []
+        if POOL:
+            pool_rows_check("the eager step and decode replay A", fresh=set(range(TR.USERS)))
         for r in range(ROUNDS):
-            p = prefill(1, 0, len(tokens), tokens)
-            ttnn.synchronize_device(mesh)
+            if POOL:
+                # a request with a REBINDING: conversation 1 leaves its decode row, is evicted, another conversation takes
+                # frames, conversation 1 is created again (other frames), prefilled through the engine (copy-in, passes by
+                # replay in the workbench, copy-out to the pool) and bound again; its table row changes
+                engine, store = b.engine, b.store
+                old = list(store.conversation(1).frames)
+                store.unbind(1)
+                engine.end(1)
+                engine.evict(1)
+                extra = engine.begin(100 + r, tokens)
+                rec = engine.begin(1, tokens, max_new=b.steps)
+                assert extra is not None and rec is not None, "no room in the pool for the rebinding"
+                store.bind(1, 1)
+                # (no engine.sync_tables() here: the engine's own two table tensors are read by no kernel of this form,
+                # and a host write into them now would enter the registry as state of the step)
+                new = list(store.conversation(1).frames)
+                t = time.perf_counter()
+                st.set_frame_tables(store.table(engine.pool_g[engine.latent]))  # (the tables and the restore image in one call)
+                ms_tables = (time.perf_counter() - t) * 1e3
+                p = rec["passes"][-1]
+                logger.info(
+                    f"HY4_MK11 {label} round {r + 1}: conversation 1 rebound: frames {old} -> {new} (another conversation took "
+                    f"{list(store.conversation(100 + r).frames)}); the request through the engine: {len(rec['passes'])} pass(es) "
+                    f"{pass_text(p)} ms, copy-in {1e3 * rec['copy_in_s']:.1f} ms, copy-out {1e3 * rec['copy_out_s']:.1f} ms; the new "
+                    f"tables into both table tensors and the restore image refreshed: {ms_tables:.1f} ms from the host"
+                )
+                assert new != old, "the rebinding gave conversation 1 its old frames: the tables did not change"
+                b.pool_rows = TR.all_rows(mesh, b.kv, chain.cfg)  # (the pool as the request left it)
+                b.base["bench"] = storage(mesh, b.bridge)["kvpe"]
+            else:
+                p = prefill(1, 0, len(tokens), tokens)
+                ttnn.synchronize_device(mesh)
             logger.info(f"HY4_MK11 {label} round {r + 1}: the prefill pass by replay after our replay: {pass_text(p)} ms")
             t = time.perf_counter()
             if RESTORE_PROGRAM:
@@ -644,6 +781,8 @@ def test_coexist_trace(mesh_device, monkeypatch):
             ms_b = decode()
             streams_b, logits_b, tokens_b = check(b.results, f"{DECODES} decode replay(s) after prefill pass {r + 1}")
             per_round.append((p["chunk_s"] * 1e3, ms_restore, ms_inputs, ms_b))
+            if POOL:
+                pool_rows_check(f"the decode replay(s) of round {r + 1}", fresh={1})
             line = (
                 f"prefill pass {pass_text(p)} ms, restore [{'ONE program on the device, launched from the host' if RESTORE_PROGRAM else 'host writes'}] "
                 f"{count} tensors / {nbytes} B per chip {ms_restore:.1f} ms (read back "
@@ -679,6 +818,8 @@ def test_coexist_trace(mesh_device, monkeypatch):
                 + "; the host restore (Stack.restore) measured 25 to 36 ms"
             )
         after = storage(mesh, b.bridge)
+        if POOL:
+            b.base, after = {"kvpe": b.base["bench"]}, {"kvpe": after["kvpe"]}
         canary = st.canary_summary()
         col = lambda i: [round(v[i], 3) for v in per_round]
         logger.info(
