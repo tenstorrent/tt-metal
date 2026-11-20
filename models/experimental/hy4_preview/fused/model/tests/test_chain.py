@@ -59,6 +59,8 @@ FIRST_WAIT = 100_000_000
 PROMPT = int(os.environ.get("HY4_CHAIN_PROMPT", "31"))
 BLOCK = 1 if PROMPT < 512 else 4
 MOE_FIDELITY = os.environ.get("HY4_MOE_FIDELITY", "p02")
+JOB = os.environ.get("HY4_CHAIN_TRACE_JOB", "A")  # A: capture and one replay, then stop; B: the replays and the latency
+DUMP = f"/mnt/data/zni/hy4/logs/mk11_chain_P{PROMPT}_{MOE_FIDELITY}.pt"
 galaxy = pytest.mark.parametrize(
     "device_params, mesh_device", [(dict(pb.device_params(), trace_region_size=TRACE_REGION), MESH)], indirect=True, ids=["8x4"]
 )
@@ -163,6 +165,22 @@ class Chain:
         self.rows_per_chip = [len(v) for v in mine.values()]
         self.reset_streams()
         ttnn.synchronize_device(mesh)
+
+    def stored_rows(self):
+        """{(layer, user): [P_u + 1, 576]}: the cache rows as the chips hold them (the packed storage read back through
+        the prefill stack's unpack), in position order, HF frame."""
+        from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheGeometry, reconstruct_scaled_fp8_kv_cache
+
+        cfg = self.cfg
+        physical = ttnn.to_torch(self.kv, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0))
+        geometry = MlaKvCacheGeometry(latent_dim=cfg.latent, rope_dim=cfg.rope)
+        rows = reconstruct_scaled_fp8_kv_cache(physical, geometry)[:, 0].float().reshape(CHIPS, -1, cfg.rows_per_slot, cfg.width)
+        out = {}
+        for layer in range(self.n):
+            for u, p_u in enumerate(self.positions):
+                held = torch.stack([rows[chip_of(p), cfg.slot(u, layer), row_of(p)] for p in range(p_u + 1)])
+                out[(layer, u)] = frames.tail_from_device(held, self.acfg.qk_rope_head_dim).to(torch.float32)
+        return out
 
     def reset_streams(self):
         self.st.set_streams(self.gold(0, "streams_in"))
@@ -272,11 +290,11 @@ def run_step_untraced(chain, label, records):
             f"HY4_MK11 {label} layer {layer} vs HF (free-running): attn_in pcc={rec['attn_in'][0]:.6f}; attn_out pcc="
             f"{rec['attn_out'][0]:.5f} gain={rec['attn_out'][1]:.4f}; streams_mid pcc={rec['streams_mid'][0]:.6f}; mlp_in pcc="
             f"{rec['mlp_in'][0]:.6f}; mlp_out pcc={rec['mlp_out'][0]:.5f} gain={rec['mlp_out'][1]:.4f}; streams_out pcc="
-            f"{rec['streams_out'][0]:.6f}; update since the embedding pcc={rec['update'][0]:.5f} gain={rec['update'][1]:.4f}; the "
+            f"{rec['streams_out'][0]:.6f} gain={rec['streams_out'][1]:.4f}; update since the embedding pcc={rec['update'][0]:.5f} gain={rec['update'][1]:.4f}; the "
             f"layer's own update pcc={rec['own_update'][0]:.5f} gain={rec['own_update'][1]:.4f}{text}"
         )
         records.append(rec)
-    return out[(chain.n - 1, "streams_out")]
+    return out
 
 
 def check_logits(chain, head, lm, streams, label):
@@ -345,7 +363,7 @@ def test_accuracy(mesh_device):
             Stack.launch(st.step_programs(audit=True))
             return
         head, lm = head_reference()
-        records, heads = [], []
+        records, heads, dump = [], [], []
         for batch in range(batches):
             chain.set_batch(batch)
             label = f"chain P{PROMPT} [{MOE_FIDELITY}] step {batch} (positions {chain.positions[0]}..{chain.positions[-1]})"
@@ -356,16 +374,43 @@ def test_accuracy(mesh_device):
                     f"{report['largest_free']}, largest CB set of P2 {report[('p2', (0, 0))][0]}; rows per chip and user "
                     f"{min(chain.rows_per_chip)} to {max(chain.rows_per_chip)}; program-cache entries {mesh_device.num_program_cache_entries()}"
                 )
-            streams = run_step_untraced(chain, label, records)
-            heads.append(check_logits(chain, head, lm, streams, label))
+            stored = chain.stored_rows()
+            out = run_step_untraced(chain, label, records)
+            heads.append(check_logits(chain, head, lm, out[(chain.n - 1, "streams_out")], label))
+            dump.append({
+                "J": list(chain.J), "positions": list(chain.positions), "stored": stored,
+                "out": {k: (v if isinstance(v, torch.Tensor) else {kk: vv for kk, vv in v.items() if kk in ("ids", "weights")}) for k, v in out.items()},
+            })
             canary = st.canary_summary()
             logger.info(f"HY4_MK11 {label} canary on the 7 heads, totals so far: {canary}")
             for kind, v in canary.items():
                 assert v["found"] == 0 and v["timeouts"] == 0 and v["checks"] == v["runs"], f"{label}: canary {kind}: {v}"
         logger.info(f"HY4_MK11 chain: program-cache entries after {batches} steps {mesh_device.num_program_cache_entries()}")
         table(records, heads, f"chain P{PROMPT} [{MOE_FIDELITY}] untraced")
+        torch.save({"prompt": PROMPT, "fidelity": MOE_FIDELITY, "block": BLOCK, "steps": dump}, DUMP)
+        logger.info(f"HY4_MK11 chain: the device's stages and the stored rows of {len(dump)} steps saved to {DUMP} (test_control reads it)")
     finally:
         chain.free()
+
+
+def full_status(chain) -> dict:
+    """Every status of every piece after a step: both halves' words and every layer's MoE status (Stack.status), the
+    projection groups' status pages and sparse_mla's status pages on every chip. Empty when nothing was left."""
+    from models.experimental.hy4_preview.fused.sparse_mla.op import STATUS_MAGIC
+
+    st, a = chain.st, chain.st.a
+    out = dict(st.status())
+    out_pages = ttnn.get_device_tensors(a.out)
+    for coord in st.topo.chips:
+        image = a.read_arena(coord)
+        for name, prog in (("pre", a.pre), ("query", a.query), ("post", a.post)):
+            words = a.proj_status(image, prog)
+            if any(words[1:6]):
+                out[("projections", name, coord)] = [hex(w) for w in words[:6]]
+        _, _, _, flags = a.sm.pages_to_partials(ttnn.to_torch(out_pages[st.topo.chip(coord)]))
+        if not bool((flags[:, :, 0] == STATUS_MAGIC).all()) or not bool((flags[:, :, 1] == 0).all()):
+            out[("sparse_mla", coord)] = flags[:, :, :2].flatten().tolist()[:16]
+    return out
 
 
 def single_replay_ms(chain, trace_id, repeats=5):
@@ -395,8 +440,8 @@ def test_trace(mesh_device):
         if is_mock():
             return
         ttnn.synchronize_device(mesh)
-        status = st.status()
-        assert not status, f"words not at rest after the untraced step: {status}"
+        status = full_status(chain)
+        assert not status, f"a status is left after the untraced step: {status}"
         untraced = st.read_streams()
         head, lm = head_reference()
         label = f"chain P{PROMPT} [{MOE_FIDELITY}]"
@@ -413,8 +458,8 @@ def test_trace(mesh_device):
             chain.reset_streams()
             ttnn.execute_trace(mesh, trace_id, cq_id=0, blocking=True)
             ttnn.synchronize_device(mesh)
-            status = st.status()
-            assert not status, f"words not at rest after the traced step: {status}"
+            status = full_status(chain)
+            assert not status, f"a status is left after the traced step: {status}"
             traced = st.read_streams()
             upd = lambda s: s - emb
             logger.info(
@@ -425,16 +470,33 @@ def test_trace(mesh_device):
             )
             res = check_logits(chain, head, lm, traced, f"{label} traced")
             canary = st.canary_summary()
-            logger.info(f"HY4_MK11 {label} canary on the 7 heads after the untraced step, the capture and one replay: {canary}; per head {st.read_canary()}")
+            logger.info(f"HY4_MK11 {label} canary on the 7 heads after the untraced step and one replay (a capture runs nothing): {canary}; per head {st.read_canary()}")
             for kind, v in canary.items():
                 assert v["found"] == 0 and v["timeouts"] == 0 and v["checks"] == v["runs"], f"canary {kind}: {v}"
             assert pcc(untraced, traced) > 0.999, "the traced step differs from the untraced one"
+            if JOB == "A":
+                logger.info(f"HY4_MK11 {label} job A done: capture and ONE replay, every status empty, canary clean")
+                return
 
+            # run to run: the same trace twice more from the same embedding
+            again = []
+            for _ in range(2):
+                chain.reset_streams()
+                ttnn.execute_trace(mesh, trace_id, cq_id=0, blocking=True)
+                ttnn.synchronize_device(mesh)
+                again.append(st.read_streams())
+            rows = lambda x, y: [round(pcc(x[r], y[r]), 6) for r in range(8)]
+            logger.info(
+                f"HY4_MK11 {label} run to run, the same trace from the same embedding: replay 2 vs replay 1 pcc={pcc(traced, again[0]):.7f} "
+                f"(bit-equal {torch.equal(traced, again[0])}, per row {rows(traced, again[0])}); replay 3 vs replay 2 pcc="
+                f"{pcc(again[0], again[1]):.7f} (bit-equal {torch.equal(again[0], again[1])}); the untraced step vs replay 1 per row "
+                f"{rows(untraced, traced)}; vs HF: {[round(pcc(gold, v), 6) for v in (untraced, traced, again[0], again[1])]}"
+            )
             # latency of the whole step
             singles, idle = single_replay_ms(chain, trace_id)
             rounds = [tracing.replay_ms(mesh, trace_id, 20) for _ in range(3)]
             ttnn.synchronize_device(mesh)
-            status = st.status()
+            status = full_status(chain)
             after = st.read_streams()
             best = min(rounds)
             logger.info(
@@ -445,7 +507,7 @@ def test_trace(mesh_device):
                 f"for 8 rows; words after the replays: {status or 'at rest'}; streams finite after 65 steps without a reset: "
                 f"{bool(torch.isfinite(after).all())} (rms {after.pow(2).mean().sqrt():.3e})"
             )
-            assert not status, f"words not at rest after the replays: {status}"
+            assert not status, f"a status is left after the replays: {status}"
             canary = st.canary_summary()
             logger.info(f"HY4_MK11 {label} canary after {canary.get('p2', {}).get('runs', 0) // 7 if canary else 0} P2 / MLP runs per head: {canary}")
             for kind, v in canary.items():
@@ -483,3 +545,95 @@ def test_trace(mesh_device):
         )
     finally:
         chain.free()
+
+
+def test_control():
+    """Host only (run it with HY4_MOCK=1: no board). The reference with the checkpoint's exact weights, free-running from
+    HF's embedding over the SAME cache rows the chips held (read back from the packed storage: the FP8 latents) and,
+    as a check of the control itself, over HF's own rows; against HF and against the device's stages of test_accuracy
+    (the dump). Columns per layer: HF vs the reference on HF's rows (the control's own error), HF vs the reference on the
+    stored rows (FP8 rows alone), the reference on the stored rows vs the device (everything else of ours)."""
+    from models.experimental.hy4_preview.fused.ihc_site.op import golden_post, golden_pre
+    from models.experimental.hy4_preview.fused.layer_mlp.tests.test_mlp_layer import DenseWeights, Weights
+    from models.experimental.hy4_preview.fused.sparse_mla.tests.test_attend import _checkpoint_reference
+    from models.experimental.hy4_preview.reference.attention import rms_norm
+
+    if not os.path.isfile(DUMP):
+        pytest.skip(f"{DUMP}: run test_accuracy on the board first")
+    dump = torch.load(DUMP, weights_only=False)
+    g = hf_harness.find_decode_golden(LAYERS, PROMPT)
+    N = g["meta"]["prompt_len"]
+    cfg = IHCConfig()
+    steps = dump["steps"]
+    rows = [(b, u) for b in range(len(steps)) for u in range(8)]
+    J = [steps[b]["J"][u] for b, u in rows]
+    gold = lambda layer, stage: g["layers"][layer][stage][J].float()
+    dev = lambda layer, stage: torch.cat([steps[b]["out"][(layer, stage)] for b in range(len(steps))])
+    emb = gold(0, "streams_in")
+    variants = {"hf_rows": emb.clone(), "stored_rows": emb.clone()}
+    result = {}
+    for layer in range(LAYERS):
+        ref = _checkpoint_reference(layer)
+        (gamma_attn,) = hy4_tensors([f"model.layers.{layer}.input_layernorm.weight"])
+        s_attn, s_mlp = site(layer, "hc_attn_layer"), site(layer, "hc_mlp_layer")
+        w = DenseWeights(0) if layer == 0 else Weights(layer)
+        stage = {}
+        for name, streams in variants.items():
+            y, _, post, _ = golden_pre(cfg, *s_attn, streams)
+            x = rms_norm(y, gamma_attn.float(), cfg.norm_eps)
+            outs = []
+            with torch.no_grad():
+                for i, (b, u) in enumerate(rows):
+                    p = steps[b]["positions"][u]
+                    lat = steps[b]["stored"][(layer, u)] if name == "stored_rows" else g["cache"][layer]["latent"][: p + 1].float()
+                    token = ref.new_token(x[i : i + 1], p)
+                    outs.append(ref.absorbed_stages(x[i : i + 1], token, lat)["out"].float())
+            f_attn = torch.cat(outs)
+            mid = golden_post(cfg, streams, f_attn, post)
+            y2, _, post2, _ = golden_pre(cfg, *s_mlp, mid)
+            x2 = rms_norm(y2, w.gamma.float(), cfg.norm_eps)
+            if layer == 0:
+                f_mlp, _ = w.ffn(x2)
+                ids = None
+            else:
+                _, ids, weights = ML.route_golden(x2, w.router_w, w.router_b)
+                f_mlp = w.moe(x2, ids, weights)
+            variants[name] = golden_post(cfg, mid, f_mlp, post2)
+            stage[name] = {"attn_in": x, "attn_out": f_attn, "streams_mid": mid, "mlp_in": x2, "mlp_out": f_mlp, "streams_out": variants[name], "ids": ids}
+        del w
+        pg = lambda a, b: f"{pcc(a, b):.5f}/{gain(a, b):.4f}"
+        upd = lambda s: s - emb
+        line = []
+        for what in ("attn_out", "mlp_out", "streams_out"):
+            line.append(
+                f"{what}: HF vs ref on HF's rows {pg(gold(layer, what), stage['hf_rows'][what])}, HF vs ref on the stored rows "
+                f"{pg(gold(layer, what), stage['stored_rows'][what])}, ref on the stored rows vs device {pg(stage['stored_rows'][what], dev(layer, what))}, "
+                f"HF vs device {pg(gold(layer, what), dev(layer, what))}"
+            )
+        so, sd, sg = stage["stored_rows"]["streams_out"], dev(layer, "streams_out"), gold(layer, "streams_out")
+        line.append(
+            f"update since the embedding: HF vs ref on the stored rows {pg(upd(sg), upd(so))}, ref on the stored rows vs device "
+            f"{pg(upd(so), upd(sd))}, HF vs device {pg(upd(sg), upd(sd))}"
+        )
+        if layer:
+            hf_ids = g["layers"][layer]["router_indices"][J]
+            d_ids = torch.cat([steps[b]["out"][(layer, "picks")]["ids"].long() for b in range(len(steps))])
+            same = lambda a, b: sum(set(a[r].tolist()) == set(b[r].tolist()) for r in range(len(rows)))
+            line.append(
+                f"picks, rows with the same 8 experts of {len(rows)}: HF vs ref on HF's rows {same(hf_ids, stage['hf_rows']['ids'])}, HF vs ref "
+                f"on the stored rows {same(hf_ids, stage['stored_rows']['ids'])}, ref on the stored rows vs device {same(stage['stored_rows']['ids'], d_ids)}, "
+                f"HF vs device {same(hf_ids, d_ids)}"
+            )
+        logger.info(f"HY4_MK11 control P{PROMPT} [{dump['fidelity']}] layer {layer} (pcc/gain over {len(rows)} rows): " + "; ".join(line))
+        result[layer] = stage
+    head, lm = head_reference()
+    gl = g["logits"][J].float()
+    want = g["cached_logits_argmax"][J]
+    for name, streams in list(variants.items()) + [("device", dev(LAYERS - 1, "streams_out"))]:
+        _, logits = host_logits(head, lm, streams)
+        top5 = sum(int(want[r]) in logits[r].topk(5).indices.tolist() for r in range(len(rows)))
+        logger.info(
+            f"HY4_MK11 control P{PROMPT} head on {name}: logits vs HF pcc={pcc(gl, logits):.6f} (per row min "
+            f"{min(pcc(gl[r], logits[r]) for r in range(len(rows))):.6f}); top-1 equal to HF's on {int((logits.argmax(-1) == want).sum())} of "
+            f"{len(rows)} rows, HF's token in the top 5 on {top5}"
+        )
