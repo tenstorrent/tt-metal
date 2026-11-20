@@ -1442,3 +1442,77 @@ layers in the chain (section 34: plan and what it touches; nothing built); conve
 of different lengths in the pool; more rounds with a rebinding per round and an eviction under pressure; the ends'
 time breakdown and the MiMo-style head (section 27); the real path and the coexistence form on corrected rows wait
 for the prefill stack's pairing (its owner's); 78-layer coexistence waits for the shared expert layout.
+
+## 38. P31's step 0 at 78 layers is the routed experts' one BFP4 term (host, 2026-11-20 08:37 to 08:53 UTC; tests/test_control_rows.py; log mk11_ctlrows_P31_r0)
+
+tests/test_control_rows.py is test_control as ONE pass over a list of variants "<rows>.<experts>", per row, reading
+only the experts a row picks from the checkpoint (a slice per expert: 13 to 17 s a layer for one row and 15
+variants on a loaded host, where test_control copies a layer's 19 GB of experts first). It keeps every variant's
+per-row metrics and the full stages of chosen rows beside the device's dump (`..._ctlrows<tag>.pt`). test_control
+itself now also saves its variants per row (`..._control_<kind>.pt`) and logs the rows whose token differs.
+The 32-row controls of section 36 as they ended (mk11_ctl78_P31; P1022: mk11_ctl78_P1022_bfp4), logits pcc (row
+min); top-1:
+| | P31, 32 rows | P1022, 8 rows |
+|---|---|---|
+| exact weights, the golden's rows | 0.992658 (0.96598); 32 | 0.99196 (0.96701); 8 |
+| exact, stored rows | 0.988591 (0.95959); 31 | 0.99619 (0.99359); 8 |
+| exact, stored x 1.0430 | (mk11_ctl78_P31_scaled) | 0.99712 (0.99459); 8 |
+| BFP4 experts, the golden's rows | (mk11_ctl78_P31_bfp4) | 0.990450 (0.97854); 8 |
+| BFP4 experts, stored x 1.0430 | (mk11_ctl78_P31_bfp4) | 0.989713 (0.97909); 8 |
+| device | 0.972620 (0.81886); 29 | 0.983929 (0.96399); 8 |
+
+Step 0's row alone (golden token 802, runner-up 3061, the golden's margin 1.658 logits), every variant free-running
+from the embedding on that row:
+| variant | logits pcc | top-1 | the golden's token minus the best other, in the variant's logits | streams pcc at layer 75 / 77 |
+|---|---|---|---|---|
+| exact weights, the golden's rows | 0.9922 | kept | +0.75 | 0.9936 / 0.9905 |
+| exact, stored rows (the host model of the truncating pack gives the same: 0.98427) | 0.9843 | kept | +0.72 | 0.9875 / 0.9809 |
+| exact, stored x 1.0430 | 0.9891 | kept | +1.02 | 0.9920 / 0.9904 |
+| exact, rows rounded to nearest (host model of the pack), no scalar | 0.9911 | kept | +0.72 | 0.9927 / 0.9901 |
+| BFP4 experts, the golden's rows | 0.8185 | LOST | -0.11 | 0.8625 / 0.8548 |
+| BFP4 experts, stored rows, no scalar | 0.7872 | LOST | -1.19 | 0.8438 / 0.8329 |
+| BFP4 experts, stored x 1.0430 (OUR FORMATS) | 0.8177 | LOST | -0.33 | 0.8624 / 0.8556 |
+| BFP4 experts, rows rounded to nearest, no scalar | 0.8202 | LOST | -0.56 | 0.8639 / 0.8555 |
+| BFP4 routed, the shared expert and the dense FFN exact, stored x 1.0430 | 0.8184 | LOST | -0.35 | 0.8624 / 0.8558 |
+| second BFP4 term on the routed experts of layers 66..77 | 0.8252 | kept | +0.16 | 0.8709 / 0.8701 |
+| ... of layers 54..77 | 0.9018 | LOST | -0.39 | 0.9238 / 0.9183 |
+| ... of layers 42..77 | 0.9618 | kept | +2.14 | 0.9704 / 0.9706 |
+| ... of layers 1..41 only | 0.8362 | LOST | -0.24 | 0.8689 / 0.8673 |
+| ... of every layer | 0.9856 | kept | +0.55 | 0.9905 / 0.9877 |
+| the DEVICE | 0.8189 | LOST | -0.27 | 0.8605 / 0.8529 |
+The device against the control with its formats, that row, layer by layer (mk11_scripts' reader on the file): the
+streams of the two correlate at 0.9999 (layer 5), 0.9997 (20), 0.9991 (30), 0.9989 (60), 0.9969 (70), 0.9936 (75),
+and their pcc against the golden differ by at most 0.002 at any layer (layer 60: 0.9658 / 0.9664; 70: 0.8974 /
+0.8974; 75: 0.8605 / 0.8624); the same 8 experts on 64 of the 77 MoE layers. There is no layer where the device
+leaves its formats' control: the row is lost by the format, and by the routed experts' one BFP4 term alone (the
+shared expert, the router (BF16 on the device, the checkpoint's own values) and the rows' cast change nothing).
+The loss is made in the upper half: a second term on layers 1..41 buys nothing, on 42..77 it brings the logits to
+0.962. Kept or lost on this row is NOT monotone in the remedy (12 layers kept at +0.16, 24 layers lost at -0.39): a
+two-way choice 802 / 3061 where exact weights on the golden's own rows keep +0.75 of the golden's 1.66; logits and
+streams pcc are the measures, a single row's token is not.
+
+"The last two layers write little" is not a property of the first token after a prompt nor of the chat template's
+end. The reference's own update / incoming streams at layers 76 and 77 (from the goldens): below 1 at both layers on
+P31 steps 0, 7, 8, 9, 10, 29 (0.34 to 0.88), on P1022 steps 0, 1, 2 (0.44 to 0.81) and on all six steps of the
+clean P1000 (0.36 to 0.83); 1.2 to 11 at layer 76 on the other steps. On the device those rows keep their drift to
+the end (streams pcc after layer 77: P31 step 8 0.881, step 10 0.868, P1022 step 1 0.891, the others 0.975 to
+0.99) and the rewriting rows lose it (0.98 to 0.999); they have margins of 9.8 to 12.7 logits (P1022 step 1: 0.95,
+kept), step 0 has such a profile and 1.66.
+
+The reference against itself at 78 layers on the clean P1000 (the second recording, a batch of 2 rows;
+mk11_scripts/mk11_spread.py, log mk11_spread78): full-pass argmax equal on 6 of 6; logits pcc 0.998788 (row min
+0.997905); streams pcc, min over rows, after layers 5, 11, .., 77: 1.0000 0.9999 0.9999 0.9999 0.9988 0.9992 0.9993
+0.9997 0.9926 0.9919 0.9915 0.9942 0.9967; mlp_out min per block 1.0000 0.981 0.984 0.997 0.932 0.982 0.943 0.986
+0.923 0.948 0.940 0.907 0.968; rows with the same 8 experts of 6 at layers 5, 23, 41, 59, 71, 77: 6, 6, 5, 5, 5, 4.
+(P31 by the same script: 32 of 32, logits 0.992596, streams min 0.9998 .. 0.9482 at layer 71, 0.8467 at layer 77,
+the same 8 experts on 32, 26, 25, 19, 16, 12 rows.) So on the clean context the reference reproduces itself at
+0.9988 where the device is at 0.98995: the device's distance there is its formats', not the reference's spread.
+
+The mock tests of this piece on HEAD b4b1d4a7af7 (the attention half's 16-row P2 and its host fix in dev): all
+pass; program-cache entries and every L1 figure equal to the recorded runs line by line (mk11_c_mock2 against
+mk11_mock_hw3: 63 lines; mk11_c_coexist_pool, mk11_c_restore, mk11_c_real_append against mk11_coexist_mock_pool2,
+mk11_restore_mock3, mk11_real_append_mock8).
+The goldens' queue: the P1000 second recording finished 08:46 UTC; the queue script then ended on a parse error
+(its file had been edited while bash was reading it) without its end line, so the chain waiting to record the
+78-layer P3000 would have waited for ever; the end line was written by hand and the recording started at 08:54 UTC
+(mk11_goldens_long78). A script that is running is not edited: copy it.
