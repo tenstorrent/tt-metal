@@ -495,7 +495,8 @@ Answers:
    | 58 to 63 | 349 (15 ms) | 317 (10 ms pass, traced) | - | - |
    | 47 (20 ms) | 277 | - | - | 418 at 50 |
    | 30 to 38 | - | 205 to 244 (20 and 15 ms passes, traced) | - | - |
-   So the arithmetic is too high by 20 to 35 % in the ci shape and by 5 % at 570 per user in the full shape;
+   So the measured values are 21 % (at 94 per user) to 34 % (at 47) below the arithmetic in the ci shape, and
+   4 % below it at 570 per user in the full shape (2 % at zero cost);
    and with the prefill pass at its traced cost the per-user rate itself collapses (a 1.7 ms decode pass shows the
    client 269 tokens/s per user, because prefill takes 61 % of the device and stalls every stream).
 3. Zero cost, 32 lanes, ci shape: 1689.8 tok/s as the client reports it (1,571,503 tokens of 1,656 requests;
