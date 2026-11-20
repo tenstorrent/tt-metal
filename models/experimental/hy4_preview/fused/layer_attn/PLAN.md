@@ -1112,3 +1112,67 @@ selected rows per live row (mk8a_rows16_latency2; the first job's 148 us for the
 So 16 rows cost 12 us more than 8 in this stage (1.5 us per additional row), a pass of 16 with 8 or 4 live rows
 costs what 8 or 4 rows cost today when the live rows are spread over the S-blocks, and two live rows that share an
 S-block cost about 4 us per pair more than two that do not: live rows should be placed on different rows modulo 8.
+
+### 19.5 Rung (b): P2 at 16 rows as two sub-passes of 8 (PLAN DETAIL, 2026-11-20; nothing built; three decisions asked)
+A sub-pass p (rows 8 p .. 8 p + 7) is P2's chain run once more inside the same program: the same kernels, fabric
+connections and launch. What can and cannot be "the same buffers":
+| buffer | written by | reused by sub-pass 1? | why |
+|---|---|---|---|
+| attention cores' buffers, final partial at its fixed address | the chip itself | yes | the merge cores' pull of sub-pass 0's partials is counted before sub-pass 1 packs (a local word) |
+| the sender's two staging slots (X4), row staging, X5 staging | the chip itself | yes | the served word already frees a slot op by op |
+| merge cores' buffers, post hub and units, ctx rows | the chip itself | yes | local hand-over words |
+| query landings (X3), column and row landings (X4), reduce landings (X5) | OTHER chips | **no** | a partner's sub-pass 1 payload may land before this chip has taken sub-pass 0's out of the landing; nothing but a cross-chip acknowledgement could order the two, and that is a new fabric op per partner and a new wait between chips |
+So the remote-written landings get one slot PER SUB-PASS and every chip-local buffer is reused. L1 (A): query
+landing + 73,728 B, column landing + 69,632, row landing + 69,632 on a merge core (its arena use 231,936 ->
+444,928), reduce landings + 196,608 on a reduce core (294,912 -> 491,520): the arena, sized by its largest role,
+grows from 307,200 to 491,520 B on every core. P2's worst core: 1,141,696 -> 1,326,016 of 1,427,520 B (shared
+layer, fits); the chained full-indexer form (+149,504 B of the selection's tensors) does not fit unless the
+attention cores' receive slots are compacted as in the SM_ROWS form (-148 KB, proven on one chip at 16 rows).
+The stages:
+1. Queries: both sub-passes' queries are landed by P1 before P2's attention starts (rung (c); in rung (b) the host
+   writes them). 2 x 73,728 B per landing core.
+2. Attention: the 16 rows together in the queue form of rung (a) (38.9 us against 2 x 26.2 for two runs of 8;
+   live rows spread over the S-blocks), in the layer form: an attention core holds two final partials (the users
+   b and b + 8 of its S-block) at two fixed addresses and counts each where it is merged.
+3. X4, merges, sink, ctx, post, X5: sub-pass 0 for rows 0..7, then sub-pass 1 for rows 8..15, through the same
+   staging slots, merge buffers, post buffers; each remote landing has its sub-pass's slot. A sub-pass whose 8
+   rows are all idle is skipped by every kernel (one mask word, below): no op is handed to the sender, no arrival
+   is waited for, nothing is merged or projected.
+4. The row mask: a host-written word per pass (bit r = row r is live), in the layer's words on every core. A
+   masked row's partial is not sent in X4 (the payload of a column or row op holds the live rows only, their
+   count in the op's length), it is not merged, its ctx rows are written as zeros locally, and X5's partial of an
+   all-idle sub-pass is not sent. Sender ops with a payload length that varies per pass are the collective
+   sender's existing argument (length per op at hand-over) or need it: to be read from its source before the note.
+What it needs from other pieces (requests through the lead):
+- fused/collective (mine): an op that can be handed over a second time in one program with ANOTHER landing slot
+  (sub-pass 1's), since 12 ops per sub-pass x 2 exceed the sender's 16 ops: an additive form "round" in the op's
+  hand-over word (landing address + round x stride), parse-only rung first, as for the served word.
+- fused/projections (not mine): its row tile is 8 rows (`layout.ROWS = 8`) and a group runs once per launch. P2's
+  post group at 16 rows needs either a 16-row unit (two row tiles through one pass of the weights' stream: the
+  form that makes a pass of 16 cheaper than two passes of 8) or its hub and units running a second time in the
+  same program (the weights read twice: the time of two programs minus a launch). The same holds for the pre and
+  query groups in rung (c). This is the piece's owner's change or the lead's decision that I make it.
+- fused/ihc_site (no active owner; rung (c)): two row blocks behind a switch, default text unchanged.
+NoC use, one index per RISC on every core of this half (lead, 2026-11-20: no two RISCs of a core on one NoC
+index); as built today, and unchanged by the sub-pass form:
+| core | data movement 0 (BRISC) | data movement 1 (NCRISC) |
+|---|---|---|
+| sender (6, 8) | collective_sender.cpp, NoC 0 (and the fabric) | attn_coord.cpp, NoC 1 |
+| merge cores (5, 0..7) | attn_relay.cpp, NoC 0 | attn_merge_dm.cpp, NoC 1 |
+| append core (11, 0) | attn_append_dm.cpp, NoC 0 | attn_append_write.cpp, NoC 1 |
+| sparse_mla reader cores | sm_mcast.cpp, NoC 0 | sm_reader.cpp, NoC 1 |
+| sparse_mla attention cores | sm_krecv.cpp, NoC 0 | sm_attn_io.cpp, NoC 1 |
+| reduce cores | - | reduce_dm.cpp, NoC 1 |
+| scan cores | scan_writer.cpp (the writer descriptor's default) | scan_reader.cpp, NoC 0 by default (`reader_noc`) |
+| hubs and units of the projection groups, site cores | the pieces' own (fused/projections, fused/ihc_site): to be listed by reading their descriptors before the note |
+Not mine to state from memory: the scan writer's NoC index (the default of `WriterConfigDescriptor`) and the
+projections' and the site's assignments; `layer_common/transport.py` has one kernel on RISC 0 with NoC 1
+(xfer_hub.cpp, the MLP half's X1 hub). I will read all of them from the built descriptors on the mock and put the
+table of every core into the note.
+Host checks before any board run: the mask and sub-pass enumeration that two kernels of a core (or a sender and
+its receiver) must agree on goes into one header, compiled on the host as `sm::DueList` is: which rows of a
+sub-pass are in a payload and at which offset (sender, relay, merge core), which sub-passes exist (coordinator,
+merge cores, post hub, reduce), over all 65,536 masks.
+Decisions asked of the lead: (1) remote-written landings per sub-pass (L1 above) instead of a cross-chip
+acknowledgement; (2) the attention as one queue over 16 rows (rung (a)) rather than twice 8; (3) who changes
+fused/projections for 16 rows (a 16-row unit, or a second run per program).
