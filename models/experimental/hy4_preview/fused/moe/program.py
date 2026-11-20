@@ -937,12 +937,13 @@ class RoutedExperts:
             defines=self.defines + self._probe_defines(),
         )
         program = ttnn.ProgramDescriptor(kernels=[dump], semaphores=[], cbs=cbs)
+        io = [self.sync, self.events]  # (generic_op wants an input and an output; the kernel takes addresses)
         if MOCK:
-            ttnn.experimental.prepare_generic_op([self.events], program)
+            ttnn.experimental.prepare_generic_op(io, program)
         else:
             if os.environ.get("HY4_MOE_BOARD") != "1":
                 raise RuntimeError(BOARD_GATE)
-            ttnn.generic_op([self.events], program)
+            ttnn.generic_op(io, program)
 
     def expected_counters(self, U):
         """A finisher's delivery counter after a union of U slots: its slots x P."""
