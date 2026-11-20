@@ -654,6 +654,51 @@ Xa). The merge's 62 us is the larger item and is not touched by fusing: one fabr
 could be replaced by counts the scan cores take while they score, at thresholds around the previous step's cut
 (merges' own note; needs the scan's compute kernel).
 
+Decision (lead, 2026-11-20): the fused form is NOT built; 1.1 to 1.3 ms per pass is not where the time is.
+
+The merge's 62 us as rounds (inputs for /mnt/data/zni/hy4/kernel/PASS_TIME.md; the round's parts are from the
+merge piece's stamped build on 32 chips, log mk6_hub_ladder, median chip, a build that was started chip by chip so
+that only round 1's fabric time is clean; the sum is checked against the traced 61.8 us here):
+| part of one round | us |
+|---|---|
+| the 8 user cores count their vector (65 counts over the 2,048 survivors) and hand it to the sender | 1.5 to 2.5 |
+| the chip's one payload (8 x 144 B) to the 31 others and theirs back: "on the fabric" | 8 to 13 |
+| the hub core decides for 8 users (finds the bucket in 32 chips' 65 counts each), one after the other | 6 to 8 |
+| the 16-byte records to the user cores, their count, the next ready | 1.5 |
+A round is 18 to 20 us; three rounds and 4 us of start are the 62.
+Why three: the cut is a 16-bit key and a round resolves log2(counts - 1) bits of it. Two rounds need 257 counts per
+user: a 4.2 KB payload and 285 KB of landing in L1 on EVERY core, which does not fit beside the layer (P2's worst
+core has 136 KB free); and it is no faster (58.2 us against 58.8 traced in the piece: the hub's decision over 257
+counts and the 4x payload cost what the third round costs). Rounds of 6 + 5 + 5 bits take 84 KB.
+What would take a round off (E, not built): (a) a WARM first round: the 65 thresholds not at the key's top 6 bits
+but at the previous step's cut key of the user +- 32 steps of 32 keys (the hub core holds that key; the scan's
+score centre can make it the origin). If the new cut is inside that window, which it is whenever the cut moved by
+less than 1,024 keys since the last token, the round resolves 11 bits and one more round finishes: 2 rounds, about
+-19 us per full-indexer layer (0.4 ms per pass); if it is outside, the three cold rounds follow (+19 us on that
+step). It touches the merge's two kernels only (topk_user's thresholds, topk_hub's first decision and the
+fallback). How often the cut stays in the window is not measured: it needs real consecutive tokens. (b) "round 0
+from counts taken during scoring" (the merge piece's note): the scan cores count against the same warm thresholds
+while they score, so the first vector exists when the scan ends. That saves the user cores' 2 us of counting, not
+the fabric pass; it needs the scan's compute kernel and is not worth it on top of (a).
+
+The selection chain against rows per pass, 8 -> 16 users (E from the pieces' structure; nothing here ran at 16):
+- scan: 64 cores = 8 users x 8 DRAM banks, every user's chain its own, so 8 users cost what the longest user costs
+  (56 us). 16 users need 128 scan cores and the chip has 120: either two users per core (a core's time is the sum of
+  its two users' rows: 23 us + 1.7 us per 1,000 rows of the two together; with the 535,958 context about 60 to 65
+  us) or 4 banks' cores per user (each user's row term doubles: 23 + 3.4 us per 1,000 rows, 80 us for that
+  context). The key reads are not the limit (the stream alone runs at twice the scan's rate, mk4_agentx).
+- merge: per round the hub's decision is serial over the users (+6 to 8 us per round for 8 more: about +20 us in
+  all), the payload doubles (2.3 KB: +1 us per round), the user cores are 16 instead of 8 (two logical rows; the
+  piece asserts users <= 8). L1: the site's landing is 2 parities x 32 chips x payload on EVERY core: 84 KB at 8
+  users, 158 KB at 16 with 6 + 5 + 5, which does not fit beside P2 (136 KB free): 16 users need four rounds of
+  17 counts (5, 4, 4, 3 bits; about 45 KB, +1 round = +19 us) or the warm round of (a) with small vectors.
+- cut: one core per user, 5 us in a trace; 16 cores, same time; the count row has 16 entries.
+- the table and its readers: sparse_mla holds 8 users in its count row copy (MAX_USERS = 8, two counts per word)
+  and 8 S-blocks; 16 users are section 13's "two users share an S-block".
+So the selection at 16 rows is about 116 + 5 to 25 (scan) + 20 to 40 (merge) = 140 to 180 us per full-indexer
+layer (E), about +2 to +4 us per additional row beyond 8, and the scan's core count and the merge's landing are the
+two things that do not simply scale.
+
 The count row and the rows' reader (lead, 2026-11-20). Row 0 of the selection table is read from DRAM by four
 data-movement kernels of sparse_mla, each at its own start (sm_reader; sm_mcast, sm_krecv and sm_attn_io through
 `sm::read_counts`), and the attention compute kernel takes sm_attn_io's copy, two counts of 16 bits per word. All
