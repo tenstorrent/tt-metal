@@ -20,7 +20,7 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/workload/legacy/circular_buffer_config.hpp
     api/tt-metalium/workload/legacy/circular_buffer_constants.h
     api/tt-metalium/discovery/cluster.hpp
-    api/tt-metalium/command_list.hpp
+    api/tt-metalium/execution/command_list.hpp
     api/tt-metalium/data_formats/tile_constants.hpp
     api/tt-metalium/vocabulary/core_coord.hpp
     api/tt-metalium/mesh/legacy/device.hpp
