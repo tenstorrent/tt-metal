@@ -41,7 +41,9 @@ class ServeConfig:
     policy_k: int = 12  # ratio / fill_rows: decode passes between two prefill passes while rows are active
     max_wait_s: float = 2.0  # decode_first: a request waits at most this long for its prefill to start
     queue: str = "fifo"  # order of the prefill queue: fifo | srpt (fewest remaining passes first)
-    row_quantum: int = 0  # passes after which a decode row is handed to a waiting request (0: kept to the end)
+    row_quantum: int = 0  # passes between two rounds of row hand-overs (0: a row is kept to the end)
+    first_burst: int = 0  # > 0: a request gets this many tokens as soon as it is prefilled, then rows go to the
+    #                       OLDEST requests until they end (no round robin); hand-overs every row_quantum passes
     trim: bool = True  # give back the frames of the generated tokens when a request ends
 
     # ---- host ----------------------------------------------------------------------------------------------------

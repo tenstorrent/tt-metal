@@ -42,7 +42,8 @@ FRAME = 8192
 class PolicySim(base.Sim):
     def __init__(self, reqs, trees, cfg: ServeConfig, concurrency: int, duration: float = 3600.0, *,
                  round_robin: bool = False, fix_compaction: bool = True, store_costs: bool = True,
-                 host_s=None, stop_arrivals_at: float | None = None, **kw):  # fmt: skip
+                 host_s=None, stop_arrivals_at: float | None = None, grace: float = 30.0,
+                 cancel_drain: float = 10.0, **kw):  # fmt: skip
         engine = base.EngineParams(
             name=f"{cfg.policy}/{cfg.queue}", rows=cfg.rows, kv_tokens=cfg.kv_tokens, chunk=cfg.chunk,
             start_grid=cfg.chunk, pass_time=lambda k: cfg.decode_pass_s,
@@ -53,10 +54,12 @@ class PolicySim(base.Sim):
         self.policy = pol.make(cfg.policy, cfg.policy_k, cfg.max_wait_s)
         self.round_robin, self.fix_compaction, self.store_costs = round_robin, fix_compaction, store_costs
         self.host_s = host_s  # None or f(req) -> seconds of host work before a request reaches the loop
-        # the client's end of a benchmark: no request is issued after this time, the ones in flight are finished
-        # (run with a longer duration; ``result`` then also gives the client's figure: tokens of all completed
-        # requests over the time of the last return)
-        self.stop_arrivals_at = stop_arrivals_at
+        # The client's end of a benchmark (aiperf, read from its log and source): nothing is issued after the
+        # profiling time D = ``stop_arrivals_at``; requests in flight get ``grace`` seconds; what is still in flight
+        # then is cancelled and NOT counted; the phase lasts D + grace, + ``cancel_drain`` when anything was
+        # cancelled (the client waits that long for the cancelled requests to come back, in vain). Its throughput
+        # is the output tokens of the completed requests over the phase's length. Run with duration D + grace.
+        self.stop_arrivals_at, self.grace, self.cancel_drain = stop_arrivals_at, grace, cancel_drain
         seen = set()
         self.first_of_stream = set()
         for r in reqs:
@@ -205,7 +208,26 @@ class PolicySim(base.Sim):
             dt = cfg.decode_pass_s
         else:
             q = cfg.row_quantum
-            if q > 0 and self.ready and self.passes_since_tables >= q and all(b is not None for b in self.bound):
+            full = all(b is not None for b in self.bound)
+            if cfg.first_burst > 0:
+                want, key = pol.rows_wanted([b for b in self.bound if b is not None], self.ready, cfg.rows,
+                                            cfg.first_burst, generated=lambda r: r.out)  # fmt: skip
+                if self.ready and full and self.passes_since_tables >= max(q, 1):
+                    keep = {id(r) for r in want}
+                    for i, run in enumerate(self.bound):
+                        if id(run) not in keep:
+                            self.bound[i] = None
+                            self.ready.append(run)
+                            self.n_rebind += 1
+                            self.tables_dirty = True
+                for i in range(cfg.rows):
+                    if self.bound[i] is None and self.ready:
+                        run = min(self.ready, key=key)
+                        self.ready.remove(run)
+                        self.bound[i] = run
+                        run.row_passes = 0
+                        self.tables_dirty = True
+            elif q > 0 and self.ready and self.passes_since_tables >= q and full:
                 holders = sorted((b for b in self.bound if b.row_passes >= 1), key=lambda b: -b.row_passes)
                 for run in holders[: len(self.ready)]:
                     self.bound[self.bound.index(run)] = None
@@ -283,9 +305,16 @@ class PolicySim(base.Sim):
         itl = [(x.done - x.first) / (x.req.osl - 1) for x in done if x.req.osl > 1]
         gap = [x.max_gap for x in done if x.req.osl > 1]
         if self.stop_arrivals_at is not None:
-            end = max((x.done for x in done), default=0.0)
-            r.update(client_duration=end, client_tokens_per_s=sum(x.req.osl for x in done) / end if end else 0.0,
-                     unfinished=sum(1 for x in self.runs if x.done is None))  # fmt: skip
+            D = self.stop_arrivals_at
+            counted = [x for x in self.runs if x.done is not None and x.done <= D + self.grace]
+            dropped = [x for x in self.runs if x.done is None or x.done > D + self.grace]
+            phase = D + self.grace + (self.cancel_drain if dropped else 0.0)
+            r.update(
+                client_phase_s=phase, client_tokens=sum(x.req.osl for x in counted), client_requests=len(counted),
+                client_tokens_per_s=sum(x.req.osl for x in counted) / phase, client_cancelled=len(dropped),
+                client_cancelled_tokens=sum(x.out for x in dropped),
+                emitted_in_profiling=sum(n for t, n in self.tokens_out_t if t <= D) / D,
+            )  # fmt: skip
         r.update(
             policy=self.policy.describe(), queue=self.cfg.queue, row_quantum=self.cfg.row_quantum,
             round_robin=self.round_robin, ttft_mean=sum(ttft) / len(ttft) if ttft else None, ttft_p99=pct(ttft, 0.99),
@@ -326,6 +355,16 @@ VARIANTS = [  # label, ServeConfig overrides, PolicySim options
     ("prefill_first, quantum 16", dict(policy="prefill_first", row_quantum=16), {}),
     ("prefill_first, quantum 64", dict(policy="prefill_first", row_quantum=64), {}),
     ("prefill_first, srpt, quantum 8", dict(policy="prefill_first", queue="srpt", row_quantum=8), {}),
+    ("prefill_first, burst 1", dict(policy="prefill_first", row_quantum=8, first_burst=1), {}),
+    ("prefill_first, burst 8", dict(policy="prefill_first", row_quantum=8, first_burst=8), {}),
+    ("prefill_first, burst 32", dict(policy="prefill_first", row_quantum=8, first_burst=32), {}),
+    ("prefill_first, srpt, burst 8", dict(policy="prefill_first", queue="srpt", row_quantum=8, first_burst=8), {}),
+    ("ratio 1:4, srpt, burst 8", dict(policy="ratio", policy_k=4, queue="srpt", row_quantum=8, first_burst=8), {}),
+    ("ratio 1:12, srpt, burst 8", dict(policy="ratio", policy_k=12, queue="srpt", row_quantum=8, first_burst=8), {}),
+    ("fill_rows 1:4, srpt, burst 8", dict(policy="fill_rows", policy_k=4, queue="srpt", row_quantum=8, first_burst=8), {}),
+    ("fill_rows 1:12, srpt, burst 8", dict(policy="fill_rows", policy_k=12, queue="srpt", row_quantum=8, first_burst=8), {}),
+    ("decode_first, wait <= 2 s, srpt, burst 8", dict(policy="decode_first", max_wait_s=2.0, queue="srpt", row_quantum=8, first_burst=8), {}),
+    ("decode_first, wait <= 10 s, srpt, burst 8", dict(policy="decode_first", max_wait_s=10.0, queue="srpt", row_quantum=8, first_burst=8), {}),
     ("ratio 1:4, quantum 8", dict(policy="ratio", policy_k=4, row_quantum=8), {}),
     ("ratio 1:12, quantum 8", dict(policy="ratio", policy_k=12, row_quantum=8), {}),
     ("ratio 1:12, srpt, quantum 8", dict(policy="ratio", policy_k=12, queue="srpt", row_quantum=8), {}),
@@ -349,6 +388,7 @@ def main(argv=None):
     ap.add_argument("--pass-ms", type=float, nargs="+", default=[43.0, 26.3])
     ap.add_argument("--kv", type=float, nargs="+", default=[6e6])
     ap.add_argument("--rows", type=int, default=8)
+    ap.add_argument("--client-end", action="store_true", help="end the run as the client does (30 s grace, the rest cancelled) and print its figure")
     ap.add_argument("--out")
     args = ap.parse_args(argv)
     reqs, trees = workload.load(args.export)
@@ -359,10 +399,16 @@ def main(argv=None):
             print("\n".join(lines[-2:]), flush=True)
             for label, over, opts in VARIANTS:
                 cfg = ServeConfig.load(decode_pass_s=ms / 1e3, kv_tokens=kv, rows=args.rows, **over)
-                r = run(reqs, trees, cfg, args.concurrency, args.duration, **opts)
+                if args.client_end:
+                    r = run(reqs, trees, cfg, args.concurrency, args.duration + 30.0, stop_arrivals_at=args.duration, **opts)
+                else:
+                    r = run(reqs, trees, cfg, args.concurrency, args.duration, **opts)
                 r.update(label=label, pass_ms=ms, kv=kv)
                 out["runs"].append(r)
                 lines.append(fmt(label, r))
+                if args.client_end:
+                    lines[-1] += (f"   client: {r['client_tokens_per_s']:6.1f} tok/s, {r['client_requests']} requests, "
+                                  f"{r['client_cancelled']} cancelled with {r['client_cancelled_tokens']} tokens")  # fmt: skip
                 print(lines[-1], flush=True)
     if args.out:
         with open(args.out, "w") as f:

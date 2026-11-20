@@ -390,7 +390,24 @@ class Scheduler:
 
     def _decode_pass(self) -> None:
         q = self.cfg.row_quantum
-        if q > 0 and self.ready and self._passes_since_tables >= q and all(r is not None for r in self.rows):
+        burst = self.cfg.first_burst
+        full = all(r is not None for r in self.rows)
+        if burst > 0:
+            want, key = pol.rows_wanted([r for r in self.rows if r is not None], self.ready, self.cfg.rows, burst)
+            if self.ready and full and self._passes_since_tables >= max(q, 1):
+                keep = {id(r) for r in want}
+                for req in [r for r in self.rows if id(r) not in keep]:  # newcomers in, the youngest holders out
+                    self._unbind(req.row)
+                    req.state = "ready"
+                    req.rebinds += 1
+                    self.c["rebinds"] += 1
+                    self.ready.append(req)
+            for row in range(self.cfg.rows):
+                if self.rows[row] is None and self.ready:
+                    req = min(self.ready, key=key)
+                    self.ready.remove(req)
+                    self._bind(row, req)
+        elif q > 0 and self.ready and self._passes_since_tables >= q and full:
             # every row is taken and requests wait: hand rows over, longest holder first. All hand-overs of a
             # round go into ONE table write, and a round starts no sooner than a quantum after the last write.
             holders = sorted((r for r in self.rows if r.row_passes >= 1), key=lambda r: -r.row_passes)

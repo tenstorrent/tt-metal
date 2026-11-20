@@ -192,10 +192,16 @@ def main(argv=None):
               f"peak {s['peak_kv_tokens'] / 1e6:.2f} M in {s['peak_conversations']} conversations")  # fmt: skip
         print(f"          host per request p50 {s['host_p50_ms']:.1f} p90 {s['host_p90_ms']:.1f} max {s['host_max_ms']:.0f} ms "
               f"(incremental p50 {s['host_incremental_p50_ms'] or 0:.1f}, whole p50 {s['host_whole_p50_ms'] or 0:.0f} ms x {s['host_whole_n']}); {s['encoder']}")  # fmt: skip
+        # the client divides by the time from the start of the phase to its end, which is some seconds after the
+        # last response; the simulator's figure gets the same tail
+        tail = c["output_tokens"] / tps - c["window_s"]
+        print(f"  client's time base: last response at {c['window_s']:.1f} s, phase end {tail:.1f} s later")
         for label, key in (("simulator's rules", "sim_rules"), ("loop's rules", "loop_rules")):
             r = sim[key]
-            print(f"  sim, {label:17s}: {r['client_tokens_per_s']:.1f} tok/s ({tps / r['client_tokens_per_s'] - 1:+.1%} measured against it): {r['output_tokens_completed']} tokens of "
-                  f"{r['completed']} requests / {r['client_duration']:.1f} s; TTFT p50 {r['ttft_p50']:.2f} p90 {r['ttft_p90']:.1f}; ITL p50 {r['itl_p50_ms']:.1f} p90 {r['itl_p90_ms']:.1f}; "
+            r["aiperf_equivalent"] = r["output_tokens_completed"] / (r["client_duration"] + tail)
+            r["measured_vs_sim"] = tps / r["aiperf_equivalent"] - 1
+            print(f"  sim, {label:17s}: {r['aiperf_equivalent']:.1f} tok/s ({r['measured_vs_sim']:+.1%} measured against it): {r['output_tokens_completed']} tokens of "
+                  f"{r['completed']} requests, last response at {r['client_duration']:.1f} s; TTFT p50 {r['ttft_p50']:.2f} p90 {r['ttft_p90']:.1f}; ITL p50 {r['itl_p50_ms']:.1f} p90 {r['itl_p90_ms']:.1f}; "
                   f"gap p50 {r['gap_p50']:.2f} p90 {r['gap_p90']:.1f}; rows {r['rows_per_pass']:.2f}; {r['chunk_passes']} prefill passes; evictions {r['evictions']}")  # fmt: skip
     if args.json:
         Path(args.json).write_text(json.dumps(allout, indent=1, default=str))

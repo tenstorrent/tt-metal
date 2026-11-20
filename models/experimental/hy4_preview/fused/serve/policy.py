@@ -126,3 +126,12 @@ def pick_prefill(queue, order: str):
     if order == "srpt":
         return min(queue, key=lambda q: (q.passes_left, q.admit_seq))
     raise ValueError(f"unknown queue order {order!r}")
+
+
+def rows_wanted(bound, ready, rows: int, burst: int, generated=lambda r: r.generated):
+    """Burst mode: which requests should hold the ``rows`` decode rows now. First the requests that have not had
+    their first ``burst`` tokens yet (the stream starts at once), then the oldest by admission, which keep their
+    rows until they end: at any moment as few requests as possible are part-way through (the client counts only
+    requests that complete)."""
+    key = lambda r: (0 if generated(r) < burst else 1, r.admit_seq)  # noqa: E731
+    return sorted(list(bound) + list(ready), key=key)[:rows], key
