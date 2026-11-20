@@ -169,6 +169,7 @@ def check_layer(case, label):
     a, ref, hf = case.a, case.ref, case.hf
     topo = a.topo
     failed = []
+    assert a.streams_from is case.lw, "the layer's streams were packed from other weights than this check's reference"
     status = a.status()
     if status:
         failed.append(f"words not at rest: {status}")

@@ -607,14 +607,18 @@ class AttnLayer:
         layout.stored(w, fmt), which the tests' "exact arithmetic on the stored weights" is taken on.
         free=False: the groups set before stay allocated (a LayerSet taken with layer_set() owns them)."""
         assert lw.full == self.full
-        # A second program set reads the streams its host's groups hold ONLY when the host was given this very
-        # weights object (the same layer, the same latent_scale): another object gets streams of its own.
+        # A second program set (host=) reads the streams its host's groups hold ONLY when the host was given this
+        # very weights object (the same layer, the same latent_scale); any other object gets streams of its own.
+        # streams_from records the weights object the streams this set reads were packed from: a test compares it
+        # with the weights its reference uses (a set that ran on other weights than it was given must not pass).
         was_shared = getattr(self, "shared_streams", False)
         self.shared_streams = (
             self.host is not None and self.host.pre is not None and getattr(self.host, "lw", None) is lw
             and self.host.latent_scale == self.latent_scale
         )
         self.lw = lw
+        self.streams_from = self.host.streams_from if self.shared_streams else lw
+        assert self.streams_from is lw, "a program set's streams must come from the weights object it was given"
         lw = self.scaled(lw)
         for prog in (self.pre, self.query, self.post):
             if prog is not None and free:

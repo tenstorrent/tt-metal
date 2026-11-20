@@ -186,6 +186,7 @@ def check_p2(case, stage, label):
     a, cfg = case.a, case.cfg
     topo = a.topo
     failed = []
+    assert a.streams_from is case.lw, "the layer's streams were packed from other weights than this check's reference"
     status = a.status()
     if case.n_rows != L.ROWS and stage == "all":
         # the sender's own count of the hand-overs it closed, per op (word 3 of an op's hand-over words), against
