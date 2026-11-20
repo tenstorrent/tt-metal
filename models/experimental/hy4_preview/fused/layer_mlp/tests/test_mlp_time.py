@@ -12,7 +12,9 @@ job. The expert matmuls run at fidelity "p02" throughout (the reference configur
     run_in_ktree.sh mlpt_<opt>_latency <this file> -x -k "latency and (base or <opt>)"
 
 OPTIONS: "base" nothing; "mask" row_mask (rows that do not decode pick nothing); "r4" the router's matmul through
-hifi_mm (router_mm="hifi4_plain"); "mask_r4" both. ``form``: "sync" the half's default
+hifi_mm (router_mm="hifi4_plain"); "mask_r4" both; "relay" the hub as the only multicaster of activation tiles
+(fin_count="relay"); "router" the router's matmul through hifi_mm, its weights buffered before x, the rows finished
+on the router cores by both of their data-movement RISCs; "all" the mask, the relay and the router. ``form``: "sync" the half's default
 build, "launch" stream addresses and the router's bias as runtime arguments of the launch (MlpLayer(layer_args)).
 
 rung / layers   test_mlp_layer.py's check_step on golden rows (every row decoding): words at rest, x bit-equal and
@@ -58,8 +60,10 @@ OPTIONS = {
     "r4": dict(router_mm="hifi4_plain"),  # the router's matmul through hifi_mm, scores bit-equal to the standard one
     "mask_r4": dict(row_mask=True, router_mm="hifi4_plain"),
     "relay": dict(fin_count="relay"),  # the hub is the only multicaster of activation tiles
-    "router": dict(router_mm="hifi4_plain", router_prefetch=144, router_rows=True),
-    "all": dict(row_mask=True, fin_count="relay", router_mm="hifi4_plain", router_prefetch=144, router_rows=True),
+    "router": dict(router_mm="hifi4_plain", router_prefetch=144, router_rows=True, router_cut2=True),
+    "all": dict(
+        row_mask=True, fin_count="relay", router_mm="hifi4_plain", router_prefetch=144, router_rows=True, router_cut2=True
+    ),
 }
 MASK = 0x5A
 LAT_LAYER, LAT_ROWS = 2, slice(56, 64)

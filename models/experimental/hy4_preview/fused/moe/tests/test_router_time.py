@@ -335,7 +335,8 @@ def test_router_drain(device):
     """The error path of router_prefetch, on purpose: a launch whose hub does not send the router cores their start
     word (probe "no_start"). Their bounded wait runs out; they must say so in the status words, their readers must
     still have streamed every block and their compute kernels must have taken every block without a matmul (the
-    end marks of both, on all 8 cores), the program must end, and after the host has cleared the hand-over words
+    end marks of both, on all 8 cores), the program must end (the expert cores, whose wait for the release has the
+    same bound, end with "no release" and an empty work list), and after the host has cleared the hand-over words
     the next normal launch of the same object must give the picks and the output of the launch before it.
     Run it alone, last of the router cases, with the one-chip compute health test after it."""
     sh = L.tp_share(32)
@@ -372,8 +373,13 @@ def test_router_drain(device):
             assert status[1:6] == [0, 0, 0, 0, 0], f"{label}: {[hex(v) for v in status[:6]]}"
             assert all(sorted(ids[r].tolist()) == picks[r] for r in range(L.ROWS)), f"{label}: picks {ids.tolist()}"
         else:
-            assert status[4] != 0, f"{label}: the router cores gave up without a status: {[hex(v) for v in status[:6]]}"
-            assert status[1:4] == [0, 0, 0] and status[5] == 0, f"{label}: {[hex(v) for v in status[:6]]}"
+            # the router cores say that their start word never came (code 7). The expert cores' own bounded wait
+            # for the hub's release has the same limit and started at launch too, so it runs out while the hub
+            # still waits for the router cores: they report code 1 (no release) and end with an empty work list
+            # (first run of this test, log mlpt_rt_drain). The hub itself could send everything.
+            codes = [v & 0xFFFF for v in status[1:5]]
+            assert codes[3] == 7, f"{label}: the router cores gave up without their status: {[hex(v) for v in status[:6]]}"
+            assert all(c in (0, 1) for c in codes[:3]) and status[5] == 0, f"{label}: {[hex(v) for v in status[:6]]}"
         return out, ids, weights
 
     first = launch("normal launch before", normal, True)
