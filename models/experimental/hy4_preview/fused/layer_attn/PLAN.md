@@ -845,6 +845,17 @@ candidates and q_a on 4 cores; row-major query landing with early row read; X4 o
 needs the lead's go before any second fabric-opening core). The frame-table patch for sm_reader.cpp and
 scan_reader.cpp goes behind a switch, default off; sparse_mla's Float32 merges last.
 
+Measured, parse-only and one chip (2026-11-20; logs mk8a_append_parse, mk8a_append_solo_truncate,
+mk8a_append_solo_nearest; the P2 solo health check after each, sparse_mla's attend as compute health after the
+first): the senders' tables with the pool op are parsed as the host built them (5 ops on the root, 4 on (0, 1));
+on chip (0, 0) with the 17 other pool tiles written by the host, both steps: the chip's pool tile against exact
+arithmetic on the stored weights pcc 0.99993; the finished BF16 rows against float64 on the landed tiles: k_pass
+pcc 0.999997 gain 0.9994 (median relative error 1.8e-3, the BF16 step), k_rope pcc 0.999998 gain 1.0000;
+"truncate": the two rows the chip owns (stripe rows 5 and 131) are bit-equal to the prefill stack's pack of the same
+BF16 rows; "nearest": the prefill pack's scales and RoPE bytes, every e4m3 value within half a step of the BF16
+value, mean of (|stored| - |value|) / |value| +0.06 % on these two rows; in both, no other byte of the 32 stores
+changed (the unmapped frame, the idle row and the absent chips' positions are left alone) and the words are at rest.
+
 ## 18. The frame-table switch of the row reader and of the key reader (fused/kv_store/PATCH.md; mock and host, 2026-11-20)
 The patch's kernel changes are in, each behind a define that is OFF by default (the old lines stay, textually
 unchanged and exactly once, so fused/kv_store's own patch test still applies to the files):
