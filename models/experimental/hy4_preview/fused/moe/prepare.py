@@ -28,7 +28,7 @@ import ttnn
 
 from . import layout as L
 
-DEFAULT_OUT = "/mnt/data/zni/hy4/kernel/weights/moe"
+DEFAULT_OUT = os.environ.get("HY4_MOE_STREAMS", "/mnt/data/zni/hy4/kernel/weights/moe")
 
 
 def checkpoint_tensors(names):

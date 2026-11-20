@@ -78,7 +78,12 @@ def _is_l1(tensor) -> bool:
 def _caller(depth=2):
     frame = sys._getframe(depth)
     module = frame.f_globals.get("__name__", "")
-    return module, f"{module.split('.')[-2]}.{module.split('.')[-1]}:{frame.f_code.co_name}:{frame.f_lineno}" if "." in module else module
+    return (
+        module,
+        f"{module.split('.')[-2]}.{module.split('.')[-1]}:{frame.f_code.co_name}:{frame.f_lineno}"
+        if "." in module
+        else module,
+    )
 
 
 class HostWrites:
@@ -113,7 +118,9 @@ class HostWrites:
         orig_from_torch, orig_to_device = ttnn.from_torch, ttnn.to_device
         orig_copy, orig_semaphore = ttnn.copy_host_to_device_tensor, ttnn.create_global_semaphore
         self.orig = dict(
-            from_torch=orig_from_torch, to_device=orig_to_device, copy_host_to_device_tensor=orig_copy,
+            from_torch=orig_from_torch,
+            to_device=orig_to_device,
+            copy_host_to_device_tensor=orig_copy,
             create_global_semaphore=orig_semaphore,
         )
         reg = self
@@ -127,7 +134,9 @@ class HostWrites:
                     host_kw = {k: v for k, v in kw.items() if k in ("dtype", "layout", "pad_value", "tile")}
                     if len(args) > 1:
                         host_kw["dtype"] = args[1]
-                    host = orig_from_torch(args[0], mesh_mapper=kw.get("mesh_mapper") or ttnn.ReplicateTensorToMesh(device), **host_kw)
+                    host = orig_from_torch(
+                        args[0], mesh_mapper=kw.get("mesh_mapper") or ttnn.ReplicateTensorToMesh(device), **host_kw
+                    )
                     reg._register(out, host, where)
             return out
 
@@ -154,7 +163,10 @@ class HostWrites:
             return sem
 
         ttnn.from_torch, ttnn.to_device = from_torch, to_device
-        ttnn.copy_host_to_device_tensor, ttnn.create_global_semaphore = copy_host_to_device_tensor, create_global_semaphore
+        ttnn.copy_host_to_device_tensor, ttnn.create_global_semaphore = (
+            copy_host_to_device_tensor,
+            create_global_semaphore,
+        )
         return self
 
     def uninstall(self):
@@ -201,7 +213,9 @@ class HostWrites:
             else:
                 store.append((e.address, e.where, e.bytes()))
         return {
-            "zero": zero, "store": store, "semaphores": len(self.semaphores),
+            "zero": zero,
+            "store": store,
+            "semaphores": len(self.semaphores),
             "bytes": {"zero": sum(z[4] for z in zero), "store": sum(x[2] for x in store)},
         }
 
@@ -258,7 +272,14 @@ class HostWrites:
                     for core, offset, n in e.scratch[0]:
                         start = cores.index(tuple(core)) * per + offset
                         if bool(got[start : start + n].any()):
-                            bad.append((e.where, chip, f"range {core} {offset}+{n}: {int((got[start : start + n] != 0).sum())}", e.address))
+                            bad.append(
+                                (
+                                    e.where,
+                                    chip,
+                                    f"range {core} {offset}+{n}: {int((got[start : start + n] != 0).sum())}",
+                                    e.address,
+                                )
+                            )
                 continue
             shards = ttnn.get_device_tensors(e.host)
             parts = ttnn.get_device_tensors(e.tensor)
@@ -286,3 +307,13 @@ def install(mesh_device) -> HostWrites:
         _installed.entries, _installed.semaphores, _installed.refused = {}, [], {}
         _installed.mesh = mesh_device
     return _installed
+
+
+def uninstall() -> None:
+    """Take the wrappers off ttnn and drop the registry. The registry holds every tensor it lists, and the wrappers
+    register the writes of every fused piece: left installed after a model's device is closed, they keep the L1
+    tensors of whatever runs next in the process (another piece's tests) allocated."""
+    global _installed
+    if _installed is not None:
+        _installed.uninstall()
+        _installed = None
