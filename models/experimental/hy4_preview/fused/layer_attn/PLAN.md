@@ -1051,3 +1051,41 @@ at R = 16 with at most 8 live rows the second tile of every unit, transport and 
 large case (a pass of 16 at the price of a pass of 8). So: build R > 8 as sub-passes of 8 (19.1) with live rows
 packed into the first tiles, and the mask as "number of live row tiles" first, per-row trimming of the
 transports second.
+
+### 19.4 Rung (a): sparse_mla with 16 token rows on one chip (built on the mock, 2026-11-20)
+Decisions of the lead (2026-11-20): R = 16 as two sub-passes of 8 through the same buffers in one program, R = 32
+as four after 16 is measured; blocks with the frame-table path on and the index-key append with its one-read rule
+as part of the block work; the row mask built together with the sub-pass form.
+The K sender's multicasts do not slow each other (measurement, one chip, log mk8a_mcast_timing, 20 launches): with
+8 reader cores issuing side by side, the slabs leave the core 4.28 us after the first issue (4.24 to 4.36), are
+acknowledged 0.19 us later (0.18 to 0.20), the counter multicast's call takes 0.03 us and is acknowledged after
+0.30 us, on all 160 core-launches; with one issuing core the same four figures (4.25 / 0.19 / 0.03 / 0.30). Each
+S-block multicasts over its own rectangle of 8 attention cores; the lesson's stall needs multicasts over the same
+rectangle. (The sender's kernel runs 12.3 us with 8 users against 9.8 with one: its slabs arrive later, not its
+multicasts.)
+Choice for 16 rows: they QUEUE on the same 8 S-blocks (chunk c of row u on S-block (u + c) % 8, as the kernels'
+arithmetic already has it); no re-cut. Re-cutting cannot add attention cores (16 S-blocks of 8 would need 128; the
+piece holds 80 of the chip's 120) and 16 S-blocks of 4 cores make every core do two head groups in turn, which is
+the queue again with half the readers' rectangle; the queue keeps 8 cores multicasting, not 16. Stage times (E,
+from the piece's stage split: 8 x 64 rows 26.4 us, 1 x 64 22.5, nothing live 13.6, a second chunk on every S-block
++7.2): 16 x 64 about 33 us; 8 live of 16 as today's 8 x 64; 4 live of 16, each alone on its S-block, about 23 us;
+4 live as two pairs about 26 us.
+What is built (`SparseMlaConfig(users=16)`; the kernels' form under SM_ROWS, which the program builder defines only
+when users > groups: with the switch off the three kernel files are the committed text, checked):
+- MAX_USERS 16. The count row's copy for the compute kernel stays two 16-bit counts per word: 8 words of the
+  64-byte control page. The selection table is [17, 2048]; q and out have 16 x 8 pages.
+- A user's partial ends on S-block u % 8, so an S-block is the root of two users: the io kernel takes the final
+  partials in the order the compute kernel pushes them (first the users it does not merge for, then the merged
+  ones, users ascending) and writes each to its own out page; a user without rows gets the empty partial from a
+  buffer of its own (the compute kernel may be packing the other user's final at that moment); the status page
+  goes to both users' pages.
+- Receive slots only for the (user, step) pairs in which a merge partial is due on the S-block (at most 7 per 8
+  users instead of 24): with one slot per pair the attention cores' buffers are 1.70 MB at 16 rows, beyond L1; the
+  io kernel publishes, the sender addresses and the compute kernel consumes the due pairs in the same order (users
+  ascending, steps ascending; `sm::due_slot`). At 8 rows the same compaction would free 148 KB on every attention
+  core; it is not switched on there.
+- The layer form (LayerIo) is unchanged and asserts users == groups: it hands over one partial per attention core;
+  16 rows in the layer are the sub-passes of 19.1, not this.
+Tests: `tests/test_attend.py::test_attend_rows16` (all 16 live; 4 live each alone on its S-block; every way two
+rows meet on a root, with empty ones and 2,048-row ones; a mix), every user's partial against the torch partial of
+its rows; `tests/test_latency.py::test_rows16_latency`. Mock: compiled, within L1.
