@@ -33,6 +33,11 @@ from models.experimental.hy4_preview.tt.decoder_layer import streams_to_torch
 from models.experimental.hy4_preview.tt.model import HEAD_GROUP, WEIGHT_CACHE_ENV, Checkpoint, ModelConfig, WeightCache, build_head
 
 C = 6144
+# A queued job of this file runs only if the job queued before it passed (HY4_GUARD_FILE: that queue's output; a line
+# "DID NOT PASS" in it means a device job failed or timed out, after which nothing may open the board).
+_guard = os.environ.get("HY4_GUARD_FILE")
+if _guard and os.path.exists(_guard) and "DID NOT PASS" in open(_guard).read():
+    pytest.skip("the job queued before this one did not pass: no device work", allow_module_level=True)
 
 
 def build_ends(mesh_device, layers):

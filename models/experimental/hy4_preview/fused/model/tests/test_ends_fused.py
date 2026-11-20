@@ -749,13 +749,29 @@ def test_step(mesh_device):
             assert not status, f"a status is left after the replays: {status}"
         finally:
             ttnn.release_trace(mesh, trace_id)
+        # the same two steps without their HEADs: IN still writes each step's embedding (the ids of step 2 are the
+        # ones the last full replay left in T[1]), so the layers run on the data of the full trace (a MoE layer's
+        # time depends on the union of the rows' experts: the layers "alone" on whatever streams the last trace left
+        # are another workload)
+        def no_head(k):
+            ein.launch(T[k])
+            Stack.launch(layer_programs[k])
+
+        r = tracing.traced_ms(mesh, lambda: [no_head(0), no_head(1)])
+        no_head_ms = r["replay_ms"] / 2
+        status = st.status()
+        assert not status, f"words not at rest after the trace without HEAD: {status}"
         both = layer_programs[0] + layer_programs[1]
         r = tracing.traced_ms(mesh, lambda: Stack.launch(both))
         layers_ms = r["replay_ms"] / 2
         best = min(rounds)
         logger.info(
+            f"HY4_MK11 {label} LATENCY per step on the step's own data: IN + layers + HEAD {best:.3f} ms; IN + layers (no HEAD) {no_head_ms:.3f} ms: "
+            f"HEAD costs {1e3 * (best - no_head_ms):.0f} us inside the step"
+        )
+        logger.info(
             f"HY4_MK11 {label} LATENCY per step, 8 rows, two steps per trace, 20 replays back to back: WITH the fused ends {best:.3f} ms "
-            f"(rounds {[round(v, 3) for v in rounds]}) = {8e3 / best:.1f} tokens/s; the layers alone (P1 of layer 0 with its post-mix, no POST) "
+            f"(rounds {[round(v, 3) for v in rounds]}) = {8e3 / best:.1f} tokens/s; the layers alone on the streams the last trace left (another workload: no embedding between steps) "
             f"{layers_ms:.3f} ms = {8e3 / layers_ms:.1f} tokens/s; the ends {1e3 * (best - layers_ms):.0f} us per step"
         )
         status = st.status()
