@@ -265,6 +265,10 @@ list of code paths never run on the board before every multi-chip rung)
    chip's partial and F against the golden. Then pair_col (column stage), pair_row (row stage), 32 chips.
 4. P1 + P2 under one trace on 32 chips, random weights then checkpoint layers 0 to 5 with rows from a prefill.
 5. The latent append on the owner chips (the finishing kernel), stored row bit-equal to the prefill stack's pack.
+   The pack's rounding is a parameter of the append (lead, 2026-11-20, after section 12a): "truncate" reproduces
+   the prefill pack bit for bit (the bit-equality test against the prefill writer uses it), "nearest" is the other
+   mode; format, scales and readers are the same. Both are built, the half's accuracy with decode-written rows is
+   reported for each, and the default is decided when the prefill writer's owner has answered.
 6. Latency by stage; then the full-indexer layer (scan, X2 hub form, cut) inside P2.
 Until rung 5 the new token's row is appended by the host before the step.
 
@@ -395,7 +399,7 @@ row gain 0.9998 / 0.9998 / 1.0000 / 0.9987 / 0.9965 / 0.9999), so the numbers be
 
 **Answer: the packer's truncation, through the VALUES.** Every stored latent value is the exact one with its
 magnitude cut down to 3 mantissa bits: mean of (|stored| - |exact|) / |exact| is -4.1 % on every layer (rms 4.9 %,
-97 % of the elements are smaller in magnitude, none is larger by more than 0.35 %, which is the BF16 input). ctx is
+3 % of the elements are larger in magnitude, by at most 0.35 %, which is the BF16 input's rounding). ctx is
 a convex combination of exactly these 512 values per row (the RoPE part is not a value), so it is 4.1 % short
 whatever the weights are. A pack that rounds to nearest has mean -0.1 %, rms 2.7 %, and a ctx gain of 0.998 to
 0.999. The row comparison did not show it because the 512 FP8 values hold 0.1 to 8.5 % of a row's energy and the 64
@@ -527,3 +531,53 @@ kernel, with or without a fabric connection.
 4. Parse-only before real sends for every new sender table stays (rung 0); it is what kept this hang free of open
    fabric connections.
 
+## 15. E, first form: the selection made on the chips between P1 and P2 (plan and mock, 2026-11-20)
+What runs, per step and under one trace: **P1 | Scan | TopkMergeHub (rounds of 6, 5, 5 bits) | Cut | P2**, five
+programs, each as its piece built and ran it on the board; nothing in a kernel changes. The hand-overs between them
+are tensors: the scan's survivor (DRAM) is the merge's input (`survivors=scan.out`), the merge's cut words (DRAM)
+are the cut's (`cuts=cut.cuts`), the cut's table (DRAM) is P2's selection (`set_cache(sel=cut.table)`). P1 is the
+shared-layer P1: the index query is the host's in this form (`Scan.set_query`); the index-query path (pre units of
+the index projections, their Xa tiles, the scan's input assembly) belongs to the fused form below.
+`tests/test_full.py`: 8 users at the AgentX contexts, stripes of 32,768 rows per chip and user (1,408 to 16,768
+visible), index keys different on every chip, a slab of 32,768 cached rows per user and chip (1,024 distinct rows,
+repeated, so the host knows every stored row from a read-back of 1,024). Checked: every chip's table against the
+host's cut of the chips' own survivors at the global top-2048 by (score, chip, rank): exact ids and counts, 2,048
+per user in all; two chips' survivors against exact scores; then P2's checks (test_p2.py check_p2) with the rows
+each chip selected and the queries as they landed.
+
+L1 (mock, log mk8a_full_mock; 1,427,520 B per core): the persistent tensors of the three pieces together take
+561,408 B on every core (the layer's 411,904, the merge site's landing 83,968, the rest the scan's).
+| program | largest CB set, core | with the tensors |
+|---|---|---|
+| P1 | 263,808 B, (0, 0) | 825,216 |
+| scan | 219,264 B, (0, 0) | 780,672 |
+| merge | 8,480 B, (2, 0) | 569,888 |
+| cut | 16,448 B, the users' root scan cores | 577,856 |
+| P2 | 729,792 B, (1, 0) | 1,291,200 |
+
+Wait graph. A chip runs the five programs in order (one command queue per chip); a program is complete on a chip
+before the next starts there, and everything a later program reads from an earlier one (survivor, cut words,
+table, the layer's words and landings) is written and drained before the writer's program ends. Chips do not
+advance together: a chip in program k + 1 can wait for a chip still in program k. The cross-chip waits are the
+same as in the pieces: P1 (X1, Xa, X3), the merge (per round: the hub core waits for its 8 user cores, then for the
+site's 32 landings; bounded), P2 (X4, X5; bounded). The skew they must cover is the difference of the chips' scan
+and cut times (the visible rows differ by at most 128 between chips), far inside the limits (30,000,000 polls).
+Inside a chip the scan and the cut wait on program semaphores of their own (the scan's tree of survivors: credit
+and data, a fixed tree per user; the cut: one count per user to user 0's core): unbounded, same chip, no cycle,
+and run on the board as they are.
+
+Rungs (each first on the mock; first board run alone, -x, 15 s; a note to the lead before each):
+1. solo: chip (0, 0) alone. P1, scan, cut with "keep your own 2,048", P2; no merge (it has no partner; the hub
+   form ran on 2, 4, 8 and 32 chips with host-written survivors). Two checked steps, then the step as one trace,
+   replayed, and the checks again.
+2. pair: (0, 0), (0, 1): the same with the merge between two chips (the pair the hub form was first run on).
+3. galaxy: 32 chips; one step checked before anything else.
+4. latency: the whole half 8 per trace and as a trace of its own; scan, merge, cut each alone.
+Expected (E, from the pieces at these contexts): P1 + P2 274 us, scan 56 to 60 (one chip, mk4_agentx), merge 52 to
+59 (mk6_hub_ladder), cut about 45 as a program of its own: about 430 us for the half, 706 with the MLP half; with
+21 full-indexer layers of 78 that is an average layer of 592 us = 173 tokens/s for 8 rows.
+
+The fused form (after this one is measured; each step with its own rungs and notes): the cut's work inside the
+merge's user cores (they hold the survivor: no second DRAM read, no program launch), the scan and the merge as
+kernels of P2 started by P1's index-query landing instead of the host's query, and the selection kept on the chip
+for the shared layers that follow.

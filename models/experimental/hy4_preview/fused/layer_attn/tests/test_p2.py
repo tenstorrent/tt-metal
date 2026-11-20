@@ -72,13 +72,9 @@ class Case2:
         self.a = a = A.AttnLayer(mesh_device, chips=chips, fidelity=FID, **kw)
         a.set_site([site_params(1)], 0, hy4_tensors(["model.layers.1.input_layernorm.weight"])[0])
         a.set_weights(self.lw)
-        self.cfg = cfg = SL.SparseMlaConfig(rows_per_slot=1024, num_layers=1)
-        latent, rope = hs.random_latents(cfg.users, cfg.rows_per_slot, cfg, seed=3)
-        packed = hs.pack_rows(mesh_device, latent[:, None], rope[:, None])
-        self.kv = ttnn.to_memory_config(packed, hs.kv_memory_config(mesh_device, cfg))
-        ttnn.deallocate(packed)
-        self.lists = [hs.spread_ids(cfg, n, seed=20 + u) for u, n in enumerate(counts)]
-        self.sel = hs.make_selection(mesh_device, cfg, self.lists)
+        self.rows = None
+        self.make_storage(counts)
+        cfg = self.cfg
         g = torch.Generator().manual_seed(7 + seed)
         self.q_lat = torch.randn(cfg.heads, cfg.users, cfg.width, generator=g).to(torch.bfloat16).float()
         self.sink = torch.randn(cfg.heads, generator=g)
@@ -87,7 +83,6 @@ class Case2:
         }
         a.set_cache(cfg, self.kv, self.sel, 0, keep_out=keep_out)
         a.set_sink(self.sink)
-        self.rows = None
         self._shares = {}
         self.v_col, self.v_row = {}, {}
         if self.virtual is not None:  # the virtual partners' partials of this chip's head group (group 0)
@@ -101,6 +96,31 @@ class Case2:
                         o, m, sm_ = SL.partial(self.q_lat[:8, u], rows, cfg)
                         users.append((bf(o), bf(m), bf(sm_)))
                     table[index] = users
+
+    def make_storage(self, counts):
+        """Sets cfg, kv (the packed rows, the same on every chip), lists (every user's rows, the same on every
+        chip) and sel (the selection table)."""
+        self.cfg = cfg = SL.SparseMlaConfig(rows_per_slot=1024, num_layers=1)
+        latent, rope = hs.random_latents(cfg.users, cfg.rows_per_slot, cfg, seed=3)
+        packed = hs.pack_rows(self.mesh, latent[:, None], rope[:, None])
+        self.kv = ttnn.to_memory_config(packed, hs.kv_memory_config(self.mesh, cfg))
+        ttnn.deallocate(packed)
+        self.lists = [hs.spread_ids(cfg, n, seed=20 + u) for u, n in enumerate(counts)]
+        self.sel = hs.make_selection(self.mesh, cfg, self.lists)
+
+    # what check_p2 compares against (a case whose selection or queries are made on the chips overrides these)
+    def selected(self, coord, user):
+        """(ids, rows [n, 576]): the rows chip ``coord`` reads for ``user``, in the table's order."""
+        ids = self.lists[user]
+        return ids, self.stored_rows()[self.cfg.slot(user, 0)][ids]
+
+    def queries(self, coord, image):
+        """[64 heads, 8 users, 576]: the absorbed queries chip ``coord`` attends with."""
+        return self.q_lat
+
+    def gate(self, coord, image):
+        """[8, 512]: the chip's gate as its pre hub holds it."""
+        return self.gates[coord]
 
     def stored_rows(self):
         """The storage's logical rows [slots, R, 576] as chip 0 holds them (every chip holds the same)."""
@@ -165,7 +185,6 @@ def check_p2(case, stage, label):
         a.reset_words()
     if status:
         failed.append(f"words not at rest: {status}")
-    rows = case.stored_rows()
     images = {c: a.read_arena(c) for c in topo.chips}
     got = {c: a.read_p2(c, images[c]) for c in topo.chips}
     worst_o, worst_ms = 1.0, 0.0
@@ -178,8 +197,10 @@ def check_p2(case, stage, label):
             failed.append(f"chip {coord}: sparse_mla wait flags {st[:, :, 1].tolist()}")
         if not (torch.equal(o, v["o"]) and torch.equal(m, v["max"]) and torch.equal(s, v["sum"])):
             failed.append(f"chip {coord}: the partials at the fixed address differ from the out tensor")
-        for u, ids in enumerate(case.lists):
-            ro, rm, rs = SL.partial(case.q_lat[:, u], rows[cfg.slot(u, 0)][ids], cfg)
+        q_lat = case.queries(coord, images[coord])
+        for u in range(cfg.users):
+            ids, rows = case.selected(coord, u)
+            ro, rm, rs = SL.partial(q_lat[:, u], rows, cfg)
             if ids.numel() == 0:
                 if not (torch.equal(v["o"][u], torch.zeros_like(v["o"][u])) and float(v["sum"][u].abs().max()) == 0):
                     failed.append(f"chip {coord} user {u}: the empty partial is not empty")
@@ -231,7 +252,7 @@ def check_p2(case, stage, label):
             worst["ctx"] = min(worst["ctx"], p)
             if p < 0.999:
                 failed.append(f"chip {coord} user {u}: ctx pcc {p:.5f} over {len(parts)} peers")
-        if not torch.equal(v["gate"], case.gates[coord]):
+        if not torch.equal(v["gate"], case.gate(coord, images[coord])):
             failed.append(f"chip {coord}: the gate in the post hub differs from the pre hub's")
         want, _ = L.post_golden(v["ctx"], v["gate"], case.share(topo.chip(coord)))
         p = pcc(want, v["out"])

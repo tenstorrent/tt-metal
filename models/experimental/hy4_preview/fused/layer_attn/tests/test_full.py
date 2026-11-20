@@ -1,0 +1,310 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The attention half of a FULL-indexer layer on the 8x4 mesh, first form: the selection made on the chips by the
+pieces' own programs, unchanged, between P1 and P2 of fused/layer_attn/program.py:
+
+    P1                     as on a shared layer (the index query of the scan comes from the host in this form)
+    scan                   fused/indexer_scan Scan: every chip scores its stripe of each user's index keys and keeps
+                           its top-2048 per user (the survivor, in DRAM)
+    X2                     fused/merges TopkMergeHub: counts at thresholds over the fabric, 3 rounds; every chip
+                           learns how many of its own entries are in the user's global top-2048 (the cut word)
+    cut                    fused/indexer_scan Cut: the chip's winners as the selection table of fused/sparse_mla
+    P2                     reads its rows by that table
+
+    HY4_MOCK=1 run_in_ktree.sh mk8a_full_mock <this file> -k mock
+    TT_METAL_OPERATION_TIMEOUT_SECONDS=15 run_in_ktree.sh mk8a_full_solo <this file> -x -k "rung and solo"
+    ... -k "rung and pair", -k "rung and galaxy" (each after a note to the lead), -k latency
+
+8 users at the AgentX contexts (45609 ... 535958 positions; stripes of 32,768 rows per chip and user, 1,408 to
+16,768 visible), random index keys (different on every chip), random index queries and head weights from the host,
+random cached rows (1024 distinct rows per user, repeated over the stripe).
+Checked (lines start with HY4_MK8A):
+  selection  every chip's table (counts and stripe rows, in order) against the table built on the host from the
+             chips' own survivors and the global top-2048 by (score, chip, rank) (fused/merges golden): EXACT ids;
+             the counts of a user sum to 2048; on two chips the survivor's rows against the host's exact scores
+  attention  P2's checks on that selection (partials against the torch partial of the selected rows, ctx against the
+             merge of the device partials, post, F bit-equal to the two-stage sum), words at rest
+latency: the five programs as ONE trace, and the scan, the merge and the cut each alone.
+"""
+
+import os
+
+import pytest
+import torch
+from loguru import logger
+
+import ttnn
+from models.experimental.hy4_preview.fused.collective import collective as cl
+from models.experimental.hy4_preview.fused.common import tracing
+from models.experimental.hy4_preview.fused.indexer_scan import indexer_scan as isc
+from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheGeometry, reconstruct_scaled_fp8_kv_cache
+from models.experimental.hy4_preview.fused.layer_attn import program as A
+from models.experimental.hy4_preview.fused.projections import layout as L
+from models.experimental.hy4_preview.fused.layer_attn.tests.test_p1 import galaxy, golden_layer
+from models.experimental.hy4_preview.fused.layer_attn.tests.test_p2 import Case2, check_p2, stage_times
+from models.experimental.hy4_preview.fused.merges import topk_merge as tm
+from models.experimental.hy4_preview.fused.projections import program as P
+from models.experimental.hy4_preview.fused.projections.tests.harness import tables
+from models.experimental.hy4_preview.fused.sparse_mla import layout as SL
+from models.experimental.hy4_preview.fused.sparse_mla.tests import harness as hs
+
+CONTEXTS = [45609, 71284, 92682, 115666, 144011, 175480, 215110, 535958]  # /mnt/data/zni/hy4/AGENTX_SHAPE.md
+ROWS = 32768  # stripe rows per chip and user: a cache of one million positions
+SMALL = 1024  # distinct cached rows per user (stripe row r holds row r % SMALL)
+CHIPS = 32
+BITS = (6, 5, 5)  # the merge's rounds: 3 of 65 counts (84 KB of landing; (8, 8) takes 285 KB of L1 on every core)
+WEIGHT_SCALE = 0.1
+# one chip (it keeps its own top-2048: no merge); the pair the merge's hub form was first run on; all 32
+RUNGS = {"solo": [(0, 0)], "pair": [(0, 0), (0, 1)], "galaxy": None}
+
+
+class FullCase(Case2):
+    """Case2 (P2's inputs; here P1 runs too) with a selection the chips make themselves."""
+
+    def __init__(self, mesh_device, chips=None, timing=False, keep_out=True):
+        self.scan_coords = [(r, c) for r in range(8) for c in range(4)] if chips is None else list(chips)
+        super().__init__(mesh_device, chips=chips, timing=timing, keep_out=keep_out, counts=None)
+        a = self.a
+        hf = golden_layer(1)
+        a.set_streams(hf["streams_in"][slice(0, 8)].float())
+        _, _, cos, sin = tables()
+        a.set_rope(cos, sin)
+        ttnn.synchronize_device(mesh_device)
+
+    def make_storage(self, counts):
+        """The cached rows (a stripe of ROWS rows per user on every chip: SMALL distinct rows, repeated, so that
+        the host knows every stored row from a read-back of SMALL of them), the index keys (every chip its own),
+        the scan, the merge and the cut; the selection table is the cut's."""
+        mesh = self.mesh
+        self.cfg = cfg = SL.SparseMlaConfig(rows_per_slot=ROWS, num_layers=1)
+        latent, rope = hs.random_latents(cfg.users, SMALL, cfg, seed=3)
+        small = hs.pack_rows(mesh, latent[:, None], rope[:, None])
+        physical = ttnn.to_torch(small, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0))[: cfg.users]
+        ttnn.deallocate(small)
+        geometry = MlaKvCacheGeometry(latent_dim=cfg.latent, rope_dim=cfg.rope)
+        self.small_rows = reconstruct_scaled_fp8_kv_cache(physical, geometry)[:, 0].float()  # [users, SMALL, 576]
+        times = ROWS // SMALL
+        packed = hs.pack_rows(mesh, latent.to(torch.bfloat16).repeat(1, times, 1)[:, None], rope.to(torch.bfloat16).repeat(1, times, 1)[:, None])
+        self.kv = ttnn.to_memory_config(packed, hs.kv_memory_config(mesh, cfg))
+        ttnn.deallocate(packed)
+
+        g = torch.Generator().manual_seed(21)
+        visible = max(isc.visible_rows(c, 0, CHIPS, 128, ROWS) for c in CONTEXTS)
+        base = torch.zeros(cfg.users, ROWS, isc.KEY_DIM)
+        base[:, :visible] = torch.randn(cfg.users, visible, isc.KEY_DIM, generator=g).bfloat16().float()
+        # every chip its own keys from one draw: the rows shifted by a chip-dependent number within the visible
+        # part and the 128 key dimensions given a chip-dependent sign each (a row's score differs on every chip)
+        signs = (torch.randint(0, 2, (CHIPS, isc.KEY_DIM), generator=g) * 2 - 1).float()
+        shards = []
+        for chip in range(CHIPS):
+            keys = base.clone()
+            keys[:, :visible] = torch.roll(base[:, :visible], shifts=37 * chip, dims=1) * signs[chip]
+            shards.append(ttnn.from_torch(keys.reshape(cfg.users, 1, ROWS, isc.KEY_DIM), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT))
+        self.keys = ttnn.to_device(ttnn.from_host_shards(shards, mesh.shape), mesh, memory_config=isc.key_memory_config(mesh))
+        self.q = torch.randn(cfg.users, isc.HEADS, isc.KEY_DIM, generator=g).bfloat16().float()
+        self.w = torch.randn(cfg.users, isc.HEADS, generator=g) * WEIGHT_SCALE
+        self.scan_cfg = isc.ScanConfig(users=cfg.users, stripe_rows=ROWS, num_chips=CHIPS, chip_block=128, mode="tree")
+        self.scan = isc.Scan(mesh, self.scan_cfg, self.keys, list(range(cfg.users)), coords=self.scan_coords)
+        self.qt, self.s = isc.device_query(self.q, self.w)
+        self.scan.set_query(self.qt, self.s)
+        self.scan.set_contexts(CONTEXTS)
+        self.cut = isc.Cut(self.scan)
+        self.hub = None
+        if len(self.scan_coords) > 1:
+            self.hub = tm.TopkMergeHub(mesh, coords=self.scan_coords, users=cfg.users, bits=BITS, survivors=self.scan.out, cuts=self.cut.cuts)
+        else:  # one chip: it keeps its own top-2048
+            self.cut.set_cuts([isc.cut_by_count(isc.TOPK)] * cfg.users)
+        self.sel = self.cut.table
+        self.lists_of = {}
+
+    def selected(self, coord, user):
+        ids = self.lists_of[coord][user]
+        return ids, self.small_rows[user][ids % SMALL]
+
+    def queries(self, coord, image):
+        """The absorbed queries as they landed on the chip's 8 landing cores (P1's X3): [64, 8 users, 576]. A head
+        whose chip does not take part reads as whatever the landing holds, and P2 attends with exactly that."""
+        a = self.a
+        n = 4 * L.HEADS_PER_CHIP * P.LAT_TILES
+        groups = []
+        for core in A.MERGE:
+            raw = A.bytes_bf16(a.arena_bytes(image, core, A.A_M_QUERY, n * A.ROW_TILE), (n, A.ROW_TILE // 2))
+            groups.append(L.from_row_tiles(raw).reshape(L.ROWS, 8, L.LATENT).permute(1, 0, 2))
+        return torch.cat(groups)
+
+    def gate(self, coord, image):
+        return self.a.read_p1(coord, image)["gate"]
+
+    def select(self):
+        self.scan()
+        if self.hub is not None:
+            self.hub()
+        self.cut()
+
+    def step(self):
+        self.a.run_p1()
+        self.select()
+        self.a.run_p2()
+
+    def compile(self):
+        self.a.run_p1()
+        self.scan.compile()
+        if self.hub is not None:
+            self.hub.compile()
+        self.cut.compile()
+        self.a.run_p2()
+
+    def device_index(self, coord):
+        return coord[0] * 4 + coord[1]
+
+    def read_selection(self):
+        """Every chip's survivors and table; sets self.lists_of[coord] for check_p2. Returns the failures."""
+        failed = []
+        cfg = self.cfg
+        chips = self.scan_coords
+        survivors = {c: self.scan.read(self.device_index(c)) for c in chips}
+        words = torch.stack([survivors[c]["word"] for c in chips])  # [chips, users, 2048]
+        gold = tm.golden(words, isc.TOPK) if len(chips) > 1 else {"keep": torch.stack([survivors[c]["valid"].sum(-1) for c in chips])}
+        self.lists_of, wrong, total = {}, 0, torch.zeros(cfg.users, dtype=torch.int64)
+        for i, c in enumerate(chips):
+            counts, rows = self.cut.read(self.device_index(c))
+            self.lists_of[c] = [rows[u, : int(counts[u])] for u in range(cfg.users)]
+            total += counts
+            for u in range(cfg.users):
+                keep = int(gold["keep"][i, u])
+                want = survivors[c]["row"][u, :keep]
+                if int(counts[u]) != keep or not torch.equal(rows[u, :keep], want):
+                    wrong += 1
+        want_total = [min(isc.TOPK, sum(int(survivors[c]["valid"][u].sum()) for c in chips)) for u in range(cfg.users)]
+        per = [int(len(self.lists_of[c][u])) for c in chips for u in range(cfg.users)]
+        logger.info(
+            f"HY4_MK8A full selection: {len(chips)} chips x {cfg.users} users, tables differing from the host's "
+            f"(the chips' survivors cut at the global top-{isc.TOPK} by score, chip, rank): {wrong}; picks per user "
+            f"{total.tolist()} (wanted {want_total}); rows per chip and user {min(per)} to {max(per)}"
+        )
+        if wrong:
+            failed.append(f"{wrong} selection tables differ from the host's")
+        if total.tolist() != want_total:
+            failed.append(f"picks per user {total.tolist()}, wanted {want_total}")
+        # two chips' survivors against exact arithmetic on the device's operands: every kept row is visible and
+        # scores at least the chip's 2048th best exact score, up to the scores' BF16 step
+        held = None
+        for c in chips[:1] + chips[len(chips) // 2 : len(chips) // 2 + 1]:
+            d = self.device_index(c)
+            if held is None:
+                held = {}
+            keys = ttnn.to_torch(ttnn.get_device_tensors(self.keys)[d]).float()[:, 0]
+            for u in (0, cfg.users - 1):
+                vis = isc.visible_rows(CONTEXTS[u], d, CHIPS, 128, ROWS)
+                exact = isc.golden_scores(self.qt[u], self.s[u], keys[u, :vis])
+                sv = survivors[c]
+                rows = sv["row"][u][sv["valid"][u]]
+                if rows.numel() != min(isc.TOPK, vis) or (rows.numel() and int(rows.max()) >= vis):
+                    failed.append(f"chip {c} user {u}: {rows.numel()} survivors of {vis} visible rows")
+                    continue
+                kth = exact.topk(min(isc.TOPK, vis)).values[-1]
+                worst = float((kth - exact[rows]).max())
+                step = float(exact.abs().max()) / 128
+                logger.info(
+                    f"HY4_MK8A full scan chip {c} user {u}: {vis} visible rows, {rows.numel()} survivors, the worst "
+                    f"survivor {worst:.3e} below the exact {min(isc.TOPK, vis)}th score (a BF16 step of the scores {step:.3e})"
+                )
+                if worst > 2 * step:
+                    failed.append(f"chip {c} user {u}: a survivor scores {worst:.3e} below the exact cut")
+        return failed
+
+
+def run_and_check(case, label, step=True):
+    if step:
+        case.step()
+    if A.is_mock():
+        return
+    ttnn.synchronize_device(case.mesh)
+    failed = case.read_selection()
+    assert not failed, f"{label}: " + "; ".join(failed[:8])
+    check_p2(case, "all", label)
+
+
+def cb_peak(desc):
+    """(bytes, core, semaphores): the largest sum of a program's own circular buffers on one core."""
+    per_core = {}
+    for cb in desc.cbs:
+        backed = cb.has_buffer() if callable(cb.has_buffer) else cb.has_buffer
+        if backed:
+            continue
+        for c in ttnn.corerange_to_cores(cb.core_ranges):
+            per_core[(c.x, c.y)] = per_core.get((c.x, c.y), 0) + cb.total_size
+    worst = max(per_core, key=per_core.get)
+    return per_core[worst], worst, len(desc.semaphores)
+
+
+@galaxy
+def test_mock(mesh_device):
+    if not A.is_mock():
+        pytest.skip("the mock's compile and size check")
+    case = FullCase(mesh_device)
+    a = case.a
+    case.compile()
+    total = ttnn.get_memory_view(mesh_device, ttnn.BufferType.L1).total_bytes_per_bank
+    held = a.l1_bytes()
+    logger.info(f"HY4_MK8A full mock: L1 address space taken by persistent tensors {held} B per core (the layer's, the scan's and the merge site's)")
+    coord = (0, 1)
+    empty = lambda: ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[])
+    scan = case.scan.append_to(empty(), coord)
+    hub = empty()
+    frag = cl.Fragment(mesh_device, coord, hub, case.hub.sender_core, [case.hub.hub_core], case.hub.wait_limit)
+    case.hub.append_to(hub, frag, coord)
+    frag.finish()
+    p1, _ = a._p1_chip(coord, False)
+    p2, _ = a._p2_chip(coord, "all")
+    for name, desc in (("P1", p1), ("scan", scan), ("merge", hub), ("P2", p2)):
+        size, core, sems = cb_peak(desc)
+        logger.info(
+            f"HY4_MK8A full mock L1 {name}: {len(desc.kernels)} kernels, {len(desc.cbs)} CBs, {sems} program semaphores; "
+            f"largest CB set {size} B on core {core}; with the tensors {size + held} of {total} B"
+        )
+        assert size + held <= total, f"{name} does not fit beside the persistent tensors"
+    logger.info("HY4_MK8A full mock: the five programs compiled (the cut: 16,448 B of CBs on the users' root scan cores)")
+
+
+@galaxy
+@pytest.mark.parametrize("rung", list(RUNGS))
+def test_rung(mesh_device, rung):
+    case = FullCase(mesh_device, chips=RUNGS[rung])
+    if A.is_mock():
+        case.compile()
+        return
+    run_and_check(case, f"full {rung}")
+    run_and_check(case, f"full {rung} step 2")
+    # the five programs (four on one chip) as ONE trace, replayed; then the same checks on what the last replay left
+    r = tracing.traced_ms(mesh_device, case.step, repeats=5, rounds=2, calls=1)
+    run_and_check(case, f"full {rung} after the replays of the step as one trace", step=False)
+    logger.info(f"HY4_MK8A full {rung}: the step as a trace of its own {r['replay_ms'] * 1e3:.1f} us per replay")
+
+
+@galaxy
+def test_latency(mesh_device):
+    case = FullCase(mesh_device, keep_out=False)
+    if A.is_mock():
+        case.compile()
+        return
+    a = case.a
+    case.step()
+    ttnn.synchronize_device(mesh_device)
+    assert not a.status(), f"words not at rest: {a.status()}"
+    out = {}
+    for name, fn in (("whole half (P1, scan, merge, cut, P2)", case.step), ("scan", case.scan), ("merge", case.hub), ("cut", case.cut)):
+        for calls in (1, 8):
+            r = tracing.traced_ms(mesh_device, fn, calls=calls)
+            out[(name, calls)] = r["replay_ms"] * 1e3
+        logger.info(
+            f"HY4_MK8A full latency {name}: {out[(name, 8)]:.1f} us per call with 8 per trace, {out[(name, 1)]:.1f} as a "
+            f"trace of its own"
+        )
+    whole = out[("whole half (P1, scan, merge, cut, P2)", 8)]
+    logger.info(
+        f"HY4_MK8A full latency: the attention half of a full-indexer layer, 8 rows at the AgentX contexts: {whole:.1f} us "
+        f"per step = {8 / (78 * whole * 1e-6):.0f} tokens/s for 8 rows if all 78 layers were this half alone; words after "
+        f"the traces: {a.status() or 'at rest'}"
+    )
