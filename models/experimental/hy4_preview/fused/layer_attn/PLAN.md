@@ -720,3 +720,18 @@ The fused form (after this one is measured; each step with its own rungs and not
 merge's user cores (they hold the survivor: no second DRAM read, no program launch), the scan and the merge as
 kernels of P2 started by P1's index-query landing instead of the host's query, and the selection kept on the chip
 for the shared layers that follow.
+
+## 16. For the 78-layer step (fused/model/PLAN.md section 11, items 2 and 9; mock 2026-11-20, board proof pending)
+- `AttnLayer(sink_args=True)`: the sink peer is no L1 tensor per layer but 8 runtime arguments of the merge cores'
+  data-movement kernel (the max values of the chip's head group as BF16 bits, arguments 20 to 27 of
+  attn_merge_dm.cpp); the kernel builds the peer (max, sum = 1, O = 0) in a program buffer of 17 tiles at its start,
+  while the attention cores still work, and pushes it; the compute kernel is unchanged. Per layer in L1: 8,704 B
+  less on every core (mock: 1,132,992 instead of 1,141,696 B on P2's worst core). The default is still the tensor
+  form (the kernel's old path under `#ifndef HY4A_SINK_ARGS`), until the argument form has run on the board.
+- `AttnLayer.layer_set()` returns the current layer's set as an object (`LayerSet`: pre / query / post groups, sink
+  tensor and peer, gamma, site table and index, cache slot, and the descriptors built for it); `p1(post, layer=)`,
+  `p2(stage, layer=)`, `run_p1`, `run_p2` take one and bind it for the build, so nothing has to be assigned from
+  outside. `set_weights(lw, free=False)` leaves the groups set before allocated (a set owns them),
+  `set_sink(sink, new=True)` gives the tensor form a tensor of its own, `release_set(layer)` frees a set.
+  Every method keeps its old call form. `tests/test_p2.py::test_sets` runs two sets (other weights, another sink)
+  on one AttnLayer in the order A, B, A, each against its own golden, in both sink forms.

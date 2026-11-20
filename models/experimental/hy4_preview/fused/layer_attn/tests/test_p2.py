@@ -58,6 +58,7 @@ RUNGS = {
 COUNTS = [64, 37, 128, 1, 200, 64, 0, 90]  # selected rows per user on a chip: one, two and no chunk
 FID = os.environ.get("HY4_ATTN_FIDELITY", "recommended")
 MERGE_FP32 = os.environ.get("HY4_ATTN_MERGE_FP32")  # "1" / "0": X4's merge kernel with a Float32 / 16-bit DEST
+SINK_ARGS = os.environ.get("HY4_ATTN_SINK_ARGS")  # "1": the sink peer as runtime arguments of the merge cores
 
 
 class Case2:
@@ -69,6 +70,8 @@ class Case2:
         keep_out = kw.pop("keep_out", True)  # the attention cores also write their partials to the out tensor
         if MERGE_FP32 is not None:
             kw["merge_fp32"] = MERGE_FP32 == "1"
+        if SINK_ARGS is not None:
+            kw.setdefault("sink_args", SINK_ARGS == "1")
         self.a = a = A.AttnLayer(mesh_device, chips=chips, fidelity=FID, **kw)
         a.set_site([site_params(1)], 0, hy4_tensors(["model.layers.1.input_layernorm.weight"])[0])
         a.set_weights(self.lw)
@@ -370,6 +373,38 @@ def test_rung(mesh_device, rung):
     a.run_p2(stage)
     ttnn.synchronize_device(mesh_device)
     check_p2(case, stage, f"p2 {rung} step 2")
+
+
+@galaxy
+@pytest.mark.parametrize("form", ["tensor", "args"])
+def test_sets(mesh_device, form):
+    """Two layers' sets on ONE AttnLayer (AttnLayer.layer_set; p2(layer=...)): other projection weights and another
+    sink, the same programs. One chip; each set's P2 against its own golden, in the order A, B, A. form: the sink
+    peer as an L1 tensor per set, or as runtime arguments of the merge cores (sink_args)."""
+    case = Case2(mesh_device, chips=[(0, 0)], sink_args=form == "args")
+    a = case.a
+    first = (a.layer_set(), case.lw, case.sink)
+    ref, _, _ = random_reference(1, False)
+    lw = L.layer_weights(ref.weights(), None)
+    sink = torch.randn(case.cfg.heads, generator=torch.Generator().manual_seed(99)) * 2.0
+    a.set_weights(lw, free=False)
+    a.set_sink(sink, new=True)
+    second = (a.layer_set(), lw, sink)
+    assert second[0].post is not first[0].post and (form == "args" or second[0].sink is not first[0].sink)
+    if A.is_mock():
+        for layer, _, _ in (first, second):
+            a.run_p2(layer=layer)
+            a.run_p1(post=True, layer=layer)
+        return
+    for name, (layer, weights, _) in (("A", first), ("B", second), ("A again", first)):
+        case.lw, case._shares = weights, {}
+        case.prefill()
+        ttnn.synchronize_device(mesh_device)
+        a.run_p2(layer=layer)
+        ttnn.synchronize_device(mesh_device)
+        with a._bound(layer):  # (the checks read the set's sink peer and weights through the layer's attributes)
+            check_p2(case, "all", f"p2 sets [{form}] {name}")
+    assert not torch.equal(first[0].sink_peer, second[0].sink_peer)
 
 
 @galaxy

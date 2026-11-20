@@ -15,6 +15,7 @@
 //   row       the column result (cb_send) goes to this chip's sender core (the row op's staging, slot u) and C_ROW
 //             is counted there; then the row partials are pulled as the bits of A_ROWMASK appear
 //   sink      one more peer (max = sink / scale, sum = 1, O = 0), a host-written tensor under cb_sink, merged last
+//             (HY4A_SINK_ARGS: built by this kernel in cb_sink from 8 runtime arguments, the heads' max values)
 //             with the division
 //   output    of the normalised result [8 heads, 512] the rows of the 2 heads this chip owns go into the post hub's
 //             x buffer ([8 users, 32] tiles per head: row u of each), 32 bytes at a time; then A_CTX is counted there
@@ -51,6 +52,7 @@ constexpr uint32_t PART_TILES = 1 + O_TILES;
 constexpr uint32_t PART_BYTES = PART_TILES * TINY;  // 8,704
 constexpr uint32_t PIECE = 32;         // one row of a face
 constexpr uint32_t MERGE_ARGS = 12;
+constexpr uint32_t SINK_ARGS = MERGE_ARGS + 8;  // HY4A_SINK_ARGS: the sink peer's max of the chip's 8 heads (BF16 bits)
 
 FORCE_INLINE uint64_t core_addr(uint32_t core, uint32_t address) {
     return get_noc_addr(core & 0xFFFF, core >> 16, address);
@@ -120,6 +122,22 @@ void kernel_main() {
     const uint32_t ctx = get_arg_val<uint32_t>(11);
 
     hy4l::stamp(0);
+#ifdef HY4A_SINK_ARGS
+    {
+        // The sink peer, built here from 8 runtime arguments while the attention cores still work: max = the head's
+        // sink / scale, sum = 1, O = 0. In an [8, 32] tile's memory the first 128 values are columns 0..15 of the 8
+        // rows: row h's columns 0 (max) and 1 (sum) are one 32-bit word, at word 8 h.
+        cb_reserve_back(cb_sink, PART_TILES);
+        volatile tt_l1_ptr uint32_t* peer = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_sink));
+        for (uint32_t i = 0; i < PART_BYTES / 4; ++i) {
+            peer[i] = 0;
+        }
+        for (uint32_t h = 0; h < 8; ++h) {
+            peer[8 * h] = (get_arg_val<uint32_t>(SINK_ARGS + h) & 0xFFFFu) | (0x3F80u << 16);
+        }
+        cb_push_back(cb_sink, PART_TILES);
+    }
+#endif
     // the chip's own partial of its head group: the first operand of the first merge
     if (hy4a::wait_word(hy4a::A_LOCAL, 1, hy4a::ST_LOCAL)) {
         hy4a::take_word(hy4a::A_LOCAL, 1);
@@ -134,8 +152,10 @@ void kernel_main() {
     noc_async_read_barrier();
     cb_push_back(local_ms, 1);
     cb_push_back(local_o, O_TILES);
-    cb_reserve_back(cb_sink, PART_TILES);
+#ifndef HY4A_SINK_ARGS
+    cb_reserve_back(cb_sink, PART_TILES);  // (a host-written tensor lies under the buffer)
     cb_push_back(cb_sink, PART_TILES);
+#endif
     hy4l::stamp(1);
 
     if constexpr (n_col > 0) {

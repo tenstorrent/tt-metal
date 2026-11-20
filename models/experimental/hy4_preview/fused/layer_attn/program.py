@@ -47,6 +47,8 @@ schedule that takes the operands whole) on BFP8 weights (layout.stored); the lan
 
 from __future__ import annotations
 
+import contextlib
+
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -212,6 +214,20 @@ def cb_audit(desc):
     return rows
 
 
+class LayerSet:
+    """What ONE layer adds to an AttnLayer (AttnLayer.layer_set()): its three projection groups, its sink (the peer
+    values; with the tensor form also the tensor), its norm weight, its site index and its slot in the KV storage,
+    and the descriptors built for them. ``p1(layer=...)`` / ``p2(layer=...)`` build and run with a set without the
+    caller touching the AttnLayer's attributes."""
+
+    FIELDS = ("pre", "query", "post", "sink", "sink_peer", "gamma", "table", "site_index", "cache_layer")
+
+    def __init__(self, **kw):
+        assert set(kw) == set(self.FIELDS), sorted(set(kw) ^ set(self.FIELDS))
+        self.__dict__.update(kw)
+        self.programs = {}
+
+
 class AttnLayer:
     """The programs and their persistent state. ``chips``: the chips that take part (default all 32; fewer only
     for bring-up: what the absent chips would have sent is then written into the landings by the host)."""
@@ -231,6 +247,7 @@ class AttnLayer:
         virtual=None,
         watch_x3=False,
         merge_fp32=True,
+        sink_args=False,
     ):
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
@@ -242,6 +259,9 @@ class AttnLayer:
         # merge_fp32: X4's merge kernel with a Float32 DEST (kernels/attn_merge_compute.cpp says why; the default:
         # ctx then drifts -0.05 % per merge against a float64 merge of the same partials instead of +0.19 %)
         self.merge_fp32 = merge_fp32
+        # sink_args: the sink peer reaches the merge cores as 8 runtime arguments of attn_merge_dm.cpp (the chip's
+        # head group's max values; the kernel builds the peer in a program buffer) instead of an L1 tensor per layer
+        self.sink_args = sink_args
         self.feeds = {}  # (program, coord) -> [(compute kernel, buffer, tiles it waits for, tiles pushed in every outcome)]
         # virtual: (mesh rows, mesh columns) of partners that do not take part, for ONE chip without a fabric
         # connection: P2 then runs its whole X4 as if they did. Their partials are written into the landings by the
@@ -292,7 +312,10 @@ class AttnLayer:
         self.pre = self.query = self.post = None
         self.sm = self.kv = self.sel = self.q = self.out = None
         self.keep_out = False
-        self.sink = tp.core_buffer(mesh_device, MERGE, PART)  # the sink peer, [max / sum tile | O = 0], per merge core
+        # the sink peer, [max / sum tile | O = 0], per merge core (not with sink_args)
+        self.sink = None if sink_args else tp.core_buffer(mesh_device, MERGE, PART)
+        self.sink_peer = None
+        self.cache_layer = 0
         self._check_cores()
         self._programs = {}
         self._shadow = None
@@ -361,13 +384,14 @@ class AttnLayer:
     def chip_share(self, lw, chip):
         return self._share(L.chip_weights(lw, chip))
 
-    def set_weights(self, lw: L.LayerWeights):
+    def set_weights(self, lw: L.LayerWeights, free=True):
         """The layer's projections (layout.layer_weights WITHOUT the input norm's weight folded in: x arrives
         normalised) as one mesh stream per group, a shard per chip, packed on the host: a stream holds
-        layout.stored(w, fmt), which the tests' "exact arithmetic on the stored weights" is taken on."""
+        layout.stored(w, fmt), which the tests' "exact arithmetic on the stored weights" is taken on.
+        free=False: the groups set before stay allocated (a LayerSet taken with layer_set() owns them)."""
         assert lw.full == self.full
         for prog in (self.pre, self.query, self.post):
-            if prog is not None:
+            if prog is not None and free:
                 ttnn.deallocate(prog.weights)
                 ttnn.deallocate(prog.go)
         self.pre = self._group(
@@ -401,11 +425,19 @@ class AttnLayer:
         self.kv, self.sel, self.cache_layer, self.keep_out = kv, sel, int(layer), keep_out
         self._programs = {}
 
-    def set_sink(self, sink):
+    def set_sink(self, sink, new=False):
         """sink [64]: the layer's per-head sink logit. The merge cores of a chip get the peer of the chip's head
-        group (its mesh row): max = BF16(sink / scale), sum = 1, O = 0."""
+        group (its mesh row): max = BF16(sink / scale), sum = 1, O = 0. new (tensor form): a tensor of its own
+        for this sink (the one set before belongs to a LayerSet)."""
+        if new and not self.sink_args:
+            self.sink = tp.core_buffer(self.mesh, MERGE, PART)
+            self._programs = {k: v for k, v in self._programs.items() if k[0] != "p2"}
         scale = self.sm.cfg.scale if self.sm is not None else 1.0 / 16.0
         peer = (sink.float() / scale).to(torch.bfloat16).float()
+        self.sink_peer = peer
+        if self.sink_args:  # (runtime arguments of the merge cores: the descriptors hold them)
+            self._programs = {k: v for k, v in self._programs.items() if k[0] != "p2"}
+            return
         shards = []
         for chip in range(self.mesh.get_num_devices()):
             g = chip // 4
@@ -415,7 +447,38 @@ class AttnLayer:
             page[0] = SL.pack_tiny(ms)
             shards.append(ttnn.from_torch(page.repeat(len(MERGE), 1), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT))
         ttnn.copy_host_to_device_tensor(ttnn.from_host_shards(shards, self.mesh.shape), self.sink)
-        self.sink_peer = peer
+
+    # ------------------------------------------------------------------------------------------ a layer's set
+    def layer_set(self) -> LayerSet:
+        """The set that is current (what set_weights / set_sink / set_site / set_cache put there), as an object. Give
+        it to p1 / p2 / run_p1 / run_p2 as ``layer``; set the next layer with set_weights(lw, free=False)."""
+        return LayerSet(**{k: getattr(self, k) for k in LayerSet.FIELDS})
+
+    @contextlib.contextmanager
+    def _bound(self, layer):
+        """The layer's set in place of the current one while a descriptor is built."""
+        keep = {k: getattr(self, k) for k in LayerSet.FIELDS}
+        keep_programs = self._programs
+        try:
+            for k in LayerSet.FIELDS:
+                setattr(self, k, getattr(layer, k))
+            self._programs = layer.programs
+            yield
+        finally:
+            for k, v in keep.items():
+                setattr(self, k, v)
+            self._programs = keep_programs
+
+    def release_set(self, layer):
+        """Free a set's own tensors (its groups' streams and go words, its norm weight, its sink tensor)."""
+        tensors = [layer.gamma] + ([layer.sink] if layer.sink is not self.sink else [])
+        for prog in (layer.pre, layer.query, layer.post):
+            if prog is not None and prog not in (self.pre, self.query, self.post):
+                tensors += [prog.weights, prog.go]
+        for tensor in tensors:
+            if tensor is not None and tensor is not self.gamma:
+                ttnn.deallocate(tensor)
+        layer.programs = {}
 
     def set_site(self, sites, site_index, gamma):
         """``sites`` [(fn, base, scale), ...]: the iHC sites in the DRAM table (``site_index``: this layer's
@@ -570,9 +633,12 @@ class AttnLayer:
         page = ttnn.to_torch(ttnn.get_device_tensors(self.parse)[self.topo.chip(coord)]).to(torch.int64) & 0xFFFFFFFF
         return [int(v) for v in page.flatten()[:n]]
 
-    def p1(self, post=False):
+    def p1(self, post=False, layer=None):
         """(io tensors, MeshProgramDescriptor) of P1. post: the root's leading iHC pass also does the post-mix of
-        the F in the site's F tensor (the sublayer before)."""
+        the F in the site's F tensor (the sublayer before). layer: a LayerSet (default: the current set)."""
+        if layer is not None:
+            with self._bound(layer):
+                return self.p1(post)
         key = ("p1", post)
         if key not in self._programs:
             assert self.pre is not None and self.table is not None, "set_weights and set_site first"
@@ -589,8 +655,8 @@ class AttnLayer:
             self._programs[key] = (unique, mesh_desc)
         return self._programs[key]
 
-    def run_p1(self, post=False):
-        io, desc = self.p1(post)
+    def run_p1(self, post=False, layer=None):
+        io, desc = self.p1(post, layer)
         (ttnn.experimental.prepare_generic_op if is_mock() else ttnn.generic_op)(io, desc)
 
     # ------------------------------------------------------------------------------------------ program P2
@@ -601,13 +667,13 @@ class AttnLayer:
         )
         return ttnn.CBDescriptor(total_size=ROW_TILE * pages, core_ranges=cores, format_descriptors=[fmt])
 
-    def _dm(self, source, cores, rt, processor, noc, ct=()):
+    def _dm(self, source, cores, rt, processor, noc, ct=(), defines=()):
         return ttnn.KernelDescriptor(
             kernel_source=str(KERNEL_DIR / source),
             core_ranges=cores,
             compile_time_args=list(ct),
             runtime_args=rt,
-            defines=self.defines,
+            defines=self.defines + list(defines),
             config=ttnn.DataMovementConfigDescriptor(processor=processor, noc=noc),
             compiler_include_paths=self.include_paths,
         )
@@ -695,12 +761,17 @@ class AttnLayer:
         # the merge cores
         ct = [len(rows), len(cols), M_ACC_MS, M_ACC_O, M_SEND_MS, M_SEND_O, M_SINK, M_FINAL, M_IN]
         col_mask, row_mask = sum(1 << g for g in rows), sum(1 << k for k in cols)
+        sink_words = []
+        if self.sink_args:  # the peer's max of the chip's 8 heads (its mesh row's group) as BF16 bits
+            assert self.sink_peer is not None, "set_sink first"
+            bits = self.sink_peer[8 * r : 8 * r + 8].to(torch.bfloat16).view(torch.int16).to(torch.int32) & 0xFFFF
+            sink_words = [int(v) for v in bits]
         rt = ttnn.RuntimeArgs()
         for u, (x, y) in enumerate(MERGE):
             rt[x][y] = [
                 u, c, col_mask, row_mask, att(u, r), self.at(A_ATT_FINAL), self.at(A_M_COL), self.at(A_M_ROW),
                 self.noc_word(SENDER), self.at(A_ROW_STAGE), self.noc_word(POST_HUB), self.at(A_POST_X),
-            ] + merge_words
+            ] + merge_words + sink_words
         # what the merge kernel's unpack side waits for against what its data-movement kernel pushes in EVERY
         # outcome (feed_audit): cb_in gets exactly n_col + n_row partials (attn_merge_dm.cpp pull_stage tops up to
         # its count when a bounded wait runs out), the own partial and the sink one each
@@ -716,12 +787,18 @@ class AttnLayer:
             ("attn_merge_compute.cpp", f"own partial ({blocks} blocks of {block} O tiles)", per_partial, tiles),
             ("attn_merge_compute.cpp", "sink peer", per_partial, tiles),
         ]
-        sink = ttnn.cb_descriptor_from_sharded_tensor(M_SINK, ttnn.get_device_tensors(self.sink)[chip])
-        sink.core_ranges = merge_set
-        sink.format_descriptors = self._tiny_cb(merge_set, M_SINK, PART // ROW_TILE).format_descriptors
+        if self.sink_args:
+            sink = self._tiny_cb(merge_set, M_SINK, PART // ROW_TILE)
+        else:
+            sink = ttnn.cb_descriptor_from_sharded_tensor(M_SINK, ttnn.get_device_tensors(self.sink)[chip])
+            sink.core_ranges = merge_set
+            sink.format_descriptors = self._tiny_cb(merge_set, M_SINK, PART // ROW_TILE).format_descriptors
         scale = int.from_bytes(np.float32(sm.cfg.scale).tobytes(), "little")
         desc.kernels = list(desc.kernels) + [
-            self._dm("attn_merge_dm.cpp", merge_set, rt, b1, ttnn.NOC.NOC_1, ct=ct),
+            self._dm(
+                "attn_merge_dm.cpp", merge_set, rt, b1, ttnn.NOC.NOC_1, ct=ct,
+                defines=[("HY4A_SINK_ARGS", "1")] if self.sink_args else [],
+            ),
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / "attn_merge_compute.cpp"),
                 core_ranges=merge_set,
@@ -755,7 +832,7 @@ class AttnLayer:
         )
         desc.kernels = list(desc.kernels) + list(d.kernels)
         desc.cbs = list(desc.cbs) + list(d.cbs)
-        io += [self.sink, self.post.weights, self.post.go]
+        io += ([] if self.sink_args else [self.sink]) + [self.post.weights, self.post.go]
         if topo.is_head(coord):
             targets = None
             if root:
@@ -768,9 +845,13 @@ class AttnLayer:
             self.parsed[("p2", coord)] = sender.parsed
         return desc, io
 
-    def p2(self, stage="all"):
+    def p2(self, stage="all", layer=None):
         """(io tensors, MeshProgramDescriptor) of P2. stage "attention": the sparse attention and the relays only
-        (bring-up: the partials stay on the attention cores and their counts on the merge and sender cores)."""
+        (bring-up: the partials stay on the attention cores and their counts on the merge and sender cores).
+        layer: a LayerSet (default: the current set)."""
+        if layer is not None:
+            with self._bound(layer):
+                return self.p2(stage)
         key = ("p2", stage)
         if key not in self._programs:
             assert self.post is not None and self.sm is not None, "set_weights and set_cache first"
@@ -787,8 +868,8 @@ class AttnLayer:
             self._programs[key] = (unique, mesh_desc)
         return self._programs[key]
 
-    def run_p2(self, stage="all"):
-        io, desc = self.p2(stage)
+    def run_p2(self, stage="all", layer=None):
+        io, desc = self.p2(stage, layer)
         (ttnn.experimental.prepare_generic_op if is_mock() else ttnn.generic_op)(io, desc)
 
     # ------------------------------------------------------------------------------------------ host side
