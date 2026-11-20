@@ -101,6 +101,9 @@ def one_sample(op):
 def events(op):
     ev = op.read_events()
     return {
+        "dumped": ev["dumped"],
+        "down_check": ev["down_check"],
+        "meta_l1": ev["meta_l1"],
         "finish": [[(us(a), us(b), us(c), k) for a, b, c, k in f] for f in ev["finish"]],
         "gate_up": {b: [[(us(a), us(c)) for a, c in core] for core in cores] for b, cores in ev["gate_up"].items()},
     }
@@ -187,6 +190,8 @@ def test_router_time(device, variant):
     run = lambda: op(w_gu, w_dn)
     run()
     if MOCK:
+        if "events" in op.probes:
+            op.dump_counters()
         return
     ttnn.synchronize_device(device)
 
@@ -198,18 +203,61 @@ def test_router_time(device, variant):
             assert all(sorted(ids[r].tolist()) == picks[r] for r in range(L.ROWS)), f"{variant} {where}: picks {ids.tolist()}"
 
     check("first run")
+    counted = "events" in op.probes
+    if counted:
+        op.dump_counters()  # (compiled before the trace; its first run)
+        op.clear_events()
+        ttnn.synchronize_device(device)
+    expected = op.expected_counters(UNION + 1)
+
+    def counters(where):
+        """The finishers' delivery counters after a launch: on every core of the grid (counter_dump.cpp) their
+        expected totals; on the down cores, over every launch since the start, never a value lower than the one
+        before and never another total at the end."""
+        op.dump_counters()
+        ttnn.synchronize_device(device)
+        ev = op.read_events()
+        assert all(v is not None for v in ev["dumped"].values()), f"{variant} {where}: the dump did not run on every core"
+        assert {v[0] for v in ev["dumped"].values()} == set(ev["meta_l1"]), f"{variant} {where}: the meta page is elsewhere in the dump program"
+        # (with the atomic increment a finisher's multicast does not reach the finisher itself: its own copy stays 0)
+        own = {(c.x, c.y): f for f, c in enumerate(op.fin)} if op.fin_count == "atomic" else {}
+        want = lambda c: [0 if own.get(c) == f else v for f, v in enumerate(expected)]
+        wrong = {c: v[1] for c, v in ev["dumped"].items() if v[1] != want(c)}
+        assert not wrong, f"{variant} {where}: delivery counters {wrong}, expected {expected}"
+        bad = {c: v for c, v in ev["down_check"].items() if v[0] or v[1] or v[4] != expected}
+        assert not bad, f"{variant} {where}: a down core saw a counter go backwards or end elsewhere: {bad}"
+        launches = {v[2] for v in ev["down_check"].values()}
+        assert len(launches) == 1, launches
+        return len(ev["dumped"]), len(ev["down_check"]), launches.pop(), sum(v[3] for v in ev["down_check"].values())
+
     trace_id, _ = tracing.capture(device, run)
     samples = []
+    checked = None
     try:
         ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
-        for _ in range(SINGLES):
+        if counted:
+            counters("first replay")
+        for n in range(SINGLES):
             ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
             ttnn.synchronize_device(device)
             samples.append(one_sample(op))
-        rounds = [tracing.replay_ms(device, trace_id, 20) * 1e3 for _ in range(3)]
+            if counted:
+                checked = counters(f"single replay {n}")
+        rounds = []
+        for n in range(3):
+            rounds.append(tracing.replay_ms(device, trace_id, 20) * 1e3)
+            if counted:
+                checked = counters(f"after round {n} of 20 replays")
     finally:
         ttnn.release_trace(device, trace_id)
     check("after the replays")
+    if counted:
+        logger.info(
+            f"HY4_MLPT chip {variant} delivery counters: after every single replay and every round of 20 the {checked[0]} "
+            f"cores of the grid hold {expected} (the dump program's read); the {checked[1]} down cores, over {checked[2]} "
+            f"launches, {checked[3]} counter totals checked at the end of a launch: none seen lower than before, none "
+            f"at another value"
+        )
     label = f"chip {variant} U={UNION} [{FID}]"
     logger.info(f"HY4_MLPT {label} traced, 20 replays back to back: {min(rounds):.1f} us per replay (rounds {[round(v, 1) for v in rounds]})")
     report(label, samples)

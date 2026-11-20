@@ -138,6 +138,7 @@ META_PAGE = 2 * META_IN_WORDS + 4 * MAX_SLOTS + 4 * MAX_UNITS + 64  # kernels/mo
 MAX_PACKET = 16384
 GATE_UP_KB = 48  # K tiles per gate | up block: 96 tiles = 55296 B = 4 packets of 13824 B
 IDLE = 0xFFFF  # CFG_INDEX of a core that runs a role's kernels with no work (kernels/moe_common.hpp)
+EVENT_WORDS = 96  # probe "events": words per core (0..63 a core's own events, 64..79 counter_dump.cpp, 80.. down cores)
 ROW_IDLE = 0xFFFF  # row_mask: what the picks buffer holds as the ids of a row that does not decode (weights 0)
 
 CB_X, CB_META, CB_ACT, CB_PART, CB_CTL, CB_W, CB_SC, CB_OUT = 0, 1, 2, 3, 4, 5, 6, 16
@@ -505,14 +506,14 @@ class RoutedExperts:
         self.defines.append(("HY4_SYNC", f"{self.sync.buffer_address()}u"))
         if "events" in self.probes:
             self.events = ttnn.from_torch(
-                torch.zeros(n_cores, 64, dtype=torch.int32),
+                torch.zeros(n_cores, EVENT_WORDS, dtype=torch.int32),
                 dtype=ttnn.uint32,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
                 device=device,
                 memory_config=ttnn.MemoryConfig(
                     ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
                     ttnn.BufferType.L1,
-                    ttnn.ShardSpec(self.grid_crs, [1, 64], ttnn.ShardOrientation.ROW_MAJOR),
+                    ttnn.ShardSpec(self.grid_crs, [1, EVENT_WORDS], ttnn.ShardOrientation.ROW_MAJOR),
                 ),
             )
         self._core_words_key = None
@@ -681,7 +682,7 @@ class RoutedExperts:
         writer_ct += [out_addr, status_addr, COLS_PER_BANK]
         kernels += [
             kernel("stream_reader.cpp", d_crs, reader_ct, [], reader_cfg, stream=w_down),
-            kernel("down_writer.cpp", d_crs, writer_ct, [], writer_cfg),
+            kernel("down_writer.cpp", d_crs, writer_ct, [], writer_cfg, self._probe_defines()),
             kernel(down_compute, d_crs, [CB_ACT, CB_W, CB_OUT, P, self.cols, NF, SL], [], compute_cfg, fid_defines),
         ]
         program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
@@ -892,7 +893,7 @@ class RoutedExperts:
     def read_events(self):
         """probes "events": {"finish": per finisher [(ready, write issued, increment issued, slots)], "gate_up":
         {bank: per core [(packed, handed)]}}, cycles after each core's release."""
-        words = ttnn.to_torch(self.events).reshape(-1, 64).to(torch.int64) & 0xFFFFFFFF
+        words = ttnn.to_torch(self.events).reshape(-1, EVENT_WORDS).to(torch.int64) & 0xFFFFFFFF
         gx = self.placement.grid[0]
         row = lambda c: [int(v) for v in words[c.y * gx + c.x]]
         fin = []
@@ -905,7 +906,47 @@ class RoutedExperts:
             for c in self.g_cores[b]:
                 w = row(c)
                 gu[b].append([tuple(w[1 + 2 * i : 3 + 2 * i]) for i in range(min(w[0], 31))])
-        return {"finish": fin, "gate_up": gu}
+        NF = self.NF
+        # what counter_dump.cpp copied on every core of the grid (None where it has not run): {(x, y): [counter f]}
+        dumped = {}
+        for i in range(words.shape[0]):
+            w = [int(v) for v in words[i]]
+            dumped[(i % gx, i // gx)] = (w[65], w[66 : 66 + NF]) if w[64] == (0xC0DE0000 | NF) else None
+        # the down cores' own check, summed over the launches since the buffer was cleared:
+        # (a counter seen lower than before, a counter not at its total at the end, launches, counters checked)
+        down = {(c.x, c.y): tuple(row(c)[80:84]) + (row(c)[84 : 84 + NF],) for c in self.all_d}
+        return {"finish": fin, "gate_up": gu, "dumped": dumped, "down_check": down, "meta_l1": [row(c)[62] for c in self.fin]}
+
+    def clear_events(self):
+        zero = torch.zeros(self.placement.grid[0] * self.placement.grid[1], EVENT_WORDS, dtype=torch.int32)
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(zero, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), self.events)
+
+    def dump_counters(self):
+        """probes "events": run counter_dump.cpp on every core of the grid (a program of its own, after the MoE
+        program): each core's copy of the finishers' delivery counters goes into its probe words (read_events)."""
+        cbs = [
+            self._cb(CB_X, self.grid_crs, ttnn.bfloat16, ROW_TILE, K_TILES, row_tile=True),
+            self._cb(CB_META, self.grid_crs, ttnn.uint32, META_PAGE, 1),
+        ]
+        dump = ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / "counter_dump.cpp"),
+            core_ranges=self.grid_crs,
+            compile_time_args=[CB_META, self.NF],
+            runtime_args=[],
+            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1),
+            defines=self.defines + self._probe_defines(),
+        )
+        program = ttnn.ProgramDescriptor(kernels=[dump], semaphores=[], cbs=cbs)
+        if MOCK:
+            ttnn.experimental.prepare_generic_op([self.events], program)
+        else:
+            if os.environ.get("HY4_MOE_BOARD") != "1":
+                raise RuntimeError(BOARD_GATE)
+            ttnn.generic_op([self.events], program)
+
+    def expected_counters(self, U):
+        """A finisher's delivery counter after a union of U slots: its slots x P."""
+        return [((U - f + self.NF - 1) // self.NF if U > f else 0) * self.share.P for f in range(self.NF)]
 
     def read_fin_prof(self, sync=None):
         """probes "fin_prof": per finisher (multicast of activation tiles, waiting for partial sums, waiting for

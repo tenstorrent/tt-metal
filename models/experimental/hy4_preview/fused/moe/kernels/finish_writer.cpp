@@ -144,6 +144,7 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* events = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(HY4_EVENTS);
     uint32_t n_events = 0;
     events[0] = 0;
+    events[62] = meta_l1;  // (for counter_dump.cpp: the meta page is at the same address in its program)
 #endif
     // Neither hand-over to compute may block here: compute needs this loop to take its activation tiles (cb_act_out)
     // before it can free a scale tile (cb_sc), so both are only attempted when they cannot wait.
