@@ -68,6 +68,17 @@ inline bool relay_activations(
 #ifdef HY4_TIMING
     uint32_t n_fwd = 0, longest = 0, slow = 0, largest = 0;
 #endif
+#ifdef HY4_EVENTS
+    // Measurement only (probe "events"), this core's probe words: [f] tiles multicast for finisher f in this launch
+    // (from the byte counts handed to the multicast), [16 + f] its multicasts in this launch, [32 + f] the tiles
+    // summed over the launches since the host cleared the buffer, [48] launches.
+    volatile tt_l1_ptr uint32_t* ev = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(HY4_EVENTS);
+    for (uint32_t f = 0; f < NF && f < 16; ++f) {
+        ev[f] = 0;
+        ev[16 + f] = 0;
+    }
+    ev[48] = ev[48] + 1;
+#endif
     while (done < total && spins < HY4_SPIN_LIMIT) {
         ++spins;
         for (uint32_t f = 0; f < NF; ++f) {
@@ -80,9 +91,17 @@ inline bool relay_activations(
             const uint32_t t_start = now();
 #endif
             const uint32_t tiles = act_l1 + (f * SL * P + fwd[f]) * ROW_TILE_BYTES;
-            if (!grid_mcast_write(tiles, x0, y0, x1, y1, tiles, (have - fwd[f]) * ROW_TILE_BYTES, dests)) {
+            const uint32_t bytes = (have - fwd[f]) * ROW_TILE_BYTES;
+            if (!grid_mcast_write(tiles, x0, y0, x1, y1, tiles, bytes, dests)) {
                 return false;
             }
+#ifdef HY4_EVENTS
+            if (f < 16) {
+                ev[f] = ev[f] + bytes / ROW_TILE_BYTES;
+                ev[16 + f] = ev[16 + f] + 1;
+                ev[32 + f] = ev[32 + f] + bytes / ROW_TILE_BYTES;
+            }
+#endif
             if (!write_buf_free()) {
                 return false;
             }

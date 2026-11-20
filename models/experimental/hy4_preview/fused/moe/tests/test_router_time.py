@@ -67,6 +67,7 @@ VARIANTS = {
     "rall": (dict(probes=("router_stamps",), router_mm="hifi4_plain", router_prefetch=160, router_rows=True), True),
     "rall_launch": (dict(probes=("router_stamps",), router_mm="hifi4_plain", router_prefetch=160, router_rows=True, stream_rt=True, bias_rt=True, row_mask=True), True),
 }
+DRAIN = dict(probes=("end_marks",), router_mm="hifi4_plain", router_prefetch=160, router_rows=True)
 STALL_US = 5.0  # a multicast that took longer than this to issue is a stall
 
 
@@ -255,8 +256,17 @@ def test_router_time(device, variant):
         assert not bad, f"{variant} {where}: a down core saw a counter go backwards or end elsewhere: {bad}"
         launches = {v[2] for v in ev["down_check"].values()}
         assert len(launches) == 1, launches
+        if op.fin_count == "relay":
+            # the hub forwarded every tile once: per finisher the tiles it multicast in this launch and, summed over
+            # every launch since the start, exactly the finisher's slots x P (from the byte counts of its multicasts)
+            r = ev["relay"]
+            assert r["tiles"] == expected, f"{variant} {where}: the hub forwarded {r['tiles']} tiles, expected {expected}"
+            assert r["total"] == [v * r["launches"] for v in expected], f"{variant} {where}: over {r['launches']} launches {r['total']}"
+            assert all(1 <= n <= e // op.share.P for n, e in zip(r["forwards"], expected)), r["forwards"]
+            relay_seen.append((r["launches"], sum(r["forwards"])))
         return len(ev["dumped"]), len(ev["down_check"]), launches.pop(), sum(v[3] for v in ev["down_check"].values())
 
+    relay_seen = []
     trace_id, _ = tracing.capture(device, run)
     samples = []
     checked = None
@@ -285,9 +295,77 @@ def test_router_time(device, variant):
             f"launches, {checked[3]} counter totals checked at the end of a launch: none seen lower than before, none "
             f"at another value"
         )
+        if relay_seen:
+            logger.info(
+                f"HY4_MLPT chip {variant} relay: the hub multicast every finisher's tiles exactly once in each of its "
+                f"{relay_seen[-1][0]} launches since the start ({expected} tiles per launch by its own byte counts, the sums "
+                f"over the launches equal); {min(v[1] for v in relay_seen)}..{max(v[1] for v in relay_seen)} forwards a "
+                f"launch; status word ST_HUB 0 throughout"
+            )
     label = f"chip {variant} U={UNION} [{FID}]"
     logger.info(f"HY4_MLPT {label} traced, 20 replays back to back: {min(rounds):.1f} us per replay (rounds {[round(v, 1) for v in rounds]})")
     report(label, samples)
     if samples[0]["events"] is not None:
         report_events(label, samples)
         torch.save(samples, f"/mnt/data/zni/hy4/logs/mlpt_hist/events_{variant}.pt")
+
+
+@pytest.mark.parametrize("device_params", [{"trace_region_size": TRACE_REGION}], indirect=True)
+def test_router_drain(device):
+    """The error path of router_prefetch, on purpose: a launch whose hub does not send the router cores their start
+    word (probe "no_start"). Their bounded wait runs out; they must say so in the status words, their readers must
+    still have streamed every block and their compute kernels must have taken every block without a matmul (the
+    end marks of both, on all 8 cores), the program must end, and after the host has cleared the hand-over words
+    the next normal launch of the same object must give the picks and the output of the launch before it.
+    Run it alone, last of the router cases, with the one-chip compute health test after it."""
+    sh = L.tp_share(32)
+    kwargs = dict(DRAIN)
+    probes = tuple(kwargs.pop("probes"))
+    op = RoutedExperts(
+        device, sh, router=True, num_experts=E, n_plain=1, plain_id0=E, plain_terms=2, router_candidates=True,
+        mode="rect", down_per_bank=4, probes=probes, **kwargs, **FID_KW,
+    )  # fmt: skip
+    rows = lambda stride: 64 if MOCK else (E + 2) * stride // L.BFP4_TILE_BYTES * L.TILE
+    w_gu = L.to_device_stream(device, torch.zeros(rows(sh.gate_up_stride), 256))
+    w_dn = L.to_device_stream(device, torch.zeros(rows(sh.down_stride), 256))
+    op.set_router(torch.eye(E, L.HIDDEN), torch.zeros(E))
+    x, picks = crafted(UNION)
+    op.set_x(x)
+    blocks = L.K_TILES // 16
+    normal = [(0xE0D00000 | blocks, 0xE0D20000 | L.K_TILES)] * 8
+    drained = [(0xE0D00000 | blocks, 0xE0D10000 | L.K_TILES)] * 8
+
+    def launch(label, want_marks, clean):
+        op(w_gu, w_dn)
+        if MOCK:
+            return None
+        ttnn.synchronize_device(device)
+        out, status = op.read_output()
+        _, ids, weights = op.read_router()
+        marks = op.read_end_marks()
+        logger.info(
+            f"HY4_MLPT router drain {label}: status {[hex(v) for v in status[:6]]}; end marks of the 8 router cores "
+            f"(reader, compute) {[(hex(a), hex(b)) for a, b in marks]}"
+        )
+        assert marks == want_marks, f"{label}: end marks {marks}"
+        if clean:
+            assert status[1:6] == [0, 0, 0, 0, 0], f"{label}: {[hex(v) for v in status[:6]]}"
+            assert all(sorted(ids[r].tolist()) == picks[r] for r in range(L.ROWS)), f"{label}: picks {ids.tolist()}"
+        else:
+            assert status[4] != 0, f"{label}: the router cores gave up without a status: {[hex(v) for v in status[:6]]}"
+            assert status[1:4] == [0, 0, 0] and status[5] == 0, f"{label}: {[hex(v) for v in status[:6]]}"
+        return out, ids, weights
+
+    first = launch("normal launch before", normal, True)
+    op.probes = probes + ("no_start",)
+    launch("launch without the start word", drained, False)
+    op.probes = probes
+    op.reset_sync()  # (a launch that reported: the host clears the hand-over words, as after any timeout)
+    after = launch("normal launch after", normal, True)
+    again = launch("second normal launch after", normal, True)
+    if MOCK:
+        return
+    for name, got in (("after", after), ("second after", again)):
+        assert torch.equal(got[1], first[1]) and torch.equal(got[2], first[2]), f"{name}: picks or weights differ from the launch before"
+        assert torch.equal(got[0], first[0]), f"{name}: the output differs from the launch before"
+    logger.info("HY4_MLPT router drain: the two normal launches after it give the picks, weights and output of the one before, bit for bit")

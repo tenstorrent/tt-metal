@@ -445,7 +445,9 @@ class RoutedExperts:
         # "events" (with HY4_TIMING): every finisher's multicasts and every gate|up core's hand-overs with their wall
         # clock, in a probe buffer of 64 words a core (read_events).
         # "router_stamps" (with HY4_TIMING): every router core's cycles from x to its score tile and to its end.
-        assert set(probes) <= {"fin_prof", "router_noread", "events", "router_stamps"}, probes
+        # Test only: "no_start" the hub does not send the router cores' start word (their bounded wait runs out);
+        # "end_marks" the router cores' reader and compute leave a word when they end (read_end_marks).
+        assert set(probes) <= {"fin_prof", "router_noread", "events", "router_stamps", "no_start", "end_marks"}, probes
         self.probes = tuple(probes)
         self.bias_correction = bias_correction
         # the router cores cut their 32 experts to each row's 8 best; the hub merges 8 lists instead of scanning 256
@@ -657,7 +659,8 @@ class RoutedExperts:
             io.append(self.rowbuf)
         if not self.router:
             hub_rt[self.hub.x][self.hub.y] = [self.x.buffer_address(), self.meta.buffer_address(), status_addr]
-            kernels = [kernel("hub.cpp", h_crs, [CB_X, CB_META, K_TILES * ROW_TILE] + mc, hub_rt, writer_cfg, self._relay_defines())]
+            given_def = self._relay_defines() + (self._probe_defines() if self.fin_count == "relay" else [])
+            kernels = [kernel("hub.cpp", h_crs, [CB_X, CB_META, K_TILES * ROW_TILE] + mc, hub_rt, writer_cfg, given_def)]
         else:
             kernels = self._router_kernels(kernel, cbs, mc, hub_noc, h_crs, reader_cfg, writer_cfg, status_addr)
             io += [t for t in (self.w_router, self.scores, self.bias, self.picks, self.cand) if isinstance(t, ttnn.Tensor)]
@@ -758,6 +761,14 @@ class RoutedExperts:
         hub_rt = ttnn.RuntimeArgs()
         hub_rt[self.hub.x][self.hub.y] = hub_args
         hub_def = list(rdef) + self._relay_defines()  # (the hub's own defines; rdef also goes to the router cores)
+        hub_def += self._probe_defines() if self.fin_count == "relay" else []
+        if "no_start" in self.probes:
+            hub_def.append(("HY4_PROBE_NO_START", "1"))
+        if "end_marks" in self.probes:
+            r_end = [("HY4_END_MARKS", "1")]
+            c_def_end = r_end
+        else:
+            r_end = c_def_end = []
         if self.row_mask:
             hub_def.append(("HY4_ROW_MASK", f"{self.rows.buffer_address()}u"))
         hub_ct = [CB_X, CB_META, K_TILES * ROW_TILE] + mc
@@ -769,7 +780,7 @@ class RoutedExperts:
         router_ct += [self.scores.buffer_address(), self.bias.buffer_address(), self.cand.buffer_address()]
         w_def = [d for d in rdef if d[0] != "HY4_BIAS_ARG"]  # the router cores' BRISC
         c_def = []  # their compute
-        if self.router_rows or "router_stamps" in self.probes:
+        if self.router_rows or self.router_prefetch or "router_stamps" in self.probes:
             router_ct += [self.picks.buffer_address(), round(2.827 * 65536), status_addr]
             for c in self.r_cores:
                 n = self._noc(c)
@@ -787,6 +798,8 @@ class RoutedExperts:
         r_reader_def = [("STREAM_FIXED", "1")] + ([("HY4_NO_READ", "1")] if "router_noread" in self.probes else [])
         if self.router_prefetch:
             r_reader_def.append(("STREAM_EARLY", "1"))
+        r_reader_def += r_end
+        c_def = c_def + c_def_end
         if self.router_mm == "matmul":
             r_compute = kernel("router_compute.cpp", r_crs, [CB_X, CB_W, CB_OUT, K_TILES, kb], [], hifi4, c_def)
         else:  # hifi_mm sets the phases itself: the expert kernels' compute configuration
@@ -989,7 +1002,14 @@ class RoutedExperts:
         # the down cores' own check, summed over the launches since the buffer was cleared:
         # (a counter seen lower than before, a counter not at its total at the end, launches, counters checked)
         down = {(c.x, c.y): tuple(row(c)[80:84]) + (row(c)[84 : 84 + NF],) for c in self.all_d}
-        return {"finish": fin, "gate_up": gu, "dumped": dumped, "down_check": down, "meta_l1": [row(c)[62] for c in self.fin]}
+        hub = row(self.hub)
+        # fin_count="relay", the hub's own count: tiles and multicasts per finisher in the last launch, tiles summed
+        # over the launches since the buffer was cleared, launches
+        relay = dict(tiles=hub[0:NF], forwards=hub[16 : 16 + NF], total=hub[32 : 32 + NF], launches=hub[48])
+        return {
+            "finish": fin, "gate_up": gu, "dumped": dumped, "down_check": down, "meta_l1": [row(c)[62] for c in self.fin],
+            "relay": relay,
+        }  # fmt: skip
 
     def clear_events(self):
         zero = torch.zeros(self.placement.grid[0] * self.placement.grid[1], EVENT_WORDS, dtype=torch.int32)
@@ -1022,6 +1042,13 @@ class RoutedExperts:
     def expected_counters(self, U):
         """A finisher's delivery counter after a union of U slots: its slots x P."""
         return [((U - f + self.NF - 1) // self.NF if U > f else 0) * self.share.P for f in range(self.NF)]
+
+    def read_end_marks(self):
+        """probes "end_marks": per router core (the reader's word: 0xE0D0 | blocks issued; compute's: 0xE0D1 | tiles
+        when it ended without a start word, 0xE0D2 | tiles after the matmul)."""
+        words = ttnn.to_torch(self.sync).reshape(-1, 16).to(torch.int64) & 0xFFFFFFFF
+        gx = self.placement.grid[0]
+        return [(int(words[c.y * gx + c.x, 12]), int(words[c.y * gx + c.x, 13])) for c in self.r_cores]
 
     def read_fin_prof(self, sync=None):
         """probes "fin_prof": per finisher (multicast of activation tiles, waiting for partial sums, waiting for

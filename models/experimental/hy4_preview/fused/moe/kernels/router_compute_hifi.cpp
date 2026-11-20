@@ -52,6 +52,9 @@ void kernel_main() {
             cb_pop_front(cb_w, kb);
         }
 #endif
+#ifdef HY4_END_MARKS  // (test only) the unpack thread ended without a start word: the core's sync word 13
+        UNPACK((*reinterpret_cast<volatile uint32_t*>(HY4_SYNC + 4 * 13) = 0xE0D10000u | x_tiles));
+#endif
         hifi_mm_block_uninit<dest_layout>(cb_out);
         return;
     }
@@ -74,5 +77,8 @@ void kernel_main() {
     pack_tile(0, cb_out);
     tile_regs_release();
     cb_push_back(cb_out, 1);
+#ifdef HY4_END_MARKS  // (test only) the unpack thread ended after the matmul
+    UNPACK((*reinterpret_cast<volatile uint32_t*>(HY4_SYNC + 4 * 13) = 0xE0D20000u | x_tiles));
+#endif
     hifi_mm_block_uninit<dest_layout>(cb_out);
 }

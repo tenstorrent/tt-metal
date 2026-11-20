@@ -151,4 +151,7 @@ void kernel_main() {
         cb_push_back(cb_w, block_tiles);
         trid_to_wait = trid_to_wait == ring_blocks ? 1 : trid_to_wait + 1;
     }
+#ifdef HY4_END_MARKS  // (test only) this kernel ended, after this many blocks: the core's sync word 12
+    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hy4moe::sem(12))[0] = 0xE0D00000u | issued;
+#endif
 }

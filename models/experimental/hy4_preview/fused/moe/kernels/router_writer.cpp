@@ -234,6 +234,11 @@ void kernel_main() {
         cb_pop_front(cb_out, 1);
     }
 #endif  // ROUTER_ROWS
+#if defined(ROUTER_EARLY) || defined(ROUTER_ROWS)
+    if (!released) {  // (the start word never came: said in the status words, which the forms before did not)
+        hy4moe::report(hub_x, hub_y, get_compile_time_arg_val(11), hy4moe::ST_ROUTER, 7, get_write_ptr(cb_ctl));
+    }
+#endif
     // counted either way: the hub does not wait for a core that gave up
     if (hy4moe::atomic_buf_free()) {
         noc_semaphore_inc(get_noc_addr(hub_x, hub_y, hy4moe::sem(hy4moe::SEM_SCORES)), 1);

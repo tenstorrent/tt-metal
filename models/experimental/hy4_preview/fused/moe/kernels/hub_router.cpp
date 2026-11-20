@@ -113,9 +113,13 @@ void kernel_main() {
         failed = 1;
     } else if (!hy4moe::writes_flushed()) {
         failed = 4;
+#ifdef HY4_PROBE_NO_START  // (test only: the router cores never get their start word and run into their bound)
+    }
+#else
     } else if (!hy4moe::grid_mcast_inc(mc_x0, mc_y0, mc_x1, mc_y1, hy4moe::sem(hy4moe::SEM_X), 1, mc_dests)) {
         failed = 3;
     }
+#endif
     if (failed) {
         status[hy4moe::ST_HUB] = failed;
         return;
