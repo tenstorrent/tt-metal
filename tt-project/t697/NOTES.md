@@ -5,11 +5,50 @@ Times are PST. Measurements and notes only; no code lands (`no_push`).
 ## State and next step
 
 - Worktree `tt-project/worktrees/t697` at e0812fb0b0d5977975f8fc0edac05c6532b36551 (sulphur's serving commit on blx04).
-- Build: `ttp detach build697 --cores 32 -- bash tt-project/t697/build697.sh` (log and rc in run 2715's folder;
-  `t697/build697.done` holds the exit code; `t697/COMMIT` the built commit).
+- Build done 20:06 PST 11-19, rc 0, `ENABLE_TRACY:BOOL=ON`. Command: `ionice -c3 ./build_metal.sh --enable-ccache`
+  with `CCACHE_BASEDIR=<tt-project>/worktrees` (`t697/build697.sh`, started with `ttp detach build697 --cores 32`).
+  The tree has the streaming profiler (`tt_metal/tools/profiler/STREAMING_PROFILER*.md`).
 - Device box: blx06 through its broker (blx04 serves users: occupancy exit 75 at 19:46 PST 11-19; coordinator noted).
-- Note to sulphur 12db5212a043d0d7 (blx06 mesh usable for H3? anything else speed-relevant in the served env?).
-- Next: see "Device plan" at the end.
+  Sulphur's coordinator (note 8cc1199f21149232): go ahead on blx06 now; user jobs and sulphur's H3 legs come first.
+- blx06 had nothing of ours. `stage697.sh` copies the built tree, `python_env` and this folder to the same absolute
+  paths on g14blx06; data in `/home/smarton/fasth3/data/t697` there (change ledger entry on blx06).
+- Device jobs: `chain697.sh` (launched with `ttp detach chain697 --idle-ok ...`), one broker job at a time, each
+  `run697.sh <job>` submitted by `blx06-submit.sh` (occupancy, box health, lint, `ttp lock blx06-device`,
+  `run-bg --preemptable -t 1400`; the job ends itself by 1180 s). Order: smoke, cold (up to 3), base, prof (up to 3),
+  base8k, base2, names (up to 2). State `chain697.state`, log `chain697.log`, one line per job in `chain697.results`,
+  `smoke.done` once the smoke job ended, `chain697.done` (exit code) at the end.
+- Results come back to blx04 under `/home/smarton/fasth3/data/t697/out_<job>/` (tracy files and files over 400 MB
+  stay on blx06 in the same path).
+- Next: when `smoke.done` exists, read `out_smoke/smoke_summary.txt` and the three `smoke_*.log`, then send the
+  skill report at once (`ttp notify --severity normal` and `ttp note --to ttproject`). When `chain697.done` exists:
+  analysis (per-stage times from `gen_*.json`, `ops.csv` grouped by the op-id ranges in `gen_seed0.json`, names from
+  the Tracy capture of the names job with `tracy-csvexport -m`), candidates, reply to sulphur note 8cc1199f21149232.
+
+## Jobs (what each measures)
+
+| Job | Profiler | What |
+|---|---|---|
+| smoke | streaming | the tt-profiler skill's commands on 5 matmul+add ops, served mesh: switch alone; + ops and zone CSV; + Tracy with `tracy-capture` and `TTNN_OP_PROFILER=1` |
+| cold | off | fills our own weight cache and kernel cache; one warm gen |
+| base, base2 | off | one warm gen (seed 100), then seeds 0, 1, 2; per-stage times; A-B-A around base8k |
+| base8k | off | the same with 8192-byte fabric packets (`T697_ROUTER=8k`) |
+| prof | streaming + ops CSV | one warm gen, then seed 0; no zone CSV (see below) |
+| names | streaming + ops CSV + host op records to a Tracy capture | names for each GLOBAL CALL COUNT; not a timing run |
+
+Every job: 4x8 ring mesh opened as sulphur's worker does (`ring_params`, `l1_small_size` 32768, 640 MiB trace region),
+`create_pipeline(task="t2va", vae_output_type="yuv420", warmup=False)`, dense ladder, 243 frames 1344x768, 5-point grid,
+served env (`MINIMAX_H3_DYNAMIC_LENGTH=0 H3_TRANSFORMER_LAYOUT=comfy_pruned LTX_TRACED=1 TT_DIT_HOST_WEIGHT_CACHE=1
+TT_METAL_KERNEL_PREWARM=1 TT_METAL_OPERATION_TIMEOUT_SECONDS=180 TT_METAL_TDP_LIMIT_WATTS=160`). Both boxes read
+160 W on all 32 chips at 20:02 PST. The job prints the hwmon power limits before and after.
+
+Facts found while preparing:
+- Sulphur's mesh open passes no fabric router config, so fabric packets are the default 4352 bytes; the tree's own
+  H3 4x8 test row uses `create_fabric_router_config()` = 8192 bytes (`models/tt_dit/utils/test.py`). base8k tests it.
+- AdaLN tables are active in serving (worker log: "resident_adaln" cache dir, 0 "adaLN tables not allocated" lines).
+- The streaming ops and zone CSVs carry no op names. Names need host op records (`TTNN_OP_PROFILER=1`) captured with
+  `tracy-capture` and exported with `tracy-csvexport -m`. `python -m tracy` has no streaming mode.
+- Zone CSV on the full model would be hundreds of millions of rows (ops x 32 chips x zones): only the smoke job
+  writes one.
 
 ## serving-config (sulphur's records, read only; cites are in /home/smarton/sulphur/ltx-server)
 
