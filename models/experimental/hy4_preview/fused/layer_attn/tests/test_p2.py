@@ -73,6 +73,7 @@ class Case2:
         if SINK_ARGS is not None:
             kw.setdefault("sink_args", SINK_ARGS == "1")
         self.n_rows = kw.get("rows", L.ROWS)  # token rows a pass (16: PLAN.md section 19)
+        self.mask = kw.pop("mask", (1 << self.n_rows) - 1)  # 16 rows: the pass's live rows
         if self.n_rows != L.ROWS and len(counts) == L.ROWS:
             counts = list(counts) + list(counts[::-1])
         self.a = a = A.AttnLayer(mesh_device, chips=chips, fidelity=FID, **kw)
@@ -143,13 +144,18 @@ class Case2:
     def prefill(self):
         updates, words = self.a.p2_prefill(self.q_lat, {c: self.gates[c] for c in self.a.topo.chips})
         if self.virtual is not None:
-            more, more_words = self.a.p2_virtual_prefill(self.v_col, self.v_row)
+            more, more_words = self.a.p2_virtual_prefill(self.v_col, self.v_row, self.mask)
             for key, items in more.items():
                 updates.setdefault(key, []).extend(items)
             for key, values in more_words.items():
                 words.setdefault(key, {}).update(values)
         self.a.write_arena(updates)
         self.a.write_words(words)
+        if self.n_rows != L.ROWS:
+            self.a.set_mask(self.mask)
+
+    def live(self, user) -> bool:
+        return bool((self.mask >> user) & 1)
 
     def share(self, chip):
         if chip not in self._shares:
@@ -178,9 +184,13 @@ def check_p2(case, stage, label):
     failed = []
     status = a.status()
     if stage != "all":  # nobody takes the partials' counts: one per merge core, 8 per other head group on the sender
+        # (16 rows: byte p of a count word counts the live rows of sub-pass p)
+        subs = [(case.mask >> (8 * p)) & 0xFF for p in range(case.n_rows // 8)]
+        local = lambda i: hex(sum(((m >> i) & 1) << (8 * p) for p, m in enumerate(subs)))
+        group = hex(sum(bin(m).count("1") << (8 * p) for p, m in enumerate(subs)))
         for coord in topo.chips:
-            want = {(coord, core, "attn"): {A.W_LOCAL: "0x1"} for core in A.MERGE}
-            want[(coord, A.SENDER, "attn")] = {A.W_CGROUP + g: "0x8" for g in range(8) if g != coord[0]}
+            want = {(coord, core, "attn"): {A.W_LOCAL: local(i)} for i, core in enumerate(A.MERGE) if local(i) != "0x0"}
+            want[(coord, A.SENDER, "attn")] = {A.W_CGROUP + g: group for g in range(8) if g != coord[0]}
             for key, value in want.items():
                 if status.get(key) == value:
                     del status[key]
@@ -189,7 +199,8 @@ def check_p2(case, stage, label):
         a.reset_words()
     if case.virtual is not None and stage == "all":  # the sends to the virtual partners were counted on core VIRT
         (coord,) = topo.chips
-        want = {A.W_COLARR: hex(len(case.virtual[0])), A.W_ROWARR: hex(int(bool(case.virtual[1])))}
+        payloads = sum(1 for p in range(case.n_rows // 8) if (case.mask >> (8 * p)) & 0xFF)  # per op: sub-passes with a live row
+        want = {A.W_COLARR: hex(payloads * len(case.virtual[0])), A.W_ROWARR: hex(payloads * int(bool(case.virtual[1])))}
         if status.pop((coord, A.VIRT, "attn"), None) != {k: v for k, v in want.items() if v != "0x0"}:
             failed.append(f"sends to the virtual partners: counts on {A.VIRT} are not {want}")
         a.reset_words()
@@ -205,10 +216,11 @@ def check_p2(case, stage, label):
             failed.append(f"chip {coord}: a root core did not write its status page")
         if not (st[:, :, 1] == 0).all():
             failed.append(f"chip {coord}: sparse_mla wait flags {st[:, :, 1].tolist()}")
-        if not (torch.equal(o, v["o"]) and torch.equal(m, v["max"]) and torch.equal(s, v["sum"])):
+        alive = [u for u in range(cfg.users) if case.live(u)]  # (a row that is not live leaves no partial anywhere)
+        if not (torch.equal(o[alive], v["o"][alive]) and torch.equal(m[alive], v["max"][alive]) and torch.equal(s[alive], v["sum"][alive])):
             failed.append(f"chip {coord}: the partials at the fixed address differ from the out tensor")
         q_lat = case.queries(coord, images[coord])
-        for u in range(cfg.users):
+        for u in alive:
             ids, rows = case.selected(coord, u)
             ro, rm, rs = SL.partial(q_lat[:, u], rows, cfg)
             if ids.numel() == 0:
@@ -248,6 +260,8 @@ def check_p2(case, stage, label):
             peers += [(r, k)] + [(g, k) for g in a.p2_sources((r, k))[0]]
         heads = [8 * r + 2 * c, 8 * r + 2 * c + 1]
         for u in range(cfg.users):
+            if not case.live(u):  # (its ctx rows are whatever the buffer held: nothing reads them)
+                continue
             parts = [(got[p]["o"][u][heads], got[p]["max"][u][heads], got[p]["sum"][u][heads]) for p in peers]
             if case.virtual is not None:
                 own = [2 * c, 2 * c + 1]  # the chip's heads as rows of the group's partial
@@ -277,7 +291,7 @@ def check_p2(case, stage, label):
         if p < 0.999:
             failed.append(f"chip {coord}: post partial pcc {p:.5f}")
         partials[coord] = v["out"]
-    if case.virtual is not None and case.virtual[0]:
+    if case.virtual is not None and case.virtual[0] and case.n_rows == L.ROWS:
         # the last column op's own copy on core VIRT: this chip's partials of that head group, as they were sent
         (coord,) = topo.chips
         g = case.virtual[0][-1]
@@ -323,6 +337,10 @@ def test_mock(mesh_device):
     a.run_p2()
     a.run_p1(post=True)
     cb_report(mesh_device, a, lambda c: a._p2_chip(c, "all"), (("root", (0, 0)), ("head", (1, 0)), ("other", (0, 1))), program="p2")
+    for program, build in (("p1", lambda c: a._p1_chip(c, True)), ("p2", lambda c: a._p2_chip(c, "all"))):
+        for coord in ((0, 0), (0, 1)):
+            for name, proc, noc, cores in A.noc_audit(build(coord)[0]):
+                logger.info(f"HY4_MK8A {program} mock chip {coord} NoC: {name} on RISC {proc}, NoC {noc}, {cores} cores")
     logger.info("HY4_MK8A p2 mock: P2 and its attention stage compiled")
 
 
@@ -343,6 +361,8 @@ def test_mock16(mesh_device):
     a.run_p2()
     cb_report(mesh_device, a, lambda c: a._p2_chip(c, "all"), (("root", (0, 0)), ("head", (1, 0)), ("other", (0, 1))), program="p2")
     for coord in ((0, 0), (1, 0), (0, 1)):
+        for name, proc, noc, cores in A.noc_audit(a._p2_chip(coord, "all")[0]):
+            logger.info(f"HY4_MK8A p2 mock 16 rows chip {coord} NoC: {name} on RISC {proc}, NoC {noc}, {cores} cores")
         ops = a.parsed.get(("p2", coord))
         logger.info(f"HY4_MK8A p2 mock 16 rows chip {coord}: sender ops {ops[5] if ops else 0} of 16")
     logger.info("HY4_MK8A p2 mock 16 rows: P2 and its attention stage compiled")
@@ -398,6 +418,31 @@ def test_rung(mesh_device, rung):
     a.run_p2(stage)
     ttnn.synchronize_device(mesh_device)
     check_p2(case, stage, f"p2 {rung} step 2")
+
+
+MASKS16 = {"all": 0xFFFF, "nine": 0x01FF, "sparse": 0xA5C3, "second": 0xFF00, "one": 0x0100}
+
+
+@galaxy
+@pytest.mark.parametrize("mask", list(MASKS16))
+@pytest.mark.parametrize("rung", ["attn_solo", "solo", "solo_x4", "pair_col", "pair_row", "square", "galaxy"])
+def test_rung16(mesh_device, rung, mask):
+    """P2 at 16 token rows (two sub-passes of 8 and a row mask; PLAN.md section 19), the rungs of test_rung. Masks:
+    every row; 9 rows (the least the host gives the 16-row programs when it packs live rows low); rows scattered
+    over both sub-passes; the second sub-pass only and a single row of it (a first sub-pass without a live row: its
+    ops are handed over with 0 bytes)."""
+    chips, stage = RUNGS[rung]
+    kw = dict(virtual=(list(range(1, 8)), [1, 2, 3])) if rung == "solo_x4" else {}
+    case = Case2(mesh_device, chips=chips, rows=16, mask=MASKS16[mask], sink_args=True, **kw)
+    a = case.a
+    for step in ("", " step 2"):  # the second step: the same inputs through the same words, landings and stagings
+        case.prefill()
+        ttnn.synchronize_device(mesh_device)
+        a.run_p2(stage)
+        if A.is_mock():
+            return
+        ttnn.synchronize_device(mesh_device)
+        check_p2(case, stage, f"p2 16 rows {rung} mask {mask}{step}")
 
 
 @galaxy

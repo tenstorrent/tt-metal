@@ -289,6 +289,38 @@ def _cb_roles(kernel):
     return None
 
 
+def noc_audit(desc):
+    """Which data-movement processor of which cores runs which kernel on which NoC index, from a chip's built
+    program descriptor: [(kernel, processor 0 | 1, NoC 0 | 1, number of cores)]. Asserts that no two processors of
+    a core issue their transactions on the same NoC index (two RISCs with transactions outstanding on one NoC share
+    its command buffers and its counters of issued and acknowledged transactions)."""
+    per_core, rows = {}, []
+    for kernel in desc.kernels:
+        cfg = kernel.config
+        if isinstance(cfg, ttnn.ComputeConfigDescriptor):
+            continue
+        if isinstance(cfg, ttnn.ReaderConfigDescriptor):  # (tt_metal ReaderDataMovementConfig: RISCV_1 on NOC_0)
+            proc, noc = 1, 0
+        elif isinstance(cfg, ttnn.WriterConfigDescriptor):  # (WriterDataMovementConfig: RISCV_0 on NOC_1)
+            proc, noc = 0, 1
+        else:
+            # (by name: these enums do not compare equal to their module constants from Python; NOC_0 prints as
+            # RISCV_0_default, NOC_1 as RISCV_1_default)
+            proc_name, noc_name = str(cfg.processor), str(cfg.noc)
+            assert proc_name.endswith(("RISCV_0", "RISCV_1")) and noc_name.endswith(("RISCV_0_default", "RISCV_1_default", "NOC_0", "NOC_1")), (proc_name, noc_name)
+            proc = 0 if proc_name.endswith("RISCV_0") else 1
+            noc = 0 if noc_name.endswith(("RISCV_0_default", "NOC_0")) else 1
+        name = Path(str(kernel.kernel_source)).name
+        cores = [(c.x, c.y) for c in ttnn.corerange_to_cores(kernel.core_ranges)]
+        rows.append((name, proc, noc, len(cores)))
+        for core in cores:
+            per_core.setdefault(core, []).append((proc, noc, name))
+    for core, uses in per_core.items():
+        assert len({p for p, _, _ in uses}) == len(uses), f"two kernels on one processor of core {core}: {uses}"
+        assert len({n for _, n, _ in uses}) == len(uses), f"two processors of core {core} on one NoC index: {uses}"
+    return rows
+
+
 class _Renamed:
     """A kernel descriptor's arguments under another source name (for _cb_roles)."""
 
@@ -435,6 +467,13 @@ class AttnLayer:
         self.xn = self.site.empty_rows(ttnn.bfloat16)
         self.y = self.site.empty_rows(ttnn.float32)
         self.f = self.site.empty_rows(ttnn.bfloat16)
+        if rows != L.ROWS:
+            # F at 16 rows is twice the site's row tensor (the site at 16 rows is rung (c)): a buffer of its own on
+            # the site's cores, a core's share of the payload each, in the reduce's order
+            (ox, oy), per_row = SITE["origin"], SITE["per_row"]
+            f_cores = rect_cores(((ox, oy), (ox + per_row - 1, oy + SITE["num_cores"] // per_row - 1)))
+            assert f_cores == [(k.x, k.y) for k in self.site.cores], "F: the site's cores in row-major order"
+            self.f = tp.core_buffer(mesh_device, rect_set((f_cores[0], f_cores[-1])), self.lay.payload // len(f_cores))
         self.streams = self.site.streams_to_device(torch.zeros(L.ROWS, 4, HIDDEN))
         self.gamma = self.table = None
         self.site_index = 0
@@ -1309,6 +1348,9 @@ class AttnLayer:
     def read_root(self):
         """What the root's site holds: y [8, 6144] fp32, 1 / RMS [8], x [8, 6144] (the BF16 it broadcast), F."""
         root = self.topo.chip(self.topo.root)
+        if self.rows != L.ROWS:  # (16 rows, P2 only: F [16, 6144] from its own buffer, [16, 32] tiles in core order)
+            raw = ttnn.to_torch(ttnn.get_device_tensors(self.f)[root]).float()
+            return {"f": L.from_row_tiles(raw.reshape(-1, self.lay.row_tile // 2))}
         m = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[root]).float()[0, 0]
         rows = lambda t: ihc_layout.pages_to_rows(m(t))
         stat = ihc_layout.stat_from_page(m(self.site.stat)[:, :32])
@@ -1381,9 +1423,10 @@ class AttnLayer:
         for coord in self.topo.chips:
             for g, core in enumerate(MERGE):
                 raw = b"".join(bf16_bytes(L.to_row_tiles(q_lat[h])) for h in range(8 * g, 8 * g + 8))
-                updates[(coord, core)] = [(A_M_QUERY, raw)]
+                updates[(coord, core)] = [(self.lay.m_query, raw)]
                 words[(coord, core)] = {W_QARR: sum(1 for cc in self.topo.chips if self.topo.chip(cc) // 4 == g)}
-            updates[(coord, PRE_HUB)] = [(A_PRE_OUT + P.PRE_GATE * ROW_TILE, bf16_bytes(L.to_row_tiles(gates[coord])))]
+            gate = (self.lay.pre_out + P.PRE_GATE * self.lay.row_tile, bf16_bytes(L.to_row_tiles(gates[coord])))
+            updates[(coord, PRE_HUB)] = [gate]
         return updates, words
 
     @staticmethod
@@ -1393,17 +1436,27 @@ class AttnLayer:
         ms[:, 0], ms[:, 1] = m, s
         return bf16_bytes(SL.pack_tiny(ms)) + bf16_bytes(SL.pack_tiny(o))
 
-    def p2_virtual_prefill(self, col_partials, row_partials):
+    def p2_virtual_prefill(self, col_partials, row_partials, mask=None):
         """The landings of the virtual partners of the one chip that takes part, as (arena updates, word values):
         col_partials {mesh row: [per user (O [8, 512], max [8], sum [8])]}, row_partials {mesh column: the same}:
-        what each partner would have landed for this chip's head group."""
+        what each partner would have landed for this chip's head group. 16 rows: per sub-pass with a live row
+        (``mask``) the partials of its live rows, in row order, in the sub-pass's slot of the landing, and as many
+        arrivals counted as there are such sub-passes."""
         (coord,) = self.topo.chips
+        mask = (1 << self.rows) - 1 if mask is None else mask
         updates, words = {}, {}
-        for table, offset, word in ((col_partials, A_M_COL, W_COLARR), (row_partials, A_M_ROW, W_ROWARR)):
+        for table, offset, word in ((col_partials, self.lay.m_col, W_COLARR), (row_partials, self.lay.m_row, W_ROWARR)):
             for index, users in table.items():
-                raw = b"".join(self.partial_bytes(*p) for p in users)
-                updates.setdefault((coord, MERGE[index]), []).append((offset, raw))
-                words.setdefault((coord, MERGE[index]), {})[word] = 1
+                arrivals = 0
+                for p in range(self.lay.subpasses):
+                    live = [u for u in range(L.ROWS * p, L.ROWS * (p + 1)) if (mask >> u) & 1]
+                    if not live:
+                        continue
+                    raw = b"".join(self.partial_bytes(*users[u]) for u in live)
+                    updates.setdefault((coord, MERGE[index]), []).append((offset + p * GROUP_BYTES, raw))
+                    arrivals += 1
+                if arrivals:
+                    words.setdefault((coord, MERGE[index]), {})[word] = arrivals
         return updates, words
 
     def read_p2(self, coord, image=None):
@@ -1412,15 +1465,19 @@ class AttnLayer:
         it [8, 512]; the chip's partial of the sublayer output [8, 6144]; the post group's status words."""
         image = self.read_arena(coord) if image is None else image
         tiles = lambda core, off, n: L.from_row_tiles(bytes_bf16(self.arena_bytes(image, core, off, n * ROW_TILE), (n, ROW_TILE // 2)))
-        users, groups = L.ROWS, 8
+        users, groups, lay = self.rows, 8, self.lay
+        # (the hubs' buffers hold [rows, 32] tiles; a partial is [8 heads, 32] tiles whatever the rows, and the one of
+        # user u is on S-block u % 8, the second of a core's two behind the first)
+        hub = lambda off, n: L.from_row_tiles(bytes_bf16(self.arena_bytes(image, POST_HUB, off, n * lay.row_tile), (n, lay.row_tile // 2)))
         o = torch.zeros(users, 64, L.KV_LORA)
         m, sm_ = torch.zeros(users, 64), torch.zeros(users, 64)
         for u in range(users):
             for g in range(groups):
-                part = tiles(self.sm.blocks[u].attention[g], A_ATT_FINAL, PART // ROW_TILE)  # [8 heads, 17 * 32]
+                core = self.sm.blocks[u % groups].attention[g]
+                part = tiles(core, lay.att_final + (u // groups) * PART, PART // ROW_TILE)  # [8 heads, 17 * 32]
                 m[u, 8 * g : 8 * g + 8], sm_[u, 8 * g : 8 * g + 8] = part[:, 0], part[:, 1]
                 o[u, 8 * g : 8 * g + 8] = part[:, L.TILE :]
-        x = tiles(POST_HUB, A_POST_X, P.POST_X_TILES)
+        x = hub(lay.post_x, P.POST_X_TILES)
         n_ctx = L.HEADS_PER_CHIP * L.KV_LORA
         return {
             "o": o,
@@ -1428,7 +1485,7 @@ class AttnLayer:
             "sum": sm_,
             "ctx": x[:, :n_ctx].reshape(users, L.HEADS_PER_CHIP, L.KV_LORA).permute(1, 0, 2),
             "gate": x[:, n_ctx:],
-            "out": tiles(POST_HUB, A_POST_OUT, HIDDEN // L.TILE),
+            "out": hub(lay.post_out, HIDDEN // L.TILE),
             "status": self.proj_status(image, self.post),
         }
 
