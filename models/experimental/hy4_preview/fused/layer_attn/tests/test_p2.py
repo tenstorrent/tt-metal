@@ -201,7 +201,7 @@ def check_p2(case, stage, label):
         v = got[coord]
         if any(v["status"][1:6]):
             failed.append(f"chip {coord} post group status {[hex(w) for w in v['status'][:6]]}")
-        srcs_r, srcs_c = a.p2_sources(coord)
+        srcs_r, srcs_c = ([], []) if case.virtual is not None else a.p2_sources(coord)
         peers = [(r, c)] + [(g, c) for g in srcs_r]
         for k in srcs_c:
             peers += [(r, k)] + [(g, k) for g in a.p2_sources((r, k))[0]]
@@ -239,13 +239,16 @@ def check_p2(case, stage, label):
         (coord,) = topo.chips
         g = case.virtual[0][-1]
         v = got[coord]
-        want = b"".join(
-            a.partial_bytes(v["o"][u, 8 * g : 8 * g + 8], v["max"][u, 8 * g : 8 * g + 8], v["sum"][u, 8 * g : 8 * g + 8])
-            for u in range(cfg.users)
-        )
         sent = a.arena_bytes(images[coord], A.VIRT, 0, A.GROUP_BYTES)
-        logger.info(f"HY4_MK8A {label}: the last column op's payload (head group {g}) {'equals' if sent == want else 'DIFFERS from'} the chip's partials")
-        if sent != want:
+        tiles = A.PART // A.ROW_TILE
+        same = True
+        for u in range(cfg.users):  # [max / sum tile | 16 O tiles] per user; the tile's other columns are the LLK's own
+            part = L.from_row_tiles(A.bytes_bf16(sent[u * A.PART : (u + 1) * A.PART], (tiles, A.ROW_TILE // 2)))
+            heads = slice(8 * g, 8 * g + 8)
+            same &= torch.equal(part[:, 0], v["max"][u, heads]) and torch.equal(part[:, 1], v["sum"][u, heads])
+            same &= torch.equal(part[:, L.TILE :], v["o"][u, heads])
+        logger.info(f"HY4_MK8A {label}: the last column op's payload (head group {g}) {'equals' if same else 'DIFFERS from'} the chip's partials")
+        if not same:
             failed.append(f"the payload of the column op for group {g} differs from the partials")
     f = a.read_root()["f"]
     model = two_stage_sum(a, partials)
