@@ -53,14 +53,15 @@ from models.experimental.hy4_preview.tt import prefill_bridge as pb
 
 MESH = (8, 4)
 CHIPS = 32
-LAYERS = 6
+LAYERS = int(os.environ.get("HY4_CHAIN_LAYERS", "6"))  # 6, 12, 24, 48, 78: the depths with a decode golden
 TRACE_REGION = 128 << 20
 FIRST_WAIT = 100_000_000
 PROMPT = int(os.environ.get("HY4_CHAIN_PROMPT", "31"))
 BLOCK = 1 if PROMPT < 512 else 4
 MOE_FIDELITY = os.environ.get("HY4_MOE_FIDELITY", "p02")
 JOB = os.environ.get("HY4_CHAIN_TRACE_JOB", "A")  # A: capture and one replay, then stop; B: the replays and the latency
-DUMP = f"/mnt/data/zni/hy4/logs/mk11_chain_P{PROMPT}_{MOE_FIDELITY}.pt"
+DUMP = f"/mnt/data/zni/hy4/logs/mk11_chain{'' if LAYERS == 6 else f'_L{LAYERS}'}_P{PROMPT}_{MOE_FIDELITY}.pt"
+GOLDEN_STEPS = {31: 32, 33: 32, 1022: 6, 5118: 6}
 galaxy = pytest.mark.parametrize(
     "device_params, mesh_device", [(dict(pb.device_params(), trace_region_size=TRACE_REGION), MESH)], indirect=True, ids=["8x4"]
 )
@@ -81,7 +82,7 @@ def row_of(p):
 
 def step_indices(batch):
     """The golden's step indices of the 8 users of batch ``batch``."""
-    golden_steps = {31: 32, 1022: 6}[PROMPT]
+    golden_steps = hf_harness.find_decode_golden(LAYERS, PROMPT)["meta"]["steps"] if batch else GOLDEN_STEPS[PROMPT]
     if golden_steps >= 8 * (batch + 1):
         return list(range(8 * batch, 8 * batch + 8))
     assert batch == 0
@@ -122,6 +123,11 @@ class Chain:
             st.add_layer(n, lw, sink, 2 * n, 2 * n + 1, cache_layer=n, dense=dense, router_weight=rw, router_bias=rb)
             if n < 6 or n % 6 == 5:
                 logger.info(f"HY4_MK11 chain: layer {n} loaded ({time.perf_counter() - t0:.0f} s), L1 tensors {st.l1_bytes()} B per core")
+        dram = pb.dram(mesh_device)
+        logger.info(
+            f"HY4_MK11 chain: {layers} layers loaded in {time.perf_counter() - t0:.0f} s; L1 tensors {st.l1_bytes()} B per core; DRAM "
+            f"{ {k: round(v, 3) if isinstance(v, float) else v for k, v in dram.items()} }; program-cache entries {mesh_device.num_program_cache_entries()}"
+        )
         max_rows = row_of(self.N + g["meta"]["steps"] - 2) + 1
         self.cfg = SL.SparseMlaConfig(rows_per_slot=32 * -(-max_rows // 32), num_layers=layers)
         self.kv = self.sel = None
@@ -357,7 +363,7 @@ def table(records, heads, label):
 def test_accuracy(mesh_device):
     chain = Chain(mesh_device)
     st = chain.st
-    batches = int(os.environ.get("HY4_CHAIN_BATCHES", "4" if PROMPT == 31 else "1"))
+    batches = int(os.environ.get("HY4_CHAIN_BATCHES", "4" if PROMPT in (31, 33) else "1"))
     try:
         if is_mock():
             chain.set_batch(0)
@@ -387,6 +393,19 @@ def test_accuracy(mesh_device):
             for kind, v in canary.items():
                 assert v["found"] == 0 and v["timeouts"] == 0 and v["checks"] == v["runs"], f"{label}: canary {kind}: {v}"
         logger.info(f"HY4_MK11 chain: program-cache entries after {batches} steps {mesh_device.num_program_cache_entries()}")
+        programs = st.step_programs()
+        chain.reset_streams()
+        ttnn.synchronize_device(mesh_device)
+        start = time.perf_counter()
+        Stack.launch(programs)
+        ttnn.synchronize_device(mesh_device)
+        took = time.perf_counter() - start
+        status = st.status()
+        logger.info(
+            f"HY4_MK11 chain: the {len(programs)} launches of a step of {chain.n} layers UNTRACED, back to back, one synchronize: "
+            f"{1e3 * took:.1f} ms ({1e6 * took / len(programs):.0f} us per launch); words {status or 'at rest'}"
+        )
+        assert not status, f"words not at rest after the untimed step: {status}"
         table(records, heads, f"chain P{PROMPT} [{MOE_FIDELITY}] untraced")
         torch.save({"prompt": PROMPT, "fidelity": MOE_FIDELITY, "block": BLOCK, "steps": dump}, DUMP)
         logger.info(f"HY4_MK11 chain: the device's stages and the stored rows of {len(dump)} steps saved to {DUMP} (test_control reads it)")
