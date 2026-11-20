@@ -349,32 +349,62 @@ Per live row: 34 us at 4 rows, 19 to 21 at 8, 14 to 16 at 16, 10 to 12 at 32: th
 from 4 to 32 rows. The experts are the part that scales with the union alone; everything else is the price of the
 geometry. (The union for mixed blocks, "4 conversations x 4", is my interpolation between the two measured cases.)
 
-### 14.3 What has to be solved first (in this order)
-1. The router cores' cut. 19 us for 8 rows today, all of it instructions on one BRISC per column (256 candidates at
-   about 37 instructions, 2 ns each). It scales with R. Candidates: (a) the NCRISC of the same core, idle once the
-   weights are in, takes half of the rows (bit-equal lists, one local hand-over word); (b) the bias added and the
-   comparison key formed in the SFPU (FP32 bits compare as integers; the tie rule becomes the host router's FP32
-   one instead of Q30: picks must be re-measured on the 640 rows); (c) rows finished on idle expert cores (R cores
-   for R rows, 256 candidates each from raw score rows: 13 us whatever R). (c) is the one that does not grow with R.
-2. L1: x as a per-role buffer, the partial buffer as a ring on the finishers, the activation buffer on the down
-   cores and the hub only, the output written straight to the transport. Without these R = 16 does not fit on a
-   gate|up core; with them R = 32 leaves about 300 KB (E; the mock gives the real figure).
-3. Finisher count against R (6 / 6 to 8 / 12) with the relay.
-4. MAX_SLOTS 160 and the meta page.
-5. The transports' landings with 8 reduce cores (layer_common: not this piece's).
+### 14.3 The form that was decided (lead, 2026-11-20): sub-passes of 8 rows, the experts streamed once
+R = 16 is TWO sub-passes of 8 rows through the same buffers inside one program (one launch, one set of fabric
+connections and weight streams), R = 32 four; a row mask per pass; a sub-pass with no live row costs its launch
+share only. For this half that splits the work in two kinds:
+* 8 rows at a time, as built: the root's site and X1' (x of sub-pass s), the finisher's arithmetic (a unit is now
+  slot x pair x sub-pass: the 8-row kernel as it is), every tile ([8, 32]) and every transport payload (per
+  sub-pass).
+* once for all sub-passes: the router's weight stream, the union, the experts' streams. That is where the gain is: a
+  block of 4 consecutive rows of one conversation has a union of 21, 8 rows 34 (X), so 16 rows as four such blocks
+  are nearer 60 to 70 experts than the 87 of 16 unrelated rows, and they are read once.
+What "once" needs, and the smallest change that gives it (section 14.1's 16-row matmul and tile layouts are NOT
+needed; `hifi_mm16` stays unused):
+| core | change | why it is enough |
+|---|---|---|
+| gate\|up | x of every sub-pass resident before the first expert block (S x 192 row tiles in its x buffer); per weight block ONE `hifi_mm_block` call per live sub-pass on the same block before it is popped (in0 index offset s x 192, DEST tiles 2 s and 2 s + 1), one FP32 merge over the 2 S tiles, 2 S partial tiles to the finisher | the weights are streamed once and unpacked S times from L1: 0.8 us per piece and sub-pass (X: 48 K x 2 tiles at p02) against 6.9 us of stream per piece (M), so the stream still bounds at S = 4. DEST: 4 FP32 tiles at S = 2 is what DefaultSplitAcc holds; S = 4 needs DenseSplitAcc (8) |
+| finisher | S x the units, each as today; the scale tile per (slot, sub-pass) from w[s x 8 + r][slot]; partial buffer entries per (unit, sub-pass) | 6 finishers spend about 14 of 62 us working for 16 to 18 units today (M: 44 to 51 us waiting for partial sums): 2 x the units fits, 4 x wants 8 to 12 finishers (free with the relay: they no longer multicast) |
+| down | per slot one `hifi_mm_block` call per live sub-pass on the same weight block (activation tiles of that sub-pass), outputs in DEST tiles s x cols ..: cols x S = 12 tiles at S = 2: the plain Dense layout holds 16 tiles of 8 rows (no split accumulators, so no merge; 2 ns per MVMUL instead of 1: 0.2 us per slot and sub-pass); output buffer and pack x S | S = 4 is 24 tiles: 6 down cores a bank (4 columns each: 16 tiles) or two DEST rounds; to decide with the placement, not needed for the rung |
+| router cores | one stream pass, two matmul calls per block (x of sub-pass 0 and 1), two score tiles; the rows' cut and merge for 16 rows | with the weights buffered the second call adds its matmul only; the cut is the cost that doubles (19 us per 8 rows on one RISC, M): see 14.5 |
+| hub | waits for the x of every live sub-pass (the transport's counter per sub-pass), ONE union over the live rows of all sub-passes, w[S x 8][slots] in the meta page (MAX_SLOTS 160 from S = 2 with unrelated rows), the row mask S x 8 bits wide; relays activation tiles per (slot, sub-pass) | the union code is a loop bound; the meta page grows from 4.4 to 8.3 KB at S = 2 |
+A sub-pass whose rows are all masked: the hub knows it from the mask and says so in the meta page (a bitmap of live
+sub-passes); the gate|up and down cores skip its matmul call, the finisher its units: nothing of it is computed.
 
-### 14.4 The smallest rung that shows a 16-row MoE chip program
-One chip, given routing (hub.cpp, no router), TP 32 share, `RoutedExperts(rows=16)` as a new constructor parameter
-(default 8: every buffer shape, `to_row_tiles`, `meta_words`, the ROWS define), max_slots 33:
-* kernels: gate_up_compute_hifi.cpp and down_compute_hifi.cpp calling `hifi_mm16_block_init` / `hifi_mm16_block`
-  when ROWS is 16 (Default / Dense layout, no merge); finish_compute.cpp's SFPU row loops over ROWS / 2 register
-  groups a face (four instead of two; projections' note in fidelity GUIDE 8 lists the same change) and the
-  finisher's scale tile for 16 rows; nothing else: readers, writers, hubs and the relay move bytes and counts.
-* L1 on one chip with max_slots 33: x 196 KB as hub tensor and CB, partial buffer 6 slots x 16 tiles x 2 KB = 190 KB,
-  activation 68 KB: fits without the restructuring of 14.3 (2).
-* checks: the output of 16 rows against `partial_golden` with BFP4-rounded weights (the 8-row threshold), rows
-  0..7 bit-equal to the 8-row program on the same x and union (the 16-row matmul accumulates each row on its own),
-  the static audits, then the traced latency for unions of 16 / 32 against the 8-row program: the per-slot cost at
-  16 rows (expected: unchanged while the stream bounds it).
-* ladder: mock; one chip (a new compute form: health test after it); then the router with 16 rows as its own rung.
-Not in the rung: the transports and the site at 16 rows (other pieces), 32 rows (needs the matmul form first).
+### 14.4 L1 at S = 2 (E; the mock gives the real figures)
+x: 196 KB on the hub (tensor) and as a buffer on the 48 gate|up and 8 router cores (not on the others: today it is a
+whole-grid buffer, which only works because 98 KB fit everywhere). Partial buffer: today every slot of the run on
+every core, 180 KB; per (unit, sub-pass) that is 360 KB: it must become what the finishers alone hold. Activation
+buffer 68 -> 135 KB on the down cores and the hub. Output buffer 98 -> 196 KB on the hub. A gate|up core: x 196 +
+weight ring 166 + 4 partial tiles 8 + meta 9 = about 380 KB of buffers against 521 KB today once the two whole-grid
+buffers are per role: it fits with the layer's 702 KB of tensors; a router core with the weights buffered (295 KB) +
+x 196 KB = about 500 KB: fits (it has 647 KB of buffers in today's "all" build because of the whole-grid buffers).
+
+### 14.5 What has to be solved first (in this order)
+1. The buffers per role (x, partials, activations): without it S = 2 does not fit on a gate|up core.
+2. The router cores' cut: 19 us per 8 rows on one BRISC (M), 38 us at S = 2. router_cut2 (the core's NCRISC takes
+   half) brings 8 rows to about 10 us (E until run); for S = 2 and more the rows have to go to more RISCs: the
+   finisher cores and the idle rows of the expert rectangles do nothing before the release (R cores for R rows from
+   raw score rows: 256 candidates each, about 13 us whatever R, E).
+3. Finisher count against S with the relay.
+4. MAX_SLOTS 160, the meta page, the mask's width.
+5. The transports' and the site's side of a sub-pass (layer_common, ihc_site: not this piece's): x of sub-pass s as its
+   own broadcast with its own arrival count; X6's payload S x 98 KB or one reduce per sub-pass.
+
+### 14.6 The smallest rung that shows 16 rows in one stream pass on one chip
+`RoutedExperts(sub_passes=2)` (default 1: nothing changes), given routing (hub.cpp), TP 32 share, max_slots 33, the
+host writes x for both sub-passes and one union with w[16][slots]:
+* Python: buffer shapes x S (x, activation, partial, output, meta weights), `SUBS` as a define next to `ROWS`, the
+  host side of x / meta / output for [S x 8, ...].
+* kernels: gate_up_compute_hifi.cpp and down_compute_hifi.cpp: the loop over sub-passes around the existing
+  `hifi_mm_block` call (index and DEST offsets as in 14.3), merge and pack over S x the tiles, down's layout Dense;
+  gate_up_writer.cpp, finish_writer.cpp / finish_compute.cpp, down_writer.cpp: counts and buffer indices x S (a unit's
+  index gains the sub-pass); hub.cpp: the meta page for S x 8 rows. No new matmul form, no new hand-over, no new wait:
+  every counter keeps its single writer, and the audits (cb_audit, feed_audit with S) say whether a compute kernel
+  is fed what it waits for at every union size before the board does.
+* checks: rows 0..7 and 8..15 each bit-equal to the 8-row program run on that sub-pass's x with the same union
+  (each call accumulates its own DEST tiles; the union is the same list); then a masked second sub-pass equal to
+  the 8-row program in output AND in time; the traced latency for unions of 16 / 32 / 48 against the 8-row program:
+  the per-slot cost should stay the stream's (1.25 us) and the second sub-pass should cost its finisher units.
+* ladder: mock with the audits; one chip (compute kernels changed: a note first, the health test after); then the
+  router with two sub-passes as its own rung; 32 chips only with the transports' side of a sub-pass.
