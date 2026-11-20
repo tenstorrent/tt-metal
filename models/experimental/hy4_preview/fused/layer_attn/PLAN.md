@@ -1403,7 +1403,24 @@ streams; it owns its transport's words and its groups' go words. `tests/test_p2.
 | with the 8-row program set beside it | 597,696 (+ 12,928) |
 | worst core, 16-row P2 | 772,800 + 597,696 = 1,370,496 of 1,427,520 (57,024 free) |
 | worst core, 8-row P2 / 8-row P1 on the shared layout | 1,327,488 / 861,504 |
-Not run on the board: the proven 8-row programs with every arena offset changed (the kernels are the same text).
+**On the board (2026-11-20; ladder S1 to S4, each job alone, P2 solo after each, the collective test after the
+multi-chip ones; all passed):** the two P2s in turn on one arena (8 rows | 16 rows with 9 live | 8 rows | 16 rows
+with 16 live; `test_p2.py::test_shared`; the words never written after the layers exist, at rest after every
+launch, hand-overs closed as asked x launches) on one chip, with host-written partners, on a column pair, a row
+pair and 32 chips (`mk8a_shared_solo`, `_solo_x4`, `_pair_col`, `_pair_row`, `_galaxy`); the 8-row P1 at the 16-row
+offsets on 1, 2 and 32 chips (`HY4_ATTN_SHARED=1 test_p1.py`, `mk8a_shared_p1_*`); and the whole 8-row step (P1 +
+P2, layer 1) in turn with the 16-row P2 on 32 chips, running each time on the arena as the 16-row P2 left it
+(`test_layer.py::test_shared_step`, `mk8a_shared_step3`):
+| F of the 8-row step, layer 1 | relative rms difference |
+|---|---|
+| between three runs on a layer of its own (the yardstick: the merges take partials in arrival order) | 2.36e-3 (17,792 and 15,917 of 49,152 elements differ) |
+| between the turns on the shared layout | 1.45e-3, 1.84e-3 |
+| shared layout against own layer | 2.47e-3 |
+| against the reference on the stored rows, shared layout / own layer | pcc 0.999422 / 0.999422, gain 0.9969 / 0.9969, rel rms 3.406e-2 / 3.405e-2 |
+So the step on the shared layout is the step on its own layer within what two runs of the latter differ by. (Two
+earlier runs of that test failed through the test: an assert of bit-equal F, and a 16-row host holding other
+weights than the 8-row set was given, which the set then silently ran on; the latter is fixed and asserted:
+`streams_from`.) Still open: the alternation without any host arena write needs P1 at 16 rows (rung (c)).
 
 ### 19.12 The two sub-passes' merge chains interleaved on one merge core (ESTIMATE ONLY, 2026-11-20; nothing built)
 The question (lead): instead of 16 merge cores, can a merge core take the second sub-pass's local partial and column
