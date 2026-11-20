@@ -192,7 +192,10 @@ def check_p2(case, stage, label):
             closed = [int(words[coord][sender][A.W_HAND + 4 * k + 3]) for k in range(len(asked))]
             if closed != asked:
                 failed.append(f"chip {coord}: the sender closed {closed} hand-overs per op, asked {asked}")
-        logger.info(f"HY4_MK8A {label}: hand-overs closed per op as asked on {len(a.hand_overs)} chips: {sorted(set(map(tuple, a.hand_overs.values())))}")
+        logger.info(
+            f"HY4_MK8A {label}: hand-overs asked per op on {len(a.hand_overs)} chips {sorted(set(map(tuple, a.hand_overs.values())))}; "
+            f"chips whose sender closed another number: {sum(1 for f in failed if 'hand-overs per op' in f)}"
+        )
     if stage != "all":  # nobody takes the partials' counts: one per merge core, 8 per other head group on the sender
         # (16 rows: byte p of a count word counts the live rows of sub-pass p)
         subs = [(case.mask >> (8 * p)) & 0xFF for p in range(case.n_rows // 8)]
