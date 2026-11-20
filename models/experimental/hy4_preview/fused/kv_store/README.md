@@ -1,7 +1,7 @@
 # `fused/kv_store`: a paged KV store for every live conversation
 
 The design is `/mnt/data/zni/hy4/kernel/KV_STORE.md` (sections 0, 1, 4 option 3, 7, appendix). State: 2026-11-20
-00:05 UTC. (M) measured on this Galaxy, (S) simulated, (E) estimate.
+00:37 UTC. (M) measured on this Galaxy, (S) simulated, (E) estimate.
 
 ## What exists
 
@@ -182,9 +182,9 @@ is 1.8 % of a one-pass request as it is.
 Unchanged from the study except where marked.
 1. Experts: which single layout, and is the expert -> chip map stable across builds?
 2. tp32: when? (6.2 M -> 8.9 M tokens.)
-3. Workbench: does anything in the runtime remember a slot's CONTENT between calls (push planner's cached plan,
-   `_push.prefetched`, the captured trace), so that rows of user 0 replaced by `kv_copy` between requests would be
-   seen stale? Is the `compile()` warm-up of user 0 `[0, 4096)` harmless?
+3. Workbench: ANSWERED here (section "End to end with the prefill stack"): nothing in the runtime remembers a
+   slot's content between calls; replacing the rows of user 0 with `kv_copy` between requests gives bit-equal
+   caches at 6 and 78 layers. Worth the owner's confirmation that this is a property he means to keep.
 4. Frame table in the four cache ops (3a): acceptable as an optional tensor argument, and in which order? NEW: the
    table format this piece settled on is one uint32 "frame base" (bytes inside a bank) per 8192 tokens, the same
    for every chip and bank, plus one per-layer slot step; the ops could take exactly `kv_frames.hpp`.
