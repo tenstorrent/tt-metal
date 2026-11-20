@@ -1456,10 +1456,11 @@ min); top-1:
 |---|---|---|
 | exact weights, the golden's rows | 0.992658 (0.96598); 32 | 0.99196 (0.96701); 8 |
 | exact, stored rows | 0.988591 (0.95959); 31 | 0.99619 (0.99359); 8 |
-| exact, stored x 1.0430 | (mk11_ctl78_P31_scaled) | 0.99712 (0.99459); 8 |
-| BFP4 experts, the golden's rows | (mk11_ctl78_P31_bfp4) | 0.990450 (0.97854); 8 |
-| BFP4 experts, stored x 1.0430 | (mk11_ctl78_P31_bfp4) | 0.989713 (0.97909); 8 |
-| device | 0.972620 (0.81886); 29 | 0.983929 (0.96399); 8 |
+| exact, stored x 1.0430 | 0.991195 (0.96303); 32 (mk11_ctl78_P31_scaled) | 0.99712 (0.99459); 8 |
+| BFP4 experts, the golden's rows | 0.975356 (0.81845); 30: steps 0 and 27 (margin 0.346) (mk11_ctl78_P31_bfp4) | 0.990450 (0.97854); 8 |
+| BFP4 experts, stored x 1.0430 | 0.974400 (0.81768); 30: steps 0 and 27 | 0.989713 (0.97909); 8 |
+| device | 0.972620 (0.81886); 29: steps 0, 27 and 23 (margin 0.240) | 0.983929 (0.96399); 8 |
+| the reference against itself (batch of 2 against 1) | 0.992596 (0.96279); 32 | |
 
 Step 0's row alone (golden token 802, runner-up 3061, the golden's margin 1.658 logits), every variant free-running
 from the embedding on that row:
@@ -1516,3 +1517,104 @@ The goldens' queue: the P1000 second recording finished 08:46 UTC; the queue scr
 (its file had been edited while bash was reading it) without its end line, so the chain waiting to record the
 78-layer P3000 would have waited for ever; the end line was written by hand and the recording started at 08:54 UTC
 (mk11_goldens_long78). A script that is running is not edited: copy it.
+
+## 39. The 78-layer P3000 on the device; where the device leaves its formats' control (2026-11-20 10:19 UTC; mk11_b78_P3000, health 44a/b)
+
+P3000 T6 (BOS + the head of heapq.py; the reference continues the file, ' child position\n    while child', top-1
+p 1.000, margins 9.4 to 15.6 logits), 8 rows, untraced, latent_scale 1.0430, the first context above the top-k at
+78 layers: 21 per-layer selection tables from the golden's indexer (2,048 picks of 3,000 to 3,005 positions a row).
+Before the run the mock tests on HEAD 4b2310d44ea (63 lines equal to the record, mk11_c_mock3) and the same command
+on the mock (mk11_b78_P3000_mock). Every status empty, canary 0 of 546 + 546 checks; 585 s.
+| | P3000 |
+|---|---|
+| greedy token = the reference's; top 5 | 8 of 8 rows (6 of 6 steps); 8 |
+| logits pcc (row min) | 0.994676 (0.98363) |
+| attn_out pcc, min per block of 6 | 0.9983 0.9985 0.9983 0.9976 0.9962 0.9968 0.9962 0.9945 0.9965 0.9904 0.9922 0.9848 0.9917 |
+| attn_out gain, mean per block | 0.992 0.994 0.996 0.987 0.985 0.987 0.987 0.988 0.986 0.984 0.986 0.979 0.988 |
+| mlp_out pcc, min per block | 0.9888 0.9747 0.9805 0.9750 0.9670 0.9763 0.9581 0.9655 0.9723 0.9374 0.8887 0.8886 0.9556 |
+| streams pcc after layers 5, 11, .., 77 | 0.9980 0.9977 0.9982 0.9981 0.9965 0.9963 0.9942 0.9947 0.9929 0.9824 0.9783 0.9818 0.9876 |
+| streams gain after layers 5, 11, .., 77 | 0.994 0.993 0.995 0.994 0.989 0.983 0.982 0.983 0.979 0.965 0.964 0.966 0.974 |
+| picks shared with the reference; rows with its 8 experts; a host router on the device's x | 91.4 %; 46.4 %; 613 of 616 |
+Four contexts at 78 layers on the corrected reference: P1022 8 of 8, the clean P1000 8 of 8, P3000 8 of 8, P31 29 of
+32. The reference's last two layers write little on all six steps of P3000 too (0.38 to 0.69 of the incoming
+streams); the device's first decode step there is its best row (streams 0.990 at layer 75).
+
+The device against the control with its formats, row by row, on P1022's six steps (mk11_ctlrows_P1022_r6): logits
+pcc per step, device / control: 0.9857 / 0.9865, 0.9677 / 0.9921, 0.9772 / 0.9791, 0.9820 / 0.9830, 0.9973 / 0.9976,
+0.9906 / 0.9918. Five rows sit on the control (their streams correlate with the control's at 0.995 to 0.998 at
+every depth). Step 1 does not: the device takes another expert than the control at layers 1, 3, 11, 13, 14, 15,
+16, 20, 21, ..; at each the control's 8th and 9th biased router scores are 0.0001 to 0.004 apart (once 0.012) and
+the device's picks are a host router's on the device's own x; the device's x there differs from the control's by 2
+to 4 % in norm (pcc 0.9997: BF16 streams, the attention's fidelity, the merge order: everything of ours that is not
+the two formats); from layer 46 the two trajectories are apart (streams 0.80 to 0.92 between them), token kept
+(margin 0.95). Not a kernel error, and the reference does it against itself (the same 8 experts on 26 of 32 rows
+at layer 23 between its two recordings): a row with many near-tie layers turns any difference of 1e-3 into other
+picks. "At its formats' floor" therefore holds for the aggregate and for most rows, not row by row.
+
+## 40. Cheaper remedies than a second BFP4 term for the routed experts (host only, 2026-11-20 09:00 to 10:15 UTC; tests/test_control_rows.py)
+
+What the conversion does (tt_metal/impl/data_format/blockfloat_common.cpp:239-333, bfp_tile_encode.hpp): one
+exponent per 16 consecutive values of a tile row, the exponent of the block's LARGEST value; sign and 3 mantissa
+bits (BFP2: 1, BFP8: 7); round to nearest even; the mantissa clamped at its maximum (a value above 7.5 / 8 of the
+next power of two is cut to 7 / 8 of it). bfp_term in the test is that in torch, value for value ttnn's conversion
+on a real expert (0 of 25,165,824 values differ on gate|up, the same on down and on the two-term value;
+mk11_formats_P31). Formats by name (expert_value): x, b4, b4s (the exponent of max - 1 / max / max + 1 with the
+least squared error of the block: the same format, another choice at conversion), b4+b4, b4+b2 (the residual as
+BFP2), gu2 / dn2 (second BFP4 term on gate|up / on down only), gub2 / dnb2 (that term as BFP2), b4+b4topNN (the
+second term on the NN % of the intermediate channels with the largest |up row| x |down column|), <sum>*g (each
+matrix scaled so that its rounding projects on the exact matrix with gain 1), pop<K>/<format> (the format for the
+layer's K most used experts only).
+Bytes: a BFP4 tile is 576 B (64 exponents + 512), BFP2 320 B (0.556 of it), BFP8 1,088 B; gate|up is 2/3 of an
+expert, down 1/3; one BFP4 term of all routed experts 13.19 GB per chip over 77 layers.
+
+One layer at a time (test_expert_formats; the golden's MLP inputs and picks, P31 steps 0..5; the routed experts'
+summed output against exact weights; log mk11_formats_P31b): squared error relative to one BFP4 term's (whose own
+is 2.1 %, 3.2 %, 4.0 % of the output's power at layers 30, 55, 72: pcc 0.9895, 0.9839, 0.9801):
+| format | bytes added, of one BFP4 term | layer 30 | 55 | 72 |
+|---|---|---|---|---|
+| b4s | 0 | 0.931 | 0.898 | 0.899 |
+| b4*g (b4s*g) | 0 | 1.030 (0.934) | 0.986 (0.898) | 0.994 (0.898) |
+| dnb2 | 0.185 | 0.577 | 0.650 | 0.718 |
+| dn2 | 0.333 | 0.495 | 0.585 | 0.660 |
+| gub2 | 0.370 | 0.586 | 0.514 | 0.450 |
+| b4+b4top25 | 0.25 | 0.720 | 0.783 | 0.778 |
+| b4+b4top50 (b4+b2top50) | 0.50 (0.28) | 0.471 (0.553) | 0.527 (0.607) | 0.539 (0.611) |
+| b4+b2 (b4s+b2s) | 0.556 | 0.162 (0.161) | 0.166 (0.161) | 0.164 (0.162) |
+| gu2 | 0.667 | 0.515 | 0.422 | 0.348 |
+| b4+b4 | 1.0 | 0.007 | 0.007 | 0.007 |
+| b8 | 0.89 | 0.004 | 0.004 | 0.004 |
+The error is decorrelated noise, not a bias (error = 1 - pcc^2 to three digits; the matrices' own gain is 0.9958,
+the clamp): a gain folded into the weights buys nothing, and the least-squared-error exponents 7 to 10 %. The
+error is shared by the two matrices, evenly at layer 30 and 65 : 35 gate|up : down at layer 72; per byte the two
+are about equal in the upper layers. A BFP2 residual removes 1.5 times what a BFP4 second term removes per byte, on
+either matrix; on both it leaves 16 % of the error for 56 % of a term.
+
+Free-running, P31's step 0 at 78 layers, rows stored x 1.0430 (mk11_ctlrows_P31_r0b; the lines of section 38 for
+scale). +DRAM per chip and +expert bytes of a pass are arithmetic from the bytes above:
+| routed experts | +DRAM GB per chip | +expert bytes per pass | logits pcc | the golden's token minus the best other | streams pcc at layer 75 |
+|---|---|---|---|---|---|
+| one BFP4 term (today; the device: 0.8189, -0.27, 0.8605) | 0 | 0 | 0.8177 | -0.33 | 0.8624 |
+| b4s, all layers | 0 | 0 | 0.8387 | -0.96 | 0.8696 |
+| b4*g, all layers | 0 | 0 | 0.8176 | -0.52 | 0.8673 |
+| dnb2, layers 42..77 | 1.14 | +8.7 % | 0.8349 | -0.48 | 0.8802 |
+| dn2, 42..77 | 2.06 | +15.6 % | 0.8515 | +0.66 | 0.8903 |
+| gub2, 42..77 | 2.28 | +17.3 % | 0.8927 | -1.11 | 0.9170 |
+| b4+b4top50, 42..77 | 3.08 | +23.4 % | 0.8964 | +1.31 | 0.9101 |
+| b4+b2, 42..77 | 3.43 | +26.0 % | 0.9436 | +1.73 | 0.9519 |
+| b4s+b2s, 42..77 | 3.43 | +26.0 % | 0.9302 | -0.36 | 0.9460 |
+| gu2, 42..77 | 4.11 | +31.2 % | 0.9061 | -1.06 | 0.9225 |
+| b4+b4, 42..77 | 6.17 | +46.8 % | 0.9618 | +2.14 | 0.9704 |
+| b4+b2, all layers (b4s+b2s: 0.9582) | 7.33 | +55.6 % | 0.9617 | +1.02 | 0.9664 |
+| b4+b4, all layers | 13.19 | +100 % | 0.9856 | +0.55 | 0.9905 |
+Per byte the BFP2 residual on both matrices of the upper layers is the best point found (0.944 for +26 %), the
+second BFP4 term on the same layers the next (0.962 for +47 %). The token of this row is not monotone in any of it.
+Expert use (option "the experts picked often"): over the three goldens' 44 decode rows a layer uses 128 distinct
+experts (a uniform router would use 193 with as many picks) and 66 experts cover 80 % of its picks (uniform: 123):
+skewed, on a sample too small to choose a subset from. mk11_scripts/mk11_picks.py records the router at every
+position of three texts through HF's model (one full pass each; two full-model processes at once thrash the page
+cache: it was paused while the P3000 golden recorded), mk11_popular.py ranks and cross-checks; results below when
+they exist.
+Lessons of the hour: `-k control_rows` selects every test of test_control_rows.py (the keyword matches the file
+name): two finished control jobs went on into the 19-format test for an hour; use `-k "not expert_formats"`. For
+32 rows a layer costs 60 to 150 s on the loaded host (the union of the variants' picks is 150 to 170 experts): a
+32-row run takes few variants and no format that every layer needs.

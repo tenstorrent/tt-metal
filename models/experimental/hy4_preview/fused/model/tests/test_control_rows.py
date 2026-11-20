@@ -19,6 +19,7 @@ A variant is "<rows>.<experts>":
                      dense FFN two terms
            2tA-B     bfp4, the routed experts of layers A..B with a SECOND BFP4 term (2tall: every layer)
            shx       bfp4 routed experts, the shared expert and the dense FFN exact
+           p:<K>:<format>:A-B   as f:, but <format> only for each layer's K most used experts (HY4_CTL_POPULAR)
            f:<format>:A-B   bfp4, the routed experts of layers A..B in <format> (expert_value below): b4s (one term,
                      block exponents by least squared error), b4+b2, b4+b4, gu2 / dn2 (the second term on gate|up or on
                      down only), b4+b4top50 (the second term on the half of the intermediate channels that weigh most) ...
@@ -92,6 +93,10 @@ def routed_format(experts, layer):
         _, fmt, span = experts.split(":")
         a, b = (int(v) for v in span.split("-"))
         return fmt if a <= layer <= b else "b4"
+    if experts.startswith("p:"):  # p:<K>:<format>:A-B: <format> only for the layer's K most used experts
+        _, k, fmt, span = experts.split(":")
+        a, b = (int(v) for v in span.split("-"))
+        return f"pop{k}/{fmt}" if a <= layer <= b else "b4"
     return "b4"
 
 
@@ -151,8 +156,7 @@ def bfp_sum(w, fmt):
 def expert_value(gu, dn, fmt):
     """(gate_up [4096, 6144], down [6144, 2048]) exact -> the values a format computes with.
       x                exact
-      b4, b4+b4        ttnn's own conversion (ML.bfp4_round, ML.two_terms_value): what the streams hold today / with a
-                       second term
+      b4, b4+b4        what the streams hold today / with a second term (ttnn's conversion, by its host model)
       gu2, dn2         the second term on gate|up only, on down only (gub2, dnb2: that second term as BFP2)
       <sum>            bfp_sum on both matrices (b4s, b4+b2, b4s+b2s, b8, ...)
       gu=<sum>,dn=<sum>   per matrix
@@ -160,8 +164,9 @@ def expert_value(gu, dn, fmt):
                        |up row| x |down column| (a channel: its gate row, its up row, its down column)
       <sum>*g          as <sum>, then gate, up and down each multiplied by the scalar that makes its rounding's
                        projection on the exact matrix 1 (a gain folded into the weights)"""
-    one = lambda w: ML.bfp4_round(w.t().contiguous()).t().contiguous()
-    two = lambda w: ML.two_terms_value(w[None])[0]
+    # (the host model, value for value ttnn's conversion - test_expert_formats - and several times faster on a busy host)
+    one = lambda w: bfp_term(w, 4)
+    two = lambda w: bfp_sum(w, "b4+b4")
     if fmt == "x":
         return gu, dn
     if fmt == "b4":
@@ -212,6 +217,7 @@ class Experts:
             [f"model.layers.{layer}.post_attention_layernorm.weight", prefix + "gate.weight", prefix + "gate.e_score_correction_bias"]
         )
         self.cache = {}
+        self.layer, self._popular = layer, None
 
     def _exact(self, e):
         if (e, "x") not in self.cache:
@@ -227,9 +233,19 @@ class Experts:
 
     def get(self, e, fmt):
         """(gate_up [4096, 6144], down [6144, 2048]) of expert e (256: the shared) as format fmt (expert_value), fp32."""
+        if fmt.startswith("pop"):  # the format after the slash for the layer's K most used experts, one BFP4 term else
+            k, inner = fmt[3:].split("/")
+            fmt = inner if e < E and e in self.popular(int(k)) else "b4"
         if (e, fmt) not in self.cache:
             self.cache[(e, fmt)] = expert_value(*self._exact(e), fmt)
         return self.cache[(e, fmt)]
+
+    def popular(self, k):
+        """The layer's k most used experts (HY4_CTL_POPULAR: a file {layer: expert ids, most used first}, made by
+        mk11_scripts/mk11_popular.py from the router's picks at every position of texts other than the tested one)."""
+        if self._popular is None:
+            self._popular = [int(v) for v in torch.load(os.environ["HY4_CTL_POPULAR"], weights_only=False)[self.layer]]
+        return set(self._popular[:k])
 
     def moe(self, x, ids, w, routed, plain):
         out = torch.zeros(x.shape[0], HIDDEN, dtype=torch.float64)
@@ -325,9 +341,8 @@ def test_control_rows():
                     experts = name.split(".")[1]
                     need |= {(e, routed_format(experts, layer)) for e in set(stage[name]["ids"].flatten().tolist())}
                     need.add((E, plain_format(experts)))
-                for e in sorted({e for e, _ in need}):
-                    w._exact(e)
                 with ThreadPoolExecutor(16) as pool:
+                    list(pool.map(w._exact, sorted({e for e, _ in need})))
                     list(pool.map(lambda k: w.get(*k), sorted(need)))
             for name in VARIANTS:
                 experts = name.split(".")[1]
