@@ -52,7 +52,6 @@ ROWS = ML.ROWS
 # the canary's words on the MLP half's sender core of a head (kernels/canary.cpp): row 0 the check inside P2, row 1
 # the check inside the MLP program, rows 2 and 3 their scratch
 CANARY_CORE = M.SENDER
-SINK_TILE_BYTES = 512  # the sink peer's max / sum tile: [8 heads, 32] BF16
 C_CHECKS, C_FOUND, C_SEEN, C_TIMEOUTS, C_POLLS, C_RUNS = range(6)
 HIDDEN = A.HIDDEN
 PAYLOAD = A.PAYLOAD  # x and F: [8, 6144] BF16
@@ -81,11 +80,7 @@ class LayerState:
     """What one layer's three programs are launched with."""
 
     key: object
-    pre: object
-    query: object
-    post: object
-    sink_tiles: object  # per chip the 128 words of the sink peer's tile (kernels/sink_write.cpp), or None: host-written
-    sink_peer: object
+    attn: object  # AttnLayer.layer_set(): its projection groups, sink peer, site index, cache slot
     site_attn: int
     site_mlp: int
     cache_layer: int
@@ -120,8 +115,10 @@ class Stack:
         self.mesh = mesh_device
         self.moe_fidelity, self.timing, self.wait_limit = moe_fidelity, timing, int(wait_limit)
         if attn is None:
+            # (sink_args: a layer's sink peer is 8 runtime arguments of the merge cores' kernel, no L1 tensor)
             attn = A.AttnLayer(
-                mesh_device, chips=chips, fidelity=fidelity, timing=timing, wait_limit=wait_limit, **(attn_kwargs or {})
+                mesh_device, chips=chips, fidelity=fidelity, timing=timing, wait_limit=wait_limit,
+                **dict(dict(sink_args=True), **(attn_kwargs or {})),
             )
         self.a = attn
         self.chips = None if attn.topo.whole_mesh else list(attn.topo.chips)
@@ -139,7 +136,6 @@ class Stack:
         self.canary = tp.core_buffer(mesh_device, [CANARY_CORE], 256, ttnn.uint32, width=16) if canary and heads else None
         self.canary_limit = max(1000, self.wait_limit // 50)  # polls of about 0.5 us
         ttnn.synchronize_device(mesh_device)
-        self.sink_buf = tp.core_buffer(mesh_device, [CANARY_CORE], SINK_TILE_BYTES, ttnn.uint32, width=16)
         self.mlps = {}  # dense -> the MlpLayer of that kind: one object for all layers of the kind
         self._go = {}
         self._current = None
@@ -197,21 +193,6 @@ class Stack:
         self.table = self.site.site_table(sites, gammas=gammas)
         ttnn.synchronize_device(self.mesh)
 
-    def _sink_tiles(self, sink):
-        """AttnLayer.set_sink's peer, as the 128 words of its max / sum tile per chip (the chip's head group)."""
-        a = self.a
-        scale = a.sm.cfg.scale if a.sm is not None else 1.0 / 16.0
-        peer = (sink.float() / scale).to(torch.bfloat16).float()
-        tiles = []
-        for chip in range(self.mesh.get_num_devices()):
-            g = chip // 4
-            ms = torch.zeros(ROWS, 32)
-            ms[:, 0], ms[:, 1] = peer[8 * g : 8 * g + 8], 1.0
-            raw = A.bf16_bytes(SL.pack_tiny(ms))
-            assert len(raw) == SINK_TILE_BYTES
-            tiles.append([int(v) for v in np.frombuffer(raw, dtype=np.uint32)])
-        return tiles, peer
-
     def add_layer(
         self, key, lw, sink, site_attn, site_mlp, cache_layer=0, dense=False,
         router_weight=None, router_bias=None, streams=None, moe_layer=None,
@@ -236,12 +217,13 @@ class Stack:
                     prog.go = self._go[name]
                 else:
                     self._go[name] = prog.go
-        tiles = peer = None
         if sink is not None:
-            tiles, peer = self._sink_tiles(sink)
+            # (the argument form keeps only the peer's values; the tensor form gets a tensor per layer)
+            a.set_sink(sink, new=not a.sink_args and len(self.layers) > 0)
         m = self._mlp(dense)
         m.set_layer(key if moe_layer is None else moe_layer, None, site_mlp, None, router_weight, router_bias, streams=streams, table=self.table)
-        state = LayerState(key, a.pre, a.query, a.post, tiles, peer, site_attn, site_mlp, int(cache_layer), m, m.layer_state())
+        a.gamma, a.table, a.site_index, a.cache_layer = None, self.table, site_attn, int(cache_layer)  # (gamma: site table)
+        state = LayerState(key, a.layer_set(), site_attn, site_mlp, int(cache_layer), m, m.layer_state())
         self.layers.append(state)
         ttnn.synchronize_device(self.mesh)
         return state
@@ -252,11 +234,9 @@ class Stack:
     # ------------------------------------------------------------------------------------------ programs
     def _use(self, state):
         a = self.a
-        a.pre, a.query, a.post = state.pre, state.query, state.post
-        if state.sink_peer is not None:
-            a.sink_peer = state.sink_peer
-        a.gamma, a.table, a.site_index = None, self.table, state.site_attn  # (gamma: from the site table)
-        a.cache_layer = state.cache_layer
+        for k in A.LayerSet.FIELDS:  # the layer's set as the AttnLayer's current one (AttnLayer.layer_set())
+            setattr(a, k, getattr(state.attn, k))
+        state.attn.programs = {}
         a._programs = {}
         state.mlp.use(state.mlp_state)
         self._current = state
@@ -266,12 +246,12 @@ class Stack:
         pass also does the post-mix of the F on the site cores (a layer before left it)."""
         a = self.a
         self._use(state)
-        a._p1_chip, a._p2_chip = self._p1_chip, self._p2_chip
+        a._p2_chip = self._p2_chip
         try:
             p1 = a.p1(post=post)
             p2 = a.p2()
         finally:
-            del a._p1_chip, a._p2_chip
+            del a._p2_chip
         if audit:
             self.audits = getattr(self, "audits", [])
             for coord in self._audit_coords():
@@ -316,31 +296,6 @@ class Stack:
     def _has_canary(self, coord) -> bool:
         coord = tuple(coord)
         return self.canary is not None and self.mt is not None and self.topo.is_head(coord) and coord != self.topo.root
-
-    def _p1_chip(self, coord, post):
-        """AttnLayer's P1 of a chip, with the layer's sink peer written to the merge cores (kernels/sink_write.cpp
-        on a core P1 does not use) when the layer brings one."""
-        a, state = self.a, self._current
-        desc, io = type(a)._p1_chip(a, coord, post)
-        if state.sink_tiles is not None:
-            sink, scratch = tp.address(a.sink), tp.address(self.sink_buf)
-            assert (sink - scratch) % 16 == 0
-            rt = ttnn.RuntimeArgs()
-            x, y = CANARY_CORE
-            words = state.sink_tiles[self.topo.chip(coord)]
-            rt[x][y] = [sink, scratch, len(A.MERGE)] + [a.noc_word(c) for c in A.MERGE] + [len(words)] + words
-            desc.kernels = list(desc.kernels) + [
-                ttnn.KernelDescriptor(
-                    kernel_source=str(KERNEL_DIR / "sink_write.cpp"),
-                    core_ranges=tp.core_set([CANARY_CORE]),
-                    compile_time_args=[],
-                    runtime_args=rt,
-                    defines=[],
-                    config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
-                )
-            ]
-            io = io + [self.sink_buf, a.sink]
-        return desc, io
 
     def _p2_chip(self, coord, stage="all"):
         desc, io = type(self.a)._p2_chip(self.a, coord, stage)
@@ -404,7 +359,7 @@ class Stack:
         """After a run that left a status (a parse-only run does): every hand-over word of both halves to zero."""
         a = self.a
         for state in self.layers[:1]:  # (the go words are one set for all layers)
-            a.pre, a.query, a.post = state.pre, state.query, state.post
+            a.pre, a.query, a.post = state.attn.pre, state.attn.query, state.attn.post
             a.reset()
         for m in self.mlps.values():
             m.reset()
@@ -425,7 +380,7 @@ class Stack:
         rows = []
         for coord in self._audit_coords():
             for name, desc in (
-                ("p1", self._p1_chip(coord, post)[0]),
+                ("p1", a._p1_chip(coord, post)[0]),
                 ("p2", self._p2_chip(coord, "all")[0]),
                 ("mlp", self._mlp_chip(state.mlp, coord, True)[0]),
             ):
@@ -521,7 +476,7 @@ class Stack:
         self._use(programs_of)
         for coord in self._audit_coords():
             for name, desc in (
-                ("p1", self._p1_chip(coord, True)[0]),
+                ("p1", a._p1_chip(coord, True)[0]),
                 ("p2", self._p2_chip(coord, "all")[0]),
                 ("mlp", self._mlp_chip(programs_of.mlp, coord, True)[0]),
             ):

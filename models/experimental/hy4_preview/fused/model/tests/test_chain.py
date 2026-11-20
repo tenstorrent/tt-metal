@@ -98,7 +98,9 @@ def site(layer, name):
 class Chain:
     """The six layers' weights on the device and the golden. ``set_batch`` loads a step's 8 users."""
 
-    def __init__(self, mesh_device, layers=LAYERS, timing=False, wait_limit=FIRST_WAIT, canary=True):
+    def __init__(self, mesh_device, layers=LAYERS, timing=False, wait_limit=FIRST_WAIT, canary=True, load=True):
+        """load=False: only the Stack and both MlpLayers (every L1 tensor of the step) are made; ``load_layers()``
+        brings the weights later (a caller that runs something else on the device in between)."""
         self.mesh, self.n = mesh_device, layers
         self.g = g = hf_harness.find_decode_golden(LAYERS, PROMPT)
         if g is None:
@@ -107,11 +109,22 @@ class Chain:
         assert all(sum(layer["dsa_dropped_rows"]) == 0 for layer in g["layers"]), "the picks drop visible keys"
         self.acfg = AttentionConfig()
         self.st = st = Stack(mesh_device, moe_fidelity=MOE_FIDELITY, timing=timing, wait_limit=wait_limit, canary=canary)
+        self.router = {}
+        self.kv = self.sel = None
+        self.J = None
+        if load:
+            self.load_layers()
+        else:
+            for dense in (True, False)[: 2 if layers > 1 else 1]:
+                st._mlp(dense)
+
+    def load_layers(self):
+        st, layers, mesh_device = self.st, self.n, self.mesh
+        g = self.g
         t0 = time.perf_counter()
         prefix = "model.layers.{}."
         gammas = hy4_tensors([prefix.format(n) + name for n in range(layers) for name in ("input_layernorm.weight", "post_attention_layernorm.weight")])
         st.set_sites([s for n in range(layers) for s in (site(n, "hc_attn_layer"), site(n, "hc_mlp_layer"))], gammas)
-        self.router = {}
         for n in range(layers):
             attention, _, _ = PP.checkpoint_layer(n)
             lw = L.layer_weights(attention, None, None)  # the shared-indexer form: the selection comes from the host
@@ -131,8 +144,6 @@ class Chain:
         )
         max_rows = row_of(self.N + g["meta"]["steps"] - 2) + 1
         self.cfg = SL.SparseMlaConfig(rows_per_slot=32 * -(-max_rows // 32), num_layers=layers)
-        self.kv = self.sel = None
-        self.J = None
 
     def set_batch(self, batch, steps=1):
         """The cache rows, the selection, the RoPE tables and the embedding streams of the 8 users of ``batch``.

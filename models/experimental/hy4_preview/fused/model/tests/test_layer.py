@@ -79,7 +79,6 @@ def test_layer(mesh_device, layer):
         layer, None, case.sink, 0, 1, dense=dense,
         router_weight=None if dense else w.router_w, router_bias=None if dense else w.router_b,
     )
-    a.set_sink(torch.zeros_like(case.sink))  # the layer's sink peer must now come from P1's sink writer
     m, cfg = state.mlp, a.cfg
     audit = st.cb_audit(state, post=False)
     report = st.l1_report(state)

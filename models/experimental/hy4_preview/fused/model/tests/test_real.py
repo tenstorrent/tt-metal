@@ -1,0 +1,140 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""A decode step through the REAL path in one process (PLAN.md section 19), first form: the prefill stack writes
+the cache rows, its weights are freed, the fused decode weights are loaded, the fused layers read the prefill
+stack's rows in place.
+
+    HY4_MOCK=1 run_in_ktree.sh mk11_real_mock <this file>              (the fused side only: the stack is not built)
+    HY4_TEST_TIMEOUT=2400 TT_METAL_OPERATION_TIMEOUT_SECONDS=30 run_in_ktree.sh mk11_real_L6 <this file> -x
+
+Env: HY4_CHAIN_LAYERS (6; 78), HY4_CHAIN_PROMPT (1022: the prompt of HF's decode golden; a prompt below the top-k,
+so the selection is every cached position and no append is needed for the steps the golden has),
+HY4_REAL_USERS (8), HY4_REAL_MAX_SEQ (8192).
+
+Flow and what is measured (wall time and DRAM per chip after each phase; lines HY4_MK11 real):
+  1. the fused step's L1 state (AttnLayer, both MlpLayers) FIRST: the prefill stack's ops must find it allocated
+  2. PrefillBridge.build(): the prefill stack for the same layers, its caches for USERS users of MAX_SEQ positions
+  3. prefill: the golden's prompt and HF's own continuation (N + steps - 1 tokens) into every user's slot, so user
+     u can decode at position N - 1 + u over rows the prefill stack wrote
+  4. PrefillBridge.release_model(): the prefill weights go, the caches stay
+  5. the fused decode weights of the layers are loaded
+  6. one decode step for the 8 users at positions N - 1 .. (step j of the golden for user j; users beyond the
+     golden's steps repeat the first ones), the selection every position up to the user's own, on the prefill
+     stack's storage tensor in its own layout (slot = user x layers + layer; 128-token stripes over the chips):
+     launched program by program, every status read; per layer against HF, then logits and greedy tokens.
+Not in this form: the append (the rows of the decode positions are the prefill stack's), the full-indexer layers'
+scan (the selection is the host's), the paged pool (ordinary slots).
+"""
+
+import os
+import time
+
+import pytest
+import torch
+from loguru import logger
+
+import ttnn
+from models.experimental.hy4_preview.fused.model.program import Stack, is_mock
+from models.experimental.hy4_preview.fused.model.tests import test_chain as TC
+from models.experimental.hy4_preview.fused.sparse_mla import layout as SL
+from models.experimental.hy4_preview.fused.sparse_mla.tests import harness as hs
+from models.experimental.hy4_preview.reference.attention import rope_cos_sin
+from models.experimental.hy4_preview.tt import frames
+from models.experimental.hy4_preview.tt import prefill_bridge as pb
+from models.experimental.hy4_preview.tt.kv_layout import BlockCyclicLayout
+
+USERS = int(os.environ.get("HY4_REAL_USERS", "8"))
+MAX_SEQ = int(os.environ.get("HY4_REAL_MAX_SEQ", "8192"))
+TRACE_REGION = 256 << 20
+galaxy = pytest.mark.parametrize(
+    "device_params, mesh_device", [(dict(pb.device_params(), trace_region_size=TRACE_REGION), TC.MESH)], indirect=True, ids=["8x4"]
+)
+
+
+def gb(mesh):
+    return round(pb.dram(mesh)["allocated_gb"], 3)
+
+
+@galaxy
+@pytest.mark.timeout(0)
+def test_real(mesh_device):
+    mesh = mesh_device
+    marks = {}
+
+    def mark(name, t0):
+        marks[name] = (round(time.perf_counter() - t0, 1), gb(mesh))
+        logger.info(f"HY4_MK11 real {name}: {marks[name][0]} s, DRAM per chip {marks[name][1]} GB, L1 tensors {st.l1_bytes()} B per core")
+
+    # 1. the fused step's L1 state
+    t0 = time.perf_counter()
+    chain = TC.Chain(mesh, load=False)
+    st, g, N, n = chain.st, chain.g, chain.N, chain.n
+    steps = g["meta"]["steps"]
+    mark("1 fused L1 state", t0)
+    layout = BlockCyclicLayout()
+    bridge = None
+    try:
+        tokens = [int(v) for v in g["input_ids"][: N + steps - 1]]
+        if not is_mock():
+            # 2. the prefill stack
+            t0 = time.perf_counter()
+            bridge = pb.PrefillBridge(mesh, num_layers=n, num_users=USERS, max_seq_len=MAX_SEQ)
+            bridge.build()
+            mark("2 prefill stack built", t0)
+            # 3. prefill
+            t0 = time.perf_counter()
+            for user in range(USERS):
+                bridge.prefill(tokens, user=user)
+            mark(f"3 prefill of {len(tokens)} tokens into {USERS} slots", t0)
+            # 4. the swap
+            t0 = time.perf_counter()
+            bridge.release_model()
+            mark("4 prefill weights released", t0)
+            kv = bridge.kv_caches.kvpe.storage
+        # 5. the decode weights
+        t0 = time.perf_counter()
+        chain.load_layers()
+        mark("5 fused decode weights loaded", t0)
+        # 6. the step on the prefill stack's storage
+        chain.cfg = cfg = SL.SparseMlaConfig(rows_per_slot=MAX_SEQ // 32, num_layers=n)
+        chain.J = J = [j % steps for j in range(USERS)]
+        chain.positions = [N - 1 + j for j in J]
+        if is_mock():
+            latent, rope = hs.random_latents(cfg.users * n, cfg.rows_per_slot, cfg, seed=3)
+            packed = hs.pack_rows(mesh, latent[:, None], rope[:, None])
+            kv = ttnn.to_memory_config(packed, hs.kv_memory_config(mesh, cfg))
+        tables = []
+        for chip in range(TC.CHIPS):
+            lists = []
+            for p_u in chain.positions:
+                mine = [p for p in range(p_u + 1) if layout.chip(p) == chip]
+                lists.append(torch.tensor([layout.slot(p) for p in mine], dtype=torch.long))
+            tables.append(SL.selection_table(cfg, lists))
+        shards = [ttnn.from_torch(t[None, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT) for t in tables]
+        chain.sel = ttnn.to_device(ttnn.from_host_shards(shards, mesh.shape), mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        st.set_cache(cfg, kv, chain.sel)
+        cos, sin = rope_cos_sin(torch.tensor(chain.positions), chain.acfg)
+        st.set_rope(*frames.rope_tables(cos, sin))
+        chain.reset_streams()
+        ttnn.synchronize_device(mesh)
+        if is_mock():
+            Stack.launch(st.step_programs(audit=True))
+            return
+        label = f"real path, {n} layers, P{TC.PROMPT} [{TC.MOE_FIDELITY}], rows by the prefill stack"
+        head, lm = TC.head_reference()
+        records = []
+        t0 = time.perf_counter()
+        out = TC.run_step_untraced(chain, label, records)
+        heads = [TC.check_logits(chain, head, lm, out[(n - 1, "streams_out")], label)]
+        mark("6 the fused step, untraced, with the host's reads", t0)
+        TC.table(records, heads, label)
+        canary = st.canary_summary()
+        logger.info(f"HY4_MK11 real canary: {canary}; phases (s, DRAM GB per chip): {marks}; high-water {max(v[1] for v in marks.values())} GB")
+        for kind, v in canary.items():
+            assert v["found"] == 0 and v["timeouts"] == 0 and v["checks"] == v["runs"], f"canary {kind}: {v}"
+    finally:
+        if chain.sel is not None:
+            ttnn.deallocate(chain.sel)
+        if bridge is not None:
+            bridge.close()

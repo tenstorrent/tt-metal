@@ -70,7 +70,7 @@ def test_solo(mesh_device, rung, dense):
     w = DenseWeights(0) if dense else Weights(LAYER)
     site_attn = site_params(LAYER, "hc_attn_layer")
     virtual = dict(virtual=(list(range(1, 8)), [1, 2, 3])) if len(chips) == 1 else {}
-    case = Case2(mesh_device, chips=chips, wait_limit=FIRST_WAIT, **virtual)
+    case = Case2(mesh_device, chips=chips, wait_limit=FIRST_WAIT, sink_args=True, **virtual)
     a = case.a
     st = Stack(mesh_device, attn=a, wait_limit=FIRST_WAIT, moe_fidelity=os.environ.get("HY4_MOE_FIDELITY", "p02"))
     (gamma_attn,) = hy4_tensors(["model.layers.1.input_layernorm.weight"])  # (the attention case's norm)
@@ -79,7 +79,6 @@ def test_solo(mesh_device, rung, dense):
         LAYER, None, case.sink, 0, 1, dense=dense,
         router_weight=None if dense else w.router_w, router_bias=None if dense else w.router_b,
     )
-    a.set_sink(torch.zeros_like(case.sink))  # the layer's sink peer must now come from P1's sink writer
     _, _, cos, sin = tables()
     st.set_rope(cos, sin)
     m, cfg = state.mlp, a.cfg
