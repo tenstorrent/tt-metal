@@ -63,7 +63,9 @@ def checkpoint_layer(layer):
     """(attention dict by reference name, input norm weight, indexer dict or None) of a layer."""
     prefix = f"model.layers.{layer}."
     att = checkpoint_tensors([prefix + "self_attn." + n for n in ATTENTION_NAMES])
-    attention = {n.removesuffix(".weight") if n != "learnable_sink_param" else n: t for n, t in zip(ATTENTION_NAMES, att)}
+    attention = {
+        n.removesuffix(".weight") if n != "learnable_sink_param" else n: t for n, t in zip(ATTENTION_NAMES, att)
+    }
     (gamma,) = checkpoint_tensors([prefix + "input_layernorm.weight"])
     indexer = None
     if is_full(layer):
@@ -89,7 +91,11 @@ def load_host_stream(out, layer, fmt_name, chip, group):
 
 
 def stream_cache(out, layer, fmt_name, chip, group):
-    return str(Path(out) / f"layer{layer}" / fmt_name / f"chip{chip:02d}.{group}")
+    """The cache file of one chip's group. The RoPE pairing of the process is part of the path: the streams hold q_b,
+    kv_a and the index weights in the frame of tt/frames.py, which depends on it at equal shapes."""
+    from models.experimental.hy4_preview.reference.attention import rope_pairing
+
+    return str(Path(out) / f"rope-{rope_pairing()}" / f"layer{layer}" / fmt_name / f"chip{chip:02d}.{group}")
 
 
 def placeholder_share(chip, full):
