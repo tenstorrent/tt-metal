@@ -6,7 +6,7 @@ by the traced fused step beside the prefill stack's trace, with requests arrivin
 section 41). The form is tests/test_coexist.py::test_coexist_trace with HY4_COEXIST_FORM=ends_first, the pool, the
 append "truncate", reader_frames and the restore program; what is new here is data:
 
-  the mix        row u serves a conversation of its own length (HY4_POOL_MIX: the AgentX contexts x 1 / 22), each a
+  the mix        row u serves a conversation of its own length (HY4_POOL_MIX: the AgentX contexts x 1 / 22, the longest cut to 16,500 tokens: three frames), each a
                  6-layer golden of its own (prefixes of one text, HF's half-split pairing: the prefill stack's);
                  stripe rows beyond the first frame reach the readers and the append through the frame tables
   the selection  a context above the top-k reads by the golden's picks: one selection table per full-indexer layer
@@ -46,7 +46,7 @@ from models.experimental.hy4_preview.fused.sparse_mla.tests import harness as hs
 from models.experimental.hy4_preview.reference import hf_harness
 from models.experimental.hy4_preview.tt import prefill_bridge as pb
 
-MIX = [int(v) for v in os.environ.get("HY4_POOL_MIX", "2073,3240,4213,5258,6546,7976,9778,24362").split(",")]
+MIX = [int(v) for v in os.environ.get("HY4_POOL_MIX", "2073,3240,4213,5258,6546,7976,9778,16500").split(",")]
 POOL_FRAMES = int(os.environ.get("HY4_POOL_FRAMES", "13"))
 MAX_SEQ = int(os.environ.get("HY4_POOL_MAX_SEQ", "24576"))  # the workbench: three frames
 DECODES = int(os.environ.get("HY4_POOL_DECODES", "4"))  # decode replays back to back after a prefill pass
@@ -144,7 +144,8 @@ def test_pool_mix(mesh_device, monkeypatch):
     label = f"pool mix, {n} layers, contexts {MIX}, pool of {POOL_FRAMES} frames, workbench {MAX_SEQ} tokens"
     # the prefill stack writes rows with HF's half-split pairing: this run is the OLD reference end to end (goldens,
     # weights' row order, RoPE tiles): a regression and a test of the mechanics, not accuracy
-    assert rope_pairing() == "half_split", "the prefill stack's rows are half-split: run this test without HY4_ROPE_PAIRING"
+    if rope_pairing() != "half_split":
+        pytest.skip("the prefill stack's rows are half-split: this test runs without HY4_ROPE_PAIRING")
     logger.info(
         f"HY4_MK11 {label}: stage {STAGE}; RoPE pairing {rope_pairing()} (the prefill stack's; goldens under {hf_harness.GOLDEN_ROOT}: "
         f"the OLD reference, so 'against its golden' below is a regression figure)"

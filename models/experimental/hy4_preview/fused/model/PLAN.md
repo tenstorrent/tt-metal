@@ -1701,3 +1701,6 @@ chip's selection table, an unmapped table, position 0xFFFFFFFF for the append) h
 with nothing to read for a user has: the short contexts; all chips at once has not). It needs a rung of its own
 (mock, then the 8-row step with one and with seven idle rows) before a serving loop relies on it; the 16-row P2's
 row mask is the attention half's answer for 16 rows and is not in the 8-row programs this chain runs.
+(11:05 UTC: the longest context of the mix is 16,500 tokens, not 24,362: still three frames, and its golden costs a
+third of the CPU time: HF's pass grows with the square of the length, 5 min at 7,976 tokens, 8 at 9,778. The mix:
+2,073 3,240 4,213 5,258 6,546 7,976 9,778 16,500.)
