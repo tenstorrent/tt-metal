@@ -856,6 +856,23 @@ BF16 rows; "nearest": the prefill pack's scales and RoPE bytes, every e4m3 value
 value, mean of (|stored| - |value|) / |value| +0.06 % on these two rows; in both, no other byte of the 32 stores
 changed (the unmapped frame, the idle row and the absent chips' positions are left alone) and the words are at rest.
 
+If the truncating cast's bias is undone by ONE scalar at read instead (lead, 2026-11-20; a host control is running
+in the model piece): c = 1 / 0.959 on the FP8 part of every stored row. In this half the stored k_pass is read in
+exactly two places, both inside sparse_mla's attention and both linear in it:
+- as the content part of a key: logit = q_abs . k_pass + q_rope . k_rope, with q_abs = q_nope W_k made by the query
+  units. The scalar goes into `LayerWeights.w_k` ([64, 192, 512], the absorption): w_k x c.
+- as the value: ctx = sum of prob x k_pass, then the post units apply W_v. The scalar goes into `LayerWeights.w_v`
+  ([64, 512, 256]): w_v x c.
+`AttnLayer.set_weights(lw)` is where both are multiplied, before the three groups' streams are packed (one line on
+a copy of `lw`; the streams are quantised after the fold, so nothing is rounded twice). Nothing else reads the
+latent part: the kv norm is on the WRITING side (before the cast), the RoPE part is BF16 and has no bias, the sink
+is a logit of its own, the merges only carry sums of exp x k_pass and the logits' max / sum, and the index keys
+are another store. The fold is exact for the mean; what it leaves is the cut's spread around its mean (rms about
+2.7 % of a value, the same size as a to-nearest pack's rounding). It requires every row to carry the SAME bias: the
+append then stays "truncate" (a "nearest" row would be 4.3 % over-corrected), and the prefill writer's input type
+matters at the 0.25 % level (the cut costs 4.12 % from a BF16 input, 4.37 % from a Float32 one; the append's input
+is BF16). The default of `append=` is decided by that control's result; both modes are measured below.
+
 ## 18. The frame-table switch of the row reader and of the key reader (fused/kv_store/PATCH.md; mock and host, 2026-11-20)
 The patch's kernel changes are in, each behind a define that is OFF by default (the old lines stay, textually
 unchanged and exactly once, so fused/kv_store's own patch test still applies to the files):
