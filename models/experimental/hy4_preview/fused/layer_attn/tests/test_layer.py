@@ -377,7 +377,9 @@ def test_latency(mesh_device):
     out = {}
     counts = [64] * 8
     for timing in (False, True):
-        case = Case2(mesh_device, counts=counts, timing=timing, keep_out=False)
+        # (HY4_ATTN_APPEND: with P1's append of the 8 new rows, each on another owner chip)
+        kw = dict(append=APPEND, append_keep=False) if APPEND else {}
+        case = Case2(mesh_device, counts=counts, timing=timing, keep_out=False, **kw)
         a = case.a
         # every user's 2048 picks spread at random over the 32 chips: Binomial(2048, 1 / 32) rows per chip and user
         g = torch.Generator().manual_seed(11)
@@ -391,6 +393,8 @@ def test_latency(mesh_device):
         ttnn.deallocate(case.sel)
         case.sel = ttnn.to_device(ttnn.from_host_shards(shards, mesh_device.shape), mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         a.set_cache(case.cfg, case.kv, case.sel, 0, keep_out=False)
+        if APPEND:
+            a.set_positions([4 * u * 128 + 5 for u in range(case.cfg.users)])  # owners: chips 0, 4, .. 28, stripe row 5
         flat = [n for row in per_chip for n in row]
         logger.info(f"HY4_MK8A layer latency: selected rows per chip and user {min(flat)} to {max(flat)}, mean {sum(flat) / len(flat):.1f}")
         hf = golden_layer(1)
@@ -432,6 +436,6 @@ def test_latency(mesh_device):
         a.release()
     if out:
         logger.info(
-            f"HY4_MK8A layer latency [{FID}]: the attention half for 8 rows, traced: {out[(False, 8)]:.1f} us per step with 8 "
+            f"HY4_MK8A layer latency [{FID}{', append ' + APPEND if APPEND else ''}]: the attention half for 8 rows, traced: {out[(False, 8)]:.1f} us per step with 8 "
             f"steps per trace, {out[(False, 1)]:.1f} as a trace of its own (with stamps {out[(True, 8)]:.1f})"
         )
