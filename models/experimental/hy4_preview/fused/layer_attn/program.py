@@ -1554,6 +1554,14 @@ class AttnLayer:
             if tensor is not None:
                 ttnn.deallocate(tensor)
         self._programs = {}
+        if self.sm is not None:
+            # sparse_mla's 6 global semaphores are L1 buffers (384 B) that live as long as their objects: left
+            # behind they pin the address space and a larger layer built afterwards does not fit
+            import gc
+
+            self.sm.semaphores = None
+            self.sm = None
+            gc.collect()
 
     def feed_audit(self, program, coord):
         """Per compute kernel of this piece on the chip: the tiles its unpack side waits for on a buffer and the
