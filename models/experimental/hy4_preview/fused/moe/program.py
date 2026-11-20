@@ -138,6 +138,7 @@ META_PAGE = 2 * META_IN_WORDS + 4 * MAX_SLOTS + 4 * MAX_UNITS + 64  # kernels/mo
 MAX_PACKET = 16384
 GATE_UP_KB = 48  # K tiles per gate | up block: 96 tiles = 55296 B = 4 packets of 13824 B
 IDLE = 0xFFFF  # CFG_INDEX of a core that runs a role's kernels with no work (kernels/moe_common.hpp)
+ROW_IDLE = 0xFFFF  # row_mask: what the picks buffer holds as the ids of a row that does not decode (weights 0)
 
 CB_X, CB_META, CB_ACT, CB_PART, CB_CTL, CB_W, CB_SC, CB_OUT = 0, 1, 2, 3, 4, 5, 6, 16
 # RoutedExperts(fidelity=...): "custom_mm" is the tree's LoFi matmul as the kernels were written; the others run the
@@ -369,6 +370,7 @@ class RoutedExperts:
         stream_rt=False,
         bias_rt=False,
         hub_tensors=None,
+        row_mask=False,
     ):
         """router: the hub runs the router on the chip (8 router cores, one per 32 experts; set_router gives it the
         weights) instead of taking the routing result from the host. expert_base / expert_count: the chip's own
@@ -394,6 +396,12 @@ class RoutedExperts:
         self.stream_rt, self.bias_rt = stream_rt, bias_rt
         self.bias_values = None
         self._given = dict(hub_tensors or {})
+        # row_mask (with router): the rows that decode in a pass are the set bits of a host-written word in the hub's
+        # L1 (self.rows, hub_tensors key "rows"; set_rows; all rows at construction). A row whose bit is clear picks
+        # nothing: no top-8, nothing in the union, weight 0 on every slot (the plain slots too), so its output row is
+        # zero and its picks read ROW_IDLE. Without it every row picks 8 experts whatever it holds.
+        assert not row_mask or router, "row_mask is the router's"
+        self.row_mask = row_mask
         self.bias_correction = bias_correction
         # the router cores cut their 32 experts to each row's 8 best; the hub merges 8 lists instead of scanning 256
         self.router_candidates = router_candidates
@@ -486,6 +494,8 @@ class RoutedExperts:
             self.bias = own("bias", torch.zeros(1, num_experts, dtype=torch.int32), ttnn.int32)
             self.picks = own("picks", torch.zeros(ROWS, 16, dtype=torch.int32), ttnn.uint16)
             self.cand = own("cand", torch.zeros(self.router_cols, ROWS * 8 * 3, dtype=torch.int32), ttnn.int32)
+            if row_mask:
+                self.rows = own("rows", torch.full((1, 16), (1 << ROWS) - 1, dtype=torch.int32), ttnn.uint32)
 
     # ------------------------------------------------------------------------------------------------------------
     def _noc(self, c):
@@ -577,6 +587,8 @@ class RoutedExperts:
         else:
             kernels = self._router_kernels(kernel, cbs, mc, hub_noc, h_crs, reader_cfg, writer_cfg, status_addr)
             io += [t for t in (self.w_router, self.scores, self.bias, self.picks, self.cand) if isinstance(t, ttnn.Tensor)]
+            if self.row_mask and isinstance(self.rows, ttnn.Tensor):
+                io.append(self.rows)
 
         # the expert matmuls: the original kernels, or the hifi_mm ones at the chosen pass schedule
         if self.fidelity == "custom_mm":
@@ -657,6 +669,9 @@ class RoutedExperts:
             rdef = rdef + [("HY4_BIAS_ARG", str(self.BIAS_ARG))]
         hub_rt = ttnn.RuntimeArgs()
         hub_rt[self.hub.x][self.hub.y] = hub_args
+        hub_def = list(rdef)  # (the hub's own defines; rdef also goes to the router cores)
+        if self.row_mask:
+            hub_def.append(("HY4_ROW_MASK", f"{self.rows.buffer_address()}u"))
         hub_ct = [CB_X, CB_META, K_TILES * ROW_TILE] + mc
         hub_ct += [len(self.r_cores), self.num_experts, 8, round(2.827 * 65536)]
         hub_ct += [self.expert_base, self.expert_count, self.n_plain, self.plain_id0]
@@ -668,7 +683,7 @@ class RoutedExperts:
             math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
         )
         return [
-            kernel("hub_router.cpp", h_crs, hub_ct, hub_rt, writer_cfg, defines=rdef),
+            kernel("hub_router.cpp", h_crs, hub_ct, hub_rt, writer_cfg, defines=hub_def),
             kernel("stream_reader.cpp", r_crs, reader_ct, [], reader_cfg, defines=[("STREAM_FIXED", "1")], stream=self.w_router),
             kernel("router_writer.cpp", r_crs, router_ct, [], writer_cfg, [d for d in rdef if d[0] != "HY4_BIAS_ARG"]),
             kernel("router_compute.cpp", r_crs, [CB_X, CB_W, CB_OUT, K_TILES, kb], [], hifi4),
@@ -696,6 +711,12 @@ class RoutedExperts:
         q = torch.round(bias.double() * (1 << 30)).to(torch.int32).reshape(1, E)
         self.bias_values = q.flatten().tolist()
         ttnn.copy_host_to_device_tensor(ttnn.from_torch(q, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT), self.bias)
+
+    def set_rows(self, mask):
+        """row_mask: the rows that decode in the next passes, bit r = row r (it stays until the next call)."""
+        assert self.row_mask and 0 <= mask < 1 << ROWS, mask
+        words = torch.full((1, 16), mask, dtype=torch.int32)
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(words, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), self.rows)
 
     def set_x(self, x):
         """Host -> the hub's x buffer: [8, 6144]."""

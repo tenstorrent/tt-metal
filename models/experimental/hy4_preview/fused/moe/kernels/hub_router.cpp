@@ -16,6 +16,7 @@
 //    (0 where the row did not pick it); then n_plain always-on plain slots (the shared expert) with weight 1.
 // 5. The meta page goes to every core by multicast, then SEM_GO releases the expert cores.
 // The per-row picks (ids, BF16 weights) are left in the picks buffer for the host: [ROWS][K ids | K weights] uint16.
+// With HY4_ROW_MASK (the L1 address of a host-written word on this core) only the rows whose bit is set take part.
 //
 // runtime args: [x_addr, status_addr, scores_addr, bias_addr, picks_addr, candidates_addr (ROUTER_CANDIDATES)]
 // compile-time args: [cb_x, cb_meta, x_bytes, mc_x0, mc_y0, mc_x1, mc_y1, mc_dests, router_cores, E, K, scale_q16,
@@ -136,6 +137,14 @@ void kernel_main() {
     volatile tt_l1_ptr uint16_t* picks = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(picks_addr);
 
     // 3. per row: top-K by score + bias (Q30), weights
+#ifdef HY4_ROW_MASK
+    // The rows that decode in this pass: the set bits of a host-written word of this core's L1 (program.py row_mask).
+    // A row whose bit is clear picks nothing: it is left out of the union, its weight is 0 on every slot (the plain
+    // slots too) and its picks read 0xFFFF, so the cores do no work for it and its output row is zero.
+    const uint32_t row_mask = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(HY4_ROW_MASK)[0];
+#else
+    constexpr uint32_t row_mask = 0xFFFFFFFFu;
+#endif
     uint32_t mask[E / 32];
     for (uint32_t i = 0; i < E / 32; ++i) {
         mask[i] = 0;
@@ -143,6 +152,15 @@ void kernel_main() {
     uint16_t row_id[ROWS][K];
     uint16_t row_w[ROWS][K];
     for (uint32_t r = 0; r < ROWS; ++r) {
+        if (!((row_mask >> r) & 1)) {
+            for (uint32_t j = 0; j < K; ++j) {
+                row_id[r][j] = 0xFFFF;  // (outside every chip's expert range: it never enters the union)
+                row_w[r][j] = 0;
+                picks[r * 2 * K + j] = 0xFFFF;
+                picks[r * 2 * K + K + j] = 0;
+            }
+            continue;
+        }
         hy4moe::Candidate best[K];
         for (uint32_t j = 0; j < K; ++j) {
             best[j].key = INT32_MIN;
@@ -234,7 +252,7 @@ void kernel_main() {
     for (uint32_t i = 0; i < n_plain && U < hy4moe::MAX_SLOTS; ++i) {
         meta16[1 + U] = static_cast<uint16_t>(plain_id0 + i);
         for (uint32_t r = 0; r < ROWS; ++r) {
-            w16[r * hy4moe::MAX_SLOTS + U] = 0x3F80;  // BF16 1.0
+            w16[r * hy4moe::MAX_SLOTS + U] = ((row_mask >> r) & 1) ? 0x3F80 : 0;  // BF16 1.0
         }
         ++U;
     }
