@@ -1477,3 +1477,117 @@ the append core's key work (LayerNorm, rotation with tables from tt/frames.py, t
 query (32 heads x 128 per user, the head weight's magnitude folded in, the signs and scalars in its per-user page)
 from a landing instead of `Scan.set_query`. The rope rows of keys and queries go through tt/frames.py
 (HY4_ROPE_PAIRING); corrected goldens are in /mnt/data/zni/hy4/golden_interleaved.
+
+## 20. The index-key side of the append, one row a user (PLAN ONLY, 2026-11-20; nothing built)
+What serving at 8 rows needs on the 21 full-indexer layers: a decode step's own position must be in the layer's
+key store before THAT step's scan runs (the key at position P is visible to the query at P), so the key is written
+by P1, like the latent row (section 17), on the chip that owns the row.
+**What a key is** (read from reference/indexer.py `keys`, tt/frames.py `index_to_device`, fused/projections
+layout.py): `k = LayerNorm(wk x)` over 128 dims (weight, bias, eps 1e-5), RoPE on the 64 rope dims, stored as
+`[rope, interleaved | pass]` in the Hadamard basis (`k_dev = k[perm] @ H`, H the orthonormal 128 x 128 Sylvester
+matrix with BF16 entries), BFP8, 4 tiles of [32, 32] per 32-row block (1,088 B a tile: 64 exponent bytes, one per
+face row of 16 values, then 1,024 mantissas; a token row is 2 face rows per tile, so it shares no exponent with
+another row). `wk`, the norm's weight and bias are already in the device's column order in the streams
+(`frames.indexer_weights`): the pool columns of chips 18..21 of a full layer ARE the raw key's 4 tiles, [8 rows, 32]
+each, with the deferred input norm's scale applied by the unit (FIN_SCALE), and chip 22's column is the head
+weights (section 21). Nothing in fused/projections changes.
+**Steps, all on the append core (11, 0) of the owner chip, beside the latent row's** (the same kernels grown, or a
+second compute pass in them: decided when the buffers are counted):
+1. Xa pool on a full layer already runs on chips 0..22 (program.py: `has_pool` follows `layout.pool(full)`); its
+   landing on the append core gets 5 more tiles (18..22). The append's feeder waits for A_POOL == 23 (18 on a shared
+   layer) and copies tiles 18..21 into 4 standard tiles of the key's buffer.
+2. LayerNorm over 128 per row: mean and mean of squares by the same L1-accumulate + `reduce<SUM, REDUCE_ROW>` the
+   latent row's rms uses (one more reduce for the mean), `(x - mean) * rsqrt(var + eps) * weight + bias` in the
+   SFPU; weight and bias (128 each) from a DRAM tile, as the kv norm's weight comes today.
+3. RoPE on tiles 0, 1 (the 64 rope dims are first in the device order): the latent row's rotation, with the same
+   cos / sin tiles (the index and the attention use the same positions and theta; the tables come from
+   tt/frames.py `rope_tables`, i.e. through HY4_ROPE_PAIRING, like every table: no new place fixes the pairing).
+4. `@ H`: one matmul [8 rows, 128] x [128, 128] with H as 16 resident BF16 tiles (a constant tensor, as the prefill
+   indexer loads it); HiFi4, Float32 DEST (entries are +- 2^-3.5 rounded to BF16: the product must not lose the
+   key's 8 BFP8 bits).
+5. Pack to BFP8: the 8 rows as rows 0..7 of 4 [32, 32] BFP8 tiles (the packer's own exponent per face row is the
+   store's format); the bytes of row u in tile t are exponent bytes `t x 1088 + {u, 16 + u}` (faces 0 and 1 hold
+   rows 0..15) and mantissas `t x 1088 + 64 + {u x 16 .., 256 + u x 16 ..}`, 16 each: to be confirmed against a
+   block the prefill stack wrote (a host test: pack a known row with ttnn, find it in the tile's bytes), before any
+   kernel is written.
+6. Patch, in the append's writer (NCRISC, NoC 1): for row u of user u at position P_u: `locate(table of the key
+   store, slot_bytes(layer rank), P_u, 0)` gives the 32-row block (kv_store frames.py: row_stride 0 = "the block
+   that holds the row"); read its 4,352 B, replace 4 x (2 exponents + 32 mantissas) at tile row P_u % 32 by the
+   packed row's (which sits at tile row u: the two rows' face-row positions differ, the bytes are moved one face
+   row at a time), write the block back; an unmapped frame is skipped, as for the latent row.
+7. The scan must not start before the patch is acknowledged: the append core's write kernel ends after its write
+   barrier, and a program ends on a chip when all its kernels have; the scan is the next program on that chip's
+   queue. So the order is given by the queue on the OWNER chip and nothing else has to wait (the other chips do
+   not read that row: a stripe row lives on one chip).
+**One read per block.** With one row a user the 8 patches are in 8 different slots: 8 independent read-modify-writes
+are safe. Two rows of one user in one 32-row block (blocks, rung after (c)) must share ONE read and ONE write: the
+writer will already be written as "group the rows by block, read each block once, patch every row of the group,
+write once", with the single-row case as groups of one, so the block work adds rows to a group and no new path.
+**Cost (E, from section 17's measured append and the lab):** 5 more Xa landings on 5 chips; on the owner chips one
+LayerNorm, one rotation, a 4 x 16-tile matmul at HiFi4 (about 1 us), a pack, and per row a 4.4 KB read and write
+(the latent row's write is 656 B): a few us, on a core that today finishes 9 to 16 us before P1 would end. To be
+measured as the latent append was (stamps on the append core; P1's traced time with and without).
+**Ladder:** host: the BFP8 byte layout of a row (step 5) and the device arithmetic against `Hy4Indexer.keys` +
+`index_to_device` on a checkpoint layer; mock; one chip with host-written pool tiles: the patched block against the
+prefill stack's block of the same rows (bit-equal exponents and mantissas is the aim; the packer's rounding
+against the prefill indexer's is the thing to find out, as it was for the FP8 cast); a parse-only run of the
+changed sender table (5 more Xa ops' landings); 2 chips; 32 chips; then with a real scan after it (section 21).
+**Needs from other pieces:** nothing new from fused/projections; from fused/kv_store its key geometry and frame
+tables on the append core (the latent append has them for the row store; the key store is a second table);
+`AttnLayer(full=True)` itself (today it asserts "not built"): the pre group with the full layer's units and 23
+pool columns, the query group unchanged.
+
+## 21. The index query on the chips (PLAN ONLY, 2026-11-20; nothing built)
+Today (section 15) the scan's query is the host's (`Scan.set_query`): a traced step cannot do that, the layer's
+input exists only mid-step.
+**What the scan takes** (read from indexer_scan.py and its kernels): per user `qt` [128 dims, 32 heads] as 4 BF16
+[32, 32] tiles in DRAM (the reader copies the user's 4 tiles into `cb_qt`; `matmul_block(cb_k, cb_qt, ...,
+transpose = false)`), and a step page per user: word 4 the context length, word 5 the score centre, words 16..31
+the 32 head-sum multipliers, from which the reader builds the resident selector tiles (`selectors = "l1"`, the
+default). `device_query(q, w, fold)`: with `fold` (the default) |w| is multiplied into the query and the
+multipliers are the signs; with `fold = False` the query is q and the multipliers are w.
+**What P1 has:** on a full layer chip h's pre group leaves head h's query for the 8 rows, after RoPE and in the
+Hadamard basis, as tiles 19..22 of its output ([8 rows, 32] row tiles, dims 32 t ..); chip 22's pool tile is the
+head weights w [8 rows, 32 heads].
+**The path:**
+1. One more Xa op per chip, "Xa idx": the chip's 4 index-query tiles (2,048 B at 8 rows) to every chip, into a
+   landing `[chip h][tile t][face][row]` of 32 x 2,048 = 65,536 B on one core per chip, counted in a word there
+   (32 arrivals); the head weights: chip 22's pool tile to every chip (the Xa pool op of chip 22 gets the scan's
+   landing core as a second destination, or a 6th op on that one chip: decided with the op count: P1 has 5 ops
+   today, 6 on the root; + 1 on every chip, + 1 on chip 22).
+2. The scan's reader builds the user's query from the landing instead of reading `qt`: user u's page is row u of
+   every chip's tiles. As [32 heads, 32 dims] tiles (heads as rows) that is 32-byte pieces moved whole (chip h,
+   tile t, face f, row u -> row h of tile t, face 2 (h / 16) + f): 256 one-packet reads a user, X3's transposition
+   (10 to 20 us a page on one processor as measured there, less if the user's 8 scan cores share it: one assembles,
+   seven copy 4 tiles). The FPU needs [dims, heads]: `matmul_block`'s transpose of in1 on unpack gives it from
+   the [heads, dims] tiles, a one-word change in scan_compute.cpp behind a switch (to be proven on the scan's own
+   one-chip test first: transposed query tiles against today's).
+3. The multipliers: `fold = False` (the weights' magnitudes stay out of the query, which no single chip could
+   fold: the query of head h is on chip h, w on chip 22): the reader takes row u of the head-weight tile (2 pieces)
+   as the 32 multipliers instead of the step page's words 16..31. The scan's stated precision is for the folded
+   form; the unfolded one is in its tests' parameters and has to be measured at the AgentX contexts before this is
+   relied on (the selection must stay exact against the host's cut: section 15's check).
+4. Context length and score centre stay in the step page: they are the host's per pass (positions) and do not
+   depend on the layer's input.
+**What per-layer state the scan then still has** (for the model piece's chain of full layers; so that it is solved
+once): (a) the key reader's runtime argument "the layer's slot step" (or, through frame tables, the layer's rank):
+per layer, like a `LayerSet`'s fields: a descriptor per full layer over the SAME tensors; (b) the step page:
+context length per user (per pass, the same for all 21 layers), centre (0 unless a layer's previous cut is fed
+back; if it is, it is per layer and user and the only per-layer WORDS left), no multipliers any more; (c) no query
+tensor and no selector tensor (selectors are resident and rebuilt from the landing's weights every launch); (d)
+the survivors' tensor: written by the scan and consumed by the merge of the same step: one for all layers. So one
+`Scan` object with one step tensor serves the 21 layers if its reader's layer argument comes per descriptor.
+**Is 8 rows first and 16 again wasted work?** No, with one condition. The new op, its landing and the reader's
+assembly are written against the row tile's size (the landing is `[chip][tile][face][rows]`, a piece is still 32
+B, a page has `rows` of them): at 16 rows the payload and the landing double and nothing else changes on P1's
+side. The scan itself is the part that is not a parameter (its cores are 8 users x 8 banks); that is the separate
+16-row design the lead has already split off (the 8-row selection chain twice inside a 16-row step, or 16 users
+on the scan cores), whichever form it takes it reads the same landing. The condition: the landing core and the
+arrival word must be chosen now so that both a "users 0..7" and a "users 8..15" scan can read them (the landing
+keeps all rows of a tile; a scan launch takes its 8).
+**Ladder:** the scan's own one-chip tests with a host-written landing in place of `qt` (transposed tiles; unfolded
+multipliers) against today's results; the precision of the unfolded form at the AgentX contexts; P1 full-layer
+mock and parse-only for the two new ops; one chip (P1 full then the scan, the host comparing the device's query
+with `Hy4Indexer.queries` in the device frame); 2 chips; 32 chips: P1 | scan | merge | cut | P2 with no host query,
+every chip's table against the host's cut as in section 15; then with section 20's key append in the same step:
+the step's own position in the selection.
