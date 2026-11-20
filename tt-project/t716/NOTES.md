@@ -48,3 +48,20 @@ All times PST. Continues #714 (tt-project/t714/NOTES.md).
    /home/smarton/fasth3/data/t701/out_t716_ab/run.log; one rerun: `J=ab2` in front of the chain command
    (then the outputs are out_t716_ab2 and compare_ab2.txt; add out_t716_ab2 to change #5633's undo).
 5. Close machine change #5633 after removing the staged files on blx06 (its undo command).
+
+## 09:35 PST: job 863 never ran; rerun under key ab2
+- blx06 job 863 (key ab) expired unstarted: blx06's broker went into device recovery at 09:19 PST (chip 27 off
+  the PCIe bus, a tenant-independent fault), power-cycled at 09:22 PST and the host rebooted (up 09:28 PST).
+  Broker log of 863: "[EXPIRED before it started] the host rebooted since it was queued ... The broker did not
+  dispatch this job; the device was not touched." No out_t716_ab on blx06, no records.
+- Rerun, same job under key ab2 (machine change #5635 for its output dir):
+  `ttp detach --step none --idle-ok "waits on the blx06 broker" chain716c -- env J=ab2 bash /home/smarton/fasth3/tt-metal/tt-project/t716/chain716.sh`
+  (run 2781; pid 4125427). It retries a refused submit every 300 s, up to 40 times.
+  Done check: `ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/2781/chain716c.rc`.
+- Hand-off without a model: `/home/smarton/fasth3/tt-metal/tt-project/t716/onpass716.sh ab2` writes the result
+  from /home/smarton/fasth3/tt-metal/tt-project/t716/compare_ab2.txt when the job is complete and the verdict is
+  PASS (ready to land, commit 2aa2c934a83) or STOP (no landing). Any other end exits 1 and wakes a worker: then
+  quote the last 20 lines and first error line of /home/smarton/fasth3/data/t701/out_t716_ab2/run.log and of
+  `tt-device-mcp logs <job id>` on blx06 (job id in /home/smarton/fasth3/tt-metal/tt-project/t716/chain716.state).
+- Still open at the end: remove the staged files on blx06 with the undo commands of machine changes #5633 and
+  #5635, then close both (they end by themselves on 2026-11-27).
