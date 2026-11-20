@@ -29,6 +29,7 @@ latency: the five programs as ONE trace, and the scan, the merge and the cut eac
 """
 
 import os
+import time
 
 import pytest
 import torch
@@ -51,12 +52,40 @@ from models.experimental.hy4_preview.fused.sparse_mla.tests import harness as hs
 
 CONTEXTS = [45609, 71284, 92682, 115666, 144011, 175480, 215110, 535958]  # /mnt/data/zni/hy4/AGENTX_SHAPE.md
 ROWS = 32768  # stripe rows per chip and user: a cache of one million positions
-SMALL = 1024  # distinct cached rows per user (stripe row r holds row r % SMALL)
+SLAB = 17408  # cached rows per user on a chip: covers the 16,768 rows the longest context sees (lead: option B)
+SMALL = 1024  # distinct cached rows per user (slab row r holds row r % SMALL)
 CHIPS = 32
 BITS = (6, 5, 5)  # the merge's rounds: 3 of 65 counts (84 KB of landing; (8, 8) takes 285 KB of L1 on every core)
 WEIGHT_SCALE = 0.1
 # one chip (it keeps its own top-2048: no merge); the pair the merge's hub form was first run on; all 32
 RUNGS = {"solo": [(0, 0)], "pair": [(0, 0), (0, 1)], "galaxy": None}
+
+
+def make_slab(mesh):
+    """The cached rows of every chip: (cfg, the packed storage [8, 1, SLAB, 656] as ONE output of the prefill
+    stack's pack on every chip, the logical rows [8, SMALL, 576] of slab rows 0 .. SMALL - 1 as the host decodes
+    them, seconds of the two packs). Slab row r holds row r % SMALL: the pack works row by row, so the host knows
+    every stored row from a read-back of SMALL rows (tests/test_full.py test_setup checks that on two chips)."""
+    cfg = SL.SparseMlaConfig(rows_per_slot=SLAB, num_layers=1)
+    assert SLAB % SMALL == 0 and max(isc.visible_rows(c, 0, CHIPS, 128, ROWS) for c in CONTEXTS) <= SLAB
+    latent, rope = hs.random_latents(cfg.users, SMALL, cfg, seed=3)
+    latent, rope = latent.to(torch.bfloat16), rope.to(torch.bfloat16)
+    ttnn.synchronize_device(mesh)
+    start = time.perf_counter()
+    small = hs.pack_rows(mesh, latent[:, None], rope[:, None])
+    physical = ttnn.to_torch(small, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0))[: cfg.users]
+    ttnn.deallocate(small)
+    t_small = time.perf_counter() - start
+    geometry = MlaKvCacheGeometry(latent_dim=cfg.latent, rope_dim=cfg.rope)
+    small_rows = reconstruct_scaled_fp8_kv_cache(physical, geometry)[:, 0].float()
+    times = SLAB // SMALL
+    start = time.perf_counter()
+    packed = hs.pack_rows(mesh, latent.repeat(1, times, 1)[:, None], rope.repeat(1, times, 1)[:, None])
+    kv = ttnn.to_memory_config(packed, hs.kv_memory_config(mesh, cfg))
+    ttnn.deallocate(packed)
+    ttnn.synchronize_device(mesh)
+    t_slab = time.perf_counter() - start
+    return cfg, kv, small_rows, (t_small, t_slab)
 
 
 class FullCase(Case2):
@@ -77,17 +106,8 @@ class FullCase(Case2):
         the host knows every stored row from a read-back of SMALL of them), the index keys (every chip its own),
         the scan, the merge and the cut; the selection table is the cut's."""
         mesh = self.mesh
-        self.cfg = cfg = SL.SparseMlaConfig(rows_per_slot=ROWS, num_layers=1)
-        latent, rope = hs.random_latents(cfg.users, SMALL, cfg, seed=3)
-        small = hs.pack_rows(mesh, latent[:, None], rope[:, None])
-        physical = ttnn.to_torch(small, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0))[: cfg.users]
-        ttnn.deallocate(small)
-        geometry = MlaKvCacheGeometry(latent_dim=cfg.latent, rope_dim=cfg.rope)
-        self.small_rows = reconstruct_scaled_fp8_kv_cache(physical, geometry)[:, 0].float()  # [users, SMALL, 576]
-        times = ROWS // SMALL
-        packed = hs.pack_rows(mesh, latent.to(torch.bfloat16).repeat(1, times, 1)[:, None], rope.to(torch.bfloat16).repeat(1, times, 1)[:, None])
-        self.kv = ttnn.to_memory_config(packed, hs.kv_memory_config(mesh, cfg))
-        ttnn.deallocate(packed)
+        self.cfg, self.kv, self.small_rows, _ = make_slab(mesh)
+        cfg = self.cfg
 
         g = torch.Generator().manual_seed(21)
         visible = max(isc.visible_rows(c, 0, CHIPS, 128, ROWS) for c in CONTEXTS)
@@ -120,7 +140,7 @@ class FullCase(Case2):
 
     def selected(self, coord, user):
         ids = self.lists_of[coord][user]
-        return ids, self.small_rows[user][ids % SMALL]
+        return ids, self.small_rows[user][ids % SMALL]  # (ids are below SLAB: guard_table, read_selection)
 
     def queries(self, coord, image):
         """The absorbed queries as they landed on the chip's 8 landing cores (P1's X3): [64, 8 users, 576]. A head
@@ -146,6 +166,47 @@ class FullCase(Case2):
         self.a.run_p1()
         self.select()
         self.a.run_p2()
+
+    def guard_table(self):
+        """What must hold of every chip's table BEFORE P2 may read rows by it (the host between the cut and P2 of
+        the first step): per user the count is at most the table's capacity, at most the rows the user sees on
+        the chip and at most the chip's valid survivors; every id is a row the user sees, inside the slab."""
+        failed = []
+        cfg = self.cfg
+        for c in self.scan_coords:
+            d = self.device_index(c)
+            counts, rows = self.cut.read(d)
+            valid = self.scan.read(d)["valid"].sum(-1)
+            for u in range(cfg.users):
+                n, vis = int(counts[u]), isc.visible_rows(CONTEXTS[u], d, CHIPS, 128, ROWS)
+                if n > isc.TOPK or n > vis or n > int(valid[u]):
+                    failed.append(f"chip {c} user {u}: count {n} (capacity {isc.TOPK}, visible rows {vis}, valid survivors {int(valid[u])})")
+                    continue
+                ids = rows[u, :n]
+                if n and (int(ids.min()) < 0 or int(ids.max()) >= min(vis, cfg.rows_per_slot)):
+                    failed.append(f"chip {c} user {u}: ids {int(ids.min())} .. {int(ids.max())} outside the {vis} visible rows of a {cfg.rows_per_slot}-row slab")
+        return failed
+
+    def guarded_step(self, label):
+        """The step program by program with the host between; P2 is launched only if the cut's table passes
+        guard_table (a table the row reader must not see is reported, not run)."""
+        a, mesh = self.a, self.mesh
+        a.run_p1()
+        ttnn.synchronize_device(mesh)
+        status = a.status(p1_only=True)
+        assert not status, f"{label}: words after P1: {status}"
+        self.scan()
+        ttnn.synchronize_device(mesh)
+        if self.hub is not None:
+            self.hub()
+            ttnn.synchronize_device(mesh)
+        self.cut()
+        ttnn.synchronize_device(mesh)
+        failed = self.guard_table()
+        logger.info(f"HY4_MK8A {label}: P1, the scan{', the merge' if self.hub is not None else ''} and the cut have ended; the tables before P2: {failed or 'pass the guard'}")
+        assert not failed, f"{label}: P2 NOT launched: " + "; ".join(failed[:8])
+        a.run_p2()
+        ttnn.synchronize_device(mesh)
 
     def compile(self):
         self.a.run_p1()
@@ -215,11 +276,14 @@ class FullCase(Case2):
         return failed
 
 
-def run_and_check(case, label, step=True):
-    if step:
-        case.step()
+def run_and_check(case, label, step=True, guarded=False):
     if A.is_mock():
+        case.step()
         return
+    if guarded:
+        case.guarded_step(label)
+    elif step:
+        case.step()
     ttnn.synchronize_device(case.mesh)
     failed = case.read_selection()
     assert not failed, f"{label}: " + "; ".join(failed[:8])
@@ -269,13 +333,39 @@ def test_mock(mesh_device):
 
 
 @galaxy
+def test_setup(mesh_device):
+    """The setup alone, before any of E's programs: the pack of 8 x SLAB rows on all 32 chips in one call, timed,
+    and the stored rows of chip (0, 0) and of the last chip read back against the SMALL rows they repeat."""
+    cfg, kv, small_rows, (t_small, t_slab) = make_slab(mesh_device)
+    if A.is_mock():
+        return
+    start = time.perf_counter()
+    physical = ttnn.to_torch(kv, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))
+    t_read = time.perf_counter() - start
+    geometry = MlaKvCacheGeometry(latent_dim=cfg.latent, rope_dim=cfg.rope)
+    want = small_rows.repeat(1, SLAB // SMALL, 1)
+    same = {}
+    for chip in (0, CHIPS - 1):
+        rows = reconstruct_scaled_fp8_kv_cache(physical[chip * cfg.users : (chip + 1) * cfg.users], geometry)[:, 0].float()
+        same[chip] = int((rows != want).sum())
+    logger.info(
+        f"HY4_MK8A full setup: the pack of {cfg.users} x {SMALL} rows and its read-back {t_small:.2f} s; the pack of "
+        f"{cfg.users} x {SLAB} rows on {CHIPS} chips in one call, to the storage's memory layout, synchronized: "
+        f"{t_slab:.2f} s; read-back of the {CHIPS} storages {t_read:.2f} s; elements of chip 0 / chip {CHIPS - 1} that "
+        f"differ from row r % {SMALL} of the small pack: {same[0]} / {same[CHIPS - 1]}"
+    )
+    assert not any(same.values()), same
+
+
+@galaxy
 @pytest.mark.parametrize("rung", list(RUNGS))
 def test_rung(mesh_device, rung):
     case = FullCase(mesh_device, chips=RUNGS[rung])
     if A.is_mock():
         case.compile()
         return
-    run_and_check(case, f"full {rung}")
+    # the first step program by program, the host checking the cut's table before P2 is launched; then back to back
+    run_and_check(case, f"full {rung}", guarded=True)
     run_and_check(case, f"full {rung} step 2")
     # the five programs (four on one chip) as ONE trace, replayed; then the same checks on what the last replay left
     r = tracing.traced_ms(mesh_device, case.step, repeats=5, rounds=2, calls=1)

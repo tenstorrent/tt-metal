@@ -539,8 +539,10 @@ are the cut's (`cuts=cut.cuts`), the cut's table (DRAM) is P2's selection (`set_
 shared-layer P1: the index query is the host's in this form (`Scan.set_query`); the index-query path (pre units of
 the index projections, their Xa tiles, the scan's input assembly) belongs to the fused form below.
 `tests/test_full.py`: 8 users at the AgentX contexts, stripes of 32,768 rows per chip and user (1,408 to 16,768
-visible), index keys different on every chip, a slab of 32,768 cached rows per user and chip (1,024 distinct rows,
-repeated, so the host knows every stored row from a read-back of 1,024). Checked: every chip's table against the
+visible), index keys different on every chip, a slab of 17,408 cached rows per user and chip (it covers the
+16,768 visible rows; 1,024 distinct rows, repeated, so the host knows every stored row from a read-back of 1,024;
+ONE pack output per chip, since pieces of an FP8 storage cannot be assembled with anything that has run here;
+`test_setup` runs the pack alone first and times it). Checked: every chip's table against the
 host's cut of the chips' own survivors at the global top-2048 by (score, chip, rank): exact ids and counts, 2,048
 per user in all; two chips' survivors against exact scores; then P2's checks (test_p2.py check_p2) with the rows
 each chip selected and the queries as they landed.
@@ -576,6 +578,23 @@ Rungs (each first on the mock; first board run alone, -x, 15 s; a note to the le
 Expected (E, from the pieces at these contexts): P1 + P2 274 us, scan 56 to 60 (one chip, mk4_agentx), merge 52 to
 59 (mk6_hub_ladder), cut about 45 as a program of its own: about 430 us for the half, 706 with the MLP half; with
 21 full-indexer layers of 78 that is an average layer of 592 us = 173 tokens/s for 8 rows.
+
+The count row and the rows' reader (lead, 2026-11-20). Row 0 of the selection table is read from DRAM by four
+data-movement kernels of sparse_mla, each at its own start (sm_reader; sm_mcast, sm_krecv and sm_attn_io through
+`sm::read_counts`), and the attention compute kernel takes sm_attn_io's copy, two counts of 16 bits per word. All
+of them turn the count into chunks with the same functions, so with a table that does not change during P2 they
+agree, EXCEPT that a count of 65,536 or more reached the compute kernel cut to 16 bits: reader and compute kernel
+then disagree about the chunks and a compute kernel is left waiting, which no timeout recovers. Since commit
+1fb56dafc16 every reader clamps a count to the table's capacity at the read (sm_dm.hpp `COUNT_CAP`, 8 compares per
+kernel at start, no buffer, no wait): whatever the count row holds, every core has the same counts <= 2,048
+(sparse_mla tests/test_attend.py test_count_clamp: counts 2,049 / 65,535 / 65,536 / 0xFFFFFFFF end like 2,048, bit
+for bit). In this form the table is final before P2 starts on the chip (the cut has ended there). In the rungs'
+first step the host stands between the cut and P2 and launches P2 only if every count is at most 2,048, at most the
+user's visible rows and at most the chip's valid survivors, and every id is a visible row inside the slab
+(`FullCase.guard_table`).
+RULE for the fused form: the counts must be final before ANY of the four reads, or come to the four kernels from
+ONE reader (new words and bounded waits on three kernels, a few us (E)); a selection written while P2's kernels
+are already running may not be read at four different times.
 
 The fused form (after this one is measured; each step with its own rungs and notes): the cut's work inside the
 merge's user cores (they hold the survivor: no second DRAM read, no program launch), the scan and the merge as
