@@ -23,6 +23,13 @@ std::uint32_t math_sync_tile_dst_index = 0;
 #include "llk_unpack_A.h"
 #include "llk_unpack_common.h"
 
+// The tilize tile is always 32 wide here. A constant face-column count lets the Blackhole narrow (32x16)
+// tilize path fold away in the tile loop; a runtime one costs ~12 cycles a tile.
+inline ckernel::TensorShape tilize_tensor_shape(const std::uint32_t num_faces)
+{
+    return ckernel::make_tensor_shape(FACE_R_DIM, ckernel::MAX_FACE_C_DIM, num_faces / ckernel::MAX_NUM_FACES_C_DIM, ckernel::MAX_NUM_FACES_C_DIM);
+}
+
 void unpack_dest_bank_init(const FormatConfig& formats, std::uint32_t num_faces, std::uint32_t block_ct_dim)
 {
     if constexpr (!tilize_en)
@@ -36,7 +43,7 @@ void unpack_dest_bank_init(const FormatConfig& formats, std::uint32_t num_faces,
     }
     else
     {
-        _llk_unpack_tilize_init_wrapper_(formats.unpack_A_src, formats.unpack_A_dst, block_ct_dim, FACE_R_DIM, false /* narrow_tile */, num_faces);
+        _llk_unpack_tilize_init_wrapper_(formats.unpack_A_src, formats.unpack_A_dst, block_ct_dim, tilize_tensor_shape(num_faces));
     }
 }
 
@@ -64,14 +71,7 @@ void unpack_dest_bank_tiles(
             for (std::uint32_t column = 0; column < block_ct_dim; ++column)
             {
                 _llk_unpack_tilize_wrapper_(
-                    L1_ADDRESS(buffer_A[read_offset]),
-                    column,
-                    formats.unpack_A_src,
-                    formats.unpack_A_dst,
-                    block_ct_dim,
-                    FACE_R_DIM,
-                    num_faces,
-                    false /* narrow_tile */);
+                    L1_ADDRESS(buffer_A[read_offset]), column, formats.unpack_A_src, formats.unpack_A_dst, block_ct_dim, tilize_tensor_shape(num_faces));
             }
         }
     }
@@ -95,16 +95,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     const std::uint32_t num_tiles           = NUM_TILES_IN_BLOCK * NUM_BLOCKS;
     const std::uint32_t src_handshake_iters = LOOP_FACTOR * _perf_src_handshake_iters_(tilize_en, num_tiles, num_faces);
+    const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces);
 
     {
         START_PERF_MEASURE("INIT")
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-            formats.unpack_A_src,
-            formats.unpack_B_src,
-            formats.unpack_A_dst,
-            formats.unpack_B_dst,
-            ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces),
-            ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces));
+            formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, tensor_shape, tensor_shape);
         unpack_dest_bank_init(formats, num_faces, block_ct_dim);
         PROFILER_SYNC();
     }
@@ -133,7 +129,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     }
     if constexpr (tilize_en)
     {
-        _llk_unpack_tilize_uninit_wrapper_(formats.unpack_A_dst, num_faces);
+        _llk_unpack_tilize_uninit_wrapper_(formats.unpack_A_dst, tensor_shape);
     }
 }
 
