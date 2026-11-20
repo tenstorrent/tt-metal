@@ -195,7 +195,7 @@ def check_p2(case, stage, label):
         return
     sink = case.a.sink_peer.double() * cfg.scale  # the logit of the BF16 peer the merge cores hold
     worst = {"ctx": 1.0, "post": 1.0}
-    gains = []
+    gains, ctx_want, ctx_mine = [], [], []
     partials = {}
     for coord in topo.chips:
         r, c = coord
@@ -223,6 +223,8 @@ def check_p2(case, stage, label):
                     failed.append(f"chip {coord} user {u}: ctx of a user without rows is not zero ({float(mine.abs().max()):.3e})")
                 continue
             p = pcc(mine, want.float())
+            ctx_want.append(want.float())
+            ctx_mine.append(mine)
             worst["ctx"] = min(worst["ctx"], p)
             if p < 0.999:
                 failed.append(f"chip {coord} user {u}: ctx pcc {p:.5f} over {len(parts)} peers")
@@ -254,6 +256,11 @@ def check_p2(case, stage, label):
     f = a.read_root()["f"]
     model = two_stage_sum(a, partials)
     wrong = int((model != f).sum())
+    if ctx_want:
+        logger.info(
+            f"HY4_MK8A {label}: ctx against the host (float64) merge of the same device partials and the sink: gain "
+            f"{gain(torch.stack(ctx_want), torch.stack(ctx_mine)):.4f} over {len(ctx_want)} chip-user results"
+        )
     logger.info(
         f"HY4_MK8A {label} [{FID}]: ctx vs the merge of the device partials pcc min {worst['ctx']:.6f}; post partial vs "
         f"exact arithmetic on the stored weights pcc min {worst['post']:.6f}, gain {min(gains):.4f} to {max(gains):.4f}; F vs "

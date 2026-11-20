@@ -215,6 +215,45 @@ def check_layer(case, label):
         f"{pcc(ctx_exact, ctx_stored):.6f} gain {gain(ctx_exact, ctx_stored):.4f}; rows per chip and user {min(min(r) for r in case.per_chip_rows)} to "
         f"{max(max(r) for r in case.per_chip_rows)}"
     )
+    # where ctx's gain against the reference comes from: every chip's partial against the torch partial of the same
+    # stored rows for the device's own queries (O, max, sum), the device's merge against the host merge of the
+    # device partials, and the host merge of the torch partials against the reference
+    cfg = case.cfg
+    q_dev = torch.zeros(users, 64, L.LATENT)
+    for coord in topo.chips:
+        q_dev[:, L.heads_of(topo.chip(coord))] = p1[coord]["q_lat"].permute(1, 0, 2)
+    sink = a.sink_peer.double() * cfg.scale
+    o_ref, o_dev, s_ratio, m_err, n_ref, n_dev = [], [], [], [], [], []
+    host_of_dev, host_of_torch = torch.zeros(users, 64, L.KV_LORA), torch.zeros(users, 64, L.KV_LORA)
+    for u, p_u in enumerate(POSITIONS):
+        held = frames.tail_to_device(stored[u], case.acfg.qk_rope_head_dim)  # [P_u + 1, 576], the cache's frame
+        dev_parts, torch_parts = [], []
+        for coord in topo.chips:
+            c = topo.chip(coord)
+            mine = [p for p in range(p_u + 1) if chip_of(p) == c]
+            to, tm, ts = SL.partial(q_dev[u], held[mine], cfg)
+            do, dm, ds = p2[coord]["o"][u].double(), p2[coord]["max"][u].double(), p2[coord]["sum"][u].double()
+            dev_parts.append((do, dm, ds))
+            torch_parts.append((to, tm, ts))
+            if mine:
+                o_ref.append(to), o_dev.append(do)
+                n_ref.append(to / ts[:, None]), n_dev.append(do / ds[:, None])
+                s_ratio.append((ds / ts).mean().item())
+                m_err.append((dm - tm).abs().max().item())
+        host_of_dev[u] = SL.merge(dev_parts, sink, cfg).float()
+        host_of_torch[u] = SL.merge(torch_parts, sink, cfg).float()
+    cat = lambda xs: torch.cat([x.flatten() for x in xs])
+    logger.info(
+        f"HY4_MK8A {label} [{FID}] where the gain is. One chip's partial against the torch partial of the same stored "
+        f"rows and the device's queries ({len(o_ref)} chip-user partials): O gain {gain(cat(o_ref), cat(o_dev)):.4f} pcc "
+        f"{pcc(cat(o_ref).float(), cat(o_dev).float()):.6f}; O / sum (the chip's own normalised output) gain "
+        f"{gain(cat(n_ref), cat(n_dev)):.4f}; sum, device / torch: mean {statistics.mean(s_ratio):.4f} (min "
+        f"{min(s_ratio):.4f}, max {max(s_ratio):.4f}); max: abs err at most {max(m_err):.3e}. The merges: device ctx "
+        f"against the host merge of the DEVICE partials gain {gain(host_of_dev, ctx_dev):.4f} pcc "
+        f"{pcc(host_of_dev, ctx_dev):.6f}. The host merge of the TORCH partials against the reference on the stored rows "
+        f"gain {gain(ctx_stored, host_of_torch):.4f} pcc {pcc(ctx_stored, host_of_torch):.6f}; device ctx against that host "
+        f"merge gain {gain(host_of_torch, ctx_dev):.4f}"
+    )
     f = root["f"]
     out_stored = torch.cat([on_stored[u]["out"].float() for u in range(users)])
     out_exact = torch.cat([exact[u]["out"].float() for u in range(users)])
