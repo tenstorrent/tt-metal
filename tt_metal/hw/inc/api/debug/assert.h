@@ -35,11 +35,11 @@ inline void assert_and_hang(uint32_t line_num, debug_assert_type_t assert_type) 
     // The record's address in L1 without the uncached alias, which the NoC cannot take.
     uintptr_t l1_addr = reinterpret_cast<uintptr_t>(v);
     if (l1_addr >= MEM_L1_UNCACHED_BASE) {
-        l1_addr -= MEM_L1_UNCACHED_BASE;
+        l1_addr -= MEM_L1_UNCACHED_OFFSET;
     }
 #if defined(COMPILE_FOR_DM) && !defined(NOC_API_V1)
     // Written through the uncached alias, so the record reaches L1 without a flush.
-    v = reinterpret_cast<debug_assert_msg_t*>(l1_addr + MEM_L1_UNCACHED_BASE);
+    v = reinterpret_cast<debug_assert_msg_t*>(l1_addr + MEM_L1_UNCACHED_OFFSET);
     const bool claimed =
         watcher_assert_claim_at_l1(static_cast<uint32_t>(l1_addr + offsetof(debug_assert_msg_t, claim)));
     if (claimed) {
