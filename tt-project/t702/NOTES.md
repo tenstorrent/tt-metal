@@ -54,3 +54,26 @@ Order o80, user #796. Branch `ttp/t702-10eros-h3-ring-attention-qk-pv-matmuls-a`
   (`h3_serving_guard.py` here) right after `create_pipeline`, and the warm-clip room check asks for 150 s.
 - The chain was not relaunched: its driver never ended and `hifi2.1.3` (job 764) runs the fixed driver.
 - A valid arm's log has `[t702] audio trace guard installed` and `PERF|audio_trace_*` lines.
+
+## 2026-11-20 05:15 PST: A/B finished, verdict "needs VBench" (run 2745). The 'Next step' list above is done.
+
+- Valid arms, all on blx06 boot fa945b2e, 32 chips after each: hifi2 = job 764, lofi = job 770, hifi2x = job 782.
+  The lofi log says `-> MathFidelity.LoFi`; 0 of 12 lofi clips equal hifi2 byte for byte; all 12 hifi2x clips do.
+- Speed (median of 6 saved clips per mode): t2v 2258 -> 1901 ms/step (-358, -15.8%), clip 11.27 -> 9.84 s;
+  fl2v 2676 -> 2256 ms/step (-421, -15.7%), clip 14.58 -> 13.08 s. hifi2x drift: +4 ms/step.
+  More than #700's 0.95 s bound. No per-op time in the breakdown; 358 ms / 50 ring calls = about 7.2 ms per call.
+- Quality against hifi2: PSNR 14.1-23.8 dB, PCC 0.64-0.94 on all 12 clips; audio PCC 0.14-0.70. Table:
+  `/home/smarton/fasth3/data/t702/cmp/table.txt`. Stills and time sheets (`cmp/stills/`, `cmp/sheets/`) of 5 clips
+  viewed: LoFi is a different sample of the same scene, with no blur, noise, blocking or colour fault seen.
+  fl2v first and last frames agree between arms at 37.7-40.3 dB (`cmp/framepsnr/`), so the given frames hold.
+- Verdict: needs VBench on 5 seeds (and a listen to the audio) before any default change. Not run here: the
+  `vbench` package is on neither box's python_env (weights are in `~/.cache/vbench` on blx04; `t444/vb444.py`
+  is the per-clip CPU script), and seeds 3-4 need two more device jobs.
+- origin/ltx-rt still ba46fbe2627 at 05:00 PST: no rebase. Head f54355e39aa, default HiFi2, not pushed.
+- `ttp checks` on the head fails in `ltx-unit-tests.sh`: 63 tests of `tests/unit/test_ltx_audio_trace_control.py`
+  and `test_ltx_euler_tail.py` (NameError `_TRACED_WRAPPERS` / `weakref`). Same on base ba46fbe2627 and on #701:
+  ltx-rt commit ae97d320939 added `_TRACED_WRAPPERS` to `utils/tracing.py`, and these tests exec slices of that
+  file in a stub namespace that lacks it. Not from this change. `ltx-ref-tests.sh` alone: 127 passed
+  (`state/runs/2745/ref702.log`). The 9 flag tests pass. Slop scan: nothing counted.
+- The same `mesh_partition ... already shards dim 0` error-level log line appears once in every arm's log
+  (hifi2 too): not from the flag.
