@@ -1,12 +1,99 @@
-2026-11-20 23:22:25.748 | DEBUG    | ttnn:<module>:78 - Initial ttnn.CONFIG:
-Config{cache_path=/home/smarton/.cache/ttnn,model_cache_path=/home/smarton/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_graph_python_stack_traces=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,std::nullopt}
-ImportError while loading conftest '/home/smarton/fasth3/tt-metal/tt-project/worktrees/t731/conftest.py'.
-conftest.py:22: in <module>
-    from models.ttt_compat.demo.trace_region_config import get_logical_sku, get_supported_trace_region_size
-models/ttt_compat/demo/trace_region_config.py:11: in <module>
-    from models.common.utility_functions import is_blackhole, is_quasar, is_wormhole_b0
-models/common/utility_functions.py:9: in <module>
-    from tt_py_test_utils_common import utility_functions as _impl
-tt_py_test_utils_common/utility_functions.py:18: in <module>
-    from ttnn.comparison import comp_pcc, comp_ulp, ulp
-E   ModuleNotFoundError: No module named 'ttnn.comparison'
+overlay f4651b300963c0528e14bceaed4a00034667ed1d
+2026-11-20 23:23:14.762 | DEBUG    | ttnn:<module>:45 - Initial ttnn.CONFIG:
+Config{cache_path=/home/smarton/.cache/ttnn,model_cache_path=/home/smarton/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_graph_python_stack_traces=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,strict_ccl_topology=false,verify_replicated_shards_on_dump=true,std::nullopt}
+2026-11-20 23:23:17.713 | INFO     | models.tt_dit.tests.conftest:<module>:196 - Setting torch num_threads to 64
+============================= test session starts ==============================
+platform linux -- Python 3.10.19, pytest-9.0.3, pluggy-1.7.0 -- /home/smarton/fasth3/tt-metal/python_env/bin/python
+benchmark: 5.2.3 (defaults: timer=time.perf_counter disable_gc=False min_rounds=5 min_time=0.000005 max_time=1.0 calibration_precision=10 warmup=False warmup_iterations=100000)
+rootdir: /home/smarton/fasth3/tt-metal/tt-project/worktrees/t731e
+configfile: pytest.ini
+plugins: dash-2.15.0, anyio-4.15.1, cov-7.0.0, github-actions-annotate-failures-0.3.0, repeat-0.9.4, timeout-2.4.0, split-0.11.0, benchmark-5.2.3
+timeout: 300.0s
+timeout method: signal
+timeout func_only: False
+collecting ... collected 3 items
+
+models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_ring_sdpa_default[True-MathFidelity.LoFi] 
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_minimax_h3_mm_fidelity.py[0m  [1mtest_ring_sdpa_default[0m  [2m(True, MathFidelity.LoFi)[0m
+
+PASSED
+==========================================================================
+WALL-TIME LEDGER · models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_ring_sdpa_default[True-MathFidelity.LoFi]
+--------------------------------------------------------------------------
+category             seconds   %wall   count   notes
+untracked                0.0  100.0%
+--------------------------------------------------------------------------
+TOTAL (tracked)          0.0    0.0%
+TOTAL (wall)             0.0  100.0%
+
+ANOMALIES: none
+==========================================================================
+
+models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_ring_sdpa_default[False-None] 
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_minimax_h3_mm_fidelity.py[0m  [1mtest_ring_sdpa_default[0m  [2m(False, None)[0m
+
+PASSED
+==========================================================================
+WALL-TIME LEDGER · models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_ring_sdpa_default[False-None]
+--------------------------------------------------------------------------
+category             seconds   %wall   count   notes
+untracked                0.0  100.0%
+--------------------------------------------------------------------------
+TOTAL (tracked)          0.0    0.0%
+TOTAL (wall)             0.0  100.0%
+
+ANOMALIES: none
+==========================================================================
+
+models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_ring_sdpa_flag_beats_default 
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[2mtest_minimax_h3_mm_fidelity.py[0m  [1mtest_ring_sdpa_flag_beats_default[0m
+
+PASSED
+==========================================================================
+WALL-TIME LEDGER · models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_ring_sdpa_flag_beats_default
+--------------------------------------------------------------------------
+category             seconds   %wall   count   notes
+untracked                0.0  100.0%
+--------------------------------------------------------------------------
+TOTAL (tracked)          0.0    0.0%
+TOTAL (wall)             0.0  100.0%
+
+ANOMALIES: none
+==========================================================================
+
+==========================================================================
+WALL-TIME LEDGER · session aggregate (3 items)
+--------------------------------------------------------------------------
+category             seconds   %wall   count   notes
+untracked                0.0  100.0%
+--------------------------------------------------------------------------
+TOTAL (tracked)          0.0    0.0%
+TOTAL (wall)             0.0  100.0%
+
+ANOMALIES: none
+==========================================================================
+
+
+==================================== PASSES ====================================
+- generated xml file: /home/smarton/fasth3/tt-metal/tt-project/worktrees/t731e/generated/test_reports/most_recent_tests.xml -
+============================= slowest 25 durations =============================
+0.15s setup    models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_ring_sdpa_default[True-MathFidelity.LoFi]
+0.14s setup    models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_ring_sdpa_flag_beats_default
+0.14s setup    models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_ring_sdpa_default[False-None]
+0.00s call     models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_ring_sdpa_flag_beats_default
+0.00s call     models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_ring_sdpa_default[True-MathFidelity.LoFi]
+0.00s teardown models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_ring_sdpa_flag_beats_default
+0.00s call     models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_ring_sdpa_default[False-None]
+0.00s teardown models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_ring_sdpa_default[True-MathFidelity.LoFi]
+0.00s teardown models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_ring_sdpa_default[False-None]
+=========================== short test summary info ============================
+PASSED models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_ring_sdpa_default[True-MathFidelity.LoFi]
+PASSED models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_ring_sdpa_default[False-None]
+PASSED models/tt_dit/tests/unit/test_minimax_h3_mm_fidelity.py::test_ring_sdpa_flag_beats_default
+============================== 3 passed in 0.51s ===============================

@@ -45,3 +45,9 @@
   `B=tt-project/worktrees/t702; env PYTHONPATH=.:$B/ttnn:$B/tools LD_LIBRARY_PATH=$B/build_Release/lib TT_METAL_HOME=$B TTP_NO_DEVICE=1 python_env/bin/python -m pytest --rootdir=. --confcutdir=. -q -p no:cacheprovider <ids>`.
 - blx06 staging removed and ledger #5655 closed. #730's publish and `gh pr create` are still queued for the workstation
   (exit 75 at 15:20 PST): `bash tt-project/t730/open-pr.sh` prints their answers once it ran them.
+
+## Landing (15:25 PST 11-20, coordinator steer): cap + LoFi default as one push
+- Branch head f4651b30096 = f7838db0744 rebased onto the 8-thread cap 2aa2c934a83 (unchanged under it).
+- Landing e2e: tt-project/t731e/chain731e.sh (t725's drivers, compared with #707's out_lofi), detached as chain731e.
+  Result: tt-project/t731e/chain731e.results, marker chain731e.done (0 = 10 clips byte-identical).
+- Next: bash tt-project/t731e/land731e.sh (pushes only on marker 0), then close ledger #5662 with its undo.
