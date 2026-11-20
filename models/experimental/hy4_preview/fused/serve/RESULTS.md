@@ -396,6 +396,11 @@ between passes, 6.2 s of late passes under machine load. Prompt tokens are Hy4's
 - `PrefixIndex` cannot find a conversation whose prompt is shorter than one 4096-block, and matches at block
   grain; the loop adds the exact common prefix (numpy) for a continued conversation, as `kv_store/engine.py` does.
 - `kv_store/engine.py: Engine.__init__` overwrites `store.on_evict`.
+- `KvStore.for_budget` accepts any budget, but a table entry is a frame's byte offset inside a DRAM bank as
+  uint32: a pool has at most 2,445 frames (20.0 M tokens with 78 latent layers), and `tables()` raises
+  `OverflowError` when a bound row holds a frame beyond it. This stopped the device thread of
+  `goal_zero_c16_full` 2256 s into profiling (kv_tokens 1e9); the loop now caps the pool
+  (`scheduler.max_pool_frames`).
 - A mistake of this piece: `run_agentx.sh` was edited at 02:28 UTC while two runs started from it were still
   in their client step. bash reads a script as it goes, so `ci_43_kv8_short512` started its client a second time
   when the first ended (stopped by hand 3 minutes later; its first pass's summary files were saved, its
@@ -420,3 +425,90 @@ between passes, 6.2 s of late passes under machine load. Prompt tokens are Hy4's
 - Robustness: no authentication, no request limits, no back-pressure towards a client that reads slowly (tokens
   queue in memory), one process.
 
+## 9. What the client itself allows (the 800 tokens/s question; M, 2026-11-20 02:30 to 04:00 UTC)
+
+The same server and emulated engine with the device made fast: 16 decode rows, the pass time for any number of rows,
+KV not limiting (capped at the 20.0 M tokens a frame table can address), `fill_rows 1:4 / srpt / burst 8`.
+"zero": decode pass 0.05 ms, prefill pass 1 ms, store operations 0. "traced / 10": every term of the traced prefill
+pass divided by 10. The per-user rate is the client's own (`output_token_throughput_per_user`, median over
+requests), so it includes whatever stalls a stream (prefill passes of other requests) and the loop's overhead.
+Table: `summarize.py --goal`; rows as JSON in `serve_runs/sim/goal_*.json`.
+
+ci shape (900 s of profiling, 32 traces):
+
+| run | shape | lanes | decode pass ms | prefill | client tok/s | requests completed | mean output tokens / request | mean (p50) gap, a turn's return -> the next turn's send, s | lane time not in a request, per request, s | mean request s | per-user decode rate the client saw (p50), tok/s | TTFT p50 s | cancelled at the end (tokens) | server: emitted tok/s in the profiling time | server: tokens of completed requests | device prefill / decode / idle | rows / pass |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `goal_zero_c16` | ci | 16 | zero (0.05) | zero | **674.6** | 621 | 1010 | 15.3 (1.9) | 23.1 | 0.13 | 23070 | 0.03 | 0 (0) | 694.2 | 627419 | 0% / 3% / 95% | 1.01 |
+| `goal_d1.7_pf01` | ci | 16 | 1.7 | traced / 10 | **619.2** | 534 | 1078 | 17.0 (2.0) | 24.6 | 2.36 | 570 | 0.13 | 0 (0) | 627.3 | 575832 | 8% / 60% / 31% | 1.77 |
+| `goal_d5_pf01` | ci | 16 | 5 | traced / 10 | **539.8** | 491 | 1022 | 14.4 (2.0) | 23.5 | 5.86 | 186 | 0.13 | 0 (0) | 556.6 | 501992 | 7% / 87% / 4% | 3.18 |
+| `goal_d10_pf01` | ci | 16 | 10 | traced / 10 | **445.8** | 424 | 988 | 14.8 (1.9) | 22.9 | 11.02 | 94 | 0.13 | 1 (12037) | 465.3 | 419082 | 6% / 93% / 0% | 5.03 |
+| `goal_d15_pf01` | ci | 16 | 15 | traced / 10 | **348.9** | 371 | 884 | 13.9 (1.9) | 24.3 | 14.53 | 63 | 0.14 | 3 (31304) | 389.4 | 328010 | 6% / 93% / 0% | 6.25 |
+| `goal_d20_pf01` | ci | 16 | 20 | traced / 10 | **276.8** | 338 | 770 | 14.1 (1.9) | 26.0 | 16.60 | 47 | 0.15 | 6 (56911) | 341.2 | 260238 | 4% / 95% / 0% | 7.20 |
+| `goal_d1.7_pf1` | ci | 16 | 1.7 | traced | **495.9** | 454 | 1027 | 13.7 (1.9) | 21.3 | 10.40 | 269 | 2.04 | 6 (2046) | 518.7 | 466126 | 61% / 29% / 9% | 3.07 |
+| `goal_d5_pf1` | ci | 16 | 5 | traced | **370.4** | 386 | 902 | 14.8 (1.9) | 23.3 | 14.04 | 94 | 1.79 | 4 (36408) | 422.4 | 348154 | 50% / 48% / 0% | 4.41 |
+| `goal_d10_pf1` | ci | 16 | 10 | traced | **316.9** | 334 | 892 | 14.9 (1.8) | 23.3 | 19.82 | 58 | 1.36 | 4 (30878) | 342.4 | 297904 | 43% / 55% / 0% | 6.24 |
+| `goal_d15_pf1` | ci | 16 | 15 | traced | **244.1** | 311 | 738 | 14.5 (1.8) | 23.5 | 22.79 | 38 | 1.46 | 5 (35491) | 280.1 | 229493 | 41% / 58% / 0% | 7.31 |
+| `goal_d20_pf1` | ci | 16 | 20 | traced | **205.2** | 283 | 682 | 13.0 (1.8) | 24.6 | 26.33 | 30 | 1.27 | 6 (30076) | 234.4 | 192894 | 39% / 60% / 0% | 7.84 |
+| `goal_zero_c32` | ci | 32 | zero (0.05) | zero | **1689.8** | 1656 | 949 | 12.6 (1.6) | 17.3 | 0.13 | 21522 | 0.03 | 0 (0) | 1739.7 | 1571503 | 0% / 9% / 89% | 1.03 |
+
+full shape (3600 s, 393 traces), over the first 2100 s of profiling (the zero-cost run's server stopped at 2256 s:
+with KV "unlimited" its pool reached the 20.0 M tokens a table can address, section 7; the other three were
+stopped by hand at 2140 s for the same reason; figures from the clients' exports, counted the client's way:
+tokens of the requests completed in the window over the window):
+
+| run | window | tokens of requests completed in the window / window, tok/s | requests | mean output tokens / request | mean (p50) gap return -> next send, s | lane time not in a request, per request, s | mean request s | per-user rate the client saw (p50), tok/s | TTFT p50 s | server: emitted tok/s in the window | note |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `goal_zero_c16_full` | first 2100 s of 3600 | 860.1 | 1938 | 932 | 16.6 (1.7) | 17.2 | 0.11 | 23298 | 0.03 | 860.8 | last response in the export at 2245 s |
+| `goal_full_d1_pf01` | first 2100 s of 3600 | 817.6 | 1798 | 955 | 17.0 (1.8) | 17.4 | 1.30 | 984 | 0.12 | 819.0 | last response in the export at 2166 s |
+| `goal_full_d1.7_pf01` | first 2100 s of 3600 | 765.3 | 1599 | 1005 | 18.7 (1.8) | 18.9 | 2.16 | 570 | 0.13 | 768.8 | last response in the export at 2167 s |
+| `goal_full_d5_pf01` | first 2100 s of 3600 | 646.2 | 1250 | 1086 | 20.4 (1.9) | 20.7 | 6.16 | 188 | 0.13 | 648.6 | last response in the export at 2154 s |
+
+and over their first 900 s, for comparison with the ci shape:
+
+| run | window | tokens of requests completed in the window / window, tok/s | requests | mean output tokens / request | mean (p50) gap return -> next send, s | lane time not in a request, per request, s | mean request s | per-user rate the client saw (p50), tok/s | TTFT p50 s | server: emitted tok/s in the window | note |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `goal_zero_c16_full` | first 900 s of 3600 | 827.5 | 691 | 1078 | 15.8 (1.9) | 20.7 | 0.11 | 21523 | 0.03 | 827.9 | last response in the export at 2245 s |
+| `goal_full_d1_pf01` | first 900 s of 3600 | 726.0 | 634 | 1031 | 16.4 (1.9) | 21.3 | 1.41 | 990 | 0.12 | 727.4 | last response in the export at 2166 s |
+| `goal_full_d1.7_pf01` | first 900 s of 3600 | 669.1 | 597 | 1009 | 16.1 (1.9) | 21.9 | 2.22 | 575 | 0.13 | 693.2 | last response in the export at 2167 s |
+| `goal_full_d5_pf01` | first 900 s of 3600 | 622.1 | 558 | 1003 | 13.8 (1.9) | 20.0 | 5.76 | 186 | 0.13 | 623.2 | last response in the export at 2154 s |
+
+Answers:
+1. Zero cost, 16 lanes, ci shape: the client reports 674.6 tok/s (627,419 tokens of 621 requests; it divides by
+   930 s, the 30 s of grace included although nothing was in flight: 697 per second of profiling; the server's own
+   count 694). Nothing on the host bounds it: a request took 0.13 s on average (host work 12 ms at the median,
+   26 ms mean; 1,010 tokens streamed at 23,000 tokens/s per stream) against 23.1 s that a lane spent outside a
+   request per request. The bound is the client's own pacing (the traces' gaps, parents waiting for subagents, lanes
+   starting over the first minutes). The simulator's 875 is for the recorded hour: the full shape with the real
+   client gives 860 over its first 2100 s (828 over the first 900 s), so the ci shape's ceiling is about 20 % below
+   the full shape's.
+2. Per-user rate against throughput, measured. A lane's cycle is (time outside a request) + (request time), and
+   the measurements fit `lanes x mean output / (outside + request)` with the "outside" time the client showed
+   (17 to 23 s per request, more in the ci shape and early in a run, not the 17.9 s of the zero-cost
+   simulation: a slower server gets less far into each trace, where the gaps are longer).
+   | per-user rate the client saw | ci, prefill traced / 10 | ci, prefill traced | full shape, first 2100 s, prefill traced / 10 | the lead's arithmetic |
+   |---|---|---|---|---|
+   | zero cost | 675 | - | 860 | 875 |
+   | 984 (1.0 ms pass) | - | - | 818 | - |
+   | 570 (1.7 ms pass) | 619 | 496 at 269 per user: the 1.7 ms pass with traced prefill | 765 | about 800 |
+   | 186 to 188 (5 ms) | 540 | - | 646 | - |
+   | 94 (10 ms) | 446 | 370 (5 ms pass, traced prefill) | - | 566 at 100 |
+   | 58 to 63 | 349 (15 ms) | 317 (10 ms pass, traced) | - | - |
+   | 47 (20 ms) | 277 | - | - | 418 at 50 |
+   | 30 to 38 | - | 205 to 244 (20 and 15 ms passes, traced) | - | - |
+   So the arithmetic is too high by 20 to 35 % in the ci shape and by 5 % at 570 per user in the full shape;
+   and with the prefill pass at its traced cost the per-user rate itself collapses (a 1.7 ms decode pass shows the
+   client 269 tokens/s per user, because prefill takes 61 % of the device and stalls every stream).
+3. Zero cost, 32 lanes, ci shape: 1689.8 tok/s as the client reports it (1,571,503 tokens of 1,656 requests;
+   1,746 per second of profiling; the server's count 1,740). Simulator: 1,814 (recorded hour).
+
+The one sentence: with 16 lanes, 800 tokens/s is above what the client allows in the ci shape at ANY speed (675),
+and in the full shape it is 93 % of the client's ceiling (860): measured over the first 35 minutes, 570 tokens/s
+per user gave 765 and 984 gave 818, so 800 needs about 800 tokens/s per user (interpolated), every stream,
+with a prefill pass ten times cheaper than today's traced one. Not measured: the full hour at these settings (the
+ceiling rose with the window: 828, 847, 860 at 900, 1600, 2100 s), and anything on the device.
+
+Output length (section 2) cannot help: the client sets `max_completion_tokens` to the trace's recorded length for
+every request and counts what the server reports in `usage`; a server that follows the request produces exactly
+those tokens (mean 923 to 1,086 per completed request in the runs above, depending on which requests finish). More
+tokens per request would mean ignoring `max_completion_tokens`. What does move the total is the number of lanes
+(1,690 with 32) and anything that shortens the client's own gaps, which the server does not control.

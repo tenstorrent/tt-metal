@@ -95,6 +95,11 @@ row is taken and requests wait, rows are handed over (longest holder first, as m
 hand-overs of a round in ONE table write, and a round starts no sooner than q passes after the last table
 write (0: a row is kept to the end of its request).
 
+Added after the first runs with the client (RESULTS.md 4): `first_burst = b` (a request gets its first b tokens
+as soon as it is prefilled, then rows stay with the oldest requests until they end) and `short_first = n` (requests
+with at most n tokens left go first): the client counts only requests that complete, so who holds the rows
+decides its throughput figure as much as its TTFT.
+
 The same policy objects drive the trace simulator (`sim_policy.py`, a subclass of `agentx_model/sim.Sim` that
 replaces its `_kick`), so a policy is compared in the simulator and under the real client with one code.
 
