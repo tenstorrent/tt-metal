@@ -1313,3 +1313,27 @@ Python these enums do not compare equal to their module constants; the audit rea
 16-row offsets with the 8-row sizes; two traces of the step, one per program set: fused/model/PLAN.md measured
 417,792 B of trace buffer per bank for a 78-layer step, so a second trace is that much DRAM again and no L1); P1 at
 16 rows (rung (c)); the selection chain at 16 rows; latency of anything here.
+
+### 19.9 Rung (b) on the board (2026-11-20; from the worktree, each job alone, 15 s operation timeout)
+**The sender's hand-over words** (`tests/test_handover.py`; the sender also counts the hand-overs it closed per op in
+word 3 of the op's words, so that "every hand-over taken exactly once" is read off the device):
+| rung | log | result |
+|---|---|---|
+| parse only, row pair | `mk8a_handover_parse` | both chips' pages equal the host's table (46 words: flags 3, the table's address, 3 ops with 3 / 1 / 1 hand-overs); nothing served |
+| one chip (own copies) | `mk8a_handover_solo` | 2 launches: all 24,576 landing words as asked (whole payload | 0 bytes | half a payload from the second staging into the third slot; one op with words, one without), arrivals 2 / 1 / 1, ready and served words 0, closed 3 / 1 / 1 |
+| row pair, column pair | `mk8a_handover_pair_row`, `_pair_col` | the same on both chips, twice |
+| 32 chips (each to the next in row-major order) | `mk8a_handover_galaxy` | the same on 32 chips, twice (64 of 64) |
+P2 solo after each and the 32-chip collective test after the three fabric rungs passed.
+
+**P2 at 16 rows, one chip** (`tests/test_p2.py::test_rung16[rung-mask]`, two steps each; `test_chain2`):
+| rung | log | result |
+|---|---|---|
+| attention stage, all rows / mask 0xA5C3 | `mk8a_p2r16_attn_solo_all`, `_sparse` | the two final partials of every attention core equal the out tensor's pages for the live rows; O pcc min 0.999354 / 0.999457 against the torch partial of the same rows (8 rows: 0.999436); counts per sub-pass byte as the mask says |
+| whole P2, no partner, all rows | `mk8a_p2r16_solo_all` | two chains per merge core; ctx pcc min 0.999997 against the float64 merge of the device's partials (gain 0.9979); post partial (16-row units) pcc 0.999993 against exact arithmetic on the stored weights; F = the partial, 0 of 98,304 elements differ |
+| the second chain against itself run alone (rows 8..15 with mask 0xFFFF, then 0xFF00, then 0xFFFF) | `mk8a_p2r16_chain2_solo` | ctx and the post partial of rows 8..15 bit-equal in all three |
+| host-written partners (7 column, 3 row), all rows | `mk8a_p2r16_solo_x4_all` | 8 ops x 2 hand-overs closed as asked; ctx pcc min 0.999974 (gain 0.9986) over 11 partials per row; post 0.999993; F exact |
+| host-written partners, masks 0x01FF (9 rows), 0xA5C3, 0xFF00 (first sub-pass without a live row: its 8 ops handed over with 0 bytes), 0x0100 (one row) | `mk8a_p2r16_solo_x4_nine`, `_sparse`, `_second`, `_one` | each: hand-overs closed 2 per op as asked, counts and arrival bits at rest, ctx pcc min 0.999980 / 0.999978 / 0.999974 (the last two as logged), post 0.999993 to 0.999994, F exact; two steps each |
+| the full chain (7 column, 3 row partials, sink) run twice against the second run alone | `mk8a_p2r16_chain2_solo_x4` | ctx and the post partial of rows 8..15 bit-equal (0 of 8,192 ctx values differ), also when run with both again |
+P2 solo (8 rows, main tree) passed after every job, the one-chip attention case after the first two-chain run and
+after the last. Not run yet: two real chips and more (X4's payloads over the fabric into per-sub-pass landing slots,
+arrivals counted by the fabric at different times, X5 through 8 reduce cores).
