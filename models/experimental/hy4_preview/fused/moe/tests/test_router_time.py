@@ -77,6 +77,12 @@ VARIANTS["late_all"] = (
          fin_count="relay", row_mask=True),
     True,
 )  # fmt: skip
+# every option of the layer program's "all" set on one chip (run it with HY4_MOE_FIDELITY=p02: the layer's setting)
+VARIANTS["allopt"] = (
+    dict(probes=("router_stamps",), router_mm="hifi4_plain", router_prefetch=144, router_rows=True, router_cut2=True,
+         fin_count="relay", row_mask=True),
+    True,
+)  # fmt: skip
 DRAIN = dict(probes=("end_marks",), router_mm="hifi4_plain", router_prefetch=144, router_rows=True)
 STALL_US = 5.0  # a multicast that took longer than this to issue is a stall
 
