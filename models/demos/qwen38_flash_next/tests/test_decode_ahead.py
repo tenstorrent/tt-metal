@@ -52,7 +52,7 @@ class FakeModel:
         inputs.writes += 1  # one packed write
         return inputs
 
-    def _logits_read(self, logits):
+    def decode_logits_read(self, logits):
         return logits
 
     def _logits_compose(self, logits):
@@ -72,7 +72,7 @@ def traced(monkeypatch):
     model = FakeModel(log)
     model.slots.start(range(4))
     trace = SlotDecodeTrace(model)
-    trace.traces = {w: (w, SlotDecodeInputs(), (f"logits {w}", None, None)) for w in (NARROW, WIDE)}
+    trace.traces = {w: (w, SlotDecodeInputs(), (f"logits {w}", None, None, f"logits {w}")) for w in (NARROW, WIDE)}
     return trace, model, log
 
 

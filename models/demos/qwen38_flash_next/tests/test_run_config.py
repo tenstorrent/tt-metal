@@ -28,10 +28,11 @@ def test_defaults_without_any_variable():
         "sparse_prefill": True,
         "multicore_router": False,
         "fused_shared_expert": False,
+        "fused_hc": False,
         "async_tp_reduce": False,
         "row_split": True,
         "split_min_tokens": 2048,
-        "sparse_fabric2d": False,
+        "sparse_fabric2d": True,
     }
     assert rc.trace_region_size({}) == rc.DEFAULT_TRACE_REGION_SIZE == 700 << 20
     assert rc.hf_overrides({}) is None
@@ -45,6 +46,7 @@ def test_defaults_without_any_variable():
         (rc.SPARSE_PREFILL_ENV, "sparse_prefill"),
         (rc.MULTICORE_ROUTER_ENV, "multicore_router"),
         (rc.FUSED_SHARED_EXPERT_ENV, "fused_shared_expert"),
+        (rc.FUSED_HC_ENV, "fused_hc"),
         (rc.ASYNC_TP_REDUCE_ENV, "async_tp_reduce"),
         (rc.ROW_SPLIT_ENV, "row_split"),
         (rc.SPARSE_FABRIC2D_ENV, "sparse_fabric2d"),
@@ -75,6 +77,22 @@ def test_bf16_gdn_state_needs_the_unfused_decode(expect_error):
 def test_a_switch_value_other_than_0_or_1_raises(raw, expect_error):
     with expect_error(ValueError, "expected 0 or 1"):
         RunConfig.from_env({rc.GDN_DECODE_FUSED_ENV: raw})
+
+
+def test_prefix_cache_switches():
+    """QWEN38_PREFIX_CACHE is off unless set; QWEN38_PREFIX_CACHE_SNAPSHOTS defaults to 4 and needs at least one."""
+    assert not rc.prefix_cache({}) and not rc.prefix_cache({rc.PREFIX_CACHE_ENV: "0"})
+    assert rc.prefix_cache({rc.PREFIX_CACHE_ENV: "1"})
+    assert rc.prefix_snapshots({}) == rc.DEFAULT_PREFIX_SNAPSHOTS == 4
+    assert rc.prefix_snapshots({rc.PREFIX_CACHE_SNAPSHOTS_ENV: "2"}) == 2
+    assert {rc.PREFIX_CACHE_ENV, rc.PREFIX_CACHE_SNAPSHOTS_ENV} <= set(rc.SWITCH_ENVS)
+
+
+def test_prefix_cache_values_are_checked(expect_error):
+    with expect_error(ValueError, "expected 0 or 1"):
+        rc.prefix_cache({rc.PREFIX_CACHE_ENV: "true"})
+    with expect_error(ValueError, "at least one snapshot"):
+        rc.prefix_snapshots({rc.PREFIX_CACHE_SNAPSHOTS_ENV: "0"})
 
 
 def test_trace_region_and_overrides_from_the_environment():
@@ -135,7 +153,8 @@ def test_the_line_shows_the_meshs_trace_region(monkeypatch):
 
 def test_the_switches_reach_the_model_args():
     """apply_to_args sets the ModelArgs fields the decoder layer reads: args.gdn_decode_fused (into
-    Qwen38GatedDeltaNet(decode_fused=...)) and the moe_* fields of MoEConfig.from_args."""
+    Qwen38GatedDeltaNet(decode_fused=...)), the moe_* fields of MoEConfig.from_args and args.hc_fused (into
+    HyperConnection(fused=...))."""
     args = SimpleNamespace(
         dim=2560,
         moe_num_experts=512,
@@ -144,13 +163,14 @@ def test_the_switches_reach_the_model_args():
         moe_shared_intermediate_size=512,
         moe_norm_topk_prob=True,
     )
-    RunConfig(sparse_prefill=True, multicore_router=True, fused_shared_expert=True).apply_to_args(args)
+    RunConfig(sparse_prefill=True, multicore_router=True, fused_shared_expert=True, fused_hc=True).apply_to_args(args)
     cfg = MoEConfig.from_args(args)
-    assert cfg.sparse_prefill and cfg.multicore_router and cfg.fused_shared_expert
+    assert cfg.sparse_prefill and cfg.multicore_router and cfg.fused_shared_expert and args.hc_fused
     assert args.gdn_decode_fused  # the default
     RunConfig(gdn_decode_fused=False, sparse_prefill=False).apply_to_args(args)
     cfg = MoEConfig.from_args(args)
     assert not (cfg.sparse_prefill or cfg.multicore_router or cfg.fused_shared_expert or args.gdn_decode_fused)
+    assert not args.hc_fused
 
 
 # An environment read of a variable: os.environ.get("X" / os.getenv("X" / os.environ["X" / .setdefault("X".
@@ -179,7 +199,10 @@ def _layer(linear, decode_fused=False, ple=None, kv_dtype=None, sparse_prefill=F
         if linear
         else SimpleNamespace(kv_dtype=kv_dtype)
     )
-    return SimpleNamespace(is_linear=linear, attention=attention, moe=SimpleNamespace(cfg=cfg), ple=ple)
+    hc = SimpleNamespace(fused=False)
+    return SimpleNamespace(
+        is_linear=linear, attention=attention, moe=SimpleNamespace(cfg=cfg), ple=ple, attn_hc=hc, mlp_hc=hc
+    )
 
 
 def _model(layers, slots=True):
@@ -218,6 +241,7 @@ def test_active_config_reads_the_built_model(monkeypatch):
         "sparse_fabric2d": "off",
         "multicore_router": "off",
         "fused_shared_expert": "off",
+        "fused_hc": "off",
         "async_tp_reduce": "n/a",
         "gdn_decode_fused": "on",
         "gdn_state": "fp32",
@@ -328,13 +352,13 @@ def test_a_run_without_env_json_takes_the_stored_tt_metal_commit():
 
 
 def test_the_fabric2d_switches():
-    """The fabric-2D sparse MoE is off by default, reaches the MoE config through the args, and the payload override is
+    """The fabric-2D sparse MoE is on by default, reaches the MoE config through the args, and the payload override is
     read only when set."""
     assert {rc.SPARSE_FABRIC2D_ENV, rc.FABRIC_PAYLOAD_BYTES_ENV} <= set(rc.SWITCH_ENVS)
     args = SimpleNamespace()
-    RunConfig.from_env({rc.SPARSE_FABRIC2D_ENV: "1"}).apply_to_args(args)
-    assert args.moe_sparse_fabric2d
     RunConfig.from_env({}).apply_to_args(args)
+    assert args.moe_sparse_fabric2d
+    RunConfig.from_env({rc.SPARSE_FABRIC2D_ENV: "0"}).apply_to_args(args)
     assert not args.moe_sparse_fabric2d
     assert rc.fabric_payload_bytes({}) is None
     assert rc.fabric_payload_bytes({rc.FABRIC_PAYLOAD_BYTES_ENV: "8704"}) == 8704

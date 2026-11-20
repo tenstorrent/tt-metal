@@ -4,15 +4,26 @@
 
 The state starts random and is carried through several decode steps on the device, updated in place;
 output and state must match the reference at every step.
+q and k go in raw, with a different length per (user, head) and a few edge heads (all zeros, tiny vectors whose
+squared norm is near eps, and q and k of very different lengths), so the op's l2 norm and q scaling are checked too.
 """
 import pytest
 import torch
 
 import ttnn
 from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy, pcc
+from models.experimental.gated_attention_gated_deltanet.tt.ttnn_delta_rule_ops import (
+    L2_NORM_EPS,
+    recurrent_gated_delta_rule_decode_reordered_ttnn,
+)
 
 H, K, V = 12, 128, 128
+SCALE = K**-0.5  # q scale, as in the model (TPGatedDeltaNet.scale)
+EPS = L2_NORM_EPS  # l2 norm epsilon, the one value the op and l2_norm_ttnn share
 STEPS = 8
+# The long parity run, checked every LONG_CHECK_EVERY steps and at its last step.
+LONG_STEPS = 128
+LONG_CHECK_EVERY = 16
 PCC = 0.9999
 
 
@@ -32,6 +43,9 @@ def _device0(t):
 
 
 def _reference_step(q, k, v, beta, g, h):
+    # The op gets raw q and k: l2-normalize both and scale q, as l2_norm_ttnn and the model did before the op.
+    q = q * torch.rsqrt((q * q).sum(-1, keepdim=True) + EPS) * SCALE
+    k = k * torch.rsqrt((k * k).sum(-1, keepdim=True) + EPS)
     q, k, v, beta, decay = q[:, 0], k[:, 0], v[:, 0], beta[:, 0], g[:, 0].exp()
     delta = v - decay[..., None] * torch.einsum("bhk,bhkv->bhv", k, h)
     qk = (q * k).sum(-1)
@@ -40,10 +54,48 @@ def _reference_step(q, k, v, beta, g, h):
     return o[:, None], h
 
 
+# Per-head (q, k) length factors of the heads that test the l2 norm's edges; the other heads get 0.5 .. 3.5.
+EDGE_HEADS = {
+    0: (0.0, 0.0),  # all zeros: only eps keeps the norm finite
+    1: (1e-4, 1e-4),  # q . q and k . k about 1.3e-6, where eps (1e-6) dominates the norm
+    2: (1e-2, 1e-2),  # small, above eps
+    3: (100.0, 1e-2),  # q much longer than k
+    4: (1e-2, 100.0),  # k much longer than q
+}
+# The nonzero edge heads, checked on their own: the PCC over all heads would hardly see them.
+CHECKED_EDGE_HEADS = [1, 2, 3, 4]
+
+
+def _raw_qk(gen, batch):
+    """Raw q and k [batch, 1, H, K]: each (user, head) vector gets its own length, so the op's l2 norm has real work
+    to do, and the EDGE_HEADS get fixed lengths at the edges of the norm."""
+    q_len = 0.5 + 3 * torch.rand(batch, 1, H, 1, generator=gen)
+    k_len = 0.5 + 3 * torch.rand(batch, 1, H, 1, generator=gen)
+    for head, (q_factor, k_factor) in EDGE_HEADS.items():
+        q_len[:, :, head] = q_factor
+        k_len[:, :, head] = k_factor
+    q = torch.randn(batch, 1, H, K, generator=gen) * q_len
+    k = torch.randn(batch, 1, H, K, generator=gen) * k_len
+    return q, k
+
+
+def _assert_edge_heads(step, name, o, o_ref, h, h_ref):
+    """PCC of o [B, 1, H, V] and the state [B, H, K, V] on the nonzero edge heads only."""
+    o_pcc = pcc(o[:, :, CHECKED_EDGE_HEADS], o_ref[:, :, CHECKED_EDGE_HEADS])
+    h_pcc = pcc(h[:, CHECKED_EDGE_HEADS], h_ref[:, CHECKED_EDGE_HEADS])
+    print(f"  edge heads vs {name}: o pcc {o_pcc:.7f}, h pcc {h_pcc:.7f}")
+    assert o_pcc >= PCC, f"step {step}: edge-head output PCC vs {name} {o_pcc:.7f} < {PCC}"
+    assert h_pcc >= PCC, f"step {step}: edge-head state PCC vs {name} {h_pcc:.7f} < {PCC}"
+
+
 @torch.no_grad()
 @parametrize_galaxy()
 @pytest.mark.parametrize("state_memory", ["dram", "l1"])
-@pytest.mark.parametrize("batch", [32, 1])
+# The op splits its B * H * Vt units over the cores in contiguous ranges, and makes a head's scalars once, at the
+# head's first unit on a core. None of these batches split evenly by head: at 32 most cores start and end inside a
+# head and hold parts of several heads; at 7 cores take 2 or 3 units, so every head is split over two cores; at 1
+# every core has one unit of a head.
+@pytest.mark.parametrize("batch", [32, 7, 1])
 def test_gdn_decode_fused_matches_reference(mesh_device, batch, state_memory):
     state_mc = ttnn.DRAM_MEMORY_CONFIG if state_memory == "dram" else ttnn.L1_MEMORY_CONFIG
     gen = torch.Generator().manual_seed(0)
@@ -52,14 +104,13 @@ def test_gdn_decode_fused_matches_reference(mesh_device, batch, state_memory):
     h_addr = h_dev.buffer_address()
 
     for step in range(STEPS):
-        q = torch.nn.functional.normalize(torch.randn(batch, 1, H, K, generator=gen), dim=-1) * K**-0.5
-        k = torch.nn.functional.normalize(torch.randn(batch, 1, H, K, generator=gen), dim=-1)
+        q, k = _raw_qk(gen, batch)
         v = torch.randn(batch, 1, H, V, generator=gen)
         beta = torch.rand(batch, 1, H, generator=gen)
         g = -torch.rand(batch, 1, H, generator=gen) * 2
 
         dev = [_upload(mesh_device, x, ttnn.L1_MEMORY_CONFIG) for x in (q, k, v, beta, g)]
-        o_dev = ttnn.transformer.gdn_decode(*dev, h_dev)
+        o_dev = ttnn.transformer.gdn_decode(*dev, h_dev, scale=SCALE, eps=EPS)
         for t in dev:
             ttnn.deallocate(t)
         o_ref, h_ref = _reference_step(q.double(), k.double(), v.double(), beta.double(), g.double(), h_ref)
@@ -75,3 +126,90 @@ def test_gdn_decode_fused_matches_reference(mesh_device, batch, state_memory):
         )
         assert o_pcc >= PCC, f"step {step}: output PCC {o_pcc:.7f} < {PCC}"
         assert h_pcc >= PCC, f"step {step}: state PCC {h_pcc:.7f} < {PCC}"
+        _assert_edge_heads(step, "fp64", o, o_ref, h, h_ref)
+
+
+def _upload_bf16(mesh_device, x):
+    return ttnn.from_torch(
+        x,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh_device,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+    )
+
+
+def _fused_step(q, k, v, beta, g, h):
+    """The model's fused decode (TPGatedDeltaNet._recurrence_decode_fused): fp32 typecasts, then the op."""
+    q, k, v, beta, g = (ttnn.typecast(t, ttnn.float32) for t in (q, k, v, beta, g))
+    o = ttnn.transformer.gdn_decode(q, k, v, beta, g, h, scale=SCALE, eps=EPS)
+    for t in (q, k, v, beta, g):
+        ttnn.deallocate(t)
+    return o, h
+
+
+def _ttnn_ops_step(mesh_device, q, k, v, beta, g, h):
+    """The model's unfused decode: the ttnn op chain, with the l2 norm and q scaling in ttnn."""
+    o, new_h = recurrent_gated_delta_rule_decode_reordered_ttnn(
+        q, k, v, beta, g, scale=SCALE, initial_state=h, device=mesh_device, high_precision=True
+    )
+    if new_h.buffer_address() != h.buffer_address():
+        ttnn.deallocate(h)
+    return o, new_h
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize("batch", [32, 1])
+@pytest.mark.parametrize("steps", [STEPS, LONG_STEPS], ids=[f"{STEPS}_steps", f"{LONG_STEPS}_steps"])
+def test_gdn_decode_fused_matches_ttnn_ops(mesh_device, batch, steps):
+    """Numerical parity of the op, with the l2 norm and q scaling inside, against the unfused ttnn op chain
+    it replaces, over several decode steps from the same raw bf16 inputs. Both are also checked against the
+    float64 reference, to show which one is closer. The long run carries the state through LONG_STEPS steps
+    with a new random beta and decay each step, and checks it every LONG_CHECK_EVERY steps and at the end
+    (each check copies both states to the host)."""
+    gen = torch.Generator().manual_seed(1)
+    h0 = torch.randn(batch, H, K, V, generator=gen) * 0.1
+    h_ref = h0.double()
+    h_fused = _upload(mesh_device, h0, ttnn.L1_MEMORY_CONFIG)
+    h_ops = _upload(mesh_device, h0, ttnn.L1_MEMORY_CONFIG)
+
+    for step in range(steps):
+        raw = [
+            *_raw_qk(gen, batch),
+            torch.randn(batch, 1, H, V, generator=gen),
+            torch.rand(batch, 1, H, generator=gen),
+            -torch.rand(batch, 1, H, generator=gen) * 2,
+        ]
+        raw = [x.to(torch.bfloat16) for x in raw]  # the reference sees the same rounded inputs as the device
+        o_ref, h_ref = _reference_step(*(x.double() for x in raw), h_ref)
+
+        dev = [_upload_bf16(mesh_device, x) for x in raw]
+        o_fused_dev, h_fused = _fused_step(*dev, h_fused)
+        o_ops_dev, h_ops = _ttnn_ops_step(mesh_device, *dev, h_ops)
+        for t in dev:
+            ttnn.deallocate(t)
+        checked = steps == STEPS or (step + 1) % LONG_CHECK_EVERY == 0 or step + 1 == steps
+        if not checked:
+            ttnn.deallocate(o_fused_dev)
+            ttnn.deallocate(o_ops_dev)
+            continue
+        o_fused, hf = _device0(o_fused_dev), _device0(h_fused)
+        o_ops, ho = _device0(o_ops_dev), _device0(h_ops)
+        ttnn.deallocate(o_fused_dev)
+        ttnn.deallocate(o_ops_dev)
+
+        o_pcc, h_pcc = pcc(o_fused, o_ops), pcc(hf, ho)
+        print(
+            f"step {step}: fused vs ttnn ops  o pcc {o_pcc:.7f} max|diff| {(o_fused - o_ops).abs().max():.2e}, "
+            f"h pcc {h_pcc:.7f} max|diff| {(hf - ho).abs().max():.2e}\n"
+            f"  vs fp64: fused o {(o_fused - o_ref).abs().max():.2e} h {(hf - h_ref).abs().max():.2e}, "
+            f"ttnn ops o {(o_ops - o_ref).abs().max():.2e} h {(ho - h_ref).abs().max():.2e}"
+        )
+        assert o_pcc >= PCC, f"step {step}: fused vs ttnn ops output PCC {o_pcc:.7f} < {PCC}"
+        assert h_pcc >= PCC, f"step {step}: fused vs ttnn ops state PCC {h_pcc:.7f} < {PCC}"
+        _assert_edge_heads(step, "ttnn ops", o_fused, o_ops, hf, ho)
+
+    ttnn.deallocate(h_fused)
+    ttnn.deallocate(h_ops)

@@ -227,6 +227,7 @@ Every switch that changes what the model runs is read in one place, [`tt/run_con
 | `QWEN38_SPARSE_PREFILL` | Sparse MoE experts in prefill | `1` |
 | `QWEN38_MULTICORE_ROUTER` | Multicore TopK MoE router | `0` |
 | `QWEN38_FUSED_SHARED_EXPERT` | Shared expert gate / up / scale as one linear | `0` |
+| `QWEN38_FUSED_HC` | Fused hyper-connections in decode (`tt/fused/`): the read as two programs, the write as one (bitwise equal to the chain), instead of about 33 ttnn programs per hyper-connection; prefill keeps the chain. On the 4-layer profile, decode hyper-connection device time 1.34 → 0.97 ms and 977 → 737 programs per chip | `0` |
 | `QWEN38_ASYNC_TP_REDUCE` | Asynchronous TP all-reduce in decode. It needs one decode token per mesh row, so it works in the one-user-per-row layout only; with one user per chip (server, bench, demo) it is logged as not supported and stays off | `0` |
 | `QWEN38_ROW_SPLIT` | Row-split prefill on the vLLM server: one request alone, longer than `QWEN38_SPLIT_MIN_TOKENS`, on all 8 mesh rows | `1` |
 | `QWEN38_SPLIT_MIN_TOKENS` | Shortest prompt that takes the row split | `2048` |
@@ -234,6 +235,8 @@ Every switch that changes what the model runs is read in one place, [`tt/run_con
 | `QWEN38_FABRIC_PAYLOAD_BYTES` | Fabric packet payload `demo.open_galaxy` opens the mesh with, instead of the default or the fabric-2D one (experiments) | unset |
 | `QWEN38_TRACE_REGION_SIZE` | Trace region of the traced decode (bytes). The server opens the mesh with the spec's `override_tt_config` `trace_region_size` (vllm-tt-plugin's default is 50 MB): the vLLM wrapper checks it against this value before the start-up captures and stops with an error when they differ | 700 MB |
 | `QWEN38_HF_OVERRIDES` | RoPE without vLLM (bench, demo, tests); `none` runs `config.json`'s plain RoPE. The server passes `--hf-overrides` instead (see [YaRN](#yarn-1m-context)) | the server's YaRN |
+| `QWEN38_PREFIX_CACHE` | Prefix caching on the vLLM server (`tt/prefix_cache.py`): declares it to vllm-tt-plugin and resumes a cached prefix from GDN / PLE state snapshots. Opt-in until it is validated on the Galaxy | `0` |
+| `QWEN38_PREFIX_CACHE_SNAPSHOTS` | GDN / PLE state snapshots per user with prefix caching (DRAM per chip: the model logs it); at least 1 | `4` |
 | `QWEN35_GDN_STATE_BF16`, `QWEN35_GDN_DECODE_BF16` | bf16 GDN state / decode math; read by the inherited qwen36 GDN as well, not supported: keep unset (bf16 state needs `QWEN38_GDN_DECODE_FUSED=0`) | `0` |
 
 The defaults are what serving runs, so the serving spec sets none of these and the bench, demo and server agree without any variable; a variable is for an experiment against the default. A switch takes `0` or `1`; any other value raises. Always on, with no switch: the fused GDN prefill, QSA sparse attention above 2048 tokens, the fp32 GDN g-gate, the fp8 KV cache of the one-user-per-chip attention. The checkpoint is always `Qwen/Qwen3.8-Flash-Next` at its pinned revision (`QWEN38_HF_REVISION` selects another one).

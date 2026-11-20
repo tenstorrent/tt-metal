@@ -74,6 +74,7 @@ void kernel_main() {
     const uint8_t rect_e_dir = get_arg_val<uint32_t>(arg_idx++);
     const uint8_t rect_w_dir = get_arg_val<uint32_t>(arg_idx++);
     const uint8_t rect_spine_dir = get_arg_val<uint32_t>(arg_idx++);
+    const bool antipode_both_arcs = get_arg_val<uint32_t>(arg_idx++) != 0;
     size_t arg_for_fab = arg_idx;
 
     auto input_tensor_accessor = TensorAccessor(input_tensor_args, input_tensor_address);
@@ -142,6 +143,16 @@ void kernel_main() {
             tt::tt_fabric::NocUnicastAtomicIncCommandHeader{
                 0u,    // ignore
                 1u});  // increment 1
+    }
+
+    // Completion route: over both arcs to the antipode when the host says so (see make_completion_route).
+    uint8_t done_route_id = sem_route_id;
+    if constexpr (enable_fabric && load_balance_across_alt_routes) {
+        // One active axis whenever antipode_both_arcs is set: the line's hops, or the spine's (gather along axis 0).
+        const uint8_t axis_hops = line_hops > 0 ? line_hops : rect_spine_hops;
+        const uint8_t axis_hops_alt = line_hops > 0 ? line_hops_alt : rect_spine_hops_alt;
+        done_route_id = make_completion_route(
+            fabric_connection, num_connections, sem_route_id, ranges_alt, antipode_both_arcs, axis_hops, axis_hops_alt);
     }
 
     // Initialization barrier:
@@ -310,14 +321,16 @@ void kernel_main() {
             safe_get_noc_addr(barrier_sem_noc0_x, barrier_sem_noc0_y, barrier_sem, 0);
         fabric_api::fabric_multicast_noc_unicast_atomic_inc_with_state<UnicastAtomicIncUpdateMask::DstAddr>(
             fabric_connection,
-            sem_route_id,
+            done_route_id,
             tt::tt_fabric::NocUnicastAtomicIncCommandHeader{barrier_sem_noc_addr_in_pkt, 0});
     }
-    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem), barrier_wait_value);
+    // The antipode sender's completion comes over both arcs (see the completion route): one more increment.
+    const uint32_t completion_wait_value = barrier_wait_value + (antipode_both_arcs ? 1u : 0u);
+    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_sem), completion_wait_value);
     // Atomic decrement (add -value), not reset to 0, so any increments from other phases are preserved.
     noc_semaphore_inc(
         safe_get_noc_addr(barrier_sem_noc0_x, barrier_sem_noc0_y, barrier_sem),
-        (uint32_t)(-(int32_t)barrier_wait_value));
+        (uint32_t)(-(int32_t)completion_wait_value));
 
     if constexpr (enable_fabric) {
         close_connections(fabric_connection);

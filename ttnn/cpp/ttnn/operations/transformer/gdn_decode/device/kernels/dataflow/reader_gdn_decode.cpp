@@ -28,6 +28,7 @@ constexpr uint32_t cb_g = tt::CBIndex::c_4;
 constexpr uint32_t cb_beta = tt::CBIndex::c_5;
 constexpr uint32_t cb_h = tt::CBIndex::c_6;
 constexpr uint32_t cb_h32 = tt::CBIndex::c_7;  // same L1 as cb_h
+constexpr uint32_t cb_qc = tt::CBIndex::c_8;   // q as a column, for q . q
 
 // fp32 tile: four 16x16 faces of 1 KiB, a face row is 64 bytes.
 constexpr uint32_t FACE_BYTES = 1024;
@@ -55,6 +56,19 @@ inline void read_rows(
             FACE_ROW_BYTES,
             {.page_id = first_page + t, .offset_bytes = off + FACE_BYTES},
             {.offset_bytes = t * tile_bytes + FACE_BYTES});
+    }
+}
+
+// Writes the row-0 vector of Kt row tiles as column 0 of Kt column tiles: element [0, c] goes to [c, 0].
+template <uint32_t Kt, uint32_t tile_bytes>
+inline void row_to_column(const CircularBuffer& row_cb, const CircularBuffer& col_cb) {
+    constexpr uint32_t tile_words = tile_bytes / sizeof(uint32_t);
+    auto* row = reinterpret_cast<volatile uint32_t*>(row_cb.get_write_ptr());
+    auto* col = reinterpret_cast<volatile uint32_t*>(col_cb.get_write_ptr());
+    for (uint32_t kt = 0; kt < Kt; kt++) {
+        for (uint32_t c = 0; c < 32; c++) {
+            col[kt * tile_words + (c / 16) * 512 + (c % 16) * 16] = row[kt * tile_words + (c / 16) * 256 + c % 16];
+        }
     }
 }
 
@@ -99,7 +113,7 @@ void kernel_main() {
 
     Noc noc;
     CircularBuffer q_cb(cb_q), k_cb(cb_k), kc_cb(cb_kc), v_cb(cb_v);
-    CircularBuffer g_cb(cb_g), beta_cb(cb_beta), h_cb(cb_h), h32_cb(cb_h32);
+    CircularBuffer g_cb(cb_g), beta_cb(cb_beta), h_cb(cb_h), h32_cb(cb_h32), qc_cb(cb_qc);
 
     // Zero every page of the row and column CBs once; later writes only touch row 0 or column 0.
     constexpr uint32_t num_buffers = 2;
@@ -109,6 +123,8 @@ void kernel_main() {
     noc.async_write_zeros(k_cb, num_buffers * Kt * tile_bytes);
     kc_cb.reserve_back(num_buffers * Kt);
     noc.async_write_zeros(kc_cb, num_buffers * Kt * tile_bytes);
+    qc_cb.reserve_back(num_buffers * Kt);
+    noc.async_write_zeros(qc_cb, num_buffers * Kt * tile_bytes);
     v_cb.reserve_back(num_buffers);
     noc.async_write_zeros(v_cb, num_buffers * tile_bytes);
     noc.write_zeros_l1_barrier();
@@ -119,6 +135,9 @@ void kernel_main() {
         const uint32_t vt = u % Vt;
         const uint32_t head_tile = b * Ht + j / 32;  // tile row of [B,1,H,*] that holds head j
         const uint32_t row = j % 32;
+        // q, k, their columns, g and beta belong to the head: read once, at the head's first unit on this core
+        // (vt 0, or wherever the core's range starts); compute keeps them for the head's other units.
+        const bool head_start = u == start_unit || vt == 0;
 
         // State h[b, j, :, vt]: Kt tiles, one per K-row tile. cb_h32 is the same memory, so push it too.
         h_cb.reserve_back(Kt);
@@ -127,37 +146,40 @@ void kernel_main() {
             noc.async_read(h, h_cb, tile_bytes, {.page_id = ((b * H + j) * Kt + kt) * Vt + vt}, {.offset_bytes = kt * tile_bytes});
         }
 
-        q_cb.reserve_back(Kt);
-        read_rows(noc, q, q_cb, head_tile * Kt, Kt, row, tile_bytes);
-        k_cb.reserve_back(Kt);
-        read_rows(noc, k, k_cb, head_tile * Kt, Kt, row, tile_bytes);
+        if (head_start) {
+            q_cb.reserve_back(Kt);
+            read_rows(noc, q, q_cb, head_tile * Kt, Kt, row, tile_bytes);
+            k_cb.reserve_back(Kt);
+            read_rows(noc, k, k_cb, head_tile * Kt, Kt, row, tile_bytes);
+        }
         v_cb.reserve_back(1);
         read_rows(noc, v, v_cb, head_tile * Vt + vt, 1, row, tile_bytes);
         noc.async_read_barrier();
 
-        // k as a column: element [0, c] of each k tile goes to element [c, 0] of the kc tile.
-        kc_cb.reserve_back(Kt);
-        auto* k_row = reinterpret_cast<volatile uint32_t*>(k_cb.get_write_ptr());
-        auto* k_col = reinterpret_cast<volatile uint32_t*>(kc_cb.get_write_ptr());
-        constexpr uint32_t tile_words = tile_bytes / sizeof(uint32_t);
-        for (uint32_t kt = 0; kt < Kt; kt++) {
-            for (uint32_t c = 0; c < 32; c++) {
-                k_col[kt * tile_words + (c / 16) * 512 + (c % 16) * 16] = k_row[kt * tile_words + (c / 16) * 256 + c % 16];
-            }
-        }
+        if (head_start) {
+            // k as a column, for the outer product, q . k and k . k.
+            kc_cb.reserve_back(Kt);
+            row_to_column<Kt, tile_bytes>(k_cb, kc_cb);
+            // q as a column, for q . q.
+            qc_cb.reserve_back(Kt);
+            row_to_column<Kt, tile_bytes>(q_cb, qc_cb);
 
-        g_cb.reserve_back(1);
-        read_scalar(noc, g, g_cb, head_tile, row);
-        beta_cb.reserve_back(1);
-        read_scalar(noc, beta, beta_cb, head_tile, row);
+            g_cb.reserve_back(1);
+            read_scalar(noc, g, g_cb, head_tile, row);
+            beta_cb.reserve_back(1);
+            read_scalar(noc, beta, beta_cb, head_tile, row);
+        }
 
         h_cb.push_back(Kt);
         h32_cb.push_back(Kt);
-        q_cb.push_back(Kt);
-        k_cb.push_back(Kt);
-        kc_cb.push_back(Kt);
+        if (head_start) {
+            q_cb.push_back(Kt);
+            k_cb.push_back(Kt);
+            kc_cb.push_back(Kt);
+            qc_cb.push_back(Kt);
+            g_cb.push_back(1);
+            beta_cb.push_back(1);
+        }
         v_cb.push_back(1);
-        g_cb.push_back(1);
-        beta_cb.push_back(1);
     }
 }

@@ -19,6 +19,10 @@ from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
 _TILE_H = 32
 _TILE_W = 32
 
+# Epsilon of the q/k l2 norm: |x| = sqrt(x . x + L2_NORM_EPS). The fused ttnn.transformer.gdn_decode takes it as its
+# eps argument, so the fused and unfused decode share this one value.
+L2_NORM_EPS = 1e-6
+
 # Cached identity matrices for forward substitution
 _EYE_CACHE = {}
 
@@ -228,7 +232,7 @@ def _get_matmul_program_config(m, k, n, grid_size=None, in0_block_w=None):
         return None
 
 
-def l2_norm_ttnn(x, dim=-1, eps=1e-6):
+def l2_norm_ttnn(x, dim=-1, eps=L2_NORM_EPS):
     """L2 norm along dim. Last dim: fused rms_norm path (~3 fewer kernels)."""
     # L1 for T<=512; DRAM otherwise
     T = x.shape[1] if len(x.shape) >= 3 else x.shape[0]
