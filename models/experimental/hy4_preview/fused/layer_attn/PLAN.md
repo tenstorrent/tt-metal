@@ -1352,3 +1352,54 @@ On 32 chips every chip that is not the root has 16 sender ops (8 X5 handed over 
 twice), the root 8; all closed as asked in every run. ctx is compared with the float64 merge of the device's own
 partials and the sink (the gain is the BF16 merges' known drift); the attention partials themselves: O pcc min
 0.999354 against the torch partial of the same rows, as at 8 rows.
+
+### 19.10 P2 at 16 rows: time against live rows (2026-11-20, 32 chips, traced; log `mk8a_p2_lat16`)
+P2 ALONE as a trace (`AttnLayer(p2_alone=True)`: the relays wait for no arrival count of X3, so the program replays
+on the queries and gates one prefill left), 8 launches per trace, 20 replays, 3 rounds (the rounds within 0.3 us of
+each other everywhere); every live row's 2,048 picks spread at random over the chips (36 to 89 rows per chip and
+row, mean 64); fidelity "recommended"; `tests/test_p2.py::test_latency16`. us per launch (with stamps: the same
+within 0.3):
+| live rows | 16-row P2 | 8-row P2 | tokens/s if a pass were 78 launches of this program alone |
+|---|---|---|---|
+| 16 | 202.6 | (two launches: 248.0) | 1,012 (two 8-row launches: 827) |
+| 9 (0x01FF) | 165.4 | - | 698 |
+| 8 on one sub-pass | 140.0 | 124.0 | 732 / 827 |
+| 4 | 123.9 | 116.4 | 414 / 441 |
+| 1 | 116.8 | 114.8 | 110 / 112 |
+- 16 rows in one P2 cost 202.6 us against 248.0 for two 8-row P2s: 45 us (18 %) less, 12.7 us a row against 15.5.
+- The 16-row program with 8 rows or fewer live is 2 to 16 us slower than the 8-row program (the 16-row tiles of
+  post and X5, the queue's pages for 16 rows): the host picking the 8-row programs for 8 live rows or fewer is worth
+  16 us a layer at 8 rows.
+- A row costs about 9 us in the 16-row program between 9 and 16 live rows ((202.6 - 140.0) / 8 = 7.8 for the second
+  sub-pass's rows) on top of a floor of about 115 us that a single live row already pays.
+Stages, from the stamps of one launch (us after the chip's kernels started; median over the chips; at 16 rows the
+merge cores' stamps are those of the LAST chain, the second sub-pass's):
+| stage | 8-row P2, 8 live | 16-row P2, 16 live |
+|---|---|---|
+| local partial on the merge cores (queries, rows, attention) | 23.6 | 127.3 (second chain) |
+| column partials merged in | 62.2 | 135.4 |
+| row partials merged in | 91.5 | 160.0 |
+| ctx written | 95.6 | 164.1 |
+| post units released / post partial complete | 102.0 / 113.2 | 171.1 / 184.6 |
+| partial handed to the reduce | 114.8 | 187.4 |
+| F written on the root (its reduce core's clock) | 113.0 | 178.9 |
+What the stamps say and do not say: a merge core runs the second sub-pass's chain after the first one's, so the
+second chain's local partial is taken at 127 us although the attention left it earlier, and its column stage then
+takes 8 us (the partners' payloads were already there) where the first one's takes about 39. Not stamped: when the
+first chain ended, when the attention's queue finished, when each hand-over was served. Derived, not measured: with
+a merge core per token row (16 instead of 8) the two sub-passes' chains would overlap and the second sub-pass would
+be bounded by the sender's bytes rather than by the first chain.
+
+### 19.11 The 8-row programs on the 16-row layout (mock only, 2026-11-20)
+Required by the serving loop (it switches program set from pass to pass by live rows): `Layout(rows, cap)` lays the
+offsets out for `cap` rows and the sizes for `rows`; `AttnLayer(rows=8, host=<the 16-row layer>)` is the host's
+second program set: the host's arena at the 16-row offsets, its words, rope tiles, site and the groups' weight
+streams; it owns its transport's words and its groups' go words. `tests/test_p2.py::test_mock_shared` (log
+`mk8a_shared_mock2`): its P1 and P2 compile for 32 chips beside the 16-row P2.
+| L1 per core | bytes |
+|---|---|
+| the 16-row layer's persistent tensors (with F's own buffer, 12,288 B) | 584,768 |
+| with the 8-row program set beside it | 597,696 (+ 12,928) |
+| worst core, 16-row P2 | 772,800 + 597,696 = 1,370,496 of 1,427,520 (57,024 free) |
+| worst core, 8-row P2 / 8-row P1 on the shared layout | 1,327,488 / 861,504 |
+Not run on the board: the proven 8-row programs with every arena offset changed (the kernels are the same text).
