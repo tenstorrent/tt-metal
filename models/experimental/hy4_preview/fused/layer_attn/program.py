@@ -390,6 +390,7 @@ class AttnLayer:
         reader_frames=False,
         latent_scale=None,
         rows=L.ROWS,
+        p2_alone=False,
     ):
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
@@ -433,6 +434,9 @@ class AttnLayer:
         self.grid = (grid.x, grid.y)
         # rows: token rows a pass. 16 (PLAN.md section 19; P2 only so far): two sub-passes of 8 with a row mask
         # (set_mask), [16, 32] tiles in the projection groups (which then need a fidelity other than "custom_mm")
+        # p2_alone (measurement only): P2's relays do not wait for the queries' arrival counts, so P2 can be launched
+        # again and again (a trace of P2 without P1) on the queries and gates a prefill left
+        self.p2_alone = p2_alone
         self.rows, self.lay = rows, Layout(rows)
         assert rows == L.ROWS or (fidelity != "custom_mm" and append is None), "16 rows: P2 only, hifi_mm units"
         self.n_words = A_WORDS if rows == L.ROWS else WORDS16
@@ -1003,7 +1007,7 @@ class AttnLayer:
         # relays on the landing cores
         rt = ttnn.RuntimeArgs()
         for i, (x, y) in enumerate(MERGE):
-            q_need = sum(1 for cc in topo.chips if topo.chip(cc) // 4 == i)
+            q_need = 0 if self.p2_alone else sum(1 for cc in topo.chips if topo.chip(cc) // 4 == i)
             head = [q_need, int(stage == "all" and i in rows), int(stage == "all" and i in cols), i]
             rt[x][y] = head + [att(b, i) for b in range(len(sm.blocks))] + merge_words
         relay = "attn_relay16.cpp" if r16 else "attn_relay.cpp"

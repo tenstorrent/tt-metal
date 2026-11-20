@@ -33,6 +33,7 @@ from loguru import logger
 import ttnn
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheGeometry, reconstruct_scaled_fp8_kv_cache
 from models.experimental.hy4_preview.fused.collective.collective import to_bf16
+from models.experimental.hy4_preview.fused.common import tracing
 from models.experimental.hy4_preview.fused.layer_attn import program as A
 from models.experimental.hy4_preview.fused.layer_attn.tests.test_p1 import ALL, CYCLE_NS, cb_report, gain, galaxy, rel_rms, site_params, stored_share, us
 from models.experimental.hy4_preview.fused.projections import layout as L
@@ -431,6 +432,77 @@ def test_rung(mesh_device, rung):
     a.run_p2(stage)
     ttnn.synchronize_device(mesh_device)
     check_p2(case, stage, f"p2 {rung} step 2")
+
+
+LIVE16 = {"16": 0xFFFF, "9": 0x01FF, "8 on one sub-pass": 0x00FF, "4": 0x000F, "1": 0x0001}
+LIVE8 = {"8": 0xFF, "4": 0x0F, "1": 0x01}
+
+
+def spread_selection(case, live):
+    """Every LIVE row's 2,048 picks spread at random over the 32 chips (Binomial(2048, 1 / 32) rows per chip and
+    row), no pick for a row that is not live: the case's selection table, set on the layer."""
+    cfg, a = case.cfg, case.a
+    g = torch.Generator().manual_seed(11)
+    owner = torch.randint(0, A.CHIPS, (cfg.users, cfg.topk), generator=g)
+    per_chip = [[int((owner[u] == c).sum()) if (live >> u) & 1 else 0 for u in range(cfg.users)] for c in range(A.CHIPS)]
+    tables = [
+        SL.selection_table(cfg, [hs.spread_ids(cfg, n, seed=100 * c + u) for u, n in enumerate(per_chip[c])])
+        for c in range(A.CHIPS)
+    ]
+    shards = [ttnn.from_torch(t[None, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT) for t in tables]
+    ttnn.deallocate(case.sel)
+    case.sel = ttnn.to_device(ttnn.from_host_shards(shards, case.mesh.shape), case.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    a.set_cache(cfg, case.kv, case.sel, 0, keep_out=False)
+    flat = [n for row in per_chip for n in row if n]
+    return (min(flat), max(flat), sum(flat) / len(flat)) if flat else (0, 0, 0.0)
+
+
+@galaxy
+def test_latency16(mesh_device):
+    """P2 ALONE as a trace on 32 chips (AttnLayer(p2_alone=True): the relays do not wait for X3's arrival counts, so
+    the program can be replayed on the queries and gates one prefill left), 8 launches per trace: the 16-row P2
+    against the number of live rows, and the 8-row P2 in the same job; without and with stamps."""
+    out = {}
+    for rows, masks in ((16, LIVE16), (8, LIVE8)):
+        for timing in (False, True):
+            kw = dict(rows=rows) if rows != L.ROWS else {}
+            case = Case2(mesh_device, counts=[64] * rows, timing=timing, keep_out=False, sink_args=True, p2_alone=True, **kw)
+            a = case.a
+            for name, live in masks.items():
+                # 16 rows: the mask says which rows are live (the table keeps every row's picks); 8 rows: a row
+                # that is not live has no picks
+                lo, hi, mean = spread_selection(case, 0xFFFF if rows != L.ROWS else live)
+                case.mask = live if rows != L.ROWS else case.mask
+                case.prefill()
+                ttnn.synchronize_device(mesh_device)
+                a.run_p2()
+                if A.is_mock():
+                    continue
+                ttnn.synchronize_device(mesh_device)
+                status = a.status()
+                assert not status, f"{rows} rows, {name} live: words not at rest after a launch: {status}"
+                r = tracing.traced_ms(mesh_device, a.run_p2, calls=8)
+                out[(rows, name, timing)] = r["replay_ms"] * 1e3
+                logger.info(
+                    f"HY4_MK8A p2 latency [{FID}] {rows}-row P2, {name} live row(s), timing={timing}: "
+                    f"{r['replay_ms'] * 1e3:.1f} us per launch, 8 launches per trace (rounds "
+                    f"{[round(v * 1e3, 1) for v in r['rounds_ms']]}); selected rows per chip and live row {lo} to {hi}, mean {mean:.1f}"
+                )
+                status = a.status()
+                assert not status, f"{rows} rows, {name} live: words not at rest after the traces: {status}"
+                if timing:
+                    stage_times(case, f"p2 latency [{FID}] {rows}-row P2, {name} live")
+            ttnn.deallocate(case.kv)
+            ttnn.deallocate(case.sel)
+            a.release()
+    for (rows, name, timing), us in out.items():
+        if not timing:
+            n = int(name.split()[0])
+            logger.info(
+                f"HY4_MK8A p2 latency summary [{FID}]: {rows}-row P2 with {name} live: {us:.1f} us (with stamps "
+                f"{out[(rows, name, True)]:.1f}) = {us / n:.1f} us per live row; {n / (78 * us * 1e-6):.0f} tokens/s if a pass "
+                f"were 78 launches of this program alone"
+            )
 
 
 MASKS16 = {"all": 0xFFFF, "nine": 0x01FF, "sparse": 0xA5C3, "second": 0xFF00, "one": 0x0100}
