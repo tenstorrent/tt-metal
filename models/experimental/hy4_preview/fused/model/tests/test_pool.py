@@ -3,8 +3,9 @@
 
 """Conversations of DIFFERENT lengths, one to three frames of 8192 tokens each, in fused/kv_store's paged pool, served
 by the traced fused step beside the prefill stack's trace, with requests arriving while the rows decode (PLAN.md
-section 41). The form is tests/test_coexist.py::test_coexist_trace with HY4_COEXIST_FORM=ends_first, the pool, the
-append "truncate", reader_frames and the restore program; what is new here is data:
+section 41). The form is tests/test_coexist.py::test_coexist_trace with the fused ends (HY4_COEXIST_FORM=fused: ids in
+DRAM -> IN -> the layers -> HEAD -> ids; nothing of ours before the prefill capture), the pool, the append "truncate",
+reader_frames and the restore program; what is new here is data:
 
   the mix        row u serves a conversation of its own length (HY4_POOL_MIX: the AgentX contexts x 1 / 22, the longest cut to 16,500 tokens: three frames), each a
                  6-layer golden of its own (prefixes of one text, HF's half-split pairing: the prefill stack's);
@@ -13,8 +14,10 @@ append "truncate", reader_frames and the restore program; what is new here is da
                  (layers 0, 1, 5 of 6), rewritten in place when a row's conversation changes
   a request      engine.begin of a NEW conversation while all 8 rows decode: after every prefill pass of it (a replay
                  into the workbench) one replay of the restore trace and DECODES decode replays, every row against the
-                 run before the request; then the conversation takes a decode row (one call: the tables and the
-                 restore image), and the one that left can be evicted by the next request that needs its frames
+                 run before the request, BIT FOR BIT (AttnLayer(fixed_order=True): the same step on the same rows);
+                 then the conversation takes a decode row (one call: the tables and the restore image), and the one
+                 that left can be evicted by the next request that needs its frames; the rows that kept their
+                 conversation are compared bit for bit again, the row that changed against its golden only
   the requests   1: a 2-frame conversation into free frames; 2: a 3-frame one the pool has no room for: the store
                  evicts the least recently used conversation without a row; 3: a 2-frame one that does not fit even
                  so: begin returns None and nothing changes (it waits); 4: a 1-frame one (evicts); 5: the waiting one
@@ -35,9 +38,8 @@ from loguru import logger
 import ttnn
 from models.experimental.hy4_preview.fused.kv_store import frames as fr
 from models.experimental.hy4_preview.fused.kv_store.manager import KvStore
-from models.experimental.hy4_preview.fused.layer_attn import program as A
 from models.experimental.hy4_preview.fused.model import reserve as RS
-from models.experimental.hy4_preview.fused.model.program import Stack, is_mock
+from models.experimental.hy4_preview.fused.model.program import is_mock
 from models.experimental.hy4_preview.fused.model.tests import test_chain as TC
 from models.experimental.hy4_preview.fused.model.tests import test_coexist as CX
 from models.experimental.hy4_preview.fused.model.tests import test_real as TR
@@ -56,6 +58,9 @@ ROUNDS = int(os.environ.get("HY4_POOL_ROUNDS", "5"))  # requests of the script b
 STAGE = int(os.environ.get("HY4_POOL_STAGE", "1"))
 REPEATS = int(os.environ.get("HY4_POOL_REPEATS", "0"))  # single decode replays after replay A, each row against replay A's
 MIN_PCC = float(os.environ.get("HY4_POOL_MIN_PCC", "0.9"))  # a row's logits against its golden's (a measurement here)
+# "0": a row that kept its conversation while ANOTHER row changed its own is only logged against the run before (the
+# MoE's union of experts changed); default: asserted bit-equal at the end of the test, every violation listed
+STRICT_OTHERS = os.environ.get("HY4_POOL_STRICT_OTHERS", "1") != "0"
 USERS = 8
 TOPK = 2048
 
@@ -123,11 +128,7 @@ class Hooked:
 @pytest.mark.timeout(0)
 def test_pool_mix(mesh_device, monkeypatch):
     from models.experimental.hy4_preview.fused.common import tracing
-    from models.experimental.hy4_preview.fused.ihc_site import layout as ihc_layout
-    from models.experimental.hy4_preview.fused.ihc_site.op import IhcSite
     from models.experimental.hy4_preview.fused.model import ends
-    from models.experimental.hy4_preview.fused.model.tests import test_ends_trace as TE
-    from models.experimental.hy4_preview.reference.ihc import IHCConfig
 
     mesh, n = mesh_device, TC.LAYERS
     goldens = {N: hf_harness.find_decode_golden(n, N) for N in sorted(set(MIX))}
@@ -165,24 +166,7 @@ def test_pool_mix(mesh_device, monkeypatch):
         reports[text] = RS.report(mesh, f"pool: {text}", prev=prev)
 
     try:
-        # 0. the ends' modules built and run once, alone on the mesh (PLAN.md section 28, form "ends_first")
         rep("mesh open")
-        t0 = time.perf_counter()
-        b.plan, b.embedding, b.hc_head, b.lm_head = TE.build_ends(mesh, n)
-        b.mask = ends.root_mask(mesh)
-        site = IhcSite(mesh, IHCConfig(dim=TE.C), f_dtype=ttnn.bfloat16, **A.SITE)
-        ids = b.embedding.host_token_ids(torch.arange(8))
-        pages = ends.pages_from_embedding(ends.embedding_whole(b.plan, b.embedding, ids), site._memory_config(TE.C))
-        logits = b.lm_head(b.hc_head(ends.streams_from_pages(b.plan, pages, b.mask)))
-        out = b.lm_head.greedy(logits)
-        ttnn.synchronize_device(mesh)
-        for t in (ids, pages, logits, out, site.coef, site.stat):
-            if t is not None and t.is_allocated():
-                ttnn.deallocate(t)
-        ttnn.synchronize_device(mesh)
-        mark("00 the ends' modules built and run once, alone on the mesh", t0)
-        rep("the ends built and run once")
-
         banks = RS.dram_view(mesh)["banks"]
         store = engine = None
         if not is_mock():
@@ -262,7 +246,9 @@ def test_pool_mix(mesh_device, monkeypatch):
         before = RS.buffers(mesh, "DRAM")
         reserve.plug()
         reserve.open()
-        chain = b.chain = TC.Chain(mesh, load=False, attn_kwargs={"append": "truncate", "reader_frames": True})
+        chain = b.chain = TC.Chain(
+            mesh, load=False, attn_kwargs={"append": "truncate", "reader_frames": True}, head_site=True, wait_limit=CX.FUSED_WAIT
+        )
         st = chain.st
         mark("e1 fused L1 state", t0)
         t0 = time.perf_counter()
@@ -344,9 +330,7 @@ def test_pool_mix(mesh_device, monkeypatch):
                 tables, _ = selection_tables(cfg, rows, layer)
                 ttnn.copy_host_to_device_tensor(host_tables(tables, mesh), sels[i])
                 written["sel"][i] = tables
-            ids = torch.tensor([int(c.g["input_ids"][c.position]) for c in rows], dtype=torch.int32).reshape(1, 1, 1, -1)
-            host = ttnn.from_torch(ids, layout=ttnn.TILE_LAYOUT, dtype=ttnn.uint32, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
-            ttnn.copy_host_to_device_tensor(host, b.ids_in)
+            fe.write_ids([c.g["input_ids"][c.position] for c in rows])  # (the fed ids: DRAM, in place)
             ttnn.synchronize_device(mesh)
 
         frame_tables()
@@ -357,16 +341,19 @@ def test_pool_mix(mesh_device, monkeypatch):
             b.pool_rows = TR.all_rows(mesh, kv, cfg)
             b.base["bench"] = CX.storage(mesh, bridge)["kvpe"]
         rep("fused L1 state, weights, step tensors (reserve open)")
-        b.config = st.site._memory_config(TE.C)
-        ttnn.deallocate(st.a.streams)  # (the streams tensor is the embedding's output from here on)
-        b.ids_in = b.embedding.host_token_ids(torch.tensor([int(c.g["input_ids"][c.position]) for c in rows]))
+        # the fused ends, inside the reserve: the embedding table, the head's streams, the id and logits tensors (DRAM),
+        # EndsHead.sync (L1, registered)
+        t0 = time.perf_counter()
+        fe = b.fe = chain.fused_ends = CX.FusedEnds(mesh, chain)
+        fe.write_ids([c.g["input_ids"][c.position] for c in rows])
+        ttnn.synchronize_device(mesh)
+        mark("e3 the fused ends: the embedding table, the head's streams, sync words, id and logits tensors", t0)
+        rep("the fused ends' tensors (reserve open)")
+        exact = bool(st.a.fixed_order)  # (two replays of the same step give the same bits: PLAN.md section 49)
+        violations = []  # rows that kept their conversation and came out with other bits than the run before
 
         def one_step():
-            pages = ends.pages_from_embedding(ends.embedding_whole(b.plan, b.embedding, b.ids_in), b.config)
-            TE.use_streams(st, pages)
-            Stack.launch(st.step_programs())
-            logits = b.lm_head(b.hc_head(ends.streams_from_pages(b.plan, pages, b.mask)))
-            return pages, logits, b.lm_head.greedy(logits)
+            fe.step(audit=True)
 
         ends_seen = {"steps": 0, "off": []}
         tail_cache = []
@@ -376,16 +363,15 @@ def test_pool_mix(mesh_device, monkeypatch):
                 tail_cache.append(TC.head_reference())
             return tail_cache[0]
 
-        def check(results, what, reference=None, same=()):
-            """Every row against its own golden's step; rows ``same`` also against ``reference`` (an earlier check)."""
-            ttnn.synchronize_device(mesh)
-            pages, logits, ids = results
-            streams = ihc_layout.pages_to_streams(ttnn.to_torch(ttnn.get_device_tensors(pages)[0]).float()[0, 0])
-            got = ttnn.to_torch(ttnn.get_device_tensors(ids)[0]).flatten()[:USERS].long()
-            dev = b.lm_head.to_torch(logits)
+        def check(what, reference=None, same=(), changed=(), log_only=False):
+            """Every row against its own golden's step. ``reference`` (an earlier check): rows ``same`` decode the same
+            thing as then and must come out equal in every bit of streams, logits and id (fixed order); with ``changed``
+            (rows whose conversation changed since: another row's MoE union) a difference of the others is collected in
+            ``violations`` and asserted at the end of the test, so that one run lists them all. log_only: the comparison
+            is a measurement (the untraced eager step against the traced replay)."""
+            streams, dev, got = fe.read()
             status = st.status()
-            # (PLAN.md section 42: the ttnn ends hand the LM head a wrong chunk of the hidden state on one mesh row in 1
-            # to 16 % of steps; such a step is counted and named here, not averaged into the figures)
+            # the detector of PLAN.md section 44: the device's logits against the reference tail on the step's own streams
             tail = TC.host_logits(*tail_reference(), streams)[1]
             off = ends.off_shards(dev, tail)
             ends_seen["steps"] += 1
@@ -397,31 +383,42 @@ def test_pool_mix(mesh_device, monkeypatch):
                 gl, want = c.g["logits"][c.step].float(), int(c.g["cached_logits_argmax"][c.step])
                 top2 = gl.topk(2).values
                 per_row.append((round(TC.pcc(gl, dev[u]), 5), int(got[u]) == want, round(float(top2[0] - top2[1]), 3), round(TC.pcc(c.g["layers"][n - 1]["streams_out"][c.step].float(), streams[u]), 5)))
-            text = ""
+            text, differ = "", []
             if reference is not None:
+                bits = CX.same_rows(reference, (streams, dev, got))
+                differ = [u for u in same if not bits[u]]
                 eq = [int(got[u]) == int(reference[2][u]) for u in same]
                 pc = [round(TC.pcc(reference[1][u], dev[u]), 6) for u in same]
-                text = f"; rows {list(same)} against the run before: tokens equal {sum(eq)} of {len(eq)}, logits pcc min {min(pc):.6f}"
+                text = (
+                    f"; rows {list(same)} against the run before: equal in every bit of streams, logits and id on {len(same) - len(differ)} of "
+                    f"{len(same)} (rows that differ {differ}), tokens equal {sum(eq)} of {len(eq)}, logits pcc min {min(pc):.6f}"
+                    + (f"; rows {list(changed)} changed their conversation" if changed else "")
+                )
+            hc = fe.head.canary_summary()
             logger.info(
                 f"HY4_MK11 {label} {what}: per row (logits pcc vs its golden, token = the golden's, the golden's margin, streams pcc): "
-                f"{per_row}; rows {[c.key for c in rows]}; tokens {sum(p[1] for p in per_row)} of {USERS}{text}; status {status}"
+                f"{per_row}; rows {[c.key for c in rows]}; tokens {sum(p[1] for p in per_row)} of {USERS}{text}; device logits vs the "
+                f"reference tail on the same streams {TC.pcc(tail, dev):.6f}; ids = the first maximum of the device's logits on "
+                f"{int((got == dev.argmax(-1)).sum())} of {USERS}; the HEAD's canary {hc}; status {status}"
             )
             assert not status, f"{what}: a status is left: {status}"
             assert bool(torch.isfinite(streams).all())
+            assert not off, f"{what}: the device's logits leave the reference tail on the step's own streams: {off}"
+            assert int((got == dev.argmax(-1)).sum()) == USERS and hc["failed"] == 0, f"{what}: ids / the HEAD's canary {hc}"
             assert min(p[0] for p in per_row) > MIN_PCC, f"{what}: a row's logits are far from its golden's: {per_row}"
             if reference is not None:
-                # (the replay's own spread on this mix moves a near-tie row's logits to 0.992 against another replay of
-                # the same state - PLAN.md section 42 - so "unchanged" is: the token wherever the golden's margin is above
-                # 1 logit, and the golden itself within MIN_PCC; the figure against the run before is logged)
+                if exact and differ and not changed and not log_only:
+                    raise AssertionError(f"{what}: nothing changed since the run before and rows {differ} differ from it")
+                if exact and differ and changed:
+                    violations.append((what, differ, [pc[list(same).index(u)] for u in differ]))
                 firm = [u for u in same if per_row[u][2] > 1.0]
                 assert all(int(got[u]) == int(reference[2][u]) for u in firm), f"{what}: a row with a firm token changed it: {eq} {pc}"
             return streams, dev, got
 
-        b.first = one_step()
+        one_step()
         ttnn.synchronize_device(mesh)
         if not is_mock():
-            check(b.first, "the eager step (during the reserve)")
-        ttnn.deallocate(b.first[0])
+            first = check("the eager step (during the reserve)")
         rep("the eager step")
         st.hw.mark_per_step(st.a.rope)
         b.restore_program = st.make_restore()
@@ -433,7 +430,7 @@ def test_pool_mix(mesh_device, monkeypatch):
             ttnn.synchronize_device(mesh)
             rep("the restore program made, launched once and captured")
             t0 = time.perf_counter()
-            b.trace_id, b.results = tracing.capture(mesh, one_step)
+            b.trace_id, _ = tracing.capture(mesh, one_step)
             ttnn.synchronize_device(mesh)
             mark("f our step captured as a trace", t0)
             rep("our trace captured")
@@ -445,8 +442,6 @@ def test_pool_mix(mesh_device, monkeypatch):
         # the start-up rule (PLAN.md section 24) as an assert, before the first replay
         now = RS.report(mesh, "", log=False)
         declared = set(st.hw.live()) | {int(ttnn.get_global_semaphore_address(sem)) for sem, _, _, _ in st.hw.semaphores}
-        kept = [t for t in (getattr(b, "results", None) or ()) if t is not None and RS.kind_of(t) == "L1"]
-        declared |= {int(ttnn.get_device_tensors(t)[0].buffer_address()) for t in kept}
         late = RS.late_allocations(base_report, now, (reserve.address, reserve.address + reserve.size), declared)
         plan = st.hw.plan()
         logger.info(
@@ -455,6 +450,9 @@ def test_pool_mix(mesh_device, monkeypatch):
             f"now and allocated after the prefill capture outside what was declared for it: {late}"
         )
         assert not any(late.values()), f"allocated after the first capture outside what was declared: {late}"
+        text, ok = fe.registry_lines(st.hw, plan)
+        logger.info(f"HY4_MK11 {label}: the fused ends in the registry: {text}; L1_SMALL buffers now {len(now['L1_SMALL'])}, at the prefill capture {len(base_report['L1_SMALL'])}")
+        assert ok, text
 
         if is_mock():
             # the host side of a round: a conversation leaves its row, a longer one takes it, everything in place
@@ -514,7 +512,7 @@ def test_pool_mix(mesh_device, monkeypatch):
         bindings()  # (the same tables, selections and ids again, in place: the writes a rebinding makes)
         inputs()
         ms_a = decode()
-        ref = check(b.results, f"decode replay A ({DECODES} back to back)")
+        ref = check(f"decode replay A ({DECODES} back to back)", reference=first, same=range(USERS), log_only=True)  # (the eager step: the same step, untraced)
         pool_check("the eager step and decode replay A", fresh=set(range(USERS)))
         bench_check("the eager step and decode replay A")
         rep("decode replay A")
@@ -524,17 +522,14 @@ def test_pool_mix(mesh_device, monkeypatch):
             f"(row, position, stripe row, pool frame the append wrote): {beyond}; canary {st.canary_summary()}; phases {marks}"
         )
         if REPEATS:
-            # The decode replay's own spread on this mix, and the replays in which the ENDS give other logits on every
-            # row while the streams are right (PLAN.md section 42). Three ways of getting to a replay, REPEATS of each:
-            # "single": a replay, a wait, the read; "restore": the restore trace's replay and the decode replay enqueued
-            # together; "pair": two decode replays enqueued together, the second read. A replay is OFF when every row
-            # whose logits do not move by themselves (those at 0.9995 or better against replay A in the first 8 single
-            # replays) is below 0.9995 at once; its logits and streams are kept with the replay before it.
-            keep = {"ref_logits": ref[1].clone(), "ref_streams": ref[0].clone(), "off": [], "normal": [], "rows": [c.key for c in rows]}
-            steady, last = None, None
+            # Replay against replay on this mix (PLAN.md section 42 found two things with the ttnn ends and the arrival
+            # order: rows with several states, and replays whose logits were off on every row). Three ways of getting to
+            # a replay, REPEATS of each, EVERY one read: "single": a replay, a wait, the read; "restore": the restore
+            # trace's replay and the decode replay enqueued together; "pair": two decode replays enqueued together, the
+            # second read. Counted: replays with a row that differs from replay A in any bit of streams, logits or id.
             summary = {}
             for mode in ("single", "restore", "pair"):
-                rows_pcc, streams_pcc, off = [], [], []
+                differ = []
                 for i in range(REPEATS):
                     validate("before a decode replay")
                     if mode == "restore":
@@ -542,35 +537,21 @@ def test_pool_mix(mesh_device, monkeypatch):
                     if mode == "pair":
                         ttnn.execute_trace(mesh, b.trace_id, cq_id=0, blocking=False)
                     ttnn.execute_trace(mesh, b.trace_id, cq_id=0, blocking=False)
-                    ttnn.synchronize_device(mesh)
-                    dev = b.lm_head.to_torch(b.results[1])
-                    streams = ihc_layout.pages_to_streams(ttnn.to_torch(ttnn.get_device_tensors(b.results[0])[0]).float()[0, 0])
-                    got = ttnn.to_torch(ttnn.get_device_tensors(b.results[2])[0]).flatten()[:USERS].long()
-                    pc = [round(TC.pcc(ref[1][u], dev[u]), 5) for u in range(USERS)]
-                    rows_pcc.append(pc)
-                    streams_pcc.append([round(TC.pcc(ref[0][u], streams[u]), 5) for u in range(USERS)])
-                    if steady is None and mode == "single" and i == 7:
-                        steady = [u for u in range(USERS) if min(r[u] for r in rows_pcc) >= 0.9995]
-                    if steady is not None and steady and max(pc[u] for u in steady) < 0.9995:
-                        off.append(i)
-                        keep["off"].append({"mode": mode, "replay": i, "logits": dev.clone(), "streams": streams.clone(), "ids": got.clone(), "before": last})
-                    elif len(keep["normal"]) < 4 and i % 16 == 5:
-                        keep["normal"].append({"mode": mode, "replay": i, "logits": dev.clone(), "streams": streams.clone(), "ids": got.clone()})
-                    last = {"logits": dev.clone(), "streams": streams.clone()}
-                summary[mode] = (off, [rows_pcc[i] for i in off], [streams_pcc[i] for i in off])
-                logger.info(
-                    f"HY4_MK11 {label} SPREAD [{mode}] {REPEATS} replays: rows steady in the first 8 single replays {steady}; OFF replays "
-                    f"(every steady row's logits below 0.9995 against replay A at once) {len(off)}: {off}; their logits pcc per row "
-                    f"{summary[mode][1]}; their STREAMS pcc per row {summary[mode][2]}; per row over all replays: logits below 0.9995 "
-                    f"{[sum(r[u] < 0.9995 for r in rows_pcc) for u in range(USERS)]}, logits min {[min(r[u] for r in rows_pcc) for u in range(USERS)]}, "
-                    f"streams min {[min(r[u] for r in streams_pcc) for u in range(USERS)]}"
-                )
+                    bits = CX.same_rows(ref, fe.read())
+                    if not all(bits):
+                        differ.append((i, [u for u in range(USERS) if not bits[u]]))
+                summary[mode] = differ
             status = st.status()
-            torch.save(keep, f"/mnt/data/zni/hy4/logs/mk11_pool_ends_off{os.environ.get('HY4_POOL_TAG', '')}.pt")
-            logger.info(f"HY4_MK11 {label} SPREAD: OFF replays per way {[(m, len(v[0])) for m, v in summary.items()]} of {REPEATS} each; kept {len(keep['off'])} with the replay before each; status {status}")
+            logger.info(
+                f"HY4_MK11 {label} REPLAY AGAINST REPLAY (fixed_order {st.a.fixed_order}): {REPEATS} replays each way, every one read; replays "
+                f"with a row that differs from replay A in any bit (replay, rows): { {m: v[:8] for m, v in summary.items()} }; counts "
+                f"{ {m: len(v) for m, v in summary.items()} }; the HEAD's canary {fe.head.canary_summary()}; status {status}"
+            )
             assert not status
+            assert not exact or not any(summary.values()), summary
         if STAGE < 2:
             logger.info(f"HY4_MK11 {label} ENDS: steps read through the device's ends {ends_seen['steps']}, off {len(ends_seen['off'])}: {ends_seen['off']}")
+            assert fe.head.canary_summary()["failed"] == 0
             for which, v in st.canary_summary().items():
                 assert v["found"] == 0 and v["timeouts"] == 0, f"canary {which}: {v}"
             return
@@ -590,7 +571,7 @@ def test_pool_mix(mesh_device, monkeypatch):
                 ms_restore = (time.perf_counter() - t) * 1e3
                 inputs()
                 ms = decode()
-                check(b.results, f"request {r}: {DECODES} decode replays after the pass [{start}, {end}) of conversation {key!r}", reference=ref, same=range(USERS))
+                check(f"request {r}: {DECODES} decode replays after the pass [{start}, {end}) of conversation {key!r}", reference=ref, same=range(USERS))
                 passes.append((start, end, round(result["chunk_s"] * 1e3, 1), round(ms_restore, 1), round(ms, 3)))
 
             hooked.after = after_pass
@@ -634,7 +615,7 @@ def test_pool_mix(mesh_device, monkeypatch):
             inputs()
             ms = decode()
             others = [u for u in range(USERS) if u != row]
-            new = check(b.results, f"request {r}: row {row} now serves {key!r} ({len(conv.tokens)} tokens, frames {new_frames})", reference=ref, same=others)
+            new = check(f"request {r}: row {row} now serves {key!r} ({len(conv.tokens)} tokens, frames {new_frames})", reference=ref, same=others, changed=[row])
             pool_check(f"request {r}: the decode replays after the rebinding", fresh={row})
             bench_check(f"request {r}")
             ref = new
@@ -656,6 +637,11 @@ def test_pool_mix(mesh_device, monkeypatch):
         )
         for which, v in canary.items():
             assert v["found"] == 0 and v["timeouts"] == 0, f"canary {which}: {v}"
+        logger.info(
+            f"HY4_MK11 {label} BIT-EQUALITY: rows that kept their conversation while another row changed its own and came out with other "
+            f"bits than the run before (check, rows, their logits pcc against it): {violations}"
+        )
+        assert not (STRICT_OTHERS and violations), violations
     finally:
         if b.trace_id is not None:
             ttnn.release_trace(mesh, b.trace_id)

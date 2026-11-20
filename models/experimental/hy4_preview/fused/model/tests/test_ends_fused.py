@@ -601,7 +601,7 @@ def test_step(mesh_device):
 
     mesh = mesh_device
     chain = TC.Chain(mesh, wait_limit=30_000_000, head_site=True)
-    st, g = chain.st, chain.g
+    st = chain.st
     try:
         t0 = time.perf_counter()
         table, head_w = hy4_tensors(["model.embed_tokens.weight", "lm_head.weight"])
@@ -618,7 +618,7 @@ def test_step(mesh_device):
         STEPS = int(os.environ.get("HY4_FENDS_STEPS", "2"))  # (1: a golden of 6 steps has no step behind its last row's)
         chain.set_batch(0, steps=STEPS)
         J = chain.J
-        tokens = [int(v) for v in g["input_ids"][chain.positions]]
+        tokens = chain.tokens()
         T = [EF.id_tensor(mesh) for _ in range(STEPS + 1)]
         ein.write_ids(T[0], tokens)
         kept = [EF.logits_tensor(mesh) for _ in range(STEPS)]
@@ -647,7 +647,14 @@ def test_step(mesh_device):
             head.launch(T[k + 1], kept[k] if keep else None)
             return ttnn.to_memory_config(st.a.streams, ttnn.DRAM_MEMORY_CONFIG) if keep else None
 
-        label = f"fused ends in the trace, {chain.n} layers P{TC.PROMPT} [{TC.MOE_FIDELITY}]"
+        label = f"fused ends in the trace, {chain.n} layers {chain.label} [{TC.MOE_FIDELITY}]"
+        gold_unions = chain.gold_unions()
+        logger.info(
+            f"HY4_MK11 {label}: rows (prompt length, golden step, position, cached rows read on layer 0) "
+            f"{[(g['meta']['prompt_len'], j, p, min(p + 1, 2048)) for (g, j, _), p in zip(chain.rows, chain.positions)]}; the union of the rows' "
+            f"experts per MoE layer by the GOLDENS' own picks (the reference router, host): mean {sum(gold_unions) / max(len(gold_unions), 1):.2f}, "
+            f"min {min(gold_unions, default=0)}, max {max(gold_unions, default=0)}"
+        )
         t0 = time.perf_counter()
         results = [step(k, True, read_unions=k == 0 and not is_mock()) for k in range(STEPS)]
         if unions:
@@ -674,14 +681,13 @@ def test_step(mesh_device):
             out = []
             for k in range(STEPS):
                 streams, dev_logits, got = read(k, copies)
-                jk = [j + k for j in J]
-                gl, want = g["logits"][jk].float(), g["cached_logits_argmax"][jk]
-                gold = g["layers"][chain.n - 1]["streams_out"][jk].float()
+                gl, want = chain.gold_top("logits", k).float(), chain.gold_top("cached_logits_argmax", k)
+                gold = chain.gold(chain.n - 1, "streams_out", k)
                 _, ref_logits = TC.host_logits(ref_head, lm, streams)
                 off = ends.off_shards(dev_logits, ref_logits)
                 if off:
                     logger.warning(f"HY4_MK11 {label} {what} step {k + 1}: ENDS OFF: chips' shards that leave the reference tail on the step's own streams {off}")
-                fed = "HF's tokens" if k == 0 else f"the device's tokens of step 1 ({int((out[0] == g['cached_logits_argmax'][J]).sum())} of 8 are HF's)"
+                fed = "HF's tokens" if k == 0 else f"the device's tokens of step 1 ({int((out[0] == chain.gold_top('cached_logits_argmax')).sum())} of 8 are HF's)"
                 logger.info(
                     f"HY4_MK11 {label} {what} step {k + 1} (fed {fed}): streams after the last layer vs the golden pcc={pcc(gold, streams):.6f}; "
                     f"device logits vs the golden pcc={pcc(gl, dev_logits):.6f}, vs the reference tail on the same streams {pcc(ref_logits, dev_logits):.6f} "
@@ -689,7 +695,7 @@ def test_step(mesh_device):
                     f"the reference tail's on {int((got == ref_logits.argmax(-1)).sum())} of 8, = the first maximum of the device's own logits on "
                     f"{int((got == dev_logits.argmax(-1)).sum())} of 8; shards off {off}"
                 )
-                fed_ok = [True] * 8 if k == 0 else [bool(v) for v in (out[0] == g["cached_logits_argmax"][J])]
+                fed_ok = [True] * 8 if k == 0 else [bool(v) for v in (out[0] == chain.gold_top("cached_logits_argmax"))]
                 margin = gl.topk(2, dim=-1).values
                 logger.info(
                     f"HY4_MK11 {label} {what} step {k + 1} per row: fed the golden's token {fed_ok}; streams pcc "
@@ -715,6 +721,7 @@ def test_step(mesh_device):
             status = TC.full_status(chain)
             assert not status, f"a status is left after the traced steps: {status}"
             check(results, "ONE trace")
+            traced_rows = read(0, results)  # (streams, logits, ids of step 1 in the traced replay)
             canary = st.canary_summary()
             logger.info(f"HY4_MK11 {label} canary: {canary}; the HEAD's canary on its landings: {head.canary_summary()}")
             assert head.canary_summary()["failed"] == 0
@@ -800,7 +807,7 @@ def test_step(mesh_device):
         layers_ms = r["replay_ms"] / STEPS
         best = min(rounds)
         logger.info(
-            f"HY4_MK11 {label} LATENCY per step on the step's own data (golden P{TC.PROMPT}, {STEPS} step(s) per trace, fixed_order {st.a.fixed_order}, "
+            f"HY4_MK11 {label} LATENCY per step on the step's own data (golden {chain.label}, {STEPS} step(s) per trace, fixed_order {st.a.fixed_order}, "
             f"mean expert union of step 1 {sum(unions) / max(len(unions), 1):.2f}): IN + layers + HEAD {best:.3f} ms; IN + layers (no HEAD) {no_head_ms:.3f} ms: "
             f"HEAD costs {1e3 * (best - no_head_ms):.0f} us inside the step"
         )
@@ -822,5 +829,41 @@ def test_step(mesh_device):
         status = st.status()
         assert not status, f"words not at rest after the ends' own traces: {status}"
         assert head.canary_summary()["failed"] == 0
+        mix2 = os.environ.get("HY4_CHAIN_MIX2")
+        if mix2:
+            # DOES A ROW'S RESULT DEPEND ON THE OTHER ROWS OF ITS PASS? A second mixed step in the same process: the
+            # rows named the same at the same index in both mixes have the same slot, cache rows, selection and token;
+            # the other rows are other conversations (another union of experts in every MoE layer). Each kept row's
+            # streams after the last layer, logits and id against the first mix's traced replay, bit for bit.
+            assert chain.mix and STEPS == 1, "HY4_CHAIN_MIX2: a mixed step, one step per trace"
+            first_mix, first_unions = list(chain.mix), list(unions)
+            chain.mix = TC.parse_mix(mix2)
+            assert {P for P, _ in chain.mix} <= set(chain.goldens), "the second mix: the first mix's goldens"
+            chain.label = "MIX " + ",".join(f"{P}:{j}" for P, j in chain.mix)
+            chain.set_batch(0, steps=1)
+            ein.write_ids(T[0], chain.tokens())
+            del unions[:]
+            copy = step(0, True, read_unions=True)
+            ttnn.synchronize_device(mesh)
+            status = TC.full_status(chain)
+            assert not status, f"words not at rest after the second mix's step: {status}"
+            streams2, logits2, ids2 = read(0, [copy])
+            ttnn.deallocate(copy)
+            kept_rows = [u for u in range(8) if chain.mix[u] == first_mix[u]]
+            bits = [
+                (u, bool(torch.equal(streams2[u], traced_rows[0][u])), bool(torch.equal(logits2[u], traced_rows[1][u])), int(ids2[u]) == int(traced_rows[2][u]))
+                for u in kept_rows
+            ]
+            size = [
+                (u, round(pcc(traced_rows[0][u], streams2[u]), 7), round(pcc(traced_rows[1][u], logits2[u]), 7), float((traced_rows[1][u] - logits2[u]).abs().max()))
+                for u in kept_rows
+            ]
+            want2 = chain.gold_top("cached_logits_argmax")
+            logger.info(
+                f"HY4_MK11 {label} OTHER ROWS CHANGED: second mix {chain.label} (mean expert union {sum(unions) / max(len(unions), 1):.2f}, the first mix "
+                f"{sum(first_unions) / max(len(first_unions), 1):.2f}; per layer, layers whose union differs {sum(a != b for a, b in zip(unions, first_unions))} of {len(unions)}); "
+                f"rows kept {kept_rows}: (row, streams after the last layer equal in every bit, logits equal, id equal) {bits}; (row, streams pcc, logits pcc, "
+                f"logits max abs difference) {size}; the second mix's tokens = their goldens' on {int((ids2 == want2).sum())} of 8"
+            )
     finally:
         chain.free()
