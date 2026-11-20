@@ -912,8 +912,11 @@ class CCLManager:
         use_hyperparams: bool,
         use_persistent_buffer: bool = False,
         num_workers_per_link: int | None = None,
+        chunks_per_sync: int | None = None,
     ) -> ttnn.Tensor:
-        """`num_workers_per_link` pins the op's worker count (else it is picked from the output byte count)."""
+        """`num_workers_per_link` and `chunks_per_sync` pin those op parameters. Otherwise they come
+        from `get_ag_hyperparams` (by shape[2]) with `use_hyperparams`, and from the op's own
+        defaults (the worker count by output byte count) without."""
         if mesh_axis is None or self._mesh_axis_sizes[mesh_axis] == 1:
             return tensor
 
@@ -931,6 +934,8 @@ class CCLManager:
         params = self.get_ag_hyperparams(shape) if use_hyperparams else {}
         if num_workers_per_link is not None:
             params["num_workers_per_link"] = num_workers_per_link
+        if chunks_per_sync is not None:
+            params["chunks_per_sync"] = chunks_per_sync
 
         tensor = ttnn.experimental.all_gather_async(
             tensor,

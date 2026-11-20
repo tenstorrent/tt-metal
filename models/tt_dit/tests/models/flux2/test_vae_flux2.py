@@ -109,8 +109,10 @@ def prep_data(
 @pytest.mark.parametrize(
     ("batch_size", "height", "width"),
     # 1088x1184 gives 34 x 74 latent pixels per device on 2x4, not whole tiles for the group norm.
-    [(1, 1024, 1024), (1, 1024, 1184), (1, 1056, 1024), (1, 1088, 1184)],
-    ids=["1024", "1024x1184", "1056x1024", "1088x1184"],
+    # 256 gives the attention's K/V token gathers 128 (h_w) or 256 (tp_h) tokens per device on 2x4,
+    # below the 512 at which the all-gather hyperparameters switch.
+    [(1, 256, 256), (1, 1024, 1024), (1, 1024, 1184), (1, 1056, 1024), (1, 1088, 1184)],
+    ids=["256", "1024", "1024x1184", "1056x1024", "1088x1184"],
 )
 # Rows on mesh axis 1, and channels (tp_h) or columns (h_w) on axis 0.
 @pytest.mark.parametrize("split", ["tp_h", "h_w"])
@@ -187,7 +189,7 @@ def test_vae_flux2_decoder(
     ids=["2x2", "2x4", "1x8", "4x8"],
     indirect=["mesh_device", "device_params"],
 )
-@pytest.mark.parametrize(("height", "width"), [(1024, 1024)], ids=["1024"])
+@pytest.mark.parametrize(("height", "width"), [(256, 256), (1024, 1024)], ids=["256", "1024"])
 def test_vae_flux2_encoder(*, mesh_device: ttnn.MeshDevice, height: int, width: int) -> None:
     torch.manual_seed(0)
 

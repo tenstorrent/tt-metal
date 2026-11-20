@@ -81,16 +81,26 @@ def _all_gather_hw(ctx: VaeContext, x: ttnn.Tensor) -> ttnn.Tensor:
     return x
 
 
+# What get_ag_hyperparams picks above 512 tokens. Below, it picks 2 workers and 10 chunks per sync;
+# the worker count is compiled into the kernels and both are part of the program hash.
+_TOKEN_GATHER_PARAMS = {"num_workers_per_link": 3, "chunks_per_sync": 16}
+
+
 def _all_gather_tokens(ctx: VaeContext, x: ttnn.Tensor) -> ttnn.Tensor:
     """All-gather a token sequence [N, 1, T, C] over the H and W axes: [N, 1, T * h * w, C], in mesh
     order rather than image order. No-op when both factors are 1."""
     if ctx.h_factor <= 1 and ctx.w_factor <= 1:
         return x
     assert ctx.ccl_manager is not None
+    # Pinned, so that every token count uses the same program.
     if ctx.h_factor > 1:
-        x = ctx.ccl_manager.all_gather(x, dim=2, mesh_axis=ctx.h_mesh_axis, use_hyperparams=True)
+        x = ctx.ccl_manager.all_gather(
+            x, dim=2, mesh_axis=ctx.h_mesh_axis, use_hyperparams=True, **_TOKEN_GATHER_PARAMS
+        )
     if ctx.w_factor > 1:
-        x = ctx.ccl_manager.all_gather(x, dim=2, mesh_axis=ctx.w_mesh_axis, use_hyperparams=True)
+        x = ctx.ccl_manager.all_gather(
+            x, dim=2, mesh_axis=ctx.w_mesh_axis, use_hyperparams=True, **_TOKEN_GATHER_PARAMS
+        )
     return x
 
 
