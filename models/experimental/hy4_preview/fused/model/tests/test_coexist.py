@@ -428,7 +428,22 @@ def test_coexist_trace(mesh_device, monkeypatch):
     reports = {}
 
     def rep(label):
-        reports[label] = RS.report(mesh, f"{FORM}: {label}", prev=list(reports.values())[-1] if reports else None)
+        prev = list(reports.values())[-1] if reports else None
+        now = reports[label] = RS.report(mesh, f"{FORM}: {label}", prev=prev)
+        if label == "prefill stack built, captured, slots filled":
+            b.prefill_l1 = {a for a in now["L1"] if prev is None or a not in prev["L1"]}
+        if getattr(b, "prefill_l1", None) is not None:
+            # every L1 buffer that is neither the prefill stack's, nor a registered tensor or semaphore of the fused
+            # step: the ends' carried counters (made inside ttnn's factories) and whatever else nobody restores
+            declared = set()
+            if b.chain is not None:
+                hw = b.chain.st.hw
+                declared = set(hw.live()) | {int(ttnn.get_global_semaphore_address(sem)) for sem, _, _, _ in hw.semaphores}
+            other = {a: n for a, n in sorted(now["L1"].items()) if a not in b.prefill_l1 and a not in declared}
+            logger.info(
+                f"HY4_MK11 buffers [{FORM}: {label}]: L1 buffers that are neither the prefill stack's ({len(b.prefill_l1)}) nor "
+                f"registered by the fused step ({len(declared)}): {len(other)} {other}"
+            )
 
     try:
         def build_the_ends():
@@ -546,10 +561,15 @@ def test_coexist_trace(mesh_device, monkeypatch):
         base = reports.get("prefill stack built, captured, slots filled") or reports["mesh open"]
         now = RS.report(mesh, "", log=False)
         declared = set(st.hw.live()) | {int(ttnn.get_global_semaphore_address(sem)) for sem, _, _, _ in st.hw.semaphores}
+        # (the outputs of our own trace that the test keeps to read them: the streams pages in L1, written by every
+        # replay before P1 reads them; logits and ids are DRAM inside the reserve)
+        kept = [t for t in (getattr(b, "results", None) or ()) if t is not None and RS.kind_of(t) == "L1"]
+        declared |= {int(ttnn.get_device_tensors(t)[0].buffer_address()) for t in kept}
         late = RS.late_allocations(base, now, (b.reserve.address, b.reserve.address + b.reserve.size), declared)
         logger.info(
             f"HY4_MK11 {label}: alive now and allocated after the prefill capture, OUTSIDE what was declared for it (DRAM: the "
-            f"reserved range; L1: the registry's {len(declared)} tensors and semaphores; L1_SMALL: nothing): {late}"
+            f"reserved range; L1: the registry's tensors and semaphores and the {len(kept)} kept outputs of our trace, "
+            f"{len(declared)} in all; L1_SMALL: nothing): {late}"
         )
         if FORM != "ends_late":
             assert not any(late.values()), f"allocated after the first capture outside what was declared: {late}"

@@ -779,7 +779,7 @@ Measured so far: order "prefill built and run, released, then 5" gives the arena
 free L1 block 1,421,760 -> 1,011,520 B; the stack leaves 3,200 B of L1 tensors after `release_model`). Not yet
 measured: a prefill replay with 5 allocated (the experiment of section 25).
 
-Additions after the runs of section 26 and 28 (2026-11-20 05:30 UTC), for the serving loop to inherit:
+Additions after the runs of section 26 and 28 (2026-11-20 05:20 UTC), for the serving loop to inherit:
 - What the rule is about, in the prefill stack's own words (tt_prefill_runtime.py _prepare_trace): "a program
   compiled after the capture can land on trace memory". Trace memory is every address a capture allocated and freed;
   a replay still uses it. A program compiled later allocates what its factory keeps (ttnn collectives: semaphores
@@ -1046,7 +1046,7 @@ made inside ttnn's C++ factories: the registry's Python wrapper cannot see them,
 the prefill stack is built (E-B) they sit above everything; whether the prefill replay's buffers reach them is read
 from E-B's report.
 
-E-A run (mk11_coexist_EA, 2026-11-20 05:36 UTC, 104 s, passed; health pair mk11_health_20a/b): form "no_ends", 6
+E-A run (mk11_coexist_EA, 2026-11-20 05:21 UTC, 104 s, passed; health pair mk11_health_20a/b): form "no_ends", 6
 layers, P1022, one round. Our trace of the 19 fused programs captured inside the reserve after the prefill trace
 (0.1 s, one trace buffer of 32,768 B per bank, nothing else allocated); the assert of section 24 empty in all four
 classes; decode replay A 0.996739 / 8 of 8; the prefill pass by replay after it returned in 29.5 ms; Stack.restore()
@@ -1054,3 +1054,24 @@ classes; decode replay A 0.996739 / 8 of 8; the prefill pass by replay after it 
 streams from the host 25.3 ms; decode replay 3.4 ms (blocking): streams pcc 0.999909 and logits pcc 0.999845 against
 replay A, 8 of 8 tokens, status empty, canary 0; the prefill stack's caches unchanged on 32 chips. Two traces can
 be interleaved; the stall of C came with the ends.
+
+E-B run (mk11_coexist_EB2, 2026-11-20 05:31 UTC, 110 s, passed; health pair mk11_health_22a/b; mk11_coexist_EB before
+it ended on the check of section 24 itself, before any replay: the streams pages our trace returns are an L1
+tensor the test keeps, now declared): form "ends_first", 6 layers, P1022, one round.
+| phase | DRAM per chip GB | L1 tensors per core B | what the buffer report shows |
+|---|---|---|---|
+| the ends built and run once, alone | 0.096 | 640 | 10 counters of 4 B in ordinary L1 at 1,482,112 .. 1,482,688; 38 buffers in L1_SMALL; 9 DRAM buffers |
+| prefill stack built in trace mode beside them (no throw), warmed | 1.824 | 6,400 | its 90 semaphores in L1, 25 buffers in L1_SMALL (63 in all) |
+| prefill trace captured (19 segments), 8 slots by replay | 5.038 (with the ballast) | 6,400 | |
+| plugs; fused L1 state, weights, ids input; the eager step with the ends | | 419,264 | logits vs HF 0.996701, 8 of 8 |
+| our trace (ends + 19 programs) captured inside the reserve | | 419,264 | new: 2 DRAM buffers inside the range (the kept logits and ids), the streams pages in L1 (49,152 B per site core), one trace buffer of 131,072 B per bank; L1_SMALL unchanged |
+| plugs freed; the check of section 24 | 2.819 | | empty in all four classes |
+Decode replay A: device logits vs HF 0.996734, 8 of 8. The prefill pass by replay after it: 29.6 ms (+ 1.2 ms its
+input): returned. Stack.restore(): 25 tensors, 24.9 ms; read back equal (1,665 ms). RoPE tiles 0.8 ms. Decode replay
+4.8 ms (blocking): against replay A streams pcc 0.999934, logits pcc 0.999874, the 8 tokens equal (and HF's), status
+empty, canary 0. The prefill stack's caches unchanged on 32 chips. The ends' 10 counters in ordinary L1: still
+allocated at the same addresses after the round, and the decode replay's tokens came through the ends' collectives
+after a prefill pass: their values survived (they lie above everything the stack sized its buffers under).
+So the traced form WITH the ends stands at 6 layers when the rule is kept in full, and C's stall came from breaking
+it (the ends compiled after the prefill capture and / or our capture's temporaries outside the reserve: E-B removed
+both; which of the two it was is not separated, and need not be while the rule is asserted).
