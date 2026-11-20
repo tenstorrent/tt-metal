@@ -10,7 +10,8 @@ from ttnn.device import is_blackhole as ttnn_is_blackhole
 import ttnn
 from models.common.lazy_weight import LazyWeight, resolve_lazy_weight
 from models.common.lightweightmodule import LightweightModule
-from models.demos.wormhole.bge_m3.tt.grid import P150_GRID_COLUMNS, is_galaxy_grid
+from models.common.sdpa_precision import sdpa_precision_for
+from models.demos.wormhole.bge_m3.tt.grid import P150_GRID_COLUMNS
 
 # SDPA chunk selection constants
 _SDPA_Q_CHUNK_MAIN = 128
@@ -241,6 +242,7 @@ class BgeM3Attention(LightweightModule):
             scale=self.config.attention_scale,
             program_config=sdpa_program_config,
             compute_kernel_config=self.config.score_compute_kernel_cfg,
+            precision=sdpa_precision_for(self.config.score_compute_kernel_cfg),
             memory_config=self.config.score_memcfg,
         )
         ttnn.deallocate(q)
