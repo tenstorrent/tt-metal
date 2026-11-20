@@ -60,6 +60,7 @@ COUNTS = [64, 37, 128, 1, 200, 64, 0, 90]  # selected rows per user on a chip: o
 FID = os.environ.get("HY4_ATTN_FIDELITY", "recommended")
 MERGE_FP32 = os.environ.get("HY4_ATTN_MERGE_FP32")  # "1" / "0": X4's merge kernel with a Float32 / 16-bit DEST
 SINK_ARGS = os.environ.get("HY4_ATTN_SINK_ARGS")  # "1": the sink peer as runtime arguments of the merge cores
+FIXED_ORDER = os.environ.get("HY4_ATTN_FIXED_ORDER")  # "1": X4's merge cores take their partners in index order (PLAN.md 19.14)
 
 
 class Case2:
@@ -75,6 +76,8 @@ class Case2:
             kw["merge_fp32"] = MERGE_FP32 == "1"
         if SINK_ARGS is not None:
             kw.setdefault("sink_args", SINK_ARGS == "1")
+        if FIXED_ORDER is not None:
+            kw.setdefault("fixed_order", FIXED_ORDER == "1")
         self.n_rows = kw.get("rows", L.ROWS)  # token rows a pass (16: PLAN.md section 19)
         self.mask = kw.pop("mask", (1 << self.n_rows) - 1)  # 16 rows: the pass's live rows
         if self.n_rows != L.ROWS and len(counts) == L.ROWS:

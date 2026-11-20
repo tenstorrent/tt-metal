@@ -1518,6 +1518,46 @@ matter of hops and jitter, and why waiting for a given one costs merges, not tra
 So about 5 % of P2 at 8 rows and 3 to 5 % at 16, per layer (6 to 10 us x 78 = 0.5 to 0.75 ms a pass at 8 rows), for a
 step that gives the same answer twice. Not known from the stamps: how often the last arrival really is early in
 the order (the bound assumes nothing), so the first latency run of the define is the measurement.
+**Built and measured (2026-11-20, 12:25 to 12:45 UTC; `AttnLayer(fixed_order=True)`, HY4A_FIXED_ORDER, off by
+default; `HY4_ATTN_FIXED_ORDER=1` in the P2 tests).** `pull_stage` of `attn_merge_dm.cpp` and `attn_merge16_dm.cpp`
+runs the stage loop of `kernels/attn_order.hpp` with the lowest partner still missing (default text of both
+kernels identical with the define off). Host (`tests/test_order_host.py`, the header's own loop): every order of
+arrival of a stage's partners x 3 gap patterns x every subset that never lands x both orders of taking, 3,870,720
+stages per 7-partner mask: deliveries + blank partials == count in every one, the fixed sequence ascending and
+independent of the arrival order. Board, each job alone at its first run, no timeout, health checks after each
+(`mk8a_order_*`): 8 rows solo, solo_x4, pair_col, 32 chips; 16 rows solo_x4 (all rows, mask 0xA5C3), 32 chips (all
+rows): the rungs' own checks pass as in arrival order (ctx against the float64 merge of the device partials pcc >=
+0.999945, F bit-equal to the two-stage sum).
+**The same traced step, replayed** (`tests/test_layer.py test_replays`: P1 + P2 as ONE trace on 32 chips, 8 rows,
+2,048 picks a row spread over the chips, 50 blocking replays, F read after each; logs `mk8a_order_replays_arrival`,
+`mk8a_order_replays_fixed`):
+| | distinct F in 50 replays | replays that differ from the first | rows | worst row pcc / largest relative rms difference of F against the first replay |
+|---|---|---|---|---|
+| arrival order (the default) | 50 | 49 | all 8 | 0.999963 / 8.1e-3 |
+| fixed order | 1 | 0 | none | bit-equal |
+So the order of arrival in X4 is the ONLY thing that makes two replays of the attention half differ, and with the
+define a replay is bit for bit the one before. (In arrival order no two of 50 replays agree.)
+**What it costs** (same day, same tree, with and without the define):
+| traced, us | arrival order | fixed order | |
+|---|---|---|---|
+| P1 + P2 as one trace, 8 rows, 8 steps per trace (`mk8a_order_lat8_arrival`, `_fixed`) | 275.1 | 281.0 | + 5.9 (2.1 %) |
+| P2 alone as a trace, 8-row program, 8 / 4 / 1 live rows (`mk8a_order_lat16_arrival`, `_fixed`) | 123.9 / 116.2 / 114.8 | 135.1 / 127.6 / 126.3 | + 11.2 / 11.4 / 11.5 |
+| P2 alone, 16-row program, 16 / 9 / 8 / 4 / 1 live rows | 202.5 / 165.2 / 139.8 / 123.9 / 116.9 | 215.0 / 176.5 / 151.4 / 134.8 / 128.0 | + 12.5 / 11.3 / 11.6 / 10.9 / 11.1 |
+Stamps of one launch (us after the chip's kernels started, median chip / slowest chip): 8 rows in the P1 + P2
+trace: column partials merged 66.5 / 82.4 -> 71.5 / 96.3, row partials merged 77.6 / 90.1 -> 87.0 / 111.8; 16 rows,
+16 live, P2 alone: column 136.3 / 151.1 -> 145.4 / 157.2, row 161.0 / 164.6 -> 169.9 / 174.1, F written 181.8 ->
+196.0. Against the estimate above: the layer's traced step pays what was estimated (+ 5.9 against "about + 5"); P2
+replayed ALONE pays about twice that, + 11 to + 12.5 us whatever the live rows, a little over the bound of 9.6 us
+derived from 1.2 us a merge: a delivery in a waiting chain is the pull (a NoC read of 8.7 KB and its barrier) and
+the merge, nearer 1.5 to 1.8 us, and the bound took the merge alone. OPEN: why the layer's trace hides half of it
+(P2 starts under X3 there; the arrival pattern is another). To look at with the next stamps taken in the layer's
+trace (rung (c) takes them): whether P2's tail was already waiting for something else there (the post hub, the
+reduce), so that a later ctx costs less than its own delay. For a 78-layer step: + 0.46 ms
+a pass at 8 rows if every layer pays the layer trace's + 5.9 us.
+**Decision (lead, 2026-11-20):** the fixed order is the configuration of record for the step (the model piece
+passes `fixed_order=True`); `AttnLayer`'s own default stays arrival order, so nothing of this piece changes text or
+figures by default.
+
 **The interleaved chains (19.12, 19.13).** Yes: the scheduler form can keep a fixed order WITHIN a chain and
 interleave only BETWEEN chains, and that is deterministic per chain: each chain has its own running partial and
 buffers and DEST is empty between two merges, so a chain's result depends only on the sequence of its own merges;
@@ -1943,6 +1983,53 @@ own) = 260 tokens/s for 8 rows if all 78 layers were this half alone; P1 + P2 of
 **Not done:** the query at 16 rows (the landing, the ops and the kernel take the row tile's size; rung (c)); a score
 centre.
 
+### 21.5 A score centre for the scan (PLAN ONLY, 2026-11-20; nothing built; host figures from the corrected goldens)
+**What is lost today.** The scan packs a score to BFloat16 as it is (the step page's centre word is 0), and the
+merge and the cut rank those 16 bits. On the P3000 golden the cut of the 2,048th score sits at -4.2 to -9.4 with
+the best score 6 to 8 above it, so a BF16 step at the cut is 1/64 to 1/32 and 160 to 340 scores lie within |cut| / 64
+of the cut (row 0 of each layer). Host emulation of the device's two roundings on exact operands (the reference indexer on the golden's
+inputs, full layers 0 / 1 / 5, the 6 decode rows; picks of 2,048 that are not the reference's; `tests/host_centre.py`,
+a host script: torch only, run with HY4_ROPE_PAIRING=interleaved and HY4_GOLDEN_DIR set):
+| emulated | layer 0 | layer 1 | layer 5 |
+|---|---|---|---|
+| the score packed to BF16, not centred (as the device ranks today), exact head terms | 0 to 11 | 4 to 10 | 4 to 21 |
+| the same with every head's relu(q . k) packed to BF16 before the head sum (the scan's arithmetic) | 3 to 10 | 6 to 14 | 7 to 21 |
+| head terms packed, the score minus a centre AT the cut, then packed | 1 to 5 | 2 to 6 | 2 to 5 |
+| head terms packed, the centre = the cut of the step BEFORE (one position earlier) | 1 to 5 | 2 to 7 | 2 to 5 |
+| centred, exact head terms | 0 | 0 | 0 |
+(The board's figures of 21.4 count missing + extra, twice these: 10 to 38 a row.) So a centre removes the final
+pack's share entirely (two thirds of the differing picks here) and leaves the per-head pack's 1 to 7 picks a row;
+the previous step's cut is as good a centre as the step's own. At AgentX lengths more scores crowd the cut and the
+uncentred loss grows with them; the centred one does not (it resolves |score - centre| / 256 around the cut).
+**What exists.** `Scan.set_contexts(contexts, centres)`: word 5 of a user's step page, a BF16 value; the reader
+builds two tiles that subtract it in Float32 before the pack (`cb_centre`); the same centre must reach every chip
+of a user (the merge compares the packed keys across chips). The hub form of the merge ends with every chip
+holding the user's cut key (each chip's hub core decides from all 32 chips' counts, the same on every chip).
+**The feedback, as it would be built** (each step with its own note and rungs; in this order):
+1. Per full layer and user ONE word: centre' = BF16(centre + cut), where cut is the packed score of the last pick
+   (in centred units). The merge's hub core writes it (4 bytes, one DRAM write per user and chip, drained before the
+   merge program ends: the next reader of it is the NEXT step's scan of that layer). All 32 chips compute it from the
+   same counts and the same old word, so they agree without a fabric op; a chip whose merge timed out writes
+   nothing and says so in its flags (the host must then rewrite the word on every chip: a centre that differs
+   between chips breaks the merge's order, the only new failure this adds).
+2. The word's place: the step page is one per user for ALL full layers today (P1 rewrites its multipliers every
+   layer); a centre is per layer. Either a second small tensor [layers x users] the reader reads beside the page
+   (one more 64-byte NoC read per scan core at its start, behind a define in `scan_reader.cpp`; the scan's
+   descriptor of layer L names its row), or a step tensor per layer (then P1's idx kernel and the host's contexts
+   take the layer's tensor: more to keep in step). The first.
+3. The first step of a conversation (and a context still below the top-k, where there is no cut): centre 0, as
+   today; the host zeroes the word when it binds a row to a conversation. A cut that moves by more than the centred
+   BF16 range between two steps is impossible by construction (the pack is relative to |score - centre|; a far
+   score only loses resolution, as every score does today).
+4. Cost (E): one DRAM write of 4 B per user on the hub core (under 1 us, off the critical path of the cut, which
+   follows), one small read per scan core; no fabric bytes, no new wait between chips.
+**What it does not remove:** the per-head pack before the head sum (1 to 7 picks a row above), which is the scan's
+compute kernel (a Float32 head sum would need the relu'd products kept in DEST across the selector matmul: the
+piece's own design question), and the keys' BFP8 storage (not in this emulation: the keys here are the golden's).
+**Measured first, before any build:** the emulation above at an AgentX length with real keys (the corrected
+goldens stop at 3,005 positions; a longer golden or the prefill stack's keys of a long prompt), and the warm merge
+round of section 15 (thresholds around the previous cut) shares the same word: decide both together.
+
 ## 22. The RoPE part of decode-appended rows in a chain: 1.3 to 1.7 % low at layers 1 to 3 is the layer's input (host, 2026-11-20)
 The model piece's question (fused/model/PLAN.md 32): in the chained real path the append's rows have the golden's
 RoPE part at layer 0 (gain 1.0001) and 1.3 to 1.7 % less at layers 1 to 3, at pcc 0.9999, before any cast.
@@ -2023,6 +2110,6 @@ mock regression (its log and the comparison of fused/model's lines are named in 
 **Next, in this order:** (1) rung (c), P1 at 16 rows (19.x; the index query's landing, ops and kernel take the row
 tile's size: `Layout.idx_*`, `attn_idx_rows.hpp` is tested for 16 rows; the idx cores then hold 16 rows: 2 a
 processor, or 8 cores); (2) blocks; (3) the fixed merge order of 19.14 if the lead wants it before (4) the
-interleaved chains (wt-attn2's stamps first, rebased).
+interleaved chains (wt-attn2's stamps first, rebased). (3) is built and measured: 19.14; the scan's centre is planned in 21.5.
 **Open, in view:** the chained full-indexer form at 16 rows does not fit in L1 (19.8); the scan's score centre is
 never fed back (21.4: near-ties of a cut at |score| 6); `AttnLayer.release()` leaves 384 B per layer (19.13).
