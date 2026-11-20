@@ -45,7 +45,7 @@ from models.experimental.hy4_preview.fused.projections import prepare as PP
 from models.experimental.hy4_preview.fused.sparse_mla import layout as SL
 from models.experimental.hy4_preview.fused.sparse_mla.tests import harness as hs
 from models.experimental.hy4_preview.reference import hf_harness
-from models.experimental.hy4_preview.reference.attention import AttentionConfig, rope_cos_sin
+from models.experimental.hy4_preview.reference.attention import AttentionConfig, rope_cos_sin, rope_pairing
 from models.experimental.hy4_preview.reference.ihc import IHCConfig, IHCHead
 from models.experimental.hy4_preview.reference.lm_head import Hy4LMHead, LMHeadConfig
 from models.experimental.hy4_preview.tests.common import hy4_tensors, pcc
@@ -62,11 +62,25 @@ BLOCK = 1 if PROMPT < 512 else 4
 MOE_FIDELITY = os.environ.get("HY4_MOE_FIDELITY", "p02")
 LATENT_SCALE = float(os.environ["HY4_LATENT_SCALE"]) if os.environ.get("HY4_LATENT_SCALE") else None
 JOB = os.environ.get("HY4_CHAIN_TRACE_JOB", "A")  # A: capture and one replay, then stop; B: the replays and the latency
-DUMP = f"/mnt/data/zni/hy4/logs/mk11_chain{'' if LAYERS == 6 else f'_L{LAYERS}'}_P{PROMPT}_{MOE_FIDELITY}{'' if LATENT_SCALE is None else '_scaled'}.pt"
-GOLDEN_STEPS = {31: 32, 33: 32, 1022: 6, 5118: 6}
+# (the dumps of the two RoPE pairings, reference/attention.py rope_pairing, are different models' numbers)
+PAIRING = rope_pairing()
+DUMP = (
+    f"/mnt/data/zni/hy4/logs/mk11_chain{'' if LAYERS == 6 else f'_L{LAYERS}'}_P{PROMPT}_{MOE_FIDELITY}"
+    f"{'' if LATENT_SCALE is None else '_scaled'}{'' if PAIRING == 'half_split' else '_' + PAIRING}.pt"
+)
+GOLDEN_STEPS = {31: 32, 33: 32, 1000: 6, 1022: 6, 5118: 6}
 galaxy = pytest.mark.parametrize(
     "device_params, mesh_device", [(dict(pb.device_params(), trace_region_size=TRACE_REGION), MESH)], indirect=True, ids=["8x4"]
 )
+
+
+def rope_tiles(positions, acfg):
+    """(cos, sin) as Stack.set_rope takes them for the rows' positions. THE one place of this piece's tests that fixes
+    the pairing of the RoPE dimensions: HF's tables (reference/attention.py rope_cos_sin: half-split) through
+    tt/frames.py rope_tables (to the interleaved order the device's rows are stored in). The golden is the other
+    parameter: hf_harness.find_decode_golden under HY4_GOLDEN_DIR."""
+    cos, sin = rope_cos_sin(torch.tensor(list(positions)), acfg)
+    return frames.rope_tables(cos, sin)
 
 
 def gain(ref, dev):
@@ -187,8 +201,7 @@ class Chain:
         for t in old:
             if t is not None:
                 ttnn.deallocate(t)
-        cos, sin = rope_cos_sin(torch.tensor(self.positions), self.acfg)
-        self.st.set_rope(*frames.rope_tables(cos, sin))
+        self.st.set_rope(*rope_tiles(self.positions, self.acfg))
         a = self.st.a
         self.step_inputs = [(self.sel, a.rope)]
         for k in range(1, steps):  # the following steps: every user one position on
@@ -198,8 +211,7 @@ class Chain:
             sel = ttnn.to_device(ttnn.from_host_shards(sh, mesh.shape), mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             first = a.rope
             a.rope = tp.core_buffer(mesh, [A.QUERY_HUB], 2 * A.ROW_TILE)
-            cos, sin = rope_cos_sin(torch.tensor([p + k for p in self.positions]), self.acfg)
-            self.st.set_rope(*frames.rope_tables(cos, sin))
+            self.st.set_rope(*rope_tiles([p + k for p in self.positions], self.acfg))
             self.step_inputs.append((sel, a.rope))
             a.rope = first
         self.rows_per_chip = [len(v) for v in mine.values()]
@@ -261,8 +273,9 @@ def host_logits(head, lm, streams):
         return h.float(), lm(h).float()
 
 
-def run_step_untraced(chain, label, records):
-    """One step, program by program, the host reading between them. Appends one record per (layer, quantity)."""
+def run_step_untraced(chain, label, records, after_program=None):
+    """One step, program by program, the host reading between them. Appends one record per (layer, quantity).
+    after_program(kind, layer): called after each program has finished, before this function's own reads."""
     st, a, mesh = chain.st, chain.st.a, chain.mesh
     programs = st.step_programs(audit=True)
     emb = chain.gold(0, "streams_in")
@@ -272,6 +285,8 @@ def run_step_untraced(chain, label, records):
         ttnn.synchronize_device(mesh)
         kind = name.split("[")[0]
         layer = int(name.split("[")[1][:-1]) if "[" in name else chain.n
+        if after_program is not None:
+            after_program(kind, layer)
         if kind == "p1":
             status = a.status(p1_only=True)
             # (P2's relays take the X3 arrivals: they stay counted here, and must not be reset)
@@ -671,6 +686,14 @@ def test_control():
     scaled = os.environ.get("HY4_CONTROL_SCALED") == "1"
     if scaled:
         variants = {"stored_x1.0430": emb.clone(), "stored_x_per_layer": emb.clone()}
+    # HY4_CONTROL_BFP4=1: the experts rounded to BFP4 as the decode streams hold them (routed experts one BFP4 term,
+    # the shared expert and layer 0's dense FFN two; Weights.moe(rounded=True), the rounding ttnn's own host
+    # conversion), everything else exact: on HF's own rows, and on the stored rows with the 1.0430 scalar
+    bfp4 = os.environ.get("HY4_CONTROL_BFP4") == "1"
+    if bfp4:
+        variants = {"hf_rows_bfp4": emb.clone(), "stored_x1.0430_bfp4": emb.clone()}
+        scaled = False
+    tag = "bfp4 experts" if bfp4 else "scaled"
     LAT = 512
     result = {}
     for layer in range(LAYERS):
@@ -694,25 +717,32 @@ def test_control():
                     lat = steps[b]["stored"][(layer, u)] if name.startswith("stored") else g["cache"][layer]["latent"][: p + 1].float()
                     if name.startswith("stored_x"):
                         lat = lat.clone()
-                        lat[:, :LAT] *= 1.0430 if name == "stored_x1.0430" else c_layer
+                        lat[:, :LAT] *= 1.0430 if name.startswith("stored_x1.0430") else c_layer
                     token = ref.new_token(x[i : i + 1], p)
                     outs.append(ref.absorbed_stages(x[i : i + 1], token, lat)["out"].float())
             f_attn = torch.cat(outs)
             mid = golden_post(cfg, streams, f_attn, post)
             y2, _, post2, _ = golden_pre(cfg, *s_mlp, mid)
             x2 = rms_norm(y2, w.gamma.float(), cfg.norm_eps)
+            rounded = name.endswith("_bfp4")
             if layer == 0:
-                f_mlp, _ = w.ffn(x2)
+                f_mlp, _ = w.ffn(x2, rounded=rounded)
                 ids = None
             else:
                 _, ids, weights = ML.route_golden(x2, w.router_w, w.router_b)
-                f_mlp = w.moe(x2, ids, weights)
+                if rounded:  # the picked experts and the shared one, rounded once per layer, 16 at a time
+                    from concurrent.futures import ThreadPoolExecutor
+
+                    todo = [e for e in sorted(set(ids.flatten().tolist())) + [256] if e not in w._rounded]  # (256: the shared)
+                    with ThreadPoolExecutor(16) as pool:
+                        list(pool.map(w.rounded, todo))
+                f_mlp = w.moe(x2, ids, weights, rounded=rounded)
             variants[name] = golden_post(cfg, mid, f_mlp, post2)
             stage[name] = {"attn_in": x, "attn_out": f_attn, "streams_mid": mid, "mlp_in": x2, "mlp_out": f_mlp, "streams_out": variants[name], "ids": ids}
         del w
         pg = lambda a, b: f"{pcc(a, b):.5f}/{gain(a, b):.4f}"
         upd = lambda s: s - emb
-        if scaled:
+        if scaled or bfp4:
             hf_ids = g["layers"][layer]["router_indices"][J] if layer else None
             same = lambda a, b: sum(set(a[r].tolist()) == set(b[r].tolist()) for r in range(len(rows)))
             text = "; ".join(
@@ -721,7 +751,7 @@ def test_control():
                 + (f", rows with HF's 8 experts {same(hf_ids, st_['ids'])}/{len(rows)}" if layer else "")
                 for name, st_ in stage.items()
             )
-            logger.info(f"HY4_MK11 control scaled P{PROMPT} layer {layer} (vs HF, pcc/gain over {len(rows)} rows; per-layer factor {c_layer:.4f}): {text}")
+            logger.info(f"HY4_MK11 control {tag} P{PROMPT} layer {layer} (vs HF, pcc/gain over {len(rows)} rows; per-layer factor {c_layer:.4f}): {text}")
             continue
         line = []
         for what in ("attn_out", "mlp_out", "streams_out"):
