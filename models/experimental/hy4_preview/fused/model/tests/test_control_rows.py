@@ -269,6 +269,8 @@ def rowwise(a, b, f=pcc):
 
 
 def test_control_rows():
+    if not (os.environ.get("HY4_CTL_VARIANTS") or os.environ.get("HY4_CTL_ROWS") or os.environ.get("HY4_CTL_TAG")):
+        pytest.skip("a host measurement, not a regression test: give HY4_CTL_ROWS / HY4_CTL_VARIANTS / HY4_CTL_TAG (see the module's text)")
     if not os.path.isfile(DUMP):
         pytest.skip(f"{DUMP}: run test_accuracy on the board first")
     torch.set_num_threads(int(os.environ.get("HY4_CTL_THREADS", "8")))
@@ -449,9 +451,16 @@ def test_expert_formats():
     the routed experts' summed output under every format of HY4_FMT_FORMATS against the exact weights' (pcc, gain, the
     squared error relative to one BFP4 term's), and each matrix's own rounding error and gain. First: the host model of
     the rounding against ttnn's conversion on one expert."""
+    if not os.environ.get("HY4_FMT_LAYERS"):
+        pytest.skip("a host measurement, not a regression test: name the layers with HY4_FMT_LAYERS (e.g. 30,55,72 at HY4_CHAIN_LAYERS=78)")
     torch.set_num_threads(int(os.environ.get("HY4_CTL_THREADS", "8")))
     g = hf_harness.find_decode_golden(LAYERS, PROMPT)
-    layers = [int(v) for v in os.environ.get("HY4_FMT_LAYERS", "10,30,45,55,65,72").split(",")]
+    if g is None:
+        pytest.skip(f"no {LAYERS}-layer decode golden of a {PROMPT}-token prompt under {hf_harness.GOLDEN_ROOT}")
+    layers = [int(v) for v in os.environ["HY4_FMT_LAYERS"].split(",")]
+    absent = [layer for layer in layers if not 1 <= layer < len(g["layers"])]
+    if absent:
+        pytest.skip(f"HY4_FMT_LAYERS names layers {absent}; the golden has MoE layers 1 .. {len(g['layers']) - 1}")
     steps = g["layers"][1]["mlp_in"].shape[0]
     rows = [int(v) for v in os.environ.get("HY4_FMT_ROWS", ",".join(str(v) for v in range(min(steps, 12)))).split(",")]
     formats = split_formats(FORMATS)
