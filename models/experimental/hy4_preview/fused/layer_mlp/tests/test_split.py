@@ -323,6 +323,11 @@ def test_crafted(mesh_device, case, split):
         mlp.set_streams(streams)
         mlp.run()
         return
+    # a step whose picks reach every group first (rows r, r + 4 in group r): every chip's output buffer then holds
+    # a partial that is not zero, so an idle chip's zero partial in the case's step is zeros that chip wrote
+    warm = [[64 * (r % 4) + 8 * (r // 4) + j for j in range(8)] for r in range(L.ROWS)]
+    run_step(mlp, mesh_device, crafted_streams(warm, seed=1), post=False)
+    stale = sum(1 for c in mlp.topo.chips if mlp.read_chip(c)["out"].abs().max() > 0)
     run_step(mlp, mesh_device, streams, post=False)
     label = f"crafted {case} {split}"
     root = mlp.read_root()
@@ -354,7 +359,8 @@ def test_crafted(mesh_device, case, split):
     }
     pccs, gains = sorted(s[0] for s in scores.values()), sorted(s[1] for s in scores.values())
     logger.info(
-        f"HY4_TP8 {label}: picks per group {group_counts(picks)}; words at rest; x bit-equal on {x_ok}/32 chips, picks identical on "
+        f"HY4_TP8 {label}: picks per group {group_counts(picks)}; after a step that left a partial that is not zero on {stale}/32 "
+        f"chips: words at rest; x bit-equal on {x_ok}/32 chips, picks identical on "
         f"{picks_ok}/32 and the crafted ones; chips with nothing to do {len(idle)} (their partials not zero on {len(dirty)}); the other "
         f"{len(scores)} chips' partials vs exact arithmetic on their BFP4 share: pcc min {pccs[0]:.5f} median {pccs[len(pccs) // 2]:.5f}, "
         f"gain {gains[0]:.4f} to {gains[-1]:.4f}; F vs the two-stage sum of the partials: {wrong} elements differ; F vs exact arithmetic "
@@ -362,6 +368,8 @@ def test_crafted(mesh_device, case, split):
     )
     if dirty:
         failed.append(f"idle chips with a partial that is not zero: {dirty}")
+    if stale != 32:
+        failed.append(f"the step before left a partial on {stale} chips only")
     if pccs[0] < 0.97 or pcc(ref, f) < 0.97:
         failed.append("a partial or F is off exact arithmetic on the BFP4 weights")
     expect_idle = {"tp32": 0, GROUPED: {"full_g0": 16, "full_g3": 24, "avoid_g2": 8}[case]}[split]
