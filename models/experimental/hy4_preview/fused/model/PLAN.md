@@ -1800,3 +1800,24 @@ the mix: row 0 [0.0054 0.0068 0.0014 0.0171 0.0256], row 1 [0.011 0.0003 0.0005 
 enters in X4 of P2 only (partials merged in arrival order, every intermediate packed to BF16); X5 and the MoE's X6
 are bit-equal to their host models run after run. A fixed pull order in X4 (by partner index) is what determinism
 needs; the effect grows with the picked rows (0.992 on a row here against 0.9997 at 1,027 tokens).
+
+## 43. The remedy's layer range on 32 rows (host, P31 at 78 layers, rows stored x 1.0430; mk11_ctlrows_P31_all, ended 12:10 UTC)
+
+| routed experts | +DRAM GB per chip | +expert bytes per pass | logits pcc (row min) | top-1 of 32 | the rows lost (the golden's margin) |
+|---|---|---|---|---|---|
+| exact weights (mk11_ctl78_P31_scaled) | - | - | 0.991195 (0.96303) | 32 | |
+| one BFP4 term, today (mk11_ctl78_P31_bfp4) | 0 | 0 | 0.974400 (0.81768) | 30 | step 0 (1.658), step 27 (0.346) |
+| the DEVICE | 0 | 0 | 0.972620 (0.81886) | 29 | steps 0, 27, 23 (0.240) |
+| BFP2 residual, layers 54..77 | 2.29 | +17.3 % | 0.980971 (0.87807) | 31 | step 0 |
+| BFP2 residual, layers 42..77 | 3.43 | +26.0 % | 0.984704 (0.94359) | 32 | |
+| BFP2 residual, layers 30..77 | 4.57 | +34.7 % | 0.986221 (0.95540) | 31 | step 23 (0.240) |
+| second BFP4 term, layers 42..77 | 6.17 | +46.8 % | 0.987625 (0.96183) | 32 | |
+Of the 0.0168 of logits pcc the format costs on these 32 rows (0.9912 exact against 0.9744), a BFP2 residual on
+layers 42..77 gives back 0.0103 (61 %) for +26 % of the expert bytes of a pass and 3.4 GB per chip; a second BFP4
+term on the same layers 0.0132 (79 %) for +47 % and 6.2 GB; the BFP2 residual from layer 30 0.0118 (70 %) for
++35 %. The worst row follows the same order (0.818, 0.878, 0.944, 0.955, 0.962). Tokens: 30 -> 31 / 32 / 31 / 32:
+with margins of 0.24 and 0.35 in play a token of 32 is not a measure (the reference itself agrees with itself on
+32 of 32 here at 0.9926); the sizing is by pcc. The remedy, if a GPQA run asks for one: the BFP2 residual on the
+upper half (from layer 42), then widen the range or go to a BFP4 residual; none of it is built (it needs the MoE
+piece's stream to carry a second term for some layers: 0.556 of a term's bytes behind each expert's stream, a
+LoFi multiply of a sign-and-one-bit mantissa, and the layer's flag).
