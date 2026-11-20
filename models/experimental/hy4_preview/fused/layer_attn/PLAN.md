@@ -917,6 +917,26 @@ append then stays "truncate" (a "nearest" row would be 4.3 % over-corrected), an
 matters at the 0.25 % level (the cut costs 4.12 % from a BF16 input, 4.37 % from a Float32 one; the append's input
 is BF16). The default of `append=` is decided by that control's result; both modes are measured below.
 
+Built and measured (2026-11-20): `AttnLayer(latent_scale=1.0430)`, default None; `set_weights` folds it into w_k
+and w_v (`AttnLayer.scaled(lw)`), the append stays "truncate" (asserted). The 78-layer control in the model piece
+found ONE global scalar enough (logits pcc against HF 0.98927 -> 0.99304; HF's own rows 0.99344).
+- Host emulation, layers 0 to 5 (log mk8a_scalar_host): ctx against the unquantised rows, gain 0.9584 / 0.9561 /
+  0.9587 / 0.9524 / 0.9470 / 0.9548 with the stored rows -> 0.9994 / 1.0002 / 0.9999 / 0.9999 / 1.0001 / 1.0003 with
+  the scalar on their FP8 part, pcc equal or better (layer 4: 0.99967 -> 0.99989).
+- 32 chips, the same job without and with it (tests/test_layer.py test_latent_scale, log mk8a_latent_scale), F
+  against HF's attn_out:
+| layer | 0 | 1 | 2 | 3 | 4 | 5 |
+|---|---|---|---|---|---|---|
+| gain without | 0.9547 | 0.9540 | 0.9530 | 0.9531 | 0.9471 | 0.9514 |
+| gain with 1.0430 | 0.9957 | 0.9963 | 0.9935 | 0.9960 | 0.9981 | 0.9974 |
+| pcc without | 0.999924 | 0.999389 | 0.999852 | 0.999278 | 0.999214 | 0.998802 |
+| pcc with | 0.999926 | 0.999392 | 0.999859 | 0.999369 | 0.999429 | 0.998792 |
+  What is left of the gain (-0.2 to -0.65 %) is the merge chain's (section 13: -0.57 % over 11 merges).
+- The scaled weights' own storage: the streams hold stored(c w) (BFP8); against c w its gain is 0.99985 to 0.99988
+  with rel rms 7.1e-3 to 7.4e-3, the same rounding as stored(w) against w (7.4e-3 to 7.8e-3), and stored(c w) /
+  stored(w) = 1.04279 to 1.04287 on chip 0's shares of the six layers: the storage takes 0.015 % of the 4.3 %. The
+  units' fidelity setting acts on stored(c w) exactly as on stored(w).
+
 ## 18. The frame-table switch of the row reader and of the key reader (fused/kv_store/PATCH.md; mock and host, 2026-11-20)
 The patch's kernel changes are in, each behind a define that is OFF by default (the old lines stay, textually
 unchanged and exactly once, so fused/kv_store's own patch test still applies to the files):
@@ -930,12 +950,12 @@ unchanged and exactly once, so fused/kv_store's own patch test still applies to 
 - `sm_append.cpp` is not patched: the layer's own append (section 17) resolves its address through `locate`.
 Tests: the environment switches HY4_SM_FRAMES=1 / HY4_SCAN_FRAMES=1 turn the frames on in every existing test of the
 two pieces and of the layer (mock: both off and both on compile, logs mk8a_frames_mock_*, mk8a_sframes_mock_*);
+board (logs mk8a_frames_*, 2026-11-20): with the switch on, sparse_mla's one-chip cases (17, read_rows bit-exact against
+the host decode), the scan's one-chip cases (17, its own exact checks), the layer's P2 solo / pair_col / 32 chips
+and the chained full-indexer rung on 32 chips (exact ids) all pass; the switches stay off by default;
 host: `sparse_mla/tests/test_layout_host.py::test_frame_identity_addresses`, the slot arithmetic and `locate` with
 identity tables give the same (bank, offset) for every row sampled of five store shapes. The patched kernels as
-copies ran on one chip in the kv_store piece (bit-equal outputs, PATCH.md section 4). Board proof of the switch
-inside these pieces' own programs: the existing one-chip tests of both pieces with the switch on, bit-equal to the
-runs with it off, then the layer's P2 ladder and the chained full-indexer rung; pending, after the append's rungs.
-
+copies ran on one chip in the kv_store piece (bit-equal outputs, PATCH.md section 4). 
 ## 19. Rows per pass and blocks (PLAN ONLY, 2026-11-20; nothing below is built; for the lead to read before any code)
 Why: speculative decoding with the checkpoint's own MTP layer verifies 1 + k rows of ONE conversation per pass, and
 it buys nothing while a pass holds 8 rows (/mnt/data/zni/hy4/kernel/AGGRESSIVE.md section 0). R = rows per pass.
