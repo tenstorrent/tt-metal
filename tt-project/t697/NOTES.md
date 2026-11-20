@@ -24,6 +24,56 @@ Times are PST. Measurements and notes only; no code lands (`no_push`).
   analysis (per-stage times from `gen_*.json`, `ops.csv` grouped by the op-id ranges in `gen_seed0.json`, names from
   the Tracy capture of the names job with `tracy-csvexport -m`), candidates, reply to sulphur note 8cc1199f21149232.
 
+## Hand-off 20:25 PST 11-19 (run 2715 ended on budget; a continuation picks up here)
+
+- Running: `chain697` (detached; exit code will be in `tt-project/state/runs/2715/chain697.rc` and
+  `t697/chain697.done`). Launched 20:23 PST. smoke = blx06 broker job 647, queued behind sulphur's yield_guard jobs
+  642-646. Later job ids appear in `t697/chain697.state`, `chain697.log` and `chain697.results`.
+  Never stop or cancel it. If it died (reboot), relaunch the same command: it adopts recorded jobs.
+  `ttp detach chain697 --idle-ok "waits on the blx06 broker" -- bash /home/smarton/fasth3/tt-metal/tt-project/t697/chain697.sh`
+- Pre-checks at 20:22 PST: `ttp occupancy blx06 --step test` rc 0, `fasth3-box-health blx06` rc 0 (broker up, device
+  not held), lock `blx06-device` free, lint rc 0 (one warning: caches cold, the cold job fills them), driver collects
+  on blx06 (2 tests), 32 chips in /dev/tenstorrent. Change ledger entry #5507 on blx06 (staged files).
+- `device-lint.sh` does not carry `LINT_CAP` to a remote host (it refused `--timeout 1400` on g14blx06);
+  `blx06-submit.sh` runs the same `lint.sh --device` over ssh with `LINT_CAP=1400`. Upstream follow-up filed in the
+  hand-off.
+- Cells done: serving-config, build. Staging and job submission done. Cells left, in order:
+  1. skill-report: as soon as `t697/smoke.done` exists, read `/home/smarton/fasth3/data/t697/out_smoke/smoke_summary.txt`
+     and the tails of `smoke_plain.log`, `smoke_csv.log`, `smoke_tracy.log` there; check the job got the 4x8 mesh (if the
+     mesh open was refused, `ttp note --to sulphur "... [authored by AI]"`); write the report (list below plus the
+     device results) and send it at once: `ttp notify --severity normal "<report>"` and
+     `ttp note --to ttproject "<report> [authored by AI]"`; same text in result.json.
+  2. baseline-e2e: `out_base/gen_seed{0,1,2}.json` (and `out_base2`): wall, sections (encoder, denoising, vae, audio),
+     per-step times, `other_s`; compare with the served table below; broker job ids from `chain697.results`.
+  3. profile: `out_prof/gen_seed0.json` against `out_base/gen_seed0.json` (overhead; same box, same hour);
+     `out_prof/ops.csv` grouped by the op-id ranges in `gen_seed0.json` (sections and steps); names from the names job:
+     on blx06 (CPU only, over ssh, not a device job) `<tree>/build/tools/profiler/bin/tracy-csvexport -m -s ";"
+     /home/smarton/fasth3/data/t697/out_names/names.tracy` and `-u -t TT_` for host time per op; join on the op id
+     (check whether GLOBAL CALL COUNT is the base program id or the per-device encoded one: `EncodePerDeviceProgramID`).
+     Top 15 ops by total device time; per-step device-busy against step wall (host and dispatch gap).
+  4. candidates: 3-8, ranked by steady per-clip time, ponytail lens; base8k against base and base2 is the fabric
+     packet A/B (config only, sulphur's mesh open); earlier ledger in this file's hand-off summary and
+     `tt-project/t412/PLAN.md`, `t407/PLAN.md`. Send them to sulphur: `ttp note --reply 8cc1199f21149232 "... [authored by AI]"`.
+  5. `ttp obligation progress o80` every 2 h, `ttp obligation receipt o80` when the deliverable is checked.
+
+## Skill report so far (before any device run)
+
+- `ls` detection command in SKILL.md ("Which one this checkout has"): worked as written at e0812fb0b0d.
+- "A Tracy-enabled build": the skill gives no build command. `./build_metal.sh --enable-ccache` is Tracy-enabled by
+  default here (`ENABLE_TRACY:BOOL=ON` in CMakeCache.txt).
+- `./build/tools/profiler/bin/tracy-capture -o run.tracy` (capture.md): the binary is at that path in this build;
+  the smoke job runs it with `-f -p <port>` and `TRACY_PORT=<port>` in the app (needed headless; not in the skill).
+- Missing or wrong in the skill (to confirm against the smoke job):
+  the streaming CSVs carry no op names and the skill does not say how to map GLOBAL CALL COUNT to an op
+  (`TTNN_OP_PROFILER=1` + a Tracy capture + `tracy-csvexport -m`; `python -m tracy` has no streaming mode and sets
+  `TT_METAL_DEVICE_PROFILER` itself, which is a TT_FATAL beside the streaming switch); no column description for the
+  streaming ops and zone CSVs; CSVs are written at capture end or process exit (not stated); `_SYNC_EVENTS` and
+  `_SYNC_CHECK` not listed; no word that profiled kernels recompile (cold first run; use a separate kernel cache);
+  the eth-core requirement's failure mode (TT_FATAL at bring-up) not stated; no warning about zone CSV volume on a
+  multi-chip model; STREAMING_PROFILER.md is only a Tracy GUI primer, usage is in STREAMING_PROFILER_DETAILED.md §1;
+  examples use `./your_program`; `references/op-report.md` and `references/csv-format.md` were not in the copy under
+  test (`t697/skill/`); no headless recipe for `_TRACY=1`.
+
 ## Jobs (what each measures)
 
 | Job | Profiler | What |
