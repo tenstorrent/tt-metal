@@ -228,3 +228,40 @@ Next steps (continuation):
    the 4 host-dispatched denoise steps (9.0 s, 1193 ops each, not traced on 4x8); step-1 extra 0.2-0.4 s;
    VAE readback_join 0.48 s. Then send the ranked list to sulphur (`ttp note --reply 8cc1199f21149232`).
 5. Skill report: part 2 sent in run 2723 (below); add job 702's result.
+
+---
+## Run 2725 (00:10-00:25 PST 11-20, light wake): job 702 (prof2) result
+
+Facts only; the analysis is the continuation's (see "Next steps" in the Run 2723 section, steps 2-5; step 1 is answered here).
+
+- blx06 job 702 = `run697.sh prof2` (profiler on, `T697_WARM=1 T697_SEEDS=0`, JIT cache `jit_prof`): broker status
+  completed, exit 0, runtime 588.7 s, queue wait 1556.6 s. Submitted 23:32:32 PST 11-19, ran 23:58:29-00:08:16 PST,
+  finished 00:08:17 PST 11-20. Chips before 32, after 32; 160 W before and after. Post-job health gate: host-pci 32/32,
+  ARC heartbeat healthy on all 32, "device healthy; no reset needed". Same boot as 681/689/694 (22:34:58 PST 11-19,
+  32 x 1 GiB hugepages: `/sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages` = 32).
+- The process exited by itself after PASSED. pytest: "1 passed, 2 warnings in 567.04s"; durations: teardown 473.99 s,
+  call 82.00 s, setup 11.01 s. Script: "job prof2 rc=0 after 588 s".
+- Clips (profiler on): `warm0` wall 36.43 s (encoder 3.52, denoising 12.73, vae 11.73, audio 8.37; steps 5.96 2.24 2.25
+  2.24; 24243 ops); `seed0` wall 11.19 s (encoder 0.25, denoising 9.40, vae 1.37, audio 0.09; steps 2.62 2.25 2.25 2.25;
+  12576 ops). Program cache misses 0, JIT cache 1331/1331 hits. Load 31.5 s.
+- Teardown timeline (PST): PASSED 00:00:08; 00:00:09.6 the clock solver's lines ("link sync precision over 128 of 128
+  links: round scatter 0.867 ns", "parallel link agreement over 64 link pairs: rms 0.908 ns, worst 3.497 ns (chip 12 -
+  chip 20)"); no output until 00:07:49.3 `warning | [streaming profiler] consumer "ops-csv" missed 28056912768 bytes of
+  frames (service.cpp:367)`; 00:08:02.5 `[streaming profiler] capture: 380414243 frames, 62988.0 MB from 32 device(s);
+  FIFO high-water marks 0%`; devices closed 00:08:07-10.
+- `ops.csv`: 97,161,968 bytes, 943,232 rows plus header, sha256 3a1ca40065acc830..., at
+  `/home/smarton/fasth3/data/t697/out_prof2/ops.csv` on blx04 and g14blx06. 32 devices, 29,151-29,805 rows per device,
+  GLOBAL CALL COUNT 1-36819 (= 24243 + 12576, both clips), 27,468-28,134 distinct call counts per device. Not yet
+  checked: which call counts are missing and whether the 28 GB of missed frames explains them. Check that before
+  using per-op device time.
+- Watch lines (17, every 30 s after PASSED): ops.csv 0 bytes from +0 s through +450 s, 97,161,968 bytes at +480 s: the
+  file is written in one go at the end. The watch followed the wrong pid (1293917, a bash wrapper: rss 1992 kB,
+  "1 bash S 0"), so there is no thread data from this job. `run697.sh` `watch()` line 59 takes the first child of the
+  `tee` pipeline's subshell; a later profile job must take the python pid (`pgrep -P` down the tree by its own pid,
+  never by name).
+- Broker log copy (the raw file under /var/log/tt-device-broker is not readable by us): `out_prof2/broker_job702.log`
+  (474 lines, from `tt-device-mcp logs 702 -n 100000`). `say` lines and the watch go to the broker stdout, not `prof2.log`.
+- Jobs 683 and 695 (same config, no watch) were ended by the broker as hung about 5 min after PASSED with a 0-byte
+  ops.csv; job 702's teardown took 474 s before the CSV appeared.
+- Sent: reply to ttproject note eab6e1d5ce3ca666 with these facts. Not done here: profile analysis, candidates, the
+  skill-report addition (continuation task).
