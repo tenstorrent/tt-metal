@@ -142,7 +142,7 @@ the calculator, no call failed, and no step was computed inline). The model writ
 
 [`grpo_calc_gsm8k_qwen3_1p7b_remote_sync.yaml`](../../../configs/training_configs/grpo_calc_gsm8k_qwen3_1p7b_remote_sync.yaml):
 8 prompts x 8 rollouts per optimizer step, 300 steps, lr 1e-6, 1,024 tokens for all turns and tool responses,
-up to 16 turns. Rank 0 trains on 2 chips (DDP), rank 1 generates on 2 chips (`split_2_2`):
+up to 16 turns. Rank 0 trains on 1 chip, rank 1 generates on 1 chip (`split_1_1`):
 
 ```bash
 ./tt-train/sources/examples/grpo/run_remote_rollout.sh --example calc_gsm8k
