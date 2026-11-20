@@ -127,7 +127,7 @@ python3 eval_gsm8k.py --models Qwen/Qwen3-0.6B-Base=base ichovpanTT/qwen3-0.6b-b
 HuggingFace format first, then pass the output directory to `--models`:
 
 ```bash
-python3 convert_ttml_ckpt_to_hf.py <run dir>/checkpoints/grpo_step_100 <out dir>
+python3 ../convert_ttml_ckpt_to_hf.py <run dir>/checkpoints/grpo_step_100 <out dir>
 ```
 
 ---
