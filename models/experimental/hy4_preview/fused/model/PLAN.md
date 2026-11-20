@@ -854,6 +854,52 @@ them): the fused step's own trace is one thing less in the first run.
 The note to the lead before it runs: no new fabric path; the prefill replay is the stack's own; the one new thing
 is a replayed program writing L1 the allocator has given to someone else, which is the question.
 
+RUN (2026-11-20 04:24 to 04:31 UTC, mk11_coexist_L6b, passed, 394 s; health pairs mk11_health_16a/b before, 17a/b
+after; mk11_coexist_L6 before it ended on the host at the first cache read, a single chip's fp8 tensor cannot be
+read, with nothing of ours on the board yet). 6 layers, P1022, 8 rows, the prefill model NOT released:
+| phase | s | DRAM per chip GB | L1 tensors per core B | largest free L1 block B |
+|---|---|---|---|---|
+| prefill stack built in trace mode, warmed | 24.6 | 1.727 | 5,760 | 1,421,760 |
+| ballast of 3 GB per chip | 0.0 | 4.948 | 5,760 | 1,421,760 |
+| prefill trace captured (19 segments, 9,928,704 B) | 1.4 | 4.942 | 5,760 | 1,421,760 |
+| 1027 tokens into 8 slots by replay (25 ms a pass; 31 ms with its input) | 0.2 | 4.942 | 5,760 | 1,421,760 |
+| 13 plugs (8.7 ms), ballast freed, fused L1 state | 0.2 | 30.689 | 418,048 | 1,009,472 |
+| fused weights and step tensors (953 MB per chip, 41 of 41 DRAM buffers inside the range; check and release of the plugs 125 ms) | 22.7 | 2.721 | 418,624 | 1,008,896 |
+| step A, untraced | 18.5 | 2.721 | 418,624 | 1,008,896 |
+| one prefill pass by replay with our tensors allocated | 0.1 | 2.721 | 418,624 | 1,008,896 |
+| Stack.reset() 21.1 ms; the host's write-back of 26 tensors 1,135 ms | | | | |
+| step B, untraced | 6.4 | 2.721 | 418,624 | 1,008,896 |
+Answers:
+(i) The replay with 412,864 B per core of L1 tensors of ours allocated inside the stack's buffer region did NOT
+    throw: the enqueue-time clash check does not see a replay, and the small programs the pass enqueues around it
+    (its input and its metadata record) pass the check.
+(ii) What the replay wrote of ours: 26 of the 27 L1 tensors, on all 32 chips (all but the RoPE tiles on the query
+    hub): the arena on all 120 cores over all its 307,200 bytes (390.8 M bytes changed), the attention's words on 22
+    cores (x 0..10, y 0..1), both transports' words (the MLP's on 110 cores), the three go-word tensors, all four
+    MoE sync-word tensors on 110 cores, the MoE hub's status / meta / scores / picks / candidates / bias buffers,
+    the site's coefficient and statistics pages and the four row buffers (y, x, F, streams) on the 16 site cores,
+    the canary's counters. So the prefill pass uses L1 over our whole range on every worker core, not only its
+    indexer's region on (0..10, 0..3). In DRAM: 0 of our 41 tensors changed (weights on three chips each, the rest
+    on all 32): the reserve by address holds. The prefill stack's two caches after the pass against before it:
+    bit-equal on all 32 chips in all 8 user slots, the replayed slot included (and the same pass twice before
+    anything of ours existed: bit-equal): our tensors lying in its region do not disturb it.
+(iii) After Stack.reset() alone 26 tensors still differ from their contents after step A (the data buffers, and
+    in the words a few counters reset puts to zero); after the host wrote step A's contents back into all of them
+    (re-read: no difference) step B gives step A's result: last streams pcc 0.999984 between the two, logits vs HF
+    0.996697 (A) and 0.996689 (B), 8 of 8 tokens both, every status empty, canary found 0 in 84 + 84 checks.
+    So a restore IS enough, and the prefill pass and the fused step can share the process with both models built.
+What a restore must write, read by ROLE from that list (an upper bound was written in this run; the cut below is
+not yet verified by a run of its own):
+- to zero: the attention's words (128 B on every core), both transports' words (64 B), the three go-word tensors
+  (64 B on their rectangles), the three projection groups' status words in the arena (on their hubs), both MoE
+  status buffers (1,344 B on the hub), the canary's counters (256 B on (6,9));
+- to store: the four MoE sync-word tensors (64 B on 110 cores: the core's constants, hand-over half zero), the 6
+  global semaphores' initial values;
+- nothing: the arena's data ranges, the site's pages and row buffers, the hub's x / output / meta / scores / picks /
+  candidates / bias: each is written by the step before it is read (the streams by the step's ends or the host).
+  Stack.reset() from the host does the first two groups but the status words and the canary, in 21 ms; restore.cpp
+  would do all of it in one launch.
+
 ## 27. The ends: where the 2.96 ms go, and what MiMo does (reading only; no breakdown measured yet)
 Our ends at 78 layers cost 2.96 ms of 44.0 (1.81 ms beside 6 layers). Known parts (PERF.md, traced): embedding
 0.110, head readout 0.284, LM head 0.174, greedy 0.645 ms; the rest is this piece's conversions (the two

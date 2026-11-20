@@ -46,16 +46,17 @@ from models.experimental.hy4_preview.tt import prefill_bridge as pb
 from models.experimental.hy4_preview.tt.kv_layout import BlockCyclicLayout
 
 RESERVE = int(float(os.environ.get("HY4_COEXIST_RESERVE_GB", "3")) * (1 << 30))
-PER_STEP = ("streams", ".f", ".y", ".xn", "rope", "sel", "canary")  # rewritten or only counted: named in the report
 
 
-def storage(mesh, kv_caches):
-    """Both caches of the prefill stack as bytes, [32 chips, ...] each."""
+def storage(mesh, bridge):
+    """Both caches of the prefill stack as bytes, [32 chips, ...] each, user slot major (the stack's own reader: a
+    single chip's fp8 tensor cannot be read)."""
     ttnn.synchronize_device(mesh)
     out = {}
-    for name, t in (("kvpe", kv_caches.kvpe.storage), ("index", kv_caches.index)):
+    for name, t in (("kvpe", bridge.kv_caches.kvpe.storage), ("index", bridge.kv_caches.index)):
         if t is not None:
-            out[name] = torch.stack([RS.chip_bytes(t, c)[1] for c in range(TC.CHIPS)])
+            slabs = bridge.read_slabs(t).contiguous()
+            out[name] = slabs.view(torch.uint8).reshape(slabs.shape[0], -1)
     return out
 
 
@@ -123,12 +124,12 @@ def test_coexist(mesh_device, monkeypatch):
             for user in range(TR.USERS):
                 prefill(user, 0, len(tokens), tokens)
             mark(f"d prefill of {len(tokens)} tokens into {TR.USERS} slots by replay", t0)
-            first = storage(mesh, caches)
+            first = storage(mesh, bridge)
             t0 = time.perf_counter()
             prefill(1, 0, len(tokens), tokens)
             ttnn.synchronize_device(mesh)
             pass_ms = (time.perf_counter() - t0) * 1e3
-            base = storage(mesh, caches)
+            base = storage(mesh, bridge)
             again = {k: slot_differences({k: first[k]}, {k: base[k]}, 1)[k] for k in first}
             logger.info(
                 f"HY4_MK11 coexist d: slot 1's pass repeated before anything of ours exists ({pass_ms:.0f} ms with its "
@@ -141,21 +142,30 @@ def test_coexist(mesh_device, monkeypatch):
         t0 = time.perf_counter()
         before = RS.buffers(mesh, "DRAM")
         l1_before = RS.buffers(mesh, "L1")
+        t_plug = time.perf_counter()
         reserve.plug()
         reserve.open()
+        t_plug = time.perf_counter() - t_plug
         chain = TC.Chain(mesh, load=False)
         st = chain.st
         mark("e1 fused L1 state", t0)
         t0 = time.perf_counter()
         chain.load_layers()
         kv = TR.prepare_step(chain, mesh, kv, N, steps, layout)
+        t_close = time.perf_counter()
         used, outside = reserve.close(before)
+        t_close = time.perf_counter() - t_close
+        logger.info(
+            f"HY4_MK11 coexist e: wall time of the plug allocations and the ballast's release {t_plug * 1e3:.1f} ms, of the "
+            f"address check and the plugs' release {t_close * 1e3:.1f} ms"
+        )
         mark(f"e2 fused decode weights and the step's tensors ({used * banks >> 20} MB per chip of the reserve)", t0)
         assert not outside, f"DRAM tensors of ours outside the reserved range: {outside}"
         tensors = RS.device_tensors(chain, "chain")
         ours_l1 = {p: t for p, t in tensors.items() if RS.kind_of(t) == "L1"}
-        ours_dram = {p: t for p, t in tensors.items() if RS.kind_of(t) == "DRAM" and t is not kv}
-        found = {int(ttnn.get_device_tensors(t)[0].buffer_address()) for t in ours_l1.values()}
+        address = lambda t: int(ttnn.get_device_tensors(t)[0].buffer_address())
+        ours_dram = {p: t for p, t in tensors.items() if RS.kind_of(t) == "DRAM" and address(t) != address(kv)}
+        found = {address(t) for t in ours_l1.values()}
         unwalked = {k: v for k, v in RS.buffers(mesh, "L1").items() if k not in l1_before and k[1] not in found}
         logger.info(
             f"HY4_MK11 coexist e: {len(ours_l1)} L1 tensors and {len(ours_dram)} DRAM tensors of ours; L1 buffers of ours that "
@@ -163,8 +173,17 @@ def test_coexist(mesh_device, monkeypatch):
         )
         if is_mock():
             Stack.launch(st.step_programs(audit=True))
-            snap = RS.snapshot(mesh, dict(list(ours_l1.items())[:3]))
+            some = dict(list(ours_l1.items())[:27:3])
+            snap = RS.snapshot(mesh, some)
             assert not RS.differences(tensors, snap, snap)
+            other = {p: {"chips": v["chips"], "sha": list(v["sha"]), "raw": [r.clone() for r in v["raw"]]} for p, v in snap.items()}
+            for v in other.values():  # (the comparison and the write-back, on made-up changes)
+                v["raw"][5][v["raw"][5].numel() // 2 + 7] += 1
+                v["sha"][5] = "changed"
+            diff = RS.differences(tensors, snap, other)
+            assert len(diff) == len(some) and all(d["bytes"] == 1 for d in diff.values()), diff
+            logger.info(f"HY4_MK11 coexist mock: {RS.describe(diff)}")
+            RS.write_back(mesh, tensors, snap, list(diff))
             return
         label = f"coexist, {n} layers, P{TC.PROMPT} [{TC.MOE_FIDELITY}], rows by the prefill stack's replay"
         head, lm = TC.head_reference()
@@ -187,7 +206,7 @@ def test_coexist(mesh_device, monkeypatch):
         def read_all():
             l1 = RS.snapshot(mesh, ours_l1)
             dram = RS.snapshot(mesh, ours_dram, keep=False, max_elements=64_000_000)
-            return l1, dram, storage(mesh, caches)
+            return l1, dram, storage(mesh, bridge)
 
         t0 = time.perf_counter()
         l1_f, dram_f, caches_f = read_all()
@@ -231,21 +250,28 @@ def test_coexist(mesh_device, monkeypatch):
         # i. the restore from the host and step B
         t0 = time.perf_counter()
         st.reset()
+        t_reset = time.perf_counter() - t0
         l1_r = RS.snapshot(mesh, ours_l1)
         d_reset = RS.differences(tensors, l1_f, l1_r)
         logger.info(
             f"HY4_MK11 coexist i: after Stack.reset(), L1 tensors that still differ from their contents after step A: "
-            f"{len(d_reset)} (reset restored {sorted(set(d_l1) - set(d_reset))})"
+            f"{len(d_reset)}; changed by the replay and restored by the reset: {sorted(set(d_l1) - set(d_reset))}; not changed by "
+            f"the replay but by the reset itself (not at zero after a step): {sorted(set(d_reset) - set(d_l1))}"
         )
         for line in RS.describe(d_reset):
             logger.info(f"HY4_MK11 coexist i still differs: {line}")
+        t_write = time.perf_counter()
         RS.write_back(mesh, tensors, l1_f, list(d_reset))
+        t_write = time.perf_counter() - t_write
+        logger.info(
+            f"HY4_MK11 coexist i: wall time of Stack.reset() {t_reset * 1e3:.1f} ms, of the host's write-back of "
+            f"{len(d_reset)} tensors {t_write * 1e3:.1f} ms (through the host, all chips; a program of ours would replace both)"
+        )
         # (Stack.reset() also zeroes words that were not at zero after step A on purpose: counters; they are back now)
         l1_w = RS.snapshot(mesh, ours_l1)
         left = RS.differences(tensors, l1_f, l1_w)
         mark("i Stack.reset() and the host's write-back", t0)
         assert not left, f"the write-back left differences: {RS.describe(left)}"
-        st.reset()
         out_b, res_b = step("B")
         key = (n - 1, "streams_out")
         logger.info(
@@ -255,6 +281,8 @@ def test_coexist(mesh_device, monkeypatch):
         )
         logger.info(f"HY4_MK11 coexist phases (s, DRAM GB per chip, L1 tensors B, largest free L1 block B): {marks}")
         assert not st.status()
+        for kind, v in st.canary_summary().items():
+            assert v["found"] == 0 and v["timeouts"] == 0, f"canary {kind}: {v}"
         assert not d_dram, f"the replay changed DRAM tensors of ours: {list(d_dram)}"
         assert abs(res_a["logits"] - res_b["logits"]) < 2e-3 and res_b["tokens"] >= res_a["tokens"] - 1, (res_a, res_b)
     finally:

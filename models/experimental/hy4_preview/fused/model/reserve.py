@@ -105,6 +105,7 @@ class DramReserve:
         plug must lie in the ballast's range. Returns (bytes per bank used of the range, buffers outside it)."""
         plug_addresses = {int(p.buffer_address()) for p in self.plugs}
         now = buffers(self.mesh, "DRAM")
+        before = {k: v for k, v in before.items() if k[1] != self.address}  # (the ballast's own entry)
         new = {k: v for k, v in now.items() if k not in before and k[1] not in plug_addresses}
         lo, hi = self.address, self.address + self.size
         outside = {k: v for k, v in new.items() if not (lo <= k[1] and k[1] + v <= hi)}
@@ -261,6 +262,8 @@ def write_back(mesh, tensors: dict, snap: dict, paths):
         shards = []
         for raw in s["raw"]:
             value = raw.clone().view(like.dtype).reshape(like.shape)
+            if value.dtype == torch.bfloat16:
+                value = value.float()
             shards.append(ttnn.from_torch(value, dtype=t.dtype, layout=t.layout))
         ttnn.copy_host_to_device_tensor(ttnn.from_host_shards(shards, mesh.shape), t)
     ttnn.synchronize_device(mesh)
