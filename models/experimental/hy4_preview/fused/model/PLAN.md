@@ -2351,6 +2351,13 @@ ALL live (an idle row has never run: section 41), one row a conversation.
 
 Nothing of this piece is running, on the board or on the host. Last board job mk11_mix_L78 (passed), health pairs 75
 to 81 clean; the next pair is 82. No timeout in this stretch.
+IN DEV: the commit that carries this section, on top of ef12abf6ab0, after the mock regression of fused/model from
+the worktree (mk11_cxf_regress_mock3: 42 passed, 2 skipped; dev had not moved, so nothing was merged): the five
+files below. Its mock lines differ from dev's before it in tests/test_coexist.py::test_coexist_trace (the default
+form is "fused"), tests/test_pool.py and one added line of test_ends_fused.py::test_step (the rows and the goldens'
+own union): a regression that compares this piece's logged lines takes mk11_cxf_regress_mock3 as the baseline.
+ONLY IN THE WORKTREE: nothing. /mnt/data/zni/hy4/kernel/wt-model, branch hy4-kernel/model-coexist, holds the same
+files with the step-by-step history (the branch hy4-kernel/model-ends of section 49 is fully in dev).
 DONE since section 49, in the lead's order: item 1, the coexistence form on the fused ends (section 50: one round,
 five rounds, the pool mix in both stages; bit-equality in place of every "against the run before" tolerance); item
 2, the mixed-golden step at 78 layers (section 51).
