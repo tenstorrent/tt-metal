@@ -66,12 +66,16 @@ inline bool wait_pages(uint32_t cb, uint32_t pages) {
     return false;
 }
 
-// Deliver the partial of user `user` from every landing core whose bit of this core's word `w` appears, until all
-// bits of `mask` have: `address` is the landing on those cores.
-inline void pull_stage(uint32_t w, uint32_t mask, uint32_t address, uint32_t user, uint32_t code) {
+// Deliver EXACTLY `count` partials to the merge kernel, in every outcome: the partial of user `user` from every
+// landing core whose bit of this core's word `w` appears (`address` is the landing on those cores), until all bits
+// of `mask` have; if the bounded wait runs out, what is missing is delivered as the buffer holds it. The merge
+// kernel waits for count * PART_TILES tiles of cb_in in this stage and must get them whatever happens (a compute
+// kernel left waiting cannot be recovered without a board reset: RULES.md, fourth batch).
+inline void pull_stage(uint32_t w, uint32_t mask, uint32_t address, uint32_t user, uint32_t code, uint32_t count) {
     uint32_t remaining = mask;
+    uint32_t pushed = 0;
     uint32_t polls = 0;
-    while (remaining != 0) {
+    while (remaining != 0 && pushed < count) {
         invalidate_l1_cache();
         const uint32_t seen = hy4a::word(w)[0] & remaining;
         if (seen != 0) {
@@ -84,18 +88,18 @@ inline void pull_stage(uint32_t w, uint32_t mask, uint32_t address, uint32_t use
             noc_async_read_barrier();
             cb_push_back(cb_in, PART_TILES);
             remaining &= ~(1u << r);
+            ++pushed;
             polls = 0;
         } else if (++polls >= HY4L_WAIT_LIMIT) {
             hy4a::fail(code, remaining);
-            while (remaining != 0) {  // what is missing, as the buffer holds it: the merge kernel must end
-                cb_reserve_back(cb_in, PART_TILES);
-                cb_push_back(cb_in, PART_TILES);
-                remaining &= remaining - 1;
-            }
-            return;
+            break;
         }
     }
-    if (mask != 0) {
+    for (; pushed < count; ++pushed) {
+        cb_reserve_back(cb_in, PART_TILES);
+        cb_push_back(cb_in, PART_TILES);
+    }
+    if (remaining == 0 && mask != 0) {
         hy4a::take_word(w, mask);
     }
 }
@@ -135,7 +139,7 @@ void kernel_main() {
     hy4l::stamp(1);
 
     if constexpr (n_col > 0) {
-        pull_stage(hy4a::A_COLMASK, col_mask, col_landing, user, hy4a::ST_COL);
+        pull_stage(hy4a::A_COLMASK, col_mask, col_landing, user, hy4a::ST_COL, n_col);
     }
     hy4l::stamp(2);
 
@@ -151,7 +155,7 @@ void kernel_main() {
         noc_async_write_barrier();
         noc_semaphore_inc(core_addr(sender, hy4a::word_addr(hy4a::C_ROW)), 1);
         noc_async_atomic_barrier();
-        pull_stage(hy4a::A_ROWMASK, row_mask, row_landing, user, hy4a::ST_ROW);
+        pull_stage(hy4a::A_ROWMASK, row_mask, row_landing, user, hy4a::ST_ROW, n_row);
     }
     hy4l::stamp(3);
 

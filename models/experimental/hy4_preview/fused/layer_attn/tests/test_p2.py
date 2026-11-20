@@ -271,7 +271,7 @@ def test_mock(mesh_device):
     a.run_p2("attention")
     a.run_p2()
     a.run_p1(post=True)
-    cb_report(mesh_device, a, lambda c: a._p2_chip(c, "all"), (("root", (0, 0)), ("head", (1, 0)), ("other", (0, 1))))
+    cb_report(mesh_device, a, lambda c: a._p2_chip(c, "all"), (("root", (0, 0)), ("head", (1, 0)), ("other", (0, 1))), program="p2")
     logger.info("HY4_MK8A p2 mock: P2 and its attention stage compiled")
 
 

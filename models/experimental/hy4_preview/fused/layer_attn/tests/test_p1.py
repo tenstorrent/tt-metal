@@ -212,10 +212,12 @@ def golden_layer(layer):
     return golden["layers"][layer]
 
 
-def cb_report(mesh_device, a, build, names):
+def cb_report(mesh_device, a, build, names, program="p1"):
     total = ttnn.get_memory_view(mesh_device, ttnn.BufferType.L1).total_bytes_per_bank
     for name, coord in names:
         desc, _ = build(coord)
+        for kernel, buffer, waits, pushed in a.feed_audit(program, coord):
+            logger.info(f"HY4_MK8A mock feed audit {name} chip: {kernel} waits for {waits} tiles of its {buffer}, {pushed} are pushed in every outcome")
         per_core = {}
         for cb in desc.cbs:
             backed = cb.has_buffer() if callable(cb.has_buffer) else cb.has_buffer

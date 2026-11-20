@@ -230,6 +230,7 @@ class AttnLayer:
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
         holds what each chip's page must be. The other kernels run into their bounded waits."""
         self.parse_only, self.parsed = parse_only, {}
+        self.feeds = {}  # (program, coord) -> [(compute kernel, buffer, tiles it waits for, tiles pushed in every outcome)]
         # virtual: (mesh rows, mesh columns) of partners that do not take part, for ONE chip without a fabric
         # connection: P2 then runs its whole X4 as if they did. Their partials are written into the landings by the
         # host with their arrival counts (p2_virtual_prefill), and what the chip would send them (the column ops,
@@ -520,6 +521,7 @@ class AttnLayer:
             config=compute,
             compiler_include_paths=self.include_paths,
         )
+        self.feeds[("p1", coord)] = [("attn_lane_sum.cpp", "lane landing", CHIPS, CHIPS)]
         desc.kernels = list(desc.kernels) + list(d.kernels) + [lane_sum]
         desc.cbs = list(desc.cbs) + list(d.cbs) + [land, total]
         io += [self.query.weights, self.query.go]
@@ -687,6 +689,16 @@ class AttnLayer:
                 u, c, col_mask, row_mask, att(u, r), self.at(A_ATT_FINAL), self.at(A_M_COL), self.at(A_M_ROW),
                 self.noc_word(SENDER), self.at(A_ROW_STAGE), self.noc_word(POST_HUB), self.at(A_POST_X),
             ] + merge_words
+        # what the merge kernel's unpack side waits for against what its data-movement kernel pushes in EVERY
+        # outcome (feed_audit): cb_in gets exactly n_col + n_row partials (attn_merge_dm.cpp pull_stage tops up to
+        # its count when a bounded wait runs out), the own partial and the sink one each
+        tiles = PART // ROW_TILE
+        assert bin(col_mask).count("1") == ct[0] and bin(row_mask).count("1") == ct[1], (col_mask, row_mask, ct[:2])
+        self.feeds[("p2", coord)] = [
+            ("attn_merge_compute.cpp", "cb_in (column and row partials)", tiles * (ct[0] + ct[1]), tiles * (len(rows) + len(cols))),
+            ("attn_merge_compute.cpp", "own partial", tiles, tiles),
+            ("attn_merge_compute.cpp", "sink peer", tiles, tiles),
+        ]
         sink = ttnn.cb_descriptor_from_sharded_tensor(M_SINK, ttnn.get_device_tensors(self.sink)[chip])
         sink.core_ranges = merge_set
         sink.format_descriptors = self._tiny_cb(merge_set, M_SINK, PART // ROW_TILE).format_descriptors
@@ -992,6 +1004,17 @@ class AttnLayer:
             "out": tiles(POST_HUB, A_POST_OUT, HIDDEN // L.TILE),
             "status": self.proj_status(image, self.post),
         }
+
+    def feed_audit(self, program, coord):
+        """Per compute kernel of this piece on the chip: the tiles its unpack side waits for on a buffer and the
+        tiles its data-movement kernel pushes there in every outcome, a bounded wait running out included. They
+        must be equal: a compute kernel left waiting is not recovered by the operation timeout. (The pieces' own
+        compute kernels are fed by their own data-movement kernels, which push after their bounded waits whatever
+        these gave: sm_krecv.cpp, sm_attn_io.cpp's receive slots and query pages, proj_writer.cpp, reduce_dm.cpp.)"""
+        rows = self.feeds[(program, tuple(coord))]
+        bad = [row for row in rows if row[2] != row[3]]
+        assert not bad, f"a compute kernel waits for tiles nobody is certain to push: {bad}"
+        return rows
 
     def l1_bytes(self) -> int:
         return ttnn.get_memory_view(self.mesh, ttnn.BufferType.L1).total_bytes_allocated_per_bank
