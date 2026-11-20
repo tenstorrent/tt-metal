@@ -721,3 +721,36 @@ takes 91 (median) to 126; the MLP program about 500 us instead of 250; +250 us o
 ms: a pass of about 60 ms instead of 41, 133 tokens/s for 8 rows instead of 195 (shared-indexer layers, no ends).
 Memory: decode then adds 1.85 GB per chip to the prefill stack's 20.94 (section 14): 11.1 GB = 6.15 M tokens for
 the KV pool, both sides resident. The L1 constraint of section 22 is separate and stays.
+
+## 24. Allocation order at start-up, when the prefill stack and the fused decode share a process (a rule; from the source and from mk11_real_L6, _L6b)
+Two facts decide the order:
+- every ENQUEUE of a program is checked against the L1 tensors allocated at that moment
+  (`ProgramImpl::compile_and_allocate`, program.cpp:3537-3560, called on every enqueue: program_impl.hpp:873): a
+  program whose circular-buffer region reaches above the lowest allocated L1 address throws. The prefill stack's
+  `ring_indexer_score_dsa` reaches 1,350,592 on cores (0..10, 0..3); the fused step's tensors start at 1,123,840.
+  A trace REPLAY enqueues no program (one exec-buf command), so it is not checked (to be confirmed on the board).
+- a trace's temporaries are freed when its capture ends and their addresses are handed out again; a replay writes
+  through them. Anything allocated AFTER a capture can therefore be overwritten by that trace's replays, in DRAM and
+  in L1.
+The order that follows (each line only after the lines above it):
+1. the mesh; the KV pool, its frame tables' DRAM twins and the workbench slot (fused/kv_store); the prefill stack's
+   caches;
+2. the prefill stack's weights; its programs compiled and warmed EAGERLY (they are launched: none of the fused
+   step's L1 tensors may exist yet);
+3. everything persistent of the fused decode in DRAM: projection streams, expert streams, router weights, the site
+   table, kv norm weights, the selection tables, the embedding / head weights of the ends;
+4. the prefill stack's trace captured (its temporaries now land clear of 1 and 3);
+5. the fused step's L1 state (arena, words, site state, MoE hub buffers and sync words, frame tables in L1,
+   canary): allocated only now, since from here on no prefill program can be ENQUEUED any more, only replayed;
+6. the fused programs compiled and run once eagerly; the fused step's trace(s) captured (their temporaries land
+   clear of everything above);
+7. nothing persistent is allocated after 6 by either side. A buffer that must change size later (a larger pool, a
+   new trace) means going back to the step it belongs to and re-capturing every trace below it.
+At run time: a prefill pass is a replay of 4; it writes L1 that 5 owns on its cores (its buffer region and whatever
+L1 temporaries its capture had), so after every prefill pass the fused step's persistent L1 contents are restored
+(the hand-over words to zero, the MoE cores' constants, the semaphores, the frame tables) before the next decode
+step; and the mirror: a decode step's programs write only what their own enqueue-time check allowed, which
+includes nothing the prefill stack keeps allocated (5,760 B per core while built).
+Measured so far: order "prefill built and run, released, then 5" gives the arena its 307,200 B contiguous (largest
+free L1 block 1,421,760 -> 1,011,520 B; the stack leaves 3,200 B of L1 tensors after `release_model`). Not yet
+measured: a prefill replay with 5 allocated (the experiment of section 25).

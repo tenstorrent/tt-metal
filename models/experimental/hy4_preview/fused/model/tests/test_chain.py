@@ -98,7 +98,7 @@ def site(layer, name):
 class Chain:
     """The six layers' weights on the device and the golden. ``set_batch`` loads a step's 8 users."""
 
-    def __init__(self, mesh_device, layers=LAYERS, timing=False, wait_limit=FIRST_WAIT, canary=True, load=True):
+    def __init__(self, mesh_device, layers=LAYERS, timing=False, wait_limit=FIRST_WAIT, canary=True, load=True, attn_kwargs=None):
         """load=False: only the Stack and both MlpLayers (every L1 tensor of the step) are made; ``load_layers()``
         brings the weights later (a caller that runs something else on the device in between)."""
         self.mesh, self.n = mesh_device, layers
@@ -108,7 +108,9 @@ class Chain:
         self.N = g["meta"]["prompt_len"]
         assert all(sum(layer["dsa_dropped_rows"]) == 0 for layer in g["layers"]), "the picks drop visible keys"
         self.acfg = AttentionConfig()
-        self.st = st = Stack(mesh_device, moe_fidelity=MOE_FIDELITY, timing=timing, wait_limit=wait_limit, canary=canary)
+        self.st = st = Stack(
+            mesh_device, moe_fidelity=MOE_FIDELITY, timing=timing, wait_limit=wait_limit, canary=canary, attn_kwargs=attn_kwargs
+        )
         self.router = {}
         self.kv = self.sel = None
         self.J = None

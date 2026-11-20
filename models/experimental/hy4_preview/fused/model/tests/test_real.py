@@ -45,6 +45,10 @@ from models.experimental.hy4_preview.tt import prefill_bridge as pb
 from models.experimental.hy4_preview.tt.kv_layout import BlockCyclicLayout
 
 USERS = int(os.environ.get("HY4_REAL_USERS", "8"))
+# "truncate": P1 appends the new token's cache row itself (AttnLayer(append=...)): at a position the prefill stack has
+# already written, the row is rewritten, and must come out as the prefill stack left it wherever the layer's input
+# is the prefill stack's own (layer 0); "" (default): the rows of the decode positions stay the prefill stack's
+APPEND = os.environ.get("HY4_REAL_APPEND") or None
 MAX_SEQ = int(os.environ.get("HY4_REAL_MAX_SEQ", "8192"))
 TRACE_REGION = 256 << 20
 galaxy = pytest.mark.parametrize(
@@ -54,6 +58,20 @@ galaxy = pytest.mark.parametrize(
 
 def gb(mesh):
     return round(pb.dram(mesh)["allocated_gb"], 3)
+
+
+def own_rows(mesh, kv, cfg, layout, positions, layers):
+    """{(layer, user): the stored row [576] of the user's decode position}, read back through the stack's unpack."""
+    from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheGeometry, reconstruct_scaled_fp8_kv_cache
+
+    ttnn.synchronize_device(mesh)
+    physical = ttnn.to_torch(kv, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0))
+    geometry = MlaKvCacheGeometry(latent_dim=cfg.latent, rope_dim=cfg.rope)
+    rows = reconstruct_scaled_fp8_kv_cache(physical, geometry)[:, 0].float().reshape(TC.CHIPS, -1, cfg.rows_per_slot, cfg.width)
+    return {
+        (layer, u): rows[layout.chip(p), cfg.slot(u, layer), layout.slot(p)].clone()
+        for layer in range(layers) for u, p in enumerate(positions)
+    }
 
 
 def l1_view(mesh):
@@ -115,7 +133,7 @@ def test_real(mesh_device):
             ttnn.deallocate(words)
         # 4. the fused step's L1 state and the decode weights
         t0 = time.perf_counter()
-        chain = TC.Chain(mesh, load=False)
+        chain = TC.Chain(mesh, load=False, attn_kwargs=dict(append=APPEND) if APPEND else None)
         st = chain.st
         mark("4 fused L1 state (arena 307,200 B and the rest)", t0)
         t0 = time.perf_counter()
@@ -139,6 +157,11 @@ def test_real(mesh_device):
         shards = [ttnn.from_torch(t[None, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT) for t in tables]
         chain.sel = ttnn.to_device(ttnn.from_host_shards(shards, mesh.shape), mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         st.set_cache(cfg, kv, chain.sel)
+        rows_before = None
+        if APPEND:
+            st.a.set_positions(chain.positions)
+            if not is_mock():
+                rows_before = own_rows(mesh, kv, cfg, layout, chain.positions, n)
         cos, sin = rope_cos_sin(torch.tensor(chain.positions), chain.acfg)
         st.set_rope(*frames.rope_tables(cos, sin))
         chain.reset_streams()
@@ -153,6 +176,16 @@ def test_real(mesh_device):
         out = TC.run_step_untraced(chain, label, records)
         heads = [TC.check_logits(chain, head, lm, out[(n - 1, "streams_out")], label)]
         mark("6 the fused step, untraced, with the host's reads", t0)
+        if APPEND:
+            rows_after = own_rows(mesh, kv, cfg, layout, chain.positions, n)
+            for layer in range(n):
+                same = sum(torch.equal(rows_before[(layer, u)], rows_after[(layer, u)]) for u in range(USERS))
+                both = lambda rows: torch.stack([rows[(layer, u)] for u in range(USERS)])
+                logger.info(
+                    f"HY4_MK11 real append [{APPEND}] layer {layer}: the rows of the 8 decode positions, rewritten by P1, against "
+                    f"the prefill stack's own: {same} of {USERS} equal, pcc {TC.pcc(both(rows_before), both(rows_after)):.6f}, "
+                    f"gain {TC.gain(both(rows_before), both(rows_after)):.4f}"
+                )
         TC.table(records, heads, label)
         canary = st.canary_summary()
         logger.info(

@@ -243,8 +243,7 @@ class Stack:
         assert self.table is not None, "set_sites first"
         a = self.a
         if lw is not None:
-            a.pre = a.query = a.post = None  # (AttnLayer.set_weights would free the layer before's)
-            a.set_weights(lw)
+            a.set_weights(lw, free=False)  # (the layer before's groups and kv norm weight belong to its set)
             for name in ("pre", "query", "post"):  # one set of go words per group for all layers
                 prog = getattr(a, name)
                 if name in self._go:
