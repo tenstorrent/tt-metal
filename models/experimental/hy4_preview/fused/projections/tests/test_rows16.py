@@ -6,6 +6,12 @@ tiles through hifi_mm16, kernels/proj_compute_hifi.cpp), on one chip, against ex
 and against the reference, as tests/test_pre.py, test_query.py and test_post.py do for 8 rows. Every row is its own
 problem, so rows 0..7 and 8..15 are also given separately. Fidelity "recommended" (16 rows need the hifi_mm path).
 
+Board, 2026-11-20 (logs mk8a_proj16_a, mk8a_proj16_b; one chip, all six cases pass first time), relative rms error
+against exact arithmetic on the stored weights, 16 rows | the 8-row group at the same fidelity (log mk8a_proj16_c8):
+q_a 3.37e-3 .. 3.44e-3 | 3.35e-3 .. 3.42e-3, gate 1.62e-3 | 1.61e-3 .. 1.63e-3, lane sums 3.1e-3 .. 3.9e-3 |
+3.2e-3 .. 4.4e-3, pool 1.65e-3 .. 1.84e-3 | 1.69e-3 .. 1.70e-3, q_abs 3.72e-3 .. 3.82e-3 | 3.79e-3 .. 3.94e-3, q_rope
+2.04e-3 .. 2.07e-3 | 2.04e-3 .. 2.09e-3, post 3.75e-3 .. 3.76e-3 | 3.71e-3 .. 3.76e-3; rows 0..7 and 8..15 alike.
+
 On the mock Galaxy (HY4_MOCK=1) every case compiles its kernels and checks CB / L1 / kernel sizes; nothing runs.
 Log lines start with HY4_MK7."""
 
