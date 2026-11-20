@@ -34,3 +34,42 @@ Not tested yet: the profiler on the full 10Eros pipeline and its overhead. That 
   run on the same mesh wrote its CSV. Cause not yet known (slow drain or deadlock in the profiler teardown);
   job 702 reruns it with a thread watch and about 1000 s for the teardown.
 - The op-name join through Tracy (`TTNN_OP_PROFILER=1`, tracy-capture, `tracy-csvexport -m`) worked on the full run.
+
+## Part 3 (2026-11-20, job 702 and the coverage check, FastH3 #700): final verdict
+
+Job 702 (blx06, same full 10Eros run, 1000 s allowed for teardown): exit 0, ops CSV 943,232 rows (97 MB).
+
+- Teardown took 474 s. The test passed at 00:00:08 PST and the CSV appeared at about 00:08:00 PST, written in one
+  go (0 bytes at +450 s, 97 MB at +480 s). Jobs 683 and 695 were not deadlocked: the broker ended them as hung
+  5 min into the same drain. Capture size: 380,414,243 frames, 62,988 MB from 32 devices, about 37,000 ops.
+- Missed frames. One warning at teardown: `consumer "ops-csv" missed 28056912768 bytes of frames`, 44.5% of the
+  capture. The CSV has no marker for it. The loss fell on the first (warm) clip: of its 24,243 ops, 5,832 are on
+  no device and 5,370 on only some (46% not complete). The second (steady) clip is complete: 12,576 ops on all 32
+  devices.
+- The join with op names worked for every row of the steady clip (32 op names).
+- Summed per-op kernel time matches the wall time of a device-bound stage within 0.5% (denoise step: 2.237 s
+  against 2.246 s), so the durations are usable as they are.
+
+Final verdict: the skill's streaming commands all work as written, on a 10-op test and on the full 32-chip
+pipeline, with 0-1% overhead and the same output. The skill is enough to capture. It is not enough to get a
+trustworthy per-op answer on a full model; it needs these caveats:
+
+1. Op names are not in the CSVs. Give the recipe (Part 1: `TTNN_OP_PROFILER=1`, tracy-capture,
+   `tracy-csvexport -m`, id = (GLOBAL CALL COUNT << 10) + DEVICE ID).
+2. The ops CSV is written only at teardown, and teardown is slow on a big capture: 474 s for 63 GB of frames
+   (about 13 s per 1,000 ops on 32 chips). Say so, and say that a job runner's hang timeout must allow for it,
+   or everything is lost.
+3. Frames can be missed without a row-level sign. Tell the reader to look for the `missed ... bytes of frames`
+   warning and to check that every call count appears on every device before using sums. Here the early part of
+   the run lost data and the last clip did not, so profile only the steady clip, or put it last.
+4. Say what the columns mean. `DEVICE KERNEL DURATION [ns]` and the per-RISC columns are spans from the first
+   kernel start to the last kernel end on a chip, not busy time. An op that waits on another chip (all-gather,
+   ring attention) includes that wait, so the CSV cannot split compute from link wait, and two neighbouring ops
+   can trade time between chips (here ring attention and the next all-gather, correlation -0.997 over chips).
+5. Rows with EXECUTION=1 (53,987 here) are a second kernel run under the same call count; add them to the op.
+6. From Part 1, still open: `python -m tracy` sets the device profiler switch, which is fatal next to the
+   streaming switch; the first run recompiles every kernel; the zone CSV is about 1,000 rows per op per chip; the
+   streaming CSV columns are not described.
+
+Analysis scripts: tt-project/t697/names700.py (op names from the Tracy messages), profile700.py (coverage,
+per-stage and top ops), breakdown700.py (per program).

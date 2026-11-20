@@ -265,3 +265,101 @@ Facts only; the analysis is the continuation's (see "Next steps" in the Run 2723
   ops.csv; job 702's teardown took 474 s before the CSV appeared.
 - Sent: reply to ttproject note eab6e1d5ce3ca666 with these facts. Not done here: profile analysis, candidates, the
   skill-report addition (continuation task).
+
+## Run 2728 (t700, 2026-11-20 PST): CPU-only analysis of job 702's profile. No device jobs.
+
+Scripts (run on blx04 with `python_env/bin/python3 -I`): `names700.py <messages.csv> <out dir>` -> names.pkl;
+`profile700.py <ops.csv> <gen_seed0.json> <names.pkl> [coverage stages timeline top host]`;
+`breakdown700.py <ops.csv> <gen_seed0.json> <names.pkl>`. Outputs in `/home/smarton/fasth3/data/t697/analysis700/`
+(names.pkl, profile_cov.txt, profile_timeline.txt, profile_top.txt, profile_host.txt, breakdown.txt).
+Inputs: `out_prof2/ops.csv`, `out_prof2/gen_seed0.json`, `names_blx06/messages.csv`.
+
+### Coverage
+- 943,232 rows = 889,245 distinct (device, call count) + 53,987 EXECUTION=1 rows (summed into their op).
+- seed0 (steady clip, call counts 24244-36819): all 12,576 ops on all 32 devices. Usable as is.
+- warm0: 24,243 ops; 13,041 on all 32 devices, 5,370 on 1-31, 5,832 on none (46.2% not complete). The missed
+  28.06 GB of frames (44.5% of 62.99 GB) fell there. Do not use warm0 for sums.
+
+### Per-stage device time, seed0 (wall 11.191 s)
+| stage | ops | wall s | device s (mean over chips) |
+|---|---|---|---|
+| encoder | 1957 | 0.253 | 0.188 |
+| step 1 (driver counts the 0.4 s preamble in it) | 1231 | 2.620 | 2.234 |
+| step 2 | 1193 | 2.246 | 2.237 |
+| step 3 | 1193 | 2.247 | 2.239 |
+| step 4 | 1193 | 2.251 | 2.243 |
+| vae | 5806 | 1.373 | 1.232 |
+| audio | 3 | 0.085 | ~0 |
+| other (between sections) | | 0.084 | |
+
+Host/dispatch gap against the 2.25 s step: none to win. The host issues a step's 1193 ops in about 0.3 s and then
+waits about 2.0 s on the step's last op; device idle gaps inside a steady step total about 7 ms per chip. Tracing
+the denoise step can save at most 7-9 ms per step.
+
+### Steady denoise step by program (step 2; mean over chips)
+| program | calls | ms per call (mean / fastest chip / slowest chip) | s per step |
+|---|---|---|---|
+| RingJointSDPA, 14 heads x 9216 q against 73,728 k, q_chunk 256, k_chunk 512, HiFi2, fp32 acc off, matmul_math_fidelity unset | 50 | 30.49 / 27.62 / 31.77 | 1.524 (68%) |
+| all-gather matmul FF up, 9216x5376 -> 7168, SwiGLU fused | 50 | 4.31 / 4.18 / 4.60 | 0.215 |
+| all-gather matmul to_qkv, 9216x5376 -> 5376 | 50 | 3.35 / 3.19 / 3.68 | 0.167 |
+| all-gather matmul to_out, 9216x7168 -> 1344 | 50 | 2.56 / 1.78 / 4.89 | 0.128 |
+| matmul + reduce-scatter FF down, 9216x3584 -> 5376 | 50 | 1.98 / 1.88 / 2.19 | 0.099 |
+| DitFusedDistributedRmsnorm (2 programs) | 200 | 0.28, 0.24 | 0.052 |
+| Matmul 9216x32 -> 1344 | 100 | 0.14 | 0.014 |
+| AllGatherAsync 9216x96 | 1 | 9.9 | 0.010 |
+| NlpCreateHeads, NLPConcatHeads | 50 each | 0.18, 0.17 | 0.017 |
+
+- Per clip: ring attention 6.1 s of 11.19 s (55%); the three all-gather matmuls 2.04 s (18%); FF down 0.40 s.
+- All matmuls: HiFi2, fp32 acc on, grid 12x9, 2 links. FF up and to_qkv run at about 80 TMAC/s per chip.
+- Ring attention and the next gather trade time between chips (correlation -0.997): chips 16, 17, 20, 21, 28, 29
+  end attention early (1.39-1.45 s per step against 1.52-1.57 s) and wait in the gather. Their sum per chip is
+  2.026-2.041 s. So the split between attention and to_out is smeared by up to 0.13 s per step.
+- The CSV holds spans, not busy time. It cannot split an op into compute and link wait.
+- The chunk sizes are not a lead: 9216 is not in `measured_sdpa_chunk_sizes`, but the fallback gives (256, 512),
+  the measured optimum for 9184 tokens (one tile row shorter) in the upstream sweep the docstring cites.
+
+### Denoise preamble (the "step-1 extra")
+- prof2.log line 300: "preamble 0.4s (rope 0.1s) | first step 2.2s | steady 6.7s over 3 steps (2248 ms/step)".
+  The first step is not slower; the driver counts the preamble in step 1.
+- Device-side: idle 194 ms before the RoPE upload (host builds RoPE tables, draws latents; includes the 0.084 s
+  "other"), then 204 ms idle after `prepare_static_sources` (sync, tile-row remap, index and latent uploads).
+- Step 1's 38 extra ops (token refiner, source-table writes) cost little device time.
+
+### VAE (wall 1.373 s, device 1.232 s, 468 attention blocks over 13-14 waves)
+- MLP up matmul 0.382 s, qkv matmul 0.162 s, SDPA 0.147 s, MLP down 0.139 s, RMS norm 0.080 s, LayerNorm 0.055 s,
+  gathers 0.074 s. Matmuls run at 66-103 TMAC/s per chip, the same class as the DiT's.
+- The VAE's own profile: dispatch 0.69 s, readback 0.06 s, readback_join 0.45 s. readback_join is the host waiting
+  for the devices to finish computing, not readback cost. Real device idle is 0.126 s per chip (0.11 s of it
+  after the 14 RgbToYuv calls), plus a 0.146 s host tail after the last one.
+- Encoder: device 0.188 s, of which 402 all-gathers 0.139 s.
+
+### Earlier FastH3 work against e0812fb0b0d
+- In it: resident AdaLN tables (649f52ce79a, on by default) and the correctness fixes from t636, t647, t650, t659.
+- In it but unused: the C++ option `SDPAProgramConfig.matmul_math_fidelity` (sdpa_config.hpp:27, nanobind,
+  ring_joint_sdpa_program_factory.cpp:2476). The Python that sets it is not: `MINIMAX_H3_SDPA_MM_FIDELITY` and the
+  LoFi default live only on ttp/t473 (1e7685d1165, ae9534f5fb2). Job 702 ran with it unset.
+- Rejected or shelved earlier: host-precomputed AdaLN (PSNR 25-30 dB), bf8 weights (PSNR 20-24.5 dB), the upstream
+  perf bundle t478/t481 (0.45% slower), pack-thread SwiGLU (no gain), H3 VAE tracing and denoise tracing (no
+  gain), CCL fusion rework (not recommended, t412/PLAN.md). Those timings were on Turbo 768p, none on 10Eros.
+
+### Ranked candidates (by upper bound on the 11.19 s steady clip)
+1. Ring attention QK and PV matmuls at LoFi. Up to 0.95 s (8.5%): 15.6% of 1.524 s x 4 steps, the cut measured on
+   Turbo 768p (#468; 10 s denoise -10.7%). Changes numerics (VBench neutral on Turbo, unchecked on 10Eros).
+   Python only: `attention_minimax_h3.py` `_sdpa_program_config` passes `matmul_math_fidelity` for the ring path,
+   flag `MINIMAX_H3_SDPA_MM_FIDELITY`. Small. Test: same-seed A/B on blx06, PSNR against HiFi2, VBench 5 seeds.
+2. Denoise preamble caching. Up to 0.48 s (4.3%), likely 0.2-0.3 s. Bit-identical. `pipeline_minimax_h3.py`
+   `_device_metadata` (RoPE tables) and `_denoise` lines 3237-3384 (index and tile maps, uploads): cache by request
+   shape, keep resident on the devices. Medium. Test: same seed, byte-identical output, preamble line drops.
+3. LoFi for FF up and to_qkv. 0.23-0.46 s if it cuts them 15-30% (they cost 1.53 s per clip; halving them would
+   be 0.76 s). Changes numerics, high quality risk (bf8 weights were rejected). `transformer_block_minimax_h3.py:168`
+   and `attention_minimax_h3.py:245` `mm_compute_kernel_config`, one flag per family. Small code, but only worth it
+   if PSNR holds. Test: one arm per family, same seed, PSNR against HiFi2, stop if it falls like bf8.
+
+Dropped as marginal: denoise tracing (at most 0.03 s per clip), ring attention chunk sweep (already measured at
+this length), VAE readback (at most 0.13 s idle), encoder gathers (at most 0.14 s), RMS norm (0.2 s per clip in
+total, no lever on record).
+
+Question the data cannot answer: how ring attention's 30.5 ms splits into matmul compute and ring transfer wait.
+No separate rerun is proposed: candidate 1's A/B is the smallest job that answers it.
+
+Sent: sulphur note 3181292f3974fdde (ranked list, reply to 8cc1199f21149232); o80 progress and phase-1 receipt.
