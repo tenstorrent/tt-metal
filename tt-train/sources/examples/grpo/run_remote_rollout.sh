@@ -58,7 +58,7 @@ case "${EXAMPLE}" in
         : "${CONFIG:=tt-train/configs/training_configs/grpo_gsm8k_qwen3_p6b_remote_rollout.yaml}"
         ;;
     calc_gsm8k)
-        : "${SPLIT:=split_2_2}"
+        : "${SPLIT:=split_1_1}"
         : "${SCRIPT:=${GRPO_DIR}/calc_gsm8k/calc_gsm8k_grpo.py}"
         : "${CONFIG:=tt-train/configs/training_configs/grpo_calc_gsm8k_qwen3_1p7b_remote_sync.yaml}"
         ;;

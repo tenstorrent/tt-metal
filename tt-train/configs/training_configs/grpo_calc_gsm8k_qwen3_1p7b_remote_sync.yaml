@@ -1,5 +1,5 @@
-# Two-rank Qwen3-1.7B GRPO on Calc-gsm8k with the calculator tool: 2 TTML training chips (rank 0)
-# + 2 TTT rollout chips (rank 1), 4 chips on one host.
+# Two-rank Qwen3-1.7B GRPO on Calc-gsm8k with the calculator tool: 1 TTML training chip (rank 0)
+# + 1 TTT rollout chip (rank 1), 2 chips on one host.
 # Launch with grpo/run_remote_rollout.sh --example calc_gsm8k.
 
 training_config:
@@ -22,9 +22,9 @@ training_config:
   grpo_config:
     rollout_backend: "ttt_remote_sync"
     epsilon: 0.2
-    per_device_train_batch_size: 4
+    per_device_train_batch_size: 8
     num_iterations: 1
-    gradient_accumulation_steps: 8    # 2 chips x 4 x 8 = 64 completions = 8 prompts x 8
+    gradient_accumulation_steps: 8    # 8 x 8 = 64 completions = 8 prompts x 8
     logging_steps: 1
     checkpointing: true
     checkpoint_interval: 50
@@ -40,13 +40,13 @@ training_config:
       max_turns: 16
 
 device_config:
-  enable_ddp: true
-  mesh_shape: [1, 2]
-  device_ids: [0, 1]
+  enable_ddp: false
+  mesh_shape: [1, 1]
+  device_ids: [0]
 
-# Rollout rank (rank 1) settings. max_batch_size covers one generate call
-# (64 completions over the 2 rollout chips).
+# Rollout rank (rank 1) settings. One tt-transformers call generates max_batch_size
+# completions, so a batch of 64 takes 2 calls.
 remote_rollout_config:
-  mesh_shape: [1, 2]
+  mesh_shape: [1, 1]
   max_batch_size: 32
   max_seq_len: 2048
