@@ -1370,8 +1370,9 @@ within 0.3):
 - The 16-row program with 8 rows or fewer live is 2 to 16 us slower than the 8-row program (the 16-row tiles of
   post and X5, the queue's pages for 16 rows): the host picking the 8-row programs for 8 live rows or fewer is worth
   16 us a layer at 8 rows.
-- A row costs about 9 us in the 16-row program between 9 and 16 live rows ((202.6 - 140.0) / 8 = 7.8 for the second
-  sub-pass's rows) on top of a floor of about 115 us that a single live row already pays.
+- In the 16-row program: one live row 116.8 us; rows 2 to 8 of the first sub-pass 2.4 to 4.0 us each (123.9 at 4,
+  140.0 at 8); the first row of the second sub-pass 25.4 us (165.4 at 9: its hand-overs, a second chain on one merge
+  core, a second arrival on every landing); rows 10 to 16 5.3 us each (202.6 at 16).
 Stages, from the stamps of one launch (us after the chip's kernels started; median over the chips; at 16 rows the
 merge cores' stamps are those of the LAST chain, the second sub-pass's):
 | stage | 8-row P2, 8 live | 16-row P2, 16 live |
