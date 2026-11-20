@@ -1,0 +1,30 @@
+[chain] 2026-11-20 20:59:34 cap.3: submit refused (try 1): a FastH3 job is already running or queued on blx06 
+[chain] 2026-11-20 21:01:30 cap.3: submit refused (try 2): a FastH3 job is already running or queued on blx06 
+[chain] 2026-11-20 21:03:27 cap.3: submit refused (try 3): a FastH3 job is already running or queued on blx06 
+[chain] 2026-11-20 21:05:30 cap.3: submit refused (try 4): a FastH3 job is already running or queued on blx06 
+[chain] 2026-11-20 21:07:33 cap.3: submit refused (try 5): a FastH3 job is already running or queued on blx06 
+[chain] 2026-11-20 21:09:03 cap.3: submit refused (try 6): blx06 occupancy check rc 75 (a live stream holds it) 
+[chain] 2026-11-20 21:10:34 cap.3: submit refused (try 7): blx06 occupancy check rc 75 (a live stream holds it) 
+[chain] 2026-11-20 21:12:04 cap.3: submit refused (try 8): blx06 occupancy check rc 75 (a live stream holds it) 
+[chain] 2026-11-20 21:13:35 cap.3: submit refused (try 9): blx06 occupancy check rc 75 (a live stream holds it) 
+[chain] 2026-11-20 21:15:05 cap.3: submit refused (try 10): blx06 occupancy check rc 75 (a live stream holds it) 
+[chain] 2026-11-20 21:16:36 cap.3: submit refused (try 11): blx06 occupancy check rc 75 (a live stream holds it) 
+[chain] 2026-11-20 21:18:07 cap.3: submit refused (try 12): blx06 occupancy check rc 75 (a live stream holds it) 
+[chain] 2026-11-20 21:19:37 cap.3: submit refused (try 13): blx06 occupancy check rc 75 (a live stream holds it) 
+[chain] 2026-11-20 21:21:07 cap.3: submit refused (try 14): blx06 occupancy check rc 75 (a live stream holds it) 
+[chain] 2026-11-20 21:22:38 cap.3: submit refused (try 15): blx06 occupancy check rc 75 (a live stream holds it) 
+[chain] 2026-11-20 21:24:08 cap.3: submit refused (try 16): blx06 occupancy check rc 75 (a live stream holds it) 
+[chain] 2026-11-20 21:25:39 cap.3: submit refused (try 17): blx06 occupancy check rc 75 (a live stream holds it) 
+[chain] 2026-11-20 21:27:09 cap.3: submit refused (try 18): blx06 occupancy check rc 75 (a live stream holds it) 
+[chain] 2026-11-20 21:28:39 cap.3: submit refused (try 19): blx06 occupancy check rc 75 (a live stream holds it) 
+[chain] 2026-11-20 21:30:10 cap.3: submit refused (try 20): blx06 occupancy check rc 75 (a live stream holds it) 
+[chain] 2026-11-20 21:31:40 cap.3: submit refused (try 21): blx06 occupancy check rc 75 (a live stream holds it) 
+[chain] 2026-11-20 21:33:10 cap.3: submit refused (try 22): blx06 occupancy check rc 75 (a live stream holds it) 
+[chain] 2026-11-20 21:34:41 cap.3: submit refused (try 23): blx06 occupancy check rc 75 (a live stream holds it) 
+[chain] 2026-11-20 21:36:11 cap.3: submit refused (try 24): blx06 occupancy check rc 75 (a live stream holds it) 
+[chain] 2026-11-20 21:37:42 cap.3: submit refused (try 25): blx06 occupancy check rc 75 (a live stream holds it) 
+[chain] 2026-11-20 21:39:19 cap.3: submit refused (try 26): blx06 occupancy check rc 75 (a live stream holds it) 
+[chain] 2026-11-20 21:41:15 cap.3: submit refused (try 27): a FastH3 job is already running or queued on blx06 
+[chain] 2026-11-20 21:43:11 cap.3: submit refused (try 28): a FastH3 job is already running or queued on blx06 
+[chain] 2026-11-20 21:45:39 cap.3: submitted job 964
+[chain] 2026-11-20 22:03:33 cap.3: job 964 ended: status completed exit 0

@@ -1,0 +1,14 @@
+2026-11-20 12:59:01 PST start: blx06 chips 32 boot b71d979f-f278-414b-8abb-4126b2acf658
+2026-11-20 14:03:34 PST cap.3: blx06 job 964 (cap) status completed exit 0 complete=yes chips_after=32 boot=b71d979f-f278-414b-8abb-4126b2acf658
+cap arm against #707 hifi2: 10 of 10 clips byte-identical (video and audio); ms per denoise step x0.999 of #707 hifi2 (median of 8)
+fl2v_ex1_s3      video same 531d4f587657 | audio same f7f5c19e01f6 | ms/step x0.997
+fl2v_ex1_s4      video same f56dfa76f9df | audio same 7e8b43ffb3c0 | ms/step x0.998
+fl2v_ex2_s3      video same a857eeac7122 | audio same 4d02c08fd9ce | ms/step x1.002
+fl2v_ex2_s4      video same d4a111305be8 | audio same d0486d6f19ac | ms/step x1.002
+fl2v_warm        video same ea22fa53da9e | audio same 0aaddaed08a0 | ms/step x1.002
+t2v_ex1_s3       video same 2e07bde33738 | audio same 9de164ab0035 | ms/step x0.999
+t2v_ex1_s4       video same ab6f2e68064e | audio same 027ab77a778e | ms/step x0.996
+t2v_ex2_s3       video same 286d94f9eddc | audio same 12a163b076ed | ms/step x1.000
+t2v_ex2_s4       video same d54bf454ce5c | audio same 455ed29d6539 | ms/step x1.002
+t2v_warm         video same 347462a68e4c | audio same a0ba6062b586 | ms/step x1.003
+2026-11-20 14:03:37 PST chain finished: 0
