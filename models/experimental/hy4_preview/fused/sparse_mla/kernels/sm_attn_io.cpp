@@ -67,6 +67,14 @@ void kernel_main() {
     constexpr uint32_t cb_empty = get_named_compile_time_arg_val("cb_empty");  // the empty partial's 17 tiles
 #endif
 #endif
+#ifdef SM_LAYER_ROWS
+    // SM_LAYER_ROWS (the layer form with 16 token rows): the final partial of user `block` is packed into
+    // cb_final_* and the one of user `block + GROUPS` into cb_final2_*, two fixed addresses 17 tiles apart, and each
+    // is counted in its own byte of the word that counts it (byte p for user block + GROUPS p). A row that is not
+    // live this pass (SM_MASK) leaves no partial and is not counted. The query landing holds [16, 32] tiles.
+    constexpr uint32_t fin_o[2] = {cb_final_o, get_named_compile_time_arg_val("cb_final2_o")};
+    constexpr uint32_t fin_ms[2] = {cb_final_ms, get_named_compile_time_arg_val("cb_final2_ms")};
+#endif
     constexpr uint32_t USERS = get_named_compile_time_arg_val("users");
     constexpr uint32_t GROUPS = get_named_compile_time_arg_val("groups");
     constexpr uint32_t HEAD_GROUPS = get_named_compile_time_arg_val("head_groups");
@@ -102,6 +110,26 @@ void kernel_main() {
     constexpr uint32_t l_cgroup = get_named_compile_time_arg_val("l_cgroup");
     constexpr uint32_t TBL_L = get_named_compile_time_arg_val("tbl_layer");
     const uint32_t own_group = get_common_arg_val<uint32_t>(TBL_L);
+#ifdef SM_LAYER_ROWS
+    // the final partial of (user block + GROUPS p, this group) is packed: count it, in byte p of the word, where it
+    // is merged or sent from
+    auto count_final = [&](uint32_t p = 0) {
+        const uint32_t one = 1u << (8 * p);
+        if (group == own_group) {
+            noc_semaphore_inc(
+                get_noc_addr(
+                    get_common_arg_val<uint32_t>(TBL_L + 3 + 2 * block),
+                    get_common_arg_val<uint32_t>(TBL_L + 4 + 2 * block),
+                    l_local),
+                one);
+        } else {
+            noc_semaphore_inc(
+                get_noc_addr(
+                    get_common_arg_val<uint32_t>(TBL_L + 1), get_common_arg_val<uint32_t>(TBL_L + 2), l_cgroup + 4 * group),
+                one);
+        }
+    };
+#else
     // the final partial of (user `block`, this group) is packed: count it where it is merged or sent from
     auto count_final = [&]() {
         if (group == own_group) {
@@ -118,6 +146,7 @@ void kernel_main() {
                 1);
         }
     };
+#endif
 #endif
 
     const auto sel = TensorAccessor(sel_args, sel_addr);
@@ -161,15 +190,27 @@ void kernel_main() {
         const uint32_t land_y = get_common_arg_val<uint32_t>(TBL_L + 4 + 2 * group);
         constexpr uint32_t PIECE = 32;  // one row of a face of an [8, 32] BF16 tile
         const uint32_t face_bytes = tile_bytes / 2;
+#ifdef SM_LAYER_ROWS
+        const uint32_t land_face = USERS * PIECE;  // a face of the landing's [USERS, 32] tiles
+        const uint32_t land_head = 2 * DHt * land_face;
+#endif
         for (uint32_t u = 0; u < USERS; ++u) {
             if (sm::chunks_here<GROUPS, CHUNK>(counts[u], block, u)) {
                 const uint32_t page = q_base + items * q_bytes;
                 for (uint32_t h = 0; h < 8; ++h) {
+#ifdef SM_LAYER_ROWS
+                    const uint32_t head = l_qland + h * land_head + u * PIECE;
+                    for (uint32_t tf = 0; tf < 2 * DHt; ++tf) {
+                        noc_async_read_one_packet(
+                            get_noc_addr(land_x, land_y, head + tf * land_face), page + tf * face_bytes + h * PIECE, PIECE);
+                    }
+#else
                     const uint32_t head = l_qland + h * q_bytes + u * PIECE;
                     for (uint32_t tf = 0; tf < 2 * DHt; ++tf) {
                         noc_async_read_one_packet(
                             get_noc_addr(land_x, land_y, head + tf * face_bytes), page + tf * face_bytes + h * PIECE, PIECE);
                     }
+#endif
                 }
                 ++items;
             }
@@ -248,7 +289,15 @@ void kernel_main() {
         }
     }
 #ifdef SM_LAYER
+#ifndef SM_LAYER_ROWS
     static_assert(USERS <= GROUPS, "the layer form hands over one final partial per attention core");
+#endif
+#endif
+#ifdef SM_LAYER_ROWS
+    static_assert(USERS == 2 * GROUPS, "two final partials per attention core");
+    // which of the core's two final partials is still to come from the attention kernel
+    bool fin_wait[2] = {counts[block] != 0, counts[block + GROUPS] != 0};
+    n_final = (fin_wait[0] ? 1u : 0u) + (fin_wait[1] ? 1u : 0u);
 #endif
 #endif
 
@@ -282,7 +331,40 @@ void kernel_main() {
     const sm::DueList<USERS, GROUPS, CHUNK> due(counts, block);
     static_assert(sm::MERGE_STEPS == 3);
 #ifdef SM_LAYER
+#ifdef SM_LAYER_ROWS
+    {
+        // a LIVE row of this S-block without rows to attend: the empty partial at its fixed address, counted; a row
+        // that is not live: nothing
+#ifdef SM_MASK
+        const uint32_t live = sm::live_rows();
+#else
+        const uint32_t live = 0xFFFFFFFFu;
+#endif
+        for (uint32_t p = 0; p < 2; ++p) {
+            const uint32_t u = block + GROUPS * p;
+            if (counts[u] != 0 || ((live >> u) & 1u) == 0) {
+                continue;
+            }
+            Noc noc;
+            experimental::CB final_o(fin_o[p]);
+            noc.async_write_zeros(final_o, o_bytes, {.offset_bytes = 0});
+            noc.write_zeros_l1_barrier();
+            volatile tt_l1_ptr uint16_t* ms = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(fin_ms[p]));
+            for (uint32_t i = 0; i < ms_bytes / 2; ++i) {
+                ms[i] = (i % 16 == 0 && i < ms_bytes / 4) ? EMPTY_MAX_BF16 : 0;  // column 0 of every row; sum = 0
+            }
+#if defined(SM_LAYER_OUT)
+            noc_async_write(get_write_ptr(fin_o[p]), out.get_noc_addr(u * HEAD_GROUPS + group), o_bytes);
+            noc_async_write(get_write_ptr(fin_ms[p]), out.get_noc_addr(u * HEAD_GROUPS + group, o_bytes), ms_bytes);
+            noc_async_write_barrier();
+#endif
+            count_final(p);
+        }
+    }
+    if (false) {
+#else
     if (counts[block] == 0) {  // (the layer form: the empty partial at the fixed address of cb_final_*, one user here)
+#endif
         const uint32_t out_page = block * HEAD_GROUPS + group;
         Noc noc;
         experimental::CB final_o(cb_final_o);
@@ -399,8 +481,29 @@ void kernel_main() {
             noc_async_write_barrier();
 #endif
 #else
+#ifdef SM_LAYER_ROWS
+        for (uint32_t p = 0; p < 2; ++p) {
+            if (fin_wait[p] && cb_pages_available_at_front(fin_ms[p], 1) &&
+                cb_pages_available_at_front(fin_o[p], vDHt)) {
+#if defined(SM_LAYER_OUT)
+                const uint32_t out_page = (block + GROUPS * p) * HEAD_GROUPS + group;
+                noc_async_write(get_read_ptr(fin_o[p]), out.get_noc_addr(out_page), o_bytes);
+                noc_async_write(get_read_ptr(fin_ms[p]), out.get_noc_addr(out_page, o_bytes), ms_bytes);
+                noc_async_write_barrier();
+#endif
+                count_final(p);
+                cb_pop_front(fin_ms[p], 1);
+                cb_pop_front(fin_o[p], vDHt);
+                fin_wait[p] = false;
+                ++final_i;
+                progress = true;
+            }
+        }
+        if (false) {
+#else
         if (final_i < n_final && cb_pages_available_at_front(cb_final_ms, 1) &&
             cb_pages_available_at_front(cb_final_o, vDHt)) {
+#endif
 #if !defined(SM_LAYER) || defined(SM_LAYER_OUT)
             const uint32_t out_page = final_user[final_i] * HEAD_GROUPS + group;
             noc_async_write(get_read_ptr(cb_final_o), out.get_noc_addr(out_page), o_bytes);

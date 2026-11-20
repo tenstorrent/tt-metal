@@ -30,6 +30,10 @@ from models.experimental.hy4_preview.fused.collective import collective as cl
 READY_IS_ADDRESS = 1 << 31
 READY_HAS_SERVED = 1 << 30
 OP_NO_OWN_SLOT = 1 << 8
+READY_HAS_HANDOVERS = 1 << 29
+OP_MORE_HANDOVERS_SHIFT = 16
+HANDOVER_VALID = 1 << 31
+HANDOVER_WORDS = 4  # per op in the hand-over table
 MAX_OPS = cl.MAX_OPS
 
 
@@ -77,7 +81,15 @@ class Sender:
     ``parse_page``: an L1 address on the sender core with room for PARSE_PAGE_BYTES. The kernel is then built
     parse-only (HY4_COLLECTIVE_PARSE_ONLY): it reads its argument table as the real build does, writes what it
     parsed to that page and returns without opening a fabric connection or sending anything; ``parsed`` (set by
-    finish) is what the page must hold. The rung every change of the sender's argument layout gets on the board."""
+    finish) is what the page must hold. The rung every change of the sender's argument layout gets on the board.
+
+    ``handovers``: the address of a persistent, host-zeroed table on the sender core, HANDOVER_WORDS words per op
+    (the kernel's "hand-over words", built with HY4_COLLECTIVE_HANDOVERS; needs ``served``), or None. An op may then
+    be handed over ``op(..., handovers=n)`` times in one program, each time with its own payload bytes (0: nothing
+    is sent or counted), its own offset from the op's landing slot and its own offset from the op's staging address:
+    whoever hands op k over writes ``HANDOVER_VALID | bytes`` to word 4 k, the landing offset to word 4 k + 1 and
+    the staging offset to word 4 k + 2 before it adds the ready bit, and makes the next hand-over of the same op
+    only after it has seen the op's served bit and taken it off."""
 
     PARSE_PAGE_BYTES = 4096
     PARSE_MAGIC, PARSE_END = 0x50415253, 0x454E4421
@@ -92,7 +104,11 @@ class Sender:
         link=0,
         served=None,
         parse_page=None,
+        handovers=None,
     ):
+        assert handovers is None or served is not None, "hand-over words need the served word"
+        self.handovers = None if handovers is None else int(handovers)
+        self.op_handovers = []
         self.parse_page = None if parse_page is None else int(parse_page)
         self.parsed = None
         self.mesh_device, self.coord, self.sender_core = mesh_device, tuple(coord), tuple(sender_core)
@@ -104,8 +120,10 @@ class Sender:
     def bit(op: int) -> int:
         return 1 << (2 * op)  # parity 0 of the op's bit pair
 
-    def op(self, staging, nbytes, chunk, landing_core, slot, counter, routes, own=True) -> int:
+    def op(self, staging, nbytes, chunk, landing_core, slot, counter, routes, own=True, handovers=1) -> int:
         assert len(self.ops) < MAX_OPS, f"more than {MAX_OPS} sender ops"
+        assert handovers == 1 or (self.handovers is not None and 1 <= handovers <= 256), handovers
+        self.op_handovers.append(int(handovers))
         assert nbytes % 16 == 0 and chunk % 16 == 0 and staging % 16 == 0 and slot % 16 == 0
         assert own or routes, "an op without an own slot needs a route"
         self.ops.append((int(staging), int(nbytes), int(chunk), tuple(landing_core), int(slot), int(counter), list(routes), own))
@@ -118,7 +136,7 @@ class Sender:
         node = lambda coord: mesh.get_fabric_node_id(ttnn.MeshCoordinate(*coord))
         src = node(self.coord)
         directions, connection_nodes, route_keys, route_table, op_table, parsed_ops = [], [], [], [], [], []
-        for staging, nbytes, chunk, landing_core, slot, counter, routes, own in self.ops:
+        for k, (staging, nbytes, chunk, landing_core, slot, counter, routes, own) in enumerate(self.ops):
             route_ids = []
             for towards, kind, dst, hops in routes:
                 direction = ttnn.get_eth_forwarding_direction(src, node(towards))
@@ -134,17 +152,23 @@ class Sender:
             landing = mesh.worker_core_from_logical_core(ttnn.CoreCoord(*landing_core))
             # parity stride 0 and the counter as the control block: the kernel's parity is always 0 here
             op_table += [staging, nbytes, chunk, landing.x | (landing.y << 16), slot, 0, counter]
-            op_table += [len(route_ids) | (0 if own else OP_NO_OWN_SLOT)] + route_ids
+            more = (self.op_handovers[k] - 1) << OP_MORE_HANDOVERS_SHIFT
+            op_table += [len(route_ids) | (0 if own else OP_NO_OWN_SLOT) | more] + route_ids
             parsed_ops += [staging, nbytes, chunk, landing.x | (landing.y << 16), slot, 0, counter, len(route_ids), int(own)]
-            parsed_ops += route_ids
+            parsed_ops += ([self.op_handovers[k]] if self.handovers is not None else []) + route_ids
         num_routes = len(route_keys)
         assert num_routes <= cl.PACKET_HEADERS_PER_RISC, f"{num_routes} routes, {cl.PACKET_HEADERS_PER_RISC} packet headers"
         head = [self.ready_address | READY_IS_ADDRESS, len(self.ops), len(connection_nodes), num_routes]
         if self.served is not None:
             head[0] |= READY_HAS_SERVED
             head.append(self.served)
+        if self.handovers is not None:
+            head[0] |= READY_HAS_HANDOVERS
+            head.append(self.handovers)
+        flags = int(self.served is not None) | (2 if self.handovers is not None else 0)
         self.parsed = (
-            [self.PARSE_MAGIC, self.ready_address | READY_IS_ADDRESS, int(self.served is not None), self.served or 0]
+            [self.PARSE_MAGIC, self.ready_address | READY_IS_ADDRESS, flags, self.served or 0]
+            + ([self.handovers] if self.handovers is not None else [])
             + [len(self.ops), len(connection_nodes), num_routes]
             + route_table
             + parsed_ops
@@ -154,6 +178,8 @@ class Sender:
         parse_defines = []
         if self.parse_page is not None:
             parse_defines = [("HY4_COLLECTIVE_PARSE_ONLY", "1"), ("HY4_COLLECTIVE_PARSE_PAGE", f"{self.parse_page}u")]
+        if self.handovers is not None:
+            parse_defines = parse_defines + [("HY4_COLLECTIVE_HANDOVERS", "1")]
         kernel = ttnn.KernelDescriptor(
             kernel_source=f"{cl.KERNELS}/collective_sender.cpp",
             core_ranges=cl.core_set([self.sender_core]),

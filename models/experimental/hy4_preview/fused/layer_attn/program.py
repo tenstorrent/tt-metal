@@ -135,6 +135,80 @@ AP_TILES = L.LATENT // L.TILE  # 18 pool tiles: 16 of k_pass, 2 of k_rope
  AP_SCALE, AP_INVS, AP_E4M3, AP_ROWS, AP_POS, AP_FRAMES) = range(20)
 KV_STORE_KERNELS = Path(__file__).parent.parent / "kv_store" / "kernels"
 
+# ---- 16 token rows a pass (PLAN.md section 19): two sub-passes of 8 with a row mask ---------------------------------
+REDUCE16 = [(6, y) for y in range(8)]  # 8 reduce cores: a part of the doubled payload is what a part of 8 rows was
+M_CTL = 11  # merge cores: the number of chains, data-movement kernel -> merge kernel (attn_merge16_*.cpp)
+W_HAND = 32  # the sender core's hand-over words (collective_sender.cpp HY4_COLLECTIVE_HANDOVERS), 4 per op
+WORDS16 = W_HAND + 4 * 16
+
+
+class Layout:
+    """Row-dependent sizes and the arena offsets of a layer with ``rows`` token rows a pass (8: the module's
+    constants, which the assertions below hold it to; 16: PLAN.md section 19). ROW_TILE, PART and GROUP_BYTES stay
+    what they are at 16 rows: a partial is [8 heads, 32] tiles per token row, a group's payload the partials of the
+    8 rows of ONE sub-pass.
+
+    16 rows, by role: the sender core has X5's staging (twice the bytes), the two column staging slots (used in
+    turn by both sub-passes) and a row staging PER sub-pass; a merge core has the group's query landing (16-row
+    tiles) and a column and a row landing slot PER sub-pass (written by other chips: nothing orders a partner's
+    second payload behind this chip's use of the first); the reduce cores keep their landings' sizes because there
+    are twice as many of them; the hubs' buffers hold [16, 32] tiles."""
+
+    def __init__(self, rows):
+        assert rows in (L.ROWS, 2 * L.ROWS), rows
+        self.rows, self.subpasses = rows, rows // L.ROWS
+        self.row_tile = 2 * L.TILE * rows
+        self.payload = 2 * rows * HIDDEN
+        self.query_out = L.HEADS_PER_CHIP * P.LAT_TILES * self.row_tile
+        self.reduce = REDUCE if rows == L.ROWS else REDUCE16
+        t, k = self.row_tile, self.subpasses
+        # sender core
+        self.staging = 0
+        self.col = self.payload
+        self.row_stage = self.col + 2 * GROUP_BYTES
+        sender = self.row_stage + k * GROUP_BYTES
+        # reduce cores (a part is payload / len(reduce) = 24,576 B at 8 and at 16 rows)
+        self.landing1, self.landing2 = 0, 98_304
+        reduce = self.landing2 + 8 * self.payload // len(self.reduce)
+        # merge cores
+        self.m_query = 0
+        self.m_col = 4 * self.query_out
+        self.m_row = self.m_col + k * GROUP_BYTES
+        merge = self.m_row + k * GROUP_BYTES
+        # pre hub
+        self.pre_x = 0
+        self.pre_out = P.PRE_X_TILES * t
+        self.pre_stat = self.pre_out + (P.PRE_IDX + P.IDX_TILES) * t
+        self.pre_meta = self.pre_stat + 2 * t
+        self.pre_status = self.pre_meta + 1536
+        # query hub
+        self.q_x = 0
+        self.q_out = P.QUERY_X_TILES * t
+        self.q_meta = self.q_out + L.HEADS_PER_CHIP * P.LAT_TILES * t
+        self.q_status = self.q_meta + 1536
+        self.q_lanes = self.q_status + 1408
+        query = self.q_lanes + CHIPS * STAT_PAGE
+        # post hub
+        self.post_x = 0
+        self.post_out = P.POST_X_TILES * t
+        self.post_meta = self.post_out + (HIDDEN // L.TILE) * t
+        self.post_status = self.post_meta + 1536
+        post = self.post_status + 4 * P.STATUS_WORDS
+        # attention cores: one final partial per sub-pass
+        self.att_final = 0
+        self.roles = dict(sender=sender, reduce=reduce, merge=merge, query=query, post=post,
+                          pre=self.pre_status + 4 * P.STATUS_WORDS, attention=k * PART)
+        if rows == L.ROWS:
+            self.arena = ARENA_BYTES
+            assert (self.col, self.row_stage, sender) == (A_COL, A_ROW_STAGE, ARENA_BYTES)
+            assert (self.m_col, self.m_row, self.query_out) == (A_M_COL, A_M_ROW, QUERY_OUT)
+            assert (self.pre_out, self.pre_stat, self.pre_meta, self.pre_status) == (A_PRE_OUT, A_PRE_STAT, A_PRE_META, A_PRE_STATUS)
+            assert (self.q_out, self.q_meta, self.q_status, self.q_lanes) == (A_Q_OUT, A_Q_META, A_Q_STATUS, A_Q_LANES)
+            assert (self.post_out, self.post_meta, self.post_status) == (A_POST_OUT, A_POST_META, A_POST_STATUS)
+            assert self.payload == PAYLOAD and self.landing2 == A_LANDING2 and reduce <= ARENA_BYTES
+        else:
+            self.arena = -(-max(self.roles.values()) // 4096) * 4096
+
 
 def is_mock() -> bool:
     return tp.is_mock()
@@ -171,12 +245,17 @@ def _cb_roles(kernel):
     name = Path(str(kernel.kernel_source)).name
     ct = [int(v) for v in kernel.compile_time_args]
     named = {k: int(v) for k, v in kernel.named_compile_time_args}
-    if name in ("attn_merge_dm.cpp", "attn_merge_compute.cpp"):
+    if name in ("attn_merge_dm.cpp", "attn_merge_compute.cpp", "attn_merge16_dm.cpp", "attn_merge16_compute.cpp"):
         n_col, n_row = ct[0], ct[1]
         acc, send, sink, final, cb_in = (ct[2], ct[3]), (ct[4], ct[5]), ct[6], ct[7], ct[8]
         local = send if (n_col == 0 and n_row > 0) else acc
         if name == "attn_merge_dm.cpp":
             return {*local, sink, cb_in}, {final}
+        if name == "attn_merge16_dm.cpp":  # (and the number of chains for the merge kernel)
+            return {*local, sink, cb_in, ct[9]}, {final}
+        if name == "attn_merge16_compute.cpp":
+            push, pop = _cb_roles(_Renamed(kernel, "attn_merge_compute.cpp"))
+            return push, pop | {ct[14]}
         t = [(ct[9], ct[10]), (ct[11], ct[12])]
         push, pop, run, k = {final}, {sink}, local, 0
         for i in range(n_col):
@@ -208,6 +287,14 @@ def _cb_roles(kernel):
     if name.startswith("attn_") or name in ("collective_sender.cpp", "xfer_hub.cpp"):
         return set(), set()  # (the hub wrappers push nothing of their own: proj_hub.cpp only takes addresses)
     return None
+
+
+class _Renamed:
+    """A kernel descriptor's arguments under another source name (for _cb_roles)."""
+
+    def __init__(self, kernel, name):
+        self.kernel_source, self.compile_time_args = name, kernel.compile_time_args
+        self.named_compile_time_args = kernel.named_compile_time_args
 
 
 def cb_audit(desc):
@@ -270,6 +357,7 @@ class AttnLayer:
         append_keep=True,
         reader_frames=False,
         latent_scale=None,
+        rows=L.ROWS,
     ):
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
@@ -311,9 +399,16 @@ class AttnLayer:
         self.full, self.timing, self.wait_limit, self.fmt = full, timing, int(wait_limit), fmt
         grid = mesh_device.compute_with_storage_grid_size()
         self.grid = (grid.x, grid.y)
-        self.arena = tp.core_buffer(mesh_device, tp.grid_set(mesh_device), ARENA_BYTES, ttnn.uint32, width=256)
-        self.words = tp.core_buffer(mesh_device, tp.grid_set(mesh_device), 4 * A_WORDS, ttnn.uint32, width=A_WORDS)
-        self.rope = tp.core_buffer(mesh_device, [QUERY_HUB], 2 * ROW_TILE)  # cos | sin tiles of the rows' positions
+        # rows: token rows a pass. 16 (PLAN.md section 19; P2 only so far): two sub-passes of 8 with a row mask
+        # (set_mask), [16, 32] tiles in the projection groups (which then need a fidelity other than "custom_mm")
+        self.rows, self.lay = rows, Layout(rows)
+        assert rows == L.ROWS or (fidelity != "custom_mm" and append is None), "16 rows: P2 only, hifi_mm units"
+        self.n_words = A_WORDS if rows == L.ROWS else WORDS16
+        self.arena = tp.core_buffer(mesh_device, tp.grid_set(mesh_device), self.lay.arena, ttnn.uint32, width=256)
+        self.words = tp.core_buffer(mesh_device, tp.grid_set(mesh_device), 4 * self.n_words, ttnn.uint32, width=self.n_words)
+        self.rope = tp.core_buffer(mesh_device, [QUERY_HUB], 2 * self.lay.row_tile)  # cos | sin tiles of the rows' positions
+        # the pass's row mask (16 rows): one word, the same on every core; bit r = token row r is live
+        self.mask = None if rows == L.ROWS else tp.core_buffer(mesh_device, tp.grid_set(mesh_device), 64, ttnn.uint32, width=16)
         self.parse = tp.core_buffer(mesh_device, [SENDER], Sender.PARSE_PAGE_BYTES, ttnn.uint32) if parse_only else None
         ttnn.synchronize_device(mesh_device)
         self.arena_address = tp.address(self.arena)
@@ -323,14 +418,16 @@ class AttnLayer:
             self.topo,
             PRE_HUB,
             SENDER,
-            REDUCE,
-            PAYLOAD,
+            self.lay.reduce,
+            self.lay.payload,
             wait_limit=wait_limit,
             timing=timing,
-            arena=(self.arena, {"staging": A_STAGING, "landing1": A_LANDING1, "landing2": A_LANDING2}),
+            arena=(self.arena, {"staging": self.lay.staging, "landing1": self.lay.landing1, "landing2": self.lay.landing2}),
             x_address=self.at(A_PRE_X),
         )
         self.defines = self.t.defines + [("HY4A_WORDS", f"{self.words_address}u")]
+        if self.mask is not None:
+            self.defines += [("HY4A_ROWS16", "1"), ("HY4A_MASK", f"{tp.address(self.mask)}u")]
         self.include_paths = [str(KERNEL_DIR), str(tp.KERNEL_DIR), str(cl.KERNEL_DIR), str(P.KERNEL_DIR)]
 
         self.cfg = IHCConfig(dim=HIDDEN)
@@ -370,7 +467,7 @@ class AttnLayer:
     # ------------------------------------------------------------------------------------------ construction
     def at(self, offset) -> int:
         """The L1 address of arena offset ``offset`` (on whichever core uses it)."""
-        assert 0 <= offset < ARENA_BYTES and offset % 64 == 0, offset
+        assert 0 <= offset < self.lay.arena and offset % 64 == 0, offset
         return self.arena_address + offset
 
     def aword(self, index) -> int:
@@ -447,18 +544,21 @@ class AttnLayer:
             if prog is not None and free:
                 ttnn.deallocate(prog.weights)
                 ttnn.deallocate(prog.go)
+        lay = self.lay
+        rows_kw = {} if self.rows == L.ROWS else dict(rows=self.rows)
         self.pre = self._group(
             P.pre_program, lambda w: P.pre_units(w, gate_done=1), lw, PRE_RECT, PRE_HUB,
-            dict(x=A_PRE_X, out=A_PRE_OUT, stat=A_PRE_STAT, meta=A_PRE_META, status=A_PRE_STATUS), gate_done=1,
+            dict(x=lay.pre_x, out=lay.pre_out, stat=lay.pre_stat, meta=lay.pre_meta, status=lay.pre_status), gate_done=1,
+            **rows_kw,
         )
         self.query = self._group(
             P.query_program, P.query_units, lw, QUERY_RECT, QUERY_HUB,
-            dict(x=A_Q_X, out=A_Q_OUT, stat=A_Q_OUT, meta=A_Q_META, status=A_Q_STATUS),
+            dict(x=lay.q_x, out=lay.q_out, stat=lay.q_out, meta=lay.q_meta, status=lay.q_status), **rows_kw,
         )
         self.post = self._group(
             P.post_program, lambda w: P.post_units(w, o_ct=POST_O_CT), lw, POST_RECT, POST_HUB,
-            dict(x=A_POST_X, out=A_POST_OUT, stat=A_POST_OUT, meta=A_POST_META, status=A_POST_STATUS),
-            cores=POST_CORES, o_ct=POST_O_CT,
+            dict(x=lay.post_x, out=lay.post_out, stat=lay.post_out, meta=lay.post_meta, status=lay.post_status),
+            cores=POST_CORES, o_ct=POST_O_CT, **rows_kw,
         )
         self._programs = {}
         if self.append is not None:  # the layer's kv norm weight goes where the latent row is finished
@@ -784,6 +884,7 @@ class AttnLayer:
         if layer is not None:
             with self._bound(layer):
                 return self.p1(post)
+        assert self.rows == L.ROWS, "P1 at 16 rows is not built (PLAN.md section 19, rung (c))"
         key = ("p1", post)
         if key not in self._programs:
             assert self.pre is not None and self.table is not None, "set_weights and set_site first"
@@ -846,11 +947,16 @@ class AttnLayer:
         merge_set = rect_set((MERGE[0], MERGE[-1]))
         b0, b1 = ttnn.DataMovementProcessor.RISCV_0, ttnn.DataMovementProcessor.RISCV_1
         desc = ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[])
+        # 16 rows (PLAN.md section 19): the attention queues the 16 rows on the 8 S-blocks and leaves two final
+        # partials per attention core; X4, the merges and ctx run sub-pass by sub-pass (the 16-row kernels and the
+        # sender's hand-over words); post and X5 take [16, 32] tiles once
+        lay, r16 = self.lay, self.rows != L.ROWS
 
         # sparse attention: queries from the landings, partials at a fixed address
         lio = LayerIo(
-            arena, A_ATT_FINAL, self.aword(W_QGO), self.at(A_M_QUERY), MERGE, self.aword(W_LOCAL), SENDER,
+            arena, lay.att_final, self.aword(W_QGO), self.at(lay.m_query), MERGE, self.aword(W_LOCAL), SENDER,
             self.aword(W_CGROUP), own_group=r, keep_out=self.keep_out,
+            mask=tp.address(self.mask) if r16 else None,
         )
         d = sm.attend_program(self.kv, self.sel, self.q, self.out, self.cache_layer, layer_io=lio, chip=chip)
         desc.kernels = list(desc.kernels) + list(d.kernels)
@@ -861,48 +967,58 @@ class AttnLayer:
             q_need = sum(1 for cc in topo.chips if topo.chip(cc) // 4 == i)
             head = [q_need, int(stage == "all" and i in rows), int(stage == "all" and i in cols), i]
             rt[x][y] = head + [att(b, i) for b in range(len(sm.blocks))] + merge_words
-        desc.kernels = list(desc.kernels) + [self._dm("attn_relay.cpp", merge_set, rt, b0, ttnn.NOC.NOC_0)]
-        io = [self.kv, self.sel, self.q, self.out] + sm.io_extra()
+        relay = "attn_relay16.cpp" if r16 else "attn_relay.cpp"
+        desc.kernels = list(desc.kernels) + [self._dm(relay, merge_set, rt, b0, ttnn.NOC.NOC_0)]
+        io = [self.kv, self.sel, self.q, self.out] + sm.io_extra() + ([self.mask] if r16 else [])
         if stage != "all":
             return desc, io
 
         sender = Sender(
             self.mesh, coord, SENDER, ready, self.wait_limit, served=self.aword(W_SERVED),
             parse_page=tp.address(self.parse) if self.parse_only else None,
+            handovers=self.aword(W_HAND) if r16 else None,
         )
         if not root:
             t.reduce_ops(sender, coord)
         chunk = min(t.chunk, GROUP_BYTES)
         col_ops = {}
         virtual = self.virtual is not None
+        # (16 rows: an op is handed over once per sub-pass, with its landing slot and its staging slot in the
+        # hand-over words: the op's own addresses are those of slot 0)
+        hand = dict(handovers=lay.subpasses) if r16 else {}
         for g in rows:  # this chip's partials of head group g: to the chip of mesh row g in its column
-            slot = self.at(A_COL) + (len(col_ops) % 2) * GROUP_BYTES
+            slot = self.at(lay.col) + (0 if r16 else (len(col_ops) % 2) * GROUP_BYTES)
             if virtual:
-                col_ops[g] = sender.op(slot, GROUP_BYTES, chunk, VIRT, self.at(0), self.aword(W_COLARR), [], own=True)
+                col_ops[g] = sender.op(slot, GROUP_BYTES, chunk, VIRT, self.at(0), self.aword(W_COLARR), [], own=True, **hand)
             else:
                 col_ops[g] = sender.op(
-                    slot, GROUP_BYTES, chunk, MERGE[r], self.at(A_M_COL), self.aword(W_COLARR), [unicast((g, c))], own=False
+                    slot, GROUP_BYTES, chunk, MERGE[r], self.at(lay.m_col), self.aword(W_COLARR), [unicast((g, c))], own=False,
+                    **hand,
                 )
         row_op = NONE
         if cols and virtual:
             row_op = sender.op(
-                self.at(A_ROW_STAGE), GROUP_BYTES, chunk, VIRT, self.at(GROUP_BYTES), self.aword(W_ROWARR), [], own=True
+                self.at(lay.row_stage), GROUP_BYTES, chunk, VIRT, self.at(lay.subpasses * GROUP_BYTES), self.aword(W_ROWARR), [],
+                own=True, **hand,
             )
         elif cols:
             whole = topo.whole_mesh and topo.mesh_shape[1] > 1
             routes = mesh_branches(topo.mesh_shape, coord)[:2] if whole else [unicast((r, k)) for k in cols]
             row_op = sender.op(
-                self.at(A_ROW_STAGE), GROUP_BYTES, chunk, MERGE[c], self.at(A_M_ROW), self.aword(W_ROWARR), routes, own=False
+                self.at(lay.row_stage), GROUP_BYTES, chunk, MERGE[c], self.at(lay.m_row), self.aword(W_ROWARR), routes,
+                own=False, **hand,
             )
         # the coordinator on the sender core's second processor
         sx, sy = SENDER
         rt = ttnn.RuntimeArgs()
         rt[sx][sy] = (
-            [r, self.at(A_ATT_FINAL), PART, self.at(A_COL), GROUP_BYTES, ready, row_op]
+            [r, self.at(lay.att_final), PART, self.at(lay.col), GROUP_BYTES, ready, row_op]
+            + ([self.aword(W_HAND)] if r16 else [])
             + [col_ops.get(g, NONE) for g in range(8)]
             + [att(u, 0) for u in range(L.ROWS)]
         )
-        desc.kernels = list(desc.kernels) + [self._dm("attn_coord.cpp", tp.core_set([SENDER]), rt, b1, ttnn.NOC.NOC_1)]
+        coord_kernel = "attn_coord16.cpp" if r16 else "attn_coord.cpp"
+        desc.kernels = list(desc.kernels) + [self._dm(coord_kernel, tp.core_set([SENDER]), rt, b1, ttnn.NOC.NOC_1)]
         # the merge cores
         ct = [len(rows), len(cols), M_ACC_MS, M_ACC_O, M_SEND_MS, M_SEND_O, M_SINK, M_FINAL, M_IN]
         col_mask, row_mask = sum(1 << g for g in rows), sum(1 << k for k in cols)
@@ -914,8 +1030,8 @@ class AttnLayer:
         rt = ttnn.RuntimeArgs()
         for u, (x, y) in enumerate(MERGE):
             rt[x][y] = [
-                u, c, col_mask, row_mask, att(u, r), self.at(A_ATT_FINAL), self.at(A_M_COL), self.at(A_M_ROW),
-                self.noc_word(SENDER), self.at(A_ROW_STAGE), self.noc_word(POST_HUB), self.at(A_POST_X),
+                u, c, col_mask, row_mask, att(u, r), self.at(lay.att_final), self.at(lay.m_col), self.at(lay.m_row),
+                self.noc_word(SENDER), self.at(lay.row_stage), self.noc_word(POST_HUB), self.at(lay.post_x),
             ] + merge_words + sink_words
         # what the merge kernel's unpack side waits for against what its data-movement kernel pushes in EVERY
         # outcome (feed_audit): cb_in gets exactly n_col + n_row partials (attn_merge_dm.cpp pull_stage tops up to
@@ -941,13 +1057,14 @@ class AttnLayer:
         scale = int.from_bytes(np.float32(sm.cfg.scale).tobytes(), "little")
         desc.kernels = list(desc.kernels) + [
             self._dm(
-                "attn_merge_dm.cpp", merge_set, rt, b1, ttnn.NOC.NOC_1, ct=ct,
+                "attn_merge16_dm.cpp" if r16 else "attn_merge_dm.cpp", merge_set, rt, b1, ttnn.NOC.NOC_1,
+                ct=ct + ([M_CTL] if r16 else []),
                 defines=[("HY4A_SINK_ARGS", "1")] if self.sink_args else [],
             ),
             ttnn.KernelDescriptor(
-                kernel_source=str(KERNEL_DIR / "attn_merge_compute.cpp"),
+                kernel_source=str(KERNEL_DIR / ("attn_merge16_compute.cpp" if r16 else "attn_merge_compute.cpp")),
                 core_ranges=merge_set,
-                compile_time_args=ct + [M_T0_MS, M_T0_O, M_T1_MS, M_T1_O, scale],
+                compile_time_args=ct + [M_T0_MS, M_T0_O, M_T1_MS, M_T1_O, scale] + ([M_CTL] if r16 else []),
                 config=ttnn.ComputeConfigDescriptor(
                     math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=self.merge_fp32, math_approx_mode=False
                 ),
@@ -967,12 +1084,16 @@ class AttnLayer:
             self._tiny_cb(merge_set, M_T1_O, 16),
             sink,
         ]
+        if r16:  # one word from the data-movement kernel to the merge kernel: how many chains
+            fmt = ttnn.CBFormatDescriptor(buffer_index=M_CTL, data_format=ttnn.bfloat16, page_size=64)
+            desc.cbs = list(desc.cbs) + [ttnn.CBDescriptor(total_size=64, core_ranges=merge_set, format_descriptors=[fmt])]
         # the post group
         d, _ = self.post.descriptor()
         self._wrap_hub(
             self.post, d, "attn_post_hub.cpp",
-            [self.post.done_units(0), self.post.done_address(0), self.at(A_POST_OUT), len(MERGE), self.noc_word(PRE_HUB),
-             self.at(A_PRE_OUT) + P.PRE_GATE * ROW_TILE, P.PRE_GATE_TILES * ROW_TILE, L.HEADS_PER_CHIP * P.POST_CTX_TILES]
+            [self.post.done_units(0), self.post.done_address(0), self.at(lay.post_out), len(MERGE), self.noc_word(PRE_HUB),
+             self.at(lay.pre_out) + P.PRE_GATE * lay.row_tile, P.PRE_GATE_TILES * lay.row_tile,
+             L.HEADS_PER_CHIP * P.POST_CTX_TILES]
             + t.feed_args(coord),
         )
         desc.kernels = list(desc.kernels) + list(d.kernels)
@@ -1020,6 +1141,16 @@ class AttnLayer:
     # ------------------------------------------------------------------------------------------ host side
     def _replicated(self, data, dtype, layout=ttnn.ROW_MAJOR_LAYOUT):
         return ttnn.from_torch(data, dtype=dtype, layout=layout, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))
+
+    def set_mask(self, mask=0xFFFF):
+        """The pass's row mask (16 rows): bit r = token row r is live. A host write of one word per core; a row that
+        is not live must also have a zero count in the selection table's count row."""
+        assert self.mask is not None and 0 <= mask < (1 << self.rows)
+        words = torch.zeros(self.grid[0] * self.grid[1], 16, dtype=torch.int32)
+        words[:, 0] = mask
+        ttnn.synchronize_device(self.mesh)
+        ttnn.copy_host_to_device_tensor(self._replicated(words, ttnn.uint32), self.mask)
+        ttnn.synchronize_device(self.mesh)
 
     def set_streams(self, x):
         """[8, 4, 6144] -> the root's streams (written to every chip: only the root's are used)."""
@@ -1095,7 +1226,7 @@ class AttnLayer:
         """A chip's arena as bytes [cores, ARENA_BYTES]; core (x, y) is row y * grid_x + x."""
         ttnn.synchronize_device(self.mesh)
         t = ttnn.to_torch(ttnn.get_device_tensors(self.arena)[self.topo.chip(coord)])
-        return t.to(torch.int32).numpy().astype(np.uint32).reshape(self.grid[0] * self.grid[1], ARENA_BYTES // 4).view(np.uint8)
+        return t.to(torch.int32).numpy().astype(np.uint32).reshape(self.grid[0] * self.grid[1], self.lay.arena // 4).view(np.uint8)
 
     def arena_bytes(self, image, core, offset, nbytes) -> bytes:
         return image[self._core_index(core), offset : offset + nbytes].tobytes()
@@ -1109,7 +1240,7 @@ class AttnLayer:
         if self._shadow is None:
             self._shadow = {}
         for (coord, core), items in updates.items():
-            image = self._shadow.setdefault(self.topo.chip(coord), np.zeros((cores, ARENA_BYTES), dtype=np.uint8))
+            image = self._shadow.setdefault(self.topo.chip(coord), np.zeros((cores, self.lay.arena), dtype=np.uint8))
             for offset, raw in items:
                 image[self._core_index(core), offset : offset + len(raw)] = np.frombuffer(bytes(raw), dtype=np.uint8)
         zero = None
@@ -1118,7 +1249,7 @@ class AttnLayer:
             if chip in self._shadow:
                 data = torch.from_numpy(self._shadow[chip].view(np.int32).reshape(-1, 256).copy())
             else:
-                zero = torch.zeros(cores * ARENA_BYTES // 1024, 256, dtype=torch.int32) if zero is None else zero
+                zero = torch.zeros(cores * self.lay.arena // 1024, 256, dtype=torch.int32) if zero is None else zero
                 data = zero
             shards.append(ttnn.from_torch(data, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT))
         ttnn.synchronize_device(self.mesh)
@@ -1129,7 +1260,7 @@ class AttnLayer:
         ttnn.synchronize_device(self.mesh)
         tensors = ttnn.get_device_tensors(self.words)
         return {
-            c: ttnn.to_torch(tensors[self.topo.chip(c)]).reshape(-1, A_WORDS).to(torch.int64) & 0xFFFFFFFF
+            c: ttnn.to_torch(tensors[self.topo.chip(c)]).reshape(-1, self.n_words).to(torch.int64) & 0xFFFFFFFF
             for c in self.topo.chips
         }
 
@@ -1154,7 +1285,7 @@ class AttnLayer:
 
     def reset_words(self):
         """This piece's words to zero (after P1 ran alone: the X3 arrivals nobody took)."""
-        zeros = torch.zeros(self.grid[0] * self.grid[1], A_WORDS, dtype=torch.int32)
+        zeros = torch.zeros(self.grid[0] * self.grid[1], self.n_words, dtype=torch.int32)
         ttnn.synchronize_device(self.mesh)
         ttnn.copy_host_to_device_tensor(self._replicated(zeros, ttnn.uint32), self.words)
         ttnn.synchronize_device(self.mesh)
@@ -1167,7 +1298,7 @@ class AttnLayer:
     def reset(self):
         """After a run that left a status: every word to zero (transport, this piece, the groups' go words)."""
         self.t.reset()
-        zeros = torch.zeros(self.grid[0] * self.grid[1], A_WORDS, dtype=torch.int32)
+        zeros = torch.zeros(self.grid[0] * self.grid[1], self.n_words, dtype=torch.int32)
         ttnn.copy_host_to_device_tensor(self._replicated(zeros, ttnn.uint32), self.words)
         for prog, rect in ((self.pre, PRE_RECT), (self.query, QUERY_RECT), (self.post, POST_RECT)):
             (x0, y0), (x1, y1) = rect
@@ -1231,7 +1362,7 @@ class AttnLayer:
         cores = self.grid[0] * self.grid[1]
         shards = []
         for chip in range(self.mesh.get_num_devices()):
-            data = torch.zeros(cores, A_WORDS, dtype=torch.int32)
+            data = torch.zeros(cores, self.n_words, dtype=torch.int32)
             for (coord, core), words in values.items():
                 if self.topo.chip(coord) == chip:
                     for index, value in words.items():

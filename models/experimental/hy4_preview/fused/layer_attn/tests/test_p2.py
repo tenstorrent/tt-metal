@@ -72,6 +72,9 @@ class Case2:
             kw["merge_fp32"] = MERGE_FP32 == "1"
         if SINK_ARGS is not None:
             kw.setdefault("sink_args", SINK_ARGS == "1")
+        self.n_rows = kw.get("rows", L.ROWS)  # token rows a pass (16: PLAN.md section 19)
+        if self.n_rows != L.ROWS and len(counts) == L.ROWS:
+            counts = list(counts) + list(counts[::-1])
         self.a = a = A.AttnLayer(mesh_device, chips=chips, fidelity=FID, **kw)
         a.set_site([site_params(1)], 0, hy4_tensors(["model.layers.1.input_layernorm.weight"])[0])
         a.set_weights(self.lw)
@@ -82,7 +85,7 @@ class Case2:
         self.q_lat = torch.randn(cfg.heads, cfg.users, cfg.width, generator=g).to(torch.bfloat16).float()
         self.sink = torch.randn(cfg.heads, generator=g)
         self.gates = {
-            c: torch.sigmoid(torch.randn(L.ROWS, L.HEADS_PER_CHIP * L.V, generator=g)).to(torch.bfloat16).float() for c in ALL
+            c: torch.sigmoid(torch.randn(self.n_rows, L.HEADS_PER_CHIP * L.V, generator=g)).to(torch.bfloat16).float() for c in ALL
         }
         a.set_cache(cfg, self.kv, self.sel, 0, keep_out=keep_out)
         a.set_sink(self.sink)
@@ -103,7 +106,7 @@ class Case2:
     def make_storage(self, counts):
         """Sets cfg, kv (the packed rows, the same on every chip), lists (every user's rows, the same on every
         chip) and sel (the selection table)."""
-        self.cfg = cfg = SL.SparseMlaConfig(rows_per_slot=1024, num_layers=1)
+        self.cfg = cfg = SL.SparseMlaConfig(rows_per_slot=1024, num_layers=1, users=getattr(self, "n_rows", L.ROWS))
         latent, rope = hs.random_latents(cfg.users, cfg.rows_per_slot, cfg, seed=3)
         packed = hs.pack_rows(self.mesh, latent[:, None], rope[:, None])
         self.kv = ttnn.to_memory_config(packed, hs.kv_memory_config(self.mesh, cfg))
@@ -321,6 +324,28 @@ def test_mock(mesh_device):
     a.run_p1(post=True)
     cb_report(mesh_device, a, lambda c: a._p2_chip(c, "all"), (("root", (0, 0)), ("head", (1, 0)), ("other", (0, 1))), program="p2")
     logger.info("HY4_MK8A p2 mock: P2 and its attention stage compiled")
+
+
+@galaxy
+def test_mock16(mesh_device):
+    """P2 at 16 token rows (two sub-passes of 8, a row mask; PLAN.md section 19): compiles the 32 programs and
+    checks every buffer against L1; the arena's use by role and the worst core."""
+    if not A.is_mock():
+        pytest.skip("the mock's compile and size check")
+    before = ttnn.get_memory_view(mesh_device, ttnn.BufferType.L1).total_bytes_allocated_per_bank
+    case = Case2(mesh_device, rows=16, sink_args=True)
+    a = case.a
+    logger.info(
+        f"HY4_MK8A p2 mock 16 rows: arena {a.lay.arena} B (by role {a.lay.roles}), words {4 * a.n_words} B, L1 address "
+        f"space taken by persistent tensors {a.l1_bytes()} B per core ({before} B before the layer was built)"
+    )
+    a.run_p2("attention")
+    a.run_p2()
+    cb_report(mesh_device, a, lambda c: a._p2_chip(c, "all"), (("root", (0, 0)), ("head", (1, 0)), ("other", (0, 1))), program="p2")
+    for coord in ((0, 0), (1, 0), (0, 1)):
+        ops = a.parsed.get(("p2", coord))
+        logger.info(f"HY4_MK8A p2 mock 16 rows chip {coord}: sender ops {ops[5] if ops else 0} of 16")
+    logger.info("HY4_MK8A p2 mock 16 rows: P2 and its attention stage compiled")
 
 
 def stage_times(case, label):

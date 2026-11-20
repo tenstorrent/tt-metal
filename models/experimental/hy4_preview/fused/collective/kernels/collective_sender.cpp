@@ -72,6 +72,26 @@ constexpr uint32_t READY_IS_ADDRESS = 1u << 31;
 constexpr uint32_t READY_HAS_SERVED = 1u << 30;
 constexpr uint32_t OP_ROUTES_MASK = 0xFFu;
 constexpr uint32_t OP_NO_OWN_SLOT = 1u << 8;
+#ifdef HY4_COLLECTIVE_HANDOVERS
+// One more form a program may ask for: HY4_COLLECTIVE_HANDOVERS (a define; without it this file is the text it was) and the first argument with bit
+// 29 set (READY_HAS_HANDOVERS; with bits 31 and 30 only): one more argument follows the served word's address,
+// the address of a persistent, host-zeroed table on this core, four words per op, the "hand-over words", and
+// bits 16..23 of an op's routes word say how many MORE times than once the op is handed over in the program.
+// Whoever hands op k over writes, BEFORE it adds the ready bit:
+//     word 4 k        1 << 31 | the payload bytes of this hand-over (0 .. the op's bytes)
+//     word 4 k + 1    a byte offset added to the op's landing slot for this hand-over
+//     word 4 k + 2    a byte offset added to the op's staging address for this hand-over
+//     (word 4 k + 3 is not read)
+// A first word without bit 31 means the op's own bytes, slot and staging. A hand-over of 0 bytes sends nothing, copies
+// nothing and counts no arrival anywhere: it only ends that hand-over of the op (a payload none of whose rows is
+// live). After every hand-over the sender takes the op's ready bit off the ready word itself, then adds the
+// op's bit to the served word; the next hand-over of the same op may be made only after its served bit was seen
+// and taken off (so neither word ever gets a second add of the same bit). The kernel ends when every op has had
+// all its hand-overs.
+constexpr uint32_t READY_HAS_HANDOVERS = 1u << 29;
+constexpr uint32_t OP_MORE_HANDOVERS_SHIFT = 16;
+constexpr uint32_t HANDOVER_VALID = 1u << 31;
+#endif
 
 namespace {
 
@@ -88,6 +108,9 @@ struct Op {
     uint32_t num_routes;
     uint32_t own_slot;    // 0: the payload goes to the routes only (OP_NO_OWN_SLOT)
     uint32_t route_args;  // index of this op's first route index argument
+#ifdef HY4_COLLECTIVE_HANDOVERS
+    uint32_t handovers;   // how many times the op is handed over in the program (1 unless the table says more)
+#endif
 };
 
 }  // namespace
@@ -101,7 +124,13 @@ void kernel_main() {
     const uint32_t routes_given = get_arg_val<uint32_t>(arg++);
     const bool has_served = (ready_word & READY_IS_ADDRESS) != 0 && (ready_word & READY_HAS_SERVED) != 0;
     const uint32_t served_address = has_served ? get_arg_val<uint32_t>(arg++) : 0;
+#ifdef HY4_COLLECTIVE_HANDOVERS
+    const bool has_handovers = has_served && (ready_word & READY_HAS_HANDOVERS) != 0;
+    const uint32_t handover_table = has_handovers ? get_arg_val<uint32_t>(arg++) : 0;
+    const uint32_t ready_id = has_served ? (ready_word & ~(READY_HAS_SERVED | READY_HAS_HANDOVERS)) : ready_word;
+#else
     const uint32_t ready_id = has_served ? (ready_word & ~READY_HAS_SERVED) : ready_word;
+#endif
     const size_t route_table = arg;
     arg += routes_given * ROUTE_ARGS;
 
@@ -118,6 +147,9 @@ void kernel_main() {
         const uint32_t routes_word = get_arg_val<uint32_t>(arg++);
         op.num_routes = routes_word & OP_ROUTES_MASK;
         op.own_slot = (routes_word & OP_NO_OWN_SLOT) ? 0u : 1u;
+#ifdef HY4_COLLECTIVE_HANDOVERS
+        op.handovers = has_handovers ? ((routes_word >> OP_MORE_HANDOVERS_SHIFT) & 0xFFu) + 1u : 1u;
+#endif
         op.route_args = arg;
         arg += op.num_routes;
     }
@@ -128,8 +160,16 @@ void kernel_main() {
         uint32_t n = 0;
         page[n++] = 0x50415253u;
         page[n++] = ready_id;
+#ifdef HY4_COLLECTIVE_HANDOVERS
+        page[n++] = (has_served ? 1u : 0u) | (has_handovers ? 2u : 0u);
+        page[n++] = served_address;
+        if (has_handovers) {  // (two more kinds of word in the page: this one, and each op's hand-overs)
+            page[n++] = handover_table;
+        }
+#else
         page[n++] = has_served ? 1u : 0u;
         page[n++] = served_address;
+#endif
         page[n++] = num_ops;
         page[n++] = num_connections;
         page[n++] = routes_given;
@@ -149,6 +189,11 @@ void kernel_main() {
             page[n++] = op.ctrl;
             page[n++] = op.num_routes;
             page[n++] = op.own_slot;
+#ifdef HY4_COLLECTIVE_HANDOVERS
+            if (has_handovers) {
+                page[n++] = op.handovers;
+            }
+#endif
             for (uint32_t i = 0; i < op.num_routes; ++i) {
                 page[n++] = get_arg_val<uint32_t>(op.route_args + i);
             }
@@ -196,6 +241,12 @@ void kernel_main() {
     uint32_t served_bits = 0;
     const uint32_t all_ops = num_ops >= 32 ? 0xFFFFFFFFu : ((1u << num_ops) - 1u);
     uint32_t pending = all_ops;
+#ifdef HY4_COLLECTIVE_HANDOVERS
+    uint32_t left[MAX_OPS];  // hand-overs each op still has to get
+    for (uint32_t k = 0; k < num_ops; ++k) {
+        left[k] = ops[k].handovers;
+    }
+#endif
 #if HY4_COLLECTIVE_WAIT_LIMIT != 0
     uint32_t polls = 0;
 #endif
@@ -207,7 +258,24 @@ void kernel_main() {
             if ((pending & (1u << k)) == 0 || ((bits >> (2 * k)) & 3u) == 0) {
                 continue;
             }
+#ifdef HY4_COLLECTIVE_HANDOVERS
+            // This hand-over's bytes and landing offset. They were written before the ready bit this pass saw was
+            // added, and the cache was invalidated before that bit was read.
+            Op now = ops[k];
+            if (has_handovers) {
+                volatile tt_l1_ptr uint32_t* words = hy4_collective::word(handover_table + 16 * k);
+                const uint32_t first = words[0];
+                if (first & HANDOVER_VALID) {
+                    const uint32_t bytes = first & ~HANDOVER_VALID;
+                    now.bytes = bytes < now.bytes ? bytes : now.bytes;
+                    now.slot += words[1];
+                    now.staging += words[2];
+                }
+            }
+            const Op& op = now;
+#else
             const Op& op = ops[k];
+#endif
             if (pending == all_ops) {
                 stamps[2] = hy4_collective::now();
             }
@@ -218,6 +286,9 @@ void kernel_main() {
             const uint64_t counter =
                 get_noc_addr(lx, ly, op.ctrl + hy4_collective::CTRL_COUNTER + 16 * parity);
 
+#ifdef HY4_COLLECTIVE_HANDOVERS
+            if (op.bytes != 0) {  // (a hand-over of 0 bytes: nothing is copied, sent or counted)
+#endif
             // This chip's own slot.
             if (op.own_slot) {
                 noc_async_write(op.staging, get_noc_addr(lx, ly, slot), op.bytes);
@@ -252,8 +323,24 @@ void kernel_main() {
             if (op.own_slot) {
                 noc_semaphore_inc(counter, 1);
             }
+#ifdef HY4_COLLECTIVE_HANDOVERS
+            }
+            if (has_handovers) {
+                // The op's ready bit comes off the word now, before its served bit is added: whoever hands the op
+                // over again adds the ready bit only after it has seen the served bit.
+                noc_semaphore_inc(get_noc_addr(reinterpret_cast<uint32_t>(ready)), 0u - (1u << (2 * k + parity)));
+                noc_async_atomic_barrier();
+                if (--left[k] == 0) {
+                    pending &= ~(1u << k);
+                }
+            } else {
+                served_bits += 1u << (2 * k + parity);
+                pending &= ~(1u << k);
+            }
+#else
             served_bits += 1u << (2 * k + parity);
             pending &= ~(1u << k);
+#endif
             if (has_served) {
                 noc_semaphore_inc(get_noc_addr(served_address), 1u << k);
             }
