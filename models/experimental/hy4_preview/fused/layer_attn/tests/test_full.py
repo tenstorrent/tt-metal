@@ -395,6 +395,26 @@ class FullQueryCase(FullCase):
         self.a.set_positions(self.positions)
         self.scan.set_contexts(self.contexts)
         ttnn.synchronize_device(self.mesh)
+        self.prefill_absent()
+
+    def prefill_absent(self):
+        """A rung on a part of the mesh: what the chips that do not take part would have landed on the idx core,
+        from the reference's estimate (their index heads' queries; the head weights when chip 22 is absent), so that
+        the scan scores with all 32 heads. (A host write of the whole arena, mesh idle: P1 rewrites everything else
+        P2 reads from it.)"""
+        a = self.a
+        est_q, est_w = self.estimate[self.step_no]
+        bf = lambda t: t.to(torch.bfloat16).float()
+        updates = {}
+        for chip in range(CHIPS):
+            coord = (chip // 4, chip % 4)
+            if coord in a.topo.chips:
+                continue
+            head_w = bf(est_w) if (L.pool_of(chip, True) or ("", 0))[0] == "head_w" else None
+            for key, items in a.idx_prefill(coord, bf(est_q[:, :, chip]), head_w).items():
+                updates.setdefault(key, []).extend(items)
+        if updates:
+            a.write_arena(updates)
 
     def make_storage(self, counts):
         # the reference's estimate of each step's query and head weights on the golden's input (the device's query is
@@ -412,10 +432,13 @@ class FullQueryCase(FullCase):
         self.estimate = {}
         with torch.no_grad():
             w = self.indexer.head_weights(x)
+            # (the device's query is without q_a's norm scalar, one positive factor per token row)
+            q_a = torch.nn.functional.linear(x, self.ref.q_a_proj).double()
+            norm = torch.rsqrt(q_a.pow(2).mean(dim=1) + self.ref.cfg.norm_eps).float()
             for step in (1, 2):
                 (cos, sin), _ = self.rope_of(step)
                 q_resid, _, _ = self.ref.latent(x, cos, sin)
-                q = frames.index_to_device(self.indexer.queries(q_resid, cos, sin), L.ROPE)  # [8, 32, 128]
+                q = frames.index_to_device(self.indexer.queries(q_resid, cos, sin), L.ROPE) / norm[:, None, None]  # [8, 32, 128]
                 self.estimate[step] = (q.transpose(1, 2).contiguous(), w)  # (device_query's form [8, 128, 32], [8, 32])
         super().make_storage(counts)
 
@@ -477,6 +500,8 @@ class FullQueryCase(FullCase):
         """The query and multipliers the scan read (Scan.qt and the step pages, from DRAM): the same on every chip,
         and the host's assembly of the tiles as they landed on the first chip's idx core. Sets qt, s (what the
         exact scores are taken with). Returns the failures."""
+        from models.experimental.hy4_preview.tests.common import pcc
+
         failed = []
         a, scan = self.a, self.scan
         qts, pages = [], []
@@ -494,14 +519,13 @@ class FullQueryCase(FullCase):
         ok_q, ok_w = torch.equal(qts[0], dev_q), torch.equal(pages[0], want)
         est_q, est_w = self.estimate[self.step_no]
         mine = self.landed(self.scan_coords[0])[0::2]  # (index head h is chip h's: the heads of the chips that take part)
-        from models.experimental.hy4_preview.tests.common import pcc
-
+        w_pcc = pcc(est_w, got["head_w"]) if float(got["head_w"].abs().max()) > 0 else float("nan")
         logger.info(
             f"HY4_MK8A full query step {self.step_no}: Scan.qt and the step pages the same on {same} of {len(qts)} chips; "
             f"Scan.qt {'equals' if ok_q else 'DIFFERS from'} the assembly of the landed tiles, the step pages (context, "
             f"multipliers = the landed head weights, nothing else) {'as wanted' if ok_w else 'DIFFER'}; the device's query "
             f"against the reference's on the golden input (heads of the chips that take part) pcc "
-            f"{pcc(est_q.transpose(1, 2)[:, mine], dev_q[:, mine]):.5f}, head weights {pcc(est_w, got['head_w']):.5f}"
+            f"{pcc(est_q.transpose(1, 2)[:, mine], dev_q[:, mine]):.5f}, head weights {w_pcc:.5f}"
         )
         if same != len(qts) or not ok_q or not ok_w:
             failed.append(f"the scan's query tensors: the same on {same} of {len(qts)} chips, assembly {ok_q}, step pages {ok_w}")
@@ -520,12 +544,17 @@ class FullQueryCase(FullCase):
                 if chip in present:
                     want.setdefault(chip, []).append((u, row))
         changed = 0
+        if not want:
+            return
+        # (an FP8 tensor is read through the mesh composer only: all 32 stores, 8 slots each)
+        everything = ttnn.to_torch(self.kv, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0))
         for chip, items in want.items():
-            physical = ttnn.to_torch(ttnn.get_device_tensors(self.kv)[chip])
+            physical = everything[chip * self.cfg.users : (chip + 1) * self.cfg.users]
             for u, row in items:
-                value = reconstruct_scaled_fp8_kv_cache(physical[u : u + 1, :, row : row + 1], geometry).float().reshape(-1)
+                value = reconstruct_scaled_fp8_kv_cache(physical[u : u + 1, :, row : row + 1].clone(), geometry).float().reshape(-1)
                 changed += int(not torch.equal(value, self.small_rows[u][row % SMALL]))
                 self.appended.setdefault((chip, u), {})[row] = value
+        del everything
         logger.info(
             f"HY4_MK8A full query step {self.step_no}: latent rows of the own positions read back from their owner chips' "
             f"stores: {sum(len(v) for v in want.values())}, of which {changed} differ from the slab's row (written by P1's append)"

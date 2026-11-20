@@ -237,7 +237,8 @@ def check_golden(case, label):
         rec[0, recorded[u][recorded[u] <= p_u]] = True
         kth = float(scores[0].topk(isc.TOPK).values[-1])
         spread = float(scores[0].topk(isc.TOPK).values[0]) - kth
-        tol = max(abs(kth), spread) / 64  # two steps of a BF16 score at the cut's magnitude
+        # (the device ranks BF16 scores, not centred: a score of the cut's magnitude m has a step of m / 256 to m / 128)
+        tol = max(abs(kth), spread) / 64
         c_ref = compare_selection(scores, ref, mine, isc.TOPK, tol)
         c_rec = compare_selection(scores, rec, mine, isc.TOPK, tol)
         c_self = compare_selection(scores, rec, ref, isc.TOPK, tol)
