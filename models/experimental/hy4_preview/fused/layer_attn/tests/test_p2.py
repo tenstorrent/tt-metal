@@ -57,6 +57,7 @@ RUNGS = {
 }
 COUNTS = [64, 37, 128, 1, 200, 64, 0, 90]  # selected rows per user on a chip: one, two and no chunk
 FID = os.environ.get("HY4_ATTN_FIDELITY", "recommended")
+MERGE_FP32 = os.environ.get("HY4_ATTN_MERGE_FP32")  # "1" / "0": X4's merge kernel with a Float32 / 16-bit DEST
 
 
 class Case2:
@@ -66,6 +67,8 @@ class Case2:
         self.lw = L.layer_weights(ref.weights(), None)
         self.virtual = kw.get("virtual")
         keep_out = kw.pop("keep_out", True)  # the attention cores also write their partials to the out tensor
+        if MERGE_FP32 is not None:
+            kw["merge_fp32"] = MERGE_FP32 == "1"
         self.a = a = A.AttnLayer(mesh_device, chips=chips, fidelity=FID, **kw)
         a.set_site([site_params(1)], 0, hy4_tensors(["model.layers.1.input_layernorm.weight"])[0])
         a.set_weights(self.lw)

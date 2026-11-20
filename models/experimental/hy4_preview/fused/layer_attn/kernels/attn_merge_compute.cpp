@@ -48,8 +48,15 @@ constexpr uint32_t cb_t_o[2] = {get_compile_time_arg_val(10), get_compile_time_a
 constexpr uint32_t scale_fp32 = get_compile_time_arg_val(13);
 constexpr bool exp_approx_mode = false;
 constexpr uint32_t O_TILES = 16;
-constexpr uint32_t num_blocks = 2;
+// With a 16-bit DEST (the default of the merges piece and of sparse_mla) the SFPU stores the new running sum and the
+// two weights into DEST truncated to BF16 while the running O goes through the FPU and the packer: every
+// unnormalised merge then loses a little of the sum and O / sum drifts up (+1.8 % after 7 + 3 merges, measured:
+// tests/test_p2.py). With a Float32 DEST (fp32_dest_acc_en) sums and weights stay Float32 and only the packed
+// partial is rounded to BF16; the LLK then takes blocks of 4 tiles (models/demos/deepseek_v3_b1 flash_mla's
+// setting for it) instead of 8. Either way a merge takes and leaves 1 + 16 tiles per partial.
+constexpr uint32_t num_blocks = DST_ACCUM_MODE ? 4 : 2;
 constexpr uint32_t block_size = O_TILES / num_blocks;
+static_assert(block_size * num_blocks == O_TILES, "a partial's O is 16 tiles whatever the block size");
 static_assert(cb_local_o == 0, "the hardware startup is seeded from circular buffer 0");
 
 namespace {

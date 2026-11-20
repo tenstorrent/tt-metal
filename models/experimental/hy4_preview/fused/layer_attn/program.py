@@ -230,6 +230,7 @@ class AttnLayer:
         parse_only=False,
         virtual=None,
         watch_x3=False,
+        merge_fp32=False,
     ):
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
@@ -238,6 +239,8 @@ class AttnLayer:
         # watch_x3 (with timing, and ONLY when P1 runs alone): a measurement kernel on the landing cores of X3 stamps
         # the last arrival and takes the arrival counts, which are P2's relays' to take when P2 follows
         self.watch_x3 = watch_x3
+        # merge_fp32: X4's merge kernel with a Float32 DEST (kernels/attn_merge_compute.cpp says why)
+        self.merge_fp32 = merge_fp32
         self.feeds = {}  # (program, coord) -> [(compute kernel, buffer, tiles it waits for, tiles pushed in every outcome)]
         # virtual: (mesh rows, mesh columns) of partners that do not take part, for ONE chip without a fabric
         # connection: P2 then runs its whole X4 as if they did. Their partials are written into the landings by the
@@ -702,10 +705,15 @@ class AttnLayer:
         # its count when a bounded wait runs out), the own partial and the sink one each
         tiles = PART // ROW_TILE
         assert bin(col_mask).count("1") == ct[0] and bin(row_mask).count("1") == ct[1], (col_mask, row_mask, ct[:2])
+        # (a merge takes 1 max / sum tile and num_blocks x block_size = 16 O tiles of each operand and leaves as
+        # many: 2 blocks of 8 with a 16-bit DEST, 4 of 4 with a Float32 DEST; every buffer below holds whole partials)
+        blocks, block = (4, 4) if self.merge_fp32 else (2, 8)
+        per_partial = 1 + blocks * block
+        assert per_partial == tiles
         self.feeds[("p2", coord)] = [
-            ("attn_merge_compute.cpp", "cb_in (column and row partials)", tiles * (ct[0] + ct[1]), tiles * (len(rows) + len(cols))),
-            ("attn_merge_compute.cpp", "own partial", tiles, tiles),
-            ("attn_merge_compute.cpp", "sink peer", tiles, tiles),
+            ("attn_merge_compute.cpp", "cb_in (column and row partials)", per_partial * (ct[0] + ct[1]), tiles * (len(rows) + len(cols))),
+            ("attn_merge_compute.cpp", f"own partial ({blocks} blocks of {block} O tiles)", per_partial, tiles),
+            ("attn_merge_compute.cpp", "sink peer", per_partial, tiles),
         ]
         sink = ttnn.cb_descriptor_from_sharded_tensor(M_SINK, ttnn.get_device_tensors(self.sink)[chip])
         sink.core_ranges = merge_set
@@ -718,7 +726,7 @@ class AttnLayer:
                 core_ranges=merge_set,
                 compile_time_args=ct + [M_T0_MS, M_T0_O, M_T1_MS, M_T1_O, scale],
                 config=ttnn.ComputeConfigDescriptor(
-                    math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=False, math_approx_mode=False
+                    math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=self.merge_fp32, math_approx_mode=False
                 ),
                 compiler_include_paths=self.include_paths,
             ),
