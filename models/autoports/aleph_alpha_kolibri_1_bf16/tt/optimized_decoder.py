@@ -14,6 +14,7 @@ from dataclasses import dataclass
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
+from models.common.sdpa_precision import sdpa_precision_for
 
 DRAM = ttnn.DRAM_MEMORY_CONFIG
 
@@ -753,6 +754,7 @@ class OptimizedDecoder(LightweightModule):
                 exp_approx_mode=self.policy.sdpa_exp_approx,
             ),
             compute_kernel_config=attention_compute,
+            precision=sdpa_precision_for(attention_compute),
         )
         y = ttnn.reshape(ttnn.transformer.concatenate_heads(y), (1, 1, hidden_states.shape[-2], 6144))
         return self._finish(hidden_states, self._linear(y, self.projections["o_proj"]), prefill=True)
