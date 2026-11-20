@@ -93,7 +93,7 @@ SDPAOperation::create_op_performance_model(
     CoreCoord compute_grid_dims = args.program_config.has_value()
                                       ? args.program_config->compute_with_storage_grid_size
                                       : output_tensor.device()->compute_with_storage_grid_size();
-    tt::tt_metal::MathFidelity math_fidelity = ttnn::get_math_fidelity(args.compute_kernel_config);
+    tt::tt_metal::MathFidelity math_fidelity = ttnn::operations::transformer::sdpa::detail::recipe_math_fidelity(args.precision, tensor_args.k.dtype());
 
     int ideal_dev_clock_cycles = operations::transformer::sdpa::compute_sdpa_ideal_cycles(
         batch_size,
@@ -131,7 +131,6 @@ Tensor sdpa(
     std::optional<uint32_t> head_dim_v,
     const tt::tt_metal::MemoryConfig& output_mem_config,
     std::optional<ttnn::operations::transformer::SDPAProgramConfig> program_config,
-    ttnn::DeviceComputeKernelConfig compute_kernel_config,
     const std::optional<Tensor>& cu_window_seqlens,
     uint32_t windowed_q_token_offset,
     const std::optional<Tensor>& windowed_q_token_offset_tensor,
@@ -141,25 +140,24 @@ Tensor sdpa(
     std::optional<ttnn::operations::transformer::SDPAPrecision> precision) {
     using OperationType = ttnn::prim::SDPAOperation;
     OperationType::operation_attributes_t attrs{
-        .scale = scale,
-        .output_mem_config = output_mem_config,
-        .program_config = std::move(program_config),
-        .is_causal = is_causal,
-        .chunk_start_idx = chunk_start_idx,
-        .chunk_start_idx_tensor = chunk_start_idx_tensor,
-        .compute_kernel_config = compute_kernel_config,
-        .use_mla = use_mla,
-        .head_dim_v = head_dim_v,
-        .sliding_window_size = sliding_window_size,
-        .windowed_mode = !cu_window_seqlens.has_value() ? WindowedMode::None
-                         : is_causal                    ? WindowedMode::Causal
-                                                        : WindowedMode::Bidirectional,
-        .windowed_q_token_offset = windowed_q_token_offset,
-        .paged_cache_geometry =
-            paged_cache_geometry.value_or(ttnn::operations::transformer::PagedCacheGeometryOverride{}),
-        .output_concat_heads = output_concat_heads,
-        .precision = precision.value_or(ttnn::operations::transformer::SDPAPrecision::STANDARD),
-    };
+            .scale = scale,
+            .output_mem_config = output_mem_config,
+            .program_config = std::move(program_config),
+            .is_causal = is_causal,
+            .chunk_start_idx = chunk_start_idx,
+            .chunk_start_idx_tensor = chunk_start_idx_tensor,
+            .use_mla = use_mla,
+            .head_dim_v = head_dim_v,
+            .sliding_window_size = sliding_window_size,
+            .windowed_mode = !cu_window_seqlens.has_value() ? WindowedMode::None
+                             : is_causal                    ? WindowedMode::Causal
+                                                            : WindowedMode::Bidirectional,
+            .windowed_q_token_offset = windowed_q_token_offset,
+            .paged_cache_geometry =
+                paged_cache_geometry.value_or(ttnn::operations::transformer::PagedCacheGeometryOverride{}),
+            .output_concat_heads = output_concat_heads,
+            .precision = precision.value_or(ttnn::operations::transformer::SDPAPrecision::STANDARD),
+        };
     OperationType::tensor_args_t tensor_args{
         .q = input_tensor_q,
         .k = input_tensor_k,
