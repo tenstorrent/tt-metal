@@ -490,3 +490,43 @@ Run to run with depth: replays of the same trace from the same embedding differ 
 24. The tests' bound between two runs is therefore 1 - 2.5e-4 x layers together with |pcc against HF of the two
 runs| < 2e-3 (mk11_trace24 failed on the old fixed bound of 0.999 with every status empty).
 All per-layer latencies here are shared-indexer layers (the selection is the host's on every layer).
+
+## 19. A 78-layer step on a REAL context, in the smallest form that avoids the weight-coexistence problem (plan; not built)
+The prefill stack's weights (20.94 GB per chip) and the decode weights (14.93 GB) do not fit together in 33.9 GB,
+so one process does three things in turn and the KV tensors live through all of them:
+1. PREFILL. Open the mesh, build the prefill runtime (78 layers, 2 to 3 minutes), allocate its packed-row and
+   index-key tensors for 8 users, prefill the 8 prompts in trace mode. At the AgentX mix (1.40 M positions) that is
+   342 chunk passes of about 0.6 s: about 3.5 minutes (DESIGN.md section 19). With today's fixed slots the storage
+   is 8 slots of the longest user (536K -> 544,768 positions): 7.9 GB per chip; 2.5 GB with the paged store.
+   DRAM: 20.94 + 7.9 = 28.8 GB.
+2. SWAP. Free the prefill weights and programs, keep the KV tensors (the order tests/test_model_prefill_decode.py
+   already uses), load the fused decode weights: 170 s measured for 78 layers. DRAM: 14.93 + 7.9 = 22.8 GB.
+3. STEP. One decode step for the 8 users at their last prompt positions: step 0 of a decode re-runs the last
+   prompt token, whose row and index key the prefill has already written, so this step needs NO append.
+   Shared-indexer layers as today; the 21 full-indexer layers in the attention implementer's first form:
+   P1 | scan | merge | cut | P2, the cut's table being P2's selection there and on the shared layers after it
+   (one table tensor: a full layer rewrites it). 298 launches. L1: 422,080 + 149,504 = 571,584 B of tensors,
+   126 KB free on an attention core in P2 (A, from their mock figure).
+What this needs that does not exist in fused/model:
+- the rows read where the prefill stack put them: its slot layout (user x 78 + layer), its 128-token stripes over
+  the chips (this piece's tests stripe in blocks of 1 or 4 only to spread tiny contexts) and its tensors as
+  `set_cache`'s kv: sparse_mla was built on that layout, nothing new in a kernel;
+- the full-indexer chain inside the Stack: `Scan`, `TopkMergeHub`, `Cut` objects of fused/layer_attn per full
+  layer with that layer's index keys (the prefill stack's BFP8 key tensors, read in place) and its index query.
+  The index query is the host's in their first form (`Scan.set_query`), and it is a function of the layer's own
+  input x: so the first run is UNTRACED with one host hop per full layer (read x after P1, compute the query with
+  the reference indexer's weights, write it), 21 hops; a traced pass then replays with those 21 queries frozen in
+  21 query tensors, which is exact for timing and for this one step;
+- a check without an HF golden at these lengths: the prefill pass itself computes the last position, so the fused
+  step's greedy token (and its logits, if the prefill runtime hands out its last-position hidden state) must agree
+  with the prefill stack's next token for each of the 8 users; the selection against the reference indexer on the
+  rows read back for one user and one full layer (exact ids, as tests/test_full.py does).
+Time: about 12 minutes of board in one job (build 3, prefill 3.5, swap and load 3, the untraced step with 21 host
+hops and its checks 1.5, the traced timing 0.5); to build: 1.5 to 2 days with the rungs (the full chain in the
+Stack on one chip, a pair, 32 chips with host-written keys; then the prefill hand-over at a short context first:
+the 1022-token prompt has an HF golden at 78 layers and exercises every program but not the selection; then
+5118 tokens, where the selection decides, also with a golden; then the AgentX mix).
+Risks: the prefill runtime's teardown must release its L1 and its program state with the fused layers' arena
+allocated afterwards (allocation order matters: section 2); an untraced step holds every chip between programs for
+the host hops, which the bounded waits tolerate only up to their limit (0.3 s at the default: FIRST_WAIT for that
+run); 21 frozen queries are a timing device, not a serving form.

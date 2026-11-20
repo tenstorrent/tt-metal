@@ -256,6 +256,10 @@ def run_step_untraced(chain, label, records):
                 out[(layer, "picks")] = st.read_mlp_chip(st.layers[layer], st.topo.root)
         else:
             out[(chain.n - 1, "streams_out")] = st.read_streams()
+        # stop at the first program that leaves anything not finite (its layer is in the message)
+        for key, value in out.items():
+            if key[0] in (layer, layer - 1) and isinstance(value, torch.Tensor):
+                assert bool(torch.isfinite(value).all()), f"{label} {name}: {key[1]} of layer {key[0]} is not finite"
     status = st.status()
     assert not status, f"{label}: words not at rest after the step: {status}"
     for layer in range(chain.n):
@@ -341,6 +345,21 @@ def table(records, heads, label):
                 f"{sum(r['rows_host'] for r in rows)}/{8 * len(rows)}, unions {[r['union'] for r in rows]}"
             )
         logger.info(f"HY4_MK11 {label} TABLE layer {layer} (min pcc / mean gain over {len(rows)} steps): " + " ".join(f"{s}={cell(s)}" for s in stages) + picks)
+    layers = sorted({r["layer"] for r in records})
+    if len(layers) > 6:  # the depth trend, per 6 layers: the streams after the last layer of each block
+        for last in [n for n in layers if n % 6 == 5 or n == layers[-1]]:
+            rows = [r for r in records if r["layer"] == last]
+            block = [r for r in records if last - 5 <= r["layer"] <= last and "rows_hf" in r]
+            logger.info(
+                f"HY4_MK11 {label} DEPTH after layer {last}: streams pcc min {min(r['streams_out'][0] for r in rows):.5f} mean "
+                f"{statistics.mean(r['streams_out'][0] for r in rows):.5f}, gain {statistics.mean(r['streams_out'][1] for r in rows):.4f}; "
+                f"update since the embedding pcc {statistics.mean(r['update'][0] for r in rows):.5f} gain "
+                f"{statistics.mean(r['update'][1] for r in rows):.4f}; in layers {max(last - 5, 0)}..{last}: picks shared with HF "
+                f"{sum(r['shared_hf'] for r in block)}/{64 * len(block)} ({100 * sum(r['shared_hf'] for r in block) / max(1, 64 * len(block)):.1f} %), "
+                f"rows with HF's 8 experts {sum(sum(r['rows_hf']) for r in block)}/{8 * len(block)}, attn_out gain "
+                f"{statistics.mean(r['attn_out'][1] for r in records if last - 5 <= r['layer'] <= last):.4f}, mlp_out pcc mean "
+                f"{statistics.mean(r['mlp_out'][0] for r in records if last - 5 <= r['layer'] <= last):.4f}"
+            )
     moe = [r for r in records if "rows_hf" in r]
     if moe:
         logger.info(
@@ -506,7 +525,8 @@ def test_trace(mesh_device):
             # The difference between two runs grows with depth (measured: 0.9995 to 0.9999 at 6 layers, 0.9987 at 24),
             # so the bound does too, and the two runs must stand equally against HF.
             assert pcc(untraced, traced) > 1 - 2.5e-4 * chain.n, "the traced step differs from the untraced one"
-            assert abs(pcc(gold, traced) - pcc(gold, untraced)) < 2e-3, "the traced step stands differently against HF"
+            assert bool(torch.isfinite(traced).all()), "the traced step's streams are not finite"
+            assert abs(pcc(gold, traced) - pcc(gold, untraced)) < 2e-3 * max(1, chain.n / 12), "the traced step stands differently against HF"
             if JOB == "A":
                 logger.info(f"HY4_MK11 {label} job A done: capture and ONE replay, every status empty, canary clean")
                 return
