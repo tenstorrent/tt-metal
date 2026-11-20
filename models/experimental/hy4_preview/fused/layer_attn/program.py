@@ -1005,6 +1005,19 @@ class AttnLayer:
             "status": self.proj_status(image, self.post),
         }
 
+    def release(self):
+        """Free this layer's L1 and weight tensors (a second layer in the same process does not fit beside them)."""
+        ttnn.synchronize_device(self.mesh)
+        tensors = [self.arena, self.words, self.rope, self.sink, self.parse, self.t.words, self.xn, self.y, self.f]
+        tensors += [self.streams, self.gamma, self.site.coef, self.site.stat, self.q, self.out]
+        for prog in (self.pre, self.query, self.post):
+            if prog is not None:
+                tensors += [prog.weights, prog.go]
+        for tensor in tensors:
+            if tensor is not None:
+                ttnn.deallocate(tensor)
+        self._programs = {}
+
     def feed_audit(self, program, coord):
         """Per compute kernel of this piece on the chip: the tiles its unpack side waits for on a buffer and the
         tiles its data-movement kernel pushes there in every outcome, a bounded wait running out included. They

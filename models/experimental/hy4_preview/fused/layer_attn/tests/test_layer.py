@@ -1,0 +1,313 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The attention half of a decoder layer on the 8x4 mesh (fused/layer_attn/program.py: P1 then P2) with checkpoint
+weights, against the HF golden of a 128-token prompt (reference/hf_harness.py) and the reference decode step
+(reference/attention_decode.py).
+
+    HY4_MOCK=1 run_in_ktree.sh mk8a_layer_mock <this file> -k "accuracy and L1"
+    run_in_ktree.sh mk8a_layer_acc <this file> -x -k accuracy          (HY4_ATTN_FIDELITY=custom_mm for the other setting)
+    run_in_ktree.sh mk8a_layer_lat <this file> -x -k latency
+
+accuracy: 8 users = the golden prompt read up to positions 120 .. 127: user u's cache holds the reference's latent
+rows of positions 0 .. P_u (its own new row included: the host appends it, the append kernel is not built), packed
+by the prefill stack's own ops into its packed-row storage; the selection is every cached position (a context
+shorter than the top-k), as sparse_mla's table; the rows are striped over the 32 chips in blocks of 4 positions here
+(the model's 128 would put the whole 128-token prompt on one chip), so every chip holds up to 4 rows a user and the
+cross-chip merge has 32 real partials. The golden's streams go into the root's site; P1 and P2 run; checked per
+layer, both programs' words at rest (every number is logged; lines start with HY4_MK8A):
+  x          the root's BF16 x against the golden's attn_in; bit-equal on every chip
+  queries    every chip's absorbed queries of its 2 heads against the reference's latent_queries
+  ctx        the merged attention output of all 64 heads in latent space (2 heads from each chip) against the
+             reference's absorbed core on the STORED rows (what the chips read) and on the unquantised latents
+  F          the sublayer output on the root's site cores against the reference on the stored rows, against the
+             golden's attn_out (HF), and against exact arithmetic on the stored projection weights for the device's
+             own ctx and gate (what the post group and the reduce add)
+latency: P1 and P2 as ONE trace, 20 replays and one synchronize, 8 rows; random projection weights and rows; every
+user has about 64 selected rows on every chip (2048 picks spread evenly over 32 chips), ids spread over the chip's
+slab; stage times from the cores' stamps.
+"""
+
+import os
+import statistics
+
+import pytest
+import torch
+from loguru import logger
+
+import ttnn
+from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheGeometry, reconstruct_scaled_fp8_kv_cache
+from models.experimental.hy4_preview.fused.common import tracing
+from models.experimental.hy4_preview.fused.ihc_site.op import golden_pre
+from models.experimental.hy4_preview.fused.layer_attn import program as A
+from models.experimental.hy4_preview.fused.layer_attn.tests.test_p1 import gain, galaxy, golden_layer, rel_rms, site_params, stored_share, us
+from models.experimental.hy4_preview.fused.layer_attn.tests.test_p2 import Case2, check_p2, stage_times, two_stage_sum
+from models.experimental.hy4_preview.fused.projections import layout as L
+from models.experimental.hy4_preview.fused.projections import prepare as PP
+from models.experimental.hy4_preview.fused.sparse_mla import layout as SL
+from models.experimental.hy4_preview.fused.sparse_mla.tests import harness as hs
+from models.experimental.hy4_preview.fused.sparse_mla.tests.test_attend import _checkpoint_reference
+from models.experimental.hy4_preview.reference.attention import rms_norm, rope_cos_sin
+from models.experimental.hy4_preview.tests.common import hy4_tensors, pcc
+from models.experimental.hy4_preview.tt import frames
+
+FID = os.environ.get("HY4_ATTN_FIDELITY", "recommended")
+POSITIONS = list(range(120, 128))  # one per user: the golden prompt read up to that position
+BLOCK = 4  # stripe block of this test: chip(p) = (p // 4) % 32, row(p) = p % 4 on that chip
+CHIPS = 32
+
+
+def chip_of(p):
+    return (p // BLOCK) % CHIPS
+
+
+def row_of(p):
+    return (p // (BLOCK * CHIPS)) * BLOCK + p % BLOCK
+
+
+class LayerCase:
+    def __init__(self, mesh_device, layer, timing=False):
+        self.mesh, self.layer = mesh_device, layer
+        self.hf = hf = golden_layer(layer)
+        self.ref = ref = _checkpoint_reference(layer)
+        self.acfg = acfg = ref.cfg
+        attention, gamma, _ = PP.checkpoint_layer(layer)
+        self.gamma = gamma
+        self.site = site_params(layer)
+        self.lw = L.layer_weights(attention, None, None)  # a shared-indexer form of the layer: no index weights
+        self.cfg = cfg = SL.SparseMlaConfig(rows_per_slot=32, num_layers=1)
+        users = len(POSITIONS)
+        # the reference's cache rows and new tokens
+        self.x_new, self.tokens, self.latents = [], [], []
+        with torch.no_grad():
+            for p in POSITIONS:
+                x_all = hf["attn_in"][: p + 1].float()
+                cache = ref.prefill_cache(x_all[:p])
+                token = ref.new_token(x_all[p : p + 1], p)
+                cache.append(token.latent)
+                self.x_new.append(x_all[p : p + 1])
+                self.tokens.append(token)
+                self.latents.append(cache.latent.float())  # [p + 1, 576], HF frame
+        # the packed storage of every chip, and its selection table (every cached position)
+        lat = torch.zeros(CHIPS, users, cfg.rows_per_slot, cfg.latent)
+        rope = torch.zeros(CHIPS, users, cfg.rows_per_slot, cfg.rope)
+        tables = []
+        for c in range(CHIPS):
+            lists = []
+            for u, p_u in enumerate(POSITIONS):
+                mine = [p for p in range(p_u + 1) if chip_of(p) == c]
+                held = frames.tail_to_device(self.latents[u][mine], acfg.qk_rope_head_dim)
+                rows = torch.tensor([row_of(p) for p in mine], dtype=torch.long)
+                lat[c, u, rows] = held[:, : cfg.latent]
+                rope[c, u, rows] = held[:, cfg.latent :]
+                lists.append(rows)
+            tables.append(SL.selection_table(cfg, lists))
+        self.per_chip_rows = [[len([p for p in range(p_u + 1) if chip_of(p) == c]) for p_u in POSITIONS] for c in range(CHIPS)]
+        # (the layer's L1 tensors first: the pack ops below leave the L1 allocator where a later arena does not fit)
+        self.a = a = A.AttnLayer(mesh_device, fidelity=FID, timing=timing)
+        a.set_site([self.site], 0, gamma)
+        a.set_weights(self.lw)
+        mesh_bf16 = lambda t: ttnn.from_torch(
+            t.to(torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=0),
+        )
+        tt_lat = mesh_bf16(lat.reshape(CHIPS * users, 1, cfg.rows_per_slot, cfg.latent))
+        tt_rope = mesh_bf16(rope.reshape(CHIPS * users, 1, cfg.rows_per_slot, cfg.rope))
+        fp8, scales = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(tt_lat, round_scale_to_power_of_two=True)
+        packed = ttnn.experimental.deepseek_prefill.pack_scaled_fp8_kv_cache(fp8, scales, tt_rope)
+        self.kv = ttnn.to_memory_config(packed, hs.kv_memory_config(mesh_device, cfg))
+        for t in (tt_lat, tt_rope, fp8, scales, packed):
+            ttnn.deallocate(t)
+        shards = [ttnn.from_torch(t[None, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT) for t in tables]
+        self.sel = ttnn.to_device(ttnn.from_host_shards(shards, mesh_device.shape), mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+        a.set_cache(cfg, self.kv, self.sel, 0, keep_out=True)
+        self.sink = ref.attention.learnable_sink_param.detach().float().flatten()
+        a.set_sink(self.sink)
+        cos, sin = rope_cos_sin(torch.tensor(POSITIONS), acfg)
+        self.cos, self.sin = frames.rope_tables(cos, sin)
+        a.set_rope(self.cos, self.sin)
+        self.streams = hf["streams_in"][POSITIONS].float()
+        a.set_streams(self.streams)
+        self._shares = {}
+        ttnn.synchronize_device(mesh_device)
+
+    def stored_latents(self):
+        """Every user's cached rows as the chips hold them (the packed storage read back through the prefill stack's
+        unpack), in position order, HF frame: [P_u + 1, 576] per user."""
+        cfg = self.cfg
+        physical = ttnn.to_torch(self.kv, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0))
+        geometry = MlaKvCacheGeometry(latent_dim=cfg.latent, rope_dim=cfg.rope)
+        rows = reconstruct_scaled_fp8_kv_cache(physical, geometry)[:, 0].float().reshape(CHIPS, cfg.users, cfg.rows_per_slot, cfg.width)
+        out = []
+        for u, p_u in enumerate(POSITIONS):
+            held = torch.stack([rows[chip_of(p), u, row_of(p)] for p in range(p_u + 1)])
+            out.append(frames.tail_from_device(held, self.acfg.qk_rope_head_dim))
+        return out
+
+    def share(self, chip):
+        if chip not in self._shares:
+            self._shares[chip] = stored_share(self.a, self.a.chip_share(self.lw, chip))
+        return self._shares[chip]
+
+
+def check_layer(case, label):
+    a, ref, hf = case.a, case.ref, case.hf
+    topo = a.topo
+    failed = []
+    status = a.status()
+    if status:
+        failed.append(f"words not at rest: {status}")
+    root = a.read_root()
+    x = root["x"]
+    gold_x = hf["attn_in"][POSITIONS].float()
+    images = {c: a.read_arena(c) for c in topo.chips}
+    p1 = {c: a.read_p1(c, images[c]) for c in topo.chips}
+    p2 = {c: a.read_p2(c, images[c]) for c in topo.chips}
+    # (P2 has run: the pre hub core is an attention core there and its partial took the first 17 tiles of the x
+    # buffer's place; the rest of x is still as it arrived)
+    keep = 17 * L.TILE
+    x_ok = sum(torch.equal(v["x"][:, keep:], x[:, keep:]) for v in p1.values())
+    logger.info(
+        f"HY4_MK8A {label} x: vs the golden attn_in pcc={pcc(gold_x, x):.7f} max_abs={(gold_x - x).abs().max():.3e}; "
+        f"columns {keep}.. bit-equal on {x_ok} of {len(p1)} chips"
+    )
+    if x_ok != len(p1):
+        failed.append(f"x bit-equal on {x_ok} chips")
+    stored = case.stored_latents()
+    users = len(POSITIONS)
+    with torch.no_grad():
+        on_stored = [ref.absorbed_stages(case.x_new[u], case.tokens[u], stored[u]) for u in range(users)]
+        exact = [ref.absorbed_stages(case.x_new[u], case.tokens[u], case.latents[u]) for u in range(users)]
+    fp8 = min(pcc(stored[u], case.latents[u]) for u in range(users))
+    # queries: [chip][2 heads][8 users][576] in the device frame
+    q_ref = torch.stack([frames.tail_to_device(on_stored[u]["q_lat"].float(), case.acfg.qk_rope_head_dim) for u in range(users)])  # [u, 64, 576]
+    q_pcc, q_gain = [], []
+    ctx_dev = torch.zeros(users, 64, L.KV_LORA)
+    gate_ok = []
+    partial_from_ctx = {}
+    for coord in topo.chips:
+        chip = topo.chip(coord)
+        heads = L.heads_of(chip)
+        want = q_ref[:, heads].permute(1, 0, 2)
+        q_pcc.append(pcc(want, p1[coord]["q_lat"]))
+        q_gain.append(gain(want, p1[coord]["q_lat"]))
+        ctx_dev[:, heads] = p2[coord]["ctx"].permute(1, 0, 2)
+        gate_ok.append(torch.equal(p2[coord]["gate"], p1[coord]["gate"]))
+        if any(p1[coord]["status"][k][1:6] != [0] * 5 for k in ("pre", "query")) or any(p2[coord]["status"][1:6]):
+            failed.append(f"chip {coord}: a projection group reported a status")
+        partial_from_ctx[coord], _ = L.post_golden(p2[coord]["ctx"], p2[coord]["gate"], case.share(chip))
+    logger.info(
+        f"HY4_MK8A {label} [{FID}] queries vs the reference's latent queries: pcc min {min(q_pcc):.6f} median "
+        f"{statistics.median(q_pcc):.6f}, gain {min(q_gain):.4f} to {max(q_gain):.4f}; the gate reached the post hub on "
+        f"{sum(gate_ok)} of {len(gate_ok)} chips"
+    )
+    ctx_stored = torch.stack([on_stored[u]["ctx"].float() for u in range(users)])
+    ctx_exact = torch.stack([exact[u]["ctx"].float() for u in range(users)])
+    per_user = [pcc(ctx_stored[u], ctx_dev[u]) for u in range(users)]
+    logger.info(
+        f"HY4_MK8A {label} [{FID}] ctx (64 heads x 512, merged over 32 chips and the sink): vs the reference on the "
+        f"stored rows pcc {pcc(ctx_stored, ctx_dev):.6f} (per user min {min(per_user):.6f}), gain "
+        f"{gain(ctx_stored, ctx_dev):.4f}, rel rms {rel_rms(ctx_stored, ctx_dev):.3e}; vs the reference on the "
+        f"unquantised latents pcc {pcc(ctx_exact, ctx_dev):.6f}; FP8 storage alone (rows) pcc {fp8:.6f}, (ctx) "
+        f"{pcc(ctx_exact, ctx_stored):.6f}; rows per chip and user {min(min(r) for r in case.per_chip_rows)} to "
+        f"{max(max(r) for r in case.per_chip_rows)}"
+    )
+    f = root["f"]
+    out_stored = torch.cat([on_stored[u]["out"].float() for u in range(users)])
+    out_exact = torch.cat([exact[u]["out"].float() for u in range(users)])
+    gold = hf["attn_out"][POSITIONS].float()
+    model = two_stage_sum(a, {c: p2[c]["out"] for c in topo.chips})
+    wrong = int((model != f).sum())
+    from_ctx = sum(partial_from_ctx.values())
+    res = {}
+    for name, want in (
+        ("the reference on the stored rows", out_stored),
+        ("the reference on the unquantised latents", out_exact),
+        ("the golden attn_out (HF)", gold),
+        ("exact arithmetic on the stored weights for the device's ctx and gate", from_ctx),
+    ):
+        res[name] = (pcc(want, f), gain(want, f), rel_rms(want, f))
+        logger.info(f"HY4_MK8A {label} [{FID}] F vs {name}: pcc={res[name][0]:.6f} gain={res[name][1]:.4f} rel_rms={res[name][2]:.3e}")
+    logger.info(
+        f"HY4_MK8A {label} [{FID}] F vs the two-stage sum of the 32 device partials: {wrong} of {f.numel()} elements "
+        f"differ; the reference itself vs HF's attn_out pcc {pcc(gold, out_exact):.6f}"
+    )
+    if wrong:
+        failed.append(f"F differs from the two-stage sum in {wrong} elements")
+    if pcc(ctx_stored, ctx_dev) < 0.99:
+        failed.append(f"ctx pcc {pcc(ctx_stored, ctx_dev):.5f}")
+    if res["the reference on the stored rows"][0] < 0.98:
+        failed.append(f"F pcc {res['the reference on the stored rows'][0]:.5f}")
+    assert not failed, f"{label}: " + "; ".join(failed[:10])
+    return res
+
+
+@galaxy
+@pytest.mark.parametrize("layer", [0, 1, 2, 3, 4, 5], ids=[f"L{i}" for i in range(6)])
+def test_accuracy(mesh_device, layer):
+    case = LayerCase(mesh_device, layer)
+    a = case.a
+    try:
+        a.run_p1()
+        a.run_p2()
+        if A.is_mock():
+            return
+        ttnn.synchronize_device(mesh_device)
+        check_layer(case, f"layer {layer}")
+    finally:
+        ttnn.deallocate(case.kv)
+        ttnn.deallocate(case.sel)
+        a.release()
+
+
+@galaxy
+def test_latency(mesh_device):
+    """P1 + P2 as one trace on 32 chips, 8 rows: per call with 1 and 8 steps per trace, without and with stamps."""
+    out = {}
+    counts = [64] * 8
+    for timing in (False, True):
+        case = Case2(mesh_device, counts=counts, timing=timing)
+        a = case.a
+        hf = golden_layer(1)
+        a.set_streams(hf["streams_in"][slice(0, 8)].float())
+        from models.experimental.hy4_preview.fused.projections.tests.harness import tables
+
+        _, _, cos, sin = tables()
+        a.set_rope(cos, sin)
+        ttnn.synchronize_device(mesh_device)
+
+        def step():
+            a.run_p1()
+            a.run_p2()
+
+        step()
+        if A.is_mock():
+            ttnn.deallocate(case.kv)
+            ttnn.deallocate(case.sel)
+            a.release()
+            continue
+        ttnn.synchronize_device(mesh_device)
+        status = a.status()
+        assert not status, f"words not at rest after a step: {status}"
+        for calls in (1, 8):
+            r = tracing.traced_ms(mesh_device, step, calls=calls)
+            out[(timing, calls)] = r["replay_ms"] * 1e3
+            logger.info(
+                f"HY4_MK8A layer latency [{FID}] timing={timing} {calls} step(s) per trace: {r['replay_ms'] * 1e3:.1f} us per "
+                f"step (rounds {[round(v * 1e3, 1) for v in r['rounds_ms']]}) = {8 / (78 * r['replay_ms'] * 1e-3):.0f} tokens/s "
+                f"for 8 rows if all 78 layers were this half alone"
+            )
+        status = a.status()
+        logger.info(f"HY4_MK8A layer latency [{FID}] timing={timing}: words after the traces: {status or 'at rest'}")
+        assert not status, f"words not at rest after the traces: {status}"
+        if timing:
+            stage_times(case, f"layer latency [{FID}] P2")
+        ttnn.deallocate(case.kv)
+        ttnn.deallocate(case.sel)
+        a.release()
+    if out:
+        logger.info(
+            f"HY4_MK8A layer latency [{FID}]: the attention half for 8 rows, traced: {out[(False, 8)]:.1f} us per step with 8 "
+            f"steps per trace, {out[(False, 1)]:.1f} as a trace of its own (with stamps {out[(True, 8)]:.1f})"
+        )
