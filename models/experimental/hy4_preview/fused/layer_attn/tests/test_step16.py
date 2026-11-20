@@ -256,9 +256,8 @@ def test_alternation(mesh_device, rung):
     t8, t16 = [], []
     trace_id = None
     if replays:
+        # (a capture records the programs and launches nothing: the senders' counts of closed hand-overs say so)
         trace_id, _ = tracing.capture(mesh_device, pair)
-        case8.launches += 1
-        case16.launches += 1
     try:
         for _ in range(replays):
             ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)

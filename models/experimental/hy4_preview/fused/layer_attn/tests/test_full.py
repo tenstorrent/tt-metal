@@ -168,9 +168,13 @@ class FullCase(Case2):
         chips = self.scan_coords
         return [(c, u) for c in chips[:1] + chips[len(chips) // 2 : len(chips) // 2 + 1] for u in (0, self.cfg.users - 1)]
 
+    def slot_of(self, user):
+        """The store slot (conversation) token row ``user`` reads and writes (a case with a block: several rows one slot)."""
+        return user
+
     def selected(self, coord, user):
         ids = self.lists_of[coord][user]
-        return ids, self.small_rows[user][ids % SMALL]  # (ids are below SLAB: guard_table, read_selection)
+        return ids, self.small_rows[self.slot_of(user)][ids % SMALL]  # (ids are below SLAB: guard_table, read_selection)
 
     def queries(self, coord, image):
         """The absorbed queries as they landed on the chip's 8 landing cores (P1's X3): [64, 8 users, 576]. A head
@@ -320,7 +324,7 @@ class FullCase(Case2):
             keys = ttnn.to_torch(ttnn.get_device_tensors(self.keys)[d]).float()[:, 0]
             for u in [u for cc, u in pairs if cc == c]:
                 vis = isc.visible_rows(self.contexts[u], d, CHIPS, 128, ROWS)
-                exact = isc.golden_scores(self.qt[u], self.s[u], keys[u, :vis])
+                exact = isc.golden_scores(self.qt[u], self.s[u], keys[self.slot_of(u), :vis])
                 sv = survivors[c]
                 self.check_own(c, u, exact, sv, failed)
                 rows = sv["row"][u][sv["valid"][u]]
@@ -358,13 +362,13 @@ class FullQueryCase(FullCase):
     host_query = False
     PLANT = 3.0  # a planted key's estimated score, in units of the best other visible row's
 
-    def __init__(self, mesh_device, chips=None, timing=False, keep_out=True):
+    def __init__(self, mesh_device, chips=None, timing=False, keep_out=True, **kw):
         from models.experimental.hy4_preview.fused.projections.tests.harness import random_reference
 
         self.ref, _, self.indexer = random_reference(0, True)
         lw = L.layer_weights(self.ref.weights(), None, self.indexer.weights())
         self.step_no, self.appended, self.planted, self.own_lines = 1, {}, {}, []
-        super().__init__(mesh_device, chips=chips, timing=timing, keep_out=keep_out, lw=lw, full=True, append="truncate", index_query=True)
+        super().__init__(mesh_device, chips=chips, timing=timing, keep_out=keep_out, lw=lw, full=True, append="truncate", index_query=True, **kw)
         a = self.a
         a.set_keys(self.keys, 0, 1)
         a.set_scan(self.scan)

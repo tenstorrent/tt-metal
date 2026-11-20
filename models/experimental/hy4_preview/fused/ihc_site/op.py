@@ -240,6 +240,10 @@ class IhcSite:
         self.coef = self._pages(torch.zeros(32, 32 * num_cores), ttnn.float32) if coef is None else coef
         self.stat = self._pages(torch.zeros(32, 32 * num_cores), ttnn.float32) if stat is None else stat
         self.dbg = None  # tests: every core's scratch page after a pre run with debug=True
+        # measurement: the L1 address of 8 words on every site core (a caller's persistent buffer) where the reader
+        # and the writer leave wall-clock stamps of the fetch and of what they see of the compute's stages
+        # (kernels/ihc_site.cpp HY4_IHC_FETCH_STAMPS); None: no stamps, the kernels' text as it is
+        self.fetch_stamps = None
 
     # ------------------------------------------------------------------ tensors
     def _memory_config(self, width):
@@ -537,7 +541,8 @@ class IhcSite:
             trisc_named_compile_time_args=ct,
             trisc_compute_config=config,
             per_core_runtime_args_descriptor=per_core,
-            **(dict(defines=[("HY4_IHC_ROW_BLOCK", str(norm_out.block))]) if blocked else {}),
+            defines=([("HY4_IHC_ROW_BLOCK", str(norm_out.block))] if blocked else [])
+            + ([("HY4_IHC_FETCH_STAMPS", f"{int(self.fetch_stamps)}u")] if self.fetch_stamps is not None else []),
         )
         semaphores = [
             ttnn.SemaphoreDescriptor(int(SEM_PART), ttnn.CoreType.WORKER, self.grid, 0),

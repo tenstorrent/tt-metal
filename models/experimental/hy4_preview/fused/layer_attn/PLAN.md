@@ -1629,6 +1629,42 @@ the L1 is the same either way.
   FIRST site's cores (19.8); each site needs its 8 rows as rows pages: the same 24 halves a core, read by the
   site's reader before it presents cb_f (data movement only, the same switch). It belongs with the 16-row MLP
   half (whose F it is in a chain) and has no consumer before that.
+**The site stage at 16 rows costs 12 us more than one site, and what would remove it (measured; the remedy is
+PLAN ONLY).** One chip, stamps of site core 0 (its writer's start -> the broadcast's op made ready), 4 launches
+each, `tests/test_p1.py test_site_time16`, log `mk8a_site16_time`: 8 rows 38.2 / 38.6 / 38.2 / 39.5 us; 16 rows
+50.6 / 50.2 / 50.7 / 50.3 us (x in the root's own pre hub 1.6 us and 3.0 us after that: the own copy of twice the
+bytes). Two sites in parallel should cost one site's time. The two stamps do not separate the causes; the reading
+that fits the numbers: every site core fetches its 48 fn^T pages (196,608 B, fp32) and its 3 pages of the norm's
+weight from the DRAM site table, and both sites fetch the SAME pages: 6.6 MB instead of 3.3 MB through the same 8
+banks at the same time (E: 3.3 MB at the 200 to 350 GB/s a chip's DRAM gives = 9 to 16 us; the site's own
+measurements put its work with L1-resident data at about 15 us of the 38). The 32 unicast counts into one gather
+word and the 768 writes of 256 B into the sender core are the other two candidates (E: under 3 us together: 196 KB
+into one core at the 33 KB/us one core takes is 6 us for either form).
+What would remove it, with its cost (nothing built; no build before the step's figures, lead):
+1. **The second site reads the first site's L1 copy.** Core k of both sites needs the same pages (the same columns).
+   Under the row-block switch the second site's READER (data movement; no compute kernel changes) does not go to
+   DRAM: it waits for one count from core k of the first site (that core's reader adds it, by one atomic, after
+   its own read barrier) and reads the 208,896 B from that core's `cb_w` / `cb_gamma` (the same CB layout on both
+   sites, so the same L1 address; one NoC read each, core to core, 16 disjoint pairs). The first site's fetch then
+   runs alone, as at 8 rows; the second site's projection starts one core-to-core read later (E: 3 to 6 us; to be
+   stamped), so the stage would be 42 to 45 us instead of 50. Cost: about 25 lines in the reader behind the same
+   define, two more runtime arguments (the partner core, the count's word), one more wait in the graph
+   (`site 2 core k reader <- site 1 core k reader`, no cycle: the first site waits for nothing of the second
+   before its hand-over count); the reader's waits are the site's own unbounded semaphore waits, so the count is a
+   program semaphore of the second site (a 4th; 4 us of launch by RULES' figure: to be measured, it may eat the
+   gain) or a persistent word. A page read while its owner's compute is using it is only read.
+2. **One site, two blocks through one fetch** (the form 19.15 set aside): the pages are fetched once and each
+   streams page of both blocks meets them in DEST. It changes the site's compute kernel in every stage, and its
+   time is one fetch plus two blocks' work: 49 us by 19.1's estimate, what the two sites cost now. No gain.
+3. **fn^T as BF16 pages in the table** (the checkpoint's dtype; widened exactly on the way into DEST, as F is
+   today): half the bytes for BOTH sites, and for the one site of every 8-row program too (attention P1 and the
+   MLP half's P1: 156 site programs a step). A change of the site's compute kernel (how `cb_w` is unpacked: through
+   SrcA instead of straight to DEST; the block unpack of 4 pages in one run is lost for it) and of the table's
+   layout; E: 6 to 8 us a site program if the fetch is the bound as read above, less whatever the slower unpack
+   costs: unknown until measured on the site's own one-chip latency test (`test_latency_site_dram` has the L1 and
+   DRAM forms side by side). Named here because it is larger than the 16-row question; it is the site piece's
+   design, not this rung's.
+
 **Wait graph, what P1 at 16 rows adds to section 8:** `root.sender(X1) <- site core 0 of block 0 (its writer's
 bounded wait for 32 counts) <- every site core's writer of BOTH sites <- that core's compute (cb_xn) <- its own
 site's exchange` (each site's own graph, unchanged, on its own semaphores: the two sites wait for nothing of each
@@ -2098,6 +2134,79 @@ piece's own design question), and the keys' BFP8 storage (not in this emulation:
 **Measured first, before any build:** the emulation above at an AgentX length with real keys (the corrected
 goldens stop at 3,005 positions; a longer golden or the prefill stack's keys of a long prompt), and the warm merge
 round of section 15 (thresholds around the previous cut) shares the same word: decide both together.
+
+### 21.6 The centre, measured before it is built: at AgentX lengths it is not enough by itself (host, 2026-11-20)
+The emulation of 21.5 (the device's two roundings on exact operands; a pick counts when it is not among the
+reference's top-2,048), now on every real key the corrected goldens hold and, for layer 0, at the AgentX contexts.
+**All 21 full layers at context 3,000** (`tests/host_centre.py 78 3000`: the 78-layer P3000 golden's cached keys
+are usable: full layers 0, 1, 5, 9, .. 77, 6 decode rows each; logs `mk8a_centre_host_L78`, `_L78_trunc`, `_L6`).
+Picks of 2,048 a row that differ, mean (max) over 126 rows:
+| | packs to nearest | packs truncating |
+|---|---|---|
+| as the device ranks today (head terms BF16, the score BF16, no centre) | 3.99 (19) | 4.34 (18) |
+| centre = the cut of this step | 2.05 (6) | 2.12 (7) |
+| centre = the cut of the step before | 2.14 (7) | 2.22 (7) |
+| the head terms' pack alone (the floor any centre leaves) | 2.05 (6) | 2.12 (7) |
+| head terms as the FPU's 19-bit operands (a Float32 buffer) + centre of the step before | 0.52 (2) | 0.52 (3) |
+The crowded layers are the lower seven (0 .. 21: the cut at -4 to -9, 160 to 340 scores within |cut| / 64 of it:
+5 to 19 picks today, 1 to 7 centred); from layer 25 up the scores are spread (the best 8 to 11 above the cut) and
+0 to 5 picks differ whatever is done.
+**Layer 0 at the AgentX contexts, on real keys** (`tests/host_centre_long.py`, log `mk8a_centre_long`). Layer 0's
+keys and queries depend on the tokens alone (embedding -> the layer's iHC pre-mix -> input norm -> wk / q_a /
+weights_proj), so its index of ANY length is a few matmuls on the host: checked on the P3000 golden (host keys
+against the golden's cached keys rel rms 2.96e-3, the BF16 arithmetic of the recording; 2,043 to 2,046 of 2,048
+picks shared with the golden's recorded ones), then run on a stream of 535,964 real tokens (this tree's documents
+and sources through the model's tokenizer). Rows at positions N .. N + 5; mean (min .. max) picks that differ:
+| context N | cut / best score | scores within one BF16 step of the cut | today | centre = the step before's cut | head terms' pack alone | Float32 head terms, no centre | Float32 head terms + centre |
+|---|---|---|---|---|---|---|---|
+| 3,000 | -4.715 / +2.323 | 47..130 | 9.2 (6..12) | 4.7 (2..7) | 4.5 (2..7) | 7.7 (0..14) | 1.5 (0..4) |
+| 45,609 | -4.061 / +1.668 | 120..250 | 17.7 (10..32) | 9.5 (7..12) | 9.3 (6..12) | 15.3 (5..34) | 2.2 (0..4) |
+| 71,284 | -4.258 / +2.071 | 110..254 | 18.7 (9..29) | 12.0 (7..17) | 10.7 (6..14) | 16.3 (2..32) | 3.7 (1..7) |
+| 92,682 | -4.025 / +2.094 | 113..258 | 20.5 (12..29) | 13.3 (10..17) | 13.3 (10..18) | 17.2 (8..30) | 2.3 (1..3) |
+| 115,666 | -2.310 / +2.618 | 119..145 | 15.7 (12..22) | 12.3 (7..20) | 13.0 (7..20) | 9.0 (3..15) | 2.0 (1..3) |
+| 144,011 | -4.081 / +1.954 | 127..283 | 21.2 (12..35) | 14.2 (9..20) | 14.2 (8..20) | 11.2 (3..26) | 3.2 (2..5) |
+| 175,480 | -3.754 / +2.354 | 113..263 | 17.8 (13..25) | 14.2 (11..16) | 13.8 (10..16) | 15.5 (1..26) | 3.0 (1..6) |
+| 215,110 | -3.951 / +2.069 | 100..157 | 15.3 (6..18) | 13.3 (6..18) | 13.2 (6..18) | 11.0 (1..18) | 3.0 (0..8) |
+| 535,958 | -3.681 / +1.731 | 138..177 | 18.5 (11..26) | 12.7 (9..15) | 12.0 (9..14) | 11.2 (2..27) | 3.8 (0..6) |
+| the 8 AgentX contexts, 48 rows | | | 18.2 (max 35) | 12.7 (max 20) | 12.4 (max 20) | 13.3 (max 34) | 2.9 (max 8) |
+**What this says, against 21.5.** 21.5 expected that at AgentX lengths "the uncentred loss grows and the centred
+one does not". It does not behave so: from 3,000 to the AgentX contexts the loss of today's form doubles (9.2 ->
+18.2 picks a row) and the CENTRED one nearly triples (4.7 -> 12.7), because what a centre leaves is the head
+terms' BF16 pack, and that floor grows with the number of scores near the cut (a head term is packed relative to
+ITS size, 8 bits, whatever the centre). Either remedy alone removes about 30 % (centre: 18.2 -> 12.7; Float32 head
+terms: 18.2 -> 13.3); the two together 84 % (-> 2.9, max 8). The previous step's cut is as good a centre as the
+step's own at every length. Not in this emulation: the keys' BFP8 storage (the keys here are exact) and the
+device's FPU products (operands are exact here).
+**What the head terms' pack would cost to change** (read from `fused/indexer_scan/kernels/scan_compute.cpp`; not
+built): the scan packs P = relu(K @ Qt) per 32-position block as a BF16 tile into `cb_p` (relu in the packer) and
+reads it back as the left operand of the head sum P @ Sel. As Float32 pages the operand is the FPU's 19-bit form
+(11 significant bits instead of 8: RULES.md, second batch). The change is the scan's COMPUTE kernel (a note, the
+compute health case, its own ladder): `cb_p`'s format and the two `reconfig_data_format` calls around the head
+sum (srcB Float32 beside a BF16 selector), nothing in the reader or the writer; L1: `cb_p` holds 32 tiles on
+every scan core, 65,536 B today, + 65,536 B as Float32; time (E, to be stamped from the reader's side): the packer
+and the unpacker move twice the bytes of 32 tiles a score tile, the FPU's work is the same (HiFi4 already); the
+key stream, half of a chain's time, is untouched.
+**What the differing picks do to F** (the figure that decides whether they ever matter; same script, same 48
+rows: the token attends over each selection through the reference's layer-0 attention on the exact cache rows;
+F against F with the reference's own top-2,048):
+| selection | relative rms of the difference in F: mean / median / max | rows above 1e-3 | 1 - pcc, worst row |
+|---|---|---|---|
+| today's (18.2 picks a row differ) | 6.2e-4 / 6.1e-4 / 1.35e-3 | 2 of 48 | 8.9e-7 |
+| centre = the step before's cut (12.7) | 5.5e-4 / 4.7e-4 / 1.39e-3 | 3 of 48 | 9.3e-7 |
+| Float32 head terms + that centre (2.9) | 2.1e-4 / 2.0e-4 / 9.1e-4 | 0 of 48 | 4.1e-7 |
+(At 3,000: 1.6e-4 to 2.4e-4 today.) Against what F already carries: two runs of the same step in arrival order
+differ by 2.4e-3 (19.11), the fixed order's cost in accuracy is none, and F against the reference on the stored
+rows is 3.4e-2 (19.11), against HF 1e-2 to 6e-2 (21.4). So the picks that differ move F by a quarter of what
+arrival order moved it and by about a fiftieth of the half's error against the reference; the centre does not
+reduce the maximum at all. **Decision (lead, 2026-11-20): neither the feedback nor the Float32 head terms is
+built; the centre stays 0.** The item is closed unless the half's other errors fall below 1e-3.
+**The recommendation as it was made, before the F figure:** do NOT build the feedback alone. By itself it
+buys 5.5 picks of 2,048 a row at the AgentX contexts and adds a per-layer word of state on 32 chips and the one
+new failure mode 21.5 names. If the selection's last picks matter (every differing pick is a near-tie of the cut:
+the 2,048th against the 2,049th of 45K to 536K scores; what they do to F is not measured at these lengths: at
+3,000, with 10 to 38 such picks a row differing, F against HF was pcc 0.9984 to 0.9999, 21.4), the remedy that is worth its cost is BOTH: Float32 head terms in the scan's compute kernel
+first (no state, no failure mode, measurable on the scan's own one-chip tests against the exact scores it already
+logs), then the centre word on top. Until then the centre stays 0, as today.
 
 ## 22. The RoPE part of decode-appended rows in a chain: 1.3 to 1.7 % low at layers 1 to 3 is the layer's input (host, 2026-11-20)
 The model piece's question (fused/model/PLAN.md 32): in the chained real path the append's rows have the golden's

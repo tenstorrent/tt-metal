@@ -31,6 +31,16 @@ gamma, q_a, q_norm = hy4_tensors([P + "input_layernorm.weight", P + "self_attn.q
 names = ["wq_b.weight", "wk.weight", "k_norm.weight", "k_norm.bias", "weights_proj.weight"]
 idx = Hy4Indexer(IndexerConfig()).eval().load_weights(dict(zip(names, hy4_tensors([P + "self_attn.indexer." + n for n in names]))))
 icfg, acfg = IHCConfig(dim=embed.shape[1]), AttentionConfig()
+# the layer's attention (reference/attention_decode.py), for what the picks that differ do to the sublayer's output F
+from models.experimental.hy4_preview.reference.attention import Hy4Attention
+from models.experimental.hy4_preview.reference.attention_decode import Hy4AttentionDecode
+
+attention = Hy4Attention(acfg).eval()
+with torch.no_grad():
+    a_names = [P + "self_attn." + n + ("" if n == "learnable_sink_param" else ".weight") for n in Hy4Attention.PARAMETER_NAMES]
+    for name, value in zip(Hy4Attention.PARAMETER_NAMES, hy4_tensors(a_names)):
+        getattr(attention, name).copy_(value.reshape(getattr(attention, name).shape))
+decode = Hy4AttentionDecode(attention, None)
 
 
 def layer_input(ids):
@@ -48,6 +58,26 @@ def keys_of(ids, first=0):
             cos, sin = rope_cos_sin(torch.arange(first + a, first + a + len(part)), acfg)
             out.append(idx.keys(layer_input(part), cos, sin))
     return torch.cat(out)
+
+
+def latents_of(ids):
+    """The layer's cache rows (k_pass | k_rope) of every position, [T, 576]."""
+    out = []
+    with torch.no_grad():
+        for a in range(0, len(ids), CHUNK):
+            part = ids[a : a + CHUNK]
+            cos, sin = rope_cos_sin(torch.arange(a, a + len(part)), acfg)
+            _, k_pass, k_rope = attention.latent(layer_input(part), cos, sin)
+            out.append(torch.cat([k_pass, k_rope], dim=-1))
+    return torch.cat(out)
+
+
+def f_of(ids, p, latents, picks):
+    """The sublayer's output F [6144] of the token at position p attending over the cache rows ``picks``."""
+    with torch.no_grad():
+        x = layer_input(ids[p : p + 1])
+        token = decode.new_token(x, p)
+        return decode.stages(x, token, latents[picks])["out"][0].double()
 
 
 def rows_of(ids, positions):
@@ -95,11 +125,14 @@ assert len(ids) >= need, (len(ids), need)
 ids = torch.tensor(ids[:need])
 print(f"token stream: {len(ids)} tokens from {len(files)} candidate files (documents, then sources)")
 all_keys = keys_of(ids)
-KEYS = ("final (BF16 score)", "today (heads BF16 + final)", "centre = the cut", "centre = previous step's cut", "heads alone (the floor of a centre)", "heads as e8m10 + centre(prev)")
+all_latents = latents_of(ids)
+TOTAL, F_ALL = {}, {}
+KEYS = ("final (BF16 score)", "today (heads BF16 + final)", "centre = the cut", "centre = previous step's cut", "heads alone (the floor of a centre)", "heads as e8m10 + centre(prev)", "heads as e8m10, no centre")
 for n in contexts:
     positions = torch.arange(n, n + 6)
     q, w = rows_of(ids, positions)
     out = {k: [] for k in KEYS}
+    f_rows = {}
     crowd, prev = [], None
     for j, p in enumerate(positions.tolist()):
         keys = all_keys[: p + 1]
@@ -116,8 +149,26 @@ for n in contexts:
         out[KEYS[3]].append(diff(near(lossy - c)))
         out[KEYS[4]].append(diff(lossy))
         out[KEYS[5]].append(diff(near(w[j] @ tf32(terms) - c)))
+        out[KEYS[6]].append(diff(near(w[j] @ tf32(terms))))
+        # what the picks that differ do to F: the same token attending over each selection
+        f_ref = f_of(ids, p, all_latents, top.indices)
+        for name, scores in (("today", near(lossy)), ("centre(prev)", near(lossy - c)), ("Float32 head terms + centre(prev)", near(w[j] @ tf32(terms) - c))):
+            f = f_of(ids, p, all_latents, scores.topk(K).indices)
+            rel = float((f - f_ref).pow(2).sum().sqrt() / f_ref.pow(2).sum().sqrt())
+            pc = float(torch.corrcoef(torch.stack((f, f_ref)))[0, 1])
+            f_rows.setdefault(name, []).append((rel, pc))
         prev = near(cut)
         step = 2.0 ** (torch.floor(torch.log2(cut.abs())) - 7)  # a BF16 step at the cut
         crowd.append((float(cut), float(exact.max()), int(((exact - cut).abs() <= step).sum())))
+    for k in KEYS:
+        TOTAL.setdefault(k, []).extend(out[k] if n > 3000 else [])
+    for k, v in f_rows.items():
+        F_ALL.setdefault(k, []).extend(v if n > 3000 else [])
+    print(f"context {n}: F with a selection against F with the reference's selection, per row (relative rms; 1 - pcc): "
+          + "; ".join(f"[{k}] rel rms {[f'{r:.1e}' for r, _ in v]} 1-pcc max {max(1 - c for _, c in v):.1e}" for k, v in f_rows.items()))
     print(f"context {n}: cut {crowd[0][0]:+.3f}, best {crowd[0][1]:+.3f}, scores within one BF16 step of the cut {[c[2] for c in crowd]}; "
           + "; ".join(f"[{k}] {v}" for k, v in out.items()))
+rows = len(next(iter(TOTAL.values())))
+print(f"ALL contexts above 3,000 ({rows} rows), picks of {K} that are not the reference's: " + "; ".join(f"[{k}] mean {sum(v) / max(rows, 1):.1f} max {max(v)}" for k, v in TOTAL.items()))
+print("ALL contexts above 3,000: F against F with the reference's selection: " + "; ".join(
+    f"[{k}] rel rms mean {sum(r for r, _ in v) / len(v):.2e} max {max(r for r, _ in v):.2e}, 1 - pcc max {max(1 - c for _, c in v):.2e}" for k, v in F_ALL.items()))

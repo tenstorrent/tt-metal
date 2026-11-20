@@ -435,6 +435,57 @@ def test_site_time16(mesh_device):
         a.release()
 
 
+@galaxy
+def test_site_fetch(mesh_device):
+    """Is the site's stage bound by its fetch of fn^T from the DRAM table (PLAN.md 19.15)? One chip, P1 at 8 rows
+    and at 16 rows, the site's data-movement kernels built with HY4_IHC_FETCH_STAMPS: per site core the reader's
+    start, its constants page landed, its fn^T and gamma pages landed; the writer's start, the projection's partial
+    seen, the mix's sum seen, x seen, its shard written. 4 launches, the last one reported (us after the core's
+    reader started; min / median / max over a site's 16 cores)."""
+    from models.experimental.hy4_preview.fused.layer_common import transport as tp
+
+    hf = golden_layer(1)
+    names = ["constants landed", "fn^T and gamma landed", "writer started", "projection's partial seen", "mix's sum seen", "x seen (norm done)", "shard written"]
+    for rows, kw in ((8, dict(fidelity="recommended")), (16, KW16)):
+        case = Case(mesh_device, chips=[(0, 0)], wait_limit=FIRST_WAIT, timing=True, **kw)
+        a = case.a
+        stamps = tp.core_buffer(mesh_device, tp.grid_set(mesh_device), 64, ttnn.uint32, width=16)
+        sites = [a.site] + ([a.site2] if a.site2 is not None else [])
+        for site in sites:
+            site.fetch_stamps = tp.address(stamps)
+        a._programs = {}
+        streams = streams16(hf, 0)[:rows]
+        _, _, r_x = case.golden_x(streams)
+        case.prefill_absent(r_x.to(torch.bfloat16).float())
+        a.set_streams(streams)
+        ttnn.synchronize_device(mesh_device)
+        for launch in range(4):
+            a.run_p1()
+            if A.is_mock():
+                break
+            ttnn.synchronize_device(mesh_device)
+            status = a.status(p1_only=True)
+            assert not status, f"{rows} rows, launch {launch}: words not at rest: {status}"
+            a.reset_words()
+        if not A.is_mock():
+            words = ttnn.to_torch(ttnn.get_device_tensors(stamps)[0]).to(torch.int64).reshape(-1, 16) & 0xFFFFFFFF
+            tw = a.t.read_words()
+            s = [int(v) for v in a.t.core_words(tw[(0, 0)], A.SITE["origin"])[[8, 9]]]
+            logger.info(f"HY4_MK8A p1 site fetch, one chip, {rows} rows: site core 0's writer start -> the broadcast's op ready {us(s[1] - s[0]):.1f} us")
+            for b, site in enumerate(sites):
+                per = [words[c.y * a.grid[0] + c.x] for c in site.cores]
+                for i, name in zip((1, 2, 3, 4, 5, 6, 7), names):
+                    v = [us(int(w[i]) - int(w[0])) for w in per]
+                    logger.info(
+                        f"HY4_MK8A p1 site fetch, one chip, {rows} rows, site {b} ({len(per)} cores), us after the core's reader "
+                        f"started: {name}: min {min(v):.1f} median {statistics.median(v):.1f} max {max(v):.1f}"
+                    )
+                start = [us(int(w[0]) - int(per[0][0])) for w in per]
+                logger.info(f"HY4_MK8A p1 site fetch, one chip, {rows} rows, site {b}: its cores' reader starts relative to site 0 core 0's... own first core: {min(start):.1f} to {max(start):.1f} us; against site 0's first core {us(int(per[0][0]) - int(words[A.SITE['origin'][1] * a.grid[0] + A.SITE['origin'][0]][0])):.1f} us")
+        ttnn.deallocate(stamps)
+        a.release()
+
+
 CYCLE_NS = 1e3 / 1350  # the cores' wall clock counts AICLK cycles (1350 MHz), as fused/layer_mlp/tests/test_transport.py
 
 
@@ -451,14 +502,28 @@ def test_latency(mesh_device):
     hf = golden_layer(1)
     streams = hf["streams_in"][slice(0, 8)].float()
     fid = os.environ.get("HY4_ATTN_FIDELITY", "custom_mm")
+    p1_latency(mesh_device, fid, streams, {})
+
+
+@galaxy
+def test_latency16(mesh_device):
+    """test_latency for P1 at 8 rows and at 16 rows in one job, both at "recommended" (PLAN.md 19.15)."""
+    hf = golden_layer(1)
+    p1_latency(mesh_device, "recommended", hf["streams_in"][slice(0, 8)].float(), {}, release=True)
+    p1_latency(mesh_device, "recommended, 16 rows", streams16(hf, 0), dict(rows=16), release=True)
+
+
+def p1_latency(mesh_device, fid, streams, kw, release=False):
     out = {}
     for timing in (False, True):
-        case = Case(mesh_device, timing=timing, fidelity=fid, watch_x3=True)
+        case = Case(mesh_device, timing=timing, fidelity=fid.split(",")[0], watch_x3=True, **kw)
         a = case.a
         a.set_streams(streams)
         ttnn.synchronize_device(mesh_device)
         if A.is_mock():
             a.run_p1()
+            if release:
+                a.release()
             continue
         a.run_p1()
         ttnn.synchronize_device(mesh_device)
@@ -510,3 +575,5 @@ def test_latency(mesh_device):
                 f"{out[(False, 1)]:.1f} as a trace of its own; with stamps {out[(True, 8)]:.1f}"
             )
         a.reset()
+        if release:  # (several layers in one process)
+            a.release()
