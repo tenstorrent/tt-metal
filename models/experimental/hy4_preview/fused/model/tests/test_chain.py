@@ -647,3 +647,50 @@ def test_control():
             f"{min(pcc(gl[r], logits[r]) for r in range(len(rows))):.6f}); top-1 equal to HF's on {int((logits.argmax(-1) == want).sum())} of "
             f"{len(rows)} rows, HF's token in the top 5 on {top5}"
         )
+
+
+@galaxy
+def test_program_times(mesh_device):
+    """Every program's time inside the six-layer trace, from prefixes of the trace (P1, P2 and MLP of each layer
+    separately): prefix k = the first k programs as a trace of their own, 20 replays back to back; a program's time is
+    the difference of two prefixes. A prefix that ends in a P1 leaves that P1's X3 arrivals counted on the landing
+    cores (its P2 would take them): they are checked and zeroed after that prefix. No stamped build."""
+    chain = Chain(mesh_device, wait_limit=30_000_000)
+    st, a, mesh = chain.st, chain.st.a, mesh_device
+    try:
+        chain.set_batch(0)
+        programs = st.step_programs(audit=True)
+        Stack.launch(programs)
+        if is_mock():
+            return
+        ttnn.synchronize_device(mesh)
+        status = st.status()
+        assert not status, f"words not at rest after the untraced step: {status}"
+        label = f"chain P{PROMPT} [{MOE_FIDELITY}]"
+        prev, rows = 0.0, {}
+        for k in range(1, len(programs) + 1):
+            subset = programs[:k]
+            name = subset[-1][0]
+            chain.reset_streams()
+            r = tracing.traced_ms(mesh, lambda: Stack.launch(subset))
+            ttnn.synchronize_device(mesh)
+            if name.startswith("p1"):
+                left = a.status(p1_only=True)
+                # the landing cores hold one count per replay; anything else must be at rest
+                other = {key: v for key, v in left.items() if not (len(key) == 3 and key[1] in A.MERGE and set(v) == {A.W_QARR})}
+                assert not other, f"words not at rest after the prefix ending in {name}: {other}"
+                a.reset_words()
+            status = st.status()
+            assert not status, f"words not at rest after the prefix ending in {name}: {status}"
+            rows[name] = 1e3 * (r["replay_ms"] - prev)
+            logger.info(
+                f"HY4_MK11 {label} PROGRAM {name}: {rows[name]:.1f} us (prefix of {k} programs {r['replay_ms'] * 1e3:.1f} us, rounds "
+                f"{[round(v * 1e3, 1) for v in r['rounds_ms']]})"
+            )
+            prev = r["replay_ms"]
+        for kind in ("p1", "p2", "mlp"):
+            v = [rows[f"{kind}[{n}]"] for n in range(chain.n)]
+            logger.info(f"HY4_MK11 {label} PROGRAM TABLE {kind} of layers 0..5: {[round(x, 1) for x in v]} us, mean {sum(v) / len(v):.1f}")
+        logger.info(f"HY4_MK11 {label} PROGRAM TABLE post: {rows['post']:.1f} us; canary {st.canary_summary()}")
+    finally:
+        chain.free()

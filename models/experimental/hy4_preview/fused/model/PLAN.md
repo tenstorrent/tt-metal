@@ -422,3 +422,33 @@ against HF over many rows (section 10).
 
 Wherever 502 us per layer is quoted: shared-indexer layers only (the selection comes from the host on layers 0, 1
 and 5 too); the full-indexer layer's scan, top-k merge and cut are not in it.
+
+## 16. Every program's time inside the six-layer trace (tests/test_chain.py::test_program_times, mk11_progtimes)
+From prefixes of the 19-program trace: prefix k = the first k programs as a trace of their own, 20 replays back to
+back and one synchronize, best of 3 rounds; a program's figure is the difference of two prefixes. No stamped build.
+8 rows, golden P31 (0 to 2 cached rows per chip and user), "recommended" projections, "p02" experts, canary on.
+| layer | P1 us | P2 us | MLP us | layer us | MLP: what | union of the 8 rows (untraced step of mk11_chain_acc) |
+|---|---|---|---|---|---|---|
+| 0 | 148.6 | 155.5 | 141.4 | 445.5 | dense FFN, 9 always-on slots | - |
+| 1 | 123.1 | 162.7 | 205.6 | 491.4 | MoE | 51 |
+| 2 | 134.0 | 180.8 | 243.6 | 558.3 | MoE | 48 |
+| 3 | 104.5 | 179.2 | 229.2 | 512.9 | MoE | 40 |
+| 4 | 85.3 | 206.2 | 190.4 | 481.9 | MoE | 33 |
+| 5 | 81.8 | 212.2 | 218.7 | 512.7 | MoE | 40 |
+| mean | 112.9 | 182.8 | 204.8 | 500.4 | | |
+POST 13.7 us; the whole step 3016.4 us.
+How to read the split: a prefix ends when its LAST program has ended on every chip, while inside the chain the next
+program starts on the root as soon as the root's own program has ended. A prefix that ends in P1 therefore waits for
+the last X3 landing and the senders' closes on 32 chips, which P2 otherwise overlaps; so P1 is over-stated and P2
+under-stated by the same amount in this table, the sum P1 + P2 per layer (286 to 304 us; layer 0: 304) is the
+reliable attention figure, and the same holds between MLP and the P1 after it. P1 of layer 0 has no leading
+post-mix; P1 of the other layers has. The halves as traces of their own programs gave 279 (attention) and 252
+(MLP) us per layer (section 10): 531 against 500 here, i.e. about 30 us per layer of one half's tail runs under the
+other half's start when they alternate.
+Unions inside the traces are not read back (the replays run on whatever streams the previous replay left), so the
+MLP column is not tied to the union column step by step; the MLP half's own table (188 to 302 us for unions of 8 to
+64 with LoFi experts, its PLAN section 10) is the calibrated form.
+The canary in this job: its MLP-side count shows 6,405 "arrivals found". They are all and only the MLP checks of the
+prefixes that end in a P1, after their first run (7 heads x 62 runs x 15 MLP programs - the first run's 105): a P1
+without its P2 leaves its X3 arrival counts on the landing cores, which is what that check reads. In every trace of
+whole layers the count is 0 (section 10).
