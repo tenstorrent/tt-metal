@@ -69,6 +69,15 @@ galaxy = pytest.mark.parametrize(
 )
 
 
+def rope_tiles(positions, acfg):
+    """(cos, sin) as Stack.set_rope takes them for the rows' positions. THE one place of this piece's tests that fixes
+    the pairing of the RoPE dimensions: HF's tables (reference/attention.py rope_cos_sin: half-split) through
+    tt/frames.py rope_tables (to the interleaved order the device's rows are stored in). The golden is the other
+    parameter: hf_harness.find_decode_golden under HY4_GOLDEN_DIR."""
+    cos, sin = rope_cos_sin(torch.tensor(list(positions)), acfg)
+    return frames.rope_tables(cos, sin)
+
+
 def gain(ref, dev):
     ref, dev = ref.double().flatten(), dev.double().flatten()
     return float((ref * dev).sum() / (ref * ref).sum())
@@ -187,8 +196,7 @@ class Chain:
         for t in old:
             if t is not None:
                 ttnn.deallocate(t)
-        cos, sin = rope_cos_sin(torch.tensor(self.positions), self.acfg)
-        self.st.set_rope(*frames.rope_tables(cos, sin))
+        self.st.set_rope(*rope_tiles(self.positions, self.acfg))
         a = self.st.a
         self.step_inputs = [(self.sel, a.rope)]
         for k in range(1, steps):  # the following steps: every user one position on
@@ -198,8 +206,7 @@ class Chain:
             sel = ttnn.to_device(ttnn.from_host_shards(sh, mesh.shape), mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             first = a.rope
             a.rope = tp.core_buffer(mesh, [A.QUERY_HUB], 2 * A.ROW_TILE)
-            cos, sin = rope_cos_sin(torch.tensor([p + k for p in self.positions]), self.acfg)
-            self.st.set_rope(*frames.rope_tables(cos, sin))
+            self.st.set_rope(*rope_tiles([p + k for p in self.positions], self.acfg))
             self.step_inputs.append((sel, a.rope))
             a.rope = first
         self.rows_per_chip = [len(v) for v in mine.values()]

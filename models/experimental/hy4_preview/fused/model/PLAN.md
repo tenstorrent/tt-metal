@@ -779,6 +779,35 @@ Measured so far: order "prefill built and run, released, then 5" gives the arena
 free L1 block 1,421,760 -> 1,011,520 B; the stack leaves 3,200 B of L1 tensors after `release_model`). Not yet
 measured: a prefill replay with 5 allocated (the experiment of section 25).
 
+Additions after the runs of section 26 and 28 (2026-11-20 05:30 UTC), for the serving loop to inherit:
+- What the rule is about, in the prefill stack's own words (tt_prefill_runtime.py _prepare_trace): "a program
+  compiled after the capture can land on trace memory". Trace memory is every address a capture allocated and freed;
+  a replay still uses it. A program compiled later allocates what its factory keeps (ttnn collectives: semaphores
+  whose value is CARRIED across invocations, in L1_SMALL or ordinary L1; persistent output buffers), a capture taken
+  later allocates its temporaries: both can land there. So the rule reads: EVERY PROGRAM THAT WILL EVER RUN IS
+  COMPILED, AND EVERYTHING PERSISTENT ALLOCATED, BEFORE THE FIRST CAPTURE; what cannot be (the fused step's L1 state,
+  which the prefill programs' enqueue-time check refuses to see; a later capture's temporaries) is allocated in
+  memory that was RESERVED during the first capture (DRAM: reserve.DramReserve) or is restored after every replay
+  of the other trace (L1: hostwrites.py, Stack.restore, restore.cpp); L1_SMALL has neither, so nothing is made there
+  after the first capture.
+- Every program of the process, with the phase in which it is first launched (compiled):
+  | program | owner | first launch | what it allocates when compiled |
+  |---|---|---|---|
+  | the step's ends: embedding rows, the two layout conversions, iHC head, LM head, greedy / top-k (ttnn modules) | tt/, model/ends.py | BEFORE the prefill stack is built, once, on dummy tokens (form "ends_first") | 38 carried semaphores in L1_SMALL, 10 in ordinary L1, their weights in DRAM |
+  | the KV store's programs: frame copy, compare, table writes | fused/kv_store (Engine.warm) | before the prefill capture (its own test does so) | frame tables (L1 + DRAM twin), the pool (DRAM) |
+  | the prefill stack's programs and its staging ops | prefill stack | its eager warm-up at build (runtime.compile) | its semaphores (5,760 B per core of L1; 24 + one block in L1_SMALL), its persistent buffers |
+  | -- the prefill trace is captured here: the FIRST capture -- | | | |
+  | sanity program (canary.cpp alone) | model/program.py | after the prefill capture, before the first fused program | nothing (generic_op: no semaphore, no buffer of its own) |
+  | P1, P2 (with the canary), MLP, POST of every layer kind: 6 program-cache entries for any depth | fused/layer_attn, layer_mlp, model | once eagerly inside the reserve, before our capture (a capture cannot absorb a cache miss) | nothing; their tensors are the Stack's L1 state (registered) and DRAM inside the reserve |
+  | the restore program (restore.cpp) | model/restore.py | inside the reserve, with its DRAM image | the image (DRAM, in the reserve) |
+  | -- our trace is captured here, the reserved range still the only free DRAM -- | | | |
+  | the lead's health pair | tests | another process | - |
+- The rule as an assert that needs no program (reserve.late_allocations, run at start-up after all captures): take
+  the buffer report right after the first capture and again at the end; everything alive at the end that was not
+  there at the first must be: in DRAM inside the declared reserve; in L1 a registered tensor or semaphore of the
+  fused step; in L1_SMALL nothing; in the trace region anything. tests/test_coexist.py::test_coexist_trace asserts it
+  before its first replay (mock: both forms empty in all four classes).
+
 ## 25. The real path, order (a): a decode step on rows the prefill stack wrote, weights swapped in one process (tests/test_real.py; logs mk11_real_L6b, mk11_real_L78, mk11_real_L78_scaled; health pairs mk11_health_12a/b, 13a/b)
 One process: the prefill stack built and run (nothing of ours on the device) -> `release_model()` -> a sanity
 program of ours (the canary kernel alone on one core of every chip) -> the fused step's L1 state -> the decode
@@ -986,3 +1015,33 @@ On the device the scalar gives the attention its gain back (0.95 -> 0.99 to 1.00
 enters the top 5 on the eighth row; the two near-tie tokens stay missed, and the deep layers' streams pcc is not
 better (the drift there is picks and the prefill stack's own deep rows, section 25, not the cast's bias). One
 8-row step each: differences of this size at depth are inside the run-to-run spread of section 17.
+
+## 28. The traced form beside the prefill trace: C timed out; what was learnt on the host; the forms that follow
+
+C (mk11_coexist_trace, 2026-11-20 05:01 UTC, form "ends_late"): prefill trace captured; plugs; the fused L1 state,
+weights, the ends' modules built and run once inside the reserve (logits vs HF 0.996701, 8 of 8); plugs freed; our
+step with its ends captured as a trace (0.8 s); decode replay A (0.996776, 8 of 8, status empty); then the FIRST
+PREFILL PASS BY REPLAY after our replay did not return: "Timeout detected" after 30 s, "device timeout, potential
+hang detected, the device is unrecoverable", every device's teardown waiting 30 s for the dispatch cores (16 minutes
+in all; the process was left to it; the lead's health pair afterwards passed without a reset).
+What differed from the three runs where a prefill replay after our UNTRACED step was clean (section 26): the ends'
+programs were compiled after the prefill capture (38 new L1_SMALL semaphore buffers, 28 of them in slots the prefill
+stack had used and freed before; 10 carried counters in ordinary L1 at 1,120,832 .. 1,121,792), and our capture
+allocated its temporaries after the plugs were freed, anywhere in free DRAM. The log has no addresses for the
+latter, so no overlap can be shown; reserve.report() now logs every allocator class after every phase.
+What the prefill trace holds across replays (read in its source): allocated and persistent: its inputs and metadata
+record, weights, caches, the reduce-scatter intermediate, the cached gather buffers, its semaphores (carried
+counters); freed and still used ("trace memory"): every tensor its forward allocates, among them the shared
+expert's reduce-scatter input and an uninitialised, partly written expert output buffer. No host-made table inside
+the traced forward was found (not all were audited).
+Forms of tests/test_coexist.py::test_coexist_trace (HY4_COEXIST_FORM), each with the buffer report per phase and the
+assert of section 24:
+- "no_ends" (E-A): our trace is the 3N + 1 fused programs alone; its capture allocates nothing and compiles nothing.
+  Isolates whether two traces can be interleaved at all.
+- "ends_first" (E-B): the rule in full: the ends built and run once before the prefill stack is built, our trace
+  captured while the reserved range is the only free DRAM.
+- "ends_late": C as it ran; kept for the record, not to be run again as it is.
+Also learnt for the restore list: the ends' ttnn collectives keep carried counters in ORDINARY L1 (10 buffers of 4 B),
+made inside ttnn's C++ factories: the registry's Python wrapper cannot see them, the buffer report does. Made before
+the prefill stack is built (E-B) they sit above everything; whether the prefill replay's buffers reach them is read
+from E-B's report.

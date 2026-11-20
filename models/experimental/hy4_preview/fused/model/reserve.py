@@ -267,3 +267,58 @@ def write_back(mesh, tensors: dict, snap: dict, paths):
             shards.append(ttnn.from_torch(value, dtype=t.dtype, layout=t.layout))
         ttnn.copy_host_to_device_tensor(ttnn.from_host_shards(shards, mesh.shape), t)
     ttnn.synchronize_device(mesh)
+
+
+def report(mesh, label, prev=None, log=True) -> dict:
+    """The first chip's allocators as the buffer report gives them, {type: {address: bytes per bank}} for DRAM, L1,
+    L1_SMALL and TRACE, logged with what was allocated and freed since ``prev`` (an earlier report): count, bytes and
+    address range per type, and the addresses themselves where they are few. A failure later comes with addresses."""
+    now = {kind: {k[1]: v for k, v in buffers(mesh, kind).items()} for kind in ("DRAM", "L1", "L1_SMALL", "TRACE")}
+    if log:
+        parts = []
+        for kind, bufs in now.items():
+            text = f"{kind}: {len(bufs)} buffers, {sum(bufs.values())} B"
+            if prev is not None:
+                new = {a: n for a, n in bufs.items() if prev[kind].get(a) != n}
+                gone = {a: n for a, n in prev[kind].items() if bufs.get(a) != n}
+                for name, d in (("new", new), ("freed", gone)):
+                    if d:
+                        text += f"; {name} {len(d)} ({sum(d.values())} B, {min(d)} .. {max(a + n for a, n in d.items())})"
+                        if len(d) <= 12:
+                            text += f" {dict(sorted(d.items()))}"
+            parts.append(text)
+        logger.info(f"HY4_MK11 buffers [{label}]: " + " | ".join(parts))
+    return now
+
+
+def overlaps(a: dict, b: dict) -> list:
+    """[(address a, bytes, address b, bytes)] of the address ranges of two {address: bytes} sets that intersect."""
+    out = []
+    items = sorted(b.items())
+    for x, n in sorted(a.items()):
+        for y, m in items:
+            if y >= x + n:
+                break
+            if y + m > x:
+                out.append((x, n, y, m))
+    return out
+
+
+def late_allocations(base: dict, now: dict, dram_range=None, l1_declared=(), trace_ok=True) -> dict:
+    """The rule of PLAN.md section 24 as a check that needs no program: of everything alive in ``now`` (a report())
+    that was not there in ``base`` (the report taken right after the FIRST trace capture), what lies outside what was
+    declared for it. {class: {address: bytes}} of the violations (empty dicts when the rule holds):
+      DRAM      outside ``dram_range`` (lo, hi): the reserve that was held during the capture
+      L1        not one of ``l1_declared`` (addresses: the registered tensors and semaphores of the fused step, which
+                are restored after every replay of the other trace)
+      L1_SMALL  anything (it has neither a reserve nor a restore)
+      TRACE     anything unless trace_ok (the trace region is its own allocator: a later trace's buffers are fine)"""
+    late = {kind: {a: n for a, n in now[kind].items() if base[kind].get(a) != n} for kind in now}
+    lo, hi = dram_range if dram_range is not None else (0, 0)
+    declared = set(int(a) for a in l1_declared)
+    return {
+        "DRAM": {a: n for a, n in late["DRAM"].items() if not (lo <= a and a + n <= hi)},
+        "L1": {a: n for a, n in late["L1"].items() if a not in declared},
+        "L1_SMALL": dict(late["L1_SMALL"]),
+        "TRACE": {} if trace_ok else dict(late["TRACE"]),
+    }

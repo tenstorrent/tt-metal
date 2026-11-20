@@ -128,8 +128,7 @@ def prepare_step(chain, mesh, kv, N, steps, layout):
 
 
 def set_rope(chain):
-    cos, sin = rope_cos_sin(torch.tensor(chain.positions), chain.acfg)
-    chain.st.set_rope(*frames.rope_tables(cos, sin))
+    chain.st.set_rope(*TC.rope_tiles(chain.positions, chain.acfg))
 
 
 @galaxy

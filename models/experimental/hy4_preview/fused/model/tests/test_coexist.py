@@ -172,6 +172,10 @@ def build_both(b, mesh, monkeypatch, mark, during_reserve=None):
         del first
         kv = caches.kvpe.storage
         TR.run_sanity(mesh, "after the capture and the replays, the prefill model built")
+    if getattr(b, "after_prefill_capture", None) is not None:
+        b.after_prefill_capture()
+    v = ttnn.get_memory_view(mesh, ttnn.BufferType.L1_SMALL)
+    b.small_prefill = {"allocated": v.total_bytes_allocated_per_bank, "buffers": RS.buffers(mesh, "L1_SMALL")}
     # e. ours: nothing free in DRAM but the reserved range while it is allocated
     t0 = time.perf_counter()
     before = RS.buffers(mesh, "DRAM")
@@ -387,105 +391,192 @@ def test_coexist(mesh_device, monkeypatch):
 
 
 ROUNDS = int(os.environ.get("HY4_COEXIST_ROUNDS", "3"))
+# The traced form's variants (PLAN.md section 28):
+#   "no_ends"     the trace of ours is the 3N + 1 fused programs alone (streams written by the host): its capture
+#                 allocates nothing and compiles nothing new
+#   "ends_first"  the step with its ends; the ends' modules are built and run once BEFORE the prefill stack is built
+#                 (their programs compiled, their counters allocated first) and our trace is captured while the
+#                 reserved range is still the only free DRAM
+#   "ends_late"   as run on 2026-11-20 05:01 UTC (mk11_coexist_trace: the prefill pass after our replay timed out):
+#                 the ends built after the prefill capture, our capture after the plugs were freed. Not to be run again
+#                 as it is.
+FORM = os.environ.get("HY4_COEXIST_FORM", "no_ends")
 
 
 @TR.galaxy
 @pytest.mark.timeout(0)
 def test_coexist_trace(mesh_device, monkeypatch):
-    """The serving form: the fused step WITH ITS ENDS as a trace of ours, captured after the prefill stack's trace, both
-    models built. decode replay A; then ROUNDS times: a prefill pass by replay, Stack.restore() (the registry's list,
-    read back and compared), the per-step inputs, a decode replay; every decode replay against A and against HF.
-
-    The order of PLAN.md section 24 as executed: prefill stack built and warmed eagerly -> DRAM ballast -> the prefill
-    trace captured -> its slots filled by replay -> plugs, ballast freed -> the fused L1 state, the decode weights,
-    the ends' weights, the step's inputs, ONE eager step with the ends (whatever a module makes lazily at its first
-    call lands in the reserved range too) -> address check, plugs freed -> the fused trace captured."""
+    """The serving form: the fused step as a trace of ours beside the prefill stack's trace, both models built. Decode
+    replay A; then ROUNDS times: a prefill pass by replay, Stack.restore() (the registry's list, read back and
+    compared), the per-step inputs, a decode replay; every decode replay against A and against HF. The buffer report
+    (DRAM, L1, L1_SMALL, trace region) is logged after every phase with what was allocated and freed since the one
+    before, and at the end everything allocated since the prefill capture is listed against the reserved range."""
     from models.experimental.hy4_preview.fused.common import tracing
     from models.experimental.hy4_preview.fused.ihc_site import layout as ihc_layout
+    from models.experimental.hy4_preview.fused.ihc_site.op import IhcSite
     from models.experimental.hy4_preview.fused.model import ends
     from models.experimental.hy4_preview.fused.model.tests import test_ends_trace as TE
+    from models.experimental.hy4_preview.reference.ihc import IHCConfig
 
+    assert FORM in ("no_ends", "ends_first", "ends_late"), FORM
+    with_ends = FORM != "no_ends"
     mesh = mesh_device
     marks = {}
     mark = marker(mesh, marks)
     b = Both()
-    trace_id = None
+    b.trace_id = None
+    reports = {}
+
+    def rep(label):
+        reports[label] = RS.report(mesh, f"{FORM}: {label}", prev=list(reports.values())[-1] if reports else None)
+
     try:
-        def with_ends(b):
-            chain, st = b.chain, b.chain.st
-            b.plan, b.embedding, b.hc_head, b.lm_head = TE.build_ends(mesh, b.n)
+        def build_the_ends():
+            b.plan, b.embedding, b.hc_head, b.lm_head = TE.build_ends(mesh, TC.LAYERS)
             b.mask = ends.root_mask(mesh)
-            b.config = st.site._memory_config(TE.C)
-            ttnn.deallocate(st.a.streams)  # (the streams tensor is the embedding's output from here on)
-            b.ids_in = b.embedding.host_token_ids(b.g["input_ids"][chain.positions])
-            b.first = b.one_step()
+
+        def ends_once_alone():
+            """The ends' ops once, on a site of their own (freed again), before anything else exists on the mesh."""
+            build_the_ends()
+            site = IhcSite(mesh, IHCConfig(dim=TE.C), f_dtype=ttnn.bfloat16, **A.SITE)
+            ids = b.embedding.host_token_ids(torch.arange(8))
+            pages = ends.pages_from_embedding(ends.embedding_whole(b.plan, b.embedding, ids), site._memory_config(TE.C))
+            logits = b.lm_head(b.hc_head(ends.streams_from_pages(b.plan, pages, b.mask)))
+            out = b.lm_head.greedy(logits)
+            ttnn.synchronize_device(mesh)
+            for t in (ids, pages, logits, out, site.coef, site.stat):
+                if t is not None and t.is_allocated():
+                    ttnn.deallocate(t)
             ttnn.synchronize_device(mesh)
 
         def one_step():
             st = b.chain.st
+            if not with_ends:
+                Stack.launch(b.programs)
+                return None
             pages = ends.pages_from_embedding(ends.embedding_whole(b.plan, b.embedding, b.ids_in), b.config)
             TE.use_streams(st, pages)
             Stack.launch(st.step_programs())
             logits = b.lm_head(b.hc_head(ends.streams_from_pages(b.plan, pages, b.mask)))
             return pages, logits, b.lm_head.greedy(logits)
 
-        b.one_step = one_step
-        build_both(b, mesh, monkeypatch, mark, during_reserve=with_ends)
-        chain, st, prefill, g, n, tokens = b.chain, b.chain.st, b.prefill, b.g, b.n, b.tokens
-        st.hw.mark_per_step(st.a.rope)  # (the host writes the RoPE tiles of the step's positions before every step)
-        ends_tensors = RS.device_tensors([b.embedding, b.hc_head, b.lm_head, b.mask, b.ids_in], "ends")
-        ends_l1 = {p: t for p, t in ends_tensors.items() if RS.kind_of(t) == "L1"}
-        plan = st.hw.plan()
-        logger.info(
-            f"HY4_MK11 coexist trace: the registry: {st.hw.summary()}; L1 tensors of the Stack the host never wrote: "
-            f"{sorted(st.hw.unregistered(b.ours_l1))}; the ends' persistent tensors: {len(ends_tensors)}, in L1: {sorted(ends_l1)}; "
-            f"writes into L1 from outside the fused model, not registered: {st.hw.refused}; a restore on the device would zero "
-            f"{len(plan['zero'])} ranges ({plan['bytes']['zero']} B per chip), store {len(plan['store'])} tensors "
-            f"({plan['bytes']['store']} B per chip: {[w for _, w, _ in plan['store']]}) and reset {plan['semaphores']} semaphores"
-        )
-        if is_mock():
-            logger.info(f"HY4_MK11 coexist trace mock: restore wrote (tensors, bytes per chip) {st.restore()}")
-            return
-        J = chain.J
-        gl, want = g["logits"][J].float(), g["cached_logits_argmax"][J]
-        gold = g["layers"][n - 1]["streams_out"][J].float()
-        label = f"coexist trace, {n} layers, P{TC.PROMPT} [{TC.MOE_FIDELITY}]"
+        def capture():
+            t0 = time.perf_counter()
+            b.trace_id, b.results = tracing.capture(mesh, one_step)
+            ttnn.synchronize_device(mesh)
+            view = ttnn.get_memory_view(mesh, ttnn.BufferType.TRACE)
+            mark(f"f our step captured as a trace [{FORM}] (trace buffers now {view.total_bytes_allocated_per_bank} B per bank)", t0)
+            rep("our trace captured")
+
+        def in_reserve(b):
+            chain, st = b.chain, b.chain.st
+            rep("fused L1 state, weights, step tensors (reserve open)")
+            if with_ends:
+                if FORM == "ends_late":
+                    build_the_ends()
+                b.config = st.site._memory_config(TE.C)
+                ttnn.deallocate(st.a.streams)  # (the streams tensor is the embedding's output from here on)
+                b.ids_in = b.embedding.host_token_ids(b.g["input_ids"][chain.positions])
+            else:
+                b.programs = st.step_programs(audit=True)
+            b.first = one_step()
+            ttnn.synchronize_device(mesh)
+            if not is_mock():
+                b.first_out = b.check(b.first, "the eager step (during the reserve)")
+            if with_ends:
+                ttnn.deallocate(b.first[0])
+            rep("the eager step")
+            if FORM != "ends_late" and not (is_mock() and with_ends):  # (the mock cannot capture ttnn ops)
+                capture()  # (its temporaries inside the reserved range)
+
+        rep("mesh open")
+        if FORM == "ends_first":
+            t0 = time.perf_counter()
+            ends_once_alone()
+            mark("00 the ends' modules built and run once, alone on the mesh", t0)
+            rep("the ends built and run once")
+        b.after_prefill_capture = lambda: rep("prefill stack built, captured, slots filled")
+        J, gl, want, gold = None, None, None, None
+        label = f"coexist trace [{FORM}], {TC.LAYERS} layers, P{TC.PROMPT} [{TC.MOE_FIDELITY}]"
+        head, lm = TC.head_reference() if not is_mock() else (None, None)
 
         def check(results, what):
-            pages, logits, ids = results
+            chain, st, g, n = b.chain, b.chain.st, b.g, b.n
+            J = chain.J
+            gl, want = g["logits"][J].float(), g["cached_logits_argmax"][J]
+            gold = g["layers"][n - 1]["streams_out"][J].float()
             ttnn.synchronize_device(mesh)
-            streams = ihc_layout.pages_to_streams(ttnn.to_torch(ttnn.get_device_tensors(pages)[0]).float()[0, 0])
-            got = ttnn.to_torch(ttnn.get_device_tensors(ids)[0]).flatten()[:8].long()
-            dev_logits = b.lm_head.to_torch(logits)
+            if with_ends:
+                pages, logits, ids = results
+                streams = ihc_layout.pages_to_streams(ttnn.to_torch(ttnn.get_device_tensors(pages)[0]).float()[0, 0])
+                got = ttnn.to_torch(ttnn.get_device_tensors(ids)[0]).flatten()[:8].long()
+                dev_logits = b.lm_head.to_torch(logits)
+            else:
+                streams = st.read_streams()
+                _, dev_logits = TC.host_logits(head, lm, streams)
+                got = dev_logits.argmax(-1)
             status = st.status()
             logger.info(
-                f"HY4_MK11 {label} {what}: streams after the last layer vs HF pcc={TC.pcc(gold, streams):.6f}; device logits vs HF "
-                f"pcc={TC.pcc(gl, dev_logits):.6f}; greedy token = HF's on {int((got == want).sum())} of 8 rows; status {status}"
+                f"HY4_MK11 {label} {what}: streams after the last layer vs HF pcc={TC.pcc(gold, streams):.6f}; logits "
+                f"({'device' if with_ends else 'the reference tail on the device streams'}) vs HF pcc={TC.pcc(gl, dev_logits):.6f}; "
+                f"greedy token = HF's on {int((got == want).sum())} of 8 rows; status {status}"
             )
             assert not status, f"{what}: a status is left: {status}"
             assert bool(torch.isfinite(streams).all())
             return streams, dev_logits, got
 
-        check(b.first, "the eager step (during the reserve)")
-        ttnn.deallocate(b.first[0])
-        t0 = time.perf_counter()
-        trace_id, results = tracing.capture(mesh, one_step)
-        ttnn.synchronize_device(mesh)
-        view = ttnn.get_memory_view(mesh, ttnn.BufferType.TRACE)
-        mark(f"f the fused step with its ends captured as a trace (trace buffers now {view.total_bytes_allocated_per_bank} B per bank)", t0)
+        b.check = check
+        build_both(b, mesh, monkeypatch, mark, during_reserve=in_reserve)
+        rep("reserve closed, plugs freed")
+        chain, st, prefill, tokens = b.chain, b.chain.st, b.prefill, b.tokens
+        per_step = [st.a.rope] + ([] if with_ends else [st.a.streams])
+        st.hw.mark_per_step(*per_step)  # (the host writes these before every step)
+        plan = st.hw.plan()
+        logger.info(
+            f"HY4_MK11 {label}: the registry: {st.hw.summary()}; L1 tensors of the Stack the host never wrote: "
+            f"{sorted(st.hw.unregistered(b.ours_l1))}; writes into L1 from outside the fused model, not registered: {st.hw.refused}; "
+            f"a restore on the device would zero {len(plan['zero'])} ranges ({plan['bytes']['zero']} B per chip), store "
+            f"{len(plan['store'])} tensors ({plan['bytes']['store']} B per chip) and reset {plan['semaphores']} semaphores"
+        )
+        if FORM == "ends_late":
+            capture()
+
+        # everything allocated since the prefill capture, per memory class, against the reserved range: the rule of
+        # PLAN.md section 24 as an assert (DRAM), and as a list for the classes that have no reserve (L1, L1_SMALL)
+        base = reports.get("prefill stack built, captured, slots filled") or reports["mesh open"]
+        now = RS.report(mesh, "", log=False)
+        declared = set(st.hw.live()) | {int(ttnn.get_global_semaphore_address(sem)) for sem, _, _, _ in st.hw.semaphores}
+        late = RS.late_allocations(base, now, (b.reserve.address, b.reserve.address + b.reserve.size), declared)
+        logger.info(
+            f"HY4_MK11 {label}: alive now and allocated after the prefill capture, OUTSIDE what was declared for it (DRAM: the "
+            f"reserved range; L1: the registry's {len(declared)} tensors and semaphores; L1_SMALL: nothing): {late}"
+        )
+        if FORM != "ends_late":
+            assert not any(late.values()), f"allocated after the first capture outside what was declared: {late}"
+        if is_mock():
+            logger.info(f"HY4_MK11 {label} mock: restore wrote (tensors, bytes per chip) {st.restore()}")
+            return
 
         def decode():
             t = time.perf_counter()
-            ttnn.execute_trace(mesh, trace_id, cq_id=0, blocking=True)
+            ttnn.execute_trace(mesh, b.trace_id, cq_id=0, blocking=True)
             ttnn.synchronize_device(mesh)
             return (time.perf_counter() - t) * 1e3
 
+        def inputs():
+            TR.set_rope(chain)
+            if not with_ends:
+                chain.reset_streams()
+            ttnn.synchronize_device(mesh)
+
+        inputs()
         ms_a = decode()
-        streams_a, logits_a, tokens_a = check(results, "decode replay A")
-        rows = []
+        streams_a, logits_a, tokens_a = check(b.results, "decode replay A")
+        rep("decode replay A")
         for r in range(ROUNDS):
             p = prefill(1, 0, len(tokens), tokens)
             ttnn.synchronize_device(mesh)
+            logger.info(f"HY4_MK11 {label} round {r + 1}: the prefill pass by replay after our replay: {pass_text(p)} ms")
             t = time.perf_counter()
             count, nbytes = st.restore()
             ms_restore = (time.perf_counter() - t) * 1e3
@@ -494,19 +585,19 @@ def test_coexist_trace(mesh_device, monkeypatch):
             ms_verify = (time.perf_counter() - t) * 1e3
             assert not bad, f"round {r}: registered tensors that are not what the host last wrote after the restore: {bad[:8]}"
             t = time.perf_counter()
-            TR.set_rope(chain)
-            ttnn.synchronize_device(mesh)
+            inputs()
             ms_inputs = (time.perf_counter() - t) * 1e3
             ms_b = decode()
-            streams_b, logits_b, tokens_b = check(results, f"decode replay after prefill pass {r + 1}")
-            rows.append(
+            streams_b, logits_b, tokens_b = check(b.results, f"decode replay after prefill pass {r + 1}")
+            line = (
                 f"prefill pass {pass_text(p)} ms, restore {count} tensors / {nbytes} B per chip {ms_restore:.1f} ms (read back "
-                f"and compared in {ms_verify:.0f} ms: all equal), RoPE tiles {ms_inputs:.1f} ms, decode replay {ms_b:.1f} ms; vs replay "
-                f"A: streams pcc {TC.pcc(streams_a, streams_b):.6f}, logits pcc {TC.pcc(logits_a, logits_b):.6f}, tokens equal "
-                f"{int((tokens_a == tokens_b).sum())} of 8"
+                f"and compared in {ms_verify:.0f} ms: all equal), per-step inputs from the host {ms_inputs:.1f} ms, decode replay "
+                f"{ms_b:.1f} ms; vs replay A: streams pcc {TC.pcc(streams_a, streams_b):.6f}, logits pcc {TC.pcc(logits_a, logits_b):.6f}, "
+                f"tokens equal {int((tokens_a == tokens_b).sum())} of 8"
             )
-            logger.info(f"HY4_MK11 {label} round {r + 1}: {rows[-1]}")
-            assert int((tokens_a == tokens_b).sum()) == 8 and TC.pcc(logits_a, logits_b) > 0.9995, rows[-1]
+            logger.info(f"HY4_MK11 {label} round {r + 1}: {line}")
+            assert int((tokens_a == tokens_b).sum()) == 8 and TC.pcc(logits_a, logits_b) > 0.9995, line
+        rep("after the rounds")
         after = storage(mesh, b.bridge)
         canary = st.canary_summary()
         logger.info(
@@ -517,6 +608,6 @@ def test_coexist_trace(mesh_device, monkeypatch):
         for kind, v in canary.items():
             assert v["found"] == 0 and v["timeouts"] == 0, f"canary {kind}: {v}"
     finally:
-        if trace_id is not None:
-            ttnn.release_trace(mesh, trace_id)
+        if b.trace_id is not None:
+            ttnn.release_trace(mesh, b.trace_id)
         free_both(b)

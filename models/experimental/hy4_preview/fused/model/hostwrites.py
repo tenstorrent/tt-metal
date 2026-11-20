@@ -84,7 +84,7 @@ def _caller(depth=2):
 class HostWrites:
     def __init__(self):
         self.entries = {}  # L1 address -> Entry
-        self.semaphores = []  # (semaphore, initial value, where)
+        self.semaphores = []  # (semaphore, initial value, where, its cores)
         self.orig = {}
         self.enabled = True
         self.refused = {}  # calling line outside the fused model's packages -> count of L1 writes not registered
@@ -150,7 +150,7 @@ class HostWrites:
         def create_global_semaphore(device, cores, initial_value, *args, **kw):
             sem = orig_semaphore(device, cores, initial_value, *args, **kw)
             if reg.enabled and reg._mine()[0]:
-                reg.semaphores.append((sem, int(initial_value), _caller()[1]))
+                reg.semaphores.append((sem, int(initial_value), _caller()[1], cores))
             return sem
 
         ttnn.from_torch, ttnn.to_device = from_torch, to_device
@@ -232,22 +232,39 @@ class HostWrites:
                 continue
             copy(e.host, e.tensor)
             count, nbytes = count + 1, nbytes + e.bytes()
-        for sem, value, _ in self.semaphores:
+        for sem, value, _, _ in self.semaphores:
             ttnn.reset_global_semaphore_value(sem, value)
         ttnn.synchronize_device(mesh)
         return count, nbytes
 
-    def verify(self, mesh) -> list:
+    def verify(self, mesh, ranges_only=False, chips=None) -> list:
         """[(where, chip, bytes that differ)] of the registered tensors (but the per_step ones) whose contents on the
-        device are not what the host last wrote."""
+        device are not what the host last wrote. ranges_only: a scratch tensor is compared in its zero ranges only
+        (after a restore on the device, which leaves the rest alone). chips: only these (linear indices)."""
+        from models.experimental.hy4_preview.fused.model import reserve as RS
+
         ttnn.synchronize_device(mesh)
         bad = []
         for e in self.live().values():
             if e.per_step:
                 continue
+            if ranges_only and e.scratch is not None:
+                cores = RS.cores_of(e.tensor)
+                per = e.bytes() // len(cores)
+                for chip, part in enumerate(ttnn.get_device_tensors(e.tensor)):
+                    if chips is not None and chip not in chips:
+                        continue
+                    got = ttnn.to_torch(part).contiguous().view(torch.uint8).flatten()
+                    for core, offset, n in e.scratch[0]:
+                        start = cores.index(tuple(core)) * per + offset
+                        if bool(got[start : start + n].any()):
+                            bad.append((e.where, chip, f"range {core} {offset}+{n}: {int((got[start : start + n] != 0).sum())}"))
+                continue
             shards = ttnn.get_device_tensors(e.host)
             parts = ttnn.get_device_tensors(e.tensor)
             for chip, part in enumerate(parts):
+                if chips is not None and chip not in chips:
+                    continue
                 want = ttnn.to_torch(shards[chip if len(shards) > 1 else 0]).contiguous()
                 got = ttnn.to_torch(part).contiguous()
                 a, b = want.view(torch.uint8).flatten(), got.view(torch.uint8).flatten()
