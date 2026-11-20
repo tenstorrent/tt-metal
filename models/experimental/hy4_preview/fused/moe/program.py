@@ -410,7 +410,9 @@ class RoutedExperts:
         # multicast atomic increment of its counter; "write": a multicast write of the counter's new value (the
         # finisher is the counter's only writer). With six finishers a multicast atomic waits 5 to 65 us in its command
         # buffer behind the other finishers' multicasts, a write does not; kernels/finish_writer.cpp FIN_COUNT_WRITE.
-        assert fin_count in ("atomic", "write"), fin_count
+        # "write_flush" / "atomic_flush": the counter's multicast only once every core has acknowledged the tiles'
+        # (a bounded wait for the acknowledgements between the two).
+        assert fin_count in ("atomic", "write", "write_flush", "atomic_flush"), fin_count
         self.fin_count = fin_count
         # router_mm: the router cores' matmul. "matmul": the standard matmul at HiFi4 (as it was; 31 us for the 192 K
         # tiles with the weights resident: its own instruction stream is the bound, log mlpt_rt_noread). "hifi4":
@@ -670,7 +672,8 @@ class RoutedExperts:
             kernel(
                 "finish_writer.cpp", f_crs, fin_ct, [], writer_cfg,
                 ([("HY4_FIN_PROF", "1")] if "fin_prof" in self.probes else []) + self._probe_defines()
-                + ([("FIN_COUNT_WRITE", "1")] if self.fin_count == "write" else []),
+                + ([("FIN_COUNT_WRITE", "1")] if self.fin_count.startswith("write") else [])
+                + ([("FIN_COUNT_FLUSH", "1")] if self.fin_count.endswith("_flush") else []),
             ),  # fmt: skip
             kernel("finish_compute.cpp", f_crs, fin_cc, [], compute_cfg),
         ]

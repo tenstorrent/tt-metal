@@ -45,6 +45,11 @@ FORCE_INLINE bool fin_count_write(
     if (!hy4moe::write_buf_free()) {  // (the tiles of this batch have left this core's L1)
         return false;
     }
+#ifdef FIN_COUNT_FLUSH  // (fin_count="write_flush") only once every core has acknowledged the tiles
+    if (!hy4moe::writes_flushed()) {
+        return false;
+    }
+#endif
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(counter_addr)[0] = total;
     noc_async_write_multicast_one_packet(counter_addr, hy4moe::grid_mcast_addr(x0, y0, x1, y1, counter_addr), 4, dests);
     return true;
@@ -183,6 +188,9 @@ void kernel_main() {
                 send_failed = send_failed || !fin_count_write(
                                                  mc_x0, mc_y0, mc_x1, mc_y1, meta_l1 + hy4moe::META_CTR_ACT + 4 * f, delivered, mc_dests);
 #else
+#ifdef FIN_COUNT_FLUSH  // (fin_count="atomic_flush") the increment only once every core has acknowledged the tiles
+                send_failed = send_failed || !hy4moe::writes_flushed();
+#endif
                 send_failed = send_failed || !hy4moe::grid_mcast_inc(
                                                  mc_x0, mc_y0, mc_x1, mc_y1, meta_l1 + hy4moe::META_CTR_ACT + 4 * f, k * P, mc_dests);
 #endif
@@ -221,6 +229,9 @@ void kernel_main() {
                         act_l1 + (f * SL + n0) * P * hy4moe::ROW_TILE_BYTES,
                         k * P * hy4moe::ROW_TILE_BYTES,
                         mc_dests) ||
+#ifdef FIN_COUNT_FLUSH
+                    !hy4moe::writes_flushed() ||
+#endif
                     !hy4moe::grid_mcast_inc(
                         mc_x0, mc_y0, mc_x1, mc_y1, meta_l1 + hy4moe::META_CTR_ACT + 4 * f, k * P, mc_dests);
 #endif

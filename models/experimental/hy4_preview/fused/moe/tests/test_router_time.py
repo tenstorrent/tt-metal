@@ -49,6 +49,8 @@ VARIANTS = {
     "ev1": (dict(probes=("events",), finishers=1, max_slots=49), True),
     # the finishers' counters by a multicast write instead of a multicast atomic increment
     "fcw": (dict(probes=("events",), fin_count="write"), True),
+    "fcwf": (dict(probes=("events",), fin_count="write_flush"), True),
+    "fcaf": (dict(probes=("events",), fin_count="atomic_flush"), True),
     # the router's matmul through hifi_mm
     "hifi4": (dict(router_mm="hifi4"), True),
     "plain4": (dict(router_mm="hifi4_plain"), True),
@@ -220,7 +222,7 @@ def test_router_time(device, variant):
         assert all(v is not None for v in ev["dumped"].values()), f"{variant} {where}: the dump did not run on every core"
         assert {v[0] for v in ev["dumped"].values()} == set(ev["meta_l1"]), f"{variant} {where}: the meta page is elsewhere in the dump program"
         # (with the atomic increment a finisher's multicast does not reach the finisher itself: its own copy stays 0)
-        own = {(c.x, c.y): f for f, c in enumerate(op.fin)} if op.fin_count == "atomic" else {}
+        own = {(c.x, c.y): f for f, c in enumerate(op.fin)} if op.fin_count.startswith("atomic") else {}
         want = lambda c: [0 if own.get(c) == f else v for f, v in enumerate(expected)]
         wrong = {c: v[1] for c, v in ev["dumped"].items() if v[1] != want(c)}
         assert not wrong, f"{variant} {where}: delivery counters {wrong}, expected {expected}"
