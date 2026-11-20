@@ -606,15 +606,28 @@ class AttnLayer:
         layout.stored(w, fmt), which the tests' "exact arithmetic on the stored weights" is taken on.
         free=False: the groups set before stay allocated (a LayerSet taken with layer_set() owns them)."""
         assert lw.full == self.full
+        # A second program set (host=) reads the streams its host's groups hold ONLY when the host was given this
+        # very weights object (the same layer, the same latent_scale); any other object gets streams of its own.
+        # streams_from records the weights object the streams this set reads were packed from: a test compares it
+        # with the weights its reference uses (a set that ran on other weights than it was given must not pass).
+        was_shared = getattr(self, "shared_streams", False)
+        self.shared_streams = (
+            self.host is not None and self.host.pre is not None and getattr(self.host, "lw", None) is lw
+            and self.host.latent_scale == self.latent_scale
+        )
+        self.lw = lw
+        self.streams_from = self.host.streams_from if self.shared_streams else lw
+        assert self.streams_from is lw, "a program set's streams must come from the weights object it was given"
         lw = self.scaled(lw)
         for prog in (self.pre, self.query, self.post):
             if prog is not None and free:
-                ttnn.deallocate(prog.weights)
+                if not was_shared:
+                    ttnn.deallocate(prog.weights)
                 ttnn.deallocate(prog.go)
         lay = self.lay
         rows_kw = {} if self.rows == L.ROWS else dict(rows=self.rows)
         # (a second program set reads the streams the host's groups hold: the same weights, the same stream format)
-        held = (lambda name: None) if self.host is None or self.host.pre is None else (lambda name: getattr(self.host, name).weights)
+        held = (lambda name: getattr(self.host, name).weights) if self.shared_streams else (lambda name: None)
         self.pre = self._group(
             P.pre_program, lambda w: P.pre_units(w, gate_done=1), lw, PRE_RECT, PRE_HUB,
             dict(x=lay.pre_x, out=lay.pre_out, stat=lay.pre_stat, meta=lay.pre_meta, status=lay.pre_status), gate_done=1,
@@ -1535,7 +1548,7 @@ class AttnLayer:
             tensors += [self.site.coef, self.site.stat]
         for prog in (self.pre, self.query, self.post):
             if prog is not None:
-                tensors += [prog.go] + ([prog.weights] if self.host is None or self.host.pre is None else [])
+                tensors += [prog.go] + ([] if getattr(self, "shared_streams", False) else [prog.weights])
         for tensor in tensors:
             if tensor is not None:
                 ttnn.deallocate(tensor)
