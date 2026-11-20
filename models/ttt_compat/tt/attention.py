@@ -9,6 +9,7 @@ import torch
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.common.rmsnorm import RMSNorm
+from models.common.sdpa_precision import sdpa_precision_for
 from models.common.utility_functions import copy_to_buffer, nearest_32
 from models.ttt_compat.tt.ccl import tt_all_gather, tt_all_reduce
 from models.ttt_compat.tt.common import Mode
@@ -144,6 +145,8 @@ class Attention(LightweightModule):
         self.sdpa_prefill_compute_kernel_cfg = decoders_optimizations.get_math_fidelity(
             decoder_id=layer_num, op=OpGroup.SDPA_PREFILL, configuration=configuration
         )
+        # Prefill SDPA ignores compute_kernel_config: sdpa_precision_for gives the recipe it ran.
+        self.sdpa_prefill_precision = sdpa_precision_for(self.sdpa_prefill_compute_kernel_cfg)
         self.li_qkv_prefill_compute_kernel_cfg = decoders_optimizations.get_math_fidelity(
             decoder_id=layer_num, op=OpGroup.LI_QKV_PREFILL, configuration=configuration
         )
@@ -1390,6 +1393,7 @@ class Attention(LightweightModule):
                     chunk_start_idx=None,
                     chunk_start_idx_tensor=chunk_start_idx,
                     compute_kernel_config=self.sdpa_prefill_compute_kernel_cfg,
+                    precision=self.sdpa_prefill_precision,
                     program_config=self.args.get_attn_sdpa_program_config(Mode.PREFILL, seq_len, 0, None),
                 )
             else:
@@ -1400,6 +1404,7 @@ class Attention(LightweightModule):
                     page_table_tensor=page_table,
                     chunk_start_idx=chunk_start_idx,
                     compute_kernel_config=self.sdpa_prefill_compute_kernel_cfg,
+                    precision=self.sdpa_prefill_precision,
                     program_config=self.args.get_attn_sdpa_program_config(Mode.PREFILL, seq_len, chunk_start_idx, None),
                 )
         else:
@@ -1414,6 +1419,7 @@ class Attention(LightweightModule):
                 sliding_window_size=self.sliding_window,
                 scale=self.scale,
                 compute_kernel_config=self.sdpa_prefill_compute_kernel_cfg,
+                precision=self.sdpa_prefill_precision,
                 program_config=self.args.get_attn_sdpa_program_config(Mode.PREFILL, sdpa_seq_len, None, None),
             )
 
