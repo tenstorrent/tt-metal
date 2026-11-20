@@ -158,6 +158,7 @@ class ParallelFeedForward(Module):
         self,
         x: ttnn.Tensor,
         compute_kernel_config=None,
+        ff1_compute_kernel_config=None,
         parallel_config=None,
         default_block_size=None,
         force_transpose: bool = True,
@@ -173,10 +174,11 @@ class ParallelFeedForward(Module):
         `default_block_size`, `force_transpose` and the frozen `matmul_config` / `num_workers_per_link` /
         `transpose_core_grid` are forwarded to ff1 only, for callers that have measured block sizes for their
         ff1 shape; ff2 keeps the generic path.
+        `ff1_compute_kernel_config` is ff1's kernel config when it differs from ff2's.
         """
         ff1_out = self.ff1(
             x,
-            compute_kernel_config=compute_kernel_config,
+            compute_kernel_config=ff1_compute_kernel_config or compute_kernel_config,
             parallel_config=parallel_config,
             default_block_size=default_block_size,
             force_transpose=force_transpose,
@@ -196,6 +198,7 @@ class ParallelFeedForward(Module):
         addcmul_b: ttnn.Tensor,
         scalar: float = 1.0,
         compute_kernel_config=None,
+        ff1_compute_kernel_config=None,
         parallel_config=None,
         default_block_size=None,
         core_grid=None,
@@ -217,7 +220,7 @@ class ParallelFeedForward(Module):
         """
         ff1_out = self.ff1(
             x,
-            compute_kernel_config=compute_kernel_config,
+            compute_kernel_config=ff1_compute_kernel_config or compute_kernel_config,
             parallel_config=parallel_config,
             default_block_size=default_block_size,
             core_grid=core_grid,

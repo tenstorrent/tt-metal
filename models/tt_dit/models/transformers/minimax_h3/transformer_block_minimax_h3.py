@@ -19,7 +19,7 @@ from ....parallel.config import DiTParallelConfig
 from ....parallel.manager import CCLManager
 from ....utils.matmul import get_matmul_core_grid
 from ....utils.substate import rename_substate
-from ....utils.tensor import bf16_tensor
+from ....utils.tensor import bf16_tensor, math_fidelity_from_env
 from .agmm_config import agmm_kwargs, agmm_pins
 from .attention_minimax_h3 import MiniMaxH3Attention
 from .mmrs_config import has_mmrs_config, pinned_mmrs_config, register_mmrs_config
@@ -172,6 +172,14 @@ class MiniMaxH3TransformerBlock(Module):
         self.mm_compute_kernel_config = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(),
             math_fidelity=ttnn.MathFidelity.HiFi2,
+            math_approx_mode=True,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=True,
+        )
+        # The FF up matmul's own config, so MINIMAX_H3_FF_UP_MM_FIDELITY can lower its fidelity alone.
+        self.ff1_compute_kernel_config = ttnn.init_device_compute_kernel_config(
+            mesh_device.arch(),
+            math_fidelity=math_fidelity_from_env("MINIMAX_H3_FF_UP_MM_FIDELITY", ttnn.MathFidelity.HiFi2),
             math_approx_mode=True,
             fp32_dest_acc_en=True,
             packer_l1_acc=True,
@@ -456,6 +464,7 @@ class MiniMaxH3TransformerBlock(Module):
                 residual,
                 modulation(_GATE_MLP),
                 compute_kernel_config=self.mm_compute_kernel_config,
+                ff1_compute_kernel_config=self.ff1_compute_kernel_config,
                 parallel_config=self.parallel_config if self.use_fused_agmm else None,
                 force_transpose=False,
                 use_persistent_buffer=self.use_persistent_ccl_buffers,
@@ -465,6 +474,7 @@ class MiniMaxH3TransformerBlock(Module):
         ff_out = self.ff(
             normed,
             compute_kernel_config=self.mm_compute_kernel_config,
+            ff1_compute_kernel_config=self.ff1_compute_kernel_config,
             parallel_config=self.parallel_config if self.use_fused_agmm else None,
             force_transpose=False,
             use_persistent_buffer=self.use_persistent_ccl_buffers,

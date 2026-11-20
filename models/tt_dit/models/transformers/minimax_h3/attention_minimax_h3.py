@@ -254,6 +254,14 @@ class MiniMaxH3Attention(Module):
             fp32_dest_acc_en=True,
             packer_l1_acc=True,
         )
+        # The to_qkv matmul's own config, so MINIMAX_H3_QKV_MM_FIDELITY can lower its fidelity alone.
+        self.qkv_compute_kernel_config = ttnn.init_device_compute_kernel_config(
+            mesh_device.arch(),
+            math_fidelity=math_fidelity_from_env("MINIMAX_H3_QKV_MM_FIDELITY", ttnn.MathFidelity.HiFi2),
+            math_approx_mode=True,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=True,
+        )
 
     # ------------------------------------------------------------------ weights
 
@@ -545,7 +553,7 @@ class MiniMaxH3Attention(Module):
 
         q_1BNF, k_1BNF, v_1BNF = self.to_qkv(
             spatial_1BND,
-            compute_kernel_config=self.mm_compute_kernel_config,
+            compute_kernel_config=self.qkv_compute_kernel_config,
             parallel_config=matmul_parallel_config,
             force_transpose=False,
             use_persistent_buffer=self.use_persistent_ccl_buffers,

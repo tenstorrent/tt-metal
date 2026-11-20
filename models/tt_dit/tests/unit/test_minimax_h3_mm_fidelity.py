@@ -13,11 +13,14 @@ from types import SimpleNamespace
 import pytest
 
 import ttnn
+from models.tt_dit.layers.feedforward import ParallelFeedForward
 from models.tt_dit.models.transformers.minimax_h3 import attention_minimax_h3 as am
 from models.tt_dit.models.transformers.minimax_h3 import transformer_block_minimax_h3 as tb
 from models.tt_dit.utils.tensor import math_fidelity_from_env
 
 SDPA_FLAG = "MINIMAX_H3_SDPA_MM_FIDELITY"
+FF_UP_FLAG = "MINIMAX_H3_FF_UP_MM_FIDELITY"
+QKV_FLAG = "MINIMAX_H3_QKV_MM_FIDELITY"
 
 LOFI, HIFI2 = ttnn.MathFidelity.LoFi, ttnn.MathFidelity.HiFi2
 
@@ -64,3 +67,27 @@ def test_ring_sdpa_flag_beats_default(monkeypatch):
     monkeypatch.setenv(SDPA_FLAG, "hifi2")
     assert _attention(monkeypatch, sdpa_matmul_fidelity=LOFI).sdpa_matmul_fidelity == HIFI2
     assert math_fidelity_from_env(SDPA_FLAG, LOFI) == HIFI2
+
+
+@pytest.mark.parametrize(("value", "expected"), [(None, HIFI2), ("lofi", LOFI)])
+def test_ff_up_and_qkv_flags(monkeypatch, value, expected):
+    """Each flag moves only its own matmul's config; unset keeps HiFi2."""
+    for flag in (FF_UP_FLAG, QKV_FLAG):
+        monkeypatch.delenv(flag, raising=False) if value is None else monkeypatch.setenv(flag, value)
+    block, _ = _block(monkeypatch)
+    assert (block.ff1_compute_kernel_config, block.mm_compute_kernel_config) == (expected, HIFI2)
+    attention = _attention(monkeypatch)
+    assert (attention.qkv_compute_kernel_config, attention.mm_compute_kernel_config) == (expected, HIFI2)
+
+
+def test_feedforward_routes_ff1_config():
+    """`ff1_compute_kernel_config` reaches ff1 only; without it both halves share one config."""
+    seen = {}
+    ff = SimpleNamespace(
+        ff1=lambda x, **kwargs: seen.update(ff1=kwargs["compute_kernel_config"]),
+        ff2=lambda x, **kwargs: seen.update(ff2=kwargs["compute_kernel_config"]),
+    )
+    ParallelFeedForward.forward(ff, None, compute_kernel_config="shared", ff1_compute_kernel_config="up")
+    assert seen == {"ff1": "up", "ff2": "shared"}
+    ParallelFeedForward.forward(ff, None, compute_kernel_config="shared")
+    assert seen == {"ff1": "shared", "ff2": "shared"}
