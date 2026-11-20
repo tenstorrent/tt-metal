@@ -111,7 +111,11 @@ class LayerCase:
             tables.append(SL.selection_table(cfg, lists))
         self.per_chip_rows = [[len([p for p in range(p_u + 1) if chip_of(p) == c]) for p_u in POSITIONS] for c in range(CHIPS)]
         # (the layer's L1 tensors first: the pack ops below leave the L1 allocator where a later arena does not fit)
-        self.a = a = A.AttnLayer(mesh_device, fidelity=FID, timing=timing, append=APPEND, latent_scale=latent_scale)
+        shared = {}
+        if os.environ.get("HY4_ATTN_SHARED") == "1":  # the 8-row programs on the 16-row layout (PLAN.md 19.11)
+            self.host = A.AttnLayer(mesh_device, rows=16, fidelity="recommended")
+            shared = dict(host=self.host)
+        self.a = a = A.AttnLayer(mesh_device, fidelity=FID, timing=timing, append=APPEND, latent_scale=latent_scale, **shared)
         a.set_site([self.site], 0, gamma)
         a.set_weights(self.lw)
         mesh_bf16 = lambda t: ttnn.from_torch(

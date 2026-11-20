@@ -559,6 +559,29 @@ def test_rung16(mesh_device, rung, mask):
 
 
 @galaxy
+@pytest.mark.parametrize("rung", ["solo", "solo_x4", "pair_col", "pair_row", "galaxy"])
+def test_shared(mesh_device, rung):
+    """The two program sets of one layer in turn on the same arena, words and site (PLAN.md 19.11): the 8-row P2 at
+    the 16-row layout's offsets (AttnLayer(rows=8, host=)) and the 16-row P2: 8 rows, 16 rows with 9 live, 8 rows,
+    16 rows with all live, each prefilled and checked as in test_rung / test_rung16."""
+    chips, stage = RUNGS[rung]
+    kw = dict(virtual=(list(range(1, 8)), [1, 2, 3])) if rung == "solo_x4" else {}
+    case16 = Case2(mesh_device, chips=chips, rows=16, mask=0x01FF, sink_args=True, **kw)
+    case8 = Case2(mesh_device, chips=chips, host=case16.a, sink_args=True, **kw)
+    assert case8.a.arena is case16.a.arena and case8.a.lay.cap == 16 and case8.a.lay.m_col == case16.a.lay.m_col
+    for step, (case, mask) in enumerate(((case8, None), (case16, 0x01FF), (case8, None), (case16, 0xFFFF))):
+        if mask is not None:
+            case.mask = mask
+        case.prefill()
+        ttnn.synchronize_device(mesh_device)
+        case.a.run_p2(stage)
+        if A.is_mock():
+            continue
+        ttnn.synchronize_device(mesh_device)
+        check_p2(case, stage, f"p2 shared {rung} step {step}: {case.n_rows} rows" + (f" mask {mask:#06x}" if mask else ""))
+
+
+@galaxy
 @pytest.mark.parametrize("rung", ["solo", "solo_x4"])
 def test_chain2(mesh_device, rung):
     """The second chain of a merge core's launch against the same chain run alone: with every row live a merge core
