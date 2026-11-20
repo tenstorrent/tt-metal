@@ -2054,3 +2054,107 @@ units, merge, ids; logits against the host on the device's x; the first run of h
 32 chips -> one chip with its partners' slots and counts written by the host (a head, then the root) -> pair ->
 square -> 32 chips -> two steps as one trace (test_ends_trace with the fused ends, HY4_ENDS_REPEATS) -> 2,000
 steps, latency against 44.0 ms.
+
+## 47. The fused ends on the board (2026-11-20, from 12:35 UTC; ends_fused.py, kernels/ends_in.cpp, head_hub.cpp, head_unit.cpp, head_compute.cpp; tests/test_ends_fused.py)
+
+Built as section 46 says, on the branch `hy4-kernel/model-ends` (worktree /mnt/data/zni/hy4/kernel/wt-model), K
+(candidates per row) a parameter of the unit's writer, the op's payload (64 K bytes) and the hub's merges; K = 1 is
+the only value run. Every log is /mnt/data/zni/hy4/logs/<name>.log; a health pair after each first (50 to 60, clean).
+
+IN (`EndsIn`, ends_in.cpp on the root's 16 site cores, data movement only):
+| rung | result |
+|---|---|
+| mock (mk11_fends_mock1) | 5 program-cache entries; no persistent L1 (412,608 B a core before and after) |
+| one chip (mk11_fends_in_solo2) and inside the 32-chip mesh (mk11_fends_in_all) | F bit-equal to the table's rows; streams zero; post = 1 on all 16 site cores; after the site's post program (what P1(post=True) of layer 0 does first) the 4 streams bit-equal to the embedding row; rows 2 and 5 forced from the host take the host's tokens and the other rows keep the fed ids |
+An id at or above the table's size is clamped to token 0 in the kernel before an address is formed (asserted: no
+read outside the table). That clamp is the last line of defence only: `EndsIn.write_ids`, the host's way to write
+fed or forced ids, asserts every id inside the table before the write, so a clamped id can only come from a
+corrupted tensor.
+
+HEAD (`EndsHead`): the root's site pass with the head as site 2 N (`head_site`: fn = [hc_head_fn; 0], base =
+[hc_head_base; 0], scale = (hc_head_scale, 1); gamma = the final norm's weight), X1' by the MLP half's transport,
+head_hub.cpp on the hub core, 64 units a chip (8 per DRAM bank, 56 with two tile columns and 8 with one; stream
+[15 x 6,144, 256] BF16 tiles width-sharded over the banks, bank b's item i = tile column 15 b + i), the lists as ONE
+sender op per chip. Words: the MLP transport's on the hub core (W_X, W_GATHER for the units' counts, W_S1, W_S2,
+W_STATUS; the MLP program uses only W_X / W_STATUS / W_RUNS / W_FED there), so Stack.status() and Stack.reset()
+cover the HEAD; the units' hand-over words and constants are one new L1 tensor (64 B a core, `EndsHead.sync`).
+x is HELD across a unit's columns: pushed once (192 row tiles) by the unit's BRISC, waited for once by
+head_compute.cpp, never popped; W is per column (24 blocks x 8 tiles pushed = 192 popped), the output one tile per
+column (mock feed audit, mk11_fends_mock4: 120 (unit, column) rows).
+| rung | result |
+|---|---|
+| mock (mk11_fends_mock6) | root: 8 kernels, 21 CBs, largest program-buffer set 327,680 B (a site core); other chips 5 kernels, 5 CBs, 166,976 B (a unit); one producer and one consumer per buffer; hub arena ranges end at 226,304 of 307,200 B (K = 1) |
+| the root alone (mk11_fends_head_solo) | first run of head_compute.cpp: status empty; x (head readout + final norm) against reference IHCHead + RMSNorm pcc 0.9999986, max abs 1.37e-2 (a BF16 step there: 1.75e-2); logits [8, 3,776] against float64 on the device's x and the stored BF16 shard pcc 0.99999995, max abs 5.2e-3, rms 1.2e-3; by the unit's round: first columns 5.2e-3, second columns 4.7e-3, one-column units 4.8e-3; ids = the first maximum of the device's own logits 8 of 8 |
+| one chip as a head / as the root, partners' lists and counts from the host (mk11_fends_vhead, _vroot) | row and final lists equal to the host's merges; ties: an equal key with a lower id wins, with a higher id loses |
+| parse-only, 32 chips (mk11_fends_parse) | sender pages equal to the host's tables on 32 chips; the statuses the bounded waits leave asserted as values (0xC1 / 0xD2 / 0xD3 on the hubs, the handed-over ready bit on the sender cores) on 64 of 64 cores |
+| row pair, column pair, square (mk11_fends_rowpair, _colpair, _square) | status empty; hub x bit-equal to the root's; ids = the first maximum over all chips' own logits; winners on both chips of each pair |
+| 32 chips (mk11_fends_all) | worst chip's logits pcc 0.99999995, max abs 5.5e-3 (6.1e-3 over all rounds); ids right, the 8 rows' winners on 8 different chips; the same after 20 more launches |
+Hub stamps (data-movement kernel; one untraced launch; mk11_fends_head_solo_t, mk11_fends_all_t): from the hub's
+start: x arrived 48.1 us (the root alone), release 6.8 us later (one multicast of 98 KB and one increment), every
+unit's list in 136.5 us after the release, ids written 9.9 us after that. On 32 chips the release-to-lists time is
+135.1 to 137.9 us on every chip (342 to 349 GB/s for the 47.2 MB): each chip's own stream rate with 8 units per bank
+(5.8 GB/s a unit, 43 GB/s a bank), 15 to 30 us above the plan's 104 to 122. Left untuned until the whole step is
+measured (the lead).
+- What the 48.1 us before x are on the root: the site's pass (post + pre + norm + 16 staging writes: 33.3 us in the
+  MLP program's own stamps) and the sender's own copy of the 98 KB with its count (7.9 us there), plus the skew
+  between the site cores' and the hub's start of an untraced launch. In the step this is what the leading pass of
+  every MLP program costs already; HEAD's replaces POST (13.7 us as a program of its own).
+- Could the weight stream start before x arrives? Yes: the reader could fill its ring while the site's pass and
+  X1' run. With today's ring (4 blocks = 64 KB of a column's 393 KB) that saves at most the first 16 % of one
+  column (about 10 us); a ring of 16 blocks (256 KB a unit, L1 there is free: 580 KB of 1,427 KB used) would hold a
+  third of the stream before x (40 us at the measured rate). It needs the streamer started by the kernel's start
+  instead of the unit's release word (a define in a copy of the reader, the MoE router's prefetch being the model,
+  with that piece's unexplained stall in mind): a rung of its own with its note, not built.
+
+The guard on the HEAD's landings and staging (what the traced step relies on), as a chain: a chip hands its list to
+its sender only after HEAD's x reached it <- the root sends that x only after its last MLP program ended <- F
+complete = every chip's MLP partial read out of its sender's staging. And x of step n + 1 <- IN(n + 1) <- the root's
+HEAD(n) ended <- the root's hub merged every head's list <- every head merged every member's list. So no list of
+step n + 1 can land while a landing of step n is unread, and the hub's arena ranges of the MoE (x, output) were
+consumed before the MLP partials existed. The canary on it (head_hub.cpp; `EndsHead.read_canary`): when a hub takes
+a count it must be exactly what the step delivers (x: 1; stage 1: n1 - 1; stage 2: n2 - 1), and when it ends its
+stage words must be zero; checks and failures are counted in the hub core's own sync words (5 checks a launch on
+the root, 3 on a head, 1 on another chip).
+
+## 48. The fused ends in the step: the acceptance run, the step-2 selection defect, the latency like for like (2026-11-20 13:15 to 14:10 UTC; tests/test_ends_fused.py test_step)
+
+The step: IN(ids T[k]) -> P1(post=True) of layer 0 .. MLP of the last layer (3 N programs, no POST) -> HEAD(ids to
+T[k + 1]); two steps per trace with T0 -> T1 -> T2 (DRAM id tensors: a replay is idempotent with no host write);
+checkpoint weights, the head as site 2 N, the checkpoint's embedding table (1.485 GB, a replicated mesh tensor: 5 s
+to write) and head (32 streams: 4 s), corrected reference (interleaved pairing, golden_interleaved, latent_scale
+1.0430), P31. In the checking trace each step also keeps its logits (the units' second write) and one copy of the
+streams tensor (`ttnn.to_memory_config`, as the old ends' trace); the latency trace has neither.
+| job (6 layers unless said) | result |
+|---|---|
+| one trace, one replay (mk11_fends_step_a3) | every status empty, both canaries clean; step 1 (fed the golden's tokens): streams vs the golden 0.99800, device logits vs the golden 0.99725, vs the reference tail on the step's own streams 0.999993 (max abs 0.040: the fp32 readout where HF rounds it to BF16); token = the golden's on 7 of 8 and the HOST tail on the device's streams gives the same 7 (the row lost: the golden's step 4, margin 0.019 logits); step 2 (fed the device's tokens): 6 of 8 = the host tail's 6 (the row fed the other token; the 0.019 step again); ids = the first maximum of the device's own logits on every row |
+| ACCEPTANCE: 1,000 single replays, every replay read (mk11_fends_step_r1000, 286 s) | steps whose device logits leave the reference tail on their own streams in a chip's shard (below 0.999): 0 of 2,000; lowest shard pcc of 64,000: 0.999990; lowest logits pcc 0.9999924; ids not the first maximum: 0 of 16,000 rows; status empty; the HEAD's canary 100,200 checks, 0 failed; the layers' canary 84,168 checks per kind, 0 found (the ttnn ends: 32 off of 400, shards at 0.96 to 0.99) |
+| 78 layers, one trace (mk11_fends_step78_b2) | both steps 7 of 8 = the golden's = the host tail's on the device's streams (the row lost: the golden's step 0, the BFP4 format loss of section 38; in step 2 the row fed that token); logits vs the reference tail on own streams 0.999996 (max abs 0.046); no shard off |
+
+A DEFECT OF THE TWO-STEP TESTS, older than the ends, found here and fixed: since the per-layer selections came in
+(section 35) `Stack._use` puts the Stack's own selection table (`_sel`) back before every layer's descriptors, so
+`Chain.use_step(k)` no longer changed the selection: step 2 of every two-step trace ran on step 1's table, i.e. its
+rows did not read their own position (streams 0.990 to 0.997 on rows with the right input where the same golden
+steps give 0.996 to 0.998 as rows of step 1; mk11_fends_step_a2 against _a3). `use_step` now sets `_sel` too. It
+touches step 2 of test_ends_trace's runs after 06:50 UTC (mk11_ends_off_plain among them; the detector compares with
+the tail on the step's own streams, so its counts stand) and no one-step result.
+
+LATENCY, like for like (78 layers, P31 on the corrected reference, two steps per trace, 3 x 20 replays back to
+back; mk11_fends_step78_b2, mk11_ttnnends_step78_b):
+| | ms per step | tokens/s, 8 rows |
+|---|---|---|
+| the ttnn-module ends (test_ends_trace, the same Chain) | 45.319 (45.319, 45.338, 45.323) | 176.5 |
+| the fused ends | 43.911 (43.925, 43.927, 43.911) | 182.2 |
+| the same two steps without their HEADs (IN + 234 layer programs on the step's own data) | 43.722 | |
+| IN as a trace of its own / HEAD as a trace of its own | 0.0196 / 0.2105 | |
+HEAD costs 189 us inside the step, IN about 20: the fused ends are 0.21 ms a step (section 46 estimated 0.21 to
+0.24), the ttnn ends 1.62 ms on the same data. At 6 layers (mk11_fends_step_b2): 3.478 ms per step with the fused
+ends.
+THE "LAYERS ALONE" FIGURES OF THIS FILE ARE ANOTHER WORKLOAD. Sections 20, 27 and 42 to 46 quote the ends' cost as
+"the step with its ends minus the layers alone" (2.96 ms at 78 layers, 1.81 at 6; 41.04 ms for the 78 layers). The
+layers-alone trace runs the layer programs on whatever streams the trace before left, with no embedding between
+steps; a MoE layer's time goes with the union of the rows' experts (188 to 302 us), so that trace is not the
+step's layers: here it gives 41.69 to 41.79 ms where the layers of the real step take 43.7. By the same subtraction
+the fused ends would "cost" 2.2 ms (and 0.44 ms at 6 layers), which is what the first latency job reported
+(mk11_fends_step78_b, mk11_fends_step_b2). The measure from here on: the trace without HEAD on the step's own data.
+And 44.0 ms was the step on the OLD reference's rows (02:55 UTC); on the corrected reference the same step with
+the ttnn ends is 45.3 ms.

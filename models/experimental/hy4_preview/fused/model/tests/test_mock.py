@@ -34,13 +34,17 @@ def random_site(g):
     return (torch.randn(8, 4 * A.HIDDEN, generator=g) * 0.02, torch.randn(8, generator=g), torch.tensor([0.01, 0.005]))
 
 
-def build_random(mesh_device, layers, dense_first=True, small_streams=True, moe_layer0=0, **kw):
+def build_random(mesh_device, layers, dense_first=True, small_streams=True, moe_layer0=0, extra_sites=(), extra_gammas=(), **kw):
     """A Stack of ``layers`` layers with random parameters (layer 0 the dense FFN when dense_first). small_streams:
     placeholder expert streams (the mock only: a board run reads the picked experts, so it takes the prepared streams
-    of checkpoint layer moe_layer0 + n)."""
+    of checkpoint layer moe_layer0 + n). extra_sites / extra_gammas: further entries of the site table behind the
+    layers' 2 x ``layers`` (the head's: ends_fused.head_site)."""
     g = torch.Generator().manual_seed(1)
     st = Stack(mesh_device, **kw)
-    st.set_sites([random_site(g) for _ in range(2 * layers)], [torch.ones(A.HIDDEN) for _ in range(2 * layers)])
+    st.set_sites(
+        [random_site(g) for _ in range(2 * layers)] + list(extra_sites),
+        [torch.ones(A.HIDDEN) for _ in range(2 * layers)] + list(extra_gammas),
+    )
     small = lambda: ML.to_device_stream(mesh_device, torch.zeros(64, 256))
     for n in range(layers):
         ref, _, _ = random_reference(n, False)
