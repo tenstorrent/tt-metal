@@ -278,6 +278,9 @@ class Chain:
         """Put step k's selection table and RoPE tensor in place (before that step's descriptors are built)."""
         a = self.st.a
         a.sel, a.rope = self.step_inputs[k]
+        # (Stack._use puts the Stack's own table back before every layer's descriptors: without this line step k ran
+        # on step 0's selection, i.e. its rows did not read their own position: PLAN.md section 48)
+        self.st._sel = a.sel
         a._programs = {}
 
     def reset_streams(self):

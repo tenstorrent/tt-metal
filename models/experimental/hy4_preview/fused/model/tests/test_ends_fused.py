@@ -668,6 +668,14 @@ def test_step(mesh_device):
                     f"the reference tail's on {int((got == ref_logits.argmax(-1)).sum())} of 8, = the first maximum of the device's own logits on "
                     f"{int((got == dev_logits.argmax(-1)).sum())} of 8; shards off {off}"
                 )
+                fed_ok = [True] * 8 if k == 0 else [bool(v) for v in (out[0] == g["cached_logits_argmax"][J])]
+                margin = gl.topk(2, dim=-1).values
+                logger.info(
+                    f"HY4_MK11 {label} {what} step {k + 1} per row: fed the golden's token {fed_ok}; streams pcc "
+                    f"{[round(pcc(gold[u], streams[u]), 5) for u in range(8)]}; logits pcc vs the golden {[round(pcc(gl[u], dev_logits[u]), 5) for u in range(8)]}; "
+                    f"token = the golden's {[bool(v) for v in (got == want)]}; the golden's own margin (logits) {[round(float(m[0] - m[1]), 3) for m in margin]}; "
+                    f"the host tail on the device's streams gives the golden's token on {int((ref_logits.argmax(-1) == want).sum())} of 8"
+                )
                 assert bool(torch.isfinite(streams).all()) and not off
                 assert int((got == dev_logits.argmax(-1)).sum()) == 8, "the ids are not the argmax of the device's logits"
                 out.append(got)
@@ -708,8 +716,13 @@ def test_step(mesh_device):
                         worst = min(worst, float(per.min()))
                         low = min(low, pcc(ref, dev))
                         wrong_ids += int((got != dev.argmax(-1)).sum())
-                        if float(per.min()) < 0.999:
+                        if float(per.min()) < 0.999 or bool((got != dev.argmax(-1)).any()):
                             off.append((i, k, [c for c in range(32) if float(per[c]) < 0.999], round(float(per.min()), 4)))
+                            if len(off) <= 8:  # the event's tensors, for the per-shard table
+                                torch.save(
+                                    {"replay": i, "step": k, "streams": streams, "device_logits": dev, "tail_logits": ref, "ids": got, "per_chip_min_pcc": per},
+                                    f"/mnt/data/zni/hy4/logs/mk11_fends_off_{i}_{k}.pt",
+                                )
                 status = TC.full_status(chain)
                 logger.info(
                     f"HY4_MK11 {label} ENDS over {repeats} single replays of the two-step trace ({2 * repeats} steps, {time.perf_counter() - t0:.0f} s): "
@@ -747,5 +760,16 @@ def test_step(mesh_device):
         )
         status = st.status()
         assert not status, f"words not at rest after the layers-only trace: {status}"
+        # the two programs as traces of their own (a trace of one program ends when it has ended on every chip, so
+        # their sum over-states what they add inside the step, as PLAN.md section 16 says of every program)
+        r_in = tracing.traced_ms(mesh, lambda: ein.launch(T[0]))
+        r_head = tracing.traced_ms(mesh, lambda: head.launch(T[1], None))
+        logger.info(
+            f"HY4_MK11 {label} the ends' programs as traces of their own, 20 replays back to back: IN {1e3 * r_in['replay_ms']:.1f} us, "
+            f"HEAD {1e3 * r_head['replay_ms']:.1f} us (its site pass includes the post-mix POST did: 13.7 us as a program of its own)"
+        )
+        status = st.status()
+        assert not status, f"words not at rest after the ends' own traces: {status}"
+        assert head.canary_summary()["failed"] == 0
     finally:
         chain.free()

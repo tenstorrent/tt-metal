@@ -349,6 +349,7 @@ class EndsHead:
         self.unit_crs = tp.core_set([c for c, _, _ in self.units])
         self.sync = tp.core_buffer(self.mesh, self.grid_crs, 64, ttnn.uint32, width=16)
         self._write_sync()
+        self._like = logits_tensor(self.mesh)  # (its accessor arguments stand in when a launch keeps no logits)
         self.parsed = {}
         ttnn.synchronize_device(self.mesh)
 
@@ -529,8 +530,6 @@ class EndsHead:
         return desc, io
 
     def _keep_like(self):
-        if getattr(self, "_like", None) is None:
-            self._like = logits_tensor(self.mesh)
         return self._like
 
     def program(self, ids_out, kept=None):
