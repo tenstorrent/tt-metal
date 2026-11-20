@@ -356,8 +356,28 @@ Every difference above 5 % and its cause:
    requests to "return" although the server sees every connection closed within 0.2 s of the cancellation
    (`aiperf.log`: "Timeout waiting 10.0s for cancelled credits to return"). 1.1 % of every figure above.
 
-The full run (3600 s, 393 traces, `full_43_kv8_best`) was still in progress when this was written; its row is added in section 1 when it ends.
+**The full run** (`full_43_kv8_best`, M: the `full` shape, 3600 s of profiling, 393 traces, warmup 10 requests per
+lane; 43 ms pass, 8 rows, KV 8 M, `fill_rows 1:4 / srpt / burst 8`; 2026-11-20 01:58 to 03:20 UTC):
 
+| | measured | simulator on the run's own workload, loop's rules | `sim_policy` on the recorded MiMo hour, same policy (KV 6 M) | `sim.py` as quoted (emitted, its own rules) |
+|---|---|---|---|---|
+| client tok/s | **144.8** (527210 tokens of 525 requests / 3640 s) | 147.0 (-1.5%) | 146.2 | - |
+| emitted tok/s in the 3600 s | 147.4 | 149.1 (-1.1%) | 152.6 | 158.0 |
+| cancelled at the end | 4 requests, 7538 tokens | 1, 2306 | 8, 22536 | - |
+| TTFT p50 / p90 / p99 s | 1.31 / 3.5 / 14.7 | 1.28 / 3.3 / 14.3 | 1.30 / 3.5 / 22.2 | 1.17 / 4.1 / 17.2 |
+| ITL p50 / p90 ms | 176 / 599 | 174 / 538 | 210 / 778 | 108 / 150 |
+| request p50 / p90 s | 79 / 192 | 80 / 177 | 100 / 222 | 40 / 240 |
+| device: prefill / decode / tables + copies / thread between passes | 17.9% / 80.9% / 0.23% / 0.90% | 17.0% / 83.0% | 17 % / 83 % | 18 % / 82 % |
+| rows per pass | 7.82 | 7.68 | 7.91 | 7.91 |
+| prefill passes | 1178 | 1122 | - | - |
+| KV | peak 8.00 M in 55 conversations, 29 evictions, 20480 tokens prefilled again | no eviction | - | - |
+
+The loop under the real client is within 1.5 % of the simulator given its rules and the run's own workload, and
+within 1 % (client figure) and 3.4 % (emitted) of `sim_policy`'s prediction from the MiMo recording. Against
+`sim.py`'s quoted 158 the client's 144.8 is 8.4 % lower; the steps of the table at the top of this section take
+158 to 146.2 (the 4096 grid and the KV budget 4 %, the client's end rule and the rows the rest), and the last 1 %
+is in the measured column: evictions at 8 M (29 conversations, almost all stale), 0.9 % of the device thread's time
+between passes, 6.2 s of late passes under machine load. Prompt tokens are Hy4's (mean 127,043 per request).
 
 ## 7. What did not behave as documented
 
