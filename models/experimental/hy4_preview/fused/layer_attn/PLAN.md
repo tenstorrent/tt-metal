@@ -1934,8 +1934,14 @@ below the best score); a centre (the scan's step word 5) would sharpen it and is
 recomputed reference differs from the golden's recorded picks by 0 to 10 positions a row (the reference's own
 spread between its cached and its full-sequence pass). Here the own position IS picked, so P2 reads in the same
 step the latent row P1's append wrote.
-**Not done:** the whole half's time with 8 steps per trace in this form (the trace of its own is 435.3 us); the
-query at 16 rows (the landing, the ops and the kernel take the row tile's size; rung (c)); a score centre.
+**The half's time in this form** (`test_full.py test_query_latency`, 32 chips, 8 rows at the AgentX contexts, traced;
+log `mk8a_fullq_latency`): P1 | scan | merge | cut | P2 395.2 us per step with 8 per trace (430.7 as a trace of its
+own) = 260 tokens/s for 8 rows if all 78 layers were this half alone; P1 + P2 of the same full layer alone 285.6
+(320.7); the selection 109.6 us of it. Against section 15's form (a shared layer's P1, the host's query): 389.4 and
+272.9: the full layer's P1 with both appends and the query costs 12.7 us more than a shared layer's, the selection
+7 us less inside this trace.
+**Not done:** the query at 16 rows (the landing, the ops and the kernel take the row tile's size; rung (c)); a score
+centre.
 
 ## 22. The RoPE part of decode-appended rows in a chain: 1.3 to 1.7 % low at layers 1 to 3 is the layer's input (host, 2026-11-20)
 The model piece's question (fused/model/PLAN.md 32): in the chained real path the append's rows have the golden's
