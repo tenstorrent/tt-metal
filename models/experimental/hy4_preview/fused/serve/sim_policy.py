@@ -42,7 +42,7 @@ FRAME = 8192
 class PolicySim(base.Sim):
     def __init__(self, reqs, trees, cfg: ServeConfig, concurrency: int, duration: float = 3600.0, *,
                  round_robin: bool = False, fix_compaction: bool = True, store_costs: bool = True,
-                 host_s=None, **kw):  # fmt: skip
+                 host_s=None, stop_arrivals_at: float | None = None, **kw):  # fmt: skip
         engine = base.EngineParams(
             name=f"{cfg.policy}/{cfg.queue}", rows=cfg.rows, kv_tokens=cfg.kv_tokens, chunk=cfg.chunk,
             start_grid=cfg.chunk, pass_time=lambda k: cfg.decode_pass_s,
@@ -52,7 +52,11 @@ class PolicySim(base.Sim):
         self.cfg = cfg
         self.policy = pol.make(cfg.policy, cfg.policy_k, cfg.max_wait_s)
         self.round_robin, self.fix_compaction, self.store_costs = round_robin, fix_compaction, store_costs
-        self.host_s = host_s  # None or f(req, new_tokens) -> seconds of host work before a request reaches the loop
+        self.host_s = host_s  # None or f(req) -> seconds of host work before a request reaches the loop
+        # the client's end of a benchmark: no request is issued after this time, the ones in flight are finished
+        # (run with a longer duration; ``result`` then also gives the client's figure: tokens of all completed
+        # requests over the time of the last return)
+        self.stop_arrivals_at = stop_arrivals_at
         seen = set()
         self.first_of_stream = set()
         for r in reqs:
@@ -72,6 +76,8 @@ class PolicySim(base.Sim):
 
     # ---- admission: the simulator's, with the prefix of a compaction fixed and host work in front ------------------
     def _arrive(self, r, inst):
+        if self.stop_arrivals_at is not None and self.now > self.stop_arrivals_at:
+            return
         if self.p.replay or self.host_s is None:
             return super()._arrive(r, inst)
         run = base._Run(req=r, skey=(inst.idx, r.stream), inst=inst, arrive=self.now)
@@ -276,6 +282,10 @@ class PolicySim(base.Sim):
         ttft = [x.first - x.arrive for x in self.runs if x.first is not None and x.first <= T]
         itl = [(x.done - x.first) / (x.req.osl - 1) for x in done if x.req.osl > 1]
         gap = [x.max_gap for x in done if x.req.osl > 1]
+        if self.stop_arrivals_at is not None:
+            end = max((x.done for x in done), default=0.0)
+            r.update(client_duration=end, client_tokens_per_s=sum(x.req.osl for x in done) / end if end else 0.0,
+                     unfinished=sum(1 for x in self.runs if x.done is None))  # fmt: skip
         r.update(
             policy=self.policy.describe(), queue=self.cfg.queue, row_quantum=self.cfg.row_quantum,
             round_robin=self.round_robin, ttft_mean=sum(ttft) / len(ttft) if ttft else None, ttft_p99=pct(ttft, 0.99),

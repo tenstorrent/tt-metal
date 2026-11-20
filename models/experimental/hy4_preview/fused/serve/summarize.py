@@ -67,6 +67,7 @@ def client_side(run: Path) -> dict:
 
     t0 = min(r["metadata"]["request_start_ns"] for r in prof)
     t1 = max(r["metadata"]["request_end_ns"] for r in prof)
+    out.update(t0=t0 / 1e9, t1=t1 / 1e9)
     osl, isl = vals("output_sequence_length"), vals("input_sequence_length")
     gaps = [max(r["metrics"]["inter_chunk_latency"]["value"]) / 1e3 for r in ok if r["metrics"].get("inter_chunk_latency", {}).get("value")]
     ttft, itl = [v / 1e3 for v in vals("time_to_first_token")], vals("inter_token_latency")
@@ -119,11 +120,35 @@ def server_side(run: Path) -> dict:
     }  # fmt: skip
 
 
+def server_window(run: Path, t0: float, t1: float) -> dict:
+    """The device's time between two clock times (the profiling phase), from the 10 s snapshots."""
+    snaps = [json.loads(line) for line in open(run / "server" / "stats.jsonl")]
+    a = min(snaps, key=lambda s: abs(s["time"] - t0))
+    b = min(snaps, key=lambda s: abs(s["time"] - t1))
+    dt = b["wall_s"] - a["wall_s"]
+    if dt <= 0:
+        return {}
+    d = lambda k: b[k] - a[k]  # noqa: E731
+    e = lambda k: b["engine_s"][k] - a["engine_s"][k]  # noqa: E731
+    return {
+        "seconds": dt, "share_prefill": e("prefill") / dt, "share_decode": e("decode") / dt, "share_copies": e("copy") / dt,
+        "share_tables": e("tables") / dt, "share_idle": d("idle_s") / dt, "share_loop": d("loop_s") / dt,
+        "rows_per_pass": d("rows_served") / max(d("decode_passes"), 1), "rows_served_per_s": d("rows_served") / dt,
+        "prefill_passes": d("prefill_passes"), "decode_passes": d("decode_passes"), "table_writes": d("table_writes"),
+        "swaps": d("swaps"), "rebinds": d("rebinds"), "requests": d("done"), "prefill_tokens": d("prefill_tokens"),
+        "prompt_tokens": d("prompt_tokens"), "evictions": b["store"]["evictions"] - a["store"]["evictions"],
+        "reprefill_tokens": b["store"]["reprefill_tokens"] - a["store"]["reprefill_tokens"],
+        "late_s": b.get("engine_late_s", 0.0) - a.get("engine_late_s", 0.0),
+    }  # fmt: skip
+
+
 def simulate(run: Path, duration: float, concurrency: int = 16) -> dict:
+    """``duration``: the client's profiling time (it issues nothing after it and waits for what is in flight)."""
     cfg = ServeConfig.load(str(run / "server" / "config.json"))
     reqs, trees = load_workload(str(run / "agentx" / "profile_export.jsonl"))
     out = {"requests_in_workload": len(reqs), "trees": len(trees)}
-    kw = dict(hold_truncated=True)
+    kw = dict(hold_truncated=True, stop_arrivals_at=duration)
+    duration = duration + 7200.0
     # the simulator's own rules at the run's parameters
     r = sim_policy.run(reqs, trees, ServeConfig.load(None, **{**vars(cfg), "policy": "prefill_first", "queue": "fifo", "row_quantum": 0, "trim": False}),
                        concurrency, duration, round_robin=True, store_costs=False, fix_compaction=False, **kw)  # fmt: skip
@@ -143,8 +168,11 @@ def main(argv=None):
         c, s = client_side(run), server_side(run)
         cfg = json.loads((run / "server" / "config.json").read_text())
         dur = c.get("aiperf_benchmark_duration") or 900.0
-        sim = simulate(run, dur) if c.get("ok") else {}
-        allout[run.name] = {"config": cfg, "client": c, "server": s, "sim": sim}
+        argv = (run / "run.log").read_text()
+        profiling = float(argv.split("--benchmark-duration ")[1].split()[0]) if "--benchmark-duration " in argv else 900.0
+        sim = simulate(run, profiling) if c.get("ok") else {}
+        w = server_window(run, c["t0"], c["t1"]) if c.get("ok") else {}
+        allout[run.name] = {"config": cfg, "client": c, "server": s, "server_profiling": w, "sim": sim}
         print(f"\n== {run.name}: decode pass {cfg['decode_pass_s'] * 1e3:g} ms, KV {cfg['kv_tokens'] / 1e6:g} M, {cfg['policy']}"
               f"{'(' + str(cfg['policy_k']) + ')' if cfg['policy'] in ('ratio', 'fill_rows') else ''} / {cfg['queue']} / quantum {cfg['row_quantum']}")  # fmt: skip
         if not c.get("ok"):
@@ -156,17 +184,19 @@ def main(argv=None):
         print(f"          prompt p50 {c['isl_p50']:.0f} mean {c['isl_mean']:.0f}, output p50 {c['osl_p50']:.0f} mean {c['osl_mean']:.0f}, {c['streams']} conversations; "
               f"TTFT p50 {c['ttft_p50']:.2f} p90 {c['ttft_p90']:.1f} p99 {c['ttft_p99']:.1f} s; ITL p50 {c['itl_p50_ms']:.1f} p90 {c['itl_p90_ms']:.1f} ms; "
               f"longest gap in a request p50 {c['gap_p50']:.2f} p90 {c['gap_p90']:.1f} max {c['gap_max']:.1f} s")  # fmt: skip
-        print(f"  server: prefill {s['share_prefill']:.1%} decode {s['share_decode']:.1%} copies {s['share_copies']:.2%} tables {s['share_tables']:.2%} "
-              f"loop {s['share_loop']:.2%} idle {s['share_idle']:.1%} of {s['wall_s']:.0f} s (warmup included); rows/pass {s['rows_per_pass']:.2f}; "
-              f"{s['table_writes']} table writes, {s['swaps']} swaps, {s['rebinds']} hand-overs; {s['kinds']}; evictions {s['evictions']} "
-              f"({s['reprefill_tokens']} tokens again), KV waits {s['kv_waits']}, peak {s['peak_kv_tokens'] / 1e6:.2f} M in {s['peak_conversations']} conversations")  # fmt: skip
+        print(f"  server, profiling phase ({w['seconds']:.0f} s): prefill {w['share_prefill']:.1%} decode {w['share_decode']:.1%} copies {w['share_copies']:.2%} "
+              f"tables {w['share_tables']:.2%} loop {w['share_loop']:.2%} idle {w['share_idle']:.1%}; rows/pass {w['rows_per_pass']:.2f}; {w['prefill_passes']} prefill passes "
+              f"for {w['prefill_tokens']} of {w['prompt_tokens']} prompt tokens; {w['table_writes']} table writes, {w['swaps']} swaps, {w['rebinds']} hand-overs; "
+              f"evictions {w['evictions']} ({w['reprefill_tokens']} tokens again); passes ended {w['late_s'] * 1e3:.0f} ms late in all")  # fmt: skip
+        print(f"  server, whole run ({s['wall_s']:.0f} s): {s['kinds']}; evictions {s['evictions']} ({s['reprefill_tokens']} tokens again), KV waits {s['kv_waits']}, "
+              f"peak {s['peak_kv_tokens'] / 1e6:.2f} M in {s['peak_conversations']} conversations")  # fmt: skip
         print(f"          host per request p50 {s['host_p50_ms']:.1f} p90 {s['host_p90_ms']:.1f} max {s['host_max_ms']:.0f} ms "
               f"(incremental p50 {s['host_incremental_p50_ms'] or 0:.1f}, whole p50 {s['host_whole_p50_ms'] or 0:.0f} ms x {s['host_whole_n']}); {s['encoder']}")  # fmt: skip
         for label, key in (("simulator's rules", "sim_rules"), ("loop's rules", "loop_rules")):
             r = sim[key]
-            print(f"  sim, {label:17s}: {r['tokens_per_s_completed_requests']:.1f} tok/s of completed requests ({tps / r['tokens_per_s_completed_requests'] - 1:+.1%} measured against it), "
-                  f"{r['tokens_per_s']:.1f} emitted; {r['completed']} requests; TTFT p50 {r['ttft_p50']:.2f} p90 {r['ttft_p90']:.1f}; ITL p50 {r['itl_p50_ms']:.1f}; "
-                  f"prefill {r['share_prefill']:.0%} idle {r['share_idle']:.0%} rows {r['rows_per_pass']:.2f} evictions {r['evictions']}")  # fmt: skip
+            print(f"  sim, {label:17s}: {r['client_tokens_per_s']:.1f} tok/s ({tps / r['client_tokens_per_s'] - 1:+.1%} measured against it): {r['output_tokens_completed']} tokens of "
+                  f"{r['completed']} requests / {r['client_duration']:.1f} s; TTFT p50 {r['ttft_p50']:.2f} p90 {r['ttft_p90']:.1f}; ITL p50 {r['itl_p50_ms']:.1f} p90 {r['itl_p90_ms']:.1f}; "
+                  f"gap p50 {r['gap_p50']:.2f} p90 {r['gap_p90']:.1f}; rows {r['rows_per_pass']:.2f}; {r['chunk_passes']} prefill passes; evictions {r['evictions']}")  # fmt: skip
     if args.json:
         Path(args.json).write_text(json.dumps(allout, indent=1, default=str))
 
