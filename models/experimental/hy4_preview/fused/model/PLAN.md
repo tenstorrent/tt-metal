@@ -1704,3 +1704,99 @@ row mask is the attention half's answer for 16 rows and is not in the 8-row prog
 (11:05 UTC: the longest context of the mix is 16,500 tokens, not 24,362: still three frames, and its golden costs a
 third of the CPU time: HF's pass grows with the square of the length, 5 min at 7,976 tokens, 8 at 9,778. The mix:
 2,073 3,240 4,213 5,258 6,546 7,976 9,778 16,500.)
+
+## 42. The pool mix on the board: both stages; the decode replay's own spread; the ends give other logits in 1 of 75 replays (2026-11-20 11:32 to 11:50 UTC)
+
+STAGE 1 (mk11_pool_s1, 106 s; health 45a/b): every status empty, canary 0 of 168 + 168.
+| | |
+|---|---|
+| the stack with a 3-frame workbench beside our state | its L1 (with the ends' counters and the engine's two tables) 14,592 B per core; ours 435,648 B, largest free block 991,872 B; the start-up assert empty in all four classes |
+| 8 conversations of 2,078 3,245 4,218 5,263 6,551 7,981 9,783 16,505 tokens through the one workbench | 18 passes by replay, 30.4 to 35.0 ms each; copy-out 1.6 to 2.7 ms; frames [0] .. [5], [6, 7], [8, 9, 10] |
+| each conversation's pool frames against a slot prefilled alone | 0 rows differ (latent rows and index blocks of every layer, the store's compare) |
+| eager step, decode replay A: every row against ITS golden (the OLD half-split reference; rows the prefill stack wrote for contexts above the top-k, read by the goldens' picks) | token 8 of 8; logits pcc per row 0.99667 to 0.99794; streams 0.99695 to 0.99857 |
+| the pool after them | 48 rows changed of 638,976: the 8 decode positions on the 6 layers, each in the frame the store maps it to; row 6's position 9,777 = stripe row 305 in pool frame 7 (its 2nd), row 7's 16,500 = stripe row 628 in frame 10 (its 3rd) |
+| the bench | 0 bytes changed by decode |
+| decode replay, 4 back to back | 4.923 ms (4.69 with 1,027-token contexts: 2,048 picked rows a row instead of 1,027) |
+So table index 1 and 2 work in sparse_mla's reader and in the append's write, and ids above 255 in a selection
+table written outside sparse_mla's own function.
+
+STAGE 2 (mk11_pool_s2b, 234 s; health 47a/b; mk11_pool_s2 before it ended on an assertion of mine, see the spread):
+| request | pool before | what the store did | passes: pass ms / ms per decode replay after it | the request's frames against slot 1 alone | the row it took; host ms for tables, selections, ids and the restore image |
+|---|---|---|---|---|---|
+| x1, 9,783 tokens | 2 free | frames [11, 12] | 33.5 / 4.919, 33.6 / 4.920, 31.7 / 4.907 | 0 rows differ | row 7 (the 3-frame conversation left); 214.7 |
+| x2, 16,505 | 0 free | evicted the conversation that left row 7, frames [8, 9, 10] | 33.4 / 4.942, 33.3 / 4.951, 33.5 / 4.915, 33.4 / 4.917, 30.3 / 4.931 | 0 | row 0; 244.2 |
+| x3, 9,783 | 0 free, 1 evictable frame | begin returned None: no frame list changed, no eviction, no pass (waits 1) | | | |
+| x4, 2,078 | 0 free | evicted the conversation that left row 0, frame [0] | 32.4 / 4.923 | 0 | row 6; 230.9 |
+| x3 again | 0 free | evicted the conversation that left row 6, frames [6, 7] | 33.9 / 4.845, 33.5 / 4.858, 31.8 / 4.874 | 0 | row 1; 224.7 |
+After every pass of a request: the restore trace's replay, the registry read back equal (0.6 to 0.8 s, the read),
+the per-step inputs, 4 decode replays: the 8 rows' tokens equal to the run before on 10 of 12 such checks and 7 of 8
+on two (a near-tie row). The pool after each request: changed only in the request's own frames (36,718 to 98,344
+rows) and at the 48 mapped decode positions; after each rebinding: 41 rows, all mapped decode positions, the new
+row's among them; the bench 0 bytes by decode every time. Store: 12 allocations, 19 frames given, 3 evictions (6
+frames, 28,366 valid tokens), 1 wait, peak 13 frames, 9 conversations. Decode replay before any request 4.947 ms,
+after the last 4.870: no drift. Canary 0.
+The binding's 215 to 244 ms from the host is the restore image rebuilt whole (section 33: 42.6 ms) plus three
+selection tables of 2,048 ids x 32 chips built in Python: both to be cut when a serving loop exists (the changed
+pages only; the selection is the scan's then).
+
+THE DECODE REPLAY'S OWN SPREAD on this mix (stage 1's form with single replays after replay A, no prefill pass
+anywhere: mk11_pool_s1r 24, mk11_pool_s1r2 96, mk11_pool_off_a 3 x 200): per row, replays whose logits are below
+0.9995 against replay A's:
+| row (context) | 0 (2,073) | 1 (3,241) | 2 (4,215) | 3 (5,261) | 4 (6,550) | 5 (7,981) | 6 (9,778) | 7 (16,501) |
+|---|---|---|---|---|---|---|---|---|
+| of 200 single replays | 7 | 5 | 160 | 155 | 4 | 5 | 4 | 5 |
+| logits pcc minimum against replay A | 0.99566 | 0.99791 | 0.99176 | 0.99579 | 0.99889 | 0.99755 | 0.99912 | 0.99793 |
+| streams pcc minimum against replay A | 0.99892 | 0.99991 | 0.99177 | 0.99759 | 0.99998 | 0.99949 | 0.99966 | 0.99935 |
+Two different things are in it:
+(a) rows 2 and 3 have several states and replay A happened to be in a rare one: 80 % of the replays give them other
+streams (0.9993 / 0.998 in logits, once 0.9918), the other rows 0.99990 or better. The trace is not bit-equal
+between replays (section 15: arrival order in the merges), and a row with near-tie router layers turns that into
+other picks; with 2,048 picked rows a row it is much larger than the 0.99975 of the 1,027-token runs. An assertion
+"logits above 0.9995 against the run before" is therefore wrong on this mix (it stopped mk11_pool_s2 at 0.99252 on
+row 2, a value row 2 reaches by itself); the test now asks for the golden within HY4_POOL_MIN_PCC and for the token
+on rows whose golden margin is above 1 logit, and logs the figure against the run before.
+(b) OFF replays: every row's logits move at once, by the same per-row amounts every time within a run (0.9957
+0.9979 .. 0.9989 0.9976 0.9993 0.9979 in mk11_pool_off_a; 0.9909 0.9960 0.9965 0.9938 0.9977 0.9965 0.9987 0.9963 in
+the two runs before), while that replay's STREAMS after the last layer are right (0.99997 or better on the steady
+rows). Counted on the rows that do not move by themselves: 4 of 200 single replays, 3 of 200 behind a restore
+replay enqueued with them, 1 of 200 as the second of two decode replays enqueued together; 1 of 24 and 1 of 96
+before: 10 of 720, about 1 in 75, whatever ran before. The 19 fused programs are right in those replays; the ends
+(model/ends.py and the ttnn modules behind it) are not. What differs: below.
+WHAT DIFFERS IN AN OFF REPLAY (mk11_pool_off_a: 8 off replays kept with the replay before each; host arithmetic in
+mk11_scripts/mk11_ends_off.py, _off2, _off3, _off4; logs mk11_ends_off_a, mk11_ends_off2_a, _off3_a, _off4_a):
+- the device's logits against the reference tail on the SAME replay's streams: 0.99999 per row on a normal replay;
+  on an off one 28 chips' shards of the vocabulary are at 0.99999 and exactly four chips' shards, all their 3,776
+  ids, all 8 rows, at 0.964 to 0.967: chips 8, 9, 10, 11 = mesh row 2, the same four in every off replay of the run;
+- those four shards are W_shard times a hidden state (least squares on the four shards) that is the right one
+  everywhere but in ONE chunk of 192 columns, 4800..4991 (chunk 25 of 32 = the second eighth of the last hidden
+  quarter): |off - right| / |right| = 1.03 there against 0.025 (the fit's floor) elsewhere;
+- the chunk holds the right values plus a term E that is the same in every off replay (pcc 1.0000 between off
+  replays), 0.55 to 1.46 of the right chunk's norm, uncorrelated (|pcc| <= 0.14) with the right state, the readout
+  before the norm, each stream, their sum, the embedding rows and replay A's state; it is not the replay before's
+  value (that equals this replay's), not a missing contribution (gain 0) and not a doubled one (gain 2);
+- 192 columns is an eighth of a hidden quarter (1,536): the grain of a collective over the 8-chip axis on a quarter;
+  one mesh row has it because the LM head then gathers along the 4-chip axis. So it is in what brings the hidden
+  state to the chips before the LM head's product (TtIHCHead's all_reduce_hidden, the gathers of the final norm and
+  of the LM head, or streams_from_pages' two all_reduce), not in a matmul, not in the layers.
+WITHOUT THE PREFILL STACK (tests/test_ends_trace.py with HY4_ENDS_REPEATS=200: the P31 chain, two steps per trace,
+each step's device logits against the reference tail on its own streams per chip's shard; mk11_ends_off_plain;
+health 49a/b): 32 of 400 steps off, every one the SECOND step of its trace, each on one mesh row: chips 4..7 (24
+times; shard pcc 0.9795 on 18 of them) or chips 8..11 (7 times; 0.9907 on 5), once both. So neither the stack nor
+the pool nor the restore: the ends' ttnn collectives under traced replay, 16 % of the steps that follow another
+step's ends in the same trace, 1.3 % of steps alone in their trace.
+Not read on the device: the trace's temporaries (the DRAM copy of the streams, the masked tensor, the readout);
+returning them as kept outputs adds no op but changes what the capture keeps allocated (asked of the lead first).
+Consequences: (1) every traced figure of this piece that came through the DEVICE's ends has this in it
+(test_ends_trace, test_coexist, test_pool: tokens and logits; they were read on 1 replay in 4 or 32, which is why
+it was not seen); the chain's accuracy runs use the host tail on the device's streams and are not touched. (2) The
+ends as programs of ours (section 27: the readout on the root's site, X1 for the broadcast, a streamed LM head,
+scan + gather + merge for the greedy token) remove every one of these collectives; nothing in ttnn's ops is to be
+repaired from here.
+FOR THE ATTENTION HALF'S OWNER, the spread (a): golden 8th-to-9th biased router margins at layers 1..5 per row of
+the mix: row 0 [0.0054 0.0068 0.0014 0.0171 0.0256], row 1 [0.011 0.0003 0.0005 0.0004 0.0011], row 2 [0.0156
+0.0034 0.0019 0.0001 0.0011], row 3 [0.0153 0.0011 0.0002 0.0006 0.0002], row 4 [0.0087 0.0045 0.001 0.0018
+0.0005], row 5 [0.0033 0.001 0.0011 0.0054 0.0004], row 6 [0.0009 0.0012 0.0001 0.0011 0.001], row 7 [0.0016 0.0005
+0.0034 0.0014 0.0027]: every row has near ties, which rows flip is chance (2 and 3 here). By section 15 the order
+enters in X4 of P2 only (partials merged in arrival order, every intermediate packed to BF16); X5 and the MoE's X6
+are bit-equal to their host models run after run. A fixed pull order in X4 (by partner index) is what determinism
+needs; the effect grows with the picked rows (0.992 on a row here against 0.9997 at 1,027 tokens).

@@ -185,6 +185,30 @@ def test_step(mesh_device):
             logger.info(f"HY4_MK11 {label} canary: {canary}")
             for kind, v in canary.items():
                 assert v["found"] == 0 and v["timeouts"] == 0 and v["checks"] == v["runs"], f"canary {kind}: {v}"
+            repeats = int(os.environ.get("HY4_ENDS_REPEATS", "0"))
+            if repeats:
+                # PLAN.md section 42: replays whose logits are off while the streams are right. Each replay's device
+                # logits against the reference tail on that replay's OWN streams, per chip's shard of the vocabulary
+                off, worst = [], 1.0
+                for i in range(repeats):
+                    ttnn.execute_trace(mesh, trace_id, cq_id=0, blocking=False)
+                    ttnn.synchronize_device(mesh)
+                    for k, (pages, logits, ids) in enumerate(results):
+                        streams = ihc_layout.pages_to_streams(ttnn.to_torch(ttnn.get_device_tensors(pages)[0]).float()[0, 0])
+                        dev = lm_head.to_torch(logits)
+                        _, ref = host_logits(head, lm, streams)
+                        shard = dev.shape[1] // 32
+                        per = [min(pcc(dev[u, c * shard : (c + 1) * shard], ref[u, c * shard : (c + 1) * shard]) for u in range(8)) for c in range(32)]
+                        worst = min(worst, min(per))
+                        if min(per) < 0.999:
+                            off.append((i, k, [c for c in range(32) if per[c] < 0.999], round(min(per), 4), [round(pcc(dev[u], ref[u]), 5) for u in range(8)]))
+                status = full_status(chain)
+                logger.info(
+                    f"HY4_MK11 {label} ENDS over {repeats} single replays of the two-step trace ({2 * repeats} steps): steps whose device "
+                    f"logits leave the reference tail on their own streams in some chip's shard of the vocabulary (below 0.999): {len(off)}: "
+                    f"(replay, step, chips, the shard's min pcc, logits pcc per row) {off}; the lowest shard pcc of all steps {worst:.5f}; status {status}"
+                )
+                assert not status
             if os.environ.get("HY4_CHAIN_TRACE_JOB", "A") == "A":
                 logger.info(f"HY4_MK11 {label} job A done: two steps with their ends as one trace, every status empty")
                 return
