@@ -1442,3 +1442,38 @@ host check grows by the scheduler's fairness and by "every control word has its 
   bound both variants alike.
 Not known and to be stamped before building: when the first chain ends at 16 rows, when the attention's queue hands
 over each sub-pass's final partials, when each hand-over is served (three stamps in kernels that exist).
+
+### 19.13 State of the 16-row work and what comes next (2026-11-20, 07:50 UTC)
+In hy4-kernel/dev: rung (b) as one commit, 4aaa7b8739b (the sender's hand-over words, SM_LAYER_ROWS / SM_MASK, the
+16-row kernels, `AttnLayer(rows=16)`, `AttnLayer(rows=8, host=)`, `p2_alone`, the tests). Board-proven: 19.9, 19.10.
+In the worktree only (/mnt/data/zni/hy4/kernel/wt-attn, branch hy4-kernel/attn-rows; to go into dev with the
+shared-layout rung once its last job has passed):
+- a second program set reads its host's weight streams ONLY when it is given the host's own weights object (dev's
+  copy takes them whenever the host has groups: wrong weights if the two were given different ones; nothing in dev
+  uses `host=`); a set's own rope tiles; the shared-layout tests (`test_shared`, `HY4_ATTN_SHARED=1` for test_p1 /
+  test_layer, `test_layer.py::test_shared_step`).
+- The shared-layout ladder: S1 to S4d passed (the two P2s in turn on 1, 2 and 32 chips; the 8-row P1 at the 16-row
+  offsets on 1, 2 and 32 chips; logs `mk8a_shared_*`). S4e (`test_shared_step`: the 8-row step in turn with the
+  16-row P2, against the step on a layer of its own) failed twice through the test (an assert of bit-equal F, which
+  merges in arrival order do not give; then the weights fault above); its third run is `mk8a_shared_step3`.
+In the development worktree only (/mnt/data/zni/hy4/kernel/wt-attn2, branch hy4-kernel/attn-rows-dev): stamps of the
+16-row data-movement kernels (per chain on the merge cores; the coordinator's hand-overs per sub-pass) and their
+report in `test_latency16`, mock-built; for the measured version of 19.12.
+Found while placing those stamps, and part of 19.12's answer: the COORDINATOR is sequential too. It hands sub-pass
+1's column ops over only after sub-pass 0's row op, which waits for every merge core's column stage of sub-pass 0.
+Interleaving the merge chains pays only if the coordinator also becomes a polled loop (column ops of either
+sub-pass as their final partials are counted, the row op of a sub-pass when its merge cores have counted).
+Known and not fixed: `AttnLayer.release()` leaves 384 B of L1 per layer (which tensor is not found yet); harmless
+at 8 rows, it fragments the address space enough that a 16-row pair built AFTER a released layer does not fit
+(the shared step test therefore builds the pair first).
+Order from here (lead, 2026-11-20): the index-key side of the append (single row first), then the index query on
+the chips (the full layer's index units in P1), both at 8 rows, each with its plan section and notes; then rung (c)
+(P1 at 16 rows, with the index units); then blocks; then the interleaved chains (after the stamps are measured).
+For the two index tasks, read so far: fused/projections' pre group already holds a full layer's units (the raw
+key's 4 pool columns and the head weights on chips 18..22; the chip's own index query as tiles 19..22 of its
+output), so P1 lacks routing, not arithmetic: the key columns to the append core (the Xa pool op on 5 more chips),
+the append core's key work (LayerNorm, rotation with tables from tt/frames.py, the BFP8 patch of one row in its
+32-row block: section 17), a gather of every chip's index-query tiles to every chip, and the scan taking its
+query (32 heads x 128 per user, the head weight's magnitude folded in, the signs and scalars in its per-user page)
+from a landing instead of `Scan.set_query`. The rope rows of keys and queries go through tt/frames.py
+(HY4_ROPE_PAIRING); corrected goldens are in /mnt/data/zni/hy4/golden_interleaved.
