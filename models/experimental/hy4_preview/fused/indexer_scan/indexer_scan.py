@@ -257,10 +257,14 @@ def keys_to_device(mesh_device, keys: torch.Tensor):
     )
 
 
-def device_query(q: torch.Tensor, w: torch.Tensor, fold: bool = True):
+def device_query(q: torch.Tensor, w: torch.Tensor, fold: bool = None):
     """Queries [U, 32 heads, 128] (the cache's frame: Hadamard basis) and head weights [U, 32] -> what the scan
     cores take: (qt [U, 128, 32] the query the FPU sees, in fp32 holding BF16 values; s [U, 32] the head-sum
-    multipliers). ``fold``: |w| goes into the query head and s = sign(w); otherwise the query is q and s = w."""
+    multipliers). ``fold``: |w| goes into the query head and s = sign(w); otherwise the query is q and s = w.
+    Default: folded, unless HY4_SCAN_FOLD=0 (tests: the unfolded form everywhere the caller does not say; it is
+    what a query assembled on the chips can have, layer_attn/PLAN.md section 21)."""
+    if fold is None:
+        fold = os.environ.get("HY4_SCAN_FOLD", "1") != "0"
     q, w = q.float(), w.float()
     if fold:
         qd = (q * w.abs()[:, :, None]).bfloat16().float()
