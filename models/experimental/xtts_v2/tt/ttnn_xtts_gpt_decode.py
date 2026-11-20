@@ -28,6 +28,7 @@ import torch
 import ttnn
 
 from models.experimental.xtts_v2.tt.ttnn_xtts_gpt import TTNNGPTConfig, TTNNGPTCore
+from models.common.sdpa_precision import sdpa_precision_for
 
 
 DECODE_IN0_BLOCK_W = 4  # tiles of the K reduction per step; see _decode_matmul_cfg
@@ -276,7 +277,13 @@ class TTNNGPTTracedDecoder(TTNNGPTCore):
                         ttnn.fill_cache(cache, chunk, 0, update_idx=r0)
                         ttnn.deallocate(chunk)
             attn = ttnn.transformer.scaled_dot_product_attention(
-                q, k, v, is_causal=True, scale=self.scale, compute_kernel_config=self.compute_kernel_config
+                q,
+                k,
+                v,
+                is_causal=True,
+                scale=self.scale,
+                compute_kernel_config=self.compute_kernel_config,
+                precision=sdpa_precision_for(self.compute_kernel_config),
             )
             attn = ttnn.reshape(ttnn.experimental.nlp_concat_heads(attn), (1, P, E))  # fused head-merge
             x = ttnn.add(x, self._linear(attn, b["attn_proj"]))
