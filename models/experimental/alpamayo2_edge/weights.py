@@ -2,7 +2,11 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Alpamayo 2 Edge checkpoint access: config and per-submodule state dicts with HF key names."""
+"""Alpamayo 2 Edge checkpoint access: config and per-submodule state dicts with HF key names.
+
+Only the files a caller needs are downloaded: the config and index up front, then the
+shards that hold the requested tensors.
+"""
 
 import json
 from functools import lru_cache
@@ -15,34 +19,28 @@ from safetensors import safe_open
 HF_REPO = "nvidia/Alpamayo2-Edge"
 VISION_PREFIX = "vlm.model.visual."
 PROJECTOR_PREFIX = "vlm.model.projector."
+_INDEX = "model.safetensors.index.json"
+
+
+def _download(patterns: list[str]) -> Path:
+    return Path(snapshot_download(HF_REPO, allow_patterns=patterns))
 
 
 @lru_cache
-def checkpoint_dir() -> Path:
-    # The vision tower and projector live entirely in the first shard.
-    return Path(
-        snapshot_download(
-            HF_REPO,
-            allow_patterns=[
-                "config.json",
-                "processor_config.json",
-                "model.safetensors.index.json",
-                "00000.safetensors",
-            ],
-        )
-    )
+def _metadata_dir() -> Path:
+    return _download(["config.json", "processor_config.json", _INDEX])
 
 
 def load_hf_config() -> dict:
-    return json.loads((checkpoint_dir() / "config.json").read_text())
+    return json.loads((_metadata_dir() / "config.json").read_text())
 
 
 def load_state_dict(prefix: str) -> dict[str, torch.Tensor]:
     """All tensors under ``prefix``, with the prefix stripped."""
-    root = checkpoint_dir()
-    weight_map = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
+    weight_map = json.loads((_metadata_dir() / _INDEX).read_text())["weight_map"]
     shards = sorted({shard for key, shard in weight_map.items() if key.startswith(prefix)})
     assert shards, f"no tensors under {prefix!r}"
+    root = _download(shards)
     state_dict = {}
     for shard in shards:
         with safe_open(root / shard, framework="pt") as f:

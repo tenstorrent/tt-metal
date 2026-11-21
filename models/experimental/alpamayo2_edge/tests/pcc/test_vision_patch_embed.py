@@ -2,12 +2,16 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import pytest
 import torch
 
 from models.experimental.alpamayo2_edge.tests.common import (
+    GROUP_IDS,
+    MODULE_PCC,
     assert_pcc,
     group_grid,
     group_rows,
+    groups,
     observation,
     reference_embeddings,
     to_device,
@@ -15,17 +19,16 @@ from models.experimental.alpamayo2_edge.tests.common import (
     vision_config,
     visual_state_dict,
 )
-from models.experimental.alpamayo2_edge.tt.model_config import GROUP_SEQ_LEN
 from models.experimental.alpamayo2_edge.tt.vision.patch_embed import TtPatchEmbed
 
 
 @torch.no_grad()
-def test_vision_patch_embed(device):
-    pixel_values = group_rows(observation()[0])
-    expected = group_rows(reference_embeddings())
+@pytest.mark.parametrize("group", groups(), ids=GROUP_IDS)
+def test_vision_patch_embed(device, group):
+    expected = group_rows(reference_embeddings(), group)
 
     tt_model = TtPatchEmbed(device, vision_config(), visual_state_dict())
-    positions = tt_model.position_embeddings(group_grid(), GROUP_SEQ_LEN)
-    out = tt_model(to_device(pixel_values, device), positions)
+    patches = to_device(group_rows(observation()[0], group), group, device)
+    out = tt_model(patches, tt_model.position_embeddings(group_grid(group)))
 
-    assert_pcc(expected, to_host(out))
+    assert_pcc(expected, to_host(out, group), MODULE_PCC)

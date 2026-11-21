@@ -20,10 +20,17 @@ PATCH_SIZE = 16
 MERGE_SIZE = 2
 
 # Driving profile: camera id -> frames per observation, in the order the model consumes them.
+# 0 cross left, 1 front wide, 2 cross right, 3 rear left, 5 rear right, 6 front tele; the
+# profile has no camera 4.
 CAMERA_FRAME_COUNTS = {0: 3, 1: 5, 2: 3, 3: 3, 5: 3, 6: 5}
-# Front-wide (1) and front-tele (6) get twice the pixel budget of the cross and rear cameras.
+# Pixel budget per frame, (min, max): 640 to 768 patches for the two front cameras, half
+# that for the cross and rear cameras.
+_PATCH_PIXELS = PATCH_SIZE * PATCH_SIZE
 CAMERA_PIXEL_BOUNDS = {
-    camera: (163840, 196608) if camera in (1, 6) else (81920, 98304) for camera in CAMERA_FRAME_COUNTS
+    camera: (640 * _PATCH_PIXELS, 768 * _PATCH_PIXELS)
+    if camera in (1, 6)
+    else (320 * _PATCH_PIXELS, 384 * _PATCH_PIXELS)
+    for camera in CAMERA_FRAME_COUNTS
 }
 
 

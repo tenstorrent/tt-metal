@@ -2,7 +2,11 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Precision, kernel and layout settings for the TTNN vision tower."""
+"""Precision, kernel and layout settings for the TTNN vision tower on a Blackhole P100.
+
+Activations are bf16 and weights bfloat8_b; every op runs at HiFi2. Matmuls and
+LayerNorms accumulate in fp32.
+"""
 
 import math
 from dataclasses import dataclass
@@ -13,23 +17,43 @@ TILE = 32
 WEIGHT_DTYPE = ttnn.bfloat8_b
 # Activations stay in L1 for the whole forward; weights stream from DRAM.
 ACTIVATION_MEMORY_CONFIG = ttnn.L1_MEMORY_CONFIG
+# The P100 compute grid every config below is laid out on.
+DEVICE_GRID = (11, 10)
 # The residual stream is block-sharded with the sequence over 11 core columns and the
 # 1152-wide hidden state (36 tiles) over 9 core rows: the most cores of the 11 x 10 grid
 # that both dimensions divide evenly.
 RESIDUAL_GRID = ttnn.CoreGrid(x=11, y=9)
-# Fast GELU, fused into the matmul, for both the encoder MLP (tanh GELU in the reference) and the
-# projector (erf GELU).
+# GELU fused into the matmul; the parameter selects the fast approximation, which costs some PCC.
 ACTIVATION = ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU, 1.0)
-# Dense attention over a batch of equally sized frames, per padded frame length: frames per
-# call and (q_chunk, k_chunk), measured on the camera frames with the group's fused QKV
-# output and residual stream live in L1.
-SDPA_FRAMES = {384: (6, 64, 384), 736: (2, 256, 128)}
-DEFAULT_SDPA_FRAMES = (1, 128, 128)
 
 
-def padded_seq_len(num_patches: int) -> int:
-    assert num_patches <= GROUP_SEQ_LEN, f"{num_patches} patches do not fit a {GROUP_SEQ_LEN}-row group"
-    return GROUP_SEQ_LEN
+@dataclass(frozen=True)
+class SdpaConfig:
+    """Dense attention over a batch of up to ``frames`` equally sized frames."""
+
+    frames: int
+    q_chunk: int
+    k_chunk: int
+
+    def program_config(self, device):
+        return ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
+            q_chunk_size=self.q_chunk,
+            k_chunk_size=self.k_chunk,
+            exp_approx_mode=False,
+        )
+
+
+# Per tile-padded frame length, measured with the group's fused QKV output and residual
+# stream live in L1. The keys are the camera frames of a 1080 x 1920 capture: 364 patches
+# (cross and rear cameras) pad to 384 rows, 720 (front wide and tele) to 736. Any other
+# frame size runs one frame per call on the default.
+SDPA_CONFIGS = {384: SdpaConfig(6, 64, 384), 736: SdpaConfig(2, 256, 128)}
+DEFAULT_SDPA_CONFIG = SdpaConfig(1, 128, 128)
+
+
+def sdpa_config(frame_rows: int) -> SdpaConfig:
+    return SDPA_CONFIGS.get(frame_rows, DEFAULT_SDPA_CONFIG)
 
 
 def round_up_to_tile(n: int) -> int:
@@ -66,16 +90,6 @@ def sdpa_compute_config(device):
     )
 
 
-def sdpa_program_config(device, frame_rows: int):
-    _, q_chunk, k_chunk = SDPA_FRAMES.get(frame_rows, DEFAULT_SDPA_FRAMES)
-    return ttnn.SDPAProgramConfig(
-        compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
-        q_chunk_size=q_chunk,
-        k_chunk_size=k_chunk,
-        exp_approx_mode=False,
-    )
-
-
 def largest_divisor(n: int, limit: int) -> int:
     return max(d for d in range(1, limit + 1) if n % d == 0)
 
@@ -91,10 +105,6 @@ def sharded_memory_config(seq_len: int, width: int):
         ttnn.BufferType.L1,
         ttnn.ShardSpec(grid, shard_shape, ttnn.ShardOrientation.COL_MAJOR),
     )
-
-
-def residual_memory_config(seq_len: int, hidden: int):
-    return sharded_memory_config(seq_len, hidden)
 
 
 def residual_layernorm_program_config(seq_len: int, hidden: int):
@@ -149,41 +159,46 @@ class MatmulConfig:
         )
 
 
-# Block sizes measured per matmul on a 4224-row group with the model's L1 load. A subblock
-# taller than one tile needs the subblock to span the whole per-core width, which none fits.
-# The residual grid is 11 x 9; matmuls that read and write interleaved L1 use the device's
-# 11 x 10 where their shapes divide.
+# Block sizes measured per matmul on a GROUP_SEQ_LEN-row group with the model's L1 load.
+# out_subblock_h is 1: a taller subblock must span the whole per-core width, and every
+# per-core width here is wider than the fp32 destination holds. A 1152-wide output is 36
+# tiles, which 9 cores split evenly and 10 or 11 do not, so those matmuls use 9 columns
+# or rows of cores.
 _RESIDUAL = (RESIDUAL_GRID.x, RESIDUAL_GRID.y)
+# Rows in passes of a quarter group, on 9 x 9: faster than the residual grid in one pass.
 PATCH_EMBED_MATMUL = MatmulConfig((9, 9), in0_block_w=4, out_subblock_w=4, transpose_mcast=False, max_rows=1056)
 QKV_MATMUL = MatmulConfig(_RESIDUAL, in0_block_w=2, out_subblock_w=4, transpose_mcast=True, out_block_h=4)
-# Its 1536-wide input does not split over the residual grid's 9 rows, so it runs on
-# interleaved L1 and the output is resharded into the residual stream.
+# Its input is the 16 heads side by side, 16 x 96 = 1536 wide (48 tiles), which does not
+# split over the residual grid's 9 rows; it runs on interleaved L1 and its output is
+# resharded into the residual stream.
 OUT_PROJ_MATMUL = MatmulConfig((9, 10), in0_block_w=4, out_subblock_w=4, transpose_mcast=False)
 FC1_MATMUL = MatmulConfig(
     _RESIDUAL, in0_block_w=4, out_subblock_w=3, transpose_mcast=True, out_block_h=4, sharded_output=True
 )
 FC2_MATMUL = MatmulConfig(_RESIDUAL, in0_block_w=3, out_subblock_w=4, transpose_mcast=True, sharded_output=True)
-# The projector runs all 1056 merged rows of a group at once on 11 x 9, four tile rows per
-# core; spread one tile row per core, nothing shares each weight block and it runs slower.
+# The projector runs a group's GROUP_SEQ_LEN / 4 merged rows in one pass on 11 x 9, so each
+# core holds several tile rows and reuses each weight block across them.
 PROJECTOR_FC1_MATMUL = MatmulConfig((11, 9), in0_block_w=4, out_subblock_w=3, transpose_mcast=False, out_block_h=2)
 PROJECTOR_FC2_MATMUL = MatmulConfig((11, 9), in0_block_w=8, out_subblock_w=3, transpose_mcast=False)
 
-# Every group runs at one sequence length: 12 tile rows per residual-grid column, which the
-# QKV and fc1 output row blocks divide; the projector folds four rows into one, which
-# leaves whole tiles.
+# Every group runs at one sequence length, its frames packed into at most this many
+# tile-padded rows: 12 tile rows per residual-grid column, which the QKV and fc1 output
+# row blocks divide; the projector folds four rows into one, which leaves whole tiles.
 GROUP_SEQ_LEN = RESIDUAL_GRID.x * TILE * 12
-# Frames are packed into groups of at most this many patches.
-GROUP_MAX_PATCHES = GROUP_SEQ_LEN
 
 
 def as_weight(tensor, device, dtype=WEIGHT_DTYPE):
-    """A ``[in, out]`` matmul weight or a ``[n]`` bias, tiled in DRAM."""
-    if tensor.ndim == 1:
-        tensor = tensor.reshape(1, -1)
-        dtype = ttnn.bfloat16
+    """A ``[in, out]`` matmul weight, tiled in DRAM."""
     return ttnn.as_tensor(
-        tensor,
-        dtype=dtype,
+        tensor, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+
+
+def as_bias(tensor, device):
+    """A ``[n]`` bias as ``[1, n]`` bf16 tiles in DRAM; biases stay bf16 whatever the weight format."""
+    return ttnn.as_tensor(
+        tensor.reshape(1, -1),
+        dtype=ttnn.bfloat16,
         layout=ttnn.TILE_LAYOUT,
         device=device,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,

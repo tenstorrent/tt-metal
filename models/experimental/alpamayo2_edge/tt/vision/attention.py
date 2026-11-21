@@ -23,11 +23,12 @@ from models.experimental.alpamayo2_edge.tt.model_config import (
     ACTIVATION_MEMORY_CONFIG,
     OUT_PROJ_MATMUL,
     QKV_MATMUL,
-    residual_memory_config,
     round_up_to_tile,
     sdpa_compute_config,
-    sdpa_program_config,
+    sdpa_config,
+    sharded_memory_config,
 )
+from models.experimental.alpamayo2_edge.tt.vision.frames import FrameLayout
 from models.experimental.alpamayo2_edge.tt.vision.linear import TtLinear
 
 
@@ -47,7 +48,8 @@ class TtVisionAttention(LightweightModule):
 
         def proj(name, part):
             t = state_dict[f"{prefix}{name}.{part}"]
-            # The softmax scale lives in Q, so SDPA runs unscaled and does not rescale its mask on every call.
+            # The softmax scale lives in Q, so SDPA runs unscaled: it would otherwise rescale its mask on every
+            # call, and its default scale would use the padded head_dim.
             return pad_heads(t * self.scale if name == "q_proj" else t)
 
         qkv = ("q_proj", "k_proj", "v_proj")
@@ -67,9 +69,8 @@ class TtVisionAttention(LightweightModule):
         self.device = device
         self.sdpa_config = sdpa_compute_config(device)
 
-    def forward(self, x, layout):
+    def forward(self, x, layout: FrameLayout):
         """``x`` ``[1, 1, S, hidden]``, sharded like the residual stream, as is the output.
-        ``layout`` is the group's ``FrameLayout``.
 
         Consumes ``x``: it is freed once the QKV projection has read it, to make room in L1 for the heads.
         """
@@ -103,7 +104,7 @@ class TtVisionAttention(LightweightModule):
                 scale=1.0,
                 memory_config=ACTIVATION_MEMORY_CONFIG,
                 compute_kernel_config=self.sdpa_config,
-                program_config=sdpa_program_config(self.device, segment.frame_rows),
+                program_config=sdpa_config(segment.frame_rows).program_config(self.device),
                 output_concat_heads=True,
             )
             for t in (q, k, v):
@@ -119,6 +120,6 @@ class TtVisionAttention(LightweightModule):
 
         projected = self.out_proj(attn)
         ttnn.deallocate(attn)
-        out = ttnn.interleaved_to_sharded(projected, residual_memory_config(projected.shape[-2], projected.shape[-1]))
+        out = ttnn.interleaved_to_sharded(projected, sharded_memory_config(projected.shape[-2], projected.shape[-1]))
         ttnn.deallocate(projected)
         return out

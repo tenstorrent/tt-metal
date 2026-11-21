@@ -2,15 +2,19 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import pytest
 import torch
 
 from models.experimental.alpamayo2_edge.tests.common import (
+    GROUP_IDS,
+    MODULE_PCC,
     assert_pcc,
     group_rows,
+    groups,
     reference_embeddings,
     reference_tower,
-    to_residual,
     to_host,
+    to_residual,
     vision_config,
     visual_state_dict,
 )
@@ -19,9 +23,10 @@ from models.experimental.alpamayo2_edge.tt.vision.mlp import TtMLP
 
 
 @torch.no_grad()
-def test_vision_mlp(device):
+@pytest.mark.parametrize("group", groups(), ids=GROUP_IDS)
+def test_vision_mlp(device, group):
     layer = reference_tower().visual.encoder.layers[0]
-    x = layer.layer_norm2(group_rows(reference_embeddings()))
+    x = layer.layer_norm2(group_rows(reference_embeddings(), group))
     expected = layer.mlp(x)
 
     tt_model = TtMLP(
@@ -33,6 +38,6 @@ def test_vision_mlp(device):
         fc1_config=FC1_MATMUL,
         fc2_config=FC2_MATMUL,
     )
-    out = tt_model(to_residual(x, device))
+    out = tt_model(to_residual(x, group, device))
 
-    assert_pcc(expected, to_host(out))
+    assert_pcc(expected, to_host(out, group), MODULE_PCC)

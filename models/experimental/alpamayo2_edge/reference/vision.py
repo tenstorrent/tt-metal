@@ -7,8 +7,8 @@
 A standalone copy of the Cosmos3-Edge vision path from HF transformers
 (``models/cosmos3_edge/modeling_cosmos3_edge.py``, Apache-2.0): the packed
 SigLIP2 encoder (``vlm.model.visual``) and the 2x2 patch merger
-(``vlm.model.projector``). tt-metal's pinned transformers predates
-``cosmos3_edge``, so the reference lives here. Module and parameter names
+(``vlm.model.projector``), vendored so the reference does not depend on the
+installed transformers version. Module and parameter names
 match the checkpoint, so ``load_state_dict`` takes the HF keys with the
 prefix stripped.
 
@@ -43,10 +43,13 @@ class VisionConfig:
         vlm = config["vlm_config"]
         vision = vlm["vision_config"]
         assert vision["hidden_act"] == "gelu_pytorch_tanh", vision["hidden_act"]
+        assert (
+            num_hidden_layers is None or 1 <= num_hidden_layers <= vision["num_hidden_layers"]
+        ), f"num_hidden_layers must be 1..{vision['num_hidden_layers']}, got {num_hidden_layers}"
         return cls(
             hidden_size=vision["hidden_size"],
             intermediate_size=vision["intermediate_size"],
-            num_hidden_layers=num_hidden_layers or vision["num_hidden_layers"],
+            num_hidden_layers=vision["num_hidden_layers"] if num_hidden_layers is None else num_hidden_layers,
             num_attention_heads=vision["num_attention_heads"],
             num_channels=vision["num_channels"],
             patch_size=vision["patch_size"],

@@ -14,7 +14,7 @@ import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.experimental.alpamayo2_edge.reference.vision import resize_position_embeddings
 from models.experimental.alpamayo2_edge.tt.model_config import ACTIVATION_MEMORY_CONFIG, PATCH_EMBED_MATMUL
-from models.experimental.alpamayo2_edge.tt.vision.frames import pad_frames
+from models.experimental.alpamayo2_edge.tt.vision.frames import pack_group
 from models.experimental.alpamayo2_edge.tt.vision.linear import TtLinear, linear_bias, linear_weight
 
 
@@ -32,15 +32,13 @@ class TtPatchEmbed(LightweightModule):
         self.position_table = state_dict["embeddings.position_embedding.weight"]
         self._position_cache = {}
 
-    def position_embeddings(self, grid_thw: torch.Tensor, seq_len: int):
-        """``[1, 1, seq_len, hidden]`` for the tile-padded frames of ``grid_thw``; padded rows are zero."""
-        key = (tuple(map(tuple, grid_thw.tolist())), seq_len)
+    def position_embeddings(self, grid_thw: torch.Tensor):
+        """The group of ``grid_thw``'s position embeddings, laid out like its patches; padded rows are zero."""
+        key = tuple(map(tuple, grid_thw.tolist()))
         if key not in self._position_cache:
             positions = resize_position_embeddings(self.position_table, grid_thw, self.spatial_merge_size)
-            positions = pad_frames(positions, grid_thw)
-            positions = torch.nn.functional.pad(positions, (0, 0, 0, seq_len - positions.shape[0]))
             self._position_cache[key] = ttnn.as_tensor(
-                positions.reshape(1, 1, seq_len, -1),
+                pack_group(positions, grid_thw),
                 dtype=ttnn.bfloat16,
                 layout=ttnn.TILE_LAYOUT,
                 device=self.device,
@@ -49,7 +47,7 @@ class TtPatchEmbed(LightweightModule):
         return self._position_cache[key]
 
     def forward(self, patches, position_embeddings):
-        """``patches`` ``[1, 1, S, patch_dim]`` -> ``[1, 1, S, hidden]``."""
+        """``patches`` ``[1, 1, S, patch_dim]`` -> ``[1, 1, S, hidden]``; neither input is consumed."""
         x = self.patch_embedding(patches)
         out = ttnn.add(x, position_embeddings, memory_config=ACTIVATION_MEMORY_CONFIG)
         ttnn.deallocate(x)

@@ -31,11 +31,17 @@ class TtProjector(LightweightModule):
         )
 
     def forward(self, x):
-        """``[1, 1, S, hidden]`` -> ``[1, 1, S / 4, text_hidden]``."""
-        h = self.norm(x)
+        """``[1, 1, S, hidden]`` -> ``[1, 1, S / 4, text_hidden]``. Consumes ``x``."""
+        normed = self.norm(x)
+        ttnn.deallocate(x)
         # Block-major packing puts each 2x2 group in four consecutive rows, so the merge is a reshape.
         # Row-major, because four tile rows fold into one and a tiled reshape would have to regroup them.
-        h = ttnn.to_layout(h, ttnn.ROW_MAJOR_LAYOUT, memory_config=ACTIVATION_MEMORY_CONFIG)
-        h = ttnn.reshape(h, (1, 1, -1, self.merged_hidden_size))
-        h = ttnn.to_layout(h, ttnn.TILE_LAYOUT, memory_config=ACTIVATION_MEMORY_CONFIG)
-        return self.mlp(h)
+        rows = ttnn.to_layout(normed, ttnn.ROW_MAJOR_LAYOUT, memory_config=ACTIVATION_MEMORY_CONFIG)
+        ttnn.deallocate(normed)
+        merged = ttnn.to_layout(
+            ttnn.reshape(rows, (1, 1, -1, self.merged_hidden_size)),
+            ttnn.TILE_LAYOUT,
+            memory_config=ACTIVATION_MEMORY_CONFIG,
+        )
+        ttnn.deallocate(rows)
+        return self.mlp(merged)

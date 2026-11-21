@@ -20,11 +20,11 @@ import torch
 
 import ttnn
 from models.experimental.alpamayo2_edge.tests.common import (
+    MODEL_PCC,
     assert_pcc,
     observation,
     projector_state_dict,
     reference_tower,
-    tokens_to_host,
     vision_config,
     visual_state_dict,
 )
@@ -45,7 +45,7 @@ def test_vision_model_perf(device):
     groups = tt_model.prepare_inputs(pixel_values, grid_thw)
 
     outputs = tt_model(groups)
-    assert_pcc(expected, tokens_to_host(outputs, groups))
+    assert_pcc(expected, tt_model.tokens_to_torch(outputs, groups), MODEL_PCC)
     for out in outputs:
         ttnn.deallocate(out)
 
@@ -59,6 +59,6 @@ def test_vision_model_perf(device):
         signpost("start")
         ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
         signpost("stop")
-        assert_pcc(expected, tokens_to_host(outputs, groups))
+        assert_pcc(expected, tt_model.tokens_to_torch(outputs, groups), MODEL_PCC)
     finally:
         ttnn.release_trace(device, trace_id)

@@ -9,7 +9,8 @@ from models.experimental.alpamayo2_edge.tt.vision.linear import TtLinear, linear
 
 
 class TtMLP(LightweightModule):
-    """fc1 -> GELU -> fc2. A hidden size that is not whole tiles is zero-padded; GELU(0) = 0 keeps the pad inert.
+    """fc1 -> GELU -> fc2. A hidden size that is not whole tiles is zero-padded; fc2's zero weight rows
+    for the pad drop whatever the activation makes of it.
 
     Consumes its input: it is freed once fc1 has read it, to make room in L1 for fc2.
     """

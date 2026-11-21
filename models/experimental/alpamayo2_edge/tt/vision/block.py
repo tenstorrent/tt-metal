@@ -4,22 +4,10 @@
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.experimental.alpamayo2_edge.tt.model_config import (
-    ACTIVATION_MEMORY_CONFIG,
-    FC1_MATMUL,
-    FC2_MATMUL,
-    round_up_to_tile,
-)
+from models.experimental.alpamayo2_edge.tt.model_config import FC1_MATMUL, FC2_MATMUL, round_up_to_tile
 from models.experimental.alpamayo2_edge.tt.vision.attention import TtVisionAttention
 from models.experimental.alpamayo2_edge.tt.vision.layernorm import TtLayerNorm
 from models.experimental.alpamayo2_edge.tt.vision.mlp import TtMLP
-
-
-def unshard(x):
-    """Interleaved copy of a residual-stream tensor, for the projector."""
-    out = ttnn.sharded_to_interleaved(x, ACTIVATION_MEMORY_CONFIG)
-    ttnn.deallocate(x)
-    return out
 
 
 class TtVisionBlock(LightweightModule):
@@ -42,13 +30,14 @@ class TtVisionBlock(LightweightModule):
         )
 
     def forward(self, x, layout):
-        """``x`` is the residual stream, block-sharded; so is the output."""
+        """``x`` is the residual stream, block-sharded; so is the output. Consumes ``x``."""
         attn = self.self_attn(self.layer_norm1(x), layout)
-        x = ttnn.add(x, attn, memory_config=x.memory_config())
+        h = ttnn.add(x, attn, memory_config=x.memory_config())
         ttnn.deallocate(attn)
-
-        mlp = self.mlp(self.layer_norm2(x))
-        out = ttnn.add(x, mlp, memory_config=x.memory_config())
-        ttnn.deallocate(mlp)
         ttnn.deallocate(x)
+
+        mlp = self.mlp(self.layer_norm2(h))
+        out = ttnn.add(h, mlp, memory_config=h.memory_config())
+        ttnn.deallocate(mlp)
+        ttnn.deallocate(h)
         return out
