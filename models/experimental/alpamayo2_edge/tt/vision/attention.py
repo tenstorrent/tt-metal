@@ -16,12 +16,11 @@ import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.experimental.alpamayo2_edge.tt.model_config import (
     ACTIVATION_MEMORY_CONFIG,
-    as_weight,
-    matmul_compute_config,
     round_up_to_tile,
     sdpa_compute_config,
     sdpa_program_config,
 )
+from models.experimental.alpamayo2_edge.tt.vision.linear import TtLinear
 
 
 class TtVisionAttention(LightweightModule):
@@ -42,12 +41,17 @@ class TtVisionAttention(LightweightModule):
             return pad_heads(state_dict[f"{prefix}{name}.{part}"])
 
         qkv = ("q_proj", "k_proj", "v_proj")
-        self.wqkv = as_weight(torch.cat([proj(n, "weight") for n in qkv]).T.contiguous(), device)
-        self.bqkv = as_weight(torch.cat([proj(n, "bias") for n in qkv]), device)
-        self.wo = as_weight(pad_heads(state_dict[f"{prefix}out_proj.weight"].T).contiguous(), device)
-        self.bo = as_weight(state_dict[f"{prefix}out_proj.bias"], device)
+        self.qkv = TtLinear(
+            device,
+            torch.cat([proj(n, "weight") for n in qkv]).T.contiguous(),
+            torch.cat([proj(n, "bias") for n in qkv]),
+        )
+        self.out_proj = TtLinear(
+            device,
+            pad_heads(state_dict[f"{prefix}out_proj.weight"].T).contiguous(),
+            state_dict[f"{prefix}out_proj.bias"],
+        )
 
-        self.matmul_config = matmul_compute_config(device)
         self.sdpa_config = sdpa_compute_config(device)
         self.sdpa_program_config = sdpa_program_config(device)
 
@@ -56,14 +60,7 @@ class TtVisionAttention(LightweightModule):
 
         Consumes ``x``: it is freed once the QKV projection has read it, to make room in L1 for the heads.
         """
-        xqkv = ttnn.linear(
-            x,
-            self.wqkv,
-            bias=self.bqkv,
-            dtype=ttnn.bfloat16,
-            memory_config=ACTIVATION_MEMORY_CONFIG,
-            compute_kernel_config=self.matmul_config,
-        )
+        xqkv = self.qkv(x)
         ttnn.deallocate(x)
         q, k, v = ttnn.experimental.nlp_create_qkv_heads(
             xqkv,
@@ -74,7 +71,7 @@ class TtVisionAttention(LightweightModule):
         )
         ttnn.deallocate(xqkv)
 
-        attn = ttnn.transformer.scaled_dot_product_attention(
+        heads = ttnn.transformer.scaled_dot_product_attention(
             q,
             k,
             v,
@@ -89,14 +86,8 @@ class TtVisionAttention(LightweightModule):
         ttnn.deallocate(k)
         ttnn.deallocate(v)
 
-        attn = ttnn.experimental.nlp_concat_heads(attn, memory_config=ACTIVATION_MEMORY_CONFIG)
-        out = ttnn.linear(
-            attn,
-            self.wo,
-            bias=self.bo,
-            dtype=ttnn.bfloat16,
-            memory_config=ACTIVATION_MEMORY_CONFIG,
-            compute_kernel_config=self.matmul_config,
-        )
+        attn = ttnn.experimental.nlp_concat_heads(heads, memory_config=ACTIVATION_MEMORY_CONFIG)
+        ttnn.deallocate(heads)
+        out = self.out_proj(attn)
         ttnn.deallocate(attn)
         return out

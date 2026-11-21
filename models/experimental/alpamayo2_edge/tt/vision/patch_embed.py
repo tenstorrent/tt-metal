@@ -13,12 +13,8 @@ import torch
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.experimental.alpamayo2_edge.reference.vision import resize_position_embeddings
-from models.experimental.alpamayo2_edge.tt.model_config import (
-    ACTIVATION_MEMORY_CONFIG,
-    as_weight,
-    matmul_compute_config,
-)
-from models.experimental.alpamayo2_edge.tt.vision.mlp import linear_bias, linear_weight
+from models.experimental.alpamayo2_edge.tt.model_config import ACTIVATION_MEMORY_CONFIG
+from models.experimental.alpamayo2_edge.tt.vision.linear import TtLinear, linear_bias, linear_weight
 
 
 class TtPatchEmbed(LightweightModule):
@@ -26,10 +22,12 @@ class TtPatchEmbed(LightweightModule):
         super().__init__()
         self.device = device
         self.spatial_merge_size = config.spatial_merge_size
-        self.weight = as_weight(linear_weight(state_dict, "embeddings.patch_embedding"), device)
-        self.bias = as_weight(linear_bias(state_dict, "embeddings.patch_embedding"), device)
+        self.patch_embedding = TtLinear(
+            device,
+            linear_weight(state_dict, "embeddings.patch_embedding"),
+            linear_bias(state_dict, "embeddings.patch_embedding"),
+        )
         self.position_table = state_dict["embeddings.position_embedding.weight"]
-        self.compute_config = matmul_compute_config(device)
         self._position_cache = {}
 
     def position_embeddings(self, grid_thw: torch.Tensor, seq_len: int):
@@ -49,14 +47,7 @@ class TtPatchEmbed(LightweightModule):
 
     def forward(self, patches, position_embeddings):
         """``patches`` ``[1, 1, S, patch_dim]`` -> ``[1, 1, S, hidden]``."""
-        x = ttnn.linear(
-            patches,
-            self.weight,
-            bias=self.bias,
-            dtype=ttnn.bfloat16,
-            memory_config=ACTIVATION_MEMORY_CONFIG,
-            compute_kernel_config=self.compute_config,
-        )
+        x = self.patch_embedding(patches)
         out = ttnn.add(x, position_embeddings, memory_config=ACTIVATION_MEMORY_CONFIG)
         ttnn.deallocate(x)
         return out

@@ -15,13 +15,17 @@ ACTIVATION_MEMORY_CONFIG = ttnn.L1_MEMORY_CONFIG
 # Frames run through the tower in groups of at most this many patches, so a group's
 # largest live set (the fused QKV output next to the split heads) fits in L1.
 GROUP_MAX_PATCHES = 4096
-# Fast GELU for both the encoder MLP (tanh GELU in the reference) and the projector (erf GELU).
-ACTIVATION = "gelu_approx"
+# Fast GELU, fused into the matmul, for both the encoder MLP (tanh GELU in the reference) and the
+# projector (erf GELU).
+ACTIVATION = ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU, 1.0)
 # Small enough that SDPA's circular buffers fit below a group's activations in L1.
 SDPA_CHUNK = 128
+# Rows per matmul pass; bounds each core's output block so the circular buffers fit in L1.
+MATMUL_ROWS = 1024
+PROJECTOR_MATMUL_ROWS = 256
 # The projector folds four rows into one, and the result must still be whole tiles.
 MERGE_ROWS = 4
-SEQ_ALIGN = math.lcm(SDPA_CHUNK, MERGE_ROWS * TILE)
+SEQ_ALIGN = math.lcm(SDPA_CHUNK, MERGE_ROWS * TILE, MATMUL_ROWS)
 
 
 def padded_seq_len(num_patches: int) -> int:

@@ -6,7 +6,7 @@
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.experimental.alpamayo2_edge.tt.model_config import ACTIVATION_MEMORY_CONFIG
+from models.experimental.alpamayo2_edge.tt.model_config import ACTIVATION_MEMORY_CONFIG, PROJECTOR_MATMUL_ROWS
 from models.experimental.alpamayo2_edge.tt.vision.layernorm import TtLayerNorm
 from models.experimental.alpamayo2_edge.tt.vision.mlp import TtMLP
 
@@ -22,6 +22,8 @@ class TtProjector(LightweightModule):
             fc1="linear_fc1",
             fc2="linear_fc2",
             hidden_features=config.projector_hidden_size,
+            # The 11520-wide hidden layer needs small row chunks for its output block to fit in L1.
+            max_rows=PROJECTOR_MATMUL_ROWS,
         )
 
     def forward(self, x):
