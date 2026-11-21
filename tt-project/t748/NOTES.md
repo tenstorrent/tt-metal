@@ -150,3 +150,51 @@ Verdict: no VAE lever reaches 0.3 s per clip.
   instrumented build and its staging (ledger #5670), the scripts.
 - Sizing fact for the list: at LoFi t2v runs 1902 ms per step (#707), ring attention 50 x 23.3 ms =
   1.17 s of it, 4.66 s per clip. 0.3 s per clip = 1.5 ms of the 23.3 ms call (6.4%).
+
+## Result (2026-11-21 02:00 PST): ring attention is compute-bound; no lever reaches 0.3 s per clip
+
+Jobs: blx06 broker 100 (lofi2), 103 (lofi0), 104 (hifi2), all exit 0, 32 chips after each
+(tt-project/t748/chain748.results). Each job ran the ring SDPA op twice at H3's shape on all 32 chips;
+the table has 64 kernel-run groups per arm (32 chips x 2 calls) and they agree within 0.03 ms.
+Tables: /home/smarton/fasth3/data/t748/out_{lofi2,lofi0,hifi2}/table.txt (blx04). Raw CSVs stay on blx06
+(ledger #5670, ends 11-28). The instrumentation diff is saved as data/t748/t748-instrumentation.patch.
+
+Op kernel time per call (longest kernel on a chip): LoFi without zones 20.59 ms, LoFi with zones 22.27 ms
+(the zones cost 1.7 ms), HiFi2 with zones 26.43 ms. Host time per call, as the driver logged it:
+SUMMARY arm=lofi0 host call ms: 1694.06, 22.29 (fidelity seen ['MathFidelity.LoFi'])
+SUMMARY arm=lofi2 host call ms: 1943.87, 23.89 (fidelity seen ['MathFidelity.LoFi'])
+SUMMARY arm=hifi2 host call ms: 1651.28, 28.72 (fidelity seen ['None'])
+The LoFi host call (second, warm) is within 1 ms of the 23.3 ms per call derived from the e2e runs, so the
+harness matches production. Not explained and not chased: the harness shows HiFi2 -> LoFi saving 4.2 ms
+per call, the e2e step times gave 7.2 ms.
+
+The split at LoFi (means over the 110 compute cores, zones on, kernel 20.39 ms mean, 22.16 ms median):
+- K/V transfer wait seen by the compute kernel: 0.12 ms on k_in, under 0.05 ms on v_in: about 1%.
+  The ring sync is 0.000 ms. The reader spends 8.0 ms (39%) blocked on full k_in/v_in buffers, so it is
+  ahead of the compute kernel, not behind. The writer idles 17 ms on its signal buffer.
+  One core waits up to 18.7% on k_in, but the slowest core is only 0.12 ms over the median, so no
+  starved core paces the op.
+- Softmax(Q@KT) phase: 11.0 ms (54%). The pack thread paces it: exp 4.2 ms + pack 3.8 ms + Q@KT pack
+  2.3 ms + reduce max 0.8 ms = 11.1 ms. The math thread's Q@KT matmul is 3.8 ms and it then idles about
+  2.5 ms (its SUB zone is 4.6 ms at LoFi against 2.1 ms at HiFi2 for the same work).
+- Softmax@V phase: 8.9 ms (44%): V matmul 4.9 ms on the math thread, the correction step 1.4-2.8 ms.
+- Core balance: 64 cores do 5 q chunks (40 tile-rows), 46 do 4. Without zones the 5-chunk cores take
+  20.42 ms and the 4-chunk cores 16.76 ms (from mean 18.89 ms): 3.66 ms per chunk plus 2.1 ms fixed.
+
+Ranked levers (200 ring calls per clip; all figures are upper bounds, none measured as a change):
+
+| # | lever | upper bound, s per clip | evidence | size | quality risk | verdict |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | Even q split across cores (cores get 36-37 tile-rows through unequal q chunks; today the max is 40) | 0.27 (0.31 if kernel time were purely proportional to rows) | 5- vs 4-chunk kernel times above: 2.1 + 37 x 0.4575 = 19.05 ms against 20.42 ms | medium, C++: program factory split plus per-core chunk size in the reader, compute and writer kernels of a shared op | none expected (rows are independent; same-seed sha256 would prove it) | no-go: under 0.3 s, and the bound assumes unequal chunks add no cost |
+| 2 | Balance the softmax phase between the pack and math threads (move exp or pack work off the pack thread) | 0.25 | pack thread busy 11.1 of 11.2 ms, math thread idle 2.5 ms; best case moves 1.27 ms | large, C++ kernel and LLK (exp on the pack thread is an LLK feature) | low if the same exp is kept | no-go |
+| 3 | VAE: LoFi on its matmuls and SDPA | 0.20 | VAE section above (job 702 breakdown, #721 and #731 savings rates) | small, Python | highest: the VAE writes pixels; bf8 and FF-up LoFi already failed on PSNR | no-go |
+| 4 | VAE host side (device idle 0.126 s + host tail 0.146 s) | 0.27 if both went to zero | VAE section above | medium, Python | none | no-go: a real change gets a fraction; readback and tracing are already ruled out |
+| 5 | VAE norms and gathers | under 0.15 each | VAE section above | medium | low | no-go |
+| 6 | Ring K/V transfer (forwarding, DRAM injectors, ring sync) | 0.03 | compute kernel waits 0.12-0.17 ms per call on K/V | medium, C++ | none | no-go: the open question from #697 is answered, the op is compute-bound |
+
+Conclusion: every lever is under 0.3 s per clip, so the phase-2 search stops here and no follow-up is
+queued. If the 0.3 s line is ever relaxed, lever 1 is the one to try first: it is the largest, and the
+output should stay bit-identical. Levers 1 and 2 are independent (about 0.5 s together at best) but need
+a medium and a large kernel change in an op other models share.
+Left in place: worktree tt-project/worktrees/t748 on blx04 (instrumented, uncommitted, never pushed) and
+the staged tree on blx06 (ledger #5670, its undo removes it; ends 2026-11-28 01:19 PST).
