@@ -58,3 +58,55 @@ injected by my own driver. Profiling-only kernel edits in worktrees/t748 (never 
 cycle accumulators emitted once per core per call for (a) the compute kernel's K, Q and V
 waits, (b) its stage zones, (c) the reader's ring sync, DRAM fetch, chain receive and forward.
 Tree on blx06: hardlink copy of #702's staged build (same C++ and kernels as f4651b30096).
+
+## Instrumentation as built (2026-11-21 01:20 PST)
+
+- Worktree tt-project/worktrees/t748 (blx04, detached at f4651b30096, uncommitted, never pushed): 2 new
+  headers (tt_metal/hw/inc/api/debug/t748_prof.hpp, t748_level.hpp) and edits to circular_buffer.h,
+  compute_streaming.hpp, ring_joint_sdpa.cpp, ring_joint_reader.cpp, ring_joint_writer.cpp and
+  fused_op_receiver.hpp. Each RISC sums cycles per slot and emits one profiler data row per slot at
+  kernel end: data = slot << 56 | count << 32 | cycles.
+- Slots: 0..31 time blocked in CB wait_front / reserve_back by CB id; 32 kernel_main; 33..45 compute
+  stage zones; 46 other; 47 RING_SYNC; 48..50 K recv / DRAM / forward; 51..53 V the same; 54 Q_READ;
+  100+n maps CB argument n to its CB id. Level header: 0 off, 1 waits and dataflow scopes, 2 also zones.
+- Staged on blx06 by stage748.sh: worktrees/t748 = hardlinks of #702's built tree plus the 8 files
+  (stamp f4651b30096+298a20c8289fa912, 1329 kernel sources verified by git hash-object). Ledger #5670
+  (ends 2026-11-28 01:19 PST; undo removes worktrees/t748, tt-project/t748 and data/t748 on blx06).
+- Job: run748.sh <arm> (arms lofi2 lofi0 hifi2 = fidelity + level), one ring SDPA call x2 at H3's shape
+  through tests/nightly/blackhole/sdpa/test_ring_joint_sdpa.py's runner, DRAM device profiler, 540 s cap.
+  Chain: chain748.sh (chain_job, 2 tries per arm), then reduce748.py on blx06; small files come back to
+  blx04 data/t748/out_<arm>/ (table.txt, summary.json, key.txt, driver.json).
+- First two submits were refused (scripts not executable); fixed by chmod (28cccd96423). First job: 100.
+
+## VAE decode: sized from existing data (job 702, HiFi2 head; the LoFi default does not touch the VAE)
+
+Source: data/t697/analysis700/breakdown.txt and t697/NOTES.md lines 283-362. VAE wall 1.373 s, device
+1.232 s, 5806 ops; 468 attention blocks at 1824 tokens per chip.
+
+| program (468 calls each unless noted) | s per clip | tile-matmuls per s per chip |
+| --- | --- | --- |
+| MLP up matmul 2048 -> 16384 | 0.382 | 2.29 G |
+| qkv matmul 2048 -> 6144 | 0.162 | 2.02 G |
+| SDPA 32 heads x 1824 x 64 | 0.147 | |
+| MLP down matmul 8192 -> 2048 | 0.139 | 3.13 G |
+| RMS norm (936) | 0.080 | |
+| LayerNorm (936) | 0.055 | |
+| proj matmul 2048 -> 2048 | 0.052 | 2.1 G |
+| create heads | 0.052 | |
+| gathers, concat, small ops | about 0.11 | |
+
+For scale: the DiT's FF up runs at 2.52 G, FF down at 2.74 G, ring SDPA at 2.44 G (HiFi2). The VAE's
+matmuls are in the same class, so they are not badly laid out; there is no cheap "fix the slow op".
+
+Levers:
+- LoFi on the VAE matmuls and SDPA. Measured LoFi savings on ops of this class: 21% on FF up (#721),
+  24% on ring SDPA (#731). Applied: 0.21 x (0.382 + 0.162 + 0.052) + 0.30 x 0.139 (MLP down is the
+  most FPU-bound, so a higher share) + 0.24 x 0.147 = about 0.20 s per clip at most. Quality risk is the
+  highest of any lever: the VAE writes pixels directly, and both bf8 weights and FF-up LoFi were
+  already dropped on PSNR. No-go (under 0.3 s and risky).
+- Host side: device idle 0.126 s per chip during the decode plus a 0.146 s host tail. If both went to
+  zero: 0.27 s; a real change gets a fraction (VAE tracing gave no gain in #697, readback at most
+  0.13 s and is on the do-not-redo list). No-go.
+- Norms (0.135 s for both kinds) and gathers (0.074 s): each under 0.15 s even if free. No-go.
+
+Verdict: no VAE lever reaches 0.3 s per clip.
