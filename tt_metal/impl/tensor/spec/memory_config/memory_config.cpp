@@ -111,7 +111,7 @@ bool MemoryConfig::is_l1() const {
 bool MemoryConfig::is_dram() const { return impl().buffer_type_ == BufferType::DRAM; }
 
 bool operator==(const MemoryConfig& config_a, const MemoryConfig& config_b) {
-    if (config_a.buffer_type() != config_b.buffer_type() || config_a.memory_layout() != config_b.memory_layout()) {
+    if (config_a.buffer_type() != config_b.buffer_type()) {
         return false;
     }
     // per_core_allocation changes allocator semantics -- each core gets an independent L1 address
@@ -141,8 +141,15 @@ bool operator==(const MemoryConfig& config_a, const MemoryConfig& config_b) {
     // the two memory_configs (the one you specified and the one the created Tensor has), they will be the same
     // semantically, but the memory_config returned by the Tensor will have a shard_spec field, while the one you
     // originally specified will not. The equality operator should test for semantic equality, not structural equality.
+
+    // A config created with an nd_shard_spec is ND_SHARDED, but TensorSpec derives HEIGHT/WIDTH/BLOCK_SHARDED for it
+    // when the spec fits a 2D shard, so the nd_shard_spec alone describes it.
     if (config_a.created_with_nd_shard_spec() && config_b.created_with_nd_shard_spec()) {
         return config_a.nd_shard_spec() == config_b.nd_shard_spec();
+    }
+    // A config created from a shard_spec is described by its layout too, so here the layout has to match.
+    if (config_a.memory_layout() != config_b.memory_layout()) {
+        return false;
     }
     if (!config_a.created_with_nd_shard_spec() && !config_b.created_with_nd_shard_spec()) {
         return config_a.shard_spec() == config_b.shard_spec();
