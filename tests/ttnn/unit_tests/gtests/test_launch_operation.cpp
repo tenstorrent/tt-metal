@@ -877,5 +877,20 @@ TEST_F(LaunchOperationMeshTest, CanonicalKeySeparatesTensorAliasingPatternsWithC
     EXPECT_EQ(key(y, y), aliased);
 }
 
+TEST_F(LaunchOperation2x4Test, OutputTensorTopologyTakesInputMeshCoords) {
+    auto config = distributed::MeshMapperConfig{
+        .placements = {distributed::MeshMapperConfig::Replicate{}, distributed::MeshMapperConfig::Shard{0}},
+        .mesh_shape_override = MeshShape(1, 4),
+    };
+    auto input_tensor = make_tensor_with_mapper_config(4, mesh_device_.get(), config);
+    ASSERT_THAT(input_tensor.tensor_topology().mesh_coords(), SizeIs(4));
+
+    auto sum = ttnn::add(input_tensor, input_tensor);
+
+    // The output takes the devices of the input with its distribution shape, not every device of the mesh.
+    EXPECT_EQ(sum.tensor_topology().distribution_shape(), MeshShape(1, 4));
+    EXPECT_EQ(sum.tensor_topology().mesh_coords(), input_tensor.tensor_topology().mesh_coords());
+}
+
 }  // namespace
 }  // namespace ttnn

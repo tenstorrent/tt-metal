@@ -9,6 +9,7 @@
 #include <exception>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -68,6 +69,19 @@ std::pair<
     tt::tt_metal::distributed::MeshShape>
 compute_output_placements_and_shape(
     const std::vector<std::reference_wrapper<const tt::tt_metal::TensorTopology>>& topologies);
+
+/**
+ * The device coordinates of an output whose distribution shape is `distribution_shape`, taken from its inputs.
+ *
+ * Coordinates are indexed by distribution coordinate, so only an input with the same distribution shape can lend its
+ * own. An input whose list doesn't have one entry per distribution device carries its storage's whole-mesh coordinates
+ * instead (an earlier op's output that fell back here) and says nothing about where its data lies, so it's skipped.
+ * Returns nullopt when no input qualifies, or when qualifying inputs list different coordinates (other devices or
+ * another order): no single list describes the output then.
+ */
+std::optional<std::vector<tt::tt_metal::distributed::MeshCoordinate>> compute_output_mesh_coords(
+    const std::vector<std::reference_wrapper<const ttnn::Tensor>>& tensors,
+    const tt::tt_metal::distributed::MeshShape& distribution_shape);
 
 /**
  * Non-template implementation of tensor coordinate extraction.
