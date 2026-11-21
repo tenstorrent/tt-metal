@@ -179,8 +179,8 @@ __attribute__((noinline, cold)) void exchange_markers() {
     if (inter_domain_command() == InterDomainCommand::DISCONNECT) {
         c->marker[0] = c->connects;
         SenderLinkTransport::send_with_context_switch(
-            reinterpret_cast<uint32_t>(&c->marker[0]),
-            reinterpret_cast<uint32_t>(&c->peer_marker),
+            static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&c->marker[0])),
+            static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&c->peer_marker)),
             PACKET_WORD_SIZE_BYTES);
         set_inter_domain_state(InterDomainState::WAIT_PEER_MARKER);
         uint32_t polls = 0;

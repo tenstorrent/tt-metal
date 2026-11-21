@@ -46,6 +46,8 @@ enum class RouterRuntimeArg : uint8_t {
     DOWNSTREAM_NOC_Y,                   // per VC
     DOWNSTREAM_REGISTRATION_ADDR,       // per VC and downstream: the downstream channel's connection handshake word
     DOWNSTREAM_LOCATION_INFO_ADDR,      // per VC and downstream: the downstream channel's location-info block
+    DOWNSTREAM_PRODUCER_CURSOR,         // per VC and downstream, without stream registers: the downstream channel's
+                                        // producer-cursor block
     TEARDOWN_SEMAPHORE,                 // per sender channel: the downstream connection's teardown semaphore
     RELAY_PRESENT,                      // UDM: the host connected a relay
     RELAY_BUFFER_BASE,                  // UDM, with a relay: the relay's first slot
@@ -82,6 +84,7 @@ struct RouterDownstreamBlock {
     uint32_t noc_y;                             // and y
     std::array<uint32_t, N> registration;
     std::array<uint32_t, N> location_info;
+    std::array<uint32_t, N> producer_cursors;  // visited without stream registers only
 };
 
 // The relay block (UDM): the connection to the relay, a Tensix kernel that does this chip's NoC work for packets the
@@ -141,16 +144,19 @@ struct RouterRuntimeArgStorage {
 };
 
 // Visits one VC's downstream block. `Block` is a RouterDownstreamBlock (const for a visitor that only reads values)
-// whose arrays hold at least n.
+// whose arrays hold at least n. `software_credits` is the shape's.
 template <typename Visitor, typename Block>
 inline __attribute__((always_inline)) void walk_router_downstream_block(
-    Visitor& visit, Block& b, uint8_t vc, uint32_t n) {
+    Visitor& visit, Block& b, uint8_t vc, uint32_t n, bool software_credits) {
     visit.word({RouterRuntimeArg::DOWNSTREAM_MASK, vc}, b.mask);
     visit.array({RouterRuntimeArg::DOWNSTREAM_BUFFER_BASE, vc}, b.first_slot_addrs, n);
     visit.word({RouterRuntimeArg::DOWNSTREAM_NOC_X, vc}, b.noc_x);
     visit.word({RouterRuntimeArg::DOWNSTREAM_NOC_Y, vc}, b.noc_y);
     visit.array({RouterRuntimeArg::DOWNSTREAM_REGISTRATION_ADDR, vc}, b.registration, n);
     visit.array({RouterRuntimeArg::DOWNSTREAM_LOCATION_INFO_ADDR, vc}, b.location_info, n);
+    if (software_credits) {
+        visit.array({RouterRuntimeArg::DOWNSTREAM_PRODUCER_CURSOR, vc}, b.producer_cursors, n);
+    }
 }
 
 // Visits the relay block (UDM only). `Relay` is a RouterRelay, and RouterNoRelay picks the overload below, which visits
@@ -217,12 +223,12 @@ inline __attribute__((always_inline)) void walk_router_runtime_args(
 
     if (roles.receiver) {
         // VC downstream blocks. Always visit VC0's downstream block, and VC1's and VC2's when the shape has them.
-        walk_router_downstream_block(visit, a.vc0_args, 0, shape.downstreams_vc0);
+        walk_router_downstream_block(visit, a.vc0_args, 0, shape.downstreams_vc0, shape.software_credits);
         if (shape.has_vc1) {
-            walk_router_downstream_block(visit, a.vc1_args, 1, shape.downstreams_vc1);
+            walk_router_downstream_block(visit, a.vc1_args, 1, shape.downstreams_vc1, shape.software_credits);
         }
         if (shape.vc2_forwards) {
-            walk_router_downstream_block(visit, a.vc2_args, 2, shape.downstreams_vc2);
+            walk_router_downstream_block(visit, a.vc2_args, 2, shape.downstreams_vc2, shape.software_credits);
         }
 
         // The per-sender-channel teardown semaphores.

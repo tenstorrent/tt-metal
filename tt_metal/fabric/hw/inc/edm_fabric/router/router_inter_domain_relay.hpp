@@ -34,7 +34,7 @@ using sender::WorkerChannel;
 // The relay sender this router relays into, on a router of this chip.
 struct Target {
     static constexpr uint32_t num_slots = inter_domain_relay_num_slots;
-    static constexpr uint32_t last_slot_offset = (num_slots - 1) * channel_buffer_size;
+    static constexpr uint32_t last_slot_offset = static_cast<uint32_t>((num_slots - 1) * channel_buffer_size);
     // Its free-slots register (the doorbell): the table is by fabric position, the same on every router.
     static constexpr uint32_t remote_free_slots_stream = sender_free_slots_streams[inter_domain_relay_sender_position];
     // This router's copy of the target's free slots, which the target credits (a VC0 downstream register: a perimeter
@@ -147,7 +147,7 @@ FORCE_INLINE void credit_producer(SenderChannelState<CH>& state) {
     if constexpr (SenderChannel<CH>::worker) {
         WorkerChannel<CH>::credit(state.progress.completed, WorkerChannel<CH>::connected(state));
     } else {
-        ForwardingChannel<CH>::credit(state.upstream_free_slots_addr, 1);
+        ForwardingChannel<CH>::credit(state.upstream_free_slots_addr, 1, state.progress.completed);
     }
 }
 

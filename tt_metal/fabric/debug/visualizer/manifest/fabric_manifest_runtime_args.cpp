@@ -110,6 +110,7 @@ private:
             case RouterRuntimeArg::DOWNSTREAM_BUFFER_BASE:
             case RouterRuntimeArg::DOWNSTREAM_REGISTRATION_ADDR:
             case RouterRuntimeArg::DOWNSTREAM_LOCATION_INFO_ADDR:
+            case RouterRuntimeArg::DOWNSTREAM_PRODUCER_CURSOR:
                 add(format_runtime_arg_label(label.arg, label.vc, get_downstream_edges(label.vc).at(k)), value);
                 return;
             case RouterRuntimeArg::TEARDOWN_SEMAPHORE: label_teardown_semaphore(k, value); return;
@@ -220,6 +221,8 @@ std::string format_runtime_arg_label(RouterRuntimeArg arg, uint32_t vc, uint32_t
             return fmt::format("VC{}_DOWNSTREAM_EDGE_{}_REGISTRATION_ADDR", vc, index);
         case RouterRuntimeArg::DOWNSTREAM_LOCATION_INFO_ADDR:
             return fmt::format("VC{}_DOWNSTREAM_EDGE_{}_LOCATION_INFO_ADDR", vc, index);
+        case RouterRuntimeArg::DOWNSTREAM_PRODUCER_CURSOR:
+            return fmt::format("VC{}_DOWNSTREAM_EDGE_{}_PRODUCER_CURSOR", vc, index);
         case RouterRuntimeArg::TEARDOWN_SEMAPHORE:
             return fmt::format("VC{}_DOWNSTREAM_EDGE_{}_TEARDOWN_SEMAPHORE_ID", vc, index);
         case RouterRuntimeArg::RELAY_PRESENT: return "RELAY_PRESENT";

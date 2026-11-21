@@ -215,6 +215,10 @@ private:
         std::array<std::optional<size_t>, builder_config::max_downstream_edms>,
         builder_config::num_max_receiver_channels>
         downstream_edm_worker_location_info_addresses = {};
+    std::array<
+        std::array<std::optional<size_t>, builder_config::max_downstream_edms>,
+        builder_config::num_max_receiver_channels>
+        downstream_edm_buffer_index_semaphore_addresses = {};
 
     const FabricBuilderContext& builder_context_;
     bool is_2D_routing = false;

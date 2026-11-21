@@ -57,6 +57,8 @@ void StaticSizedChannelConnectionWriterAdapter::add_downstream_connection(
             adapter_spec.edm_connection_handshake_addr;
         this->downstream_edm_worker_location_info_addresses.at(inbound_vc_idx).at(compact_index) =
             adapter_spec.edm_worker_location_info_addr;
+        this->downstream_edm_buffer_index_semaphore_addresses.at(inbound_vc_idx).at(compact_index) =
+            adapter_spec.buffer_index_semaphore_id;
     } else {
         this->downstream_edms_connected_by_vc_mask.at(inbound_vc_idx) = 1;
         this->downstream_sender_vc_relative_channel_ids.at(inbound_vc_idx).at(0) = sender_channel_vc_relative_idx;
@@ -67,6 +69,8 @@ void StaticSizedChannelConnectionWriterAdapter::add_downstream_connection(
             adapter_spec.edm_connection_handshake_addr;
         this->downstream_edm_worker_location_info_addresses.at(inbound_vc_idx).at(0) =
             adapter_spec.edm_worker_location_info_addr;
+        this->downstream_edm_buffer_index_semaphore_addresses.at(inbound_vc_idx).at(0) =
+            adapter_spec.buffer_index_semaphore_id;
     }
 
     // The router keeps one downstream buffer count per VC (router_downstream.hpp, DownstreamTraits::num_slots): every
@@ -190,7 +194,8 @@ void StaticSizedChannelConnectionWriterAdapter::fill_downstream_block(
 
     // Dense pack: iterate through mask bits and fill only valid compact indices (up to four in 2D, one in 1D).
     // For example, if mask=0x5 (binary 101), we fill compact indices 0 and 2 into positions 0 and 1.
-    // Per entry: buffer base address, worker registration address and worker location info address.
+    // Per entry: buffer base address, worker registration address, worker location info address and producer-cursor
+    // block (packed without stream registers only).
     const size_t num_entries = is_2D_routing ? builder_config::num_downstream_edms_2d_vc1_wide : 1;
     size_t dense = 0;
     for (size_t compact_idx = 0; compact_idx < num_entries; compact_idx++) {
@@ -203,6 +208,8 @@ void StaticSizedChannelConnectionWriterAdapter::fill_downstream_block(
             this->downstream_edm_worker_registration_addresses[vc_idx][compact_idx].value_or(0));
         block.location_info.at(dense) = static_cast<uint32_t>(
             this->downstream_edm_worker_location_info_addresses[vc_idx][compact_idx].value_or(0));
+        block.producer_cursors.at(dense) = static_cast<uint32_t>(
+            this->downstream_edm_buffer_index_semaphore_addresses[vc_idx][compact_idx].value_or(0));
         dense++;
     }
 }

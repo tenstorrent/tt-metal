@@ -179,13 +179,14 @@ TEST(ManifestRouterArgs, PaddingIsClaimedWithoutReading) {
 
 // The compile-time args that size the runtime-arg walk: `max_sender_channels` sender channels' worth of semaphores,
 // `downstreams_vc0` downstreams on VC0 and one on each other VC, VC1's block when `has_vc1`, VC2's when `vc2_forwards`,
-// and the relay block when `udm_mode`.
+// the relay block when `udm_mode`, and the downstreams' producer cursors when `software_credits`.
 struct RuntimeArgShape {
     uint32_t max_sender_channels = 2;
     uint32_t downstreams_vc0 = 1;
     bool has_vc1 = false;
     bool vc2_forwards = false;
     bool udm_mode = false;
+    bool software_credits = false;
     RouterRoles roles{};
 };
 
@@ -198,6 +199,7 @@ KernelInputs make_runtime_args_inputs(RuntimeArgShape shape, std::vector<uint32_
         {"NUM_DOWNSTREAM_SENDERS_VC1", 1},
         {"ACTUAL_VC1_SENDER_CHANNELS", shape.has_vc1 ? 1 : 0},
         {"UDM_MODE", shape.udm_mode ? 1 : 0},
+        {"STREAM_REGISTERS_AVAILABLE", shape.software_credits ? 0 : 1},
     };
     for (uint32_t i = 0; i < shape.max_sender_channels; ++i) {
         named_args.emplace(fmt::format("IS_SENDER_CHANNEL_{}_SERVICED", i), (i == 0 && shape.roles.sender) ? 1u : 0u);
@@ -268,6 +270,25 @@ TEST(ManifestRuntimeArgs, LabelsEachValueByThePartItBelongsTo) {
     EXPECT_EQ(args.read_runtime_arg(0, "VC1_DOWNSTREAM_EDGE_2_TEARDOWN_SEMAPHORE_ID"), 31);
     EXPECT_THROW(args.read_runtime_arg(0, "VC0_DOWNSTREAM_MASK"), std::exception);
     EXPECT_THROW(args.read_runtime_arg(0, "SENDER_CH_2_CONNECTION_SEMAPHORE_ID"), std::exception);
+}
+
+// Without stream registers each VC's block ends with its downstreams' producer cursors.
+TEST(ManifestRuntimeArgs, LabelsProducerCursorsWithoutStreamRegisters) {
+    const std::vector<KernelInputs> kernel_inputs_by_erisc = {make_runtime_args_inputs(
+        {.has_vc1 = true, .software_credits = true},
+        concatenate(
+            {{10, 11},
+             {20, 21},
+             make_downstream_block(1, 100),
+             {106},
+             make_downstream_block(2, 200),
+             {206},
+             {30, 31}}))};
+    RouterArgs args(kernel_inputs_by_erisc);
+    label_erisc0(args);
+    EXPECT_EQ(args.read_runtime_arg(0, "VC0_DOWNSTREAM_EDGE_1_PRODUCER_CURSOR"), 106);
+    EXPECT_EQ(args.read_runtime_arg(0, "VC1_DOWNSTREAM_EDGE_2_PRODUCER_CURSOR"), 206);
+    EXPECT_EQ(args.read_runtime_arg(0, "VC1_DOWNSTREAM_EDGE_2_TEARDOWN_SEMAPHORE_ID"), 31);
 }
 
 // A VC's downstream words go by the mask's set bits in order, and its NoC words hold one byte per edge in that order.
