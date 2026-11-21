@@ -21,7 +21,8 @@ import torch.nn.functional as F
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.experimental.alpamayo2_edge.tt.model_config import (
-    ATTENTION_SEGMENT_MAX_ROWS,
+    DEFAULT_SDPA_FRAMES,
+    SDPA_FRAMES,
     GROUP_MAX_PATCHES,
     padded_seq_len,
     round_up_to_tile,
@@ -95,7 +96,7 @@ def key_mask(device, num_frames: int, frame_rows: int, patches: int) -> ttnn.Ten
 
 
 def frame_layout(device, config, grid_thw: torch.Tensor, seq_len: int, masks: dict) -> FrameLayout:
-    """Runs of equally sized frames, each split into segments of at most ``ATTENTION_SEGMENT_MAX_ROWS``.
+    """Runs of equally sized frames, each split into segments of at most ``SDPA_FRAMES`` frames.
 
     ``masks`` caches one key mask per frame size across groups.
     """
@@ -107,7 +108,7 @@ def frame_layout(device, config, grid_thw: torch.Tensor, seq_len: int, masks: di
             last
             and last[2] == frame_rows
             and last[0] + last[1] * frame_rows == row
-            and (last[1] + 1) * frame_rows <= ATTENTION_SEGMENT_MAX_ROWS
+            and last[1] < SDPA_FRAMES.get(frame_rows, DEFAULT_SDPA_FRAMES)[0]
         ):
             last[1] += 1
         else:
