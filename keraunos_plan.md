@@ -77,7 +77,7 @@ Setup should go through existing grendelemulation, chippy and tt-metal APIs, the
    - Update the `grendel-emu` skill doc and the README.
 
    Check: one `emu chippy` run of a read-only probe script (reads `cce_read_error_status` on HSIO2 CCE0) against an `mmk` session.
-2. **Baseline (one batch).** Run all `KeraunosEmu.*` except `EthernetKernelReadsMimirGddr`, plus the representative Mimir contract suite, on `mmk`. Record the results in the worklog. Rebuild first if anything changed: `cmake --build build --target unit_tests_context`.
+2. **Baseline (one batch).** Run all `KeraunosEmu.*` except `EthernetKernelReadsMimirGddr`, plus the representative Mimir contract suite, on `mmk`. Record the results in the worklog. Rebuild first if anything changed: `cmake --build build --target unit_tests_grendel_emu`.
 
 ## Phase 1a: Quasar overlay libraries on the Keraunos CCE
 The fabric team needs the `tt_metal/hw/inc/internal/tt-2xx/quasar/overlay/` libraries, the cmdbuf programming and custom RoCC instructions, to work on the Keraunos CCE DMRISC. Nothing has run them on an idle-eth hart yet, and Phase 1 relies on IDMA.
@@ -196,7 +196,7 @@ Fabric-shaped tests:
 
 ## Verification (per phase)
 - Phase 1a ends with `KeraunosOverlay.*` green on `mmk`, plus the existing Quasar DM example tests (`QuasarIdmaOps.*`, addrgen) unchanged wherever they run.
-- Each phase ends with one batched `emu test --model mmk -- ./build/test/tt_metal/unit_tests_context --gtest_filter='KeraunosEmu*:<mimir reps>'` run. Read all three result sections and record the log paths.
+- Each phase ends with one batched `emu test --model mmk -- ./build/test/tt_metal/unit_tests_grendel_emu --gtest_filter='KeraunosEmu*:<mimir reps>'` run. Read all three result sections and record the log paths.
 - Regression on the Mimir-only packages (`mimir`, `mm` models) at the end of Phases 2, 4 and 6.
 - Parked paths have a chippy reproduction that runs with one command against an acquired `mmk` session.
 
