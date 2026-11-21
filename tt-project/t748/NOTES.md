@@ -110,3 +110,20 @@ Levers:
 - Norms (0.135 s for both kinds) and gathers (0.074 s): each under 0.15 s even if free. No-go.
 
 Verdict: no VAE lever reaches 0.3 s per clip.
+
+## Status and next step (2026-11-21 01:25 PST)
+
+- Chain chain748 runs detached (launched 01:19 PST by run 2849; log tt-project/t748/chain748.log, results
+  chain748.results, exit code in chain748.done and in state/runs/2849/chain748.rc). Arms lofi2, lofi0,
+  hifi2, one blx06 broker job each. Job 100 (lofi2) was queued at 01:22 PST behind sulphur's yield guard
+  job 099. It is also the compile test of the instrumented kernels.
+- Next: when the chain ends, read chain748.results, then data/t748/out_<arm>/table.txt on blx04.
+  Chain exit 21 = the lofi2 job never completed: read out_lofi2/key.txt and the job log's last 20 lines
+  (blx06: tt-device-mcp logs -j <id>), fix the kernel edit in worktrees/t748, rerun stage748.sh, relaunch
+  with CHAIN_NAME=chain748b. Exit 22 = a later arm failed: judge from the arms that completed.
+- How to read table.txt: compute-bound if the reader's blocked time on the K/V CBs is large and TRISC0's
+  wait on K/V/Q is small; transfer-bound if TRISC0 waits on K/V and the reader's time sits in RING_SYNC,
+  K/V_RECV or K/V_DRAM; writer-bound if TRISC2 waits on the out CB. Upper bound of a transfer lever =
+  wait share x 23.3 ms x 200 calls per clip. Cross-checks: lofi0 op time against 23.3 ms, hifi2 against
+  30.5 ms (job 702), lofi2 against lofi0 (instrumentation overhead).
+- Then: the ranked lever list here and in the hand-off, a follow-up per 'go' lever, and the o80 receipt.
