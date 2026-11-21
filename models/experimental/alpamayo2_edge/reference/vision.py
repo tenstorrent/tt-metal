@@ -17,81 +17,18 @@ the processor's block-major order (each 2x2 merge group is four consecutive
 rows), and ``grid_thw`` holds one ``(t, h, w)`` patch grid per frame.
 """
 
-from dataclasses import dataclass
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-
-@dataclass(frozen=True)
-class VisionConfig:
-    hidden_size: int = 1152
-    intermediate_size: int = 4304
-    num_hidden_layers: int = 27
-    num_attention_heads: int = 16
-    num_channels: int = 3
-    patch_size: int = 16
-    num_patches: int = 256
-    spatial_merge_size: int = 2
-    layer_norm_eps: float = 1e-6
-    projector_hidden_size: int = 11520
-    text_hidden_size: int = 2048
-
-    @classmethod
-    def from_hf_config(cls, config: dict, num_hidden_layers: int | None = None) -> "VisionConfig":
-        vlm = config["vlm_config"]
-        vision = vlm["vision_config"]
-        assert vision["hidden_act"] == "gelu_pytorch_tanh", vision["hidden_act"]
-        assert (
-            num_hidden_layers is None or 1 <= num_hidden_layers <= vision["num_hidden_layers"]
-        ), f"num_hidden_layers must be 1..{vision['num_hidden_layers']}, got {num_hidden_layers}"
-        return cls(
-            hidden_size=vision["hidden_size"],
-            intermediate_size=vision["intermediate_size"],
-            num_hidden_layers=vision["num_hidden_layers"] if num_hidden_layers is None else num_hidden_layers,
-            num_attention_heads=vision["num_attention_heads"],
-            num_channels=vision["num_channels"],
-            patch_size=vision["patch_size"],
-            num_patches=vision["num_patches"],
-            spatial_merge_size=vision["spatial_merge_size"],
-            layer_norm_eps=vision["layer_norm_eps"],
-            projector_hidden_size=vlm["projector_hidden_size"],
-            text_hidden_size=vlm["text_config"]["hidden_size"],
-        )
-
-    @property
-    def head_dim(self) -> int:
-        return self.hidden_size // self.num_attention_heads
-
-    @property
-    def patch_dim(self) -> int:
-        return self.num_channels * self.patch_size * self.patch_size
+from models.experimental.alpamayo2_edge.config import VisionConfig
+from models.experimental.alpamayo2_edge.positions import resize_position_embeddings
 
 
 def cu_seqlens_from_grid(grid_thw: torch.Tensor) -> torch.Tensor:
     """Frame boundaries in the packed sequence; every temporal slice is its own attention window."""
     lengths = (grid_thw[:, 1] * grid_thw[:, 2]).repeat_interleave(grid_thw[:, 0])
     return F.pad(lengths.cumsum(0), (1, 0)).to(torch.int32)
-
-
-def resize_position_embeddings(table: torch.Tensor, grid_thw: torch.Tensor, spatial_merge_size: int) -> torch.Tensor:
-    """Resize the learned square position grid to every frame and pack it block-major.
-
-    ``table`` is ``[side * side, hidden]``. Returns ``[sum(t * h * w), hidden]``.
-    """
-    side = int(table.shape[0] ** 0.5)
-    source_dtype = table.dtype
-    # antialias is not implemented for bf16 on CPU.
-    grid = table.reshape(side, side, -1).permute(2, 0, 1).unsqueeze(0).float()
-    m = spatial_merge_size
-    chunks = []
-    for t, h, w in grid_thw.tolist():
-        resized = F.interpolate(grid, size=(h, w), mode="bilinear", align_corners=False, antialias=True)
-        resized = resized.squeeze(0).permute(1, 2, 0).to(source_dtype)
-        resized = resized.reshape(h // m, m, w // m, m, -1).transpose(1, 2).reshape(h * w, -1)
-        chunks.append(resized.repeat(t, 1))
-    return torch.cat(chunks, dim=0)
 
 
 class VisionEmbeddings(nn.Module):

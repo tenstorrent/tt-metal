@@ -12,7 +12,7 @@ import torch
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.experimental.alpamayo2_edge.reference.vision import resize_position_embeddings
+from models.experimental.alpamayo2_edge.positions import resize_position_embeddings
 from models.experimental.alpamayo2_edge.tt.model_config import ACTIVATION_MEMORY_CONFIG, PATCH_EMBED_MATMUL
 from models.experimental.alpamayo2_edge.tt.vision.frames import pack_group
 from models.experimental.alpamayo2_edge.tt.vision.linear import TtLinear, linear_bias, linear_weight

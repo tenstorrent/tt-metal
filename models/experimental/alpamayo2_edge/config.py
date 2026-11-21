@@ -1,0 +1,55 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""Alpamayo 2 Edge vision tower and projector hyperparameters, read from the HF config.
+
+Shared by the PyTorch reference and the TTNN model.
+"""
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class VisionConfig:
+    hidden_size: int = 1152
+    intermediate_size: int = 4304
+    num_hidden_layers: int = 27
+    num_attention_heads: int = 16
+    num_channels: int = 3
+    patch_size: int = 16
+    num_patches: int = 256
+    spatial_merge_size: int = 2
+    layer_norm_eps: float = 1e-6
+    projector_hidden_size: int = 11520
+    text_hidden_size: int = 2048
+
+    @classmethod
+    def from_hf_config(cls, config: dict, num_hidden_layers: int | None = None) -> "VisionConfig":
+        vlm = config["vlm_config"]
+        vision = vlm["vision_config"]
+        assert vision["hidden_act"] == "gelu_pytorch_tanh", vision["hidden_act"]
+        assert (
+            num_hidden_layers is None or 1 <= num_hidden_layers <= vision["num_hidden_layers"]
+        ), f"num_hidden_layers must be 1..{vision['num_hidden_layers']}, got {num_hidden_layers}"
+        return cls(
+            hidden_size=vision["hidden_size"],
+            intermediate_size=vision["intermediate_size"],
+            num_hidden_layers=vision["num_hidden_layers"] if num_hidden_layers is None else num_hidden_layers,
+            num_attention_heads=vision["num_attention_heads"],
+            num_channels=vision["num_channels"],
+            patch_size=vision["patch_size"],
+            num_patches=vision["num_patches"],
+            spatial_merge_size=vision["spatial_merge_size"],
+            layer_norm_eps=vision["layer_norm_eps"],
+            projector_hidden_size=vlm["projector_hidden_size"],
+            text_hidden_size=vlm["text_config"]["hidden_size"],
+        )
+
+    @property
+    def head_dim(self) -> int:
+        return self.hidden_size // self.num_attention_heads
+
+    @property
+    def patch_dim(self) -> int:
+        return self.num_channels * self.patch_size * self.patch_size

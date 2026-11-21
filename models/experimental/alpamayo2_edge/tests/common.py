@@ -21,12 +21,13 @@ from loguru import logger
 
 import ttnn
 from models.common.utility_functions import comp_pcc
+from models.experimental.alpamayo2_edge.config import VisionConfig
 from models.experimental.alpamayo2_edge.reference.preprocessing import (
     CAMERA_FRAME_COUNTS,
     patch_grid,
     preprocess_frames,
 )
-from models.experimental.alpamayo2_edge.reference.vision import VisionConfig, VisionTower, cu_seqlens_from_grid
+from models.experimental.alpamayo2_edge.reference.vision import VisionTower, cu_seqlens_from_grid
 from models.experimental.alpamayo2_edge.tt.model_config import sharded_memory_config
 from models.experimental.alpamayo2_edge.tt.vision.attention import heads_width
 from models.experimental.alpamayo2_edge.tt.vision.frames import (
