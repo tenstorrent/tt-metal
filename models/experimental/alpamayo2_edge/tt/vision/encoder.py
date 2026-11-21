@@ -14,6 +14,7 @@ class TtVisionEncoder(LightweightModule):
 
     def __init__(self, device, config, state_dict):
         super().__init__()
+        self.device = device
         self.layers = [
             TtVisionBlock(device, config, state_dict, f"encoder.layers.{i}.") for i in range(config.num_hidden_layers)
         ]
@@ -21,7 +22,7 @@ class TtVisionEncoder(LightweightModule):
 
     def forward(self, x, layout):
         """``x`` ``[1, 1, S, hidden]`` interleaved; it is consumed. The output is interleaved too, for the projector."""
-        sharded = ttnn.interleaved_to_sharded(x, sharded_memory_config(x.shape[-2], x.shape[-1]))
+        sharded = ttnn.interleaved_to_sharded(x, sharded_memory_config(x.shape[-2], x.shape[-1], self.device))
         ttnn.deallocate(x)
         x = sharded
         for layer in self.layers:

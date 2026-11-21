@@ -17,6 +17,7 @@ class TtLayerNorm(LightweightModule):
         super().__init__()
         self.eps = eps
         self.compute_config = norm_compute_config(device)
+        self.device = device
 
         def param(name):
             # One tile row of the parameter, broadcast over the sequence by the kernel.
@@ -42,6 +43,8 @@ class TtLayerNorm(LightweightModule):
             weight=self.weight,
             bias=self.bias,
             memory_config=x.memory_config() if sharded else ACTIVATION_MEMORY_CONFIG,
-            program_config=residual_layernorm_program_config(x.shape[-2], x.shape[-1]) if sharded else None,
+            program_config=residual_layernorm_program_config(x.shape[-2], x.shape[-1], self.device)
+            if sharded
+            else None,
             compute_kernel_config=self.compute_config,
         )

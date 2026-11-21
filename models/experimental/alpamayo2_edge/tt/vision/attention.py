@@ -126,6 +126,8 @@ class TtVisionAttention(LightweightModule):
 
         projected = self.out_proj(attn)
         ttnn.deallocate(attn)
-        out = ttnn.interleaved_to_sharded(projected, sharded_memory_config(projected.shape[-2], projected.shape[-1]))
+        out = ttnn.interleaved_to_sharded(
+            projected, sharded_memory_config(projected.shape[-2], projected.shape[-1], self.device)
+        )
         ttnn.deallocate(projected)
         return out

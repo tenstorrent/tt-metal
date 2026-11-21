@@ -45,6 +45,7 @@ class TtLinear(LightweightModule):
         self.config = config
         self.activation = activation
         self.compute_config = matmul_compute_config(device)
+        self.device = device
 
     def forward(self, x):
         """Does not consume ``x``."""
@@ -58,10 +59,10 @@ class TtLinear(LightweightModule):
             self.weight,
             bias=self.bias,
             dtype=ttnn.bfloat16,
-            memory_config=sharded_memory_config(rows, self.n)
+            memory_config=sharded_memory_config(rows, self.n, self.device)
             if self.config.sharded_output
             else ACTIVATION_MEMORY_CONFIG,
-            program_config=self.config.program_config(chunk, self.n, self.activation),
+            program_config=self.config.program_config(chunk, self.n, self.device, self.activation),
             compute_kernel_config=self.compute_config,
         )
         if rows > chunk:

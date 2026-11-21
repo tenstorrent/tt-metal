@@ -18,7 +18,7 @@ import torch
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.experimental.alpamayo2_edge.tt.model_config import DEVICE_GRID
+from models.experimental.alpamayo2_edge.tt.model_config import GROUP_SEQ_LEN, TILE, residual_grid
 from models.experimental.alpamayo2_edge.tt.vision.attention import heads_width
 from models.experimental.alpamayo2_edge.tt.vision.encoder import TtVisionEncoder
 from models.experimental.alpamayo2_edge.tt.vision.frames import (
@@ -48,10 +48,10 @@ class TtVisionTower(LightweightModule):
 
     def __init__(self, device, config, visual_state_dict, projector_state_dict):
         super().__init__()
-        grid = device.compute_with_storage_grid_size()
+        columns = residual_grid(device).x
         assert (
-            grid.x >= DEVICE_GRID[0] and grid.y >= DEVICE_GRID[1]
-        ), f"the tower is laid out for an {DEVICE_GRID[0]} x {DEVICE_GRID[1]} compute grid, got {grid.x} x {grid.y}"
+            GROUP_SEQ_LEN // TILE % columns == 0
+        ), f"a {GROUP_SEQ_LEN}-row group does not split over {columns} core columns"
         self.device = device
         self.config = config
         self.patch_embed = TtPatchEmbed(device, config, visual_state_dict)

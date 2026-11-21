@@ -139,7 +139,7 @@ def to_device(x: torch.Tensor, group: FrameGroup, device) -> ttnn.Tensor:
 def to_residual(x: torch.Tensor, group: FrameGroup, device) -> ttnn.Tensor:
     """Like ``to_device``, sharded like the residual stream."""
     tt = to_device(x, group, device)
-    return ttnn.to_memory_config(tt, sharded_memory_config(tt.shape[-2], tt.shape[-1]))
+    return ttnn.to_memory_config(tt, sharded_memory_config(tt.shape[-2], tt.shape[-1], device))
 
 
 def group_layout(group: FrameGroup, device):

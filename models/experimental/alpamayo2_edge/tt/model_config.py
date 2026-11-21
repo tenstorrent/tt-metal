@@ -18,12 +18,8 @@ WEIGHT_DTYPE = ttnn.bfloat8_b
 # Activations stay in L1 from the patch embedding to the projector; weights, inputs, masks
 # and each group's output tokens live in DRAM.
 ACTIVATION_MEMORY_CONFIG = ttnn.L1_MEMORY_CONFIG
-# The P100 compute grid every config below is laid out on.
-DEVICE_GRID = (11, 10)
-# The residual stream is block-sharded with the sequence over 11 core columns and the
-# 1152-wide hidden state (36 tiles) over 9 core rows: the most cores of the 11 x 10 grid
-# that both dimensions divide evenly.
-RESIDUAL_GRID = ttnn.CoreGrid(x=11, y=9)
+# The hidden state is 1152 wide.
+HIDDEN_TILES = 36
 # GELU fused into the matmul; the parameter selects the fast approximation, which costs some PCC.
 ACTIVATION = ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU, 1.0)
 
@@ -95,12 +91,18 @@ def largest_divisor(n: int, limit: int) -> int:
     return max(d for d in range(1, limit + 1) if n % d == 0)
 
 
-def sharded_memory_config(seq_len: int, width: int):
+def residual_grid(device) -> ttnn.CoreGrid:
+    """The residual stream's grid: the sequence over every core column, the hidden state over
+    the most core rows its tiles split over evenly (11 x 9 on a P100)."""
+    grid = device.compute_with_storage_grid_size()
+    return ttnn.CoreGrid(x=grid.x, y=largest_divisor(HIDDEN_TILES, grid.y))
+
+
+def sharded_memory_config(seq_len: int, width: int, device):
     """Block-sharded on the residual grid, column-major: the sequence along x, ``width`` along y."""
-    grid = ttnn.CoreRangeSet(
-        {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(RESIDUAL_GRID.x - 1, RESIDUAL_GRID.y - 1))}
-    )
-    shard_shape = [seq_len // RESIDUAL_GRID.x, width // RESIDUAL_GRID.y]
+    residual = residual_grid(device)
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(residual.x - 1, residual.y - 1))})
+    shard_shape = [seq_len // residual.x, width // residual.y]
     return ttnn.MemoryConfig(
         ttnn.TensorMemoryLayout.BLOCK_SHARDED,
         ttnn.BufferType.L1,
@@ -108,12 +110,13 @@ def sharded_memory_config(seq_len: int, width: int):
     )
 
 
-def residual_layernorm_program_config(seq_len: int, hidden: int):
-    block_w = hidden // TILE // RESIDUAL_GRID.y
+def residual_layernorm_program_config(seq_len: int, hidden: int, device):
+    residual = residual_grid(device)
+    block_w = hidden // TILE // residual.y
     return ttnn.LayerNormShardedMultiCoreProgramConfig(
-        compute_with_storage_grid_size=(RESIDUAL_GRID.x, RESIDUAL_GRID.y),
+        compute_with_storage_grid_size=(residual.x, residual.y),
         subblock_w=largest_divisor(block_w, 4),
-        block_h=seq_len // TILE // RESIDUAL_GRID.x,
+        block_h=seq_len // TILE // residual.x,
         block_w=block_w,
         inplace=False,
     )
@@ -125,17 +128,17 @@ class MatmulConfig:
 
     With ``transpose_mcast`` the rows run along the grid's x axis and the output
     columns along y, matching the residual grid's column-major shards; otherwise
-    the other way round. ``max_rows`` runs the rows in passes of that many, as the
-    batch dimension of the reshaped input.
+    the other way round. Without a ``grid`` it runs on the residual grid. ``max_rows``
+    runs the rows in passes of that many, as the batch dimension of the reshaped input.
     ``out_block_h`` splits each core's output block into row blocks so the fp32
     accumulation buffer covers one row block. ``sharded_output`` writes the output
     block-sharded on the residual grid.
     """
 
-    grid: tuple[int, int]
     in0_block_w: int
     out_subblock_w: int
     transpose_mcast: bool
+    grid: tuple[int, int] | None = None
     max_rows: int | None = None
     out_block_h: int | None = None
     sharded_output: bool = False
@@ -144,13 +147,18 @@ class MatmulConfig:
         # The sharded output spec covers all rows as one pass.
         assert not (self.max_rows and self.sharded_output), "max_rows cannot be combined with sharded_output"
 
-    def program_config(self, rows: int, n: int, fused_activation=None):
+    def program_config(self, rows: int, n: int, device, fused_activation=None):
+        if self.grid is None:
+            residual = residual_grid(device)
+            grid = (residual.x, residual.y)
+        else:
+            grid = self.grid
         mt, nt = rows // TILE, n // TILE
-        m_cores, n_cores = self.grid if self.transpose_mcast else self.grid[::-1]
+        m_cores, n_cores = grid if self.transpose_mcast else grid[::-1]
         per_core_M = math.ceil(mt / m_cores)
         per_core_N = math.ceil(nt / n_cores)
         return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
-            compute_with_storage_grid_size=self.grid,
+            compute_with_storage_grid_size=grid,
             in0_block_w=self.in0_block_w,
             out_subblock_h=1,
             out_subblock_w=self.out_subblock_w,
@@ -166,36 +174,33 @@ class MatmulConfig:
 
 # Every group runs at one sequence length, its frames packed into at most this many
 # tile-padded rows. The size is bounded by L1: a group's largest live set, the fused QKV
-# output beside the split heads, has to fit. 12 tile rows per residual-grid column also
-# meet the configs below: the QKV and fc1 output row blocks of 4 divide it. After the
-# projector's 4-to-1 merge a group is 33 tile rows, 4 per core on 9 core rows, which
-# PROJECTOR_FC1's out_block_h of 2 divides.
-GROUP_SEQ_LEN = RESIDUAL_GRID.x * TILE * 12
+# output beside the split heads, has to fit. On a P100 it is 12 tile rows per residual-grid
+# column, which the QKV and fc1 output row blocks of 4 divide. After the projector's 4-to-1
+# merge a group is 33 tile rows, 4 per core on its 9 core rows, which PROJECTOR_FC1's
+# out_block_h of 2 divides.
+GROUP_SEQ_LEN = 132 * TILE
 
-# Block sizes measured per matmul on a GROUP_SEQ_LEN-row group with the model's L1 load.
-# out_subblock_h is 1: a taller subblock must span the whole per-core width, and every
+# Block sizes measured per matmul on a P100, on a GROUP_SEQ_LEN-row group with the model's
+# L1 load. out_subblock_h is 1: a taller subblock must span the whole per-core width, and every
 # per-core width here is at least the 4 tiles the fp32 destination holds. A 1152-wide
 # output is 36 tiles, which 9 cores split evenly and 10 or 11 do not, so those matmuls
 # use 9 columns or rows of cores.
-_RESIDUAL = (RESIDUAL_GRID.x, RESIDUAL_GRID.y)
 # Four passes of a quarter group each, the fastest measured; unrelated to the projector's
 # 2x2 merge.
 PATCH_EMBED_MATMUL = MatmulConfig(
-    (9, 9), in0_block_w=4, out_subblock_w=4, transpose_mcast=False, max_rows=GROUP_SEQ_LEN // 4
+    in0_block_w=4, out_subblock_w=4, transpose_mcast=False, grid=(9, 9), max_rows=GROUP_SEQ_LEN // 4
 )
-QKV_MATMUL = MatmulConfig(_RESIDUAL, in0_block_w=2, out_subblock_w=4, transpose_mcast=True, out_block_h=4)
+QKV_MATMUL = MatmulConfig(in0_block_w=2, out_subblock_w=4, transpose_mcast=True, out_block_h=4)
 # Its input is the 16 heads side by side, each head_dim of 72 padded to 96: 1536 wide
 # (48 tiles), which does not split over the residual grid's 9 rows. It runs on interleaved
 # L1 and its output is resharded into the residual stream.
-OUT_PROJ_MATMUL = MatmulConfig((9, 10), in0_block_w=4, out_subblock_w=4, transpose_mcast=False)
-FC1_MATMUL = MatmulConfig(
-    _RESIDUAL, in0_block_w=4, out_subblock_w=3, transpose_mcast=True, out_block_h=4, sharded_output=True
-)
-FC2_MATMUL = MatmulConfig(_RESIDUAL, in0_block_w=3, out_subblock_w=4, transpose_mcast=True, sharded_output=True)
-# The projector runs a group's GROUP_SEQ_LEN / 4 merged rows in one pass on 11 x 9, so a
-# core holds up to four tile rows and reuses each weight block across them.
-PROJECTOR_FC1_MATMUL = MatmulConfig((11, 9), in0_block_w=4, out_subblock_w=3, transpose_mcast=False, out_block_h=2)
-PROJECTOR_FC2_MATMUL = MatmulConfig((11, 9), in0_block_w=8, out_subblock_w=3, transpose_mcast=False)
+OUT_PROJ_MATMUL = MatmulConfig(in0_block_w=4, out_subblock_w=4, transpose_mcast=False, grid=(9, 10))
+FC1_MATMUL = MatmulConfig(in0_block_w=4, out_subblock_w=3, transpose_mcast=True, out_block_h=4, sharded_output=True)
+FC2_MATMUL = MatmulConfig(in0_block_w=3, out_subblock_w=4, transpose_mcast=True, sharded_output=True)
+# The projector runs a group's GROUP_SEQ_LEN / 4 merged rows in one pass on the residual
+# grid, so a core holds up to four tile rows and reuses each weight block across them.
+PROJECTOR_FC1_MATMUL = MatmulConfig(in0_block_w=4, out_subblock_w=3, transpose_mcast=False, out_block_h=2)
+PROJECTOR_FC2_MATMUL = MatmulConfig(in0_block_w=8, out_subblock_w=3, transpose_mcast=False)
 
 
 def as_weight(tensor, device):
