@@ -38,14 +38,14 @@ from models.experimental.alpamayo2_edge.tt.vision.frames import (
 from models.experimental.alpamayo2_edge.weights import (
     PROJECTOR_PREFIX,
     VISION_PREFIX,
+    checkpoint_state_dict,
     load_hf_config,
-    load_state_dict,
 )
 
 FRAME_HEIGHT, FRAME_WIDTH = 1080, 1920
 CAMERAS = [camera for camera, count in CAMERA_FRAME_COUNTS.items() for _ in range(count)]
 MODULE_PCC = 0.999
-# The encoder and the tower compound 27 layers; the projector takes the encoder's output.
+# The encoder and the tower compound every encoder layer; the projector takes the encoder's output.
 ENCODER_PCC = 0.99
 PROJECTOR_PCC = 0.99
 MODEL_PCC = 0.99
@@ -62,14 +62,14 @@ def visual_state_dict() -> dict:
     num_layers = vision_config().num_hidden_layers
     return {
         k: v
-        for k, v in load_state_dict(VISION_PREFIX).items()
+        for k, v in checkpoint_state_dict(VISION_PREFIX).items()
         if not k.startswith("encoder.layers.") or int(k.split(".")[2]) < num_layers
     }
 
 
 @lru_cache
 def projector_state_dict() -> dict:
-    return load_state_dict(PROJECTOR_PREFIX)
+    return checkpoint_state_dict(PROJECTOR_PREFIX)
 
 
 @lru_cache

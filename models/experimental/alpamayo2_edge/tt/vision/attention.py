@@ -4,10 +4,11 @@
 
 """Non-causal self-attention within each frame of a packed group.
 
-Each run of equally sized frames is sliced out of the fused QKV rows and viewed as
-``[frames, 1, rows, qkv]``, a batch of frames that splits into heads and goes through
-dense SDPA, so each frame attends only within itself. A mask hides each frame's padded
-keys. SDPA writes the heads side by side, the layout the output projection reads.
+Each run of equally sized frames, up to that frame size's SDPA batch, is sliced out of
+the fused QKV rows and viewed as ``[frames, 1, frame_rows, qkv]``, a batch of frames that
+splits into heads and goes through dense SDPA, so each frame attends only within itself.
+A mask hides each frame's padded keys. SDPA writes the heads side by side, the layout the
+output projection reads.
 
 Heads are padded from ``head_dim`` to a whole number of tiles with zero weights and
 biases: the padded Q/K columns add nothing to the scores and the padded V columns
@@ -115,6 +116,7 @@ class TtVisionAttention(LightweightModule):
             parts.append(layout.tail)
 
         attn = ttnn.concat(parts, dim=2, memory_config=ACTIVATION_MEMORY_CONFIG)
+        # The tail is shared through FrameLayoutCache and stays allocated.
         for t in parts[: len(layout.segments)]:
             ttnn.deallocate(t)
 

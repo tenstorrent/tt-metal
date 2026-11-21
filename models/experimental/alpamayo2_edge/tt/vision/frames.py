@@ -64,14 +64,14 @@ class FrameGroup:
     row_end: int
 
 
-def plan_groups(grid_thw: torch.Tensor, max_rows: int = GROUP_SEQ_LEN) -> list[FrameGroup]:
-    """Split the frames, in order, into groups of at most ``max_rows`` tile-padded rows."""
+def plan_groups(grid_thw: torch.Tensor) -> list[FrameGroup]:
+    """Split the frames, in order, into groups of at most ``GROUP_SEQ_LEN`` tile-padded rows."""
     patches = frame_patches(grid_thw)
     assert patches, "no frames"
-    assert round_up_to_tile(max(patches)) <= max_rows, "a frame is larger than a group"
+    assert round_up_to_tile(max(patches)) <= GROUP_SEQ_LEN, "a frame is larger than a group"
     groups, frame_start, row_start, real, padded = [], 0, 0, 0, 0
     for frame, n in enumerate(patches):
-        if padded + round_up_to_tile(n) > max_rows:
+        if padded + round_up_to_tile(n) > GROUP_SEQ_LEN:
             groups.append(FrameGroup(frame_start, frame, row_start, row_start + real))
             frame_start, row_start, real, padded = frame, row_start + real, 0, 0
         real += n
@@ -156,4 +156,5 @@ class FrameLayoutCache:
             else:
                 segments.append(AttentionSegment(row, 1, frame_rows, patches, self.key_mask(frame_rows, patches)))
             row += frame_rows
+        assert row <= GROUP_SEQ_LEN, f"{row} rows do not fit a {GROUP_SEQ_LEN}-row group; split with plan_groups"
         return FrameLayout(segments, self.tail(GROUP_SEQ_LEN - row) if row < GROUP_SEQ_LEN else None)

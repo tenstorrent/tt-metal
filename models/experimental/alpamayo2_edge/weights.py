@@ -28,14 +28,14 @@ def _download(patterns: list[str]) -> Path:
 
 @lru_cache
 def _metadata_dir() -> Path:
-    return _download(["config.json", "processor_config.json", _INDEX])
+    return _download(["config.json", _INDEX])
 
 
 def load_hf_config() -> dict:
     return json.loads((_metadata_dir() / "config.json").read_text())
 
 
-def load_state_dict(prefix: str) -> dict[str, torch.Tensor]:
+def checkpoint_state_dict(prefix: str) -> dict[str, torch.Tensor]:
     """All tensors under ``prefix``, with the prefix stripped."""
     weight_map = json.loads((_metadata_dir() / _INDEX).read_text())["weight_map"]
     shards = sorted({shard for key, shard in weight_map.items() if key.startswith(prefix)})

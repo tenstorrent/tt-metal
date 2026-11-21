@@ -125,7 +125,7 @@ class MatmulConfig:
     With ``transpose_mcast`` the rows run along the grid's x axis and the output
     columns along y, matching the residual grid's column-major shards; otherwise
     the other way round. ``max_rows`` runs the rows in passes of that many, as the
-    batch dimension of the reshaped input, so each core's output block fits in L1.
+    batch dimension of the reshaped input.
     ``out_block_h`` splits each core's output block into row blocks so the fp32
     accumulation buffer covers one row block. ``sharded_output`` writes the output
     block-sharded on the residual grid.
@@ -138,6 +138,10 @@ class MatmulConfig:
     max_rows: int | None = None
     out_block_h: int | None = None
     sharded_output: bool = False
+
+    def __post_init__(self):
+        # The sharded output spec covers all rows as one pass.
+        assert not (self.max_rows and self.sharded_output), "max_rows cannot be combined with sharded_output"
 
     def program_config(self, rows: int, n: int, fused_activation=None):
         mt, nt = rows // TILE, n // TILE
@@ -159,14 +163,20 @@ class MatmulConfig:
         )
 
 
+# Every group runs at one sequence length, its frames packed into at most this many
+# tile-padded rows: 12 tile rows per residual-grid column, which the QKV and fc1 output
+# row blocks divide; the projector folds four rows into one, which leaves whole tiles.
+GROUP_SEQ_LEN = RESIDUAL_GRID.x * TILE * 12
+
 # Block sizes measured per matmul on a GROUP_SEQ_LEN-row group with the model's L1 load.
 # out_subblock_h is 1: a taller subblock must span the whole per-core width, and every
-# per-core width here is wider than the fp32 destination holds. A 1152-wide output is 36
-# tiles, which 9 cores split evenly and 10 or 11 do not, so those matmuls use 9 columns
-# or rows of cores.
+# per-core width here is at least the 4 tiles the fp32 destination holds. A 1152-wide
+# output is 36 tiles, which 9 cores split evenly and 10 or 11 do not, so those matmuls
+# use 9 columns or rows of cores.
 _RESIDUAL = (RESIDUAL_GRID.x, RESIDUAL_GRID.y)
-# Rows in passes of a quarter group, on 9 x 9: faster than the residual grid in one pass.
-PATCH_EMBED_MATMUL = MatmulConfig((9, 9), in0_block_w=4, out_subblock_w=4, transpose_mcast=False, max_rows=1056)
+PATCH_EMBED_MATMUL = MatmulConfig(
+    (9, 9), in0_block_w=4, out_subblock_w=4, transpose_mcast=False, max_rows=GROUP_SEQ_LEN // 4
+)
 QKV_MATMUL = MatmulConfig(_RESIDUAL, in0_block_w=2, out_subblock_w=4, transpose_mcast=True, out_block_h=4)
 # Its input is the 16 heads side by side, 16 x 96 = 1536 wide (48 tiles), which does not
 # split over the residual grid's 9 rows; it runs on interleaved L1 and its output is
@@ -180,11 +190,6 @@ FC2_MATMUL = MatmulConfig(_RESIDUAL, in0_block_w=3, out_subblock_w=4, transpose_
 # core holds several tile rows and reuses each weight block across them.
 PROJECTOR_FC1_MATMUL = MatmulConfig((11, 9), in0_block_w=4, out_subblock_w=3, transpose_mcast=False, out_block_h=2)
 PROJECTOR_FC2_MATMUL = MatmulConfig((11, 9), in0_block_w=8, out_subblock_w=3, transpose_mcast=False)
-
-# Every group runs at one sequence length, its frames packed into at most this many
-# tile-padded rows: 12 tile rows per residual-grid column, which the QKV and fc1 output
-# row blocks divide; the projector folds four rows into one, which leaves whole tiles.
-GROUP_SEQ_LEN = RESIDUAL_GRID.x * TILE * 12
 
 
 def as_weight(tensor, device, dtype=WEIGHT_DTYPE):
