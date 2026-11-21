@@ -22,6 +22,7 @@
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/experimental/allocation_context.hpp>
+#include <tt-metalium/memory/tensor/spec/memory_config/memory_config.hpp>
 #include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
 #include <tt-metalium/experimental/range_lockstep_allocation/memory_config.hpp>
 #include <tracy/Tracy.hpp>
@@ -413,7 +414,7 @@ Tensor view_device(const Tensor& input_tensor, const Shape& new_logical_shape, c
                 old_rank == 0 ? ttsl::SmallVector<uint32_t>{1, 1}
                               : ttsl::SmallVector<uint32_t>{1, old_nd_spec.shard_shape[-1]};
             output_memory_config =
-                MemoryConfig(input_memory_config.buffer_type(), old_nd_spec.with_shard_shape(Shape(new_shard_shape)));
+                input_memory_config.with_nd_shard_spec(old_nd_spec.with_shard_shape(Shape(new_shard_shape)));
         }
     } else {
         changing_last_dim = new_padded_shape[-1] != input_tensor.padded_shape()[-1];

@@ -420,8 +420,8 @@ tt::tt_metal::HostTensor view(
             ttsl::SmallVector<uint32_t> new_shard_shape =
                 old_rank == 0 ? ttsl::SmallVector<uint32_t>{1, 1}
                               : ttsl::SmallVector<uint32_t>{1, old_nd_spec.shard_shape[-1]};
-            output_memory_config = MemoryConfig(
-                input_memory_config.buffer_type(), old_nd_spec.with_shard_shape(tt::tt_metal::Shape(new_shard_shape)));
+            output_memory_config = input_memory_config.with_nd_shard_spec(
+                old_nd_spec.with_shard_shape(tt::tt_metal::Shape(new_shard_shape)));
         }
     } else {
         bool is_row_major = tensor.layout() == tt::tt_metal::Layout::ROW_MAJOR;

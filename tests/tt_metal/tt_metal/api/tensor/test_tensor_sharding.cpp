@@ -27,6 +27,8 @@
 #include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
 #include <tt-metalium/memory/tensor/spec/layout/page_config.hpp>
 #include <tt-metalium/memory/tensor/spec/layout/tensor_layout.hpp>
+#include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
+#include <tt-metalium/experimental/range_lockstep_allocation/memory_config.hpp>
 #include <tt-metalium/experimental/tensor_serialization_support.hpp>
 
 using namespace tt::tt_metal;
@@ -393,4 +395,30 @@ TEST_F(MemoryConfigEqualityTest, NotEqualOperator_NdShardSpec) {
     MemoryConfig b(BufferType::L1, nd_shard_spec_b_);
     EXPECT_TRUE(a != b);
     EXPECT_FALSE(a != a);
+}
+
+TEST_F(MemoryConfigEqualityTest, WithNdShardSpecKeepsBufferTypeAndRangeLockstep) {
+    MemoryConfig source(TensorMemoryLayout::HEIGHT_SHARDED, BufferType::L1, shard_spec_a_);
+    experimental::range_lockstep_allocation::set_range_lockstep_allocation(source, true);
+    const MemoryConfig rebuilt = source.with_nd_shard_spec(nd_shard_spec_b_);
+    EXPECT_EQ(rebuilt.buffer_type(), BufferType::L1);
+    EXPECT_EQ(rebuilt.nd_shard_spec(), nd_shard_spec_b_);
+    EXPECT_TRUE(rebuilt.created_with_nd_shard_spec());
+    EXPECT_TRUE(experimental::range_lockstep_allocation::is_range_lockstep_allocation(rebuilt));
+}
+
+TEST_F(MemoryConfigEqualityTest, WithNdShardSpecRejectsPerCoreAllocation) {
+    MemoryConfig source(TensorMemoryLayout::HEIGHT_SHARDED, BufferType::L1, shard_spec_a_);
+    experimental::per_core_allocation::set_per_core_allocation(source, true);
+    EXPECT_ANY_THROW((void)source.with_nd_shard_spec(nd_shard_spec_a_));
+}
+
+TEST_F(MemoryConfigEqualityTest, ShardedTensorSpecKeepsRangeLockstep) {
+    MemoryConfig config(BufferType::L1, nd_shard_spec_a_);
+    experimental::range_lockstep_allocation::set_range_lockstep_allocation(config, true);
+    const TensorSpec spec(Shape{128, 32}, TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), config));
+    // TensorSpec::sharded rebuilds the config with a new nd_shard_spec, which must keep the allocation flags.
+    const TensorSpec resharded = spec.sharded(nd_shard_spec_b_, TensorSpec::ShardShapeAlignment::NONE);
+    EXPECT_EQ(resharded.memory_config().nd_shard_spec(), nd_shard_spec_b_);
+    EXPECT_TRUE(experimental::range_lockstep_allocation::is_range_lockstep_allocation(resharded.memory_config()));
 }

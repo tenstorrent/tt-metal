@@ -35,7 +35,11 @@ public:
         TensorMemoryLayout memory_layout,
         BufferType buffer_type = BufferType::DRAM,
         std::optional<ShardSpec> shard_spec = std::nullopt);
+
+    /// Creates an ND_SHARDED config with `nd_shard_spec`, or an INTERLEAVED one without it, and default other settings.
+    /// To change only the shard spec of an existing config, use with_nd_shard_spec, which keeps its other settings.
     explicit MemoryConfig(BufferType buffer_type, std::optional<NdShardSpec> nd_shard_spec = std::nullopt);
+
     ~MemoryConfig();
     MemoryConfig(const MemoryConfig& other);
     MemoryConfig& operator=(const MemoryConfig& other);
@@ -51,6 +55,10 @@ public:
     bool is_sharded() const;
     bool is_l1() const;
     bool is_dram() const;
+
+    /// Returns a copy of this config with `nd_shard_spec` in place of its shard spec, keeping its other settings.
+    /// Throws if one of those settings isn't supported with an NdShardSpec.
+    MemoryConfig with_nd_shard_spec(NdShardSpec nd_shard_spec) const;
 
     static constexpr auto attribute_names = std::forward_as_tuple(
         "memory_layout",
