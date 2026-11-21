@@ -618,9 +618,10 @@ void wait_until_cores_done(
 
         // Continuously polling cores here can cause other host-driven noc transactions (dprint, watcher) to drastically
         // slow down for remote devices. So when debugging with these features, add a small delay to allow other
-        // host-driven transactions through.
+        // host-driven transactions through. The emulator transports share one host link the same way.
         if (rtoptions.get_watcher_enabled() || rtoptions.get_feature_enabled(tt::llrt::RunTimeDebugFeatureDprint) ||
-            rtoptions.get_target_device() == tt::TargetDevice::EmuAxi) {
+            rtoptions.get_target_device() == tt::TargetDevice::EmuAxi ||
+            rtoptions.get_target_device() == tt::TargetDevice::GrendelJtag) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
     }
