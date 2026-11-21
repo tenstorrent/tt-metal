@@ -164,16 +164,15 @@ FC1_MATMUL = MatmulConfig(
     _RESIDUAL, in0_block_w=4, out_subblock_w=3, transpose_mcast=True, out_block_h=4, sharded_output=True
 )
 FC2_MATMUL = MatmulConfig(_RESIDUAL, in0_block_w=3, out_subblock_w=4, transpose_mcast=True, sharded_output=True)
-# The projector's few rows (1056 tokens per group) leave nothing to share each weight block
-# across when spread one tile row per core; two tile rows per core on 6 grid rows reuse it.
-PROJECTOR_FC1_MATMUL = MatmulConfig((11, 6), in0_block_w=4, out_subblock_w=3, transpose_mcast=False, max_rows=352)
-PROJECTOR_FC2_MATMUL = MatmulConfig((11, 6), in0_block_w=4, out_subblock_w=3, transpose_mcast=False, max_rows=352)
+# The projector runs all 1056 merged rows of a group at once on 11 x 9, four tile rows per
+# core; spread one tile row per core, nothing shares each weight block and it runs slower.
+PROJECTOR_FC1_MATMUL = MatmulConfig((11, 9), in0_block_w=4, out_subblock_w=3, transpose_mcast=False, out_block_h=2)
+PROJECTOR_FC2_MATMUL = MatmulConfig((11, 9), in0_block_w=8, out_subblock_w=3, transpose_mcast=False)
 
 # Every group runs at one sequence length: 12 tile rows per residual-grid column, which the
-# QKV and fc1 output row blocks divide. The projector folds four rows into one and
-# runs them in passes of 352, so 4224 / 4 must split into those passes too.
+# QKV and fc1 output row blocks divide; the projector folds four rows into one, which
+# leaves whole tiles.
 GROUP_SEQ_LEN = RESIDUAL_GRID.x * TILE * 12
-assert (GROUP_SEQ_LEN // 4) % PROJECTOR_FC1_MATMUL.max_rows == 0
 # Frames are packed into groups of at most this many patches.
 GROUP_MAX_PATCHES = GROUP_SEQ_LEN
 
