@@ -170,7 +170,8 @@ int firmware_wait_timeout_ms(const llrt::RunTimeOptions& rtoptions) {
     // Functional sim (.so) is slower than silicon; sometimes 10s is not enough, so use half a minute.
     constexpr int kFunctionalSimTimeoutMs = 30'000;
     // SiVal AXI emulation reports firmware completion after the host has finished loading it.
-    constexpr int kEmuAxiTimeoutMs = 60'000;
+    // JTAG takes 15 to 20 ms per 32-bit access, so its completion polls are slower still.
+    constexpr int kEmulatorTimeoutMs = 60'000;
 
     if (rtoptions.get_simulator_enabled()) {
         // RTL sim directory backends are event-driven and much slower than functional ttsim (.so).
@@ -183,8 +184,9 @@ int firmware_wait_timeout_ms(const llrt::RunTimeOptions& rtoptions) {
         }
         return kFunctionalSimTimeoutMs;
     }
-    if (rtoptions.get_target_device() == tt::TargetDevice::EmuAxi) {
-        return kEmuAxiTimeoutMs;
+    if (rtoptions.get_target_device() == tt::TargetDevice::EmuAxi ||
+        rtoptions.get_target_device() == tt::TargetDevice::GrendelJtag) {
+        return kEmulatorTimeoutMs;
     }
     return kDefaultTimeoutMs;
 }
