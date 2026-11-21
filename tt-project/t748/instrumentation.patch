@@ -1,0 +1,399 @@
+diff --git a/tt_metal/hw/inc/api/dataflow/circular_buffer.h b/tt_metal/hw/inc/api/dataflow/circular_buffer.h
+index 042af4b0c90..fba6c2c0f22 100644
+--- a/tt_metal/hw/inc/api/dataflow/circular_buffer.h
++++ b/tt_metal/hw/inc/api/dataflow/circular_buffer.h
+@@ -19,6 +19,7 @@
+ #endif
+ 
+ #include "api/lock.h"
++#include "api/debug/t748_prof.hpp"  // t748: profiling only
+ 
+ class CircularBuffer {
+ public:
+@@ -29,6 +30,9 @@ public:
+     uint32_t get_cb_id() const { return cb_id_; }
+ 
+     void reserve_back(int32_t num_pages) {
++#if defined(T748_ON) && (!defined(COMPILE_FOR_TRISC) || defined(TRISC_PACK))
++        t748::Scope t748_wait(t748::cb_slot(cb_id_));
++#endif
+ #ifdef COMPILE_FOR_TRISC
+ #ifndef ARCH_QUASAR
+         PACK((llk_wait_for_free_tiles<false, false, false>(cb_id_, num_pages)));
+@@ -53,6 +57,9 @@ public:
+     }
+ 
+     void wait_front(int32_t num_pages) {
++#if defined(T748_ON) && (!defined(COMPILE_FOR_TRISC) || defined(TRISC_UNPACK))
++        t748::Scope t748_wait(t748::cb_slot(cb_id_));
++#endif
+ #ifdef COMPILE_FOR_TRISC
+         UNPACK((llk_wait_tiles(cb_id_, num_pages)));
+ #else
+diff --git a/tt_metal/hw/inc/api/debug/t748_level.hpp b/tt_metal/hw/inc/api/debug/t748_level.hpp
+new file mode 100644
+index 00000000000..68baa8bc432
+--- /dev/null
++++ b/tt_metal/hw/inc/api/debug/t748_level.hpp
+@@ -0,0 +1,4 @@
++// FastH3 task #748: profiling level for api/debug/t748_prof.hpp (0 off, 1 waits, 2 waits and compute zones).
++// run748.sh rewrites this file per arm on the staged tree.
++#pragma once
++#define T748_LEVEL 0
+diff --git a/tt_metal/hw/inc/api/debug/t748_prof.hpp b/tt_metal/hw/inc/api/debug/t748_prof.hpp
+new file mode 100644
+index 00000000000..f7c495e1304
+--- /dev/null
++++ b/tt_metal/hw/inc/api/debug/t748_prof.hpp
+@@ -0,0 +1,139 @@
++// FastH3 task #748: profiling-only time accumulators for the ring SDPA kernels. Never lands.
++//
++// Active only when the including kernel defines T748_SDPA before its includes, api/debug/t748_level.hpp sets
++// T748_LEVEL > 0 and the kernel is built for the DRAM device profiler (TT_METAL_DEVICE_PROFILER=1). The sums live in
++// the profiler's L1 buffer as TS_DATA entries written once at kernel start and patched in place, so they cost no
++// local memory (4 KB per TRISC). Entry data: high word = slot << 24 | count, low word = cycles (wall clock, low half).
++// Slots 0..31: time blocked in CircularBuffer::wait_front / reserve_back, by CB id (ids >= 31 share slot 31).
++// Slots 32..55: named scopes below. Entries with slot >= 100 are constants (CB id map), not sums.
++// T748_LEVEL: 0 off, 1 waits and dataflow scopes, 2 also the compute zones.
++#pragma once
++
++#if __has_include("api/debug/t748_level.hpp")
++#include "api/debug/t748_level.hpp"
++#endif
++#ifndef T748_LEVEL
++#define T748_LEVEL 0
++#endif
++
++#if defined(T748_SDPA) && (T748_LEVEL > 0) && defined(PROFILE_KERNEL) && !defined(PROFILE_STREAMING) && \
++    !defined(DISPATCH_KERNEL) && !defined(ARCH_QUASAR)
++#define T748_ON 1
++#include "api/debug/kernel_profiler.hpp"
++
++namespace t748 {
++
++constexpr uint32_t CB_SLOTS = 32;
++enum Slot : uint32_t {
++    KERNEL = CB_SLOTS,  // 32: kernel_main
++    ZONE_FIRST,         // 33..45: compute zones, in zone_names order
++    ZONE_OTHER = ZONE_FIRST + 13,
++    RING_SYNC,  // 47: wait for the all-gather's next ring slice
++    K_RECV,     // 48: wait for K from the upstream core of the chain
++    K_DRAM,     // 49: K read from DRAM (chain injector)
++    K_FWD,      // 50: wait for the downstream core, then K write to it
++    V_RECV,     // 51
++    V_DRAM,     // 52
++    V_FWD,      // 53
++    Q_READ,     // 54: Q read from DRAM
++    SPARE,      // 55
++    SLOTS,
++};
++constexpr uint32_t WORDS_PER_ENTRY = 4;  // marker (2) + data high + data low
++
++// First entry's data-high word in this RISC's profiler buffer; null (bss) until init() finds room.
++inline volatile tt_l1_ptr uint32_t* acc = nullptr;
++
++inline __attribute__((always_inline)) uint32_t now() {
++    return reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L)[0];
++}
++
++__attribute__((noinline)) void emit(uint64_t data) { DeviceTimestampedData("T748", data); }
++
++__attribute__((noinline)) void init(uint32_t first_slot = 0) {
++    using namespace kernel_profiler;
++    const uint32_t need = (SLOTS - first_slot) * WORDS_PER_ENTRY;
++    if (wIndex + need + 16 * WORDS_PER_ENTRY >= PROFILER_L1_VECTOR_SIZE - stackSize) {
++        return;
++    }
++    volatile tt_l1_ptr uint32_t* first = &profiler_data_buffer[myRiscID].data[wIndex + PROFILER_L1_MARKER_UINT32_SIZE];
++    for (uint32_t s = first_slot; s < SLOTS; s++) {
++        emit(static_cast<uint64_t>(s) << 56);
++    }
++    acc = first - first_slot * WORDS_PER_ENTRY;
++}
++
++__attribute__((noinline)) void add(uint32_t slot, uint32_t t0) {
++    const uint32_t dt = now() - t0;
++    if (acc != nullptr) {
++        volatile tt_l1_ptr uint32_t* e = acc + slot * WORDS_PER_ENTRY;
++        e[0] = e[0] + 1;
++        e[1] = e[1] + dt;
++    }
++}
++
++inline __attribute__((always_inline)) uint32_t cb_slot(uint32_t cb_id) {
++    return cb_id < CB_SLOTS - 1 ? cb_id : CB_SLOTS - 1;
++}
++
++struct Scope {
++    uint32_t slot;
++    uint32_t t0;
++    inline __attribute__((always_inline)) explicit Scope(uint32_t s) : slot(s), t0(now()) {}
++    inline __attribute__((always_inline)) ~Scope() { add(slot, t0); }
++};
++
++constexpr bool streq(const char* a, const char* b) {
++    while (*a != 0 && *a == *b) {
++        ++a;
++        ++b;
++    }
++    return *a == *b;
++}
++
++constexpr uint32_t zone_slot(const char* name) {
++    constexpr const char* zone_names[13] = {
++        "SUB_EXP_BLOCK_INIT",
++        "SUB",
++        "EXP",
++        "PACK SUB_EXP",
++        "NORM_MATMUL_RECIP",
++        "NORM_MUL_BCAST",
++        "Softmax(Q@KT)",
++        "Q@KT MM+Pack",
++        "Reduce max",
++        "Softmax(Q@KT)@V",
++        "QKT@V MM+Pack",
++        "ROW_NORM",
++        "S_CORR_FUSED",
++    };
++    for (uint32_t i = 0; i < 13; i++) {
++        if (streq(name, zone_names[i])) {
++            return ZONE_FIRST + i;
++        }
++    }
++    return ZONE_OTHER;
++}
++
++}  // namespace t748
++
++// First statements of kernel_main: write the entries, then time the whole kernel.
++#define T748_INIT(first_slot) \
++    t748::init(first_slot);   \
++    t748::Scope t748_kernel_scope(t748::KERNEL)
++#define T748_SCOPE(slot) t748::Scope t748_scope_##slot(t748::slot)
++#define T748_T0(tag) const uint32_t t748_t0_##tag = t748::now()
++#define T748_ADD(slot, tag) t748::add(t748::slot, t748_t0_##tag)
++#define T748_ADD_IF(cond, slot, tag)         \
++    if (cond) {                              \
++        t748::add(t748::slot, t748_t0_##tag); \
++    }
++#define T748_MAP(n, cb_id) t748::emit((static_cast<uint64_t>(100 + (n)) << 56) | static_cast<uint32_t>(cb_id))
++#else
++#define T748_INIT(first_slot)
++#define T748_SCOPE(slot)
++#define T748_T0(tag)
++#define T748_ADD(slot, tag)
++#define T748_ADD_IF(cond, slot, tag)
++#define T748_MAP(n, cb_id)
++#endif
+diff --git a/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/compute_streaming.hpp b/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/compute_streaming.hpp
+index 3c9e61b831f..5296956ed1f 100644
+--- a/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/compute_streaming.hpp
++++ b/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/compute_streaming.hpp
+@@ -117,7 +117,12 @@ constexpr bool sliding_local_first = false;
+ // Template-driven profiling: MaybeDeviceZoneScopedN(ENABLED, name)
+ // When ENABLED=true: RAII profileScope writes timestamps (same as DeviceZoneScopedN)
+ // When ENABLED=false: empty struct, zero overhead (compiler eliminates entirely)
+-#if defined(PROFILE_STREAMING)
++#if defined(T748_ON) && (T748_LEVEL >= 2)
++// t748: profiling only, sum the zone's time per thread instead of writing markers
++#define MaybeDeviceZoneScopedN(ENABLED, name)                    \
++    constexpr uint32_t t748_zone_slot = t748::zone_slot(name); \
++    t748::Scope t748_zone(t748_zone_slot);
++#elif defined(PROFILE_STREAMING)
+ // Not supported by the streaming profiler: these template-gated zones use the DRAM profiler's hash ids.
+ #define MaybeDeviceZoneScopedN(ENABLED, name)
+ #elif defined(PROFILE_KERNEL)
+diff --git a/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/ring_joint_sdpa.cpp b/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/ring_joint_sdpa.cpp
+index 8353fe576c7..8d632d71ccc 100644
+--- a/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/ring_joint_sdpa.cpp
++++ b/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/ring_joint_sdpa.cpp
+@@ -2,6 +2,7 @@
+ //
+ // SPDX-License-Identifier: Apache-2.0
+ 
++#define T748_SDPA 1  // t748: profiling only (api/debug/t748_prof.hpp)
+ #include <cstdint>
+ 
+ #define REDUCE_OP (PoolType::MAX)
+@@ -33,7 +34,15 @@ constexpr void assert_kv_pad_rotation_streaming_only() {
+         "fp32_dest_acc_en=true is not supported.");
+ }
+ 
++#if (T748_LEVEL > 0) && defined(PROFILE_KERNEL) && !defined(PROFILE_STREAMING) && !defined(T748_ON)
++#error "t748: circular_buffer.h was included before T748_SDPA was defined"
++#endif
+ void kernel_main() {
++#if defined(TRISC_MATH)
++    T748_INIT(t748::CB_SLOTS);  // the math thread never waits on a CB
++#else
++    T748_INIT(0);
++#endif
+     constexpr uint32_t NH = get_compile_time_arg_val(0);
+     constexpr uint32_t DHt = get_compile_time_arg_val(1);
+     constexpr uint32_t vDHt = get_compile_time_arg_val(2);
+@@ -240,6 +249,33 @@ void kernel_main() {
+     constexpr uint32_t cb_exp_max_diff = get_compile_time_arg_val(cb_arg_offset + 22);
+     constexpr uint32_t cb_kv_pad_derived = get_compile_time_arg_val(cb_arg_offset + 23);
+     constexpr uint32_t cb_attention_sink = get_compile_time_arg_val(cb_arg_offset + 24);
++#if defined(TRISC_UNPACK)
++    // t748: CB id map, entry 100 + compile-time-arg offset
++    T748_MAP(0, cb_q_in);
++    T748_MAP(1, cb_k_in);
++    T748_MAP(2, cb_v_in);
++    T748_MAP(3, cb_mask_in);
++    T748_MAP(4, cb_scale_in);
++    T748_MAP(5, cb_identity_scale_in);
++    T748_MAP(6, cb_max_in);
++    T748_MAP(7, cb_prev_out);
++    T748_MAP(8, cb_col_identity);
++    T748_MAP(10, cb_sum_out);
++    T748_MAP(11, cb_sum_in);
++    T748_MAP(12, cb_signal);
++    T748_MAP(13, cb_out);
++    T748_MAP(14, cb_max_out);
++    T748_MAP(15, cb_qk_im);
++    T748_MAP(16, cb_out_im_A);
++    T748_MAP(17, cb_out_im_B);
++    T748_MAP(18, cb_max_A);
++    T748_MAP(19, cb_max_B);
++    T748_MAP(20, cb_sum_A);
++    T748_MAP(21, cb_sum_B);
++    T748_MAP(22, cb_exp_max_diff);
++    T748_MAP(23, cb_kv_pad_derived);
++    T748_MAP(24, cb_attention_sink);
++#endif
+ 
+     // Maximum owned chunk count (base plus one remainder unit), or zero for static scheduling. The factory
+     // appends only the remainder unit's starting flat ID per active ordinal.
+diff --git a/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/fused_op_receiver.hpp b/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/fused_op_receiver.hpp
+index a3ed4d1cd8e..8ee3f7a72df 100644
+--- a/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/fused_op_receiver.hpp
++++ b/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/fused_op_receiver.hpp
+@@ -55,6 +55,7 @@ struct RingSDPAOpReceiver {
+     }
+ 
+     uint32_t get_next_ring_id_and_sync() {
++        T748_SCOPE(RING_SYNC);
+         ASSERT(initialized);
+         uint32_t ring_id = seq.get_next_ring_id([&](uint32_t dir, uint32_t val) {
+             if (this->wait_for_op_signal) {
+@@ -71,6 +72,7 @@ struct RingSDPAOpReceiver {
+     }
+ 
+     uint32_t get_next_ring_id_and_consume_one_signal() {
++        T748_SCOPE(RING_SYNC);
+         ASSERT(initialized);
+         return seq.get_next_ring_id([&](uint32_t dir, uint32_t val) {
+             if (this->wait_for_op_signal && val > 0) {
+diff --git a/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/ring_joint_reader.cpp b/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/ring_joint_reader.cpp
+index d8076497be4..8c42f14883c 100644
+--- a/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/ring_joint_reader.cpp
++++ b/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/ring_joint_reader.cpp
+@@ -2,6 +2,7 @@
+ //
+ // SPDX-License-Identifier: Apache-2.0
+ 
++#define T748_SDPA 1  // t748: profiling only (api/debug/t748_prof.hpp)
+ #include <stdint.h>
+ #include "api/dataflow/dataflow_api.h"
+ #include "api/dataflow/noc.h"
+@@ -229,7 +230,11 @@ inline void materialize_v_prefix_from_k(Noc noc, uint32_t kt_base_addr, uint32_t
+     cb_v.push_back(v_cb_entry_tiles);
+ }
+ 
++#if (T748_LEVEL > 0) && defined(PROFILE_KERNEL) && !defined(PROFILE_STREAMING) && !defined(T748_ON)
++#error "t748: circular_buffer.h was included before T748_SDPA was defined"
++#endif
+ void kernel_main() {
++    T748_INIT(0);
+     constexpr uint32_t B = get_compile_time_arg_val(0);
+     constexpr uint32_t NH = get_compile_time_arg_val(1);
+     constexpr uint32_t NHK = get_compile_time_arg_val(2);
+@@ -1297,10 +1302,12 @@ void kernel_main() {
+                 bool received_k_from_chain = false;
+                 if constexpr (!has_sliding_window) {
+                     if (k_chain.should_receive(k_chain_head)) {
++                        T748_SCOPE(K_RECV);
+                         k_chain.receive(noc);
+                         received_k_from_chain = true;
+                     }
+                 }
++                T748_T0(k_dram);
+                 if (packed_sources && !received_k_from_chain) {
+                     // Keep the physical K^T stride and forwarding size unchanged.
+                     // A full packed chunk writes every tile at that stride, so
+@@ -1368,10 +1375,12 @@ void kernel_main() {
+                         joint_input_tile_logical,
+                         fetch_k);
+                 }
++                T748_ADD_IF(!received_k_from_chain, K_DRAM, k_dram);
+ 
+                 // Forward K chunk via chain (uses K's data size explicitly)
+                 if constexpr (!has_sliding_window) {
+                     if (k_chain.should_forward(k_chain_head, q_iter_local)) {
++                        T748_SCOPE(K_FWD);
+                         k_chain.forward(noc, cb_k_start_address, k_chunk_tiles, k_tile_bytes);
+                     }
+                 }
+@@ -1390,6 +1399,7 @@ void kernel_main() {
+                         CircularBuffer cb_v(cb_v_in);
+                         cb_v.reserve_back(v_cb_entry_tiles);
+                         if (v_chain.should_receive(nv)) {
++                            T748_SCOPE(V_RECV);
+                             v_chain.receive(noc);
+                         }
+                         cb_v.push_back(v_cb_entry_tiles);
+@@ -1436,6 +1446,7 @@ void kernel_main() {
+                                 q_barrier_threshold);
+                         }
+                     };
++                    T748_SCOPE(Q_READ);
+                     read_q_from_source<has_joint_q, joint_tensor_args_offset>(
+                         is_joint_q, joint_q_addr, q_generator, joint_q_input_tile_logical, read_q);
+                     q_pushed = true;
+@@ -1488,11 +1499,13 @@ void kernel_main() {
+                     bool received_v_from_chain = false;
+                     if constexpr (!has_sliding_window) {
+                         if (v_chain.should_receive(nv)) {
++                            T748_SCOPE(V_RECV);
+                             v_chain.receive(noc);
+                             received_v_from_chain = true;
+                         }
+                     }
+                     if (!received_v_from_chain) {
++                        T748_SCOPE(V_DRAM);
+                         const auto fetch_v = [&](const auto& v_gen) {
+                             fetch_block(
+                                 v_gen,
+@@ -1520,6 +1533,7 @@ void kernel_main() {
+                     // popping the buffer while the mcast is still reading from it.
+                     if constexpr (!has_sliding_window) {
+                         if (v_chain.should_forward(nv, q_iter_local)) {
++                            T748_SCOPE(V_FWD);
+                             v_chain.forward(noc, cb_v_start_address);
+                         }
+                     }
+diff --git a/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/ring_joint_writer.cpp b/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/ring_joint_writer.cpp
+index 9fc30bcef9c..1ba7834fade 100644
+--- a/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/ring_joint_writer.cpp
++++ b/ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/ring_joint_writer.cpp
+@@ -2,6 +2,7 @@
+ //
+ // SPDX-License-Identifier: Apache-2.0
+ 
++#define T748_SDPA 1  // t748: profiling only (api/debug/t748_prof.hpp)
+ #include <type_traits>
+ 
+ #include "api/dataflow/dataflow_api.h"
+@@ -478,7 +479,11 @@ inline uint32_t get_end_seq_tile(const QChunkInfo& qi, uint32_t ring_id, uint32_
+     }
+ }
+ 
++#if (T748_LEVEL > 0) && defined(PROFILE_KERNEL) && !defined(PROFILE_STREAMING) && !defined(T748_ON)
++#error "t748: circular_buffer.h was included before T748_SDPA was defined"
++#endif
+ void kernel_main() {
++    T748_INIT(0);
+     constexpr uint32_t B = get_compile_time_arg_val(0);
+     constexpr uint32_t NH = get_compile_time_arg_val(1);
+     constexpr uint32_t DHt = get_compile_time_arg_val(2);
