@@ -41,9 +41,9 @@ class TtVisionBlock(LightweightModule):
             fc2_config=FC2_MATMUL,
         )
 
-    def forward(self, x, cu_window_seqlens):
+    def forward(self, x, layout):
         """``x`` is the residual stream, block-sharded; so is the output."""
-        attn = self.self_attn(self.layer_norm1(x), cu_window_seqlens)
+        attn = self.self_attn(self.layer_norm1(x), layout)
         x = ttnn.add(x, attn, memory_config=x.memory_config())
         ttnn.deallocate(attn)
 

@@ -25,4 +25,4 @@ def test_vision_projector(device):
     tt_model = TtProjector(device, vision_config(), projector_state_dict())
     out = tt_model(to_device(x, device))
 
-    assert_pcc(expected, to_host(out, expected.shape[0]))
+    assert_pcc(expected, to_host(out, merge=4))

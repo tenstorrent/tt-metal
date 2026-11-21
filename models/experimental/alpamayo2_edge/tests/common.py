@@ -24,8 +24,9 @@ import ttnn
 from models.common.utility_functions import comp_pcc
 from models.experimental.alpamayo2_edge.reference.preprocessing import CAMERA_FRAME_COUNTS, preprocess_frames
 from models.experimental.alpamayo2_edge.reference.vision import VisionConfig, VisionTower, cu_seqlens_from_grid
-from models.experimental.alpamayo2_edge.tt.model_config import residual_memory_config
-from models.experimental.alpamayo2_edge.tt.vision.model import FrameGroup, cu_window_seqlens, plan_groups
+from models.experimental.alpamayo2_edge.tt.model_config import GROUP_SEQ_LEN, residual_memory_config
+from models.experimental.alpamayo2_edge.tt.vision.frames import pad_frames, unpad_frames
+from models.experimental.alpamayo2_edge.tt.vision.model import FrameGroup, frame_layout, plan_groups
 from models.experimental.alpamayo2_edge.weights import (
     PROJECTOR_PREFIX,
     VISION_PREFIX,
@@ -88,7 +89,7 @@ def reference_visual_output() -> torch.Tensor:
 
 @lru_cache
 def largest_group() -> FrameGroup:
-    return max(plan_groups(observation()[1]), key=lambda g: g.num_patches)
+    return max(plan_groups(observation()[1]), key=lambda g: g.row_end - g.row_start)
 
 
 def group_rows(x: torch.Tensor) -> torch.Tensor:
@@ -107,11 +108,12 @@ def reference_cu_seqlens() -> torch.Tensor:
 
 
 def to_device(x: torch.Tensor, device) -> ttnn.Tensor:
-    """``[n, d]`` -> ``[1, 1, S, d]`` bf16 tiles, zero-padded to the largest group's sequence length."""
-    rows = largest_group().seq_len
-    x = torch.nn.functional.pad(x, (0, 0, 0, rows - x.shape[0]))
+    """The largest group's packed ``[n, d]`` -> ``[1, 1, S, d]`` bf16 tiles, laid out as the tower runs it:
+    each frame padded to whole tiles, then the group padded to its sequence length."""
+    x = pad_frames(x, group_grid())
+    x = torch.nn.functional.pad(x, (0, 0, 0, GROUP_SEQ_LEN - x.shape[0]))
     return ttnn.from_torch(
-        x.reshape(1, 1, rows, -1),
+        x.reshape(1, 1, GROUP_SEQ_LEN, -1),
         dtype=ttnn.bfloat16,
         layout=ttnn.TILE_LAYOUT,
         device=device,
@@ -125,18 +127,18 @@ def to_residual(x: torch.Tensor, device) -> ttnn.Tensor:
     return ttnn.to_memory_config(tt, residual_memory_config(tt.shape[-2], tt.shape[-1]))
 
 
-def window_bounds(device) -> ttnn.Tensor:
-    return ttnn.from_torch(
-        cu_window_seqlens(group_grid(), largest_group().seq_len),
-        dtype=ttnn.int32,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        device=device,
-    )
+def group_layout(device):
+    """The largest group's ``FrameLayout``."""
+    return frame_layout(device, vision_config(), group_grid(), GROUP_SEQ_LEN, {})
 
 
-def to_host(x: ttnn.Tensor, rows: int) -> torch.Tensor:
-    """First ``rows`` rows of a ``[1, 1, S, d]`` device tensor, as float32 ``[rows, d]``."""
-    return ttnn.to_torch(x).reshape(-1, x.shape[-1])[:rows].float()
+def to_host(x: ttnn.Tensor, grid_thw: torch.Tensor | None = None, merge: int = 1) -> torch.Tensor:
+    """A ``[1, 1, S, d]`` device tensor back to packed float32 ``[n, d]``, frame padding dropped.
+
+    ``merge`` is the number of patches per row: 4 for the projector's tokens.
+    """
+    host = ttnn.to_torch(x).reshape(-1, x.shape[-1]).float()
+    return unpad_frames(host, group_grid() if grid_thw is None else grid_thw, merge)
 
 
 def assert_pcc(expected: torch.Tensor, actual: torch.Tensor, pcc: float = 0.99):
@@ -146,5 +148,5 @@ def assert_pcc(expected: torch.Tensor, actual: torch.Tensor, pcc: float = 0.99):
 
 
 def tokens_to_host(outputs: list[ttnn.Tensor], groups) -> torch.Tensor:
-    """The tower's per-group token tensors, padding dropped, concatenated in frame order."""
-    return torch.cat([to_host(out, group.num_tokens) for out, group in zip(outputs, groups)])
+    """The tower's per-group token tensors, frame padding dropped, concatenated in frame order."""
+    return torch.cat([to_host(out, group.grid_thw, merge=4) for out, group in zip(outputs, groups)])

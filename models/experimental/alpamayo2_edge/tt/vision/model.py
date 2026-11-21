@@ -6,10 +6,11 @@
 
 Attention never crosses a frame, so every frame passes through the tower on its own.
 Frames run in groups of consecutive frames, each group as one packed sequence whose
-activations stay in L1 from the patch embedding to the projector. Within a group,
-``cu_window_seqlens`` keeps attention inside each frame; the group is padded at the
-end to ``GROUP_SEQ_LEN``, and the padding forms its own window so it never mixes with
-real patches. A group's tokens come out in frame order, followed by its padding.
+activations stay in L1 from the patch embedding to the projector. Each frame is
+padded to whole tiles, so frames start on tile rows and a run of equally sized frames
+reshapes into a batch for dense attention; the group is padded at the end to
+``GROUP_SEQ_LEN``. Padded rows never reach a real row: attention masks the padded
+keys, and every other op is row-wise.
 """
 
 from dataclasses import dataclass
@@ -19,9 +20,14 @@ import torch.nn.functional as F
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.experimental.alpamayo2_edge.reference.vision import cu_seqlens_from_grid
-from models.experimental.alpamayo2_edge.tt.model_config import GROUP_MAX_PATCHES, padded_seq_len
+from models.experimental.alpamayo2_edge.tt.model_config import (
+    ATTENTION_SEGMENT_MAX_ROWS,
+    GROUP_MAX_PATCHES,
+    padded_seq_len,
+    round_up_to_tile,
+)
 from models.experimental.alpamayo2_edge.tt.vision.encoder import TtVisionEncoder
+from models.experimental.alpamayo2_edge.tt.vision.frames import frame_patches, pad_frames
 from models.experimental.alpamayo2_edge.tt.vision.patch_embed import TtPatchEmbed
 from models.experimental.alpamayo2_edge.tt.vision.projector import TtProjector
 
@@ -35,41 +41,98 @@ class FrameGroup:
     row_start: int
     row_end: int
 
-    @property
-    def num_patches(self) -> int:
-        return self.row_end - self.row_start
 
-    @property
-    def seq_len(self) -> int:
-        return padded_seq_len(self.num_patches)
-
-
-def plan_groups(grid_thw: torch.Tensor, max_patches: int = GROUP_MAX_PATCHES) -> list[FrameGroup]:
-    """Split the frames, in order, into groups of at most ``max_patches`` patches."""
-    lengths = (grid_thw.prod(-1)).tolist()
-    assert max(lengths) <= max_patches, f"a frame has {max(lengths)} patches, more than a group holds"
-    groups, frame_start, row_start, rows = [], 0, 0, 0
-    for frame, length in enumerate(lengths):
-        if rows + length > max_patches:
-            groups.append(FrameGroup(frame_start, frame, row_start, row_start + rows))
-            frame_start, row_start, rows = frame, row_start + rows, 0
-        rows += length
-    groups.append(FrameGroup(frame_start, len(lengths), row_start, row_start + rows))
+def plan_groups(grid_thw: torch.Tensor, max_rows: int = GROUP_MAX_PATCHES) -> list[FrameGroup]:
+    """Split the frames, in order, into groups of at most ``max_rows`` tile-padded rows."""
+    patches = frame_patches(grid_thw)
+    assert round_up_to_tile(max(patches)) <= max_rows, "a frame is larger than a group"
+    groups, frame_start, row_start, real, padded = [], 0, 0, 0, 0
+    for frame, n in enumerate(patches):
+        if padded + round_up_to_tile(n) > max_rows:
+            groups.append(FrameGroup(frame_start, frame, row_start, row_start + real))
+            frame_start, row_start, real, padded = frame, row_start + real, 0, 0
+        real += n
+        padded += round_up_to_tile(n)
+    groups.append(FrameGroup(frame_start, len(patches), row_start, row_start + real))
     return groups
 
 
-def cu_window_seqlens(grid_thw: torch.Tensor, seq_len: int) -> torch.Tensor:
-    """One window per frame, plus the padded tail up to ``seq_len``."""
-    cu = cu_seqlens_from_grid(grid_thw)
-    return torch.cat([cu, torch.tensor([seq_len], dtype=cu.dtype)])
+@dataclass
+class AttentionSegment:
+    """``num_frames`` consecutive frames of ``frame_rows`` padded rows each, starting at ``row_start``.
+
+    ``mask`` is the additive key mask for one frame, ``[num_heads, 1, frame_rows, frame_rows]``.
+    """
+
+    row_start: int
+    num_frames: int
+    frame_rows: int
+    mask: ttnn.Tensor
+
+    @property
+    def rows(self) -> int:
+        return self.num_frames * self.frame_rows
+
+
+@dataclass
+class FrameLayout:
+    """Where a group's frames sit in its packed rows, for attention.
+
+    ``tail`` is zero attention output for the rows past the last frame, or None.
+    """
+
+    segments: list[AttentionSegment]
+    tail: ttnn.Tensor | None
+
+
+def key_mask(device, num_heads: int, frame_rows: int, patches: int) -> ttnn.Tensor:
+    """``-inf`` on a frame's padded keys, for each of ``num_heads`` batches; SDPA reads its mask from DRAM."""
+    mask = torch.zeros(num_heads, 1, frame_rows, frame_rows)
+    mask[..., patches:] = float("-inf")
+    return ttnn.from_torch(
+        mask, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+
+
+def frame_layout(device, config, grid_thw: torch.Tensor, seq_len: int, masks: dict) -> FrameLayout:
+    """Runs of equally sized frames, each split into segments of at most ``ATTENTION_SEGMENT_MAX_ROWS``.
+
+    ``masks`` caches one key mask per frame size across groups.
+    """
+    segments, row = [], 0
+    for patches in frame_patches(grid_thw):
+        frame_rows = round_up_to_tile(patches)
+        last = segments[-1] if segments else None
+        if (
+            last
+            and last.frame_rows == frame_rows
+            and last.row_start + last.rows == row
+            and last.rows + frame_rows <= ATTENTION_SEGMENT_MAX_ROWS
+        ):
+            last.num_frames += 1
+        else:
+            if (frame_rows, patches) not in masks:
+                masks[(frame_rows, patches)] = key_mask(device, config.num_attention_heads, frame_rows, patches)
+            segments.append(AttentionSegment(row, 1, frame_rows, masks[(frame_rows, patches)]))
+        row += frame_rows
+    tail = None
+    if seq_len > row:
+        tail = ttnn.from_torch(
+            torch.zeros(1, config.num_attention_heads, seq_len - row, round_up_to_tile(config.head_dim)),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+    return FrameLayout(segments, tail)
 
 
 @dataclass
 class GroupInputs:
     patches: ttnn.Tensor
     position_embeddings: ttnn.Tensor
-    cu_window_seqlens: ttnn.Tensor
-    num_tokens: int
+    layout: FrameLayout
+    grid_thw: torch.Tensor
 
 
 class TtVisionTower(LightweightModule):
@@ -80,6 +143,7 @@ class TtVisionTower(LightweightModule):
         self.patch_embed = TtPatchEmbed(device, config, visual_state_dict)
         self.encoder = TtVisionEncoder(device, config, visual_state_dict)
         self.projector = TtProjector(device, config, projector_state_dict)
+        self._masks = {}
 
     def prepare_inputs(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> list[GroupInputs]:
         """Group, pad and upload packed patches ``[n, patch_dim]`` and their frame layout."""
@@ -89,9 +153,9 @@ class TtVisionTower(LightweightModule):
         ]
 
     def prepare_group(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> GroupInputs:
-        num_patches = pixel_values.shape[0]
-        seq_len = padded_seq_len(num_patches)
-        patches = F.pad(pixel_values, (0, 0, 0, seq_len - num_patches)).reshape(1, 1, seq_len, -1)
+        seq_len = padded_seq_len(sum(round_up_to_tile(n) for n in frame_patches(grid_thw)))
+        patches = pad_frames(pixel_values, grid_thw)
+        patches = F.pad(patches, (0, 0, 0, seq_len - patches.shape[0])).reshape(1, 1, seq_len, -1)
         return GroupInputs(
             patches=ttnn.from_torch(
                 patches,
@@ -101,22 +165,17 @@ class TtVisionTower(LightweightModule):
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             ),
             position_embeddings=self.patch_embed.position_embeddings(grid_thw, seq_len),
-            cu_window_seqlens=ttnn.from_torch(
-                cu_window_seqlens(grid_thw, seq_len),
-                dtype=ttnn.int32,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-                device=self.device,
-            ),
-            num_tokens=num_patches // self.config.spatial_merge_size**2,
+            layout=frame_layout(self.device, self.config, grid_thw, seq_len, self._masks),
+            grid_thw=grid_thw,
         )
 
     def forward_group(self, inputs: GroupInputs):
-        """Image tokens ``[1, 1, S / 4, text_hidden]`` in DRAM; rows past ``inputs.num_tokens`` are padding.
+        """Image tokens ``[1, 1, S / 4, text_hidden]`` in DRAM, frame by frame with each frame's padding.
 
         The tokens outlive the group, so they leave L1 for the next group's activations.
         """
         x = self.patch_embed(inputs.patches, inputs.position_embeddings)
-        x = self.encoder(x, inputs.cu_window_seqlens)
+        x = self.encoder(x, inputs.layout)
         tokens = self.projector(x)
         ttnn.deallocate(x)
         out = ttnn.to_memory_config(tokens, ttnn.DRAM_MEMORY_CONFIG)
@@ -124,5 +183,5 @@ class TtVisionTower(LightweightModule):
         return out
 
     def forward(self, groups: list[GroupInputs]) -> list[ttnn.Tensor]:
-        """One token tensor per group, in frame order."""
+        """One token tensor per group, in frame order; ``unpad_frames(..., merge=4)`` drops the padding."""
         return [self.forward_group(inputs) for inputs in groups]

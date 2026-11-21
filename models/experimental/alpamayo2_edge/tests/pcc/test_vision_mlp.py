@@ -35,4 +35,4 @@ def test_vision_mlp(device):
     )
     out = tt_model(to_residual(x, device))
 
-    assert_pcc(expected, to_host(out, x.shape[0]))
+    assert_pcc(expected, to_host(out))

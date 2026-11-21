@@ -19,13 +19,13 @@ class TtVisionEncoder(LightweightModule):
         ]
         self.post_layernorm = TtLayerNorm(device, state_dict, "post_layernorm.", config.layer_norm_eps)
 
-    def forward(self, x, cu_window_seqlens):
+    def forward(self, x, layout):
         """``x`` ``[1, 1, S, hidden]`` interleaved; it is consumed. The output is interleaved too."""
         sharded = ttnn.interleaved_to_sharded(x, residual_memory_config(x.shape[-2], x.shape[-1]))
         ttnn.deallocate(x)
         x = sharded
         for layer in self.layers:
-            out = layer(x, cu_window_seqlens)
+            out = layer(x, layout)
             ttnn.deallocate(x)
             x = out
         out = self.post_layernorm(x)

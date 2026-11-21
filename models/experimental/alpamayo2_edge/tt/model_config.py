@@ -20,10 +20,12 @@ RESIDUAL_GRID = ttnn.CoreGrid(x=11, y=9)
 # Fast GELU, fused into the matmul, for both the encoder MLP (tanh GELU in the reference) and the
 # projector (erf GELU).
 ACTIVATION = ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU, 1.0)
-# Measured on a group's real frame windows; larger chunks no longer fit their circular
-# buffers next to the group's activations in L1.
-SDPA_Q_CHUNK = 64
-SDPA_K_CHUNK = 256
+# Dense attention over a batch of equally sized frames, (q_chunk, k_chunk) per padded frame
+# length, measured on the camera frames with their padded keys masked.
+SDPA_CHUNKS = {384: (128, 128), 736: (128, 128)}
+# Frames per dense attention call are capped at this many rows, so the call's slices of
+# Q, K and V fit in L1 next to the group's heads.
+ATTENTION_SEGMENT_MAX_ROWS = 2048
 
 
 def padded_seq_len(num_patches: int) -> int:
@@ -65,11 +67,12 @@ def sdpa_compute_config(device):
     )
 
 
-def sdpa_program_config(device):
+def sdpa_program_config(device, frame_rows: int):
+    q_chunk, k_chunk = SDPA_CHUNKS.get(frame_rows, (128, 128))
     return ttnn.SDPAProgramConfig(
         compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
-        q_chunk_size=SDPA_Q_CHUNK,
-        k_chunk_size=SDPA_K_CHUNK,
+        q_chunk_size=q_chunk,
+        k_chunk_size=k_chunk,
         exp_approx_mode=False,
     )
 

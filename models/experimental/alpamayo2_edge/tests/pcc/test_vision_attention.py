@@ -14,7 +14,7 @@ from models.experimental.alpamayo2_edge.tests.common import (
     to_host,
     vision_config,
     visual_state_dict,
-    window_bounds,
+    group_layout,
 )
 from models.experimental.alpamayo2_edge.tt.vision.attention import TtVisionAttention
 
@@ -26,6 +26,6 @@ def test_vision_attention(device):
     expected = layer.self_attn(x, reference_cu_seqlens())
 
     tt_model = TtVisionAttention(device, vision_config(), visual_state_dict(), "encoder.layers.0.self_attn.")
-    out = tt_model(to_residual(x, device), window_bounds(device))
+    out = tt_model(to_residual(x, device), group_layout(device))
 
-    assert_pcc(expected, to_host(out, x.shape[0]))
+    assert_pcc(expected, to_host(out))

@@ -13,7 +13,7 @@ from models.experimental.alpamayo2_edge.tests.common import (
     to_host,
     vision_config,
     visual_state_dict,
-    window_bounds,
+    group_layout,
 )
 from models.experimental.alpamayo2_edge.tt.vision.encoder import TtVisionEncoder
 
@@ -25,6 +25,6 @@ def test_vision_encoder(device):
     expected = group_rows(reference_visual_output())
 
     tt_model = TtVisionEncoder(device, vision_config(), visual_state_dict())
-    out = tt_model(to_device(x, device), window_bounds(device))
+    out = tt_model(to_device(x, device), group_layout(device))
 
-    assert_pcc(expected, to_host(out, x.shape[0]))
+    assert_pcc(expected, to_host(out))

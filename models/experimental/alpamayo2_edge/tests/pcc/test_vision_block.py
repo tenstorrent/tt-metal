@@ -14,7 +14,7 @@ from models.experimental.alpamayo2_edge.tests.common import (
     to_host,
     vision_config,
     visual_state_dict,
-    window_bounds,
+    group_layout,
 )
 from models.experimental.alpamayo2_edge.tt.vision.block import TtVisionBlock
 
@@ -25,6 +25,6 @@ def test_vision_block(device):
     expected = reference_tower().visual.encoder.layers[0](x, reference_cu_seqlens())
 
     tt_model = TtVisionBlock(device, vision_config(), visual_state_dict(), "encoder.layers.0.")
-    out = tt_model(to_residual(x, device), window_bounds(device))
+    out = tt_model(to_residual(x, device), group_layout(device))
 
-    assert_pcc(expected, to_host(out, x.shape[0]))
+    assert_pcc(expected, to_host(out))

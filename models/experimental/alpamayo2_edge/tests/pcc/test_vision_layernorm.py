@@ -25,4 +25,4 @@ def test_vision_layernorm(device):
     tt_model = TtLayerNorm(device, visual_state_dict(), "encoder.layers.0.layer_norm1.", vision_config().layer_norm_eps)
     out = tt_model(to_residual(x, device))
 
-    assert_pcc(expected, to_host(out, x.shape[0]))
+    assert_pcc(expected, to_host(out))
