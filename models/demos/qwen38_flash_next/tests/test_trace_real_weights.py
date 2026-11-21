@@ -41,6 +41,9 @@ N_LAYERS = int(os.environ.get("QWEN38_N_LAYERS", "48"))
 DECODE_STEPS = int(os.environ.get("QWEN38_TRACE_DECODE_STEPS", "16"))
 SPLIT_ISLS = [int(n) for n in os.environ.get("QWEN38_TRACE_SPLIT_ISLS", "4096,8192,32768").split(",")]
 SPLIT_SLOT = 13  # chip (3, 1)
+OTHER_SLOT = 6  # chip (1, 2): test_traced_split_replays_another_prompt replays here what SPLIT_SLOT captured
+OTHER_ISL = int(os.environ.get("QWEN38_TRACE_OTHER_ISL", "4059"))  # same step keys as 4096, another prompt end
+OTHER_OFFSET = 1009  # tokens into the shared text where the other prompt starts (another text than the first)
 
 
 def _model(mesh_device, longest):
@@ -181,7 +184,7 @@ def test_traced_split_real_weights(mesh_device):
         tokens = _text_tokens(n + DECODE_STEPS)
         prompt, follow = tokens[:n], {SPLIT_SLOT: tokens[n:]}
         plans = model._row_split_plan(n)
-        keys = [(p.start, p.chunk, i == 0, i == len(plans) - 1) for i, p in enumerate(plans)]  # RowSplitStep.key
+        keys = _split_trace_keys(model, plans)
 
         def set_tracing(on):
             model.trace_split = on
@@ -195,6 +198,70 @@ def test_traced_split_real_weights(mesh_device):
             len(keys),
             decode_trace,
         )
-        _check_runs(f"row split ISL {n}, {N_LAYERS} layers", runs, len(keys), model.split_trace, keys)
+        # One replay per step: the middle steps of one QSA width share a trace (RowSplitStep.key).
+        _check_runs(f"row split ISL {n}, {N_LAYERS} layers", runs, len(plans), model.split_trace, keys)
     model.split_trace.release()
     decode_trace.release()
+
+
+def _split_trace_keys(model, plans):
+    """The distinct trace keys of a row-split plan, in step order (RowSplitStep.key: chunk, first, last, QSA shape)."""
+    last = len(plans) - 1
+    keys = [(p.chunk, i == 0, i == last, model._split_variant(p)) for i, p in enumerate(plans)]
+    return list(dict.fromkeys(keys))
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(8 * 3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
+@pytest.mark.skipif(os.environ.get("QWEN38_REAL_WEIGHTS") != "1", reason="opt-in: QWEN38_REAL_WEIGHTS=1 (~360 GB)")
+def test_traced_split_replays_another_prompt(mesh_device):
+    """The traces captured by one prompt replay a DIFFERENT prompt correctly: another text, another length with the
+    same step keys (another last row and last valid token), in another slot (another column), with decode of the
+    first user between the two prompts. Reference: the second prompt eager, in its slot, with eager decode."""
+    n = max(SPLIT_ISLS[0], OTHER_ISL)
+    model = _model(mesh_device, n)
+    decode_trace = _startup(model)
+    text = _text_tokens(OTHER_OFFSET + OTHER_ISL + DECODE_STEPS + n + DECODE_STEPS)
+    first, first_follow = text[: SPLIT_ISLS[0]], text[SPLIT_ISLS[0] : SPLIT_ISLS[0] + DECODE_STEPS]
+    other = text[OTHER_OFFSET : OTHER_OFFSET + OTHER_ISL]
+    other_follow = {OTHER_SLOT: text[OTHER_OFFSET + OTHER_ISL : OTHER_OFFSET + OTHER_ISL + DECODE_STEPS]}
+    plans = model._row_split_plan(OTHER_ISL)
+    keys = _split_trace_keys(model, plans)
+    assert keys == _split_trace_keys(model, model._row_split_plan(len(first))), "the two prompts must share step keys"
+    assert not torch.equal(first[: len(other)], other), "the two prompts must differ"
+    tracer = model._split_tracer()
+    tracer.max_traces = max(tracer.max_traces, len(keys))
+
+    model.trace_split = False  # reference: the other prompt eagerly, in its own slot
+    ref = {"last": {OTHER_SLOT: model.prefill_slot_split(OTHER_SLOT, other)}}
+    ref["decode"] = _decode(model, other_follow, model.decode_slots)
+    model.slots.free(OTHER_SLOT)
+
+    model.trace_split = True
+    model.prefill_slot_split(SPLIT_SLOT, first)  # eager (warm), then captures its keys
+    captured = tracer.events()
+    assert all(k in tracer.traces for k in keys), f"captured {list(tracer.traces)}, the plan needs {keys}"
+    _decode(model, {SPLIT_SLOT: first_follow}, decode_trace.decode)  # decode between the two prompts
+    model.slots.free(SPLIT_SLOT)
+
+    t0 = time.perf_counter()
+    run = {"last": {OTHER_SLOT: model.prefill_slot_split(OTHER_SLOT, other)}}
+    seconds = time.perf_counter() - t0
+    run["decode"] = _decode(model, other_follow, decode_trace.decode)
+    events = tracer.events()
+    replays = events["replays"] - captured["replays"]
+    failures = events["failures"] - captured["failures"]
+    _, worst = _compare(run, ref)
+    print(
+        f"\nanother prompt ({OTHER_ISL} tokens, slot {OTHER_SLOT}) on the traces of a {len(first)}-token prompt "
+        f"(slot {SPLIT_SLOT}), {N_LAYERS} layers: {len(plans)} steps, {len(keys)} keys, {replays} replays, "
+        f"{failures} failed captures, traced prefill {seconds:.2f} s\n  traced vs eager: {_fmt(worst)}"
+    )
+    model.slots.free(OTHER_SLOT)
+    tracer.release()
+    decode_trace.release()
+    assert replays == len(plans) and failures == 0, f"{replays} of {len(plans)} steps replayed, {failures} failures"
+    last, same, median, top1 = worst
+    assert last >= PCC and same and median >= PCC, f"traced vs eager below the bar: {_fmt(worst)}"

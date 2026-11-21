@@ -62,6 +62,7 @@ def _model(prefill_chunk, max_seq_len, budget=2048):
     # The row split (prefill_slot_split) with the model's 2048 tokens per row and step and its QSA budget.
     m.split_fits = lambda n: row_split_fits(n, ROWS, PREFILL_CHUNK_TOKENS, max_seq_len, dense_limit=budget)
     m._row_split_plan = lambda n: plan_row_split(n, ROWS, PREFILL_CHUNK_TOKENS, dense_limit=budget)
+    m._split_variant = lambda plan: Qwen38FlashNextModel._split_variant(m, plan)
     m._split_step_keys = lambda steps: Qwen38FlashNextModel._split_step_keys(m, steps)
     m.serving_split_keys = lambda: Qwen38FlashNextModel.serving_split_keys(m)
     return m

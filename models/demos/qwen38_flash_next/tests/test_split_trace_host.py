@@ -157,28 +157,29 @@ def test_at_most_max_traces_least_recent_released(env):
     assert not tracer.traces and not calls.live and tracer.events()["releases"] == 1
 
 
-def test_full_trace_region_falls_back_to_eager(env):
+def test_full_trace_region_keeps_what_fits(env):
+    """A full trace region: the traces that fit stay live and replay; the key that did not fit stays eager (no
+    recapture, no failure on every prompt) until the kind's traces are released, which may free room."""
     model, calls = env
     calls.region = 2  # room for two traces
     tracer = SplitStepTrace(model, max_traces=8)
     n = 3 * ROWS * CHUNK  # 3 keys
     keys = [s.key for s in model.steps(n)]
-    model.run(n, tracer)  # the third capture fails: no exception, this kind's traces released
-    assert tracer.events()["failures"] == 1 and tracer.events()["releases"] == 1
-    assert not tracer.traces and not calls.live and not tracer.unfit, "failed with traces live: may fit later"
+    model.run(n, tracer)  # the third capture fails: no exception, the first two stay live
+    assert tracer.events()["failures"] == 1 and tracer.events()["releases"] == 0
+    assert list(tracer.traces) == keys[:2] and len(calls.live) == 2 and tracer.unfit == {keys[2]}
 
     model.runs.clear()
-    model.run(n, tracer)  # eager again (nothing traced), captures the first two, the third fails again
-    assert [k for k, capturing in model.runs if not capturing] == keys
-    assert tracer.events()["failures"] == 2
+    model.run(n, tracer)  # the first two replay, the third runs eagerly and is not captured again
+    assert model.runs == [(keys[2], False)], "only the unfit key runs, eagerly, and is not captured again"
+    assert tracer.events()["replays"] == 2 and tracer.events()["failures"] == 1
 
-    calls.region = 0  # nothing fits: the first capture fails with no trace live -> that key is never tried again
+    calls.region = 3  # room again after a release (e.g. before a new program variant)
     tracer.release()
-    model.run(n, tracer)
-    assert keys[0] in tracer.unfit
+    assert not tracer.unfit
     model.runs.clear()
-    model.run(n, tracer)
-    assert (keys[0], True) not in model.runs, "an unfit key is not captured again"
+    model.run(n, tracer)  # all eager, then all three captured
+    assert len(tracer.traces) == 3 and tracer.events()["failures"] == 1
 
 
 def test_trace_caps_come_from_the_env(monkeypatch):
@@ -217,3 +218,13 @@ def test_capture_stats_per_key(env):
     tracer.capture_stats.clear()
     model.run(n, tracer)
     assert not tracer.capture_stats, "a failed capture is not recorded"
+
+
+def test_row_split_trace_is_on_by_default(monkeypatch):
+    """The row-split steps are traced unless TT_QWEN38_TRACE_SPLIT=0."""
+    from models.demos.qwen38_flash_next.tt.split_trace import trace_split_enabled
+
+    monkeypatch.delenv("TT_QWEN38_TRACE_SPLIT", raising=False)
+    assert trace_split_enabled()
+    monkeypatch.setenv("TT_QWEN38_TRACE_SPLIT", "0")
+    assert not trace_split_enabled()

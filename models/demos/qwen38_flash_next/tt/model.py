@@ -329,7 +329,7 @@ class Qwen38FlashNextModel:
                 f"Prefix cache: {prefix_snapshots} state snapshots per user, estimated "
                 f"{prefix_snapshots * per_entry / 2**20:.0f} MiB of DRAM per chip{measured}; {dram_line(self.mesh)}"
             )
-        # Traced row-split steps of prefill_slot_split (tt/split_trace.py): TT_QWEN38_TRACE_SPLIT=1, or set this.
+        # Traced row-split steps of prefill_slot_split (tt/split_trace.py): on unless TT_QWEN38_TRACE_SPLIT=0.
         self.trace_split = trace_split_enabled()
         self.split_trace = None  # SplitStepTrace, built on the first traced split
 
@@ -914,12 +914,25 @@ class Qwen38FlashNextModel:
             self.split_trace = SplitStepTrace(self)
         return self.split_trace
 
+    def _split_variant(self, plan):
+        """The QSA shape of a row-split step (SlotQSAIndexer.split_shape; None without attention layers): with its
+        chunk and first / last it selects the step's ops, its warm key and its trace key (RowSplitStep.key)."""
+        indexer = self._indexer()
+        return indexer.split_shape(plan) if indexer is not None else None
+
     def _split_steps(self, tokens, steps, capturing=False):
         n = tokens.numel()
         last = len(steps) - 1
         return [
             RowSplitStep(
-                self._row_split, plan, n, is_first=i == 0, is_last=i == last, tokens=tokens, capturing=capturing
+                self._row_split,
+                plan,
+                n,
+                is_first=i == 0,
+                is_last=i == last,
+                tokens=tokens,
+                capturing=capturing,
+                variant=self._split_variant(plan),
             )
             for i, plan in enumerate(steps)
         ]
@@ -945,12 +958,10 @@ class Qwen38FlashNextModel:
 
     def _split_step_keys(self, steps):
         """[(warm key, step index)] of the steps of a row-split plan (_split_programs)."""
-        indexer = self._indexer()
-        out = []
-        for i, plan in enumerate(steps):
-            qsa = indexer.split_shape(plan) if indexer is not None else None
-            out.append((("split", plan.chunk, i == 0, i == len(steps) - 1, qsa), i))
-        return out
+        return [
+            (("split", plan.chunk, i == 0, i == len(steps) - 1, self._split_variant(plan)), i)
+            for i, plan in enumerate(steps)
+        ]
 
     def serving_split_keys(self):
         """The warm keys of every prefill_slot_split serving can make -> {key: (prompt length, step index)}, one prompt
@@ -1339,8 +1350,9 @@ class Qwen38FlashNextModel:
         prefill buckets before any decode trace, GH #49083), and the traces are never released while serving, so every
         variant runs before the first capture (warm_up_prefill, SlotDecodeTrace.capture_all); a variant they miss fails
         here, before it runs. The keys must cover every Python branch that picks different ops or shapes;
-        _check_no_new_programs reports one that does not. Only checks: the caller marks the keys warm (_mark_warm) once its ops have run, so a call
-        that fails part way leaves them unwarmed and a retry (of the warm-up too) runs them again. -> the keys."""
+        _check_no_new_programs reports one that does not. Only checks: the caller marks the keys warm (_mark_warm) once
+        its ops have run, so a call that fails part way leaves them unwarmed and a retry (of the warm-up too) runs them
+        again. -> the keys."""
         shapes = set(shapes)
         new = shapes - self._warm_shapes
         if new and self._traces_exist():
@@ -1503,7 +1515,13 @@ class Qwen38FlashNextModel:
                     if not layer.is_linear:
                         layer.attention.indexer._pos = plan.start
                 step = RowSplitStep(
-                    self._row_split, plan, n, is_first=j == 0, is_last=j == len(steps) - 1, tokens=tokens
+                    self._row_split,
+                    plan,
+                    n,
+                    is_first=j == 0,
+                    is_last=j == len(steps) - 1,
+                    tokens=tokens,
+                    variant=self._split_variant(plan),
                 )
                 try:
                     h = self._prefill_split_step(step, len(layers))

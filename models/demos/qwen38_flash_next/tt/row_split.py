@@ -154,6 +154,9 @@ class RowSplitStep(StepInputs):
     is_last: bool
     tokens: torch.Tensor  # the prompt's token ids [n] (host)
     capturing: bool = False  # recorded into a trace (split_trace.py): inputs are looked up, not written
+    # What else selects the step's ops besides its chunk and first / last: the QSA indexer's shape (dense, or sparse
+    # over a power of two of block columns: SlotQSAIndexer.split_shape), set by the model (_split_variant).
+    variant: object = None
     _owned: list = field(default_factory=list)
     _inputs: dict = field(default_factory=dict)  # name -> persistent buffer written this step (not owned)
     recorded: dict = field(default_factory=dict)  # name -> (make_host, dtype, layout, placement, key): how to write it
@@ -164,9 +167,12 @@ class RowSplitStep(StepInputs):
 
     @property
     def key(self):
-        """What selects the step's ops (and its trace): the plan and whether it starts / ends the prompt. Where the
-        prompt ends inside the last step is device data (token_mask, last_row_onehot, window_select)."""
-        return (self.plan.start, self.plan.chunk, self.is_first, self.is_last)
+        """What selects the step's ops (and its trace): tokens per row, whether it starts / ends the prompt, and its
+        variant (the QSA shape). Not where it starts: the KV rows and indexer blocks are written at device positions
+        (start_positions, block_start_positions) and every position-dependent table is a step input, so the middle
+        steps of one QSA width share one trace. Where the prompt ends inside the last step is device data too
+        (token_mask, last_row_onehot, window_select)."""
+        return (self.plan.chunk, self.is_first, self.is_last, self.variant)
 
     @property
     def rows(self):
@@ -240,6 +246,17 @@ class RowSplitStep(StepInputs):
         return self.input(
             "start_positions",
             lambda s: torch.full((1, 1, 1, 1), s.start, dtype=torch.int32),
+            ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            placement="replicate",
+        )
+
+    def block_start_positions(self, ratio):
+        """uint32 [1, 1, 1, 1] on every chip: the step's first QSA block (start / ratio), for the indexer's block-cache
+        write at a device position (as start_positions for the KV rows). A step input."""
+        return self.input(
+            ("block_start_positions", ratio),
+            lambda s: torch.full((1, 1, 1, 1), s.start // ratio, dtype=torch.int32),
             ttnn.uint32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             placement="replicate",

@@ -2,15 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Traced row-split prefill steps of the one-user-per-chip layout (Qwen38FlashNextModel.prefill_slot_split).
 
-Off by default: TT_QWEN38_TRACE_SPLIT=1 (or Qwen38FlashNextModel.trace_split = True) turns it on.
+The row-split steps are traced by default (TT_QWEN38_TRACE_SPLIT=0 or Qwen38FlashNextModel.trace_split = False turns it
+off). Slot-prefill passes (prefill_slots) are not traced here: that is TEN-64.2 (#58).
 
-A split step is the same ops on fixed tensors for a given key (RowSplitStep.key: start, chunk, first, last): the
-state it carries (conv halo carries, the B = 1 GDN state, the PLE carry and history, the KV / block caches and the
-running block sum) stays at one device address (row_split.py), and every host-made input (token ids, RoPE, n-gram
-embeddings, QSA index rows, masks and the one-hot picks of where the prompt ends) is written in place into a
-persistent buffer before the step runs (RowSplitStep.input). A replay therefore needs only: write the step's
-inputs into the buffers the trace reads (RowSplitStep.write_recorded), execute the trace, and apply the step's host
-side (DecoderLayer.split_host_effects: the indexer's running position, the n-gram context).
+A split step is the same ops on fixed tensors for a given key (RowSplitStep.key: chunk, first, last and the QSA
+shape, not where the step starts, so the middle steps of one QSA width share a trace): the state it carries (conv halo
+carries, the B = 1 GDN state, the PLE carry and history, the KV / block caches and the running block sum) stays at one
+device address (row_split.py), and every host-made input (token ids, RoPE, n-gram embeddings, QSA index rows, masks
+and the one-hot picks of where the prompt ends) is written in place into a persistent buffer before the step runs
+(RowSplitStep.input). A replay therefore needs only: write the step's inputs into the buffers the trace reads
+(RowSplitStep.write_recorded), execute the trace, and apply the step's host side (DecoderLayer.split_host_effects: the
+indexer's running position, the n-gram context).
 
 When a trace is captured: a prompt runs its untraced steps eagerly, which is also their warm-up (the programs compile,
 the inputs and lazily made buffers are allocated) and is the real computation, so no state needs restoring around it.
@@ -21,15 +23,17 @@ the rule that no program compiles while a trace exists: a prompt with a new key 
 (Qwen38FlashNextModel.ensure_warm), then compiles all its programs eagerly, and only then captures.
 
 Robustness: a capture that fails (the mesh's trace region is full: a TT_FATAL from end_trace_capture) does not reach
-the caller. The kind's traces are released, the rest of this prompt's captures are skipped (the prompt itself already
-ran eagerly), a warning is logged once, and serving goes on; a key whose capture fails with no trace of its kind live
-is never captured again (it cannot fit). trace_memory() reports the trace region's use (ttnn.get_memory_view);
-every capture logs its time and the trace region bytes its trace took (StepTrace.capture_stats).
+the caller. The traces that fit stay live and keep replaying; the failed key stays eager (it is not captured again
+until this kind's traces are released, which may free room), the rest of this prompt's captures are skipped (the
+prompt itself already ran eagerly), a warning is logged once, and serving goes on. So a prompt with more step keys
+than the region holds replays the ones that fit and runs the others eagerly, with no capture / release churn.
+trace_memory() reports the trace region's use (ttnn.get_memory_view); every capture logs its time and the trace region
+bytes its trace took (StepTrace.capture_stats).
 
 Bounds: at most MAX_SPLIT_TRACES live traces (env QWEN38_MAX_SPLIT_TRACES; least recently used released first), and
 after the captures the persistent step inputs not read by a live trace are freed (RowSplitMesh.retain_inputs), so the
-inputs' DRAM follows the kept traces' chunk sizes instead of every chunk size ever seen. The traces share the mesh's trace region with the decode
-traces (slot_trace.TRACE_REGION_SIZE).
+inputs' DRAM follows the kept traces' chunk sizes instead of every chunk size ever seen. The traces share the mesh's
+trace region with the decode traces (slot_trace.TRACE_REGION_SIZE).
 """
 
 import os
@@ -59,8 +63,11 @@ def trace_memory(mesh):
 
 
 def trace_split_enabled():
-    """TT_QWEN38_TRACE_SPLIT=1: trace the row-split prefill steps of the slot layout (default off)."""
-    return os.environ.get("TT_QWEN38_TRACE_SPLIT", "0") == "1"
+    """Trace the row-split prefill steps of the slot layout (TT_QWEN38_TRACE_SPLIT, default on; 0 turns it off).
+    Prompts whose step traces all fit the trace region (up to ~4K tokens next to the decode traces) replay every step;
+    a longer prompt replays the keys that fit and runs the others eagerly (StepTrace keeps what fits), until the
+    trace key needs fewer traces per long prompt (TEN-61 follow-up: 8K / 32K)."""
+    return os.environ.get("TT_QWEN38_TRACE_SPLIT", "1") == "1"
 
 
 class StepTrace:
@@ -79,7 +86,7 @@ class StepTrace:
         self.replays = 0
         self.releases = 0
         self.failures = 0  # captures that failed (trace region full)
-        self.unfit = set()  # keys whose capture failed with no trace of this kind live: never captured again
+        self.unfit = set()  # keys whose capture failed (region full): eager until this kind's traces are released
         self.capture_stats = {}  # key -> {"seconds", "trace_bytes"} of its last capture (_record_capture)
         self._warned = False
 
@@ -166,7 +173,6 @@ class StepTrace:
         logger.info(f"{type(self).__name__}: captured {key} in {seconds:.2f} s, {region}{total}")
 
     def _capture_failed(self, key, trace_id, out, error):
-        alone = not self.traces
         self.failures += 1
         cleanups = []
         if trace_id is not None:
@@ -178,14 +184,15 @@ class StepTrace:
                 cleanup()
             except Exception:  # noqa: BLE001 - best effort on a failed capture
                 pass
-        self.release()
-        if alone:
-            self.unfit.add(key)  # it does not fit even into an empty region of this kind: stay eager for it
+        # Keep the traces that fit (releasing them would make every later prompt capture and fail again, so nothing
+        # would ever replay); this key stays eager until the kind's traces are released (release() clears unfit).
+        self.unfit.add(key)
         if not self._warned:
             self._warned = True
             logger.warning(
-                f"{type(self).__name__}: capturing {key} failed ({error}); released this kind's traces and continue "
-                f"eagerly (trace region {trace_memory(self.model.mesh)}). Further failures are counted, not logged."
+                f"{type(self).__name__}: capturing {key} failed ({error}); keeping {len(self.traces)} live trace(s), "
+                f"this step stays eager (trace region {trace_memory(self.model.mesh)}). Further failures are counted, "
+                f"not logged."
             )
 
     def retain_inputs(self):
@@ -215,6 +222,7 @@ class StepTrace:
             self.releases += 1
         for key in list(self.traces):
             self._release_one(key)
+        self.unfit.clear()  # the region has room again: keys that did not fit may now
 
 
 def _copy(value):

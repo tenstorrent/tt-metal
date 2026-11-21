@@ -228,7 +228,17 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
         c = self.cfg
         n_blocks = step.plan.end // c.compress_ratio
         assert n_blocks <= self._block_cache.shape[-2], f"prefill to {step.plan.end} tokens exceeds the block cache"
-        ttnn.fill_cache(self._block_cache, block_k, 0, update_idx=step.start // c.compress_ratio)
+        # At a device position (as the KV rows): the program and a trace of it do not depend on where the step starts.
+        ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+            self._block_cache,
+            block_k,
+            self._zero_slot(),
+            step.block_start_positions(c.compress_ratio),
+            0,
+            1,
+            0,
+            direct_offset=True,
+        )
         if not step.is_last:
             return
         width = k_all.shape[-2]

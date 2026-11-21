@@ -66,7 +66,9 @@ def _fake_ttnn(uploads, host_writes):
     return types.SimpleNamespace(
         bfloat16=ttnn.bfloat16,
         float32=ttnn.float32,
+        uint32=ttnn.uint32,
         TILE_LAYOUT=ttnn.TILE_LAYOUT,
+        ROW_MAJOR_LAYOUT=ttnn.ROW_MAJOR_LAYOUT,
         DRAM_MEMORY_CONFIG=ttnn.DRAM_MEMORY_CONFIG,
         ShardTensor2dMesh=lambda mesh, mesh_shape, dims: ("shard", tuple(dims)),
         ReplicateTensorToMesh=lambda mesh: "replicate",
@@ -196,7 +198,28 @@ def test_next_step_writes_into_the_same_buffers(fake):
 
 def test_step_key_has_no_prompt_end(fake):
     split = RowSplitMesh(_FakeMesh()).prepare()
-    assert _last_step(split, ROWS * 128 - 50).key == _last_step(split, 3 * 128 + 7).key == (0, 128, True, True)
+    assert _last_step(split, ROWS * 128 - 50).key == _last_step(split, 3 * 128 + 7).key == (128, True, True, None)
+
+
+def _middle_step(split, start, variant, chunk=128):
+    n = 16 * ROWS * chunk  # a long prompt: the steps below are neither its first nor its last
+    plan = SplitStepPlan(start=start, chunk=chunk, rows=ROWS)
+    return RowSplitStep(split, plan, n, is_first=False, is_last=False, tokens=torch.arange(n), variant=variant)
+
+
+def test_middle_steps_of_one_width_share_a_key_and_their_block_start(fake):
+    split = RowSplitMesh(_FakeMesh()).prepare()
+    span = ROWS * 128
+    width = ("qsa_split_sparse", 1024)
+    a, b = _middle_step(split, 2 * span, width), _middle_step(split, 3 * span, width)
+    assert a.key == b.key, "where a middle step starts does not select its trace"
+    assert _middle_step(split, 2 * span, ("qsa_split_sparse", 2048)).key != a.key, "another QSA width does"
+    ratio = 4
+    first = a.block_start_positions(ratio)
+    assert int(first.t.flatten()[0]) == 2 * span // ratio
+    second = b.block_start_positions(ratio)
+    assert second is first, "the block start is a step input: one buffer, written in place"
+    assert int(first.t.flatten()[0]) == 3 * span // ratio
 
 
 def test_replay_writes_another_steps_values_into_the_captured_buffers(fake):
