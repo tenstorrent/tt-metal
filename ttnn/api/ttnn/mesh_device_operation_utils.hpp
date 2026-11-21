@@ -178,12 +178,16 @@ void update_output_tensor_topologies(
     } else {
         auto output_topology_result =
             ttnn::device_operation::detail::compute_output_placements_and_shape(input_tensors);
+        // An output's buffer spans the whole mesh, but its data lies on the devices of the inputs it was computed from.
+        // When the inputs give no single list (see compute_output_mesh_coords), it keeps its own.
+        const auto input_mesh_coords =
+            ttnn::device_operation::detail::compute_output_mesh_coords(input_tensors, output_topology_result.second);
 
         for (auto& tensor : output_tensors) {
             auto topology = tt::tt_metal::TensorTopology(
                 output_topology_result.second,
                 output_topology_result.first,
-                tensor.get().tensor_topology().mesh_coords());
+                input_mesh_coords.value_or(tensor.get().tensor_topology().mesh_coords()));
             tensor.get().update_tensor_topology(topology);
         }
     }
