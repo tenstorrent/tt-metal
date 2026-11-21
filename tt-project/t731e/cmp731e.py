@@ -52,9 +52,9 @@ def main():
     if tag:
         video = np.load(MINE / f"{tag}.video.npy", mmap_mode="r")
         (c.CMP / "stills").mkdir(parents=True, exist_ok=True)
-        still = c.CMP / "stills" / f"cap_{tag}.png"
+        still = c.CMP / "stills" / f"land_{tag}.png"
         c.still(video[c.STILL]).save(still)
-        out["still"], out["video"] = str(still), c.export("cap", tag, video, mine[tag].get("sampling_rate"))
+        out["still"], out["video"] = str(still), c.export("land", tag, video, mine[tag].get("sampling_rate"))
     c.CMP.mkdir(parents=True, exist_ok=True)
     (c.CMP / "table.txt").write_text("\n".join([head, *lines, *(f"ERROR {b}" for b in bad)]) + "\n")
     (c.CMP / "cmp.json").write_text(json.dumps(out, indent=1))
