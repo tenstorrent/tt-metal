@@ -4,10 +4,10 @@
 
 """Non-causal self-attention within each frame of a packed group.
 
-The heads of the whole group are split once; each run of equally sized frames is then
-sliced out and viewed as ``[heads, frames, rows, head_dim]``, so dense SDPA treats the
-heads as its batch and the frames as its heads, and each (head, frame) pair attends
-only within the frame. A mask hides each frame's padded keys.
+Each run of equally sized frames is sliced out of the fused QKV rows and viewed as
+``[frames, 1, rows, qkv]``, a batch of frames that splits into heads and goes through
+dense SDPA, so each frame attends only within itself. A mask hides each frame's padded
+keys. SDPA writes the heads side by side, the layout the output projection reads.
 
 Heads are padded from ``head_dim`` to a whole number of tiles with zero weights and
 biases: the padded Q/K columns add nothing to the scores and the padded V columns
@@ -75,55 +75,47 @@ class TtVisionAttention(LightweightModule):
         """
         xqkv = self.qkv(x)
         ttnn.deallocate(x)
-        q, k, v = ttnn.experimental.nlp_create_qkv_heads(
-            xqkv,
-            num_heads=self.num_heads,
-            num_kv_heads=self.num_heads,
-            transpose_k_heads=False,
-            memory_config=ACTIVATION_MEMORY_CONFIG,
-        )
-        ttnn.deallocate(xqkv)
+        qkv_width = xqkv.shape[-1]
 
         parts = []
         for segment in layout.segments:
-            begin, end = segment.row_start, segment.row_start + segment.rows
-
-            def frames(t):
-                part = ttnn.slice(
-                    t,
-                    [0, 0, begin, 0],
-                    [1, self.num_heads, end, self.padded_head_dim],
-                    memory_config=ACTIVATION_MEMORY_CONFIG,
-                )
-                return ttnn.reshape(
-                    part, (self.num_heads, segment.num_frames, segment.frame_rows, self.padded_head_dim)
-                )
-
-            fq, fk, fv = frames(q), frames(k), frames(v)
+            rows = ttnn.slice(
+                xqkv,
+                [0, 0, segment.row_start, 0],
+                [1, 1, segment.row_start + segment.rows, qkv_width],
+                memory_config=ACTIVATION_MEMORY_CONFIG,
+            )
+            frames = ttnn.reshape(rows, (segment.num_frames, 1, segment.frame_rows, qkv_width))
+            q, k, v = ttnn.experimental.nlp_create_qkv_heads(
+                frames,
+                num_heads=self.num_heads,
+                num_kv_heads=self.num_heads,
+                transpose_k_heads=False,
+                memory_config=ACTIVATION_MEMORY_CONFIG,
+            )
+            ttnn.deallocate(rows)
             out = ttnn.transformer.scaled_dot_product_attention(
-                fq,
-                fk,
-                fv,
+                q,
+                k,
+                v,
                 is_causal=False,
                 attn_mask=segment.mask,
                 scale=1.0,
                 memory_config=ACTIVATION_MEMORY_CONFIG,
                 compute_kernel_config=self.sdpa_config,
                 program_config=sdpa_program_config(self.device, segment.frame_rows),
+                output_concat_heads=True,
             )
-            for t in (fq, fk, fv):
+            for t in (q, k, v):
                 ttnn.deallocate(t)
-            parts.append(ttnn.reshape(out, (1, self.num_heads, segment.rows, self.padded_head_dim)))
-        for t in (q, k, v):
-            ttnn.deallocate(t)
+            parts.append(ttnn.reshape(out, (1, 1, segment.rows, out.shape[-1])))
+        ttnn.deallocate(xqkv)
         if layout.tail is not None:
             parts.append(layout.tail)
 
-        heads = ttnn.concat(parts, dim=2, memory_config=ACTIVATION_MEMORY_CONFIG)
+        attn = ttnn.concat(parts, dim=2, memory_config=ACTIVATION_MEMORY_CONFIG)
         for t in parts[: len(layout.segments)]:
             ttnn.deallocate(t)
-        attn = ttnn.experimental.nlp_concat_heads(heads, memory_config=ACTIVATION_MEMORY_CONFIG)
-        ttnn.deallocate(heads)
 
         projected = self.out_proj(attn)
         ttnn.deallocate(attn)

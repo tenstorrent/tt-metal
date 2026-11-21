@@ -23,9 +23,9 @@ ACTIVATION = ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU, 1.0)
 # Dense attention over a batch of equally sized frames, (q_chunk, k_chunk) per padded frame
 # length, measured on the camera frames with their padded keys masked.
 SDPA_CHUNKS = {384: (128, 128), 736: (128, 128)}
-# Frames per dense attention call are capped at this many rows, so the call's slices of
-# Q, K and V fit in L1 next to the group's heads.
-ATTENTION_SEGMENT_MAX_ROWS = 2048
+# Frames per dense attention call are capped at this many rows, so the call's slice of the
+# fused QKV rows and its Q, K and V fit in L1 next to the whole group's QKV output.
+ATTENTION_SEGMENT_MAX_ROWS = 1536
 
 
 def padded_seq_len(num_patches: int) -> int:

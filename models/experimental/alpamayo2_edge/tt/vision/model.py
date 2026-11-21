@@ -61,7 +61,7 @@ def plan_groups(grid_thw: torch.Tensor, max_rows: int = GROUP_MAX_PATCHES) -> li
 class AttentionSegment:
     """``num_frames`` consecutive frames of ``frame_rows`` padded rows each, starting at ``row_start``.
 
-    ``mask`` is the additive key mask for one frame, ``[num_heads, 1, frame_rows, frame_rows]``.
+    ``mask`` is the additive key mask, ``[num_frames, 1, frame_rows, frame_rows]``.
     """
 
     row_start: int
@@ -85,9 +85,9 @@ class FrameLayout:
     tail: ttnn.Tensor | None
 
 
-def key_mask(device, num_heads: int, frame_rows: int, patches: int) -> ttnn.Tensor:
-    """``-inf`` on a frame's padded keys, for each of ``num_heads`` batches; SDPA reads its mask from DRAM."""
-    mask = torch.zeros(num_heads, 1, frame_rows, frame_rows)
+def key_mask(device, num_frames: int, frame_rows: int, patches: int) -> ttnn.Tensor:
+    """``-inf`` on the padded keys of each of ``num_frames`` frames; SDPA reads its mask from DRAM."""
+    mask = torch.zeros(num_frames, 1, frame_rows, frame_rows)
     mask[..., patches:] = float("-inf")
     return ttnn.from_torch(
         mask, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
@@ -99,26 +99,30 @@ def frame_layout(device, config, grid_thw: torch.Tensor, seq_len: int, masks: di
 
     ``masks`` caches one key mask per frame size across groups.
     """
-    segments, row = [], 0
+    runs, row = [], 0
     for patches in frame_patches(grid_thw):
         frame_rows = round_up_to_tile(patches)
-        last = segments[-1] if segments else None
+        last = runs[-1] if runs else None
         if (
             last
-            and last.frame_rows == frame_rows
-            and last.row_start + last.rows == row
-            and last.rows + frame_rows <= ATTENTION_SEGMENT_MAX_ROWS
+            and last[2] == frame_rows
+            and last[0] + last[1] * frame_rows == row
+            and (last[1] + 1) * frame_rows <= ATTENTION_SEGMENT_MAX_ROWS
         ):
-            last.num_frames += 1
+            last[1] += 1
         else:
-            if (frame_rows, patches) not in masks:
-                masks[(frame_rows, patches)] = key_mask(device, config.num_attention_heads, frame_rows, patches)
-            segments.append(AttentionSegment(row, 1, frame_rows, masks[(frame_rows, patches)]))
+            runs.append([row, 1, frame_rows, patches])
         row += frame_rows
+    segments = []
+    for row_start, num_frames, frame_rows, patches in runs:
+        key = (num_frames, frame_rows, patches)
+        if key not in masks:
+            masks[key] = key_mask(device, num_frames, frame_rows, patches)
+        segments.append(AttentionSegment(row_start, num_frames, frame_rows, masks[key]))
     tail = None
     if seq_len > row:
         tail = ttnn.from_torch(
-            torch.zeros(1, config.num_attention_heads, seq_len - row, round_up_to_tile(config.head_dim)),
+            torch.zeros(1, 1, seq_len - row, config.num_attention_heads * round_up_to_tile(config.head_dim)),
             dtype=ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
             device=device,
