@@ -6,6 +6,7 @@ import torch
 
 from models.experimental.alpamayo2_edge.tests.common import (
     assert_pcc,
+    group_rows,
     projector_state_dict,
     reference_tower,
     reference_visual_output,
@@ -18,7 +19,7 @@ from models.experimental.alpamayo2_edge.tt.vision.projector import TtProjector
 
 @torch.no_grad()
 def test_vision_projector(device):
-    x = reference_visual_output()
+    x = group_rows(reference_visual_output())
     expected = reference_tower().projector(x)
 
     tt_model = TtProjector(device, vision_config(), projector_state_dict())

@@ -9,7 +9,7 @@ from models.experimental.alpamayo2_edge.tests.common import (
     observation,
     projector_state_dict,
     reference_tower,
-    to_host,
+    tokens_to_host,
     vision_config,
     visual_state_dict,
 )
@@ -22,8 +22,8 @@ def test_vision_model(device):
     expected = reference_tower()(pixel_values, grid_thw)
 
     tt_model = TtVisionTower(device, vision_config(), visual_state_dict(), projector_state_dict())
-    inputs = tt_model.prepare_inputs(pixel_values, grid_thw)
-    out = tt_model(inputs)
+    groups = tt_model.prepare_inputs(pixel_values, grid_thw)
+    out = tokens_to_host(tt_model(groups), groups)
 
-    assert inputs.num_tokens == expected.shape[0]
-    assert_pcc(expected, to_host(out, inputs.num_tokens))
+    assert out.shape == expected.shape
+    assert_pcc(expected, out)

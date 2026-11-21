@@ -8,6 +8,7 @@ import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.experimental.alpamayo2_edge.tt.model_config import (
     ACTIVATION,
+    ACTIVATION_MEMORY_CONFIG,
     WEIGHT_DTYPE,
     as_weight,
     matmul_compute_config,
@@ -28,7 +29,10 @@ def linear_bias(state_dict, name, out_features=None):
 
 
 class TtMLP(LightweightModule):
-    """fc1 -> GELU -> fc2. A hidden size that is not whole tiles is zero-padded; GELU(0) = 0 keeps the pad inert."""
+    """fc1 -> GELU -> fc2. A hidden size that is not whole tiles is zero-padded; GELU(0) = 0 keeps the pad inert.
+
+    Consumes its input: it is freed once fc1 has read it, to make room in L1 for fc2.
+    """
 
     def __init__(self, device, state_dict, fc1, fc2, hidden_features, activation=ACTIVATION, weight_dtype=WEIGHT_DTYPE):
         super().__init__()
@@ -46,15 +50,16 @@ class TtMLP(LightweightModule):
             bias=self.b1,
             activation=self.activation,
             dtype=ttnn.bfloat16,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            memory_config=ACTIVATION_MEMORY_CONFIG,
             compute_kernel_config=self.compute_config,
         )
+        ttnn.deallocate(x)
         out = ttnn.linear(
             h,
             self.w2,
             bias=self.b2,
             dtype=ttnn.bfloat16,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            memory_config=ACTIVATION_MEMORY_CONFIG,
             compute_kernel_config=self.compute_config,
         )
         ttnn.deallocate(h)

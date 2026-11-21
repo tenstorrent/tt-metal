@@ -6,9 +6,11 @@ import torch
 
 from models.experimental.alpamayo2_edge.tests.common import (
     assert_pcc,
+    group_grid,
+    group_rows,
+    largest_group,
     observation,
     reference_embeddings,
-    seq_len,
     to_device,
     to_host,
     vision_config,
@@ -19,10 +21,11 @@ from models.experimental.alpamayo2_edge.tt.vision.patch_embed import TtPatchEmbe
 
 @torch.no_grad()
 def test_vision_patch_embed(device):
-    pixel_values, grid_thw = observation()
-    expected = reference_embeddings()
+    pixel_values = group_rows(observation()[0])
+    expected = group_rows(reference_embeddings())
 
     tt_model = TtPatchEmbed(device, vision_config(), visual_state_dict())
-    out = tt_model(to_device(pixel_values, device), tt_model.position_embeddings(grid_thw, seq_len()))
+    positions = tt_model.position_embeddings(group_grid(), largest_group().seq_len)
+    out = tt_model(to_device(pixel_values, device), positions)
 
     assert_pcc(expected, to_host(out, expected.shape[0]))

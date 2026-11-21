@@ -8,6 +8,8 @@ Inputs are one driving observation of synthetic frames: every camera of the driv
 profile, at its frame count, at the camera resolution. The reference runs in float32
 on the checkpoint's bf16 weights; each module test feeds the TTNN module the
 reference's own input to that module, so a failure points at that module alone.
+Module tests run on the largest frame group the tower forms, the one that sets the
+L1 high-water mark.
 
 ``ALPAMAYO_VISION_NUM_LAYERS`` shortens the encoder for quick runs.
 """
@@ -22,8 +24,7 @@ import ttnn
 from models.common.utility_functions import comp_pcc
 from models.experimental.alpamayo2_edge.reference.preprocessing import CAMERA_FRAME_COUNTS, preprocess_frames
 from models.experimental.alpamayo2_edge.reference.vision import VisionConfig, VisionTower, cu_seqlens_from_grid
-from models.experimental.alpamayo2_edge.tt.model_config import padded_seq_len
-from models.experimental.alpamayo2_edge.tt.vision.model import cu_window_seqlens
+from models.experimental.alpamayo2_edge.tt.vision.model import FrameGroup, cu_window_seqlens, plan_groups
 from models.experimental.alpamayo2_edge.weights import (
     PROJECTOR_PREFIX,
     VISION_PREFIX,
@@ -84,17 +85,29 @@ def reference_visual_output() -> torch.Tensor:
     return reference_tower().visual(*observation())
 
 
+@lru_cache
+def largest_group() -> FrameGroup:
+    return max(plan_groups(observation()[1]), key=lambda g: g.num_patches)
+
+
+def group_rows(x: torch.Tensor) -> torch.Tensor:
+    """The rows of packed ``x`` that belong to the largest group."""
+    group = largest_group()
+    return x[group.row_start : group.row_end]
+
+
+def group_grid() -> torch.Tensor:
+    group = largest_group()
+    return observation()[1][group.frame_start : group.frame_end]
+
+
 def reference_cu_seqlens() -> torch.Tensor:
-    return cu_seqlens_from_grid(observation()[1])
+    return cu_seqlens_from_grid(group_grid())
 
 
-def seq_len() -> int:
-    return padded_seq_len(observation()[0].shape[0])
-
-
-def to_device(x: torch.Tensor, device, rows: int | None = None) -> ttnn.Tensor:
-    """``[n, d]`` -> ``[1, 1, rows, d]`` bf16 tiles, zero-padded to ``rows`` (default: the packed length)."""
-    rows = rows or seq_len()
+def to_device(x: torch.Tensor, device) -> ttnn.Tensor:
+    """``[n, d]`` -> ``[1, 1, S, d]`` bf16 tiles, zero-padded to the largest group's sequence length."""
+    rows = largest_group().seq_len
     x = torch.nn.functional.pad(x, (0, 0, 0, rows - x.shape[0]))
     return ttnn.from_torch(
         x.reshape(1, 1, rows, -1),
@@ -107,7 +120,7 @@ def to_device(x: torch.Tensor, device, rows: int | None = None) -> ttnn.Tensor:
 
 def window_bounds(device) -> ttnn.Tensor:
     return ttnn.from_torch(
-        cu_window_seqlens(observation()[1], seq_len()),
+        cu_window_seqlens(group_grid(), largest_group().seq_len),
         dtype=ttnn.int32,
         layout=ttnn.ROW_MAJOR_LAYOUT,
         device=device,
@@ -123,3 +136,8 @@ def assert_pcc(expected: torch.Tensor, actual: torch.Tensor, pcc: float = 0.99):
     passed, message = comp_pcc(expected, actual, pcc)
     logger.info(f"PCC {message} (required {pcc})")
     assert passed, f"PCC {message} below {pcc}"
+
+
+def tokens_to_host(outputs: list[ttnn.Tensor], groups) -> torch.Tensor:
+    """The tower's per-group token tensors, padding dropped, concatenated in frame order."""
+    return torch.cat([to_host(out, group.num_tokens) for out, group in zip(outputs, groups)])

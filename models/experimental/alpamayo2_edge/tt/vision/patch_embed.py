@@ -13,7 +13,11 @@ import torch
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.experimental.alpamayo2_edge.reference.vision import resize_position_embeddings
-from models.experimental.alpamayo2_edge.tt.model_config import as_weight, matmul_compute_config
+from models.experimental.alpamayo2_edge.tt.model_config import (
+    ACTIVATION_MEMORY_CONFIG,
+    as_weight,
+    matmul_compute_config,
+)
 from models.experimental.alpamayo2_edge.tt.vision.mlp import linear_bias, linear_weight
 
 
@@ -50,9 +54,9 @@ class TtPatchEmbed(LightweightModule):
             self.weight,
             bias=self.bias,
             dtype=ttnn.bfloat16,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            memory_config=ACTIVATION_MEMORY_CONFIG,
             compute_kernel_config=self.compute_config,
         )
-        out = ttnn.add(x, position_embeddings, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        out = ttnn.add(x, position_embeddings, memory_config=ACTIVATION_MEMORY_CONFIG)
         ttnn.deallocate(x)
         return out

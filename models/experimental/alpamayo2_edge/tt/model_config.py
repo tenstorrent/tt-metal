@@ -10,9 +10,15 @@ import ttnn
 
 TILE = 32
 WEIGHT_DTYPE = ttnn.bfloat8_b
+# Activations stay in L1 for the whole forward; weights stream from DRAM.
+ACTIVATION_MEMORY_CONFIG = ttnn.L1_MEMORY_CONFIG
+# Frames run through the tower in groups of at most this many patches, so a group's
+# largest live set (the fused QKV output next to the split heads) fits in L1.
+GROUP_MAX_PATCHES = 4096
 # Fast GELU for both the encoder MLP (tanh GELU in the reference) and the projector (erf GELU).
 ACTIVATION = "gelu_approx"
-SDPA_CHUNK = 256
+# Small enough that SDPA's circular buffers fit below a group's activations in L1.
+SDPA_CHUNK = 128
 # The projector folds four rows into one, and the result must still be whole tiles.
 MERGE_ROWS = 4
 SEQ_ALIGN = math.lcm(SDPA_CHUNK, MERGE_ROWS * TILE)

@@ -15,6 +15,7 @@ import torch.nn.functional as F
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.experimental.alpamayo2_edge.tt.model_config import (
+    ACTIVATION_MEMORY_CONFIG,
     as_weight,
     matmul_compute_config,
     round_up_to_tile,
@@ -51,21 +52,25 @@ class TtVisionAttention(LightweightModule):
         self.sdpa_program_config = sdpa_program_config(device)
 
     def forward(self, x, cu_window_seqlens):
-        """``x`` ``[1, 1, S, hidden]``; ``cu_window_seqlens`` holds one window per frame plus the padded tail."""
+        """``x`` ``[1, 1, S, hidden]``; ``cu_window_seqlens`` holds one window per frame plus the padded tail.
+
+        Consumes ``x``: it is freed once the QKV projection has read it, to make room in L1 for the heads.
+        """
         xqkv = ttnn.linear(
             x,
             self.wqkv,
             bias=self.bqkv,
             dtype=ttnn.bfloat16,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            memory_config=ACTIVATION_MEMORY_CONFIG,
             compute_kernel_config=self.matmul_config,
         )
+        ttnn.deallocate(x)
         q, k, v = ttnn.experimental.nlp_create_qkv_heads(
             xqkv,
             num_heads=self.num_heads,
             num_kv_heads=self.num_heads,
             transpose_k_heads=False,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            memory_config=ACTIVATION_MEMORY_CONFIG,
         )
         ttnn.deallocate(xqkv)
 
@@ -75,6 +80,7 @@ class TtVisionAttention(LightweightModule):
             v,
             is_causal=False,
             cu_window_seqlens=cu_window_seqlens,
+            memory_config=ACTIVATION_MEMORY_CONFIG,
             scale=self.scale,
             compute_kernel_config=self.sdpa_config,
             program_config=self.sdpa_program_config,
@@ -83,13 +89,13 @@ class TtVisionAttention(LightweightModule):
         ttnn.deallocate(k)
         ttnn.deallocate(v)
 
-        attn = ttnn.experimental.nlp_concat_heads(attn, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        attn = ttnn.experimental.nlp_concat_heads(attn, memory_config=ACTIVATION_MEMORY_CONFIG)
         out = ttnn.linear(
             attn,
             self.wo,
             bias=self.bo,
             dtype=ttnn.bfloat16,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            memory_config=ACTIVATION_MEMORY_CONFIG,
             compute_kernel_config=self.matmul_config,
         )
         ttnn.deallocate(attn)

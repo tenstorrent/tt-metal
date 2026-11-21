@@ -4,7 +4,7 @@
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.experimental.alpamayo2_edge.tt.model_config import round_up_to_tile
+from models.experimental.alpamayo2_edge.tt.model_config import ACTIVATION_MEMORY_CONFIG, round_up_to_tile
 from models.experimental.alpamayo2_edge.tt.vision.attention import TtVisionAttention
 from models.experimental.alpamayo2_edge.tt.vision.layernorm import TtLayerNorm
 from models.experimental.alpamayo2_edge.tt.vision.mlp import TtMLP
@@ -30,14 +30,12 @@ class TtVisionBlock(LightweightModule):
     def forward(self, x, cu_window_seqlens):
         h = self.layer_norm1(x)
         attn = self.self_attn(h, cu_window_seqlens)
-        ttnn.deallocate(h)
-        x = ttnn.add(x, attn, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        x = ttnn.add(x, attn, memory_config=ACTIVATION_MEMORY_CONFIG)
         ttnn.deallocate(attn)
 
         h = self.layer_norm2(x)
         mlp = self.mlp(h)
-        ttnn.deallocate(h)
-        out = ttnn.add(x, mlp, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        out = ttnn.add(x, mlp, memory_config=ACTIVATION_MEMORY_CONFIG)
         ttnn.deallocate(mlp)
         ttnn.deallocate(x)
         return out

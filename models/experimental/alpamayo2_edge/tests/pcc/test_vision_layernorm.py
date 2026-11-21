@@ -6,6 +6,7 @@ import torch
 
 from models.experimental.alpamayo2_edge.tests.common import (
     assert_pcc,
+    group_rows,
     reference_embeddings,
     reference_tower,
     to_device,
@@ -18,7 +19,7 @@ from models.experimental.alpamayo2_edge.tt.vision.layernorm import TtLayerNorm
 
 @torch.no_grad()
 def test_vision_layernorm(device):
-    x = reference_embeddings()
+    x = group_rows(reference_embeddings())
     expected = reference_tower().visual.encoder.layers[0].layer_norm1(x)
 
     tt_model = TtLayerNorm(device, visual_state_dict(), "encoder.layers.0.layer_norm1.", vision_config().layer_norm_eps)

@@ -6,6 +6,7 @@
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
+from models.experimental.alpamayo2_edge.tt.model_config import ACTIVATION_MEMORY_CONFIG
 from models.experimental.alpamayo2_edge.tt.vision.layernorm import TtLayerNorm
 from models.experimental.alpamayo2_edge.tt.vision.mlp import TtMLP
 
@@ -28,9 +29,7 @@ class TtProjector(LightweightModule):
         h = self.norm(x)
         # Block-major packing puts each 2x2 group in four consecutive rows, so the merge is a reshape.
         # Row-major, because four tile rows fold into one and a tiled reshape would have to regroup them.
-        h = ttnn.to_layout(h, ttnn.ROW_MAJOR_LAYOUT)
+        h = ttnn.to_layout(h, ttnn.ROW_MAJOR_LAYOUT, memory_config=ACTIVATION_MEMORY_CONFIG)
         h = ttnn.reshape(h, (1, 1, -1, self.merged_hidden_size))
-        h = ttnn.to_layout(h, ttnn.TILE_LAYOUT)
-        out = self.mlp(h)
-        ttnn.deallocate(h)
-        return out
+        h = ttnn.to_layout(h, ttnn.TILE_LAYOUT, memory_config=ACTIVATION_MEMORY_CONFIG)
+        return self.mlp(h)

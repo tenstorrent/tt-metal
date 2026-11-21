@@ -6,6 +6,7 @@ import torch
 
 from models.experimental.alpamayo2_edge.tests.common import (
     assert_pcc,
+    group_rows,
     reference_embeddings,
     reference_tower,
     to_device,
@@ -20,7 +21,7 @@ from models.experimental.alpamayo2_edge.tt.vision.mlp import TtMLP
 @torch.no_grad()
 def test_vision_mlp(device):
     layer = reference_tower().visual.encoder.layers[0]
-    x = layer.layer_norm2(reference_embeddings())
+    x = layer.layer_norm2(group_rows(reference_embeddings()))
     expected = layer.mlp(x)
 
     tt_model = TtMLP(

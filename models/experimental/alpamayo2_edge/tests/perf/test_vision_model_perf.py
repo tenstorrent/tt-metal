@@ -24,7 +24,7 @@ from models.experimental.alpamayo2_edge.tests.common import (
     observation,
     projector_state_dict,
     reference_tower,
-    to_host,
+    tokens_to_host,
     vision_config,
     visual_state_dict,
 )
@@ -42,14 +42,15 @@ def test_vision_model_perf(device):
     pixel_values, grid_thw = observation()
     expected = reference_tower()(pixel_values, grid_thw)
     tt_model = TtVisionTower(device, vision_config(), visual_state_dict(), projector_state_dict())
-    inputs = tt_model.prepare_inputs(pixel_values, grid_thw)
+    groups = tt_model.prepare_inputs(pixel_values, grid_thw)
 
-    out = tt_model(inputs)
-    assert_pcc(expected, to_host(out, inputs.num_tokens))
-    ttnn.deallocate(out)
+    outputs = tt_model(groups)
+    assert_pcc(expected, tokens_to_host(outputs, groups))
+    for out in outputs:
+        ttnn.deallocate(out)
 
     trace_id = ttnn.begin_trace_capture(device, cq_id=0)
-    out = tt_model(inputs)
+    outputs = tt_model(groups)
     ttnn.end_trace_capture(device, trace_id, cq_id=0)
     try:
         ttnn.synchronize_device(device)
@@ -58,6 +59,6 @@ def test_vision_model_perf(device):
         signpost("start")
         ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
         signpost("stop")
-        assert_pcc(expected, to_host(out, inputs.num_tokens))
+        assert_pcc(expected, tokens_to_host(outputs, groups))
     finally:
         ttnn.release_trace(device, trace_id)
