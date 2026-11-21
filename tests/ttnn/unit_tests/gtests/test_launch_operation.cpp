@@ -2,12 +2,17 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <optional>
+#include <set>
 #include <gmock/gmock.h>
 #include <type_traits>
 #include <utility>
+#include <variant>
+#include <vector>
 
 #include "ttnn/command_list_params.hpp"
 #include "ttnn/distributed/api.hpp"
@@ -875,6 +880,94 @@ TEST_F(LaunchOperationMeshTest, CanonicalKeySeparatesTensorAliasingPatternsWithC
     const auto aliased = key(x, x);
     EXPECT_NE(aliased, op_name);
     EXPECT_EQ(key(y, y), aliased);
+}
+
+using LaunchOperation1x1Test = tt::tt_metal::MeshDevice1x1Fixture;
+
+Tensor make_replicated_tensor(MeshDevice* mesh_device) {
+    const auto shape = ttnn::Shape{1, 1, 32, 32};
+    auto buffer = std::make_shared<std::vector<float>>(shape.volume());
+    return distributed::create_distributed_tensor(
+        ttsl::make_span(*buffer),
+        shape,
+        tt::tt_metal::MemoryPin{buffer},
+        tt::tt_metal::TensorLayout(DataType::FLOAT32, Layout::TILE, MemoryConfig{}),
+        *distributed::replicate_tensor_to_mesh_mapper(*mesh_device),
+        *mesh_device);
+}
+
+bool is_sharded_topology(const Tensor& tensor) {
+    const auto& placements = tensor.tensor_topology().placements();
+    return std::any_of(placements.begin(), placements.end(), [](const auto& placement) {
+        return std::holds_alternative<distributed::MeshMapperConfig::Shard>(placement);
+    });
+}
+
+// The output takes its topology from the inputs, not from the topology the preallocated output was created with.
+TEST_F(LaunchOperation1x1Test, OutputTopologyIgnoresPreallocatedOutput) {
+    auto input_tensor_1 = make_replicated_tensor(mesh_device_.get());
+    auto input_tensor_2 = make_replicated_tensor(mesh_device_.get());
+    auto preallocated = make_tensor_with_num_shards(1, mesh_device_.get());
+    ASSERT_TRUE(is_sharded_topology(preallocated));
+
+    auto sum = ttnn::add(input_tensor_1, input_tensor_2, std::nullopt, std::nullopt, preallocated);
+
+    EXPECT_FALSE(is_sharded_topology(sum));
+}
+
+// An in-place input is both an input and the output, and still decides the topology.
+TEST_F(LaunchOperation1x1Test, OutputTopologyKeepsInPlaceInput) {
+    auto input_tensor_1 = make_tensor_with_num_shards(1, mesh_device_.get());
+    auto input_tensor_2 = make_replicated_tensor(mesh_device_.get());
+    ASSERT_TRUE(is_sharded_topology(input_tensor_1));
+
+    auto sum = ttnn::add_(input_tensor_1, input_tensor_2);
+
+    EXPECT_TRUE(is_sharded_topology(sum));
+}
+
+// The second input can also be the preallocated output, as in `ttnn.add(a, b, output_tensor=b)`: it is still an input.
+TEST_F(LaunchOperation1x1Test, OutputTopologyKeepsInputPassedAsOutput) {
+    auto input_tensor_1 = make_replicated_tensor(mesh_device_.get());
+    auto input_tensor_2 = make_tensor_with_num_shards(1, mesh_device_.get());
+    ASSERT_TRUE(is_sharded_topology(input_tensor_2));
+
+    auto sum = ttnn::add(input_tensor_1, input_tensor_2, std::nullopt, std::nullopt, input_tensor_2);
+
+    EXPECT_TRUE(is_sharded_topology(sum));
+}
+
+struct OptionalTensorArgs {
+    Tensor required;
+    std::optional<const Tensor> optional_const;
+    std::optional<std::array<Tensor, 2>> optional_array;
+    std::vector<std::optional<Tensor>> optional_elements;
+    std::optional<Tensor> absent;
+};
+
+// Every tensor under a std::optional counts as optional, whatever holds it; a required tensor doesn't.
+TEST(LaunchOperationTest, ForEachOptionalTensorFindsTensorsUnderOptionals) {
+    const tt::tt_metal::TensorSpec spec(
+        ttnn::Shape{1, 1}, tt::tt_metal::TensorLayout(DataType::FLOAT32, Layout::ROW_MAJOR, MemoryConfig{}));
+    const auto make = [&] { return Tensor::from_vector(std::vector<float>{0.0f}, spec); };
+    const OptionalTensorArgs args{
+        .required = make(),
+        .optional_const = make(),
+        .optional_array = std::array<Tensor, 2>{make(), make()},
+        .optional_elements = {make(), std::nullopt},
+        .absent = std::nullopt};
+
+    std::set<const Tensor*> visited;
+    device_operation::mesh_device_operation_utils::for_each_optional_tensor(
+        args, [&](const Tensor& t) { visited.insert(&t); });
+
+    EXPECT_EQ(
+        visited,
+        (std::set<const Tensor*>{
+            &*args.optional_const,
+            &(*args.optional_array)[0],
+            &(*args.optional_array)[1],
+            &*args.optional_elements[0]}));
 }
 
 }  // namespace

@@ -5,17 +5,27 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <concepts>
+#include <cstddef>
 #include <functional>
+#include <optional>
+#include <tuple>
+#include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/utils/program_cache.hpp>
+#include <tt_stl/concepts.hpp>
 #include <tt_stl/overloaded.hpp>
 #include <tt_stl/reflection.hpp>
 
 #include "ttnn/core.hpp"
 #include "ttnn/distributed/types.hpp"
 #include "ttnn/tensor/tensor.hpp"
+#include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/operation_concepts.hpp"
 #include "ttnn/device_operation_detail.hpp"
 
@@ -149,11 +159,107 @@ void apply_override_runtime_arguments(
     }
 }
 
+namespace detail {
+template <typename T>
+inline constexpr bool is_optional_v = false;
+template <typename T>
+inline constexpr bool is_optional_v<std::optional<T>> = true;
+template <typename T>
+inline constexpr bool is_range_v = false;
+template <typename T>
+inline constexpr bool is_range_v<std::vector<T>> = true;
+template <typename T, size_t N>
+inline constexpr bool is_range_v<std::array<T, N>> = true;
+template <typename T>
+inline constexpr bool is_tuple_v = false;
+template <typename... Ts>
+inline constexpr bool is_tuple_v<std::tuple<Ts...>> = true;
+}  // namespace detail
+
+/// Calls `callback` with each tensor that `object` holds under a std::optional, such as a preallocated output: an
+/// optional tensor (const or not), or every tensor of an optional array, tuple or struct of tensors.
+template <typename T, typename Callback>
+void for_each_optional_tensor(const T& object, Callback&& callback) {
+    using U = std::decay_t<T>;
+    if constexpr (detail::is_optional_v<U>) {
+        if (object.has_value()) {
+            ttsl::reflection::visit_object_of_type<Tensor>(callback, *object);
+        }
+    } else if constexpr (std::same_as<U, Tensor>) {
+        // A required tensor, such as an in-place input.
+    } else if constexpr (detail::is_range_v<U>) {
+        for (const auto& element : object) {
+            for_each_optional_tensor(element, callback);
+        }
+    } else if constexpr (detail::is_tuple_v<U>) {
+        std::apply(
+            [&callback](const auto&... elements) { (for_each_optional_tensor(elements, callback), ...); }, object);
+    } else if constexpr (requires { U::attribute_names; }) {
+        for_each_optional_tensor(object.attribute_values(), callback);
+    } else if constexpr (ttsl::concepts::Reflectable<U>) {
+        reflect::for_each([&](auto I) { for_each_optional_tensor(reflect::get<I>(object), callback); }, object);
+    }
+}
+
+/**
+ * Returns the tensors the default output topology is computed from: `input_tensors` without a preallocated output.
+ *
+ * A preallocated output's topology describes the tensor it was allocated as, not the data the op writes into it. Ops
+ * take a preallocated output as an optional argument, since they allocate one when it is absent, so it is recognized
+ * as an optional tensor that shares an output's buffer. An in-place input shares the buffer too, and is kept: either it
+ * is a required argument, or another argument also holds that buffer, as `ttnn.add(a, b, output_tensor=b)` passes `b`
+ * as both the optional second input and the optional output.
+ *
+ * `input_tensors` must reference `tensor_args`' own tensors: preallocated outputs are matched by address.
+ */
+template <typename TensorArgs, typename TensorReturnValue>
+std::vector<std::reference_wrapper<const Tensor>> topology_source_tensors(
+    const TensorArgs& tensor_args,
+    const std::vector<std::reference_wrapper<const Tensor>>& input_tensors,
+    const TensorReturnValue& tensor_return_value) {
+    std::unordered_set<const tt::tt_metal::Buffer*> output_buffers;
+    ttsl::reflection::visit_object_of_type<Tensor>(
+        [&output_buffers](const Tensor& t) {
+            if (is_device_tensor(t) && t.is_allocated()) {
+                output_buffers.insert(t.buffer());
+            }
+        },
+        tensor_return_value);
+
+    // How many arguments hold each output buffer: one held twice is also an input.
+    std::unordered_map<const tt::tt_metal::Buffer*, size_t> output_buffer_uses;
+    for (const auto& tensor : input_tensors) {
+        const Tensor& t = tensor.get();
+        if (is_device_tensor(t) && t.is_allocated() && output_buffers.contains(t.buffer())) {
+            ++output_buffer_uses[t.buffer()];
+        }
+    }
+    std::unordered_set<const Tensor*> preallocated_outputs;
+    for_each_optional_tensor(tensor_args, [&](const Tensor& t) {
+        if (is_device_tensor(t) && t.is_allocated() && output_buffer_uses.contains(t.buffer()) &&
+            output_buffer_uses.at(t.buffer()) == 1) {
+            preallocated_outputs.insert(&t);
+        }
+    });
+    if (preallocated_outputs.empty()) {
+        return input_tensors;
+    }
+
+    std::vector<std::reference_wrapper<const Tensor>> sources;
+    for (const auto& tensor : input_tensors) {
+        if (!preallocated_outputs.contains(&tensor.get())) {
+            sources.push_back(tensor);
+        }
+    }
+    // An op given only its output has nothing else to take the topology from.
+    return sources.empty() ? input_tensors : sources;
+}
+
 /**
  * Update output tensor topologies with either custom topologies or imputed defaults.
  *
  * @param tensor_return_value The output tensor(s) to update (mutated in place).
- * @param input_tensors Pre-extracted input tensors for computing default topology.
+ * @param input_tensors The tensors the default topology is computed from (see topology_source_tensors).
  * @param custom_topologies Optional custom topologies from the operation (empty if none provided).
  */
 template <typename TensorReturnValue>

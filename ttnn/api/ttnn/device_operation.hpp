@@ -764,7 +764,9 @@ void place_output_tensors(
         }
 
         mesh_device_operation_utils::update_output_tensor_topologies(
-            tensor_return_value, input_tensors, std::move(custom_topologies));
+            tensor_return_value,
+            mesh_device_operation_utils::topology_source_tensors(tensor_args, input_tensors, tensor_return_value),
+            std::move(custom_topologies));
     }
 }
 
