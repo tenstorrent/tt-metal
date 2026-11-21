@@ -285,6 +285,16 @@ TEST_F(MemoryConfigEqualityTest, NdShardCreatedIgnoresLegacyField) {
     EXPECT_EQ(user_config, tensor_config);
 }
 
+TEST_F(MemoryConfigEqualityTest, NdShardCreatedIgnoresDerivedLayout) {
+    MemoryConfig user_config(BufferType::L1, nd_shard_spec_a_);
+    TensorSpec spec(Shape{128, 32}, TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), user_config));
+    const MemoryConfig& tensor_config = spec.memory_config();
+    ASSERT_EQ(user_config.memory_layout(), TensorMemoryLayout::ND_SHARDED);
+    // A tensor created from an nd_shard_spec derives a 2D layout for it when the spec fits a 2D shard.
+    ASSERT_EQ(tensor_config.memory_layout(), TensorMemoryLayout::HEIGHT_SHARDED);
+    EXPECT_EQ(user_config, tensor_config);
+}
+
 TEST_F(MemoryConfigEqualityTest, LegacyShardCreatedIgnoresNdField) {
     // Two configs both created with legacy shard_spec should compare equal on shard_spec alone,
     // even if one has an nd_shard_spec prepopulated and the other does not.
