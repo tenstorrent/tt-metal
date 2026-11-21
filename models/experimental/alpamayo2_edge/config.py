@@ -21,6 +21,8 @@ class VisionConfig:
     num_patches: int = 256
     spatial_merge_size: int = 2
     layer_norm_eps: float = 1e-6
+    # Not in the HF config; the HF projector hard-codes it.
+    projector_layer_norm_eps: float = 1e-6
     projector_hidden_size: int = 11520
     text_hidden_size: int = 2048
 

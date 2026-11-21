@@ -19,7 +19,7 @@ class TtProjector(LightweightModule):
     def __init__(self, device, config, state_dict):
         super().__init__()
         self.merged_hidden_size = config.hidden_size * config.spatial_merge_size**2
-        self.norm = TtLayerNorm(device, state_dict, "norm.", eps=1e-6)
+        self.norm = TtLayerNorm(device, state_dict, "norm.", eps=config.projector_layer_norm_eps)
         self.mlp = TtMLP(
             device,
             state_dict,

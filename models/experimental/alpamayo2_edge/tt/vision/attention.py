@@ -42,7 +42,7 @@ class TtVisionAttention(LightweightModule):
         super().__init__()
         self.num_heads = config.num_attention_heads
         self.head_dim = config.head_dim
-        self.padded_head_dim = heads_width(config) // self.num_heads
+        self.padded_head_dim = round_up_to_tile(self.head_dim)
         self.scale = self.head_dim**-0.5
 
         def pad_heads(t):

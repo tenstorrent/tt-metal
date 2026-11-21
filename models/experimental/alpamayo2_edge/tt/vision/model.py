@@ -41,6 +41,11 @@ class GroupInputs:
 
 
 class TtVisionTower(LightweightModule):
+    """``prepare_inputs`` groups the frames and uploads them once per set of frame grids;
+    ``forward`` runs the groups and does not consume their inputs, so it can be called, or
+    traced and replayed, on the same ``GroupInputs``; ``tokens_to_torch`` drops the padding.
+    """
+
     def __init__(self, device, config, visual_state_dict, projector_state_dict):
         super().__init__()
         grid = device.compute_with_storage_grid_size()

@@ -15,7 +15,8 @@ import ttnn
 
 TILE = 32
 WEIGHT_DTYPE = ttnn.bfloat8_b
-# Activations stay in L1 for the whole forward; weights stream from DRAM.
+# Activations stay in L1 from the patch embedding to the projector; weights, inputs, masks
+# and each group's output tokens live in DRAM.
 ACTIVATION_MEMORY_CONFIG = ttnn.L1_MEMORY_CONFIG
 # The P100 compute grid every config below is laid out on.
 DEVICE_GRID = (11, 10)
@@ -166,9 +167,9 @@ class MatmulConfig:
 # Every group runs at one sequence length, its frames packed into at most this many
 # tile-padded rows. The size is bounded by L1: a group's largest live set, the fused QKV
 # output beside the split heads, has to fit. 12 tile rows per residual-grid column also
-# meet the configs below: the QKV and fc1 output row blocks of 4 divide it, and the
-# projector's four-into-one fold leaves 33 tile rows, whose 4 per core its row blocks of 2
-# divide.
+# meet the configs below: the QKV and fc1 output row blocks of 4 divide it. After the
+# projector's 4-to-1 merge a group is 33 tile rows, 4 per core on 9 core rows, which
+# PROJECTOR_FC1's out_block_h of 2 divides.
 GROUP_SEQ_LEN = RESIDUAL_GRID.x * TILE * 12
 
 # Block sizes measured per matmul on a GROUP_SEQ_LEN-row group with the model's L1 load.
@@ -197,10 +198,10 @@ PROJECTOR_FC1_MATMUL = MatmulConfig((11, 9), in0_block_w=4, out_subblock_w=3, tr
 PROJECTOR_FC2_MATMUL = MatmulConfig((11, 9), in0_block_w=8, out_subblock_w=3, transpose_mcast=False)
 
 
-def as_weight(tensor, device, dtype=WEIGHT_DTYPE):
+def as_weight(tensor, device):
     """A ``[in, out]`` matmul weight, tiled in DRAM."""
     return ttnn.as_tensor(
-        tensor, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        tensor, dtype=WEIGHT_DTYPE, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
     )
 
 

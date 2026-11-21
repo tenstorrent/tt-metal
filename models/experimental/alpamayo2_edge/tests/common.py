@@ -6,9 +6,9 @@
 
 Inputs are one driving observation of synthetic frames: every camera of the driving
 profile, at its frame count, at the camera resolution. The reference runs in float32 on
-the checkpoint's bf16 weights; each module test feeds the TTNN module the reference's own input to that module,
-so a failure points at that module alone. Module tests run once per frame group the
-tower forms; the helpers take that group explicitly.
+the checkpoint's bf16 weights; each module test feeds the TTNN module the reference's
+own input to that module, so a failure points at that module alone. Module tests run
+once per frame group the tower forms; the helpers take that group explicitly.
 
 ``ALPAMAYO_VISION_NUM_LAYERS`` shortens the encoder for quick runs.
 """

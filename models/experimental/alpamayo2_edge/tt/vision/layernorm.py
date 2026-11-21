@@ -33,8 +33,8 @@ class TtLayerNorm(LightweightModule):
         self.bias = param("bias")
 
     def forward(self, x):
-        """A sharded input is normalized in its shards and keeps them; any other input comes back
-        interleaved in L1. Does not consume ``x``."""
+        """An input sharded like the residual stream is normalized in its shards and keeps them;
+        an interleaved input comes back interleaved in L1. Does not consume ``x``."""
         sharded = x.is_sharded()
         return ttnn.layer_norm(
             x,

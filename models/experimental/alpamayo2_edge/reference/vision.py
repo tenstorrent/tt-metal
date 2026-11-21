@@ -8,9 +8,8 @@ A standalone copy of the Cosmos3-Edge vision path from HF transformers
 (``models/cosmos3_edge/modeling_cosmos3_edge.py``, Apache-2.0): the packed
 SigLIP2 encoder (``vlm.model.visual``) and the 2x2 patch merger
 (``vlm.model.projector``), vendored so the reference does not depend on the
-installed transformers version. Module and parameter names
-match the checkpoint, so ``load_state_dict`` takes the HF keys with the
-prefix stripped.
+installed transformers version. Module and parameter names match the checkpoint,
+so ``load_state_dict`` takes the HF keys with the prefix stripped.
 
 Inputs are packed: every frame's patches are concatenated along dim 0, in
 the processor's block-major order (each 2x2 merge group is four consecutive
@@ -137,7 +136,7 @@ class PatchMerger(nn.Module):
         super().__init__()
         self.input_hidden_size = config.hidden_size
         self.merged_hidden_size = config.hidden_size * config.spatial_merge_size**2
-        self.norm = nn.LayerNorm(config.hidden_size, eps=1e-6)
+        self.norm = nn.LayerNorm(config.hidden_size, eps=config.projector_layer_norm_eps)
         self.linear_fc1 = nn.Linear(self.merged_hidden_size, config.projector_hidden_size)
         self.linear_fc2 = nn.Linear(config.projector_hidden_size, config.text_hidden_size)
 

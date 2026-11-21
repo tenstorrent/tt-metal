@@ -14,7 +14,6 @@ import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.experimental.alpamayo2_edge.tt.model_config import (
     ACTIVATION_MEMORY_CONFIG,
-    WEIGHT_DTYPE,
     MatmulConfig,
     as_bias,
     as_weight,
@@ -37,11 +36,11 @@ def linear_bias(state_dict, name, out_features=None):
 
 
 class TtLinear(LightweightModule):
-    def __init__(self, device, weight, bias, config: MatmulConfig, activation=None, weight_dtype=WEIGHT_DTYPE):
+    def __init__(self, device, weight, bias, config: MatmulConfig, activation=None):
         """``weight`` is ``[in, out]`` and ``bias`` ``[out]``, both already padded to whole tiles."""
         super().__init__()
         self.k, self.n = weight.shape
-        self.weight = as_weight(weight, device, weight_dtype)
+        self.weight = as_weight(weight, device)
         self.bias = as_bias(bias, device)
         self.config = config
         self.activation = activation

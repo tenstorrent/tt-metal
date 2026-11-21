@@ -7,6 +7,8 @@
 Host-side input preparation shared by the PyTorch reference and the TTNN model.
 """
 
+import math
+
 import torch
 import torch.nn.functional as F
 
@@ -16,7 +18,8 @@ def resize_position_embeddings(table: torch.Tensor, grid_thw: torch.Tensor, spat
 
     ``table`` is ``[side * side, hidden]``. Returns ``[sum(t * h * w), hidden]``.
     """
-    side = int(table.shape[0] ** 0.5)
+    side = math.isqrt(table.shape[0])
+    assert side * side == table.shape[0], f"{table.shape[0]} positions do not form a square grid"
     source_dtype = table.dtype
     # antialias is not implemented for bf16 on CPU.
     grid = table.reshape(side, side, -1).permute(2, 0, 1).unsqueeze(0).float()

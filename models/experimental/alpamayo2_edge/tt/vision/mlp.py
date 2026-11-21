@@ -4,7 +4,7 @@
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.experimental.alpamayo2_edge.tt.model_config import ACTIVATION, WEIGHT_DTYPE, MatmulConfig
+from models.experimental.alpamayo2_edge.tt.model_config import ACTIVATION, MatmulConfig
 from models.experimental.alpamayo2_edge.tt.vision.linear import TtLinear, linear_bias, linear_weight
 
 
@@ -24,8 +24,6 @@ class TtMLP(LightweightModule):
         hidden_features,
         fc1_config: MatmulConfig,
         fc2_config: MatmulConfig,
-        activation=ACTIVATION,
-        weight_dtype=WEIGHT_DTYPE,
     ):
         super().__init__()
         self.fc1 = TtLinear(
@@ -33,15 +31,13 @@ class TtMLP(LightweightModule):
             linear_weight(state_dict, fc1, out_features=hidden_features),
             linear_bias(state_dict, fc1, out_features=hidden_features),
             fc1_config,
-            activation=activation,
-            weight_dtype=weight_dtype,
+            activation=ACTIVATION,
         )
         self.fc2 = TtLinear(
             device,
             linear_weight(state_dict, fc2, in_features=hidden_features),
             linear_bias(state_dict, fc2),
             fc2_config,
-            weight_dtype=weight_dtype,
         )
 
     def forward(self, x):
