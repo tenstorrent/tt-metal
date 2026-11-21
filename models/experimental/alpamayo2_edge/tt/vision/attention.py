@@ -74,7 +74,7 @@ class TtVisionAttention(LightweightModule):
         )
         ttnn.deallocate(xqkv)
 
-        heads = ttnn.transformer.scaled_dot_product_attention(
+        attn = ttnn.transformer.scaled_dot_product_attention(
             q,
             k,
             v,
@@ -84,13 +84,13 @@ class TtVisionAttention(LightweightModule):
             scale=self.scale,
             compute_kernel_config=self.sdpa_config,
             program_config=self.sdpa_program_config,
+            # Heads side by side, the layout the output projection reads.
+            output_concat_heads=True,
         )
         ttnn.deallocate(q)
         ttnn.deallocate(k)
         ttnn.deallocate(v)
 
-        attn = ttnn.experimental.nlp_concat_heads(heads, memory_config=ACTIVATION_MEMORY_CONFIG)
-        ttnn.deallocate(heads)
         out = self.out_proj(attn)
         ttnn.deallocate(attn)
         return out

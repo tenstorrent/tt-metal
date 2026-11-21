@@ -20,15 +20,17 @@ RESIDUAL_GRID = ttnn.CoreGrid(x=11, y=9)
 # Fast GELU, fused into the matmul, for both the encoder MLP (tanh GELU in the reference) and the
 # projector (erf GELU).
 ACTIVATION = ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU, 1.0)
-# Small enough that SDPA's circular buffers fit below a group's activations in L1.
-SDPA_CHUNK = 128
+# Measured on a group's real frame windows; larger chunks no longer fit their circular
+# buffers next to the group's activations in L1.
+SDPA_Q_CHUNK = 64
+SDPA_K_CHUNK = 256
 # Rows per pass of the matmuls that read the residual stream unsharded; bounds each core's
 # output block so the circular buffers fit in L1.
 MATMUL_ROWS = 1056
 PROJECTOR_MATMUL_ROWS = 352
 # The projector folds four rows into one, and the result must still be whole tiles.
 MERGE_ROWS = 4
-SEQ_ALIGN = math.lcm(SDPA_CHUNK, MERGE_ROWS * TILE, RESIDUAL_GRID.x * TILE, MATMUL_ROWS)
+SEQ_ALIGN = math.lcm(MERGE_ROWS * TILE, RESIDUAL_GRID.x * TILE, MATMUL_ROWS)
 # Frames run through the tower in groups of at most this many patches, so a group's
 # largest live set (the fused QKV output next to the split heads) fits in L1.
 GROUP_MAX_PATCHES = SEQ_ALIGN
@@ -75,8 +77,8 @@ def sdpa_compute_config(device):
 def sdpa_program_config(device):
     return ttnn.SDPAProgramConfig(
         compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
-        q_chunk_size=SDPA_CHUNK,
-        k_chunk_size=SDPA_CHUNK,
+        q_chunk_size=SDPA_Q_CHUNK,
+        k_chunk_size=SDPA_K_CHUNK,
         exp_approx_mode=False,
     )
 
