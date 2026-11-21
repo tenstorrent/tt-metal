@@ -10,7 +10,7 @@ from models.experimental.alpamayo2_edge.tests.common import (
     reference_cu_seqlens,
     reference_embeddings,
     reference_tower,
-    to_device,
+    to_residual,
     to_host,
     vision_config,
     visual_state_dict,
@@ -26,6 +26,6 @@ def test_vision_attention(device):
     expected = layer.self_attn(x, reference_cu_seqlens())
 
     tt_model = TtVisionAttention(device, vision_config(), visual_state_dict(), "encoder.layers.0.self_attn.")
-    out = tt_model(to_device(x, device), window_bounds(device))
+    out = tt_model(to_residual(x, device), window_bounds(device))
 
     assert_pcc(expected, to_host(out, x.shape[0]))

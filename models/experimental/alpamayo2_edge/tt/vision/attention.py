@@ -17,6 +17,8 @@ from models.common.lightweightmodule import LightweightModule
 from models.experimental.alpamayo2_edge.tt.model_config import (
     ACTIVATION_MEMORY_CONFIG,
     OUT_PROJ_MATMUL,
+    QKV_MATMUL,
+    residual_memory_config,
     round_up_to_tile,
     sdpa_compute_config,
     sdpa_program_config,
@@ -46,20 +48,21 @@ class TtVisionAttention(LightweightModule):
             device,
             torch.cat([proj(n, "weight") for n in qkv]).T.contiguous(),
             torch.cat([proj(n, "bias") for n in qkv]),
+            QKV_MATMUL,
         )
         self.out_proj = TtLinear(
             device,
             pad_heads(state_dict[f"{prefix}out_proj.weight"].T).contiguous(),
             state_dict[f"{prefix}out_proj.bias"],
-            sharded=OUT_PROJ_MATMUL,
+            OUT_PROJ_MATMUL,
         )
 
         self.sdpa_config = sdpa_compute_config(device)
         self.sdpa_program_config = sdpa_program_config(device)
 
     def forward(self, x, cu_window_seqlens):
-        """``x`` ``[1, 1, S, hidden]``; ``cu_window_seqlens`` holds one window per frame plus the padded tail.
-        The output is sharded like the residual stream it is added to.
+        """``x`` ``[1, 1, S, hidden]``, sharded like the residual stream, as is the output.
+        ``cu_window_seqlens`` holds one window per frame plus the padded tail.
 
         Consumes ``x``: it is freed once the QKV projection has read it, to make room in L1 for the heads.
         """
@@ -91,6 +94,8 @@ class TtVisionAttention(LightweightModule):
         ttnn.deallocate(k)
         ttnn.deallocate(v)
 
-        out = self.out_proj(attn)
+        projected = self.out_proj(attn)
         ttnn.deallocate(attn)
+        out = ttnn.interleaved_to_sharded(projected, residual_memory_config(projected.shape[-2], projected.shape[-1]))
+        ttnn.deallocate(projected)
         return out

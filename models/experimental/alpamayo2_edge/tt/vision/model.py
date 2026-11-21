@@ -8,7 +8,7 @@ Attention never crosses a frame, so every frame passes through the tower on its 
 Frames run in groups of consecutive frames, each group as one packed sequence whose
 activations stay in L1 from the patch embedding to the projector. Within a group,
 ``cu_window_seqlens`` keeps attention inside each frame; the group is padded at the
-end to ``SEQ_ALIGN``, and the padding forms its own window so it never mixes with
+end to ``GROUP_SEQ_LEN``, and the padding forms its own window so it never mixes with
 real patches. A group's tokens come out in frame order, followed by its padding.
 """
 

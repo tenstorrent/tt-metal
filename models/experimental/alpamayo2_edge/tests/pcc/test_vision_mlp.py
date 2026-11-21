@@ -30,8 +30,8 @@ def test_vision_mlp(device):
         fc1="encoder.layers.0.mlp.fc1",
         fc2="encoder.layers.0.mlp.fc2",
         hidden_features=round_up_to_tile(vision_config().intermediate_size),
-        fc1_sharded=FC1_MATMUL,
-        fc2_sharded=FC2_MATMUL,
+        fc1_config=FC1_MATMUL,
+        fc2_config=FC2_MATMUL,
     )
     out = tt_model(to_residual(x, device))
 
