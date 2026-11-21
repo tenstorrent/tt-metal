@@ -225,7 +225,7 @@ Use this when moving a Mimir test onto the current tree. Copy the contract-test 
 
 Run the suite from `$TT_METAL_HOME`:
 
-`TT_METAL_SLOW_DISPATCH_MODE=1 ./build/test/tt_metal/unit_tests_context --gtest_filter=*MimirEmu*`
+`TT_METAL_SLOW_DISPATCH_MODE=1 ./build/test/tt_metal/unit_tests_grendel_emu --gtest_filter=*MimirEmu*`
 
 ### Package descriptor
 

@@ -93,7 +93,7 @@ Not shown:
 
 ```
 TT_METAL_OPERATION_TIMEOUT_SECONDS=60 TT_METAL_SLOW_DISPATCH_MODE=1 \
-  ./build/test/tt_metal/unit_tests_context \
+  ./build/test/tt_metal/unit_tests_grendel_emu \
   --gtest_filter=KeraunosEmu.EthernetKernelReadsMimirGddr
 ```
 

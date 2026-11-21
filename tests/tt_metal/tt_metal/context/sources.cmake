@@ -12,9 +12,8 @@ set(UNIT_TESTS_CONTEXT_SMOKE_SOURCES
 )
 
 if(TT_UMD_BUILD_GRENDEL_JTAG)
-    list(
-        APPEND
-        UNIT_TESTS_CONTEXT_SMOKE_SOURCES
+    set(UNIT_TESTS_GRENDEL_EMU_SOURCES
+        grendel_emu_gate.cpp
         test_mimir_emu.cpp
         test_keraunos_emu.cpp
         test_keraunos_watcher.cpp

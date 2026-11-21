@@ -22,6 +22,7 @@
 #include "impl/kernels/kernel.hpp"
 #include "llrt/hal.hpp"
 #include "dev_mem_map.h"
+#include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
