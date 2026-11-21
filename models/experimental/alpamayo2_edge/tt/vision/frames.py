@@ -20,6 +20,7 @@ import ttnn
 from models.experimental.alpamayo2_edge.tt.model_config import (
     GROUP_SEQ_LEN,
     SDPA_CONFIGS,
+    SdpaConfig,
     round_up_to_tile,
     sdpa_config,
 )
@@ -84,13 +85,14 @@ def plan_groups(grid_thw: torch.Tensor) -> list[FrameGroup]:
 class AttentionSegment:
     """``num_frames`` consecutive frames of ``patches`` patches each, padded to ``frame_rows`` rows,
     starting at row ``row_start``. ``mask`` is the additive key mask, ``[1, 1, frame_rows, frame_rows]``,
-    broadcast over the frames."""
+    broadcast over the frames; ``sdpa`` is the config the segment's batch is sized for."""
 
     row_start: int
     num_frames: int
     frame_rows: int
     patches: int
-    mask: ttnn.Tensor | None = None
+    mask: ttnn.Tensor
+    sdpa: SdpaConfig
 
     @property
     def rows(self) -> int:
@@ -115,9 +117,10 @@ class FrameLayoutCache:
     each lives in DRAM however many groups use it.
     """
 
-    def __init__(self, device, num_heads: int, padded_head_dim: int):
+    def __init__(self, device, width: int):
+        """``width`` is the attention output's, which the tail is concatenated with."""
         self.device = device
-        self.width = num_heads * padded_head_dim
+        self.width = width
         self._masks = {}
         self._tails = {}
 
@@ -151,10 +154,11 @@ class FrameLayoutCache:
             if frame_rows not in SDPA_CONFIGS:
                 logger.warning(f"no SDPA config measured for {frame_rows}-row frames; using the default")
             last = segments[-1] if segments else None
-            if last and last.patches == patches and last.num_frames < sdpa_config(frame_rows).frames:
+            if last and last.patches == patches and last.num_frames < last.sdpa.frames:
                 last.num_frames += 1
             else:
-                segments.append(AttentionSegment(row, 1, frame_rows, patches, self.key_mask(frame_rows, patches)))
+                mask = self.key_mask(frame_rows, patches)
+                segments.append(AttentionSegment(row, 1, frame_rows, patches, mask, sdpa_config(frame_rows)))
             row += frame_rows
         assert row <= GROUP_SEQ_LEN, f"{row} rows do not fit a {GROUP_SEQ_LEN}-row group; split with plan_groups"
         return FrameLayout(segments, self.tail(GROUP_SEQ_LEN - row) if row < GROUP_SEQ_LEN else None)

@@ -164,8 +164,11 @@ class MatmulConfig:
 
 
 # Every group runs at one sequence length, its frames packed into at most this many
-# tile-padded rows: 12 tile rows per residual-grid column, which the QKV and fc1 output
-# row blocks divide; the projector folds four rows into one, which leaves whole tiles.
+# tile-padded rows. The size is bounded by L1: a group's largest live set, the fused QKV
+# output beside the split heads, has to fit. 12 tile rows per residual-grid column also
+# meet the configs below: the QKV and fc1 output row blocks of 4 divide it, and the
+# projector's four-into-one fold leaves 33 tile rows, whose 4 per core its row blocks of 2
+# divide.
 GROUP_SEQ_LEN = RESIDUAL_GRID.x * TILE * 12
 
 # Block sizes measured per matmul on a GROUP_SEQ_LEN-row group with the model's L1 load.
@@ -174,20 +177,22 @@ GROUP_SEQ_LEN = RESIDUAL_GRID.x * TILE * 12
 # output is 36 tiles, which 9 cores split evenly and 10 or 11 do not, so those matmuls
 # use 9 columns or rows of cores.
 _RESIDUAL = (RESIDUAL_GRID.x, RESIDUAL_GRID.y)
+# Four passes of a quarter group each, the fastest measured; unrelated to the projector's
+# 2x2 merge.
 PATCH_EMBED_MATMUL = MatmulConfig(
     (9, 9), in0_block_w=4, out_subblock_w=4, transpose_mcast=False, max_rows=GROUP_SEQ_LEN // 4
 )
 QKV_MATMUL = MatmulConfig(_RESIDUAL, in0_block_w=2, out_subblock_w=4, transpose_mcast=True, out_block_h=4)
-# Its input is the 16 heads side by side, 16 x 96 = 1536 wide (48 tiles), which does not
-# split over the residual grid's 9 rows; it runs on interleaved L1 and its output is
-# resharded into the residual stream.
+# Its input is the 16 heads side by side, each head_dim of 72 padded to 96: 1536 wide
+# (48 tiles), which does not split over the residual grid's 9 rows. It runs on interleaved
+# L1 and its output is resharded into the residual stream.
 OUT_PROJ_MATMUL = MatmulConfig((9, 10), in0_block_w=4, out_subblock_w=4, transpose_mcast=False)
 FC1_MATMUL = MatmulConfig(
     _RESIDUAL, in0_block_w=4, out_subblock_w=3, transpose_mcast=True, out_block_h=4, sharded_output=True
 )
 FC2_MATMUL = MatmulConfig(_RESIDUAL, in0_block_w=3, out_subblock_w=4, transpose_mcast=True, sharded_output=True)
-# The projector runs a group's GROUP_SEQ_LEN / 4 merged rows in one pass on 11 x 9, so each
-# core holds several tile rows and reuses each weight block across them.
+# The projector runs a group's GROUP_SEQ_LEN / 4 merged rows in one pass on 11 x 9, so a
+# core holds up to four tile rows and reuses each weight block across them.
 PROJECTOR_FC1_MATMUL = MatmulConfig((11, 9), in0_block_w=4, out_subblock_w=3, transpose_mcast=False, out_block_h=2)
 PROJECTOR_FC2_MATMUL = MatmulConfig((11, 9), in0_block_w=8, out_subblock_w=3, transpose_mcast=False)
 

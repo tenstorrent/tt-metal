@@ -33,7 +33,7 @@ class TtPatchEmbed(LightweightModule):
         self._position_cache = {}
 
     def position_embeddings(self, grid_thw: torch.Tensor):
-        """The group of ``grid_thw``'s position embeddings, laid out like its patches; padded rows are zero."""
+        """Position embeddings for the frames in ``grid_thw``, packed like their patches; padded rows are zero."""
         key = tuple(map(tuple, grid_thw.tolist()))
         if key not in self._position_cache:
             positions = resize_position_embeddings(self.position_table, grid_thw, self.spatial_merge_size)

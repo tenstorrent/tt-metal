@@ -26,11 +26,15 @@ from models.experimental.alpamayo2_edge.tt.model_config import (
     QKV_MATMUL,
     round_up_to_tile,
     sdpa_compute_config,
-    sdpa_config,
     sharded_memory_config,
 )
 from models.experimental.alpamayo2_edge.tt.vision.frames import FrameLayout
 from models.experimental.alpamayo2_edge.tt.vision.linear import TtLinear
+
+
+def heads_width(config) -> int:
+    """Width of the attention output: every head side by side, each padded to whole tiles."""
+    return config.num_attention_heads * round_up_to_tile(config.head_dim)
 
 
 class TtVisionAttention(LightweightModule):
@@ -38,7 +42,7 @@ class TtVisionAttention(LightweightModule):
         super().__init__()
         self.num_heads = config.num_attention_heads
         self.head_dim = config.head_dim
-        self.padded_head_dim = round_up_to_tile(self.head_dim)
+        self.padded_head_dim = heads_width(config) // self.num_heads
         self.scale = self.head_dim**-0.5
 
         def pad_heads(t):
@@ -68,7 +72,7 @@ class TtVisionAttention(LightweightModule):
         )
 
         self.device = device
-        self.sdpa_config = sdpa_compute_config(device)
+        self.compute_config = sdpa_compute_config(device)
 
     def forward(self, x, layout: FrameLayout):
         """``x`` ``[1, 1, S, hidden]``, sharded like the residual stream, as is the output.
@@ -104,8 +108,8 @@ class TtVisionAttention(LightweightModule):
                 attn_mask=segment.mask,
                 scale=1.0,
                 memory_config=ACTIVATION_MEMORY_CONFIG,
-                compute_kernel_config=self.sdpa_config,
-                program_config=sdpa_config(segment.frame_rows).program_config(self.device),
+                compute_kernel_config=self.compute_config,
+                program_config=segment.sdpa.program_config(self.device),
                 output_concat_heads=True,
             )
             for t in (q, k, v):

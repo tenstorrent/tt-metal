@@ -33,8 +33,8 @@ class TtLayerNorm(LightweightModule):
         self.bias = param("bias")
 
     def forward(self, x):
-        """A residual-stream input is normalized in its shards; the output keeps the input's layout.
-        Does not consume ``x``."""
+        """A sharded input is normalized in its shards and keeps them; any other input comes back
+        interleaved in L1. Does not consume ``x``."""
         sharded = x.is_sharded()
         return ttnn.layer_norm(
             x,

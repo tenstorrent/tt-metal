@@ -18,7 +18,8 @@ import torch
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.experimental.alpamayo2_edge.tt.model_config import DEVICE_GRID, round_up_to_tile
+from models.experimental.alpamayo2_edge.tt.model_config import DEVICE_GRID
+from models.experimental.alpamayo2_edge.tt.vision.attention import heads_width
 from models.experimental.alpamayo2_edge.tt.vision.encoder import TtVisionEncoder
 from models.experimental.alpamayo2_edge.tt.vision.frames import (
     FrameLayout,
@@ -51,7 +52,7 @@ class TtVisionTower(LightweightModule):
         self.patch_embed = TtPatchEmbed(device, config, visual_state_dict)
         self.encoder = TtVisionEncoder(device, config, visual_state_dict)
         self.projector = TtProjector(device, config, projector_state_dict)
-        self.layouts = FrameLayoutCache(device, config.num_attention_heads, round_up_to_tile(config.head_dim))
+        self.layouts = FrameLayoutCache(device, heads_width(config))
 
     def prepare_inputs(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> list[GroupInputs]:
         """Group, pad and upload packed patches ``[n, patch_dim]`` and their frame layout."""
