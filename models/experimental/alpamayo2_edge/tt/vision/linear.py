@@ -36,8 +36,9 @@ def linear_bias(state_dict, name, out_features=None):
 
 
 class TtLinear(LightweightModule):
-    def __init__(self, device, weight, bias, config: MatmulConfig, activation=None):
-        """``weight`` is ``[in, out]`` and ``bias`` ``[out]``, both already padded to whole tiles."""
+    def __init__(self, device, weight, bias, config: MatmulConfig, residual: ttnn.CoreGrid, activation=None):
+        """``weight`` is ``[in, out]`` and ``bias`` ``[out]``, both already padded to whole tiles.
+        ``residual`` is the residual grid, for configs that run or write on it."""
         super().__init__()
         self.k, self.n = weight.shape
         self.weight = as_weight(weight, device)
@@ -45,7 +46,7 @@ class TtLinear(LightweightModule):
         self.config = config
         self.activation = activation
         self.compute_config = matmul_compute_config(device)
-        self.device = device
+        self.residual = residual
 
     def forward(self, x):
         """Does not consume ``x``."""
@@ -59,10 +60,10 @@ class TtLinear(LightweightModule):
             self.weight,
             bias=self.bias,
             dtype=ttnn.bfloat16,
-            memory_config=sharded_memory_config(rows, self.n, self.device)
+            memory_config=sharded_memory_config(rows, self.n, self.residual)
             if self.config.sharded_output
             else ACTIVATION_MEMORY_CONFIG,
-            program_config=self.config.program_config(chunk, self.n, self.device, self.activation),
+            program_config=self.config.program_config(chunk, self.n, self.residual, self.activation),
             compute_kernel_config=self.compute_config,
         )
         if rows > chunk:

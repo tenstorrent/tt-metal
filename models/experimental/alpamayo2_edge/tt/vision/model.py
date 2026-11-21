@@ -18,7 +18,6 @@ import torch
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.experimental.alpamayo2_edge.tt.model_config import GROUP_SEQ_LEN, TILE, residual_grid
 from models.experimental.alpamayo2_edge.tt.vision.attention import heads_width
 from models.experimental.alpamayo2_edge.tt.vision.encoder import TtVisionEncoder
 from models.experimental.alpamayo2_edge.tt.vision.frames import (
@@ -41,17 +40,15 @@ class GroupInputs:
 
 
 class TtVisionTower(LightweightModule):
-    """``prepare_inputs`` groups the frames and uploads them once per set of frame grids;
-    ``forward`` runs the groups and does not consume their inputs, so it can be called, or
-    traced and replayed, on the same ``GroupInputs``; ``tokens_to_torch`` drops the padding.
+    """``prepare_inputs`` groups and uploads the frames; their position embeddings and frame
+    layouts are built once per set of frame grids. ``forward`` runs the groups and does not
+    consume their inputs, so it can run again on the same ``GroupInputs``. A captured trace
+    reads the patch tensors it was captured on: new frames are copied into those tensors, not
+    passed through a new ``prepare_inputs``. ``tokens_to_torch`` drops the padding.
     """
 
     def __init__(self, device, config, visual_state_dict, projector_state_dict):
         super().__init__()
-        columns = residual_grid(device).x
-        assert (
-            GROUP_SEQ_LEN // TILE % columns == 0
-        ), f"a {GROUP_SEQ_LEN}-row group does not split over {columns} core columns"
         self.device = device
         self.config = config
         self.patch_embed = TtPatchEmbed(device, config, visual_state_dict)

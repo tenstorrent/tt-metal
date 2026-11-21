@@ -17,7 +17,6 @@ class TtLayerNorm(LightweightModule):
         super().__init__()
         self.eps = eps
         self.compute_config = norm_compute_config(device)
-        self.device = device
 
         def param(name):
             # One tile row of the parameter, broadcast over the sequence by the kernel.
@@ -36,15 +35,18 @@ class TtLayerNorm(LightweightModule):
     def forward(self, x):
         """An input sharded like the residual stream is normalized in its shards and keeps them;
         an interleaved input comes back interleaved in L1. Does not consume ``x``."""
-        sharded = x.is_sharded()
+        program_config = None
+        if x.is_sharded():
+            shards = x.memory_config().shard_spec.grid.bounding_box().grid_size()
+            program_config = residual_layernorm_program_config(
+                x.shape[-2], x.shape[-1], ttnn.CoreGrid(x=shards.x, y=shards.y)
+            )
         return ttnn.layer_norm(
             x,
             epsilon=self.eps,
             weight=self.weight,
             bias=self.bias,
-            memory_config=x.memory_config() if sharded else ACTIVATION_MEMORY_CONFIG,
-            program_config=residual_layernorm_program_config(x.shape[-2], x.shape[-1], self.device)
-            if sharded
-            else None,
+            memory_config=x.memory_config() if program_config else ACTIVATION_MEMORY_CONFIG,
+            program_config=program_config,
             compute_kernel_config=self.compute_config,
         )

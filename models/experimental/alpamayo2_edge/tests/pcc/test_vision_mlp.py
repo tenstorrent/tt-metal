@@ -18,7 +18,7 @@ from models.experimental.alpamayo2_edge.tests.common import (
     vision_config,
     visual_state_dict,
 )
-from models.experimental.alpamayo2_edge.tt.model_config import FC1_MATMUL, FC2_MATMUL, round_up_to_tile
+from models.experimental.alpamayo2_edge.tt.model_config import FC1_MATMUL, FC2_MATMUL, residual_grid, round_up_to_tile
 from models.experimental.alpamayo2_edge.tt.vision.mlp import TtMLP
 
 
@@ -37,6 +37,7 @@ def test_vision_mlp(device, group):
         hidden_features=round_up_to_tile(vision_config().intermediate_size),
         fc1_config=FC1_MATMUL,
         fc2_config=FC2_MATMUL,
+        residual=residual_grid(device, vision_config().hidden_size),
     )
     out = tt_model(to_residual(x, group, device))
 

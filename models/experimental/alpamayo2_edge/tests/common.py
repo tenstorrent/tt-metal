@@ -28,7 +28,7 @@ from models.experimental.alpamayo2_edge.reference.preprocessing import (
     preprocess_frames,
 )
 from models.experimental.alpamayo2_edge.reference.vision import VisionTower, cu_seqlens_from_grid
-from models.experimental.alpamayo2_edge.tt.model_config import sharded_memory_config
+from models.experimental.alpamayo2_edge.tt.model_config import residual_grid, sharded_memory_config
 from models.experimental.alpamayo2_edge.tt.vision.attention import heads_width
 from models.experimental.alpamayo2_edge.tt.vision.frames import (
     FrameGroup,
@@ -139,7 +139,9 @@ def to_device(x: torch.Tensor, group: FrameGroup, device) -> ttnn.Tensor:
 def to_residual(x: torch.Tensor, group: FrameGroup, device) -> ttnn.Tensor:
     """Like ``to_device``, sharded like the residual stream."""
     tt = to_device(x, group, device)
-    return ttnn.to_memory_config(tt, sharded_memory_config(tt.shape[-2], tt.shape[-1], device))
+    return ttnn.to_memory_config(
+        tt, sharded_memory_config(tt.shape[-2], tt.shape[-1], residual_grid(device, vision_config().hidden_size))
+    )
 
 
 def group_layout(group: FrameGroup, device):

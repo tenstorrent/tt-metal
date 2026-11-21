@@ -4,7 +4,11 @@
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.experimental.alpamayo2_edge.tt.model_config import ACTIVATION_MEMORY_CONFIG, sharded_memory_config
+from models.experimental.alpamayo2_edge.tt.model_config import (
+    ACTIVATION_MEMORY_CONFIG,
+    residual_grid,
+    sharded_memory_config,
+)
 from models.experimental.alpamayo2_edge.tt.vision.block import TtVisionBlock
 from models.experimental.alpamayo2_edge.tt.vision.layernorm import TtLayerNorm
 
@@ -14,7 +18,7 @@ class TtVisionEncoder(LightweightModule):
 
     def __init__(self, device, config, state_dict):
         super().__init__()
-        self.device = device
+        self.residual = residual_grid(device, config.hidden_size)
         self.layers = [
             TtVisionBlock(device, config, state_dict, f"encoder.layers.{i}.") for i in range(config.num_hidden_layers)
         ]
@@ -22,7 +26,7 @@ class TtVisionEncoder(LightweightModule):
 
     def forward(self, x, layout):
         """``x`` ``[1, 1, S, hidden]`` interleaved; it is consumed. The output is interleaved too, for the projector."""
-        sharded = ttnn.interleaved_to_sharded(x, sharded_memory_config(x.shape[-2], x.shape[-1], self.device))
+        sharded = ttnn.interleaved_to_sharded(x, sharded_memory_config(x.shape[-2], x.shape[-1], self.residual))
         ttnn.deallocate(x)
         x = sharded
         for layer in self.layers:

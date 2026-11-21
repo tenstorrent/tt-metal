@@ -4,7 +4,7 @@
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.experimental.alpamayo2_edge.tt.model_config import FC1_MATMUL, FC2_MATMUL, round_up_to_tile
+from models.experimental.alpamayo2_edge.tt.model_config import FC1_MATMUL, FC2_MATMUL, residual_grid, round_up_to_tile
 from models.experimental.alpamayo2_edge.tt.vision.attention import TtVisionAttention
 from models.experimental.alpamayo2_edge.tt.vision.layernorm import TtLayerNorm
 from models.experimental.alpamayo2_edge.tt.vision.mlp import TtMLP
@@ -27,6 +27,7 @@ class TtVisionBlock(LightweightModule):
             hidden_features=round_up_to_tile(config.intermediate_size),
             fc1_config=FC1_MATMUL,
             fc2_config=FC2_MATMUL,
+            residual=residual_grid(device, config.hidden_size),
         )
 
     def forward(self, x, layout):

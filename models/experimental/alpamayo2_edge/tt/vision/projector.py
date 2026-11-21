@@ -10,6 +10,7 @@ from models.experimental.alpamayo2_edge.tt.model_config import (
     ACTIVATION_MEMORY_CONFIG,
     PROJECTOR_FC1_MATMUL,
     PROJECTOR_FC2_MATMUL,
+    residual_grid,
 )
 from models.experimental.alpamayo2_edge.tt.vision.layernorm import TtLayerNorm
 from models.experimental.alpamayo2_edge.tt.vision.mlp import TtMLP
@@ -28,6 +29,7 @@ class TtProjector(LightweightModule):
             hidden_features=config.projector_hidden_size,
             fc1_config=PROJECTOR_FC1_MATMUL,
             fc2_config=PROJECTOR_FC2_MATMUL,
+            residual=residual_grid(device, config.hidden_size),
         )
 
     def forward(self, x):

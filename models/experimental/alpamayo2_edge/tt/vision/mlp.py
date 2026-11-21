@@ -24,6 +24,7 @@ class TtMLP(LightweightModule):
         hidden_features,
         fc1_config: MatmulConfig,
         fc2_config: MatmulConfig,
+        residual: ttnn.CoreGrid,
     ):
         super().__init__()
         self.fc1 = TtLinear(
@@ -31,6 +32,7 @@ class TtMLP(LightweightModule):
             linear_weight(state_dict, fc1, out_features=hidden_features),
             linear_bias(state_dict, fc1, out_features=hidden_features),
             fc1_config,
+            residual,
             activation=ACTIVATION,
         )
         self.fc2 = TtLinear(
@@ -38,6 +40,7 @@ class TtMLP(LightweightModule):
             linear_weight(state_dict, fc2, in_features=hidden_features),
             linear_bias(state_dict, fc2),
             fc2_config,
+            residual,
         )
 
     def forward(self, x):

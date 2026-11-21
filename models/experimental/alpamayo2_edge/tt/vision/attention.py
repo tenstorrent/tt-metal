@@ -25,6 +25,7 @@ from models.experimental.alpamayo2_edge.tt.model_config import (
     OUT_PROJ_MATMUL,
     QKV_MATMUL,
     round_up_to_tile,
+    residual_grid,
     sdpa_compute_config,
     sharded_memory_config,
 )
@@ -43,6 +44,7 @@ class TtVisionAttention(LightweightModule):
         self.num_heads = config.num_attention_heads
         self.head_dim = config.head_dim
         self.padded_head_dim = round_up_to_tile(self.head_dim)
+        self.residual = residual_grid(device, config.hidden_size)
         self.scale = self.head_dim**-0.5
 
         def pad_heads(t):
@@ -63,12 +65,14 @@ class TtVisionAttention(LightweightModule):
             torch.cat([proj(n, "weight") for n in qkv]).T.contiguous(),
             torch.cat([proj(n, "bias") for n in qkv]),
             QKV_MATMUL,
+            self.residual,
         )
         self.out_proj = TtLinear(
             device,
             pad_heads(state_dict[f"{prefix}out_proj.weight"].T).contiguous(),
             state_dict[f"{prefix}out_proj.bias"],
             OUT_PROJ_MATMUL,
+            self.residual,
         )
 
         self.device = device
@@ -127,7 +131,7 @@ class TtVisionAttention(LightweightModule):
         projected = self.out_proj(attn)
         ttnn.deallocate(attn)
         out = ttnn.interleaved_to_sharded(
-            projected, sharded_memory_config(projected.shape[-2], projected.shape[-1], self.device)
+            projected, sharded_memory_config(projected.shape[-2], projected.shape[-1], self.residual)
         )
         ttnn.deallocate(projected)
         return out
