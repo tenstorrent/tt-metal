@@ -127,3 +127,26 @@ Verdict: no VAE lever reaches 0.3 s per clip.
   wait share x 23.3 ms x 200 calls per clip. Cross-checks: lofi0 op time against 23.3 ms, hifi2 against
   30.5 ms (job 702), lofi2 against lofi0 (instrumentation overhead).
 - Then: the ranked lever list here and in the hand-off, a follow-up per 'go' lever, and the o80 receipt.
+
+## For a continuation: only what is left (2026-11-21 01:27 PST)
+
+- Broker jobs (blx06): job 100 = arm lofi2 (queued 01:22 PST). The chain submits lofi0 and hifi2 itself;
+  their ids appear in tt-project/t748/chain748.state and chain748.results (ignored by git, on blx04).
+- Output: on blx06 /home/smarton/fasth3/data/t748/out_<arm>/ (<arm>.log, key.txt, driver.json,
+  profile_log_device.csv, complete). Reduced files (table.txt, summary.json, reduce.log) are written there
+  and copied to blx04 /home/smarton/fasth3/data/t748/out_<arm>/ by the chain.
+- The chain is done when tt-project/t748/chain748.done exists (it holds the exit code: 0, 21, 22 or 40).
+  Probe: tt-project/harness/bin/ttp detach --check tt-project/state/runs/2849/chain748.rc
+- If the chain died before reducing an arm whose job completed, the commands still to run are (CPU only):
+    tt-project/t702/blx06-sh.sh "bash /home/smarton/fasth3/tt-metal/tt-project/t748/post748.sh <arm>"
+    rsync -a --max-size=20m --exclude=home --exclude='*.csv' -e "ssh -o BatchMode=yes" \
+      g14blx06:/home/smarton/fasth3/data/t748/out_<arm>/ /home/smarton/fasth3/data/t748/out_<arm>/
+  A missing arm: relaunch the same chain (it adopts recorded jobs):
+    ttp detach chain748 --idle-ok "waits on the blx06 broker" -- bash tt-project/t748/chain748.sh
+- Then the one judging step: read out_<arm>/table.txt (SUMMARY lines first), write the ranked lever list
+  with go/no-go below, one follow-up per 'go' lever, ttp obligation receipt o80. Do not rerun anything
+  that already has a table.txt.
+- Done so far and not to redo: the VAE sizing (above; no VAE lever reaches 0.3 s per clip), the
+  instrumented build and its staging (ledger #5670), the scripts.
+- Sizing fact for the list: at LoFi t2v runs 1902 ms per step (#707), ring attention 50 x 23.3 ms =
+  1.17 s of it, 4.66 s per clip. 0.3 s per clip = 1.5 ms of the 23.3 ms call (6.4%).
