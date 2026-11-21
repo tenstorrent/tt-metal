@@ -26,10 +26,9 @@ ran eagerly), a warning is logged once, and serving goes on; a key whose capture
 is never captured again (it cannot fit). trace_memory() reports the trace region's use (ttnn.get_memory_view);
 every capture logs its time and the trace region bytes its trace took (StepTrace.capture_stats).
 
-Bounds: at most MAX_SPLIT_TRACES / MAX_SLOT_PREFILL_TRACES live traces per kind (env QWEN38_MAX_SPLIT_TRACES /
-QWEN38_MAX_SLOT_PREFILL_TRACES; least recently used released first), and after the captures the
-persistent step inputs not read by a live trace are freed (RowSplitMesh.retain_inputs), so the inputs' DRAM follows the
-kept traces' chunk sizes instead of every chunk size ever seen. The traces share the mesh's trace region with the decode
+Bounds: at most MAX_SPLIT_TRACES live traces (env QWEN38_MAX_SPLIT_TRACES; least recently used released first), and
+after the captures the persistent step inputs not read by a live trace are freed (RowSplitMesh.retain_inputs), so the
+inputs' DRAM follows the kept traces' chunk sizes instead of every chunk size ever seen. The traces share the mesh's trace region with the decode
 traces (slot_trace.TRACE_REGION_SIZE).
 """
 
@@ -44,7 +43,6 @@ from models.demos.qwen38_flash_next.tt.step_inputs import recorded_keys
 
 # Live traces kept at most per kind (each holds its step's commands in the trace region and pins its inputs).
 MAX_SPLIT_TRACES = int(os.environ.get("QWEN38_MAX_SPLIT_TRACES", "8"))
-MAX_SLOT_PREFILL_TRACES = int(os.environ.get("QWEN38_MAX_SLOT_PREFILL_TRACES", "8"))
 
 
 def trace_memory(mesh):
@@ -63,11 +61,6 @@ def trace_memory(mesh):
 def trace_split_enabled():
     """TT_QWEN38_TRACE_SPLIT=1: trace the row-split prefill steps of the slot layout (default off)."""
     return os.environ.get("TT_QWEN38_TRACE_SPLIT", "0") == "1"
-
-
-def trace_slot_prefill_enabled():
-    """TT_QWEN38_TRACE_SLOT_PREFILL=1: trace the passes of prefill_slots (default off)."""
-    return os.environ.get("TT_QWEN38_TRACE_SLOT_PREFILL", "0") == "1"
 
 
 class StepTrace:
@@ -249,29 +242,4 @@ class SplitStepTrace(StepTrace):
                 out.append((layer.ple_state, "token_context"))
             if not layer.is_linear:
                 out += [(layer.attention.indexer, name) for name in ("_pos", "_rope_offset")]
-        return out
-
-
-class SlotPassTrace(StepTrace):
-    """Passes of prefill_slots (slots.SlotPass, key: start, length, participating columns): the same scheme as the
-    split steps. A pass's host side is the n-gram contexts of the users that take part (DecoderLayer.slot_host_effects).
-    """
-
-    default_max_traces = MAX_SLOT_PREFILL_TRACES
-
-    def run(self, step):
-        return self.model._run_slot_layers(step)
-
-    def host_effects(self, step):
-        for layer in self.model.layers:
-            layer.slot_host_effects(step)
-
-    def input_store(self):
-        return self.model._slot_inputs()
-
-    def host_state(self):
-        out = []
-        for layer in self.model.layers:
-            if layer.ple is not None:
-                out += [(state, "token_context") for state in layer.ple_states]
         return out

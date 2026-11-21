@@ -167,7 +167,7 @@ def test_missing_shard_without_hub_repo_raises(checkpoint, expect_error):
     assert "layers.0.mlp.experts.gate_up_proj" in sd
 
 
-@pytest.mark.parametrize(("value", "expected"), [(None, False), ("0", False), ("1", True)], ids=["unset", "0", "1"])
+@pytest.mark.parametrize(("value", "expected"), [(None, True), ("0", False), ("1", True)], ids=["unset", "0", "1"])
 def test_sparse_fabric2d_switch_reaches_the_moe_config(checkpoint, monkeypatch, value, expected):
     """QWEN38_SPARSE_FABRIC2D (the switch demo.open_galaxy reads to raise the fabric payload) also turns on the
     fabric-2D sparse MoE: model args -> MoEConfig.from_args, as the model builds its MoE layers."""

@@ -185,13 +185,11 @@ def test_trace_caps_come_from_the_env(monkeypatch):
     import importlib
 
     monkeypatch.setenv("QWEN38_MAX_SPLIT_TRACES", "3")
-    monkeypatch.setenv("QWEN38_MAX_SLOT_PREFILL_TRACES", "5")
     module = importlib.reload(split_trace)
     try:
-        assert module.SplitStepTrace.default_max_traces == 3 and module.SlotPassTrace.default_max_traces == 5
+        assert module.SplitStepTrace.default_max_traces == 3
     finally:
         monkeypatch.delenv("QWEN38_MAX_SPLIT_TRACES")
-        monkeypatch.delenv("QWEN38_MAX_SLOT_PREFILL_TRACES")
         importlib.reload(split_trace)
 
 

@@ -31,6 +31,7 @@ Qwen36DecoderLayer (models/demos/blackhole/qwen36/tt/layer.py) is the structural
 replaced here by the hyper-connections.
 """
 
+import math
 import os
 from pathlib import Path
 
@@ -153,6 +154,7 @@ class Qwen38FlashNextDecoderLayer:
                 _sub(sd, name),
                 eps=args.norm_eps,
                 cache_dir=None if cache_dir is None else cache_dir / name,
+                fused=getattr(args, "hc_fused", False),
             )
 
         self.attn_hc = hc("attn_hyper_connection")
@@ -261,6 +263,94 @@ class Qwen38FlashNextDecoderLayer:
         state.conv_history = ttnn.clone(self.ple_state.conv_history)  # the split's buffer stays for the next one
         self._put_history(c)  # consumes the copy
 
+    # ---- Prefix-cache snapshots (tt/prefix_cache.py) ----
+
+    def init_snapshots(self, size):
+        """A pool of `size` snapshots per user of this layer's resumable state (allocated once, before any decode
+        trace): the GDN recurrent state and conv carry, the PLE conv history. The attention KV needs none (the chip
+        keeps it) and the PLE n-gram context is rebuilt from the prompt (resume_ngram)."""
+        if self.is_linear:
+            self.attention.init_snapshots(size)
+        self._ple_snapshots = None
+        if self.ple is not None:
+            cfg = self.ple.cfg
+            self._ple_snapshots = [
+                [
+                    ttnn.from_torch(  # as one user's batch of ple_history: TILE fp32 [1, 1, L, C]
+                        torch.zeros(1, 1, cfg.history_len, cfg.channels, dtype=torch.float32),
+                        dtype=ttnn.float32,
+                        layout=ttnn.TILE_LAYOUT,
+                        device=self.mesh,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+                    )
+                    for _ in range(size)
+                ]
+                for _ in range(self.slot_users)
+            ]
+
+    def snapshot_bytes(self):
+        """Device bytes of one snapshot entry of one user, per chip."""
+        total = self.attention.snapshot_bytes() if self.is_linear else 0
+        if self.ple is not None:
+            rows = math.ceil(self.ple.cfg.history_len / ttnn.TILE_SIZE)
+            cols = math.ceil(self.ple.cfg.channels / ttnn.TILE_SIZE)
+            tiles = rows * cols
+            total += tiles * ttnn.TILE_SIZE * ttnn.TILE_SIZE * 4  # TILE fp32
+        return total
+
+    def _select_history(self, dst, src, rows):
+        """TILE fp32 [1, 1, L, C] dst := src on the mesh rows `rows`, dst elsewhere (exact: x * 1 + y * 0) -> the new
+        tensor (the caller owns it; dst and src are unchanged)."""
+        on = self._row_values(torch.as_tensor(rows).float(), ttnn.float32)
+        off = self._row_values((~torch.as_tensor(rows)).float(), ttnn.float32)
+        new_part = ttnn.multiply(src, on)
+        old_part = ttnn.multiply(dst, off)
+        out = ttnn.add(new_part, old_part)
+        for t in (on, off, new_part, old_part):
+            ttnn.deallocate(t)
+        return out
+
+    def save_snapshot(self, c, rows, entry):
+        """Snapshot user c's state into its pool entry `entry` on the mesh rows `rows` (bool [rows]).
+
+        Reads user c's PLE conv history straight from ple_history, so it must run where ple_history is authoritative
+        for c: between slot passes (the model saves after each prefill pass), never between a _take_history(c) and its
+        _put_history(c), and never during a row split of c (its history is in ple_state until end_slot_split; the
+        row-split prefill saves no snapshots)."""
+        if self.is_linear:
+            self.attention.save_rows(c, rows, entry)
+        if self.ple is not None:
+            assert self.ple_states[c].conv_history is None, f"save_snapshot: user {c}'s history is taken, not put back"
+            dst = self._ple_snapshots[c][entry]
+            h = self.ple_history  # [users, 1, L, C]: batch c is user c
+            hist = ttnn.slice(h, (c, 0, 0, 0), (c + 1, 1, h.shape[-2], h.shape[-1]))
+            out = self._select_history(dst, hist, rows)
+            ttnn.copy(out, dst)
+            for t in (hist, out):
+                ttnn.deallocate(t)
+
+    def restore_snapshot(self, c, rows, entry):
+        """User c's state from its pool entry `entry` on the mesh rows `rows`; the other rows keep theirs."""
+        if self.is_linear:
+            self.attention.restore_rows(c, rows, entry)
+        if self.ple is not None:
+            self._take_history(c)
+            state = self.ple_states[c]
+            restored = self._select_history(state.conv_history, self._ple_snapshots[c][entry], rows)
+            ttnn.deallocate(state.conv_history)
+            state.conv_history = restored
+            self._put_history(c)  # consumes it
+
+    def resume_ngram(self, c, contexts):
+        """Resumed users of column c: {mesh row: the n-gram context at the resume position (its ngram_size - 1
+        prompt tokens before it)}."""
+        if self.ple is None:
+            return
+        state = self.ple_states[c]
+        for r, context in contexts.items():
+            state.token_context[r] = torch.as_tensor(context, dtype=torch.long)
+
     def _take_history(self, c):
         """User c's conv history out of ple_history, as its PLEUserState's [1, 1, L, C] TILE fp32 (a copy)."""
         h = self.ple_history
@@ -307,26 +397,15 @@ class Qwen38FlashNextDecoderLayer:
         parts = []
         for c, h_c in enumerate(self._segments(h, n)):
             state, ids = self.ple_states[c], slots.ids[:, c]
-            if slots.valid[:, c].any() and slots.persistent:
-                # Pass inputs: the n-gram embeddings from the column's context before the pass, and
-                # the history pick; the context moves on in slot_host_effects (what a replay of the pass still runs).
-                self._take_history(c)
-                emb_dtype = self.ngram.dtype if self.ngram.dtype is not None else ttnn.bfloat16
-                emb = slots.input(
-                    ("ple_ngram", self.layer_idx, c), lambda s, c=c: self._slot_ngram_host(s, c), emb_dtype
-                )
-                select = slots.input(
-                    ("ple_select", c, hist, n), lambda s, c=c: _history_select(s, c, hist), ttnn.bfloat16
-                )
-                parts.append(state.ple_forward(self.ple, h_c, emb, history_select=select))
-                if not slots.capturing:
-                    self._advance_slot_context(slots, c)
-                self._put_history(c)
-            elif slots.valid[:, c].any():
+            if slots.valid[:, c].any():
                 self._take_history(c)
                 valid = slots.valid[:, c]
                 emb = state.ngram_forward_rows(self.ngram, ids, valid)
-                select = self._row_values(_history_select(slots, c, hist), ttnn.bfloat16)  # [1, hist, hist + n] per row
+                # Next history: the hist inputs up to each row's last valid token ([history | chunk] rows v .. v+hist).
+                sel = torch.zeros(valid.shape[0], hist, hist + n)
+                for r, v in enumerate(valid.tolist()):
+                    sel[r, torch.arange(hist), v + torch.arange(hist)] = 1.0
+                select = self._row_values(sel, ttnn.bfloat16)  # [1, 1, hist, hist + n] per row
                 parts.append(state.ple_forward(self.ple, h_c, emb, history_select=select))
                 ttnn.deallocate(select)
                 ttnn.deallocate(emb)
@@ -335,28 +414,6 @@ class Qwen38FlashNextDecoderLayer:
                 parts.append(None)
             ttnn.deallocate(h_c)
         return self._join(parts)
-
-    def _slot_ngram_host(self, slots, c):
-        """Host n-gram embeddings [rows, 1, N, E] of column c's users in a prefill pass, from their contexts before it
-        (as PLEUserState.ngram_forward_rows uploads them)."""
-        host, _ = self.ngram.forward_host(slots.ids[:, c], previous_context=self.ple_states[c].token_context)
-        return host.reshape(host.shape[0], 1, host.shape[1], host.shape[2])
-
-    def _advance_slot_context(self, slots, c):
-        """Column c's n-gram contexts after a prefill pass: each row's moves on by its valid tokens (0: unchanged)."""
-        state, ids = self.ple_states[c], torch.as_tensor(slots.ids[:, c], dtype=torch.long)
-        k = state.token_context.shape[1]
-        for r, v in enumerate(torch.as_tensor(slots.valid[:, c]).tolist()):
-            state.token_context[r] = torch.cat([state.token_context[r], ids[r, :v]])[-k:]
-
-    def slot_host_effects(self, slots):
-        """Everything a prefill pass of the slots changes on the host (no device work): what a trace replay of the
-        pass still runs (split_trace.SlotPassTrace). The eager pass does the same from inside its forward."""
-        if self.ple is None:
-            return
-        for c in range(self.slot_users):
-            if slots.valid[:, c].any():
-                self._advance_slot_context(slots, c)
 
     def decode_ngram(self, ids, active):
         """The n-gram embeddings of one decode token per user -> [1, 1, users, E] per mesh row (user u's in row u).
@@ -414,7 +471,7 @@ class Qwen38FlashNextDecoderLayer:
             return ttnn.reshape(y, (1, 1, y.shape[-2], y.shape[-1]))
         n = slots.n_tokens
         if gdn_row_prefill():  # every user of the row in one pass (Qwen38GatedDeltaNet.forward_prefill_users)
-            return self.attention.forward_prefill_users(x, slots.valid, step=slots)
+            return self.attention.forward_prefill_users(x, slots.valid)
         parts = []
         for c, x_c in enumerate(self._segments(x, n)):
             if slots.valid[:, c].any():
@@ -694,14 +751,3 @@ class Qwen38FlashNextDecoderLayer:
             tuple(out.shape) == residual
         ), f"layer {self.layer_idx}: new residual {tuple(out.shape)}, expected {residual}"
         return out
-
-
-def _history_select(slots, c, hist):
-    """One-hot [rows, hist, hist + N] per mesh row: the next PLE conv history of column c's users is the hist inputs
-    up to each row's last valid token ([history | chunk] rows v .. v + hist; v = 0: the history it had)."""
-    n = slots.n_tokens
-    valid = torch.as_tensor(slots.valid[:, c])
-    sel = torch.zeros(valid.shape[0], hist, hist + n)
-    for r, v in enumerate(valid.tolist()):
-        sel[r, torch.arange(hist), v + torch.arange(hist)] = 1.0
-    return sel

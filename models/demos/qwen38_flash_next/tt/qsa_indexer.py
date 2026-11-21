@@ -575,10 +575,9 @@ class Qwen38QSAIndexer:
             else:
                 kept = ttnn.slice(scores, (0, 0, lo - start - a, 0), (1, 1, hi - start - a, n_blocks))
                 ttnn.deallocate(scores)
-            query, owned = self._query_positions(lo, hi)
+            query = self._put_float(torch.arange(lo, hi), (1, 1, -1, 1))
             unseen = ttnn.gt(last_token, query)
-            if owned:
-                ttnn.deallocate(query)
+            ttnn.deallocate(query)
             candidates = ttnn.where(unseen, float("-inf"), kept)
             ttnn.deallocate(unseen)
             ttnn.deallocate(kept)
@@ -609,10 +608,6 @@ class Qwen38QSAIndexer:
         if n_blocks == held:
             return self._last_tokens
         return ttnn.slice(self._last_tokens, (0, 0, 0, 0), (1, 1, 1, n_blocks))
-
-    def _query_positions(self, lo, hi):
-        """fp32 [1, 1, hi - lo, 1]: the positions of the queries lo .. hi - 1 -> (tensor, whether the caller frees it)."""
-        return self._put_float(torch.arange(lo, hi), (1, 1, -1, 1)), True
 
     def _put_float(self, values, shape):
         """Small fp32 TILE constant (positions are exact in fp32 below 2^24)."""

@@ -6,8 +6,6 @@ QWEN38_REAL_WEIGHTS=1.
 
 - test_traced_split_real_weights: the row split (prefill_slot_split) of one user, ISL QWEN38_TRACE_SPLIT_ISLS
   (default 4096, 8192, 32768).
-- test_traced_slot_prefill_real_weights: the slot prefill (prefill_slots) of QWEN38_TRACE_SLOT_USERS users (default 32,
-  one per chip), ISL QWEN38_TRACE_SLOT_ISLS (default 4224, 33024). Needs the row GDN pass (TT_QWEN38_GDN_ROW_PREFILL).
 
 First the serving startup (_startup: warm_up_prefill, then the decode trace of every QSA width), so that no program
 compiles once a trace exists (Qwen38FlashNextModel.ensure_warm). Then per ISL, four prefills of the same prompts on one
@@ -15,12 +13,12 @@ model, each followed by QWEN38_TRACE_DECODE_STEPS teacher-forced decode steps of
   A. tracing off, eager decode: the reference;
   B. tracing on, eager: the keys are warm, so the prompt runs eagerly and its keys are captured after it (logged per key:
      capture time and the trace region bytes the trace took). B vs A is the eager-vs-eager noise of the checkpoint;
-  C. every step / pass replays its trace, eager decode;
-  D. every step / pass replays, decode on decode traces (SlotDecodeTrace).
+  C. every step replays its trace, eager decode;
+  D. every step replays, decode on decode traces (SlotDecodeTrace).
 C and D are checked against A: the same greedy first token, last-token logits PCC >= PCC, and decode median PCC >= PCC
-per user. Traced and eager are not bit-identical with the real checkpoint (the random-weight tests test_split_trace /
-test_slot_prefill_trace check bit-exactness), so the B vs A numbers are printed next to them. B's and C's prefill times
-are the eager and traced TTFT of the shape (host wall time of the call, logits on host).
+per user. Traced and eager are not bit-identical with the real checkpoint (the random-weight test test_split_trace checks
+bit-exactness), so the B vs A numbers are printed next to them. B's and C's prefill times are the eager and traced TTFT
+of the shape (host wall time of the call, logits on host).
 Hardware only (sparse_sdpa).
 """
 
@@ -34,7 +32,6 @@ import torch
 from models.demos.qwen38_flash_next.sim import ON_SIMULATOR
 from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy, pcc
 from models.demos.qwen38_flash_next.tests.test_row_split_prefill import _text_tokens
-from models.demos.qwen38_flash_next.tt.decoder_layer import gdn_row_prefill
 from models.demos.qwen38_flash_next.tt.model import PREFILL_CHUNK, Qwen38FlashNextModel
 from models.demos.qwen38_flash_next.tt.model_config import Qwen38FlashNextModelArgs
 from models.demos.qwen38_flash_next.tt.slot_trace import TRACE_REGION_SIZE, SlotDecodeTrace
@@ -43,10 +40,7 @@ PCC = 0.99  # the ticket's bar for traced vs eager logits
 N_LAYERS = int(os.environ.get("QWEN38_N_LAYERS", "48"))
 DECODE_STEPS = int(os.environ.get("QWEN38_TRACE_DECODE_STEPS", "16"))
 SPLIT_ISLS = [int(n) for n in os.environ.get("QWEN38_TRACE_SPLIT_ISLS", "4096,8192,32768").split(",")]
-SLOT_ISLS = [int(n) for n in os.environ.get("QWEN38_TRACE_SLOT_ISLS", "4224,33024").split(",")]
-SLOT_USERS = int(os.environ.get("QWEN38_TRACE_SLOT_USERS", "32"))
 SPLIT_SLOT = 13  # chip (3, 1)
-USER_OFFSET = 97  # tokens between two users' prompts in the shared text, so that every user's prompt differs
 
 
 def _model(mesh_device, longest):
@@ -203,38 +197,4 @@ def test_traced_split_real_weights(mesh_device):
         )
         _check_runs(f"row split ISL {n}, {N_LAYERS} layers", runs, len(keys), model.split_trace, keys)
     model.split_trace.release()
-    decode_trace.release()
-
-
-@torch.no_grad()
-@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
-@pytest.mark.timeout(8 * 3600)
-@pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
-@pytest.mark.skipif(os.environ.get("QWEN38_REAL_WEIGHTS") != "1", reason="opt-in: QWEN38_REAL_WEIGHTS=1 (~360 GB)")
-@pytest.mark.skipif(not gdn_row_prefill(), reason="tracing needs the row GDN pass (TT_QWEN38_GDN_ROW_PREFILL)")
-def test_traced_slot_prefill_real_weights(mesh_device):
-    model = _model(mesh_device, max(SLOT_ISLS))
-    decode_trace = _startup(model)
-    slots = list(range(SLOT_USERS))
-    for n in SLOT_ISLS:
-        text = _text_tokens(n + DECODE_STEPS + USER_OFFSET * SLOT_USERS)
-        users = {s: text[s * USER_OFFSET : s * USER_OFFSET + n + DECODE_STEPS] for s in slots}
-        prompts = {s: u[:n] for s, u in users.items()}
-        follow = {s: u[n:] for s, u in users.items()}
-        # SlotPass.key of each pass (prefill_slots: prefill_chunk tokens, the last one rounded up to PREFILL_CHUNK);
-        # every user has n tokens, so each pass has the same columns taking part.
-        columns = tuple(any(s % model.cols == c for s in slots) for c in range(model.cols))
-        keys = [
-            (start, min(model.prefill_chunk, -(-(n - start) // PREFILL_CHUNK) * PREFILL_CHUNK), columns)
-            for start in range(0, n, model.prefill_chunk)
-        ]
-
-        def set_tracing(on):
-            model.trace_slot_prefill = on
-
-        prefill = lambda: model.prefill_slots(prompts)  # noqa: E731
-        runs = _run_four(model, prefill, follow, model._slot_tracer(), set_tracing, len(keys), decode_trace)
-        what = f"slot prefill, {SLOT_USERS} users, ISL {n}, {N_LAYERS} layers"
-        _check_runs(what, runs, len(keys), model.slot_trace, keys)
-    model.slot_trace.release()
     decode_trace.release()

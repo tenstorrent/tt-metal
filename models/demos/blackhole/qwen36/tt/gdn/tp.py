@@ -1005,19 +1005,13 @@ class TPGatedDeltaNet:
         else:
             self.rec_state = final_state  # [B, Nv, Dk, Dv]
         # conv_states[0] = shifted-out zero; conv_states[m] row u = conv_new_state[u, m-1].
-        # A subclass may keep a [1, B, D] zero buffer (_batched_zero0): copied on device instead of uploaded, so the
-        # pass has no host write (a traced prefill).
-        zero_src = getattr(self, "_batched_zero0", None)
-        if zero_src is not None and tuple(zero_src.shape) == (1, B, D):
-            zero0 = ttnn.clone(zero_src)
-        else:
-            zero0 = ttnn.from_torch(
-                torch.zeros(1, B, D, dtype=torch.bfloat16),
-                dtype=ttnn.bfloat16,
-                layout=ttnn.TILE_LAYOUT,
-                device=self.mesh,
-                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
-            )
+        zero0 = ttnn.from_torch(
+            torch.zeros(1, B, D, dtype=torch.bfloat16),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.mesh,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+        )
         new_conv = [zero0]
         for m in range(1, self.K):
             cs = ttnn.reshape(ttnn.slice(conv_new_state, (0, m - 1, 0), (B, m, D)), (1, B, D))  # [1,B,D]
@@ -1058,9 +1052,9 @@ class TPGatedDeltaNet:
         _L1 = ttnn.L1_MEMORY_CONFIG
         if self._stable_state:
             # The trace baked in rec_state's address, so it has to be the fp32 interleaved buffer itself.
-            assert (
-                self.rec_state.dtype == ttnn.float32 and not self.rec_state.memory_config().is_sharded()
-            ), "decode_fused needs the fp32 interleaved rec_state (unset QWEN35_GDN_STATE_BF16)"
+            assert self.rec_state.dtype == ttnn.float32 and not self.rec_state.memory_config().is_sharded(), (
+                "decode_fused needs the fp32 interleaved rec_state (unset QWEN35_GDN_STATE_BF16)"
+            )
         elif (
             self.rec_state.dtype != ttnn.float32
             or self.rec_state.memory_config().buffer_type != ttnn.BufferType.L1

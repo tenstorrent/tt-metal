@@ -36,7 +36,6 @@ page copy (update_padded_kv_cache direct_offset) whose offset is a runtime argum
 rewrite of the other users' rows.
 """
 import os
-import types
 from contextlib import contextmanager
 
 import torch
@@ -290,8 +289,6 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         self._row_conv = [self._zeros((1, n_users, self.qkv_dim_tp)) for _ in range(self.K)]
         # Each user's prefill conv carry (its last K - 1 conv inputs), row u = user u.
         self._row_carry = self._zeros((n_users, self.K - 1, self.qkv_dim_tp))
-        # qwen36 forward_prefill_batched's zero tap 0 of the users' decode windows (copied from here, not uploaded).
-        self._batched_zero0 = self._zeros((1, n_users, self.qkv_dim_tp))
         # qwen36's prefill zeroes tap 0 of the decode window from this (B = 1, one user at a time); without it, it
         # uploads a zero tile on every prefill chunk.
         self._zero_conv0 = self._zeros((1, 1, self.qkv_dim_tp))
@@ -435,24 +432,28 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
             ttnn.deallocate(kept)
             ttnn.deallocate(mask)
 
-    def forward_prefill_users(self, x, valid, chunk_size=128, step=None):
+    def forward_prefill_users(self, x, valid, chunk_size=128):
         """Prefill pass of every user of the row together (qwen36 forward_prefill_batched with B = users, on the
         row's state buffers in place: no per-user slices or copies). x [1, 1, users * T, dim] (user u's tokens in
         segment u), valid int [rows, users] (valid tokens of each user's segment on each mesh row; 0 = the user
         keeps its state there) -> [1, 1, users * T, dim] (tokens past a user's valid count: unused).
         Per (row, user): beta and g are zeroed past the valid tokens (the recurrence is then the identity), the conv
-        carry is taken at the last valid token, and a user with no valid token keeps its decode conv window.
-        step: the slots.SlotPass with persistent inputs (a traceable pass): the masks are its inputs (written in place,
-        not freed here), and the waiting users' windows are always restored (a no-op where nobody waits), so the ops
-        depend only on the pass's key."""
+        carry is taken at the last valid token, and a user with no valid token keeps its decode conv window."""
         B = self.n_users
         T = x.shape[-2] // B
-        persistent = step is not None and step.persistent
         valid = torch.as_tensor(valid).reshape(-1, B)
-        mask, sel, wait = self._prefill_users_masks(valid, T, step if persistent else None)
-        keep_waiting = persistent or bool((valid == 0).any())
-        windows = [ttnn.clone(w) for w in self._row_conv] if keep_waiting else None
-        old_rec = ttnn.clone(self._row_rec) if keep_waiting else None
+        mask_h = (torch.arange(T)[None, None, :] < valid[:, :, None]).float()[..., None]  # [rows, B, T, 1]
+        mask = ttnn.reshape(self._row_values(mask_h, ttnn.float32), (B, T, 1))
+        K1 = self.K - 1
+        sel_h = torch.zeros(valid.shape[0], B, K1, T + K1)
+        for r in range(valid.shape[0]):
+            for u in range(B):
+                e = int(valid[r, u])
+                sel_h[r, u, torch.arange(K1), e + torch.arange(K1)] = 1.0  # conv inputs of tokens e - K + 1 .. e - 1
+        sel = ttnn.reshape(self._row_values(sel_h, ttnn.bfloat16), (B, K1, T + K1))
+        waiting = valid == 0
+        windows = [ttnn.clone(w) for w in self._row_conv] if waiting.any() else None
+        old_rec = ttnn.clone(self._row_rec) if waiting.any() else None
 
         self.B = B
         self.rec_state, self.conv_states = self._row_rec, self._row_conv
@@ -469,59 +470,76 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
                 carry_select=sel,
             )
         finally:
-            if not persistent:
-                ttnn.deallocate(mask)
-                ttnn.deallocate(sel)
+            ttnn.deallocate(mask)
+            ttnn.deallocate(sel)
             self.B = 1
             self.rec_state = self.conv_states = None
         ttnn.copy(self._batched_conv_carry, self._row_carry)
         ttnn.deallocate(self._batched_conv_carry)
         self._batched_conv_carry = None
         if old_rec is not None:
-            self._keep_waiting_state(self._row_rec, old_rec, wait, (B, 1, 1, 1))
+            self._keep_waiting_state(self._row_rec, old_rec, waiting, (B, 1, 1, 1))
         if windows is not None:
+            wait = ttnn.reshape(self._row_values(waiting.float(), ttnn.bfloat16), (1, B, 1))
             for w, old in zip(self._row_conv, windows):
                 kept = ttnn.where(wait, old, w)
                 ttnn.copy(kept, w)
                 for t in (kept, old):
                     ttnn.deallocate(t)
-        if not persistent:
             ttnn.deallocate(wait)
         return ttnn.reshape(out, (1, 1, B * T, out.shape[-1]))
 
-    def _prefill_users_masks(self, valid, T, step=None):
-        """forward_prefill_users' per-row masks -> (mask fp32 [B, T, 1]: 1 on each user's valid tokens; sel bf16
-        [B, K-1, T + K-1]: one-hot rows picking each user's last K-1 conv inputs; wait bf16 [1, B, 1]: 1 for the users
-        that only wait). step: pass inputs (row-sharded host values of exactly those shapes); None: uploads."""
-        B, K1, rows = self.n_users, self.K - 1, valid.shape[0]
+    # ---- Prefix-cache snapshots (tt/prefix_cache.py): one user's recurrent state and prefill conv carry ----
 
-        def mask_h(s):
-            v = torch.as_tensor(s.valid).reshape(rows, B)
-            return (torch.arange(T)[None, None, :] < v[:, :, None]).float()[..., None]  # [rows, B, T, 1]
+    def init_snapshots(self, size):
+        """A pool of `size` snapshots per user (zeros, allocated once, before any decode trace): entry e of user u
+        holds, on each mesh row, the state of that row's user u at some prompt position (host bookkeeping:
+        PrefixSnapshotIndex). The decode conv window needs none: a prefill rebuilds it (capture_state)."""
+        rec_dtype = self._row_rec.dtype
+        self._snapshots = [
+            [
+                (self._zeros((1, self.Nv, self.Dk, self.Dv), rec_dtype), self._zeros((1, self.K - 1, self.qkv_dim_tp)))
+                for _ in range(size)
+            ]
+            for _ in range(self.n_users)
+        ]
 
-        def sel_h(s):
-            v = torch.as_tensor(s.valid).reshape(rows, B)
-            out = torch.zeros(rows, B, K1, T + K1)
-            for r in range(rows):
-                for u in range(B):
-                    e = int(v[r, u])
-                    out[r, u, torch.arange(K1), e + torch.arange(K1)] = 1.0  # conv inputs of tokens e - K + 1 .. e - 1
-            return out
+    def snapshot_bytes(self):
+        """Device bytes of one snapshot entry of one user, per chip."""
+        rec = self.Nv * self.Dk * self.Dv * (4 if self._row_rec.dtype == ttnn.float32 else 2)
+        carry = ttnn.TILE_SIZE * self.qkv_dim_tp * 2  # K - 1 rows, one tile row
+        return rec + carry
 
-        def wait_h(s):
-            return (torch.as_tensor(s.valid).reshape(rows, B) == 0).float()  # [rows, B]
+    def _select_rows(self, dst, src, rows):
+        """dst := src on the mesh rows `rows` (bool [rows]), dst elsewhere; in place. Exact (x * 1 + y * 0)."""
+        on = self._row_values(torch.as_tensor(rows).float(), dst.dtype)
+        off = self._row_values((~torch.as_tensor(rows)).float(), dst.dtype)
+        new_part = ttnn.multiply(src, on)
+        old_part = ttnn.multiply(dst, off)
+        out = ttnn.add(new_part, old_part)
+        ttnn.copy(out, dst)
+        for t in (new_part, old_part, out, on, off):
+            ttnn.deallocate(t)
 
-        if step is None:
-            holder = types.SimpleNamespace(valid=valid)
-            mask = ttnn.reshape(self._row_values(mask_h(holder), ttnn.float32), (B, T, 1))
-            sel = ttnn.reshape(self._row_values(sel_h(holder), ttnn.bfloat16), (B, K1, T + K1))
-            wait = ttnn.reshape(self._row_values(wait_h(holder), ttnn.bfloat16), (1, B, 1))
-            return mask, sel, wait
-        # Row-sharded host [rows * B, ...] gives each mesh row exactly [B, ...] (no reshape of the persistent buffer).
-        mask = step.input(("gdn_mask", T), lambda s: mask_h(s).reshape(rows * B, T, 1), ttnn.float32)
-        sel = step.input(("gdn_sel", T), lambda s: sel_h(s).reshape(rows * B, K1, T + K1), ttnn.bfloat16)
-        wait = step.input("gdn_wait", lambda s: wait_h(s).reshape(rows, B, 1), ttnn.bfloat16)
-        return mask, sel, wait
+    def save_rows(self, user, rows, entry):
+        """Snapshot user `user`'s recurrent state and conv carry into its pool entry `entry`, on the mesh rows `rows`
+        (bool [rows]); the entry keeps its contents on the other rows."""
+        rec_dst, carry_dst = self._snapshots[user][entry]
+        rec = ttnn.slice(self._row_rec, (user, 0, 0, 0), (user + 1, self.Nv, self.Dk, self.Dv))
+        self._select_rows(rec_dst, rec, rows)
+        ttnn.deallocate(rec)
+        carry = ttnn.slice(self._row_carry, (user, 0, 0), (user + 1, self.K - 1, self.qkv_dim_tp))
+        self._select_rows(carry_dst, carry, rows)
+        ttnn.deallocate(carry)
+
+    def restore_rows(self, user, rows, entry):
+        """The opposite of save_rows: user `user`'s recurrent state and conv carry from its pool entry `entry`, on the
+        mesh rows `rows`; the other rows keep theirs."""
+        rec_src, carry_src = self._snapshots[user][entry]
+        self._take_user(user)
+        self._select_rows(self.rec_state, rec_src, rows)
+        self._select_rows(self.conv_carry, carry_src, rows)
+        self._put_user(user)
 
     def forward_prefill_rows(self, x, user, row_valid, chunk_size=128):
         """Prefill chunk of this user on every mesh row: x [1, 1, T, dim], row_valid int [rows] (valid tokens of
@@ -551,9 +569,10 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
             fused_chunk.chunk_gated_delta_rule_fused_adapter = saved
             self._row_valid = None
             ttnn.deallocate(mask)
+        if old_rec is not None:
+            self._keep_waiting_state(self.rec_state, old_rec, waiting, (1, 1, 1, 1))
         if windows is not None:
             wait = self._row_values(waiting.float(), ttnn.bfloat16)
-            self._keep_waiting_state(self.rec_state, old_rec, wait, (1, 1, 1, 1))
             for w, old in zip(self.conv_states, windows):
                 kept = ttnn.where(wait, old, w)
                 ttnn.copy(kept, w)
@@ -591,13 +610,12 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         ttnn.deallocate(xin)
         return out, new_state
 
-    def _keep_waiting_state(self, state, old, wait, shape):
-        """Put back old (a copy of state from before the pass, consumed) where wait is 1 (a device 0/1 mask, one value
-        per user on each mesh row, reshaped to shape to broadcast over state; not consumed): beta = g = 0 makes the
-        pass the identity for a waiting user, but the chunk op's fp32 matmuls still round its state; it must keep it
-        exactly. x * 1 + y * 0 = x. Device ops only (a traced pass replays them)."""
-        keep = ttnn.typecast(ttnn.reshape(wait, shape), ttnn.float32)
-        take = ttnn.rsub(keep, 1.0)
+    def _keep_waiting_state(self, state, old, waiting, shape):
+        """Put back old (a copy of state from before the pass, consumed) where waiting (bool, one value per mesh row
+        and user, reshaped to shape to broadcast over state): beta = g = 0 makes the pass the identity for a waiting
+        user, but the chunk op's fp32 matmuls still round its state; it must keep it exactly. x * 1 + y * 0 = x."""
+        keep = ttnn.reshape(self._row_values(waiting.float(), ttnn.float32), shape)
+        take = ttnn.reshape(self._row_values((~waiting).float(), ttnn.float32), shape)
         kept_old = ttnn.multiply(old, keep, dtype=ttnn.float32)
         kept_new = ttnn.multiply(state, take, dtype=ttnn.float32)
         kept = ttnn.add(kept_old, kept_new, dtype=ttnn.float32)
