@@ -24,7 +24,10 @@ class TtMLP(LightweightModule):
         activation=ACTIVATION,
         weight_dtype=WEIGHT_DTYPE,
         max_rows=MATMUL_ROWS,
+        fc1_sharded=None,
+        fc2_sharded=None,
     ):
+        """``fc1_sharded`` / ``fc2_sharded`` give the block sizes of a layer that writes sharded output."""
         super().__init__()
         self.fc1 = TtLinear(
             device,
@@ -33,6 +36,7 @@ class TtMLP(LightweightModule):
             activation=activation,
             max_rows=max_rows,
             weight_dtype=weight_dtype,
+            sharded=fc1_sharded,
         )
         self.fc2 = TtLinear(
             device,
@@ -40,6 +44,7 @@ class TtMLP(LightweightModule):
             linear_bias(state_dict, fc2),
             max_rows=max_rows,
             weight_dtype=weight_dtype,
+            sharded=fc2_sharded,
         )
 
     def forward(self, x):

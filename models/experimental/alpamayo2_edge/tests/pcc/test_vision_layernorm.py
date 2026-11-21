@@ -9,7 +9,7 @@ from models.experimental.alpamayo2_edge.tests.common import (
     group_rows,
     reference_embeddings,
     reference_tower,
-    to_device,
+    to_residual,
     to_host,
     vision_config,
     visual_state_dict,
@@ -23,6 +23,6 @@ def test_vision_layernorm(device):
     expected = reference_tower().visual.encoder.layers[0].layer_norm1(x)
 
     tt_model = TtLayerNorm(device, visual_state_dict(), "encoder.layers.0.layer_norm1.", vision_config().layer_norm_eps)
-    out = tt_model(to_device(x, device))
+    out = tt_model(to_residual(x, device))
 
     assert_pcc(expected, to_host(out, x.shape[0]))

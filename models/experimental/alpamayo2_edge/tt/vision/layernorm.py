@@ -4,7 +4,12 @@
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.experimental.alpamayo2_edge.tt.model_config import ACTIVATION_MEMORY_CONFIG, TILE, norm_compute_config
+from models.experimental.alpamayo2_edge.tt.model_config import (
+    ACTIVATION_MEMORY_CONFIG,
+    TILE,
+    norm_compute_config,
+    residual_layernorm_program_config,
+)
 
 
 class TtLayerNorm(LightweightModule):
@@ -28,11 +33,14 @@ class TtLayerNorm(LightweightModule):
         self.bias = param("bias")
 
     def forward(self, x):
+        """A residual-stream input is normalized in its shards; the output keeps the input's layout."""
+        sharded = x.is_sharded()
         return ttnn.layer_norm(
             x,
             epsilon=self.eps,
             weight=self.weight,
             bias=self.bias,
-            memory_config=ACTIVATION_MEMORY_CONFIG,
+            memory_config=x.memory_config() if sharded else ACTIVATION_MEMORY_CONFIG,
+            program_config=residual_layernorm_program_config(x.shape[-2], x.shape[-1]) if sharded else None,
             compute_kernel_config=self.compute_config,
         )

@@ -9,12 +9,12 @@ from models.experimental.alpamayo2_edge.tests.common import (
     group_rows,
     reference_embeddings,
     reference_tower,
-    to_device,
+    to_residual,
     to_host,
     vision_config,
     visual_state_dict,
 )
-from models.experimental.alpamayo2_edge.tt.model_config import round_up_to_tile
+from models.experimental.alpamayo2_edge.tt.model_config import FC1_MATMUL, FC2_MATMUL, round_up_to_tile
 from models.experimental.alpamayo2_edge.tt.vision.mlp import TtMLP
 
 
@@ -30,7 +30,9 @@ def test_vision_mlp(device):
         fc1="encoder.layers.0.mlp.fc1",
         fc2="encoder.layers.0.mlp.fc2",
         hidden_features=round_up_to_tile(vision_config().intermediate_size),
+        fc1_sharded=FC1_MATMUL,
+        fc2_sharded=FC2_MATMUL,
     )
-    out = tt_model(to_device(x, device))
+    out = tt_model(to_residual(x, device))
 
     assert_pcc(expected, to_host(out, x.shape[0]))

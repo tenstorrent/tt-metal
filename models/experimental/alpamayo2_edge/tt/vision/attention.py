@@ -16,6 +16,7 @@ import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.experimental.alpamayo2_edge.tt.model_config import (
     ACTIVATION_MEMORY_CONFIG,
+    OUT_PROJ_MATMUL,
     round_up_to_tile,
     sdpa_compute_config,
     sdpa_program_config,
@@ -50,6 +51,7 @@ class TtVisionAttention(LightweightModule):
             device,
             pad_heads(state_dict[f"{prefix}out_proj.weight"].T).contiguous(),
             state_dict[f"{prefix}out_proj.bias"],
+            sharded=OUT_PROJ_MATMUL,
         )
 
         self.sdpa_config = sdpa_compute_config(device)
@@ -57,6 +59,7 @@ class TtVisionAttention(LightweightModule):
 
     def forward(self, x, cu_window_seqlens):
         """``x`` ``[1, 1, S, hidden]``; ``cu_window_seqlens`` holds one window per frame plus the padded tail.
+        The output is sharded like the residual stream it is added to.
 
         Consumes ``x``: it is freed once the QKV projection has read it, to make room in L1 for the heads.
         """

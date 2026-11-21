@@ -24,6 +24,7 @@ import ttnn
 from models.common.utility_functions import comp_pcc
 from models.experimental.alpamayo2_edge.reference.preprocessing import CAMERA_FRAME_COUNTS, preprocess_frames
 from models.experimental.alpamayo2_edge.reference.vision import VisionConfig, VisionTower, cu_seqlens_from_grid
+from models.experimental.alpamayo2_edge.tt.model_config import residual_memory_config
 from models.experimental.alpamayo2_edge.tt.vision.model import FrameGroup, cu_window_seqlens, plan_groups
 from models.experimental.alpamayo2_edge.weights import (
     PROJECTOR_PREFIX,
@@ -116,6 +117,12 @@ def to_device(x: torch.Tensor, device) -> ttnn.Tensor:
         device=device,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
+
+
+def to_residual(x: torch.Tensor, device) -> ttnn.Tensor:
+    """Like ``to_device``, sharded like the residual stream."""
+    tt = to_device(x, device)
+    return ttnn.to_memory_config(tt, residual_memory_config(tt.shape[-2], tt.shape[-1]))
 
 
 def window_bounds(device) -> ttnn.Tensor:

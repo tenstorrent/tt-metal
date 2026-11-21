@@ -111,11 +111,16 @@ class TtVisionTower(LightweightModule):
         )
 
     def forward_group(self, inputs: GroupInputs):
-        """Image tokens ``[1, 1, S / 4, text_hidden]``; rows past ``inputs.num_tokens`` are padding."""
+        """Image tokens ``[1, 1, S / 4, text_hidden]`` in DRAM; rows past ``inputs.num_tokens`` are padding.
+
+        The tokens outlive the group, so they leave L1 for the next group's activations.
+        """
         x = self.patch_embed(inputs.patches, inputs.position_embeddings)
         x = self.encoder(x, inputs.cu_window_seqlens)
-        out = self.projector(x)
+        tokens = self.projector(x)
         ttnn.deallocate(x)
+        out = ttnn.to_memory_config(tokens, ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(tokens)
         return out
 
     def forward(self, groups: list[GroupInputs]) -> list[ttnn.Tensor]:

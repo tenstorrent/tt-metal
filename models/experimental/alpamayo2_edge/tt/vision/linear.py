@@ -5,9 +5,11 @@
 """``x @ w + b`` with an optional fused activation, on the 2D multicast matmul.
 
 Activations live in L1, where the matmul's circular buffers have to fit next to
-them. Each core's output block is ``per_core_M x per_core_N`` tiles, so the rows
-run in chunks of ``max_rows``: the batch dimension of the reshaped input, which the
-matmul walks with the same block sizes.
+them. A linear given ``sharded`` block sizes writes its output block-sharded on the
+residual grid, reading its input sharded or interleaved. Any other runs on
+interleaved L1 with each core's output block ``per_core_M x per_core_N`` tiles, so
+its rows run in chunks of ``max_rows``: the batch dimension of the reshaped input,
+which the matmul walks with the same blocks.
 """
 
 import math
@@ -22,7 +24,11 @@ from models.experimental.alpamayo2_edge.tt.model_config import (
     TILE,
     WEIGHT_DTYPE,
     as_weight,
+    ShardedMatmul,
+    largest_divisor,
     matmul_compute_config,
+    sharded_matmul_program_config,
+    sharded_memory_config,
 )
 
 # With fp32 accumulation the destination register holds four tiles.
@@ -41,10 +47,6 @@ def linear_weight(state_dict, name, in_features=None, out_features=None):
 def linear_bias(state_dict, name, out_features=None):
     b = state_dict[f"{name}.bias"]
     return F.pad(b, (0, (out_features or b.shape[0]) - b.shape[0]))
-
-
-def largest_divisor(n: int, limit: int) -> int:
-    return max(d for d in range(1, limit + 1) if n % d == 0)
 
 
 def matmul_program_config(grid, rows: int, k: int, n: int, fused_activation=None):
@@ -83,6 +85,7 @@ class TtLinear(LightweightModule):
         activation=None,
         max_rows=MATMUL_ROWS,
         weight_dtype=WEIGHT_DTYPE,
+        sharded: ShardedMatmul | None = None,
     ):
         """``weight`` is ``[in, out]`` and ``bias`` ``[out]``, both already padded to whole tiles."""
         super().__init__()
@@ -91,11 +94,22 @@ class TtLinear(LightweightModule):
         self.bias = as_weight(bias, device)
         self.activation = activation
         self.max_rows = max_rows
+        self.sharded = sharded
         self.grid = device.compute_with_storage_grid_size()
         self.compute_config = matmul_compute_config(device)
 
     def forward(self, x):
         rows = x.shape[-2]
+        if self.sharded:
+            return ttnn.linear(
+                x,
+                self.weight,
+                bias=self.bias,
+                dtype=ttnn.bfloat16,
+                memory_config=sharded_memory_config(rows, self.n),
+                program_config=sharded_matmul_program_config(rows, self.n, self.sharded, self.activation),
+                compute_kernel_config=self.compute_config,
+            )
         chunk = min(rows, self.max_rows)
         assert rows % chunk == 0, f"{rows} rows do not split into chunks of {chunk}"
         if rows > chunk:
