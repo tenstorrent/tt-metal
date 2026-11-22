@@ -17,7 +17,7 @@
 
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
-#include "ttnn/operations/transformer/sdpa/device/kernels/compute/compute_common.hpp"
+#include "ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/compute/sdpa_block_ops.hpp"
 
 // copy num_tiles tiles of in_cb to out_cb; pop_input = false keeps them fronted in in_cb (l is copied out, then used
 // for the normalisation).
