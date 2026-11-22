@@ -168,7 +168,7 @@ A `cur_pos -1` row is skipped and its output left unwritten: the caller masks it
   `cb_out_m` / `cb_out_l` -- the CBs a non-root core sends its partial through, unused on the root -- before the
   `1 / l` normalization; the root's writer stores them (writer runtime arg 1 = the stats address, the stats
   TensorAccessorArgs after the output's). The shared headers (`dataflow_common.hpp`, `rt_args_common.hpp`,
-  `compute_common.hpp`) are included from ttnn.
+  `sdpa_block_ops.hpp`) are included from ttnn.
 * **Why (m, l) and not one fp32 LSE**: the stock keeps the statistics in bf16 CBs and the model's call runs the op
   default (HiFi2, fp32 dest OFF), so an LSE formed on device would be a bf16 number (0.125 ulp at |lse| ~ 30). `m`
   is exact (a max of bf16 scores), `l` has bf16's 2^-9 relative error and is the very `l` O was normalised by. Form
