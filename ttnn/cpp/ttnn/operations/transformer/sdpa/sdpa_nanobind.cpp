@@ -197,7 +197,7 @@ ttnn::Tensor sparse_ring_sdpa_wrapper(
     uint32_t block_size,
     std::optional<uint32_t> q_blocks_per_pass,
     const std::optional<ttnn::Tensor>& block_counts,
-    const std::optional<ttnn::Tensor>& logical_n_tensor) {
+    std::optional<SDPAPrecision> precision) {
     return ttnn::transformer::sparse_ring_sdpa(
         input_tensor_q,
         input_tensor_k,
@@ -224,7 +224,7 @@ ttnn::Tensor sparse_ring_sdpa_wrapper(
         block_size,
         q_blocks_per_pass,
         block_counts,
-        logical_n_tensor);
+        precision);
 }
 
 std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> exp_ring_joint_scaled_dot_product_attention_wrapper(
@@ -477,10 +477,6 @@ void bind_sdpa(nb::module_& mod) {
             kv (ttnn.Tensor):      [1, 1, T, K_DIM] bf16/raw fp8, or one packed scaled-FP8 row per token;
                                    interpretation is selected only by `kv_format`, never inferred from width.
                                    The packed DSA row is [512 FP8 | 4 FP32 scales | 64 BF16 RoPE] = 656 bytes.
-                                   Every scale must be a power of two from 2^-23 to 2^7: per_token_cast_to_fp8
-                                   with round_scale_to_power_of_two=True, every 128-column block's max abs value at
-                                   most 448 * 2^7 = 57344. The op does not check this; other scales give
-                                   incorrect output.
                                    When cache_batch_idx is set, B may exceed 1 and kv may be ND-sharded.
             indices (ttnn.Tensor): [1, 1, S, TOPK] uint32
             v_dim (int):           width of V (leading v_dim cols of the K_DIM-wide cache); the output width.
@@ -494,7 +490,8 @@ void bind_sdpa(nb::module_& mod) {
                 (scale != 0) to contribute exp(model_sink). Defaults to None.
             scale (float, optional): defaults to K_DIM**-0.5.
             k_chunk_size (int): defaults to 128 (must divide TOPK, multiple of 32).
-            compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional).
+            compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional): deprecated, ignored (one warning);
+                the numerics come from precision.
             cache_batch_idx (int, optional): select the batch slot of a shared [B, 1, T, K_DIM] kv cache.
                 It is a dynamic runtime arg, so changing the slot does not recompile. Changing T also reuses the
                 program for a plain interleaved cache, but recompiles for sharded or block-cyclic caches.
@@ -510,9 +507,11 @@ void bind_sdpa(nb::module_& mod) {
                 sp_coord*tp + tp_coord), so stripes = sp*tp and per-stripe chunk = block_cyclic_chunk_local/tp.
             sub_core_grids (ttnn.CoreRangeSet, optional): restrict work to these cores (default: all cores of the
                 first subdevice). Part of the program-cache key.
-            memory_config (ttnn.MemoryConfig, optional): interleaved output in DRAM (default) or L1.
+            precision (ttnn.SDPAPrecision, optional): The numerics recipe. Defaults to STANDARD for bf16 q and kv;
+                an fp8 q or kv (FP8_E4M3, SCALED_FP8) tilizes through the FP32 dest and accepts only BALANCED (its
+                default) or ACCURATE.
         Returns:
-            ttnn.Tensor: [1, H, S, v_dim] ROW-MAJOR, interleaved, bf16 (for bf16 and fp8 q).
+            ttnn.Tensor: [1, H, S, v_dim] ROW-MAJOR, DRAM interleaved; dtype matches q (bf16->bf16, fp8->fp8).
         )doc",
         &ttnn::transformer::sparse_sdpa,
         nb::arg("q").noconvert(),
@@ -530,7 +529,7 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("block_cyclic_cache_tp_sharded") = false,
         nb::arg("attention_sink") = nb::none(),
         nb::arg("sub_core_grids") = nb::none(),
-        nb::arg("memory_config") = nb::none());
+        nb::arg("precision") = nb::none());
 
     ttnn::bind_function<"sparse_sdpa_msa", "ttnn.transformer.">(
         mod,
@@ -552,7 +551,8 @@ void bind_sdpa(nb::module_& mod) {
         Keyword args:
             scale (float, optional): defaults to d to the power of -0.5.
             block_size (int): KV block size in tokens; defaults to 128. Must be a multiple of 32 and divide T.
-            compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional). fp8 q requires fp32_dest_acc_en.
+            compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional): deprecated, ignored (one warning);
+                the numerics come from precision.
             cache_batch_idx (int, optional): select the batch slot of a shared [B, n_kv, T, feature_dim] K/V cache.
                 It is a dynamic runtime arg, so changing it (or T) does not recompile the kernels.
             chunk_start_idx (int, optional): global position of query row 0. When set, enforces a token-level
@@ -573,6 +573,8 @@ void bind_sdpa(nb::module_& mod) {
                 a later query on the same core is read from L1 instead of DRAM; output is byte-identical either
                 way. The slot count is sized per call from the free L1 (an estimate, not a reservation) and baked
                 into the program, so a trace replays the count it captured unchecked. Default False.
+            precision (ttnn.SDPAPrecision, optional): The numerics recipe. Defaults to STANDARD for bf16 q; fp8 q
+                tilizes through the FP32 dest and accepts only BALANCED (its default) or ACCURATE.
 
         Returns:
             ttnn.Tensor: [1, H, S, v_dim] ROW-MAJOR, dtype = q.
@@ -594,7 +596,8 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("cluster_axis") = nb::none(),
         nb::arg("block_cyclic_sp_axis") = nb::none(),
         nb::arg("block_cyclic_chunk_local") = nb::none(),
-        nb::arg("enable_kv_block_cache") = false);
+        nb::arg("enable_kv_block_cache") = false,
+        nb::arg("precision") = nb::none());
 
     const auto* const chunked_doc =
         R"doc(
@@ -919,10 +922,6 @@ void bind_sdpa(nb::module_& mod) {
         - Kept blocks only (e.g. the VSA fine branch): omit pooled_k and pooled_v. The softmax normalizes over the
           kept blocks.
 
-        The op balances each mask's work over cores and devices on device, every call (traces included). Balancing
-        across devices keeps three DRAM buffers the size of input_tensor_q, block_mask and the output for each
-        cached program.
-
         Args:
             input_tensor_q (ttnn.Tensor): [1, H, N/ring_size, D] TILE, sequence-sharded on cluster_axis; bf16,
                 bfloat8_b or bfloat4_b: k, v and the pooled tensors share one dtype; q has it or is bf16.
@@ -941,7 +940,8 @@ void bind_sdpa(nb::module_& mod) {
             program_config (ttnn.SDPAProgramConfig): q_chunk_size must equal block_size; k_chunk_size sets the K/V
                 piece size and must be a multiple of block_size.
             scale (float, optional): defaults to D to the power of -0.5.
-            compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional).
+            compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional): deprecated, ignored (one warning);
+                the numerics come from precision.
             dim (int): all-gather dimension; must be the sequence dimension (2 or -2).
             multi_device_global_semaphore (List[ttnn.GlobalSemaphore]): all-gather semaphores.
             num_links (int), cluster_axis (int), mesh_device (ttnn.MeshDevice), topology (ttnn.Topology),
@@ -959,10 +959,8 @@ void bind_sdpa(nb::module_& mod) {
                 sequence (e.g. VSA's ragged 4x4x4 tiles). Tokens past a block's count are never attended; a block of
                 count 0 is never computed or pooled. Defaults to None: full blocks except the shard and logical_n
                 tails.
-            logical_n_tensor (ttnn.Tensor, optional): [1, 1, 1, 1] uint32 in DRAM, replicated: the logical length,
-                read on device at every call (and trace replay), so the host may rewrite it in place
-                (ttnn.copy_host_to_device_tensor) between calls. logical_n is then only a placeholder and leaves the
-                program cache key: one program serves every length of the padded shape. Defaults to None.
+            precision (ttnn.SDPAPrecision, optional): The numerics recipe: STANDARD (default) or FAST (the
+                BF16-state recipes; each resident Q block keeps its own state in L1).
 
         Returns:
             ttnn.Tensor: [1, H, N/ring_size, D], same layout as input_tensor_q.
@@ -993,7 +991,7 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("block_size") = 64,
         nb::arg("q_blocks_per_pass") = nb::none(),
         nb::arg("block_counts").noconvert() = nb::none(),
-        nb::arg("logical_n_tensor").noconvert() = nb::none());
+        nb::arg("precision") = nb::none());
 
     const auto* const ring_mla_doc = R"doc(
         Causal Ring MLA attention over a single KV tensor.
