@@ -311,8 +311,13 @@ DeviceStorage DeviceStorage::combine_device_storages(
         tensor_rank,
         tensor_rank);
 
-    TensorTopology topology = TensorTopology::create_sharded_tensor_topology(
-        tt::tt_metal::distributed::MeshShape(vec_coords.size()), shard_dim);
+    // Label the devices the shards are on: create_sharded_tensor_topology lists a single row of devices, which on a 2D
+    // mesh names devices the shards aren't on, or that don't exist. The coordinates are in row-major mesh order
+    // (seen_coords is a std::set), not the order of `storages`: shard i of the label is the i-th of them.
+    TensorTopology topology(
+        tt::tt_metal::distributed::MeshShape(vec_coords.size()),
+        {tt::tt_metal::distributed::MeshMapperConfig::Shard{shard_dim}},
+        vec_coords);
 
     DeviceStorage res(model_storage, std::move(vec_coords));
     res.update_tensor_topology(std::move(topology));
