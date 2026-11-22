@@ -1180,6 +1180,7 @@ def before_loop(
                 full_blocks=_bl_blocks,
                 knob=_bl_knob,
                 stage_depths=(_bl_facts or {}).get("per_stage"),
+                chips=chips,
             )
             if _bl_depth:
                 os.environ["PERF_MCP_PROFILE_ENV"] = json.dumps(_bl_depth)
@@ -1204,7 +1205,7 @@ def before_loop(
         from .measure import _capacity_scaled_osl
 
         if not (os.environ.get("TT_PERF_OSL_TOKENS") or os.environ.get("PERF_MCP_PROFILE_TOKENS")):
-            _cap_scaled = _capacity_scaled_osl(None, gitio.repo_root(model_root), perf_rel, case, 128)
+            _cap_scaled = _capacity_scaled_osl(None, gitio.repo_root(model_root), perf_rel, case, 128, chips=chips)
             if _cap_scaled:
                 os.environ["TT_PERF_OSL_TOKENS"], os.environ["TT_PERF_FLUSH_EVERY"] = _cap_scaled
                 print(

@@ -13,7 +13,7 @@ import os
 from . import gitio
 
 
-def _capacity_scaled_osl(ctx, repo_root, node, case, declared_osl: int):
+def _capacity_scaled_osl(ctx, repo_root, node, case, declared_osl: int, chips: int = 0):
     """Shrink the declared OSL for THIS profiling capture when the model's own coverage probe
     already measured enough op invocations per decode step that running the full declared OSL would
     flood tracy. Returns (osl_str, flush_every_str) or None when there is no signal or no shrink is
@@ -31,7 +31,7 @@ def _capacity_scaled_osl(ctx, repo_root, node, case, declared_osl: int):
     OSL: OSL=128 never finished (tracy start/end marker imbalance -- the SAME per-core marker-buffer
     overflow TT_PERF_FLUSH_EVERY's periodic drain exists to prevent, just not frequently enough for
     this many op invocations); OSL=6 completed at ~24 GB combined; OSL=2 completed at ~9 GB combined.
-    _OP_BUDGET is picked so nemotron's 27,577/step lands at the OSL=2 floor with headroom, while a
+    The budget (capacity.op_budget) is picked so nemotron's 27,577/step lands at the OSL=2 floor with headroom, while a
     normal model (a few hundred op invocations per step, same order as gemma-3-12b's ~32x-under-count
     incident this OSL convention was built to prevent) clears the budget at its full declared OSL and
     is left untouched.
@@ -44,7 +44,9 @@ def _capacity_scaled_osl(ctx, repo_root, node, case, declared_osl: int):
         ops_per_step = None
     if not ops_per_step or ops_per_step <= 0:
         return None
-    _OP_BUDGET = 60_000  # total profiled op invocations this capture should not exceed
+    from .capacity import op_budget
+
+    _OP_BUDGET = op_budget(chips)  # total profiled op invocations this capture should not exceed
     if ops_per_step * declared_osl <= _OP_BUDGET:
         return None  # cheap enough already at the declared unit -- leave it alone
     from .layer_depth import MIN_TOKEN_WINDOW
@@ -94,7 +96,12 @@ def measure_runs(ctx) -> list[dict]:
     # OSL gets the same relief automatically (_capacity_scaled_osl), sized off what that model
     # measured rather than a number typed for one model.
     _explicit_osl = os.environ.get("TT_PERF_OSL_TOKENS") or os.environ.get("PERF_MCP_PROFILE_TOKENS")
-    _scaled = None if _explicit_osl else _capacity_scaled_osl(ctx, gitio.repo_root(ctx.model_root()), perf, case, 128)
+    _chips = int(env_facts.get("mesh_chips") or env_facts.get("device_count") or 0)
+    _scaled = (
+        None
+        if _explicit_osl
+        else _capacity_scaled_osl(ctx, gitio.repo_root(ctx.model_root()), perf, case, 128, chips=_chips)
+    )
     xenv["TT_PERF_OSL_TOKENS"] = (
         os.environ.get("TT_PERF_OSL_TOKENS")
         or os.environ.get("PERF_MCP_PROFILE_TOKENS")

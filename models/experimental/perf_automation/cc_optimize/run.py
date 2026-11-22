@@ -1276,27 +1276,43 @@ def _coverage_cache_put(repo_root: Path, node, case, k: int, ops_per_step: int |
         pass
 
 
-def _depth_cache_get(repo_root: Path, node):
+def _depth_cache_get(repo_root: Path, node, chips: int = 0):
+    """The cached depth env. On a mesh bigger than capacity.REFERENCE_CHIPS the entry must have been
+    sized for that many chips: the env it holds is what fits one mesh's capture budget, and an entry
+    written for another size (or before the budget counted chips) does not say what fits this one."""
     try:
         _fp = _coverage_fingerprint(node, repo_root)
         if not _fp:
             return None
         entry = json.loads(_coverage_cache_path(repo_root).read_text()).get(f"depth|{_cache_node(node, repo_root)}")
         if entry and entry.get("fp") == _fp:
+            if _sized_by_chips(chips) and int(entry.get("chips") or 0) != int(chips):
+                return None
             return dict(entry["env"])
     except Exception:  # noqa: BLE001
         pass
     return None
 
 
-def _depth_cache_put(repo_root: Path, node, env) -> None:
+def _sized_by_chips(chips) -> bool:
+    """Is this mesh large enough that the capture budget depends on its size?"""
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from agent.capacity import REFERENCE_CHIPS
+
+    return int(chips or 0) > REFERENCE_CHIPS
+
+
+def _depth_cache_put(repo_root: Path, node, env, chips: int = 0) -> None:
     try:
         path = _coverage_cache_path(repo_root)
         data = json.loads(path.read_text()) if path.is_file() else {}
         _fp = _coverage_fingerprint(node, repo_root)
         if not _fp:
             return
-        data[f"depth|{_cache_node(node, repo_root)}"] = {"env": dict(env), "fp": _fp}
+        entry = {"env": dict(env), "fp": _fp}
+        if _sized_by_chips(chips):
+            entry["chips"] = int(chips)
+        data[f"depth|{_cache_node(node, repo_root)}"] = entry
         path.write_text(json.dumps(data, indent=1))
     except Exception:  # noqa: BLE001
         pass
@@ -1816,6 +1832,7 @@ def _bridge_depth_env(
     full_blocks: int = 0,
     knob=None,
     stage_depths=None,
+    chips: int = 0,
 ) -> dict:
     """Verify that the depth cap(s) actually reduce work, and return the env vars to enforce them.
 
@@ -1825,7 +1842,7 @@ def _bridge_depth_env(
     """
     if not node or os.environ.get("PERF_MCP_DEPTH_BRIDGE", "1") != "1":
         return {}
-    cached = _depth_cache_get(repo_root, node)
+    cached = _depth_cache_get(repo_root, node, chips)
     if cached is not None:
         if cached:
             print(f"  [optimize/cc] depth-knob bridge (cached): {cached}")
@@ -1863,12 +1880,12 @@ def _bridge_depth_env(
         full_sp = _blocks_ran(seq)
     if full_op <= 0:
         print("  [optimize/cc] depth-knob bridge: full-model work-signal is 0 (probe empty); skipping")
-        _depth_cache_put(repo_root, node, {})
+        _depth_cache_put(repo_root, node, {}, chips)
         return {}
     env = dict(knob) if knob else _llm_depth_env(model_root, _cov_int)
     if not env:
         print(f"  [optimize/cc] depth-knob bridge: no depth knob found (work-signal {full_op})")
-        _depth_cache_put(repo_root, node, {})
+        _depth_cache_put(repo_root, node, {}, chips)
         return {}
     _numkey = next((k for k, v in env.items() if str(v).isdigit()), None)
     if _numkey:
@@ -1921,10 +1938,62 @@ def _bridge_depth_env(
         full, capped, metric = full_op, cap_op, "op-count"
     if capped <= 0 or capped >= full * 0.7:
         print(f"  [optimize/cc] depth-knob bridge: {env} did not reduce work ({metric} {full}->{capped}); ignoring")
-        _depth_cache_put(repo_root, node, {})
+        _depth_cache_put(repo_root, node, {}, chips)
         return {}
     print(f"  [optimize/cc] depth-knob bridge: enforcing {env} ({metric} {full}->{capped})")
-    _depth_cache_put(repo_root, node, env)
+    env = _fit_to_capacity(repo_root, mcp_env, devices, node, case, _cov_int, env, seq2, chips)
+    _depth_cache_put(repo_root, node, env, chips)
+    return env
+
+
+def _fit_to_capacity(repo_root: Path, mcp_env: dict, devices: str, node, case, cov_int, env: dict, seq, chips) -> dict:
+    """Cut the stage holding most of the ops until one capture fits this mesh's budget.
+
+    The depth caps above are sized for COVERAGE -- the fewest blocks that still run every op type --
+    and say nothing about how many ops that leaves. On a big mesh the leftover can be many times what
+    one capture holds (agent.capacity): the profiled worker is then killed for memory and there is no
+    device report at all, which is worse for the optimizer than a report with one op kind missing. So
+    capacity wins over coverage, and only as far as it must: one stage at a time, the heaviest, each cut
+    measured by the same probe before it is trusted. The stage and the knob are whatever the model's own
+    stage markers and layer_depth name; a model with no stage markers has nothing to cut per stage and
+    is left as it was.
+    """
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from agent import capacity
+    from agent.layer_depth import ENV as _scalar_depth_var
+
+    if not _sized_by_chips(chips):
+        return env
+    budget = capacity.op_budget(chips)
+    for _round in range(capacity.MAX_FIT_ROUNDS):
+        stage_ops = ops_by_stage(seq)
+        total = sum(stage_ops.values())
+        if not stage_ops or total <= budget:
+            if not stage_ops:
+                print("  [optimize/cc] capacity fit: no stage markers in the probe -- nothing to cut per stage")
+            break
+        depths = {}
+        for stage in stage_ops:
+            raw = env.get(_stage_layers_var(stage)) or env.get(_scalar_depth_var)
+            if str(raw or "").isdigit():
+                depths[stage] = int(raw)
+        cut = capacity.shrink_stage_depths(stage_ops, depths, budget)
+        if not cut:
+            print(
+                f"  [optimize/cc] capacity fit: {total} op invocations on {chips} chips against a budget of "
+                f"{budget}, and no stage can go below one block -- profiling at the floor"
+            )
+            break
+        env = dict(env)
+        for stage, depth in cut.items():
+            env[_stage_layers_var(stage)] = str(depth)
+        print(
+            f"  [optimize/cc] capacity fit: {total} op invocations on {chips} chips against a budget of "
+            f"{budget}; stage depths now {cut} (per stage: {stage_ops})"
+        )
+        probe_env = dict(mcp_env)
+        probe_env.update(env)
+        _, _, seq = _run_op_sigs(repo_root, probe_env, devices, node, case, cov_int)
     return env
 
 
@@ -2098,6 +2167,26 @@ def stacks_by_stage(seq) -> dict:
             sid = body.split(":")[0] if ":" in body else "stack0"
             if sid not in out[cur]:
                 out[cur].append(sid)
+    return {k: v for k, v in out.items() if v}
+
+
+def ops_by_stage(seq) -> dict:
+    """{stage: op invocations that ran in it}, from the stage markers in the probe's sequence.
+
+    The same boundaries stacks_by_stage reads, counted by the same rule _work_signal uses (an op is
+    one entry, an elided run counts as the ops it stands for), so the per-stage figures add up to the
+    work signal. Ops before the first stage marker belong to no stage and are not counted: a stage
+    is the only thing a depth knob can shrink.
+    """
+    out, cur = {}, None
+    for tok in seq or []:
+        if not isinstance(tok, str):
+            continue
+        if tok.startswith(_STAGE_TOKEN):
+            cur = tok[len(_STAGE_TOKEN) :]
+            out.setdefault(cur, 0)
+        elif cur is not None:
+            out[cur] += _marker_vocab.elided(tok) if _is_control(tok) else 1
     return {k: v for k, v in out.items() if v}
 
 
@@ -6119,6 +6208,17 @@ def _seed_ladder_from_cumulative(kernel_log: str, current_baseline_ms=None) -> i
     return len(keep)
 
 
+def _manifest_chips(manifest_path, devices) -> int:
+    """Chips the profiled run spans: the manifest's own environment facts (the larger of the physical
+    count and the mesh, as before_loop reads them), else what --devices asks for."""
+    try:
+        env = (json.loads(Path(manifest_path).read_text()) or {}).get("env") or {}
+        n = max(int(env.get("device_count") or 0), int(env.get("mesh_chips") or 0))
+    except Exception:  # noqa: BLE001 -- an unreadable manifest only means the count falls back
+        n = 0
+    return n or _chip_count(devices)
+
+
 def optimize_pipeline(
     repo_root: Path,
     manifest_path: str,
@@ -6215,6 +6315,7 @@ def optimize_pipeline(
                 _cov,
                 full_hint=int((_cov_facts or {}).get("full_signal") or 0),
                 full_blocks=int((_cov_facts or {}).get("full_blocks") or 0),
+                chips=_manifest_chips(manifest_path, devices),
             )
             if _depth_env:
                 try:
@@ -6239,6 +6340,7 @@ def optimize_pipeline(
                 _cov_single,
                 full_hint=int((_cov_facts or {}).get("full_signal") or 0),
                 full_blocks=int((_cov_facts or {}).get("full_blocks") or 0),
+                chips=_manifest_chips(manifest_path, devices),
             )
             if _depth_env:
                 _cov_env["PERF_MCP_PROFILE_ENV"] = json.dumps(_depth_env)
