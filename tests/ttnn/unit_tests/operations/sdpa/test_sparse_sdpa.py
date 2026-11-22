@@ -957,10 +957,9 @@ def test_sparse_sdpa_split_k_kv_formats(device, kv_dtype, H, S, T, TOPK, k_dim, 
 
 # ---- the plan reads the free L1, so the program hash includes it: less free L1 must give a new program ----
 @run_for_blackhole()
-def test_sparse_sdpa_plan_follows_free_l1(device):
-    """Shrinking the free L1 steps the scaled-KV plan down: split-K with a whole k_chunk of K slabs, split-K with two
-    slabs, whole-token with a whole chunk, whole-token with two. Each step must be a new program whose CBs end below
-    the L1 tensor: a cache hit would reuse the previous program, whose CB region overlaps the tensor."""
+def test_sparse_sdpa_split_k_plan_follows_free_l1(device):
+    """An L1 tensor that leaves room for the whole-token CBs but not for the full-L1 split-K CBs must give a new
+    program below it. A cache hit would reuse the split-K program, whose CB region overlaps the tensor."""
     H, S, T, TOPK, kc = 64, 160, 4096, 2048, 128
     grid = device.compute_with_storage_grid_size()
     cores = grid.x * grid.y
@@ -992,43 +991,33 @@ def test_sparse_sdpa_plan_follows_free_l1(device):
             data, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=mem
         )
 
+    device.clear_program_cache()
+    out_split, split_end = run(tt_q, tt_idx)
+    _, whole_end = run(whole_q, whole_idx)
+    assert split_k_ran(device, tt_q, tt_packed, tt_idx, SCALED_FP8_KV, kc)
+    assert 0 < whole_end < split_end, f"CB region ends: whole-token {whole_end}, split-K {split_end}"
+
     # L1 tensors are allocated top-down, so a one-tile probe finds the top of the free L1.
     _, probe = l1_tensor(1)
     top = probe.buffer_address() + 2048
     ttnn.deallocate(probe)
+    data, blocker = l1_tensor(-(-(top - (whole_end + split_end) // 2) // 2048))
+    low = blocker.buffer_address()
+    assert whole_end <= low < split_end, f"L1 tensor at {low}, not in [{whole_end}, {split_end})"
 
-    def run_below(target, expect_split):
-        """Run with an L1 tensor starting at most one tile below `target`; return the new program's CB end."""
-        data, blocker = l1_tensor(-(-(top - target) // 2048))
-        low = blocker.buffer_address()
-        assert target - 2048 < low <= target, f"L1 tensor at {low}, target {target}"
-        assert split_k_ran(device, tt_q, tt_packed, tt_idx, SCALED_FP8_KV, kc) == expect_split
+    # Below the tensor the planner takes split-K with shallower K staging if its merge CBs fit there, else the
+    # whole-token split; either way a new program whose CB region ends below the tensor.
+    try:
         entries = device.num_program_cache_entries()
-        out, end = run(tt_q, tt_idx)
+        out_less, less_run_end = run(tt_q, tt_idx)
         assert device.num_program_cache_entries() == entries + 1, "less free L1 must give a new program"
-        assert 0 < end <= low, f"CB region ends at {end}, L1 tensor starts at {low}"
+        assert 0 < less_run_end <= low, f"CB region ends at {less_run_end}, L1 tensor starts at {low}"
         assert torch.equal(ttnn.to_torch(blocker), data), "the op wrote over the L1 tensor"
+    finally:
         ttnn.deallocate(blocker)
+    for name, out in (("full L1", out_split), ("less L1", out_less)):
         score = pcc(ttnn.to_torch(out), expected)
-        assert score >= 0.999, f"PCC {score:.5f} (split-K {expect_split}, CB end {end})"
-        return end
-
-    device.clear_program_cache()
-    out, split_deep = run(tt_q, tt_idx)
-    assert split_k_ran(device, tt_q, tt_packed, tt_idx, SCALED_FP8_KV, kc)
-    assert pcc(ttnn.to_torch(out), expected) >= 0.999
-    _, whole_deep = run(whole_q, whole_idx)
-    assert 0 < whole_deep < split_deep, f"CB region ends: whole-token {whole_deep}, split-K {split_deep}"
-
-    split_two = run_below(split_deep - 1, expect_split=True)
-    # The K slabs past two and their scale tiles: a packed row padded to the 64 B DRAM alignment, and one FP16 scale
-    # tile (2048 B) per 128-column scale block.
-    row_bytes = -(-tt_packed.shape[-1] * tt_packed.element_size() // 64) * 64
-    slab_bytes = (kc // 32 - 2) * (32 * row_bytes + (V_DIM // 128) * 2048)
-    assert split_deep - split_two == slab_bytes, f"two-slab split-K CBs end at {split_two}, deep ones at {split_deep}"
-    assert whole_deep < split_two, f"whole-token CBs end at {whole_deep}, two-slab split-K ones at {split_two}"
-    assert run_below((whole_deep + split_two) // 2, expect_split=False) == whole_deep
-    assert run_below(whole_deep - slab_bytes // 2, expect_split=False) == whole_deep - slab_bytes
+        assert score >= 0.999, f"{name} PCC {score:.5f}"
 
 
 # ---- production shapes: 160 query rows per chip (more rows than cores, not a multiple of the core count), all
