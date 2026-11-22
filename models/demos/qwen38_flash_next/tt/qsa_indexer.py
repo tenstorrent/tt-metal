@@ -312,12 +312,35 @@ class Qwen38QSAIndexer:
                 ttnn.deallocate(sin)
         return out
 
-    def _block_scores(self, q, block_k):
+    def _block_scores(self, q, block_k, per_head=False):
         """HF lines: relu(q . block_k) summed over the query heads, / sqrt(head_dim).
-        q [1, n_heads, T, head_dim], block_k [1, 1, T / ratio, head_dim] -> fp32 [1, 1, T, T / ratio]."""
+        q [1, n_heads, T, head_dim], block_k [1, 1, T / ratio, head_dim] -> fp32 [1, 1, T, T / ratio].
+
+        per_head (prefill): one matmul per head, added up, instead of a sum over the head dim of the stacked scores:
+        that sum needs a scratch buffer several times the scores (3.5 GiB per chip at 1M tokens, out of DRAM)."""
         c = self.cfg
         T = q.shape[-2]
         n_blocks = block_k.shape[-2]
+        if per_head:
+            acc = None
+            for h in range(c.n_heads):
+                # With one head the slice covers all of q and returns q itself: free only a real slice.
+                q_h = q if c.n_heads == 1 else ttnn.slice(q, (0, h, 0, 0), (1, h + 1, T, c.head_dim))
+                s = ttnn.matmul(q_h, block_k, transpose_b=True, dtype=ttnn.float32, compute_kernel_config=COMPUTE_HIFI4)
+                if q_h is not q:
+                    ttnn.deallocate(q_h)
+                s_relu = ttnn.relu(s)
+                ttnn.deallocate(s)
+                if acc is None:
+                    acc = s_relu
+                else:
+                    total = ttnn.add(acc, s_relu)
+                    ttnn.deallocate(acc)
+                    ttnn.deallocate(s_relu)
+                    acc = total
+            out = ttnn.multiply(acc, c.head_dim**-0.5)
+            ttnn.deallocate(acc)
+            return out
         q = ttnn.reshape(q, (1, 1, c.n_heads * T, c.head_dim))  # heads stacked along the rows (T is tile aligned)
         s = ttnn.matmul(q, block_k, transpose_b=True, dtype=ttnn.float32, compute_kernel_config=COMPUTE_HIFI4)
         s = ttnn.relu(s)
@@ -562,7 +585,7 @@ class Qwen38QSAIndexer:
             # A slice over a whole tensor may return that tensor itself: slice (and free) only a part.
             whole_q = (a, b) == (0, q.shape[-2])
             q_rows = q if whole_q else ttnn.slice(q, (0, 0, a, 0), (1, c.n_heads, b, c.head_dim))
-            scores = self._block_scores(q_rows, block_k)  # [1, 1, b - a, n_blocks]
+            scores = self._block_scores(q_rows, block_k, per_head=True)  # [1, 1, b - a, n_blocks]
             if not whole_q:
                 ttnn.deallocate(q_rows)
             if (lo - start - a, hi - start - a) == (0, b - a):
@@ -730,7 +753,7 @@ class Qwen38QSAIndexer:
             b = min(a + rows, T)
             whole_q = (a, b) == (0, T)
             q_rows = q if whole_q else ttnn.slice(q, (0, 0, a, 0), (1, c.n_heads, b, c.head_dim))
-            scores = self._block_scores(q_rows, block_k)  # [1, 1, b - a, n_blocks]
+            scores = self._block_scores(q_rows, block_k, per_head=True)  # [1, 1, b - a, n_blocks]
             if not whole_q:
                 ttnn.deallocate(q_rows)
             query = step.cached(
