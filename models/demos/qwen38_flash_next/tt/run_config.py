@@ -55,6 +55,7 @@ FUSED_SHARED_EXPERT_ENV = "QWEN38_FUSED_SHARED_EXPERT"
 FUSED_HC_ENV = "QWEN38_FUSED_HC"
 ASYNC_TP_REDUCE_ENV = "QWEN38_ASYNC_TP_REDUCE"
 ROW_SPLIT_ENV = "QWEN38_ROW_SPLIT"
+SLOT_PREFILL_CACHE_ENV = "QWEN38_SLOT_PREFILL_CACHE"
 SPLIT_MIN_TOKENS_ENV = "QWEN38_SPLIT_MIN_TOKENS"
 TRACE_REGION_SIZE_ENV = "QWEN38_TRACE_REGION_SIZE"
 HF_OVERRIDES_ENV = "QWEN38_HF_OVERRIDES"
@@ -82,6 +83,7 @@ SWITCH_ENVS = (
     FUSED_HC_ENV,
     ASYNC_TP_REDUCE_ENV,
     ROW_SPLIT_ENV,
+    SLOT_PREFILL_CACHE_ENV,
     SPLIT_MIN_TOKENS_ENV,
     TRACE_REGION_SIZE_ENV,
     HF_OVERRIDES_ENV,
@@ -190,6 +192,7 @@ class RunConfig:
     async_tp_reduce: bool = False
     # The vLLM wrapper's row-split prefill: one request alone, longer than split_min_tokens, on all 8 mesh rows.
     row_split: bool = True
+    slot_prefill_cache: bool = False
     split_min_tokens: int = 2048  # PREFILL_CHUNK_TOKENS (tt/model.py)
     # The sparse prefill MoE's dispatch / combine through the fabric-2D ops (see SPARSE_FABRIC2D_ENV).
     # On: on the Galaxy with the full 48-layer model (ISL 8192, batch 32, traced) and through vLLM serving (concurrency
@@ -214,6 +217,7 @@ class RunConfig:
             fused_hc=env_flag(FUSED_HC_ENV, environ=environ),
             async_tp_reduce=env_flag(ASYNC_TP_REDUCE_ENV, environ=environ),
             row_split=env_flag(ROW_SPLIT_ENV, default=True, environ=environ),
+            slot_prefill_cache=env_flag(SLOT_PREFILL_CACHE_ENV, environ=environ),
             split_min_tokens=int(_environ(environ).get(SPLIT_MIN_TOKENS_ENV) or cls.split_min_tokens),
             sparse_fabric2d=env_flag(SPARSE_FABRIC2D_ENV, default=True, environ=environ),
         )

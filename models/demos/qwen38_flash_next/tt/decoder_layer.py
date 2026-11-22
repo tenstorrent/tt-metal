@@ -396,15 +396,29 @@ class Qwen38FlashNextDecoderLayer:
             if slots.valid[:, c].any():
                 self._take_history(c)
                 valid = slots.valid[:, c]
-                emb = state.ngram_forward_rows(self.ngram, ids, valid)
+                prepared = getattr(slots, "ple_inputs", None)
+                if prepared is not None and self.layer_idx in prepared:
+                    emb = prepared[self.layer_idx][c]
+                    owns_emb = False
+                else:
+                    emb = state.ngram_forward_rows(self.ngram, ids, valid)
+                    owns_emb = True
                 # Next history: the hist inputs up to each row's last valid token ([history | chunk] rows v .. v+hist).
-                sel = torch.zeros(valid.shape[0], hist, hist + n)
-                for r, v in enumerate(valid.tolist()):
-                    sel[r, torch.arange(hist), v + torch.arange(hist)] = 1.0
-                select = self._row_values(sel, ttnn.bfloat16)  # [1, 1, hist, hist + n] per row
+                prepared_selectors = getattr(slots, "ple_selectors", None)
+                if prepared_selectors is not None and self.layer_idx in prepared_selectors:
+                    select = prepared_selectors[self.layer_idx][c]
+                    owns_select = False
+                else:
+                    sel = torch.zeros(valid.shape[0], hist, hist + n)
+                    for r, v in enumerate(valid.tolist()):
+                        sel[r, torch.arange(hist), v + torch.arange(hist)] = 1.0
+                    select = self._row_values(sel, ttnn.bfloat16)  # [1, 1, hist, hist + n] per row
+                    owns_select = True
                 parts.append(state.ple_forward(self.ple, h_c, emb, history_select=select))
-                ttnn.deallocate(select)
-                ttnn.deallocate(emb)
+                if owns_select:
+                    ttnn.deallocate(select)
+                if owns_emb:
+                    ttnn.deallocate(emb)
                 self._put_history(c)
             else:  # no row of this user takes part: its tokens are unused
                 parts.append(None)
@@ -466,12 +480,16 @@ class Qwen38FlashNextDecoderLayer:
             y = self.attention.forward_decode_row(x, slots.keep)
             return ttnn.reshape(y, (1, 1, y.shape[-2], y.shape[-1]))
         n = slots.n_tokens
-        if gdn_row_prefill():  # every user of the row in one pass (Qwen38GatedDeltaNet.forward_prefill_users)
+        if gdn_row_prefill() and not getattr(
+            slots, "force_prepared_gdn", False
+        ):  # every user of the row in one pass (Qwen38GatedDeltaNet.forward_prefill_users)
             return self.attention.forward_prefill_users(x, slots.valid)
         parts = []
         for c, x_c in enumerate(self._segments(x, n)):
             if slots.valid[:, c].any():
-                y = self.attention.forward_prefill_rows(x_c, c, slots.valid[:, c])
+                prepared_gdn = getattr(slots, "gdn_inputs", None)
+                layer_inputs = prepared_gdn.get(self.layer_idx, {}) if prepared_gdn is not None else {}
+                y = self.attention.forward_prefill_rows(x_c, c, slots.valid[:, c], prepared=layer_inputs.get(c))
             else:
                 y = None
             ttnn.deallocate(x_c)
