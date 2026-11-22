@@ -8,7 +8,7 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
-#include "ttnn/operations/transformer/sdpa/device/kernels/compute/compute_common.hpp"
+#include "ttnn/operations/transformer/sdpa_decode/device/kernels/compute/sdpa_block_ops.hpp"
 
 void kernel_main() {
     // The buffers are DataflowBuffers that this kernel is both the producer and the consumer of; each borrows the
