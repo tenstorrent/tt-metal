@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <set>
 #include <string_view>
 
@@ -140,6 +141,7 @@ std::optional<CbSizes> cb_sizes(
 struct CoreSplit {
     uint32_t readers_per_bank = 0, block_tiles = 0, block_packets = 0;
     uint32_t activated_tiles = 0;
+    uint64_t busiest_cost = 0;  // the busiest member's steps of one job, at the step costs
     std::vector<ExpertRowsCore> members;
 };
 
@@ -262,7 +264,10 @@ struct Planner {
         return tt::div_up(tt::div_up(shape.tokens, program_cores), shape.tokens / shape.num_sources) + 1;
     }
 
-    CoreSplit split_cores(uint32_t readers_per_bank, uint32_t block_tiles, uint32_t block_packets) const {
+    // down_only: a ring position takes readers_per_bank cores even with fewer column groups; the further cores take
+    // only W2 output groups.
+    CoreSplit split_cores(
+        uint32_t readers_per_bank, uint32_t block_tiles, uint32_t block_packets, bool down_only = false) const {
         CoreSplit split{
             .readers_per_bank = readers_per_bank, .block_tiles = block_tiles, .block_packets = block_packets};
         const uint32_t w0_w1_k_rows = shape.hidden_tiles() + shape.bias_rows();
@@ -270,7 +275,8 @@ struct Planner {
         for (uint32_t position = 0; position < shard_banks.size(); ++position) {
             const ShardLayout& shard = layouts[position];
             const GroupRun columns = shard.column_groups();
-            const uint32_t readers = std::min(readers_per_bank, columns.count), output_groups = shard.output_groups();
+            const uint32_t readers = down_only ? readers_per_bank : std::min(readers_per_bank, columns.count),
+                           output_groups = shard.output_groups();
             std::vector<uint32_t> member_groups(readers);
             std::vector<uint64_t> gate_up_tiles(readers), output_prefix(output_groups + 1, 0);
             for (uint32_t reader = 0, column_group = 0; reader < readers; ++reader) {
@@ -299,6 +305,8 @@ struct Planner {
                     busiest_member(gate_up_cost, output_cost, member_outputs)) {
                     member_outputs = std::move(weighted);
                 }
+                split.busiest_cost =
+                    std::max(split.busiest_cost, busiest_member(gate_up_cost, output_cost, member_outputs));
             }
             uint32_t first_group = 0, first_output = 0;
             for (uint32_t reader = 0; reader < readers; ++reader) {
@@ -307,7 +315,8 @@ struct Planner {
                 member.bank = shard_banks[position];
                 member.first_column_group = first_group;
                 member.column_groups = member_groups[reader];
-                member.half_column = shard.half_column && first_group + member_groups[reader] == columns.count;
+                member.half_column = shard.half_column && member_groups[reader] > 0 &&
+                                     first_group + member_groups[reader] == columns.count;
                 member.first_column = shard.first_column + kColumnsPerGroup * first_group;
                 member.activated_columns =
                     std::min(shard.columns - kColumnsPerGroup * first_group, kColumnsPerGroup * member_groups[reader]);
@@ -595,19 +604,43 @@ PlanOrRefusal plan_expert_rows(
         .layouts = layouts,
         .prepared = prepared,
         .costs = costs};
+    // Weighted: every split that fits, the one of least estimated time; its jobs: the expected distinct local experts
+    // of tokens * top_k routings. Else the first split that fits.
+    const double miss = std::pow(1.0 - static_cast<double>(shape.top_k) / shape.global_experts, shape.tokens);
+    const uint64_t expected_jobs = std::max<uint64_t>(1, std::ceil(shape.local_experts * (1.0 - miss)));
+    std::optional<ExpertRowsPlan> best;
+    uint64_t best_cost = 0;
+    std::vector<bool> down_only_options = {false};
+    if (costs.down_only_cores && row_tiles == 1) {
+        down_only_options.push_back(true);
+    }
     for (const uint32_t block_packets : packet_counts) {
         for (const uint32_t readers : readers_options) {
-            const uint32_t block_tiles =
-                tt::round_down(std::min(block_packets * packet_tiles, kBlockBytes / weight_tile_bytes), kGroupTiles);
-            const CoreSplit split = planner.split_cores(readers, block_tiles, block_packets);
-            if (split.members.size() > grid_cores) {
-                continue;
-            }
-            auto plan = row_tiles == 1 ? planner.plan_one_row_tile(split) : planner.plan_row_tiles(split, row_tiles);
-            if (plan.has_value()) {
-                return std::move(*plan);
+            for (const bool down_only : down_only_options) {
+                const uint32_t block_tiles = tt::round_down(
+                    std::min(block_packets * packet_tiles, kBlockBytes / weight_tile_bytes), kGroupTiles);
+                const CoreSplit split = planner.split_cores(readers, block_tiles, block_packets, down_only);
+                if (split.members.size() > grid_cores) {
+                    continue;
+                }
+                auto plan =
+                    row_tiles == 1 ? planner.plan_one_row_tile(split) : planner.plan_row_tiles(split, row_tiles);
+                if (!plan.has_value()) {
+                    continue;
+                }
+                if (!costs.weighted) {
+                    return std::move(*plan);
+                }
+                const uint64_t cost = split.busiest_cost * tt::div_up(expected_jobs, plan->expert_groups);
+                if (!best.has_value() || cost < best_cost) {
+                    best = std::move(plan);
+                    best_cost = cost;
+                }
             }
         }
+    }
+    if (best.has_value()) {
+        return std::move(*best);
     }
     return "no core split with " + std::to_string(row_tiles) +
            " row tiles per job fits the circular-buffer budget of " + std::to_string(cb_budget) + " B per core";
@@ -826,7 +859,8 @@ StepCosts step_costs(
     return {
         .gate_up_ns = w0_w1_gguf_dtype ? gguf_step_ns(*w0_w1_gguf_dtype, false) : kBf4GateUpStepNs,
         .down_ns = w2_gguf_dtype ? gguf_step_ns(*w2_gguf_dtype, true) : kBf4DownStepNs,
-        .weighted = true};
+        .weighted = true,
+        .down_only_cores = w0_w1_gguf_dtype.has_value()};
 }
 
 uint32_t gguf_cb_bytes(const GgufRecordLayout& layout) {

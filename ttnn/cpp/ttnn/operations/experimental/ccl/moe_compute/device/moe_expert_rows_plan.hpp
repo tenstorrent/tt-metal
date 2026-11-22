@@ -151,10 +151,14 @@ using PlanOrRefusal = std::variant<ExpertRowsPlan, std::string>;
 
 // Cost of one K-tile step of a core's gate/up and down phases, for splitting a ring position's W2 output groups among
 // its cores. Not weighted (BFLOAT4_B weights): the split of tile counts.
+// Weighted: the plan is the one of least estimated time (busiest core's cost per job times the jobs of the busiest
+// expert group), and with W0/W1 as GGUF records a ring position may take more cores than it has column groups, the
+// further ones down-only.
 struct StepCosts {
     uint32_t gate_up_ns = 1;
     uint32_t down_ns = 1;
     bool weighted = false;
+    bool down_only_cores = false;
 };
 
 // The step costs of the weight formats (nullopt: BFLOAT4_B).
