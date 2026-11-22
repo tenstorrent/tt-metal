@@ -4,8 +4,9 @@
 #
 # End-to-end benchmark of Qwen3.8-Flash-Next on a Blackhole Galaxy: the timing matrix of the full model, the same
 # timing on a bounded stack, then one profiled prefill + decode step of that stack under Tracy and its analysis.
-# The stack step measures the profiled stack without the profiler, so the profile's numbers have an unprofiled
-# reference (the full 48-layer model does not fit Tracy's host memory). Everything lands in one directory.
+# The stack step measures the profiled stack (traced decode, as the profile) without the profiler, so the profile's
+# numbers have an unprofiled reference (the full 48-layer model does not fit Tracy's host memory). Everything lands in
+# one directory.
 #
 # Usage (from the tt-metal root, python_env active, device hygiene checked, see README.md):
 #   bash models/demos/qwen38_flash_next/perf/run_bench.sh <label> [bench.py args for the timing step...]
@@ -21,7 +22,7 @@
 set -euo pipefail
 
 if [[ $# -lt 1 ]]; then
-    sed -n '5,20p' "$0" >&2
+    sed -n '5,21p' "$0" >&2
     exit 2
 fi
 label=$1
@@ -66,7 +67,7 @@ fi
 
 if [[ $steps == *,stack,* ]]; then
     python3 "$script_dir/bench.py" --label "$label" --out "$out/stack" --n-layers "$stack_layers" --isl "$profile_isl" \
-        --batch 8 --trace off 2>&1 | tee "$out/stack.log"
+        --batch 8 2>&1 | tee "$out/stack.log"
 fi
 
 if [[ $steps == *,profile,* ]]; then

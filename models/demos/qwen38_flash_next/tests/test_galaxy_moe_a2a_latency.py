@@ -13,6 +13,9 @@ REPEATS of the time per replay, so the host does not dispatch per op (as in the 
   routed            Qwen38MoE._routed_partial: dispatch, experts, combine and the layout conversions around them
   moe               Qwen38MoE.forward: router, routed experts, shared expert, add, TP all-reduce
 
+routed and moe also run with the decode MoE switches (MoEConfig.decode_l1 / decode_glue: QWEN38_MOE_DECODE_L1 /
+QWEN38_MOE_DECODE_GLUE): base (both off, the other targets' path), l1, glue and l1-glue.
+
 The kernels are JIT-built from the tree the test runs in (its working directory), so running the same file from two
 checkouts compares their kernels:
 
@@ -27,9 +30,16 @@ import pytest
 import torch
 
 import ttnn
+from models.demos.qwen38_flash_next.perf import instrument
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tests.galaxy import GALAXY_MESH, parametrize_galaxy, to_rows
-from models.demos.qwen38_flash_next.tt.moe import MoEConfig, Qwen38MoE
+from models.demos.qwen38_flash_next.tt.moe import (
+    MoEConfig,
+    Qwen38MoE,
+    weight_selector_constants,
+    weighted_sum_eltwise,
+    weighted_sum_over_k,
+)
 
 # One user per chip: a mesh row's users side by side, one decode token each.
 SLOT_DECODE_TOKENS_PER_ROW = GALAXY_MESH[1]
@@ -103,13 +113,22 @@ def _combine(moe, out, metadata):
     )
 
 
+DECODE_PATHS = {"base": (False, False), "l1": (True, False), "glue": (False, True), "l1-glue": (True, True)}
+CASES = [
+    pytest.param(target, path, id=f"{target}-{path}")
+    for target in ("dispatch", "combine-untilize", "combine", "routed", "moe")
+    for path in (DECODE_PATHS if target in ("routed", "moe") else ("base",))
+]
+
+
 @torch.no_grad()
 @parametrize_galaxy(trace_region_size=TRACE_REGION_BYTES)
 @pytest.mark.parametrize("tokens_per_row", [SLOT_DECODE_TOKENS_PER_ROW, 32], ids=["slot-decode", "32-per-row"])
-@pytest.mark.parametrize("target", ["dispatch", "combine-untilize", "combine", "routed", "moe"])
-def test_moe_a2a_latency(mesh_device, target, tokens_per_row):
+@pytest.mark.parametrize("target, decode_path", CASES)
+def test_moe_a2a_latency(mesh_device, target, decode_path, tokens_per_row):
     rows = mesh_device.shape[0]
     cfg = ref.text_config()
+    decode_l1, decode_glue = DECODE_PATHS[decode_path]
     moe_cfg = MoEConfig(
         hidden=cfg.hidden_size,
         n_experts=cfg.num_experts,
@@ -117,6 +136,8 @@ def test_moe_a2a_latency(mesh_device, target, tokens_per_row):
         inter=cfg.moe_intermediate_size,
         shared_inter=cfg.shared_expert_intermediate_size,
         norm_topk_prob=cfg.norm_topk_prob,
+        decode_l1=decode_l1,
+        decode_glue=decode_glue,
     )
     moe = Qwen38MoE(mesh_device, moe_cfg, ref.state_dict(ref.moe(cfg)))
     assert not moe.uses_sparse_experts(tokens_per_row), "decode-sized calls run the dense routed path"
@@ -155,7 +176,7 @@ def test_moe_a2a_latency(mesh_device, target, tokens_per_row):
 
     ms = replay_ms(mesh_device, call)
     print(
-        f"MOE_A2A_LATENCY target={target} tokens_per_row={tokens_per_row} us_per_call={ms * 1e3:.1f} "
+        f"MOE_A2A_LATENCY target={target} path={decode_path} tokens_per_row={tokens_per_row} us_per_call={ms * 1e3:.1f} "
         f"ms_per_48_layers={ms * 48:.2f}",
         flush=True,
     )
@@ -199,3 +220,57 @@ def test_dispatch_crossover(mesh_device, tokens_per_row, overlap):
         flush=True,
     )
     _free([x, indices, weights, x_rm, idx_rm])
+
+
+def _device_ops(call):
+    """Names of the device operations call() launches (graph capture; views and reshapes that only relabel a buffer
+    launch none)."""
+    ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+    try:
+        _free(call())
+    finally:
+        graph = ttnn.graph.end_graph_capture()
+    names = [n["params"]["name"] for n in graph if n["node_type"] == "function_start"]
+    return [name for name in names if "DeviceOperation" in name]
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_BYTES)
+@pytest.mark.parametrize("path", ["eltwise", "glue"])
+@pytest.mark.parametrize("tokens_per_row", [1, SLOT_DECODE_TOKENS_PER_ROW, 32], ids=lambda n: f"{n}-per-row")
+def test_weighted_sum_latency(mesh_device, tokens_per_row, path):
+    """The routed path's weighted sum over k alone: eltwise (tilize, weights to [k, 1, N, 1], mul, sum over k) vs
+    decode_glue's (flat tilize, weights x expand, x mask, selector matmul), on the combine output [k, 1, N, H]
+    (ROW_MAJOR) and the routing weights [1, 1, N, k] (TILE), in L1 as decode_l1 keeps them. Per call: traced replay
+    time, TT-NN calls from Python and device operations launched."""
+    cfg = ref.text_config()
+    k, n, hidden = cfg.num_experts_per_tok, tokens_per_row, cfg.hidden_size
+    mem = ttnn.L1_MEMORY_CONFIG
+
+    def put(t, layout):
+        return ttnn.from_torch(
+            t,
+            device=mesh_device,
+            dtype=ttnn.bfloat16,
+            layout=layout,
+            memory_config=mem,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+        )
+
+    combined = put(torch.randn(k, 1, n, hidden), ttnn.ROW_MAJOR_LAYOUT)
+    weights = put(torch.rand(1, 1, n, k), ttnn.TILE_LAYOUT)
+    expand, mask = (put(c, ttnn.TILE_LAYOUT) for c in weight_selector_constants(k, n))
+    if path == "glue":
+        call = lambda: weighted_sum_over_k(combined, weights, expand, mask, mem)
+    else:
+        call = lambda: weighted_sum_eltwise(combined, weights, mem)
+    ms = replay_ms(mesh_device, call)
+    with instrument.OpCounter() as counter:
+        _free(call())
+    device_ops = _device_ops(call)
+    print(
+        f"MOE_A2A_LATENCY target=weighted-sum path={path} tokens_per_row={n} us_per_call={ms * 1e3:.1f} "
+        f"ttnn_calls={sum(counter.counts.values())} device_ops={len(device_ops)} ({', '.join(device_ops)})",
+        flush=True,
+    )
+    _free([combined, weights, expand, mask])

@@ -9,6 +9,7 @@ logits tie within rounding, so the MoE output check routes the HF block to the e
 """
 
 import dataclasses
+import math
 
 import pytest
 import torch
@@ -16,7 +17,13 @@ import torch
 import ttnn
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tests.galaxy import assert_rows_match, parametrize_galaxy, pcc, per_device, to_rows
-from models.demos.qwen38_flash_next.tt.moe import MoEConfig, Qwen38MoE
+from models.demos.qwen38_flash_next.tt.moe import (
+    COMPUTE_HIFI2,
+    MoEConfig,
+    Qwen38MoE,
+    down_program_config,
+    split_experts,
+)
 from models.demos.qwen38_flash_next.tt.sparse_moe import (
     COMBINE_FWD_REDUCTION,
     NUM_LINKS,
@@ -75,7 +82,14 @@ FUSED_SHARED_MIN_PCC = 0.999
 
 
 def _moe_config(
-    cfg, n_experts, sparse_prefill=False, sparse_fabric2d=False, multicore_router=False, fused_shared_expert=False
+    cfg,
+    n_experts,
+    sparse_prefill=False,
+    sparse_fabric2d=False,
+    multicore_router=False,
+    fused_shared_expert=False,
+    decode_l1=False,
+    decode_glue=False,
 ):
     return MoEConfig(
         hidden=cfg.hidden_size,
@@ -88,6 +102,8 @@ def _moe_config(
         sparse_fabric2d=sparse_fabric2d,
         multicore_router=multicore_router,
         fused_shared_expert=fused_shared_expert,
+        decode_l1=decode_l1,
+        decode_glue=decode_glue,
     )
 
 
@@ -101,6 +117,8 @@ def _setup(
     skew_to_experts=None,
     multicore_router=False,
     fused_shared_expert=False,
+    decode_l1=False,
+    decode_glue=False,
 ):
     rows = mesh_device.shape[0]
     cfg = ref.text_config(num_experts=n_experts)
@@ -109,7 +127,16 @@ def _setup(
         _skew_router(hf_moe, skew_to_experts)
     moe = Qwen38MoE(
         mesh_device,
-        _moe_config(cfg, n_experts, sparse_prefill, sparse_fabric2d, multicore_router, fused_shared_expert),
+        _moe_config(
+            cfg,
+            n_experts,
+            sparse_prefill,
+            sparse_fabric2d,
+            multicore_router,
+            fused_shared_expert,
+            decode_l1,
+            decode_glue,
+        ),
         ref.state_dict(hf_moe),
     )
     input_seed = seed + (2 if n_experts == 512 and tokens == 1 else 1)
@@ -269,6 +296,85 @@ def test_moe_block_matches_hf(mesh_device, n_experts, tokens, multicore_router):
     # Columns of a row route identically (same replicated input and weights); use column 0's choice.
     reference = torch.stack([ref.run_moe(hf_moe, x[r], indices=idx[r, 0]) for r in range(rows)])
     assert_rows_match(out, reference, 0.99, f"MoE E={n_experts} N={tokens}")
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize(
+    "decode_l1, decode_glue",
+    [
+        pytest.param(True, False, id="l1"),
+        pytest.param(False, True, id="glue"),
+        pytest.param(True, True, id="l1-glue"),
+    ],
+)
+@pytest.mark.parametrize(
+    "tokens",
+    [
+        pytest.param(1, id="decode"),  # 8 dispatched rows: L1, k-sum matmul, slices (not one full tile row)
+        pytest.param(4, id="slot-decode"),  # 32 dispatched rows: L1, k-sum matmul, the expert split as a view
+        pytest.param(32, id="decode32"),  # 256 dispatched rows: DRAM, k-sum matmul, slices
+    ],
+)
+def test_moe_decode_paths_match_hf(mesh_device, tokens, decode_l1, decode_glue):
+    """The decode MoE's L1 placement (decode_l1) and its fewer-op glue (decode_glue) against the HF block, as
+    test_moe_block_matches_hf checks the default path."""
+    cfg, hf_moe, moe, x, x_tt = _setup(mesh_device, 512, tokens, decode_l1=decode_l1, decode_glue=decode_glue)
+    idx_tt, _ = moe.route(x_tt)
+    idx = per_device(mesh_device, ttnn.typecast(idx_tt, ttnn.uint32)).long()
+    out = per_device(mesh_device, moe.forward(x_tt))  # [rows, cols, N, H]
+    rows = mesh_device.shape[0]
+    reference = torch.stack([ref.run_moe(hf_moe, x[r], indices=idx[r, 0]) for r in range(rows)])
+    assert_rows_match(out, reference, 0.99, f"MoE decode N={tokens} l1={decode_l1} glue={decode_glue}")
+
+
+def each_device(mesh_device, t):
+    """t read back as [rows, cols, *per-device shape], one device at a time (per_device needs per-device dims 0/1 of
+    size 1)."""
+    rows, cols = mesh_device.shape
+    chips = [ttnn.to_torch(d).float() for d in ttnn.get_device_tensors(t)]  # row-major over the mesh
+    return torch.stack(chips).reshape(rows, cols, *chips[0].shape[1:])
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize("memory", ["dram", "l1"])
+def test_expert_split_view_matches_slice_concat(mesh_device, memory):
+    """decode_glue's expert split (a view of the gate/up activation, one tile row of dispatched tokens) against the
+    slice + concat split: the split tensors and the down projection on them are bit-identical, and the split matches
+    torch's per-expert column blocks. Slot decode shape: 4 tokens per row, m = 32 dispatched rows per chip."""
+    cfg, _, moe, _, _ = _setup(mesh_device, 512, mesh_device.shape[1])
+    epd, inter, n = moe.experts_per_device, cfg.moe_intermediate_size, mesh_device.shape[1]
+    m = n * moe.ep_size
+    assert m == ttnn.TILE_SIZE
+    mem = ttnn.L1_MEMORY_CONFIG if memory == "l1" else ttnn.DRAM_MEMORY_CONFIG
+    rows = mesh_device.shape[0]
+    act_torch = torch.randn(rows, 1, m, epd * inter).to(torch.bfloat16)
+
+    def split_and_down(as_view):
+        act = to_rows(mesh_device, act_torch, memory_config=mem)
+        split, owner = split_experts(act, epd, inter, mem, as_view=as_view)
+        down = ttnn.matmul(
+            split,
+            moe.w_down,
+            program_config=down_program_config(n, m, inter, cfg.hidden_size, moe.grid),
+            compute_kernel_config=COMPUTE_HIFI2,
+            memory_config=mem,
+        )
+        result = each_device(mesh_device, split), each_device(mesh_device, down)
+        ttnn.deallocate(down)
+        ttnn.deallocate(owner)
+        return result
+
+    view_split, view_down = split_and_down(as_view=True)
+    concat_split, concat_down = split_and_down(as_view=False)
+    expected = torch.stack(act_torch.split(inter, dim=-1), dim=2).squeeze(1).float()  # [rows, epd, m, I]
+    for c in range(mesh_device.shape[1]):
+        assert torch.equal(view_split[:, c], expected), f"view split differs from torch on column {c}"
+    assert torch.equal(view_split, concat_split), "view split differs from slice + concat"
+    assert view_down.shape == concat_down.shape == (rows, mesh_device.shape[1], epd, m, cfg.hidden_size)
+    assert torch.isfinite(view_down).all()
+    assert torch.equal(view_down, concat_down), "down projection differs between the view and slice + concat splits"
 
 
 @torch.no_grad()
@@ -578,3 +684,85 @@ def test_sparse_moe_sparse_padding_matches_hf(mesh_device, n_experts, tokens):
         0.99,
         f"Sparse MoE padded sparse E={n_experts} N={tokens}",
     )
+
+
+def _allocated_per_bank(mesh_device):
+    """(L1, DRAM) bytes allocated per bank."""
+    return tuple(
+        ttnn.get_memory_view(mesh_device, b).total_bytes_allocated_per_bank
+        for b in (ttnn.BufferType.L1, ttnn.BufferType.DRAM)
+    )
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=MOE_TRACE_REGION_BYTES)
+@pytest.mark.parametrize("decode_l1", [True, False], ids=["l1", "dram"])
+@pytest.mark.parametrize("decode_glue", [True, False], ids=["view-split", "slice-concat"])
+def test_routed_decode_frees_intermediates_in_trace(mesh_device, decode_glue, decode_l1):
+    """Ownership of the routed decode's intermediates (the expert split aliases act through a view, or concat makes
+    a new tensor): the slot decode step (m = 32), eager three times, then captured in a trace and replayed 3 x 10
+    times.
+    - nothing persists: L1 and DRAM allocated per bank are back to the baseline after each eager call (output freed)
+      and after the trace is released;
+    - nothing is freed early: the output matches the default path (decode_l1 / decode_glue off) to PCC 0.999, and
+      every replay reproduces the eager output bit for bit (a buffer reused while still read would differ);
+    - the weight selectors (decode_glue) are built in __init__ for the decode token counts, none later."""
+    cols = mesh_device.shape[1]
+    _, hf_moe, moe, _, x_tt = _setup(mesh_device, 512, cols, decode_l1=decode_l1, decode_glue=decode_glue)
+    default = Qwen38MoE(
+        mesh_device, dataclasses.replace(moe.cfg, decode_l1=False, decode_glue=False), ref.state_dict(hf_moe)
+    )
+    # The weight selectors of the decode token counts (1, one per user of a row) exist before any call or capture.
+    prebuilt = {1, cols} if decode_glue else set()
+    assert set(moe._weight_selectors) == prebuilt
+    # Their DRAM per chip: the tiles they hold, and what the allocator reserves (rebuilt to measure it).
+    payload = sum(
+        math.prod(tuple(t.padded_shape)) * t.element_size() for ts in moe._weight_selectors.values() for t in ts
+    )
+    for ts in moe._weight_selectors.values():
+        for t in ts:
+            ttnn.deallocate(t)
+    moe._weight_selectors.clear()
+    dram = ttnn.get_memory_view(mesh_device, ttnn.BufferType.DRAM)
+    before = dram.total_bytes_allocated_per_bank
+    for n in sorted(prebuilt):
+        moe._weight_selector(n)
+    reserved = (_allocated_per_bank(mesh_device)[1] - before) * dram.num_banks
+    print(
+        f"weight selectors n={sorted(prebuilt)}: {payload} B of tiles, {reserved} B of DRAM reserved, per chip per layer"
+    )
+    indices, weights = moe.route(x_tt)
+    out = default._routed_partial(x_tt, indices, weights)
+    expected = per_device(mesh_device, out)
+    ttnn.deallocate(out)
+    ttnn.deallocate(moe._routed_partial(x_tt, indices, weights))  # anything the module builds once, built now
+
+    baseline = _allocated_per_bank(mesh_device)
+    eager = None
+    for call in range(3):
+        out = moe._routed_partial(x_tt, indices, weights)
+        result = per_device(mesh_device, out)
+        ttnn.deallocate(out)
+        assert _allocated_per_bank(mesh_device) == baseline, f"eager call {call}: allocations left behind"
+        if eager is None:
+            eager = result
+        assert torch.equal(result, eager), f"eager call {call} differs from the first"
+    rows = mesh_device.shape[0]
+    worst = min(pcc(eager[r, c], expected[r, c]) for r in range(rows) for c in range(cols))
+    assert worst >= 0.999, f"routed partial vs the default path: PCC {worst:.6f}"
+
+    ttnn.synchronize_device(mesh_device)
+    trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    out = moe._routed_partial(x_tt, indices, weights)
+    ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+    try:
+        for round_ in range(3):
+            for _ in range(10):
+                ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=False)
+            ttnn.synchronize_device(mesh_device)
+            assert torch.equal(per_device(mesh_device, out), eager), f"replay round {round_} differs from eager"
+    finally:
+        ttnn.deallocate(out)
+        ttnn.release_trace(mesh_device, trace_id)
+    assert _allocated_per_bank(mesh_device) == baseline, "allocations left behind after the trace"
+    assert set(moe._weight_selectors) == prebuilt, "a weight selector was built after startup"
