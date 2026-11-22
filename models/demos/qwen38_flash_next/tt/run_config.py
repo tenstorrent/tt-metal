@@ -160,6 +160,70 @@ DEFAULT_PREFIX_SNAPSHOTS = 4
 DEFAULT_NGRAM_PRELOAD_WAIT_S = 300
 
 
+def _interpolate(points, x):
+    """Linear interpolation over points ((x, y), ...): past them the last two extrapolate, below them the first
+    holds."""
+    points = sorted(points)
+    if len(points) == 1 or x <= points[0][0]:
+        return points[0][1]
+    for (x0, y0), (x1, y1) in zip(points, points[1:]):
+        if x <= x1:
+            return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+    (x0, y0), (x1, y1) = points[-2:]
+    return y1 + (y1 - y0) * (x - x1) / (x1 - x0)
+
+
+def interpolate_cost(table, tokens, step):
+    """Seconds of a prefill of `tokens` from a cost table ((tokens, seconds), ... ascending). Both paths run whole
+    passes of `step` tokens (fewer only in the first one), so past the first step the tokens are rounded up to whole
+    steps before the linear interpolation; past the table the last two points extrapolate, below it the first point
+    holds."""
+    if tokens > step:
+        tokens = -(-tokens // step) * step
+    return _interpolate(table, tokens)
+
+
+@dataclass(frozen=True)
+class PrefillPathCosts:
+    """Warm seconds of the two prefill paths of a request alone (concurrency 1) with a prefix-snapshot hit:
+    - resume (prefill_slots from the snapshot), by the snapshot's position and the prompt's tokens left after it:
+      ((position, ((tokens left, seconds), ...)), ...). A pass attends to everything before it, so the deeper the
+      snapshot, the dearer each pass; between positions (and past them) the estimate is linear in the position.
+    - row split (prefill_slot_split, which recomputes the whole prompt and drops every snapshot), by the prompt's
+      tokens: ((tokens, seconds), ...).
+    The vLLM wrapper splits only when the split is estimated faster (Qwen38FlashNextForCausalLM.use_row_split)."""
+
+    resume: tuple
+    split: tuple
+
+    def t_resume(self, position, tokens_left, prefill_chunk):
+        """A resume from `position` runs passes of prefill_chunk tokens (model.prefill_chunk)."""
+        by_position = [(q, interpolate_cost(table, tokens_left, prefill_chunk)) for q, table in self.resume]
+        return _interpolate(by_position, position)
+
+    def t_split(self, n, split_step):
+        """A row-split step covers split_step tokens (all rows: rows * model.split_chunk)."""
+        return interpolate_cost(self.split, n, split_step)
+
+
+# Medians of warm runs of perf/prefill_path_timing.py on the Galaxy (g12blx02, 48 layers, defaults of this module,
+# prefill_chunk 1024, split step 8 x 2048), 2026-11-22: up to 4096 tokens left and splits up to 64K at max_seq_len
+# 98304 (3 runs each), the rest at max_seq_len 294912 (2 runs each); 2026-11-23: snapshots at 192K and 256K at
+# max_seq_len 311296 (2 runs each; its repeats of 128K and the 256K split matched within 0.1 s). A resume pass of 1024
+# tokens costs ~2.83 s from a snapshot at 8K, ~3.41 s at 64K, ~4.36 s at 128K and 192K and ~4.5 s at 256K; a split
+# ~5.4 s per 16K step up to 16K, ~12.8 s at 64K, ~26.4 s at 128K and ~69.6 s at 256K (past 256K: extrapolated).
+PREFILL_PATH_COSTS = PrefillPathCosts(
+    resume=(
+        (8192, ((128, 3.05), (256, 3.07), (512, 3.20), (1024, 3.28), (2048, 6.09), (4096, 11.75), (16384, 45.75))),
+        (65536, ((1024, 3.89), (4096, 14.12), (16384, 55.11))),
+        (131072, ((1024, 4.82), (4096, 17.90), (16384, 70.25))),
+        (196608, ((1024, 4.83), (4096, 17.92), (16384, 70.37))),
+        (262144, ((1024, 4.98), (4096, 18.53), (16384, 72.93))),
+    ),
+    split=((4096, 5.44), (8192, 5.37), (16384, 5.45), (32768, 7.91), (65536, 12.79), (131072, 26.41), (262144, 69.62)),
+)
+
+
 def _environ(environ):
     return os.environ if environ is None else environ
 

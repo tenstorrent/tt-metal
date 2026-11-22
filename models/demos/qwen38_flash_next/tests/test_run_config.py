@@ -553,3 +553,53 @@ def test_fused_projections_reach_the_model_args():
     assert args.fused_input_proj is True  # the default
     RunConfig(fused_projections=False).apply_to_args(args)
     assert args.fused_input_proj is False
+
+
+COSTS = ((128, 1.0), (1024, 2.0), (2048, 4.0), (4096, 8.0))
+
+
+@pytest.mark.parametrize(
+    "tokens, seconds",
+    [
+        (64, 1.0),  # below the table: its first point
+        (128, 1.0),
+        (576, 1.5),  # inside the first step: interpolated
+        (1024, 2.0),
+        (1025, 4.0),  # one token past the first step: a whole second pass
+        (2048, 4.0),
+        (3000, 6.0),  # rounded up to 3072, between 2048 and 4096
+        (4096, 8.0),
+        (8192, 16.0),  # past the table: the last two points extrapolate
+    ],
+)
+def test_prefill_costs_interpolate_whole_passes(tokens, seconds):
+    assert rc.interpolate_cost(COSTS, tokens, step=1024) == pytest.approx(seconds)
+
+
+def test_resume_costs_are_linear_in_the_snapshot_position():
+    costs = rc.PrefillPathCosts(resume=((0, ((1024, 1.0),)), (1000, ((1024, 3.0),))), split=((1024, 1.0),))
+    assert costs.t_resume(0, 512, 1024) == pytest.approx(1.0)
+    assert costs.t_resume(250, 512, 1024) == pytest.approx(1.5)
+    assert costs.t_resume(2000, 512, 1024) == pytest.approx(5.0)  # past the positions: extrapolated
+
+
+def test_measured_prefill_costs_choose_as_measured():
+    """The Galaxy timings (2026-11-22). From a snapshot at 8K: up to one 1024-token pass left beats any row split; two
+    passes lose to a split of up to 16K (one split step) but beat a 32K split. Deeper snapshots make every pass dearer:
+    8K left after a snapshot at 128K resume in ~35 s, slower than the ~32 s split of the whole prompt; 2K left there
+    resume in ~9 s. Past 128K a pass hardly gets dearer (2026-11-23): at ~200K, 8K left resume (~35 s) faster than a
+    split (~53 s), 16K left do not."""
+    costs = rc.PREFILL_PATH_COSTS
+    resume = lambda position, left: costs.t_resume(position, left, 1024)
+    split = lambda n: costs.t_split(n, 8 * 2048)
+    assert resume(8192, 1024) < min(split(n) for n in (4096, 8192, 16384, 32768, 65536))
+    assert split(16384) < resume(8192, 2048) < split(32768)
+    assert resume(8192, 1100) == pytest.approx(resume(8192, 2048))
+    assert split(16385) == pytest.approx(split(32768))
+    assert resume(131072, 4096) == pytest.approx(17.90) and split(262144) == pytest.approx(69.62)
+    assert resume(131072, 8192) > split(131072 + 8192)
+    assert resume(131072, 2048) < split(131072 + 2048)
+    assert resume(8192, 1024) < resume(65536, 1024) < resume(131072, 1024)
+    assert resume(196608, 1024) == pytest.approx(4.83) and resume(262144, 1024) == pytest.approx(4.98)
+    assert resume(196608, 8192) < split(196608 + 8192)
+    assert resume(196608, 16384) > split(196608 + 16384)
