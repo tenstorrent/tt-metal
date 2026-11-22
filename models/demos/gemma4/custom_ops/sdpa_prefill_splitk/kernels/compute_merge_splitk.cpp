@@ -20,7 +20,7 @@
 #include "api/compute/eltwise_unary/relu.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/tile_move_copy.h"
-#include "ttnn/operations/transformer/sdpa/device/kernels/compute/compute_common.hpp"
+#include "ttnn/cpp/ttnn/operations/transformer/sdpa_decode/device/kernels/compute/sdpa_block_ops.hpp"
 
 template <uint32_t cb>
 ALWI void load(uint32_t tile, uint32_t idst) {
