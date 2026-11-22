@@ -235,6 +235,8 @@ JobCycles job_cycles(
 constexpr uint32_t kGgufRowBytes = 128;
 constexpr uint32_t kGgufRecordAlignment = 64;  // DRAM read alignment of a record
 constexpr uint32_t kGgufRecordSlots = 3;       // records staged in L1 by the reader, one in flight from DRAM
+constexpr uint32_t kGgufRunBytes = 8 * 1024;   // one-page records: bytes of a run of records read at once
+constexpr uint32_t kGgufPairedInFlight = 6;    // MXFP4: records in flight from DRAM
 
 struct GgufRecordLayout {
     tt::tt_metal::DataType dtype = tt::tt_metal::DataType::INVALID;
@@ -245,7 +247,7 @@ struct GgufRecordLayout {
     uint32_t l1_page_bytes = 0;     // a decoder page in L1
     uint32_t page_bytes = 0;        // a page of the reader's page CB (MXFP4: a codes part and the scale row)
     uint32_t ring_pages = 0;        // pages of the reader's page CB
-    uint32_t unit = 1;              // one-page records per unit of reads
+    uint32_t unit = 1;              // one-page records per unit of reads (a run, one read)
     uint32_t in_flight = 1;         // units (one-page records) or records in flight from DRAM
     uint32_t bias_offset = 0;       // with a bias: its bf16 tiles (one per N tile, row 0) from here in a slice; else 0
     uint32_t bias_slots = 0;        // with a bias: group slots of the reader's bias CB (the most groups of a position)

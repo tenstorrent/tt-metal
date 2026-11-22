@@ -768,16 +768,21 @@ GgufRecordLayout gguf_layout(tt::tt_metal::DataType dtype, uint32_t k_tiles, uin
     layout.pages_per_record = f.group_tiles / f.page_tiles;
     layout.l1_page_bytes = f.l1_page_bytes();
     // the reader loops of the GGUF matmul (gguf_record_reader.hpp): MXFP4's records whole as two pages of a codes part
-    // and the scale row; one-page records in units of two, two units in flight; larger ones staged, one in flight
+    // and the scale row, kGgufPairedInFlight in flight; larger ones staged, one in flight. A one-page record is the
+    // first record_bytes of its decoder page and the decoder reads nothing past them, so the page CB's pages are
+    // record_stride apart: a run of a pass's records (contiguous in the slice) is one read into consecutive pages, up
+    // to kGgufRunBytes, two runs in flight. The unpacker still reads a whole decoder page (l1_page_bytes, its tile),
+    // the rest from the next record.
     const bool paired = dtype == tt::tt_metal::DataType::GGUF_MXFP4;
     layout.page_bytes = paired ? f.code_bytes + 64 * f.scale_rows : layout.l1_page_bytes;
     if (layout.pages_per_record == 1) {
-        layout.unit = 2;
+        layout.page_bytes = layout.record_stride;
+        layout.unit = std::max(1u, kGgufRunBytes / layout.record_stride);
         layout.in_flight = 2;
-        layout.ring_pages = layout.unit * layout.in_flight;
+        layout.ring_pages = (layout.in_flight + 1) * layout.unit;
     } else if (paired) {
-        layout.in_flight = 2;
-        layout.ring_pages = 2 * layout.in_flight;
+        layout.in_flight = kGgufPairedInFlight;
+        layout.ring_pages = 2 * (layout.in_flight + 1);
     } else {
         layout.in_flight = 1;
         layout.ring_pages = 2 * layout.pages_per_record;

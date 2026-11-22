@@ -901,7 +901,26 @@ struct GgufStream {
         auto record_address = [&]() {
             return get_noc_addr_from_bank_id<true>(bank, addr + expert * slice_bytes + next++ * record_stride);
         };
-        if constexpr (P == 1) {
+        if constexpr (P == 1 && page == record_stride) {
+            // a unit is a run of records, one read into consecutive pages; it ends at the ring's end
+            gguf_reader::single_page_records<ring, unit, in_flight, page>(
+                noc,
+                pages,
+                total,
+                [](uint32_t n, uint32_t at) { return n < ring - at % ring ? n : ring - at % ring; },
+                [](uint32_t) { return false; },
+                [](uint32_t) {},
+                []() {},
+                [&](uint32_t j, uint32_t n, uint32_t offset, uint32_t trid, bool) {
+                    if (j == 0) {
+                        noc_async_read_set_trid(trid);
+                        noc_async_read(record_address(), pages.get_write_ptr() + offset, n * record_stride);
+                        next += n - 1;
+                    }
+                },
+                ring_start);
+            ring_start = (ring_start + total) % ring;
+        } else if constexpr (P == 1) {
             gguf_reader::single_page_records<ring, unit, in_flight, page>(
                 noc,
                 pages,
