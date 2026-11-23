@@ -32,7 +32,6 @@ import traceback
 from collections import deque
 from typing import Callable, Optional, Protocol, Sequence
 
-
 log = logging.getLogger("hy4.serve.decode_loop")
 
 

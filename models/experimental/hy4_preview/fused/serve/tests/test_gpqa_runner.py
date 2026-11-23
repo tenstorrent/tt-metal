@@ -90,7 +90,9 @@ def test_run_scores_what_the_scripted_model_answers(srv, first, tmp_path_factory
     out, p = first
     rows = questions()
     recs = sorted(records(out), key=lambda r: r["id"])
-    assert [r["id"] for r in recs] == list(range(1, N + 1)) and all(r["epoch"] == 1 and r["error"] is None for r in recs)
+    assert [r["id"] for r in recs] == list(range(1, N + 1)) and all(
+        r["epoch"] == 1 and r["error"] is None for r in recs
+    )
     correct = 0
     for row, r in zip(rows, recs):
         prompt, target, letter = expected(row)
@@ -105,7 +107,11 @@ def test_run_scores_what_the_scripted_model_answers(srv, first, tmp_path_factory
     assert s["accuracy"] == correct / N and s["correct"] == correct and s["complete"] and s["errors"] == 0
     assert s["questions"] == N and s["records"] == N and s["no_answer"] == 0 and s["finish_reasons"] == {"stop": N}
     assert sum(s["answers"].values()) == N and sum(s["targets"].values()) == N
-    assert s["config"]["temperature"] == 0.5 and s["config"]["max_tokens"] is None and s["config"]["reasoning_effort"] is None
+    assert (
+        s["config"]["temperature"] == 0.5
+        and s["config"]["max_tokens"] is None
+        and s["config"]["reasoning_effort"] is None
+    )
     assert s["config"]["system_message"] == "You are a helpful assistant."
     assert s["config"]["samples_checked_against"].endswith("gpqa_shuffled.py")  # the team's own task file agreed
     est = s["decode_only_estimate"]
@@ -119,14 +125,29 @@ def test_requests_are_the_tasks(srv, data, tmp_path_factory):
     dump = tmp_path_factory.mktemp("bodies")
     srv.server.dump = dump
     try:
-        run("--base-url", srv.url + "/v1", "--data", data, "--out", tmp_path_factory.mktemp("run_d"), "--limit", 3, "--model", "tencent/Hy4-preview")
+        run(
+            "--base-url",
+            srv.url + "/v1",
+            "--data",
+            data,
+            "--out",
+            tmp_path_factory.mktemp("run_d"),
+            "--limit",
+            3,
+            "--model",
+            "tencent/Hy4-preview",
+        )
     finally:
         srv.server.dump = None
     bodies = [json.loads(f.read_text()) for f in sorted(dump.iterdir())]
     assert len(bodies) == 3
     prompts = {expected(row)[0] for row in questions()[:3]}
     for b in bodies:
-        assert set(b) == {"model", "messages", "temperature"} and b["temperature"] == 0.5 and b["model"] == "tencent/Hy4-preview"
+        assert (
+            set(b) == {"model", "messages", "temperature"}
+            and b["temperature"] == 0.5
+            and b["model"] == "tencent/Hy4-preview"
+        )
         assert b["messages"][0] == {"role": "system", "content": "You are a helpful assistant."}
         assert b["messages"][1]["role"] == "user" and b["messages"][1]["content"] in prompts and len(b["messages"]) == 2
 

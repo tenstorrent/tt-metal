@@ -54,8 +54,12 @@ def test_chat_thinking_not_streamed(srv, enc):
     assert d["object"] == "chat.completion" and d["model"] == "hy4-test" and len(d["choices"]) == 1
     c = d["choices"][0]
     assert c["finish_reason"] == "stop" and c["message"]["role"] == "assistant"
-    assert c["message"]["content"] == content and content.endswith("Answer: " + gpqa_letter(enc.render({"messages": USER})))
-    assert c["message"]["reasoning"] == reasoning == c["message"]["reasoning_content"] and reasoning.startswith("Scripted")
+    assert c["message"]["content"] == content and content.endswith(
+        "Answer: " + gpqa_letter(enc.render({"messages": USER}))
+    )
+    assert c["message"]["reasoning"] == reasoning == c["message"]["reasoning_content"] and reasoning.startswith(
+        "Scripted"
+    )
     assert d["prompt_token_ids"] == ids and c["token_ids"] == reply_ids  # what went in and what came out, id for id
     n_reasoning = reply_ids.index(enc.tokenizer.token_to_id(END))
     assert d["usage"] == {
@@ -110,7 +114,9 @@ def test_max_tokens_and_cut_inside_reasoning(srv, enc):
     d = srv.chat(USER, max_completion_tokens=n_reasoning + 4, max_tokens=2).json()
     c = d["choices"][0]
     assert c["finish_reason"] == "length" and d["usage"]["completion_tokens"] == n_reasoning + 4
-    assert c["message"]["reasoning"] == reasoning and c["message"]["content"] == enc.tokenizer.decode(reply_ids[n_reasoning + 1 : n_reasoning + 4])
+    assert c["message"]["reasoning"] == reasoning and c["message"]["content"] == enc.tokenizer.decode(
+        reply_ids[n_reasoning + 1 : n_reasoning + 4]
+    )
     # exactly as long as the reply: every token, finish "length" (EOS would have been the next one)
     d = srv.chat(USER, max_tokens=len(reply_ids)).json()
     assert d["choices"][0]["finish_reason"] == "length" and d["choices"][0]["message"]["content"] == content
@@ -125,25 +131,38 @@ def test_stop_strings_and_ids(srv, enc):
     kw = {"reasoning_effort": "no_think"}
     assert content.count("Answer:") == 1 and " by a hash" in content
     d = srv.chat(USER, stop="\n\nAnswer:", **kw).json()
-    assert d["choices"][0] == {"index": 0, "message": {"role": "assistant", "content": content.split("\n\nAnswer:")[0]}, "finish_reason": "stop"}
+    assert d["choices"][0] == {
+        "index": 0,
+        "message": {"role": "assistant", "content": content.split("\n\nAnswer:")[0]},
+        "finish_reason": "stop",
+    }
     d = srv.chat(USER, stop=["zzz", " by a hash"], **kw).json()
     assert d["choices"][0]["message"]["content"] == "The scripted model picks an option"
     assert d["usage"]["completion_tokens"] < len(reply_ids)  # the row was given back at the match
     # streamed: nothing of the stop string, or of a beginning of it, is sent
     chunks, done, _ = srv.stream("/v1/chat/completions", {"messages": USER, "stop": [" by a hash"], **kw})
     sent = [c["choices"][0]["delta"].get("content", "") for c in chunks[1:-1]]
-    assert done and "".join(sent) == "The scripted model picks an option" and chunks[-1]["choices"][0]["finish_reason"] == "stop"
+    assert (
+        done
+        and "".join(sent) == "The scripted model picks an option"
+        and chunks[-1]["choices"][0]["finish_reason"] == "stop"
+    )
     # a stop string that begins like text that is not it: the held text is given out when it turns out not to match
     d = srv.chat(USER, stop=[" by a hat"], **kw).json()
     assert d["choices"][0]["message"]["content"] == content and d["choices"][0]["finish_reason"] == "stop"
     # in thinking mode the stop string is looked for in the reasoning too
     d = srv.chat(USER, stop=["nothing is computed"]).json()
     m = d["choices"][0]["message"]
-    assert m["reasoning"] == "Scripted reasoning: " and m["content"] is None and d["choices"][0]["finish_reason"] == "stop"
+    assert (
+        m["reasoning"] == "Scripted reasoning: " and m["content"] is None and d["choices"][0]["finish_reason"] == "stop"
+    )
     # stop_token_ids: the id ends the text and is not part of it
     stop_id = reply_ids[3]
     d = srv.chat(USER, stop_token_ids=[stop_id], **kw).json()
-    assert d["choices"][0]["message"]["content"] == enc.tokenizer.decode(reply_ids[:3]) and d["choices"][0]["finish_reason"] == "stop"
+    assert (
+        d["choices"][0]["message"]["content"] == enc.tokenizer.decode(reply_ids[:3])
+        and d["choices"][0]["finish_reason"] == "stop"
+    )
     assert d["usage"]["completion_tokens"] == 4
 
 
@@ -205,7 +224,11 @@ def test_too_long_is_refused(srv, enc):
     r = srv.chat(USER, max_tokens=512 - len(ids) + 1)
     assert r.status_code == 400
     e = r.json()["error"]
-    assert e["code"] == "context_length_exceeded" and f"prompt ({len(ids)} tokens)" in e["message"] and "512 positions" in e["message"]
+    assert (
+        e["code"] == "context_length_exceeded"
+        and f"prompt ({len(ids)} tokens)" in e["message"]
+        and "512 positions" in e["message"]
+    )
     r = srv.client.post("/v1/completions", json={"prompt": list(range(600))})
     assert r.status_code == 400 and r.json()["error"]["code"] == "context_length_exceeded"
     assert srv.client.post("/v1/chat/completions", content=b"{not json").status_code == 400
@@ -213,7 +236,12 @@ def test_too_long_is_refused(srv, enc):
     # exactly what fits is served; without max_tokens a request may use what is left of the row
     assert srv.chat(USER, max_tokens=512 - len(ids)).status_code == 200
     d = srv.client.post("/v1/completions", json={"prompt": list(range(500))}).json()
-    assert d["usage"] == {"prompt_tokens": 500, "completion_tokens": 12, "total_tokens": 512, "prompt_tokens_details": {"cached_tokens": 0}}
+    assert d["usage"] == {
+        "prompt_tokens": 500,
+        "completion_tokens": 12,
+        "total_tokens": 512,
+        "prompt_tokens_details": {"cached_tokens": 0},
+    }
     assert d["choices"][0]["finish_reason"] == "length"
 
 
@@ -222,16 +250,26 @@ def test_completions(srv, enc):
     prompt = "The capital of France is"
     ids = enc.encode_whole(prompt).tolist()
     want, _ = model.expected(ids, 9)  # no assistant header in a raw prompt: the scripted model's hash tokens
-    r = srv.client.post("/v1/completions", json={"model": "x", "prompt": prompt, "max_tokens": 9, "return_token_ids": True})
+    r = srv.client.post(
+        "/v1/completions", json={"model": "x", "prompt": prompt, "max_tokens": 9, "return_token_ids": True}
+    )
     d = r.json()
     assert r.status_code == 200 and d["object"] == "text_completion" and d["id"].startswith("cmpl-")
     c = d["choices"][0]
     assert c["token_ids"] == want and d["prompt_token_ids"] == ids and c["finish_reason"] == "length"
     assert c["text"] == enc.tokenizer.decode(want) and c["logprobs"] is None
-    assert d["usage"] == {"prompt_tokens": len(ids), "completion_tokens": 9, "total_tokens": len(ids) + 9, "prompt_tokens_details": {"cached_tokens": 0}}
+    assert d["usage"] == {
+        "prompt_tokens": len(ids),
+        "completion_tokens": 9,
+        "total_tokens": len(ids) + 9,
+        "prompt_tokens_details": {"cached_tokens": 0},
+    }
     # the same prompt as token ids, and as a list of one string
     for p in (ids, [prompt]):
-        assert srv.client.post("/v1/completions", json={"prompt": p, "max_tokens": 9}).json()["choices"][0]["text"] == c["text"]
+        assert (
+            srv.client.post("/v1/completions", json={"prompt": p, "max_tokens": 9}).json()["choices"][0]["text"]
+            == c["text"]
+        )
     # streamed
     body = {"prompt": prompt, "max_tokens": 9, "stream_options": {"include_usage": True}}
     chunks, done, _ = srv.stream("/v1/completions", body)
@@ -273,7 +311,9 @@ def test_multi_turn_prompt_is_the_template(srv, enc):
     d = srv.chat(messages, return_token_ids=True).json()
     assert d["prompt_token_ids"] == ids and d["choices"][0]["token_ids"] == reply_ids
     text = enc.render({"messages": messages})
-    assert text.startswith("<｜hy_start:opensource｜>system<｜hy_middle:opensource｜>You are terse.<｜reasoning_mode:opensource｜>reasoning_effort:high<｜hy_end:opensource｜>")
+    assert text.startswith(
+        "<｜hy_start:opensource｜>system<｜hy_middle:opensource｜>You are terse.<｜reasoning_mode:opensource｜>reasoning_effort:high<｜hy_end:opensource｜>"
+    )
     assert text.endswith("<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource>")
     assert "earlier thoughts" not in text  # the template drops the reasoning of turns before the last user turn
 
@@ -296,7 +336,10 @@ def test_client_that_goes_away_frees_its_row():
             time.sleep(0.05)
         assert st["cancelled"] == 2 and st["rows_bound"] == 0 and st["generated"] < 20000, st
         # the one row serves the next request
-        assert s.client.post("/v1/completions", json={"prompt": "x", "max_tokens": 3}).json()["usage"]["completion_tokens"] == 3
+        assert (
+            s.client.post("/v1/completions", json={"prompt": "x", "max_tokens": 3}).json()["usage"]["completion_tokens"]
+            == 3
+        )
 
 
 def test_model_failure_and_health():

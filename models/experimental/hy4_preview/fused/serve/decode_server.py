@@ -153,15 +153,16 @@ class TextStream:
 
 
 class DecodeServer:
-    def __init__(self, factory, model_dir: str, served_name: str, out: Optional[Path] = None, host_workers: int = 4,
-                 prefix_reuse: bool = True, dump: Optional[Path] = None):  # fmt: skip
+    def __init__(self, factory, model_dir: str, served_name: str, out: Optional[Path] = None, host_workers: int = 4,prefix_reuse: bool = True, dump: Optional[Path] = None):  # fmt: skip
         self.served_name, self.out, self.dump = served_name, out, dump
         self.encoder = PromptEncoder(model_dir)
         tok = self.encoder.tokenizer
         self.think_ids = (tok.token_to_id(THINK_START), tok.token_to_id(THINK_END))
         assert None not in self.think_ids, "the tokenizer has no think tokens"
         self.eos_id = self.encoder.eos_id
-        assert self.eos_id == tok.token_to_id(self.encoder.special["eos_token"]), "generation_config and tokenizer disagree on EOS"
+        assert self.eos_id == tok.token_to_id(
+            self.encoder.special["eos_token"]
+        ), "generation_config and tokenizer disagree on EOS"
         self.vocab = tok.get_vocab_size()
         self.log = open(out / "requests.jsonl", "a", buffering=1) if out else None
         self.loop_ = DecodeLoop(factory, eos_ids=[self.eos_id], prefix_reuse=prefix_reuse, on_done=self._done)
@@ -235,7 +236,9 @@ class DecodeServer:
             prompt = prompt[0]
         if isinstance(prompt, str):
             ids = self.encoder.encode_whole(prompt).tolist()  # the tokenizer adds no special tokens of its own
-        elif isinstance(prompt, list) and prompt and all(isinstance(t, int) and not isinstance(t, bool) for t in prompt):
+        elif (
+            isinstance(prompt, list) and prompt and all(isinstance(t, int) and not isinstance(t, bool) for t in prompt)
+        ):
             if not all(0 <= t < self.vocab for t in prompt):
                 raise BadRequest(f"prompt token ids must be in [0, {self.vocab})", param="prompt")
             ids = prompt
@@ -382,7 +385,9 @@ class DecodeServer:
             got, finish, new_ids = await stream.__anext__()
             if finish is not None and finish.startswith("error"):
                 return error_response(finish, 500, "internal_error")
-            resp = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache", **headers})
+            resp = web.StreamResponse(
+                headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache", **headers}
+            )
             await resp.prepare(request)
             if chat or p["token_ids"]:
                 await resp.write(chunk({"role": "assistant", "content": ""} if chat else {}, first=True))
@@ -427,7 +432,9 @@ class DecodeServer:
 
     def stats(self) -> dict:
         s = self.loop_.stats()
-        s.update(http_requests=self.n_http, http_refused=self.refused, model=self.model_spec, uptime_s=time.time() - self.t0)
+        s.update(
+            http_requests=self.n_http, http_refused=self.refused, model=self.model_spec, uptime_s=time.time() - self.t0
+        )
         return s
 
     async def stats_json(self, request):
@@ -467,7 +474,9 @@ def main(argv=None) -> None:
     ap.add_argument("--port", type=int, required=True)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--model", required=True, help=f"module:callable, or one of {sorted(MODEL_ALIASES)}")
-    ap.add_argument("--model-arg", action="append", default=[], metavar="KEY=VALUE", help="keyword for the factory (JSON value)")
+    ap.add_argument(
+        "--model-arg", action="append", default=[], metavar="KEY=VALUE", help="keyword for the factory (JSON value)"
+    )
     ap.add_argument("--model-dir", default=os.environ.get("HY4_HF_MODEL", "/mnt/data/zni/models/Hy4-preview"),
                     help="tokenizer.json, tokenizer_config.json, chat_template.jinja, generation_config.json")  # fmt: skip
     ap.add_argument("--served-name", default="tencent/Hy4-preview")
@@ -485,9 +494,15 @@ def main(argv=None) -> None:
         dump.mkdir(parents=True, exist_ok=True)
     sys.setswitchinterval(0.001)  # the device thread must not wait long for the interpreter
     factory = load_factory(args.model, kwargs)
-    server = DecodeServer(factory, args.model_dir, args.served_name, out, prefix_reuse=not args.no_prefix_reuse, dump=dump)
-    log.info("hy4 decode-only server on %s:%d, model %s %s, greedy decoding", args.host, args.port, factory.spec, kwargs)
-    web.run_app(server.app(), host=args.host, port=args.port, print=None, handle_signals=True, handler_cancellation=True)
+    server = DecodeServer(
+        factory, args.model_dir, args.served_name, out, prefix_reuse=not args.no_prefix_reuse, dump=dump
+    )
+    log.info(
+        "hy4 decode-only server on %s:%d, model %s %s, greedy decoding", args.host, args.port, factory.spec, kwargs
+    )
+    web.run_app(
+        server.app(), host=args.host, port=args.port, print=None, handle_signals=True, handler_cancellation=True
+    )
 
 
 if __name__ == "__main__":

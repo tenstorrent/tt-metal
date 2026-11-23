@@ -19,7 +19,9 @@ from models.experimental.hy4_preview.fused.serve.decode_server import TextStream
 from models.experimental.hy4_preview.fused.serve.prompt import PromptEncoder
 from models.experimental.hy4_preview.fused.serve.tests.serving import MODEL_DIR, Running
 
-pytestmark = pytest.mark.skipif(os.environ.get("HY4_HOST_MODEL") != "1", reason="set HY4_HOST_MODEL=1 (slow, loads the checkpoint)")
+pytestmark = pytest.mark.skipif(
+    os.environ.get("HY4_HOST_MODEL") != "1", reason="set HY4_HOST_MODEL=1 (slow, loads the checkpoint)"
+)
 LAYERS = int(os.environ.get("HY4_HOST_LAYERS", "2"))
 ROWS = 4
 
@@ -42,7 +44,11 @@ def test_rows_decode_equals_the_prefill_form(srv):
     """Three rows with different texts, started at different passes: every row's output at every position is the
     argmax of the reference's whole-sequence pass over that row's tokens."""
     m = srv.model
-    seqs = [[120000, 3048, 12433, 25, 439, 64, 5294, 100, 2000, 33], [7, 8, 9, 120001, 64, 64, 64, 11], [50000, 3, 120029, 77, 1234]]
+    seqs = [
+        [120000, 3048, 12433, 25, 439, 64, 5294, 100, 2000, 33],
+        [7, 8, 9, 120001, 64, 64, 64, 11],
+        [50000, 3, 120029, 77, 1234],
+    ]
     start = [0, 2, 5]
     rows = [1, 3, 0]
     got = [[] for _ in seqs]
@@ -67,7 +73,9 @@ def test_rows_decode_equals_the_prefill_form(srv):
 
 
 CASES = {
-    "chat, default reasoning": dict(path="/v1/chat/completions", body={"messages": [{"role": "user", "content": "What is the capital of France?"}]}),
+    "chat, default reasoning": dict(
+        path="/v1/chat/completions", body={"messages": [{"role": "user", "content": "What is the capital of France?"}]}
+    ),
     "chat, no_think": dict(
         path="/v1/chat/completions",
         body={"messages": [{"role": "user", "content": "Name one noble gas."}], "reasoning_effort": "no_think"},

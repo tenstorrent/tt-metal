@@ -96,7 +96,12 @@ def openbench_objects():
 
 def build_sample(record: dict, template: str) -> tuple:
     """(user prompt, target letter) of one dataset row: gpqa_shuffled.py's record_to_mcq_sample."""
-    options = [record["Correct Answer"], record["Incorrect Answer 1"], record["Incorrect Answer 2"], record["Incorrect Answer 3"]]
+    options = [
+        record["Correct Answer"],
+        record["Incorrect Answer 1"],
+        record["Incorrect Answer 2"],
+        record["Incorrect Answer 3"],
+    ]
     seed = int.from_bytes(hashlib.sha256(record["Question"].encode("utf-8")).digest()[:8], "big")
     random.Random(seed).shuffle(options)
     prompt = template.format(
@@ -282,13 +287,18 @@ def run(args) -> int:
         prompt, target = build_sample(row, template)
         if team is not None:
             theirs = team({c: row[c] for c in COLUMNS})
-            assert (theirs.input, theirs.target) == (prompt, target), f"question {i}: this script and {team_path} disagree"
+            assert (theirs.input, theirs.target) == (
+                prompt,
+                target,
+            ), f"question {i}: this script and {team_path} disagree"
         samples.append((i, prompt, target, hashlib.sha256(row["Question"].encode("utf-8")).hexdigest()[:16]))
 
     import httpx
 
     base = args.base_url.rstrip("/")
-    client = httpx.Client(limits=httpx.Limits(max_connections=args.concurrency + 2), headers={"Authorization": f"Bearer {args.api_key}"})
+    client = httpx.Client(
+        limits=httpx.Limits(max_connections=args.concurrency + 2), headers={"Authorization": f"Bearer {args.api_key}"}
+    )
     model = args.model
     if not model:
         model = client.get(base + "/models", timeout=30).json()["data"][0]["id"]
@@ -324,7 +334,10 @@ def run(args) -> int:
 
     def one(job):
         i, e, prompt, target, qsha = job
-        body = {"model": model, "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}
+        body = {
+            "model": model,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+        }
         if args.temperature is not None:
             body["temperature"] = args.temperature
         if args.max_tokens:
@@ -341,7 +354,11 @@ def run(args) -> int:
             records[(i, e)] = record
             state["n"] += 1
             state["correct"] += record["correct"]
-            mark = "ERROR " + str(got["error"])[:120] if got["error"] else f"{answer or '-'} vs {target} {'ok' if record['correct'] else 'x '}"
+            mark = (
+                "ERROR " + str(got["error"])[:120]
+                if got["error"]
+                else f"{answer or '-'} vs {target} {'ok' if record['correct'] else 'x '}"
+            )
             print(f"[{state['n']}/{len(todo)} {time.time() - t_start:6.0f}s] q{i} e{e}: {mark}  "
                   f"({got['usage'].get('prompt_tokens')} + {got['usage'].get('completion_tokens')} tokens, {got['finish_reason']}, "
                   f"{got['latency_s']:.1f} s)  running {state['correct']}/{state['n']}", flush=True)  # fmt: skip
@@ -371,20 +388,30 @@ def diff(a: str, b: str) -> int:
     both = sorted(set(ra) & set(rb))
     if not both:
         sys.exit("the two runs share no (question, epoch)")
-    mismatch = [k for k in both if ra[k].get("question_sha") != rb[k].get("question_sha") or ra[k]["target"] != rb[k]["target"]]
+    mismatch = [
+        k for k in both if ra[k].get("question_sha") != rb[k].get("question_sha") or ra[k]["target"] != rb[k]["target"]
+    ]
     if mismatch:
         sys.exit(f"the two runs do not ask the same questions (first: {mismatch[0]})")
     cells = {"both correct": [], "only A correct": [], "only B correct": [], "both wrong": []}
     changed = []
     for k in both:
         x, y = ra[k], rb[k]
-        name = ("both correct" if y["correct"] else "only A correct") if x["correct"] else ("only B correct" if y["correct"] else "both wrong")
+        name = (
+            ("both correct" if y["correct"] else "only A correct")
+            if x["correct"]
+            else ("only B correct" if y["correct"] else "both wrong")
+        )
         cells[name].append(k)
         if x["answer"] != y["answer"]:
             changed.append((k, x["answer"], y["answer"], x["target"]))
     n = len(both)
-    print(f"A = {a}\nB = {b}\n{n} shared (question, epoch); only in A {len(set(ra) - set(rb))}, only in B {len(set(rb) - set(ra))}")
-    print(f"accuracy on the shared ones: A {sum(ra[k]['correct'] for k in both) / n * 100:.2f} %, B {sum(rb[k]['correct'] for k in both) / n * 100:.2f} %")
+    print(
+        f"A = {a}\nB = {b}\n{n} shared (question, epoch); only in A {len(set(ra) - set(rb))}, only in B {len(set(rb) - set(ra))}"
+    )
+    print(
+        f"accuracy on the shared ones: A {sum(ra[k]['correct'] for k in both) / n * 100:.2f} %, B {sum(rb[k]['correct'] for k in both) / n * 100:.2f} %"
+    )
     for name, ks in cells.items():
         print(f"  {name}: {len(ks)}")
     print(f"answers that differ: {len(changed)} ({(1 - len(changed) / n) * 100:.1f} % agree)")
@@ -402,10 +429,17 @@ def main(argv=None) -> int:
     ap.add_argument("--model", help="model name to send (default: the endpoint's first model)")
     ap.add_argument("--api-key", default=os.environ.get("API_KEY", "none"))
     ap.add_argument("--concurrency", type=int, default=8)
-    ap.add_argument("--epochs", type=int, default=1, help="the team's task runs 10 (sampling at 0.5); a greedy server repeats itself")
+    ap.add_argument(
+        "--epochs",
+        type=int,
+        default=1,
+        help="the team's task runs 10 (sampling at 0.5); a greedy server repeats itself",
+    )
     ap.add_argument("--temperature", type=float, default=0.5, help="the task's 0.5")
     ap.add_argument("--max-tokens", type=int, default=None, help="default: not sent, as the task sends none")
-    ap.add_argument("--reasoning-effort", default=None, help="default: not sent (the model's default); no_think turns thinking off")
+    ap.add_argument(
+        "--reasoning-effort", default=None, help="default: not sent (the model's default); no_think turns thinking off"
+    )
     ap.add_argument("--limit", type=int, default=None, help="the first N questions only")
     ap.add_argument("--timeout", type=float, default=7200.0, help="seconds one request may take")
     ap.add_argument("--retries", type=int, default=3)
