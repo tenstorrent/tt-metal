@@ -216,7 +216,7 @@ class DecodeModel:
 
     def _step(self, tokens, positions, after=None):
         active = self._inputs(tokens, positions)
-        if after is not None or not self.traced or self.steps == 0:
+        if after is not None or not self.traced or self.steps == 0 or is_mock():
             self._launch(after)  # (the first step compiles every program)
         elif self.trace_id is None:
             # (the step's programs are captured while this step runs: the capture IS the step)

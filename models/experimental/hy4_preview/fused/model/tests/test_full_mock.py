@@ -135,6 +135,16 @@ def test_mock(mesh_device, layers):
     hw = st.hw
     hw.mark_per_step(st.a.rope)
     logger.info(f"HY4_MF mock {layers} layers registry: {hw.summary()}")
+    from models.experimental.hy4_preview.fused.model import reserve as RS
+
+    per_core = sorted(
+        ((e.bytes() // max(len(RS.cores_of(e.tensor) or [1]), 1), len(RS.cores_of(e.tensor) or [1]), e.where) for e in hw.live().values()),
+        reverse=True,
+    )
+    logger.info(
+        f"HY4_MF mock {layers} layers registry, every host-written L1 tensor as (B a core, cores, written at): {per_core}; their "
+        f"sum {sum(v[0] for v in per_core)} B a core of the {st.l1_bytes()} allocated"
+    )
     plan = hw.plan()
     logger.info(
         f"HY4_MF mock {layers} layers restore plan: zero {len(plan['zero'])} tensors or ranges ({plan['bytes']['zero']} B a chip), "

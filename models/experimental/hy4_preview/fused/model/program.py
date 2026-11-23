@@ -28,6 +28,13 @@ What this module adds is the state the programs share and the per-layer state th
 The pieces are not edited. While an MlpLayer is constructed three names it uses are replaced (Stack._building):
 layer_mlp.program.tp (so that every MlpLayer gets the one arena transport), layer_mlp.program.IhcSite (the shared
 site) and moe.program.hub_tensor (the pool of hub buffers).
+
+The full-indexer layers (Stack.set_indexer; PLAN.md section 53): a second AttnLayer, the full program set, on the
+first one's arena (AttnLayer(host=)), and one Scan / TopkMergeHub / Cut of fused/indexer_scan and fused/merges. A
+full layer's step is then P1 | scan | merge | cut | P2 | MLP (3 N + 3 F + 1 programs for F full layers): its P1
+appends the step's latent row and index key and writes the scan's query, the cut writes THE selection table, and a
+shared layer reads the table the full layer before it left. Without set_indexer every layer runs in the
+shared-indexer form on a selection table the host wrote.
 """
 
 from __future__ import annotations

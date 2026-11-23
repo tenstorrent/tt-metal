@@ -11,6 +11,9 @@ same environment before the board job.
     HY4_DM_PROMPT    31 (default) | 1000 | 1022 | 3000   the golden's prompt length
     HY4_DM_TRACE     0 (default): every step program by program | 1: the step as one trace (DecodeModel(trace=True))
     HY4_DM_ROWS      the rows that run the conversation in test_golden / test_free (default all 8; the others idle)
+    HY4_DM_STEPS     test_golden: only the first steps (3: a first run on the board); HY4_DM_PROBE_FIRST: how many of
+                     the first steps run program by program with the checks between programs (default 2);
+                     HY4_DM_PROBE_EVERY k: untraced, every k-th golden step program by program (default 1: all)
 
 test_golden   the golden's prompt fed from position 0 through ``step``, then its decode steps teacher-forced (the
               golden's own input ids). Checked at every probed step: every status; untraced, after each full-indexer
@@ -49,6 +52,10 @@ ROWS_ON = [int(v) for v in os.environ.get("HY4_DM_ROWS", "0,1,2,3,4,5,6,7").spli
 MAX_POSITIONS = int(os.environ.get("HY4_DM_MAX_POSITIONS", "65536"))
 TOPK = 2048
 TRACE_REGION = 64 << 20
+# the host control of this form (tests/host_own_rows.py: the reference on its own nearest-packed rows with the device's
+# expert formats): the logits of the golden's steps per variant
+CONTROL = os.environ.get("HY4_DM_CONTROL") or f"/mnt/data/zni/hy4/logs/mf_own_rows_L{LAYERS}_P{PROMPT}.pt"
+CONTROL_VARIANT = os.environ.get("HY4_DM_CONTROL_VARIANT", "near.bfp4")
 galaxy = pytest.mark.parametrize(
     "device_params, mesh_device", [(dict(pb.device_params(), trace_region_size=TRACE_REGION), MESH)], indirect=True, ids=["8x4"]
 )
@@ -177,8 +184,16 @@ def golden_picks(g, j):
     return of
 
 
-def compare_step(model, g, j, got, rows, table):
-    """The golden's step j: device logits and tokens of ``rows`` against the golden's."""
+def control_logits():
+    """[steps, vocab] of the host control's variant, or None when the control has not been run for this golden."""
+    if not os.path.isfile(CONTROL):
+        return None
+    kept = torch.load(CONTROL, weights_only=False)
+    return kept["logits"].get(CONTROL_VARIANT)
+
+
+def compare_step(model, g, j, got, rows, table, control=None):
+    """The golden's step j: device logits and tokens of ``rows`` against the golden's (and the host control's)."""
     logits = model.read_logits()
     gl, want = g["logits"][j].float(), int(g["cached_logits_argmax"][j])
     top2 = gl.topk(2).values
@@ -189,6 +204,8 @@ def compare_step(model, g, j, got, rows, table):
         table.append({
             "step": j, "row": r, "pcc": pcc(gl, logits[r]), "token": got[r], "want": want, "margin": float(top2[0] - top2[1]),
             "dev_margin": float(dev2[0] - dev2[1]), "rank": int((gl > gl[got[r]]).sum()),
+            "ctl_token": None if control is None else int(control[j].argmax()),
+            "ctl_pcc": None if control is None else pcc(control[j], logits[r]),
         })
 
 
@@ -207,6 +224,19 @@ def summarise(table, label):
         f"device's own margin, the device's token's rank in the golden's logits): "
         f"{[(t['step'], t['row'], t['want'], t['token'], round(t['margin'], 3), round(t['dev_margin'], 3), t['rank']) for t in wrong][:40]}"
     )
+    if table[0]["ctl_token"] is not None:
+        by_formats = [t for t in wrong if t["ctl_token"] != t["want"]]
+        logger.info(
+            f"HY4_MF {label} GOLDEN STEPS against the HOST CONTROL ({CONTROL_VARIANT}: the reference on its own nearest-packed rows "
+            f"with the device's expert formats, {CONTROL}): the device's token = the control's on "
+            f"{sum(t['token'] == t['ctl_token'] for t in table)} of {len(table)}; the control's = the golden's on "
+            f"{sum(t['ctl_token'] == t['want'] for t in table) // len(rows)} of {len(steps)} steps; device logits against the control's pcc min "
+            f"{min(t['ctl_pcc'] for t in table):.6f} mean {sum(t['ctl_pcc'] for t in table) / len(table):.6f}; of the {len(wrong)} tokens that "
+            f"differ from the golden's, the control loses the golden's token too on {len(by_formats)} (a format loss); NOT explained by the "
+            f"control (step, row, golden, device, control) {[(t['step'], t['row'], t['want'], t['token'], t['ctl_token']) for t in wrong if t['ctl_token'] == t['want']][:40]}"
+        )
+    else:
+        logger.info(f"HY4_MF {label}: no host control at {CONTROL} (tests/host_own_rows.py)")
     same = [all(t["token"] == table[i - i % len(rows)]["token"] for t in table[i - i % len(rows) : i - i % len(rows) + len(rows)]) for i in range(0, len(table), len(rows))]
     logger.info(f"HY4_MF {label} GOLDEN STEPS: steps on which every row gave the same token (the rows run the same conversation): {sum(same)} of {len(same)}")
     return wrong
@@ -234,13 +264,17 @@ def test_golden(mesh_device):
             f"{mesh_device.num_program_cache_entries()}, L1 tensors {model.st.l1_bytes()} B per core; rows {ROWS_ON}"
         )
         return
-    total = N - 1 + steps
+    # HY4_DM_STEPS: only the first steps (a first run on the board: 3 steps, each program by program)
+    total = min(N - 1 + steps, int(os.environ.get("HY4_DM_STEPS", "1000000")))
     probe_until = int(os.environ.get("HY4_DM_PROBE_FIRST", "2"))
+    probe_every = int(os.environ.get("HY4_DM_PROBE_EVERY", "1"))  # (untraced: every k-th golden step program by program)
     table, t0, times = [], time.perf_counter(), []
+    control = control_logits()
     for s in range(total):
         j = s - (N - 1)
         tokens, positions = feed(s)
-        probed = s < probe_until or (j >= 0 and not TRACE)
+        # (a golden step above the top-k is launched program by program in the traced form too: its selections per layer)
+        probed = s < probe_until or (j >= 0 and j % probe_every == 0 and (not TRACE or s + 1 > TOPK))
         t1 = time.perf_counter()
         if probed:
             probe = Probe(model, f"{label} step {s}", positions, active, golden_picks(g, j) if j >= 0 else None)
@@ -255,18 +289,26 @@ def test_golden(mesh_device):
         if j >= 0:
             if probe is not None and probe.shared:
                 log_selection(g, j, probe, label)
-            elif TRACE and s + 1 > TOPK:
-                # (a traced step: only the LAST full layer's table can be read)
+            elif probe is None:
+                # (a step that was not launched program by program: only the LAST full layer's table can be read)
                 picked = model.read_selection()
-                ref = golden_picks(g, j)(model.full[-1], 0)
-                logger.info(
-                    f"HY4_MF {label} golden step {j} (position {s}), the last full layer ({model.full[-1]}): picks shared with the "
-                    f"golden's recorded {[len(set(ref.tolist()) & set(picked[r].tolist())) for r in ROWS_ON]} of {TOPK}"
-                )
-            compare_step(model, g, j, got, ROWS_ON, table)
+                if s + 1 <= TOPK:
+                    bad = [r for r in range(8) if picked[r].tolist() != (list(range(s + 1)) if active[r] else [])]
+                    assert not bad, f"{label} golden step {j}: the last full layer's selection of rows {bad} is not positions 0 .. {s}"
+                else:
+                    ref = golden_picks(g, j)(model.full[-1], 0)
+                    logger.info(
+                        f"HY4_MF {label} golden step {j} (position {s}), the last full layer ({model.full[-1]}): picks shared with the "
+                        f"golden's recorded {[len(set(ref.tolist()) & set(picked[r].tolist())) for r in ROWS_ON]} of {TOPK}"
+                    )
+            compare_step(model, g, j, got, ROWS_ON, table, control)
         if s % 256 == 255:
             logger.info(f"HY4_MF {label}: {s + 1} of {total} steps, {time.perf_counter() - t0:.0f} s")
     status = model.status()
+    if not table:
+        logger.info(f"HY4_MF {label}: the first {total} steps only, each selection exact, tokens out {got}; status {status or 'at rest'}; canary {model.st.canary_summary()}")
+        assert not status, status
+        return
     wrong = summarise(table, label)
     plain = [t for i, t in enumerate(times) if i >= 3]
     logger.info(
