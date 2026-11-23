@@ -1,0 +1,414 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""model/decode_model.py DecodeModel against the corrected reference (PLAN.md section 54): generation from an EMPTY
+context, nothing of the selection, the query or the cache from the host.
+
+Every run: HY4_ROPE_PAIRING=interleaved HY4_GOLDEN_DIR=/mnt/data/zni/hy4/golden_interleaved, and HY4_MOCK=1 with the
+same environment before the board job.
+
+    HY4_DM_LAYERS    6 (default) | 78            the depth (a decode golden of that depth must exist)
+    HY4_DM_PROMPT    31 (default) | 1000 | 1022 | 3000   the golden's prompt length
+    HY4_DM_TRACE     0 (default): every step program by program | 1: the step as one trace (DecodeModel(trace=True))
+    HY4_DM_ROWS      the rows that run the conversation in test_golden / test_free (default all 8; the others idle)
+
+test_golden   the golden's prompt fed from position 0 through ``step``, then its decode steps teacher-forced (the
+              golden's own input ids). Checked at every probed step: every status; untraced, after each full-indexer
+              layer's cut, the device's selection (exactly positions 0 .. p while the context fits the top-k; against
+              the golden's recorded picks and the reference indexer's near-ties above it); at the golden's steps the
+              logits and the greedy token against the golden's.
+test_free     the prompt, then free-running greedy generation next to the golden's continuation.
+test_rows     8 rows with different prompts, staggered starts, a row that is reset in the middle and one idle row in
+              the same passes; then every row ALONE (the others idle) after a reset: tokens and logits of each row
+              against its run among the others, bit for bit; the golden's row against the golden.
+
+Lines start with HY4_MF.
+"""
+
+import os
+import time
+
+import pytest
+import torch
+from loguru import logger
+
+import ttnn
+from models.experimental.hy4_preview.fused.model.decode_model import DecodeModel
+from models.experimental.hy4_preview.fused.model.program import is_mock
+from models.experimental.hy4_preview.fused.projections import prepare as PP
+from models.experimental.hy4_preview.reference import hf_harness
+from models.experimental.hy4_preview.reference.attention import AttentionConfig, rope_cos_sin, rope_pairing
+from models.experimental.hy4_preview.tests.common import pcc
+from models.experimental.hy4_preview.tt import prefill_bridge as pb
+
+MESH = (8, 4)
+LAYERS = int(os.environ.get("HY4_DM_LAYERS", "6"))
+PROMPT = int(os.environ.get("HY4_DM_PROMPT", "31"))
+TRACE = os.environ.get("HY4_DM_TRACE", "0") == "1"
+ROWS_ON = [int(v) for v in os.environ.get("HY4_DM_ROWS", "0,1,2,3,4,5,6,7").split(",")]
+MAX_POSITIONS = int(os.environ.get("HY4_DM_MAX_POSITIONS", "65536"))
+TOPK = 2048
+TRACE_REGION = 64 << 20
+galaxy = pytest.mark.parametrize(
+    "device_params, mesh_device", [(dict(pb.device_params(), trace_region_size=TRACE_REGION), MESH)], indirect=True, ids=["8x4"]
+)
+
+
+def golden_of(prompt=PROMPT):
+    g = hf_harness.find_decode_golden(LAYERS, prompt)
+    if g is None:
+        pytest.skip(f"no {LAYERS}-layer decode golden of a {prompt}-token prompt under {hf_harness.GOLDEN_ROOT}")
+    assert g["meta"]["rope_pairing"] == rope_pairing() == "interleaved", (g["meta"]["rope_pairing"], rope_pairing())
+    return g
+
+
+def build(mesh_device, trace=TRACE):
+    return DecodeModel(mesh_device, layers=LAYERS, max_positions=MAX_POSITIONS, trace=trace, keep_logits=True)
+
+
+def label_of(what):
+    return f"{what} [{LAYERS} layers, P{PROMPT}, {'ONE trace a step' if TRACE else 'untraced'}, pairing {rope_pairing()}]"
+
+
+class Probe:
+    """What an untraced step is checked for between its programs."""
+
+    def __init__(self, model, label, positions, active, picks_of=None):
+        """positions[r]: the rows' positions of this step. picks_of(layer) -> per row the reference's picked positions
+        (a sorted int64 tensor) or None: for a row whose context is above the top-k."""
+        self.model, self.st, self.label = model, model.st, label
+        self.positions, self.active, self.picks_of = positions, active, picks_of
+        self.failed, self.shared = [], {}
+
+    def __call__(self, name):
+        st = self.st
+        kind = name.split("[")[0]
+        layer = int(name.split("[")[1][:-1]) if "[" in name else None
+        if kind == "merge":
+            flags = st.merge.read()["flags"]
+            if bool((flags & 2).any()):
+                self.failed.append(f"{name}: the merge reports a wait that ran out, flags {sorted(set(flags.flatten().tolist()))}")
+        elif kind == "cut":
+            picked = self.model.read_selection()
+            for r in range(8):
+                p = self.positions[r]
+                if not self.active[r]:
+                    if picked[r].numel():
+                        self.failed.append(f"{name}: idle row {r} has {picked[r].numel()} picks")
+                    continue
+                if picked[r].unique().numel() != picked[r].numel() or (picked[r].numel() and int(picked[r].max()) > p):
+                    self.failed.append(f"{name} row {r}: a position twice or beyond its own {p}: {picked[r][-4:].tolist()}")
+                    continue
+                if p + 1 <= TOPK:
+                    if picked[r].tolist() != list(range(p + 1)):
+                        missing = sorted(set(range(p + 1)) - set(picked[r].tolist()))
+                        self.failed.append(f"{name} row {r} at position {p}: {picked[r].numel()} picks, missing {missing[:8]} (every position up to its own is wanted)")
+                else:
+                    if picked[r].numel() != TOPK:
+                        self.failed.append(f"{name} row {r} at position {p}: {picked[r].numel()} picks of {TOPK}")
+                    if self.picks_of is not None:
+                        ref = self.picks_of(layer, r)
+                        both = len(set(ref.tolist()) & set(picked[r].tolist()))
+                        self.shared.setdefault(layer, {})[r] = (both, bool((picked[r] == p).any()), bool((ref == p).any()), picked[r])
+        elif kind == "p2":
+            status = {**st.a.status(), **{("full",) + k: v for k, v in st.af.t.status().items()}}
+            if status:
+                self.failed.append(f"{name}: words not at rest: {str(status)[:400]}")
+        elif kind == "mlp":
+            status = st.layers[layer].mlp.status()
+            if status:
+                self.failed.append(f"{name}: words not at rest: {str(status)[:400]}")
+        elif kind == "head":
+            status = self.model.status()
+            if status:
+                self.failed.append(f"after the step: {str(status)[:400]}")
+        assert not self.failed, f"{self.label}: " + "; ".join(self.failed[:6])
+
+
+def reference_scores(g, layer, j):
+    """[1, n] the reference indexer's scores of the golden's step j on full layer ``layer`` over its cached keys
+    (reference/indexer.py Hy4Indexer on the golden's q_resid and attn_in), n = position + 1."""
+    from models.experimental.hy4_preview.reference.indexer import Hy4Indexer, IndexerConfig
+
+    _, _, weights = PP.checkpoint_layer(layer)
+    indexer = Hy4Indexer(IndexerConfig()).eval().load_weights(weights)
+    hf = g["layers"][layer]
+    p = g["meta"]["positions"][j]
+    cos, sin = rope_cos_sin(torch.tensor([p]), AttentionConfig())
+    with torch.no_grad():
+        q = indexer.queries(hf["q_resid"][j : j + 1].float(), cos, sin)
+        w = indexer.head_weights(hf["attn_in"][j : j + 1].float())
+        return indexer.scores(q, w, g["cache"][layer]["index_key"].float()[: p + 1])
+
+
+def log_selection(g, j, probe, label):
+    """A golden step above the top-k: per full layer the device's picks against the golden's recorded ones, the
+    differences split into near-ties of the reference's cut and real ones (reference/indexer.py compare_selection)."""
+    from models.experimental.hy4_preview.reference.indexer import compare_selection
+
+    p = g["meta"]["positions"][j]
+    for layer, rows in sorted(probe.shared.items()):
+        scores = reference_scores(g, layer, j)
+        top = scores[0].topk(TOPK).values
+        tol = max(abs(float(top[-1])), float(top[0] - top[-1])) / 64  # (the device ranks BF16 scores: layer_attn PLAN 21.4)
+        rec = torch.zeros(1, p + 1, dtype=torch.bool)
+        picks = g["layers"][layer]["topk_indices"][j].long()
+        rec[0, picks[(picks >= 0) & (picks <= p)]] = True
+        out = []
+        for r, (both, own_dev, own_ref, picked) in sorted(rows.items()):
+            mine = torch.zeros(1, p + 1, dtype=torch.bool)
+            mine[0, picked] = True
+            c = compare_selection(scores, rec, mine, TOPK, tol)
+            out.append((r, both, c["near_tie"], c["real"], own_dev, own_ref))
+        logger.info(
+            f"HY4_MF {label} golden step {j} (position {p}) full layer {layer}: per row (row, picks shared with the golden's recorded "
+            f"{TOPK}, differences that are near-ties of the reference's cut, real ones, own position picked: device, golden) {out}; "
+            f"tolerance {tol:.3e} at a cut of {float(top[-1]):+.4f}"
+        )
+        assert all(o[1] >= 0.9 * TOPK for o in out), f"{label} step {j} layer {layer}: picks shared with the golden {[o[1] for o in out]}"
+
+
+def golden_picks(g, j):
+    def of(layer, row):
+        p = g["meta"]["positions"][j]
+        picks = g["layers"][layer]["topk_indices"][j].long()
+        return torch.unique(picks[(picks >= 0) & (picks <= p)])
+
+    return of
+
+
+def compare_step(model, g, j, got, rows, table):
+    """The golden's step j: device logits and tokens of ``rows`` against the golden's."""
+    logits = model.read_logits()
+    gl, want = g["logits"][j].float(), int(g["cached_logits_argmax"][j])
+    top2 = gl.topk(2).values
+    for r in rows:
+        assert bool(torch.isfinite(logits[r]).all()), f"golden step {j} row {r}: the logits are not finite"
+        assert int(logits[r].argmax()) == got[r], f"golden step {j} row {r}: id {got[r]} is not the first maximum of the device's logits"
+        dev2 = logits[r].topk(2).values
+        table.append({
+            "step": j, "row": r, "pcc": pcc(gl, logits[r]), "token": got[r], "want": want, "margin": float(top2[0] - top2[1]),
+            "dev_margin": float(dev2[0] - dev2[1]), "rank": int((gl > gl[got[r]]).sum()),
+        })
+
+
+def summarise(table, label):
+    rows = sorted({t["row"] for t in table})
+    steps = sorted({t["step"] for t in table})
+    wrong = [t for t in table if t["token"] != t["want"]]
+    per_step = [min(t["pcc"] for t in table if t["step"] == j) for j in steps]
+    logger.info(
+        f"HY4_MF {label} GOLDEN STEPS: {len(steps)} steps x {len(rows)} rows: greedy token = the golden's on {len(table) - len(wrong)} of "
+        f"{len(table)}; logits pcc against the golden's: min {min(t['pcc'] for t in table):.6f}, mean "
+        f"{sum(t['pcc'] for t in table) / len(table):.6f}; per step (min over rows) {[round(v, 4) for v in per_step]}"
+    )
+    logger.info(
+        f"HY4_MF {label} GOLDEN STEPS differing (step, row, golden's token, device's, the golden's top-1 margin in logits, the "
+        f"device's own margin, the device's token's rank in the golden's logits): "
+        f"{[(t['step'], t['row'], t['want'], t['token'], round(t['margin'], 3), round(t['dev_margin'], 3), t['rank']) for t in wrong][:40]}"
+    )
+    same = [all(t["token"] == table[i - i % len(rows)]["token"] for t in table[i - i % len(rows) : i - i % len(rows) + len(rows)]) for i in range(0, len(table), len(rows))]
+    logger.info(f"HY4_MF {label} GOLDEN STEPS: steps on which every row gave the same token (the rows run the same conversation): {sum(same)} of {len(same)}")
+    return wrong
+
+
+def idle_mix(tokens_by_row, positions_by_row):
+    return [tokens_by_row.get(r) for r in range(8)], [positions_by_row.get(r, 0) for r in range(8)]
+
+
+@galaxy
+def test_golden(mesh_device):
+    g = golden_of()
+    N, steps, ids = g["meta"]["prompt_len"], g["meta"]["steps"], g["input_ids"]
+    label = label_of("decode model, the golden fed from position 0")
+    model = build(mesh_device)
+    for r in range(8):
+        model.reset_row(r)
+    feed = lambda s: idle_mix({r: int(ids[s]) for r in ROWS_ON}, {r: s for r in ROWS_ON})
+    active = [r in ROWS_ON for r in range(8)]
+    if is_mock():
+        model.step(*feed(0))
+        model.step_probed(*feed(1), after=lambda name: None)
+        logger.info(
+            f"HY4_MF {label}: compiled on the mock: {len(model.programs) + 2} programs a step, program-cache entries "
+            f"{mesh_device.num_program_cache_entries()}, L1 tensors {model.st.l1_bytes()} B per core; rows {ROWS_ON}"
+        )
+        return
+    total = N - 1 + steps
+    probe_until = int(os.environ.get("HY4_DM_PROBE_FIRST", "2"))
+    table, t0, times = [], time.perf_counter(), []
+    for s in range(total):
+        j = s - (N - 1)
+        tokens, positions = feed(s)
+        probed = s < probe_until or (j >= 0 and not TRACE)
+        t1 = time.perf_counter()
+        if probed:
+            probe = Probe(model, f"{label} step {s}", positions, active, golden_picks(g, j) if j >= 0 else None)
+            got = model.step_probed(tokens, positions, after=probe)
+        else:
+            got = model.step(tokens, positions)
+            probe = None
+        times.append(time.perf_counter() - t1)
+        assert [v is not None for v in got] == active
+        if s in (0, 1, 2) or s == N - 2:
+            logger.info(f"HY4_MF {label} step {s} ({'probed' if probed else 'plain'}, {times[-1]:.2f} s): tokens out {got}")
+        if j >= 0:
+            if probe is not None and probe.shared:
+                log_selection(g, j, probe, label)
+            elif TRACE and s + 1 > TOPK:
+                # (a traced step: only the LAST full layer's table can be read)
+                picked = model.read_selection()
+                ref = golden_picks(g, j)(model.full[-1], 0)
+                logger.info(
+                    f"HY4_MF {label} golden step {j} (position {s}), the last full layer ({model.full[-1]}): picks shared with the "
+                    f"golden's recorded {[len(set(ref.tolist()) & set(picked[r].tolist())) for r in ROWS_ON]} of {TOPK}"
+                )
+            compare_step(model, g, j, got, ROWS_ON, table)
+        if s % 256 == 255:
+            logger.info(f"HY4_MF {label}: {s + 1} of {total} steps, {time.perf_counter() - t0:.0f} s")
+    status = model.status()
+    wrong = summarise(table, label)
+    plain = [t for i, t in enumerate(times) if i >= 3]
+    logger.info(
+        f"HY4_MF {label}: {total} steps ({N - 1} prompt steps and {steps} golden steps) in {time.perf_counter() - t0:.0f} s on the host "
+        f"(a step {1e3 * sum(plain) / max(len(plain), 1):.0f} ms with its host writes and reads; not a latency figure); status "
+        f"{status or 'at rest'}; canary {model.st.canary_summary()}; rows {ROWS_ON}"
+    )
+    assert not status, status
+    assert min(t["pcc"] for t in table) > 0.8, "logits far from the golden's"
+
+
+@galaxy
+def test_free(mesh_device):
+    """The prompt, then greedy generation on the device's own tokens for the golden's number of steps."""
+    g = golden_of()
+    N, steps, ids = g["meta"]["prompt_len"], g["meta"]["steps"], g["input_ids"]
+    label = label_of("decode model, free-running generation")
+    model = build(mesh_device)
+    for r in range(8):
+        model.reset_row(r)
+    if is_mock():
+        model.step(*idle_mix({r: int(ids[0]) for r in ROWS_ON}, {r: 0 for r in ROWS_ON}))
+        logger.info(f"HY4_MF {label}: compiled on the mock")
+        return
+    last = {r: None for r in ROWS_ON}
+    out = {r: [] for r in ROWS_ON}
+    margins = []
+    for s in range(N - 1 + steps):
+        tokens = {r: int(ids[s]) if s < N else last[r] for r in ROWS_ON}
+        got = model.step(*idle_mix(tokens, {r: s for r in ROWS_ON}))
+        for r in ROWS_ON:
+            last[r] = got[r]
+            if s >= N - 1:
+                out[r].append(got[r])
+        if s >= N - 1:
+            top2 = model.read_logits()[ROWS_ON[0]].topk(2).values
+            margins.append(round(float(top2[0] - top2[1]), 3))
+    status = model.status()
+    want = [int(v) for v in g["cached_logits_argmax"][:steps]]
+    gold_margin = [round(float(v[0] - v[1]), 3) for v in g["logits"][:steps].float().topk(2, dim=-1).values]
+    for r in ROWS_ON:
+        first = next((k for k in range(steps) if out[r][k] != want[k]), None)
+        logger.info(
+            f"HY4_MF {label} row {r}: {sum(a == b for a, b in zip(out[r], want))} of {steps} generated tokens are the golden's "
+            f"continuation's; the first that differs: step {first}"
+            + ("" if first is None else f" (golden {want[first]}, device {out[r][first]}; the golden's own top-1 margin there {gold_margin[first]})")
+        )
+    logger.info(f"HY4_MF {label} row {ROWS_ON[0]} generated {out[ROWS_ON[0]]}")
+    logger.info(f"HY4_MF {label} the golden's continuation {want}")
+    logger.info(f"HY4_MF {label} top-1 margins per step: the golden's {gold_margin}; the device's (row {ROWS_ON[0]}) {margins}; status {status or 'at rest'}")
+    assert not status, status
+
+
+def schedules(g, others):
+    """Row -> [(pass at which it starts, token ids)]: conversations of a row in pass order. Row 4 stays idle."""
+    ids = [int(v) for v in g["input_ids"]]
+    alt = [[int(v) for v in o["input_ids"][:48]] for o in others]
+    return {
+        0: [(0, ids)],  # the golden's conversation: prompt and continuation, teacher-forced
+        1: [(0, alt[0][:40])],  # another prompt
+        2: [(5, alt[1][:44])],  # starts five passes later
+        3: [(11, alt[2][:36])],
+        5: [(3, ids)],  # the golden's conversation again, three passes behind row 0
+        6: [(0, ids[:31][::-1] + ids[:9])],
+        7: [(0, alt[0][8:28]), (24, ids[:30])],  # a short conversation, then the row is reset and starts another
+    }
+
+
+def run_schedule(model, sched, passes, keep_logits=True):
+    """The passes of ``sched`` ({row: [(start, ids)]}); returns {(row, pass): (token out, logits)}."""
+    for r in range(8):
+        model.reset_row(r)
+    out = {}
+    for t in range(passes):
+        tokens, positions = {}, {}
+        for r, convs in sched.items():
+            for start, ids in convs:
+                if t == start:
+                    model.reset_row(r)
+                if start <= t < start + len(ids):
+                    tokens[r], positions[r] = ids[t - start], t - start
+        got = model.step(*idle_mix(tokens, positions))
+        assert [v is not None for v in got] == [r in tokens for r in range(8)]
+        logits = model.read_logits() if keep_logits and tokens else None
+        for r in tokens:
+            out[(r, t)] = (got[r], None if logits is None else logits[r].clone())
+    return out
+
+
+@galaxy
+def test_rows(mesh_device):
+    g = golden_of()
+    others = [hf_harness.find_decode_golden(LAYERS, p) for p in (1000, 1022, 3000)]
+    if any(o is None for o in others):
+        pytest.skip("the other prompts' goldens (their token ids are the other rows' prompts) are not there")
+    label = label_of("decode model, 8 rows of different conversations")
+    sched = schedules(g, others)
+    passes = max(start + len(ids) for convs in sched.values() for start, ids in convs)
+    model = build(mesh_device)
+    if is_mock():
+        run_schedule(model, {r: [(0, c[0][1][:1])] for r, c in sched.items()}, 1, keep_logits=False)
+        logger.info(f"HY4_MF {label}: compiled on the mock; {passes} passes, rows {sorted(sched)} with (start, tokens) {[(r, [(s, len(i)) for s, i in c]) for r, c in sched.items()]}")
+        return
+    t0 = time.perf_counter()
+    mixed = run_schedule(model, sched, passes)
+    status = model.status()
+    assert not status, f"{label}: after the mixed passes: {status}"
+    logger.info(
+        f"HY4_MF {label}: {passes} passes with rows (row, [(start pass, tokens)]) {[(r, [(s, len(i)) for s, i in c]) for r, c in sched.items()]}, "
+        f"row 4 idle in every pass, in {time.perf_counter() - t0:.0f} s; status at rest"
+    )
+    # the golden's rows against the golden (row 0 from pass 0, row 5 three passes behind)
+    N, steps = g["meta"]["prompt_len"], g["meta"]["steps"]
+    for r, start in ((0, 0), (5, 3)):
+        hits, low = 0, 1.0
+        for j in range(steps):
+            token, logits = mixed[(r, start + N - 1 + j)]
+            hits += int(token == int(g["cached_logits_argmax"][j]))
+            low = min(low, pcc(g["logits"][j].float(), logits))
+        logger.info(f"HY4_MF {label} row {r} (the golden's conversation from pass {start}): {hits} of {steps} golden steps give the golden's token; logits pcc min {low:.6f}")
+    both = [(t, mixed[(0, t)][0], mixed[(5, t + 3)][0], bool(torch.equal(mixed[(0, t)][1], mixed[(5, t + 3)][1]))) for t in range(len(sched[0][0][1]))]
+    logger.info(
+        f"HY4_MF {label}: rows 0 and 5 run the same conversation three passes apart: the same token on {sum(a == b for _, a, b, _ in both)} of "
+        f"{len(both)} positions, logits equal in every bit on {sum(e for _, _, _, e in both)}"
+    )
+    # every row alone, after a reset, the others idle
+    result = {}
+    for r in sorted(sched):
+        alone = run_schedule(model, {r: sched[r]}, passes)
+        status = model.status()
+        assert not status, f"{label}: row {r} alone: {status}"
+        keys = sorted(k for k in mixed if k[0] == r)
+        assert keys == sorted(alone)
+        tokens = sum(mixed[k][0] == alone[k][0] for k in keys)
+        bits = sum(bool(torch.equal(mixed[k][1], alone[k][1])) for k in keys)
+        worst = min(pcc(mixed[k][1], alone[k][1]) for k in keys)
+        diff = max(float((mixed[k][1] - alone[k][1]).abs().max()) for k in keys)
+        first = next((k[1] for k in keys if not torch.equal(mixed[k][1], alone[k][1])), None)
+        result[r] = (len(keys), tokens, bits, worst, diff, first)
+        logger.info(
+            f"HY4_MF {label} row {r} ALONE against the same row among the others: {len(keys)} passes: the same token on {tokens}, logits "
+            f"equal in every bit on {bits} (lowest pcc {worst:.7f}, largest difference {diff:.4f}; the first pass that differs: {first})"
+        )
+    logger.info(f"HY4_MF {label} ROWS (row: passes, same token, logits bit-equal, lowest pcc, largest difference, first differing pass) {result}; {time.perf_counter() - t0:.0f} s")
+    assert all(v[1] == v[0] and v[2] == v[0] for v in result.values()), "a row's result depends on the other rows of its passes"
