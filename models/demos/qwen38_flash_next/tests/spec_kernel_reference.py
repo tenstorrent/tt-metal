@@ -124,3 +124,37 @@ def qsa_visible_blocks(start, T, n_rows, ratio):
     start = torch.as_tensor(start, dtype=torch.long)
     last = (torch.arange(n_rows) + 1) * ratio - 1
     return last[None, None, :] <= (start[:, None, None] + torch.arange(T)[None, :, None])
+
+
+def gdn_op_step(q, k, v, beta, g, h, scale, eps):
+    """One T=1 step of ttnn.transformer.gdn_decode in its own scalar-norm form (the kernel's formula, its comment in
+    gdn_decode.cpp): q, k raw [B, H, K], v [B, H, V], beta, g [B, H], h fp32 [B, H, K, V] -> (o [B, H, V], new h).
+    The norms ride on scalars: rq = scale / sqrt(q . q + eps), rk = 1 / sqrt(k . k + eps)."""
+    rq = scale * torch.rsqrt((q * q).sum(-1) + eps)
+    rk = torch.rsqrt((k * k).sum(-1) + eps)
+    kh = torch.einsum("bhk,bhkv->bhv", k, h)
+    qh = torch.einsum("bhk,bhkv->bhv", q, h)
+    qk = (q * k).sum(-1)
+    decay = g.exp()
+    delta = v - (decay * rk)[..., None] * kh
+    o = (decay * rq)[..., None] * qh + (beta * qk * rq * rk)[..., None] * delta
+    h = decay[..., None, None] * h + torch.einsum("bhk,bhv->bhkv", k, (beta * rk)[..., None] * delta)
+    return o, h
+
+
+def gdn_verify_reference(q, k, v, beta, g, live, ahead, sel, tokens, scale, eps):
+    """tt/fused/gdn_verify.py's program on the host: q, k [tokens * B, H, K], v [tokens * B, H, V], beta, g
+    [tokens * B, H] token-major (row t * B + b: input t of user b); live [B, H, K, V] (slot 0) and ahead
+    [(S - 1) * B, H, K, V] (slots 1..S-1), both updated in place; sel int [B]: the slot each user starts from.
+    -> o [tokens * B, H, V]. Input t's state goes to slot t; every unit reads its column before writing any slot."""
+    users = live.shape[0]
+    slots = [live] + [ahead[s * users : (s + 1) * users] for s in range(ahead.shape[0] // users)]
+    assert tokens <= len(slots), f"{tokens} tokens, {len(slots)} slots"
+    h = torch.stack([slots[int(s)][b] for b, s in enumerate(sel)])  # read once, before any write
+    out = []
+    for t in range(tokens):
+        rows = slice(t * users, (t + 1) * users)
+        o, h = gdn_op_step(q[rows], k[rows], v[rows], beta[rows], g[rows], h, scale, eps)
+        slots[t].copy_(h)
+        out.append(o)
+    return torch.cat(out)
