@@ -4,7 +4,7 @@
 # Safe to run twice. Exit 1: not landed. 75: GitHub ssh fails or blx06 is busy.
 set -o pipefail
 P=/home/smarton/fasth3/tt-metal; WT=$P/tt-project/worktrees/t731
-CAP=2aa2c934a839fc61d1d5f48c92c10f2f0fa50c55; LOFI=f4651b300963c0528e14bceaed4a00034667ed1d
+CAP=e48117469c20381eff02ac317f46879151989acc; LOFI=d1bee3351828d3241ab39cc72d5be6368ec03a96
 cd $WT || exit 2
 timeout 120 git fetch origin ltx-rt 2>&1 | tail -2 || { echo "fetch failed: GitHub ssh"; exit 75; }
 tip=$(git rev-parse FETCH_HEAD)
