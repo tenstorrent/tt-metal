@@ -38,6 +38,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_PREFIX_CACHE           | prefix caching on the vLLM server          | 0       |
 | QWEN38_PREFIX_CACHE_SNAPSHOTS | GDN / PLE state snapshots per user (cache) | 4       |
 | QWEN38_SPEC_GDN_SCAN          | verify rows: GDN scan, PLE, attn proj      | 0       |
+| QWEN38_KV_WRITE_TRANSPOSED    | attention KV write: heads on dim 1         | 1       |
 | QWEN35_GDN_STATE_BF16         | bf16 GDN recurrent state (not supported)   | 0       |
 | QWEN35_GDN_DECODE_BF16        | bf16 unfused GDN decode (not supported)    | 0       |
 
@@ -144,6 +145,11 @@ PREFIX_CACHE_SNAPSHOTS_ENV = "QWEN38_PREFIX_CACHE_SNAPSHOTS"
 # slot (tt/fused/gdn_verify.py, tt/gdn_slots.py), instead of k + 1 gdn_decode calls, state snapshots and a commit.
 # Off by default: its kernels have never run on the Galaxy (phase99 Round 2: unvalidated, never compiled).
 SPEC_GDN_SCAN_ENV = "QWEN38_SPEC_GDN_SCAN"
+# The one-user-per-chip attention's decode KV write takes each KV head from the head-transposed k / v [1, NKV, B, HD]
+# (a whole-tile slice on dim 1) instead of slicing head g out of [1, B, NKV, HD] on dim 2, which for head 1 is not tile
+# aligned (an untilize / slice / tilize per tensor, ~29 us per attention layer [M, phase97 profile]). On by default (an
+# optimization, bitwise the same rows); off is the old path, for comparing the two on the Galaxy.
+KV_WRITE_TRANSPOSED_ENV = "QWEN38_KV_WRITE_TRANSPOSED"
 
 # Every variable this module reads: no other Flash-Next code may read them.
 SWITCH_ENVS = (
@@ -180,6 +186,7 @@ SWITCH_ENVS = (
     DEVICE_TOKEN_FEEDBACK_ENV,
     DEVICE_SAMPLING_ENV,
     SPEC_GDN_SCAN_ENV,
+    KV_WRITE_TRANSPOSED_ENV,
 )
 
 # The model card's YaRN (factor 4 over 262,144 positions = 1,048,576), as the serving spec's --hf-overrides.
@@ -463,6 +470,8 @@ class RunConfig:
     # the PLE over all rows, the attention's projections over all rows. Off until validated on the Galaxy: the
     # gdn_verify kernels have never compiled, and none of these paths has run on the device.
     spec_gdn_scan: bool = False
+    # The attention decode's KV write per head from the head-transposed k / v (KV_WRITE_TRANSPOSED_ENV).
+    kv_write_transposed: bool = True
 
     @classmethod
     def from_env(cls, environ=None):
@@ -510,6 +519,7 @@ class RunConfig:
             device_token_feedback=env_flag(DEVICE_TOKEN_FEEDBACK_ENV, default=True, environ=environ),
             device_sampling=env_flag(DEVICE_SAMPLING_ENV, environ=environ),
             spec_gdn_scan=env_flag(SPEC_GDN_SCAN_ENV, environ=environ),
+            kv_write_transposed=env_flag(KV_WRITE_TRANSPOSED_ENV, default=True, environ=environ),
         )
 
     def apply_to_args(self, args):
@@ -518,7 +528,7 @@ class RunConfig:
         args.hc_fused_prefill into HyperConnection(fused=..., fused_prefill=...), decode_matmul_configs into the MoE,
         QSA indexer, GDN and attention decode configs, args.boundary_fused into the layer's DecodeBoundary); the weight
         loaders and layers read args.fused_input_proj, the model args.fused_candidates. args.spec_gdn_scan into
-        Qwen38GatedDeltaNet(prefix_scan=...)."""
+        Qwen38GatedDeltaNet(prefix_scan=...), args.kv_write_transposed into Qwen38SlotAttention."""
         args.gdn_decode_fused = self.gdn_decode_fused
         args.fused_input_proj = self.fused_projections
         args.ngram_preload = self.ngram_preload
@@ -542,6 +552,7 @@ class RunConfig:
         args.decode_matmul_configs = self.decode_matmul_configs
         args.fused_candidates = self.fused_candidates
         args.spec_gdn_scan = self.spec_gdn_scan
+        args.kv_write_transposed = self.kv_write_transposed
 
     def as_dict(self):
         return asdict(self)

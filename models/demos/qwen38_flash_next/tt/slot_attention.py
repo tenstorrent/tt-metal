@@ -856,6 +856,9 @@ class Qwen38SlotAttention(AttentionOpsMixin, TPAttention):
         )
         self.kv_caches = None
         self.opts = opts
+        # The decode KV write per head from the head-transposed k / v (run_config KV_WRITE_TRANSPOSED_ENV, on: an
+        # optimization, the same rows bitwise; off: the old dim-2 head slices, for comparing on the Galaxy).
+        self.kv_write_transposed = getattr(args, "kv_write_transposed", True)
         self.init_norm_weights(mesh, sd["q_norm.weight"], sd["k_norm.weight"])
 
     def _decode_1d(self, x, weight, config):
@@ -1051,7 +1054,7 @@ class Qwen38SlotAttention(AttentionOpsMixin, TPAttention):
         """The decode step of one token per chip between its projections (_project_rows of one row, all consumed) and
         the output projection: QSA indices, heads, norms, RoPE, KV write, attention, output gate -> the gated heads
         [1, 1, NH * HD] (wo's input). Arguments after vp as forward_decode_slots."""
-        NH, NKV, HD = self.NH, self.NKV, self.HD
+        NH, NKV = self.NH, self.NKV
         L1 = ttnn.L1_MEMORY_CONFIG
         indices = self.indexer.decode_projected(iq, ik, positions, active, qsa)
         self._capture_indices(indices)
@@ -1059,14 +1062,7 @@ class Qwen38SlotAttention(AttentionOpsMixin, TPAttention):
         q, k = self._qk_norm(q, k)
         q = apply_partial_rope_decode(q, cos, sin, NH, 1, self.rope_dim)
         k = apply_partial_rope_decode(k, cos, sin, NKV, 1, self.rope_dim)
-        for g, cache in enumerate(self.kv_caches):
-            k_g = ttnn.slice(k, (0, 0, g, 0), (1, 1, g + 1, HD))
-            v_g = ttnn.slice(v, (0, 0, g, 0), (1, 1, g + 1, HD))
-            cache.write_at(k_g, v_g, rows)
-            ttnn.deallocate(k_g)
-            ttnn.deallocate(v_g)
-        ttnn.deallocate(k)
-        ttnn.deallocate(v)
+        self._write_kv(k, v, rows, 1)
         q_heads = ttnn.transpose(q, 1, 2)  # [1, NH, 1, HD]
         ttnn.deallocate(q)
         attn = self._attend_groups(q_heads, indices)
@@ -1078,6 +1074,35 @@ class Qwen38SlotAttention(AttentionOpsMixin, TPAttention):
         ttnn.deallocate(attn_out)
         ttnn.deallocate(gate)
         return self._concat_heads_decode(gated, 1)
+
+    def _write_kv(self, k, v, rows, B):
+        """k, v [1, B, NKV, HD] (decode heads: B rows of the chip's user, consumed) -> KV head g's cache rows
+        rows .. rows + B - 1 (rows: uint32 per chip, SKIP: none). kv_write_transposed: each head is a whole-tile slice on
+        dim 1 of the transposed [1, NKV, B, HD] (one transpose per tensor); else the old slice on dim 2, whose head 1 is
+        not tile aligned (one row only)."""
+        HD = self.HD
+        if self.kv_write_transposed:
+            k_heads, v_heads = ttnn.transpose(k, 1, 2), ttnn.transpose(v, 1, 2)  # [1, NKV, B, HD]
+            ttnn.deallocate(k)
+            ttnn.deallocate(v)
+            k, v = k_heads, v_heads
+
+            def head(x, g):
+                return ttnn.slice(x, (0, g, 0, 0), (1, g + 1, B, HD))
+
+        else:
+            assert B == 1, f"the dim-2 head slices write one row, got {B}"
+
+            def head(x, g):
+                return ttnn.slice(x, (0, 0, g, 0), (1, 1, g + 1, HD))
+
+        for g, cache in enumerate(self.kv_caches):
+            k_g, v_g = head(k, g), head(v, g)  # [1, 1, B, HD]
+            cache.write_at(k_g, v_g, rows)
+            ttnn.deallocate(k_g)
+            ttnn.deallocate(v_g)
+        ttnn.deallocate(k)
+        ttnn.deallocate(v)
 
     # ------------------------------------------------- verify pass: the projections over all k + 1 rows (P3)
     def forward_verify_rows(self, x_row, steps, after_input=None):

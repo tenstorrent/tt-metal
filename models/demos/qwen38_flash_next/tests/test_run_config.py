@@ -56,6 +56,7 @@ def test_defaults_without_any_variable():
         "device_token_feedback": True,
         "device_sampling": False,
         "spec_gdn_scan": False,
+        "kv_write_transposed": True,
     }
     assert rc.trace_region_size({}) == rc.DEFAULT_TRACE_REGION_SIZE == 700 << 20
     assert rc.hf_overrides({}) is None
@@ -85,6 +86,7 @@ def test_defaults_without_any_variable():
         (rc.DEVICE_TOKEN_FEEDBACK_ENV, "device_token_feedback"),
         (rc.DEVICE_SAMPLING_ENV, "device_sampling"),
         (rc.SPEC_GDN_SCAN_ENV, "spec_gdn_scan"),
+        (rc.KV_WRITE_TRANSPOSED_ENV, "kv_write_transposed"),
     ],
 )
 def test_each_switch_reads_its_variable(env, field):
@@ -343,6 +345,9 @@ def test_the_switches_reach_the_model_args():
     assert not args.spec_gdn_scan  # the default: off until validated on the Galaxy
     RunConfig(spec_gdn_scan=True).apply_to_args(args)
     assert args.spec_gdn_scan
+    assert args.kv_write_transposed  # the default: on (an optimization)
+    RunConfig(kv_write_transposed=False).apply_to_args(args)
+    assert not args.kv_write_transposed
 
 
 # An environment read of a variable: os.environ.get("X" / os.getenv("X" / os.environ["X" / .setdefault("X".
