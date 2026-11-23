@@ -837,7 +837,7 @@ per core) and `erisc_debug.log` (command, exit code and stderr), so
 | `--heavy-s N`, `--heavy-ops OPS`, `--heavy-x-s N`, `--heavy-x-ops OPS` | the tier's plan | [Galaxy load](#the-galaxy-load) (`daily`, `weekly`, `full`): the heavy step's seconds, DIDT ops, seconds of extra ops at its end, and extra ops (op names: letters, digits and `_`). |
 | `--heavy-n N`, `--burst-gap-ms N`, `--trays LIST`, `--mm-throttle 1-5` | the tier's plan | Galaxy load: heavy ops per launch (mix, heavy), pause after each burst, load only these trays (mix, heavy), matmul di/dt throttle (`TT_MM_THROTTLE_PERF`). |
 | `--dry-run` | off | Print intended subprocess calls; skip destructive steps |
-| `--skip-reset` | off | Skip every reset: the reset loop, the retest, the links sweep (it starts with a reset) and the post-test reset |
+| `--skip-reset` | off | Skip every reset, and so the retest: the reset loop, the post-test reset and the `tt-smi -glx_reset` before the links sweep. The sweep itself still runs on a link fault, on the unit as it is. |
 | `--skip-tests` | off | Skip the tests (the gtests, the pytests and the galaxy load) and the retest |
 | `--skip-triage` | off | Skip the post-test reset and the triage phase entirely. `--skip-reset` also suppresses the post-test reset. |
 | `--triage-dir PATH` | `$HC_TRIAGE_DIR`, else `<repo>/tools/scaleout/kmd_triage` | Directory holding the triage scripts. Override only to run a working copy against a deployed checkout. |

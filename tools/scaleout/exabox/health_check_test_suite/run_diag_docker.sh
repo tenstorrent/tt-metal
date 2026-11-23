@@ -123,7 +123,8 @@ TT_BMC_API_URL / TT_BMC_API_TOKEN via the same 0600 --env-file, on every tier:
 Forwarded to run_diag.sh (see its --help, and diag_runner.py --help, for detail):
       --dry-run              Print intended subprocess calls without executing
                              destructive steps
-      --skip-reset           Skip every reset, and so the retest and the links sweep
+      --skip-reset           Skip every reset, and so the retest (the links sweep
+                             runs without its glx_reset)
       --skip-tests           Skip the tests (gtests, pytests and the galaxy load)
                              and the retest
       --skip-triage          Skip the post-test reset and the triage phase
