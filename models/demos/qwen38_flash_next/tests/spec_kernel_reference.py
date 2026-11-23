@@ -148,7 +148,8 @@ def gdn_verify_reference(q, k, v, beta, g, live, ahead, sel, tokens, scale, eps)
     [(S - 1) * B, H, K, V] (slots 1..S-1), both updated in place; sel int [B]: the slot each user starts from.
     -> o [tokens * B, H, V]. Input t's state goes to slot t; every unit reads its column before writing any slot."""
     users = live.shape[0]
-    slots = [live] + [ahead[s * users : (s + 1) * users] for s in range(ahead.shape[0] // users)]
+    ahead_slots = 0 if ahead is None else ahead.shape[0] // users  # None: one slot, as gdn_verify takes it
+    slots = [live] + [ahead[s * users : (s + 1) * users] for s in range(ahead_slots)]
     assert tokens <= len(slots), f"{tokens} tokens, {len(slots)} slots"
     h = torch.stack([slots[int(s)][b] for b, s in enumerate(sel)])  # read once, before any write
     out = []

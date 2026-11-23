@@ -643,6 +643,9 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         return ttnn.reshape(o, (n * users, self.Nv, self.Dv))
 
     def _scan(self, q, k, v, beta, g, n):
+        # Every sel the selection may hold must be a slot of this layer (review finding 1: the kernel reads it as is).
+        layer_slots = 1 + self._row_ahead.shape[0] // self.n_users
+        assert self._selection.slots <= layer_slots, f"sel up to {self._selection.slots - 1}, {layer_slots} slots"
         return gdn_verify(
             q,
             k,

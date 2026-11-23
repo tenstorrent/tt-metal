@@ -185,6 +185,7 @@ def named_args(heads, Kt, Vt, users, tokens, slots, scale, eps):
         "users": users,
         "tokens": tokens,
         "slots": slots,
+        "buffers": DOUBLE,  # the reader zeroes the row / column CBs over this many buffers (review finding 5)
         "scale": f32_bits(scale),
         "eps": f32_bits(eps),
     }

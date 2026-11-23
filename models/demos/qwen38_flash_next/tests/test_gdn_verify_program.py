@@ -224,6 +224,25 @@ def test_one_token_from_slot_0_is_the_plain_step():
     assert ahead.isnan().all(), "a plain step writes no other slot"
 
 
+def test_one_slot_without_ahead_is_the_plain_step():
+    """ahead=None (one slot), as gdn_verify takes it (review finding 4)."""
+    h0, inputs = _state(), _inputs(1, 1)
+    live = h0.clone()
+    o = gdn_verify_reference(*inputs, live, None, torch.zeros(B, dtype=torch.long), 1, SCALE, EPS)
+    o_ref, h_ref = gdn_op_step(*inputs, h0, SCALE, EPS)
+    assert torch.equal(o, o_ref) and torch.equal(live, h_ref)
+
+
+def test_the_reader_zeroes_the_cbs_over_their_host_depth():
+    """The reader's zeroing depth is the host's DOUBLE, passed as a named arg (review finding 5)."""
+    args = gv.named_args(HEADS, KT, VT, USERS, tokens=4, slots=4, scale=K**-0.5, eps=1e-6)
+    assert args["buffers"] == gv.DOUBLE
+    for name in ("q", "k", "kc", "qc"):
+        assert gv.cb_pages(KT)[name] == args["buffers"] * KT
+    assert gv.cb_pages(KT)["v"] == args["buffers"]
+    assert 'get_named_compile_time_arg_val("buffers")' in (KERNEL_DIR / "reader.cpp").read_text()
+
+
 @pytest.mark.parametrize("k", [0, 1, 2, 3])
 def test_slot_t_holds_the_state_after_t_plus_1_steps(k):
     h0, inputs = _state(), _inputs(k + 1, 2)

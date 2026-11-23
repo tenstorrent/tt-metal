@@ -145,7 +145,9 @@ void kernel_main() {
     noc.async_read(sel, sel_cb, SEL_PAGE_BYTES, {.page_id = 0}, {.offset_bytes = 0});
 
     // Zero every page of the row and column CBs once; later writes only touch row 0 or column 0. (gdn_decode's)
-    constexpr uint32_t num_buffers = 2;
+    // The host's DOUBLE, the depth of the q / k / kc / qc / v CBs: the zeroing covers exactly their pages.
+    constexpr uint32_t num_buffers = get_named_compile_time_arg_val("buffers");
+    static_assert(num_buffers >= 1, "the row and column CBs hold at least one buffer");
     q_cb.reserve_back(num_buffers * Kt);
     noc.async_write_zeros(q_cb, num_buffers * Kt * tile_bytes);
     k_cb.reserve_back(num_buffers * Kt);
@@ -165,10 +167,12 @@ void kernel_main() {
         const uint32_t j = (u / Vt) % H;
         const uint32_t vt = u % Vt;
         const uint32_t row = j % 32;  // head j's row inside its tile row
-        const uint32_t slot = sel_of_user[b];
-        // The host writes only 0 .. slots - 1 (GdnSlotSelection.write); a bad value must not address outside the
-        // state tensors.
-        ASSERT(b < users && slot < slots);
+        // The host writes only 0 .. slots - 1 (GdnSlotSelection.write, and the GDN checks its slot count against
+        // the selection's). Bounds check (kernel safety): an out-of-range value never addresses outside the state
+        // tensors; it reads slot 0 instead, which the bitwise test would show, and watcher's ASSERT names it.
+        const bool slot_in_range = b < users && sel_of_user[b] < slots;
+        ASSERT(slot_in_range);
+        const uint32_t slot = slot_in_range ? sel_of_user[b] : 0;
 
         // State h[b, j, :, vt] at slot sel[b]: Kt tiles, one per K-row tile. cb_h32 is the same memory, so push it too.
         h_cb.reserve_back(Kt);
