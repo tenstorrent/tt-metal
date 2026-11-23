@@ -964,7 +964,7 @@ class DistributedGroupNorm(Module):
             # activation does not change it either (it is applied after the AG,
             # on the output tile), so it is deliberately NOT part of the key.
             persistent = self.ccl_manager.get_fused_norm_stats_buffer(
-                ("gn", x4.shape[-1], self.num_padded_groups, tuple(self.cluster_axes)),
+                ("gn", channels, self.num_padded_groups, tuple(self.cluster_axes)),
                 lambda: ttnn.experimental.dit_fused_distributed_groupnorm_create_stats_buffer(
                     x4,
                     self.num_padded_groups,
