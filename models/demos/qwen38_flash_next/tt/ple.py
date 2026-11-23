@@ -19,6 +19,7 @@ import torch
 
 import ttnn
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
+from models.demos.qwen38_flash_next.tt.ple_slots import ple_conv_rows
 
 COMPUTE_HIFI4 = ttnn.types.BlackholeComputeKernelConfig(
     math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -494,6 +495,33 @@ class Qwen38PLE:
         history_users: decode of N users of a mesh row, one token each (row u = user u), with their histories
         [N, 1, L, C] TILE fp32 (see _conv_users); history / valid_len / history_select are then unused.
         """
+        gated, normed = self._pre_conv(hyper_input, ngram_embeddings, conv_mask)
+        if history_users is not None:  # decode of the users of a mesh row: one token each (_conv_users)
+            conv, next_history = self._conv_users(normed, history_users)
+        else:
+            conv, next_history = self._conv(normed, history, valid_len, history_select)
+        injection = ttnn.add(gated, conv)
+        # Caller owns hyper_input, ngram_embeddings, and returned history/output.
+        return injection, next_history
+
+    __call__ = forward
+
+    def forward_rows(self, hyper_input, ngram_embeddings, history_users, n):
+        """A verify pass of n inputs per user of a mesh row in one call (tt/ple_slots.py): hyper_input [1, 1, n * U, 4H]
+        and ngram_embeddings [1, 1, n * U, E] token-major (row t * U + b: user b's input t), history_users [U, 1, L, C]
+        TILE fp32 (each user's start history) -> (injection [1, 1, n * U, C], ext [U, 1, L + n, C]: [history; the
+        inputs], whose rows hold the history after every input, ple_slots.ple_write_slots). Every op before the conv
+        is row-wise, and the conv makes each (input, user) window as _conv_users does, so each row is bitwise the
+        per-input forward(history_users=...) of its input."""
+        users = history_users.shape[0]
+        gated, normed = self._pre_conv(hyper_input, ngram_embeddings, None)
+        x = normed if normed.dtype == ttnn.float32 else ttnn.typecast(normed, ttnn.float32)
+        conv, ext = ple_conv_rows(ttnn, x, history_users, self.conv_window_mask, n, users)
+        injection = ttnn.add(gated, conv)
+        return injection, ext
+
+    def _pre_conv(self, hyper_input, ngram_embeddings, conv_mask):
+        """Everything of forward before the conv, row-wise: -> (gated, normed) [1, 1, N, C]."""
         cfg = self.cfg
         n = hyper_input.shape[-2]
         if hyper_input.shape[-1] != cfg.channels:
@@ -600,12 +628,4 @@ class Qwen38PLE:
         if conv_mask is not None:
             gated = ttnn.mul(gated, conv_mask)
             normed = ttnn.mul(normed, conv_mask)
-        if history_users is not None:  # decode of the users of a mesh row: one token each (_conv_users)
-            conv, next_history = self._conv_users(normed, history_users)
-        else:
-            conv, next_history = self._conv(normed, history, valid_len, history_select)
-        injection = ttnn.add(gated, conv)
-        # Caller owns hyper_input, ngram_embeddings, and returned history/output.
-        return injection, next_history
-
-    __call__ = forward
+        return gated, normed

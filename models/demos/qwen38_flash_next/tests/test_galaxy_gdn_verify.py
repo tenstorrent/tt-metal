@@ -209,6 +209,22 @@ def test_gdn_verify_microbench(mesh_device):
 @pytest.mark.timeout(3600)
 @pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
 def test_stack4_verify_scan_on_vs_off(mesh_device):
+    _stack4_on_vs_off(mesh_device, gdn=True, ple=True, label="STACK4")
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.timeout(3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
+def test_stack4_ple_rows_on_vs_off(mesh_device):
+    """The PLE over all rows alone (tt/ple_slots.py, Round 4), the GDN layers per token: isolates a PLE failure."""
+    _stack4_on_vs_off(mesh_device, gdn=False, ple=True, label="PLE_STACK4")
+
+
+def _stack4_on_vs_off(mesh_device, gdn, ple, label):
+    """Two one-pass verify steps at k = 3 on the 4-layer random stack with the prefix-slot paths on (the GDN layers'
+    scan if gdn, the PLE over all rows if ple) vs off: the same picks and, after settling, the same state bit for bit;
+    prints `label` lines with the eager step time and the GDN layers' share."""
     from models.demos.qwen38_flash_next.tests.test_galaxy_slots import (
         _model,
         _restore_state,
@@ -246,13 +262,19 @@ def test_stack4_verify_scan_on_vs_off(mesh_device):
 
         return wrapper
 
+    ple_layers = [layer for layer in model.layers if layer.ple is not None]
+
     def run(scan):
         for m in gdn_layers:
-            m.prefix_scan = scan
+            m.prefix_scan = scan and gdn
+        for layer in ple_layers:
+            layer.ple_prefix_scan = scan and ple
         verifier = OnePassVerifier(model, k)  # prepares the slots when the scan is on
         if not scan:
             for m in gdn_layers:
                 assert not m.scan_ready
+            for layer in ple_layers:
+                assert not layer.ple_scan_ready
         for m in gdn_layers:
             m.forward_verify_row = timed(m.forward_verify_row)
         picks, step_ms = [], []
@@ -289,7 +311,7 @@ def test_stack4_verify_scan_on_vs_off(mesh_device):
 
     for s in range(2):
         print(
-            f"STACK4 step {s} k={k}: verify off {off_ms[s][0]:.2f} ms (GDN {off_ms[s][1]:.2f}), "
+            f"{label} step {s} k={k}: verify off {off_ms[s][0]:.2f} ms (GDN {off_ms[s][1]:.2f}), "
             f"on {on_ms[s][0]:.2f} ms (GDN {on_ms[s][1]:.2f}); plain decode step {plain_ms:.2f} ms [eager, synced]"
         )
     for s in range(2):
@@ -298,4 +320,4 @@ def test_stack4_verify_scan_on_vs_off(mesh_device):
         ), f"step {s} picks: on {on_picks[s].tolist()} off {off_picks[s].tolist()}"
     differ = [n for n in off_state if not torch.equal(on_state[n], off_state[n])]
     assert not differ, f"state after two steps differs with the scan: {differ[:6]}"
-    print("STACK4 scan on == off: picks and state bitwise")
+    print(f"{label} on == off: picks and state bitwise")

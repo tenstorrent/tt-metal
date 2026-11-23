@@ -1,0 +1,110 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""The PLE conv of a speculative verify pass over all k + 1 inputs per user at once, with the users' conv histories in
+prefix slots (QWEN38_SPEC_GDN_SCAN, the GDN's switch: one prefix-slot rule for every per-user state, tt/gdn_slots.py).
+
+A PLE layer's decode keeps each user's last L = (kernel - 1) * dilation conv inputs (ple_history [users, 1, L, C] TILE
+fp32, batch b = user b). Per token, tt/ple.py PLE._conv_users makes each user's window [history; x] [users, 1, L + 1, C],
+multiplies it by the dilated tap mask, sums over the window and drops the oldest row. Over n inputs:
+
+- ext = [history; the user's n inputs] [users, 1, L + n, C] holds every window: input t's is rows t .. t + L, so one
+  slice per input and one concat give all n * users windows [n * users, 1, L + 1, C] (batch t * users + b: the verify
+  rows' token-major order), each laid out as the per-token window, and the same multiply + sum + SiLU follow once
+  (ple_conv_rows): bitwise the per-token outputs, one slice per extra input instead of the whole PLE forward.
+- The history after input t is ext rows t + 1 .. t + L. After the pass the live history holds the one after input 0
+  (slot 0) and the layer's ahead rows [users, 1, k, C] hold inputs 1 .. k, so [live; ahead] is ext rows 1 .. L + k and
+  the history after input a is its rows a .. a + L - 1. The next pass (and the settle) takes each user's from there
+  (ple_start_history): the history is fp32, which a one-hot matmul would round (its sources are unpacked to tf32), so
+  the select is exact 0 / 1 masks (x * 1 + y * 0) made on device from the users' sel (GdnSlotSelection.ple_sel), one
+  slice + mask + add per slot. At sel = 0 it is the live history itself.
+- A held user (no input this step) keeps its start history in the live slot (keep.ple / ple_hold, as
+  Qwen38FlashNextDecoderLayer._ple_decode_users) and gets sel = 0.
+
+Written against an `ops` namespace (ttnn on device) so tests/test_ple_verify_rows.py runs the same code on torch.
+"""
+
+
+def ple_conv_rows(ops, x, history, mask, n, users):
+    """The PLE decode conv of n inputs per user in one go: x [1, 1, n * users, C] fp32 (token-major), history [users,
+    1, L, C] fp32 (each user's start history), mask [1, 1, L + 1, C] (PLE.conv_window_mask) -> (SiLU(conv) [1, 1,
+    n * users, C] fp32 token-major, ext [users, 1, L + n, C]: [history; inputs], for ple_write_slots)."""
+    C, L = x.shape[-1], history.shape[-2]
+    seq = ops.reshape(x, (n, users, C))
+    by_user = ops.permute(seq, (1, 0, 2))  # [users, n, C]: user b's inputs in order
+    by_user = ops.reshape(by_user, (users, 1, n, C))
+    ext = ops.concat([history, by_user], dim=2)
+    ops.deallocate(by_user)
+    windows = [ops.slice(ext, (0, 0, t, 0), (users, 1, t + L + 1, C)) for t in range(n)]
+    if n == 1:
+        stacked = windows[0]
+    else:
+        stacked = ops.concat(windows, dim=0)  # batch t * users + b
+        for w in windows:
+            ops.deallocate(w)
+    weighted = ops.mul(stacked, mask)
+    ops.deallocate(stacked)
+    reduced = ops.sum(weighted, dim=2, keepdim=True)  # [n * users, 1, 1, C]
+    ops.deallocate(weighted)
+    out = ops.silu(ops.reshape(reduced, (1, 1, n * users, C)))
+    ops.deallocate(reduced)
+    return out, ext
+
+
+def ple_start_history(ops, live, ahead, sel_users, slots):
+    """Each user's history at its slot: live [users, 1, L, C] (after input 0 of the last pass), ahead [users, 1, A, C]
+    (its inputs 1 .. A), sel_users [users, 1, 1, 1] fp32 (sel per user), slots: 1 + A -> [users, 1, L, C]. Exact: one
+    0 / 1 mask per slot, x * 1 + y * 0."""
+    users, L, C = live.shape[0], live.shape[-2], live.shape[-1]
+    source = ops.concat([live, ahead], dim=2)  # rows 1 .. L + A of the last pass's ext
+    start = None
+    for a in range(slots):
+        part = ops.slice(source, (0, 0, a, 0), (users, 1, a + L, C))
+        at_a = ops.eq(sel_users, float(a), dtype=live.dtype)
+        picked = ops.multiply(part, at_a)
+        for t in (part, at_a):
+            ops.deallocate(t)
+        if start is None:
+            start = picked
+        else:
+            total = ops.add(start, picked)
+            for t in (start, picked):
+                ops.deallocate(t)
+            start = total
+    ops.deallocate(source)
+    return start
+
+
+def ple_write_slots(ops, ext, live, ahead, start, n, keep=None):
+    """After ple_conv_rows: the history after input 0 (ext rows 1 .. L) into live (held users: their start history,
+    keep.ple / ple_hold), inputs 1 .. n - 1 into the first rows of ahead (rows past them keep stale inputs no sel
+    reaches), in place."""
+    users, L, C = live.shape[0], live.shape[-2], live.shape[-1]
+    after_first = ops.slice(ext, (0, 0, 1, 0), (users, 1, 1 + L, C))
+    if keep is not None:
+        new_part = ops.multiply(after_first, keep.ple)
+        old_part = ops.multiply(start, keep.ple_hold)
+        ops.deallocate(after_first)
+        after_first = ops.add(new_part, old_part)
+        ops.deallocate(new_part)
+        ops.deallocate(old_part)
+    ops.copy(after_first, live)
+    ops.deallocate(after_first)
+    if n > 1:
+        A = ahead.shape[-2]
+        assert n - 1 <= A, f"{n - 1} ahead inputs, {A} ahead slots"
+        inputs = ops.slice(ext, (0, 0, L + 1, 0), (users, 1, L + n, C))
+        if n - 1 < A:  # a shorter pass than the slots: the rows past its inputs stay as they are
+            rest = ops.slice(ahead, (0, 0, n - 1, 0), (users, 1, A, C))
+            padded = ops.concat([inputs, rest], dim=2)
+            for t in (inputs, rest):
+                ops.deallocate(t)
+            inputs = padded
+        ops.copy(inputs, ahead)
+        ops.deallocate(inputs)
+
+
+def ple_settle(ops, live, ahead, sel_users, slots):
+    """Every user's history at its slot into the live history (before anything but a verify pass reads it)."""
+    start = ple_start_history(ops, live, ahead, sel_users, slots)
+    ops.copy(start, live)
+    ops.deallocate(start)

@@ -528,26 +528,32 @@ class Qwen38FlashNextModel:
         return [layer.attention for layer in layers if layer.is_linear]
 
     def prepare_gdn_scan(self, k):
-        """Prefix slots for verify steps of up to k drafts in every GDN with the scan switched on (tt/gdn_slots.py);
-        nothing when it is off. Grows the slots only before any trace exists (the traces read them where they are);
+        """Prefix slots for verify steps of up to k drafts in every GDN with the scan switched on (tt/gdn_slots.py) and
+        every PLE layer's history with it (tt/ple_slots.py); nothing when it is off. Grows the slots only before any trace exists (the traces read them where they are);
         runs the settle program once so it is compiled before any capture."""
         mixers = [m for m in self._gdn_mixers() if m.prefix_scan and m.decode_fused]
-        if not mixers or self.slots is None:
+        ple_layers = [layer for layer in self._ple_layers() if layer.ple_prefix_scan]
+        if not (mixers or ple_layers) or self.slots is None:
             return
         if self.gdn_selection is None:
-            self.gdn_selection = GdnSlotSelection(self.mesh, self.rows, self.cols, mixers[0].K)
+            conv_taps = self._gdn_mixers()[0].K  # the GDN conv kernel: every GDN layer's (the select's shape)
+            self.gdn_selection = GdnSlotSelection(self.mesh, self.rows, self.cols, conv_taps)
         grows = self.gdn_selection.slots < k + 1
-        if grows or any(m._row_ahead is None for m in mixers):
+        if grows or any(m._row_ahead is None for m in mixers) or any(not layer.ple_scan_ready for layer in ple_layers):
             assert not self.traces_exist(), f"GDN prefix slots for k={k} after a trace was captured: prepare first"
             self.settle_gdn_slots()
+            ahead_blocks = max(k, self.gdn_selection.slots - 1)
             for m in mixers:
-                m.enable_prefix_slots(self.gdn_selection, max(k, self.gdn_selection.slots - 1))
+                m.enable_prefix_slots(self.gdn_selection, ahead_blocks)
+            for layer in self._ple_layers():
+                layer.enable_ple_prefix_slots(self.gdn_selection, ahead_blocks)
             self.gdn_selection.slots = max(k + 1, self.gdn_selection.slots)
             self.gdn_selection.write(self.gdn_selection.values)  # sel = 0 (settled): conv_select at the new width
             self._settle_all(mixers)  # compiles it (sel = 0: the identity into the live slot)
             logger.info(
                 f"GDN prefix slots: {self.gdn_selection.slots} per user, "
-                f"{sum(m.prefix_slot_bytes() for m in mixers) / 2**20:.0f} MiB per chip"
+                f"{sum(m.prefix_slot_bytes() for m in mixers) / 2**20:.0f} MiB per chip, PLE "
+                f"{sum(layer.ple_slot_bytes() for layer in self._ple_layers()) / 2**20:.1f} MiB"
             )
 
     def select_gdn_slots(self, kept, active):
@@ -648,9 +654,15 @@ class Qwen38FlashNextModel:
             inputs.free()
         return drafts
 
+    def _ple_layers(self):
+        """Every layer with a PLE (its history takes the prefix slots with the GDN scan, tt/ple_slots.py)."""
+        return [layer for layer in self.layers if layer.ple is not None and layer.slot_users is not None]
+
     def _settle_all(self, mixers):
         for m in mixers:
             m.settle_slots()
+        for layer in self._ple_layers():
+            layer.settle_ple_slots()
         self.gdn_selection.write(torch.zeros(self.rows, self.cols, dtype=torch.long))
 
     def embed_tokens(self, tokens, ids=None):

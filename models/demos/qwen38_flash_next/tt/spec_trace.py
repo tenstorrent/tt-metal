@@ -333,6 +333,8 @@ class SlotVerifyTrace:
                 saved.append((acc, ttnn.clone(acc)))
             if layer.ple is not None:
                 saved.append((layer.ple_history, ttnn.clone(layer.ple_history)))
+                if getattr(layer, "_ple_ahead", None) is not None:  # a warm-up pass rewrites it, sel may point there
+                    saved.append((layer._ple_ahead, ttnn.clone(layer._ple_ahead)))
                 saved += [(state, state.token_context.clone()) for state in layer.ple_states]
         return saved
 
