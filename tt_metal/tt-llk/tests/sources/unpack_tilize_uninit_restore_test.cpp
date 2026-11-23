@@ -183,7 +183,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         formats_array[run].pack_src, formats_array[run].pack_dst, tile_size, face_r_dim, tile_c_dim, num_faces, false /* partial_face */, narrow_tile);
     _llk_pack_init_wrapper_<llk_unpack_tilize_sweep_pack_cfg_mode_v<UNTILIZE, TILIZE>, false /* zero_output */>(
         formats_array[run].pack_dst, face_r_dim, tile_c_dim, num_faces, false /* partial_face */, narrow_tile);
-    _llk_pack_dest_init_wrapper_<DstSync::SyncHalf, is_fp32_dest_acc_en, llk_test_pack_mode_v<UNTILIZE, false>>(face_r_dim, narrow_tile);
+    _llk_pack_dest_init_wrapper_<DstSync::SyncHalf, is_fp32_dest_acc_en, llk_test_pack_mode_v<UNTILIZE, false>>(
+        ckernel::make_tensor_shape_from_legacy_narrow(face_r_dim, num_faces, narrow_tile));
 
     _llk_packer_wait_for_math_done_();
     _llk_pack_<DstSync::SyncHalf, is_fp32_dest_acc_en, pack_exec_mode_v<UNTILIZE>>(res_dst_idx, L1_ADDRESS(buffer_A_tilized));
