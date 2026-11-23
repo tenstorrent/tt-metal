@@ -14,7 +14,9 @@ kernels have never been compiled. Short, ordered so a wrong kernel stops the run
 (c) test_stack4_verify_scan_on_vs_off: the 4-layer random stack of test_galaxy_slots (GDN, GDN + PLE, GDN, attention),
     two one-pass verify steps at k = 3 with different accepted counts per user, the scan on vs off: the same picks and,
     after settling, the same state bit for bit; prints STACK4 lines with the eager time of the verify steps, of the
-    GDN layers' forward_verify_row alone (the GDN share), and of a plain decode step.
+    GDN layers' forward_verify_row alone (the GDN share), of the attention layer's verify block (the attention share),
+    and of a plain decode step. The PLE over all rows (Round 4) and the attention's projections over all rows (Round 5)
+    are on with the scan; test_stack4_ple_rows_on_vs_off / test_stack4_attention_rows_on_vs_off run each alone.
 """
 
 import time
@@ -209,7 +211,7 @@ def test_gdn_verify_microbench(mesh_device):
 @pytest.mark.timeout(3600)
 @pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
 def test_stack4_verify_scan_on_vs_off(mesh_device):
-    _stack4_on_vs_off(mesh_device, gdn=True, ple=True, label="STACK4")
+    _stack4_on_vs_off(mesh_device, gdn=True, ple=True, attn=True, label="STACK4")
 
 
 @torch.no_grad()
@@ -221,10 +223,22 @@ def test_stack4_ple_rows_on_vs_off(mesh_device):
     _stack4_on_vs_off(mesh_device, gdn=False, ple=True, label="PLE_STACK4")
 
 
-def _stack4_on_vs_off(mesh_device, gdn, ple, label):
-    """Two one-pass verify steps at k = 3 on the 4-layer random stack with the prefix-slot paths on (the GDN layers'
-    scan if gdn, the PLE over all rows if ple) vs off: the same picks and, after settling, the same state bit for bit;
-    prints `label` lines with the eager step time and the GDN layers' share."""
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.timeout(3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
+def test_stack4_attention_rows_on_vs_off(mesh_device):
+    """The attention's projections over all rows alone (Qwen38SlotAttention.forward_verify_rows, Round 5 P3), GDN and
+    PLE per token: isolates an attention failure. Bitwise is expected (n <= 32 rows: the one-token matmul programs,
+    rows independent); if only the state differs and the picks agree, the batched matmuls round differently."""
+    _stack4_on_vs_off(mesh_device, gdn=False, ple=False, attn=True, label="ATTN_STACK4")
+
+
+def _stack4_on_vs_off(mesh_device, gdn, ple, label, attn=False):
+    """Two one-pass verify steps at k = 3 on the 4-layer random stack with the verify-row paths on (the GDN layers'
+    scan if gdn, the PLE over all rows if ple, the attention's projections over all rows if attn) vs off: the same
+    picks and, after settling, the same state bit for bit; prints `label` lines with the eager step time and the GDN
+    and attention layers' shares."""
     from models.demos.qwen38_flash_next.tests.test_galaxy_slots import (
         _model,
         _restore_state,
@@ -263,12 +277,28 @@ def _stack4_on_vs_off(mesh_device, gdn, ple, label):
         return wrapper
 
     ple_layers = [layer for layer in model.layers if layer.ple is not None]
+    attn_layers = [layer for layer in model.layers if not layer.is_linear]
+    attn_ms = []
+
+    def timed_attention(fn):
+        def wrapper(*args, **kwargs):
+            ttnn.synchronize_device(mesh_device)
+            t0 = time.perf_counter()
+            out = fn(*args, **kwargs)
+            ttnn.synchronize_device(mesh_device)
+            attn_ms.append(1e3 * (time.perf_counter() - t0))
+            return out
+
+        return wrapper
 
     def run(scan):
         for m in gdn_layers:
             m.prefix_scan = scan and gdn
         for layer in ple_layers:
             layer.ple_prefix_scan = scan and ple
+        for layer in attn_layers:
+            layer.attention_verify_rows = scan and attn
+            layer._attend_verify = timed_attention(layer._attend_verify)
         verifier = OnePassVerifier(model, k)  # prepares the slots when the scan is on
         if not scan:
             for m in gdn_layers:
@@ -283,13 +313,14 @@ def _stack4_on_vs_off(mesh_device, gdn, ple, label):
             for s in range(2):
                 inputs = torch.cat([prev[:, None], drafts[s]], dim=1)
                 gdn_ms.clear()
+                attn_ms.clear()
                 ttnn.synchronize_device(mesh_device)
                 t0 = time.perf_counter()
                 p = verifier.verify(
                     _grid(model, gen, inputs, 0, shape=(k + 1,)), _grid(model, gen, active, False, torch.bool)
                 )
                 ttnn.synchronize_device(mesh_device)
-                step_ms.append((1e3 * (time.perf_counter() - t0), sum(gdn_ms)))
+                step_ms.append((1e3 * (time.perf_counter() - t0), sum(gdn_ms), sum(attn_ms)))
                 p_users = torch.stack([p[divmod(sl, model.cols)] for sl in slots])
                 picks.append(p_users)
                 verifier.commit(_grid(model, gen, kept[s], 0))
@@ -297,6 +328,8 @@ def _stack4_on_vs_off(mesh_device, gdn, ple, label):
         finally:
             for m in gdn_layers:
                 del m.forward_verify_row  # back to the class method
+            for layer in attn_layers:
+                del layer._attend_verify
         model.settle_gdn_slots()
         return picks, _session_state(model, slots), step_ms
 
@@ -311,13 +344,14 @@ def _stack4_on_vs_off(mesh_device, gdn, ple, label):
 
     for s in range(2):
         print(
-            f"{label} step {s} k={k}: verify off {off_ms[s][0]:.2f} ms (GDN {off_ms[s][1]:.2f}), "
-            f"on {on_ms[s][0]:.2f} ms (GDN {on_ms[s][1]:.2f}); plain decode step {plain_ms:.2f} ms [eager, synced]"
+            f"{label} step {s} k={k}: verify off {off_ms[s][0]:.2f} ms (GDN {off_ms[s][1]:.2f}, attention "
+            f"{off_ms[s][2]:.2f}), on {on_ms[s][0]:.2f} ms (GDN {on_ms[s][1]:.2f}, attention {on_ms[s][2]:.2f}); "
+            f"plain decode step {plain_ms:.2f} ms [eager, synced]"
         )
     for s in range(2):
         assert torch.equal(
             on_picks[s], off_picks[s]
         ), f"step {s} picks: on {on_picks[s].tolist()} off {off_picks[s].tolist()}"
     differ = [n for n in off_state if not torch.equal(on_state[n], off_state[n])]
-    assert not differ, f"state after two steps differs with the scan: {differ[:6]}"
+    assert not differ, f"state after two steps differs with the verify-row paths: {differ[:6]}"
     print(f"{label} on == off: picks and state bitwise")

@@ -37,7 +37,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_HF_OVERRIDES           | RoPE without vLLM (none: config.json's)    | YaRN    |
 | QWEN38_PREFIX_CACHE           | prefix caching on the vLLM server          | 0       |
 | QWEN38_PREFIX_CACHE_SNAPSHOTS | GDN / PLE state snapshots per user (cache) | 4       |
-| QWEN38_SPEC_GDN_SCAN          | GDN prefix-slot scan in verify steps       | 0       |
+| QWEN38_SPEC_GDN_SCAN          | verify rows: GDN scan, PLE, attn proj      | 0       |
 | QWEN35_GDN_STATE_BF16         | bf16 GDN recurrent state (not supported)   | 0       |
 | QWEN35_GDN_DECODE_BF16        | bf16 unfused GDN decode (not supported)    | 0       |
 
@@ -459,7 +459,9 @@ class RunConfig:
     # tests/test_device_sampling.py::test_device_sampling_distribution_galaxy shows the gap at the serving settings
     # (T 1.0, top_k 20, top_p 0.95) within sampling noise.
     device_sampling: bool = False
-    # Off until the gdn_verify kernels are validated on the Galaxy (SPEC_GDN_SCAN_ENV): they have never compiled.
+    # The verify-row paths of a verify step (SPEC_GDN_SCAN_ENV): the GDN prefix-slot scan with the conv over all rows,
+    # the PLE over all rows, the attention's projections over all rows. Off until validated on the Galaxy: the
+    # gdn_verify kernels have never compiled, and none of these paths has run on the device.
     spec_gdn_scan: bool = False
 
     @classmethod

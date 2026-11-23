@@ -576,6 +576,17 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
         n = (p + 1) // c.compress_ratio
         return decode_width(int(n[active].max()) if active.any() else 0, c.block_topk, self._block_cache.shape[-2])
 
+    def decode_projected(self, q_raw, k, positions, active, qsa=None):
+        """decode_static_projected with the step's inputs `qsa` (QSADecodeInputs), or built here from positions /
+        active (decode_inputs) and freed after."""
+        if qsa is not None:
+            return self.decode_static_projected(q_raw, k, qsa)
+        inputs = self.decode_inputs(positions, active)
+        try:
+            return self.decode_static_projected(q_raw, k, inputs)
+        finally:
+            inputs.free()
+
     def decode_inputs(self, positions, active, inputs=None, width=None):
         """The inputs of decode (one attention layer on its own; the model packs decode_fields instead): positions /
         active as above -> QSADecodeInputs (written into `inputs` when given). width: the block columns to score
@@ -621,8 +632,14 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
         """decode with the step's inputs on device: the same ops every step (a decode trace can capture them). Every
         chip scores inputs.width block columns and every step stores a block (index -1 on the chips whose block does
         not complete); each chip then takes its sparse row or its dense one (inputs.mask / inv)."""
-        c = self.cfg
         q_raw, k = self._project(x)
+        return self.decode_static_projected(q_raw, k, inputs)
+
+    def decode_static_projected(self, q_raw, k, inputs: QSADecodeInputs):
+        """decode_static after its projection (_project of the token): q_raw [1, n_heads, 1, head_dim] and k
+        [1, 1, 1, head_dim], both consumed. A verify pass projects all its inputs' rows in one call and runs this per
+        input (Qwen38SlotAttention.forward_verify_rows)."""
+        c = self.cfg
 
         # Running block sum: a token at a block start (keep = 0) starts a new sum.
         k32 = ttnn.typecast(k, ttnn.float32)
@@ -786,6 +803,11 @@ def load_attention_weights_full(mesh, sd, args, cache_dir=None):
 
 # Task 50's op-count items 1 and 2; keep partial RoPE for slot attention.
 SLOT_ATTENTION_OPTS = AttentionOpts(full_head_rope=False)
+
+
+def verify_row(x, t):
+    """Row t of a projection over a verify pass's rows [1, heads, n, W] -> [1, heads, 1, W] (input t's)."""
+    return ttnn.slice(x, (0, 0, t, 0), (1, x.shape[1], t + 1, x.shape[-1]))
 
 
 class Qwen38SlotAttention(AttentionOpsMixin, TPAttention):
@@ -994,14 +1016,26 @@ class Qwen38SlotAttention(AttentionOpsMixin, TPAttention):
         view (tt/slots.py); qsa: the step's QSADecodeInputs, shared by the model's attention layers (None: built from
         positions / active) -> [1, 1, cols, dim]."""
         self.reset_state()
-        tw, NH, NKV, HD = self.tw, self.NH, self.NKV, self.HD
-        L1 = ttnn.L1_MEMORY_CONFIG
         x = self._own_segment(x_row)  # [1, 1, 1, dim]
-        if qsa is None:
-            indices = self.indexer.decode(x, positions, active)
-        else:
-            indices = self.indexer.decode_static(x, qsa)
-        # Capture selected token indices for QSA parity validation when enabled.
+        projected = self._project_rows(x)
+        ttnn.deallocate(x)
+        flat = self._decode_projected(*projected, cos, sin, rows, positions, active, qsa)
+        y = self._wo_proj(flat, self.tw["wo"])
+        ttnn.deallocate(flat)
+        y = ttnn.reshape(ttnn.to_memory_config(y, ttnn.DRAM_MEMORY_CONFIG), (1, 1, 1, y.shape[-1]))
+        out = self._gather_row(y)
+        ttnn.deallocate(y)
+        return out
+
+    def _project_rows(self, x):
+        """Every projection of the block that is row-wise, over the rows x [1, 1, N, dim] of the chip's user ->
+        (indexer queries [1, n_heads, N, head_dim], indexer keys [1, 1, N, head_dim], qg, kp, vp as _qkv)."""
+        iq, ik = self.indexer._project(x)
+        qg, kp, vp = self._qkv(x)
+        return iq, ik, qg, kp, vp
+
+    def _capture_indices(self, indices):
+        """The selected token indices to the host for QSA parity validation, when enabled (_capture_qsa_indices)."""
         if getattr(self, "_capture_qsa_indices", False):
             raw = ttnn.to_torch(
                 indices,
@@ -1012,8 +1046,15 @@ class Qwen38SlotAttention(AttentionOpsMixin, TPAttention):
                 ),
             )
             self._debug_qsa_indices = raw.reshape(*self.mesh.shape, *raw.shape[2:]).cpu().clone()
-        qg, kp, vp = self._qkv(x)
-        ttnn.deallocate(x)
+
+    def _decode_projected(self, iq, ik, qg, kp, vp, cos, sin, rows, positions, active, qsa):
+        """The decode step of one token per chip between its projections (_project_rows of one row, all consumed) and
+        the output projection: QSA indices, heads, norms, RoPE, KV write, attention, output gate -> the gated heads
+        [1, 1, NH * HD] (wo's input). Arguments after vp as forward_decode_slots."""
+        NH, NKV, HD = self.NH, self.NKV, self.HD
+        L1 = ttnn.L1_MEMORY_CONFIG
+        indices = self.indexer.decode_projected(iq, ik, positions, active, qsa)
+        self._capture_indices(indices)
         q, gate, k, v = self._make_heads_decode(qg, kp, vp, 1)  # q [1, 1, NH, HD], k / v [1, 1, NKV, HD]
         q, k = self._qk_norm(q, k)
         q = apply_partial_rope_decode(q, cos, sin, NH, 1, self.rope_dim)
@@ -1036,12 +1077,76 @@ class Qwen38SlotAttention(AttentionOpsMixin, TPAttention):
         gated = self._gated(attn_out, gate, L1)
         ttnn.deallocate(attn_out)
         ttnn.deallocate(gate)
-        flat = self._concat_heads_decode(gated, 1)
-        y = self._wo_proj(flat, tw["wo"])
-        ttnn.deallocate(flat)
-        y = ttnn.reshape(ttnn.to_memory_config(y, ttnn.DRAM_MEMORY_CONFIG), (1, 1, 1, y.shape[-1]))
-        out = self._gather_row(y)
+        return self._concat_heads_decode(gated, 1)
+
+    # ------------------------------------------------- verify pass: the projections over all k + 1 rows (P3)
+    def forward_verify_rows(self, x_row, steps, after_input=None):
+        """A verify pass of n = len(steps) inputs per user with the row-wise projections in one call each (P3,
+        QWEN38_SPEC_GDN_SCAN): the indexer's q/k projection and q / k / v over the n rows of the chip's user, the
+        output projection over the n gated rows and one row gather. The rest of the block (QSA indices, norms, RoPE,
+        KV write, attention, output gate: _decode_projected) runs per input in order, on row t of the projections, as
+        in forward_decode_slots, so each input's KV row and block-sum update land before the next input reads them.
+        x_row [1, 1, n * cols, dim] token-major (input t's rows t * cols .. (t + 1) * cols - 1, one per chip);
+        steps: per input, an object with cos, sin, rows, positions, active, qsa as forward_decode_slots takes them;
+        after_input(t): called after input t's state updates (the verify pass's snapshots)
+        -> [1, 1, n * cols, dim] token-major, every input's rows equal to forward_decode_slots' on that input."""
+        self.reset_state()
+        n = len(steps)
+        # Up to one tile row, the projections run the decode programs of one token (_qkv, _wo_proj): row-wise the same.
+        assert n <= ttnn.TILE_SIZE, f"{n} verify inputs: more than one tile row"
+        x = self._own_verify_rows(x_row, n)  # [1, 1, n, dim]
+        projected = self._project_rows(x)
+        ttnn.deallocate(x)
+        flats = []
+        for t, step in enumerate(steps):
+            row_t = [verify_row(p, t) for p in projected]
+            flat = self._decode_projected(
+                *row_t, step.cos, step.sin, step.rows, step.positions, step.active, step.qsa
+            )  # [1, 1, NH * HD] L1
+            # To DRAM: n of these (a 32 x NH * HD tile row each) would otherwise sit in L1 under the next inputs' SDPA.
+            flats.append(ttnn.to_memory_config(ttnn.reshape(flat, (1, 1, 1, flat.shape[-1])), ttnn.DRAM_MEMORY_CONFIG))
+            ttnn.deallocate(flat)
+            if after_input is not None:
+                after_input(t)
+        for p in projected:
+            ttnn.deallocate(p)
+        gated = ttnn.concat(flats, dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)  # [1, 1, n, NH * HD]
+        for f in flats:
+            ttnn.deallocate(f)
+        y = self._wo_proj(gated, self.tw["wo"])  # n <= one tile row: the decode program of one token
+        ttnn.deallocate(gated)
+        out = self._gather_verify_rows(y, n)
         ttnn.deallocate(y)
+        return out
+
+    def _own_verify_rows(self, x_row, n):
+        """Token-major row residual [1, 1, n * cols, dim] (replicated over the row) -> this chip's user's n rows
+        [1, 1, n, dim] in input order: as _own_segment of each input, in one partition (row-major, a segment is one
+        row of each input)."""
+        axis = self.model_args.tp_axis
+        cols, dim = self.mesh.shape[axis], x_row.shape[-1]
+        assert x_row.shape[-2] == n * cols, f"verify rows {tuple(x_row.shape)}: expected {n} x {cols} rows"
+        rm = ttnn.to_layout(x_row, ttnn.ROW_MAJOR_LAYOUT)
+        part = ttnn.mesh_partition(ttnn.reshape(rm, (1, n, cols, dim)), dim=2, cluster_axis=axis)  # [1, n, 1, dim]
+        ttnn.deallocate(rm)
+        out = ttnn.to_layout(ttnn.reshape(part, (1, 1, n, dim)), ttnn.TILE_LAYOUT)
+        ttnn.deallocate(part)
+        return out
+
+    def _gather_verify_rows(self, y, n):
+        """Each chip's n output rows [1, 1, n, dim] -> the row's [1, 1, n * cols, dim] token-major (input t's rows in
+        user order), on every chip of the row: _gather_row of each input, in one gather over [1, n, 1, dim]."""
+        dim = y.shape[-1]
+        rm = ttnn.to_layout(y, ttnn.ROW_MAJOR_LAYOUT)
+        per_input = ttnn.to_layout(ttnn.reshape(rm, (1, n, 1, dim)), ttnn.TILE_LAYOUT)
+        ttnn.deallocate(rm)
+        gathered = self._gather_row(per_input)  # [1, n, cols, dim]
+        ttnn.deallocate(per_input)
+        cols = gathered.shape[-2]
+        rows_rm = ttnn.to_layout(gathered, ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.deallocate(gathered)
+        out = ttnn.to_layout(ttnn.reshape(rows_rm, (1, 1, n * cols, dim)), ttnn.TILE_LAYOUT)
+        ttnn.deallocate(rows_rm)
         return out
 
     def _attend_groups(self, q, indices):

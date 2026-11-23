@@ -97,6 +97,10 @@ def gdn_row_prefill():
 
 
 class Qwen38FlashNextDecoderLayer:
+    # Whether verify passes run the one-user-per-chip attention's projections over all inputs at once (set in
+    # __init__ for that attention from QWEN38_SPEC_GDN_SCAN; the other attentions have no verify pass).
+    attention_verify_rows = False
+
     def __init__(
         self,
         mesh,
@@ -225,6 +229,9 @@ class Qwen38FlashNextDecoderLayer:
             if slot_users is not None:
                 self.attention.init_users(slot_users)
         elif slot_users is not None:
+            # Verify passes run the attention's projections over all their inputs' rows in one call each (P3): the
+            # GDN's verify-rows switch (QWEN38_SPEC_GDN_SCAN, off by default: never ran on the Galaxy).
+            self.attention_verify_rows = getattr(args, "spec_gdn_scan", False)
             self.attention = Qwen38SlotAttention(
                 mesh,
                 args,
@@ -621,11 +628,16 @@ class Qwen38FlashNextDecoderLayer:
     def _attend_verify(self, x, slots):
         """A verify pass (VerifyPass) -> [1, 1, n * cols, dim]: the fused GDN in one call over every input's rows
         (Qwen38GatedDeltaNet.forward_verify_row: only the conv window and the recurrence go token by token); the
-        attention (and the unfused GDN) as their decode of each input in order, on its token-major rows. The state
-        after each input is recorded for the rollback."""
+        attention as its decode of each input in order, on its token-major rows, with its projections over all rows in
+        one call each when attention_verify_rows (Qwen38SlotAttention.forward_verify_rows); the unfused GDN per input.
+        The state after each input is recorded for the rollback."""
         if self.is_linear and self.attention.decode_fused:  # one call: the projections take every input's rows
             return self.attention.forward_verify_row(
                 x, slots.steps[0].keep, slots.n_tokens, lambda t: slots.record(t, verify_recorded_states(self))
+            )
+        if not self.is_linear and self.attention_verify_rows:  # the projections over every input's rows (P3)
+            return self.attention.forward_verify_rows(
+                x, slots.steps, lambda t: slots.record(t, mixer_rollback_states(self))
             )
         parts = []
         for t, step in enumerate(slots.steps):
