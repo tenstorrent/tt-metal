@@ -10,14 +10,15 @@ training_config:
   seed: 42
 
   optimizer:
-    type: MorehAdamW
+    type: AdamW
     lr: 1.0e-6
     beta1: 0.9
     beta2: 0.999
     epsilon: 1.0e-8
     weight_decay: 0.0
     amsgrad: false
-    kahan_summation: false
+    # The weights are bf16: an update much smaller than the bf16 spacing survives only with stochastic rounding.
+    stochastic_rounding: true
 
   grpo_config:
     rollout_backend: "ttt_remote_sync"
