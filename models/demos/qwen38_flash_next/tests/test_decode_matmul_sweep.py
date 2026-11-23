@@ -89,20 +89,28 @@ def _first_line(e):
 
 
 def _traced_us(mesh_device, call):
-    """Mean device time per call (us): CALLS_PER_TRACE calls of call() in one trace, replayed TRACE_REPLAYS times."""
+    """Mean device time per call (us): CALLS_PER_TRACE calls of call() in one trace, replayed TRACE_REPLAYS times.
+
+    Each call's output is freed inside the capture, so every call writes the same buffer, as consecutive decode steps
+    reuse theirs. Keeping all CALLS_PER_TRACE outputs alive would hold 20 outputs at once: with the output in L1, the
+    LM head's (32 x 62080 fp32, ~7.9 MB) fill L1 and the next program's static circular buffers clash with them.
+    Nothing is allocated between the capture and the release, so the replays write only that buffer. The capture is
+    ended and the trace released on any error, so a failing call does not leave the device capturing."""
     trace = ttnn.begin_trace_capture(mesh_device, cq_id=0)
-    outs = [call() for _ in range(CALLS_PER_TRACE)]  # kept until the trace is released: the trace owns their buffers
-    ttnn.end_trace_capture(mesh_device, trace, cq_id=0)
-    ttnn.execute_trace(mesh_device, trace, cq_id=0, blocking=True)  # warm-up
-    t0 = time.perf_counter()
-    for _ in range(TRACE_REPLAYS):
-        ttnn.execute_trace(mesh_device, trace, cq_id=0, blocking=False)
-    ttnn.synchronize_device(mesh_device)
-    us = (time.perf_counter() - t0) / (TRACE_REPLAYS * CALLS_PER_TRACE) * 1e6
-    ttnn.release_trace(mesh_device, trace)
-    for out in outs:
-        ttnn.deallocate(out)
-    return us
+    try:
+        for _ in range(CALLS_PER_TRACE):
+            ttnn.deallocate(call())
+    finally:
+        ttnn.end_trace_capture(mesh_device, trace, cq_id=0)
+    try:
+        ttnn.execute_trace(mesh_device, trace, cq_id=0, blocking=True)  # warm-up
+        t0 = time.perf_counter()
+        for _ in range(TRACE_REPLAYS):
+            ttnn.execute_trace(mesh_device, trace, cq_id=0, blocking=False)
+        ttnn.synchronize_device(mesh_device)
+        return (time.perf_counter() - t0) / (TRACE_REPLAYS * CALLS_PER_TRACE) * 1e6
+    finally:
+        ttnn.release_trace(mesh_device, trace)
 
 
 @torch.no_grad()
@@ -171,7 +179,11 @@ def test_decode_matmul_sweep(mesh_device, name):
             ttnn.deallocate(call())
         ttnn.synchronize_device(mesh_device)
         signpost(f"end_{variant.name}")
-        record["traced_us"] = None if DEVICE_PROFILER_ON else _traced_us(mesh_device, call)
+        try:
+            record["traced_us"] = None if DEVICE_PROFILER_ON else _traced_us(mesh_device, call)
+        except Exception as e:  # noqa: BLE001 - a variant that runs eagerly but not traced is recorded, as above
+            records.append({**record, "status": "error", "error": f"traced: {_first_line(e)}"})
+            continue
         records.append(record)
         traced = "" if record["traced_us"] is None else f", traced {record['traced_us']:.1f} us"
         print(
