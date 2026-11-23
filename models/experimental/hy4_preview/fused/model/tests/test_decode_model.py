@@ -16,8 +16,6 @@ same environment before the board job.
                      HY4_DM_PROBE_EVERY k: untraced, every k-th golden step program by program (default 1: all);
                      HY4_DM_PROBE_AT "127,128,129": these steps program by program in either form (position 128 is
                      the first on chip 1: a P31 conversation never leaves chip 0)
-    HY4_DM_DUMP name test_golden saves the first row's logits of the golden's steps to /mnt/data/zni/hy4/logs/<name>.pt;
-                     HY4_DM_DUMP_AGAINST name: and compares them bit for bit with another job's
 
 test_golden   the golden's prompt fed from position 0 through ``step``, then its decode steps teacher-forced (the
               golden's own input ids). Checked at every probed step: every status; untraced, after each full-indexer
@@ -338,16 +336,17 @@ def test_golden(mesh_device):
     )
     assert not status, status
     check_runs(model, total, label)
-    if os.environ.get("HY4_DM_DUMP"):  # (row ROWS_ON[0]'s logits of the golden's steps: one job against another, bit for bit)
-        path = f"/mnt/data/zni/hy4/logs/{os.environ['HY4_DM_DUMP']}.pt"
-        torch.save({"logits": torch.stack(kept_logits), "tokens": [t["token"] for t in table if t["row"] == ROWS_ON[0]]}, path)
-        other = os.environ.get("HY4_DM_DUMP_AGAINST")
-        if other:
-            old = torch.load(f"/mnt/data/zni/hy4/logs/{other}.pt", weights_only=False)
+    if ROWS_ON == list(range(8)) and total == N - 1 + steps:
+        # row 0's logits of the golden's steps, kept per form: the traced job against the untraced one, bit for bit
+        name = lambda traced: f"/mnt/data/zni/hy4/logs/mf_dm_logits_L{LAYERS}_P{PROMPT}_{'traced' if traced else 'untraced'}.pt"
+        mine = [t["token"] for t in table if t["row"] == 0]
+        torch.save({"logits": torch.stack(kept_logits), "tokens": mine}, name(TRACE))
+        if os.path.isfile(name(not TRACE)):
+            old = torch.load(name(not TRACE), weights_only=False)
             same = [bool(torch.equal(a, b)) for a, b in zip(old["logits"], kept_logits)]
             logger.info(
-                f"HY4_MF {label} against the job that left {other}.pt: row {ROWS_ON[0]}'s logits equal in every bit on {sum(same)} of "
-                f"{len(same)} golden steps, the same token on {sum(a == b for a, b in zip(old['tokens'], [t['token'] for t in table if t['row'] == ROWS_ON[0]]))}; "
+                f"HY4_MF {label} against the {'untraced' if TRACE else 'traced'} job ({name(not TRACE)}): row 0's logits equal in every "
+                f"bit on {sum(same)} of {len(same)} golden steps, the same token on {sum(a == b for a, b in zip(old['tokens'], mine))}; "
                 f"largest difference {max(float((a - b).abs().max()) for a, b in zip(old['logits'], kept_logits)):.4f}"
             )
     assert min(t["pcc"] for t in table) > 0.8, "logits far from the golden's"
