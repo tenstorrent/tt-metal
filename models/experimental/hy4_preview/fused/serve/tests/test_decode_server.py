@@ -366,3 +366,23 @@ def test_factory_spec():
     assert f.spec == "models.experimental.hy4_preview.fused.serve.scripted_model:ScriptedChatModel"
     g = load_factory("models.experimental.hy4_preview.fused.serve.scripted_model:ScriptedModel", {"rows": 2})
     assert g().rows == 2
+
+
+def test_a_chats_next_turn_reuses_the_row_when_the_model_can_rewind(enc):
+    """Two turns of one conversation on a one-row model with reset_row(row, keep=): the second request is fed only
+    what follows the first turn's prompt (usage.prompt_tokens_details.cached_tokens), and answers as it must."""
+    with Running(lambda: ScriptedChatModel(MODEL_DIR, rows=1, max_positions=2048, rewind=True)) as s:
+        d1 = s.chat(USER).json()
+        answer = d1["choices"][0]["message"]["content"]
+        turn2 = USER + [{"role": "assistant", "content": answer}, {"role": "user", "content": "And the smallest?"}]
+        ids1, ids2 = expected(enc, USER)[0], expected(enc, turn2)[0]
+        # the first prompt, think-start token included, is how the second begins; the row went on with the reasoning,
+        # the second prompt goes on with the think-end token: the row is cut back to the first prompt's length
+        shared = len(ids1)
+        assert ids2[:shared] == ids1 and ids2[shared] == enc.tokenizer.token_to_id(END)
+        d2 = s.chat(turn2, return_token_ids=True).json()
+        assert d2["prompt_token_ids"] == ids2 and d2["choices"][0]["token_ids"] == expected(enc, turn2)[3]
+        assert d2["usage"]["prompt_tokens_details"] == {"cached_tokens": shared} and shared > 30
+        assert d1["usage"]["prompt_tokens_details"] == {"cached_tokens": 0}
+        st = s.client.get("/stats").json()
+        assert st["rewinds"] == 1 and st["resets"] == 1 and st["prompt_tokens_fed"] == len(ids1) + len(ids2) - shared

@@ -11,7 +11,7 @@
 
     python -m models.experimental.hy4_preview.fused.serve.decode_server --port 18750 --model scripted
     ... --model host --model-arg layers=2          the torch reference on the first layers of the checkpoint (CPU)
-    ... --model device                             fused/model/decode_model.py:DecodeModel (when it exists)
+    ... --model device                             fused/model/decode_model.py:DecodeModel.open (PLAN.md 16)
     ... --model some.module:factory --model-arg key=value
 
 The model comes from a factory (``module:callable``, called with the ``--model-arg`` values on the device-owner
@@ -57,7 +57,9 @@ log = logging.getLogger("hy4.serve.decode_server")
 MODEL_ALIASES = {
     "scripted": "models.experimental.hy4_preview.fused.serve.scripted_model:ScriptedChatModel",
     "host": "models.experimental.hy4_preview.fused.serve.host_model:HostDecodeModel",
-    "device": "models.experimental.hy4_preview.fused.model.decode_model:DecodeModel",
+    # the device model takes an open mesh: ``DecodeModel.open(**kwargs)`` is to open the mesh, build the model on it
+    # and give it a ``close()`` that releases both (PLAN.md 16; neither exists yet)
+    "device": "models.experimental.hy4_preview.fused.model.decode_model:DecodeModel.open",
 }
 SAMPLING_FIELDS = (
     "temperature", "top_p", "top_k", "min_p", "seed", "presence_penalty", "frequency_penalty", "repetition_penalty",
@@ -73,7 +75,10 @@ def load_factory(spec: str, kwargs: Optional[dict] = None):
     kwargs = dict(kwargs or {})
 
     def factory():
-        return getattr(importlib.import_module(module), name)(**kwargs)
+        target = importlib.import_module(module)
+        for part in name.split("."):  # "module:Class" or "module:Class.constructor"
+            target = getattr(target, part)
+        return target(**kwargs)
 
     factory.spec = spec
     return factory

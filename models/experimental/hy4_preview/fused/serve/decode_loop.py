@@ -48,10 +48,29 @@ class DecodeModel(Protocol):
 
     # Optional: ``close()``. When the model has one, the loop calls it on the device-owner thread after the last
     # pass (a stop, or a failed pass), so that the process itself gives the device back.
+    # Optional, the extended interface (PLAN.md 13): ``supports_rewind`` + ``reset_row(row, keep=k)`` (the row keeps
+    # its first k positions; the loop then reuses the common beginning of a row and a new prompt), and
+    # ``supports_logits`` + ``step(tokens, positions, want_logits=True) -> (ids, logits [rows, vocab])`` (not used
+    # by this loop; the vLLM plugin class needs it for host sampling).
 
 
 class PromptTooLong(ValueError):
     pass
+
+
+def _common_prefix(a: Sequence[int], b: Sequence[int], limit: int) -> int:
+    """How many leading tokens two sequences share, at most ``limit``."""
+    n = min(len(a), len(b), limit)
+    if a[:n] == b[:n]:
+        return n
+    lo, hi = 0, n  # a[:lo] == b[:lo], a[:hi] != b[:hi]
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if a[:mid] == b[:mid]:
+            lo = mid
+        else:
+            hi = mid
+    return lo
 
 
 class DecodeRequest:
@@ -138,10 +157,11 @@ class DecodeLoop:
         self._running = False
         self._thread: Optional[threading.Thread] = None
         self._rows: list = []
+        self._rewind = False  # the model has ``reset_row(row, keep=k)`` (``supports_rewind``)
         self._release_clock = 0
         self._stats = {
             "passes": 0, "rows_served": 0, "prompt_tokens_fed": 0, "generated": 0, "reused_tokens": 0, "resets": 0,
-            "submitted": 0, "done": 0, "cancelled": 0, "refused": 0, "step_s": 0.0, "loop_s": 0.0,
+            "submitted": 0, "done": 0, "cancelled": 0, "refused": 0, "step_s": 0.0, "loop_s": 0.0, "rewinds": 0,
         }  # fmt: skip
 
     # ---- any thread --------------------------------------------------------------------------------------------
@@ -248,8 +268,14 @@ class DecodeLoop:
             for i in free:
                 kept = self._rows[i].kept
                 k = len(kept)
-                # a proper prefix: the last prompt token at least must run, its output is the first new token
-                if best_len < k < req.n and req.ids[:k] == kept:
+                if self._rewind:
+                    # the model can cut a row back: what counts is the common beginning, whatever follows it in
+                    # the row (at most n - 1: the last prompt token must run, its output is the first new token)
+                    k = _common_prefix(kept, req.ids, req.n - 1)
+                    if k > best_len:
+                        best, best_len = i, k
+                # without a rewind the row's tokens must all be a beginning of the prompt, and a proper one
+                elif best_len < k < req.n and req.ids[:k] == kept:
                     best, best_len = i, k
             if best is not None:
                 return best, best_len
@@ -276,6 +302,11 @@ class DecodeLoop:
                 self.model.reset_row(index)
                 row.kept, row.position = [], 0
                 self._stats["resets"] += 1
+            elif reuse < len(row.kept):
+                self.model.reset_row(index, keep=reuse)
+                del row.kept[reuse:]
+                row.position = reuse
+                self._stats["rewinds"] += 1
             row.req = req
             req.row, req.reused, req.fed = index, reuse, reuse
             req.t_bound = time.perf_counter()
@@ -285,6 +316,7 @@ class DecodeLoop:
         try:
             self.model = self._factory()
             self.rows, self.max_positions = int(self.model.rows), int(self.model.max_positions)
+            self._rewind = bool(getattr(self.model, "supports_rewind", False))
             self._rows = [_Row() for _ in range(self.rows)]
         except BaseException as e:  # the factory failed: nothing can be served
             self.error = f"model factory: {type(e).__name__}: {e}"

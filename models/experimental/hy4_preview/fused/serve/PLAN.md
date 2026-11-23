@@ -195,9 +195,10 @@ Proofs (M, all on this host, logs `/mnt/data/zni/hy4/logs/serve_host_L2.log`, `s
     serve_decode.sh scripted|host|device|module:callable [port] [--model-arg key=value ...] [--out dir] [--dump-bodies dir]
 
 The model is taken from a factory (`--model module:callable`, called with the `--model-arg` values on the device-owner
-thread). `device` is the alias of `models.experimental.hy4_preview.fused.model.decode_model:DecodeModel`: when that
-class exists, serving the device is `HY4_DEVICE_OK=1 serve_decode.sh device <port> --model-arg ...`. The script takes
-no board lock and refuses `device` without `HY4_DEVICE_OK=1`; whoever starts it holds the board (I).
+thread). `device` is an alias of the device model's factory; `serve_decode.sh` takes no board lock and refuses `device`
+without `HY4_DEVICE_OK=1`. (Corrected 2026-11-23 16:12 UTC: the device model's constructor takes an OPEN mesh, so the
+alias now names `DecodeModel.open`, which does not exist yet, section 16; the board start is `serve_board.sh`,
+section 14.)
 
 - `POST /v1/chat/completions`, `POST /v1/completions` (prompt as text or token ids), streamed (SSE, `[DONE]`, a usage
   chunk with `stream_options.include_usage`) and not; `GET /v1/models` (`max_model_len` = `max_positions`),
@@ -457,3 +458,253 @@ MiMo's class `/mnt/data/zni/mm/tt-metal/models/experimental/mimo_v2_6_flash/tt/g
 - Sampling (11.3 item 2), a prefill path (item 3), tool-call parsing in this server, the `r1_gpqa_diamond` form.
 - A start wrapper that takes the board lock for a long-running server (`tools/run_in_ktree.sh` is for pytest jobs;
   `tools/` is not this piece's to edit).
+
+## 13. The extended model interface and the Hy4 vLLM plugin class (added 2026-11-23 16:12 UTC)
+
+Sections 11.2 and 11.3 said what a plugin class over the plain `DecodeModel` would lack. The lead's answer: extend the
+interface and write the class. Both are done here on the stand-ins; the device model has to follow (section 16).
+
+### 13.1 The extension (three things; `scripted_model.py` and `host_model.py` have them)
+
+| | plain interface (section 7) | extended |
+|---|---|---|
+| construction | `Model(**kwargs)` | on a mesh the CALLER opened: the device model's `DecodeModel(mesh_device, ...)` is that already (M: read in `/mnt/data/zni/hy4/kernel/wt-model`, branch `hy4-kernel/model-full`); the stand-ins have `Model.on_mesh(mesh_device, **kwargs)` and keep the object as `.mesh` |
+| `step` | `step(tokens, positions) -> ids` | `step(tokens, positions, want_logits=False)`: with `want_logits` it returns `(ids, logits)`, logits a HOST float tensor `[rows, vocab]` (idle rows: anything); attribute `supports_logits` |
+| `reset_row` | `reset_row(row)` | `reset_row(row, keep=0)`: `keep = k > 0` leaves the row its first k positions, its next position is k; attribute `supports_rewind` |
+
+What I changed against the lead's proposal, and why:
+- Two capability attributes (`supports_logits`, `supports_rewind`) beside the two signatures: the plugin class and the
+  loop must know before they call (a class-level capability dict is read by the plugin before any request), and a
+  model built without its logits tensor (`keep_logits=False` on the device) has the signature but not the ability.
+- `keep` is NOT what makes the plugin's prefix caching possible, so the class does not declare
+  `supports_prefix_caching`: vLLM's prefix cache shares KV BLOCKS between requests in different slots through the page
+  table, and this model keeps each row's cache to itself. A rewind serves (a) a prefill that restarts inside what its
+  own row holds and (b) the decode-only loop of section 7, where it makes prefix reuse general (13.4).
+- Nothing else had to be added for the plugin: slots are mapped to rows by a table in the class (`slot_remap` permutes
+  the table, nothing moves on the device), idle rows exist already (`None`), and a "close" is not the plugin's to call
+  (it closes the mesh itself; the class offers `release_persistent_capture` -> the model's `release_trace()`).
+
+### 13.2 The class (`generator_vllm.py`, `HYV4ForCausalLM`)
+
+Selected with `TT_MODEL_CLASS_OVERRIDES="HYV4ForCausalLM=models.experimental.hy4_preview.fused.serve.generator_vllm:HYV4ForCausalLM"`
+(the plugin resolves `TT` + the checkpoint's architecture; it is not in the plugin's built-in table, which is another
+repository). The model behind it: `HY4_VLLM_MODEL` (`module:callable`, default the device model's `DecodeModel`),
+called as `factory(mesh_device, max_positions=<--max-model-len>, **json(HY4_VLLM_MODEL_ARGS))`.
+
+| plugin call (its docs/MODEL_*.md) | here |
+|---|---|
+| `initialize_vllm_model(hf_config, mesh_device, max_batch_size, max_seq_len, tt_data_parallel, optimizations)` | builds the model on the plugin's mesh; refuses `tt_data_parallel != 1`, `--max-num-seqs > rows`, `--max-model-len > max_positions` |
+| `get_max_tokens_all_users(...)` | `max_model_len * max_num_seqs`: every row can hold a whole context, admission never waits for KV |
+| `allocate_kv_cache(shape, dtype, num_layers)` | a placeholder; page tables are ignored |
+| `prefill_forward(tokens [B, T], start_pos, prompt_lens, page_table, kv_cache, enable_trace, empty_slots, sampling_params?)` | a LOOP of `step` calls: pass k feeds token `start + k` of every submitted row that still has one, in the row of its slot (`empty_slots[i]`), the other rows idle; `start == 0` resets the row, a chunk that continues the row goes on, one that restarts inside it rewinds (`keep`), one beyond it is refused. Returns fp32 logits `[B, 1, V]` of each row's last token (`want_logits` only in the passes where a row ends), or int32 ids `[B]` for a device-sampled prefill |
+| `decode_forward(tokens [B, 1], start_pos [B] (-1 idle), ..., slot_remap, sampling_params?, reload_inputs, reload_page_table, reload_sampling_params, reset_sampling_state)` | ONE `step`. With `sampling_params` (the plugin chose device sampling): int32 ids `[B]`; without: fp32 logits `[B, 1, V]`. A position that is not the row's next one, `reload_inputs=False`, `reset_batch`, or any speculative / deferred-sampling keyword raises |
+| `warmup_model_prefill`, `warmup_model_decode` | prefill: nothing; decode: two passes of all rows on token 0 (a device model compiles in its first step and captures its trace in its second), the second with logits, rows left untouched |
+| `release_persistent_capture()` | the model's `release_trace()` |
+| `release_request(slot)`, `note_state_slots_moved(moves)` | nothing to do (a row is reset by the next prefill at 0; the move was applied by the decode that carried it) |
+
+Declarations (`model_capabilities`, `decode_input_update_contract = 1`): `folds_dp_into_lanes` (one engine, stable
+slots: the lane path, as MiMo), `supports_sample_on_device` with `max_device_top_k = 1`, no device penalties /
+logprobs / grammar, no prefix caching, no chunked prefill, no async decode, `output_tokens_per_step = 1`.
+`fabric_config` is NOT declared: the device model's owner has to say what its mesh needs (section 16).
+
+Sampling, the point where the class does better than "greedy only": with `max_device_top_k = 1` the plugin's
+`check_perform_device_sampling` (model_runner.py 4206 to 4315, read) keeps a step on the device only when every row
+is greedy (temperature 0, or top_k 1) and otherwise asks the class for logits and samples them with vLLM's host
+sampler: a temperature, top_p, penalties, logprobs, logit_bias are honoured, at the price of one logits read per pass
+(on the device: 8 x 120,832 fp32 from DRAM). With `--additional-config '{"tt": {"sample_on_device_mode":
+"decode_only"}}'` (MiMo's) the prefill's first token is always host-sampled, so the device model must be built with
+its logits (`keep_logits=True`).
+
+Accepted costs (the lead's decision): a prompt of N tokens is N passes during which every generating row stalls (the
+plugin never mixes prefill and decode in one step); a preempted request is prefilled again from 0.
+
+### 13.3 Proofs, and what is not proven
+
+(M) `tests/test_generator_vllm.py`, 9 cases, 1.4 s, the class's methods called with the keywords the plugin's
+documentation names, over `ScriptedModel`: built on the handed-in mesh object; prefill as lockstep passes with the
+right rows / positions / idle rows and the last token's logits; decode ids or logits, idle rows zero; the refusals;
+three requests coming and going with a prefill between the others' decode steps; `slot_remap`; chunks, a rewind,
+a prefill beyond the row; a model without logits; warmup and shutdown. With `HY4_HOST_MODEL=1` a tenth case runs the
+class over the torch reference (2 layers of the checkpoint): the prefill's logits against the reference's prefill
+form, and the ids of prefill + decode (alternating device ids and host logits) against `reference_generate`
+(log `/mnt/data/zni/hy4/logs/serve_host_vllm_L2.log`).
+
+(M) `tests/run_plugin_tests.sh` -> `tests/test_generator_vllm_plugin.py`, 6 cases, 9 s, the class driven by the
+PLUGIN'S OWN CODE on the host: vLLM 0.31.0 and `vllm_tt_plugin` from `/mnt/data/zni/mm/plugin-dev` (4e5c377) with the
+plugin's ttnn stub first on the path (the first test asserts it; no real ttnn is imported), run a second time against
+`/mnt/data/zni/mm/vllm-tt-plugin` (5b0ad0c, the checkout the MiMo environment has installed): 6 passed on both.
+- `register_tt_models()` with the override registers `TTHYV4ForCausalLM` and vLLM's registry loads this class.
+- `TTPlatform.check_and_update_config` on a launch that asks for what MiMo's asks for (device sampling
+  `decode_only`, traces, prefix caching, chunked prefill, async scheduling): admitted; prefix caching, chunked prefill
+  and async scheduling are switched off by the platform (not declared), `max_num_batched_tokens` raised to
+  `max_model_len`, the lane scheduler selected with one lane of 8.
+- Requests through the lane path's real pieces (`TTLaneInputBatch.apply_step_plan` / `build_model_input`,
+  `TTModelRunner.submit_prefill`, `TTAsyncDecodeController.submit_decode` / `finalize_decode`, the real
+  `check_perform_device_sampling`, `_finish_lane_sync` with vLLM's `Sampler`; the harness follows the plugin's
+  `tests/spec/test_spec_lane_e2e.py`): three greedy requests at slots 2, 0 and later 1, 26 tokens committed by the
+  plugin, each the scripted model's own function of that request's history; prefill host-sampled from the class's
+  logits, decode device-sampled (the class's ids). A request with temperature 1: every step goes to the host sampler
+  and the tokens are drawn (190 steps on logits 10 / 9 / 0: top 144, runner-up 36, other 10; softmax says 0.708 /
+  0.260 / 0.032); a greedy request in the same step still gets its argmax; temperature with top_k 1 stays on the
+  device; logprobs and a repetition penalty go to the host.
+
+NOT proven (nothing below has run):
+- `vllm serve` itself with this class: the engine, vLLM's scheduler and the plugin's lane scheduler producing the
+  plans (the harness builds the plans by hand), tokenizer / chat template / `--reasoning-parser hy_v4` end to end.
+- The plugin's worker: the mesh opened with what the Hy4 model needs (fabric configuration, trace region, L1 sizes;
+  `MESH_DEVICE` for the 8x4 Galaxy), KV sizing through `get_max_tokens_all_users`, the warmup order on a real model.
+- Front-packed execution end to end (`slot_remap` is unit-tested only), preemption and resume, a prefill batch whose
+  rows restart at different positions.
+- Any device. And an ENVIRONMENT question nobody has answered: vLLM and the plugin are installed in the MiMo tree's
+  environment (`/mnt/data/zni/mm/tt-metal/python_env`, built against that tree's ttnn); the Hy4 device model needs
+  the Hy4 kernel tree's ttnn build, and the Hy4 environment has no vLLM (M: `import vllm` fails there).
+
+A launch would look like this (I; never run; the values marked ? are the device model owner's):
+
+    HY4_ROPE_PAIRING=interleaved VLLM_PLUGINS=tt,tt_model_registry MESH_DEVICE=?  \
+    TT_MODEL_CLASS_OVERRIDES="HYV4ForCausalLM=models.experimental.hy4_preview.fused.serve.generator_vllm:HYV4ForCausalLM" \
+    HY4_VLLM_MODEL_ARGS='{"layers": 78, "trace": true, "keep_logits": true}' \
+    vllm serve /mnt/data/zni/models/Hy4-preview --served-model-name tencent/Hy4-preview --max-num-seqs 8 \
+        --max-model-len 16384 --reasoning-parser hy_v4 --tool-call-parser hy_v4 --enable-auto-tool-choice \
+        --additional-config '{"tt": {"trace_mode": "decode_only", "sample_on_device_mode": "decode_only", "trace_region_size": ?, ...}}' \
+        --override-generation-config '{"max_new_tokens": null}'
+
+### 13.4 The loop with a rewinding model
+
+`decode_loop.py`: when the model has `supports_rewind`, a free row is chosen by the longest common beginning of its
+tokens and the new prompt (at most prompt - 1) and cut back with `reset_row(row, keep=k)`. A chat's next turn then
+reuses the whole previous prompt: the template renders the earlier assistant turn with an empty think block, so the
+new prompt goes on with the think-end token where the row went on with the reasoning.
+(M) `test_decode_loop.py::test_prefix_reuse_with_a_rewinding_model`; over HTTP
+`test_decode_server.py::test_a_chats_next_turn_reuses_the_row_when_the_model_can_rewind` (`usage.prompt_tokens_details.
+cached_tokens` = the first prompt's length; one rewind, one reset). Without `supports_rewind` nothing changed.
+
+## 14. `serve_board.sh`: the server as a long-running board job (added 2026-11-23 16:12 UTC)
+
+`serve_board.sh <log-name> <model> [port] [decode_server.py arguments]`. Not started with `device` by this piece.
+
+1. The environment of a board job, from `/mnt/data/zni/hy4/tools/run_in_ktree.sh` (read): `TT_METAL_HOME` =
+   `TT_METAL_RUNTIME_ROOT` = the kernel tree's build (`HY4_KBUILD`), `PYTHONPATH=<tree>:<build>/ttnn:<build>/tools`,
+   `TT_METAL_CACHE`, `HY4_HF_MODEL`, the two weight-cache variables, `TT_METAL_OPERATION_TIMEOUT_SECONDS` (default
+   120), the mock variable unset. One addition of mine: `HY4_ROPE_PAIRING=interleaved` unless set (the device model
+   refuses anything else, and a server that answers requests must not run the other pairing).
+2. The lock of every Hy4 device job: `/mnt/data/zni/hy4/logs/galaxy.lock`, `flock` on fd 9; it waits when the lock is
+   taken (`HY4_LOCK_WAIT=0`: exit 75).
+3. Under the lock: `run_in_ktree.sh`'s check for another user's pytest / vllm / tt-smi / ttnn processes, then
+   `/mnt/data/zni/hy4/kernel/board_quiet.sh <tree>`. Not quiet: exit 75, nothing started, nothing logged.
+4. `exec` of the server with fd 9 open: the process that will own the device IS the lock holder for as long as it
+   lives, and the pid the script prints is the server's.
+5. The log: `/mnt/data/zni/hy4/logs/<log-name>.log`.
+
+Clean stop (`decode_server.py`, `decode_loop.py`): the first SIGTERM / SIGINT starts the shutdown: the device thread
+finishes the pass it is in (or the factory, when the model is still loading), ends every request ("error: the server
+stopped"; streams are cut), calls `model.close()` when the model has one, and only then does the process leave; the
+wait has no limit (a process must not exit while its thread is inside the device), a line is logged every 30 s.
+Later signals are logged and change nothing: aiohttp's own handlers raise on every signal, also in the middle of the
+cleanup, which would have ended the process with the device thread alive; the server installs its own.
+`model.close()` is NEW in the interface (optional): the device model has to bring it (section 16).
+
+(M) `tests/test_serve_board.py`, 6 cases, 17 s, on the scripted model with a lock file, log directory and quiet
+check of the test's own (`HY4_LOCK`, `HY4_LOGS`, `HY4_QUIET_CMD`; the real `galaxy.lock` is never taken): the lock is
+held while the server lives (the pid printed is the server's) and free after; SIGTERM with a 50,000-token request in
+flight: exit 0 within seconds, the model closed once, by the server process, on the device-owner thread, after its
+last pass, before "exit"; not quiet: exit 75, no process, no log, lock free; lock taken: waits (nothing starts), or
+exit 75 with `HY4_LOCK_WAIT=0`; a second SIGTERM and a SIGINT during a 3 s close do not shorten it; SIGTERM while the
+model is still being built: the build finishes, the model is closed, exit 0; the environment of the server process is
+the board job's.
+(M) Once with the REAL checks (a private lock, the scripted model, 15:53 UTC): `board_quiet.sh` answered "NOT QUIET
+... (b) python pytest in /mnt/data/zni/hy4/kernel/wt-model" (the device model's own jobs) and the script exited 75
+without starting anything. The real check took more than 8 s (a `sudo ls` per process).
+(I) Not proven: a real device model under it. `decode_server.py --model device` needs `DecodeModel.open` and
+`close` (section 16); a pass that is stuck in the device holds the shutdown for the operation timeout (120 s) and
+then ends it through the failed pass.
+
+## 15. GPQA dry run on the 198 questions (added 2026-11-23 16:12 UTC)
+
+Decision relayed by the lead after section 10.4: the copy of `nmayorga7/gpqa_diamond` that the accidental download
+left in `/mnt/data/zni/datasets/hf` stays and is what the runner reads, offline; the first figure will be "greedy,
+1 epoch, thinking on".
+
+(M) `gpqa/run_gpqa.sh --base-url http://127.0.0.1:18764/v1 --out /mnt/data/zni/hy4/serve_runs/gpqa_dryrun_scripted`
+against `serve_decode.sh scripted` (no model answers: the scripted model's letter is a hash, its 25.25 % means
+nothing): 198 questions from the cache (fingerprint 9fd2bfab611dce7c), every sample equal to the one the team's
+`record_to_mcq_sample` builds, 198 records, 0 errors; strace: 8 `connect()` calls, all to the local endpoint.
+- Targets after the per-question shuffle: A 57, B 43, C 46, D 52.
+- **Prompt tokens with the real chat template (system message, reasoning marker, task preamble, generation prompt),
+  as the server counted them: min 105, median 228, mean 258.9, p90 381, max 2,359, sum 51,254.** Six prompts are
+  longer than 500 tokens, one longer than 2,048 (the 2,359 one: its row is the only one where the indexer's top-2048
+  selection drops keys before generation even starts).
+- On the decode-only device at 45 ms and 8 rows the prompts alone are 51,254 row-passes = 4.8 min of the run; the
+  longest prompt needs 106 s before its first output token, the median one 10.3 s.
+
+The cost table of 10.3 with the measured prompts (`(51,254 + 198 x (completion - 1)) / 8 x 45 ms`; the completion
+length is still not measured by anybody, 10.3):
+
+| mean completion tokens | 198 questions, rows full |
+|---|---|
+| 350 | 11.3 min |
+| 1,000 | 23.3 min |
+| 2,000 | 41.9 min |
+| 4,000 | 79.0 min |
+| 8,000 | 2.55 h |
+| every row to its end (16,384 positions) | 5.07 h |
+
+The device model's `max_positions` default is 65,536 (M: its constructor): with rows that long the last line becomes
+20.3 h, so `--model-arg max_positions=16384` (or `--max-tokens`) is what bounds a run in which the model does not
+stop. The real run's `summary.json` reports the measured cost.
+
+## 16. For the device model's owner: what `fused/model/decode_model.py` has to add (2026-11-23 16:12 UTC)
+
+Read (M) in `/mnt/data/zni/hy4/kernel/wt-model` at 4312b54141a + its working tree of 15:53 UTC: `DecodeModel(mesh_device,
+layers=78, max_positions=65_536, trace=False, keep_logits=False, ...)`, `rows`, `max_positions`, `reset_row(row)`,
+`step(tokens, positions)`, `read_logits()` (`[8, vocab]` fp32, needs `keep_logits=True`), `release_trace()`,
+`next_position(row)`, `status()`. Needed on top, with the exact signatures this piece calls:
+
+    class DecodeModel:
+        supports_logits: bool            # True when the instance was built with keep_logits=True
+        supports_rewind: bool = True
+
+        def step(self, tokens, positions, want_logits: bool = False):
+            """want_logits=False: the list of 8 ids as today.
+            want_logits=True: (ids, logits) with logits = self.read_logits(): a host torch tensor [8, vocab],
+            float; the entries of idle rows are not read by anybody."""
+
+        def reset_row(self, row: int, keep: int = 0) -> None:
+            """keep == 0: as today. 0 < keep <= next_position(row): the row keeps positions [0, keep) and its
+            next position is keep."""
+
+        @classmethod
+        def open(cls, **kwargs) -> "DecodeModel":
+            """For decode_server.py (--model device, serve_board.sh): open the 8x4 mesh the way the model's tests
+            do (fabric configuration, trace region, L1 sizes), build the model on it, remember that the mesh is
+            this object's to close."""
+
+        def close(self) -> None:
+            """release_trace(); close the mesh if open() opened it. Called once by the server's device-owner
+            thread after the last pass (a clean stop, or a failed pass), never by the plugin."""
+
+- `keep`: by the module's own description ("`reset_row` writes nothing: a row only ever reads positions below its
+  own next position") a rewind is `self._next[row] = keep` (I, not checked on the device: whether a full-indexer
+  layer's scan or the selection table can still see index keys or picks above `keep` from the row's earlier life is
+  the owner's to confirm; a test: the same continuation after `reset_row(r, keep=k)` and after a fresh feed of the
+  first k tokens).
+- For the plugin, which opens the mesh itself (section 13): what the mesh must be opened with, as data the class can
+  put into `model_capabilities["fabric_config"]` and a launch into `--additional-config '{"tt": {...}}'`: the
+  `ttnn.set_fabric_config` keyword arguments, `trace_region_size`, `l1_small_size`, `worker_l1_size`, the dispatch
+  core axis, and the `MESH_DEVICE` value of the 8x4 Galaxy. A module-level `mesh_requirements() -> dict` would do.
+- `trace=True` under the class's warmup: the class runs two passes of all 8 rows on token 0 at positions 0 and 1
+  (the second with `want_logits=True`) and then `reset_row` on every row; the first request's prefill starts at
+  position 0. If the trace must be captured differently, say how.
+- A failed pass must RAISE out of `step` (the loop then ends every request, closes the model and serves nothing
+  more); `status()` being non-empty after a step is the model's own to turn into an exception.
+- Not needed: anything about slots, page tables or sampling parameters; `max_positions` may stay rounded up to
+  frames of 8,192 (the server and the class read the attribute).
+
+## 17. What is left (2026-11-23 16:12 UTC; replaces section 12)
+
+- The four additions of section 16, then the first real request: `serve_board.sh <log> device <port> --model-arg
+  layers=78 --model-arg keep_logits=true --model-arg max_positions=16384`, then `gpqa/run_gpqa.sh --base-url ...
+  --out ...` (greedy, 1 epoch, thinking on).
+- The plugin class on the device: everything under "NOT proven" in 13.3, the environment question first.
+- Tool-call parsing in `decode_server.py` (the plugin path gets vLLM's `hy_v4` parser for free), the
+  `r1_gpqa_diamond` form (10.1), a sampler on the device (the class samples on the host from logits).

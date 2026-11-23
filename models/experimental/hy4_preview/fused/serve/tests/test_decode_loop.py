@@ -388,3 +388,38 @@ def test_soak_random_arrivals_and_cancels():
     print(f"soak: {ended} ({in_flight} cancelled in flight), {s['passes']} passes, "
           f"{s['rows_served'] / s['passes']:.2f} rows per pass, {s['reused_tokens']} prompt tokens reused, "
           f"{s['resets']} resets")  # fmt: skip
+
+
+def test_prefix_reuse_with_a_rewinding_model():
+    """reset_row(row, keep=k): the common beginning of a row and a new prompt is reused, whatever follows it in the
+    row (a chat's next turn shares the conversation up to the previous generation prompt)."""
+    model = ScriptedModel(rows=2, rewind=True, record=True)
+    loop = make(model)
+    p = prompt(80, 10)
+    a, sink_a = request(loop, p, 6)
+    gen, _ = sink_a.wait()
+    # the next turn: the same 10 tokens, then other text than what the row went on with
+    turn2 = p + prompt(81, 5)
+    before = model.passes
+    b, sink_b = request(loop, turn2, 4)
+    assert sink_b.wait() == model.expected(turn2, 4)
+    assert b.row == a.row and b.reused == 10 and model.rewinds == 1 and model.resets[a.row] == 1
+    assert model.passes - before == 5 + 4 - 1  # only the 5 new prompt tokens were fed
+    assert model.calls[before][1][a.row] == 10  # ... starting at position 10
+    # the very same prompt again: everything but its last token is reused (that one must run for the first output)
+    before = model.passes
+    c, sink_c = request(loop, turn2, 3)
+    assert sink_c.wait() == model.expected(turn2, 3) and c.reused == len(turn2) - 1
+    assert model.passes - before == 1 + 3 - 1
+    # a prompt that shares nothing: a plain reset of the other row
+    other = prompt(82, 4)
+    d, sink_d = request(loop, other, 2)
+    assert sink_d.wait() == model.expected(other, 2) and d.reused == 0 and d.row != a.row
+    # a continuation (the row's tokens are a proper prefix): no rewind is needed, none is issued
+    cont = other + sink_d.tokens + prompt(83, 2)
+    rewinds = model.rewinds
+    e, sink_e = request(loop, cont, 2)
+    assert sink_e.wait() == model.expected(cont, 2) and e.reused == len(other) + 1 and model.rewinds == rewinds
+    loop.stop()
+    s = loop.stats()
+    assert s["rewinds"] == 2 and s["resets"] == 2 and s["reused_tokens"] == 10 + (len(turn2) - 1) + len(other) + 1

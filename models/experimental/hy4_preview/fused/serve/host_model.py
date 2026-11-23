@@ -185,14 +185,35 @@ class HostDecodeModel:
         return self.lm(self.hc_head(streams.unsqueeze(0))[0])
 
     # ---- the DecodeModel interface ---------------------------------------------------------------------------------
-    def reset_row(self, row: int) -> None:
+    supports_logits = True
+    supports_rewind = True
+
+    @classmethod
+    def on_mesh(cls, mesh_device, **kw):
+        """The model "on" a mesh the caller opened: the host model has no use for one and keeps it as ``mesh``."""
+        model = cls(**kw)
+        model.mesh = mesh_device
+        return model
+
+    def reset_row(self, row: int, keep: int = 0) -> None:
+        """keep = 0: the row starts empty. keep = k: the row keeps its first k positions (every layer's cache is cut
+        to k rows) and its next position is k."""
+        if keep:
+            caches = self._caches[row]
+            assert caches is not None and 0 < keep <= len(caches[0]), (row, keep)
+            for cache in caches:
+                cache.latent = cache.latent[:keep].clone()
+                if cache.index_keys is not None:
+                    cache.index_keys = cache.index_keys[:keep].clone()
+            return
         a, ix = self.cfg.attention, IndexerConfig()
         self._caches[row] = [
             DecodeCache(torch.zeros(0, a.latent_dim), torch.zeros(0, ix.head_dim) if kind == "full" else None)
             for kind in self.types
         ]
 
-    def _row_step(self, row: int, token: int, position: int) -> int:
+    def _row_step(self, row: int, token: int, position: int) -> torch.Tensor:
+        """The row's logits [vocab] for the token at ``position``."""
         caches = self._caches[row]
         assert caches is not None, f"row {row} is stepped before its first reset"
         assert position == len(caches[0]), f"row {row}: position {position}, the row holds {len(caches[0])} tokens"
@@ -210,20 +231,25 @@ class HostDecodeModel:
             x = layer.hc_attn.hc_post(out.out.unsqueeze(0), x, post)
             h, post = layer.hc_mlp.hc_pre(x)
             x = layer.hc_mlp.hc_post(layer.mlp_sublayer(h[0]).unsqueeze(0), x, post)
-        return int(self.head(x[0])[0].argmax())
+        return self.head(x[0])[0]
 
     @torch.no_grad()
-    def step(self, tokens, positions) -> list:
+    def step(self, tokens, positions, want_logits: bool = False):
+        """One pass. Returns the ids; with ``want_logits`` (ids, logits [rows, vocab] fp32, zeros on idle rows)."""
         assert len(tokens) == self.rows and len(positions) == self.rows
         t0 = time.perf_counter()
         out = [None] * self.rows
+        logits = torch.zeros(self.rows, self.lm.cfg.vocab_size) if want_logits else None
         for row, (token, position) in enumerate(zip(tokens, positions)):
             if token is not None:
                 assert position < self.max_positions, (row, position)
-                out[row] = self._row_step(row, int(token), int(position))
+                row_logits = self._row_step(row, int(token), int(position))
+                out[row] = int(row_logits.argmax())
+                if want_logits:
+                    logits[row] = row_logits
         self.passes += 1
         self.step_s += time.perf_counter() - t0
-        return out
+        return (out, logits) if want_logits else out
 
     # ---- the comparison: the reference's prefill form on the same weights ------------------------------------------
     @torch.no_grad()

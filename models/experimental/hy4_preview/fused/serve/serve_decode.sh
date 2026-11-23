@@ -9,7 +9,8 @@
 #   <model>   scripted                 canned replies, no arithmetic (loop / server / GPQA-runner proofs)
 #             host                     the torch reference on the first layers of the checkpoint, CPU
 #                                      (e.g. --model-arg layers=2 --model-arg rows=4)
-#             device                   models.experimental.hy4_preview.fused.model.decode_model:DecodeModel
+#             device                   models.experimental.hy4_preview.fused.model.decode_model:DecodeModel.open
+#                                      (use serve_board.sh for it: lock, quiet check, the board job's environment)
 #             some.module:callable     any factory of an object with rows, max_positions, reset_row, step
 #   port      default 18750
 #
@@ -22,7 +23,7 @@
 # Env: TREE (the tt-metal tree to import from; default: the one this file is in), PY (the interpreter),
 # HY4_HF_MODEL (tokenizer and chat template; the checkpoint for "host").
 set -euo pipefail
-[ $# -ge 1 ] || { sed -n '5,22p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+[ $# -ge 1 ] || { sed -n '5,23p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 MODEL=$1
 PORT=${2:-18750}
 shift $(( $# >= 2 ? 2 : 1 ))

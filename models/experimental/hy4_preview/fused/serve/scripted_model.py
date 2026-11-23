@@ -43,7 +43,14 @@ class ScriptedModel:
         close_marker: Optional[str] = None,
         close_s: float = 0.0,
         load_s: float = 0.0,
+        rewind: bool = False,
+        vocab: int = 1000,
+        mesh_device=None,
     ):
+        # the extended interface (PLAN.md 13): logits on request, a rewinding reset, a mesh handed in by the caller
+        self.supports_logits, self.supports_rewind = True, bool(rewind)
+        self.vocab, self.mesh = int(vocab), mesh_device
+        self.rewinds = 0
         if load_s:  # a model that takes a while to build (a device model loads for minutes)
             time.sleep(float(load_s))
         self.close_marker, self.close_s, self.closed = close_marker, float(close_s), 0
@@ -57,12 +64,42 @@ class ScriptedModel:
         self.calls = [] if record else None  # (tokens, positions) of every pass
         self.max_active = 0
 
-    def reset_row(self, row: int) -> None:
+    @classmethod
+    def on_mesh(cls, mesh_device, **kw):
+        """The model on a mesh the caller opened (what a device model's constructor takes first)."""
+        return cls(mesh_device=mesh_device, **kw)
+
+    def reset_row(self, row: int, keep: int = 0) -> None:
+        """keep = 0: the row starts empty. keep = k > 0 (``supports_rewind``): the row keeps its first k positions
+        and its next position is k."""
         assert 0 <= row < self.rows, row
+        if keep:
+            assert self.supports_rewind, "this model cannot rewind a row"
+            h = self.history[row]
+            assert h is not None and 0 < keep <= len(h), f"row {row} holds {h and len(h)} tokens, keep {keep}"
+            del h[keep:]
+            self.rewinds += 1
+            return
         self.history[row] = []
         self.resets[row] += 1
 
-    def step(self, tokens, positions) -> list:
+    def _logits(self, out):
+        """[rows, vocab] fp32 whose argmax is each active row's token; the runner-up, 1 below, is the next id."""
+        import torch
+
+        logits = torch.zeros(self.rows, self.vocab)
+        for r, t in enumerate(out):
+            if t is not None:
+                logits[r, (t + 1) % self.vocab] = 9.0
+                logits[r, t] = 10.0
+        return logits
+
+    def step(self, tokens, positions, want_logits: bool = False):
+        """One pass. Returns the ids; with ``want_logits`` (ids, logits [rows, vocab] fp32 on the host)."""
+        out = self._step(tokens, positions)
+        return (out, self._logits(out)) if want_logits else out
+
+    def _step(self, tokens, positions) -> list:
         assert len(tokens) == self.rows and len(positions) == self.rows, (len(tokens), len(positions), self.rows)
         if self.on_step is not None:
             self.on_step(self.passes)
@@ -151,6 +188,7 @@ class ScriptedChatModel(ScriptedModel):
         )
         self.reply = reply or gpqa_reply
         self._replies = {}  # prompt ids -> reply ids
+        kw.setdefault("vocab", self.tokenizer.get_vocab_size())
         super().__init__(rows=rows, max_positions=max_positions, next_token=self._next, pass_s=pass_s, **kw)
 
     def _next(self, history: Sequence[int]) -> int:
