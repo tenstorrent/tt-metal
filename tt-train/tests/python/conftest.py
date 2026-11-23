@@ -34,10 +34,24 @@ def pytest_configure(config):
         "markers",
         "galaxy: mark test as requiring a full 32-device galaxy; the galaxy CI job selects these with -m galaxy",
     )
+    config.addinivalue_line(
+        "markers",
+        "multi_device: mark test as requiring more than one device; the distributed CI job selects these with "
+        "-m multi_device. Applied automatically to tests that use a fixture in _MULTI_DEVICE_FIXTURES",
+    )
+
+
+# Tests that use any of these fixtures are marked multi_device. `fresh_device_mesh` opens whatever shape
+# it is given, and nearly every test that uses it opens more than one. The other fixtures have a fixed shape.
+_MULTI_DEVICE_FIXTURES = frozenset({"tp_mesh", "fsdp_mesh", "dp_tp_mesh", "fresh_device_mesh"})
 
 
 def pytest_collection_modifyitems(config, items):
-    """Skip device-requiring tests if no device is available."""
+    """Mark tests that use a multi-device fixture, and skip device-requiring tests if no device is available."""
+    for item in items:
+        if _MULTI_DEVICE_FIXTURES.intersection(getattr(item, "fixturenames", ())):
+            item.add_marker(pytest.mark.multi_device)
+
     device_available = (
         any(pathlib.Path("/dev/tenstorrent/").iterdir()) if pathlib.Path("/dev/tenstorrent/").exists() else False
     )
