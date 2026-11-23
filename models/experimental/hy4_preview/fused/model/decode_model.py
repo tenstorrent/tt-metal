@@ -104,13 +104,14 @@ class DecodeModel:
     supports_logits: bool = False  # (an instance built with keep_logits=True: step(.., want_logits=True))
     # reset_row(row, keep=k): the row goes back to position k. By the storage's rule (a row reads only positions
     # below its next one; the scan masks by the context length; every full layer's cut rewrites the selection table
-    # before any P2 of the step reads it) nothing has to be undone; True once tests/test_decode_model.py test_rewind
-    # has shown it on the board (PLAN.md section 58).
-    supports_rewind: bool = False
+    # before any P2 of the step reads it) nothing has to be undone. Shown on the board at 6 layers (tests/
+    # test_decode_model.py test_rewind, log mf_dm_L6_rw_tr: the continuation after a rewind equals a fresh feed in
+    # every bit of the logits; PLAN.md sections 58, 59).
+    supports_rewind: bool = True
 
     def __init__(
         self, mesh_device, layers=78, max_positions=65_536, trace=False, keep_logits=False, fidelity="recommended",
-        moe_fidelity="p02", wait_limit=30_000_000, append="nearest", zero=True, check_every=1,
+        moe_fidelity="p02", wait_limit=30_000_000, append="nearest", zero=True, check_every=64, slow_pass_s=1.0,
     ):
         """layers: the checkpoint's first ``layers`` layers with the model's head (78: the model; fewer: the cut
         models the reference's goldens are recorded for). max_positions: rounded up to frames of 8,192.
@@ -118,14 +119,17 @@ class DecodeModel:
         the first step runs program by program (it compiles), at the second the programs are captured and the step
         is the capture's first replay, every later step is a replay.
         keep_logits: HEAD also writes the step's logits to a DRAM tensor (read_logits; step(want_logits=True)).
-        check_every: after every n-th step ``status()`` is read and a status that is not at rest raises out of
-        ``step`` (a bounded wait that ran out leaves one and the pass's data are then wrong); 0: never (a stuck
-        program still raises by the operation timeout)."""
+        check_every, slow_pass_s: ``status()`` is read, and a status that is not at rest raises out of ``step``,
+        after every pass that took longer than slow_pass_s on the host and after every check_every-th pass (0:
+        only the slow ones). A bounded wait that ran out leaves a status and wrong data and takes seconds (its
+        bound is 30,000,000 polls); one status() read costs 0.42 s on the host (32 chips' words, measured:
+        mf_dm_L6_rw_tr), so it is not read after every pass. A stuck program raises by the operation timeout."""
         assert rope_pairing() == "interleaved", "this checkpoint's RoPE pairing is interleaved: HY4_ROPE_PAIRING=interleaved"
         assert append in ("nearest", "truncate")
         t0 = time.perf_counter()
         self.mesh, self.layers, self.traced = mesh_device, int(layers), bool(trace)
         self.supports_logits, self.check_every, self._opened = bool(keep_logits), int(check_every), False
+        self.slow_pass_s = float(slow_pass_s)
         self.full = [n for n in range(self.layers) if PP.is_full(n)]
         self.frames = -(-int(max_positions) // kv_frames.FRAME_TOKENS)
         assert 1 <= self.frames <= kv_frames.TABLE_FRAMES
@@ -301,6 +305,7 @@ class DecodeModel:
 
     def _step(self, tokens, positions, after=None):
         active = self._inputs(tokens, positions)
+        t0 = time.perf_counter()
         if after is not None or not self.traced or self.steps == 0 or is_mock():
             self._launch(after)  # (the first step compiles every program)
         elif self.trace_id is None:
@@ -323,7 +328,8 @@ class DecodeModel:
             bad = [r for r in range(ROWS) if active[r] and not 0 <= out[r] < self.vocab]
             if bad:
                 raise RuntimeError(f"DecodeModel: step {self.steps}: rows {bad} got ids outside the vocabulary: {[out[r] for r in bad]}")
-            if self.check_every and after is None and self.steps % self.check_every == 0:
+            slow = time.perf_counter() - t0 > self.slow_pass_s
+            if after is None and (slow or (self.check_every and self.steps % self.check_every == 0)):
                 status = self.status()
                 if status:
                     raise RuntimeError(f"DecodeModel: step {self.steps} left a status (a wait ran out; the pass's data are not valid): {str(status)[:600]}")

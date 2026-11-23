@@ -84,7 +84,7 @@ def golden_of(prompt=PROMPT):
     return g
 
 
-CHECK_EVERY = int(os.environ.get("HY4_DM_CHECK_EVERY", "1"))  # DecodeModel(check_every=): status() after every n-th step
+CHECK_EVERY = int(os.environ.get("HY4_DM_CHECK_EVERY", "64"))  # DecodeModel(check_every=): status() after every n-th step
 
 
 def build(mesh_device, trace=TRACE):
