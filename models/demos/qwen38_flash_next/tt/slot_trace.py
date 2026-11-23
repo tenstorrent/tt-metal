@@ -115,6 +115,10 @@ class SlotDecodeTrace:
         from models.demos.qwen38_flash_next.tt.model import DecodeStepOutputs
 
         model = self.model
+        # A replay runs no Python, so the plain step's settled-slot asserts cannot fire in it: settle here (eager, its
+        # programs compiled by prepare_gdn_scan, nothing when settled) in case a verify step left a pending sel
+        # (review2 finding 3: a caller mixing SlotVerifyTrace and this trace, or a speculative run that raised).
+        model.settle_gdn_slots()
         t0 = time.perf_counter()
         active = torch.as_tensor(active, dtype=torch.bool).reshape(model.rows, model.cols)
         assert not (active & ~model.slots.live).any(), "decode of a slot without a user"

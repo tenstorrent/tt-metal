@@ -31,6 +31,12 @@ class FakeModel:
         self.log = log
         self.fail_ahead = False  # the write-ahead (positions given) raises
         self.device_token_feedback = False  # the token inputs are a stub here (tests/test_device_token_feedback.py)
+        self.slots_pending = False  # a verify step left GDN prefix slots unsettled
+
+    def settle_gdn_slots(self):
+        if self.slots_pending:
+            self.log.append(("settle",))
+            self.slots_pending = False
 
     def _indexer(self):
         return None
@@ -238,3 +244,15 @@ def test_a_slot_released_and_reused_between_two_steps(traced):
     model.slots.position[0, 1] = predicted  # reused again, the new user prefilled to that position
     events = _step(trace, model, active)
     assert events[0][0] == "tokens", "a reused slot at the predicted position: the same inputs (key hit)"
+
+
+def test_a_pending_verify_selection_is_settled_before_the_replay(traced):
+    """review2 finding 3: a replay runs no Python, so the traced plain step settles the GDN prefix slots a verify step
+    left pending before it writes its inputs and replays (nothing when settled, as in the tests above)."""
+    trace, model, _ = traced
+    active = torch.ones(2, 2, dtype=torch.bool)
+    _step(trace, model, active)
+    model.slots_pending = True
+    step = _step(trace, model, active)
+    assert [e[0] for e in step] == ["settle", "tokens", "replay", "positions", "read"], step
+    assert [e[0] for e in _step(trace, model, active)] == ["tokens", "replay", "positions", "read"]

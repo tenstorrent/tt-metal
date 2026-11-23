@@ -337,3 +337,33 @@ def test_the_scan_switch_is_off_by_default():
 
     assert RunConfig().spec_gdn_scan is False
     assert RunConfig.from_env({"QWEN38_SPEC_GDN_SCAN": "1"}).spec_gdn_scan is True
+
+
+def test_restart_users_with_prefix_slots_zeroes_only_the_live_state(monkeypatch):
+    """review2 finding 1: once enable_prefix_slots has allocated the conv ahead rows (in state_buffers), a new user's
+    restart must still work and leave the ahead rows alone (settled: sel = 0 never reads them)."""
+    from models.demos.qwen38_flash_next.tt import gdn as gdn_module
+    from models.demos.qwen38_flash_next.tt.gdn import Qwen38GatedDeltaNet
+
+    def buf(name):
+        return SimpleNamespace(name=name, dtype="fp32")
+
+    m = object.__new__(Qwen38GatedDeltaNet)
+    m.n_users = 4
+    m._row_rec, m._row_carry, m._row_conv = buf("rec"), buf("carry"), [buf(f"conv{j}") for j in range(3)]
+    m._conv_ahead = buf("ahead")
+    m._row_ahead = None
+    m._selection = None
+    monkeypatch.setattr(Qwen38GatedDeltaNet, "slots_pending", property(lambda self: False))
+    m._row_values = lambda values, dtype: values
+    zeroed = []
+    stub = SimpleNamespace(
+        reshape=lambda t, shape: t,
+        multiply=lambda b, mask: b,
+        copy=lambda src, dst: zeroed.append(dst.name),
+        deallocate=lambda t: None,
+    )
+    monkeypatch.setattr(gdn_module, "ttnn", stub)
+    assert m._conv_ahead in m.state_buffers()
+    m.restart_users(torch.tensor([[True, False, False, False]]))
+    assert sorted(zeroed) == ["carry", "conv0", "conv1", "conv2", "rec"]

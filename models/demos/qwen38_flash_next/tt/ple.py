@@ -512,7 +512,9 @@ class Qwen38PLE:
         TILE fp32 (each user's start history) -> (injection [1, 1, n * U, C], ext [U, 1, L + n, C]: [history; the
         inputs], whose rows hold the history after every input, ple_slots.ple_write_slots). Every op before the conv
         is row-wise, and the conv makes each (input, user) window as _conv_users does, so each row is bitwise the
-        per-input forward(history_users=...) of its input."""
+        per-input forward(history_users=...) of its input: on the device as long as n * U rows fit in one tile row
+        (n * U <= 32, e.g. k <= 7 at U = 4), where the n-gram key / value linears run the same matmul program as over U
+        rows; past that the program (and its K accumulation order) may differ by a bf16 step (review2 finding 4)."""
         users = history_users.shape[0]
         gated, normed = self._pre_conv(hyper_input, ngram_embeddings, None)
         x = normed if normed.dtype == ttnn.float32 else ttnn.typecast(normed, ttnn.float32)

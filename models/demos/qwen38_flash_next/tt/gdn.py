@@ -766,7 +766,9 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
             id(self._row_carry): (B, 1, 1),
             **{id(w): (1, B, 1) for w in self._row_conv},
         }
-        for buf in self.state_buffers():
+        # The live state only, not state_buffers(): the conv ahead rows (prefix scan) need no zeroing, the model settles
+        # before a prefill (sel = 0 never reads them) and the next verify pass rewrites them (review2 finding 1).
+        for buf in (self._row_rec, *self._row_conv, self._row_carry):
             mask = ttnn.reshape(self._row_values(keep, buf.dtype), shapes[id(buf)])
             kept = ttnn.multiply(buf, mask)
             ttnn.copy(kept, buf)

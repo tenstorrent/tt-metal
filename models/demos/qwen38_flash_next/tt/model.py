@@ -529,14 +529,16 @@ class Qwen38FlashNextModel:
 
     def prepare_gdn_scan(self, k):
         """Prefix slots for verify steps of up to k drafts in every GDN with the scan switched on (tt/gdn_slots.py) and
-        every PLE layer's history with it (tt/ple_slots.py); nothing when it is off. Grows the slots only before any trace exists (the traces read them where they are);
-        runs the settle program once so it is compiled before any capture."""
+        every PLE layer's history with it (tt/ple_slots.py); nothing when it is off. Grows the slots only before any
+        trace exists (the traces read them where they are); runs the settle program once so it is compiled before any
+        capture."""
         mixers = [m for m in self._gdn_mixers() if m.prefix_scan and m.decode_fused]
-        ple_layers = [layer for layer in self._ple_layers() if layer.ple_prefix_scan]
+        # ple_prefix_scan exists only on one-user-per-chip layers (slot_users), which the slots check below implies.
+        ple_layers = [layer for layer in self._ple_layers() if getattr(layer, "ple_prefix_scan", False)]
         if not (mixers or ple_layers) or self.slots is None:
             return
         if self.gdn_selection is None:
-            conv_taps = self._gdn_mixers()[0].K  # the GDN conv kernel: every GDN layer's (the select's shape)
+            conv_taps = self.args.gdn_conv_kernel_size  # every GDN layer's conv kernel (the select's shape)
             self.gdn_selection = GdnSlotSelection(self.mesh, self.rows, self.cols, conv_taps)
         grows = self.gdn_selection.slots < k + 1
         if grows or any(m._row_ahead is None for m in mixers) or any(not layer.ple_scan_ready for layer in ple_layers):
@@ -578,6 +580,8 @@ class Qwen38FlashNextModel:
         if k not in self.mtp_chains:
             from models.demos.qwen38_flash_next.tt.mtp import MtpChain
 
+            # The chain saves the head's QSA block sum, which its attention allocates on first use (review2 finding 2).
+            self.mtp.layer.attention.reset_state()
             assert not self.traces_exist(), f"MTP chain tensors for k={k} after a trace was captured: prepare first"
             if self.mtp_chain_residual is None:
                 H4 = self.args.dim * self.args.hc_count
@@ -653,10 +657,6 @@ class Qwen38FlashNextModel:
         finally:
             inputs.free()
         return drafts
-
-    def _ple_layers(self):
-        """Every layer with a PLE (its history takes the prefix slots with the GDN scan, tt/ple_slots.py)."""
-        return [layer for layer in self.layers if layer.ple is not None and layer.slot_users is not None]
 
     def _settle_all(self, mixers):
         for m in mixers:
