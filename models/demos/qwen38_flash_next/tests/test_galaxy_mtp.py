@@ -134,3 +134,109 @@ def test_traced_mtp_matches_eager(mesh_device):
     gen.generate_speculative(prompts, NEW_TOKENS, 1, stop_at_eos=False, drafter="mtp")  # no new capture
     assert set(verify.traces) == widths
     gen.release_trace()
+
+
+CHAIN_K = 3  # drafts per step of the chained-draft tests (plan S5)
+CHAIN_AGREE = 2 / 3  # share of users whose device draft at a depth is the CPU chain's (random weights: near-ties)
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="hardware only")
+def test_chained_drafts_match_the_cpu_chain(mesh_device):
+    """Chained drafts on device (tt/mtp.py MtpChain, NOT run yet) against the CPU chain (tests/mtp_reference.
+    chained_draft_logits) on the same pairs: the device's own final residuals of the prompt (captured from the head's
+    prefill pass) and, after the first output token, the device's drafts as the transcript (depth d's input token is
+    draft d - 1 on both sides). Per depth 1..k the device draft is the CPU logits' argmax for most users. Then the
+    head's block sum is the one from before the chain (put back)."""
+    from models.demos.qwen38_flash_next.tests.mtp_reference import chained_draft_logits
+    from models.demos.qwen38_flash_next.tests.test_galaxy_speculative import _repeating_prompts
+    from models.demos.qwen38_flash_next.tt.generator import Qwen38FlashNextGenerator
+
+    k = CHAIN_K
+    model, hf_model, cfg = _model(mesh_device)
+    ref_head, sd = _mtp_state(cfg)
+    for param in ref_head.parameters():  # the device's bf16 weights, fp32 math
+        param.data = param.data.to(torch.bfloat16).float()
+    model.load_mtp(StateDictCheckpoint(sd))
+    model.prepare_mtp_chain(k)  # before the first draft: it writes the chain residual
+    residuals = {}  # slot -> {position: final residual [4H]} from the head's prefill passes
+    prefill_pass = model._mtp_prefill_pass
+
+    def capture(h, prompts, lengths, new, begin, n, *args):
+        chips = ttnn.get_device_tensors(h)
+        for s in prompts:
+            r, c = model.slots.chip(s)
+            rows = ttnn.to_torch(chips[r * model.cols]).float()[0, 0]  # [cols * n, 4H]: user c's in segment c
+            for t in range(max(0, min(n, int(lengths[r, c]) - begin))):
+                residuals.setdefault(s, {})[begin + t] = rows[c * n + t]
+        return prefill_pass(h, prompts, lengths, new, begin, n, *args)
+
+    model._mtp_prefill_pass = capture
+    gen = Qwen38FlashNextGenerator(model)
+    prompts = _repeating_prompts(min(cfg.vocab_size, 2000), torch.Generator().manual_seed(61))
+    first = gen.prefill_forward(prompts).argmax(dim=-1)
+    del model._mtp_prefill_pass
+    cell = [model.slots.chip(s) for s in gen.slots]
+    grid_first = torch.zeros(model.rows, model.cols, dtype=torch.long)
+    live = torch.zeros(model.rows, model.cols, dtype=torch.bool)
+    for i, rc in enumerate(cell):
+        grid_first[rc], live[rc] = first[i], True
+    acc = model.mtp.layer.attention.indexer._acc
+    first_drafts = model.mtp_first_draft(grid_first, live)
+    acc_before = ttnn.to_torch(ttnn.get_device_tensors(acc)[0]).float()
+    ones = torch.ones(model.rows, model.cols, dtype=torch.long)
+    drafts = model.mtp_chain_drafts(first_drafts, ones, live, ones * k, k, from_verify=False)
+    assert torch.equal(ttnn.to_torch(ttnn.get_device_tensors(acc)[0]).float(), acc_before), "block sum not put back"
+
+    embed = (
+        hf_model.model.language_model.embed_tokens.weight
+        if hasattr(hf_model.model, "language_model")
+        else hf_model.model.embed_tokens.weight
+    ).float()
+    lm_head = hf_model.lm_head.weight.float()
+    agree = torch.zeros(k)
+    for i, s in enumerate(gen.slots):
+        p = torch.as_tensor(prompts[i]).flatten()
+        L, d = p.numel(), drafts[cell[i]]
+        hidden4 = torch.stack([residuals[s][t] for t in range(L)])
+        hidden4 = torch.cat([hidden4, torch.zeros(k, hidden4.shape[-1])])  # past the start: cropped away
+        tokens = torch.cat([p, first[i : i + 1], d[: k - 1]])  # depth d's input: draft d - 1 (device's)
+        logits = chained_draft_logits(ref_head, hidden4[: tokens.numel() - 1], tokens, embed, lm_head, [L - 1], k)
+        cpu = logits[0].argmax(dim=-1)
+        print(f"user {i}: device drafts {d.tolist()}, CPU chain {cpu.tolist()}")
+        agree += (cpu == d).float()
+    share = agree / len(gen.slots)
+    print(f"CHAIN k={k}: agreement per depth {share.tolist()}")
+    assert bool((share >= CHAIN_AGREE).all()), f"device chain differs from the CPU chain: {share.tolist()}"
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="hardware only")
+def test_chained_mtp_generation_traced_matches_eager_and_greedy(mesh_device):
+    """generate_speculative with k = CHAIN_K chained MTP drafts (NOT run yet): eager equals greedy generate() for most
+    users in fewer steps; traced (a chain trace per QSA width, replayed per depth) equals eager bit for bit."""
+    from models.demos.qwen38_flash_next.tests.test_galaxy_speculative import NEW_TOKENS, _repeating_prompts
+    from models.demos.qwen38_flash_next.tt.generator import Qwen38FlashNextGenerator
+
+    k = CHAIN_K
+    model, _, cfg = _model(mesh_device)
+    _, sd = _mtp_state(cfg)
+    model.load_mtp(StateDictCheckpoint(sd))
+    gen = Qwen38FlashNextGenerator(model)
+    prompts = _repeating_prompts(min(cfg.vocab_size, 2000), torch.Generator().manual_seed(67))
+    plain = gen.generate(prompts, NEW_TOKENS, stop_at_eos=False)
+    eager = gen.generate_speculative(prompts, NEW_TOKENS, k, stop_at_eos=False, drafter="mtp")
+    same = (eager.tokens == plain.tokens).all(dim=1)
+    print(f"plain {plain.decode_steps} steps, chained MTP k={k} {eager.decode_steps}, identical {same.tolist()}")
+    print(f"chained MTP stats {gen.last_spec_stats}")
+    assert bool(same.float().mean() >= 2 / 3), "chained MTP tokens differ from greedy for most users"
+    assert eager.decode_steps <= plain.decode_steps
+    gen.trace, gen.spec_tokens = True, k
+    traced = gen.generate_speculative(prompts, NEW_TOKENS, k, stop_at_eos=False, drafter="mtp")
+    assert torch.equal(traced.tokens, eager.tokens), "traced chained MTP tokens differ from eager"
+    assert traced.decode_steps == eager.decode_steps
+    gen.release_trace()

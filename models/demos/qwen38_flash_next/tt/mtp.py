@@ -15,6 +15,15 @@ layer structure, mtp.layers.0.*), the MTP hyper-connection mixer and the model's
 Position t of an MTP pair is the position of h, so the head runs on the main model's passes: its decoder layer takes the
 same pass (SlotPass for a prefill chunk or a decode step, spec_verify.VerifyPass for a verify step) as the main layers,
 with the pass's token ids shifted by one. Its attention state rolls back with the main model's (rollback name "mtp").
+
+Chained drafts (plan S5, MtpChain): draft 1 comes from the head on the verify pass (or the first draft after a
+prefill); draft d = 2..k from a one-row decode pass of the head alone at position (draft 1's) + d - 1 on its own output
+residual of draft d - 1 (the decoder layer's output, before the MTP mixer) and the embedding of draft d - 1's token, as
+tests/mtp_reference.chained_draft_logits. Each depth is the same program (one trace per QSA width, reused at every
+depth): its input residual comes through one exact one-hot select over [the head's rows of the verify pass; the last
+depth's residual] (row a of the verify pass at depth 2, the previous depth's residual after). The chain writes the
+head's KV rows and closes its QSA blocks at positions the next verify pass writes again, in order, before any query
+reads them (as rejected inputs); the head's running block sum is put back after the chain.
 """
 
 import torch
@@ -115,20 +124,132 @@ class Qwen38MtpHead:
         ttnn.deallocate(e4)
         return x
 
-    def forward(self, h, tokens, slots, ids=None):
+    def forward(self, h, tokens, slots, ids=None, residual_out=None):
         """The MTP hidden state [1, 1, N, H] (the lm_head input) of the pass `slots` (the main layers' SlotPass or
-        VerifyPass, whose positions are h's): fuse, the MTP decoder layer, the MTP mixer."""
+        VerifyPass, whose positions are h's): fuse, the MTP decoder layer, the MTP mixer. residual_out: a [1, 1, N, 4H]
+        tensor that takes the decoder layer's output (the hidden input of a chained draft, MtpChain), in place."""
         x = self.fuse(h, tokens, ids)
         out = self.layer.forward(x, mode=slots.mode, slots=slots)
         ttnn.deallocate(x)
         mixed = self.mixer.mix(out)
+        if residual_out is not None:
+            ttnn.copy(out, residual_out)
         ttnn.deallocate(out)
         return mixed
 
-    def logits(self, h, tokens, slots, ids=None):
+    def logits(self, h, tokens, slots, ids=None, residual_out=None):
         """forward, then the model's lm_head -> device logits (vocab sharded over each row's columns): row t's are
         the drafts of token t + 2."""
-        mixed = self.forward(h, tokens, slots, ids)
+        mixed = self.forward(h, tokens, slots, ids, residual_out)
         logits = self.model.lm_head_logits(mixed)
         ttnn.deallocate(mixed)
         return logits
+
+
+# ------------------------------------------------------------------------------------- chained drafts (S5)
+def chain_depths(k):
+    """The draft depths a chain runs after draft 1: 2 .. k."""
+    return range(2, k + 1)
+
+
+def chain_activity(active, limits, k):
+    """active bool [rows, cols] (the users that got draft 1), limits int [rows, cols] (the most drafts each may take
+    in its next step) -> bool [k - 1, rows, cols]: entry d - 2 is whether the user runs depth d (a user past its limit
+    does not: its KV row is skipped and its block sum held, DecodeKeep)."""
+    active = torch.as_tensor(active, dtype=torch.bool)
+    limits = torch.as_tensor(limits, dtype=torch.long)
+    return torch.stack([active & (limits >= d) for d in chain_depths(k)]) if k > 1 else torch.zeros(0, *active.shape)
+
+
+def chain_source_rows(kept, cols, k, from_verify):
+    """The source row of each user's input residual at a depth (MtpChain.select): row (kept - 1) * cols + c of the
+    head's verify-pass rows (depth 2 after a verify step: the residual of the pair after the user's last kept input),
+    else row (k + 1) * cols + c, the chain's residual (the previous depth's, or the first draft's after a prefill).
+    kept int [rows, cols] (1 .. k + 1) -> int64 [rows, cols]."""
+    kept = torch.as_tensor(kept, dtype=torch.long)
+    users = torch.arange(cols)[None, :]
+    if from_verify:
+        assert bool(((kept >= 1) & (kept <= k + 1)).all()), f"kept {kept.tolist()} outside 1 .. {k + 1}"
+        return (kept - 1) * cols + users
+    return torch.full_like(kept, (k + 1) * cols) + users
+
+
+def chain_select_host(source, cols, k):
+    """source int [rows, cols] (chain_source_rows) -> one-hot [rows, cols, 1, 1, cols, (k + 2) * cols] (chip (r, c):
+    mesh row r's): row c picks source row source[r, c] of [verify rows; chain residual]."""
+    rows = source.shape[0]
+    select = torch.zeros(rows, cols, (k + 2) * cols)
+    select[torch.arange(rows)[:, None], torch.arange(cols)[None, :], source] = 1.0
+    return select[:, None, None, None].expand(rows, cols, 1, 1, cols, (k + 2) * cols).contiguous()
+
+
+def run_chain(first, active, limits, k, depth_step):
+    """The host loop of a chain: first int [rows, cols] (draft 1 of every user), active, limits as chain_activity,
+    depth_step(depth, tokens, takes) -> the depth's drafts int [rows, cols] (tokens: the previous depth's drafts, the
+    pass's input tokens; takes: chain_activity's entry; the device pass at depth d runs at the users' position + d - 2,
+    MtpChain) -> drafts int64 [rows, cols, k]: depth d in d - 1, repeated from the last depth a user ran past its
+    limit (never taken: SpeculativeBatch.verify_inputs cuts each user's drafts at its limit)."""
+    first = torch.as_tensor(first, dtype=torch.long)
+    drafts = first[..., None].repeat(1, 1, k)
+    takes = chain_activity(active, limits, k)
+    for d in chain_depths(k):
+        if not takes[d - 2].any():
+            break
+        tokens = drafts[..., d - 2]
+        out = torch.as_tensor(depth_step(d, tokens, takes[d - 2]), dtype=torch.long)
+        drafts[..., d - 1] = torch.where(takes[d - 2], out, tokens)
+        drafts[..., d:] = drafts[..., d - 1 : d]
+    return drafts
+
+
+class MtpChain:
+    """The device tensors of chained drafts for verify steps of k drafts (Qwen38FlashNextModel.prepare_mtp_chain):
+    rows [1, 1, (k + 1) * cols, 4H] (the head's decoder-layer output of the verify pass, written by mtp_verify_device),
+    the model's chain residual [1, 1, cols, 4H] (shared by every k: the first draft and each depth write it), the
+    one-hot select [1, 1, cols, (k + 2) * cols] bf16 (host-written per depth, chain_select_host), and a copy of the
+    head's running block sum (put back after the chain)."""
+
+    def __init__(self, model, k, residual):
+        from models.demos.qwen38_flash_next.tt.slots import SlotDecodeInputs
+
+        self.model, self.k, self.residual = model, k, residual
+        H4 = model.args.dim * model.args.hc_count
+        self.rows = ttnn.from_torch(
+            torch.zeros(1, 1, (k + 1) * model.cols, H4),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=model.mesh,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(model.mesh),
+        )
+        acc = model.mtp.layer.attention.indexer._acc
+        self.saved_block_sum = ttnn.clone(acc)
+        self._inputs = SlotDecodeInputs()  # the select: one fixed tensor, a chain trace reads it where it was captured
+        self.write_select(torch.zeros(model.rows, model.cols, dtype=torch.long) + (k + 1) * model.cols)
+
+    @property
+    def select(self):
+        return self._inputs.tensors["select"]
+
+    def write_select(self, source):
+        """source int [rows, cols] (chain_source_rows) -> the select tensor, one host-to-device write."""
+        from models.demos.qwen38_flash_next.tt.slots import chip_blocks
+
+        model = self.model
+        host = ttnn.from_torch(
+            chip_blocks(chain_select_host(torch.as_tensor(source), model.cols, self.k)),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            mesh_mapper=ttnn.ShardTensor2dMesh(model.mesh, mesh_shape=(model.rows, model.cols), dims=(0, 1)),
+        )
+        self._inputs.write(model.mesh, "select", host)
+
+    def save_block_sum(self):
+        ttnn.copy(self.model.mtp.layer.attention.indexer._acc, self.saved_block_sum)
+
+    def restore_block_sum(self):
+        ttnn.copy(self.saved_block_sum, self.model.mtp.layer.attention.indexer._acc)
+
+    def free(self):
+        for t in (self.rows, self.saved_block_sum):
+            ttnn.deallocate(t)
+        self._inputs.free()

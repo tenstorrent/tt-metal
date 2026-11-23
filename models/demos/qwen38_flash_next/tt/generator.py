@@ -265,14 +265,14 @@ class Qwen38FlashNextGenerator:
         OnePassVerifier; traced with self.trace: tt/spec_trace.py, which needs spec_tokens = k before the warm-up);
         False: the reference verify step (k + 1 plain decode steps and a rollback, eager), exactly generate()'s
         tokens. drafter: "lookup" (prompt lookup, tt/speculative.py) or "mtp" (the model's MTP head, load_mtp before the
-        warm-up: k = 1, one-pass; its draft for the next step comes out of each verify step). -> Generation (decode_steps:
-        verify steps)."""
+        warm-up, one-pass: its first draft for the next step comes out of each verify step, drafts 2..k from the head's
+        chain, tt/mtp.py MtpChain). -> Generation (decode_steps: verify steps)."""
         assert max_new_tokens >= 1, f"max_new_tokens={max_new_tokens}"
         assert drafter in ("lookup", "mtp"), f"drafter {drafter!r}"
         mtp = drafter == "mtp"
         if mtp:
             assert self.model.mtp is not None, "drafter='mtp' needs the MTP head (model.load_mtp)"
-            assert k == 1 and one_pass, "MTP drafts: k = 1, one-pass verify steps (traced or eager)"
+            assert one_pass, "MTP drafts: one-pass verify steps (traced or eager)"
         if self.trace:
             assert one_pass, "the reference verify step runs eager only"
             assert k in self._spec_ks(), f"traced verify steps of k={k}: put {k} in spec_tokens before the warm-up"
@@ -289,19 +289,34 @@ class Qwen38FlashNextGenerator:
         batch = SpeculativeBatch(n, k)
         batch.start([p.tolist() for p in prompts], first.tolist())
         cell = [divmod(s, model.cols) for s in self.slots]
-        if mtp:  # the first drafts: the MTP head's pair (last prompt residual, first output token)
-            batch.drafters = [GivenDrafter() for _ in range(n)]
-            grid_first = torch.zeros(model.rows, model.cols, dtype=torch.long)
-            grid_live = torch.zeros(model.rows, model.cols, dtype=torch.bool)
-            for i, rc in enumerate(cell):
-                grid_first[rc], grid_live[rc] = first[i], not done[i]
-            first_drafts = model.mtp_first_draft(grid_first, grid_live)
-            for i, rc in enumerate(cell):
-                batch.drafters[i].next = [int(first_drafts[rc])]
         if self.trace:
             verifier = self._verify_traces[k]  # the warm-up (in prefill_forward) captured it
-        else:
+        else:  # before the first MTP draft: it prepares the chain the draft writes its residual into
             verifier = (OnePassVerifier if one_pass else ReferenceVerifier)(model, k)
+
+        def grid(values, dtype=torch.long):
+            """Per user values [n] -> [rows, cols] at the users' slots (zeros elsewhere)."""
+            at_slots = torch.zeros(model.rows, model.cols, dtype=dtype)
+            for i, rc in enumerate(cell):
+                at_slots[rc] = values[i]
+            return at_slots
+
+        def set_mtp_drafts(firsts, kept, active, from_verify):
+            """Each active user's next drafts: draft 1 = firsts (grid), 2..k chained (verifier.chain_drafts), at most
+            its tokens left - 1 (as verify_inputs' limits)."""
+            limits = torch.tensor([max_new_tokens - len(row) - 1 for row in out])
+            drafts = firsts[..., None]
+            if k > 1:
+                drafts = verifier.chain_drafts(firsts, grid(kept), grid(active, torch.bool), grid(limits), from_verify)
+            for i, rc in enumerate(cell):
+                if active[i]:
+                    batch.drafters[i].next = drafts[rc].tolist()
+
+        if mtp:  # the first drafts: the MTP head's pair (last prompt residual, first output token)
+            batch.drafters = [GivenDrafter() for _ in range(n)]
+            live = torch.tensor([not d for d in done])
+            first_drafts = model.mtp_first_draft(grid(first), grid(live, torch.bool))
+            set_mtp_drafts(first_drafts, torch.ones(n, dtype=torch.long), live, from_verify=False)
         steps = 0
         # Per user: verify steps it took and drafts it accepted (last_spec_stats); the batch steps until its slowest
         # user is done, so steps alone give the slowest user's rate, not the mean acceptance.
@@ -327,10 +342,6 @@ class Qwen38FlashNextGenerator:
             verifier.commit(kept)
             active_steps += active.long()
             accepted += torch.where(active, result.accepted, 0)
-            if mtp:  # each user's next draft: the head's draft after its last kept input
-                for i, rc in enumerate(cell):
-                    if active[i]:
-                        batch.drafters[i].next = [int(verifier.drafts[rc][int(result.kept[i]) - 1])]
             steps += 1
             for i, emitted in enumerate(result.emitted):
                 for t in emitted:
@@ -338,6 +349,9 @@ class Qwen38FlashNextGenerator:
                         break
                     out[i].append(t)
                     done[i] = (stop_at_eos and t in eos) or len(out[i]) == max_new_tokens
+            if mtp:  # each user's next drafts: the head's draft after its last kept input, then its chain
+                firsts = verifier.drafts.gather(-1, (kept - 1).clamp(min=0)[..., None])[..., 0]
+                set_mtp_drafts(firsts, result.kept, active & ~torch.tensor(done), from_verify=True)
         decode_s = time.perf_counter() - t0
         model.settle_gdn_slots()  # the GDN prefix scan's states back into the live slot, for whatever runs next
         rate = accepted.float() / (k * active_steps.clamp(min=1)).float()

@@ -240,6 +240,8 @@ class _Verifier:
     # Whether the step's GDN layers run the prefix scan when it is switched on (one pass), so commit() writes each
     # user's slot instead of rolling the recurrent state back (tt/gdn_slots.py).
     uses_gdn_slots = False
+    # Whether the step's MTP drafts chain to depth k (tt/mtp.py MtpChain; with the head loaded and k >= 2).
+    uses_mtp_chain = False
 
     def __init__(self, model, k):
         assert model.slots is not None, "speculative decoding runs on the one-user-per-chip layout"
@@ -249,6 +251,7 @@ class _Verifier:
         self._pending = None
         if self.uses_gdn_slots:
             model.prepare_gdn_scan(k)
+        self.chain = model.prepare_mtp_chain(k) if self.uses_mtp_chain else None
 
     def verify(self, tokens, active):
         """tokens int [rows, cols, k + 1]: each slot's inputs (its last emitted token, then its drafts); active bool
@@ -300,6 +303,12 @@ class OnePassVerifier(_Verifier):
 
     drafts = None
     uses_gdn_slots = True
+    uses_mtp_chain = True
+
+    def chain_drafts(self, first, kept, active, limits, from_verify=True):
+        """After commit (or after mtp_first_draft, from_verify=False): drafts 1..k of every user, draft 1 = first,
+        drafts 2..k chained on the MTP head (Qwen38FlashNextModel.mtp_chain_drafts) -> int64 [rows, cols, k]."""
+        return self.model.mtp_chain_drafts(first, kept, active, limits, self.k, from_verify)
 
     def _run(self, tokens, active):
         picks, vpass, contexts, self.drafts = self.model.verify_slots(tokens, active)

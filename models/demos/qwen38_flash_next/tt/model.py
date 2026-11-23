@@ -393,6 +393,8 @@ class Qwen38FlashNextModel:
 
         self.mtp = None  # the MTP head (load_mtp): drafts for speculative decoding
         self._mtp_last_h = {}  # slot -> its last prompt residual [4H] (host), for mtp_first_draft
+        self.mtp_chains = {}  # k -> tt/mtp.py MtpChain: chained drafts 2..k (prepare_mtp_chain)
+        self.mtp_chain_residual = None  # [1, 1, cols, 4H]: the chain's input residual, shared by every k
 
         # lm_head [1, 1, H, vocab/cols] per chip.
         self.vocab = g["output.weight"].shape[0]
@@ -560,6 +562,91 @@ class Qwen38FlashNextModel:
         nothing when every user's state is there already."""
         if self.gdn_selection is not None and self.gdn_selection.pending:
             self._settle_all([m for m in self._gdn_mixers() if m.scan_ready])
+
+    # ------------------------------------------------- chained MTP drafts (plan S5, tt/mtp.py MtpChain)
+    def prepare_mtp_chain(self, k):
+        """The chain tensors for verify steps of k drafts (drafts 2..k chained on the MTP head); None without the head
+        or for k = 1. Allocated before any trace (the traces read them where they are)."""
+        if self.mtp is None or k < 2 or self.slots is None:
+            return None
+        if k not in self.mtp_chains:
+            from models.demos.qwen38_flash_next.tt.mtp import MtpChain
+
+            assert not self.traces_exist(), f"MTP chain tensors for k={k} after a trace was captured: prepare first"
+            if self.mtp_chain_residual is None:
+                H4 = self.args.dim * self.args.hc_count
+                self.mtp_chain_residual = ttnn.from_torch(
+                    torch.zeros(1, 1, self.cols, H4),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=self.mesh,
+                    mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+                )
+            self.mtp_chains[k] = MtpChain(self, k, self.mtp_chain_residual)
+        return self.mtp_chains[k]
+
+    def mtp_chain_device(self, inputs, chain):
+        """Device ops only (a chain trace captures them): one depth of a draft chain on the MTP head alone, a decode
+        pass of its inputs (decode_position_inputs / decode_token_inputs: the users that run the depth, at their
+        position + depth - 2, the previous depth's drafts as tokens): the input residual picked by chain.select from
+        [chain.rows; chain.residual] (an exact one-hot matmul), the head, its greedy candidates (idx, val); the head's
+        decoder-layer output goes into chain.residual for the next depth."""
+        owned = []
+        try:
+            step = self._decode_pass(inputs, owned)
+            source = ttnn.concat([chain.rows, chain.residual], dim=2)
+            h = ttnn.matmul(chain.select, source, compute_kernel_config=COMPUTE_EXACT)
+            ttnn.deallocate(source)
+            shape_only = torch.zeros(self.rows, self.cols, dtype=torch.long)  # embed_tokens takes the ids from device
+            logits = self.mtp.logits(h, shape_only, step, ids=step.ids_device, residual_out=chain.residual)
+            ttnn.deallocate(h)
+            idx, val, rm = self._greedy_device(logits)
+            ttnn.deallocate(logits)
+            ttnn.deallocate(rm)
+        finally:
+            for t in owned:
+                ttnn.deallocate(t)
+        return idx, val
+
+    def mtp_chain_drafts(self, first, kept, active, limits, k, from_verify=True, depth_runner=None):
+        """Drafts 1..k of every user (tt/mtp.py run_chain): first int [rows, cols] (draft 1: the head's draft after the
+        user's last kept input, or mtp_first_draft's), kept int [rows, cols] (the inputs each user kept in the verify
+        step that made draft 1; any with from_verify=False: after mtp_first_draft), active bool [rows, cols], limits
+        int [rows, cols] (the most drafts each user's next step may take). depth_runner(chain, tokens, takes,
+        positions) -> drafts [rows, cols] runs one depth (default: eager, _chain_depth_eager; a SlotVerifyTrace's
+        replays a chain trace). The head's running block sum is put back afterwards. -> int64 [rows, cols, k]."""
+        from models.demos.qwen38_flash_next.tt.mtp import chain_source_rows, run_chain
+
+        chain = self.mtp_chains[k]
+        runner = depth_runner or self._chain_depth_eager
+        active = torch.as_tensor(active, dtype=torch.bool)
+        kept = torch.where(active, torch.as_tensor(kept, dtype=torch.long), 1)  # any valid row for the others
+        base = self.slots.position.clone()  # depth 2's position: right after draft 1's
+        chain.write_select(chain_source_rows(kept, self.cols, k, from_verify))
+
+        def depth_step(d, tokens, takes):
+            if d == 3 and from_verify:  # from depth 3 on, every user's input is the previous depth's residual
+                chain.write_select(chain_source_rows(kept, self.cols, k, from_verify=False))
+            return runner(chain, tokens, takes, torch.where(takes, base + d - 2, base))
+
+        chain.save_block_sum()
+        try:
+            return run_chain(first, active, limits, k, depth_step)
+        finally:
+            chain.restore_block_sum()
+
+    def _chain_depth_eager(self, chain, tokens, takes, positions):
+        inputs = SlotDecodeInputs()
+        try:
+            self.decode_position_inputs(takes, inputs=inputs, positions=positions)
+            self.decode_token_inputs(tokens, takes, inputs, ngram=self._zero_ngram())
+            idx, val = self.mtp_chain_device(inputs, chain)
+            drafts = self._greedy_host(idx, val)
+            ttnn.deallocate(idx)
+            ttnn.deallocate(val)
+        finally:
+            inputs.free()
+        return drafts
 
     def _settle_all(self, mixers):
         for m in mixers:
@@ -1613,7 +1700,8 @@ class Qwen38FlashNextModel:
             self.decode_position_inputs(active, inputs=inputs, positions=positions)
             self.decode_token_inputs(tokens, active, inputs, ngram=self._zero_ngram())
             step = self._decode_pass(inputs, owned)
-            logits = self.mtp.logits(h, tokens, step, ids=step.ids_device)
+            # The chain residual takes the head's output: a chain after the first draft starts there (mtp_chain_drafts).
+            logits = self.mtp.logits(h, tokens, step, ids=step.ids_device, residual_out=self.mtp_chain_residual)
             idx, val, rm = self._greedy_device(logits)
             drafts = self._greedy_host(idx, val)
             for t in (logits, idx, val, rm):
@@ -3022,7 +3110,9 @@ class Qwen38FlashNextModel:
         _token_ids) -> its greedy candidates (idx, val), read as verify_picks reads the main ones: draft j follows
         pick j."""
         shape_only = torch.zeros(self.rows, h.shape[-2], dtype=torch.long)  # embed_tokens takes the ids from device
-        logits = self.mtp.logits(h, shape_only, vpass, ids=ids)
+        chain = self.mtp_chains.get(vpass.n_tokens - 1)  # chained drafts start from these rows (mtp_chain_drafts)
+        residual_out = None if chain is None else chain.rows
+        logits = self.mtp.logits(h, shape_only, vpass, ids=ids, residual_out=residual_out)
         idx, val, rm = self._greedy_device(logits)
         ttnn.deallocate(logits)
         ttnn.deallocate(rm)
