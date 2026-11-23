@@ -74,7 +74,13 @@ from models.demos.qwen38_flash_next.tt.model import (
 from models.demos.qwen38_flash_next.tt.model_config import Qwen38FlashNextModelArgs
 from models.demos.qwen38_flash_next.tt.qsa_indexer import IndexerConfig
 from models.demos.qwen38_flash_next.tt.slot_trace import TRACE_REGION_SIZE, SlotDecodeTrace
-from models.demos.qwen38_flash_next.tt.slots import DecodeKeep, per_chip, per_chip_local, per_chip_positions
+from models.demos.qwen38_flash_next.tt.slots import (
+    DecodeKeep,
+    SlotDecodeInputs,
+    per_chip,
+    per_chip_local,
+    per_chip_positions,
+)
 from models.demos.qwen38_flash_next.tt.sparse_moe import SPARSE_MIN_TOKENS_PER_ROW, SparseRoutedExperts
 from models.demos.qwen38_flash_next.tt.weight_mapping import StateDictCheckpoint
 
@@ -1064,9 +1070,7 @@ def test_ten64_slot_prefill_cache_replay(mesh_device, monkeypatch):
 @pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
 def test_ten64_cached_prefill_decode_parity(mesh_device, monkeypatch):
     """Compare eager prefill, cached capture, cache hits and traced decode."""
-    print("TEN64 TEST BEGIN model initialization", flush=True)
     model, _, cfg = _model(mesh_device)
-    print("TEN64 TEST END model initialization", flush=True)
     generator = torch.Generator().manual_seed(6401)
 
     prompt = torch.randint(0, cfg.vocab_size, (128,), generator=generator)
@@ -1091,15 +1095,11 @@ def test_ten64_cached_prefill_decode_parity(mesh_device, monkeypatch):
 
         trace = None
         try:
-            print(f"TEN64 TEST PREFILL BEGIN cache={cache_enabled} traced={traced}", flush=True)
             logits = model.prefill_slots({slot: prompt})[slot]
-            print(f"TEN64 TEST PREFILL END cache={cache_enabled} traced={traced}", flush=True)
             outputs = [logits.detach().cpu().clone()]
 
             if traced:
-                print("TEN64 TEST TRACE BEGIN", flush=True)
                 trace = SlotDecodeTrace(model)
-                print("TEN64 TEST TRACE END", flush=True)
 
             tokens = torch.zeros(model.rows, model.cols, dtype=torch.long)
 
@@ -1111,8 +1111,12 @@ def test_ten64_cached_prefill_decode_parity(mesh_device, monkeypatch):
                 else:
                     decoded = model.decode_slots(tokens, active)
 
-                print(f"TEN64 TEST DECODE END step={step} traced={traced}", flush=True)
-                outputs.append(decoded[slot].detach().cpu().clone())
+                assert tuple(decoded.shape) == (
+                    model.rows,
+                    model.cols,
+                    cfg.vocab_size,
+                ), f"Unexpected decode shape: {tuple(decoded.shape)}"
+                outputs.append(decoded[r, c].detach().cpu().clone())
 
                 assert int(model.slots.position[r, c]) == 129 + step
 
@@ -1127,13 +1131,10 @@ def test_ten64_cached_prefill_decode_parity(mesh_device, monkeypatch):
                 model.slots.free(slot)
 
     try:
-        print("TEN64 TEST BEGIN eager", flush=True)
         eager = run(False, False)
-        print("TEN64 TEST END eager", flush=True)
 
         # Compile every decode width before TEN-64 captures prefill traces.
         # Once a prefill trace exists, ensure_warm must reject new programs.
-        print("TEN64 TEST BEGIN decode program warmup", flush=True)
         warm_keys = {("decode", w) for w in model.decode_widths()}
         idle = torch.zeros(model.rows, model.cols, dtype=torch.bool)
         tokens = torch.zeros(model.rows, model.cols, dtype=torch.long)
@@ -1147,23 +1148,19 @@ def test_ten64_cached_prefill_decode_parity(mesh_device, monkeypatch):
                 ttnn.deallocate(tensor)
             inputs.free()
         model._mark_warm(warm_keys)
-        print("TEN64 TEST END decode program warmup", flush=True)
 
         # Startup capture must happen before any decode trace.
         # Serving is allowed to replay, but never capture on a miss.
         model.slot_prefill_cache_enabled = True
         monkeypatch.setenv("QWEN38_SLOT_PREFILL_CACHE", "1")
 
-        print("TEN64 TEST BEGIN decode program warmup", flush=True)
         decode_warm = SlotDecodeTrace(model)
         try:
             decode_warm.warm_up_programs()
         finally:
             model.decode_trace = None
 
-        print("TEN64 TEST BEGIN startup warmup", flush=True)
         model.warm_up_prefill()
-        print("TEN64 TEST END startup warmup", flush=True)
 
         cache = model._slot_prefill_trace_cache
         assert cache is not None
@@ -1171,9 +1168,7 @@ def test_ten64_cached_prefill_decode_parity(mesh_device, monkeypatch):
         assert all(entry.ready for entry in cache.entries.values())
 
         # This call must replay the startup-captured prefill trace.
-        print("TEN64 TEST BEGIN capture replay", flush=True)
         cached_capture = run(True, False)
-        print("TEN64 TEST END capture replay", flush=True)
 
         assert cache.entry is not None
         assert cache.entry.ready
@@ -1181,15 +1176,11 @@ def test_ten64_cached_prefill_decode_parity(mesh_device, monkeypatch):
         original_trace_id = cache.entry.controller.trace.trace_id
         assert original_trace_id is not None
 
-        print("TEN64 TEST BEGIN traced", flush=True)
         cached_traced = run(True, True)
-        print("TEN64 TEST END traced", flush=True)
 
         assert cache.entry.controller.trace.trace_id == original_trace_id, "Prefill trace changed after traced decode"
 
-        print("TEN64 TEST BEGIN hit", flush=True)
         cached_hit = run(True, False)
-        print("TEN64 TEST END hit", flush=True)
 
         assert cache.entry.controller.trace.trace_id == original_trace_id, "Prefill trace was recaptured"
 
@@ -1199,7 +1190,6 @@ def test_ten64_cached_prefill_decode_parity(mesh_device, monkeypatch):
             ("cache-hit", cached_hit),
         ):
             assert len(outputs) == len(eager)
-
             for step, (expected, actual) in enumerate(zip(eager, outputs)):
                 torch.testing.assert_close(
                     actual,
@@ -1208,10 +1198,7 @@ def test_ten64_cached_prefill_decode_parity(mesh_device, monkeypatch):
                     atol=1e-2,
                     msg=lambda message: (f"TEN-64 {name} step {step}: {message}"),
                 )
-                print(
-                    f"TEN-64 {name} step={step} PASS",
-                    flush=True,
-                )
+
     finally:
         if getattr(model, "decode_trace", None) is not None:
             model.decode_trace.release()
