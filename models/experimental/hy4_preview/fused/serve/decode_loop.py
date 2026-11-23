@@ -46,6 +46,9 @@ class DecodeModel(Protocol):
         """One pass for all rows. len == rows; None = idle row. Returns the greedy next-token id per row
         (anything on an idle row)."""
 
+    # Optional: ``close()``. When the model has one, the loop calls it on the device-owner thread after the last
+    # pass (a stop, or a failed pass), so that the process itself gives the device back.
+
 
 class PromptTooLong(ValueError):
     pass
@@ -128,6 +131,7 @@ class DecodeLoop:
         self.model: Optional[DecodeModel] = None
         self.rows = self.max_positions = None
         self.error: Optional[str] = None  # why the thread ended, when it did by itself
+        self.closed = False  # model.close() has returned
         self.ready = threading.Event()  # the model is built (or building it failed: ``error``)
         self._cv = threading.Condition()
         self._waiting: deque = deque()
@@ -148,12 +152,25 @@ class DecodeLoop:
         self._thread.start()
         return self
 
-    def stop(self, timeout: float = 30.0) -> None:
+    def stop(self, timeout: Optional[float] = None) -> bool:
+        """Ask the device thread to end and wait for it: it finishes the pass it is in (or the factory, when the
+        model is still being built), ends the requests, closes the model (``model.close()`` when it has one) and
+        returns. ``timeout`` None waits as long as that takes: a process must not exit while the thread is inside
+        the device. Returns True when the thread has ended."""
         with self._cv:
             self._running = False
             self._cv.notify_all()
-        if self._thread is not None:
-            self._thread.join(timeout)
+        if self._thread is None:
+            return True
+        t0 = time.perf_counter()
+        while self._thread.is_alive():
+            left = None if timeout is None else timeout - (time.perf_counter() - t0)
+            if left is not None and left <= 0:
+                return False
+            self._thread.join(30.0 if left is None else min(30.0, left))
+            if self._thread.is_alive():
+                log.warning("decode loop: waiting for the device thread to end (%.0f s)", time.perf_counter() - t0)
+        return True
 
     def check(self, n_prompt: int, max_new: int) -> None:
         """Raise PromptTooLong for a request the rows cannot hold. Needs the model (``ready``)."""
@@ -277,12 +294,24 @@ class DecodeLoop:
         self.ready.set()
         try:
             self._serve()
+            self._abandon("error: the server stopped")
         except BaseException as e:  # the model failed in a pass: no further pass is tried
             self.error = f"{type(e).__name__}: {e}"
             log.error("decode loop: the device thread ends: %s\n%s", self.error, traceback.format_exc())
             self._abandon(f"error: {self.error}")
-            return
-        self._abandon("error: the server stopped")
+        finally:
+            self._close()
+
+    def _close(self) -> None:
+        """The model is closed by the thread that built it, once, whatever ended the loop."""
+        close = getattr(self.model, "close", None)
+        if callable(close):
+            try:
+                close()
+                self.closed = True
+                log.info("decode loop: the model is closed")
+            except BaseException as e:
+                log.error("decode loop: model.close() failed: %s: %s\n%s", type(e).__name__, e, traceback.format_exc())
 
     def _abandon(self, reason: str) -> None:
         """End every request in flight or waiting (the thread is about to end)."""

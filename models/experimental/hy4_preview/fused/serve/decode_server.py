@@ -452,14 +452,46 @@ class DecodeServer:
             self.aio = asyncio.get_running_loop()
             self.loop_.start()
 
-        async def on_stop(app):
-            self.loop_.stop()
+        async def on_shutdown(app):
+            # Before the HTTP server waits for its connections: the device thread ends the pass it is in, ends the
+            # requests (their handlers return) and closes the model. Waited for without a limit, off the event loop.
+            log.info("shutting down: waiting for the device thread to finish its pass and close the model")
+            await asyncio.get_running_loop().run_in_executor(None, self.loop_.stop)
+            log.info("the device thread has ended (model closed: %s)", self.loop_.closed)
+
+        async def on_cleanup(app):
             if self.out:
                 (self.out / "stats_final.json").write_text(json.dumps(self.stats(), indent=1))
 
         app.on_startup.append(on_start)
-        app.on_cleanup.append(on_stop)
+        app.on_shutdown.append(on_shutdown)
+        app.on_cleanup.append(on_cleanup)
         return app
+
+    def install_signal_handlers(self, app: web.Application) -> None:
+        """SIGTERM / SIGINT: the first one starts the shutdown above; later ones are logged and change nothing, so
+        that an impatient second signal cannot end the process while the device thread is inside the device.
+        (aiohttp's own handlers raise on every signal, also in the middle of the cleanup.)"""
+        import signal
+
+        from aiohttp.web_runner import GracefulExit
+
+        state = {"stopping": False}
+
+        def handle(name):
+            if state["stopping"]:
+                log.warning("%s again: already shutting down, waiting for the device thread; not exiting early", name)
+                return
+            state["stopping"] = True
+            log.info("%s: shutting down", name)
+            raise GracefulExit()
+
+        async def on_start(app):
+            aio = asyncio.get_running_loop()
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                aio.add_signal_handler(sig, handle, sig.name)
+
+        app.on_startup.append(on_start)
 
 
 def parse_value(text: str):
@@ -500,9 +532,13 @@ def main(argv=None) -> None:
     log.info(
         "hy4 decode-only server on %s:%d, model %s %s, greedy decoding", args.host, args.port, factory.spec, kwargs
     )
-    web.run_app(
-        server.app(), host=args.host, port=args.port, print=None, handle_signals=True, handler_cancellation=True
-    )
+    app = server.app()
+    server.install_signal_handlers(app)
+    try:
+        web.run_app(app, host=args.host, port=args.port, print=None, handle_signals=False, handler_cancellation=True)
+    finally:
+        server.loop_.stop()  # whatever ended the HTTP side: never leave while the device thread is alive
+        log.info("exit: device thread ended, model closed: %s", server.loop_.closed)
 
 
 if __name__ == "__main__":

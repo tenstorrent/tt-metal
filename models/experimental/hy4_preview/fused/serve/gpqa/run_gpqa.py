@@ -250,8 +250,8 @@ def summarize(records: dict, n_questions: int, epochs: int, config: dict, pass_m
     passes = sum(p + c - 1 for p, c in zip(prompt, completion)) if len(prompt) == len(completion) else None
 
     def dist(v):
-        return None if not v else {"mean": round(sum(v) / len(v), 1), "p50": percentile(v, 0.5), "p90": percentile(v, 0.9),
-                                   "max": max(v), "sum": sum(v)}  # fmt: skip
+        return None if not v else {"min": min(v), "mean": round(sum(v) / len(v), 1), "p50": percentile(v, 0.5),
+                                   "p90": percentile(v, 0.9), "max": max(v), "sum": sum(v)}  # fmt: skip
 
     summary = {
         "accuracy": accuracy, "stderr": stderr, "questions": n, "of_questions": n_questions, "epochs": epochs,

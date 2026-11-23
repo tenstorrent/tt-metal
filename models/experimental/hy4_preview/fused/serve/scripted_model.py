@@ -40,7 +40,13 @@ class ScriptedModel:
         pass_s: float = 0.0,
         on_step: Optional[Callable[[int], None]] = None,
         record: bool = False,
+        close_marker: Optional[str] = None,
+        close_s: float = 0.0,
+        load_s: float = 0.0,
     ):
+        if load_s:  # a model that takes a while to build (a device model loads for minutes)
+            time.sleep(float(load_s))
+        self.close_marker, self.close_s, self.closed = close_marker, float(close_s), 0
         self.rows, self.max_positions = int(rows), int(max_positions)
         self.next_token = next_token or hash_token
         self.pass_s = float(pass_s)
@@ -81,6 +87,19 @@ class ScriptedModel:
         if self.pass_s:
             time.sleep(self.pass_s)
         return out
+
+    def close(self) -> None:
+        """What a device model does when the server ends: here, a line in ``close_marker`` saying who closed it."""
+        import os
+        import threading
+
+        assert self.closed == 0, "closed twice"
+        if self.close_s:
+            time.sleep(self.close_s)
+        self.closed += 1
+        if self.close_marker:
+            with open(self.close_marker, "a") as f:
+                f.write(f"closed pid={os.getpid()} thread={threading.current_thread().name} passes={self.passes}\n")
 
     def expected(self, prompt: Sequence[int], max_new: int, stop_ids: Sequence[int] = ()) -> tuple:
         """(tokens a request with this prompt must be handed, finish reason): the row's own function, alone."""
