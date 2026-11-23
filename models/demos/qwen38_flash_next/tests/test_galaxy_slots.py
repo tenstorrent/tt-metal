@@ -74,7 +74,13 @@ from models.demos.qwen38_flash_next.tt.model import (
 from models.demos.qwen38_flash_next.tt.model_config import Qwen38FlashNextModelArgs
 from models.demos.qwen38_flash_next.tt.qsa_indexer import IndexerConfig
 from models.demos.qwen38_flash_next.tt.slot_trace import TRACE_REGION_SIZE, SlotDecodeTrace
-from models.demos.qwen38_flash_next.tt.slots import DecodeKeep, per_chip, per_chip_local, per_chip_positions
+from models.demos.qwen38_flash_next.tt.slots import (
+    DecodeKeep,
+    SlotDecodeInputs,
+    per_chip,
+    per_chip_local,
+    per_chip_positions,
+)
 from models.demos.qwen38_flash_next.tt.sparse_moe import SPARSE_MIN_TOKENS_PER_ROW, SparseRoutedExperts
 from models.demos.qwen38_flash_next.tt.weight_mapping import StateDictCheckpoint
 
@@ -91,8 +97,9 @@ def _check(actual, expected, what):
     assert p >= PCC, f"{what}: PCC {p:.6f} < {PCC}"
 
 
-def _model(mesh_device, prefill_chunk=PREFILL_CHUNK, max_seq_len=MAX_SEQ_LEN):
-    """The bounded random-weight stack, one user per chip, and its HF reference -> (model, hf_model, cfg)."""
+def _model(mesh_device, prefill_chunk=PREFILL_CHUNK, max_seq_len=MAX_SEQ_LEN, multicore_router=None):
+    """The bounded random-weight stack, one user per chip, and its HF reference -> (model, hf_model, cfg).
+    multicore_router: the MoE router of every layer (None: the run configuration's)."""
     os.environ.setdefault("HF_MODEL", "Qwen/Qwen3.8-Flash-Next")
     args = Qwen38FlashNextModelArgs(mesh_device, max_batch_size=1, max_seq_len=max_seq_len)
     args.moe_num_experts = N_EXPERTS
@@ -107,6 +114,7 @@ def _model(mesh_device, prefill_chunk=PREFILL_CHUNK, max_seq_len=MAX_SEQ_LEN):
         indexer_cfg=replace(IndexerConfig.from_args(args), budget=BUDGET),
         prefill_chunk=prefill_chunk,
         slot_users=True,
+        multicore_router=multicore_router,
     )
     return model, hf_model, cfg
 
@@ -1001,3 +1009,200 @@ def test_packed_decode_inputs_unpack_exactly(mesh_device, monkeypatch):
         for t in owned:
             ttnn.deallocate(t)
         inputs.free()
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
+def test_ten64_slot_prefill_cache_replay(mesh_device, monkeypatch):
+    """Verify startup trace capture and cache-hit replay for 128-token prefill."""
+    monkeypatch.setenv("QWEN38_SLOT_PREFILL_CACHE", "1")
+    monkeypatch.delenv("QWEN38_SLOT_PREFILL_CAPTURE_PROBE", raising=False)
+
+    model, hf_model, cfg = _model(mesh_device)
+    model.slot_prefill_cache_enabled = True
+    generator = torch.Generator().manual_seed(64)
+
+    try:
+        print("TEN64 TEST BEGIN startup warmup", flush=True)
+        model.warm_up_prefill()
+        print("TEN64 TEST END startup warmup", flush=True)
+
+        cache = model._slot_prefill_trace_cache
+        assert cache is not None
+        assert len(cache.entries) == 1
+
+        entry = cache.entry
+        assert entry is not None
+        assert entry.ready
+
+        trace_id = entry.controller.trace.trace_id
+        assert trace_id is not None
+        print(f"TEN64 CACHE CAPTURE trace_id={trace_id}", flush=True)
+
+        for request in range(3):
+            tokens = torch.randint(0, cfg.vocab_size, (128,), generator=generator)
+            expected = ref.run_causal_lm(hf_model, tokens[None])[0, -1]
+
+            print(f"TEN64 CACHE REPLAY BEGIN request={request}", flush=True)
+            actual = model.prefill_slots({2: tokens})[2]
+            print(f"TEN64 CACHE REPLAY END request={request}", flush=True)
+
+            assert len(cache.entries) == 1
+            assert cache.entry is entry
+            assert entry.ready
+            assert entry.controller.trace.trace_id == trace_id
+
+            print(
+                f"TEN64 CACHE HIT request={request} trace_id={trace_id}",
+                flush=True,
+            )
+
+            _check(actual, expected, f"TEN64 cache request {request}")
+            model.slots.free(2)
+
+    finally:
+        model.release_slot_prefill_trace_cache()
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
+def test_ten64_cached_prefill_decode_parity(mesh_device, monkeypatch):
+    """Compare eager prefill, cached capture, cache hits and traced decode."""
+    model, _, cfg = _model(mesh_device)
+    generator = torch.Generator().manual_seed(6401)
+
+    prompt = torch.randint(0, cfg.vocab_size, (128,), generator=generator)
+    decode_ids = torch.randint(0, cfg.vocab_size, (8,), generator=generator).tolist()
+
+    slot = 2
+    r, c = model.slots.chip(slot)
+
+    active = torch.zeros(model.rows, model.cols, dtype=torch.bool)
+    active[r, c] = True
+
+    def run(cache_enabled, traced):
+        model.slot_prefill_cache_enabled = cache_enabled
+        monkeypatch.setenv(
+            "QWEN38_SLOT_PREFILL_CACHE",
+            "1" if cache_enabled else "0",
+        )
+        monkeypatch.delenv(
+            "QWEN38_SLOT_PREFILL_CAPTURE_PROBE",
+            raising=False,
+        )
+
+        trace = None
+        try:
+            logits = model.prefill_slots({slot: prompt})[slot]
+            outputs = [logits.detach().cpu().clone()]
+
+            if traced:
+                trace = SlotDecodeTrace(model)
+
+            tokens = torch.zeros(model.rows, model.cols, dtype=torch.long)
+
+            for step, token in enumerate(decode_ids):
+                tokens[r, c] = token
+
+                if traced:
+                    decoded = trace.decode(tokens, active)
+                else:
+                    decoded = model.decode_slots(tokens, active)
+
+                assert tuple(decoded.shape) == (
+                    model.rows,
+                    model.cols,
+                    cfg.vocab_size,
+                ), f"Unexpected decode shape: {tuple(decoded.shape)}"
+                outputs.append(decoded[r, c].detach().cpu().clone())
+
+                assert int(model.slots.position[r, c]) == 129 + step
+
+            return outputs
+
+        finally:
+            if trace is not None:
+                trace.release()
+                model.decode_trace = None
+
+            if bool(model.slots.live[r, c]):
+                model.slots.free(slot)
+
+    try:
+        eager = run(False, False)
+
+        # Compile every decode width before TEN-64 captures prefill traces.
+        # Once a prefill trace exists, ensure_warm must reject new programs.
+        warm_keys = {("decode", w) for w in model.decode_widths()}
+        idle = torch.zeros(model.rows, model.cols, dtype=torch.bool)
+        tokens = torch.zeros(model.rows, model.cols, dtype=torch.long)
+        for width in model.decode_widths():
+            inputs = SlotDecodeInputs()
+            model.decode_inputs(tokens, idle, inputs=inputs, width=width)
+            warm = model.decode_slots_device(inputs)
+            model.warm_sampling_candidates(warm[0], warm[3])
+            ttnn.synchronize_device(model.mesh)
+            for tensor in warm:
+                ttnn.deallocate(tensor)
+            inputs.free()
+        model._mark_warm(warm_keys)
+
+        # Startup capture must happen before any decode trace.
+        # Serving is allowed to replay, but never capture on a miss.
+        model.slot_prefill_cache_enabled = True
+        monkeypatch.setenv("QWEN38_SLOT_PREFILL_CACHE", "1")
+
+        decode_warm = SlotDecodeTrace(model)
+        try:
+            decode_warm.warm_up_programs()
+        finally:
+            model.decode_trace = None
+
+        model.warm_up_prefill()
+
+        cache = model._slot_prefill_trace_cache
+        assert cache is not None
+        assert cache.entries
+        assert all(entry.ready for entry in cache.entries.values())
+
+        # This call must replay the startup-captured prefill trace.
+        cached_capture = run(True, False)
+
+        assert cache.entry is not None
+        assert cache.entry.ready
+
+        original_trace_id = cache.entry.controller.trace.trace_id
+        assert original_trace_id is not None
+
+        cached_traced = run(True, True)
+
+        assert cache.entry.controller.trace.trace_id == original_trace_id, "Prefill trace changed after traced decode"
+
+        cached_hit = run(True, False)
+
+        assert cache.entry.controller.trace.trace_id == original_trace_id, "Prefill trace was recaptured"
+
+        for name, outputs in (
+            ("capture", cached_capture),
+            ("traced", cached_traced),
+            ("cache-hit", cached_hit),
+        ):
+            assert len(outputs) == len(eager)
+            for step, (expected, actual) in enumerate(zip(eager, outputs)):
+                torch.testing.assert_close(
+                    actual,
+                    expected,
+                    rtol=1e-2,
+                    atol=1e-2,
+                    msg=lambda message: (f"TEN-64 {name} step {step}: {message}"),
+                )
+
+    finally:
+        if getattr(model, "decode_trace", None) is not None:
+            model.decode_trace.release()
+            model.decode_trace = None
+        model.release_slot_prefill_trace_cache()

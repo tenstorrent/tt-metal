@@ -184,6 +184,7 @@ def test_failed_warm_pass_runs_again_on_retry(expect_error):
     m.decode_trace = None
     m._trace_sets = lambda: Qwen38FlashNextModel._trace_sets(m)
     m._traces_exist = lambda: Qwen38FlashNextModel._traces_exist(m)
+    m._has_slot_prefill_trace = lambda: False
     m._warm_shapes = set()
     m.layers = []
     m.ensure_warm = lambda keys: Qwen38FlashNextModel.ensure_warm(m, keys)
@@ -412,6 +413,7 @@ def _candidates_model(monkeypatch):
     m.ensure_warm = lambda keys: Qwen38FlashNextModel.ensure_warm(m, keys)
     m._trace_sets = lambda: Qwen38FlashNextModel._trace_sets(m)
     m._traces_exist = lambda: Qwen38FlashNextModel._traces_exist(m)
+    m._has_slot_prefill_trace = lambda: False
     m._mark_warm = lambda keys: Qwen38FlashNextModel._mark_warm(m, keys)
     m._program_count = lambda: 0
     m._check_no_new_programs = lambda programs, what: None

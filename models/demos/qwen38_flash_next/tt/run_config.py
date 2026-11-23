@@ -10,12 +10,16 @@ module is the only Flash-Next code that reads these environment variables (tests
 |-------------------------------|--------------------------------------------|---------|
 | QWEN38_GDN_DECODE_FUSED       | fused gdn_decode kernel for the GDN decode | 1       |
 | QWEN38_SPARSE_PREFILL         | sparse MoE experts in prefill              | 1       |
-| QWEN38_MULTICORE_ROUTER       | multicore TopK MoE router                  | 0       |
-| QWEN38_FUSED_SHARED_EXPERT    | shared expert gate/up/scale as one linear  | 0       |
+| QWEN38_MULTICORE_ROUTER       | multicore TopK MoE router                  | 1       |
+| QWEN38_FUSED_SHARED_EXPERT    | shared expert gate/up/scale as one linear  | 1       |
 | QWEN38_FUSED_HC               | fused hyper-connection programs in decode  | 0       |
 | QWEN38_MOE_DECODE_L1          | decode MoE routed-path intermediates in L1 | 1       |
 | QWEN38_MOE_DECODE_GLUE        | decode MoE: split view, k-sum as a matmul  | 1       |
+| QWEN38_FUSED_PROJ             | fused attention / GDN input projections    | 1       |
+| QWEN38_NGRAM_PRELOAD          | n-gram table into the page cache at start  | 1       |
+| QWEN38_NGRAM_PRELOAD_WAIT_S   | most seconds startup waits for the preload | 300     |
 | QWEN38_ASYNC_TP_REDUCE        | async TP all-reduce in decode (row layout) | 0       |
+| QWEN38_DECODE_MATMUL_1D       | 1D program configs, decode projections     | 1       |
 | QWEN38_ROW_SPLIT              | row-split prefill at concurrency 1 (vLLM)  | 1       |
 | QWEN38_SPLIT_MIN_TOKENS       | shortest prompt that takes the row split   | 2048    |
 | QWEN38_SPARSE_FABRIC2D        | fabric-2D dispatch / combine (sparse MoE)  | 1       |
@@ -59,8 +63,22 @@ FUSED_HC_ENV = "QWEN38_FUSED_HC"
 # ops (the expert split of the activations as a view, the routing-weighted sum over k as one matmul).
 MOE_DECODE_L1_ENV = "QWEN38_MOE_DECODE_L1"
 MOE_DECODE_GLUE_ENV = "QWEN38_MOE_DECODE_GLUE"
+# One input-projection matmul per layer: the GDN's [qkv | z | a | b] and the one-user-per-chip attention's
+# [q | k | v | gate] weights, interleaved in DRAM (Galaxy sets no DRAM-sharded weights, which used to turn both off).
+FUSED_PROJ_ENV = "QWEN38_FUSED_PROJ"
+# Read the PLE n-gram table (~95 GiB, memory-mapped) into the page cache in the background at startup: a decode step
+# looks up ~500 random rows, and a row not in memory costs a disk read (Qwen38NGramEmbedding.preload).
+NGRAM_PRELOAD_ENV = "QWEN38_NGRAM_PRELOAD"
+# The end of startup (the traced decode warm-up of the generator / vLLM wrapper, the bench before its timed runs) waits
+# at most this long for the preload to finish (Qwen38FlashNextModel.wait_for_ngram_preload); 0: no wait. A preload still
+# running then only warns: lookups of rows not read yet go to the disk.
+NGRAM_PRELOAD_WAIT_ENV = "QWEN38_NGRAM_PRELOAD_WAIT_S"
 ASYNC_TP_REDUCE_ENV = "QWEN38_ASYNC_TP_REDUCE"
+# The decode projections the Galaxy sweep validated (GDN separate qkvz / out, slot attention k / v / out) with the 1D
+# configs of tt/decode_matmul.py instead of the TTNN default ones.
+DECODE_MATMUL_1D_ENV = "QWEN38_DECODE_MATMUL_1D"
 ROW_SPLIT_ENV = "QWEN38_ROW_SPLIT"
+SLOT_PREFILL_CACHE_ENV = "QWEN38_SLOT_PREFILL_CACHE"
 SPLIT_MIN_TOKENS_ENV = "QWEN38_SPLIT_MIN_TOKENS"
 TRACE_REGION_SIZE_ENV = "QWEN38_TRACE_REGION_SIZE"
 HF_OVERRIDES_ENV = "QWEN38_HF_OVERRIDES"
@@ -88,8 +106,13 @@ SWITCH_ENVS = (
     FUSED_HC_ENV,
     MOE_DECODE_L1_ENV,
     MOE_DECODE_GLUE_ENV,
+    FUSED_PROJ_ENV,
+    NGRAM_PRELOAD_ENV,
+    NGRAM_PRELOAD_WAIT_ENV,
     ASYNC_TP_REDUCE_ENV,
+    DECODE_MATMUL_1D_ENV,
     ROW_SPLIT_ENV,
+    SLOT_PREFILL_CACHE_ENV,
     SPLIT_MIN_TOKENS_ENV,
     TRACE_REGION_SIZE_ENV,
     HF_OVERRIDES_ENV,
@@ -116,6 +139,14 @@ HF_OVERRIDES_NONE = "none"
 DEFAULT_TRACE_REGION_SIZE = 700 << 20
 
 DEFAULT_PREFIX_SNAPSHOTS = 4
+
+# On by default: a decode step whose n-gram rows are not in the page cache reads them from disk (cold lookup median
+# 110 ms per step, p90 467 ms, vs 7 ms warm), far above the decode step budget. The preload starts when the model is
+# built, so the weight load and the warm-up (~20 min for the server) overlap it, and the wait at the end is normally
+# short. 300 s: a bound, not an estimate (95.4 GiB read in 300 s = 325 MiB/s, well below a local NVMe array); a wait
+# that long means a slow disk or page-cache pressure, which the warning reports with the progress.
+# TODO: replace the bound's basis with the measured preload time (tests/benchmark_ngram_preload.py on the Galaxy host).
+DEFAULT_NGRAM_PRELOAD_WAIT_S = 300
 
 
 def _environ(environ):
@@ -192,14 +223,19 @@ class RunConfig:
     # The routed experts of a prefill pass run sparsely (tt/sparse_moe.py) from SPARSE_MIN_TOKENS_PER_ROW tokens per
     # row, in both layouts; shorter passes and decode stay dense.
     sparse_prefill: bool = True
-    multicore_router: bool = False
-    fused_shared_expert: bool = False
+    multicore_router: bool = True
+    fused_shared_expert: bool = True
     fused_hc: bool = False
     moe_decode_l1: bool = True
     moe_decode_glue: bool = True
+    fused_projections: bool = True
+    ngram_preload: bool = True
+    ngram_preload_wait_s: int = DEFAULT_NGRAM_PRELOAD_WAIT_S
     async_tp_reduce: bool = False
+    decode_matmul_1d: bool = True
     # The vLLM wrapper's row-split prefill: one request alone, longer than split_min_tokens, on all 8 mesh rows.
     row_split: bool = True
+    slot_prefill_cache: bool = False
     split_min_tokens: int = 2048  # PREFILL_CHUNK_TOKENS (tt/model.py)
     # The sparse prefill MoE's dispatch / combine through the fabric-2D ops (see SPARSE_FABRIC2D_ENV).
     # On: on the Galaxy with the full 48-layer model (ISL 8192, batch 32, traced) and through vLLM serving (concurrency
@@ -219,13 +255,18 @@ class RunConfig:
         return cls(
             gdn_decode_fused=gdn_decode_fused,
             sparse_prefill=env_flag(SPARSE_PREFILL_ENV, default=True, environ=environ),
-            multicore_router=env_flag(MULTICORE_ROUTER_ENV, environ=environ),
-            fused_shared_expert=env_flag(FUSED_SHARED_EXPERT_ENV, environ=environ),
+            multicore_router=env_flag(MULTICORE_ROUTER_ENV, default=True, environ=environ),
+            fused_shared_expert=env_flag(FUSED_SHARED_EXPERT_ENV, default=True, environ=environ),
             fused_hc=env_flag(FUSED_HC_ENV, environ=environ),
             moe_decode_l1=env_flag(MOE_DECODE_L1_ENV, default=True, environ=environ),
             moe_decode_glue=env_flag(MOE_DECODE_GLUE_ENV, default=True, environ=environ),
+            fused_projections=env_flag(FUSED_PROJ_ENV, default=True, environ=environ),
+            ngram_preload=env_flag(NGRAM_PRELOAD_ENV, default=True, environ=environ),
+            ngram_preload_wait_s=int(_environ(environ).get(NGRAM_PRELOAD_WAIT_ENV) or cls.ngram_preload_wait_s),
             async_tp_reduce=env_flag(ASYNC_TP_REDUCE_ENV, environ=environ),
+            decode_matmul_1d=env_flag(DECODE_MATMUL_1D_ENV, default=True, environ=environ),
             row_split=env_flag(ROW_SPLIT_ENV, default=True, environ=environ),
+            slot_prefill_cache=env_flag(SLOT_PREFILL_CACHE_ENV, environ=environ),
             split_min_tokens=int(_environ(environ).get(SPLIT_MIN_TOKENS_ENV) or cls.split_min_tokens),
             sparse_fabric2d=env_flag(SPARSE_FABRIC2D_ENV, default=True, environ=environ),
         )
@@ -233,8 +274,13 @@ class RunConfig:
     def apply_to_args(self, args):
         """The decoder layer reads the GDN, MoE and hyper-connection switches from the ModelArgs (args.gdn_decode_fused
         into Qwen38GatedDeltaNet(decode_fused=...), the moe_* fields into MoEConfig.from_args, args.hc_fused into
-        HyperConnection(fused=...))."""
+        HyperConnection(fused=...), decode_matmul_1d into the decode projections' configs); the weight loaders and
+        layers read args.fused_input_proj."""
         args.gdn_decode_fused = self.gdn_decode_fused
+        args.fused_input_proj = self.fused_projections
+        args.decode_matmul_1d = self.decode_matmul_1d
+        args.ngram_preload = self.ngram_preload
+        args.ngram_preload_wait_s = self.ngram_preload_wait_s
         args.moe_sparse_prefill = self.sparse_prefill
         args.moe_multicore_router = self.multicore_router
         args.moe_fused_shared_expert = self.fused_shared_expert
@@ -319,10 +365,12 @@ def _state_dtype(gdn):
 def active_config(model, traced, sample_on_device=False):
     """What the built model runs, read from its layers (so a test that changes a layer shows here too).
     traced: the decode replays captured traces. sample_on_device: tokens are selected on the device."""
+    from models.demos.qwen38_flash_next.tt import decode_matmul
     from models.demos.qwen38_flash_next.tt.slot_trace import TRACE_REGION_SIZE, trace_region_bytes
 
     layers = model.layers
     gdn = [layer.attention for layer in layers if layer.is_linear]
+    attn = [layer.attention for layer in layers if not layer.is_linear]
     moe = [layer.moe.cfg for layer in layers]
     ple = [layer.ple for layer in layers if layer.ple is not None]
     kv = [getattr(layer.attention, "kv_dtype", None) for layer in layers if not layer.is_linear]
@@ -335,13 +383,27 @@ def active_config(model, traced, sample_on_device=False):
         "sparse_prefill": _on_off(_same(c.sparse_prefill for c in moe)),
         "sparse_fabric2d": _on_off(_same(c.sparse_fabric2d for c in moe)),
         "multicore_router": _on_off(_same(c.multicore_router for c in moe)),
+        # The expert selection the built MoE layers run (moe.ROUTER_*), whatever the switch says.
+        "router": _same(getattr(layer.moe, "router_path", "unknown") for layer in layers) or "n/a",
         "fused_shared_expert": _on_off(_same(c.fused_shared_expert for c in moe)),
         "fused_hc": _on_off(_same(hc.fused for layer in layers for hc in (layer.attn_hc, layer.mlp_hc))),
         "moe_decode_l1": _on_off(_same(c.decode_l1 for c in moe)),
         "moe_decode_glue": _on_off(_same(c.decode_glue for c in moe)),
+        # One input-projection matmul per GDN ([qkv | z | a | b]) and attention ([q | k | v | gate]) layer.
+        "fused_projections": _on_off(
+            _same(
+                [bool(getattr(g, "_fuse_ab", False)) for g in gdn]
+                + [bool(getattr(a, "_fused_qkv", False)) for a in attn]
+            )
+        ),
+        # Whether a preload was started (its progress: model.ngram_preload, wait_for_ngram_preload), not whether it
+        # is done: the line stays the same while it runs.
+        "ngram_preload": _on_off(getattr(model, "ngram_preload", None) is not None),
         # n/a with one user per chip: the async all-reduce needs one decode token per row (check_async_tp_reduce).
         "async_tp_reduce": "n/a" if model.slots is not None else _on_off(model.async_tp_reducer.enabled),
         "gdn_decode_fused": _on_off(_same(bool(g.decode_fused) for g in gdn)),
+        # Read from the args the layers run with (the configs and the switch live there, tt/decode_matmul.py).
+        "decode_matmul_1d": _on_off(decode_matmul.active_configs(args) is not None),
         "gdn_state": _same(_state_dtype(g) for g in gdn) or "n/a",
         "tiled_ple": _on_off(_same(bool(p.use_tiled_conv) for p in ple)),
         "kv_cache": _same(str(d).split(".")[-1].lower() for d in kv if d is not None) or "n/a",

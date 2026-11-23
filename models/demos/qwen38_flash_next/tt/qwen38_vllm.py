@@ -436,8 +436,14 @@ class Qwen38FlashNextForCausalLM:
 
     def warmup_model_decode(self, *args, enable_trace=False, **kwargs):
         """With enable_trace, capture the decode trace of every QSA width (SlotDecodeTrace.capture_all), after
-        warmup_model_prefill."""
+        warmup_model_prefill. The first call (traced or not) also waits for the n-gram table preload
+        (Qwen38FlashNextModel.wait_for_ngram_preload)."""
         self._can_sample_on_device = bool(kwargs.get("can_sample_on_device", False))
+        if not getattr(self, "_waited_for_ngram_preload", False):
+            # The end of startup (vllm-tt-plugin's first decode warmup, traced or not): the n-gram table should be in
+            # the page cache before the first decode step is served (bounded by QWEN38_NGRAM_PRELOAD_WAIT_S).
+            self.model.wait_for_ngram_preload()
+            self._waited_for_ngram_preload = True
         if not enable_trace:
             # vllm-tt-plugin warms the decode untraced first, then traced (trace_mode "all"); a server that never
             # traces logs its line at the first decode step (_note_decode_mode).

@@ -46,6 +46,11 @@ class RecordingModel:
         self.starts, self.saves = [], []  # per prefill_slots call: its start and save_at
         self.warm_ups = 0
         self.split_unsupported = None  # Qwen38FlashNextModel.row_split_unsupported
+        self.preload_waits = 0  # wait_for_ngram_preload calls
+
+    def wait_for_ngram_preload(self, timeout_s=None):
+        self.preload_waits += 1
+        return "off"
 
     def row_split_unsupported(self):
         return self.split_unsupported
@@ -251,6 +256,16 @@ def test_traced_warmup_captures_the_decode_trace(traced):
         trace.model is traced.model and trace.warm_ups == 2
     )  # one trace object; SlotDecodeTrace.warm_up skips a captured width
     assert not traced.model.decodes
+
+
+def test_the_first_decode_warmup_waits_for_the_ngram_preload(traced):
+    """Startup ends with the n-gram table in the page cache: the first decode warmup (vllm-tt-plugin runs the untraced
+    one first) waits for the preload, once; a decode warmup before any other does too when it is the traced one."""
+    traced.warmup_model_decode(enable_trace=False)
+    assert traced.model.preload_waits == 1
+    traced.warmup_model_decode(enable_trace=True)
+    traced.warmup_model_decode(enable_trace=True)
+    assert traced.model.preload_waits == 1
 
 
 def test_active_configuration_is_logged_at_warmup_and_on_a_mode_change(traced, logged_configs):

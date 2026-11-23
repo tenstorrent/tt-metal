@@ -1,0 +1,192 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""QWEN38_NGRAM_PRELOAD: the memory-mapped n-gram table read into the page cache at startup (NgramTable.preload ->
+NgramPreload: posix_fadvise WILLNEED on each shard's byte range of its safetensors file, then one read through it),
+its completion signal, the model's bounded wait for it, and the cold / warm lookup benchmark. Host only."""
+
+import json
+import os
+import struct
+import threading
+import time
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+
+from models.demos.qwen38_flash_next.tests import benchmark_ngram_preload as bench
+from models.demos.qwen38_flash_next.tt import run_config as rc
+from models.demos.qwen38_flash_next.tt.model import Qwen38FlashNextModel
+from models.demos.qwen38_flash_next.tt.ngram_embedding import NGramConfig, Qwen38NGramEmbedding, _hash_constants
+from models.demos.qwen38_flash_next.tt.run_config import RunConfig
+from models.demos.qwen38_flash_next.tt.weight_mapping import NgramPreload, NgramTable
+
+ROWS, DIM = 37, 160
+
+
+def _shard_file(path, key, values):
+    """A one-tensor BF16 safetensors file (raw uint16 values) -> (data start, data bytes)."""
+    data = values.astype(np.uint16).tobytes()
+    header = json.dumps({key: {"dtype": "BF16", "shape": list(values.shape), "data_offsets": [0, len(data)]}}).encode()
+    with open(path, "wb") as f:
+        f.write(struct.pack("<Q", len(header)))
+        f.write(header)
+        f.write(data)
+    return 8 + len(header), len(data)
+
+
+def _table(tmp_path, shards=2):
+    """An NgramTable over `shards` one-tensor files -> (table, {path: (data start, data bytes)}, [values per shard])."""
+    g = np.random.default_rng(0)
+    paths, ranges, values = [], {}, []
+    for i in range(shards):
+        v = g.integers(0, 1 << 15, size=(ROWS, DIM), dtype=np.uint16)
+        path = str(tmp_path / f"shard{i}.safetensors")
+        key = f"ngram_embedding.shard_{i}.weight"
+        ranges[path] = _shard_file(path, key, v)
+        paths.append((path, key))
+        values.append(v)
+    return NgramTable(paths), ranges, values
+
+
+def test_preload_advises_and_reads_every_shard_and_keeps_the_rows(tmp_path, monkeypatch):
+    table, ranges, values = _table(tmp_path)
+    assert table.byte_ranges() == tuple((p, off, n) for p, (off, n) in ranges.items())
+
+    calls = []
+    real_open = os.open
+    names = {}
+
+    def fake_open(path, flags):
+        fd = real_open(path, flags)
+        names[fd] = path
+        return fd
+
+    monkeypatch.setattr(os, "open", fake_open)
+    monkeypatch.setattr(os, "posix_fadvise", lambda fd, off, n, advice: calls.append((names[fd], off, n, advice)))
+    preload = table.preload(background=False)  # done on return
+    assert sorted(calls) == sorted((p, off, n, os.POSIX_FADV_WILLNEED) for p, (off, n) in ranges.items())
+    total = sum(n for _, n in ranges.values())
+    assert preload.started and preload.done and preload.state() == "ready" and preload.wait(0)
+    assert preload.bytes_read == preload.total_bytes == total and preload.seconds >= 0
+
+    ids = torch.tensor([0, ROWS - 1, ROWS, 2 * ROWS - 1])  # first / last row of each shard
+    got = table[ids].view(torch.uint16).numpy()
+    want = np.stack([values[0][0], values[0][-1], values[1][0], values[1][-1]])
+    assert np.array_equal(got, want)
+
+
+def test_a_background_preload_signals_completion(tmp_path, monkeypatch):
+    """started is not done: wait() returns False while the reads run (and on a timeout), True once they finished."""
+    table, ranges, _ = _table(tmp_path)
+    release = threading.Event()
+    real_preadv = os.preadv
+
+    def held_preadv(fd, buffers, offset):
+        release.wait(10)
+        return real_preadv(fd, buffers, offset)
+
+    monkeypatch.setattr(os, "preadv", held_preadv)
+    preload = table.preload()  # the default: a daemon thread
+    assert preload.started and not preload.done and preload.state() == "loading"
+    assert not preload.wait(0.05) and preload.bytes_read == 0 and preload.seconds is None
+    release.set()
+    assert preload.wait(10) and preload.state() == "ready"
+    assert preload._thread.daemon and preload.bytes_read == sum(n for _, n in ranges.values())
+    assert "GiB read in" in preload.describe()
+
+
+def test_a_preload_reads_in_chunks(tmp_path):
+    """Ranges longer than the read size take several reads; every byte is counted once."""
+    table, ranges, _ = _table(tmp_path)
+    odd_read_size = 4096 + 2  # not a divisor of a shard's bytes: the last read of each range is a short one
+    preload = NgramPreload(table.byte_ranges(), read_bytes=odd_read_size).start(background=False)
+    assert preload.state() == "ready" and preload.bytes_read == sum(n for _, n in ranges.values())
+
+
+def test_a_failed_preload_is_reported_not_raised(tmp_path):
+    """A file shorter than its range (or any read error) ends the preload as failed: wait() returns False and the error
+    is kept; nothing raises in the caller (decode then reads rows from disk)."""
+    path = tmp_path / "short.bin"
+    path.write_bytes(b"x" * 100)
+    preload = NgramPreload([(str(path), 0, 200)]).start(background=False)
+    assert preload.done and preload.failed and preload.state() == "failed" and not preload.wait(0)
+    assert preload.bytes_read == 100 and isinstance(preload.error, OSError) and "OSError" in preload.describe()
+
+
+def test_resident_fraction_after_a_preload(tmp_path):
+    """mincore over the memory maps: every page of a table just read is in the page cache."""
+    table, _, _ = _table(tmp_path)
+    table.preload(background=False)
+    fraction = table.resident_fraction()
+    assert fraction is None or fraction == 1.0  # None: no mincore on this host
+
+
+class _Checkpoint:
+    def __init__(self, table):
+        self.table = table
+
+    def ngram_table(self):
+        return self.table
+
+
+def test_preload_is_a_no_op_for_an_in_memory_table():
+    cfg = NGramConfig(vocab_size=500, ngram_vocab_size_base=101, seed=42, eos_token_id=2)
+    ngram = Qwen38NGramEmbedding(None, cfg, _Checkpoint(torch.zeros(8, cfg.row_width).bfloat16()))
+    assert ngram.preload() is None
+
+
+def _model_with(preload, wait_s):
+    return SimpleNamespace(ngram_preload=preload, args=SimpleNamespace(ngram_preload_wait_s=wait_s))
+
+
+def test_the_model_waits_for_the_preload_up_to_its_limit(tmp_path, monkeypatch):
+    """wait_for_ngram_preload: 'ready' once the reads finished; 'loading' (a warning, no error) when the limit
+    (args.ngram_preload_wait_s, QWEN38_NGRAM_PRELOAD_WAIT_S) passes first; 'off' without a preload."""
+    wait = Qwen38FlashNextModel.wait_for_ngram_preload
+    report = Qwen38FlashNextModel.ngram_preload_report
+    assert wait(_model_with(None, 600)) == "off" and report(_model_with(None, 600)) is None
+
+    table, _, _ = _table(tmp_path)
+    release = threading.Event()
+    real_preadv = os.preadv
+    monkeypatch.setattr(os, "preadv", lambda fd, b, off: release.wait(10) and real_preadv(fd, b, off))
+    model = _model_with(table.preload(), wait_s=0)
+    t0 = time.perf_counter()
+    assert wait(model) == "loading" and wait(model, timeout_s=0.05) == "loading"
+    assert time.perf_counter() - t0 < 5  # bounded: it did not wait for the reads
+    assert report(model)["state"] == "loading"
+    release.set()
+    assert wait(model, timeout_s=10) == "ready"
+    r = report(model)
+    assert r["state"] == "ready" and r["bytes_read"] == r["total_bytes"] > 0 and r["seconds"] >= 0
+
+
+def test_the_preload_wait_setting(monkeypatch):
+    assert RunConfig().ngram_preload_wait_s == rc.DEFAULT_NGRAM_PRELOAD_WAIT_S
+    assert RunConfig.from_env({rc.NGRAM_PRELOAD_WAIT_ENV: "0"}).ngram_preload_wait_s == 0
+    args = SimpleNamespace()
+    RunConfig.from_env({rc.NGRAM_PRELOAD_WAIT_ENV: "30"}).apply_to_args(args)
+    assert args.ngram_preload and args.ngram_preload_wait_s == 30
+
+
+def test_cold_and_warm_lookup_benchmark(tmp_path):
+    """benchmark_ngram_preload.measure on a small memory-mapped table: every phase timed, the preload waited for."""
+    cfg = NGramConfig(vocab_size=500, ngram_vocab_size_base=101, seed=42, eos_token_id=2)
+    _, sizes, _ = _hash_constants(
+        cfg.vocab_size, cfg.ngram_size, cfg.heads_per_ngram, cfg.ngram_vocab_size_base, cfg.seed, cfg.ple_layer_index
+    )
+    rows_per_shard = -(-int(sizes.sum()) // 2)
+    g = np.random.default_rng(1)
+    shards = []
+    for i in range(2):
+        path = str(tmp_path / f"shard{i}.safetensors")
+        key = f"ngram_embedding.shard_{i}.weight"
+        _shard_file(path, key, g.integers(0, 1 << 15, size=(rows_per_shard, cfg.row_width), dtype=np.uint16))
+        shards.append((path, key))
+    ngram = Qwen38NGramEmbedding(None, cfg, _Checkpoint(NgramTable(shards)))
+    result = bench.measure(ngram, steps=3, users=4, drop_cache=True)
+    assert result["preload"]["state"] == "ready"
+    assert result["preload"]["bytes_read"] == result["preload"]["total_bytes"] == 2 * rows_per_shard * cfg.row_width * 2
+    for phase in ("before_preload", "after_preload", "repeat"):
+        assert result[phase]["steps"] == 3 and 0 <= result[phase]["median_ms"] <= result[phase]["max_ms"]

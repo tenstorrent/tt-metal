@@ -91,16 +91,24 @@ class Qwen38FlashNextGenerator:
     def warm_up(self):
         """Startup of a traced decode: run every prefill program variant (Qwen38FlashNextModel.warm_up_prefill), then
         capture the decode trace of every QSA width (SlotDecodeTrace.capture_all), so that serving never compiles a
-        program or captures a trace. Ends every user; once only. -> {"prefill": ..., "decode": ..., "seconds": ...}"""
+        program or captures a trace, then wait for the n-gram table preload
+        (Qwen38FlashNextModel.wait_for_ngram_preload). Ends every user; once only.
+        -> {"prefill": ..., "decode": ..., "ngram_preload": state, "seconds": ...}"""
         if self.warm_up_report is not None:
             return self.warm_up_report
         t0 = time.perf_counter()
         self.model.slots.live[:] = False
         self.slots = []
-        report = {"prefill": self.model.warm_up_prefill()}
         if self._decode_trace is None:
             self._decode_trace = SlotDecodeTrace(self.model)
+
+        if self.model.slot_prefill_cache_enabled:
+            self._decode_trace.warm_up_programs()
+
+        report = {"prefill": self.model.warm_up_prefill()}
         report["decode"] = self._decode_trace.capture_all()
+        # Decode is timed / served from here on: the n-gram table in the page cache first (bounded wait).
+        report["ngram_preload"] = self.model.wait_for_ngram_preload()
         report["seconds"] = time.perf_counter() - t0
         self.warm_up_report = report
         return report

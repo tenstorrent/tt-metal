@@ -46,6 +46,7 @@ from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.demos.blackhole.qwen36.tt.gdn import fused_chunk
 from models.demos.blackhole.qwen36.tt.gdn import tp as qwen36_gdn
 from models.demos.blackhole.qwen36.tt.gdn.tp import TPGatedDeltaNet
+from models.demos.qwen38_flash_next.tt.decode_matmul import decode_configs
 from models.demos.qwen38_flash_next.tt.row_split import ROW_ALIGN, zero_
 from models.demos.qwen38_flash_next.tt.run_config import GDN_STATE_BF16_ENV, gdn_state_bf16
 from models.demos.qwen38_flash_next.tt.slots import per_chip
@@ -253,6 +254,25 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         # SiLU stays separate (folding via conv_config.activation drops PCC to ~0.84 on this depthwise).
         result = (ttnn.silu(out, memory_config=_dram), new_state)
         return result
+
+    def _col_proj(self, x, weight, decode_progcfg, out_memory_config=ttnn.DRAM_MEMORY_CONFIG):
+        """qwen36's column-parallel projection; in a decode step with QWEN38_DECODE_MATMUL_1D, the separate [qkv | z]
+        weight (tw["qkvz"] without the folded a / b, the only one of _project_qkvzab's projections swept) runs its 1D
+        config (tt/decode_matmul.py) on the interleaved weight."""
+        configs = decode_configs(self.args, x)
+        separate_qkvz_weight = weight is self.tw["qkvz"] and not self._fuse_ab
+        if configs is not None and separate_qkvz_weight:
+            return tpc.matmul_1d_decode(x, weight, configs.gdn_qkvz, self.cfg, out_memory_config=out_memory_config)
+        return super()._col_proj(x, weight, decode_progcfg, out_memory_config=out_memory_config)
+
+    def _row_proj(self, x, weight):
+        """The out projection: in a decode step with QWEN38_DECODE_MATMUL_1D its 1D config, output in DRAM for the
+        all-reduce (as qwen36's proj_1d_decode branch); else qwen36's (the TTNN default decode config on the 2D
+        mesh)."""
+        configs = decode_configs(self.args, x)
+        if configs is None:
+            return super()._row_proj(x, weight)
+        return tpc.matmul_1d_decode(x, weight, configs.gdn_out, self.cfg, out_memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
     def forward_prefill(self, *args, **kwargs):
         with _fp32_g_gate():
@@ -541,7 +561,24 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         self._select_rows(self.conv_carry, carry_src, rows)
         self._put_user(user)
 
-    def forward_prefill_rows(self, x, user, row_valid, chunk_size=128):
+    def prepare_prefill_rows(self, row_valid, T):
+        """Prepare reusable per-row masks and convolution selectors outside capture."""
+        valid = torch.as_tensor(row_valid, dtype=torch.long)
+        K = self.K
+        token_mask = (torch.arange(T)[None, :] < valid[:, None]).float()[:, :, None]
+        selector = torch.zeros(valid.shape[0], K - 1, T + K - 1)
+        offsets = torch.arange(K - 1)
+        for r, e in enumerate(valid.tolist()):
+            selector[r, offsets, e + offsets] = 1.0
+        return {
+            "mask": self._row_values(token_mask, ttnn.float32, T),
+            "selector": self._row_values(selector, ttnn.bfloat16, None),
+            "waiting": self._row_values((valid == 0).float(), ttnn.bfloat16),
+            "keep_rec": self._row_values((valid == 0).float(), ttnn.float32),
+            "take_rec": self._row_values((valid != 0).float(), ttnn.float32),
+        }
+
+    def forward_prefill_rows(self, x, user, row_valid, chunk_size=128, prepared=None):
         """Prefill chunk of this user on every mesh row: x [1, 1, T, dim], row_valid int [rows] (valid tokens of
         the chunk on each row; 0 = the row keeps its state). Returns the GDN output [1, 1, T, dim] (rows past their
         valid tokens: unused)."""
@@ -549,7 +586,12 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         T = x.shape[-2]
         valid = torch.as_tensor(row_valid)
         self._row_valid = valid
-        mask = self._row_values((torch.arange(T)[None, :] < valid[:, None]).float()[:, :, None], ttnn.float32, T)
+        mask = (
+            prepared["mask"]
+            if prepared is not None
+            else self._row_values((torch.arange(T)[None, :] < valid[:, None]).float()[:, :, None], ttnn.float32, T)
+        )
+        self._prepared_conv_selector = prepared["selector"] if prepared is not None else None
         saved = fused_chunk.chunk_gated_delta_rule_fused_adapter
 
         def masked(q, k, v, beta, g, *args, **kwargs):
@@ -568,17 +610,26 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         finally:
             fused_chunk.chunk_gated_delta_rule_fused_adapter = saved
             self._row_valid = None
-            ttnn.deallocate(mask)
+            self._prepared_conv_selector = None
+            if prepared is None:
+                ttnn.deallocate(mask)
         if old_rec is not None:
-            self._keep_waiting_state(self.rec_state, old_rec, waiting, (1, 1, 1, 1))
+            self._keep_waiting_state(
+                self.rec_state,
+                old_rec,
+                waiting,
+                (1, 1, 1, 1),
+                prepared=prepared,
+            )
         if windows is not None:
-            wait = self._row_values(waiting.float(), ttnn.bfloat16)
+            wait = prepared["waiting"] if prepared is not None else self._row_values(waiting.float(), ttnn.bfloat16)
             for w, old in zip(self.conv_states, windows):
                 kept = ttnn.where(wait, old, w)
                 ttnn.copy(kept, w)
                 for t in (kept, old):
                     ttnn.deallocate(t)
-            ttnn.deallocate(wait)
+            if prepared is None:
+                ttnn.deallocate(wait)
         self._put_user(user)
         return out
 
@@ -599,29 +650,41 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         xin = ttnn.concat([carry, qkv], dim=1)  # [1, K - 1 + T, C]: input row j is token j - (K - 1)
         if carry is not conv_state:
             ttnn.deallocate(carry)
-        sel = torch.zeros(valid.shape[0], K - 1, T + K - 1)
-        for r, e in enumerate(valid.tolist()):
-            sel[r, torch.arange(K - 1), e + torch.arange(K - 1)] = 1.0  # tokens e - K + 1 .. e - 1
-        sel_t = self._row_values(sel, ttnn.bfloat16, None)
+        sel_t = getattr(self, "_prepared_conv_selector", None)
+        owns_selector = sel_t is None
+        if owns_selector:
+            sel = torch.zeros(valid.shape[0], K - 1, T + K - 1)
+            offsets = torch.arange(K - 1)
+            for r, e in enumerate(valid.tolist()):
+                sel[r, offsets, e + offsets] = 1.0
+            sel_t = self._row_values(sel, ttnn.bfloat16, None)
         out, at_end = super()._conv1d_prefill(qkv, T, conv_state)
         ttnn.deallocate(at_end)
         new_state = ttnn.matmul(sel_t, xin, compute_kernel_config=_EXACT)
-        ttnn.deallocate(sel_t)
+        if owns_selector:
+            ttnn.deallocate(sel_t)
         ttnn.deallocate(xin)
         return out, new_state
 
-    def _keep_waiting_state(self, state, old, waiting, shape):
+    def _keep_waiting_state(self, state, old, waiting, shape, prepared=None):
         """Put back old (a copy of state from before the pass, consumed) where waiting (bool, one value per mesh row
         and user, reshaped to shape to broadcast over state): beta = g = 0 makes the pass the identity for a waiting
         user, but the chunk op's fp32 matmuls still round its state; it must keep it exactly. x * 1 + y * 0 = x."""
-        keep = ttnn.reshape(self._row_values(waiting.float(), ttnn.float32), shape)
-        take = ttnn.reshape(self._row_values((~waiting).float(), ttnn.float32), shape)
+        if prepared is not None:
+            keep = ttnn.reshape(prepared["keep_rec"], shape)
+            take = ttnn.reshape(prepared["take_rec"], shape)
+        else:
+            keep = ttnn.reshape(self._row_values(waiting.float(), ttnn.float32), shape)
+            take = ttnn.reshape(self._row_values((~waiting).float(), ttnn.float32), shape)
         kept_old = ttnn.multiply(old, keep, dtype=ttnn.float32)
         kept_new = ttnn.multiply(state, take, dtype=ttnn.float32)
         kept = ttnn.add(kept_old, kept_new, dtype=ttnn.float32)
         ttnn.copy(kept, state)
-        for t in (keep, take, kept_old, kept_new, kept, old):
+        for t in (kept_old, kept_new, kept, old):
             ttnn.deallocate(t)
+        if prepared is None:
+            ttnn.deallocate(keep)
+            ttnn.deallocate(take)
 
     def _row_values(self, values, dtype, _=None):
         """values [rows, *shape] -> one value per mesh row (the same on the row's columns), TILE [1, *shape]."""

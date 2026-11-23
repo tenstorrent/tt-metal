@@ -97,6 +97,10 @@ class SlotPass:
     # embeddings {layer index: [one per user of a row]}; None: built from ids / positions / active.
     qsa: object = None
     ids_device: object = None
+    ple_inputs: object = None
+    ple_selectors: object = None
+    gdn_inputs: object = None
+    force_prepared_gdn: bool = False
     ngram: object = None
     keep: object = None  # decode: DecodeKeep, the users of each mesh row that take the step
 
