@@ -1,0 +1,18 @@
+{
+ "status": "done",
+ "summary": "PR 66680's branch now has current main merged in. New head: f87fe5300e4b79c8b0a36882fc7979ec427e960a (a merge of 735eb910ff5 with main d7b202ea11f, no conflicts). The PR's own diff against main is unchanged: the same 4 files, +168/-32. The 3 CPU tests in models/tt_dit/tests/unit/test_minimax_h3_shape_cache.py passed by exact id, `ttp checks` passed 3 of 3, and the branch was published as a fast-forward with `ttp push --own --detach`.\nCI on the new head: every check run ended success, skipped or neutral (anonymous read by tt-project/t757/ci-read.py --passed). check-doc passed, so the lost-runner failure is gone. No check is non-passing.\nNot re-read: the PR's draft state and reviewers. The workstation's gh queue had not answered `pr view` by 01:59 PST (4 tries, exit 75). This run made no gh write, so nothing here could have changed them.\nFinding: the anonymous GitHub limit for blx04's address (60 calls an hour) fell from 57 to 0 between 01:55 and 01:58 PST, and this run used 2 of them. Something else on this address reads GitHub anonymously at a high rate. tt-project/t757/ci-read.py reuses each answer for 10 minutes.\nwhy this size: the merge commit brings in main's 92 commits; this task wrote no model or test line.",
+ "conclusion": "New head f87fe5300e4b79c8b0a36882fc7979ec427e960a; no non-passing check.",
+ "pr": "https://github.com/tenstorrent/tt-metal/pull/66680",
+ "no_push": "draft PR to main; nothing goes to ltx-rt or ttp/t48-ltx25-integrated",
+ "self_check": "Ticked spec steps 1-4; step 5 was not needed (no check failed). Merge: parents 735eb910ff5 and d7b202ea11f (origin/main at 01:56 PST); `git diff HEAD^2 HEAD` is only the PR's 4 files, they are byte-identical to 735eb910ff5, and main had not touched them since the merge base, so the merge holds no hand edit. Remote branch head read back with git ls-remote: f87fe5300e4b. ci-read.py tried on fake answers (all passed, one failure, cancelled, in progress, queued, short listing, zero runs, no cache with a dead URL, corrupt cache, with and without TTP_RESULT set, run twice) and live on GitHub's 403 rate-limit answer (exit 1); it writes the hand-off only on a full pass. Ponytail lane and `ttp slop` not run: the diff 735eb910ff5..HEAD is only main's commits. `tp-commit --check` lists nothing.",
+ "cells": [
+  "merge",
+  "cpu-tests",
+  "checks",
+  "ci-read"
+ ],
+ "artifacts": [
+  "/home/smarton/fasth3/tt-metal/tt-project/t757/ci-read.py",
+  "/home/smarton/fasth3/data/t757/check-runs.json"
+ ]
+}

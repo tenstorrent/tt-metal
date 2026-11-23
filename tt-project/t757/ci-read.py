@@ -2,7 +2,8 @@
 """PR 66680 CI read: one anonymous GET (no token) of the check runs on its head f87fe5300e4b.
 
 ci-read.py           exit 0 once no run is queued or in progress, else 1 (a wait probe)
-ci-read.py --passed  exit 0 only when every run also ended success, skipped or neutral;
+ci-read.py --passed  exit 0 only when every run also ended success, skipped or neutral, and then
+                     copy the done hand-off beside this script (done.json) to $TTP_RESULT;
                      else print each other run and exit 1
 
 GitHub allows 60 anonymous calls an hour per address, shared by every project on this box, so an
@@ -10,6 +11,7 @@ answer is reused for 10 minutes.
 """
 import json
 import os
+import shutil
 import sys
 import time
 import urllib.request
@@ -43,4 +45,7 @@ failed = [r for r in runs if r["status"] == "completed" and r["conclusion"] not 
 for r in pending + failed:
     print(f"{r['status']} {r['conclusion']} {r['name']} {r['html_url']}")
 print(f"ci-read: {len(runs)} runs on {SHA[:12]}: {len(pending)} pending, {len(failed)} not passing")
-sys.exit(1 if pending or ("--passed" in sys.argv and failed) else 0)
+if pending or ("--passed" in sys.argv and failed):
+    sys.exit(1)
+if "--passed" in sys.argv and os.environ.get("TTP_RESULT"):
+    shutil.copyfile(os.path.join(os.path.dirname(os.path.abspath(__file__)), "done.json"), os.environ["TTP_RESULT"])
