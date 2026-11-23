@@ -2732,7 +2732,7 @@ UTC, 12 s after `mf_dm_L6_P31_tr2` had started, and holds /dev/tenstorrent since
 QUIET). Our job ended normally with the figures above; no board job was started after it. Jobs 5 to 11 of section
 56 are not run.
 
-## 58. What the serving side asked of DecodeModel (fused/serve PLAN.md section 16), as built; the mesh's requirements; the jobs that remain (2026-11-23 16:35 UTC; mock only: the board is held by another user since 15:55)
+## 58. What the serving side asked of DecodeModel (fused/serve PLAN.md section 16), as built; the mesh's requirements; the jobs that remain (2026-11-23 16:31 UTC; mock only: the board is held by another user since 15:55)
 
 Additive: nothing of section 54's interface changed (`step(tokens, positions)` and `reset_row(row)` as before).
 
