@@ -9,7 +9,8 @@ pr-wait.py settle   on_pass_cmd: exit 0 and write the done hand-off to $TTP_RESU
 
 Reads go through the harness's ttp.ghanon (the host's shared anonymous budget, cached), never gh.
 Nothing here writes to GitHub. A finished check listing is reused from the cache, so a long wait
-for the workstation costs no further calls.
+for the workstation costs no further calls. The checks are read once more after the body edit, which
+is a pull request event of its own and can start checks on the same head.
 """
 import json
 import os
@@ -33,15 +34,18 @@ PUSHED = 1795427921                                      # 01:58 PST 2026-11-23,
 CI_FROM = PUSHED + 20 * 60
 CI_DEADLINE = PUSHED + 6 * 3600
 BODY_DEADLINE = PUSHED + 30 * 3600
+AFTER_EDIT = 10 * 60                                     # checks an edit starts are listed and mostly done by then
+AFTER_KEY = "t756 checks after the body edit, page "    # a cache key first written after the edit's answer
 TTL, PIN = 25 * 60, 30 * 86400
 PASSING = ("success", "skipped", "neutral")
 NO_PUSH = "draft PR to main; nothing goes to ltx-rt or ttp/t48-ltx25-integrated"
 
 
-def check_runs(ttl):
+def check_runs(ttl, key=None):
     runs, total, page = [], 0, 1
     while True:
-        got = ghanon.get(f"repos/{REPO}/commits/{HEAD}/check-runs?per_page=100&page={page}", ttl)
+        got = ghanon.get(f"repos/{REPO}/commits/{HEAD}/check-runs?per_page=100&page={page}", ttl,
+                         key=key and key + str(page))
         some = got.get("check_runs") or []
         runs += some
         total = got.get("total_count") or 0
@@ -52,6 +56,20 @@ def check_runs(ttl):
 
 def finished(runs, total):
     return bool(runs) and len(runs) >= total and all(r["status"] == "completed" for r in runs)
+
+
+def checks_off(runs, total, late):
+    """None when every listed check is complete and none failed, else (state, reason)."""
+    if not runs or len(runs) < total:
+        return late, f"check runs listed on {HEAD[:11]}: {len(runs)} of {total}"
+    failed = [r for r in runs if r["status"] == "completed" and r["conclusion"] not in PASSING]
+    if failed:
+        return "judge", "not passing: " + "; ".join(
+            f"{r['name']} ({r['conclusion']}) {r.get('html_url')}" for r in failed[:10])
+    pending = sorted({r["name"] for r in runs if r["status"] != "completed"})
+    if pending:
+        return late, f"{len(pending)} of {len(runs)} checks still running on {HEAD[:11]}: " + ", ".join(pending[:6])
+    return None
 
 
 def pst(t):
@@ -70,16 +88,9 @@ def look(ttl, now):
         runs, total = [], 0
     if not finished(runs, total):
         runs, total = check_runs(ttl)
-    late = "judge" if now > CI_DEADLINE else "wait"
-    if not runs or len(runs) < total:
-        return late, f"check runs listed on {HEAD[:11]}: {len(runs)} of {total}"
-    failed = [r for r in runs if r["status"] == "completed" and r["conclusion"] not in PASSING]
-    if failed:
-        return "judge", "not passing: " + "; ".join(
-            f"{r['name']} ({r['conclusion']}) {r.get('html_url')}" for r in failed[:10])
-    pending = sorted({r["name"] for r in runs if r["status"] != "completed"})
-    if pending:
-        return late, f"{len(pending)} of {len(runs)} checks still running on {HEAD[:11]}: " + ", ".join(pending[:6])
+    off = checks_off(runs, total, "judge" if now > CI_DEADLINE else "wait")
+    if off:
+        return off
 
     out = ghqueue.outbox()
     if (out / f"{KEY}.q").exists() or (out / f"{KEY}.taken").exists():
@@ -89,11 +100,20 @@ def look(ttl, now):
         answer = json.loads((out / f"{KEY}.done").read_text())
     except (OSError, ValueError):
         answer = {}
+    edited = (answer.get("at") or 0) if answer.get("rc") == 0 else 0
+    if now < edited + AFTER_EDIT:
+        return "wait", f"the workstation ran the body edit at {pst(edited)}; the checks are read again from " \
+                       f"{pst(edited + AFTER_EDIT)}"
+    late = "judge" if now > max(CI_DEADLINE, edited + 2 * 3600) else "wait"
+    runs, total = check_runs(ttl, AFTER_KEY)
+    off = checks_off(runs, total, late)
+    if off:
+        return off
 
     st = ghanon.get(f"repos/{REPO}/commits/{HEAD}/status?per_page=100", ttl)
     if st.get("statuses") and st.get("state") != "success":
         bad = [f"{s.get('context')} ({s.get('state')})" for s in st["statuses"] if s.get("state") != "success"]
-        return ("wait" if st.get("state") == "pending" and now <= CI_DEADLINE else "judge"), \
+        return (late if st.get("state") == "pending" else "judge"), \
             "commit statuses not passing: " + ", ".join(bad[:10])
 
     pr = ghanon.get(f"repos/{REPO}/pulls/{PR}", ttl)
@@ -154,7 +174,8 @@ def handoff(facts):
             "3 of 3, pushed by `ttp push --own --detach`; the PR head was read back from the public API. Step 2: "
             "edit-pr-body.sh was run once (exit 75, queued); the workstation applied it and the live body has both "
             "marker sentences. Step 3: pr-wait.py settle read the head, draft state, reviewers, the two files, the "
-            "body and every check run and commit status on the head; it writes this hand-off only when all agree. "
+            "body and every check run and commit status on the head (the checks once more after the body edit); "
+            "it writes this hand-off only when all agree. "
             "This task added no diff of its own: the only new commit, fdee1aa99e3, is the one review #755 passed."),
         "artifacts": [URL, ROOT + "/tt-project/t756/pr-wait.py",
                       ROOT + "/tt-project/state/pushes/t756-20261123-095841-696004.json"],
