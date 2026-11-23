@@ -212,20 +212,50 @@ def _ops_report(calls, chips, ops_per_call):
     return pd.DataFrame(rows)
 
 
+STAGED_OPS = (
+    "ReduceScatterDeviceOperation",
+    "AllGatherDeviceOperation",
+    "TypecastDeviceOperation",
+    ap.GENERIC_OP,
+    ap.GENERIC_OP,
+    ap.GENERIC_OP,
+)
+
+
 def test_profile_parts_are_told_apart_by_position(expect_error):
     """The generic_op programs carry one name: the analyzer names them by their order in the boundary's mode, and sums
     the TP reduce's ops; the slowest chip's time per part."""
-    staged = [
-        ("ReduceScatterDeviceOperation", 30),
-        ("AllGatherDeviceOperation", 10),
-        ("TypecastDeviceOperation", 2),
-        (ap.GENERIC_OP, 8),
-        (ap.GENERIC_OP, 60),
-        (ap.GENERIC_OP, 40),
-    ]
-    parts = ap.part_times(profiled_ops(_ops_report(3, 2, staged)), 3, "staged")
-    assert parts == {"tp_reduce": 80.0, "typecast": 4.0, "hc_write": 16.0, "hc_read_a": 120.0, "hc_read_b": 80.0}
+    staged = list(zip(STAGED_OPS, (30, 10, 2, 8, 60, 40)))
+    times = ap.boundary_times(profiled_ops(_ops_report(3, 2, staged)), 3, "staged")
+    assert times.parts == {"tp_reduce": 80.0, "typecast": 4.0, "hc_write": 16.0, "hc_read_a": 120.0, "hc_read_b": 80.0}
     with expect_error(SystemExit, "fused_write boundary"):
-        ap.part_times(profiled_ops(_ops_report(3, 2, staged)), 3, "fused_write")
+        ap.boundary_times(profiled_ops(_ops_report(3, 2, staged)), 3, "fused_write")
     with expect_error(SystemExit, "runs .* as well"):
-        ap.part_times(profiled_ops(_ops_report(3, 2, staged[:4])), 3, "staged")
+        ap.boundary_times(profiled_ops(_ops_report(3, 2, staged[:4])), 3, "staged")
+
+
+def _chip_report(per_chip_us, call_scale):
+    """A Tracy ops report of len(call_scale) staged calls: chip c runs STAGED_OPS in per_chip_us[c] us, scaled by
+    call_scale[k] in call k (so the median call is told apart from the others)."""
+    rows = [{"DEVICE ID": 0, "OP CODE": "PROFILE_START", "OP TYPE": "signpost", KERNEL: 0, FW: 0}]
+    for scale in call_scale:
+        for chip, times in enumerate(per_chip_us):
+            rows += [
+                {"DEVICE ID": chip, "OP CODE": code, "OP TYPE": "tt_dnn_device", KERNEL: us * scale * 1e3, FW: 0}
+                for code, us in zip(STAGED_OPS, times)
+            ]
+    rows.append({"DEVICE ID": 0, "OP CODE": "PROFILE_END", "OP TYPE": "signpost", KERNEL: 0, FW: 0})
+    return pd.DataFrame(rows)
+
+
+def test_profile_total_is_the_slowest_chip_of_each_call():
+    """The boundary's time is each chip's total per call, the slowest chip per call, median over the calls, not the sum
+    of the parts' slowest chips: here chip 0 is the slower in the read, chip 1 in the TP reduce, so the parts' maxima
+    add up to more than any chip took. Without the TP reduce: the same per-chip rule on the other ops."""
+    chip0 = (10, 10, 2, 8, 60, 40)  # 130 us, 110 without the TP reduce
+    chip1 = (30, 10, 2, 8, 50, 40)  # 140 us, 100 without the TP reduce
+    times = ap.boundary_times(profiled_ops(_chip_report((chip0, chip1), (1.0, 3.0, 2.0))), 3, "staged")
+    assert times.total == 2.0 * 140  # median call (scale 2), its slowest chip (chip 1)
+    assert times.write_read == 2.0 * 110  # chip 0 is the slower one without the TP reduce
+    assert times.parts == {"tp_reduce": 80.0, "typecast": 4.0, "hc_write": 16.0, "hc_read_a": 120.0, "hc_read_b": 80.0}
+    assert sum(times.parts.values()) == 2.0 * 150 > times.total  # the old per-part sum overstated it

@@ -7,11 +7,14 @@ measurement behind the replicated vs fractured residual decision (phase84 README
 
 Case ids (one word each part, joined by '-'): moe / gdn / attn (the partial: bf16 MoE reduce, fp32 GDN reduce,
 attention gather), staged / fusedwrite (DecodeBoundary mode), eager / traced (the profiled calls run eagerly, or as
-replays of one captured trace: the serving decode's form). 2 warm-up calls, then PROFILED_CALLS calls between the
-PROFILE_START / PROFILE_END signposts. One case per process (Tracy post-processing fails on mixed runs):
+replays of one captured trace: the serving decode's form), partial / reduced (the boundary takes this chip's partial and
+runs the TP reduce itself, or takes y reduced once before the profiled calls, as the decoder layer passes it today: the
+write and the read alone, so staged vs fusedwrite on the same y is the benefit of fusing them, apart from the TP
+reduce). 2 warm-up calls, then PROFILED_CALLS calls between the PROFILE_START / PROFILE_END signposts. One case per
+process (Tracy post-processing fails on mixed runs):
 
     python -m tracy -r -p --no-op-info-cache -m pytest \\
-        models/demos/qwen38_flash_next/tests/test_profile_boundary.py -k moe-staged-traced
+        models/demos/qwen38_flash_next/tests/test_profile_boundary.py -k moe-staged-traced-reduced
     python models/demos/qwen38_flash_next/perf/analyze_profile_boundary.py --calls 3 --mode staged \\
         generated/profiler/reports/<run>
 """
@@ -41,10 +44,11 @@ def _release(outputs):
 
 @torch.no_grad()
 @parametrize_galaxy(trace_region_size=TRACE_REGION_BYTES)
+@pytest.mark.parametrize("block_output", ["partial", "reduced"])
 @pytest.mark.parametrize("traced", [False, True], ids=["eager", "traced"])
 @pytest.mark.parametrize("mode", [bd.STAGED, bd.FUSED_WRITE], ids=["staged", "fusedwrite"])
 @pytest.mark.parametrize("case", list(CASE_KINDS))
-def test_profile_boundary(mesh_device, case, mode, traced):
+def test_profile_boundary(mesh_device, case, mode, traced, block_output):
     kind, partial_dtype = CASE_KINDS[case]
     cfg = ref.text_config()
     write_hc, _ = _hc(mesh_device, cfg, seed=1)
@@ -54,9 +58,11 @@ def test_profile_boundary(mesh_device, case, mode, traced):
     partial_tt = _per_chip(mesh_device, partials, partial_dtype)
     _, gains_tt = write_hc.forward_pre(h_tt)
     boundary = bd.DecodeBoundary(mesh_device, kind, tp_axis=TP_AXIS, mode=mode)
+    # reduced: the same y for every call and both modes, outside the profiled window (the decoder layer's form).
+    block = {"partial": partial_tt} if block_output == "partial" else {"y": boundary.block_output(partial_tt)}
 
     def call():
-        return boundary(h_tt, gains_tt, write_hc, read_hc, partial=partial_tt)
+        return boundary(h_tt, gains_tt, write_hc, read_hc, **block)
 
     for _ in range(WARMUP_CALLS):
         _release(call())

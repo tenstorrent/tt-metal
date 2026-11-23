@@ -209,6 +209,38 @@ def test_boundary_matches_the_chain(mesh_device, mode, kind, partial_dtype, read
 
 
 @torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize("read_combine", [True, False], ids=["next_block", "final_mixer"])
+def test_fp32_block_output_is_the_typecast_bitwise(mesh_device, read_combine):
+    """The fused_write mode rounds the GDN's fp32 y to bf16 inside program A (kernels/hc_read/norm_compute.cpp
+    block_fp32: ttnn.typecast's SFPU conversion, before the multiply). It must give what the same program gives on
+    ttnn.typecast(y, bfloat16), bit for bit: the residual, the block input and the gains."""
+    cfg = ref.text_config()
+    write_hc, _ = _hc(mesh_device, cfg, seed=1)
+    read_hc, _ = _hc(mesh_device, cfg, seed=2, combine=read_combine)
+    h, partials = _host_inputs(mesh_device, cfg, bd.REDUCE, seed=3)
+    h_tt = to_rows(mesh_device, h[:, None])
+    partial_tt = _per_chip(mesh_device, partials, ttnn.float32)
+    _, gains_tt = write_hc.forward_pre(h_tt)
+    boundary = bd.DecodeBoundary(mesh_device, bd.REDUCE, tp_axis=TP_AXIS, mode=bd.FUSED_WRITE)
+    y = boundary.block_output(partial_tt)
+    assert y.dtype == ttnn.float32
+    y_host = per_device(mesh_device, y)
+    assert not torch.equal(y_host.to(torch.bfloat16).float(), y_host), "y holds bf16 values only: nothing to round"
+    y_bf16 = ttnn.typecast(y, ttnn.bfloat16)
+    assert bd.fused_supports(h_tt, gains_tt, write_hc, read_hc)
+
+    folded = _read(mesh_device, boundary(h_tt, gains_tt, write_hc, read_hc, y=y))
+    typecast = _read(mesh_device, boundary(h_tt, gains_tt, write_hc, read_hc, y=y_bf16))
+    for name, a, b in zip(("residual", "block input", "gains"), folded, typecast):
+        if a is None or b is None:
+            assert a is None and b is None and not read_combine, f"{name}: one side has no gains"
+            continue
+        print(f"BOUNDARY_DIFF fp32 y folded vs typecast {name}: {_diff_line(a, b)}", flush=True)
+        torch.testing.assert_close(a, b, rtol=0, atol=0, msg=f"{name}: fp32 y rounded in the program differs")
+
+
+@torch.no_grad()
 @parametrize_galaxy(trace_region_size=TRACE_REGION_BYTES)
 @pytest.mark.parametrize("kind, partial_dtype", KINDS, ids=KIND_IDS)
 @pytest.mark.parametrize("mode", MODES, ids=MODE_IDS)

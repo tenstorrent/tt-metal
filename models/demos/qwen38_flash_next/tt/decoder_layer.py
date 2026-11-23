@@ -729,6 +729,8 @@ class Qwen38FlashNextDecoderLayer:
         expected = (1, 1, h.shape[-2], self.args.dim)
         assert tuple(y.shape) == expected, f"layer {self.layer_idx}: block output {tuple(y.shape)}, expected {expected}"
         if self.boundary is not None:
+            # y comes reduced / gathered by the block: the boundary fuses the write into the read, the TP reduce's CCL
+            # ops stay in the block (the reduction inside the boundary is a later stage, tt/fused/boundary.py).
             h_attn, x, mlp_gains = self.boundary(h, gains, self.attn_hc, self.mlp_hc, y=y)
         else:
             h_attn = self.attn_hc.forward_post(h, y, gains)
