@@ -45,6 +45,7 @@ from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecod
 from models.demos.qwen38_flash_next.tt.device_memory import dram_line, dram_per_chip
 from models.demos.qwen38_flash_next.tt.gdn import gdn_state_dtype
 from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection, expand_streams
+from models.demos.qwen38_flash_next.tt.lm_head_topk import LMCandidatesOp
 from models.demos.qwen38_flash_next.tt.moe import MoEConfig
 from models.demos.qwen38_flash_next.tt.ngram_embedding import NGramConfig, Qwen38NGramEmbedding
 from models.demos.qwen38_flash_next.tt.prefix_cache import PrefixSnapshotIndex, plan_resume
@@ -310,6 +311,10 @@ class Qwen38FlashNextModel:
             mesh_mapper=tp_mapper(mesh, 3),
             cache_file_name=cache("output.weight.vshard"),
         )
+        # TEN-115 2A: sampling candidates from the LM-head candidate programs (run_config.RunConfig.fused_candidates);
+        # the op is built on its first use (the decode traces' warm-up, warm_sampling_candidates) and allocates per call.
+        self.fused_candidates = getattr(args, "fused_candidates", run_config.fused_candidates)
+        self._candidate_op = None
         self.position = 0
         # TEN-39: overlap host N-gram lookup with preceding decoder layers.
         # Set False for synchronous baseline measurements and debugging.
@@ -431,7 +436,9 @@ class Qwen38FlashNextModel:
         uint32, exact fp32 value [1, 1, cols, K], both ROW_MAJOR). ttnn.topk takes bf16 only, so it picks the positions
         (stable: lowest index among equal values) on a bf16 copy padded with -inf to a power of two, and the fp32
         logits are gathered there, from the ROW_MAJOR copy (on TILE, gather reads the whole part per tile row). Device ops only (a decode trace
-        captures them). The caller keeps logits and owns the outputs."""
+        captures them). The caller keeps logits and owns the outputs. With fused_candidates: _candidates_program."""
+        if self.fused_candidates:
+            return self._candidates_program(logits)
         x = ttnn.typecast(logits, ttnn.bfloat16)
         width = x.shape[-1]
         padded = 1 << (width - 1).bit_length()
@@ -487,6 +494,18 @@ class Qwen38FlashNextModel:
         val_h = ttnn.to_torch(val, mesh_composer=compose).reshape(self.rows, cols, cols, k).float()
         ids = idx_h + (torch.arange(cols) * (self.vocab // cols)).reshape(1, 1, cols, 1)
         return ids, val_h
+
+    def _candidates_program(self, logits):
+        """_candidates_device's outputs (index in the part uint32, fp32 value, ROW_MAJOR [1, 1, cols, K] per chip) from the
+        LM-head candidate programs (tt/lm_head_topk.py LMCandidatesOp, TEN-115 2A) on the fp32 TILE logits: each chip's
+        K best per user by exact fp32 order, ties to the lower index, best first. The greedy pair the programs also
+        produce is freed: the step's greedy pair comes from its trace (_greedy_device). The caller owns the outputs."""
+        if self._candidate_op is None:
+            self._candidate_op = LMCandidatesOp(self.mesh, self.cols, self.vocab // self.cols, CANDIDATES_PER_CHIP)
+        idx, val, greedy_idx, greedy_val = self._candidate_op(logits)
+        ttnn.deallocate(greedy_idx)
+        ttnn.deallocate(greedy_val)
+        return idx, val
 
     def _logits_host(self, logits):
         """Device logits (_logits_device) -> host [rows, N, vocab] (fp32). The caller keeps the device tensor."""
