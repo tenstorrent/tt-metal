@@ -15,8 +15,9 @@ kernels have never been compiled. Short, ordered so a wrong kernel stops the run
     two one-pass verify steps at k = 3 with different accepted counts per user, the scan on vs off: the same picks and,
     after settling, the same state bit for bit; prints STACK4 lines with the eager time of the verify steps, of the
     GDN layers' forward_verify_row alone (the GDN share), of the attention layer's verify block (the attention share),
-    and of a plain decode step. The PLE over all rows (Round 4) and the attention's projections over all rows (Round 5)
-    are on with the scan; test_stack4_ple_rows_on_vs_off / test_stack4_attention_rows_on_vs_off run each alone.
+    and of a plain decode step. The PLE over all rows (Round 4) and the attention over all rows (Round 5 projections,
+    Round 6 the whole block with the block sum in prefix slots) are on with the scan; test_stack4_ple_rows_on_vs_off,
+    test_stack4_attention_rows_on_vs_off (P3 only) and test_stack4_attention_slots_on_vs_off (P3 + P4) run each alone.
 """
 
 import time
@@ -231,14 +232,27 @@ def test_stack4_attention_rows_on_vs_off(mesh_device):
     """The attention's projections over all rows alone (Qwen38SlotAttention.forward_verify_rows, Round 5 P3), GDN and
     PLE per token: isolates an attention failure. Bitwise is expected (n <= 32 rows: the one-token matmul programs,
     rows independent); if only the state differs and the picks agree, the batched matmuls round differently."""
-    _stack4_on_vs_off(mesh_device, gdn=False, ple=False, attn=True, label="ATTN_STACK4")
+    _stack4_on_vs_off(mesh_device, gdn=False, ple=False, attn=True, attn_slots=False, label="ATTN_STACK4")
 
 
-def _stack4_on_vs_off(mesh_device, gdn, ple, label, attn=False):
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.timeout(3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
+def test_stack4_attention_slots_on_vs_off(mesh_device):
+    """The attention's whole block over all rows (Qwen38SlotAttention.forward_verify_slots, Round 6 P4, the block sum in
+    prefix slots), GDN and PLE per token. Bitwise expected: every op but the block-sum chain is row-wise on <= 32 rows
+    (the one-token tiles) and the chain is the decode's update op for op. A failure here with attn_stack4 passing points
+    at P4 (test_galaxy_attention_verify_slots.py runs the layer alone per T)."""
+    _stack4_on_vs_off(mesh_device, gdn=False, ple=False, attn=True, label="ATTN_SLOTS_STACK4")
+
+
+def _stack4_on_vs_off(mesh_device, gdn, ple, label, attn=False, attn_slots=True):
     """Two one-pass verify steps at k = 3 on the 4-layer random stack with the verify-row paths on (the GDN layers'
     scan if gdn, the PLE over all rows if ple, the attention's projections over all rows if attn) vs off: the same
     picks and, after settling, the same state bit for bit; prints `label` lines with the eager step time and the GDN
-    and attention layers' shares."""
+    and attention layers' shares. attn_slots: with attn, the attention's whole block over all rows (P4) too; else its
+    projections only (P3: the model gives no attention layer the block sum's prefix slots)."""
     from models.demos.qwen38_flash_next.tests.test_galaxy_slots import (
         _model,
         _restore_state,
@@ -299,7 +313,14 @@ def _stack4_on_vs_off(mesh_device, gdn, ple, label, attn=False):
         for layer in attn_layers:
             layer.attention_verify_rows = scan and attn
             layer._attend_verify = timed_attention(layer._attend_verify)
-        verifier = OnePassVerifier(model, k)  # prepares the slots when the scan is on
+        if scan and attn and not attn_slots:  # P3 only: no attention layer gets the block sum's prefix slots
+            model._attention_scan_layers = lambda: []
+        try:
+            verifier = OnePassVerifier(model, k)  # prepares the slots when the scan is on
+        finally:
+            model.__dict__.pop("_attention_scan_layers", None)
+        for layer in attn_layers:
+            assert layer.attention_scan_ready == (scan and attn and attn_slots), "P4 on exactly when asked"
         if not scan:
             for m in gdn_layers:
                 assert not m.scan_ready
