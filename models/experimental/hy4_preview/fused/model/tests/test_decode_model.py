@@ -13,7 +13,9 @@ same environment before the board job.
     HY4_DM_ROWS      the rows that run the conversation in test_golden / test_free (default all 8; the others idle)
     HY4_DM_STEPS     test_golden: only the first steps (3: a first run on the board); HY4_DM_PROBE_FIRST: how many of
                      the first steps run program by program with the checks between programs (default 2);
-                     HY4_DM_PROBE_EVERY k: untraced, every k-th golden step program by program (default 1: all)
+                     HY4_DM_PROBE_EVERY k: untraced, every k-th golden step program by program (default 1: all);
+                     HY4_DM_PROBE_AT "127,128,129": these steps program by program in either form (position 128 is
+                     the first on chip 1: a P31 conversation never leaves chip 0)
 
 test_golden   the golden's prompt fed from position 0 through ``step``, then its decode steps teacher-forced (the
               golden's own input ids). Checked at every probed step: every status; untraced, after each full-indexer
@@ -21,9 +23,10 @@ test_golden   the golden's prompt fed from position 0 through ``step``, then its
               the golden's recorded picks and the reference indexer's near-ties above it); at the golden's steps the
               logits and the greedy token against the golden's.
 test_free     the prompt, then free-running greedy generation next to the golden's continuation.
-test_rows     8 rows with different prompts, staggered starts, a row that is reset in the middle and one idle row in
-              the same passes; then every row ALONE (the others idle) after a reset: tokens and logits of each row
-              against its run among the others, bit for bit; the golden's row against the golden.
+test_rows     8 rows with different prompts, staggered starts, a row that is reset in the middle, a row whose
+              conversation crosses chips (HY4_DM_LONG tokens, default 300: positions on chips 0, 1, 2) and one idle
+              row in the same passes; then every row ALONE (the others idle) after a reset: tokens and logits of
+              each row against its run among the others, bit for bit; the golden's row against the golden.
 
 Lines start with HY4_MF.
 """
@@ -51,6 +54,7 @@ TRACE = os.environ.get("HY4_DM_TRACE", "0") == "1"
 ROWS_ON = [int(v) for v in os.environ.get("HY4_DM_ROWS", "0,1,2,3,4,5,6,7").split(",")]
 MAX_POSITIONS = int(os.environ.get("HY4_DM_MAX_POSITIONS", "65536"))
 TOPK = 2048
+LONG = int(os.environ.get("HY4_DM_LONG", "300"))  # test_rows: the tokens of the row whose conversation crosses chips
 TRACE_REGION = 64 << 20
 # the host control of this form (tests/host_own_rows.py: the reference on its own nearest-packed rows with the device's
 # expert formats): the logits of the golden's steps per variant
@@ -268,13 +272,15 @@ def test_golden(mesh_device):
     total = min(N - 1 + steps, int(os.environ.get("HY4_DM_STEPS", "1000000")))
     probe_until = int(os.environ.get("HY4_DM_PROBE_FIRST", "2"))
     probe_every = int(os.environ.get("HY4_DM_PROBE_EVERY", "1"))  # (untraced: every k-th golden step program by program)
+    # (steps launched program by program whatever the form: the positions at which a row's stripe moves to the next chip)
+    probe_at = {int(v) for v in os.environ.get("HY4_DM_PROBE_AT", "").split(",") if v}
     table, t0, times = [], time.perf_counter(), []
     control = control_logits()
     for s in range(total):
         j = s - (N - 1)
         tokens, positions = feed(s)
         # (a golden step above the top-k is launched program by program in the traced form too: its selections per layer)
-        probed = s < probe_until or (j >= 0 and j % probe_every == 0 and (not TRACE or s + 1 > TOPK))
+        probed = s < probe_until or s in probe_at or (j >= 0 and j % probe_every == 0 and (not TRACE or s + 1 > TOPK))
         t1 = time.perf_counter()
         if probed:
             probe = Probe(model, f"{label} step {s}", positions, active, golden_picks(g, j) if j >= 0 else None)
@@ -366,23 +372,25 @@ def schedules(g, others):
     """Row -> [(pass at which it starts, token ids)]: conversations of a row in pass order. Row 4 stays idle."""
     ids = [int(v) for v in g["input_ids"]]
     alt = [[int(v) for v in o["input_ids"][:48]] for o in others]
+    long_ids = [int(v) for v in others[2]["input_ids"]]
     return {
         0: [(0, ids)],  # the golden's conversation: prompt and continuation, teacher-forced
         1: [(0, alt[0][:40])],  # another prompt
         2: [(5, alt[1][:44])],  # starts five passes later
-        3: [(11, alt[2][:36])],
+        3: [(11, long_ids[:LONG])],  # a conversation that leaves chip 0 (positions 128 .. are on chip 1, 256 .. on chip 2)
         5: [(3, ids)],  # the golden's conversation again, three passes behind row 0
         6: [(0, ids[:31][::-1] + ids[:9])],
         7: [(0, alt[0][8:28]), (24, ids[:30])],  # a short conversation, then the row is reset and starts another
     }
 
 
-def run_schedule(model, sched, passes, keep_logits=True):
-    """The passes of ``sched`` ({row: [(start, ids)]}); returns {(row, pass): (token out, logits)}."""
+def run_schedule(model, sched, passes, keep_logits=True, first=0):
+    """The passes ``first`` .. ``passes`` - 1 of ``sched`` ({row: [(start, ids)]}; no conversation may be under way at
+    ``first``); returns {(row, pass): (token out, logits)}."""
     for r in range(8):
         model.reset_row(r)
     out = {}
-    for t in range(passes):
+    for t in range(first, passes):
         tokens, positions = {}, {}
         for r, convs in sched.items():
             for start, ids in convs:
@@ -437,7 +445,8 @@ def test_rows(mesh_device):
     # every row alone, after a reset, the others idle
     result = {}
     for r in sorted(sched):
-        alone = run_schedule(model, {r: sched[r]}, passes)
+        # (its own passes only: from its first conversation's start to its last one's end)
+        alone = run_schedule(model, {r: sched[r]}, max(s + len(i) for s, i in sched[r]), first=min(s for s, _ in sched[r]))
         status = model.status()
         assert not status, f"{label}: row {r} alone: {status}"
         keys = sorted(k for k in mixed if k[0] == r)

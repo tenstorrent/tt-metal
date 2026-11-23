@@ -2430,3 +2430,244 @@ b only if a passed). Jobs through mk11_step_chain.sh take HY4_KTREE=wt-model fro
 Rules of this stretch: the mock run before a board job uses the board job's whole environment (section 50); a
 check that only runs off the mock (everything behind `if is_mock(): return`) is first run at the smallest depth
 (mk11_mix_L6 before mk11_mix_L78), not at 78 layers.
+
+## 53. The full-indexer layers in the Stack's step: built, mock only (2026-11-23; branch hy4-kernel/model-full in wt-model; `program.py` Stack.set_indexer; tests/test_full_mock.py)
+
+The project owner's order of 2026-11-23: finish what is left, correctness and completeness first, NO latency work, the
+simplest form that is right. Section 52's plan is built as it stands; no kernel and no file outside fused/model
+changed. Nothing of this section has run on the board (another user's container held all 32 chips the whole
+session: section 56).
+**What `Stack.set_indexer(keys, full_layers, bits=(6, 5, 5))` makes** (before the first add_layer; it asserts
+`attn_kwargs` hold an `append=`, the whole mesh, and that the Stack made its own AttnLayer):
+- `af`, the SECOND program set: `AttnLayer(full=True, index_query=True, host=a, **the first set's arguments)`. It uses
+  the first set's arena, words, site, y, xn, F and streams (`host=`). Its own: its transport's words, its groups' go
+  words (one set per program set: `_go[(full, name)]`), the key store's frame tables on (11, 1), the Hadamard
+  matrix (DRAM), and per layer its three streams, its kv norm weight and its key LayerNorm tensor (DRAM).
+  Its RoPE tiles, cos / sin tensor, positions tensor and latent frame tables are freed and ALIASED to the first
+  set's (`af.rope = a.rope` ...): the sizes and cores are the same, and a pass's inputs are then written once
+  (`Stack.set_positions`, `Stack.set_rope`), not once per set as section 52 had it; two sets can no longer see
+  different positions.
+- ONE `Scan(ScanConfig(users=8, stripe_rows, 32 chips, block 128, mode "tree", query_rows=True), keys, slots)`, ONE
+  `Cut(scan)`, ONE `TopkMergeHub(users=8, bits, survivors=scan.out, cuts=cut.cuts)`; `af.set_keys(keys, 0, F)`,
+  `af.set_scan(scan)`. `set_cache(cfg, kv)` (no `sel`) gives BOTH sets the cut's table and gives `af` the first
+  set's SparseMla, q and out (one set of 6 global semaphores).
+**A layer** is full when its weights carry the indexer's (`lw.full`): add_layer then builds it with `af`
+(`set_weights(lw, free=False)`, `set_key_rank(rank)`, rank = its place among the full layers) and records
+`LayerState.a / full / rank`; `_use`, `layer_programs`, `_p2_chip` (the canary), `cb_audit`, `l1_report`, `reset`
+take the state's set (`_set_of`); `status()` adds the full set's transport words (this piece's words are shared);
+`reset()` also zeroes the merge's site and state. A full layer's programs: **P1 | scan | merge | cut | P2 | MLP**
+(`selection_programs`: the scan's descriptor per layer, `scan.descriptor(slots=[u F + rank])`, the slot offset a
+runtime argument of the key reader; the merge's and the cut's descriptors one each for all layers). Per pass from
+the host, before the step: `set_positions`, `set_rope`, `set_contexts` ([p + 1 ...], 0 for an idle row; it rewrites
+the scan's step pages whole, so never between a P1 and its scan), the token ids. Nothing else.
+**Mock, 6 layers, random weights, layers 0, 1, 5 full, append "nearest", stores of 8 frames a slot** (tests/
+test_full_mock.py, log `mf_full_mock_1`; the shared form's mock tests unchanged, `mf_regress_mock_1`: 19 passed):
+- 28 programs = 3 N + 3 F + 1 (p1 6, scan 3, merge 3, cut 3, p2 6, mlp 6, post 1), 11 program-cache entries. With
+  the fused ends (DecodeModel, checkpoint weights, `mf_dm_mock_L6`): 29 = 3 N + 3 F + 2, 13 entries.
+- cb_audit over root / head / other chip of P1, P2, MLP of every layer (the append core's and the key core's
+  buffers in it): 2,367 (core, buffer) rows, none with two producers or consumers; feed_audit 198 rows all fed;
+  no buffer id declared twice on a core in any of the five programs (scan and merge included: their kernels are
+  their pieces' own and each is a program of its own, so the roles table has no rows for them).
+- L1, B per core of 1,427,520: persistent tensors **570,816** (412,480 in the shared form without an append:
+  + 158,336; the registry's new entries are 157,952 of it: the merge site's landing 73,728, ctrl 4,096, staging 2,048 and state 4,096;
+  the scan's selector tiles 65,536; the two frame tables, the append core's and the key core's, 4,096 each; the
+  full set's transport words 64 and its three groups' go words 3 x 64; 570,880 with the fused ends' sync
+  words). Largest CB set of a program, with the tensors, on the worst core:
+| program | largest CB set, core | with the tensors | free |
+|---|---|---|---|
+| P1, shared layer (append) | 263,808, (0, 0) | 834,624 | 592,896 |
+| P1, full layer (appends, index query) | 265,856, (0, 0) | 836,672 | 590,848 |
+| scan | 215,168, (0, 0) | 785,984 | 641,536 |
+| merge | 8,480, (2, 0) | 579,296 | 848,224 |
+| cut | 16,448 (from Cut.descriptor), the users' root scan cores | 587,264 | 840,256 |
+| P2 (either set) | 729,792, (1, 0) | 1,300,608 | **126,912** |
+| MLP, root | 580,992, (5, 0) | 1,151,808 | 275,712 |
+  The budget CLOSES without anything given up: P2 is the tight program, 126,912 B free, as section 34 estimated
+  (about 130 KB). The prefill stack's share is not in it (no prefill stack in this form).
+- The registry (hostwrites) took every new L1 tensor by itself: 38 host-written L1 tensors, 6 global semaphores.
+  The restore plan: zero 31 tensors or ranges (4,905,024 B a chip, of it the scan's selector tiles 4,194,304: 64
+  cores x 65,536 B; the merge site's landing and state), store 8 (826,880 B: the streams, the MLP's words, the two
+  frame tables); the restore PROGRAM builds and compiles with them (120 cores, at most 48 runtime arguments a core).
+  Not measured: its time with 4.2 MB to zero (section 52's estimate: about 0.2 ms); whether zero is a consistent
+  state of the merge between two launches is what `TopkMerge.reset()` does and is not run here.
+**Mock, 78 layers** (`mf_full_mock78`, 744 s on a loaded host): 298 programs = 3 N + 3 F + 1 (p1 78, scan 21, merge
+21, cut 21, p2 78, mlp 78, post 1) and the SAME 11 program-cache entries (a layer is runtime arguments and buffer
+addresses in every program, the scan's rank included); cb_audit 29,853 (core, buffer) rows, none with two producers
+or consumers; feed_audit 2,250 rows all fed; persistent L1 570,816 B a core, the same as at 6 layers (nothing of a
+layer stays in L1), every program's largest CB set as in the table (P2: 126,912 B free); the registry and the
+restore plan the same 38 tensors / 31 zeroed / 8 stored.
+
+## 54. A decode model that generates from an empty context: `decode_model.py` DecodeModel (2026-11-23; mock only)
+
+The serving loop's interface (fixed; a second owner writes against it):
+
+    class DecodeModel:
+        rows: int = 8             # rows per pass
+        max_positions: int        # tokens one row can hold
+        def reset_row(self, row) -> None
+        def step(self, tokens, positions) -> list     # len 8; None = idle row; returns the greedy next ids
+
+    DecodeModel(mesh_device, layers=78, max_positions=65_536, trace=False, keep_logits=False,
+                fidelity="recommended", moe_fidelity="p02", wait_limit=30_000_000, append="nearest", zero=True)
+
+The constructor refuses a process whose RoPE pairing is not "interleaved" (HY4_ROPE_PAIRING; the streams, the
+tables and the stored rows' order all follow the process's pairing). The mesh is opened by the caller as the tests
+open it (`pb.device_params()`; with `trace=True` a trace region: the tests give 64 MB; the shared form's 78-layer
+step took 409,600 B a bank, this form's is not measured).
+**What it is:** the Stack of section 53 with the checkpoint's weights (a layer is full by the checkpoint's schedule,
+`projections/prepare.py is_full`: 0, 1, 5, .., 77: 21 of 78; `L.layer_weights(attention, None, indexer)`), the
+fused ends (EndsIn on the embedding table, EndsHead with K = 1 on the head's site, index 2 N), append "nearest" in
+every layer and therefore NO latent_scale (AttnLayer asserts the two are never combined).
+A step = IN | per layer P1 [| scan | merge | cut] | P2 | MLP | HEAD: 3 N + 3 F + 2 programs (29 at 6 layers, 299 at
+78), launched one by one, or with `trace=True` as ONE trace: the first step runs program by program (it compiles),
+the second is captured while it runs (the capture IS that step), every later step is a replay.
+**Nothing of the selection, the query or the cache comes from the host.** Per step the host writes, in place: the 8
+token ids (DRAM), the rows' positions (DRAM; 0xFFFFFFFF = idle), the RoPE tiles of the positions (the query hub's L1
+tensor and the appends' DRAM tensor), the scan's step pages (context = position + 1; 0 = idle); and reads the 8 ids
+HEAD left. `step` asserts that an active row's position is the row's next one (0 after `reset_row`, then + 1).
+**Storage** (the model's own striping, fused/kv_store frames.py: position p on chip (p // 128) % 32 at stripe row
+(p // 4096) x 128 + p % 128): two slot-major DRAM tensors a chip made by `kv_store.device.allocate`, the latent rows
+[8 x N, 1, R, 656] fp8_e4m3 and the index keys [8 x F, 1, R, 128] BFP8, R = 256 x frames, frames = max_positions /
+8,192 (identity frame tables in the appends; the row reader's slot arithmetic addresses the same bytes: section 17 of
+the attention half's plan). Default max_positions 65,536 = 8 frames: 900 MB + 47 MB a chip at 78 layers of 19 GB
+free. By ScanConfig nothing in L1 depends on it up to 262,144 positions (one score tile a bank up to 8,192 stripe
+rows), so the size is a DRAM choice; only 8 frames have been compiled. A simple contiguous store; the paged pool is
+not used.
+The stores are ZEROED on the device at start (`DRAMZeroFill.op`, the op the prefill stack and fused/kv_store's pool
+zero with: no host transfer), after every L1 tensor of the step exists. `reset_row` writes NOTHING: a row reads only
+positions below its own next one (the scan masks by the context length, the cut's table names only what the scan
+saw), and each of those was appended by one of its own steps since the reset; rows of an earlier conversation in the
+slot are "later positions present and not to be seen", the case the attention half's golden test built on purpose.
+(Zeros at start are hygiene, not needed by that argument: an fp8 row never selected is never read.)
+**An idle row** (tokens[r] None): token 0 is embedded for it, its position is 0xFFFFFFFF (both appends skip it:
+attn_append_write.cpp / attn_key_write.cpp treat a position at or beyond 2^27 as idle), its RoPE tiles are position
+0's, its context is 0: the scan sees nothing, the merge keeps nothing, the cut's count is 0 on every chip, P2's
+attention is the sink alone; it still runs through every projection, the router and the experts (its picks enlarge
+the union), and its id is dropped. Nothing of a row is shared with another row in any program's arithmetic (row
+tiles, per-row block exponents in the key store, per-user scan / merge / cut, fixed merge order), so a non-finite
+value in an idle row could not reach another row; whether an idle row stays finite is to be seen on the board
+(all 32 chips' partials empty beside the sink has never run: section 56).
+**Mock** (`mf_dm_mock_L6`: tests/test_decode_model.py's three tests at 6 layers, checkpoint weights): compiled; 29
+programs a step, 13 program-cache entries, L1 tensors 570,880 B a core; building 6 layers takes 55 to 61 s on the
+host, of it about 15 s per FULL layer (its pre group's streams with the index units are packed on the host for 32
+chips; a shared layer 1 s): 21 full layers of 78 are about 5 minutes of the start (not looked at: no latency work).
+
+## 55. The proof against the reference: tests, and the host control of this form (2026-11-23; nothing on the board yet)
+
+`tests/test_decode_model.py` (HY4_DM_LAYERS 6 | 78, HY4_DM_PROMPT, HY4_DM_TRACE, HY4_DM_ROWS, HY4_DM_STEPS,
+HY4_DM_PROBE_FIRST, HY4_DM_PROBE_EVERY; every run under HY4_ROPE_PAIRING=interleaved HY4_GOLDEN_DIR=
+/mnt/data/zni/hy4/golden_interleaved; lines HY4_MF):
+- **test_golden**: the golden's prompt fed from position 0 through `step` (a P31 golden: 30 prompt steps, then its
+  32 decode steps teacher-forced with the golden's own input ids; step j feeds input_ids[N - 1 + j] at position
+  N - 1 + j and is compared with logits[j] and cached_logits_argmax[j]). A "probed" step is launched program by
+  program (`DecodeModel.step_probed`), the host checking after each: the merge's flags (no wait ran out); after
+  each full layer's CUT the device's selection table read from the 32 chips: an idle row has no pick, no position
+  twice or beyond the row's own, and while the context fits the top-k EXACTLY positions 0 .. p (so position 0,
+  contexts of 1, 2, .. and the step's own position are checked on every full layer of every probed step); above
+  the top-k 2,048 picks, compared with the golden's recorded picks and split by the reference indexer's scores
+  into near-ties of its cut and real differences (`reference/indexer.py compare_selection`, the tolerance of the
+  attention half's golden test); after P2 both sets' words at rest, after the MLP program its words, after HEAD
+  `DecodeModel.status()` (both halves, the merge's time-out flag, HEAD's canary). Probed: the first two steps
+  always; untraced every (k-th) golden step; in the traced form the golden steps above the top-k. A step that is
+  not probed still has its LAST full layer's table checked at the golden steps. At every golden step: logits
+  finite, the id = the first maximum of the device's logits, logits pcc and token against the golden's, and
+  against the host control when its file exists.
+- **test_free**: the prompt, then the device's own tokens fed back for the golden's number of steps, next to the
+  golden's continuation (the first step that differs, with the golden's margin there).
+- **test_rows**: 66 passes with seven conversations and one idle row: row 0 the golden's conversation (63 tokens),
+  row 5 the same started 3 passes later, rows 1, 2, 3 other prompts (the first tokens of the P1000 / P1022 / P3000
+  goldens' prompts) started at passes 0, 5, 11, row 6 the golden's prompt reversed, row 7 a conversation of 20
+  tokens and then, after `reset_row`, another of 30 from pass 24 (rows of the first conversation are still in its
+  slots), row 4 idle in every pass. Then every row ALONE (the others idle) after a reset: its token and its
+  logits in every pass against the same row among the others, BIT FOR BIT (asserted); rows 0 and 5 against the
+  golden and against each other.
+**The host control of this form** (`tests/host_own_rows.py`, host only): the reference fed the golden's tokens from
+position 0, every layer attending over ITS OWN rows of the positions before, as DecodeModel does (the controls of
+tests/test_control_rows.py read the golden's cache rows, which this form never has). Variants "<rows>.<experts>":
+rows "near" = through the host model of the pack that rounds to nearest (`test_control_rows.store`), "own" = fp32;
+experts "bfp4" = the decode streams' formats, "exact". It saves the logits of the golden's steps
+(`/mnt/data/zni/hy4/logs/mf_own_rows_L<N>_P<prompt>.pt`); test_golden reads the file and says, of the tokens the
+device loses, which the control loses too (a format loss) and which it does not (to be looked at as a defect).
+The control has no indexer: contexts below the top-k only (P31; P1000 and P1022 would do; not P3000).
+| P31, the golden's 32 steps, logits against the golden's | pcc (per step min) | top-1 the golden's | lost (step: golden's margin) |
+|---|---|---|---|
+| 6 layers, near.bfp4 (the device's formats) (`mf_own_L6_P31`) | 0.997333 (0.993121) | 30 of 32 | 4 (0.019), 25 (0.031) |
+| 6 layers, near.exact | 0.999338 (0.996135) | 31 of 32 | 4 (0.019) |
+| 78 layers, near.bfp4 / near.exact (`mf_own_L78_P31`) | running at the time of this note (section 57) | | |
+So at 6 layers the device is expected to give 30 of 32 golden tokens with logits pcc about 0.997; steps 4 and 25
+are near-ties of the golden itself (margins 0.019 and 0.031 logits).
+For the record, the shared form's figures on the same golden with HF's cache rows (sections 36, 38): 78 layers, 32
+steps: device 29 of 32 (steps 0, 23, 27), logits pcc 0.9726 (min 0.8189); its control with BFP4 experts 30 of 32
+(0 and 27): step 0 (golden 802, margin 1.658) is lost by the routed experts' one BFP4 term (section 38). If the
+78-layer control of THIS form loses step 0 too, a free-running generation leaves the golden's continuation at its
+first token by the formats, not by a defect.
+
+## 56. The note before the board and the ordered job list (2026-11-23 15:40 UTC by `date -u`)
+
+Until 15:38 UTC another user's container (a DeepSeek-V4.1 vLLM server, process `VLLM::EngineCore`) held
+/dev/tenstorrent on every check of `/mnt/data/zni/hy4/kernel/board_quiet.sh` (from 14:58); nothing of ours was
+started on the board, nothing of theirs was touched; everything above is mock and host work. At 15:39 the check
+says quiet and the coordinator's word is to carry on with the board jobs. This note is the one RULES.md asks for
+before the first board run of a multi-chip program; it is written before job 1.
+**What a step is made of, and what of it has run on the board before** (every kernel text is its piece's,
+unchanged; no new kernel, no new fabric-opening core, the sender is `collective_sender.cpp` in every program):
+| program | as run on the board before | new in this composition |
+|---|---|---|
+| IN, HEAD | the step of record (sections 47 to 51) | nothing |
+| P1 of a shared layer with the append "nearest" | fused/layer_attn test_layer.py (`mk8a_layer_acc_nearest`), 32 chips, layers 0 to 5 one at a time | in a chain, in every layer; rows the device itself wrote at every position |
+| P1 of a full layer (latent append, key append, index query) | the attention half's unit, 32 chips (`mk8a_fullq_galaxy2`, `mk8a_fullgold_*`), append "truncate" | built as a second program set on a shared set's arena (`host=`: mock only until now, by anyone); append "nearest" on a full layer; the per-pass tensors aliased to the first set's |
+| scan, merge, cut | the same unit, back to back and as one trace | between the model's other programs; ONE Scan with a descriptor per layer over 3 / 21 ranks (one chip: `mk8a_idxq_sets`); a key store of users x F slots |
+| P2 on the cut's table | the same unit | a shared layer's P2 reading the table an EARLIER layer's cut wrote; P2 of the full set beside the canary |
+| MLP | the step of record | nothing |
+**New data conditions**: a context of 1 (position 0) and every context below the top-k through scan / merge / cut
+(the scan's own tests ran "fewer rows than a block", "nothing on this chip", "fewer than the top-k" and 7 of 8 users
+at context 0, `mk4_*`, `mk8a_full_latency`; the merge's ran lists shorter than the top-k and chips with none,
+`mk6_hub_*`); an IDLE row: position 0xFFFFFFFF in both appends (rows without an owner or frame ran: 2 of 8 in
+`mk8a_append_galaxy_*`, `mk8a_key_galaxy_*`), context 0 in the scan, a count of 0 for a user on ALL 32 chips in
+P2 (a user without rows on some chips ran in every step of record; on all chips never: its merge is 32 empty
+partials and the sink); stores zeroed by DRAMZeroFill in this shape ([624, 1, 2048, 656] and [168, 1, 2048, 128] a
+chip at 78 layers; the kv_store pool ran it on [frames x layers, 1, 256, w]); rows of a pass at different
+positions with different contexts (the unit's AgentX test did that for the scan and P2).
+**Wait graph.** A chip runs the step's programs in order on one command queue; a program has ended on a chip before
+the next starts there; chips do not advance together. Everything a later program reads from an earlier one is a
+tensor (arena ranges, words, DRAM), written and drained before the writer's program ends on that chip. The waits
+are the pieces' own and none is added:
+- P1: X1 (root broadcast), Xa (q_a, statistic, pool tiles, index tiles: counted landings, bounded waits on the
+  query hub, the append core, the key core and the idx master), X3 (bounded); the append's, the key core's and the
+  lane sum's compute kernels wait on buffers their feeders fill with fixed tile counts in every outcome (feed_audit:
+  198 rows at 6 layers all fed; a feeder's own wait is bounded and it pushes after it ran out).
+- scan: per (user, bank) core a key stream from DRAM, a fixed tree of survivors per user over program semaphores
+  (credit and data): unbounded, same chip, no cycle; its compute kernel's buffers are fed by its reader whatever the
+  context (a bank with nothing visible is one all-NEG score tile). Run on the board as it is, context 0 included.
+- merge: per round the hub waits for its 8 user cores, then for the site's 32 landings (bounded, flags on a
+  time-out); the fabric through the collective's Fragment.
+- cut: one program semaphore per user to user 0's core: unbounded, same chip, no cycle.
+- P2: sparse_mla's readers and attention cores by the table's count row (final before P2 starts on the chip: the cut
+  ended there; every reader clamps a count to the table's capacity), X4 in fixed order (bounded), X5 (bounded),
+  the canary (bounded). A count of 0 gives no chunk: the attention cores' final partial is the empty one.
+- MLP, HEAD: as in the step of record.
+What bounds a stall: every cross-chip wait is bounded (30,000,000 polls, a status word); the program semaphores of
+the scan and the cut cannot wait on another chip. A compute kernel left waiting is the case no timeout recovers
+(RULES.md): the only compute kernels whose buffers depend on DATA are sparse_mla's (the count row: clamped, read
+after the cut) and the scan's (fed for every context); both are as their pieces ran them.
+**Ordered job list** (each: `board_quiet.sh` before and after; its mock run with the same environment first (done:
+the logs named); alone; `-x`; E = HY4_ROPE_PAIRING=interleaved HY4_GOLDEN_DIR=/mnt/data/zni/hy4/golden_interleaved
+HY4_KTREE=/mnt/data/zni/hy4/kernel/wt-model; T = models/experimental/hy4_preview/fused/model/tests/test_decode_model.py;
+times are estimates from the step of record's jobs and the mock's build times):
+| # | job (log name) | command | what it shows | about |
+|---|---|---|---|---|
+| 1 | `mf_dm_L6_s3` | `E HY4_DM_STEPS=3 TT_METAL_OPERATION_TIMEOUT_SECONDS=30 run_in_ktree.sh mf_dm_L6_s3 T -x -k test_golden` | 6 layers, positions 0, 1, 2 of 8 rows, the first two steps program by program with the checks between programs: the first run of the composition (contexts 1 to 3 through scan / merge / cut; the appends; both sets) | 3 min |
+| 2 | health pair 82 | `/mnt/data/zni/hy4/kernel/mk11_scripts/mk11_health.sh 82` | a one-chip compute test and the 32-chip collective test after the first run | 2 min |
+| 3 | `mf_dm_L6_P31` | `E TT_METAL_OPERATION_TIMEOUT_SECONDS=30 run_in_ktree.sh mf_dm_L6_P31 T -x -k test_golden` | 6 layers untraced, the P31 golden from position 0: the selection of layers 0, 1, 5 at every golden step, logits and tokens of the 32 golden steps (expected by the control: 30 of 32, pcc about 0.997) | 5 min |
+| 4 | `mf_dm_L6_P31_tr` | `E HY4_DM_TRACE=1 TT_METAL_OPERATION_TIMEOUT_SECONDS=30 run_in_ktree.sh mf_dm_L6_P31_tr T -x -k test_golden` | the same with the step as one trace | 4 min |
+| 5 | `mf_dm_L6_rows_tr` | `E HY4_DM_TRACE=1 TT_METAL_OPERATION_TIMEOUT_SECONDS=30 run_in_ktree.sh mf_dm_L6_rows_tr T -x -k test_rows` | 6 layers: an idle row, staggered starts, a reset in the middle; every row alone against itself among the others, bit for bit | 6 min |
+| 6 | `mf_dm_L6_P1022_tr` | `E HY4_DM_PROMPT=1022 HY4_DM_TRACE=1 HY4_DM_PROBE_AT=127,128,129,255,256 HY4_TEST_TIMEOUT=1700 TT_METAL_OPERATION_TIMEOUT_SECONDS=30 run_in_ktree.sh mf_dm_L6_P1022_tr T -x -k test_golden` | 6 layers, 1,027 steps: a conversation over chips 0 to 7 (a P31 conversation never leaves chip 0): positions 127 to 129 and 255, 256 program by program (the first rows on chips 1 and 2), the golden's 6 steps | 6 min |
+| 7 | `mf_dm_L6_P3000_tr` | `E HY4_DM_PROMPT=3000 HY4_DM_TRACE=1 HY4_TEST_TIMEOUT=1700 TT_METAL_OPERATION_TIMEOUT_SECONDS=30 run_in_ktree.sh mf_dm_L6_P3000_tr T -x -k test_golden` | 6 layers, 3,005 steps: contexts ABOVE the top-k on rows the device wrote itself; at the 6 golden steps the picks of layers 0, 1, 5 against the golden's (near-ties / real), logits and tokens | 10 to 15 min |
+| 8 | `mf_dm_L78_P31` | `E HY4_DM_LAYERS=78 HY4_DM_PROBE_EVERY=8 HY4_TEST_TIMEOUT=2300 HY4_JOB_TIMEOUT=2400 run_in_ktree.sh mf_dm_L78_P31 T -x -k test_golden` | 78 layers untraced, P31 from position 0: the first two steps and every 8th golden step program by program (21 full layers' selections), logits and tokens of the 32 golden steps against the golden's and the control's | 18 min |
+| 9 | `mf_dm_L78_P31_tr` | `E HY4_DM_LAYERS=78 HY4_DM_TRACE=1 HY4_TEST_TIMEOUT=1700 run_in_ktree.sh mf_dm_L78_P31_tr T -x -k test_golden` | the same as one trace | 12 min |
+| 10 | `mf_dm_L78_free_tr` | `E HY4_DM_LAYERS=78 HY4_DM_TRACE=1 HY4_TEST_TIMEOUT=1700 run_in_ktree.sh mf_dm_L78_free_tr T -x -k test_free` | free-running greedy generation of 32 tokens next to the golden's continuation | 12 min |
+| 11 | `mf_dm_L78_rows_tr` | `E HY4_DM_LAYERS=78 HY4_DM_TRACE=1 HY4_TEST_TIMEOUT=1700 run_in_ktree.sh mf_dm_L78_rows_tr T -x -k test_rows` | 78 layers: 8 rows of different conversations, staggered, one idle, one reset; each row alone against itself among the others | 15 min |
+| 12 | `mf_dm_L78_P1022_tr` | `E HY4_DM_LAYERS=78 HY4_DM_PROMPT=1022 HY4_DM_TRACE=1 HY4_DM_PROBE_AT=128 HY4_TEST_TIMEOUT=2300 HY4_JOB_TIMEOUT=2400 run_in_ktree.sh mf_dm_L78_P1022_tr T -x -k test_golden` | 78 layers, 1,027 steps over chips 0 to 7, the golden's 6 steps (the shared form on HF's rows: 8 of 8, logits pcc 0.9839, section 36) | 20 min |
+Stop at the first job that does not end as expected; after any timeout stop all device work and say so (no
+reset, no tt-smi). What decides between a defect and a format loss: the host control of section 55 (test_golden
+logs it per lost token).
