@@ -123,7 +123,7 @@ def test_lock_held_for_the_servers_life_and_clean_stop(board):
             proc.wait(60)
     assert took < 20 and got  # the request did not keep the server alive
     closed = board.marker.read_text().splitlines()
-    assert len(closed) == 1 and f"pid={proc.pid} thread=device-owner" in closed[0]  # closed once, by its own thread
+    assert len(closed) == 1 and f"pid={proc.pid} thread=MainThread" in closed[0]  # closed once, by the thread that built it: the main one
     assert int(closed[0].split("passes=")[1]) >= 20
     assert lock_is_free(board.lock)
     log = board.log()

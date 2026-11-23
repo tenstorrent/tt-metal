@@ -155,6 +155,7 @@ class DecodeLoop:
         self._cv = threading.Condition()
         self._waiting: deque = deque()
         self._running = False
+        self._stop_asked = False  # request_stop() / stop() was called (also before the loop began)
         self._thread: Optional[threading.Thread] = None
         self._rows: list = []
         self._rewind = False  # the model has ``reset_row(row, keep=k)`` (``supports_rewind``)
@@ -172,15 +173,38 @@ class DecodeLoop:
         self._thread.start()
         return self
 
+    def run_here(self) -> None:
+        """The loop in the CALLING thread instead of a thread of its own (``start``): build the model, serve, close
+        the model; returns after ``request_stop()`` (or when the model failed: ``error``). For a process that owns
+        a device: the thread that opens the device must be the one in which the process later exits, because the
+        runtime releases the chips' locks at exit in the exiting thread (a device opened by a side thread aborts
+        there: "pthread_mutex_unlock failed() for mutex CHIP_IN_USE_n_PCIe errno: 1", serve_dev_L6 2026-11-23)."""
+        assert self._thread is None
+        self._thread = threading.current_thread()
+        with self._cv:
+            if self._stop_asked:  # asked to stop before anything was built: build nothing
+                self.error = "stopped before the model was built"
+                self.ready.set()
+                return
+            self._running = True
+        self._run()
+
+    def request_stop(self) -> None:
+        """Ask the loop to end, without waiting for it (any thread but a signal handler: it takes a lock)."""
+        with self._cv:
+            self._stop_asked = True
+            self._running = False
+            self._cv.notify_all()
+
     def stop(self, timeout: Optional[float] = None) -> bool:
         """Ask the device thread to end and wait for it: it finishes the pass it is in (or the factory, when the
         model is still being built), ends the requests, closes the model (``model.close()`` when it has one) and
         returns. ``timeout`` None waits as long as that takes: a process must not exit while the thread is inside
         the device. Returns True when the thread has ended."""
-        with self._cv:
-            self._running = False
-            self._cv.notify_all()
+        self.request_stop()
         if self._thread is None:
+            return True
+        if self._thread is threading.current_thread():  # run_here's own thread: it has returned from the loop
             return True
         t0 = time.perf_counter()
         while self._thread.is_alive():

@@ -41,6 +41,7 @@ import json
 import logging
 import os
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -445,7 +446,9 @@ class DecodeServer:
     async def stats_json(self, request):
         return web.json_response(self.stats())
 
-    def app(self) -> web.Application:
+    def app(self, own_thread: bool = True) -> web.Application:
+        """own_thread: the decode loop runs in a thread this application starts and stops (tests; models without a
+        device). False: the caller runs ``loop_.run_here()`` in its own (main) thread and stops it (``main``)."""
         app = web.Application(client_max_size=256 << 20)
         app.router.add_post("/v1/chat/completions", self.chat)
         app.router.add_post("/v1/completions", self.completions)
@@ -455,7 +458,8 @@ class DecodeServer:
 
         async def on_start(app):
             self.aio = asyncio.get_running_loop()
-            self.loop_.start()
+            if own_thread:
+                self.loop_.start()
 
         async def on_shutdown(app):
             # Before the HTTP server waits for its connections: the device thread ends the pass it is in, ends the
@@ -469,34 +473,90 @@ class DecodeServer:
                 (self.out / "stats_final.json").write_text(json.dumps(self.stats(), indent=1))
 
         app.on_startup.append(on_start)
-        app.on_shutdown.append(on_shutdown)
+        if own_thread:
+            app.on_shutdown.append(on_shutdown)
         app.on_cleanup.append(on_cleanup)
         return app
 
-    def install_signal_handlers(self, app: web.Application) -> None:
-        """SIGTERM / SIGINT: the first one starts the shutdown above; later ones are logged and change nothing, so
-        that an impatient second signal cannot end the process while the device thread is inside the device.
-        (aiohttp's own handlers raise on every signal, also in the middle of the cleanup.)"""
-        import signal
 
-        from aiohttp.web_runner import GracefulExit
+class HttpThread:
+    """The HTTP side in a thread of its own, so that the process's MAIN thread is the one that owns the model."""
 
-        state = {"stopping": False}
+    def __init__(self, app: web.Application, host: str, port: int):
+        self.app, self.host, self.port = app, host, port
+        self._up, self._err, self._aio, self._stop = threading.Event(), None, None, None
+        self._thread = threading.Thread(target=self._run, name="http", daemon=True)
 
-        def handle(name):
-            if state["stopping"]:
-                log.warning("%s again: already shutting down, waiting for the device thread; not exiting early", name)
+    def _run(self) -> None:
+        aio = self._aio = asyncio.new_event_loop()
+        asyncio.set_event_loop(aio)
+        self._stop = asyncio.Event()
+
+        async def main():
+            runner = web.AppRunner(self.app, handle_signals=False, handler_cancellation=True)
+            try:
+                await runner.setup()
+                await web.TCPSite(runner, self.host, self.port).start()
+            except BaseException as e:  # the port is taken, ...: start() raises it in the main thread
+                self._err = e
+                self._up.set()
+                await runner.cleanup()
                 return
-            state["stopping"] = True
-            log.info("%s: shutting down", name)
-            raise GracefulExit()
+            self._up.set()
+            await self._stop.wait()
+            await runner.cleanup()
 
-        async def on_start(app):
-            aio = asyncio.get_running_loop()
-            for sig in (signal.SIGTERM, signal.SIGINT):
-                aio.add_signal_handler(sig, handle, sig.name)
+        try:
+            aio.run_until_complete(main())
+        finally:
+            self._up.set()
+            aio.close()
 
-        app.on_startup.append(on_start)
+    def start(self) -> None:
+        self._thread.start()
+        self._up.wait()
+        if self._err is not None:
+            raise self._err
+
+    def stop(self) -> None:
+        """End the HTTP side (its handlers have returned: the loop ended their requests) and wait for the thread."""
+        t0 = time.time()
+        while self._thread.is_alive():
+            try:
+                self._aio.call_soon_threadsafe(self._stop.set)
+            except RuntimeError:  # the event loop is closed already
+                pass
+            self._thread.join(30.0)
+            if self._thread.is_alive():
+                log.warning("waiting for the HTTP thread to end (%.0f s)", time.time() - t0)
+
+
+def install_signal_handlers(server: "DecodeServer") -> threading.Event:
+    """SIGTERM / SIGINT in the main thread: the first one asks the decode loop to end (it finishes the pass it is in,
+    ends the requests, closes the model); later ones are logged and change nothing, so that an impatient second
+    signal cannot end the process while the model is inside the device. The handler itself only starts a thread:
+    it runs between two bytecodes of the main thread, which may hold the loop's or the logging's locks.
+    Returns the event that is set by the first signal."""
+    import signal
+
+    stopping = threading.Event()
+
+    def first(name):
+        log.info("%s: shutting down", name)
+        server.loop_.request_stop()
+
+    def again(name):
+        log.warning("%s again: already shutting down, waiting for the device thread; not exiting early", name)
+
+    def handle(signum, frame):
+        name = signal.Signals(signum).name
+        target = again if stopping.is_set() else first
+        stopping.set()
+        threading.Thread(target=target, args=(name,), name="signal", daemon=True).start()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, handle)
+    return stopping
 
 
 def parse_value(text: str):
@@ -537,12 +597,20 @@ def main(argv=None) -> None:
     log.info(
         "hy4 decode-only server on %s:%d, model %s %s, greedy decoding", args.host, args.port, factory.spec, kwargs
     )
-    app = server.app()
-    server.install_signal_handlers(app)
+    # The model (the device) belongs to the MAIN thread: it is built, stepped and closed here, and the process
+    # exits in the thread that opened the device (DecodeLoop.run_here). The HTTP side runs in a thread of its own.
+    http = HttpThread(server.app(own_thread=False), args.host, args.port)
+    stopping = install_signal_handlers(server)
+    http.start()
     try:
-        web.run_app(app, host=args.host, port=args.port, print=None, handle_signals=False, handler_cancellation=True)
+        server.loop_.run_here()
+        if not stopping.is_set():  # the model failed (its factory or a pass): answer 503 until told to stop
+            log.error("the decode loop ended by itself (%s); serving errors until SIGTERM", server.loop_.error)
+            while not stopping.wait(1.0):
+                pass
     finally:
-        server.loop_.stop()  # whatever ended the HTTP side: never leave while the device thread is alive
+        log.info("the device thread has ended (model closed: %s)", server.loop_.closed)
+        http.stop()
         log.info("exit: device thread ended, model closed: %s", server.loop_.closed)
 
 
