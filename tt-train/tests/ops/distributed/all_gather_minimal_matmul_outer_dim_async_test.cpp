@@ -42,9 +42,9 @@ constexpr uint32_t kClusterAxis = 0;
 constexpr uint32_t kRingSize = 4;
 constexpr uint32_t kCalls = 4;
 
-class AllGatherMinimalMatmulOuterDimAsyncTest : public ttml::test_utils::MeshFixture {
+class Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest : public ttml::test_utils::MeshFixture {
 protected:
-    AllGatherMinimalMatmulOuterDimAsyncTest() : MeshFixture(tt::tt_metal::distributed::MeshShape(kRingSize, 1)) {
+    Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest() : MeshFixture(tt::tt_metal::distributed::MeshShape(kRingSize, 1)) {
     }
 
     void SetUp() override {
@@ -463,7 +463,7 @@ void cache_hit_with_other_semaphores(const Shape& s, bool gather_in0) {
 // One semaphore set serves calls of any shape, with either operand gathered, back to back. The injectors that count on
 // it sit on row 0 of the grid for the shapes that gather in1 and for the second one that gathers in0, and on column 0
 // for the first one that gathers in0.
-TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, SharedSemaphoresAcrossShapes) {
+TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, SharedSemaphoresAcrossShapes) {
     auto* device = &ttml::autograd::ctx().get_device();
     struct Case {
         Shape shape;
@@ -535,17 +535,17 @@ TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, SharedSemaphoresAcrossShapes) {
     }
 }
 
-TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, CacheHitWithOtherSemaphores) {
+TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, CacheHitWithOtherSemaphores) {
     cache_hit_with_other_semaphores({256, 512, 1024}, false);
 }
 
-TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsCacheHitWithOtherSemaphores) {
+TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsCacheHitWithOtherSemaphores) {
     cache_hit_with_other_semaphores({1024, 512, 256}, true);
 }
 
 // gather_in0 is part of the program: the same three tensors give input @ gathered^T without it and its transpose,
 // gathered @ input^T, with it.
-TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, GatherIn0IsAnotherProgram) {
+TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, GatherIn0IsAnotherProgram) {
     auto* device = &ttml::autograd::ctx().get_device();
     const Shape s{256, 512, 1024};
     const Problem p = make_problem(s);
@@ -584,7 +584,7 @@ TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, GatherIn0IsAnotherProgram) {
 }
 
 // The checks that gather_in0 adds or changes.
-TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsRejectsBadOperandShapes) {
+TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsRejectsBadOperandShapes) {
     auto* device = &ttml::autograd::ctx().get_device();
     const Shape s{256, 256, 512};
     const Problem p = make_problem(s, true);
@@ -622,7 +622,7 @@ TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsRejectsBadOperandShape
         ThrowsMessage<std::runtime_error>(HasSubstr("persistent_gather_buffer shape")));
 }
 
-TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, SequenceParallelGathersTheActivation) {
+TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, SequenceParallelGathersTheActivation) {
     auto* device = &ttml::autograd::ctx().get_device();
     const auto shard = ttnn::distributed::shard_tensor_to_mesh_mapper(*device, 0, kClusterAxis);
     for (const SequenceParallelLayer& layer : kSequenceParallelLayers) {
@@ -648,7 +648,7 @@ TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, SequenceParallelGathersTheActiva
     }
 }
 
-TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, NarrowStripes4D) {
+TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, NarrowStripes4D) {
     auto* device = &ttml::autograd::ctx().get_device();
     const auto replicate = ttnn::distributed::replicate_tensor_to_mesh_mapper(*device);
     const auto shard = ttnn::distributed::shard_tensor_to_mesh_mapper(*device, 0, kClusterAxis);
@@ -665,7 +665,7 @@ TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, NarrowStripes4D) {
     }
 }
 
-TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, TinyShapes) {
+TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, TinyShapes) {
     auto* device = &ttml::autograd::ctx().get_device();
     const auto replicate = ttnn::distributed::replicate_tensor_to_mesh_mapper(*device);
     const auto shard = ttnn::distributed::shard_tensor_to_mesh_mapper(*device, 0, kClusterAxis);
@@ -690,7 +690,7 @@ TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, TinyShapes) {
     }
 }
 
-TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, ShortLastKBlockAfterFullChunks) {
+TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, ShortLastKBlockAfterFullChunks) {
     auto* device = &ttml::autograd::ctx().get_device();
     const auto replicate = ttnn::distributed::replicate_tensor_to_mesh_mapper(*device);
     const auto shard = ttnn::distributed::shard_tensor_to_mesh_mapper(*device, 0, kClusterAxis);
@@ -710,7 +710,7 @@ TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, ShortLastKBlockAfterFullChunks) 
 
 // A 4-column matmul grid with 2 links has a fabric sender in every column of the sink row, and this shape turns the
 // grid so that the in1 injectors are column 0: one core is both, and its two counters share each semaphore.
-TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, SenderSharesACoreWithAnInjector) {
+TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, SenderSharesACoreWithAnInjector) {
     auto* device = &ttml::autograd::ctx().get_device();
     const Shape s{128, 512, 3840};
     const Problem p = make_problem(s);
@@ -724,18 +724,18 @@ TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, SenderSharesACoreWithAnInjector)
     }
 }
 
-TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, Small) {
+TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, Small) {
     sweep({256, 512, 1024});
 }
 
 // gather_in0: the first operand is the gathered one, sharded along its rows.
-TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsSmall) {
+TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsSmall) {
     sweep({1024, 512, 256}, true);
 }
 
 // Stripes of one to three tiles, so that most chains of the gathered operand are empty, with and without a short last
 // K block (320 = 8 + 2 tiles).
-TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsTinyShapes) {
+TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsTinyShapes) {
     for (const uint32_t K : {32U, 256U, 320U}) {
         for (const uint32_t M : {128U, 256U, 384U}) {
             const Problem p = make_problem({M, K, 128}, true);
@@ -752,7 +752,7 @@ TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsTinyShapes) {
     }
 }
 
-TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsShortLastKBlockAfterFullChunks) {
+TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsShortLastKBlockAfterFullChunks) {
     // K = 20 and 34 tiles: a K chunk of 2 and of 4 whole K blocks, then a chunk that is one short K block.
     for (const auto& s : std::array<Shape, 2>{{{2048, 640, 128}, {256, 1088, 128}}}) {
         const Problem p = make_problem(s, true);
@@ -768,7 +768,7 @@ TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsShortLastKBlockAfterFu
 // Blocks smaller than a chain's piece of the gathered rows and than a core's range of N: a hop region is cut into
 // several M blocks (equal ones with M block 4, unequal with 2), every core has a full and a partial N block, and the
 // subblocks are 2x2 with a short last one. No other gather_in0 test compares a core's second N block.
-TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsSeveralBlocksPerCore) {
+TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsSeveralBlocksPerCore) {
     const Problem p = make_problem({4096, 512, 960}, true);
     const Operands operands = make_operands(p, true);
     for (const Block& block : {Block{4, 8, 2, 2, 2}, Block{2, 8, 2, 2, 2}}) {
@@ -783,7 +783,7 @@ TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsSeveralBlocksPerCore) 
 
 // As SenderSharesACoreWithAnInjector, with gather_in0: this shape keeps the grid as it is, so that the in0 injectors,
 // which now wait for the stripes, are column 0.
-TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsSenderSharesACoreWithAnInjector) {
+TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsSenderSharesACoreWithAnInjector) {
     const Problem p = make_problem({3840, 512, 128}, true);
     const Operands operands = make_operands(p, true);
     for (const auto topology : {ttnn::ccl::Topology::Ring, ttnn::ccl::Topology::Linear}) {
@@ -803,7 +803,7 @@ TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsSenderSharesACoreWithA
 
 // The sequence-parallel use without transposes: the activation [sequence, hidden] is gathered along the sequence and
 // each device multiplies it by its own weight shard, stored [n, hidden], into its [sequence, n] slice of the output.
-TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, SequenceParallelGathersTheActivationRows) {
+TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, SequenceParallelGathersTheActivationRows) {
     auto* device = &ttml::autograd::ctx().get_device();
     const auto shard = ttnn::distributed::shard_tensor_to_mesh_mapper(*device, 0, kClusterAxis);
     for (const SequenceParallelLayer& layer : kSequenceParallelLayers) {
@@ -846,7 +846,7 @@ TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, SequenceParallelGathersTheActiva
 
 // As above with the second operand stored the other way and with leading dims: wherever its N sits in the input, the
 // label has to name the output's last dim, and every device its own slice of N.
-TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsLabelFollowsTheShardedInput) {
+TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsLabelFollowsTheShardedInput) {
     auto* device = &ttml::autograd::ctx().get_device();
     const Shape s{256, 256, 512};
     const Problem p = make_problem(s, true);
@@ -895,7 +895,7 @@ TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsLabelFollowsTheSharded
 // The gathered operand can stay sharded along N on a mesh axis the op does not gather over. Here that is the fixture's
 // second axis, of one device: every device holds the same [N, K], the gather joins the four copies, and the output's
 // label has to name the output's last dim on that axis, although N is dim 0 of the gathered tensor.
-TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, LabelFollowsAGatheredOperandShardedOnAnotherAxis) {
+TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, LabelFollowsAGatheredOperandShardedOnAnotherAxis) {
     auto* device = &ttml::autograd::ctx().get_device();
     const Shape s{256, 512, 256};
     const Problem p = make_problem(s);
@@ -940,15 +940,15 @@ const LargeCase kLargeCases[] = {
     {"GatherRowsW1_8192x4096x2752", 1, {8192, 4096, 2752}, true},
 };
 
-class AllGatherMinimalMatmulOuterDimAsyncLargeTest : public AllGatherMinimalMatmulOuterDimAsyncTest,
-                                                     public ::testing::WithParamInterface<LargeCase> {};
+class Mesh4x1AllGatherMinimalMatmulOuterDimAsyncLargeTest : public Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest,
+                                                            public ::testing::WithParamInterface<LargeCase> {};
 
 std::string CaseName(const ::testing::TestParamInfo<LargeCase>& info) {
     return info.param.name;
 }
 }  // namespace
 
-TEST_P(AllGatherMinimalMatmulOuterDimAsyncLargeTest, MatchesReference) {
+TEST_P(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncLargeTest, MatchesReference) {
     const LargeCase& c = GetParam();
     const Shape& s = c.shape;
     auto* device = &ttml::autograd::ctx().get_device();
@@ -974,4 +974,7 @@ TEST_P(AllGatherMinimalMatmulOuterDimAsyncLargeTest, MatchesReference) {
 }
 
 INSTANTIATE_TEST_SUITE_P(
-    LlamaShapes, AllGatherMinimalMatmulOuterDimAsyncLargeTest, ::testing::ValuesIn(kLargeCases), CaseName);
+    Mesh4x1LlamaShapes,
+    Mesh4x1AllGatherMinimalMatmulOuterDimAsyncLargeTest,
+    ::testing::ValuesIn(kLargeCases),
+    CaseName);
