@@ -432,6 +432,8 @@ def recorded_cases(unions=UNIONS, samples=200000, seed=0):
     cache = DUMP / f"recorded_cases_{samples}_{seed}.pt"
     if cache.is_file():
         return torch.load(cache)
+    if not Path(PICKS).is_file():
+        pytest.skip(f"no recorded router picks at {PICKS} (a board run of the model records them)")
     d = torch.load(PICKS)
     names = list(d)
     P = {k: d[k]["picks"].long() for k in names}
