@@ -533,7 +533,7 @@ class Qwen38FlashNextModel:
         if not mixers or self.slots is None:
             return
         if self.gdn_selection is None:
-            self.gdn_selection = GdnSlotSelection(self.mesh, self.rows, self.cols)
+            self.gdn_selection = GdnSlotSelection(self.mesh, self.rows, self.cols, mixers[0].K)
         grows = self.gdn_selection.slots < k + 1
         if grows or any(m._row_ahead is None for m in mixers):
             assert not self.traces_exist(), f"GDN prefix slots for k={k} after a trace was captured: prepare first"
@@ -541,17 +541,19 @@ class Qwen38FlashNextModel:
             for m in mixers:
                 m.enable_prefix_slots(self.gdn_selection, max(k, self.gdn_selection.slots - 1))
             self.gdn_selection.slots = max(k + 1, self.gdn_selection.slots)
+            self.gdn_selection.write(self.gdn_selection.values)  # sel = 0 (settled): conv_select at the new width
             self._settle_all(mixers)  # compiles it (sel = 0: the identity into the live slot)
             logger.info(
                 f"GDN prefix slots: {self.gdn_selection.slots} per user, "
                 f"{sum(m.prefix_slot_bytes() for m in mixers) / 2**20:.0f} MiB per chip"
             )
 
-    def select_gdn_slots(self, kept):
-        """After a verify step with the prefix scan: kept int [rows, cols] (1 .. k + 1 inputs kept; k + 1 for a user
-        without inputs) -> each user's next pass starts from slot kept - 1. Nothing without the scan."""
+    def select_gdn_slots(self, kept, active):
+        """After a verify step with the prefix scan: kept int [rows, cols] (1 .. k + 1 inputs kept), active bool [rows,
+        cols] (the users that took the step) -> each active user's next pass starts from slot kept - 1, a held user's
+        from slot 0 (gdn_slots.selection_after_commit). Nothing without the scan."""
         if self.gdn_selection is not None:
-            self.gdn_selection.write(selection_after_commit(kept))
+            self.gdn_selection.write(selection_after_commit(kept, active))
 
     def settle_gdn_slots(self):
         """Every user's GDN state back into the live slot (before plain decode, prefill or the prefix cache read it);

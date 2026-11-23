@@ -13,8 +13,17 @@ any of it runs, Qwen38FlashNextModel.settle_gdn_slots moves each user's selected
 token of zeros, beta = g = 0: the step is the identity, h * exp(0) + k^T * 0) and writes sel = 0. The GDN asserts it is
 settled where it reads the live state (pending).
 
-A user that takes no input of a step (held) has beta = g = 0 on every input, so every slot gets its state unchanged and
-any sel is right for it.
+A user that takes no input of a step (held) has beta = g = 0 on every input, so every slot gets its recurrent state
+unchanged; its conv window stays only in the live slot (below), so its sel after the step is 0.
+
+The conv window (K taps, the last K - 1 conv inputs and the current one) takes the same slot rule without copies of its
+own: after a pass, the live window (Qwen38GatedDeltaNet._row_conv) holds the window after input 0 and the layer's conv
+ahead rows (_conv_ahead) hold inputs 1 .. k. Stacked, [live taps 0 .. K - 1; inputs 1 .. k] is the pass's whole input
+sequence E (E[t + j] = tap j of the window after input t), so the window after input t is rows t .. t + K - 1 of it.
+The next pass (and settle) takes each user's start window from there with one exact one-hot matmul (conv_select: the
+host builds it from sel, conv_selection_host), so the window shift for the accepted count costs no commit either. At
+sel = 0 conv_select picks the live window itself: plain decode and prefill, which write only the live window, need
+nothing more than sel = 0.
 """
 
 import torch
@@ -24,12 +33,14 @@ from models.demos.qwen38_flash_next.tt.fused.gdn_verify import SEL_WIDTH
 from models.demos.qwen38_flash_next.tt.slots import SlotDecodeInputs, chip_blocks
 
 
-def selection_after_commit(kept):
-    """kept int [rows, cols] (1 .. k + 1 inputs each user keeps; a user without inputs: any) -> sel [rows, cols]: the
-    slot of the state after the kept inputs."""
+def selection_after_commit(kept, active):
+    """kept int [rows, cols] (1 .. k + 1 inputs each user keeps), active bool [rows, cols] (the users that took the
+    step) -> sel [rows, cols]: the slot of the state after the kept inputs; 0 for a held user (its conv window is only
+    in the live slot, and every slot has its recurrent state)."""
     kept = torch.as_tensor(kept, dtype=torch.long)
-    assert bool((kept >= 1).all()), f"kept {kept.tolist()}: every user keeps at least its first input"
-    return kept - 1
+    active = torch.as_tensor(active, dtype=torch.bool)
+    assert bool((kept[active] >= 1).all()), f"kept {kept.tolist()}: every active user keeps at least its first input"
+    return torch.where(active, kept - 1, torch.zeros_like(kept))
 
 
 def selection_host_values(sel):
@@ -42,11 +53,29 @@ def selection_host_values(sel):
     return row[:, None, None, None, None, :].expand(rows, cols, 1, 1, 1, SEL_WIDTH).to(torch.int32).contiguous()
 
 
-class GdnSlotSelection:
-    """The sel tensor of a model (uint32 ROW_MAJOR [1, 1, 1, SEL_WIDTH] per chip, DRAM) and its host copy."""
+def conv_source_rows(taps, slots, cols):
+    """Rows of a conv source [live taps 0 .. taps - 1; ahead inputs 1 .. slots - 1], cols users each (per chip)."""
+    return (taps + slots - 1) * cols
 
-    def __init__(self, mesh, rows, cols):
-        self.mesh, self.rows, self.cols = mesh, rows, cols
+
+def conv_selection_host(sel, taps, slots):
+    """sel int [rows, cols] -> one-hot [rows, cols, 1, taps * cols, conv_source_rows] (chip (r, c): mesh row r's): row
+    j * cols + b (tap j of user b's start window) picks source row (sel[b] + j) * cols + b, the tap j of the window
+    after input sel[b] of the pass that wrote the source."""
+    rows, cols = sel.shape
+    select = torch.zeros(rows, taps * cols, conv_source_rows(taps, slots, cols))
+    mesh_row, users = torch.arange(rows)[:, None], torch.arange(cols)[None, :]
+    for j in range(taps):
+        select[mesh_row, j * cols + users, (sel + j) * cols + users] = 1.0
+    return select[:, None, None].expand(rows, cols, 1, *select.shape[1:]).contiguous()
+
+
+class GdnSlotSelection:
+    """The sel tensor of a model (uint32 ROW_MAJOR [1, 1, 1, SEL_WIDTH] per chip, DRAM), the conv window's one-hot
+    select (bf16 TILE [1, taps * cols, conv_source_rows] per chip, conv_selection_host) and their host copy."""
+
+    def __init__(self, mesh, rows, cols, conv_taps):
+        self.mesh, self.rows, self.cols, self.conv_taps = mesh, rows, cols, conv_taps
         self.slots = 1  # the slots every GDN layer has (1 + its ahead blocks); a write may not select beyond
         self.values = torch.zeros(rows, cols, dtype=torch.long)
         self._inputs = SlotDecodeInputs()  # one fixed tensor: traces read it where they were captured
@@ -55,6 +84,10 @@ class GdnSlotSelection:
     @property
     def tensor(self):
         return self._inputs.tensors["sel"]
+
+    @property
+    def conv_select(self):
+        return self._inputs.tensors["conv_select"]
 
     @property
     def pending(self):
@@ -74,6 +107,17 @@ class GdnSlotSelection:
             mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=(self.rows, self.cols), dims=(0, 1)),
         )
         self._inputs.write(self.mesh, "sel", host)
+        select = conv_selection_host(sel, self.conv_taps, self.slots)
+        old = self._inputs.tensors.get("conv_select")
+        if old is not None and tuple(old.shape)[-1] != select.shape[-1]:  # the slots grew (before any trace: prepare)
+            ttnn.deallocate(self._inputs.tensors.pop("conv_select"))
+        host_select = ttnn.from_torch(
+            chip_blocks(select),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=(self.rows, self.cols), dims=(0, 1)),
+        )
+        self._inputs.write(self.mesh, "conv_select", host_select)
         self.values = sel.clone()
 
     def free(self):

@@ -109,7 +109,7 @@ class SlotVerifyTrace:
         assert bool(((kept >= 1) & (kept <= k + 1)).all()), f"kept {kept.tolist()} outside 1..{k + 1}"
         t0 = time.perf_counter()
         # Every step with the GDN prefix scan: each user's slot (a small write, queued behind the verify replay).
-        model.select_gdn_slots(kept)
+        model.select_gdn_slots(kept, active)
         if bool((kept <= k).any()):
             self.masks.write(kept)
             # Not waited for: the next step's input writes queue behind it on DECODE_CQ (in order), so the host

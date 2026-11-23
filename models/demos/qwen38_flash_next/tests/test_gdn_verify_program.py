@@ -284,7 +284,7 @@ def test_a_held_user_keeps_its_state_in_every_slot():
 # ------------------------------------------------------------------------------------------------ wiring
 def test_sel_is_kept_minus_one():
     kept = torch.tensor([[1, 4, 2, 3], [4, 4, 1, 1]])
-    assert torch.equal(selection_after_commit(kept), kept - 1)
+    assert torch.equal(selection_after_commit(kept, torch.ones_like(kept, dtype=torch.bool)), kept - 1)
 
 
 def test_sel_rows_hold_their_mesh_rows_users():
@@ -304,11 +304,13 @@ def _gdn_layer(scan_ready):
 
 
 @pytest.mark.parametrize("scan_ready", [False, True])
-def test_verify_snapshots_leave_the_recurrent_state_out_only_with_the_scan(scan_ready):
+def test_verify_snapshots_leave_the_gdn_state_out_only_with_the_scan(scan_ready):
+    """With the scan the recurrent state and the conv window are both in prefix slots (tests/test_gdn_verify_rows.py):
+    nothing of the layer is snapshot; without it both roll back by snapshot."""
     layer, rec = _gdn_layer(scan_ready)
     recorded = [t for _, t, _ in verify_recorded_states(layer)]
     assert (rec in recorded) is not scan_ready
-    assert all(w in recorded for w in layer.attention._row_conv)  # the conv windows still roll back by snapshot
+    assert all((w in recorded) is not scan_ready for w in layer.attention._row_conv)
 
 
 def test_the_scan_switch_is_off_by_default():

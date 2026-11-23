@@ -50,13 +50,12 @@ def mixer_rollback_states(layer):
 
 
 def verify_recorded_states(layer):
-    """What a one-pass verify step snapshots after each input of the layer: mixer_rollback_states, but for a GDN layer
-    with the prefix scan (Qwen38GatedDeltaNet.scan_ready) the recurrent state, which the scan leaves in prefix slot t
-    (tt/gdn_slots.py). commit_device skips a state the snapshots do not hold."""
-    states = mixer_rollback_states(layer)
+    """What a one-pass verify step snapshots after each input of the layer: mixer_rollback_states, but nothing of a GDN
+    layer with the prefix scan (Qwen38GatedDeltaNet.scan_ready), which leaves its recurrent state and conv window
+    after input t in prefix slot t (tt/gdn_slots.py). commit_device skips a state the snapshots do not hold."""
     if layer.is_linear and layer.attention.scan_ready:
-        return [s for s in states if s[1] is not layer.attention._row_rec]
-    return states
+        return []
+    return mixer_rollback_states(layer)
 
 
 def ple_rollback_states(layer):
@@ -284,7 +283,7 @@ class _Verifier:
         try:
             assert bool(((kept >= 1) & (kept <= k + 1)).all()), f"kept {kept.tolist()} outside 1..{k + 1}"
             if self.uses_gdn_slots:
-                model.select_gdn_slots(kept)  # every step: the slot of each user's kept state
+                model.select_gdn_slots(kept, active)  # every step: the slot of each user's kept state
             if bool((kept <= k).any()):
                 select_states(model, snapshots, kept)
                 restore_contexts(model, contexts, kept, k)
