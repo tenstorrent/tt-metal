@@ -2671,3 +2671,58 @@ times are estimates from the step of record's jobs and the mock's build times):
 Stop at the first job that does not end as expected; after any timeout stop all device work and say so (no
 reset, no tt-smi). What decides between a defect and a format loss: the host control of section 55 (test_golden
 logs it per lost token).
+
+## 57. On the board: 6 layers, the P31 golden from an empty context (2026-11-23 15:39 to 15:58 UTC; logs `mf_dm_L6_s3`, `mf_dm_L6_P31`, `mf_dm_L6_P31_tr`, `mf_dm_L6_P31_tr2`; health pair 82 clean)
+
+Every job alone, `board_quiet.sh` before and after, its mock run first (`mf_dm_mock_L6_s3`, `_L6_b`, `_L6_tr`,
+`_L6_tr2`; at 78 layers `mf_dm_mock_L78`: 299 programs a step, 13 program-cache entries, L1 tensors 570,880 B a
+core, built in 705 s on a loaded host). No timeout, no status left by any job.
+- **Job 1, the first run of the composition** (`mf_dm_L6_s3`, 115 s, passed at its first run): 8 rows at positions 0,
+  1, 2; the first two steps program by program: after every cut of layers 0, 1, 5 each row's table on the 32 chips
+  is exactly positions 0 .. p (contexts 1 and 2), the merge's flags without a time-out, both sets' words at rest
+  after every P2, the MLP's after every MLP program, everything at rest after HEAD; the third step launched whole.
+  Tokens out 24415, 40271, 81723 on all 8 rows; canaries 126 runs, 0 found, 0 time-outs. So a full program set on
+  the shared set's arena, full and shared layers alternating, the scan / merge / cut between the step's programs,
+  the appends in every layer of a zeroed store and position 0 all ran. Health pair 82 (one-chip compute test, the
+  32-chip collective test) passed after it.
+- **Job 3, untraced** (`mf_dm_L6_P31`, 226 s): 62 steps (30 prompt steps, the golden's 32 steps teacher-forced), 34
+  of them program by program: EVERY selection exact (layers 0, 1, 5; contexts 1, 2 and 31 to 62: positions 0 .. p,
+  the step's own position in it, read from the cut's tables on 32 chips), every status at rest, canaries 2,604
+  runs = 62 steps x 6 layers x 7 heads, 0 found. At the golden's 32 steps, the 8 rows giving the same token on all
+  32:
+| 6 layers, P31, the golden's 32 steps | logits pcc vs the golden (min) | greedy token = the golden's | lost steps |
+|---|---|---|---|
+| the reference against itself, batch of 2 against 1 (section 35) | 0.999924 (0.99828) | 30 | |
+| host control of this form, near.exact (`mf_own_L6_P31`) | 0.999338 (0.996135) | 31 | 4 |
+| host control of this form, near.bfp4 = the device's formats | 0.997333 (0.993121) | 30 | 4, 25 |
+| the shared form's device on HF's rows x 1.0430 (section 35) | 0.996928 (0.99280) | 28 | 4, 18, 23, 25 |
+| **DecodeModel on the board, its own rows from position 0** | **0.996581 (0.989046)** | **27** | 4, 17, 18, 23, 25 |
+  Device logits against the control's (near.bfp4): pcc 0.998841 (min 0.994529); the device's token = the control's
+  on 29 of 32 steps. The five lost steps, the golden's token minus the best other token in each one's own logits:
+| step | the golden's margin | control near.bfp4 | the shared form's device | this device |
+|---|---|---|---|---|
+| 4 | 0.019 | -0.561 | -0.208 | lost (its own margin 0.24) |
+| 17 | 0.361 | +0.027 | +0.207 | lost (0.212) |
+| 18 | 0.095 | +0.062 | -0.052 | lost (0.054) |
+| 23 | 0.155 | +0.141 | -0.179 | lost (0.096) |
+| 25 | 0.031 | -0.010 | -0.073 | lost (0.043) |
+  Steps 4 and 25 are lost by the formats in the control itself. 18 and 23 are lost by the shared form's device too
+  (its other formats: BFP8 projections, BF16 partials and merges, which the control does not model). Step 17 is
+  the one this form adds: on its own rows the control keeps the golden's token by 0.027 logits only (0.361 in the
+  golden), and the device's distance from its control at the other steps is of that size or larger (step 23: +0.141
+  in the control, -0.179 on the shared form's device). Read: FORMAT LOSSES, no defect; the device sits 0.0003 in
+  logits pcc and one near-tie below the shared form on HF's rows, with every cache row now its own. In every lost
+  step the device's token is the golden's runner-up (rank 1 in the golden's logits).
+- **Job 4, the step as one trace**: the first run (`mf_dm_L6_P31_tr`) passed its checks and was WRONG: 25 of 32
+  tokens, logits pcc 0.993415, and the captured step's ids were the step before's (40271 again at position 2).
+  A trace capture records the step's programs and runs none of them (DecodeModel had taken the capture for that
+  step's run), so position 2's rows and keys were never appended and every later step attended a zero row; the
+  canaries counted 2,562 runs = 61 steps. Fixed in `DecodeModel._step` (the captured step is the capture's first
+  replay); `check_runs` (the canaries' runs must be steps x layers x heads) now ends all three tests. Rerun
+  (`mf_dm_L6_P31_tr2`, 125 s): the same figures as the untraced job to every printed digit (216 of 256 row tokens,
+  logits pcc 0.996581, min 0.989046, the same 32 per-step values, the same lost steps, device against the control
+  0.998841 / 0.994529), canaries 2,604 runs; 62 steps took 13 s on the host with their writes and reads.
+**The board was taken again during that job**: another user's `VLLM::EngineCore` (pid 3477572) started at 15:55:42
+UTC, 12 s after `mf_dm_L6_P31_tr2` had started, and holds /dev/tenstorrent since (`board_quiet.sh` at 15:57:56: NOT
+QUIET). Our job ended normally with the figures above; no board job was started after it. Jobs 5 to 11 of section
+56 are not run.
