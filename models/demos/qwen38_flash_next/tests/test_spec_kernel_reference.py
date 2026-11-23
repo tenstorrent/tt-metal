@@ -7,7 +7,10 @@ against the per-token chain. No device.
   bitwise; the next pass from the state at `accepted` equals a chain that never saw the rejected tokens, bitwise;
   the conv windows after each token equal causal_conv1d_update's state chain;
 - attention: k + 1 queries in one pass equal k + 1 single-token passes; after a rejection, the next pass overwrites
-  the stale rows and equals a chain that never wrote them.
+  the stale rows and equals a chain that never wrote them;
+- QSA block sum: the prefix sums and closed blocks of one k + 1 token pass equal the one-token decode chain bitwise,
+  over block boundaries; after a rejection the next pass from the sum at `accepted` closes the same blocks a chain
+  without the rejected tokens closes; a query sees a block closed in its pass only from the closing token on.
 """
 
 import pytest
@@ -17,6 +20,8 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import causal_conv1d_updat
 from models.demos.qwen38_flash_next.tests.spec_kernel_reference import (
     conv_prefix_windows,
     gdn_prefix_scan,
+    qsa_block_scan,
+    qsa_visible_blocks,
     select_prefix,
     verify_attention,
 )
@@ -132,3 +137,62 @@ def test_rejected_rows_are_overwritten_by_the_next_pass():
         want = verify_attention(q[one][:, :, second], k_new[one][:, :, second], v_new[one][:, :, second], kc2, vc2,
                                 nxt[one], scaling)  # fmt: skip
         torch.testing.assert_close(out[one], want, rtol=1e-6, atol=1e-6)
+
+
+RATIO = 4  # the checkpoint's indexer_compress_ratio
+
+
+def _qsa_chain(acc, keys, start, tokens):
+    """One-token decode_static updates of one user over the given token indices (positions start, start + 1, ...)
+    -> (sums after each, {block row: pooled})."""
+    sums, closed = [], {}
+    for i, t in enumerate(tokens):
+        s, c = qsa_block_scan(acc, keys[:, t : t + 1], [start + i], RATIO)
+        acc = s[:, 0]
+        sums.append(acc)
+        closed.update({row: v for (_, row), v in c.items()})
+    return sums, closed
+
+
+@pytest.mark.parametrize("k", [0, 1, 3, 4])
+def test_qsa_prefix_sums_equal_the_one_token_chain_bitwise(k):
+    g = torch.Generator().manual_seed(4)
+    D, starts = 8, [5, 7, 8]  # mid-block, a block's last token, a block start: every boundary case at k >= 1
+    acc, keys = torch.randn(len(starts), D, generator=g), torch.randn(len(starts), k + 1, D, generator=g)
+    sums, closed = qsa_block_scan(acc, keys, starts, RATIO)
+    for b, p in enumerate(starts):
+        one = slice(b, b + 1)
+        chain_sums, chain_closed = _qsa_chain(acc[one], keys[one], p, range(k + 1))
+        for t in range(k + 1):
+            assert torch.equal(sums[b, t], chain_sums[t][0]), f"user {b} token {t}"
+        mine = {row: v for (bb, row), v in closed.items() if bb == b}
+        assert mine.keys() == chain_closed.keys(), f"user {b}"
+        assert all(torch.equal(mine[row], chain_closed[row]) for row in mine)
+
+
+def test_qsa_next_pass_from_the_accepted_sum_closes_the_chain_blocks():
+    k, D, p = 3, 8, 6  # the first pass closes block 1 at its token 1 (position 7)
+    g = torch.Generator().manual_seed(5)
+    acc, keys = torch.randn(1, D, generator=g), torch.randn(1, 2 * (k + 1), D, generator=g)
+    for accepted in range(k + 1):
+        sums, first_closed = qsa_block_scan(acc, keys[:, : k + 1], [p], RATIO)
+        nxt = p + accepted + 1
+        start = select_prefix(sums, torch.tensor([accepted]))
+        _, second_closed = qsa_block_scan(start, keys[:, k + 1 :], [nxt], RATIO)
+        kept = list(range(accepted + 1)) + list(range(k + 1, 2 * (k + 1)))
+        _, chain_closed = _qsa_chain(acc, keys, p, kept)
+        cache = {row: v for (_, row), v in first_closed.items()}
+        cache.update({row: v for (_, row), v in second_closed.items()})  # the next pass overwrites stale rows
+        for row, v in chain_closed.items():
+            assert torch.equal(cache[row], v), f"accepted {accepted}: block {row}"
+        stale = {row for (_, row) in first_closed} - set(chain_closed)
+        visible_later = qsa_visible_blocks([nxt], k + 1, 8, RATIO)[0].any(dim=0)
+        assert not any(visible_later[row] and row not in chain_closed for row in stale)
+
+
+def test_a_block_closed_in_the_pass_is_visible_from_its_closing_token_on():
+    p, T = 6, 4  # positions 6..9: position 7 closes block 1
+    visible = qsa_visible_blocks([p], T, 4, RATIO)[0]
+    assert visible[:, 0].all()  # block 0 (positions 0..3) closed before the pass
+    assert visible[:, 1].tolist() == [False, True, True, True]
+    assert not visible[:, 2:].any()

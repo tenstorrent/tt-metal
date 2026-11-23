@@ -13,6 +13,13 @@ S4, multi-query causal verify attention (verify_attention): k + 1 queries per us
 and values are written to the KV cache rows p..p+k first, then query t attends rows 0..p+t (causal among the new
 tokens; an optional per-query selection mask stands for the QSA indexer's). Rows past a user's accepted inputs stay
 stale: the next pass starts at p + a + 1 and writes them again before any query reads them.
+
+S4, QSA running block sum (qsa_block_scan): the indexer's per-user fp32 sum of the keys of the block in progress
+(tt/slot_attention.py decode_static: a token at a block start restarts it, the token closing a block stores sum / ratio
+to block row (pos + 1) // ratio - 1). Over k + 1 tokens it is a second prefix-state scan: the sum after every token
+(the next pass starts from the one at `accepted`), and the blocks closed inside the pass, which later queries of the
+same pass see (qsa_visible_blocks). A block closed by a rejected token is stale; it is closed again, by the same
+position, before any query at or past that position runs.
 """
 
 import torch
@@ -88,3 +95,32 @@ def verify_attention(q, k_new, v_new, k_cache, v_cache, start, scaling, selectio
     scores = (q.float() @ keys.transpose(-1, -2)) * scaling  # [B, Hq, T, L]
     scores = scores.masked_fill(~visible[:, None], float("-inf"))
     return scores.softmax(dim=-1) @ values
+
+
+def qsa_block_scan(acc, keys, start, ratio):
+    """The QSA indexer's running block sum over T = k + 1 tokens of each user.
+
+    acc fp32 [B, D]: the sum before the pass (the partial block ending at p - 1; ignored when p is a block start);
+    keys [B, T, D]: the pass's indexer keys; start int [B]: each user's p; ratio: tokens per block.
+    -> (prefix sums fp32 [B, T, D]: entry t is the sum after token t, so select_prefix(sums, accepted) is the next
+    pass's acc; closed: {(b, block row): pooled key fp32 [D] = sum / ratio}, the blocks a token of the pass closes)."""
+    start = torch.as_tensor(start, dtype=torch.long)
+    s = acc.to(torch.float32)
+    sums, closed = [], {}
+    for t in range(keys.shape[1]):  # decode_static's update, op for op: acc * keep + k
+        pos = start + t
+        keep = (pos % ratio != 0).to(torch.float32)[:, None]
+        s = s * keep + keys[:, t].to(torch.float32)
+        sums.append(s)
+        for b in torch.nonzero((pos + 1) % ratio == 0).flatten().tolist():
+            closed[(b, int(pos[b] + 1) // ratio - 1)] = s[b] * (1.0 / ratio)
+    return torch.stack(sums, dim=1), closed
+
+
+def qsa_visible_blocks(start, T, n_rows, ratio):
+    """bool [B, T, n_rows]: block row j is visible to query t of the pass (position p + t) when the block's last token
+    (j + 1) * ratio - 1 is at or before p + t (decode_static's `last_tokens > query` mask), so a block closed inside
+    the pass is seen by its closing token's query and the later ones, never by earlier ones."""
+    start = torch.as_tensor(start, dtype=torch.long)
+    last = (torch.arange(n_rows) + 1) * ratio - 1
+    return last[None, None, :] <= (start[:, None, None] + torch.arange(T)[None, :, None])
