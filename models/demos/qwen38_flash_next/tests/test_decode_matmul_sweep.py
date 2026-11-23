@@ -8,6 +8,10 @@ For each variant, in one process:
 - the first call compiles the program; a config the device rejects is recorded as an error, and the sweep continues;
 - the output is checked against a torch fp32 reference (PCC), and against the default program's output;
 - 2 warm-up calls, then 5 profiled calls between the start_<variant> / end_<variant> Tracy signposts.
+Every variant runs with the output dtype of the model's call (DecodeMatmul.output_dtype: fp32 for the router). For the
+DECODE_CONFIGS matmuls the last variants are the model's own call (matmul_configs.production_variants): "selected",
+the config decode_program_config() picks, at the call's input / output placement (L1 for the routed down projection
+with QWEN38_MOE_DECODE_L1), and "default_production", the default program at that placement.
 
 The results (shape, weight bytes, per-variant status, PCC, difference from the default) go to
 generated/qwen38_matmul_sweep/<matmul>.json. Run one matmul per process under Tracy, then join the two with
@@ -37,14 +41,19 @@ WARMUP_CALLS = 2
 PROFILED_CALLS = 5
 MIN_PCC = 0.999  # bf8_b weights over K = 2560 stay above it; a lower PCC means a wrong program, not rounding
 RESULTS_DIR = Path("generated/qwen38_matmul_sweep")
+# Device ops of one call (_call issues one matmul); perf/analyze_matmul_sweep.py checks each profiled span against it.
+OPS_PER_CALL = 1
 
 
 def _call(mm, variant, x, w, grid):
-    """One matmul as the sweep runs it. The default variant is the model's call today."""
+    """One matmul as the sweep runs it. The default variant is the model's call today. x: the input in DRAM and in L1
+    ({False: dram, True: l1}), variant.in_l1 picks one."""
     kwargs = dict(
         compute_kernel_config=compute_config(mm, variant.fp32_acc),
         memory_config=ttnn.L1_MEMORY_CONFIG if variant.out_l1 else ttnn.DRAM_MEMORY_CONFIG,
+        dtype=mm.output_dtype,
     )
+    x = x[variant.in_l1]
     if variant.config is not None:
         return ttnn.matmul(x, w, program_config=variant.config, **kwargs)
     if mm.activation is not None:
@@ -75,16 +84,29 @@ def test_decode_matmul_sweep(mesh_device, name):
     ref = x.float() @ w
     if mm.activation is not None:
         ref = getattr(torch, mm.activation)(ref)
-    x_tt = ttnn.from_torch(
-        x, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG
-    )
+    x_tt = {
+        in_l1: ttnn.from_torch(
+            x,
+            device=mesh_device,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=ttnn.L1_MEMORY_CONFIG if in_l1 else ttnn.DRAM_MEMORY_CONFIG,
+        )
+        for in_l1 in (False, True)
+    }
     w_tt = ttnn.from_torch(
         w, device=mesh_device, dtype=mm.weight_dtype, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG
     )
 
     records, default_out = [], None
     for variant in sweep_variants(mm, grid):
-        record = {"variant": variant.name, "fp32_acc": variant.fp32_acc, "out_l1": variant.out_l1}
+        record = {
+            "variant": variant.name,
+            "fp32_acc": variant.fp32_acc,
+            "in_l1": variant.in_l1,
+            "out_l1": variant.out_l1,
+            "output_dtype": mm.output_dtype.name,
+        }
         if variant.config is not None:
             record["config"] = str(variant.config)
             record["host_check"] = check(mm, variant.config, grid, fp32_acc=variant.fp32_acc)
@@ -125,10 +147,12 @@ def test_decode_matmul_sweep(mesh_device, name):
         "n": mm.n,
         "batch": mm.batch,
         "weight_dtype": mm.weight_dtype.name,
+        "output_dtype": mm.output_dtype.name,
         "weight_bytes": mm.weight_bytes,
         "floor_us": mm.floor_us(),
         "calls_per_step": mm.calls_per_step,
         "profiled_calls": PROFILED_CALLS,
+        "ops_per_call": OPS_PER_CALL,
         "device_grid": [grid.x, grid.y],
         "variants": records,
     }

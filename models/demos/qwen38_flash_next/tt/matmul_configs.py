@@ -16,10 +16,13 @@ This module holds:
 - sweep_variants(): the candidates tests/test_decode_matmul_sweep.py measures. tests/test_matmul_configs.py checks
   them on the host.
 - DECODE_CONFIGS: the configs the model runs with QWEN38_DECODE_MATMUL_CONFIGS (tt/run_config.py, on by default),
-  selected at each call site by decode_program_config().
+  selected at each call site by decode_program_config(), in the one-user-per-chip layout only
+  (decode_configs_in_layout()); selected_decode_configs() reports what the calls of this process got.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+
+from loguru import logger
 
 import ttnn
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
@@ -59,6 +62,10 @@ class DecodeMatmul:
     batch: int = 1
     activation: str | None = None  # fused into the matmul in the model (HC W_up: sigmoid)
     calls_per_step: int = 1  # per decode step of the 48-layer model
+    output_dtype: object = ttnn.bfloat16  # the dtype the model's call asks for
+    # The model's call keeps its input and output in L1 (tt/moe.py decode_l1, QWEN38_MOE_DECODE_L1, on by default);
+    # False: DRAM interleaved.
+    production_l1: bool = False
 
     @property
     def tiles(self):
@@ -83,22 +90,42 @@ DECODE_MATMULS = {
     mm.name: mm
     for mm in (
         DecodeMatmul("routed_gate", 32, 2560, 16 * 640, ttnn.bfloat8_b, ttnn.MathFidelity.HiFi2, calls_per_step=48),
+        # In the model the input is a view of the gate / up activation [1, 1, 32, 16 * 640] (tt/moe.py split_experts,
+        # decode_glue): the same pages in the same order as a [1, 16, 32, 640] tensor of its own.
         DecodeMatmul(
-            "routed_down", 32, 640, 2560, ttnn.bfloat8_b, ttnn.MathFidelity.HiFi2, batch=16, calls_per_step=48
+            "routed_down",
+            32,
+            640,
+            2560,
+            ttnn.bfloat8_b,
+            ttnn.MathFidelity.HiFi2,
+            batch=16,
+            calls_per_step=48,
+            production_l1=True,
         ),
         DecodeMatmul(
             "hc_up", 32, 320, 4 * 2560, ttnn.bfloat16, ttnn.MathFidelity.HiFi4, activation="sigmoid", calls_per_step=96
         ),
-        # The routed experts at 1 token per mesh row (m = 1 x 8 rows), the row-layout decode at batch 1. The slot
-        # decode keeps m = 32 at any batch (4 slots per row, idle ones padded). m = 8 pads to the same single tile
-        # row: on the Galaxy (2026-11-17) every variant timed like at m = 32.
+        # The routed experts at 1 token per mesh row (m = 1 x 8 rows), the one-user-per-row decode. Swept only: that
+        # layout keeps the default programs (decode_configs_in_layout). The slot decode keeps m = 32 at any batch
+        # (4 slots per row, idle ones padded). m = 8 pads to the same single tile row: on the Galaxy (2026-11-17)
+        # every variant timed like at m = 32.
         DecodeMatmul("routed_gate_m8", 8, 2560, 16 * 640, ttnn.bfloat8_b, ttnn.MathFidelity.HiFi2, calls_per_step=48),
         DecodeMatmul(
             "routed_down_m8", 8, 640, 2560, ttnn.bfloat8_b, ttnn.MathFidelity.HiFi2, batch=16, calls_per_step=48
         ),
         # The other decode matmuls that ran the TTNN default program.
-        # Router logits [N, H] x [H, E], replicated bf16 weight (the model asks for fp32 output; the sweep runs bf16).
-        DecodeMatmul("router", 32, 2560, 512, ttnn.bfloat16, ttnn.MathFidelity.HiFi4, calls_per_step=48),
+        # Router logits [N, H] x [H, E], replicated bf16 weight, fp32 output (tt/moe.py route: the top-k reads them).
+        DecodeMatmul(
+            "router",
+            32,
+            2560,
+            512,
+            ttnn.bfloat16,
+            ttnn.MathFidelity.HiFi4,
+            calls_per_step=48,
+            output_dtype=ttnn.float32,
+        ),
         # QSA indexer q/k projection [N, H] x [H, (4 + 1) * 128], replicated bf16, the 12 full-attention layers.
         DecodeMatmul("qsa_qk", 32, 2560, 640, ttnn.bfloat16, ttnn.MathFidelity.HiFi4, calls_per_step=12),
         # Shared expert, TP over the 4 mesh columns (640 / 4 = 160 per chip), bf8_b; gate and up have one shape.
@@ -205,7 +232,7 @@ def check(mm, config, device_grid, fp32_acc=True):
     else:
         if config.per_core_M * grid.y < mt or config.per_core_N * grid.x < nt:
             problems.append("2D grid does not cover the output")
-    l1 = l1_estimate(config, mm.weight_dtype, fp32_acc=fp32_acc)
+    l1 = l1_estimate(config, mm.weight_dtype, out_dtype=mm.output_dtype, fp32_acc=fp32_acc)
     if l1 > L1_CB_BUDGET_BYTES:
         problems.append(f"estimated L1 {l1 >> 10} KB per core exceeds {L1_CB_BUDGET_BYTES >> 10} KB")
     return problems
@@ -214,12 +241,20 @@ def check(mm, config, device_grid, fp32_acc=True):
 @dataclass(frozen=True)
 class Variant:
     """One sweep case. name: one word, used in Tracy signposts and reports. config None = the default program, run as
-    the model runs it today."""
+    the model runs it today. in_l1 / out_l1: the input / output in L1 (else DRAM interleaved)."""
 
     name: str
     config: object = None
     fp32_acc: bool = True
     out_l1: bool = False
+    in_l1: bool = False
+
+
+# The sweep's cases for the model's own call of a DECODE_CONFIGS matmul: the selected config, and the default program,
+# both at the call's input / output placement (DecodeMatmul.production_l1). The default program at that placement is
+# only added when it differs from the "default" variant (DRAM).
+SELECTED_VARIANT = "selected"
+DEFAULT_PRODUCTION_VARIANT = "default_production"
 
 
 def _candidates(mm, device_grid):
@@ -261,7 +296,21 @@ def sweep_variants(mm, device_grid):
         variants.append(
             Variant(f"1d_g{grid[0]}x{grid[1]}_k{block}_outl1", mcast_1d_config(mm, grid, block), out_l1=True)
         )
-    return variants
+    return variants + production_variants(mm, device_grid)
+
+
+def production_variants(mm, device_grid):
+    """The model's own call of mm when it is a DECODE_CONFIGS matmul: SELECTED_VARIANT (the config
+    decode_program_config() selects) and, when the call keeps its tensors in L1, DEFAULT_PRODUCTION_VARIANT (the default
+    program at that placement). [] for the other matmuls or when the selector keeps the default program."""
+    if mm.name not in DECODE_CONFIGS:
+        return []
+    config = decode_program_config(mm.name, mm.m, mm.k, mm.n, mm.weight_dtype, device_grid, batch=mm.batch)
+    if config is None:
+        return []
+    l1 = mm.production_l1
+    selected = Variant(SELECTED_VARIANT, config, in_l1=l1, out_l1=l1)
+    return [Variant(DEFAULT_PRODUCTION_VARIANT, in_l1=True, out_l1=True), selected] if l1 else [selected]
 
 
 # (grid, in0_block_w) per matmul for QWEN38_DECODE_MATMUL_CONFIGS: the fastest variant with the output in DRAM of
@@ -286,13 +335,55 @@ DECODE_CONFIGS = {
 }
 
 
+def decode_configs_in_layout(enabled, slot_users):
+    """Whether a decoder layer runs its decode matmuls on DECODE_CONFIGS: QWEN38_DECODE_MATMUL_CONFIGS on (enabled) and
+    the one-user-per-chip layout (slot_users, tt/decoder_layer.py: the users per mesh row, None in the
+    one-user-per-row layout). The configs were swept at the one-user-per-chip decode shapes; the one-user-per-row
+    layout keeps the default programs."""
+    return bool(enabled) and slot_users is not None
+
+
+# What the decode calls of this process selected, per call shape: "<name> [<batch>] <m>x<k>x<n>" -> description.
+# Filled by decode_program_config() at its first call of each one-tile-row shape (the eager step or the trace capture
+# that issues the matmul); read with selected_decode_configs().
+_SELECTED = {}
+
+
+def describe_config(config):
+    """'1D <cols>x<rows> in0_block_w <b>' for a 1D config, 'default program' for None."""
+    if config is None:
+        return "default program"
+    grid = config.compute_with_storage_grid_size
+    return f"1D {grid.x}x{grid.y} in0_block_w {config.in0_block_w}"
+
+
+def _record_selection(mm, config, problems):
+    key = f"{mm.name} [{mm.batch}] {mm.m}x{mm.k}x{mm.n}"
+    if key in _SELECTED:
+        return
+    _SELECTED[key] = describe_config(config) + (f" ({'; '.join(problems)})" if problems else "")
+    if problems:
+        logger.warning(f"decode matmul {key}: the DECODE_CONFIGS config fails the host checks, {_SELECTED[key]}")
+    else:
+        logger.info(f"decode matmul {key}: {_SELECTED[key]}")
+
+
+def selected_decode_configs():
+    """{"<name> [<batch>] <m>x<k>x<n>": the program it runs} for every one-tile-row call decode_program_config() has
+    answered in this process."""
+    return dict(_SELECTED)
+
+
 def decode_program_config(name, m, k, n, weight_dtype, device_grid, batch=1):
     """Program config of the decode matmul `name` (a DECODE_CONFIGS key) at the call's shape [batch, m, k] x
     [batch, k, n], or None (the caller keeps its own program) when m is more than one tile row (prefill) or the
-    config fails check() for this shape on this device."""
-    mm = DecodeMatmul(name, m, k, n, weight_dtype, DECODE_MATMULS[name].math_fidelity, batch=batch)
+    config fails check() for this shape on this device. The answer for each one-tile-row shape is logged once and kept
+    for selected_decode_configs()."""
+    mm = replace(DECODE_MATMULS[name], m=m, k=k, n=n, weight_dtype=weight_dtype, batch=batch)
     if mm.tiles[0] != 1:
         return None
     grid, in0_block_w = DECODE_CONFIGS[name]
     config = mcast_1d_config(mm, grid, in0_block_w)
-    return None if check(mm, config, device_grid) else config
+    problems = check(mm, config, device_grid)
+    _record_selection(mm, config if not problems else None, problems)
+    return None if problems else config

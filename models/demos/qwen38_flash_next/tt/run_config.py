@@ -26,7 +26,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_SPLIT_MIN_TOKENS       | shortest prompt that takes the row split   | 2048    |
 | QWEN38_SPARSE_FABRIC2D        | fabric-2D dispatch / combine (sparse MoE)  | 1       |
 | QWEN38_FABRIC_PAYLOAD_BYTES   | fabric packet payload (bytes, experiments) | -       |
-| QWEN38_DECODE_MATMUL_CONFIGS  | tuned program configs of decode matmuls    | 1       |
+| QWEN38_DECODE_MATMUL_CONFIGS  | tuned decode matmul configs (slot layout)  | 1       |
 | QWEN38_TRACE_REGION_SIZE      | trace region the traced decode needs       | 700 MB  |
 | QWEN38_HF_OVERRIDES           | RoPE without vLLM (none: config.json's)    | YaRN    |
 | QWEN38_PREFIX_CACHE           | prefix caching on the vLLM server          | 0       |
@@ -359,7 +359,8 @@ class RunConfig:
     sparse_fabric2d: bool = True
     # Decode matmuls on the configs of tt/matmul_configs.py (see DECODE_MATMUL_CONFIGS_ENV): the routed down projection,
     # router, QSA q/k and shared-expert matmuls. Each config was swept on the Galaxy at its serving-decode shape and is
-    # bit-identical or at PCC >= 0.99999 against the default program; prefill keeps its configs.
+    # bit-identical or at PCC >= 0.99999 against the default program; prefill keeps its configs, and so does the
+    # one-user-per-row layout (tt/decoder_layer.py with_layout_decode_configs).
     decode_matmul_configs: bool = True
 
     @classmethod
