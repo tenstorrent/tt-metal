@@ -169,6 +169,9 @@ _KILLED_OTHERS = (
 )
 
 RANKFILE_LINE_PATTERN = re.compile(r"^\s*rank\s+\d+\s*=\s*([^\s]+)\s+slot\s*=.*$", re.IGNORECASE)
+# Runs in front of each rank's program to give it its own CPUs. A file path, not a module, so it works when tt-run
+# itself runs as a script and costs a rank no package import.
+RANK_CPU_BINDING_SCRIPT = Path(__file__).resolve().with_name("rank_cpu_binding.py")
 MPI_HOST_FLAGS = ("--host", "-host", "--hostfile", "-hostfile", "--default-hostfile")
 # mpirun --version / stderr (OpenMPI 4.x and 5.x)
 _OPENMPI_VERSION_RE = re.compile(
@@ -1428,6 +1431,32 @@ def mpi_args_specify_bind_to(mpi_args: Optional[List[str]]) -> bool:
         if arg.startswith("--bind-to=") or arg.startswith("-bind-to="):
             return True
     return False
+
+
+def mpi_args_bind_to_value(mpi_args: Optional[List[str]]) -> Optional[str]:
+    """The binding policy ``mpi_args`` sets (e.g. ``"none"``, ``"core"``), or None when it sets none."""
+    args = list(mpi_args or [])
+    for i, arg in enumerate(args):
+        if arg in ("--bind-to", "-bind-to") and i + 1 < len(args):
+            return args[i + 1]
+        for flag in ("--bind-to=", "-bind-to="):
+            if arg.startswith(flag):
+                return arg[len(flag) :]
+    return None
+
+
+def parse_rank_cpu_exclude(value: Optional[str]) -> Optional[str]:
+    """Validate a ``--rank-cpu-exclude`` CPU list (``"1,2"``, ``"0-3"``) and return it unchanged."""
+    if not value:
+        return None
+    spec = importlib.util.spec_from_file_location("rank_cpu_binding", RANK_CPU_BINDING_SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    try:
+        module.parse_cpu_list(value)
+    except ValueError as e:
+        raise click.BadParameter(str(e))
+    return value
 
 
 def mpi_args_contain_rankfile_options(mpi_args: Optional[List[str]]) -> bool:
@@ -3307,8 +3336,15 @@ def build_mpi_command(
     debug_gdbserver: bool = False,
     rankfile_syntax: Optional[RankfileSyntax] = None,
     tracy_config: Optional[TracyConfig] = None,
+    rank_cpu_binding: Literal["auto", "none"] = "auto",
+    rank_cpu_exclude: Optional[str] = None,
 ) -> List[str]:
-    """Build OpenMPI command with per-rank environment variables."""
+    """Build OpenMPI command with per-rank environment variables.
+
+    With ``rank_cpu_binding="auto"`` and ranks that MPI leaves unbound, each rank starts through
+    ``rank_cpu_binding.py``, which gives the ranks sharing a host disjoint sets of physical cores, minus
+    ``rank_cpu_exclude``.
+    """
     mpi_launcher = get_mpi_launcher()
     syntax = rankfile_syntax if rankfile_syntax is not None else detect_rankfile_syntax(mpi_launcher)
     effective_mpi_args = normalize_rankfile_mpi_args(mpi_args, syntax)
@@ -3326,6 +3362,14 @@ def build_mpi_command(
         logger.debug(
             f"{TT_RUN_PREFIX} Skipping default --bind-to none because rankfile placement is present in MPI args"
         )
+
+    # When MPI binds the ranks itself, its binding stands.
+    ranks_unbound = (not bind_to_already_specified and not rankfile_placement) or mpi_args_bind_to_value(
+        effective_mpi_args
+    ) == "none"
+    bind_rank_cpus = rank_cpu_binding == "auto" and ranks_unbound
+    if rank_cpu_binding == "auto" and not ranks_unbound:
+        logger.debug(f"{TT_RUN_PREFIX} Skipping per-rank CPU binding because MPI binds the ranks")
 
     # Always enable tagged output for easier debugging (prefixes output with rank info)
     cmd.extend(["--tag-output"])
@@ -3369,6 +3413,10 @@ def build_mpi_command(
             quoted_program_args = " ".join(shlex.quote(arg) for arg in rank_program)
             cmd_str = f"{echo_part} {gdbserver_part} {quoted_program_args}"
             rank_program = ["bash", "-c", cmd_str]
+        if bind_rank_cpus:
+            # Outermost, so everything the rank starts inherits its CPUs.
+            exclude_args = ["--exclude", rank_cpu_exclude] if rank_cpu_exclude else []
+            rank_program = [sys.executable, str(RANK_CPU_BINDING_SCRIPT), *exclude_args, "--", *rank_program]
         cmd.extend(rank_program)
 
     return cmd
@@ -3512,6 +3560,8 @@ def legacy_flow(
     rankfile_syntax: Optional[RankfileSyntax] = None,
     phase2_failure_hint: Phase2FailureHint = "legacy",
     tracy_args: Optional[str] = None,
+    rank_cpu_binding: Literal["auto", "none"] = "auto",
+    rank_cpu_exclude: Optional[str] = None,
     factory_system_descriptor: Optional[Path] = None,
     job_timeout: Optional[float] = None,
 ) -> None:
@@ -3877,6 +3927,8 @@ def legacy_flow(
         debug_gdbserver=debug_gdbserver,
         rankfile_syntax=effective_rankfile_syntax,
         tracy_config=tracy_config,
+        rank_cpu_binding=rank_cpu_binding,
+        rank_cpu_exclude=rank_cpu_exclude,
     )
 
     if verbose or dry_run:
@@ -3978,6 +4030,8 @@ def new_mode_flow(
     rankfile_syntax: Optional[RankfileSyntax] = None,
     force_rediscovery: bool = False,
     tracy_args: Optional[str] = None,
+    rank_cpu_binding: Literal["auto", "none"] = "auto",
+    rank_cpu_exclude: Optional[str] = None,
     factory_system_descriptor: Optional[Path] = None,
     offline: bool = False,
     job_timeout: Optional[float] = None,
@@ -4248,6 +4302,8 @@ def new_mode_flow(
         rankfile_syntax=rankfile_syntax,
         phase2_failure_hint=phase2_failure_hint,
         tracy_args=tracy_args,
+        rank_cpu_binding=rank_cpu_binding,
+        rank_cpu_exclude=rank_cpu_exclude,
         factory_system_descriptor=resolved_fsd,  # Propagate FSD to Phase 2 workload
         # what is left of the --job-timeout after Phase 1 (at least 1 s: Phase 1 stops itself at the budget)
         job_timeout=None if job_timeout is None else max(1.0, job_timeout - (time.monotonic() - flow_t0)),
@@ -4408,6 +4464,20 @@ def new_mode_flow(
         'Examples: --tracy "-r -v --no-device" or --tracy "" for defaults.'
     ),
 )
+@click.option(
+    "--rank-cpu-binding",
+    type=click.Choice(["auto", "none"]),
+    default="auto",
+    help="auto (default): when several ranks share a host and MPI leaves them unbound, give each one its own "
+    "set of physical cores, so their device worker threads do not pin onto the same CPUs. none: leave ranks unbound.",
+)
+@click.option(
+    "--rank-cpu-exclude",
+    callback=lambda ctx, param, value: parse_rank_cpu_exclude(value),
+    default=None,
+    help="CPUs to keep every rank off, with their hyperthread siblings, e.g. '1,2' or '0-3'. "
+    "Applies with --rank-cpu-binding auto.",
+)
 @click.pass_context
 def main(
     ctx: click.Context,
@@ -4432,6 +4502,8 @@ def main(
     tracy_args: Optional[str],
     job_timeout: Optional[float],
     on_peer_exit: str,
+    rank_cpu_binding: str,
+    rank_cpu_exclude: Optional[str],
 ) -> None:
     """tt-run - MPI process launcher for TT-Metal and TTNN distributed applications
 
@@ -4536,6 +4608,8 @@ def main(
             tcp_interface=tcp_interface,
             rankfile_syntax=_parse_rankfile_syntax_option(rankfile_syntax),
             tracy_args=tracy_args,
+            rank_cpu_binding=rank_cpu_binding,
+            rank_cpu_exclude=rank_cpu_exclude,
             factory_system_descriptor=factory_system_descriptor,
             job_timeout=job_timeout,
         )
@@ -4572,6 +4646,8 @@ def main(
             rankfile_syntax=_parse_rankfile_syntax_option(rankfile_syntax),
             force_rediscovery=force_rediscovery,
             tracy_args=tracy_args,
+            rank_cpu_binding=rank_cpu_binding,
+            rank_cpu_exclude=rank_cpu_exclude,
             factory_system_descriptor=factory_system_descriptor,
             offline=offline,
             job_timeout=job_timeout,
