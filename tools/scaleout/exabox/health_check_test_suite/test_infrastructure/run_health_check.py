@@ -76,11 +76,13 @@ log = logging.getLogger(__name__)
 LAUNCH_MODES = ("slurm", "orchestration")
 
 # Expiry kills the suite before it writes diag_report.json, so these sit well
-# above a clean run: weekly runs the GDDR ACT screen twice (~21 min), and a
-# clean full run measured 66 min before the galaxy load (about 30 min at its
-# default length) joined it. A longer --mode needs --timeout-minutes.
+# above a clean run. daily, weekly and full end their tests with the galaxy
+# load at smoke, plain and full length, and a fault in it adds the links sweep
+# (300 s per round of pairs) on top. weekly also runs the GDDR ACT screen twice
+# (~21 min), and a clean full run measured 66 min before the galaxy load joined
+# it. The deprecated names map to daily (light, medium) and weekly (deploy).
 DEFAULT_TIMEOUT_MINUTES = 30
-TIER_TIMEOUT_MINUTES = {"weekly": 75, "deploy": 75, "full": 150}
+TIER_TIMEOUT_MINUTES = {"daily": 90, "light": 90, "medium": 90, "weekly": 120, "deploy": 120, "full": 180}
 
 
 # ---------------------------------------------------------------------------
@@ -141,7 +143,10 @@ def parse_args() -> argparse.Namespace:
         "--timeout-minutes",
         type=int,
         default=None,
-        help=f"Timeout for the diag run (default: {TIER_TIMEOUT_MINUTES} by tier, else {DEFAULT_TIMEOUT_MINUTES})",
+        help=(
+            f"Timeout for the diag run. Default: daily {TIER_TIMEOUT_MINUTES['daily']}, weekly "
+            f"{TIER_TIMEOUT_MINUTES['weekly']}, full {TIER_TIMEOUT_MINUTES['full']}, else {DEFAULT_TIMEOUT_MINUTES}."
+        ),
     )
     p.add_argument(
         "--telemetry-port",

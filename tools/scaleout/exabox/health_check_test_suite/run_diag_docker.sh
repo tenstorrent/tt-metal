@@ -123,8 +123,9 @@ TT_BMC_API_URL / TT_BMC_API_TOKEN via the same 0600 --env-file, on every tier:
 Forwarded to run_diag.sh (see its --help, and diag_runner.py --help, for detail):
       --dry-run              Print intended subprocess calls without executing
                              destructive steps
-      --skip-reset           Skip every reset, and so the retest
-      --skip-tests           Skip the tests and the retest
+      --skip-reset           Skip every reset, and so the retest and the links sweep
+      --skip-tests           Skip the tests (gtests, pytests and the galaxy load)
+                             and the retest
       --skip-triage          Skip the post-test reset and the triage phase
       --triage-gating        Let triage FAILs gate the run (default: held at WARN)
       --triage-dir PATH      Host triage scripts dir; mounted read-only
@@ -145,7 +146,7 @@ Forwarded to run_diag.sh (see its --help, and diag_runner.py --help, for detail)
                              (default: <output-dir>/diag_snapshot.json)
 
   Anything after \`--\` is passed to run_diag.sh untouched: the galaxy load's
-  flags, for one (\`full -- --mode smoke\`).
+  overrides, for one (\`weekly -- --heavy-s 40\`).
 
   --output is not forwardable: it is the bind mount this script manages. Note
   that it also wants a *file* path, not a directory — \`--output output/\` is
