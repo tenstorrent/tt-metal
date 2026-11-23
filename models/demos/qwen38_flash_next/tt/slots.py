@@ -219,6 +219,17 @@ def bits32(values):
     return values.to(torch.int64).to(torch.int32)
 
 
+def packed_host_tensor(mesh, rows_int32):
+    """int32 [rows, cols, 1, width] -> the uint32 host tensor whose chip (r, c) holds row [r, c] (no device)."""
+    rows, cols = mesh.shape
+    return ttnn.from_torch(
+        rows_int32,
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=(rows, cols), dims=(0, 1)),
+    )
+
+
 class DecodePack:
     """The per-chip inputs of a decode step packed into one uint32 row [1, 1, 1, width] per chip: one host-to-device
     write per step instead of one per input. Every field is a run of 32-bit values (integers, or fp32 bit patterns)
@@ -248,13 +259,7 @@ class DecodePack:
     def host_tensor(self, mesh, values):
         """The packed host tensor (no device): chip (r, c) gets row [r, c]. Written into the step's packed device
         tensor with copy_host_to_device_tensor (SlotDecodeInputs.write)."""
-        rows, cols = mesh.shape
-        return ttnn.from_torch(
-            self.host(values),
-            dtype=ttnn.uint32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=(rows, cols), dims=(0, 1)),
-        )
+        return packed_host_tensor(mesh, self.host(values))
 
     def field(self, packed, name):
         """Device: the field's values, uint32 ROW_MAJOR [1, 1, 1, width] per chip (a new tensor)."""
@@ -366,3 +371,73 @@ class SlotDecodeInputs:
         self.tensors = {}
         if self.owns_token_ids:
             self.token_ids.free()
+
+
+def verify_set_layout(position_width, token_width, n):
+    """Offsets of a verify step's n input sets in its packed row (VerifyInputs): set t's position pack (decode_pack, its
+    width) at t * (position_width + token_width), then its token pack -> [(position offset, token offset)]. Both widths
+    are DecodePack widths (multiples of PACK_ALIGN), so every set, and every TILE field in it, stays tile aligned."""
+    assert (
+        position_width % PACK_ALIGN == 0 and token_width % PACK_ALIGN == 0
+    ), "pack widths must be PACK_ALIGN multiples"
+    stride = position_width + token_width
+    return [(t * stride, t * stride + position_width) for t in range(n)]
+
+
+def pack_verify_sets(position_rows, token_rows):
+    """The host row of a verify step: position_rows / token_rows, one int32 [rows, cols, 1, width] per input set
+    (DecodePack.host of decode_fields / token_fields), set after set as verify_set_layout lays them out -> int32
+    [rows, cols, 1, n * (position width + token width)]."""
+    assert len(position_rows) == len(token_rows) > 0, "one position and one token row per input set"
+    return torch.cat([x for pair in zip(position_rows, token_rows) for x in pair], dim=-1)
+
+
+class VerifyInputs:
+    """The device inputs of a verify step's n input sets in one packed uint32 row per chip (pack_verify_sets): one
+    host-to-device write per step where n SlotDecodeInputs take two each. sets[t] holds set t's host view (tokens,
+    positions, active, width, as SlotDecodeInputs); device_sets slices each set's packed / token_packed out of the row
+    on device (ttnn.slice, as DecodePack.field does), so the step unpacks every set as it unpacks a decode step's
+    inputs. A traced verify step keeps one and writes every step into the same tensor (write)."""
+
+    def __init__(self, n):
+        assert n >= 1, f"{n} input sets"
+        self.sets = [SlotDecodeInputs() for _ in range(n)]
+        self.tensor = None
+        self.layout = None  # verify_set_layout of the written row
+        self.widths = None  # (position width, token width)
+        self.writes = 0
+
+    def __len__(self):
+        return len(self.sets)
+
+    def write(self, mesh, host, position_width, token_width):
+        """host: the packed host tensor (packed_host_tensor of pack_verify_sets) -> the device row, allocated on the
+        first write and written in place after (copy_host_to_device_tensor), on DECODE_CQ as SlotDecodeInputs.write."""
+        widths = (position_width, token_width)
+        assert self.widths in (None, widths), f"pack widths {widths}, the row was laid out for {self.widths}"
+        self.widths, self.layout = widths, verify_set_layout(position_width, token_width, len(self.sets))
+        self.writes += 1
+        if self.tensor is None:
+            self.tensor = ttnn.to_device(host, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG, queue_id=DECODE_CQ)
+        else:
+            ttnn.copy_host_to_device_tensor(host, self.tensor, cq_id=DECODE_CQ)
+
+    def device_sets(self, owned):
+        """Device: every set as a SlotDecodeInputs whose packed / token_packed are slices of the row (new tensors, put
+        in owned for the caller to free after the step) and whose host view is sets[t]'s -> [SlotDecodeInputs]."""
+        assert self.tensor is not None, "device_sets before the first write"
+        position_width, token_width = self.widths
+        out = []
+        for view, (position_at, token_at) in zip(self.sets, self.layout):
+            one = SlotDecodeInputs()
+            one.tokens, one.positions, one.active, one.width = view.tokens, view.positions, view.active, view.width
+            for name, at, width in (("packed", position_at, position_width), ("token_packed", token_at, token_width)):
+                one.tensors[name] = ttnn.slice(self.tensor, (0, 0, 0, at), (1, 1, 1, at + width))
+                owned.append(one.tensors[name])
+            out.append(one)
+        return out
+
+    def free(self):
+        if self.tensor is not None:
+            ttnn.deallocate(self.tensor)
+            self.tensor = None

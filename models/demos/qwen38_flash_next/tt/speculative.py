@@ -116,15 +116,30 @@ class SpeculativeBatch:
             drafter.extend(list(prompt) + [int(t)])
         self.last = torch.as_tensor(first_tokens, dtype=torch.long).clone()
 
-    def verify_inputs(self):
-        """tokens int64 [users, k + 1]: the last emitted token, then the drafts. A user with fewer than k drafts gets
-        its last emitted token as padding: the step computes those rows, accept() never accepts them."""
+    def verify_inputs(self, limits=None):
+        """tokens int64 [users, k + 1]: the last emitted token, then the drafts. limits int [users]: the most drafts a
+        user may take (e.g. its tokens left - 1: a step never verifies past what the user still needs; 0: a plain
+        decode step). A user with d < k drafts gets its last emitted token as padding; input_activity leaves those
+        inputs out of the step, and accept() never accepts them."""
         tokens = self.last[:, None].repeat(1, self.k + 1)
         for u, drafter in enumerate(self.drafters):
-            self._drafts[u] = drafter.draft(self.k)
+            limit = self.k if limits is None else max(0, min(self.k, int(limits[u])))
+            self._drafts[u] = drafter.draft(self.k)[:limit]
             if self._drafts[u]:
                 tokens[u, 1 : 1 + len(self._drafts[u])] = torch.as_tensor(self._drafts[u])
         return tokens
+
+    @property
+    def draft_counts(self):
+        """int64 [users]: the drafts of each user's current step (verify_inputs)."""
+        return torch.tensor([len(d) for d in self._drafts], dtype=torch.long)
+
+    def input_activity(self, active):
+        """bool [users, k + 1]: the inputs each user's step takes, its last emitted token and its d drafts (inputs
+        0..d), none for an inactive user. A user without drafts takes input 0 only: a plain decode step, the k = 0 case
+        of the verify step."""
+        active = torch.as_tensor(active, dtype=torch.bool)
+        return active[:, None] & (torch.arange(self.k + 1)[None, :] <= self.draft_counts[:, None])
 
     def advance(self, target, active=None):
         """The verify step's greedy picks target [users, k + 1] -> StepResult; the active users' contexts and last

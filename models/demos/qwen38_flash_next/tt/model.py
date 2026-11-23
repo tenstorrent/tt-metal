@@ -69,6 +69,9 @@ from models.demos.qwen38_flash_next.tt.slots import (
     SlotDecodeInputs,
     SlotPass,
     SlotTable,
+    VerifyInputs,
+    pack_verify_sets,
+    packed_host_tensor,
     per_chip,
 )
 from models.demos.qwen38_flash_next.tt.sparse_moe import Fabric2dBuffers
@@ -2873,24 +2876,45 @@ class Qwen38FlashNextModel:
         ttnn.copy(ids, inputs.token_ids.tensor)  # the device token feedback: the next step's ids
         return logits, idx, val, logits_rm, ids
 
+    def verify_input_activity(self, active, n):
+        """Which inputs of a verify step each slot takes: active bool [rows, cols] (all n inputs of an active slot) or
+        [rows, cols, n] (per input: a slot with d drafts takes inputs 0..d, so its padding inputs change no state and
+        a slot without drafts takes exactly a plain decode step's input, the k = 0 case) -> bool [rows, cols, n]."""
+        active = torch.as_tensor(active, dtype=torch.bool)
+        if active.dim() == 2:
+            active = active.reshape(self.rows, self.cols)[..., None].expand(self.rows, self.cols, n)
+        assert tuple(active.shape) == (self.rows, self.cols, n), f"activity {tuple(active.shape)} for {n} inputs"
+        takes_a_later_input_only = (active[..., 1:] & ~active[..., :-1]).any()
+        assert not takes_a_later_input_only, "a slot's active inputs must be a prefix 0..d of its inputs"
+        return active.clone()
+
     def verify_inputs(self, tokens, active, inputs, width=None):
-        """The host part of a verify step (tt/spec_verify.py): input t of every active slot (tokens int [rows, cols, n])
-        at its position p + t, written into inputs[t] (n SlotDecodeInputs: new tensors, or a traced verify step's fixed
-        ones) as decode_inputs would; the n-gram contexts advance through the n inputs in order. width: the QSA block
+        """The host part of a verify step (tt/spec_verify.py): input t of every slot that takes it (tokens int [rows,
+        cols, n]; active: verify_input_activity's) at its position p + t, as decode_inputs builds a step's inputs, all
+        n sets packed into one row per chip and written once into inputs (tt/slots.py VerifyInputs: new, or a traced
+        verify step's fixed one); the n-gram contexts advance through the n inputs in order. width: the QSA block
         columns of every input (a verify trace's; default: each input's own) -> the host n-gram contexts after each
         input but the last (spec_verify.ple_contexts)."""
         tokens = torch.as_tensor(tokens, dtype=torch.long)
-        active = torch.as_tensor(active, dtype=torch.bool).reshape(self.rows, self.cols)
         n = tokens.shape[-1]
+        active = self.verify_input_activity(active, n)
         assert len(inputs) == n, f"{len(inputs)} input sets for {n} inputs per slot"
+        assert not (active[..., 0] & ~self.slots.live).any(), "verify of a slot without a user"
         start = self.slots.position
-        ngram, contexts = self._verify_ngram(tokens, active)
-        for t in range(n):
-            positions = torch.where(active, start + t, start)
-            self.decode_position_inputs(active, inputs=inputs[t], width=width, positions=positions)
-            self.decode_token_inputs(
-                tokens[..., t], active, inputs[t], ngram={i: values[:, :, t] for i, values in ngram.items()}
-            )
+        ngram, contexts = self._verify_ngram(tokens, active[..., 0])
+        position_rows, token_rows = [], []
+        for t, view in enumerate(inputs.sets):
+            takes = active[..., t]
+            positions = torch.where(takes, start + t, start)
+            assert not takes.any() or int(positions[takes].max()) < self.args.max_seq_len, "verify past max_seq_len"
+            self._check_tokens(tokens[..., t], "verify")
+            view.tokens, view.positions, view.active = tokens[..., t], positions, takes
+            view.width = self.decode_width(takes, positions) if width is None else width
+            position_rows.append(self.decode_pack().host(self.decode_fields(positions, takes)))
+            input_ngram = {i: values[:, :, t] for i, values in ngram.items()}
+            token_rows.append(self.token_pack().host(self.token_fields(tokens[..., t], takes, ngram=input_ngram)))
+        host = packed_host_tensor(self.mesh, pack_verify_sets(position_rows, token_rows))
+        inputs.write(self.mesh, host, self.decode_pack().width, self.token_pack().width)
         return contexts
 
     def _verify_ngram(self, tokens, active):
@@ -2956,10 +2980,11 @@ class Qwen38FlashNextModel:
         """The main layers on a verify step's inputs -> (final residual [1, 1, n * cols, 4H] per mesh row, rows
         token-major; the VerifyPass). The unpacked inputs go into owned (the caller frees them after every pass that
         uses the VerifyPass's steps, the MTP head's included)."""
-        steps = [self._decode_pass(step_in, owned) for step_in in inputs]
-        n = len(inputs)
+        sets = inputs.device_sets(owned)
+        steps = [self._decode_pass(step_in, owned) for step_in in sets]
+        n = len(sets)
         # Token-major rows: mesh row r's row t * cols + c is user c's input t.
-        ids = torch.stack([step_in.tokens for step_in in inputs], dim=1).reshape(self.rows, n * self.cols)
+        ids = torch.stack([step_in.tokens for step_in in sets], dim=1).reshape(self.rows, n * self.cols)
         ids_device = self._verify_ids(steps)
         if ids_device is not None:
             owned.append(ids_device)
@@ -3013,9 +3038,9 @@ class Qwen38FlashNextModel:
         drafts int64 [rows, cols, n] or None (_mtp_verify_drafts)). Every active slot's position advances by n;
         spec_verify.OnePassVerifier.commit rolls back."""
         tokens = torch.as_tensor(tokens, dtype=torch.long)
-        active = torch.as_tensor(active, dtype=torch.bool).reshape(self.rows, self.cols)
         n = tokens.shape[-1]
-        inputs = [SlotDecodeInputs() for _ in range(n)]
+        active = self.verify_input_activity(active, n)
+        inputs = VerifyInputs(n)
         owned, drafts = [], None
         try:
             contexts = self.verify_inputs(tokens, active, inputs)
@@ -3035,9 +3060,8 @@ class Qwen38FlashNextModel:
         finally:
             for t in owned:
                 ttnn.deallocate(t)
-            for step_in in inputs:
-                step_in.free()
-        self.slots.position[active] += n
+            inputs.free()
+        self.slots.position[active[..., 0]] += n
         return picks, vpass, contexts, drafts
 
     def _run_slot_layers(self, step, n_layers=None):

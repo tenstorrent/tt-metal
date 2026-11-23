@@ -309,12 +309,16 @@ class Qwen38FlashNextGenerator:
         t0 = time.perf_counter()
         while not all(done):
             active = torch.tensor([not d for d in done])
-            inputs = batch.verify_inputs()  # [users, k + 1]
+            # A step never verifies past a user's max_new_tokens: the last pass of a user drafts at most its tokens
+            # left - 1 (the pass adds one token of its own).
+            tokens_left = torch.tensor([max_new_tokens - len(row) for row in out])
+            inputs = batch.verify_inputs(limits=tokens_left - 1)  # [users, k + 1]
+            takes = batch.input_activity(active)  # [users, k + 1]: input 0 and the user's real drafts
             grid_tokens = torch.zeros(model.rows, model.cols, k + 1, dtype=torch.long)
-            grid_active = torch.zeros(model.rows, model.cols, dtype=torch.bool)
+            grid_active = torch.zeros(model.rows, model.cols, k + 1, dtype=torch.bool)
             for i, s in enumerate(self.slots):
                 grid_tokens[divmod(s, model.cols)] = inputs[i]
-                grid_active[divmod(s, model.cols)] = bool(active[i])
+                grid_active[divmod(s, model.cols)] = takes[i]
             picks = verifier.verify(grid_tokens, grid_active)
             result = batch.advance(torch.stack([picks[divmod(s, model.cols)] for s in self.slots]), active)
             kept = torch.zeros(model.rows, model.cols, dtype=torch.long)
@@ -336,12 +340,18 @@ class Qwen38FlashNextGenerator:
                     done[i] = (stop_at_eos and t in eos) or len(out[i]) == max_new_tokens
         decode_s = time.perf_counter() - t0
         rate = accepted.float() / (k * active_steps.clamp(min=1)).float()
+        # Per user, not lockstep: the tokens a user got per verify step it took (its own rate; with continuous
+        # batching a finished user's slot takes a new request, so the mean user's rate is the serving rate).
+        tokens_per_step = (accepted + active_steps).float() / active_steps.clamp(min=1).float()
         self.last_spec_stats = {
             "active_steps": active_steps.tolist(),
             "accepted": accepted.tolist(),
             "acceptance_per_user": rate.tolist(),
             "acceptance_mean": float(accepted.sum()) / max(k * int(active_steps.sum()), 1),
             "acceptance_min": float(rate.min()),
+            "tokens_per_step_per_user": tokens_per_step.tolist(),
+            "tokens_per_step_mean": float(tokens_per_step.mean()),
+            "tokens_per_step_min": float(tokens_per_step.min()),
         }
         finished = [bool(row) and row[-1] in eos for row in out]
         width = max(len(row) for row in out)

@@ -237,21 +237,24 @@ class _Verifier:
 
     def verify(self, tokens, active):
         """tokens int [rows, cols, k + 1]: each slot's inputs (its last emitted token, then its drafts); active bool
-        [rows, cols]: the slots that take the step -> greedy picks int64 [rows, cols, k + 1] (pick i follows input i).
-        The state then holds all k + 1 inputs until commit()."""
+        [rows, cols] (the slots that take the step) or [rows, cols, k + 1] (the inputs each slot takes: 0..d for d
+        drafts, model.verify_input_activity) -> greedy picks int64 [rows, cols, k + 1] (pick i follows input i). The
+        state then holds the inputs taken until commit()."""
         model, k = self.model, self.k
         assert self._pending is None, "verify: commit the previous step first"
         tokens = torch.as_tensor(tokens, dtype=torch.long)
-        active = torch.as_tensor(active, dtype=torch.bool)
         assert tuple(tokens.shape) == (model.rows, model.cols, k + 1), f"inputs {tuple(tokens.shape)}, k={k}"
+        inputs_taken = model.verify_input_activity(active, k + 1)
+        active = inputs_taken[..., 0]
         start = model.slots.position.clone()
         assert not active.any() or int(start[active].max()) + k < model.args.max_seq_len, "verify past max_seq_len"
-        picks, snapshots, contexts = self._run(tokens, active)
+        picks, snapshots, contexts = self._run(tokens, inputs_taken)
         self._pending = (start, active, snapshots, contexts)
         return picks
 
     def _run(self, tokens, active):
-        """-> (picks [rows, cols, k + 1], k state snapshots {name: copy}, k host n-gram contexts); positions + k + 1."""
+        """active: the inputs each slot takes [rows, cols, k + 1] -> (picks [rows, cols, k + 1], k state snapshots
+        {name: copy}, k host n-gram contexts); the active slots' positions + k + 1."""
         raise NotImplementedError
 
     def commit(self, kept):
@@ -293,7 +296,7 @@ class ReferenceVerifier(_Verifier):
         snapshots, contexts, picks = [], [], []
         try:
             for t in range(k + 1):
-                picks.append(torch.as_tensor(model.decode_slots(tokens[..., t], active, greedy=True)))
+                picks.append(torch.as_tensor(model.decode_slots(tokens[..., t], active[..., t], greedy=True)))
                 if t < k:  # the state after t + 1 inputs (after all k + 1 it is the live state)
                     snapshots.append({name: ttnn.clone(s) for name, s, _ in rollback_states(model)})
                     contexts.append(ple_contexts(model))

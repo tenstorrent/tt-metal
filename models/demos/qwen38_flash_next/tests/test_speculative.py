@@ -215,3 +215,151 @@ def test_given_drafter():
     d.next = [7]
     d.extend([1, 2])
     assert d.draft(1) == [7] and d.draft(3) == [7]
+
+
+# ------------------------------------------------------------------ S2: per-user verify inputs, one packed write
+def test_draft_limits_and_input_activity():
+    """Each user takes its last token and its own drafts only (no lockstep); a limit of 0 is a plain decode step."""
+    batch = SpeculativeBatch(n_users=4, k=3)
+    batch.start([[1, 2, 3, 4, 1, 2], [1, 2, 3, 4, 1, 2], [9, 9], [1, 2, 3, 4, 1, 2]], first_tokens=[3, 3, 8, 3])
+    tokens = batch.verify_inputs(limits=torch.tensor([3, 1, 3, 0]))
+    assert tokens.tolist() == [[3, 4, 1, 2], [3, 4, 3, 3], [8, 8, 8, 8], [3, 3, 3, 3]]
+    assert batch.draft_counts.tolist() == [3, 1, 0, 0]
+    takes = batch.input_activity(torch.tensor([True, True, True, False]))
+    assert takes.tolist() == [
+        [True, True, True, True],
+        [True, True, False, False],
+        [True, False, False, False],  # no drafts: input 0 only, a plain decode step
+        [False, False, False, False],  # inactive
+    ]
+
+
+@pytest.mark.parametrize("a", [0, 1, 2, 3])
+def test_per_user_accept_and_position_for_every_accept_count(a):
+    """Rollback point and position per user for a = 0..k accepted drafts: kept = a + 1 inputs, the next step starts
+    at p + a + 1; other users' counts are their own."""
+    k = 3
+    batch = SpeculativeBatch(n_users=2, k=k)
+    batch.start([[1, 2, 3, 4, 1, 2], [5, 6, 7, 5, 6]], first_tokens=[3, 7])
+    tokens = batch.verify_inputs()  # user 0 drafts 4 1 2; user 1: 5 6 7
+    assert tokens[:, 1:].tolist() == [[4, 1, 2], [5, 6, 7]]
+    target = torch.tensor([[4, 1, 2, 9], [5, 6, 7, 8]])
+    target[0, a] = 0  # user 0's pick after input a disagrees with draft a + 1 (or is the bonus token for a = k)
+    result = batch.advance(target)
+    assert result.kept.tolist() == [a + 1, k + 1] and result.accepted.tolist() == [a, k]
+    assert result.emitted[0] == tokens[0, 1 : a + 1].tolist() + [0]
+    start = torch.tensor([100, 200])
+    assert (start + result.kept).tolist() == [100 + a + 1, 200 + k + 1]  # the commit's positions (spec_verify)
+
+
+def test_verify_set_layout_is_tile_aligned():
+    from models.demos.qwen38_flash_next.tt.slots import PACK_ALIGN, verify_set_layout
+
+    layout = verify_set_layout(3 * PACK_ALIGN, 2 * PACK_ALIGN, 3)
+    assert layout == [(0, 96), (160, 256), (320, 416)]
+    assert all(at % PACK_ALIGN == 0 for pair in layout for at in pair)
+
+
+class _StubVerifyInputs:
+    """VerifyInputs without a device: the host views and the written row."""
+
+    def __init__(self, n):
+        from types import SimpleNamespace
+
+        self.sets = [SimpleNamespace() for _ in range(n)]
+        self.written = []
+
+    def __len__(self):
+        return len(self.sets)
+
+    def write(self, mesh, host, position_width, token_width):
+        self.written.append((host, position_width, token_width))
+
+
+def _stub_model(monkeypatch, rows=2, cols=4, start=(10, 20)):
+    """A Qwen38FlashNextModel stand-in for verify_inputs / decode inputs on the host: real DecodePacks, simple fields
+    (KV row = position, RoPE row, flags; ids), no n-gram layers and no device (packed_host_tensor returns the rows)."""
+    from types import SimpleNamespace
+
+    from models.demos.qwen38_flash_next.tt import model as model_module
+    from models.demos.qwen38_flash_next.tt.model import Qwen38FlashNextModel
+    from models.demos.qwen38_flash_next.tt.slots import DecodePack
+
+    monkeypatch.setattr(model_module, "packed_host_tensor", lambda mesh, rows_int32: rows_int32)
+    position_pack = DecodePack({"rows": 1, "rope_pos": 1, "flags": cols})
+    token_pack = DecodePack({"ids": cols})
+    m = SimpleNamespace(rows=rows, cols=cols, mesh=None, args=SimpleNamespace(max_seq_len=4096))
+    m.slots = SimpleNamespace(
+        position=torch.tensor(start)[:, None] + torch.arange(cols)[None, :],
+        live=torch.ones(rows, cols, dtype=torch.bool),
+    )
+    m.decode_pack, m.token_pack = (lambda: position_pack), (lambda: token_pack)
+    m.decode_fields = lambda positions, active: {
+        "rows": torch.where(active, positions, -1)[..., None],
+        "rope_pos": torch.where(active, positions, 0)[..., None],
+        "flags": active.float()[:, None, :].expand(rows, cols, cols),
+    }
+    m.token_fields = lambda tokens, active, ngram=None: {"ids": tokens[:, None, :].expand(rows, cols, cols)}
+    m.decode_width = lambda active, positions: 0
+    m._check_tokens = lambda tokens, what: None
+    m._verify_ngram = lambda tokens, active: ({}, [{} for _ in range(tokens.shape[-1] - 1)])
+    for name in ("verify_input_activity", "verify_inputs"):
+        setattr(m, name, getattr(Qwen38FlashNextModel, name).__get__(m))
+    return m
+
+
+def _plain_decode_row(m, tokens, active):
+    """The two rows a plain decode step writes (decode_position_inputs, decode_token_inputs), side by side."""
+    position = m.decode_pack().host(m.decode_fields(m.slots.position, active))
+    token = m.token_pack().host(m.token_fields(tokens, active))
+    return torch.cat([position, token], dim=-1)
+
+
+def test_verify_inputs_of_k0_equal_the_plain_decode_inputs(monkeypatch):
+    m = _stub_model(monkeypatch)
+    tokens = torch.arange(8).reshape(2, 4, 1) + 100
+    active = torch.tensor([[True, False, True, True], [True, True, False, True]])
+    inputs = _StubVerifyInputs(1)
+    m.verify_inputs(tokens, active, inputs)
+    assert len(inputs.written) == 1, "one packed write per step"
+    host, position_width, token_width = inputs.written[0]
+    assert (position_width, token_width) == (m.decode_pack().width, m.token_pack().width)
+    assert torch.equal(host, _plain_decode_row(m, tokens[..., 0], active))
+
+
+def test_verify_inputs_pack_every_set_with_its_own_activity(monkeypatch):
+    """k + 1 sets in one write; set t holds each user's input t at p + t when the user takes it, else the user is
+    inactive in that set; a user without drafts gets exactly the plain decode inputs in set 0."""
+    from models.demos.qwen38_flash_next.tt.slots import verify_set_layout
+
+    m = _stub_model(monkeypatch)
+    k = 2
+    tokens = torch.arange(2 * 4 * (k + 1)).reshape(2, 4, k + 1) + 100
+    drafts = torch.tensor([[2, 0, 1, 2], [0, 2, 2, 1]])
+    takes = torch.arange(k + 1)[None, None, :] <= drafts[..., None]
+    takes[0, 3] = False  # an inactive user
+    inputs = _StubVerifyInputs(k + 1)
+    m.verify_inputs(tokens, takes, inputs)
+    assert len(inputs.written) == 1
+    host, pw, tw = inputs.written[0]
+    assert host.shape[-1] == (k + 1) * (pw + tw)
+    for t, (position_at, token_at) in enumerate(verify_set_layout(pw, tw, k + 1)):
+        view = inputs.sets[t]
+        assert torch.equal(view.active, takes[..., t])
+        assert torch.equal(view.positions, torch.where(takes[..., t], m.slots.position + t, m.slots.position))
+        position = m.decode_pack().host(m.decode_fields(view.positions, takes[..., t]))
+        token = m.token_pack().host(m.token_fields(tokens[..., t], takes[..., t]))
+        assert torch.equal(host[..., position_at : position_at + pw], position), f"set {t} positions"
+        assert torch.equal(host[..., token_at : token_at + tw], token), f"set {t} tokens"
+    # set 0 of the batch equals one plain decode step of the active users
+    assert torch.equal(host[..., : pw + tw], _plain_decode_row(m, tokens[..., 0], takes[..., 0]))
+
+
+def test_input_activity_must_be_a_prefix(monkeypatch, expect_error):
+    m = _stub_model(monkeypatch)
+    takes = torch.zeros(2, 4, 3, dtype=torch.bool)
+    takes[0, 0, 1] = True  # input 1 without input 0
+    with expect_error(AssertionError, "prefix"):
+        m.verify_input_activity(takes, 3)
+    broadcast = m.verify_input_activity(torch.ones(2, 4, dtype=torch.bool), 3)
+    assert broadcast.shape == (2, 4, 3) and bool(broadcast.all())

@@ -4,7 +4,8 @@
 
 As the plain decode (tt/slot_trace.py), one verify trace per QSA width: a step replays the trace of the width its
 users' last inputs (positions p + k) need, a width that also serves its earlier inputs. Before a replay the step's
-k + 1 input sets (Qwen38FlashNextModel.verify_inputs) are written from the host into the trace's fixed input tensors.
+k + 1 input sets (Qwen38FlashNextModel.verify_inputs) are written from the host into the trace's fixed input row, one
+packed write for all of them (tt/slots.py VerifyInputs).
 The trace's state snapshots (the state after each input but the last) are its outputs, at fixed addresses. After the
 host accepts, a commit trace of the same width selects every user's state from them (spec_verify.commit_device) with
 the commit masks (fixed inputs, spec_verify.CommitMasks); a step where every user keeps all its inputs needs none.
@@ -30,7 +31,7 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.demos.qwen38_flash_next.tt.slots import DECODE_CQ, SlotDecodeInputs
+from models.demos.qwen38_flash_next.tt.slots import DECODE_CQ, VerifyInputs
 from models.demos.qwen38_flash_next.tt.spec_verify import CommitMasks, commit_device, restore_contexts
 
 
@@ -60,11 +61,12 @@ class SlotVerifyTrace:
         return model.decode_width(active, torch.where(active, start + self.k, start))
 
     def verify(self, tokens, active):
-        """As spec_verify.OnePassVerifier.verify, on the trace of the step's QSA width -> picks int64
-        [rows, cols, k + 1]."""
+        """As spec_verify.OnePassVerifier.verify (active: per slot or per input, model.verify_input_activity), on the
+        trace of the step's QSA width -> picks int64 [rows, cols, k + 1]."""
         model, k = self.model, self.k
         assert self._pending is None, "verify: commit the previous step first"
-        active = torch.as_tensor(active, dtype=torch.bool).reshape(model.rows, model.cols)
+        inputs_taken = model.verify_input_activity(active, k + 1)
+        active = inputs_taken[..., 0]
         assert not (active & ~model.slots.live).any(), "verify of a slot without a user"
         start = model.slots.position.clone()
         assert not active.any() or int(start[active].max()) + k < model.args.max_seq_len, "verify past max_seq_len"
@@ -73,7 +75,7 @@ class SlotVerifyTrace:
             self.capture_all()
         entry = self.traces[width]
         t0 = time.perf_counter()
-        contexts = model.verify_inputs(tokens, active, entry["inputs"], width=width)
+        contexts = model.verify_inputs(tokens, inputs_taken, entry["inputs"], width=width)
         t1 = time.perf_counter()
         ttnn.execute_trace(model.mesh, entry["verify"], cq_id=DECODE_CQ, blocking=False)
         ttnn.event_synchronize(ttnn.record_event(model.mesh, DECODE_CQ))
@@ -146,7 +148,7 @@ class SlotVerifyTrace:
         keys = model.ensure_warm({("verify", k, w) for w in widths})
         idle = torch.zeros(model.rows, model.cols, dtype=torch.bool)
         tokens = torch.zeros(model.rows, model.cols, k + 1, dtype=torch.long)
-        inputs = {w: [SlotDecodeInputs() for _ in range(k + 1)] for w in widths}
+        inputs = {w: VerifyInputs(k + 1) for w in widths}
         if self.masks is None:
             self.masks = CommitMasks(model, k)
             self.masks.write(torch.full((model.rows, model.cols), k + 1, dtype=torch.long))  # allocates them
@@ -162,9 +164,8 @@ class SlotVerifyTrace:
             finally:
                 self._restore_state(saved)
         except BaseException:
-            for steps in inputs.values():
-                for step_in in steps:
-                    step_in.free()
+            for step_inputs in inputs.values():
+                step_inputs.free()
             raise
         model._mark_warm(keys)
         self._compiled.update(inputs)
@@ -199,8 +200,7 @@ class SlotVerifyTrace:
             for w in captured:
                 self._release_entry(self.traces.pop(w, None))
             for w in widths:
-                for step_in in self._compiled[w]:
-                    step_in.free()
+                self._compiled[w].free()
             self._compiled = {}
             raise
         self._compiled = {}
@@ -235,7 +235,7 @@ class SlotVerifyTrace:
             finally:
                 ttnn.end_trace_capture(model.mesh, entry["commit"], cq_id=DECODE_CQ)
         except BaseException:
-            entry["inputs"] = []  # the caller frees them
+            entry["inputs"] = None  # the caller frees them
             self._release_entry(entry)
             raise
         return entry
@@ -256,8 +256,8 @@ class SlotVerifyTrace:
                 ttnn.deallocate(entry[name])
         if entry.get("vpass") is not None:
             entry["vpass"].free_snapshots()
-        for step_in in entry.get("inputs") or ():
-            step_in.free()
+        if entry.get("inputs") is not None:
+            entry["inputs"].free()
 
     def _save_state(self):
         """Copies of the state an all-inactive step may still touch: GDN state, PLE conv history, n-gram contexts, QSA
@@ -288,9 +288,8 @@ class SlotVerifyTrace:
         for entry in self.traces.values():
             self._release_entry(entry)
         self.traces = {}
-        for steps in self._compiled.values():
-            for step_in in steps:
-                step_in.free()
+        for step_inputs in self._compiled.values():
+            step_inputs.free()
         self._compiled = {}
         if self in self.model.verify_traces:
             self.model.verify_traces.remove(self)
