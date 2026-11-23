@@ -2593,7 +2593,8 @@ The control has no indexer: contexts below the top-k only (P31; P1000 and P1022 
 |---|---|---|---|
 | 6 layers, near.bfp4 (the device's formats) (`mf_own_L6_P31`) | 0.997333 (0.993121) | 30 of 32 | 4 (0.019), 25 (0.031) |
 | 6 layers, near.exact | 0.999338 (0.996135) | 31 of 32 | 4 (0.019) |
-| 78 layers, near.bfp4 / near.exact (`mf_own_L78_P31`) | running at the time of this note (section 57) | | |
+| 78 layers, near.bfp4 (the device's formats) (`mf_own_L78_P31`, 3,480 s; added 16:20 UTC) | 0.956535 (0.800630) | 29 of 32 | 20 (1.527), 23 (0.240), 27 (0.346) |
+| 78 layers, near.exact | 0.993577 (0.965233) | 31 of 32 | 23 (0.240) |
 So at 6 layers the device is expected to give 30 of 32 golden tokens with logits pcc about 0.997; steps 4 and 25
 are near-ties of the golden itself (margins 0.019 and 0.031 logits).
 For the record, the shared form's figures on the same golden with HF's cache rows (sections 36, 38): 78 layers, 32
@@ -2601,6 +2602,10 @@ steps: device 29 of 32 (steps 0, 23, 27), logits pcc 0.9726 (min 0.8189); its co
 (0 and 27): step 0 (golden 802, margin 1.658) is lost by the routed experts' one BFP4 term (section 38). If the
 78-layer control of THIS form loses step 0 too, a free-running generation leaves the golden's continuation at its
 first token by the formats, not by a defect.
+Added 16:20 UTC, the 78-layer control of this form: it KEEPS step 0 (on its own rows the golden's token 802 stays on
+top) and loses steps 20, 23 and 27; so the device is expected at about 29 of 32 golden tokens with logits pcc about
+0.95 to 0.96, and a free-running generation that leaves the golden's continuation at step 20 or earlier (a token the
+device loses beside its control ends the comparison from there on: the texts are different conversations after it).
 
 ## 56. The note before the board and the ordered job list (2026-11-23 15:40 UTC by `date -u`)
 
