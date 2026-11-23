@@ -39,7 +39,7 @@ import torch
 import ttnn
 from models.demos.blackhole.qwen36.tt.attention.rope_tp import apply_partial_rope_prefill
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
-from models.demos.qwen38_flash_next.tt.matmul_configs import decode_program_config
+from models.demos.qwen38_flash_next.tt.matmul_configs import call_program_config
 from models.demos.qwen38_flash_next.tt.rope import RopeTables
 
 # The block scores decide the selection: keep them as exact as the matmul allows.
@@ -254,11 +254,8 @@ class Qwen38QSAIndexer:
         """x [1, 1, T, H] -> queries [1, n_heads, T, head_dim], token keys [1, 1, T, head_dim] (both un-normed)."""
         c = self.cfg
         T = x.shape[-2]
-        program_config = (
-            decode_program_config("qsa_qk", T, x.shape[-1], self.w_qk.shape[-1], self.w_qk.dtype, self.grid)
-            if c.decode_matmul_configs
-            else None
-        )  # None outside decode (more than one tile row)
+        # None outside decode (more than one tile row)
+        program_config = call_program_config(c.decode_matmul_configs, "qsa_qk", x, self.w_qk, self.grid)
         qk = ttnn.linear(
             x, self.w_qk, program_config=program_config, compute_kernel_config=COMPUTE_HIFI4
         )  # [1, 1, T, (n_heads + 1) * head_dim]

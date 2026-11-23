@@ -43,7 +43,6 @@ def test_defaults_without_any_variable():
         "ngram_preload_wait_s": 300,
         "fused_boundary": False,
         "async_tp_reduce": False,
-        "decode_matmul_1d": True,
         "row_split": True,
         "slot_prefill_cache": False,
         "split_min_tokens": 2048,
@@ -68,7 +67,6 @@ def test_defaults_without_any_variable():
         (rc.FUSED_PROJ_ENV, "fused_projections"),
         (rc.NGRAM_PRELOAD_ENV, "ngram_preload"),
         (rc.ASYNC_TP_REDUCE_ENV, "async_tp_reduce"),
-        (rc.DECODE_MATMUL_1D_ENV, "decode_matmul_1d"),
         (rc.ROW_SPLIT_ENV, "row_split"),
         (rc.SPARSE_FABRIC2D_ENV, "sparse_fabric2d"),
         (rc.SLOT_PREFILL_CACHE_ENV, "slot_prefill_cache"),
@@ -256,9 +254,9 @@ def test_the_switches_reach_the_model_args():
     assert cfg.sparse_prefill and cfg.multicore_router and cfg.fused_shared_expert and args.hc_fused
     assert cfg.decode_l1 and cfg.decode_glue  # the defaults
     assert args.gdn_decode_fused  # the default
-    assert args.decode_matmul_1d  # the default
-    RunConfig(decode_matmul_1d=False).apply_to_args(args)
-    assert not args.decode_matmul_1d
+    assert args.decode_matmul_configs  # the default
+    RunConfig(decode_matmul_configs=False).apply_to_args(args)
+    assert not args.decode_matmul_configs
     RunConfig(
         gdn_decode_fused=False,
         sparse_prefill=False,
@@ -356,7 +354,6 @@ def test_active_config_reads_the_built_model(monkeypatch):
         "decode_matmul_configs": "off",
         "async_tp_reduce": "n/a",
         "gdn_decode_fused": "on",
-        "decode_matmul_1d": "off",
         "gdn_state": "fp32",
         "tiled_ple": "off",
         "kv_cache": "fp8_e4m3",
@@ -410,16 +407,6 @@ def test_async_tp_reduce_is_for_the_row_layout_only(monkeypatch):
     row = _model(_cycle(), slots=False)
     row.async_tp_reducer.enabled = True
     assert rc.active_config(row, traced=False)["async_tp_reduce"] == "on"
-
-
-def test_the_decode_matmul_line_follows_the_switch(monkeypatch):
-    """decode_matmul_1d reads the configs the args were built with and the switch they run with now."""
-    monkeypatch.setattr(rc, "tt_metal_commit", lambda: "x")
-    model = _model(_cycle())
-    model.args.decode_projection_configs = object()  # built on the 2D mesh
-    for switch, line in ((True, "on"), (False, "off")):
-        RunConfig(decode_matmul_1d=switch).apply_to_args(model.args)
-        assert rc.active_config(model, traced=False)["decode_matmul_1d"] == line
 
 
 def test_a_layer_that_differs_shows_as_mixed(monkeypatch):

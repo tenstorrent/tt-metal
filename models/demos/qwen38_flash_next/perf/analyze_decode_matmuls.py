@@ -3,8 +3,9 @@
 """The program config and device time of each serving-decode matmul of tt/matmul_configs.py in a profiled model run
 (bench.py --profile under Tracy, eager or traced): which config the real decode path ran, and how long it took there.
 
-The matmuls are found in the Tracy ops report by their weight (in1) shape per chip, [batch, k, n] of DECODE_MATMULS,
-with one tile row of activations (in0). Each match is grouped by the program config the op ran (from its ATTRIBUTES:
+The matmuls are found in the Tracy ops report by their weight (in1) shape per chip and dtype, [batch, k, n] and
+weight_dtype of DECODE_MATMULS (the router's bf16 weight and the attention k / v bf8_b weights have one shape), with one
+tile row of activations (in0). Each match is grouped by the program config the op ran (from its ATTRIBUTES:
 the config the call passed, or the one the default program resolved to), its input / output memory and output dtype,
 so a run where calls of one matmul got different programs shows one row per program. Per group:
 - calls: ops in the group, per chip (every chip runs every MoE / attention layer);
@@ -40,11 +41,11 @@ _FIELD = re.compile(r"(\w+)=([^;]*)")
 
 
 def weight_shapes():
-    """{(batch, k, n): matmul name} of DECODE_MATMULS (one name per weight shape)."""
+    """{(batch, k, n, weight dtype name): matmul name} of DECODE_MATMULS (one name per weight shape and dtype)."""
     shapes = {}
     for name, mm in DECODE_MATMULS.items():
         if not name.endswith(SWEEP_ONLY_SUFFIX):
-            shapes.setdefault((mm.batch, mm.k, mm.n), name)
+            shapes.setdefault((mm.batch, mm.k, mm.n, mm.weight_dtype.name), name)
     return shapes
 
 
@@ -106,7 +107,7 @@ def decode_ops(df, all_ops=False):
 
 
 def decode_matmuls(df):
-    """Matmul rows with one tile row of activations whose weight is a DECODE_MATMULS shape, with columns name,
+    """Matmul rows with one tile row of activations whose weight is a DECODE_MATMULS shape and dtype, with columns name,
     program, expected, in_memory, out_memory, out_dtype, device, kernel_us, traced."""
     shapes = weight_shapes()
     rows = []
@@ -117,7 +118,7 @@ def decode_matmuls(df):
         if _padded(op["INPUT_0_Y_PAD[LOGICAL]"]) != TILE:
             continue
         key = (_logical(op["INPUT_1_Z_PAD[LOGICAL]"]), _logical(op["INPUT_1_Y_PAD[LOGICAL]"]))
-        key += (_logical(op["INPUT_1_X_PAD[LOGICAL]"]),)
+        key += (_logical(op["INPUT_1_X_PAD[LOGICAL]"]), str(op["INPUT_1_DATATYPE"]))
         name = shapes.get(key)
         if name is None:
             continue

@@ -21,7 +21,6 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_NGRAM_PRELOAD_WAIT_S   | most seconds startup waits for the preload | 300     |
 | QWEN38_FUSED_BOUNDARY         | decode block boundaries (needs FUSED_HC)   | 0       |
 | QWEN38_ASYNC_TP_REDUCE        | async TP all-reduce in decode (row layout) | 0       |
-| QWEN38_DECODE_MATMUL_1D       | 1D program configs, decode projections     | 1       |
 | QWEN38_ROW_SPLIT              | row-split prefill at concurrency 1 (vLLM)  | 1       |
 | QWEN38_SPLIT_MIN_TOKENS       | shortest prompt that takes the row split   | 2048    |
 | QWEN38_SPARSE_FABRIC2D        | fabric-2D dispatch / combine (sparse MoE)  | 1       |
@@ -85,9 +84,6 @@ NGRAM_PRELOAD_WAIT_ENV = "QWEN38_NGRAM_PRELOAD_WAIT_S"
 # (DecodeBoundary); it composes the fused hyper-connection programs, so it needs QWEN38_FUSED_HC=1.
 FUSED_BOUNDARY_ENV = "QWEN38_FUSED_BOUNDARY"
 ASYNC_TP_REDUCE_ENV = "QWEN38_ASYNC_TP_REDUCE"
-# The decode projections the Galaxy sweep validated (GDN separate qkvz / out, slot attention k / v / out) with the 1D
-# configs of tt/decode_matmul.py instead of the TTNN default ones.
-DECODE_MATMUL_1D_ENV = "QWEN38_DECODE_MATMUL_1D"
 ROW_SPLIT_ENV = "QWEN38_ROW_SPLIT"
 SLOT_PREFILL_CACHE_ENV = "QWEN38_SLOT_PREFILL_CACHE"
 SPLIT_MIN_TOKENS_ENV = "QWEN38_SPLIT_MIN_TOKENS"
@@ -101,7 +97,7 @@ SPARSE_FABRIC2D_ENV = "QWEN38_SPARSE_FABRIC2D"
 # experiment switch (e.g. to measure the larger packets alone), unset normally.
 FABRIC_PAYLOAD_BYTES_ENV = "QWEN38_FABRIC_PAYLOAD_BYTES"
 # Program configs for the skinny decode matmuls from tt/matmul_configs.py (DECODE_CONFIGS) instead of the default
-# matmul program; prefill keeps the default.
+# matmul program (the MoE, QSA indexer, GDN and one-user-per-chip attention projections); prefill keeps the default.
 DECODE_MATMUL_CONFIGS_ENV = "QWEN38_DECODE_MATMUL_CONFIGS"
 GDN_STATE_BF16_ENV = "QWEN35_GDN_STATE_BF16"
 GDN_DECODE_BF16_ENV = "QWEN35_GDN_DECODE_BF16"
@@ -126,7 +122,6 @@ SWITCH_ENVS = (
     NGRAM_PRELOAD_WAIT_ENV,
     FUSED_BOUNDARY_ENV,
     ASYNC_TP_REDUCE_ENV,
-    DECODE_MATMUL_1D_ENV,
     ROW_SPLIT_ENV,
     SLOT_PREFILL_CACHE_ENV,
     SPLIT_MIN_TOKENS_ENV,
@@ -346,7 +341,6 @@ class RunConfig:
     # replay, 48-layer bench); it needs fused_hc, itself off by default while PR #74 is in review. On by default after.
     fused_boundary: bool = False
     async_tp_reduce: bool = False
-    decode_matmul_1d: bool = True
     # The vLLM wrapper's row-split prefill: one request alone, longer than split_min_tokens, on all 8 mesh rows.
     row_split: bool = True
     slot_prefill_cache: bool = False
@@ -358,9 +352,10 @@ class RunConfig:
     # fabric_router_config hook (plugin PR #4), else the fabric-2D MoE cannot be built.
     sparse_fabric2d: bool = True
     # Decode matmuls on the configs of tt/matmul_configs.py (see DECODE_MATMUL_CONFIGS_ENV): the routed down projection,
-    # router, QSA q/k and shared-expert matmuls. Each config was swept on the Galaxy at its serving-decode shape and is
-    # bit-identical or at PCC >= 0.99999 against the default program; prefill keeps its configs, and so does the
-    # one-user-per-row layout (tt/decoder_layer.py with_layout_decode_configs).
+    # router, QSA q/k and shared-expert matmuls (each bit-identical or at PCC >= 0.99999 against the default program),
+    # and the GDN separate qkvz / out and attention k / v / out projections (PCC >= 0.9999). Each config was swept on
+    # the Galaxy at its serving-decode shape; prefill keeps its configs, and so does the one-user-per-row layout
+    # (tt/decoder_layer.py with_layout_decode_configs, projection_decode_configs).
     decode_matmul_configs: bool = True
 
     @classmethod
@@ -396,7 +391,6 @@ class RunConfig:
             ngram_preload_wait_s=int(_environ(environ).get(NGRAM_PRELOAD_WAIT_ENV) or cls.ngram_preload_wait_s),
             fused_boundary=fused_boundary,
             async_tp_reduce=env_flag(ASYNC_TP_REDUCE_ENV, environ=environ),
-            decode_matmul_1d=env_flag(DECODE_MATMUL_1D_ENV, default=True, environ=environ),
             row_split=env_flag(ROW_SPLIT_ENV, default=True, environ=environ),
             slot_prefill_cache=env_flag(SLOT_PREFILL_CACHE_ENV, environ=environ),
             split_min_tokens=int(_environ(environ).get(SPLIT_MIN_TOKENS_ENV) or cls.split_min_tokens),
@@ -407,11 +401,11 @@ class RunConfig:
     def apply_to_args(self, args):
         """The decoder layer reads the GDN, MoE and hyper-connection switches from the ModelArgs (args.gdn_decode_fused
         into Qwen38GatedDeltaNet(decode_fused=...), the moe_* fields into MoEConfig.from_args, args.hc_fused into
-        HyperConnection(fused=...), decode_matmul_1d into the decode projections' configs, args.boundary_fused into the
-        layer's DecodeBoundary); the weight loaders and layers read args.fused_input_proj."""
+        HyperConnection(fused=...), decode_matmul_configs into the MoE, QSA indexer, GDN and attention decode configs,
+        args.boundary_fused into the layer's DecodeBoundary); the weight loaders and layers read
+        args.fused_input_proj."""
         args.gdn_decode_fused = self.gdn_decode_fused
         args.fused_input_proj = self.fused_projections
-        args.decode_matmul_1d = self.decode_matmul_1d
         args.ngram_preload = self.ngram_preload
         args.ngram_preload_wait_s = self.ngram_preload_wait_s
         args.moe_sparse_prefill = self.sparse_prefill
@@ -424,7 +418,9 @@ class RunConfig:
         args.boundary_fused = self.fused_boundary
         args.moe_sparse_fabric2d = self.sparse_fabric2d
         args.moe_decode_matmul_configs = self.decode_matmul_configs
-        args.decode_matmul_configs = self.decode_matmul_configs  # the QSA indexer (IndexerConfig.from_args)
+        # The QSA indexer (IndexerConfig.from_args), the GDN and attention projections
+        # (decoder_layer.projection_decode_configs).
+        args.decode_matmul_configs = self.decode_matmul_configs
 
     def as_dict(self):
         return asdict(self)
@@ -507,7 +503,6 @@ def _boundary_mode(layer):
 def active_config(model, traced, sample_on_device=False):
     """What the built model runs, read from its layers (so a test that changes a layer shows here too).
     traced: the decode replays captured traces. sample_on_device: tokens are selected on the device."""
-    from models.demos.qwen38_flash_next.tt import decode_matmul
     from models.demos.qwen38_flash_next.tt.slot_trace import TRACE_REGION_SIZE, trace_region_bytes
 
     layers = model.layers
@@ -547,8 +542,6 @@ def active_config(model, traced, sample_on_device=False):
         # n/a with one user per chip: the async all-reduce needs one decode token per row (check_async_tp_reduce).
         "async_tp_reduce": "n/a" if model.slots is not None else _on_off(model.async_tp_reducer.enabled),
         "gdn_decode_fused": _on_off(_same(bool(g.decode_fused) for g in gdn)),
-        # Read from the args the layers run with (the configs and the switch live there, tt/decode_matmul.py).
-        "decode_matmul_1d": _on_off(decode_matmul.active_configs(args) is not None),
         "gdn_state": _same(_state_dtype(g) for g in gdn) or "n/a",
         "tiled_ple": _on_off(_same(bool(p.use_tiled_conv) for p in ple)),
         "kv_cache": _same(str(d).split(".")[-1].lower() for d in kv if d is not None) or "n/a",

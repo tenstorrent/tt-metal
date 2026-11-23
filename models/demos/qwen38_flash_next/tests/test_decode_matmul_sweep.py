@@ -7,13 +7,19 @@ The shapes are per chip, so one Blackhole chip is enough: a single card, or one 
 For each variant, in one process:
 - the first call compiles the program; a config the device rejects is recorded as an error, and the sweep continues;
 - the output is checked against a torch fp32 reference (PCC), and against the default program's output;
-- 2 warm-up calls, then 5 profiled calls between the start_<variant> / end_<variant> Tracy signposts.
-Every variant runs with the output dtype of the model's call (DecodeMatmul.output_dtype: fp32 for the router). For the
+- 2 warm-up calls, then 5 profiled calls between the start_<variant> / end_<variant> Tracy signposts;
+- without the device profiler (a plain pytest run), the traced time per call: CALLS_PER_TRACE calls captured in one
+  trace, the trace replayed TRACE_REPLAYS times between device synchronizations, as the serving decode runs (an eager
+  loop would time the host dispatch). Under Tracy (TT_METAL_DEVICE_PROFILER=1) the replays are left out, so the
+  profile holds only the signposted calls.
+Every variant runs with the output dtype of the model's call (DecodeMatmul.output_dtype: fp32 for the router and the
+LM head). For the
 DECODE_CONFIGS matmuls the last variants are the model's own call (matmul_configs.production_variants): "selected",
 the config decode_program_config() picks, at the call's input / output placement (L1 for the routed down projection
 with QWEN38_MOE_DECODE_L1), and "default_production", the default program at that placement.
 
-The results (shape, weight bytes, per-variant status, PCC, difference from the default) go to
+The results (shape, weight bytes, per-variant status, PCC against the reference and against the default program,
+difference from the default, traced us per call) go to
 generated/qwen38_matmul_sweep/<matmul>.json. Run one matmul per process under Tracy, then join the two with
 perf/analyze_matmul_sweep.py:
 
@@ -22,11 +28,17 @@ perf/analyze_matmul_sweep.py:
     python models/demos/qwen38_flash_next/perf/analyze_matmul_sweep.py \
         generated/qwen38_matmul_sweep/routed_gate.json generated/profiler/reports/<run>
 
+A plain run prints (and stores) the traced time per call of every variant instead:
+
+    pytest -s models/demos/qwen38_flash_next/tests/test_decode_matmul_sweep.py -k gdn_out
+
 The test fails if the default program does not run, or if any variant that runs gives a wrong result
 (PCC < MIN_PCC). Device errors from a variant do not fail it.
 """
 
 import json
+import os
+import time
 from pathlib import Path
 
 import pytest
@@ -43,6 +55,11 @@ MIN_PCC = 0.999  # bf8_b weights over K = 2560 stay above it; a lower PCC means 
 RESULTS_DIR = Path("generated/qwen38_matmul_sweep")
 # Device ops of one call (_call issues one matmul); perf/analyze_matmul_sweep.py checks each profiled span against it.
 OPS_PER_CALL = 1
+CALLS_PER_TRACE, TRACE_REPLAYS = 20, 20
+# The trace holds the commands of CALLS_PER_TRACE calls of one matmul: far below this.
+TRACE_REGION_BYTES = 64 << 20
+# `python -m tracy -r` sets it: the run is profiled, the traced timing is left out.
+DEVICE_PROFILER_ON = os.environ.get("TT_METAL_DEVICE_PROFILER") == "1"
 
 
 def _call(mm, variant, x, w, grid):
@@ -71,9 +88,28 @@ def _first_line(e):
     return f"{type(e).__name__}: {(str(e).strip().splitlines() or [''])[0][:300]}"
 
 
+def _traced_us(mesh_device, call):
+    """Mean device time per call (us): CALLS_PER_TRACE calls of call() in one trace, replayed TRACE_REPLAYS times."""
+    trace = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    outs = [call() for _ in range(CALLS_PER_TRACE)]  # kept until the trace is released: the trace owns their buffers
+    ttnn.end_trace_capture(mesh_device, trace, cq_id=0)
+    ttnn.execute_trace(mesh_device, trace, cq_id=0, blocking=True)  # warm-up
+    t0 = time.perf_counter()
+    for _ in range(TRACE_REPLAYS):
+        ttnn.execute_trace(mesh_device, trace, cq_id=0, blocking=False)
+    ttnn.synchronize_device(mesh_device)
+    us = (time.perf_counter() - t0) / (TRACE_REPLAYS * CALLS_PER_TRACE) * 1e6
+    ttnn.release_trace(mesh_device, trace)
+    for out in outs:
+        ttnn.deallocate(out)
+    return us
+
+
 @torch.no_grad()
 @pytest.mark.skipif(_num_devices() < 1, reason="needs a Blackhole chip")
-@pytest.mark.parametrize("mesh_device", [(1, 1)], ids=["1x1"], indirect=True)
+@pytest.mark.parametrize(
+    "mesh_device, device_params", [((1, 1), {"trace_region_size": TRACE_REGION_BYTES})], ids=["1x1"], indirect=True
+)
 @pytest.mark.parametrize("name", list(DECODE_MATMULS))
 def test_decode_matmul_sweep(mesh_device, name):
     mm = DECODE_MATMULS[name]
@@ -123,6 +159,7 @@ def test_decode_matmul_sweep(mesh_device, name):
         record.update(
             status="ok",
             pcc=pcc(got, ref),
+            pcc_to_default=pcc(got, default_out),
             bit_identical_to_default=bool(torch.equal(got, default_out)),
             max_abs_diff_to_default=float((got - default_out).abs().max()),
         )
@@ -134,9 +171,12 @@ def test_decode_matmul_sweep(mesh_device, name):
             ttnn.deallocate(call())
         ttnn.synchronize_device(mesh_device)
         signpost(f"end_{variant.name}")
+        record["traced_us"] = None if DEVICE_PROFILER_ON else _traced_us(mesh_device, call)
         records.append(record)
+        traced = "" if record["traced_us"] is None else f", traced {record['traced_us']:.1f} us"
         print(
-            f"{name} {variant.name}: PCC {record['pcc']:.6f}, diff to default {record['max_abs_diff_to_default']:.3g}"
+            f"{name} {variant.name}: PCC {record['pcc']:.6f} (to default {record['pcc_to_default']:.6f}), "
+            f"diff to default {record['max_abs_diff_to_default']:.3g}{traced}"
         )
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)

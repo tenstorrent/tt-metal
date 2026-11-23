@@ -30,7 +30,7 @@ from loguru import logger
 import ttnn
 from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
-from models.demos.qwen38_flash_next.tt.matmul_configs import decode_program_config
+from models.demos.qwen38_flash_next.tt.matmul_configs import call_program_config
 from models.demos.qwen38_flash_next.tt.sparse_moe import SPARSE_MIN_TOKENS_PER_ROW, SparseRoutedExperts
 from models.tt_dit.utils.tensor import prepare_for_fused_swiglu
 
@@ -642,9 +642,7 @@ class Qwen38MoE:
         """The tuned decode program config of matmul `name` (tt/matmul_configs.py) for x [.., m, k] x w [.., k, n],
         or None (the default program) with QWEN38_DECODE_MATMUL_CONFIGS off or outside decode (more than one tile
         row)."""
-        if not self.cfg.decode_matmul_configs:
-            return None
-        return decode_program_config(name, x.shape[-2], x.shape[-1], w.shape[-1], w.dtype, self.grid, batch=batch)
+        return call_program_config(self.cfg.decode_matmul_configs, name, x, w, self.grid, batch=batch)
 
     def route(self, x):
         """Route tokens to experts and compute routing weights."""

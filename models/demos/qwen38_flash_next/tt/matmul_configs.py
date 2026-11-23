@@ -17,7 +17,9 @@ This module holds:
   them on the host.
 - DECODE_CONFIGS: the configs the model runs with QWEN38_DECODE_MATMUL_CONFIGS (tt/run_config.py, on by default),
   selected at each call site by decode_program_config(), in the one-user-per-chip layout only
-  (decode_configs_in_layout()); selected_decode_configs() reports what the calls of this process got.
+  (decode_configs_in_layout()); selected_decode_configs() reports what the calls of this process got. The call sites:
+  the MoE (tt/moe.py), the QSA indexer (tt/qsa_indexer.py), the GDN projections (tt/gdn.py) and the one-user-per-chip
+  attention projections (tt/slot_attention.py).
 """
 
 from dataclasses import dataclass, replace
@@ -69,8 +71,8 @@ class DecodeMatmul:
 
     @property
     def tiles(self):
-        """(mt, kt, nt): M rounded up to whole tiles."""
-        return -(-self.m // TILE), self.k // TILE, self.n // TILE
+        """(mt, kt, nt), each rounded up to whole tiles (the GDN's folded [qkv | z | a | b] is 4120 wide)."""
+        return -(-self.m // TILE), -(-self.k // TILE), -(-self.n // TILE)
 
     @property
     def weight_bytes(self):
@@ -134,6 +136,30 @@ DECODE_MATMULS = {
         # HC W_di [N, 4H] x [4H, 320 + 32], bf16. NOTE: the model runs hyper_connection.di_program_config here, not
         # the TTNN default, so "default" in this sweep is not the model's baseline for this one.
         DecodeMatmul("hc_di", 32, 4 * 2560, 352, ttnn.bfloat16, ttnn.MathFidelity.HiFi4, calls_per_step=96),
+        # The GDN (36 layers) and one-user-per-chip attention (12 layers) projections, bf8_b interleaved weights,
+        # HiFi2 (qwen36 tp_common.COMPUTE_HIFI2). The GDN is TP over the 4 mesh columns, its decode input is the row's
+        # users (m = 4, one per chip of the row); the attention runs every head on its chip's own user (m = 1).
+        # On the 2D mesh qwen36 runs all of them on the default program (is_2d_tp clears proj_1d_decode). In the model
+        # tp_common.matmul_1d_decode copies the input into L1 and the output goes to DRAM.
+        # GDN [qkv | z], the separate weight (QWEN38_FUSED_PROJ=0): (2 * 16 * 128 [q, k] + 2 * 48 * 128 [v, z]) / 4.
+        DecodeMatmul("gdn_qkvz", 4, 2560, 4096, ttnn.bfloat8_b, ttnn.MathFidelity.HiFi2, calls_per_step=36),
+        # The folded [qkv | z | a | b] weight (QWEN38_FUSED_PROJ, on by default): a and b add 2 * 48 / 4 columns.
+        DecodeMatmul(
+            "gdn_qkvzab", 4, 2560, 4096 + 2 * 48 // 4, ttnn.bfloat8_b, ttnn.MathFidelity.HiFi2, calls_per_step=36
+        ),
+        # GDN out: [N, 48 * 128 / 4] x [48 * 128 / 4, H], followed by the TP all-reduce.
+        DecodeMatmul("gdn_out", 4, 48 * 128 // 4, 2560, ttnn.bfloat8_b, ttnn.MathFidelity.HiFi2, calls_per_step=36),
+        # Attention q + gate (24 heads of 256, twice), k and v (2 KV heads of 256 each: k and v share the shape, two
+        # calls per layer), the folded [q | k | v | gate] (QWEN38_FUSED_PROJ) and the output projection.
+        DecodeMatmul("slot_qg", 1, 2560, 2 * 24 * 256, ttnn.bfloat8_b, ttnn.MathFidelity.HiFi2, calls_per_step=12),
+        DecodeMatmul("slot_kv", 1, 2560, 2 * 256, ttnn.bfloat8_b, ttnn.MathFidelity.HiFi2, calls_per_step=24),
+        DecodeMatmul(
+            "slot_qkvg", 1, 2560, 2 * 24 * 256 + 2 * 2 * 256, ttnn.bfloat8_b, ttnn.MathFidelity.HiFi2, calls_per_step=12
+        ),
+        DecodeMatmul("slot_wo", 1, 24 * 256, 2560, ttnn.bfloat8_b, ttnn.MathFidelity.HiFi2, calls_per_step=12),
+        # LM head per chip, the vocabulary (248,320) over the 4 mesh columns (tt/model.py COMPUTE_LM_HEAD: HiFi2, fp32
+        # logits), once per step.
+        DecodeMatmul("lm_head", 32, 2560, 62080, ttnn.bfloat8_b, ttnn.MathFidelity.HiFi2, output_dtype=ttnn.float32),
     )
 }
 
@@ -326,12 +352,29 @@ def production_variants(mm, device_grid):
 # Not here: routed_gate (gate and up): the default program (75.6 us, 72% of the DRAM peak) beat every 1D config, e.g.
 # 11x4 in0_block_w 8 at 81.8 us. hc_up: 25.2 -> 22.9 us at most (-0.2 ms). hc_di: the model already runs
 # hyper_connection.di_program_config, the swept best.
+#
+# The GDN and attention projections: the 2026-11-15 Galaxy sweep (all 32 chips, traced, device time per call), each
+# grid the wide-first shape of a core budget on the Galaxy's 12 x 10 grid (qwen36
+# tp_common.create_matmul_1d_decode_progcfg: cols = min(12, budget), rows = ceil(budget / cols), in0_block_w the
+# largest divisor of kt up to 8). tests/test_matmul_configs.py checks that each entry is that program:
+#   gdn_qkvz   budget 16 -> 12x2, per_core_N 6: 48.4 -> 35.4 us. The separate [qkv | z] weight only
+#              (QWEN38_FUSED_PROJ=0); the folded gdn_qkvzab keeps the default program (no sweep result recorded).
+#   gdn_out    budget 33 -> 12x3, per_core_N 3 (qwen36's gdn_out_decode_1d_progcfg budget): 33.1 -> 16.5 us.
+#   slot_kv    budget 8  -> 8x1,  per_core_N 2: 36.1 -> 14.2 us (k and v).
+#   slot_wo    budget 16 -> 12x2, per_core_N 4: 123.7 -> 50.3 us.
+# Not here: slot_qg (88.6 us default vs 92.8 at best), slot_qkvg (98.7 vs 101.5), lm_head (494 vs 495). The 12-column
+# grids need the Galaxy's 12 x 10 compute grid: on a chip with 11 columns decode_program_config() keeps the default
+# program (logged).
 DECODE_CONFIGS = {
     "routed_down": ((8, 5), 10),
     "router": ((8, 4), 20),
     "qsa_qk": ((10, 2), 20),
     "shared_gate": ((8, 4), 40),
     "shared_down": ((11, 8), 5),
+    "gdn_qkvz": ((12, 2), 8),
+    "gdn_out": ((12, 3), 8),
+    "slot_kv": ((8, 1), 8),
+    "slot_wo": ((12, 2), 8),
 }
 
 
@@ -387,3 +430,12 @@ def decode_program_config(name, m, k, n, weight_dtype, device_grid, batch=1):
     problems = check(mm, config, device_grid)
     _record_selection(mm, config if not problems else None, problems)
     return None if problems else config
+
+
+def call_program_config(enabled, name, x, w, device_grid, batch=1):
+    """decode_program_config() of a model call x [.., m, k] x w [.., k, n] of matmul `name`, or None (the caller keeps
+    its own program) when the calling layer runs without DECODE_CONFIGS (enabled: its decode_matmul_configs, already
+    narrowed to the layout)."""
+    if not enabled:
+        return None
+    return decode_program_config(name, x.shape[-2], x.shape[-1], w.shape[-1], w.dtype, device_grid, batch=batch)

@@ -69,6 +69,21 @@ def with_layout_decode_configs(cfg, slot_users):
     return replace(cfg, decode_matmul_configs=decode_configs_in_layout(cfg.decode_matmul_configs, slot_users))
 
 
+def projection_decode_configs(args, slot_users):
+    """Whether the GDN and one-user-per-chip attention projections run their DECODE_CONFIGS configs: the switch
+    (args.decode_matmul_configs, QWEN38_DECODE_MATMUL_CONFIGS) in the one-user-per-chip layout
+    (matmul_configs.decode_configs_in_layout), on the 2D mesh only. There qwen36 turns its own decode configs off
+    (is_2d_tp clears proj_1d_decode); on a 1D mesh its _col_proj / _row_proj decode branches stay in charge."""
+    qwen36_decode_configs_off = getattr(args, "is_2d_tp", False)
+    enabled = decode_configs_in_layout(getattr(args, "decode_matmul_configs", False), slot_users)
+    if not (enabled and qwen36_decode_configs_off):
+        return False
+    # The GDN out config replaces qwen36's _row_proj, skipping its DRAM-sharded branch (_out_sharded): it needs the
+    # interleaved out weight qwen36 loads on the 2D mesh.
+    assert getattr(args, "gdn_out_weight_memcfg", None) is None, "the GDN out decode config needs an interleaved weight"
+    return True
+
+
 def gdn_row_prefill():
     """The slot prefill runs a row's users' GDN in one pass (forward_prefill_users) unless
     QWEN38_GDN_ROW_PREFILL=0 (one pass per user, forward_prefill_rows)."""
@@ -181,7 +196,14 @@ class Qwen38FlashNextDecoderLayer:
         if self.is_linear:
             tw = load_gdn_weights_tp(mesh, _sub(sd, "linear_attn"), args, cache_dir=tp_cache)
             decode_fused = getattr(args, "gdn_decode_fused", True) if gdn_decode_fused is None else gdn_decode_fused
-            self.attention = Qwen38GatedDeltaNet(mesh, args, tw, tt_ccl, decode_fused=decode_fused)
+            self.attention = Qwen38GatedDeltaNet(
+                mesh,
+                args,
+                tw,
+                tt_ccl,
+                decode_fused=decode_fused,
+                decode_matmul_configs=projection_decode_configs(args, slot_users),
+            )
             if slot_users is not None:
                 self.attention.init_users(slot_users)
         elif slot_users is not None:
@@ -192,6 +214,7 @@ class Qwen38FlashNextDecoderLayer:
                 tt_ccl,
                 cache_dir=None if cache_dir is None else cache_dir / "full",
                 indexer_cfg=with_layout_decode_configs(indexer_cfg or IndexerConfig.from_args(args), slot_users),
+                decode_matmul_configs=projection_decode_configs(args, slot_users),
             )
         else:
             self.attention = Qwen38Attention(

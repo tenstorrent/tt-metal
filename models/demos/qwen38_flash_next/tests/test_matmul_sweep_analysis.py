@@ -122,7 +122,7 @@ def test_report_states_the_models_call(tmp_path):
 
 
 # ------------------------------------------------------------------------------------------ analyze_decode_matmuls
-def _matmul_row(device, in0_y, in1, program, kernel_ns, out_memory="DRAM_INTERLEAVED", trace=""):
+def _matmul_row(device, in0_y, in1, program, kernel_ns, out_memory="DRAM_INTERLEAVED", trace="", in1_dtype="BFLOAT8_B"):
     z, y, x = in1
     return {
         "OP CODE": MATMUL,
@@ -134,6 +134,7 @@ def _matmul_row(device, in0_y, in1, program, kernel_ns, out_memory="DRAM_INTERLE
         "INPUT_1_Z_PAD[LOGICAL]": f"{z}[{z}]",
         "INPUT_1_Y_PAD[LOGICAL]": f"{y}[{y}]",
         "INPUT_1_X_PAD[LOGICAL]": f"{x}[{x}]",
+        "INPUT_1_DATATYPE": in1_dtype,
         "INPUT_0_MEMORY": f"DEV_{device}_L1_INTERLEAVED",
         "OUTPUT_0_MEMORY": f"DEV_{device}_{out_memory}",
         "OUTPUT_0_DATATYPE": "BFLOAT16",
@@ -182,5 +183,6 @@ def test_prefill_matmuls_are_not_decode_matmuls():
 
 def test_one_name_per_weight_shape():
     shapes = dm.weight_shapes()
-    assert shapes[(16, 640, 2560)] == "routed_down" and shapes[(1, 2560, 512)] == "router"
+    assert shapes[(16, 640, 2560, "BFLOAT8_B")] == "routed_down" and shapes[(1, 2560, 512, "BFLOAT16")] == "router"
+    assert shapes[(1, 2560, 512, "BFLOAT8_B")] == "slot_kv"  # the router's shape, a bf8_b weight
     assert not any(name.endswith(dm.SWEEP_ONLY_SUFFIX) for name in shapes.values())
