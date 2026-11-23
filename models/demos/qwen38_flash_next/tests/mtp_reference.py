@@ -89,12 +89,25 @@ class MtpHead(nn.Module):
     def forward(self, hidden4, next_embeds):
         """-> the MTP hidden state [B, T, H] (the lm_head input): position t drafts token t + 2. Causal over the T
         positions (the MTP layer's own attention over the sequence, as when it runs over a whole prompt)."""
+        return self.run(hidden4, next_embeds)[1]
+
+    def new_cache(self):
+        """An empty KV / indexer cache of the MTP layer, for run()."""
+        return DynamicCache(config=self.config)
+
+    def run(self, hidden4, next_embeds, cache=None):
+        """The MTP layer over T new positions after the cache's (from 0 without one): hidden4 [B, T, 4H], next_embeds
+        [B, T, H] -> (residual [B, T, 4H]: the MTP layer's output before the mixer, the hidden input of a chained
+        draft; hidden [B, T, H]: the lm_head input). Appends the T positions to the cache."""
         x = self.fuse(hidden4, next_embeds)
         B, T = x.shape[:2]
-        positions = torch.arange(T).view(1, 1, -1).expand(4, B, -1)
+        cache = self.new_cache() if cache is None else cache
+        start = cache.get_seq_length()
+        positions = (start + torch.arange(T)).view(1, 1, -1).expand(4, B, -1)
         text_positions, mrope_positions = positions[0], positions[1:]
-        cache = DynamicCache(config=self.config)
-        cache.position_ids = mrope_positions  # the indexer reads the full positions from the cache
+        if start:  # the indexer reads every position's RoPE from the cache (as the HF text model binds them)
+            mrope_positions = torch.cat([cache.position_ids, mrope_positions], dim=-1)
+        cache.position_ids = mrope_positions
         mask = create_causal_mask(
             config=self.config,
             inputs_embeds=next_embeds,
@@ -105,7 +118,47 @@ class MtpHead(nn.Module):
         )
         position_embeddings = self.rotary_emb(next_embeds, mrope_positions)
         out = self.layer(x, position_embeddings=position_embeddings, attention_mask=mask, past_key_values=cache)
-        return self.hyper_connection_mixer(out)
+        return out, self.hyper_connection_mixer(out)
+
+
+def crop_cache(cache, length):
+    """A copy of an MTP cache (MtpHead.run) holding its first `length` positions only; the cache is unchanged."""
+    out = copy.deepcopy(cache)
+    surplus = out.get_seq_length() - length
+    assert surplus >= 0, f"the cache holds {out.get_seq_length()} positions, fewer than {length}"
+    if surplus:
+        out.crop(-surplus)  # a negative count removes that many positions (a positive one is the deprecated length)
+    out.position_ids = out.position_ids[..., :length]
+    return out
+
+
+@torch.no_grad()
+def chained_draft_logits(head, hidden4, tokens, embed, lm_head, starts, k):
+    """Draft logits of k chained MTP drafts from each start, for one user. CPU, the head's dtype.
+
+    hidden4 [T - 1, 4H]: the main model's final residual at positions 0..T-2; tokens [T]: the transcript (prompt and
+    greedy output); embed [vocab, H], lm_head [vocab, H]: the model's. Start s means the target has just produced
+    tokens[s + 1] (its residual at s is the last one known), so draft j (1..k) is the guess of tokens[s + 1 + j]:
+    - draft 1: the MTP head at position s over the real pairs (hidden4[t], tokens[t + 1]) of positions 0..s;
+    - draft j + 1: the head at position s + j on (its own residual of draft j, the embedding of draft j's token).
+    The token fed to draft j + 1 is the transcript's tokens[s + 1 + j], not draft j's argmax: where the two differ
+    draft j is rejected anyway (greedy stops at the first miss), and where they agree they are the same input; this
+    also gives the drafts a rejection sampler sees on the transcript (the target's context).
+    -> logits [len(starts), k, vocab] (fp32); every start needs s + k < T."""
+    T = tokens.numel()
+    assert all(0 <= s and s + k < T for s in starts), "a start lacks the transcript tokens its chain feeds"
+    dtype = next(head.parameters()).dtype
+    embeds = embed[tokens].to(dtype)
+    cache = head.new_cache()
+    residual, hidden = head.run(hidden4[None, : T - 1].to(dtype), embeds[None, 1:T], cache)  # real pairs 0..T-2
+    out = torch.empty(len(starts), k, lm_head.shape[0])
+    for i, s in enumerate(starts):
+        out[i, 0] = (hidden[0, s] @ lm_head.T).float()
+        res, branch = residual[:, s : s + 1], crop_cache(cache, s + 1)
+        for j in range(1, k):
+            res, h = head.run(res, embeds[None, s + 1 + j : s + 2 + j], branch)
+            out[i, j] = (h[0, 0] @ lm_head.T).float()
+    return out
 
 
 def load_mtp_state(ckpt_dir, extra=("lm_head.weight",)):

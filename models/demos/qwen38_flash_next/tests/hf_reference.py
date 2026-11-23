@@ -379,13 +379,14 @@ def causal_lm(cfg, n_layers, seed=0):
 class _LazyNgramEmbedding(torch.nn.Module):
     """Stands in for the n-gram nn.Embedding (~100 GB bf16): rows read on demand from the memory-mapped checkpoint."""
 
-    def __init__(self, table):
+    def __init__(self, table, dtype=torch.float32):
         super().__init__()
         self.table = table
+        self.dtype = dtype
         self.weight = torch.empty(0, device="meta")  # the HF forward reads only weight.device
 
     def forward(self, ids):
-        return self.table[ids].float()
+        return self.table[ids].to(self.dtype)
 
 
 def real_causal_lm(model_path, n_layers, repo_id=None):
@@ -413,6 +414,43 @@ def real_causal_lm(model_path, n_layers, repo_id=None):
     for layer in m.model.layers:
         if getattr(layer, "ple", None) is not None:
             layer.ple.ple_embedding.ngram_embedding = _LazyNgramEmbedding(table)
+    return m.eval()
+
+
+def _hf_name(key):
+    """Original checkpoint key -> Qwen4ExpForCausalLM parameter name (the text model sits under model.language_model
+    in the checkpoint, under model here)."""
+    prefix = "model.language_model."
+    return "model." + key[len(prefix) :] if key.startswith(prefix) else key
+
+
+def mapped_causal_lm(model_path, n_layers=None, repo_id=None):
+    """Qwen4ExpForCausalLM (first n_layers, all when None) in bf16 whose weights are the checkpoint's tensors
+    memory-mapped, not copied (Qwen4ExpCheckpoint.mapped): the whole 48-layer model (~335 GiB) runs on the CPU with
+    the weights in the shared page cache, read as the tokens touch them (a decode step reads ~10 of 512 experts per
+    layer). Built on the meta device, then every parameter is the mapped tensor itself (load_state_dict assign); the
+    buffers stay as HF builds them; the n-gram table is read row-wise (as real_causal_lm). Same graph as
+    real_causal_lm, but bf16 weights and activations, as HF runs the checkpoint with dtype=bfloat16."""
+    from accelerate import init_empty_weights
+
+    cfg = copy.deepcopy(text_config())
+    if n_layers is not None:
+        cfg.num_hidden_layers = n_layers
+        cfg.layer_types = cfg.layer_types[:n_layers]
+    with init_empty_weights(include_buffers=False):
+        m = hf.Qwen4ExpForCausalLM(cfg)
+    ckpt = Qwen4ExpCheckpoint(model_path, repo_id=repo_id)
+    sd = {_hf_name(k): ckpt.mapped(k) for k in ckpt.model_keys(cfg.num_hidden_layers)}
+    missing, unexpected = m.load_state_dict(sd, strict=False, assign=True)
+    buffers = {name for name, _ in m.named_buffers()}
+    missing = [k for k in missing if k not in buffers and not k.endswith("ngram_embedding.weight")]
+    assert not missing and not unexpected, f"missing {missing}, unexpected {unexpected}"
+    table = ckpt.ngram_table()
+    for layer in m.model.layers:
+        if getattr(layer, "ple", None) is not None:
+            layer.ple.ple_embedding.ngram_embedding = _LazyNgramEmbedding(table, dtype=torch.bfloat16)
+    on_meta = [n for n, t in [*m.named_parameters(), *m.named_buffers()] if t.is_meta and "ngram_embedding" not in n]
+    assert not on_meta, f"left on the meta device: {on_meta}"
     return m.eval()
 
 

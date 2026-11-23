@@ -168,6 +168,19 @@ class Qwen4ExpCheckpoint:
         hyper_connection_mixer.*); empty for a checkpoint without one."""
         return LazyStateDict(self, self._mtp)
 
+    def model_keys(self, n_layers=None):
+        """Original keys of the text model: the globals and every layer below n_layers (all when None); no n-gram
+        shards (see ngram_table), MTP or vision keys."""
+        layers = self.layer_indices if n_layers is None else [i for i in self.layer_indices if i < n_layers]
+        return list(self._globals.values()) + [k for i in layers for k in self._layers[i].values()]
+
+    def mapped(self, key):
+        """Tensor of an original key memory-mapped from its shard file, no copy: its pages are read on first touch
+        and stay in the page cache (shared, evictable), so a whole-model CPU reference needs no host copy of the
+        weights. Copy-on-write: writing to it changes only this process's pages, never the file."""
+        torch_dtype, bits = _memmap(self.local_file(self._file_of[key]), key, writable=True)
+        return torch.from_numpy(bits).view(torch_dtype)
+
     def ngram_table(self):
         """The PLE n-gram embedding table, read row-wise through a memory map."""
         assert self._ngram, "checkpoint has no n-gram table"
@@ -421,16 +434,33 @@ def resident_fraction(arrays, chunk_bytes=1 << 30):
     return resident / total if total else 1.0
 
 
-def _memmap_bf16(path, key):
-    """Read-only [rows, cols] uint16 memmap of one BF16 tensor in a safetensors file."""
+# safetensors dtype -> (numpy dtype of the same width that holds the bits, torch dtype). numpy has no bf16: int16.
+_SAFETENSORS_DTYPES = {
+    "BF16": (np.int16, torch.bfloat16),
+    "F32": (np.float32, torch.float32),
+    "I64": (np.int64, torch.int64),
+}
+
+
+def _memmap(path, key, writable=False):
+    """One tensor of a safetensors file as a numpy memmap -> (torch dtype, memmap holding its bits). writable: a
+    copy-on-write map (torch.from_numpy needs a writable array; the file is never written), read-only otherwise."""
     with open(path, "rb") as f:
         header_len = struct.unpack("<Q", f.read(8))[0]
         meta = json.loads(f.read(header_len))[key]
-    assert meta["dtype"] == "BF16", f"{key}: expected BF16, got {meta['dtype']}"
+    np_dtype, torch_dtype = _SAFETENSORS_DTYPES[meta["dtype"]]
     start, end = meta["data_offsets"]
     shape = tuple(meta["shape"])
-    assert end - start == 2 * int(np.prod(shape))
-    return np.memmap(path, dtype=np.uint16, mode="r", offset=8 + header_len + start, shape=shape)
+    assert end - start == np.dtype(np_dtype).itemsize * int(np.prod(shape)), f"{key}: size does not match its shape"
+    bits = np.memmap(path, dtype=np_dtype, mode="c" if writable else "r", offset=8 + header_len + start, shape=shape)
+    return torch_dtype, bits
+
+
+def _memmap_bf16(path, key):
+    """Read-only [rows, cols] uint16 memmap of one BF16 tensor in a safetensors file."""
+    torch_dtype, bits = _memmap(path, key)
+    assert torch_dtype == torch.bfloat16, f"{key}: expected BF16, got {torch_dtype}"
+    return bits.view(np.uint16)
 
 
 def load_qwen4_exp_state_dict(model_path, n_layers=None, repo_id=None, include_ngram_table=False):

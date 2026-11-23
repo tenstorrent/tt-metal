@@ -15,8 +15,19 @@ score (CPU, no device): for each variant of the MTP reading (mtp_reference.VARIA
   equals the next-but-one token: on the generated tokens (the speculative case) and on the prompt (human text). A wrong
   reading scores far lower than the right one.
 
+cpu-dump (CPU, no device): the same dump from the HF model on the CPU (tests/hf_reference.mapped_causal_lm: bf16,
+  the checkpoint memory-mapped), greedy with a KV cache, plus the target's logits at every generated position
+  ("logits" bf16 [users, osl, vocab]: entry i predicts token isl + i). Slow (hours at 8 users x 1152) but needs no
+  Galaxy; its transcripts are the bf16 reference's, not the device's.
+chain (CPU): k chained MTP drafts from every start (mtp_reference.chained_draft_logits) -> per user the greedy tokens
+  per verify pass for k = 1..max k (the passes simulated over the transcript; exact for greedy verification of that
+  transcript) and the acceptance per draft depth; with the dump's logits, the rejection-sampling estimate at each
+  SAMPLING setting (along the greedy transcript, see expected_tokens_per_pass).
+
     python models/demos/qwen38_flash_next/perf/mtp_acceptance.py dump --isl 1024 --osl 128 --out mtp_dump.pt
+    python models/demos/qwen38_flash_next/perf/mtp_acceptance.py cpu-dump --isl 1024 --osl 128 --out mtp_dump.pt
     python models/demos/qwen38_flash_next/perf/mtp_acceptance.py score mtp_dump.pt --out mtp_score.json
+    python models/demos/qwen38_flash_next/perf/mtp_acceptance.py chain mtp_dump.pt --k 4 --out mtp_chain.json
 """
 
 import argparse
@@ -61,6 +72,226 @@ def dump(a):
         )
     finally:
         bench.close_mesh(mesh)
+
+
+def prompt_tokens(tokenizer, kind, users, isl):
+    """The benchmark prompts: "long" (perf/bench.py long_text_tokens: a tech-report passage and a question, chat
+    template; the prototype's MTP dump) or "sample" (perf/bench.py text_tokens: the timing bench's sample text, which
+    repeats itself) -> token ids [users, isl]."""
+    from models.demos.qwen38_flash_next.perf import bench
+
+    return (bench.long_text_tokens if kind == "long" else bench.text_tokens)(tokenizer, users, isl)
+
+
+@torch.no_grad()
+def greedy_with_residuals(model, prompts, osl):
+    """Greedy decode of an HF Qwen4ExpForCausalLM with a KV cache: prompts [users, isl] -> (tokens [users, isl + osl],
+    final residuals [users, isl + osl - 1, 4H] (the hyper-connection mixer's input at every position that was fed),
+    logits bf16 [users, osl, vocab] (entry i: the logits of token isl + i))."""
+    from transformers.cache_utils import DynamicCache
+
+    users = prompts.shape[0]
+    captured = []
+    hook = model.model.hyper_connection_mixer.register_forward_pre_hook(lambda mod, args: captured.append(args[0]))
+    cache = DynamicCache(config=model.config)
+    ids, start, picks, logits = prompts, 0, [], []
+    try:
+        for step in range(osl):
+            t0 = time.perf_counter()
+            n = ids.shape[1]
+            position_ids = (start + torch.arange(n)).expand(users, n)
+            out = model(
+                input_ids=ids, position_ids=position_ids, past_key_values=cache, use_cache=True, logits_to_keep=1
+            )
+            last = out.logits[:, -1].float()
+            logits.append(last.to(torch.bfloat16))
+            picks.append(last.argmax(dim=-1))
+            start, ids = start + n, picks[-1][:, None]
+            print(f"step {step}: {n} positions in {time.perf_counter() - t0:.1f} s", flush=True)
+    finally:
+        hook.remove()
+    tokens = torch.cat([prompts, torch.stack(picks, dim=1)], dim=1)
+    return tokens, torch.cat(captured, dim=1), torch.stack(logits, dim=1)
+
+
+def cpu_dump(a):
+    from transformers import AutoTokenizer
+
+    from models.demos.qwen38_flash_next.tests.hf_reference import mapped_causal_lm
+
+    torch.set_num_threads(a.threads)
+    model = mapped_causal_lm(a.ckpt, a.n_layers)
+    tokenizer = AutoTokenizer.from_pretrained(a.ckpt)
+    prompts = prompt_tokens(tokenizer, a.prompts, a.users, a.isl)
+    t0 = time.perf_counter()
+    tokens, residuals, logits = greedy_with_residuals(model, prompts, a.osl)
+    print(f"dumped {a.users} users x {tokens.shape[1]} positions in {time.perf_counter() - t0:.0f} s")
+    torch.save(
+        {
+            "tokens": tokens,
+            "isl": a.isl,
+            "residuals": residuals.to(torch.bfloat16),
+            "logits": logits,
+            "ckpt": str(a.ckpt),
+            "prompts": a.prompts,
+            "source": "CPU HF reference, bf16 (tests/hf_reference.mapped_causal_lm)",
+        },
+        a.out,
+    )
+
+
+def leading_accepts(drafts, targets):
+    """drafts, targets [..., k] -> the number of leading drafts equal to their targets [...] (greedy acceptance)."""
+    return torch.cumprod((drafts == targets).long(), dim=-1).sum(dim=-1)
+
+
+def simulate_passes(accepts, first, end):
+    """Greedy speculative decoding of one transcript. accepts[s - first]: the drafts accepted from start s (the
+    target has just produced token s + 1); a pass from s yields a + 1 tokens (a accepted drafts and the target's next
+    pick) and the next pass starts at s + a + 1. Starts at first, ends once token end - 1 is produced. -> (passes,
+    tokens produced); the last pass counts only the tokens up to end - 1."""
+    s, passes, produced = first, 0, 0
+    while s + 1 < end - 1:
+        gain = min(int(accepts[s - first]) + 1, end - 2 - s)
+        passes, produced, s = passes + 1, produced + gain, s + gain
+    return passes, produced
+
+
+# Sampling settings of the rejection-sampling estimate: (temperature, top_k, top_p); the graded ones are an open S0
+# decision, so a small grid. 0.7 / 20 / 0.8 is the model card's non-thinking setting for Qwen3-family models.
+SAMPLING = {
+    "t0.6": (0.6, None, None),
+    "t0.7_k20_p0.8": (0.7, 20, 0.8),
+    "t1.0": (1.0, None, None),
+}
+
+
+def sampling_probs(logits, temperature, top_k=None, top_p=None):
+    """logits [..., vocab] -> the sampler's distribution: temperature, then top-k, then top-p (smallest set whose
+    mass reaches top_p, the most likely token always kept), renormalised (fp32)."""
+    x = logits.float() / temperature
+    if top_k is not None:
+        kth = x.topk(top_k, dim=-1).values[..., -1:]
+        x = x.masked_fill(x < kth, float("-inf"))
+    if top_p is not None:
+        sorted_x, order = x.sort(dim=-1, descending=True)
+        sorted_p = sorted_x.softmax(dim=-1)
+        drop = sorted_p.cumsum(dim=-1) - sorted_p >= top_p  # the mass before a token already reaches top_p
+        x = x.scatter(-1, order, sorted_x.masked_fill(drop, float("-inf")))
+    return x.softmax(dim=-1)
+
+
+def rejection_acceptance(p, q):
+    """Probability that rejection sampling accepts a draft drawn from q when the target is p: sum min(p, q)
+    (= 1 - total variation distance). p, q [..., vocab] -> [...]."""
+    return torch.minimum(p, q).sum(dim=-1)
+
+
+def expected_tokens_per_pass(alpha):
+    """alpha [..., k]: acceptance probability of draft j given drafts 1..j-1 accepted -> expected tokens per pass
+    1 + sum_j prod_{i <= j} alpha_i [...]. The estimate takes the alphas along the greedy transcript (the target's
+    and the drafts' context is the greedy text, not the sampled one)."""
+    return 1 + torch.cumprod(alpha, dim=-1).sum(dim=-1)
+
+
+def chain(a):
+    from transformers import AutoConfig
+
+    from models.demos.qwen38_flash_next.tests.mtp_reference import MtpHead, chained_draft_logits, load_mtp_state
+
+    torch.set_num_threads(a.threads)
+    data = torch.load(a.dump, map_location="cpu", weights_only=False)
+    ckpt = a.ckpt or data["ckpt"]
+    tokens, isl, residuals = data["tokens"], data["isl"], data["residuals"]
+    target_logits = data.get("logits")
+    users, total = tokens.shape
+    users = min(users, a.users or users)
+    text_config = AutoConfig.from_pretrained(ckpt).get_text_config()
+    text_config._attn_implementation = "sdpa"
+    dtype = getattr(torch, a.dtype)
+    state = load_mtp_state(ckpt, extra=(EMBED_KEY, LM_HEAD_KEY))
+    embed, lm_head = state.pop(EMBED_KEY), state.pop(LM_HEAD_KEY)
+    if a.device_rounding:
+        lm_head = device_rounding(state, lm_head)
+    embed, lm_head = embed.to(dtype), lm_head.to(dtype)
+    head = MtpHead(text_config, a.variant).load(state).to(dtype).eval()
+    k = a.k
+    first = isl - 1  # after the prefill: the residual at isl - 1 is known, the target has produced token isl
+    starts = list(range(first, total - 1 - k))  # every start whose k drafts have transcript tokens
+    result = {
+        "users": users,
+        "isl": isl,
+        "osl": total - isl,
+        "k": k,
+        "variant": a.variant,
+        "device_rounding": a.device_rounding,
+        "source": data.get("source", "Galaxy dump"),
+        "prompts": data.get("prompts", "long"),
+        "per_user": [],
+    }
+    for u in range(users):
+        t0 = time.perf_counter()
+        logits = chained_draft_logits(head, residuals[u], tokens[u], embed, lm_head, starts, k)
+        idx = torch.tensor(starts)[:, None] + 1 + torch.arange(1, k + 1)  # draft j of start s guesses s + 1 + j
+        targets = tokens[u][idx]
+        hits = logits.argmax(dim=-1) == targets  # [starts, k]
+        user = {"depth_hit_rate": hits.float().mean(dim=0).tolist()}
+        # The conditional rate of depth j: hit given every earlier depth hit.
+        lead = leading_accepts(logits.argmax(dim=-1), targets)
+        user["depth_conditional"] = [
+            float((lead[lead >= j] > j).float().mean()) if bool((lead >= j).any()) else None for j in range(k)
+        ]
+        user["tokens_per_pass"] = {}
+        user["tokens_per_pass_all_starts"] = {}
+        for kk in range(1, k + 1):
+            accepts = lead.clamp(max=kk)
+            # simulate_passes reads accepts by start; starts past the chain's range count as no accept.
+            padded = torch.cat([accepts, torch.zeros(total, dtype=torch.long)])
+            passes, produced = simulate_passes(padded, first, total)
+            user["tokens_per_pass"][kk] = produced / passes
+            user["tokens_per_pass_all_starts"][kk] = float((accepts + 1).float().mean())
+        if target_logits is not None:
+            user["sampled_tokens_per_pass"] = {}
+            p_idx = torch.tensor(starts)[:, None] - first + torch.arange(1, k + 1)  # logits of token s + 1 + j
+            for name, (temperature, top_k, top_p) in SAMPLING.items():
+                p = sampling_probs(target_logits[u][p_idx], temperature, top_k, top_p)
+                q = sampling_probs(logits, temperature, top_k, top_p)
+                alpha = rejection_acceptance(p, q)  # [starts, k]
+                user["sampled_tokens_per_pass"][name] = {
+                    kk: float(expected_tokens_per_pass(alpha[:, :kk]).mean()) for kk in range(1, k + 1)
+                }
+        user["seconds"] = time.perf_counter() - t0
+        result["per_user"].append(user)
+        print(
+            f"user {u}: depth hit rates {[round(x, 3) for x in user['depth_hit_rate']]}, tokens/pass "
+            f"{ {kk: round(v, 3) for kk, v in user['tokens_per_pass'].items()} } ({user['seconds']:.0f} s)",
+            flush=True,
+        )
+    result["summary"] = summarize(result["per_user"], k)
+    print(json.dumps(result["summary"], indent=1))
+    if a.out:
+        a.out.write_text(json.dumps(result, indent=1))
+    return result
+
+
+def summarize(per_user, k):
+    """Mean and worst user of each per-user rate: {metric: {k: {"mean", "min"}}}."""
+    out = {}
+    for metric in ("tokens_per_pass", "tokens_per_pass_all_starts"):
+        out[metric] = {}
+        for kk in range(1, k + 1):
+            v = [u[metric][kk] for u in per_user]
+            out[metric][kk] = {"mean": sum(v) / len(v), "min": min(v)}
+    if all("sampled_tokens_per_pass" in u for u in per_user):
+        out["sampled_tokens_per_pass"] = {}
+        for name in per_user[0]["sampled_tokens_per_pass"]:
+            out["sampled_tokens_per_pass"][name] = {}
+            for kk in range(1, k + 1):
+                v = [u["sampled_tokens_per_pass"][name][kk] for u in per_user]
+                out["sampled_tokens_per_pass"][name][kk] = {"mean": sum(v) / len(v), "min": min(v)}
+    depth = [u["depth_hit_rate"] for u in per_user]
+    out["depth_hit_rate_mean"] = [sum(d[j] for d in depth) / len(depth) for j in range(k)]
+    return out
 
 
 # The MTP tensors the device stores as bfp8_b (tt/slot_attention.py load_attention_weights_full, tt/moe.py), [in, out]:
@@ -152,8 +383,27 @@ def main(argv=None):
     s.add_argument("--dtype", default="bfloat16", choices=("bfloat16", "float32"))
     s.add_argument("--device-rounding", action="store_true", help="the MTP and lm_head weights in bfp8_b, as on device")
     s.add_argument("--out", type=Path)
+    c = sub.add_parser("cpu-dump", help="CPU: the dump from the HF model (memory-mapped bf16), with target logits")
+    c.add_argument("--ckpt", required=True, help="checkpoint dir (the pinned revision's snapshot)")
+    c.add_argument("--n-layers", type=int, default=None, help="default: all")
+    c.add_argument("--isl", type=int, default=1024)
+    c.add_argument("--osl", type=int, default=128)
+    c.add_argument("--users", type=int, default=8)
+    c.add_argument("--prompts", choices=("long", "sample"), default="long")
+    c.add_argument("--threads", type=int, default=32, help="torch CPU threads (the host is shared)")
+    c.add_argument("--out", type=Path, required=True)
+    ch = sub.add_parser("chain", help="CPU: chained drafts k = 1..K, tokens per pass per user, sampled estimate")
+    ch.add_argument("dump", type=Path)
+    ch.add_argument("--ckpt", help="checkpoint dir (default: the dump's)")
+    ch.add_argument("--k", type=int, default=4, help="the longest chain")
+    ch.add_argument("--users", type=int, default=None, help="the first users only (default: all)")
+    ch.add_argument("--variant", default="per_stream")
+    ch.add_argument("--dtype", default="bfloat16", choices=("bfloat16", "float32"))
+    ch.add_argument("--device-rounding", action="store_true", help="the MTP and lm_head weights in bfp8_b")
+    ch.add_argument("--threads", type=int, default=32)
+    ch.add_argument("--out", type=Path)
     a = p.parse_args(argv)
-    (dump if a.cmd == "dump" else score)(a)
+    {"dump": dump, "score": score, "cpu-dump": cpu_dump, "chain": chain}[a.cmd](a)
 
 
 if __name__ == "__main__":

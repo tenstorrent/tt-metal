@@ -5,7 +5,10 @@
 - every one of the checkpoint's mtp.* tensors maps to a parameter of the full-size head with the same shape (meta
   device: no memory), and no parameter is left without one;
 - each variant's fusion of the hidden residual and the next embedding is what its docstring says;
-- the head is causal over the sequence (a position's output does not change when later positions do).
+- the head is causal over the sequence (a position's output does not change when later positions do);
+- the head with a KV cache (run, crop_cache) equals one pass, and the chained drafts (chained_draft_logits) equal the
+  chain recomputed without a cache;
+- perf/mtp_acceptance.py's greedy pass simulation and rejection-sampling acceptance on hand-made cases.
 """
 
 import json
@@ -15,8 +18,15 @@ from pathlib import Path
 import pytest
 import torch
 
+from models.demos.qwen38_flash_next.perf import mtp_acceptance as acc
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
-from models.demos.qwen38_flash_next.tests.mtp_reference import MTP_PREFIX, VARIANTS, MtpHead
+from models.demos.qwen38_flash_next.tests.mtp_reference import (
+    MTP_PREFIX,
+    VARIANTS,
+    MtpHead,
+    chained_draft_logits,
+    crop_cache,
+)
 
 TINY = dict(
     hidden_size=64,
@@ -119,3 +129,81 @@ def test_head_is_causal():
     assert out.shape == (1, 8, H)
     torch.testing.assert_close(out[:, :5], out2[:, :5])
     assert not torch.allclose(out[:, 5:], out2[:, 5:])
+
+
+def test_run_with_a_cache_equals_one_pass():
+    head = _tiny()
+    H = head.config.hidden_size
+    hidden4, e = torch.randn(1, 10, 4 * H), torch.randn(1, 10, H)
+    with torch.no_grad():
+        res, out = head.run(hidden4, e)
+        cache = head.new_cache()
+        res_a, out_a = head.run(hidden4[:, :6], e[:, :6], cache)
+        res_b, out_b = head.run(hidden4[:, 6:], e[:, 6:], cache)
+        # A cropped copy continues as the cache of its length did; the original is left as it was.
+        branch = crop_cache(cache, 4)
+        res_c, out_c = head.run(hidden4[:, 4:], e[:, 4:], branch)
+    assert cache.get_seq_length() == 10 and branch.get_seq_length() == 10
+    torch.testing.assert_close(torch.cat([out_a, out_b], dim=1), out)
+    torch.testing.assert_close(torch.cat([res_a, res_b], dim=1), res)
+    torch.testing.assert_close(out_c, out[:, 4:])
+    torch.testing.assert_close(res_c, res[:, 4:])
+
+
+def test_chained_drafts_equal_the_chain_without_a_cache():
+    head = _tiny()
+    H, vocab, T, k = head.config.hidden_size, 50, 12, 3
+    g = torch.Generator().manual_seed(1)
+    hidden4 = torch.randn(T - 1, 4 * H, generator=g)
+    tokens = torch.randint(0, vocab, (T,), generator=g)
+    embed, lm_head = torch.randn(vocab, H, generator=g), torch.randn(vocab, H, generator=g)
+    starts = [2, 5, T - 1 - k]
+    got = chained_draft_logits(head, hidden4, tokens, embed, lm_head, starts, k)
+    assert got.shape == (len(starts), k, vocab)
+    with torch.no_grad():
+        for i, s in enumerate(starts):
+            # One full pass per depth over the real pairs 0..s, then the chained pairs so far.
+            h, e = hidden4[: s + 1], embed[tokens[1 : s + 2]]
+            for j in range(k):
+                res, out = head.run(h[None], e[None])
+                torch.testing.assert_close(got[i, j], out[0, -1] @ lm_head.T, rtol=1e-4, atol=1e-4)
+                h, e = torch.cat([h, res[0, -1:]]), torch.cat([e, embed[tokens[s + 2 + j : s + 3 + j]]])
+
+
+def test_leading_accepts():
+    drafts = torch.tensor([[1, 2, 3], [1, 9, 3], [9, 2, 3], [1, 2, 3]])
+    targets = torch.tensor([[1, 2, 3], [1, 2, 3], [1, 2, 3], [1, 2, 4]])
+    assert acc.leading_accepts(drafts, targets).tolist() == [3, 1, 0, 2]
+
+
+@pytest.mark.parametrize("accept, want", [(0, 1.0), (1, 2.0), (3, 4.0)])
+def test_simulated_passes_yield_accepts_plus_one_tokens(accept, want):
+    first, end = 9, 9 + 2 + 4 * 12  # end - 2 - first = 48 tokens after the prefill's: a multiple of 1, 2 and 4
+    passes, produced = acc.simulate_passes(torch.full((end,), accept), first, end)
+    assert produced == end - 2 - first
+    assert produced / passes == want
+
+
+def test_simulated_passes_follow_the_starts():
+    # From start 0: 2 accepted -> 3 tokens, next start 3: 0 accepted -> 1 token, start 4: 1 accepted -> 2 tokens ...
+    accepts = torch.tensor([2, 5, 5, 0, 1, 5, 0, 0, 0, 0])
+    assert acc.simulate_passes(accepts, 0, 8) == (3, 6)  # 3 + 1 + 2 tokens; the third pass ends the transcript
+
+
+def test_rejection_acceptance_and_expected_tokens():
+    p = torch.tensor([0.5, 0.3, 0.2, 0.0])
+    torch.testing.assert_close(acc.rejection_acceptance(p, p), torch.tensor(1.0))
+    torch.testing.assert_close(acc.rejection_acceptance(p, torch.tensor([0.0, 0.0, 0.0, 1.0])), torch.tensor(0.0))
+    torch.testing.assert_close(acc.rejection_acceptance(p, torch.tensor([0.2, 0.3, 0.5, 0.0])), torch.tensor(0.7))
+    alpha = torch.tensor([[1.0, 1.0, 1.0], [0.0, 1.0, 1.0], [0.5, 0.5, 0.0]])
+    torch.testing.assert_close(acc.expected_tokens_per_pass(alpha), torch.tensor([4.0, 1.0, 1.75]))
+
+
+def test_sampling_probs():
+    logits = torch.tensor([3.0, 2.0, 1.0, 0.0])
+    torch.testing.assert_close(acc.sampling_probs(logits, 1.0), logits.softmax(-1))
+    torch.testing.assert_close(acc.sampling_probs(logits, 0.5), (logits / 0.5).softmax(-1))
+    torch.testing.assert_close(acc.sampling_probs(logits, 1.0, top_k=1), torch.tensor([1.0, 0.0, 0.0, 0.0]))
+    # top_p keeps the smallest prefix whose mass reaches it: here the first two tokens (0.665 + 0.245 >= 0.8).
+    want = logits[:2].softmax(-1)
+    torch.testing.assert_close(acc.sampling_probs(logits, 1.0, top_p=0.8), torch.cat([want, torch.zeros(2)]))
