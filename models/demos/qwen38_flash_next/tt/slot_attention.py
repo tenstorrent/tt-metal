@@ -53,30 +53,112 @@ class PrefillChunk:
     tail: object = None  # bf16 [1, 1, 1, T_pad] per chip: 1 on the prompt's trailing partial block (ending chips)
     keep: object = None  # fp32 [1, 1, 1, 1] per chip: 0 where the prompt ends in this chunk, else 1
 
-    @classmethod
-    def build(cls, mesh, start, length, valid, ends, ratio):
-        """valid / ends as above; ratio: the QSA block size."""
-        valid = torch.as_tensor(valid)
+    @staticmethod
+    def _values(start, length, valid, ends, ratio):
+        valid = torch.as_tensor(valid, dtype=torch.long)
         ends = torch.as_tensor(ends, dtype=torch.bool)
-        assert not (ends & (valid == 0)).any(), "a prompt ends in a chunk it has no tokens in"
+
+        if valid.ndim != 2 or ends.shape != valid.shape:
+            raise ValueError("valid and ends must have matching [rows, cols] shapes")
+        if start < 0 or length <= 0 or ratio <= 0:
+            raise ValueError("invalid prefill chunk parameters")
+        if bool(((valid < 0) | (valid > length)).any()):
+            raise ValueError("valid lengths outside chunk")
+        if bool((ends & (valid == 0)).any()):
+            raise ValueError("a prompt cannot end with zero valid tokens")
+
         writes = valid > 0
-        chunk = cls(start, length, valid, ends)
-        skip = torch.tensor(SKIP)
-        chunk.rows = per_chip_positions(mesh, torch.where(writes, torch.tensor(start), skip))
-        chunk.blocks = per_chip_positions(mesh, torch.where(writes, torch.tensor(start // ratio), skip))
+        skip = torch.full_like(valid, SKIP)
+
+        rows = torch.where(writes, torch.full_like(valid, start), skip)
+        blocks = torch.where(writes, torch.full_like(valid, start // ratio), skip)
+
         padded = -(-length // (ratio * ttnn.TILE_SIZE)) * ratio * ttnn.TILE_SIZE
         tail = torch.zeros(*valid.shape, 1, padded)
+
         for r, c in ends.nonzero().tolist():
             e = int(valid[r, c])
-            tail[r, c, 0, e // ratio * ratio : e] = 1.0
-        chunk.tail = per_chip(mesh, tail, ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)  # [1, 1, 1, padded] per chip
-        chunk.keep = per_chip(mesh, (~ends).float()[:, :, None, None], ttnn.float32, layout=ttnn.TILE_LAYOUT)
+            tail[r, c, 0, (e // ratio) * ratio : e] = 1.0
+
+        keep = (~ends).float()[:, :, None, None]
+        return valid, ends, rows, blocks, tail, keep
+
+    @classmethod
+    def build(cls, mesh, start, length, valid, ends, ratio):
+        """Allocate a new chunk; preserves the existing eager API."""
+        valid, ends, rows, blocks, tail, keep = cls._values(start, length, valid, ends, ratio)
+
+        chunk = cls(start, length, valid, ends)
+        chunk.rows = per_chip_positions(mesh, rows)
+        chunk.blocks = per_chip_positions(mesh, blocks)
+        chunk.tail = per_chip(mesh, tail, ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+        chunk.keep = per_chip(mesh, keep, ttnn.float32, layout=ttnn.TILE_LAYOUT)
         return chunk
 
+    def copy_from(self, source):
+        """Validate all metadata tensors before copying into trace-owned buffers."""
+        if self.length != source.length:
+            raise ValueError("TEN-64 chunk length changed")
+        if self.valid.shape != source.valid.shape:
+            raise ValueError("TEN-64 chunk grid shape changed")
+        pairs = []
+        for name in ("rows", "blocks", "tail", "keep"):
+            dst = getattr(self, name)
+            src = getattr(source, name)
+            if dst is None or src is None:
+                raise RuntimeError(f"TEN-64 missing chunk tensor: {name}")
+            if dst.shape != src.shape or dst.dtype != src.dtype or dst.layout != src.layout:
+                raise ValueError(f"TEN-64 incompatible chunk tensor: {name}")
+            pairs.append((src, dst))
+        for src, dst in pairs:
+            ttnn.copy(src, dst)
+        self.start = source.start
+        self.valid = source.valid.clone()
+        self.ends = source.ends.clone()
+
+    def update(self, mesh, start, valid, ends, ratio):
+        """Update persistent device inputs outside trace capture.
+
+        The chunk length and per-chip grid shape must remain unchanged.
+        Existing device tensors retain their addresses.
+        """
+        valid, ends, rows, blocks, tail, keep = self._values(start, self.length, valid, ends, ratio)
+
+        if valid.shape != self.valid.shape:
+            raise ValueError("cannot change the persistent chunk grid shape")
+
+        if any(t is None for t in (self.rows, self.blocks, self.tail, self.keep)):
+            raise RuntimeError("cannot update a freed or uninitialized chunk")
+
+        uploads = (
+            (rows, self.rows, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT),
+            (blocks, self.blocks, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT),
+            (tail, self.tail, ttnn.bfloat16, ttnn.TILE_LAYOUT),
+            (keep, self.keep, ttnn.float32, ttnn.TILE_LAYOUT),
+        )
+
+        for host, target, dtype, layout in uploads:
+            if dtype == ttnn.uint32:
+                temporary = per_chip_positions(mesh, host)
+            else:
+                temporary = per_chip(mesh, host, dtype, layout=layout)
+
+            try:
+                ttnn.copy(temporary, target)
+            finally:
+                ttnn.deallocate(temporary)
+
+        self.start = int(start)
+        self.valid = valid
+        self.ends = ends
+        return self
+
     def free(self):
-        for t in (self.rows, self.blocks, self.tail, self.keep):
-            if t is not None:
-                ttnn.deallocate(t)
+        for name in ("rows", "blocks", "tail", "keep"):
+            tensor = getattr(self, name)
+            if tensor is not None:
+                ttnn.deallocate(tensor)
+                setattr(self, name, None)
 
 
 def decode_width(n_blocks, block_topk, cache_rows):
@@ -144,6 +226,76 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
     # No device constant made by a prefill outlives the call: a prefill runs between decode trace replays, and a
     # tensor allocated after a capture may sit where the trace keeps its temporaries (a replay overwrites it). The
     # block-key RoPE rows and the tail rows are therefore built per call instead of kept in the base class's caches.
+    def prepare_trace_block_rope(self, start, length):
+        """Upload block-key RoPE before TTNN trace capture.
+
+        The prepared tensors remain live until release_trace_block_rope().
+        Normal eager prefill continues using per-call tensors.
+        """
+        ratio = self.cfg.compress_ratio
+        positions = range(
+            start + self._rope_offset,
+            start + length + self._rope_offset,
+            ratio,
+        )
+        key = (positions.start, positions.stop, positions.step)
+
+        prepared = getattr(self, "_prepared_trace_rope", None)
+        if prepared is None:
+            prepared = {}
+            self._prepared_trace_rope = prepared
+
+        refs = getattr(self, "_prepared_trace_rope_refs", None)
+        if refs is None:
+            refs = {}
+            self._prepared_trace_rope_refs = refs
+
+        if key not in prepared:
+            import torch
+
+            prepared[key] = self.cfg.rope.rows(
+                self.mesh,
+                torch.arange(
+                    positions.start,
+                    positions.stop,
+                    positions.step,
+                ),
+            )
+
+        refs[key] = refs.get(key, 0) + 1
+        return key
+
+    def release_trace_block_rope(self, key=None):
+        """Release prepared RoPE after the referencing trace is gone.
+
+        When key is supplied, retain tensors owned by other trace entries.
+        The no-argument form preserves the existing full-cleanup behavior.
+        """
+        prepared = getattr(self, "_prepared_trace_rope", {})
+        refs = getattr(self, "_prepared_trace_rope_refs", {})
+
+        if key is None:
+            if any(refs.get(item, 0) > 0 for item in prepared):
+                raise RuntimeError("Cannot release prepared RoPE while traces still own it")
+            keys = list(prepared)
+        else:
+            keys = [key] if key in prepared else []
+
+        for item in keys:
+            if key is not None:
+                count = refs.get(item, 0)
+                if count > 1:
+                    refs[item] = count - 1
+                    continue
+                if count == 1:
+                    refs.pop(item, None)
+
+            cos, sin = prepared[item]
+            ttnn.deallocate(cos)
+            ttnn.deallocate(sin)
+            del prepared[item]
+            refs.pop(item, None)
+
     def _block_keys(self, k, start=0, cache_rope=True):
         return super()._block_keys(k, start=start, cache_rope=False)
 

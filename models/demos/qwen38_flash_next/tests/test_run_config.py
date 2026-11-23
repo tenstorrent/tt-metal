@@ -33,6 +33,7 @@ def test_defaults_without_any_variable():
         "moe_decode_glue": True,
         "async_tp_reduce": False,
         "row_split": True,
+        "slot_prefill_cache": False,
         "split_min_tokens": 2048,
         "sparse_fabric2d": True,
     }
@@ -54,6 +55,7 @@ def test_defaults_without_any_variable():
         (rc.ASYNC_TP_REDUCE_ENV, "async_tp_reduce"),
         (rc.ROW_SPLIT_ENV, "row_split"),
         (rc.SPARSE_FABRIC2D_ENV, "sparse_fabric2d"),
+        (rc.SLOT_PREFILL_CACHE_ENV, "slot_prefill_cache"),
     ],
 )
 def test_each_switch_reads_its_variable(env, field):

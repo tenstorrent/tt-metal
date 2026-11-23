@@ -59,6 +59,7 @@ from models.demos.qwen38_flash_next.tt.row_split import (
 from models.demos.qwen38_flash_next.tt.run_config import RunConfig, check_async_tp_reduce
 from models.demos.qwen38_flash_next.tt.sampling import CANDIDATES_PER_CHIP
 from models.demos.qwen38_flash_next.tt.slot_attention import PrefillChunk, QSADecodeInputs, decode_width
+from models.demos.qwen38_flash_next.tt.slot_prefill_inputs import PersistentSlotPrefillInputs
 from models.demos.qwen38_flash_next.tt.slots import (
     DECODE_CQ,
     DecodeKeep,
@@ -76,6 +77,9 @@ from models.tt_transformers.tt.ccl import TT_CCL
 # ensure_warm key of the sampling-candidate programs (one shape: a decode step's logits).
 CANDIDATES_WARM_KEY = ("candidates",)
 
+from .slot_gdn_inputs import PersistentSlotGDNInputs
+from .slot_ple_inputs import PersistentSlotPLEInputs
+
 # GDN prefill runs in chunks of this many tokens.
 PREFILL_CHUNK = 128
 # A prompt goes through the layers in chunks of at most this many tokens (chunked prefill): the whole-prompt pass runs
@@ -83,6 +87,7 @@ PREFILL_CHUNK = 128
 PREFILL_CHUNK_TOKENS = 2048
 # One user per chip: prompt tokens per user and prefill pass (a mesh row carries its 4 users' chunks side by side).
 SLOT_PREFILL_CHUNK_TOKENS = 1024
+SLOT_PREFILL_TRACE_LENGTHS = (128, 256, 512, 1024)
 
 
 def prefill_passes(total, prefill_chunk):
@@ -189,6 +194,7 @@ class Qwen38FlashNextModel:
         prefix_snapshots: with slot_users, prefix caching (tt/prefix_cache.py) with a pool of this many GDN / PLE state
         snapshots per chip; 0: none."""
         run_config = getattr(args, "run_config", None) or RunConfig.from_env()
+        self.slot_prefill_cache_enabled = run_config.slot_prefill_cache
         if enable_async_tp_reduce is None:
             enable_async_tp_reduce = run_config.async_tp_reduce
         enable_async_tp_reduce = check_async_tp_reduce(slot_users, enable_async_tp_reduce)
@@ -697,7 +703,6 @@ class Qwen38FlashNextModel:
             rope["cos"], rope["sin"] = self.args.rope_tables.prefill(self.mesh, tokens.shape[1], start=start)
             rope.update(self._full_head_tables(rope))
         try:
-            print("TRACE_DEBUG: before embedding/layers", flush=True)
             return self._run_layers(
                 self._embed(tokens, ids=token_ids),
                 "prefill",
@@ -1032,7 +1037,27 @@ class Qwen38FlashNextModel:
         return logits[:, -1]
 
     # ------------------------------------------------------------------------------------- one user per chip
+
+    def release_slot_prefill_trace_cache(self):
+        """Release cached prefill traces before mesh shutdown."""
+        cache = getattr(self, "_slot_prefill_trace_cache", None)
+        if cache is not None:
+            cache.release()
+            self._slot_prefill_trace_cache = None
+
     def prefill_slots(self, prompts, all_logits=False, start=0, save_at=None):
+        """Dispatch slot prefill to TEN-64 cache or upstream prefix-aware eager prefill."""
+        if self.slot_prefill_cache_enabled and start == 0 and not save_at:
+            return self._prefill_slots_cached(prompts, all_logits=all_logits)
+
+        return self._prefill_slots_eager(
+            prompts,
+            all_logits=all_logits,
+            start=start,
+            save_at=save_at,
+        )
+
+    def _prefill_slots_eager(self, prompts, all_logits=False, start=0, save_at=None):
         """New users {slot: token ids [L]} (tt/slots.py: slot cols * r + c is chip (r, c)), prefilled together from
         position `start`; every other slot keeps its state. -> {slot: logits [vocab] of its last prompt token}, or with
         all_logits {slot: logits [L - start, vocab] of every prompt token it computes} (tests: ~1 MB of host logits per
@@ -1195,6 +1220,456 @@ class Qwen38FlashNextModel:
         for s, (q, kinds) in at.items():  # valid only once every layer wrote its state (an exception leaves none)
             index.complete(chips[s], entries[s], q, kinds)
 
+    def _prefill_slots_cached(self, prompts, all_logits=False):
+        """New users {slot: token ids [L]} (tt/slots.py: slot cols * r + c is chip (r, c)), prefilled together from
+        position 0; every other slot keeps its state. -> {slot: logits [vocab] of its last prompt token}, or with
+        all_logits {slot: logits [L, vocab] of every prompt token} (tests: ~1 MB of host logits per token and user).
+        Their prompts go through the layers in passes of prefill_chunk tokens per user (fewer at the end, a multiple
+        of PREFILL_CHUNK), user c's tokens in segment c of its mesh row; a user drops out after its last token."""
+
+        if not self.slot_prefill_cache_enabled:
+            return self._prefill_slots_eager(prompts, all_logits=all_logits)
+
+        from .slot_prefill_trace import SlotPrefillTraceCache
+
+        # Capture is permitted only during explicit startup warm-up.
+        # Serving may replay a compatible trace but must never capture a new
+        # one after decode tracing (Gemma-4 GH #49083).
+        if getattr(self, "_slot_prefill_warming", False):
+            return self._prefill_slots_eager(prompts, all_logits=all_logits)
+
+        capture_allowed = getattr(self, "_slot_prefill_capture_allowed", False)
+        if capture_allowed:
+            if self.decode_trace is not None and self.decode_trace.traces:
+                raise RuntimeError("Prefill trace capture must precede decode trace capture")
+        else:
+            from .slot_prefill_trace import signature
+
+            cache = getattr(self, "_slot_prefill_trace_cache", None)
+            table = self.slots
+            if not prompts or table is None:
+                return self._prefill_slots_eager(prompts, all_logits=all_logits)
+
+            # Match the signature before mutating slot or recurrent state.
+            lengths = table.grid(
+                {slot: torch.as_tensor(tokens).numel() for slot, tokens in prompts.items()},
+                0,
+            )
+            total = int(lengths.max())
+            passes = prefill_passes(total, self.prefill_chunk)
+
+            if len(passes) != 1 or passes[0] != (0, 128):
+                return self._prefill_slots_eager(prompts, all_logits=all_logits)
+
+            new = table.grid({slot: 1 for slot in prompts}, 0).bool()
+            valid = lengths.clamp(0, 128) * new
+            ends = new & (lengths > 0) & (lengths <= 128)
+            sig = signature(0, 128, valid, ends)
+
+            if cache is None or cache.get(sig) is None:
+                return self._prefill_slots_eager(prompts, all_logits=all_logits)
+
+        if getattr(self, "_slot_prefill_trace_cache", None) is None:
+            self._slot_prefill_trace_cache = SlotPrefillTraceCache(self.mesh)
+
+        table = self.slots
+        assert table is not None, "prefill_slots needs slot_users=True"
+        assert prompts, "no prompts"
+
+        # TEN-64: cached prefill is currently restricted to isolated
+        # requests. Preserve existing users through the eager path.
+        # This must run before table.start() and restart_users().
+        if self.slot_prefill_cache_enabled:
+            other_live = table.live.clone()
+            for slot in prompts:
+                other_live[table.chip(slot)] = False
+
+            if bool(other_live.any()):
+                return self._prefill_slots_eager(prompts, all_logits=all_logits)
+
+        prompts = {s: torch.as_tensor(p, dtype=torch.long).flatten() for s, p in prompts.items()}
+        for s, p in prompts.items():
+            self._check_tokens(p[None], f"prefill slot {s}")
+            assert 0 < p.numel() < self.args.max_seq_len, f"slot {s}: prompt of {p.numel()} tokens"
+        lengths = table.grid({s: p.numel() for s, p in prompts.items()}, 0)
+        new = table.grid({s: 1 for s in prompts}, 0).bool()
+        attention = [layer.attention for layer in self.layers if not layer.is_linear]
+        ratio = attention[0].indexer.cfg.compress_ratio if attention else 4  # the QSA block size
+        total = int(lengths.max())
+        logits = {}
+        every = {s: [] for s in prompts}
+        passes = prefill_passes(total, self.prefill_chunk)
+        # Before anything of the prefill runs (restart_users included).
+        keys = self.ensure_warm(self._prefill_programs(passes, lengths, new, all_logits))
+        programs = self._program_count()
+        created_prefill_trace = False
+        # TEN-64: never capture a new prefill trace during serving.
+        # Uncached signatures use the eager path instead.
+        if (
+            self.slot_prefill_cache_enabled
+            and not getattr(self, "_slot_prefill_capture_allowed", False)
+            and not getattr(self, "_slot_prefill_warming", False)
+        ):
+            from .slot_prefill_trace import signature
+
+            cache = getattr(self, "_slot_prefill_trace_cache", None)
+            cache_hit = False
+
+            if len(passes) == 1 and passes[0][0] == 0 and passes[0][1] in SLOT_PREFILL_TRACE_LENGTHS:
+                n = passes[0][1]
+                valid = lengths.clamp(0, n) * new
+                ends = new & (lengths > 0) & (lengths <= n)
+
+                cache_hit = cache is not None and cache.get(signature(0, n, valid, ends)) is not None
+
+            if not cache_hit:
+                return self._prefill_slots_eager(prompts, all_logits=all_logits)
+
+        table.start(prompts)
+        for layer in self.layers:
+            layer.restart_users(new)
+        persistent_inputs = {}
+        persistent_chunks = {}
+        persistent_gdn = {}
+        persistent_ple = {}
+        try:
+            for start, n in passes:
+                valid = (lengths - start).clamp(0, n) * new
+                ends = new & (lengths > start) & (lengths <= start + n)
+                ids = torch.zeros(self.rows, self.cols, n, dtype=torch.long)
+                for s, p in prompts.items():
+                    r, c = table.chip(s)
+                    v = int(valid[r, c])
+                    ids[r, c, :v] = p[start : start + v]
+                # Persistent inputs are reused across compatible chunk shapes.
+                # Host-to-device copies happen before layer execution.
+                ids_host = ids.reshape(self.rows, self.cols * n)
+                ids_device = self._token_ids(ids_host)
+                cos, sin = self.args.rope_tables.prefill(self.mesh, n, start=start)
+
+                persistent = persistent_inputs.get(n)
+                if persistent is None:
+                    persistent = PersistentSlotPrefillInputs(ids_device, cos, sin)
+                    persistent_inputs[n] = persistent
+                else:
+                    try:
+                        persistent.update(ids_device, cos, sin)
+                    finally:
+                        ttnn.deallocate(ids_device)
+                        ttnn.deallocate(cos)
+                        ttnn.deallocate(sin)
+
+                chunk = persistent_chunks.get(n)
+                if chunk is None:
+                    chunk = PrefillChunk.build(self.mesh, start, n, valid, ends, ratio)
+                    persistent_chunks[n] = chunk
+                else:
+                    chunk.update(self.mesh, start, valid, ends, ratio)
+                gdn_inputs = {}
+                for layer in self.layers:
+                    if not layer.is_linear:
+                        continue
+                    layer_inputs = {}
+                    for c in range(self.cols):
+                        if bool(valid[:, c].any()):
+                            layer_inputs[c] = layer.attention.prepare_prefill_rows(valid[:, c], n)
+                    gdn_inputs[layer.layer_idx] = layer_inputs
+
+                gdn_key = (n, tuple(c for c in range(self.cols) if bool(valid[:, c].any())))
+                prepared_gdn = persistent_gdn.get(gdn_key)
+                if prepared_gdn is None:
+                    prepared_gdn = PersistentSlotGDNInputs(gdn_inputs)
+                    persistent_gdn[gdn_key] = prepared_gdn
+                else:
+                    try:
+                        prepared_gdn.update(gdn_inputs)
+                    finally:
+                        for users in gdn_inputs.values():
+                            for tensors in users.values():
+                                for tensor in tensors.values():
+                                    ttnn.deallocate(tensor)
+
+                # TEN-64: prepare PLE inputs before executing layers.
+                # N-gram hashing and device uploads must not occur
+                # inside TTNN trace capture.
+                ple_embeddings = {}
+                ple_selectors = {}
+
+                active_columns = tuple(c for c in range(self.cols) if bool(valid[:, c].any()))
+
+                for layer in self.layers:
+                    if layer.ple is None:
+                        continue
+
+                    layer_embeddings = {}
+                    layer_selectors = {}
+                    hist = layer.ple.cfg.history_len
+
+                    for c in active_columns:
+                        state = layer.ple_states[c]
+                        column_ids = ids[:, c]
+                        column_valid = valid[:, c]
+
+                        # Updates token_context exactly once per chunk.
+                        embedding = state.ngram_forward_rows(
+                            layer.ngram,
+                            column_ids,
+                            column_valid,
+                        )
+                        layer_embeddings[c] = embedding
+
+                        # Same selection logic as _ple_slots().
+                        sel = torch.zeros(
+                            column_valid.shape[0],
+                            hist,
+                            hist + n,
+                        )
+                        offsets = torch.arange(hist)
+
+                        for r, v in enumerate(column_valid.tolist()):
+                            sel[r, offsets, v + offsets] = 1.0
+
+                        layer_selectors[c] = layer._row_values(
+                            sel,
+                            ttnn.bfloat16,
+                        )
+
+                    ple_embeddings[layer.layer_idx] = layer_embeddings
+                    ple_selectors[layer.layer_idx] = layer_selectors
+
+                ple_key = (n, active_columns)
+                prepared_ple = persistent_ple.get(ple_key)
+
+                if prepared_ple is None:
+                    prepared_ple = PersistentSlotPLEInputs(
+                        ple_embeddings,
+                        ple_selectors,
+                    )
+                    persistent_ple[ple_key] = prepared_ple
+                else:
+                    try:
+                        prepared_ple.update(
+                            ple_embeddings,
+                            ple_selectors,
+                        )
+                    finally:
+                        for collection in (
+                            ple_embeddings,
+                            ple_selectors,
+                        ):
+                            for layer_inputs in collection.values():
+                                for tensor in layer_inputs.values():
+                                    ttnn.deallocate(tensor)
+
+                step = SlotPass(
+                    "prefill",
+                    ids,
+                    valid,
+                    cos=persistent.cos,
+                    sin=persistent.sin,
+                    chunk=chunk,
+                    ids_device=persistent.ids_device,
+                    ple_inputs=prepared_ple.embeddings,
+                    ple_selectors=prepared_ple.selectors,
+                    gdn_inputs=prepared_gdn.inputs,
+                    force_prepared_gdn=(
+                        self.slot_prefill_cache_enabled
+                        and len(passes) == 1
+                        and start == 0
+                        and n in SLOT_PREFILL_TRACE_LENGTHS
+                    ),
+                )
+                # TEN-64: experimental, single-chunk production cache. Off by default.
+                # Only one pass is supported: per-call buffer dictionaries can otherwise
+                # alias different passes and invalidate captured device addresses.
+
+                use_prefill_trace_cache = (
+                    self.slot_prefill_cache_enabled
+                    and len(passes) == 1
+                    and start == 0
+                    and n in SLOT_PREFILL_TRACE_LENGTHS
+                )
+                h_owned_by_trace = False
+                if use_prefill_trace_cache:
+                    from .slot_prefill_trace import signature
+
+                    sig = signature(start, n, valid, ends)
+                    cache = self._slot_prefill_trace_cache
+
+                    def release_request_inputs():
+                        """Free only request-owned buffers, not capture-owned buffers."""
+                        for collection in (persistent_ple, persistent_gdn, persistent_chunks, persistent_inputs):
+                            for key, obj in list(collection.items()):
+                                obj.free()
+                                del collection[key]
+
+                    entry = cache.get(sig)
+                    if entry is not None:
+                        # Fresh per-request tensors are temporary sources. Refresh
+                        # captured addresses before replay; the finally block frees
+                        # only these sources, never the cached owner.
+                        try:
+                            entry.buffers.refresh(
+                                persistent_inputs,
+                                persistent_chunks,
+                                persistent_gdn,
+                                persistent_ple,
+                                mesh=self.mesh,
+                                ratio=ratio,
+                            )
+                            ttnn.synchronize_device(self.mesh)
+                            release_request_inputs()
+                            replayed = entry.controller.replay(sig)
+                            h = replayed
+                            h_owned_by_trace = True
+                            ttnn.synchronize_device(self.mesh)
+                        except BaseException:
+                            # A failed refresh or replay may leave persistent
+                            # buffers or trace state inconsistent.
+                            cache.invalidate(sig)
+                            raise
+                        logger.debug(f"TEN-64: CACHE HIT trace_id={entry.controller.trace.trace_id}")
+                    else:
+                        if not capture_allowed:
+                            raise RuntimeError("Late prefill trace capture blocked: cache miss during serving")
+                        # Only startup warm-up may create a captured graph.
+                        entry = cache.create(sig)
+                        try:
+                            for layer in self.layers:
+                                if layer.is_linear:
+                                    continue
+                                indexer = layer.attention.indexer
+                                rope_key = indexer.prepare_trace_block_rope(start, n)
+                                entry.prepared_rope_keys.append((indexer, rope_key))
+
+                            # TEN-64: warm up production prefill before trace capture.
+                            from .slot_prefill_trace import SlotPrefillStateSnapshot
+
+                            snapshot = SlotPrefillStateSnapshot(self)
+                            warm = None
+                            try:
+                                warm = self._run_slot_layers(step)
+                                ttnn.synchronize_device(self.mesh)
+                            finally:
+                                try:
+                                    # Restore state even when warmup fails.
+                                    ttnn.synchronize_device(self.mesh)
+                                    snapshot.restore()
+                                    ttnn.synchronize_device(self.mesh)
+                                finally:
+                                    if warm is not None:
+                                        ttnn.deallocate(warm)
+                                    snapshot.release()
+
+                            # TEN-64: capture executes the graph and mutates model
+                            # state. Restore the pre-capture state so the following
+                            # replay advances the request exactly once.
+                            # TEN-64: capture is currently validated only
+                            # when no unrelated slots are live.
+                            other_live = table.live.clone()
+                            for slot in prompts:
+                                other_live[table.chip(slot)] = False
+                            if bool(other_live.any()):
+                                raise RuntimeError("TEN-64 cached prefill capture requires isolated slots")
+
+                            entry.buffers.register(
+                                persistent_inputs,
+                                persistent_chunks,
+                                persistent_gdn,
+                                persistent_ple,
+                            )
+
+                            # Ownership now belongs to the cache. Clear the
+                            # caller's mappings so its finally block cannot
+                            # release buffers still referenced by the trace.
+                            persistent_inputs = {}
+                            persistent_chunks = {}
+                            persistent_gdn = {}
+                            persistent_ple = {}
+
+                            # TEN-64: warm persistent-buffer refresh operations
+                            # before the first replay. These operations run
+                            # outside trace capture and preserve destination
+                            # addresses referenced by the captured graph.
+                            entry.buffers.refresh(
+                                entry.buffers.inputs,
+                                entry.buffers.chunks,
+                                entry.buffers.gdn,
+                                entry.buffers.ple,
+                                mesh=self.mesh,
+                                ratio=ratio,
+                            )
+                            ttnn.synchronize_device(self.mesh)
+
+                            # Eager warm-up has compiled the required kernels.
+                            # Capture and replay must not introduce new programs.
+                            capture_programs = self._program_count()
+
+                            # Trace capture records commands without executing inference.
+                            # The following replay advances recurrent state exactly once.
+                            entry.controller.capture(
+                                sig,
+                                lambda: self._run_slot_layers(step),
+                            )
+
+                            # TEN-64: execute the captured graph before
+                            # consuming its output. Capture alone must not
+                            # be treated as a completed inference.
+                            replayed = entry.controller.replay(sig)
+                            # Replay is blocking on CQ0; no additional
+                            # device-wide synchronization is required.
+                            ttnn.synchronize_device(self.mesh)
+                            self._check_no_new_programs(capture_programs, "slot prefill trace capture/replay")
+                            entry.ready = True
+                            created_prefill_trace = True
+                            h = replayed
+                            h_owned_by_trace = True
+                            logger.debug(f"TEN-64: CACHE CAPTURE trace_id={entry.controller.trace.trace_id}")
+                        except BaseException:
+                            cache.invalidate()
+                            raise
+                else:
+                    h = self._run_slot_layers(step)
+
+                if all_logits:
+                    self._collect_all_logits(h, valid, n, every)
+                elif ends.any():
+                    # The last prompt token of every user that ends here: row c * n + valid - 1 of its mesh row.
+                    sel = torch.zeros(self.rows, 1, self.cols, self.cols * n)
+                    for r, c in ends.nonzero().tolist():
+                        sel[r, 0, c, c * n + int(valid[r, c]) - 1] = 1.0
+                    last = self._pick_rows(h, sel)
+                    out = self._logits(last)  # [rows, cols, vocab]
+                    ttnn.deallocate(last)
+                    for r, c in ends.nonzero().tolist():
+                        logits[r * self.cols + c] = out[r, c]
+                if not h_owned_by_trace:
+                    ttnn.deallocate(h)
+        finally:
+            for prepared in persistent_ple.values():
+                prepared.free()
+            for prepared in persistent_gdn.values():
+                prepared.free()
+            for chunk in persistent_chunks.values():
+                chunk.free()
+            for persistent in persistent_inputs.values():
+                persistent.free()
+            _free_prefill_caches(attention)
+        table.position[new] = lengths[new]
+        self._mark_warm(keys)
+
+        if created_prefill_trace:
+            # The initial TEN-64 trace construction may compile
+            # previously unseen programs. Capture/replay has its
+            # own program-count check; subsequent requests retain
+            # the normal ensure_warm safety check.
+            programs = self._program_count()
+
+        self._check_no_new_programs(programs, "prefill_slots")
+        if all_logits:
+            return {s: torch.cat(parts) for s, parts in every.items()}
+        return logits
+
     def _prefill_programs(self, passes, lengths, new, all_logits, resumed=False, saves=None):
         """Warm keys (ensure_warm) of every program variant a prefill_slots call runs. The per-user ops of the GDN and
         the PLE (state slices and writes of user c, the per-row masks of a chunk of n tokens, the waiting rows' conv
@@ -1237,6 +1712,19 @@ class Qwen38FlashNextModel:
                 return layer.ple_states[c].conv_history is not None
         return False
 
+    def _has_slot_prefill_trace(self):
+        """Whether a captured prefill trace exists."""
+        cache = getattr(self, "_slot_prefill_trace_cache", None)
+        if cache is None:
+            return False
+        return any(entry.controller.trace.trace_id is not None for entry in cache.entries.values())
+
+    def _release_active_traces(self):
+        """Invalidate captured graphs before new program variants execute."""
+        self.release_slot_prefill_trace_cache()
+        if self.decode_trace is not None and self.decode_trace.traces:
+            self.decode_trace.release()
+
     def _program_count(self):
         """Programs in the device's program cache (None if the device does not report it)."""
         count = getattr(self.mesh, "num_program_cache_entries", None)
@@ -1248,10 +1736,11 @@ class Qwen38FlashNextModel:
         after = self._program_count()
         if before is None or after is None or after == before:
             return
-        if self.decode_trace is not None and self.decode_trace.traces:
+        if (self.decode_trace is not None and self.decode_trace.traces) or self._has_slot_prefill_trace():
+            self._release_active_traces()
             raise AssertionError(
-                f"{what} compiled {after - before} new program(s) while a decode trace existed: a warm key is "
-                "missing (Qwen38FlashNextModel.ensure_warm)"
+                f"{what} compiled {after - before} new program(s) while a trace existed: "
+                "a warm key is missing (Qwen38FlashNextModel.ensure_warm)"
             )
 
     def _collect_all_logits(self, h, valid, n, every):
@@ -1283,25 +1772,21 @@ class Qwen38FlashNextModel:
 
     def ensure_warm(self, shapes):
         """Before running ops of these program variants (prefill_slots: _prefill_programs; decode: {("decode",
-        width)}): none of them may be new while a decode trace exists. Compiling and running new programs between trace
-        replays wedges the device's fetch queue (the hang upstream Gemma-4 avoids by warming its prefill buckets before
-        any decode trace, GH #49083), and the traces are never released while serving, so every variant runs before the
-        first capture (warm_up_prefill, SlotDecodeTrace.capture_all); a variant they miss fails here, before it runs.
-        The keys must cover every Python branch that picks different ops or shapes; _check_no_new_programs reports
-        one that does not. Only checks: the caller marks the keys warm (_mark_warm) once its ops have run, so a call
-        that fails part way leaves them unwarmed and a retry (of the warm-up too) runs them again. -> the keys."""
+        width)}): new variants must run before trace capture. Compiling new programs
+        while a trace exists can wedge the device's fetch queue.
+        Callers mark variants warm only after successful execution using _mark_warm().
+        """
         shapes = set(shapes)
         new = shapes - self._warm_shapes
-        if new and self.decode_trace is not None and self.decode_trace.traces:
+        if new and ((self.decode_trace is not None and self.decode_trace.traces) or self._has_slot_prefill_trace()):
             raise RuntimeError(
-                f"{len(new)} program variant(s) never ran before the decode traces were captured, e.g. "
-                f"{sorted(map(repr, new))[:3]}: the warm-up (Qwen38FlashNextModel.warm_up_prefill before "
-                "SlotDecodeTrace.capture_all) misses them"
+                f"{len(new)} program variant(s) were not warmed before trace capture, "
+                f"e.g. {sorted(map(repr, new))[:3]}"
             )
         return shapes
 
     def _mark_warm(self, shapes):
-        """These program variants have run (after the call that ensure_warm checked them for succeeded)."""
+        """Record program variants after successful execution."""
         self._warm_shapes |= set(shapes)
 
     def _indexer(self):
@@ -1355,6 +1840,7 @@ class Qwen38FlashNextModel:
         assert self.decode_trace is None or not self.decode_trace.traces, "warm_up_prefill runs before any capture"
         t0 = time.perf_counter()
         calls = warm_prefill_calls(self.rows, self.cols, self.prefill_chunk, self.args.max_seq_len)
+        self._slot_prefill_warming = True
         qsa = {}  # QSA variant -> the first pass that runs it
         indexer = self._indexer()
         if indexer is not None:
@@ -1363,7 +1849,7 @@ class Qwen38FlashNextModel:
         attention = [layer.attention for layer in self.layers if not layer.is_linear]
         runs = split_runs = 0
         try:
-            for prompts in calls:
+            for call_idx, prompts in enumerate(calls):
                 self.prefill_slots({s: torch.zeros(n, dtype=torch.long) for s, n in prompts.items()})
                 table.live[:] = False
             for key, (start, n) in qsa.items():
@@ -1391,6 +1877,7 @@ class Qwen38FlashNextModel:
                 self._mark_warm({key})
                 split_runs += 1
         finally:
+            self._slot_prefill_warming = False
             table.live[:] = False  # the dummy users, also when a pass fails
         if getattr(self, "prefix_cache", None) is not None:
             self.warm_prefix_snapshots()
@@ -1400,6 +1887,31 @@ class Qwen38FlashNextModel:
             raise AssertionError(
                 f"warm_up_prefill missed {len(missing)} variant(s), e.g. {sorted(map(repr, missing))[:3]}"
             )
+        # Capture only after all program variants are warm and before decode.
+        if self.slot_prefill_cache_enabled:
+            if self.decode_trace is not None and self.decode_trace.traces:
+                raise RuntimeError("Prefill warm-up capture attempted after decode tracing")
+
+            capture_slot = 2 if self.rows * self.cols > 2 else 0
+            lengths_to_capture = [n for n in (128,) if n <= self.prefill_chunk and n < self.args.max_seq_len]
+
+            self._slot_prefill_capture_allowed = True
+            try:
+                for n in lengths_to_capture:
+                    self.prefill_slots({capture_slot: torch.zeros(n, dtype=torch.long)})
+                    if bool(table.live[table.chip(capture_slot)]):
+                        table.free(capture_slot)
+            finally:
+                self._slot_prefill_capture_allowed = False
+                if bool(table.live[table.chip(capture_slot)]):
+                    table.free(capture_slot)
+
+            cache = getattr(self, "_slot_prefill_trace_cache", None)
+            if cache is None or len(cache.entries) != len(lengths_to_capture):
+                raise AssertionError("Startup prefill trace capture incomplete")
+            if not all(entry.ready for entry in cache.entries.values()):
+                raise AssertionError("Startup prefill trace entry is not ready")
+
         out = {
             "prefill_calls": len(calls),
             "qsa_passes": runs,
@@ -1737,10 +2249,12 @@ class Qwen38FlashNextModel:
         """The row residual of the pass (after the first n_layers layers, default all): user c's tokens in segment c,
         [1, 1, cols * N, 4H]."""
         h = self._embed(step.ids.reshape(self.rows, -1), ids=step.ids_device)
-        for layer in self.layers[:n_layers]:
+
+        for i, layer in enumerate(self.layers[:n_layers]):
             out = layer.forward(h, mode=step.mode, slots=step)
             ttnn.deallocate(h)
             h = out
+
         return h
 
     def _pick_rows(self, h, sel):

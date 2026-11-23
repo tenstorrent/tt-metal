@@ -809,23 +809,32 @@ class Qwen38MoE:
     def forward(self, x):
         sparse = self.uses_sparse_experts(x.shape[-2])
         if sparse:
-            self.sparse.check_tokens(x.shape[-2])  # before any op, so a refused pass leaves nothing allocated
+            self.sparse.check_tokens(x.shape[-2])
+
         indices, weights = self.route(x)
+
         _log_path(x.shape[-2], self.cfg.sparse_prefill, sparse)
+
         if sparse:
             routed = self.sparse.routed_partial(x, indices, weights)
         else:
             routed = self._routed_partial(x, indices, weights)
+
         ttnn.deallocate(indices)
         ttnn.deallocate(weights)
+
         shared = self._shared_partial(x)
+
         partial = ttnn.add(routed, shared, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
         ttnn.deallocate(routed)
         ttnn.deallocate(shared)
+
         out = (
             self.async_tp_reducer.reduce(partial, decode=x.shape[-2] == 1)
             if self.async_tp_reducer is not None
             else ttnn.all_reduce(partial, cluster_axis=self.cfg.tp_axis, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         )
+
         ttnn.deallocate(partial)
         return out

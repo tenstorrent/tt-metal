@@ -214,6 +214,45 @@ class SlotDecodeTrace:
         widths = [w for w in self.model.decode_widths() if w not in self.traces]
         return self._capture(*widths)
 
+    def warm_up_programs(self):
+        """Compile every decode width without capturing a trace.
+
+        This must run before TEN-64 prefill trace capture. All device
+        inputs are temporary and model state is restored afterward.
+        """
+        model = self.model
+        widths = list(model.decode_widths())
+        keys = model.ensure_warm({("decode", w) for w in widths})
+
+        idle = torch.zeros(model.rows, model.cols, dtype=torch.bool)
+        tokens = torch.zeros(model.rows, model.cols, dtype=torch.long)
+        inputs = {w: SlotDecodeInputs() for w in widths}
+
+        try:
+            saved = self._save_state()
+            try:
+                for w in widths:
+                    model.decode_inputs(tokens, idle, inputs=inputs[w], width=w)
+
+                for w in widths:
+                    warm = None
+                    try:
+                        warm = model.decode_slots_device(inputs[w])
+                        model.warm_sampling_candidates(warm[0], warm[3])
+                        ttnn.synchronize_device(model.mesh)
+                    finally:
+                        if warm is not None:
+                            for tensor in warm:
+                                ttnn.deallocate(tensor)
+            finally:
+                self._restore_state(saved)
+        finally:
+            for inp in inputs.values():
+                inp.free()
+
+        model._mark_warm(keys)
+        return {"widths": widths}
+
     def _capture(self, *widths):
         """Capture these widths: allocate the inputs of all of them, compile all of them, then capture each, so that
         no program compiles while a trace exists and no trace's inputs come after (inside) another trace's
@@ -226,6 +265,7 @@ class SlotDecodeTrace:
         t0 = time.perf_counter()
         self._ahead = None
         # Fails (before anything runs) when a width is new while traces exist: its programs would compile among them.
+        previously_warm = set(model._warm_shapes)
         keys = model.ensure_warm({("decode", w) for w in widths})
         idle = torch.zeros(model.rows, model.cols, dtype=torch.bool)
         tokens = torch.zeros(model.rows, model.cols, dtype=torch.long)
@@ -238,8 +278,9 @@ class SlotDecodeTrace:
                     # Allocates the trace's inputs; a replay writes into them from the host (no program to compile).
                     model.decode_inputs(tokens, idle, inputs=inputs[w], width=w)
                 for w in widths:
-                    warm = model.decode_slots_device(inputs[w])  # compiles every program of the step
-                    # and the on-demand candidates' (run outside the trace)
+                    if ("decode", w) in previously_warm:
+                        continue
+                    warm = model.decode_slots_device(inputs[w])
                     model.warm_sampling_candidates(warm[0], warm[3])
                     ttnn.synchronize_device(model.mesh)
                     for t in warm:
