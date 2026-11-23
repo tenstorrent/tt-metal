@@ -1,0 +1,417 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Decode-only serving loop: no prefill stack in the loop, every prompt token costs one pass (PLAN.md 7).
+
+The model behind it (``DecodeModel``): ``rows`` conversations side by side, one token per row and pass.
+
+    reset_row(row)             the row's conversation starts empty; its next position is 0
+    step(tokens, positions)    len == rows, None = idle row; an active row runs its token at its position (0 after
+                               reset_row, then +1 each call) and gets the greedy next-token id back
+
+The loop (one device-owner thread; it alone calls the model, the factory that builds it included):
+
+    admit     waiting requests in arrival order onto free rows. A free row whose kept context (the tokens it was
+              fed, in position order) is a proper prefix of the request's prompt is continued from there
+              (``prefix_reuse``); otherwise the row that was released longest ago is reset.
+    pass      every bound row gives one token: the next token of its prompt, or its last output
+    hand out  a row whose token was the last of its prompt, or an output, gets the pass's output: it is the
+              request's next generated token. EOS / a stop id ends the request (the id is not emitted), so does
+              ``max_new`` (emitted). The row is released; its context is kept until the row is reset.
+
+A request that arrives during a pass waits for the next one; a cancelled request gives its row back before the
+next pass. Outputs of prompt tokens before the last are ignored. Sampling is the model's: greedy.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+import traceback
+from collections import deque
+from typing import Callable, Optional, Protocol, Sequence
+
+log = logging.getLogger("hy4.serve.decode_loop")
+
+
+class DecodeModel(Protocol):
+    rows: int  # rows per pass
+    max_positions: int  # tokens one row can hold
+
+    def reset_row(self, row: int) -> None:
+        """The row's conversation starts empty; its next position is 0."""
+
+    def step(self, tokens: Sequence[Optional[int]], positions: Sequence[Optional[int]]) -> list:
+        """One pass for all rows. len == rows; None = idle row. Returns the greedy next-token id per row
+        (anything on an idle row)."""
+
+    # Optional: ``close()``. When the model has one, the loop calls it on the device-owner thread after the last
+    # pass (a stop, or a failed pass), so that the process itself gives the device back.
+    # Optional, the extended interface (PLAN.md 13): ``supports_rewind`` + ``reset_row(row, keep=k)`` (the row keeps
+    # its first k positions; the loop then reuses the common beginning of a row and a new prompt), and
+    # ``supports_logits`` + ``step(tokens, positions, want_logits=True) -> (ids, logits [rows, vocab])`` (not used
+    # by this loop; the vLLM plugin class needs it for host sampling).
+
+
+class PromptTooLong(ValueError):
+    pass
+
+
+def _common_prefix(a: Sequence[int], b: Sequence[int], limit: int) -> int:
+    """How many leading tokens two sequences share, at most ``limit``."""
+    n = min(len(a), len(b), limit)
+    if a[:n] == b[:n]:
+        return n
+    lo, hi = 0, n  # a[:lo] == b[:lo], a[:hi] != b[:hi]
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if a[:mid] == b[:mid]:
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+class DecodeRequest:
+    """One completion. ``emit(token_id, finish)`` is called on the device thread: (id, None) per generated token,
+    then (None, reason) once: "stop", "length", "cancelled" or "error: ...". It must not block."""
+
+    _next_id = 0
+    _id_lock = threading.Lock()
+
+    def __init__(
+        self,
+        ids: Sequence[int],
+        max_new: int,
+        emit: Callable[[Optional[int], Optional[str]], None],
+        stop_ids: Sequence[int] = (),
+        ignore_eos: bool = False,
+        meta: Optional[dict] = None,
+    ):
+        with DecodeRequest._id_lock:
+            DecodeRequest._next_id += 1
+            self.rid = DecodeRequest._next_id
+        self.ids = [int(t) for t in ids]
+        self.n = len(self.ids)
+        self.max_new = int(max_new)
+        self.emit = emit
+        self.stop_ids = frozenset(int(t) for t in stop_ids)
+        self.ignore_eos = ignore_eos
+        self.meta = meta or {}
+        self.cancelled = False
+        # set by the loop
+        self.row: Optional[int] = None
+        self.reused = 0  # prompt tokens the row already held
+        self.fed = 0  # prompt tokens the row holds (reused ones included)
+        self.generated = 0
+        self.last: Optional[int] = None  # the output that is fed next
+        self.finish: Optional[str] = None
+        self.passes = 0
+        self.t_submit = time.perf_counter()
+        self.t_bound = self.t_first = self.t_done = None
+
+    def record(self) -> dict:
+        r = {
+            "rid": self.rid, "prompt_tokens": self.n, "reused_tokens": self.reused, "generated": self.generated,
+            "max_new": self.max_new, "finish": self.finish, "row": self.row, "passes": self.passes,
+            "wait_row_s": None if self.t_bound is None else self.t_bound - self.t_submit,
+            "ttft_s": None if self.t_first is None else self.t_first - self.t_submit,
+            "total_s": None if self.t_done is None else self.t_done - self.t_submit,
+        }  # fmt: skip
+        r.update(self.meta)
+        return r
+
+
+class _Row:
+    __slots__ = ("req", "kept", "position", "released")
+
+    def __init__(self):
+        self.req: Optional[DecodeRequest] = None
+        self.kept: list = []  # the tokens the row holds, kept[p] at position p
+        self.position = 0  # the row's next position (== len(kept))
+        self.released = 0  # order of release: the row released longest ago is reset first
+
+
+class DecodeLoop:
+    """The loop and its device-owner thread. ``model_factory()`` is called on that thread."""
+
+    def __init__(
+        self,
+        model_factory: Callable[[], DecodeModel],
+        eos_ids: Sequence[int] = (),
+        prefix_reuse: bool = True,
+        on_done: Optional[Callable[[dict], None]] = None,
+    ):
+        self._factory = model_factory
+        self.eos_ids = frozenset(int(t) for t in eos_ids)
+        self.prefix_reuse = prefix_reuse
+        self.on_done = on_done
+        self.model: Optional[DecodeModel] = None
+        self.rows = self.max_positions = None
+        self.error: Optional[str] = None  # why the thread ended, when it did by itself
+        self.closed = False  # model.close() has returned
+        self.ready = threading.Event()  # the model is built (or building it failed: ``error``)
+        self._cv = threading.Condition()
+        self._waiting: deque = deque()
+        self._running = False
+        self._thread: Optional[threading.Thread] = None
+        self._rows: list = []
+        self._rewind = False  # the model has ``reset_row(row, keep=k)`` (``supports_rewind``)
+        self._release_clock = 0
+        self._stats = {
+            "passes": 0, "rows_served": 0, "prompt_tokens_fed": 0, "generated": 0, "reused_tokens": 0, "resets": 0,
+            "submitted": 0, "done": 0, "cancelled": 0, "refused": 0, "step_s": 0.0, "loop_s": 0.0, "rewinds": 0,
+        }  # fmt: skip
+
+    # ---- any thread --------------------------------------------------------------------------------------------
+    def start(self) -> "DecodeLoop":
+        assert self._thread is None
+        self._running = True
+        self._thread = threading.Thread(target=self._run, name="device-owner", daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self, timeout: Optional[float] = None) -> bool:
+        """Ask the device thread to end and wait for it: it finishes the pass it is in (or the factory, when the
+        model is still being built), ends the requests, closes the model (``model.close()`` when it has one) and
+        returns. ``timeout`` None waits as long as that takes: a process must not exit while the thread is inside
+        the device. Returns True when the thread has ended."""
+        with self._cv:
+            self._running = False
+            self._cv.notify_all()
+        if self._thread is None:
+            return True
+        t0 = time.perf_counter()
+        while self._thread.is_alive():
+            left = None if timeout is None else timeout - (time.perf_counter() - t0)
+            if left is not None and left <= 0:
+                return False
+            self._thread.join(30.0 if left is None else min(30.0, left))
+            if self._thread.is_alive():
+                log.warning("decode loop: waiting for the device thread to end (%.0f s)", time.perf_counter() - t0)
+        return True
+
+    def check(self, n_prompt: int, max_new: int) -> None:
+        """Raise PromptTooLong for a request the rows cannot hold. Needs the model (``ready``)."""
+        assert self.max_positions is not None, "the model is not built yet"
+        if n_prompt < 1:
+            raise PromptTooLong("the prompt is empty")
+        if max_new < 1:
+            raise PromptTooLong(f"max_tokens must be at least 1, got {max_new}")
+        if n_prompt + max_new > self.max_positions:
+            raise PromptTooLong(
+                f"prompt ({n_prompt} tokens) + max_tokens ({max_new}) = {n_prompt + max_new} exceeds the "
+                f"{self.max_positions} positions a row holds"
+            )
+
+    def submit(self, req: DecodeRequest) -> None:
+        """Queue a request. A request the rows cannot hold is refused here (PromptTooLong); nothing is emitted."""
+        try:
+            self.check(req.n, req.max_new)
+        except PromptTooLong:
+            with self._cv:
+                self._stats["refused"] += 1
+            raise
+        with self._cv:
+            if not self._running or self.error:
+                raise RuntimeError(f"the decode loop is not running ({self.error or 'stopped'})")
+            self._stats["submitted"] += 1
+            self._waiting.append(req)
+            self._cv.notify_all()
+
+    def cancel(self, req: DecodeRequest) -> None:
+        """The request ends before the next pass (its row is released; nothing more is emitted but the finish)."""
+        with self._cv:
+            req.cancelled = True
+            self._cv.notify_all()
+
+    def stats(self) -> dict:
+        with self._cv:
+            s = dict(self._stats)
+            s["waiting"] = len(self._waiting)
+            s["rows_bound"] = sum(1 for r in self._rows if r.req is not None)
+        s["rows"], s["max_positions"], s["error"] = self.rows, self.max_positions, self.error
+        return s
+
+    # ---- device thread -----------------------------------------------------------------------------------------
+    def _finish(self, req: DecodeRequest, reason: str) -> None:
+        req.finish = reason
+        req.t_done = time.perf_counter()
+        if req.row is not None:
+            row = self._rows[req.row]
+            row.req = None
+            self._release_clock += 1
+            row.released = self._release_clock
+        self._stats["cancelled" if reason == "cancelled" else "done"] += 1
+        self._emit(req, None, reason)
+        if self.on_done is not None:
+            try:
+                self.on_done(req.record())
+            except Exception:  # a broken log must not stop the device thread
+                pass
+
+    @staticmethod
+    def _emit(req: DecodeRequest, token, finish) -> None:
+        try:
+            req.emit(token, finish)
+        except Exception:  # the receiver is gone (its event loop closed): the request ends at the next pass
+            req.cancelled = True
+
+    def _pick_row(self, req: DecodeRequest):
+        """(row index, tokens of the prompt it already holds) among the free rows, or (None, 0)."""
+        free = [i for i, r in enumerate(self._rows) if r.req is None]
+        if not free:
+            return None, 0
+        if self.prefix_reuse:
+            best, best_len = None, 0
+            for i in free:
+                kept = self._rows[i].kept
+                k = len(kept)
+                if self._rewind:
+                    # the model can cut a row back: what counts is the common beginning, whatever follows it in
+                    # the row (at most n - 1: the last prompt token must run, its output is the first new token)
+                    k = _common_prefix(kept, req.ids, req.n - 1)
+                    if k > best_len:
+                        best, best_len = i, k
+                # without a rewind the row's tokens must all be a beginning of the prompt, and a proper one
+                elif best_len < k < req.n and req.ids[:k] == kept:
+                    best, best_len = i, k
+            if best is not None:
+                return best, best_len
+        return min(free, key=lambda i: self._rows[i].released), 0
+
+    def _admit(self) -> None:
+        while True:
+            with self._cv:
+                if not self._waiting:
+                    return
+                req = self._waiting[0]
+                if req.cancelled:
+                    self._waiting.popleft()
+                else:
+                    index, reuse = self._pick_row(req)
+                    if index is None:
+                        return
+                    self._waiting.popleft()
+            if req.cancelled:
+                self._finish(req, "cancelled")
+                continue
+            row = self._rows[index]
+            if reuse == 0:
+                self.model.reset_row(index)
+                row.kept, row.position = [], 0
+                self._stats["resets"] += 1
+            elif reuse < len(row.kept):
+                self.model.reset_row(index, keep=reuse)
+                del row.kept[reuse:]
+                row.position = reuse
+                self._stats["rewinds"] += 1
+            row.req = req
+            req.row, req.reused, req.fed = index, reuse, reuse
+            req.t_bound = time.perf_counter()
+            self._stats["reused_tokens"] += reuse
+
+    def _run(self) -> None:
+        try:
+            self.model = self._factory()
+            self.rows, self.max_positions = int(self.model.rows), int(self.model.max_positions)
+            self._rewind = bool(getattr(self.model, "supports_rewind", False))
+            self._rows = [_Row() for _ in range(self.rows)]
+        except BaseException as e:  # the factory failed: nothing can be served
+            self.error = f"model factory: {type(e).__name__}: {e}"
+            log.error("decode loop: %s\n%s", self.error, traceback.format_exc())
+            self.ready.set()
+            return
+        self.ready.set()
+        try:
+            self._serve()
+            self._abandon("error: the server stopped")
+        except BaseException as e:  # the model failed in a pass: no further pass is tried
+            self.error = f"{type(e).__name__}: {e}"
+            log.error("decode loop: the device thread ends: %s\n%s", self.error, traceback.format_exc())
+            self._abandon(f"error: {self.error}")
+        finally:
+            self._close()
+
+    def _close(self) -> None:
+        """The model is closed by the thread that built it, once, whatever ended the loop."""
+        close = getattr(self.model, "close", None)
+        if callable(close):
+            try:
+                close()
+                self.closed = True
+                log.info("decode loop: the model is closed")
+            except BaseException as e:
+                log.error("decode loop: model.close() failed: %s: %s\n%s", type(e).__name__, e, traceback.format_exc())
+
+    def _abandon(self, reason: str) -> None:
+        """End every request in flight or waiting (the thread is about to end)."""
+        with self._cv:
+            self._running = False
+            waiting, self._waiting = list(self._waiting), deque()
+        for req in [r.req for r in self._rows if r.req is not None] + waiting:
+            self._finish(req, reason)
+
+    def _serve(self) -> None:
+        rows = self._rows
+        while True:
+            t_loop = time.perf_counter()
+            for row in rows:  # cancelled requests give their rows back first
+                if row.req is not None and row.req.cancelled:
+                    self._finish(row.req, "cancelled")
+            self._admit()
+            tokens, positions = [None] * self.rows, [None] * self.rows
+            active = 0
+            for i, row in enumerate(rows):
+                req = row.req
+                if req is None:
+                    continue
+                tokens[i] = req.ids[req.fed] if req.fed < req.n else req.last
+                positions[i] = row.position
+                active += 1
+            if active == 0:
+                with self._cv:
+                    if not self._running:
+                        return
+                    if not self._waiting:
+                        self._cv.wait(timeout=1.0)
+                    if not self._running:
+                        return
+                continue
+            t0 = time.perf_counter()
+            out = self.model.step(tokens, positions)
+            t1 = time.perf_counter()
+            assert len(out) == self.rows, f"step returned {len(out)} entries for {self.rows} rows"
+            self._stats["passes"] += 1
+            self._stats["rows_served"] += active
+            self._stats["step_s"] += t1 - t0
+            for i, row in enumerate(rows):
+                req = row.req
+                if req is None:
+                    continue
+                row.kept.append(tokens[i])
+                row.position += 1
+                req.passes += 1
+                if req.fed < req.n:
+                    req.fed += 1
+                    self._stats["prompt_tokens_fed"] += 1
+                    if req.fed < req.n:
+                        continue  # the output of a prompt token before the last one is not a generated token
+                token = int(out[i])
+                req.generated += 1
+                self._stats["generated"] += 1
+                if req.t_first is None:
+                    req.t_first = t1
+                if not req.ignore_eos and (token in self.eos_ids or token in req.stop_ids):
+                    self._finish(req, "stop")
+                    continue
+                self._emit(req, token, None)
+                if req.generated >= req.max_new:
+                    self._finish(req, "length")
+                else:
+                    req.last = token
+            self._stats["loop_s"] += time.perf_counter() - t_loop - (t1 - t0)
+            with self._cv:
+                if not self._running:
+                    return
