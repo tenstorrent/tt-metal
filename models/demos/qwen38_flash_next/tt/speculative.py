@@ -25,6 +25,8 @@ from dataclasses import dataclass
 
 import torch
 
+from models.demos.qwen38_flash_next.tt.spec_sampling import Candidates, rejection_verify
+
 DEFAULT_MAX_NGRAM = 3  # longest context suffix matched; longer matches are rarer and add little
 DEFAULT_MIN_NGRAM = 1
 
@@ -141,9 +143,11 @@ class SpeculativeBatch:
         active = torch.as_tensor(active, dtype=torch.bool)
         return active[:, None] & (torch.arange(self.k + 1)[None, :] <= self.draft_counts[:, None])
 
-    def advance(self, target, active=None):
+    def advance(self, target, active=None, sampling=None):
         """The verify step's greedy picks target [users, k + 1] -> StepResult; the active users' contexts and last
-        tokens advance by their emitted tokens."""
+        tokens advance by their emitted tokens. sampling: None (greedy: accept() of the picks), or per user None
+        (greedy) or (target Candidates [k + 1, K], draft Candidates [k, K], SamplingParams, torch.Generator): that
+        user's step is verified by rejection sampling (tt/spec_sampling.py), its picks are not read."""
         target = torch.as_tensor(target)
         n = len(self.drafters)
         assert tuple(target.shape) == (n, self.k + 1), f"picks {tuple(target.shape)} for {n} users, k={self.k}"
@@ -153,12 +157,25 @@ class SpeculativeBatch:
             if not active[u]:
                 emitted.append([])
                 continue
-            a, out = accept(self._drafts[u], target[u].tolist())
+            user_sampling = None if sampling is None else sampling[u]
+            if user_sampling is None:
+                a, out = accept(self._drafts[u], target[u].tolist())
+            else:
+                a, out = rejection_accept(self._drafts[u], *user_sampling)
             drafter.extend(out)
             self.last[u] = out[-1]
             emitted.append(out)
             kept[u] = a + 1
         return StepResult(emitted, kept)
+
+
+def rejection_accept(drafts, target, draft, params, generator):
+    """accept() of a sampled step (tt/spec_sampling.py rejection_verify) for a user with d <= k drafts: its first
+    d + 1 target rows and d draft rows -> (a, emitted)."""
+    d = len(drafts)  # a user with d < k drafts: its first d + 1 target rows and d draft rows
+    target = Candidates(target.values[: d + 1], target.ids[: d + 1])
+    draft = Candidates(draft.values[:d], draft.ids[:d])
+    return rejection_verify(target, draft, drafts, params, generator)
 
 
 def simulate(prompt, continuation, k, max_ngram=DEFAULT_MAX_NGRAM, min_ngram=DEFAULT_MIN_NGRAM):
