@@ -171,3 +171,30 @@ def test_a_longer_generation_is_the_greedy_path_of_the_prefill_form(srv, enc):
     margins = top2[:, 0] - top2[:, 1]
     print(f"\n  prompt {len(prompt)} tokens + 48 generated: equal; top-1 margin min {float(margins.min()):.4f}, "
           f"median {float(margins.median()):.3f} logits")  # fmt: skip
+
+
+def test_a_rewound_row_is_the_row_fed_afresh(srv):
+    """reset_row(row, keep=k) on the host model: the row keeps its first k positions; what it gives for another
+    continuation, ids and logits, is what the prefill form gives for that whole sequence."""
+    m = srv.model
+    first = [120000, 3048, 12433, 25, 439, 64, 5294, 100]
+    second = first[:5] + [2000, 33, 44]
+    row = 2
+    m.reset_row(row)
+    for p, t in enumerate(first):
+        tokens, positions = [None] * ROWS, [None] * ROWS
+        tokens[row], positions[row] = t, p
+        m.step(tokens, positions)
+    m.reset_row(row, keep=5)
+    got, logits = [], None
+    for p in range(5, len(second)):
+        tokens, positions = [None] * ROWS, [None] * ROWS
+        tokens[row], positions[row] = second[p], p
+        ids, logits = m.step(tokens, positions, want_logits=True)
+        got.append(ids[row])
+        assert ids[:row] + ids[row + 1 :] == [None] * (ROWS - 1) and float(logits[[0, 1, 3]].abs().max()) == 0.0
+    ref = m.reference_logits(second)
+    assert got == ref.argmax(-1).tolist()[5:]
+    rel = float((logits[row] - ref[-1]).abs().max() / ref[-1].abs().max())
+    assert rel < 1e-4, rel
+    print(f"\n  after keep=5: 3 positions equal the prefill form; logits max relative difference {rel:.2e}")

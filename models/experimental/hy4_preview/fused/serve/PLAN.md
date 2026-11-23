@@ -526,8 +526,11 @@ right rows / positions / idle rows and the last token's logits; decode ids or lo
 three requests coming and going with a prefill between the others' decode steps; `slot_remap`; chunks, a rewind,
 a prefill beyond the row; a model without logits; warmup and shutdown. With `HY4_HOST_MODEL=1` a tenth case runs the
 class over the torch reference (2 layers of the checkpoint): the prefill's logits against the reference's prefill
-form, and the ids of prefill + decode (alternating device ids and host logits) against `reference_generate`
-(log `/mnt/data/zni/hy4/logs/serve_host_vllm_L2.log`).
+form (max relative difference 1.2e-6), and the ids of prefill + decode (alternating device ids and host logits)
+against `reference_generate` (log `/mnt/data/zni/hy4/logs/serve_host_vllm_L2.log`: 13 passed in 553 s together with
+the three cases of section 8 on the extended host model). The host model's rewind:
+`test_host_model.py::test_a_rewound_row_is_the_row_fed_afresh` (after `keep=5` the row gives the prefill form's ids
+and logits for another continuation, 1.2e-6).
 
 (M) `tests/run_plugin_tests.sh` -> `tests/test_generator_vllm_plugin.py`, 6 cases, 9 s, the class driven by the
 PLUGIN'S OWN CODE on the host: vLLM 0.31.0 and `vllm_tt_plugin` from `/mnt/data/zni/mm/plugin-dev` (4e5c377) with the
