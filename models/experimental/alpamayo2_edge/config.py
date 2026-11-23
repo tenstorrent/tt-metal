@@ -2,7 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Alpamayo 2 Edge vision tower and projector hyperparameters, read from the HF config.
+"""Alpamayo 2 Edge vision tower, projector and language model hyperparameters, read from the HF config.
 
 Shared by the PyTorch reference and the TTNN model.
 """
@@ -55,3 +55,42 @@ class VisionConfig:
     @property
     def patch_dim(self) -> int:
         return self.num_channels * self.patch_size * self.patch_size
+
+
+@dataclass(frozen=True)
+class TextConfig:
+    hidden_size: int = 2048
+    intermediate_size: int = 9216
+    num_hidden_layers: int = 28
+    num_attention_heads: int = 16
+    num_key_value_heads: int = 8
+    head_dim: int = 128
+    rms_norm_eps: float = 1e-5
+    rope_theta: float = 1e8
+    # Rotary frequency pairs driven by the temporal, height and width position, interleaved T, H, W.
+    mrope_section: tuple[int, int, int] = (24, 20, 20)
+    vocab_size: int = 135168
+
+    @classmethod
+    def from_hf_config(cls, config: dict, num_hidden_layers: int | None = None) -> "TextConfig":
+        text = config["vlm_config"]["text_config"]
+        assert text["hidden_act"] == "relu2", text["hidden_act"]
+        assert not text["attention_bias"] and not text["mlp_bias"], "the TTNN model has no projection biases"
+        assert not text["tie_word_embeddings"], "the reference loads lm_head separately"
+        rope = text["rope_parameters"]
+        assert rope["rope_type"] == "default", rope["rope_type"]
+        assert (
+            num_hidden_layers is None or 1 <= num_hidden_layers <= text["num_hidden_layers"]
+        ), f"num_hidden_layers must be 1..{text['num_hidden_layers']}, got {num_hidden_layers}"
+        return cls(
+            hidden_size=text["hidden_size"],
+            intermediate_size=text["intermediate_size"],
+            num_hidden_layers=text["num_hidden_layers"] if num_hidden_layers is None else num_hidden_layers,
+            num_attention_heads=text["num_attention_heads"],
+            num_key_value_heads=text["num_key_value_heads"],
+            head_dim=text["head_dim"],
+            rms_norm_eps=text["rms_norm_eps"],
+            rope_theta=float(rope["rope_theta"]),
+            mrope_section=tuple(rope["mrope_section"]),
+            vocab_size=text["vocab_size"],
+        )

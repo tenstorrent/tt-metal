@@ -19,6 +19,8 @@ from safetensors import safe_open
 HF_REPO = "nvidia/Alpamayo2-Edge"
 VISION_PREFIX = "vlm.model.visual."
 PROJECTOR_PREFIX = "vlm.model.projector."
+TEXT_PREFIX = "vlm.model.language_model."
+LM_HEAD_PREFIX = "vlm.lm_head."
 _INDEX = "model.safetensors.index.json"
 
 
