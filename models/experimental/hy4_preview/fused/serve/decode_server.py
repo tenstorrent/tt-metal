@@ -154,8 +154,8 @@ class TextStream:
 
 class DecodeServer:
     def __init__(self, factory, model_dir: str, served_name: str, out: Optional[Path] = None, host_workers: int = 4,
-                 prefix_reuse: bool = True):  # fmt: skip
-        self.served_name, self.out = served_name, out
+                 prefix_reuse: bool = True, dump: Optional[Path] = None):  # fmt: skip
+        self.served_name, self.out, self.dump = served_name, out, dump
         self.encoder = PromptEncoder(model_dir)
         tok = self.encoder.tokenizer
         self.think_ids = (tok.token_to_id(THINK_START), tok.token_to_id(THINK_END))
@@ -255,6 +255,8 @@ class DecodeServer:
         t_arrive = time.perf_counter()
         raw = await request.read()
         self.n_http += 1
+        if self.dump is not None:
+            (self.dump / f"{self.n_http:06d}.json").write_bytes(raw)
         if not self.loop_.ready.is_set():
             return error_response("the model is still loading", 503, "service_unavailable")
         if self.loop_.error:
@@ -471,15 +473,19 @@ def main(argv=None) -> None:
     ap.add_argument("--served-name", default="tencent/Hy4-preview")
     ap.add_argument("--no-prefix-reuse", action="store_true", help="always reset a row for a new request")
     ap.add_argument("--out", help="directory for requests.jsonl and stats_final.json")
+    ap.add_argument("--dump-bodies", help="directory to write every request body to")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     kwargs = {k: parse_value(v) for k, v in (kv.split("=", 1) for kv in args.model_arg)}
     out = Path(args.out) if args.out else None
     if out:
         out.mkdir(parents=True, exist_ok=True)
+    dump = Path(args.dump_bodies) if args.dump_bodies else None
+    if dump:
+        dump.mkdir(parents=True, exist_ok=True)
     sys.setswitchinterval(0.001)  # the device thread must not wait long for the interpreter
     factory = load_factory(args.model, kwargs)
-    server = DecodeServer(factory, args.model_dir, args.served_name, out, prefix_reuse=not args.no_prefix_reuse)
+    server = DecodeServer(factory, args.model_dir, args.served_name, out, prefix_reuse=not args.no_prefix_reuse, dump=dump)
     log.info("hy4 decode-only server on %s:%d, model %s %s, greedy decoding", args.host, args.port, factory.spec, kwargs)
     web.run_app(server.app(), host=args.host, port=args.port, print=None, handle_signals=True, handler_cancellation=True)
 
