@@ -54,6 +54,33 @@ from models.experimental.hy4_preview.tt import frames
 
 IDLE = 0xFFFFFFFF  # an idle row's position (AttnLayer.set_positions)
 MERGE_TIMEOUT = 2  # fused/merges topk_merge FLAG_TIMEOUT
+MESH = (8, 4)
+TRACE_REGION = 64 << 20  # what the tests open the mesh with
+
+
+def mesh_requirements() -> dict:
+    """What the 8x4 mesh must be opened with for a DecodeModel (what tests/test_decode_model.py's fixture and
+    DecodeModel.open do), as data: a caller that opens the mesh itself (a vLLM plugin class) passes the same.
+    Everything not named is the device's default (worker_l1_size; dispatch cores: type WORKER, axis COL, which is
+    what tt_py_test_utils_common.device_params.get_updated_device_params gives on Blackhole without a
+    fabric_tensix_config)."""
+    from models.experimental.hy4_preview.tt import prefill_bridge as pb
+
+    return {
+        "mesh_shape": MESH,
+        "mesh_device": "BHGLX",  # (models/common/device_utils.py: 32 Blackhole chips; the tests here give the shape)
+        "fabric_config": "FABRIC_2D_TORUS_XY",
+        "reliability_mode": "RELAXED_INIT",
+        "fabric_tensix_config": "DISABLED",
+        "fabric_udm_mode": "DISABLED",
+        "fabric_manager": "DEFAULT",
+        "fabric_max_packet_payload_size_bytes": pb.fabric_payload_size(),  # (12,352: the sender's ops are sized by it)
+        "l1_small_size": pb.SHARED_L1_SMALL,  # 32,768
+        "trace_region_size": TRACE_REGION,  # (with trace=True; a step's trace is far smaller)
+        "worker_l1_size": None,
+        "dispatch_core_type": "WORKER",
+        "dispatch_core_axis": "COL",
+    }
 
 
 def zero_fill(tensor):
@@ -74,21 +101,31 @@ def zero_fill(tensor):
 class DecodeModel:
     rows: int = ROWS  # rows per pass
     max_positions: int  # tokens one row can hold
+    supports_logits: bool = False  # (an instance built with keep_logits=True: step(.., want_logits=True))
+    # reset_row(row, keep=k): the row goes back to position k. By the storage's rule (a row reads only positions
+    # below its next one; the scan masks by the context length; every full layer's cut rewrites the selection table
+    # before any P2 of the step reads it) nothing has to be undone; True once tests/test_decode_model.py test_rewind
+    # has shown it on the board (PLAN.md section 58).
+    supports_rewind: bool = False
 
     def __init__(
         self, mesh_device, layers=78, max_positions=65_536, trace=False, keep_logits=False, fidelity="recommended",
-        moe_fidelity="p02", wait_limit=30_000_000, append="nearest", zero=True,
+        moe_fidelity="p02", wait_limit=30_000_000, append="nearest", zero=True, check_every=1,
     ):
         """layers: the checkpoint's first ``layers`` layers with the model's head (78: the model; fewer: the cut
         models the reference's goldens are recorded for). max_positions: rounded up to frames of 8,192.
         trace: the step's programs as ONE trace (the device must be opened with a trace region):
         the first step runs program by program (it compiles), at the second the programs are captured and the step
         is the capture's first replay, every later step is a replay.
-        keep_logits: HEAD also writes the step's logits to a DRAM tensor (read_logits; tests)."""
+        keep_logits: HEAD also writes the step's logits to a DRAM tensor (read_logits; step(want_logits=True)).
+        check_every: after every n-th step ``status()`` is read and a status that is not at rest raises out of
+        ``step`` (a bounded wait that ran out leaves one and the pass's data are then wrong); 0: never (a stuck
+        program still raises by the operation timeout)."""
         assert rope_pairing() == "interleaved", "this checkpoint's RoPE pairing is interleaved: HY4_ROPE_PAIRING=interleaved"
         assert append in ("nearest", "truncate")
         t0 = time.perf_counter()
         self.mesh, self.layers, self.traced = mesh_device, int(layers), bool(trace)
+        self.supports_logits, self.check_every, self._opened = bool(keep_logits), int(check_every), False
         self.full = [n for n in range(self.layers) if PP.is_full(n)]
         self.frames = -(-int(max_positions) // kv_frames.FRAME_TOKENS)
         assert 1 <= self.frames <= kv_frames.TABLE_FRAMES
@@ -162,17 +199,64 @@ class DecodeModel:
                 logger.info(f"HY4_MF DecodeModel: layer {n} loaded ({time.perf_counter() - t0:.0f} s), L1 tensors {st.l1_bytes()} B per core")
 
     # ------------------------------------------------------------------------------------------ the interface
-    def reset_row(self, row: int) -> None:
-        """Row ``row``'s conversation starts empty; its next position is 0. Nothing is written: positions below a
-        row's next one are the only ones it reads, and its own steps append them."""
-        assert 0 <= row < ROWS
-        self._next[row] = 0
+    def reset_row(self, row: int, keep: int = 0) -> None:
+        """keep == 0: row ``row``'s conversation starts empty; its next position is 0. 0 < keep <= the row's next
+        position: the row keeps positions [0, keep) and its next position is ``keep`` (a rewind). Nothing is written
+        either way: positions below a row's next one are the only ones it reads, and its own steps append them (a
+        step at position k overwrites the row's latent row and index key of position k in every layer before
+        anything of that step reads them)."""
+        assert 0 <= row < ROWS and 0 <= int(keep) <= self._next[row], (row, keep, self._next[row])
+        self._next[row] = int(keep)
 
-    def step(self, tokens, positions) -> list:
+    def step(self, tokens, positions, want_logits: bool = False):
         """One pass. tokens[r] None: row r is idle. An active row r runs token tokens[r] at position positions[r]
         (0 after reset_row, then one more each call), appends its latent row and index key in every layer, and gets
-        the greedy next-token id back. Returns a list of 8: ids, None for idle rows."""
-        return self._step(tokens, positions)
+        the greedy next-token id back. Returns a list of 8: ids, None for idle rows; with want_logits (an instance
+        built with keep_logits=True) the pair (that list, the pass's logits: a host fp32 tensor [8, vocab]; an idle
+        row's are of no use). A pass that failed raises: a stuck program by the operation timeout, an id outside the
+        vocabulary, a status that is not at rest (check_every)."""
+        ids = self._step(tokens, positions)
+        return (ids, self.read_logits()) if want_logits else ids
+
+    @classmethod
+    def open(cls, trace_region_size=TRACE_REGION, **kwargs) -> "DecodeModel":
+        """Open the 8x4 mesh the way the tests' fixture does (mesh_requirements) and build the model on it; the mesh
+        is then this object's to close (close()). trace defaults to True here (the mesh has its trace region)."""
+        from models.experimental.hy4_preview.tt import prefill_bridge as pb
+        from tt_py_test_utils_common.device_params import get_updated_device_params
+
+        params = get_updated_device_params(dict(pb.device_params(), trace_region_size=int(trace_region_size)))
+        fabric_config, reliability = params.pop("fabric_config"), params.pop("reliability_mode")
+        router = params.pop("fabric_router_config")
+        ttnn.set_fabric_config(
+            fabric_config, reliability, None, ttnn.FabricTensixConfig.DISABLED, ttnn.FabricUDMMode.DISABLED,
+            ttnn.FabricManagerMode.DEFAULT, router,
+        )
+        mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(*MESH), **params)
+        try:
+            model = cls(mesh, **dict({"trace": True}, **kwargs))
+        except BaseException:
+            ttnn.close_mesh_device(mesh)
+            ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+            raise
+        model._opened = True
+        return model
+
+    def close(self) -> None:
+        """Release the trace; take the host-write registry off ttnn; close the mesh if open() opened it. Plain calls
+        in the calling thread: call it from the thread that built the model, once, after the last pass."""
+        from models.experimental.hy4_preview.fused.model import hostwrites
+
+        try:
+            self.release_trace()
+        finally:
+            hostwrites.uninstall()
+            if self._opened:
+                self._opened = False
+                for submesh in self.mesh.get_submeshes():
+                    ttnn.close_mesh_device(submesh)
+                ttnn.close_mesh_device(self.mesh)
+                ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
 
     # ------------------------------------------------------------------------------------------ the pass
     def _inputs(self, tokens, positions):
@@ -236,6 +320,13 @@ class DecodeModel:
         else:
             ttnn.synchronize_device(self.mesh)
             out = EF.read_ids(self.ids_out, chip=self.root)
+            bad = [r for r in range(ROWS) if active[r] and not 0 <= out[r] < self.vocab]
+            if bad:
+                raise RuntimeError(f"DecodeModel: step {self.steps}: rows {bad} got ids outside the vocabulary: {[out[r] for r in bad]}")
+            if self.check_every and after is None and self.steps % self.check_every == 0:
+                status = self.status()
+                if status:
+                    raise RuntimeError(f"DecodeModel: step {self.steps} left a status (a wait ran out; the pass's data are not valid): {str(status)[:600]}")
         for r in range(ROWS):
             if active[r]:
                 self._next[r] += 1

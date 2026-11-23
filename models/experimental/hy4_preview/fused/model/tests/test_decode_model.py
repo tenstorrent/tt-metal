@@ -28,6 +28,17 @@ test_rows     8 rows with different prompts, staggered starts, a row that is res
               row in the same passes; then every row ALONE (the others idle) after a reset: tokens and logits of
               each row against its run among the others, bit for bit; the golden's row against the golden.
 
+test_rewind   reset_row(row, keep=k): a row fed A[0 .. n) is taken back to position k and continued with other
+              tokens B; then, after a full reset, the same row is fed A[0 .. k) + B afresh. The continuation's tokens
+              and logits must be equal bit for bit, and the first step after the rewind, launched program by
+              program, must select exactly positions 0 .. k on every full layer (nothing above k is visible: not
+              the index keys in the scan, not a selection table the step before left, not the latent rows). A
+              second row runs another conversation through both phases; a third is rewound to its own next
+              position (nothing changes) and to 0.
+test_open     DecodeModel.open(...) / close() without the test's mesh fixture, as a server starts it: the serving
+              side's warm-up (two passes of all 8 rows on token 0 at positions 0 and 1, the second with
+              want_logits, then a reset of every row), a short conversation, close.
+
 Lines start with HY4_MF.
 """
 
@@ -39,7 +50,7 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.experimental.hy4_preview.fused.model.decode_model import DecodeModel
+from models.experimental.hy4_preview.fused.model.decode_model import DecodeModel, mesh_requirements
 from models.experimental.hy4_preview.fused.model.program import is_mock
 from models.experimental.hy4_preview.fused.projections import prepare as PP
 from models.experimental.hy4_preview.reference import hf_harness
@@ -73,8 +84,11 @@ def golden_of(prompt=PROMPT):
     return g
 
 
+CHECK_EVERY = int(os.environ.get("HY4_DM_CHECK_EVERY", "1"))  # DecodeModel(check_every=): status() after every n-th step
+
+
 def build(mesh_device, trace=TRACE):
-    return DecodeModel(mesh_device, layers=LAYERS, max_positions=MAX_POSITIONS, trace=trace, keep_logits=True)
+    return DecodeModel(mesh_device, layers=LAYERS, max_positions=MAX_POSITIONS, trace=trace, keep_logits=True, check_every=CHECK_EVERY)
 
 
 def label_of(what):
@@ -491,3 +505,131 @@ def test_rows(mesh_device):
         )
     logger.info(f"HY4_MF {label} ROWS (row: passes, same token, logits bit-equal, lowest pcc, largest difference, first differing pass) {result}; {time.perf_counter() - t0:.0f} s")
     assert all(v[1] == v[0] and v[2] == v[0] for v in result.values()), "a row's result depends on the other rows of its passes"
+
+
+@galaxy
+def test_rewind(mesh_device):
+    g = golden_of()
+    others = [hf_harness.find_decode_golden(LAYERS, p) for p in (1000, 1022)]
+    if any(o is None for o in others):
+        pytest.skip("the other prompts' goldens (their token ids are the other rows' prompts) are not there")
+    label = label_of("decode model, a row rewound with reset_row(keep=)")
+    ids = [int(v) for v in g["input_ids"]]
+    A, B, K = ids[:40], [int(v) for v in others[0]["input_ids"][100:124]], 17
+    C = [int(v) for v in others[1]["input_ids"][:80]]  # row 0's conversation, running through every pass
+    model = build(mesh_device)
+    for r in range(8):
+        model.reset_row(r)
+    if is_mock():
+        model.step(*idle_mix({0: C[0], 2: A[0], 6: A[0]}, {0: 0, 2: 0, 6: 0}))
+        model.reset_row(2, keep=1)
+        logger.info(f"HY4_MF {label}: compiled on the mock")
+        return
+    passes = [0]
+
+    def feed(tokens, positions, probe=False):
+        """One pass: row 0 always runs the next token of C."""
+        tokens, positions = dict(tokens), dict(positions)
+        tokens[0], positions[0] = C[passes[0] % len(C)], passes[0] % len(C)
+        if passes[0] % len(C) == 0:
+            model.reset_row(0)
+        passes[0] += 1
+        tk, ps = idle_mix(tokens, positions)
+        if probe:
+            got = model.step_probed(tk, ps, after=Probe(model, f"{label} pass {passes[0]}", ps, [v is not None for v in tk]))
+        else:
+            got = model.step(tk, ps)
+        return got, model.read_logits()
+
+    # phase 1: row 2 runs A, is rewound to K and continues with B; row 6 runs A and is rewound to its own next
+    # position (nothing changes) in the middle
+    first = {}
+    for p, token in enumerate(A):
+        if p == 20:
+            model.reset_row(6, keep=20)
+        got, logits = feed({2: token, 6: token}, {2: p, 6: p}, probe=p < 1)
+        first[("A", p)] = (got[2], logits[2].clone(), got[6], logits[6].clone())
+    same_6 = sum(bool(torch.equal(v[1], v[3])) for v in first.values())
+    model.reset_row(2, keep=K)
+    assert model.next_position(2) == K
+    for i, token in enumerate(B):
+        got, logits = feed({2: token}, {2: K + i}, probe=i < 2)  # (the first two steps after the rewind: every selection read)
+        first[("B", i)] = (got[2], logits[2].clone())
+    # phase 2: the same row afresh: A[0 .. K) + B
+    model.reset_row(2)
+    second = {}
+    for p, token in enumerate(A[:K] + B):
+        got, logits = feed({2: token}, {2: p})
+        second[p] = (got[2], logits[2].clone())
+    status = model.status()
+    assert not status, status
+    prefix = [bool(torch.equal(first[("A", p)][1], second[p][1])) for p in range(K)]
+    cont = [(first[("B", i)][0] == second[K + i][0], bool(torch.equal(first[("B", i)][1], second[K + i][1]))) for i in range(len(B))]
+    diff = max(float((first[("B", i)][1] - second[K + i][1]).abs().max()) for i in range(len(B)))
+    # how far the continuation is from what the row gave at the same positions BEFORE the rewind (other tokens: it must differ)
+    before = sum(bool(torch.equal(first[("A", K + i)][1], first[("B", i)][1])) for i in range(min(len(B), len(A) - K)))
+    logger.info(
+        f"HY4_MF {label}: row 2 fed {len(A)} tokens, rewound to position {K}, continued with {len(B)} other tokens; afresh the same row fed "
+        f"the first {K} and those {len(B)}: the prefix's logits equal in every bit on {sum(prefix)} of {K} positions; the continuation: "
+        f"the same token on {sum(c[0] for c in cont)} of {len(B)}, logits equal in every bit on {sum(c[1] for c in cont)} (largest "
+        f"difference {diff:.4f}); positions at which the continuation's logits equal the ones the row had there before the rewind "
+        f"(other tokens: none expected) {before}; row 6 rewound to its own next position in the middle: its logits equal row 2's "
+        f"on {same_6} of {len(A)} positions (the same conversation on another row: reported, not asserted); row 0 another "
+        f"conversation in all {passes[0]} passes; status at rest"
+    )
+    check_runs(model, passes[0], label)
+    assert all(prefix) and all(c[0] and c[1] for c in cont), "after reset_row(keep=) the row's continuation is not what a fresh feed gives"
+    assert before == 0
+
+
+def test_open():
+    """DecodeModel.open / close as a server uses them (no mesh fixture of the test). Mock: the mesh is opened and the
+    model built and compiled on it, then closed."""
+    g = golden_of()
+    N, steps, ids = g["meta"]["prompt_len"], g["meta"]["steps"], [int(v) for v in g["input_ids"]]
+    label = label_of("decode model, open() / close()")
+    t0 = time.perf_counter()
+    model = DecodeModel.open(layers=LAYERS, keep_logits=True, max_positions=16_384, check_every=CHECK_EVERY)
+    try:
+        assert model.supports_logits and model.traced and model.max_positions == 16_384 and model.rows == 8
+        t1 = time.perf_counter()
+        # the serving side's warm-up: two passes of all 8 rows on token 0, the second with the logits, then a reset
+        model.step([0] * 8, [0] * 8)
+        out, logits = model.step([0] * 8, [1] * 8, want_logits=True)
+        assert len(out) == 8 and tuple(logits.shape) == (8, model.vocab)
+        for r in range(8):
+            model.reset_row(r)
+        t2 = time.perf_counter()
+        if is_mock():
+            logger.info(f"HY4_MF {label}: opened, built and compiled on the mock; mesh requirements {mesh_requirements()}")
+            return
+        assert model.trace_id is not None, "the warm-up's second pass captures the trace"
+        view = ttnn.get_memory_view(model.mesh, ttnn.BufferType.TRACE)
+        # a conversation on row 3 beside idle rows: the golden's prompt and steps
+        hits, low, times = 0, 1.0, []
+        for s in range(N - 1 + steps):
+            t3 = time.perf_counter()
+            out, logits = model.step(*idle_mix({3: ids[s]}, {3: s}), want_logits=True)
+            times.append(time.perf_counter() - t3)
+            j = s - (N - 1)
+            if j >= 0:
+                hits += int(out[3] == int(g["cached_logits_argmax"][j]))
+                low = min(low, pcc(g["logits"][j].float(), logits[3]))
+        t4 = time.perf_counter()
+        for _ in range(8):
+            model.step(*idle_mix({3: ids[0]}, {3: model.next_position(3)}))
+        plain = (time.perf_counter() - t4) / 8
+        t5 = time.perf_counter()
+        status = model.status()
+        status_s = time.perf_counter() - t5
+        logger.info(
+            f"HY4_MF {label}: open + build {t1 - t0:.0f} s; the warm-up (pass 1 compiles every program, pass 2 captures the trace and is "
+            f"its first replay; reset of every row) {t2 - t1:.1f} s; trace buffer {view.total_bytes_allocated_per_bank} B a bank of the "
+            f"region; then row 3 alone from position 0 on the golden's tokens: {hits} of {steps} golden tokens, logits pcc min {low:.6f}; "
+            f"a pass with want_logits {1e3 * sum(times) / len(times):.0f} ms on the host, without {1e3 * plain:.0f} ms (check_every "
+            f"{model.check_every}: one status() read costs {1e3 * status_s:.0f} ms); status {status or 'at rest'}"
+        )
+        assert not status, status
+    finally:
+        model.close()
+    logger.info(f"HY4_MF {label}: closed")
