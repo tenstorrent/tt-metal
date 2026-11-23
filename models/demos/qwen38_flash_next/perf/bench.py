@@ -683,6 +683,12 @@ def main(argv=None):
                 f"{sum(decode['trace_bytes'].values()) / 2**20:.1f} MiB of traces)",
                 flush=True,
             )
+        if not a.count_ops:
+            # The timed and profiled runs start with the n-gram table in the page cache (bounded wait; the traced
+            # startup above waited already), so that a cold first lookup does not land in the measured steps.
+            model.wait_for_ngram_preload()
+            out.results.update(ngram_preload=model.ngram_preload_report())
+            out.flush()
         if a.count_ops:
             run_count_ops(a, generator, tokenizer, out, rows, model.n_layers)
         elif a.profile:

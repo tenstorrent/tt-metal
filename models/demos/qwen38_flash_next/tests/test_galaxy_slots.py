@@ -97,8 +97,9 @@ def _check(actual, expected, what):
     assert p >= PCC, f"{what}: PCC {p:.6f} < {PCC}"
 
 
-def _model(mesh_device, prefill_chunk=PREFILL_CHUNK, max_seq_len=MAX_SEQ_LEN):
-    """The bounded random-weight stack, one user per chip, and its HF reference -> (model, hf_model, cfg)."""
+def _model(mesh_device, prefill_chunk=PREFILL_CHUNK, max_seq_len=MAX_SEQ_LEN, multicore_router=None):
+    """The bounded random-weight stack, one user per chip, and its HF reference -> (model, hf_model, cfg).
+    multicore_router: the MoE router of every layer (None: the run configuration's)."""
     os.environ.setdefault("HF_MODEL", "Qwen/Qwen3.8-Flash-Next")
     args = Qwen38FlashNextModelArgs(mesh_device, max_batch_size=1, max_seq_len=max_seq_len)
     args.moe_num_experts = N_EXPERTS
@@ -113,6 +114,7 @@ def _model(mesh_device, prefill_chunk=PREFILL_CHUNK, max_seq_len=MAX_SEQ_LEN):
         indexer_cfg=replace(IndexerConfig.from_args(args), budget=BUDGET),
         prefill_chunk=prefill_chunk,
         slot_users=True,
+        multicore_router=multicore_router,
     )
     return model, hf_model, cfg
 

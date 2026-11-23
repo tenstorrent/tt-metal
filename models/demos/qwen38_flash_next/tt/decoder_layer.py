@@ -432,14 +432,17 @@ class Qwen38FlashNextDecoderLayer:
 
     def decode_ngram_values(self, ids, active):
         """The n-gram embeddings of one decode token per user as host values -> bf16 [rows, users, E] (user u's in
-        column u); only the active users' n-gram contexts advance."""
-        embs = []
+        column u); only the active users' n-gram contexts advance. One lookup for every user of the mesh (the table
+        gather costs per call, not per row): users stacked column by column, as their contexts are kept."""
+        ids = torch.as_tensor(ids, dtype=torch.long)
+        rows, cols = ids.shape
+        tokens = ids.T.reshape(cols * rows, 1)  # column c's users at [c * rows, (c + 1) * rows)
+        contexts = torch.cat([state.token_context for state in self.ple_states], dim=0)
+        emb, context = self.ngram.forward_host(tokens, previous_context=contexts)  # [cols * rows, 1, E]
         for c, state in enumerate(self.ple_states):
-            emb, context = self.ngram.forward_host(ids[:, c : c + 1], previous_context=state.token_context)
             step = torch.as_tensor(active[:, c], dtype=torch.bool)
-            state.token_context[step] = context[step].to(torch.long)
-            embs.append(emb)  # [rows, 1, E]
-        return torch.cat(embs, dim=1).to(torch.bfloat16)
+            state.token_context[step] = context[c * rows : (c + 1) * rows][step].to(torch.long)
+        return emb.reshape(cols, rows, emb.shape[-1]).transpose(0, 1).contiguous().to(torch.bfloat16)
 
     def decode_ngram_host(self, ids, active):
         """decode_ngram as a host tensor (mesh-mapped, TILE)."""

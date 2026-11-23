@@ -249,11 +249,18 @@ class Qwen38FlashNextModel:
 
         text_cfg = args.hf_config.get_text_config() if text_config is None else text_config
         self.layers = []
+        # The n-gram table read into the page cache in the background (weight_mapping.NgramPreload; decode reads ~500
+        # random rows a step), None when the switch is off or the table is in memory already. Started is not ready:
+        # wait_for_ngram_preload waits for the reads to finish.
+        self.ngram_preload = None
         for i in layers:
             ngram = None
             if i in args.ple_layer_ids:
                 ngram_cfg = NGramConfig.from_args(text_cfg, ple_layer_index=args.ple_layer_ids.index(i))
                 ngram = Qwen38NGramEmbedding(mesh, ngram_cfg, checkpoint)
+                # Every PLE layer looks up the same checkpoint table (checkpoint.ngram_table()): read it in once.
+                if getattr(args, "ngram_preload", False) and self.ngram_preload is None:
+                    self.ngram_preload = ngram.preload()
             self.layers.append(
                 Qwen38FlashNextDecoderLayer(
                     mesh,
@@ -1769,6 +1776,43 @@ class Qwen38FlashNextModel:
                 layer.save_snapshot(c, none, 0)
                 layer.restore_snapshot(c, none, 0)
         self._mark_warm({(k, c) for c in range(self.cols) for k in ("snapshot_save", "snapshot_restore")})
+
+    def wait_for_ngram_preload(self, timeout_s=None):
+        """Before decode is served or timed: wait up to timeout_s seconds (default args.ngram_preload_wait_s, the
+        QWEN38_NGRAM_PRELOAD_WAIT_S setting; 0: do not wait) for the n-gram table preload to finish, and log how long
+        it waited and what the preload read. -> 'ready', 'loading' (the timeout passed first), 'failed', or 'off'
+        without a preload. Decode works in every state; while loading, rows not read yet come from the disk."""
+        preload = getattr(self, "ngram_preload", None)
+        if preload is None:
+            return "off"
+        if timeout_s is None:
+            timeout_s = getattr(self.args, "ngram_preload_wait_s", 0)
+        t0 = time.perf_counter()
+        preload.wait(timeout_s)
+        waited = time.perf_counter() - t0
+        state = preload.state()
+        if state == "ready":
+            logger.info(f"n-gram table preload ready, waited {waited:.1f} s for it: {preload.describe()}")
+        elif state == "loading":
+            logger.warning(
+                f"n-gram table preload still loading after waiting {waited:.1f} s (limit {timeout_s} s): "
+                f"{preload.describe()}; the first decode steps may read n-gram rows from disk"
+            )
+        else:
+            logger.warning(f"n-gram table preload failed: {preload.describe()}; decode reads n-gram rows from disk")
+        return state
+
+    def ngram_preload_report(self):
+        """The n-gram table preload for a result file: {state, bytes_read, total_bytes, seconds}, None without one."""
+        preload = getattr(self, "ngram_preload", None)
+        if preload is None:
+            return None
+        return {
+            "state": preload.state(),
+            "bytes_read": preload.bytes_read,
+            "total_bytes": preload.total_bytes,
+            "seconds": preload.seconds,
+        }
 
     def ensure_warm(self, shapes):
         """Before running ops of these program variants (prefill_slots: _prefill_programs; decode: {("decode",
