@@ -182,6 +182,28 @@ class Qwen38FlashNextModelArgs(Qwen36ModelArgs):
         self.act_dtype = ttnn.bfloat16
         if self.num_devices > 1:
             self._init_tp_config(mesh_device)
+            if self.run_config.gdn_dram_readers:
+                self._init_gdn_dram_sharded(self.run_config.gdn_dram_readers)
+
+    def _init_gdn_dram_sharded(self, readers):
+        """The GDN in / out projections as DRAM-sharded decode matmuls with `readers` readers per DRAM bank
+        (QWEN38_GDN_DRAM_READERS). Qwen36ModelArgs turns the DRAM-sharded weights off on the Galaxy (2D mesh);
+        this turns them back on for the GDN only. Each bank's shard is a whole number of tiles per reader."""
+        from models.demos.blackhole.qwen36.tt import tp_common as tpc
+
+        def width(n):
+            tiles_per_bank = -(-(-(-n // tpc.TILE_SIZE)) // tpc.DRAM_CORES)
+            return -(-tiles_per_bank // readers) * readers * tpc.DRAM_CORES * tpc.TILE_SIZE
+
+        qkvzab_n, out_n = width(self.gdn_qkvzab_dim_tp), width(self.dim)
+        # gdn_qkvz_weight_memcfg only gates the fused [qkv|z|a|b] path (gdn/tp.py); the weight takes the qkvzab one.
+        self.gdn_qkvzab_weight_memcfg = tpc.create_dram_sharded_mem_config(self.dim, qkvzab_n)
+        self.gdn_qkvz_weight_memcfg = self.gdn_qkvzab_weight_memcfg
+        self.gdn_out_weight_memcfg = tpc.create_dram_sharded_mem_config(self.gdn_value_dim_tp, out_n)
+        self.gdn_qkvzab_progcfg = tpc.create_dram_sharded_matmul_program_config(1, self.dim, qkvzab_n)
+        self.gdn_out_progcfg = tpc.create_dram_sharded_matmul_program_config(1, self.gdn_value_dim_tp, out_n)
+        for progcfg in (self.gdn_qkvzab_progcfg, self.gdn_out_progcfg):
+            progcfg.num_workers_per_dram_bank = readers
 
     def checkpoint(self):
         """The safetensors checkpoint, for streaming weights layer by layer (Qwen4ExpCheckpoint)."""

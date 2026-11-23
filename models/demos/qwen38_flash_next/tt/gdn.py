@@ -108,6 +108,17 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         self._keep = None
         self._wide_conv1d_wprep = {}
         self.wide_prefill_max_tokens = int(os.environ.get("QWEN38_GDN_WIDE_PREFILL_MAX_TOKENS", "256"))
+        # DRAM-sharded in / out projections (QWEN38_GDN_DRAM_READERS): qwen36 then also fuses the prefill all-gather into
+        # the qkvzab matmul, which takes a K-sharded input; the Flash-Next decoder layer gives the GDN the replicated one.
+        self._fuse_agmm = False
+
+    def _project_qkvzab(self, x, S, out_mc=None):
+        """qwen36's projection, with a prefill's q / k / v / z / a / b in DRAM as on the interleaved weights: with the
+        DRAM-sharded fused weight qwen36 would place them in L1 (out_mc), where a long chunk's z clashes with the scan
+        kernel's buffers."""
+        if self._fuse_ab and S > tpc.TILE_SIZE:
+            out_mc = None
+        return super()._project_qkvzab(x, S, out_mc=out_mc)
 
     def _conv1d_prefill_optimized(self, qkv, T, conv_state):
         """Depthwise causal conv1d + SiLU via ttnn.conv1d. Returns (out [1,T,C], new_state [1,K-1,C]) DRAM TILE.

@@ -195,7 +195,11 @@ class Qwen38FlashNextDecoderLayer:
 
         tp_cache = None if cache_dir is None else cache_dir / "tp"
         if self.is_linear:
-            tw = load_gdn_weights_tp(mesh, _sub(sd, "linear_attn"), args, cache_dir=tp_cache)
+            # The DRAM-sharded GDN weights keep their layout in the cache files, and their shard width depends on the
+            # readers per bank (QWEN38_GDN_DRAM_READERS): one cache directory per reader count.
+            readers = getattr(args, "gdn_dram_readers", None)
+            gdn_cache = tp_cache if tp_cache is None or not readers else cache_dir / f"tp_dram_r{readers}"
+            tw = load_gdn_weights_tp(mesh, _sub(sd, "linear_attn"), args, cache_dir=gdn_cache)
             decode_fused = getattr(args, "gdn_decode_fused", True) if gdn_decode_fused is None else gdn_decode_fused
             self.attention = Qwen38GatedDeltaNet(
                 mesh,
