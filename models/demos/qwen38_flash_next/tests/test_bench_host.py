@@ -311,14 +311,12 @@ def test_osl_must_leave_room_for_a_prefill(expect_error):
 
 
 def test_trace_modes(expect_error):
-    """The matrix runs both decode modes by default; a profile runs one (eager unless --trace on)."""
-    assert bench.parse_args([]).trace == ["off", "on"]
-    assert bench.parse_args(["--profile"]).trace == ["off"]
-    assert bench.parse_args(["--profile", "--trace", "on"]).trace == ["on"]
+    """Traced decode by default (as the server runs it), the profile too; --trace off for an eager decode."""
+    assert bench.parse_args([]).trace == ["on"]
+    assert bench.parse_args(["--profile"]).trace == ["on"]
+    assert bench.parse_args(["--trace", "off"]).trace == ["off"]
     with expect_error(SystemExit, "2"):
-        bench.parse_args(["--profile", "--trace", "off,on"])
-    with expect_error(SystemExit, "2"):
-        bench.parse_args(["--trace", "maybe"])
+        bench.parse_args(["--trace", "off,on"])
 
 
 def test_profile_without_device_cycles():
@@ -346,3 +344,26 @@ def test_guard_fills_the_batch_not_the_mesh():
     small = _golden_case(users=2)
     batch3 = golden.Guard(small, batch=3, min_pcc=0.99)
     assert batch3.input_ids().shape == (3, 128) and torch.equal(batch3.input_ids()[2], small["input_ids"][1])
+
+
+def test_l1_peak_keeps_the_worst_sample(monkeypatch):
+    class View:
+        def __init__(self, allocated, free):
+            self.total_bytes_per_bank = 1 << 20
+            self.total_bytes_allocated_per_bank = allocated
+            self.largest_contiguous_bytes_free_per_bank = free
+
+    views = iter([View(100, 900), View(300, 700), View(200, 600)])
+    monkeypatch.setattr(instrument.ttnn, "get_memory_view", lambda mesh, buffer_type: next(views))
+    peak = instrument.L1Peak(mesh=None)
+    with instrument.region("moe"):
+        for op in ("ttnn.matmul", "ttnn.all_to_all_combine_untilize", "ttnn.all_to_all_combine"):
+            peak._sample(op)
+    s = peak.summary()
+    assert s["peak_allocated_per_bank_bytes"] == 300 and s["peak_at"] == [
+        None,
+        "moe",
+        "ttnn.all_to_all_combine_untilize",
+    ]
+    assert s["min_largest_free_per_bank_bytes"] == 600 and s["min_free_at"][2] == "ttnn.all_to_all_combine"
+    assert s["op_calls"] == 3 and "peak 0 of 1024 KiB" in peak.line()

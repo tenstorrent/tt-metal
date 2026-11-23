@@ -71,9 +71,9 @@ def parse_args(argv=None):
     p.add_argument("--batch", default="8,32", help="users per run, comma-separated (supported: 1..32, one per chip)")
     p.add_argument(
         "--trace",
-        default=None,
-        help="trace modes, comma-separated (off: eager decode, on: traced); default off,on, and off with --profile "
-        "(which profiles one mode)",
+        choices=("on", "off"),
+        default="on",
+        help="decode mode: on (default) traced, as the server runs it; off eager",
     )
     p.add_argument(
         "--token-select",
@@ -116,6 +116,12 @@ def parse_args(argv=None):
         "`python -m tracy -p`); shows what fills the host time between ops, at the cost of a longer host wall time",
     )
     p.add_argument("--count-ops", action="store_true", help="count TT-NN ops per prefill / decode step only")
+    p.add_argument(
+        "--l1-peak",
+        action="store_true",
+        help="record the peak L1 buffer use per bank in the startup (decode trace captures) and in each\n"
+        "configuration's warm-up (instrument.L1Peak; slower host)",
+    )
     p.add_argument("--random-weights", action="store_true", help="seeded random weights (op counts, simulator)")
     p.add_argument("--random-experts", type=int, default=512, help="routed experts with --random-weights")
     p.add_argument("--out", type=Path, help="output directory (default: generated/qwen38_bench/<time>_<label>)")
@@ -125,11 +131,7 @@ def parse_args(argv=None):
     a = p.parse_args(argv)
     a.isl = [int(x) for x in a.isl.split(",")]
     a.batch = [int(x) for x in a.batch.split(",")]
-    a.trace = [x.strip() for x in (a.trace or ("off" if a.profile else "off,on")).split(",")]
-    if not set(a.trace) <= {"off", "on"}:
-        p.error(f"--trace: off and/or on, not {a.trace}")
-    if a.profile and len(a.trace) != 1:
-        p.error("--profile profiles one decode mode: give --trace off or --trace on")
+    a.trace = [a.trace]
     a.golden_logit_steps = [int(x) for x in a.golden_logit_steps.split(",")]
     if a.golden and a.record_golden:
         p.error("--golden teacher-forces the run, --record-golden records a free-running one: give one of them")
@@ -410,8 +412,12 @@ def run_matrix(a, mesh, generator, tokenizer, out, rows, n_layers):
                 else:
                     tokens = with_users(base_tokens, users)
                 events = [trace_events(generator)]
-                for _ in range(a.warmup):
-                    runner.iteration(tokens, users)
+                with instrument.L1Peak(mesh) if a.l1_peak else contextlib.nullcontext() as l1:
+                    for _ in range(a.warmup):
+                        runner.iteration(tokens, users)
+                if l1:
+                    config["l1_peak_warmup"] = l1.summary()
+                    print(f"  warm-up {l1.line()}", flush=True)
                 events.append(trace_events(generator))
                 runs, accuracy, timed_steps = [], [], 0
                 for rep in range(a.reps):
@@ -663,8 +669,12 @@ def main(argv=None):
         if "on" in a.trace and not (a.count_ops or a.profile):
             # The serving startup of a traced decode: every prefill variant up to --max-seq-len, then the trace of
             # every QSA width; afterwards nothing compiles or captures (trace events stay 0 in warm-up and reps).
-            report = generator.warm_up()
+            with instrument.L1Peak(mesh) if a.l1_peak else contextlib.nullcontext() as l1:
+                report = generator.warm_up()
             out.results.update(startup=report, memory_after_startup=memory(mesh))
+            if l1:
+                out.results.update(l1_peak_startup=l1.summary())
+                print(f"startup {l1.line()}", flush=True)
             out.flush()
             decode = report["decode"]
             print(

@@ -20,7 +20,11 @@ void kernel_main() {
     constexpr uint32_t metadata_page_size = get_compile_time_arg_val(14);
 
     constexpr uint32_t num_devices = get_compile_time_arg_val(15);
+    constexpr uint32_t selected_experts_k = get_compile_time_arg_val(18);
     constexpr uint32_t tokens_per_device = get_compile_time_arg_val(20);
+    // When the tokens select fewer (token, k) pairs than the mapping has rows (decode), read only the selected rows
+    // instead of the whole expert -> device table.
+    constexpr bool read_selected_mapping_rows = tokens_per_device * selected_experts_k < mapping_pages;
 
     constexpr uint32_t src_mesh_id = get_compile_time_arg_val(23);
     constexpr uint32_t src_chip_id = get_compile_time_arg_val(24);
@@ -28,6 +32,7 @@ void kernel_main() {
     constexpr uint32_t mesh_rows = get_compile_time_arg_val(25);
     constexpr uint32_t mesh_cols = get_compile_time_arg_val(26);  // ew_dim
 
+    constexpr uint32_t aligned_input_page_size = get_compile_time_arg_val(27);  // the input CB's page size
     constexpr uint32_t aligned_indices_page_size = get_compile_time_arg_val(28);
     constexpr uint32_t aligned_mapping_page_size = get_compile_time_arg_val(29);
     constexpr uint32_t aligned_metadata_page_size = get_compile_time_arg_val(31);
@@ -69,31 +74,95 @@ void kernel_main() {
     const auto mapping_addr_gen = TensorAccessor(mapping_args, mapping_tensor_address);
     const auto metadata_addr_gen = TensorAccessor(metadata_args, metadata_tensor_address);
 
-    // read the expert mapping table
-    cb_reserve_back(mapping_tensor_cb_id, mapping_pages);
-    uint32_t base_indices_addr = get_write_ptr(mapping_tensor_cb_id);
-    for (uint32_t i = 0; i < mapping_pages; i++) {
-        uint32_t l1_write_addr = get_write_ptr(mapping_tensor_cb_id) + i * aligned_mapping_page_size;
-        noc_async_read_page(i, mapping_addr_gen, l1_write_addr);
-    }
-    noc_async_read_barrier();
-    cb_push_back(mapping_tensor_cb_id, mapping_pages);
-
     ASSERT(indices_pages == input_pages);
-    // read the input tokens and the selected experts for each token
-    for (uint32_t i = token_start_idx; i < token_end_idx; i++) {
-        cb_reserve_back(indices_tensor_cb_id, 1);
-        cb_reserve_back(input_tensor_cb_id, 1);
-
-        uint32_t l1_write_addr = get_write_ptr(indices_tensor_cb_id);
-        noc_async_read_page(i, indices_addr_gen, l1_write_addr);
-
-        l1_write_addr = get_write_ptr(input_tensor_cb_id);
-        noc_async_read_page(i, input_addr_gen, l1_write_addr);
-
+    if constexpr (read_selected_mapping_rows) {
+        // Few tokens (decode): the writer looks up only the mapping rows of the experts these tokens selected, so
+        // read the selected experts first and then only their rows, each at its usual place in the mapping buffer.
+        const uint32_t num_tokens = token_end_idx - token_start_idx;
+        // The indices CB holds tokens_per_core pages and a core gets at most tokens_per_core tokens (program factory),
+        // so all of them fit; the CB is empty here, so the reserve does not wait on the writer.
+        ASSERT(num_tokens <= get_local_cb_interface(indices_tensor_cb_id).fifo_num_pages);
+        cb_reserve_back(indices_tensor_cb_id, num_tokens);
+        const uint32_t indices_l1_addr = get_write_ptr(indices_tensor_cb_id);
+        for (uint32_t i = 0; i < num_tokens; i++) {
+            noc_async_read_page(token_start_idx + i, indices_addr_gen, indices_l1_addr + i * aligned_indices_page_size);
+        }
+        // When the input buffer holds every token of this core (decode: 2 per core in 2 pages), read the tokens
+        // under the same barrier as their expert ids instead of one barrier per token.
+        const bool tokens_fit = num_tokens <= get_local_cb_interface(input_tensor_cb_id).fifo_num_pages;
+        if (tokens_fit) {
+            cb_reserve_back(input_tensor_cb_id, num_tokens);
+            const uint32_t input_l1_addr = get_write_ptr(input_tensor_cb_id);
+            for (uint32_t i = 0; i < num_tokens; i++) {
+                noc_async_read_page(token_start_idx + i, input_addr_gen, input_l1_addr + i * aligned_input_page_size);
+            }
+        }
         noc_async_read_barrier();
-        cb_push_back(indices_tensor_cb_id, 1);
-        cb_push_back(input_tensor_cb_id, 1);
+        invalidate_l1_cache();
+
+        cb_reserve_back(mapping_tensor_cb_id, mapping_pages);
+        const uint32_t mapping_l1_addr = get_write_ptr(mapping_tensor_cb_id);
+        // A row selected by several tokens is read once (one bit per mapping row).
+        constexpr uint32_t row_bitmap_words = (mapping_pages + 31) / 32;
+        uint32_t rows_read[row_bitmap_words];
+        for (uint32_t w = 0; w < row_bitmap_words; w++) {
+            rows_read[w] = 0;
+        }
+        for (uint32_t i = 0; i < num_tokens; i++) {
+            auto token_indices =
+                reinterpret_cast<volatile tt_l1_ptr uint16_t*>(indices_l1_addr + i * aligned_indices_page_size);
+            for (uint32_t k = 0; k < selected_experts_k; k++) {
+                const uint32_t expert = token_indices[k];
+                if (expert >= mapping_pages) {  // the writer reads no row for an out-of-range id either
+                    continue;
+                }
+                const uint32_t bit = 1u << (expert % 32);
+                if (rows_read[expert / 32] & bit) {
+                    continue;
+                }
+                rows_read[expert / 32] |= bit;
+                noc_async_read_page(expert, mapping_addr_gen, mapping_l1_addr + expert * aligned_mapping_page_size);
+            }
+        }
+        noc_async_read_barrier();
+        cb_push_back(mapping_tensor_cb_id, mapping_pages);
+        cb_push_back(indices_tensor_cb_id, num_tokens);
+
+        if (tokens_fit) {
+            cb_push_back(input_tensor_cb_id, num_tokens);
+        } else {
+            for (uint32_t i = token_start_idx; i < token_end_idx; i++) {
+                cb_reserve_back(input_tensor_cb_id, 1);
+                noc_async_read_page(i, input_addr_gen, get_write_ptr(input_tensor_cb_id));
+                noc_async_read_barrier();
+                cb_push_back(input_tensor_cb_id, 1);
+            }
+        }
+    } else {
+        // read the expert mapping table
+        cb_reserve_back(mapping_tensor_cb_id, mapping_pages);
+        for (uint32_t i = 0; i < mapping_pages; i++) {
+            uint32_t l1_write_addr = get_write_ptr(mapping_tensor_cb_id) + i * aligned_mapping_page_size;
+            noc_async_read_page(i, mapping_addr_gen, l1_write_addr);
+        }
+        noc_async_read_barrier();
+        cb_push_back(mapping_tensor_cb_id, mapping_pages);
+
+        // read the input tokens and the selected experts for each token
+        for (uint32_t i = token_start_idx; i < token_end_idx; i++) {
+            cb_reserve_back(indices_tensor_cb_id, 1);
+            cb_reserve_back(input_tensor_cb_id, 1);
+
+            uint32_t l1_write_addr = get_write_ptr(indices_tensor_cb_id);
+            noc_async_read_page(i, indices_addr_gen, l1_write_addr);
+
+            l1_write_addr = get_write_ptr(input_tensor_cb_id);
+            noc_async_read_page(i, input_addr_gen, l1_write_addr);
+
+            noc_async_read_barrier();
+            cb_push_back(indices_tensor_cb_id, 1);
+            cb_push_back(input_tensor_cb_id, 1);
+        }
     }
 
     // wait for all other devices to finish dispatching their input tokens and metadata

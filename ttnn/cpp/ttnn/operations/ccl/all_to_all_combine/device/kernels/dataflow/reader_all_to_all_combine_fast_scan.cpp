@@ -28,8 +28,21 @@ inline uint32_t get_data_page_idx(const uint32_t e, const uint32_t token) {
     }
 }
 
+// Where page i of a batch lands in the mapping scratch. Banked: a DRAM-interleaved page q sits in bank
+// q % NUM_DRAM_BANKS right after page q - NUM_DRAM_BANKS, so the batch's pages of one bank are one contiguous range,
+// read with one NOC read and kept together (MaxPagesPerBank pages per bank). Otherwise page i is at slot i.
+template <bool Banked, uint32_t AlignedPageSizeBytes, uint32_t MaxPagesPerBank>
+constexpr uint32_t mapping_page_l1_offset(const uint32_t i) {
+    if constexpr (Banked) {
+        return ((i % NUM_DRAM_BANKS) * MaxPagesPerBank + i / NUM_DRAM_BANKS) * AlignedPageSizeBytes;
+    } else {
+        return i * AlignedPageSizeBytes;
+    }
+}
+
 // Fill lut[expert] with the expert's slot among this device's experts (in ascending expert order, the order of the
-// input tensor's expert dim), or NOT_LOCAL. The mapping is read PagesPerBatch pages per NOC barrier.
+// input tensor's expert dim), or NOT_LOCAL. The mapping is read PagesPerBatch pages per NOC barrier: page by page, or,
+// for an interleaved DRAM mapping, one read per DRAM bank (NUM_DRAM_BANKS reads instead of PagesPerBatch).
 template <
     uint32_t DeviceIdx,
     uint32_t NumMappingPages,
@@ -37,27 +50,43 @@ template <
     uint32_t AlignedMappingPageSizeBytes,
     uint32_t PagesPerBatch,
     uint32_t NumLocalExperts,
+    bool Banked,
     typename AddrGen>
 void build_local_expert_table(
     const Noc& noc, const AddrGen& mapping_addrgen, CircularBuffer& mapping_cb, volatile tt_l1_ptr uint8_t* lut) {
+    // Banked needs the whole batch to fit the scratch in its per-bank layout (PagesPerBatch pages).
+    static_assert(!Banked || PagesPerBatch % NUM_DRAM_BANKS == 0, "banked mapping reads need whole bank rounds");
+    constexpr uint32_t max_pages_per_bank = PagesPerBatch / NUM_DRAM_BANKS;
     const uint32_t mapping_l1_addr = mapping_cb.get_write_ptr();
     uint32_t num_local = 0;
     for (uint32_t first = 0; first < NumMappingPages; first += PagesPerBatch) {
         const uint32_t count = std::min(PagesPerBatch, NumMappingPages - first);
-        for (uint32_t i = 0; i < count; ++i) {
-            noc.async_read(
-                mapping_addrgen,
-                mapping_cb,
-                MappingPageSizeBytes,
-                {.page_id = first + i, .offset_bytes = 0},
-                {.offset_bytes = i * AlignedMappingPageSizeBytes});
+        if constexpr (Banked) {
+            for (uint32_t r = 0; r < NUM_DRAM_BANKS && r < count; ++r) {
+                const uint32_t pages_in_bank = (count - 1 - r) / NUM_DRAM_BANKS + 1;
+                noc_async_read(
+                    mapping_addrgen.get_noc_addr(first + r),
+                    mapping_l1_addr +
+                        mapping_page_l1_offset<Banked, AlignedMappingPageSizeBytes, max_pages_per_bank>(r),
+                    pages_in_bank * AlignedMappingPageSizeBytes);
+            }
+            noc_async_read_barrier();
+        } else {
+            for (uint32_t i = 0; i < count; ++i) {
+                noc.async_read(
+                    mapping_addrgen,
+                    mapping_cb,
+                    MappingPageSizeBytes,
+                    {.page_id = first + i, .offset_bytes = 0},
+                    {.offset_bytes = i * AlignedMappingPageSizeBytes});
+            }
+            noc.async_read_barrier();
         }
-        noc.async_read_barrier();
         invalidate_l1_cache();
 
         for (uint32_t i = 0; i < count; ++i) {
-            auto mapping_ptr =
-                reinterpret_cast<volatile tt_l1_ptr uint16_t*>(mapping_l1_addr + i * AlignedMappingPageSizeBytes);
+            auto mapping_ptr = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(
+                mapping_l1_addr + mapping_page_l1_offset<Banked, AlignedMappingPageSizeBytes, max_pages_per_bank>(i));
             const bool is_local = mapping_ptr[DeviceIdx] == 1u && num_local < NumLocalExperts;
             lut[first + i] = is_local ? num_local++ : NOT_LOCAL;
         }
@@ -149,13 +178,22 @@ void kernel_main() {
     auto expert_lut = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(expert_lut_cb.get_write_ptr());
     const uint32_t metadata_l1_addr = metadata_cb.get_write_ptr();
 
+    // An interleaved DRAM mapping is read one bank at a time: page q sits in bank q % NUM_DRAM_BANKS at
+    // (q / NUM_DRAM_BANKS) * AlignedPageSize, the buffer's own page stride (the accessor's compile-time
+    // AlignedPageSize). The banked reads and the scratch layout step by aligned_mapping_page_size_bytes, so they are
+    // used only when the two are equal; any other layout (L1, sharded, runtime page size, another stride, a batch
+    // that is not whole bank rounds) is read page by page.
+    constexpr bool banked_mapping =
+        mapping_args.is_dram && !mapping_args.is_sharded && !mapping_args.page_size_is_crta &&
+        mapping_args.AlignedPageSize == aligned_mapping_page_size_bytes && mapping_pages_per_read % NUM_DRAM_BANKS == 0;
     detail::build_local_expert_table<
         linearized_mesh_coord,
         num_mapping_pages,
         mapping_page_size_bytes,
         aligned_mapping_page_size_bytes,
         mapping_pages_per_read,
-        num_local_experts>(noc, mapping_addrgen, mapping_cb, expert_lut);
+        num_local_experts,
+        banked_mapping>(noc, mapping_addrgen, mapping_cb, expert_lut);
 
     for (uint32_t first = token_start_idx; first < token_end_idx; first += metadata_pages_per_read) {
         const uint32_t count = std::min(metadata_pages_per_read, token_end_idx - first);
