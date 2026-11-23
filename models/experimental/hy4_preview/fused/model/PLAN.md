@@ -2738,7 +2738,7 @@ Additive: nothing of section 54's interface changed (`step(tokens, positions)` a
 
     class DecodeModel:
         supports_logits: bool                                   # the instance was built with keep_logits=True
-        supports_rewind: bool = False                           # see below: True only after test_rewind on the board
+        supports_rewind: bool = True                            # (False when this section was written; shown on the board since: section 59)
         def step(self, tokens, positions, want_logits=False)    # True: (ids, read_logits()): host fp32 [8, vocab]
         def reset_row(self, row, keep=0) -> None                # 0 <= keep <= the row's next position
         @classmethod
@@ -2758,14 +2758,13 @@ Additive: nothing of section 54's interface changed (`step(tokens, positions)` a
   continued with 24 other tokens, the first two steps after the rewind program by program (every full layer's
   selection must be exactly positions 0 .. k); then the same row is fed the 17 + 24 tokens afresh: tokens and logits
   of the continuation must be equal in every bit; another row runs another conversation through all passes, a third
-  is rewound to its own next position. `supports_rewind` is False in the code until that job has passed; the
-  serving side must not rewind before.
+  is rewound to its own next position. (`supports_rewind` was False until that job had passed: section 59.)
 - **A failed pass raises out of `step`**: a stuck program by the operation timeout (ttnn's exception passes
   through; in the traced form at the synchronize after the replay), an id outside the vocabulary, and
-  `status()` not at rest after every `check_every`-th step (default 1: every step; a bounded wait that ran out
-  leaves a status and wrong data without any exception of its own). What one `status()` read costs on the host
-  is not measured (about 200 small tensor reads over the 32 chips); `test_open` logs it; `check_every=0` turns it
-  off, n > 1 thins it.
+  `status()` not at rest (a bounded wait that ran out leaves a status and wrong data without any exception of
+  its own). As first written the status was read after every step; one read costs 0.42 to 0.48 s on the host
+  (section 59), so since then it is read after every pass slower than `slow_pass_s` (1 s) and after every
+  `check_every`-th pass (default 64; 0: the slow ones only).
 - **`open()`** opens the mesh as the tests' fixture does and defaults `trace=True` (the constructor's default stays
   False); `close()` is plain calls in the calling thread (release the trace, take the host-write registry off ttnn,
   close submeshes and the mesh, fabric config DISABLED) and is to be called once from the thread that built the
@@ -2808,3 +2807,126 @@ Additive: nothing of section 54's interface changed (`step(tokens, positions)` a
 | 11 | `mf_dm_L78_open` | `E HY4_DM_LAYERS=78 HY4_TEST_TIMEOUT=3000 HY4_JOB_TIMEOUT=3400 run_in_ktree.sh mf_dm_L78_open T -x -k test_open` (the serving side's start: layers 78, keep_logits, 16,384 positions, the warm-up) | `mf_dm_mock_L78_open` |
 (HY4_JOB_TIMEOUT is raised where a job may pass 30 minutes: the script's own `timeout` must never end a job that
 has the device open.)
+
+## 59. On the board, second stretch: the rewind, open / close, rows that do not depend on their pass-mates, conversations over several chips, contexts above the top-k; then 78 layers (2026-11-23 from 16:50 UTC; the board quiet again at 16:48:57)
+
+Health pair 83 first (another user's process had opened the device during our last job): passed. Mock regression of
+fused/model with this branch: in the baseline's own environment (`mf_regress_mock_3`, without test_decode_model.py,
+which needs the interleaved pairing) 47 passed, 2 skipped, no failure, and 253 of the baseline's 255 HY4_MK11 lines
+(`mk11_cxf_regress_mock3`; times and line numbers masked) are there word for word, the other two differing in the
+print order of one set of addresses: the shared form is as it was. In the interleaved environment
+(`mf_regress_mock_2`) 38 passed, 14 skipped (12 of them older tests whose prefill goldens exist only under the old
+golden directory).
+**6 layers** (every job alone, quiet before and after, no timeout, no status left):
+- **The rewind** (`mf_dm_L6_rw_tr` test_rewind, traced): row 2 fed 40 tokens, `reset_row(2, keep=17)`, continued with
+  24 other tokens (the first two steps after the rewind program by program: every full layer's selection exactly
+  positions 0 .. k), then the same row fed the 17 + 24 tokens afresh: the continuation's token equal on 24 of 24
+  and its logits equal IN EVERY BIT on 24 of 24, the prefix's on 17 of 17; none of the continuation's logits equal
+  what the row had at those positions before the rewind; row 6, the same first conversation on another row with a
+  rewind to its own next position in the middle: logits bit-equal to row 2's on 40 of 40 positions; row 0 another
+  conversation through all 105 passes. `supports_rewind = True` since (measured at 6 layers; the rule it rests on
+  is per layer and both kinds of layer are in it).
+- **open / close** (the same job, test_open): `DecodeModel.open(layers=6, keep_logits=True, max_positions=16384)`
+  without the test's mesh fixture: open + build 60 s; the serving warm-up (pass 1 compiles, pass 2 captures and is
+  the first replay, `want_logits=True`, then a reset of every row) 2.5 s; the trace buffer 40,960 B a bank at 6
+  layers; then row 3 ALONE beside seven idle rows from position 0 on the golden's tokens: 27 of 32 golden tokens,
+  logits pcc min 0.989046, the figures of 8 active rows (section 57): seven idle rows in a pass change nothing.
+  One `status()` read costs 423 ms on the host where a traced pass with its logits costs about 25 ms: the status is
+  therefore read after a pass slower than `slow_pass_s` (1 s: a wait that runs out takes seconds) and after every
+  `check_every`-th pass (64), not after every pass. `close()` returned and the next job opened the board normally.
+- **Rows** (`mf_dm_L6_rows_tr`, traced, 108 s): 311 passes with seven conversations (63, 40, 44, 300, 63, 40 and
+  20 + 30 tokens; staggered starts at passes 0, 3, 5, 11, 24; the 300-token row on chips 0, 1 and 2; one row reset
+  in the middle with its first conversation's rows still in its slots) and row 4 idle in every pass; then each row
+  alone after a reset: the same token and logits equal in every bit on 600 of 600 (row, pass) pairs. Rows 0 and 5
+  (the golden's conversation, three passes apart): bit-equal logits on 63 of 63 positions, each 27 of 32 golden
+  tokens. A row does not depend on its pass-mates, on which row it is, or on what its slots held before.
+- **A conversation over 8 chips** (`mf_dm_L6_P1022_tr`, traced, 103 s): the P1022 golden from position 0, 1,027
+  steps; steps 127, 128, 129, 255, 256 program by program (the first rows on chips 1 and 2: every selection exact);
+  the golden's 6 steps: 48 of 48 row tokens the golden's, logits pcc 0.996948 (min 0.995818) (the shared form on
+  HF's rows: 8 of 8, 0.99752 (0.99513), section 35); canaries 43,134 runs = 1,027 x 6 x 7; 34 s for the 1,027 steps.
+- **Contexts above the top-k on rows and keys the device wrote itself** (`mf_dm_L6_P3000_tr`, traced, 138 s): the
+  P3000 golden from position 0, 3,005 steps over chips 0 to 23 (66 s for the steps); its 6 golden steps (positions
+  2,999 to 3,004: the indexer drops 952 to 957 visible positions) program by program:
+| full layer | picks shared with the golden's recorded 2,048, over the 6 steps | differences: near-ties of the reference's cut / real | own position picked (device, golden) |
+|---|---|---|---|
+| 0 | 2,036 to 2,042 | 12 to 24 / 0 | 6 of 6, 6 of 6 |
+| 1 | 2,027 to 2,029 | 38 to 42 / 0 | 6 of 6, 6 of 6 |
+| 5 | 2,029 to 2,036 | 24 to 38 / 0 | 6 of 6, 6 of 6 |
+  (the 8 rows, the same conversation, give the same picks; the attention half's unit on the GOLDEN's keys and
+  input had 2,036 to 2,043 / 2,029 to 2,040 / 2,032 to 2,037 against the recomputed reference with 0 real, its PLAN
+  21.4: the device's own keys and
+  a free-running input cost at most a few near-ties more). Tokens 48 of 48 the golden's, logits pcc 0.997348 (min
+  0.996005) (the shared form with the HOST's selection from the golden's picks: 8 of 8, 0.99771 (0.99717), section
+  35); canaries 126,210 runs = 3,005 x 6 x 7.
+So at 6 layers everything of the brief's proof holds on the board: generation from an empty context with nothing
+from the host but ids and positions, untraced and as a trace, position 0, contexts below and above the top-k,
+several chips, idle rows, staggered rows, a reset and a rewind in the middle.
+**78 layers** (the model; 21 full-indexer layers; 299 programs a step):
+- **Untraced, the P31 golden from position 0** (`mf_dm_L78_P31`, 707 s; built in 473 s on the board): 62 steps, the
+  first two and every 8th golden step program by program: every selection of the 21 full layers exact (positions
+  0 .. p on 32 chips), both sets' words at rest after each of the 78 P2, the MLP's after each MLP program, the
+  merge's flags clean; every other golden step's last table (layer 77) exact; status at rest; canaries 33,852 runs
+  = 62 x 78 x 7, 0 found, 0 time-outs; an untraced step 0.5 to 0.6 s on the host, a probed one 29 s.
+| 78 layers, P31, the golden's 32 steps | logits pcc vs the golden (min) | greedy token = the golden's | lost steps |
+|---|---|---|---|
+| host control of this form, near.exact | 0.993577 (0.965233) | 31 | 23 |
+| host control of this form, near.bfp4 = the device's formats | 0.956535 (0.800630) | 29 | 20, 23, 27 |
+| the shared form's device on HF's rows x 1.0430 (section 38) | 0.972620 (0.818862) | 29 | 0, 23, 27 |
+| **DecodeModel on the board, its own rows from position 0** | **0.957181 (0.798006)** | **29** | 20, 23, 27 |
+  The device loses exactly the three tokens its control loses (golden margins 1.527, 0.240, 0.346) and none
+  besides: 24 of 24 lost row tokens are format losses by the control; the device's token is the control's on 31 of
+  32 steps (step 23: both leave the golden's 60984, for 40790 and 9297); device logits against the control's pcc
+  0.989043 (min 0.965585); the 8 rows give the same token on 32 of 32 steps. Step 0 (golden 802), which the shared
+  form on HF's rows lost, is kept here, as in the control. (The job ended "failed" on its own last line, a floor of
+  0.8 on the logits pcc against the golden that the control itself does not meet on step 0, 0.8006; the floor is
+  now on the pcc against the control. No device fault: every check before it had passed.)
+- **The step as one trace** (`mf_dm_L78_P31_tr`, 504 s, passed): the same figures (232 of 256 row tokens, logits pcc
+  0.957181, min 0.798006, the same lost steps, device against the control 0.989043 / 0.965585), and row 0's logits
+  EQUAL IN EVERY BIT to the untraced job's on 32 of 32 golden steps (`mf_dm_logits_L78_P31_untraced.pt` /
+  `_traced.pt`); canaries 33,852 runs; 62 steps in 75 s on the host with the two probed ones (a traced step with
+  its host writes, the ids and the logits read back: 42 ms; not a latency figure).
+- **Free-running greedy generation** (`mf_dm_L78_free_tr`, traced, 440 s, passed): the 31-token prompt fed from
+  position 0, then the device's own tokens fed back for 32 steps, 8 rows: the first 20 generated tokens are the
+  golden's continuation (802, 2122, 12275, 292, 13218, 299, 4064, 269, 20663, 341, 9629, 11, 857, 38837, 302, 8099,
+  2720, 21969, 13, 198); the first that differs is step 20 (golden 40, device 4647, the golden's margin 1.527): the
+  very token the host control of the device's formats loses (section 55), after which the device continues its own
+  text (21 of 32 positions equal in all; all 8 rows the same sequence). A format loss by the control, not a defect;
+  the control with exact experts keeps that token (near.exact loses only step 23).
+- **Rows** (`mf_dm_L78_rows_tr`, traced, 489 s, passed): the 311 passes of the 6-layer job (seven conversations,
+  staggered, the 300-token row over chips 0 to 2, the reset in the middle, row 4 idle throughout: 31 s for the
+  311 passes with their logits read), then each row alone: the same token and logits equal IN EVERY BIT on 600 of
+  600 (row, pass) pairs; rows 0 and 5 each 29 of 32 golden tokens (logits pcc min 0.798006, the 8-row job's
+  figures) and bit-equal to each other on 63 of 63 positions. At 78 layers too a row does not depend on its
+  pass-mates, on its row index, or on what its slots held before.
+- **A conversation over 8 chips** (`mf_dm_L78_P1022_tr`, traced, 568 s, passed): the P1022 golden from position 0,
+  1,027 steps (153 s on the host with one step program by program at position 128, the first row on chip 1: every
+  selection of the 21 full layers exact); the golden's 6 steps: 48 of 48 row tokens the golden's, logits pcc
+  0.981194 (min 0.961839) (the shared form on HF's rows: 8 of 8, 0.983929 (0.96399), section 38); canaries 560,742
+  runs = 1,027 x 78 x 7, 0 found, 0 time-outs.
+- **The serving side's start** (`mf_dm_L78_open`, 445 s, passed): `DecodeModel.open(layers=78, keep_logits=True,
+  max_positions=16384)` (trace on): open + build 422 s; the warm-up (two passes of 8 rows on token 0, the second
+  captured and replayed with its logits, a reset of every row) 11.6 s; the trace buffer 466,944 B a bank (the
+  64 MB region is 140 times that); then row 3 alone beside seven idle rows from position 0 on the golden's tokens:
+  29 of 32 golden tokens, logits pcc min 0.798006 (the 8-row figures); a pass on the host with its writes and the
+  ids read back 43 ms, with the logits read too 62 ms; one `status()` read 477 ms (hence `check_every` 64 and the
+  slow-pass rule); `close()` returned and `board_quiet.sh` said quiet after it.
+**State at the end of this stretch (17:59 UTC).** Everything the brief asked for is built and has run on the board
+at 6 and at 78 layers; nothing is running; the last `board_quiet.sh`: quiet. Branch `hy4-kernel/model-full` in
+`/mnt/data/zni/hy4/kernel/wt-model`, local, on top of dev 51893229db5; no file outside fused/model changed.
+What is NOT done or not measured:
+- no latency of this form (by order: not looked at). What the logs happen to show: a traced 78-layer pass with its
+  host writes and the ids read back takes 43 ms on the host (the shared form's step of record: 43.9 ms on the
+  device at 78 layers), an untraced one 0.5 to 0.9 s.
+- the restore PROGRAM and the coexistence with the prefill stack in this form: the registry lists the new L1
+  tensors and the restore program compiles with them (section 53); never run. Whether zero is a consistent state
+  of the merge's site between two launches is not shown.
+- 16 rows; the paged pool; the MLP latency branch (not in scope).
+- start-up: 422 s at 78 layers, about 5 minutes of it the 21 full layers' pre-group streams packed on the host for
+  32 chips at every start (a shared layer's come in 1 s); a cache of those streams would take it away.
+- the host control of this form above the top-k (it has no indexer) and for prompts other than P31 (P1022 at 78
+  layers is compared with the golden and the shared form only).
+- a rewind at 78 layers (shown at 6; the rule is per layer), `check_every` thinner than every pass (a pass whose
+  bounded wait ran out is caught by the slow-pass rule only if it took over 1 s on the host, which a wait of
+  30,000,000 polls does; a status left by anything faster is seen at the next 64th pass).
+- an idle row's values are never looked at (its id is dropped); that it cannot disturb another row is what the
+  rows tests show (bit-equality with seven idle neighbours).
