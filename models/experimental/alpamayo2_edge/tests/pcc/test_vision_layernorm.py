@@ -5,10 +5,9 @@
 import pytest
 import torch
 
-from models.experimental.alpamayo2_edge.tests.common import (
+from models.experimental.alpamayo2_edge.tests.common import MODULE_PCC, assert_pcc
+from models.experimental.alpamayo2_edge.tests.vision_common import (
     GROUP_IDS,
-    MODULE_PCC,
-    assert_pcc,
     group_rows,
     groups,
     reference_embeddings,
@@ -18,7 +17,7 @@ from models.experimental.alpamayo2_edge.tests.common import (
     vision_config,
     visual_state_dict,
 )
-from models.experimental.alpamayo2_edge.tt.vision.layernorm import TtLayerNorm
+from models.experimental.alpamayo2_edge.tt.vision.layernorm import TtVisionLayerNorm
 
 
 @torch.no_grad()
@@ -27,7 +26,9 @@ def test_vision_layernorm(device, group):
     x = group_rows(reference_embeddings(), group)
     expected = reference_tower().visual.encoder.layers[0].layer_norm1(x)
 
-    tt_model = TtLayerNorm(device, visual_state_dict(), "encoder.layers.0.layer_norm1.", vision_config().layer_norm_eps)
+    tt_model = TtVisionLayerNorm(
+        device, visual_state_dict(), "encoder.layers.0.layer_norm1.", vision_config().layer_norm_eps
+    )
     out = tt_model(to_residual(x, group, device))
 
     assert_pcc(expected, to_host(out, group), MODULE_PCC)

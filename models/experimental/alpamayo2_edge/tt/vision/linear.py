@@ -8,34 +8,18 @@ Each linear runs with its own ``MatmulConfig``: grid, block sizes, whether its r
 run in passes, and whether it writes block-sharded or interleaved L1.
 """
 
-import torch.nn.functional as F
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.experimental.alpamayo2_edge.tt.model_config import (
+from models.experimental.alpamayo2_edge.tt.model_config import as_bias, as_weight, matmul_compute_config
+from models.experimental.alpamayo2_edge.tt.vision.model_config import (
     ACTIVATION_MEMORY_CONFIG,
     MatmulConfig,
-    as_bias,
-    as_weight,
-    matmul_compute_config,
     sharded_memory_config,
 )
 
 
-def linear_weight(state_dict, name, in_features=None, out_features=None):
-    """HF ``[out, in]`` weight -> ``[in, out]``, zero-padded to the given sizes."""
-    w = state_dict[f"{name}.weight"].T
-    in_pad = (in_features or w.shape[0]) - w.shape[0]
-    out_pad = (out_features or w.shape[1]) - w.shape[1]
-    return F.pad(w, (0, out_pad, 0, in_pad)).contiguous()
-
-
-def linear_bias(state_dict, name, out_features=None):
-    b = state_dict[f"{name}.bias"]
-    return F.pad(b, (0, (out_features or b.shape[0]) - b.shape[0]))
-
-
-class TtLinear(LightweightModule):
+class TtVisionLinear(LightweightModule):
     def __init__(self, device, weight, bias, config: MatmulConfig, residual: ttnn.CoreGrid, activation=None):
         """``weight`` is ``[in, out]`` and ``bias`` ``[out]``, both already padded to whole tiles.
         ``residual`` is the residual grid, for configs that run or write on it."""

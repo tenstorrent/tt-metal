@@ -5,10 +5,10 @@
 import pytest
 import torch
 
-from models.experimental.alpamayo2_edge.tests.common import (
+from models.experimental.alpamayo2_edge.tests.common import assert_pcc
+from models.experimental.alpamayo2_edge.tests.vision_common import (
     ENCODER_PCC,
     GROUP_IDS,
-    assert_pcc,
     group_layout,
     group_rows,
     groups,

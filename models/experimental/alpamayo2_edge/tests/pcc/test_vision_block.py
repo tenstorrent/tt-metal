@@ -5,10 +5,9 @@
 import pytest
 import torch
 
-from models.experimental.alpamayo2_edge.tests.common import (
+from models.experimental.alpamayo2_edge.tests.common import MODULE_PCC, assert_pcc
+from models.experimental.alpamayo2_edge.tests.vision_common import (
     GROUP_IDS,
-    MODULE_PCC,
-    assert_pcc,
     group_layout,
     group_rows,
     groups,

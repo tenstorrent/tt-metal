@@ -5,10 +5,9 @@
 import pytest
 import torch
 
-from models.experimental.alpamayo2_edge.tests.common import (
+from models.experimental.alpamayo2_edge.tests.common import MODULE_PCC, assert_pcc
+from models.experimental.alpamayo2_edge.tests.vision_common import (
     GROUP_IDS,
-    MODULE_PCC,
-    assert_pcc,
     group_rows,
     groups,
     reference_embeddings,
@@ -18,8 +17,9 @@ from models.experimental.alpamayo2_edge.tests.common import (
     vision_config,
     visual_state_dict,
 )
-from models.experimental.alpamayo2_edge.tt.model_config import FC1_MATMUL, FC2_MATMUL, residual_grid, round_up_to_tile
-from models.experimental.alpamayo2_edge.tt.vision.mlp import TtMLP
+from models.experimental.alpamayo2_edge.tt.model_config import round_up_to_tile
+from models.experimental.alpamayo2_edge.tt.vision.model_config import FC1_MATMUL, FC2_MATMUL, residual_grid
+from models.experimental.alpamayo2_edge.tt.vision.mlp import TtVisionMLP
 
 
 @torch.no_grad()
@@ -29,7 +29,7 @@ def test_vision_mlp(device, group):
     x = layer.layer_norm2(group_rows(reference_embeddings(), group))
     expected = layer.mlp(x)
 
-    tt_model = TtMLP(
+    tt_model = TtVisionMLP(
         device,
         visual_state_dict(),
         fc1="encoder.layers.0.mlp.fc1",

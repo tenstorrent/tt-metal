@@ -17,11 +17,11 @@ import torch.nn.functional as F
 from loguru import logger
 
 import ttnn
-from models.experimental.alpamayo2_edge.tt.model_config import (
+from models.experimental.alpamayo2_edge.tt.model_config import round_up_to_tile
+from models.experimental.alpamayo2_edge.tt.vision.model_config import (
     GROUP_SEQ_LEN,
     SDPA_CONFIGS,
     SdpaConfig,
-    round_up_to_tile,
     sdpa_config,
 )
 

@@ -6,22 +6,22 @@
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.experimental.alpamayo2_edge.tt.model_config import (
+from models.experimental.alpamayo2_edge.tt.vision.model_config import (
     ACTIVATION_MEMORY_CONFIG,
     PROJECTOR_FC1_MATMUL,
     PROJECTOR_FC2_MATMUL,
     residual_grid,
 )
-from models.experimental.alpamayo2_edge.tt.vision.layernorm import TtLayerNorm
-from models.experimental.alpamayo2_edge.tt.vision.mlp import TtMLP
+from models.experimental.alpamayo2_edge.tt.vision.layernorm import TtVisionLayerNorm
+from models.experimental.alpamayo2_edge.tt.vision.mlp import TtVisionMLP
 
 
 class TtProjector(LightweightModule):
     def __init__(self, device, config, state_dict):
         super().__init__()
         self.merged_hidden_size = config.hidden_size * config.spatial_merge_size**2
-        self.norm = TtLayerNorm(device, state_dict, "norm.", eps=config.projector_layer_norm_eps)
-        self.mlp = TtMLP(
+        self.norm = TtVisionLayerNorm(device, state_dict, "norm.", eps=config.projector_layer_norm_eps)
+        self.mlp = TtVisionMLP(
             device,
             state_dict,
             fc1="linear_fc1",

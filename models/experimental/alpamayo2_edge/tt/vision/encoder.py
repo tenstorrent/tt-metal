@@ -4,13 +4,13 @@
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.experimental.alpamayo2_edge.tt.model_config import (
+from models.experimental.alpamayo2_edge.tt.vision.model_config import (
     ACTIVATION_MEMORY_CONFIG,
     residual_grid,
     sharded_memory_config,
 )
 from models.experimental.alpamayo2_edge.tt.vision.block import TtVisionBlock
-from models.experimental.alpamayo2_edge.tt.vision.layernorm import TtLayerNorm
+from models.experimental.alpamayo2_edge.tt.vision.layernorm import TtVisionLayerNorm
 
 
 class TtVisionEncoder(LightweightModule):
@@ -22,7 +22,7 @@ class TtVisionEncoder(LightweightModule):
         self.layers = [
             TtVisionBlock(device, config, state_dict, f"encoder.layers.{i}.") for i in range(config.num_hidden_layers)
         ]
-        self.post_layernorm = TtLayerNorm(device, state_dict, "post_layernorm.", config.layer_norm_eps)
+        self.post_layernorm = TtVisionLayerNorm(device, state_dict, "post_layernorm.", config.layer_norm_eps)
 
     def forward(self, x, layout):
         """``x`` ``[1, 1, S, hidden]`` interleaved; it is consumed. The output is interleaved too, for the projector."""

@@ -27,7 +27,7 @@ from models.experimental.alpamayo2_edge.tt.vision.frames import (
     plan_groups,
     unpad_frames,
 )
-from models.experimental.alpamayo2_edge.tt.vision.patch_embed import TtPatchEmbed
+from models.experimental.alpamayo2_edge.tt.vision.patch_embed import TtVisionPatchEmbed
 from models.experimental.alpamayo2_edge.tt.vision.projector import TtProjector
 
 
@@ -51,7 +51,7 @@ class TtVisionTower(LightweightModule):
         super().__init__()
         self.device = device
         self.config = config
-        self.patch_embed = TtPatchEmbed(device, config, visual_state_dict)
+        self.patch_embed = TtVisionPatchEmbed(device, config, visual_state_dict)
         self.encoder = TtVisionEncoder(device, config, visual_state_dict)
         self.projector = TtProjector(device, config, projector_state_dict)
         self.layouts = FrameLayoutCache(device, heads_width(config))

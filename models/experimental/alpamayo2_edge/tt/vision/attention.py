@@ -20,17 +20,16 @@ import torch.nn.functional as F
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.experimental.alpamayo2_edge.tt.model_config import (
+from models.experimental.alpamayo2_edge.tt.model_config import round_up_to_tile, sdpa_compute_config
+from models.experimental.alpamayo2_edge.tt.vision.model_config import (
     ACTIVATION_MEMORY_CONFIG,
     OUT_PROJ_MATMUL,
     QKV_MATMUL,
-    round_up_to_tile,
     residual_grid,
-    sdpa_compute_config,
     sharded_memory_config,
 )
 from models.experimental.alpamayo2_edge.tt.vision.frames import FrameLayout
-from models.experimental.alpamayo2_edge.tt.vision.linear import TtLinear
+from models.experimental.alpamayo2_edge.tt.vision.linear import TtVisionLinear
 
 
 def heads_width(config) -> int:
@@ -60,14 +59,14 @@ class TtVisionAttention(LightweightModule):
             return pad_heads(t * self.scale if name == "q_proj" else t)
 
         qkv = ("q_proj", "k_proj", "v_proj")
-        self.qkv = TtLinear(
+        self.qkv = TtVisionLinear(
             device,
             torch.cat([proj(n, "weight") for n in qkv]).T.contiguous(),
             torch.cat([proj(n, "bias") for n in qkv]),
             QKV_MATMUL,
             self.residual,
         )
-        self.out_proj = TtLinear(
+        self.out_proj = TtVisionLinear(
             device,
             pad_heads(state_dict[f"{prefix}out_proj.weight"].T).contiguous(),
             state_dict[f"{prefix}out_proj.bias"],

@@ -4,15 +4,14 @@
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.experimental.alpamayo2_edge.tt.model_config import (
+from models.experimental.alpamayo2_edge.tt.model_config import TILE, norm_compute_config
+from models.experimental.alpamayo2_edge.tt.vision.model_config import (
     ACTIVATION_MEMORY_CONFIG,
-    TILE,
-    norm_compute_config,
     residual_layernorm_program_config,
 )
 
 
-class TtLayerNorm(LightweightModule):
+class TtVisionLayerNorm(LightweightModule):
     def __init__(self, device, state_dict, prefix, eps):
         super().__init__()
         self.eps = eps

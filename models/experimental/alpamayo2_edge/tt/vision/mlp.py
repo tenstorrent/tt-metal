@@ -4,11 +4,12 @@
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.experimental.alpamayo2_edge.tt.model_config import ACTIVATION, MatmulConfig
-from models.experimental.alpamayo2_edge.tt.vision.linear import TtLinear, linear_bias, linear_weight
+from models.experimental.alpamayo2_edge.tt.vision.model_config import ACTIVATION, MatmulConfig
+from models.experimental.alpamayo2_edge.tt.model_config import linear_bias, linear_weight
+from models.experimental.alpamayo2_edge.tt.vision.linear import TtVisionLinear
 
 
-class TtMLP(LightweightModule):
+class TtVisionMLP(LightweightModule):
     """fc1 -> GELU -> fc2. A hidden size that is not whole tiles is zero-padded; fc2's zero weight rows
     for the pad drop whatever the activation makes of it.
 
@@ -27,7 +28,7 @@ class TtMLP(LightweightModule):
         residual: ttnn.CoreGrid,
     ):
         super().__init__()
-        self.fc1 = TtLinear(
+        self.fc1 = TtVisionLinear(
             device,
             linear_weight(state_dict, fc1, out_features=hidden_features),
             linear_bias(state_dict, fc1, out_features=hidden_features),
@@ -35,7 +36,7 @@ class TtMLP(LightweightModule):
             residual,
             activation=ACTIVATION,
         )
-        self.fc2 = TtLinear(
+        self.fc2 = TtVisionLinear(
             device,
             linear_weight(state_dict, fc2, in_features=hidden_features),
             linear_bias(state_dict, fc2),

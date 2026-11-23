@@ -5,10 +5,10 @@
 import pytest
 import torch
 
-from models.experimental.alpamayo2_edge.tests.common import (
+from models.experimental.alpamayo2_edge.tests.common import assert_pcc
+from models.experimental.alpamayo2_edge.tests.vision_common import (
     GROUP_IDS,
     PROJECTOR_PCC,
-    assert_pcc,
     group_rows,
     groups,
     projector_state_dict,
