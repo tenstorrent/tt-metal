@@ -13,11 +13,13 @@
 #include <tt-metalium/tt_metal.hpp>
 #include <cmath>
 #include <cstdlib>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <optional>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -51,6 +53,7 @@
 #include <umd/device/types/core_coordinates.hpp>
 #include <umd/device/types/cluster_descriptor_types.hpp>
 #include <distributed/mesh_device_impl.hpp>
+#include <distributed/mesh_workload_impl.hpp>
 #include <tt-metalium/experimental/dispatch_context.hpp>
 
 namespace tt::tt_metal::distributed::test {
@@ -753,6 +756,49 @@ TEST_F(MeshWorkloadTestSuite, MeshWorkloadCBUpdate) {
     EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), mesh_workload, false);
     Finish(mesh_device_->mesh_command_queue());
     verify_cb_config(mesh_device_, mesh_workload, updated_cb_config_vector, cr_set);
+}
+
+// Enqueue re-commits the program binary status on every launch. The Inspector log must keep the
+// first status and every real change, but not a record for each repeated Committed.
+TEST_F(MeshWorkloadTestSuite, InspectorLogsOnlyProgramBinaryStatusChanges) {
+    const auto& rtoptions = MetalContext::instance().rtoptions();
+    if (!rtoptions.get_inspector_enabled()) {
+        GTEST_SKIP() << "Inspector is disabled";
+    }
+
+    Program program = CreateProgram();
+    CreateKernel(program, "tests/tt_metal/tt_metal/test_kernels/compute/blank.cpp", CoreCoord{0, 0}, ComputeConfig{});
+    MeshWorkload workload;
+    workload.add_program(MeshCoordinateRange(mesh_device_->shape()), std::move(program));
+
+    constexpr int num_enqueues = 5;
+    for (int i = 0; i < num_enqueues; i++) {
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), workload, /*blocking=*/false);
+    }
+    Finish(mesh_device_->mesh_command_queue());
+
+    // Statuses the Inspector recorded for this workload, in log order.
+    const std::string id_line = "    mesh_workload_id: " + std::to_string(workload.impl().get_id());
+    std::ifstream log(rtoptions.get_inspector_log_path() / "mesh_workloads_log.yaml");
+    ASSERT_TRUE(log.is_open());
+    std::vector<std::string> statuses;
+    std::string line;
+    bool in_status_record = false;
+    bool is_this_workload = false;
+    while (std::getline(log, line)) {
+        if (line.starts_with("- ")) {
+            in_status_record = line == "- mesh_workload_set_program_binary_status:";
+            is_this_workload = false;
+        } else if (in_status_record && line == id_line) {
+            is_this_workload = true;
+        } else if (in_status_record && is_this_workload && line.starts_with("    status: ")) {
+            statuses.push_back(line.substr(std::string("    status: ").size()));
+        }
+    }
+
+    // The first status (InFlight, when the binaries are sent), the change to Committed, and no
+    // repeated Committed records for the later enqueues.
+    EXPECT_THAT(statuses, ::testing::ElementsAre("InFlight", "Committed"));
 }
 
 TEST_F(MeshWorkloadTestSuite, MeshWorkloadSemaphoreSanity) {
