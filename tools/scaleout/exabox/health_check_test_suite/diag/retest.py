@@ -9,7 +9,7 @@ from __future__ import annotations
 import time
 from dataclasses import asdict
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Callable, Mapping, Sequence
 
 from .common import print_phase_summary
 from .device_tests import run_tests
@@ -61,11 +61,12 @@ def run_retest(
     logs_dir: Path,
     snapshot_out: Path | None,
     boots: Mapping[str, int] | None = None,
+    before_reset: Callable[[], None] = lambda: None,
 ) -> list[Phase]:
     """Reruns `names` on more boots. A test runs on boots[test] boots in all (DEFAULT_BOOTS when absent), counting
-    the first run. Round k resets with reset_flag, takes and validates a snapshot, then reruns every test that wants
-    more than k boots. Rounds stop at a reset that leaves the unit degraded, and after a round whose snapshot or
-    tests failed.
+    the first run. Round k calls before_reset, resets with reset_flag, takes and validates a snapshot, then reruns
+    every test that wants more than k boots. Rounds stop at a reset that leaves the unit degraded, and after a round
+    whose snapshot or tests failed.
 
     Returns the post-reset snapshot phases in order, named snapshot_after_* so normalize_health_report() judges the
     run on the last."""
@@ -93,6 +94,7 @@ def run_retest(
         done = k
         round_names = tuple(n for n in names if wanted[n] > k)
         before = len(phase.checks)
+        before_reset()
         # Own dir per round: keeps the pre-test reset_1_* log and the earlier rounds'.
         reset_loop(tt_smi, (reset_flag,), phase, dry_run, logs_dir=logs_dir / _numbered("retest", k))
         reset_checks = phase.checks[before:]

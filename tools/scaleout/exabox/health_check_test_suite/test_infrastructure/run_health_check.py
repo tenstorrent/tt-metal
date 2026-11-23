@@ -75,16 +75,12 @@ log = logging.getLogger(__name__)
 # key is loaded — dispatch on this. Default preserves the Slurm behavior.
 LAUNCH_MODES = ("slurm", "orchestration")
 
-# Expiry kills the suite before it writes diag_report.json, so these sit above
-# the worst case, not a clean run: weekly's other steps take ~51 min (the GDDR
-# ACT screen runs twice, ~21 min; gddr_retention over 5 boots ~5.5 min; triage
-# and the QSFP phase ~7 min each), and
-# didt_runner_weekly may use its whole 120 min step timeout (+2 min grace) on
-# a unit whose ND chips get a VF sweep. full adds ~30 min of GDDR ACT patterns.
-# daily fits in 30 min on a healthy unit (didt_runner_daily ~7 min); the extra time is needed only when the
-# DIDT screen finds a bad node and its fallbacks (a throttled rerun, then each failing chip alone) run.
+# Expiry kills the suite before it writes diag_report.json, so these sit well
+# above a clean run: weekly runs the GDDR ACT screen twice (~21 min), and a
+# clean full run measured 66 min before the galaxy load (about 30 min at its
+# default length) joined it. A longer --mode needs --timeout-minutes.
 DEFAULT_TIMEOUT_MINUTES = 30
-TIER_TIMEOUT_MINUTES = {"daily": 60, "weekly": 180, "deploy": 180, "full": 210}
+TIER_TIMEOUT_MINUTES = {"weekly": 75, "deploy": 75, "full": 150}
 
 
 # ---------------------------------------------------------------------------
@@ -115,7 +111,6 @@ def parse_args() -> argparse.Namespace:
             "daily",
             "weekly",
             "full",
-            "galaxy",
             "pre_bmc_reboot",
             "post_bmc_reboot",
             "light",

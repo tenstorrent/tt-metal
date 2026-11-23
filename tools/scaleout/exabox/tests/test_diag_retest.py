@@ -49,6 +49,7 @@ class TestRetest(unittest.TestCase):
         boots=None,
         reset_statuses=(),
         failing=(),
+        before_reset=lambda: None,
     ):
         """reset_statuses: per round, overriding reset_status. failing: (test, suffix) pairs whose rerun fails."""
         phase = Phase(name="retest")
@@ -92,6 +93,7 @@ class TestRetest(unittest.TestCase):
                 self.logs,
                 self.logs / "snap.json",
                 boots=boots,
+                before_reset=before_reset,
             )
         return phase, snaps, reset, tests
 
@@ -108,6 +110,16 @@ class TestRetest(unittest.TestCase):
         self.assertEqual(snaps[0].status, PASS)
         ok = next(c for c in phase.checks if c.name == "retest_reset_ok")
         self.assertEqual(ok.status, PASS)
+
+    def test_before_reset_runs_ahead_of_every_round_reset(self):
+        resets_seen = []
+        _, _, reset, _ = self._run(
+            first_run(gddr_act_c3=PASS, gddr_act_all=PASS),
+            boots={"gddr_act_c3": 4},
+            before_reset=lambda: resets_seen.append(retest.reset_loop.call_count),
+        )
+        self.assertEqual(reset.call_count, 3)
+        self.assertEqual(resets_seen, [0, 1, 2])
 
     def test_skipped_when_a_retest_test_failed(self):
         phase, snaps, reset, tests = self._run(first_run(gddr_act_c3=PASS, gddr_act_all=FAIL))

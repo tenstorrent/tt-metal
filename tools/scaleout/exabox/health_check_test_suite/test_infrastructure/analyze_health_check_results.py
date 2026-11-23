@@ -46,16 +46,16 @@ IP_TO_CATEGORY = {
     "board": "board",
     "eth": "eth",
 }
-# eth deployment tests live in the "tests" phase with ip="other". Route them to
-# the eth category by name so they don't land in stress_test.
+# eth deployment tests and the galaxy load's links test live in the "tests"
+# phase. Route them to the eth category by name so they don't land in stress_test.
 CHECK_CATEGORY = {
     "post_reset_state_stable": "reset",
     "eth_bandwidth": "eth",
     "eth_link_up": "eth",
     "retest_reset_ok": "reset",
-    # DIDT screens are stress tests; Category has no didt value, and adding one changes the dashboard schema.
-    "didt_runner_daily": "stress_test",
-    "didt_runner_weekly": "stress_test",
+    "links_pair": "eth",
+    "links_sweep": "eth",
+    "links_fabric": "eth",
 }
 STRESS_PHASES = {"tests", "retest"}
 
@@ -93,6 +93,8 @@ DETAIL_RICH = {
     "eth_status_cable_lanes",
     "eth_status_cable_trays_alike",
     "eth_status_cabling",
+    "links_pair",
+    "links_sweep",
     "erisc_debug",
 }
 
