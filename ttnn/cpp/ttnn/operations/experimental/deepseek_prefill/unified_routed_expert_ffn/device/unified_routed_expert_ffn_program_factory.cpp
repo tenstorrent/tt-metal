@@ -398,6 +398,26 @@ UnifiedRoutedExpertFfnProgramFactory::cached_program_t UnifiedRoutedExpertFfnPro
     // readers never zero-fill padding weight tiles (down_k_tail_skip), which costs ~20 us per gate/up K-block.
     const uint32_t d_num_blocks = (K_down_tiles + in0_block_w_d - 1) / in0_block_w_d;
     const uint32_t K_down_tiles_loop = d_num_blocks * in0_block_w_d;
+    // Invariant: the down K-loop holds fewer than one block of padding, so the compute's last block reduces exactly
+    // the real K-tiles left (d_last_block_w in 1..in0_block_w_d) and no padding K-tile, weight or activated, is ever
+    // consumed. down_k_tail_skip is therefore always true and the kernels' padding zero-fills are never compiled in.
+    TT_FATAL(
+        K_down_tiles > 0 && K_down_tiles_loop - K_down_tiles < in0_block_w_d,
+        "down K-loop ({} tiles) must hold fewer than one block ({}) of padding past the {} real down-K tiles",
+        K_down_tiles_loop,
+        in0_block_w_d,
+        K_down_tiles);
+    // Invariant: down K-block kb is exactly the activated output of gate/up column kb (its per_core_N_gu tiles, which
+    // column kb multicasts), and every K-block has such a column; columns kb >= d_num_blocks hold only gate N padding
+    // and their activated tiles are dropped by the reader.
+    TT_FATAL(
+        in0_block_w_d == per_core_N_gu && d_num_blocks <= GRID_X,
+        "down K-block width ({}) must equal the gate/up columns' width ({}) and the {} down K-blocks must fit the {} "
+        "gate/up columns",
+        in0_block_w_d,
+        per_core_N_gu,
+        d_num_blocks,
+        GRID_X);
     const uint32_t d_out_block_num_tiles = per_core_M * per_core_N_d;
 
     // -------------------------- compute grid ------------------------------
@@ -753,10 +773,10 @@ UnifiedRoutedExpertFfnProgramFactory::cached_program_t UnifiedRoutedExpertFfnPro
         in0_block_w_gu,                       // 21
         K_gate_tiles,                         // 22
         static_cast<uint32_t>(up_mode == 2),  // 23 writer_split_up
-        // down_k_tail_skip: when the compute tail-skips the last down block's
-        // K padding, the down matmul never reduces the N-OOB hidden columns, so
-        // the writer's `up` read can skip zero-filling them. Must match the
-        // reader's identically-derived constexpr.
+        // down_k_tail_skip: the compute tail-skips the last down block's K
+        // padding, so the down matmul never reduces the N-OOB hidden columns and
+        // the writer's `up` read skips zero-filling them. Always 1 (the
+        // K-loop invariant above); the writer static_asserts it.
         static_cast<uint32_t>((K_down_tiles_loop - K_down_tiles) < in0_block_w_d),  // 24 down_k_tail_skip
     };
     // Accessor compile-arg stream order MUST match the writer kernel:

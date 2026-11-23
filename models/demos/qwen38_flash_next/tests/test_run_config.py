@@ -125,6 +125,32 @@ def test_the_sparse_moe_threshold(expect_error):
             RunConfig.from_env({rc.SPARSE_MIN_TOKENS_ENV: bad})
 
 
+@pytest.mark.parametrize("value", ["64", "1024", " 128 "])
+def test_the_sparse_moe_threshold_accepts_multiples_of_64(value):
+    """64 (the smallest), 1024 (the default, set explicitly) and surrounding blanks are taken."""
+    assert RunConfig.from_env({rc.SPARSE_MIN_TOKENS_ENV: value}).sparse_min_tokens == int(value)
+
+
+@pytest.mark.parametrize(
+    "value, message",
+    [
+        ("", "is set but empty"),
+        ("  ", "is set but empty"),
+        ("abc", "expected an integer"),
+        ("1e3", "expected an integer"),
+        ("64.0", "expected an integer"),
+        ("-64", "must be a positive multiple of 64"),
+        ("63", "must be a positive multiple of 64"),
+        ("1023", "must be a positive multiple of 64"),
+    ],
+)
+def test_the_sparse_moe_threshold_rejects(value, message, expect_error):
+    """An empty value raises instead of silently taking the default, and so does anything not a positive multiple of
+    64."""
+    with expect_error(ValueError, message):
+        RunConfig.from_env({rc.SPARSE_MIN_TOKENS_ENV: value})
+
+
 def test_bf16_gdn_state_needs_the_unfused_decode(expect_error):
     with expect_error(ValueError, "needs QWEN38_GDN_DECODE_FUSED=0"):
         RunConfig.from_env({rc.GDN_STATE_BF16_ENV: "1"})

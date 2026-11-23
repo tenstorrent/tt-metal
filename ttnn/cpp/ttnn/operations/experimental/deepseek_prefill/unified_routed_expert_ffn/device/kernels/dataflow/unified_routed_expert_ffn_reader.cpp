@@ -154,12 +154,13 @@ void kernel_main() {
     constexpr uint32_t d_in1_block_num_tiles = per_core_N_d * in0_block_w_d;
     constexpr uint32_t num_blocks_gu = K_gate_tiles / in0_block_w_gu;
     constexpr uint32_t num_blocks_d = K_down_tiles_loop / in0_block_w_d;
-    // The compute down-matmul tail-skips the last block's padding K-tiles when
-    // the down-K padding is confined to that block (padding < in0_block_w_d);
-    // then that weight is never read, so the reader can skip zeroing it (below).
-    // Derived from the same constants as the compute's d_last_block_w, so the two
-    // always agree. When false the matmul reads those rows and the fill stays.
+    // The compute down-matmul tail-skips the last block's padding K-tiles, so
+    // that weight is never read and the reader skips zeroing it (below).
+    // Invariant: K_down_tiles_loop is K_down_tiles rounded up to a whole block
+    // (the program factory TT_FATALs it), so the padding is always confined to
+    // the last block and every padding fill below is compiled out.
     constexpr bool down_k_tail_skip = (K_down_tiles_loop - K_down_tiles) < in0_block_w_d;
+    static_assert(down_k_tail_skip, "down K-loop must hold fewer than one block of padding (see the program factory)");
 
     constexpr uint32_t x_accessor_offset = 31;
     constexpr auto x_args = TensorAccessorArgs<x_accessor_offset>();

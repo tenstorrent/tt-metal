@@ -174,6 +174,20 @@ def env_flag(name, default=False, environ=None):
     return raw == "1"
 
 
+def env_int(name, default, environ=None):
+    """An integer setting: the default when unset. Set but empty or not an integer raises: an empty value is a
+    mistake in the launch line, not a request for the default."""
+    raw = _environ(environ).get(name)
+    if raw is None:
+        return default
+    if not raw.strip():
+        raise ValueError(f"{name} is set but empty: unset it for the default ({default})")
+    try:
+        return int(raw)
+    except ValueError:
+        raise ValueError(f"{name}={raw!r}: expected an integer") from None
+
+
 def hf_overrides(environ=None):
     """The QWEN38_HF_OVERRIDES value as set (the JSON of vLLM's --hf-overrides, or 'none'), None when unset."""
     return _environ(environ).get(HF_OVERRIDES_ENV) or None
@@ -267,7 +281,7 @@ class RunConfig:
             raise ValueError(
                 f"{GDN_STATE_BF16_ENV}=1 needs {GDN_DECODE_FUSED_ENV}=0: the fused GDN decode keeps fp32 state"
             )
-        sparse_min_tokens = int(_environ(environ).get(SPARSE_MIN_TOKENS_ENV) or cls.sparse_min_tokens)
+        sparse_min_tokens = env_int(SPARSE_MIN_TOKENS_ENV, cls.sparse_min_tokens, environ)
         if sparse_min_tokens < SPARSE_TOKEN_MULTIPLE or sparse_min_tokens % SPARSE_TOKEN_MULTIPLE:
             raise ValueError(
                 f"{SPARSE_MIN_TOKENS_ENV}={sparse_min_tokens}: must be a positive multiple of {SPARSE_TOKEN_MULTIPLE}"
