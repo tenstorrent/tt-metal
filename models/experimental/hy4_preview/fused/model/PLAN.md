@@ -2731,3 +2731,80 @@ core, built in 705 s on a loaded host). No timeout, no status left by any job.
 UTC, 12 s after `mf_dm_L6_P31_tr2` had started, and holds /dev/tenstorrent since (`board_quiet.sh` at 15:57:56: NOT
 QUIET). Our job ended normally with the figures above; no board job was started after it. Jobs 5 to 11 of section
 56 are not run.
+
+## 58. What the serving side asked of DecodeModel (fused/serve PLAN.md section 16), as built; the mesh's requirements; the jobs that remain (2026-11-23 16:35 UTC; mock only: the board is held by another user since 15:55)
+
+Additive: nothing of section 54's interface changed (`step(tokens, positions)` and `reset_row(row)` as before).
+
+    class DecodeModel:
+        supports_logits: bool                                   # the instance was built with keep_logits=True
+        supports_rewind: bool = False                           # see below: True only after test_rewind on the board
+        def step(self, tokens, positions, want_logits=False)    # True: (ids, read_logits()): host fp32 [8, vocab]
+        def reset_row(self, row, keep=0) -> None                # 0 <= keep <= the row's next position
+        @classmethod
+        def open(cls, trace_region_size=64 << 20, **kwargs)     # opens the 8x4 mesh, builds on it; trace=True by default HERE
+        def close(self) -> None                                 # release_trace(), hostwrites.uninstall(), the mesh if open() opened it
+    mesh_requirements() -> dict                                 # module level
+
+- **A rewind writes nothing** (`reset_row(row, keep=k)` is `_next[row] = k`), by the storage's rule: (1) the scan
+  masks by the context length, position + 1, written by the host before every step: keys above the row's position are
+  not entries (they are the "later positions present and not to be seen" of the attention half's golden test);
+  (2) a step at position k overwrites the row's latent row (the 656-byte row) and its index key (its bytes of the
+  32-row block, the other rows of the block as they are) of position k in every layer's P1, before that layer's scan
+  or P2 reads them; (3) a selection table the step before left is never read: layer 0 is a full-indexer layer, so
+  every P2 of a step reads a table a cut of the SAME step wrote. That is reasoning from the sources (I). The proof
+  on the device is `tests/test_decode_model.py test_rewind` (mock: `mf_dm_mock_L6_rw_tr`; NOT run on the board yet):
+  row 2 is fed 40 tokens, rewound to position 17 (inside a key block, 23 stale rows above it in two blocks) and
+  continued with 24 other tokens, the first two steps after the rewind program by program (every full layer's
+  selection must be exactly positions 0 .. k); then the same row is fed the 17 + 24 tokens afresh: tokens and logits
+  of the continuation must be equal in every bit; another row runs another conversation through all passes, a third
+  is rewound to its own next position. `supports_rewind` is False in the code until that job has passed; the
+  serving side must not rewind before.
+- **A failed pass raises out of `step`**: a stuck program by the operation timeout (ttnn's exception passes
+  through; in the traced form at the synchronize after the replay), an id outside the vocabulary, and
+  `status()` not at rest after every `check_every`-th step (default 1: every step; a bounded wait that ran out
+  leaves a status and wrong data without any exception of its own). What one `status()` read costs on the host
+  is not measured (about 200 small tensor reads over the 32 chips); `test_open` logs it; `check_every=0` turns it
+  off, n > 1 thins it.
+- **`open()`** opens the mesh as the tests' fixture does and defaults `trace=True` (the constructor's default stays
+  False); `close()` is plain calls in the calling thread (release the trace, take the host-write registry off ttnn,
+  close submeshes and the mesh, fabric config DISABLED) and is to be called once from the thread that built the
+  model. `tests/test_decode_model.py test_open` runs open / the serving warm-up / a conversation / close without
+  the test's mesh fixture.
+- **What the mesh must be opened with** (`mesh_requirements()`; read off the tests' fixture on the mock: root
+  conftest.py `mesh_device` with `dict(pb.device_params(), trace_region_size=64 << 20)` through
+  `tt_py_test_utils_common.device_params.get_updated_device_params`):
+| | value |
+|---|---|
+| mesh shape | (8, 4): all 32 chips, row-major (chip = 4 x mesh row + mesh column) |
+| MESH_DEVICE | "BHGLX" (models/common/device_utils.py's name of 32 Blackhole chips; this piece's tests give the shape, not the name: I) |
+| `ttnn.set_fabric_config` | FabricConfig.FABRIC_2D_TORUS_XY, FabricReliabilityMode.RELAXED_INIT, None, FabricTensixConfig.DISABLED, FabricUDMMode.DISABLED, FabricManagerMode.DEFAULT, a FabricRouterConfig with max_packet_payload_size_bytes = 12,352 (`pb.fabric_payload_size()`: the senders' chunks are sized by it; no TT_MESH_GRAPH_DESC_PATH) |
+| l1_small_size | 32,768 (`pb.SHARED_L1_SMALL`) |
+| trace_region_size | 67,108,864 in the tests (needed only with trace=True; the shared form's 78-layer step took 409,600 B a bank; `test_open` logs this form's) |
+| worker_l1_size | not given (the default: 1,427,520 B a core, which the L1 figures of section 53 are of) |
+| dispatch cores | DispatchCoreConfig(None, None, None): type WORKER, axis COL on Blackhole |
+  Also the process's environment: HY4_ROPE_PAIRING=interleaved (the constructor refuses anything else),
+  HY4_HF_MODEL (the checkpoint), the converted expert streams under /mnt/data/zni/hy4/kernel/weights/moe (tp32).
+  At rest after the mesh is closed: fabric config DISABLED (the fixture's `reset_fabric`).
+- **The warm-up the serving side runs is enough for the trace**: pass 1 (all 8 rows, token 0, position 0) runs
+  program by program and compiles everything; at pass 2 (position 1) the programs are captured and the pass is the
+  capture's first replay (with `want_logits=True`: HEAD's kept copy is in the trace); `reset_row` on every row
+  writes nothing. Every later pass is a replay. A pass launched through `step_probed` (tests) is never a replay.
+- `max_positions=16384` (2 frames a slot: 225 MB + 12 MB a chip at 78 layers) compiles (`test_open` on the mock);
+  the serving side's GPQA prompts (105 to 2,359 tokens) and their outputs must fit in it: `step` asserts the position.
+**The board jobs that remain, in order** (E, T as in section 56; each after `board_quiet.sh`, its mock named):
+| # | job (log) | command | mock |
+|---|---|---|---|
+| 1 | health pair 83 | `mk11_scripts/mk11_health.sh 83` (another user's process opened the device during our last job) | |
+| 2 | `mf_dm_L6_rw_tr` | `E HY4_DM_TRACE=1 TT_METAL_OPERATION_TIMEOUT_SECONDS=30 run_in_ktree.sh mf_dm_L6_rw_tr T -x -k "test_rewind or test_open"` (the rewind on the device; open / warm-up / close; what a status read costs); then `supports_rewind = True` | `mf_dm_mock_L6_rw_tr` |
+| 3 | `mf_dm_L6_rows_tr` | `E HY4_DM_TRACE=1 HY4_DM_CHECK_EVERY=16 TT_METAL_OPERATION_TIMEOUT_SECONDS=30 run_in_ktree.sh mf_dm_L6_rows_tr T -x -k test_rows` | `mf_dm_mock_L6_rows_tr2` |
+| 4 | `mf_dm_L6_P1022_tr` | `E HY4_DM_PROMPT=1022 HY4_DM_TRACE=1 HY4_DM_CHECK_EVERY=64 HY4_DM_PROBE_AT=127,128,129,255,256 HY4_TEST_TIMEOUT=1700 TT_METAL_OPERATION_TIMEOUT_SECONDS=30 run_in_ktree.sh mf_dm_L6_P1022_tr T -x -k test_golden` | `mf_dm_mock_L6_P1022_tr2` |
+| 5 | `mf_dm_L6_P3000_tr` | `E HY4_DM_PROMPT=3000 HY4_DM_TRACE=1 HY4_DM_CHECK_EVERY=64 HY4_TEST_TIMEOUT=1700 TT_METAL_OPERATION_TIMEOUT_SECONDS=30 run_in_ktree.sh mf_dm_L6_P3000_tr T -x -k test_golden` | `mf_dm_mock_L6_P3000_tr2` |
+| 6 | `mf_dm_L78_P31` | `E HY4_DM_LAYERS=78 HY4_DM_PROBE_EVERY=8 HY4_TEST_TIMEOUT=3000 HY4_JOB_TIMEOUT=3400 run_in_ktree.sh mf_dm_L78_P31 T -x -k test_golden` | `mf_dm_mock_L78` |
+| 7 | `mf_dm_L78_P31_tr` | `E HY4_DM_LAYERS=78 HY4_DM_TRACE=1 HY4_TEST_TIMEOUT=3000 HY4_JOB_TIMEOUT=3400 run_in_ktree.sh mf_dm_L78_P31_tr T -x -k test_golden` | `mf_dm_mock_L78_tr` |
+| 8 | `mf_dm_L78_free_tr` | the same with `-k test_free` | `mf_dm_mock_L78_tr` |
+| 9 | `mf_dm_L78_rows_tr` | the same with `-k test_rows` | `mf_dm_mock_L78_tr` |
+| 10 | `mf_dm_L78_P1022_tr` | `E HY4_DM_LAYERS=78 HY4_DM_PROMPT=1022 HY4_DM_TRACE=1 HY4_DM_CHECK_EVERY=64 HY4_DM_PROBE_AT=128 HY4_TEST_TIMEOUT=3000 HY4_JOB_TIMEOUT=3400 run_in_ktree.sh mf_dm_L78_P1022_tr T -x -k test_golden` | `mf_dm_mock_L78_P1022_tr` |
+| 11 | `mf_dm_L78_open` | `E HY4_DM_LAYERS=78 HY4_TEST_TIMEOUT=3000 HY4_JOB_TIMEOUT=3400 run_in_ktree.sh mf_dm_L78_open T -x -k test_open` (the serving side's start: layers 78, keep_logits, 16,384 positions, the warm-up) | `mf_dm_mock_L78_open` |
+(HY4_JOB_TIMEOUT is raised where a job may pass 30 minutes: the script's own `timeout` must never end a job that
+has the device open.)
