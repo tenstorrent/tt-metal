@@ -123,8 +123,10 @@ class ScriptedChatModel(ScriptedModel):
         template = compile_template((d / "chat_template.jinja").read_text())
         rendered = template.render(messages=[{"role": "user", "content": "x"}], add_generation_prompt=True)
         header = rendered[rendered.rindex(cfg["bos_token"]) :]
-        self.header = self.tokenizer.encode(header, add_special_tokens=False).ids[:3]  # <bos> assistant <middle>
-        assert self.tokenizer.decode(self.header, skip_special_tokens=False).endswith("assistant" + "<｜hy_middle:opensource｜>")
+        ids = self.tokenizer.encode(header, add_special_tokens=False).ids
+        middle = self.tokenizer.token_to_id("<｜hy_middle:opensource｜>")
+        self.header = ids[: ids.index(middle) + 1]  # <bos> assistant <middle>
+        assert self.tokenizer.decode(self.header, skip_special_tokens=False) == cfg["bos_token"] + "assistant<｜hy_middle:opensource｜>"
         self.reply = reply or gpqa_reply
         self._replies = {}  # prompt ids -> reply ids
         super().__init__(rows=rows, max_positions=max_positions, next_token=self._next, pass_s=pass_s, **kw)
