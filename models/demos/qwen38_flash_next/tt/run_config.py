@@ -37,6 +37,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_HF_OVERRIDES           | RoPE without vLLM (none: config.json's)    | YaRN    |
 | QWEN38_PREFIX_CACHE           | prefix caching on the vLLM server          | 0       |
 | QWEN38_PREFIX_CACHE_SNAPSHOTS | GDN / PLE state snapshots per user (cache) | 4       |
+| QWEN38_SPEC_GDN_SCAN          | GDN prefix-slot scan in verify steps       | 0       |
 | QWEN35_GDN_STATE_BF16         | bf16 GDN recurrent state (not supported)   | 0       |
 | QWEN35_GDN_DECODE_BF16        | bf16 unfused GDN decode (not supported)    | 0       |
 
@@ -139,6 +140,10 @@ GDN_DECODE_BF16_ENV = "QWEN35_GDN_DECODE_BF16"
 # (DRAM per chip: the model logs it).
 PREFIX_CACHE_ENV = "QWEN38_PREFIX_CACHE"
 PREFIX_CACHE_SNAPSHOTS_ENV = "QWEN38_PREFIX_CACHE_SNAPSHOTS"
+# Speculative verify steps run the GDN recurrence of all k + 1 inputs in one program that keeps every prefix state in a
+# slot (tt/fused/gdn_verify.py, tt/gdn_slots.py), instead of k + 1 gdn_decode calls, state snapshots and a commit.
+# Off by default: its kernels have never run on the Galaxy (phase99 Round 2: unvalidated, never compiled).
+SPEC_GDN_SCAN_ENV = "QWEN38_SPEC_GDN_SCAN"
 
 # Every variable this module reads: no other Flash-Next code may read them.
 SWITCH_ENVS = (
@@ -174,6 +179,7 @@ SWITCH_ENVS = (
     FUSED_CANDIDATES_ENV,
     DEVICE_TOKEN_FEEDBACK_ENV,
     DEVICE_SAMPLING_ENV,
+    SPEC_GDN_SCAN_ENV,
 )
 
 # The model card's YaRN (factor 4 over 262,144 positions = 1,048,576), as the serving spec's --hf-overrides.
@@ -453,6 +459,8 @@ class RunConfig:
     # tests/test_device_sampling.py::test_device_sampling_distribution_galaxy shows the gap at the serving settings
     # (T 1.0, top_k 20, top_p 0.95) within sampling noise.
     device_sampling: bool = False
+    # Off until the gdn_verify kernels are validated on the Galaxy (SPEC_GDN_SCAN_ENV): they have never compiled.
+    spec_gdn_scan: bool = False
 
     @classmethod
     def from_env(cls, environ=None):
@@ -499,6 +507,7 @@ class RunConfig:
             fused_candidates=env_flag(FUSED_CANDIDATES_ENV, default=True, environ=environ),
             device_token_feedback=env_flag(DEVICE_TOKEN_FEEDBACK_ENV, default=True, environ=environ),
             device_sampling=env_flag(DEVICE_SAMPLING_ENV, environ=environ),
+            spec_gdn_scan=env_flag(SPEC_GDN_SCAN_ENV, environ=environ),
         )
 
     def apply_to_args(self, args):
@@ -506,7 +515,8 @@ class RunConfig:
         into Qwen38GatedDeltaNet(decode_fused=...), the moe_* fields into MoEConfig.from_args, args.hc_fused and
         args.hc_fused_prefill into HyperConnection(fused=..., fused_prefill=...), decode_matmul_configs into the MoE,
         QSA indexer, GDN and attention decode configs, args.boundary_fused into the layer's DecodeBoundary); the weight
-        loaders and layers read args.fused_input_proj, the model args.fused_candidates."""
+        loaders and layers read args.fused_input_proj, the model args.fused_candidates. args.spec_gdn_scan into
+        Qwen38GatedDeltaNet(prefix_scan=...)."""
         args.gdn_decode_fused = self.gdn_decode_fused
         args.fused_input_proj = self.fused_projections
         args.ngram_preload = self.ngram_preload
@@ -529,6 +539,7 @@ class RunConfig:
         # (decoder_layer.projection_decode_configs).
         args.decode_matmul_configs = self.decode_matmul_configs
         args.fused_candidates = self.fused_candidates
+        args.spec_gdn_scan = self.spec_gdn_scan
 
     def as_dict(self):
         return asdict(self)

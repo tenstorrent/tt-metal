@@ -52,6 +52,7 @@ class SlotVerifyTrace:
         self.drafts = None  # the MTP head's drafts of the last step [rows, cols, k + 1] (draft j follows pick j)
         self._pending = None
         self._compiled = {}  # QSA width -> its input sets, compiled but not captured yet
+        model.prepare_gdn_scan(k)  # before any capture: the traces read the prefix slots where they are
         model.verify_traces.append(self)
 
     def width(self, active, positions=None):
@@ -107,6 +108,8 @@ class SlotVerifyTrace:
         kept = torch.where(active, torch.as_tensor(kept, dtype=torch.long), k + 1)
         assert bool(((kept >= 1) & (kept <= k + 1)).all()), f"kept {kept.tolist()} outside 1..{k + 1}"
         t0 = time.perf_counter()
+        # Every step with the GDN prefix scan: each user's slot (a small write, queued behind the verify replay).
+        model.select_gdn_slots(kept)
         if bool((kept <= k).any()):
             self.masks.write(kept)
             # Not waited for: the next step's input writes queue behind it on DECODE_CQ (in order), so the host

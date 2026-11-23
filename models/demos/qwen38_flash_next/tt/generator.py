@@ -339,6 +339,7 @@ class Qwen38FlashNextGenerator:
                     out[i].append(t)
                     done[i] = (stop_at_eos and t in eos) or len(out[i]) == max_new_tokens
         decode_s = time.perf_counter() - t0
+        model.settle_gdn_slots()  # the GDN prefix scan's states back into the live slot, for whatever runs next
         rate = accepted.float() / (k * active_steps.clamp(min=1)).float()
         # Per user, not lockstep: the tokens a user got per verify step it took (its own rate; with continuous
         # batching a finished user's slot takes a new request, so the mean user's rate is the serving rate).

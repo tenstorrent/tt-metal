@@ -49,6 +49,16 @@ def mixer_rollback_states(layer):
     return [(f"{i} qsa block sum", att.indexer._acc, CHIP_USER)]
 
 
+def verify_recorded_states(layer):
+    """What a one-pass verify step snapshots after each input of the layer: mixer_rollback_states, but for a GDN layer
+    with the prefix scan (Qwen38GatedDeltaNet.scan_ready) the recurrent state, which the scan leaves in prefix slot t
+    (tt/gdn_slots.py). commit_device skips a state the snapshots do not hold."""
+    states = mixer_rollback_states(layer)
+    if layer.is_linear and layer.attention.scan_ready:
+        return [s for s in states if s[1] is not layer.attention._row_rec]
+    return states
+
+
 def ple_rollback_states(layer):
     """The PLE layer's conv history: [(name, tensor, layout)]; [] for the other layers."""
     if layer.ple is None:
@@ -228,12 +238,18 @@ class _Verifier:
     """Verify steps of k drafts on a slot-users model (Qwen38FlashNextModel(slot_users=True)), eager: verify() runs a
     step, commit() keeps each user's state after its accepted inputs."""
 
+    # Whether the step's GDN layers run the prefix scan when it is switched on (one pass), so commit() writes each
+    # user's slot instead of rolling the recurrent state back (tt/gdn_slots.py).
+    uses_gdn_slots = False
+
     def __init__(self, model, k):
         assert model.slots is not None, "speculative decoding runs on the one-user-per-chip layout"
         assert k >= 1, f"k={k}"
         self.model = model
         self.k = k
         self._pending = None
+        if self.uses_gdn_slots:
+            model.prepare_gdn_scan(k)
 
     def verify(self, tokens, active):
         """tokens int [rows, cols, k + 1]: each slot's inputs (its last emitted token, then its drafts); active bool
@@ -267,6 +283,8 @@ class _Verifier:
         kept = torch.where(active, torch.as_tensor(kept, dtype=torch.long), k + 1)
         try:
             assert bool(((kept >= 1) & (kept <= k + 1)).all()), f"kept {kept.tolist()} outside 1..{k + 1}"
+            if self.uses_gdn_slots:
+                model.select_gdn_slots(kept)  # every step: the slot of each user's kept state
             if bool((kept <= k).any()):
                 select_states(model, snapshots, kept)
                 restore_contexts(model, contexts, kept, k)
@@ -282,6 +300,7 @@ class OnePassVerifier(_Verifier):
     loaded, drafts holds its drafts of the last step ([rows, cols, k + 1]: draft j follows pick j)."""
 
     drafts = None
+    uses_gdn_slots = True
 
     def _run(self, tokens, active):
         picks, vpass, contexts, self.drafts = self.model.verify_slots(tokens, active)

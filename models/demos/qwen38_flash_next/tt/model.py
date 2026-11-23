@@ -45,6 +45,7 @@ from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecod
 from models.demos.qwen38_flash_next.tt.device_memory import dram_line, dram_per_chip
 from models.demos.qwen38_flash_next.tt.device_sampling import DeviceSampler
 from models.demos.qwen38_flash_next.tt.gdn import gdn_state_dtype
+from models.demos.qwen38_flash_next.tt.gdn_slots import GdnSlotSelection, selection_after_commit
 from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection, expand_streams
 from models.demos.qwen38_flash_next.tt.lm_head_topk import LMCandidatesOp
 from models.demos.qwen38_flash_next.tt.moe import MoEConfig
@@ -418,6 +419,7 @@ class Qwen38FlashNextModel:
         # which no variant that has never run may run.
         self.decode_trace = None
         self.verify_traces = []  # spec_trace.SlotVerifyTrace of each k: the speculative verify steps' traces
+        self.gdn_selection = None  # GdnSlotSelection with the GDN prefix scan (prepare_gdn_scan)
         self._warm_shapes = set()
         # A decode step looks its RoPE rows up in this table on device (decode_slots_device). Allocated here: a tensor
         # allocated after a trace capture may sit where the trace keeps its temporaries.
@@ -516,6 +518,51 @@ class Qwen38FlashNextModel:
 
         self.mtp = Qwen38MtpHead(self, checkpoint.mtp(), cache_dir=cache_dir)
         return self.mtp
+
+    # ------------------------------------------------- GDN prefix slots of verify steps (QWEN38_SPEC_GDN_SCAN)
+    def _gdn_mixers(self):
+        """Every GDN of the model, the MTP head's included."""
+        layers = list(self.layers) + ([self.mtp.layer] if self.mtp is not None else [])
+        return [layer.attention for layer in layers if layer.is_linear]
+
+    def prepare_gdn_scan(self, k):
+        """Prefix slots for verify steps of up to k drafts in every GDN with the scan switched on (tt/gdn_slots.py);
+        nothing when it is off. Grows the slots only before any trace exists (the traces read them where they are);
+        runs the settle program once so it is compiled before any capture."""
+        mixers = [m for m in self._gdn_mixers() if m.prefix_scan and m.decode_fused]
+        if not mixers or self.slots is None:
+            return
+        if self.gdn_selection is None:
+            self.gdn_selection = GdnSlotSelection(self.mesh, self.rows, self.cols)
+        grows = self.gdn_selection.slots < k + 1
+        if grows or any(m._row_ahead is None for m in mixers):
+            assert not self.traces_exist(), f"GDN prefix slots for k={k} after a trace was captured: prepare first"
+            self.settle_gdn_slots()
+            for m in mixers:
+                m.enable_prefix_slots(self.gdn_selection, max(k, self.gdn_selection.slots - 1))
+            self.gdn_selection.slots = max(k + 1, self.gdn_selection.slots)
+            self._settle_all(mixers)  # compiles it (sel = 0: the identity into the live slot)
+            logger.info(
+                f"GDN prefix slots: {self.gdn_selection.slots} per user, "
+                f"{sum(m.prefix_slot_bytes() for m in mixers) / 2**20:.0f} MiB per chip"
+            )
+
+    def select_gdn_slots(self, kept):
+        """After a verify step with the prefix scan: kept int [rows, cols] (1 .. k + 1 inputs kept; k + 1 for a user
+        without inputs) -> each user's next pass starts from slot kept - 1. Nothing without the scan."""
+        if self.gdn_selection is not None:
+            self.gdn_selection.write(selection_after_commit(kept))
+
+    def settle_gdn_slots(self):
+        """Every user's GDN state back into the live slot (before plain decode, prefill or the prefix cache read it);
+        nothing when every user's state is there already."""
+        if self.gdn_selection is not None and self.gdn_selection.pending:
+            self._settle_all([m for m in self._gdn_mixers() if m.scan_ready])
+
+    def _settle_all(self, mixers):
+        for m in mixers:
+            m.settle_slots()
+        self.gdn_selection.write(torch.zeros(self.rows, self.cols, dtype=torch.long))
 
     def embed_tokens(self, tokens, ids=None):
         """Host token ids [rows, N] -> their embeddings [1, 1, N, H] (row r's on mesh row r, full width on every chip
@@ -1127,6 +1174,7 @@ class Qwen38FlashNextModel:
         vLLM no longer holds). A live user in `slot` itself is replaced."""
         table = self.slots
         assert table is not None, "prefill_slot_split needs slot_users=True"
+        self.settle_gdn_slots()
         tokens = torch.as_tensor(tokens, dtype=torch.long).reshape(-1)
         self._check_tokens(tokens, f"prefill_slot_split slot {slot}")
         n = tokens.numel()
@@ -1409,6 +1457,7 @@ class Qwen38FlashNextModel:
         an iterable of positions also does) snapshots a user's state at those positions (passes also end there)."""
         table = self.slots
         assert table is not None, "prefill_slots needs slot_users=True"
+        self.settle_gdn_slots()
         assert prompts, "no prompts"
         index = getattr(self, "prefix_cache", None)
         save_at = {
@@ -2608,6 +2657,7 @@ class Qwen38FlashNextModel:
     def decode_slots_outputs(self, tokens, active):
         """As decode_slots -> DecodeStepOutputs: the step's device outputs, read back on demand (greedy ids,
         sampling candidates and / or the full logits). The caller closes it."""
+        self.settle_gdn_slots()  # compiled by prepare_gdn_scan: outside the new-program check either way
         width = self.decode_width(active)
         keys = self.ensure_warm({("decode", width)})
         programs = self._program_count()

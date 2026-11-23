@@ -149,6 +149,9 @@ class _SelectorModel:
     def reset_state(self):
         self.calls.append(("reset_state",))
 
+    def settle_gdn_slots(self):  # no GDN prefix slots (Qwen38FlashNextModel.prepare_gdn_scan never ran)
+        pass
+
 
 def test_prefill_one_prompt_selects_path():
     select = Qwen38FlashNextModel.prefill_one_prompt

@@ -52,7 +52,11 @@ from models.demos.qwen38_flash_next.tt.qsa_indexer import IndexerConfig
 from models.demos.qwen38_flash_next.tt.row_split import zero_
 from models.demos.qwen38_flash_next.tt.slot_attention import Qwen38SlotAttention
 from models.demos.qwen38_flash_next.tt.slots import per_chip, per_chip_local
-from models.demos.qwen38_flash_next.tt.spec_verify import mixer_rollback_states, ple_rollback_states
+from models.demos.qwen38_flash_next.tt.spec_verify import (
+    mixer_rollback_states,
+    ple_rollback_states,
+    verify_recorded_states,
+)
 
 # GDN, and gated attention with the QSA indexer (Qwen38Attention).
 SUPPORTED_LAYER_TYPES = ("linear_attention", "indexed_attention")
@@ -209,6 +213,7 @@ class Qwen38FlashNextDecoderLayer:
                 tt_ccl,
                 decode_fused=decode_fused,
                 decode_matmul_configs=projection_decode_configs(args, slot_users),
+                prefix_scan=getattr(args, "spec_gdn_scan", False),
             )
             if slot_users is not None:
                 self.attention.init_users(slot_users)
@@ -551,7 +556,7 @@ class Qwen38FlashNextDecoderLayer:
         after each input is recorded for the rollback."""
         if self.is_linear and self.attention.decode_fused:  # one call: the projections take every input's rows
             return self.attention.forward_verify_row(
-                x, slots.steps[0].keep, slots.n_tokens, lambda t: slots.record(t, mixer_rollback_states(self))
+                x, slots.steps[0].keep, slots.n_tokens, lambda t: slots.record(t, verify_recorded_states(self))
             )
         parts = []
         for t, step in enumerate(slots.steps):
