@@ -711,3 +711,157 @@ layers=78, max_positions=65_536, trace=False, keep_logits=False, ...)`, `rows`, 
 - The plugin class on the device: everything under "NOT proven" in 13.3, the environment question first.
 - Tool-call parsing in `decode_server.py` (the plugin path gets vLLM's `hy_v4` parser for free), the
   `r1_gpqa_diamond` form (10.1), a sampler on the device (the class samples on the host from logits).
+
+## 18. `vllm serve` with the plugin class: the environment, the host run, the stop, the board launcher (2026-11-23 19:18 UTC)
+
+State: everything below ran on the host with the MOCK Galaxy (`TT_METAL_MOCK_CLUSTER_DESC_PATH`) and with the device
+nodes hidden from the whole process tree (a private mount namespace with an empty tmpfs over `/dev/tenstorrent`);
+no device was opened, the Galaxy lock was never taken. (M) measured, (I) inferred. This section replaces the "NOT
+proven" list of 13.3 for everything but the device.
+
+### 18.1 The environment (`vllm_env.sh`)
+
+One process imports vLLM, the TT plugin and the Hy4 kernel build's ttnn with NO new environment:
+
+- the interpreter of the MiMo tree's environment, `/mnt/data/zni/mm/tt-metal/python_env` (vLLM 0.31.0 "empty" build;
+  `vllm_tt_plugin` editable from `/mnt/data/zni/mm/vllm-tt-plugin`, 5b0ad0c), used as it is, nothing in it changed;
+- `PYTHONPATH=<tree>:/mnt/data/zni/hy4/kernel/tt-metal/ttnn:/mnt/data/zni/hy4/kernel/tt-metal/tools` and
+  `TT_METAL_HOME` = `TT_METAL_RUNTIME_ROOT` = that build: `PYTHONPATH` comes before the environment's own editable
+  ttnn (the MiMo tree's), so `import ttnn` is the kernel build's.
+
+(M) In that process: `ttnn.__file__` = `/mnt/data/zni/hy4/kernel/tt-metal/ttnn/ttnn/__init__.py`; every Tenstorrent
+library mapped is from `/mnt/data/zni/hy4/kernel/tt-metal/build_Release/lib` (`_ttnncpp.so`, `libtt_metal.so`,
+`libtt-umd.so.0.9.16`, `libtt_stl.so`, `libtracy`) + `ttnn/_ttnn.so`; vLLM 0.31.0 and the plugin from the MiMo
+environment; on the mock `ttnn.cluster.get_cluster_type()` = BLACKHOLE_GALAXY, 32 devices ("Currently using mock
+cluster descriptor, all device driver calls will be mocked"). Why it works: both environments are the SAME
+interpreter (uv's CPython 3.10.19) with the same torch 2.11.0+cpu, numpy 1.26.4, transformers 5.12.1.
+(I) What it rests on: nobody changing the MiMo environment under it. Importing `generator_vllm.py` (it builds the
+`fabric_config` capability from ttnn objects) does not touch the cluster (M: no "Opening user mode device driver").
+
+### 18.2 What the class needed for the real engine (two things the unit harness of 13.3 could not show)
+
+- vLLM's `ModelConfig` refused the launch ("This model does not support `--runner generate`"): the override
+  registers the class under the checkpoint's own architecture name too, so vLLM's `is_text_generation_model`
+  inspects THIS class, not upstream's torch `HYV4ForCausalLM`. Three never-called shims (`embed_input_ids`,
+  `forward(input_ids, positions)`, `compute_logits`) and `**kwargs` on `__init__`, as tt-metal's Gemma4 class has.
+- `model_capabilities["fabric_config"]`: `{config: FABRIC_2D_TORUS_XY, reliability_mode: RELAXED_INIT, router_config:
+  max_packet_payload_size_bytes 12,352}`, which the plugin's worker passes to `ttnn.set_fabric_config` before it opens
+  the mesh; with `MESH_DEVICE="(8,4)"` and `--additional-config {"tt": {"trace_mode": "decode_only",
+  "sample_on_device_mode": "decode_only", "trace_region_size": 67108864, "l1_small_size": 32768,
+  "dispatch_core_axis": "col"}}` that is `decode_model.mesh_requirements()`. (M, engine log on the mock: "Attempting to
+  open mesh device with grid shape (8, 4)", "Setting fabric config: {'config': FabricConfig.FABRIC_2D_TORUS_XY,
+  'reliability_mode': FabricReliabilityMode.RELAXED_INIT, 'router_config': ...}", "multidevice with 32 devices and grid
+  (8, 4) is created".) When the model built is the device model the class asserts the payload and the mesh shape
+  against `mesh_requirements()`.
+- `release_persistent_capture()` now calls the model's `close()` when it has one (the device model's releases its
+  trace and its host-write registry and leaves a mesh it did not open to the plugin).
+
+### 18.3 Threads, and the stop
+
+- (M, the class logs it; mock) The plugin calls the model in the ENGINE process's main thread throughout:
+  "HYV4ForCausalLM built in pid N thread MainThread (the main thread)", the same for the first prefill pass, the first
+  decode pass and the release. (M, source: vLLM `v1/engine/core.py` `run_engine_core` is the engine process's target:
+  it builds `EngineCoreProc` (executor -> `TTWorker.init_device` -> `open_mesh_device`), runs `run_busy_loop()` and, in
+  its `finally`, `engine_core.shutdown()` -> `TTWorker.shutdown` -> `release_persistent_capture`, `close_mesh_device`.)
+  So the thread that opens the mesh is the one that closes it and the one the engine process exits in: the condition
+  the lead found on the board for `decode_server.py` holds by construction (I for the device: the abort itself,
+  "pthread_mutex_unlock failed() for mutex CHIP_IN_USE_n_PCIe", cannot occur on the mock, which takes no chip locks).
+- **MiMo's runs on this host say nothing about a clean close** (M, `/home/ttuser/zni/mm/mm031/runs`, 72 engine logs):
+  0 contain that abort, but all 58 engines that reached a shutdown were FORCE-KILLED ("Process manager: force killing
+  remaining process EngineCore", in the same second as the SIGTERM); the only 2 logs in which a process closed the
+  cluster itself are failed starts. The reason is vLLM's default `--shutdown-timeout 0`: the API server sends the
+  engine SIGTERM and kills it at once (`v1/utils.py shutdown`: deadline = now + timeout).
+- (M, mock, twice) With `--shutdown-timeout 0` and this class the engine is killed in the MIDDLE of its teardown:
+  the class has released the model, the cluster is never closed. With `--shutdown-timeout N > 0`: "mode=drain",
+  requests in flight run to their end, the engine leaves its loop, releases the model, closes the cluster
+  ("Closing user mode device drivers ... Cluster destructor completed") and exits; no force kill. `vllm_env.sh` sets
+  3600. The price: a stop waits for the requests in flight (a 250-token request was served to its end after the
+  SIGTERM); if N runs out, the engine IS killed, so N must stay above the longest request (16,384 passes at 51 ms =
+  14 min) and a hurried stop closes the client connections first.
+
+### 18.4 `vllm serve` end to end on the host (`serve_vllm_host.sh scripted|host [port]`)
+
+(M) `HY4_VLLM_SERVE=1 pytest tests/test_vllm_serve_host.py`: 9 cases, 60 s, the real engine (API server + engine
+process, vLLM's scheduler under the plugin's lane coordinator, the tokenizer and chat template of the checkpoint,
+`--reasoning-parser hy_v4`) over `ScriptedChatModel`, every answer held against `decode_server.py` on the same model:
+- chat, greedy: the prompt ids (the chat template) and the generated ids are equal (vLLM lists the closing EOS,
+  `decode_server.py` counts it), content and reasoning equal (the `hy_v4` parser splits where the server does),
+  `finish_reason` stop, prompt / completion / reasoning token counts equal (41 + 34, 15 reasoning); `no_think`; a
+  system message with an earlier turn; `max_tokens` (cut inside the think block: content null) and
+  `max_completion_tokens`; streamed (reasoning and content deltas, the usage chunk); `/v1/completions`.
+- 20 different questions at once on 8 rows: 20 of 20 id for id.
+- A sampled request, temperature 0.5: the step goes to vLLM's host sampler on the class's logits (the class logs
+  "first pass with logits for the host sampler"): over 6 seeds 25 of 198 ids are the scripted runner-up (expected
+  0.119 x 198 = 24) and none is anything else; the same seed draws the same ids. NOTE: a request without a temperature
+  is sampled at 0.9 under vLLM (the checkpoint's `generation_config.json`), where `decode_server.py` is greedy.
+- `logprobs` / `top_logprobs` are served (from the logits), which `decode_server.py` refuses.
+- `sample_on_device_mode: "all"` instead of MiMo's `"decode_only"`: a greedy request then never asks for logits (the
+  prefill's token is the model's id too); a sampled one still does.
+- SIGTERM: "mode=drain", released in the engine's main thread, cluster closed by the engine, exit 0.
+
+(M) `HY4_VLLM_SERVE_HOST=1`: the same over `HostDecodeModel` (2 layers of the real checkpoint, 8 threads; log
+`/mnt/data/zni/hy4/logs/serve_vllm_host_L2.log`): three requests at once (chat, `no_think`, completion; 8 tokens
+each, served in 44 s) return exactly `reference_generate`'s ids for the prompt ids vLLM reports.
+
+### 18.5 The board launcher (`serve_vllm_board.sh <log-name> [port]`), NOT started on the board
+
+Lock (`galaxy.lock`, fd 9; waits, or exit 75 with `HY4_LOCK_WAIT=0`), then under the lock the other-user check and
+`board_quiet.sh` (exit 75 when not quiet), the environment (`vllm_env.sh` + `TT_METAL_OPERATION_TIMEOUT_SECONDS`
+120), `vllm serve` as a CHILD with its output in `/mnt/data/zni/hy4/logs/<log-name>.log`. The launcher keeps the lock
+until the API server and every process it ever had as a child (the engine) are gone; SIGTERM / SIGINT to the launcher
+sends ONE SIGTERM to the API server (later signals are logged and ignored); it never kills anything.
+
+(M) `tests/test_serve_vllm_board.py` (3 cases, 65 s; `HY4_VLLM_DRY=scripted`: the same script on the mock with the
+scripted model, a lock / log directory / quiet check of the test's own; a dry run refuses the real lock): the lock is
+the launcher's while the server lives; SIGTERM with a 250-token request in flight (and a second SIGTERM half a second
+later): the request is served to its end, no force kill, released in the engine's main thread, then the cluster
+closed, then "the API server and every process it started are gone; the lock is released", exit 0, the engine pid
+gone before the lock was free; not quiet: exit 75, nothing started; `--shutdown-timeout 0`: the engine is force-killed
+(18.3) and the launcher still waits for it to be gone.
+
+(M) `HY4_VLLM_DRY=device HY4_LAYERS=2`, by hand, pinned to 8 cores (log
+`scratchpad/serve/dry_device/dev_mock.log`): the REAL `DecodeModel` built by the class on the mock mesh the PLUGIN
+opened ("DecodeModel: 2 layers (2 full-indexer: [0, 1]), 16384 positions a row (2 frames) ... built in 86 s; L1 tensors
+570688 B per core"), the plugin's warmup through the class 21 s (two passes: compile, capture), a greedy chat request
+(22 prompt passes, 6 decode passes; ids 0: the mock executes nothing) and a temperature-0.5 one (logits from
+`read_logits`, uniform on the mock), then SIGTERM: `close()` through `release_persistent_capture`, cluster closed,
+exit 0 in 4 s. Kernels were JIT-compiled into the shared cache (`/mnt/data/zni/hy4/kernel/jit-cache`) for this
+tree's path. What the mock does not show: anything a chip does.
+
+### 18.6 What to run on the board (the lead; nothing of this was run)
+
+First job, 6 layers (the board free, i.e. after the GPQA run; the script takes the lock and runs the quiet check):
+
+    cd /mnt/data/zni/hy4/kernel/wt-serve          # or the integration tree once this branch is merged there
+    HY4_LAYERS=6 models/experimental/hy4_preview/fused/serve/serve_vllm_board.sh vllm_dev_L6 18760 &
+    # wait for "Application startup complete" in /mnt/data/zni/hy4/logs/vllm_dev_L6.log (model build + 2 warm-up passes)
+    curl -s localhost:18760/v1/chat/completions -H 'content-type: application/json' -d '{"model": "tencent/Hy4-preview",
+      "messages": [{"role": "user", "content": "<the prompt of your 6-layer decode_server.py job>"}],
+      "temperature": 0, "max_tokens": 32, "return_token_ids": true}'
+    #   expect: prompt_token_ids and token_ids equal to decode_server.py's for the same prompt at 6 layers
+    curl ... the same with "temperature": 0.5, "seed": 1, "max_tokens": 16       # host sampling: one logits read a pass
+    kill -TERM <the pid the script printed>       # then read the log's end
+
+What to look for in the log, in order: "multidevice with 32 devices and grid (8, 4) is created"; "HYV4ForCausalLM built
+in pid N thread MainThread (the main thread)"; "init engine (... warmup model) took"; per request the plugin's lines;
+after the SIGTERM "mode=drain", "HYV4ForCausalLM released in ... (the main thread)", "Closing user mode device
+drivers", "Cluster destructor completed", NO "force killing", NO "pthread_mutex_unlock failed", and the launcher's
+"exit=0: ... the lock is released". This will be the first time on this host that a vLLM engine closes a real mesh
+itself (18.3). Then the model: `serve_vllm_board.sh vllm_dev_L78 18760` (the default is 78 layers), and
+`gpqa/run_gpqa.sh --base-url http://127.0.0.1:18760/v1 --out ...`: through vLLM the task's temperature 0.5 is
+HONOURED (host sampling), so that is the team's protocol itself, at the price below.
+
+Open for the device (I):
+- **The cost of a pass with logits.** A sampled request reads `[8, 120832]` fp32 from the device every pass
+  (`step(want_logits=True)` -> `read_logits()`); fused/model PLAN.md 59 measured a STATUS read at 0.42 to 0.48 s. If a
+  logits read is of that order, sampled serving is some 10 times slower than the 51 ms greedy pass (a GPQA run at
+  temperature 0.5 with 8,393 tokens a question: 198 x 8,393 / 8 passes at 0.45 s = 26 h against 2.9 h at 51 ms). Measure it in the first job (the two curls above).
+  Greedy requests avoid it: `"sample_on_device_mode": "all"` (HY4_TT_CONFIG; 18.4) removes even the one read per
+  request. A device sampler (top-k candidates per chip, as MiMo's) is what would make sampling cheap.
+- A prompt of N tokens holds every generating row for N passes (13.2): with 8 GPQA rows in flight a new question's
+  228-token prompt stalls the others for 12 s; `decode_server.py` does not have this.
+- `DecodeModel`'s status read every `check_every` passes and its `slow_pass_s` rule run inside the plugin's step:
+  a failed pass raises out of `prefill_forward` / `decode_forward`, the engine dies ("EngineCore encountered a fatal
+  error"), and its `finally` still runs the shutdown above (I: not exercised).
+- Nothing else is asked of the device model or of the lead's server change: the class uses `DecodeModel(mesh, ...)`,
+  `step(..., want_logits)`, `reset_row(row, keep)`, `close()`, `mesh_requirements()` as they are.

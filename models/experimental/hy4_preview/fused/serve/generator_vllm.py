@@ -45,7 +45,9 @@ from __future__ import annotations
 
 import importlib
 import json
+import logging
 import os
+import threading
 from typing import Optional, Sequence
 
 import torch
@@ -55,6 +57,39 @@ MODEL_ENV, MODEL_ARGS_ENV = "HY4_VLLM_MODEL", "HY4_VLLM_MODEL_ARGS"
 # keywords of the plugin's calls that carry nothing this model reads (KV addressing is the model's own; a penalty
 # history is only sent for device penalties, which are not declared)
 _IGNORED = {"page_tables_per_layer", "prompt_tokens", "output_tokens", "finishing_slots", "rope_deltas_all_users"}
+
+
+log = logging.getLogger("vllm.tt.hy4")  # under vLLM's logger: its handlers print it
+
+# What the device model's mesh is opened with (fused/model/decode_model.py mesh_requirements(); checked against it
+# when that model is the one built): the plugin's worker opens the mesh, with its hardware defaults overlaid by the
+# class's ``fabric_config`` and the launch's --additional-config (trace_region_size, l1_small_size).
+FABRIC_PAYLOAD_BYTES = 12352
+MESH_SHAPE = (8, 4)
+
+
+def _fabric_config():
+    """``ttnn.set_fabric_config`` keyword arguments for ``model_capabilities["fabric_config"]``: the 2D torus with
+    relaxed init and the packet payload the model's senders are sized by. None where there is no real ttnn (the
+    plugin's host stub, an environment without ttnn): nothing can open a mesh there."""
+    try:
+        import ttnn
+    except ImportError:
+        return None
+    if not hasattr(ttnn, "FabricRouterConfig"):
+        return None
+    router = ttnn.FabricRouterConfig()
+    router.max_packet_payload_size_bytes = FABRIC_PAYLOAD_BYTES
+    return {
+        "config": ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
+        "reliability_mode": ttnn.FabricReliabilityMode.RELAXED_INIT,
+        "router_config": router,
+    }
+
+
+def _where() -> str:
+    t = threading.current_thread()
+    return f"pid {os.getpid()} thread {t.name}{' (the main thread)' if t is threading.main_thread() else ' (NOT the main thread)'}"
 
 
 def _ints(values, n=None) -> list:
@@ -77,11 +112,14 @@ class HYV4ForCausalLM:
         "supports_device_grammar": False,
         "supports_async_decode": False,  # every decode carries the host's tokens and positions
         "output_tokens_per_step": 1,
+        "fabric_config": _fabric_config(),  # read by the plugin's worker before it opens the mesh
     }
     # docs/DECODE_RELOAD_CONTRACT.md: the four reload commands, not the old ``reset_batch``.
     decode_input_update_contract = 1
 
-    def __init__(self, model, max_batch_size: int, max_seq_len: int):
+    def __init__(self, model, max_batch_size: int, max_seq_len: int, **vllm_kwargs):
+        """(``**vllm_kwargs``: vLLM's model inspection asks whether ``__init__`` takes ``vllm_config``; nothing is
+        ever passed.)"""
         self.model = model
         self.rows, self.max_positions = int(model.rows), int(model.max_positions)
         assert (
@@ -98,6 +136,30 @@ class HYV4ForCausalLM:
         self._pos = [None] * self.rows  # per model row: its next position; None before its first prefill
         self.vocab = None  # known from the first logits
         self.passes = {"prefill": 0, "decode": 0, "warmup": 0}
+        # which thread of which process the plugin calls the model in (a device must be closed, and the process
+        # left, by the thread that opened it: PLAN.md 18)
+        self.called_in = {"init": _where()}
+        log.info(
+            "HYV4ForCausalLM built in %s: %d rows, %d positions a row",
+            self.called_in["init"],
+            self.rows,
+            self.max_positions,
+        )
+
+    # ---- vLLM's protocol check ----------------------------------------------------------------------------------
+    # The override registers this class under the checkpoint's own architecture name too, so vLLM's
+    # ``is_text_generation_model`` (what makes ``--runner generate`` valid) inspects THIS class and not upstream's
+    # torch model: it looks for ``embed_input_ids``, ``forward(input_ids, positions)`` and ``compute_logits``
+    # (vllm/model_executor/models/interfaces_base.py; tt-metal's Gemma4 class carries the same shims). The plugin
+    # never calls them.
+    def embed_input_ids(self, input_ids):
+        raise NotImplementedError("HYV4ForCausalLM runs through prefill_forward / decode_forward")
+
+    def forward(self, input_ids, positions, **kwargs):
+        raise NotImplementedError("HYV4ForCausalLM runs through prefill_forward / decode_forward")
+
+    def compute_logits(self, hidden_states, **kwargs):
+        raise NotImplementedError("HYV4ForCausalLM runs through prefill_forward / decode_forward")
 
     # ---- construction ------------------------------------------------------------------------------------------
     @classmethod
@@ -112,6 +174,12 @@ class HYV4ForCausalLM:
             factory = getattr(factory, part)
         args = json.loads(os.environ.get(MODEL_ARGS_ENV, "{}"))
         args.setdefault("max_positions", int(max_seq_len))
+        if module.endswith(".decode_model"):  # the device model: the mesh must be what it was built for
+            requirements = importlib.import_module(module).mesh_requirements()
+            assert requirements["fabric_max_packet_payload_size_bytes"] == FABRIC_PAYLOAD_BYTES, requirements
+            assert tuple(requirements["mesh_shape"]) == MESH_SHAPE, requirements
+            shape = tuple(mesh_device.shape)
+            assert shape == MESH_SHAPE, f"the mesh is {shape}; the model needs {MESH_SHAPE} (MESH_DEVICE='(8,4)')"
         return cls(factory(mesh_device, **args), int(max_batch_size), int(max_seq_len))
 
     @classmethod
@@ -152,10 +220,16 @@ class HYV4ForCausalLM:
         self._pos = [None] * self.rows
 
     def release_persistent_capture(self):
-        """TTModelRunner.shutdown, while the mesh is open: the model's trace, when it holds one."""
-        release = getattr(self.model, "release_trace", None)
-        if callable(release):
-            release()
+        """TTModelRunner.shutdown, once, while the mesh is still open: the model gives back what it holds on the
+        mesh. ``close()`` when it has one (the device model's releases its trace and its host-write registry and
+        leaves a mesh it did not open to the plugin), else ``release_trace()``."""
+        self.called_in["release"] = _where()
+        log.info("HYV4ForCausalLM released in %s after %s passes", self.called_in["release"], self.passes)
+        for name in ("close", "release_trace"):
+            release = getattr(self.model, name, None)
+            if callable(release):
+                release()
+                return
 
     # ---- request state (front-packed execution; the lane path calls none of these) -------------------------------
     def release_request(self, slot):
@@ -180,11 +254,17 @@ class HYV4ForCausalLM:
     # ---- one pass ----------------------------------------------------------------------------------------------
     def _step(self, feed: dict, want_logits: bool, kind: str):
         """feed: {model row: token}. Returns ({row: id}, logits [rows, V] or None); positions advance."""
+        if kind not in self.called_in:
+            self.called_in[kind] = _where()
+            log.info("HYV4ForCausalLM: first %s pass in %s", kind, self.called_in[kind])
         tokens, positions = [None] * self.rows, [None] * self.rows
         for row, token in feed.items():
             assert self._pos[row] < self.max_positions, f"row {row} is full ({self.max_positions} positions)"
             tokens[row], positions[row] = int(token), self._pos[row]
         if want_logits:
+            if "logits" not in self.called_in:
+                self.called_in["logits"] = kind
+                log.info("HYV4ForCausalLM: first pass with logits for the host sampler (a %s pass)", kind)
             if not self.supports_logits:
                 raise NotImplementedError(
                     "the plugin asked for logits (host sampling: a request with a temperature, top_p, penalties, "

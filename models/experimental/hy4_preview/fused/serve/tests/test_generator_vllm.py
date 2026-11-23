@@ -289,6 +289,14 @@ def test_warmup_and_shutdown(monkeypatch):
     a = prompt(50, 4)
     assert int(prefill(m, [a], slots=[0])[0, 0].argmax()) == hash_token(a)  # the warmup left nothing in the row
     m.release_persistent_capture()
+    assert (
+        m.model.closed == 1 and released == []
+    )  # close() when the model has one (the device model's releases its trace)
+    assert "release" in m.called_in and "main thread" in m.called_in["init"]
+    m2 = build(monkeypatch)
+    m2.model.close = None  # a model with a trace and no close
+    m2.model.release_trace = lambda: released.append(1)
+    m2.release_persistent_capture()
     assert released == [1]
 
 
