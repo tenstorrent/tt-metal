@@ -52,8 +52,11 @@ def mixer_rollback_states(layer):
 def verify_recorded_states(layer):
     """What a one-pass verify step snapshots after each input of the layer: mixer_rollback_states, but nothing of a GDN
     layer with the prefix scan (Qwen38GatedDeltaNet.scan_ready), which leaves its recurrent state and conv window
-    after input t in prefix slot t (tt/gdn_slots.py). commit_device skips a state the snapshots do not hold."""
+    after input t in prefix slot t (tt/gdn_slots.py), nor the QSA block sum of an attention layer that runs a verify pass
+    over all rows (P4: its sums in prefix slots too). commit_device skips a state the snapshots do not hold."""
     if layer.is_linear and layer.attention.scan_ready:
+        return []
+    if not layer.is_linear and getattr(layer, "attention_scan_ready", False):  # the block sum in prefix slots (P4)
         return []
     return mixer_rollback_states(layer)
 
@@ -108,6 +111,9 @@ class VerifyPass:
     snapshots: list = field(default_factory=list)  # n - 1 dicts {state name: device copy}
     mode: str = "verify"
     ids_device: object = None
+    # The attention's inputs as n rows (slot_attention.VerifyAttentionRows, P4), shared by the attention layers that
+    # run the whole block over all rows; None when none does.
+    attention_rows: object = None
 
     def __post_init__(self):
         self.snapshots = [{} for _ in range(len(self.steps) - 1)]

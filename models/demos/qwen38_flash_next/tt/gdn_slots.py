@@ -77,11 +77,18 @@ def ple_selection_host(sel):
     return sel.float()[:, None, :, None, None, None].expand(rows, cols, cols, 1, 1, 1).contiguous()
 
 
+def own_selection_host(sel):
+    """sel int [rows, cols] -> fp32 [rows, cols, 1, 1, 1, 1] (chip (r, c): its own user's sel, the QSA block sum's
+    prefix slot: SlotQSAIndexer.verify_rows_projected)."""
+    return sel.float()[:, :, None, None, None, None].contiguous()
+
+
 class GdnSlotSelection:
     """The sel tensor of a model (uint32 ROW_MAJOR [1, 1, 1, SEL_WIDTH] per chip, DRAM), the conv window's one-hot
     select (bf16 TILE [1, taps * cols, conv_source_rows] per chip, conv_selection_host), the PLE history's per-user
-    sel (fp32 TILE [cols, 1, 1, 1] per chip, ple_selection_host) and their host copy. Shared by every GDN and PLE
-    layer: one sel per user for every per-user state."""
+    sel (fp32 TILE [cols, 1, 1, 1] per chip, ple_selection_host), the chip's own user's sel for the QSA block sum (fp32
+    TILE [1, 1, 1, 1] per chip, own_selection_host) and their host copy. Shared by every GDN, PLE and attention layer:
+    one sel per user for every per-user state."""
 
     def __init__(self, mesh, rows, cols, conv_taps):
         self.mesh, self.rows, self.cols, self.conv_taps = mesh, rows, cols, conv_taps
@@ -101,6 +108,10 @@ class GdnSlotSelection:
     @property
     def ple_sel(self):
         return self._inputs.tensors["ple_sel"]
+
+    @property
+    def own_sel(self):
+        return self._inputs.tensors["own_sel"]
 
     @property
     def pending(self):
@@ -138,6 +149,13 @@ class GdnSlotSelection:
             mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=(self.rows, self.cols), dims=(0, 1)),
         )
         self._inputs.write(self.mesh, "ple_sel", host_ple)
+        host_own = ttnn.from_torch(
+            chip_blocks(own_selection_host(sel)),
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=(self.rows, self.cols), dims=(0, 1)),
+        )
+        self._inputs.write(self.mesh, "own_sel", host_own)
         self.values = sel.clone()
 
     def free(self):

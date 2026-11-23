@@ -305,7 +305,8 @@ def _layer(verify_rows):
             after_input(t)
         return "out"
 
-    layer.attention = SimpleNamespace(forward_verify_rows=forward_verify_rows, indexer=SimpleNamespace(_acc="acc"))
+    indexer = SimpleNamespace(_acc="acc", prefix_ready=False)  # no block-sum prefix slots: the P3 path
+    layer.attention = SimpleNamespace(forward_verify_rows=forward_verify_rows, indexer=indexer)
     if verify_rows:
         layer.attention_verify_rows = True
     return layer, calls

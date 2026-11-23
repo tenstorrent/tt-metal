@@ -331,6 +331,9 @@ class SlotVerifyTrace:
             else:
                 acc = layer.attention.indexer._acc
                 saved.append((acc, ttnn.clone(acc)))
+                ahead = getattr(layer.attention.indexer, "_acc_ahead", None)
+                if ahead is not None:  # a warm-up pass rewrites the block sums' prefix slots, sel may point there
+                    saved.append((ahead, ttnn.clone(ahead)))
             if layer.ple is not None:
                 saved.append((layer.ple_history, ttnn.clone(layer.ple_history)))
                 if getattr(layer, "_ple_ahead", None) is not None:  # a warm-up pass rewrites it, sel may point there

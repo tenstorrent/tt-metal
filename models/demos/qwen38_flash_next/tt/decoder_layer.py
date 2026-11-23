@@ -629,12 +629,15 @@ class Qwen38FlashNextDecoderLayer:
         """A verify pass (VerifyPass) -> [1, 1, n * cols, dim]: the fused GDN in one call over every input's rows
         (Qwen38GatedDeltaNet.forward_verify_row: only the conv window and the recurrence go token by token); the
         attention as its decode of each input in order, on its token-major rows, with its projections over all rows in
-        one call each when attention_verify_rows (Qwen38SlotAttention.forward_verify_rows); the unfused GDN per input.
-        The state after each input is recorded for the rollback."""
+        one call each when attention_verify_rows (Qwen38SlotAttention.forward_verify_rows), or its whole block over all
+        rows with the block sum in prefix slots when attention_scan_ready (forward_verify_slots, P4: nothing recorded);
+        the unfused GDN per input. The state after each input is recorded for the rollback."""
         if self.is_linear and self.attention.decode_fused:  # one call: the projections take every input's rows
             return self.attention.forward_verify_row(
                 x, slots.steps[0].keep, slots.n_tokens, lambda t: slots.record(t, verify_recorded_states(self))
             )
+        if not self.is_linear and self.attention_scan_ready:  # the whole block over every input's rows (P4)
+            return self.attention.forward_verify_slots(x, slots.attention_rows)
         if not self.is_linear and self.attention_verify_rows:  # the projections over every input's rows (P3)
             return self.attention.forward_verify_rows(
                 x, slots.steps, lambda t: slots.record(t, mixer_rollback_states(self))
@@ -653,6 +656,19 @@ class Qwen38FlashNextDecoderLayer:
             parts.append(y)
             slots.record(t, mixer_rollback_states(self))
         return self._concat_rows(parts)
+
+    @property
+    def attention_scan_ready(self):
+        """Whether verify passes run this attention layer's whole block over all rows (P4: the switch, and the block sum's
+        prefix slots, enable_attention_prefix_slots; the MTP head's layer never gets them, see there)."""
+        return getattr(self, "attention_verify_rows", False) and self.attention.indexer.prefix_ready
+
+    def enable_attention_prefix_slots(self, selection, ahead_blocks):
+        """The QSA block sum's prefix slots (SlotQSAIndexer.enable_prefix_slots); nothing without the switch."""
+        if not getattr(self, "attention_verify_rows", False):
+            return
+        self.attention.reset_state()  # the live sum the slots extend (allocated once)
+        self.attention.indexer.enable_prefix_slots(selection, ahead_blocks)
 
     def _attend_slots(self, x, slots):
         """The block for one user per chip: GDN per user segment, or Qwen38SlotAttention."""

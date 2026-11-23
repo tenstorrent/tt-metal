@@ -85,7 +85,7 @@ def _reference(indexer, positions, active):
     ones = torch.full(use_sparse.shape, SENTINEL, dtype=torch.int64)
     completes = active & ((p + 1) % r == 0)
     return {
-        "keep": (p % r != 0).float()[..., None],
+        "keep": ((p % r != 0) | ~active).float()[..., None],  # 1 on an inactive chip: the sum passes through
         "hold": active.float()[..., None],
         "store_index": torch.where(completes, p // r, torch.full_like(p, -1))[..., None],
         "query": p.float()[..., None],

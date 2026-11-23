@@ -61,7 +61,12 @@ from models.demos.qwen38_flash_next.tt.row_split import (
 )
 from models.demos.qwen38_flash_next.tt.run_config import RunConfig, check_async_tp_reduce
 from models.demos.qwen38_flash_next.tt.sampling import CANDIDATES_PER_CHIP
-from models.demos.qwen38_flash_next.tt.slot_attention import PrefillChunk, QSADecodeInputs, decode_width
+from models.demos.qwen38_flash_next.tt.slot_attention import (
+    PrefillChunk,
+    QSADecodeInputs,
+    decode_width,
+    verify_attention_rows,
+)
 from models.demos.qwen38_flash_next.tt.slot_prefill_inputs import PersistentSlotPrefillInputs
 from models.demos.qwen38_flash_next.tt.slots import (
     DECODE_CQ,
@@ -535,13 +540,19 @@ class Qwen38FlashNextModel:
         mixers = [m for m in self._gdn_mixers() if m.prefix_scan and m.decode_fused]
         # ple_prefix_scan exists only on one-user-per-chip layers (slot_users), which the slots check below implies.
         ple_layers = [layer for layer in self._ple_layers() if getattr(layer, "ple_prefix_scan", False)]
-        if not (mixers or ple_layers) or self.slots is None:
+        attention_layers = self._attention_scan_layers()
+        if not (mixers or ple_layers or attention_layers) or self.slots is None:
             return
         if self.gdn_selection is None:
             conv_taps = self.args.gdn_conv_kernel_size  # every GDN layer's conv kernel (the select's shape)
             self.gdn_selection = GdnSlotSelection(self.mesh, self.rows, self.cols, conv_taps)
         grows = self.gdn_selection.slots < k + 1
-        if grows or any(m._row_ahead is None for m in mixers) or any(not layer.ple_scan_ready for layer in ple_layers):
+        unready = (
+            any(m._row_ahead is None for m in mixers)
+            or any(not layer.ple_scan_ready for layer in ple_layers)
+            or any(not layer.attention_scan_ready for layer in attention_layers)
+        )
+        if grows or unready:
             assert not self.traces_exist(), f"GDN prefix slots for k={k} after a trace was captured: prepare first"
             self.settle_gdn_slots()
             ahead_blocks = max(k, self.gdn_selection.slots - 1)
@@ -549,14 +560,25 @@ class Qwen38FlashNextModel:
                 m.enable_prefix_slots(self.gdn_selection, ahead_blocks)
             for layer in self._ple_layers():
                 layer.enable_ple_prefix_slots(self.gdn_selection, ahead_blocks)
+            for layer in attention_layers:
+                layer.enable_attention_prefix_slots(self.gdn_selection, ahead_blocks)
             self.gdn_selection.slots = max(k + 1, self.gdn_selection.slots)
             self.gdn_selection.write(self.gdn_selection.values)  # sel = 0 (settled): conv_select at the new width
             self._settle_all(mixers)  # compiles it (sel = 0: the identity into the live slot)
             logger.info(
                 f"GDN prefix slots: {self.gdn_selection.slots} per user, "
                 f"{sum(m.prefix_slot_bytes() for m in mixers) / 2**20:.0f} MiB per chip, PLE "
-                f"{sum(layer.ple_slot_bytes() for layer in self._ple_layers()) / 2**20:.1f} MiB"
+                f"{sum(layer.ple_slot_bytes() for layer in self._ple_layers()) / 2**20:.1f} MiB, QSA block sums "
+                f"{sum(layer.attention.indexer.prefix_slot_bytes() for layer in attention_layers) / 2**10:.0f} KiB"
             )
+
+    def _attention_scan_layers(self):
+        """The main model's attention layers whose verify passes run the whole block over all rows (P4, the switch on).
+        Not the MTP head's: its block sum stays on snapshots + commit (P3), because the chained drafts (tt/mtp.py
+        MtpChain) run it in decode passes right after the commit, which read its live sum."""
+        return [
+            layer for layer in self.layers if not layer.is_linear and getattr(layer, "attention_verify_rows", False)
+        ]
 
     def select_gdn_slots(self, kept, active):
         """After a verify step with the prefix scan: kept int [rows, cols] (1 .. k + 1 inputs kept), active bool [rows,
@@ -663,6 +685,8 @@ class Qwen38FlashNextModel:
             m.settle_slots()
         for layer in self._ple_layers():
             layer.settle_ple_slots()
+        for layer in self._attention_scan_layers():
+            layer.attention.indexer.settle_slots()
         self.gdn_selection.write(torch.zeros(self.rows, self.cols, dtype=torch.long))
 
     def embed_tokens(self, tokens, ids=None):
@@ -3143,6 +3167,8 @@ class Qwen38FlashNextModel:
         if ids_device is not None:
             owned.append(ids_device)
         vpass = VerifyPass(steps, ids, ids_device=ids_device)
+        if any(layer.attention_scan_ready for layer in self.layers if not layer.is_linear):  # P4: once per pass
+            vpass.attention_rows = verify_attention_rows(steps, owned, self.args.max_seq_len)
         try:
             return self._run_slot_layers(vpass), vpass
         except Exception:

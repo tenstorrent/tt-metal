@@ -28,6 +28,7 @@ from models.demos.blackhole.qwen36.tt.attention.tp import TPAttention
 from models.demos.blackhole.qwen36.utils.substate import substate
 from models.demos.qwen38_flash_next.tt.attention import AttentionOpsMixin, AttentionOpts
 from models.demos.qwen38_flash_next.tt.matmul_configs import call_program_config
+from models.demos.qwen38_flash_next.tt.ple_slots import ple_settle, ple_start_history, ple_write_slots
 from models.demos.qwen38_flash_next.tt.qsa_indexer import (
     COMPUTE_HIFI4,
     SENTINEL,
@@ -203,6 +204,64 @@ class QSADecodeInputs:
         for t in self.tensors.values():
             ttnn.deallocate(t)
         self.tensors = {}
+
+
+class VerifyAttentionRows:
+    """The attention inputs of a verify pass with its n = k + 1 inputs per user as n rows (P4, QWEN38_SPEC_GDN_SCAN),
+    built once per pass from the n input sets' decode inputs and shared by the model's attention layers
+    (verify_attention_rows): every per-input tensor of a decode step, its n inputs' side by side as rows.
+
+    n; cos / sin: the attention RoPE rows [1, n, 1, rope_dim] (apply_partial_rope_decode with B = n); kv_rows: the KV row
+    of input 0 (uint32 per chip, SKIP when the chip's user takes no input: update_padded_kv_cache writes all n rows from
+    there or none); qsa: QSADecodeInputs whose q_cos / q_sin / store_cos / store_sin [1, 1, n, rope_dim], query / hold
+    [1, 1, n, 1], dense / mask / inv TILE and tail ROW_MAJOR [1, 1, n, width] hold n rows (width: the widest input's
+    block columns); keeps / store_indices: the n inputs' keep [1, 1, 1, 1] and store_index tensors as they are."""
+
+    def __init__(self, n, cos, sin, kv_rows, qsa, keeps, store_indices):
+        self.n, self.cos, self.sin, self.kv_rows = n, cos, sin, kv_rows
+        self.qsa, self.keeps, self.store_indices = qsa, keeps, store_indices
+
+
+# The decode inputs a verify pass's attention takes as n rows, and the dim they stack on.
+VERIFY_ROW_FIELDS = ("q_cos", "q_sin", "store_cos", "store_sin", "query", "hold", "dense", "mask", "inv", "tail")
+
+
+def verify_attention_rows(steps, owned, max_seq_len):
+    """A verify pass's decode inputs (steps: its n SlotPass("decode"), each with cos, sin, rows, qsa, positions,
+    active) -> VerifyAttentionRows: one concat per field (owned: the new tensors, the caller frees them after the pass).
+
+    Stale rows: the KV write takes all n rows of a user from its input 0's row, so a user with fewer drafts than k writes
+    rows past its last real input too, and every pass writes rows past what the host will accept. Every such row is
+    rewritten before any query reads it: a later query of the same pass at position q reads rows <= q only (its index
+    row), and the next pass starts at the user's next position and writes its rows first. The rows must stay inside the
+    cache, which the device does not check (rows past it are dropped silently): asserted here."""
+    n = len(steps)
+    first = steps[0]
+    taking = torch.as_tensor(first.active, dtype=torch.bool)
+    if taking.any():
+        last_row = int(torch.as_tensor(first.positions)[taking].max()) + n - 1
+        assert last_row < max_seq_len, f"verify rows up to {last_row} outside the KV cache ({max_seq_len} rows)"
+
+    def stacked(parts, dim):
+        if len(parts) == 1:
+            return parts[0]
+        out = ttnn.concat(parts, dim=dim)
+        owned.append(out)
+        return out
+
+    qsas = [step.qsa for step in steps]
+    qsa = QSADecodeInputs(max(q.width for q in qsas))
+    for name in VERIFY_ROW_FIELDS:
+        qsa.tensors[name] = stacked([getattr(q, name) for q in qsas], dim=2)
+    return VerifyAttentionRows(
+        n,
+        stacked([step.cos for step in steps], dim=1),
+        stacked([step.sin for step in steps], dim=1),
+        first.rows,
+        qsa,
+        [q.keep for q in qsas],
+        [q.store_index for q in qsas],
+    )
 
 
 class SlotQSAIndexer(Qwen38QSAIndexer):
@@ -556,7 +615,9 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
         sentinel = torch.full(use_sparse.shape, SENTINEL, dtype=torch.int64)
         zero = torch.zeros_like(sentinel)
         return {
-            "keep": (p % r != 0).float()[..., None],
+            # 0 at a block start (a new sum); 1 on an inactive chip too: decode restores its sum anyway (hold), and the
+            # verify rows' block-sum chain (verify_rows_projected) then passes it through without a hold of its own.
+            "keep": ((p % r != 0) | ~active).float()[..., None],
             "hold": active.float()[..., None],
             "store_index": torch.where(completes, p // r, torch.full_like(p, -1))[..., None],
             "query": p.float()[..., None],
@@ -639,8 +700,6 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
         """decode_static after its projection (_project of the token): q_raw [1, n_heads, 1, head_dim] and k
         [1, 1, 1, head_dim], both consumed. A verify pass projects all its inputs' rows in one call and runs this per
         input (Qwen38SlotAttention.forward_verify_rows)."""
-        c = self.cfg
-
         # Running block sum: a token at a block start (keep = 0) starts a new sum.
         k32 = ttnn.typecast(k, ttnn.float32)
         ttnn.deallocate(k)
@@ -648,7 +707,7 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
         acc = ttnn.add(kept, k32)
         ttnn.deallocate(kept)
         ttnn.deallocate(k32)
-        self._store_block_static(acc, inputs)
+        self._store_blocks(acc, inputs.store_cos, inputs.store_sin, [inputs.store_index])
         # Inactive chips keep their sum (a paused user's block in progress must survive). In place: trace addresses.
         hold = inputs.hold
         new = ttnn.multiply(acc, hold)
@@ -657,29 +716,126 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
         ttnn.copy(held, self._acc)
         for t in (new, old, held, acc):
             ttnn.deallocate(t)
+        return self._index_rows(q_raw, inputs)
 
+    # ------------------------------------------------- verify pass over all n rows (P4, QWEN38_SPEC_GDN_SCAN)
+    # The running block sum of a verify pass in prefix slots (the GDN / PLE rule, tt/gdn_slots.py): after the pass the
+    # live sum (_acc, slot 0) holds the sum after input 0 and _acc_ahead [1, 1, k, head_dim] fp32 the sums after inputs
+    # 1 .. k; the next pass (and the settle) starts from slot sel = the user's kept inputs - 1 (GdnSlotSelection.own_sel),
+    # selected exactly (x * 1 + y * 0, tt/ple_slots.py ple_start_history with a one-row history). So the block sum needs
+    # no snapshot and no commit. Decode, prefill and the MTP chain read _acc: the model settles first (settle_slots).
+
+    @property
+    def prefix_ready(self):
+        """Whether verify passes keep the block sum in prefix slots (enable_prefix_slots ran)."""
+        return getattr(self, "_acc_ahead", None) is not None
+
+    def enable_prefix_slots(self, selection, ahead_blocks):
+        """The ahead sums of ahead_blocks inputs (zeros; grown only before any trace exists, the model checks) and the
+        model's slot selection (shared with the GDN and PLE layers)."""
+        self._selection = selection
+        if self.prefix_ready and self._acc_ahead.shape[-2] >= ahead_blocks:
+            return
+        if self.prefix_ready:
+            ttnn.deallocate(self._acc_ahead)
+        self._acc_ahead = ttnn.zeros(
+            (1, 1, ahead_blocks, self.cfg.head_dim),
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+    def prefix_slot_bytes(self):
+        """Device bytes of the ahead sums per chip (logical; 0 without)."""
+        return 0 if not self.prefix_ready else self._acc_ahead.shape[-2] * self.cfg.head_dim * 4
+
+    def _start_sum(self):
+        """The chip's user's sum at its slot (a new tensor; at sel = 0 the live sum's values)."""
+        sel = self._selection
+        return ple_start_history(ttnn, self._acc, self._acc_ahead, sel.own_sel, sel.slots)
+
+    def settle_slots(self):
+        """The chip's user's sum from its selected slot into the live sum (the model writes sel = 0 afterwards)."""
+        if self.prefix_ready and getattr(self, "_acc", None) is not None:
+            sel = self._selection
+            ple_settle(ttnn, self._acc, self._acc_ahead, sel.own_sel, sel.slots)
+
+    def verify_rows_projected(self, q_raw, k, rows):
+        """The indexer of a verify pass over its n inputs at once (P4): q_raw [1, n_heads, n, head_dim], k [1, 1, n,
+        head_dim] (_project of the chip's user's n rows, both consumed), rows: VerifyAttentionRows -> index rows uint32
+        [1, 1, n, index_width] (row t: input t's, as decode_static_projected of input t after inputs 0 .. t - 1).
+
+        Block sum: s_t = s_{t-1} * keep_t + k_t from the start slot, op for op the decode's update, unrolled over the n
+        rows (an input the chip does not take has keep 1 and its key zeroed by hold, so s passes through unchanged:
+        x * 1 + 0, decode's hold). Store: every block the pass closes is written before any row is scored, so a block
+        closed by input t is in the cache for the queries of inputs t .. n - 1, and the earlier ones do not see it
+        (its last token is past their position: _index_rows). Then the sums after inputs 0 .. n - 1 go into the slots.
+        """
+        n = k.shape[-2]
+        qsa = rows.qsa
+        start = self._start_sum()
+        k32 = ttnn.typecast(k, ttnn.float32)
+        ttnn.deallocate(k)
+        k_taken = ttnn.multiply(k32, qsa.hold)  # [1, 1, n, D] x [1, 1, n, 1]: zero where the chip takes no input
+        ttnn.deallocate(k32)
+        sums, s = [start], start
+        for t in range(n):
+            k_t = k_taken if n == 1 else ttnn.slice(k_taken, (0, 0, t, 0), (1, 1, t + 1, k_taken.shape[-1]))
+            kept = ttnn.multiply(s, rows.keeps[t])
+            s = ttnn.add(kept, k_t)
+            ttnn.deallocate(kept)
+            if k_t is not k_taken:
+                ttnn.deallocate(k_t)
+            sums.append(s)
+        ttnn.deallocate(k_taken)
+        ext = ttnn.concat(sums, dim=2)  # [1, 1, 1 + n, D]: the start sum, then the sum after each input
+        for t in sums[1:]:
+            ttnn.deallocate(t)
+        after = ttnn.slice(ext, (0, 0, 1, 0), (1, 1, 1 + n, ext.shape[-1]))
+        self._store_blocks(after, qsa.store_cos, qsa.store_sin, rows.store_indices)
+        ttnn.deallocate(after)
+        ple_write_slots(ttnn, ext, self._acc, self._acc_ahead, start, n)
+        ttnn.deallocate(ext)
+        ttnn.deallocate(start)
+        return self._index_rows(q_raw, qsa)
+
+    def _index_rows(self, q_raw, inputs):
+        """The index rows of n queries of the chip's user (decode: one; a verify pass: its n inputs, P4): q_raw
+        [1, n_heads, n, head_dim] (consumed), inputs with n rows of q_cos / q_sin / query / dense / tail / mask / inv
+        (QSADecodeInputs, or VerifyAttentionRows.qsa) -> uint32 ROW_MAJOR [1, 1, n, index_width]. Every block the n
+        queries may select is in the block cache already (the callers store first); query i sees only the blocks whose
+        last token is at or before its own position (inputs.query)."""
+        c = self.cfg
         width = inputs.width
         # width >= every active user's complete blocks (decode_width), and a user drops blocks only with more than
         # block_topk of them: at width <= block_topk every row is dense, so the scores and the top-k are skipped.
         if width <= c.block_topk:
             ttnn.deallocate(q_raw)
             return ttnn.to_layout(inputs.dense, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        n = q_raw.shape[-2]
         q = self._queries(q_raw, inputs.q_cos, inputs.q_sin)
         ttnn.deallocate(q_raw)
         # A slice over a whole tensor returns that tensor itself: free only a part, never the cache or the table.
         blocks = ttnn.slice(self._block_cache, (0, 0, 0, 0), (1, 1, width, c.head_dim))
-        scores = self._block_scores(q, blocks)  # [1, 1, 1, width]
+        scores = self._block_scores(q, blocks)  # [1, 1, n, width]
         ttnn.deallocate(q)
         if blocks is not self._block_cache and width < self._block_cache.shape[-2]:
             ttnn.deallocate(blocks)
         last = ttnn.slice(self._last_tokens, (0, 0, 0, 0), (1, 1, 1, width))
+        owns_last = last is not self._last_tokens and width < self._last_tokens.shape[-1]
+        if n > 1:  # one row of last tokens per query: the compare broadcasts only the query column
+            rows = ttnn.repeat(last, (1, 1, n, 1))
+            if owns_last:
+                ttnn.deallocate(last)
+            last, owns_last = rows, True
         unseen = ttnn.gt(last, inputs.query)
-        if last is not self._last_tokens and width < self._last_tokens.shape[-1]:
+        if owns_last:
             ttnn.deallocate(last)
         candidates = ttnn.where(unseen, float("-inf"), scores)
         ttnn.deallocate(unseen)
         ttnn.deallocate(scores)
-        tokens = self._block_tokens_keep_sentinels(candidates)  # [1, 1, 1, budget]
+        tokens = self._block_tokens_keep_sentinels(candidates)  # [1, 1, n, budget]
         ttnn.deallocate(candidates)
         sparse_row = ttnn.concat([tokens, inputs.tail], dim=-1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(tokens)
@@ -694,20 +850,29 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
         ttnn.deallocate(out_t)
         return out
 
-    def _store_block_static(self, acc, inputs):
-        """Pooled key of the block the sum completes (sum / ratio, k_layernorm, RoPE at the block start) into the
-        block cache at inputs.store_index; -1 (the block does not complete, or the chip is inactive) skips."""
+    def _store_blocks(self, sums, cos, sin, indices):
+        """Pooled keys of the blocks the running sums complete (sum / ratio, k_layernorm, RoPE at the block start) into
+        the block cache: sums fp32 [1, 1, n, head_dim] (the sum after each of n tokens), cos / sin [1, 1, n, rope_dim]
+        at each one's block start, indices: n int32 [1, 1, 1, 1] block rows (-1: the block does not complete there, or
+        the chip does not take that token: skip). Row-wise up to the cache writes, then one paged_update_cache per row
+        (a decode: one)."""
         c = self.cfg
-        pooled = ttnn.typecast(ttnn.multiply(acc, 1.0 / c.compress_ratio), ttnn.bfloat16)
+        pooled = ttnn.typecast(ttnn.multiply(sums, 1.0 / c.compress_ratio), ttnn.bfloat16)
         normed = self._norm(pooled, self.k_norm)
         ttnn.deallocate(pooled)
-        block = apply_partial_rope_prefill(normed, inputs.store_cos, inputs.store_sin, 1, c.rope_dim)  # [1, 1, 1, D]
+        block = apply_partial_rope_prefill(normed, cos, sin, 1, c.rope_dim)  # [1, 1, n, D]
         ttnn.deallocate(normed)
-        row = ttnn.to_memory_config(block, self._row_shard())
+        n = block.shape[-2]
+        assert len(indices) == n, f"{len(indices)} block indices for {n} sums"
+        for t, store_index in enumerate(indices):
+            one = block if n == 1 else ttnn.slice(block, (0, 0, t, 0), (1, 1, t + 1, c.head_dim))
+            row = ttnn.to_memory_config(one, self._row_shard())
+            if one is not block:
+                ttnn.deallocate(one)
+            index = ttnn.reshape(store_index, (1,))
+            ttnn.experimental.paged_update_cache(self._block_cache, row, update_idxs_tensor=index)
+            ttnn.deallocate(row)
         ttnn.deallocate(block)
-        index = ttnn.reshape(inputs.store_index, (1,))
-        ttnn.experimental.paged_update_cache(self._block_cache, row, update_idxs_tensor=index)
-        ttnn.deallocate(row)
 
     def _row_shard(self):
         """One block key [1, 1, 1, head_dim] as paged_update_cache wants it: height-sharded on one core."""
@@ -1054,26 +1219,65 @@ class Qwen38SlotAttention(AttentionOpsMixin, TPAttention):
         """The decode step of one token per chip between its projections (_project_rows of one row, all consumed) and
         the output projection: QSA indices, heads, norms, RoPE, KV write, attention, output gate -> the gated heads
         [1, 1, NH * HD] (wo's input). Arguments after vp as forward_decode_slots."""
-        NH, NKV = self.NH, self.NKV
+        NH, NKV, HD = self.NH, self.NKV, self.HD
         L1 = ttnn.L1_MEMORY_CONFIG
         indices = self.indexer.decode_projected(iq, ik, positions, active, qsa)
         self._capture_indices(indices)
-        q, gate, k, v = self._make_heads_decode(qg, kp, vp, 1)  # q [1, 1, NH, HD], k / v [1, 1, NKV, HD]
+        return self._attend_projected(indices, qg, kp, vp, cos, sin, rows, 1)
+
+    def _attend_projected(self, indices, qg, kp, vp, cos, sin, rows, B):
+        """The attention of B rows of the chip's user (decode: 1; a verify pass: its n inputs, P4) between the
+        projections qg, kp, vp (_qkv of the B rows) and wo, with their index rows (uint32 [1, 1, B, index_width]): heads,
+        norms, RoPE (cos / sin [1, B, 1, rope_dim]), the KV rows (rows .. rows + B - 1) written, then the attention of
+        each row over its index rows, output gate -> the gated heads [1, B, NH * HD] (wo's input). All consumed but
+        cos, sin, rows. Row b sees only the cache rows its index row lists (<= its own position), so the rows of the
+        later inputs written here are invisible to it."""
+        NH, NKV = self.NH, self.NKV
+        L1 = ttnn.L1_MEMORY_CONFIG
+        q, gate, k, v = self._make_heads_decode(qg, kp, vp, B)  # q [1, B, NH, HD], k / v [1, B, NKV, HD]
         q, k = self._qk_norm(q, k)
-        q = apply_partial_rope_decode(q, cos, sin, NH, 1, self.rope_dim)
-        k = apply_partial_rope_decode(k, cos, sin, NKV, 1, self.rope_dim)
-        self._write_kv(k, v, rows, 1)
-        q_heads = ttnn.transpose(q, 1, 2)  # [1, NH, 1, HD]
+        q = apply_partial_rope_decode(q, cos, sin, NH, B, self.rope_dim)
+        k = apply_partial_rope_decode(k, cos, sin, NKV, B, self.rope_dim)
+        self._write_kv(k, v, rows, B)  # before the attention reads them
+        q_heads = ttnn.transpose(q, 1, 2)  # [1, NH, B, HD]
         ttnn.deallocate(q)
         attn = self._attend_groups(q_heads, indices)
         ttnn.deallocate(q_heads)
         ttnn.deallocate(indices)
-        attn_out = ttnn.to_memory_config(ttnn.transpose(attn, 1, 2), L1)  # [1, 1, NH, HD]
+        attn_out = ttnn.to_memory_config(ttnn.transpose(attn, 1, 2), L1)  # [1, B, NH, HD]
         ttnn.deallocate(attn)
         gated = self._gated(attn_out, gate, L1)
         ttnn.deallocate(attn_out)
         ttnn.deallocate(gate)
-        return self._concat_heads_decode(gated, 1)
+        return self._concat_heads_decode(gated, B)
+
+    # ------------------------------------------------- verify pass: the whole block over all k + 1 rows (P4)
+    def forward_verify_slots(self, x_row, rows: VerifyAttentionRows):
+        """A verify pass of n inputs per user through the block once, every op over the chip's user's n rows (P4,
+        QWEN38_SPEC_GDN_SCAN, with the indexer's prefix slots: SlotQSAIndexer.prefix_ready): projections (P3), QSA block
+        sums / stores / index rows (verify_rows_projected), heads, norms, RoPE, the KV write of the n rows, sparse_sdpa
+        with n query rows (causal among the new rows through their index rows), output gate, wo, one row gather.
+        x_row [1, 1, n * cols, dim] token-major -> [1, 1, n * cols, dim] token-major, every input's rows equal to
+        forward_decode_slots' of that input after the earlier ones. Nothing to snapshot or commit: the block sum is in
+        prefix slots, and every KV / block row past a user's accepted inputs is stale until rewritten (stale-row
+        invariant: verify_attention_rows)."""
+        self.reset_state()
+        n = rows.n
+        # Up to one tile row the per-row programs are those of one token (rows independent, the same padded tiles).
+        assert n <= ttnn.TILE_SIZE, f"{n} verify inputs: more than one tile row"
+        x = self._own_verify_rows(x_row, n)  # [1, 1, n, dim]
+        iq, ik, qg, kp, vp = self._project_rows(x)
+        ttnn.deallocate(x)
+        indices = self.indexer.verify_rows_projected(iq, ik, rows)
+        flat = self._attend_projected(indices, qg, kp, vp, rows.cos, rows.sin, rows.kv_rows, n)  # [1, n, NH * HD]
+        # flat is in L1 (_concat_heads_decode): its DRAM copy is a new buffer, as forward_verify_rows' per input.
+        gated = ttnn.to_memory_config(ttnn.reshape(flat, (1, 1, n, flat.shape[-1])), ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(flat)
+        y = self._wo_proj(gated, self.tw["wo"])  # n <= one tile row: the decode program of one token
+        ttnn.deallocate(gated)
+        out = self._gather_verify_rows(y, n)
+        ttnn.deallocate(y)
+        return out
 
     def _write_kv(self, k, v, rows, B):
         """k, v [1, B, NKV, HD] (decode heads: B rows of the chip's user, consumed) -> KV head g's cache rows
