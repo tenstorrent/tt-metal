@@ -26,3 +26,21 @@ foreach(TEST_SRC ${PROFILER_TEST_SRCS})
                 ${TEST_NAME}
     )
 endforeach()
+
+# Host-only: exercises the device profiler's wall-clock reader with scripted register reads; opens no device.
+add_executable(profiler_test_wall_clock_read ${CMAKE_CURRENT_SOURCE_DIR}/test_wall_clock_read.cpp)
+target_link_libraries(profiler_test_wall_clock_read PRIVATE gtest_main)
+target_include_directories(
+    profiler_test_wall_clock_read
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/tt_metal
+        ${PROJECT_SOURCE_DIR}/tt_metal/hostdevcommon/api
+)
+set_target_properties(
+    profiler_test_wall_clock_read
+    PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY
+            ${PROJECT_BINARY_DIR}/test/tt_metal/tools/profiler
+        OUTPUT_NAME
+            test_wall_clock_read
+)
