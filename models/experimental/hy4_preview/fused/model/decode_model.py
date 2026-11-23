@@ -81,8 +81,9 @@ class DecodeModel:
     ):
         """layers: the checkpoint's first ``layers`` layers with the model's head (78: the model; fewer: the cut
         models the reference's goldens are recorded for). max_positions: rounded up to frames of 8,192.
-        trace: the step's programs as ONE trace (the device must be opened with a trace region: 16 MB is ample):
-        the first step runs program by program, the second is captured while it runs, every later one is a replay.
+        trace: the step's programs as ONE trace (the device must be opened with a trace region):
+        the first step runs program by program (it compiles), at the second the programs are captured and the step
+        is the capture's first replay, every later step is a replay.
         keep_logits: HEAD also writes the step's logits to a DRAM tensor (read_logits; tests)."""
         assert rope_pairing() == "interleaved", "this checkpoint's RoPE pairing is interleaved: HY4_ROPE_PAIRING=interleaved"
         assert append in ("nearest", "truncate")
@@ -219,12 +220,14 @@ class DecodeModel:
         if after is not None or not self.traced or self.steps == 0 or is_mock():
             self._launch(after)  # (the first step compiles every program)
         elif self.trace_id is None:
-            # (the step's programs are captured while this step runs: the capture IS the step)
+            # (a capture RECORDS the step's programs and runs none of them: on the board the ids, the logits and the
+            # stores were those of the step before after it, log mf_dm_L6_P31_tr; this step is the first replay)
             self.trace_id = ttnn.begin_trace_capture(self.mesh, cq_id=0)
             try:
                 self._launch()
             finally:
                 ttnn.end_trace_capture(self.mesh, self.trace_id, cq_id=0)
+            ttnn.execute_trace(self.mesh, self.trace_id, cq_id=0, blocking=False)
         else:
             ttnn.execute_trace(self.mesh, self.trace_id, cq_id=0, blocking=False)
         self.steps += 1

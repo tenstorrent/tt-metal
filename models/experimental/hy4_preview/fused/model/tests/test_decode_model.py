@@ -246,6 +246,17 @@ def summarise(table, label):
     return wrong
 
 
+def check_runs(model, steps, label):
+    """Every step ran every layer's programs: the canaries (a kernel on each head but the root in every P2 and every
+    MLP program) count their runs. A step that was recorded and not run (a trace capture) is one short."""
+    heads = len(model.st.read_canary())
+    runs = model.st.canary_summary()
+    want = steps * model.layers * heads
+    assert runs["p2"]["runs"] == want and runs["mlp"]["runs"] == want, (
+        f"{label}: {steps} steps x {model.layers} layers x {heads} heads = {want} runs of each canary, counted {runs['p2']['runs']} / {runs['mlp']['runs']}"
+    )
+
+
 def idle_mix(tokens_by_row, positions_by_row):
     return [tokens_by_row.get(r) for r in range(8)], [positions_by_row.get(r, 0) for r in range(8)]
 
@@ -323,6 +334,7 @@ def test_golden(mesh_device):
         f"{status or 'at rest'}; canary {model.st.canary_summary()}; rows {ROWS_ON}"
     )
     assert not status, status
+    check_runs(model, total, label)
     assert min(t["pcc"] for t in table) > 0.8, "logits far from the golden's"
 
 
@@ -353,6 +365,7 @@ def test_free(mesh_device):
             top2 = model.read_logits()[ROWS_ON[0]].topk(2).values
             margins.append(round(float(top2[0] - top2[1]), 3))
     status = model.status()
+    check_runs(model, N - 1 + steps, label)
     want = [int(v) for v in g["cached_logits_argmax"][:steps]]
     gold_margin = [round(float(v[0] - v[1]), 3) for v in g["logits"][:steps].float().topk(2, dim=-1).values]
     for r in ROWS_ON:
@@ -424,6 +437,7 @@ def test_rows(mesh_device):
     mixed = run_schedule(model, sched, passes)
     status = model.status()
     assert not status, f"{label}: after the mixed passes: {status}"
+    check_runs(model, passes, label)
     logger.info(
         f"HY4_MF {label}: {passes} passes with rows (row, [(start pass, tokens)]) {[(r, [(s, len(i)) for s, i in c]) for r, c in sched.items()]}, "
         f"row 4 idle in every pass, in {time.perf_counter() - t0:.0f} s; status at rest"
