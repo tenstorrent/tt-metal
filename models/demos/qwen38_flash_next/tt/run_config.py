@@ -337,8 +337,11 @@ class RunConfig:
     fused_projections: bool = True
     ngram_preload: bool = True
     ngram_preload_wait_s: int = DEFAULT_NGRAM_PRELOAD_WAIT_S
-    # Off until its fused_write stage (tt/fused/boundary.py) is Galaxy-validated (bitwise vs the layer without it, trace
-    # replay, 48-layer bench); it needs fused_hc, itself off by default while PR #74 is in review. On by default after.
+    # Off: the fused_write stage (tt/fused/boundary.py) is checked at boundary level only (match, trace replay); its
+    # boundary profile (test_profile_boundary.py) and the 48-layer fused vs staged model test
+    # (test_galaxy_boundary_model.py) have not run, so neither the gain nor how its 1-ulp residual rounding spreads over
+    # 48 layers is known. TEN-122 runs both and turns it on if they pass and the profile shows a gain. It also needs
+    # fused_hc, which is off by default.
     fused_boundary: bool = False
     async_tp_reduce: bool = False
     decode_matmul_1d: bool = True
