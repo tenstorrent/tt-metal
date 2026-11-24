@@ -104,3 +104,180 @@ def occ(ctx, L=32768, arms=None, dec_len=2048, seed=31):
 
 
 SCENARIOS = {"pfprof": pfprof, "occ": occ}
+
+
+# ------------------------------------------------------------------------------------------------ per-layer timing + device profiler (layer subset; outputs are NOT meaningful, timing only)
+import glob
+import shutil
+import statistics
+
+
+def _wrap_layers(ctx, state):
+    """wrap prefill_chunk of every chain layer: records per-layer host-dispatch seconds and device-synced seconds (state['rec'] list of (L, host, synced)); optional profiler flush per layer."""
+    import ttnn
+
+    eng = ctx.eng
+    md = eng.ch.md
+    for ly in eng.ch.layers:
+        if getattr(ly, "_prof_wrapped", False):
+            continue
+        orig = ly.prefill_chunk
+
+        def mk(ly, orig):
+            def w(x4, start, ids_by_layer, *a, **k):
+                if not state.get("on"):
+                    return orig(x4, start, ids_by_layer, *a, **k)
+                prof = state.get("prof") and start == state.get("prof_start")
+                if prof and not state.get("pre_done"):
+                    ttnn.synchronize_device(md)
+                    state["dump"]("pre")
+                    state["pre_done"] = True
+                ttnn.synchronize_device(md)
+                t0 = time.perf_counter()
+                y = orig(x4, start, ids_by_layer, *a, **k)
+                t1 = time.perf_counter()
+                ttnn.synchronize_device(md)
+                t2 = time.perf_counter()
+                state["rec"].append((ly.L, start, t1 - t0, t2 - t0))
+                if prof:
+                    state["dump"](f"L{ly.L}")
+                return y
+
+            return w
+
+        ly.prefill_chunk = mk(ly, orig)
+        ly._prof_wrapped = True
+
+
+def pflayer(ctx, rows_list=None, L=2048, ks=None, seed=41):
+    """Per-layer timing of the first K chain layers (HY4_SERVE_LAYERS subset boot). DEMO_PFLAYER='rows,...' DEMO_PFL_L=tokens DEMO_PFL_KS='1,2,3,4'.
+    pass A: chunk wall (no per-layer syncs) for layer prefixes ks (eng.ch.layers[:k]); pass B: per-layer host / synced seconds for the whole subset (syncs between layers).
+    """
+    eng = ctx.eng
+    ch = eng.ch
+    S.set_pfx(ctx, False)
+    SC._hybrid_off(ctx)
+    rows_list = rows_list or [int(x) for x in os.environ.get("DEMO_PFLAYER", "1,4").split(",")]
+    L = int(os.environ.get("DEMO_PFL_L", L))
+    ks = ks or [int(x) for x in os.environ.get("DEMO_PFL_KS", "1,2,3,4").split(",")]
+    full = list(ch.layers)
+    chunks = []
+    pp = eng.pp
+    orig_pf = pp.prefill
+
+    def wrapped(*a, **k):
+        res = orig_pf(*a, **k)
+        chunks.append(list(res.chunk_sec))
+        return res
+
+    pp.prefill = wrapped
+    state = {"on": False, "rec": []}
+    _wrap_layers(ctx, state)
+    try:
+        for rows in rows_list:
+            pr = {r: S.prompt(seed + r, L) for r in range(rows)}
+            for k in ks:
+                ch.layers = full[:k]
+                S.release_all(eng)
+                chunks.clear()
+                S.prefill(ctx, pr)
+                S.release_all(eng)
+                cs = chunks[-1][1:] if len(chunks[-1]) > 1 else chunks[-1]
+                d = dict(
+                    rows=rows,
+                    nlayers=k,
+                    L=L,
+                    chunks=len(chunks[-1]),
+                    chunk_med_s=round(statistics.median(cs), 4),
+                    chunk_all=[round(x, 4) for x in chunks[-1]],
+                )
+                print("DEMO_PFLAYER_A " + json.dumps(d), flush=True)
+            ch.layers = full
+            S.release_all(eng)
+            state["rec"].clear()
+            state["on"] = True
+            S.prefill(ctx, pr)
+            state["on"] = False
+            S.release_all(eng)
+            by = {}
+            for lid, start, host, syn in state["rec"]:
+                if start > 0:
+                    by.setdefault(lid, []).append((host, syn))
+            for lid, v in sorted(by.items()):
+                print(
+                    "DEMO_PFLAYER_B "
+                    + json.dumps(
+                        dict(
+                            rows=rows,
+                            layer=lid,
+                            host_ms=round(1e3 * statistics.median(x[0] for x in v), 2),
+                            synced_ms=round(1e3 * statistics.median(x[1] for x in v), 2),
+                            n=len(v),
+                        )
+                    ),
+                    flush=True,
+                )
+    finally:
+        ch.layers = full
+        pp.prefill = orig_pf
+    ctx.gate("pflayer", "done", True, str(rows_list))
+
+
+def pftracy(ctx, rows_list=None, seed=51):
+    """device profiler of ONE steady-state 512-row chunk (chunk 1 of a 1024-token call) per layer: flushes + copies cpp_device_perf_report.csv after every layer to OUT/prof_r<rows>_<seg>.csv (needs TT_METAL_DEVICE_PROFILER=1 TT_METAL_PROFILER_CPP_POST_PROCESS=1)."""
+    import ttnn
+
+    eng = ctx.eng
+    md = eng.ch.md
+    S.set_pfx(ctx, False)
+    SC._hybrid_off(ctx)
+    rows_list = rows_list or [int(x) for x in os.environ.get("DEMO_PFLAYER", "1,4").split(",")]
+    out = os.environ.get("DEMO_PROF_OUT", "/out17/hy4prof_prof")
+    os.makedirs(out, exist_ok=True)
+    state = {"on": False, "rec": [], "prof": True, "prof_start": 512}
+    cur = {"rows": 0}
+
+    def dump(seg):
+        ttnn.ReadDeviceProfiler(md)
+        fs = glob.glob(
+            "/home/container_app_user/tt-metal/generated/profiler/**/cpp_device_perf_report.csv", recursive=True
+        )
+        if not fs:
+            print("DEMO_PROF no csv found after", seg, flush=True)
+            return
+        f = max(fs, key=os.path.getmtime)
+        shutil.copy(f, os.path.join(out, f"prof_r{cur['rows']}_{seg}.csv"))
+        print("DEMO_PROF saved", seg, os.path.getsize(f), flush=True)
+
+    state["dump"] = dump
+    _wrap_layers(ctx, state)
+    for rows in rows_list:
+        cur["rows"] = rows
+        pr = {r: S.prompt(seed + r, 1024) for r in range(rows)}
+        S.release_all(eng)
+        S.prefill(ctx, pr)  # warm (eager kernels compiled, caches)
+        S.release_all(eng)
+        state["on"] = True
+        state["pre_done"] = False
+        ttnn.ReadDeviceProfiler(md)
+        S.prefill(ctx, pr)
+        ttnn.synchronize_device(md)
+        dump("tail")
+        state["on"] = False
+        S.release_all(eng)
+        for lid, start, host, syn in state["rec"]:
+            if start == 512:
+                print(
+                    "DEMO_PFLAYER_B "
+                    + json.dumps(
+                        dict(
+                            rows=rows, layer=lid, host_ms=round(1e3 * host, 2), synced_ms=round(1e3 * syn, 2), prof=True
+                        )
+                    ),
+                    flush=True,
+                )
+        state["rec"].clear()
+    ctx.gate("pftracy", "done", True, str(rows_list))
+
+
+SCENARIOS.update({"pflayer": pflayer, "pftracy": pftracy})
