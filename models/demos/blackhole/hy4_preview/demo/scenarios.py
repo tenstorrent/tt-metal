@@ -433,3 +433,11 @@ except Exception:  # noqa: BLE001  (never break the base scenarios)
 from models.demos.blackhole.hy4_preview.demo.scenario_capacity import SCENARIOS as _CAP  # noqa: E402
 
 SCENARIOS.update(_CAP)
+
+# hy4prof probes (demo/scenario_prof.py): pfprof, occ
+try:
+    from models.demos.blackhole.hy4_preview.demo import scenario_prof as _SP
+
+    SCENARIOS.update(_SP.SCENARIOS)
+except Exception:  # noqa: BLE001
+    pass
