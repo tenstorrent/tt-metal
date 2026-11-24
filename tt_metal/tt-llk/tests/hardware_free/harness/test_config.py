@@ -31,7 +31,7 @@ from __future__ import annotations
 import re
 
 import pytest
-from helpers import variant_collapse_check
+from helpers import harness_files, variant_collapse_check
 from helpers.llk_params import DestSync, PackerReluType, PerfRunType
 from helpers.perf.core import PerfConfig, PerfReport
 from helpers.test_config import BuildMode, TestConfig
@@ -365,6 +365,12 @@ def test_a_helpers_tree_replaces_the_linker_scripts_it_has(
         TestConfig.linker_script("sections.ld")
         == TestConfig.LINKER_SCRIPTS / "sections.ld"
     )
+
+
+def test_a_checkout_harness_builds_with_the_helpers_of_llk_home(tmp_path):
+    """The SFPU report tool runs one harness checkout on two trees; each side's device code must be its own."""
+    assert not harness_files.harness_is_installed()
+    assert harness_files.build_helpers_tree(tmp_path) == tmp_path / "tests/helpers"
 
 
 def test_a_relative_helpers_tree_gives_absolute_linker_scripts(
