@@ -41,6 +41,7 @@ import ttnn
 from models.demos.blackhole.qwen36.tt.gdn.tp import load_gdn_weights_tp
 from models.demos.blackhole.qwen36.utils.substate import substate
 from models.demos.qwen38_flash_next.tt.attention import Qwen38Attention
+from models.demos.qwen38_flash_next.tt.fused.boundary import GATHER, REDUCE, DecodeBoundary
 from models.demos.qwen38_flash_next.tt.gdn import Qwen38GatedDeltaNet
 from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection
 from models.demos.qwen38_flash_next.tt.moe import MoEConfig, Qwen38MoE
@@ -158,6 +159,13 @@ class Qwen38FlashNextDecoderLayer:
 
         self.attn_hc = hc("attn_hyper_connection")
         self.mlp_hc = hc("mlp_hyper_connection")
+        # The mixer -> MoE boundary as one call (QWEN38_FUSED_BOUNDARY, tt/fused/boundary.py); None: the write and the
+        # read separately. The attention's output is gathered over the row (one user per chip), the GDN's all-reduced.
+        self.boundary = (
+            DecodeBoundary(mesh, REDUCE if self.is_linear else GATHER, tp_axis=args.tp_axis)
+            if getattr(args, "boundary_fused", False)
+            else None
+        )
 
         tp_cache = None if cache_dir is None else cache_dir / "tp"
         if self.is_linear:
@@ -720,13 +728,20 @@ class Qwen38FlashNextDecoderLayer:
         # The block must end full-width and replicated on the row (all-reduce, not reduce-scatter).
         expected = (1, 1, h.shape[-2], self.args.dim)
         assert tuple(y.shape) == expected, f"layer {self.layer_idx}: block output {tuple(y.shape)}, expected {expected}"
-        h_attn = self.attn_hc.forward_post(h, y, gains)
+        if self.boundary is not None:
+            # y comes reduced / gathered by the block: the boundary fuses the write into the read, the TP reduce's CCL
+            # ops stay in the block (the reduction inside the boundary is a later stage, tt/fused/boundary.py).
+            h_attn, x, mlp_gains = self.boundary(h, gains, self.attn_hc, self.mlp_hc, y=y)
+        else:
+            h_attn = self.attn_hc.forward_post(h, y, gains)
         ttnn.deallocate(y)
         ttnn.deallocate(gains)
         if h is not h_in:
             ttnn.deallocate(h)
 
-        x, gains = self.mlp_hc.forward_pre(h_attn)
+        if self.boundary is None:
+            x, mlp_gains = self.mlp_hc.forward_pre(h_attn)
+        gains = mlp_gains
         y = self.moe.forward(x)
         ttnn.deallocate(x)
         out = self.mlp_hc.forward_post(h_attn, y, gains)

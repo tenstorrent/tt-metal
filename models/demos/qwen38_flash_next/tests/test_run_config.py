@@ -39,6 +39,7 @@ def test_defaults_without_any_variable():
         "fused_projections": True,
         "ngram_preload": True,
         "ngram_preload_wait_s": 300,
+        "fused_boundary": False,
         "async_tp_reduce": False,
         "decode_matmul_1d": True,
         "row_split": True,
@@ -75,6 +76,20 @@ def test_each_switch_reads_its_variable(env, field):
     for raw, value in (("1", True), ("0", False)):
         assert RunConfig.from_env({env: raw}).as_dict() == {**default, field: value}
     assert RunConfig.from_env({env: ""}).as_dict() == default  # empty = unset
+
+
+def test_the_fused_boundary_needs_the_fused_hyper_connections(expect_error):
+    """QWEN38_FUSED_BOUNDARY composes the fused hyper-connection programs: on alone it raises, with QWEN38_FUSED_HC on
+    it reaches args.boundary_fused."""
+    on = {rc.FUSED_BOUNDARY_ENV: "1", rc.FUSED_HC_ENV: "1"}
+    config = RunConfig.from_env(on)
+    assert config.as_dict() == {**RunConfig().as_dict(), "fused_hc": True, "fused_boundary": True}
+    assert RunConfig.from_env({rc.FUSED_BOUNDARY_ENV: "0"}) == RunConfig()
+    args = SimpleNamespace()
+    config.apply_to_args(args)
+    assert args.boundary_fused and args.hc_fused
+    with expect_error(ValueError, "QWEN38_FUSED_BOUNDARY=1 needs QWEN38_FUSED_HC=1"):
+        RunConfig.from_env({rc.FUSED_BOUNDARY_ENV: "1"})
 
 
 def test_the_row_split_threshold(monkeypatch):
@@ -200,8 +215,8 @@ def test_the_switches_reach_the_model_args():
     ).apply_to_args(args)
     cfg = MoEConfig.from_args(args)
     assert not (cfg.sparse_prefill or cfg.multicore_router or cfg.fused_shared_expert or args.gdn_decode_fused)
-    assert not args.hc_fused
     assert not (cfg.decode_l1 or cfg.decode_glue)
+    assert not args.hc_fused and not args.boundary_fused
 
 
 # An environment read of a variable: os.environ.get("X" / os.getenv("X" / os.environ["X" / .setdefault("X".
@@ -282,6 +297,7 @@ def test_active_config_reads_the_built_model(monkeypatch):
         "moe_decode_glue": "off",
         "fused_projections": "off",
         "ngram_preload": "off",
+        "fused_boundary": "off",
         "async_tp_reduce": "n/a",
         "gdn_decode_fused": "on",
         "decode_matmul_1d": "off",

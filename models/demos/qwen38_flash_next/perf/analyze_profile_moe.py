@@ -11,6 +11,7 @@ its kernel time, slowest chip, median over the calls.
 
 --calls is the number of profiled calls of the run (PROFILED_CALLS in tests/test_profile_moe.py).
 """
+
 import argparse
 from pathlib import Path
 
@@ -48,17 +49,26 @@ def profiled_ops(df):
     return ops
 
 
-def analyze(path, calls):
-    csv = ops_csv(path)
-    ops = profiled_ops(pd.read_csv(csv))
+def split_calls(ops, calls, where):
+    """Number each chip's profiled ops by call ("call") and position in the call ("pos") -> ops per call. Raises
+    SystemExit when the ops do not split into `calls` identical calls on every chip (where: the report, for the
+    message)."""
     counts = ops.groupby("DEVICE ID").size()
     if ops.empty or counts.nunique() != 1 or counts.iloc[0] % calls:
-        raise SystemExit(f"{csv}: ops per chip {sorted(map(int, counts.unique()))} do not split into {calls} calls")
+        raise SystemExit(f"{where}: ops per chip {sorted(map(int, counts.unique()))} do not split into {calls} calls")
     per_call = int(counts.iloc[0]) // calls
     position = ops.groupby("DEVICE ID").cumcount()
     ops["call"], ops["pos"] = position // per_call, position % per_call
     if ops.groupby(["DEVICE ID", "call"])["OP CODE"].agg(tuple).nunique() != 1:
-        raise SystemExit(f"{csv}: the calls do not run the same ops in the same order on every chip")
+        raise SystemExit(f"{where}: the calls do not run the same ops in the same order on every chip")
+    return per_call
+
+
+def analyze(path, calls):
+    csv = ops_csv(path)
+    ops = profiled_ops(pd.read_csv(csv))
+    counts = ops.groupby("DEVICE ID").size()
+    per_call = split_calls(ops, calls, csv)
 
     # Per call, the chip with the largest total kernel time, and that same chip's firmware time.
     per_chip = ops.groupby(["call", "DEVICE ID"])[[KERNEL, FW]].sum()

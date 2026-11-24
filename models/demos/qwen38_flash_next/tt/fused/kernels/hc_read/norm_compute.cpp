@@ -2,27 +2,37 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Hyper-connection read (tt/fused/hc_read.py), stream norm, compute (fp32 dest):
+//   0. fuse_write only (Task 113, the boundary's write stage): h' = h + 2 g y per tile (the write's addcmul, rounded to
+//      bf16 to nearest even as the bf16-dest addcmul of tt/fused/hc_write.py: write_addcmul.h) -> cb_x, the norm's
+//      input below, and cb_hout, which the writer writes to the new residual. block_fp32: y is fp32 (the GDN's output),
+//      unpacked straight into the fp32 dest and rounded to bf16 by ttnn.typecast's own SFPU conversion (fp32 -> bf16,
+//      round to nearest even) before the multiply: the rounding point of the separate typecast, without its program;
 //   1. the partial sum of squares of the worker's tpc tiles, row by row (x^2 in fp32, then an accurate fp32 row sum)
 //      -> cb_part, a column tile the writer sends to the stream's reducer;
 //   2. on the reducer: the cps partials summed the same way, then 1 / sqrt(sum / H + eps) -> cb_r;
 //   3. xn = x * (1 / rms) * scale, the scale broadcast along the rows, rounded to bf16 once -> cb_out (and cb_xn);
 //   4. the worker's partial of di = xn @ W_di (its tpc rows of W_di), fp32 -> cb_dpart, ndi tiles.
 // Named compile-time args: tpc, cps, ndi, cb_x, cb_w, cb_scaler, cb_sq, cb_part, cb_gather, cb_r, cb_rin, cb_t,
-// cb_out, cb_xn, cb_wdi, cb_dpart, inv_h (fp32 bits of 1 / H), eps (fp32 bits). Runtime args: 0 is reducer.
+// cb_out, cb_xn, cb_wdi, cb_dpart, inv_h (fp32 bits of 1 / H), eps (fp32 bits), fuse_write, block_fp32, cb_res,
+// cb_block, cb_gain, cb_hout. Runtime args: 0 is reducer.
 
 #include <cstdint>
 
 #include "api/compile_time_args.h"
 #include "api/compute/bcast.h"
 #include "api/compute/eltwise_binary.h"
+#include "api/compute/eltwise_unary/addcmul.h"
+#include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
+#include "api/compute/eltwise_unary/typecast.h"
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/tile_move_copy.h"
 #include "tools/profiler/kernel_profiler.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp"
+#include "write_addcmul.h"
 
 using namespace ckernel;
 namespace ckl = compute_kernel_lib;
@@ -48,6 +58,61 @@ void kernel_main() {
     constexpr uint32_t cb_dpart = get_named_compile_time_arg_val("cb_dpart");
     constexpr uint32_t ndi = get_named_compile_time_arg_val("ndi");
     constexpr uint32_t dst_tiles = 4;
+    constexpr bool fuse_write = get_named_compile_time_arg_val("fuse_write") != 0;
+    constexpr bool block_fp32 = get_named_compile_time_arg_val("block_fp32") != 0;
+    constexpr uint32_t cb_res = get_named_compile_time_arg_val("cb_res");
+    constexpr uint32_t cb_block = get_named_compile_time_arg_val("cb_block");
+    constexpr uint32_t cb_gain = get_named_compile_time_arg_val("cb_gain");
+    constexpr uint32_t cb_hout = get_named_compile_time_arg_val("cb_hout");
+
+    // 0. The write: h' = h + 2 * y * gain, the gain broadcast along the rows from column 0 (the reader put the worker's
+    //    stream there), bf16 once; packed twice, as the norm's input and for the new residual.
+    if constexpr (fuse_write) {
+        DeviceZoneScopedN("A-write");
+        constexpr uint32_t dst_res = 0, dst_block = 1, dst_gain = 2;
+        constexpr uint32_t two = 0x40000000;  // 2.0f: the factor of 2 sigmoid(.) (exact)
+        unary_op_init_common(cb_res, cb_x);
+        cb_wait_front(cb_res, tpc);
+        cb_wait_front(cb_block, tpc);
+        cb_wait_front(cb_gain, 1);
+        cb_reserve_back(cb_x, tpc);
+        cb_reserve_back(cb_hout, tpc);
+        for (uint32_t i = 0; i < tpc; ++i) {
+            tile_regs_acquire();
+            copy_tile_init(cb_res);
+            copy_tile(cb_res, i, dst_res);
+            if constexpr (block_fp32) {
+                // fp32 y: unpacked to the dest exactly (unpack_to_dest, set for cb_block by hc_read.read_a_program),
+                // then rounded to bf16 in place, as ttnn.typecast(y, bfloat16) makes it.
+                constexpr uint32_t fp32 = static_cast<uint32_t>(DataFormat::Float32);
+                constexpr uint32_t bf16 = static_cast<uint32_t>(DataFormat::Float16_b);
+                copy_tile_to_dst_init_short_with_dt(cb_res, cb_block);
+                copy_tile(cb_block, i, dst_block);
+                typecast_tile_init<fp32, bf16>();
+                typecast_tile<fp32, bf16>(dst_block);
+            } else {
+                copy_tile_init(cb_block);
+                copy_tile(cb_block, i, dst_block);
+            }
+            // The broadcast type changes (as in hc_write/compute.cpp), and with block_fp32 the unpacker's format (fp32
+            // y -> bf16 gains): reconfigure_unary_bcast reconfigures it when the two CBs' formats differ.
+            reconfigure_unary_bcast<BroadcastType::NONE, BroadcastType::COL>(cb_block, cb_gain, cb_x, cb_x);
+            unary_bcast<BroadcastType::COL>(cb_gain, 0, dst_gain);
+            unary_bcast_uninit<BroadcastType::COL>(cb_gain);
+            addcmul_tile_init();
+            hc_write_addcmul_bf16_tile(dst_res, dst_block, dst_gain, dst_res, two);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(dst_res, cb_x);
+            pack_tile(dst_res, cb_hout);
+            tile_regs_release();
+        }
+        cb_push_back(cb_x, tpc);
+        cb_push_back(cb_hout, tpc);
+        cb_pop_front(cb_res, tpc);
+        cb_pop_front(cb_block, tpc);
+        cb_pop_front(cb_gain, 1);
+    }
 
     // 1. x^2 (fp32), then its row sum over the worker's tiles.
     {

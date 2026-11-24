@@ -18,6 +18,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_FUSED_PROJ             | fused attention / GDN input projections    | 1       |
 | QWEN38_NGRAM_PRELOAD          | n-gram table into the page cache at start  | 1       |
 | QWEN38_NGRAM_PRELOAD_WAIT_S   | most seconds startup waits for the preload | 300     |
+| QWEN38_FUSED_BOUNDARY         | decode block boundaries (needs FUSED_HC)   | 0       |
 | QWEN38_ASYNC_TP_REDUCE        | async TP all-reduce in decode (row layout) | 0       |
 | QWEN38_DECODE_MATMUL_1D       | 1D program configs, decode projections     | 1       |
 | QWEN38_ROW_SPLIT              | row-split prefill at concurrency 1 (vLLM)  | 1       |
@@ -73,6 +74,9 @@ NGRAM_PRELOAD_ENV = "QWEN38_NGRAM_PRELOAD"
 # at most this long for the preload to finish (Qwen38FlashNextModel.wait_for_ngram_preload); 0: no wait. A preload still
 # running then only warns: lookups of rows not read yet go to the disk.
 NGRAM_PRELOAD_WAIT_ENV = "QWEN38_NGRAM_PRELOAD_WAIT_S"
+# The decode block boundaries (TP reduce + hyper-connection write + next read) through tt/fused/boundary.py
+# (DecodeBoundary); it composes the fused hyper-connection programs, so it needs QWEN38_FUSED_HC=1.
+FUSED_BOUNDARY_ENV = "QWEN38_FUSED_BOUNDARY"
 ASYNC_TP_REDUCE_ENV = "QWEN38_ASYNC_TP_REDUCE"
 # The decode projections the Galaxy sweep validated (GDN separate qkvz / out, slot attention k / v / out) with the 1D
 # configs of tt/decode_matmul.py instead of the TTNN default ones.
@@ -109,6 +113,7 @@ SWITCH_ENVS = (
     FUSED_PROJ_ENV,
     NGRAM_PRELOAD_ENV,
     NGRAM_PRELOAD_WAIT_ENV,
+    FUSED_BOUNDARY_ENV,
     ASYNC_TP_REDUCE_ENV,
     DECODE_MATMUL_1D_ENV,
     ROW_SPLIT_ENV,
@@ -231,6 +236,9 @@ class RunConfig:
     fused_projections: bool = True
     ngram_preload: bool = True
     ngram_preload_wait_s: int = DEFAULT_NGRAM_PRELOAD_WAIT_S
+    # Off until its fused_write stage (tt/fused/boundary.py) is Galaxy-validated (bitwise vs the layer without it, trace
+    # replay, 48-layer bench); it needs fused_hc, itself off by default while PR #74 is in review. On by default after.
+    fused_boundary: bool = False
     async_tp_reduce: bool = False
     decode_matmul_1d: bool = True
     # The vLLM wrapper's row-split prefill: one request alone, longer than split_min_tokens, on all 8 mesh rows.
@@ -252,17 +260,24 @@ class RunConfig:
             raise ValueError(
                 f"{GDN_STATE_BF16_ENV}=1 needs {GDN_DECODE_FUSED_ENV}=0: the fused GDN decode keeps fp32 state"
             )
+        fused_hc = env_flag(FUSED_HC_ENV, environ=environ)
+        fused_boundary = env_flag(FUSED_BOUNDARY_ENV, environ=environ)
+        if fused_boundary and not fused_hc:
+            raise ValueError(
+                f"{FUSED_BOUNDARY_ENV}=1 needs {FUSED_HC_ENV}=1: the boundary runs the fused hyper-connections"
+            )
         return cls(
             gdn_decode_fused=gdn_decode_fused,
             sparse_prefill=env_flag(SPARSE_PREFILL_ENV, default=True, environ=environ),
             multicore_router=env_flag(MULTICORE_ROUTER_ENV, default=True, environ=environ),
             fused_shared_expert=env_flag(FUSED_SHARED_EXPERT_ENV, default=True, environ=environ),
-            fused_hc=env_flag(FUSED_HC_ENV, environ=environ),
+            fused_hc=fused_hc,
             moe_decode_l1=env_flag(MOE_DECODE_L1_ENV, default=True, environ=environ),
             moe_decode_glue=env_flag(MOE_DECODE_GLUE_ENV, default=True, environ=environ),
             fused_projections=env_flag(FUSED_PROJ_ENV, default=True, environ=environ),
             ngram_preload=env_flag(NGRAM_PRELOAD_ENV, default=True, environ=environ),
             ngram_preload_wait_s=int(_environ(environ).get(NGRAM_PRELOAD_WAIT_ENV) or cls.ngram_preload_wait_s),
+            fused_boundary=fused_boundary,
             async_tp_reduce=env_flag(ASYNC_TP_REDUCE_ENV, environ=environ),
             decode_matmul_1d=env_flag(DECODE_MATMUL_1D_ENV, default=True, environ=environ),
             row_split=env_flag(ROW_SPLIT_ENV, default=True, environ=environ),
@@ -274,8 +289,8 @@ class RunConfig:
     def apply_to_args(self, args):
         """The decoder layer reads the GDN, MoE and hyper-connection switches from the ModelArgs (args.gdn_decode_fused
         into Qwen38GatedDeltaNet(decode_fused=...), the moe_* fields into MoEConfig.from_args, args.hc_fused into
-        HyperConnection(fused=...), decode_matmul_1d into the decode projections' configs); the weight loaders and
-        layers read args.fused_input_proj."""
+        HyperConnection(fused=...), decode_matmul_1d into the decode projections' configs, args.boundary_fused into the
+        layer's DecodeBoundary); the weight loaders and layers read args.fused_input_proj."""
         args.gdn_decode_fused = self.gdn_decode_fused
         args.fused_input_proj = self.fused_projections
         args.decode_matmul_1d = self.decode_matmul_1d
@@ -287,6 +302,7 @@ class RunConfig:
         args.hc_fused = self.fused_hc
         args.moe_decode_l1 = self.moe_decode_l1
         args.moe_decode_glue = self.moe_decode_glue
+        args.boundary_fused = self.fused_boundary
         args.moe_sparse_fabric2d = self.sparse_fabric2d
 
     def as_dict(self):
@@ -362,6 +378,11 @@ def _state_dtype(gdn):
     return {"FLOAT32": "fp32", "BFLOAT16": "bf16"}.get(str(state.dtype).split(".")[-1], str(state.dtype))
 
 
+def _boundary_mode(layer):
+    boundary = getattr(layer, "boundary", None)
+    return "off" if boundary is None else boundary.mode
+
+
 def active_config(model, traced, sample_on_device=False):
     """What the built model runs, read from its layers (so a test that changes a layer shows here too).
     traced: the decode replays captured traces. sample_on_device: tokens are selected on the device."""
@@ -399,6 +420,8 @@ def active_config(model, traced, sample_on_device=False):
         # Whether a preload was started (its progress: model.ngram_preload, wait_for_ngram_preload), not whether it
         # is done: the line stays the same while it runs.
         "ngram_preload": _on_off(getattr(model, "ngram_preload", None) is not None),
+        # The DecodeBoundary mode the layers run (staged / fused), off without one.
+        "fused_boundary": _same(_boundary_mode(layer) for layer in layers) or "n/a",
         # n/a with one user per chip: the async all-reduce needs one decode token per row (check_async_tp_reduce).
         "async_tp_reduce": "n/a" if model.slots is not None else _on_off(model.async_tp_reducer.enabled),
         "gdn_decode_fused": _on_off(_same(bool(g.decode_fused) for g in gdn)),

@@ -9,11 +9,15 @@
 // Last, it sends tile j of its di partial into its slot (its index in its worker group) of its group's di reducer j's
 // cb_dgather and raises that reducer's sem_d.
 //
+// fuse_write (Task 113, the boundary's write stage): first, the worker's tpc tiles of the new residual h' (cb_hout) go
+// to the h' tensor, at the same pages as the residual's.
+//
 // Named compile-time args: tpc, cps, ndi, cb_part, cb_gather, cb_r, cb_rin, cb_out, cb_dpart, cb_dgather, sem_gather,
-// sem_r, sem_d. Compile-time args: TensorAccessorArgs(output) from 0.
+// sem_r, sem_d, fuse_write, cb_hout. Compile-time args: TensorAccessorArgs of the output, then of h' (without
+// fuse_write a placeholder, never written), from 0.
 // Runtime args: 0 output addr, 1 first tile, 2-3 stream reducer NoC x, y, 4 slot, 5 is reducer, 6 slot in the group's
 // di reducers, 7.. the NoC x, y of the group's ndi di reducers, then (stream reducer only) the NoC x, y of each of the
-// cps workers of the stream.
+// cps workers of the stream, then (fuse_write) the h' addr.
 
 #include <cstdint>
 
@@ -46,6 +50,22 @@ void kernel_main() {
     constexpr uint32_t stream_xy = di_xy + 2 * ndi;  // first arg of the stream workers' NoC x, y
     constexpr auto out_args = TensorAccessorArgs<0>();
     const auto out = TensorAccessor(out_args, out_addr);
+    constexpr auto hout_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
+    constexpr bool fuse_write = get_named_compile_time_arg_val("fuse_write") != 0;
+    constexpr uint32_t cb_hout = get_named_compile_time_arg_val("cb_hout");
+
+    if constexpr (fuse_write) {
+        const uint32_t hout_arg = stream_xy + (is_reducer ? 2 * cps : 0);
+        const auto hout = TensorAccessor(hout_args, get_arg_val<uint32_t>(hout_arg));
+        const uint32_t hout_bytes = get_tile_size(cb_hout);
+        cb_wait_front(cb_hout, tpc);
+        const uint32_t hout_l1 = get_read_ptr(cb_hout);
+        for (uint32_t i = 0; i < tpc; ++i) {
+            noc_async_write_page(first + i, hout, hout_l1 + i * hout_bytes);
+        }
+        noc_async_write_barrier();
+        cb_pop_front(cb_hout, tpc);
+    }
 
     // The CBs' base addresses (this RISC never moves their write pointers).
     const uint32_t gather_base = get_write_ptr(cb_gather);
