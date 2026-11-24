@@ -164,3 +164,15 @@ def tool_use_reward(completions, **kwargs) -> List[float]:
         return 0.1 if ok and not _INLINE_ARITH_RE.search(_TOOL_RESPONSE_RE.sub("", text)) else 0.0
 
     return [score(c) for c in completions]
+
+
+def tool_call_stats(completions: List[str]) -> dict:
+    """Tool calls of the rollouts, as means over the rollouts."""
+    results = [_TOOL_RESPONSE_RE.findall(c) for c in completions]
+    n = max(1, len(completions))
+    return {
+        "tool_calls_per_rollout": sum(len(r) for r in results) / n,
+        "failed_tool_calls_per_rollout": sum(x.startswith("Error") for r in results for x in r) / n,
+        "rollouts_with_tool_call": sum(bool(r) for r in results) / n,
+        "rollouts_with_answer": sum(ANSWER_OPEN in c.rsplit("</tool_response>", 1)[-1] for c in completions) / n,
+    }
