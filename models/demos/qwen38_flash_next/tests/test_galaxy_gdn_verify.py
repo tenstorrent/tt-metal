@@ -11,6 +11,9 @@ kernels have never been compiled. Short, ordered so a wrong kernel stops the run
 (b) test_gdn_verify_microbench: device time per call of the op at k = 0..4 (one layer's recurrence, the model's shapes:
     4 users of a mesh row, 12 value heads, dk = dv = 128, state in DRAM), against k + 1 gdn_decode calls; prints
     GDN_VERIFY_BENCH lines (per call, per extra row).
+(d) test_selection_packed_write: GdnSlotSelection.write as one packed write + the device unpack (eager, then the
+    captured trace) leaves the four selection tensors on every chip bit for bit equal to the host values; prints
+    SELECTION_WRITE lines with the host time per write: the four separate writes vs the packed write + trace replay.
 (c) test_stack4_verify_scan_on_vs_off: the 4-layer random stack of test_galaxy_slots (GDN, GDN + PLE, GDN, attention),
     two one-pass verify steps at k = 3 with different accepted counts per user, the scan on vs off: the same picks and,
     after settling, the same state bit for bit; prints STACK4 lines with the eager time of the verify steps, of the
@@ -29,6 +32,13 @@ import ttnn
 from models.demos.qwen38_flash_next.sim import ON_SIMULATOR
 from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy
 from models.demos.qwen38_flash_next.tt.fused.gdn_verify import SEL_WIDTH, gdn_verify
+from models.demos.qwen38_flash_next.tt.gdn_slots import (
+    GdnSlotSelection,
+    conv_selection_host,
+    own_selection_host,
+    ple_selection_host,
+    selection_host_values,
+)
 from models.experimental.gated_attention_gated_deltanet.tt.ttnn_delta_rule_ops import L2_NORM_EPS
 
 B, H, K, V = 4, 12, 128, 128  # per chip: the mesh row's 4 users, 12 value heads, dk = dv = 128
@@ -412,3 +422,77 @@ def _stack4_on_vs_off(mesh_device, gdn, ple, label, attn=False, attn_slots=True)
     differ = [n for n in off_state if not torch.equal(on_state[n], off_state[n])]
     assert not differ, f"state after two steps differs with the verify-row paths: {differ[:6]}"
     print(f"{label} on == off: picks and state bitwise")
+
+
+SEL_TAPS, SEL_SLOTS, SEL_WRITES = 4, 4, 50  # the model's conv kernel; k = 3
+
+
+def _selection_matches(mesh, selection, sel):
+    """Every chip's four selection tensors equal the host values of sel -> [mismatching (name, chip)]."""
+    rows, cols = sel.shape
+    expected = {
+        "sel": selection_host_values(sel),
+        "conv_select": conv_selection_host(sel, SEL_TAPS, SEL_SLOTS),
+        "ple_sel": ple_selection_host(sel),
+        "own_sel": own_selection_host(sel),
+    }
+    bad = []
+    for name, host in expected.items():
+        chips = ttnn.get_device_tensors(getattr(selection, name if name != "sel" else "tensor"))
+        for r in range(rows):
+            for c in range(cols):
+                got = ttnn.to_torch(chips[r * cols + c])
+                want = host[r, c].reshape(got.shape).to(got.dtype)
+                if not torch.equal(got, want):
+                    bad.append((name, (r, c)))
+    return bad
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=2_000_000)
+def test_selection_packed_write(mesh_device):
+    rows, cols = mesh_device.shape
+    gen = torch.Generator().manual_seed(23)
+    selection = GdnSlotSelection(mesh_device, rows, cols, SEL_TAPS)
+    try:
+        selection.slots = SEL_SLOTS
+        selection.write(torch.zeros(rows, cols, dtype=torch.long))  # allocates at 4 slots (four writes)
+        sels = [torch.randint(0, SEL_SLOTS, (rows, cols), generator=gen) for _ in range(3)]
+        selection.write(sels[0])  # eager unpack (compiles)
+        ttnn.synchronize_device(mesh_device)
+        assert not _selection_matches(mesh_device, selection, sels[0]), "eager unpack"
+
+        def four_writes(sel):  # the previous write: one copy_host_to_device_tensor per tensor
+            selection._inputs.write(
+                mesh_device, "sel", selection._host(selection_host_values(sel), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+            )
+            for name, host, dtype in (
+                ("conv_select", conv_selection_host(sel, SEL_TAPS, SEL_SLOTS), ttnn.bfloat16),
+                ("ple_sel", ple_selection_host(sel), ttnn.float32),
+                ("own_sel", own_selection_host(sel), ttnn.float32),
+            ):
+                selection._inputs.write(mesh_device, name, selection._host(host, dtype, ttnn.TILE_LAYOUT))
+
+        def timed(fn):
+            ttnn.synchronize_device(mesh_device)
+            t0 = time.perf_counter()
+            for i in range(SEL_WRITES):
+                fn(sels[i % 2])
+            host_ms = 1e3 * (time.perf_counter() - t0) / SEL_WRITES
+            ttnn.synchronize_device(mesh_device)
+            return host_ms, 1e3 * (time.perf_counter() - t0) / SEL_WRITES
+
+        four = timed(four_writes)
+        eager = timed(selection.write)
+        selection.capture_trace()
+        selection.write(sels[1])
+        ttnn.synchronize_device(mesh_device)
+        assert not _selection_matches(mesh_device, selection, sels[1]), "traced unpack"
+        traced = timed(selection.write)
+        selection.write(sels[2])
+        ttnn.synchronize_device(mesh_device)
+        assert not _selection_matches(mesh_device, selection, sels[2]), "traced unpack after the timing"
+        for label, (host_ms, wall_ms) in (("four_writes", four), ("packed_eager", eager), ("packed_traced", traced)):
+            print(f"SELECTION_WRITE {label} host_ms={host_ms:.3f} wall_ms={wall_ms:.3f}")
+    finally:
+        selection.free()

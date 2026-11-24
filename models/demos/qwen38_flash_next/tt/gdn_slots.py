@@ -30,7 +30,13 @@ import torch
 
 import ttnn
 from models.demos.qwen38_flash_next.tt.fused.gdn_verify import SEL_WIDTH
-from models.demos.qwen38_flash_next.tt.slots import SlotDecodeInputs, chip_blocks
+from models.demos.qwen38_flash_next.tt.slots import (
+    DECODE_CQ,
+    DecodePack,
+    SlotDecodeInputs,
+    chip_blocks,
+    packed_host_tensor,
+)
 
 
 def selection_after_commit(kept, active):
@@ -83,19 +89,51 @@ def own_selection_host(sel):
     return sel.float()[:, :, None, None, None, None].contiguous()
 
 
+def selection_pack(cols, taps, slots):
+    """The DecodePack of one selection write (GdnSlotSelection.write): sel (uint32, the GDN kernels' row), conv (the
+    one-hot conv_selection_host of the chip, fp32 bits, row-major [taps * cols, conv_source_rows]), ple (the mesh row's
+    users' sel, fp32 bits) and own (the chip's own user's sel, fp32 bits)."""
+    return DecodePack(
+        {"sel": SEL_WIDTH, "conv": taps * cols * conv_source_rows(taps, slots, cols), "ple": cols, "own": 1}
+    )
+
+
+def selection_pack_values(sel, taps, slots):
+    """sel int [rows, cols] -> {field: [rows, cols, width]} of selection_pack: the same values the four tensors of
+    GdnSlotSelection hold (selection_host_values, conv_selection_host, ple_selection_host, own_selection_host), each
+    chip's flattened in row-major order."""
+    rows, cols = sel.shape
+    return {
+        "sel": selection_host_values(sel).reshape(rows, cols, SEL_WIDTH),
+        "conv": conv_selection_host(sel, taps, slots).reshape(rows, cols, -1),
+        "ple": ple_selection_host(sel).reshape(rows, cols, cols),
+        "own": own_selection_host(sel).reshape(rows, cols, 1),
+    }
+
+
 class GdnSlotSelection:
     """The sel tensor of a model (uint32 ROW_MAJOR [1, 1, 1, SEL_WIDTH] per chip, DRAM), the conv window's one-hot
     select (bf16 TILE [1, taps * cols, conv_source_rows] per chip, conv_selection_host), the PLE history's per-user
     sel (fp32 TILE [cols, 1, 1, 1] per chip, ple_selection_host), the chip's own user's sel for the QSA block sum (fp32
     TILE [1, 1, 1, 1] per chip, own_selection_host) and their host copy. Shared by every GDN, PLE and attention layer:
-    one sel per user for every per-user state."""
+    one sel per user for every per-user state.
+
+    A write is one host-to-device write of a packed row (selection_pack) that the device unpacks into the four tensors
+    (_unpack_device: slices, layout changes, bitcasts, copies in place; exact). Once capture_trace has run, the unpack
+    is a trace replay (not waited for); before, it runs eagerly. The first write at a slot count allocates the four
+    tensors with one write each (the unpack copies into them)."""
 
     def __init__(self, mesh, rows, cols, conv_taps):
         self.mesh, self.rows, self.cols, self.conv_taps = mesh, rows, cols, conv_taps
         self.slots = 1  # the slots every GDN layer has (1 + its ahead blocks); a write may not select beyond
         self.values = torch.zeros(rows, cols, dtype=torch.long)
-        self._inputs = SlotDecodeInputs()  # one fixed tensor: traces read it where they were captured
-        self.write(self.values)  # allocates it
+        self._inputs = SlotDecodeInputs()  # fixed tensors: traces read them where they were captured
+        self._pack = None  # selection_pack of the allocated tensors' slot count
+        self._trace = None  # the unpack trace (capture_trace)
+        self._trace_temps = []  # the trace's intermediates, kept: no later allocation may take their addresses
+        self.writes = 0  # host-to-device writes made
+        self._unpacked = False  # the unpack has run eagerly at the allocated slot count (its programs compiled)
+        self.write(self.values)  # allocates them
 
     @property
     def tensor(self):
@@ -118,45 +156,100 @@ class GdnSlotSelection:
         """Whether a user's state is outside the live slot (settle before anything but a verify step reads it)."""
         return bool(self.values.any())
 
+    def _host(self, values, dtype, layout):
+        return ttnn.from_torch(
+            chip_blocks(values),
+            dtype=dtype,
+            layout=layout,
+            mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=(self.rows, self.cols), dims=(0, 1)),
+        )
+
+    def _allocate(self, sel):
+        """The four tensors at the current slot count, written one by one (allocates them), and the packed row."""
+        assert self._trace is None, f"selection tensors for {self.slots} slots after the unpack trace was captured"
+        for name in ("conv_select", "packed"):  # their widths follow the slot count
+            if name in self._inputs.tensors:
+                ttnn.deallocate(self._inputs.tensors.pop(name))
+        self._pack = selection_pack(self.cols, self.conv_taps, self.slots)
+        self._unpacked = False
+        RM, TILE = ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT
+        self._inputs.write(self.mesh, "sel", self._host(selection_host_values(sel), ttnn.uint32, RM))
+        select = conv_selection_host(sel, self.conv_taps, self.slots)
+        self._inputs.write(self.mesh, "conv_select", self._host(select, ttnn.bfloat16, TILE))
+        self._inputs.write(self.mesh, "ple_sel", self._host(ple_selection_host(sel), ttnn.float32, TILE))
+        self._inputs.write(self.mesh, "own_sel", self._host(own_selection_host(sel), ttnn.float32, TILE))
+        self.writes += 4
+
     def write(self, sel):
         """sel int [rows, cols], each in 0 .. slots - 1 (the kernels assert it; out of range would address outside the
-        state tensors)."""
+        state tensors). One packed write, then the unpack (replayed when captured), both on DECODE_CQ in order."""
         sel = torch.as_tensor(sel, dtype=torch.long)
         assert tuple(sel.shape) == (self.rows, self.cols), f"sel {tuple(sel.shape)} for {self.rows}x{self.cols} users"
         assert bool(((sel >= 0) & (sel < self.slots)).all()), f"sel {sel.tolist()} outside 0..{self.slots - 1}"
-        host = ttnn.from_torch(
-            chip_blocks(selection_host_values(sel)),
-            dtype=ttnn.uint32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=(self.rows, self.cols), dims=(0, 1)),
-        )
-        self._inputs.write(self.mesh, "sel", host)
-        select = conv_selection_host(sel, self.conv_taps, self.slots)
-        old = self._inputs.tensors.get("conv_select")
-        if old is not None and tuple(old.shape)[-1] != select.shape[-1]:  # the slots grew (before any trace: prepare)
-            ttnn.deallocate(self._inputs.tensors.pop("conv_select"))
-        host_select = ttnn.from_torch(
-            chip_blocks(select),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=(self.rows, self.cols), dims=(0, 1)),
-        )
-        self._inputs.write(self.mesh, "conv_select", host_select)
-        host_ple = ttnn.from_torch(
-            chip_blocks(ple_selection_host(sel)),
-            dtype=ttnn.float32,
-            layout=ttnn.TILE_LAYOUT,
-            mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=(self.rows, self.cols), dims=(0, 1)),
-        )
-        self._inputs.write(self.mesh, "ple_sel", host_ple)
-        host_own = ttnn.from_torch(
-            chip_blocks(own_selection_host(sel)),
-            dtype=ttnn.float32,
-            layout=ttnn.TILE_LAYOUT,
-            mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=(self.rows, self.cols), dims=(0, 1)),
-        )
-        self._inputs.write(self.mesh, "own_sel", host_own)
+        fresh = self._pack is None or self._pack.width != selection_pack(self.cols, self.conv_taps, self.slots).width
+        if fresh:
+            self._allocate(sel)
+        host = packed_host_tensor(self.mesh, self._pack.host(selection_pack_values(sel, self.conv_taps, self.slots)))
+        self._inputs.write(self.mesh, "packed", host)
+        self.writes += 1
+        if self._trace is not None:
+            ttnn.execute_trace(self.mesh, self._trace, cq_id=DECODE_CQ, blocking=False)
+        elif not fresh:  # fresh: the four tensors were just written with these values
+            for t in self._unpack_device():
+                ttnn.deallocate(t)
+            self._unpacked = True
         self.values = sel.clone()
 
+    def _unpack_device(self):
+        """Device: the packed row into the four tensors, in place (ttnn.copy into them) -> the intermediates (the
+        caller frees them, or keeps them for a trace). Exact: slices, layout changes, bitcasts of the packed bits, a
+        bf16 typecast of 0 / 1 values."""
+        pack, packed, t = self._pack, self._inputs.tensors["packed"], self._inputs.tensors
+        temps = []
+
+        def own(x):
+            temps.append(x)
+            return x
+
+        def reshape(x, shape):  # a view shares its source's buffer and is freed with it
+            out = ttnn.reshape(x, shape)
+            if out.buffer_address() != x.buffer_address():
+                temps.append(out)
+            return out
+
+        F32 = ttnn.float32
+        tiled = own(ttnn.to_layout(packed, ttnn.TILE_LAYOUT))  # field offsets are tile aligned (PACK_ALIGN)
+        ttnn.copy(own(pack.field(packed, "sel")), t["sel"])
+        ttnn.copy(own(ttnn.bitcast(own(pack.field(tiled, "own")), F32)), t["own_sel"])
+        ple = own(ttnn.bitcast(own(pack.field(tiled, "ple")), F32))  # [1, 1, 1, cols]
+        ttnn.copy(reshape(ple, tuple(t["ple_sel"].shape)), t["ple_sel"])
+        rows_out = self.conv_taps * self.cols
+        conv = reshape(own(pack.field(packed, "conv")), (1, 1, rows_out, -1))  # row-major bits [taps * cols, source]
+        conv = own(ttnn.bitcast(own(ttnn.to_layout(conv, ttnn.TILE_LAYOUT)), F32))
+        conv = own(ttnn.typecast(conv, ttnn.bfloat16))  # exact: 0 / 1
+        ttnn.copy(reshape(conv, tuple(t["conv_select"].shape)), t["conv_select"])
+        return temps
+
+    def capture_trace(self):
+        """Capture the unpack as a trace (once; before it, write runs it eagerly, which compiles its programs: the
+        model's prepare_gdn_scan settles, so it has run before any capture). The slot count is fixed from here."""
+        if self._trace is not None:
+            return
+        assert self._unpacked, "the unpack has not run eagerly yet (compile it before the capture)"
+        self._trace = ttnn.begin_trace_capture(self.mesh, cq_id=DECODE_CQ)
+        try:
+            self._trace_temps = self._unpack_device()
+        finally:
+            ttnn.end_trace_capture(self.mesh, self._trace, cq_id=DECODE_CQ)
+
+    def release_trace(self):
+        if self._trace is not None:
+            ttnn.release_trace(self.mesh, self._trace)
+            self._trace = None
+        for x in self._trace_temps:
+            ttnn.deallocate(x)
+        self._trace_temps = []
+
     def free(self):
+        self.release_trace()
         self._inputs.free()

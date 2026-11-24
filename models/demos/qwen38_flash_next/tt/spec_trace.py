@@ -241,6 +241,7 @@ class SlotVerifyTrace:
 
     def capture(self):
         """Capture the traces of the compiled widths (compile). All or nothing for this call. -> the widths."""
+        model = self.model
         widths = list(self._compiled)
         captured = []
         try:
@@ -255,6 +256,8 @@ class SlotVerifyTrace:
             self._compiled = {}
             raise
         self._compiled = {}
+        if model.gdn_selection is not None:  # after the verify traces: the selection unpack (one write per step)
+            model.gdn_selection.capture_trace()
         return widths
 
     def _capture_one(self, width, inputs):
@@ -367,6 +370,8 @@ class SlotVerifyTrace:
         self._compiled = {}
         if self in self.model.verify_traces:
             self.model.verify_traces.remove(self)
+        if not self.model.verify_traces and self.model.gdn_selection is not None:  # the last verify trace's user
+            self.model.gdn_selection.release_trace()
         if self.masks is not None:
             self.masks.free()
             self.masks = None

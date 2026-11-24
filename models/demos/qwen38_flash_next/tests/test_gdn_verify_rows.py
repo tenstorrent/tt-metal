@@ -24,7 +24,17 @@ from models.demos.qwen38_flash_next.tt.gdn import (
     verify_rows_inputs,
     write_live_window,
 )
-from models.demos.qwen38_flash_next.tt.gdn_slots import conv_selection_host, conv_source_rows, selection_after_commit
+from models.demos.qwen38_flash_next.tt.gdn_slots import (
+    conv_selection_host,
+    conv_source_rows,
+    own_selection_host,
+    ple_selection_host,
+    selection_after_commit,
+    selection_host_values,
+    selection_pack,
+    selection_pack_values,
+)
+from models.demos.qwen38_flash_next.tt.slots import PACK_ALIGN
 
 USERS, TAPS = 4, 4  # users per mesh row (per chip), conv kernel (checkpoint de4b8e4: 4)
 NK, NV, DK, DV = 2, 6, 4, 4  # small heads (the device: 4 key heads, 12 value heads, 128 x 128 per chip)
@@ -171,6 +181,31 @@ def test_sel_after_commit_is_kept_minus_one_and_0_for_held_users():
     sel = selection_after_commit(kept, active)
     assert torch.equal(sel[active], (kept - 1)[active])
     assert not sel[~active].any()
+
+
+@pytest.mark.parametrize("slots", [1, 2, 4, 8])
+def test_one_packed_selection_write_unpacks_to_the_four_tensors_bitwise(slots):
+    """GdnSlotSelection.write: one packed row per chip, unpacked on device by slices and bitcasts (_unpack_device),
+    must give each chip exactly what the four separate writes gave it."""
+    rows = 3
+    sel = torch.randint(0, slots, (rows, USERS), generator=torch.Generator().manual_seed(10 + slots))
+    pack = selection_pack(USERS, TAPS, slots)
+    assert pack.width % PACK_ALIGN == 0 and all(offset % PACK_ALIGN == 0 for offset, _ in pack.fields.values())
+    row = pack.host(selection_pack_values(sel, TAPS, slots))  # int32 [rows, cols, 1, width]
+    assert tuple(row.shape) == (rows, USERS, 1, pack.width)
+
+    def field(name, dtype):  # pack.field on device, then the bitcast: the same 32 bits read as dtype
+        offset, width = pack.fields[name]
+        bits = row[:, :, 0, offset : offset + width].contiguous()
+        return bits if dtype is torch.int32 else bits.view(dtype)
+
+    assert torch.equal(field("sel", torch.int32), selection_host_values(sel).reshape(rows, USERS, -1))
+    assert torch.equal(field("own", torch.float32), own_selection_host(sel).reshape(rows, USERS, 1))
+    assert torch.equal(field("ple", torch.float32), ple_selection_host(sel).reshape(rows, USERS, USERS))
+    select = conv_selection_host(sel, TAPS, slots)  # [rows, cols, 1, taps * cols, source rows]
+    conv = field("conv", torch.float32).reshape(rows, USERS, 1, TAPS * USERS, -1)  # the device reshape
+    assert torch.equal(conv, select)
+    assert torch.equal(conv.bfloat16().float(), select)  # the bf16 typecast is exact (0 / 1)
 
 
 # ------------------------------------------------------------------------------------------------ conv over all rows
