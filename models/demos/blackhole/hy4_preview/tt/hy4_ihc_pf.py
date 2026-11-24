@@ -8,6 +8,7 @@ expand(x4, y, st) -> x4 + post * y (fp32), K5.
 Same math as Hy4IHCGen.pre_post / collapse + rms_exact / expand (fp32 SFPU for the stream arithmetic, HiFi4 matmul for the mixes)."""
 import os
 import struct
+import time
 
 import torch
 
@@ -25,6 +26,9 @@ MERGE = (
 CTE = int(
     os.environ.get("HY4_B49_CTE", "192" if MERGE else "0")
 )  # column tiles per core of the expand program (0 = CT)
+AC = os.environ.get("HY4_B54_PRE", "") == "ac"  # B54: all-core single-program PRE (default off)
+AC_NR = int(os.environ.get("HY4_B54_NR", "4"))  # token tile-rows per core
+AC_CW = int(os.environ.get("HY4_B54_CW", "8"))  # column tiles per core
 _CACHE = {}
 HOST_T = {}  # name -> [calls, seconds] host time of pre / expand / each program launch (B49 profiling)
 
@@ -162,9 +166,118 @@ class Hy4IHCPF:
         return cfg
 
     def pre(self, x4):
+        if AC:
+            return self.pre_ac(x4)
         if MERGE:
             return self.pre_merged(x4)
         return self.pre4(x4)
+
+    def pre_ac(self, x4):
+        """B54 (HY4_B54_PRE=ac, default off): ALL-CORE merged PRE, ONE program: core (g, cg) holds token tile-rows [g*NR, (g+1)*NR) x column tiles [cg*CW, (cg+1)*CW)
+        of the 4 streams resident in L1; the row statistics are reduced across the CG cores of a row group by owner cores (L1 writes + semaphores).
+        """
+        TR, NTD, D, n = self.TR, self.NTD, self.dim, self.n
+        NR, CW = AC_NR, AC_CW
+        assert tuple(x4.shape) == (1, 4, n, D) and TR % NR == 0 and NTD % CW == 0 and CW % 4 == 0
+        G, CG = TR // NR, NTD // CW
+        ncores = G * CG
+        assert ncores <= self.grid.x * self.grid.y and CG >= NR
+        st = self._alloc([1, 1, TR * 32, 32], f32)
+        hout = self._alloc([1, 1, n, D], bf16)
+        eps = _bits(self.norm_eps)
+        A = lambda *ts: [t.buffer_address() for t in ts]
+        sem_arr, sem_pp, sem_rs = 0, 1, 2
+
+        def build():
+            cs, co = _cores(self.grid, ncores)
+            phys = [self.md.worker_core_from_logical_core(ttnn.CoreCoord(cx, cy)) for (cx, cy) in co]
+            rrt, wrt, crt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+            for idx, (cx, cy) in enumerate(co):
+                g, cg = divmod(idx, CG)
+                rrt[cx][cy] = [g, cg]
+                crt[cx][cy] = [cg]
+                own_xy = []
+                for i in range(NR):
+                    p = phys[g * CG + i]
+                    own_xy += [int(p.x), int(p.y)]
+                grp_xy = []
+                for c in range(CG):
+                    p = phys[g * CG + c]
+                    grp_xy += [int(p.x), int(p.y)]
+                wrt[cx][cy] = [g, cg] + own_xy + grp_xy
+            cfg = self._cfg(1, 4, 6, 7, 11, 12, 14, 19)
+            cfg.math_fidelity = getattr(ttnn.MathFidelity, os.environ.get("HY4_B53_FID", "HiFi4"))
+            T = 4096
+            xfd = [
+                ttnn.CBFormatDescriptor(buffer_index=0, data_format=f32, page_size=T),
+                ttnn.CBFormatDescriptor(buffer_index=1, data_format=f32, page_size=T),
+            ]
+            cbs = [
+                ttnn.CBDescriptor(total_size=4 * NR * CW * T, core_ranges=cs, format_descriptors=xfd),
+                _cb(cs, 2, 4 * CW, T, f32),
+                _cb(cs, 3, 1, T, f32),
+                _cb(cs, 4, 4, T, f32),
+                _cb(cs, 5, 4, T, f32),  # part: 2 pages per row, double buffered
+                _cb(cs, 6, 2 * CG, T, f32),
+                _cb(cs, 7, 1, T, f32),
+                _cb(cs, 8, 1, T, f32),
+                _cb(cs, 9, 1, T, f32),
+                _cb(cs, 10, NR, T, f32),
+                _cb(cs, 11, 4 * NR, T, f32),
+                _cb(cs, 12, 1, T, f32),
+                _cb(cs, 13, 1, T, f32),
+                _cb(cs, 14, NR, T, f32),
+                _cb(cs, 15, 1, T, f32),
+                _cb(cs, 16, CW, 2048, bf16),
+                _cb(cs, 17, CW, 2048, bf16),
+                _cb(cs, 18, 2, T, f32),
+                _cb(cs, 19, NR * CW, T, f32),
+                _cb(cs, 20, 4, T, f32),
+            ]
+            sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cs, initial_value=0) for i in (sem_arr, sem_pp, sem_rs)]
+            ks = [
+                _kernel(
+                    "ac_reader.cpp",
+                    cs,
+                    [0, 1, 2, 3, 4, 6, 10, 11, 14, 16, TR, NTD, NR, CW, CG, sem_arr, sem_pp, sem_rs]
+                    + _acc(x4)
+                    + _acc(self.w_t)
+                    + _acc(self.cst)
+                    + _acc(self.wn),
+                    rrt,
+                    ttnn.ReaderConfigDescriptor(),
+                    [],
+                ),
+                _kernel(
+                    "ac_writer.cpp",
+                    cs,
+                    [5, 18, 9, 15, 17, 6, 10, 14, NR, CW, CG, NTD, sem_arr, sem_pp, sem_rs, 20, 11]
+                    + _acc(hout)
+                    + _acc(st),
+                    wrt,
+                    ttnn.WriterConfigDescriptor(),
+                    [],
+                ),
+                _kernel(
+                    "ac_compute.cpp",
+                    cs,
+                    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 18]
+                    + [NR, CW, CG, _bits(1.0 / (4 * D)), eps, _bits(1.0 / D), 19],
+                    crt,
+                    cfg,
+                    [],
+                ),
+            ]
+            return ks, cbs, sems
+
+        t0 = time.perf_counter() if False else None
+        kernels, cbs, sems = build()
+        for k, c in zip(kernels, [A(x4, self.w_t, self.cst, self.wn), A(hout, st), []]):
+            k.common_runtime_args = c
+        prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
+        prog.custom_program_hash = (0x4B54 << 40) | (hash(("ac", TR, NTD, eps, NR, CW)) & ((1 << 40) - 1))
+        ttnn.generic_op([x4, self.w_t, self.cst, self.wn, st, hout], prog)
+        return hout, st
 
     def pre_merged(self, x4):
         TR, NTD, D, n = self.TR, self.NTD, self.dim, self.n
