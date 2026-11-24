@@ -23,6 +23,7 @@ import torch.nn.functional as F
 
 from models.experimental.alpamayo2_edge.config import TextConfig
 from models.experimental.alpamayo2_edge.host.mrope import mrope_cos_sin
+from models.experimental.alpamayo2_edge.weights import text_state_dicts
 
 
 def rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -158,6 +159,15 @@ class LanguageModel(nn.Module):
         self.config = config
         self.model = TextModel(config)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+
+    @classmethod
+    def from_checkpoint(cls, config: TextConfig) -> "LanguageModel":
+        """The model in float32 on the checkpoint's weights, down to ``config``'s decoder layers."""
+        model = cls(config)
+        text, lm_head = text_state_dicts(config)
+        model.model.load_state_dict(text)
+        model.lm_head.load_state_dict(lm_head)
+        return model.float().eval()
 
     def forward(
         self, inputs_embeds: torch.Tensor, position_ids: torch.Tensor, cache: KVCache | None = None

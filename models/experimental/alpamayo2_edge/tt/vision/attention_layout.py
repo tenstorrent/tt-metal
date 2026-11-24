@@ -41,10 +41,8 @@ class AttentionSegment:
 
 @dataclass
 class FrameLayout:
-    """Where a group's frames sit in its packed rows, for attention.
-
-    ``tail`` is zero attention output for the rows past the last frame, or None.
-    """
+    """A group's attention segments, and ``tail``, zero attention output for the rows past the
+    last frame, or None."""
 
     segments: list[AttentionSegment]
     tail: ttnn.Tensor | None

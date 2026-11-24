@@ -11,7 +11,7 @@ from models.experimental.alpamayo2_edge.tt.weights import as_weight, linear_weig
 class TtTextMLP(LightweightModule):
     """``fc2(relu(fc1(x)) ** 2)``, without biases."""
 
-    def __init__(self, device, state_dict, prefix):
+    def __init__(self, device, config, state_dict, prefix):
         super().__init__()
         self.fc1 = as_weight(linear_weight(state_dict, f"{prefix}fc1"), device)
         self.fc2 = as_weight(linear_weight(state_dict, f"{prefix}fc2"), device)

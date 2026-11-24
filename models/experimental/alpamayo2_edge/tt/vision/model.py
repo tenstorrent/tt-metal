@@ -73,8 +73,7 @@ class TtVisionTower(LightweightModule):
 
     ``prepare_inputs`` groups and uploads the frames; their position embeddings and frame
     layouts are built once per set of frame grids. ``forward`` runs the groups and does not
-    consume their inputs, so it can run again on the same ``GroupInputs``; a trace of it reads
-    the patch tensors it was captured on, so new frames are copied into those. ``tokens_to_torch``
+    consume their inputs, so it can run again on the same ``GroupInputs``. ``tokens_to_torch``
     drops the padding.
     """
 
@@ -84,7 +83,7 @@ class TtVisionTower(LightweightModule):
         self.device = device
         self.config = config
         self.visual = TtVisionModel(device, config, visual_state_dict)
-        self.projector = TtPatchMerger(device, config, projector_state_dict, "")
+        self.projector = TtPatchMerger(device, config, projector_state_dict)
         self.layouts = FrameLayoutCache(device, heads_width(config))
 
     def prepare_inputs(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> list[GroupInputs]:

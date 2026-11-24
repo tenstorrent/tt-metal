@@ -5,7 +5,7 @@
 """Layouts of the TTNN language model per mode.
 
 Prefill runs the whole prompt at once; decode runs one new token, padded to a tile row.
-Weights are shared by both modes: bfloat8_b, tiled in DRAM, at the precision settings of
+Matmul weights are shared by both modes: bfloat8_b, tiled in DRAM, at the precision settings of
 ``tt/model_config.py``.
 """
 
@@ -19,9 +19,9 @@ DECODE_MEMORY_CONFIG = ttnn.L1_MEMORY_CONFIG
 DECODE_ROWS = TILE
 # KV cache rows: a driving prompt of about 3.3k tokens and its chain of thought.
 MAX_CACHE_LEN = 4096
-# The prompt is padded to whole SDPA chunks. Padding rows never reach a prompt row (causal
-# attention), and their cache rows are overwritten by each decode step before decode attention,
-# which reads up to the step's own row, gets to them.
+# Prefill pads the prompt to whole SDPA chunks. Causal attention keeps the padding rows out of every
+# prompt row. Their cache rows lie past the prompt, and each decode step writes its own row before
+# decode attention reads up to it, so no step reads a padding row.
 SDPA_PREFILL_CHUNK = 128
 
 

@@ -18,7 +18,7 @@ from models.experimental.alpamayo2_edge.tests.text_common import (
     rows_to_host,
     text_state_dict,
 )
-from models.experimental.alpamayo2_edge.tt.text.decoder import TtTextDecoderLayer
+from models.experimental.alpamayo2_edge.tt.text.decoder_layer import TtTextDecoderLayer
 from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
 from models.experimental.alpamayo2_edge.tt.text.model_config import (
     prefill_rows,
@@ -27,7 +27,7 @@ from models.experimental.alpamayo2_edge.tt.text.rope import prefill_cos_sin
 
 
 @torch.no_grad()
-def test_text_decoder(device):
+def test_text_decoder_layer(device):
     """Layer 0 prefills the prompt, then decodes the next token from the cache it wrote."""
     config = text_config()
     inputs = prompt_and_next_token()

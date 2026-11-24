@@ -43,7 +43,7 @@ def test_text_attention_prefill(device):
     expected = reference_lm().model.layers[0].self_attn(x, *mrope_cos_sin(config, positions), reference_cache)
 
     rows = prefill_rows(prompt_len)
-    cache = TtLayerKVCache(device, config, rows)
+    cache = TtLayerKVCache(device, config, cache_len(prompt_len))
     tt_model = TtTextAttention(device, config, text_state_dict(), "layers.0.self_attn.")
     out = tt_model.forward_prefill(
         rows_to_device(x, device, "prefill"), *prefill_cos_sin(device, config, positions, rows), cache
@@ -56,15 +56,13 @@ def test_text_attention_prefill(device):
         assert_pcc(reference, cached, MODULE_PCC)
 
 
-def upload_cache(cache: TtLayerKVCache, reference: KVCache, device):
-    """The reference's cached keys and values, zero-padded to ``cache``'s length."""
-
-    def upload(t, like):
-        padded = torch.nn.functional.pad(t, (0, 0, 0, like.shape[2] - t.shape[1]))[None]
-        return ttnn.from_torch(padded, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
-
-    cache.keys = upload(reference.keys[0], cache.keys)
-    cache.values = upload(reference.values[0], cache.values)
+def fill_cache(cache: TtLayerKVCache, keys: torch.Tensor, values: torch.Tensor):
+    """Writes ``[kv_heads, rows, head_dim]`` keys and values into ``cache``'s first rows, zeros after."""
+    for host, device_tensor in ((keys, cache.keys), (values, cache.values)):
+        padded = torch.nn.functional.pad(host, (0, 0, 0, device_tensor.shape[2] - host.shape[1]))[None]
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(padded, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), device_tensor
+        )
 
 
 @torch.no_grad()
@@ -79,15 +77,12 @@ def test_text_attention_decode(device):
     reference(
         mode_rows(layer_inputs, "prefill"), *mrope_cos_sin(config, inputs.positions[:, :prompt_len]), reference_cache
     )
+    # The TTNN cache starts from the reference's prompt rows; the decode writes the token's row itself.
+    cache = TtLayerKVCache(device, config, cache_len(prompt_len))
+    fill_cache(cache, reference_cache.keys[0], reference_cache.values[0])
     x = mode_rows(layer_inputs, "decode")
     expected = reference(x, *mrope_cos_sin(config, inputs.positions[:, prompt_len:]), reference_cache)
     expected_row = (reference_cache.keys[0][:, prompt_len:], reference_cache.values[0][:, prompt_len:])
-
-    # The TTNN cache starts from the prompt only; the decode writes the token's row itself.
-    cache = TtLayerKVCache(device, config, cache_len(prompt_len))
-    reference_cache.keys[0] = reference_cache.keys[0][:, :prompt_len]
-    reference_cache.values[0] = reference_cache.values[0][:, :prompt_len]
-    upload_cache(cache, reference_cache, device)
     tt_model = TtTextAttention(device, config, text_state_dict(), "layers.0.self_attn.")
     out = tt_model.forward_decode(
         rows_to_device(x, device, "decode"),

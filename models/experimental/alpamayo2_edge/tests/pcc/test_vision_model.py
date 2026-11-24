@@ -7,7 +7,7 @@ import torch
 
 from models.experimental.alpamayo2_edge.tests.common import assert_pcc, vision_config
 from models.experimental.alpamayo2_edge.tests.vision_common import (
-    ENCODER_PCC,
+    VISION_MODEL_PCC,
     GROUP_IDS,
     group_grid,
     group_layout,
@@ -36,4 +36,4 @@ def test_vision_model(device, group):
     )
     out = tt_model(inputs)
 
-    assert_pcc(expected, group_to_host(out, group), ENCODER_PCC)
+    assert_pcc(expected, group_to_host(out, group), VISION_MODEL_PCC)

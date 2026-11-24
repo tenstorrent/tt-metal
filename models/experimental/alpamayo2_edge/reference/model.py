@@ -16,7 +16,6 @@ from models.experimental.alpamayo2_edge.host.mrope import decode_position
 from models.experimental.alpamayo2_edge.host.prompt import Prompt
 from models.experimental.alpamayo2_edge.reference.text import KVCache, LanguageModel
 from models.experimental.alpamayo2_edge.reference.vision import VisionTower
-from models.experimental.alpamayo2_edge.weights import text_state_dicts, vision_state_dicts
 
 
 def merge_image_tokens(embeddings: torch.Tensor, image_mask: torch.Tensor, image_tokens: torch.Tensor) -> torch.Tensor:
@@ -31,24 +30,17 @@ class VisionLanguageModel(nn.Module):
     """``prefill`` a prompt, then ``decode`` its generated tokens one by one; the next ``prefill``
     starts a new KV cache."""
 
-    def __init__(self, vision_config: VisionConfig, text_config: TextConfig):
+    def __init__(self, vision: VisionTower, language_model: LanguageModel):
         super().__init__()
-        self.vision = VisionTower(vision_config)
-        self.language_model = LanguageModel(text_config)
+        self.vision = vision
+        self.language_model = language_model
         self.cache = None
         self.rope_delta = None
 
     @classmethod
     def from_checkpoint(cls, vision_config: VisionConfig, text_config: TextConfig) -> "VisionLanguageModel":
         """The model in float32 on the checkpoint's weights, down to the configs' layer counts."""
-        model = cls(vision_config, text_config)
-        visual, projector = vision_state_dicts(vision_config)
-        text, lm_head = text_state_dicts(text_config)
-        model.vision.visual.load_state_dict(visual)
-        model.vision.projector.load_state_dict(projector)
-        model.language_model.model.load_state_dict(text)
-        model.language_model.lm_head.load_state_dict(lm_head)
-        return model.float().eval()
+        return cls(VisionTower.from_checkpoint(vision_config), LanguageModel.from_checkpoint(text_config))
 
     def prompt_embeddings(self, prompt: Prompt) -> torch.Tensor:
         """``[S, hidden]`` language model inputs of the prompt."""

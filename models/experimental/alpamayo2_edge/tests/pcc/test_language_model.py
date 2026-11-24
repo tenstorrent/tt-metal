@@ -4,8 +4,9 @@
 
 import torch
 
-from models.experimental.alpamayo2_edge.tests.common import LOGITS_PCC, assert_pcc, text_config
+from models.experimental.alpamayo2_edge.tests.common import assert_pcc, text_config
 from models.experimental.alpamayo2_edge.tests.text_common import (
+    LOGITS_PCC,
     cache_index,
     cache_len,
     decode_token,
@@ -18,7 +19,7 @@ from models.experimental.alpamayo2_edge.tests.text_common import (
     rows_to_device,
     text_state_dict,
 )
-from models.experimental.alpamayo2_edge.tt.text.model import TtLanguageModel, logits_to_torch
+from models.experimental.alpamayo2_edge.tt.text.model import TtLanguageModel
 from models.experimental.alpamayo2_edge.tt.text.model_config import (
     DECODE_MEMORY_CONFIG,
     prefill_rows,
@@ -41,11 +42,11 @@ def test_language_model(device):
         *prefill_cos_sin(device, config, inputs.positions[:, :prompt_len], prefill_rows(prompt_len)),
         prompt_len,
     )
-    assert_pcc(expected[0], logits_to_torch(logits), LOGITS_PCC)
+    assert_pcc(expected[0], TtLanguageModel.logits_to_torch(logits), LOGITS_PCC)
 
     logits = tt_model.decode(
         tt_model.embed(decode_token(int(inputs.ids[prompt_len]), device), DECODE_MEMORY_CONFIG),
         *decode_cos_sin(device),
         cache_index(prompt_len, device),
     )
-    assert_pcc(expected[1], logits_to_torch(logits), LOGITS_PCC)
+    assert_pcc(expected[1], TtLanguageModel.logits_to_torch(logits), LOGITS_PCC)

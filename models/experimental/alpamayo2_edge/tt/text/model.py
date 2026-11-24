@@ -7,20 +7,16 @@ import torch
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.experimental.alpamayo2_edge.tt.model_config import TILE, matmul_compute_config
-from models.experimental.alpamayo2_edge.tt.text.decoder import TtTextDecoderLayer
+from models.experimental.alpamayo2_edge.tt.text.decoder_layer import TtTextDecoderLayer
 from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
 from models.experimental.alpamayo2_edge.tt.text.model_config import DECODE_MEMORY_CONFIG, DECODE_ROWS
 from models.experimental.alpamayo2_edge.tt.text.rmsnorm import TtTextRMSNorm
 from models.experimental.alpamayo2_edge.tt.weights import as_weight, linear_weight
 
 
-def logits_to_torch(logits: ttnn.Tensor) -> torch.Tensor:
-    """Logits ``[1, 1, 1, vocab]`` as float32 ``[vocab]`` on host."""
-    return ttnn.to_torch(logits).reshape(-1).float()
-
-
 class TtLanguageModel(LightweightModule):
-    """Decoder layers, final RMSNorm and ``lm_head`` over a per-layer KV cache of ``max_cache_len`` tokens.
+    """Decoder layers, final RMSNorm and ``lm_head`` over a per-layer KV cache of ``max_cache_len`` tokens:
+    the reference's ``TextModel`` and ``LanguageModel`` in one module.
 
     Both modes take input embeddings: ``embed`` looks up token ids, and the caller puts image
     tokens in a prompt's image rows. Both return the next token's logits as one row-major row.
@@ -42,6 +38,11 @@ class TtLanguageModel(LightweightModule):
             device,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
+
+    @staticmethod
+    def logits_to_torch(logits: ttnn.Tensor) -> torch.Tensor:
+        """Logits ``[1, 1, 1, vocab]`` as float32 ``[vocab]`` on host."""
+        return ttnn.to_torch(logits).reshape(-1).float()
 
     @staticmethod
     def host_token(token: int) -> ttnn.Tensor:
@@ -77,11 +78,13 @@ class TtLanguageModel(LightweightModule):
         ttnn.deallocate(x)
         logits = self._logits(last, DECODE_MEMORY_CONFIG)
         ttnn.deallocate(last)
-        rows = ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        tile_row = ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(logits)
         row = prompt_len - 1 - start
-        out = ttnn.slice(rows, (0, 0, row, 0), (1, 1, row + 1, rows.shape[-1]), memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        ttnn.deallocate(rows)
+        out = ttnn.slice(
+            tile_row, (0, 0, row, 0), (1, 1, row + 1, tile_row.shape[-1]), memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        ttnn.deallocate(tile_row)
         return out
 
     def decode(self, x, cos, sin, cache_index) -> ttnn.Tensor:

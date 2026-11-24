@@ -51,16 +51,20 @@ def load_tokenizer():
 
 
 def checkpoint_state_dict(
-    prefix: str, layers: str | None = None, num_layers: int | None = None
+    prefix: str, layer_prefix: str | None = None, num_layers: int | None = None
 ) -> dict[str, torch.Tensor]:
-    """All tensors under ``prefix``, with the prefix stripped. With ``num_layers``, tensors of the
-    layers under ``layers`` from that index on are not read."""
+    """All tensors under ``prefix``, with the prefix stripped. With ``num_layers``, the layers whose keys
+    continue ``layer_prefix`` with an index of ``num_layers`` or more are not read."""
 
     def wanted(key: str) -> bool:
         if not key.startswith(prefix):
             return False
         key = key[len(prefix) :]
-        return num_layers is None or not key.startswith(layers) or int(key[len(layers) :].split(".")[0]) < num_layers
+        return (
+            num_layers is None
+            or not key.startswith(layer_prefix)
+            or int(key[len(layer_prefix) :].split(".")[0]) < num_layers
+        )
 
     weight_map = json.loads((_metadata_dir() / _INDEX).read_text())["weight_map"]
     shards = sorted({shard for key, shard in weight_map.items() if wanted(key)})

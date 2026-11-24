@@ -37,6 +37,8 @@ from models.experimental.alpamayo2_edge.tt.text.rope import TtDecodeRope
 from models.experimental.alpamayo2_edge.weights import text_state_dicts
 
 MODES = ["prefill", "decode"]
+# Logits at full depth measure 0.9996 after a prompt and 0.9984 or more through the chain of thought.
+LOGITS_PCC = 0.99
 
 
 def text_state_dict() -> dict:
@@ -153,7 +155,7 @@ def cache_index(index: int, device) -> ttnn.Tensor:
 def decode_cos_sin(device) -> tuple[ttnn.Tensor, ttnn.Tensor]:
     """The decoded token's rotary ``cos``, ``sin``, as the decode modules take them."""
     inputs = prompt_and_next_token()
-    position = decode_position(inputs.prompt_len, driving_prompt().rope_delta)
+    position = int(inputs.positions[0, inputs.prompt_len])
     rope = TtDecodeRope(device, text_config(), position + 1)
     return rope.cos_sin(ttnn.to_device(TtDecodeRope.host_position(position), device))
 

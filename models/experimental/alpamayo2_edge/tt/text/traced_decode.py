@@ -6,7 +6,7 @@ import torch
 
 import ttnn
 from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
-from models.experimental.alpamayo2_edge.tt.text.model import TtLanguageModel, logits_to_torch
+from models.experimental.alpamayo2_edge.tt.text.model import TtLanguageModel
 from models.experimental.alpamayo2_edge.tt.text.model_config import DECODE_MEMORY_CONFIG
 from models.experimental.alpamayo2_edge.tt.text.rope import TtDecodeRope
 
@@ -50,7 +50,7 @@ class TtTracedDecode:
         if not self.compiled:
             logits = self._step()
             self.compiled = True
-            out = logits_to_torch(logits)
+            out = TtLanguageModel.logits_to_torch(logits)
             ttnn.deallocate(logits)
             return out
         if self.trace_id is None:
@@ -58,7 +58,7 @@ class TtTracedDecode:
             self.logits = self._step()
             ttnn.end_trace_capture(self.device, self.trace_id, cq_id=0)
         ttnn.execute_trace(self.device, self.trace_id, cq_id=0, blocking=False)
-        return logits_to_torch(self.logits)
+        return TtLanguageModel.logits_to_torch(self.logits)
 
     def release(self):
         if self.trace_id is not None:

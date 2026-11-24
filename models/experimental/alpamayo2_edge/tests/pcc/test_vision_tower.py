@@ -4,8 +4,9 @@
 
 import torch
 
-from models.experimental.alpamayo2_edge.tests.common import VISION_TOKENS_PCC, assert_pcc, vision_config
+from models.experimental.alpamayo2_edge.tests.common import assert_pcc, vision_config
 from models.experimental.alpamayo2_edge.tests.vision_common import (
+    VISION_TOKENS_PCC,
     vision_inputs,
     projector_state_dict,
     reference_tower,

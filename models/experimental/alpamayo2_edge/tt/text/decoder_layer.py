@@ -19,7 +19,7 @@ class TtTextDecoderLayer(LightweightModule):
         self.input_layernorm = TtTextRMSNorm(device, config, state_dict, f"{prefix}input_layernorm.")
         self.self_attn = TtTextAttention(device, config, state_dict, f"{prefix}self_attn.")
         self.post_attention_layernorm = TtTextRMSNorm(device, config, state_dict, f"{prefix}post_attention_layernorm.")
-        self.mlp = TtTextMLP(device, state_dict, f"{prefix}mlp.")
+        self.mlp = TtTextMLP(device, config, state_dict, f"{prefix}mlp.")
 
     def _residual(self, x, attn, memory_config):
         h = ttnn.add(x, attn, memory_config=memory_config)

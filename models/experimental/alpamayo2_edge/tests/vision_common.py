@@ -29,10 +29,13 @@ from models.experimental.alpamayo2_edge.tt.vision.frames import FrameGroup, pack
 from models.experimental.alpamayo2_edge.tt.vision.model_config import residual_grid, sharded_memory_config
 from models.experimental.alpamayo2_edge.weights import vision_state_dicts
 
-# Gates below the full-depth measurements: the encoder layers' output 0.9908 to 0.9927, after the
-# post-LayerNorm 0.9978 to 0.9984; the patch merger, fed the reference's features, 0.9982 to 0.9985.
+# Gates below the full-depth measurements: the encoder layers' output 0.9908 to 0.9927; the vision
+# model's, after the post-LayerNorm, 0.9978 to 0.9984; the patch merger, fed the reference's
+# features, 0.9982 to 0.9985; the whole tower's tokens 0.9919.
 ENCODER_PCC = 0.98
+VISION_MODEL_PCC = 0.99
 PATCH_MERGER_PCC = 0.99
+VISION_TOKENS_PCC = 0.98
 
 
 def visual_state_dict() -> dict:
@@ -47,10 +50,7 @@ def projector_state_dict() -> dict:
 # language model in float32, about 8 GB of host memory they do not use.
 @lru_cache
 def reference_tower() -> VisionTower:
-    tower = VisionTower(vision_config())
-    tower.visual.load_state_dict(visual_state_dict())
-    tower.projector.load_state_dict(projector_state_dict())
-    return tower.float().eval()
+    return VisionTower.from_checkpoint(vision_config())
 
 
 @lru_cache

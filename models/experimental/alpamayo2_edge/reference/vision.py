@@ -22,6 +22,7 @@ import torch.nn.functional as F
 
 from models.experimental.alpamayo2_edge.config import VisionConfig
 from models.experimental.alpamayo2_edge.host.vision_positions import resize_position_embeddings
+from models.experimental.alpamayo2_edge.weights import vision_state_dicts
 
 
 def cu_seqlens_from_grid(grid_thw: torch.Tensor) -> torch.Tensor:
@@ -154,6 +155,15 @@ class VisionTower(nn.Module):
         self.config = config
         self.visual = VisionModel(config)
         self.projector = PatchMerger(config)
+
+    @classmethod
+    def from_checkpoint(cls, config: VisionConfig) -> "VisionTower":
+        """The tower in float32 on the checkpoint's weights, down to ``config``'s encoder layers."""
+        tower = cls(config)
+        visual, projector = vision_state_dicts(config)
+        tower.visual.load_state_dict(visual)
+        tower.projector.load_state_dict(projector)
+        return tower.float().eval()
 
     def forward(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
         return self.projector(self.visual(pixel_values, grid_thw))

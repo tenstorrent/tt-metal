@@ -20,12 +20,12 @@ from models.experimental.alpamayo2_edge.tt.weights import linear_bias, linear_we
 
 
 class TtPatchMerger(LightweightModule):
-    def __init__(self, device, config, state_dict, prefix):
+    def __init__(self, device, config, state_dict):
         super().__init__()
         self.merged_hidden_size = config.hidden_size * config.patches_per_token
         residual = residual_grid(device, config.hidden_size)
-        self.norm = TtVisionLayerNorm(device, config, state_dict, f"{prefix}norm.", eps=config.projector_layer_norm_eps)
-        fc1, fc2 = f"{prefix}linear_fc1", f"{prefix}linear_fc2"
+        self.norm = TtVisionLayerNorm(device, config, state_dict, "norm.", eps=config.projector_layer_norm_eps)
+        fc1, fc2 = "linear_fc1", "linear_fc2"
         self.linear_fc1 = TtVisionLinear(
             device,
             linear_weight(state_dict, fc1),

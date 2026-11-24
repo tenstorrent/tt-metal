@@ -19,8 +19,8 @@ import ttnn
 from models.experimental.alpamayo2_edge.config import TextConfig, VisionConfig
 from models.experimental.alpamayo2_edge.host.mrope import decode_position
 from models.experimental.alpamayo2_edge.host.prompt import Prompt
-from models.experimental.alpamayo2_edge.tt.text.decode_trace import TtTracedDecode
-from models.experimental.alpamayo2_edge.tt.text.model import TtLanguageModel, logits_to_torch
+from models.experimental.alpamayo2_edge.tt.text.traced_decode import TtTracedDecode
+from models.experimental.alpamayo2_edge.tt.text.model import TtLanguageModel
 from models.experimental.alpamayo2_edge.tt.text.model_config import MAX_CACHE_LEN, PREFILL_MEMORY_CONFIG, prefill_rows
 from models.experimental.alpamayo2_edge.tt.text.rope import TtDecodeRope, prefill_cos_sin
 from models.experimental.alpamayo2_edge.tt.vision.model import GroupInputs, TtVisionTower
@@ -77,7 +77,7 @@ class TtVisionLanguageModel:
         self.max_cache_len = max_cache_len
         self.vision = TtVisionTower(device, vision_config, visual_state_dict, projector_state_dict)
         self.language_model = TtLanguageModel(device, text_config, text_state_dict, lm_head_state_dict, max_cache_len)
-        # A prompt's rope delta is at most zero (an image advances the position by max(h, w), fewer
+        # A prompt's rope delta is at most zero (an image advances the position by max(h, w), no more
         # than its h * w tokens), so a table of max_cache_len positions covers every cache index.
         rope = TtDecodeRope(device, text_config, max_cache_len)
         self.decode_step = TtTracedDecode(device, self.language_model, rope)
@@ -102,23 +102,28 @@ class TtVisionLanguageModel:
     def __exit__(self, *exc):
         self.release()
 
-    def _upload_rows(self, rows: torch.Tensor) -> ttnn.Tensor:
-        return ttnn.from_torch(rows[None].to(torch.int32), dtype=ttnn.uint32, device=self.device)
+    def _upload_indices(self, indices: torch.Tensor) -> ttnn.Tensor:
+        """``[n]`` token ids or row indices as uint32 ``[1, n]``, as the embedding lookups read them."""
+        return ttnn.from_torch(indices[None].to(torch.int32), dtype=ttnn.uint32, device=self.device)
 
     def prepare_prefill(self, prompt: Prompt) -> PrefillInputs:
         """Uploads the prompt's inputs and ends the current prompt's decoding: it frees the decode
         trace, because the vision tower keeps the position embeddings and masks of new frame grids
         on device and a live trace's replays could overwrite buffers allocated after its capture."""
-        rows = prefill_rows(len(prompt))
-        assert rows <= self.max_cache_len, f"a {len(prompt)}-token prompt does not fit {self.max_cache_len} cache rows"
+        padded_len = prefill_rows(len(prompt))
+        assert (
+            padded_len <= self.max_cache_len
+        ), f"a {len(prompt)}-token prompt does not fit {self.max_cache_len} cache rows"
         self.decode_step.release()
-        source_rows = torch.arange(rows)
-        source_rows[: len(prompt)][prompt.image_mask] = rows + self.vision.token_rows(prompt.grid_thw)
-        cos, sin = prefill_cos_sin(self.device, self.text_config, prompt.position_ids, rows)
+        self.next_index = self.rope_delta = None
+        # The image tokens follow the padded prompt's token embeddings in the gather table.
+        source_rows = torch.arange(padded_len)
+        source_rows[: len(prompt)][prompt.image_mask] = padded_len + self.vision.token_rows(prompt.grid_thw)
+        cos, sin = prefill_cos_sin(self.device, self.text_config, prompt.position_ids, padded_len)
         return PrefillInputs(
             groups=self.vision.prepare_inputs(prompt.pixel_values, prompt.grid_thw),
-            token_ids=self._upload_rows(F.pad(prompt.input_ids, (0, rows - len(prompt)))),
-            source_rows=self._upload_rows(source_rows),
+            token_ids=self._upload_indices(F.pad(prompt.input_ids, (0, padded_len - len(prompt)))),
+            source_rows=self._upload_indices(source_rows),
             cos=cos,
             sin=sin,
             prompt_len=len(prompt),
@@ -158,7 +163,7 @@ class TtVisionLanguageModel:
         inputs = self.prepare_prefill(prompt)
         logits = self.prefill_on_device(inputs)
         inputs.deallocate()
-        out = logits_to_torch(logits)
+        out = TtLanguageModel.logits_to_torch(logits)
         ttnn.deallocate(logits)
         return out
 

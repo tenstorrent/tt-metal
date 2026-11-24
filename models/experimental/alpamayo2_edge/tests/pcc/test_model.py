@@ -5,12 +5,12 @@
 """The full model from camera frames to logits: prefill, then the traced decode, against the reference.
 
 As in the TT-Transformers model test (``models/ttt_compat/tests/test_model.py``), the decode is
-teacher-forced: both models decode the reference's greedy tokens, so every step's logits
-compare. The run decodes a fixed number of tokens, on past the chain of thought's end, so the
-trace replays many times, and then compares every cached key and value.
+teacher-forced: both models decode the reference's greedy chain of thought, so every step's logits
+compare, and then every cached key and value.
 
-Two prompts run in a row through one model, so the second prefill releases the first prompt's
-trace and its decode captures a new one.
+Two prompts with different frames and navigation text run in a row through one model, so the
+second prefill releases the first prompt's trace, its decode captures a new one, and nothing of
+the first prompt may leak into the second's logits or cache.
 """
 
 import pytest
@@ -22,7 +22,6 @@ from models.common.utility_functions import comp_pcc
 from models.experimental.alpamayo2_edge.host.generation import mask_logits
 from models.experimental.alpamayo2_edge.reference.model import VisionLanguageModel
 from models.experimental.alpamayo2_edge.tests.common import (
-    LOGITS_PCC,
     NAV_TEXT,
     assert_pcc,
     driving_prompt,
@@ -31,50 +30,22 @@ from models.experimental.alpamayo2_edge.tests.common import (
     text_config,
     vision_config,
 )
+from models.experimental.alpamayo2_edge.tests.text_common import LOGITS_PCC
 from models.experimental.alpamayo2_edge.tt.model import TtVisionLanguageModel
 from models.experimental.alpamayo2_edge.weights import load_tokenizer
 
-# The first step compiles the decode, the second captures the trace, the rest replay it.
-DECODE_STEPS = 32
-SECOND_NAV_TEXT = "Turn left at the next intersection."
-# Gates are the full-depth measurements less a margin. Logits up to the chain of thought's end
-# (``<|traj_future_start|>``, a few steps in) measure 0.9985 or more and take ``LOGITS_PCC``. After
-# it the reference keeps writing text upstream never generates; those steps measure 0.997 to
-# 0.9998, except one step of the second prompt at 0.9865.
-AFTER_COT_LOGITS_PCC = 0.98
-# Cached keys and values compound every earlier layer and the tower's tokens in the image rows:
-# keys measure at least 0.9975 and values at least 0.986, both lowest in the middle layers.
+# Bounds a chain of thought that does not end, as at reduced depth.
+MAX_COT_TOKENS = 32
+# Other frames at the same resolution, and another instruction.
+SECOND_PROMPT = ("Turn left at the next intersection.", 1)
+# Cached keys and values compound every earlier layer and the tower's tokens in the image rows; at
+# full depth keys measure at least 0.9974 and values at least 0.986, lowest in the middle layers.
 KV_KEYS_PCC = 0.99
 KV_VALUES_PCC = 0.98
-# Top-1 agreement measures 30 and 31 of 33 steps on the first two prompts, every miss a near-tie of
-# the reference (logit margins 0.009 to 0.099); the gate is 0.05 below the lower. Every step's
-# token is among the reference's top 5.
-TOP1_MATCH = 0.86
-TOP_K = 5
 
 
 def top_token(logits: torch.Tensor) -> int:
     return int(mask_logits(logits, prompt_config()).argmax())
-
-
-def check_tokens(expected: list[torch.Tensor], actual: list[torch.Tensor]):
-    """Top-1 agreement over the steps, and the TTNN model's top token among the reference's top ``TOP_K``."""
-    matches = 0
-    for step, (reference_logits, logits) in enumerate(zip(expected, actual)):
-        reference_top = mask_logits(reference_logits, prompt_config()).topk(TOP_K)
-        token = top_token(logits)
-        if token == int(reference_top.indices[0]):
-            matches += 1
-            continue
-        margin = float(reference_top.values[0] - reference_top.values[1])
-        logger.info(
-            f"step {step}: top token {token}, reference {int(reference_top.indices[0])}, reference margin {margin:.3f}"
-        )
-        assert (
-            token in reference_top.indices.tolist()
-        ), f"step {step}: token {token} outside the reference's top {TOP_K}"
-    logger.info(f"top-1 match {matches}/{len(expected)}")
-    assert matches >= TOP1_MATCH * len(expected)
 
 
 def check_kv_cache(tt_model: TtVisionLanguageModel, reference: VisionLanguageModel, rows: int):
@@ -94,23 +65,15 @@ def check_kv_cache(tt_model: TtVisionLanguageModel, reference: VisionLanguageMod
     assert pcc >= gate, f"{where}: PCC {pcc} below {gate}"
 
 
-def greedy(reference: VisionLanguageModel, prompt, steps: int) -> tuple[list[int], list[torch.Tensor]]:
-    """``steps`` greedy tokens after ``prompt`` and the ``steps + 1`` logits around them."""
-    logits = [reference.prefill(prompt)]
-    tokens = []
-    for _ in range(steps):
+def greedy(reference: VisionLanguageModel, prompt) -> tuple[list[int], list[torch.Tensor]]:
+    """The reference's greedy chain of thought after ``prompt``, to ``<|traj_future_start|>``, and the
+    logits each token was drawn from; every token but the last is decoded."""
+    logits, tokens = [reference.prefill(prompt)], []
+    while True:
         tokens.append(top_token(logits[-1]))
+        if tokens[-1] == prompt_config().future_start_id or len(tokens) == MAX_COT_TOKENS:
+            return tokens, logits
         logits.append(reference.decode(tokens[-1]))
-    return tokens, logits
-
-
-def check_logits(expected: list[torch.Tensor], actual: list[torch.Tensor], tokens: list[int]):
-    """Steps up to the chain of thought's end at ``LOGITS_PCC``, later ones at ``AFTER_COT_LOGITS_PCC``."""
-    anchor = prompt_config().future_start_id
-    cot_end = tokens.index(anchor) if anchor in tokens else len(tokens)
-    for step, (reference_logits, logits) in enumerate(zip(expected, actual)):
-        logger.info(f"step {step}")
-        assert_pcc(reference_logits, logits, LOGITS_PCC if step <= cot_end else AFTER_COT_LOGITS_PCC)
 
 
 @torch.no_grad()
@@ -119,14 +82,19 @@ def check_logits(expected: list[torch.Tensor], actual: list[torch.Tensor], token
 # Headroom for the decode step's recorded commands, not a measured size.
 @pytest.mark.parametrize("device_params", [{"trace_region_size": 64 << 20}], indirect=True)
 def test_model(device):
+    """Every step's logits at ``LOGITS_PCC``, with the reference's most likely allowed token."""
     reference = reference_model()
     with TtVisionLanguageModel.from_checkpoint(device, vision_config(), text_config()) as tt_model:
-        for nav_text in (NAV_TEXT, SECOND_NAV_TEXT):
-            prompt = driving_prompt(nav_text)
-            tokens, expected = greedy(reference, prompt, DECODE_STEPS)
-            logger.info(f"{nav_text!r}: reference tokens {load_tokenizer().decode(tokens)!r}")
-            actual = [tt_model.prefill(prompt)] + [tt_model.decode(token) for token in tokens]
+        for nav_text, seed in ((NAV_TEXT, 0), SECOND_PROMPT):
+            prompt = driving_prompt(nav_text, seed)
+            tokens, expected = greedy(reference, prompt)
+            logger.info(f"{nav_text!r}: reference chain of thought {load_tokenizer().decode(tokens)!r}")
+            actual = [tt_model.prefill(prompt)] + [tt_model.decode(token) for token in tokens[:-1]]
 
-            check_logits(expected, actual, tokens)
-            check_tokens(expected, actual)
-            check_kv_cache(tt_model, reference, len(prompt) + DECODE_STEPS)
+            for step, (reference_logits, logits) in enumerate(zip(expected, actual)):
+                logger.info(f"step {step}")
+                assert_pcc(reference_logits, logits, LOGITS_PCC)
+                assert (
+                    top_token(logits) == tokens[step]
+                ), f"step {step}: token {top_token(logits)}, reference {tokens[step]}"
+            check_kv_cache(tt_model, reference, len(prompt) + len(tokens) - 1)

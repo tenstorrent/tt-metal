@@ -33,11 +33,9 @@ CAMERAS = [camera for camera, count in CAMERA_FRAME_COUNTS.items() for _ in rang
 FRAME_OFFSETS_US = {5: [-2_000_000, -1_000_000, -500_000, -100_000, 0], 3: [-1_000_000, -100_000, 0]}
 HISTORY_STEPS, HISTORY_STEP_S, SPEED_MPS = 20, 0.1, 10.0
 NAV_TEXT = "Continue straight."
+# Single modules on the reference's own inputs; gates for outputs that compound layers are in
+# vision_common.py and text_common.py.
 MODULE_PCC = 0.999
-# Outputs that compound every layer, gated below their full-depth measurements: the tower's
-# tokens measure 0.9919, the language model's logits after a prompt 0.9996.
-VISION_TOKENS_PCC = 0.98
-LOGITS_PCC = 0.99
 
 
 def _num_layers(variable: str) -> int | None:
@@ -61,8 +59,9 @@ def prompt_config() -> PromptConfig:
 
 
 @lru_cache
-def driving_observation(nav_text: str = NAV_TEXT) -> Observation:
-    generator = torch.Generator().manual_seed(0)
+def driving_observation(nav_text: str = NAV_TEXT, seed: int = 0) -> Observation:
+    """``seed`` draws the frames."""
+    generator = torch.Generator().manual_seed(seed)
     frames = torch.randint(0, 256, (len(CAMERAS), 3, FRAME_HEIGHT, FRAME_WIDTH), dtype=torch.uint8, generator=generator)
     timestamps = [offset for count in CAMERA_FRAME_COUNTS.values() for offset in FRAME_OFFSETS_US[count]]
     history = torch.zeros(HISTORY_STEPS, 3)
@@ -77,8 +76,8 @@ def driving_observation(nav_text: str = NAV_TEXT) -> Observation:
 
 
 @lru_cache
-def driving_prompt(nav_text: str = NAV_TEXT) -> Prompt:
-    return build_prompt(driving_observation(nav_text), vision_config(), prompt_config(), load_tokenizer())
+def driving_prompt(nav_text: str = NAV_TEXT, seed: int = 0) -> Prompt:
+    return build_prompt(driving_observation(nav_text, seed), vision_config(), prompt_config(), load_tokenizer())
 
 
 @lru_cache
