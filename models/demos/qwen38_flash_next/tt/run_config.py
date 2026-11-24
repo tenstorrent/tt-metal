@@ -48,6 +48,7 @@ model rather than from the switches, plus the tt-metal commit; the bench also st
 """
 
 import functools
+import math
 import os
 import subprocess
 from dataclasses import asdict, dataclass
@@ -161,8 +162,10 @@ DEFAULT_NGRAM_PRELOAD_WAIT_S = 300
 
 
 def _interpolate(points, x):
-    """Linear interpolation over points ((x, y), ...): past them the last two extrapolate, below them the first
-    holds."""
+    """Linear interpolation over points ((x, y), ...); below them the first holds. Past them the last two extrapolate
+    conservatively: the larger of the linear and the power-law (y ~ x^k through both) estimates. A cost that grows
+    faster than linear (the row split: attention is quadratic, 2.6x from 128K to 256K) keeps that growth, and no
+    estimate falls below the linear one."""
     points = sorted(points)
     if len(points) == 1 or x <= points[0][0]:
         return points[0][1]
@@ -170,7 +173,10 @@ def _interpolate(points, x):
         if x <= x1:
             return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
     (x0, y0), (x1, y1) = points[-2:]
-    return y1 + (y1 - y0) * (x - x1) / (x1 - x0)
+    linear = y1 + (y1 - y0) * (x - x1) / (x1 - x0)
+    if min(x0, y0, y1) <= 0:
+        return linear
+    return max(linear, y1 * (x / x1) ** (math.log(y1 / y0) / math.log(x1 / x0)))
 
 
 def interpolate_cost(table, tokens, step):
@@ -191,10 +197,12 @@ class PrefillPathCosts:
       snapshot, the dearer each pass; between positions (and past them) the estimate is linear in the position.
     - row split (prefill_slot_split, which recomputes the whole prompt and drops every snapshot), by the prompt's
       tokens: ((tokens, seconds), ...).
+    - snapshot: seconds of the snapshot_slot a split conversation turn adds between its split and its resume.
     The vLLM wrapper splits only when the split is estimated faster (Qwen38FlashNextForCausalLM.use_row_split)."""
 
     resume: tuple
     split: tuple
+    snapshot: float = 0.0
 
     def t_resume(self, position, tokens_left, prefill_chunk):
         """A resume from `position` runs passes of prefill_chunk tokens (model.prefill_chunk)."""
@@ -211,7 +219,9 @@ class PrefillPathCosts:
 # 98304 (3 runs each), the rest at max_seq_len 294912 (2 runs each); 2026-11-23: snapshots at 192K and 256K at
 # max_seq_len 311296 (2 runs each; its repeats of 128K and the 256K split matched within 0.1 s). A resume pass of 1024
 # tokens costs ~2.83 s from a snapshot at 8K, ~3.41 s at 64K, ~4.36 s at 128K and 192K and ~4.5 s at 256K; a split
-# ~5.4 s per 16K step up to 16K, ~12.8 s at 64K, ~26.4 s at 128K and ~69.6 s at 256K (past 256K: extrapolated).
+# ~5.4 s per 16K step up to 16K, ~12.8 s at 64K, ~26.4 s at 128K and ~69.6 s at 256K. Past 256K the split is
+# extrapolated by its measured growth (x^1.4 from 128K to 256K: ~184 s at 512K, ~484 s at 1M), not linearly (156 s,
+# 243 s): a split estimated too cheap would be taken over a faster resume and drop every snapshot.
 PREFILL_PATH_COSTS = PrefillPathCosts(
     resume=(
         (8192, ((128, 3.05), (256, 3.07), (512, 3.20), (1024, 3.28), (2048, 6.09), (4096, 11.75), (16384, 45.75))),
@@ -221,6 +231,12 @@ PREFILL_PATH_COSTS = PrefillPathCosts(
         (262144, ((1024, 4.98), (4096, 18.53), (16384, 72.93))),
     ),
     split=((4096, 5.44), (8192, 5.37), (16384, 5.45), (32768, 7.91), (65536, 12.79), (131072, 26.41), (262144, 69.62)),
+    # The split conversation turns of perf/conversation_prefill_timing.py (2026-11-22) took 12.05 s at 34K and 31.38 s
+    # at 133K, against 11.59 s and 32.11 s for the plain split of the same prompt plus the measured resume pass: the
+    # snapshot and its host work cost at most ~0.5 s (within run-to-run noise). Counted as 0.5 s until
+    # perf/prefill_path_timing.py's snapshot timing replaces it; counting it makes the split turn dearer, so near the
+    # boundary the resume (which keeps the snapshots) wins.
+    snapshot=0.5,
 )
 
 

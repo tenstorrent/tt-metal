@@ -6,7 +6,9 @@ weights: the inputs of the cost table run_config.PREFILL_PATH_COSTS that chooses
 - resume: prefill_slots of one user from a prefix snapshot at each --resume-at position, with --left tokens of its
   prompt left (the passes a prefix-cache hit runs; a pass attends to everything before it, so the deeper the snapshot
   the dearer the pass),
-- row split: prefill_slot_split of a whole --split-token prompt on all mesh rows.
+- row split: prefill_slot_split of a whole --split-token prompt on all mesh rows,
+- snapshot: snapshot_slot after each of those splits (what a split conversation turn adds between its split and its
+  resume), each timed run after its own untimed split.
 
 The model is the served one (all 48 layers unless --n-layers, the switches of tt/run_config.py from the environment)
 with a prefix snapshot pool. warm_up_prefill runs first, as on the server, and every configuration runs once untimed
@@ -81,14 +83,17 @@ def build_model(mesh, a):
     )
 
 
-def timed(fn, reps):
-    """One untimed run (warm programs, warm caches), then reps timed ones -> [seconds]."""
-    fn()
+def timed(fn, reps, check=None):
+    """One untimed run (warm programs, warm caches), then reps timed ones -> [seconds]. check(), untimed, runs before
+    every run: every run starts from the same state."""
     out = []
-    for _ in range(reps):
+    for i in range(reps + 1):
+        if check is not None:
+            check()
         t0 = time.perf_counter()
         fn()
-        out.append(time.perf_counter() - t0)
+        if i:
+            out.append(time.perf_counter() - t0)
     return out
 
 
@@ -142,12 +147,20 @@ def main(argv=None):
 
             return run
 
+        def snapshot_ready(start):
+            def check():
+                # The same cache state for every run: the snapshot at start, and the KV of base's first start tokens.
+                assert model.prefix_cache.find(chip, start) is not None, f"no snapshot at {start}"
+                held = model.prefix_cache.held(chip, base[:start])
+                assert held >= start, f"the chip's KV holds {held} tokens of the prompt, the resume needs {start}"
+
+            return check
+
         result["resume"] = {}
         for start in a.resume_at:  # deepest first: a resume drops the snapshots past its prompt
-            assert model.prefix_cache.find(chip, start) is not None, f"no snapshot at {start}"
             result["resume"][start] = {}
             for left in a.left:
-                runs = timed(resume(start, start + left), a.reps)
+                runs = timed(resume(start, start + left), a.reps, check=snapshot_ready(start))
                 result["resume"][start][left] = summary(runs)
                 print(f"resume at {start:>6}, {left:>6} left: median {statistics.median(runs):7.2f} s  {runs}")
 
@@ -166,6 +179,12 @@ def main(argv=None):
             runs = timed(split, a.reps)
             result["split"][n] = summary(runs)
             print(f"row split {n:>6}: median {statistics.median(runs):7.2f} s  {runs}")
+            # The snapshot a split conversation turn saves after its split (PREFILL_PATH_COSTS.snapshot): each timed
+            # snapshot_slot follows its own untimed split.
+            if n % model.prefill_chunk == 0:
+                runs = timed(lambda: model.snapshot_slot(SLOT), a.reps, check=split)
+                result.setdefault("snapshot", {})[n] = summary(runs)
+                print(f"snapshot after the split {n:>6}: median {statistics.median(runs):7.3f} s  {runs}")
     finally:
         (out_dir / "timings.json").write_text(json.dumps(result, indent=2, default=str))
         close_mesh(mesh)
@@ -174,6 +193,9 @@ def main(argv=None):
     for start, by_left in sorted(result["resume"].items()):
         print(f"    resume at {start} (tokens left):", tuple((k, round(v["median_s"], 2)) for k, v in by_left.items()))
     print("    split (prompt tokens):", tuple((k, round(v["median_s"], 2)) for k, v in result["split"].items()))
+    snapshots = [v["median_s"] for v in result.get("snapshot", {}).values()]
+    if snapshots:
+        print(f"    snapshot: {max(snapshots):.3f} (the largest median over the splits)")
     print(f"written: {out_dir / 'timings.json'}")
 
 

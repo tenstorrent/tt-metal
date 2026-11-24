@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Qwen38FlashNextForCausalLM (the vLLM wrapper) on the host, with a recording stand-in model."""
 
+import dataclasses
 from types import SimpleNamespace
 
 import pytest
@@ -588,12 +589,12 @@ def test_a_row_split_drops_every_chips_snapshots(cached):
 FLAT_COSTS = PrefillPathCosts(resume=((0, ((0, 0.0), (1 << 17, 131.072))),), split=((0, 3.072), (1 << 17, 3.072)))
 
 
-def _resume_or_split(cached, left, monkeypatch=None):
+def _resume_or_split(cached, left, monkeypatch=None, costs=FLAT_COSTS):
     """A request alone whose first 2 * STRIDE tokens a finished request prefilled in its slot (a stride snapshot at
     2 * STRIDE, vLLM's hit), with `left` tokens after them -> the model's calls of its prefill."""
     model = cached.model
     model.split_fits = lambda n: True
-    cached.path_costs = FLAT_COSTS
+    cached.path_costs = costs
     prefix = torch.arange(2 * STRIDE + 256) % 700 + 1
     _prefill_cached(cached, [prefix], slots=[5], start_pos=[0])  # occupied_slots unknown: no split
     model.prefills.clear(), model.starts.clear()
@@ -635,6 +636,19 @@ def test_a_snapshot_hit_takes_the_faster_path(cached, monkeypatch, left, split):
     assert f"snapshot at {2 * STRIDE}, {left} tokens left" in line
     assert f"estimated resume {left / 1000:.2f} s, row split {decision.t_split:.2f} s" in line
     assert ("path row split to" if split else f"path resume at {2 * STRIDE}") in line
+
+
+def test_the_split_turn_counts_its_snapshot(cached):
+    """A split conversation turn adds a snapshot_slot between its split and its resume: its cost
+    (PrefillPathCosts.snapshot) is part of the split's estimate. 9 passes left split without it (3.33 s against a
+    3.46 s resume) and resume with 0.5 s for the snapshot (3.83 s)."""
+    costs = dataclasses.replace(FLAT_COSTS, snapshot=0.5)
+    model = _resume_or_split(cached, 9 * 384, costs=costs)
+    decision = cached.row_split_decision
+    n = 2 * STRIDE + 9 * 384
+    q = (n - 3) // 384 * 384
+    assert decision.t_split == pytest.approx(3.072 + 0.5 + (n - q) / 1000)
+    assert not decision.split and not model.splits and model.starts == [2 * STRIDE]
 
 
 def _turn(wrapper, prompt, cached_tokens):
@@ -690,6 +704,21 @@ def test_without_a_snapshot_hit_the_split_is_taken_as_before(cached):
     _prefill(cached, [list(range(LONG))], slots=[5], occupied_slots=[])
     assert len(cached.model.splits) == 1 and cached.row_split_prefilled
     assert cached.row_split_decision.resume == 0 and cached.row_split_decision.split
+
+
+def test_a_failed_split_does_not_report_the_row_split(cached, monkeypatch, expect_error):
+    """row_split_prefilled says what ran: a split that raises leaves it False, even after an earlier split set it."""
+    _prefill(cached, [list(range(LONG))], slots=[5], occupied_slots=[])
+    assert cached.row_split_prefilled
+    cached.model.slots.live[:] = False
+
+    def fail(slot, tokens):
+        raise RuntimeError("device error")
+
+    monkeypatch.setattr(cached.model, "prefill_slot_split", fail)
+    with expect_error(RuntimeError, "device error"):
+        _prefill(cached, [list(range(LONG))], slots=[5], occupied_slots=[])
+    assert cached.row_split_decision.split and cached.row_split_prefilled is False
 
 
 def test_a_prefill_that_cannot_split_records_no_decision(wrapper):

@@ -3,6 +3,7 @@
 """tt/run_config.py on the host: the switches, their single reader, and the active-configuration line."""
 
 import json
+import math
 import re
 from pathlib import Path
 from types import SimpleNamespace
@@ -574,6 +575,27 @@ COSTS = ((128, 1.0), (1024, 2.0), (2048, 4.0), (4096, 8.0))
 )
 def test_prefill_costs_interpolate_whole_passes(tokens, seconds):
     assert rc.interpolate_cost(COSTS, tokens, step=1024) == pytest.approx(seconds)
+
+
+def test_extrapolation_past_the_table_is_never_below_linear():
+    # Faster than linear (x^2 through (2, 4), (4, 16)): the power law, above the linear 28 at 6.
+    assert rc._interpolate(((2, 4.0), (4, 16.0)), 6) == pytest.approx(36.0)
+    # Slower than linear (x^0.5 through (4, 2), (16, 4)): the linear estimate, above the power law's 5.66 at 32.
+    assert rc._interpolate(((4, 2.0), (16, 4.0)), 32) == pytest.approx(4.0 + 2.0 * 16 / 12)
+    # A point at 0 has no power law: linear.
+    assert rc._interpolate(((0, 1.0), (1000, 3.0)), 2000) == pytest.approx(5.0)
+    # Inside the table nothing changes.
+    assert rc._interpolate(((2, 4.0), (4, 16.0)), 3) == pytest.approx(10.0)
+
+
+def test_the_measured_split_extrapolates_by_its_growth():
+    """Past 256K the split grows as measured from 128K to 256K (x^1.4), not linearly: dearer, so a long resume is
+    not given up for a split estimated too cheap."""
+    split = lambda n: rc.PREFILL_PATH_COSTS.t_split(n, 8 * 2048)  # noqa: E731
+    k = math.log(69.62 / 26.41) / math.log(2)
+    assert split(524288) == pytest.approx(69.62 * 2**k)  # ~184 s
+    assert split(524288) > 69.62 + (69.62 - 26.41) * 2  # the linear 156 s
+    assert split(1048576) == pytest.approx(69.62 * 4**k)  # ~484 s
 
 
 def test_resume_costs_are_linear_in_the_snapshot_position():

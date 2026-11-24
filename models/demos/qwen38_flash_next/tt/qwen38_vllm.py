@@ -267,7 +267,7 @@ class Qwen38FlashNextForCausalLM:
         snapshot = self.split_snapshot_at(n, (cached or {}).get(slot, 0))
         if snapshot:
             t_split = costs.t_split(snapshot, model.rows * model.split_chunk)
-            t_split += costs.t_resume(snapshot, n - snapshot, model.prefill_chunk)
+            t_split += costs.snapshot + costs.t_resume(snapshot, n - snapshot, model.prefill_chunk)
         else:
             t_split = costs.t_split(n, model.rows * model.split_chunk)
         split = not resume or t_split < t_resume
@@ -321,8 +321,11 @@ class Qwen38FlashNextForCausalLM:
         prompts = {cs: tokens[i, : lengths[i]].to(torch.long) for i, cs in enumerate(chip_slots)}
         if occupied_slots is not None:
             self._free_released_slots(occupied_slots)
-        self.row_split_prefilled = self.use_row_split(prompts, occupied_slots, dict(zip(chip_slots, cached)))
-        if self.row_split_prefilled:
+        # row_split_prefilled reports the path taken: set once the split (and its snapshot / resume) completed. A split
+        # that fails part way leaves it False, and the model's snapshot index was already cleared before the split ran
+        # (prefill_slot_split: index.overwritten()), so nothing claims the overwritten KV.
+        self.row_split_prefilled = False
+        if self.use_row_split(prompts, occupied_slots, dict(zip(chip_slots, cached))):
             # A full prefill on all mesh rows (the prompt is all there, cached tokens included).
             (cs,) = chip_slots
             snapshot = self.row_split_decision.snapshot
@@ -332,6 +335,7 @@ class Qwen38FlashNextForCausalLM:
                 logits = model.prefill_slots({cs: prompts[cs]}, start=snapshot)
             else:
                 logits = {cs: model.prefill_slot_split(cs, prompts[cs])}
+            self.row_split_prefilled = True
             done = f"Prefilled {k} request(s) of {min(lengths)}..{max(lengths)} tokens on all mesh rows (row split) {slots}"
             if any(cached):
                 done += f"; prefix cache: vLLM cached {sum(cached)} tokens, the row split recomputed them"
