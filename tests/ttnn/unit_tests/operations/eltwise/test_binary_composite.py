@@ -944,12 +944,13 @@ def test_prelu_scalar_honours_memory_config(input_shapes, device, weight, reques
         assert_equal(ttnn.to_torch(output), ttnn.to_torch(ttnn.prelu(input_tensor, weight)))
 
 
-# maximum needs a negative scalar for the post RELU to change the result; the others need a positive one.
+# The post activation is NEG: it does not commute with the op (-max(a, c) != max(-a, c)), so a post activation applied
+# in the lhs slot fails the torch check for every op, not only bias_gelu.
 _SCALAR_FOR_OP = {"maximum": -0.25, "minimum": 0.25, "bias_gelu": 0.25}
 
 
 def _scalar_op_reference(op, torch_a, scalar, activation_kind):
-    """Torch reference: the lhs SQUARE runs before the op, the post RELU after it."""
+    """Torch reference: the lhs SQUARE runs before the op, the post NEG after it."""
     a = torch_a.float()
     if activation_kind == "lhs":
         a = a**2
@@ -959,12 +960,12 @@ def _scalar_op_reference(op, torch_a, scalar, activation_kind):
         result = torch.minimum(a, torch.tensor(scalar))
     else:
         result = torch.nn.functional.gelu(a + scalar)
-    return torch.relu(result) if activation_kind == "post" else result
+    return -result if activation_kind == "post" else result
 
 
 def _scalar_activation_kwargs(activation_kind):
     if activation_kind == "post":
-        return {"activations": [ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)]}
+        return {"activations": [ttnn.UnaryWithParam(ttnn.UnaryOpType.NEG)]}
     return {"input_tensor_a_activations": [ttnn.UnaryWithParam(ttnn.UnaryOpType.SQUARE)]}
 
 
