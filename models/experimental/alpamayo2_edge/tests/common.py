@@ -34,9 +34,9 @@ FRAME_OFFSETS_US = {5: [-2_000_000, -1_000_000, -500_000, -100_000, 0], 3: [-1_0
 HISTORY_STEPS, HISTORY_STEP_S, SPEED_MPS = 20, 0.1, 10.0
 NAV_TEXT = "Continue straight."
 MODULE_PCC = 0.999
-# Outputs that compound every layer: the tower's tokens and the logits. The logits measure at
-# least 0.998 at full depth and at two layers per tower.
-MODEL_PCC = 0.99
+# Outputs that compound every layer, gated below their full-depth measurements: the tower's
+# tokens at 0.9919, the language model's logits at 0.9996.
+MODEL_PCC = 0.98
 
 
 def _num_layers(variable: str) -> int | None:

@@ -6,8 +6,11 @@
 
 The host builds the prompt (``host/prompt.py``) and draws the tokens (``host/generation.py``).
 The device runs the vision tower, puts its tokens in the prompt's image rows, prefills the
-language model and decodes one token per step from a trace.
+language model and decodes one token per step from a trace. Every input is uploaded before
+the device work it feeds starts, so neither the prefill nor a decode step waits on the host.
 """
+
+from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
@@ -20,8 +23,26 @@ from models.experimental.alpamayo2_edge.tt.text.model import TtLanguageModel, lo
 from models.experimental.alpamayo2_edge.tt.text.model_config import MAX_CACHE_LEN, PREFILL_MEMORY_CONFIG, prefill_rows
 from models.experimental.alpamayo2_edge.tt.text.rope import TtDecodeRope, prefill_cos_sin
 from models.experimental.alpamayo2_edge.tt.vision.frames import token_rows
-from models.experimental.alpamayo2_edge.tt.vision.model import TtVisionTower
+from models.experimental.alpamayo2_edge.tt.vision.model import GroupInputs, TtVisionTower
 from models.experimental.alpamayo2_edge.weights import text_state_dicts, vision_state_dicts
+
+
+@dataclass
+class PrefillInputs:
+    """A prompt's device inputs; the prefill reads them without consuming them."""
+
+    groups: list[GroupInputs]  # the frames, grouped as the vision tower runs them
+    token_ids: ttnn.Tensor  # uint32 [1, prefill rows], token id 0 past the prompt
+    # uint32 [1, prefill rows]: each row's source among the token embeddings followed by the tower's tokens.
+    source_rows: ttnn.Tensor
+    cos: ttnn.Tensor
+    sin: ttnn.Tensor
+    prompt_len: int
+    rope_delta: int
+
+    def deallocate(self):
+        for t in [*(group.patches for group in self.groups), self.token_ids, self.source_rows, self.cos, self.sin]:
+            ttnn.deallocate(t)
 
 
 class TtVisionLanguageModel:
@@ -71,33 +92,44 @@ class TtVisionLanguageModel:
     def __exit__(self, *exc):
         self.release()
 
-    def encode_images(self, prompt: Prompt) -> list[ttnn.Tensor]:
-        """The vision tower's token tensors of the prompt's frames, one per frame group."""
-        groups = self.vision.prepare_inputs(prompt.pixel_values, prompt.grid_thw)
-        image_tokens = self.vision(groups)
-        for group in groups:
-            ttnn.deallocate(group.patches)
-        return image_tokens
-
     def _upload_rows(self, rows: torch.Tensor) -> ttnn.Tensor:
         return ttnn.from_torch(rows[None].to(torch.int32), dtype=ttnn.uint32, device=self.device)
 
-    def prompt_embeddings(self, prompt: Prompt, image_tokens: list[ttnn.Tensor]) -> ttnn.Tensor:
-        """The prompt's language model inputs ``[1, 1, prefill rows, hidden]``. Consumes ``image_tokens``.
-
-        The token embeddings of every prompt row (token id 0 past the prompt), followed by the
-        tower's token tensors, form one table of rows; each prompt row gathers its own row from
-        it, a text row its token embedding, an image row its image token. The gather copies the
-        image tokens exactly.
-        """
+    def prepare_prefill(self, prompt: Prompt) -> PrefillInputs:
+        """Uploads the prompt's inputs. Frees the decode trace first: the vision tower keeps the
+        position embeddings and masks of new frame grids on device, and a live trace's replays
+        could overwrite buffers allocated after its capture."""
         rows = prefill_rows(len(prompt))
+        assert rows <= self.max_cache_len, f"a {len(prompt)}-token prompt does not fit {self.max_cache_len} cache rows"
+        self.decode_step.release()
+        # A text row gathers its token embedding, an image row its token from the tower's output.
         source_rows = torch.arange(rows)
         source_rows[: len(prompt)][prompt.image_mask] = rows + token_rows(
             prompt.grid_thw, self.vision_config.patches_per_token
         )
-        token_ids = self._upload_rows(F.pad(prompt.input_ids, (0, rows - len(prompt))))
-        text = self.language_model.embed(token_ids, PREFILL_MEMORY_CONFIG)
-        ttnn.deallocate(token_ids)
+        cos, sin = prefill_cos_sin(self.device, self.text_config, prompt.position_ids, rows)
+        return PrefillInputs(
+            groups=self.vision.prepare_inputs(prompt.pixel_values, prompt.grid_thw),
+            token_ids=self._upload_rows(F.pad(prompt.input_ids, (0, rows - len(prompt)))),
+            source_rows=self._upload_rows(source_rows),
+            cos=cos,
+            sin=sin,
+            prompt_len=len(prompt),
+            rope_delta=prompt.rope_delta,
+        )
+
+    def encode_images(self, inputs: PrefillInputs) -> list[ttnn.Tensor]:
+        """The vision tower's token tensors of the prompt's frames, one per frame group."""
+        return self.vision(inputs.groups)
+
+    def prompt_embeddings(self, inputs: PrefillInputs, image_tokens: list[ttnn.Tensor]) -> ttnn.Tensor:
+        """The prompt's language model inputs ``[1, 1, prefill rows, hidden]``. Consumes ``image_tokens``.
+
+        The token embeddings of every prompt row followed by the tower's token tensors form one
+        table, from which every row gathers its ``source_rows`` entry; the gather copies the image
+        tokens exactly.
+        """
+        text = self.language_model.embed(inputs.token_ids, PREFILL_MEMORY_CONFIG)
         stacked = ttnn.concat([text, *image_tokens], dim=2, memory_config=PREFILL_MEMORY_CONFIG)
         for t in [text, *image_tokens]:
             ttnn.deallocate(t)
@@ -105,26 +137,24 @@ class TtVisionLanguageModel:
         table = ttnn.to_layout(stacked, ttnn.ROW_MAJOR_LAYOUT, memory_config=PREFILL_MEMORY_CONFIG)
         ttnn.deallocate(stacked)
         table = ttnn.reshape(table, (table.shape[-2], table.shape[-1]))
-        source_rows = self._upload_rows(source_rows)
-        x = ttnn.embedding(source_rows, table, layout=ttnn.TILE_LAYOUT, memory_config=PREFILL_MEMORY_CONFIG)
+        x = ttnn.embedding(inputs.source_rows, table, layout=ttnn.TILE_LAYOUT, memory_config=PREFILL_MEMORY_CONFIG)
         ttnn.deallocate(table)
-        ttnn.deallocate(source_rows)
         return ttnn.reshape(x, (1, 1, x.shape[-2], x.shape[-1]))
 
+    def prefill_forward(self, inputs: PrefillInputs) -> tuple[ttnn.Tensor, int]:
+        """Fills the KV cache with the prompt from index 0, on device only. Returns the logits tile
+        row holding the prompt's last token and that token's row in it."""
+        x = self.prompt_embeddings(inputs, self.encode_images(inputs))
+        logits, row = self.language_model.prefill(x, inputs.cos, inputs.sin, inputs.prompt_len)
+        self.next_index = inputs.prompt_len
+        self.rope_delta = inputs.rope_delta
+        return logits, row
+
     def prefill(self, prompt: Prompt) -> torch.Tensor:
-        """Fills the KV cache with ``prompt`` from index 0; returns the next token's logits ``[vocab]``."""
-        rows = prefill_rows(len(prompt))
-        assert rows <= self.max_cache_len, f"a {len(prompt)}-token prompt does not fit {self.max_cache_len} cache rows"
-        # Prefill allocates buffers that outlive it (the tower's cached position embeddings and
-        # masks of new frame grids), which a live trace's replays could overwrite.
-        self.decode_step.release()
-        x = self.prompt_embeddings(prompt, self.encode_images(prompt))
-        cos, sin = prefill_cos_sin(self.device, self.text_config, prompt.position_ids, rows)
-        logits, row = self.language_model.prefill(x, cos, sin, len(prompt))
-        ttnn.deallocate(cos)
-        ttnn.deallocate(sin)
-        self.next_index = len(prompt)
-        self.rope_delta = prompt.rope_delta
+        """Fills the KV cache with ``prompt``; returns the next token's logits ``[vocab]``."""
+        inputs = self.prepare_prefill(prompt)
+        logits, row = self.prefill_forward(inputs)
+        inputs.deallocate()
         out = logits_to_torch(logits, row)
         ttnn.deallocate(logits)
         return out

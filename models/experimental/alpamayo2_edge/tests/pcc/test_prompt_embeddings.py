@@ -16,9 +16,10 @@ def test_prompt_embeddings(device):
     """Image rows hold the tower's tokens and text rows their token embeddings, bit for bit."""
     prompt = driving_prompt()
     with TtVisionLanguageModel.from_checkpoint(device, vision_config(), text_config()) as tt_model:
-        image_tokens = tt_model.encode_images(prompt)
+        inputs = tt_model.prepare_prefill(prompt)
+        image_tokens = tt_model.encode_images(inputs)
         tower_tokens = tt_model.vision.tokens_to_torch(image_tokens, prompt.grid_thw)
-        out = tt_model.prompt_embeddings(prompt, image_tokens)
+        out = tt_model.prompt_embeddings(inputs, image_tokens)
 
     table = text_state_dict()["embed_tokens.weight"].to(torch.bfloat16)
     expected = merge_image_tokens(table[prompt.input_ids], prompt.image_mask, tower_tokens)

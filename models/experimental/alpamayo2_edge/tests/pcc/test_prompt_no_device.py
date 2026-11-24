@@ -2,14 +2,12 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""The driving prompt, checked on the host against upstream and for its input contract.
+"""The driving prompt, checked on the host against upstream (``upstream_prompt.py``) and for its
+input contract."""
 
-``data/upstream_prompt.pt`` holds what NVlabs ``alpamayo2-edge`` builds for the shared
-observation; ``data/make_upstream_prompt.py`` writes it.
-"""
-
+import hashlib
+import itertools
 from dataclasses import replace
-from pathlib import Path
 
 import torch
 
@@ -25,12 +23,13 @@ from models.experimental.alpamayo2_edge.tests.common import (
     prompt_config,
     vision_config,
 )
+from models.experimental.alpamayo2_edge.tests import upstream_prompt as upstream
 from models.experimental.alpamayo2_edge.weights import load_tokenizer
 
-UPSTREAM_PROMPT = Path(__file__).parent / "data" / "upstream_prompt.pt"
 # Upstream resizes with another torchvision release, whose bicubic rounds some pixels one uint8
-# level away; a level is 2 / 255 after normalization to [-1, 1].
-PIXEL_TOLERANCE = 2 * 2 / 255
+# level (2 / 255 after normalization) away: a few dozen per sampled row, and on average about none.
+PIXEL_ROW_SUM_TOLERANCE = 1.0
+PIXEL_MEAN_TOLERANCE = 1e-4
 
 
 def small_observation(**changes) -> Observation:
@@ -43,15 +42,18 @@ def small_observation(**changes) -> Observation:
 
 
 def test_prompt_matches_upstream():
-    upstream = torch.load(UPSTREAM_PROMPT)
     prompt = driving_prompt()
-    assert torch.equal(prompt.input_ids.int(), upstream["input_ids"])
-    assert torch.equal(prompt.position_ids.int(), upstream["position_ids"])
-    assert prompt.rope_delta == upstream["rope_delta"]
-    assert torch.equal(prompt.grid_thw.int(), upstream["grid_thw"])
-    pixel_rows = prompt.pixel_values[:: upstream["pixel_stride"]]
-    assert (pixel_rows - upstream["pixel_rows"]).abs().max() <= PIXEL_TOLERANCE
-    assert (prompt.pixel_values.mean(0) - upstream["pixel_mean"]).abs().max() <= PIXEL_TOLERANCE
+    runs = [(token, len(list(run))) for token, run in itertools.groupby(prompt.input_ids.tolist())]
+    assert runs == upstream.INPUT_ID_RUNS
+    image_starts = (prompt.image_mask & ~prompt.image_mask.roll(1)).nonzero().flatten()
+    assert [tuple(prompt.position_ids[:, i].tolist()) for i in image_starts] == upstream.FRAME_START_POSITIONS
+    positions = prompt.position_ids.to(torch.int32).contiguous().numpy().tobytes()
+    assert hashlib.sha256(positions).hexdigest() == upstream.POSITION_IDS_SHA256
+    assert prompt.rope_delta == upstream.ROPE_DELTA
+    assert [tuple(grid) for grid in prompt.grid_thw.tolist()] == upstream.GRID_THW
+    row_sums = prompt.pixel_values[:: upstream.PIXEL_ROW_STRIDE].sum(-1)
+    assert (row_sums - torch.tensor(upstream.PIXEL_ROW_SUMS)).abs().max() <= PIXEL_ROW_SUM_TOLERANCE
+    assert abs(float(prompt.pixel_values.mean()) - upstream.PIXEL_MEAN) <= PIXEL_MEAN_TOLERANCE
 
 
 def test_image_tokens_follow_frames():

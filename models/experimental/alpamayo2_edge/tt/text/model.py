@@ -15,8 +15,8 @@ from models.experimental.alpamayo2_edge.tt.weights import as_weight, linear_weig
 
 
 def logits_to_torch(logits: ttnn.Tensor, row: int = 0) -> torch.Tensor:
-    """Row ``row`` of logits ``[1, 1, TILE, vocab]``, as float32 ``[vocab]`` on host."""
-    return ttnn.to_torch(logits).reshape(TILE, -1)[row].float()
+    """Row ``row`` of logits ``[1, 1, rows, vocab]``, as float32 ``[vocab]`` on host."""
+    return ttnn.to_torch(logits).reshape(-1, logits.shape[-1])[row].float()
 
 
 class TtLanguageModel(LightweightModule):
@@ -82,7 +82,8 @@ class TtLanguageModel(LightweightModule):
     def decode(self, x, cos, sin, cache_index):
         """Writes the token in row 0 of ``x`` ``[1, 1, DECODE_ROWS, hidden]`` at ``cache_index``. Consumes ``x``.
 
-        Returns the next token's logits in row 0 of ``[1, 1, DECODE_ROWS, vocab]``.
+        Returns the next token's logits ``[1, 1, 1, vocab]``, row-major in DRAM: only row 0 holds a
+        token, and reading one row back moves a 32nd of the tile row.
         """
         for layer, cache in zip(self.layers, self.caches):
             out = layer.forward_decode(x, cos, sin, cache_index, cache)
@@ -90,4 +91,8 @@ class TtLanguageModel(LightweightModule):
             x = out
         logits = self._logits(x, DECODE_MEMORY_CONFIG)
         ttnn.deallocate(x)
-        return logits
+        first = ttnn.slice(logits, (0, 0, 0, 0), (1, 1, 1, logits.shape[-1]), memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(logits)
+        row = ttnn.to_layout(first, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(first)
+        return row
