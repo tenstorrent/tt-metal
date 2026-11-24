@@ -407,7 +407,9 @@ inline void calculate_sfpu_binary_div(
     }
 }
 
-template <bool APPROXIMATION_MODE /*unused*/, BinaryOp BINOP, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+// No DST_ACCUM_MODE default here: the tt-llk test harness includes this header but does not define that
+// macro. Only XLOGY reads the flag, and its callers pass it explicitly; the other ops ignore it.
+template <bool APPROXIMATION_MODE /*unused*/, BinaryOp BINOP, bool is_fp32_dest_acc_en = false>
 inline void sfpu_binary_init() {
     if constexpr (BINOP == BinaryOp::DIV || BINOP == BinaryOp::POW) {
         // Initialisation for use of sfpu_reciprocal_iter<2> in DIV or POW.
