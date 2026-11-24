@@ -2,6 +2,8 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import torch
+
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.experimental.alpamayo2_edge.tt.model_config import (
@@ -11,8 +13,13 @@ from models.experimental.alpamayo2_edge.tt.model_config import (
 )
 from models.experimental.alpamayo2_edge.tt.text.attention import TtKVCache
 from models.experimental.alpamayo2_edge.tt.text.decoder import TtTextDecoderLayer
-from models.experimental.alpamayo2_edge.tt.text.model_config import DECODE_MEMORY_CONFIG
+from models.experimental.alpamayo2_edge.tt.text.model_config import DECODE_MEMORY_CONFIG, PREFILL_MEMORY_CONFIG
 from models.experimental.alpamayo2_edge.tt.text.rmsnorm import TtTextRMSNorm
+
+
+def logits_row(logits: ttnn.Tensor, row: int) -> torch.Tensor:
+    """Row ``row`` of the prompt, or 0 for a decoded token, of logits ``[1, 1, TILE, vocab]``, as float32 on host."""
+    return ttnn.to_torch(logits).reshape(TILE, -1)[row % TILE].float()
 
 
 class TtLanguageModel(LightweightModule):
@@ -43,6 +50,28 @@ class TtLanguageModel(LightweightModule):
         """``token_ids`` uint32 ``[1, TILE]`` -> ``[1, 1, TILE, hidden]`` decode input."""
         x = ttnn.embedding(token_ids, self.embed_tokens, layout=ttnn.TILE_LAYOUT, memory_config=DECODE_MEMORY_CONFIG)
         return ttnn.reshape(x, (1, 1, TILE, x.shape[-1]))
+
+    def prompt_embeddings(self, token_ids, image_tokens: list, source_rows):
+        """Prefill input ``[1, 1, rows, hidden]``: every row's token embedding or image token.
+
+        ``token_ids`` and ``source_rows`` are uint32 ``[1, rows]``. The token embeddings and the
+        ``image_tokens`` tensors, stacked along rows in that order, form one table, and
+        ``source_rows`` picks each prompt row from it; a gather copies the image tokens exactly.
+        Does not consume ``image_tokens``.
+        """
+        text = ttnn.embedding(
+            token_ids, self.embed_tokens, layout=ttnn.TILE_LAYOUT, memory_config=PREFILL_MEMORY_CONFIG
+        )
+        text = ttnn.reshape(text, (1, 1, text.shape[-2], text.shape[-1]))
+        stacked = ttnn.concat([text, *image_tokens], dim=2, memory_config=PREFILL_MEMORY_CONFIG)
+        ttnn.deallocate(text)
+        # The gather reads its table row-major.
+        table = ttnn.to_layout(stacked, ttnn.ROW_MAJOR_LAYOUT, memory_config=PREFILL_MEMORY_CONFIG)
+        ttnn.deallocate(stacked)
+        table = ttnn.reshape(table, (table.shape[-2], table.shape[-1]))
+        x = ttnn.embedding(source_rows, table, layout=ttnn.TILE_LAYOUT, memory_config=PREFILL_MEMORY_CONFIG)
+        ttnn.deallocate(table)
+        return ttnn.reshape(x, (1, 1, x.shape[-2], x.shape[-1]))
 
     def _logits(self, x, memory_config):
         normed = self.norm(x, memory_config)

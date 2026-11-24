@@ -17,6 +17,8 @@ from models.experimental.alpamayo2_edge.tt.model_config import TILE
 PREFILL_MEMORY_CONFIG = ttnn.DRAM_MEMORY_CONFIG
 DECODE_MEMORY_CONFIG = ttnn.L1_MEMORY_CONFIG
 DECODE_ROWS = TILE
+# KV cache rows: a driving prompt of about 3.3k tokens and its chain of thought.
+MAX_CACHE_LEN = 4096
 # Causal attention ignores rows after the prompt, so the prompt is zero-padded to whole SDPA chunks.
 SDPA_PREFILL_CHUNK = 128
 

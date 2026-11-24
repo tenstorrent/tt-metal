@@ -57,15 +57,6 @@ class DecodeRope:
         self.cos_table = upload(cos)
         self.sin_table = upload(sin)
 
-    def position_tensor(self, position: int, device) -> ttnn.Tensor:
-        """The rotary position, repeated over the token's tile row, for ``cos_sin``."""
-        return ttnn.from_torch(
-            torch.full((1, TILE), position, dtype=torch.int32),
-            dtype=ttnn.uint32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=device,
-        )
-
     def cos_sin(self, position: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         """``cos``, ``sin`` ``[1, 1, TILE, head_dim]`` sharded like the decode heads."""
 

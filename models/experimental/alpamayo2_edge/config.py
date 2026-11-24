@@ -2,7 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Alpamayo 2 Edge vision tower, projector and language model hyperparameters, read from the HF config.
+"""Alpamayo 2 Edge vision tower, projector, language model and prompt settings, read from the HF config.
 
 Shared by the PyTorch reference and the TTNN model.
 """
@@ -94,3 +94,55 @@ class TextConfig:
             mrope_section=tuple(rope["mrope_section"]),
             vocab_size=text["vocab_size"],
         )
+
+
+@dataclass(frozen=True)
+class PromptConfig:
+    """Special tokens, prompt layout and history tokenizer of the driving task."""
+
+    image_token_id: int = 19
+    eos_token_id: int = 11
+    # Placeholder the ego history tokens replace, and the first of its ``history_vocab_size`` codes.
+    history_pad_id: int = 135087
+    history_id0: int = 131072
+    history_vocab_size: int = 1000
+    future_id0: int = 132072
+    future_vocab_size: int = 3000
+    # ``<|traj_future_start|>``: the chain of thought ends here and the trajectory expert takes over.
+    future_start_id: int = 135084
+    tokens_per_history_traj: int = 57
+    include_camera_ids: bool = True
+    system_prompt: str | None = None
+    # Per-step history deltas are binned uniformly between these bounds, per axis.
+    history_xyz_min: tuple[float, float, float] = (-4.0, -4.0, -10.0)
+    history_xyz_max: tuple[float, float, float] = (4.0, 4.0, 10.0)
+
+    @classmethod
+    def from_hf_config(cls, config: dict) -> "PromptConfig":
+        assert config.get("frame_label", "relative_time") == "relative_time", config.get("frame_label")
+        assert config.get("token_layout", "camera_ts") == "camera_ts", config.get("token_layout")
+        assert not config.get("encode_as_video", False), "frames are encoded as images"
+        history = config["hist_traj_tokenizer_cfg"]
+        # A history that ends at the ego origin: T poses give T - 1 deltas of three tokens.
+        assert history.get("pad_origin_at_beginning") is False, history
+        assert history.get("num_bins", cls.history_vocab_size) == config["history_vocab_size"], history
+        ids = config["traj_ids"]
+        return cls(
+            image_token_id=config["vlm_config"]["image_token_id"],
+            eos_token_id=config["vlm_config"]["text_config"]["eos_token_id"],
+            history_pad_id=ids["history_pad"],
+            history_id0=ids["history_id0"],
+            history_vocab_size=config["history_vocab_size"],
+            future_id0=ids["future_id0"],
+            future_vocab_size=config["future_vocab_size"],
+            future_start_id=ids["future_start"],
+            tokens_per_history_traj=config["tokens_per_history_traj"],
+            include_camera_ids=config["include_camera_ids"],
+            system_prompt=config.get("system_prompt"),
+            history_xyz_min=tuple(history.get("ego_xyz_min", cls.history_xyz_min)),
+            history_xyz_max=tuple(history.get("ego_xyz_max", cls.history_xyz_max)),
+        )
+
+    @property
+    def history_steps(self) -> int:
+        return self.tokens_per_history_traj // 3 + 1

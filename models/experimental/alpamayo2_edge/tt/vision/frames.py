@@ -81,6 +81,22 @@ def plan_groups(grid_thw: torch.Tensor) -> list[FrameGroup]:
     return groups
 
 
+def token_rows(grid_thw: torch.Tensor, merge: int) -> torch.Tensor:
+    """Row of every image token, in frame order, in the groups' token tensors stacked group after group.
+
+    A group's tokens are its packed rows merged ``merge`` at a time, so each frame's tokens start
+    at its padded row offset divided by ``merge``.
+    """
+    rows, group_start = [], 0
+    for group in plan_groups(grid_thw):
+        row = group_start
+        for patches in frame_patches(grid_thw[group.frame_start : group.frame_end]):
+            rows.append(torch.arange(row, row + patches // merge))
+            row += round_up_to_tile(patches) // merge
+        group_start += GROUP_SEQ_LEN // merge
+    return torch.cat(rows)
+
+
 @dataclass
 class AttentionSegment:
     """``num_frames`` consecutive frames of ``patches`` patches each, padded to ``frame_rows`` rows,

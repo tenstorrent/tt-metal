@@ -4,13 +4,14 @@
 
 """Shared inputs, reference activations and checks for the language model tests.
 
-The prompt is synthetic until the prompt builder exists: one observation's layout (each
-frame's image tokens behind a few text tokens, then a text tail) filled with seeded random
-token ids, at the M-RoPE positions that layout gets. The reference runs in float32 on the
-checkpoint's bf16 weights; each module test feeds the TTNN module the reference's own input
-to that module. Prefill tests run the whole prompt; decode tests run the token that follows it.
+The prompt is the driving prompt of the shared observation, its image rows holding the
+reference vision tower's tokens. Decode tests decode ``<|traj_future_start|>`` after it, the
+token every chain of thought ends with. The reference runs in float32 on the checkpoint's
+bf16 weights; each module test feeds the TTNN module the reference's own input to that
+module. Prefill tests run the whole prompt; decode tests run the token that follows it.
 
-``ALPAMAYO_TEXT_NUM_LAYERS`` shortens the decoder for quick runs.
+``ALPAMAYO_TEXT_NUM_LAYERS`` shortens the decoder, and ``ALPAMAYO_VISION_NUM_LAYERS`` the
+vision encoder that fills the image rows, for quick runs.
 """
 
 import os
@@ -19,20 +20,26 @@ from functools import lru_cache
 import torch
 
 import ttnn
-from models.experimental.alpamayo2_edge.config import TextConfig
-from models.experimental.alpamayo2_edge.reference.preprocessing import MERGE_SIZE, patch_grid
-from models.experimental.alpamayo2_edge.reference.text import LanguageModel, mrope_position_ids
-from models.experimental.alpamayo2_edge.tests.common import CAMERAS, FRAME_HEIGHT, FRAME_WIDTH
+from models.experimental.alpamayo2_edge.config import PromptConfig, TextConfig
+from models.experimental.alpamayo2_edge.reference.model import VisionLanguageModel
+from models.experimental.alpamayo2_edge.reference.prompt import Prompt, build_prompt
+from models.experimental.alpamayo2_edge.reference.text import LanguageModel
+from models.experimental.alpamayo2_edge.tests.common import driving_observation
+from models.experimental.alpamayo2_edge.tests.vision_common import (
+    projector_state_dict,
+    vision_config,
+    visual_state_dict,
+)
+from models.experimental.alpamayo2_edge.tt.model_config import TILE
 from models.experimental.alpamayo2_edge.tt.text.model_config import DECODE_ROWS, SDPA_PREFILL_CHUNK, prefill_rows
 from models.experimental.alpamayo2_edge.weights import (
     LM_HEAD_PREFIX,
     TEXT_PREFIX,
     checkpoint_state_dict,
     load_hf_config,
+    load_tokenizer,
 )
 
-TEXT_TOKENS_PER_FRAME = 5
-TEXT_TAIL = 100
 MODES = ["prefill", "decode"]
 # The logits compound every layer.
 MODEL_PCC = 0.99
@@ -42,6 +49,11 @@ MODEL_PCC = 0.99
 def text_config() -> TextConfig:
     num_layers = os.environ.get("ALPAMAYO_TEXT_NUM_LAYERS")
     return TextConfig.from_hf_config(load_hf_config(), num_hidden_layers=int(num_layers) if num_layers else None)
+
+
+@lru_cache
+def prompt_config() -> PromptConfig:
+    return PromptConfig.from_hf_config(load_hf_config())
 
 
 @lru_cache
@@ -60,32 +72,40 @@ def lm_head_state_dict() -> dict:
 
 
 @lru_cache
+def reference_model() -> VisionLanguageModel:
+    model = VisionLanguageModel(vision_config(), text_config())
+    model.vision.visual.load_state_dict(visual_state_dict())
+    model.vision.projector.load_state_dict(projector_state_dict())
+    model.language_model.model.load_state_dict(text_state_dict())
+    model.language_model.lm_head.load_state_dict(lm_head_state_dict())
+    return model.float().eval()
+
+
 def reference_lm() -> LanguageModel:
-    lm = LanguageModel(text_config())
-    lm.model.load_state_dict(text_state_dict())
-    lm.lm_head.load_state_dict(lm_head_state_dict())
-    return lm.float().eval()
+    return reference_model().language_model
+
+
+@lru_cache
+def driving_prompt() -> Prompt:
+    return build_prompt(driving_observation(), prompt_config(), load_tokenizer())
 
 
 @lru_cache
 def prompt() -> tuple[torch.Tensor, torch.Tensor, int]:
-    """Token ids ``[S + 1]`` (the prompt and the first decoded token), positions ``[3, S + 1]`` and S."""
-    grids = torch.tensor([[1, *patch_grid(FRAME_HEIGHT, FRAME_WIDTH, camera)] for camera in CAMERAS])
-    token_types = []
-    for _, h, w in grids.tolist():
-        token_types += [0] * TEXT_TOKENS_PER_FRAME + [1] * (h * w // MERGE_SIZE**2)
-    token_types += [0] * TEXT_TAIL
-    positions, delta = mrope_position_ids(torch.tensor(token_types), grids, MERGE_SIZE)
-    prompt_len = len(token_types)
-    positions = torch.cat([positions, torch.full((3, 1), prompt_len + delta)], dim=1)
-    ids = torch.randint(0, text_config().vocab_size, (prompt_len + 1,), generator=torch.Generator().manual_seed(0))
+    """Token ids ``[S + 1]`` (the prompt and the decoded token), positions ``[3, S + 1]`` and S."""
+    p = driving_prompt()
+    prompt_len = len(p)
+    ids = torch.cat([p.input_ids, torch.tensor([prompt_config().future_start_id])])
+    positions = torch.cat([p.position_ids, torch.full((3, 1), prompt_len + p.rope_delta)], dim=1)
     return ids, positions, prompt_len
 
 
 @lru_cache
 @torch.no_grad()
 def reference_embeddings() -> torch.Tensor:
-    return reference_lm().model.embed_tokens(prompt()[0])
+    """Language model inputs ``[S + 1, hidden]`` of the prompt and the decoded token."""
+    decoded = reference_lm().model.embed_tokens(prompt()[0][-1:])
+    return torch.cat([reference_model().prompt_embeddings(driving_prompt()), decoded])
 
 
 def mode_rows(x: torch.Tensor, mode: str) -> torch.Tensor:
@@ -145,3 +165,8 @@ def cache_len(prompt_len: int) -> int:
 
 def cache_index(index: int, device) -> ttnn.Tensor:
     return ttnn.from_torch(torch.tensor([index], dtype=torch.int32), dtype=ttnn.int32, device=device)
+
+
+def rope_position(position: int, device) -> ttnn.Tensor:
+    """A decoded token's rotary position, repeated over its tile row, as ``DecodeRope.cos_sin`` takes it."""
+    return ttnn.from_torch(torch.full((1, TILE), position, dtype=torch.int32), dtype=ttnn.uint32, device=device)

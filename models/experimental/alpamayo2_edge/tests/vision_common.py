@@ -21,7 +21,7 @@ import torch
 import ttnn
 from models.experimental.alpamayo2_edge.config import VisionConfig
 from models.experimental.alpamayo2_edge.reference.preprocessing import patch_grid, preprocess_frames
-from models.experimental.alpamayo2_edge.tests.common import CAMERAS, FRAME_HEIGHT, FRAME_WIDTH
+from models.experimental.alpamayo2_edge.tests.common import CAMERAS, FRAME_HEIGHT, FRAME_WIDTH, driving_observation
 from models.experimental.alpamayo2_edge.reference.vision import VisionTower, cu_seqlens_from_grid
 from models.experimental.alpamayo2_edge.tt.vision.model_config import residual_grid, sharded_memory_config
 from models.experimental.alpamayo2_edge.tt.vision.attention import heads_width
@@ -77,9 +77,7 @@ def reference_tower() -> VisionTower:
 @lru_cache
 def observation() -> tuple[torch.Tensor, torch.Tensor]:
     """``pixel_values`` ``[num_patches, patch_dim]`` and ``grid_thw`` for one observation."""
-    generator = torch.Generator().manual_seed(0)
-    frames = torch.randint(0, 256, (len(CAMERAS), 3, FRAME_HEIGHT, FRAME_WIDTH), dtype=torch.uint8, generator=generator)
-    return preprocess_frames(frames, torch.tensor(CAMERAS))
+    return preprocess_frames(driving_observation().frames, driving_observation().cameras)
 
 
 @lru_cache

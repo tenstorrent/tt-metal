@@ -2,7 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Alpamayo 2 Edge checkpoint access: config and per-submodule state dicts with HF key names.
+"""Alpamayo 2 Edge checkpoint access: config, tokenizer and per-submodule state dicts with HF key names.
 
 Only the files a caller needs are downloaded: the config and index up front, then the
 shards that hold the requested tensors.
@@ -35,6 +35,16 @@ def _metadata_dir() -> Path:
 
 def load_hf_config() -> dict:
     return json.loads((_metadata_dir() / "config.json").read_text())
+
+
+@lru_cache
+def load_tokenizer():
+    """The checkpoint's tokenizer, with its chat template."""
+    from transformers import AutoTokenizer
+
+    return AutoTokenizer.from_pretrained(
+        _download(["config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja"])
+    )
 
 
 def checkpoint_state_dict(prefix: str) -> dict[str, torch.Tensor]:

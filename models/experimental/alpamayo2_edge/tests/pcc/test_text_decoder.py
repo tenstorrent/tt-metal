@@ -13,6 +13,7 @@ from models.experimental.alpamayo2_edge.tests.text_common import (
     prompt,
     reference_embeddings,
     reference_lm,
+    rope_position,
     text_config,
     text_state_dict,
     to_device,
@@ -50,7 +51,7 @@ def test_text_decoder(device):
     rope = DecodeRope(config, rotary_position + 1, device)
     decode_out = tt_model.forward_decode(
         to_device(mode_rows(x, "decode"), device, DECODE_MEMORY_CONFIG),
-        *rope.cos_sin(rope.position_tensor(rotary_position, device)),
+        *rope.cos_sin(rope_position(rotary_position, device)),
         cache_index(prompt_len, device),
         cache,
     )

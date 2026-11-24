@@ -12,6 +12,7 @@ from models.experimental.alpamayo2_edge.tests.text_common import (
     prompt,
     reference_layer_inputs,
     reference_lm,
+    rope_position,
     text_config,
     text_state_dict,
     to_device,
@@ -81,7 +82,7 @@ def test_text_attention_decode(device):
     tt_model = TtTextAttention(device, config, text_state_dict(), "layers.0.self_attn.")
     out = tt_model.forward_decode(
         to_device(x, device, DECODE_MEMORY_CONFIG),
-        *rope.cos_sin(rope.position_tensor(rotary_position, device)),
+        *rope.cos_sin(rope_position(rotary_position, device)),
         cache_index,
         cache,
     )

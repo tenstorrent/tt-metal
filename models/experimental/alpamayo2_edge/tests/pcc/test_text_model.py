@@ -15,18 +15,15 @@ from models.experimental.alpamayo2_edge.tests.text_common import (
     prompt,
     reference_embeddings,
     reference_lm,
+    rope_position,
     text_config,
     text_state_dict,
     to_device,
 )
 from models.experimental.alpamayo2_edge.tt.model_config import TILE
-from models.experimental.alpamayo2_edge.tt.text.model import TtLanguageModel
+from models.experimental.alpamayo2_edge.tt.text.model import TtLanguageModel, logits_row
 from models.experimental.alpamayo2_edge.tt.text.model_config import PREFILL_MEMORY_CONFIG, prefill_rows
 from models.experimental.alpamayo2_edge.tt.text.rope import DecodeRope, prefill_cos_sin
-
-
-def logits_row(logits: ttnn.Tensor, row: int) -> torch.Tensor:
-    return ttnn.to_torch(logits).reshape(TILE, -1)[row % TILE].float()
 
 
 @torch.no_grad()
@@ -53,7 +50,7 @@ def test_text_model(device):
     )
     logits = tt_model.decode(
         tt_model.embed(token),
-        *rope.cos_sin(rope.position_tensor(rotary_position, device)),
+        *rope.cos_sin(rope_position(rotary_position, device)),
         cache_index(prompt_len, device),
     )
     assert_pcc(expected[1], logits_row(logits, 0), MODEL_PCC)
