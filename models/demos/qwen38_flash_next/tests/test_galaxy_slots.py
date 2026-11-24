@@ -28,6 +28,11 @@ written while the device ran the step before, after the serving warm-up (every Q
 step's logits must be bit for bit an eager decode's from the same start, and so must the state at the end; every step
 after the first must use the inputs written ahead, and nothing is captured after the warm-up.
 
+test_device_token_feedback_matches_host_tokens: free-running greedy traced decode of every user across a QSA width
+change, with the device token feedback (each step's greedy ids merged on device and fed to the next step; the host
+writes ids only on the first step) and without it (host merge, host-written ids): the same tokens every step and the
+same state at the end.
+
 test_paused_users_keep_their_state: users that skip several decode steps (eager or replayed, with the fused GDN
 recurrence or without), while users of their rows decode, a new user is prefilled next to them and a slot of their row
 is reused, keep their GDN recurrent state, conv windows and carries, their PLE conv history and their n-gram context bit
@@ -355,7 +360,9 @@ def test_trace_capture_keeps_state(mesh_device):
                         assert torch.equal(after[name][s], before[name][s]), f"step {step}: waiting slot {s}: {name}"
         assert traced.ahead_hits == 2, f"{traced.ahead_hits} steps used the position inputs written ahead, expected 2"
         last = traced.step_times[-1]  # written ahead: only the token inputs before the replay
-        assert last["ahead_hit"] and last["writes"] == 1, f"writes of a step written ahead: {last}"
+        # (+ the token ids with the device token feedback: the step before read its logits, not its greedy ids)
+        token_writes = 1 + int(model.device_token_feedback)
+        assert last["ahead_hit"] and last["writes"] == token_writes, f"writes of a step written ahead: {last}"
     finally:
         traced.release()
 
@@ -454,10 +461,68 @@ def test_write_ahead_replays_match_eager(mesh_device, span, first, widths_crosse
         assert hits == WRITE_AHEAD_STEPS - 1, f"{hits} of {WRITE_AHEAD_STEPS - 1} steps used inputs written ahead"
         assert traced.captured == captured, f"captured after the warm-up: {traced.captured[len(captured):]}"
         steady = list(traced.step_times)[1:]
-        assert all((t["writes"], t["ahead_writes"]) == (1, 1) for t in steady), "a steady step wrote more than its pack"
+        # The token inputs (+ the token ids with the device token feedback: the teacher-forced tokens are not the
+        # device's greedy ids) and the next step's positions.
+        token_writes = 1 + int(model.device_token_feedback)
+        steady_writes = {(t["writes"], t["ahead_writes"]) for t in steady}
+        assert steady_writes == {(token_writes, 1)}, f"a steady step wrote more than its inputs: {steady_writes}"
         _assert_same(_snapshot(model), eager_end, f"after {WRITE_AHEAD_STEPS} traced steps")
     finally:
         traced.release()
+
+
+def _set_device_token_feedback(model, on):
+    """Switch a built model's device token feedback (run_config fixes it per model): its token pack is rebuilt and its
+    decode program variants count as new (the switch picks other decode ops). No decode trace may exist."""
+    assert model.decode_trace is None or not model.decode_trace.traces, "release the decode traces first"
+    model.device_token_feedback = on
+    model._token_pack = None
+    model._warm_shapes = {k for k in model._warm_shapes if k[0] != "decode"}
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
+def test_device_token_feedback_matches_host_tokens(mesh_device):
+    model, _, cfg = _model(mesh_device)
+    assert model.device_token_feedback, "on by default (run_config QWEN38_DEVICE_TOKEN_FEEDBACK)"
+    rows, cols = mesh_device.shape
+    g = torch.Generator().manual_seed(17)
+    users = rows * cols
+    lengths = {s: 200 + (7 * s) % 40 for s in range(users)}  # as test_write_ahead_replays_match_eager's width change
+    model.prefill_slots({s: torch.randint(0, cfg.vocab_size, (n,), generator=g) for s, n in lengths.items()})
+    active = torch.ones(rows, cols, dtype=torch.bool)
+    start = model.slots.position.clone()
+    widths = {model.decode_width(active, start + k) for k in range(WRITE_AHEAD_STEPS + 1)}
+    assert len(widths) == 2, f"the steps take QSA widths {sorted(widths)}: pick other lengths"
+    first = torch.randint(0, cfg.vocab_size, (rows, cols), generator=g)
+
+    def run(feedback):
+        _set_device_token_feedback(model, feedback)
+        traced = SlotDecodeTrace(model)
+        try:
+            traced.warm_up()
+            tokens, out = first, []
+            for _ in range(WRITE_AHEAD_STEPS):
+                tokens = traced.decode(tokens, active, greedy=True)
+                out.append(tokens)
+            summary = traced.split_summary()
+            print(f"device_token_feedback={feedback}: widths {sorted(widths)}, {summary}")
+            return torch.stack(out), summary, _snapshot(model)
+        finally:
+            traced.release()
+
+    saved = _save_state(model)
+    on_tokens, on_summary, on_state = run(True)
+    _restore_state(model, saved)
+    assert torch.equal(model.slots.position, start)
+    off_tokens, off_summary, off_state = run(False)
+    differ = (on_tokens != off_tokens).nonzero().tolist()
+    assert not differ, f"{len(differ)} tokens differ (step, row, col), e.g. {differ[:5]}"
+    _assert_same(on_state, off_state, "after the greedy steps, feedback on vs off")
+    assert on_summary["ids_write_rate"] == 1 / WRITE_AHEAD_STEPS, "with the feedback only the first step writes ids"
+    assert off_summary["ids_write_rate"] == 0
 
 
 @torch.no_grad()
@@ -952,6 +1017,8 @@ def test_packed_decode_inputs_unpack_exactly(mesh_device, monkeypatch):
     inputs = model.decode_inputs(tokens, active)
     # One write of the position inputs (written ahead in a traced decode) and one of the token inputs.
     assert inputs.writes == 2, f"{inputs.writes} host-to-device writes for one decode step"
+    # The token ids in their own tensor with the device token feedback (one more write), else in the token inputs.
+    assert inputs.token_ids.writes == int(model.device_token_feedback)
     owned = []
     try:
         clones, reshapes = [], []

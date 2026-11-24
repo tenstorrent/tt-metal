@@ -40,6 +40,7 @@ import torch
 from models.demos.qwen38_flash_next.perf import env_info, golden, instrument, stats
 from models.demos.qwen38_flash_next.tt.matmul_configs import selected_decode_configs
 from models.demos.qwen38_flash_next.tt.model import PREFILL_CHUNK
+from models.demos.qwen38_flash_next.tt.sampling import UserParams
 
 # KV cache length of the default matrix: room for the 4096-token input (above the 2048-token QSA budget) and 128
 # output tokens. Without --max-seq-len the run takes the longest input plus the output, in whole prefill chunks.
@@ -82,6 +83,14 @@ def parse_args(argv=None):
         default="device",
         help="decode steps: greedy tokens picked on device (default; only the ids are read back) or host argmax of the\n"
         "full logits (the accuracy guard and --record-golden always read the logits)",
+    )
+    p.add_argument(
+        "--sampling",
+        choices=("greedy", "generation_config"),
+        default="greedy",
+        help="decode token selection: greedy, or sampled with the checkpoint's generation_config (temperature 1.0,\n"
+        "top_k 20, top_p 0.95): drawn on device with QWEN38_DEVICE_SAMPLING=1, else on the host (the switch's\n"
+        "default); not with --golden / --record-golden (they read the logits)",
     )
     p.add_argument("--n-layers", type=int, default=None, help="first n decoder layers (default: all 48)")
     p.add_argument("--warmup", type=int, default=1, help="untimed iterations per configuration")
@@ -136,6 +145,8 @@ def parse_args(argv=None):
     a.golden_logit_steps = [int(x) for x in a.golden_logit_steps.split(",")]
     if a.golden and a.record_golden:
         p.error("--golden teacher-forces the run, --record-golden records a free-running one: give one of them")
+    if a.sampling != "greedy" and (a.golden or a.record_golden or a.token_select != "device"):
+        p.error("--sampling generation_config needs --token-select device and no golden")
     if a.reps < 1 or a.warmup < 0:
         p.error("--reps >= 1 and --warmup >= 0")
     if a.random_weights and (a.golden or a.record_golden):
@@ -219,11 +230,16 @@ def memory(mesh):
     return out
 
 
+# --sampling generation_config: the checkpoint's generation_config, what vLLM applies to the graded serving's requests.
+GENERATION_CONFIG_SAMPLING = UserParams(temperature=1.0, top_k=20, top_p=0.95)
+
+
 class Runner:
-    def __init__(self, generator, osl, device_tokens=True):
+    def __init__(self, generator, osl, device_tokens=True, sampling=None):
         self.generator = generator
         self.osl = osl
         self.device_tokens = device_tokens  # decode steps pick greedy tokens on device (no logits readback)
+        self.sampling = sampling  # UserParams: decode steps sample (generator.decode_forward(sampling=...))
 
     def iteration(self, tokens, users, guard=None, recorder=None, counter=None):
         """One prefill + osl - 1 decode steps -> timings. guard teacher-forces and checks the logits; recorder
@@ -246,7 +262,9 @@ class Runner:
             # The accuracy guard and the golden recorder need the logits: host argmax then.
             device_tokens = self.device_tokens and guard is None and recorder is None
             t0 = time.perf_counter()
-            if device_tokens:
+            if device_tokens and self.sampling is not None:
+                logits, nxt = None, gen.decode_forward(feed, sampling=self.sampling)
+            elif device_tokens:
                 logits, nxt = None, gen.decode_forward(feed, greedy=True)
             else:
                 logits = gen.decode_forward(feed)
@@ -372,7 +390,8 @@ def _write_csv(path, rows):
 
 
 def run_matrix(a, mesh, generator, tokenizer, out, rows, n_layers):
-    runner = Runner(generator, a.osl, device_tokens=a.token_select == "device")
+    sampling = GENERATION_CONFIG_SAMPLING if a.sampling == "generation_config" else None
+    runner = Runner(generator, a.osl, device_tokens=a.token_select == "device", sampling=sampling)
     gold = golden.load(a.golden) if a.golden else None
     recorded = {}
     # --record-golden records the first repetition of the largest supported batch of every input length.
@@ -390,6 +409,7 @@ def run_matrix(a, mesh, generator, tokenizer, out, rows, n_layers):
                     "batch": users,
                     "trace": trace,
                     "token_select": a.token_select,
+                    "sampling": a.sampling,
                     "n_layers": n_layers,
                     "note": note,
                 }

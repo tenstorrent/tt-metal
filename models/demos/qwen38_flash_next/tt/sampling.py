@@ -31,13 +31,18 @@ import torch
 CANDIDATES_PER_CHIP = 64
 # The largest top_k served from the candidates (the model's generation_config default is 20).
 MAX_CANDIDATE_TOP_K = 32
-# The path a user's decode token takes (sample_step; TokenSampler.path_counts and .step_paths): the device greedy id,
-# the candidates, or the full logits because of the request's parameters or because of bf16 ties at the top-k cut.
+# The path a user's decode token takes (sample_step; TokenSampler.path_counts and .step_paths): drawn on device, the
+# device greedy id, the candidates, or the full logits because of the request's parameters or because of bf16 ties at
+# the top-k cut.
+PATH_DEVICE = "device"
 PATH_GREEDY = "greedy"
 PATH_CANDIDATES = "candidates"
 PATH_FULL_NEEDS_LOGITS = "full_needs_logits"
 PATH_FULL_TIES = "full_ties"
 FULL_LOGITS_PATHS = (PATH_FULL_NEEDS_LOGITS, PATH_FULL_TIES)
+# The largest top_k drawn on device (tt/device_sampling.py): ttnn.sampling takes k in (0, 32].
+DEVICE_SAMPLING_MAX_TOP_K = 32
+assert MAX_CANDIDATE_TOP_K <= DEVICE_SAMPLING_MAX_TOP_K
 SAMPLING_EPS = 1e-5  # vLLM: temperature below this is greedy
 BF16_REL_ULP = 2.0**-7  # bf16 keeps 8 significant bits: neighbouring values differ by at most this, relatively
 
@@ -65,6 +70,18 @@ class UserParams:
 
     def top_k_on(self, vocab):
         return 0 < self.top_k < vocab
+
+
+def device_samplable(p):
+    """Whether a request's step is drawn on device (tt/device_sampling.py): temperature > 0, 0 < top_k <=
+    DEVICE_SAMPLING_MAX_TOP_K, no penalties, no logprobs. The rest keeps the host sampler (needs_logits, candidates)."""
+    return (
+        not p.greedy
+        and not p.logprobs
+        and not p.has_penalties
+        and 0 < p.top_k <= DEVICE_SAMPLING_MAX_TOP_K
+        and 0.0 < p.top_p <= 1.0
+    )
 
 
 def params_per_slot(sampling_params, n):
@@ -247,12 +264,14 @@ class SlotRequest:
     output_ids: object = None
 
 
-def sample_step(outputs, requests, sampler):
+def sample_step(outputs, requests, sampler, on_device=False):
     """The tokens of one decode step. outputs: the step's DecodeStepOutputs (greedy() [rows, cols], candidates() (ids,
-    values) [rows, cols, chips, K], logits() [rows, cols, vocab]); requests: {(row, col): SlotRequest} of the active
-    slots -> ({(row, col): token id}, {(row, col): logprob of it, or None}). Reads back only what the step's requests
-    need: the greedy ids, the candidates, and the full logits only for the requests the candidates cannot serve. Each
-    user's path: sampler.step_paths."""
+    values) [rows, cols, chips, K], logits() [rows, cols, vocab], sampled(requests) [rows, cols]); requests:
+    {(row, col): SlotRequest} of the active slots -> ({(row, col): token id}, {(row, col): logprob of it, or None}).
+    Reads back only what the step's requests need: the greedy ids, the candidates, and the full logits only for the
+    requests the candidates cannot serve. on_device (the model's device_sampling): the device_samplable requests are
+    drawn on device (outputs.sampled, which also returns the greedy ids of the others: one read). Each user's path:
+    sampler.step_paths."""
     tokens, logprobs, full = {}, {}, []
     greedy_ids = candidates = None
     paths = sampler.step_paths = {}
@@ -261,10 +280,16 @@ def sample_step(outputs, requests, sampler):
         paths[chip] = path
         sampler.path_counts[path] += 1
 
+    device = {chip: req.params for chip, req in requests.items() if on_device and device_samplable(req.params)}
+    if device:
+        greedy_ids = outputs.sampled(device)
     for chip, req in requests.items():
         p = req.params
         logprobs[chip] = None
-        if sampler.needs_logits(p):
+        if chip in device:
+            took(chip, PATH_DEVICE)
+            tokens[chip] = int(greedy_ids[chip])
+        elif sampler.needs_logits(p):
             full.append(chip)
             took(chip, PATH_FULL_NEEDS_LOGITS)
         elif p.greedy:

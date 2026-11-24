@@ -26,6 +26,8 @@ are the 8 mesh rows, each with up to 4 slots (its columns), so vLLM's global slo
 - sampling (supports_sample_on_device; serve with override_tt_config sample_on_device_mode "all" or "decode_only"):
   with sampling_params, decode returns the token ids (tt/sampling.py: greedy and top_k <= 32 from on-device
   candidates, the rest from the full logits in the same step) and prefill samples from the prompt's last logits.
+  With QWEN38_DEVICE_SAMPLING=1 (default off, tt/run_config.py) the sampled requests with top_k <= 32 and no penalties
+  or logprobs are drawn on device (tt/device_sampling.py) and fed to the next step there; the host samples the rest.
 
 The model keeps its own per-chip KV caches and GDN / PLE state, so the paged KV cache and page tables vLLM passes in
 are accepted but unused, as in qwen36_vllm. The model owns its RoPE (text only, no M-RoPE deltas), up to the
@@ -382,8 +384,10 @@ class Qwen38FlashNextForCausalLM:
         if self.row_split_decision is not None:
             done += f"; {self.row_split_decision}"
         logger.info(done)
-        for s in slots:
+        for s, cs in zip(slots, chip_slots):
             self.sampler.start(s)  # a new request: its seeded generator restarts
+            if model.device_sampler is not None:  # and its device seed base (tt/device_sampling.py)
+                model.device_sampler.start(divmod(cs, model.cols))
         if sampling_params is None:
             return torch.stack([logits[cs] for cs in chip_slots])[:, None]
         params = params_per_slot(sampling_params, k)  # in call order
@@ -464,14 +468,16 @@ class Qwen38FlashNextForCausalLM:
         else:
             outputs = model.decode_slots_outputs(grid_tokens, active)
         try:
-            picked, logprobs = sample_step(outputs, requests, self.sampler)
+            # With device sampling the device draws the requests it serves; the host samples none of them.
+            picked, logprobs = sample_step(outputs, requests, self.sampler, on_device=model.device_sampling)
         finally:
             outputs.close()
         self._decode_steps += 1
         if self._decode_steps % SAMPLING_REPORT_STEPS == 0:
             counts = self.sampler.take_path_counts()
             logger.info(
-                f"Sampled decode tokens, last {SAMPLING_REPORT_STEPS} steps: greedy {counts['greedy']}, candidates "
+                f"Sampled decode tokens, last {SAMPLING_REPORT_STEPS} steps: device draw {counts['device']}, greedy "
+                f"{counts['greedy']}, candidates "
                 f"{counts['candidates']}, full logits {counts['full_needs_logits']} (request parameters) + "
                 f"{counts['full_ties']} (bf16 ties at the top-k cut)"
             )

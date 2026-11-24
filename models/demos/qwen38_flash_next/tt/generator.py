@@ -26,6 +26,7 @@ from models.demos.qwen38_flash_next.tt.model import Qwen38FlashNextModel
 from models.demos.qwen38_flash_next.tt.model_config import Qwen38FlashNextModelArgs
 from models.demos.qwen38_flash_next.tt.row_split import row_split_mode, takes_row_split
 from models.demos.qwen38_flash_next.tt.run_config import RunConfig, active_config, log_active_config, with_extra
+from models.demos.qwen38_flash_next.tt.sampling import SlotRequest, TokenSampler, sample_step
 from models.demos.qwen38_flash_next.tt.slot_trace import SlotDecodeTrace
 
 
@@ -75,6 +76,8 @@ class Qwen38FlashNextGenerator:
         self.row_split = run_config.row_split
         self.split_min_tokens = run_config.split_min_tokens
         self.last_prefill_path = None  # "row split" or "slots": how the last prefill_forward ran
+        # Sampled decode (decode_forward(sampling=...)): the host sampler, or the device draw with device_sampling.
+        self.sampler = TokenSampler(model.vocab, seed=0)
 
     @classmethod
     def from_pretrained(cls, mesh, n_layers=None, max_seq_len=2048, use_cache=True):
@@ -132,6 +135,10 @@ class Qwen38FlashNextGenerator:
         prompts = [torch.as_tensor(p, dtype=torch.long).flatten() for p in prompts]
         model.slots.live[:] = False
         self.slots = user_slots(len(prompts), model.rows, model.cols)
+        for s in self.slots:  # new requests: their sampling generators and device seed bases restart
+            self.sampler.start(s)
+            if model.device_sampler is not None:
+                model.device_sampler.start(divmod(s, model.cols))
         # Earlier users have ended, so no other user is live: a single long prompt takes the row split, as on the server.
         lengths = [p.numel() for p in prompts]
         if takes_row_split(model, lengths, False, self.row_split, self.split_min_tokens):
@@ -143,10 +150,13 @@ class Qwen38FlashNextGenerator:
             self.last_prefill_path = "slots"
         return torch.stack([logits[s] for s in self.slots])
 
-    def decode_forward(self, tokens, active=None, greedy=False):
+    def decode_forward(self, tokens, active=None, greedy=False, sampling=None):
         """tokens [batch] (each user's next token) -> logits [batch, vocab]. active: optional bool [batch], the users
         that take the step (default all); the others keep their position and get unused logits. greedy: the greedy
-        next tokens [batch] instead, picked on device (the logits are not read back)."""
+        next tokens [batch] instead, picked on device (the logits are not read back). sampling: a UserParams every
+        user samples with -> the sampled next tokens [batch], as the vLLM wrapper samples them (tt/sampling.py
+        sample_step: drawn on device with the model's device_sampling, else on the host from the candidates); a traced
+        step's step_times gets its sampling time (sample_ms)."""
         model = self.model
         tokens = torch.as_tensor(tokens, dtype=torch.long).reshape(-1)
         assert tokens.numel() == len(self.slots), f"{tokens.numel()} tokens for {len(self.slots)} users"
@@ -157,13 +167,38 @@ class Qwen38FlashNextGenerator:
             rc = divmod(s, model.cols)
             grid_tokens[rc] = tokens[i]
             grid_active[rc] = bool(active[i])
-        if self.trace:
-            if self._decode_trace is None:
-                self._decode_trace = SlotDecodeTrace(model)
+        if self.trace and self._decode_trace is None:
+            self._decode_trace = SlotDecodeTrace(model)
+        if sampling is not None:
+            out = self._sampled(grid_tokens, grid_active, sampling)
+        elif self.trace:
             out = self._decode_trace.decode(grid_tokens, grid_active, greedy=greedy)
         else:
             out = model.decode_slots(grid_tokens, grid_active, greedy=greedy)
         return torch.stack([out[divmod(s, model.cols)] for s in self.slots])
+
+    def _sampled(self, grid_tokens, grid_active, params):
+        """One sampled decode step of the grid -> tokens [rows, cols] (inactive users: 0)."""
+        model, trace = self.model, self._decode_trace if self.trace else None
+        if trace is not None:
+            outputs = trace.decode_outputs(grid_tokens, grid_active)
+        else:
+            outputs = model.decode_slots_outputs(grid_tokens, grid_active)
+        cols = model.cols
+        requests = {divmod(s, cols): SlotRequest(s, params) for s in self.slots if grid_active[divmod(s, cols)]}
+        t0 = time.perf_counter()
+        try:
+            picked, _ = sample_step(outputs, requests, self.sampler, on_device=model.device_sampling)
+        finally:
+            outputs.close()
+        if trace is not None:
+            times = trace.step_times[-1]
+            times["sample_ms"] = 1e3 * (time.perf_counter() - t0)  # read-back + host sampling, or the device draw
+            times["step_ms"] += times["sample_ms"]
+        out = torch.zeros(model.rows, cols, dtype=torch.long)
+        for chip, token in picked.items():
+            out[chip] = token
+        return out
 
     def release_trace(self):
         """Free the captured decode traces (they are kept across batches otherwise)."""

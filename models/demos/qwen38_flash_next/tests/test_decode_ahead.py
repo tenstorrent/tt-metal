@@ -30,6 +30,7 @@ class FakeModel:
         self.layers = []
         self.log = log
         self.fail_ahead = False  # the write-ahead (positions given) raises
+        self.device_token_feedback = False  # the token inputs are a stub here (tests/test_device_token_feedback.py)
 
     def _indexer(self):
         return None
