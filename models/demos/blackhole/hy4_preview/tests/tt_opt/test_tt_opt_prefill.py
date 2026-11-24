@@ -127,7 +127,8 @@ def test_prefill_tracy():
     try:
         ctx, S = _setup(eng)
         pr = _prompts()
-        _call(eng, S, pr)  # warm: compiles every program of the window
+        ttnn.synchronize_device(md)
+        ttnn.ReadDeviceProfiler(md)  # drain the setup's device data; no warm call (JIT cache is warm; every profiled op costs Tracy volume)
         w = _Win(md, eng, signposts=True)
         w.on = True
         _call(eng, S, pr)
