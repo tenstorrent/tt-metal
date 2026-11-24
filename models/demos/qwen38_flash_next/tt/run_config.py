@@ -644,6 +644,11 @@ def active_config(model, traced, sample_on_device=False):
         # n/a with one user per chip: the async all-reduce needs one decode token per row (check_async_tp_reduce).
         "async_tp_reduce": "n/a" if model.slots is not None else _on_off(model.async_tp_reducer.enabled),
         "gdn_decode_fused": _on_off(_same(bool(g.decode_fused) for g in gdn)),
+        # Readers per DRAM bank of the DRAM-sharded GDN projections (QWEN38_GDN_DRAM_READERS), off: interleaved.
+        "gdn_dram_readers": _same(
+            getattr(args, "gdn_dram_readers", None) if getattr(g, "_dram_sharded", False) else "off" for g in gdn
+        )
+        or "n/a",
         "gdn_state": _same(_state_dtype(g) for g in gdn) or "n/a",
         "tiled_ple": _on_off(_same(bool(p.use_tiled_conv) for p in ple)),
         # n/a in the row layout: the sampling candidates are a slot-decode output.

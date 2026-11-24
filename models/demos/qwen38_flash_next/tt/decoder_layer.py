@@ -39,11 +39,10 @@ from pathlib import Path
 import torch
 
 import ttnn
-from models.demos.blackhole.qwen36.tt.gdn.tp import load_gdn_weights_tp
 from models.demos.blackhole.qwen36.utils.substate import substate
 from models.demos.qwen38_flash_next.tt.attention import Qwen38Attention
 from models.demos.qwen38_flash_next.tt.fused.boundary import GATHER, REDUCE, DecodeBoundary
-from models.demos.qwen38_flash_next.tt.gdn import Qwen38GatedDeltaNet
+from models.demos.qwen38_flash_next.tt.gdn import Qwen38GatedDeltaNet, load_gdn_weights
 from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection
 from models.demos.qwen38_flash_next.tt.matmul_configs import decode_configs_in_layout
 from models.demos.qwen38_flash_next.tt.moe import MoEConfig, Qwen38MoE
@@ -199,7 +198,7 @@ class Qwen38FlashNextDecoderLayer:
             # readers per bank (QWEN38_GDN_DRAM_READERS): one cache directory per reader count.
             readers = getattr(args, "gdn_dram_readers", None)
             gdn_cache = tp_cache if tp_cache is None or not readers else cache_dir / f"tp_dram_r{readers}"
-            tw = load_gdn_weights_tp(mesh, _sub(sd, "linear_attn"), args, cache_dir=gdn_cache)
+            tw = load_gdn_weights(mesh, _sub(sd, "linear_attn"), args, cache_dir=gdn_cache)
             decode_fused = getattr(args, "gdn_decode_fused", True) if gdn_decode_fused is None else gdn_decode_fused
             self.attention = Qwen38GatedDeltaNet(
                 mesh,

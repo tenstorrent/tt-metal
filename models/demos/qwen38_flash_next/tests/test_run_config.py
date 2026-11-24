@@ -31,6 +31,7 @@ def test_defaults_without_any_variable():
     assert RunConfig.from_env({}) == RunConfig()
     assert RunConfig().as_dict() == {
         "gdn_decode_fused": True,
+        "gdn_dram_readers": None,
         "sparse_prefill": True,
         "sparse_min_tokens": 1024,
         "multicore_router": True,
@@ -225,6 +226,24 @@ def test_prefix_cache_values_are_checked(expect_error):
         rc.prefix_snapshots({rc.PREFIX_CACHE_SNAPSHOTS_ENV: "0"})
 
 
+def test_gdn_dram_readers_switch():
+    """QWEN38_GDN_DRAM_READERS is unset by default (the interleaved GDN projections), takes 1-3 readers per DRAM bank
+    and reaches the model args."""
+    assert rc.gdn_dram_readers({}) is None and rc.gdn_dram_readers({rc.GDN_DRAM_READERS_ENV: ""}) is None
+    for readers in (1, 2, 3):
+        assert RunConfig.from_env({rc.GDN_DRAM_READERS_ENV: str(readers)}).gdn_dram_readers == readers
+    args = SimpleNamespace()
+    RunConfig.from_env({rc.GDN_DRAM_READERS_ENV: "2"}).apply_to_args(args)
+    assert args.gdn_dram_readers == 2
+    assert rc.GDN_DRAM_READERS_ENV in rc.SWITCH_ENVS
+
+
+@pytest.mark.parametrize("raw", ["0", "4"])
+def test_gdn_dram_readers_values_are_checked(raw, expect_error):
+    with expect_error(ValueError, "expected 1-3 readers per DRAM bank"):
+        rc.gdn_dram_readers({rc.GDN_DRAM_READERS_ENV: raw})
+
+
 def test_trace_region_and_overrides_from_the_environment():
     assert rc.trace_region_size({rc.TRACE_REGION_SIZE_ENV: str(512 << 20)}) == 512 << 20
     assert rc.hf_overrides({rc.HF_OVERRIDES_ENV: '{"text_config": {}}'}) == '{"text_config": {}}'
@@ -407,6 +426,7 @@ def test_active_config_reads_the_built_model(monkeypatch):
         "decode_matmul_configs": "off",
         "async_tp_reduce": "n/a",
         "gdn_decode_fused": "on",
+        "gdn_dram_readers": "off",
         "gdn_state": "fp32",
         "tiled_ple": "off",
         "fused_candidates": "on",
@@ -421,6 +441,17 @@ def test_active_config_reads_the_built_model(monkeypatch):
         "tt_metal": "abc1234567",
     }
     assert rc.describe(config).startswith("Flash-Next config: traced_decode=on sample_on_device=off layout=slot ")
+
+
+def test_the_line_shows_the_gdn_dram_readers(monkeypatch):
+    """The readers per DRAM bank when the built GDN layers run DRAM-sharded projections."""
+    monkeypatch.setattr(rc, "tt_metal_commit", lambda: "abc1234567")
+    model = _model(_cycle())
+    model.args.gdn_dram_readers = 2
+    for layer in model.layers:
+        if layer.is_linear:
+            layer.attention._dram_sharded = True
+    assert rc.active_config(model, traced=True)["gdn_dram_readers"] == 2
 
 
 def test_the_line_shows_the_router_the_layers_run(monkeypatch):
