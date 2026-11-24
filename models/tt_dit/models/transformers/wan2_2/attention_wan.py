@@ -55,7 +55,7 @@ class WanAttention(Module):
         ccl_manager: CCLManager | None = None,
         parallel_config: DiTParallelConfig,
         is_fsdp: bool = False,
-        is_self: bool = True,
+        is_self_attn: bool = True,
         sdpa_chunk_size_overrides: dict | None = None,
         lora_enabled: bool = False,
     ) -> None:
@@ -71,7 +71,7 @@ class WanAttention(Module):
         self.mesh_device = mesh_device
         self.ccl_manager = ccl_manager
         self.parallel_config = parallel_config
-        self.is_self = is_self
+        self.is_self_attn = is_self_attn
         # Cross-attention K/V depend only on the prompt, which stays the same tensor over the denoising steps.
         # While enabled, they are kept per prompt tensor (see set_cross_kv_cache_enabled).
         self._cross_kv_cache_enabled = False
@@ -103,7 +103,7 @@ class WanAttention(Module):
         }
         ColCls = LoRAColParallelLinear if lora_enabled else ColParallelLinear
 
-        if is_self:
+        if is_self_attn:
             # Fused QKV for self-attention: single matmul split into 3 outputs
             self.to_qkv = ColCls(
                 dim,
@@ -362,7 +362,7 @@ class WanAttention(Module):
             # Transpose back to [out, in] PyTorch convention
             return merged.T
 
-        if self.is_self:
+        if self.is_self_attn:
             # Merge separate to_q, to_k, to_v weights into fused to_qkv
             q_state = pop_substate(state, "to_q")
             k_state = pop_substate(state, "to_k")
@@ -557,7 +557,7 @@ class WanAttention(Module):
             assert not self.use_exp_ring_sdpa, "CFG batching is not supported with the experimental ring SDPA"
             assert cross_attn_mask is None, "CFG batching does not support a cross-attention mask"
         assert (negative_prompt_1BLP is not None) == (
-            cfg_batched and not self.is_self
+            cfg_batched and not self.is_self_attn
         ), "CFG-batched cross-attention takes the uncond prompt, and nothing else does"
 
         use_nonfused_agmm = (self.ccl_manager.topology == ttnn.Topology.Linear) and (
@@ -584,7 +584,7 @@ class WanAttention(Module):
                 dtype=norm_output_dtype,
             )
 
-        if self.is_self:
+        if self.is_self_attn:
             # Fused QKV matmul with split output for self-attention
             q_1BNF, k_1BNF, v_1BNF = self.to_qkv(
                 spatial_1BND,
