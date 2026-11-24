@@ -358,7 +358,8 @@ def production_variants(mm, device_grid):
 # tp_common.create_matmul_1d_decode_progcfg: cols = min(12, budget), rows = ceil(budget / cols), in0_block_w the
 # largest divisor of kt up to 8). tests/test_matmul_configs.py checks that each entry is that program:
 #   gdn_qkvz   budget 16 -> 12x2, per_core_N 6: 48.4 -> 35.4 us. The separate [qkv | z] weight only
-#              (QWEN38_FUSED_PROJ=0); the folded gdn_qkvzab keeps the default program (no sweep result recorded).
+#              (QWEN38_FUSED_PROJ=0). The folded gdn_qkvzab (the default) keeps the default program for now: a
+#              traced Galaxy sweep measured 48.5 -> 36.3 us at budget 16, PCC 1.0; adding it is follow-up TEN-135.
 #   gdn_out    budget 33 -> 12x3, per_core_N 3 (qwen36's gdn_out_decode_1d_progcfg budget): 33.1 -> 16.5 us.
 #   slot_kv    budget 8  -> 8x1,  per_core_N 2: 36.1 -> 14.2 us (k and v).
 #   slot_wo    budget 16 -> 12x2, per_core_N 4: 123.7 -> 50.3 us.
