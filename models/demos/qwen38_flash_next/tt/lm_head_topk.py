@@ -18,9 +18,11 @@ What it must produce, bit for bit, so the rest of the decode does not change:
   [rows, users, chips, K] layout, tt/sampling.py merge_candidates), ordered by value then id.
 
 The keys are exact: the order key of an fp32 value (order_key) is an integer that sorts as the value does (-0 and +0
-equal), so the selection compares the logits themselves, not a bf16 copy: no bf16 ties at the cut, and K = the largest
-served top_k (32) per chip covers every user (today: a bf16 top-64 and the candidates_cover fallback to the full
-logits). Exactness of the merge: a list's top K is contained in the union of the top K of its parts, for any split.
+equal; every NaN, of any sign or payload, one key below -inf's: a NaN logit is a candidate only after every other
+logit, ties by the lower id as for any key; the kernels' key, kernels/lm_candidates_key.hpp, is the same rule), so
+the selection compares the logits themselves, not a bf16 copy: no bf16 ties at the cut, and K = the largest served
+top_k (32) per chip covers every user (today: a bf16 top-64 and the candidates_cover fallback to the full logits).
+Exactness of the merge: a list's top K is contained in the union of the top K of its parts, for any split.
 """
 
 from dataclasses import dataclass
@@ -35,15 +37,19 @@ TILE = 32
 # The id of an empty list entry (a core with fewer than K columns): never wins, sorts after every real id.
 NO_ID = 1 << 31
 NO_KEY = -(1 << 33)
+ABS_MASK = 0x7FFFFFFF
+NEG_INF_KEY = -0x7F800000  # order_key(-inf): -(its magnitude bits)
+# Every NaN's key: below -inf's, above NO_KEY (kernels: NAN_KEY, between their empty key and -inf's).
+NAN_KEY = NEG_INF_KEY - 1
 
 
 def order_key(values):
-    """fp32 values -> int64 keys with the values' order (a > b iff key(a) > key(b), -0 == +0); NaN refused. The 32-bit
-    form a kernel uses is the same key offset by 2^31 (an unsigned compare)."""
+    """fp32 values -> int64 keys with the values' order (a > b iff key(a) > key(b), -0 == +0); every NaN (any sign,
+    any payload) NAN_KEY, below -inf. The 32-bit key the kernels use (_u32_key) has the same order."""
     values = values.float()
-    assert not torch.isnan(values).any(), "NaN logits"
     bits = (values + 0.0).view(torch.int32).to(torch.int64)  # + 0.0 turns -0 into +0
-    return torch.where(bits < 0, -(bits & 0x7FFFFFFF), bits)
+    keys = torch.where(bits < 0, -(bits & ABS_MASK), bits)
+    return torch.where(torch.isnan(values), torch.full_like(keys, NAN_KEY), keys)
 
 
 def stream_cores(part, banks=8, readers=1):
@@ -174,10 +180,19 @@ def tile_pages(x):
     return t.reshape(tiles, TILE * TILE)
 
 
+U32_SIGN_BIT = 0x80000000
+U32_MASK = 0xFFFFFFFF
+POS_INF_BITS = 0x7F800000  # a magnitude above it is a NaN
+U32_EMPTY_KEY = 0  # kernels: EMPTY_KEY, an empty list entry's key
+U32_NAN_KEY = U32_EMPTY_KEY + 1  # kernels: NAN_KEY, below -inf's key 0x007FFFFF
+
+
 def _u32_key(bits):
-    """kernels' order_key on uint32 bit patterns (int64)."""
-    bits = torch.where(bits == 0x80000000, torch.zeros_like(bits), bits)
-    return torch.where(bits >= 0x80000000, (~bits) & 0xFFFFFFFF, bits | 0x80000000)
+    """kernels/lm_candidates_key.hpp order_key on uint32 bit patterns (int64): every NaN U32_NAN_KEY."""
+    is_nan = (bits & ABS_MASK) > POS_INF_BITS
+    bits = torch.where(bits == U32_SIGN_BIT, torch.zeros_like(bits), bits)
+    keys = torch.where(bits >= U32_SIGN_BIT, (~bits) & U32_MASK, bits | U32_SIGN_BIT)
+    return torch.where(is_nan, torch.full_like(keys, U32_NAN_KEY), keys)
 
 
 def _insert(keys, ids, bits, key, id_, value):
@@ -203,7 +218,7 @@ def emulate_scan(args, pages):
         assert index == len(lists)
         out = []
         for r in range(users):
-            keys, ids, bits = [0] * k, [U32_NO_ID] * k, [0] * k
+            keys, ids, bits = [U32_EMPTY_KEY] * k, [U32_NO_ID] * k, [0] * k
             for t in range(first, first + count):
                 for c in range(TILE):
                     col = t * TILE + c
@@ -222,7 +237,7 @@ def emulate_merge(args, lists):
     assert len(lists) == n
     idx, val = [], []
     for u in range(users):
-        keys, ids, bits = [0] * k, [U32_NO_ID] * k, [0] * k
+        keys, ids, bits = [U32_EMPTY_KEY] * k, [U32_NO_ID] * k, [0] * k
         for lst in lists:
             for id_, v in zip(*lst[u]):
                 if id_ == U32_NO_ID or not _insert(keys, ids, bits, int(_u32_key(torch.tensor(v))), id_, v):

@@ -4,9 +4,10 @@
 // Sampling candidates from the LM head's logits, stage 2 of 2 (TEN-115 2A, tt/lm_head_topk.py LMCandidatesOp; its
 // emulate_merge is this loop in torch). One core (BRISC) merges the scan cores' lists (lm_candidates_scan.cpp; list
 // i covers lower columns than list i + 1, and each list is best first, ties by column) into the chip's K best per
-// user by the exact fp32 order key, ties to the lower column, and writes them as the outputs _candidates_device had:
-// column (index in the chip's vocab part) uint32 and the logit's fp32 bits, ROW_MAJOR [1, 1, users, K], plus the best
-// one as _greedy_device's (index, value) ROW_MAJOR [1, 1, users, 1].
+// user by the exact fp32 order key (lm_candidates_key.hpp: NaN after every other value), ties to the lower column,
+// and writes them as the outputs _candidates_device had: column (index in the chip's vocab part) uint32 and the
+// logit's fp32 bits, ROW_MAJOR [1, 1, users, K], plus the best one as _greedy_device's (index, value) ROW_MAJOR
+// [1, 1, users, 1].
 //
 // compile-time args: [users, K, n_lists, cb_scratch]
 // common runtime args: [lists_addr, idx_addr, val_addr, greedy_idx_addr, greedy_val_addr]
@@ -14,17 +15,11 @@
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
+#include "lm_candidates_key.hpp"
 
-namespace {
-constexpr uint32_t NO_ID = 0x80000000u;
-
-FORCE_INLINE uint32_t order_key(uint32_t b) {
-    if (b == 0x80000000u) {
-        b = 0;
-    }
-    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
-}
-}  // namespace
+using lm_candidates::EMPTY_KEY;
+using lm_candidates::NO_ID;
+using lm_candidates::order_key;
 
 void kernel_main() {
     constexpr uint32_t users = get_compile_time_arg_val(0);
@@ -51,7 +46,7 @@ void kernel_main() {
     const uint32_t out_addr = scr + list_page_bytes + users * K * 4;  // 64-byte aligned (K is a multiple of 16)
     volatile tt_l1_ptr uint32_t* out = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_addr);
     for (uint32_t i = 0; i < users * K; ++i) {
-        keys[i] = 0;
+        keys[i] = EMPTY_KEY;
     }
     for (uint32_t u = 0; u < users; ++u) {
         for (uint32_t j = 0; j < K; ++j) {

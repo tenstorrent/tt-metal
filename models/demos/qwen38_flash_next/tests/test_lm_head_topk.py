@@ -24,9 +24,30 @@ def test_order_key_sorts_as_the_values():
         assert torch.equal(k > k[i], v > v[i]) and torch.equal(k == k[i], v == v[i]), f"value {v[i]}"
 
 
-def test_order_key_refuses_nan(expect_error):
-    with expect_error(AssertionError, "NaN"):
-        lt.order_key(torch.tensor([0.0, float("nan")]))
+# NaN bit patterns: quiet and signalling, both signs, smallest and largest payloads.
+NAN_BITS = (0x7FC00000, 0xFFC00000, 0x7F800001, 0xFF800001, 0x7FFFFFFF, 0xFFFFFFFF, 0x7FA5A5A5)
+POS_NAN_BITS, NEG_NAN_BITS = 0x7FC00000, 0xFFC00000
+
+
+def f32_from_bits(bits):
+    """uint32 bit patterns (python ints) -> fp32 tensor with exactly those bits (NaN payloads kept)."""
+    return torch.tensor([b - (1 << 32) if b >= 1 << 31 else b for b in bits], dtype=torch.int32).view(torch.float32)
+
+
+def test_order_key_puts_every_nan_last():
+    """One rule for NaN in the host key (order_key) and the kernels' key (_u32_key): any NaN is below -inf, every NaN
+    has the same key (ties then go to the lower id), and both keys order every pair of values the same way."""
+    nans = f32_from_bits(NAN_BITS)
+    assert torch.isnan(nans).all()
+    k = lt.order_key(nans)
+    assert (k == lt.NAN_KEY).all() and lt.NO_KEY < lt.NAN_KEY < int(lt.order_key(torch.tensor([float("-inf")])))
+    values = torch.cat([nans, torch.tensor([float("-inf"), -3.4e38, -1.0, -0.0, 0.0, 1e-45, 2.0, float("inf")])])
+    bits = values.view(torch.int32).to(torch.int64) & lt.U32_MASK
+    u32 = lt._u32_key(bits)
+    assert (u32[: len(NAN_BITS)] == lt.U32_NAN_KEY).all() and lt.U32_EMPTY_KEY < lt.U32_NAN_KEY
+    assert lt.U32_NAN_KEY < int(u32[len(NAN_BITS)]), "NaN below -inf in the kernels' key"
+    host = lt.order_key(values)
+    assert torch.equal(torch.sign(host[:, None] - host[None]), torch.sign(u32[:, None] - u32[None])), "key orders"
 
 
 def test_stream_cores_cover_the_part(expect_error):
@@ -145,3 +166,84 @@ def test_candidate_program_rows_merge_to_the_full_topk():
         k = MAX_CANDIDATE_TOP_K
         assert torch.equal(m_ids[:k], torch.argsort(full[u], descending=True, stable=True)[:k]), f"user {u}"
     assert ids[0, 1, 0] == 900 + width
+
+
+# ------------------------------------------------------------------------------- NaN logits: one rule, ranked last
+def nan_last_order(row):
+    """Independent reference of the NaN rule: one user's logits [n] -> ids by (non-NaN first, value descending, id)."""
+    vals = row.tolist()
+    return torch.tensor(
+        sorted(range(len(vals)), key=lambda i: (vals[i] != vals[i], -vals[i] if vals[i] == vals[i] else 0, i))
+    )
+
+
+# Planted NaN spacing (primes: they land at every offset of a tile, in every scan core's range) and the non-NaN
+# logits of the mostly-NaN user (fewer than the K = 32 or 64 a list keeps).
+POS_NAN_STRIDE, NEG_NAN_STRIDE, NEG_INF_OFFSET = 97, 89, 5
+MOSTLY_NAN_VALID = 10
+
+
+def with_nans(width, seed):
+    """[USERS, width] logits with planted NaNs of both signs and several payloads: user 0 positive NaNs in every scan
+    core's range (column 0 too, where a NaN ranked first would show), user 1 negative NaNs next to -inf, user 2 mostly
+    NaN (fewer non-NaN logits than K, so NaNs fill the end of its list), user 3 only NaN."""
+    g = torch.Generator().manual_seed(seed)
+    x = torch.randn(USERS, width, generator=g)
+    nans = f32_from_bits(NAN_BITS)
+    pick = torch.randint(0, len(NAN_BITS), (USERS, width), generator=g)
+    x[0, ::POS_NAN_STRIDE] = f32_from_bits([POS_NAN_BITS])
+    x[0, 0] = f32_from_bits([0x7FFFFFFF])  # the largest positive payload
+    x[1, ::NEG_NAN_STRIDE] = f32_from_bits([NEG_NAN_BITS])
+    x[1, NEG_INF_OFFSET::NEG_NAN_STRIDE] = float("-inf")
+    keep = torch.randperm(width, generator=g)[:MOSTLY_NAN_VALID]
+    row2 = nans[pick[2]]
+    row2[keep] = x[2, keep]
+    x[2] = row2
+    x[3] = nans[pick[3]]
+    return x
+
+
+def _same_bits(a, b):
+    return torch.equal(a.view(torch.int32), b.view(torch.int32))
+
+
+@pytest.mark.parametrize("width, cores, k", [(3000, 7, 64), (3000, 1, 32), (PART, 60, 64)])
+def test_candidate_program_ranks_nan_last(width, cores, k):
+    """NaN logits through the scan + merge programs (emulated, the kernels' 32-bit key): every user's ids are the
+    independent NaN-last order's, the values the logits' own bits (NaN payloads kept), for NaNs inside one core and
+    across cores, a mostly-NaN user and an all-NaN one."""
+    x = with_nans(width, 5)
+    a = lt.candidate_args(USERS, width, k, cores)
+    idx, bits = lt.emulate_merge(a, lt.emulate_scan(a, lt.tile_pages(x)))
+    for u in range(USERS):
+        want = nan_last_order(x[u])[:k]
+        assert torch.equal(idx[u], want), f"user {u}: candidate ids"
+        assert _same_bits(lt.bits_to_f32(bits[u]), x[u, want]), f"user {u}: fp32 bits"
+    assert not torch.isnan(lt.bits_to_f32(bits[0])).any(), "user 0 has more than K non-NaN logits"
+    valid = MOSTLY_NAN_VALID
+    assert torch.isnan(lt.bits_to_f32(bits[2, valid:])).all() and not torch.isnan(lt.bits_to_f32(bits[2, :valid])).any()
+    assert torch.equal(idx[3], torch.arange(k)), "all NaN: the lowest ids"
+
+
+def test_nan_candidates_merge_over_the_row_as_the_reference():
+    """NaNs on several chips of a row: each chip's program output (emulated) and the host model of the streamed head
+    (streamed_row, the int64 key) agree, and the sampler's row merge (merge_candidates) gives the NaN-last order of the
+    whole row: no NaN ahead of a valid logit on another chip."""
+    width = 1000
+    x = torch.stack([with_nans(width, 6 + c) for c in range(CHIPS)])  # [chips, users, width]
+    x[1, 0, :] = f32_from_bits([POS_NAN_BITS])  # user 0: chip 1 all NaN, the others valid but for scattered NaNs
+    a = lt.candidate_args(USERS, width, 64, 5)
+    per_chip = [lt.emulate_merge(a, lt.emulate_scan(a, lt.tile_pages(x[c]))) for c in range(CHIPS)]
+    ids = torch.stack([idx + c * width for c, (idx, _) in enumerate(per_chip)], dim=1)  # [users, chips, K]
+    vals = torch.stack([lt.bits_to_f32(b) for _, b in per_chip], dim=1)
+    host = lt.streamed_row(x, k=64, banks=4)
+    assert torch.equal(host["cand_ids"], ids), "host key vs kernels' key"
+    assert _same_bits(host["cand_vals"], vals)
+    full = x.permute(1, 0, 2).reshape(USERS, -1)
+    k = MAX_CANDIDATE_TOP_K
+    for u in range(USERS):
+        m_ids, m_vals = merge_candidates(ids[u].reshape(-1), vals[u].reshape(-1))
+        assert torch.equal(m_ids[:k], nan_last_order(full[u])[:k]), f"user {u}: merged top-{k}"
+        assert _same_bits(m_vals[:k], full[u, m_ids[:k]])
+    assert host["greedy"][3] == 0, "an all-NaN row: the lowest id"
+    assert not torch.isnan(full[0, host["greedy"][0]]), "a NaN chip does not win the row's greedy"

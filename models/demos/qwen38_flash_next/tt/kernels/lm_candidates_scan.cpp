@@ -4,7 +4,8 @@
 // Sampling candidates from the LM head's logits, stage 1 of 2 (TEN-115 2A, tt/lm_head_topk.py LMCandidatesOp; its
 // emulate_scan is this loop in torch). Each core (BRISC) scans a contiguous range of the logits' column tiles (fp32
 // TILE [1, 1, users, part], users <= 16: rows 0 .. users - 1 of a tile are the first users * 64 bytes of faces 0 and 1)
-// and keeps, per user, its K best columns by the exact fp32 order key (ties: the lower column, which comes first).
+// and keeps, per user, its K best columns by the exact fp32 order key (lm_candidates_key.hpp: NaN after every other
+// value; ties: the lower column, which comes first).
 // It writes its list, per user K (column, fp32 bits) pairs, best first (empty entries: column NO_ID), as page
 // `list_index` of the lists buffer; lm_candidates_merge.cpp merges the lists.
 //
@@ -15,21 +16,17 @@
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
+#include "lm_candidates_key.hpp"
+
+using lm_candidates::EMPTY_KEY;
+using lm_candidates::NO_ID;
+using lm_candidates::order_key;
 
 namespace {
 constexpr uint32_t TILE = 32, FACE = 16;
 constexpr uint32_t TILE_BYTES = TILE * TILE * 4;  // fp32
 constexpr uint32_t FACE_BYTES = FACE * FACE * 4;
 constexpr uint32_t ROW_BYTES = FACE * 4;  // one face row
-constexpr uint32_t NO_ID = 0x80000000u;
-
-// fp32 bits -> an unsigned key with the values' order (-0 == +0)
-FORCE_INLINE uint32_t order_key(uint32_t b) {
-    if (b == 0x80000000u) {
-        b = 0;
-    }
-    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
-}
 }  // namespace
 
 void kernel_main() {
@@ -60,7 +57,7 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* keys = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr + batch_bytes);
     volatile tt_l1_ptr uint32_t* list = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(list_addr);
     for (uint32_t i = 0; i < users * K; ++i) {
-        keys[i] = 0;  // below every value's key
+        keys[i] = EMPTY_KEY;  // below every value's key
     }
     for (uint32_t u = 0; u < users; ++u) {
         for (uint32_t j = 0; j < K; ++j) {

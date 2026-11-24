@@ -372,7 +372,8 @@ class RunConfig:
     # shape) for _candidates_host; the selection is exact in fp32 rather than bf16. On: Galaxy 2026-11-18, exact against
     # torch's stable top-64 on 32 chips and in a trace replay; per call 24.6 -> 2.6 ms traced (26.6 -> 4.3 ms eager +
     # read), 4-layer traced sampled step (T 1.0, top_k 20, top_p 0.95) 44.53 -> 21.84 ms vs 14.68 ms greedy
-    # (tests/test_galaxy_lm_candidates.py).
+    # (tests/test_galaxy_lm_candidates.py). Through the 48 layers in the serving form (traced decode, mixed greedy /
+    # sampled users, 1 / 8 / 32 active slots, prefix-cache resume): test_fused_candidates_serving_48_layers.
     fused_candidates: bool = True
 
     @classmethod

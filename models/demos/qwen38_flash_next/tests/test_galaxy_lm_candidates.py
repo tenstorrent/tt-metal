@@ -18,13 +18,22 @@ test_sampled_step_cost: the bounded 4-layer stack, 32 users, traced decode: ms p
   decode with the checkpoint's generation_config (T 1.0, top_k 20, top_p 0.95: what serving runs, the AIPerf driver
   sends no sampling parameters) on today's chain, and on the program (the model's _candidates_device swapped in the
   test only). Same step outputs -> same merged candidates.
-test_wired_fused_candidates_match_the_old_chain: the switch wired into the model, on vs off on the same replays.
+test_candidate_program_ranks_nan_last: logits with planted NaNs (both signs, several payloads, in every scan core's
+  range, a mostly-NaN user, a user all NaN on some chips only): every NaN after every other logit, ties by the lower
+  index (tt/lm_head_topk.py order_key; the host test test_lm_head_topk.py checks the same rule on the emulation).
+test_wired_fused_candidates_match_the_old_chain: the switch wired into the model, on vs off on the same replays,
+  compared per user (compare_modes).
+test_fused_candidates_serving_48_layers (opt-in, QWEN38_REAL_WEIGHTS=1): the switch on vs off through the checkpoint's
+  48 layers in the serving form: traced decode, mixed greedy and sampled users, 1, 8 and 32 active slots, and users
+  resumed from prefix-cache snapshots (compare_modes).
 Hardware only. The first four ran on the Galaxy 2026-11-18.
 """
 
+import json
 import os
 import statistics
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -33,13 +42,16 @@ import torch
 import ttnn
 from models.demos.qwen38_flash_next.sim import ON_SIMULATOR
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
+from models.demos.qwen38_flash_next.tests.fused_candidates_compare import ModeComparison, compare_modes, step_requests
 from models.demos.qwen38_flash_next.tests.galaxy import parametrize_galaxy
+from models.demos.qwen38_flash_next.tests.test_lm_head_topk import nan_last_order, with_nans
 from models.demos.qwen38_flash_next.tt.lm_head_topk import LMCandidatesOp
-from models.demos.qwen38_flash_next.tt.model import Qwen38FlashNextModel
+from models.demos.qwen38_flash_next.tt.model import SLOT_PREFILL_CHUNK_TOKENS, Qwen38FlashNextModel
 from models.demos.qwen38_flash_next.tt.model_config import Qwen38FlashNextModelArgs
 from models.demos.qwen38_flash_next.tt.sampling import (
     CANDIDATES_PER_CHIP,
     MAX_CANDIDATE_TOP_K,
+    PATH_CANDIDATES,
     SlotRequest,
     TokenSampler,
     UserParams,
@@ -182,6 +194,55 @@ def test_candidate_program_replays_in_a_trace(mesh_device):
     finally:
         ttnn.release_trace(mesh_device, trace_id)
         ttnn.deallocate(logits)
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(1800)
+@pytest.mark.skipif(ON_SIMULATOR, reason="hardware only")
+def test_candidate_program_ranks_nan_last(mesh_device):
+    """Planted NaNs per chip (test_lm_head_topk.with_nans: positive NaNs in every scan core's range and at index 0,
+    negative NaNs next to -inf, a mostly-NaN user, user 3 all NaN on the even columns' chips and valid on the odd ones):
+    each chip's ids are the NaN-last order's (an independent sort), the values the logits' own bits, the greedy pair the
+    first candidate; merged over each mesh row as the sampler does, no NaN comes before a valid logit of another chip.
+    The reference is the logits as the device holds them (read back), so a NaN payload changed by the host transfer
+    does not count against the programs."""
+    rows, cols = mesh_device.shape
+    part = VOCAB // cols
+    x = torch.empty(rows, cols, USERS, part)
+    for r in range(rows):
+        for c in range(cols):
+            x[r, c] = with_nans(part, 100 + r * cols + c)
+            if c % 2:
+                x[r, c, 3] = torch.randn(part, generator=torch.Generator().manual_seed(r * cols + c))
+    logits = _to_device(mesh_device, x)
+    held = torch.stack([t.reshape(USERS, part) for t in _chips(logits)]).reshape(rows, cols, USERS, part)
+    op = LMCandidatesOp(mesh_device, USERS, part, K)
+    outs = op(logits)
+    idx, val, gidx, gval = (_chips(t) for t in outs)
+    k = MAX_CANDIDATE_TOP_K
+    for d in range(rows * cols):
+        r, c = divmod(d, cols)
+        got = idx[d].reshape(USERS, K).to(torch.int64) & 0xFFFFFFFF
+        bits = val[d].reshape(USERS, K).float().view(torch.int32)
+        for u in range(USERS):
+            want = nan_last_order(held[r, c, u])[:K]
+            assert torch.equal(got[u], want), f"chip {d} user {u}: candidate ids"
+            assert torch.equal(bits[u], held[r, c, u, want].view(torch.int32)), f"chip {d} user {u}: values"
+        assert torch.equal(gidx[d].reshape(USERS).to(torch.int64), got[:, 0]), f"chip {d}: greedy index"
+        assert torch.equal(gval[d].reshape(USERS).float().view(torch.int32), bits[:, 0]), f"chip {d}: greedy value"
+    for r in range(rows):
+        full = held[r].permute(1, 0, 2).reshape(USERS, -1)  # [users, vocab]: chip c's part at ids c * part ..
+        for u in range(USERS):
+            ids = torch.cat(
+                [(idx[r * cols + c].reshape(USERS, K)[u].long() & 0xFFFFFFFF) + c * part for c in range(cols)]
+            )
+            vals = torch.cat([val[r * cols + c].reshape(USERS, K)[u].float() for c in range(cols)])
+            m_ids, _ = merge_candidates(ids, vals)
+            assert torch.equal(m_ids[:k], nan_last_order(full[u])[:k]), f"row {r} user {u}: merged top-{k}"
+    print(f"NaN logits: {rows * cols} chips x {USERS} users, NaN last on every chip and in every row merge")
+    for t in (*outs, logits):
+        ttnn.deallocate(t)
 
 
 def _eager_ms(mesh, fn, reps=REPS):
@@ -357,73 +418,171 @@ def test_sampled_step_cost(mesh_device, monkeypatch, variant):
 WIRED_STEPS = 24
 
 
+def _warm_both_modes(model, tokens, active):
+    """An eager step that reads the candidates in both modes, so both compile before any trace is captured -> the
+    step's greedy tokens [rows, cols]."""
+    outputs = model.decode_slots_outputs(tokens, active)
+    try:
+        for on in (False, True):
+            model.fused_candidates = on
+            outputs.candidates()
+        return outputs.greedy()
+    finally:
+        model.fused_candidates = True
+        outputs.close()
+
+
 @torch.no_grad()
 @parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
 @pytest.mark.timeout(3600)
 @pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
 def test_wired_fused_candidates_match_the_old_chain(mesh_device):
     """The switch wired into the model (Qwen38FlashNextModel.fused_candidates, QWEN38_FUSED_CANDIDATES): the 4-layer
-    stack, 32 users, traced decode sampled with the serving parameters; every step's candidates are read on the same
-    replay outputs with the switch off (the old chain) and on (the programs), each drawn by its own sampler with the
-    same seed. Both paths were warmed before the capture, so neither compiles after it (sampling_candidates checks).
-    Covered users (candidates_cover of the old chain): the merged top-32 ids and values are identical; the tokens are
-    identical whenever both samplers took the same paths (a bf16 tie that sends one user to the full logits in one
-    path only changes that user's draw)."""
+    stack, 32 users, traced decode sampled with the serving parameters (each request seeded per step); every step's
+    candidates are read on the same replay outputs with the switch off (the old chain) and on (the programs) and
+    compared per user (compare_modes). Both paths were warmed before the capture, so neither compiles after it
+    (sampling_candidates checks)."""
     model = _stack(mesh_device)
     rows, cols = model.rows, model.cols
     tokens, active = _prefill(model)
-    # an eager step reads the candidates in both modes: both compile before any trace
-    outputs = model.decode_slots_outputs(tokens, active)
-    for on in (False, True):
-        model.fused_candidates = on
-        outputs.candidates()
-    outputs.close()
-    requests = {(r, c): SlotRequest(slot=r * cols + c, params=SERVING_PARAMS) for r in range(rows) for c in range(cols)}
-    samplers = {on: TokenSampler(model.vocab, seed=7) for on in (False, True)}
+    tokens = _warm_both_modes(model, tokens, active)
+    params = {(r, c): (r * cols + c, SERVING_PARAMS) for r in range(rows) for c in range(cols)}
+    stats = ModeComparison()
     traced = SlotDecodeTrace(model)
-    k = MAX_CANDIDATE_TOP_K
-    same_top = covered = same_tokens = differing_steps = 0
     try:
         for step in range(WIRED_STEPS):
             outputs = traced.decode_outputs(tokens, active)
-            cands, picked, paths = {}, {}, {}
-            for on in (False, True):
-                model.fused_candidates = on
-                before = dict(samplers[on].path_counts)
-                cands[on] = outputs.candidates()
-                picked[on], _ = sample_step(outputs, requests, samplers[on])
-                paths[on] = {p: n - before.get(p, 0) for p, n in samplers[on].path_counts.items()}
-            for r in range(rows):
-                for c in range(cols):
-                    o_ids, o_vals = merge_candidates(
-                        cands[False][0][r, c].reshape(-1), cands[False][1][r, c].reshape(-1)
-                    )
-                    n_ids, n_vals = merge_candidates(cands[True][0][r, c].reshape(-1), cands[True][1][r, c].reshape(-1))
-                    if not candidates_cover(cands[False][1][r, c], o_vals[k - 1]):
-                        continue
-                    covered += 1
-                    same = torch.equal(o_ids[:k], n_ids[:k]) and torch.equal(o_vals[:k], n_vals[:k])
-                    same_top += same
-                    assert same, f"step {step} user ({r}, {c}): merged top-{k} differs between the paths"
-            equal = sum(picked[False][key] == picked[True][key] for key in requests)
-            same_tokens += equal
-            if paths[False] == paths[True]:
-                assert equal == len(
-                    requests
-                ), f"step {step}: same paths {paths[True]}, {len(requests) - equal} tokens differ"
-            else:
-                differing_steps += 1
-                print(
-                    f"step {step}: paths off {paths[False]} vs on {paths[True]}, {len(requests) - equal} tokens differ"
-                )
-            tokens = torch.tensor([[picked[True][(r, c)] for c in range(cols)] for r in range(rows)])
+            picked = compare_modes(model, outputs, step_requests(params, step, rows * cols), f"step {step}", stats)
+            tokens = torch.tensor([[picked[(r, c)] for c in range(cols)] for r in range(rows)])
+    finally:
+        traced.release()
+    stats.report("wired")
+
+
+# The 48-layer serving check (test_fused_candidates_serving_48_layers).
+SERVING_TEXT = Path(__file__).resolve().parents[2] / "blackhole/qwen36/demo/sample_prompts/input_data_long_4k.json"
+# Room for the prompts and every decode step, below the 2048-token QSA budget (dense attention throughout).
+SERVING_MAX_SEQ_LEN = 2 * SLOT_PREFILL_CHUNK_TOKENS
+SERVING_SNAPSHOTS = 2  # prefix-cache snapshots per chip
+SNAPSHOT_AT = SLOT_PREFILL_CHUNK_TOKENS  # a snapshot position: a multiple of the model's prefill_chunk
+# Prompt lengths by slot % 4: one past the snapshot position, two shorter ones and one below a prefill pass.
+PROMPT_LENS = (SNAPSHOT_AT + 76, 640, 257, 130)
+RESUME_SLOTS = (0, 12, 20)  # long-prompt slots (slot % 4 == 0) whose users are replaced by resumed ones
+RESUME_TAIL = 160  # new tokens after the shared prefix of a resumed prompt
+SERVING_STEPS = 8  # decode steps per phase
+
+
+def _active_sets(rows, cols):
+    """The active-slot counts checked: one slot; one per mesh row, a different column on each; every slot."""
+    return {
+        "1 active": [rows * cols // 2 + 1],
+        f"{rows} active": [r * cols + r % cols for r in range(rows)],
+        f"{rows * cols} active": list(range(rows * cols)),
+    }
+
+
+def _serving_params(slot):
+    """Mixed users: even slots greedy, odd slots sampled with the checkpoint's generation_config."""
+    return UserParams() if slot % 2 == 0 else SERVING_PARAMS
+
+
+def _text_ids(tokenizer):
+    return tokenizer(json.loads(SERVING_TEXT.read_text())[0]["prompt"], return_tensors="pt").input_ids[0]
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(4 * 3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="the 48-layer model: hardware only")
+@pytest.mark.skipif(os.environ.get("QWEN38_REAL_WEIGHTS") != "1", reason="opt-in: QWEN38_REAL_WEIGHTS=1 (~360 GB)")
+def test_fused_candidates_serving_48_layers(mesh_device):
+    """The fused candidates (QWEN38_FUSED_CANDIDATES, on by default) against the old chain through the checkpoint's
+    layers (QWEN38_N_LAYERS, default all 48) in the serving form: one user per chip, prefix caching on, every prefill
+    variant warmed before the decode traces (warm_up_prefill; a program compiled after the capture fails), traced
+    decode. Users of mixed prompt lengths, even slots greedy and odd slots sampled (T 1.0, top_k 20, top_p 0.95, seeded
+    per step). Phases of SERVING_STEPS traced steps:
+    1. 1, 8 and 32 active slots (the others keep their position);
+    2. three users replaced by new ones whose prompts share the old prompts' first SNAPSHOT_AT tokens: they resume from
+       the prefix-cache snapshots (plan_prefix_resume), then all 32 users decode.
+    Every step is read in both modes on the same replay and compared per user (compare_modes): candidate sets, paths,
+    tokens, fallbacks against the full fp32 logits. The tokens fed back are the "on" run's."""
+    from transformers import AutoTokenizer
+
+    n_layers = int(os.environ["QWEN38_N_LAYERS"]) if os.environ.get("QWEN38_N_LAYERS") else None
+    args = Qwen38FlashNextModelArgs(mesh_device, max_batch_size=1, max_seq_len=SERVING_MAX_SEQ_LEN)
+    model = Qwen38FlashNextModel(
+        mesh_device,
+        args,
+        args.checkpoint(),
+        n_layers=n_layers,
+        cache_dir=args.weight_cache_path(),
+        slot_users=True,
+        prefix_snapshots=SERVING_SNAPSHOTS,
+    )
+    assert model.fused_candidates, "QWEN38_FUSED_CANDIDATES is off: the default is on"
+    chunk = model.prefill_chunk
+    assert SNAPSHOT_AT % chunk == 0, f"snapshot position {SNAPSHOT_AT} is not a multiple of prefill_chunk {chunk}"
+    rows, cols = model.rows, model.cols
+    n_slots = rows * cols
+    model.warm_up_prefill()  # every prefill variant and the snapshot programs, before any user and any capture
+
+    ids = _text_ids(AutoTokenizer.from_pretrained(os.environ["HF_MODEL"]))
+    longest = max(PROMPT_LENS) + RESUME_TAIL
+    stride = (ids.numel() - longest) // (n_slots - 1)
+    assert stride > 0, f"sample text has {ids.numel()} tokens, too short for {n_slots} prompts of up to {longest}"
+    prompts = {s: ids[s * stride : s * stride + PROMPT_LENS[s % len(PROMPT_LENS)]] for s in range(n_slots)}
+    assert all(prompts[s].numel() > SNAPSHOT_AT for s in RESUME_SLOTS), "a resumed slot's prompt has no snapshot"
+    out = model.prefill_slots(prompts, save_at={s: [SNAPSHOT_AT] for s in RESUME_SLOTS})
+    next_token = {s: int(out[s].argmax()) for s in range(n_slots)}
+
+    def grid(slots):
+        tokens = torch.zeros(rows, cols, dtype=torch.long)
+        active = torch.zeros(rows, cols, dtype=torch.bool)
+        for s in slots:
+            tokens[divmod(s, cols)] = next_token[s]
+            active[divmod(s, cols)] = True
+        return tokens, active
+
+    everyone = list(range(n_slots))
+    greedy = _warm_both_modes(model, *grid(everyone))
+    next_token = {s: int(greedy[divmod(s, cols)]) for s in everyone}
+
+    traced = SlotDecodeTrace(model)
+    stats = ModeComparison()
+    step = 0
+
+    def decode_phase(slots, what):
+        nonlocal step
+        params = {divmod(s, cols): (s, _serving_params(s)) for s in slots}
+        for _ in range(SERVING_STEPS):
+            outputs = traced.decode_outputs(*grid(slots))
+            picked = compare_modes(model, outputs, step_requests(params, step, n_slots), f"{what} step {step}", stats)
+            for s in slots:
+                next_token[s] = picked[divmod(s, cols)]
+            step += 1
+
+    try:
+        # 1. Active-slot counts.
+        for what, slots in _active_sets(rows, cols).items():
+            decode_phase(slots, what)
+        # 2. Prefix-cache resume: new users with the old prompts' first SNAPSHOT_AT tokens.
+        resumed, saves = {}, {}
+        for i, s in enumerate(RESUME_SLOTS):
+            model.slots.free(s)
+            tail = ids[(i + 1) * RESUME_TAIL : (i + 2) * RESUME_TAIL]
+            resumed[s] = torch.cat([prompts[s][:SNAPSHOT_AT], tail])
+            plan = model.plan_prefix_resume(s, resumed[s], cached=SNAPSHOT_AT)
+            assert plan.resume == SNAPSHOT_AT, f"slot {s}: resumes at {plan.resume}, not {SNAPSHOT_AT}"
+            saves[s] = plan.saves
+        out = model.prefill_slots(resumed, start=SNAPSHOT_AT, save_at=saves)
+        for s in RESUME_SLOTS:
+            next_token[s] = int(out[s].argmax())
+        decode_phase(everyone, "after the resumes")
     finally:
         traced.release()
         model.fused_candidates = True
-    print(
-        f"wired: {same_top} of {covered} covered user-steps with the same top-{k}; tokens equal "
-        f"{same_tokens} of {WIRED_STEPS * rows * cols}; steps with different sampler paths {differing_steps}"
-    )
+    stats.report("48-layer serving")
+    assert stats.paths[True][PATH_CANDIDATES] > 0, "no sampled user took the candidates path: nothing compared"
 
 
 def _stack(mesh_device):
