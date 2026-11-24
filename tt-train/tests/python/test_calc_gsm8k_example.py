@@ -100,3 +100,17 @@ def test_rewards(tokenizer, turns, results, gold, correct, tool_use):
     assert "<tool_call>" in text or not results
     assert calc.correctness_reward([text], answer=[gold]) == [correct]
     assert calc.tool_use_reward([text]) == [tool_use]
+
+
+def test_tool_call_stats(tokenizer):
+    rollouts = [
+        _decoded_rollout(tokenizer, [_call("7*8"), _call("7*"), FINAL], ["56", "Error: could not evaluate"]),
+        _decoded_rollout(tokenizer, [_call("7*8"), _call("56+16")], ["56"]),
+        _decoded_rollout(tokenizer, [FINAL], []),
+    ]
+    assert calc.tool_call_stats(rollouts) == {
+        "tool_calls_per_rollout": 1.0,
+        "failed_tool_calls_per_rollout": 1 / 3,
+        "rollouts_with_tool_call": 2 / 3,
+        "rollouts_with_answer": 2 / 3,
+    }
