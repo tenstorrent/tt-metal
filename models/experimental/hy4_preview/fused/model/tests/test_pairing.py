@@ -28,6 +28,43 @@ def test_default(monkeypatch):
     assert RA.rope_pairing("interleaved") == "interleaved"
 
 
+def test_golden_of_the_other_pairing_is_refused(monkeypatch, tmp_path, expect_error):
+    """Every reader of a golden file (hf_harness.load_golden) refuses one recorded under the other pairing."""
+    from models.experimental.hy4_preview.reference import hf_harness
+
+    files = {}
+    for pairing in RA.ROPE_PAIRINGS:
+        files[pairing] = tmp_path / f"{pairing}.pt"
+        torch.save({"meta": {"rope_pairing": pairing}, "input_ids": torch.arange(4)}, files[pairing])
+    old = tmp_path / "old.pt"  # a file from before the field existed: HF as it is, half-split
+    torch.save({"meta": {}, "input_ids": torch.arange(4)}, old)
+    for pairing, other in (RA.ROPE_PAIRINGS, RA.ROPE_PAIRINGS[::-1]):
+        monkeypatch.setenv(RA.ROPE_PAIRING_ENV, pairing)
+        assert hf_harness.load_golden(files[pairing])["meta"]["rope_pairing"] == pairing
+        with expect_error(AssertionError, "was recorded with RoPE pairing"):
+            hf_harness.load_golden(files[other])
+    monkeypatch.delenv(RA.ROPE_PAIRING_ENV, raising=False)
+    with expect_error(AssertionError, "was recorded with RoPE pairing"):
+        hf_harness.load_golden(old)
+
+
+def test_prefill_bridge_refuses_the_other_pairing(monkeypatch, expect_error):
+    """The prefill stack writes its rows in one pairing: a decode side of the other next to it is refused before
+    anything is built (tt/prefill_bridge.py PrefillBridge.build). (This tree's stack is a local copy from before its
+    switch to interleaved rows; the merged one names its pairing in hy4_checkpoint.HY4_ROPE_PAIRING.)"""
+    from models.demos.deepseek_v3_d_p.tt.runners import hy4_checkpoint
+    from models.experimental.hy4_preview.tt import prefill_bridge as PB
+
+    class Mesh:
+        shape = PB.MESH
+
+    stack = getattr(hy4_checkpoint, "HY4_ROPE_PAIRING", "half_split")
+    other = next(p for p in RA.ROPE_PAIRINGS if p != stack)
+    monkeypatch.setenv(RA.ROPE_PAIRING_ENV, other)
+    with expect_error(AssertionError, f"the prefill stack writes {stack} rows"):
+        PB.PrefillBridge(Mesh()).build()
+
+
 @pytest.mark.parametrize("pairing", RA.ROPE_PAIRINGS)
 def test_pairing(pairing, monkeypatch):
     monkeypatch.setenv(RA.ROPE_PAIRING_ENV, pairing)
