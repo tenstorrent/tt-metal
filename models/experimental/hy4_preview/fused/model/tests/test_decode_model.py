@@ -599,7 +599,9 @@ def test_open():
     N, steps, ids = g["meta"]["prompt_len"], g["meta"]["steps"], [int(v) for v in g["input_ids"]]
     label = label_of("decode model, open() / close()")
     t0 = time.perf_counter()
-    model = DecodeModel.open(layers=LAYERS, keep_logits=True, max_positions=16_384, check_every=CHECK_EVERY)
+    model = DecodeModel.open(
+        layers=LAYERS, keep_logits=True, max_positions=16_384, check_every=CHECK_EVERY, mlp_split=SPLIT
+    )
     try:
         assert model.supports_logits and model.traced and model.max_positions == 16_384 and model.rows == 8
         t1 = time.perf_counter()
