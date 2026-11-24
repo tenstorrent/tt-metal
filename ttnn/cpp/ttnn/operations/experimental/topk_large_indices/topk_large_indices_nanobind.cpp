@@ -19,7 +19,7 @@ void bind_topk_large_indices(nb::module_& mod) {
         This op is Blackhole-only.
 
         Returns a ROW_MAJOR UINT32 tensor containing sorted descending top-k indices.
-        The output shape matches the input shape except that the last dimension is k.
+        The output shape matches the input shape except that the last dimension is k * expand_ratio.
 
         This op is intended for large row-major rows. Internally it snaps k to the
         nearest supported LLK size and streams each input row in LLK-sized windows.
@@ -51,12 +51,14 @@ void bind_topk_large_indices(nb::module_& mod) {
             input_tensor: device tensor with ROW_MAJOR layout and BFLOAT16 dtype.
             k: required number of indices to return.
             valid_length: optional number of leading columns to search (default: full width).
+            expand_ratio: optional token expansion (1 or 4; default 1).
         )doc",
         &ttnn::experimental::topk_large_indices,
         nb::arg("input_tensor"),
         nb::kw_only(),
         nb::arg("k"),
-        nb::arg("valid_length") = std::nullopt);
+        nb::arg("valid_length") = std::nullopt,
+        nb::arg("expand_ratio") = 1);
 }
 
 }  // namespace ttnn::operations::experimental::topk_large_indices::detail

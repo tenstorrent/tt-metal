@@ -16,7 +16,6 @@ QSA decode keeps no raw token keys: the pooled key of the block in progress is a
 keys so far, fp32) and written to the block cache when the block completes. A prefill leaves the sum of the prompt's
 trailing partial block.
 """
-
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -618,26 +617,15 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
         SENTINEL for their missing blocks, and those stay SENTINEL in all ratio slots (a valid block id is below
         2^31, so its top bit marks the sentinels)."""
         c = self.cfg
-        shift = c.compress_ratio.bit_length() - 1
         bf = ttnn.typecast(scores, ttnn.bfloat16)
         rm = ttnn.to_layout(bf, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(bf)
-        blocks = ttnn.experimental.topk_large_indices(rm, k=c.block_topk)
+        out = ttnn.experimental.topk_large_indices(
+            rm,
+            k=c.block_topk,
+            expand_ratio=c.compress_ratio,
+        )
         ttnn.deallocate(rm)
-        blocks_t = ttnn.to_layout(blocks, ttnn.TILE_LAYOUT)
-        ttnn.deallocate(blocks)
-        hi = ttnn.bitwise_right_shift(blocks_t, 31)
-        fill = ttnn.bitwise_or(hi, ttnn.bitwise_left_shift(hi, 1))  # ratio - 1 (= 3) on sentinel blocks
-        ttnn.deallocate(hi)
-        first = ttnn.bitwise_or(ttnn.bitwise_left_shift(blocks_t, shift), fill)
-        ttnn.deallocate(blocks_t)
-        ttnn.deallocate(fill)
-        parts = [first] + [ttnn.bitwise_or(first, o) for o in range(1, c.compress_ratio)]
-        tokens = ttnn.concat(parts, dim=-1)
-        for part in parts:
-            ttnn.deallocate(part)
-        out = ttnn.to_layout(tokens, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        ttnn.deallocate(tokens)
         return out
 
 
@@ -706,8 +694,7 @@ def load_attention_weights_full(mesh, sd, args, cache_dir=None):
     }
 
 
-# Task 50's op-count items 1 and 2 (q / k norm weight inside rms_norm, sigmoid in the gate multiply); the full-head
-# RoPE (item 3) is not ported to this layout: it keeps the partial RoPE and its own unpermuted q / k weights.
+# Task 50's op-count items 1 and 2; keep partial RoPE for slot attention.
 SLOT_ATTENTION_OPTS = AttentionOpts(full_head_rope=False)
 
 
@@ -819,8 +806,13 @@ class Qwen38SlotAttention(AttentionOpsMixin, TPAttention):
         return out
 
     def _gather_row(self, y):
-        """Each chip's [1, 1, N, dim] -> the row's [1, 1, cols * N, dim] in user order, on every chip of the row."""
-        return ttnn.all_gather(y, dim=2, cluster_axis=self.model_args.tp_axis, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        """Gather per-chip user outputs into the replicated row residual."""
+        return ttnn.all_gather(
+            y,
+            dim=2,
+            cluster_axis=self.model_args.tp_axis,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
 
     def forward_prefill_slots(self, x_row, cos, sin, chunk: PrefillChunk):
         """A prefill chunk of the new users. x_row [1, 1, cols * N, dim], cos / sin [1, 1, N, rope_dim] at the
@@ -919,6 +911,17 @@ class Qwen38SlotAttention(AttentionOpsMixin, TPAttention):
             indices = self.indexer.decode(x, positions, active)
         else:
             indices = self.indexer.decode_static(x, qsa)
+        # Capture selected token indices for QSA parity validation when enabled.
+        if getattr(self, "_capture_qsa_indices", False):
+            raw = ttnn.to_torch(
+                indices,
+                mesh_composer=ttnn.ConcatMesh2dToTensor(
+                    self.mesh,
+                    mesh_shape=self.mesh.shape,
+                    dims=(0, 1),
+                ),
+            )
+            self._debug_qsa_indices = raw.reshape(*self.mesh.shape, *raw.shape[2:]).cpu().clone()
         qg, kp, vp = self._qkv(x)
         ttnn.deallocate(x)
         q, gate, k, v = self._make_heads_decode(qg, kp, vp, 1)  # q [1, 1, NH, HD], k / v [1, 1, NKV, HD]

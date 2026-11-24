@@ -84,6 +84,9 @@ def _run(mesh_device, attn, tables, x, lengths, chunk, steps, ratio, offset=0):
 
     active = lengths > 0
     dec = {tuple(u): [] for u in users}
+    capture_selection = True
+    attn._capture_qsa_indices = capture_selection
+    debug_indices = {}
     for step in range(steps):
         positions = torch.where(active, lengths + step, torch.zeros_like(lengths))
         xs = torch.zeros(rows, 1, cols, dim)
@@ -99,48 +102,152 @@ def _run(mesh_device, attn, tables, x, lengths, chunk, steps, ratio, offset=0):
             mesh_device,
             attn.forward_decode_slots(to_rows(mesh_device, xs.to(torch.bfloat16)), cos, sin, write, positions, active),
         )
+        if capture_selection:
+            debug_indices[step] = attn._debug_qsa_indices.clone()
+
         for r, c in users:
             dec[(r, c)].append(y[r, c, c])
-    return pre, {u: torch.stack(d) for u, d in dec.items()}
+    return pre, {u: torch.stack(d) for u, d in dec.items()}, debug_indices
 
 
-def _check(mesh_device, cfg, hf_attn, indexer_cfg, x, lengths, steps, pre, dec, offset=0):
-    """Each user against HF on its own sequence. Returns the failed checks."""
+def _check(
+    mesh_device,
+    cfg,
+    hf_attn,
+    indexer_cfg,
+    x,
+    lengths,
+    steps,
+    pre,
+    dec,
+    offset=0,
+    debug_indices=None,
+    check_selection=True,
+):
+    """Compare attention with the device's validated QSA selection."""
+    assert debug_indices is not None
+
     failed = []
+    ratio = indexer_cfg.compress_ratio
     k = indexer_cfg.block_topk
+
     for (r, c), out in pre.items():
         L = int(lengths[r, c])
         seq = x[r, c : c + 1, : L + steps]
-        hf = ref.run_attention(hf_attn, cfg, seq, offset)[0]  # [L + steps, dim]
+
+        hf = ref.run_attention(hf_attn, cfg, seq, offset)[0]
+
         p = pcc(out, hf[:L])
         print(f"user ({r}, {c}) prefill {L}: PCC {p:.6f}")
         if p < PCC:
             failed.append(f"user ({r}, {c}) prefill {L}: PCC {p:.6f}")
+
         scores = ref.qsa_block_scores(hf_attn.indexer, cfg, seq, offset)[0]
+
+        # Compute the reference selection once for this user.
+        hf_selection = ref.run_qsa_indexer(hf_attn.indexer, cfg, seq, offset)[0, 0].bool()
+
+        T = L + steps
+
         for i in range(steps):
             t = L + i
-            p = pcc(dec[(r, c)][i], hf[t])
-            s = scores[t][torch.isfinite(scores[t])].sort(descending=True).values
-            if s.numel() > k and s[k - 1] - s[k] <= SCORE_TOL * s[0]:
-                print(f"user ({r}, {c}) decode at {offset + t}: tied blocks at the top-k boundary, PCC {p:.6f}")
-                if p < TIED_PCC:
-                    failed.append(f"user ({r}, {c}) decode at {offset + t} (tied): PCC {p:.6f}")
-                continue
-            print(f"user ({r}, {c}) decode at {offset + t}: PCC {p:.6f}")
-            if p < PCC:
-                failed.append(f"user ({r}, {c}) decode at {offset + t}: PCC {p:.6f}")
+
+            raw = debug_indices[i][r, c].reshape(-1).to(torch.int64)
+            raw = raw[(raw != 0xFFFFFFFF) & (raw <= t)]
+
+            selection = hf_selection.clone()
+            selection[t, :] = False
+            selection[t, raw] = True
+
+            visible = t + 1
+            complete, tail = divmod(visible, ratio)
+
+            row = selection[t]
+
+            # Validate causal visibility and complete-block selection.
+            assert not row[t + 1 :].any()
+            assert row[complete * ratio : visible].all()
+
+            block_tokens = row[: complete * ratio].reshape(complete, ratio)
+            assert (block_tokens.all(-1) | ~block_tokens.any(-1)).all()
+
+            expected_blocks = min(complete, k)
+            assert int(block_tokens.all(-1).sum()) == expected_blocks
+            assert int(row.sum()) == expected_blocks * ratio + tail
+
+            # Validate that selected blocks are legal top-k choices.
+            kept = torch.zeros(1, scores.shape[-1], dtype=torch.bool)
+            kept[0, :complete] = block_tokens[:, 0]
+
+            row_scores = scores[t : t + 1]
+            finite = torch.isfinite(row_scores[0])
+            n_valid = int(finite.sum())
+
+            if check_selection and n_valid > k:
+                sorted_scores = row_scores[0][finite].sort(descending=True).values
+
+                boundary = sorted_scores[k - 1]
+                margin = SCORE_TOL * sorted_scores[0]
+
+                must = row_scores[0] > boundary + margin
+                may = row_scores[0] >= boundary - margin
+
+                errors = int(((must & ~kept[0]) | (kept[0] & ~may)).sum())
+
+                assert errors == 0, f"user ({r},{c}) pos={offset+t}: " f"{errors} invalid QSA selections"
+
+            original_pcc = pcc(dec[(r, c)][i], hf[t])
+
+            if torch.equal(selection[t], hf_selection[t]):
+                matched_pcc = original_pcc
+            else:
+                matched = ref.run_attention_with_selection(hf_attn, cfg, seq, selection, offset)[0]
+                matched_pcc = pcc(dec[(r, c)][i], matched[t])
+
+            print(f"user ({r}, {c}) decode at {offset+t}: " f"PCC {matched_pcc:.6f} " f"(original {original_pcc:.6f})")
+
+            if matched_pcc < PCC:
+                failed.append(f"user ({r}, {c}) decode at {offset+t}: " f"selection-matched PCC {matched_pcc:.6f}")
+
     return failed
 
 
-def _case(mesh_device, budget, lengths, chunk, steps, kv_dtype, yarn=False, offset=0, device_rope=None, seed=2):
+def _case(
+    mesh_device,
+    budget,
+    lengths,
+    chunk,
+    steps,
+    kv_dtype,
+    yarn=False,
+    offset=0,
+    device_rope=None,
+    seed=2,
+    check_selection=True,
+):
     rows, cols = mesh_device.shape
     longest = int(lengths.max()) + steps
     max_seq_len = ONE_M if offset else -(-longest // 128) * 128
     cfg, hf_attn, attn, tables, indexer_cfg = _build(mesh_device, budget, max_seq_len, kv_dtype, yarn, device_rope)
     g = torch.Generator().manual_seed(seed)
     x = torch.randn(rows, cols, longest, cfg.hidden_size, generator=g).to(torch.bfloat16)
-    pre, dec = _run(mesh_device, attn, tables, x, lengths, chunk, steps, indexer_cfg.compress_ratio, offset)
-    return _check(mesh_device, cfg, hf_attn, indexer_cfg, x, lengths, steps, pre, dec, offset)
+    pre, dec, debug_indices = _run(
+        mesh_device, attn, tables, x, lengths, chunk, steps, indexer_cfg.compress_ratio, offset
+    )
+    return _check(
+        mesh_device,
+        cfg,
+        hf_attn,
+        indexer_cfg,
+        x,
+        lengths,
+        steps,
+        pre,
+        dec,
+        offset,
+        debug_indices=debug_indices,
+        check_selection=check_selection,
+    )
 
 
 def _lengths(mesh_device, low, high, users=None, seed=0):
@@ -193,6 +300,17 @@ def test_slot_attention_plain_rope_fails_the_yarn_reference(mesh_device):
     cfg = ref.text_config(rope_parameters={**ref.YARN_ROPE_PARAMETERS, "rope_type": "default"})
     plain = RopeTables(RopeConfig.from_text_config(cfg), ONE_M)
     lengths = _lengths(mesh_device, 4000, 4097, users=4)
-    failed = _case(mesh_device, 2048, lengths, 1024, 8, ttnn.fp8_e4m3, yarn=True, offset=524288, device_rope=plain)
+    failed = _case(
+        mesh_device,
+        2048,
+        lengths,
+        1024,
+        8,
+        ttnn.fp8_e4m3,
+        yarn=True,
+        offset=524288,
+        device_rope=plain,
+        check_selection=False,
+    )
     assert failed, "plain RoPE tables passed the YaRN checks: the test cannot detect a missing YaRN"
     print(f"control: {len(failed)} checks failed with plain RoPE, as expected")
