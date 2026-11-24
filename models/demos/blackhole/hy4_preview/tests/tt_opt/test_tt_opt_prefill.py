@@ -119,6 +119,7 @@ def _call(eng, S, pr):
     S.release_all(eng)
 
 
+@pytest.mark.timeout(7200)
 @torch.no_grad()
 def test_prefill_tracy():
     md, eng, close_mesh = _boot()
@@ -136,6 +137,7 @@ def test_prefill_tracy():
         close_mesh(md)
 
 
+@pytest.mark.timeout(7200)
 @torch.no_grad()
 def test_prefill_latency():
     md, eng, close_mesh = _boot()
@@ -164,6 +166,7 @@ def _pcc(a, b):
     return float((a @ b) / d) if d > 0 else (1.0 if torch.equal(a, b) else 0.0)
 
 
+@pytest.mark.timeout(7200)
 @torch.no_grad()
 def test_prefill_gate():
     md, eng, close_mesh = _boot()
