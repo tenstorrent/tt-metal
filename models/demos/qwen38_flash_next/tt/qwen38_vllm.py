@@ -37,6 +37,7 @@ lane); a traced decode needs the trace region of slot_trace.TRACE_REGION_SIZE (o
 the plugin's default of 50 MB is too small).
 """
 
+import math
 import os
 from collections import defaultdict
 from dataclasses import dataclass
@@ -127,9 +128,15 @@ class RowSplitDecision:
     split: bool
     tokens: int
     resume: int  # where the slot prefill would resume (prefix-snapshot hit; 0: none)
-    t_resume: float
+    t_resume: float  # math.inf without a snapshot hit (resume 0)
     t_split: float
-    snapshot: int = 0  # a split of a conversation turn: splits up to here, snapshots, resumes the rest (0: whole split)
+    # The split conversation turn's snapshot position (split_snapshot_at), whichever path won:
+    # - split True, snapshot > 0: the split stopped here, saved a snapshot, and resumed the rest from it;
+    # - split False, snapshot > 0: a conversation turn (vLLM cached >= SPLIT_SNAPSHOT_CACHED_SHARE of it) whose resume
+    #   was estimated faster: where the split would have stopped. Informational only, no snapshot is saved;
+    # - 0: a whole split, or not a conversation turn.
+    # So snapshot > 0 does not mean a snapshot was saved: check split first.
+    snapshot: int = 0
 
     def __str__(self):
         path = "row split" if self.split else f"resume at {self.resume}"
@@ -138,7 +145,8 @@ class RowSplitDecision:
         hit = (
             f"snapshot at {self.resume}, {self.tokens - self.resume} tokens left" if self.resume else "no snapshot hit"
         )
-        return f"path {path} ({hit}; estimated resume {self.t_resume:.2f} s, row split {self.t_split:.2f} s)"
+        t_resume = f"{self.t_resume:.2f} s" if self.resume else "n/a"
+        return f"path {path} ({hit}; estimated resume {t_resume}, row split {self.t_split:.2f} s)"
 
 
 class Qwen38FlashNextForCausalLM:
@@ -161,7 +169,8 @@ class Qwen38FlashNextForCausalLM:
         # prefill_forward takes occupied_slots (the slots other live requests hold) and uses the row split when none is.
         "accepts_prefill_occupied_slots": True,
         # After each prefill_forward, row_split_prefilled says whether it took the row split, which overwrites every
-        # chip's KV (vllm-tt-plugin must forget the rows' cached prefixes then).
+        # chip's KV (vllm-tt-plugin must forget the rows' cached prefixes then). row_split_decision has the estimates;
+        # its snapshot != 0 does NOT mean a snapshot was saved (a conversation turn that resumed): check .split first.
         "exposes_row_split_decision": True,
     }
 
@@ -181,6 +190,9 @@ class Qwen38FlashNextForCausalLM:
         self.row_split = run_config.row_split
         self.path_costs = rc.PREFILL_PATH_COSTS
         self.row_split_decision = None  # RowSplitDecision of the last use_row_split
+        # The prefix-resume plan use_row_split estimated from ({chip slot: ResumePlan}), which the slot prefill then
+        # runs: the path is chosen and run from one lookup.
+        self._prefix_resume_plan = {}
         self.row_split_prefilled = False  # whether the last prefill_forward took the row split
         self.sampler = TokenSampler(model.vocab)
         self._decode_steps = 0  # sampled decode steps, for the path report every SAMPLING_REPORT_STEPS
@@ -254,16 +266,21 @@ class Qwen38FlashNextForCausalLM:
         lengths = [int(p.numel()) for p in prompts.values()]
         can = takes_row_split(self.model, lengths, others_live, self.row_split, self.split_min_tokens)
         self.row_split_decision = None
+        self._prefix_resume_plan = {}  # never a plan of an earlier call
         if not can:
             return False
         ((slot, tokens),) = prompts.items()
         n = lengths[0]
         resume = 0
         if getattr(self.model, "prefix_cache", None) is not None:
-            resume = self.model.plan_prefix_resume(slot, tokens, (cached or {}).get(slot, 0)).resume
+            plan = self.model.plan_prefix_resume(slot, tokens, (cached or {}).get(slot, 0))
+            resume = plan.resume
+            self._prefix_resume_plan = {slot: plan}  # the slot prefill resumes where this estimate assumed
         model = self.model
         costs = self.path_costs
-        t_resume = costs.t_resume(resume, n - resume, model.prefill_chunk)
+        # No snapshot hit: no resume to estimate (the resume table was measured from snapshots at 8K and deeper, not a
+        # prefill from 0), and the split is taken anyway.
+        t_resume = costs.t_resume(resume, n - resume, model.prefill_chunk) if resume else math.inf
         snapshot = self.split_snapshot_at(n, (cached or {}).get(slot, 0))
         if snapshot:
             t_split = costs.t_split(snapshot, model.rows * model.split_chunk)
@@ -343,7 +360,9 @@ class Qwen38FlashNextForCausalLM:
             # Prefill passes are shared by the call's users, so requests that resume at the same position go together.
             groups = defaultdict(dict)
             for i, cs in enumerate(chip_slots):
-                plan = model.plan_prefix_resume(cs, prompts[cs], cached[i])
+                # The plan the path was chosen by (a request alone); otherwise (several requests, no prefix cache)
+                # looked up here. The chip's KV and snapshots do not change in between.
+                plan = self._prefix_resume_plan.get(cs) or model.plan_prefix_resume(cs, prompts[cs], cached[i])
                 if plan.cached > plan.held:
                     logger.warning(
                         f"vLLM slot {slots[i]}: {plan.cached} cached tokens, the chip's KV holds {plan.held}; recomputing"

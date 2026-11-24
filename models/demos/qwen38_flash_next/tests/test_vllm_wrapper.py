@@ -3,6 +3,7 @@
 """Qwen38FlashNextForCausalLM (the vLLM wrapper) on the host, with a recording stand-in model."""
 
 import dataclasses
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -638,6 +639,25 @@ def test_a_snapshot_hit_takes_the_faster_path(cached, monkeypatch, left, split):
     assert ("path row split to" if split else f"path resume at {2 * STRIDE}") in line
 
 
+def test_the_slot_prefill_resumes_from_the_plan_the_path_was_chosen_by(cached, monkeypatch):
+    """A request alone whose resume wins: the plan use_row_split estimated from is the one the slot prefill runs (one
+    lookup), so the prefill resumes exactly where the estimate assumed."""
+    model = cached.model
+    lookups = []
+    plan_prefix_resume = model.plan_prefix_resume
+
+    def counting(slot, tokens, cached_tokens):
+        lookups.append(int(torch.as_tensor(tokens).numel()))
+        return plan_prefix_resume(slot, tokens, cached_tokens)
+
+    monkeypatch.setattr(model, "plan_prefix_resume", counting)
+    left = 7 * 384
+    _resume_or_split(cached, left)
+    decision = cached.row_split_decision
+    assert not decision.split and model.starts == [decision.resume] == [2 * STRIDE]
+    assert lookups.count(2 * STRIDE + left) == 1
+
+
 def test_the_split_turn_counts_its_snapshot(cached):
     """A split conversation turn adds a snapshot_slot between its split and its resume: its cost
     (PrefillPathCosts.snapshot) is part of the split's estimate. 9 passes left split without it (3.33 s against a
@@ -687,6 +707,9 @@ def test_a_split_conversation_turn_leaves_a_snapshot_for_the_next(cached):
     _turn(cached, third, second.numel() // 128 * 128)
     assert cached.row_split_decision.resume == q and not cached.row_split_prefilled
     assert len(model.splits) == 2 and model.starts[-1] == q
+    # A conversation turn that resumed: its decision names where the split would have stopped, but nothing is saved.
+    decision = cached.row_split_decision
+    assert not decision.split and decision.snapshot > 0 and model.snapshots == [(cached._chip_slot(5), q)]
 
 
 def test_a_prompt_vllm_has_little_of_splits_whole(cached):
@@ -698,12 +721,17 @@ def test_a_prompt_vllm_has_little_of_splits_whole(cached):
     assert [t.numel() for _, t in cached.model.splits] == [3000] and not cached.model.prefills
 
 
-def test_without_a_snapshot_hit_the_split_is_taken_as_before(cached):
-    """No snapshot to resume from: a request that can split splits whatever the estimates."""
+def test_without_a_snapshot_hit_the_split_is_taken_as_before(cached, monkeypatch):
+    """No snapshot to resume from: a request that can split splits whatever the estimates, and there is no resume to
+    estimate (inf, logged as n/a): the resume table starts at a snapshot at 8K, not at a prefill from 0."""
+    infos = []
+    monkeypatch.setattr(qwen38_vllm.logger, "info", infos.append)
     cached.path_costs = PrefillPathCosts(resume=((0, ((0, 0.0),)),), split=((0, 99.0), (1 << 17, 99.0)))
     _prefill(cached, [list(range(LONG))], slots=[5], occupied_slots=[])
     assert len(cached.model.splits) == 1 and cached.row_split_prefilled
-    assert cached.row_split_decision.resume == 0 and cached.row_split_decision.split
+    decision = cached.row_split_decision
+    assert decision.resume == 0 and decision.split and decision.t_resume == math.inf
+    assert "no snapshot hit; estimated resume n/a, row split 99.00 s" in infos[-1]
 
 
 def test_a_failed_split_does_not_report_the_row_split(cached, monkeypatch, expect_error):
