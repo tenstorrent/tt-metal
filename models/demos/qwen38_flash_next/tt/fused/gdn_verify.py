@@ -143,7 +143,10 @@ def check_shapes(q, k, v, beta, g, live, ahead, sel, tokens):
     """The operand shapes (tuples; ahead None for one slot) of gdn_verify -> (users, heads, K, V, slots); ValueError
     otherwise. q, k [tokens * B, 1, H, K], v [tokens * B, 1, H, V], beta, g [tokens * B, 1, H], live [B, H, K, V],
     sel [1, 1, 1, SEL_WIDTH]."""
-    users, heads, K, V = tuple(live)
+    # ttnn.Shape indexes by int only (no slices): work on tuples.
+    q, k, v, beta, g, live, sel = (tuple(s) for s in (q, k, v, beta, g, live, sel))
+    ahead = None if ahead is None else tuple(ahead)
+    users, heads, K, V = live
     rows = tokens * users
     if tokens < 1 or not 1 <= users <= SEL_WIDTH:
         raise ValueError(f"{tokens} tokens of {users} users (1 .. {SEL_WIDTH} users)")

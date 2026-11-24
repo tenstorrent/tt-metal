@@ -115,16 +115,19 @@ class SlotVerifyTrace:
         t0 = time.perf_counter()
         # Every step with the GDN prefix scan: each user's slot (a small write, queued behind the verify replay).
         model.select_gdn_slots(kept, active)
+        t1 = time.perf_counter()
         if bool((kept <= k).any()):
-            self.masks.write(kept)
-            # Not waited for: the next step's input writes queue behind it on DECODE_CQ (in order), so the host
-            # builds them while the commit runs; the next verify waits for its own replay.
-            ttnn.execute_trace(model.mesh, self.traces[width]["commit"], cq_id=DECODE_CQ, blocking=False)
+            if self.traces[width].get("rollback", True):
+                self.masks.write(kept)
+                # Not waited for: the next step's input writes queue behind it on DECODE_CQ (in order), so the host
+                # builds them while the commit runs; the next verify waits for its own replay.
+                ttnn.execute_trace(model.mesh, self.traces[width]["commit"], cq_id=DECODE_CQ, blocking=False)
+                self.commits += 1
             restore_contexts(model, contexts, kept, k)
-            self.commits += 1
         model.slots.position[active] = start[active] + kept[active]
         if self.step_times:
             self.step_times[-1]["commit_ms"] = 1e3 * (time.perf_counter() - t0)
+            self.step_times[-1]["select_ms"] = 1e3 * (t1 - t0)
 
     def chain_drafts(self, first, kept, active, limits, from_verify=True):
         """As spec_verify.OnePassVerifier.chain_drafts, each depth a replay of the chain trace of its QSA width."""
@@ -151,8 +154,8 @@ class SlotVerifyTrace:
         if not steps:
             return {"steps": 0}
         out = {"steps": len(steps), "commit_rate": sum(s["commit_ms"] > 0 for s in steps) / len(steps)}
-        for key in ("inputs_ms", "verify_ms", "mtp_ms", "commit_ms"):
-            out[key] = statistics.median(s[key] for s in steps)
+        for key in ("inputs_ms", "verify_ms", "mtp_ms", "commit_ms", "select_ms"):
+            out[key] = statistics.median(s.get(key, 0.0) for s in steps)  # select_ms: part of commit_ms
         out["step_ms"] = statistics.median(
             s["inputs_ms"] + s["verify_ms"] + s["mtp_ms"] + s["commit_ms"] for s in steps
         )
@@ -277,6 +280,10 @@ class SlotVerifyTrace:
                     entry["mtp_outputs"] = model.mtp_verify_device(entry["h"], entry["vpass"], entry["mtp_ids"])
                 finally:
                     ttnn.end_trace_capture(model.mesh, entry["mtp"], cq_id=DECODE_CQ)
+            # Whether the commit has a state to roll back: none when every layer keeps its states in prefix slots (GDN
+            # scan, PLE rows, attention P4; the step records no snapshot). Then commit() writes no masks and replays
+            # nothing (the empty trace and the mask writes cost ~6 ms of host time per step, 2026-11-24 [M]).
+            entry["rollback"] = any(bool(snap) for snap in entry["vpass"].snapshots)
             entry["commit"] = ttnn.begin_trace_capture(model.mesh, cq_id=DECODE_CQ)
             try:
                 commit_device(model, entry["vpass"].snapshots, self.masks)

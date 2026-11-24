@@ -171,8 +171,31 @@ def _time_device(mesh, fn, calls):
     return 1e3 * (time.perf_counter() - t0) / calls
 
 
+def _time_traced(mesh, fn, calls):
+    """Device-bound time per call: fn (returns its outputs) captured once in a trace, replayed back to back. The eager
+    wall time of gdn_verify is host-bound (its program descriptor is built in Python per call: ~1.7 ms on the Galaxy,
+    2026-11-24 [M]), which a traced decode step does not pay."""
+    for out in fn():  # compile and warm outside the capture
+        ttnn.deallocate(out)
+    ttnn.synchronize_device(mesh)
+    trace_id = ttnn.begin_trace_capture(mesh, cq_id=0)
+    outs = fn()
+    ttnn.end_trace_capture(mesh, trace_id, cq_id=0)
+    try:
+        ttnn.execute_trace(mesh, trace_id, cq_id=0, blocking=True)
+        t0 = time.perf_counter()
+        for _ in range(calls):
+            ttnn.execute_trace(mesh, trace_id, cq_id=0, blocking=False)
+        ttnn.synchronize_device(mesh)
+        return 1e3 * (time.perf_counter() - t0) / calls
+    finally:
+        ttnn.release_trace(mesh, trace_id)
+        for out in outs:
+            ttnn.deallocate(out)
+
+
 @torch.no_grad()
-@parametrize_galaxy()
+@parametrize_galaxy(trace_region_size=20_000_000)
 def test_gdn_verify_microbench(mesh_device):
     """Wall time per call over BENCH_CALLS back-to-back calls (dispatch overlaps the device, so it is device-bound for
     ops of this size); the outputs are freed as they come."""
@@ -180,7 +203,7 @@ def test_gdn_verify_microbench(mesh_device):
     live = _up(mesh_device, torch.randn(B, H, K, V, generator=gen) * 0.1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     ahead = _up(mesh_device, torch.zeros(MAX_K * B, H, K, V), memory_config=ttnn.DRAM_MEMORY_CONFIG)
     sel = _sel(mesh_device, [0] * B)
-    results = {}
+    results, traced = {}, {}
     for k in range(MAX_K + 1):
         tokens = k + 1
         dev = [_up(mesh_device, x) for x in _inputs(gen, tokens)]
@@ -194,6 +217,19 @@ def test_gdn_verify_microbench(mesh_device):
                 ttnn.deallocate(ttnn.transformer.gdn_decode(*one, live, scale=SCALE, eps=EPS))
 
         results[k] = (_time_device(mesh_device, scan, BENCH_CALLS), _time_device(mesh_device, chain, BENCH_CALLS))
+        traced_scan = _time_traced(
+            mesh_device, lambda: [gdn_verify(*dev, live, ahead, sel, tokens, SCALE, EPS)], BENCH_CALLS
+        )
+        traced_chain = _time_traced(
+            mesh_device,
+            lambda: [ttnn.transformer.gdn_decode(*one, live, scale=SCALE, eps=EPS) for _ in range(tokens)],
+            BENCH_CALLS,
+        )
+        traced[k] = traced_scan
+        print(
+            f"GDN_VERIFY_BENCH_TRACED k={k} scan_ms={traced_scan:.4f} gdn_decode_x{tokens}_ms={traced_chain:.4f} "
+            f"per_extra_row_ms={(traced_scan - traced[0]) / k if k else 0.0:.4f}"
+        )
         for x in (*dev, *one):
             ttnn.deallocate(x)
         scan_ms, chain_ms = results[k]

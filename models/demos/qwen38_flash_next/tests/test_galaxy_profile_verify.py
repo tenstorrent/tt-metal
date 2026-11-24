@@ -52,9 +52,19 @@ def test_profile_plain_and_verify_k1(mesh_device):
     prompts = _repeating_prompts(min(cfg.vocab_size, 2000), torch.Generator().manual_seed(71))
     if not eager:
         gen.trace, gen.spec_tokens = True, K
+    # Warm-up pass (compiles, captures every trace), then a device-profiler read, then the profiled pass: the replays.
+    # One read of the whole run at the end grew the process past 260 GB on 32 chips (2026-11-24); reading in parts,
+    # as perf/bench.py --profile does, keeps each read to one part.
     gen.generate(prompts, PLAIN_STEPS, stop_at_eos=False)
+    gen.generate_speculative(prompts, SPEC_TOKENS, K, stop_at_eos=False)
+    ttnn.synchronize_device(mesh_device)
+    ttnn.ReadDeviceProfiler(mesh_device)
+    gen.generate(prompts, PLAIN_STEPS, stop_at_eos=False)
+    ttnn.synchronize_device(mesh_device)
+    ttnn.ReadDeviceProfiler(mesh_device)
     spec = gen.generate_speculative(prompts, SPEC_TOKENS, K, stop_at_eos=False)
     ttnn.synchronize_device(mesh_device)
+    ttnn.ReadDeviceProfiler(mesh_device)
     print(f"verify steps {spec.decode_steps}, stats {gen.last_spec_stats}")
     if eager:
         print("PROFILE_TRACES " + json.dumps({"eager": True}))
