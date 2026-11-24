@@ -51,7 +51,7 @@ class Observation:
 class Prompt:
     input_ids: torch.Tensor  # int64 [S]
     position_ids: torch.Tensor  # int64 [3, S]
-    # Cache index i of a generated token has M-RoPE position i + rope_delta on all three axes.
+    # Offset of a generated token's M-RoPE position from its cache index (``mrope.decode_position``).
     rope_delta: int
     image_mask: torch.Tensor  # bool [S], the rows the vision tokens replace
     pixel_values: torch.Tensor  # float32 [num_patches, patch_dim], frames in prompt order
@@ -152,7 +152,7 @@ def build_prompt(observation: Observation, vision_config: VisionConfig, config: 
     assert int(history.sum()) == config.tokens_per_history_traj, int(history.sum())
     ids[history] = history_tokens(observation.ego_history_xyz, config)
     image_mask = ids == config.image_token_id
-    positions, rope_delta = mrope_position_ids(image_mask.long(), grid_thw, vision_config.spatial_merge_size)
+    positions, rope_delta = mrope_position_ids(image_mask, grid_thw, vision_config.spatial_merge_size)
     return Prompt(
         input_ids=ids,
         position_ids=positions,

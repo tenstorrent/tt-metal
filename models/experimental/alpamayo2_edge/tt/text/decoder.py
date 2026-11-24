@@ -5,7 +5,7 @@
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.experimental.alpamayo2_edge.tt.text.attention import TtTextAttention
-from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtKVCache
+from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
 from models.experimental.alpamayo2_edge.tt.text.mlp import TtTextMLP
 from models.experimental.alpamayo2_edge.tt.text.model_config import DECODE_MEMORY_CONFIG, PREFILL_MEMORY_CONFIG
 from models.experimental.alpamayo2_edge.tt.text.rmsnorm import TtTextRMSNorm
@@ -32,14 +32,14 @@ class TtTextDecoderLayer(LightweightModule):
         ttnn.deallocate(mlp)
         return out
 
-    def forward_prefill(self, x, cos, sin, cache: TtKVCache):
+    def forward_prefill(self, x, cos, sin, cache: TtLayerKVCache):
         """Does not consume ``x``."""
         normed = self.input_layernorm(x, PREFILL_MEMORY_CONFIG)
         attn = self.self_attn.forward_prefill(normed, cos, sin, cache)
         ttnn.deallocate(normed)
         return self._residual(x, attn, PREFILL_MEMORY_CONFIG)
 
-    def forward_decode(self, x, cos, sin, cache_index, cache: TtKVCache):
+    def forward_decode(self, x, cos, sin, cache_index, cache: TtLayerKVCache):
         """Does not consume ``x``."""
         normed = self.input_layernorm(x, DECODE_MEMORY_CONFIG)
         attn = self.self_attn.forward_decode(normed, cos, sin, cache_index, cache)

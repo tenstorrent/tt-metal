@@ -35,7 +35,9 @@ def apply_rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch
 
 
 class KVCache:
-    """Keys and values ``[kv_heads, cached_len, head_dim]`` per layer, appended in token order."""
+    """Keys and values ``[kv_heads, cached_len, head_dim]`` of every layer, appended in token order.
+    Its owner passes it to the model on every call; the TTNN model instead preallocates one
+    ``TtLayerKVCache`` per layer and keeps them."""
 
     def __init__(self, num_layers: int):
         self.keys: list[torch.Tensor | None] = [None] * num_layers

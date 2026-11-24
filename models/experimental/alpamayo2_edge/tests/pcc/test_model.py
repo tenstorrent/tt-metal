@@ -6,10 +6,11 @@
 
 As in the TT-Transformers model test (``models/ttt_compat/tests/test_model.py``), the decode is
 teacher-forced: both models decode the reference's greedy tokens, so every step's logits
-compare. The run decodes a fixed number of tokens, past the chain of thought's end if it ends,
-so the trace replays many times, and then compares every cached key and value. Two prompts run
-in a row through one model, so the second prefill releases the first prompt's trace and its
-decode captures a new one.
+compare. The run decodes a fixed number of tokens, on past the chain of thought's end, so the
+trace replays many times, and then compares every cached key and value.
+
+Two prompts run in a row through one model, so the second prefill releases the first prompt's
+trace and its decode captures a new one.
 """
 
 import pytest
@@ -21,6 +22,7 @@ from models.common.utility_functions import comp_pcc
 from models.experimental.alpamayo2_edge.host.generation import mask_logits
 from models.experimental.alpamayo2_edge.reference.model import VisionLanguageModel
 from models.experimental.alpamayo2_edge.tests.common import (
+    LOGITS_PCC,
     NAV_TEXT,
     assert_pcc,
     driving_prompt,
@@ -35,17 +37,18 @@ from models.experimental.alpamayo2_edge.weights import load_tokenizer
 # The first step compiles the decode, the second captures the trace, the rest replay it.
 DECODE_STEPS = 32
 SECOND_NAV_TEXT = "Turn left at the next intersection."
-# Gates are the full-depth measurements below a margin. Logits: prefill 0.9996; decode steps 0.997 to
-# 0.9998, except one step past the chain of thought's end at 0.9865, where the next token's
-# distribution is flat.
-PREFILL_LOGITS_PCC = 0.99
-DECODE_LOGITS_PCC = 0.98
+# Gates are the full-depth measurements less a margin. Logits up to the chain of thought's end
+# (``<|traj_future_start|>``, a few steps in) measure 0.9985 or more and take ``LOGITS_PCC``. After
+# it the reference keeps writing text upstream never generates; those steps measure 0.997 to
+# 0.9998, except one step of the second prompt at 0.9865.
+AFTER_COT_LOGITS_PCC = 0.98
 # Cached keys and values compound every earlier layer and the tower's tokens in the image rows:
-# keys measure at least 0.998, values fall with depth to 0.986.
+# keys measure at least 0.9975 and values at least 0.986, both lowest in the middle layers.
 KV_KEYS_PCC = 0.99
 KV_VALUES_PCC = 0.98
-# Top-1 agreement measures 30 of 33 steps, the misses near-ties of the reference (logit margins
-# 0.04 to 0.10); the gate is that less 0.05. Every step's token is among the reference's top 5.
+# Top-1 agreement measures 30 and 31 of 33 steps on the first two prompts, every miss a near-tie of
+# the reference (logit margins 0.009 to 0.099); the gate is 0.05 below the lower. Every step's
+# token is among the reference's top 5.
 TOP1_MATCH = 0.86
 TOP_K = 5
 
@@ -101,10 +104,21 @@ def greedy(reference: VisionLanguageModel, prompt, steps: int) -> tuple[list[int
     return tokens, logits
 
 
+def check_logits(expected: list[torch.Tensor], actual: list[torch.Tensor], tokens: list[int]):
+    """Steps up to the chain of thought's end at ``LOGITS_PCC``, later ones at ``AFTER_COT_LOGITS_PCC``."""
+    anchor = prompt_config().future_start_id
+    cot_end = tokens.index(anchor) if anchor in tokens else len(tokens)
+    for step, (reference_logits, logits) in enumerate(zip(expected, actual)):
+        logger.info(f"step {step}")
+        assert_pcc(reference_logits, logits, LOGITS_PCC if step <= cot_end else AFTER_COT_LOGITS_PCC)
+
+
 @torch.no_grad()
+# The float32 reference on the host takes most of it at full depth.
+@pytest.mark.timeout(900)
 # Headroom for the decode step's recorded commands, not a measured size.
 @pytest.mark.parametrize("device_params", [{"trace_region_size": 64 << 20}], indirect=True)
-def test_generation(device):
+def test_model(device):
     reference = reference_model()
     with TtVisionLanguageModel.from_checkpoint(device, vision_config(), text_config()) as tt_model:
         for nav_text in (NAV_TEXT, SECOND_NAV_TEXT):
@@ -113,8 +127,6 @@ def test_generation(device):
             logger.info(f"{nav_text!r}: reference tokens {load_tokenizer().decode(tokens)!r}")
             actual = [tt_model.prefill(prompt)] + [tt_model.decode(token) for token in tokens]
 
-            for step, (reference_logits, logits) in enumerate(zip(expected, actual)):
-                logger.info(f"step {step}")
-                assert_pcc(reference_logits, logits, PREFILL_LOGITS_PCC if step == 0 else DECODE_LOGITS_PCC)
+            check_logits(expected, actual, tokens)
             check_tokens(expected, actual)
             check_kv_cache(tt_model, reference, len(prompt) + DECODE_STEPS)

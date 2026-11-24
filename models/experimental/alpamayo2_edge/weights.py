@@ -6,7 +6,7 @@
 
 Only the files a caller needs are downloaded: the config and index up front, then the
 shards that hold the requested tensors. A config with fewer layers than the checkpoint
-loads only its own layers.
+reads only its own layers.
 """
 
 import json
@@ -50,39 +50,40 @@ def load_tokenizer():
     )
 
 
-def checkpoint_state_dict(prefix: str) -> dict[str, torch.Tensor]:
-    """All tensors under ``prefix``, with the prefix stripped."""
+def checkpoint_state_dict(
+    prefix: str, layers: str | None = None, num_layers: int | None = None
+) -> dict[str, torch.Tensor]:
+    """All tensors under ``prefix``, with the prefix stripped. With ``num_layers``, tensors of the
+    layers under ``layers`` from that index on are not read."""
+
+    def wanted(key: str) -> bool:
+        if not key.startswith(prefix):
+            return False
+        key = key[len(prefix) :]
+        return num_layers is None or not key.startswith(layers) or int(key[len(layers) :].split(".")[0]) < num_layers
+
     weight_map = json.loads((_metadata_dir() / _INDEX).read_text())["weight_map"]
-    shards = sorted({shard for key, shard in weight_map.items() if key.startswith(prefix)})
+    shards = sorted({shard for key, shard in weight_map.items() if wanted(key)})
     assert shards, f"no tensors under {prefix!r}"
     root = _download(shards)
     state_dict = {}
     for shard in shards:
         with safe_open(root / shard, framework="pt") as f:
             for key in f.keys():
-                if key.startswith(prefix):
+                if wanted(key):
                     state_dict[key[len(prefix) :]] = f.get_tensor(key)
     return state_dict
-
-
-def _first_layers(state_dict: dict, layers_prefix: str, num_layers: int) -> dict:
-    """``state_dict`` without the layers under ``layers_prefix`` from index ``num_layers`` on."""
-    return {
-        k: v
-        for k, v in state_dict.items()
-        if not k.startswith(layers_prefix) or int(k[len(layers_prefix) :].split(".")[0]) < num_layers
-    }
 
 
 @lru_cache
 def vision_state_dicts(config: VisionConfig) -> tuple[dict, dict]:
     """The vision tower's and the projector's state dicts, down to ``config``'s encoder layers."""
-    visual = _first_layers(checkpoint_state_dict(VISION_PREFIX), "encoder.layers.", config.num_hidden_layers)
+    visual = checkpoint_state_dict(VISION_PREFIX, "encoder.layers.", config.num_hidden_layers)
     return visual, checkpoint_state_dict(PROJECTOR_PREFIX)
 
 
 @lru_cache
 def text_state_dicts(config: TextConfig) -> tuple[dict, dict]:
     """The language model's and ``lm_head``'s state dicts, down to ``config``'s decoder layers."""
-    text = _first_layers(checkpoint_state_dict(TEXT_PREFIX), "layers.", config.num_hidden_layers)
+    text = checkpoint_state_dict(TEXT_PREFIX, "layers.", config.num_hidden_layers)
     return text, checkpoint_state_dict(LM_HEAD_PREFIX)

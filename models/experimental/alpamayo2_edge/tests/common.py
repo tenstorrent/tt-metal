@@ -35,8 +35,9 @@ HISTORY_STEPS, HISTORY_STEP_S, SPEED_MPS = 20, 0.1, 10.0
 NAV_TEXT = "Continue straight."
 MODULE_PCC = 0.999
 # Outputs that compound every layer, gated below their full-depth measurements: the tower's
-# tokens at 0.9919, the language model's logits at 0.9996.
-MODEL_PCC = 0.98
+# tokens measure 0.9919, the language model's logits after a prompt 0.9996.
+VISION_TOKENS_PCC = 0.98
+LOGITS_PCC = 0.99
 
 
 def _num_layers(variable: str) -> int | None:

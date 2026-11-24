@@ -12,6 +12,7 @@ import torch
 import torch.nn as nn
 
 from models.experimental.alpamayo2_edge.config import TextConfig, VisionConfig
+from models.experimental.alpamayo2_edge.host.mrope import decode_position
 from models.experimental.alpamayo2_edge.host.prompt import Prompt
 from models.experimental.alpamayo2_edge.reference.text import KVCache, LanguageModel
 from models.experimental.alpamayo2_edge.reference.vision import VisionTower
@@ -63,6 +64,6 @@ class VisionLanguageModel(nn.Module):
 
     def decode(self, token: int) -> torch.Tensor:
         """Appends a generated token to the KV cache; returns the next token's logits ``[vocab]``."""
-        position = self.cache.length() + self.rope_delta
+        position = decode_position(self.cache.length(), self.rope_delta)
         embedding = self.language_model.model.embed_tokens(torch.tensor([token]))
         return self.language_model(embedding, torch.full((3, 1), position), self.cache)[0]

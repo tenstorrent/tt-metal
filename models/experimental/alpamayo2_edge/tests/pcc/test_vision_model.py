@@ -2,26 +2,38 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import pytest
 import torch
 
-from models.experimental.alpamayo2_edge.tests.common import MODEL_PCC, assert_pcc, vision_config
+from models.experimental.alpamayo2_edge.tests.common import assert_pcc, vision_config
 from models.experimental.alpamayo2_edge.tests.vision_common import (
+    ENCODER_PCC,
+    GROUP_IDS,
+    group_grid,
+    group_layout,
+    group_rows,
+    group_to_device,
+    group_to_host,
+    groups,
+    reference_visual_output,
     vision_inputs,
-    projector_state_dict,
-    reference_tower,
     visual_state_dict,
 )
-from models.experimental.alpamayo2_edge.tt.vision.model import TtVisionTower
+from models.experimental.alpamayo2_edge.tt.vision.model import GroupInputs, TtVisionModel
 
 
 @torch.no_grad()
-def test_vision_model(device):
-    pixel_values, grid_thw = vision_inputs()
-    expected = reference_tower()(pixel_values, grid_thw)
+@pytest.mark.parametrize("group", groups(), ids=GROUP_IDS)
+def test_vision_model(device, group):
+    """Patches to post-LayerNorm features."""
+    expected = group_rows(reference_visual_output(), group)
 
-    tt_model = TtVisionTower(device, vision_config(), visual_state_dict(), projector_state_dict())
-    groups = tt_model.prepare_inputs(pixel_values, grid_thw)
-    out = tt_model.tokens_to_torch(tt_model(groups), grid_thw)
+    tt_model = TtVisionModel(device, vision_config(), visual_state_dict())
+    inputs = GroupInputs(
+        patches=group_to_device(group_rows(vision_inputs()[0], group), group, device),
+        position_embeddings=tt_model.embeddings.position_embeddings(group_grid(group)),
+        layout=group_layout(group, device),
+    )
+    out = tt_model(inputs)
 
-    assert out.shape == expected.shape
-    assert_pcc(expected, out, MODEL_PCC)
+    assert_pcc(expected, group_to_host(out, group), ENCODER_PCC)

@@ -15,22 +15,20 @@ from models.experimental.alpamayo2_edge.tests.text_common import (
     prompt_and_next_token,
     reference_layer_inputs,
     reference_lm,
-    rope_position,
+    decode_cos_sin,
     rows_to_device,
     rows_to_host,
     text_state_dict,
 )
 from models.experimental.alpamayo2_edge.tt.text.attention import TtTextAttention
-from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtKVCache
+from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
 from models.experimental.alpamayo2_edge.tt.text.model_config import (
-    DECODE_MEMORY_CONFIG,
-    PREFILL_MEMORY_CONFIG,
     prefill_rows,
 )
-from models.experimental.alpamayo2_edge.tt.text.rope import TtDecodeRope, prefill_cos_sin
+from models.experimental.alpamayo2_edge.tt.text.rope import prefill_cos_sin
 
 
-def cached_rows(cache: TtKVCache, start: int, end: int) -> tuple[torch.Tensor, torch.Tensor]:
+def cached_rows(cache: TtLayerKVCache, start: int, end: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Keys and values ``[kv_heads, end - start, head_dim]`` of cache rows ``[start, end)``."""
     return tuple(ttnn.to_torch(t)[0, :, start:end].float() for t in (cache.keys, cache.values))
 
@@ -45,10 +43,10 @@ def test_text_attention_prefill(device):
     expected = reference_lm().model.layers[0].self_attn(x, *mrope_cos_sin(config, positions), reference_cache)
 
     rows = prefill_rows(prompt_len)
-    cache = TtKVCache(device, config, rows)
+    cache = TtLayerKVCache(device, config, rows)
     tt_model = TtTextAttention(device, config, text_state_dict(), "layers.0.self_attn.")
     out = tt_model.forward_prefill(
-        rows_to_device(x, device, PREFILL_MEMORY_CONFIG), *prefill_cos_sin(device, config, positions, rows), cache
+        rows_to_device(x, device, "prefill"), *prefill_cos_sin(device, config, positions, rows), cache
     )
 
     assert_pcc(expected, rows_to_host(out, prompt_len), MODULE_PCC)
@@ -58,7 +56,7 @@ def test_text_attention_prefill(device):
         assert_pcc(reference, cached, MODULE_PCC)
 
 
-def upload_cache(cache: TtKVCache, reference: KVCache, device):
+def upload_cache(cache: TtLayerKVCache, reference: KVCache, device):
     """The reference's cached keys and values, zero-padded to ``cache``'s length."""
 
     def upload(t, like):
@@ -86,16 +84,14 @@ def test_text_attention_decode(device):
     expected_row = (reference_cache.keys[0][:, prompt_len:], reference_cache.values[0][:, prompt_len:])
 
     # The TTNN cache starts from the prompt only; the decode writes the token's row itself.
-    cache = TtKVCache(device, config, cache_len(prompt_len))
+    cache = TtLayerKVCache(device, config, cache_len(prompt_len))
     reference_cache.keys[0] = reference_cache.keys[0][:, :prompt_len]
     reference_cache.values[0] = reference_cache.values[0][:, :prompt_len]
     upload_cache(cache, reference_cache, device)
-    rotary_position = int(inputs.positions[0, prompt_len])
-    rope = TtDecodeRope(device, config, rotary_position + 1)
     tt_model = TtTextAttention(device, config, text_state_dict(), "layers.0.self_attn.")
     out = tt_model.forward_decode(
-        rows_to_device(x, device, DECODE_MEMORY_CONFIG),
-        *rope.cos_sin(rope_position(rotary_position, device)),
+        rows_to_device(x, device, "decode"),
+        *decode_cos_sin(device),
         cache_index(prompt_len, device),
         cache,
     )

@@ -6,10 +6,10 @@
 
 Attention never crosses a frame, so frames are independent and can be grouped freely.
 Frames run in groups of consecutive frames (``frames.py``), each group as one packed
-sequence whose activations stay in L1 from the patch embedding to the projector.
-Padded rows never reach a real row: attention masks the padded keys, the projector's
-2x2 merge stays inside a frame (patch counts and tile padding are both multiples of
-four), and every other op is row-wise.
+sequence whose activations stay in L1 from the patch embedding to the patch merger.
+Padded rows never reach a real row: attention masks the padded keys, the patch merger's
+merge stays inside a frame (patch counts and tile padding are both multiples of the patches
+per token), and every other op is row-wise.
 """
 
 from dataclasses import dataclass
@@ -19,40 +19,72 @@ import torch
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.experimental.alpamayo2_edge.tt.vision.attention import heads_width
-from models.experimental.alpamayo2_edge.tt.vision.encoder import TtVisionEncoder
-from models.experimental.alpamayo2_edge.tt.vision.frames import (
-    FrameLayout,
-    FrameLayoutCache,
-    pack_group,
-    plan_groups,
-    unpad_frames,
-)
+from models.experimental.alpamayo2_edge.tt.vision.attention_layout import FrameLayout, FrameLayoutCache
 from models.experimental.alpamayo2_edge.tt.vision.embeddings import TtVisionEmbeddings
+from models.experimental.alpamayo2_edge.tt.vision.encoder import TtVisionEncoder
+from models.experimental.alpamayo2_edge.tt.vision.frames import pack_group, plan_groups, token_rows, unpad_frames
+from models.experimental.alpamayo2_edge.tt.vision.layernorm import TtVisionLayerNorm
+from models.experimental.alpamayo2_edge.tt.vision.model_config import (
+    ACTIVATION_MEMORY_CONFIG,
+    PATCHES_PER_TOKEN,
+    residual_grid,
+    sharded_memory_config,
+)
 from models.experimental.alpamayo2_edge.tt.vision.patch_merger import TtPatchMerger
 
 
 @dataclass
 class GroupInputs:
+    """One frame group's inputs. ``patches`` belongs to whoever prepared the group; the position
+    embeddings and the layout belong to the tower's caches and are shared by every group of the
+    same frame grids, so they are never freed with the group."""
+
     patches: ttnn.Tensor
     position_embeddings: ttnn.Tensor
     layout: FrameLayout
 
 
+class TtVisionModel(LightweightModule):
+    """Patch and position embedding, the encoder layers and the post-LayerNorm."""
+
+    def __init__(self, device, config, state_dict):
+        super().__init__()
+        self.residual = residual_grid(device, config.hidden_size)
+        self.embeddings = TtVisionEmbeddings(device, config, state_dict, "embeddings.")
+        self.encoder = TtVisionEncoder(device, config, state_dict, "encoder.")
+        self.post_layernorm = TtVisionLayerNorm(device, config, state_dict, "post_layernorm.")
+
+    def forward(self, inputs: GroupInputs):
+        """A group's ``[1, 1, S, hidden]`` features, interleaved in L1 for the patch merger."""
+        x = self.embeddings(inputs.patches, inputs.position_embeddings)
+        # The encoder runs on the residual stream sharded over the residual grid.
+        sharded = ttnn.interleaved_to_sharded(x, sharded_memory_config(x.shape[-2], x.shape[-1], self.residual))
+        ttnn.deallocate(x)
+        x = self.encoder(sharded, inputs.layout)
+        normed = self.post_layernorm(x)
+        ttnn.deallocate(x)
+        out = ttnn.sharded_to_interleaved(normed, ACTIVATION_MEMORY_CONFIG)
+        ttnn.deallocate(normed)
+        return out
+
+
 class TtVisionTower(LightweightModule):
-    """``prepare_inputs`` groups and uploads the frames; their position embeddings and frame
+    """The vision model followed by the patch merger.
+
+    ``prepare_inputs`` groups and uploads the frames; their position embeddings and frame
     layouts are built once per set of frame grids. ``forward`` runs the groups and does not
-    consume their inputs, so it can run again on the same ``GroupInputs``. A captured trace
-    reads the patch tensors it was captured on: new frames are copied into those tensors, not
-    passed through a new ``prepare_inputs``. ``tokens_to_torch`` drops the padding.
+    consume their inputs, so it can run again on the same ``GroupInputs``; a trace of it reads
+    the patch tensors it was captured on, so new frames are copied into those. ``tokens_to_torch``
+    drops the padding.
     """
 
     def __init__(self, device, config, visual_state_dict, projector_state_dict):
         super().__init__()
+        assert config.patches_per_token == PATCHES_PER_TOKEN, "the measured configs merge 2x2 patches"
         self.device = device
         self.config = config
-        self.embeddings = TtVisionEmbeddings(device, config, visual_state_dict)
-        self.encoder = TtVisionEncoder(device, config, visual_state_dict)
-        self.projector = TtPatchMerger(device, config, projector_state_dict)
+        self.visual = TtVisionModel(device, config, visual_state_dict)
+        self.projector = TtPatchMerger(device, config, projector_state_dict, "")
         self.layouts = FrameLayoutCache(device, heads_width(config))
 
     def prepare_inputs(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> list[GroupInputs]:
@@ -72,24 +104,26 @@ class TtVisionTower(LightweightModule):
                 device=self.device,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             ),
-            position_embeddings=self.embeddings.position_embeddings(grid_thw),
+            position_embeddings=self.visual.embeddings.position_embeddings(grid_thw),
             layout=self.layouts.layout(grid_thw),
         )
 
     def forward_group(self, inputs: GroupInputs):
-        """Image tokens ``[1, 1, GROUP_SEQ_LEN / 4, text_hidden]`` in DRAM, frame by frame with each
+        """Image tokens ``[1, 1, MERGED_GROUP_ROWS, text_hidden]`` in DRAM, frame by frame with each
         frame's padding. The tokens outlive the group, so they leave L1 for the next group's activations.
         """
-        x = self.embeddings(inputs.patches, inputs.position_embeddings)
-        x = self.encoder(x, inputs.layout)
-        tokens = self.projector(x)
+        tokens = self.projector(self.visual(inputs))
         out = ttnn.to_memory_config(tokens, ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(tokens)
         return out
 
     def forward(self, groups: list[GroupInputs]) -> list[ttnn.Tensor]:
-        """One padded token tensor per group, in frame order; ``tokens_to_torch`` gathers the real tokens."""
+        """One padded token tensor per group, in frame order; ``token_rows`` locates the real tokens."""
         return [self.forward_group(inputs) for inputs in groups]
+
+    def token_rows(self, grid_thw: torch.Tensor) -> torch.Tensor:
+        """Row of every image token of frames ``grid_thw`` in ``forward``'s outputs stacked along rows."""
+        return token_rows(grid_thw, self.config.patches_per_token)
 
     def tokens_to_torch(self, outputs: list[ttnn.Tensor], grid_thw: torch.Tensor) -> torch.Tensor:
         """The image tokens ``[num_tokens, text_hidden]`` of frames ``grid_thw`` on host, in frame order,

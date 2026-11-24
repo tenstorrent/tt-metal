@@ -8,23 +8,22 @@ import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.experimental.alpamayo2_edge.tt.model_config import TILE, matmul_compute_config
 from models.experimental.alpamayo2_edge.tt.text.decoder import TtTextDecoderLayer
-from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtKVCache
+from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
 from models.experimental.alpamayo2_edge.tt.text.model_config import DECODE_MEMORY_CONFIG, DECODE_ROWS
 from models.experimental.alpamayo2_edge.tt.text.rmsnorm import TtTextRMSNorm
 from models.experimental.alpamayo2_edge.tt.weights import as_weight, linear_weight
 
 
-def logits_to_torch(logits: ttnn.Tensor, row: int = 0) -> torch.Tensor:
-    """Row ``row`` of logits ``[1, 1, rows, vocab]``, as float32 ``[vocab]`` on host."""
-    return ttnn.to_torch(logits).reshape(-1, logits.shape[-1])[row].float()
+def logits_to_torch(logits: ttnn.Tensor) -> torch.Tensor:
+    """Logits ``[1, 1, 1, vocab]`` as float32 ``[vocab]`` on host."""
+    return ttnn.to_torch(logits).reshape(-1).float()
 
 
 class TtLanguageModel(LightweightModule):
     """Decoder layers, final RMSNorm and ``lm_head`` over a per-layer KV cache of ``max_cache_len`` tokens.
 
     Both modes take input embeddings: ``embed`` looks up token ids, and the caller puts image
-    tokens in a prompt's image rows. Prefill returns the logits of the prompt's last token,
-    decode those of the token after the decoded one.
+    tokens in a prompt's image rows. Both return the next token's logits as one row-major row.
     """
 
     def __init__(self, device, config, state_dict, lm_head_state_dict, max_cache_len: int):
@@ -35,7 +34,7 @@ class TtLanguageModel(LightweightModule):
         ]
         self.norm = TtTextRMSNorm(device, config, state_dict, "norm.")
         self.lm_head = as_weight(linear_weight(lm_head_state_dict, ""), device)
-        self.caches = [TtKVCache(device, config, max_cache_len) for _ in range(config.num_hidden_layers)]
+        self.caches = [TtLayerKVCache(device, config, max_cache_len) for _ in range(config.num_hidden_layers)]
         self.compute_config = matmul_compute_config(device)
         # Converted on the host first: ``as_tensor`` straight to the device stalls on a row-major table this large.
         self.embed_tokens = ttnn.to_device(
@@ -62,11 +61,12 @@ class TtLanguageModel(LightweightModule):
         ttnn.deallocate(normed)
         return logits
 
-    def prefill(self, x, cos, sin, prompt_len: int) -> tuple[ttnn.Tensor, int]:
+    def prefill(self, x, cos, sin, prompt_len: int) -> ttnn.Tensor:
         """Writes the prompt ``x`` ``[1, 1, rows, hidden]`` to the caches from index 0. Consumes ``x``.
 
-        Returns logits ``[1, 1, TILE, vocab]`` of the tile row holding the prompt's last token and
-        that token's row in it; only that tile row goes through the final norm and ``lm_head``.
+        Returns the logits after the prompt's last token, ``[1, 1, 1, vocab]`` row-major in DRAM. Only
+        the tile row holding that token goes through the final norm and ``lm_head``, on the decode's
+        L1 layout since it is the decode's size.
         """
         for layer, cache in zip(self.layers, self.caches):
             out = layer.forward_prefill(x, cos, sin, cache)
@@ -77,12 +77,17 @@ class TtLanguageModel(LightweightModule):
         ttnn.deallocate(x)
         logits = self._logits(last, DECODE_MEMORY_CONFIG)
         ttnn.deallocate(last)
-        return logits, prompt_len - 1 - start
+        rows = ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(logits)
+        row = prompt_len - 1 - start
+        out = ttnn.slice(rows, (0, 0, row, 0), (1, 1, row + 1, rows.shape[-1]), memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(rows)
+        return out
 
-    def decode(self, x, cos, sin, cache_index):
+    def decode(self, x, cos, sin, cache_index) -> ttnn.Tensor:
         """Writes the token in row 0 of ``x`` ``[1, 1, DECODE_ROWS, hidden]`` at ``cache_index``. Consumes ``x``.
 
-        Returns the next token's logits ``[1, 1, 1, vocab]``, row-major in DRAM: only row 0 holds a
+        Returns the logits after the token, ``[1, 1, 1, vocab]`` row-major in DRAM: only row 0 holds a
         token, and reading one row back moves a 32nd of the tile row.
         """
         for layer, cache in zip(self.layers, self.caches):
@@ -91,8 +96,8 @@ class TtLanguageModel(LightweightModule):
             x = out
         logits = self._logits(x, DECODE_MEMORY_CONFIG)
         ttnn.deallocate(x)
-        first = ttnn.slice(logits, (0, 0, 0, 0), (1, 1, 1, logits.shape[-1]), memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        row = ttnn.untilize_with_unpadding(
+            logits, output_tensor_end=(0, 0, 0, logits.shape[-1] - 1), memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
         ttnn.deallocate(logits)
-        row = ttnn.to_layout(first, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        ttnn.deallocate(first)
         return row

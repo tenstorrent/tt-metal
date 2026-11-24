@@ -16,7 +16,7 @@ from functools import lru_cache
 import torch
 
 import ttnn
-from models.experimental.alpamayo2_edge.host.mrope import mrope_cos_sin
+from models.experimental.alpamayo2_edge.host.mrope import decode_position, mrope_cos_sin
 from models.experimental.alpamayo2_edge.reference.text import LanguageModel
 from models.experimental.alpamayo2_edge.tests.common import (
     driving_prompt,
@@ -24,9 +24,15 @@ from models.experimental.alpamayo2_edge.tests.common import (
     reference_model,
     text_config,
 )
-from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtKVCache
+from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
 from models.experimental.alpamayo2_edge.tt.text.model import TtLanguageModel
-from models.experimental.alpamayo2_edge.tt.text.model_config import DECODE_ROWS, SDPA_PREFILL_CHUNK, prefill_rows
+from models.experimental.alpamayo2_edge.tt.text.model_config import (
+    DECODE_MEMORY_CONFIG,
+    DECODE_ROWS,
+    PREFILL_MEMORY_CONFIG,
+    SDPA_PREFILL_CHUNK,
+    prefill_rows,
+)
 from models.experimental.alpamayo2_edge.tt.text.rope import TtDecodeRope
 from models.experimental.alpamayo2_edge.weights import text_state_dicts
 
@@ -58,7 +64,9 @@ def prompt_and_next_token() -> PromptAndToken:
     prompt_len = len(prompt)
     return PromptAndToken(
         ids=torch.cat([prompt.input_ids, torch.tensor([prompt_config().future_start_id])]),
-        positions=torch.cat([prompt.position_ids, torch.full((3, 1), prompt_len + prompt.rope_delta)], dim=1),
+        positions=torch.cat(
+            [prompt.position_ids, torch.full((3, 1), decode_position(prompt_len, prompt.rope_delta))], dim=1
+        ),
         prompt_len=prompt_len,
     )
 
@@ -77,13 +85,21 @@ def mode_rows(x: torch.Tensor, mode: str) -> torch.Tensor:
     return x[:prompt_len] if mode == "prefill" else x[prompt_len:]
 
 
-def rows_to_device(x: torch.Tensor, device, memory_config) -> ttnn.Tensor:
-    """``[n, d]`` -> ``[1, 1, rows, d]`` bf16 tiles; decode pads one token to its rows, prefill pads
-    the prompt to the rows it runs."""
-    rows = DECODE_ROWS if x.shape[0] == 1 else prefill_rows(x.shape[0])
+def mode_memory_config(mode: str):
+    return PREFILL_MEMORY_CONFIG if mode == "prefill" else DECODE_MEMORY_CONFIG
+
+
+def rows_to_device(x: torch.Tensor, device, mode: str) -> ttnn.Tensor:
+    """``[n, d]`` -> ``[1, 1, rows, d]`` bf16 tiles in the mode's memory: prefill pads the prompt to the
+    rows it runs, decode pads one token to its rows."""
+    rows = prefill_rows(x.shape[0]) if mode == "prefill" else DECODE_ROWS
     x = torch.nn.functional.pad(x, (0, 0, 0, rows - x.shape[0]))
     return ttnn.from_torch(
-        x[None, None], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config
+        x[None, None],
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=mode_memory_config(mode),
     )
 
 
@@ -131,11 +147,15 @@ def cache_len(prompt_len: int) -> int:
 
 
 def cache_index(index: int, device) -> ttnn.Tensor:
-    return ttnn.to_device(TtKVCache.host_index(index), device)
+    return ttnn.to_device(TtLayerKVCache.host_index(index), device)
 
 
-def rope_position(position: int, device) -> ttnn.Tensor:
-    return ttnn.to_device(TtDecodeRope.host_position(position), device)
+def decode_cos_sin(device) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+    """The decoded token's rotary ``cos``, ``sin``, as the decode modules take them."""
+    inputs = prompt_and_next_token()
+    position = decode_position(inputs.prompt_len, driving_prompt().rope_delta)
+    rope = TtDecodeRope(device, text_config(), position + 1)
+    return rope.cos_sin(ttnn.to_device(TtDecodeRope.host_position(position), device))
 
 
 def decode_token(token: int, device) -> ttnn.Tensor:

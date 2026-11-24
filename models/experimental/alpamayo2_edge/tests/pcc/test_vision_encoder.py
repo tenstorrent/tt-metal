@@ -13,8 +13,8 @@ from models.experimental.alpamayo2_edge.tests.vision_common import (
     group_rows,
     groups,
     reference_patch_embeddings,
-    reference_visual_output,
-    group_to_device,
+    reference_encoder_output,
+    group_to_residual,
     group_to_host,
     visual_state_dict,
 )
@@ -26,9 +26,9 @@ from models.experimental.alpamayo2_edge.tt.vision.encoder import TtVisionEncoder
 def test_vision_encoder(device, group):
     x = group_rows(reference_patch_embeddings(), group)
     # Frames never attend to each other, so the group's rows of the full output are the group's own output.
-    expected = group_rows(reference_visual_output(), group)
+    expected = group_rows(reference_encoder_output(), group)
 
-    tt_model = TtVisionEncoder(device, vision_config(), visual_state_dict())
-    out = tt_model(group_to_device(x, group, device), group_layout(group, device))
+    tt_model = TtVisionEncoder(device, vision_config(), visual_state_dict(), "encoder.")
+    out = tt_model(group_to_residual(x, group, device), group_layout(group, device))
 
     assert_pcc(expected, group_to_host(out, group), ENCODER_PCC)

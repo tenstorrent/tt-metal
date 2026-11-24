@@ -13,9 +13,10 @@ from models.experimental.alpamayo2_edge.tt.weights import as_norm_weight
 
 
 class TtVisionLayerNorm(LightweightModule):
-    def __init__(self, device, state_dict, prefix, eps):
+    def __init__(self, device, config, state_dict, prefix, eps: float | None = None):
+        """``eps`` defaults to the encoder's; the patch merger's norm has its own."""
         super().__init__()
-        self.eps = eps
+        self.eps = config.layer_norm_eps if eps is None else eps
         self.compute_config = norm_compute_config(device)
         self.weight = as_norm_weight(state_dict[f"{prefix}weight"], device)
         self.bias = as_norm_weight(state_dict[f"{prefix}bias"], device)

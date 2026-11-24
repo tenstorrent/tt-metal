@@ -26,7 +26,7 @@ def test_vision_patch_merger(device, group):
     x = group_rows(reference_visual_output(), group)
     expected = reference_tower().projector(x)
 
-    tt_model = TtPatchMerger(device, vision_config(), projector_state_dict())
+    tt_model = TtPatchMerger(device, vision_config(), projector_state_dict(), "")
     out = tt_model(group_to_device(x, group, device))
 
     assert_pcc(expected, group_to_host(out, group, vision_config().patches_per_token), PATCH_MERGER_PCC)

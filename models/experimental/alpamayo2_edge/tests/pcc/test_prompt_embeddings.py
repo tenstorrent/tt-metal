@@ -19,7 +19,11 @@ def test_prompt_embeddings(device):
         inputs = tt_model.prepare_prefill(prompt)
         image_tokens = tt_model.encode_images(inputs)
         tower_tokens = tt_model.vision.tokens_to_torch(image_tokens, prompt.grid_thw)
-        out = tt_model.prompt_embeddings(inputs, image_tokens)
+        for t in image_tokens:
+            ttnn.deallocate(t)
+        # Runs the tower again; it is deterministic, so its tokens are the ones above.
+        out = tt_model.prompt_embeddings(inputs)
+        inputs.deallocate()
 
     table = text_state_dict()["embed_tokens.weight"].to(torch.bfloat16)
     expected = merge_image_tokens(table[prompt.input_ids], prompt.image_mask, tower_tokens)

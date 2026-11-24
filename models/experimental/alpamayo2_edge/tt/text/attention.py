@@ -15,7 +15,7 @@ from models.experimental.alpamayo2_edge.tt.text.model_config import (
     sdpa_decode_program_config,
     sdpa_prefill_program_config,
 )
-from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtKVCache
+from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
 
 
 class TtTextAttention(LightweightModule):
@@ -39,7 +39,7 @@ class TtTextAttention(LightweightModule):
         self.matmul_compute_config = matmul_compute_config(device)
         self.sdpa_compute_config = sdpa_compute_config(device)
 
-    def forward_prefill(self, x, cos, sin, cache: TtKVCache):
+    def forward_prefill(self, x, cos, sin, cache: TtLayerKVCache):
         """``x`` ``[1, 1, rows, hidden]`` from cache index 0; does not consume ``x``."""
         qkv = ttnn.linear(
             x, self.qkv, memory_config=PREFILL_MEMORY_CONFIG, compute_kernel_config=self.matmul_compute_config
@@ -77,8 +77,8 @@ class TtTextAttention(LightweightModule):
         ttnn.deallocate(concat)
         return out
 
-    def forward_decode(self, x, cos, sin, cache_index, cache: TtKVCache):
-        """``x`` ``[1, 1, TILE, hidden]`` holds the token in row 0; ``cache_index`` is an int32 device
+    def forward_decode(self, x, cos, sin, cache_index, cache: TtLayerKVCache):
+        """``x`` ``[1, 1, DECODE_ROWS, hidden]`` holds the token in row 0; ``cache_index`` is an int32 device
         tensor ``[1]``. Does not consume ``x``."""
         qkv = ttnn.linear(
             x, self.qkv, memory_config=DECODE_MEMORY_CONFIG, compute_kernel_config=self.matmul_compute_config

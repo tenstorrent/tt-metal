@@ -15,25 +15,21 @@ import torch
 
 from models.experimental.alpamayo2_edge.config import TextConfig
 
-TEXT_TOKEN = 0
-
 
 def mrope_position_ids(
-    token_types: torch.Tensor, image_grid_thw: torch.Tensor, spatial_merge_size: int
+    image_mask: torch.Tensor, image_grid_thw: torch.Tensor, spatial_merge_size: int
 ) -> tuple[torch.Tensor, int]:
-    """Positions ``[3, seq_len]`` of one prompt and the offset of the next text position.
+    """Positions ``[3, seq_len]`` of one prompt and its rope delta.
 
-    ``token_types`` is 0 on text tokens and nonzero on image tokens; every run of image
-    tokens is the next frame of ``image_grid_thw`` after the spatial merge. Text advances
-    all three positions by one per token. An image spans a height by width grid from the
-    current position and advances it by the larger side. Decode continues at
-    ``seq_len + offset`` in all three.
+    Every run of image tokens (``image_mask`` [seq_len] bool) is the next frame of ``image_grid_thw``
+    after the spatial merge. Text advances all three positions by one per token. An image spans a
+    height by width grid from the current position and advances it by the larger side.
     """
     frames = iter(image_grid_thw.tolist())
     chunks, position = [], 0
-    for kind, run in itertools.groupby(token_types.tolist(), key=lambda t: t != TEXT_TOKEN):
+    for is_image, run in itertools.groupby(image_mask.tolist()):
         length = len(list(run))
-        if not kind:
+        if not is_image:
             chunks.append(torch.arange(position, position + length).expand(3, -1))
             position += length
             continue
@@ -45,6 +41,11 @@ def mrope_position_ids(
         position += max(h, w)
     positions = torch.cat(chunks, dim=1)
     return positions, int(positions.max()) + 1 - positions.shape[1]
+
+
+def decode_position(cache_index: int, rope_delta: int) -> int:
+    """M-RoPE position, the same on all three axes, of the generated token at ``cache_index``."""
+    return cache_index + rope_delta
 
 
 def mrope_cos_sin(config: TextConfig, position_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

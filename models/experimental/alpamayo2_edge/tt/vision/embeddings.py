@@ -12,7 +12,7 @@ import torch
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.experimental.alpamayo2_edge.host.positions import resize_position_embeddings
+from models.experimental.alpamayo2_edge.host.vision_positions import resize_position_embeddings
 from models.experimental.alpamayo2_edge.tt.vision.model_config import (
     ACTIVATION_MEMORY_CONFIG,
     PATCH_EMBED_MATMUL,
@@ -24,18 +24,18 @@ from models.experimental.alpamayo2_edge.tt.vision.linear import TtVisionLinear
 
 
 class TtVisionEmbeddings(LightweightModule):
-    def __init__(self, device, config, state_dict):
+    def __init__(self, device, config, state_dict, prefix):
         super().__init__()
         self.device = device
         self.spatial_merge_size = config.spatial_merge_size
         self.patch_embedding = TtVisionLinear(
             device,
-            linear_weight(state_dict, "embeddings.patch_embedding"),
-            linear_bias(state_dict, "embeddings.patch_embedding"),
+            linear_weight(state_dict, f"{prefix}patch_embedding"),
+            linear_bias(state_dict, f"{prefix}patch_embedding"),
             PATCH_EMBED_MATMUL,
             residual_grid(device, config.hidden_size),
         )
-        self.position_table = state_dict["embeddings.position_embedding.weight"]
+        self.position_table = state_dict[f"{prefix}position_embedding.weight"]
         self._position_cache = {}
 
     def position_embeddings(self, grid_thw: torch.Tensor):

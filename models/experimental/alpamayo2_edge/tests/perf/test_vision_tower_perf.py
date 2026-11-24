@@ -19,7 +19,7 @@ import pytest
 import torch
 
 import ttnn
-from models.experimental.alpamayo2_edge.tests.common import MODEL_PCC, assert_pcc, vision_config
+from models.experimental.alpamayo2_edge.tests.common import VISION_TOKENS_PCC, assert_pcc, vision_config
 from models.experimental.alpamayo2_edge.tests.vision_common import (
     vision_inputs,
     projector_state_dict,
@@ -33,7 +33,7 @@ from models.experimental.alpamayo2_edge.tt.vision.model import TtVisionTower
 @pytest.mark.timeout(1500)
 # Headroom for the tower's recorded commands, not a measured size.
 @pytest.mark.parametrize("device_params", [{"trace_region_size": 64 << 20}], indirect=True)
-def test_vision_model_perf(device):
+def test_vision_tower_perf(device):
     # Imported here: only the perf harness runs under Tracy.
     from tracy import signpost
 
@@ -43,7 +43,7 @@ def test_vision_model_perf(device):
     groups = tt_model.prepare_inputs(pixel_values, grid_thw)
 
     outputs = tt_model(groups)
-    assert_pcc(expected, tt_model.tokens_to_torch(outputs, grid_thw), MODEL_PCC)
+    assert_pcc(expected, tt_model.tokens_to_torch(outputs, grid_thw), VISION_TOKENS_PCC)
     for out in outputs:
         ttnn.deallocate(out)
 
@@ -57,6 +57,6 @@ def test_vision_model_perf(device):
         signpost("start")
         ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
         signpost("stop")
-        assert_pcc(expected, tt_model.tokens_to_torch(outputs, grid_thw), MODEL_PCC)
+        assert_pcc(expected, tt_model.tokens_to_torch(outputs, grid_thw), VISION_TOKENS_PCC)
     finally:
         ttnn.release_trace(device, trace_id)

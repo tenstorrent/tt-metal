@@ -5,7 +5,7 @@
 import torch
 
 import ttnn
-from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtKVCache
+from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
 from models.experimental.alpamayo2_edge.tt.text.model import TtLanguageModel, logits_to_torch
 from models.experimental.alpamayo2_edge.tt.text.model_config import DECODE_MEMORY_CONFIG
 from models.experimental.alpamayo2_edge.tt.text.rope import TtDecodeRope
@@ -34,7 +34,7 @@ class TtTracedDecode:
     def _host_inputs(token: int, cache_index: int, rope_position: int) -> list[ttnn.Tensor]:
         return [
             TtLanguageModel.host_token(token),
-            TtKVCache.host_index(cache_index),
+            TtLayerKVCache.host_index(cache_index),
             TtDecodeRope.host_position(rope_position),
         ]
 

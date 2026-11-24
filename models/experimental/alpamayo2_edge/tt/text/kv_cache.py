@@ -7,10 +7,10 @@ import torch
 import ttnn
 
 
-class TtKVCache:
-    """One layer's keys and values ``[1, kv_heads, max_len, head_dim]`` in DRAM, by cache index.
-
-    bf16, not the weights' bfloat8_b: the trajectory expert attends over this cache too.
+class TtLayerKVCache:
+    """One layer's keys and values ``[1, kv_heads, max_len, head_dim]`` in DRAM, by cache index,
+    preallocated so the decode trace always writes the same buffers. ``TtLanguageModel`` keeps one
+    per layer. bf16: the trajectory expert attends over these keys and values too.
     """
 
     def __init__(self, device, config, max_len: int):

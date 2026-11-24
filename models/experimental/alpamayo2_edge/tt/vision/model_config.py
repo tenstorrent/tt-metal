@@ -67,7 +67,7 @@ def check_measured_configs(device_grid, residual: ttnn.CoreGrid):
     for name, config, rows in (
         ("QKV", QKV_MATMUL, GROUP_SEQ_LEN),
         ("fc1", FC1_MATMUL, GROUP_SEQ_LEN),
-        ("projector fc1", PROJECTOR_FC1_MATMUL, GROUP_SEQ_LEN // 4),
+        ("projector fc1", PROJECTOR_FC1_MATMUL, MERGED_GROUP_ROWS),
     ):
         m_cores = residual.x if config.transpose_mcast else residual.y
         per_core_m = math.ceil(rows // TILE / m_cores)
@@ -164,6 +164,9 @@ class MatmulConfig:
 # 4-to-1 merge 33 tile rows, 4 per core on the residual grid's 9 rows, which
 # PROJECTOR_FC1's out_block_h of 2 divides.
 GROUP_SEQ_LEN = 132 * TILE
+# The patch merger's rows per group: the configs below are measured for 2x2 patches per token.
+PATCHES_PER_TOKEN = 4
+MERGED_GROUP_ROWS = GROUP_SEQ_LEN // PATCHES_PER_TOKEN
 
 # Block sizes measured per matmul on a P100, on a GROUP_SEQ_LEN-row group with the model's
 # L1 load. out_subblock_h is 1: a taller subblock must span the whole per-core width, and every

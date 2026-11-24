@@ -25,7 +25,7 @@ from models.experimental.alpamayo2_edge.tt.vision.embeddings import TtVisionEmbe
 def test_vision_embeddings(device, group):
     expected = group_rows(reference_patch_embeddings(), group)
 
-    tt_model = TtVisionEmbeddings(device, vision_config(), visual_state_dict())
+    tt_model = TtVisionEmbeddings(device, vision_config(), visual_state_dict(), "embeddings.")
     patches = group_to_device(group_rows(vision_inputs()[0], group), group, device)
     out = tt_model(patches, tt_model.position_embeddings(group_grid(group)))
 

@@ -4,9 +4,10 @@
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.experimental.alpamayo2_edge.tt.vision.model_config import ACTIVATION, MatmulConfig
-from models.experimental.alpamayo2_edge.tt.weights import linear_bias, linear_weight
+from models.experimental.alpamayo2_edge.tt.model_config import round_up_to_tile
 from models.experimental.alpamayo2_edge.tt.vision.linear import TtVisionLinear
+from models.experimental.alpamayo2_edge.tt.vision.model_config import ACTIVATION, FC1_MATMUL, FC2_MATMUL, residual_grid
+from models.experimental.alpamayo2_edge.tt.weights import linear_bias, linear_weight
 
 
 class TtVisionMLP(LightweightModule):
@@ -16,31 +17,24 @@ class TtVisionMLP(LightweightModule):
     Consumes its input: it is freed once fc1 has read it, to make room in L1 for fc2.
     """
 
-    def __init__(
-        self,
-        device,
-        state_dict,
-        fc1,
-        fc2,
-        hidden_features,
-        fc1_config: MatmulConfig,
-        fc2_config: MatmulConfig,
-        residual: ttnn.CoreGrid,
-    ):
+    def __init__(self, device, config, state_dict, prefix):
         super().__init__()
+        hidden = round_up_to_tile(config.intermediate_size)
+        residual = residual_grid(device, config.hidden_size)
+        fc1, fc2 = f"{prefix}fc1", f"{prefix}fc2"
         self.fc1 = TtVisionLinear(
             device,
-            linear_weight(state_dict, fc1, out_features=hidden_features),
-            linear_bias(state_dict, fc1, out_features=hidden_features),
-            fc1_config,
+            linear_weight(state_dict, fc1, out_features=hidden),
+            linear_bias(state_dict, fc1, out_features=hidden),
+            FC1_MATMUL,
             residual,
             activation=ACTIVATION,
         )
         self.fc2 = TtVisionLinear(
             device,
-            linear_weight(state_dict, fc2, in_features=hidden_features),
+            linear_weight(state_dict, fc2, in_features=hidden),
             linear_bias(state_dict, fc2),
-            fc2_config,
+            FC2_MATMUL,
             residual,
         )
 

@@ -23,13 +23,12 @@ from models.experimental.alpamayo2_edge.tests.common import (
     prompt_config,
     vision_config,
 )
-from models.experimental.alpamayo2_edge.tests import upstream_prompt as upstream
+from models.experimental.alpamayo2_edge.tests.unit import upstream_prompt as upstream
 from models.experimental.alpamayo2_edge.weights import load_tokenizer
 
-# Upstream resizes with another torchvision release, whose bicubic rounds some pixels one uint8
-# level (2 / 255 after normalization) away: a few dozen per sampled row, and on average about none.
-PIXEL_ROW_SUM_TOLERANCE = 1.0
-PIXEL_MEAN_TOLERANCE = 1e-4
+# Upstream resizes with another torchvision release, whose bicubic rounds about one value in nine
+# of the sampled rows to the neighbouring uint8 level.
+PIXEL_LEVEL_TOLERANCE = 1
 
 
 def small_observation(**changes) -> Observation:
@@ -51,9 +50,9 @@ def test_prompt_matches_upstream():
     assert hashlib.sha256(positions).hexdigest() == upstream.POSITION_IDS_SHA256
     assert prompt.rope_delta == upstream.ROPE_DELTA
     assert [tuple(grid) for grid in prompt.grid_thw.tolist()] == upstream.GRID_THW
-    row_sums = prompt.pixel_values[:: upstream.PIXEL_ROW_STRIDE].sum(-1)
-    assert (row_sums - torch.tensor(upstream.PIXEL_ROW_SUMS)).abs().max() <= PIXEL_ROW_SUM_TOLERANCE
-    assert abs(float(prompt.pixel_values.mean()) - upstream.PIXEL_MEAN) <= PIXEL_MEAN_TOLERANCE
+    # Back from [-1, 1] to the uint8 levels the frames were resized to.
+    levels = ((prompt.pixel_values[:: upstream.PIXEL_ROW_STRIDE] * 0.5 + 0.5) * 255).round().int()
+    assert (levels - torch.tensor(upstream.PIXEL_ROW_LEVELS)).abs().max() <= PIXEL_LEVEL_TOLERANCE
 
 
 def test_image_tokens_follow_frames():

@@ -24,18 +24,14 @@ from models.experimental.alpamayo2_edge.tests.common import (
     vision_config,
 )
 from models.experimental.alpamayo2_edge.tt.vision.attention import heads_width
-from models.experimental.alpamayo2_edge.tt.vision.frames import (
-    FrameGroup,
-    FrameLayoutCache,
-    pack_group,
-    plan_groups,
-    unpad_frames,
-)
+from models.experimental.alpamayo2_edge.tt.vision.attention_layout import FrameLayoutCache
+from models.experimental.alpamayo2_edge.tt.vision.frames import FrameGroup, pack_group, plan_groups, unpad_frames
 from models.experimental.alpamayo2_edge.tt.vision.model_config import residual_grid, sharded_memory_config
 from models.experimental.alpamayo2_edge.weights import vision_state_dicts
 
-# The encoder compounds every encoder layer; the patch merger takes the encoder's output.
-ENCODER_PCC = 0.99
+# Gates below the full-depth measurements: the encoder layers' output 0.9908 to 0.9927, after the
+# post-LayerNorm 0.9978 to 0.9984; the patch merger, fed the reference's features, 0.9982 to 0.9985.
+ENCODER_PCC = 0.98
 PATCH_MERGER_PCC = 0.99
 
 
@@ -47,6 +43,8 @@ def projector_state_dict() -> dict:
     return vision_state_dicts(vision_config())[1]
 
 
+# The vision tests build only the tower: ``common.reference_model()`` also builds the 2B-parameter
+# language model in float32, about 8 GB of host memory they do not use.
 @lru_cache
 def reference_tower() -> VisionTower:
     tower = VisionTower(vision_config())
@@ -76,6 +74,14 @@ GROUP_IDS = [f"group{i}" for i in range(len(groups()))]
 @torch.no_grad()
 def reference_patch_embeddings() -> torch.Tensor:
     return reference_tower().visual.embeddings(*vision_inputs())
+
+
+@lru_cache
+@torch.no_grad()
+def reference_encoder_output() -> torch.Tensor:
+    """The encoder layers' output, before the post-LayerNorm."""
+    _, grid_thw = vision_inputs()
+    return reference_tower().visual.encoder(reference_patch_embeddings(), cu_seqlens_from_grid(grid_thw))
 
 
 @lru_cache

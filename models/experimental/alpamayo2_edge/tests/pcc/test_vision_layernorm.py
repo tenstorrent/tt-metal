@@ -25,9 +25,7 @@ def test_vision_layernorm(device, group):
     x = group_rows(reference_patch_embeddings(), group)
     expected = reference_tower().visual.encoder.layers[0].layer_norm1(x)
 
-    tt_model = TtVisionLayerNorm(
-        device, visual_state_dict(), "encoder.layers.0.layer_norm1.", vision_config().layer_norm_eps
-    )
+    tt_model = TtVisionLayerNorm(device, vision_config(), visual_state_dict(), "encoder.layers.0.layer_norm1.")
     out = tt_model(group_to_residual(x, group, device))
 
     assert_pcc(expected, group_to_host(out, group), MODULE_PCC)

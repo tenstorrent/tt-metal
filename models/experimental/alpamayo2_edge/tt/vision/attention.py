@@ -28,7 +28,7 @@ from models.experimental.alpamayo2_edge.tt.vision.model_config import (
     residual_grid,
     sharded_memory_config,
 )
-from models.experimental.alpamayo2_edge.tt.vision.frames import FrameLayout
+from models.experimental.alpamayo2_edge.tt.vision.attention_layout import FrameLayout
 from models.experimental.alpamayo2_edge.tt.vision.linear import TtVisionLinear
 
 

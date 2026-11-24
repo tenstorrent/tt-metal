@@ -9,7 +9,7 @@ import torch
 from models.experimental.alpamayo2_edge.host.generation import generate, mask_logits, sample
 from models.experimental.alpamayo2_edge.tests.common import prompt_config, text_config
 
-TEXT_TOKEN = 1000
+TEXT_TOKEN_ID = 1000
 
 
 def logits_preferring(*tokens: int) -> torch.Tensor:
@@ -41,18 +41,18 @@ def test_masks_trajectory_codes_and_end_of_text_but_not_the_hand_over():
 
 def test_banned_tokens_are_never_drawn():
     generator = torch.Generator().manual_seed(0)
-    logits = logits_preferring(*banned_tokens(), TEXT_TOKEN)
-    assert sample(logits, prompt_config(), generator, temperature=0) == TEXT_TOKEN
-    assert {sample(logits, prompt_config(), generator) for _ in range(100)} == {TEXT_TOKEN}
+    logits = logits_preferring(*banned_tokens(), TEXT_TOKEN_ID)
+    assert sample(logits, prompt_config(), generator, temperature=0) == TEXT_TOKEN_ID
+    assert {sample(logits, prompt_config(), generator) for _ in range(100)} == {TEXT_TOKEN_ID}
 
 
 def test_top_p_drops_the_unlikely_tail():
     """At temperature 1, a token holding less than 1 - top_p of the probability is never drawn."""
     logits = torch.full((text_config().vocab_size,), -torch.inf)
-    logits[[TEXT_TOKEN, TEXT_TOKEN + 1, TEXT_TOKEN + 2]] = torch.tensor([0.6, 0.39, 0.01]).log()
+    logits[[TEXT_TOKEN_ID, TEXT_TOKEN_ID + 1, TEXT_TOKEN_ID + 2]] = torch.tensor([0.6, 0.39, 0.01]).log()
     generator = torch.Generator().manual_seed(0)
     drawn = {sample(logits, prompt_config(), generator, temperature=1.0, top_p=0.98) for _ in range(500)}
-    assert drawn == {TEXT_TOKEN, TEXT_TOKEN + 1}
+    assert drawn == {TEXT_TOKEN_ID, TEXT_TOKEN_ID + 1}
 
 
 def test_stops_after_decoding_the_hand_over():
@@ -61,17 +61,17 @@ def test_stops_after_decoding_the_hand_over():
 
     def decode(token):
         decoded.append(token)
-        return logits_preferring(config.future_start_id if len(decoded) == 3 else TEXT_TOKEN)
+        return logits_preferring(config.future_start_id if len(decoded) == 3 else TEXT_TOKEN_ID)
 
-    generation = generate(logits_preferring(TEXT_TOKEN), decode, config, max_new_tokens=10, temperature=0)
-    assert generation.tokens == [TEXT_TOKEN] * 3 + [config.future_start_id]
+    generation = generate(logits_preferring(TEXT_TOKEN_ID), decode, config, max_new_tokens=10, temperature=0)
+    assert generation.tokens == [TEXT_TOKEN_ID] * 3 + [config.future_start_id]
     assert decoded == generation.tokens and generation.finished
     assert len(generation.logits) == len(generation.tokens)
 
 
 def test_stops_at_the_token_budget_unfinished():
     generation = generate(
-        logits_preferring(TEXT_TOKEN), lambda _: logits_preferring(TEXT_TOKEN), prompt_config(), max_new_tokens=5
+        logits_preferring(TEXT_TOKEN_ID), lambda _: logits_preferring(TEXT_TOKEN_ID), prompt_config(), max_new_tokens=5
     )
     assert len(generation.tokens) == 5 and not generation.finished
 
