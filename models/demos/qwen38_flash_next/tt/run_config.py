@@ -17,6 +17,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_MOE_DECODE_L1          | decode MoE routed-path intermediates in L1 | 1       |
 | QWEN38_MOE_DECODE_GLUE        | decode MoE: split view, k-sum as a matmul  | 1       |
 | QWEN38_FUSED_ROUTER_TAIL      | decode MoE router tail as one program      | 1       |
+| QWEN38_MOE_EXPERT_WEIGHTS     | routed experts: bf8 / bfp4 / bfp4-gate-up  | bf8     |
 | QWEN38_FUSED_PROJ             | fused attention / GDN input projections    | 1       |
 | QWEN38_NGRAM_PRELOAD          | n-gram table into the page cache at start  | 1       |
 | QWEN38_NGRAM_PRELOAD_WAIT_S   | most seconds startup waits for the preload | 300     |
@@ -79,6 +80,11 @@ MOE_DECODE_GLUE_ENV = "QWEN38_MOE_DECODE_GLUE"
 # eager, the traced slot decode matches HF, serving compiles nothing after start-up, and decode at ISL 8192 / batch 32
 # takes 76.0 ms per step against 78.0 ms with the multicore router (same code, 2026-11-26).
 FUSED_ROUTER_TAIL_ENV = "QWEN38_FUSED_ROUTER_TAIL"
+# The routed experts' weight format (tt/moe.py EXPERT_WEIGHTS): bf8 (gate / up / down bf8_b), bfp4 (all
+# bfp4_b) or bfp4-gate-up (gate / up bfp4_b, down bf8_b). Decode and the sparse prefill read the same weights, so one
+# format serves both and no second copy is kept. bf8 until the accuracy evaluation passes for a bfp4 format.
+MOE_EXPERT_WEIGHTS_ENV = "QWEN38_MOE_EXPERT_WEIGHTS"
+EXPERT_WEIGHT_FORMATS = ("bf8", "bfp4", "bfp4-gate-up")
 # One input-projection matmul per layer: the GDN's [qkv | z | a | b] and the one-user-per-chip attention's
 # [q | k | v | gate] weights, interleaved in DRAM (Galaxy sets no DRAM-sharded weights, which used to turn both off).
 FUSED_PROJ_ENV = "QWEN38_FUSED_PROJ"
@@ -135,6 +141,7 @@ SWITCH_ENVS = (
     MOE_DECODE_L1_ENV,
     MOE_DECODE_GLUE_ENV,
     FUSED_ROUTER_TAIL_ENV,
+    MOE_EXPERT_WEIGHTS_ENV,
     FUSED_PROJ_ENV,
     NGRAM_PRELOAD_ENV,
     NGRAM_PRELOAD_WAIT_ENV,
@@ -289,6 +296,14 @@ def env_int(name, default, environ=None):
         raise ValueError(f"{name}={raw!r}: expected an integer") from None
 
 
+def expert_weights(environ=None):
+    """The routed experts' weight format (QWEN38_MOE_EXPERT_WEIGHTS), bf8 when unset; another value raises."""
+    raw = _environ(environ).get(MOE_EXPERT_WEIGHTS_ENV) or "bf8"
+    if raw not in EXPERT_WEIGHT_FORMATS:
+        raise ValueError(f"{MOE_EXPERT_WEIGHTS_ENV}={raw!r}: expected one of {', '.join(EXPERT_WEIGHT_FORMATS)}")
+    return raw
+
+
 def hf_overrides(environ=None):
     """The QWEN38_HF_OVERRIDES value as set (the JSON of vLLM's --hf-overrides, or 'none'), None when unset."""
     return _environ(environ).get(HF_OVERRIDES_ENV) or None
@@ -358,6 +373,7 @@ class RunConfig:
     moe_decode_l1: bool = True
     moe_decode_glue: bool = True
     fused_router_tail: bool = True
+    moe_expert_weights: str = "bf8"
     fused_projections: bool = True
     ngram_preload: bool = True
     ngram_preload_wait_s: int = DEFAULT_NGRAM_PRELOAD_WAIT_S
@@ -443,6 +459,7 @@ class RunConfig:
             moe_decode_l1=env_flag(MOE_DECODE_L1_ENV, default=True, environ=environ),
             moe_decode_glue=env_flag(MOE_DECODE_GLUE_ENV, default=True, environ=environ),
             fused_router_tail=env_flag(FUSED_ROUTER_TAIL_ENV, default=True, environ=environ),
+            moe_expert_weights=expert_weights(environ),
             fused_projections=env_flag(FUSED_PROJ_ENV, default=True, environ=environ),
             ngram_preload=env_flag(NGRAM_PRELOAD_ENV, default=True, environ=environ),
             ngram_preload_wait_s=int(_environ(environ).get(NGRAM_PRELOAD_WAIT_ENV) or cls.ngram_preload_wait_s),
@@ -476,6 +493,7 @@ class RunConfig:
         args.moe_decode_l1 = self.moe_decode_l1
         args.moe_decode_glue = self.moe_decode_glue
         args.moe_fused_router_tail = self.fused_router_tail
+        args.moe_expert_weights = self.moe_expert_weights
         args.boundary_fused = self.fused_boundary
         args.moe_sparse_fabric2d = self.sparse_fabric2d
         args.moe_decode_matmul_configs = self.decode_matmul_configs
@@ -565,6 +583,7 @@ def _boundary_mode(layer):
 def active_config(model, traced, sample_on_device=False):
     """What the built model runs, read from its layers (so a test that changes a layer shows here too).
     traced: the decode replays captured traces. sample_on_device: tokens are selected on the device."""
+    from models.demos.qwen38_flash_next.tt.moe import expert_weights_name
     from models.demos.qwen38_flash_next.tt.slot_trace import TRACE_REGION_SIZE, trace_region_bytes
 
     layers = model.layers
@@ -589,6 +608,8 @@ def active_config(model, traced, sample_on_device=False):
         "moe_decode_l1": _on_off(_same(c.decode_l1 for c in moe)),
         "moe_decode_glue": _on_off(_same(c.decode_glue for c in moe)),
         "fused_router_tail": _on_off(_same(getattr(c, "fused_router_tail", False) for c in moe)),
+        # The routed experts' weight format the layers were built with (tt/moe.py EXPERT_WEIGHTS).
+        "moe_expert_weights": _same(expert_weights_name(c) for c in moe) or "n/a",
         # One input-projection matmul per GDN ([qkv | z | a | b]) and attention ([q | k | v | gate]) layer.
         "fused_projections": _on_off(
             _same(

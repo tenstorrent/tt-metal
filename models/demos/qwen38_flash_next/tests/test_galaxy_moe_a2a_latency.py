@@ -34,8 +34,11 @@ from models.demos.qwen38_flash_next.perf import instrument
 from models.demos.qwen38_flash_next.tests import hf_reference as ref
 from models.demos.qwen38_flash_next.tests.galaxy import GALAXY_MESH, parametrize_galaxy, to_rows
 from models.demos.qwen38_flash_next.tt.moe import (
+    EXPERT_WEIGHTS,
     MoEConfig,
     Qwen38MoE,
+    down_program_config,
+    split_experts,
     weight_selector_constants,
     weighted_sum_eltwise,
     weighted_sum_over_k,
@@ -316,3 +319,91 @@ def test_router_tail_latency(mesh_device, target, router):
         flush=True,
     )
     _free([x])
+
+
+# Device time of the parts the routed experts' weight format changes, per format (tt/moe.py EXPERT_WEIGHTS)
+# and math fidelity (MoEConfig.expert_lofi), with the serving decode switches (decode_l1, decode_glue):
+#
+#   gate     one gate projection [m, H] x [H, 16 * I] (the 17 Nov reference: 75.6 us at m = 32, bf8_b, HiFi2)
+#   experts  gate, up, SiLU-multiply, the expert split and the batched down projection, as _routed_partial runs them
+#   routed   Qwen38MoE._routed_partial (dispatch, experts, combine)
+#   moe      Qwen38MoE.forward
+#
+#   pytest models/demos/qwen38_flash_next/tests/test_galaxy_moe_a2a_latency.py -k expert_weights -s \
+#       | grep MOE_EXPERT_WEIGHTS_LATENCY
+EXPERT_WEIGHT_CASES = [
+    pytest.param(weights, lofi, id=f"{weights}-{'lofi' if lofi else 'hifi2'}")
+    for weights in EXPERT_WEIGHTS
+    for lofi in (False, True)
+]
+
+
+def _dense_experts(moe, h, n):
+    """The dense routed experts of _routed_partial on h [1, 1, m, H] (TILE) -> the down output [1, epd, m, H]."""
+    cfg, epd, m = moe.cfg, moe.experts_per_device, h.shape[-2]
+    mem = moe._routed_memory_config(m)
+    gate = ttnn.matmul(h, moe.w_gate, compute_kernel_config=moe.expert_compute, memory_config=mem)
+    up = ttnn.matmul(h, moe.w_up, compute_kernel_config=moe.expert_compute, memory_config=mem)
+    act = ttnn.mul(gate, up, input_tensor_a_activations=[ttnn.UnaryOpType.SILU], memory_config=mem)
+    ttnn.deallocate(gate)
+    ttnn.deallocate(up)
+    per_expert, act = split_experts(act, epd, cfg.inter, mem, as_view=cfg.decode_glue and m == ttnn.TILE_SIZE)
+    out = ttnn.matmul(
+        per_expert,
+        moe.w_down,
+        program_config=down_program_config(n, m, cfg.inter, cfg.hidden, moe.grid),
+        compute_kernel_config=moe.expert_compute,
+        memory_config=mem,
+    )
+    ttnn.deallocate(act)
+    return out
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_BYTES)
+@pytest.mark.parametrize("tokens_per_row", [SLOT_DECODE_TOKENS_PER_ROW, 32], ids=["slot-decode", "32-per-row"])
+@pytest.mark.parametrize("weights, lofi", EXPERT_WEIGHT_CASES)
+@pytest.mark.parametrize("target", ["gate", "experts", "routed", "moe"])
+def test_expert_weights_latency(mesh_device, target, weights, lofi, tokens_per_row):
+    rows = mesh_device.shape[0]
+    cfg = ref.text_config()
+    gate_up_dtype, down_dtype = EXPERT_WEIGHTS[weights]
+    moe_cfg = MoEConfig(
+        hidden=cfg.hidden_size,
+        n_experts=cfg.num_experts,
+        top_k=cfg.num_experts_per_tok,
+        inter=cfg.moe_intermediate_size,
+        shared_inter=cfg.shared_expert_intermediate_size,
+        norm_topk_prob=cfg.norm_topk_prob,
+        decode_l1=True,
+        decode_glue=True,
+        expert_dtype=gate_up_dtype,
+        expert_down_dtype=down_dtype,
+        expert_lofi=lofi,
+    )
+    moe = Qwen38MoE(mesh_device, moe_cfg, ref.state_dict(ref.moe(cfg)))
+    x = to_rows(mesh_device, torch.randn(rows, 1, tokens_per_row, cfg.hidden_size).to(torch.bfloat16))
+    indices, weights_tt = moe.route(x)
+    keep = [x, indices, weights_tt]
+    m = tokens_per_row * moe.ep_size
+    if target in ("gate", "experts"):
+        # The dispatched rows' activations as the experts read them (values do not change the time).
+        mem = moe._routed_memory_config(m)
+        h = to_rows(mesh_device, torch.randn(rows, 1, m, cfg.hidden_size).to(torch.bfloat16), memory_config=mem)
+        keep.append(h)
+        if target == "gate":
+            call = lambda: ttnn.matmul(h, moe.w_gate, compute_kernel_config=moe.expert_compute, memory_config=mem)
+        else:
+            call = lambda: _dense_experts(moe, h, tokens_per_row)
+    elif target == "routed":
+        call = lambda: moe._routed_partial(x, indices, weights_tt)
+    else:
+        call = lambda: moe.forward(x)
+
+    ms = replay_ms(mesh_device, call)
+    print(
+        f"MOE_EXPERT_WEIGHTS_LATENCY target={target} weights={weights} fidelity={'lofi' if lofi else 'hifi2'} "
+        f"tokens_per_row={tokens_per_row} m={m} us_per_call={ms * 1e3:.1f} ms_per_48_layers={ms * 48:.2f}",
+        flush=True,
+    )
+    _free(keep)

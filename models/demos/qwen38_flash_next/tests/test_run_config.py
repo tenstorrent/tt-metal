@@ -39,6 +39,7 @@ def test_defaults_without_any_variable():
         "moe_decode_l1": True,
         "moe_decode_glue": True,
         "fused_router_tail": True,
+        "moe_expert_weights": "bf8",
         "fused_projections": True,
         "ngram_preload": True,
         "ngram_preload_wait_s": 300,
@@ -86,6 +87,42 @@ def test_each_switch_reads_its_variable(env, field):
     for raw, value in (("1", True), ("0", False)):
         assert RunConfig.from_env({env: raw}).as_dict() == {**default, field: value}
     assert RunConfig.from_env({env: ""}).as_dict() == default  # empty = unset
+
+
+def test_the_expert_weight_format(expect_error):
+    """QWEN38_MOE_EXPERT_WEIGHTS picks the routed experts' dtypes (gate / up, down) through MoEConfig.from_args; bf8
+    when unset; an unknown name raises. The names are the ones tt/moe.py knows."""
+    import ttnn
+    from models.demos.qwen38_flash_next.tt.moe import DEFAULT_EXPERT_WEIGHTS, EXPERT_WEIGHTS, expert_weights_name
+
+    assert set(rc.EXPERT_WEIGHT_FORMATS) == set(EXPERT_WEIGHTS)
+    assert RunConfig().moe_expert_weights == DEFAULT_EXPERT_WEIGHTS == "bf8"
+    assert RunConfig.from_env({rc.MOE_EXPERT_WEIGHTS_ENV: ""}) == RunConfig()
+    expected = {
+        "bf8": (ttnn.bfloat8_b, ttnn.bfloat8_b),
+        "bfp4": (ttnn.bfloat4_b, ttnn.bfloat4_b),
+        "bfp4-gate-up": (ttnn.bfloat4_b, ttnn.bfloat8_b),
+    }
+    dims = dict(
+        dim=2560,
+        moe_num_experts=512,
+        moe_top_k=10,
+        moe_intermediate_size=640,
+        moe_shared_intermediate_size=2560,
+        moe_norm_topk_prob=True,
+    )
+    for name, dtypes in expected.items():
+        config = RunConfig.from_env({rc.MOE_EXPERT_WEIGHTS_ENV: name})
+        assert config.as_dict() == {**RunConfig().as_dict(), "moe_expert_weights": name}
+        args = SimpleNamespace(**dims)
+        config.apply_to_args(args)
+        cfg = MoEConfig.from_args(args)
+        assert (cfg.expert_dtype, cfg.expert_down_dtype) == dtypes
+        assert expert_weights_name(cfg) == name
+    with expect_error(ValueError, "QWEN38_MOE_EXPERT_WEIGHTS='bf4'"):
+        RunConfig.from_env({rc.MOE_EXPERT_WEIGHTS_ENV: "bf4"})
+    with expect_error(ValueError, "expected one of"):
+        MoEConfig.from_args(SimpleNamespace(**dims, moe_expert_weights="fp8"))
 
 
 def test_the_fused_boundary_needs_the_fused_hyper_connections(expect_error):
@@ -363,6 +400,7 @@ def test_active_config_reads_the_built_model(monkeypatch):
         "moe_decode_l1": "off",
         "moe_decode_glue": "off",
         "fused_router_tail": "off",
+        "moe_expert_weights": "bf8",
         "fused_projections": "off",
         "ngram_preload": "off",
         "fused_boundary": "off",
