@@ -83,13 +83,6 @@ class _Win:
 
                     signpost("PREFILL_END")
                     ttnn.ReadDeviceProfiler(md)
-                    kd = os.environ.get("TT_OPT_KPROF_DIR")
-                    if kd:  # fast kernel-sum mode (no Tracy): keep the device report of exactly this window
-                        import glob
-                        import shutil
-
-                        fs = glob.glob("/home/container_app_user/tt-metal/generated/profiler/**/cpp_device_perf_report.csv", recursive=True)
-                        shutil.copy(max(fs, key=os.path.getmtime), os.path.join(kd, "window.csv"))
                 self.rec.append((t1 - t0, t2 - t0))
             if self.capture and self.on:
                 devs = ttnn.get_device_tensors(x4)
