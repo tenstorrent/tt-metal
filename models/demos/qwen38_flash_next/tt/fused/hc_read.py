@@ -14,6 +14,11 @@ Program A (hc_read_a):
   partial to di reducer (j, g) of its worker group g; each sums its group's partials in fp32 (SFPU), and the root
   (g = 0) adds the other groups' sums, then makes act = silu(di) (a low-rank tile) or gains = sigmoid(di) (the inject
   tile), bf16 once.
+- optional write stage in front (Task 113, the decode block boundary, tt/fused/boundary.py): with write=WriteStage(y,
+  gains) each worker first makes its tiles of h' = h + y * 2 g_s (the addcmul of tt/fused/hc_write.py, rounded to bf16
+  once from the fp32 dest), writes them to the new residual and normalizes h' straight from L1: the separate write
+  program and its DRAM round trip go away. An fp32 y (GDN) is rounded to bf16 inside the program, by the SFPU
+  conversion ttnn.typecast runs, before the multiply: the separate typecast goes away too.
 
 Program B (hc_read_b): each worker's gate = sigmoid(act @ W_up[:, its columns]), gated = gate * xn, and the stream sum
 on the stream-0 worker of each hidden column.
@@ -22,8 +27,10 @@ The rounding points follow the chain's; the summation order does not, so the res
 """
 
 import struct
+from dataclasses import dataclass
 
 import ttnn
+from models.demos.qwen38_flash_next.tt.fused import hc_write
 from models.demos.qwen38_flash_next.tt.fused import program as fp
 
 NAME = "hc_read"
@@ -135,16 +142,65 @@ def supports(h, scale, w_di, w_up, streams, inject):
     return width_tiles // TILES_PER_WORKER + ndi <= grid.x * grid.y
 
 
-def hc_read_a(h, scale, w_di, streams, eps, inject):
-    """Program A of the read. h [1, 1, N, S*H] bf16 (one tile row), scale [1, 1, 1, S*H] fp32 TILE ((1 + w) / S per
-    stream, row 0), w_di [1, 1, S*H, 32*ndi] bf16; inject: the last tile of di = xn @ w_di holds the inject logits
-    (attention / MoE hyper-connection), else the final mixer -> (xn [1, 1, N, S*H] bf16, each stream RMS-normalized and
-    scaled; act [1, 1, N, 32*nlr] bf16, silu of the low-rank tiles of di; gains [1, 1, N, 32] bf16, sigmoid of the
-    inject logits, or None)."""
-    mesh = h.device()
-    grid = mesh.compute_with_storage_grid_size()
-    hidden_tiles = h.shape[-1] // fp.TILE // streams
-    ndi = w_di.shape[-1] // fp.TILE
+# The write stage in front of the norm (Task 113, tt/fused/boundary.py): hc_read_a(write=WriteStage(y, gains)).
+# cb_block takes y's dtype (write_cbs).
+WRITE_CBS = {
+    "cb_res": (18, ttnn.bfloat16, TILES_PER_WORKER),  # the residual's tiles (the norm reads h' from cb_x instead)
+    "cb_block": (19, ttnn.bfloat16, TILES_PER_WORKER),  # the block output's tiles of the worker's hidden columns
+    "cb_gain": (20, ttnn.bfloat16, 1),  # the write's gains, the worker's stream in column 0
+    "cb_hout": (21, ttnn.bfloat16, TILES_PER_WORKER),  # h' for the new residual (the writer)
+}
+# The reader moves the stream's gain within one 16x16 face (kernels/hc_read/norm_reader.cpp): at most 16 streams.
+MAX_WRITE_STREAMS = 16
+# The block output dtypes the write stage takes: bf16, or fp32 (the GDN's all-reduced output), which the compute
+# unpacks into the fp32 dest and rounds to bf16 with ttnn.typecast's own conversion before the multiply.
+WRITE_BLOCK_DTYPES = (ttnn.bfloat16, ttnn.float32)
+
+
+def write_cbs(block_dtype):
+    """WRITE_CBS with cb_block in the block output's dtype."""
+    if block_dtype not in WRITE_BLOCK_DTYPES:
+        raise ValueError(f"the write stage takes a bf16 or fp32 block output, got {block_dtype}")
+    index, _, pages = WRITE_CBS["cb_block"]
+    return dict(WRITE_CBS, cb_block=(index, block_dtype, pages))
+
+
+@dataclass(frozen=True)
+class WriteStage:
+    """The hyper-connection write folded in front of the read: h' = h + y * 2 g_s per stream (tt/fused/hc_write.py's
+    addcmul), h' written out and kept in L1 as the norm's input. y [1, 1, N, H] bf16 or fp32 (the block output,
+    reduced; fp32 is rounded to bf16 first, as ttnn.typecast rounds it), gains [1, 1, N, 32] bf16 (the previous read's:
+    sigmoid of the inject logits in columns 0..S-1)."""
+
+    y: object
+    gains: object
+
+
+@dataclass(frozen=True)
+class ReadAIO:
+    """Buffer addresses and TensorAccessor compile-time args of program A's tensors, by name: h, scale, w_di, xn, act,
+    gains (the read's output; act again for the final mixer) and, with a write stage, y, write_gains, h_out."""
+
+    addresses: dict
+    accessors: dict
+
+
+def write_columns(worker, cps):
+    """(stream, first hidden tile) of a worker in the layout of layout(): its tiles are hidden columns
+    (worker % cps) * TILES_PER_WORKER ... of stream worker // cps."""
+    return worker // cps, (worker % cps) * TILES_PER_WORKER
+
+
+def read_a_program(grid, noc_xy, streams, hidden_tiles, ndi, eps, inject, io, write=False, block_dtype=ttnn.bfloat16):
+    """Program A as (kernels, CBs, semaphores) for generic_op, from the tensors' addresses and accessor args (io,
+    ReadAIO) only: no device access, so it is built and checked on the host. noc_xy(core) -> the NoC x, y of a logical
+    worker core. write: with the write stage (io has y, write_gains and h_out); block_dtype: y's dtype
+    (WRITE_BLOCK_DTYPES)."""
+    if write and streams > MAX_WRITE_STREAMS:
+        raise ValueError(f"the write stage takes at most {MAX_WRITE_STREAMS} streams, got {streams}")
+    block_cbs = write_cbs(block_dtype)
+    block_fp32 = int(write and block_dtype == ttnn.float32)
+    addr, acc = io.addresses, io.accessors
     nlr = ndi - int(inject)
     if nlr < 1:
         raise ValueError(f"W_di has {ndi} tiles: no low-rank tile besides the inject one (inject {inject})")
@@ -156,19 +212,8 @@ def hc_read_a(h, scale, w_di, streams, eps, inject):
     flat_reducers = [c for group in reducers for c in group]
     worker_cores, reducer_cores = _ranges(workers), _ranges(flat_reducers)
     all_cores = _ranges(workers + flat_reducers)
-    xy = [fp.noc_xy(mesh, c) for c in workers]
-    group_xy = [[v for c in group for v in fp.noc_xy(mesh, c)] for group in reducers]
-    xn = ttnn.allocate_tensor_on_device(h.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, h.memory_config())
-    act = ttnn.allocate_tensor_on_device(
-        ttnn.Shape([1, 1, h.shape[-2], nlr * fp.TILE]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, h.memory_config()
-    )
-    gains = (
-        ttnn.allocate_tensor_on_device(
-            ttnn.Shape([1, 1, h.shape[-2], fp.TILE]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, h.memory_config()
-        )
-        if inject
-        else act  # unused: no reducer writes gains without an inject tile
-    )
+    xy = [noc_xy(c) for c in workers]
+    group_xy = [[v for c in group for v in noc_xy(c)] for group in reducers]
 
     pages = {
         "cps": cps,
@@ -177,7 +222,7 @@ def hc_read_a(h, scale, w_di, streams, eps, inject):
         "group": max(b - a for a, b in zip(bounds, bounds[1:])),
         "subs": max(groups - 1, 1),
     }
-    named = {name: index for name, (index, _, _) in {**WORKER_CBS, **SHARED_CBS, **REDUCER_CBS}.items()}
+    named = {name: index for name, (index, _, _) in {**WORKER_CBS, **SHARED_CBS, **REDUCER_CBS, **WRITE_CBS}.items()}
     named.update(
         tpc=TILES_PER_WORKER,
         cps=cps,
@@ -189,6 +234,8 @@ def hc_read_a(h, scale, w_di, streams, eps, inject):
         sem_sub=SEM_SUB,
         inv_h=_f32_bits(1.0 / (hidden_tiles * fp.TILE)),
         eps=_f32_bits(eps),
+        fuse_write=int(write),
+        block_fp32=block_fp32,
     )
     reader_args, writer_args, compute_args = [], [], []
     for k, core in enumerate(workers):
@@ -196,25 +243,14 @@ def hc_read_a(h, scale, w_di, streams, eps, inject):
         reducer = (k // cps) * cps
         is_reducer = int(k == reducer)
         group = next(g for g in range(groups) if k < bounds[g + 1])
-        reader_args.append(
-            (core, [h.buffer_address(), scale.buffer_address(), first, is_reducer, w_di.buffer_address()])
-        )
+        reader = [addr["h"], addr["scale"], first, is_reducer, addr["w_di"]]
+        if write:
+            reader += [addr["y"], addr["write_gains"], *write_columns(k, cps)]
+        reader_args.append((core, reader))
         stream_xy = [v for j in range(reducer, reducer + cps) for v in xy[j]] if is_reducer else []
-        writer_args.append(
-            (
-                core,
-                [
-                    xn.buffer_address(),
-                    first,
-                    *xy[reducer],
-                    k - reducer,
-                    is_reducer,
-                    k - bounds[group],
-                    *group_xy[group],
-                    *stream_xy,
-                ],
-            )
-        )
+        writer = [addr["xn"], first, *xy[reducer], k - reducer, is_reducer, k - bounds[group], *group_xy[group]]
+        writer += stream_xy + ([addr["h_out"]] if write else [])
+        writer_args.append((core, writer))
         compute_args.append((core, [is_reducer]))
 
     dsum_reader, dsum_writer, dsum_compute = [], [], []
@@ -229,34 +265,41 @@ def hc_read_a(h, scale, w_di, streams, eps, inject):
                     core,
                     [
                         is_root,
-                        *fp.noc_xy(mesh, reducers[0][j]),
+                        *noc_xy(reducers[0][j]),
                         g - 1 if g else NO_SLOT,  # unused by the root
-                        act.buffer_address(),
-                        gains.buffer_address(),
+                        addr["act"],
+                        addr["gains"],
                         0 if is_gain else j,
-                        is_gain,
-                    ],
+                    ]
+                    + [is_gain],
                 )
             )
 
+    # Without the write stage the kernels still take the y / gains / h' accessor args (placeholders, never used): a
+    # TensorAccessorArgs past the last compile-time arg does not compile even where it is not read.
+    write_acc = acc["y"] + acc["write_gains"] if write else acc["h"] + acc["h"]
+    hout_acc = acc["h_out"] if write else acc["xn"]
     kernels = [
         fp.reader_kernel(
             A_KERNELS["reader"],
             worker_cores,
-            fp.accessor_args(h) + fp.accessor_args(scale) + fp.accessor_args(w_di),
+            acc["h"] + acc["scale"] + acc["w_di"] + write_acc,
             reader_args,
             named=named,
         ),
-        fp.writer_kernel(A_KERNELS["writer"], worker_cores, fp.accessor_args(xn), writer_args, named=named),
-        fp.compute_kernel(A_KERNELS["compute"], worker_cores, compute_args, named=named, fp32_dest=True),
-        fp.reader_kernel(DSUM_KERNELS["reader"], reducer_cores, [], dsum_reader, named=named),
-        fp.writer_kernel(
-            DSUM_KERNELS["writer"],
-            reducer_cores,
-            fp.accessor_args(act) + fp.accessor_args(gains),
-            dsum_writer,
+        fp.writer_kernel(A_KERNELS["writer"], worker_cores, acc["xn"] + hout_acc, writer_args, named=named),
+        fp.compute_kernel(
+            A_KERNELS["compute"],
+            worker_cores,
+            compute_args,
             named=named,
+            fp32_dest=True,
+            # An fp32 block output unpacked straight into the fp32 dest: the FPU path would truncate it to tf32 before
+            # the rounding to bf16 (ttnn.typecast unpacks it the same way).
+            unpack_to_dest_fp32=[block_cbs["cb_block"][0]] if block_fp32 else (),
         ),
+        fp.reader_kernel(DSUM_KERNELS["reader"], reducer_cores, [], dsum_reader, named=named),
+        fp.writer_kernel(DSUM_KERNELS["writer"], reducer_cores, acc["act"] + acc["gains"], dsum_writer, named=named),
         fp.compute_kernel(
             DSUM_KERNELS["compute"],
             reducer_cores,
@@ -271,17 +314,79 @@ def hc_read_a(h, scale, w_di, streams, eps, inject):
         return [fp.cb_descriptor(index, dtype, pages.get(p, p), cores) for index, dtype, p in table.values()]
 
     descriptors = cbs(WORKER_CBS, worker_cores) + cbs(SHARED_CBS, all_cores) + cbs(REDUCER_CBS, reducer_cores)
+    if write:
+        descriptors += cbs(block_cbs, worker_cores)
     sems = [
         fp.semaphore(SEM_GATHER, worker_cores),
         fp.semaphore(SEM_R, worker_cores),
         fp.semaphore(SEM_D, all_cores),
         fp.semaphore(SEM_SUB, reducer_cores),
     ]
+    return kernels, descriptors, sems
+
+
+def hc_read_a(h, scale, w_di, streams, eps, inject, write=None):
+    """Program A of the read. h [1, 1, N, S*H] bf16 (one tile row), scale [1, 1, 1, S*H] fp32 TILE ((1 + w) / S per
+    stream, row 0), w_di [1, 1, S*H, 32*ndi] bf16; inject: the last tile of di = xn @ w_di holds the inject logits
+    (attention / MoE hyper-connection), else the final mixer -> (xn [1, 1, N, S*H] bf16, each stream RMS-normalized and
+    scaled; act [1, 1, N, 32*nlr] bf16, silu of the low-rank tiles of di; gains [1, 1, N, 32] bf16, sigmoid of the
+    inject logits, or None).
+    write (WriteStage, Task 113): the read runs on h' = h + y * 2 g_s instead of h, and returns (h', xn, act, gains)
+    with h' [1, 1, N, S*H] bf16 like h (the separate hc_write's addcmul, rounded once from the fp32 dest)."""
+    mesh = h.device()
+    grid = mesh.compute_with_storage_grid_size()
+    hidden_tiles = h.shape[-1] // fp.TILE // streams
+    ndi = w_di.shape[-1] // fp.TILE
+    nlr = ndi - int(inject)
+    rows = h.shape[-2]
+
+    def allocate(width):
+        return ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, rows, width]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, h.memory_config()
+        )
+
+    xn = allocate(h.shape[-1])
+    act = allocate(nlr * fp.TILE)
+    gains = allocate(fp.TILE) if inject else act  # unused without an inject tile: no reducer writes it
+    tensors = {"h": h, "scale": scale, "w_di": w_di, "xn": xn, "act": act, "gains": gains}
+    inputs = [h, scale, w_di]
     outputs = [xn, act, gains] if inject else [xn, act]
-    fp.run([h, scale, w_di, *outputs], kernels, descriptors, sems)
+    if write is not None:
+        if not write_supports(h, write.y, write.gains, streams):
+            raise ValueError(
+                "the write stage takes one tile row of interleaved TILE residual and gains (bf16) and y (bf16 or fp32)"
+            )
+        h_out = allocate(h.shape[-1])
+        tensors.update(y=write.y, write_gains=write.gains, h_out=h_out)
+        inputs += [write.y, write.gains]
+        outputs = [h_out] + outputs
+    io = ReadAIO(
+        addresses={k: t.buffer_address() for k, t in tensors.items()},
+        accessors={k: fp.accessor_args(t) for k, t in tensors.items()},
+    )
+    kernels, descriptors, sems = read_a_program(
+        grid,
+        lambda core: fp.noc_xy(mesh, core),
+        streams,
+        hidden_tiles,
+        ndi,
+        eps,
+        inject,
+        io,
+        write=write is not None,
+        block_dtype=ttnn.bfloat16 if write is None else write.y.dtype,
+    )
+    fp.run(inputs + outputs, kernels, descriptors, sems)
     for t in outputs:
         t.update_tensor_topology(h.tensor_topology())
-    return xn, act, (gains if inject else None)
+    result = (xn, act, (gains if inject else None))
+    return result if write is None else (outputs[0], *result)
+
+
+def write_supports(h, y, gains, streams):
+    """Whether the write stage takes these operands: those of the separate write (hc_write.supports: one tile row of
+    interleaved bf16 TILE, y one stream wide, one gains tile), y in bf16 or fp32 (WRITE_BLOCK_DTYPES)."""
+    return hc_write.supports(h, y, gains, streams, block_dtypes=WRITE_BLOCK_DTYPES)
 
 
 B_KERNELS = {k: fp.kernel_source(NAME, f"gate_{k}.cpp") for k in ("reader", "compute", "writer")}

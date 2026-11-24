@@ -25,14 +25,17 @@ CBS = {"cb_res": 0, "cb_block": 1, "cb_gain": 2, "cb_out": 16}
 CB_PAGES = 2  # double-buffered: the reader fetches the next unit while compute runs
 
 
-def supports(h, y, gains, streams):
+def supports(h, y, gains, streams, block_dtypes=(ttnn.bfloat16,)):
     """Whether hc_write(h, y, gains, streams) takes these operands: one tile row of interleaved bf16 TILE tensors (DRAM
     or L1), h exactly `streams` streams as wide as y. Otherwise HyperConnection keeps the unfused chain (prefill). A
-    block output in fp32 (GDN) is rounded to bf16 before, as for the chain."""
+    block output in fp32 (GDN) is rounded to bf16 before, as for the chain. block_dtypes: the dtypes y may have (a
+    program that rounds an fp32 y itself, hc_read.WriteStage, takes fp32 as well)."""
     tensors = (h, y, gains)
     return (
         all(fp.is_row_tile(t) for t in tensors)
-        and all(t.dtype == ttnn.bfloat16 and t.layout == ttnn.TILE_LAYOUT for t in tensors)
+        and h.dtype == gains.dtype == ttnn.bfloat16
+        and y.dtype in block_dtypes
+        and all(t.layout == ttnn.TILE_LAYOUT for t in tensors)
         and all(not t.is_sharded() for t in tensors)
         and h.shape[-2] == y.shape[-2] == gains.shape[-2]
         and h.shape[-1] == streams * y.shape[-1]
