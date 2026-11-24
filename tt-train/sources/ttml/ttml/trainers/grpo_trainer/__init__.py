@@ -18,6 +18,7 @@ from .grpo_trainer import (
     get_grpo_config,
     iter_micro_batch,
     layout_microbatch,
+    mask_truncated,
     place_old_nlog_probs,
     policy_nlog_probs,
     save_checkpoint,
