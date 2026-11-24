@@ -119,23 +119,26 @@ def test_expand_streams_copies_embedding(mesh_device):
     ids=["decode17", "decode32", "boundary64", "boundary65", "prefill128"],
 )
 @pytest.mark.parametrize("combine", [True, False], ids=["block", "final"])
-def test_ten83_balanced_stream_reduction(mesh_device, tokens, combine):
+def test_ten83_balanced_stream_reduction(mesh_device, tokens, combine, monkeypatch):
     """TEN-83: balanced FP32 stream reduction versus sequential baseline."""
     cfg = ref.text_config()
     hf_hc = ref.hyper_connection(cfg, seed=83, combine=combine)
+    monkeypatch.setenv("QWEN38_BALANCED_STREAM_REDUCE", "0")
     hc = _hc(mesh_device, cfg, hf_hc, combine=combine)
+    assert hc.balanced_stream_reduce is False
 
     h, _ = _inputs(mesh_device.shape[0], tokens, cfg, seed=83)
     h_tt = to_rows(mesh_device, h[:, None])
 
-    hc.balanced_stream_reduce = False
     if combine:
         baseline, baseline_gains = hc.forward_pre(h_tt)
     else:
         baseline = hc.mix(h_tt)
         baseline_gains = None
 
-    hc.balanced_stream_reduce = True
+    monkeypatch.setenv("QWEN38_BALANCED_STREAM_REDUCE", "1")
+    hc = _hc(mesh_device, cfg, hf_hc, combine=combine)
+    assert hc.balanced_stream_reduce is True
     if combine:
         optimized, optimized_gains = hc.forward_pre(h_tt)
     else:

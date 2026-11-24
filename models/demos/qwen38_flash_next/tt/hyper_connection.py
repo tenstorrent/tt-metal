@@ -30,6 +30,7 @@ With fused=True (QWEN38_FUSED_HC, tt/run_config.py), a decode step (one tile row
 order) and the write as one (tt/fused/hc_write.py, bitwise equal to the chain below); prefill keeps the chain.
 """
 
+import os
 from pathlib import Path
 
 import torch
@@ -142,6 +143,12 @@ class HyperConnection:
         self.norm_scale = self.norm_scale_all = None  # norm_scale_all: the fused read's (see fused)
         self.hidden = hidden
         self.hc_count = hc_count
+
+        # TEN-83: independently configurable stream reduction.
+        self.balanced_stream_reduce = os.getenv("QWEN38_BALANCED_STREAM_REDUCE", "0") == "1"
+        if self.balanced_stream_reduce and self.hc_count != 4:
+            raise ValueError("Balanced stream reduction requires hc_count=4, " f"got hc_count={self.hc_count}")
+
         self.lowrank = hc_lowrank
         self.eps = eps
         self.combine = combine
@@ -261,7 +268,9 @@ class HyperConnection:
         ttnn.deallocate(xn)
 
         # Sum of the streams accumulated in fp32 (HF takes the mean in fp32), rounded to bf16 once.
-        if getattr(self, "balanced_stream_reduce", False) and self.hc_count == 4:
+        if self.balanced_stream_reduce:
+            if self.hc_count != 4:
+                raise ValueError("Balanced stream reduction requires hc_count=4, " f"got hc_count={self.hc_count}")
             # TEN-83: balanced four-stream FP32 reduction.
             # Reduces serial addition depth from 3 to 2.
             streams = [self._stream(gated, s) for s in range(4)]

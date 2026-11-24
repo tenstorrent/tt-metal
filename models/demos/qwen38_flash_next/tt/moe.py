@@ -452,10 +452,14 @@ class Qwen38MoE:
         finally:
             tensors = [
                 bf16,
-                row_major,
                 indices16,
                 indices16_tiled,
             ]
+
+            # TEN-83: row_major may alias bf16 when no layout
+            # conversion is required. Deallocate it only once.
+            if row_major is not bf16:
+                tensors.append(row_major)
 
             if not success:
                 tensors.extend([refined_ids, selected])
