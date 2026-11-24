@@ -16,7 +16,7 @@ from models.tt_dit.layers.conv2d import Conv2d
 from models.tt_dit.layers.linear import ColParallelLinear, RowParallelLinear, _apply_activation_fn
 from models.tt_dit.layers.module import Module, ModuleList, Parameter
 from models.tt_dit.layers.normalization import DistributedGroupNorm, DistributedRMSNorm, GroupNorm, RMSNorm
-from models.tt_dit.parallel.manager import CCLManager
+from models.tt_dit.parallel.manager import AG_LARGE_ROWS, CCLManager
 from models.tt_dit.utils import tensor
 from models.tt_dit.utils.conv3d import aligned_channels, get_conv3d_config
 from models.tt_dit.utils.substate import rename_substate
@@ -90,10 +90,13 @@ def _all_gather_tokens(ctx: VaeContext, x: ttnn.Tensor) -> ttnn.Tensor:
     if ctx.h_factor <= 1 and ctx.w_factor <= 1:
         return x
     assert ctx.ccl_manager is not None
+    # T follows the image size, and CCLManager's hyperparameters, whose worker count is compiled into
+    # the gather's kernels, change at T = 512, within FLUX.2's size range on a BH Galaxy.
+    gather = dict(dim=2, use_hyperparams=True, hyperparam_rows=AG_LARGE_ROWS)
     if ctx.h_factor > 1:
-        x = ctx.ccl_manager.all_gather(x, dim=2, mesh_axis=ctx.h_mesh_axis, use_hyperparams=True)
+        x = ctx.ccl_manager.all_gather(x, mesh_axis=ctx.h_mesh_axis, **gather)
     if ctx.w_factor > 1:
-        x = ctx.ccl_manager.all_gather(x, dim=2, mesh_axis=ctx.w_mesh_axis, use_hyperparams=True)
+        x = ctx.ccl_manager.all_gather(x, mesh_axis=ctx.w_mesh_axis, **gather)
     return x
 
 
@@ -517,7 +520,14 @@ class VaeAttention(Module):
         if ctx.tp_axis is not None:
             assert ctx.ccl_manager is not None
 
-        linear_args = dict(mesh_axis=ctx.tp_axis, mesh_device=ctx.device, ccl_manager=ctx.ccl_manager)
+        # The token count follows the image size, so the projections take one matmul config for
+        # every row count where _ROW_INDEPENDENT_CONFIGS has their shape.
+        linear_args = dict(
+            mesh_axis=ctx.tp_axis,
+            mesh_device=ctx.device,
+            ccl_manager=ctx.ccl_manager,
+            row_independent_matmul_config=True,
+        )
 
         # The norm runs on the local spatial shard before the H+W all-gather, so a group norm takes
         # the fused distributed path like the other VAE norms.
@@ -640,9 +650,7 @@ class VaeAttention(Module):
         # With local_query_attention, the tensor-parallel devices, which hold the same tokens, also split
         # the queries between them and gather the result.
         program_config = self._sdpa_program_config
-        tp_split = (
-            self._ctx.local_query_attention and self._tp_factor > 1 and (h * w) % (32 * self._tp_factor) == 0
-        )
+        tp_split = self._ctx.local_query_attention and self._tp_factor > 1 and (h * w) % (32 * self._tp_factor) == 0
         if tp_split:
             q = ttnn.to_layout(q, ttnn.ROW_MAJOR_LAYOUT)
             q = ttnn.mesh_partition(q, dim=2, cluster_axis=self._tp_axis, memory_config=q.memory_config())
