@@ -6,15 +6,36 @@
 """GRPO on Calc-gsm8k with the calculator tool, from a tool-calling SFT checkpoint of Qwen3-1.7B-Base."""
 
 import argparse
+import json
 import logging
 import os
 from datetime import datetime, timezone
 
 from ttml.common.config import DeviceConfig, TrainingConfig, get_model_config, load_config
 from ttml.common.utils import get_tt_metal_runtime_root, set_seed
-from ttml.trainers import GRPOTrainer, get_grpo_config
+from ttml.trainers import GRPOTrainer, TrainerCallback, get_grpo_config
 
 from calc_gsm8k_utils import CalculatorTool, correctness_reward, load_calc_gsm8k, tool_use_reward
+
+
+class CompletionsWriter(TrainerCallback):
+    """Appends the full text of each logged completion to <output_dir>/completions.jsonl, one line per completion.
+
+    The trainer passes completions only when grpo_config.log_completions is set, and at most num_completions_to_print.
+    """
+
+    def __init__(self, output_dir):
+        self.path = os.path.join(output_dir, "completions.jsonl")
+
+    def on_step_end(self, trainer, step, *args, **kwargs):
+        metrics = trainer.metrics
+        rows = zip(metrics.get("prompts", []), metrics.get("completions", []), metrics.get("rewards", []))
+        with open(self.path, "a") as f:
+            for i, (prompt, completion, reward) in enumerate(rows):
+                f.write(
+                    json.dumps({"step": step, "index": i, "reward": reward, "prompt": prompt, "completion": completion})
+                    + "\n"
+                )
 
 
 def parse_args():
@@ -58,6 +79,7 @@ if __name__ == "__main__":
         reward_funcs=[correctness_reward, tool_use_reward],
         optimizer_dict=raw["training_config"]["optimizer"],
         tools=[CalculatorTool()],
+        callbacks=[CompletionsWriter(output_dir)],
     )
     grpo_trainer.train()
     logging.info("CALC-GSM8K GRPO TRAINING COMPLETE")

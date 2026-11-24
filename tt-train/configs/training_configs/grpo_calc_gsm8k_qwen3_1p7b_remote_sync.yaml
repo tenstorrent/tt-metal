@@ -29,6 +29,9 @@ training_config:
     num_iterations: 1
     gradient_accumulation_steps: 8    # 8 x 8 = 64 completions = 8 prompts x 8
     logging_steps: 1
+    # Write all 64 completions of each step to completions.jsonl in the run directory.
+    log_completions: true
+    num_completions_to_print: 64
     checkpointing: true
     checkpoint_interval: 50
     prompts_to_train: 2400            # 300 optimizer steps x 8 prompts
