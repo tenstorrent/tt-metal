@@ -27,8 +27,8 @@ from models.experimental.alpamayo2_edge.tt.vision.frames import (
     plan_groups,
     unpad_frames,
 )
-from models.experimental.alpamayo2_edge.tt.vision.patch_embed import TtVisionPatchEmbed
-from models.experimental.alpamayo2_edge.tt.vision.projector import TtProjector
+from models.experimental.alpamayo2_edge.tt.vision.embeddings import TtVisionEmbeddings
+from models.experimental.alpamayo2_edge.tt.vision.patch_merger import TtPatchMerger
 
 
 @dataclass
@@ -36,7 +36,6 @@ class GroupInputs:
     patches: ttnn.Tensor
     position_embeddings: ttnn.Tensor
     layout: FrameLayout
-    grid_thw: torch.Tensor
 
 
 class TtVisionTower(LightweightModule):
@@ -51,9 +50,9 @@ class TtVisionTower(LightweightModule):
         super().__init__()
         self.device = device
         self.config = config
-        self.patch_embed = TtVisionPatchEmbed(device, config, visual_state_dict)
+        self.embeddings = TtVisionEmbeddings(device, config, visual_state_dict)
         self.encoder = TtVisionEncoder(device, config, visual_state_dict)
-        self.projector = TtProjector(device, config, projector_state_dict)
+        self.projector = TtPatchMerger(device, config, projector_state_dict)
         self.layouts = FrameLayoutCache(device, heads_width(config))
 
     def prepare_inputs(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> list[GroupInputs]:
@@ -73,16 +72,15 @@ class TtVisionTower(LightweightModule):
                 device=self.device,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             ),
-            position_embeddings=self.patch_embed.position_embeddings(grid_thw),
+            position_embeddings=self.embeddings.position_embeddings(grid_thw),
             layout=self.layouts.layout(grid_thw),
-            grid_thw=grid_thw,
         )
 
     def forward_group(self, inputs: GroupInputs):
         """Image tokens ``[1, 1, GROUP_SEQ_LEN / 4, text_hidden]`` in DRAM, frame by frame with each
         frame's padding. The tokens outlive the group, so they leave L1 for the next group's activations.
         """
-        x = self.patch_embed(inputs.patches, inputs.position_embeddings)
+        x = self.embeddings(inputs.patches, inputs.position_embeddings)
         x = self.encoder(x, inputs.layout)
         tokens = self.projector(x)
         out = ttnn.to_memory_config(tokens, ttnn.DRAM_MEMORY_CONFIG)
@@ -93,12 +91,16 @@ class TtVisionTower(LightweightModule):
         """One padded token tensor per group, in frame order; ``tokens_to_torch`` gathers the real tokens."""
         return [self.forward_group(inputs) for inputs in groups]
 
-    def tokens_to_torch(self, outputs: list[ttnn.Tensor], groups: list[GroupInputs]) -> torch.Tensor:
-        """The image tokens ``[num_tokens, text_hidden]`` on host, in frame order, padding dropped."""
-        merge = self.config.spatial_merge_size**2
+    def tokens_to_torch(self, outputs: list[ttnn.Tensor], grid_thw: torch.Tensor) -> torch.Tensor:
+        """The image tokens ``[num_tokens, text_hidden]`` of frames ``grid_thw`` on host, in frame order,
+        padding dropped."""
         return torch.cat(
             [
-                unpad_frames(ttnn.to_torch(out).reshape(-1, out.shape[-1]), group.grid_thw, merge)
-                for out, group in zip(outputs, groups)
+                unpad_frames(
+                    ttnn.to_torch(out).reshape(-1, out.shape[-1]),
+                    grid_thw[group.frame_start : group.frame_end],
+                    self.config.patches_per_token,
+                )
+                for out, group in zip(outputs, plan_groups(grid_thw))
             ]
         )

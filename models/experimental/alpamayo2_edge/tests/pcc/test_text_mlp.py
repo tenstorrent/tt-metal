@@ -11,9 +11,9 @@ from models.experimental.alpamayo2_edge.tests.text_common import (
     mode_rows,
     reference_layer_inputs,
     reference_lm,
+    rows_to_device,
+    rows_to_host,
     text_state_dict,
-    to_device,
-    to_host,
 )
 from models.experimental.alpamayo2_edge.tt.text.mlp import TtTextMLP
 from models.experimental.alpamayo2_edge.tt.text.model_config import DECODE_MEMORY_CONFIG, PREFILL_MEMORY_CONFIG
@@ -27,6 +27,6 @@ def test_text_mlp(device, mode):
     memory_config = PREFILL_MEMORY_CONFIG if mode == "prefill" else DECODE_MEMORY_CONFIG
 
     tt_model = TtTextMLP(device, text_state_dict(), "layers.0.mlp.")
-    out = tt_model(to_device(x, device, memory_config), memory_config)
+    out = tt_model(rows_to_device(x, device, memory_config), memory_config)
 
-    assert_pcc(expected, to_host(out, x.shape[0]), MODULE_PCC)
+    assert_pcc(expected, rows_to_host(out, x.shape[0]), MODULE_PCC)

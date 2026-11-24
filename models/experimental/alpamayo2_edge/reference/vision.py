@@ -21,7 +21,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from models.experimental.alpamayo2_edge.config import VisionConfig
-from models.experimental.alpamayo2_edge.positions import resize_position_embeddings
+from models.experimental.alpamayo2_edge.host.positions import resize_position_embeddings
 
 
 def cu_seqlens_from_grid(grid_thw: torch.Tensor) -> torch.Tensor:

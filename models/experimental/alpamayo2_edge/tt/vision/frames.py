@@ -39,12 +39,12 @@ def pad_frames(x: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
     return torch.cat([F.pad(f, (0, 0, 0, round_up_to_tile(f.shape[0]) - f.shape[0])) for f in frames])
 
 
-def unpad_frames(x: torch.Tensor, grid_thw: torch.Tensor, merge: int = 1) -> torch.Tensor:
-    """Inverse of ``pad_frames`` when each row holds ``merge`` patches; rows past the frames are dropped."""
+def unpad_frames(x: torch.Tensor, grid_thw: torch.Tensor, patches_per_row: int = 1) -> torch.Tensor:
+    """Inverse of ``pad_frames`` when each row holds ``patches_per_row`` patches; rows past the frames are dropped."""
     out, row = [], 0
     for patches in frame_patches(grid_thw):
-        out.append(x[row : row + patches // merge])
-        row += round_up_to_tile(patches) // merge
+        out.append(x[row : row + patches // patches_per_row])
+        row += round_up_to_tile(patches) // patches_per_row
     return torch.cat(out)
 
 
@@ -81,19 +81,19 @@ def plan_groups(grid_thw: torch.Tensor) -> list[FrameGroup]:
     return groups
 
 
-def token_rows(grid_thw: torch.Tensor, merge: int) -> torch.Tensor:
+def token_rows(grid_thw: torch.Tensor, patches_per_token: int) -> torch.Tensor:
     """Row of every image token, in frame order, in the groups' token tensors stacked group after group.
 
-    A group's tokens are its packed rows merged ``merge`` at a time, so each frame's tokens start
-    at its padded row offset divided by ``merge``.
+    A group's tokens are its packed rows merged ``patches_per_token`` at a time, so each frame's
+    tokens start at its padded row offset divided by ``patches_per_token``.
     """
     rows, group_start = [], 0
     for group in plan_groups(grid_thw):
         row = group_start
         for patches in frame_patches(grid_thw[group.frame_start : group.frame_end]):
-            rows.append(torch.arange(row, row + patches // merge))
-            row += round_up_to_tile(patches) // merge
-        group_start += GROUP_SEQ_LEN // merge
+            rows.append(torch.arange(row, row + patches // patches_per_token))
+            row += round_up_to_tile(patches) // patches_per_token
+        group_start += GROUP_SEQ_LEN // patches_per_token
     return torch.cat(rows)
 
 

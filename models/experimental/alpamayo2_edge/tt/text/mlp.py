@@ -4,8 +4,8 @@
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.experimental.alpamayo2_edge.tt.model_config import as_weight, matmul_compute_config
-from models.experimental.alpamayo2_edge.tt.model_config import linear_weight
+from models.experimental.alpamayo2_edge.tt.model_config import matmul_compute_config
+from models.experimental.alpamayo2_edge.tt.weights import as_weight, linear_weight
 
 
 class TtTextMLP(LightweightModule):

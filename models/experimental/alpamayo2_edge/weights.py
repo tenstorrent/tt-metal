@@ -5,7 +5,8 @@
 """Alpamayo 2 Edge checkpoint access: config, tokenizer and per-submodule state dicts with HF key names.
 
 Only the files a caller needs are downloaded: the config and index up front, then the
-shards that hold the requested tensors.
+shards that hold the requested tensors. A config with fewer layers than the checkpoint
+loads only its own layers.
 """
 
 import json
@@ -15,6 +16,8 @@ from pathlib import Path
 import torch
 from huggingface_hub import snapshot_download
 from safetensors import safe_open
+
+from models.experimental.alpamayo2_edge.config import TextConfig, VisionConfig
 
 HF_REPO = "nvidia/Alpamayo2-Edge"
 VISION_PREFIX = "vlm.model.visual."
@@ -60,3 +63,26 @@ def checkpoint_state_dict(prefix: str) -> dict[str, torch.Tensor]:
                 if key.startswith(prefix):
                     state_dict[key[len(prefix) :]] = f.get_tensor(key)
     return state_dict
+
+
+def _first_layers(state_dict: dict, layers_prefix: str, num_layers: int) -> dict:
+    """``state_dict`` without the layers under ``layers_prefix`` from index ``num_layers`` on."""
+    return {
+        k: v
+        for k, v in state_dict.items()
+        if not k.startswith(layers_prefix) or int(k[len(layers_prefix) :].split(".")[0]) < num_layers
+    }
+
+
+@lru_cache
+def vision_state_dicts(config: VisionConfig) -> tuple[dict, dict]:
+    """The vision tower's and the projector's state dicts, down to ``config``'s encoder layers."""
+    visual = _first_layers(checkpoint_state_dict(VISION_PREFIX), "encoder.layers.", config.num_hidden_layers)
+    return visual, checkpoint_state_dict(PROJECTOR_PREFIX)
+
+
+@lru_cache
+def text_state_dicts(config: TextConfig) -> tuple[dict, dict]:
+    """The language model's and ``lm_head``'s state dicts, down to ``config``'s decoder layers."""
+    text = _first_layers(checkpoint_state_dict(TEXT_PREFIX), "layers.", config.num_hidden_layers)
+    return text, checkpoint_state_dict(LM_HEAD_PREFIX)

@@ -4,11 +4,12 @@
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.experimental.alpamayo2_edge.tt.model_config import TILE, norm_compute_config
+from models.experimental.alpamayo2_edge.tt.model_config import norm_compute_config
 from models.experimental.alpamayo2_edge.tt.vision.model_config import (
     ACTIVATION_MEMORY_CONFIG,
     residual_layernorm_program_config,
 )
+from models.experimental.alpamayo2_edge.tt.weights import as_norm_weight
 
 
 class TtVisionLayerNorm(LightweightModule):
@@ -16,20 +17,8 @@ class TtVisionLayerNorm(LightweightModule):
         super().__init__()
         self.eps = eps
         self.compute_config = norm_compute_config(device)
-
-        def param(name):
-            # One tile row of the parameter, broadcast over the sequence by the kernel.
-            value = state_dict[f"{prefix}{name}"]
-            return ttnn.as_tensor(
-                value.reshape(1, 1, -1).expand(1, TILE, -1),
-                dtype=ttnn.bfloat16,
-                layout=ttnn.TILE_LAYOUT,
-                device=device,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            )
-
-        self.weight = param("weight")
-        self.bias = param("bias")
+        self.weight = as_norm_weight(state_dict[f"{prefix}weight"], device)
+        self.bias = as_norm_weight(state_dict[f"{prefix}bias"], device)
 
     def forward(self, x):
         """An input sharded like the residual stream is normalized in its shards and keeps them;

@@ -6,7 +6,8 @@ import torch
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.experimental.alpamayo2_edge.tt.model_config import as_weight, matmul_compute_config, sdpa_compute_config
+from models.experimental.alpamayo2_edge.tt.model_config import matmul_compute_config, sdpa_compute_config
+from models.experimental.alpamayo2_edge.tt.weights import as_weight, linear_weight
 from models.experimental.alpamayo2_edge.tt.text.model_config import (
     DECODE_MEMORY_CONFIG,
     PREFILL_MEMORY_CONFIG,
@@ -14,26 +15,7 @@ from models.experimental.alpamayo2_edge.tt.text.model_config import (
     sdpa_decode_program_config,
     sdpa_prefill_program_config,
 )
-from models.experimental.alpamayo2_edge.tt.model_config import linear_weight
-
-
-class TtKVCache:
-    """One layer's keys and values ``[1, kv_heads, max_len, head_dim]`` in DRAM, by cache index."""
-
-    def __init__(self, device, config, max_len: int):
-        shape = (1, config.num_key_value_heads, max_len, config.head_dim)
-
-        def zeros():
-            return ttnn.from_torch(
-                torch.zeros(shape),
-                dtype=ttnn.bfloat16,
-                layout=ttnn.TILE_LAYOUT,
-                device=device,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            )
-
-        self.keys = zeros()
-        self.values = zeros()
+from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtKVCache
 
 
 class TtTextAttention(LightweightModule):

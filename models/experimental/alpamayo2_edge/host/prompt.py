@@ -7,7 +7,8 @@
 Follows the input preparation of NVlabs ``alpamayo2-edge`` (``helper.prepare_model_inputs``,
 ``chat_template.build_conversation``, ``models.utils.fuse_traj_tokens``) and the Cosmos3-Edge
 processor's image-token expansion. The checkpoint's tokenizer renders the conversation with
-its own chat template; frames are encoded by ``preprocessing.preprocess_frames``.
+its own chat template; frames are encoded by ``preprocessing.preprocess_frames``. The
+reference and the TTNN model both run the prompt built here.
 
 The prompt lists every frame, camera by camera and oldest first, as a camera name, a capture
 time relative to the newest frame and the frame's image tokens. The ego history follows as
@@ -20,22 +21,11 @@ from dataclasses import dataclass
 
 import torch
 
-from models.experimental.alpamayo2_edge.config import PromptConfig
-from models.experimental.alpamayo2_edge.reference.preprocessing import (
-    CAMERA_FRAME_COUNTS,
-    MERGE_SIZE,
-    preprocess_frames,
-)
-from models.experimental.alpamayo2_edge.reference.text import mrope_position_ids
+from models.experimental.alpamayo2_edge.config import PromptConfig, VisionConfig
+from models.experimental.alpamayo2_edge.host.cameras import CAMERA_FRAME_COUNTS, CAMERA_NAMES
+from models.experimental.alpamayo2_edge.host.mrope import mrope_position_ids
+from models.experimental.alpamayo2_edge.host.preprocessing import preprocess_frames
 
-CAMERA_NAMES = {
-    0: "Front left camera",
-    1: "Front camera",
-    2: "Front right camera",
-    3: "Rear left camera",
-    5: "Rear right camera",
-    6: "Front telephoto camera",
-}
 DEFAULT_SYSTEM_PROMPT = "You are a driving assistant that generates safe and accurate actions."
 DRIVING_TASK = (
     "Your task: output the chain-of-thought reasoning of the driving process, then output the future trajectory."
@@ -127,7 +117,7 @@ def history_tokens(ego_history_xyz: torch.Tensor, config: PromptConfig) -> torch
     delta = (ego_history_xyz[1:] - ego_history_xyz[:-1]).float()
     low, high = torch.tensor(config.history_xyz_min), torch.tensor(config.history_xyz_max)
     bins = ((delta - low) / (high - low) * (config.history_vocab_size - 1)).round().long()
-    return bins.clamp(0, config.history_vocab_size - 1).flatten() + config.history_id0
+    return bins.clamp(0, config.history_vocab_size - 1).flatten() + config.history_first_id
 
 
 def expand_image_tokens(ids: torch.Tensor, image_token_id: int, tokens_per_image: list[int]) -> torch.Tensor:
@@ -141,7 +131,8 @@ def expand_image_tokens(ids: torch.Tensor, image_token_id: int, tokens_per_image
     return ids.repeat_interleave(repeats)
 
 
-def build_prompt(observation: Observation, config: PromptConfig, tokenizer) -> Prompt:
+def build_prompt(observation: Observation, vision_config: VisionConfig, config: PromptConfig, tokenizer) -> Prompt:
+    """The prompt of ``observation``, its frames reordered camera by camera, oldest first."""
     observation = sort_frames(observation)
     text = tokenizer.apply_chat_template(
         conversation(observation, config),
@@ -152,14 +143,16 @@ def build_prompt(observation: Observation, config: PromptConfig, tokenizer) -> P
     )
     assert text.endswith(CLOSED_THINKING), "the chat template must end the generation prompt with an empty think block"
     assert text.count(IMAGE_PAD) == len(observation.frames), "one image placeholder per frame"
-    pixel_values, grid_thw = preprocess_frames(observation.frames, observation.cameras)
+    pixel_values, grid_thw = preprocess_frames(observation.frames, observation.cameras, vision_config)
     ids = torch.tensor(tokenizer(text)["input_ids"])
-    ids = expand_image_tokens(ids, config.image_token_id, (grid_thw.prod(-1) // MERGE_SIZE**2).tolist())
+    ids = expand_image_tokens(
+        ids, config.image_token_id, (grid_thw.prod(-1) // vision_config.patches_per_token).tolist()
+    )
     history = ids == config.history_pad_id
     assert int(history.sum()) == config.tokens_per_history_traj, int(history.sum())
     ids[history] = history_tokens(observation.ego_history_xyz, config)
     image_mask = ids == config.image_token_id
-    positions, rope_delta = mrope_position_ids(image_mask.long(), grid_thw, MERGE_SIZE)
+    positions, rope_delta = mrope_position_ids(image_mask.long(), grid_thw, vision_config.spatial_merge_size)
     return Prompt(
         input_ids=ids,
         position_ids=positions,
@@ -168,11 +161,3 @@ def build_prompt(observation: Observation, config: PromptConfig, tokenizer) -> P
         pixel_values=pixel_values,
         grid_thw=grid_thw,
     )
-
-
-def merge_image_tokens(embeddings: torch.Tensor, image_mask: torch.Tensor, image_tokens: torch.Tensor) -> torch.Tensor:
-    """Text embeddings ``[S, hidden]`` with the image rows replaced by the vision tokens, in order."""
-    assert (
-        int(image_mask.sum()) == image_tokens.shape[0]
-    ), f"{int(image_mask.sum())} image rows, {image_tokens.shape[0]} tokens"
-    return embeddings.masked_scatter(image_mask[:, None], image_tokens.to(embeddings.dtype))

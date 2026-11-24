@@ -5,7 +5,7 @@
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.experimental.alpamayo2_edge.tt.vision.model_config import ACTIVATION, MatmulConfig
-from models.experimental.alpamayo2_edge.tt.model_config import linear_bias, linear_weight
+from models.experimental.alpamayo2_edge.tt.weights import linear_bias, linear_weight
 from models.experimental.alpamayo2_edge.tt.vision.linear import TtVisionLinear
 
 

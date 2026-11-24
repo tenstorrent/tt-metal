@@ -12,18 +12,18 @@ import torch
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.experimental.alpamayo2_edge.positions import resize_position_embeddings
+from models.experimental.alpamayo2_edge.host.positions import resize_position_embeddings
 from models.experimental.alpamayo2_edge.tt.vision.model_config import (
     ACTIVATION_MEMORY_CONFIG,
     PATCH_EMBED_MATMUL,
     residual_grid,
 )
 from models.experimental.alpamayo2_edge.tt.vision.frames import pack_group
-from models.experimental.alpamayo2_edge.tt.model_config import linear_bias, linear_weight
+from models.experimental.alpamayo2_edge.tt.weights import linear_bias, linear_weight
 from models.experimental.alpamayo2_edge.tt.vision.linear import TtVisionLinear
 
 
-class TtVisionPatchEmbed(LightweightModule):
+class TtVisionEmbeddings(LightweightModule):
     def __init__(self, device, config, state_dict):
         super().__init__()
         self.device = device

@@ -19,13 +19,11 @@ import pytest
 import torch
 
 import ttnn
-from models.experimental.alpamayo2_edge.tests.common import assert_pcc
+from models.experimental.alpamayo2_edge.tests.common import MODEL_PCC, assert_pcc, vision_config
 from models.experimental.alpamayo2_edge.tests.vision_common import (
-    MODEL_PCC,
-    observation,
+    vision_inputs,
     projector_state_dict,
     reference_tower,
-    vision_config,
     visual_state_dict,
 )
 from models.experimental.alpamayo2_edge.tt.vision.model import TtVisionTower
@@ -39,13 +37,13 @@ def test_vision_model_perf(device):
     # Imported here: only the perf harness runs under Tracy.
     from tracy import signpost
 
-    pixel_values, grid_thw = observation()
+    pixel_values, grid_thw = vision_inputs()
     expected = reference_tower()(pixel_values, grid_thw)
     tt_model = TtVisionTower(device, vision_config(), visual_state_dict(), projector_state_dict())
     groups = tt_model.prepare_inputs(pixel_values, grid_thw)
 
     outputs = tt_model(groups)
-    assert_pcc(expected, tt_model.tokens_to_torch(outputs, groups), MODEL_PCC)
+    assert_pcc(expected, tt_model.tokens_to_torch(outputs, grid_thw), MODEL_PCC)
     for out in outputs:
         ttnn.deallocate(out)
 
@@ -59,6 +57,6 @@ def test_vision_model_perf(device):
         signpost("start")
         ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
         signpost("stop")
-        assert_pcc(expected, tt_model.tokens_to_torch(outputs, groups), MODEL_PCC)
+        assert_pcc(expected, tt_model.tokens_to_torch(outputs, grid_thw), MODEL_PCC)
     finally:
         ttnn.release_trace(device, trace_id)

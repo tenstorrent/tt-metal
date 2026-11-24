@@ -4,23 +4,16 @@
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.experimental.alpamayo2_edge.tt.model_config import TILE, norm_compute_config
+from models.experimental.alpamayo2_edge.tt.model_config import norm_compute_config
+from models.experimental.alpamayo2_edge.tt.weights import as_norm_weight
 
 
 class TtTextRMSNorm(LightweightModule):
-    def __init__(self, device, state_dict, prefix, eps):
+    def __init__(self, device, config, state_dict, prefix):
         super().__init__()
-        self.eps = eps
+        self.eps = config.rms_norm_eps
         self.compute_config = norm_compute_config(device)
-        # One tile row of the weight, broadcast over the sequence by the kernel.
-        weight = state_dict[f"{prefix}weight"]
-        self.weight = ttnn.as_tensor(
-            weight.reshape(1, 1, -1).expand(1, TILE, -1),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
+        self.weight = as_norm_weight(state_dict[f"{prefix}weight"], device)
 
     def forward(self, x, memory_config):
         """Does not consume ``x``."""

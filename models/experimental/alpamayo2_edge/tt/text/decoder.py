@@ -4,7 +4,8 @@
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.experimental.alpamayo2_edge.tt.text.attention import TtKVCache, TtTextAttention
+from models.experimental.alpamayo2_edge.tt.text.attention import TtTextAttention
+from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtKVCache
 from models.experimental.alpamayo2_edge.tt.text.mlp import TtTextMLP
 from models.experimental.alpamayo2_edge.tt.text.model_config import DECODE_MEMORY_CONFIG, PREFILL_MEMORY_CONFIG
 from models.experimental.alpamayo2_edge.tt.text.rmsnorm import TtTextRMSNorm
@@ -15,10 +16,9 @@ class TtTextDecoderLayer(LightweightModule):
 
     def __init__(self, device, config, state_dict, prefix):
         super().__init__()
-        eps = config.rms_norm_eps
-        self.input_layernorm = TtTextRMSNorm(device, state_dict, f"{prefix}input_layernorm.", eps)
+        self.input_layernorm = TtTextRMSNorm(device, config, state_dict, f"{prefix}input_layernorm.")
         self.self_attn = TtTextAttention(device, config, state_dict, f"{prefix}self_attn.")
-        self.post_attention_layernorm = TtTextRMSNorm(device, state_dict, f"{prefix}post_attention_layernorm.", eps)
+        self.post_attention_layernorm = TtTextRMSNorm(device, config, state_dict, f"{prefix}post_attention_layernorm.")
         self.mlp = TtTextMLP(device, state_dict, f"{prefix}mlp.")
 
     def _residual(self, x, attn, memory_config):

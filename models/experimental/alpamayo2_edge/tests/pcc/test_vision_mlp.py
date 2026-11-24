@@ -5,16 +5,15 @@
 import pytest
 import torch
 
-from models.experimental.alpamayo2_edge.tests.common import MODULE_PCC, assert_pcc
+from models.experimental.alpamayo2_edge.tests.common import MODULE_PCC, assert_pcc, vision_config
 from models.experimental.alpamayo2_edge.tests.vision_common import (
     GROUP_IDS,
     group_rows,
     groups,
-    reference_embeddings,
+    reference_patch_embeddings,
     reference_tower,
-    to_host,
-    to_residual,
-    vision_config,
+    group_to_host,
+    group_to_residual,
     visual_state_dict,
 )
 from models.experimental.alpamayo2_edge.tt.model_config import round_up_to_tile
@@ -26,7 +25,7 @@ from models.experimental.alpamayo2_edge.tt.vision.mlp import TtVisionMLP
 @pytest.mark.parametrize("group", groups(), ids=GROUP_IDS)
 def test_vision_mlp(device, group):
     layer = reference_tower().visual.encoder.layers[0]
-    x = layer.layer_norm2(group_rows(reference_embeddings(), group))
+    x = layer.layer_norm2(group_rows(reference_patch_embeddings(), group))
     expected = layer.mlp(x)
 
     tt_model = TtVisionMLP(
@@ -39,6 +38,6 @@ def test_vision_mlp(device, group):
         fc2_config=FC2_MATMUL,
         residual=residual_grid(device, vision_config().hidden_size),
     )
-    out = tt_model(to_residual(x, group, device))
+    out = tt_model(group_to_residual(x, group, device))
 
-    assert_pcc(expected, to_host(out, group), MODULE_PCC)
+    assert_pcc(expected, group_to_host(out, group), MODULE_PCC)

@@ -11,7 +11,8 @@ run in passes, and whether it writes block-sharded or interleaved L1.
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.experimental.alpamayo2_edge.tt.model_config import as_bias, as_weight, matmul_compute_config
+from models.experimental.alpamayo2_edge.tt.model_config import matmul_compute_config
+from models.experimental.alpamayo2_edge.tt.weights import as_bias, as_weight
 from models.experimental.alpamayo2_edge.tt.vision.model_config import (
     ACTIVATION_MEMORY_CONFIG,
     MatmulConfig,

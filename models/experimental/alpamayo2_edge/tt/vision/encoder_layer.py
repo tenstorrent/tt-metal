@@ -11,7 +11,7 @@ from models.experimental.alpamayo2_edge.tt.vision.layernorm import TtVisionLayer
 from models.experimental.alpamayo2_edge.tt.vision.mlp import TtVisionMLP
 
 
-class TtVisionBlock(LightweightModule):
+class TtVisionEncoderLayer(LightweightModule):
     """Pre-LN encoder layer: x + attn(ln1(x)), then + mlp(ln2(.))."""
 
     def __init__(self, device, config, state_dict, prefix):

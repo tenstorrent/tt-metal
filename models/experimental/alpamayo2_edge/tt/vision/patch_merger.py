@@ -16,7 +16,7 @@ from models.experimental.alpamayo2_edge.tt.vision.layernorm import TtVisionLayer
 from models.experimental.alpamayo2_edge.tt.vision.mlp import TtVisionMLP
 
 
-class TtProjector(LightweightModule):
+class TtPatchMerger(LightweightModule):
     def __init__(self, device, config, state_dict):
         super().__init__()
         self.merged_hidden_size = config.hidden_size * config.spatial_merge_size**2

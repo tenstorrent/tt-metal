@@ -6,7 +6,7 @@
 
 Prefill runs the whole prompt at once; decode runs one new token, padded to a tile row.
 Weights are shared by both modes: bfloat8_b, tiled in DRAM, at the precision settings of
-``tt/model_config.py``.
+``tt/model_config.py``. The KV cache is bf16.
 """
 
 import math
@@ -19,7 +19,8 @@ DECODE_MEMORY_CONFIG = ttnn.L1_MEMORY_CONFIG
 DECODE_ROWS = TILE
 # KV cache rows: a driving prompt of about 3.3k tokens and its chain of thought.
 MAX_CACHE_LEN = 4096
-# Causal attention ignores rows after the prompt, so the prompt is zero-padded to whole SDPA chunks.
+# Causal attention keeps rows past the prompt from reaching it, so the prompt is padded to whole
+# SDPA chunks with any rows.
 SDPA_PREFILL_CHUNK = 128
 
 

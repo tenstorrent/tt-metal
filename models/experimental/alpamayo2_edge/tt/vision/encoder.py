@@ -9,7 +9,7 @@ from models.experimental.alpamayo2_edge.tt.vision.model_config import (
     residual_grid,
     sharded_memory_config,
 )
-from models.experimental.alpamayo2_edge.tt.vision.block import TtVisionBlock
+from models.experimental.alpamayo2_edge.tt.vision.encoder_layer import TtVisionEncoderLayer
 from models.experimental.alpamayo2_edge.tt.vision.layernorm import TtVisionLayerNorm
 
 
@@ -20,7 +20,8 @@ class TtVisionEncoder(LightweightModule):
         super().__init__()
         self.residual = residual_grid(device, config.hidden_size)
         self.layers = [
-            TtVisionBlock(device, config, state_dict, f"encoder.layers.{i}.") for i in range(config.num_hidden_layers)
+            TtVisionEncoderLayer(device, config, state_dict, f"encoder.layers.{i}.")
+            for i in range(config.num_hidden_layers)
         ]
         self.post_layernorm = TtVisionLayerNorm(device, state_dict, "post_layernorm.", config.layer_norm_eps)
 

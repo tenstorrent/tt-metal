@@ -56,6 +56,11 @@ class VisionConfig:
     def patch_dim(self) -> int:
         return self.num_channels * self.patch_size * self.patch_size
 
+    @property
+    def patches_per_token(self) -> int:
+        """Patches the projector merges into one image token."""
+        return self.spatial_merge_size**2
+
 
 @dataclass(frozen=True)
 class TextConfig:
@@ -102,11 +107,13 @@ class PromptConfig:
 
     image_token_id: int = 19
     eos_token_id: int = 11
-    # Placeholder the ego history tokens replace, and the first of its ``history_vocab_size`` codes.
+    # Placeholder the ego history tokens replace.
     history_pad_id: int = 135087
-    history_id0: int = 131072
+    # Trajectory codes: ``history_vocab_size`` history codes and ``future_vocab_size`` future codes,
+    # each a contiguous id range from its first id.
+    history_first_id: int = 131072
     history_vocab_size: int = 1000
-    future_id0: int = 132072
+    future_first_id: int = 132072
     future_vocab_size: int = 3000
     # ``<|traj_future_start|>``: the chain of thought ends here and the trajectory expert takes over.
     future_start_id: int = 135084
@@ -123,7 +130,7 @@ class PromptConfig:
         assert config.get("token_layout", "camera_ts") == "camera_ts", config.get("token_layout")
         assert not config.get("encode_as_video", False), "frames are encoded as images"
         history = config["hist_traj_tokenizer_cfg"]
-        # A history that ends at the ego origin: T poses give T - 1 deltas of three tokens.
+        # The history ends at the ego origin, the newest pose.
         assert history.get("pad_origin_at_beginning") is False, history
         assert history.get("num_bins", cls.history_vocab_size) == config["history_vocab_size"], history
         ids = config["traj_ids"]
@@ -131,9 +138,9 @@ class PromptConfig:
             image_token_id=config["vlm_config"]["image_token_id"],
             eos_token_id=config["vlm_config"]["text_config"]["eos_token_id"],
             history_pad_id=ids["history_pad"],
-            history_id0=ids["history_id0"],
+            history_first_id=ids["history_id0"],
             history_vocab_size=config["history_vocab_size"],
-            future_id0=ids["future_id0"],
+            future_first_id=ids["future_id0"],
             future_vocab_size=config["future_vocab_size"],
             future_start_id=ids["future_start"],
             tokens_per_history_traj=config["tokens_per_history_traj"],
@@ -145,4 +152,5 @@ class PromptConfig:
 
     @property
     def history_steps(self) -> int:
+        # T poses give T - 1 deltas of three tokens each.
         return self.tokens_per_history_traj // 3 + 1

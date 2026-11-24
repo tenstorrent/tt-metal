@@ -8,7 +8,7 @@ from models.common.utility_functions import is_blackhole
 
 
 @pytest.fixture(autouse=True)
-def blackhole_only():
-    """The tower's block sizes are measured on a Blackhole P100."""
-    if not is_blackhole():
-        pytest.skip("Alpamayo 2 Edge vision tower runs on Blackhole only")
+def blackhole_only(request):
+    """The model's block sizes and grids are measured on a Blackhole P100; host-only tests run anywhere."""
+    if "device" in request.fixturenames and not is_blackhole():
+        pytest.skip("Alpamayo 2 Edge runs on Blackhole only")
