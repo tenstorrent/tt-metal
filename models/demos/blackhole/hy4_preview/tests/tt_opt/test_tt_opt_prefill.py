@@ -17,6 +17,7 @@ import statistics
 import sys
 import time
 
+import pytest
 import torch
 
 _FW_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), *([".."] * 6)))
