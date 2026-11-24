@@ -10,6 +10,11 @@ import ttnn
 
 from ..utils.tensor import local_device_to_torch
 
+# get_ag_hyperparams gives inputs with at least this many rows (shape[2]) more
+# workers per link. A gather whose rows follow the input size passes it as
+# all_gather's hyperparam_rows to use those at every size.
+AG_LARGE_ROWS = 513
+
 
 class CCLManager:
     """
@@ -1023,7 +1028,7 @@ class CCLManager:
         return tensor
 
     def get_ag_hyperparams(self, shape, rows=None):
-        if (shape[2] if rows is None else rows) > 512:
+        if (shape[2] if rows is None else rows) >= AG_LARGE_ROWS:
             return {
                 "chunks_per_sync": 16,
                 "num_workers_per_link": 3,
