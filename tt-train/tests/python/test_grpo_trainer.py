@@ -70,6 +70,7 @@ from ttml.trainers.grpo_trainer import (
     RemoteRolloutConfig,
     grpo_ttml_model,
     layout_microbatch,
+    mask_truncated,
     place_old_nlog_probs,
     save_checkpoint,
 )
@@ -763,6 +764,15 @@ def test_optimize_gives_loss_mask_to_the_loss(monkeypatch):
     )
     trainer._optimize(batch, np.zeros(2, dtype=np.float32))
     np.testing.assert_array_equal(masks[0][:, :5], [[0.0, 1.0, 0.0, 1.0, 0.0]] * 2)
+
+
+def test_mask_truncated_zeroes_completions_without_a_stop_token():
+    loss_mask = np.zeros((3, 4), dtype=np.float32)
+    loss_mask[:, :3] = [1.0, 0.0, 1.0]
+    mask = mask_truncated([[3, 4, 9], [3, 4, 5], []], loss_mask, {9}, 4)
+    np.testing.assert_array_equal(mask, [[1.0, 0.0, 1.0, 0.0], [0.0] * 4, [0.0] * 4])
+    np.testing.assert_array_equal(loss_mask[1, :3], [1.0, 0.0, 1.0])
+    np.testing.assert_array_equal(mask_truncated([[9], [5]], None, {9}, 2), [[1.0, 1.0], [0.0, 0.0]])
 
 
 def _to_capitals_chat_prompt(tokenizer, user_text: str) -> str:

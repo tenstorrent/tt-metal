@@ -17,7 +17,7 @@ import random
 import sys
 import time
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 import os
 import numpy as np
@@ -32,6 +32,7 @@ from ttml.common.utils import (
     deallocate_tensors,
     no_grad,
     resolve_pad_token_id,
+    resolve_stop_token_ids,
     round_up_to_tile,
     validate_clip_grad_norm,
 )
@@ -248,6 +249,9 @@ class GRPOConfig:
     #   "grpo"    -> divide each completion's token sum by its length, then average over completions.
     #   "dr_grpo" -> divide the token sum of all completions by completions * ``max_completion_length``.
     loss_type: str = "grpo"
+    # As TRL's ``mask_truncated_completions``: a completion that does not end with a stop token gets
+    # no loss. Its reward still counts in the group mean of the advantages.
+    mask_truncated_completions: bool = False
     # LR schedule; values follow TRL's ``lr_scheduler_type``:
     #   "constant"             -> flat at base_lr; ``warmup_steps`` is ignored.
     #   "constant_with_warmup" -> linear warmup, then flat at base_lr.
@@ -880,6 +884,17 @@ def _derive_reward_names(funcs: List[Callable]) -> List[str]:
             seen[raw] = 1
             names.append(raw)
     return names
+
+
+def mask_truncated(
+    completions: List[List[int]], loss_mask: Optional[np.ndarray], stop_token_ids: Set[int], width: int
+) -> np.ndarray:
+    """``[B, width]`` loss mask (``loss_mask``, or all 1.0) with 0.0 on each completion that does not end with a stop token."""
+    mask = np.ones((len(completions), width), dtype=np.float32) if loss_mask is None else loss_mask.copy()
+    for i, c in enumerate(completions):
+        if not c or c[-1] not in stop_token_ids:
+            mask[i] = 0.0
+    return mask
 
 
 def compute_advantages_host(rewards_np: np.ndarray, group_size: int) -> np.ndarray:
@@ -1644,10 +1659,15 @@ class GRPOTrainer:
         self._optimizer.zero_grad()
         mb = self._completions_per_microbatch
         global_len = len(batch.completions)
+        loss_mask = batch.loss_mask
+        if self.config.mask_truncated_completions:
+            loss_mask = mask_truncated(
+                batch.completions, loss_mask, resolve_stop_token_ids(self.tokenizer), self.config.max_completion_length
+            )
         micro_batch_logprobs = []
         for i, (p, c) in enumerate(iter_micro_batch(batch.prompts, batch.completions, mb)):
             rows = slice(i * mb, i * mb + len(c))
-            loss_mask_rows = None if batch.loss_mask is None else batch.loss_mask[rows]
+            loss_mask_rows = None if loss_mask is None else loss_mask[rows]
             inputs, targets, mask_np, Tp = layout_microbatch(p, c, self._pad_token, loss_mask_rows)
             old_np = place_old_nlog_probs(p, c, batch.logprobs[rows], Tp)
             nlog_new = self._compute_policy_nlog_probs(inputs, targets)
