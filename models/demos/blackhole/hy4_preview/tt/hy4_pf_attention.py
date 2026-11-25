@@ -27,6 +27,9 @@ LINKS = int(os.environ.get("HY4_POOL_AG_LINKS", "2"))
 _DENSE = {}
 
 
+from models.demos.blackhole.hy4_preview.tt import hy4_pf_merge as hy4_pf_merge_mod  # noqa: E402
+
+
 class Hy4AttentionPF(Hy4AttentionPool):
     # ------------------------------------------------------------------ one-time device constants
     def _pf_init(self):
@@ -51,6 +54,13 @@ class Hy4AttentionPF(Hy4AttentionPool):
             mesh_mapper=mapper,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
+        from models.demos.blackhole.hy4_preview.tt import hy4_pf_merge
+
+        self.pf_merge = (
+            hy4_pf_merge.MergeScale(md, (so * self.scale).reshape(-1), self.scale)
+            if hy4_pf_merge.enabled() and os.environ.get("HY4_PF_SAFE_MERGE", "1") == "1"
+            else None
+        )  # HY4_OPT_MERGE=1: the column-merge scale as one JIT program (default off)
         fid = {"hifi4": ttnn.MathFidelity.HiFi4, "hifi2": ttnn.MathFidelity.HiFi2, "lofi": ttnn.MathFidelity.LoFi}[
             os.environ.get("HY4_PF_IDX_FID", "hifi2")
         ]
@@ -200,6 +210,12 @@ class Hy4AttentionPF(Hy4AttentionPool):
         st = ttnn.to_layout(stats, ttnn.TILE_LAYOUT)
         sg = self._ag(st, 0)  # [8,1,n,128] TILE (source-major)
         ttnn.deallocate(st)
+        if getattr(self, "pf_merge", None) is not None and n == self.pf_merge.n and sg.dtype == ttnn.bfloat16:
+            own16 = self.pf_merge(sg)
+            ttnn.deallocate(sg)
+            s_t = ttnn.permute(own16, (0, 3, 2, 1))  # [1,64,n,1] TILE
+            ttnn.deallocate(own16)
+            return s_t
         sg32 = ttnn.typecast(sg, ttnn.float32)
         ttnn.deallocate(sg)
         m = ttnn.slice(sg32, [0, 0, 0, 0], [NC, 1, n, 64])
@@ -238,6 +254,19 @@ class Hy4AttentionPF(Hy4AttentionPool):
         ttnn.deallocate(q_rm)
         s_t = self._pf_merge_scale(stats)
         ttnn.deallocate(stats)
+        if (
+            hy4_pf_merge_mod.ts_enabled()
+            and "rs" not in os.environ.get("HY4_PF_BFP8", "")
+            and tuple(out.shape) == (1, 64, int(s_t.shape[2]), 512)
+            and out.layout == ttnn.ROW_MAJOR_LAYOUT
+            and out.dtype == ttnn.bfloat16
+        ):
+            o_s = hy4_pf_merge_mod.TileScale(self.md)(out, s_t)  # tilize + per-token scale as ONE program (HY4_OPT_TILESCALE=1, default off)
+            ttnn.deallocate(out)
+            ttnn.deallocate(s_t)
+            o_lat = self._rs(o_s, 1)
+            ttnn.deallocate(o_s)
+            return o_lat
         o_t = ttnn.to_layout(out, ttnn.TILE_LAYOUT)
         ttnn.deallocate(out)
         b8 = "rs" in os.environ.get(

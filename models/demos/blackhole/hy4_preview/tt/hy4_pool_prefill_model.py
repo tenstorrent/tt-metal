@@ -10,6 +10,7 @@ One user per mesh row (4 on the 4x8 mesh; 1 on a 1x8 slot for wiring tests). Chu
 one computes pad tokens (id PAD) in the remaining chunks; those pool rows lie at positions >= its length, are masked by the decode (ids < pos + 1) and overwritten as it generates.
 MTP prompt KV (layer 78) is NOT written (see INTERFACE.md of this task): a spec round at the first step reads an empty MTP prompt cache (lower acceptance only; the target verification stays exact).
 """
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -292,8 +293,11 @@ class Hy4PoolPrefill:
         x4, st.ids_by_layer = ch.prefill(ids, start=c * PF, ids_by_layer=st.ids_by_layer)
         enders = [r for r in range(self.rows) if c * PF <= lens[r] - 1 < (c + 1) * PF]
         if mtp is not None and not enders:
-            hn, logits = ch.head(x4)
-            ttnn.deallocate(logits)
+            # HY4_PF_SKIPHEAD=1 (default off): a chunk with no final row only needs the hidden state for the MTP prompt KV, not the lm_head logits (-1.5 ms of device kernel per chunk, incl. its host launch)
+            skip = os.environ.get("HY4_PF_SKIPHEAD", "0") == "1"
+            hn, logits = ch.head(x4, skip_logits=skip)
+            if logits is not None:
+                ttnn.deallocate(logits)
             self.mtp_prompt_chunk(mtp, hn, c, prompts, PF)
             ttnn.deallocate(hn)
         if enders:

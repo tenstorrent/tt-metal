@@ -127,6 +127,8 @@ def main():
             sc,
             nc=NC,
             xl1=(os.environ.get("TP32PF_K1", "c") != "c") and bool(int(os.environ.get("TP32PF_XL1", "1"))),
+            split=int(os.environ.get("SPLIT_MT", "0")),
+            unit_cost=(10, int(os.environ.get("UNIT_W", "8"))),
         )
         p("rep", rep, "mtiles", pl.mt_used, "maxload", pl.max_load, "maxexp", max(pl.mts))
         X = torch.randn(TT, HID).bfloat16()

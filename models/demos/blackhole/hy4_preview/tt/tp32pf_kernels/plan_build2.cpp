@@ -89,7 +89,11 @@ void kernel_main() {
             mts[e] = mp;
             real[e] = m;
             for (uint32_t row = s * 32 + c; row < (s + mp) * 32; ++row) {
+                #ifdef PADSP
+                gidx[row] = row % TT;  // hy4opt PADSP: spread the (discarded) pad rows over all tokens / DRAM banks
+#else
                 gidx[row] = 0;
+#endif
                 dest[row] = 0xFFFFFFFFu;
                 scr[row] = 0;
             }
@@ -123,16 +127,25 @@ void kernel_main() {
                 if (mts[e] != m) {
                     continue;
                 }
+                #ifdef SPLITMT
+            constexpr uint32_t SPLITMT_ = SPLITMT;
+#else
+            constexpr uint32_t SPLITMT_ = 0;
+#endif
+            // hy4opt: SPLITMT (define, default off): experts with more than SPLITMT M-tiles become several units of <= SPLITMT M-tiles (hot experts no longer set the makespan of K1c / K2f)
+            const uint32_t CH_ = (SPLITMT_ && m > SPLITMT_) ? SPLITMT_ : m;
+            for (uint32_t off = 0; off < m; off += CH_) {
+                const uint32_t cm = (m - off < CH_) ? (m - off) : CH_;
                 const uint32_t key = heap[0];
                 const uint32_t bc = key & 127, bl = key >> 7;
                 const uint32_t k = nu[bc];
                 uint32_t* pc = plan + bc * 512;
                 pc[1 + 3 * k] = e;
-                pc[2 + 3 * k] = start[e];
-                pc[3 + 3 * k] = m;
-                pc[304 + k] = real[e];
+                pc[2 + 3 * k] = start[e] + off;
+                pc[3 + 3 * k] = cm;
+                pc[304 + k] = (real[e] > off) ? ((real[e] - off < cm) ? (real[e] - off) : cm) : 0;
                 nu[bc] = k + 1;
-                const uint32_t nk = ((bl + m * 10 + 8) << 7) | bc;
+                const uint32_t nk = ((bl + cm * 10 + 8) << 7) | bc;
                 uint32_t i = 0;
                 while (true) {
                     uint32_t l = 2 * i + 1;
@@ -149,6 +162,7 @@ void kernel_main() {
                     }
                 }
                 heap[i] = nk;
+            }
             }
         }
         for (uint32_t c = 0; c < NC; ++c) {

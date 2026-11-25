@@ -7,6 +7,8 @@ shared expert: 6144 -> 2048 -> 6144 with the swiglu_limit 10 clamp (oracle), 256
 ``forward`` returns this column's PARTIAL [1,1,T,6144]; the MoE block folds the shared partial into the routed partial before its
 reduce_scatter, the dense layer sums the 8 column partials with ``allreduce_cols`` (reduce_scatter over the hidden dim + all_gather).
 """
+import os
+
 import ttnn
 from models.demos.blackhole.deepseek_v41_flash.tt.shared_expert_tp import DSV41SharedExpertColTP
 from models.demos.blackhole.hy4_preview.tt.hy4_pf_opt import PfOpt
@@ -71,8 +73,19 @@ def make_dense(mesh_device, w0, w1, w2, decode=True, pf_opt=None, **kw):
 def allreduce_cols(part, num_links=1, topology=None):
     """Sum the 8 column partials [1,1,T,D] -> replicated [1,1,T,D] (reduce_scatter over dim 3 on cluster_axis 1, then all_gather)."""
     topology = topology or ttnn.Topology.Ring
+    rs_kw = {}
+    if os.environ.get("HY4_OPT_RS", "0") == "1" and int(part.shape[2]) >= 256:
+        # hy4opt tt-opt sweep (R17, 512x6144 bf16 column RS, one chip-row ring): num_links=2 + chunks_per_sync=16 = -61 us/call (148.8 -> 87.8), bit-exact in the sweep replay; prefill chunks only
+        num_links = max(num_links, 2)
+        rs_kw["chunks_per_sync"] = 16
     rs = ttnn.reduce_scatter(
-        part, dim=3, cluster_axis=1, num_links=num_links, topology=topology, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        part,
+        dim=3,
+        cluster_axis=1,
+        num_links=num_links,
+        topology=topology,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        **rs_kw,
     )
     out = ttnn.all_gather(
         rs, dim=3, cluster_axis=1, num_links=num_links, topology=topology, memory_config=ttnn.DRAM_MEMORY_CONFIG

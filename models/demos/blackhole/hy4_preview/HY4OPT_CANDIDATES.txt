@@ -1,0 +1,19 @@
+# hy4opt (tt-opt on the Hy4 prefill layer subset, 2026-11-25): accepted candidates, ALL default OFF (env flags). Evidence: program/RESULT_HY4OPT.md.
+# Gate (layer subset 0-4, x4 of chunks 0 and 1 vs the unmodified tree): PCC >= 0.9997 (min over the 8 compared tensors), declared by the user 2026-11-24.
+# An end-to-end check (demo greedy streams / needles, then a server run) is STILL NEEDED before any of these ships.
+#   HY4_B49_MERGE=0     iHC pre as 4 programs on 48 cores instead of ONE 16-core program (existing flag): kernel sum -7.3 ms per chunk (-9.7 %), gate PCC 0.99976 (repeat-stable); more programs per site (host dispatch up in the eager path)
+#   HY4_PF_SKIPHEAD=1   prefill chunks without a final row skip the lm_head matmul (only the hidden state feeds the MTP prompt KV): -1.46 ms kernel per such chunk, outputs identical
+#   HY4_OPT_RS=1        reduce_scatter knobs from the tt-opt sweep (R7 fp32 2048x6144: num_buffers_per_channel=8 chunks_per_sync=8; R17 dense/shared column RS: num_links=2 chunks_per_sync=16): ~ -0.4 ms per chunk, bit-identical gate
+#   HY4_OPT_MERGE=1     the sparse-attention column-merge scale as ONE JIT program (hy4_pf_merge.py, pf_merge_kernels/): -25 programs per layer, ~ -0.4 ms per layer (see RESULT)
+#   HY4_OPT_TILESCALE=1 ROW_MAJOR tilize + per-token scale multiply of the SDPA partials as ONE program (hy4_pf_merge.TileScale, t_*.cpp): kprof chunk1 -1.6 ms (dev0) / -1.2 ms (chip mean); gate PCC 0.999715 / 0.999785 (thin margin over 0.9997)
+# Eager wall of the 5-layer window (unprofiled, 6 calls median): baseline 94.6 ms; MERGE=0 ONLY 110.1 ms (+16 %: 3 more generic_op launches per iHC site x 48 cores, host-bound); SKIPHEAD+RS+MERGE-kernel without MERGE=0 84.6 ms (-10.6 %); everything incl. MERGE=0 97.3 ms. => in the current EAGER prefill use HY4OPT_FLAGS_EAGER; MERGE=0 only pays when the chunk is traced (device-bound).
+HY4OPT_FLAGS_EAGER="HY4_PF_SKIPHEAD=1 HY4_OPT_RS=1 HY4_OPT_MERGE=1 HY4_OPT_TILESCALE=1"
+HY4OPT_FLAGS_TRACED="HY4_B49_MERGE=0 HY4_PF_SKIPHEAD=1 HY4_OPT_RS=1 HY4_OPT_MERGE=1 HY4_OPT_TILESCALE=1"
+# Measured and REJECTED: untilize-before-all-gather (AGRM, +7.6 ms: RM all_gather on 2 cores), HY4_B49_ROPE_LLAMA=1 (kernel-neutral, -30 programs; gate PCC 0.999722), TP32PF_K1_FP32=0 (no gain, PCC 0.998), HY4_B50_MASKSHARE=1 (neutral), HY4_TP32PF_CCL=async (+2.3 ms), HY4_B49_CT=32 (no better than 64).
+# --- hy4-comb additions (default off; all gates PCC >= 0.9997, layer-subset outputs identical to the stack without them) ---
+#   TP32PF_PADSPREAD=1  pad rows of the MoE plan gather spread tokens instead of token 0 (one hot DRAM bank): host plan + plan_build2/3 (define PADSP)
+#   TP32PF_SPLITMT=8    experts with more than 8 M-tiles are cut into units of <= 8 (hot experts no longer set the K1c/K2f makespan): host plan + plan_build2/3 (define SPLITMT)
+#   (both together: K1c 1572-1648 -> 904-953 us single chip; window K1c+K2f class 11.85 -> 6.77 ms)
+#   TP32PF_K2_SPREAD=1  K2f owner cores spread over the grid (k2fx kernels, define SPREADOWN): K2f 850-889 -> 710-720 us single chip, window -0.63 ms
+HY4OPT_FLAGS_COMB="HY4_B54_PRE=ac HY4_B49_CTE=96 TP32PF_PLAN_IMPL=3 HY4_PF_SKIPHEAD=1 HY4_OPT_RS=1 HY4_OPT_MERGE=1 HY4_OPT_TILESCALE=1 TP32PF_PADSPREAD=1 TP32PF_SPLITMT=8 TP32PF_K2_SPREAD=1"
+# eager (host-bound) path: leave out HY4_B54_PRE=ac (+6 % wall) -- see RESULT_HY4OPT.md sec 11 / 13 / 15.6

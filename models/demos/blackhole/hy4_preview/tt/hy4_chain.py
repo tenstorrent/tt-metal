@@ -706,8 +706,9 @@ class Hy4Chain:
         ttnn.deallocate(e32)
         return x4
 
-    def head(self, x4):
-        """x4 [1,4,n,D] -> (final normed hidden [1,1,n,D] bf16, logits [1,1,n,V/8 per column] bf16)."""
+    def head(self, x4, skip_logits=False):
+        """x4 [1,4,n,D] -> (final normed hidden [1,1,n,D] bf16, logits [1,1,n,V/8 per column] bf16).
+        skip_logits=True (prefill chunks that only need the hidden state for the MTP prompt KV): the lm_head matmul is not run, logits is None."""
         m = ttnn.matmul(x4, self.hh_w, compute_kernel_config=self.ckc_head, dtype=ttnn.float32)  # [1,4,n,4]
         ss = ttnn.sum(ttnn.sum(ttnn.multiply(x4, x4), dim=3, keepdim=True), dim=1, keepdim=True)
         r = ttnn.rsqrt(ttnn.add(ttnn.multiply(ss, 1.0 / (NSTREAM * HID)), self.cfg.rms_norm_eps))
@@ -733,6 +734,8 @@ class Hy4Chain:
             hn = ttnn.rms_norm(
                 hb, weight=self.final_norm, epsilon=self.cfg.rms_norm_eps, compute_kernel_config=self.ckc_norm
             )
+        if skip_logits:
+            return hn, None
         # HY4_HEAD_FP32=1 (device loop, D12-1): fp32 logits out of the lm_head (bf16 weights, fp32 accumulation), as the checkpoint's enable_lm_head_fp32
         logits = ttnn.linear(
             hn,
