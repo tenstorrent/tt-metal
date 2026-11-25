@@ -447,7 +447,8 @@ def _meta_suite(model, tokens, seq: int, chunk: int, layers, eager_final: dict, 
     res["capture_seconds"] = round(time.time() - t0, 2)
     res["trace_dram_mb"] = round(_dram_mb(mesh) - dram0, 1)
 
-    def replay(slot, start, end, toks, reps):
+    def replay(slot, start, end, toks, reps, each=None):
+        """``each(host)`` after every replay (outside the timing) when given."""
         t0 = time.time()
         meta.write(slot, start, end)
         h = model.embed(toks, start=start)
@@ -459,13 +460,24 @@ def _meta_suite(model, tokens, seq: int, chunk: int, layers, eager_final: dict, 
             sub_device.execute(mesh, tid)
             ttnn.synchronize_device(mesh)
             runs.append(round(time.time() - t1, 4))
+            if each is not None:
+                each(model.to_host(final)[:chunk])
         return runs, round(time.time() - t0, 4)
 
     try:
         runs, walls, cmp_e, cmp_g = [], [], {}, {}
         for c in range(seq // chunk):
             start = c * chunk
-            r, w = replay(0, start, start + chunk, tokens[start : start + chunk], max(1, repeats))
+            per = []  # every replay of this chunk vs eager: a replay-to-replay difference is a race
+            r, w = replay(
+                0,
+                start,
+                start + chunk,
+                tokens[start : start + chunk],
+                max(1, repeats),
+                lambda o: per.append(_same(o, eager_final[c])),
+            )
+            res.setdefault("replays_vs_eager", {})[c] = per
             runs.append(r)
             walls.append(w)
             host = model.to_host(final)[:chunk]
