@@ -41,7 +41,12 @@ def parse(argv=None):
     p.add_argument("--batch", type=int, default=32, help="users (one per chip)")
     p.add_argument("--k", type=int, nargs="+", default=[1, 2, 3, 4], help="draft tokens per verify step")
     p.add_argument("--prompts", choices=("long", "sample"), default="long")
-    p.add_argument("--drafter", choices=("lookup", "mtp"), default="lookup", help="mtp: the model's MTP head (k = 1)")
+    p.add_argument(
+        "--drafter",
+        choices=("lookup", "mtp"),
+        default="lookup",
+        help="mtp: the model's MTP head (k >= 2: chained drafts)",
+    )
     p.add_argument("--eager", action="store_true", help="no traces")
     p.add_argument("--max-seq-len", type=int, default=None, help="default: isl + osl + max k, rounded up to 1024")
     p.add_argument("--random-weights", action="store_true", help="the random-weight stack (perf/bench.py)")
@@ -56,9 +61,7 @@ def parse(argv=None):
     a = p.parse_args(argv)
     if a.drafter == "mtp":
         assert not a.random_weights, "--drafter mtp: real weights"
-        if a.policy is None:
-            assert a.k == [1], "--drafter mtp: --k 1 (several widths only with --policy)"
-        else:
+        if a.policy is not None:
             assert min(a.k) >= 2, "--drafter mtp with --policy: widths >= 2 (no chain after a width-1 step)"
     if a.max_seq_len is None:
         a.max_seq_len = -(-(a.isl + a.osl + max(a.k)) // 1024) * 1024
