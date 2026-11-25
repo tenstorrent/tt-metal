@@ -1481,6 +1481,19 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
         named_args["INTER_DOMAIN_ROUTER"] = 1;
         named_args["INTER_DOMAIN_CTRL_ADDR"] = static_cast<uint32_t>(config.inter_domain_ctrl_address);
     }
+    if (inter_domain_relay_) {
+        named_args["INTER_DOMAIN_RELAY"] = 1;
+        named_args["INTER_DOMAIN_RELAY_NUM_SLOTS"] = inter_domain_relay_->num_slots;
+        named_args["INTER_DOMAIN_RELAY_SENDER_POSITION"] =
+            stream_assignment.sender_flat_base(0) + inter_domain_relay_->vc_relative_channel;
+        // the kernel keeps its copy of the target's free slots in VC0's first downstream register, which this router
+        // never forwards on (a perimeter router has no VC0 receiver)
+        TT_FATAL(
+            receiver_channel_to_downstream_adapter->get_downstream_edm_mask_for_vc(0) == 0,
+            "inter-domain router {} chan {} relays but forwards on VC0",
+            local_fabric_node_id,
+            my_eth_channel);
+    }
     named_args["CHANNEL_BUFFER_SIZE"] = static_cast<uint32_t>(this->channel_buffer_size);
     named_args["FABRIC_TENSIX_EXTENSION_MUX_MODE"] = this->has_tensix_extension;
     named_args["ENABLE_FIRST_LEVEL_ACK_VC0"] = final_enable_first_level_ack_vc0 ? 1 : 0;
@@ -1914,6 +1927,7 @@ RouterShape FabricEriscDatamoverBuilder::get_router_shape() const {
         .has_vc1 = this->get_actual_sender_channel_count(1) > 0,
         .vc2_forwards = vc2_forwards,
         .udm_mode = this->udm_mode,
+        .inter_domain_relay = inter_domain_relay_.has_value(),
     };
 }
 
@@ -1938,6 +1952,18 @@ RouterRuntimeArgValues FabricEriscDatamoverBuilder::get_runtime_arg_values() con
         adapter.fill_downstream_block(2, values.vc2_args);
     }
     adapter.fill_relay_block(values.relay);
+    // An inter-domain router whose link is down: where it relays (router_inter_domain_relay.hpp). Its connection's
+    // teardown word is the UDM relay's buffer-index word, which a non-UDM router does not use.
+    if (inter_domain_relay_) {
+        TT_FATAL(!udm_mode, "inter-domain relay under UDM");
+        values.inter_domain_relay = {
+            .first_slot_addr = inter_domain_relay_->first_slot_addr,
+            .noc_x = inter_domain_relay_->noc_x,
+            .noc_y = inter_domain_relay_->noc_y,
+            .registration = inter_domain_relay_->registration_addr,
+            .location_info = inter_domain_relay_->location_info_addr,
+            .teardown_word = static_cast<uint32_t>(config.tensix_relay_connection_buffer_index_id)};
+    }
     return values;
 }
 
@@ -2122,6 +2148,27 @@ SenderWorkerAdapterSpec FabricEriscDatamoverBuilder::build_connection_to_fabric_
 SenderWorkerAdapterSpec FabricEriscDatamoverBuilder::build_connection_to_fabric_channel(uint32_t channel_id) const {
     // For VC0, absolute == VC-relative
     return build_connection_to_fabric_channel(0, channel_id, channel_id);  // Default to VC0
+}
+
+void FabricEriscDatamoverBuilder::setup_inter_domain_relay(
+    FabricEriscDatamoverBuilder& target, uint32_t absolute_channel_id, uint32_t vc_relative_channel_id) {
+    TT_FATAL(
+        inter_domain_, "fabric router {} chan {} relays but is not inter-domain", local_fabric_node_id, my_eth_channel);
+    TT_FATAL(
+        !inter_domain_relay_.has_value(),
+        "inter-domain router {} chan {} relays into two routers",
+        local_fabric_node_id,
+        my_eth_channel);
+    // marks the target channel as having a static producer (it waits for this router to connect)
+    const auto spec = target.build_connection_to_fabric_channel(0, absolute_channel_id, vc_relative_channel_id);
+    inter_domain_relay_ = InterDomainRelay{
+        .noc_x = static_cast<uint32_t>(target.get_noc_x()),
+        .noc_y = static_cast<uint32_t>(target.get_noc_y()),
+        .first_slot_addr = static_cast<uint32_t>(spec.edm_buffer_base_addr),
+        .num_slots = static_cast<uint32_t>(spec.num_buffers_per_channel),
+        .registration_addr = static_cast<uint32_t>(spec.edm_connection_handshake_addr),
+        .location_info_addr = static_cast<uint32_t>(spec.edm_worker_location_info_addr),
+        .vc_relative_channel = vc_relative_channel_id};
 }
 
 void FabricEriscDatamoverBuilder::setup_downstream_vc_connection(
