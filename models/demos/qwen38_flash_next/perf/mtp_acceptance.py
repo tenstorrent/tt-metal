@@ -213,6 +213,8 @@ def chain(a):
     embed, lm_head = state.pop(EMBED_KEY), state.pop(LM_HEAD_KEY)
     if a.device_rounding:
         lm_head = device_rounding(state, lm_head)
+    elif a.rounding != "none":
+        lm_head = emulated_rounding(state, lm_head, a.rounding)
     embed, lm_head = embed.to(dtype), lm_head.to(dtype)
     head = MtpHead(text_config, a.variant).load(state).to(dtype).eval()
     k = a.k
@@ -225,6 +227,7 @@ def chain(a):
         "k": k,
         "variant": a.variant,
         "device_rounding": a.device_rounding,
+        "rounding": a.rounding,
         "source": data.get("source", "Galaxy dump"),
         "prompts": data.get("prompts", "long"),
         "per_user": [],
@@ -327,6 +330,42 @@ def device_rounding(state, lm_head):
     return bfp8_round_trip(lm_head)
 
 
+def bfp_round_trip(w_out_in, mantissa_bits):
+    """Pure-torch emulation of a block-float weight as the device holds it ([in, out] TILE: every 16 consecutive values
+    of a face row, i.e. 16 consecutive outputs of one input, share one exponent; each value keeps a sign and
+    mantissa_bits bits, 7 for bfp8_b, 3 for bfp4_b, rounded to nearest) -> bf16 [..., out, in]. No ttnn: a host
+    ttnn.from_torch to a block float starts the device cluster."""
+    t = w_out_in.transpose(-1, -2).float()  # [..., in, out]
+    out = t.shape[-1]
+    pad = (-out) % 16
+    if pad:
+        t = torch.nn.functional.pad(t, (0, pad))
+    g = t.reshape(*t.shape[:-1], -1, 16)
+    amax = g.abs().amax(dim=-1, keepdim=True)
+    exp = torch.floor(torch.log2(amax.clamp(min=torch.finfo(torch.float32).tiny)))
+    step = torch.exp2(exp - (mantissa_bits - 1))
+    m = torch.round(g.abs() / step).clamp(max=2**mantissa_bits - 1)
+    q = (torch.sign(g) * m * step).reshape(*t.shape)[..., :out]
+    return q.to(torch.bfloat16).transpose(-1, -2).contiguous()
+
+
+# Rounding schemes of the drafter's weights (--rounding): mantissa bits of (the MTP layer, the lm_head the drafts use).
+ROUNDINGS = {"none": (None, None), "bfp8": (7, 7), "bfp8_head4": (7, 3), "bfp4": (3, 3)}
+
+
+def emulated_rounding(state, lm_head, scheme):
+    """The MTP weights (state, in place) and the lm_head rounded per ROUNDINGS[scheme] (pure torch) -> the lm_head."""
+    layer_bits, head_bits = ROUNDINGS[scheme]
+    if layer_bits is not None:
+        for k in BFP8_ON_DEVICE:
+            state[k] = bfp_round_trip(state[k], layer_bits)
+        for k in EXPERTS:
+            state[k] = torch.stack([bfp_round_trip(w, layer_bits) for w in state[k]])
+    if head_bits is not None:
+        lm_head = torch.cat([bfp_round_trip(c, head_bits) for c in lm_head.split(16384)])  # in parts: memory
+    return lm_head
+
+
 def score(a):
     from transformers import AutoConfig
 
@@ -399,7 +438,14 @@ def main(argv=None):
     ch.add_argument("--users", type=int, default=None, help="the first users only (default: all)")
     ch.add_argument("--variant", default="per_stream")
     ch.add_argument("--dtype", default="bfloat16", choices=("bfloat16", "float32"))
-    ch.add_argument("--device-rounding", action="store_true", help="the MTP and lm_head weights in bfp8_b")
+    ch.add_argument("--device-rounding", action="store_true", help="the MTP and lm_head weights in bfp8_b (ttnn)")
+    ch.add_argument(
+        "--rounding",
+        default="none",
+        choices=sorted(ROUNDINGS),
+        help="pure-torch block-float emulation of the drafter weights (MTP layer, lm_head): bfp8 = as on device today; "
+        "bfp8_head4 = a bfp4 lm_head copy for drafting; bfp4 = every drafter weight in bfp4",
+    )
     ch.add_argument("--threads", type=int, default=32)
     ch.add_argument("--out", type=Path)
     a = p.parse_args(argv)
