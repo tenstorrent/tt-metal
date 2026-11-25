@@ -12,8 +12,7 @@ from models.experimental.alpamayo2_edge.tests.text_common import (
     mode_rows,
     reference_layer_inputs,
     reference_lm,
-    rows_to_device,
-    rows_to_host,
+    run_rows,
     text_state_dict,
 )
 from models.experimental.alpamayo2_edge.tt.text.mlp import TtTextMLP
@@ -26,6 +25,6 @@ def test_text_mlp(device, mode):
     expected = reference_lm().model.layers[0].mlp(x)
 
     tt_model = TtTextMLP(device, text_config(), text_state_dict(), "layers.0.mlp.")
-    out = tt_model(rows_to_device(x, device, mode), mode_memory_config(mode))
+    out = run_rows(x, device, mode, lambda rows: tt_model(rows, mode_memory_config(mode)))
 
-    assert_pcc(expected, rows_to_host(out, x.shape[0]), MODULE_PCC)
+    assert_pcc(expected, out, MODULE_PCC)

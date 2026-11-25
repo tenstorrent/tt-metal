@@ -16,14 +16,11 @@ from models.experimental.alpamayo2_edge.tests.text_common import (
     decode_cos_sin,
     rows_to_device,
     rows_to_host,
+    run_prefill,
     text_state_dict,
 )
 from models.experimental.alpamayo2_edge.tt.text.decoder_layer import TtTextDecoderLayer
 from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
-from models.experimental.alpamayo2_edge.tt.text.model_config import (
-    prefill_rows,
-)
-from models.experimental.alpamayo2_edge.tt.text.rope import prefill_cos_sin
 
 
 @torch.no_grad()
@@ -37,13 +34,10 @@ def test_text_decoder_layer(device):
 
     tt_model = TtTextDecoderLayer(device, config, text_state_dict(), "layers.0.")
     cache = TtLayerKVCache(device, config, cache_len(prompt_len))
-    rows = prefill_rows(prompt_len)
-    prefill_out = tt_model.forward_prefill(
-        rows_to_device(mode_rows(x, "prefill"), device, "prefill"),
-        *prefill_cos_sin(device, config, inputs.positions[:, :prompt_len], rows),
-        cache,
+    prefill_out = run_prefill(
+        mode_rows(x, "prefill"), device, lambda rows, chunk: tt_model.forward_prefill(rows, chunk, cache)
     )
-    assert_pcc(mode_rows(expected, "prefill"), rows_to_host(prefill_out, prompt_len), MODULE_PCC)
+    assert_pcc(mode_rows(expected, "prefill"), prefill_out, MODULE_PCC)
 
     decode_out = tt_model.forward_decode(
         rows_to_device(mode_rows(x, "decode"), device, "decode"),

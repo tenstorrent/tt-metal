@@ -16,15 +16,12 @@ from models.experimental.alpamayo2_edge.tests.text_common import (
     reference_input_embeddings,
     reference_lm,
     decode_cos_sin,
+    prompt_chunks,
     rows_to_device,
     text_state_dict,
 )
 from models.experimental.alpamayo2_edge.tt.text.model import TtLanguageModel
-from models.experimental.alpamayo2_edge.tt.text.model_config import (
-    DECODE_MEMORY_CONFIG,
-    prefill_rows,
-)
-from models.experimental.alpamayo2_edge.tt.text.rope import prefill_cos_sin
+from models.experimental.alpamayo2_edge.tt.text.model_config import DECODE_MEMORY_CONFIG
 
 
 @torch.no_grad()
@@ -39,7 +36,7 @@ def test_language_model(device):
     tt_model = TtLanguageModel(device, config, text_state_dict(), lm_head_state_dict(), cache_len(prompt_len))
     logits = tt_model.prefill(
         rows_to_device(mode_rows(reference_input_embeddings(), "prefill"), device, "prefill"),
-        *prefill_cos_sin(device, config, inputs.positions[:, :prompt_len], prefill_rows(prompt_len)),
+        prompt_chunks(device, prompt_len),
         prompt_len,
     )
     assert_pcc(expected[0], TtLanguageModel.logits_to_torch(logits), LOGITS_PCC)

@@ -21,8 +21,12 @@ from models.experimental.alpamayo2_edge.host.mrope import decode_position
 from models.experimental.alpamayo2_edge.host.prompt import Prompt
 from models.experimental.alpamayo2_edge.tt.text.traced_decode import TtTracedDecode
 from models.experimental.alpamayo2_edge.tt.text.model import TtLanguageModel
-from models.experimental.alpamayo2_edge.tt.text.model_config import MAX_CACHE_LEN, PREFILL_MEMORY_CONFIG, prefill_rows
-from models.experimental.alpamayo2_edge.tt.text.rope import TtDecodeRope, prefill_cos_sin
+from models.experimental.alpamayo2_edge.tt.text.model_config import (
+    MAX_CACHE_LEN,
+    PREFILL_INPUT_MEMORY_CONFIG,
+    prefill_rows,
+)
+from models.experimental.alpamayo2_edge.tt.text.rope import PrefillChunk, TtDecodeRope, prefill_chunks
 from models.experimental.alpamayo2_edge.tt.vision.model import GroupInputs, TtVisionTower
 from models.experimental.alpamayo2_edge.weights import text_state_dicts, vision_state_dicts
 
@@ -37,15 +41,16 @@ class PrefillInputs:
     # every row followed by the tower's token tensors. A text row takes its token embedding, an image
     # row its image token, so the gather copies the image tokens exactly.
     source_rows: ttnn.Tensor
-    cos: ttnn.Tensor
-    sin: ttnn.Tensor
+    chunks: list[PrefillChunk]
     prompt_len: int
     rope_delta: int
 
     def deallocate(self):
         """Frees what was uploaded for this prompt; the groups' cached tensors stay with the tower."""
-        for t in [*(group.patches for group in self.groups), self.token_ids, self.source_rows, self.cos, self.sin]:
+        for t in [*(group.patches for group in self.groups), self.token_ids, self.source_rows]:
             ttnn.deallocate(t)
+        for chunk in self.chunks:
+            chunk.deallocate()
 
 
 class TtVisionLanguageModel:
@@ -119,13 +124,11 @@ class TtVisionLanguageModel:
         # The image tokens follow the padded prompt's token embeddings in the gather table.
         source_rows = torch.arange(padded_len)
         source_rows[: len(prompt)][prompt.image_mask] = padded_len + self.vision.token_rows(prompt.grid_thw)
-        cos, sin = prefill_cos_sin(self.device, self.text_config, prompt.position_ids, padded_len)
         return PrefillInputs(
             groups=self.vision.prepare_inputs(prompt.pixel_values, prompt.grid_thw),
             token_ids=self._upload_indices(F.pad(prompt.input_ids, (0, padded_len - len(prompt)))),
             source_rows=self._upload_indices(source_rows),
-            cos=cos,
-            sin=sin,
+            chunks=prefill_chunks(self.device, self.text_config, prompt.position_ids, padded_len),
             prompt_len=len(prompt),
             rope_delta=prompt.rope_delta,
         )
@@ -137,15 +140,17 @@ class TtVisionLanguageModel:
     def prompt_embeddings(self, inputs: PrefillInputs) -> ttnn.Tensor:
         """The prompt's language model inputs ``[1, 1, prefill rows, hidden]``, gathered by ``source_rows``."""
         image_tokens = self.encode_images(inputs)
-        text = self.language_model.embed(inputs.token_ids, PREFILL_MEMORY_CONFIG)
-        stacked = ttnn.concat([text, *image_tokens], dim=2, memory_config=PREFILL_MEMORY_CONFIG)
+        text = self.language_model.embed(inputs.token_ids, PREFILL_INPUT_MEMORY_CONFIG)
+        stacked = ttnn.concat([text, *image_tokens], dim=2, memory_config=PREFILL_INPUT_MEMORY_CONFIG)
         for t in [text, *image_tokens]:
             ttnn.deallocate(t)
         # The gather reads its table row-major.
-        table = ttnn.to_layout(stacked, ttnn.ROW_MAJOR_LAYOUT, memory_config=PREFILL_MEMORY_CONFIG)
+        table = ttnn.to_layout(stacked, ttnn.ROW_MAJOR_LAYOUT, memory_config=PREFILL_INPUT_MEMORY_CONFIG)
         ttnn.deallocate(stacked)
         table = ttnn.reshape(table, (table.shape[-2], table.shape[-1]))
-        x = ttnn.embedding(inputs.source_rows, table, layout=ttnn.TILE_LAYOUT, memory_config=PREFILL_MEMORY_CONFIG)
+        x = ttnn.embedding(
+            inputs.source_rows, table, layout=ttnn.TILE_LAYOUT, memory_config=PREFILL_INPUT_MEMORY_CONFIG
+        )
         ttnn.deallocate(table)
         return ttnn.reshape(x, (1, 1, x.shape[-2], x.shape[-1]))
 
@@ -153,7 +158,7 @@ class TtVisionLanguageModel:
         """Fills the KV cache with the prompt from index 0 and makes ``decode`` continue it. Runs on
         device only; returns the next token's logits ``[1, 1, 1, vocab]``."""
         x = self.prompt_embeddings(inputs)
-        logits = self.language_model.prefill(x, inputs.cos, inputs.sin, inputs.prompt_len)
+        logits = self.language_model.prefill(x, inputs.chunks, inputs.prompt_len)
         self.next_index = inputs.prompt_len
         self.rope_delta = inputs.rope_delta
         return logits

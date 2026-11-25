@@ -9,8 +9,13 @@ from models.common.lightweightmodule import LightweightModule
 from models.experimental.alpamayo2_edge.tt.model_config import TILE, matmul_compute_config
 from models.experimental.alpamayo2_edge.tt.text.decoder_layer import TtTextDecoderLayer
 from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
-from models.experimental.alpamayo2_edge.tt.text.model_config import DECODE_MEMORY_CONFIG, DECODE_ROWS
+from models.experimental.alpamayo2_edge.tt.text.model_config import (
+    DECODE_MEMORY_CONFIG,
+    DECODE_ROWS,
+    PREFILL_MEMORY_CONFIG,
+)
 from models.experimental.alpamayo2_edge.tt.text.rmsnorm import TtTextRMSNorm
+from models.experimental.alpamayo2_edge.tt.text.rope import PrefillChunk
 from models.experimental.alpamayo2_edge.tt.weights import as_weight, linear_weight
 
 
@@ -62,20 +67,29 @@ class TtLanguageModel(LightweightModule):
         ttnn.deallocate(normed)
         return logits
 
-    def prefill(self, x, cos, sin, prompt_len: int) -> ttnn.Tensor:
-        """Writes the prompt ``x`` ``[1, 1, rows, hidden]`` to the caches from index 0. Consumes ``x``.
+    def prefill(self, x, chunks: list[PrefillChunk], prompt_len: int) -> ttnn.Tensor:
+        """Writes the prompt ``x`` ``[1, 1, rows, hidden]`` to the caches from index 0, chunk by chunk,
+        each chunk through every layer before the next. Consumes ``x``.
 
         Returns the logits after the prompt's last token, ``[1, 1, 1, vocab]`` row-major in DRAM. Only
         the tile row holding that token goes through the final norm and ``lm_head``, on the decode's
         L1 layout since it is the decode's size.
         """
-        for layer, cache in zip(self.layers, self.caches):
-            out = layer.forward_prefill(x, cos, sin, cache)
-            ttnn.deallocate(x)
-            x = out
-        start = (prompt_len - 1) // TILE * TILE
-        last = ttnn.slice(x, (0, 0, start, 0), (1, 1, start + TILE, x.shape[-1]), memory_config=DECODE_MEMORY_CONFIG)
+        hidden = x.shape[-1]
+        for chunk in chunks:
+            h = ttnn.slice(
+                x, (0, 0, chunk.start, 0), (1, 1, chunk.start + chunk.rows, hidden), memory_config=PREFILL_MEMORY_CONFIG
+            )
+            for layer, cache in zip(self.layers, self.caches):
+                out = layer.forward_prefill(h, chunk, cache)
+                ttnn.deallocate(h)
+                h = out
+            if chunk.start <= prompt_len - 1 < chunk.start + chunk.rows:
+                start = (prompt_len - 1 - chunk.start) // TILE * TILE
+                last = ttnn.slice(h, (0, 0, start, 0), (1, 1, start + TILE, hidden), memory_config=DECODE_MEMORY_CONFIG)
+            ttnn.deallocate(h)
         ttnn.deallocate(x)
+        start = (prompt_len - 1) // TILE * TILE
         logits = self._logits(last, DECODE_MEMORY_CONFIG)
         ttnn.deallocate(last)
         tile_row = ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)

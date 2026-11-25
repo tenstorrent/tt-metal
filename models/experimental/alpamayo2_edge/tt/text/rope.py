@@ -5,16 +5,39 @@
 """Rotary tables for ``ttnn.experimental.rotary_embedding_hf``, which rotates in the HF
 half-split layout, so the checkpoint's q and k projections are used unpermuted."""
 
+from dataclasses import dataclass
+
 import torch
 
 import ttnn
 from models.experimental.alpamayo2_edge.host.mrope import mrope_cos_sin
-from models.experimental.alpamayo2_edge.tt.text.model_config import DECODE_ROWS, decode_heads_memory_config
+from models.experimental.alpamayo2_edge.tt.text.model_config import (
+    DECODE_ROWS,
+    PREFILL_CHUNK,
+    PREFILL_INPUT_MEMORY_CONFIG,
+    decode_heads_memory_config,
+    prefill_chunk_starts,
+)
 
 
-def prefill_cos_sin(device, config, position_ids: torch.Tensor, rows: int) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-    """M-RoPE ``cos``, ``sin`` ``[1, 1, rows, head_dim]`` in DRAM for prompt positions ``[3, prompt_len]``;
-    the padding rows rotate by angle zero."""
+@dataclass
+class PrefillChunk:
+    """Rows ``[start, start + rows)`` of a prefill, which are also their cache indices, and their
+    M-RoPE ``cos``, ``sin`` ``[1, 1, rows, head_dim]``: the rotary op reads its table from row 0."""
+
+    start: int
+    rows: int
+    cos: ttnn.Tensor
+    sin: ttnn.Tensor
+
+    def deallocate(self):
+        ttnn.deallocate(self.cos)
+        ttnn.deallocate(self.sin)
+
+
+def prefill_chunks(device, config, position_ids: torch.Tensor, rows: int) -> list[PrefillChunk]:
+    """The chunks of a ``rows``-row prefill of prompt positions ``[3, prompt_len]``, with their rotary
+    tables in DRAM; the padding rows rotate by angle zero."""
     cos, sin = mrope_cos_sin(config, position_ids)
     pad = rows - cos.shape[0]
     cos = torch.nn.functional.pad(cos, (0, 0, 0, pad), value=1.0)
@@ -26,10 +49,14 @@ def prefill_cos_sin(device, config, position_ids: torch.Tensor, rows: int) -> tu
             dtype=ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
             device=device,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            memory_config=PREFILL_INPUT_MEMORY_CONFIG,
         )
 
-    return upload(cos), upload(sin)
+    chunks = []
+    for start in prefill_chunk_starts(rows):
+        end = min(start + PREFILL_CHUNK, rows)
+        chunks.append(PrefillChunk(start, end - start, upload(cos[start:end]), upload(sin[start:end])))
+    return chunks
 
 
 class TtDecodeRope:

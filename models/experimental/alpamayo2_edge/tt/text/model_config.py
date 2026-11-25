@@ -4,8 +4,9 @@
 
 """Layouts of the TTNN language model per mode.
 
-Prefill runs the whole prompt at once; decode runs one new token, padded to a tile row.
-Matmul weights are shared by both modes: bfloat8_b, tiled in DRAM, at the precision settings of
+Prefill runs the prompt in chunks of rows, each through every layer before the next, so one
+chunk's activations stay in L1; decode runs one new token, padded to a tile row. Matmul weights
+are shared by both modes: bfloat8_b, tiled in DRAM, at the precision settings of
 ``tt/model_config.py``.
 """
 
@@ -14,7 +15,10 @@ import math
 import ttnn
 from models.experimental.alpamayo2_edge.tt.model_config import TILE
 
-PREFILL_MEMORY_CONFIG = ttnn.DRAM_MEMORY_CONFIG
+# The prompt's input embeddings and rotary tables, read one chunk at a time.
+PREFILL_INPUT_MEMORY_CONFIG = ttnn.DRAM_MEMORY_CONFIG
+# One chunk's activations.
+PREFILL_MEMORY_CONFIG = ttnn.L1_MEMORY_CONFIG
 DECODE_MEMORY_CONFIG = ttnn.L1_MEMORY_CONFIG
 DECODE_ROWS = TILE
 # KV cache rows: a driving prompt of about 3.3k tokens and its chain of thought.
@@ -23,17 +27,30 @@ MAX_CACHE_LEN = 4096
 # prompt row. Their cache rows lie past the prompt, and each decode step writes its own row before
 # decode attention reads up to it, so no step reads a padding row.
 SDPA_PREFILL_CHUNK = 128
+# Rows of a prefill chunk, bounded by L1: the MLP's 9216-wide intermediate of a chunk is the
+# largest live tensor. Chunk starts are multiples of it, which the chunked SDPA needs to be
+# multiples of its q and k chunk sizes.
+PREFILL_CHUNK = 1024
+# Rows per page when the chunked SDPA reads a layer's contiguous cache as a paged one
+# (``TtLayerKVCache``): one KV head's run of rows, so the cache length must be a multiple of it.
+KV_PAGE_ROWS = 256
+SDPA_PREFILL_K_CHUNK = 256
 
 
 def prefill_rows(prompt_len: int) -> int:
     return math.ceil(prompt_len / SDPA_PREFILL_CHUNK) * SDPA_PREFILL_CHUNK
 
 
+def prefill_chunk_starts(rows: int) -> range:
+    """First row of each chunk of a prefill of ``rows`` rows; the last chunk is the remainder."""
+    return range(0, rows, PREFILL_CHUNK)
+
+
 def sdpa_prefill_program_config(device):
     return ttnn.SDPAProgramConfig(
         compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
         q_chunk_size=SDPA_PREFILL_CHUNK,
-        k_chunk_size=SDPA_PREFILL_CHUNK,
+        k_chunk_size=SDPA_PREFILL_K_CHUNK,
         exp_approx_mode=False,
     )
 

@@ -9,6 +9,7 @@ from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
 from models.experimental.alpamayo2_edge.tt.text.mlp import TtTextMLP
 from models.experimental.alpamayo2_edge.tt.text.model_config import DECODE_MEMORY_CONFIG, PREFILL_MEMORY_CONFIG
 from models.experimental.alpamayo2_edge.tt.text.rmsnorm import TtTextRMSNorm
+from models.experimental.alpamayo2_edge.tt.text.rope import PrefillChunk
 
 
 class TtTextDecoderLayer(LightweightModule):
@@ -32,10 +33,10 @@ class TtTextDecoderLayer(LightweightModule):
         ttnn.deallocate(mlp)
         return out
 
-    def forward_prefill(self, x, cos, sin, cache: TtLayerKVCache):
-        """Does not consume ``x``."""
+    def forward_prefill(self, x, chunk: PrefillChunk, cache: TtLayerKVCache):
+        """One prefill chunk ``x`` ``[1, 1, chunk.rows, hidden]``; does not consume ``x``."""
         normed = self.input_layernorm(x, PREFILL_MEMORY_CONFIG)
-        attn = self.self_attn.forward_prefill(normed, cos, sin, cache)
+        attn = self.self_attn.forward_prefill(normed, chunk, cache)
         ttnn.deallocate(normed)
         return self._residual(x, attn, PREFILL_MEMORY_CONFIG)
 

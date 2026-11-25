@@ -18,14 +18,11 @@ from models.experimental.alpamayo2_edge.tests.text_common import (
     decode_cos_sin,
     rows_to_device,
     rows_to_host,
+    run_prefill,
     text_state_dict,
 )
 from models.experimental.alpamayo2_edge.tt.text.attention import TtTextAttention
 from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
-from models.experimental.alpamayo2_edge.tt.text.model_config import (
-    prefill_rows,
-)
-from models.experimental.alpamayo2_edge.tt.text.rope import prefill_cos_sin
 
 
 def cached_rows(cache: TtLayerKVCache, start: int, end: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -42,14 +39,11 @@ def test_text_attention_prefill(device):
     reference_cache = KVCache(1)
     expected = reference_lm().model.layers[0].self_attn(x, *mrope_cos_sin(config, positions), reference_cache)
 
-    rows = prefill_rows(prompt_len)
     cache = TtLayerKVCache(device, config, cache_len(prompt_len))
     tt_model = TtTextAttention(device, config, text_state_dict(), "layers.0.self_attn.")
-    out = tt_model.forward_prefill(
-        rows_to_device(x, device, "prefill"), *prefill_cos_sin(device, config, positions, rows), cache
-    )
+    out = run_prefill(x, device, lambda rows, chunk: tt_model.forward_prefill(rows, chunk, cache))
 
-    assert_pcc(expected, rows_to_host(out, prompt_len), MODULE_PCC)
+    assert_pcc(expected, out, MODULE_PCC)
     for cached, reference in zip(
         cached_rows(cache, 0, prompt_len), (reference_cache.keys[0], reference_cache.values[0])
     ):

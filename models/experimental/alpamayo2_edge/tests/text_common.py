@@ -10,8 +10,10 @@ chain of thought ends with. Each module test feeds the TTNN module the reference
 input to that module.
 """
 
+import math
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Callable
 
 import torch
 
@@ -29,11 +31,13 @@ from models.experimental.alpamayo2_edge.tt.text.model import TtLanguageModel
 from models.experimental.alpamayo2_edge.tt.text.model_config import (
     DECODE_MEMORY_CONFIG,
     DECODE_ROWS,
+    KV_PAGE_ROWS,
+    PREFILL_INPUT_MEMORY_CONFIG,
     PREFILL_MEMORY_CONFIG,
     SDPA_PREFILL_CHUNK,
     prefill_rows,
 )
-from models.experimental.alpamayo2_edge.tt.text.rope import TtDecodeRope
+from models.experimental.alpamayo2_edge.tt.text.rope import PrefillChunk, TtDecodeRope, prefill_chunks
 from models.experimental.alpamayo2_edge.weights import text_state_dicts
 
 MODES = ["prefill", "decode"]
@@ -92,8 +96,8 @@ def mode_memory_config(mode: str):
 
 
 def rows_to_device(x: torch.Tensor, device, mode: str) -> ttnn.Tensor:
-    """``[n, d]`` -> ``[1, 1, rows, d]`` bf16 tiles in the mode's memory: prefill pads the prompt to the
-    rows it runs, decode pads one token to its rows."""
+    """``[n, d]`` -> ``[1, 1, rows, d]`` bf16 tiles: prefill pads the prompt to the rows it runs and
+    keeps it where the language model reads its input, decode pads one token to its rows."""
     rows = prefill_rows(x.shape[0]) if mode == "prefill" else DECODE_ROWS
     x = torch.nn.functional.pad(x, (0, 0, 0, rows - x.shape[0]))
     return ttnn.from_torch(
@@ -101,12 +105,47 @@ def rows_to_device(x: torch.Tensor, device, mode: str) -> ttnn.Tensor:
         dtype=ttnn.bfloat16,
         layout=ttnn.TILE_LAYOUT,
         device=device,
-        memory_config=mode_memory_config(mode),
+        memory_config=PREFILL_INPUT_MEMORY_CONFIG if mode == "prefill" else DECODE_MEMORY_CONFIG,
     )
 
 
 def rows_to_host(x: ttnn.Tensor, rows: int) -> torch.Tensor:
     return ttnn.to_torch(x).reshape(-1, x.shape[-1])[:rows].float()
+
+
+def prompt_chunks(device, prompt_len: int) -> list[PrefillChunk]:
+    """The prefill chunks of the prompt's first ``prompt_len`` rows, with their rotary tables."""
+    positions = prompt_and_next_token().positions[:, :prompt_len]
+    return prefill_chunks(device, text_config(), positions, prefill_rows(prompt_len))
+
+
+def run_prefill(x: torch.Tensor, device, forward: Callable[[ttnn.Tensor, PrefillChunk], ttnn.Tensor]) -> torch.Tensor:
+    """``forward`` on each prefill chunk of the prompt rows ``x`` ``[S, d]`` in order, each chunk in the
+    prefill's L1 layout as the language model runs it; the outputs' prompt rows on host."""
+    prompt_len = x.shape[0]
+    x = torch.nn.functional.pad(x, (0, 0, 0, prefill_rows(prompt_len) - prompt_len))
+    outputs = []
+    for chunk in prompt_chunks(device, prompt_len):
+        rows = x[chunk.start : chunk.start + chunk.rows]
+        out = forward(
+            ttnn.from_torch(
+                rows[None, None],
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=device,
+                memory_config=PREFILL_MEMORY_CONFIG,
+            ),
+            chunk,
+        )
+        outputs.append(rows_to_host(out, chunk.rows))
+    return torch.cat(outputs)[:prompt_len]
+
+
+def run_rows(x: torch.Tensor, device, mode: str, forward: Callable[[ttnn.Tensor], ttnn.Tensor]) -> torch.Tensor:
+    """A row-wise module's ``forward`` on ``x`` ``[n, d]`` in ``mode``: chunk by chunk in prefill."""
+    if mode == "prefill":
+        return run_prefill(x, device, lambda rows, _chunk: forward(rows))
+    return rows_to_host(forward(rows_to_device(x, device, mode)), x.shape[0])
 
 
 @lru_cache
@@ -143,9 +182,9 @@ def reference_layer_inputs(layer: int = 0) -> dict[str, torch.Tensor]:
 
 
 def cache_len(prompt_len: int) -> int:
-    """KV cache rows for a prompt and its decoded token: the prefill rows plus a chunk, so a token
-    decoded after a chunk-aligned prompt still has a row."""
-    return prefill_rows(prompt_len) + SDPA_PREFILL_CHUNK
+    """KV cache rows for a prompt and its decoded token: the prefill rows plus an SDPA chunk, so a
+    token decoded after a chunk-aligned prompt still has a row, in whole cache pages."""
+    return math.ceil((prefill_rows(prompt_len) + SDPA_PREFILL_CHUNK) / KV_PAGE_ROWS) * KV_PAGE_ROWS
 
 
 def cache_index(index: int, device) -> ttnn.Tensor:

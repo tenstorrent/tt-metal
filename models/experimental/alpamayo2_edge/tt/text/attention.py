@@ -16,13 +16,14 @@ from models.experimental.alpamayo2_edge.tt.text.model_config import (
     sdpa_prefill_program_config,
 )
 from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
+from models.experimental.alpamayo2_edge.tt.text.rope import PrefillChunk
 
 
 class TtTextAttention(LightweightModule):
     """Causal GQA attention with M-RoPE.
 
-    Prefill writes the prompt's keys and values to the cache from index 0; decode writes one
-    token's at its cache index and attends to the cache up to it.
+    Prefill writes a chunk's keys and values at its cache index and attends to the cache up to
+    the chunk's end; decode writes one token's at its cache index and attends to the cache up to it.
     """
 
     def __init__(self, device, config, state_dict, prefix):
@@ -39,8 +40,10 @@ class TtTextAttention(LightweightModule):
         self.matmul_compute_config = matmul_compute_config(device)
         self.sdpa_compute_config = sdpa_compute_config(device)
 
-    def forward_prefill(self, x, cos, sin, cache: TtLayerKVCache):
-        """``x`` ``[1, 1, rows, hidden]`` from cache index 0; does not consume ``x``."""
+    def forward_prefill(self, x, chunk: PrefillChunk, cache: TtLayerKVCache):
+        """``x`` ``[1, 1, chunk.rows, hidden]`` at cache index ``chunk.start``: writes the chunk's keys and
+        values there and attends causally over every cache row up to the chunk's end, so the chunks
+        before it must already be in the cache. Does not consume ``x``."""
         qkv = ttnn.linear(
             x, self.qkv, memory_config=PREFILL_MEMORY_CONFIG, compute_kernel_config=self.matmul_compute_config
         )
@@ -52,23 +55,35 @@ class TtTextAttention(LightweightModule):
             memory_config=PREFILL_MEMORY_CONFIG,
         )
         ttnn.deallocate(qkv)
-        q_rot = ttnn.experimental.rotary_embedding_hf(q, cos, sin, compute_kernel_config=self.matmul_compute_config)
-        k_rot = ttnn.experimental.rotary_embedding_hf(k, cos, sin, compute_kernel_config=self.matmul_compute_config)
+        q_rot = ttnn.experimental.rotary_embedding_hf(
+            q, chunk.cos, chunk.sin, compute_kernel_config=self.matmul_compute_config
+        )
+        k_rot = ttnn.experimental.rotary_embedding_hf(
+            k, chunk.cos, chunk.sin, compute_kernel_config=self.matmul_compute_config
+        )
         ttnn.deallocate(q)
         ttnn.deallocate(k)
-        ttnn.fill_cache(cache.keys, k_rot, 0)
-        ttnn.fill_cache(cache.values, v, 0)
-        attn = ttnn.transformer.scaled_dot_product_attention(
-            q_rot,
-            k_rot,
-            v,
-            is_causal=True,
+        ttnn.fill_cache(cache.keys, k_rot, 0, update_idx=chunk.start)
+        ttnn.fill_cache(cache.values, v, 0, update_idx=chunk.start)
+        ttnn.deallocate(k_rot)
+        ttnn.deallocate(v)
+        # The paged cache's batch is the KV heads, so the query heads are grouped by the KV head
+        # they share: consecutive heads, as the GQA head order puts them.
+        group = self.num_heads // self.num_kv_heads
+        q_grouped = ttnn.reshape(q_rot, (self.num_kv_heads, group, chunk.rows, self.head_dim))
+        attn = ttnn.transformer.chunked_scaled_dot_product_attention(
+            q_grouped,
+            cache.paged_keys,
+            cache.paged_values,
+            cache.page_table,
+            chunk.start,
             scale=self.scale,
+            memory_config=PREFILL_MEMORY_CONFIG,
             program_config=sdpa_prefill_program_config(self.device),
             compute_kernel_config=self.sdpa_compute_config,
         )
-        for t in (q_rot, k_rot, v):
-            ttnn.deallocate(t)
+        ttnn.deallocate(q_rot)
+        attn = ttnn.reshape(attn, (1, self.num_heads, chunk.rows, self.head_dim))
         concat = ttnn.experimental.nlp_concat_heads(attn, memory_config=PREFILL_MEMORY_CONFIG)
         ttnn.deallocate(attn)
         out = ttnn.linear(
