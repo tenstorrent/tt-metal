@@ -391,6 +391,20 @@ def _meta_suite(model, tokens, seq: int, chunk: int, layers, eager_final: dict, 
     res["meta_eager_chunk_seconds"] = times
     res["meta_eager_vs_eager"] = {c: _same(finals[c], eager_final[c]) for c in finals}
     res["meta_eager_bit_identical"] = all(v["equal"] for v in res["meta_eager_vs_eager"].values())
+    # ML4_E2E_EAGER_REPEATS: each chunk again N times eagerly; an unequal run means the race is not the trace's
+    for c in range(seq // chunk) if int(os.environ.get("ML4_E2E_EAGER_REPEATS", "0")) else ():
+        start, bad = c * chunk, []
+        for n in range(int(os.environ["ML4_E2E_EAGER_REPEATS"])):
+            meta.write(0, start, start + chunk)
+            h = model.embed(tokens[start : start + chunk], start=start)
+            f = model.forward_meta(h, state, layers)
+            model.free(h)
+            o = model.to_host(f)[:chunk]
+            model.free(f)
+            if not torch.equal(o, eager_final[c]):
+                bad.append([n, _same(o, eager_final[c])])
+        res.setdefault("eager_repeats_unequal", {})[c] = bad
+        print(f"eager repeats chunk {c}: {len(bad)} unequal", flush=True)
 
     # (3) serving-like chunks: (slot, start, end); eager, then the metadata path, outputs (real rows) and KV
     # a start on a block boundary (prefix reuse at 4480), one inside a block with a partial end, a short last chunk
@@ -468,15 +482,17 @@ def _meta_suite(model, tokens, seq: int, chunk: int, layers, eager_final: dict, 
         runs, walls, cmp_e, cmp_g = [], [], {}, {}
         for c in range(seq // chunk):
             start = c * chunk
-            per = []  # every replay of this chunk vs eager: a replay-to-replay difference is a race
-            r, w = replay(
-                0,
-                start,
-                start + chunk,
-                tokens[start : start + chunk],
-                max(1, repeats),
-                lambda o: per.append(_same(o, eager_final[c])),
-            )
+            per, kv_ref = [], {}  # every replay of this chunk vs eager: a replay-to-replay difference is a race
+
+            def each(o, c=c, start=start):
+                per.append(_same(o, eager_final[c]))
+                if not kv_ref:  # the first replay's KV: which layers a later unequal replay already differs in
+                    kv_ref.update(_kv_snapshot(model, state, 0, start + chunk, kv_layers))
+                elif not per[-1]["equal"]:
+                    kv = _kv_same(kv_ref, _kv_snapshot(model, state, 0, start + chunk, kv_layers), start + chunk)
+                    per[-1]["kv_vs_first_replay"] = kv["per"]
+
+            r, w = replay(0, start, start + chunk, tokens[start : start + chunk], max(1, repeats), each)
             res.setdefault("replays_vs_eager", {})[c] = per
             runs.append(r)
             walls.append(w)
