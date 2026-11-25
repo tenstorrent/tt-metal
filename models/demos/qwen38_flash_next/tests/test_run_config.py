@@ -35,7 +35,7 @@ def test_defaults_without_any_variable():
         "sparse_min_tokens": 1024,
         "multicore_router": True,
         "fused_shared_expert": True,
-        "fused_hc": False,
+        "fused_hc": True,
         "moe_decode_l1": True,
         "moe_decode_glue": True,
         "fused_projections": True,
@@ -81,17 +81,17 @@ def test_each_switch_reads_its_variable(env, field):
 
 
 def test_the_fused_boundary_needs_the_fused_hyper_connections(expect_error):
-    """QWEN38_FUSED_BOUNDARY composes the fused hyper-connection programs: on alone it raises, with QWEN38_FUSED_HC on
-    it reaches args.boundary_fused."""
-    on = {rc.FUSED_BOUNDARY_ENV: "1", rc.FUSED_HC_ENV: "1"}
-    config = RunConfig.from_env(on)
+    """QWEN38_FUSED_BOUNDARY composes the fused hyper-connection programs: with QWEN38_FUSED_HC on (the default) it
+    reaches args.boundary_fused, with QWEN38_FUSED_HC=0 it raises."""
+    config = RunConfig.from_env({rc.FUSED_BOUNDARY_ENV: "1"})
+    assert RunConfig.from_env({rc.FUSED_BOUNDARY_ENV: "1", rc.FUSED_HC_ENV: "1"}) == config
     assert config.as_dict() == {**RunConfig().as_dict(), "fused_hc": True, "fused_boundary": True}
     assert RunConfig.from_env({rc.FUSED_BOUNDARY_ENV: "0"}) == RunConfig()
     args = SimpleNamespace()
     config.apply_to_args(args)
     assert args.boundary_fused and args.hc_fused
     with expect_error(ValueError, "QWEN38_FUSED_BOUNDARY=1 needs QWEN38_FUSED_HC=1"):
-        RunConfig.from_env({rc.FUSED_BOUNDARY_ENV: "1"})
+        RunConfig.from_env({rc.FUSED_BOUNDARY_ENV: "1", rc.FUSED_HC_ENV: "0"})
 
 
 def test_the_row_split_threshold(monkeypatch):
@@ -262,6 +262,7 @@ def test_the_switches_reach_the_model_args():
         sparse_prefill=False,
         multicore_router=False,
         fused_shared_expert=False,
+        fused_hc=False,
         moe_decode_l1=False,
         moe_decode_glue=False,
     ).apply_to_args(args)

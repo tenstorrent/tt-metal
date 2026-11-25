@@ -13,7 +13,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_SPARSE_MIN_TOKENS      | fewest tokens per row of a sparse MoE pass | 1024    |
 | QWEN38_MULTICORE_ROUTER       | multicore TopK MoE router                  | 1       |
 | QWEN38_FUSED_SHARED_EXPERT    | shared expert gate/up/scale as one linear  | 1       |
-| QWEN38_FUSED_HC               | fused hyper-connection programs in decode  | 0       |
+| QWEN38_FUSED_HC               | fused hyper-connection programs in decode  | 1       |
 | QWEN38_MOE_DECODE_L1          | decode MoE routed-path intermediates in L1 | 1       |
 | QWEN38_MOE_DECODE_GLUE        | decode MoE: split view, k-sum as a matmul  | 1       |
 | QWEN38_FUSED_PROJ             | fused attention / GDN input projections    | 1       |
@@ -331,14 +331,18 @@ class RunConfig:
     sparse_min_tokens: int = 1024  # SPARSE_MIN_TOKENS_PER_ROW (tt/sparse_moe.py)
     multicore_router: bool = True
     fused_shared_expert: bool = True
-    fused_hc: bool = False
+    # The hyper-connection read / write of a decode step as 3 fused programs instead of ~33 ttnn ops (TEN-80); prefill
+    # keeps the op chain.
+    fused_hc: bool = True
     moe_decode_l1: bool = True
     moe_decode_glue: bool = True
     fused_projections: bool = True
     ngram_preload: bool = True
     ngram_preload_wait_s: int = DEFAULT_NGRAM_PRELOAD_WAIT_S
-    # Off until its fused_write stage (tt/fused/boundary.py) is Galaxy-validated (bitwise vs the layer without it, trace
-    # replay, 48-layer bench); it needs fused_hc, itself off by default while PR #74 is in review. On by default after.
+    # Off: the fused_write stage (tt/fused/boundary.py) is checked at boundary level only (match, trace replay); its
+    # boundary profile (test_profile_boundary.py) and the 48-layer fused vs staged model test
+    # (test_galaxy_boundary_model.py) have not run, so neither the gain nor how its 1-ulp residual rounding spreads over
+    # 48 layers is known. TEN-122 runs both and turns it on if they pass and the profile shows a gain.
     fused_boundary: bool = False
     async_tp_reduce: bool = False
     # The vLLM wrapper's row-split prefill: one request alone, longer than split_min_tokens, on all 8 mesh rows.
@@ -371,7 +375,7 @@ class RunConfig:
             raise ValueError(
                 f"{SPARSE_MIN_TOKENS_ENV}={sparse_min_tokens}: must be a positive multiple of {SPARSE_TOKEN_MULTIPLE}"
             )
-        fused_hc = env_flag(FUSED_HC_ENV, environ=environ)
+        fused_hc = env_flag(FUSED_HC_ENV, default=True, environ=environ)
         fused_boundary = env_flag(FUSED_BOUNDARY_ENV, environ=environ)
         if fused_boundary and not fused_hc:
             raise ValueError(
