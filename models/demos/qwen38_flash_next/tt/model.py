@@ -459,9 +459,9 @@ class Qwen38FlashNextModel:
         # The decode token ids in their own device tensor (SlotDecodeInputs.token_ids, shared by every QSA width's
         # trace), written only when they change; off: inside token_pack (run_config.RunConfig.device_token_feedback).
         self.device_token_feedback = run_config.device_token_feedback
-        # A traced speculative step's MTP chain feeds its drafts on device (spec_trace.DeviceChain): needs the device
-        # greedy merge and token ids of the feedback.
-        self.spec_chain_on_device = run_config.spec_chain_on_device and self.device_token_feedback
+        # A traced speculative step merges its picks and drafts on device and feeds the MTP head and its chain there
+        # (tt/spec_trace.py): needs the device greedy merge and token ids of the feedback.
+        self.spec_device_feedback = run_config.spec_device_feedback and self.device_token_feedback
         self.mtp_depth_ids = []  # per chain depth 2.., the depth's drafts on device (ensure_mtp_depth_slots)
         # Sampled tokens drawn on device from the candidates (tt/device_sampling.py): needs the device token
         # feedback (it combines the draw with the merged greedy ids and feeds the result back). Its persistent inputs
@@ -636,7 +636,7 @@ class Qwen38FlashNextModel:
         pass of its inputs (decode_position_inputs / decode_token_inputs: the users that run the depth, at their
         position + depth - 2, the previous depth's drafts as tokens): the input residual picked by chain.select from
         [chain.rows; chain.residual] (an exact one-hot matmul), the head, its greedy candidates (idx, val); the head's
-        decoder-layer output goes into chain.residual for the next depth. feedback (spec_chain_on_device): the
+        decoder-layer output goes into chain.residual for the next depth. feedback (spec_device_feedback): the
         candidates are merged on device (_resolve_greedy_device) and copied into inputs.token_ids, which the next
         depth embeds -> (idx, val, ids)."""
         owned = []
@@ -792,7 +792,7 @@ class Qwen38FlashNextModel:
         val_h = ttnn.to_torch(val, mesh_composer=compose).reshape(self.rows, -1, cols).float()
         return greedy_merge_host(idx_h, val_h, self.vocab // cols)
 
-    def _resolve_greedy_device(self, idx, val):
+    def _resolve_greedy_device(self, idx, val, users=None):
         """_greedy_device's candidates -> the row's greedy token ids on device, uint32 ROW_MAJOR [1, cols] on every
         chip of the row (the layout of _token_ids: the embedding of the next step takes it as it is), the same ids as
         _greedy_host (op for op: greedy_merge_device_emulation). Device ops only (a decode trace captures them); the
@@ -805,7 +805,8 @@ class Qwen38FlashNextModel:
         TILE (an exact SFPU add below FP32_EXACT_INTEGERS, broadcast over the users) and the owner's id is gathered (a
         copy) on ROW_MAJOR; the [1, 1, users, 1] id column becomes the [1, cols] id row, cast to uint32 on TILE."""
         TILE, RM, dram = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG
-        axis, users = self.args.tp_axis, self.cols
+        # users: the rows per mesh row, cols in a decode step (default), n * cols in a verify pass (tt/spec_trace.py).
+        axis, users = self.args.tp_axis, self.cols if users is None else users
         owned = []
 
         def own(t):
@@ -841,6 +842,16 @@ class Qwen38FlashNextModel:
             for t in owned:
                 ttnn.deallocate(t)
         return out
+
+    def _row_ids_host(self, ids):
+        """_resolve_greedy_device's ids of any number of rows M (uint32 [1, M] per chip, the same on every chip of a
+        mesh row) -> host [rows, M] (long). One read; the chips of a row must agree."""
+        compose = ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 1))
+        m = ids.shape[-1]
+        host = ttnn.to_torch(ids, mesh_composer=compose).reshape(self.rows, self.cols, m).long()
+        if not torch.equal(host, host[:, :1].expand_as(host)):
+            raise RuntimeError(f"the chips of a mesh row disagree: {host.tolist()}")
+        return host[:, 0]
 
     def _greedy_ids_host(self, ids):
         """_resolve_greedy_device's ids -> host [rows, cols] (long). Reads the 4 ids of every chip; the chips of a row
@@ -3254,6 +3265,13 @@ class Qwen38FlashNextModel:
         if any(t is None for t in ids):
             return None
         return ttnn.concat(ids, dim=-1)
+
+    def verify_picks_from_ids(self, ids):
+        """The device-merged picks of a verify pass (_resolve_greedy_device of its candidates, token-major rows) ->
+        picks int64 [rows, cols, n] (pick i follows input i), as verify_picks."""
+        picks = self._row_ids_host(ids)  # [rows, n * cols]
+        n = picks.shape[1] // self.cols
+        return picks.reshape(self.rows, n, self.cols).permute(0, 2, 1).contiguous()
 
     def verify_picks(self, idx, val):
         """verify_slots_device's greedy candidates -> picks int64 [rows, cols, n] (pick i follows input i)."""

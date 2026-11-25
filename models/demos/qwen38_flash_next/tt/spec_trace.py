@@ -55,10 +55,13 @@ class SlotVerifyTrace:
         self.drafts = None  # the MTP head's drafts of the last step [rows, cols, k + 1] (draft j follows pick j)
         # Chained drafts 2..k (tt/mtp.py MtpChain), allocated before any capture: the traces read them where they are.
         self.chain = model.prepare_mtp_chain(k) if self.mtp else None
-        # The chain fed on device (model.spec_chain_on_device, fixed when the traces are captured): every width's chain
+        # The chain fed on device (model.spec_device_feedback, fixed when the traces are captured): every width's chain
         # inputs share one token-ids tensor (a chain's depths may replay different widths' traces), which each depth's
         # trace overwrites with its drafts (DeviceChain).
-        self.chain_on_device = self.chain is not None and model.spec_chain_on_device
+        self.chain_on_device = self.chain is not None and model.spec_device_feedback
+        # The picks and the MTP drafts merged on device (model.spec_device_feedback, fixed with the traces): the verify
+        # trace copies its picks into the MTP trace's ids, so both replay back to back before one wait.
+        self.picks_on_device = model.spec_device_feedback
         self.chain_token_ids = DecodeTokenIds() if self.chain_on_device else None
         self.device_chain = DeviceChain(self) if self.chain_on_device else None
         self._pending = None
@@ -90,6 +93,28 @@ class SlotVerifyTrace:
         contexts = model.verify_inputs(tokens, inputs_taken, entry["inputs"], width=width)
         t1 = time.perf_counter()
         ttnn.execute_trace(model.mesh, entry["verify"], cq_id=DECODE_CQ, blocking=False)
+        if self.picks_on_device:  # the verify trace wrote its picks into mtp_ids: the head follows without the host
+            if self.mtp:
+                ttnn.execute_trace(model.mesh, entry["mtp"], cq_id=DECODE_CQ, blocking=False)
+            ttnn.event_synchronize(ttnn.record_event(model.mesh, DECODE_CQ))
+            picks = model.verify_picks_from_ids(entry["outputs"][2])
+            if self.mtp:
+                self.drafts = model.verify_picks_from_ids(entry["mtp_outputs"][2])
+            t2 = t3 = time.perf_counter()  # one wait for both: verify_ms holds the MTP pass too, mtp_ms is 0
+        else:
+            picks, t2, t3 = self._verify_picks_host(entry)
+        model.slots.position[active] += k + 1
+        self.replays[width] = self.replays.get(width, 0) + 1
+        self.step_times.append(
+            {"inputs_ms": 1e3 * (t1 - t0), "verify_ms": 1e3 * (t2 - t1), "mtp_ms": 1e3 * (t3 - t2), "commit_ms": 0.0}
+        )
+        self._pending = (width, start, active, contexts)
+        return picks
+
+    def _verify_picks_host(self, entry):
+        """Without device feedback: wait, read the candidates, merge on the host, write the picks as the MTP head's
+        ids, replay it, wait, read and merge its drafts -> (picks, time after the picks, time after the drafts)."""
+        model = self.model
         ttnn.event_synchronize(ttnn.record_event(model.mesh, DECODE_CQ))
         picks = model.verify_picks(*entry["outputs"])
         t2 = time.perf_counter()
@@ -101,14 +126,7 @@ class SlotVerifyTrace:
             ttnn.execute_trace(model.mesh, entry["mtp"], cq_id=DECODE_CQ, blocking=False)
             ttnn.event_synchronize(ttnn.record_event(model.mesh, DECODE_CQ))
             self.drafts = model.verify_picks(*entry["mtp_outputs"])
-        t3 = time.perf_counter()
-        model.slots.position[active] += k + 1
-        self.replays[width] = self.replays.get(width, 0) + 1
-        self.step_times.append(
-            {"inputs_ms": 1e3 * (t1 - t0), "verify_ms": 1e3 * (t2 - t1), "mtp_ms": 1e3 * (t3 - t2), "commit_ms": 0.0}
-        )
-        self._pending = (width, start, active, contexts)
-        return picks
+        return picks, t2, time.perf_counter()
 
     def commit(self, kept):
         """As spec_verify.OnePassVerifier.commit: the commit trace of the step's width, when a user drops inputs."""
@@ -250,10 +268,19 @@ class SlotVerifyTrace:
         if self.mtp:
             idx, val, vpass, h, owned = model.verify_slots_device(inputs, keep=True)
             ids = model._token_ids(torch.zeros(model.rows, h.shape[-2], dtype=torch.long))
+            temps += [h, *owned, ids]
+            if self.picks_on_device:  # the merge of the picks and their copy into the head's ids: their programs
+                picks_ids = model._resolve_greedy_device(idx, val, users=(self.k + 1) * model.cols)
+                ttnn.copy(picks_ids, ids)
+                temps.append(picks_ids)
             midx, mval = model.mtp_verify_device(h, vpass, ids)
-            temps += [h, *owned, ids, midx, mval]
+            temps += [midx, mval]
+            if self.picks_on_device:
+                temps.append(model._resolve_greedy_device(midx, mval, users=(self.k + 1) * model.cols))
         else:
             idx, val, vpass = model.verify_slots_device(inputs)
+            if self.picks_on_device:
+                temps.append(model._resolve_greedy_device(idx, val, users=(self.k + 1) * model.cols))
         commit_device(model, vpass.snapshots, self.masks)
         ttnn.synchronize_device(model.mesh)
         vpass.free_snapshots()
@@ -296,12 +323,22 @@ class SlotVerifyTrace:
                 else:
                     idx, val, vpass = model.verify_slots_device(inputs)
                 entry["outputs"], entry["vpass"] = (idx, val), vpass
+                if self.picks_on_device:  # merged on device; the MTP head's ids are the picks, copied here
+                    picks_ids = model._resolve_greedy_device(idx, val, users=(self.k + 1) * model.cols)
+                    entry["outputs"] = (idx, val, picks_ids)
+                    if self.mtp:
+                        ttnn.copy(picks_ids, entry["mtp_ids"])
             finally:
                 ttnn.end_trace_capture(model.mesh, entry["verify"], cq_id=DECODE_CQ)
             if self.mtp:
                 entry["mtp"] = ttnn.begin_trace_capture(model.mesh, cq_id=DECODE_CQ)
                 try:
                     entry["mtp_outputs"] = model.mtp_verify_device(entry["h"], entry["vpass"], entry["mtp_ids"])
+                    if self.picks_on_device:
+                        entry["mtp_outputs"] = (
+                            *entry["mtp_outputs"],
+                            model._resolve_greedy_device(*entry["mtp_outputs"], users=(self.k + 1) * model.cols),
+                        )
                 finally:
                     ttnn.end_trace_capture(model.mesh, entry["mtp"], cq_id=DECODE_CQ)
             # Whether the commit has a state to roll back: none when every layer keeps its states in prefix slots (GDN
@@ -408,7 +445,7 @@ class SlotVerifyTrace:
 
 
 class DeviceChain:
-    """The chained MTP drafts of a SlotVerifyTrace fed on device (model.spec_chain_on_device; the runner of
+    """The chained MTP drafts of a SlotVerifyTrace fed on device (model.spec_device_feedback; the runner of
     Qwen38FlashNextModel.mtp_chain_drafts(deferred=...)): the host writes depth 2's input tokens (the first drafts)
     into the chain's shared token ids, then per depth only the position inputs and the replay, whose trace merges the
     depth's drafts on device and copies them into the token ids for the next depth; a device copy keeps each depth's

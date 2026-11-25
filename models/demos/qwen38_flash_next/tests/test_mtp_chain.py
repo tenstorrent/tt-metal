@@ -10,7 +10,7 @@ chaining logic and the per-user draft limits, without a device.
   nobody runs a depth;
 - mtp_chain_drafts on a stand-in model: depth d at each user's position + d - 2, the select switched to the chain
   residual from depth 3, the head's block sum saved before and put back after the chain (also when a depth fails).
-- the chain fed on device (spec_chain_on_device): run_chain_deferred assembles the same drafts as run_chain from the
+- the chain fed on device (spec_device_feedback): run_chain_deferred assembles the same drafts as run_chain from the
   same per-depth device drafts, mtp_chain_drafts(deferred=...) launches every depth before one read, and
   spec_trace.DeviceChain writes depth 2's tokens once and per depth only positions, a replay and a device copy.
 The device drafts against the CPU chain (tests/mtp_reference.chained_draft_logits): tests/test_galaxy_mtp.py, not run.
