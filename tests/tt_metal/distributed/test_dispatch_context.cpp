@@ -1760,8 +1760,8 @@ TEST_F(DispatchContextFixture, SDFDTransitionWaitsForSiblingSubmeshWorkload) {
         GTEST_SKIP() << "This test needs at least two chips.";
     }
     auto submeshes = mesh->create_submeshes(MeshShape(1, 1));
-    auto session_mesh = submeshes[0];
-    auto busy_mesh = submeshes[1];
+    const auto& session_mesh = submeshes[0];
+    const auto& busy_mesh = submeshes[1];
     auto& cluster = MetalContext::instance().get_cluster();
 
     const CoreCoord core{0, 0};
