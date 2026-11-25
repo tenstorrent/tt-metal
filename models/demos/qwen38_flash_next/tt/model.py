@@ -81,8 +81,8 @@ from models.demos.qwen38_flash_next.tt.slots import (
     per_chip,
 )
 from models.demos.qwen38_flash_next.tt.sparse_moe import Fabric2dBuffers
-from models.demos.qwen38_flash_next.tt.split_trace import SplitStepTrace, trace_split_enabled
 from models.demos.qwen38_flash_next.tt.spec_verify import VerifyPass
+from models.demos.qwen38_flash_next.tt.split_trace import SplitStepTrace, trace_split_enabled
 from models.demos.qwen38_flash_next.tt.tp_async_reduce import TPAsyncReducer
 from models.demos.qwen38_flash_next.tt.weight_mapping import check_weight_coverage
 from models.tt_transformers.tt.ccl import TT_CCL
@@ -640,13 +640,17 @@ class Qwen38FlashNextModel:
                 ttnn.deallocate(t)
         return idx, val
 
-    def mtp_chain_drafts(self, first, kept, active, limits, k, from_verify=True, depth_runner=None):
+    def mtp_chain_drafts(self, first, kept, active, limits, k, from_verify=True, depth_runner=None, depth=None):
         """Drafts 1..k of every user (tt/mtp.py run_chain): first int [rows, cols] (draft 1: the head's draft after the
         user's last kept input, or mtp_first_draft's), kept int [rows, cols] (the inputs each user kept in the verify
         step that made draft 1; any with from_verify=False: after mtp_first_draft), active bool [rows, cols], limits
         int [rows, cols] (the most drafts each user's next step may take). depth_runner(chain, tokens, takes,
         positions) -> drafts [rows, cols] runs one depth (default: eager, _chain_depth_eager; a SlotVerifyTrace's
-        replays a chain trace). The head's running block sum is put back afterwards. -> int64 [rows, cols, k]."""
+        replays a chain trace). k: the width of the verify step that made draft 1 (its rows are the chain's source);
+        depth: the drafts to make (default k; the next step's width when a step policy changes it, tt/spec_policy.py:
+        every depth replays the same chain program). The head's running block sum is put back afterwards. -> int64
+        [rows, cols, depth]."""
+        depth = k if depth is None else depth
         from models.demos.qwen38_flash_next.tt.mtp import chain_source_rows, run_chain
 
         chain = self.mtp_chains[k]
@@ -663,7 +667,7 @@ class Qwen38FlashNextModel:
 
         chain.save_block_sum()
         try:
-            return run_chain(first, active, limits, k, depth_step)
+            return run_chain(first, active, limits, depth, depth_step)
         finally:
             chain.restore_block_sum()
 

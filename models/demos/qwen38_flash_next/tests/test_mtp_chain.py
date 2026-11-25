@@ -203,14 +203,15 @@ class _FakeVerifier:
     def commit(self, kept):
         pass
 
-    def chain_drafts(self, first, kept, active, limits, from_verify=True):
+    def chain_drafts(self, first, kept, active, limits, from_verify=True, depth=None):
         self.chain_calls.append((from_verify, limits.clone(), active.clone()))
+        self.depths = getattr(self, "depths", []) + [self.k if depth is None else depth]
 
         def depth_step(d, tokens, takes):
             out = _next(tokens)
             return (out + 1) % VOCAB if d == self.wrong_depth else out
 
-        return run_chain(first, active, limits, self.k, depth_step)
+        return run_chain(first, active, limits, self.k if depth is None else depth, depth_step)
 
 
 def _generator(monkeypatch, k, wrong_depth=None):
@@ -271,3 +272,41 @@ def test_generate_speculative_with_chained_mtp_drafts_is_greedy(monkeypatch, k, 
     assert verifier.chain_calls[0][0] is False and all(c[0] for c in verifier.chain_calls[1:])
     for _, limits, active in verifier.chain_calls:
         assert bool((limits[active] <= n - 2).all())  # tokens left - 1, after at least the first token
+
+
+class _CyclingPolicy:
+    """A step policy that changes width every step (2, 4, 3, ...)."""
+
+    widths = [2, 3, 4]
+    max_width = 4
+
+    def start(self, n_users):
+        self.i = 0
+
+    def choose(self, live, limits=None):
+        self.i += 1
+        return (2, 4, 3)[(self.i - 1) % 3]
+
+    def update(self, offered, accepted, active=None):
+        pass
+
+    def summary(self):
+        return {}
+
+
+@pytest.mark.parametrize("wrong_depth", [None, 2])
+def test_mtp_drafts_with_a_changing_step_width_are_greedy_and_chain_from_the_last_step(monkeypatch, wrong_depth):
+    """With a step policy, each step's drafts come from the chain of the verifier that ran the previous step (its rows
+    are the chain's source), as deep as the next step's width; the tokens still equal plain greedy decoding."""
+    gen, verifiers = _generator(monkeypatch, 4, wrong_depth)
+    prompts = [torch.tensor([5 + u, 9 + u]) for u in range(5)]
+    n = 20
+    result = gen.generate_speculative(prompts, n, stop_at_eos=False, drafter="mtp", policy=_CyclingPolicy())
+    for u, p in enumerate(prompts):
+        assert result.tokens[u].tolist() == _greedy(p, n), f"user {u}"
+    by_k = {v.k: v for v in verifiers}
+    assert sorted(by_k) == [2, 3, 4]
+    # Step i runs at width w_i; the drafts for step i + 1 come from w_i's chain with depth w_{i + 1}.
+    widths = [(2, 4, 3)[i % 3] for i in range(result.decode_steps)]
+    for i, (w, w_next) in enumerate(zip(widths, widths[1:])):
+        assert w_next in getattr(by_k[w], "depths", []), f"step {i}: no depth-{w_next} chain on the width-{w} verifier"

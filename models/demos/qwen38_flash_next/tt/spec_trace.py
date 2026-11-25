@@ -129,10 +129,10 @@ class SlotVerifyTrace:
             self.step_times[-1]["commit_ms"] = 1e3 * (time.perf_counter() - t0)
             self.step_times[-1]["select_ms"] = 1e3 * (t1 - t0)
 
-    def chain_drafts(self, first, kept, active, limits, from_verify=True):
+    def chain_drafts(self, first, kept, active, limits, from_verify=True, depth=None):
         """As spec_verify.OnePassVerifier.chain_drafts, each depth a replay of the chain trace of its QSA width."""
         return self.model.mtp_chain_drafts(
-            first, kept, active, limits, self.k, from_verify, depth_runner=self._chain_depth_traced
+            first, kept, active, limits, self.k, from_verify, depth_runner=self._chain_depth_traced, depth=depth
         )
 
     def _chain_depth_traced(self, chain, tokens, takes, positions):

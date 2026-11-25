@@ -259,15 +259,25 @@ class Qwen38FlashNextGenerator:
         return Generation(torch.stack(out, dim=1), (end >= 0).tolist(), prefill_s, decode_s, len(out) - 1)
 
     @torch.no_grad()
-    def generate_speculative(self, prompts, max_new_tokens, k, stop_at_eos=True, one_pass=True, drafter="lookup"):
+    def generate_speculative(
+        self, prompts, max_new_tokens, k=None, stop_at_eos=True, one_pass=True, drafter="lookup", policy=None
+    ):
         """Greedy speculative decoding, k drafts per user per verify step: generate()'s tokens in fewer steps when
         drafts are accepted. one_pass: every user's k + 1 inputs in one pass through the layers (tt/spec_verify.py
         OnePassVerifier; traced with self.trace: tt/spec_trace.py, which needs spec_tokens = k before the warm-up);
         False: the reference verify step (k + 1 plain decode steps and a rollback, eager), exactly generate()'s
         tokens. drafter: "lookup" (prompt lookup, tt/speculative.py) or "mtp" (the model's MTP head, load_mtp before the
         warm-up, one-pass: its first draft for the next step comes out of each verify step, drafts 2..k from the head's
-        chain, tt/mtp.py MtpChain). -> Generation (decode_steps: verify steps)."""
+        chain, tt/mtp.py MtpChain). policy: a step-width policy (tt/spec_policy.py SpecPolicy / KByLive) that picks each
+        step's k among policy.widths (each needs its verify traces: every width in spec_tokens before the warm-up);
+        k then defaults to the widest. -> Generation (decode_steps: verify steps)."""
         assert max_new_tokens >= 1, f"max_new_tokens={max_new_tokens}"
+        if policy is not None:
+            k = policy.max_width if k is None else k
+            assert policy.max_width <= k, f"policy widths {policy.widths} beyond k={k}"
+            assert 0 not in policy.widths, "width 0 (a plain step inside the loop) is not wired yet"
+        assert k is not None and k >= 1, f"k={k}"
+        widths = [k] if policy is None else list(policy.widths)
         assert drafter in ("lookup", "mtp"), f"drafter {drafter!r}"
         mtp = drafter == "mtp"
         if mtp:
@@ -275,7 +285,8 @@ class Qwen38FlashNextGenerator:
             assert one_pass, "MTP drafts: one-pass verify steps (traced or eager)"
         if self.trace:
             assert one_pass, "the reference verify step runs eager only"
-            assert k in self._spec_ks(), f"traced verify steps of k={k}: put {k} in spec_tokens before the warm-up"
+            missing = [w for w in widths if w not in self._spec_ks()]
+            assert not missing, f"traced verify steps of k={missing}: put them in spec_tokens before the warm-up"
         model = self.model
         eos = set(self.eos_token_ids)
         prompts = [torch.as_tensor(p, dtype=torch.long).flatten() for p in prompts]
@@ -290,9 +301,27 @@ class Qwen38FlashNextGenerator:
         batch.start([p.tolist() for p in prompts], first.tolist())
         cell = [divmod(s, model.cols) for s in self.slots]
         if self.trace:
-            verifier = self._verify_traces[k]  # the warm-up (in prefill_forward) captured it
-        else:  # before the first MTP draft: it prepares the chain the draft writes its residual into
-            verifier = (OnePassVerifier if one_pass else ReferenceVerifier)(model, k)
+            verifiers = {w: self._verify_traces[w] for w in widths}  # the warm-up (in prefill_forward) captured them
+        else:  # before the first MTP draft: they prepare the chains the drafts write their residuals into
+            verifiers = {w: (OnePassVerifier if one_pass else ReferenceVerifier)(model, w) for w in widths}
+        if policy is not None:
+            policy.start(n)
+            if mtp and any(w >= 2 for w in widths):
+                # The MTP chain of a width-1 step does not exist (no rows to chain from): after a width-1 step only one
+                # draft per user could be made, so the loop could not widen again. Keep MTP steps at width >= 2.
+                assert min(widths) >= 2, f"MTP drafts with a step policy: widths >= 2 (got {widths})"
+
+        def tokens_left():
+            return torch.tensor([max_new_tokens - len(row) for row in out])
+
+        def next_width():
+            if policy is None:
+                return k
+            live = torch.tensor([not d for d in done])
+            return policy.choose(live, limits=tokens_left() - 1)
+
+        width = next_width()
+        verifier = verifiers[width]
 
         def grid(values, dtype=torch.long):
             """Per user values [n] -> [rows, cols] at the users' slots (zeros elsewhere)."""
@@ -301,13 +330,18 @@ class Qwen38FlashNextGenerator:
                 at_slots[rc] = values[i]
             return at_slots
 
-        def set_mtp_drafts(firsts, kept, active, from_verify):
-            """Each active user's next drafts: draft 1 = firsts (grid), 2..k chained (verifier.chain_drafts), at most
-            its tokens left - 1 (as verify_inputs' limits)."""
-            limits = torch.tensor([max_new_tokens - len(row) - 1 for row in out])
+        def set_mtp_drafts(firsts, kept, active, from_verify, source, depth):
+            """Each active user's next drafts: draft 1 = firsts (grid), 2..depth chained on the chain of `source` (the
+            verifier whose step made draft 1: its rows are the chain's input), at most its tokens left - 1 (as
+            verify_inputs' limits)."""
+            limits = tokens_left() - 1
             drafts = firsts[..., None]
-            if k > 1:
-                drafts = verifier.chain_drafts(firsts, grid(kept), grid(active, torch.bool), grid(limits), from_verify)
+            if depth > 1:
+                # depth only when it differs from the source's own k (a step policy changed the width).
+                extra = {} if depth == getattr(source, "k", depth) else {"depth": depth}
+                drafts = source.chain_drafts(
+                    firsts, grid(kept), grid(active, torch.bool), grid(limits), from_verify, **extra
+                )
             for i, rc in enumerate(cell):
                 if active[i]:
                     batch.drafters[i].next = drafts[rc].tolist()
@@ -316,21 +350,21 @@ class Qwen38FlashNextGenerator:
             batch.drafters = [GivenDrafter() for _ in range(n)]
             live = torch.tensor([not d for d in done])
             first_drafts = model.mtp_first_draft(grid(first), grid(live, torch.bool))
-            set_mtp_drafts(first_drafts, torch.ones(n, dtype=torch.long), live, from_verify=False)
+            set_mtp_drafts(first_drafts, torch.ones(n, dtype=torch.long), live, False, verifier, width)
         steps = 0
         # Per user: verify steps it took and drafts it accepted (last_spec_stats); the batch steps until its slowest
         # user is done, so steps alone give the slowest user's rate, not the mean acceptance.
         active_steps, accepted = torch.zeros(n, dtype=torch.long), torch.zeros(n, dtype=torch.long)
+        offered = torch.zeros(n, dtype=torch.long)  # drafts each user verified
         t0 = time.perf_counter()
         while not all(done):
             active = torch.tensor([not d for d in done])
             # A step never verifies past a user's max_new_tokens: the last pass of a user drafts at most its tokens
             # left - 1 (the pass adds one token of its own).
-            tokens_left = torch.tensor([max_new_tokens - len(row) for row in out])
-            inputs = batch.verify_inputs(limits=tokens_left - 1)  # [users, k + 1]
-            takes = batch.input_activity(active)  # [users, k + 1]: input 0 and the user's real drafts
-            grid_tokens = torch.zeros(model.rows, model.cols, k + 1, dtype=torch.long)
-            grid_active = torch.zeros(model.rows, model.cols, k + 1, dtype=torch.bool)
+            inputs = batch.verify_inputs(limits=tokens_left() - 1, width=width)  # [users, width + 1]
+            takes = batch.input_activity(active)  # [users, width + 1]: input 0 and the user's real drafts
+            grid_tokens = torch.zeros(model.rows, model.cols, width + 1, dtype=torch.long)
+            grid_active = torch.zeros(model.rows, model.cols, width + 1, dtype=torch.bool)
             for i, s in enumerate(self.slots):
                 grid_tokens[divmod(s, model.cols)] = inputs[i]
                 grid_active[divmod(s, model.cols)] = takes[i]
@@ -342,6 +376,10 @@ class Qwen38FlashNextGenerator:
             verifier.commit(kept)
             active_steps += active.long()
             accepted += torch.where(active, result.accepted, 0)
+            step_offered = torch.where(active, batch.draft_counts, 0)
+            offered += step_offered
+            if policy is not None:
+                policy.update(step_offered, result.accepted, active)
             steps += 1
             for i, emitted in enumerate(result.emitted):
                 for t in emitted:
@@ -349,12 +387,14 @@ class Qwen38FlashNextGenerator:
                         break
                     out[i].append(t)
                     done[i] = (stop_at_eos and t in eos) or len(out[i]) == max_new_tokens
+            source, width = verifier, next_width() if not all(done) else width
+            verifier = verifiers[width]
             if mtp:  # each user's next drafts: the head's draft after its last kept input, then its chain
-                firsts = verifier.drafts.gather(-1, (kept - 1).clamp(min=0)[..., None])[..., 0]
-                set_mtp_drafts(firsts, result.kept, active & ~torch.tensor(done), from_verify=True)
+                firsts = source.drafts.gather(-1, (kept - 1).clamp(min=0)[..., None])[..., 0]
+                set_mtp_drafts(firsts, result.kept, active & ~torch.tensor(done), True, source, width)
         decode_s = time.perf_counter() - t0
         model.settle_gdn_slots()  # the GDN prefix scan's states back into the live slot, for whatever runs next
-        rate = accepted.float() / (k * active_steps.clamp(min=1)).float()
+        rate = accepted.float() / offered.clamp(min=1).float()
         # Per user, not lockstep: the tokens a user got per verify step it took (its own rate; with continuous
         # batching a finished user's slot takes a new request, so the mean user's rate is the serving rate).
         tokens_per_step = (accepted + active_steps).float() / active_steps.clamp(min=1).float()
@@ -362,12 +402,14 @@ class Qwen38FlashNextGenerator:
             "active_steps": active_steps.tolist(),
             "accepted": accepted.tolist(),
             "acceptance_per_user": rate.tolist(),
-            "acceptance_mean": float(accepted.sum()) / max(k * int(active_steps.sum()), 1),
+            "acceptance_mean": float(accepted.sum()) / max(int(offered.sum()), 1),
             "acceptance_min": float(rate.min()),
             "tokens_per_step_per_user": tokens_per_step.tolist(),
             "tokens_per_step_mean": float(tokens_per_step.mean()),
             "tokens_per_step_min": float(tokens_per_step.min()),
         }
+        if policy is not None:
+            self.last_spec_stats["policy"] = policy.summary()
         finished = [bool(row) and row[-1] in eos for row in out]
         width = max(len(row) for row in out)
         tokens = torch.stack(

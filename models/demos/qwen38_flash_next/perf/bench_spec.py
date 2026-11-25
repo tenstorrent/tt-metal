@@ -46,10 +46,20 @@ def parse(argv=None):
     p.add_argument("--max-seq-len", type=int, default=None, help="default: isl + osl + max k, rounded up to 1024")
     p.add_argument("--random-weights", action="store_true", help="the random-weight stack (perf/bench.py)")
     p.add_argument("--random-experts", type=int, default=64)
+    p.add_argument(
+        "--policy",
+        default=None,
+        help="also run one generation whose step width a policy picks among --k (tt/spec_policy.py): 'cost' "
+        "(SpecPolicy, the StepCost estimates) or a k-by-live-users table such as '1-8:4,9-16:3,17-32:2'",
+    )
     p.add_argument("--out", type=Path, help="write the results as JSON")
     a = p.parse_args(argv)
     if a.drafter == "mtp":
-        assert a.k == [1] and not a.random_weights, "--drafter mtp: --k 1, real weights"
+        assert not a.random_weights, "--drafter mtp: real weights"
+        if a.policy is None:
+            assert a.k == [1], "--drafter mtp: --k 1 (several widths only with --policy)"
+        else:
+            assert min(a.k) >= 2, "--drafter mtp with --policy: widths >= 2 (no chain after a width-1 step)"
     if a.max_seq_len is None:
         a.max_seq_len = -(-(a.isl + a.osl + max(a.k)) // 1024) * 1024
     return a
@@ -117,6 +127,25 @@ def run(gen, a):
             "first_difference_median": float(first_difference.float().median()),
             "users": int(same.numel()),
         }
+    if a.policy:
+        from models.demos.qwen38_flash_next.tt.spec_policy import KByLive, SpecPolicy
+
+        policy = SpecPolicy(a.k) if a.policy == "cost" else KByLive(a.policy)
+        assert set(policy.widths) <= set(a.k), f"policy widths {policy.widths} not all in --k {a.k}"
+        spec = gen.generate_speculative(ids, a.osl, max(a.k), stop_at_eos=False, drafter=a.drafter, policy=policy)
+        same = (spec.tokens == plain.tokens).all(dim=1)
+        ms_per_token = 1e3 * spec.decode_s / out_tokens
+        result["spec"]["policy"] = {
+            "policy": a.policy,
+            "verify_steps": spec.decode_steps,
+            "tokens_per_step": out_tokens / spec.decode_steps,
+            "ms_per_token": ms_per_token,
+            "speedup": result["plain"]["ms_per_token"] / ms_per_token,
+            "users_identical": int(same.sum()),
+            "acceptance_mean": gen.last_spec_stats["acceptance_mean"],
+            "steps_per_width": gen.last_spec_stats["policy"]["steps_per_width"],
+            "users": int(same.numel()),
+        }
     return result
 
 
@@ -125,11 +154,20 @@ def report(result):
     print(f"plain decode: {plain['step_ms']:.1f} ms/step, {plain['ms_per_token']:.1f} ms/token")
     print("k  verify ms  cost  tokens/step  ms/token  speedup  identical users  first difference  acceptance mean/min")
     for k, r in result["spec"].items():
+        if k == "policy":
+            continue
         cost = f"{r['step_cost']:.2f}x" if r["step_cost"] else "-"
         print(
             f"{k}  {r['verify_step_ms']:9.1f}  {cost:>5}  {r['tokens_per_step']:11.2f}  {r['ms_per_token']:8.1f}  "
             f"{r['speedup']:6.2f}x  {r['users_identical']}/{r['users']}  {r.get('first_difference_median', '-')}  "
             f"{r.get('acceptance_mean', 0):.3f}/{r.get('acceptance_min', 0):.3f}"
+        )
+    r = result["spec"].get("policy")
+    if r:
+        print(
+            f"policy {r['policy']}: {r['tokens_per_step']:.2f} tokens/step, {r['ms_per_token']:.1f} ms/token, "
+            f"{r['speedup']:.2f}x, identical {r['users_identical']}/{r['users']}, acceptance {r['acceptance_mean']:.3f}, "
+            f"steps per width {r['steps_per_width']}"
         )
 
 

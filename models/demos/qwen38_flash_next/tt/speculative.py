@@ -110,6 +110,7 @@ class SpeculativeBatch:
         self.drafters = [PromptLookupDrafter(max_ngram, min_ngram) for _ in range(n_users)]
         self.last = torch.zeros(n_users, dtype=torch.long)  # each user's last emitted token: the step's first input
         self._drafts = [[] for _ in range(n_users)]
+        self.width = k  # the current step's width (verify_inputs): k, or fewer drafts per user (tt/spec_policy.py)
 
     def start(self, prompts, first_tokens):
         """After the prefill: each user's prompt ids and the first token the prefill picked."""
@@ -118,14 +119,17 @@ class SpeculativeBatch:
             drafter.extend(list(prompt) + [int(t)])
         self.last = torch.as_tensor(first_tokens, dtype=torch.long).clone()
 
-    def verify_inputs(self, limits=None):
-        """tokens int64 [users, k + 1]: the last emitted token, then the drafts. limits int [users]: the most drafts a
-        user may take (e.g. its tokens left - 1: a step never verifies past what the user still needs; 0: a plain
-        decode step). A user with d < k drafts gets its last emitted token as padding; input_activity leaves those
-        inputs out of the step, and accept() never accepts them."""
-        tokens = self.last[:, None].repeat(1, self.k + 1)
+    def verify_inputs(self, limits=None, width=None):
+        """tokens int64 [users, width + 1]: the last emitted token, then the drafts. limits int [users]: the most drafts
+        a user may take (e.g. its tokens left - 1: a step never verifies past what the user still needs; 0: a plain
+        decode step). width: this step's drafts per user, 1..k (default k; a step policy picks it, tt/spec_policy.py);
+        input_activity and advance then take this width. A user with d < width drafts gets its last emitted token as
+        padding; input_activity leaves those inputs out of the step, and accept() never accepts them."""
+        self.width = self.k if width is None else int(width)
+        assert 1 <= self.width <= self.k, f"step width {self.width} of a k={self.k} batch"
+        tokens = self.last[:, None].repeat(1, self.width + 1)
         for u, drafter in enumerate(self.drafters):
-            limit = self.k if limits is None else max(0, min(self.k, int(limits[u])))
+            limit = self.width if limits is None else max(0, min(self.width, int(limits[u])))
             self._drafts[u] = drafter.draft(self.k)[:limit]
             if self._drafts[u]:
                 tokens[u, 1 : 1 + len(self._drafts[u])] = torch.as_tensor(self._drafts[u])
@@ -137,20 +141,23 @@ class SpeculativeBatch:
         return torch.tensor([len(d) for d in self._drafts], dtype=torch.long)
 
     def input_activity(self, active):
-        """bool [users, k + 1]: the inputs each user's step takes, its last emitted token and its d drafts (inputs
+        """bool [users, width + 1]: the inputs each user's step takes, its last emitted token and its d drafts (inputs
         0..d), none for an inactive user. A user without drafts takes input 0 only: a plain decode step, the k = 0 case
         of the verify step."""
         active = torch.as_tensor(active, dtype=torch.bool)
-        return active[:, None] & (torch.arange(self.k + 1)[None, :] <= self.draft_counts[:, None])
+        return active[:, None] & (torch.arange(self.width + 1)[None, :] <= self.draft_counts[:, None])
 
     def advance(self, target, active=None, sampling=None):
-        """The verify step's greedy picks target [users, k + 1] -> StepResult; the active users' contexts and last
+        """The verify step's greedy picks target [users, width + 1] -> StepResult; the active users' contexts and last
         tokens advance by their emitted tokens. sampling: None (greedy: accept() of the picks), or per user None
         (greedy) or (target Candidates [k + 1, K], draft Candidates [k, K], SamplingParams, torch.Generator): that
         user's step is verified by rejection sampling (tt/spec_sampling.py), its picks are not read."""
         target = torch.as_tensor(target)
         n = len(self.drafters)
-        assert tuple(target.shape) == (n, self.k + 1), f"picks {tuple(target.shape)} for {n} users, k={self.k}"
+        assert tuple(target.shape) == (
+            n,
+            self.width + 1,
+        ), f"picks {tuple(target.shape)} for {n} users, k={self.k}, width={self.width}"
         active = torch.ones(n, dtype=torch.bool) if active is None else torch.as_tensor(active, dtype=torch.bool)
         emitted, kept = [], torch.zeros(n, dtype=torch.long)
         for u, drafter in enumerate(self.drafters):

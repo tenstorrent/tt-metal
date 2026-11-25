@@ -311,10 +311,10 @@ class OnePassVerifier(_Verifier):
     uses_gdn_slots = True
     uses_mtp_chain = True
 
-    def chain_drafts(self, first, kept, active, limits, from_verify=True):
+    def chain_drafts(self, first, kept, active, limits, from_verify=True, depth=None):
         """After commit (or after mtp_first_draft, from_verify=False): drafts 1..k of every user, draft 1 = first,
         drafts 2..k chained on the MTP head (Qwen38FlashNextModel.mtp_chain_drafts) -> int64 [rows, cols, k]."""
-        return self.model.mtp_chain_drafts(first, kept, active, limits, self.k, from_verify)
+        return self.model.mtp_chain_drafts(first, kept, active, limits, self.k, from_verify, depth=depth)
 
     def _run(self, tokens, active):
         picks, vpass, contexts, self.drafts = self.model.verify_slots(tokens, active)
