@@ -849,8 +849,22 @@ class Qwen38MoE:
                 raise RuntimeError(f"fused output shape {tuple(act.shape)}, " f"expected {expected_shape}")
         else:
             # The default program: at decode it beat every swept config (tt/matmul_configs.py DECODE_CONFIGS).
-            gate = ttnn.matmul(h, self.w_gate, compute_kernel_config=self.expert_compute, memory_config=mem)
-            up = ttnn.matmul(h, self.w_up, compute_kernel_config=self.expert_compute, memory_config=mem)
+            # A tuned config when tt/matmul_configs.py has one for this weight dtype; else the default program.
+            gate_up_config = self._decode_config("routed_gate", h, self.w_gate)
+            gate = ttnn.matmul(
+                h,
+                self.w_gate,
+                program_config=gate_up_config,
+                compute_kernel_config=self.expert_compute,
+                memory_config=mem,
+            )
+            up = ttnn.matmul(
+                h,
+                self.w_up,
+                program_config=gate_up_config,
+                compute_kernel_config=self.expert_compute,
+                memory_config=mem,
+            )
             ttnn.deallocate(h)
             act = ttnn.mul(gate, up, input_tensor_a_activations=[ttnn.UnaryOpType.SILU], memory_config=mem)
             ttnn.deallocate(gate)

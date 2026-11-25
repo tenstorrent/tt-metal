@@ -195,7 +195,29 @@ def test_every_decode_config_matmul_sweeps_the_models_call(name):
 
 
 def test_routed_down_is_the_only_l1_call():
-    assert [name for name, mm in mc.DECODE_MATMULS.items() if mm.production_l1] == ["routed_down"]
+    # routed_down and its bfloat4_b cases: the same call on another weight format
+    assert [name for name, mm in mc.DECODE_MATMULS.items() if mm.production_l1] == [
+        "routed_down",
+        "routed_down_bfp4",
+        "routed_down_bfp4_lofi",
+    ]
+
+
+def test_bfp4_weights_take_their_own_entry_else_the_bf8_one(monkeypatch):
+    """config_key: bfloat4_b weights look up `<name>_bfp4` when it exists; decode_program_config falls back to the
+    bf8 entry while the bfp4 one has no DECODE_CONFIGS config, and gives None (the default program) when neither has."""
+    assert mc.config_key("routed_down", ttnn.bfloat4_b) == "routed_down_bfp4"
+    assert mc.config_key("routed_down", ttnn.bfloat8_b) == "routed_down"
+    assert mc.config_key("router", ttnn.bfloat4_b) == "router"  # no bfp4 entry
+    grid = ttnn.CoreCoord(12, 10)
+    bf8 = mc.decode_program_config("routed_down", 32, 640, 2560, ttnn.bfloat8_b, grid, batch=16)
+    bfp4 = mc.decode_program_config("routed_down", 32, 640, 2560, ttnn.bfloat4_b, grid, batch=16)
+    assert bfp4 is not None and str(bfp4) == str(bf8)  # no routed_down_bfp4 config yet: the bf8 one
+    assert mc.decode_program_config("routed_gate", 32, 2560, 16 * 640, ttnn.bfloat4_b, grid) is None
+    monkeypatch.setitem(mc.DECODE_CONFIGS, "routed_gate_bfp4", ((11, 4), 8))
+    tuned = mc.decode_program_config("routed_gate", 32, 2560, 16 * 640, ttnn.bfloat4_b, grid)
+    assert tuned is not None and tuned.compute_with_storage_grid_size.x == 11
+    assert mc.decode_program_config("routed_gate", 32, 2560, 16 * 640, ttnn.bfloat8_b, grid) is None
 
 
 # ----------------------------------------------------------------------------- layouts and the selection report
