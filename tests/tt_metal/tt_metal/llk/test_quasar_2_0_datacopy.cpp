@@ -10,6 +10,8 @@
 // format; the Dest sync is the same as the DFB runs, so SyncHalf only.
 // X4_t2_<pattern>: two compute threads with the in DFB consumed STRIDED (compute stride_tiles 2), BLOCKED (blocks of
 // 2 in and out) or ALL (one reader, each thread copies every tile); Float16_b, SyncHalf, 16-bit Dest.
+// Blackhole2_0: the same DFB cases on Blackhole silicon, minus what BH cannot run: one thread per kernel (so no X4_t2;
+// X4_t1_<pattern> instead), two DM RISCs per core (so no S7, which needs four DM kernels), and no _lta.
 
 #include "quasar_2_0_test_common.hpp"
 
@@ -22,15 +24,16 @@ struct CopyCase {
     std::uint32_t s;  // sync case S1..S8; S12-S14 early returns
     bool full_sync;
     bool fp32;
-    bool fp32_in = false;  // Float32 L1 in and out (fp32 Dest only)
-    bool lta = false;      // operands via LocalTensorAccessor instead of DFBs
-    std::uint8_t threads = 1;  // compute threads; > 1 runs an X4 DFB-pattern case (S is unused)
+    bool fp32_in = false;      // Float32 L1 in and out (fp32 Dest only)
+    bool lta = false;          // operands via LocalTensorAccessor instead of DFBs
+    std::uint8_t threads = 1;  // compute threads (DM threads too, except an ALL reader)
+    // s == 0 runs an X4 DFB-pattern case with `threads` threads
     DFBAccessPattern pattern = DFBAccessPattern::STRIDED;
 };
 
 std::string copy_case_name(const ::testing::TestParamInfo<CopyCase>& info) {
     const CopyCase& c = info.param;
-    if (c.threads > 1) {
+    if (c.s == 0) {
         return "X4_t" + std::to_string(c.threads) +
                (c.pattern == DFBAccessPattern::BLOCKED ? "_blocked"
                 : c.pattern == DFBAccessPattern::ALL   ? "_all"
@@ -67,11 +70,21 @@ std::vector<CopyCase> copy_cases() {
     return cases;
 }
 
-class Quasar2_0Datacopy : public LLKQuasarMeshDeviceSingleCardFixture,
-                          public ::testing::WithParamInterface<CopyCase> {};
+// The DFB cases Blackhole runs (see the header comment).
+std::vector<CopyCase> bh_copy_cases() {
+    std::vector<CopyCase> cases;
+    for (const CopyCase& c : copy_cases()) {
+        if (c.s != 0 && c.s != 7 && !c.lta) {
+            cases.push_back(c);
+        }
+    }
+    for (DFBAccessPattern pattern : {DFBAccessPattern::STRIDED, DFBAccessPattern::BLOCKED, DFBAccessPattern::ALL}) {
+        cases.push_back({.s = 0, .full_sync = false, .fp32 = false, .threads = 1, .pattern = pattern});
+    }
+    return cases;
+}
 
-TEST_P(Quasar2_0Datacopy, Run) {
-    const CopyCase& c = GetParam();
+void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
     const std::uint32_t cap = dest_capacity(c.full_sync, c.fp32);
     // tiles per section, total tiles, mode (see datacopy_2_0_quasar.cpp)
     std::uint32_t tps = 1, n = 32, mode = 0;
@@ -111,7 +124,7 @@ TEST_P(Quasar2_0Datacopy, Run) {
             break;       // an early return, then a checked run
         default: break;  // S1, S8 (S1 twice)
     }
-    if (c.threads > 1) {
+    if (c.s == 0) {
         // BLOCKED: block = threads = tiles per op, so each STRIDED DM op is one tile.
         tps = c.pattern == DFBAccessPattern::BLOCKED ? c.threads : cap;
         n = 2 * tps * c.threads;
@@ -146,7 +159,7 @@ TEST_P(Quasar2_0Datacopy, Run) {
             io.in_depth.push_back(2 * tps * c.threads);
             io.out_depth.push_back(2 * tps * c.threads);
         }
-        const std::vector<Tiles> outs = run_program(*this->devices_.at(0), io);
+        const std::vector<Tiles> outs = run_program(device, io);
         if (skip != 0) {
             continue;
         }
@@ -168,7 +181,18 @@ TEST_P(Quasar2_0Datacopy, Run) {
     }
 }
 
+class Quasar2_0Datacopy : public LLKQuasarMeshDeviceSingleCardFixture,
+                          public ::testing::WithParamInterface<CopyCase> {};
+
+TEST_P(Quasar2_0Datacopy, Run) { run_copy_case(*this->devices_.at(0), GetParam()); }
+
 INSTANTIATE_TEST_SUITE_P(Quasar2_0, Quasar2_0Datacopy, ::testing::ValuesIn(copy_cases()), copy_case_name);
+
+class Blackhole2_0Datacopy : public LLKBlackholeSingleCardFixture, public ::testing::WithParamInterface<CopyCase> {};
+
+TEST_P(Blackhole2_0Datacopy, Run) { run_copy_case(*this->devices_.at(0), GetParam()); }
+
+INSTANTIATE_TEST_SUITE_P(Blackhole2_0, Blackhole2_0Datacopy, ::testing::ValuesIn(bh_copy_cases()), copy_case_name);
 
 }  // namespace
 }  // namespace tt::tt_metal

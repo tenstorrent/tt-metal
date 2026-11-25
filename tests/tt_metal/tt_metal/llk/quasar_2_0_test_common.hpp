@@ -193,7 +193,7 @@ inline std::vector<Tiles> run_program(distributed::MeshDevice& mesh_device, cons
             .num_threads = readers,
             .dfb_bindings = {ProducerOf(DFBSpecName{dfb}, "out")},
             .runtime_arg_schema = {.runtime_arg_names = {"src_addr", "src_bank_id", "num_tiles", "dram_page_stride"}},
-            .hw_config = DataMovementHardwareConfig{},
+            .hw_config = CreateReaderDataMovementConfig(),  // its config_1xx (Blackhole) is ignored on Quasar
         });
         names.push_back(name);
         in_bufs.push_back(make_buffer(std::max(tiles, 1u), f32));  // 0 tiles: the reader reads nothing
@@ -229,7 +229,7 @@ inline std::vector<Tiles> run_program(distributed::MeshDevice& mesh_device, cons
             .num_threads = io.threads,
             .dfb_bindings = {ConsumerOf(DFBSpecName{dfb}, "in")},
             .runtime_arg_schema = {.runtime_arg_names = {"dst_addr", "dst_bank_id", "num_tiles", "dram_page_stride"}},
-            .hw_config = DataMovementHardwareConfig{},
+            .hw_config = CreateWriterDataMovementConfig(),
         });
         names.push_back(name);
         const std::uint32_t buf_tiles = std::max(io.out_tiles[i], 1u);  // 0 output tiles: the writer reads nothing
@@ -320,7 +320,7 @@ inline ::testing::AssertionResult tiles_close(
     return ::testing::AssertionSuccess();
 }
 
-// Dest tiles per section on Quasar: 8 (SyncHalf, 16-bit), halved for a 32-bit Dest, doubled for SyncFull.
+// Dest tiles per section (Quasar and Blackhole): 8 (SyncHalf, 16-bit), halved for a 32-bit Dest, doubled for SyncFull.
 inline std::uint32_t dest_capacity(bool full_sync, bool fp32_dest) {
     return (full_sync ? 16 : 8) / (fp32_dest ? 2 : 1);
 }
