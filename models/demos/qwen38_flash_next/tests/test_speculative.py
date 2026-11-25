@@ -203,8 +203,11 @@ def test_bench_spec_mtp_options(expect_error):
 
     a = bench_spec.parse(["--drafter", "mtp", "--k", "1", "--eager"])
     assert a.drafter == "mtp" and a.eager
-    with expect_error(AssertionError, "--drafter mtp"):
-        bench_spec.parse(["--drafter", "mtp", "--k", "1", "2"])
+    assert bench_spec.parse(["--drafter", "mtp", "--k", "3"]).k == [3]  # chained drafts: any k
+    with expect_error(AssertionError, "--drafter mtp: real weights"):
+        bench_spec.parse(["--drafter", "mtp", "--k", "3", "--random-weights"])
+    with expect_error(AssertionError, "widths >= 2"):  # a step policy needs the chain after every width
+        bench_spec.parse(["--drafter", "mtp", "--k", "1", "3", "--policy", "cost"])
 
 
 def test_given_drafter():
