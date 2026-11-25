@@ -407,3 +407,50 @@ def test_expert_weights_latency(mesh_device, target, weights, lofi, tokens_per_r
         flush=True,
     )
     _free(keep)
+
+
+# The routed experts' tuned configs on bfloat4_b weights (tt/matmul_configs.py routed_gate_bfp4 / routed_down_bfp4)
+# against the bf8 ones they replace (the default program for gate / up, 8x5 for the down projection): the serving
+# decode MoE (multicore router, fused shared expert, decode L1 / glue), slot decode, traced, per layer.
+#
+#   pytest models/demos/qwen38_flash_next/tests/test_galaxy_moe_a2a_latency.py -k bfp4_decode_configs -s \
+#       | grep MOE_BFP4_CONFIGS_LATENCY
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_BYTES)
+@pytest.mark.parametrize("configs", ["bf8-configs", "bfp4-configs"])
+@pytest.mark.parametrize("target", ["routed", "moe"])
+def test_bfp4_decode_configs_latency(mesh_device, monkeypatch, target, configs):
+    from models.demos.qwen38_flash_next.tt import matmul_configs
+
+    if configs == "bf8-configs":
+        monkeypatch.delitem(matmul_configs.DECODE_CONFIGS, "routed_gate_bfp4")
+        monkeypatch.delitem(matmul_configs.DECODE_CONFIGS, "routed_down_bfp4")
+    rows = mesh_device.shape[0]
+    cfg = ref.text_config()
+    gate_up_dtype, down_dtype = EXPERT_WEIGHTS["bfp4"]
+    moe_cfg = MoEConfig(
+        hidden=cfg.hidden_size,
+        n_experts=cfg.num_experts,
+        top_k=cfg.num_experts_per_tok,
+        inter=cfg.moe_intermediate_size,
+        shared_inter=cfg.shared_expert_intermediate_size,
+        norm_topk_prob=cfg.norm_topk_prob,
+        multicore_router=True,
+        fused_shared_expert=True,
+        decode_l1=True,
+        decode_glue=True,
+        decode_matmul_configs=True,
+        expert_dtype=gate_up_dtype,
+        expert_down_dtype=down_dtype,
+    )
+    moe = Qwen38MoE(mesh_device, moe_cfg, ref.state_dict(ref.moe(cfg)))
+    x = to_rows(mesh_device, torch.randn(rows, 1, SLOT_DECODE_TOKENS_PER_ROW, cfg.hidden_size).to(torch.bfloat16))
+    indices, weights = moe.route(x)
+    call = (lambda: moe._routed_partial(x, indices, weights)) if target == "routed" else (lambda: moe.forward(x))
+    ms = replay_ms(mesh_device, call)
+    print(
+        f"MOE_BFP4_CONFIGS_LATENCY target={target} configs={configs} us_per_call={ms * 1e3:.1f} "
+        f"ms_per_48_layers={ms * 48:.2f}",
+        flush=True,
+    )
+    _free([x, indices, weights])

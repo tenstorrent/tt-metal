@@ -398,8 +398,14 @@ def production_variants(mm, device_grid):
 # Not here: slot_qg (88.6 us default vs 92.8 at best), slot_qkvg (98.7 vs 101.5), lm_head (494 vs 495). The 12-column
 # grids need the Galaxy's 12 x 10 compute grid: on a chip with 11 columns decode_program_config() keeps the default
 # program (logged).
+# The routed experts on bfloat4_b weights (one-chip sweep, traced time per call, all variants bit-identical to the
+# default program): gate / up 66.5 -> 55.3 us (the default program, 222 GB/s, against 11x10 in0_block_w 5, 267 GB/s);
+# down 70.8 -> 61.2 us (8x5 in0_block_w 10 against 10x8 in0_block_w 20, output in L1 as the model keeps it). LoFi is
+# within 1-2 us of HiFi2 on the same configs, so the fidelity stays.
 DECODE_CONFIGS = {
     "routed_down": ((8, 5), 10),
+    "routed_gate_bfp4": ((11, 10), 5),
+    "routed_down_bfp4": ((10, 8), 20),
     "router": ((8, 4), 20),
     "qsa_qk": ((10, 2), 20),
     "shared_gate": ((8, 4), 40),

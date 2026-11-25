@@ -52,6 +52,8 @@ from models.demos.qwen38_flash_next.tt.matmul_configs import DECODE_MATMULS, che
 WARMUP_CALLS = 2
 PROFILED_CALLS = 5
 MIN_PCC = 0.999  # bf8_b weights over K = 2560 stay above it; a lower PCC means a wrong program, not rounding
+# bfloat4_b weights: the quantization alone gives ~0.994 against the fp32 reference, for every program alike.
+MIN_PCC_BY_WEIGHT = {ttnn.bfloat4_b: 0.99}
 RESULTS_DIR = Path("generated/qwen38_matmul_sweep")
 # Device ops of one call (_call issues one matmul); perf/analyze_matmul_sweep.py checks each profiled span against it.
 OPS_PER_CALL = 1
@@ -211,5 +213,6 @@ def test_decode_matmul_sweep(mesh_device, name):
     (RESULTS_DIR / f"{name}.json").write_text(json.dumps(result, indent=2))
 
     assert records[0]["variant"] == "default" and records[0]["status"] == "ok", records[0]
-    wrong = [(r["variant"], r["pcc"]) for r in records if r["status"] == "ok" and r["pcc"] < MIN_PCC]
+    min_pcc = MIN_PCC_BY_WEIGHT.get(mm.weight_dtype, MIN_PCC)
+    wrong = [(r["variant"], r["pcc"]) for r in records if r["status"] == "ok" and r["pcc"] < min_pcc]
     assert not wrong, f"variants with a wrong result: {wrong}"
