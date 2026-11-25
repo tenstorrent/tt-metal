@@ -660,13 +660,14 @@ def test_moe_loads_weights_from_device_cache(mesh_device, tmp_path, fused_shared
 
 
 @torch.no_grad()
-@parametrize_galaxy()
+@parametrize_galaxy(fabric_router_config=fabric2d_router_config())
 @pytest.mark.parametrize("n_experts", [64, 512])
 @pytest.mark.parametrize("tokens", [1024, 1025, 1056, 1087, 1088])
-def test_sparse_moe_sparse_padding_matches_hf(mesh_device, n_experts, tokens):
-    """Sparse MoE: automatic sparse MoE selection matches HF."""
+@pytest.mark.parametrize("fabric2d", [False, True], ids=["ring", "fabric2d"])
+def test_sparse_moe_sparse_padding_matches_hf(mesh_device, n_experts, tokens, fabric2d):
+    """Sparse MoE padding matches HF on both Ring and Fabric2D paths."""
 
-    cfg, hf_moe, moe, x, x_tt = _setup(mesh_device, n_experts, tokens, sparse_prefill=True)
+    cfg, hf_moe, moe, x, x_tt = _setup(mesh_device, n_experts, tokens, sparse_prefill=True, sparse_fabric2d=fabric2d)
 
     # Verify automatic sparse execution, including unaligned token counts.
     assert moe.uses_sparse_experts(tokens)
@@ -682,7 +683,7 @@ def test_sparse_moe_sparse_padding_matches_hf(mesh_device, n_experts, tokens):
         actual,
         reference,
         0.99,
-        f"Sparse MoE padded sparse E={n_experts} N={tokens}",
+        f"Sparse MoE padded sparse E={n_experts} N={tokens} {'fabric2d' if fabric2d else 'ring'}",
     )
 
 
@@ -692,6 +693,51 @@ def _allocated_per_bank(mesh_device):
         ttnn.get_memory_view(mesh_device, b).total_bytes_allocated_per_bank
         for b in (ttnn.BufferType.L1, ttnn.BufferType.DRAM)
     )
+
+
+@torch.no_grad()
+@parametrize_galaxy(fabric_router_config=fabric2d_router_config())
+@pytest.mark.parametrize("fabric2d", [False, True], ids=["ring", "fabric2d"])
+def test_sparse_moe_padding_memory_stability(mesh_device, fabric2d):
+    """Repeated non-aligned sparse prefill must not retain temporary buffers."""
+    tokens = 1087
+    n_experts = 64
+
+    _, _, moe, _, x_tt = _setup(
+        mesh_device,
+        n_experts,
+        tokens,
+        sparse_prefill=True,
+        sparse_fabric2d=fabric2d,
+    )
+
+    assert moe.uses_sparse_experts(tokens)
+
+    # Warm up programs and persistent buffers.
+    for _ in range(2):
+        out = moe.forward(x_tt)
+        ttnn.synchronize_device(mesh_device)
+        ttnn.deallocate(out)
+
+    baseline = _allocated_per_bank(mesh_device)
+    print(f"Sparse MoE memory baseline: {baseline}", flush=True)
+
+    for iteration in range(5):
+        out = moe.forward(x_tt)
+        ttnn.synchronize_device(mesh_device)
+        ttnn.deallocate(out)
+
+        current = _allocated_per_bank(mesh_device)
+        print(
+            f"Sparse MoE memory iteration {iteration}: " f"baseline={baseline}, current={current}",
+            flush=True,
+        )
+
+        assert current == baseline, (
+            f"Iteration {iteration}: allocations left behind: " f"baseline={baseline}, current={current}"
+        )
+
+    ttnn.deallocate(x_tt)
 
 
 @torch.no_grad()
