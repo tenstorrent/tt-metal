@@ -103,6 +103,8 @@ class Tp32PlanBuilder:
         CB = 0
         cbs = [u32_cb(self.cs, CB, npages * 2048)]
         impl = os.environ.get("TP32PF_PLAN_IMPL", "2")
+        if impl == "3":
+            return self._call3(route, tt, pt, cap)
         common = [
             route.buffer_address(),
             pt.plan.buffer_address(),
@@ -144,6 +146,61 @@ class Tp32PlanBuilder:
             int(os.environ.get("TP32PF_PLAN_MODE", "0")),
             tt,
             self.nc,
+            route.buffer_address(),
+            pt.plan.buffer_address(),
+            pt.gidx.buffer_address(),
+            pt.dest.buffer_address(),
+            pt.sc.buffer_address(),
+        )
+        ttnn.generic_op([route, pt.plan, pt.gidx, pt.dest, pt.sc], prog)
+        return pt
+
+    def _call3(self, route, tt, pt, cap):
+        """multi-core plan builder (tp32pf_kernels/plan_build3.cpp): NB slice workers + one LPT core (TP32PF_PLAN_NB, default 16); no inter-core communication."""
+        NB = int(os.environ.get("TP32PF_PLAN_NB", "16"))
+        md, NC = self.md, self.nc
+        assert tt % 32 == 0
+        stage = ((cap + NB - 1) // NB + 2) * 32
+        wbytes = tt * 64 + 7 * 256 * 4 + 64 + stage * 10 + 1024
+        mbytes = tt * 64 + 7 * 256 * 4 + 64 + (2 * NC + NC * 512 + 256 + 1024) * 4 + 1024
+        npages = (max(wbytes, mbytes) + 2047) // 2048
+        grid = md.compute_with_storage_grid_size()
+        coords = [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(NB + 1)]
+        allc = _core_set(coords)
+        wcs, mcs = _core_set(coords[:NB]), _core_set(coords[NB:])
+        CB = 0
+        cbs = [u32_cb(allc, CB, npages * 2048)]
+        common = [
+            route.buffer_address(),
+            pt.plan.buffer_address(),
+            pt.gidx.buffer_address(),
+            pt.dest.buffer_address(),
+            pt.sc.buffer_address(),
+        ]
+        accs = _acc(route) + _acc(pt.plan) + _acc(pt.gidx) + _acc(pt.dest) + _acc(pt.sc)
+        wrt, mrt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for w in range(NB):
+            wrt[coords[w].x][coords[w].y] = [w]
+        mrt[coords[NB].x][coords[NB].y] = [0]
+        kerns = [
+            ttnn.KernelDescriptor(
+                kernel_source=f"{KDIR}/plan_build3.cpp",
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=cs_,
+                compile_time_args=[CB, tt, NC, cap, NB, role, stage, half] + accs,
+                runtime_args=rt_,
+                common_runtime_args=common,
+                config=cfg_,
+            )
+            for role, cs_, rt_ in ((0, wcs, wrt), (1, mcs, mrt))
+            for half, cfg_ in ((0, ttnn.ReaderConfigDescriptor()), (1, ttnn.WriterConfigDescriptor()))
+        ]
+        prog = ttnn.ProgramDescriptor(kernels=kerns, semaphores=[], cbs=cbs)
+        prog.custom_program_hash = _hash(
+            0x7F25,
+            tt,
+            NC,
+            NB,
             route.buffer_address(),
             pt.plan.buffer_address(),
             pt.gidx.buffer_address(),

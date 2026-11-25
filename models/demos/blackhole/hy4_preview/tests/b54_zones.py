@@ -10,7 +10,10 @@ nth = int(sys.argv[2]) if len(sys.argv) > 2 else 2
 dev = sys.argv[3] if len(sys.argv) > 3 else "0"
 ops = [r for r in csv.DictReader(open(d + "/cpp_device_perf_report.csv")) if r["DEVICE ID"] == dev]
 ops.sort(key=lambda r: int(r["GLOBAL CALL COUNT"]))
-big = [r for r in ops if int(r["CORE COUNT"]) >= 48 and int(r["CORE COUNT"]) <= 96]
+import os
+
+lo, hi = [int(v) for v in os.environ.get("CORES", "48,96").split(",")]
+big = [r for r in ops if lo <= int(r["CORE COUNT"]) <= hi]
 rid = big[-nth]["GLOBAL CALL COUNT"]
 print("op", rid, "cores", big[-nth]["CORE COUNT"], "kernel us", float(big[-nth]["DEVICE KERNEL DURATION [ns]"]) / 1e3)
 rows = csv.reader(open(d + "/profile_log_device.csv"))
