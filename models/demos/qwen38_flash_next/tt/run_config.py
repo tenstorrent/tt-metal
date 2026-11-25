@@ -24,6 +24,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_ASYNC_TP_REDUCE        | async TP all-reduce in decode (row layout) | 0       |
 | QWEN38_ROW_SPLIT              | row-split prefill at concurrency 1 (vLLM)  | 1       |
 | QWEN38_SPLIT_MIN_TOKENS       | shortest prompt that takes the row split   | 2048    |
+| QWEN38_SPLIT_KEEP_SNAPSHOTS_S | other chips' snapshots a hit doesn't split | 60      |
 | QWEN38_SPARSE_FABRIC2D        | fabric-2D dispatch / combine (sparse MoE)  | 1       |
 | QWEN38_FABRIC_PAYLOAD_BYTES   | fabric packet payload (bytes, experiments) | -       |
 | QWEN38_DECODE_MATMUL_CONFIGS  | tuned decode matmul configs (slot layout)  | 1       |
@@ -96,6 +97,7 @@ ASYNC_TP_REDUCE_ENV = "QWEN38_ASYNC_TP_REDUCE"
 ROW_SPLIT_ENV = "QWEN38_ROW_SPLIT"
 SLOT_PREFILL_CACHE_ENV = "QWEN38_SLOT_PREFILL_CACHE"
 SPLIT_MIN_TOKENS_ENV = "QWEN38_SPLIT_MIN_TOKENS"
+SPLIT_KEEP_SNAPSHOTS_S_ENV = "QWEN38_SPLIT_KEEP_SNAPSHOTS_S"
 TRACE_REGION_SIZE_ENV = "QWEN38_TRACE_REGION_SIZE"
 HF_OVERRIDES_ENV = "QWEN38_HF_OVERRIDES"
 # Device token feedback: the decode step's greedy ids merged on device and fed to the next step through one token-id
@@ -143,6 +145,7 @@ SWITCH_ENVS = (
     ROW_SPLIT_ENV,
     SLOT_PREFILL_CACHE_ENV,
     SPLIT_MIN_TOKENS_ENV,
+    SPLIT_KEEP_SNAPSHOTS_S_ENV,
     TRACE_REGION_SIZE_ENV,
     HF_OVERRIDES_ENV,
     GDN_STATE_BF16_ENV,
@@ -371,6 +374,12 @@ class RunConfig:
     row_split: bool = True
     slot_prefill_cache: bool = False
     split_min_tokens: int = 2048  # PREFILL_CHUNK_TOKENS (tt/model.py)
+    # With prefix caching, a row split overwrites every chip's KV. A request alone on the mesh that has a snapshot hit
+    # (it can resume) does not split while other chips hold snapshots used (saved, resumed from, or their request
+    # finished) in the last split_keep_snapshots_s seconds (a load whose requests come and go): it resumes, keeping
+    # their cache. A request without a hit splits as before (resuming is not an option for it), and so does one when
+    # the other chips' snapshots are older (another conversation, long done). 0: no snapshot is kept.
+    split_keep_snapshots_s: float = 60.0
     # The sparse prefill MoE's dispatch / combine through the fabric-2D ops (see SPARSE_FABRIC2D_ENV).
     # On: on the Galaxy with the full 48-layer model (ISL 8192, batch 32, traced) and through vLLM serving (concurrency
     # 32, ISL 8192), no hang since the combine reader's ring-deadlock fix (TEN-63). Every entry point must open the mesh
@@ -451,6 +460,9 @@ class RunConfig:
             row_split=env_flag(ROW_SPLIT_ENV, default=True, environ=environ),
             slot_prefill_cache=env_flag(SLOT_PREFILL_CACHE_ENV, environ=environ),
             split_min_tokens=int(_environ(environ).get(SPLIT_MIN_TOKENS_ENV) or cls.split_min_tokens),
+            split_keep_snapshots_s=float(
+                _environ(environ).get(SPLIT_KEEP_SNAPSHOTS_S_ENV) or cls.split_keep_snapshots_s
+            ),
             sparse_fabric2d=env_flag(SPARSE_FABRIC2D_ENV, default=True, environ=environ),
             decode_matmul_configs=env_flag(DECODE_MATMUL_CONFIGS_ENV, default=True, environ=environ),
             fused_candidates=env_flag(FUSED_CANDIDATES_ENV, default=True, environ=environ),

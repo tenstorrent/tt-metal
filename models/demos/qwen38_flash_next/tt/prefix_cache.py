@@ -30,6 +30,7 @@ An entry is valid while the chip's KV still holds its tokens: a prefill of other
 prefix the two prompts share (and past the new prompt, whose decode writes there).
 """
 
+import time
 from dataclasses import dataclass, field
 
 import torch
@@ -60,6 +61,7 @@ class Entry:
     kinds: set
     hits: int = 0
     last_use: int = 0
+    used_at: float = 0.0  # PrefixSnapshotIndex.now() when it was saved, resumed from, or its chip's request finished
 
     @property
     def protected(self):
@@ -98,6 +100,7 @@ class PrefixSnapshotIndex:
         assert align > 0 and align % ALIGN == 0, f"align {align} is not a multiple of {ALIGN}"
         assert STRIDE % align == 0 and END_MIN >= align, f"align {align}: the stride snapshots would not be on it"
         self.rows, self.cols, self.size, self.align = rows, cols, size, align
+        self.now = time.monotonic  # the clock of Entry.used_at (tests replace it)
         self.clear()
 
     def clear(self):
@@ -172,6 +175,7 @@ class PrefixSnapshotIndex:
         e = self.entries[chip][i]
         e.hits += 1
         e.last_use = self._tick()
+        e.used_at = self.now()
         return i
 
     def reserve(self, chip, position):
@@ -187,7 +191,7 @@ class PrefixSnapshotIndex:
 
     def complete(self, chip, i, position, kinds):
         """Entry i of the chip holds the snapshot at `position`: every layer wrote its state there."""
-        self.entries[chip][i] = Entry(position, set(kinds), last_use=self._tick())
+        self.entries[chip][i] = Entry(position, set(kinds), last_use=self._tick(), used_at=self.now())
 
     def allocate(self, chip, position, kinds):
         """reserve + complete at once, for bookkeeping without device state to write (tests) -> the index."""
@@ -212,6 +216,28 @@ class PrefixSnapshotIndex:
             return (max((KIND_RANK[k] for k in e.kinds - {"end"}), default=KIND_RANK["learn"]), e.last_use)
 
         return min(range(len(slots)), key=rank)
+
+    def touch(self, chip):
+        """The chip's request finished now: its entries count as used now (recent)."""
+        now = self.now()
+        for e in self.entries[chip]:
+            if e is not None:
+                e.used_at = now
+
+    def recent(self, within, exclude=()):
+        """{chip: the deepest valid snapshot position used (Entry.used_at) in the last `within` seconds}, the chips
+        in `exclude` left out: what a row split, which overwrites every chip's KV, would throw away that is likely to
+        be resumed again (Qwen38FlashNextForCausalLM.use_row_split)."""
+        now = self.now()
+        out = {}
+        for chip in self.entries:
+            if chip in exclude or chip not in self.tokens:
+                continue
+            held = int(self.tokens[chip].numel())
+            q = max((e.position for _, e in self._valid(chip, held) if now - e.used_at <= within), default=0)
+            if q:
+                out[chip] = q
+        return out
 
     def commit(self, chip, tokens):
         """The prefill of `tokens` on the chip finished: its KV holds them (its decode writes past them)."""
