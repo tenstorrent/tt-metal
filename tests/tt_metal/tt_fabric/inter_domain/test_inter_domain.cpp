@@ -694,10 +694,12 @@ TEST(InterDomain, AllAtOnce) { run(Mode::Routes); }
 // ---------------------------------------------------------------------------------------------------------------------
 
 constexpr uint32_t kRelayPackets = 32;  // more than a channel has slots: every ring wraps
-constexpr uint32_t kRelayBytes = kRelayPackets * kPacketSize;
+// small packets so a Galaxy half's ports (34 routed, three streams each) fit one core's L1 per receiving chip
+constexpr uint32_t kRelayPacketSize = 256;
+constexpr uint32_t kRelayBytes = kRelayPackets * kRelayPacketSize;
 constexpr uint32_t kRelaySrcOffset = 4096;
 constexpr uint32_t kRelayDstOffset = kRelaySrcOffset + kRelayBytes;
-constexpr uint32_t kRelayMaxSlots = 16;
+constexpr uint32_t kRelayMaxSlots = 120;
 
 struct RoutedPort {
     uint64_t asic = 0;
@@ -922,7 +924,10 @@ TEST(InterDomain, RelayingPlanes) {
                            uint32_t out_cable,
                            const std::function<void(Program&, const CoreCoord&, std::vector<uint32_t>&)>& connect) {
                 IDevice* dev = device_of.at(asic);
-                const CoreCoord core{static_cast<uint32_t>(slot % 8), 1 + static_cast<uint32_t>(slot / 8)};
+                // a core per stream, row 0 left to the receive core
+                const auto grid = dev->compute_with_storage_grid_size();
+                const CoreCoord core{slot % grid.x, 1 + slot / grid.x};
+                ASSERT_LT(core.y, grid.y) << "more streams than worker cores";
                 const uint32_t base = dev->allocator()->get_base_allocator_addr(HalMemType::L1);
                 std::vector<uint32_t> data(kRelayBytes / 4);
                 for (uint32_t w = 0; w < data.size(); ++w) {
@@ -942,7 +947,7 @@ TEST(InterDomain, RelayingPlanes) {
                     base + kRelaySrcOffset,
                     base + kHeaderOffset,
                     kRelayPackets,
-                    kPacketSize,
+                    kRelayPacketSize,
                     behind.has_value(),
                     behind ? behind->chip_id : 0,
                     behind ? *behind->mesh_id : 0,
