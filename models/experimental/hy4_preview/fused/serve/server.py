@@ -1,0 +1,261 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""OpenAI-compatible HTTP front of the serving loop (what the AgentX client, ``aiperf``, uses):
+
+    POST /v1/chat/completions   messages, stream (+ stream_options.include_usage), max_completion_tokens /
+                                max_tokens, ignore_eos, tools, reasoning_effort, chat_template_kwargs
+    GET  /v1/models  /health  /stats (JSON)  /metrics (Prometheus text; the client scrapes it)
+
+    python -m models.experimental.hy4_preview.fused.serve.server --port 18741 --out <dir> \
+        [--config cfg.json] [--set decode_pass_s=0.0263 --set policy=ratio ...]
+
+One process: the asyncio loop (HTTP, detokenising, SSE), a small thread pool for the host work of a request
+(JSON, template, tokenising; the tokeniser releases the GIL), and the scheduler's device-owner thread. The engine
+is the emulated one (``engine.EmulatedEngine``): the text of a completion is filler, only its length and timing
+mean anything.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import orjson
+from aiohttp import web
+
+from models.experimental.hy4_preview.fused.serve.config import ServeConfig
+from models.experimental.hy4_preview.fused.serve.engine import EmulatedEngine
+from models.experimental.hy4_preview.fused.serve.prompt import PromptEncoder
+from models.experimental.hy4_preview.fused.serve.scheduler import Request, Scheduler
+
+FILLER = (
+    "This text is filler from an emulated decode step and carries no meaning. The serving loop behind it is "
+    "real: the request was tokenised, admitted into the store, prefilled in chunk passes and bound to a decode "
+    "row, and each word arrived when its pass returned. Only the number of tokens and their timing are results. "
+)
+
+
+class Server:
+    def __init__(self, cfg: ServeConfig, model_dir: str, served_name: str, out: Path | None, dump: Path | None = None):
+        self.cfg, self.served_name, self.out, self.dump = cfg, served_name, out, dump
+        self.encoder = PromptEncoder(model_dir, cfg.incremental_tokenize, cfg.prompt_cache_entries, cfg.chunk)
+        filler = self.encoder.encode_whole(FILLER).tolist()
+        self.engine = EmulatedEngine(cfg, filler, eos_id=self.encoder.eos_id)
+        self.log = open(out / "requests.jsonl", "a", buffering=1) if out else None
+        self.scheduler = Scheduler(cfg, self.engine, eos_id=self.encoder.eos_id, on_done=self._done)
+        self.pool = ThreadPoolExecutor(cfg.host_workers, thread_name_prefix="host")
+        self.loop = None
+        self.t0 = time.time()
+        self.n_http = 0
+        self.host_s = 0.0
+
+    # ---- host work (pool threads) ----------------------------------------------------------------------------------
+    def _prepare(self, raw: bytes, t_arrive: float, t_read: float):
+        t0 = time.perf_counter()
+        body = orjson.loads(raw)
+        t1 = time.perf_counter()
+        if not isinstance(body, dict) or not isinstance(body.get("messages"), list) or not body["messages"]:
+            raise ValueError("'messages' must be a non-empty list")
+        enc = self.encoder.prepare(body)
+        t2 = time.perf_counter()
+        host = {
+            "bytes": len(raw), "read": t_read - t_arrive, "queue": t0 - t_read, "json": t1 - t0,
+            "reused_tokens": enc.reused_tokens, "encoded_chars": enc.encoded_chars, "total": t2 - t_arrive,
+        }  # fmt: skip
+        host.update(enc.timing)
+        params = {k: v for k, v in body.items() if k != "messages"}
+        return params, enc, {k: (round(v, 6) if isinstance(v, float) else v) for k, v in host.items()}
+
+    def _done(self, record: dict) -> None:  # device thread
+        if self.log is not None:
+            self.loop.call_soon_threadsafe(self.log.write, json.dumps(record) + "\n")
+
+    # ---- HTTP ------------------------------------------------------------------------------------------------------
+    async def chat(self, request: web.Request) -> web.StreamResponse:
+        t_arrive = time.perf_counter()
+        raw = await request.read()
+        t_read = time.perf_counter()
+        self.n_http += 1
+        n = self.n_http
+        if self.dump is not None:
+            (self.dump / f"{n:06d}.json").write_bytes(raw)
+        try:
+            params, enc, host = await self.loop.run_in_executor(self.pool, self._prepare, raw, t_arrive, t_read)
+        except Exception as e:  # malformed body, template error
+            return web.json_response({"error": {"message": f"{type(e).__name__}: {e}", "type": "invalid_request_error"}}, status=400)
+        self.host_s += host["total"]
+        max_new = params.get("max_completion_tokens") or params.get("max_tokens") or 1024
+        stream = bool(params.get("stream"))
+        usage_wanted = bool((params.get("stream_options") or {}).get("include_usage"))
+        host["x_correlation_id"] = request.headers.get("X-Correlation-ID")
+        host["x_request_id"] = request.headers.get("X-Request-ID")
+        q: asyncio.Queue = asyncio.Queue()
+        loop = self.loop
+        req = Request(
+            enc.ids, int(max_new), lambda tok, fin: loop.call_soon_threadsafe(q.put_nowait, (tok, fin)),
+            ignore_eos=bool(params.get("ignore_eos")), chain=enc.kchain, host=host,
+        )  # fmt: skip
+        self.scheduler.submit(req)
+        cid = f"chatcmpl-{req.rid}"
+        created = int(time.time())
+        detok = self.encoder.detokenizer()
+        base = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": self.served_name}
+
+        def usage():
+            return {
+                "prompt_tokens": req.n, "completion_tokens": req.generated, "total_tokens": req.n + req.generated,
+                "prompt_tokens_details": {"cached_tokens": req.restart},
+            }  # fmt: skip
+
+        if not stream:
+            parts, finish = [], None
+            try:
+                while finish is None:
+                    tok, finish = await q.get()
+                    if tok is not None:
+                        parts.append(detok.step(tok))
+            except asyncio.CancelledError:
+                self.scheduler.cancel(req)
+                raise
+            if finish.startswith("error"):
+                return web.json_response({"error": {"message": finish, "type": "invalid_request_error"}}, status=400)
+            return web.json_response(
+                {**base, "object": "chat.completion", "usage": usage(),
+                 "choices": [{"index": 0, "message": {"role": "assistant", "content": "".join(parts)}, "finish_reason": finish}]}
+            )  # fmt: skip
+
+        tok, finish = await q.get()  # the first token, or an error before anything was produced
+        if tok is None and finish.startswith("error"):
+            return web.json_response({"error": {"message": finish, "type": "invalid_request_error"}}, status=400)
+        resp = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"})
+        try:
+            await resp.prepare(request)
+
+            def sse(obj) -> bytes:
+                return b"data: " + orjson.dumps(obj) + b"\n\n"
+
+            await resp.write(sse({**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]}))
+            while True:
+                if tok is not None:
+                    piece = detok.step(tok)
+                    await resp.write(sse({**base, "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}]}))
+                elif finish.startswith("error"):  # after the stream began: cut it, so the client counts an error
+                    if request.transport is not None:
+                        request.transport.close()
+                    return resp
+                else:
+                    await resp.write(sse({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}))
+                    break
+                tok, finish = await q.get()
+            if usage_wanted:
+                await resp.write(sse({**base, "choices": [], "usage": usage()}))
+            await resp.write(b"data: [DONE]\n\n")
+            await resp.write_eof()
+        except (asyncio.CancelledError, ConnectionResetError, ConnectionError):
+            self.scheduler.cancel(req)
+            raise
+        return resp
+
+    async def models(self, request):
+        return web.json_response({"object": "list", "data": [{"id": self.served_name, "object": "model", "owned_by": "hy4-serve", "max_model_len": self.cfg.max_context}]})
+
+    async def health(self, request):
+        return web.json_response({"status": "ok"})
+
+    def stats(self) -> dict:
+        s = self.scheduler.stats()
+        s.update(http_requests=self.n_http, host_s=self.host_s, encoder=dict(self.encoder.stats), time=time.time())
+        return s
+
+    async def stats_json(self, request):
+        return web.json_response(self.stats())
+
+    async def metrics(self, request):
+        s = self.stats()
+        lines = []
+        for name, value, kind in [
+            ("requests_done_total", s["done"], "counter"), ("generation_tokens_total", s["tokens"], "counter"),
+            ("prompt_tokens_total", s["prompt_tokens"], "counter"), ("prefill_tokens_total", s["prefill_tokens"], "counter"),
+            ("prefill_passes_total", s["prefill_passes"], "counter"), ("decode_passes_total", s["decode_passes"], "counter"),
+            ("decode_rows_served_total", s["rows_served"], "counter"), ("requests_waiting_kv", s["waiting_kv"], "gauge"),
+            ("requests_waiting_prefill", s["waiting_prefill"], "gauge"), ("requests_waiting_row", s["waiting_row"], "gauge"),
+            ("decode_rows_bound", s["rows_bound"], "gauge"), ("kv_used_tokens", s["kv_used_tokens"], "gauge"),
+            ("kv_conversations", s["kv_conversations"], "gauge"), ("kv_evictions_total", s["store"]["evictions"], "counter"),
+        ]:  # fmt: skip
+            lines += [f"# TYPE hy4_serve_{name} {kind}", f"hy4_serve_{name} {value}"]
+        return web.Response(text="\n".join(lines) + "\n", content_type="text/plain")
+
+    async def _periodic(self):
+        while True:
+            await asyncio.sleep(10)
+            if self.out:
+                with open(self.out / "stats.jsonl", "a") as f:
+                    f.write(json.dumps(self.stats()) + "\n")
+
+    def app(self) -> web.Application:
+        app = web.Application(client_max_size=256 << 20)
+        app.router.add_post("/v1/chat/completions", self.chat)
+        app.router.add_get("/v1/models", self.models)
+        app.router.add_get("/health", self.health)
+        app.router.add_get("/stats", self.stats_json)
+        app.router.add_get("/metrics", self.metrics)
+
+        async def on_start(app):
+            self.loop = asyncio.get_running_loop()
+            self.scheduler.start()
+            app["periodic"] = asyncio.create_task(self._periodic())
+
+        async def on_stop(app):
+            app["periodic"].cancel()
+            self.scheduler.stop()
+            if self.out:
+                (self.out / "stats_final.json").write_text(json.dumps(self.stats(), indent=1))
+
+        app.on_startup.append(on_start)
+        app.on_cleanup.append(on_stop)
+        return app
+
+
+def parse_value(text: str):
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return text
+
+
+def main(argv=None) -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--port", type=int, required=True)
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--model-dir", default=os.environ.get("HY4_HF_MODEL", "/mnt/data/zni/models/Hy4-preview"))
+    ap.add_argument("--served-name", default="tencent/Hy4-preview")
+    ap.add_argument("--config", help="JSON file with ServeConfig fields")
+    ap.add_argument("--set", action="append", default=[], metavar="FIELD=VALUE", help="override a ServeConfig field")
+    ap.add_argument("--out", help="directory for config.json, requests.jsonl, stats.jsonl, stats_final.json")
+    ap.add_argument("--dump-bodies", help="directory to write every request body to")
+    args = ap.parse_args(argv)
+    overrides = dict(kv.split("=", 1) for kv in args.set)
+    cfg = ServeConfig.load(args.config, **{k: parse_value(v) for k, v in overrides.items()})
+    out = Path(args.out) if args.out else None
+    if out:
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "config.json").write_text(cfg.to_json())
+    dump = Path(args.dump_bodies) if args.dump_bodies else None
+    if dump:
+        dump.mkdir(parents=True, exist_ok=True)
+    sys.setswitchinterval(0.001)  # the device thread must not wait long for the interpreter
+    server = Server(cfg, args.model_dir, args.served_name, out, dump)
+    print(f"hy4-serve: {args.host}:{args.port} policy {server.scheduler.policy.describe()} queue {cfg.queue} "
+          f"rows {cfg.rows} decode pass {cfg.decode_pass_s * 1e3:g} ms kv {cfg.kv_tokens / 1e6:g} M tokens", flush=True)  # fmt: skip
+    web.run_app(server.app(), host=args.host, port=args.port, print=None, handle_signals=True)
+
+
+if __name__ == "__main__":
+    main()

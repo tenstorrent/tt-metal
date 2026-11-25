@@ -1,0 +1,498 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The device-owner thread of the serving loop: admission into the KV store, the one workbench prefill, the
+decode rows, and the choice of the next atomic pass (``policy.py``). Everything that touches the engine, the
+``KvStore`` or the ``PrefixIndex`` runs on this thread; other threads only ``submit`` and ``cancel``.
+
+A request's states:  kv (waits for room in the pool)  ->  prefill (needs chunk passes)  ->  ready (prefilled,
+waits for a decode row)  ->  decode (bound to a row)  ->  done.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import threading
+import time
+from collections import deque
+from typing import Callable, Optional
+
+import numpy as np
+
+from models.experimental.hy4_preview.fused.kv_store.frames import FRAME_TOKENS, KINDS, UNMAPPED, Geometry
+from models.experimental.hy4_preview.fused.kv_store.manager import KvStore, PrefixIndex
+from models.experimental.hy4_preview.fused.serve import policy as pol
+from models.experimental.hy4_preview.fused.serve.config import ServeConfig
+
+
+def block_chain(ids: np.ndarray, block: int = 4096, reuse: Optional[list] = None, reuse_tokens: int = 0) -> list:
+    """``PrefixIndex.chain`` for an int32 / uint32 array, digest for digest; ``reuse``: the chain of a prompt
+    whose first ``reuse_tokens`` tokens are the same (its digests of whole shared blocks are taken as they are)."""
+    out = list(reuse[: min(reuse_tokens // block, len(ids) // block)]) if reuse else []
+    h = out[-1] if out else b""
+    raw = np.ascontiguousarray(ids, dtype=np.uint32)
+    for k in range(len(out), len(raw) // block):
+        m = hashlib.blake2b(h, digest_size=16)
+        m.update(raw[k * block : (k + 1) * block].tobytes())
+        h = m.digest()
+        out.append(h)
+    return out
+
+
+class ChainIndex(PrefixIndex):
+    """The store's ``PrefixIndex`` fed with chains computed elsewhere (the host workers), so the device thread
+    only does dictionary lookups."""
+
+    def register_chain(self, key, chain: list) -> None:
+        self.remove(key)
+        self._chains[key] = chain
+        for blocks, h in enumerate(chain, start=1):
+            self._owner[h] = (key, blocks)
+
+    def match_chain(self, chain: list) -> tuple:
+        best = (None, 0, 0)
+        for h in chain:
+            hit = self._owner.get(h)
+            if hit is None:
+                break
+            best = (hit[0], hit[1] * self.block, len(self._chains[hit[0]]))
+        return best
+
+
+def max_pool_frames() -> int:
+    """Frames a pool can have: a table entry is a frame's byte offset inside a DRAM bank as uint32
+    (``KvStore.table``), so the offset of the last frame must stay below 2**32 for every kind (2,443 frames =
+    20.0 M tokens with 78 latent layers). ``KvStore.for_budget`` accepts more and ``tables()`` then raises
+    OverflowError on the first bound row that holds such a frame."""
+    lo, hi = 1, 1 << 20
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if all(Geometry.pool(kind).frame_base(mid - 1) < UNMAPPED for kind in KINDS):
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+def common_prefix(a: np.ndarray, b: np.ndarray) -> int:
+    n = min(len(a), len(b))
+    if n == 0:
+        return 0
+    differ = np.nonzero(a[:n] != b[:n])[0]
+    return int(differ[0]) if differ.size else n
+
+
+class Request:
+    """One chat completion on its way through the device. ``emit(token_id, finish)``: called on the device
+    thread for every token (``finish`` None) and once at the end (``token_id`` None, ``finish`` = "length" /
+    "stop" / "cancelled" / "error: ...")."""
+
+    _seq = 0
+
+    def __init__(self, ids: np.ndarray, max_new: int, emit: Callable, ignore_eos: bool = False, chain=None, host=None):
+        Request._seq += 1
+        self.rid = Request._seq
+        self.ids = ids
+        self.n = len(ids)
+        self.max_new = max_new
+        self.emit = emit
+        self.ignore_eos = ignore_eos
+        self.chain = chain
+        self.host = host or {}  # host costs of this request, for the log
+        self.cancelled = False
+        self.state = "new"
+        self.key = None
+        self.kind = None  # new | continue | fork | evicted
+        self.shared = 0  # prompt tokens found in the store
+        self.restart = 0
+        self.pf_pos = 0  # prefill progress: [restart, pf_pos) is written (workbench or pool)
+        self.saved = 0  # ... of which [restart, saved) is in the pool
+        self.passes = 0
+        self.swaps = 0
+        self.admit_seq = 0
+        self.row = None
+        self.row_passes = 0
+        self.rebinds = 0
+        self.generated = 0
+        self.next_token = None
+        self.t_submit = time.perf_counter()
+        self.t_admit = self.t_pf_start = self.t_ready = self.t_bound = self.t_first = self.t_done = None
+        self.chunk = 4096
+
+    @property
+    def passes_left(self) -> int:
+        return -(-(self.n - self.pf_pos) // self.chunk)
+
+
+class Scheduler:
+    def __init__(self, cfg: ServeConfig, engine, eos_id: Optional[int] = None, on_done: Optional[Callable] = None):
+        self.cfg, self.engine, self.eos_id, self.on_done = cfg, engine, eos_id, on_done
+        self.policy = pol.make(cfg.policy, cfg.policy_k, cfg.max_wait_s)
+        budget = min(cfg.kv_tokens, max_pool_frames() * FRAME_TOKENS)  # what a row's table can address
+        self.store = KvStore.for_budget(budget, rows=cfg.rows, on_evict=self._evicted)
+        self.index = ChainIndex(cfg.chunk)
+        self.prompts = {}  # key -> ids of the prompt whose rows are valid in the pool
+        self._keys = 0
+        self._incoming = deque()
+        self._wake = threading.Event()
+        self._stop = False
+        self.wait_kv = deque()
+        self.pfq = []
+        self.ready = deque()
+        self.rows = [None] * cfg.rows
+        self.bench = None  # the request whose rows are in the workbench
+        self._tables_written = self.store.table_version
+        self._admit_seq = 0
+        self._kv_dirty = True
+        self._decode_since_prefill = 0
+        self._passes_since_tables = 0
+        self.t_start = time.perf_counter()
+        self.fatal = None
+        self.c = {  # counters
+            "submitted": 0, "admitted": 0, "done": 0, "cancelled": 0, "rejected": 0, "tokens": 0, "prompt_tokens": 0,
+            "prefill_tokens": 0, "prefill_passes": 0, "decode_passes": 0, "rows_served": 0, "table_writes": 0,
+            "swaps": 0, "forks": 0, "new": 0, "continued": 0, "after_eviction": 0, "kv_waits": 0, "rebinds": 0,
+            "idle_s": 0.0,
+        }  # fmt: skip
+        self.thread = threading.Thread(target=self._run, name="device-owner", daemon=True)
+
+    # ---- other threads -------------------------------------------------------------------------------------------
+    def start(self) -> None:
+        self.thread.start()
+
+    def stop(self) -> None:
+        self._stop = True
+        self._wake.set()
+        self.thread.join(timeout=30)
+        for req in list(self._incoming) + list(self.wait_kv) + list(self.pfq) + list(self.ready) + [r for r in self.rows if r is not None]:
+            req.emit(None, "error: the server is stopping")  # so that no HTTP handler waits for ever
+
+    def submit(self, req: Request) -> None:
+        req.chunk = self.cfg.chunk
+        self._incoming.append(req)
+        self._wake.set()
+
+    def cancel(self, req: Request) -> None:
+        req.cancelled = True
+        self._wake.set()
+
+    def stats(self) -> dict:
+        now = time.perf_counter()
+        e = self.engine
+        wall = now - self.t_start
+        busy = sum(e.busy_s.values())
+        out = dict(self.c)
+        out.update(
+            wall_s=wall, engine_s=dict(e.busy_s), engine_count=dict(e.count), frames_copied=e.frames_copied,
+            engine_late_s=getattr(e, "late_s", 0.0),
+            loop_s=wall - busy - self.c["idle_s"], waiting_kv=len(self.wait_kv), waiting_prefill=len(self.pfq),
+            waiting_row=len(self.ready), rows_bound=sum(r is not None for r in self.rows),
+            kv_used_tokens=self.store.used_tokens, kv_capacity_tokens=self.store.capacity_tokens,
+            kv_conversations=sum(1 for c in self.store.conversations.values() if c.frames),
+            store=vars(self.store.stats).copy(), policy=self.policy.describe(), queue=self.cfg.queue,
+        )  # fmt: skip
+        return out
+
+    # ---- the device thread ---------------------------------------------------------------------------------------
+    def _run(self) -> None:
+        try:
+            self._loop()
+        except BaseException:  # nothing else owns the device: say so and fail what is in flight
+            import traceback
+
+            self.fatal = traceback.format_exc()
+            print(self.fatal, flush=True)
+            for req in list(self.wait_kv) + list(self.pfq) + list(self.ready) + [r for r in self.rows if r is not None]:
+                req.emit(None, "error: the device thread stopped")
+
+    def _loop(self) -> None:
+        while not self._stop:
+            self._wake.clear()
+            self._take_incoming()
+            self._drop_cancelled()
+            self._admit()
+            view = self._view()
+            what = self.policy.choose(view)
+            if what == pol.PREFILL:
+                self._prefill_pass()
+            elif what == pol.DECODE:
+                self._decode_pass()
+            else:
+                t0 = time.perf_counter()
+                self._wake.wait(timeout=0.5)
+                self.c["idle_s"] += time.perf_counter() - t0
+
+    def _view(self) -> pol.View:
+        now = time.perf_counter()
+        bound = sum(r is not None for r in self.rows)
+        want = bound + len(self.ready)
+        active = min(self.cfg.rows, want)
+        return pol.View(
+            prefill_waiting=len(self.pfq),
+            oldest_wait_s=max((now - q.t_admit for q in self.pfq), default=0.0),
+            rows_active=active,
+            rows_free=self.cfg.rows - active,
+            ready=want - active,
+            decode_since_prefill=self._decode_since_prefill,
+            next_prefill_passes=pol.pick_prefill(self.pfq, self.cfg.queue).passes_left if self.pfq else 0,
+        )
+
+    def _take_incoming(self) -> None:
+        while self._incoming:
+            req = self._incoming.popleft()
+            self.c["submitted"] += 1
+            if req.n < 1 or req.max_new < 1 or req.n + req.max_new > self.cfg.max_context:
+                self.c["rejected"] += 1
+                req.state = "done"
+                req.emit(None, f"error: prompt {req.n} + max_tokens {req.max_new} is not within 1..{self.cfg.max_context}")
+                continue
+            req.state = "kv"
+            self.wait_kv.append(req)
+            self._kv_dirty = True
+
+    def _drop_cancelled(self) -> None:
+        for req in [q for q in self.wait_kv if q.cancelled]:
+            self.wait_kv.remove(req)
+            self._finish(req, "cancelled", cached=None)
+        for req in [q for q in self.pfq if q.cancelled]:
+            self.pfq.remove(req)
+            if self.bench is req:
+                self.bench = None
+            self._finish(req, "cancelled", cached=req.shared)  # the pool still holds what was shared
+        for req in [q for q in self.ready if q.cancelled]:
+            self.ready.remove(req)
+            self._finish(req, "cancelled", cached=req.n)
+        for row, req in enumerate(self.rows):
+            if req is not None and req.cancelled:
+                self._unbind(row)
+                self._finish(req, "cancelled", cached=req.n)
+
+    # ---- admission -----------------------------------------------------------------------------------------------
+    def _evicted(self, conv) -> None:
+        self.prompts.pop(conv.key, None)  # the chain stays in the index: a later prompt is counted as prefilled again
+
+    def _resolve(self, req: Request):
+        """Which conversation of the store the request continues. Returns False when it has to wait."""
+        if req.chain is None:
+            req.chain = block_chain(req.ids, self.cfg.chunk)
+        key, shared, stored_blocks = self.index.match_chain(req.chain)
+        conv = self.store.conversation(key) if key is not None else None
+        total = req.n + req.max_new
+        if conv is not None and conv.pins == 0 and conv.row is None and shared // self.cfg.chunk >= stored_blocks:
+            # the next turn of a stored conversation (or of one an eviction dropped: the store counts the re-prefill)
+            known = self.prompts.get(key)
+            exact = common_prefix(known, req.ids) if known is not None else shared
+            grant = self.store.begin(key, total, shared_prefix=exact)
+            if grant is None:
+                return False
+            req.kind = "evicted" if grant.reprefill else "continue"
+            req.key, req.shared, req.restart = key, grant.keep, grant.restart
+            self.prompts.pop(key, None)
+            return True
+        self._keys += 1
+        new_key = self._keys
+        if conv is not None and conv.frames and conv.cached >= self.cfg.chunk and shared >= self.cfg.chunk:
+            # shares a start with a conversation that goes on (or is in flight): copy the shared frames
+            conv.pins += 1  # the source must not be evicted to make room for its own copy's request
+            try:
+                pairs = self.store.fork(key, new_key, shared)
+                if pairs is None:
+                    self._keys -= 1
+                    return False
+                grant = self.store.begin(new_key, total)
+                if grant is None:
+                    self.store.evict(new_key)
+                    self.store.forget(new_key)
+                    self._keys -= 1
+                    return False
+            finally:
+                conv.pins -= 1
+            if pairs:
+                self.engine.copy_pool(pairs)
+            req.kind = "fork"
+        else:
+            grant = self.store.begin(new_key, total, shared_prefix=0)
+            if grant is None:
+                if new_key in self.store.conversations:
+                    self.store.forget(new_key)
+                self._keys -= 1
+                return False
+            req.kind = "new"
+        req.key, req.shared, req.restart = new_key, grant.keep, grant.restart
+        return True
+
+    def _admit(self) -> None:
+        if not self._kv_dirty:
+            return
+        while self.wait_kv:
+            req = self.wait_kv[0]
+            try:
+                ok = self._resolve(req)
+            except ValueError as e:  # more frames than the pool or a row's table has
+                self.wait_kv.popleft()
+                self.c["rejected"] += 1
+                req.state = "done"
+                req.emit(None, f"error: {e}")
+                continue
+            if not ok:
+                self.c["kv_waits"] += 1
+                break
+            self.wait_kv.popleft()
+            self._admit_seq += 1
+            req.admit_seq = self._admit_seq
+            req.t_admit = time.perf_counter()
+            req.pf_pos = req.saved = req.restart
+            if req.shared >= req.n:  # the whole prompt is in the pool already
+                req.pf_pos = req.saved = req.n
+            self.c["admitted"] += 1
+            self.c[{"new": "new", "continue": "continued", "fork": "forks", "evicted": "after_eviction"}[req.kind]] += 1
+            self.c["prompt_tokens"] += req.n
+            self.c["prefill_tokens"] += req.n - req.pf_pos
+            if req.pf_pos < req.n:
+                req.state = "prefill"
+                self.pfq.append(req)
+            else:
+                self._to_ready(req)
+        self._kv_dirty = False
+
+    # ---- prefill -------------------------------------------------------------------------------------------------
+    def _to_ready(self, req: Request) -> None:
+        req.state = "ready"
+        req.t_ready = time.perf_counter()
+        req.next_token = int(req.ids[-1])  # decode runs the last prompt token itself, at position n - 1
+        self.ready.append(req)
+
+    def _prefill_pass(self) -> None:
+        req = pol.pick_prefill(self.pfq, self.cfg.queue)
+        e = self.engine
+        if self.bench is not req:
+            other = self.bench
+            if other is not None and other.pf_pos > other.saved:  # put a long prefill aside at a chunk boundary
+                e.copy_out(self.store.copy_out(other.key, other.saved, other.pf_pos))
+                other.saved = other.pf_pos
+                other.swaps += 1
+                self.c["swaps"] += 1
+            pairs = self.store.copy_in(req.key, req.pf_pos)
+            if pairs:
+                e.copy_in(pairs)
+            self.bench = req
+        if req.t_pf_start is None:
+            req.t_pf_start = time.perf_counter()
+        end = min(req.pf_pos + self.cfg.chunk, req.n)
+        e.prefill_pass(req.pf_pos, end, req.ids)
+        req.pf_pos = end
+        req.passes += 1
+        self.c["prefill_passes"] += 1
+        self._decode_since_prefill = 0
+        if end == req.n:
+            e.copy_out(self.store.copy_out(req.key, req.saved, req.n))
+            req.saved = req.n
+            self.bench = None
+            self.pfq.remove(req)
+            self._to_ready(req)
+
+    # ---- decode --------------------------------------------------------------------------------------------------
+    def _bind(self, row: int, req: Request) -> None:
+        self.store.bind(row, req.key)
+        self.rows[row] = req
+        req.row, req.row_passes, req.state = row, 0, "decode"
+        if req.t_bound is None:
+            req.t_bound = time.perf_counter()
+
+    def _unbind(self, row: int) -> None:
+        req = self.rows[row]
+        self.store.unbind(row)
+        self.rows[row] = None
+        req.row = None
+
+    def _decode_pass(self) -> None:
+        q = self.cfg.row_quantum
+        burst = self.cfg.first_burst
+        full = all(r is not None for r in self.rows)
+        if burst > 0:
+            want, key = pol.rows_wanted([r for r in self.rows if r is not None], self.ready, self.cfg.rows, burst,
+                                        short=self.cfg.short_first)  # fmt: skip
+            if self.ready and full and self._passes_since_tables >= max(q, 1):
+                keep = {id(r) for r in want}
+                for req in [r for r in self.rows if id(r) not in keep]:  # newcomers in, the youngest holders out
+                    self._unbind(req.row)
+                    req.state = "ready"
+                    req.rebinds += 1
+                    self.c["rebinds"] += 1
+                    self.ready.append(req)
+            for row in range(self.cfg.rows):
+                if self.rows[row] is None and self.ready:
+                    req = min(self.ready, key=key)
+                    self.ready.remove(req)
+                    self._bind(row, req)
+        elif q > 0 and self.ready and self._passes_since_tables >= q and full:
+            # every row is taken and requests wait: hand rows over, longest holder first. All hand-overs of a
+            # round go into ONE table write, and a round starts no sooner than a quantum after the last write.
+            holders = sorted((r for r in self.rows if r.row_passes >= 1), key=lambda r: -r.row_passes)
+            for req in holders[: len(self.ready)]:
+                self._unbind(req.row)
+                req.state = "ready"
+                req.rebinds += 1
+                self.c["rebinds"] += 1
+                self.ready.append(req)
+        for row in range(self.cfg.rows):
+            if self.rows[row] is None and self.ready:
+                self._bind(row, self.ready.popleft())
+        if self._tables_written != self.store.table_version:
+            self.engine.write_tables(self.store.tables())
+            self._tables_written = self.store.table_version
+            self._passes_since_tables = 0
+            self.c["table_writes"] += 1
+        active = [r for r in self.rows if r is not None]
+        steps = [(r.row, r.next_token, r.n - 1 + r.generated) for r in active]
+        tokens = self.engine.decode_pass(steps)
+        now = time.perf_counter()
+        self.c["decode_passes"] += 1
+        self.c["rows_served"] += len(active)
+        self._passes_since_tables += 1
+        self._decode_since_prefill += 1
+        for req, tok in zip(active, tokens):
+            req.generated += 1
+            req.row_passes += 1
+            req.next_token = tok
+            if req.t_first is None:
+                req.t_first = now
+            stop = tok == self.eos_id and not req.ignore_eos
+            if not stop:
+                req.emit(tok, None)
+            if stop or req.generated >= req.max_new:
+                self._unbind(req.row)
+                self._finish(req, "stop" if stop else "length", cached=req.n)
+
+    # ---- the end of a request ------------------------------------------------------------------------------------
+    def _finish(self, req: Request, reason: str, cached: Optional[int]) -> None:
+        req.t_done = time.perf_counter()
+        req.state = "done"
+        if req.key is not None:
+            self.store.end(req.key, cached=cached, trim=self.cfg.trim)
+            if cached == req.n:  # the prompt's rows are valid: the next turn can continue it
+                self.prompts[req.key] = req.ids
+                self.index.register_chain(req.key, req.chain)
+            elif req.kind in ("new", "fork"):  # a conversation nothing can find: give its frames back
+                self.store.evict(req.key)
+                self.store.forget(req.key)
+        self._kv_dirty = True
+        self.c["cancelled" if reason == "cancelled" else "done"] += 1
+        self.c["tokens"] += req.generated
+        req.emit(None, reason)
+        if self.on_done is not None:
+            self.on_done(self.record(req, reason))
+
+    def record(self, req: Request, reason: str) -> dict:
+        t0 = req.t_submit
+
+        def rel(t):
+            return None if t is None else round(t - t0, 6)
+
+        return {
+            "rid": req.rid, "key": req.key, "kind": req.kind, "reason": reason, "prompt": req.n, "shared": req.shared,
+            "restart": req.restart, "passes": req.passes, "swaps": req.swaps, "max_new": req.max_new,
+            "generated": req.generated, "rebinds": req.rebinds, "t_submit": round(t0 - self.t_start, 6),
+            "admit": rel(req.t_admit), "pf_start": rel(req.t_pf_start), "ready": rel(req.t_ready),
+            "bound": rel(req.t_bound), "first": rel(req.t_first), "done": rel(req.t_done), "host": req.host,
+        }  # fmt: skip
