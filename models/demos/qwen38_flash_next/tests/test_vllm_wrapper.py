@@ -4,6 +4,8 @@
 
 import dataclasses
 import math
+import sys
+import types
 from types import SimpleNamespace
 
 import pytest
@@ -317,6 +319,11 @@ def test_the_server_line_lists_its_row_split_and_revisions(traced, monkeypatch):
         qwen38_vllm, "log_active_config", lambda model, traced, sample_on_device=False, extra=None: extras.append(extra)
     )
     monkeypatch.setattr(qwen38_vllm, "repo_commit", lambda path: "unknown" if path is None else "abc1234567")
+    # serving_revisions finds the plugin's checkout by importing it: a stand-in, so the test does not depend on
+    # vllm_tt_plugin being installed where the tests run.
+    plugin = types.ModuleType("vllm_tt_plugin")
+    plugin.__file__ = "/srv/vllm-tt-plugin/src/vllm_tt_plugin/__init__.py"
+    monkeypatch.setitem(sys.modules, "vllm_tt_plugin", plugin)
     monkeypatch.setenv("APP_DIR", "/srv/tt-inference-server/vllm-tt-metal/src")
     traced.warmup_model_decode(enable_trace=True)
     assert extras == [
