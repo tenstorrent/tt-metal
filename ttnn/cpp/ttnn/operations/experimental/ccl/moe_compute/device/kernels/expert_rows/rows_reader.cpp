@@ -97,6 +97,8 @@ static_assert(packet_tiles * weight_tile_bytes <= NOC_MAX_BURST_SIZE, "a block's
 static_assert(top_k >= 1 && top_k <= 32, "top_k in 1..32 (kMaxTopK, moe_expert_rows_plan.hpp)");
 constexpr uint32_t index_page_entries = index_page_bytes / expert_rows::u16_bytes;
 constexpr uint16_t not_local = 0xFFFFu;
+// Two u16 entries of the routing scratch as one word; may alias their u16 accesses.
+using u16_pair = uint32_t __attribute__((may_alias));
 
 constexpr uint32_t single_chunk_tiles = expert_rows::single_chunk_tiles(chunk_tiles, row_tiles, hidden_tiles);
 constexpr uint32_t gate_up_chunks = expert_rows::div_up(hidden_tiles, chunk_tiles);
@@ -152,7 +154,7 @@ FORCE_INLINE EntryArea entry_area(uint32_t routing, uint32_t core, uint32_t area
     return {addr, expert, expert + capacity, expert + 2 * capacity, expert + 3 * capacity};
 }
 
-// The device's own mapping row, the mapping rows of this core's sources, and its tokens' expert ids and scores.
+// The device's own mapping row, the mapping rows of this core's other sources, and its tokens' expert ids and scores.
 template <typename MappingAccessor, typename IndicesAccessor, typename ScoresAccessor>
 FORCE_INLINE void read_routing_inputs(
     const Noc& noc,
@@ -167,6 +169,9 @@ FORCE_INLINE void read_routing_inputs(
     noc.async_read(
         mapping, CoreLocalMem<uint32_t>(routing + routing_own_mapping), mapping_bytes, {.page_id = device_id}, {});
     for (uint32_t source = 0; source < range.sources; ++source) {
+        if (source_mapping_row(range.first_source + source) == device_id) {
+            continue;
+        }
         noc.async_read(
             mapping,
             CoreLocalMem<uint32_t>(routing + routing_source_mappings + source * mapping_page_bytes),
@@ -192,15 +197,27 @@ FORCE_INLINE void read_routing_inputs(
 }
 
 // The mapping rows in place: the own row becomes each global expert's local expert (not_local unless the device maps
-// it to itself), each source's row the local expert of the experts that source sends to this device.
-FORCE_INLINE void map_to_local_experts(uint32_t routing, uint32_t sources, uint32_t device_id) {
-    // this RISC alone works on the scratch after the reads: plain pointers
-    tt_l1_ptr uint16_t* local_expert = reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_own_mapping);
+// it to itself), each other source's row the local expert of the experts that source sends to this device.
+FORCE_INLINE void map_to_local_experts(uint32_t routing, const TokenRange& range, uint32_t device_id) {
+    // this RISC alone works on the scratch after the reads: plain pointers; the own row two experts per word
+    static_assert(routing_own_mapping % sizeof(uint32_t) == 0, "the own mapping row is word aligned");
+    tt_l1_ptr u16_pair* local_pair = reinterpret_cast<tt_l1_ptr u16_pair*>(routing + routing_own_mapping);
     uint32_t next_local_expert = 0;
-    for (uint32_t expert = 0; expert < global_experts; ++expert) {
-        local_expert[expert] = local_expert[expert] == device_id ? next_local_expert++ : not_local;
+    for (uint32_t pair = 0; pair < global_experts / 2; ++pair) {
+        const uint32_t devices = local_pair[pair];
+        const uint32_t low = (devices & 0xFFFFu) == device_id ? next_local_expert++ : not_local;
+        const uint32_t high = (devices >> 16) == device_id ? next_local_expert++ : not_local;
+        local_pair[pair] = low | (high << 16);
     }
-    for (uint32_t source = 0; source < sources; ++source) {
+    tt_l1_ptr uint16_t* local_expert = reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_own_mapping);
+    if constexpr (global_experts % 2 == 1) {
+        local_expert[global_experts - 1] =
+            local_expert[global_experts - 1] == device_id ? next_local_expert : not_local;
+    }
+    for (uint32_t source = 0; source < range.sources; ++source) {
+        if (source_mapping_row(range.first_source + source) == device_id) {
+            continue;
+        }
         tt_l1_ptr uint16_t* source_expert =
             reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_source_mappings + source * mapping_page_bytes);
         for (uint32_t expert = 0; expert < global_experts; ++expert) {
@@ -210,14 +227,19 @@ FORCE_INLINE void map_to_local_experts(uint32_t routing, uint32_t sources, uint3
 }
 
 // This core's local entries (local expert, token, score, k) in token order, then k order, into its entry area.
-FORCE_INLINE void collect_local_entries(uint32_t routing, const EntryArea& area, const TokenRange& range) {
+FORCE_INLINE void collect_local_entries(
+    uint32_t routing, const EntryArea& area, const TokenRange& range, uint32_t device_id) {
     const tt_l1_ptr uint16_t* token_ids = reinterpret_cast<const tt_l1_ptr uint16_t*>(routing + routing_token_ids);
     const tt_l1_ptr uint16_t* token_scores =
         reinterpret_cast<const tt_l1_ptr uint16_t*>(routing + routing_token_scores);
     uint32_t entry_count = 0;
     for (uint32_t token = range.first; token < range.end; ++token) {
+        // a source whose mapping row is this device's own row maps as the own row
+        const uint32_t source = token / tokens_per_source - range.first_source;
         const tt_l1_ptr uint16_t* source_expert = reinterpret_cast<const tt_l1_ptr uint16_t*>(
-            routing + routing_source_mappings + (token / tokens_per_source - range.first_source) * mapping_page_bytes);
+            source_mapping_row(range.first_source + source) == device_id
+                ? routing + routing_own_mapping
+                : routing + routing_source_mappings + source * mapping_page_bytes);
         const tt_l1_ptr uint16_t* ids = token_ids + (token - range.first) * index_page_entries;
         for (uint32_t k_index = 0; k_index < top_k; ++k_index) {
             const uint32_t id = ids[k_index];
@@ -261,12 +283,25 @@ struct RoutingTable {
     uint32_t routed_rows = 0;
 };
 
+// Zeroes n u16 from a word-aligned address, two per store.
+FORCE_INLINE void zero_u16(tt_l1_ptr uint16_t* first, uint32_t n) {
+    tt_l1_ptr u16_pair* pairs = reinterpret_cast<tt_l1_ptr u16_pair*>(first);
+    for (uint32_t pair = 0; pair < n / 2; ++pair) {
+        pairs[pair] = 0;
+    }
+    if (n % 2 == 1) {
+        first[n - 1] = 0;
+    }
+}
+
+static_assert(
+    routing_expert_rows % sizeof(uint32_t) == 0 && (routing_table + table_block.row_counts) % sizeof(uint32_t) == 0,
+    "the expert row counts are word aligned");
+
 // Rows per local expert over every core's entries, at most `tokens` each (its e_t page).
 FORCE_INLINE void count_expert_rows(
     RoutingTable& table, uint32_t routing, uint32_t program_cores, uint32_t area_bytes, uint32_t capacity) {
-    for (uint32_t expert = 0; expert < local_experts; ++expert) {
-        table.expert_rows[expert] = 0;
-    }
+    zero_u16(table.expert_rows, local_experts);
     for (uint32_t core = 0; core < program_cores; ++core) {
         const EntryArea area = entry_area(routing, core, area_bytes, capacity);
         const uint32_t entry_count = area.count();
@@ -278,14 +313,21 @@ FORCE_INLINE void count_expert_rows(
     }
 }
 
-// The local experts with rows ascending and their first rows; each expert's count becomes its fill cursor.
+// The local experts with rows ascending and their first rows; each expert's count becomes its fill cursor. The counts
+// are read two per word, which skips pairs of experts without rows.
 FORCE_INLINE void lay_out_experts(RoutingTable& table) {
-    for (uint32_t expert = 0; expert < local_experts; ++expert) {
-        if (table.expert_rows[expert]) {
-            table.active_experts[table.active++] = expert;
-            table.expert_first_row[expert] = table.routed_rows;
-            table.routed_rows += table.expert_rows[expert];
-            table.expert_rows[expert] = 0;
+    const tt_l1_ptr u16_pair* pairs = reinterpret_cast<const tt_l1_ptr u16_pair*>(table.expert_rows);
+    for (uint32_t pair = 0; pair < expert_rows::div_up(local_experts, 2); ++pair) {
+        if (pairs[pair] == 0 && 2 * pair + 1 < local_experts) {
+            continue;
+        }
+        for (uint32_t expert = 2 * pair; expert < 2 * pair + 2 && expert < local_experts; ++expert) {
+            if (table.expert_rows[expert]) {
+                table.active_experts[table.active++] = expert;
+                table.expert_first_row[expert] = table.routed_rows;
+                table.routed_rows += table.expert_rows[expert];
+                table.expert_rows[expert] = 0;
+            }
         }
     }
 }
@@ -442,7 +484,7 @@ FORCE_INLINE uint32_t deal_jobs(const RoutingTable& table, uint32_t routing, tt_
 }
 
 // The ctl block (job count, active experts, routed rows) and the table head for the placement program: routed rows,
-// per-expert counts and first rows.
+// per-expert counts, and the first rows of the experts with rows (no reader of the table uses the others').
 FORCE_INLINE void write_table_head(
     const RoutingTable& table, uint32_t routing, volatile tt_l1_ptr expert_rows::CtlHeader* ctl, uint32_t table_jobs) {
     ctl->table_jobs = table_jobs;
@@ -453,11 +495,11 @@ FORCE_INLINE void write_table_head(
         reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_table + table_block.row_counts);
     tt_l1_ptr uint16_t* head_expert_first_row =
         reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_table + table_block.first_rows);
-    uint32_t first_row = 0;
-    for (uint32_t expert = 0; expert < local_experts; ++expert) {
+    zero_u16(head_expert_rows, local_experts);
+    for (uint32_t active_slot = 0; active_slot < table.active; ++active_slot) {
+        const uint32_t expert = table.active_experts[active_slot];
         head_expert_rows[expert] = table.expert_rows[expert];
-        head_expert_first_row[expert] = first_row;
-        first_row += table.expert_rows[expert];
+        head_expert_first_row[expert] = table.expert_first_row[expert];
     }
     asm volatile("" ::: "memory");  // the table's stores are issued before NoC commands send it
 }
@@ -1055,9 +1097,9 @@ void kernel_main() {
     const auto indices = TensorAccessor(indices_args, indices_addr, index_page_bytes);
     const auto scores = TensorAccessor(scores_args, scores_addr, index_page_bytes);
     read_routing_inputs(noc, mapping, indices, scores, routing, range, device_id);
-    map_to_local_experts(routing, range.sources, device_id);
+    map_to_local_experts(routing, range, device_id);
     const EntryArea area = entry_area(routing, core_index, area_bytes, capacity);
-    collect_local_entries(routing, area, range);
+    collect_local_entries(routing, area, range, device_id);
     if (!root) {
         send_entries_to_root(noc, area, area_bytes, root_x, root_y);
     }
