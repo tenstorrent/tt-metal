@@ -8,9 +8,10 @@ As in the TT-Transformers model test (``models/ttt_compat/tests/test_model.py``)
 teacher-forced: both models decode the reference's greedy chain of thought, so every step's logits
 compare, and then every cached key and value.
 
-Two prompts with different frames and navigation text run in a row through one model, so the
-second prefill releases the first prompt's trace, its decode captures a new one, and nothing of
-the first prompt may leak into the second's logits or cache.
+Two prompts with different frames and navigation text but one layout run in a row through one
+model after a warm-up prefill: the first prompt captures the prefill and decode traces, the
+second replays both on its own inputs, and nothing of the first prompt may leak into the
+second's logits or cache.
 """
 
 import pytest
@@ -38,6 +39,7 @@ from models.experimental.alpamayo2_edge.weights import load_tokenizer
 MAX_COT_TOKENS = 32
 # Other frames at the same resolution, and another instruction.
 SECOND_PROMPT = ("Turn left at the next intersection.", 1)
+WARM_UP_SEED = 2
 # Cached keys and values compound every earlier layer and the tower's tokens in the image rows; at
 # full depth keys measure at least 0.9974 and values at least 0.986, lowest in the middle layers.
 KV_KEYS_PCC = 0.99
@@ -79,12 +81,14 @@ def greedy(reference: VisionLanguageModel, prompt) -> tuple[list[int], list[torc
 @torch.no_grad()
 # The float32 reference on the host takes most of it at full depth.
 @pytest.mark.timeout(900)
-# Headroom for the decode step's recorded commands, not a measured size.
-@pytest.mark.parametrize("device_params", [{"trace_region_size": 64 << 20}], indirect=True)
+# Headroom for the prefill's and the decode step's recorded commands, not a measured size.
+@pytest.mark.parametrize("device_params", [{"trace_region_size": 256 << 20}], indirect=True)
 def test_model(device):
     """Every step's logits at ``LOGITS_PCC``, with the reference's most likely allowed token."""
     reference = reference_model()
     with TtVisionLanguageModel.from_checkpoint(device, vision_config(), text_config()) as tt_model:
+        # Compiles the prefill on frames neither prompt uses.
+        tt_model.prefill(driving_prompt(NAV_TEXT, WARM_UP_SEED))
         for nav_text, seed in ((NAV_TEXT, 0), SECOND_PROMPT):
             prompt = driving_prompt(nav_text, seed)
             tokens, expected = greedy(reference, prompt)

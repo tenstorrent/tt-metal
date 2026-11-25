@@ -5,7 +5,8 @@
 """Precision shared by the TTNN vision tower and language model.
 
 Activations are bf16. Matmul weights are bfloat8_b; norm weights, biases and the embedding and
-rotary tables are bf16. Every op runs at HiFi2. Matmuls and norms accumulate in fp32, SDPA in bf16.
+rotary tables are bf16. Every op runs at HiFi2 but the
+prefill's last-token selection, a copy that HiFi4 keeps exact. Matmuls and norms accumulate in fp32, SDPA in bf16.
 """
 
 import math

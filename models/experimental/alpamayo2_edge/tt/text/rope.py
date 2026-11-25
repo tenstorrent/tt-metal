@@ -35,27 +35,35 @@ class PrefillChunk:
         ttnn.deallocate(self.sin)
 
 
-def prefill_chunks(device, config, position_ids: torch.Tensor, rows: int) -> list[PrefillChunk]:
-    """The chunks of a ``rows``-row prefill of prompt positions ``[3, prompt_len]``, with their rotary
-    tables in DRAM; the padding rows rotate by angle zero."""
+def host_prefill_tables(config, position_ids: torch.Tensor, rows: int) -> list[tuple[ttnn.Tensor, ttnn.Tensor]]:
+    """Each chunk's ``cos``, ``sin`` of a ``rows``-row prefill of prompt positions ``[3, prompt_len]``, on
+    host; the padding rows rotate by angle zero."""
     cos, sin = mrope_cos_sin(config, position_ids)
     pad = rows - cos.shape[0]
     cos = torch.nn.functional.pad(cos, (0, 0, 0, pad), value=1.0)
     sin = torch.nn.functional.pad(sin, (0, 0, 0, pad))
 
-    def upload(t):
-        return ttnn.from_torch(
-            t[None, None],
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=device,
-            memory_config=PREFILL_INPUT_MEMORY_CONFIG,
-        )
+    def tiles(t):
+        return ttnn.from_torch(t[None, None], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
 
+    return [
+        (tiles(cos[start : start + PREFILL_CHUNK]), tiles(sin[start : start + PREFILL_CHUNK]))
+        for start in prefill_chunk_starts(rows)
+    ]
+
+
+def prefill_chunks(device, config, position_ids: torch.Tensor, rows: int) -> list[PrefillChunk]:
+    """The chunks of a ``rows``-row prefill, with their rotary tables (``host_prefill_tables``) in DRAM."""
     chunks = []
-    for start in prefill_chunk_starts(rows):
-        end = min(start + PREFILL_CHUNK, rows)
-        chunks.append(PrefillChunk(start, end - start, upload(cos[start:end]), upload(sin[start:end])))
+    for start, (cos, sin) in zip(prefill_chunk_starts(rows), host_prefill_tables(config, position_ids, rows)):
+        chunks.append(
+            PrefillChunk(
+                start,
+                min(PREFILL_CHUNK, rows - start),
+                ttnn.to_device(cos, device, memory_config=PREFILL_INPUT_MEMORY_CONFIG),
+                ttnn.to_device(sin, device, memory_config=PREFILL_INPUT_MEMORY_CONFIG),
+            )
+        )
     return chunks
 
 

@@ -86,26 +86,32 @@ class TtVisionTower(LightweightModule):
         self.projector = TtPatchMerger(device, config, projector_state_dict)
         self.layouts = FrameLayoutCache(device, heads_width(config))
 
-    def prepare_inputs(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> list[GroupInputs]:
-        """Group, pad and upload packed patches ``[n, patch_dim]`` and their frame layout."""
+    def host_patches(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> list[ttnn.Tensor]:
+        """Each group's packed, padded patches of ``pixel_values`` ``[n, patch_dim]``, as host tiles."""
         return [
-            self.prepare_group(pixel_values[g.row_start : g.row_end], grid_thw[g.frame_start : g.frame_end])
+            ttnn.from_torch(
+                pack_group(pixel_values[g.row_start : g.row_end], grid_thw[g.frame_start : g.frame_end]),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+            )
             for g in plan_groups(grid_thw)
         ]
 
-    def prepare_group(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> GroupInputs:
-        patches = pack_group(pixel_values, grid_thw)
-        return GroupInputs(
-            patches=ttnn.from_torch(
-                patches,
-                dtype=ttnn.bfloat16,
-                layout=ttnn.TILE_LAYOUT,
-                device=self.device,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            ),
-            position_embeddings=self.visual.embeddings.position_embeddings(grid_thw),
-            layout=self.layouts.layout(grid_thw),
-        )
+    def prepare_inputs(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> list[GroupInputs]:
+        """Group, pad and upload packed patches ``[n, patch_dim]`` and their frame layout."""
+        patches = [
+            ttnn.to_device(p, self.device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            for p in self.host_patches(pixel_values, grid_thw)
+        ]
+        return self.group_inputs(patches, grid_thw)
+
+    def group_inputs(self, patches: list[ttnn.Tensor], grid_thw: torch.Tensor) -> list[GroupInputs]:
+        """The groups of frames ``grid_thw`` whose packed ``patches`` are on device, one tensor per group."""
+        grids = [grid_thw[g.frame_start : g.frame_end] for g in plan_groups(grid_thw)]
+        return [
+            GroupInputs(p, self.visual.embeddings.position_embeddings(grid), self.layouts.layout(grid))
+            for p, grid in zip(patches, grids, strict=True)
+        ]
 
     def forward_group(self, inputs: GroupInputs):
         """Image tokens ``[1, 1, MERGED_GROUP_ROWS, text_hidden]`` in DRAM, frame by frame with each
