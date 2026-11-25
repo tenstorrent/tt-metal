@@ -157,6 +157,7 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
     constexpr uint32_t cb_in = tt::CBIndex::c_0;
     constexpr uint32_t cb_indices = tt::CBIndex::c_1;
     constexpr uint32_t cb_indices_scratch = tt::CBIndex::c_2;
+    constexpr uint32_t cb_expanded = tt::CBIndex::c_3;
 
     const uint32_t input_chunk_bytes = llk_k * input.element_size();
     const uint32_t input_tile_bytes = tt::constants::TILE_HW * input.element_size();
@@ -166,6 +167,9 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
     const uint32_t indices_slice_bytes = row_slice_elements * indices.element_size();
     const uint32_t indices_row_bytes = k * indices.element_size();
     const uint32_t indices_cb_row_bytes = llk_k * indices.element_size();
+    const uint32_t expand_ratio = operation_attributes.expand_ratio;
+    const uint32_t expanded_row_bytes = k * expand_ratio * indices.element_size();
+    const uint32_t output_row_bytes = expanded_row_bytes;
 
     const uint32_t cb_depth = 2;
     const auto input_cb_config =
@@ -187,6 +191,13 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
             tt::tt_metal::CircularBufferConfig(indices_row_bytes, {{cb_indices_scratch, tt::DataFormat::Float32}})
                 .set_page_size(cb_indices_scratch, indices_row_bytes);
         tt::tt_metal::CreateCircularBuffer(program, all_cores, indices_scratch_cb_config);
+    }
+
+    if (expand_ratio > 1) {
+        const auto expanded_cb_config =
+            tt::tt_metal::CircularBufferConfig(expanded_row_bytes, {{cb_expanded, tt::DataFormat::Float32}})
+                .set_page_size(cb_expanded, expanded_row_bytes);
+        tt::tt_metal::CreateCircularBuffer(program, all_cores, expanded_cb_config);
     }
 
     std::vector<uint32_t> reader_compile_args = {cb_in, input_chunk_bytes, input_tile_bytes, tiles_per_sequence};
@@ -213,10 +224,12 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
     std::vector<uint32_t> writer_compile_args = {
         cb_indices,
         cb_indices_scratch,
-        indices_row_bytes,
+        output_row_bytes,
         source_slices_per_row,
         output_slices_per_row,
-        indices_slice_bytes};
+        indices_slice_bytes,
+        cb_expanded,
+        expand_ratio};
     interleaved_accessor_args(indices).append_to(writer_compile_args);
 
     auto writer_kernel = tt::tt_metal::CreateKernel(

@@ -394,18 +394,13 @@ class Qwen38QSAIndexer:
         rm = ttnn.to_layout(bf, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(bf)
         kwargs = {} if valid_length is None else {"valid_length": valid_length}
-        blocks = ttnn.experimental.topk_large_indices(rm, k=c.block_topk, **kwargs)  # sorted, all valid
+        out = ttnn.experimental.topk_large_indices(
+            rm,
+            k=c.block_topk,
+            expand_ratio=c.compress_ratio,
+            **kwargs,
+        )
         ttnn.deallocate(rm)
-        blocks_t = ttnn.to_layout(blocks, ttnn.TILE_LAYOUT)
-        ttnn.deallocate(blocks)
-        first = ttnn.bitwise_left_shift(blocks_t, shift)  # the block's first token
-        ttnn.deallocate(blocks_t)
-        parts = [first] + [ttnn.bitwise_or(first, o) for o in range(1, c.compress_ratio)]
-        tokens = ttnn.concat(parts, dim=-1)
-        for part in parts:
-            ttnn.deallocate(part)
-        out = ttnn.to_layout(tokens, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        ttnn.deallocate(tokens)
         return out
 
     def _sparse_indices(self, block_tokens, tails):
