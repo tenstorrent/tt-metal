@@ -492,12 +492,60 @@ class Hy4ChainLayer:
         h = self._norm(raw, self.w_post)
         ttnn.deallocate(raw)
         self._dbg(taps, "h_m", h)
-        y = self._mlp_prefill(h)
+        y = self._mlp_run(h)
         ttnn.deallocate(h)
         self._dbg(taps, "y", y)
         x4 = self.ihc_m.expand(x4, y, post)
-        ttnn.deallocate(y)
+        if getattr(self, "_seg", None) is None:  # a traced segment's output is a persistent buffer
+            ttnn.deallocate(y)
         return x4
+
+    def _mlp_run(self, h):
+        """the MLP of a prefill chunk: the replay of its trace (HY4_B52_PFTRACE=1 after ``Hy4Chain.capture_pf_traces``) or the eager ops."""
+        seg = getattr(self, "_seg", None)
+        only = os.environ.get("HY4_B52_ONLY", "")
+        if seg is not None and only and str(self.L) not in only.split(","):
+            return self._mlp_prefill(
+                h
+            )  # bisect: only these layers use their trace (the others stay eager; their outputs are leaked, test only)
+        if seg is not None and os.environ.get("HY4_B52_VERIFY", "") in ("1", "2"):
+            import torch
+
+            allt = lambda t: [ttnn.to_torch(x).float() for x in ttnn.get_device_tensors(t)]
+            if os.environ["HY4_B52_VERIFY"] == "1":  # eager first, then the replay
+                ye = self._mlp_prefill(h)
+                th = allt(ye)
+                ttnn.deallocate(ye)
+                yt = seg.run(h)
+                tt_ = allt(yt)
+            else:  # replay first (consumed to host), then eager
+                yt = seg.run(h)
+                tt_ = allt(yt)
+                ye = self._mlp_prefill(h)
+                th = allt(ye)
+                ttnn.deallocate(ye)
+            n = getattr(Hy4Chain, "_vcount", 0)
+            if n < 12:
+                Hy4Chain._vcount = n + 1
+                pc = []
+                for i, (x, y_) in enumerate(zip(th, tt_)):
+                    a, b = x.flatten().double(), y_.flatten().double()
+                    pc.append(float(torch.corrcoef(torch.stack([a, b]))[0, 1]))
+                bad = [i for i, p in enumerate(pc) if p < 0.9999]
+                print(
+                    f"B52_VERIFY L{self.L} mode={os.environ['HY4_B52_VERIFY']} devices={len(pc)} min_pcc={min(pc):.6f} bad_devices={bad[:16]}",
+                    flush=True,
+                )
+            return yt
+        sy = os.environ.get("HY4_B52_SYNC", "")
+        if seg is not None and sy:
+            if sy in ("2", "3"):
+                ttnn.synchronize_device(seg.md)  # before the input copy
+            y = seg.run(h)
+            if sy in ("1", "3"):
+                ttnn.synchronize_device(seg.md)  # after the replay
+            return y
+        return seg.run(h) if seg is not None else self._mlp_prefill(h)
 
     def _prefill_chunk_pf(self, x4, start, ids_by_layer):
         """B49 fused-iHC variant of prefill_chunk (same data flow; the iHC of both sites is 5 programs each)."""
@@ -516,12 +564,17 @@ class Hy4ChainLayer:
         for t in (x4, st) + ((a, ab) if ab is not a else (a,)):
             ttnn.deallocate(t)
         h, st = self.ihcpf_m.pre(x4a)
-        y = self._mlp_prefill(h)
+        y = self._mlp_run(h)
         ttnn.deallocate(h)
         yb = bf(y)
         x4n = self.ihcpf_m.expand(x4a, yb, st)
-        for t in (x4a, st) + ((y, yb) if yb is not y else (y,)):
+        keep = (
+            getattr(self, "_seg", None) is not None
+        )  # a traced segment's output is a persistent buffer: never freed here
+        for t in (x4a, st) + (() if keep else ((y, yb) if yb is not y else (y,))):
             ttnn.deallocate(t)
+        if keep and yb is not y:
+            ttnn.deallocate(yb)
         return x4n
 
 
@@ -734,6 +787,34 @@ class Hy4Chain:
                 taps[ly.L] = ttnn.slice(x4, [0, 0, 0, 0], [1, NSTREAM, tr, HID]) if tr else ttnn.clone(x4)
         clear_rope_cache()
         return x4, ids_by_layer
+
+    def capture_pf_traces(self, chunk=CHUNK):
+        """B52 (HY4_B52_PFTRACE=1): capture the MLP segment (routed + shared experts, start independent) of every layer as a metal trace, in ONE burst before the eager prefill allocates anything else (D75-1);
+        needs a trace region of ~(layers x segment size). Layers keep the persistent output buffer of their segment."""
+        from models.demos.blackhole.hy4_preview.tt.hy4_pf_trace import SegTrace
+
+        for ly in self.layers:
+            ly._seg = SegTrace(self.md, ly._mlp_prefill, [1, 1, chunk, HID])
+        # D75-1 guard: the traces' intermediates are freed at the end of each capture; an eager tensor allocated there later is clobbered by the next replay. A "plug" tensor of HY4_B52_PLUG_MB per chip
+        # is allocated and freed right before the captures (the allocator then places the intermediates in that hole) and re-allocated after them (kept forever, so the eager prefill cannot use the hole).
+        mb = int(os.environ.get("HY4_B52_PLUG_MB", "400"))
+        rows = max(1, mb * 1024 * 1024 // (HID * 2) // 32 * 32)
+        mkp = lambda: ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, rows, HID]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.md, ttnn.DRAM_MEMORY_CONFIG
+        )
+        plug = mkp()
+        a0 = plug.buffer_address()
+        ttnn.deallocate(plug)
+        for ly in self.layers:
+            ly._seg.capture()
+        self._pf_plug = mkp()
+        self.pf_plug_same_addr = self._pf_plug.buffer_address() == a0
+        print(
+            f"B52_PLUG mb={mb} before={a0} after={self._pf_plug.buffer_address()} same={self.pf_plug_same_addr}",
+            flush=True,
+        )
+        for i_, ly in enumerate(self.layers[:3]):
+            print(f"B52_SEG L{ly.L} inp={ly._seg.inp.buffer_address()} out={ly._seg.out.buffer_address()}", flush=True)
 
     def reset(self):
         for ly in self.layers:

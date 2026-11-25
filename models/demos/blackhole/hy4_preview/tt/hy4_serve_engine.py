@@ -1440,6 +1440,22 @@ class Hy4Engine:
             self._blocks_build()
         if self.tail_on or self.host_on:
             self._cap_build()
+        if os.environ.get("HY4_B52_PFTRACE", "0") == "1" and self.hybrid_cap > 0:
+            # B52 (optional): the MLP segment of every chain-prefill layer as a metal trace, captured in ONE burst here: after every warm chain prefill (all lazily created persistent tensors exist), before the
+            # decode captures (D75-1: tensors allocated after a capture can sit in its scratch). Needs a trace region of ~ layers x (MoE segment trace); on failure the eager path stays.
+            try:
+                tp = time.time()
+                self.ch.capture_pf_traces()
+                self._dram("after pf traces")
+                logger.info(
+                    f"HY4 warm-up: chain-prefill MLP traces captured for {len(self.ch.layers)} layers in {time.time() - tp:.1f} s (HY4_B52_PFTRACE)"
+                )
+            except Exception as e:  # trace region too small / capture failure: keep eager
+                for ly in self.ch.layers:
+                    ly._seg = None
+                logger.warning(
+                    f"HY4 warm-up: HY4_B52_PFTRACE capture failed ({type(e).__name__}: {str(e)[:200]}): chain prefill stays eager (raise the trace region size?)"
+                )
         t1 = time.time()
         if self.spec:
             # D75-1: EVERY lazily created persistent tensor of EVERY variant must exist before the FIRST capture (one allocated between two captures can sit in the first trace's scratch and is clobbered by its
