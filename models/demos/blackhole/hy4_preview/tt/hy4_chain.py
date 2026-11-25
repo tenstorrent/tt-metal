@@ -503,6 +503,23 @@ class Hy4ChainLayer:
     def _mlp_run(self, h):
         """the MLP of a prefill chunk: the replay of its trace (HY4_B52_PFTRACE=1 after ``Hy4Chain.capture_pf_traces``) or the eager ops."""
         seg = getattr(self, "_seg", None)
+        if (
+            seg is not None and os.environ.get("HY4_B52_SIDE") == "1"
+        ):  # side-effect test: eager result is used; the replay output is discarded
+            ye = self._mlp_prefill(h)
+            seg.run(h)
+            if getattr(self.ch, "_sent", None):
+                ttnn.synchronize_device(seg.md)
+                for nm, t, dt in self.ch._sent:
+                    d_ = ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float()
+                    bad_ = int((d_ != 1.0).sum())
+                    if bad_ or getattr(self.ch, "_sent_n", 0) < 1:
+                        print(
+                            f"B52_SENT_CHECK L{self.L} {nm} addr={t.buffer_address()} clobbered_elements={bad_}",
+                            flush=True,
+                        )
+                self.ch._sent_n = getattr(self.ch, "_sent_n", 0) + 1
+            return ye
         only = os.environ.get("HY4_B52_ONLY", "")
         if seg is not None and only and str(self.L) not in only.split(","):
             return self._mlp_prefill(
@@ -545,6 +562,8 @@ class Hy4ChainLayer:
             if sy in ("1", "3"):
                 ttnn.synchronize_device(seg.md)  # after the replay
             return y
+        if seg is not None and os.environ.get("HY4_B52_Y") == "clone":
+            return ttnn.clone(seg.run(h))  # downstream reads a fresh copy of the replay output
         return seg.run(h) if seg is not None else self._mlp_prefill(h)
 
     def _prefill_chunk_pf(self, x4, start, ids_by_layer):
@@ -564,7 +583,26 @@ class Hy4ChainLayer:
         for t in (x4, st) + ((a, ab) if ab is not a else (a,)):
             ttnn.deallocate(t)
         h, st = self.ihcpf_m.pre(x4a)
-        y = self._mlp_run(h)
+        if os.environ.get("HY4_B52_DIFF") == "1" and getattr(self, "_seg", None) is not None:
+            import torch
+
+            snap = lambda t: [ttnn.to_torch(x).float() for x in ttnn.get_device_tensors(t)]
+            pre_ = {"x4a": snap(x4a), "st": snap(st), "h": snap(h)}
+            y = self._mlp_run(h)
+            ttnn.synchronize_device(self.ch.md)
+            for k, t_ in (("x4a", x4a), ("st", st), ("h", h)):
+                post = snap(t_)
+                bad = [i for i, (a, b) in enumerate(zip(pre_[k], post)) if not torch.equal(a, b)]
+                print(
+                    f"B52_DIFF L{self.L} {k}: devices changed by the replay: {len(bad)}/{len(post)} {bad[:8]}",
+                    flush=True,
+                )
+            print(
+                f"B52_ADDR L{self.L} x4a={x4a.buffer_address()} st={st.buffer_address()} h={h.buffer_address()} seg.inp={self._seg.inp.buffer_address()} seg.out={self._seg.out.buffer_address() if self._seg.out is not None else None} plug={getattr(self.ch, '_pf_plug', None) and self.ch._pf_plug.buffer_address()}",
+                flush=True,
+            )
+        else:
+            y = self._mlp_run(h)
         ttnn.deallocate(h)
         yb = bf(y)
         x4n = self.ihcpf_m.expand(x4a, yb, st)
@@ -794,7 +832,38 @@ class Hy4Chain:
         from models.demos.blackhole.hy4_preview.tt.hy4_pf_trace import SegTrace
 
         for ly in self.layers:
-            ly._seg = SegTrace(self.md, ly._mlp_prefill, [1, 1, chunk, HID])
+            piece = os.environ.get("HY4_B52_PIECE", "mlp")
+            if piece == "ew":
+                fn = lambda x: ttnn.multiply(x, 2.0)
+            elif piece == "ewc":
+
+                def fn(x):
+                    a = ttnn.multiply(x, 2.0)
+                    b = ttnn.add(a, 1.0)
+                    ttnn.deallocate(a)
+                    c = ttnn.multiply(b, 3.0)
+                    ttnn.deallocate(b)
+                    return c
+
+            elif piece == "ew32":
+
+                def fn(x):
+                    a = ttnn.typecast(x, ttnn.float32)
+                    b = ttnn.multiply(a, 2.0)
+                    ttnn.deallocate(a)
+                    c = ttnn.add(b, b)
+                    ttnn.deallocate(b)
+                    d = ttnn.typecast(c, ttnn.bfloat16)
+                    ttnn.deallocate(c)
+                    return d
+
+            elif piece == "ar":
+                from models.demos.blackhole.hy4_preview.tt import hy4_dense as D_
+
+                fn = lambda x: D_.allreduce_cols(x)
+            else:
+                fn = ly._mlp_prefill
+            ly._seg = SegTrace(self.md, fn, [1, 1, chunk, HID])
         # D75-1 guard: the traces' intermediates are freed at the end of each capture; an eager tensor allocated there later is clobbered by the next replay. A "plug" tensor of HY4_B52_PLUG_MB per chip
         # is allocated and freed right before the captures (the allocator then places the intermediates in that hole) and re-allocated after them (kept forever, so the eager prefill cannot use the hole).
         mb = int(os.environ.get("HY4_B52_PLUG_MB", "400"))
@@ -805,10 +874,116 @@ class Hy4Chain:
         plug = mkp()
         a0 = plug.buffer_address()
         ttnn.deallocate(plug)
+        if os.environ.get("HY4_B52_FILL", "0") == "1":
+            # root-cause fix (hy4opt2): CCL ops allocate small DRAM temporaries during the capture; first-fit puts them in the LOWEST free holes (below the plug window), and after the capture
+            # any later eager tensor allocated there is overwritten by every replay. Fill every free hole below the plug window with ballast tensors BEFORE the captures, so the capture
+            # temporaries can only land in the plug window, which is re-covered by the plug afterwards.
+            self._pf_ballast = []
+            n0 = 0
+            for rows, cols in (
+                (2048, 6144),
+                (512, 6144),
+                (128, 6144),
+                (32, 6144),
+                (32, 2048),
+                (32, 512),
+                (32, 128),
+                (32, 32),
+            ):
+                for _ in range(20000):
+                    t = ttnn.allocate_tensor_on_device(
+                        ttnn.Shape([1, 1, rows, cols]),
+                        ttnn.bfloat16,
+                        ttnn.TILE_LAYOUT,
+                        self.md,
+                        ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                    if t.buffer_address() < a0:
+                        self._pf_ballast.append(t)
+                    else:
+                        ttnn.deallocate(t)
+                        break
+            print(f"B52_FILL ballast tensors={len(self._pf_ballast)} below plug address {a0}", flush=True)
+            plug2 = mkp()
+            if plug2.buffer_address() != a0:
+                print(f"B52_FILL WARNING: plug window moved {a0} -> {plug2.buffer_address()}", flush=True)
+                a0 = plug2.buffer_address()
+            ttnn.deallocate(plug2)
+        try:
+            _v0 = ttnn.get_memory_view(self.md, ttnn.BufferType.DRAM)
+            print(
+                f"B52_MEMVIEW before capture: allocated/bank={_v0.total_bytes_allocated_per_bank} free/bank={_v0.total_bytes_free_per_bank} largest_free/bank={_v0.largest_contiguous_bytes_free_per_bank}",
+                flush=True,
+            )
+        except Exception as e_:  # noqa: BLE001
+            print("B52_MEMVIEW failed", e_, flush=True)
         for ly in self.layers:
             ly._seg.capture()
+        if os.environ.get("HY4_B52_FILL", "0") == "2":
+            # fix (hy4opt2): after ALL captures, fill every free DRAM hole below the tail (largest free block) with ballast: the capture temporaries of the CCL ops (freed at the end of the capture, their addresses are
+            # baked into the traces and rewritten by every replay) can then never be handed to a later eager tensor.
+            vv = ttnn.get_memory_view(self.md, ttnn.BufferType.DRAM)
+            big = int(vv.largest_contiguous_bytes_free_per_bank)
+            rows_t = max(32, (big * 8 // (HID * 2) // 32 - 64) * 32)
+            probe = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, rows_t, HID]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.md, ttnn.DRAM_MEMORY_CONFIG
+            )
+            tail = probe.buffer_address()
+            ttnn.deallocate(probe)
+            self._pf_ballast = []
+            for rows, cols in (
+                (2048, 6144),
+                (512, 6144),
+                (128, 6144),
+                (32, 6144),
+                (32, 2048),
+                (32, 512),
+                (32, 128),
+                (32, 32),
+            ):
+                for _ in range(50000):
+                    t = ttnn.allocate_tensor_on_device(
+                        ttnn.Shape([1, 1, rows, cols]),
+                        ttnn.bfloat16,
+                        ttnn.TILE_LAYOUT,
+                        self.md,
+                        ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                    if t.buffer_address() < tail + int(os.environ.get("HY4_B52_FILL_EXT_MB", "64")) * 1048576:
+                        self._pf_ballast.append(t)
+                    else:
+                        ttnn.deallocate(t)
+                        break
+            print(
+                f"B52_FILL2 tail={tail} ext_mb/bank={os.environ.get('HY4_B52_FILL_EXT_MB', '64')} ballast tensors={len(self._pf_ballast)}",
+                flush=True,
+            )
         self._pf_plug = mkp()
         self.pf_plug_same_addr = self._pf_plug.buffer_address() == a0
+        if (
+            os.environ.get("HY4_B52_SENT") == "1"
+        ):  # sentinels allocated after the captures: which sizes does a replay clobber?
+            from models.demos.blackhole.hy4_preview.tt.hy4_common import upload
+
+            self._sent = []
+            for nm, shp, dt in (
+                ("f32_1x32x32", [1, 1, 32, 32], ttnn.float32),
+                ("f32_512x32", [1, 1, 512, 32], ttnn.float32),
+                ("bf16_512x512", [1, 1, 512, 512], ttnn.bfloat16),
+                ("bf16_512x6144", [1, 1, 512, HID], ttnn.bfloat16),
+                ("f32_512x6144", [1, 1, 512, HID], ttnn.float32),
+            ):
+                t = upload(self.md, torch.ones(*shp), dt)
+                self._sent.append((nm, t, dt))
+                print(f"B52_SENT_ALLOC {nm} addr={t.buffer_address()}", flush=True)
+        try:
+            _v = ttnn.get_memory_view(self.md, ttnn.BufferType.DRAM)
+            print(
+                f"B52_MEMVIEW after plug: allocated/bank={_v.total_bytes_allocated_per_bank} free/bank={_v.total_bytes_free_per_bank} largest_free/bank={_v.largest_contiguous_bytes_free_per_bank} plug_bytes/bank~{mb * 1048576 // 8}",
+                flush=True,
+            )
+        except Exception as e_:  # noqa: BLE001
+            print("B52_MEMVIEW failed", e_, flush=True)
         print(
             f"B52_PLUG mb={mb} before={a0} after={self._pf_plug.buffer_address()} same={self.pf_plug_same_addr}",
             flush=True,

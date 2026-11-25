@@ -117,4 +117,36 @@ def tracecmp(ctx, L=None, rounds=16, seed=61):
             ctx.gate(s, f"row{r}:traced_eq_eager_stream", t1[3][r] == e1[3][r], str(d))
 
 
-SCENARIOS = {"needle": needle, "tracecmp": tracecmp}
+def lgonly(ctx, **kw):
+    """prefill of the 4 text-demo chat prompts in the chain path (hybrid cap 12288) and in the pool path (cap 0); logits of the last prompt token dumped by the DEMO_DUMP tap (lg_0 = chain, lg_1 = pool)."""
+    from transformers import AutoTokenizer
+
+    from models.demos.blackhole.hy4_preview.demo.text_demo import PROMPTS
+
+    s = "lgonly"
+    tok = AutoTokenizer.from_pretrained(
+        os.environ.get("HY4_TOKENIZER", "/mnt/tt-data/Hy4-Preview"), trust_remote_code=True
+    )
+    ids = []
+    for p in PROMPTS:
+        x = tok.apply_chat_template(
+            [{"role": "user", "content": p}], add_generation_prompt=True, tokenize=True, reasoning_effort="no_think"
+        )
+        x = x["input_ids"] if hasattr(x, "keys") else x
+        ids.append([int(t) for t in x])
+    hf = os.environ["HY4_PF_HYBRID_FILE"]
+    for mode, cap in (("chain", 12288), ("pool", 0)):
+        open(hf, "w").write(f"{cap}\n")
+        S.release_all(ctx.eng)
+        first, md5, dt, _ = S.prefill(ctx, {r: ids[r] for r in range(4)})
+        print(
+            "DEMO_LGONLY "
+            + json.dumps(dict(mode=mode, first={str(k): int(v) for k, v in first.items()}, md5=md5, sec=round(dt, 2))),
+            flush=True,
+        )
+    open(hf, "w").write("12288\n")
+    S.release_all(ctx.eng)
+    ctx.gate(s, "done", True, "")
+
+
+SCENARIOS = {"needle": needle, "tracecmp": tracecmp, "lgonly": lgonly}
