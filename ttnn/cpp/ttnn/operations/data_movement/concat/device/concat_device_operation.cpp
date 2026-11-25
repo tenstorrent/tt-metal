@@ -5,6 +5,7 @@
 #include "concat_device_operation.hpp"
 #include "ttnn/device_operation.hpp"
 #include "concat_program_factory.hpp"
+#include "ttnn/operations/common/hash_without_rows.hpp"
 
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/operations/data_movement/clone/clone.hpp"
@@ -46,6 +47,11 @@ ConcatDeviceOperation::program_factory_t ConcatDeviceOperation::select_program_f
     if (!uses_zero_copy_sharded_factory(input_tensors, args.output_mem_config)) {
         // The launch infra allocates the output tensor before factory selection, so the
         // allocator's free window already accounts for it.
+        if (!input_is_sharded &&
+            can_use_tiled_row_shift_concat(
+                input_tensors, args.dim, args.groups, args.output_mem_config, args.sub_core_grids)) {
+            return ConcatTiledRowShiftProgramFactory{};
+        }
         if (!input_is_sharded &&
             can_use_tiled_unaligned_concat(
                 input_tensors, args.dim, args.groups, args.output_mem_config, /*output_already_allocated=*/true)) {
@@ -109,6 +115,18 @@ ttsl::hash::hash_t ConcatDeviceOperation::compute_program_hash(
     // factory -- silently pinning the slow fallback, or worse, replaying a native program whose CB
     // addresses were baked in for a free L1 window into a window a live tensor now occupies.
     auto factory = select_program_factory(operation_attributes, tensor_args);
+
+    if (std::holds_alternative<ttnn::prim::ConcatTiledRowShiftProgramFactory>(factory)) {
+        // The program takes every row count at run time, so the inputs' rows stay out of the key.
+        std::vector<ttsl::hash::hash_t> input_hashes;
+        input_hashes.reserve(tensor_args.input_tensors.size());
+        for (const auto& input : tensor_args.input_tensors) {
+            input_hashes.push_back(ttnn::operations::common::hash_spec_without_rows(input));
+        }
+        return tt::tt_metal::operation::hash_operation<ConcatDeviceOperation>(
+            operation_attributes, input_hashes, factory.index());
+    }
+
     return tt::tt_metal::operation::hash_operation<ConcatDeviceOperation>(
         operation_attributes, tensor_args, factory.index());
 }
@@ -160,6 +178,8 @@ void ConcatDeviceOperation::validate_on_program_cache_miss(
         }
     }
     if (warn_about_alignment &&
+        !can_use_tiled_row_shift_concat(
+            input_tensors, args.dim, args.groups, args.output_mem_config, args.sub_core_grids) &&
         !can_use_tiled_unaligned_concat(
             input_tensors, args.dim, args.groups, args.output_mem_config, /*output_already_allocated=*/true)) {
         log_warning(
