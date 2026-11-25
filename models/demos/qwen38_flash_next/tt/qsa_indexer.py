@@ -276,9 +276,10 @@ class Qwen38QSAIndexer:
         ttnn.deallocate(normed)
         return out
 
-    def _block_keys(self, k, start=0, cache_rope=True):
+    def _block_keys(self, k, start=0, cache_rope=True, rope=None):
         """HF lines: mean of each block's token keys, k_layernorm, then RoPE at the block's first position.
-        k [1, 1, T, head_dim] (the tokens from position `start`) -> [1, 1, T / ratio, head_dim]."""
+        k [1, 1, T, head_dim] (the tokens from position `start`) -> [1, 1, T / ratio, head_dim].
+        rope: (cos, sin) at those block positions, the caller's (row-split step inputs; not freed here)."""
         c = self.cfg
         T = k.shape[-2]
         n_blocks = T // c.compress_ratio
@@ -305,6 +306,10 @@ class Qwen38QSAIndexer:
 
         normed = self._norm(pooled, self.k_norm)
         ttnn.deallocate(pooled)
+        if rope is not None:
+            out = apply_partial_rope_prefill(normed, *rope, 1, c.rope_dim)
+            ttnn.deallocate(normed)
+            return out
         cos, sin = self._rope_at(range(start, start + T, c.compress_ratio), cache=cache_rope)
         out = apply_partial_rope_prefill(normed, cos, sin, 1, c.rope_dim)
         ttnn.deallocate(normed)
@@ -678,26 +683,27 @@ class Qwen38QSAIndexer:
         S0, end = step.start, step.plan.end
         assert T == step.chunk, f"indexer split prefill of {T} tokens, step chunk {step.chunk}"
         assert self._block_cache is not None, "row-split prefill needs reset_state (the caches)"
-        if step.is_first:
-            assert S0 == 0
-            self._rope_offset = 0
-            self._pos = 0  # a new prompt (one user per chip keeps no running position of its own)
-        assert S0 == self._pos, f"step start {S0} does not continue the sequence at {self._pos}"
+        if not step.capturing:  # a capture runs after the prompt: the host position is already past it
+            self.split_advance(step)
         dense = end <= c.budget
         assert dense or S0 >= c.budget, f"step [{S0}, {end}) straddles the QSA budget {c.budget}"
 
         q_raw, k = self._project(x)
         k_all = step.mesh_split.gather_rows(k, dim=2)  # [1, 1, rows * C, head_dim], positions S0 .. end - 1
         ttnn.deallocate(k)
-        block_k = self._block_keys(k_all, start=S0, cache_rope=False)
+        block_k = self._block_keys(k_all, start=S0, cache_rope=False, rope=self._split_block_rope(step))
         self._split_write_caches(k_all, block_k, step)
         ttnn.deallocate(k_all)
         ttnn.deallocate(block_k)
-        self._pos = step.n if step.is_last else end
 
         if dense:
             ttnn.deallocate(q_raw)
-            rows = step.cached(("qsa_dense_rows", c.index_width), lambda: self._split_dense_rows(step))
+            rows = step.input(
+                ("qsa_dense_rows", c.index_width),
+                self._split_dense_rows,
+                ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+            )
             return ttnn.clone(rows, memory_config=ttnn.DRAM_MEMORY_CONFIG)  # the caller frees its index rows
         q = self._queries(q_raw, cos, sin)
         ttnn.deallocate(q_raw)
@@ -708,8 +714,13 @@ class Qwen38QSAIndexer:
         if n_blocks < self._block_cache.shape[-2]:  # a full-size slice may alias the cache: keep it
             ttnn.deallocate(block_k)
         width = c.index_width - c.budget
-        tails = step.cached(("qsa_tails", c.compress_ratio, width), lambda: self._split_tail_rows(step, width))
-        # Frees tokens; the step owns the tails (the base method: SlotQSAIndexer's also frees the tails).
+        tails = step.input(
+            ("qsa_tails", c.compress_ratio, width),
+            lambda s: self._split_tail_rows(s, width),
+            ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+        )
+        # Frees tokens, not the tails (a step input; the base method: SlotQSAIndexer's also frees the tails).
         return Qwen38QSAIndexer._sparse_indices(self, tokens, tails)
 
     def split_shape(self, plan):
@@ -728,7 +739,31 @@ class Qwen38QSAIndexer:
         ttnn.fill_cache(self._key_cache, k_all, 0, update_idx=step.start)
         ttnn.fill_cache(self._block_cache, block_k, 0, update_idx=step.start // self.cfg.compress_ratio)
 
+    def split_advance(self, step):
+        """The host side of a row-split step (no device work): a new prompt starts at position 0 (rope_offset 0), and
+        the indexer's running position moves to the step's end (the prompt length after the last step). A trace replay
+        of the step runs only this (split_trace.py)."""
+        if step.is_first:
+            assert step.start == 0
+            self._rope_offset = 0
+            self._pos = 0  # a new prompt (one user per chip keeps no running position of its own)
+        assert step.start == self._pos, f"step start {step.start} does not continue the sequence at {self._pos}"
+        self._pos = step.n if step.is_last else step.plan.end
+
+    def _split_block_rope(self, step):
+        """Block-key RoPE (cos, sin) of the step's blocks (every ratio-th position from step.start, the same on every
+        row): a step input, as the rows' RoPE (the indexer's sequence starts at 0, rope_offset 0)."""
+        c = self.cfg
+        assert self._rope_offset == 0, "row-split prefill starts its sequence at 0"
+
+        def table(s, i):
+            t = c.rope.host(torch.arange(s.start, s.plan.end, c.compress_ratio))[i]
+            return t.reshape(1, 1, t.shape[0], t.shape[-1]).expand(s.rows, 1, t.shape[0], t.shape[-1]).contiguous()
+
+        return tuple(step.input(("qsa_block_rope", i), lambda s, i=i: table(s, i), ttnn.bfloat16) for i in (0, 1))
+
     def _split_dense_rows(self, step):
+        """Host index rows [rows, 1, chunk, index_width] of each row's dense queries (a step input)."""
         c = self.cfg
         host = torch.stack(
             [
@@ -736,9 +771,10 @@ class Qwen38QSAIndexer:
                 for r in range(step.rows)
             ]
         )
-        return step.mesh_split.put_rows(host.to(torch.int32)[:, None], ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+        return host.to(torch.int32)[:, None]
 
     def _split_tail_rows(self, step, width):
+        """Host tail index rows [rows, 1, chunk, width] of each row's sparse queries (a step input)."""
         c = self.cfg
         host = torch.stack(
             [
@@ -746,7 +782,7 @@ class Qwen38QSAIndexer:
                 for r in range(step.rows)
             ]
         )
-        return step.mesh_split.put_rows(host.to(torch.int32)[:, None], ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+        return host.to(torch.int32)[:, None]
 
     def _split_block_tokens(self, q, block_k, step):
         """Block selection of every query of row r's chunk (all sparse). As _sparse_block_tokens, with the query
@@ -765,11 +801,10 @@ class Qwen38QSAIndexer:
             scores = self._block_scores(q_rows, block_k, per_head=True)  # [1, 1, b - a, n_blocks]
             if not whole_q:
                 ttnn.deallocate(q_rows)
-            query = step.cached(
+            query = step.input(
                 ("qsa_query", a, b),
-                lambda: step.mesh_split.put_rows(
-                    positions[:, a:b].float().reshape(step.rows, 1, b - a, 1), ttnn.float32
-                ),
+                lambda s, a=a, b=b: s.positions()[:, a:b].float().reshape(s.rows, 1, b - a, 1),
+                ttnn.float32,
             )
             unseen = ttnn.gt(last_token, query)
             candidates = ttnn.where(unseen, float("-inf"), scores)

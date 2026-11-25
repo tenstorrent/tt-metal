@@ -71,8 +71,10 @@ class PLEUserState:
         return injection
 
     def keep_history(self, next_history):
-        """Make next_history the conv history: copied into the existing buffer when it has the same shape, so the
-        history keeps its device address (a captured decode trace reads and writes it there), else it replaces it."""
+        """Make next_history the conv history: always copied into the history's own buffer, so the history keeps its
+        device address (a captured decode trace reads and writes it there). The buffer is allocated when there is
+        none of next_history's shape yet: the eager step that does so still runs the copy, so a traced step (which
+        finds the buffer and only copies) has its program compiled."""
         import ttnn
 
         old = self.conv_history
@@ -84,13 +86,12 @@ class PLEUserState:
             and old.dtype == next_history.dtype
             and old.layout == next_history.layout
         )
-        if same:
-            ttnn.copy(next_history, old)
-            ttnn.deallocate(next_history)
-            return
-        self.conv_history = next_history
-        if old is not None:
-            ttnn.deallocate(old)
+        if not same:
+            if old is not None:
+                ttnn.deallocate(old)
+            old = self.conv_history = ttnn.zeros_like(next_history)
+        ttnn.copy(next_history, old)
+        ttnn.deallocate(next_history)
 
     def ngram_forward_rows(self, ngram, input_ids, valid):
         """ngram_forward for rows of different lengths: row r's context afterwards is the one after its first
@@ -110,9 +111,13 @@ class PLEUserState:
         self.token_context[torch.as_tensor(rows, dtype=torch.bool)] = int(eos_token_id)
 
     def reset(self, eos_token_id: int, *, release_device: bool = True):
-        """Reset request boundaries. Releasing device history is optional."""
+        """Reset request boundaries. release_device=False keeps the device history (the buffer and this state's
+        handle to it: a captured step writes there, and a replay does not call keep_history); its contents are
+        stale until the next prefill writes them."""
         self.token_context.fill_(int(eos_token_id))
-        if release_device and self.conv_history is not None:
+        if not release_device:
+            return
+        if self.conv_history is not None:
             import ttnn
 
             ttnn.deallocate(self.conv_history)
