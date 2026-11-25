@@ -2251,7 +2251,12 @@ class Model:
                 self.drop_key_exports([b])  # (a new prompt of the user: the keys of the previous one are never read)
                 self.pool.release(b)
                 if pa is not None:
-                    pa.bind_new(b, None if not rids else rids.get(b), tots.get(b, e), nocommit=bool(vis and b in vis))
+                    pa.bind_new(
+                        b,
+                        None if not rids else rids.get(b),
+                        tots.get(b, e),
+                        nocommit=bool(vis and b in vis) and not pa.img_keys(b),
+                    )
                 self.pool.admit(b, e + 1)
             else:
                 self.pool.grow(b, e + 1)

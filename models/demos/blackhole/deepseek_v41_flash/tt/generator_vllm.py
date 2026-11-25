@@ -52,6 +52,8 @@ import torch
 from loguru import logger
 
 from models.demos.blackhole.deepseek_v41_flash.tt import hostopt
+from models.demos.blackhole.deepseek_v41_flash.tt import image_keys as IK
+from models.demos.blackhole.deepseek_v41_flash.tt import lazy_draft as LZ
 from models.demos.blackhole.deepseek_v41_flash.tt import vllm_state as VS
 from models.demos.blackhole.deepseek_v41_flash.tt.prefill_waves import (
     cont_first_on,
@@ -105,6 +107,11 @@ def _apc_on():
         )
         return False
     return True
+
+
+def PC_literal():
+    """``DSV41_APC_LITERAL=1``: the prefix caches bypass only requests that really have images (not any prompt containing the image token id)"""
+    return os.environ.get("DSV41_APC_LITERAL", "0") == "1"
 
 
 def _apc_paged_on():
@@ -850,6 +857,9 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
             generator, "spec", None
         )  # fixed-k SpecRunner / AdaptiveVerify (speculative_config) or None (plain decode)
         self.spec_adapt = None
+        self.lazy_draft = (
+            os.environ.get("DSV41_LAZY_DRAFT", "0") == "1"
+        )  # (needs DSV41_SPLIT_TAIL=1: without a pending split tail every proposal is eager)
         self.spec_k = self.spec.k if self.spec is not None else 0
         self.spec_bucket_calls = {}
         self.spec_buckets = dict(
@@ -1065,6 +1075,8 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
         (DSV41_HOSTOPT_WARM: the pinned round thread and its idle spinner are released for the duration of a prefill call; the next round re-arms them)
         Returns the first generated tokens [N] (int32, greedy on device) when ``sampling_params`` is given, else fp32 logits [N, 1, vocab] for host sampling.
         """
+        hostopt.PF.bump()
+        self._resolve_tail()
         if hostopt.ACTIVE["WARM"]:
             hostopt.warm_stop()
         if kwargs.get("page_tables_per_layer") is not None:
@@ -1089,7 +1101,17 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
                 )
         if max(lens) + 1 > self.max_seq_len:
             raise ValueError(f"prompt of {max(lens)} tokens does not fit max_model_len {self.max_seq_len}")
-        mm = {k: kwargs.get(k) for k in ("pixel_values", "image_grid_thw", "mm_cache_salt")}
+        mm = {
+            k: kwargs.get(k)
+            for k in (
+                "pixel_values",
+                "image_grid_thw",
+                "mm_cache_salt",
+                "mm_placeholder_offsets",
+                "mm_placeholder_lengths",
+                "mm_identifiers",
+            )
+        }
         if self.interleave:
             return self._prefill_interleaved(
                 tokens,
@@ -1331,9 +1353,9 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
                 busy,
                 U,
                 avoid,
-                full_rows=self._full_rows([c for c in chosen if c is not None])
-                if getattr(self, "protect", False)
-                else (),
+                full_rows=(
+                    self._full_rows([c for c in chosen if c is not None]) if getattr(self, "protect", False) else ()
+                ),
             )
             self.row_stats["placed"] += 1
             if not clean:
@@ -1370,6 +1392,16 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
         if not pairs:
             return None, None
         return torch.cat([a for a, _ in pairs]), torch.stack([torch.as_tensor(b).reshape(3) for _, b in pairs])
+
+    @staticmethod
+    def _mm_spans(mm, i):
+        """[(offset, length, identifier)] of the image placeholders of prefill row ``i`` (plugin kwargs ``mm_placeholder_offsets`` / ``_lengths`` / ``mm_identifiers``); [] for a text request."""
+        off, ln = (mm or {}).get("mm_placeholder_offsets"), (mm or {}).get("mm_placeholder_lengths")
+        ids = (mm or {}).get("mm_identifiers")
+        if not off or i >= len(off) or not off[i] or ln is None or i >= len(ln) or not ln[i]:
+            return []
+        idr = ids[i] if ids and i < len(ids) and ids[i] else [None] * len(off[i])
+        return [(int(o), int(l), x) for o, l, x in zip(off[i], ln[i], idr) if o is not None and l is not None]
 
     @staticmethod
     def _mm_salt(mm, i):
@@ -1593,6 +1625,21 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
                     )
                 else:
                     items[i], ends[i] = (p, t, st, a_), a_
+        mm_sp = (
+            {}
+        )  # user -> the plugin's image placeholder spans [(offset, length, identifier)] of ALL images of the request (also the ones whose pixels vLLM stripped: inside its prefix hit)
+        if PC_literal():
+            for i, (p, _, st, e) in enumerate(items):
+                mm_sp[p] = self._mm_spans(mm, i)
+                if getattr(self.m, "apc", None) is not None:
+                    self.m.apc.set_mm(p, mm_sp[p])  # ([] = a text-only request, see PrefixCache.set_mm)
+                if self.paged is not None:
+                    self.m.apc_paged.set_info(
+                        p,
+                        mm_sp[p],
+                        self._mm_salt(mm, i),
+                        request_ids[i] if request_ids is not None and i < len(request_ids) else None,
+                    )
         if self.vbook is not None:
             for i, (p, t, st, e) in enumerate(items):
                 if i in skipped:
@@ -1600,7 +1647,10 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
                 pv_, gr_ = self._mm_row(mm, i)
                 if pv_ is None:
                     continue
-                cut = self.vbook.cut_end(toks[i], e, gr_, align=self._interleave_chunk())
+                if mm_sp.get(p):  # spans from vLLM: no token search (a literal in the text is not an image)
+                    cut = IK.cut_end_spans(mm_sp[p], e, align=self._interleave_chunk())
+                else:
+                    cut = self.vbook.cut_end(toks[i], e, gr_, align=self._interleave_chunk())
                 if cut < e:
                     logger.warning(
                         f"DSV4.1 prefill (interleave): piece [{st}, {e}) of user {p} ends inside an image span: {'nothing to compute before the image' if cut <= st else f'shortened to [{st}, {cut})'}; {'the next piece resumes at the carried end (piece lag)' if self.piece_lag else 'the request recomputes from 0 at its next piece'}"
@@ -1647,13 +1697,22 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
         rows_mm = [self._mm_row(mm, i) for i in range(N)]
         if any(pv is not None for pv, _ in rows_mm) and self.vbook is None:
             raise ValueError("a request carries images but the server was started without image input (DSV41_VISION=1)")
+        if self.vbook is not None and PC_literal():
+            for (
+                i
+            ) in (
+                hit_rows
+            ):  # (a prefix hit starts the request at start > 0: the vision state of the user's previous request must not survive)
+                if i < len(items) and items[i][2] > 0 and phys[i] not in self.inprog.users:
+                    self.vbook.drop(phys[i])
         if self.vbook is not None:
             seqs = self.vbook.update_many(
                 [
                     (p, toks[i], e, rows_mm[i][0], rows_mm[i][1], st, self._mm_salt(mm, i))
                     for i, (p, _, st, e) in enumerate(items)
                     if i not in skipped
-                ]
+                ],
+                mm_spans=mm_sp or None,
             )  # the images of the whole call are encoded together (up to 4 at a time over the mesh rows)
             vis = {p: seq for p, seq in seqs.items() if seq is not None}
             if vis:
@@ -1795,6 +1854,7 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
             fl(why=why)
 
     def decode_forward(self, tokens, start_pos, *args, **kwargs):
+        self._resolve_tail()
         self._flush_keys(
             "decode"
         )  # the key hand-off of the prompts that finished (recorded by Model.prefill_interleaved, lazily) runs before the first step that reads the decode key slab
@@ -2008,6 +2068,8 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
 
     def release_request(self, slot):
         """The plugin finished / preempted the request of logical ``slot``: free its pages (the model user is reused by the next prefill into that slot)."""
+        hostopt.PF.bump()  # (DSV41_HOSTOPT_PREFETCH: a prefetched feed of the old live set is stale)
+        self._resolve_tail()
         p = self.slots.release(int(slot))
         if p is not None:
             apc = getattr(self.m, "apc", None)
@@ -2135,6 +2197,8 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
         position of the fed token, the token fed now)] of every row of the step: the prompt / history of each (``TokenBook``) is replayed through the captured verify trace (last 128 tokens,
         forced accepts: idempotent for the users that already decode, which keeps their state; idle rows replay one dummy token), and the proposals of the replay are kept (a few seconds).
         """
+        hostopt.PF.bump()
+        self._resolve_tail()
         if need and self._spec_seed_taps(need, draft):
             return
         if self.vbook is not None and self._replay_hits_images(items):
@@ -2205,6 +2269,7 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
     ):
         from vllm_tt_plugin.spec_decode import VerifyOutput
 
+        self._resolve_tail()  # (DSV41_SPLIT_TAIL: drafts of the previous lazy round, normally collected by propose_draft_tokens already)
         t_enter = time.perf_counter()
         if spec_mode != "argmax_ids":
             raise ValueError(f"DSV4.1 verifies in argmax_ids mode only, got {spec_mode!r}")
@@ -2216,6 +2281,17 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
             raise ValueError(f"verify block width {n} != 1 + K ({1 + K})")
         nv_l = num_valid_drafts.reshape(-1).tolist()
         sp_l = start_pos.reshape(W, -1)[:, 0].tolist()
+        lz_users, self._lazy_users = getattr(self, "_lazy_users", set()), set()
+        lazy_kk, self._lazy_kk = getattr(self, "_lazy_kk", None), None
+        if lz_users:
+            if lazy_kk is None:
+                lazy_kk = self.spec.k
+            # (the scheduler counted K placeholder drafts for these users; the round verifies the k chosen at entry)
+            nv_l = [
+                LZ.effective_nv([x], lazy_kk)[0] if self.slots.phys[i] in lz_users else x for i, x in enumerate(nv_l)
+            ]
+        else:
+            lazy_kk = None
         base_runner = self.spec
         kv = K  # drafts verified by this round
         if self.spec_adapt is not None:
@@ -2285,6 +2361,8 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
             X[rr] = tokens[ii].long().clamp(min=0)
             base[rr] = torch.tensor([x[2] for x in rows])
             force[rr] = torch.tensor([-1.0 if x[4] > 0 else 0.0 for x in rows])
+        if lazy_kk is not None:
+            LZ.fill_block(X, [x[:4] for x in rows if x[1] in lz_users], self.spec_drafts, nv_l, n)
         trimmed = [
             (x[1], x[4]) for x in rows if 0 < x[4] < kv
         ]  # (user, valid drafts): a row whose offer the scheduler cut (context room): natural accept, X beyond nv is the plugin's filler
@@ -2347,12 +2425,25 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
                 runner.accept_cap = None
         runner.grammar_packed = gpk  # None = the unmasked rounds; else the masked trace S (DSV41_STRUCTURED_SPEC=1)
         try:
-            a, mm, d = runner._round(X, base, force)
+            a, mm, d = runner._round(X, base, force, lazy_tail=runner.split_tail)
         finally:
             runner.sample_cfg = None
             runner.grammar_packed = None
         t1 = time.perf_counter()
-        if self.spec_adapt is not None:
+        lazy = (
+            d is None
+        )  # (split tail: a / mm are in, the drafter of trace B2 still runs: its drafts / confidences are collected by ``_resolve_tail``)
+        if lazy:
+            self._tail_pending = dict(
+                runner=runner,
+                kv=kv,
+                t0=t0,
+                t1=t1,
+                bucket=None if runner is base_runner else Ub,
+                pp=None if not rows else torch.tensor([x[1] for x in rows]),
+                rr=None if not rows else torch.tensor([x[3] for x in rows]),
+            )
+        elif self.spec_adapt is not None:
             self.spec.note_round(kv, 1e3 * (t1 - t0), bucket=None if runner is base_runner else Ub)
         self.timing["decode"] = t1 - t0
         self._calls["decode"] += 1
@@ -2373,9 +2464,10 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
                     self.book.tok[pp[sel], pos_t[sel] + j] = X[rr[sel], j].to(torch.int32)
             self.book.n[pp] = pos_t + m_t + 1
             self._apc_dec_poll(pp.tolist())
-            self.spec_drafts[pp] = d[rr, :K].to(torch.int32)
+            if not lazy:
+                self.spec_drafts[pp] = d[rr, :K].to(torch.int32)
             if self.spec_adapt is not None:
-                if runner.conf is not None:
+                if not lazy and runner.conf is not None:
                     self.spec_conf[pp] = runner.conf[rr].float()
                 for (
                     p_,
@@ -2412,6 +2504,16 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
                 f"DSV4.1 spec stats over {st['n']} rounds: round {1e3 * st['t'] / st['n']:.1f} ms, between rounds {1e3 * st['g'] / st['n']:.1f} ms (adapter: verify pre {1e3 * st['pre'] / st['n']:.2f} + post {1e3 * st['post'] / st['n']:.2f}, propose {1e3 * st['prop'] / st['n']:.2f} ms per round; plugin: verify-return -> propose {1e3 * st['rp'] / st['n']:.2f}, propose-end -> next verify {1e3 * st['pv'] / st['n']:.2f} ms per round), "
                 f"{ss['accepted'] / max(ss['rows'], 1):.2f} accepted drafts per row-round, {ss.get('acc_verified', 0) / max(ss.get('rows_verified', 0), 1):.3f} per VERIFIED row-round ({ss.get('rows_verified', 0)} of {ss['rows']} row-rounds; the others are the forced single-token first round of a request) (k={K if self.spec_adapt is None else 'adaptive k rounds ' + str(dict(sorted(self.spec.k_hist.items(), key=lambda kv_: str(kv_[0])))) + ' chosen ' + str(dict(sorted(self.choose_hist.items(), key=lambda kv_: str(kv_[0]))))}; cumulative since start; rounds per bucket {dict(self.spec_bucket_calls)}; sampled rows {ss.get('sampled_rows', 0)}, masked (grammar) rounds {ss.get('masked_rounds', 0)})"
             )
+            if ss.get("tail_resolved"):
+                logger.info(
+                    f"DSV4.1 split tail (cumulative): {ss['tail_resolved']} lazy rounds, host waited for the drafter {ss.get('tail_waited_ms', 0.0) / ss['tail_resolved']:.2f} ms per round (drafter estimate {getattr(self, '_drafter_ms', None)} ms)"
+                )
+            if hostopt.on("PREFETCH"):
+                pfs = hostopt.PF.st
+                logger.info(
+                    f"DSV4.1 feed prefetch (cumulative): submitted {pfs['submit']}, hit {pfs['hit']}, miss {pfs['miss']}, stale {pfs['stale']}, skipped {pfs['skipped']}, errors {pfs['err']}; "
+                    f"helper {pfs['job_ms'] / max(pfs['submit'], 1):.2f} ms per job, round thread waited {pfs['wait_ms'] / max(pfs['submit'], 1):.3f} ms per job"
+                )
             st.update(n=0, t=0.0, g=0.0, pre=0.0, post=0.0, prop=0.0, rp=0.0, pv=0.0)
             if ss.get("masked_rounds"):
                 ms = [getattr(r.dec, "mask_stats", None) for r in self._spec_runners() + self._bucket_runners()]
@@ -2432,7 +2534,60 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
         self.spec_bucket_calls[Ub] = self.spec_bucket_calls.get(Ub, 0) + 1
         st["ret"] = time.perf_counter()
         st["post"] += st["ret"] - t1
-        return VerifyOutput(spec_mode="argmax_ids", argmax_ids=out.reshape(W, n))
+        ids_out = out.reshape(W, n)
+        if lazy_kk is not None:
+            LZ.attach_verified(ids_out, LZ.verified_block(X, rows, W, n))
+            self.spec_stats["lazy_rounds"] = self.spec_stats.get("lazy_rounds", 0) + 1
+        return VerifyOutput(spec_mode="argmax_ids", argmax_ids=ids_out)
+
+    def _resolve_tail(self):
+        """DSV41_SPLIT_TAIL=1: collect the drafts / confidences of the last verify round (trace B2, the drafter, ran while the host did its post-processing) and book the round time. Called at the top of
+        every entry that reads or rewrites the drafter bookkeeping or enqueues device work of its own (propose, verify, seeding, prefill, release, plain decode).
+        """
+        pend = getattr(self, "_tail_pending", None)
+        if pend is None:
+            return
+        self._tail_pending = None
+        r = pend["runner"]
+        tr0 = time.perf_counter()
+        d = r.finish_tail()
+        tr1 = time.perf_counter()
+        waited = (
+            tr1 - tr0 > 3e-4
+        )  # (the host had to wait: the device finished at ~tr1, so tr1 - t1 is the drafter's duration)
+        if pend["pp"] is not None:
+            pp, rr = pend["pp"], pend["rr"]
+            self.spec_drafts[pp] = d[rr, : self.spec.k].to(torch.int32)
+            if self.spec_adapt is not None and r.conf is not None:
+                self.spec_conf[pp] = r.conf[rr].float()
+        if self.spec_adapt is not None:
+            # the adaptive-k table holds FULL round times (verify + accept + draft, like the single trace): the drafter's share is measured when the host waited for it, else the last measured value
+            dm = getattr(self, "_drafter_ms", None)
+            if waited:
+                x = 1e3 * (tr1 - pend["t1"])
+                dm = x if dm is None else 0.8 * dm + 0.2 * x
+                self._drafter_ms = dm
+            ms = 1e3 * (pend["t1"] - pend["t0"]) + (dm if dm is not None else 0.0)
+            self.spec.note_round(pend["kv"], ms, bucket=pend["bucket"])
+        lo = getattr(self, "_lazy_offer", None)
+        if lo is not None:
+            # the k of the round that verifies these drafts, chosen now that their confidences are in (propose_draft_tokens did not know them)
+            self._lazy_offer = None
+            op = torch.tensor(lo)
+            K = self.spec.k
+            kk = K
+            if self.spec_adapt is not None:
+                kk = self.spec.choose(
+                    self.spec_conf[op],
+                    torch.ones(len(lo), dtype=torch.bool),
+                    max_pos=int(self.book.n[op].max()) + K + 1,
+                    bucket=self._load_bucket(),
+                )
+                self.choose_hist[kk] = self.choose_hist.get(kk, 0) + 1
+            self._lazy_kk = kk
+        self.spec_stats["tail_resolved"] = self.spec_stats.get("tail_resolved", 0) + 1
+        if waited:
+            self.spec_stats["tail_waited_ms"] = self.spec_stats.get("tail_waited_ms", 0.0) + 1e3 * (tr1 - tr0)
 
     def _spec_addrs(self, r):
         """DEBUG: {name: (device-0 buffer address, shape)} of every device tensor the verify views / decoder of runner ``r`` and the model's own attention objects / pool / indexers hold."""
@@ -2626,19 +2781,59 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
             items.append((p, n, first))
         return items
 
+    def _prefetch_next_feed(self, offer, ids, kk, lastd):
+        """DSV41_HOSTOPT_PREFETCH=1: the block the plugin will build for the next verify is [committed token, offered drafts] of every offered row at position ``book.n`` (everything else idle). Hand it
+        to the helper thread, which computes the host half of that round's feed while the engine schedules; ``SpecRunner._feed`` takes it only if the real block is identical (else computes as before).
+        """
+        try:
+            if not (hostopt.on("ENGRAM") and hostopt.on("PACK")) or self.spec is None:
+                return
+            if self.spec_buckets or (self.spec_bucket_sets and self._load_bucket() is not None):
+                hostopt.PF.st["skipped"] += 1  # (a load-trace bucket runner serves the round: not predicted)
+                return
+            if self.spec_adapt is not None:
+                kv, runner = self.spec.runner_for(kk)
+            else:
+                kv, runner = self.spec.k, self.spec
+            if (
+                getattr(runner.dec, "dev_rows", None) is not None
+                or runner.phys is not None
+                or runner.m.host_rows is None
+            ):
+                return
+            n, B = kv + 1, runner.B
+            if n != runner.n or ids.shape[1] < kv:
+                return
+            X = torch.zeros(B, n, dtype=torch.long)
+            base = torch.zeros(B, dtype=torch.long)
+            last, nn = lastd, self.book.n
+            for i, p in offer:
+                X[p, 0] = int(last[i])
+                X[p, 1:] = ids[i, :kv].long()
+                base[p] = int(nn[p])
+            hostopt.PF.submit(runner, X, base)
+        except Exception as e:  # noqa: BLE001  (an optimisation hint must never fail the step)
+            hostopt.PF.st["err"] += 1
+            logger.warning(f"DSV4.1 prefetch hint failed: {e!r}")
+
     def propose_draft_tokens(self, num_drafts, committed_tokens, committed_positions, accepted_counts, hidden=None):
         """Hand out the drafts of the last round / seeding. A row is offered drafts only if it is inside the speculative range (ISL <= DSV41_VLLM_SPEC_ISL_MAX) and the token its drafts continue is the
         token the plugin committed. A row whose drafter state is not current (its prefill just finished, a draftless ordinary decode step, a mismatch) is SEEDED here (from its prefill's taps, else a replay of its last 128 tokens through
         the captured verify trace), so its first decode step is a real verify, not a forced single-token round."""
         from vllm_tt_plugin.spec_decode import DraftOutput
 
-        self._flush_keys("draft seeding")  # (a replay seeding reads the decode key slab)
+        # DSV41_LAZY_DRAFT=1: while the drafter of the last verify (trace B2) still runs, the offer is decided from what the host already has (committed token == the drafter's seed token) and answered with
+        # placeholder drafts; the real drafts are read back at the next verify (or at any other entry that needs them). A proposal that needs seeding replays through the device: not lazy.
+        lazy_ok = bool(self.lazy_draft and getattr(self, "_tail_pending", None) is not None)
+        if not lazy_ok:
+            self._resolve_tail()
+            self._flush_keys("draft seeding")  # (a replay seeding reads the decode key slab)
         t_prop = time.perf_counter()
         K = self.spec.k
         W = int(committed_tokens.shape[0])
         ids = torch.zeros(W, int(num_drafts), dtype=torch.int32)
         nv = torch.zeros(W, dtype=torch.int32)
-        offer, need = [], {}
+        offer, need, lastd = [], {}, {}
         cpos, ctok, cnt = committed_positions[:, 0].tolist(), committed_tokens.tolist(), accepted_counts.tolist()
         ok_l, has_l, last_l, n_l = (
             self.spec_ok.tolist(),
@@ -2653,6 +2848,7 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
             if p not in self.slots.live:
                 continue
             last = int(ctok[i][int(cnt[i]) - 1])
+            lastd[i] = last
             if last < 0:
                 continue
             if not ok_l[p]:
@@ -2668,6 +2864,23 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
             if int(n_l[p]) > 0:
                 need[p] = last
                 offer.append((i, p))
+        if need and lazy_ok:
+            lazy_ok = False
+            self._resolve_tail()
+            self._flush_keys("draft seeding")
+        if lazy_ok and offer:
+            ids, nv = LZ.placeholder_offer(W, num_drafts, offer, K)
+            self._lazy_users = getattr(self, "_lazy_users", set()) | {x[1] for x in offer}
+            self._lazy_offer = sorted(self._lazy_users)
+            self.spec_stats["lazy_proposals"] = self.spec_stats.get("lazy_proposals", 0) + 1
+            st = self._sstat_dict()
+            if st["ret"] is not None and t_prop - st["ret"] < 2.0:
+                st["rp"] += t_prop - st["ret"]
+            st["p1"] = time.perf_counter()
+            st["prop"] += st["p1"] - t_prop
+            return DraftOutput(draft_token_ids=ids, num_valid=nv)
+        if lazy_ok:  # (nothing offered: nothing to be lazy about; the drafts of this round are still collected)
+            self._resolve_tail()
         if need:
             self._spec_seed_active(self._seed_items(need), need)
             offer = [
@@ -2688,6 +2901,8 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
                 )
                 self.choose_hist[kk] = self.choose_hist.get(kk, 0) + 1
             nv[oi] = min(kk, int(num_drafts))
+        if offer and hostopt.on("PREFETCH"):
+            self._prefetch_next_feed(offer, ids, kk, lastd)
         st = self._sstat_dict()
         if st["ret"] is not None and t_prop - st["ret"] < 2.0:
             st["rp"] += t_prop - st["ret"]

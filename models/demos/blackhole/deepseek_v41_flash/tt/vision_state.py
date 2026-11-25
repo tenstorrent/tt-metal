@@ -3,7 +3,8 @@
 
 """Host state of the images of one request (DeepSeek-V4.1-Flash image input): which prompt positions are inside an image span and the embedding rows of those
 positions (the vision encoder's output, ``tt/vision.py``). The prefill takes windows of it (``window``); it is kept for the lifetime of the request because a
-re-prefill (a live user is prefilled again next to a new request) rebuilds the prompt from the token ids, which carry only the image placeholder id."""
+re-prefill (a live user is prefilled again next to a new request) rebuilds the prompt from the token ids, which carry only the image placeholder id.
+"""
 
 import torch
 
@@ -132,9 +133,11 @@ class VisionBook:
         """-> the user's ``VisionSeq`` for positions < end (None: no image in the prompt so far)."""
         return self.update_many([(p, tokens, end, pixel_values, grids, start)])[p]
 
-    def update_many(self, requests):
+    def update_many(self, requests, mm_spans=None):
         """requests [(user, prompt tokens, end, pixel_values, grids, start[, cache_salt])] -> {user: ``VisionSeq`` for positions < end or None}. ``cache_salt`` (optional) is folded into the
-        content hash of the request's images (``VisionSeq.keys``: prefix cache keys)."""
+        content hash of the request's images (``VisionSeq.keys``: prefix cache keys). ``mm_spans`` (optional, user -> [(offset, length, identifier)] of ALL images of the request, vLLM's placeholder
+        ranges): the spans are placed there instead of searching the tokens for the image token id (a literal in the text is not an image), and the images whose pixels vLLM stripped (inside its prefix
+        hit: the leading spans) get no rows; they only mark ``types``."""
         from models.demos.blackhole.deepseek_v41_flash.tt import vision_prompt as VP
 
         a = self.vision.a
@@ -150,7 +153,22 @@ class VisionBook:
             vit = [(int(g[1]), int(g[2])) for g in grids]
             llm = [(-(-h // a.ratio), -(-w // a.ratio)) for h, w in vit]
             span_lens = [h * (w + 1) + 2 for h, w in llm]
-            starts = locate_spans(torch.as_tensor(tokens).reshape(-1)[:end], span_lens, self.image_token_id)
+            spans_ = None if mm_spans is None else mm_spans.get(p)
+            k = len(spans_) - len(span_lens) if spans_ else -1
+            if spans_ and k >= 0 and all(int(spans_[k + j][1]) == span_lens[j] for j in range(len(span_lens))):
+                # (stripped items are the leading ones: they lie inside the prefix hit)
+                starts = [int(o) for o, n, *_ in spans_[k:] if int(o) + int(n) <= end]
+            else:
+                if (
+                    spans_
+                ):  # (vLLM's placeholder lengths do not match the image grids: never trust half a mapping, search the tokens as before)
+                    import logging
+
+                    logging.getLogger(__name__).warning(
+                        f"image spans from vLLM {[(o, n) for o, n, *_ in spans_]} do not match the image grids {span_lens}: locating the spans by token search"
+                    )
+                    spans_ = None
+                starts = locate_spans(torch.as_tensor(tokens).reshape(-1)[:end], span_lens, self.image_token_id)
             offs = [0]
             for h, w in vit:
                 offs.append(offs[-1] + h * w)
@@ -171,7 +189,13 @@ class VisionBook:
                 else:
                     todo[j] = key
                     jobs.setdefault(key, (patches, h, w, VP._ip.image_token_types(*llm[j])))
-            plans[p] = (end, starts, llm, todo)
+            plans[p] = (
+                end,
+                starts,
+                llm,
+                todo,
+                [] if not spans_ else [(int(o), int(n)) for o, n, *_ in spans_[:k] if int(o) + int(n) <= end],
+            )
         if jobs:
             keys = list(jobs)
             spans = self.vision.image_rows_many([jobs[k] for k in keys])
@@ -181,7 +205,7 @@ class VisionBook:
                     self._cache[k] = rows_
                 while len(self._cache) > self.cache_max:
                     self._cache.popitem(last=False)
-            for p, (end, starts, llm, todo) in plans.items():
+            for p, (end, starts, llm, todo, _pre) in plans.items():
                 for j, key in todo.items():
                     self._rows[p][j] = done[key]
         out = {}
@@ -189,8 +213,10 @@ class VisionBook:
             if p not in plans or not plans[p][1]:
                 out[p] = self.seqs.get(p)
                 continue
-            end, starts, llm, _ = plans[p]
+            end, starts, llm, _, pre = plans[p]
             types = torch.full((end,), TEXT, dtype=torch.int64)
+            for o, n in pre:
+                types[o : o + n] = 0  # (images inside the prefix hit: no rows, they are only masked)
             spans = []
             for j, s in enumerate(starts):
                 t = VP._ip.image_token_types(*llm[j])

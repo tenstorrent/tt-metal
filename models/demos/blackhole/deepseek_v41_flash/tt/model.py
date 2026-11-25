@@ -15,6 +15,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.deepseek_v41_flash.tt.attention import DSV41Attention, DSV41CompressedAttention
+from models.demos.blackhole.deepseek_v41_flash.tt.ccl_full_grid import make_ccl
 from models.demos.blackhole.deepseek_v41_flash.tt.ccl_lean import make_lean, make_lean_sems
 from models.demos.blackhole.deepseek_v41_flash.tt.layer import DSV41Layer
 from models.demos.blackhole.deepseek_v41_flash.tt.loader import load_layer
@@ -25,7 +26,6 @@ from models.demos.blackhole.deepseek_v41_flash.tt.paged_attention import (
     paged_enabled,
 )
 from models.demos.gpt_oss.config import mesh_4x8
-from models.demos.gpt_oss.tt.ccl import CCLManager
 
 
 class DSV41DecodeChain:
@@ -37,7 +37,9 @@ class DSV41DecodeChain:
         self.max_comp = max_comp
         self.log = log
         self.mesh_config = make_lean(mesh_4x8())
-        self.ccl = CCLManager(mesh_device, num_links=2, topology=ttnn.Topology.Ring)
+        self.ccl = make_ccl(
+            mesh_device, 2, ttnn.Topology.Ring
+        )  # DSV41_CCL_FULL_GRID=1: semaphores on the whole compute grid (NAN49 fix), default off
         make_lean_sems(
             self.ccl
         )  # the one-worker CCL semaphores are created here, next to the CCLManager's own (before any layer / moe warmup touches L1)

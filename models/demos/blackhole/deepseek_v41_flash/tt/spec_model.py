@@ -285,6 +285,16 @@ class SpecRunner:
         )
         self.sampled, self.tid_a, self.tid_s, self.tid_b = self.samp is not None, None, None, None
         self.sample_stats = {"rows": 0}
+        # DSV41_SPLIT_TAIL=1 (default off): trace B is captured as B1 (accept / commit / drafter main write -> pack1 = [a | m]) + B2 (the draft -> pack2): the host reads pack1 behind B1 (event wait) while the
+        # drafter runs, and the draft tokens are collected by ``finish_tail`` when the plugin asks for them (propose_draft_tokens). Needs the in-trace sampler path, a drafter and HOSTOPT_READBACK.
+        self.split_tail = (
+            self.sampled
+            and bool(self.draft)
+            and os.environ.get("DSV41_SPLIT_TAIL", "0") == "1"
+            and hostopt.on("READBACK")
+            and hasattr(self.dec, "forward_tail1")
+        )
+        self._tail = None
         if self.sampled:
             self.dec.alloc_sampled()
         self.mask_on = self.sampled and getattr(self.dec, "mask_buf", None) is not None
@@ -303,9 +313,7 @@ class SpecRunner:
 
             dv = self.dec.dev_rows
             if getattr(self, "_dev_st", None) is None:
-                self._dev_st = dict(
-                    cache=m.host_rows.engram.hash.cache.numpy(), tmap=dv.tabs.tmap, dead=dv.tabs.dead
-                )
+                self._dev_st = dict(cache=m.host_rows.engram.hash.cache.numpy(), tmap=dv.tabs.tmap, dead=dv.tabs.dead)
             if dv.check:
                 self._dev_check(dv, X, base)
             pos = (base.reshape(B, 1) + torch.arange(n).reshape(1, n)).reshape(-1)
@@ -316,6 +324,16 @@ class SpecRunner:
                 dv.CW,
             )
             self.dec.upload_packed_inputs(prepared)
+            return
+        pf = hostopt.PF.take(self, X, base) if hostopt.on("PREFETCH") else None
+        if pf is not None:
+            # DSV41_HOSTOPT_PREFETCH=1 hit: the hash look-ups / table gather / dequant of this exact block were computed by the helper thread during the engine's scheduling; here only the cache writes,
+            # the ctrl columns and the upload remain (same bits as the branch below)
+            comp, cat = pf
+            self._fast_hash().commit(comp, base, rows=self.phys)
+            fr = self._fast_rows()
+            pos = (base.reshape(B, 1) + torch.arange(n).reshape(1, n)).reshape(-1)
+            self.dec.upload_packed_inputs(self.dec.prepare_packed_cat(X.reshape(-1), cat, fr.order, pos))
             return
         if (
             m.host_rows is not None
@@ -358,11 +376,21 @@ class SpecRunner:
             ids_h, cat_h, base_p, X_p = prev
             T, ttot = dv.T, dv.TTOT
             try:
-                ids_d = ttnn.to_torch(ttnn.get_device_tensors(dv.ids)[0]).reshape(ttot, 64)[:, : dv.NL * K].reshape(ttot, dv.NL, K).numpy()
+                ids_d = (
+                    ttnn.to_torch(ttnn.get_device_tensors(dv.ids)[0])
+                    .reshape(ttot, 64)[:, : dv.NL * K]
+                    .reshape(ttot, dv.NL, K)
+                    .numpy()
+                )
                 bad_t = np.nonzero((ids_d != ids_h.reshape(ttot, dv.NL, K)).any(axis=(1, 2)))[0]
                 rows_bad = []
                 for r in range(dv.mrows):
-                    got = ttnn.to_torch(ttnn.get_device_tensors(dv.dbg_rows)[r * dv.mcols]).reshape(T, -1).view(torch.int16).clone()
+                    got = (
+                        ttnn.to_torch(ttnn.get_device_tensors(dv.dbg_rows)[r * dv.mcols])
+                        .reshape(T, -1)
+                        .view(torch.int16)
+                        .clone()
+                    )
                     want = cat_h[r * T : (r + 1) * T].reshape(T, -1).view(torch.int16).clone()
                     got[got == -32768], want[want == -32768] = 0, 0
                     rows_bad += [r * T + t for t in torch.nonzero((got != want).any(1)).flatten().tolist()]
@@ -456,7 +484,25 @@ class SpecRunner:
             full[self.phys] = base.long()
             self.m.pool.ensure(full + self.n, lookahead=self.n + 16)
 
-    def _round(self, X, base, force=None):
+    def finish_tail(self):
+        """Collect the drafts of the split tail (trace B2) of the last lazy round: -> drafts [B, BLOCK] (and sets ``self.conf``). Waits only for B2's read-backs."""
+        hs2, ev2 = self._tail
+        self._tail = None
+        ttnn.event_synchronize(ev2)
+        U, rows = self.U, self.rows
+        v = torch.cat([h.to_torch().reshape(1, -1) for h in hs2]).long()
+        d = v[:, : BLOCK * U].reshape(rows, BLOCK, U).permute(0, 2, 1).reshape(self.B, BLOCK)
+        rest = v[:, BLOCK * U :]
+        self.conf = (
+            rest.reshape(rows, BLOCK, U).permute(0, 2, 1).reshape(self.B, BLOCK).float() / 65535.0
+            if rest.shape[1] == BLOCK * U
+            else None
+        )
+        return d
+
+    def _round(self, X, base, force=None, lazy_tail=False):
+        if self._tail is not None:  # (a lazy round whose drafts nobody collected: drop them, the queue is in order)
+            self.finish_tail()
         hostopt.round_hook(self)
         if hostopt.ACTIVE["WARM"]:
             hostopt.warm_start()  # (first call: pins the calling thread, starts the idle-priority spinner; the server's round thread gets it too)
@@ -483,6 +529,22 @@ class SpecRunner:
             self._set_sample_params()
             ttnn.execute_trace(self.md, self.tid_a, cq_id=0, blocking=False)
             (self.tid_sm if gp is not None else self.tid_s).replay()
+            if self.split_tail:
+                ttnn.execute_trace(self.md, self.tid_b1, cq_id=0, blocking=False)
+                hs1 = self._rb_issue(self.pack_b1)  # (reads of [a | m] queued right behind B1)
+                ev1 = ttnn.record_event(self.md, 0)
+                ttnn.execute_trace(self.md, self.tid_b2, cq_id=0, blocking=False)
+                hs2 = self._rb_issue(self.pack_b2)
+                ev2 = ttnn.record_event(self.md, 0)
+                ttnn.event_synchronize(ev1)  # (GIL-free wait for B1 and its reads only; B2 keeps running)
+                self.sample_stats["rows"] += 1
+                T_loc, U = self.U * self.n, self.U
+                v = torch.cat([h.to_torch().reshape(1, -1) for h in hs1]).long()
+                a, mm = v[:, :T_loc].reshape(self.B, self.n), v[:, T_loc : T_loc + U].reshape(self.B)
+                self._tail = (hs2, ev2)
+                if lazy_tail:
+                    return a, mm, None
+                return a, mm, self.finish_tail()
             ttnn.execute_trace(self.md, self.tid_b, cq_id=0, blocking=False)
             if hostopt.on("READBACK"):
                 hs = self._rb_issue(self.pack_b)
@@ -591,6 +653,9 @@ class SpecRunner:
                         dec.forward_sampler(False, masked=True)
                         dec.forward_sampler(True, masked=True)
                 dec.forward_tail()
+                if self.split_tail:
+                    dec.forward_tail1()
+                    dec.forward_tail2()
                 ttnn.synchronize_device(self.md)
                 dec.restore_states(self.snaps)
         self.set_bucket(None)
@@ -612,6 +677,12 @@ class SpecRunner:
         """bind the traces of the smallest position bucket that covers the block rows (base + n) of every user."""
         P = self.bucket_for(int(base.max()) + self.n + 1)
         t = self.tr[P]
+        self.tid_b1, self.tid_b2, self.pack_b1, self.pack_b2 = (
+            t.get("tid_b1"),
+            t.get("tid_b2"),
+            t.get("pack_b1"),
+            t.get("pack_b2"),
+        )
         self.tid, self.tid_a, self.tid_s, self.tid_sm, self.tid_b, self.pack_mono, self.pack_b = (
             t["tid"],
             t["tid_a"],
@@ -641,6 +712,9 @@ class SpecRunner:
                 if self.sampled:
                     dec.forward_verify()
                     dec.forward_tail()
+                    if self.split_tail:
+                        dec.forward_tail1()
+                        dec.forward_tail2()
                     ttnn.synchronize_device(self.md)
                     dec.restore_states(self.snaps)
             t["tid"] = ttnn.begin_trace_capture(self.md, cq_id=0)
@@ -661,10 +735,20 @@ class SpecRunner:
                 if self.mask_on:  # the same sampler behind the grammar bias (replayed by a round that carries a mask)
                     t["tid_sm"] = SamplerTraces(self.samp)
                     t["tid_sm"].capture(lambda fast: dec.forward_sampler(fast, masked=True))
-                t["tid_b"] = ttnn.begin_trace_capture(self.md, cq_id=0)
-                dec.forward_tail()
-                ttnn.end_trace_capture(self.md, t["tid_b"], cq_id=0)
-                t["pack_b"] = dec.pack
+                if self.split_tail:
+                    t["tid_b1"] = ttnn.begin_trace_capture(self.md, cq_id=0)
+                    dec.forward_tail1()
+                    ttnn.end_trace_capture(self.md, t["tid_b1"], cq_id=0)
+                    t["pack_b1"] = dec.pack1
+                    t["tid_b2"] = ttnn.begin_trace_capture(self.md, cq_id=0)
+                    dec.forward_tail2()
+                    ttnn.end_trace_capture(self.md, t["tid_b2"], cq_id=0)
+                    t["pack_b2"] = dec.pack2
+                else:
+                    t["tid_b"] = ttnn.begin_trace_capture(self.md, cq_id=0)
+                    dec.forward_tail()
+                    ttnn.end_trace_capture(self.md, t["tid_b"], cq_id=0)
+                    t["pack_b"] = dec.pack
                 ttnn.synchronize_device(self.md)
                 dec.restore_states(self.snaps)
             self.tr[P] = t
@@ -695,7 +779,7 @@ class SpecRunner:
 
     def release(self):
         for t in self.tr.values():
-            for name in ("tid", "tid_a", "tid_b"):
+            for name in ("tid", "tid_a", "tid_b", "tid_b1", "tid_b2"):
                 if t.get(name) is not None:
                     ttnn.release_trace(self.md, t[name])
             if t.get("tid_s") is not None:

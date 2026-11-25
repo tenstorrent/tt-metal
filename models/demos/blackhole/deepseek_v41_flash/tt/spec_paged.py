@@ -292,6 +292,17 @@ class SpecIndexer(DSV41DecodeIndexer):
                 # otherlayers: fp4 + the per-block-index update tiles in ONE program (pad, fp4_fused, slice, to_layout and n x (slice, to_layout, to_memory_config) removed)
                 kjs = ol_idx.key_rows(k, U, n, self._kcfg)
                 ents, ents_head = self._cs_ent_lists(st)
+                from models.demos.blackhole.deepseek_v41_flash.tt import ol_kappend
+
+                # U_slab != U (decode bucket) never gets here (outer condition) and kappend_ok also refuses a slab whose user count != U: stock path below
+
+                if ol_kappend.enabled() and ol_kappend.kappend_ok(
+                    kjs, self.k_cache, self.k_head, ents, ents_head, U, n
+                ):
+                    ol_kappend.key_append(kjs, self.k_cache, self.k_head, ents, ents_head, U, n)
+                    for kj in kjs:
+                        ttnn.deallocate(kj)
+                    return
                 for j in range(n):
                     ttnn.experimental.paged_update_cache(
                         self.k_cache, kjs[j], update_idxs_tensor=ents[j], page_table=None

@@ -882,7 +882,13 @@ def restore_users(model, snap, bs):
         st = model.hasher.st
         row = st.token_map[snap.toks]
         iid = getattr(getattr(model, "apc", None), "image_token_id", None)
-        if (
+        if PrefixCache.literal_fix():
+            # DSV41_APC_LITERAL=1: DEAD exactly where the live path has it = inside real image spans, which the key tokens of the snapshot mark with negative values; the image token id in
+            # plain text (the literal) is an ordinary token there
+            kt_ = getattr(snap, "ktoks", None)
+            if kt_ is not None:
+                row = torch.where(kt_.long().reshape(-1)[: row.numel()] < 0, torch.full_like(row, int(st.DEAD)), row)
+        elif (
             iid is not None and PrefixCache.images_enabled()
         ):  # image positions are cached as DEAD by the live path (``token_mask`` of the Engram hasher): no n-gram spans an image
             row = torch.where(snap.toks == iid, torch.full_like(row, int(st.DEAD)), row)
@@ -1279,6 +1285,20 @@ class PrefixCache:
         return k > 0 and (k & (k - 1)) == 0
 
     @staticmethod
+    def literal_fix():
+        """``DSV41_APC_LITERAL=1`` (default 0): a prompt bypasses the cache only when the REQUEST has images (mm placeholder spans from the plugin / vision spans), not because a token equals the image token id
+        (the literal ``<｜deepseek_image｜>`` in plain text tokenizes to that id)."""
+        return os.environ.get("DSV41_APC_LITERAL", "0") == "1"
+
+    def set_mm(self, b, spans):
+        """the generator tells the cache which image placeholder spans [(offset, length, identifier)] the request of user ``b`` has (``[]`` = a text-only request, ``None`` = unknown)."""
+        mm = self.__dict__.setdefault("mm", {})
+        if spans is None:
+            mm.pop(b, None)
+        else:
+            mm[b] = list(spans)
+
+    @staticmethod
     def images_enabled():
         """``DSV41_APC_IMAGES=1``: prompts with images use / feed the cache (keys carry the image content hashes). Default 0: image prompts bypass the cache."""
         import os
@@ -1294,10 +1314,10 @@ class PrefixCache:
 
         return os.environ.get("DSV41_APC_IMAGES_STRICT", "0") == "1"
 
-    def _keyed(self, tokens, n, vs, B=None):
+    def _keyed(self, tokens, n, vs, B=None, b=None):
         """-> the tokens [:n] to KEY with (text prompts: ``tokens`` itself), or None when this prompt must not use the cache here (image prompt with the switch off, no image keys, an image
         span crossing ``B`` (snapshot position) or placeholders no span explains)."""
-        if not self._has_image(tokens, n):
+        if not self._has_image(tokens, n, vs, b):
             return tokens
         if not self.images_enabled():
             return None
@@ -1323,7 +1343,7 @@ class PrefixCache:
         if self.grid is not None and not off and self.active():
             # image prompts (DSV41_APC_IMAGES=1) plan on the image-aware key chain (tokens with one content-hash value per image span), the same chain begin_snapshot keys with;
             # text-only prompts: ``_keyed`` returns ``tokens`` itself, so the plan is identical to the one without the image code
-            kt = self._keyed(tokens, int(total), vs)
+            kt = self._keyed(tokens, int(total), vs, None, b)
         if kt is not None:
             self.plans[b] = (self.serial, self.grid.plan(kt, total, zone))
         else:
@@ -1356,7 +1376,16 @@ class PrefixCache:
                 self.store.drop(key)
                 self.stats["thinned"] = self.stats.get("thinned", 0) + 1
 
-    def _has_image(self, tokens, n):
+    def _has_image(self, tokens, n, vs=None, b=None):
+        if self.literal_fix():
+            mm = self.__dict__.get("mm", {}).get(b) if b is not None else None
+            if (
+                mm is not None
+            ):  # the plugin's placeholder spans are authoritative: no span before n -> plain text (a literal in it is an ordinary token)
+                return any(int(o) < int(n) for o, _l, *_ in mm)
+            if vs is not None and getattr(vs, "spans", None):
+                return True
+            # no request info (model-level callers without the generator): the token test, as before
         return self.image_token_id is not None and bool(
             (torch.as_tensor(tokens).reshape(-1)[:n] == self.image_token_id).any()
         )
@@ -1372,7 +1401,7 @@ class PrefixCache:
     def begin_snapshot(self, b, B, tokens, full=True, vs=None):
         if not self.active() or not self.wants_user(b, B):
             return
-        kt = self._keyed(tokens, B, vs, B)
+        kt = self._keyed(tokens, B, vs, B, b)
         if kt is None:
             self.stats["skipped_vision"] += 1
             return
@@ -1464,7 +1493,7 @@ class PrefixCache:
     def maybe_snapshot(self, b, B, tokens, full=True, vs=None):
         if not self.active() or not self.wants(B):
             return
-        kt = self._keyed(tokens, B, vs, B)
+        kt = self._keyed(tokens, B, vs, B, b)
         if kt is None:
             self.stats["skipped_vision"] += 1
             return
@@ -1505,7 +1534,7 @@ class PrefixCache:
         """
         if not self.active():
             return None
-        kt = self._keyed(tokens, end, vs)
+        kt = self._keyed(tokens, end, vs, None, b)
         if kt is None:
             self.stats["skipped_vision"] += 1
             return None
@@ -1565,7 +1594,7 @@ class PrefixCache:
             return
         s = st["cap"][0]
         tokens = torch.as_tensor(tokens).long().reshape(-1)
-        if tokens.numel() < s or self._has_image(tokens, s):
+        if tokens.numel() < s or self._has_image(tokens, s, None, b):
             return
         t0 = time.perf_counter()
         self.finish_pending()

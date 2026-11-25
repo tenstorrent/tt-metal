@@ -11,6 +11,9 @@ Every switch is an environment variable, default OFF (the shipped path is untouc
     DSV41_HOSTOPT_READBACK=1  the read-back is enqueued right behind the trace (hidden under the device time): one synchronize instead of two
     DSV41_HOSTOPT_POST=1      vectorised post-process loop of AdaptiveSpec.run / SpecRunner.run
     DSV41_HOSTOPT_WARM=1      keep the round thread's core out of the deep idle state (idle-priority busy loop pinned to the same core)
+    DSV41_HOSTOPT_PREFETCH=1  (with ENGRAM + PACK; server path) the host half of the NEXT round's feed (n-gram hash without cache writes + Engram table gather / fp8 dequant, the ~2 ms of ``r_prep``) runs on a
+                              helper thread from the end of ``propose_draft_tokens`` (the block the plugin will offer is known there) while the engine does its scheduling / input build; ``_feed`` takes the
+                              result when the block (tokens, positions, live-set epoch) is identical to the prediction, else computes as before (a miss costs nothing but helper CPU). Bit-identical inputs.
 
 Test / benchmark hooks (never needed in production):
 
@@ -29,7 +32,7 @@ import time
 import numpy as np
 import torch
 
-ITEMS = ("FORCE", "ENGRAM", "PACK", "READBACK", "POST", "WARM")
+ITEMS = ("FORCE", "ENGRAM", "PACK", "READBACK", "POST", "WARM", "PREFETCH")
 ACTIVE = {n: os.environ.get(f"DSV41_HOSTOPT_{n}", "0") == "1" for n in ITEMS}
 CYCLE = [m for m in os.environ.get("DSV41_HOSTOPT_CYCLE", "").split(",") if m]
 WIN = int(os.environ.get("DSV41_HOSTOPT_WIN", "4"))
@@ -228,6 +231,163 @@ class FastNgramHash:
             roll[..., i : i + 1] % self.primes[:, i - 1] for i in range(1, self.ng)
         ]  # python-style modulo, like torch's
         return np.concatenate(out, axis=-1) + self.offsets
+
+
+def _peek(self, input_ids, start, rows=None):
+    """``FastNgramHash.__call__`` without the cache writes: look-backs that fall inside the block come from the block's own (token-mapped) ids, the rest from the cache (committed history).
+    Returns (hashes, comp): ``comp`` [B, L] int64 is what ``commit`` writes into the cache. Same ids as ``__call__`` for distinct cache rows (checked by tests/test_prefetch_cpu.py).
+    """
+    ids = input_ids.numpy() if isinstance(input_ids, torch.Tensor) else np.asarray(input_ids)
+    B, L = ids.shape
+    start = (start.numpy() if isinstance(start, torch.Tensor) else np.asarray(start)).reshape(B, 1).astype(np.int64)
+    pos = start + np.arange(L, dtype=np.int64).reshape(1, L)
+    crow = (
+        np.arange(B, dtype=np.int64)
+        if rows is None
+        else (rows.numpy() if isinstance(rows, torch.Tensor) else np.asarray(rows)).astype(np.int64).reshape(B)
+    ).reshape(B, 1, 1)
+    comp = self.tmap[ids]
+    idx = np.maximum(pos[:, :, None] - self._shifts, 0)
+    rel = idx - start.reshape(B, 1, 1)
+    inblk = rel >= 0
+    src = np.where(
+        inblk,
+        np.take_along_axis(comp, np.clip(rel, 0, L - 1).reshape(B, -1), axis=1).reshape(rel.shape),
+        self.cache[crow, idx],
+    )
+    blocked = np.logical_or.accumulate((pos[:, :, None] < self._shifts) | (src == self.dead), axis=2)
+    toks = np.where(blocked, self.pad, src)
+    prod = toks[:, :, None, :] * self.mult
+    roll = np.bitwise_xor.accumulate(prod, axis=3)
+    out = [roll[..., i : i + 1] % self.primes[:, i - 1] for i in range(1, self.ng)]
+    return np.concatenate(out, axis=-1) + self.offsets, comp
+
+
+def _commit(self, comp, start, rows=None):
+    """The cache writes of ``__call__`` (no token_mask: spec rounds carry no image spans)."""
+    B, L = comp.shape
+    start = (start.numpy() if isinstance(start, torch.Tensor) else np.asarray(start)).reshape(B, 1).astype(np.int64)
+    pos = start + np.arange(L, dtype=np.int64).reshape(1, L)
+    crow = (
+        np.arange(B, dtype=np.int64)
+        if rows is None
+        else (rows.numpy() if isinstance(rows, torch.Tensor) else np.asarray(rows)).astype(np.int64).reshape(B)
+    ).reshape(B, 1)
+    self.cache[crow, pos] = comp
+
+
+FastNgramHash.peek = _peek
+FastNgramHash.commit = _commit
+
+
+class RoundPrefetch:
+    """One helper thread that computes the host half of the next round's feed (see DSV41_HOSTOPT_PREFETCH). At most one job in flight; ``take`` / ``settle`` wait for it.
+    The job only READS the token-history cache (the writes happen in ``commit`` on the round thread at take time) and fills the runner's private ``FastRows`` buffer, which nothing else touches while the job runs
+    (every ``_feed`` of every runner settles first). ``epoch`` is bumped by every event that rewrites a user's history (prefill, release, seeding); a result of an older epoch is a miss.
+    """
+
+    def __init__(self):
+        self.epoch = 0
+        self._job = None  # (thread-result holder, runner, X, base, epoch)
+        self._cv = threading.Condition()
+        self._todo = None
+        self._thr = None
+        self.st = dict(submit=0, hit=0, miss=0, stale=0, err=0, wait_ms=0.0, job_ms=0.0, skipped=0)
+        self.nap = float(os.environ.get("DSV41_HOSTOPT_PF_NAP_US", "100")) * 1e-6
+        self.off = False
+
+    def bump(self):
+        self.epoch += 1
+
+    def _loop(self):
+        try:
+            os.sched_setaffinity(
+                0, _WARM["mask"] or _ALL_CPUS
+            )  # (a thread made by the pinned round thread inherits the one-core pin)
+        except OSError:
+            pass
+        idle = 0.0
+        while True:
+            job = self._todo
+            if job is None:
+                # short naps (not a futex wait): a sleeping core takes ~0.8 ms to wake on these hosts (see warm_start)
+                if idle < 0.5:
+                    time.sleep(self.nap)
+                    idle += self.nap
+                else:
+                    with self._cv:
+                        while self._todo is None:
+                            self._cv.wait(0.5)
+                    idle = 0.0
+                continue
+            idle = 0.0
+            holder, runner, X, base, _ep = job
+            t = time.perf_counter()
+            try:
+                fh, fr = runner._fast_hash(), runner._fast_rows()
+                h, comp = fh.peek(X, base, rows=runner.phys)
+                cat = fr(h)
+                holder["res"] = (comp, cat)
+            except Exception as e:  # noqa: BLE001
+                holder["err"] = e
+            holder["ms"] = 1e3 * (time.perf_counter() - t)
+            self._todo = None  # (before ``done``: the round thread may submit the next job the moment it sees ``done``)
+            holder["done"] = True
+            with self._cv:
+                self._cv.notify_all()
+
+    def submit(self, runner, X, base):
+        self.settle()
+        if self.off:
+            return
+        if self._thr is None:
+            self._thr = threading.Thread(target=self._loop, name="dsv41-feed-prefetch", daemon=True)
+            self._thr.start()
+        holder = {"done": False}
+        self._job = (holder, runner, X.clone(), base.clone(), self.epoch)
+        self.st["submit"] += 1
+        self._todo = self._job
+        with self._cv:
+            self._cv.notify_all()
+
+    def settle(self):
+        """Wait for the job in flight (if any); returns its record or None."""
+        j = self._job
+        if j is None:
+            return None
+        t = time.perf_counter()
+        holder = j[0]
+        while not holder["done"]:
+            time.sleep(0)
+        self.st["wait_ms"] += 1e3 * (time.perf_counter() - t)
+        self.st["job_ms"] += holder.get("ms", 0.0)
+        if "err" in holder:
+            self.st["err"] += 1
+            self.off = True  # never take a serving round down: the shipped feed gives the same bits
+            print(f"HOSTOPT_PREFETCH: helper failed ({holder['err']!r}); disabled", flush=True)
+        return j
+
+    def take(self, runner, X, base):
+        """-> (comp, cat) of the prefetched feed of exactly this block, or None (the caller computes as before)."""
+        j = self.settle()
+        if j is None:
+            return None
+        self._job = None
+        holder, r, X0, b0, ep = j
+        if "res" not in holder:
+            return None
+        if r is not runner or ep != self.epoch:
+            self.st["stale"] += 1
+            return None
+        if X0.shape != X.shape or not (torch.equal(X0, X.long()) and torch.equal(b0, base.long())):
+            self.st["miss"] += 1
+            return None
+        self.st["hit"] += 1
+        return holder["res"]
+
+
+_ALL_CPUS = set(os.sched_getaffinity(0))
+PF = RoundPrefetch()
 
 
 class TorchFastNgramHash:

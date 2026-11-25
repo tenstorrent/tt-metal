@@ -9,6 +9,7 @@ it hands out (``INTERFACE_INDEX`` in ``APC_PAGED_INDEX_INTERFACE.md``).
 Request life: ``plan_hit`` (scheduler thread: pins the hit path, reserves a user) -> ``bind`` (model thread, start of ``prefill_forward``) -> ``page_table`` -> ``begin_chunk`` / ``finish_chunk`` per 512 chunk
 -> ``release``. Everything is guarded by one RLock (the scheduler thread and the model thread both call in); listeners are called after the lock is released.
 """
+
 import hashlib
 import os
 import threading
@@ -620,9 +621,9 @@ class BlockIndex:
             page_ids=tuple(p for b in path for p in b.pages),
             key_slots=tuple(b.key_slot for b in path),
             halo_a=tip.halo_a,
-            halo_b=tip.halo_b
-            if hit > zone_start(num_tokens, self.zone, self.chunk)
-            else -1,  # (lookup guarantees b_zone <= p0 then)
+            halo_b=(
+                tip.halo_b if hit > zone_start(num_tokens, self.zone, self.chunk) else -1
+            ),  # (lookup guarantees b_zone <= p0 then)
         )
         self._reserved[user] = req_id
         self._reqs[req_id] = req
@@ -1199,6 +1200,16 @@ class BlockIndex:
         return True
 
 
+def _salt_of(salt):
+    """the scheduler hands vLLM's ``cache_salt`` (str / None) or bytes"""
+    return b"" if not salt else (salt if isinstance(salt, bytes) else str(salt).encode())
+
+
+def _spans_of(mm):
+    """[(offset, length)] of the image spans of ``mm`` ([(offset, length, identifier)]) for the hit lookup, None without images"""
+    return [(int(e[0]), int(e[1])) for e in mm] if mm else None
+
+
 class ApcPagedHook:
     """The object the model registers with the plugin (``vllm_tt_plugin.prefix_hooks.set_prefix_hook``): the scheduler asks it for the hit of a new request (scheduler thread)."""
 
@@ -1206,14 +1217,22 @@ class ApcPagedHook:
         self.index, self.key_tokens_fn = index, key_tokens_fn
 
     def plan_hit(self, request_id, tokens, num_tokens, max_hit=None, mm=None, salt=b"", finished_ids=()):
-        """-> (hit_tokens, row). ``tokens``: the prompt token ids; ``mm``: opaque multimodal info for ``key_tokens_fn`` (images never reach this today)."""
+        """-> (hit_tokens, row). ``tokens``: the prompt token ids; ``mm``: opaque multimodal info for ``key_tokens_fn`` (``[(offset, length, identifier)]`` of the request's images (DSV41_APC_IMG_KEYS) or None)."""
         if self.key_tokens_fn is not None:
             kt = self.key_tokens_fn(tokens, mm)
             if kt is None:
                 return 0, -1
         else:
             kt = tokens
-        plan = self.index.plan_hit(request_id, kt, num_tokens, max_hit=max_hit, salt=salt, finished_ids=finished_ids)
+        plan = self.index.plan_hit(
+            request_id,
+            kt,
+            num_tokens,
+            max_hit=max_hit,
+            salt=_salt_of(salt),
+            spans=_spans_of(mm),
+            finished_ids=finished_ids,
+        )
         return plan.hit_tokens, plan.row
 
     def peek_home(self, request_id, tokens, num_tokens, max_hit=None, mm=None, salt=b"", finished_ids=(), touch=False):
@@ -1224,7 +1243,9 @@ class ApcPagedHook:
                 return 0, -1, []
         else:
             kt = tokens
-        return self.index.peek_home(kt, num_tokens, max_hit=max_hit, salt=salt, finished_ids=finished_ids, touch=touch)
+        return self.index.peek_home(
+            kt, num_tokens, max_hit=max_hit, salt=_salt_of(salt), finished_ids=finished_ids, touch=touch
+        )
 
     def cancel(self, request_id):
         self.index.cancel(request_id)

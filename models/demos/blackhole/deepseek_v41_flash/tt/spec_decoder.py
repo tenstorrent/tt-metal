@@ -469,6 +469,27 @@ class SpecDecoder(SpecVerifier):
         logits = ttnn.add(self.logits, self.mask_bias()) if masked else self.logits
         ttnn.copy(self.samp.run(logits, self.samp.params, fast), self.a_in)
 
+    def forward_tail1(self):
+        """DSV41_SPLIT_TAIL=1, trace B1: accept + commit + the drafter's main-row write; ends with ``pack1`` = [a (T), m (U)] (uint32, one row per mesh row) so the host can read the accepted
+        tokens while the drafter of trace B2 still runs. The bonus token / frontier the drafter continues from are kept in persistent buffers for B2.
+        """
+        T = self.U * self.n
+        tokens = ttnn.typecast(ttnn.slice(self.ctrl, [0, 0], [T, 1]), ttnn.uint32)
+        self.pos = ttnn.reshape(ttnn.slice(self.ctrl, [0, 1], [T, 2]), [T])
+        return self._accept_commit_draft(self.a_in, tokens, self.hidden_buf, None, phase=1)
+
+    def forward_tail2(self):
+        """DSV41_SPLIT_TAIL=1, trace B2: the draft of 5 tokens from the kept bonus token / frontier; ``pack2`` = [drafts (5U), confidence (5U)] (the host concatenates pack1 | pack2 = the layout of ``pack``)."""
+        U = self.U
+        d, drafts = self.drafter.draft_full(self.t_keep, self.f_keep)
+        self.draft_out = d
+        parts = [ttnn.reshape(drafts, [1, 5 * U])]
+        cq = getattr(self.drafter, "conf_q", None)
+        if cq is not None:
+            parts.append(cq)
+        self.pack2 = ttnn.concat(parts, dim=1)
+        return self.pack2
+
     def forward_tail(self):
         """Trace B of the split round: accept (rule of ``forward``) over the host-chosen ids ``a_in``, commit, drafter. Same ``pack`` as ``forward``."""
         T = self.U * self.n
@@ -573,7 +594,7 @@ class SpecDecoder(SpecVerifier):
             a, tokens, None, logits, taps=taps, x=x, xs=(xs if sizes is not None else None)
         )
 
-    def _accept_commit_draft(self, a, tokens, hidden, logits, taps=None, x=None, xs=None):
+    def _accept_commit_draft(self, a, tokens, hidden, logits, taps=None, x=None, xs=None, phase=None):
         U, n = self.U, self.n
         T = U * n
         # ---- accept ----
@@ -631,8 +652,8 @@ class SpecDecoder(SpecVerifier):
         dr = self.drafter
         f_i32 = ttnn.reshape(ttnn.typecast(ttnn.to_layout(f_next, rm), ttnn.int32), [U, 1])
         dr.write_main_full(
-            hidden, self.pos, f_i32 if self.draft_on else None
-        )  # the drafter's RoPE lookups of the verify rows and the draft rows are batched
+            hidden, self.pos, f_i32 if (self.draft_on and phase is None) else None
+        )  # the drafter's RoPE lookups of the verify rows and the draft rows are batched (phase 1 of the split tail: separate, the batched draft state would not survive the trace boundary)
         if (
             not self.draft_on
         ):  # k = 0 'plain' round without drafting (adaptive scheduler's no-spec mode): rings stay current, pack = [a (T), m (U)]
@@ -642,6 +663,17 @@ class SpecDecoder(SpecVerifier):
                 self.logits = logits
             return self.pack
         t_u32 = ttnn.typecast(ttnn.to_layout(t_next, rm), ttnn.uint32)  # [U,1]
+        if phase == 1:
+            if (
+                getattr(self, "t_keep", None) is None
+            ):  # (first call = the eager compile pass, before any trace exists: persistent buffers)
+                self.t_keep, self.f_keep = ttnn.clone(t_u32), ttnn.clone(f_i32)
+            else:
+                ttnn.copy(t_u32, self.t_keep)
+                ttnn.copy(f_i32, self.f_keep)
+            m_u32 = ttnn.typecast(ttnn.to_layout(mcount, rm), ttnn.uint32)
+            self.pack1 = ttnn.concat([ttnn.reshape(a, [1, T]), ttnn.reshape(m_u32, [1, U])], dim=1)
+            return self.pack1
         d, drafts = dr.draft_full(t_u32, f_i32)  # drafts [5U,1] uint32 block-index-major
         self.draft_out = d
         m_u32 = ttnn.typecast(ttnn.to_layout(mcount, rm), ttnn.uint32)  # [U,1]

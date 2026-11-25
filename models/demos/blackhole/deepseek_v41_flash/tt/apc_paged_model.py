@@ -25,6 +25,7 @@ import torch
 import ttnn
 from models.demos.blackhole.deepseek_v41_flash.tt import apc_paged as AP
 from models.demos.blackhole.deepseek_v41_flash.tt import apc_paged_store as APS
+from models.demos.blackhole.deepseek_v41_flash.tt import image_keys as IK
 from models.demos.blackhole.deepseek_v41_flash.tt.kv_paged import PageAllocator
 from models.demos.blackhole.deepseek_v41_flash.tt.prefill_waves import protect_partial_on
 
@@ -62,8 +63,10 @@ def supported(model, chunk):
                 False,
                 f"needs one prefill slot per user (Up {model.Up} != U {model.U}); DSV41_APC_PAGED_UP=1 allows Up < U",
             )
-        if os.environ.get("DSV41_APC_PAGED_XROW", "0") == "1":
-            return False, "DSV41_APC_PAGED_XROW is not supported with Up < U"
+        if os.environ.get("DSV41_APC_PAGED_XROW", "0") == "1" and os.environ.get("DSV41_APC_PAGED_XROW_UP", "0") != "1":
+            # DSV41_APC_PAGED_XROW_UP=1 (default off, dsH): cross-row copies with Up < U. The copy writes through the save kernels of the stores from STAGING tensors addressed by lane
+            # (rows * lanes entries); the receiving user has no prefill slot yet at copy time, so lane 0 of the receiving row is used as the staging lane (the tables are rewritten before every save).
+            return False, "DSV41_APC_PAGED_XROW is not supported with Up < U (DSV41_APC_PAGED_XROW_UP=1 enables it)"
     return True, ""
 
 
@@ -91,6 +94,11 @@ def store_mib_per_bank(halo_a, halo_b, key_blocks):
 def idle_pages_mib_per_bank(users_per_row, page_kib=20):
     """the idle pages (``IDLE_PAGES`` per user, outside the index) the pool grows by: a KV page is 160 KiB per chip = 20 KiB per bank (128 tokens, fp8)"""
     return IDLE_PAGES * users_per_row * page_kib / 1024
+
+
+def img_keys_on():
+    """``DSV41_APC_IMG_KEYS=1`` (default 0): image prompts take part in the paged cache with vLLM's image identifiers in the key (tt/image_keys.py)"""
+    return os.environ.get("DSV41_APC_IMG_KEYS", "0") == "1"
 
 
 class IndexAllocator(PageAllocator):
@@ -193,6 +201,7 @@ class PagedApc:
             signature="",
             free_users=self._free_users,
             strict_zone_equal=os.environ.get("DSV41_APC_PAGED_ZONE_EQ", "0") == "1",
+            strict_spans=img_keys_on(),  # (only the hit lookup passes spans: a hit never ends inside an image span; commits are not restricted)
             halo_budget=int(os.environ.get("DSV41_APC_PAGED_HALO_BUDGET", "32")),
             halo_spacing=int(os.environ.get("DSV41_APC_PAGED_HALO_SPACING", "0")),
             halo_spacing_min=int(os.environ.get("DSV41_APC_PAGED_HALO_SPACING_MIN", "100000")),
@@ -227,6 +236,9 @@ class PagedApc:
             xrow_s=0.0,
             xrow_failed=0,
         )
+        self.info = (
+            {}
+        )  # user -> (mm spans [(offset, length, identifier)], salt bytes) of the user's request (set by the serving adapter every prefill call; DSV41_APC_IMG_KEYS)
         self.ktok = {}  # user -> (torch tensor id, numpy view) of the prompt tokens (key tokens of the chain)
         self.image_token_id = None
         self.hook = AP.ApcPagedHook(self.idx, self._key_tokens)
@@ -234,6 +246,14 @@ class PagedApc:
     # ---- plugin hook ------------------------------------------------------------------------------------------------------------------
     def _key_tokens(self, tokens, mm):
         t = np.asarray(tokens)
+        if (
+            img_keys_on()
+        ):  # DSV41_APC_IMG_KEYS=1: vLLM identifiers of the images into the key tokens; the image token id in plain text is a plain token
+            return IK.key_tokens_from_mm(t, mm) if mm else t
+        if (
+            os.environ.get("DSV41_APC_LITERAL", "0") == "1" and os.environ.get("TT_MM_PREFIX_CACHE", "0") != "1"
+        ):  # the hook only sees requests without images (the plugin keeps image requests out of vLLM's cache reads): the image token id is a plain token here
+            return t if not mm else None
         if self.image_token_id is not None and (t == self.image_token_id).any():
             return None  # image prompts: the host snapshot path decides (and nothing is committed for them)
         return t
@@ -328,6 +348,7 @@ class PagedApc:
             self.idx.cancel_user(user)
             self.idx.bind(rid, start, user=user, prompt_len=plen)
         self.rid[user] = rid
+        self._consume_info(user)
         self.plen[user] = int(plen or 0)
         if auto:
             self.auto.add(user)
@@ -337,6 +358,29 @@ class PagedApc:
             self.noc.add(user)
         else:
             self.noc.discard(user)
+
+    def set_info(self, user, mm, salt=b"", req_id=None):
+        """the image spans (vLLM offsets / lengths / identifiers of ALL images of the request) and the cache salt of the request on ``user``. Set by the serving adapter at every prefill call
+        BEFORE the model's ``pool.release`` / bind of a new prompt: the new entry is ``fresh`` until the request is bound (``_consume_info``); a ``drop_user`` that arrives while it is fresh is that
+        release of the user's OLD request and keeps it, any later ``drop_user`` (the request finished / was aborted / preempted) removes it. A new ``set_info`` always overwrites.
+        """
+        old = self.info.get(user)
+        fresh = not (
+            req_id is not None and old is not None and old[3] == req_id
+        )  # (a continuation piece of the same request keeps the flag)
+        self.info[user] = [IK.normalize(mm) if mm else [], IK.salt_bytes(salt), fresh if fresh else old[2], req_id]
+
+    def _consume_info(self, user):
+        ent = self.info.get(user)
+        if ent is not None:
+            ent[2] = False
+
+    def img_keys(self, user):
+        """can the request on ``user`` feed the cache although it has images (flag on, every image has an identifier)?"""
+        if not img_keys_on():
+            return False
+        ent = self.info.get(user)
+        return ent is not None and ent[0] is not None
 
     def owns(self, user):
         """True for a text request this cache serves and feeds: the host snapshot tier then neither restores into it nor snapshots it. A host restore turns the request anonymous (``restore_users`` releases and
@@ -355,6 +399,11 @@ class PagedApc:
         self.noc.discard(user)
         self.plen.pop(user, None)
         self.ktok.pop(user, None)
+        ent = self.info.get(user)
+        if (
+            ent is not None and not ent[2]
+        ):  # (a fresh entry belongs to the request that is about to be bound: this drop is the release of the user's old request, see ``set_info``)
+            self.info.pop(user, None)
 
     def bind_new(self, user, rid, plen, nocommit=False):
         """start of a new prompt at position 0 (a miss, or a lost reservation): the allocator's ``admit`` follows"""
@@ -406,6 +455,7 @@ class PagedApc:
                         plan = self.xrow_copy(b, rid, plan, t, e)
                 if plan is not None and plan.hit_tokens == st:
                     self.rid[b], self.plen[b] = rid, int(tot if tot is not None else e)
+                    self._consume_info(b)
                     self.auto.discard(b)
                     self.noc.discard(b)
                     self.model.pool.allocs[b // self.model.U].adopt(b, plan.page_ids)
@@ -533,7 +583,7 @@ class PagedApc:
     def _warm_xrow_save(self):
         """the save kernels on the STAGING tensors of the copy (their sharding / layout differ from the persistent slabs ``build`` warmed them with) with all-SKIP tables: no data is touched"""
         m = self.model
-        n_u = m.rows * m.U
+        n_u = m.rows * self.lanes
         shard = ttnn.ShardTensor2dMesh(m.md, dims=(0, 1), mesh_shape=(m.rows, m.cols))
         rep0 = ttnn.ShardTensor2dMesh(m.md, dims=(0, None), mesh_shape=(m.rows, m.cols))
         keep = []
@@ -594,6 +644,8 @@ class PagedApc:
         m = self.model
         md, rows, cols, U = m.md, m.rows, m.cols, m.U
         sri, dst, hit, C = plan.xrow_src, b // U, plan.hit_tokens, GRID
+        L = self.lanes  # lanes of the store tables / staging tensors (Up); Up == U: the lane of user b is b itself
+        bl = b if L == U else dst * L  # (staging lane of the copy: lane 0 of the receiving row when Up < U)
         try:
             src = self.idx.xrow_source(rid)
             assert src, "no donor blocks"
@@ -704,7 +756,7 @@ class PagedApc:
                 dkeep += d2d.move_keys(sri, dst, XD.key_pairs(src, cps))
             if d2dh:
                 dkeep += d2d.move_halos(sri, dst, XD.halo_pairs(src, cps))
-            if batch and not d2dk:
+            if batch and not d2dk and L == U:
                 # DSV41_XROW_BATCH=1 (default off): the key blocks go through the U lanes of the receiving row, U blocks per save call (one staging tensor per layer and group, one table upload and
                 # one save launch per group) instead of one block per call: 1/U of the host staging / launches of the store phase (the device wait was 0.001 s of 0.89 s: host-bound).
                 # (Up == U is required by XROW: the lanes of the row are its users.)
@@ -741,16 +793,16 @@ class PagedApc:
                     _tm("key_launch_s", self.ks.save, stage)
                     keep += list(stage.values())
             for i, cp in cps:
-                if cp.key_slot >= 0 and not batch and not d2dk:
-                    vals = [None] * (rows * U)
-                    vals[b] = cp.key_slot
+                if cp.key_slot >= 0 and not (batch and L == U) and not d2dk:
+                    vals = [None] * (rows * L)
+                    vals[bl] = cp.key_slot
                     self.ks.set_save(vals)
                     stage = {}
                     for lid in self.ks.store:
                         R = self.ks.geom[lid].nrb * 32
-                        host = torch.zeros(rows * U, cols, R, APS.IDIM, dtype=torch.bfloat16)
+                        host = torch.zeros(rows * L, cols, R, APS.IDIM, dtype=torch.bfloat16)
                         for c in range(cols):
-                            host[b, c] = keys[(lid, i)][c]
+                            host[bl, c] = keys[(lid, i)][c]
                         stage[lid] = ttnn.from_torch(
                             host,
                             device=md,
@@ -763,13 +815,13 @@ class PagedApc:
                     keep += list(stage.values())
                 for pn, slot in (("A", cp.halo_a), ("B", cp.halo_b)) if not d2dh else ():
                     if slot >= 0 and pn in halos:
-                        vals = [None] * (rows * U)
-                        vals[b] = slot
+                        vals = [None] * (rows * L)
+                        vals[bl] = slot
                         self.hs.set_save(pn, vals)
                         st_ = {}
                         for j, lid in enumerate(self.hs.layers[pn]):
-                            host = torch.zeros(rows * U, 1, APS.WINDOW, APS.HEAD_DIM, dtype=torch.bfloat16)
-                            host[b, 0] = halos[pn][j]
+                            host = torch.zeros(rows * L, 1, APS.WINDOW, APS.HEAD_DIM, dtype=torch.bfloat16)
+                            host[bl, 0] = halos[pn][j]
                             st_[lid] = ttnn.from_torch(
                                 host,
                                 device=md,
@@ -820,6 +872,14 @@ class PagedApc:
         for b, t, s0, e in items:
             if b in hits:
                 st.cache[b, :s0] = st.token_map[t[:s0]]
+                ent = self.info.get(b)
+                if (
+                    img_keys_on() and ent is not None and ent[0]
+                ):  # image spans of the CURRENT request inside the hit: DEAD, like the live path
+                    dm = torch.from_numpy(IK.dead_mask(ent[0], s0))
+                    st.cache[b, :s0] = torch.where(
+                        dm, torch.full_like(st.cache[b, :s0], int(st.DEAD)), st.cache[b, :s0]
+                    )
 
     # ---- commit of the chunks ---------------------------------------------------------------------------------------------------------
     def commit(self, entries):
@@ -841,10 +901,10 @@ class PagedApc:
                 continue  # (Up < U: the user lost its prefill slot: its chunk is not in the slab any more)
             ent = self.ktok.get(b)
             if ent is None or ent[0] is not t:
-                ent = (t, np.ascontiguousarray(t.numpy()) if t.dtype == torch.int64 else t.long().numpy())
+                ent = (t, self._key_array(b, t))
                 self.ktok[b] = ent
             try:
-                cp = self.idx.begin_chunk(rid, s_end - GRID, s_end, ent[1], self.plen.get(b) or e)
+                cp = self.idx.begin_chunk(rid, s_end - GRID, s_end, ent[1], self.plen.get(b) or e, salt=self._salt(b))
             except (KeyError, ValueError) as ex:
                 self.log(f"APC paged: no commit for user {b} at {s_end}: {ex}")
                 continue
@@ -872,6 +932,20 @@ class PagedApc:
         self.stats["commits"] += len(cps)
         self.stats["commit_s"] += time.perf_counter() - t0
 
+    def _key_array(self, b, t):
+        """int64 key tokens of the prompt tensor ``t`` of user ``b``: the tokens, with the image spans replaced by their identifier values when DSV41_APC_IMG_KEYS is on"""
+        a = np.ascontiguousarray(t.numpy()) if t.dtype == torch.int64 else t.long().numpy()
+        ent = self.info.get(b)
+        if img_keys_on() and ent is not None and ent[0]:
+            kt = IK.key_tokens_from_mm(a, ent[0])
+            if kt is not None:
+                return kt
+        return a
+
+    def _salt(self, b):
+        ent = self.info.get(b)
+        return ent[1] if img_keys_on() and ent is not None else b""
+
     def snapshot(self, user, end):
         """DSV41_SNAPSHOT_ON_EVICT: the prefill slot of ``user`` (a prompt in progress, carried position ``end``, a multiple of the chunk) is about to be taken by another prompt: save its carried halo
         state as the halo record of the block ending at ``end`` (the block itself was committed with the window). Eager, ordered on the queue before the next replay, like ``commit``. -> True when a record
@@ -882,7 +956,9 @@ class PagedApc:
         if rid is None or ent is None or ln is None or user in self.auto or user in self.noc:
             return False
         try:
-            cp = self.idx.begin_chunk(rid, end - GRID, end, ent[1], self.plen.get(user) or end, force_halo=True)
+            cp = self.idx.begin_chunk(
+                rid, end - GRID, end, ent[1], self.plen.get(user) or end, salt=self._salt(user), force_halo=True
+            )
         except (KeyError, ValueError) as ex:
             self.log(f"APC paged: no snapshot for user {user} at {end}: {ex}")
             return False

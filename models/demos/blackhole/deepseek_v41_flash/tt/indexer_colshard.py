@@ -101,6 +101,45 @@ def cs_cand(sc, lids, colid, cols):
     return vals, gids
 
 
+def _cs_push():
+    """DSV41_IDX_CS_PUSH (default 0): the two candidate all_gathers of the merge as one fabric push + a flag-wait assemble program (tt/idx_push.py; ported from Hy4 B29/B35 VPUSH)."""
+    return os.environ.get("DSV41_IDX_CS_PUSH", "0") == "1"
+
+
+def _rmax(name, default):
+    return int(os.environ.get(name, default))
+
+
+def _cs_sel3():
+    """DSV41_IDX_SEL3 (default 0, needs DSV41_IDX_CS_PUSH=1): the flag wait + merge top-k + final stage as one program (tt/idx_push.cs_sel3; the stock top-k tie order is reproduced)."""
+    return os.environ.get("DSV41_IDX_SEL3", "0") == "1"
+
+
+def cs_cand_pk(sc, lids, colid, cols):
+    """as ``cs_cand`` but ONE packed uint32 RM tensor [R,1,1,3K/2]: per row [K bf16 vals][K u32 gids] (the push source)."""
+    R, n, K = int(sc.shape[0]), int(sc.shape[-1]), int(lids.shape[-1])
+    mesh = sc.device()
+    assert (
+        sc.dtype == ttnn.bfloat16 and sc.layout == ttnn.ROW_MAJOR_LAYOUT and lids.dtype == ttnn.uint32 and n % 32 == 0
+    )
+    pk = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([R, 1, 1, 3 * K // 2]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+    )
+    u32, bf = ttnn.uint32, ttnn.bfloat16
+    _cs_prog(
+        "cs_cand_pk.cpp",
+        mesh,
+        R,
+        [(1, K * 4, u32), (1, K * 64, u32), (1, K * 2, bf), (1, K * 4, u32), (1, 64, u32)],
+        [K, cols, n],
+        [sc, lids, colid, pk],
+        [sc.buffer_address(), lids.buffer_address(), colid.buffer_address(), pk.buffer_address()],
+        [sc, lids, colid, pk],
+        0xC53,
+    )
+    return pk
+
+
 def cs_final(pos, cand, max_id=0):
     """pos uint32 RM [R,1,1,K] (merge top-K positions into the W gathered candidates), cand uint32 RM [R,1,1,W] (their global ids) -> ids uint32 RM [R,1,1,K], ascending (sentinel last)."""
     R, K, W = int(pos.shape[0]), int(pos.shape[-1]), int(cand.shape[-1])
@@ -133,9 +172,28 @@ def cs_merge_fast(ix, consts, sr, R, n, vl):
     k, cols = ix.topk, ix.cols
     lids = ttnn.experimental.topk_large_indices(ttnn.reshape(sr, [1, 1, R, n]), k=k, valid_length_tensor=vl)
     lids = ttnn.reshape(lids if lids.dtype == ttnn.uint32 else ttnn.typecast(lids, ttnn.uint32), [R, 1, 1, k])
-    vals, gids = cs_cand(sr, lids, consts["col_u32"], cols)
-    cv = ix.mc.allgather(vals, ix.ccl, axis=1, dim=3)  # [R,1,1,cols*k]
-    ci = ix.mc.allgather(gids, ix.ccl, axis=1, dim=3)
+    # size guard (1x8 slot sweep, traced us/call stock / push / sel3: R=16 140/134/109, R=24 157/158/132, R=32 173/182/156, R=48 210/236/206, R=64 242/284/253): push alone only wins up to R=16, sel3 up to R=40;
+    # beyond that the stock merge is used so the flags never regress a shape (env DSV41_IDX_CS_PUSH_RMAX / DSV41_IDX_SEL3_RMAX override)
+    use_sel3 = (
+        _cs_sel3()
+        and k == 512
+        and os.environ.get("DSV41_IDX_CS_SORT", "bitmap") == "bitmap"
+        and R <= _rmax("DSV41_IDX_SEL3_RMAX", 40)
+    )
+    use_push = use_sel3 or R <= _rmax("DSV41_IDX_CS_PUSH_RMAX", 16)
+    if _cs_push() and cols == 8 and 6 * k <= 4352 and R <= 64 and use_push:
+        from models.demos.blackhole.deepseek_v41_flash.tt import idx_push
+
+        pk = cs_cand_pk(sr, lids, consts["col_u32"], cols)
+        push = idx_push.get_push(sr.device(), R, k)
+        push(pk)
+        if use_sel3:
+            return idx_push.cs_sel3(push, k, int(ix.n_alloc) * cols)  # wait + merge top-k + final stage in one program
+        cv, ci = idx_push.cs_wait(push, k)  # == the two all_gathers below
+    else:
+        vals, gids = cs_cand(sr, lids, consts["col_u32"], cols)
+        cv = ix.mc.allgather(vals, ix.ccl, axis=1, dim=3)  # [R,1,1,cols*k]
+        ci = ix.mc.allgather(gids, ix.ccl, axis=1, dim=3)
     W = int(cv.shape[-1])
     pos = ttnn.experimental.topk_large_indices(ttnn.reshape(cv, [1, 1, R, W]), k=k)
     pos = ttnn.reshape(pos if pos.dtype == ttnn.uint32 else ttnn.typecast(pos, ttnn.uint32), [R, 1, 1, k])
