@@ -13,6 +13,7 @@ Conventions
     owner = token // 32 (an owner core o < Tt // 32 collects the 8 partial rows of the 32 tokens t in [32 o, 32 o + 32)).
   * sc [cap / 32][1024] bf16: score of every padded row (K1 builds the column tile of its M-tile from it; padded rows 0).
 """
+import os
 from dataclasses import dataclass
 
 import torch
@@ -44,6 +45,7 @@ def build_plan(ids, scores, nc=110, ne=256, unit_cost=(10, 8), split=0, xl1=True
     """ids [Tt, 8] int, scores [Tt, 8] float -> Plan. split>0: experts with more than `split` M-tiles are cut into units of <= split."""
     tt = ids.shape[0]
     assert tt % 32 == 0
+    split = split or int(os.environ.get("TP32PF_SPLITMT", "0"))
     cap = mt_cap(tt, ne)
     flat = ids.reshape(-1).to(torch.int64)
     order = torch.argsort(flat * (tt * 8) + torch.arange(tt * 8), stable=True)  # by (e, p) with p = t * 8 + j
@@ -55,6 +57,9 @@ def build_plan(ids, scores, nc=110, ne=256, unit_cost=(10, 8), split=0, xl1=True
         s += m
     assert s <= cap, (s, cap)
     gidx = torch.zeros(cap * 32, dtype=torch.int32)
+    if os.environ.get("TP32PF_PADSPREAD", "0") == "1":
+        # hy4opt: pad rows used to gather token 0 (every pad row of every expert hit the SAME 12 KB DRAM page = one hot bank); spread them over all tokens/banks (pad rows are discarded: dest = -1, score 0)
+        gidx = (torch.arange(cap * 32, dtype=torch.int64) % tt).to(torch.int32)
     dest = torch.full((cap * 32,), -1, dtype=torch.int32)
     scv = torch.zeros(cap * 32, dtype=torch.float32)
     pos = 0
