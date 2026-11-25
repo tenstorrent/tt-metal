@@ -345,6 +345,12 @@ class PrefillBridge:
     default, 704 bytes per token per layer) or "bf16_rm" (1152 bytes, the one ``fill_on_device``
     can convert). ``expert_dtype`` (a ttnn dtype) overrides the stack's BFP4 routed experts for an
     A/B run; None keeps them. ``seconds`` collects the wall time of every step.
+    ``use_trace``: the stack in trace mode (PrefillRunParams(use_trace=True)): build() warms the traced chunk and the
+    caller records the capture later with ``runtime.capture_trace(kv_caches)``; a pass is then a replay.
+    ``layout``: the stack's layout by name (PREFILL_HY4_LAYOUT) instead of this module's PREFILL_LAYOUT. "tp32"
+    still declares one blocker there, the vocab-sharded embedding (#65892); it is about where the embedding table
+    lives (the stack shards it over the hidden meanwhile), not about whether the trunk runs, and is cleared for this
+    process the way the stack's own tests clear it.
     """
 
     mesh_device: object
@@ -355,6 +361,8 @@ class PrefillBridge:
     kv_only_last_layer: bool = True
     weight_cache: str | None = None
     expert_dtype: object = None
+    use_trace: bool = False
+    layout: str | None = None
     seconds: dict = field(default_factory=dict)
 
     def __post_init__(self):
@@ -386,6 +394,13 @@ class PrefillBridge:
             f"the prefill stack writes {hy4_checkpoint.HY4_ROPE_PAIRING} rows; this process runs "
             f"{ROPE_PAIRING_ENV}={rope_pairing()!r}, which only reads goldens recorded before 2026-11-20"
         )
+        if self.layout is not None:
+            import dataclasses
+
+            os.environ[hy4_layout.LAYOUT_ENV] = self.layout
+            chosen = hy4_layout.HY4_PREFILL_LAYOUTS[self.layout]
+            if chosen.blockers:
+                hy4_layout.HY4_PREFILL_LAYOUTS[self.layout] = dataclasses.replace(chosen, blockers=())
         os.environ.setdefault(hy4_layout.LAYOUT_ENV, PREFILL_LAYOUT)
         os.environ.setdefault("PREFILL_TTNN_CACHE", self.weight_cache or DEFAULT_WEIGHT_CACHE)
         os.environ["PREFILL_MAX_SEQ_LEN"] = str(self.max_seq_len)
@@ -411,6 +426,7 @@ class PrefillBridge:
             sp_axis=0,
             tp_axis=1,
             sparse_kv_cache_format=MlaKvCacheFormat(self.kv_format),
+            **({"use_trace": True} if self.use_trace else {}),
         )
         restore = None
         if self.expert_dtype is not None:
