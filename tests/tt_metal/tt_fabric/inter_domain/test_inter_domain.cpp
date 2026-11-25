@@ -887,6 +887,14 @@ TEST(InterDomain, RelayingPlanes) {
         }
     }
     ASSERT_FALSE(cables.empty());
+    // connects and disconnects block on the far end: both domains take the links in one order, the lower domain's end's
+    std::sort(cables.begin(), cables.end(), [lower = *domain < *peer_domain](const auto& a, const auto& b) {
+        const auto key = [lower](const std::pair<InterDomainPort, RoutedPort>& c) {
+            return lower ? std::pair{c.second.peer_asic, uint32_t(c.second.peer_chan)}
+                         : std::pair{c.second.asic, uint32_t(c.second.chan)};
+        };
+        return key(a) < key(b);
+    });
 
     const auto& control_plane = MetalContext::instance().get_control_plane();
     const uint32_t rounds = env_u32("TT_INTER_DOMAIN_ROUNDS").value_or(2);
