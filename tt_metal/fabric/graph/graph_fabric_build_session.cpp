@@ -172,12 +172,6 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
             perimeter_.size(),
             down,
             domain_ports.size());
-        // a landing feeds its own plane's routers: none on a plane where the chip has other routers but none there (a
-        // chip without routers is its whole domain: a landing only delivers)
-        std::map<FabricNodeId, std::set<uint32_t>> planes;
-        for (const auto& p : ports) {
-            planes[p.node].insert(p.plane);
-        }
         const bool z_ports_get_routers =
             stock_z_boundary_router_fits(fabric_context.get_builder_context().get_intermesh_vc_config());
         const auto is_unroutable_z_port = [&](const PerimeterPort& p) {
@@ -194,14 +188,12 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
                     p.plane);
             }
         }
-        // a down link keeps its router (it relays, #65596) where its plane has routers on the chip
+        // every other perimeter port keeps its router, a down one relaying (#65596): one landing on a plane without
+        // routers on its chip is an aux router, which an owning router on the side splits onto (#65598) and which lands
+        // only its own chip's traffic (#65599)
         std::vector<PerimeterPort> with_routers;
         std::copy_if(perimeter_.begin(), perimeter_.end(), std::back_inserter(with_routers), [&](const auto& p) {
-            if (is_unroutable_z_port(p)) {
-                return false;
-            }
-            const auto it = planes.find(p.node);
-            return it == planes.end() || it->second.contains(p.plane);
+            return !is_unroutable_z_port(p);
         });
         const auto open_ports = ports_from_perimeter(with_routers);
         std::set<std::tuple<FabricNodeId, RoutingDirection, uint32_t>> routed;
