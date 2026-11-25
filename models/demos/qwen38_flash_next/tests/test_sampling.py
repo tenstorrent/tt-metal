@@ -9,6 +9,10 @@ import torch
 from models.demos.qwen38_flash_next.tt.sampling import (
     CANDIDATES_PER_CHIP,
     MAX_CANDIDATE_TOP_K,
+    PATH_CANDIDATES,
+    PATH_FULL_NEEDS_LOGITS,
+    PATH_FULL_TIES,
+    PATH_GREEDY,
     SlotRequest,
     TokenSampler,
     UserParams,
@@ -198,6 +202,30 @@ def test_step_reads_only_what_the_requests_need():
     # The three steps' tokens by path (the wrapper logs these to show the fallback rate at serving).
     assert sampler.take_path_counts() == {"greedy": 4, "candidates": 1, "full_needs_logits": 1}
     assert not sampler.take_path_counts()
+
+
+def test_step_paths_are_per_user():
+    """sampler.step_paths: each user's path of the last step (not only the counts), including the bf16-tie fallback."""
+    g = torch.Generator().manual_seed(6)
+    logits = torch.randn(2, 2, VOCAB, generator=g) * 3
+    logits[1, 1, :70] = float(logits[1, 1].max()) + 1  # more equal maxima than a chip keeps: ties at the top-k cut
+    sampler = TokenSampler(VOCAB, seed=0)
+    top_k = UserParams(temperature=1.0, top_k=20, top_p=0.95)
+    requests = {
+        (0, 0): SlotRequest(0, UserParams()),
+        (0, 1): SlotRequest(1, top_k),
+        (1, 0): SlotRequest(2, UserParams(temperature=0.8, top_k=VOCAB)),
+        (1, 1): SlotRequest(3, top_k),
+    }
+    sample_step(_Outputs(logits), requests, sampler)
+    assert sampler.step_paths == {
+        (0, 0): PATH_GREEDY,
+        (0, 1): PATH_CANDIDATES,
+        (1, 0): PATH_FULL_NEEDS_LOGITS,
+        (1, 1): PATH_FULL_TIES,
+    }
+    sample_step(_Outputs(logits), {(0, 1): requests[(0, 1)]}, sampler)
+    assert sampler.step_paths == {(0, 1): PATH_CANDIDATES}, "the last step's users only"
 
 
 def test_params_per_slot_reads_the_plugin_lists():

@@ -48,6 +48,7 @@ def test_defaults_without_any_variable():
         "split_min_tokens": 2048,
         "sparse_fabric2d": True,
         "decode_matmul_configs": True,
+        "fused_candidates": True,
     }
     assert rc.trace_region_size({}) == rc.DEFAULT_TRACE_REGION_SIZE == 700 << 20
     assert rc.hf_overrides({}) is None
@@ -71,6 +72,7 @@ def test_defaults_without_any_variable():
         (rc.SPARSE_FABRIC2D_ENV, "sparse_fabric2d"),
         (rc.SLOT_PREFILL_CACHE_ENV, "slot_prefill_cache"),
         (rc.DECODE_MATMUL_CONFIGS_ENV, "decode_matmul_configs"),
+        (rc.FUSED_CANDIDATES_ENV, "fused_candidates"),
     ],
 )
 def test_each_switch_reads_its_variable(env, field):
@@ -253,7 +255,7 @@ def test_the_switches_reach_the_model_args():
     cfg = MoEConfig.from_args(args)
     assert cfg.sparse_prefill and cfg.multicore_router and cfg.fused_shared_expert and args.hc_fused
     assert cfg.decode_l1 and cfg.decode_glue  # the defaults
-    assert args.gdn_decode_fused  # the default
+    assert args.gdn_decode_fused and args.fused_candidates  # the defaults
     assert args.decode_matmul_configs  # the default
     RunConfig(decode_matmul_configs=False).apply_to_args(args)
     assert not args.decode_matmul_configs
@@ -265,11 +267,13 @@ def test_the_switches_reach_the_model_args():
         fused_hc=False,
         moe_decode_l1=False,
         moe_decode_glue=False,
+        fused_candidates=False,
     ).apply_to_args(args)
     cfg = MoEConfig.from_args(args)
     assert not (cfg.sparse_prefill or cfg.multicore_router or cfg.fused_shared_expert or args.gdn_decode_fused)
     assert not (cfg.decode_l1 or cfg.decode_glue)
     assert not args.hc_fused and not args.boundary_fused
+    assert not args.fused_candidates
 
 
 # An environment read of a variable: os.environ.get("X" / os.getenv("X" / os.environ["X" / .setdefault("X".
@@ -320,6 +324,7 @@ def _model(layers, slots=True):
         async_tp_reducer=SimpleNamespace(enabled=False),
         prefill_chunk=1024,
         n_layers=len(layers),
+        fused_candidates=True,
     )
 
 
@@ -357,6 +362,7 @@ def test_active_config_reads_the_built_model(monkeypatch):
         "gdn_decode_fused": "on",
         "gdn_state": "fp32",
         "tiled_ple": "off",
+        "fused_candidates": "on",
         "kv_cache": "fp8_e4m3",
         "trace_region_mb": 700,
         "prefill_chunk": 1024,
@@ -408,6 +414,7 @@ def test_async_tp_reduce_is_for_the_row_layout_only(monkeypatch):
     row = _model(_cycle(), slots=False)
     row.async_tp_reducer.enabled = True
     assert rc.active_config(row, traced=False)["async_tp_reduce"] == "on"
+    assert rc.active_config(row, traced=False)["fused_candidates"] == "n/a", "slot decode only"
 
 
 def test_a_layer_that_differs_shows_as_mixed(monkeypatch):

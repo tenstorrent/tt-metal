@@ -31,6 +31,13 @@ import torch
 CANDIDATES_PER_CHIP = 64
 # The largest top_k served from the candidates (the model's generation_config default is 20).
 MAX_CANDIDATE_TOP_K = 32
+# The path a user's decode token takes (sample_step; TokenSampler.path_counts and .step_paths): the device greedy id,
+# the candidates, or the full logits because of the request's parameters or because of bf16 ties at the top-k cut.
+PATH_GREEDY = "greedy"
+PATH_CANDIDATES = "candidates"
+PATH_FULL_NEEDS_LOGITS = "full_needs_logits"
+PATH_FULL_TIES = "full_ties"
+FULL_LOGITS_PATHS = (PATH_FULL_NEEDS_LOGITS, PATH_FULL_TIES)
 SAMPLING_EPS = 1e-5  # vLLM: temperature below this is greedy
 BF16_REL_ULP = 2.0**-7  # bf16 keeps 8 significant bits: neighbouring values differ by at most this, relatively
 
@@ -91,10 +98,15 @@ def params_per_slot(sampling_params, n):
 
 def merge_candidates(ids, vals):
     """A user's candidates from its row's chips: ids (global vocabulary ids) and fp32 values [..., chips * K] ->
-    sorted by value descending, then id ascending (so the first is torch.argmax of the full logits)."""
-    order = torch.argsort(ids, dim=-1, stable=True)  # id ascending first: the value sort below is stable
+    sorted by value descending, then id ascending (so the first is torch.argmax of the full logits when they hold no
+    NaN). NaN values come last (after -inf), ids ascending: the candidate programs' order (tt/lm_head_topk.py
+    order_key)."""
+    order = torch.argsort(ids, dim=-1, stable=True)  # id ascending first: the value sorts below are stable
     ids, vals = ids.gather(-1, order), vals.gather(-1, order)
-    order = torch.argsort(vals, dim=-1, descending=True, stable=True)
+    nan = torch.isnan(vals)
+    order = torch.argsort(vals.masked_fill(nan, float("-inf")), dim=-1, descending=True, stable=True)
+    ids, vals, nan = ids.gather(-1, order), vals.gather(-1, order), nan.gather(-1, order)
+    order = torch.argsort(nan.to(torch.uint8), dim=-1, stable=True)  # NaN after -inf
     return ids.gather(-1, order), vals.gather(-1, order)
 
 
@@ -169,6 +181,8 @@ class TokenSampler:
         # Decode tokens per path since the last report (take_path_counts): greedy, candidates, and the full-logits
         # fallback split by cause (needs_logits: the request's parameters; ties: bf16 ties at the top-k cut).
         self.path_counts = Counter()
+        # The path of each user of the last sample_step: {(row, col): PATH_*}.
+        self.step_paths = {}
 
     def take_path_counts(self):
         """The path counts since the last call, then reset."""
@@ -237,17 +251,24 @@ def sample_step(outputs, requests, sampler):
     """The tokens of one decode step. outputs: the step's DecodeStepOutputs (greedy() [rows, cols], candidates() (ids,
     values) [rows, cols, chips, K], logits() [rows, cols, vocab]); requests: {(row, col): SlotRequest} of the active
     slots -> ({(row, col): token id}, {(row, col): logprob of it, or None}). Reads back only what the step's requests
-    need: the greedy ids, the candidates, and the full logits only for the requests the candidates cannot serve."""
+    need: the greedy ids, the candidates, and the full logits only for the requests the candidates cannot serve. Each
+    user's path: sampler.step_paths."""
     tokens, logprobs, full = {}, {}, []
     greedy_ids = candidates = None
+    paths = sampler.step_paths = {}
+
+    def took(chip, path):
+        paths[chip] = path
+        sampler.path_counts[path] += 1
+
     for chip, req in requests.items():
         p = req.params
         logprobs[chip] = None
         if sampler.needs_logits(p):
             full.append(chip)
-            sampler.path_counts["full_needs_logits"] += 1
+            took(chip, PATH_FULL_NEEDS_LOGITS)
         elif p.greedy:
-            sampler.path_counts["greedy"] += 1
+            took(chip, PATH_GREEDY)
             if greedy_ids is None:
                 greedy_ids = outputs.greedy()
             tokens[chip] = int(greedy_ids[chip])
@@ -259,10 +280,10 @@ def sample_step(outputs, requests, sampler):
             token = sampler.from_candidates(req.slot, p, merged_ids, merged_vals, vals)
             if token is None:
                 full.append(chip)
-                sampler.path_counts["full_ties"] += 1
+                took(chip, PATH_FULL_TIES)
             else:
                 tokens[chip] = token
-                sampler.path_counts["candidates"] += 1
+                took(chip, PATH_CANDIDATES)
     if full:
         logits = outputs.logits()
         for chip in full:

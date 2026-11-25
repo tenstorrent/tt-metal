@@ -26,6 +26,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_SPARSE_FABRIC2D        | fabric-2D dispatch / combine (sparse MoE)  | 1       |
 | QWEN38_FABRIC_PAYLOAD_BYTES   | fabric packet payload (bytes, experiments) | -       |
 | QWEN38_DECODE_MATMUL_CONFIGS  | tuned decode matmul configs (slot layout)  | 1       |
+| QWEN38_FUSED_CANDIDATES       | sampling candidates from one program pair  | 1       |
 | QWEN38_TRACE_REGION_SIZE      | trace region the traced decode needs       | 700 MB  |
 | QWEN38_HF_OVERRIDES           | RoPE without vLLM (none: config.json's)    | YaRN    |
 | QWEN38_PREFIX_CACHE           | prefix caching on the vLLM server          | 0       |
@@ -99,6 +100,9 @@ FABRIC_PAYLOAD_BYTES_ENV = "QWEN38_FABRIC_PAYLOAD_BYTES"
 # Program configs for the skinny decode matmuls from tt/matmul_configs.py (DECODE_CONFIGS) instead of the default
 # matmul program (the MoE, QSA indexer, GDN and one-user-per-chip attention projections); prefill keeps the default.
 DECODE_MATMUL_CONFIGS_ENV = "QWEN38_DECODE_MATMUL_CONFIGS"
+# The sampling candidates of a decode step from the LM-head candidate programs (tt/lm_head_topk.py LMCandidatesOp)
+# instead of the typecast / pad / bf16 top-k / typecast / untilize / gather chain (RunConfig.fused_candidates).
+FUSED_CANDIDATES_ENV = "QWEN38_FUSED_CANDIDATES"
 GDN_STATE_BF16_ENV = "QWEN35_GDN_STATE_BF16"
 GDN_DECODE_BF16_ENV = "QWEN35_GDN_DECODE_BF16"
 # Prefix caching on the vLLM server (tt/prefix_cache.py), opt-in until it is validated on the Galaxy: the vLLM wrapper
@@ -134,6 +138,7 @@ SWITCH_ENVS = (
     PREFIX_CACHE_ENV,
     PREFIX_CACHE_SNAPSHOTS_ENV,
     DECODE_MATMUL_CONFIGS_ENV,
+    FUSED_CANDIDATES_ENV,
 )
 
 # The model card's YaRN (factor 4 over 262,144 positions = 1,048,576), as the serving spec's --hf-overrides.
@@ -361,6 +366,15 @@ class RunConfig:
     # the Galaxy at its serving-decode shape; prefill keeps its configs, and so does the one-user-per-row layout
     # (tt/decoder_layer.py with_layout_decode_configs, projection_decode_configs).
     decode_matmul_configs: bool = True
+    # TEN-115 2A: a sampled step's candidates (each chip's 64 best logits per user, index + exact fp32 value) from two
+    # programs on the fp32 logits (tt/lm_head_topk.py LMCandidatesOp: per-core top-64 by exact fp32 order keys, then a
+    # per-chip merge) instead of typecast, pad, bf16 top-64, typecast, untilize and gather. Same outputs (layout, dtype,
+    # shape) for _candidates_host; the selection is exact in fp32 rather than bf16. On: Galaxy 2026-11-18, exact against
+    # torch's stable top-64 on 32 chips and in a trace replay; per call 24.6 -> 2.6 ms traced (26.6 -> 4.3 ms eager +
+    # read), 4-layer traced sampled step (T 1.0, top_k 20, top_p 0.95) 44.53 -> 21.84 ms vs 14.68 ms greedy
+    # (tests/test_galaxy_lm_candidates.py). Through the 48 layers in the serving form (traced decode, mixed greedy /
+    # sampled users, 1 / 8 / 32 active slots, prefix-cache resume): test_fused_candidates_serving_48_layers.
+    fused_candidates: bool = True
 
     @classmethod
     def from_env(cls, environ=None):
@@ -400,6 +414,7 @@ class RunConfig:
             split_min_tokens=int(_environ(environ).get(SPLIT_MIN_TOKENS_ENV) or cls.split_min_tokens),
             sparse_fabric2d=env_flag(SPARSE_FABRIC2D_ENV, default=True, environ=environ),
             decode_matmul_configs=env_flag(DECODE_MATMUL_CONFIGS_ENV, default=True, environ=environ),
+            fused_candidates=env_flag(FUSED_CANDIDATES_ENV, default=True, environ=environ),
         )
 
     def apply_to_args(self, args):
@@ -407,7 +422,7 @@ class RunConfig:
         into Qwen38GatedDeltaNet(decode_fused=...), the moe_* fields into MoEConfig.from_args, args.hc_fused into
         HyperConnection(fused=...), decode_matmul_configs into the MoE, QSA indexer, GDN and attention decode configs,
         args.boundary_fused into the layer's DecodeBoundary); the weight loaders and layers read
-        args.fused_input_proj."""
+        args.fused_input_proj, the model args.fused_candidates."""
         args.gdn_decode_fused = self.gdn_decode_fused
         args.fused_input_proj = self.fused_projections
         args.ngram_preload = self.ngram_preload
@@ -425,6 +440,7 @@ class RunConfig:
         # The QSA indexer (IndexerConfig.from_args), the GDN and attention projections
         # (decoder_layer.projection_decode_configs).
         args.decode_matmul_configs = self.decode_matmul_configs
+        args.fused_candidates = self.fused_candidates
 
     def as_dict(self):
         return asdict(self)
@@ -548,6 +564,8 @@ def active_config(model, traced, sample_on_device=False):
         "gdn_decode_fused": _on_off(_same(bool(g.decode_fused) for g in gdn)),
         "gdn_state": _same(_state_dtype(g) for g in gdn) or "n/a",
         "tiled_ple": _on_off(_same(bool(p.use_tiled_conv) for p in ple)),
+        # n/a in the row layout: the sampling candidates are a slot-decode output.
+        "fused_candidates": _on_off(getattr(model, "fused_candidates", None)) if model.slots is not None else "n/a",
         "kv_cache": _same(str(d).split(".")[-1].lower() for d in kv if d is not None) or "n/a",
         # The region the mesh has (the server's comes from the serving spec), else the one the model expects.
         "trace_region_mb": (trace_region_bytes(model.mesh) if hasattr(model, "mesh") else TRACE_REGION_SIZE) >> 20,
