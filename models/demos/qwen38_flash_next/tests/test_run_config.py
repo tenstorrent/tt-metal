@@ -49,6 +49,8 @@ def test_defaults_without_any_variable():
         "sparse_fabric2d": True,
         "decode_matmul_configs": True,
         "fused_candidates": True,
+        "device_token_feedback": True,
+        "device_sampling": False,
     }
     assert rc.trace_region_size({}) == rc.DEFAULT_TRACE_REGION_SIZE == 700 << 20
     assert rc.hf_overrides({}) is None
@@ -73,6 +75,8 @@ def test_defaults_without_any_variable():
         (rc.SLOT_PREFILL_CACHE_ENV, "slot_prefill_cache"),
         (rc.DECODE_MATMUL_CONFIGS_ENV, "decode_matmul_configs"),
         (rc.FUSED_CANDIDATES_ENV, "fused_candidates"),
+        (rc.DEVICE_TOKEN_FEEDBACK_ENV, "device_token_feedback"),
+        (rc.DEVICE_SAMPLING_ENV, "device_sampling"),
     ],
 )
 def test_each_switch_reads_its_variable(env, field):
@@ -325,6 +329,8 @@ def _model(layers, slots=True):
         prefill_chunk=1024,
         n_layers=len(layers),
         fused_candidates=True,
+        device_token_feedback=True,
+        device_sampling=True,
     )
 
 
@@ -363,6 +369,8 @@ def test_active_config_reads_the_built_model(monkeypatch):
         "gdn_state": "fp32",
         "tiled_ple": "off",
         "fused_candidates": "on",
+        "device_token_feedback": "on",
+        "device_sampling": "on",
         "kv_cache": "fp8_e4m3",
         "trace_region_mb": 700,
         "prefill_chunk": 1024,
@@ -415,6 +423,7 @@ def test_async_tp_reduce_is_for_the_row_layout_only(monkeypatch):
     row.async_tp_reducer.enabled = True
     assert rc.active_config(row, traced=False)["async_tp_reduce"] == "on"
     assert rc.active_config(row, traced=False)["fused_candidates"] == "n/a", "slot decode only"
+    assert rc.active_config(row, traced=False)["device_token_feedback"] == "n/a", "slot decode only"
 
 
 def test_a_layer_that_differs_shows_as_mixed(monkeypatch):

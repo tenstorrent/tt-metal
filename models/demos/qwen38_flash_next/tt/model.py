@@ -43,6 +43,7 @@ from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
 from models.demos.qwen38_flash_next.tt.attention import full_head_tables
 from models.demos.qwen38_flash_next.tt.decoder_layer import Qwen38FlashNextDecoderLayer
 from models.demos.qwen38_flash_next.tt.device_memory import dram_line, dram_per_chip
+from models.demos.qwen38_flash_next.tt.device_sampling import DeviceSampler
 from models.demos.qwen38_flash_next.tt.gdn import gdn_state_dtype
 from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection, expand_streams
 from models.demos.qwen38_flash_next.tt.lm_head_topk import LMCandidatesOp
@@ -78,6 +79,8 @@ from models.tt_transformers.tt.ccl import TT_CCL
 
 # ensure_warm key of the sampling-candidate programs (one shape: a decode step's logits).
 CANDIDATES_WARM_KEY = ("candidates",)
+# ensure_warm key of the device draw's programs (tt/device_sampling.py; one shape: a step's candidates).
+DEVICE_SAMPLING_WARM_KEY = ("device sampling",)
 
 from .slot_gdn_inputs import PersistentSlotGDNInputs
 from .slot_ple_inputs import PersistentSlotPLEInputs
@@ -161,6 +164,57 @@ def _free_prefill_caches(attention):
         while cached:
             for t in cached.popitem()[1]:
                 ttnn.deallocate(t)
+
+
+# fp32 represents every integer below 2**24 exactly, so a global vocabulary id below it survives the device merge's fp32
+# rebase (greedy_merge_device_emulation).
+FP32_EXACT_INTEGERS = 1 << 24
+
+
+# Columns each chip's greedy candidate is padded to before the row's all_gather in the device merge
+# (_resolve_greedy_device): one DRAM-aligned row-major page of fp32 (64 B, Blackhole's DRAM alignment,
+# tt_metal/hw/inc/internal/tt-1xx/blackhole/noc/noc_parameters.h NOC_DRAM_READ_ALIGNMENT_BYTES, / 4 B). With aligned
+# pages ttnn.all_gather moves the bytes as they are; a 4 B page takes its composite path (all_gather.cpp
+# use_composite_all_gather), whose concat transposes the unaligned fp32 rows through a compute kernel that loses their
+# low mantissa bits, so values one fp32 ulp apart on different chips compared equal (Galaxy, 2026-11-18).
+GREEDY_GATHER_COLS = 16
+
+
+def greedy_part_starts(cols, part):
+    """The rebase row of the device merge: fp32 [1, 1, 1, cols * GREEDY_GATHER_COLS], chip c's block of
+    GREEDY_GATHER_COLS columns holding c * part (its first vocabulary id)."""
+    starts = torch.arange(cols, dtype=torch.float32).repeat_interleave(GREEDY_GATHER_COLS) * part
+    return starts.reshape(1, 1, 1, cols * GREEDY_GATHER_COLS)
+
+
+def greedy_merge_host(idx, val, part):
+    """The greedy merge Qwen38FlashNextModel._greedy_host runs on the read-back candidates: idx (index in the chip's
+    vocab part) and val (fp32 value) [rows, users, chips], chip c of a row holding vocabulary ids [c * part, (c + 1) *
+    part) -> greedy ids [rows, users] (long): per user the highest value over the row's chips, the lowest global id
+    among equal maxima, so the same ids as torch.argmax of the full logits."""
+    chips = idx.shape[-1]
+    ids = idx.long() + torch.arange(chips) * part  # global vocabulary index
+    best = val.max(dim=-1, keepdim=True).values
+    return torch.where(val == best, ids, torch.iinfo(torch.long).max).min(dim=-1).values
+
+
+def greedy_merge_device_emulation(idx, val, part):
+    """A torch emulation of the device greedy merge (Qwen38FlashNextModel._resolve_greedy_device), op for op: the same
+    inputs as greedy_merge_host -> greedy ids [rows, users] (long). Each chip's candidate is padded to
+    GREEDY_GATHER_COLS columns (value -inf, index 0) and the row's padded candidates are concatenated in chip order (the
+    all_gather, bit exact on aligned pages); the owner column is the argmax of the row (ttnn.argmax on fp32 compares
+    the bit patterns as integers: exact; the first maximum, so the lowest chip, whose part has the lowest ids, as
+    greedy_merge_host's lowest id; each chip's own argmax already took the lowest index of its part); the indices are
+    rebased to global ids in fp32 (idx + c * part, exact below FP32_EXACT_INTEGERS) and the owner's id is gathered (a
+    copy: exact) and cast to an integer id."""
+    chips = idx.shape[-1]
+    assert chips * part <= FP32_EXACT_INTEGERS, f"vocab {chips * part} not exact in fp32"
+    pad = GREEDY_GATHER_COLS - 1
+    values = torch.nn.functional.pad(val.float()[..., None], (0, pad), value=float("-inf")).flatten(-2)
+    index = torch.nn.functional.pad(idx.long()[..., None], (0, pad), value=0).flatten(-2)
+    owner = torch.argmax(values, dim=-1, keepdim=True)  # the first index of the maximum, as ttnn.argmax
+    rebased = index.float() + greedy_part_starts(chips, part).reshape(-1)
+    return rebased.gather(-1, owner)[..., 0].to(torch.int32).long()
 
 
 class Qwen38FlashNextModel:
@@ -328,6 +382,32 @@ class Qwen38FlashNextModel:
         # A decode step looks its RoPE rows up in this table on device (decode_slots_device). Allocated here: a tensor
         # allocated after a trace capture may sit where the trace keeps its temporaries.
         self._rope_table = args.rope_tables.device_table(mesh) if slot_users else None
+        # The first vocabulary id of each column's part, fp32 TILE [1, 1, 1, cols] on every chip: the device greedy
+        # merge rebases the row's candidates by it (_resolve_greedy_device). Allocated here, before any decode trace,
+        # with one user per chip whatever device_token_feedback says (a test switches it on a built model).
+        self._greedy_part_starts = (
+            ttnn.from_torch(
+                greedy_part_starts(self.cols, self.vocab // self.cols),
+                dtype=ttnn.float32,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+            )
+            if slot_users
+            else None
+        )
+        # The decode token ids in their own device tensor (SlotDecodeInputs.token_ids, shared by every QSA width's
+        # trace), written only when they change; off: inside token_pack (run_config.RunConfig.device_token_feedback).
+        self.device_token_feedback = run_config.device_token_feedback
+        # Sampled tokens drawn on device from the candidates (tt/device_sampling.py): needs the device token
+        # feedback (it combines the draw with the merged greedy ids and feeds the result back). Its persistent inputs
+        # are allocated here, before any decode trace, whatever the switches say (a test switches them on a built
+        # model).
+        self.device_sampling = run_config.device_sampling and self.device_token_feedback
+        self.device_sampler = (
+            DeviceSampler(mesh, self.rows, self.cols, self.vocab // self.cols, args.tp_axis) if slot_users else None
+        )
         self._decode_pack = None  # DecodePack of the decode inputs (decode_pack)
         self._token_pack = None  # DecodePack of the decode inputs that depend on the tokens (token_pack)
         self._row_split = None  # RowSplitMesh, built on the first prefill_row_split
@@ -434,9 +514,71 @@ class Qwen38FlashNextModel:
         # [rows, 1, users, chips]: user u of row r, the candidate of the row's chip c (vocab part c)
         idx_h = ttnn.to_torch(idx, mesh_composer=compose).reshape(self.rows, cols, cols).long()
         val_h = ttnn.to_torch(val, mesh_composer=compose).reshape(self.rows, cols, cols).float()
-        ids = idx_h + torch.arange(cols) * (self.vocab // cols)  # global vocabulary index
-        best = val_h.max(dim=-1, keepdim=True).values
-        return torch.where(val_h == best, ids, torch.iinfo(torch.long).max).min(dim=-1).values
+        return greedy_merge_host(idx_h, val_h, self.vocab // cols)
+
+    def _resolve_greedy_device(self, idx, val):
+        """_greedy_device's candidates -> the row's greedy token ids on device, uint32 ROW_MAJOR [1, cols] on every
+        chip of the row (the layout of _token_ids: the embedding of the next step takes it as it is), the same ids as
+        _greedy_host (op for op: greedy_merge_device_emulation). Device ops only (a decode trace captures them); the
+        caller owns the result. As upstream Flash-Next's resolve_greedy_lanes_on_device, without its tie-break
+        epsilon (an exact tie goes to the first maximum, the lowest chip): each chip's [1, 1, users, 1] candidate
+        columns are padded to GREEDY_GATHER_COLS (value -inf, index 0: one aligned page, so the all_gather copies the
+        fp32 bits exactly; see GREEDY_GATHER_COLS) and gathered along the row ([1, 1, users, chips * 16]); argmax over
+        the row picks the owner column (ROW_MAJOR fp32: its kernel compares the bit patterns as integers, exact; a TILE
+        reduction would see the tile padding); the indices are rebased to global ids by _greedy_part_starts in fp32 on
+        TILE (an exact SFPU add below FP32_EXACT_INTEGERS, broadcast over the users) and the owner's id is gathered (a
+        copy) on ROW_MAJOR; the [1, 1, users, 1] id column becomes the [1, cols] id row, cast to uint32 on TILE."""
+        TILE, RM, dram = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG
+        axis, users = self.args.tp_axis, self.cols
+        owned = []
+
+        def own(t):
+            owned.append(t)
+            return t
+
+        def own_new(out, source):  # out made from source: owned unless it shares source's buffer (freed with it)
+            if out.buffer_address() != source.buffer_address():
+                owned.append(out)
+            return out
+
+        def reshape(t, shape):  # a view of t (no copy) is freed with t, a copy is owned
+            return own_new(ttnn.reshape(t, shape), t)
+
+        try:
+            pad = ((0, 0), (0, 0), (0, 0), (0, GREEDY_GATHER_COLS - 1))
+            padded = own_new(ttnn.pad(val, pad, value=float("-inf")), val)  # fp32 [1, 1, users, 16]: an aligned page
+            values = own(ttnn.all_gather(padded, dim=3, cluster_axis=axis, memory_config=dram))  # [.., chips * 16]
+            owner = own(ttnn.argmax(values, dim=-1, keepdim=True))  # uint32 [1, 1, users, 1]: the first maximum
+            padded = own_new(ttnn.pad(idx, pad, value=0), idx)
+            index = own(ttnn.all_gather(padded, dim=3, cluster_axis=axis, memory_config=dram))  # uint32, the same
+            index_f32 = own(ttnn.typecast(own(ttnn.to_layout(index, TILE, memory_config=dram)), ttnn.float32))
+            rebased = own(ttnn.add(index_f32, self._greedy_part_starts, memory_config=dram))  # global ids, fp32 TILE
+            picked = own(ttnn.gather(own(ttnn.to_layout(rebased, RM, memory_config=dram)), dim=-1, index=owner))
+            row = reshape(picked, (1, 1, 1, users))  # the id column as a row
+            ids = own(ttnn.typecast(own(ttnn.to_layout(row, TILE, memory_config=dram)), ttnn.uint32))
+            ids = own(ttnn.to_layout(ids, RM, memory_config=dram))
+            out = ttnn.reshape(ids, (1, users))
+            if out.buffer_address() == ids.buffer_address():  # a view: ids' buffer is the result's
+                # By identity: list.remove compares with ==, which ttnn maps to an on-device ttnn.eq.
+                owned[:] = [t for t in owned if t is not ids]
+        finally:
+            for t in owned:
+                ttnn.deallocate(t)
+        return out
+
+    def _greedy_ids_host(self, ids):
+        """_resolve_greedy_device's ids -> host [rows, cols] (long). Reads the 4 ids of every chip; the chips of a row
+        must agree (each merged the same gathered candidates)."""
+        return self._row_values_host(ids, 1)[0]
+
+    def _row_values_host(self, t, fields):
+        """A per-row uint32 tensor of `fields` values per user ([1, fields * cols] per chip, field-major), the same on
+        every chip of a row -> `fields` host tensors [rows, cols] (long). One read; the chips of a row must agree."""
+        compose = ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 1))
+        host = ttnn.to_torch(t, mesh_composer=compose).reshape(self.rows, self.cols, fields * self.cols).long()
+        if not torch.equal(host, host[:, :1].expand_as(host)):
+            raise RuntimeError(f"the chips of a mesh row disagree: {host.tolist()}")
+        return host[:, 0].reshape(self.rows, fields, self.cols).unbind(dim=1)
 
     def _candidates_device(self, logits, logits_rm):
         """Device logits (_logits_device) and their ROW_MAJOR copy (_greedy_device) -> each chip's CANDIDATES_PER_CHIP
@@ -473,21 +615,44 @@ class Qwen38FlashNextModel:
         are compiled in the decode traces' warm-up (warm_sampling_candidates), so this never compiles between trace
         replays; in an eager session the first call compiles them (with traces captured and no warm-up, ensure_warm
         raises)."""
-        keys = self.ensure_warm({CANDIDATES_WARM_KEY})
-        programs = self._program_count()
-        idx, val = self._candidates_device(logits, logits_rm)
-        self._check_no_new_programs(programs, "sampling candidates")
-        self._mark_warm(keys)
+        idx, val = self.candidates_device(logits, logits_rm)
         try:
             return self._candidates_host(idx, val)
         finally:
             ttnn.deallocate(idx)
             ttnn.deallocate(val)
 
-    def warm_sampling_candidates(self, logits, logits_rm):
-        """Compile the sampling-candidate programs on these logits (a decode trace's warm-up, before its capture)."""
+    def candidates_device(self, logits, logits_rm):
+        """_candidates_device with the warm check of sampling_candidates -> the device candidates (idx, val), which
+        the caller frees."""
         keys = self.ensure_warm({CANDIDATES_WARM_KEY})
-        for t in self._candidates_device(logits, logits_rm):
+        programs = self._program_count()
+        out = self._candidates_device(logits, logits_rm)
+        self._check_no_new_programs(programs, "sampling candidates")
+        self._mark_warm(keys)
+        return out
+
+    def device_sample(self, idx, val, greedy_ids):
+        """DeviceSampler.sample with the warm check of sampling_candidates -> (the step's tokens on device ([1, cols]
+        uint32 per chip), the read-back tensor ([1, 2 * cols] uint32 per chip: the tokens, then the users whose
+        candidates failed the coverage check)), which the caller frees."""
+        keys = self.ensure_warm({DEVICE_SAMPLING_WARM_KEY})
+        programs = self._program_count()
+        out = self.device_sampler.sample(idx, val, greedy_ids)
+        self._check_no_new_programs(programs, "device sampling")
+        self._mark_warm(keys)
+        return out
+
+    def warm_sampling_candidates(self, logits, logits_rm, greedy_ids=None):
+        """Compile the sampling-candidate programs on these logits (a decode trace's warm-up, before its capture), and
+        with device_sampling the device draw's on them and the step's merged greedy ids."""
+        shapes = {CANDIDATES_WARM_KEY} | ({DEVICE_SAMPLING_WARM_KEY} if self.device_sampling else set())
+        keys = self.ensure_warm(shapes)
+        idx, val = self._candidates_device(logits, logits_rm)
+        if self.device_sampling and greedy_ids is not None:
+            for t in self.device_sampler.sample(idx, val, greedy_ids):
+                ttnn.deallocate(t)
+        for t in (idx, val):
             ttnn.deallocate(t)
         self._mark_warm(keys)
 
@@ -2219,7 +2384,8 @@ class Qwen38FlashNextModel:
         """The DecodePack of a decode step's per-chip inputs that depend only on the positions and on which users take
         the step: the KV row to write (rows, SKIP: inactive), the RoPE table row of the attention (rope_pos), the
         row's users that take the step (flags, fp32 0 / 1: DecodeKeep) and the QSA indexer inputs (qsa.*,
-        SlotQSAIndexer.decode_fields). The token ids and the n-gram embeddings are packed apart (token_pack)."""
+        SlotQSAIndexer.decode_fields). The token ids and the n-gram embeddings are packed apart (token_pack), or the
+        token ids are in their own tensor (device_token_feedback)."""
         if self._decode_pack is None:
             widths = {"rows": 1, "rope_pos": 1, "flags": self.cols}
             indexer = self._indexer()
@@ -2231,10 +2397,11 @@ class Qwen38FlashNextModel:
 
     def token_pack(self):
         """The DecodePack of a decode step's per-chip inputs that depend on its tokens: the token ids of the chip's mesh
-        row (ids) and the PLE n-gram embeddings of the row's users (ngram.<layer>, bf16 values as fp32 bits,
-        user-major)."""
+        row (ids; not with device_token_feedback, where they have their own tensor, SlotDecodeInputs.token_ids) and the
+        PLE n-gram embeddings of the row's users (ngram.<layer>, bf16 values as fp32 bits, user-major). May have no
+        field (device_token_feedback without PLE layers): then there is no token_packed tensor."""
         if self._token_pack is None:
-            widths = {"ids": self.cols}
+            widths = {} if self.device_token_feedback else {"ids": self.cols}
             for layer in self._ple_layers():
                 assert layer.ngram.dtype in (None, ttnn.bfloat16), "packed n-gram embeddings are bf16"
                 widths[f"ngram.{layer.layer_idx}"] = self.cols * layer.ngram.cfg.embed_dim
@@ -2244,7 +2411,9 @@ class Qwen38FlashNextModel:
     def token_fields(self, tokens, active):
         """The host values of token_pack: {name: [rows, cols, width]}. Advances the active users' n-gram contexts."""
         rows, cols = self.rows, self.cols
-        fields = {"ids": tokens[:, None, :].expand(rows, cols, cols)}  # chip (r, c): the tokens of mesh row r
+        fields = {}
+        if not self.device_token_feedback:
+            fields["ids"] = tokens[:, None, :].expand(rows, cols, cols)  # chip (r, c): the tokens of mesh row r
         for layer in self._ple_layers():  # chip (r, c): the embeddings of mesh row r's users, user-major
             emb = layer.decode_ngram_values(tokens, active).float()  # bf16 values: exact in fp32
             fields[f"ngram.{layer.layer_idx}"] = emb.reshape(rows, 1, -1).expand(rows, cols, -1)
@@ -2295,24 +2464,41 @@ class Qwen38FlashNextModel:
         return inputs
 
     def decode_token_inputs(self, tokens, active, inputs):
-        """The inputs of a decode step that depend on its tokens -> written into inputs.token_packed (token_pack: the
-        token ids and every user's PLE n-gram embeddings; this advances the active users' n-gram contexts); one
-        host-to-device write, no device op."""
+        """The inputs of a decode step that depend on its tokens -> written into inputs.token_packed (token_pack: every
+        user's PLE n-gram embeddings, and the token ids without device_token_feedback; this advances the active users'
+        n-gram contexts) and, with device_token_feedback, the token ids into inputs.token_ids when they differ from the
+        ids it holds (feed_token_ids). No device op."""
         tokens = torch.as_tensor(tokens, dtype=torch.long).reshape(self.rows, self.cols)
         active = torch.as_tensor(active, dtype=torch.bool).reshape(self.rows, self.cols)
         self._check_tokens(tokens, "decode")
         inputs.tokens = tokens
         fields = self.token_fields(tokens, active)
-        inputs.write(self.mesh, "token_packed", self.token_pack().host_tensor(self.mesh, fields))
+        pack = self.token_pack()
+        if pack.fields:
+            inputs.write(self.mesh, "token_packed", pack.host_tensor(self.mesh, fields))
+        if self.device_token_feedback:
+            self.feed_token_ids(tokens, inputs.token_ids, active)
         return inputs
 
+    def feed_token_ids(self, tokens, token_ids, active):
+        """Host token ids [rows, cols] (long) of the users active [rows, cols] -> the device token-id tensor
+        (slots.DecodeTokenIds), written (every lane) only when it does not hold these ids on the active lanes already
+        (by its record). -> whether it was written."""
+        if token_ids.holds(tokens, active):
+            return False
+        token_ids.write(self.mesh, self._token_ids(tokens, on_device=False), tokens)
+        return True
+
     def _unpack_decode(self, inputs, owned):
-        """The step's device inputs from inputs.packed (decode_pack) and inputs.token_packed (token_pack), as the layers
+        """The step's device inputs from inputs.packed (decode_pack), inputs.token_packed (token_pack) and, with
+        device_token_feedback, inputs.token_ids (the ids as the embedding takes them, used in place), as the layers
         take them -> (ids, rows, cos, sin, QSADecodeInputs or None, DecodeKeep, {PLE layer: n-gram embeddings bf16 TILE
         [1, 1, users, E]}). Exact: slices, layout changes, bitcasts of the packed bits, RoPE rows copied from the
         table, 0 / 1 flags cast and complemented. Every tensor made with its own buffer goes into owned (the caller
-        frees them after the step); a reshape that is a view shares its source's buffer and is freed with it, so no
-        copy is made. In a trace these ops are replayed with the step."""
+        frees them after the step); one that shares its source's buffer is not: a reshape that is a view, and a
+        field that spans its whole pack (ttnn.slice of the whole tensor returns the tensor itself, slice.cpp no-op
+        check; the token pack is one n-gram field with device_token_feedback), whose buffer is the persistent input
+        the trace reads. In a trace these ops are replayed with the step."""
         pack, packed = self.decode_pack(), inputs.packed
         TILE, RM, F32 = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT, ttnn.float32
 
@@ -2320,27 +2506,32 @@ class Qwen38FlashNextModel:
             owned.append(t)
             return t
 
-        def reshape(t, shape):  # t owned: a view of it (no copy) is freed with it, a copy is owned
-            out = ttnn.reshape(t, shape)
-            if out.buffer_address() != t.buffer_address():
+        def own_new(out, source):  # out made from source: owned unless it shares source's buffer (freed with it)
+            if out.buffer_address() != source.buffer_address():
                 owned.append(out)
             return out
 
-        tiled = own(ttnn.to_layout(packed, TILE))  # TILE fields are sliced from here (their offsets are tile aligned)
+        def reshape(t, shape):  # a view of t (no copy) is freed with t, a copy is owned
+            return own_new(ttnn.reshape(t, shape), t)
+
+        tiled = own_new(ttnn.to_layout(packed, TILE), packed)  # TILE fields are sliced from here (tile aligned)
 
         def rm(name):  # uint32 ROW_MAJOR [1, 1, 1, width]
-            return own(pack.field(packed, name))
+            return own_new(pack.field(packed, name), packed)
 
         def tile(name, dtype=None):  # TILE [1, 1, 1, width], uint32 or its bits as dtype
-            t = own(pack.field(tiled, name))
-            return t if dtype is None else own(ttnn.bitcast(t, dtype))
+            t = own_new(pack.field(tiled, name), tiled)
+            return t if dtype is None else own_new(ttnn.bitcast(t, dtype), t)
 
-        tokens, token_packed = self.token_pack(), inputs.token_packed
+        tokens = self.token_pack()
 
         def token_rm(name):  # uint32 ROW_MAJOR [1, 1, 1, width] of token_pack
-            return own(tokens.field(token_packed, name))
+            return own_new(tokens.field(inputs.token_packed, name), inputs.token_packed)
 
-        ids = reshape(token_rm("ids"), (1, self.cols))  # _token_ids' layout: [1, cols] per mesh row
+        if self.device_token_feedback:
+            ids = inputs.token_ids.tensor  # _token_ids' layout already; not owned: it outlives the step
+        else:
+            ids = reshape(token_rm("ids"), (1, self.cols))  # _token_ids' layout: [1, cols] per mesh row
         rows = rm("rows")
         dim = self.args.rope_tables.dim
 
@@ -2379,15 +2570,19 @@ class Qwen38FlashNextModel:
         ngram = {}
         for layer in self._ple_layers():
             bits = reshape(token_rm(f"ngram.{layer.layer_idx}"), (1, 1, users, layer.ngram.cfg.embed_dim))
-            values = own(ttnn.bitcast(own(ttnn.to_layout(bits, TILE)), F32))
+            tiled_bits = own_new(ttnn.to_layout(bits, TILE), bits)
+            values = own_new(ttnn.bitcast(tiled_bits, F32), tiled_bits)
             ngram[layer.layer_idx] = own(ttnn.typecast(values, ttnn.bfloat16))  # exact: the values are bf16
         return ids, rows, cos, sin, qsa, keep, ngram
 
     def decode_slots_device(self, inputs):
         """One decode step on device from its inputs (decode_inputs) -> (device logits [1, 1, cols, vocab / cols] per
-        chip, each chip's greedy candidate (index, value) per user and the logits ROW_MAJOR (_greedy_device)). The greedy reduction is always
-        computed (cheap); the sampling candidates are not (a 64K-wide top-k per user, ~55 ms per 48-layer step at
-        batch 32): DecodeStepOutputs.candidates computes them from the logits only for steps that sample. The same
+        chip, each chip's greedy candidate (index, value) per user and the logits ROW_MAJOR (_greedy_device)), and with
+        device_token_feedback the row's greedy ids (_resolve_greedy_device), which the step also copies into
+        inputs.token_ids: the next step embeds them unless the host writes other ids (feed_token_ids). The greedy
+        reduction is always computed (cheap); the sampling candidates are not (a 64K-wide top-k per user, ~55 ms per
+        48-layer step at batch 32): DecodeStepOutputs.candidates computes them from the logits only for steps that
+        sample. The same
         ops every step for one QSA width: a decode trace captures this, the unpacking of the inputs included.
         Positions are not advanced (the caller does, after the step)."""
         owned = []
@@ -2413,7 +2608,12 @@ class Qwen38FlashNextModel:
         finally:
             for t in owned:
                 ttnn.deallocate(t)
-        return (logits, *self._greedy_device(logits))
+        idx, val, logits_rm = self._greedy_device(logits)
+        if not self.device_token_feedback:
+            return logits, idx, val, logits_rm
+        ids = self._resolve_greedy_device(idx, val)
+        ttnn.copy(ids, inputs.token_ids.tensor)  # the device token feedback: the next step's ids
+        return logits, idx, val, logits_rm, ids
 
     def _run_slot_layers(self, step, n_layers=None):
         """The row residual of the pass (after the first n_layers layers, default all): user c's tokens in segment c,
@@ -2441,30 +2641,78 @@ class Qwen38FlashNextModel:
 
 
 class DecodeStepOutputs:
-    """The device outputs of one decode step (decode_slots_device: logits, greedy index / value, ROW_MAJOR logits),
-    read back on demand:
+    """The device outputs of one decode step (decode_slots_device: logits, greedy index / value, ROW_MAJOR logits, and
+    the merged greedy ids with device_token_feedback), read back on demand:
     greedy() the greedy ids, candidates() the sampling candidates (computed from the logits on call), logits() the
     full logits. Read them before the next step of a trace replay overwrites them. owned: close() frees them (an
-    eager step); a trace's outputs stay with the trace."""
+    eager step); a trace's outputs stay with the trace. token_ids / stamp: the trace's shared token ids and their
+    stamp right after this step's replay (DecodeTokenIds.replayed): greedy() records the ids it reads as what the
+    tensor holds, so the next step writes none when its tokens are these ids."""
 
-    def __init__(self, model, tensors, owned):
+    def __init__(self, model, tensors, owned, token_ids=None, stamp=None):
         self.model = model
         self.tensors = tensors
         self.owned = owned
+        self.token_ids, self.stamp = token_ids, stamp
+        self._candidates = None  # the device candidates (idx, val), made on the first candidates() / sampled()
 
     def logits(self):
         """-> [rows, cols, vocab] fp32."""
         return self.model._logits_compose(self.model.decode_logits_read(self.tensors[3]))
 
     def greedy(self):
-        """-> greedy token ids [rows, cols] (long), the same as torch.argmax of the full logits."""
-        return self.model._greedy_host(self.tensors[1], self.tensors[2])
+        """-> greedy token ids [rows, cols] (long), the same as torch.argmax of the full logits. With
+        device_token_feedback the ids merged on device (one [1, cols] read per chip), else the candidates merged on the
+        host (_greedy_host)."""
+        if not self.model.device_token_feedback:
+            return self.model._greedy_host(self.tensors[1], self.tensors[2])
+        ids = self.model._greedy_ids_host(self.tensors[4])
+        if self.token_ids is not None:
+            self.token_ids.record(ids, self.stamp)
+        return ids
+
+    def candidate_tensors(self):
+        """The step's device candidates (idx, val; Qwen38FlashNextModel._candidates_device), made once."""
+        if self._candidates is None:
+            self._candidates = self.model.candidates_device(self.tensors[0], self.tensors[3])
+        return self._candidates
 
     def candidates(self):
         """-> (global ids, fp32 values), each [rows, cols, chips, CANDIDATES_PER_CHIP] (tt/sampling.py)."""
-        return self.model.sampling_candidates(self.tensors[0], self.tensors[3])
+        return self.model._candidates_host(*self.candidate_tensors())
+
+    def sampled(self, requests):
+        """The step's tokens drawn on device (tt/device_sampling.py) for requests {(row, col): UserParams} (each
+        device_samplable), the merged greedy ids for every other user -> (ids [rows, cols] (long), uncovered [rows,
+        cols] (bool): the device users whose candidates may miss a kept logit (sampling.candidates_cover on device);
+        their ids are the device draw, which sampling.sample_step replaces by a draw from the full logits). One read.
+        The ids are copied into the trace's shared token ids (the next step embeds them) and recorded as what they
+        hold, like greedy(). The step's seeds are written first unless they were written ahead, the next step's right
+        after the draw."""
+        model = self.model
+        sampler = model.device_sampler
+        assert model.device_sampling, "device sampling is off (run_config QWEN38_DEVICE_SAMPLING)"
+        sampler.set_requests(requests)
+        positions = model.slots.position.clone()  # the tokens before the one drawn (the step moved them on)
+        sampler.write_seeds(positions)
+        ids, readback = model.device_sample(*self.candidate_tensors(), self.tensors[4])
+        try:
+            if self.token_ids is not None:
+                ttnn.copy(ids, self.token_ids.tensor)  # the device token feedback: the next step's ids
+            host, uncovered = model._row_values_host(readback, 2)
+        finally:
+            ttnn.deallocate(ids)
+            ttnn.deallocate(readback)
+        if self.token_ids is not None:
+            self.token_ids.record(host, self.stamp)
+        sampler.write_seeds(positions + 1)  # ahead, behind the draw on the queue: the next step of the same users
+        return host, uncovered.bool()
 
     def close(self):
+        if self._candidates is not None:
+            for t in self._candidates:
+                ttnn.deallocate(t)
+            self._candidates = None
         if self.owned:
             for t in self.tensors:
                 ttnn.deallocate(t)

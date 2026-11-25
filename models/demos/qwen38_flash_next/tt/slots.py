@@ -262,20 +262,86 @@ class DecodePack:
         return ttnn.slice(packed, (0, 0, 0, offset), (1, 1, 1, offset + width))
 
 
+class DecodeTokenIds:
+    """The token ids a decode step embeds, in one persistent device tensor (uint32 ROW_MAJOR [1, cols] per mesh row:
+    mesh row r holds the tokens of its users, Qwen38FlashNextModel._token_ids), and the host's record of the ids it
+    holds (held, int64 [rows, cols]; None: unknown). Qwen38FlashNextModel.feed_token_ids writes the caller's ids only
+    when they differ from the record (upstream Flash-Next's feed_token_row). A decode step with device token feedback
+    (TEN-111) writes its greedy ids into the tensor itself (Qwen38FlashNextModel.decode_slots_device): its replay makes
+    the record unknown (replayed) until the host reads those ids (record), so a step whose tokens are those ids writes
+    nothing. A traced decode keeps one, shared by the traces of every QSA width (a step may replay another width's
+    trace than the one before; tt/slot_trace.py); an eager step has its own. writes: host-to-device writes made into
+    the tensor; stamp: changes whenever the contents may (a write, a replay), so a read of an older replay's ids is not
+    recorded."""
+
+    def __init__(self):
+        self.tensor = None
+        self.held = None
+        self.writes = 0
+        self.stamp = 0
+
+    def holds(self, tokens, active):
+        """Whether the tensor holds these ids [rows, cols] on the active lanes (by the record). The ids of an inactive
+        lane do not enter the step's results (its flags hold every state it would update, its outputs are unused), so
+        they are not compared: the device writes its own greedy id there, the caller passes anything."""
+        return self.tensor is not None and self.held is not None and torch.equal(self.held[active], tokens[active])
+
+    def write(self, mesh, host, tokens):
+        """host: the ids as a host tensor (mesh-mapped, Qwen38FlashNextModel._token_ids(on_device=False)), tokens: the
+        same ids [rows, cols] -> the device tensor: allocated on the first write, then written in place on DECODE_CQ
+        (SlotDecodeInputs.write). The record is unknown while the write is in flight, so a write that raises leaves
+        the next step writing again."""
+        self.held = None
+        self.writes += 1
+        self.stamp += 1
+        if self.tensor is None:
+            self.tensor = ttnn.to_device(host, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG, queue_id=DECODE_CQ)
+        else:
+            ttnn.copy_host_to_device_tensor(host, self.tensor, cq_id=DECODE_CQ)
+        self.held = tokens.clone()
+
+    def invalidate(self):
+        """The tensor's contents are no longer known (a capture or a failed step may have changed them): the next step
+        writes its ids."""
+        self.held = None
+        self.stamp += 1
+
+    def replayed(self):
+        """A step that writes the tensor on device was launched: the contents are unknown until record. -> the stamp
+        of its ids (for record)."""
+        self.invalidate()
+        return self.stamp
+
+    def record(self, ids, stamp):
+        """The ids [rows, cols] read back from the step whose replayed() returned stamp: what the tensor holds, unless
+        it changed since (a later write or replay)."""
+        if stamp == self.stamp:
+            self.held = ids.clone()
+
+    def free(self):
+        if self.tensor is not None:
+            ttnn.deallocate(self.tensor)
+        self.tensor = self.held = None
+
+
 class SlotDecodeInputs:
     """The device inputs of one decode step of the slots (Qwen38FlashNextModel.decode_inputs), two packed per-chip
     rows (DecodePack): the inputs that depend only on the positions ("packed": KV rows, RoPE positions, QSA indexer
-    inputs, which users take the step) and those that depend on the tokens ("token_packed": token ids, the users' PLE
-    n-gram embeddings). The step unpacks them on device (Qwen38FlashNextModel.decode_slots_device). Eager decode builds
-    a set per step; a traced decode keeps one and writes every step's values into the same tensors (write), so the
-    trace keeps reading them where it was captured. tokens / positions / active: the step's host view; width: its QSA
-    block columns; writes: host-to-device writes made into these tensors."""
+    inputs, which users take the step) and those that depend on the tokens ("token_packed": the users' PLE n-gram
+    embeddings, and the token ids unless the model has device_token_feedback); with device_token_feedback the token ids
+    are in token_ids (DecodeTokenIds). The step unpacks them on device (Qwen38FlashNextModel.decode_slots_device). Eager
+    decode builds a set per step; a traced decode keeps one per QSA width and writes every step's values into the same
+    tensors (write), so the trace keeps reading them where it was captured; its widths share one token_ids (given
+    here, freed by its owner, not by free()). tokens / positions / active: the step's host view; width: its QSA block
+    columns; writes: host-to-device writes made into these tensors (token_ids counts its own)."""
 
-    def __init__(self):
+    def __init__(self, token_ids=None):
         self.tensors = {}
         self.tokens = self.positions = self.active = None
         self.width = None
         self.writes = 0
+        self.owns_token_ids = token_ids is None
+        self.token_ids = DecodeTokenIds() if token_ids is None else token_ids
 
     def __getattr__(self, name):
         tensors = self.__dict__.get("tensors", {})
@@ -298,3 +364,5 @@ class SlotDecodeInputs:
         for t in self.tensors.values():
             ttnn.deallocate(t)
         self.tensors = {}
+        if self.owns_token_ids:
+            self.token_ids.free()

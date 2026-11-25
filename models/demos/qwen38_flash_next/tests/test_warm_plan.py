@@ -280,6 +280,8 @@ class FakeModel:
         self.mesh = None
         self.slots = object()
         self.layers = []
+        # The token ids inside the packed inputs (tests/test_device_token_feedback.py captures with the shared ids).
+        self.device_token_feedback = False
         self.steps = 0
         self.tensors = []  # every input tensor allocated
         self._warm_shapes = set()  # read by the capture (variants already warm skip their warm-up step)
@@ -423,6 +425,8 @@ def _candidates_model(monkeypatch):
     m._check_no_new_programs = lambda programs, what: None
     m._candidates_device = lambda logits, logits_rm: (SimpleNamespace(name="idx"), SimpleNamespace(name="val"))
     m._candidates_host = lambda idx, val: ("ids", "values")
+    m.candidates_device = lambda logits, logits_rm: Qwen38FlashNextModel.candidates_device(m, logits, logits_rm)
+    m.device_sampling = False  # (tests/test_device_sampling.py warms the device draw)
     return m
 
 
