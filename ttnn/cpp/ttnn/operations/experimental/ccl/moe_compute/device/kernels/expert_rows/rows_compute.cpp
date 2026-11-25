@@ -661,6 +661,9 @@ FORCE_INLINE void down_projection(
 }  // namespace
 
 void kernel_main() {
+    if (get_arg_val<uint32_t>(0) == expert_rows::idle_core) {
+        return;
+    }
     const CoreGroups groups{
         .column_groups = get_arg_val<uint32_t>(0),
         .output_groups = get_arg_val<uint32_t>(1),

@@ -62,6 +62,10 @@ std::vector<uint32_t> source_rows(
 // Reader runtime args 5..6, which override_runtime_arguments patches: the layer's W0/W1 and W2 (the bank address of
 // the layer's first expert), offsets into the weights that move with layer_id.
 constexpr uint32_t kReaderLayerWeightArgs = 5;
+// Per-core runtime args of the reader (the core index at kReaderCoreIndexArg) and of the writer before its group mask
+// (the expert group at kWriterGroupArg): an idle core's args put expert_rows::idle_core there.
+constexpr uint32_t kReaderArgs = 21, kReaderCoreIndexArg = 12;
+constexpr uint32_t kWriterArgs = 9, kWriterGroupArg = 7;
 // The bank address of `layer` of prepared weights whose (layer, expert) holds tiles_per_expert tiles per bank.
 uint32_t layer_address(const ttnn::Tensor& weights, uint32_t layer, uint32_t local_experts, uint32_t tiles_per_expert) {
     const uint64_t address = uint64_t{weights.buffer()->address()} +
@@ -374,8 +378,10 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
     for (const auto& member : plan.cores) {
         all_cores.push_back(member.core);
     }
-    const CoreRangeSet all_set = CoreRangeSet(ttsl::Span<const CoreCoord>(all_cores));
     const std::vector<uint32_t> all_mask = core_mask(all_cores, grid);
+    // CBs, semaphores and kernels on the whole worker grid: one core range, so that each launch writes each of them
+    // with one multicast; the cores outside the plan get idle runtime args (expert_rows::idle_core) and return.
+    const CoreRangeSet all_set(CoreRange(CoreCoord(0, 0), CoreCoord(grid.x - 1, grid.y - 1)));
 
     // circular buffers: x chunk slots, row tiles of activated and intermediate tiles per job; with several chunks per
     // job FP32 (or 16-bit DEST) partials
@@ -767,6 +773,24 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
              half_column_of(member) ? 1u : 0u,
              member.half_output ? 1u : 0u,
              member.output_tiles});
+    }
+    for (uint32_t x = 0; x < grid.x; ++x) {
+        for (uint32_t y = 0; y < grid.y; ++y) {
+            const uint32_t linear_index = x * grid.y + y;
+            if (all_mask[linear_index / 32] & (1u << (linear_index % 32))) {
+                continue;
+            }
+            std::vector<uint32_t> reader_idle(kReaderArgs, 0), writer_idle(kWriterArgs + all_mask.size(), 0);
+            reader_idle[kReaderCoreIndexArg] = expert_rows::idle_core;
+            writer_idle[kWriterGroupArg] = expert_rows::idle_core;
+            tt::tt_metal::KernelDescriptor::RTArgList reader_args, writer_args;
+            reader_args.append(reader_idle);
+            writer_args.append(writer_idle);
+            desc.kernels[kRowsReaderKernelIdx].emplace_runtime_args(CoreCoord(x, y), reader_args);
+            desc.kernels[kRowsWriterKernelIdx].emplace_runtime_args(CoreCoord(x, y), writer_args);
+            desc.kernels[kRowsComputeKernelIdx].emplace_runtime_args(
+                CoreCoord(x, y), {expert_rows::idle_core, 0u, 0u, 0u, 0u, 0u});
+        }
     }
     return desc;
 }

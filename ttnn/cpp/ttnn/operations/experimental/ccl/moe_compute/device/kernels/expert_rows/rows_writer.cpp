@@ -362,6 +362,9 @@ void kernel_main() {
     const uint32_t output_tiles = get_arg_val<uint32_t>(arg++);  // real output tiles
     const uint32_t group = get_arg_val<uint32_t>(arg++);
     const uint32_t member = get_arg_val<uint32_t>(arg++);  // index of this core in its group
+    if (group == expert_rows::idle_core) {
+        return;
+    }
     const uint32_t group_mask_arg = arg;
 
     // cb_scratch: [x staging: tile_rows row_tiles rows of piece_row_stride][piece tiles: chunk_piece_max x row_tiles]

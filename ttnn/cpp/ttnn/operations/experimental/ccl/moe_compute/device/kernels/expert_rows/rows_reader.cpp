@@ -1090,6 +1090,9 @@ void kernel_main() {
     const bool half_output = get_arg_val<uint32_t>(arg++) == 1;
     [[maybe_unused]] const uint32_t output_tiles = get_arg_val<uint32_t>(arg++);        // real W2 output tiles
     [[maybe_unused]] const uint32_t first_column_group = get_arg_val<uint32_t>(arg++);  // in this ring position
+    if (core_index == expert_rows::idle_core) {
+        return;
+    }
     const CommonArgs common = common_args();
     const bool root = core_index == 0;
 
