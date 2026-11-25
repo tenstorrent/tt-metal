@@ -30,6 +30,7 @@ from loguru import logger
 import ttnn
 from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
+from models.demos.qwen38_flash_next.tt.fused import router_tail as fused_router_tail
 from models.demos.qwen38_flash_next.tt.matmul_configs import call_program_config
 from models.demos.qwen38_flash_next.tt.sparse_moe import SPARSE_MIN_TOKENS_PER_ROW, SparseRoutedExperts
 from models.tt_dit.utils.tensor import prepare_for_fused_swiglu
@@ -231,6 +232,9 @@ class MoEConfig:
     # 16 slices and a concat, and the routing-weighted sum over k is one matmul (weighted_sum_over_k) instead of the
     # weights' relayout, the multiply and the reduction.
     decode_glue: bool = False
+    # Decode (one tile row of tokens): the router tail after the router matmul as one program
+    # (tt/fused/router_tail.py) instead of the selection below; ROW_MAJOR uint16 ids, as all_to_all_dispatch takes them.
+    fused_router_tail: bool = False
     # Decode (one tile row of dispatched tokens): the routed gate / up projections on the program config of
     # tt/matmul_configs.py instead of the default matmul program.
     decode_matmul_configs: bool = False
@@ -257,6 +261,7 @@ class MoEConfig:
             fused_routed_swiglu_min_m=int(os.getenv("TT_QWEN38_FUSED_ROUTED_SWIGLU_MIN_M", "256")),
             decode_l1=getattr(args, "moe_decode_l1", False),
             decode_glue=getattr(args, "moe_decode_glue", False),
+            fused_router_tail=getattr(args, "moe_fused_router_tail", False),
             decode_matmul_configs=getattr(args, "moe_decode_matmul_configs", False),
         )
         kw.update(overrides)
@@ -273,10 +278,13 @@ ROUTER_MULTICORE = "multicore_topk16"
 ROUTER_TOPK = "topk"
 # Without norm_topk_prob: ttnn.topk over the softmax probabilities (multicore_router does not apply).
 ROUTER_TOPK_PROBS = "topk_probs"
+# Decode with fused_router_tail: softmax over all experts, top-k of the FP32 probabilities, renormalized, one program.
+ROUTER_FUSED_TAIL = "fused_tail"
 ROUTER_DESCRIPTIONS = {
     ROUTER_MULTICORE: "multicore TopK16 (topk_large_indices) -> Top10, FP32 logits gathered",
     ROUTER_TOPK: "BF16 ttnn.topk Top10, FP32 logits gathered",
     ROUTER_TOPK_PROBS: "ttnn.topk Top10 of the softmax probabilities",
+    ROUTER_FUSED_TAIL: "fused router tail: softmax, Top10 of the FP32 probabilities, renormalized, one program",
 }
 
 _LOGGED_PATHS = set()
@@ -345,6 +353,8 @@ class Qwen38MoE:
         self._select_router_logits = (
             self._select_router_logits_multicore if self._use_multicore_router else self._select_router_logits_standard
         )
+        # The fused router tail's index tiles and lane cores, made before any trace capture and owned by this MoE.
+        self._router_tail = fused_router_tail.prepare(mesh) if cfg.fused_router_tail else None
         rows, cols = mesh.shape
         nd = rows * cols
         if cfg.n_experts % nd != 0:
@@ -666,7 +676,16 @@ class Qwen38MoE:
                 dtype=ttnn.float32,
             )
 
-            if cfg.norm_topk_prob:
+            if cfg.fused_router_tail and fused_router_tail.supports(
+                logits, n_experts=cfg.n_experts, top_k=cfg.top_k, norm_topk_prob=cfg.norm_topk_prob
+            ):
+                self._count_router(ROUTER_FUSED_TAIL)
+                weights_rm, indices = fused_router_tail.router_tail(logits, self._router_tail, top_k=cfg.top_k)
+                # The k-sum (weighted_sum_over_k) takes TILE weights; the ids stay ROW_MAJOR uint16 for the dispatch.
+                weights = ttnn.to_layout(weights_rm, ttnn.TILE_LAYOUT)
+                ttnn.deallocate(weights_rm)
+
+            elif cfg.norm_topk_prob:
                 indices, kept = self._select_router_logits(logits)
 
                 weights_fp32 = ttnn.softmax(
@@ -740,14 +759,22 @@ class Qwen38MoE:
         mem = self._routed_memory_config(m)
 
         x_rm = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, memory_config=mem)
-        # topk already returns uint16 indices [1, 1, N, k], the dtype and shape all_to_all_dispatch expects.
-        idx_rm = ttnn.to_layout(ttnn.reshape(indices, (1, 1, n, k)), ttnn.ROW_MAJOR_LAYOUT, memory_config=mem)
-
-        # all_to_all_dispatch requires UINT16 expert indices.
-        if idx_rm.dtype != ttnn.uint16:
-            idx_u16 = ttnn.typecast(idx_rm, ttnn.uint16, memory_config=mem)
-            ttnn.deallocate(idx_rm)
-            idx_rm = idx_u16
+        # all_to_all_dispatch takes ROW_MAJOR uint16 indices [1, 1, N, k]. The fused router tail returns them in that
+        # form: use them as they are (the caller frees them); the other selections return TILE ids to convert.
+        own_idx = not (indices.layout == ttnn.ROW_MAJOR_LAYOUT and indices.dtype == ttnn.uint16)
+        if own_idx:
+            # topk already returns uint16 indices [1, 1, N, k], the dtype and shape all_to_all_dispatch expects.
+            idx_rm = ttnn.to_layout(ttnn.reshape(indices, (1, 1, n, k)), ttnn.ROW_MAJOR_LAYOUT, memory_config=mem)
+            # all_to_all_dispatch requires UINT16 expert indices.
+            if idx_rm.dtype != ttnn.uint16:
+                idx_u16 = ttnn.typecast(idx_rm, ttnn.uint16, memory_config=mem)
+                ttnn.deallocate(idx_rm)
+                idx_rm = idx_u16
+        else:
+            # Used as they are, without a reshape that could turn into a copy nobody frees.
+            if tuple(int(v) for v in indices.shape) != (1, 1, n, k):
+                raise ValueError(f"ROW_MAJOR uint16 expert ids must be [1, 1, {n}, {k}], got {list(indices.shape)}")
+            idx_rm = indices
 
         # Tokens of all ep_size rows of this column, gathered to the chips holding their experts. Both outputs stay in
         # DRAM: they share one memory config, and all_to_all_combine_untilize reads the metadata one DRAM bank at a time
@@ -761,7 +788,8 @@ class Qwen38MoE:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         ttnn.deallocate(x_rm)
-        ttnn.deallocate(idx_rm)
+        if own_idx:
+            ttnn.deallocate(idx_rm)
 
         h = ttnn.to_layout(ttnn.reshape(dispatched, (1, 1, m, cfg.hidden)), ttnn.TILE_LAYOUT, memory_config=mem)
         ttnn.deallocate(dispatched)
