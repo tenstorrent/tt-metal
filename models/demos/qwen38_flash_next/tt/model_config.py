@@ -21,7 +21,6 @@ from pathlib import Path
 from loguru import logger
 
 from models.demos.blackhole.qwen36.tt.model_config import Qwen36ModelArgs
-from models.demos.qwen38_flash_next.tt import decode_matmul
 from models.demos.qwen38_flash_next.tt.qwen4_exp_config import QWEN4_EXP_MODEL_TYPES, register_qwen4_exp_config
 from models.demos.qwen38_flash_next.tt.rope import (
     HF_OVERRIDES_ENV,
@@ -86,8 +85,6 @@ class Qwen38FlashNextModelArgs(Qwen36ModelArgs):
         self.hc_lowrank = text_config.hc_lowrank  # rank of the stream-mixing projection
         self.ple_layer_ids = [i - 1 for i in text_config.ple_layer_ids]  # config is 1-indexed
         self.indexer_budget = text_config.indexer_budget  # QSA keeps all tokens up to this context
-
-        self.decode_projection_configs = self._decode_matmul_configs(mesh_device)
 
         # MoE (every layer is sparse: 512 routed experts, top-10, plus a gated shared expert).
         self.moe_num_experts = getattr(text_config, "num_experts", 0) or 0
@@ -185,19 +182,6 @@ class Qwen38FlashNextModelArgs(Qwen36ModelArgs):
         self.act_dtype = ttnn.bfloat16
         if self.num_devices > 1:
             self._init_tp_config(mesh_device)
-
-    def _decode_matmul_configs(self, mesh_device):
-        """The 1D configs of the validated decode projections (tt/decode_matmul.py), or None: every decode projection
-        keeps its qwen36 path. Built only on the 2D mesh, where qwen36 turns its own decode configs off, whatever
-        QWEN38_DECODE_MATMUL_1D says: each call site reads the switch (decode_matmul.active_configs). proj_1d_decode
-        stays as qwen36 set it (each Qwen3.8 projection selects its config itself)."""
-        qwen36_decode_configs_off = mesh_device is not None and self.num_devices > 1 and self.is_2d_tp
-        if not qwen36_decode_configs_off:
-            return None
-        # The GDN out config replaces qwen36's _row_proj, skipping its DRAM-sharded branch (_out_sharded): it needs the
-        # interleaved out weight qwen36 loads on the 2D mesh.
-        assert getattr(self, "gdn_out_weight_memcfg", None) is None, "the GDN out 1D config needs an interleaved weight"
-        return decode_matmul.decode_matmul_configs(self, mesh_device.compute_with_storage_grid_size())
 
     def checkpoint(self):
         """The safetensors checkpoint, for streaming weights layer by layer (Qwen4ExpCheckpoint)."""

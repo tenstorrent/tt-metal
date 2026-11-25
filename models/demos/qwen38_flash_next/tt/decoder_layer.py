@@ -33,6 +33,7 @@ replaced here by the hyper-connections.
 
 import math
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import torch
@@ -44,9 +45,11 @@ from models.demos.qwen38_flash_next.tt.attention import Qwen38Attention
 from models.demos.qwen38_flash_next.tt.fused.boundary import GATHER, REDUCE, DecodeBoundary
 from models.demos.qwen38_flash_next.tt.gdn import Qwen38GatedDeltaNet
 from models.demos.qwen38_flash_next.tt.hyper_connection import HyperConnection
+from models.demos.qwen38_flash_next.tt.matmul_configs import decode_configs_in_layout
 from models.demos.qwen38_flash_next.tt.moe import MoEConfig, Qwen38MoE
 from models.demos.qwen38_flash_next.tt.ple import PLEConfig, Qwen38PLE
 from models.demos.qwen38_flash_next.tt.ple_state import PLEUserState
+from models.demos.qwen38_flash_next.tt.qsa_indexer import IndexerConfig
 from models.demos.qwen38_flash_next.tt.slot_attention import Qwen38SlotAttention
 from models.demos.qwen38_flash_next.tt.slots import per_chip, per_chip_local
 
@@ -57,6 +60,28 @@ SUPPORTED_LAYER_TYPES = ("linear_attention", "indexed_attention")
 def _sub(sd, name):
     """Weights of sub-module name, prefix stripped; a lazy checkpoint view stays lazy."""
     return sd.sub(f"{name}.") if hasattr(sd, "sub") else substate(sd, name)
+
+
+def with_layout_decode_configs(cfg, slot_users):
+    """cfg (MoEConfig or IndexerConfig) with its decode_matmul_configs switch kept only in the one-user-per-chip layout
+    (matmul_configs.decode_configs_in_layout): the one-user-per-row layout keeps the default programs of the router,
+    routed down, shared expert and QSA q/k matmuls whatever QWEN38_DECODE_MATMUL_CONFIGS says."""
+    return replace(cfg, decode_matmul_configs=decode_configs_in_layout(cfg.decode_matmul_configs, slot_users))
+
+
+def projection_decode_configs(args, slot_users):
+    """Whether the GDN and one-user-per-chip attention projections run their DECODE_CONFIGS configs: the switch
+    (args.decode_matmul_configs, QWEN38_DECODE_MATMUL_CONFIGS) in the one-user-per-chip layout
+    (matmul_configs.decode_configs_in_layout), on the 2D mesh only. There qwen36 turns its own decode configs off
+    (is_2d_tp clears proj_1d_decode); on a 1D mesh its _col_proj / _row_proj decode branches stay in charge."""
+    qwen36_decode_configs_off = getattr(args, "is_2d_tp", False)
+    enabled = decode_configs_in_layout(getattr(args, "decode_matmul_configs", False), slot_users)
+    if not (enabled and qwen36_decode_configs_off):
+        return False
+    # The GDN out config replaces qwen36's _row_proj, skipping its DRAM-sharded branch (_out_sharded): it needs the
+    # interleaved out weight qwen36 loads on the 2D mesh.
+    assert getattr(args, "gdn_out_weight_memcfg", None) is None, "the GDN out decode config needs an interleaved weight"
+    return True
 
 
 def gdn_row_prefill():
@@ -171,7 +196,14 @@ class Qwen38FlashNextDecoderLayer:
         if self.is_linear:
             tw = load_gdn_weights_tp(mesh, _sub(sd, "linear_attn"), args, cache_dir=tp_cache)
             decode_fused = getattr(args, "gdn_decode_fused", True) if gdn_decode_fused is None else gdn_decode_fused
-            self.attention = Qwen38GatedDeltaNet(mesh, args, tw, tt_ccl, decode_fused=decode_fused)
+            self.attention = Qwen38GatedDeltaNet(
+                mesh,
+                args,
+                tw,
+                tt_ccl,
+                decode_fused=decode_fused,
+                decode_matmul_configs=projection_decode_configs(args, slot_users),
+            )
             if slot_users is not None:
                 self.attention.init_users(slot_users)
         elif slot_users is not None:
@@ -181,18 +213,27 @@ class Qwen38FlashNextDecoderLayer:
                 _sub(sd, "self_attn"),
                 tt_ccl,
                 cache_dir=None if cache_dir is None else cache_dir / "full",
-                indexer_cfg=indexer_cfg,
+                indexer_cfg=with_layout_decode_configs(indexer_cfg or IndexerConfig.from_args(args), slot_users),
+                decode_matmul_configs=projection_decode_configs(args, slot_users),
             )
         else:
             self.attention = Qwen38Attention(
-                mesh, args, _sub(sd, "self_attn"), tt_ccl, cache_dir=tp_cache, indexer_cfg=indexer_cfg
+                mesh,
+                args,
+                _sub(sd, "self_attn"),
+                tt_ccl,
+                cache_dir=tp_cache,
+                indexer_cfg=with_layout_decode_configs(indexer_cfg or IndexerConfig.from_args(args), slot_users),
             )
 
         # Explicit override for Galaxy tests and demo entry points; default stays standard.
         router_enabled = getattr(args, "moe_multicore_router", False) if multicore_router is None else multicore_router
         self.moe = Qwen38MoE(
             mesh,
-            MoEConfig.from_args(args, multicore_router=router_enabled, sparse_max_tokens=max_tokens_per_row),
+            with_layout_decode_configs(
+                MoEConfig.from_args(args, multicore_router=router_enabled, sparse_max_tokens=max_tokens_per_row),
+                slot_users,
+            ),
             _sub(sd, "mlp"),
             cache_dir=None if cache_dir is None else cache_dir / "mlp",
             async_tp_reducer=async_tp_reducer,

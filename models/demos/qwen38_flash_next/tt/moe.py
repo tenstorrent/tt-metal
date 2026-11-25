@@ -30,6 +30,7 @@ from loguru import logger
 import ttnn
 from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
+from models.demos.qwen38_flash_next.tt.matmul_configs import call_program_config
 from models.demos.qwen38_flash_next.tt.sparse_moe import SPARSE_MIN_TOKENS_PER_ROW, SparseRoutedExperts
 from models.tt_dit.utils.tensor import prepare_for_fused_swiglu
 
@@ -230,6 +231,9 @@ class MoEConfig:
     # 16 slices and a concat, and the routing-weighted sum over k is one matmul (weighted_sum_over_k) instead of the
     # weights' relayout, the multiply and the reduction.
     decode_glue: bool = False
+    # Decode (one tile row of dispatched tokens): the routed gate / up projections on the program config of
+    # tt/matmul_configs.py instead of the default matmul program.
+    decode_matmul_configs: bool = False
 
     @classmethod
     def from_args(cls, args, **overrides):
@@ -253,6 +257,7 @@ class MoEConfig:
             fused_routed_swiglu_min_m=int(os.getenv("TT_QWEN38_FUSED_ROUTED_SWIGLU_MIN_M", "256")),
             decode_l1=getattr(args, "moe_decode_l1", False),
             decode_glue=getattr(args, "moe_decode_glue", False),
+            decode_matmul_configs=getattr(args, "moe_decode_matmul_configs", False),
         )
         kw.update(overrides)
         return cls(**kw)
@@ -633,6 +638,12 @@ class Qwen38MoE:
                 if tensor is not None:
                     ttnn.deallocate(tensor)
 
+    def _decode_config(self, name, x, w, batch=1):
+        """The tuned decode program config of matmul `name` (tt/matmul_configs.py) for x [.., m, k] x w [.., k, n],
+        or None (the default program) with QWEN38_DECODE_MATMUL_CONFIGS off or outside decode (more than one tile
+        row)."""
+        return call_program_config(self.cfg.decode_matmul_configs, name, x, w, self.grid, batch=batch)
+
     def route(self, x):
         """Route tokens to experts and compute routing weights."""
         cfg = self.cfg
@@ -650,6 +661,7 @@ class Qwen38MoE:
             logits = ttnn.linear(
                 x,
                 self.w_router,
+                program_config=self._decode_config("router", x, self.w_router),
                 compute_kernel_config=COMPUTE_HIFI4,
                 dtype=ttnn.float32,
             )
@@ -771,6 +783,7 @@ class Qwen38MoE:
             if tuple(act.shape) != expected_shape:
                 raise RuntimeError(f"fused output shape {tuple(act.shape)}, " f"expected {expected_shape}")
         else:
+            # The default program: at decode it beat every swept config (tt/matmul_configs.py DECODE_CONFIGS).
             gate = ttnn.matmul(h, self.w_gate, compute_kernel_config=COMPUTE_HIFI2, memory_config=mem)
             up = ttnn.matmul(h, self.w_up, compute_kernel_config=COMPUTE_HIFI2, memory_config=mem)
             ttnn.deallocate(h)
@@ -781,7 +794,8 @@ class Qwen38MoE:
         out = ttnn.matmul(
             per_expert_act,
             self.w_down,
-            program_config=down_program_config(n, m, cfg.inter, cfg.hidden, self.grid),
+            program_config=down_program_config(n, m, cfg.inter, cfg.hidden, self.grid)
+            or self._decode_config("routed_down", per_expert_act, self.w_down, batch=epd),
             compute_kernel_config=COMPUTE_HIFI2,
             memory_config=mem,
         )
@@ -837,13 +851,19 @@ class Qwen38MoE:
         if self.w_sh_gate_up_scale is not None:
             gate, up, logit = self._shared_projections_fused(x)
         else:
-            gate = ttnn.linear(x, self.w_sh_gate, compute_kernel_config=COMPUTE_HIFI2)
-            up = ttnn.linear(x, self.w_sh_up, compute_kernel_config=COMPUTE_HIFI2)
+            gate_up_config = self._decode_config("shared_gate", x, self.w_sh_gate)
+            gate = ttnn.linear(x, self.w_sh_gate, program_config=gate_up_config, compute_kernel_config=COMPUTE_HIFI2)
+            up = ttnn.linear(x, self.w_sh_up, program_config=gate_up_config, compute_kernel_config=COMPUTE_HIFI2)
             logit = None
         act = ttnn.mul(gate, up, input_tensor_a_activations=[ttnn.UnaryOpType.SILU])
         ttnn.deallocate(gate)
         ttnn.deallocate(up)
-        down = ttnn.linear(act, self.w_sh_down, compute_kernel_config=COMPUTE_HIFI2)
+        down = ttnn.linear(
+            act,
+            self.w_sh_down,
+            program_config=self._decode_config("shared_down", act, self.w_sh_down),
+            compute_kernel_config=COMPUTE_HIFI2,
+        )
         ttnn.deallocate(act)
         if logit is None:
             logit = ttnn.linear(x, self.w_sh_scale, compute_kernel_config=COMPUTE_HIFI4)
