@@ -102,7 +102,7 @@ std::string to_text(const Side& s) {
         o << "port " << p.asic << " " << p.chan << " " << p.peer_asic << " " << p.peer_chan << " " << p.md.domain_id
           << " " << p.md.vc2_receiver_channel_addr << " " << p.md.vc2_receiver_channel_slots << " "
           << p.md.max_packet_size_bytes << " " << p.md.layout_fingerprint << " " << p.mesh << " " << p.chip << " "
-          << p.plane << " " << p.action << "\n";
+          << p.plane << " " << p.action << " " << p.md.owns_plane << "\n";
     }
     for (const auto& [asic, r] : s.rx) {
         o << "rx " << asic << " " << r.x << " " << r.y << " " << r.addr << " " << r.mesh << " " << r.chip << "\n";
@@ -121,7 +121,7 @@ void from_text(const fs::path& path, Side& s) {
             PortInfo p;
             in >> p.asic >> p.chan >> p.peer_asic >> p.peer_chan >> p.md.domain_id >> p.md.vc2_receiver_channel_addr >>
                 p.md.vc2_receiver_channel_slots >> p.md.max_packet_size_bytes >> p.md.layout_fingerprint >> p.mesh >>
-                p.chip >> p.plane >> p.action;
+                p.chip >> p.plane >> p.action >> p.md.owns_plane;
             s.ports.push_back(p);
         } else if (kind == "rx") {
             uint64_t asic = 0;
@@ -868,6 +868,7 @@ void check_scatter(
 // odd chips' traffic.
 void check_split(
     const std::map<uint64_t, tt::tt_fabric::FabricNodeId>& node_of,
+    const std::vector<RoutedPort>& mine_routed,
     const std::vector<RoutedPort>& peer_routed,
     const std::map<std::pair<uint64_t, uint32_t>, uint64_t>& before,
     const std::map<std::pair<uint64_t, uint32_t>, uint64_t>& after) {
@@ -879,6 +880,13 @@ void check_split(
     for (const auto& q : peer_routed) {
         if (q.owned || !q.live || !node_of.contains(q.peer_asic)) {
             continue;  // only the planes the peer's aux links land on
+        }
+        // the peer splits onto an aux link only where its end here owns a plane (else nothing forwards it on)
+        const bool lands_owned = std::any_of(mine_routed.begin(), mine_routed.end(), [&](const RoutedPort& p) {
+            return p.asic == q.peer_asic && p.chan == q.peer_chan && p.owned;
+        });
+        if (!lands_owned) {
+            continue;
         }
         // aux links pair with the links owning a plane in plane order, one each: an unpaired one carries no split
         size_t owners = 0;
@@ -923,10 +931,13 @@ void check_split(
             ++checked;
         }
     }
-    const bool peer_has_aux =
-        std::any_of(peer_routed.begin(), peer_routed.end(), [](const RoutedPort& q) { return q.live && !q.owned; });
-    if (peer_has_aux) {
-        EXPECT_GT(checked, 0u) << "the peer has aux links, but no telemetry on the planes they land on here";
+    const bool peer_splits_here = std::any_of(peer_routed.begin(), peer_routed.end(), [&](const RoutedPort& q) {
+        return q.live && !q.owned && std::any_of(mine_routed.begin(), mine_routed.end(), [&](const RoutedPort& p) {
+                   return p.asic == q.peer_asic && p.chan == q.peer_chan && p.owned;
+               });
+    });
+    if (peer_splits_here) {
+        EXPECT_GT(checked, 0u) << "the peer has aux links landing on planes here, but no telemetry on them";
     }
 }
 
@@ -981,16 +992,6 @@ TEST(InterDomain, RelayingPlanes) {
     ASSERT_LE(ports.size() * 3, kRelayMaxSlots);
     ASSERT_TRUE(wait_settled(ports)) << "a router did not reach DRAIN (live) or RELAY (relaying)";
     size_t relaying = 0;
-    const auto& cp = MetalContext::instance().get_control_plane();
-    auto owns_plane = [&](const InterDomainPort& port) {
-        for (const auto& [asic, node] : node_of) {
-            const auto out = node == port.node ? std::nullopt : cp.get_forwarding_direction(port.node, node);
-            if (out && cp.get_active_fabric_eth_routing_planes_in_direction(port.node, *out).size() > port.plane) {
-                return true;
-            }
-        }
-        return node_of.size() == 1;
-    };
     for (const auto& port : ports) {
         mine_routed.push_back(RoutedPort{
             .asic = get_inter_domain_port_asic(port),
@@ -999,7 +1000,7 @@ TEST(InterDomain, RelayingPlanes) {
             .peer_chan = port.peer_chan,
             .plane = port.plane,
             .live = port.link_trained,
-            .owned = owns_plane(port),
+            .owned = port.owns_plane,
             .md = get_inter_domain_metadata(port, *domain)});
         EXPECT_EQ(get_inter_domain_state(port), port.link_trained ? InterDomainState::DRAIN : InterDomainState::RELAY)
             << port.node << " chan " << int(port.eth_chan);
@@ -1028,7 +1029,7 @@ TEST(InterDomain, RelayingPlanes) {
             o << "port " << p.asic << " " << p.chan << " " << p.peer_asic << " " << p.peer_chan << " " << p.plane << " "
               << p.live << " " << p.owned << " " << p.md.domain_id << " " << p.md.vc2_receiver_channel_addr << " "
               << p.md.vc2_receiver_channel_slots << " " << p.md.max_packet_size_bytes << " " << p.md.layout_fingerprint
-              << "\n";
+              << " " << p.md.owns_plane << "\n";
         }
         for (const auto& [asic, r] : rx) {
             o << "rx " << asic << " " << r.x << " " << r.y << " " << r.addr << " " << r.mesh << " " << r.chip << "\n";
@@ -1046,7 +1047,7 @@ TEST(InterDomain, RelayingPlanes) {
                 RoutedPort p;
                 in >> p.asic >> p.chan >> p.peer_asic >> p.peer_chan >> p.plane >> p.live >> p.owned >>
                     p.md.domain_id >> p.md.vc2_receiver_channel_addr >> p.md.vc2_receiver_channel_slots >>
-                    p.md.max_packet_size_bytes >> p.md.layout_fingerprint;
+                    p.md.max_packet_size_bytes >> p.md.layout_fingerprint >> p.md.owns_plane;
                 peer_routed.push_back(p);
             } else {
                 uint64_t asic = 0;
@@ -1268,7 +1269,7 @@ TEST(InterDomain, RelayingPlanes) {
         } else if (sent_before_far_round && device_of.size() > 1) {
             const auto after = packets_sent_by_asic(*mesh, node_of);
             check_scatter(node_of, ports, *sent_before_far_round, after);
-            check_split(node_of, peer_routed, *sent_before_far_round, after);
+            check_split(node_of, mine_routed, peer_routed, *sent_before_far_round, after);
         }
         step("received");
 
