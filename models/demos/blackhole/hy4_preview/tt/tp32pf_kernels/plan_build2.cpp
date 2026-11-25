@@ -8,6 +8,11 @@
 // scr
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
+#include "api/debug/kernel_profiler.hpp"
+#define PZ(n)                 \
+    {                         \
+        DeviceZoneScopedN(n); \
+    }
 
 void kernel_main() {
     constexpr uint32_t cb_arr = get_compile_time_arg_val(0);
@@ -62,14 +67,17 @@ void kernel_main() {
             noc_async_read(ra.get_noc_addr(pg), base + pg * 2048, 2048);
         }
         noc_async_read_barrier();
+        PZ("r0_read")
         for (uint32_t t = 0; t < HALF; ++t) {
             const uint32_t* r = route + t * 16;
             for (uint32_t j = 0; j < 8; ++j) {
                 cntA[r[j]] += 1;
             }
         }
+        PZ("r0_pass1")
         while (flags[1] != 0x5A5A5A5Au) {
         }
+        PZ("r0_got1")
         uint32_t s = 0, maxm = 0;
         for (uint32_t e = 0; e < NE; ++e) {
             const uint32_t ca = cntA[e], c = ca + cntB[e];
@@ -90,6 +98,7 @@ void kernel_main() {
                 maxm = mp;
             }
         }
+        PZ("r0_prefix")
         flags[2] = 0x5A5A5A5Au;
         for (uint32_t t = 0; t < HALF; ++t) {
             const uint32_t* r = route + t * 16;
@@ -103,6 +112,7 @@ void kernel_main() {
                 scr[row] = (uint16_t)(r[8 + j] & 0xFFFF);
             }
         }
+        PZ("r0_pass2")
         // LPT (heap over (load, core), largest unit first, ties by expert id) while ROLE 1 finishes its scatter
         uint32_t* heap = load;
         for (uint32_t c = 0; c < NC; ++c) {
@@ -144,8 +154,10 @@ void kernel_main() {
         for (uint32_t c = 0; c < NC; ++c) {
             plan[c * 512] = nu[c];
         }
+        PZ("r0_lpt")
         while (flags[3] != 0x5A5A5A5Au) {
         }
+        PZ("r0_got3")
         const auto pa = TensorAccessor(p_args, get_common_arg_val<uint32_t>(1), 2048);
         const auto ga = TensorAccessor(g_args, get_common_arg_val<uint32_t>(2), 2048);
         const auto da = TensorAccessor(d_args, get_common_arg_val<uint32_t>(3), 2048);
@@ -161,6 +173,7 @@ void kernel_main() {
             noc_async_write(reinterpret_cast<uint32_t>(scr) + pg * 2048, sa.get_noc_addr(pg), 2048);
         }
         noc_async_write_barrier();
+        PZ("r0_out")
         // clear the hand-shake flags: L1 survives to the next launch (a stale magic would let ROLE 1 start before ROLE
         // 0 zeroed the counters)
         flags[0] = 0;
@@ -180,9 +193,11 @@ void kernel_main() {
                 cntB[r[j]] += 1;
             }
         }
+        PZ("r1_pass1")
         flags[1] = 0x5A5A5A5Au;
         while (flags[2] != 0x5A5A5A5Au) {
         }
+        PZ("r1_got2")
         for (uint32_t t = HALF; t < TT; ++t) {
             const uint32_t* r = route + t * 16;
             const uint32_t dbase = ((t >> 5) << 16) | (t & 31);
@@ -195,6 +210,7 @@ void kernel_main() {
                 scr[row] = (uint16_t)(r[8 + j] & 0xFFFF);
             }
         }
+        PZ("r1_pass2")
         flags[3] = 0x5A5A5A5Au;
     }
 }
