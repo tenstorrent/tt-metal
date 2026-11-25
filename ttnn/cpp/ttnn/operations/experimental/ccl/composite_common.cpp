@@ -407,8 +407,18 @@ ttnn::Tensor composite_all_gather(
         topology,
         use_l1_small_for_semaphores);
 
-    // Do the gather itself
-    ttnn::Tensor all_gather_output_tensor = ttnn::concat(broadcasted_tensors, gather_dim);
+    // Do the gather itself. This path only runs when the gather dim is not
+    // tile-aligned (or the input is row-major), so a tiled gather on dim -2
+    // gets the row-shift concat, one program for every row count, instead of
+    // untilize, a row-major concat and retilize built for each shape.
+    ttnn::Tensor all_gather_output_tensor = ttnn::concat(
+        broadcasted_tensors,
+        gather_dim,
+        /*memory_config=*/std::nullopt,
+        /*optional_output_tensor=*/std::nullopt,
+        /*groups=*/1,
+        /*sub_core_grids=*/std::nullopt,
+        /*runtime_shapes=*/true);
 
     if (convert_to_bfloat16_for_composite) {
         all_gather_output_tensor = ttnn::typecast(all_gather_output_tensor, input_dtype);
