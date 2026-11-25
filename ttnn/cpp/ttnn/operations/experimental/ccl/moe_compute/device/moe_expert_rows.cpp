@@ -322,16 +322,19 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
             return member.half_column;
         }
         const uint32_t columns = shards[member.ring_position].columns;
-        return columns % 2 == 1 &&
+        return member.column_groups > 0 && columns % 2 == 1 &&
                member.first_column_group + member.column_groups == tt::div_up(columns, kColumnsPerGroup);
     };
     if (gguf_w0_w1.has_value()) {
         check_slice(tensor_args.w0_w1_tensor, *gguf_w0_w1, "W0/W1");
         // the GGUF W0/W1 slice of a ring position holds its 2 * columns tiles in column group order; in each expert
-        // group the cores of the position read [group_tiles * first_column_group, + their tiles) of it: together
-        // exactly the slice's tiles
+        // group the cores of the position with column groups read [group_tiles * first_column_group, + their tiles) of
+        // it: together exactly the slice's tiles
         std::map<std::pair<uint32_t, uint32_t>, std::vector<std::pair<uint32_t, uint32_t>>> ranges;
         for (const auto& member : plan.cores) {
+            if (member.column_groups == 0) {
+                continue;  // a down-only core
+            }
             ranges[{member.expert_group, member.ring_position}].emplace_back(
                 member.first_column_group * expert_rows::group_tiles,
                 GroupRun{member.column_groups, half_column_of(member)}.tiles());

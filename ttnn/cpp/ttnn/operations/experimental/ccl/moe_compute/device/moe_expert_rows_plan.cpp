@@ -142,6 +142,9 @@ struct CoreSplit {
     uint32_t readers_per_bank = 0, block_tiles = 0, block_packets = 0;
     uint32_t activated_tiles = 0;
     uint64_t busiest_cost = 0;  // the busiest member's steps of one job, at the step costs
+    // the most gate/up steps and the most down steps of any member: one job spans at least their sum, as every down
+    // waits for every gate/up of the job
+    uint64_t gate_up_most = 0, down_most = 0;
     std::vector<ExpertRowsCore> members;
 };
 
@@ -307,6 +310,11 @@ struct Planner {
                 }
                 split.busiest_cost =
                     std::max(split.busiest_cost, busiest_member(gate_up_cost, output_cost, member_outputs));
+                for (uint32_t member = 0, first = 0; member < readers; first += member_outputs[member++]) {
+                    split.gate_up_most = std::max(split.gate_up_most, gate_up_cost[member]);
+                    split.down_most =
+                        std::max(split.down_most, output_cost[first + member_outputs[member]] - output_cost[first]);
+                }
             }
             uint32_t first_group = 0, first_output = 0;
             for (uint32_t reader = 0; reader < readers; ++reader) {
@@ -561,7 +569,7 @@ PlanOrRefusal plan_expert_rows(
     }
     const auto layouts = shard_layouts(hidden_tiles, intermediate_tiles, shape.has_bias, num_shards);
     const PreparedLayout prepared = prepared_layout(hidden_tiles, intermediate_tiles, shape.has_bias, num_shards);
-    uint32_t most_groups = 0;
+    uint32_t most_groups = 0, most_output_groups = 0;
     for (uint32_t position = 0; position < num_shards; ++position) {
         const ShardLayout& shard = layouts[position];
         if (shard.columns == 0) {
@@ -581,14 +589,28 @@ PlanOrRefusal plan_expert_rows(
                 num_shards);
         }
         most_groups = std::max(most_groups, shard.column_groups().count);
+        most_output_groups = std::max(most_output_groups, shard.output_groups());
     }
     // Reader cores per bank, tried in order: 1 or 2 by grid size, then up to the busiest bank's column groups. Jobs of
-    // several row tiles use only the first.
+    // several row tiles use only the first. A weighted plan also tries every other count up to the busiest bank's
+    // column groups, with down-only cores up to its column and output groups as well: with fewer jobs than expert
+    // groups, larger groups use the cores that would idle.
     std::vector<uint32_t> readers_options;
-    for (const uint32_t readers : {grid_cores / num_shards < kTwoReadersCoresPerBank ? 1u : 2u, 2u, most_groups}) {
-        if (readers <= most_groups &&
-            std::find(readers_options.begin(), readers_options.end(), readers) == readers_options.end()) {
+    const auto add_readers = [&](uint32_t readers) {
+        if (std::find(readers_options.begin(), readers_options.end(), readers) == readers_options.end()) {
             readers_options.push_back(readers);
+        }
+    };
+    for (const uint32_t readers : {grid_cores / num_shards < kTwoReadersCoresPerBank ? 1u : 2u, 2u, most_groups}) {
+        if (readers <= most_groups) {
+            add_readers(readers);
+        }
+    }
+    if (costs.weighted && row_tiles == 1) {
+        const uint32_t most_readers =
+            costs.down_only_cores ? std::min(grid_cores / num_shards, most_groups + most_output_groups) : most_groups;
+        for (uint32_t readers = 1; readers <= most_readers; ++readers) {
+            add_readers(readers);
         }
     }
     if (row_tiles > 1) {
@@ -631,7 +653,10 @@ PlanOrRefusal plan_expert_rows(
                 if (!costs.weighted) {
                     return std::move(*plan);
                 }
-                const uint64_t cost = split.busiest_cost * tt::div_up(expected_jobs, plan->expert_groups);
+                // the busiest group's jobs at the busiest member's steps, its last job at least one job's span
+                const uint64_t rounds = tt::div_up(expected_jobs, plan->expert_groups);
+                const uint64_t cost = split.busiest_cost * (rounds - 1) +
+                                      std::max(split.busiest_cost, split.gate_up_most + split.down_most);
                 if (!best.has_value() || cost < best_cost) {
                     best = std::move(plan);
                     best_cost = cost;
