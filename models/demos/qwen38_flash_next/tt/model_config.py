@@ -186,15 +186,15 @@ class Qwen38FlashNextModelArgs(Qwen36ModelArgs):
                 self._init_gdn_dram_sharded(self.run_config.gdn_dram_readers)
 
     def _init_gdn_dram_sharded(self, readers):
-        """The GDN in / out projections as DRAM-sharded decode matmuls with `readers` readers per DRAM bank
-        (QWEN38_GDN_DRAM_READERS). Qwen36ModelArgs turns the DRAM-sharded weights off on the Galaxy (2D mesh);
-        this turns them back on for the GDN only. Each bank's shard is a whole number of tiles per reader.
+        """The GDN input projection as a DRAM-sharded decode matmul with `readers` readers per DRAM bank
+        (QWEN38_GDN_DRAM_READERS). Qwen36ModelArgs turns the DRAM-sharded weights off on the Galaxy (2D mesh); this
+        turns it back on for the folded qkvzab weight only: the out projection keeps its interleaved weight and the 1D
+        decode config (tt/decode_matmul.py), faster than DRAM-sharded there (test_profile_gdn_dram_readers).
 
         The prefill matmul reads a DRAM-sharded weight with partly filled last banks wrongly
-        (test_gdn_dram_sharded_layout), so every bank is full: the qkvzab weight is zero-padded to the full width
-        (gdn.load_gdn_qkvzab_dram_sharded, in place of the interleaved one qwen36 loads without
-        gdn_qkvz_weight_memcfg), and the out weight, whose 2560 columns fill the banks, takes the most readers up to
-        `readers` that split its tiles per bank evenly (3 -> 2)."""
+        (test_gdn_dram_sharded_layout), so the qkvzab weight is zero-padded to full bank shards of a whole number of
+        tiles per reader (gdn.load_gdn_qkvzab_dram_sharded, in place of the interleaved one qwen36 loads without
+        gdn_qkvz_weight_memcfg)."""
         from models.demos.blackhole.qwen36.tt import tp_common as tpc
 
         if not self.run_config.fused_projections:
@@ -203,16 +203,10 @@ class Qwen38FlashNextModelArgs(Qwen36ModelArgs):
             )
         qkvzab_tiles = -(-(-(-self.gdn_qkvzab_dim_tp // tpc.TILE_SIZE)) // tpc.DRAM_CORES)
         qkvzab_n = -(-qkvzab_tiles // readers) * readers * tpc.DRAM_CORES * tpc.TILE_SIZE
-        out_tiles, rest = divmod(self.dim // tpc.TILE_SIZE, tpc.DRAM_CORES)
-        assert rest == 0 and self.dim % tpc.TILE_SIZE == 0, f"the GDN out width {self.dim} does not fill the DRAM banks"
-        out_readers = max(r for r in range(1, readers + 1) if out_tiles % r == 0)
         self.gdn_qkvzab_padded_dim_tp = qkvzab_n
         self.gdn_qkvzab_weight_memcfg = tpc.create_dram_sharded_mem_config(self.dim, qkvzab_n)
-        self.gdn_out_weight_memcfg = tpc.create_dram_sharded_mem_config(self.gdn_value_dim_tp, self.dim)
         self.gdn_qkvzab_progcfg = tpc.create_dram_sharded_matmul_program_config(1, self.dim, qkvzab_n)
-        self.gdn_out_progcfg = tpc.create_dram_sharded_matmul_program_config(1, self.gdn_value_dim_tp, self.dim)
         self.gdn_qkvzab_progcfg.num_workers_per_dram_bank = readers
-        self.gdn_out_progcfg.num_workers_per_dram_bank = out_readers
 
     def checkpoint(self):
         """The safetensors checkpoint, for streaming weights layer by layer (Qwen4ExpCheckpoint)."""

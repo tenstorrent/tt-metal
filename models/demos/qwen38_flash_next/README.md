@@ -224,7 +224,7 @@ Every switch that changes what the model runs is read in one place, [`tt/run_con
 | Variable | Switch | Default |
 |---|---|---|
 | `QWEN38_GDN_DECODE_FUSED` | Fused `gdn_decode` kernel for the GDN decode | `1` |
-| `QWEN38_GDN_DRAM_READERS` | GDN input / output projections as DRAM-sharded decode matmuls with this many readers per DRAM bank (`1`-`3`); unset: the interleaved weights. The input weight is zero-padded to full bank shards; the output takes 2 readers when 3 are asked. Needs `QWEN38_FUSED_PROJ=1` | unset |
+| `QWEN38_GDN_DRAM_READERS` | GDN input projection ([qkv \| z \| a \| b]) as a DRAM-sharded decode matmul with this many readers per DRAM bank (`1`-`3`); unset: the interleaved weight. The weight is zero-padded to full bank shards. The output projection keeps the 1D decode config (`QWEN38_DECODE_MATMUL_1D`), faster there. Needs `QWEN38_FUSED_PROJ=1` | unset |
 | `QWEN38_SPARSE_PREFILL` | Sparse MoE experts in prefill | `1` |
 | `QWEN38_SPARSE_MIN_TOKENS` | Fewest tokens per mesh row of a prefill pass that takes the sparse experts (a multiple of 64) | `1024` |
 | `QWEN38_MULTICORE_ROUTER` | Multicore TopK MoE router | `1` |

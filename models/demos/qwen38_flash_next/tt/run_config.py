@@ -9,7 +9,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | Variable                      | Switch                                     | Default |
 |-------------------------------|--------------------------------------------|---------|
 | QWEN38_GDN_DECODE_FUSED       | fused gdn_decode kernel for the GDN decode | 1       |
-| QWEN38_GDN_DRAM_READERS       | DRAM-sharded GDN projections, readers/bank | -       |
+| QWEN38_GDN_DRAM_READERS       | DRAM-sharded GDN in-proj, readers per bank | -       |
 | QWEN38_SPARSE_PREFILL         | sparse MoE experts in prefill              | 1       |
 | QWEN38_SPARSE_MIN_TOKENS      | fewest tokens per row of a sparse MoE pass | 1024    |
 | QWEN38_MULTICORE_ROUTER       | multicore TopK MoE router                  | 1       |
@@ -63,8 +63,8 @@ from pathlib import Path
 from loguru import logger
 
 GDN_DECODE_FUSED_ENV = "QWEN38_GDN_DECODE_FUSED"
-# The GDN in / out projections as DRAM-sharded decode matmuls with this many readers per DRAM bank (1-3, Task 65.4);
-# unset: the interleaved linears.
+# The GDN input projection as a DRAM-sharded decode matmul with this many readers per DRAM bank (1-3, Task 65.4);
+# unset: the interleaved linear.
 GDN_DRAM_READERS_ENV = "QWEN38_GDN_DRAM_READERS"
 SPARSE_PREFILL_ENV = "QWEN38_SPARSE_PREFILL"
 # The fewest tokens per mesh row of a prefill pass that takes the sparse experts (MoEConfig.sparse_min_tokens): a
@@ -352,7 +352,7 @@ def prefix_snapshots(environ=None):
 
 
 def gdn_dram_readers(environ=None):
-    """Readers per DRAM bank of the DRAM-sharded GDN projections set by QWEN38_GDN_DRAM_READERS (1-3), None when unset."""
+    """Readers per DRAM bank of the DRAM-sharded GDN in-proj (QWEN38_GDN_DRAM_READERS, 1-3), None when unset."""
     raw = _environ(environ).get(GDN_DRAM_READERS_ENV)
     n = int(raw) if raw else None
     if n not in (None, 1, 2, 3):
@@ -375,7 +375,7 @@ class RunConfig:
     """The switches a model is built with. Defaults are what every entry point runs without any variable set."""
 
     gdn_decode_fused: bool = True
-    # The GDN in / out projections as DRAM-sharded decode matmuls, this many readers per DRAM bank; None: interleaved.
+    # The GDN input projection as a DRAM-sharded decode matmul, this many readers per DRAM bank; None: interleaved.
     gdn_dram_readers: int | None = None
     # The routed experts of a prefill pass run sparsely (tt/sparse_moe.py) from SPARSE_MIN_TOKENS_PER_ROW tokens per
     # row, in both layouts; shorter passes and decode stay dense.
@@ -644,7 +644,7 @@ def active_config(model, traced, sample_on_device=False):
         # n/a with one user per chip: the async all-reduce needs one decode token per row (check_async_tp_reduce).
         "async_tp_reduce": "n/a" if model.slots is not None else _on_off(model.async_tp_reducer.enabled),
         "gdn_decode_fused": _on_off(_same(bool(g.decode_fused) for g in gdn)),
-        # Readers per DRAM bank of the DRAM-sharded GDN projections (QWEN38_GDN_DRAM_READERS), off: interleaved.
+        # Readers per DRAM bank of the DRAM-sharded GDN input projection (QWEN38_GDN_DRAM_READERS), off: interleaved.
         "gdn_dram_readers": _same(
             getattr(args, "gdn_dram_readers", None) if getattr(g, "_dram_sharded", False) else "off" for g in gdn
         )

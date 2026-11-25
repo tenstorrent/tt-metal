@@ -1,25 +1,30 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""GDN decode projections on one Galaxy chip: today's interleaved matmuls against DRAM-sharded ones with 1, 2 or 3
-readers per DRAM bank (Task 65.4). Answers whether moving the GDN weights to DRAM-sharded would pay off.
+"""GDN decode projections on one Galaxy chip: interleaved matmuls against DRAM-sharded ones with 1, 2 or 3
+readers per DRAM bank (Task 65.4, QWEN38_GDN_DRAM_READERS). Answers what the DRAM-sharded GDN weights pay off.
 
 Per-chip shapes of Qwen3.8-Flash-Next at TP 4 (hidden 2560; 16 key / 48 value heads of 128), one tile row (decode):
   gdn_in   [32, 2560] x [2560, 4120]  qkv | z | a | b
-           today: two interleaved linears, qkvz [2560, 4096] and ab [2560, 24] (gdn/tp.py _project_qkvzab, unfused)
-           dram:  one DRAM-sharded qkvzab matmul (tp_common.sharded_decode_matmul): reshard x to L1, matmul,
-                  result to L1 interleaved
+           interleaved: one linear over the folded weight (QWEN38_FUSED_PROJ, qwen36 _col_proj with TTNN's default
+                        decode config), result to L1
+           dram:        one DRAM-sharded qkvzab matmul (tp_common.sharded_decode_matmul): reshard x to L1, matmul,
+                        result to L1 interleaved
   gdn_out  [32, 1536] x [1536, 2560]
-           today: one interleaved linear from L1 (gdn/tp.py _row_proj), result to DRAM
-           dram:  reshard x to L1, DRAM-sharded matmul, result to DRAM
+           interleaved: the 1D decode config of tt/decode_matmul.py (QWEN38_DECODE_MATMUL_1D), result to DRAM
+           dram:        reshard x to L1, DRAM-sharded matmul, result to DRAM
 
-The DRAM-sharded cases time the reshards too (they are part of the price of the layout). Their weight width is padded
-so that each bank's columns split evenly over the readers; the padded columns are not compared.
+The DRAM-sharded cases time the reshards too (they are part of the price of the layout). As in the model
+(model_config._init_gdn_dram_sharded), the gdn_in weight is zero-padded so that each bank's columns split evenly over
+the readers (the padded columns are not compared). The model keeps gdn_out interleaved with the 1D config, faster than
+any DRAM-sharded variant (Galaxy, main d2b4623305: 14.5 us against 26.1 / 23.0 / 22.9); its dram cases stay to show
+it. Its weight fills its banks, so it takes the most readers up to the asked ones that split its 10 tiles per bank
+(dram3: 2 readers).
 
-Case ids: <proj>-<variant>, variant today | dram1 | dram2 | dram3. Each case checks its output against torch, then
-runs 2 warm-up calls and 3 profiled calls between the PROFILE_START / PROFILE_END signposts. One case per process:
+Case ids: <proj>-<variant>, variant interleaved | dram1 | dram2 | dram3. Each case checks its output against torch,
+then runs 2 warm-up calls and 3 profiled calls between the PROFILE_START / PROFILE_END signposts. One case per process:
 
     python -m tracy -r -p --no-op-info-cache -m pytest \
-        models/demos/qwen38_flash_next/tests/test_profile_gdn_dram_readers.py -k gdn_out-today
+        models/demos/qwen38_flash_next/tests/test_profile_gdn_dram_readers.py -k gdn_out-interleaved
     python models/demos/qwen38_flash_next/perf/analyze_profile_moe.py --calls 3 generated/profiler/reports/<run> ...
 
 test_gdn_dram_readers_identical (no Tracy) checks that dram2 and dram3 give the same output as dram1, bit for bit.
@@ -34,17 +39,27 @@ from tracy import signpost
 import ttnn
 from models.common.utility_functions import comp_pcc, is_blackhole
 from models.demos.blackhole.qwen36.tt import tp_common as tpc
+from models.demos.qwen38_flash_next.tt import decode_matmul
 
 WARMUP_CALLS = 2
 PROFILED_CALLS = 3
 M = 32  # one tile row: the row's users at decode
 HIDDEN = 2560
-# proj -> (K, N, today's split of N into separate interleaved linears)
+# proj -> (K, N)
 PROJ = {
-    "gdn_in": (HIDDEN, 4120, (4096, 24)),
-    "gdn_out": (1536, HIDDEN, (HIDDEN,)),
+    "gdn_in": (HIDDEN, 4120),
+    "gdn_out": (1536, HIDDEN),
 }
-VARIANTS = ("today", "dram1", "dram2", "dram3")
+VARIANTS = ("interleaved", "dram1", "dram2", "dram3")
+
+
+def _readers(proj, N, readers):
+    """The readers per bank the model gives the projection (model_config._init_gdn_dram_sharded): the out weight
+    fills its banks and takes the most readers up to `readers` that split its tiles per bank."""
+    if proj != "gdn_out":
+        return readers
+    tiles_per_bank = N // tpc.TILE_SIZE // tpc.DRAM_CORES
+    return max(r for r in range(1, readers + 1) if tiles_per_bank % r == 0)
 
 
 def _padded_n(n, readers):
@@ -64,35 +79,43 @@ def _inputs(K, N):
 def _setup(device, proj, variant):
     """Device tensors and the call for one case. Returns (golden, call, tensors to free)."""
     assert device.dram_grid_size().x == tpc.DRAM_CORES, "tp_common assumes 8 DRAM banks"
-    K, N, today_split = PROJ[proj]
+    K, N = PROJ[proj]
     x, w = _inputs(K, N)
     golden = (x @ w)[..., :N]
     x_memcfg = ttnn.L1_MEMORY_CONFIG if proj == "gdn_out" else ttnn.DRAM_MEMORY_CONFIG
     x_t = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=x_memcfg)
 
-    if variant == "today":
-        weights, start = [], 0
-        for n in today_split:
-            weights.append(
-                ttnn.from_torch(
-                    w[..., start : start + n],
-                    dtype=ttnn.bfloat8_b,
-                    layout=ttnn.TILE_LAYOUT,
-                    device=device,
-                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                )
+    if variant == "interleaved":
+        w_t = ttnn.from_torch(
+            w, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        if proj == "gdn_out":
+            # As in the model: the out projection's x is K-sharded (matmul_1d_decode interleaves it first, then frees
+            # that copy; an x already in L1 interleaved would be freed instead).
+            x_sharded = ttnn.to_memory_config(x_t, tpc.create_activation_shard_config(K))
+            ttnn.deallocate(x_t)
+            x_t = x_sharded
+            progcfg_1d = decode_matmul.decode_1d_config(
+                K, N, decode_matmul.GDN_OUT_CORE_BUDGET, device.compute_with_storage_grid_size()
             )
-            start += n
 
-        def call():
-            return [
-                ttnn.linear(x_t, wt, compute_kernel_config=tpc.COMPUTE_HIFI2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-                for wt in weights
-            ]
+            def call():
+                return [
+                    tpc.matmul_1d_decode(
+                        x_t, w_t, progcfg_1d, tpc.COMPUTE_HIFI2, out_memory_config=ttnn.DRAM_MEMORY_CONFIG
+                    )
+                ]
 
-        return golden, call, [x_t, *weights]
+        else:
 
-    readers = int(variant[len("dram") :])
+            def call():
+                return [
+                    ttnn.linear(x_t, w_t, compute_kernel_config=tpc.COMPUTE_HIFI2, memory_config=ttnn.L1_MEMORY_CONFIG)
+                ]
+
+        return golden, call, [x_t, w_t]
+
+    readers = _readers(proj, N, int(variant[len("dram") :]))
     n_pad = _padded_n(N, readers)
     w_pad = torch.nn.functional.pad(w, (0, n_pad - N))
     w_t = ttnn.from_torch(
@@ -118,7 +141,7 @@ def _setup(device, proj, variant):
 
 
 def _output(outs, N):
-    """Today's outputs joined along N, padding dropped, on host."""
+    """The outputs joined along N, padding dropped, on host."""
     host = torch.cat([ttnn.to_torch(o) for o in outs], dim=-1)[..., :N]
     for o in outs:
         ttnn.deallocate(o)
@@ -133,7 +156,7 @@ def _free(tensors):
 @pytest.mark.parametrize("variant", VARIANTS)
 @pytest.mark.parametrize("proj", list(PROJ))
 def test_profile_gdn_dram_readers(device, proj, variant):
-    if variant != "today" and variant != "dram1" and not is_blackhole():
+    if variant not in ("interleaved", "dram1") and not is_blackhole():
         pytest.skip("More than one reader per DRAM bank is Blackhole-only")
     golden, call, tensors = _setup(device, proj, variant)
 

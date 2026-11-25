@@ -152,7 +152,7 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         self._keep = None
         self._wide_conv1d_wprep = {}
         self.wide_prefill_max_tokens = int(os.environ.get("QWEN38_GDN_WIDE_PREFILL_MAX_TOKENS", "256"))
-        # DRAM-sharded in / out projections (QWEN38_GDN_DRAM_READERS): qwen36 then also fuses the prefill all-gather into
+        # DRAM-sharded input projection (QWEN38_GDN_DRAM_READERS): qwen36 then also fuses the prefill all-gather into
         # the qkvzab matmul, which takes a K-sharded input; the Flash-Next decoder layer gives the GDN the replicated one.
         self._fuse_agmm = False
         # The padded DRAM-sharded qkvzab weight (load_gdn_weights with QWEN38_GDN_DRAM_READERS).
