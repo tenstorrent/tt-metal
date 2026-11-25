@@ -14,6 +14,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -23,6 +24,7 @@
 
 #include <fmt/format.h>
 
+#include "distributed/mesh_device_impl.hpp"
 #include "hostdev/cce_spa_routes.h"
 #include "impl/context/metal_context.hpp"
 #include "impl/dispatch/slow_dispatch.hpp"
