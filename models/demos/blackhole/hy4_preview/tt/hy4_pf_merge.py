@@ -158,7 +158,9 @@ class TileScale:
         rt = ttnn.RuntimeArgs()
         for i in range(H):
             rt[i % gx][i // gx] = [i]
-        cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=False)
+        cfg = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=(os.environ.get("HY4_OPT_TS_FP32", "1") == "1")
+        )  # fp32 dest: the product is rounded once to bf16 at pack (bit-equal to ttnn.multiply in the unit test)
         reader = _kernel(
             "t_reader.cpp", cs, [0, 1, NR, n] + _acc(out_rm) + _acc(s_t), rt, ttnn.ReaderConfigDescriptor(),
             [out_rm.buffer_address(), s_t.buffer_address()],

@@ -89,25 +89,29 @@ void kernel_main() {
             tile_regs_release();
         }
         w.wait_front(8);
-        // ---- r = 1 / (sum_s w_s + exp(sl - mx))
+        // ---- r = 1 / ((((w_0 + w_1) + w_2) + ... + w_7) + exp(sl - mx))   (association as ttnn.add(ttnn.sum(w, dim 0), exp(sl - mx)): bit-equal to the stock chain)
         tile_regs_acquire();
-        reconfig_data_format_srca(cb_sl);
-        copy_tile_to_dst_init_short(cb_sl);
-        copy_tile(cb_sl, c, 0);
-        reconfig_data_format_srca(cb_mx);
-        copy_tile_to_dst_init_short(cb_mx);
-        copy_tile(cb_mx, 0, 1);
-        sub_binary_tile_init();
-        sub_binary_tile(0, 1, 0);
-        exp_tile_init();
-        exp_tile(0);
-        for (uint32_t s = 0; s < 8; ++s) {
-            reconfig_data_format_srca(cb_w);
+        reconfig_data_format_srca(cb_w);
+        copy_tile_to_dst_init_short(cb_w);
+        copy_tile(cb_w, 0, 0);
+        for (uint32_t s = 1; s < 8; ++s) {
             copy_tile_to_dst_init_short(cb_w);
             copy_tile(cb_w, s, 1);
             add_binary_tile_init();
             add_binary_tile(0, 1, 0);
         }
+        reconfig_data_format_srca(cb_sl);
+        copy_tile_to_dst_init_short(cb_sl);
+        copy_tile(cb_sl, c, 1);
+        reconfig_data_format_srca(cb_mx);
+        copy_tile_to_dst_init_short(cb_mx);
+        copy_tile(cb_mx, 0, 2);
+        sub_binary_tile_init();
+        sub_binary_tile(1, 2, 1);
+        exp_tile_init();
+        exp_tile(1);
+        add_binary_tile_init();
+        add_binary_tile(0, 1, 0);
         recip_tile_init();
         recip_tile(0);
         tile_regs_commit();
