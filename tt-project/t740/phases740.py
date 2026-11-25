@@ -2,6 +2,7 @@
 
     phases740.py <log>...               table per (weights, task, frames) of warm requests
     phases740.py --count fl2va <log>... only the number of warm requests of that task
+    phases740.py --tsv <log>...         one line per warm request: log, start, weights, task, frames, tokens->packed, preamble
 
 tokens->packed is the time from "encoding N presentation tokens" to "packed sequence": the encoder and
 keyframe/reference VAE encode stage. preamble is the pipeline's own "denoise breakdown" figure.
@@ -54,8 +55,13 @@ def rows(path):
 
 args = sys.argv[1:]
 count = args[1] if args[:1] == ["--count"] else None
-files = args[2:] if count else args
-warm = [r for f in files for r in rows(f) if not r["cold"]]
+tsv = args[:1] == ["--tsv"]
+files = args[2:] if count else args[1:] if tsv else args
+warm = [dict(r, log=f.rsplit("/", 1)[-1]) for f in files for r in rows(f) if not r["cold"]]
+if tsv:
+    for r in warm:
+        print(r["log"], r["tok"], r["weights"], r["task"], r["frames"], f"{r['tp']:.2f}", r["pre"], sep="\t")
+    sys.exit(0)
 if count:
     print(sum(r["task"] == count for r in warm))
     sys.exit(0)
