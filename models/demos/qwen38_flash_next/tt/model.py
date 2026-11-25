@@ -229,6 +229,16 @@ def greedy_part_starts(cols, part):
     return starts.reshape(1, 1, 1, cols * GREEDY_GATHER_COLS)
 
 
+def token_pack_of(model, with_ids):
+    """The token DecodePack of a model: the ids of the chip's mesh row (with_ids) and each PLE layer's n-gram
+    embeddings of the row's users (Qwen38FlashNextModel.token_pack / verify_token_pack)."""
+    widths = {"ids": model.cols} if with_ids else {}
+    for layer in model._ple_layers():
+        assert layer.ngram.dtype in (None, ttnn.bfloat16), "packed n-gram embeddings are bf16"
+        widths[f"ngram.{layer.layer_idx}"] = model.cols * layer.ngram.cfg.embed_dim
+    return DecodePack(widths)
+
+
 def greedy_merge_host(idx, val, part):
     """The greedy merge Qwen38FlashNextModel._greedy_host runs on the read-back candidates: idx (index in the chip's
     vocab part) and val (fp32 value) [rows, users, chips], chip c of a row holding vocabulary ids [c * part, (c + 1) *
@@ -2504,20 +2514,17 @@ class Qwen38FlashNextModel:
     def _traces_exist(self):
         """Whether any captured trace exists (decode: slot_trace.py; split steps: split_trace.py; slot prefill passes:
         slot_prefill_trace.py)."""
-        traced = (*self._trace_sets(), *self._verify_trace_sets())
+        # The verify traces (spec_trace.SlotVerifyTrace) are kept apart from _trace_sets: those are decode then the
+        # prefill traces, and callers release the prefill ones by slicing it.
+        traced = (*self._trace_sets(), *getattr(self, "verify_traces", ()))
         return any(t is not None and t.traces for t in traced) or self._has_slot_prefill_trace()
 
     def _trace_sets(self):
         return tuple(getattr(self, name, None) for name in ("decode_trace", "split_trace"))
 
-    def _verify_trace_sets(self):
-        """The speculative verify traces (spec_trace.SlotVerifyTrace), kept apart from _trace_sets: those are decode
-        then the prefill traces, and callers release the prefill ones by slicing it."""
-        return tuple(getattr(self, "verify_traces", ()))
-
     def _release_traces(self):
         """Release every captured trace (decode, split steps, slot prefill passes)."""
-        for t in (*self._trace_sets(), *self._verify_trace_sets()):
+        for t in (*self._trace_sets(), *tuple(getattr(self, "verify_traces", ()))):
             if t is not None:
                 t.release()
         self.release_slot_prefill_trace_cache()
@@ -2839,20 +2846,26 @@ class Qwen38FlashNextModel:
         PLE n-gram embeddings of the row's users (ngram.<layer>, bf16 values as fp32 bits, user-major). May have no
         field (device_token_feedback without PLE layers): then there is no token_packed tensor."""
         if self._token_pack is None:
-            widths = {} if self.device_token_feedback else {"ids": self.cols}
-            for layer in self._ple_layers():
-                assert layer.ngram.dtype in (None, ttnn.bfloat16), "packed n-gram embeddings are bf16"
-                widths[f"ngram.{layer.layer_idx}"] = self.cols * layer.ngram.cfg.embed_dim
-            self._token_pack = DecodePack(widths)
+            self._token_pack = token_pack_of(self, with_ids=not self.device_token_feedback)
         return self._token_pack
 
-    def token_fields(self, tokens, active, ngram=None):
+    def verify_token_pack(self):
+        """The token pack of every input set of a verify step (verify_inputs): token_pack's fields plus the ids, also
+        with device_token_feedback: a verify step's k + 1 input sets each need their own ids, and the decode step's
+        shared token_ids tensor holds one set (_unpack_decode reads them from here for inputs marked
+        ids_in_token_pack, VerifyInputs.device_sets)."""
+        if getattr(self, "_verify_token_pack", None) is None:
+            self._verify_token_pack = token_pack_of(self, with_ids=True)
+        return self._verify_token_pack
+
+    def token_fields(self, tokens, active, ngram=None, with_ids=None):
         """The host values of token_pack: {name: [rows, cols, width]}. Advances the active users' n-gram contexts.
         ngram: {PLE layer index: bf16 [rows, users, E]}, the embeddings already looked up (a verify step's,
-        _verify_ngram; the contexts then stay as they are)."""
+        _verify_ngram; the contexts then stay as they are). with_ids: the ids field (default: token_pack's, i.e. not
+        with device_token_feedback; a verify step's verify_token_pack always has it)."""
         rows, cols = self.rows, self.cols
         fields = {}
-        if not self.device_token_feedback:
+        if (not self.device_token_feedback) if with_ids is None else with_ids:
             fields["ids"] = tokens[:, None, :].expand(rows, cols, cols)  # chip (r, c): the tokens of mesh row r
         for layer in self._ple_layers():  # chip (r, c): the embeddings of mesh row r's users, user-major
             looked_up = ngram[layer.layer_idx] if ngram is not None else layer.decode_ngram_values(tokens, active)
@@ -2964,12 +2977,14 @@ class Qwen38FlashNextModel:
             t = own_new(pack.field(tiled, name), tiled)
             return t if dtype is None else own_new(ttnn.bitcast(t, dtype), t)
 
-        tokens = self.token_pack()
+        # A verify step's input sets carry their own ids in the token row (verify_token_pack), feedback or not.
+        ids_in_pack = getattr(inputs, "ids_in_token_pack", False)
+        tokens = self.verify_token_pack() if ids_in_pack else self.token_pack()
 
         def token_rm(name):  # uint32 ROW_MAJOR [1, 1, 1, width] of token_pack
             return own_new(tokens.field(inputs.token_packed, name), inputs.token_packed)
 
-        if self.device_token_feedback:
+        if self.device_token_feedback and not ids_in_pack:
             ids = inputs.token_ids.tensor  # _token_ids' layout already; not owned: it outlives the step
         else:
             ids = reshape(token_rm("ids"), (1, self.cols))  # _token_ids' layout: [1, cols] per mesh row
@@ -3092,9 +3107,10 @@ class Qwen38FlashNextModel:
             view.width = self.decode_width(takes, positions) if width is None else width
             position_rows.append(self.decode_pack().host(self.decode_fields(positions, takes)))
             input_ngram = {i: values[:, :, t] for i, values in ngram.items()}
-            token_rows.append(self.token_pack().host(self.token_fields(tokens[..., t], takes, ngram=input_ngram)))
+            fields = self.token_fields(tokens[..., t], takes, ngram=input_ngram, with_ids=True)
+            token_rows.append(self.verify_token_pack().host(fields))
         host = packed_host_tensor(self.mesh, pack_verify_sets(position_rows, token_rows))
-        inputs.write(self.mesh, host, self.decode_pack().width, self.token_pack().width)
+        inputs.write(self.mesh, host, self.decode_pack().width, self.verify_token_pack().width)
         return contexts
 
     def _verify_ngram(self, tokens, active):

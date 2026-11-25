@@ -431,6 +431,7 @@ class VerifyInputs:
         for view, (position_at, token_at) in zip(self.sets, self.layout):
             one = SlotDecodeInputs()
             one.tokens, one.positions, one.active, one.width = view.tokens, view.positions, view.active, view.width
+            one.ids_in_token_pack = True  # Qwen38FlashNextModel.verify_token_pack: the set's ids are in its token row
             for name, at, width in (("packed", position_at, position_width), ("token_packed", token_at, token_width)):
                 one.tensors[name] = ttnn.slice(self.tensor, (0, 0, 0, at), (1, 1, 1, at + width))
                 owned.append(one.tensors[name])

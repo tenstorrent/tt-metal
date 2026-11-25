@@ -294,12 +294,15 @@ def _stub_model(monkeypatch, rows=2, cols=4, start=(10, 20)):
         live=torch.ones(rows, cols, dtype=torch.bool),
     )
     m.decode_pack, m.token_pack = (lambda: position_pack), (lambda: token_pack)
+    m.verify_token_pack = lambda: token_pack  # the ids are in the verify token row (Qwen38FlashNextModel)
     m.decode_fields = lambda positions, active: {
         "rows": torch.where(active, positions, -1)[..., None],
         "rope_pos": torch.where(active, positions, 0)[..., None],
         "flags": active.float()[:, None, :].expand(rows, cols, cols),
     }
-    m.token_fields = lambda tokens, active, ngram=None: {"ids": tokens[:, None, :].expand(rows, cols, cols)}
+    m.token_fields = lambda tokens, active, ngram=None, with_ids=None: {
+        "ids": tokens[:, None, :].expand(rows, cols, cols)
+    }
     m.decode_width = lambda active, positions: 0
     m._check_tokens = lambda tokens, what: None
     m._verify_ngram = lambda tokens, active: ({}, [{} for _ in range(tokens.shape[-1] - 1)])

@@ -227,6 +227,7 @@ def _generator(monkeypatch, k, wrong_depth=None):
     model = SimpleNamespace(
         rows=ROWS,
         cols=COLS,
+        vocab=VOCAB,  # the generator's host sampler (TokenSampler) takes it
         slots=SimpleNamespace(),
         mtp=object(),
         mtp_first_draft=lambda first, live: _next(first),
