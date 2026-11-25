@@ -29,12 +29,30 @@ def main():
         o = pf.expand(x, y, st)
         ttnn.synchronize_device(md)
         ttnn.ReadDeviceProfiler(md)
+        if os.environ.get("HOSTT") == "1":
+            import time
+
+            for nm, fn in (("pre", lambda: pf.pre(x)), ("expand", lambda: pf.expand(x, y, st))):
+                ts = []
+                for _ in range(20):
+                    t0 = time.perf_counter()
+                    fn()
+                    ts.append(time.perf_counter() - t0)
+                    ttnn.synchronize_device(md)
+                print(
+                    "RES " + json.dumps(dict(event="host_ms", op=nm, median=round(sorted(ts)[10] * 1e3, 3))), flush=True
+                )
         for _ in range(int(os.environ.get("NIT", "5"))):
             h, st = pf.pre(x)
             o = pf.expand(x, y, st)
         ttnn.synchronize_device(md)
         ttnn.ReadDeviceProfiler(md)
-        print("RES " + json.dumps(dict(event="done")), flush=True)
+        import hashlib
+
+        md5 = lambda t: hashlib.md5(ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float().numpy().tobytes()).hexdigest()[
+            :12
+        ]
+        print("RES " + json.dumps(dict(event="done", h=md5(h), st=md5(st), x_out=md5(o))), flush=True)
     finally:
         close_row(full, md)
 

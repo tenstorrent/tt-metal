@@ -27,7 +27,8 @@ void kernel_main() {
     constexpr uint32_t SEM_RS = get_compile_time_arg_val(14);
     constexpr uint32_t cb_sbuf = get_compile_time_arg_val(15);
     constexpr uint32_t cb_s = get_compile_time_arg_val(16);
-    constexpr auto h_args = TensorAccessorArgs<17>();
+    constexpr uint32_t GX = get_compile_time_arg_val(17);
+    constexpr auto h_args = TensorAccessorArgs<18>();
     constexpr auto s_args = TensorAccessorArgs<h_args.next_compile_time_args_offset()>();
     constexpr uint32_t TILE = 4096;
     const uint32_t g = get_arg_val<uint32_t>(0);
@@ -36,6 +37,10 @@ void kernel_main() {
     const auto h_acc = TensorAccessor(h_args, get_common_arg_val<uint32_t>(0), 2048);
     const auto s_acc = TensorAccessor(s_args, get_common_arg_val<uint32_t>(1), TILE);
     Noc noc;
+    // NoC coordinates of logical core idx (common args 2.. : x of the GX columns, then y of the rows): keeps the
+    // per-core runtime args tiny (host launch cost)
+    auto nx = [&](uint32_t idx) { return get_common_arg_val<uint32_t>(2 + idx % GX); };
+    auto ny = [&](uint32_t idx) { return get_common_arg_val<uint32_t>(2 + GX + idx / GX); };
     experimental::CB cbpart(cb_part), cbpart2(cb_part2), cbppo(cb_ppo), cbrso(cb_rso), cbout(cb_out), cbe(cb_ex),
         cbp(cb_ppin), cbr(cb_rsin), cbsb(cb_sbuf), cbs(cb_s);
     const uint32_t ex_base = cbe.get_write_ptr();
@@ -48,7 +53,7 @@ void kernel_main() {
     // ---- round 1: (M, Q) partial tiles of row i -> owner of row i, slot cg
     for (uint32_t i = 0; i < NR; ++i) {
         cbpart.wait_front(2);
-        const uint32_t ox = get_arg_val<uint32_t>(2 + 2 * i), oy = get_arg_val<uint32_t>(3 + 2 * i);
+        const uint32_t ox = nx(g * CG + i), oy = ny(g * CG + i);
         noc_async_write(cbpart.get_read_ptr(), get_noc_addr(ox, oy, ex_base + cg * 2 * TILE), 2 * TILE);
         noc_async_write_barrier();
         noc_semaphore_inc(get_noc_addr(ox, oy, sem_arr), 1);
@@ -81,14 +86,12 @@ void kernel_main() {
         noc_async_write_barrier();
         const uint32_t sb = cbsb.get_write_ptr();
         for (uint32_t c = 0; c < CG; ++c) {
-            const uint32_t tx = get_arg_val<uint32_t>(2 + 2 * NR + 2 * c),
-                           ty = get_arg_val<uint32_t>(3 + 2 * NR + 2 * c);
+            const uint32_t tx = nx(g * CG + c), ty = ny(g * CG + c);
             noc_async_write(sb, get_noc_addr(tx, ty, s_base + cg * 4 * TILE), 4 * TILE);
         }
         noc_async_write_barrier();
         for (uint32_t c = 0; c < CG; ++c) {
-            const uint32_t tx = get_arg_val<uint32_t>(2 + 2 * NR + 2 * c),
-                           ty = get_arg_val<uint32_t>(3 + 2 * NR + 2 * c);
+            const uint32_t tx = nx(g * CG + c), ty = ny(g * CG + c);
             noc_semaphore_inc(get_noc_addr(tx, ty, sem_pp), 1);
         }
         noc_async_atomic_barrier();
@@ -97,7 +100,7 @@ void kernel_main() {
     // ---- round 2: sum h^2 tile of row i -> owner of row i, slot cg
     for (uint32_t i = 0; i < NR; ++i) {
         cbpart2.wait_front(1);
-        const uint32_t ox = get_arg_val<uint32_t>(2 + 2 * i), oy = get_arg_val<uint32_t>(3 + 2 * i);
+        const uint32_t ox = nx(g * CG + i), oy = ny(g * CG + i);
         noc_async_write(cbpart2.get_read_ptr(), get_noc_addr(ox, oy, ex_base + cg * TILE), TILE);
         noc_async_write_barrier();
         noc_semaphore_inc(get_noc_addr(ox, oy, sem_arr), 1);
@@ -111,14 +114,12 @@ void kernel_main() {
         cbrso.wait_front(1);
         const uint32_t src = cbrso.get_read_ptr();
         for (uint32_t c = 0; c < CG; ++c) {
-            const uint32_t tx = get_arg_val<uint32_t>(2 + 2 * NR + 2 * c),
-                           ty = get_arg_val<uint32_t>(3 + 2 * NR + 2 * c);
+            const uint32_t tx = nx(g * CG + c), ty = ny(g * CG + c);
             noc_async_write(src, get_noc_addr(tx, ty, rs_base + cg * TILE), TILE);
         }
         noc_async_write_barrier();
         for (uint32_t c = 0; c < CG; ++c) {
-            const uint32_t tx = get_arg_val<uint32_t>(2 + 2 * NR + 2 * c),
-                           ty = get_arg_val<uint32_t>(3 + 2 * NR + 2 * c);
+            const uint32_t tx = nx(g * CG + c), ty = ny(g * CG + c);
             noc_semaphore_inc(get_noc_addr(tx, ty, sem_rs), 1);
         }
         noc_async_atomic_barrier();

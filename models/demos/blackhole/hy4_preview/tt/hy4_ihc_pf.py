@@ -28,6 +28,8 @@ CTE = int(
 )  # column tiles per core of the expand program (0 = CT)
 AC = os.environ.get("HY4_B54_PRE", "") == "ac"  # B54: all-core single-program PRE (default off)
 AC_NR = int(os.environ.get("HY4_B54_NR", "4"))  # token tile-rows per core
+AC_RB = int(os.environ.get("HY4_B54_RB", "1"))  # rows of x per read batch (NoC reads in flight before a barrier)
+AC_SB = int(os.environ.get("HY4_B54_SB", "8"))  # x tiles per read barrier (NoC reads in flight per core)
 AC_CW = int(os.environ.get("HY4_B54_CW", "8"))  # column tiles per core
 _CACHE = {}
 HOST_T = {}  # name -> [calls, seconds] host time of pre / expand / each program launch (B49 profiling)
@@ -188,7 +190,9 @@ class Hy4IHCPF:
         A = lambda *ts: [t.buffer_address() for t in ts]
         sem_arr, sem_pp, sem_rs = 0, 1, 2
 
-        def build():
+        ck = ("ac", NR, CW, id(self.md))
+        pc = _CACHE.get(ck)
+        if pc is None:  # core set, NoC coordinates and per-core runtime args depend only on (grid, NR, CW): built once
             cs, co = _cores(self.grid, ncores)
             phys = [self.md.worker_core_from_logical_core(ttnn.CoreCoord(cx, cy)) for (cx, cy) in co]
             rrt, wrt, crt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
@@ -196,15 +200,15 @@ class Hy4IHCPF:
                 g, cg = divmod(idx, CG)
                 rrt[cx][cy] = [g, cg]
                 crt[cx][cy] = [cg]
-                own_xy = []
-                for i in range(NR):
-                    p = phys[g * CG + i]
-                    own_xy += [int(p.x), int(p.y)]
-                grp_xy = []
-                for c in range(CG):
-                    p = phys[g * CG + c]
-                    grp_xy += [int(p.x), int(p.y)]
-                wrt[cx][cy] = [g, cg] + own_xy + grp_xy
+                wrt[cx][cy] = [g, cg]
+            gx_, gy_ = self.grid.x, self.grid.y
+            xy_tab = [int(self.md.worker_core_from_logical_core(ttnn.CoreCoord(lx, 0)).x) for lx in range(gx_)] + [
+                int(self.md.worker_core_from_logical_core(ttnn.CoreCoord(0, ly)).y) for ly in range(gy_)
+            ]
+            pc = _CACHE[ck] = (cs, rrt, wrt, crt, xy_tab)
+        cs, rrt, wrt, crt, xy_tab = pc
+
+        def build():
             cfg = self._cfg(1, 4, 6, 7, 11, 12, 14, 19)
             cfg.math_fidelity = getattr(ttnn.MathFidelity, os.environ.get("HY4_B53_FID", "HiFi4"))
             T = 4096
@@ -239,7 +243,7 @@ class Hy4IHCPF:
                 _kernel(
                     "ac_reader.cpp",
                     cs,
-                    [0, 1, 2, 3, 4, 6, 10, 11, 14, 16, TR, NTD, NR, CW, CG, sem_arr, sem_pp, sem_rs]
+                    [0, 1, 2, 3, 4, 6, 10, 11, 14, 16, TR, NTD, NR, CW, CG, sem_arr, sem_pp, sem_rs, AC_RB, AC_SB]
                     + _acc(x4)
                     + _acc(self.w_t)
                     + _acc(self.cst)
@@ -252,6 +256,7 @@ class Hy4IHCPF:
                     "ac_writer.cpp",
                     cs,
                     [5, 18, 9, 15, 17, 6, 10, 14, NR, CW, CG, NTD, sem_arr, sem_pp, sem_rs, 20, 11]
+                    + [self.grid.x]
                     + _acc(hout)
                     + _acc(st),
                     wrt,
@@ -272,10 +277,10 @@ class Hy4IHCPF:
 
         t0 = time.perf_counter() if False else None
         kernels, cbs, sems = build()
-        for k, c in zip(kernels, [A(x4, self.w_t, self.cst, self.wn), A(hout, st), []]):
+        for k, c in zip(kernels, [A(x4, self.w_t, self.cst, self.wn), A(hout, st) + xy_tab, []]):
             k.common_runtime_args = c
         prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
-        prog.custom_program_hash = (0x4B54 << 40) | (hash(("ac", TR, NTD, eps, NR, CW)) & ((1 << 40) - 1))
+        prog.custom_program_hash = (0x4B54 << 40) | (hash(("ac", TR, NTD, eps, NR, CW, AC_RB, AC_SB)) & ((1 << 40) - 1))
         ttnn.generic_op([x4, self.w_t, self.cst, self.wn, st, hout], prog)
         return hout, st
 

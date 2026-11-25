@@ -31,7 +31,9 @@ void kernel_main() {
     constexpr uint32_t SEM_ARR = get_compile_time_arg_val(15);
     constexpr uint32_t SEM_PP = get_compile_time_arg_val(16);
     constexpr uint32_t SEM_RS = get_compile_time_arg_val(17);
-    constexpr auto x_args = TensorAccessorArgs<18>();
+    constexpr uint32_t RB = get_compile_time_arg_val(18);  // rows of x per read batch / barrier
+    constexpr uint32_t SB = get_compile_time_arg_val(19);  // x tiles per read barrier (4 * CW = a whole row)
+    constexpr auto x_args = TensorAccessorArgs<20>();
     constexpr auto w_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto c_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
     constexpr auto n_args = TensorAccessorArgs<c_args.next_compile_time_args_offset()>();
@@ -82,22 +84,27 @@ void kernel_main() {
         DeviceZoneScopedN("rW");
     }
     // x rows (resident): page (i * 4 + s) * CW + j
-    for (uint32_t i = 0; i < NR; ++i) {
-        cbx.reserve_back(4 * CW);
-        const uint32_t r = g * NR + i;
-        for (uint32_t s = 0; s < 4; ++s) {
-            for (uint32_t j = 0; j < CW; ++j) {
-                noc.async_read(
-                    x_acc,
-                    cbx,
-                    TILE,
-                    {.page_id = s * TR * NTD + r * NTD + cg * CW + j, .offset_bytes = 0},
-                    {.offset_bytes = (s * CW + j) * TILE});
+    for (uint32_t i0 = 0; i0 < NR; i0 += RB) {
+        cbx.reserve_back(RB * 4 * CW);
+        for (uint32_t ii = 0; ii < RB; ++ii) {
+            const uint32_t r = g * NR + i0 + ii;
+            for (uint32_t s = 0; s < 4; ++s) {
+                for (uint32_t j = 0; j < CW; ++j) {
+                    noc.async_read(
+                        x_acc,
+                        cbx,
+                        TILE,
+                        {.page_id = s * TR * NTD + r * NTD + cg * CW + j, .offset_bytes = 0},
+                        {.offset_bytes = ((ii * 4 + s) * CW + j) * TILE});
+                    if (((s * CW + j + 1) % SB) == 0) {
+                        noc.async_read_barrier();  // at most SB x tiles in flight per core
+                    }
+                }
             }
         }
         noc.async_read_barrier();
-        cbx.push_back(4 * CW);
-        cbxc.push_back(4 * CW);  // alias view: same pages, same fifo position
+        cbx.push_back(RB * 4 * CW);
+        cbxc.push_back(RB * 4 * CW);  // alias view: same pages, same fifo position
         {
             DeviceZoneScopedN("rX");
         }
