@@ -58,6 +58,9 @@ def _model(prefill_chunk, max_seq_len, budget=2048):
     m.kept = set()  # columns that have had a prefill
     m._indexer = lambda: indexer
     m._ple_history_kept = lambda c: c in m.kept
+    # No slot-prefill trace (TEN-64.2, QWEN38_SLOT_PREFILL_CACHE, off by default) in these tests.
+    m.slot_prefill_cache_enabled = False
+    m._has_slot_prefill_trace = lambda: False
     m.serving_prefill_keys = lambda: Qwen38FlashNextModel.serving_prefill_keys(m)
     # The row split (prefill_slot_split) with the model's 2048 tokens per row and step and its QSA budget.
     m.split_fits = lambda n: row_split_fits(n, ROWS, PREFILL_CHUNK_TOKENS, max_seq_len, dense_limit=budget)
@@ -279,6 +282,7 @@ class FakeModel:
         self.layers = []
         self.steps = 0
         self.tensors = []  # every input tensor allocated
+        self._warm_shapes = set()  # read by the capture (variants already warm skip their warm-up step)
 
     def decode_widths(self):
         return list(self.widths)
