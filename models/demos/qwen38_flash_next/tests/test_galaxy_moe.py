@@ -1028,3 +1028,55 @@ def test_bfp4_experts_load_from_device_cache(mesh_device, tmp_path, weights):
     out_first = per_device(mesh_device, first.forward(x_tt))
     out_cached = per_device(mesh_device, cached.forward(x_tt))
     torch.testing.assert_close(out_cached, out_first, rtol=0, atol=0)
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize("expert_weights", ["bfp4", "bfp4-gate-up"])
+def test_decode_matmul_configs_bfp4_match_default(mesh_device, expert_weights):
+    """The tuned decode matmul configs (swept on bf8_b) on the bfp4_b expert weights: the serving decode (4 tokens per
+    row, l1-view) with the configs vs the same MoE on the default program, and vs HF at the bfp4 floor."""
+    cfg, hf_moe, default, x, x_tt = _setup(
+        mesh_device, 512, 4, decode_l1=True, decode_glue=True, expert_weights=expert_weights
+    )
+    tuned = Qwen38MoE(mesh_device, dataclasses.replace(default.cfg, decode_matmul_configs=True), ref.state_dict(hf_moe))
+    idx_tt, _ = tuned.route(x_tt)
+    idx = per_device(mesh_device, ttnn.typecast(idx_tt, ttnn.uint32)).long()
+    expected = per_device(mesh_device, default.forward(x_tt))
+    actual = per_device(mesh_device, tuned.forward(x_tt))
+    rows, cols = mesh_device.shape
+    reference = torch.stack([ref.run_moe(hf_moe, x[r], indices=idx[r, 0]) for r in range(rows)])
+    worst = min((pcc(actual[r, c], expected[r, c]), r, c) for r in range(rows) for c in range(cols))
+    hf = min(pcc(actual[r, c], reference[r]) for r in range(rows) for c in range(cols))
+    print(
+        f"BFP4_DECODE_CONFIGS weights={expert_weights}: vs default worst PCC {worst[0]:.6f} "
+        f"identical {torch.equal(actual, expected)}, vs HF worst PCC {hf:.4f}"
+    )
+    assert worst[0] >= DECODE_CONFIGS_MIN_PCC, f"{expert_weights}: PCC {worst[0]:.6f} vs the default program"
+    assert hf >= BFP4_MIN_PCC, f"{expert_weights}: PCC {hf:.4f} vs HF"
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+def test_prebuilt_expert_cache_matches_checkpoint(mesh_device, tmp_path):
+    """The bfp4 expert cache files perf/prebuild_expert_cache.py writes on the host (mock mesh) load into the same MoE
+    as weights read from the checkpoint: layer 0 of the real model, built once from QWEN38_PREBUILT_CACHE (the prebuilt
+    layers.0/mlp) and once from the checkpoint into an empty cache, decode of the slot layout, bit-identical outputs."""
+    import os
+    from pathlib import Path
+
+    from models.demos.qwen38_flash_next.tt.weight_mapping import Qwen4ExpCheckpoint
+
+    prebuilt, model = os.environ.get("QWEN38_PREBUILT_CACHE"), os.environ.get("HF_MODEL")
+    if not prebuilt or not model or not Path(model).is_dir():
+        pytest.skip("needs QWEN38_PREBUILT_CACHE (a prebuilt layers.0/mlp dir) and HF_MODEL (a local checkpoint dir)")
+    sd = Qwen4ExpCheckpoint(model).layer(0).sub("layers.0.mlp.")
+    cfg = ref.text_config()
+    moe_cfg = _moe_config(cfg, cfg.num_experts, decode_l1=True, decode_glue=True, expert_weights="bfp4")
+    from_cache = Qwen38MoE(mesh_device, moe_cfg, sd, cache_dir=Path(prebuilt))
+    from_ckpt = Qwen38MoE(mesh_device, moe_cfg, sd, cache_dir=tmp_path)
+    rows, tokens = mesh_device.shape[0], mesh_device.shape[1]
+    x = to_rows(mesh_device, torch.randn(rows, 1, tokens, cfg.hidden_size).to(torch.bfloat16))
+    a, b = per_device(mesh_device, from_cache.forward(x)), per_device(mesh_device, from_ckpt.forward(x))
+    print(f"BFP4_EXPERT_CACHE prebuilt vs checkpoint: max_abs_diff={(a - b).abs().max().item():.3g}", flush=True)
+    torch.testing.assert_close(a, b, rtol=0, atol=0)

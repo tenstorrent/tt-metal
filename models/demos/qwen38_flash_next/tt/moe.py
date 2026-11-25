@@ -201,6 +201,17 @@ def weighted_sum_over_k(combined, weights, expand, mask, memory_config):
     return out
 
 
+def packed_local_experts(w, n_devices, experts_per_device, hidden, inter):
+    """[E, I, H] (HF out x in) -> [1, devices, H, epd * I]: a device's experts side by side, expert j in columns
+    j*I:(j+1)*I, so one 2D matmul serves all local experts. Also used by perf/prebuild_expert_cache.py."""
+    return (
+        w.transpose(1, 2)
+        .reshape(n_devices, experts_per_device, hidden, inter)
+        .permute(0, 2, 1, 3)
+        .reshape(1, n_devices, hidden, experts_per_device * inter)
+    )
+
+
 def concat_shared_weights(gate, up, scale, tp):
     """[H, I] gate / up and [H, 1] scale -> [H, tp * (2 * I / tp + TILE)]: TP shard d is [gate_d | up_d | scale | 0],
     the scale column replicated into every shard and zero-padded to a tile, so one linear yields all three. The
@@ -433,12 +444,7 @@ class Qwen38MoE:
         epd = self.experts_per_device
 
         def packed(w):  # [E, I, H] -> [1, nd, H, epd * I]
-            return (
-                w.transpose(1, 2)
-                .reshape(nd, epd, cfg.hidden, inter)
-                .permute(0, 2, 1, 3)
-                .reshape(1, nd, cfg.hidden, epd * inter)
-            )
+            return packed_local_experts(w, nd, epd, cfg.hidden, inter)
 
         self.w_gate = put(lambda: packed(gate_up()[:, :inter]), expert_shard, "experts_gate_packed", cfg.expert_dtype)
         self.w_up = put(lambda: packed(gate_up()[:, inter:]), expert_shard, "experts_up_packed", cfg.expert_dtype)
