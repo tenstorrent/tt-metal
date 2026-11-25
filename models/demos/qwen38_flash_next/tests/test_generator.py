@@ -35,6 +35,8 @@ class ScriptedModel:
         self.steps = {s: 0 for s in scripts_by_slot}
         self.prompts, self.active = None, []
         self.splits = []  # (slot, prompt) of every row-split prefill
+        self.vocab = VOCAB
+        self.device_sampling, self.device_sampler = False, None  # greedy scripts: no sampling
 
     def split_fits(self, n):  # Qwen38FlashNextModel.split_fits: every prompt fits the split's padded steps here
         return True

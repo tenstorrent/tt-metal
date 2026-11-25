@@ -28,6 +28,8 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_DECODE_MATMUL_CONFIGS  | tuned decode matmul configs (slot layout)  | 1       |
 | QWEN38_FUSED_CANDIDATES       | sampling candidates from one program pair  | 1       |
 | QWEN38_TRACE_REGION_SIZE      | trace region the traced decode needs       | 700 MB  |
+| QWEN38_DEVICE_TOKEN_FEEDBACK  | greedy ids merged and fed back on device   | 1       |
+| QWEN38_DEVICE_SAMPLING        | sampled tokens drawn on device (vLLM)      | 0       |
 | QWEN38_HF_OVERRIDES           | RoPE without vLLM (none: config.json's)    | YaRN    |
 | QWEN38_PREFIX_CACHE           | prefix caching on the vLLM server          | 0       |
 | QWEN38_PREFIX_CACHE_SNAPSHOTS | GDN / PLE state snapshots per user (cache) | 4       |
@@ -90,6 +92,11 @@ SLOT_PREFILL_CACHE_ENV = "QWEN38_SLOT_PREFILL_CACHE"
 SPLIT_MIN_TOKENS_ENV = "QWEN38_SPLIT_MIN_TOKENS"
 TRACE_REGION_SIZE_ENV = "QWEN38_TRACE_REGION_SIZE"
 HF_OVERRIDES_ENV = "QWEN38_HF_OVERRIDES"
+# Device token feedback: the decode step's greedy ids merged on device and fed to the next step through one token-id
+# tensor every QSA width's trace shares; the host writes ids only when they differ (RunConfig.device_token_feedback).
+DEVICE_TOKEN_FEEDBACK_ENV = "QWEN38_DEVICE_TOKEN_FEEDBACK"
+# Sampled decode tokens drawn on device from the candidates (RunConfig.device_sampling, off by default: see there).
+DEVICE_SAMPLING_ENV = "QWEN38_DEVICE_SAMPLING"
 # The sparse prefill MoE's token transport through dispatch_fabric2d / combine_fabric2d (MoEConfig.sparse_fabric2d). Its
 # ops need larger fabric packets than the default, so the mesh must be opened with sparse_moe.fabric2d_router_config()
 # (demo.open_galaxy does; vllm-tt-plugin takes it from Qwen38FlashNextForCausalLM.fabric_router_config).
@@ -139,6 +146,8 @@ SWITCH_ENVS = (
     PREFIX_CACHE_SNAPSHOTS_ENV,
     DECODE_MATMUL_CONFIGS_ENV,
     FUSED_CANDIDATES_ENV,
+    DEVICE_TOKEN_FEEDBACK_ENV,
+    DEVICE_SAMPLING_ENV,
 )
 
 # The model card's YaRN (factor 4 over 262,144 positions = 1,048,576), as the serving spec's --hf-overrides.
@@ -375,6 +384,27 @@ class RunConfig:
     # (tests/test_galaxy_lm_candidates.py). Through the 48 layers in the serving form (traced decode, mixed greedy /
     # sampled users, 1 / 8 / 32 active slots, prefix-cache resume): test_fused_candidates_serving_48_layers.
     fused_candidates: bool = True
+    # Device token feedback (TEN-111): the decode step embeds its token ids from one persistent device tensor shared by
+    # every QSA width's trace (slots.DecodeTokenIds), merges its greedy ids over the mesh row on device
+    # (Qwen38FlashNextModel._resolve_greedy_device) and copies them there for the next step; the host reads back only
+    # those ids (4 per chip instead of 2 candidates per user and chip) and writes ids only when the next step's differ
+    # on an active lane (a sampled token, a user that joined). Off: the host merges the candidates and writes the ids
+    # inside the packed token inputs of each width (token_pack) every step. The same tokens either way (the merge is
+    # exact, ties to the lowest id); on by default (new optimizations ship on). Galaxy checks: test_device_greedy.py and
+    # test_galaxy_slots.py::test_device_token_feedback_matches_host_tokens.
+    # A step whose greedy ids are not read (logits, sampling) costs one more small write than off.
+    device_token_feedback: bool = True
+    # Device sampling (TEN-111 increment 1c, tt/device_sampling.py): a sampled request's token (temperature > 0,
+    # top_k <= 32, no penalties, no logprobs) is drawn on device from the step's candidates and fed back like a greedy
+    # one, so the host neither merges candidates nor draws nor writes ids; other requests keep the host sampler
+    # (tt/sampling.py). Needs device_token_feedback (off with it). The tokens differ from the host sampler's (another
+    # RNG); the distribution matches vLLM's only up to the bf16 inside ttnn.sampling (its logits, probabilities and
+    # uniform). OFF by default, against the ship-on rule, for that reason: without the fp32 cut the emulated TV distance
+    # from vLLM reaches ~13 % when a bf16 tie lands on the top-k / top-p cut; with it (DeviceSampler fp32_cut, the
+    # default) the emulated TV is ~1 % (max ~3 %) but unmeasured on the Galaxy. Turn it on once
+    # tests/test_device_sampling.py::test_device_sampling_distribution_galaxy shows the gap at the serving settings
+    # (T 1.0, top_k 20, top_p 0.95) within sampling noise.
+    device_sampling: bool = False
 
     @classmethod
     def from_env(cls, environ=None):
@@ -415,6 +445,8 @@ class RunConfig:
             sparse_fabric2d=env_flag(SPARSE_FABRIC2D_ENV, default=True, environ=environ),
             decode_matmul_configs=env_flag(DECODE_MATMUL_CONFIGS_ENV, default=True, environ=environ),
             fused_candidates=env_flag(FUSED_CANDIDATES_ENV, default=True, environ=environ),
+            device_token_feedback=env_flag(DEVICE_TOKEN_FEEDBACK_ENV, default=True, environ=environ),
+            device_sampling=env_flag(DEVICE_SAMPLING_ENV, environ=environ),
         )
 
     def apply_to_args(self, args):
@@ -566,6 +598,11 @@ def active_config(model, traced, sample_on_device=False):
         "tiled_ple": _on_off(_same(bool(p.use_tiled_conv) for p in ple)),
         # n/a in the row layout: the sampling candidates are a slot-decode output.
         "fused_candidates": _on_off(getattr(model, "fused_candidates", None)) if model.slots is not None else "n/a",
+        # n/a in the row layout: only the slot decode (one user per chip) has the shared token-id input.
+        "device_token_feedback": (
+            _on_off(getattr(model, "device_token_feedback", None)) if model.slots is not None else "n/a"
+        ),
+        "device_sampling": _on_off(getattr(model, "device_sampling", None)) if model.slots is not None else "n/a",
         "kv_cache": _same(str(d).split(".")[-1].lower() for d in kv if d is not None) or "n/a",
         # The region the mesh has (the server's comes from the serving spec), else the one the model expects.
         "trace_region_mb": (trace_region_bytes(model.mesh) if hasattr(model, "mesh") else TRACE_REGION_SIZE) >> 20,

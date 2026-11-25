@@ -51,6 +51,8 @@ class RecordingModel:
         self.snapshots = []  # snapshot_slot calls: (slot, position)
         self.split_unsupported = None  # Qwen38FlashNextModel.row_split_unsupported
         self.preload_waits = 0  # wait_for_ngram_preload calls
+        # Host sampling here (tests/test_device_sampling.py drives the wrapper with device sampling).
+        self.device_sampling, self.device_sampler = False, None
 
     def wait_for_ngram_preload(self, timeout_s=None):
         self.preload_waits += 1

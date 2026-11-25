@@ -11,7 +11,8 @@ Which requests the candidates serve exactly (TokenSampler.needs_logits):
 - greedy (temperature 0): the best candidate is the argmax (lowest id among equal maxima, as torch.argmax);
 - top_k <= MAX_CANDIDATE_TOP_K: vLLM keeps only the logits >= the k-th largest, and those are all among the
   candidates, so top-p, the temperature and the draw over the candidates are the same as over the full vocabulary.
-  Kept unless bf16 ties at the cut could hide a logit >= the k-th (candidates_cover, checked per user and step).
+  Kept unless bf16 ties at the cut could hide a logit >= the k-th (candidates_cover, checked per user and step; the
+  device draw runs the same check on device and its uncovered users are drawn here from the full logits).
 Everything else reads the full logits and samples on the host, in the same step: top_k off or above
 MAX_CANDIDATE_TOP_K at a temperature > 0, penalties (they change logits outside the candidates), and logprobs (they
 need the full softmax).
@@ -31,15 +32,25 @@ import torch
 CANDIDATES_PER_CHIP = 64
 # The largest top_k served from the candidates (the model's generation_config default is 20).
 MAX_CANDIDATE_TOP_K = 32
-# The path a user's decode token takes (sample_step; TokenSampler.path_counts and .step_paths): the device greedy id,
-# the candidates, or the full logits because of the request's parameters or because of bf16 ties at the top-k cut.
+# The path a user's decode token takes (sample_step; TokenSampler.path_counts and .step_paths): drawn on device, the
+# device greedy id, the candidates, or the full logits because of the request's parameters or because of bf16 ties at
+# the top-k cut.
+PATH_DEVICE = "device"
 PATH_GREEDY = "greedy"
 PATH_CANDIDATES = "candidates"
 PATH_FULL_NEEDS_LOGITS = "full_needs_logits"
 PATH_FULL_TIES = "full_ties"
-FULL_LOGITS_PATHS = (PATH_FULL_NEEDS_LOGITS, PATH_FULL_TIES)
+PATH_DEVICE_FULL_TIES = "device_full_ties"  # a device request whose candidates the device's coverage check rejects
+FULL_LOGITS_PATHS = (PATH_FULL_NEEDS_LOGITS, PATH_FULL_TIES, PATH_DEVICE_FULL_TIES)
+# The largest top_k drawn on device (tt/device_sampling.py): ttnn.sampling takes k in (0, 32].
+DEVICE_SAMPLING_MAX_TOP_K = 32
+assert MAX_CANDIDATE_TOP_K <= DEVICE_SAMPLING_MAX_TOP_K
 SAMPLING_EPS = 1e-5  # vLLM: temperature below this is greedy
 BF16_REL_ULP = 2.0**-7  # bf16 keeps 8 significant bits: neighbouring values differ by at most this, relatively
+# candidates_cover's margin below the k-th largest logit: two bf16 steps of it (the chip's cut and the k-th each round
+# once), relative to |k-th| but at least to COVER_MAGNITUDE_FLOOR (a k-th of 0 still gets a nonzero margin).
+COVER_REL_MARGIN = 2 * BF16_REL_ULP
+COVER_MAGNITUDE_FLOOR = 1e-30
 
 
 @dataclass
@@ -65,6 +76,18 @@ class UserParams:
 
     def top_k_on(self, vocab):
         return 0 < self.top_k < vocab
+
+
+def device_samplable(p):
+    """Whether a request's step is drawn on device (tt/device_sampling.py): temperature > 0, 0 < top_k <=
+    DEVICE_SAMPLING_MAX_TOP_K, no penalties, no logprobs. The rest keeps the host sampler (needs_logits, candidates)."""
+    return (
+        not p.greedy
+        and not p.logprobs
+        and not p.has_penalties
+        and 0 < p.top_k <= DEVICE_SAMPLING_MAX_TOP_K
+        and 0.0 < p.top_p <= 1.0
+    )
 
 
 def params_per_slot(sampling_params, n):
@@ -114,10 +137,11 @@ def candidates_cover(chip_vals, kth):
     """Whether every logit >= kth (the user's k-th largest) is among the candidates. chip_vals [chips, K]: one user's
     exact candidate values per chip. A chip's device top-k selects on bf16 values; a logit it left out rounds to at
     most the bf16 value of its smallest candidate, so it is < kth unless that smallest candidate lies within the bf16
-    rounding of kth."""
-    smallest = chip_vals.min(dim=-1).values
-    margin = 2 * BF16_REL_ULP * max(abs(float(kth)), 1e-30)
-    return bool((smallest < kth - margin).all())
+    rounding of kth. In fp32, as the device's check (device_sampling.DeviceSampler._uncovered)."""
+    kth = torch.as_tensor(kth, dtype=torch.float32)
+    threshold = kth - kth.abs().clamp(min=COVER_MAGNITUDE_FLOOR) * COVER_REL_MARGIN
+    smallest = chip_vals.float().min(dim=-1).values
+    return bool((smallest < threshold).all())
 
 
 def apply_penalties(logits, prompt_ids, output_ids, p):
@@ -178,8 +202,9 @@ class TokenSampler:
         else:
             self.shared.seed()
         self._seeded = {}  # slot -> (seed, generator)
-        # Decode tokens per path since the last report (take_path_counts): greedy, candidates, and the full-logits
-        # fallback split by cause (needs_logits: the request's parameters; ties: bf16 ties at the top-k cut).
+        # Decode tokens per path since the last report (take_path_counts): device (drawn on device), greedy,
+        # candidates, and the full-logits fallback split by cause (full_needs_logits: the request's parameters;
+        # full_ties: bf16 ties at the top-k cut; device_full_ties: the same for a device request, found on device).
         self.path_counts = Counter()
         # The path of each user of the last sample_step: {(row, col): PATH_*}.
         self.step_paths = {}
@@ -247,12 +272,17 @@ class SlotRequest:
     output_ids: object = None
 
 
-def sample_step(outputs, requests, sampler):
+def sample_step(outputs, requests, sampler, on_device=False):
     """The tokens of one decode step. outputs: the step's DecodeStepOutputs (greedy() [rows, cols], candidates() (ids,
-    values) [rows, cols, chips, K], logits() [rows, cols, vocab]); requests: {(row, col): SlotRequest} of the active
-    slots -> ({(row, col): token id}, {(row, col): logprob of it, or None}). Reads back only what the step's requests
-    need: the greedy ids, the candidates, and the full logits only for the requests the candidates cannot serve. Each
-    user's path: sampler.step_paths."""
+    values) [rows, cols, chips, K], logits() [rows, cols, vocab], sampled(requests) [rows, cols]); requests:
+    {(row, col): SlotRequest} of the active slots -> ({(row, col): token id}, {(row, col): logprob of it, or None}).
+    Reads back only what the step's requests need: the greedy ids, the candidates, and the full logits only for the
+    requests the candidates cannot serve. on_device (the model's device_sampling): the device_samplable requests are
+    drawn on device (outputs.sampled, which also returns the greedy ids of the others and, per user, whether the
+    device's candidates_cover check failed: one read). A device user whose candidates may miss a kept logit is drawn
+    here from the full logits instead, as the host path does; the next step embeds that token (the host writes the
+    token ids when they differ from the device's, Qwen38FlashNextModel.feed_token_ids). Each user's path:
+    sampler.step_paths."""
     tokens, logprobs, full = {}, {}, []
     greedy_ids = candidates = None
     paths = sampler.step_paths = {}
@@ -261,10 +291,19 @@ def sample_step(outputs, requests, sampler):
         paths[chip] = path
         sampler.path_counts[path] += 1
 
+    device = {chip: req.params for chip, req in requests.items() if on_device and device_samplable(req.params)}
+    if device:
+        greedy_ids, uncovered = outputs.sampled(device)
     for chip, req in requests.items():
         p = req.params
         logprobs[chip] = None
-        if sampler.needs_logits(p):
+        if chip in device and bool(uncovered[chip]):
+            full.append(chip)
+            took(chip, PATH_DEVICE_FULL_TIES)
+        elif chip in device:
+            took(chip, PATH_DEVICE)
+            tokens[chip] = int(greedy_ids[chip])
+        elif sampler.needs_logits(p):
             full.append(chip)
             took(chip, PATH_FULL_NEEDS_LOGITS)
         elif p.greedy:
