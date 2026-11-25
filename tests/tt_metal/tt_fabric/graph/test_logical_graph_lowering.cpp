@@ -1447,5 +1447,44 @@ TEST(FabricGraphSplit, OwnerSplitsOntoAuxAndAuxLandsOnlyLocally) {
     EXPECT_TRUE(find_problems(g, *rules, ValidationLimits{}).empty());
 }
 
+// split edges: (owner router id, aux router id)
+std::set<std::pair<std::string, std::string>> splits_of(const LogicalGraph& g) {
+    std::set<std::pair<std::string, std::string>> out;
+    for (const auto& e : g.edges) {
+        const auto& up = g.routers[g.channels[e.from].router];
+        if (e.transport == Transport::Noc && g.channels[e.from].kind == ChannelKind::Sender && !up.port.relay_plane) {
+            out.emplace(up.id, g.routers[g.channels[e.to].router].id);
+        }
+    }
+    return out;
+}
+
+TEST(FabricGraphSplit, TwoAuxRoutersPairWithTheOwnersInPlaneOrder) {
+    // a Galaxy half's chip with four links to one chip of the other half, the domain on planes 0 and 1
+    const auto [ports, g, rules] = lower_with_perimeter(chip0_north({true, true, true, true}));
+    EXPECT_EQ(
+        splits_of(g),
+        (std::set<std::pair<std::string, std::string>>{{"m0.c0.N.p0", "m0.c0.N.p2"}, {"m0.c0.N.p1", "m0.c0.N.p3"}}));
+    EXPECT_TRUE(find_problems(g, *rules, ValidationLimits{}).empty());
+}
+
+TEST(FabricGraphSplit, AnOwnerThatScattersTakesNoSplit) {
+    // plane 1 is down and relays into plane 0, which scatters onto plane 1: plane 0 splits onto no aux router (its VC0
+    // downstream register is the scatter's), so planes 2 and 3 land only for their own chip
+    const auto [ports, g, rules] = lower_with_perimeter(chip0_north({true, false, true, true}));
+    EXPECT_TRUE(splits_of(g).empty());
+    EXPECT_EQ(vc2_turns_out(g, "m0.c0.N.p0"), 2u) << "plane 0 still scatters";
+    EXPECT_EQ(vc2_turns_out(g, "m0.c0.N.p2"), 0u);
+    EXPECT_EQ(vc2_turns_out(g, "m0.c0.N.p3"), 0u);
+    EXPECT_TRUE(find_problems(g, *rules, ValidationLimits{}).empty());
+}
+
+TEST(FabricGraphSplit, AuxWithNoFreeOwnerTakesNoSplit) {
+    // plane 0 is down and relays into plane 1 (which scatters); plane 2's aux router pairs with no free owner
+    const auto [ports, g, rules] = lower_with_perimeter(chip0_north({false, true, true}));
+    EXPECT_TRUE(splits_of(g).empty());
+    EXPECT_TRUE(find_problems(g, *rules, ValidationLimits{}).empty());
+}
+
 }  // namespace
 }  // namespace tt::tt_fabric::graph
