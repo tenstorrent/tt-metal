@@ -755,11 +755,11 @@ void kernel_main() {
     // 0 => x already TILE in cb_in0_x.
     constexpr uint32_t x_is_row_major = get_compile_time_arg_val(33);
     // Real (unpadded) down-K tiles. Valid K-tiles in the LAST down block =
-    // real_K minus the full leading blocks. When down-K is padded
-    // (K_down_tiles_padded > real), the tail tiles are all-zero activated, so
-    // the down matmul can skip them. Falls back to the full block width when
-    // the padding isn't confined to a single tail block, keeping correctness
-    // for any dims (the reader still zero-fills those tiles).
+    // real_K minus the full leading blocks: the down matmul never reduces a
+    // padding K-tile. d_num_blocks is real_K rounded up to whole blocks (the
+    // program factory TT_FATALs it), so this is always 1..d_in0_block_w and the
+    // full-width fallback is never taken; the readers rely on it to skip the
+    // padding zero-fills (down_k_tail_skip).
     constexpr uint32_t d_K_down_tiles = get_compile_time_arg_val(34);
     constexpr uint32_t d_last_block_w = (d_K_down_tiles > (d_num_blocks - 1) * d_in0_block_w)
                                             ? d_K_down_tiles - (d_num_blocks - 1) * d_in0_block_w

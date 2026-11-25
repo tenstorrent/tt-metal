@@ -106,6 +106,7 @@ void kernel_main() {
     // matmul never reduces the N-OOB hidden columns, so the `up` read can skip
     // zero-filling them. Derived identically to the reader's down_k_tail_skip.
     constexpr bool down_k_tail_skip = get_compile_time_arg_val(24) != 0;
+    static_assert(down_k_tail_skip, "down K-loop must hold fewer than one block of padding (see the program factory)");
 
     constexpr uint32_t d_out_subblock_num_tiles = d_out_subblock_h * d_out_subblock_w;
     // Full compile-time M-subblock count of cb_out (the down matmul copies the

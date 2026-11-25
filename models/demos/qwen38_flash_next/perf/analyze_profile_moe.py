@@ -10,6 +10,10 @@ its kernel time, slowest chip, median over the calls.
   python models/demos/qwen38_flash_next/perf/analyze_profile_moe.py --calls 3 generated/profiler/reports/<run> [...]
 
 --calls is the number of profiled calls of the run (PROFILED_CALLS in tests/test_profile_moe.py).
+
+When a call runs the sparse experts (one unified_routed_expert_ffn program per local expert), it also reports per
+call, on the slowest chip: the expert programs' count, kernel time, firmware time and the op-to-op gaps before them,
+and the same per expert (Task 93: the fixed per-expert cost).
 """
 
 import argparse
@@ -19,6 +23,8 @@ import pandas as pd
 
 KERNEL = "DEVICE KERNEL DURATION [ns]"
 FW = "DEVICE FW DURATION [ns]"
+OP_TO_OP = "OP TO OP LATENCY [ns]"
+EXPERT_OP = "unifiedroutedexpert"
 
 
 def ops_csv(path):
@@ -44,7 +50,9 @@ def profiled_ops(df):
         elif inside:
             rows.append(i)
     ops = df.iloc[rows].copy()
-    for col in (KERNEL, FW):
+    for col in (KERNEL, FW, OP_TO_OP):
+        if col not in ops:
+            ops[col] = 0.0
         ops[col] = pd.to_numeric(ops[col], errors="coerce").fillna(0.0)
     return ops
 
@@ -84,6 +92,29 @@ def analyze(path, calls):
     print("|---|---|---|")
     for pos, r in by_op.iterrows():
         print(f"| {pos} | {r.op} | {r.kernel / 1e3:.1f} |")
+    print()
+    expert_summary(ops, slowest_chip, calls)
+
+
+def expert_summary(ops, slowest_chip, calls):
+    """The sparse expert programs of each call on its slowest chip: count, kernel / FW time and the gaps before them."""
+    experts = ops[ops["OP CODE"].astype(str).str.lower().str.contains(EXPERT_OP)]
+    if experts.empty:
+        return
+    chips = set(slowest_chip.index)
+    on_slowest = experts[[(c, d) in chips for c, d in zip(experts["call"], experts["DEVICE ID"])]]
+    per_call = on_slowest.groupby("call").agg(
+        n=("OP CODE", "size"), kernel=(KERNEL, "sum"), fw=(FW, "sum"), gap=(OP_TO_OP, "sum")
+    )
+    m = per_call.median()
+    n = int(m["n"])
+    print(f"### expert programs (slowest chip, median of {calls})")
+    print("| | per call us | per expert us |")
+    print("|---|---|---|")
+    print(f"| programs | {n} | |")
+    for label, col in (("kernel", "kernel"), ("FW", "fw"), ("op-to-op gap before", "gap"), ("kernel + gap", None)):
+        total = m["kernel"] + m["gap"] if col is None else m[col]
+        print(f"| {label} | {total / 1e3:.1f} | {total / n / 1e3:.1f} |")
     print()
 
 

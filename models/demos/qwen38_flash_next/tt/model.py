@@ -914,7 +914,9 @@ class Qwen38FlashNextModel:
             table.free(slot)
             raise errors[0]
         table.position[r, c] = n
-        if index is not None:  # the user's chip holds its prompt (no snapshots: the split saves none)
+        if (
+            index is not None
+        ):  # the user's chip holds its prompt (no snapshots: the split saves none; see snapshot_slot)
             index.commit((r, c), tokens)
             index.record(0, n)
         self._mark_warm(keys)
@@ -1738,6 +1740,30 @@ class Qwen38FlashNextModel:
         if all_logits:
             return {s: torch.cat(parts) for s, parts in every.items()}
         return logits
+
+    def snapshot_slot(self, slot, kinds=("end",)):
+        """Prefix caching: snapshot the state of the user in `slot` at its position now (a multiple of prefill_chunk
+        the chip's KV holds) -> that position. For a row-split user: the split saves no snapshots while it runs (the
+        user's state is spread over the rows), but once prefill_slot_split returns the state is in the slot
+        (end_slot_split), as between slot passes, so it can be saved there; a prefill_slots resume from it then
+        finishes the prompt (Qwen38FlashNextForCausalLM splits a conversation turn that way)."""
+        index = self.prefix_cache
+        assert index is not None, "snapshot_slot needs prefix_snapshots"
+        table = self.slots
+        chip = table.chip(slot)
+        q = int(table.position[chip])
+        assert bool(table.live[chip]), f"slot {slot}: no live user"
+        assert (
+            q > 0 and q % self.prefill_chunk == 0
+        ), f"slot {slot}: snapshot at {q}, not a multiple of {self.prefill_chunk}"
+        held = index.tokens.get(chip)
+        assert held is not None and held.numel() >= q, f"slot {slot}: the chip's KV does not hold {q} tokens"
+        keys = self.ensure_warm({("snapshot_save", chip[1])})
+        programs = self._program_count()
+        self._save_snapshots({slot: (q, set(kinds))})
+        self._mark_warm(keys)
+        self._check_no_new_programs(programs, "snapshot_slot")
+        return q
 
     def _prefill_programs(self, passes, lengths, new, all_logits, resumed=False, saves=None):
         """Warm keys (ensure_warm) of every program variant a prefill_slots call runs. The per-user ops of the GDN and

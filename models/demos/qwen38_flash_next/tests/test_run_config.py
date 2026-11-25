@@ -3,6 +3,7 @@
 """tt/run_config.py on the host: the switches, their single reader, and the active-configuration line."""
 
 import json
+import math
 import re
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,6 +32,7 @@ def test_defaults_without_any_variable():
     assert RunConfig().as_dict() == {
         "gdn_decode_fused": True,
         "sparse_prefill": True,
+        "sparse_min_tokens": 1024,
         "multicore_router": True,
         "fused_shared_expert": True,
         "fused_hc": False,
@@ -98,6 +100,56 @@ def test_the_row_split_threshold(monkeypatch):
 
     assert RunConfig().split_min_tokens == PREFILL_CHUNK_TOKENS
     assert RunConfig.from_env({rc.SPLIT_MIN_TOKENS_ENV: "4096"}).split_min_tokens == 4096
+
+
+def test_the_sparse_moe_threshold(expect_error):
+    """QWEN38_SPARSE_MIN_TOKENS overrides the sparse MoE threshold, whose default is sparse_moe's, and reaches
+    MoEConfig through the model args; it must be a positive multiple of the sparse token multiple."""
+    from models.demos.qwen38_flash_next.tt.sparse_moe import SPARSE_MIN_TOKENS_PER_ROW, SPARSE_TOKEN_MULTIPLE
+
+    assert RunConfig().sparse_min_tokens == SPARSE_MIN_TOKENS_PER_ROW
+    assert rc.SPARSE_TOKEN_MULTIPLE == SPARSE_TOKEN_MULTIPLE
+    config = RunConfig.from_env({rc.SPARSE_MIN_TOKENS_ENV: "256"})
+    assert config.sparse_min_tokens == 256
+    args = SimpleNamespace(
+        dim=2560,
+        moe_num_experts=512,
+        moe_top_k=10,
+        moe_intermediate_size=640,
+        moe_shared_intermediate_size=640,
+        moe_norm_topk_prob=True,
+    )
+    config.apply_to_args(args)
+    assert MoEConfig.from_args(args).sparse_min_tokens == 256
+    for bad in ("0", "100"):
+        with expect_error(ValueError, "must be a positive multiple of 64"):
+            RunConfig.from_env({rc.SPARSE_MIN_TOKENS_ENV: bad})
+
+
+@pytest.mark.parametrize("value", ["64", "1024", " 128 "])
+def test_the_sparse_moe_threshold_accepts_multiples_of_64(value):
+    """64 (the smallest), 1024 (the default, set explicitly) and surrounding blanks are taken."""
+    assert RunConfig.from_env({rc.SPARSE_MIN_TOKENS_ENV: value}).sparse_min_tokens == int(value)
+
+
+@pytest.mark.parametrize(
+    "value, message",
+    [
+        ("", "is set but empty"),
+        ("  ", "is set but empty"),
+        ("abc", "expected an integer"),
+        ("1e3", "expected an integer"),
+        ("64.0", "expected an integer"),
+        ("-64", "must be a positive multiple of 64"),
+        ("63", "must be a positive multiple of 64"),
+        ("1023", "must be a positive multiple of 64"),
+    ],
+)
+def test_the_sparse_moe_threshold_rejects(value, message, expect_error):
+    """An empty value raises instead of silently taking the default, and so does anything not a positive multiple of
+    64."""
+    with expect_error(ValueError, message):
+        RunConfig.from_env({rc.SPARSE_MIN_TOKENS_ENV: value})
 
 
 def test_bf16_gdn_state_needs_the_unfused_decode(expect_error):
@@ -502,3 +554,74 @@ def test_fused_projections_reach_the_model_args():
     assert args.fused_input_proj is True  # the default
     RunConfig(fused_projections=False).apply_to_args(args)
     assert args.fused_input_proj is False
+
+
+COSTS = ((128, 1.0), (1024, 2.0), (2048, 4.0), (4096, 8.0))
+
+
+@pytest.mark.parametrize(
+    "tokens, seconds",
+    [
+        (64, 1.0),  # below the table: its first point
+        (128, 1.0),
+        (576, 1.5),  # inside the first step: interpolated
+        (1024, 2.0),
+        (1025, 4.0),  # one token past the first step: a whole second pass
+        (2048, 4.0),
+        (3000, 6.0),  # rounded up to 3072, between 2048 and 4096
+        (4096, 8.0),
+        (8192, 16.0),  # past the table: the last two points extrapolate
+    ],
+)
+def test_prefill_costs_interpolate_whole_passes(tokens, seconds):
+    assert rc.interpolate_cost(COSTS, tokens, step=1024) == pytest.approx(seconds)
+
+
+def test_extrapolation_past_the_table_is_never_below_linear():
+    # Faster than linear (x^2 through (2, 4), (4, 16)): the power law, above the linear 28 at 6.
+    assert rc._interpolate(((2, 4.0), (4, 16.0)), 6) == pytest.approx(36.0)
+    # Slower than linear (x^0.5 through (4, 2), (16, 4)): the linear estimate, above the power law's 5.66 at 32.
+    assert rc._interpolate(((4, 2.0), (16, 4.0)), 32) == pytest.approx(4.0 + 2.0 * 16 / 12)
+    # A point at 0 has no power law: linear.
+    assert rc._interpolate(((0, 1.0), (1000, 3.0)), 2000) == pytest.approx(5.0)
+    # Inside the table nothing changes.
+    assert rc._interpolate(((2, 4.0), (4, 16.0)), 3) == pytest.approx(10.0)
+
+
+def test_the_measured_split_extrapolates_by_its_growth():
+    """Past 256K the split grows as measured from 128K to 256K (x^1.4), not linearly: dearer, so a long resume is
+    not given up for a split estimated too cheap."""
+    split = lambda n: rc.PREFILL_PATH_COSTS.t_split(n, 8 * 2048)  # noqa: E731
+    k = math.log(69.62 / 26.41) / math.log(2)
+    assert split(524288) == pytest.approx(69.62 * 2**k)  # ~184 s
+    assert split(524288) > 69.62 + (69.62 - 26.41) * 2  # the linear 156 s
+    assert split(1048576) == pytest.approx(69.62 * 4**k)  # ~484 s
+
+
+def test_resume_costs_are_linear_in_the_snapshot_position():
+    costs = rc.PrefillPathCosts(resume=((0, ((1024, 1.0),)), (1000, ((1024, 3.0),))), split=((1024, 1.0),))
+    assert costs.t_resume(0, 512, 1024) == pytest.approx(1.0)
+    assert costs.t_resume(250, 512, 1024) == pytest.approx(1.5)
+    assert costs.t_resume(2000, 512, 1024) == pytest.approx(5.0)  # past the positions: extrapolated
+
+
+def test_measured_prefill_costs_choose_as_measured():
+    """The Galaxy timings (2026-11-22). From a snapshot at 8K: up to one 1024-token pass left beats any row split; two
+    passes lose to a split of up to 16K (one split step) but beat a 32K split. Deeper snapshots make every pass dearer:
+    8K left after a snapshot at 128K resume in ~35 s, slower than the ~32 s split of the whole prompt; 2K left there
+    resume in ~9 s. Past 128K a pass hardly gets dearer (2026-11-23): at ~200K, 8K left resume (~35 s) faster than a
+    split (~53 s), 16K left do not."""
+    costs = rc.PREFILL_PATH_COSTS
+    resume = lambda position, left: costs.t_resume(position, left, 1024)
+    split = lambda n: costs.t_split(n, 8 * 2048)
+    assert resume(8192, 1024) < min(split(n) for n in (4096, 8192, 16384, 32768, 65536))
+    assert split(16384) < resume(8192, 2048) < split(32768)
+    assert resume(8192, 1100) == pytest.approx(resume(8192, 2048))
+    assert split(16385) == pytest.approx(split(32768))
+    assert resume(131072, 4096) == pytest.approx(17.90) and split(262144) == pytest.approx(69.62)
+    assert resume(131072, 8192) > split(131072 + 8192)
+    assert resume(131072, 2048) < split(131072 + 2048)
+    assert resume(8192, 1024) < resume(65536, 1024) < resume(131072, 1024)
+    assert resume(196608, 1024) == pytest.approx(4.83) and resume(262144, 1024) == pytest.approx(4.98)
+    assert resume(196608, 8192) < split(196608 + 8192)
+    assert resume(196608, 16384) > split(196608 + 16384)

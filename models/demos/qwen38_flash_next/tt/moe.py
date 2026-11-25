@@ -243,6 +243,7 @@ class MoEConfig:
             multicore_router=getattr(args, "moe_multicore_router", False),
             tp_axis=getattr(args, "tp_axis", 1),
             sparse_prefill=getattr(args, "moe_sparse_prefill", False),
+            sparse_min_tokens=getattr(args, "moe_sparse_min_tokens", SPARSE_MIN_TOKENS_PER_ROW),
             fused_shared_expert=getattr(args, "moe_fused_shared_expert", False),
             sparse_fabric2d=getattr(args, "moe_sparse_fabric2d", False),
             fused_routed_swiglu=(

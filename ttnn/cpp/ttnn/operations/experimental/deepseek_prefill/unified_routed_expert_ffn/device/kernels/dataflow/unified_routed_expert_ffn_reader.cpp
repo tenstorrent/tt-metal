@@ -120,7 +120,9 @@ void kernel_main() {
     constexpr uint32_t chunk_M_max = get_compile_time_arg_val(19);
     constexpr uint32_t cb_activated = get_compile_time_arg_val(20);
     constexpr uint32_t GRID_X_NOC = get_compile_time_arg_val(21);  // M-row mcast group size
-    constexpr uint32_t K_down_tiles_padded = get_compile_time_arg_val(22);
+    // Down K-loop bound: num_blocks_d * in0_block_w_d, the blocks that hold real down-K tiles (a block of pure
+    // gate-N padding is skipped; see the program factory).
+    constexpr uint32_t K_down_tiles_loop = get_compile_time_arg_val(22);
     // `up` read mode: reader_reads_up = reader does the DRAM read (LEGACY);
     // reader_mcasts_up = reader NoC-0 mcasts up (UP_SPLIT: writer reads it on
     // NoC 1 into cb_in1_up); both 0 = UP_WRITER_MCAST, reader skips up.
@@ -151,13 +153,14 @@ void kernel_main() {
     constexpr uint32_t d_in0_block_num_tiles = per_core_M_max * in0_block_w_d;
     constexpr uint32_t d_in1_block_num_tiles = per_core_N_d * in0_block_w_d;
     constexpr uint32_t num_blocks_gu = K_gate_tiles / in0_block_w_gu;
-    constexpr uint32_t num_blocks_d = K_down_tiles_padded / in0_block_w_d;
-    // The compute down-matmul tail-skips the last block's padding K-tiles when
-    // the down-K padding is confined to that block (padding < in0_block_w_d);
-    // then that weight is never read, so the reader can skip zeroing it (below).
-    // Derived from the same constants as the compute's d_last_block_w, so the two
-    // always agree. When false the matmul reads those rows and the fill stays.
-    constexpr bool down_k_tail_skip = (K_down_tiles_padded - K_down_tiles) < in0_block_w_d;
+    constexpr uint32_t num_blocks_d = K_down_tiles_loop / in0_block_w_d;
+    // The compute down-matmul tail-skips the last block's padding K-tiles, so
+    // that weight is never read and the reader skips zeroing it (below).
+    // Invariant: K_down_tiles_loop is K_down_tiles rounded up to a whole block
+    // (the program factory TT_FATALs it), so the padding is always confined to
+    // the last block and every padding fill below is compiled out.
+    constexpr bool down_k_tail_skip = (K_down_tiles_loop - K_down_tiles) < in0_block_w_d;
+    static_assert(down_k_tail_skip, "down K-loop must hold fewer than one block of padding (see the program factory)");
 
     constexpr uint32_t x_accessor_offset = 31;
     constexpr auto x_args = TensorAccessorArgs<x_accessor_offset>();
@@ -928,6 +931,17 @@ void kernel_main() {
                 in1_valid_sem.wait(IN1_VALID);
             }
             cb_in1_down_obj.push_back(d_in1_block_num_tiles);
+        }
+
+        // A column past the last down K-block (num_blocks_d counts only the blocks that hold real down-K tiles) owns
+        // only padding gate / up columns: no K-block multicasts its activated tiles, so drop them here, or the
+        // compute blocks on cb_activated in the next chunk.
+        if (my_nt_d >= num_blocks_d) {
+            const uint32_t re_act_tiles = per_core_M * in0_block_w_d;
+            if (re_act_tiles > 0) {
+                cb_activated_obj.wait_front(re_act_tiles);
+                cb_activated_obj.pop_front(re_act_tiles);
+            }
         }
     }  // end chunk loop
 
