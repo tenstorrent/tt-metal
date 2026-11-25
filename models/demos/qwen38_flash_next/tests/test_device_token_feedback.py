@@ -11,7 +11,9 @@ Checked with fake device writes and a fake replay that writes "device" ids: ever
 (the same as the old path), a greedy loop writes no ids after its first step (across a width switch too), a sampled
 lane, a joining user or a step whose greedy ids were not read makes the host write, an inactive lane's id does not,
 the tensor is allocated once before the widths' inputs, and the switch off keeps the ids inside token_pack and the host
-merge. The device merge's op sequence runs on fake mesh tensors (torch ops with the layout rules the ops have on
+merge. A random serving schedule (simultaneous slot replacements, a new request whose first id is the one the tensor
+already holds, users leaving and joining, sampled lanes, steps whose ids are not read, QSA width changes both ways)
+never embeds a stale id on an active lane. The device merge's op sequence runs on fake mesh tensors (torch ops with the layout rules the ops have on
 device) and equals the host merge; its torch emulation (greedy_merge_device_emulation) equals today's host merge
 (greedy_merge_host, _greedy_host) and torch.argmax of the full logits on random logits, planted ties (in a part, across
 chips, on part boundaries) and padded vocabulary columns."""
@@ -425,6 +427,88 @@ def test_steps_whose_greedy_ids_are_not_read_write_the_next_ids(traced):
     trace.decode_outputs(_tokens(5, 6, 7, 8), ALL)
     stale = old.greedy()  # (the trace's outputs were overwritten: only the record matters here)
     assert trace.token_ids.held is None and stale is not None, "an older replay's ids are not recorded"
+
+
+def _random_lanes(g, n_max=4):
+    """1..n_max distinct lanes of the 2 x 2 grid, as a bool mask."""
+    n = int(torch.randint(1, n_max + 1, (1,), generator=g))
+    mask = torch.zeros(4, dtype=torch.bool)
+    mask[torch.randperm(4, generator=g)[:n]] = True
+    return mask.reshape(2, 2)
+
+
+SCHEDULE_STEPS = 200
+NARROW_POSITIONS = (0, 20)  # a new request's prompt lengths: every active user below 100 takes the narrow trace
+WIDE_POSITIONS = (100, 140)  # a long request: the wide trace (TraceModel.decode_width)
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_a_serving_schedule_never_embeds_a_stale_id(traced, seed):
+    """The shared ids tensor (one for every QSA width's trace) and its host record across what serving does between
+    decode steps, in a random order: several slots replaced at once (new requests, their first ids from their
+    prefill), a new request whose first id is exactly the one the tensor holds for its lane (the host writes nothing
+    then), users leaving (their lanes idle, any id) and new users joining idle lanes, sampled lanes (the host's id is
+    not the device's greedy id), steps whose ids are not read (the host samples from the logits / candidates), and
+    long requests that switch the step to the wide trace and back. Every replay must embed the caller's ids on every
+    active lane; the steps that write no ids must be steps where the record says the tensor holds them."""
+    trace, model, embedded = traced
+    g = torch.Generator().manual_seed(seed)
+
+    def randint(lo, hi, shape=()):
+        return torch.randint(lo, hi, shape, generator=g)
+
+    model.slots.position[:] = randint(*NARROW_POSITIONS, (2, 2))
+    trace.warm_up()
+    active = ALL.clone()
+    tokens = randint(0, VOCAB, (2, 2))
+    events, widths, written = [], [], []
+    for step in range(SCHEDULE_STEPS):
+        event = int(randint(0, 7))
+        if event == 0:  # simultaneous replacement: new requests in 1-4 slots, active or idle
+            lanes = _random_lanes(g)
+            tokens = torch.where(lanes, randint(0, VOCAB, (2, 2)), tokens)
+            model.slots.position[lanes] = randint(*NARROW_POSITIONS, (int(lanes.sum()),))
+            active |= lanes
+        elif event == 1 and trace.token_ids.held is not None:  # a new request whose first id the tensor holds
+            lane = divmod(int(randint(0, 4)), 2)
+            tokens[lane] = trace.token_ids.held[lane]
+            model.slots.position[lane] = int(randint(*NARROW_POSITIONS))
+            active[lane] = True
+        elif event == 2:  # users leave: their lanes go idle with any id
+            lanes = _random_lanes(g, n_max=3)
+            active &= ~lanes
+            tokens = torch.where(lanes, randint(0, VOCAB, (2, 2)), tokens)
+        elif event == 3:  # sampled lanes: the host's ids are not the device's greedy ids
+            lanes = _random_lanes(g) & active
+            tokens = torch.where(lanes, randint(0, VOCAB, (2, 2)), tokens)
+        elif event == 4:  # a long request: the wide trace while it is active
+            lane = divmod(int(randint(0, 4)), 2)
+            tokens[lane] = int(randint(0, VOCAB))
+            model.slots.position[lane] = int(randint(*WIDE_POSITIONS))
+            active[lane] = True
+        if not active.any():
+            active[divmod(int(randint(0, 4)), 2)] = True  # a decode step has an active user
+        events.append(event)
+        widths.append(model.decode_width(active))
+        holds = trace.token_ids.holds(tokens, active)
+        before = trace.token_ids.writes
+        if int(randint(0, 3)):  # the greedy ids read back (a greedy or device-sampled step)
+            nxt = trace.decode(tokens, active, greedy=True)
+        else:  # logits / candidates read instead: the host picks the next ids (here the device's greedy ones)
+            trace.decode_outputs(tokens, active)
+            nxt = _device_greedy(embedded[-1])
+        written.append(trace.token_ids.writes - before)
+        assert torch.equal(embedded[-1][active], tokens[active]), (
+            f"step {step} (event {event}, width {widths[-1]}): embedded {embedded[-1].tolist()}, the caller's "
+            f"{tokens.tolist()} on the active lanes {active.tolist()}"
+        )
+        assert written[-1] == int(not holds), f"step {step}: wrote {written[-1]} although the record held {holds}"
+        tokens = torch.where(active, nxt, tokens)
+    assert {NARROW, WIDE} <= set(widths), f"the schedule never switched widths: {set(widths)}"
+    switches = sum(a != b for a, b in zip(widths, widths[1:]))
+    assert switches >= 2, f"{switches} width switches"
+    assert 0 in written and 1 in written, f"steps that skipped / made the ids write: {written}"
+    assert {0, 2, 3, 4} <= set(events), f"events {sorted(set(events))}"
 
 
 def test_switch_off_keeps_the_host_merge_and_the_packed_ids(device_writes, monkeypatch):

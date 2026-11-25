@@ -19,7 +19,12 @@ replace it. Per step (DeviceSampler.sample, device ops only):
 - either way the values reach the op in bf16 (after the shift the kept logits lie near 0, where bf16 is finest);
   each user's PRNG is seeded with the step's seed (ttnn.manual_seed on the user's core) right before the draw;
 - greedy users keep the exactly merged greedy id of the step (Qwen38FlashNextModel._resolve_greedy_device): the
-  sampled and greedy ids are combined in fp32 (exact integers) by a per-user 0 / 1 selector, cast to uint32.
+  sampled and greedy ids are combined in fp32 (exact integers) by a per-user 0 / 1 selector, cast to uint32;
+- the host path's candidate coverage check (sampling.candidates_cover) runs on device too (_uncovered): a chip's
+  top-k selects on bf16 values, so when all of a chip's candidates lie at or above the k-th largest minus its bf16
+  rounding margin, a logit the chip left out may belong in the kept set. The draw cannot recover it, so the step
+  returns a per-user flag with the tokens (one read) and the host draws those users from the full logits
+  (sampling.sample_step), as it does for its own requests.
 Every chip of a row runs the same draw on the same inputs and seeds, so the row agrees (checked at the read-back).
 
 Persistent device inputs (allocated with the model, before any decode trace): per-user k, p, 1 / temperature and the
@@ -43,6 +48,8 @@ import torch
 import ttnn
 from models.demos.qwen38_flash_next.tt.sampling import (  # noqa: F401 - device_samplable: re-exported
     CANDIDATES_PER_CHIP,
+    COVER_MAGNITUDE_FLOOR,
+    COVER_REL_MARGIN,
     DEVICE_SAMPLING_MAX_TOP_K,
     device_samplable,
     top_k_top_p,
@@ -168,7 +175,7 @@ class DeviceSampler:
         tiles = width // ttnn.TILE_SIZE
         assert width % ttnn.TILE_SIZE == 0 and tiles & (tiles - 1) == 0, f"ttnn.sampling needs 2^n tiles, not {width}"
         self.mesh, self.rows, self.cols, self.tp_axis = mesh, rows, cols, tp_axis
-        self.width = width
+        self.width, self.per_chip = width, per_chip
         # Top-k / top-p in fp32 before ttnn.sampling (module docstring); False: the op's own bf16 cut (comparison).
         self.fp32_cut = fp32_cut
         # One core per user of the row: the cores the draw runs on and whose PRNGs manual_seed sets.
@@ -177,7 +184,7 @@ class DeviceSampler:
         self.host = {
             "k": torch.ones(rows, cols, dtype=torch.int64),  # the op's top-k (without the fp32 cut)
             "p": torch.ones(rows, cols),  # the op's top-p, bf16 (without the fp32 cut)
-            "k_col": torch.ones(rows, cols),  # the fp32 cut's top-k
+            "k_col": torch.ones(rows, cols),  # the fp32 cut's top-k (and the coverage check's, either way)
             "p_col": torch.ones(rows, cols),  # the fp32 cut's top-p (DEVICE_P_OFF without top-p)
             "inv_temp": torch.ones(rows, cols),
             "select": torch.zeros(rows, cols),  # 1: the user's token is the device draw, 0: the greedy id
@@ -262,8 +269,8 @@ class DeviceSampler:
         """The users drawn on device this step: {(row, col): UserParams} -> the per-user inputs, written only where a
         user's parameters changed. The others' select goes to 0; their other inputs keep their values (no write when a
         user only pauses)."""
-        # The cut's k / p, or the op's (behind the fp32 cut the op's are constants).
-        names = ("k_col", "p_col", "inv_temp", "select") if self.fp32_cut else ("k", "p", "inv_temp", "select")
+        # The cut's k / p, or the op's (behind the fp32 cut the op's are constants); k_col for the coverage check.
+        names = ("k_col", "p_col", "inv_temp", "select") if self.fp32_cut else ("k", "p", "k_col", "inv_temp", "select")
         new = {n: self.host[n].clone() for n in names}
         new["select"].zero_()
         for chip, params in requests.items():
@@ -300,8 +307,10 @@ class DeviceSampler:
 
     def sample(self, idx, val, greedy_ids):
         """Device ops (no host read): the row's candidates (idx uint32 / val fp32 ROW_MAJOR [1, 1, users, K] per chip)
-        and the step's merged greedy ids ([1, users] uint32 ROW_MAJOR) -> each user's token, [1, users] uint32
-        ROW_MAJOR on every chip of the row: the device draw where select is 1, the greedy id elsewhere."""
+        and the step's merged greedy ids ([1, users] uint32 ROW_MAJOR) -> (each user's token, [1, users] uint32
+        ROW_MAJOR on every chip of the row: the device draw where select is 1, the greedy id elsewhere; the read-back
+        tensor, [1, 2 * users] uint32 ROW_MAJOR: the tokens, then per user 1 where the coverage check failed (_uncovered),
+        else 0). The caller frees both."""
         TILE, RM, dram, F32 = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG, ttnn.float32
         users, t, c = self.cols, self.tensors, self.constants
         owned = []
@@ -317,8 +326,11 @@ class DeviceSampler:
             index_f32 = own(ttnn.typecast(own(ttnn.to_layout(index, TILE, memory_config=dram)), F32))
             ids_f32 = own(ttnn.add(index_f32, c["block_starts"], memory_config=dram))
             v = own(ttnn.to_layout(values, TILE, memory_config=dram))
+            sorted_v, order = ttnn.sort(v, dim=-1, descending=True)  # fp32 TILE, uint32 TILE
+            own(sorted_v), own(order)
+            uncovered = self._uncovered(v, sorted_v, own)
             if self.fp32_cut:
-                logits, ids = self._cut(v, ids_f32, own)
+                logits, ids = self._cut(sorted_v, order, ids_f32, own)
                 k, p = c["k_all"], c["p_off"]
             else:
                 ids = own(ttnn.to_layout(own(ttnn.typecast(ids_f32, ttnn.uint32)), RM, memory_config=dram))
@@ -344,22 +356,58 @@ class DeviceSampler:
             if out.buffer_address() == token.buffer_address():  # a view: token's buffer is the result's
                 # By identity: list.remove compares with ==, which ttnn maps to an on-device ttnn.eq.
                 owned[:] = [x for x in owned if x is not token]
+            readback = ttnn.concat([out, uncovered], dim=-1, memory_config=dram)
             # greedy is a reshape of the caller's greedy_ids: a view must not be freed here.
             if greedy.buffer_address() == greedy_ids.buffer_address():
                 owned[:] = [x for x in owned if x is not greedy]
         finally:
             for x in owned:
                 ttnn.deallocate(x)
+        return out, readback
+
+    def _uncovered(self, v, sorted_v, own):
+        """sampling.candidates_cover on device, per user: 1 where some chip's candidates may have left out a logit >=
+        the user's k-th largest, else 0 (0 for the users not drawn on device: select 0). v: the row's candidates, chip
+        block b in columns [b * K, (b + 1) * K) (fp32 TILE [1, 1, users, W]); sorted_v: them sorted descending ->
+        uint32 ROW_MAJOR [1, users]. A chip is uncovered when its smallest candidate is >= k-th - margin, i.e. when
+        all its K candidates are: counted with an fp32 cumsum of 0 / 1 (exact), so no reduction rounds a value."""
+        TILE, RM, dram, F32 = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG, ttnn.float32
+        users, width, per_chip, t, c = self.cols, self.width, self.per_chip, self.tensors, self.constants
+        chips = width // per_chip
+
+        def column(x, end):  # [1, 1, users, 1]: column end - 1 of x
+            return own(ttnn.slice(x, (0, 0, 0, end - 1), (1, 1, users, end)))
+
+        # The k-th largest: the sorted value at position k - 1, picked by a one-hot (where: no 0 * inf) and an fp32
+        # cumsum of one nonzero value (exact).
+        at_k = own(ttnn.eq(c["positions"], own(ttnn.subtract(t["k_col"], 1.0)), dtype=F32))
+        kth = column(own(ttnn.cumsum(own(ttnn.where(at_k, sorted_v, 0.0)), dim=-1)), width)
+        magnitude = own(ttnn.maximum(own(ttnn.abs(kth)), COVER_MAGNITUDE_FLOOR))
+        threshold = own(ttnn.subtract(kth, own(ttnn.multiply(magnitude, COVER_REL_MARGIN))))
+        # Candidates >= the threshold, counted per chip block from the running count at the block edges.
+        running = own(ttnn.cumsum(own(ttnn.ge(v, threshold, dtype=F32)), dim=-1))
+        uncovered = None
+        for b in range(chips):
+            count = column(running, (b + 1) * per_chip)
+            if b > 0:
+                count = own(ttnn.subtract(count, column(running, b * per_chip)))
+            full = own(ttnn.ge(count, float(per_chip), dtype=F32))  # every candidate of the chip
+            uncovered = full if uncovered is None else own(ttnn.maximum(uncovered, full))
+        # As a row [1, 1, 1, users], for the device users only.
+        flags = own(ttnn.multiply(own(ttnn.transpose(uncovered, -2, -1)), t["select"]))
+        flags_rm = own(ttnn.to_layout(own(ttnn.typecast(flags, ttnn.uint32)), RM, memory_config=dram))
+        out = ttnn.reshape(flags_rm, (1, users))
+        if out.buffer_address() != flags_rm.buffer_address():  # a copy: freed with the other intermediates
+            own(out)
         return out
 
-    def _cut(self, v, ids_f32, own):
-        """The fp32 cut (module docstring; host emulation: fp32_cut) of the row's candidates v (fp32 TILE
-        [1, 1, users, W]) with their global ids (fp32 TILE) -> (bf16 TILE values in sorted order, DROPPED_LOGIT where
-        cut; their uint32 ROW_MAJOR global ids), the op's inputs."""
+    def _cut(self, sorted_v, order, ids_f32, own):
+        """The fp32 cut (module docstring; host emulation: fp32_cut) of the row's candidates sorted descending
+        (sorted_v fp32 TILE [1, 1, users, W], their positions order uint32 TILE) with their global ids (fp32 TILE) ->
+        (bf16 TILE values in sorted order, DROPPED_LOGIT where cut; their uint32 ROW_MAJOR global ids), the op's
+        inputs."""
         TILE, RM, dram, F32 = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG, ttnn.float32
         users, width, t, c = self.cols, self.width, self.tensors, self.constants
-        sorted_v, order = ttnn.sort(v, dim=-1, descending=True)  # fp32 TILE, uint32 TILE
-        own(sorted_v), own(order)
         # The ids in the same order: gathered (a copy, exact) on ROW_MAJOR, as fp32 like _resolve_greedy_device.
         ids_rm = own(ttnn.to_layout(ids_f32, RM, memory_config=dram))
         sorted_ids = own(ttnn.gather(ids_rm, dim=-1, index=own(ttnn.to_layout(order, RM, memory_config=dram))))

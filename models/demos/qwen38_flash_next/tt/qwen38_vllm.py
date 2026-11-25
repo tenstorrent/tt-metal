@@ -479,7 +479,8 @@ class Qwen38FlashNextForCausalLM:
                 f"Sampled decode tokens, last {SAMPLING_REPORT_STEPS} steps: device draw {counts['device']}, greedy "
                 f"{counts['greedy']}, candidates "
                 f"{counts['candidates']}, full logits {counts['full_needs_logits']} (request parameters) + "
-                f"{counts['full_ties']} (bf16 ties at the top-k cut)"
+                f"{counts['full_ties']} (bf16 ties at the top-k cut) + {counts['device_full_ties']} (device requests, "
+                f"bf16 ties at the top-k cut)"
             )
         token_ids = [picked.get(chip_of.get(slot), 0) for slot in range(n)]
         lps = [logprobs.get(chip_of.get(slot)) for slot in range(n)]

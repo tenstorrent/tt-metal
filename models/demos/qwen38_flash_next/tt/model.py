@@ -397,6 +397,9 @@ class Qwen38FlashNextModel:
             if slot_users
             else None
         )
+        # The decode token ids in their own device tensor (SlotDecodeInputs.token_ids, shared by every QSA width's
+        # trace), written only when they change; off: inside token_pack (run_config.RunConfig.device_token_feedback).
+        self.device_token_feedback = run_config.device_token_feedback
         # Sampled tokens drawn on device from the candidates (tt/device_sampling.py): needs the device token
         # feedback (it combines the draw with the merged greedy ids and feeds the result back). Its persistent inputs
         # are allocated here, before any decode trace, whatever the switches say (a test switches them on a built
@@ -407,9 +410,6 @@ class Qwen38FlashNextModel:
         )
         self._decode_pack = None  # DecodePack of the decode inputs (decode_pack)
         self._token_pack = None  # DecodePack of the decode inputs that depend on the tokens (token_pack)
-        # The decode token ids in their own device tensor (SlotDecodeInputs.token_ids, shared by every QSA width's
-        # trace), written only when they change; off: inside token_pack (run_config.RunConfig.device_token_feedback).
-        self.device_token_feedback = run_config.device_token_feedback
         self._row_split = None  # RowSplitMesh, built on the first prefill_row_split
         # Prefix caching: the snapshot pool is allocated here, before any decode trace is captured.
         self.prefix_cache = None
@@ -569,11 +569,16 @@ class Qwen38FlashNextModel:
     def _greedy_ids_host(self, ids):
         """_resolve_greedy_device's ids -> host [rows, cols] (long). Reads the 4 ids of every chip; the chips of a row
         must agree (each merged the same gathered candidates)."""
+        return self._row_values_host(ids, 1)[0]
+
+    def _row_values_host(self, t, fields):
+        """A per-row uint32 tensor of `fields` values per user ([1, fields * cols] per chip, field-major), the same on
+        every chip of a row -> `fields` host tensors [rows, cols] (long). One read; the chips of a row must agree."""
         compose = ttnn.ConcatMesh2dToTensor(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=(0, 1))
-        host = ttnn.to_torch(ids, mesh_composer=compose).reshape(self.rows, self.cols, self.cols).long()
+        host = ttnn.to_torch(t, mesh_composer=compose).reshape(self.rows, self.cols, fields * self.cols).long()
         if not torch.equal(host, host[:, :1].expand_as(host)):
-            raise RuntimeError(f"the chips of a mesh row merged different greedy ids: {host.tolist()}")
-        return host[:, 0]
+            raise RuntimeError(f"the chips of a mesh row disagree: {host.tolist()}")
+        return host[:, 0].reshape(self.rows, fields, self.cols).unbind(dim=1)
 
     def _candidates_device(self, logits, logits_rm):
         """Device logits (_logits_device) and their ROW_MAJOR copy (_greedy_device) -> each chip's CANDIDATES_PER_CHIP
@@ -628,8 +633,9 @@ class Qwen38FlashNextModel:
         return out
 
     def device_sample(self, idx, val, greedy_ids):
-        """DeviceSampler.sample with the warm check of sampling_candidates -> the step's tokens on device ([1, cols]
-        uint32 per chip), which the caller frees."""
+        """DeviceSampler.sample with the warm check of sampling_candidates -> (the step's tokens on device ([1, cols]
+        uint32 per chip), the read-back tensor ([1, 2 * cols] uint32 per chip: the tokens, then the users whose
+        candidates failed the coverage check)), which the caller frees."""
         keys = self.ensure_warm({DEVICE_SAMPLING_WARM_KEY})
         programs = self._program_count()
         out = self.device_sampler.sample(idx, val, greedy_ids)
@@ -644,7 +650,8 @@ class Qwen38FlashNextModel:
         keys = self.ensure_warm(shapes)
         idx, val = self._candidates_device(logits, logits_rm)
         if self.device_sampling and greedy_ids is not None:
-            ttnn.deallocate(self.device_sampler.sample(idx, val, greedy_ids))
+            for t in self.device_sampler.sample(idx, val, greedy_ids):
+                ttnn.deallocate(t)
         for t in (idx, val):
             ttnn.deallocate(t)
         self._mark_warm(keys)
@@ -2676,26 +2683,30 @@ class DecodeStepOutputs:
 
     def sampled(self, requests):
         """The step's tokens drawn on device (tt/device_sampling.py) for requests {(row, col): UserParams} (each
-        device_samplable), the merged greedy ids for every other user -> ids [rows, cols] (long). Copied into the
-        trace's shared token ids (the next step embeds them) and recorded as what they hold, like greedy(). The
-        step's seeds are written first unless they were written ahead, the next step's right after the draw."""
+        device_samplable), the merged greedy ids for every other user -> (ids [rows, cols] (long), uncovered [rows,
+        cols] (bool): the device users whose candidates may miss a kept logit (sampling.candidates_cover on device);
+        their ids are the device draw, which sampling.sample_step replaces by a draw from the full logits). One read.
+        The ids are copied into the trace's shared token ids (the next step embeds them) and recorded as what they
+        hold, like greedy(). The step's seeds are written first unless they were written ahead, the next step's right
+        after the draw."""
         model = self.model
         sampler = model.device_sampler
         assert model.device_sampling, "device sampling is off (run_config QWEN38_DEVICE_SAMPLING)"
         sampler.set_requests(requests)
         positions = model.slots.position.clone()  # the tokens before the one drawn (the step moved them on)
         sampler.write_seeds(positions)
-        ids = model.device_sample(*self.candidate_tensors(), self.tensors[4])
+        ids, readback = model.device_sample(*self.candidate_tensors(), self.tensors[4])
         try:
             if self.token_ids is not None:
                 ttnn.copy(ids, self.token_ids.tensor)  # the device token feedback: the next step's ids
-            host = model._greedy_ids_host(ids)
+            host, uncovered = model._row_values_host(readback, 2)
         finally:
             ttnn.deallocate(ids)
+            ttnn.deallocate(readback)
         if self.token_ids is not None:
             self.token_ids.record(host, self.stamp)
         sampler.write_seeds(positions + 1)  # ahead, behind the draw on the queue: the next step of the same users
-        return host
+        return host, uncovered.bool()
 
     def close(self):
         if self._candidates is not None:

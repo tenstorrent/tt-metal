@@ -14,12 +14,16 @@ Host (fakes, no device):
   tokens are in the user's top-k, the draws follow device_distribution (chi-square), seeds make the draws
   reproducible and differ per step;
 - persistent inputs: parameters written only when a user's request changes, the step's seeds written ahead;
+- the coverage check on device (DeviceSampler._uncovered) flags exactly the users sampling.candidates_cover rejects
+  (planted flat blocks, a block's smallest candidate at the threshold and one fp32 step below it), never a greedy user;
 - routing (sample_step) and DecodeStepOutputs.sampled: device_samplable requests drawn on device (greedy users read in
-  the same read), the rest on the host (top_k off or > 32, penalties, logprobs), the result fed to the next step;
+  the same read), the rest on the host (top_k off or > 32, penalties, logprobs), a device user the coverage check
+  flags drawn on the host from the full logits, the result fed to the next step;
   the vLLM wrapper samples none of them on the host.
 Galaxy (test_device_sampling_distribution_galaxy): DeviceSampler on the mesh with synthetic candidates, many draws per
 user: rows agree, greedy users exact, top-k respected, draws vs device_distribution (chi-square) and vs vLLM's
-distribution (total variation), reproducible with the same seeds."""
+distribution (total variation), reproducible with the same seeds, no coverage flag on spread candidates;
+test_device_coverage_check_galaxy: the device flags vs candidates_cover on planted ties."""
 
 from types import SimpleNamespace
 
@@ -39,9 +43,12 @@ from models.demos.qwen38_flash_next.tt.device_sampling import (
 )
 from models.demos.qwen38_flash_next.tt.model import DecodeStepOutputs, greedy_merge_host
 from models.demos.qwen38_flash_next.tt.sampling import (
+    COVER_MAGNITUDE_FLOOR,
+    COVER_REL_MARGIN,
     SlotRequest,
     TokenSampler,
     UserParams,
+    candidates_cover,
     device_samplable,
     merge_candidates,
     sample_step,
@@ -301,6 +308,18 @@ def fake_mesh(monkeypatch):
     def reshape(t, shape):
         return MeshTensor(t.data.reshape(*t.data.shape[:2], *shape), t.layout, t.dtype)
 
+    def where(cond, a, b):
+        assert cond.layout == a.layout == TILE and a.dtype == ttnn.float32 and not isinstance(b, MeshTensor)
+        return MeshTensor(torch.where(cond.data.bool(), a.data, torch.tensor(float(b))), TILE, ttnn.float32)
+
+    def transpose(t, a, b):
+        assert t.layout == TILE and (a, b) == (-2, -1)
+        return MeshTensor(t.data.transpose(-2, -1).clone(), TILE, t.dtype)
+
+    def concat(tensors, dim, memory_config=None):
+        assert dim == -1 and all(x.layout == RM and x.dtype == tensors[0].dtype for x in tensors)
+        return MeshTensor(torch.cat([x.data for x in tensors], dim=-1), RM, tensors[0].dtype)
+
     def deallocate(t):
         t.freed = True
 
@@ -312,7 +331,14 @@ def fake_mesh(monkeypatch):
         subtract=binary(torch.sub),
         multiply=binary(torch.mul),
         lt=binary(torch.lt),
+        eq=binary(torch.eq),
+        ge=binary(torch.ge),
+        maximum=binary(torch.maximum),
         exp=unary(torch.exp),
+        abs=unary(torch.abs),
+        where=where,
+        transpose=transpose,
+        concat=concat,
         cumsum=lambda t, dim: unary(lambda x: x.cumsum(dim=-1))(t),
         sort=sort,
         gather=gather,
@@ -358,11 +384,12 @@ def _sampler(fp32_cut=True):
     return DeviceSampler(None, ROWS, CHIPS, PART, tp_axis=1, per_chip=K, fp32_cut=fp32_cut)
 
 
-def _row_candidates(g):
+def _row_candidates(g, vals=None):
     """Candidates of every user (ROWS x CHIPS), as _candidates_device gives them per chip -> (idx, val MeshTensors,
     merged candidate logits [rows, users, chips * K] with their global ids [rows, users, chips * K], greedy ids
     [rows, users] and the greedy ids as the 1b merge's device tensor)."""
-    vals = torch.stack([torch.stack([_candidate_logits(g) for _ in range(CHIPS)]) for _ in range(ROWS)])
+    if vals is None:
+        vals = torch.stack([torch.stack([_candidate_logits(g) for _ in range(CHIPS)]) for _ in range(ROWS)])
     local = torch.stack([torch.randperm(PART, generator=g)[: CHIPS * K] for _ in range(ROWS * CHIPS)])
     local = local.reshape(ROWS, CHIPS, CHIPS, K)  # [rows, users, chips, K]: distinct local ids per chip block
     v = vals.reshape(ROWS, CHIPS, CHIPS, K)
@@ -389,15 +416,21 @@ def _lanes():
     return out
 
 
-def _draw(sampler, cands, positions):
+def _draw(sampler, cands, positions, flags=False):
+    """One device draw -> the tokens [rows, users] (and the coverage flags [rows, users] with flags)."""
     idx, val, _, _, _, greedy_t = cands
     sampler.write_seeds(positions)
-    out = sampler.sample(idx, val, greedy_t)
+    out, readback = sampler.sample(idx, val, greedy_t)
     assert (
         out.dtype == ttnn.uint32 and out.layout == ttnn.ROW_MAJOR_LAYOUT and out.data.shape == (ROWS, CHIPS, 1, CHIPS)
     )
+    assert readback.dtype == ttnn.uint32 and readback.layout == ttnn.ROW_MAJOR_LAYOUT
+    assert readback.data.shape == (ROWS, CHIPS, 1, 2 * CHIPS), "the tokens, then the coverage flags"
     assert torch.equal(out.data, out.data[:, :1].expand_as(out.data)), "the chips of a row drew different tokens"
-    return out.data[:, 0, 0]
+    assert torch.equal(readback.data, readback.data[:, :1].expand_as(readback.data)), "a row's chips disagree"
+    assert torch.equal(readback.data[..., :CHIPS], out.data), "the read-back tensor starts with the tokens"
+    tokens, uncovered = out.data[:, 0, 0], readback.data[:, 0, 0, CHIPS:]
+    return (tokens, uncovered) if flags else tokens
 
 
 @pytest.mark.parametrize("fp32_cut", [True, False], ids=["fp32_cut", "op_cut"])
@@ -471,17 +504,73 @@ def test_parameters_are_written_only_when_a_request_changes_and_seeds_ahead(fake
     assert int(sampler.host["k_col"][1, 2]) == PARAMS[(1 * CHIPS + 2) % len(PARAMS)].top_k, "a paused user keeps its k"
 
 
+def _cover_threshold(kth):
+    """candidates_cover's threshold for a k-th largest value, in fp32: kth - margin."""
+    kth = torch.tensor(float(kth), dtype=torch.float32)
+    return kth - kth.abs().clamp(min=COVER_MAGNITUDE_FLOOR) * COVER_REL_MARGIN
+
+
+def _planted_ties(g, users=CHIPS):
+    """Candidate logits [ROWS, users, chips * K] with planted cases, by user (r, c) -> (vals, the cases):
+    - "flat": chip 2's block is one value above everything else: all of it within the margin of the k-th;
+    - "at": chip 1's block holds the top values; its smallest is exactly at the threshold (uncovered: >=);
+    - "below": the same, its smallest one fp32 step below the threshold (covered);
+    - any other user: spread candidates (covered)."""
+    vals = torch.stack([torch.stack([_candidate_logits(g) for _ in range(users)]) for _ in range(ROWS)])
+    cases = {(0, 1): "flat", (0, 2): "at", (0, 3): "below", (1, 3): "flat", (1, 2): "at"}
+    lanes = _lanes()
+    for (r, c), case in cases.items():
+        block = vals[r, c].view(users, K)
+        if case == "flat":
+            block[2] = 40.0
+            continue
+        top_k = lanes[(r, c)].top_k if (r, c) in lanes else 1
+        block[1, : K - 1] = 50.0 + 0.01 * torch.arange(K - 1, 0, -1, dtype=torch.float32)  # above the rest, distinct
+        threshold = _cover_threshold(block[1, top_k - 1])
+        block[1, K - 1] = threshold if case == "at" else torch.nextafter(threshold, torch.tensor(float("-inf")))
+    return vals, cases
+
+
+@pytest.mark.parametrize("fp32_cut", [True, False], ids=["fp32_cut", "op_cut"])
+def test_the_device_coverage_check_flags_what_the_host_check_rejects(fake_mesh, fp32_cut):
+    g = torch.Generator().manual_seed(11)
+    vals, cases = _planted_ties(g)
+    cands = _row_candidates(g, vals)
+    sampler = _sampler(fp32_cut)
+    lanes = _lanes()
+    sampler.set_requests(lanes)
+    _, uncovered = _draw(sampler, cands, torch.full((ROWS, CHIPS), 3), flags=True)
+    for r in range(ROWS):
+        for c in range(CHIPS):
+            if (r, c) not in lanes:
+                assert int(uncovered[r, c]) == 0, f"greedy user {(r, c)} is never flagged"
+                continue
+            k = lanes[(r, c)].top_k
+            merged = torch.sort(vals[r, c], descending=True).values
+            host_covers = candidates_cover(vals[r, c].view(CHIPS, K), merged[k - 1])
+            assert int(uncovered[r, c]) == int(not host_covers), f"user {(r, c)} ({cases.get((r, c), 'spread')})"
+    expected = {"flat": 1, "at": 1, "below": 0}
+    for chip, case in cases.items():
+        if chip in lanes:
+            assert int(uncovered[chip]) == expected[case], f"planted case {case} at {chip}"
+    assert not uncovered[(1, 1)], "spread candidates are covered"
+
+
 # --------------------------------------------------------------------------------------- routing and wrapper
 
 
 class FakeOutputs:
-    def __init__(self, rows=2, cols=4):
+    def __init__(self, rows=2, cols=4, uncovered=()):
         self.calls = []
         self.shape = (rows, cols)
+        self.uncovered = uncovered  # the device users whose coverage check fails
 
     def sampled(self, requests):
         self.calls.append(("sampled", sorted(requests)))
-        return torch.full(self.shape, 7)
+        flags = torch.zeros(self.shape, dtype=torch.bool)
+        for chip in self.uncovered:
+            flags[chip] = True
+        return torch.full(self.shape, 7), flags
 
     def greedy(self):
         self.calls.append(("greedy",))
@@ -524,6 +613,23 @@ def test_sample_step_draws_what_the_device_serves_and_samples_the_rest_on_the_ho
     assert all(c[0] != "sampled" for c in off.calls), "switch off: host sampling"
 
 
+def test_a_device_user_the_coverage_check_flags_is_drawn_from_the_full_logits():
+    requests = {
+        (0, 0): SlotRequest(0, GENERATION_CONFIG),  # device, covered
+        (0, 1): SlotRequest(1, UserParams(temperature=1.0, top_k=20, top_p=0.95, seed=4)),  # device, flagged
+    }
+    sampler = TokenSampler(vocab=256, seed=0)
+    outputs = FakeOutputs(uncovered=[(0, 1)])
+    logits = torch.full((2, 4, 256), -10.0)
+    logits[0, 1, 200] = 10.0  # the flagged user's full logits: one token holds all the mass
+    outputs.logits = lambda: (outputs.calls.append(("logits",)), logits)[1]
+    tokens, _ = sample_step(outputs, requests, sampler, on_device=True)
+    assert tokens[(0, 0)] == 7, "a covered device user keeps its device draw"
+    assert tokens[(0, 1)] == 200, "the flagged user is drawn on the host from its full logits"
+    assert outputs.calls == [("sampled", [(0, 0), (0, 1)]), ("logits",)], "one draw read, then the full logits"
+    assert sampler.path_counts["device"] == 1 and sampler.path_counts["device_full_ties"] == 1
+
+
 def test_sampled_feeds_the_draw_back_and_writes_the_next_seeds(fake_mesh, monkeypatch):
     g = torch.Generator().manual_seed(8)
     cands = _row_candidates(g)
@@ -540,13 +646,14 @@ def test_sampled_feeds_the_draw_back_and_writes_the_next_seeds(fake_mesh, monkey
         device_sampling=True,
         slots=slots,
         device_sample=lambda idx, val, greedy: sampler.sample(idx, val, greedy),
-        _greedy_ids_host=lambda t: t.data[:, 0, 0].clone(),
+        _row_values_host=lambda t, fields: t.data[:, 0, 0].reshape(ROWS, fields, CHIPS).unbind(dim=1),
         candidates_device=lambda logits, logits_rm: cands[:2],
     )
     outputs = DecodeStepOutputs(model, ("logits", None, None, "rm", cands[5]), owned=False, token_ids=token_ids,
                                 stamp=stamp)  # fmt: skip
     lanes = {(0, 1): GENERATION_CONFIG}
-    ids = outputs.sampled(lanes)
+    ids, uncovered = outputs.sampled(lanes)
+    assert uncovered.dtype == torch.bool and not uncovered.any(), "spread candidates: no coverage fallback"
     assert copies and copies[0][1] == "shared ids", "the draw is copied into the shared token ids"
     assert torch.equal(token_ids.held, ids), "recorded: a next step fed these ids writes none"
     assert int(ids[0, 0]) == int(cands[4][0, 0]), "a greedy user's id"
@@ -567,7 +674,7 @@ def test_the_wrapper_samples_no_device_request_on_the_host(monkeypatch):
     class Outputs(tw._StepOutputs):
         def sampled(self, requests):
             self.requests = requests
-            return torch.full((tw.ROWS, tw.COLS), 9)
+            return torch.full((tw.ROWS, tw.COLS), 9), torch.zeros(tw.ROWS, tw.COLS, dtype=torch.bool)
 
     model.decode_slots_outputs = lambda tokens, active: Outputs(model.decode_slots(tokens, active))
     wrapper = Qwen38FlashNextForCausalLM(model, per_lane=tw.COLS)
@@ -600,38 +707,14 @@ def test_device_sampling_distribution_galaxy(mesh_device, fp32_cut):
     g = torch.Generator().manual_seed(9)
     sampler = DeviceSampler(mesh_device, rows, cols, PART, tp_axis=1, fp32_cut=fp32_cut)
     vals = torch.stack([torch.stack([_candidate_logits(g) for _ in range(cols)]) for _ in range(rows)])
-    local = torch.stack([torch.randperm(PART, generator=g)[: cols * K] for _ in range(rows * cols)])
-    local = local.reshape(rows, cols, cols, K)  # [rows, users, chips, K]
-    v = vals.reshape(rows, cols, cols, K)
-    global_ids = (local + (torch.arange(cols) * PART).reshape(1, 1, cols, 1)).reshape(rows, cols, cols * K)
-    greedy = greedy_merge_host(local.gather(-1, v.argmax(-1, keepdim=True))[..., 0], v.amax(-1), PART)
-
-    def upload(x, dtype, dims):
-        return ttnn.from_torch(
-            x,
-            dtype=dtype,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=mesh_device,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=(rows, cols), dims=dims),
-        )
-
-    # Chip (r, c): [1, 1, users, K], the candidates of row r's users in part c (as _candidates_device makes them).
-    idx4 = upload(local.permute(0, 2, 1, 3).contiguous().to(torch.int32), ttnn.uint32, (0, 1))
-    val4 = upload(v.permute(0, 2, 1, 3).contiguous().float(), ttnn.float32, (0, 1))
-    # Chip (r, c): [1, cols], row r's merged greedy ids (as _resolve_greedy_device makes them).
-    greedy_t = upload(greedy.to(torch.int32), ttnn.uint32, (0, None))
+    global_ids, greedy, idx4, val4, greedy_t = _galaxy_candidates(mesh_device, g, vals)
     lanes = {(r, c): PARAMS[(r * cols + c) % len(PARAMS)] for r in range(rows) for c in range(cols) if (r + c) % 5}
     sampler.set_requests(lanes)
-    compose = ttnn.ConcatMesh2dToTensor(mesh_device, mesh_shape=(rows, cols), dims=(0, 1))
 
     def draw(position):
-        sampler.write_seeds(torch.full((rows, cols), position))
-        out = sampler.sample(idx4, val4, greedy_t)
-        host = ttnn.to_torch(out, mesh_composer=compose).reshape(rows, cols, cols).long()
-        ttnn.deallocate(out)
-        assert torch.equal(host, host[:, :1].expand_as(host)), f"position {position}: a row's chips disagree"
-        return host[:, 0]
+        tokens, uncovered = _galaxy_draw(mesh_device, sampler, position, idx4, val4, greedy_t)
+        assert not uncovered.any(), f"position {position}: spread candidates flagged {uncovered.nonzero().tolist()}"
+        return tokens
 
     try:
         counts = torch.zeros(rows, cols, cols * K)
@@ -680,6 +763,90 @@ def test_device_sampling_distribution_galaxy(mesh_device, fp32_cut):
             ttnn.deallocate(t)
 
 
+def _galaxy_candidates(mesh_device, g, vals):
+    """Candidate logits vals [rows, users, chips * K] -> (global ids [rows, users, chips * K], the merged greedy ids
+    [rows, users], and on the mesh: idx and val per chip [1, 1, users, K] (as _candidates_device makes them), the row's
+    merged greedy ids [1, users] per chip (as _resolve_greedy_device makes them))."""
+    rows, cols = mesh_device.shape
+    local = torch.stack([torch.randperm(PART, generator=g)[: cols * K] for _ in range(rows * cols)])
+    local = local.reshape(rows, cols, cols, K)  # [rows, users, chips, K]
+    v = vals.reshape(rows, cols, cols, K)
+    global_ids = (local + (torch.arange(cols) * PART).reshape(1, 1, cols, 1)).reshape(rows, cols, cols * K)
+    greedy = greedy_merge_host(local.gather(-1, v.argmax(-1, keepdim=True))[..., 0], v.amax(-1), PART)
+
+    def upload(x, dtype, dims):
+        return ttnn.from_torch(
+            x,
+            dtype=dtype,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=(rows, cols), dims=dims),
+        )
+
+    idx4 = upload(local.permute(0, 2, 1, 3).contiguous().to(torch.int32), ttnn.uint32, (0, 1))
+    val4 = upload(v.permute(0, 2, 1, 3).contiguous().float(), ttnn.float32, (0, 1))
+    greedy_t = upload(greedy.to(torch.int32), ttnn.uint32, (0, None))
+    return global_ids, greedy, idx4, val4, greedy_t
+
+
+def _galaxy_draw(mesh_device, sampler, position, idx4, val4, greedy_t):
+    """One device draw on the mesh -> (tokens [rows, users], coverage flags [rows, users]) from the read-back tensor
+    (the chips of a row must agree; it starts with the tokens the draw feeds back)."""
+    rows, cols = mesh_device.shape
+    compose = ttnn.ConcatMesh2dToTensor(mesh_device, mesh_shape=(rows, cols), dims=(0, 1))
+    sampler.write_seeds(torch.full((rows, cols), position))
+    out, readback = sampler.sample(idx4, val4, greedy_t)
+    try:
+        tokens = ttnn.to_torch(out, mesh_composer=compose).reshape(rows, cols, cols).long()
+        both = ttnn.to_torch(readback, mesh_composer=compose).reshape(rows, cols, 2 * cols).long()
+    finally:
+        ttnn.deallocate(out)
+        ttnn.deallocate(readback)
+    assert torch.equal(both, both[:, :1].expand_as(both)), f"position {position}: a row's chips disagree"
+    assert torch.equal(both[..., :cols], tokens), "the read-back tensor starts with the tokens"
+    return both[:, 0, :cols], both[:, 0, cols:]
+
+
+@torch.no_grad()
+@parametrize_galaxy()
+@pytest.mark.parametrize("fp32_cut", [True, False], ids=["fp32_cut", "op_cut"])
+def test_device_coverage_check_galaxy(mesh_device, fp32_cut):
+    """The coverage check on the Galaxy (DeviceSampler._uncovered): on planted ties in every row (_planted_ties: a
+    flat block, a block's smallest candidate exactly at the threshold, one fp32 step below it) the device flags
+    exactly the device users sampling.candidates_cover rejects, and no greedy user."""
+    rows, cols = mesh_device.shape
+    assert cols == CHIPS, "the planted cases assume 4 users per row"
+    g = torch.Generator().manual_seed(12)
+    planted = [_planted_ties(g) for _ in range(rows // ROWS)]
+    vals, cases = torch.cat([v for v, _ in planted]), planted[0][1]
+    lanes = {(r, c): p for r in range(rows) for (rr, c), p in _lanes().items() if rr == r % ROWS}
+    sampler = DeviceSampler(mesh_device, rows, cols, PART, tp_axis=1, fp32_cut=fp32_cut)
+    _, _, idx4, val4, greedy_t = _galaxy_candidates(mesh_device, g, vals)
+    try:
+        sampler.set_requests(lanes)
+        _, uncovered = _galaxy_draw(mesh_device, sampler, 5, idx4, val4, greedy_t)
+    finally:
+        for t in (idx4, val4, greedy_t):
+            ttnn.deallocate(t)
+    expected = torch.zeros(rows, cols, dtype=torch.long)
+    for (r, c), p in lanes.items():
+        merged = torch.sort(vals[r, c], descending=True).values
+        expected[r, c] = int(not candidates_cover(vals[r, c].view(cols, K), merged[p.top_k - 1]))
+    print(f"coverage flags (fp32 cut {fp32_cut}): device {uncovered.tolist()}, host {expected.tolist()}")
+    assert int(expected.sum()) > 0, "the planted cases flag some device users"
+    missed = (expected.bool() & ~uncovered.bool()).nonzero().tolist()
+    assert not missed, f"users candidates_cover rejects that the device did not flag: {missed}"
+    # The device's fp32 multiply / subtract may round the threshold to a neighbour of the host's, so a smallest
+    # candidate within an fp32 step or two of it can be flagged on device only (one more fallback to the full logits,
+    # never a missed one). Only the planted "below" case sits there; every other user must agree exactly.
+    extra = {tuple(rc) for rc in (uncovered.bool() & ~expected.bool()).nonzero().tolist()}
+    at_threshold = {
+        (r, c) for r in range(rows) for (rr, c), case in cases.items() if rr == r % ROWS and case == "below"
+    }
+    assert extra <= at_threshold, f"device-only flags away from the threshold: {sorted(extra - at_threshold)}"
+
+
 def test_the_generator_samples_like_the_server(monkeypatch):
     """generator.decode_forward(sampling=...) (the bench's --sampling): sample_step with the model's device_sampling;
     a new batch restarts every user's device seed base."""
@@ -696,7 +863,7 @@ def test_the_generator_samples_like_the_server(monkeypatch):
     class Outputs:
         def sampled(self, requests):
             drawn.append(sorted(requests))
-            return torch.full((tg.ROWS, tg.COLS), 5)
+            return torch.full((tg.ROWS, tg.COLS), 5), torch.zeros(tg.ROWS, tg.COLS, dtype=torch.bool)
 
         def close(self):
             pass

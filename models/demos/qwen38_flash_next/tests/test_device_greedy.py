@@ -254,7 +254,7 @@ def test_device_greedy_ties(mesh_device):
     m = SimpleNamespace(mesh=mesh_device, rows=rows, cols=cols, vocab=vocab)
     m.args = SimpleNamespace(tp_axis=1)
     names = ("_logits_row_major", "_greedy_device", "_greedy_host", "_candidates_device", "_candidates_host")
-    for name in names + ("_resolve_greedy_device", "_greedy_ids_host"):
+    for name in names + ("_resolve_greedy_device", "_greedy_ids_host", "_row_values_host"):
         setattr(m, name, getattr(Qwen38FlashNextModel, name).__get__(m))
     m._greedy_part_starts = ttnn.from_torch(
         greedy_part_starts(cols, part),
