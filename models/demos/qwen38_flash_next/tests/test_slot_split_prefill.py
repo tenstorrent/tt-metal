@@ -210,3 +210,50 @@ def test_slot_split_real_weights(mesh_device):
     )
     assert p >= REAL_SPLIT_PCC and same_top1, f"last-token PCC {p:.5f}, same argmax {same_top1}"
     assert median >= REAL_SPLIT_PCC, f"decode median PCC {median:.5f}"
+
+
+@torch.no_grad()
+@parametrize_galaxy(trace_region_size=TRACE_REGION_SIZE)
+@pytest.mark.timeout(4 * 3600)
+@pytest.mark.skipif(ON_SIMULATOR, reason="sparse_sdpa: hardware only")
+def test_slot_split_back_to_back_matches_hf(mesh_device):
+    """Two split prefills back to back in one model, with nothing in between: a long prompt, then a shorter one into
+    another slot (another mesh column). The split keeps its buffers between prompts (the conv halo carries,
+    the B = 1 GDN state, the PLE carry and history are allocated once and zeroed / overwritten in place), so the second
+    prompt must start from zeros: its prefill and decode match HF on its own sequence, as a fresh model's would."""
+    model, hf_model, cfg = _model(mesh_device)
+    rows, cols = mesh_device.shape
+    g = torch.Generator().manual_seed(11)
+    traced = SlotDecodeTrace(model)
+
+    def sequence(length):
+        return torch.randint(0, cfg.vocab_size, (length + 3 * DECODE_STEPS,), generator=g)
+
+    # 1. 3001 tokens into slot 6 (row 1, column 2): ends inside a QSA block, last step padded.
+    n1 = 3001
+    seq1 = sequence(n1)
+    ref1 = ref.run_causal_lm(hf_model, seq1[None])[0]
+    out = model.prefill_slot_split(6, seq1[:n1])
+    _check(out, ref1[n1 - 1], f"first split prefill {n1} (slot 6)")
+
+    # 2. Right after it, 2200 tokens into slot 13 (row 3, column 1): fewer steps, ends on a block boundary. Whatever the
+    #    first prompt left in the kept buffers must not reach it. The first user is done (the split refuses while
+    #    another slot holds a live user).
+    n2, slot = 2200, 13
+    seq2 = sequence(n2)
+    ref2 = ref.run_causal_lm(hf_model, seq2[None])[0]
+    model.slots.free(6)
+    out = model.prefill_slot_split(slot, seq2[:n2])
+    _check(out, ref2[n2 - 1], f"second split prefill {n2} (slot {slot}) right after the first")
+    assert int(model.slots.position[divmod(slot, cols)]) == n2 and model.slots.live.sum() == 1
+
+    p = n2
+    for step_fn, what in ((model.decode_slots, "eager"), (traced.decode, "traced")):
+        for _ in range(DECODE_STEPS):
+            tokens = torch.zeros(rows, cols, dtype=torch.long)
+            active = torch.zeros(rows, cols, dtype=torch.bool)
+            tokens[divmod(slot, cols)], active[divmod(slot, cols)] = seq2[p], True
+            logits = step_fn(tokens, active)
+            _check(logits[divmod(slot, cols)], ref2[p], f"{what} decode at {p} after two splits")
+            p += 1
+    traced.release()

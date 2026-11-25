@@ -297,8 +297,8 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
             del prepared[item]
             refs.pop(item, None)
 
-    def _block_keys(self, k, start=0, cache_rope=True):
-        return super()._block_keys(k, start=start, cache_rope=False)
+    def _block_keys(self, k, start=0, cache_rope=True, rope=None):
+        return super()._block_keys(k, start=start, cache_rope=False, rope=rope)
 
     def _prefill_tails(self, t0, t1):
         """Tail index rows of the queries t0 .. t1 - 1, uploaded for this call (_sparse_indices frees them)."""
@@ -381,22 +381,29 @@ class SlotQSAIndexer(Qwen38QSAIndexer):
         c = self.cfg
         n_blocks = step.plan.end // c.compress_ratio
         assert n_blocks <= self._block_cache.shape[-2], f"prefill to {step.plan.end} tokens exceeds the block cache"
-        ttnn.fill_cache(self._block_cache, block_k, 0, update_idx=step.start // c.compress_ratio)
+        # At a device position (as the KV rows): the program and a trace of it do not depend on where the step starts.
+        ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+            self._block_cache,
+            block_k,
+            self._zero_slot(),
+            step.block_start_positions(c.compress_ratio),
+            0,
+            1,
+            0,
+            direct_offset=True,
+        )
         if not step.is_last:
             return
-        first = step.n // c.compress_ratio * c.compress_ratio
-        tail = torch.zeros(1, 1, 1, k_all.shape[-2])
-        tail[..., first - step.start : step.n - step.start] = 1.0
-        tail_t = ttnn.from_torch(
-            tail,
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=self.mesh,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
-        )
+        width = k_all.shape[-2]
+
+        def tail_mask(s):  # the same on every row (a step input: the last step's ops do not depend on n)
+            first = s.n // c.compress_ratio * c.compress_ratio
+            tail = torch.zeros(s.rows, 1, 1, width)
+            tail[..., first - s.start : s.n - s.start] = 1.0
+            return tail
+
+        tail_t = step.input(("qsa_split_tail_mask", width), tail_mask, ttnn.bfloat16)
         acc = ttnn.matmul(tail_t, k_all, dtype=ttnn.float32, compute_kernel_config=COMPUTE_HIFI4)  # [1, 1, 1, D]
-        ttnn.deallocate(tail_t)
         ttnn.copy(acc, self._acc)  # in place: a captured decode trace reads the sum there
         ttnn.deallocate(acc)
 

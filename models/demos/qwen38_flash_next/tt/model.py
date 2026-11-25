@@ -71,6 +71,7 @@ from models.demos.qwen38_flash_next.tt.slots import (
     per_chip,
 )
 from models.demos.qwen38_flash_next.tt.sparse_moe import Fabric2dBuffers
+from models.demos.qwen38_flash_next.tt.split_trace import SplitStepTrace, trace_split_enabled
 from models.demos.qwen38_flash_next.tt.tp_async_reduce import TPAsyncReducer
 from models.demos.qwen38_flash_next.tt.weight_mapping import check_weight_coverage
 from models.tt_transformers.tt.ccl import TT_CCL
@@ -346,9 +347,16 @@ class Qwen38FlashNextModel:
                 f"Prefix cache: {prefix_snapshots} state snapshots per user, estimated "
                 f"{prefix_snapshots * per_entry / 2**20:.0f} MiB of DRAM per chip{measured}; {dram_line(self.mesh)}"
             )
+        # Traced row-split steps of prefill_slot_split (tt/split_trace.py): on unless TT_QWEN38_TRACE_SPLIT=0.
+        self.trace_split = trace_split_enabled()
+        self.split_trace = None  # SplitStepTrace, built on the first traced split
 
     def reset_state(self):
-        """New sequences on every row: clear the GDN / attention / PLE state of every layer."""
+        """New sequences on every row: clear the GDN / attention / PLE state of every layer. Split-step traces are
+        released first: a layer reset may reallocate state they read (split_trace.py)."""
+        for t in self._trace_sets()[1:]:  # the prefill traces (split steps)
+            if t is not None:
+                t.release()
         for layer in self.layers:
             layer.reset_state()
         self.position = 0
@@ -893,19 +901,27 @@ class Qwen38FlashNextModel:
         r, c = table.chip(slot)
         # Before anything of the prefill runs (begin_slot_split included).
         keys = self.ensure_warm(self._split_programs(steps, n, c))
+        all_warm = keys <= self._warm_shapes
         programs = self._program_count()
         index = getattr(self, "prefix_cache", None)
         if index is not None:
             # From here the split writes every chip's attention caches (a failed split too): no chip's KV holds what the
             # index recorded, and a snapshot restored over it would resume on the wrong KV.
             index.overwritten()
+        tracer = self._split_tracer() if self.trace_split else None
         table.start([slot])
         begun = []
         try:
             for layer in self.layers:
                 begun.append(layer)
                 layer.begin_slot_split(c)
-            logits = self._run_row_split(tokens, steps)
+            logits = self._run_row_split(tokens, steps, tracer)
+            if tracer is not None and all_warm:
+                # Capture the untraced step keys now (the split state is still the fixed split buffers): only when
+                # every program of this prompt had run before, so that no program compiles after a capture
+                # (split_trace.py). The next prompt with the same step keys replays them.
+                self._check_no_new_programs(programs, "prefill_slot_split")
+                tracer.capture(self._split_steps(tokens, steps, capturing=True))
         except BaseException:
             # The original error is the one raised; a cleanup failure is only logged. The slot never holds a user.
             for err in self._end_slot_split(begun, c, completed=False):
@@ -925,6 +941,34 @@ class Qwen38FlashNextModel:
         self._mark_warm(keys)
         self._check_no_new_programs(programs, "prefill_slot_split")
         return logits
+
+    def _split_tracer(self):
+        if self.split_trace is None:
+            self.split_trace = SplitStepTrace(self)
+        return self.split_trace
+
+    def _split_variant(self, plan):
+        """The QSA shape of a row-split step (SlotQSAIndexer.split_shape; None without attention layers): with its
+        chunk and first / last it selects the step's ops, its warm key and its trace key (RowSplitStep.key)."""
+        indexer = self._indexer()
+        return indexer.split_shape(plan) if indexer is not None else None
+
+    def _split_steps(self, tokens, steps, capturing=False):
+        n = tokens.numel()
+        last = len(steps) - 1
+        return [
+            RowSplitStep(
+                self._row_split,
+                plan,
+                n,
+                is_first=i == 0,
+                is_last=i == last,
+                tokens=tokens,
+                capturing=capturing,
+                variant=self._split_variant(plan),
+            )
+            for i, plan in enumerate(steps)
+        ]
 
     @staticmethod
     def _end_slot_split(layers, c, completed):
@@ -947,12 +991,10 @@ class Qwen38FlashNextModel:
 
     def _split_step_keys(self, steps):
         """[(warm key, step index)] of the steps of a row-split plan (_split_programs)."""
-        indexer = self._indexer()
-        out = []
-        for i, plan in enumerate(steps):
-            qsa = indexer.split_shape(plan) if indexer is not None else None
-            out.append((("split", plan.chunk, i == 0, i == len(steps) - 1, qsa), i))
-        return out
+        return [
+            (("split", plan.chunk, i == 0, i == len(steps) - 1, self._split_variant(plan)), i)
+            for i, plan in enumerate(steps)
+        ]
 
     def serving_split_keys(self):
         """The warm keys of every prefill_slot_split serving can make -> {key: (prompt length, step index)}, one prompt
@@ -968,54 +1010,74 @@ class Qwen38FlashNextModel:
                 keys.setdefault(key, (n, i))
         return keys
 
-    def _run_row_split(self, tokens, steps):
-        """The steps of a row-split prefill of tokens [n] from a fresh state -> host logits [vocab] of the last token."""
-        n = tokens.numel()
+    def _row_split_mesh(self):
+        """The row split's mesh helpers, built once with their constants (row weights, the GDN layers' identity
+        states) up front, so that no step allocates them -> RowSplitMesh."""
         if self._row_split is None:
-            self._row_split = RowSplitMesh(self.mesh)
+            gdn_shapes = {(layer.attention.Nv, layer.attention.Dk) for layer in self.layers if layer.is_linear}
+            self._row_split = RowSplitMesh(self.mesh).prepare(identity_shapes=sorted(gdn_shapes))
+        return self._row_split
+
+    def _run_row_split(self, tokens, steps, tracer=None):
+        """The steps of a row-split prefill of tokens [n] from a fresh state -> host logits [vocab] of the last token.
+        tracer: SplitStepTrace (prefill_slot_split with trace_split): a step whose key has a trace replays it."""
+        self._row_split_mesh()
         logits = None
         try:
-            for i, plan in enumerate(steps):
-                step = RowSplitStep(
-                    self._row_split, plan, n, is_first=i == 0, is_last=i == len(steps) - 1, tokens=tokens
-                )
+            for step in self._split_steps(tokens, steps):
                 try:
-                    h = self._prefill_split_step(step)
+                    traced = tracer is not None and tracer.has(step.key)
+                    h = tracer.replay(step) if traced else self._prefill_split_step(step)
                     if step.is_last:
                         last = self._split_last_token(h, step)
-                        ttnn.deallocate(h)
                         logits = self._logits(last)[step.last_row, -1]  # [rows, 1, vocab] -> the last token's row
                         ttnn.deallocate(last)
-                    else:
+                    if not traced:  # a trace's output stays (the next replay of its key writes it again)
                         ttnn.deallocate(h)
                 finally:
                     step.close()
         finally:
-            # As prefill_slots: a decode trace replayed after the split may overwrite what the indexers keep.
+            # As prefill_slots: a decode trace replayed after the split may overwrite what the indexers keep (a split
+            # step's own tails and RoPE are its persistent step inputs, not these caches).
             _free_prefill_caches([layer.attention for layer in self.layers if not layer.is_linear])
         return logits
 
-    @staticmethod
-    def _split_last_token(h, step):
-        """The residual row of each mesh row's token last_valid - 1 (on the row holding it, the prompt's last token):
-        h [1, 1, C, 4H] -> [1, 1, 1, 4H], picked by a one-hot input rather than slice bounds, so the program is the same
-        wherever the prompt ends."""
-        sel = step.window_select(1, h.shape[-2], step.last_valid - 1)
-        return RowSplitMesh.select_rows(sel, h)
+    def _split_last_token(self, h, step):
+        """The residual [1, 1, 1, 4H] of the prompt's last token in each row's chunk (the last row's is the one used):
+        a one-hot pick at last_valid - 1 (a step input; exact for bf16), so the ops do not depend on where the prompt
+        ends; the slice at the host value otherwise."""
+        if h.dtype != ttnn.bfloat16:
+            v = step.last_valid
+            return ttnn.slice(h, (0, 0, v - 1, 0), (1, 1, v, h.shape[-1]))
+
+        def select(s):
+            m = torch.zeros(s.rows, 1, 1, s.chunk)
+            m[..., s.last_valid - 1] = 1.0
+            return m
+
+        sel = step.input("last_token_select", select, ttnn.bfloat16)
+        return ttnn.matmul(sel, h, compute_kernel_config=COMPUTE_EXACT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
     def _prefill_split_step(self, step, n_layers=None):
         """One row-split step through every layer (the first n_layers: warm-up) -> residual [1, 1, C, 4H] (row r: its
         chunk)."""
+        # The step's inputs go into persistent buffers (RowSplitStep.input; not freed here).
         row_ids = step.row_ids()
-        rope = {}
+        ids = step.input("token_ids", lambda s: s.row_ids().to(torch.int32), ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+        rope, full = {}, {}
         if self.has_attention:
-            cos, sin = self.args.rope_tables.host(step.positions().reshape(-1))
-            shape = (self.rows, 1, step.chunk, self.args.rope_tables.dim)
-            rope["cos"] = self._row_split.put_rows(cos.reshape(shape), ttnn.bfloat16)
-            rope["sin"] = self._row_split.put_rows(sin.reshape(shape), ttnn.bfloat16)
-            rope.update(self._full_head_tables(rope))  # once per step for every attention layer
+            tables = self.args.rope_tables
+
+            def rope_rows(s, i):  # (cos, sin)[i] at every row's positions, [rows, 1, chunk, dim]
+                return tables.host(s.positions().reshape(-1))[i].reshape(s.rows, 1, s.chunk, tables.dim)
+
+            rope["cos"] = step.input("rope_cos", lambda s: rope_rows(s, 0), ttnn.bfloat16)
+            rope["sin"] = step.input("rope_sin", lambda s: rope_rows(s, 1), ttnn.bfloat16)
+            # Full-head tables: device ops on the step's cos / sin, once per step for every attention layer.
+            full = self._full_head_tables(rope)
+            rope.update(full)
         try:
-            h = self._embed(row_ids)
+            h = self._embed(row_ids, ids=ids)
             for layer in self.layers[:n_layers]:
                 out = layer.forward(
                     h,
@@ -1029,8 +1091,8 @@ class Qwen38FlashNextModel:
                 h = out
             return h
         finally:
-            for r in rope.values():
-                ttnn.deallocate(r)
+            for t in full.values():  # the step inputs (cos, sin) stay: persistent buffers
+                ttnn.deallocate(t)
 
     def decode(self, tokens):
         """One decode step on every row. tokens [rows] host ids (the token at self.position)
@@ -1771,12 +1833,6 @@ class Qwen38FlashNextModel:
             return False
         return any(entry.controller.trace.trace_id is not None for entry in cache.entries.values())
 
-    def _release_active_traces(self):
-        """Invalidate captured graphs before new program variants execute."""
-        self.release_slot_prefill_trace_cache()
-        if self.decode_trace is not None and self.decode_trace.traces:
-            self.decode_trace.release()
-
     def _program_count(self):
         """Programs in the device's program cache (None if the device does not report it)."""
         count = getattr(self.mesh, "num_program_cache_entries", None)
@@ -1788,11 +1844,11 @@ class Qwen38FlashNextModel:
         after = self._program_count()
         if before is None or after is None or after == before:
             return
-        if (self.decode_trace is not None and self.decode_trace.traces) or self._has_slot_prefill_trace():
-            self._release_active_traces()
+        if self._traces_exist():
+            self._release_traces()  # fail with no trace left to replay against programs compiled after its capture
             raise AssertionError(
-                f"{what} compiled {after - before} new program(s) while a trace existed: "
-                "a warm key is missing (Qwen38FlashNextModel.ensure_warm)"
+                f"{what} compiled {after - before} new program(s) while a trace existed: a warm key is "
+                "missing (Qwen38FlashNextModel.ensure_warm)"
             )
 
     def _collect_all_logits(self, h, valid, n, every):
@@ -1861,18 +1917,38 @@ class Qwen38FlashNextModel:
 
     def ensure_warm(self, shapes):
         """Before running ops of these program variants (prefill_slots: _prefill_programs; decode: {("decode",
-        width)}): new variants must run before trace capture. Compiling new programs
-        while a trace exists can wedge the device's fetch queue.
-        Callers mark variants warm only after successful execution using _mark_warm().
-        """
+        width)}): none of them may be new while a trace exists (decode, split step or slot prefill). Compiling and
+        running new programs between trace replays wedges the device's fetch queue (the hang upstream Gemma-4 avoids by
+        warming its prefill buckets before any decode trace, GH #49083), and the traces are never released while
+        serving, so every variant runs before the first capture (warm_up_prefill, SlotDecodeTrace.capture_all); a
+        variant they miss fails here, before it runs. The keys must cover every Python branch that picks different ops
+        or shapes; _check_no_new_programs reports one that does not. Only checks: the caller marks the keys warm
+        (_mark_warm) once its ops have run, so a call that fails part way leaves them unwarmed and a retry (of the
+        warm-up too) runs them again. -> the keys."""
         shapes = set(shapes)
         new = shapes - self._warm_shapes
-        if new and ((self.decode_trace is not None and self.decode_trace.traces) or self._has_slot_prefill_trace()):
+        if new and self._traces_exist():
             raise RuntimeError(
-                f"{len(new)} program variant(s) were not warmed before trace capture, "
-                f"e.g. {sorted(map(repr, new))[:3]}"
+                f"{len(new)} program variant(s) never ran before the traces were captured, e.g. "
+                f"{sorted(map(repr, new))[:3]}: the warm-up (Qwen38FlashNextModel.warm_up_prefill before "
+                "SlotDecodeTrace.capture_all) misses them"
             )
         return shapes
+
+    def _traces_exist(self):
+        """Whether any captured trace exists (decode: slot_trace.py; split steps: split_trace.py; slot prefill passes:
+        slot_prefill_trace.py)."""
+        return any(t is not None and t.traces for t in self._trace_sets()) or self._has_slot_prefill_trace()
+
+    def _trace_sets(self):
+        return tuple(getattr(self, name, None) for name in ("decode_trace", "split_trace"))
+
+    def _release_traces(self):
+        """Release every captured trace (decode, split steps, slot prefill passes)."""
+        for t in self._trace_sets():
+            if t is not None:
+                t.release()
+        self.release_slot_prefill_trace_cache()
 
     def _mark_warm(self, shapes):
         """Record program variants after successful execution."""
@@ -1926,7 +2002,7 @@ class Qwen38FlashNextModel:
         table = self.slots
         assert table is not None, "warm_up_prefill needs slot_users=True"
         assert not table.live.any(), "warm_up_prefill runs before any user: it prefills dummy prompts into the slots"
-        assert self.decode_trace is None or not self.decode_trace.traces, "warm_up_prefill runs before any capture"
+        assert not self._traces_exist(), "warm_up_prefill runs before any capture"
         t0 = time.perf_counter()
         calls = warm_prefill_calls(self.rows, self.cols, self.prefill_chunk, self.args.max_seq_len)
         self._slot_prefill_warming = True
@@ -2027,8 +2103,7 @@ class Qwen38FlashNextModel:
         from) instead of every step before it; the last step's last-token pick and logits too. Pad tokens, column 0:
         it writes that column's state and every chip's caches, warm-up only."""
         steps = self._row_split_plan(n)
-        if self._row_split is None:
-            self._row_split = RowSplitMesh(self.mesh)
+        self._row_split_mesh()
         layers = self.layers[: self._warm_layer_count()]
         tokens = torch.zeros(n, dtype=torch.long)
         begun = []
@@ -2042,7 +2117,13 @@ class Qwen38FlashNextModel:
                     if not layer.is_linear:
                         layer.attention.indexer._pos = plan.start
                 step = RowSplitStep(
-                    self._row_split, plan, n, is_first=j == 0, is_last=j == len(steps) - 1, tokens=tokens
+                    self._row_split,
+                    plan,
+                    n,
+                    is_first=j == 0,
+                    is_last=j == len(steps) - 1,
+                    tokens=tokens,
+                    variant=self._split_variant(plan),
                 )
                 try:
                     h = self._prefill_split_step(step, len(layers))

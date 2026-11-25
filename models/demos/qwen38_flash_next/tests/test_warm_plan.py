@@ -62,6 +62,7 @@ def _model(prefill_chunk, max_seq_len, budget=2048):
     # The row split (prefill_slot_split) with the model's 2048 tokens per row and step and its QSA budget.
     m.split_fits = lambda n: row_split_fits(n, ROWS, PREFILL_CHUNK_TOKENS, max_seq_len, dense_limit=budget)
     m._row_split_plan = lambda n: plan_row_split(n, ROWS, PREFILL_CHUNK_TOKENS, dense_limit=budget)
+    m._split_variant = lambda plan: Qwen38FlashNextModel._split_variant(m, plan)
     m._split_step_keys = lambda steps: Qwen38FlashNextModel._split_step_keys(m, steps)
     m.serving_split_keys = lambda: Qwen38FlashNextModel.serving_split_keys(m)
     return m
@@ -181,6 +182,9 @@ def test_failed_warm_pass_runs_again_on_retry(expect_error):
     m = _model(1024, 8192)
     m.slots = SlotTable(ROWS, COLS)
     m.decode_trace = None
+    m._trace_sets = lambda: Qwen38FlashNextModel._trace_sets(m)
+    m._traces_exist = lambda: Qwen38FlashNextModel._traces_exist(m)
+    m._has_slot_prefill_trace = lambda: False
     m._warm_shapes = set()
     m.layers = []
     m.ensure_warm = lambda keys: Qwen38FlashNextModel.ensure_warm(m, keys)
@@ -407,6 +411,9 @@ def _candidates_model(monkeypatch):
     monkeypatch.setattr(ttnn, "deallocate", lambda t: None)
     m = SimpleNamespace(_warm_shapes=set(), decode_trace=None)
     m.ensure_warm = lambda keys: Qwen38FlashNextModel.ensure_warm(m, keys)
+    m._trace_sets = lambda: Qwen38FlashNextModel._trace_sets(m)
+    m._traces_exist = lambda: Qwen38FlashNextModel._traces_exist(m)
+    m._has_slot_prefill_trace = lambda: False
     m._mark_warm = lambda keys: Qwen38FlashNextModel._mark_warm(m, keys)
     m._program_count = lambda: 0
     m._check_no_new_programs = lambda programs, what: None
@@ -427,5 +434,5 @@ def test_candidates_warmed_before_the_capture_run_after_it(monkeypatch):
 def test_candidates_never_warmed_fail_once_traces_exist(monkeypatch, expect_error):
     m = _candidates_model(monkeypatch)
     m.decode_trace = SimpleNamespace(traces={128: object()})
-    with expect_error(RuntimeError, "never ran before the decode traces were captured"):
+    with expect_error(RuntimeError, "never ran before the traces were captured"):
         Qwen38FlashNextModel.sampling_candidates(m, logits=None, logits_rm=None)
