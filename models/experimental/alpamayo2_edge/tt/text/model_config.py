@@ -26,11 +26,14 @@ DECODE_MEMORY_CONFIG = ttnn.L1_MEMORY_CONFIG
 DECODE_ROWS = TILE
 # KV cache rows: a driving prompt of about 3.3k tokens and its chain of thought.
 MAX_CACHE_LEN = 4096
-# Prefill pads the prompt to whole SDPA query chunks. Causal attention keeps the padding rows out of
+# Prefill pads the prompt to a multiple of these rows. Causal attention keeps the padding rows out of
 # every prompt row. Their cache rows lie past the prompt, and each decode step writes its own row before
 # decode attention reads up to it, so no step reads a padding row.
-SDPA_PREFILL_Q_CHUNK = 128
-SDPA_PREFILL_K_CHUNK = 256
+PREFILL_ROW_ALIGN = 128
+# Measured on a P100 over the driving prompt's chunks: a chunk's few query blocks leave cores idle at
+# smaller query chunks. A last chunk shorter than a query chunk runs as one partial block.
+SDPA_PREFILL_Q_CHUNK = 256
+SDPA_PREFILL_K_CHUNK = 512
 # Rows of a prefill chunk, bounded by L1: the MLP's two 9216-wide intermediates of a chunk, the relu
 # output and its square, are its largest live set. Chunk starts are multiples of it, and the chunked
 # SDPA needs them to be multiples of its query and key chunk sizes.
@@ -50,7 +53,7 @@ PREFILL_FC2_MATMUL = MatmulConfig(in0_block_w=8, transpose_mcast=False, grid=(11
 
 
 def prefill_rows(prompt_len: int) -> int:
-    return math.ceil(prompt_len / SDPA_PREFILL_Q_CHUNK) * SDPA_PREFILL_Q_CHUNK
+    return math.ceil(prompt_len / PREFILL_ROW_ALIGN) * PREFILL_ROW_ALIGN
 
 
 def prefill_chunk_spans(rows: int) -> list[tuple[int, int]]:

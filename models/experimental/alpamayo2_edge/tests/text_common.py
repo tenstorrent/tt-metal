@@ -34,7 +34,7 @@ from models.experimental.alpamayo2_edge.tt.text.model_config import (
     KV_PAGE_ROWS,
     PREFILL_INPUT_MEMORY_CONFIG,
     PREFILL_MEMORY_CONFIG,
-    SDPA_PREFILL_Q_CHUNK,
+    PREFILL_ROW_ALIGN,
     prefill_chunk_spans,
     prefill_rows,
 )
@@ -193,9 +193,9 @@ def reference_layer_inputs(layer: int = 0) -> dict[str, torch.Tensor]:
 
 
 def cache_len(prompt_len: int) -> int:
-    """KV cache rows for a prompt and its decoded token: the prefill rows plus an SDPA chunk, so a
-    token decoded after a chunk-aligned prompt still has a row, in whole cache pages."""
-    return math.ceil((prefill_rows(prompt_len) + SDPA_PREFILL_Q_CHUNK) / KV_PAGE_ROWS) * KV_PAGE_ROWS
+    """KV cache rows for a prompt and its decoded token: the prefill rows plus one padding unit, so a
+    token decoded after an aligned prompt still has a row, in whole cache pages."""
+    return math.ceil((prefill_rows(prompt_len) + PREFILL_ROW_ALIGN) / KV_PAGE_ROWS) * KV_PAGE_ROWS
 
 
 def cache_index(index: int, device) -> ttnn.Tensor:
