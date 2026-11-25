@@ -243,6 +243,10 @@ private:
                     aux.size(),
                     aux.size() > 1 ? " (more than the design's one; paired with owners in plane order)" : "");
             }
+            // an owner taking a down router's relay scatters what it receives onto that plane, through the same VC0
+            // downstream register a split's credits come back on: it takes no split (the aux router carries only what
+            // is for its own chip, as scenario 4)
+            std::erase_if(owners, [&](RouterIndex o) { return forwarding_.contains({o, 0, side.second}); });
             std::sort(owners.begin(), owners.end(), [&](auto a, auto b) {
                 return g_.routers[a].port.plane < g_.routers[b].port.plane;
             });
