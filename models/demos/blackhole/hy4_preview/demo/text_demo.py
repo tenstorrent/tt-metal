@@ -50,7 +50,8 @@ def boot(K, maxlen):
     eng = Hy4Engine(md, 4, maxlen, k=K)
     print(f"DEMO_BOOT built {time.time() - t0:.1f}s pages={eng.pages} K={K}", flush=True)
     t0 = time.time()
-    eng.warm()
+    if os.environ.get('DEMO_SKIP_WARM') != '1':
+        eng.warm()
     print(f"DEMO_BOOT warm {time.time() - t0:.1f}s", flush=True)
     return md, eng, close_mesh
 
@@ -89,6 +90,15 @@ def text_mode(ctx):
         )
         ctx.golden_check("text", f"lg_md5_row{r}", md5.get(r))
         ctx.golden_check("text", f"stream_md5_row{r}", S.md5_ints(st[r]))
+    if os.environ.get("DEMO_DUMP"):
+        json.dump(
+            {
+                "ids": ids,
+                "streams": {str(r): [int(x) for x in st[r]] for r in range(4)},
+                "eos": getattr(tok, "eos_token_id", None),
+            },
+            open(os.environ["DEMO_DUMP"] + "/text_tokens.json", "w"),
+        )
     print(
         f"DEMO_TEXT decode {sum(ms) / len(ms):.1f} ms/round, {sum(acc) / len(acc):.2f} tokens/round/user (all rows)",
         flush=True,

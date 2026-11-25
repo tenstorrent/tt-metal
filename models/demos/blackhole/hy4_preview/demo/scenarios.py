@@ -43,6 +43,10 @@ class Ctx:
                     d[r] = hashlib.md5(res.logits[r].numpy().tobytes()).hexdigest()[:12]
                 except Exception:  # noqa: BLE001
                     pass
+            if os.environ.get("DEMO_DUMP"):
+                import torch
+
+                torch.save({r: res.logits[r].clone() for r in d}, f"{os.environ['DEMO_DUMP']}/lg_{len(calls)}.pt")
             calls.append(d)
             return res
 
@@ -439,5 +443,12 @@ try:
     from models.demos.blackhole.hy4_preview.demo import scenario_prof as _SP
 
     SCENARIOS.update(_SP.SCENARIOS)
+except Exception:  # noqa: BLE001
+    pass
+
+try:  # hy4opt2 scenarios (demo/scenario_opt2.py): needle
+    from models.demos.blackhole.hy4_preview.demo import scenario_opt2 as _SO
+
+    SCENARIOS.update(_SO.SCENARIOS)
 except Exception:  # noqa: BLE001
     pass
