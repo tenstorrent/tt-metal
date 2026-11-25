@@ -122,7 +122,7 @@ FORCE_INLINE void write_e_t_pages(
     uint32_t core_index) {
     volatile tt_l1_ptr uint32_t* page = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch + scratch_e_t);
     for (uint32_t expert = core_index; expert < local_experts; expert += program_cores) {
-        noc.async_write_barrier();  // the page buffer is reused per page
+        noc.async_writes_flushed();  // the page buffer is reused per page once its write left L1
         const uint32_t row_count = expert_row_counts[expert];
         for (uint32_t entry = 0; entry <= row_count; ++entry) {
             const uint32_t row = expert_first_rows[expert] + entry;
@@ -179,7 +179,7 @@ FORCE_INLINE uint32_t write_activated_rows(
         }
         if (row_index % program_cores == core_index) {
             if (buffer == 0) {
-                noc.async_write_barrier();  // every activation buffer is about to be refilled
+                noc.async_writes_flushed();  // every activation buffer is about to be refilled
             }
             volatile tt_l1_ptr uint32_t* row = activation_buffer(scratch, buffer);
             clear_activation_row(row, token);
@@ -205,7 +205,7 @@ FORCE_INLINE uint32_t write_activated_rows(
 template <typename ActivationAccessor>
 FORCE_INLINE void write_empty_activation_rows(
     const Noc& noc, const ActivationAccessor& activation, uint32_t scratch, uint32_t first_row, uint32_t core_index) {
-    noc.async_write_barrier();
+    noc.async_writes_flushed();
     clear_activation_row(activation_buffer(scratch, 0), end_of_list);
     for (uint32_t row = first_row; row < tokens; ++row) {
         if (row % program_cores == core_index) {
