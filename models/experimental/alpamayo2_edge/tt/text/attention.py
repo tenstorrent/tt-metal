@@ -11,6 +11,8 @@ from models.experimental.alpamayo2_edge.tt.weights import as_weight, linear_weig
 from models.experimental.alpamayo2_edge.tt.text.model_config import (
     DECODE_MEMORY_CONFIG,
     PREFILL_MEMORY_CONFIG,
+    PREFILL_O_PROJ_MATMUL,
+    PREFILL_QKV_MATMUL,
     decode_heads_memory_config,
     sdpa_decode_program_config,
     sdpa_prefill_program_config,
@@ -37,6 +39,8 @@ class TtTextAttention(LightweightModule):
             torch.cat([linear_weight(state_dict, f"{prefix}{name}_proj") for name in ("q", "k", "v")], dim=1), device
         )
         self.o_proj = as_weight(linear_weight(state_dict, f"{prefix}o_proj"), device)
+        self.qkv_width = self.qkv.shape[-1]
+        self.hidden = config.hidden_size
         self.matmul_compute_config = matmul_compute_config(device)
         self.sdpa_compute_config = sdpa_compute_config(device)
 
@@ -44,8 +48,13 @@ class TtTextAttention(LightweightModule):
         """``x`` ``[1, 1, chunk.rows, hidden]`` at cache index ``chunk.start``: writes the chunk's keys and
         values there and attends causally over every cache row up to the chunk's end, so the chunks
         before it must already be in the cache. Does not consume ``x``."""
+        rows = x.shape[-2]
         qkv = ttnn.linear(
-            x, self.qkv, memory_config=PREFILL_MEMORY_CONFIG, compute_kernel_config=self.matmul_compute_config
+            x,
+            self.qkv,
+            memory_config=PREFILL_MEMORY_CONFIG,
+            program_config=PREFILL_QKV_MATMUL.program_config(rows, self.qkv_width),
+            compute_kernel_config=self.matmul_compute_config,
         )
         q, k, v = ttnn.experimental.nlp_create_qkv_heads(
             qkv,
@@ -79,7 +88,11 @@ class TtTextAttention(LightweightModule):
         concat = ttnn.experimental.nlp_concat_heads(attn, memory_config=PREFILL_MEMORY_CONFIG)
         ttnn.deallocate(attn)
         out = ttnn.linear(
-            concat, self.o_proj, memory_config=PREFILL_MEMORY_CONFIG, compute_kernel_config=self.matmul_compute_config
+            concat,
+            self.o_proj,
+            memory_config=PREFILL_MEMORY_CONFIG,
+            program_config=PREFILL_O_PROJ_MATMUL.program_config(rows, self.hidden),
+            compute_kernel_config=self.matmul_compute_config,
         )
         ttnn.deallocate(concat)
         return out

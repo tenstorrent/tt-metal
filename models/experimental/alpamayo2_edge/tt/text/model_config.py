@@ -13,6 +13,7 @@ are shared by both modes: bfloat8_b, tiled in DRAM, at the precision settings of
 import math
 
 import ttnn
+from models.experimental.alpamayo2_edge.tt.matmul_config import MatmulConfig
 from models.experimental.alpamayo2_edge.tt.model_config import TILE
 
 # Whatever the prefill reads or builds over the whole prompt: the frames' patches, the token ids and
@@ -37,6 +38,15 @@ PREFILL_CHUNK_ROWS = 1024
 # Rows per page when the chunked SDPA reads a layer's contiguous cache as a paged one
 # (``TtLayerKVCache``): one KV head's run of rows, so the cache length must be a multiple of it.
 KV_PAGE_ROWS = 256
+
+
+# Measured per matmul on a P100 on 1024- and 256-row chunks with the input and output in L1
+# interleaved, where ttnn's own choice is up to 19x slower. The grid's 8 or 10 rows of cores take
+# a chunk's tile rows, its 11 columns the output columns.
+PREFILL_QKV_MATMUL = MatmulConfig(in0_block_w=8, transpose_mcast=False, grid=(11, 8))
+PREFILL_O_PROJ_MATMUL = MatmulConfig(in0_block_w=8, transpose_mcast=False, grid=(11, 10))
+PREFILL_FC1_MATMUL = MatmulConfig(in0_block_w=4, transpose_mcast=False, grid=(11, 8))
+PREFILL_FC2_MATMUL = MatmulConfig(in0_block_w=8, transpose_mcast=False, grid=(11, 8))
 
 
 def prefill_rows(prompt_len: int) -> int:

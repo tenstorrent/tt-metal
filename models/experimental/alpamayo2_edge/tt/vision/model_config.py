@@ -8,6 +8,7 @@ import math
 from dataclasses import dataclass
 
 import ttnn
+from models.experimental.alpamayo2_edge.tt.matmul_config import MatmulConfig
 from models.experimental.alpamayo2_edge.tt.model_config import TILE
 
 # Activations stay in L1 from the patch embedding to the projector; weights, inputs, masks,
@@ -109,52 +110,6 @@ def residual_layernorm_program_config(seq_len: int, hidden: int, residual: ttnn.
         block_w=block_w,
         inplace=False,
     )
-
-
-@dataclass(frozen=True)
-class MatmulConfig:
-    """One matmul's 2D multicast program config.
-
-    With ``transpose_mcast`` the rows run along the grid's x axis and the output
-    columns along y, matching the residual grid's column-major shards; otherwise
-    the other way round. Without a ``grid`` it runs on the residual grid. ``max_rows``
-    runs the rows in passes of that many, as the batch dimension of the reshaped input.
-    ``out_block_h`` splits each core's output block into row blocks so the fp32
-    accumulation buffer covers one row block. ``sharded_output`` writes the output
-    block-sharded on the residual grid.
-    """
-
-    in0_block_w: int
-    out_subblock_w: int
-    transpose_mcast: bool
-    grid: tuple[int, int] | None = None
-    max_rows: int | None = None
-    out_block_h: int | None = None
-    sharded_output: bool = False
-
-    def __post_init__(self):
-        # The sharded output spec covers all rows as one pass.
-        assert not (self.max_rows and self.sharded_output), "max_rows cannot be combined with sharded_output"
-
-    def program_config(self, rows: int, n: int, residual: ttnn.CoreGrid, fused_activation=None):
-        grid = self.grid or (residual.x, residual.y)
-        mt, nt = rows // TILE, n // TILE
-        m_cores, n_cores = grid if self.transpose_mcast else grid[::-1]
-        per_core_M = math.ceil(mt / m_cores)
-        per_core_N = math.ceil(nt / n_cores)
-        return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
-            compute_with_storage_grid_size=grid,
-            in0_block_w=self.in0_block_w,
-            out_subblock_h=1,
-            out_subblock_w=self.out_subblock_w,
-            out_block_h=self.out_block_h,
-            out_block_w=per_core_N if self.out_block_h else None,
-            per_core_M=per_core_M,
-            per_core_N=per_core_N,
-            transpose_mcast=self.transpose_mcast,
-            fused_activation=fused_activation,
-            fuse_batch=self.max_rows is None,
-        )
 
 
 # Every group runs at one sequence length, its frames packed into at most this many

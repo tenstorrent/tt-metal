@@ -22,11 +22,11 @@ class TtTextDecoderLayer(LightweightModule):
         self.post_attention_layernorm = TtTextRMSNorm(device, config, state_dict, f"{prefix}post_attention_layernorm.")
         self.mlp = TtTextMLP(device, config, state_dict, f"{prefix}mlp.")
 
-    def _residual(self, x, attn, memory_config):
+    def _residual(self, x, attn, memory_config, mlp_forward):
         h = ttnn.add(x, attn, memory_config=memory_config)
         ttnn.deallocate(attn)
         normed = self.post_attention_layernorm(h, memory_config)
-        mlp = self.mlp(normed, memory_config)
+        mlp = mlp_forward(normed)
         ttnn.deallocate(normed)
         out = ttnn.add(h, mlp, memory_config=memory_config)
         ttnn.deallocate(h)
@@ -38,11 +38,11 @@ class TtTextDecoderLayer(LightweightModule):
         normed = self.input_layernorm(x, PREFILL_MEMORY_CONFIG)
         attn = self.self_attn.forward_prefill(normed, chunk, cache)
         ttnn.deallocate(normed)
-        return self._residual(x, attn, PREFILL_MEMORY_CONFIG)
+        return self._residual(x, attn, PREFILL_MEMORY_CONFIG, self.mlp.forward_prefill)
 
     def forward_decode(self, x, cos, sin, cache_index, cache: TtLayerKVCache):
         """Does not consume ``x``."""
         normed = self.input_layernorm(x, DECODE_MEMORY_CONFIG)
         attn = self.self_attn.forward_decode(normed, cos, sin, cache_index, cache)
         ttnn.deallocate(normed)
-        return self._residual(x, attn, DECODE_MEMORY_CONFIG)
+        return self._residual(x, attn, DECODE_MEMORY_CONFIG, self.mlp.forward_decode)

@@ -8,16 +8,12 @@ Each linear runs with its own ``MatmulConfig``: grid, block sizes, whether its r
 run in passes, and whether it writes block-sharded or interleaved L1.
 """
 
-
 import ttnn
 from models.common.lightweightmodule import LightweightModule
+from models.experimental.alpamayo2_edge.tt.matmul_config import MatmulConfig
 from models.experimental.alpamayo2_edge.tt.model_config import matmul_compute_config
 from models.experimental.alpamayo2_edge.tt.weights import as_bias, as_weight
-from models.experimental.alpamayo2_edge.tt.vision.model_config import (
-    ACTIVATION_MEMORY_CONFIG,
-    MatmulConfig,
-    sharded_memory_config,
-)
+from models.experimental.alpamayo2_edge.tt.vision.model_config import ACTIVATION_MEMORY_CONFIG, sharded_memory_config
 
 
 class TtVisionLinear(LightweightModule):
@@ -45,9 +41,11 @@ class TtVisionLinear(LightweightModule):
             self.weight,
             bias=self.bias,
             dtype=ttnn.bfloat16,
-            memory_config=sharded_memory_config(rows, self.n, self.residual)
-            if self.config.sharded_output
-            else ACTIVATION_MEMORY_CONFIG,
+            memory_config=(
+                sharded_memory_config(rows, self.n, self.residual)
+                if self.config.sharded_output
+                else ACTIVATION_MEMORY_CONFIG
+            ),
             program_config=self.config.program_config(chunk, self.n, self.residual, self.activation),
             compute_kernel_config=self.compute_config,
         )
