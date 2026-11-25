@@ -128,3 +128,45 @@ def _onehot(md):
             eye.float(), device=md, dtype=f32, layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper, memory_config=ttnn.DRAM_MEMORY_CONFIG
         )
     return _OH[key]
+
+
+def ts_enabled():
+    return os.environ.get("HY4_OPT_TILESCALE", "0") == "1"
+
+
+class TileScale:
+    """HY4_OPT_TILESCALE=1 (default OFF): to_layout(out, TILE) + multiply(o_t, s_t) of Hy4AttentionPF._pf_attend as ONE program (one core per head).
+    out [1,H,n,512] ROW_MAJOR bf16 (sparse SDPA partials), s [1,H,n,1] TILE bf16 (per-token merge scale) -> [1,H,n,512] TILE bf16 = out * s."""
+
+    def __init__(self, md):
+        self.md = md
+
+    def __call__(self, out_rm, s_t):
+        md = self.md
+        H, n, W = int(out_rm.shape[1]), int(out_rm.shape[2]), int(out_rm.shape[3])
+        assert W == 512 and n % 32 == 0 and out_rm.dtype == bf16 and out_rm.layout == ttnn.ROW_MAJOR_LAYOUT
+        NR = n // 32
+        dst = ttnn.allocate_tensor_on_device(ttnn.Shape([1, H, n, W]), bf16, ttnn.TILE_LAYOUT, md, ttnn.DRAM_MEMORY_CONFIG)
+        gx = md.compute_with_storage_grid_size().x
+        full, rem = divmod(H, gx)
+        rs = []
+        if full:
+            rs.append(ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, full - 1)))
+        if rem:
+            rs.append(ttnn.CoreRange(ttnn.CoreCoord(0, full), ttnn.CoreCoord(rem - 1, full)))
+        cs = ttnn.CoreRangeSet(rs)
+        rt = ttnn.RuntimeArgs()
+        for i in range(H):
+            rt[i % gx][i // gx] = [i]
+        cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=False)
+        reader = _kernel(
+            "t_reader.cpp", cs, [0, 1, NR, n] + _acc(out_rm) + _acc(s_t), rt, ttnn.ReaderConfigDescriptor(),
+            [out_rm.buffer_address(), s_t.buffer_address()],
+        )
+        writer = _kernel("t_writer.cpp", cs, [3, NR] + _acc(dst), rt, ttnn.WriterConfigDescriptor(), [dst.buffer_address()])
+        comp = _kernel("t_compute.cpp", cs, [0, 1, 2, 3, NR], ttnn.RuntimeArgs(), cfg, [])
+        cbs = [_cb(cs, 0, 32, 2048, bf16), _cb(cs, 1, 2, 2048, bf16), _cb(cs, 2, 16, 2048, bf16), _cb(cs, 3, 32, 2048, bf16)]
+        prog = ttnn.ProgramDescriptor(kernels=[reader, writer, comp], semaphores=[], cbs=cbs)
+        prog.custom_program_hash = (0x5453 << 32) | (hash((H, n)) & 0xFFFFFFFF)
+        ttnn.generic_op([out_rm, s_t, dst], prog)
+        return dst

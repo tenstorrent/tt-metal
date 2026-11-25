@@ -27,6 +27,9 @@ LINKS = int(os.environ.get("HY4_POOL_AG_LINKS", "2"))
 _DENSE = {}
 
 
+from models.demos.blackhole.hy4_preview.tt import hy4_pf_merge as hy4_pf_merge_mod  # noqa: E402
+
+
 class Hy4AttentionPF(Hy4AttentionPool):
     # ------------------------------------------------------------------ one-time device constants
     def _pf_init(self):
@@ -251,6 +254,19 @@ class Hy4AttentionPF(Hy4AttentionPool):
         ttnn.deallocate(q_rm)
         s_t = self._pf_merge_scale(stats)
         ttnn.deallocate(stats)
+        if (
+            hy4_pf_merge_mod.ts_enabled()
+            and "rs" not in os.environ.get("HY4_PF_BFP8", "")
+            and tuple(out.shape) == (1, 64, int(s_t.shape[2]), 512)
+            and out.layout == ttnn.ROW_MAJOR_LAYOUT
+            and out.dtype == ttnn.bfloat16
+        ):
+            o_s = hy4_pf_merge_mod.TileScale(self.md)(out, s_t)  # tilize + per-token scale as ONE program (HY4_OPT_TILESCALE=1, default off)
+            ttnn.deallocate(out)
+            ttnn.deallocate(s_t)
+            o_lat = self._rs(o_s, 1)
+            ttnn.deallocate(o_s)
+            return o_lat
         o_t = ttnn.to_layout(out, ttnn.TILE_LAYOUT)
         ttnn.deallocate(out)
         b8 = "rs" in os.environ.get(

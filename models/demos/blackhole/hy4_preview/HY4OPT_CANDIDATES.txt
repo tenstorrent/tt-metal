@@ -5,5 +5,8 @@
 #   HY4_PF_SKIPHEAD=1   prefill chunks without a final row skip the lm_head matmul (only the hidden state feeds the MTP prompt KV): -1.46 ms kernel per such chunk, outputs identical
 #   HY4_OPT_RS=1        reduce_scatter knobs from the tt-opt sweep (R7 fp32 2048x6144: num_buffers_per_channel=8 chunks_per_sync=8; R17 dense/shared column RS: num_links=2 chunks_per_sync=16): ~ -0.4 ms per chunk, bit-identical gate
 #   HY4_OPT_MERGE=1     the sparse-attention column-merge scale as ONE JIT program (hy4_pf_merge.py, pf_merge_kernels/): -25 programs per layer, ~ -0.4 ms per layer (see RESULT)
-HY4OPT_FLAGS="HY4_B49_MERGE=0 HY4_PF_SKIPHEAD=1 HY4_OPT_RS=1 HY4_OPT_MERGE=1"
-# Measured and REJECTED: HY4_B49_ROPE_LLAMA=1 (kernel-neutral, -30 programs; gate PCC 0.999722), TP32PF_K1_FP32=0 (no gain, PCC 0.998), HY4_B50_MASKSHARE=1 (neutral), HY4_TP32PF_CCL=async (+2.3 ms), HY4_B49_CT=32 (no better than 64).
+#   HY4_OPT_TILESCALE=1 ROW_MAJOR tilize + per-token scale multiply of the SDPA partials as ONE program (hy4_pf_merge.TileScale, t_*.cpp): kprof chunk1 -1.6 ms (dev0) / -1.2 ms (chip mean); gate PCC 0.999715 / 0.999785 (thin margin over 0.9997)
+# Eager wall of the 5-layer window (unprofiled, 6 calls median): baseline 94.6 ms; MERGE=0 ONLY 110.1 ms (+16 %: 3 more generic_op launches per iHC site x 48 cores, host-bound); SKIPHEAD+RS+MERGE-kernel without MERGE=0 84.6 ms (-10.6 %); everything incl. MERGE=0 97.3 ms. => in the current EAGER prefill use HY4OPT_FLAGS_EAGER; MERGE=0 only pays when the chunk is traced (device-bound).
+HY4OPT_FLAGS_EAGER="HY4_PF_SKIPHEAD=1 HY4_OPT_RS=1 HY4_OPT_MERGE=1 HY4_OPT_TILESCALE=1"
+HY4OPT_FLAGS_TRACED="HY4_B49_MERGE=0 HY4_PF_SKIPHEAD=1 HY4_OPT_RS=1 HY4_OPT_MERGE=1 HY4_OPT_TILESCALE=1"
+# Measured and REJECTED: untilize-before-all-gather (AGRM, +7.6 ms: RM all_gather on 2 cores), HY4_B49_ROPE_LLAMA=1 (kernel-neutral, -30 programs; gate PCC 0.999722), TP32PF_K1_FP32=0 (no gain, PCC 0.998), HY4_B50_MASKSHARE=1 (neutral), HY4_TP32PF_CCL=async (+2.3 ms), HY4_B49_CT=32 (no better than 64).
