@@ -68,6 +68,7 @@
 #include "impl/context/metal_context.hpp"
 #include "tt_metal/distributed/pinned_memory_cache.hpp"
 #include "tt_metal/distributed/mesh_device_impl.hpp"
+#include "tt_metal/distributed/mesh_event_impl.hpp"
 #include "tt_metal/impl/dispatch/host_cq.hpp"
 #include "tt_metal/impl/dispatch/vector_aligned.hpp"
 
@@ -125,6 +126,37 @@ public:
 
 private:
     size_t previous_limit_bytes_;
+};
+
+// Tells a transfer's copy path from its pinned path by how many bytes pass through a device's command queue. The copy
+// path moves the payload through the queue: a write puts it in the issue queue during the enqueue call, and a read
+// returns it through the completion queue. The pinned path has the device access the host memory directly, so only
+// commands and events pass through. (PinnedMemory::lock_may_block() can't tell the paths apart: it is false once the
+// transfer has completed.) The counts are taken modulo the queue size, so they only distinguish payloads smaller than
+// the queue.
+class CommandQueueTraffic {
+public:
+    CommandQueueTraffic(MeshDevice& mesh_device, const MeshCoordinate& coord, const MeshCommandQueue& cq) :
+        hcq_(host_cq(*mesh_device.impl().get_device(coord), static_cast<uint8_t>(cq.id()))),
+        issue_wr_ptr_(hcq_.issue_queue_write_ptr()),
+        completion_rd_ptr_(hcq_.completion_queue_read_ptr()) {}
+
+    // Bytes the host has written to the issue queue since construction.
+    uint32_t issue_bytes() const {
+        const uint32_t size = hcq_.issue_queue_size();
+        return (hcq_.issue_queue_write_ptr() + size - issue_wr_ptr_) % size;
+    }
+
+    // Bytes the host has popped from the completion queue since construction. Call it after the read has completed.
+    uint32_t completion_bytes() const {
+        const uint32_t size = hcq_.completion_queue_size();
+        return (hcq_.completion_queue_read_ptr() + size - completion_rd_ptr_) % size;
+    }
+
+private:
+    const HostCq& hcq_;
+    uint32_t issue_wr_ptr_;
+    uint32_t completion_rd_ptr_;
 };
 
 struct DeviceLocalShardedBufferTestConfig {
@@ -1322,7 +1354,9 @@ TEST_F(MeshBufferTestSuite, EnqueueReadShardsWithPinnedMemoryFullRange) {
                              .host_data(static_cast<void*>(dst_ptr_aligned))
                              .region(BufferRegion(0, bytes_per_device));
     experimental::ShardDataTransferSetPinnedMemory(read_transfer, pinned_shared);
+    CommandQueueTraffic traffic(*mesh_device_, coord, mesh_device_->mesh_command_queue(0));
     mesh_device_->mesh_command_queue(0).enqueue_read_shards({read_transfer}, mesh_buffer, /*blocking=*/true);
+    EXPECT_LT(traffic.completion_bytes(), bytes_per_device) << "the read went through the completion queue";
 
     std::vector<uint32_t> dst_aligned(dst_ptr_aligned, dst_ptr_aligned + (bytes_per_device / sizeof(uint32_t)));
 
@@ -1479,8 +1513,10 @@ TEST_F(MeshBufferTestSuite, EnqueueReadWithDistributedHostBufferAndPinnedMemory)
     distributed_host_buffer.emplace_shard(coord, [&host_buffer]() { return host_buffer; });
 
     // Read back using enqueue_read with DistributedHostBuffer
+    CommandQueueTraffic traffic(*mesh_device_, coord, mesh_device_->mesh_command_queue(0));
     mesh_device_->mesh_command_queue(0).enqueue_read(
         mesh_buffer, distributed_host_buffer, std::nullopt, /*blocking=*/true);
+    EXPECT_LT(traffic.completion_bytes(), bytes_per_device) << "the read went through the completion queue";
 
     std::vector<uint32_t> dst_aligned(dst_ptr_aligned, dst_ptr_aligned + (bytes_per_device / sizeof(uint32_t)));
 
@@ -1690,7 +1726,9 @@ TEST_F(MeshBufferTestSuite, EnqueueWriteShardsWithPinnedMemoryFullRange) {
         log_info(tt::LogTest, "Testing writing from pinned memory to shard at coord {}", coord);
         auto distributed_host_buffer = DistributedHostBuffer::create(mesh_device_->shape());
         distributed_host_buffer.emplace_shard(coord, [&host_buffer]() { return host_buffer; });
+        CommandQueueTraffic traffic(*mesh_device_, coord, mesh_device_->mesh_command_queue(0));
         mesh_device_->mesh_command_queue(0).enqueue_write(mesh_buffer, distributed_host_buffer, /*blocking=*/false);
+        EXPECT_LT(traffic.issue_bytes(), bytes_per_device) << "the write went through the issue queue";
 
         // Read back via hugepage
         std::fill(dst.begin(), dst.end(), 0);
@@ -1699,8 +1737,6 @@ TEST_F(MeshBufferTestSuite, EnqueueWriteShardsWithPinnedMemoryFullRange) {
                                  .region(BufferRegion(0, bytes_per_device));
         mesh_device_->mesh_command_queue(0).enqueue_read_shards({read_transfer}, mesh_buffer, /*blocking=*/true);
         EXPECT_EQ(*src, dst);
-        // Pinned memory should have been used, so locking may block.
-        EXPECT_TRUE(pinned_shared->lock_may_block());
     }
 }
 
@@ -1756,15 +1792,10 @@ TEST_F(MeshBufferTestSuite, EnqueueWriteShardsWithPinnedMemoryRegion) {
                 .host_data(static_cast<void*>(reinterpret_cast<uint8_t*>(src->data()) + region.offset))
                 .region(region);
         tt_metal::experimental::ShardDataTransferSetPinnedMemory(write_transfer, pinned_shared);
-        // The copy path puts the payload in the issue queue during the call; the pinned path writes only commands.
-        // (lock_may_block() can't tell them apart: the barrier event is dropped if the write has already completed.)
-        auto& hcq = host_cq(*mesh_device_->impl().get_device(coord), static_cast<uint8_t>(cq.id()));
-        const uint32_t issue_queue_size = hcq.issue_queue_size();
-        const uint32_t issue_wr_ptr_before = hcq.issue_queue_write_ptr();
+        CommandQueueTraffic traffic(*mesh_device_, coord, cq);
         cq.enqueue_write_shards(mesh_buffer, {write_transfer}, /*blocking=*/false);
-        const uint32_t issue_bytes =
-            (hcq.issue_queue_write_ptr() + issue_queue_size - issue_wr_ptr_before) % issue_queue_size;
-        EXPECT_LT(issue_bytes, region.size) << "shard " << coord << ": the write went through the issue queue";
+        EXPECT_LT(traffic.issue_bytes(), region.size)
+            << "shard " << coord << ": the write went through the issue queue";
 
         // Read back the whole shard through the hugepage.
         std::fill(dst.begin(), dst.end(), 0);
@@ -1820,9 +1851,9 @@ TEST_F(MeshBufferTestSuite, EnqueueWriteShardsWithPinnedMemoryWaitsOnClose) {
 
         auto distributed_host_buffer = DistributedHostBuffer::create(mesh_device_->shape());
         distributed_host_buffer.emplace_shard(coord, [&host_buffer]() { return host_buffer; });
+        CommandQueueTraffic traffic(*mesh_device_, coord, mesh_device_->mesh_command_queue(0));
         mesh_device_->mesh_command_queue(0).enqueue_write(mesh_buffer, distributed_host_buffer, /*blocking=*/false);
-
-        EXPECT_TRUE(pinned_shared->lock_may_block());
+        EXPECT_LT(traffic.issue_bytes(), bytes_per_device) << "the write went through the issue queue";
     }
 
     auto read_transfer = distributed::ShardDataTransfer{coord}
@@ -1878,7 +1909,9 @@ TEST_F(MeshBufferTestSuite, EnqueueWriteShardsWithPinnedMemoryFullRangeLargePage
         auto distributed_host_buffer = DistributedHostBuffer::create(mesh_device_->shape());
         distributed_host_buffer.emplace_shard(coord, [&host_buffer]() { return host_buffer; });
 
+        CommandQueueTraffic traffic(*mesh_device_, coord, mesh_device_->mesh_command_queue(0));
         mesh_device_->mesh_command_queue(0).enqueue_write(mesh_buffer, distributed_host_buffer, /*blocking=*/false);
+        EXPECT_LT(traffic.issue_bytes(), bytes_per_device) << "the write went through the issue queue";
 
         // Read back via hugepage
         std::fill(dst.begin(), dst.end(), 0);
@@ -1887,8 +1920,6 @@ TEST_F(MeshBufferTestSuite, EnqueueWriteShardsWithPinnedMemoryFullRangeLargePage
                                  .region(BufferRegion(0, bytes_per_device));
         mesh_device_->mesh_command_queue(0).enqueue_read_shards({read_transfer}, mesh_buffer, /*blocking=*/true);
         EXPECT_EQ(*src, dst);
-        // Pinned memory should have been used, so locking may block.
-        EXPECT_TRUE(pinned_shared->lock_may_block());
     }
 }
 
@@ -1983,14 +2014,15 @@ TEST_F(MeshBufferTest1x2MultiCQ, EnqueueWriteShardsWithRemotePinnedMemoryAndAlig
     std::vector<std::shared_ptr<AlignedByteVector>> source_storage;
     std::vector<HostBuffer> source_host_buffers;
     std::vector<std::shared_ptr<tt_metal::experimental::PinnedMemory>> pinned_sources;
-    std::vector<distributed::ShardDataTransfer> write_transfers;
+    std::vector<distributed::ShardDataTransfer> local_writes;
+    std::optional<distributed::ShardDataTransfer> remote_write;
     std::optional<size_t> remote_source_index;
     const MeshCoordinateRange coord_range(mesh_device_->shape());
     const std::vector<MeshCoordinate> coords(coord_range.begin(), coord_range.end());
     source_storage.reserve(coords.size());
     source_host_buffers.reserve(coords.size());
     pinned_sources.reserve(coords.size());
-    write_transfers.reserve(coords.size());
+    local_writes.reserve(coords.size());
 
     for (size_t coord_idx = 0; coord_idx < coords.size(); ++coord_idx) {
         const auto& coord = coords[coord_idx];
@@ -2024,7 +2056,11 @@ TEST_F(MeshBufferTest1x2MultiCQ, EnqueueWriteShardsWithRemotePinnedMemoryAndAlig
                                   .host_data(static_cast<void*>(src_shifted))
                                   .region(BufferRegion(0, bytes_per_device));
         tt_metal::experimental::ShardDataTransferSetPinnedMemory(write_transfer, pinned_sources.back());
-        write_transfers.push_back(std::move(write_transfer));
+        if (coord == remote_coord) {
+            remote_write = std::move(write_transfer);
+        } else {
+            local_writes.push_back(std::move(write_transfer));
+        }
     }
     ASSERT_TRUE(remote_source_index.has_value());
 
@@ -2038,8 +2074,28 @@ TEST_F(MeshBufferTest1x2MultiCQ, EnqueueWriteShardsWithRemotePinnedMemoryAndAlig
     auto& traffic_cq = mesh_device_->mesh_command_queue(1);
     traffic_cq.enqueue_write_shards(traffic_buffer, {traffic_write}, /*blocking=*/false);
 
-    mesh_device_->mesh_command_queue(0).enqueue_write_shards(mesh_buffer, write_transfers, /*blocking=*/false);
-    EXPECT_TRUE(pinned_sources.at(remote_source_index.value())->lock_may_block());
+    // The payload is larger than the issue queue, so CommandQueueTraffic can't tell the paths apart. Count events
+    // instead: a non-blocking write records a barrier event when one of its transfers took the pinned path. Other
+    // events, such as the ones host transfer stats record around a write, don't depend on the path, so compare with a
+    // copy-path write of one page to the same shard. The remote transfer goes in a call of its own, so a pinned local
+    // transfer can't record the barrier for it.
+    auto& cq = mesh_device_->mesh_command_queue(0);
+    // Event ids that `enqueue` used, not counting the two recorded around it.
+    auto events_used_by = [&cq](const auto& enqueue) {
+        const uint32_t event_id_before = cq.enqueue_record_event().impl().id();
+        enqueue();
+        return cq.enqueue_record_event().impl().id() - event_id_before - 1;
+    };
+    AlignedByteVector copy_src(page_size_bytes, 0);
+    auto copy_write = distributed::ShardDataTransfer{remote_coord}
+                          .host_data(static_cast<void*>(copy_src.data()))
+                          .region(BufferRegion(0, page_size_bytes));
+    const uint32_t copy_events =
+        events_used_by([&] { cq.enqueue_write_shards(mesh_buffer, {copy_write}, /*blocking=*/false); });
+    cq.enqueue_write_shards(mesh_buffer, local_writes, /*blocking=*/false);
+    const uint32_t remote_events =
+        events_used_by([&] { cq.enqueue_write_shards(mesh_buffer, {*remote_write}, /*blocking=*/false); });
+    EXPECT_EQ(remote_events, copy_events + 1) << "the remote write recorded no barrier event for its pinned memory";
 
     AlignedByteVector dst(bytes_per_device, 0);
     auto read_transfer = distributed::ShardDataTransfer{remote_coord}
@@ -2113,7 +2169,12 @@ TEST_F(MeshBufferTestSuite, EnqueueWriteShardsWithPinnedMemoryFullRangeUnaligned
             log_info(tt::LogTest, "Testing writing from pinned memory to shard at coord {}", coord);
             auto distributed_host_buffer = DistributedHostBuffer::create(mesh_device_->shape());
             distributed_host_buffer.emplace_shard(coord, [&host_buffer]() { return host_buffer; });
+            CommandQueueTraffic traffic(*mesh_device_, coord, mesh_device_->mesh_command_queue(0));
             mesh_device_->mesh_command_queue(0).enqueue_write(mesh_buffer, distributed_host_buffer, /*blocking=*/false);
+            if (aligned_byte_shift % 16 == 0) {
+                // Pinned memory should have been used.
+                EXPECT_LT(traffic.issue_bytes(), bytes_per_device) << "the write went through the issue queue";
+            }
 
             // Read back via hugepage
             std::fill(dst.begin(), dst.end(), 0);
@@ -2122,10 +2183,6 @@ TEST_F(MeshBufferTestSuite, EnqueueWriteShardsWithPinnedMemoryFullRangeUnaligned
                                      .region(BufferRegion(0, bytes_per_device));
             mesh_device_->mesh_command_queue(0).enqueue_read_shards({read_transfer}, mesh_buffer, /*blocking=*/true);
             EXPECT_EQ(src_vector, dst);
-            if (aligned_byte_shift % 16 == 0) {
-                // Pinned memory should have been used, so locking may block.
-                EXPECT_TRUE(pinned_shared->lock_may_block());
-            }
         }
     }
 }
@@ -2359,8 +2416,9 @@ TEST_F(MeshBufferTestSuite, EnqueueWriteDeviceLocalShardedBufferWithPinnedMemory
         auto distributed_host_buffer = DistributedHostBuffer::create(mesh_device_->shape());
         std::function<HostBuffer()> produce_buffer = [&host_buffer]() { return host_buffer; };
         distributed_host_buffer.emplace_shard(coord, produce_buffer);
+        CommandQueueTraffic traffic(*mesh_device_, coord, mesh_device_->mesh_command_queue(0));
         mesh_device_->mesh_command_queue(0).enqueue_write(buf, distributed_host_buffer, /*blocking=*/false);
-        EXPECT_TRUE(pinned_shared->lock_may_block());
+        EXPECT_LT(traffic.issue_bytes(), buf_size) << "the write went through the issue queue";
 
         // Read back and verify
         std::vector<uint32_t> dst_vec = {};
@@ -2439,8 +2497,9 @@ TEST_F(MeshBufferTestSuite, EnqueueWriteDeviceLocalWidthShardedBufferWithPinnedM
     auto distributed_host_buffer = DistributedHostBuffer::create(mesh_device_->shape());
     distributed_host_buffer.emplace_shard(coord, [&host_buffer]() { return host_buffer; });
     tt::tt_metal::test::HostTransferStatsScope transfer_stats;
+    CommandQueueTraffic traffic(*mesh_device_, coord, mesh_device_->mesh_command_queue(0));
     mesh_device_->mesh_command_queue(0).enqueue_write(buf, distributed_host_buffer, /*blocking=*/false);
-    EXPECT_TRUE(pinned_shared->lock_may_block());
+    EXPECT_LT(traffic.issue_bytes(), buf_size) << "the write went through the issue queue";
 
     std::vector<uint32_t> dst;
     ReadShard(mesh_device_->mesh_command_queue(0), dst, buf, coord);
