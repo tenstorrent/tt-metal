@@ -39,7 +39,7 @@ def test_language_model(device):
     logits = tt_model.prefill(
         rows_to_device(mode_rows(reference_input_embeddings(), "prefill"), device, "prefill"),
         prompt_chunks(device, prompt_len),
-        ttnn.to_device(TtLanguageModel.host_last_token(prompt_len, prefill_rows(prompt_len)), device),
+        ttnn.to_device(TtLanguageModel.host_last_token_selector(prompt_len, prefill_rows(prompt_len)), device),
     )
     assert_pcc(expected[0], TtLanguageModel.logits_to_torch(logits), LOGITS_PCC)
 

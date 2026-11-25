@@ -13,10 +13,10 @@ from models.experimental.alpamayo2_edge.tt.text.model_config import (
     DECODE_MEMORY_CONFIG,
     DECODE_ROWS,
     PREFILL_MEMORY_CONFIG,
-    prefill_chunk_starts,
+    prefill_chunk_spans,
 )
+from models.experimental.alpamayo2_edge.tt.text.prefill import PrefillChunk
 from models.experimental.alpamayo2_edge.tt.text.rmsnorm import TtTextRMSNorm
-from models.experimental.alpamayo2_edge.tt.text.rope import PrefillChunk
 from models.experimental.alpamayo2_edge.tt.weights import as_weight, linear_weight
 
 
@@ -38,9 +38,6 @@ class TtLanguageModel(LightweightModule):
         self.lm_head = as_weight(linear_weight(lm_head_state_dict, ""), device)
         self.caches = [TtLayerKVCache(device, config, max_cache_len) for _ in range(config.num_hidden_layers)]
         self.compute_config = matmul_compute_config(device)
-        self.selection_compute_config = ttnn.init_device_compute_kernel_config(
-            device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
-        )
         # Converted on the host first: ``as_tensor`` straight to the device stalls on a row-major table this large.
         self.embed_tokens = ttnn.to_device(
             ttnn.from_torch(state_dict["embed_tokens.weight"], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT),
@@ -64,13 +61,13 @@ class TtLanguageModel(LightweightModule):
         return ttnn.reshape(x, (1, 1, x.shape[-2], x.shape[-1]))
 
     @staticmethod
-    def host_last_token(prompt_len: int, rows: int) -> ttnn.Tensor:
-        """The selector of the prompt's last token in a ``rows``-row prefill, on host: ``[1, 1, TILE,
-        last chunk rows]``, its row 0 one-hot at the token's row in the last chunk, which holds every
-        row a prefill pads to the SDPA chunk."""
-        start = prefill_chunk_starts(rows)[-1]
+    def host_last_token_selector(prompt_len: int, rows: int) -> ttnn.Tensor:
+        """Picks the prompt's last token out of a ``rows``-row prefill's last chunk, on host: ``[1, 1, TILE,
+        last chunk rows]``, row 0 one-hot at the token's row. A prompt pads to a whole SDPA query chunk
+        and a prefill chunk spans several, so the last token is always in the last chunk."""
+        start, chunk_rows = prefill_chunk_spans(rows)[-1]
         assert start < prompt_len <= rows, f"a {prompt_len}-token prompt does not end in the last chunk of {rows} rows"
-        selector = torch.zeros(1, 1, TILE, rows - start)
+        selector = torch.zeros(1, 1, TILE, chunk_rows)
         selector[0, 0, 0, prompt_len - 1 - start] = 1.0
         return ttnn.from_torch(selector, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
 
@@ -89,12 +86,12 @@ class TtLanguageModel(LightweightModule):
         ttnn.deallocate(logits)
         return row
 
-    def prefill(self, x, chunks: list[PrefillChunk], last_token: ttnn.Tensor) -> ttnn.Tensor:
+    def prefill(self, x, chunks: list[PrefillChunk], last_token_selector: ttnn.Tensor) -> ttnn.Tensor:
         """Writes the prompt ``x`` ``[1, 1, rows, hidden]`` to the caches from index 0, chunk by chunk,
         each chunk through every layer before the next. Consumes ``x``.
 
         Returns the logits after the prompt's last token, ``[1, 1, 1, vocab]`` row-major in DRAM. The
-        ``host_last_token`` selector on device picks that token from the last chunk, so the prompt
+        ``host_last_token_selector`` on device picks that token from the last chunk, so the prompt
         length is data the prefill reads, not part of its ops.
         """
         hidden = x.shape[-1]
@@ -109,9 +106,8 @@ class TtLanguageModel(LightweightModule):
             if chunk is not chunks[-1]:
                 ttnn.deallocate(h)
         ttnn.deallocate(x)
-        # A copy, not arithmetic: at HiFi4 with fp32 accumulation the product with the one-hot row is exact.
         last = ttnn.matmul(
-            last_token, h, memory_config=DECODE_MEMORY_CONFIG, compute_kernel_config=self.selection_compute_config
+            last_token_selector, h, memory_config=DECODE_MEMORY_CONFIG, compute_kernel_config=self.compute_config
         )
         ttnn.deallocate(h)
         return self._next_token_logits(last)

@@ -2,6 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import pytest
 import torch
 
 import ttnn
@@ -30,10 +31,17 @@ def cached_rows(cache: TtLayerKVCache, start: int, end: int) -> tuple[torch.Tens
     return tuple(ttnn.to_torch(t)[0, :, start:end].float() for t in (cache.keys, cache.values))
 
 
+# Prompt prefixes by how their prefill rows split into chunks: one chunk; a 128-row last chunk that
+# is not a whole SDPA key chunk; a full last chunk ending on the prompt's last token; the whole prompt.
+PREFIX_LENGTHS = {"one-chunk": 1000, "short-last-chunk": 1100, "full-last-chunk": 2048, "prompt": None}
+
+
 @torch.no_grad()
-def test_text_attention_prefill(device):
+@pytest.mark.parametrize("length", PREFIX_LENGTHS.values(), ids=PREFIX_LENGTHS.keys())
+def test_text_attention_prefill(device, length):
+    """Causal attention is a prefix's own, so each prefix of the prompt is a prompt to compare."""
     config = text_config()
-    x = mode_rows(reference_layer_inputs()["self_attn"], "prefill")
+    x = mode_rows(reference_layer_inputs()["self_attn"], "prefill")[:length]
     prompt_len = x.shape[0]
     positions = prompt_and_next_token().positions[:, :prompt_len]
     reference_cache = KVCache(1)

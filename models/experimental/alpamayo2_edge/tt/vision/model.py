@@ -71,10 +71,11 @@ class TtVisionModel(LightweightModule):
 class TtVisionTower(LightweightModule):
     """The vision model followed by the patch merger.
 
-    ``prepare_inputs`` groups and uploads the frames; their position embeddings and frame
-    layouts are built once per set of frame grids. ``forward`` runs the groups and does not
-    consume their inputs, so it can run again on the same ``GroupInputs``. ``tokens_to_torch``
-    drops the padding.
+    ``prepare_inputs`` groups and uploads the frames for one run. An owner that keeps the patch
+    buffers, to overwrite them per prompt under a trace, builds the host tiles with ``host_patches``
+    and wraps its device copies with ``group_inputs``. Position embeddings and frame layouts are
+    built once per set of frame grids. ``forward`` runs the groups and does not consume their
+    inputs, so it can run again on the same ``GroupInputs``. ``tokens_to_torch`` drops the padding.
     """
 
     def __init__(self, device, config, visual_state_dict, projector_state_dict):

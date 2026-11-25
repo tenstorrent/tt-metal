@@ -9,7 +9,7 @@ from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
 from models.experimental.alpamayo2_edge.tt.text.mlp import TtTextMLP
 from models.experimental.alpamayo2_edge.tt.text.model_config import DECODE_MEMORY_CONFIG, PREFILL_MEMORY_CONFIG
 from models.experimental.alpamayo2_edge.tt.text.rmsnorm import TtTextRMSNorm
-from models.experimental.alpamayo2_edge.tt.text.rope import PrefillChunk
+from models.experimental.alpamayo2_edge.tt.text.prefill import PrefillChunk
 
 
 class TtTextDecoderLayer(LightweightModule):

@@ -16,7 +16,7 @@ from models.experimental.alpamayo2_edge.tt.text.model_config import (
     sdpa_prefill_program_config,
 )
 from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
-from models.experimental.alpamayo2_edge.tt.text.rope import PrefillChunk
+from models.experimental.alpamayo2_edge.tt.text.prefill import PrefillChunk
 
 
 class TtTextAttention(LightweightModule):
@@ -67,15 +67,8 @@ class TtTextAttention(LightweightModule):
         ttnn.fill_cache(cache.values, v, 0, update_idx=chunk.start)
         ttnn.deallocate(k_rot)
         ttnn.deallocate(v)
-        # The paged cache's batch is the KV heads, so the query heads are grouped by the KV head
-        # they share: consecutive heads, as the GQA head order puts them.
-        group = self.num_heads // self.num_kv_heads
-        q_grouped = ttnn.reshape(q_rot, (self.num_kv_heads, group, chunk.rows, self.head_dim))
-        attn = ttnn.transformer.chunked_scaled_dot_product_attention(
-            q_grouped,
-            cache.paged_keys,
-            cache.paged_values,
-            cache.page_table,
+        attn = cache.chunked_attention(
+            q_rot,
             chunk.start,
             scale=self.scale,
             memory_config=PREFILL_MEMORY_CONFIG,
@@ -83,7 +76,6 @@ class TtTextAttention(LightweightModule):
             compute_kernel_config=self.sdpa_compute_config,
         )
         ttnn.deallocate(q_rot)
-        attn = ttnn.reshape(attn, (1, self.num_heads, chunk.rows, self.head_dim))
         concat = ttnn.experimental.nlp_concat_heads(attn, memory_config=PREFILL_MEMORY_CONFIG)
         ttnn.deallocate(attn)
         out = ttnn.linear(

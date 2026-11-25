@@ -34,10 +34,12 @@ from models.experimental.alpamayo2_edge.tt.text.model_config import (
     KV_PAGE_ROWS,
     PREFILL_INPUT_MEMORY_CONFIG,
     PREFILL_MEMORY_CONFIG,
-    SDPA_PREFILL_CHUNK,
+    SDPA_PREFILL_Q_CHUNK,
+    prefill_chunk_spans,
     prefill_rows,
 )
-from models.experimental.alpamayo2_edge.tt.text.rope import PrefillChunk, TtDecodeRope, prefill_chunks
+from models.experimental.alpamayo2_edge.tt.text.prefill import PrefillChunk
+from models.experimental.alpamayo2_edge.tt.text.rope import TtDecodeRope, host_prefill_tables
 from models.experimental.alpamayo2_edge.weights import text_state_dicts
 
 MODES = ["prefill", "decode"]
@@ -114,9 +116,18 @@ def rows_to_host(x: ttnn.Tensor, rows: int) -> torch.Tensor:
 
 
 def prompt_chunks(device, prompt_len: int) -> list[PrefillChunk]:
-    """The prefill chunks of the prompt's first ``prompt_len`` rows, with their rotary tables."""
-    positions = prompt_and_next_token().positions[:, :prompt_len]
-    return prefill_chunks(device, text_config(), positions, prefill_rows(prompt_len))
+    """The prefill chunks of the shared test prompt's first ``prompt_len`` rows, with their rotary
+    tables in DRAM."""
+    rows = prefill_rows(prompt_len)
+    cos, sin = host_prefill_tables(text_config(), prompt_and_next_token().positions[:, :prompt_len], rows)
+
+    def upload(t):
+        return ttnn.to_device(t, device, memory_config=PREFILL_INPUT_MEMORY_CONFIG)
+
+    return [
+        PrefillChunk(start, chunk_rows, upload(c), upload(s))
+        for (start, chunk_rows), c, s in zip(prefill_chunk_spans(rows), cos, sin, strict=True)
+    ]
 
 
 def run_prefill(x: torch.Tensor, device, forward: Callable[[ttnn.Tensor, PrefillChunk], ttnn.Tensor]) -> torch.Tensor:
@@ -184,7 +195,7 @@ def reference_layer_inputs(layer: int = 0) -> dict[str, torch.Tensor]:
 def cache_len(prompt_len: int) -> int:
     """KV cache rows for a prompt and its decoded token: the prefill rows plus an SDPA chunk, so a
     token decoded after a chunk-aligned prompt still has a row, in whole cache pages."""
-    return math.ceil((prefill_rows(prompt_len) + SDPA_PREFILL_CHUNK) / KV_PAGE_ROWS) * KV_PAGE_ROWS
+    return math.ceil((prefill_rows(prompt_len) + SDPA_PREFILL_Q_CHUNK) / KV_PAGE_ROWS) * KV_PAGE_ROWS
 
 
 def cache_index(index: int, device) -> ttnn.Tensor:
