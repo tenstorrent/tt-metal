@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import math
 import os
-from typing import Optional
+from typing import Optional, Sequence
 
 import numpy as np
 import torch
@@ -603,10 +603,10 @@ def load_state_dict(
     checkpoint_dir: str,
     subfolder: str = "base_model",
     num_blocks: Optional[int] = None,
-    lora_path: Optional[str] = None,
+    loras: Sequence[tuple[str, float]] = (),
 ) -> dict[str, torch.Tensor]:
-    """Loads the DiT shards, keeping only the first ``num_blocks`` blocks when given, with the LoRA at
-    ``lora_path`` merged in."""
+    """Loads the DiT shards, keeping only the first ``num_blocks`` blocks when given, with the
+    ``(lora_path, multiplier)`` LoRAs summed in fp32 and merged in."""
     folder = os.path.join(checkpoint_dir, subfolder)
     with open(os.path.join(folder, "diffusion_pytorch_model.safetensors.index.json")) as f:
         weight_map = json.load(f)["weight_map"]
@@ -621,8 +621,11 @@ def load_state_dict(
         for k, v in load_file(os.path.join(folder, shard)).items():
             if keep(k):
                 state[k] = v
-    if lora_path is not None:
-        merge_lora_into_state_dict(state, lora_deltas(lora_path))
+    deltas = {}
+    for lora_path, multiplier in loras:
+        for k, d in lora_deltas(lora_path, multiplier).items():
+            deltas[k] = deltas[k] + d if k in deltas else d
+    merge_lora_into_state_dict(state, deltas)
     return state
 
 
@@ -650,6 +653,17 @@ def lora_deltas(lora_path: str, multiplier: float = 1.0, network_alpha: float = 
     return deltas
 
 
+DISTILL_MIX_STEPS = 3
+
+
+def distill_loras(checkpoint_dir: str, mix_alpha: float = 0.5) -> dict[str, list[tuple[str, float]]]:
+    """v1.6 8-step distilled sampling: the first ``DISTILL_MIX_STEPS`` steps run ``mix_alpha`` * DMD (loraA) +
+    (1 - ``mix_alpha``) * OPSD (loraB), the rest run OPSD alone (upstream ``enable_lora_mix`` defaults)."""
+    dmd = os.path.join(checkpoint_dir, "loraA", "lora.safetensors")
+    opsd = os.path.join(checkpoint_dir, "loraB", "lora.safetensors")
+    return {"mix": [(dmd, mix_alpha), (opsd, 1.0 - mix_alpha)], "opsd": [(opsd, 1.0)]}
+
+
 def merge_lora_into_state_dict(state: dict[str, torch.Tensor], deltas: dict[str, torch.Tensor]) -> None:
     for key, delta in deltas.items():
         if key in state:
@@ -661,13 +675,13 @@ def build_model(
     checkpoint_dir: str,
     num_blocks: Optional[int] = None,
     dtype: torch.dtype = torch.bfloat16,
-    lora_path: Optional[str] = None,
+    loras: Sequence[tuple[str, float]] = (),
 ) -> LongCatVideoAvatarTransformer3DModel:
     config = load_config(checkpoint_dir)
     if num_blocks is not None:
         config["depth"] = num_blocks
     model = LongCatVideoAvatarTransformer3DModel(**config)
-    state = load_state_dict(checkpoint_dir, num_blocks=num_blocks, lora_path=lora_path)
+    state = load_state_dict(checkpoint_dir, num_blocks=num_blocks, loras=loras)
     model.load_state_dict(state, strict=True)
     model = model.to(dtype).eval()
     for module in model.fp32_modules():

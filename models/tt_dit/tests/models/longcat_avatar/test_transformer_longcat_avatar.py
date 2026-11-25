@@ -48,8 +48,7 @@ NUM_LAYERS = int(os.environ.get("LONGCAT_AVATAR_TEST_LAYERS", "2"))
 )
 @pytest.mark.parametrize(
     "lora",
-    # v1.6 distilled sampling runs loraA (DMD) for the first steps and loraB (OPSD) for the rest
-    ["base", "loraA", "loraB"],
+    ["base", "mix", "opsd"],
 )
 def test_longcat_avatar_transformer(
     mesh_device: ttnn.MeshDevice,
@@ -75,8 +74,8 @@ def test_longcat_avatar_transformer(
     )
     ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
 
-    lora_path = None if lora == "base" else os.path.join(CHECKPOINT_DIR, lora, "lora.safetensors")
-    torch_model = ref.build_model(CHECKPOINT_DIR, num_blocks=NUM_LAYERS, lora_path=lora_path)
+    loras = [] if lora == "base" else ref.distill_loras(CHECKPOINT_DIR)[lora]
+    torch_model = ref.build_model(CHECKPOINT_DIR, num_blocks=NUM_LAYERS, loras=loras)
     config = ref.load_config(CHECKPOINT_DIR)
     tt_model = LongCatAvatarTransformer(
         config,
@@ -85,7 +84,7 @@ def test_longcat_avatar_transformer(
         parallel_config=parallel_config,
         num_layers=NUM_LAYERS,
     )
-    tt_model.load_torch_state_dict(ref.load_state_dict(CHECKPOINT_DIR, num_blocks=NUM_LAYERS, lora_path=lora_path))
+    tt_model.load_torch_state_dict(ref.load_state_dict(CHECKPOINT_DIR, num_blocks=NUM_LAYERS, loras=loras))
 
     num_frames = 1 + (T - 1) * config["vae_scale"]
     latents = torch.randn(1, config["in_channels"], T, H, W)
