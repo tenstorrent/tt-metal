@@ -56,11 +56,8 @@ class Hy4AttentionPF(Hy4AttentionPool):
         )
         from models.demos.blackhole.hy4_preview.tt import hy4_pf_merge
 
-        self.pf_merge = (
-            hy4_pf_merge.MergeScale(md, (so * self.scale).reshape(-1), self.scale)
-            if hy4_pf_merge.enabled() and os.environ.get("HY4_PF_SAFE_MERGE", "1") == "1"
-            else None
-        )  # HY4_OPT_MERGE=1: the column-merge scale as one JIT program (default off)
+        self._pf_sink_row = (so * self.scale).reshape(-1)
+        self.pf_merge = None  # HY4_OPT_MERGE=1: the column-merge scale as one JIT program (default off); created lazily so the flag can be toggled per call
         fid = {"hifi4": ttnn.MathFidelity.HiFi4, "hifi2": ttnn.MathFidelity.HiFi2, "lofi": ttnn.MathFidelity.LoFi}[
             os.environ.get("HY4_PF_IDX_FID", "hifi2")
         ]
@@ -210,7 +207,19 @@ class Hy4AttentionPF(Hy4AttentionPool):
         st = ttnn.to_layout(stats, ttnn.TILE_LAYOUT)
         sg = self._ag(st, 0)  # [8,1,n,128] TILE (source-major)
         ttnn.deallocate(st)
-        if getattr(self, "pf_merge", None) is not None and n == self.pf_merge.n and sg.dtype == ttnn.bfloat16:
+        if (
+            self.pf_merge is None
+            and hy4_pf_merge_mod.enabled()
+            and os.environ.get("HY4_PF_SAFE_MERGE", "1") == "1"
+            and n == 512
+        ):
+            self.pf_merge = hy4_pf_merge_mod.MergeScale(self.md, self._pf_sink_row, self.scale)
+        if (
+            self.pf_merge is not None
+            and hy4_pf_merge_mod.enabled()
+            and n == self.pf_merge.n
+            and sg.dtype == ttnn.bfloat16
+        ):
             own16 = self.pf_merge(sg)
             ttnn.deallocate(sg)
             s_t = ttnn.permute(own16, (0, 3, 2, 1))  # [1,64,n,1] TILE

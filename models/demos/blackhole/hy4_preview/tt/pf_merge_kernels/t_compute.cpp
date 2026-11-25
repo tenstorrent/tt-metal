@@ -7,6 +7,8 @@
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/tilize.h"
 #include "api/compute/bcast.h"
+#include "api/compute/sfpu_binary_bcast.h"
+#include "api/compute/tile_move_copy.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/dataflow/circular_buffer.h"
@@ -29,10 +31,16 @@ void kernel_main() {
         cin.pop_front(16);
         tl.wait_front(16);
         cs.wait_front(1);
-        mul_bcast_cols_init(cb_tl, cb_s);
         for (uint32_t j = 0; j < 16; ++j) {
             tile_regs_acquire();
-            mul_tiles_bcast_cols(cb_tl, cb_s, j, 0, 0);
+            reconfig_data_format_srca(cb_tl);
+            copy_tile_to_dst_init_short(cb_tl);
+            copy_tile(cb_tl, j, 0);
+            reconfig_data_format_srca(cb_s);
+            copy_tile_to_dst_init_short(cb_s);
+            copy_tile(cb_s, 0, 1);
+            sfpu_bcast_col_init();
+            sfpu_mul_bcast_col(0, 1);  // exact fp32 SFPU multiply (column 0 of the scale tile broadcast over the columns), rounded once to bf16 at the pack: bit-equal to ttnn.multiply
             tile_regs_commit();
             tile_regs_wait();
             co.reserve_back(1);

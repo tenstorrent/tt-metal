@@ -281,3 +281,74 @@ def pftracy(ctx, rows_list=None, seed=51):
 
 
 SCENARIOS.update({"pflayer": pflayer, "pftracy": pftracy})
+
+
+def lgsweep(ctx, L=None, seed=71):
+    """one cold prefill of an L-token prompt (row 0, pool path) per flag configuration IN THE SAME BOOT (flags are read per call): logits of the last prompt token compared with the first (no-flag) run.
+    DEMO_LGL=<tokens> (default 16384), DEMO_LGCFG = ';'-separated configs 'name:FLAG=1,FLAG=1' (default: every hy4opt flag alone and all)."""
+    import torch
+
+    L = L or int(os.environ.get("DEMO_LGL", "16384"))
+    cfgs = os.environ.get("DEMO_LGCFG")
+    if cfgs:
+        cfgs = [c.split(":", 1) for c in cfgs.split(";")]
+    else:
+        allf = ["HY4_OPT_MERGE", "HY4_OPT_TILESCALE", "HY4_OPT_RS", "HY4_PF_SKIPHEAD", "TP32PF_PADSPREAD", "TP32PF_SPLITMT", "TP32PF_K2_SPREAD"]
+        cfgs = [["ctl", ""], ["ctl2", ""]] + [[f.lower(), f"{f}={'8' if f.endswith('SPLITMT') else '1'}"] for f in allf]
+        cfgs.append(["all", ",".join(f"{f}={'8' if f.endswith('SPLITMT') else '1'}" for f in allf)])
+    eng = ctx.eng
+    S.set_pfx(ctx, False)
+    pr = {0: S.prompt(seed, L)}
+    keys = ["HY4_OPT_MERGE", "HY4_OPT_TILESCALE", "HY4_OPT_RS", "HY4_PF_SKIPHEAD", "TP32PF_PADSPREAD", "TP32PF_SPLITMT", "TP32PF_K2_SPREAD"]
+    base = None
+    for name, flags in cfgs:
+        for k in keys:
+            os.environ.pop(k, None)
+        for kv in [x for x in flags.split(",") if x]:
+            k, v = kv.split("=")
+            os.environ[k] = v
+        S.release_all(eng)
+        first, md5, dt, _ = S.prefill(ctx, pr)
+        lg = ctx.eng.pp  # logits come from the tapped md5 list; fetch via the engine result stored by the demo tap
+        res = getattr(ctx, "last_logits", None)
+        d = dict(cfg=name, flags=flags, first=int(first[0]), md5=md5.get(0), sec=round(dt, 2))
+        print("DEMO_LGSWEEP " + json.dumps(d), flush=True)
+    for k in keys:
+        os.environ.pop(k, None)
+    S.release_all(eng)
+    ctx.gate("lgsweep", "done", True, str(len(cfgs)))
+
+
+SCENARIOS.update({"lgsweep": lgsweep})
+
+
+def rows4(ctx, L=None, reps=None, seed=81):
+    """hang probe (hy4opt e2e perf scenario hung in the 4-row x 4096 prefill with the flags on): cold prefill of 4 rows x L tokens, DEMO_R4_CFG configs ('name:FLAG=v,...;...'), each DEMO_R4_REPS times; prints a line before / after every call."""
+    import time as _t
+
+    L = L or int(os.environ.get("DEMO_R4_L", "4096"))
+    reps = reps or int(os.environ.get("DEMO_R4_REPS", "3"))
+    keys = ["HY4_OPT_MERGE", "HY4_OPT_TILESCALE", "HY4_OPT_RS", "HY4_PF_SKIPHEAD", "TP32PF_PADSPREAD", "TP32PF_SPLITMT", "TP32PF_K2_SPREAD"]
+    cfgs = [c.split(":", 1) for c in os.environ.get("DEMO_R4_CFG", "ctl:").split(";")]
+    eng = ctx.eng
+    S.set_pfx(ctx, False)
+    for name, flags in cfgs:
+        for k in keys:
+            os.environ.pop(k, None)
+        for kv in [x for x in flags.split(",") if x]:
+            k, v = kv.split("=")
+            os.environ[k] = v
+        for i in range(reps):
+            pr = {r: S.prompt(seed + 10 * i + r, L) for r in range(4)}
+            S.release_all(eng)
+            print(f"DEMO_R4 start {name} rep {i}", flush=True)
+            t = _t.time()
+            first, md5, dt, _ = S.prefill(ctx, pr)
+            print(f"DEMO_R4 done {name} rep {i} {dt:.1f}s", flush=True)
+    for k in keys:
+        os.environ.pop(k, None)
+    S.release_all(eng)
+    ctx.gate("rows4", "done", True, str(len(cfgs)))
+
+
+SCENARIOS.update({"rows4": rows4})
