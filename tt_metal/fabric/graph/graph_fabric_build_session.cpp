@@ -5,6 +5,7 @@
 #include "graph_fabric_build_session.hpp"
 
 #include <algorithm>
+#include <map>
 #include <set>
 #include <tuple>
 
@@ -80,6 +81,45 @@ void check_link_peers(const PhysicalGraph& graph, const ControlPlane& control_pl
             live->first,
             live->second);
     }
+}
+
+// Each inter-domain port's plane ownership, and for an aux router taking a split, the router splitting onto it: the host
+// enables a split only once the aux router connects to a peer whose end owns a plane (inter_domain.cpp).
+void record_planes_and_splits(FabricContext& fabric_context, const LogicalGraph& g) {
+    std::set<std::pair<FabricNodeId, uint32_t>> domain_planes;
+    std::set<FabricNodeId> with_domain_routers;
+    for (const auto& r : g.routers) {
+        if (r.port.capability != EdgeCapability::INTERDOMAIN) {
+            domain_planes.emplace(r.port.node, r.port.plane);
+            with_domain_routers.insert(r.port.node);
+        }
+    }
+    // (node, direction, aux plane) -> the owner's plane
+    std::map<std::tuple<FabricNodeId, RoutingDirection, uint32_t>, uint32_t> split_owner;
+    for (const auto& e : g.edges) {
+        const auto& from = g.channels[e.from];
+        const auto& up = g.routers[from.router].port;
+        if (e.transport != Transport::Noc || from.kind != ChannelKind::Sender ||
+            up.capability != EdgeCapability::INTERDOMAIN || up.relay_plane) {
+            continue;
+        }
+        const auto& down = g.routers[g.channels[e.to].router].port;
+        split_owner[{down.node, *down.direction, down.plane}] = up.plane;
+    }
+    auto& builder_context = fabric_context.get_builder_context();
+    auto ports = builder_context.get_inter_domain_ports();
+    std::map<std::tuple<FabricNodeId, RoutingDirection, uint32_t>, chan_id_t> chan_of;
+    for (const auto& p : ports) {
+        chan_of[{p.node, p.direction, p.plane}] = p.eth_chan;
+    }
+    for (auto& p : ports) {
+        // a chip without domain routers is its whole domain: every landing there delivers
+        p.owns_plane = domain_planes.contains({p.node, p.plane}) || !with_domain_routers.contains(p.node);
+        if (const auto it = split_owner.find({p.node, p.direction, p.plane}); it != split_owner.end()) {
+            p.split_owner_chan = chan_of.at({p.node, p.direction, it->second});
+        }
+    }
+    builder_context.set_inter_domain_ports(std::move(ports));
 }
 
 // The fabric's inter-domain perimeter ports (unused links leaving the domain), with the planes
@@ -236,6 +276,9 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
     const auto rules = stock_wiring_rules(ports, options);
     auto logical = lower_to_logical(ports, *rules);
     validate(logical, *rules, ValidationLimits{});
+    if (inter_domain) {
+        record_planes_and_splits(fabric_context, logical);
+    }
 
     // channel graph: each router's slots, and which senders enter a protected ring
     auto channels = lower_to_channels(std::move(logical), topology);

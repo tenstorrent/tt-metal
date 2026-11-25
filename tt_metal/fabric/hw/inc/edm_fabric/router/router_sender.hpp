@@ -661,7 +661,8 @@ enum class Split : uint32_t { NO, RELAYED, WAITS };
 template <typename Target = relay::Target, typename Header = PACKET_HEADER_TYPE>
 __attribute__((noinline)) Split split_relay(uint32_t slot) {
     auto* header = reinterpret_cast<volatile tt_l1_ptr Header*>(slot);
-    if ((header->dst_start_chip_id & 1u) == 0) {
+    // off until the host enables it: the aux router is connected and its peer's end forwards (owns a plane)
+    if ((header->dst_start_chip_id & 1u) == 0 || inter_domain_control()->split_enabled == 0) {
         return Split::NO;
     }
     Target& target = *reinterpret_cast<Target*>(split_target);

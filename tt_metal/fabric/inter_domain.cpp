@@ -64,6 +64,23 @@ void write_word(const InterDomainPort& port, size_t offset, uint32_t value) {
     write_and_flush(fabric_context(port).get_cluster(), &value, sizeof(value), router_core(port), ctrl_addr(port) + offset);
 }
 
+// The router owning a plane that splits onto aux router `port` (scenario 3): its splits on or off.
+void set_split(const InterDomainPort& port, bool enabled) {
+    if (!port.split_owner_chan) {
+        return;
+    }
+    InterDomainPort owner = port;
+    owner.eth_chan = *port.split_owner_chan;
+    write_word(owner, offsetof(InterDomainRouterControl, split_enabled), enabled ? 1u : 0u);
+    log_info(
+        tt::LogFabric,
+        "inter-domain: {} eth channel {} {} onto aux eth channel {}",
+        port.node,
+        owner.eth_chan,
+        enabled ? "splits" : "stops splitting",
+        port.eth_chan);
+}
+
 void send_command(const InterDomainPort& port, InterDomainCommand command) {
     write_word(port, offsetof(InterDomainRouterControl, command), static_cast<uint32_t>(command));
 }
@@ -130,7 +147,8 @@ InterDomainMetadata get_inter_domain_metadata(const InterDomainPort& port, uint3
         .vc2_receiver_channel_addr = vc2_rx.base_address,
         .vc2_receiver_channel_slots = vc2_rx.num_slots,
         .max_packet_size_bytes = static_cast<uint32_t>(router_config(port).channel_buffer_size_bytes),
-        .layout_fingerprint = layout_fingerprint(port)};
+        .layout_fingerprint = layout_fingerprint(port),
+        .owns_plane = port.owns_plane ? 1u : 0u};
 }
 
 InterDomainState get_inter_domain_state(const InterDomainPort& port) { return read_control(port).state; }
@@ -193,6 +211,19 @@ void connect_inter_domain(
         port.eth_chan,
         domain_id,
         peer.domain_id);
+    // an aux router's splits land where the peer's end forwards them on, or nowhere: only toward an end owning a plane
+    if (port.split_owner_chan) {
+        if (peer.owns_plane != 0) {
+            set_split(port, true);
+        } else {
+            log_info(
+                tt::LogFabric,
+                "inter-domain: {} eth channel {}: domain {}'s end has no plane, no split onto it",
+                port.node,
+                port.eth_chan,
+                peer.domain_id);
+        }
+    }
 }
 
 void disconnect_inter_domain(const InterDomainPort& port, bool force, std::chrono::milliseconds timeout) {
@@ -204,6 +235,8 @@ void disconnect_inter_domain(const InterDomainPort& port, bool force, std::chron
     auto drained = [](const InterDomainRouterControl& c) {
         return c.command == InterDomainCommand::NONE && c.state == InterDomainState::DRAIN;
     };
+    // nothing more splits onto it: what already did drains with the rest of its traffic
+    set_split(port, false);
     send_command(port, force ? InterDomainCommand::FORCE_DISCONNECT : InterDomainCommand::DISCONNECT);
     if (!wait_for(port, Clock::now() + timeout, drained)) {
         log_warning(
