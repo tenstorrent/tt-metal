@@ -22,6 +22,7 @@
 #if MOE_W2_GGUF
 #include "experimental/gguf_page.h"
 #include "ttnn/operations/matmul/device/kernels/gguf/gguf_record_reader.hpp"
+#include "gguf_lookup_split.h"
 #endif
 
 namespace {
@@ -868,9 +869,15 @@ FORCE_INLINE void stream_weights(
 // tiles), each tile's K groups in order, from the slice of that (layer, expert) in this ring position's bank
 // (moe_expert_rows_plan.hpp GgufRecordLayout), into the page CB as the decoder's pages, by the GGUF matmul's reader
 // loops (gguf_record_reader.hpp): one-page records directly, MXFP4's as two pages, larger ones staged in the stage CB.
-// The reader does every codebook lookup. With a bias, the pass's bias tiles (one bf16 tile per N tile, after the
-// slice's records) first, into the bias CB, one group slot per group.
+// Codebook formats: the reader looks up its parts of each page (gguf_lookup_split.h). With a bias, the pass's bias
+// tiles (one bf16 tile per N tile, after the slice's records) first, into the bias CB, one group slot per group.
 alignas(4) std::uint16_t gguf_table_copy[1024 / 2];  // local_level_table
+
+// The reader's lookups of a record's pages: one copy per format, shared by the W2 and W0/W1 streams (kernel size).
+template <experimental::gguf::Format FMT, uint32_t pages, uint32_t page, uint32_t parts, uint32_t reader_parts>
+__attribute__((noinline)) void lookup_record(const uint32_t first, const std::uint16_t* table) {
+    gguf_reader::lookup_pages<FMT, pages>(first, page, table, 0, parts, reader_parts);
+}
 
 template <
     uint32_t fmt,
@@ -895,6 +902,7 @@ struct GgufStream {
     static constexpr bool staged = P > 1 && FMT != experimental::gguf::Format::MXFP4;
     static constexpr uint32_t slots = 3;  // expert_rows_host::kGgufRecordSlots
     static constexpr bool lookups = experimental::gguf::is_codebook<FMT>() && !expanded;
+    static constexpr expert_rows::GgufLookupSplit split = expert_rows::gguf_lookup_split<fmt>();
     static_assert(record_bytes == R::bytes, "a record is its scale rows then its codes parts");
 
     // The page CB's write pointer in its ring of `ring` pages: a pass of a one- or two-page format pushes any number of
@@ -1011,7 +1019,7 @@ struct GgufStream {
                 [&](const uint32_t first, auto&& spread_scales) {
                     spread_scales();
                     if constexpr (lookups) {
-                        gguf_reader::lookup_pages<FMT, P>(first, page, table, 0, 1, 1);
+                        lookup_record<FMT, P, page, split.parts, split.reader>(first, table);
                         asm volatile("fence" ::: "memory");
                     }
                 });

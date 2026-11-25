@@ -397,6 +397,8 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
         cb_gguf_sums,      // GGUF: a group's fp32 sums before its bias and activation (gate/up) or bias (down)
         cb_gguf_bias,      // GGUF W2 with a bias: its bf16 bias tiles, one group slot each
         cb_gguf_gu_bias,   // GGUF W0/W1 with a bias: their bf16 bias tiles, one group slot each
+        cb_gguf_sync,      // GGUF W2, codebook formats: the compute threads' lookup counts
+        cb_gguf_gu_sync,   // GGUF W0/W1, codebook formats: the compute threads' lookup counts
     };
     const CbSizes& cbs = plan.cbs;
     create_cb(desc, all_set, cb_x, cbs.x_chunks, tt::DataFormat::Float16_b, kTileBytesBf16);
@@ -425,7 +427,8 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
     auto add_gguf_cbs = [&](const GgufRecordLayout& gguf_layout,
                             uint32_t pages_cb,
                             uint32_t stage_cb,
-                            uint32_t bias_cb) {
+                            uint32_t bias_cb,
+                            uint32_t sync_cb) {
         const uint32_t l1_page_bytes = gguf_layout.l1_page_bytes;
         TT_FATAL(
             l1_page_bytes == 1024 || l1_page_bytes == 2048 || l1_page_bytes == 4096,
@@ -460,12 +463,15 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
                 tt::DataFormat::Float16_b,
                 kGgufBiasTileBytes);
         }
+        if (gguf_codebook(gguf_layout)) {
+            create_cb(desc, all_set, sync_cb, kGgufLookupSyncBytes, tt::DataFormat::UInt32, kGgufLookupSyncBytes);
+        }
     };
     if (gguf.has_value()) {
-        add_gguf_cbs(*gguf, cb_gguf_pages, cb_gguf_stage, cb_gguf_bias);
+        add_gguf_cbs(*gguf, cb_gguf_pages, cb_gguf_stage, cb_gguf_bias, cb_gguf_sync);
     }
     if (gguf_w0_w1.has_value()) {
-        add_gguf_cbs(*gguf_w0_w1, cb_gguf_gu_pages, cb_gguf_gu_stage, cb_gguf_gu_bias);
+        add_gguf_cbs(*gguf_w0_w1, cb_gguf_gu_pages, cb_gguf_gu_stage, cb_gguf_gu_bias, cb_gguf_gu_sync);
     }
     if (gguf_w0_w1.has_value() || (gguf.has_value() && shape.has_bias)) {
         // back into DEST exactly for the bias and the activation
@@ -634,6 +640,8 @@ tt::tt_metal::ProgramDescriptor build_expert_rows_program_descriptor(
         {"gguf_sums_tiles", kGgufSumsBytes / tt::tile_size(tt::DataFormat::Float32)},
         {"cb_gguf_bias", cb_gguf_bias},
         {"cb_gguf_gu_bias", cb_gguf_gu_bias},
+        {"cb_gguf_sync", cb_gguf_sync},
+        {"cb_gguf_gu_sync", cb_gguf_gu_sync},
     };
     // GGUF W2 (and W0/W1): the decodes' formats and the code that reads and decodes the records
     tt::tt_metal::KernelDescriptor::Defines gguf_defines;

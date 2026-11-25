@@ -20,6 +20,7 @@
 #include "expert_rows_common.h"
 #if MOE_W2_GGUF
 #include "ttnn/operations/matmul/device/kernels/gguf/gguf_decode_pipeline.hpp"
+#include "gguf_lookup_split.h"
 #endif
 #if MOE_W0_W1_GGUF
 #include "api/debug/assert.h"
@@ -454,11 +455,27 @@ FORCE_INLINE void sums_to_dest(uint32_t cb_bias_id, uint32_t width) {
 constexpr uint32_t srca_after(uint32_t cb_bias_id) { return has_bias ? cb_bias_id : cb_sums_id; }
 }  // namespace gguf_sums
 
+#if MOE_W2_GGUF
+// Codebook formats: the compute threads' share of each page's lookups beside the reader's (gguf_lookup_split.h), synced
+// through cb_sync. A pass adds its pages to its lookups before it starts (CodebookLookups::extend): the gate/up and
+// down pages arrive in two interleaved streams, so no thread may look ahead past its pass.
+template <uint32_t fmt, uint32_t cb_pages_id, uint32_t cb_sync_id>
+using MoeLookups = gguf_pipeline::CodebookLookups<
+    fmt,
+    gguf_pipeline::LookupSplit{
+        .parts = expert_rows::gguf_lookup_split<fmt>().parts,
+        .reader = expert_rows::gguf_lookup_split<fmt>().reader,
+        .math = expert_rows::gguf_lookup_split<fmt>().math,
+        .unpack = expert_rows::gguf_lookup_split<fmt>().unpack},
+    cb_pages_id,
+    cb_sync_id>;
+#endif
+
 // Down projection of a job of one row tile with W2 as GGUF records (MOE_W2_GGUF_FMT): each output tile in turn over
 // every intermediate column in order, its weight tiles decoded by the pack thread beside the math thread's matmul from
 // the decoder's pages in cb_gguf_pages (rows_reader.cpp), as the GGUF matmul does (gguf_decode_pipeline.hpp). DEST,
-// full sync, FP32: tile 0 the output tile's sum, the decode's two sets above it. The reader does every codebook lookup.
-// With a bias, each output group's sums go through cb_gguf_sums for the bias (gguf_sums).
+// full sync, FP32: tile 0 the output tile's sum, the decode's two sets above it. With a bias, each output group's sums
+// go through cb_gguf_sums for the bias (gguf_sums).
 namespace gguf_w2 {
 constexpr uint32_t fmt = MOE_W2_GGUF_FMT;
 constexpr auto L = ckernel::gguf::page_layout<static_cast<ckernel::gguf::Format>(fmt)>();
@@ -466,13 +483,14 @@ constexpr uint32_t cb_pages_id = get_named_compile_time_arg_val("cb_gguf_pages")
 constexpr uint32_t cb_bias_id = get_named_compile_time_arg_val("cb_gguf_bias");
 static_assert(intermediate_tiles % L.group_tiles == 0, "the intermediate size is whole K groups");
 static_assert(!weight_stationary, "W2 as GGUF records takes jobs of one row tile");
-using Lookups = gguf_pipeline::CodebookLookups<fmt, gguf_pipeline::LookupSplit{}, cb_pages_id>;
+using Lookups = MoeLookups<fmt, cb_pages_id, get_named_compile_time_arg_val("cb_gguf_sync")>;
 
 FORCE_INLINE void down_one_row_tile(
     const CoreGroups& groups, uint32_t output_tiles, PackTarget& pack_target, Lookups& lookups) {
     CircularBuffer cb_intermediate(cb_intermediate_id);
     CircularBuffer cb_rows(cb_rows_id);
     pack_target.select(false);
+    lookups.extend(output_tiles * intermediate_tiles / L.page_tiles);
     cb_intermediate.wait_front(row_tiles * intermediate_tiles);
     // The SFPU (registers, constants, load macros) is one for all threads. An empty DEST section, released once the
     // pack thread's SFPU is done with the activation of the job before (kernel_main's step order), before the decoder's
@@ -552,13 +570,14 @@ constexpr uint32_t cb_sums_id = gguf_sums::cb_sums_id;
 constexpr uint32_t cb_bias_id = get_named_compile_time_arg_val("cb_gguf_gu_bias");
 static_assert(hidden_tiles % L.group_tiles == 0, "the hidden size is whole K groups");
 static_assert(single_chunks == 1, "W0/W1 as GGUF records takes x in one chunk");
-using Lookups = gguf_pipeline::CodebookLookups<fmt, gguf_pipeline::LookupSplit{}, cb_pages_id>;
+using Lookups = MoeLookups<fmt, cb_pages_id, get_named_compile_time_arg_val("cb_gguf_gu_sync")>;
 
 FORCE_INLINE void gate_up_one_row_tile(const CoreGroups& groups, PackTarget& pack_target, Lookups& lookups) {
     CircularBuffer cb_x(cb_x_id);
     CircularBuffer cb_activated(cb_activated_id);
     CircularBuffer cb_sums(cb_sums_id);
     pack_target.select(false);
+    lookups.extend(groups.columns().tiles() * hidden_tiles / L.page_tiles);
     cb_x.wait_front(chunk_tiles * row_tiles);
     cb_activated.reserve_back(row_tiles * activated_tiles);
     reconfig_full_operand_srca(cb_w_id, cb_pages_id);
@@ -666,6 +685,10 @@ void kernel_main() {
     MATH((ckernel::zeroacc()));
 #if MOE_W2_GGUF
     ckernel::gguf_decode_overlap_init();
+    gguf_lookups.start([]() { return 0u; });
+#endif
+#if MOE_W0_W1_GGUF
+    gguf_gu_lookups.start([]() { return 0u; });
 #endif
     WeightStream weights;
     PackTarget pack_target;

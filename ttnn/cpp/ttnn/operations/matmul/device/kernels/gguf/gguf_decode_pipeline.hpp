@@ -92,6 +92,38 @@ struct LookupSplit {
     bool expanded = false;
 };
 
+// A compute thread's level table of a codebook format, shared by every CodebookLookups of the format: in the thread's
+// local data memory when it has at most 1 KiB (local_level_table), else in L1.
+template <experimental::gguf::Format FMT>
+struct CodebookTable {
+    static constexpr bool kLocal = experimental::gguf::table_entries<FMT>() * 2 <= 1024;
+    static inline const std::uint16_t* local = nullptr;
+    static void load() {
+        if constexpr (kLocal) {
+            if (local == nullptr) {
+                alignas(4) static std::uint16_t copy[experimental::gguf::table_entries<FMT>()];
+                local = experimental::gguf::local_level_table<FMT>(copy);
+            }
+        }
+    }
+    static const std::uint16_t* get() {
+        if constexpr (kLocal) {
+            return local;
+        } else {
+            return experimental::gguf::level_table<FMT>();
+        }
+    }
+};
+
+// Index-word parts [B, E) of `parts` of the codebook page at L1 byte address `page`: one copy per format and split,
+// whichever CodebookLookups calls it.
+template <experimental::gguf::Format FMT, uint32_t B, uint32_t parts, uint32_t E>
+__attribute__((noinline)) void lookup_page_parts(const uint32_t page) {
+    const auto* indices = reinterpret_cast<const uint32_t*>(page + experimental::gguf::index_offset<FMT>());
+    experimental::gguf::lookup_grid<FMT>(
+        indices, CodebookTable<FMT>::get(), reinterpret_cast<volatile tt_l1_ptr uint32_t*>(page), B, parts, E);
+}
+
 // The compute threads' lookups of a LookupSplit. Math and pack run up to kLookAhead pages ahead of the decode and
 // publish their counts of pages done in cb_sync; the unpack thread waits for both counts, as cb_wait_front waits for
 // tiles, before it unpacks a page. Math and pack wait only for the reader's pages, so the waits form no cycle.
@@ -127,21 +159,8 @@ class CodebookLookups {
 
     // Index-word parts [B, E) of the page at L1 byte address `page`.
     template <uint32_t B, uint32_t E>
-    static __attribute__((noinline)) void lookup_parts(const uint32_t page) {
-        using namespace experimental::gguf;
-        const auto* indices = reinterpret_cast<const uint32_t*>(page + index_offset<FMT>());
-        lookup_grid<FMT>(indices, table(), reinterpret_cast<volatile tt_l1_ptr uint32_t*>(page), B, kParts, E);
-    }
-
-    // The level table: in the thread's local data memory when it has at most 1 KiB (local_level_table), else in L1.
-    static constexpr bool kLocalTable = experimental::gguf::table_entries<FMT>() * 2 <= 1024;
-    static inline const std::uint16_t* table_ = nullptr;
-    static const std::uint16_t* table() {
-        if constexpr (kLocalTable) {
-            return table_;
-        } else {
-            return experimental::gguf::level_table<FMT>();
-        }
+    static void lookup_parts(const uint32_t page) {
+        lookup_page_parts<FMT, B, kParts, E>(page);
     }
     volatile tt_l1_ptr uint32_t* sync_ = nullptr;
     uint32_t total_pages_ = 0;                            // pages of this core's K work
@@ -190,9 +209,8 @@ public:
     // Before the first page; total_pages() returns the count of pages of this core's work.
     template <class TotalPages>
     void start(TotalPages&& total_pages) {
-        if constexpr (kOn && kLocalTable) {
-            alignas(4) static std::uint16_t copy[experimental::gguf::table_entries<FMT>()];
-            table_ = experimental::gguf::local_level_table<FMT>(copy);
+        if constexpr (kOn) {
+            CodebookTable<FMT>::load();
         }
         if constexpr (kMath || kPack) {
             total_pages_ = total_pages();
@@ -224,6 +242,14 @@ public:
                     receive_geometry(ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId));
                 }
             }));
+        }
+    }
+
+    // Pages of further work after start: an op that interleaves page streams starts with none and adds each pass's
+    // pages before the pass, so that no thread looks ahead into a pass whose pages wait behind another stream.
+    void extend(const uint32_t pages) {
+        if constexpr (kMath || kPack) {
+            total_pages_ += pages;
         }
     }
 

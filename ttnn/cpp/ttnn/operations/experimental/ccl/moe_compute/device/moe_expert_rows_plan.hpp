@@ -254,6 +254,12 @@ struct GgufRecordLayout {
     uint32_t slice_bytes = 0;       // per (layer, expert) in a bank
 };
 
+// Codebook formats: the CB of the compute threads' lookup counts (gguf_pipeline::CodebookLookups' cb_sync words).
+constexpr uint32_t kGgufLookupSyncBytes = 64;
+
+// Whether the format's pages hold grid levels looked up from index words (codebook formats).
+bool gguf_codebook(const GgufRecordLayout& layout);
+
 // Whether the reader stages each record (several pages, not MXFP4's paired pages).
 inline bool gguf_staged(const GgufRecordLayout& layout) {
     return layout.pages_per_record > 1 && layout.dtype != tt::tt_metal::DataType::GGUF_MXFP4;

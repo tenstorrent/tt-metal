@@ -868,11 +868,16 @@ StepCosts step_costs(
         .down_only_cores = w0_w1_gguf_dtype.has_value()};
 }
 
+bool gguf_codebook(const GgufRecordLayout& layout) {
+    return tt::tt_metal::experimental::gguf_traits(layout.dtype).code_offset > 0;
+}
+
 uint32_t gguf_cb_bytes(const GgufRecordLayout& layout) {
     const uint32_t pages = layout.ring_pages * layout.page_bytes;
     const uint32_t stage = gguf_staged(layout) ? kGgufRecordSlots * layout.record_stride : 0;
     const uint32_t bias = layout.bias_slots * expert_rows::group_tiles * kGgufBiasTileBytes;
-    return align_to_part(pages) + align_to_part(stage) + align_to_part(bias);
+    const uint32_t sync = gguf_codebook(layout) ? kGgufLookupSyncBytes : 0;
+    return align_to_part(pages) + align_to_part(stage) + align_to_part(bias) + align_to_part(sync);
 }
 
 void create_cb(
