@@ -561,6 +561,12 @@ class Tp32PrefillExperts:
     def k2f(self, pt, act, out, tt):
         """all 6 column passes in one launch (HY4_TP32PF_K2=f)"""
         cs, cores = self.cs, self.cores
+        var = os.environ.get("TP32PF_K2F_VAR", "")  # hy4opt: experimental k2f<var>_*.cpp (k2fx = diagnostics / tuning), default "" = k2f
+        defs = [tuple((d.split("=") + ["1"])[:2]) for d in os.environ.get("TP32PF_K2DEFS", "").split(",") if d]
+        swap = os.environ.get("TP32PF_K2_SWAPNOC", "0") == "1"  # hy4opt: weight reader and combine writer swap RISC / NoC
+        if os.environ.get("TP32PF_K2_SPREAD", "0") == "1":  # hy4opt: owner cores spread over the whole grid (k2fx kernels, define SPREADOWN) instead of the first 64 cores
+            var = var or "x"
+            defs = defs + [("SPREADOWN", "1")]
         nown = tt // 32
         assert nown <= self.nc and nown <= 64
         CB_A, CB_W, CB_RM, CB_META, CB_SLOT, CB_SUM, CB_TIL, CB_WS = range(8)
@@ -576,19 +582,20 @@ class Tp32PrefillExperts:
         ]
         rt = self._core_rt(cores)
         rd = ttnn.KernelDescriptor(
-            kernel_source=f"{KDIR}/k2f_reader.cpp",
+            kernel_source=f"{KDIR}/k2f{var}_reader.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cs,
             compile_time_args=[CB_W, CB_A, CB_META, 6] + _acc(pt.plan) + _acc(act),
             runtime_args=rt,
             common_runtime_args=[self.w2.buffer_address(), pt.plan.buffer_address(), act.buffer_address()],
-            config=ttnn.ReaderConfigDescriptor(),
+            config=(ttnn.WriterConfigDescriptor() if swap else ttnn.ReaderConfigDescriptor()),
+            defines=defs,
         )
         common_w = [pt.plan.buffer_address(), pt.dest.buffer_address(), out.buffer_address()]
         for q in self.phys:
             common_w += [q.x, q.y]
         wr = ttnn.KernelDescriptor(
-            kernel_source=f"{KDIR}/k2f_writer.cpp",
+            kernel_source=f"{KDIR}/k2f{var}_writer.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cs,
             compile_time_args=[CB_RM, CB_WS, CB_SLOT, CB_TIL, nown, 6, 0, self.nc, 1]
@@ -597,10 +604,11 @@ class Tp32PrefillExperts:
             + _acc(out),
             runtime_args=rt,
             common_runtime_args=common_w,
-            config=ttnn.WriterConfigDescriptor(),
+            config=(ttnn.ReaderConfigDescriptor() if swap else ttnn.WriterConfigDescriptor()),
+            defines=defs,
         )
         cp = ttnn.KernelDescriptor(
-            kernel_source=f"{KDIR}/k2f_compute.cpp",
+            kernel_source=f"{KDIR}/k2f{var}_compute.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cs,
             compile_time_args=[CB_A, CB_W, CB_RM, CB_META, CB_SLOT, CB_SUM, CB_TIL, nown, 0, 0, 6],
@@ -609,6 +617,7 @@ class Tp32PrefillExperts:
             config=ttnn.ComputeConfigDescriptor(
                 math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=False, math_approx_mode=True
             ),
+            defines=defs,
         )
         prog = ttnn.ProgramDescriptor(
             kernels=[rd, wr, cp],
@@ -620,6 +629,7 @@ class Tp32PrefillExperts:
         )
         prog.custom_program_hash = _hash(
             0x7F25,
+            hash((var, tuple(defs), swap)) & 0xFFFFFFFF,
             self.nc,
             nown,
             self.w2.buffer_address(),
