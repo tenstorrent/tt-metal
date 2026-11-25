@@ -35,6 +35,7 @@ The recurrent state of a user is a contiguous run of tiles of the batch, so _put
 page copy (update_padded_kv_cache direct_offset) whose offset is a runtime argument: one program for every user, and no
 rewrite of the other users' rows.
 """
+
 import os
 from contextlib import contextmanager
 
@@ -46,7 +47,7 @@ from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.demos.blackhole.qwen36.tt.gdn import fused_chunk
 from models.demos.blackhole.qwen36.tt.gdn import tp as qwen36_gdn
 from models.demos.blackhole.qwen36.tt.gdn.tp import TPGatedDeltaNet
-from models.demos.qwen38_flash_next.tt.decode_matmul import decode_configs
+from models.demos.qwen38_flash_next.tt.matmul_configs import call_program_config
 from models.demos.qwen38_flash_next.tt.row_split import ROW_ALIGN, zero_
 from models.demos.qwen38_flash_next.tt.run_config import GDN_STATE_BF16_ENV, gdn_state_bf16
 from models.demos.qwen38_flash_next.tt.slots import per_chip
@@ -85,10 +86,14 @@ def _fp32_g_gate():
 
 
 class Qwen38GatedDeltaNet(TPGatedDeltaNet):
-    def __init__(self, mesh, args, tw, tt_ccl, decode_fused=True):
+    def __init__(self, mesh, args, tw, tt_ccl, decode_fused=True, decode_matmul_configs=False):
+        """decode_matmul_configs: the decode projections (separate [qkv | z], out) on their DECODE_CONFIGS configs
+        (tt/matmul_configs.py; the decoder layer passes decoder_layer.projection_decode_configs)."""
         super().__init__(mesh, args, tw, tt_ccl)
         # Decode recurrence through the fused ttnn.transformer.gdn_decode op instead of the ttnn op chain.
         self.decode_fused = decode_fused
+        self.decode_matmul_configs = decode_matmul_configs
+        self.grid = mesh.compute_with_storage_grid_size()
         # TEN-53: experimental wider depthwise prefill convolution.
         # Disabled by default pending Galaxy validation.
         self.enable_wider_prefill_conv = os.environ.get("QWEN38_GDN_WIDE_PREFILL_CONV", "0") == "1"
@@ -256,23 +261,27 @@ class Qwen38GatedDeltaNet(TPGatedDeltaNet):
         return result
 
     def _col_proj(self, x, weight, decode_progcfg, out_memory_config=ttnn.DRAM_MEMORY_CONFIG):
-        """qwen36's column-parallel projection; in a decode step with QWEN38_DECODE_MATMUL_1D, the separate [qkv | z]
-        weight (tw["qkvz"] without the folded a / b, the only one of _project_qkvzab's projections swept) runs its 1D
-        config (tt/decode_matmul.py) on the interleaved weight."""
-        configs = decode_configs(self.args, x)
+        """qwen36's column-parallel projection; with decode_matmul_configs, a decode step of the separate [qkv | z]
+        weight (tw["qkvz"] without the folded a / b, the only one of _project_qkvzab's projections with a config) runs
+        its config (tt/matmul_configs.py "gdn_qkvz") on the interleaved weight. Selected by projection, not by shape."""
         separate_qkvz_weight = weight is self.tw["qkvz"] and not self._fuse_ab
-        if configs is not None and separate_qkvz_weight:
-            return tpc.matmul_1d_decode(x, weight, configs.gdn_qkvz, self.cfg, out_memory_config=out_memory_config)
+        config = (
+            call_program_config(self.decode_matmul_configs, "gdn_qkvz", x, weight, self.grid)
+            if separate_qkvz_weight
+            else None
+        )
+        if config is not None:
+            return tpc.matmul_1d_decode(x, weight, config, self.cfg, out_memory_config=out_memory_config)
         return super()._col_proj(x, weight, decode_progcfg, out_memory_config=out_memory_config)
 
     def _row_proj(self, x, weight):
-        """The out projection: in a decode step with QWEN38_DECODE_MATMUL_1D its 1D config, output in DRAM for the
-        all-reduce (as qwen36's proj_1d_decode branch); else qwen36's (the TTNN default decode config on the 2D
-        mesh)."""
-        configs = decode_configs(self.args, x)
-        if configs is None:
+        """The out projection: with decode_matmul_configs, a decode step runs its config (tt/matmul_configs.py
+        "gdn_out"), output in DRAM for the all-reduce (as qwen36's proj_1d_decode branch); else qwen36's (the default
+        program on the 2D mesh)."""
+        config = call_program_config(self.decode_matmul_configs, "gdn_out", x, weight, self.grid)
+        if config is None:
             return super()._row_proj(x, weight)
-        return tpc.matmul_1d_decode(x, weight, configs.gdn_out, self.cfg, out_memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        return tpc.matmul_1d_decode(x, weight, config, self.cfg, out_memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
     def forward_prefill(self, *args, **kwargs):
         with _fp32_g_gate():

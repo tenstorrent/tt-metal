@@ -38,6 +38,7 @@ from pathlib import Path
 import torch
 
 from models.demos.qwen38_flash_next.perf import env_info, golden, instrument, stats
+from models.demos.qwen38_flash_next.tt.matmul_configs import selected_decode_configs
 from models.demos.qwen38_flash_next.tt.model import PREFILL_CHUNK
 
 # KV cache length of the default matrix: room for the 4096-token input (above the 2048-token QSA budget) and 128
@@ -530,6 +531,8 @@ def run_profile(a, mesh, generator, tokenizer, out, rows):
             "batch": a.profile_batch,
             "trace": a.trace[0],
             "active_config": generator.active_config(),
+            # The program each one-tile-row decode matmul call got (tt/matmul_configs.py), by call shape.
+            "decode_matmul_selected": selected_decode_configs(),
             "n_layers": model.n_layers,
             "full_layers": model.args.hf_config.get_text_config().num_hidden_layers,
             "note": note,
@@ -695,6 +698,8 @@ def main(argv=None):
             run_profile(a, mesh, generator, tokenizer, out, rows)
         else:
             run_matrix(a, mesh, generator, tokenizer, out, rows, model.n_layers)
+        # The program each one-tile-row decode matmul call of the run got (tt/matmul_configs.py), by call shape.
+        out.results["decode_matmul_selected"] = selected_decode_configs()
         out.results["finished"] = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
         out.flush()
     finally:

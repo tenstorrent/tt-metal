@@ -39,6 +39,7 @@ import torch
 import ttnn
 from models.demos.blackhole.qwen36.tt.attention.rope_tp import apply_partial_rope_prefill
 from models.demos.qwen38_flash_next.sim import PACKER_L1_ACC
+from models.demos.qwen38_flash_next.tt.matmul_configs import call_program_config
 from models.demos.qwen38_flash_next.tt.rope import RopeTables
 
 # The block scores decide the selection: keep them as exact as the matmul allows.
@@ -67,6 +68,8 @@ class IndexerConfig:
     compress_ratio: int  # tokens per key block (4)
     rope: RopeTables  # the attention's tables (plain or YaRN), rotating the leading rope.dim (64) dims of each head
     eps: float
+    # The q/k projection on its tuned decode config (QWEN38_DECODE_MATMUL_CONFIGS, tt/matmul_configs.py "qsa_qk").
+    decode_matmul_configs: bool = False
     # Prefill tail rows on device, (t0, t1, ratio, width) -> uint32 [1, 1, t1 - t0, width]. They depend on the positions
     # only, so the layers of a model share them (from_args takes one store per ModelArgs): every attention layer
     # prefills the same chunk, and one upload serves all of them.
@@ -102,6 +105,7 @@ class IndexerConfig:
             compress_ratio=text.indexer_compress_ratio,
             rope=args.rope_tables,
             eps=text.rms_norm_eps,
+            decode_matmul_configs=getattr(args, "decode_matmul_configs", False),
             tails=args.qsa_tail_rows,
         )
 
@@ -161,6 +165,7 @@ class Qwen38QSAIndexer:
         cache_dir: device-weight cache directory, None to always convert from sd."""
         self.mesh = mesh
         self.cfg = cfg
+        self.grid = mesh.compute_with_storage_grid_size()
         cache_dir = None if cache_dir is None else Path(cache_dir)
 
         def put(t, name):
@@ -249,7 +254,11 @@ class Qwen38QSAIndexer:
         """x [1, 1, T, H] -> queries [1, n_heads, T, head_dim], token keys [1, 1, T, head_dim] (both un-normed)."""
         c = self.cfg
         T = x.shape[-2]
-        qk = ttnn.linear(x, self.w_qk, compute_kernel_config=COMPUTE_HIFI4)  # [1, 1, T, (n_heads + 1) * head_dim]
+        # None outside decode (more than one tile row)
+        program_config = call_program_config(c.decode_matmul_configs, "qsa_qk", x, self.w_qk, self.grid)
+        qk = ttnn.linear(
+            x, self.w_qk, program_config=program_config, compute_kernel_config=COMPUTE_HIFI4
+        )  # [1, 1, T, (n_heads + 1) * head_dim]
         # Columns [h * head_dim, (h + 1) * head_dim): query heads 0..n_heads-1, then the single key head.
         heads = [
             ttnn.slice(qk, (0, 0, 0, h * c.head_dim), (1, 1, T, (h + 1) * c.head_dim)) for h in range(c.n_heads + 1)

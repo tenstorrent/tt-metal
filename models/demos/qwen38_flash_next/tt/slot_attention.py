@@ -28,7 +28,7 @@ from models.demos.blackhole.qwen36.tt.attention.rope_tp import apply_partial_rop
 from models.demos.blackhole.qwen36.tt.attention.tp import TPAttention
 from models.demos.blackhole.qwen36.utils.substate import substate
 from models.demos.qwen38_flash_next.tt.attention import AttentionOpsMixin, AttentionOpts
-from models.demos.qwen38_flash_next.tt.decode_matmul import decode_configs
+from models.demos.qwen38_flash_next.tt.matmul_configs import call_program_config
 from models.demos.qwen38_flash_next.tt.qsa_indexer import (
     COMPUTE_HIFI4,
     SENTINEL,
@@ -713,11 +713,22 @@ SLOT_ATTENTION_OPTS = AttentionOpts(full_head_rope=False)
 
 class Qwen38SlotAttention(AttentionOpsMixin, TPAttention):
     def __init__(
-        self, mesh, args, sd, tt_ccl, cache_dir=None, indexer_cfg=None, kv_dtype=ttnn.fp8_e4m3, opts=SLOT_ATTENTION_OPTS
+        self,
+        mesh,
+        args,
+        sd,
+        tt_ccl,
+        cache_dir=None,
+        indexer_cfg=None,
+        kv_dtype=ttnn.fp8_e4m3,
+        opts=SLOT_ATTENTION_OPTS,
+        decode_matmul_configs=False,
     ):
         """sd: one layer's self_attn weights (HF names relative to `self_attn.`). cache_dir: weight cache directory
         (the indexer's in its indexer/ subdirectory). kv_dtype: the KV cache rows (fp8_e4m3 or bfloat16).
-        opts: AttentionOpts items 1 and 2 (full_head_rope must stay off here)."""
+        opts: AttentionOpts items 1 and 2 (full_head_rope must stay off here). decode_matmul_configs: the k / v and
+        output projections on their DECODE_CONFIGS configs (tt/matmul_configs.py; the decoder layer passes
+        decoder_layer.projection_decode_configs)."""
         assert not opts.full_head_rope, "the one-user-per-chip attention keeps the partial RoPE"
         full = _FullHeads(args)
         super().__init__(mesh, full, load_attention_weights_full(mesh, sd, args, cache_dir), tt_ccl)
@@ -733,6 +744,8 @@ class Qwen38SlotAttention(AttentionOpsMixin, TPAttention):
         # per-chip write (update_padded_kv_cache with a device-side position) the host cannot bound-check.
         assert args.max_seq_len % 128 == 0, f"max_seq_len {args.max_seq_len} must be a multiple of 128"
         self.model_args = args
+        self.decode_matmul_configs = decode_matmul_configs
+        self.grid = mesh.compute_with_storage_grid_size()
         self.group = self.NH // self.NKV
         self.kv_dtype = kv_dtype
         indexer_sd = sd.sub("indexer.") if hasattr(sd, "sub") else substate(sd, "indexer")
@@ -747,30 +760,34 @@ class Qwen38SlotAttention(AttentionOpsMixin, TPAttention):
         self.init_norm_weights(mesh, sd["q_norm.weight"], sd["k_norm.weight"])
 
     def _decode_1d(self, x, weight, config):
-        """A decode projection with its full-head 1D config (QWEN38_DECODE_MATMUL_1D, tt/decode_matmul.py), output in
-        DRAM as qwen36's decode branches."""
+        """A decode projection with its full-head config (tt/matmul_configs.py), output in DRAM as qwen36's decode
+        branches."""
         return tpc.matmul_1d_decode(x, weight, config, self.compute_cfg, out_memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
     def _qkv(self, x):
-        """q+gate / k / v. A decode step with QWEN38_DECODE_MATMUL_1D runs k and v with their 1D configs; q+gate (and
-        the fused [q | k | v | gate] weight) keep the TTNN default, which the 1D config does not beat."""
-        configs = decode_configs(self.model_args, x)
-        if configs is None or self._fused_qkv:
+        """q+gate / k / v. With decode_matmul_configs a decode step runs k and v on their config (tt/matmul_configs.py
+        "slot_kv"); q+gate (and the fused [q | k | v | gate] weight) keep the default program, which the 1D config
+        does not beat."""
+        if self._fused_qkv:
             return super()._qkv(x)
         tw = self.tw
+        k_config = call_program_config(self.decode_matmul_configs, "slot_kv", x, tw["wk"], self.grid)
+        v_config = call_program_config(self.decode_matmul_configs, "slot_kv", x, tw["wv"], self.grid)
+        if k_config is None or v_config is None:
+            return super()._qkv(x)
         return (
             self._col_proj(x, tw["wqkv"], None),
-            self._decode_1d(x, tw["wk"], configs.slot_k),
-            self._decode_1d(x, tw["wv"], configs.slot_v),
+            self._decode_1d(x, tw["wk"], k_config),
+            self._decode_1d(x, tw["wv"], v_config),
         )
 
     def _wo_proj(self, x, weight):
-        """The output projection: in a decode step with QWEN38_DECODE_MATMUL_1D its 1D config, else qwen36's (the TTNN
-        default decode config, proj_1d_decode being off)."""
-        configs = decode_configs(self.model_args, x)
-        if configs is None:
+        """The output projection: with decode_matmul_configs a decode step runs its config (tt/matmul_configs.py
+        "slot_wo"), else qwen36's (the default program, proj_1d_decode being off)."""
+        config = call_program_config(self.decode_matmul_configs, "slot_wo", x, weight, self.grid)
+        if config is None:
             return super()._wo_proj(x, weight)
-        return self._decode_1d(x, weight, configs.slot_wo)
+        return self._decode_1d(x, weight, config)
 
     def reset_state(self):
         """Allocate the per-chip caches (kept across users: a query reads only rows its user wrote)."""
