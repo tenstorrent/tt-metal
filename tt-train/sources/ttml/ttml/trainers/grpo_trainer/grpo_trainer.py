@@ -1532,10 +1532,11 @@ class GRPOTrainer:
         # ``per_device_train_batch_size`` is the number of completions resident
         # on a single device within one micro-batch, so the whole mesh handles
         # ``completions_per_microbatch = per_device_train_batch_size *
-        # num_devices`` completions per micro-batch. The per micro-batch prompt
-        # count is ``completions_per_microbatch // num_generations``. By
-        # construction ``completions_per_microbatch`` is divisible by
-        # ``num_devices``, so each micro-batch always shards evenly along axis 0.
+        # num_devices`` completions per micro-batch. By construction
+        # ``completions_per_microbatch`` is divisible by ``num_devices``, so each
+        # micro-batch always shards evenly along axis 0. A prompt's group may span
+        # micro-batches: the advantages are computed on the host over the whole
+        # generation batch, so only the generation batch must hold whole groups.
         #
         # The generation (effective) batch spans ``gradient_accumulation_steps``
         # micro-batches: each batch generates ``grad_accum`` times the per
@@ -1553,23 +1554,23 @@ class GRPOTrainer:
             raise ValueError(f"gradient_accumulation_steps must be positive, got {grad_accum}")
         if grpo_cfg.num_generations <= 0:
             raise ValueError(f"num_generations must be positive, got {grpo_cfg.num_generations}")
-        completions_per_microbatch = grpo_cfg.per_device_train_batch_size * num_devices
-        if completions_per_microbatch % grpo_cfg.num_generations != 0:
+        completions_per_batch = grpo_cfg.per_device_train_batch_size * num_devices * grad_accum
+        if completions_per_batch % grpo_cfg.num_generations != 0:
             raise ValueError(
-                f"per_device_train_batch_size * num_devices ({grpo_cfg.per_device_train_batch_size} * "
-                f"{num_devices} = {completions_per_microbatch}) must be divisible by "
-                f"num_generations ({grpo_cfg.num_generations}) so the per micro-batch prompt count is an integer"
+                f"per_device_train_batch_size * num_devices * gradient_accumulation_steps "
+                f"({grpo_cfg.per_device_train_batch_size} * {num_devices} * {grad_accum} = {completions_per_batch}) "
+                f"must be divisible by num_generations ({grpo_cfg.num_generations}) so the generation batch "
+                "holds whole prompt groups"
             )
-        prompts_per_microbatch = completions_per_microbatch // grpo_cfg.num_generations
-        generation_batch_prompts = prompts_per_microbatch * grad_accum
+        generation_batch_prompts = completions_per_batch // grpo_cfg.num_generations
 
         total_prompts = min(int(grpo_cfg.prompts_to_train), len(dataset))
         if total_prompts % generation_batch_prompts != 0:
             raise ValueError(
                 f"prompts_to_train ({total_prompts}) must be divisible by the generation batch size "
-                f"(prompts_per_microbatch * gradient_accumulation_steps = {prompts_per_microbatch} * "
-                f"{grad_accum} = {generation_batch_prompts}) to avoid a ragged final batch that can break "
-                "micro-batch sharding"
+                f"(completions per batch / num_generations = {completions_per_batch} / "
+                f"{grpo_cfg.num_generations} = {generation_batch_prompts}) to avoid a ragged final batch that can "
+                "break micro-batch sharding"
             )
         prompts, extra_columns = tokenize_prompts(dataset, tokenizer, total_prompts, tools=self.tools)
         return prompts, extra_columns, generation_batch_prompts

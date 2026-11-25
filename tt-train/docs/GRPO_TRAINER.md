@@ -741,8 +741,9 @@ When `setup_ttml_model` opens a named mesh with an `"fsdp"` axis (size > 1), the
 1. Slices each micro-batch across the whole mesh (dim 0): the across-mesh
    micro-batch is `per_device_train_batch_size * num_devices` completions, with
    `per_device_train_batch_size` landing on each device.
-   `per_device_train_batch_size * num_devices` must be divisible by
-   `num_generations` so each prompt's GRPO group stays intact within the batch.
+   `per_device_train_batch_size * num_devices * gradient_accumulation_steps`
+   must be divisible by `num_generations` so each prompt's GRPO group stays
+   intact within the generation batch; a group may span micro-batches.
 2. Synchronizes gradients with `ttml.sync_gradients(params, axis_names=("dp", "fsdp"))`
    each optimizer step. FSDP-managed parameters skip the `"fsdp"` axis (their
    gradients were already reduce-scattered by the FSDP backward hook); any

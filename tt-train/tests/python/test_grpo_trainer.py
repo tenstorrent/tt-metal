@@ -851,6 +851,45 @@ _HOST_GRPO_CONFIG = dict(
 )
 
 
+@pytest.mark.parametrize(
+    "per_device, grad_accum, generations, batch_prompts",
+    [(8, 16, 16, 8), (4, 2, 2, 4), (16, 8, 16, 8)],
+    ids=["group spans 2 micro-batches", "2 groups per micro-batch", "1 group per micro-batch"],
+)
+def test_prompt_batches_needs_whole_groups_per_generation_batch(per_device, grad_accum, generations, batch_prompts):
+    trainer = object.__new__(GRPOTrainer)
+    trainer.config = GRPOConfig(
+        **{
+            **_HOST_GRPO_CONFIG,
+            "per_device_train_batch_size": per_device,
+            "gradient_accumulation_steps": grad_accum,
+            "num_generations": generations,
+            "prompts_to_train": 2 * batch_prompts,
+        }
+    )
+    trainer.tools = []
+    dataset = Dataset.from_dict({"prompt": [f"q{i}" for i in range(2 * batch_prompts)]})
+    tokenizer = SimpleNamespace(encode=lambda text, add_special_tokens=False: [1, 2])
+    prompts, _, generation_batch_prompts = trainer._prompt_batches(dataset, tokenizer, 1)
+    assert generation_batch_prompts == batch_prompts
+    assert len(prompts) == 2 * batch_prompts
+
+
+def test_prompt_batches_rejects_a_group_cut_by_the_generation_batch(expect_error):
+    trainer = object.__new__(GRPOTrainer)
+    trainer.config = GRPOConfig(
+        **{
+            **_HOST_GRPO_CONFIG,
+            "per_device_train_batch_size": 4,
+            "gradient_accumulation_steps": 2,
+            "num_generations": 3,
+        }
+    )
+    trainer.tools = []
+    with expect_error(ValueError, "holds whole prompt groups"):
+        trainer._prompt_batches(Dataset.from_dict({"prompt": ["q"] * 8}), SimpleNamespace(), 1)
+
+
 @pytest.mark.parametrize("lr_scheduler_type", ["constant", "constant_with_warmup", "cosine", "cosine_with_min_lr"])
 def test_grpo_config_accepts_trl_lr_scheduler_types(lr_scheduler_type):
     cfg = GRPOConfig(**_HOST_GRPO_CONFIG, lr_scheduler_type=lr_scheduler_type, min_lr_rate=0.1)
