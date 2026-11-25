@@ -91,6 +91,10 @@ class Hy4MoeTp32PrefillBlock:
                 cluster_axis=axis,
                 barrier_semaphore=self.ccl.get_barrier_semaphore(),
             )
+        rs_kw = {}
+        if os.environ.get("HY4_OPT_RS", "0") == "1" and int(t.shape[2]) >= 1024:
+            # hy4opt tt-opt sweep (R7, fp32 2048x6144 column RS on the 4x8 mesh): num_buffers_per_channel=8 + chunks_per_sync=8 = -24.7 us/call (561.8 -> 537), bit-exact in the sweep replay
+            rs_kw = dict(num_buffers_per_channel=8, chunks_per_sync=8)
         return ttnn.reduce_scatter(
             t,
             dim=dim,
@@ -98,6 +102,7 @@ class Hy4MoeTp32PrefillBlock:
             num_links=self.nl,
             topology=topology,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            **rs_kw,
         )
 
     def route(self, h):

@@ -1,0 +1,9 @@
+# hy4opt (tt-opt on the Hy4 prefill layer subset, 2026-11-25): accepted candidates, ALL default OFF (env flags). Evidence: program/RESULT_HY4OPT.md.
+# Gate (layer subset 0-4, x4 of chunks 0 and 1 vs the unmodified tree): PCC >= 0.9997 (min over the 8 compared tensors), declared by the user 2026-11-24.
+# An end-to-end check (demo greedy streams / needles, then a server run) is STILL NEEDED before any of these ships.
+#   HY4_B49_MERGE=0     iHC pre as 4 programs on 48 cores instead of ONE 16-core program (existing flag): kernel sum -7.3 ms per chunk (-9.7 %), gate PCC 0.99976 (repeat-stable); more programs per site (host dispatch up in the eager path)
+#   HY4_PF_SKIPHEAD=1   prefill chunks without a final row skip the lm_head matmul (only the hidden state feeds the MTP prompt KV): -1.46 ms kernel per such chunk, outputs identical
+#   HY4_OPT_RS=1        reduce_scatter knobs from the tt-opt sweep (R7 fp32 2048x6144: num_buffers_per_channel=8 chunks_per_sync=8; R17 dense/shared column RS: num_links=2 chunks_per_sync=16): ~ -0.4 ms per chunk, bit-identical gate
+#   HY4_OPT_MERGE=1     the sparse-attention column-merge scale as ONE JIT program (hy4_pf_merge.py, pf_merge_kernels/): -25 programs per layer, ~ -0.4 ms per layer (see RESULT)
+HY4OPT_FLAGS="HY4_B49_MERGE=0 HY4_PF_SKIPHEAD=1 HY4_OPT_RS=1 HY4_OPT_MERGE=1"
+# Measured and REJECTED: HY4_B49_ROPE_LLAMA=1 (kernel-neutral, -30 programs; gate PCC 0.999722), TP32PF_K1_FP32=0 (no gain, PCC 0.998), HY4_B50_MASKSHARE=1 (neutral), HY4_TP32PF_CCL=async (+2.3 ms), HY4_B49_CT=32 (no better than 64).
