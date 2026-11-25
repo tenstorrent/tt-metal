@@ -5,7 +5,7 @@
 // Shared host side of the Quasar 2.0 compute API op tests (datacopy, eltwise binary, matmul): one compute kernel
 // fed by one DRAM reader per input DFB and drained by one DRAM writer per output DFB, all 1 producer x 1 consumer,
 // Float16_b 32x32 tiles (Float32 with ProgramIo::fp32_l1). Outputs are pre-filled with a sentinel so a skipped section
-// shows as a wrong tile.
+// shows as a wrong tile. It also drives the Blackhole 2.0 datacopy suite (test_quasar_2_0_datacopy.cpp).
 // ProgramIo::lta: no DM kernels and no DFBs; every input and output is a resident L1 tensor (one shard on the node)
 // bound to the compute kernel as tensor::in<i> / tensor::out<i>, read through LocalTensorAccessor::operand<>().
 
