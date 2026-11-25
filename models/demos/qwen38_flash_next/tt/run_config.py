@@ -145,6 +145,10 @@ PREFIX_CACHE_SNAPSHOTS_ENV = "QWEN38_PREFIX_CACHE_SNAPSHOTS"
 # slot (tt/fused/gdn_verify.py, tt/gdn_slots.py), instead of k + 1 gdn_decode calls, state snapshots and a commit.
 # Off by default: its kernels have never run on the Galaxy (phase99 Round 2: unvalidated, never compiled).
 SPEC_GDN_SCAN_ENV = "QWEN38_SPEC_GDN_SCAN"
+# A traced speculative step's MTP draft chain feeds itself on device (needs device_token_feedback): each depth merges
+# its greedy draft on device and the next depth embeds it, so the host enqueues every depth and reads the drafts once
+# (tt/spec_trace.py DeviceChain) instead of a read and a host merge per depth.
+SPEC_CHAIN_ON_DEVICE_ENV = "QWEN38_SPEC_CHAIN_ON_DEVICE"
 # The one-user-per-chip attention's decode KV write takes each KV head from the head-transposed k / v [1, NKV, B, HD]
 # (a whole-tile slice on dim 1) instead of slicing head g out of [1, B, NKV, HD] on dim 2, which for head 1 is not tile
 # aligned (an untilize / slice / tilize per tensor, ~29 us per attention layer [M, phase97 profile]). On by default (an
@@ -186,6 +190,7 @@ SWITCH_ENVS = (
     DEVICE_TOKEN_FEEDBACK_ENV,
     DEVICE_SAMPLING_ENV,
     SPEC_GDN_SCAN_ENV,
+    SPEC_CHAIN_ON_DEVICE_ENV,
     KV_WRITE_TRANSPOSED_ENV,
 )
 
@@ -470,6 +475,8 @@ class RunConfig:
     # the PLE over all rows, the attention's projections over all rows. Off until validated on the Galaxy: the
     # gdn_verify kernels have never compiled, and none of these paths has run on the device.
     spec_gdn_scan: bool = False
+    # The MTP draft chain on device (SPEC_CHAIN_ON_DEVICE_ENV); takes effect with device_token_feedback.
+    spec_chain_on_device: bool = True
     # The attention decode's KV write per head from the head-transposed k / v (KV_WRITE_TRANSPOSED_ENV).
     kv_write_transposed: bool = True
 
@@ -519,6 +526,7 @@ class RunConfig:
             device_token_feedback=env_flag(DEVICE_TOKEN_FEEDBACK_ENV, default=True, environ=environ),
             device_sampling=env_flag(DEVICE_SAMPLING_ENV, environ=environ),
             spec_gdn_scan=env_flag(SPEC_GDN_SCAN_ENV, environ=environ),
+            spec_chain_on_device=env_flag(SPEC_CHAIN_ON_DEVICE_ENV, default=True, environ=environ),
             kv_write_transposed=env_flag(KV_WRITE_TRANSPOSED_ENV, default=True, environ=environ),
         )
 

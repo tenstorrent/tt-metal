@@ -56,6 +56,7 @@ def test_defaults_without_any_variable():
         "device_token_feedback": True,
         "device_sampling": False,
         "spec_gdn_scan": False,
+        "spec_chain_on_device": True,
         "kv_write_transposed": True,
     }
     assert rc.trace_region_size({}) == rc.DEFAULT_TRACE_REGION_SIZE == 700 << 20
@@ -86,6 +87,7 @@ def test_defaults_without_any_variable():
         (rc.DEVICE_TOKEN_FEEDBACK_ENV, "device_token_feedback"),
         (rc.DEVICE_SAMPLING_ENV, "device_sampling"),
         (rc.SPEC_GDN_SCAN_ENV, "spec_gdn_scan"),
+        (rc.SPEC_CHAIN_ON_DEVICE_ENV, "spec_chain_on_device"),
         (rc.KV_WRITE_TRANSPOSED_ENV, "kv_write_transposed"),
     ],
 )

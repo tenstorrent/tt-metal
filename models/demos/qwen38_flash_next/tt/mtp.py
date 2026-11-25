@@ -202,6 +202,31 @@ def run_chain(first, active, limits, k, depth_step):
     return drafts
 
 
+def run_chain_deferred(first, active, limits, k, enqueue, collect):
+    """run_chain with the depths fed on device: enqueue(depth, takes) launches depth d (its input tokens are the
+    previous depth's drafts already on device: depth 2's are `first`, which the caller has put there), collect(depths)
+    -> the drafts [rows, cols] of each enqueued depth, read once after the last one. Assembles the same drafts as
+    run_chain given the same per-depth device drafts: a user that takes depth d took every earlier depth
+    (chain_activity is monotone), so its device input at d is its own previous draft; the others do not run.
+    -> drafts int64 [rows, cols, k]."""
+    first = torch.as_tensor(first, dtype=torch.long)
+    takes = chain_activity(active, limits, k)
+    depths = []
+    for d in chain_depths(k):
+        if not takes[d - 2].any():
+            break
+        enqueue(d, takes[d - 2])
+        depths.append(d)
+    outs = collect(depths) if depths else []
+    assert len(outs) == len(depths), f"{len(outs)} drafts read for depths {depths}"
+    drafts = first[..., None].repeat(1, 1, k)
+    for d, out in zip(depths, outs):
+        tokens = drafts[..., d - 2]
+        drafts[..., d - 1] = torch.where(takes[d - 2], torch.as_tensor(out, dtype=torch.long), tokens)
+        drafts[..., d:] = drafts[..., d - 1 : d]
+    return drafts
+
+
 class MtpChain:
     """The device tensors of chained drafts for verify steps of k drafts (Qwen38FlashNextModel.prepare_mtp_chain):
     rows [1, 1, (k + 1) * cols, 4H] (the head's decoder-layer output of the verify pass, written by mtp_verify_device),

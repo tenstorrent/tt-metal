@@ -10,6 +10,9 @@ chaining logic and the per-user draft limits, without a device.
   nobody runs a depth;
 - mtp_chain_drafts on a stand-in model: depth d at each user's position + d - 2, the select switched to the chain
   residual from depth 3, the head's block sum saved before and put back after the chain (also when a depth fails).
+- the chain fed on device (spec_chain_on_device): run_chain_deferred assembles the same drafts as run_chain from the
+  same per-depth device drafts, mtp_chain_drafts(deferred=...) launches every depth before one read, and
+  spec_trace.DeviceChain writes depth 2's tokens once and per depth only positions, a replay and a device copy.
 The device drafts against the CPU chain (tests/mtp_reference.chained_draft_logits): tests/test_galaxy_mtp.py, not run.
 """
 
@@ -25,6 +28,7 @@ from models.demos.qwen38_flash_next.tt.mtp import (
     chain_select_host,
     chain_source_rows,
     run_chain,
+    run_chain_deferred,
 )
 
 ROWS, COLS = 2, 4  # mesh rows, users per mesh row (the Galaxy: 8 x 4)
@@ -311,3 +315,126 @@ def test_mtp_drafts_with_a_changing_step_width_are_greedy_and_chain_from_the_las
     widths = [(2, 4, 3)[i % 3] for i in range(result.decode_steps)]
     for i, (w, w_next) in enumerate(zip(widths, widths[1:])):
         assert w_next in getattr(by_k[w], "depths", []), f"step {i}: no depth-{w_next} chain on the width-{w} verifier"
+
+
+# --------------------------------------------------------------------------- the chain fed on device (S1)
+@pytest.mark.parametrize("seed", range(6))
+def test_deferred_chain_assembles_the_same_drafts_as_the_host_chain(seed):
+    """The same per-depth device drafts give the same chain whether each depth is read back (run_chain) or every
+    depth is launched before one read (run_chain_deferred); limits, inactive users and an early stop included."""
+    gen = torch.Generator().manual_seed(seed)
+    k = 4
+    first = torch.randint(0, VOCAB, (ROWS, COLS), generator=gen)
+    active = torch.rand(ROWS, COLS, generator=gen) > 0.2
+    limits = torch.randint(0, k + 1, (ROWS, COLS), generator=gen)
+    device = {d: torch.randint(0, VOCAB, (ROWS, COLS), generator=gen) for d in range(2, k + 1)}
+
+    host = run_chain(first, active, limits, k, lambda d, tokens, takes: device[d])
+    launched, reads = [], []
+
+    def enqueue(d, takes):
+        assert not reads, "a depth launched after the read"
+        launched.append(d)
+
+    def collect(depths):
+        reads.append(list(depths))
+        return [device[d] for d in depths]
+
+    deferred = run_chain_deferred(first, active, limits, k, enqueue, collect)
+    assert torch.equal(deferred, host)
+    takes = chain_activity(active, limits, k)
+    assert launched == [d for d in chain_depths(k) if takes[: d - 1].any(dim=(1, 2)).all()]
+    assert len(reads) == (1 if launched else 0)
+
+
+class _Deferred:
+    """mtp_chain_drafts' deferred runner, recording what it is asked to do."""
+
+    def __init__(self, log, outs):
+        self.log, self.outs = log, outs
+
+    def start(self, chain, first, active):
+        self.log.append(("start", first.clone()))
+
+    def enqueue(self, chain, depth, takes, positions):
+        self.log.append(("enqueue", depth, positions.clone()))
+
+    def collect(self, depths):
+        self.log.append(("collect", list(depths)))
+        return [self.outs[d] for d in depths]
+
+
+def test_chain_drafts_on_device_launch_every_depth_then_read_once():
+    k, log = 3, []
+    position = torch.tensor([[10, 20, 30, 40], [50, 60, 70, 80]])
+    model = _model(k, position, log)
+    kept = torch.full((ROWS, COLS), 2)
+    active = torch.ones(ROWS, COLS, dtype=torch.bool)
+    limits = torch.full((ROWS, COLS), k)
+    first = torch.full((ROWS, COLS), 5)
+    outs = {2: torch.full((ROWS, COLS), 6), 3: torch.full((ROWS, COLS), 7)}
+    drafts = Qwen38FlashNextModel.mtp_chain_drafts(
+        model, first, kept, active, limits, k, True, deferred=_Deferred(log, outs)
+    )
+    assert drafts[0, 0].tolist() == [5, 6, 7]
+    names = [e[0] for e in log]
+    # depth 2 from the verify rows, the switch to the chain residual before depth 3, one read after both depths
+    assert names == ["select", "save", "start", "enqueue", "select", "enqueue", "collect", "restore"]
+    assert torch.equal(log[2][1], first)
+    for entry, d in ((log[3], 2), (log[5], 3)):
+        assert entry[1] == d and torch.equal(entry[2], position + d - 2)
+    assert log[6][1] == [2, 3]
+
+
+def test_device_chain_writes_tokens_once_and_reads_once(monkeypatch):
+    """spec_trace.DeviceChain: depth 2's input tokens written once (feed_token_ids), then per depth the position inputs,
+    the replay and the copy of its drafts into its slot (no wait); one wait and the reads at the end."""
+    from models.demos.qwen38_flash_next.tt import spec_trace
+
+    log = []
+    monkeypatch.setattr(
+        spec_trace.ttnn, "execute_trace", lambda mesh, tid, cq_id, blocking: log.append(("replay", tid))
+    )
+    monkeypatch.setattr(spec_trace.ttnn, "copy", lambda src, dst: log.append(("copy", src, dst)))
+    monkeypatch.setattr(spec_trace.ttnn, "record_event", lambda mesh, cq: "event")
+    monkeypatch.setattr(spec_trace.ttnn, "event_synchronize", lambda event: log.append(("wait",)))
+
+    class Ids:
+        def replayed(self):
+            log.append(("ids replayed",))
+
+    width_of = {2: 512, 3: 1024}  # a chain may cross a QSA width between depths
+    model = SimpleNamespace(
+        mesh=None,
+        mtp_depth_ids=["slot2", "slot3"],
+        feed_token_ids=lambda tokens, ids, active: log.append(("feed", tokens.clone())),
+        decode_width=lambda takes, positions: width_of[int(positions.max())],
+        decode_position_inputs=lambda takes, inputs, width, positions: log.append(("positions", width)),
+        _greedy_ids_host=lambda slot: {"slot2": 1, "slot3": 2}[slot],
+    )
+    entries = {
+        w: {"chain": f"trace{w}", "chain_inputs": None, "chain_outputs": (None, None, f"ids{w}")} for w in (512, 1024)
+    }
+    trace = SimpleNamespace(model=model, traces=entries, chain_token_ids=Ids(), capture_all=None)
+    chain = spec_trace.DeviceChain(trace)
+    first = torch.zeros(ROWS, COLS, dtype=torch.long)
+    chain.start(None, first, None)
+    chain.enqueue(None, 2, None, torch.full((ROWS, COLS), 2))
+    chain.enqueue(None, 3, None, torch.full((ROWS, COLS), 3))
+    assert ("wait",) not in log, "no wait before the last depth"
+    assert chain.collect([2, 3]) == [1, 2]
+    assert [e[0] for e in log] == [
+        "feed",
+        "positions",
+        "replay",
+        "ids replayed",
+        "copy",
+        "positions",
+        "replay",
+        "ids replayed",
+        "copy",
+        "wait",
+    ]
+    assert log[4][1:] == ("ids512", "slot2") and log[8][1:] == ("ids1024", "slot3")
+    assert log[2][1] == "trace512" and log[6][1] == "trace1024"
+    assert chain.reads == 1

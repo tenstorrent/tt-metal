@@ -459,6 +459,10 @@ class Qwen38FlashNextModel:
         # The decode token ids in their own device tensor (SlotDecodeInputs.token_ids, shared by every QSA width's
         # trace), written only when they change; off: inside token_pack (run_config.RunConfig.device_token_feedback).
         self.device_token_feedback = run_config.device_token_feedback
+        # A traced speculative step's MTP chain feeds its drafts on device (spec_trace.DeviceChain): needs the device
+        # greedy merge and token ids of the feedback.
+        self.spec_chain_on_device = run_config.spec_chain_on_device and self.device_token_feedback
+        self.mtp_depth_ids = []  # per chain depth 2.., the depth's drafts on device (ensure_mtp_depth_slots)
         # Sampled tokens drawn on device from the candidates (tt/device_sampling.py): needs the device token
         # feedback (it combines the draw with the merged greedy ids and feeds the result back). Its persistent inputs
         # are allocated here, before any decode trace, whatever the switches say (a test switches them on a built
@@ -627,12 +631,14 @@ class Qwen38FlashNextModel:
             self.mtp_chains[k] = MtpChain(self, k, self.mtp_chain_residual)
         return self.mtp_chains[k]
 
-    def mtp_chain_device(self, inputs, chain):
+    def mtp_chain_device(self, inputs, chain, feedback=False):
         """Device ops only (a chain trace captures them): one depth of a draft chain on the MTP head alone, a decode
         pass of its inputs (decode_position_inputs / decode_token_inputs: the users that run the depth, at their
         position + depth - 2, the previous depth's drafts as tokens): the input residual picked by chain.select from
         [chain.rows; chain.residual] (an exact one-hot matmul), the head, its greedy candidates (idx, val); the head's
-        decoder-layer output goes into chain.residual for the next depth."""
+        decoder-layer output goes into chain.residual for the next depth. feedback (spec_chain_on_device): the
+        candidates are merged on device (_resolve_greedy_device) and copied into inputs.token_ids, which the next
+        depth embeds -> (idx, val, ids)."""
         owned = []
         try:
             step = self._decode_pass(inputs, owned)
@@ -648,9 +654,22 @@ class Qwen38FlashNextModel:
         finally:
             for t in owned:
                 ttnn.deallocate(t)
-        return idx, val
+        if not feedback:
+            return idx, val
+        ids = self._resolve_greedy_device(idx, val)
+        ttnn.copy(ids, inputs.token_ids.tensor)  # the next depth's input tokens: this depth's drafts
+        return idx, val, ids
 
-    def mtp_chain_drafts(self, first, kept, active, limits, k, from_verify=True, depth_runner=None, depth=None):
+    def ensure_mtp_depth_slots(self, n):
+        """At least n persistent per-depth draft tensors (mtp_depth_ids, _token_ids' layout: uint32 [1, cols] per mesh
+        row), allocated before any trace (spec_trace.DeviceChain copies each depth's drafts into its slot)."""
+        while len(self.mtp_depth_ids) < n:
+            assert not self.traces_exist(), f"MTP depth slots for {n} depths after a trace was captured: prepare first"
+            self.mtp_depth_ids.append(self._token_ids(torch.zeros(self.rows, self.cols, dtype=torch.long)))
+
+    def mtp_chain_drafts(
+        self, first, kept, active, limits, k, from_verify=True, depth_runner=None, depth=None, deferred=None
+    ):
         """Drafts 1..k of every user (tt/mtp.py run_chain): first int [rows, cols] (draft 1: the head's draft after the
         user's last kept input, or mtp_first_draft's), kept int [rows, cols] (the inputs each user kept in the verify
         step that made draft 1; any with from_verify=False: after mtp_first_draft), active bool [rows, cols], limits
@@ -658,10 +677,12 @@ class Qwen38FlashNextModel:
         positions) -> drafts [rows, cols] runs one depth (default: eager, _chain_depth_eager; a SlotVerifyTrace's
         replays a chain trace). k: the width of the verify step that made draft 1 (its rows are the chain's source);
         depth: the drafts to make (default k; the next step's width when a step policy changes it, tt/spec_policy.py:
-        every depth replays the same chain program). The head's running block sum is put back afterwards. -> int64
-        [rows, cols, depth]."""
+        every depth replays the same chain program). deferred: a runner that feeds the depths on device and reads the
+        drafts once (spec_trace.DeviceChain: start(chain, first, takes), enqueue(chain, depth, takes, positions),
+        collect(depths)) instead of depth_runner's read per depth (mtp.run_chain_deferred). The head's running block
+        sum is put back afterwards. -> int64 [rows, cols, depth]."""
         depth = k if depth is None else depth
-        from models.demos.qwen38_flash_next.tt.mtp import chain_source_rows, run_chain
+        from models.demos.qwen38_flash_next.tt.mtp import chain_source_rows, run_chain, run_chain_deferred
 
         chain = self.mtp_chains[k]
         runner = depth_runner or self._chain_depth_eager
@@ -677,7 +698,16 @@ class Qwen38FlashNextModel:
 
         chain.save_block_sum()
         try:
-            return run_chain(first, active, limits, depth, depth_step)
+            if deferred is None:
+                return run_chain(first, active, limits, depth, depth_step)
+
+            def enqueue(d, takes):
+                if d == 3 and from_verify:  # as depth_step: from depth 3 on, the previous depth's residual
+                    chain.write_select(chain_source_rows(kept, self.cols, k, from_verify=False))
+                deferred.enqueue(chain, d, takes, torch.where(takes, base + d - 2, base))
+
+            deferred.start(chain, torch.as_tensor(first, dtype=torch.long), active)
+            return run_chain_deferred(first, active, limits, depth, enqueue, deferred.collect)
         finally:
             chain.restore_block_sum()
 
