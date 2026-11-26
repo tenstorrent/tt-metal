@@ -62,6 +62,32 @@ def host_row_index(picks, per_chunk, base_id, chunk, cap):
     return out
 
 
+GEOMETRY = (
+    dict(zip(("gu_block_w", "max_per_core_m"), (int(v) for v in os.environ["HY4_SHARED_OP_GEOMETRY"].split(":"))))
+    if os.environ.get("HY4_SHARED_OP_GEOMETRY")
+    else {}
+)
+BY_INDEX = os.environ.get("HY4_SHARE_X_BY_INDEX", "0") == "1"
+
+
+def timed_pair(device, label, fn, repeats=3):
+    """timed() for a function that returns a tuple of tensors."""
+    out = fn()
+    ttnn.synchronize_device(device)
+    if MOCK:
+        return out, 0.0
+    times = []
+    for _ in range(repeats):
+        for t in out:
+            ttnn.deallocate(t)
+        t0 = time.perf_counter()
+        out = fn()
+        ttnn.synchronize_device(device)
+        times.append((time.perf_counter() - t0) * 1e3)
+    logger.info(f"HY4_G50S local {label}: {min(times):.2f} ms min of {repeats} ({[round(t, 2) for t in times]})")
+    return out, min(times)
+
+
 def timed(device, label, fn, repeats=3, keep=None):
     out = fn()
     ttnn.synchronize_device(device)
@@ -155,8 +181,30 @@ def test_sliced_layer_chip_local(device):
             max_dispatched_tokens_per_expert=S,
             compute_kernel_config=COMPUTE_KERNEL_CONFIG_LOFI,
             activation=ttnn.RoutedExpertActivation.ClampedSiluGlu,
+            **GEOMETRY,
         ),
     )
+    if BY_INDEX:
+        # the op reading x rows by index (no dispatch buffer): the row-to-token index from the same kernel
+        (row_index2, row_tokens), _ = timed_pair(device, "row index with its inverse", lambda: op.row_index(idx_rm, all_offsets, inverse=True))
+        y_idx, _ = timed(
+            device,
+            "routed experts (64 views), x rows by index",
+            lambda: ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
+                x_rm,
+                regions_tt,
+                counts_tt,
+                op.local_ids,
+                g_views,
+                u_views,
+                d_views,
+                max_dispatched_tokens_per_expert=S,
+                compute_kernel_config=COMPUTE_KERNEL_CONFIG_LOFI,
+                activation=ttnn.RoutedExpertActivation.ClampedSiluGlu,
+                x_row_index=row_tokens,
+                **GEOMETRY,
+            ),
+        )
     y_rm, _ = timed(device, "untilize expert output", lambda: ttnn.untilize(y, memory_config=dram))
     part, _ = timed(
         device,
@@ -175,6 +223,25 @@ def test_sliced_layer_chip_local(device):
     if MOCK:
         logger.info("HY4_G50S local: built (mock)")
         return
+    if BY_INDEX:
+        got_tokens = ttnn.to_torch(row_tokens).reshape(-1).long()
+        want_tokens = torch.full((op.cap,), -1, dtype=torch.long)
+        local_pairs = want_index < op.cap
+        want_tokens[want_index[local_pairs]] = torch.arange(S)[:, None].expand(S, K)[local_pairs]
+        given = want_tokens >= 0
+        wrong = int((got_tokens[given] != want_tokens[given]).sum())
+        logger.info(f"HY4_G50S local row-to-token index: {wrong} of {int(given.sum())} rows differ from the host's")
+        assert wrong == 0
+        assert torch.equal(ttnn.to_torch(row_index2).reshape(S, K).long(), want_index)
+        a, b = ttnn.to_torch(y).float().reshape(op.cap, H), ttnn.to_torch(y_idx).float().reshape(op.cap, H)
+        rows_used = torch.zeros(op.cap, dtype=torch.bool)
+        rows_used[want_index[local_pairs]] = True
+        differ = int((a[rows_used] != b[rows_used]).any(dim=1).sum())
+        logger.info(
+            f"HY4_G50S local: the op's output with x by index against the op on the dispatch buffer: {differ} of "
+            f"{int(rows_used.sum())} rows differ"
+        )
+        assert differ == 0
 
     got_index = ttnn.to_torch(row_index).reshape(S, K).long()
     wrong = int((got_index != want_index).sum())

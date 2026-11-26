@@ -138,6 +138,14 @@ class TtSlicedRoutedExperts:
         self._logged = False
         # x untilized per chip before the gather over the sequence axis (rows gathered) instead of after it
         self.x_row_major_gather = os.environ.get("HY4_SHARED_X_RM_GATHER", "0") == "1"
+        # the routed op's geometry requests (gu_block_w, max_per_core_m; a build whose op has the two attributes):
+        # "<K-block tiles>:<tile-rows a core>", empty = the op's own choice (and any build)
+        geometry = os.environ.get("HY4_SHARED_OP_GEOMETRY", "")
+        self.op_geometry = (
+            dict(zip(("gu_block_w", "max_per_core_m"), (int(v) for v in geometry.split(":")))) if geometry else {}
+        )
+        # the routed op reads x rows by index (its x_row_index: a build whose op has it) instead of a dispatch buffer
+        self.x_by_index = os.environ.get("HY4_SHARED_X_BY_INDEX", "0") == "1"
         # data-movement processors a core gives the row gather (1 or 2)
         self.gather_processors = int(os.environ.get("HY4_SHARED_GATHER_PROCESSORS", "2"))
 
@@ -197,8 +205,10 @@ class TtSlicedRoutedExperts:
         else:
             ttnn.generic_op(io, program)
 
-    def row_index(self, indices_rm, all_offsets):
-        """[1, 1, S, topk] uint32: per (token, pick) its row in the chip's dispatch buffer, or ``cap``."""
+    def row_index(self, indices_rm, all_offsets, inverse: bool = False):
+        """[1, 1, S, topk] uint32: per (token, pick) its row in the chip's dispatch buffer, or ``cap``.
+        inverse: returns (that, [1, cap] uint32: per buffer row the token whose row it is), for a routed-expert op
+        that reads x by row index (rows nobody was given hold whatever was there: the op reads none of them)."""
         out = ttnn.allocate_tensor_on_device(
             ttnn.Shape([1, 1, self.tokens, self.topk]),
             ttnn.uint32,
@@ -209,6 +219,13 @@ class TtSlicedRoutedExperts:
         idx_page, out_page, off_page = _page(2 * self.topk), _page(4 * self.topk), _page(4 * self.num_routed_experts)
         n = self.chunk // BANKS
         scratch = BANKS * n * (idx_page + out_page) + off_page + 64 + 64
+        inv = None
+        if inverse:
+            assert 4 * self.cap % DRAM_ALIGNMENT == 0
+            inv = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, self.cap]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self.mesh_device, ttnn.DRAM_MEMORY_CONFIG
+            )
+            scratch += 4 * self.local + 4 * self.cap + 64
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(self.sp - 1, 0))])
         rt = ttnn.RuntimeArgs()
         for r in range(self.sp):
@@ -216,13 +233,16 @@ class TtSlicedRoutedExperts:
         kernel = ttnn.KernelDescriptor(
             kernel_source=str(KERNEL_DIR / "shared_index.cpp"),
             core_ranges=cores,
-            compile_time_args=[CB_SCRATCH, self.chunk, self.topk, self.local, self.cap, idx_page, out_page, off_page],
+            compile_time_args=[
+                CB_SCRATCH, self.chunk, self.topk, self.local, self.cap, idx_page, out_page, off_page, int(inverse)
+            ],
             runtime_args=rt,
             common_runtime_args=[
                 indices_rm.buffer_address(),
                 all_offsets.buffer_address(),
                 self.local_ids.buffer_address(),
                 out.buffer_address(),
+                inv.buffer_address() if inverse else 0,
             ],
             config=self._dm(),
         )
@@ -231,10 +251,9 @@ class TtSlicedRoutedExperts:
             core_ranges=cores,
             format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=CB_SCRATCH, data_format=ttnn.uint32, page_size=scratch)],
         )
-        self._run(
-            [indices_rm, all_offsets, self.local_ids, out], ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=[cb])
-        )
-        return out
+        io = [indices_rm, all_offsets, self.local_ids] + ([inv] if inverse else []) + [out]
+        self._run(io, ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=[cb]))
+        return (out, inv) if inverse else out
 
     def gather_rows(self, x_rm, row_index, batch: int = 8, processors: int | None = None):
         """[cap, emb] bf16 row-major: x's rows at the rows of their local picks. Every core takes a range of the
@@ -353,11 +372,17 @@ class TtSlicedRoutedExperts:
         assert tuple(idx_rm.shape) == (1, 1, S, K) and tuple(w_rm.shape) == (1, 1, S, K), (idx_rm.shape, w_rm.shape)
         mark("untilize x, picks, weights")
 
-        row_index = self.row_index(idx_rm, all_offsets)
-        mark("row index")
-        buffer = self.gather_rows(x_rm, row_index)
-        ttnn.deallocate(x_rm)
-        mark("row gather")
+        if self.x_by_index:
+            # the op fetches each region row's token row from x by index: no dispatch buffer, no row gather
+            row_index, row_tokens = self.row_index(idx_rm, all_offsets, inverse=True)
+            mark("row index")
+            buffer, by_index = x_rm, dict(x_row_index=row_tokens)
+        else:
+            row_index = self.row_index(idx_rm, all_offsets)
+            mark("row index")
+            buffer, by_index = self.gather_rows(x_rm, row_index), {}
+            ttnn.deallocate(x_rm)
+            mark("row gather")
 
         y = ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
             buffer,
@@ -370,8 +395,12 @@ class TtSlicedRoutedExperts:
             max_dispatched_tokens_per_expert=min(self.tokens, self.cap),
             compute_kernel_config=self.compute_kernel_config,
             activation=self.activation,
+            **self.op_geometry,
+            **by_index,
         )
         ttnn.deallocate(buffer)
+        if self.x_by_index:
+            ttnn.deallocate(row_tokens)
         mark("routed experts (64 views)")
         y_rm = ttnn.untilize(y, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(y)

@@ -46,6 +46,7 @@ void kernel_main() {
             index_page);
     }
     noc_async_read_barrier();
+    invalidate_l1_cache();
 
     for (uint32_t first = t0; first < t1; first += batch) {
         const uint32_t last = first + batch < t1 ? first + batch : t1;
@@ -56,6 +57,7 @@ void kernel_main() {
                 row_bytes);
         }
         noc_async_read_barrier();
+        invalidate_l1_cache();
         for (uint32_t t = first; t < last; ++t) {
             volatile tt_l1_ptr uint32_t* rows =
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1 + (t - t0) * index_page);

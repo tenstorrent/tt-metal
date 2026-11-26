@@ -81,7 +81,7 @@ def x_rows(rows, seed=5):
     return torch.randn(rows, L.HIDDEN, generator=torch.Generator().manual_seed(seed)).to(torch.bfloat16).float()
 
 
-def run_op(device, x, counts, offsets, gate, up, down):
+def run_op(device, x, counts, offsets, gate, up, down, **geometry):
     """One call of the op for len(gate) local experts (global ids 0 ..); the bf8 TILE output [rows, 6144]."""
     from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import COMPUTE_KERNEL_CONFIG_LOFI
 
@@ -97,6 +97,7 @@ def run_op(device, x, counts, offsets, gate, up, down):
         max_dispatched_tokens_per_expert=CHUNK,
         compute_kernel_config=COMPUTE_KERNEL_CONFIG_LOFI,
         activation=ttnn.RoutedExpertActivation.ClampedSiluGlu,
+        **geometry,
     )
 
 
@@ -328,4 +329,52 @@ def test_tp4_views_time(device):
     logger.info(
         f"HY4_G50S tp4 32 x 512, row group {group}: {int(cnt.sum())} rows ({cnt.sum() / CHUNK:.2f} S) in "
         f"{int((cnt > 0).sum())} regions: op {min(times):.2f} ms min of {REPEATS} ({[round(t, 2) for t in times]})"
+    )
+
+
+# (gu_block_w, max_per_core_m) requests of the op (0, 0: its own choice, K-blocks of 16 tiles and up to 4 tile-rows
+# a core); needs a build whose op has the two attributes
+GEOMETRIES = [
+    tuple(int(v) for v in item.split(":"))
+    for item in os.environ.get("HY4_SHARE_GEOMETRIES", "0:0,48:4,96:2,192:1,96:1,192:2,64:2,48:1").split(",")
+]
+
+
+def test_op_geometry(device):
+    """The op on the 64 views at the busiest group's rows, per geometry request: the rows against the golden of the
+    slice and its time. One sitting."""
+    _need()
+    counts = chunk_counts()
+    group = int(counts.reshape(4, GROUP_EXPERTS).sum(1).argmax())
+    cnt = counts[group * GROUP_EXPERTS : (group + 1) * GROUP_EXPERTS]
+    _, lists, (g, u, d), _ = shared_tensors(device, group, SLICE)
+    offsets, rows = regions(cnt)
+    x = x_rows(rows)
+    tx = to_x(device, x, rows)
+    want = golden(x, cnt, offsets, bfp4(g), bfp4(u), bfp4(d))
+    mask = region_mask(rows, cnt, offsets)
+    table = {}
+    for w, m in GEOMETRIES:
+        kw = {} if (w, m) == (0, 0) else dict(gu_block_w=w, max_per_core_m=m)
+        label = f"geometry K-block {w or 'default (16)'} tiles, {m or 'default (4)'} tile-rows a core"
+        out = run_op(device, tx, cnt, offsets, *lists, **kw)
+        if MOCK:
+            logger.info(f"HY4_G50S {label}: built and compiled (mock)")
+            continue
+        got = ttnn.to_torch(out).float().reshape(-1, L.HIDDEN)[:rows]
+        p = compare(f"{label} vs BFP4-rounded weights", want, got, mask)
+        assert p > 0.99, label
+        ttnn.deallocate(out)
+        ttnn.synchronize_device(device)
+        times = []
+        for _ in range(REPEATS):
+            t0 = time.perf_counter()
+            out = run_op(device, tx, cnt, offsets, *lists, **kw)
+            ttnn.synchronize_device(device)
+            times.append((time.perf_counter() - t0) * 1e3)
+            ttnn.deallocate(out)
+        table[f"{w}:{m}"] = round(min(times), 2)
+        logger.info(f"HY4_G50S {label}: op {min(times):.2f} ms min of {REPEATS} ({[round(t, 2) for t in times]})")
+    logger.info(
+        f"HY4_G50S op on 64 views, {int(cnt.sum())} rows, ms by geometry request (K-block tiles : tile-rows a core): {table}"
     )

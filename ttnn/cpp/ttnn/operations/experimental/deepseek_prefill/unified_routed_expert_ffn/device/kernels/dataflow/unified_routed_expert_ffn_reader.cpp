@@ -570,6 +570,24 @@ void kernel_main() {
         // K-block b-A-2, a whole K-block earlier. A blocking read inside the K-block delayed
         // this core's acks and, on the weight-sender row, its gate read, which cost more
         // than the tilize it saved at small per_core_M.
+#ifdef X_ROW_INDEX
+        // x is a table of token rows: region row r of this expert is x[x_row_index[x_start_stick + r]]. This core's
+        // region rows of the chunk, at most per_core_M tile-rows, are fetched once into row_tokens (a whole number
+        // of 64-byte words around them, source and destination congruent mod 64); a row past the count is not used.
+        alignas(64) static uint32_t row_tokens[(per_core_M_max + 1) * TILE_HEIGHT];
+        uint32_t row_tokens_at = 0;  // row_tokens[row_tokens_at + i]: the token row of this core's region row i
+        if (valid_tile_rows > 0) {
+            const uint32_t first = x_start_stick + this_core_first_row * TILE_HEIGHT;
+            row_tokens_at = first & 15u;
+            const uint32_t words = (row_tokens_at + valid_tile_rows * TILE_HEIGHT + 15u) & ~15u;
+            noc_async_read(
+                get_noc_addr_from_bank_id<true>(0, get_common_arg_val<uint32_t>(X_ROW_INDEX) + (first - row_tokens_at) * 4),
+                reinterpret_cast<uint32_t>(&row_tokens[0]),
+                words * 4);
+            noc_async_read_barrier();
+            invalidate_l1_cache();  // (the buffer is reused per expert and chunk)
+        }
+#endif
         auto issue_x_rm_block = [&](uint32_t b) {
             constexpr uint32_t rm_kblock_bytes = in0_block_w_gu * TILE_HEIGHT * X_RM_ELEM_BYTES;
             const uint32_t col_off_bytes = b * rm_kblock_bytes;
@@ -584,7 +602,11 @@ void kernel_main() {
                         x_acc_rm,
                         CoreLocalMem<uint32_t>(l1_x),
                         rm_kblock_bytes,
+#ifdef X_ROW_INDEX
+                        {.page_id = row_tokens[row_tokens_at + m * TILE_HEIGHT + r], .offset_bytes = col_off_bytes},
+#else
                         {.page_id = x_start_stick + row_base + r, .offset_bytes = col_off_bytes},
+#endif
                         {});
                     l1_x += rm_kblock_bytes;
                 }
