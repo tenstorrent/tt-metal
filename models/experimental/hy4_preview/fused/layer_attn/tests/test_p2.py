@@ -491,6 +491,45 @@ def stage_times(case, label):
             ("partial handed to the reduce", 4),
         ):
             rows[name].append(us(hub[i] - t0))
+    if a.x4 == "quad":
+        # X4's four-link form (program.py _p2_quad). Merge core g is the group core: stamp 1 = its group's four pieces
+        # are on it, 2 = its row merges are written (stage-2 slot or the final cores); no stamp 3. The opposite and
+        # the final chains' cores: 2 = their result written. The coordinator (sender core): start, first hand-over,
+        # last hand-over made, every hand-over served. An attention core's word 12: its four pair pieces written
+        rows["the groups' pieces on the group cores (attention + the pair pieces)"] = rows.pop(
+            "local partial on the merge cores (queries, rows, attention)"
+        )
+        rows["the groups' row merges written (stage 2 staged)"] = rows.pop("column partials merged in")
+        del rows["row partials merged in"]
+        rows["ctx written"] = rows.pop("ctx written")
+        more = {
+            "the opposite chains' pieces staged": [],
+            "the final chains' local partial in": [],
+            "the final chains' result on the user cores": [],
+            "coordinator: first hand-over": [],
+            "coordinator: last hand-over made": [],
+            "coordinator: every hand-over served": [],
+            "attention cores: pair pieces written after the final partial (slowest core)": [],
+        }
+        for c in a.topo.chips:
+            t0 = five(c, A.MERGE[0])[0]
+            opp = [five(c, k) for k in A.X4Q_OPP]
+            if a.x4q_partners(c)[2] is not None:
+                more["the opposite chains' pieces staged"].append(max(us(m[2] - t0) for m in opp))
+            fin = [five(c, k) for k in A.X4Q_FINAL]
+            more["the final chains' local partial in"].append(max(us(m[1] - t0) for m in fin))
+            more["the final chains' result on the user cores"].append(max(us(m[2] - t0) for m in fin))
+            co = five(c, A.SENDER)
+            if co[3] != 0:
+                for name, i in (("first hand-over", 1), ("last hand-over made", 2), ("every hand-over served", 3)):
+                    more[f"coordinator: {name}"].append(us(co[i] - t0))
+            w12 = [
+                (int(a.t.core_words(words[c], core)[12]), five(c, core)[3]) for blk in a.sm.blocks for core in blk.attention
+            ]
+            more["attention cores: pair pieces written after the final partial (slowest core)"].append(
+                max(us(x - f) for x, f in w12 if f != 0)
+            )
+        rows.update({k: v for k, v in more.items() if v})
     for name, v in rows.items():
         logger.info(
             f"HY4_MK8A {label} stages, us after the chip's kernels started: {name}: min {min(v):.1f} median {statistics.median(v):.1f} max {max(v):.1f}"

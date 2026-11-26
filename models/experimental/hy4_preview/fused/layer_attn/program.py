@@ -2107,9 +2107,10 @@ class AttnLayer:
         return peers
 
     def x4q_order(self, r):
-        """The 8 head groups in the order the chips of mesh row ``r`` hand their stage-1 pieces over: the next mesh
-        row's first, their own last (it has no column piece)."""
-        return [(r + k) % 8 for k in range(1, 9)]
+        """The 8 head groups in the order the chips of mesh row ``r`` hand their stage-1 pieces over: their own
+        group's first (its row merge is the first operand of every final chain of the row, and the column partners
+        need nothing of it), then down the column."""
+        return [(r + k) % 8 for k in range(8)]
 
     def x4q_col_sources(self, r, rows):
         """The column partners (mesh rows) of the chip of mesh row ``r`` in the order their pieces for it are handed
