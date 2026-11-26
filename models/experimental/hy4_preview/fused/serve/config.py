@@ -86,11 +86,13 @@ class ServeConfig:
     # measured on the board at 78 layers, goal50/draft/NOTES.md; 1.7 ms was the estimate before); the accepted
     # drafts of a block are drawn from ACCEPT_HIST[accept].
     block_max: int = 1
-    # The rows of a pass (policy.deal_rows): "equal" blocks first; "short": a row is worth 1 / the request's output
-    # limit (the fewest tokens first; the limit is the length where the client asks for exact lengths, as AgentX
-    # does); "young": 1 / (block_young + the tokens it has so far), which needs no knowledge of the length. Dealt
-    # where the binding changes (dealing again every 8 or 32 passes gave nothing in the simulator).
-    block_rule: str = "equal"
+    # The rows of a pass (policy.deal_rows): "short": a row is worth 1 / the request's output limit (the fewest
+    # tokens first; the limit is the length where the client asks for exact lengths, as AgentX does with
+    # ignore_eos; equal limits make it the equal rule); "young": 1 / (block_young + the tokens it has so far), which
+    # needs no knowledge of the length; "equal": equal blocks first. Dealt where the binding changes (dealing again
+    # every 8 or 32 passes gave nothing in the simulator). The real client at 8 users, 16 rows, blocks up to 4:
+    # short 43.1 / 44.5 per user avg / p50, young 41.1 / 43.7, equal 31.5 / 28.6 (RESULTS.md 12.5).
+    block_rule: str = "short"
     block_young: int = 128
     draft_pass_s: float = 0.00063
     accept: str = "agentx"
