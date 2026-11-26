@@ -45,6 +45,9 @@
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 
 #include "collective.hpp"
+#ifdef HY4_COLLECTIVE_INTERLEAVE
+#include "collective_turn.hpp"
+#endif
 
 // HY4_COLLECTIVE_PARSE_ONLY (with HY4_COLLECTIVE_PARSE_PAGE, an L1 address on this core): the sender reads its whole
 // argument table exactly as the real build does (head arguments, served word, every route, every op), writes what
@@ -93,6 +96,10 @@ constexpr uint32_t OP_NO_OWN_SLOT = 1u << 8;
 constexpr uint32_t READY_HAS_HANDOVERS = 1u << 29;
 constexpr uint32_t OP_MORE_HANDOVERS_SHIFT = 16;
 constexpr uint32_t HANDOVER_VALID = 1u << 31;
+#endif
+
+#ifndef HY4_COLLECTIVE_BURST
+#define HY4_COLLECTIVE_BURST 1  // (HY4_COLLECTIVE_INTERLEAVE) packets an op sends in one turn
 #endif
 
 namespace {
@@ -252,6 +259,166 @@ void kernel_main() {
 #if HY4_COLLECTIVE_WAIT_LIMIT != 0
     uint32_t polls = 0;
 #endif
+#ifdef HY4_COLLECTIVE_INTERLEAVE
+    // HY4_COLLECTIVE_INTERLEAVE (a define; without it this file is the text it was; fused/layer_common/sender.py
+    // Sender(interleave=True)): the ready ops are served PACKET BY PACKET IN TURN instead of one op to its end
+    // (collective_turn.hpp hy4_turn::serve has the turn logic, which tests/host_turn.cpp runs on the host). A packet
+    // is sent only when its connection has a free slot at that moment (a test, never a wait: this kernel is the only
+    // writer of its connections, so the slot stays free until the send). Ops for different connections therefore
+    // move side by side; an op whose connection is full only yields its turn. Everything else is the loop below: one
+    // header per route, changed only after noc_async_writes_flushed(); a route's last packet the fused write +
+    // increment (packets of one op on one route leave in order through one connection, whatever other ops' packets
+    // lie between them); the own slot's copy issued when the op starts and counted, like the served bit, after
+    // noc_async_write_barrier() when its last packet has been handed to the router. No argument differs.
+    struct Env {
+        RoutingPlaneConnectionManager& fab;
+        Op* ops;
+        Op* now;  // the op with the bytes, slot and staging of the hand-over in service
+        volatile tt_l1_ptr PACKET_HEADER_TYPE** headers;
+        uint8_t* route_connection;
+        volatile tt_l1_ptr uint32_t* ready_word;
+        uint32_t* stamp_ready;
+        uint32_t* served_bits;
+        uint32_t served_address;
+        bool has_served;
+#ifdef HY4_COLLECTIVE_HANDOVERS
+        bool has_handovers;
+        uint32_t handover_table;
+        uint32_t* left;
+#endif
+        bool first = true;
+
+        uint32_t ready() {
+            invalidate_l1_cache();
+            return ready_word[0];
+        }
+        uint32_t bytes(uint32_t k) const { return now[k].bytes; }
+        uint32_t chunk(uint32_t k) const { return now[k].chunk; }
+        uint32_t routes(uint32_t k) const { return now[k].num_routes; }
+        uint32_t slot(uint32_t k, uint32_t parity) const { return now[k].slot + parity * now[k].parity_stride; }
+        void start(uint32_t k, uint32_t parity) {
+            Op& op = now[k];
+            op = ops[k];
+#ifdef HY4_COLLECTIVE_HANDOVERS
+            if (has_handovers) {
+                volatile tt_l1_ptr uint32_t* words = hy4_collective::word(handover_table + 16 * k);
+                const uint32_t head = words[0];
+                if (head & HANDOVER_VALID) {
+                    const uint32_t n = head & ~HANDOVER_VALID;
+                    op.bytes = n < op.bytes ? n : op.bytes;
+                    op.slot += words[1];
+                    op.staging += words[2];
+                }
+            }
+#endif
+            if (first) {
+                *stamp_ready = hy4_collective::now();
+                first = false;
+            }
+            if (op.bytes != 0 && op.own_slot) {  // this chip's own slot
+                noc_async_write(
+                    op.staging, get_noc_addr(op.landing_xy & 0xFFFF, op.landing_xy >> 16, slot(k, parity)), op.bytes);
+            }
+            parities[k] = static_cast<uint8_t>(parity);
+        }
+        bool has_space(uint32_t k, uint32_t route) {
+            const uint32_t r = get_arg_val<uint32_t>(now[k].route_args + route);
+            return fab.get(route_connection[r]).sender.template edm_has_space_for_packet<1>();
+        }
+        void send(uint32_t k, uint32_t offset, uint32_t route, uint32_t n, bool last) {
+            const Op& op = now[k];
+            const uint32_t parity = parities[k];
+            const uint32_t lx = op.landing_xy & 0xFFFF;
+            const uint32_t ly = op.landing_xy >> 16;
+            const uint32_t r = get_arg_val<uint32_t>(op.route_args + route);
+            const uint64_t destination = get_noc_addr(lx, ly, slot(k, parity) + offset);
+            // A header's previous packet (of this op or another one) must have left L1 before it changes.
+            noc_async_writes_flushed();
+            volatile tt_l1_ptr PACKET_HEADER_TYPE* header = headers[r];
+            if (last) {
+                const uint64_t counter = get_noc_addr(lx, ly, op.ctrl + hy4_collective::CTRL_COUNTER + 16 * parity);
+                header->to_noc_fused_unicast_write_atomic_inc(
+                    NocUnicastAtomicIncFusedCommandHeader{destination, counter, 1, true}, n);
+            } else {
+                header->to_noc_unicast_write(NocUnicastCommandHeader{destination}, n);
+            }
+            auto& connection = fab.get(route_connection[r]).sender;
+            connection.send_payload_without_header_non_blocking_from_address(op.staging + offset, n);
+            connection.send_payload_flush_non_blocking_from_address(
+                reinterpret_cast<uint32_t>(header), sizeof(PACKET_HEADER_TYPE));
+        }
+        bool close(uint32_t k, uint32_t parity) {
+            const Op& op = now[k];
+            bool done = true;
+            if (op.bytes != 0) {
+                // The own slot is counted, and the op's staging given back, only after every write out of the
+                // staging buffer has been acknowledged.
+                noc_async_write_barrier();
+                if (op.own_slot) {
+                    noc_semaphore_inc(
+                        get_noc_addr(
+                            op.landing_xy & 0xFFFF,
+                            op.landing_xy >> 16,
+                            op.ctrl + hy4_collective::CTRL_COUNTER + 16 * parity),
+                        1);
+                }
+            }
+#ifdef HY4_COLLECTIVE_HANDOVERS
+            if (has_handovers) {
+                noc_semaphore_inc(
+                    get_noc_addr(reinterpret_cast<uint32_t>(ready_word)), 0u - (1u << (2 * k + parity)));
+                noc_async_atomic_barrier();
+                done = --left[k] == 0;
+                volatile tt_l1_ptr uint32_t* words = hy4_collective::word(handover_table + 16 * k);
+                words[3] = words[3] + 1;
+            } else {
+                *served_bits += 1u << (2 * k + parity);
+            }
+#else
+            *served_bits += 1u << (2 * k + parity);
+#endif
+            if (has_served) {
+                noc_semaphore_inc(get_noc_addr(served_address), 1u << k);
+            }
+            return done;
+        }
+        uint8_t parities[MAX_OPS];
+    };
+    Op in_service[MAX_OPS];
+    Env env{
+        fabric,
+        ops,
+        in_service,
+        headers,
+        route_connection,
+        ready,
+        &stamps[2],
+        &served_bits,
+        served_address,
+        has_served,
+#ifdef HY4_COLLECTIVE_HANDOVERS
+        has_handovers,
+        handover_table,
+        left,
+#endif
+    };
+    pending = hy4_turn::serve(env, num_ops, HY4_COLLECTIVE_BURST, HY4_COLLECTIVE_WAIT_LIMIT);
+    if (pending != 0) {
+        // Nothing moved for the whole bound (no hand-over, no free slot): report on every op still waiting and let
+        // the program end.
+        for (uint32_t k = 0; k < num_ops; ++k) {
+            if (pending & (1u << k)) {
+                noc_inline_dw_write(
+                    get_noc_addr(
+                        ops[k].landing_xy & 0xFFFF, ops[k].landing_xy >> 16, ops[k].ctrl + hy4_collective::CTRL_STATUS),
+                    hy4_collective::STATUS_READY_TIMEOUT | (pending & 0xFFFF));
+            }
+        }
+    }
+#if HY4_COLLECTIVE_WAIT_LIMIT != 0
+    (void)polls;
+#endif
+#else
     while (pending != 0) {
         invalidate_l1_cache();
         const uint32_t bits = ready[0];
@@ -370,6 +537,7 @@ void kernel_main() {
 #endif
     }
 
+#endif
     stamps[3] = hy4_collective::now();
     WAYPOINT("MKSC");
     noc_async_writes_flushed();

@@ -30,6 +30,13 @@ constexpr uint32_t cb_w = get_compile_time_arg_val(1);
 constexpr uint32_t cb_cs = get_compile_time_arg_val(2);
 constexpr uint32_t cb_mean = get_compile_time_arg_val(3);
 constexpr uint32_t cb_one = get_compile_time_arg_val(4);
+#ifdef HY4A_APPEND_STACK
+// HY4A_APPEND_STACK (attn_append_compute.cpp): beside cb_raw, the 16 pass tiles stacked four to a tile (stacked tile
+// s holds pass tile 4 b + s in rows 8 b .. 8 b + 7), handed over after cb_raw (the compute kernel's first two steps
+// run on cb_raw), and the norm's weight in the same layout instead of its 16 tiles.
+constexpr uint32_t cb_stk = get_compile_time_arg_val(5);
+constexpr uint32_t cb_wstk = get_compile_time_arg_val(6);
+#endif
 
 namespace {
 #ifdef HY4A_APPEND_ROWS
@@ -47,6 +54,19 @@ constexpr uint32_t PASS = 16, ROPE = 2, POOL = PASS + ROPE;
 FORCE_INLINE uint64_t tile_page(uint32_t base, uint32_t page) {  // an interleaved DRAM tensor of BF16 tiles
     return get_noc_addr_from_bank_id<true>(page % NUM_DRAM_BANKS, base + (page / NUM_DRAM_BANKS) * TILE16);
 }
+
+#ifdef HY4A_APPEND_STACK
+#ifdef HY4A_APPEND_ROWS
+#error "the stacked append is the 8-row form"
+#endif
+constexpr uint32_t STACK = 4;        // stacked tiles
+constexpr uint32_t HALF = TINY / 2;  // 8 rows x 16 columns
+// Byte offset, in the 4 stacked tiles, of half h (columns 16 h ..) of pass tile t = 4 b + s: tile s, face
+// 2 (b / 2) + h, its rows 8 (b % 2) ..
+constexpr uint32_t stack_offset(uint32_t t, uint32_t h) {
+    return (t & 3) * TILE16 + (2 * (t >> 3) + h) * (TILE16 / 4) + ((t >> 2) & 1) * HALF;
+}
+#endif
 
 inline void zero(uint32_t cb, uint32_t tiles, uint32_t tile_bytes) {
     Noc noc;
@@ -89,18 +109,35 @@ void kernel_main() {
     }
     cb_push_back(cb_one, 1);
 
+#ifdef HY4A_APPEND_STACK
+    // the weight is on every row of its tiles: rows 0..7 of tile 4 b + s (the first half of faces 0 and 1) are row
+    // group b of stacked tile s (a half of face 2 (b / 2) + h)
+    cb_reserve_back(cb_wstk, STACK);
+    cb_reserve_back(cb_cs, 4);
+    for (uint32_t t = 0; t < PASS; ++t) {
+        for (uint32_t h = 0; h < 2; ++h) {
+            noc_async_read(
+                tile_page(weight_addr, t) + h * (TILE16 / 4), get_write_ptr(cb_wstk) + stack_offset(t, h), HALF);
+        }
+    }
+#else
     cb_reserve_back(cb_w, PASS);
     cb_reserve_back(cb_cs, 4);
     for (uint32_t t = 0; t < PASS; ++t) {
         noc_async_read(tile_page(weight_addr, t), get_write_ptr(cb_w) + t * TILE16, TILE16);
     }
+#endif
     for (uint32_t t = 0; t < 4; ++t) {
         noc_async_read(tile_page(cs_addr, t), get_write_ptr(cb_cs) + t * TILE16, TILE16);
     }
     cb_reserve_back(cb_raw, POOL + ROPE);
     zero(cb_raw, POOL + ROPE, TILE16);
     noc_async_read_barrier();
+#ifdef HY4A_APPEND_STACK
+    cb_push_back(cb_wstk, STACK);
+#else
     cb_push_back(cb_w, PASS);
+#endif
     cb_push_back(cb_cs, 4);
     hy4l::stamp(1);
 
@@ -130,4 +167,15 @@ void kernel_main() {
     noc_async_read_barrier();
     cb_push_back(cb_raw, POOL + ROPE);
     hy4l::stamp(3);
+#ifdef HY4A_APPEND_STACK
+    cb_reserve_back(cb_stk, STACK);
+    const uint32_t stk = get_write_ptr(cb_stk);
+    for (uint32_t t = 0; t < PASS; ++t) {  // (every byte of the 4 stacked tiles is written: nothing to zero)
+        for (uint32_t h = 0; h < 2; ++h) {
+            noc_async_read(get_noc_addr(landing + t * TINY + h * HALF), stk + stack_offset(t, h), HALF);
+        }
+    }
+    noc_async_read_barrier();
+    cb_push_back(cb_stk, STACK);
+#endif
 }

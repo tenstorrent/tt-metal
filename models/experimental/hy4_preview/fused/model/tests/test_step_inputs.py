@@ -159,6 +159,7 @@ class FedDecodeModel(DecodeModel):
     (``fed`` False: the model as it is, with its own trace). What differs is marked "<-"."""
 
     def __init__(self, *args, **kwargs):
+        kwargs.setdefault("feed", False)  # (the base model in its host form: this class adds the device form itself)
         super().__init__(*args, **kwargs)
         self.sin = EF.StepInputs.of_stack(self.st, self.max_positions)  # <- __init__
         clears = os.environ.get("HY4_SI_HEAD_CLEARS", "1") == "1"  # (0: the host clears the forced ids)

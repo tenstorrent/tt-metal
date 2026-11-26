@@ -8,10 +8,13 @@
     H'   = H diag(hnorm.weight)   the hidden half with the norm's weight folded in, eh_proj = (E | H)
     r    = rsqrt(mean(h^2) + eps) the row's scalar
 
-h is the verify pass's final normed hidden: the x the HEAD broadcast to every chip's MoE hub. A chip computes its
-1/32 of the output columns from it: 192 columns, K = 6144: three units of fused/projections (the kind of the pre
-group's "pool" unit: fed by the broadcast row tiles, the per-row scalar applied in the unit's finishing from the
-hub's parameter page).
+h is the verify pass's final normed hidden: the x the HEAD broadcast to every chip's MoE hub. A chip takes its 1/32
+of the INPUT columns of it (192 columns: 6 row tiles of its hub's x) and computes their contribution to all 6,144
+output columns, as the attention's o_proj units do for their heads: 48 units of fused/projections, K = 6 tiles, 4
+output tiles each, the per-row scalar applied in the unit's finishing from the hub's parameter page. The 32 chips'
+partials [8, 6144] sum to r (h H'^T). (Split by input, every tile of a chip's output buffer is written in every pass,
+so the buffer can be the MoE hub's own output range of the arena: the model has no L1 left for a buffer of its
+own: 18 KB between its L1 tensors and its largest program's buffers.)
 
 Built here: the host forms (``table_rows``, ``hidden_weights``, ``host_x``) and ``hidden_program``: the chip's share
 as a stand-alone program of fused/projections (rung 1: one chip, x and the scalars from the host). Not built: the
@@ -28,9 +31,9 @@ from models.experimental.hy4_preview.reference.attention import rms_norm
 
 HIDDEN = 6144
 CHIPS = 32
-COLUMNS = HIDDEN // CHIPS  # 192 output columns a chip: 6 tiles
+COLUMNS = HIDDEN // CHIPS  # 192 input columns a chip: 6 tiles
 EPS = 1e-5
-UNIT_CT = 2  # output tiles a unit
+UNIT_CT = 4  # output tiles a unit (a Float32 DEST holds four)
 
 
 class Parts:
@@ -48,8 +51,8 @@ class Parts:
         return torch.nn.functional.linear(rms_norm(embeddings.float(), self.enorm, EPS), self.E)
 
     def hidden_weights(self, chip: int) -> torch.Tensor:
-        """The chip's right operand [6144, 192]: its output columns of H'^T."""
-        return self.Hf[chip * COLUMNS : (chip + 1) * COLUMNS].t().contiguous()
+        """The chip's right operand [192, 6144]: the rows of H'^T of its input columns."""
+        return self.Hf[:, chip * COLUMNS : (chip + 1) * COLUMNS].t().contiguous()
 
     @staticmethod
     def scale(hidden: torch.Tensor) -> torch.Tensor:
@@ -64,25 +67,265 @@ class Parts:
 
 
 def hidden_units(weights: torch.Tensor):
-    """The chip's share as units of fused/projections: K = 192 tiles of the broadcast row, UNIT_CT output tiles
+    """The chip's share as units of fused/projections: K = 6 tiles (its columns of the row), UNIT_CT output tiles
     each, the row's scalar in the finishing (FIN_SCALE: the hub's parameter page)."""
     from models.experimental.hy4_preview.fused.projections import layout as L
     from models.experimental.hy4_preview.fused.projections import program as P
 
-    assert tuple(weights.shape) == (HIDDEN, COLUMNS)
-    tiles = COLUMNS // L.TILE
+    assert tuple(weights.shape) == (COLUMNS, HIDDEN)
     return [
         P.Unit(f"h{n}", weights[:, L.TILE * n : L.TILE * (n + UNIT_CT)], UNIT_CT, fin=L.FIN_SCALE, out_tile=n)
-        for n in range(0, tiles, UNIT_CT)
+        for n in range(0, HIDDEN // L.TILE, UNIT_CT)
     ]
 
 
 def hidden_program(device, weights: torch.Tensor, fmt="bfp8", terms=1, **kw):
-    """The stand-alone program of one chip's share: input buffer h [8, 6144] (192 row tiles), parameter page the
-    rows' scalars, output buffer [8, 192]. ``set_x(h)``, ``set_params(scale=r)``, ``()``, ``read()``."""
+    """The stand-alone program of one chip's share: input buffer the chip's columns of h [8, 192] (6 row tiles),
+    parameter page the rows' scalars, output buffer the partial [8, 6144]. ``set_x``, ``set_params(scale=r)``,
+    ``()``, ``read()``."""
     from models.experimental.hy4_preview.fused.projections import layout as L
     from models.experimental.hy4_preview.fused.projections import program as P
 
     return P.ProjProgram(
-        device, hidden_units(weights), x_tiles=HIDDEN // L.TILE, out_tiles=COLUMNS // L.TILE, fmt=fmt, terms=terms, **kw
+        device, hidden_units(weights), x_tiles=COLUMNS // L.TILE, out_tiles=HIDDEN // L.TILE, fmt=fmt, terms=terms, **kw
     )
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The block input on the device: four programs behind the verify pass's HEAD, every kernel an existing one
+# ---------------------------------------------------------------------------------------------------------------
+R_CONST = 1.997  # the mean 1 / RMS of the final normed hidden over the recordings' 6,802 rows (std 0.32): the first
+# form's scalar for every row (host control: A_1 0.863 against 0.872 with the row's own)
+# the draft steps' scalars: a step's hidden is the layer's OWN output (its final_layernorm's), whose 1 / RMS is another:
+# the means over the recordings' 1,012 anchors, step 1 and step 2 (host control g50d_mtp_control_const_steps: A_2 /
+# A_3 1.585 / 2.171 with them, 1.575 / 2.122 with R_CONST at every step, 1.606 / 2.197 with the row's own scalar)
+R_STEPS = (1.574, 1.420)
+TABLE_FILE = "mtp_token_table_bf16.pt"
+
+
+def token_table(parts: "Parts", embedding: torch.Tensor, cache_dir=None, chunk=4096) -> torch.Tensor:
+    """T [vocab, 6144] BF16: row t = E enorm(emb[t]). Kept under ``cache_dir`` (1.48 GB)."""
+    import os
+
+    path = None if cache_dir is None else os.path.join(cache_dir, TABLE_FILE)
+    if path and os.path.isfile(path):
+        return torch.load(path, weights_only=False)
+    rows = [parts.table_rows(embedding[i : i + chunk]).to(torch.bfloat16) for i in range(0, embedding.shape[0], chunk)]
+    table = torch.cat(rows)
+    if path:
+        os.makedirs(cache_dir, exist_ok=True)
+        torch.save(table, path)
+    return table
+
+
+class DeviceBlockInput:
+    """The MTP layer's block input computed on the device right behind a verify pass's HEAD (fused/model
+    DecodeModel(mtp=True).set_draft_input(this)). ``launch(ids_out)`` queues four programs:
+
+      1. IN on the token table   the model's IN kernel (ends_fused.EndsIn) on T with the HEAD's ids as ids (a row
+                                 whose next token is forced takes it from ``set_forced``): F = T[token], the streams
+                                 zero, the coefficient page "post = 1 on stream 0"
+      2. the post-mix            the site alone on the root (MlpLayer.post_program's form): stream 0 = T[token]
+      3. the hidden half         on every chip a fused/projections program of 48 units whose input buffer IS the
+                                 chip's 6 tiles of the hub's x range, where the HEAD's broadcast left the rows'
+                                 final normed hidden; they write the chip's partial [8, 6144] into the hub's
+                                 output range (the units' scalar from the parameter page: one constant today)
+      4. the gather              the MLP half's transport alone (layer_common xfer_hub.cpp: the root's x broadcast
+                                 again, which changes nothing, then every chip's partial summed to the root): F =
+                                 r (h H'^T) on the root's site cores
+    The MTP layer's P1 with post=True then adds F: stream 0 = T[token] + r (h H'^T), the block input.
+    No kernel of its own.
+
+    A DRAFT STEP's block input is the same four programs behind the draft head (``launch_step(i, ids)``): the ids
+    the draft head before it wrote, no forced tokens, the hub's x what that head broadcast (the layer's own
+    output), and the step's own scalar (``step_scales``: a parameter page a step, R_STEPS)."""
+
+    def __init__(
+        self,
+        model,
+        parts: Parts,
+        table: torch.Tensor,
+        fmt="bfp8",
+        scale=R_CONST,
+        fidelity="recommended",
+        step_scales=R_STEPS,
+    ):
+        import ttnn
+        from models.experimental.hy4_preview.fused.ihc_site import layout as ihc_layout
+        from models.experimental.hy4_preview.fused.layer_common import transport as tp
+        from models.experimental.hy4_preview.fused.model import ends_fused as EF
+        from models.experimental.hy4_preview.fused.model.program import HUB_X, PAYLOAD, ROWS
+        from models.experimental.hy4_preview.fused.projections import layout as L
+        from models.experimental.hy4_preview.fused.projections import program as P
+
+        self.model, st, mesh = model, model.st, model.mesh
+        self.st, self.mesh = st, mesh
+        assert model.mtp and st.alias_hub and st.mt is not None
+        chips = mesh.get_num_devices()
+        assert chips == CHIPS and tuple(table.shape) == (model.vocab, HIDDEN)
+        # 1. the token table through the model's IN kernel
+        self.tin = EF.EndsIn(st, table)
+        site = st.site
+        post = torch.zeros(ROWS, 4)
+        post[:, 0] = 1.0
+        coef = ihc_layout.coef_to_page(torch.zeros(ROWS, 4), post, site.lanes)
+        consts = torch.cat([torch.zeros(32, 32 * site.px), coef], dim=1)
+        ttnn.deallocate(self.tin.consts)
+        self.tin.consts = ttnn.from_torch(
+            consts.reshape(1, 1, 32, -1),
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        self.force = EF.id_tensor(mesh)
+        self._forced = [None] * ROWS
+        # 3. the hidden half. Input: the chip's 6 tiles of the hub's x range; output: the hub's output range (both in
+        # the arena, as the MoE's); the parameter page, the statistic tile and the status words small tensors on the hub
+        from models.experimental.hy4_preview.fused.model.program import HUB_OUT
+
+        hub = tuple(st.hub)
+        tiles, tile_bytes = COLUMNS // L.TILE, 2 * L.TILE * ROWS
+        def page(value):  # a parameter page: the rows' scalar
+            meta = tp.core_buffer(mesh, [hub], 2 * L.META_IN_WORDS, ttnn.uint16, width=L.META_IN_WORDS)
+            words = L.meta_words(scale=torch.full((ROWS,), float(value)))
+            ttnn.copy_host_to_device_tensor(
+                ttnn.from_torch(
+                    words.reshape(1, -1),
+                    dtype=ttnn.uint16,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+                ),
+                meta,
+            )
+            return meta
+
+        self.meta = page(scale)
+        self.step_scales = tuple(float(v) for v in step_scales)
+        self.step_metas = [page(v) for v in self.step_scales]
+        self.stat = tp.core_buffer(mesh, [hub], 2 * tile_bytes, ttnn.float32, width=256)
+        self.status = tp.core_buffer(mesh, [hub], 4 * P.STATUS_WORDS, ttnn.uint32, width=16)
+        grid = mesh.compute_with_storage_grid_size()
+        units = hidden_units(parts.hidden_weights(0))
+        # the units' cores: the grid's cores column by column from the far side of the hub's column (any cores do: the
+        # program holds nothing else)
+        order = sorted(
+            ((x, y) for x in range(grid.x) for y in range(grid.y) if (x, y) != hub),
+            key=lambda c: (-abs(c[0] - hub[0]), c[0], c[1]),
+        )
+        cores = order[: len(units)]
+        shards = [
+            P.host_shard(P.unit_stream(hidden_units(parts.hidden_weights(c)), fmt), fmt) for c in range(chips)
+        ]
+        x_base = st.a.at(HUB_X)
+        self.op = P.ProjProgram(
+            mesh,
+            units,
+            x_tiles=tiles,
+            out_tiles=HIDDEN // L.TILE,
+            fmt=fmt,
+            cores=cores,
+            hub=hub,
+            hub_buffers={
+                "x": x_base,
+                "out": st.a.at(HUB_OUT),
+                "stat": tp.address(self.stat),
+                "meta": tp.address(self.meta),
+                "status": tp.address(self.status),
+            },
+            weights=P.mesh_stream(mesh, shards),
+            fidelity=fidelity,
+        )
+        rows, cols = tuple(mesh.shape)
+
+        def hidden(meta):  # the 32 chips' programs with the parameter page ``meta``
+            proj = ttnn.MeshProgramDescriptor()
+            io = None
+            self.op.hub_addr["meta"] = tp.address(meta)
+            for c in range(chips):  # the chip's columns of h: tiles 6 c .. 6 c + 5 of the hub's x range
+                self.op.hub_addr["x"] = x_base + c * tiles * tile_bytes
+                desc, io = self.op.descriptor()
+                coord = ttnn.MeshCoordinate(c // cols, c % cols)
+                proj[ttnn.MeshCoordinateRange(coord, coord)] = desc
+            return (list(io) + [st.a.arena, meta, self.stat, self.status], proj)
+
+        self.proj = hidden(self.meta)
+        self.step_projs = [hidden(m) for m in self.step_metas]
+        self.out_address = st.a.at(HUB_OUT)
+        # 4. the gather: the transport alone (Transport.xfer_program's body, with the root's source an address: the
+        # hub's own x range)
+        t = st.mt
+        sites = [(c.x, c.y) for c in st.site.cores]
+        per = len(sites) // t.parts
+        targets = [sites[k * per : (k + 1) * per] for k in range(t.parts)]
+        gather = ttnn.MeshProgramDescriptor()
+        hx, hy = t.hub_core
+        for coord in t.topo.chips:
+            desc = ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[])
+            rt = ttnn.RuntimeArgs()
+            rt[hx][hy] = (
+                [int(coord == t.topo.root), t.x_address, t.payload_bytes]
+                + t.x_source_args()
+                + [self.out_address]
+                + t.feed_args(coord)
+            )
+            desc.kernels = [
+                ttnn.KernelDescriptor(
+                    kernel_source=str(tp.KERNEL_DIR / "xfer_hub.cpp"),
+                    core_ranges=tp.core_set([t.hub_core]),
+                    compile_time_args=[],
+                    runtime_args=rt,
+                    defines=t.defines,
+                    config=ttnn.DataMovementConfigDescriptor(
+                        processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1
+                    ),
+                    compiler_include_paths=t.include_paths,
+                )
+            ]
+            if t.topo.is_head(coord):
+                t.add_reduce(desc, coord, targets, st.a.f.buffer_address())
+            t.add_sender(desc, coord)
+            gather[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(*coord), ttnn.MeshCoordinate(*coord))] = desc
+        self.gather = ([x for x in t.io() if x is not None] + [st.a.arena, st.a.f], gather)
+        # 2. the site's post-mix alone on the root
+        self.post = model.mtp_state.mlp.post_program()
+        ttnn.synchronize_device(mesh)
+
+    def set_forced(self, tokens) -> None:
+        """tokens[r]: the token row r's fill takes instead of the HEAD's id (a forced next token), or None. A host
+        write only when the set changes."""
+        from models.experimental.hy4_preview.fused.model import ends_fused as EF
+
+        tokens = [None if t is None else int(t) for t in tokens]
+        if tokens != self._forced:
+            EF.write_ids(self.force, tokens, forced=True, vocab=self.model.vocab)
+            self._forced = tokens
+
+    def launch(self, ids) -> None:
+        """Queue the four programs. ids: the id tensor the verify pass's HEAD wrote."""
+        from models.experimental.hy4_preview.fused.model.program import Stack
+
+        self.tin.launch(ids, self.force)
+        Stack.launch([("post", *self.post), ("hidden", *self.proj), ("gather", *self.gather)])
+
+    def launch_step(self, i: int, ids, step=None) -> None:
+        """Queue draft step ``i``'s (0: the first step behind the fill) four programs. ids: the id tensor the
+        draft head before it wrote. step: the draft step's StepInputs (ends_fused.py): its kernel then runs on every
+        chip in the IN program and makes the step's positions and RoPE tiles from the step's page."""
+        from models.experimental.hy4_preview.fused.model.program import Stack
+
+        self.tin.launch(ids, step=step)
+        Stack.launch([("post", *self.post), ("hidden", *self.step_projs[i]), ("gather", *self.gather)])
+
+    def read_status(self) -> dict:
+        """What is not at rest behind a pass: the units' status words of every chip (empty: at rest)."""
+        import ttnn
+
+        out = {}
+        for c, t in enumerate(ttnn.get_device_tensors(self.status)):
+            words = [int(v) & 0xFFFFFFFF for v in ttnn.to_torch(t).flatten().tolist()]
+            try:
+                self.op.check_status(words)  # (the piece's own rule: word 0 is its "ran" mark)
+            except AssertionError as e:
+                out[c] = str(e)[:200]
+        return out

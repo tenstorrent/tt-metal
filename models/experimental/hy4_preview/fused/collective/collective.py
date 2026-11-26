@@ -525,7 +525,22 @@ class Fragment:
 def kernel_defines(wait_limit=DEFAULT_WAIT_LIMIT, timing=False) -> list:
     """The defines of a kernel that includes collective.hpp: the wait bound, and whether it leaves timing stamps.
     A program's sender and landing kernels should agree on them (``Fragment.defines``)."""
-    return [("HY4_COLLECTIVE_WAIT_LIMIT", str(int(wait_limit))), ("HY4_COLLECTIVE_TIMING", "1" if timing else "0")]
+    return [
+        ("HY4_COLLECTIVE_WAIT_LIMIT", str(int(wait_limit))),
+        ("HY4_COLLECTIVE_TIMING", "1" if timing else "0"),
+    ] + interleave_defines()
+
+
+def interleave_defines(interleave=None) -> list:
+    """The sender's define for serving its ready ops packet by packet in turn (kernels/collective_sender.cpp
+    HY4_COLLECTIVE_INTERLEAVE): off unless asked for, or HY4_COLLECTIVE_INTERLEAVE=1 in the environment (then every
+    sender built through kernel_defines: a Fragment's and fused/layer_common's Sender). HY4_COLLECTIVE_BURST: the
+    packets an op sends in one turn (default 1). The other kernels that get the define ignore it."""
+    if interleave is None:
+        interleave = os.environ.get("HY4_COLLECTIVE_INTERLEAVE") == "1"
+    if not interleave:
+        return []
+    return [("HY4_COLLECTIVE_INTERLEAVE", "1"), ("HY4_COLLECTIVE_BURST", os.environ.get("HY4_COLLECTIVE_BURST", "1"))]
 
 
 def append_all_gather(frag: Fragment, site: Site, cb_parity0=None, cb_parity1=None) -> Use:

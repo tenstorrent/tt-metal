@@ -105,7 +105,11 @@ class Sender:
         served=None,
         parse_page=None,
         handovers=None,
+        interleave=None,
     ):
+        # interleave: the sender serves its ready ops packet by packet in turn (collective_sender.cpp
+        # HY4_COLLECTIVE_INTERLEAVE; None: as the environment says, cl.interleave_defines)
+        self.interleave = interleave
         assert handovers is None or served is not None, "hand-over words need the served word"
         self.handovers = None if handovers is None else int(handovers)
         self.op_handovers = []
@@ -199,7 +203,8 @@ class Sender:
             core_ranges=cl.core_set([self.sender_core]),
             compile_time_args=[num_routes],
             # (with connections ttnn.setup_routing_plane_connection adds the fabric's defines itself)
-            defines=cl.kernel_defines(self.wait_limit, False)
+            defines=cl.kernel_defines(self.wait_limit, False)[:2]
+            + cl.interleave_defines(self.interleave)
             + parse_defines
             + ([] if connection_nodes else [tuple(d) for d in ttnn.get_fabric_kernel_defines("Linear")]),
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),

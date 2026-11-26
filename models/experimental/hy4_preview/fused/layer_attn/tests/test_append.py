@@ -422,3 +422,47 @@ def test_latency(mesh_device, mode):
             f"{out[('with the append', False, 8)]:.1f} us with the append (8 per trace); "
             f"{out[('without the append', False, 1)]:.1f} and {out[('with the append', False, 1)]:.1f} as traces of their own"
         )
+
+
+@galaxy
+@pytest.mark.parametrize("mode", ["truncate", "nearest"])
+@pytest.mark.parametrize("rung", list(RUNGS))
+def test_stack_equal(mesh_device, rung, mode):
+    """AttnLayer(append_stack=True) (attn_append_compute.cpp HY4A_APPEND_STACK: the pass tiles stacked four to a tile
+    from the norm's multiplies on) against the default append on the same inputs in one process: each form passes
+    check_append in two steps, and then every chip's finished BF16 rows (all 8 token rows, k_pass | k_rope: what the
+    cast saw) and every byte of the 32 stores must be equal between the two forms."""
+    hf = golden_layer(1)
+    streams = hf["streams_in"][slice(0, 8)].float()
+    got = {}
+    for stack in (False, True):
+        case = AppendCase(mesh_device, mode, chips=RUNGS[rung], append_stack=stack)
+        a = case.a
+        assert a.append_stack == stack
+        a.set_streams(streams)
+        _, _, x = case.golden_x(streams)
+        case.prefill_absent(x.to(torch.bfloat16).float())
+        if A.is_mock():
+            a.run_p1()
+        else:
+            before = case.store_bytes()
+            for step in (1, 2):
+                a.run_p1()
+                ttnn.synchronize_device(mesh_device)
+                check_append(case, before, f"append stack={stack} {rung} step {step}")
+                a.reset_words()
+            got[stack] = (case.store_bytes(), {c: a.read_append(c)["rows"] for c in a.topo.chips})
+        ttnn.deallocate(case.kv)
+        ttnn.deallocate(case.sel)
+        a.release()
+    if A.is_mock():
+        return
+    stores = int((got[False][0] != got[True][0]).sum())
+    bits = lambda t: t.to(torch.bfloat16).view(torch.int16)
+    rows = {c: int((bits(got[False][1][c]) != bits(got[True][1][c])).sum()) for c in got[False][1]}
+    logger.info(
+        f"HY4_MK8A append stack {rung} [{mode}]: bytes of the 32 stores that differ between the stacked and the default "
+        f"append: {stores} of {got[False][0].numel()}; finished BF16 rows (8 x 576 a chip) that differ: "
+        f"{sum(rows.values())} of {len(rows) * 8 * 576} on {len(rows)} chips"
+    )
+    assert stores == 0 and not any(rows.values()), (stores, {c: n for c, n in rows.items() if n})

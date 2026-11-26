@@ -18,17 +18,14 @@ What the model's interface gives (used here): ``tables=True`` (the readers, both
 tables), ``identity_frames`` / its two ``Store`` objects (a conversation's pool frames and a table from them),
 ``table_tensors`` (the four L1 tensors), ``bind_row(row, position)`` (a row's next position).
 
-What it does not give, and ``Blocks`` does by hand:
-  one conversation on several rows   ``DecodeModel.set_tables`` asserts "a frame is in two rows' tables" (one row a
-                conversation). ``Blocks.bind`` writes the same four tensors from the same Store tables without that
-                assertion when rows share frames (and calls set_tables itself when none do).
+A group is rows with the same frame list in ``set_tables``. What ``Blocks`` adds:
   a block's positions                the model's bookkeeping is one next position a ROW: ``Blocks.step`` calls
                 bind_row for every row of the plan before the pass (row j of a block at P + j).
+  the plan's check                   no position of a conversation twice in a pass (the key writer's status 0xDE).
 """
 
 from __future__ import annotations
 
-import ttnn
 from models.experimental.hy4_preview.fused.mtp import plan as P
 
 
@@ -50,24 +47,8 @@ class Blocks:
             assert list(slots) == list(range(n)), "without frame tables row r is on slot r"
             return
         ids = [model.identity_frames(s) for s in slots]
-        if len(set(slots)) == n:
-            model.set_tables(ids)  # (the model's own call: no two rows share a frame)
-        else:
-            latent = [v for row in ids for v in model.lat_store.table(row)]
-            keys = [v for row in ids for v in model.key_store.table(row)]
-            st = self.st
-            assert [t is u for t, u in zip(model.table_tensors(), self._tensors())] == [True] * 4
-            st.a.sm.frame_tables.write(latent)  # sparse_mla's row reader
-            st.a.frames.write(latent)  # the latent append (both program sets: one tensor)
-            st.af.key_frames.write(keys)  # the key append of the full layers
-            st.scan.frame_tables.write(keys)  # the scan's key reader
-            ttnn.synchronize_device(model.mesh)
-            model._bound = ids  # (what the model's own position check reads: the frames a row's table maps)
+        model.set_tables(ids)  # (rows of a group carry the same frame list)
         self.slots = list(slots)
-
-    def _tensors(self):
-        st = self.st
-        return [st.a.sm.frame_tables.tensor, st.a.frames.tensor, st.af.key_frames.tensor, st.scan.frame_tables.tensor]
 
     def bind_layout(self, layout: P.Layout, group_slots) -> None:
         """Group g of the layout on store slot group_slots[g]; rows behind the last group keep a slot of their own
@@ -101,6 +82,13 @@ class Blocks:
                     model.bind_row(r, row.position)
                 else:
                     model._next[r] = row.position  # (a model without tables: reset_row / its own steps only)
+        if getattr(model, "feed", None) is not None:
+            # the rows of a block advance by its width on the device: a next block of the same width behind an
+            # all-accepted one then needs no write of the step page
+            advance = [1] * len(plan.rows)
+            for first, n in plan.blocks.values():
+                advance[first : first + n] = [n] * n
+            model.set_advance(advance)
         if probe is not None:
             ids = model.step_probed(tokens, positions, after=probe)
             return (ids, model.read_logits()) if want_logits else ids
