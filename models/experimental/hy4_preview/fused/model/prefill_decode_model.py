@@ -119,12 +119,15 @@ class PrefillDecodeModel:
         stores=None,
         shared_layers=(),
         pool_frames=None,
+        work_mb=None,
     ):
         """pool_frames: None: every row's conversation in place in the stack's caches (8 rows of max_positions).
         A number or "auto": the workbench + pool form (the module docstring): the stack's caches are one slot of
         max_positions positions, the pool has that many frames of 8,192 positions ("auto": what the DRAM has free
         beside the stack, the decode range and a pass's work area; at most 8 x max_positions / 8,192: the key store's
         frames), and max_positions is the longest conversation (the scan's stripe rows).
+        work_mb: the DRAM a chip that must be free for the stack's capture (default: PREFILL_WORK_MB of the depth,
+        plus SHARED_WORK_MB with shared layers); what pool_frames="auto" leaves beside the pool, plus its margin.
         shared_layers: MoE layers whose routed experts exist ONCE (fused/moe/shared.py SharedLayers): their gate | up
         and down tensors (fused/moe/prepare.py format 2, under HY4_SHARED_STREAMS) are loaded first, the stack reads
         them through per-expert views (its MoE of that layer runs sliced: tt/hy4/shared_experts.py; it loads no
@@ -172,6 +175,8 @@ class PrefillDecodeModel:
             t_stack = time.perf_counter() - t0
             self.reserve = RS.DramReserve(mesh_device, reserve // banks)
             need = PREFILL_WORK_MB.get(self.layers, 960) + (SHARED_WORK_MB if self.shared_layers else 0)
+            if work_mb is not None:
+                need = int(work_mb)
             if self.pooled:
                 stores = self._make_pool(stores, int(max_positions), pool_frames, need)
             if not is_mock():
