@@ -38,7 +38,7 @@ def test_defaults_without_any_variable():
         "fused_hc": True,
         "moe_decode_l1": True,
         "moe_decode_glue": True,
-        "fused_router_tail": False,
+        "fused_router_tail": True,
         "fused_projections": True,
         "ngram_preload": True,
         "ngram_preload_wait_s": 300,

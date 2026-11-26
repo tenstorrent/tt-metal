@@ -16,7 +16,7 @@ module is the only Flash-Next code that reads these environment variables (tests
 | QWEN38_FUSED_HC               | fused hyper-connection programs in decode  | 1       |
 | QWEN38_MOE_DECODE_L1          | decode MoE routed-path intermediates in L1 | 1       |
 | QWEN38_MOE_DECODE_GLUE        | decode MoE: split view, k-sum as a matmul  | 1       |
-| QWEN38_FUSED_ROUTER_TAIL      | decode MoE router tail as one program      | 0       |
+| QWEN38_FUSED_ROUTER_TAIL      | decode MoE router tail as one program      | 1       |
 | QWEN38_FUSED_PROJ             | fused attention / GDN input projections    | 1       |
 | QWEN38_NGRAM_PRELOAD          | n-gram table into the page cache at start  | 1       |
 | QWEN38_NGRAM_PRELOAD_WAIT_S   | most seconds startup waits for the preload | 300     |
@@ -75,8 +75,9 @@ FUSED_HC_ENV = "QWEN38_FUSED_HC"
 MOE_DECODE_L1_ENV = "QWEN38_MOE_DECODE_L1"
 MOE_DECODE_GLUE_ENV = "QWEN38_MOE_DECODE_GLUE"
 # Decode MoE router tail as one program (tt/fused/router_tail.py): softmax, top-k, renormalization and the casts /
-# layouts after the router matmul, instead of ~10 programs with a single-core gather. Off by default until the
-# traced full-model check (slot decode test, bench) is done.
+# layouts after the router matmul, instead of ~10 programs with a single-core gather. On by default: replay matches
+# eager, the traced slot decode matches HF, serving compiles nothing after start-up, and decode at ISL 8192 / batch 32
+# takes 76.0 ms per step against 78.0 ms with the multicore router (same code, 2026-11-26).
 FUSED_ROUTER_TAIL_ENV = "QWEN38_FUSED_ROUTER_TAIL"
 # One input-projection matmul per layer: the GDN's [qkv | z | a | b] and the one-user-per-chip attention's
 # [q | k | v | gate] weights, interleaved in DRAM (Galaxy sets no DRAM-sharded weights, which used to turn both off).
@@ -356,7 +357,7 @@ class RunConfig:
     fused_hc: bool = True
     moe_decode_l1: bool = True
     moe_decode_glue: bool = True
-    fused_router_tail: bool = False
+    fused_router_tail: bool = True
     fused_projections: bool = True
     ngram_preload: bool = True
     ngram_preload_wait_s: int = DEFAULT_NGRAM_PRELOAD_WAIT_S
@@ -441,7 +442,7 @@ class RunConfig:
             fused_hc=fused_hc,
             moe_decode_l1=env_flag(MOE_DECODE_L1_ENV, default=True, environ=environ),
             moe_decode_glue=env_flag(MOE_DECODE_GLUE_ENV, default=True, environ=environ),
-            fused_router_tail=env_flag(FUSED_ROUTER_TAIL_ENV, environ=environ),
+            fused_router_tail=env_flag(FUSED_ROUTER_TAIL_ENV, default=True, environ=environ),
             fused_projections=env_flag(FUSED_PROJ_ENV, default=True, environ=environ),
             ngram_preload=env_flag(NGRAM_PRELOAD_ENV, default=True, environ=environ),
             ngram_preload_wait_s=int(_environ(environ).get(NGRAM_PRELOAD_WAIT_ENV) or cls.ngram_preload_wait_s),

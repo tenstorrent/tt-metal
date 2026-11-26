@@ -98,9 +98,10 @@ def test_the_fused_tail_takes_only_the_decode_shape(logits, n_experts, top_k, no
     assert rt.supports(logits, n_experts=n_experts, top_k=top_k, norm_topk_prob=norm) is ok
 
 
-def test_the_switch_is_off_by_default_and_reaches_the_moe_args():
+def test_the_switch_is_on_by_default_and_reaches_the_moe_args():
     assert rc.FUSED_ROUTER_TAIL_ENV in rc.SWITCH_ENVS
-    assert rc.RunConfig.from_env({}).fused_router_tail is False
+    assert rc.RunConfig.from_env({}).fused_router_tail is True
+    assert rc.RunConfig.from_env({rc.FUSED_ROUTER_TAIL_ENV: "0"}).fused_router_tail is False
     config = rc.RunConfig.from_env({rc.FUSED_ROUTER_TAIL_ENV: "1"})
     args = SimpleNamespace()
     config.apply_to_args(args)
