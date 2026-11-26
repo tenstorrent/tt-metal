@@ -99,3 +99,74 @@ def test_hidden_chip(device, parts, chip):
     a = check(f"{label} vs exact arithmetic on the stored weights", rounded, out, prefix="HY4_G50D")
     b = check(f"{label} vs the fp32 share", exact, out, 0.999, prefix="HY4_G50D")
     logger.info(f"HY4_G50D {label}: (pcc, relative rms, gain) against the stored weights {a}, against fp32 {b}; {len(op.units)} units")
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The four programs of the block input on 32 chips, behind a verify pass of the model
+# ---------------------------------------------------------------------------------------------------------------
+from models.experimental.hy4_preview.tt import prefill_bridge as _pb  # noqa: E402
+
+galaxy = pytest.mark.parametrize(
+    "device_params, mesh_device", [(dict(_pb.device_params(), trace_region_size=64 << 20), (8, 4))], indirect=True, ids=["8x4"]
+)
+WEIGHTS = os.environ.get("HY4_MTP_TABLE_DIR", "/mnt/data/zni/hy4/kernel/weights/mtp")
+
+
+@galaxy
+def test_block_device(mesh_device, parts):
+    """DeviceBlockInput behind three plain passes of DecodeModel(mtp=True) at HY4_BI_LAYERS (6) layers, launched by
+    hand (not as the model's draft tail), then read on the root: the streams must be (T[token], 0, 0, 0) exactly
+    (rows 0 .. 3: the HEAD's id; rows 4 .. 7: a forced token) and F the hidden half r (h H'^T) of the hidden the
+    HEAD broadcast (read from the root's hub), against exact arithmetic on the stored weights and against fp32."""
+    import ttnn
+    from models.experimental.hy4_preview.fused.model.program import is_mock
+    from models.experimental.hy4_preview.fused.mtp.spec_model import SpecDecodeModel
+    from models.experimental.hy4_preview.fused.projections import layout as L
+    from models.experimental.hy4_preview.fused.projections import prepare as PP
+    from models.experimental.hy4_preview.fused.projections.tests.harness import check
+
+    layers = int(os.environ.get("HY4_BI_LAYERS", "6"))
+    label = f"block input on the device [{layers} layers, 32 chips]"
+    model = SpecDecodeModel(mesh_device, layers=layers, max_positions=8192, trace=False, mlp_split="tp8g4")
+    if is_mock():
+        table = torch.zeros(model.vocab, BI.HIDDEN, dtype=torch.bfloat16)
+    else:
+        table = BI.token_table(parts, PP.checkpoint_tensors(["model.embed_tokens.weight"])[0], WEIGHTS)
+    block = BI.DeviceBlockInput(model, parts, table)
+    path = f"{REC}/C/seq0_greedy.pt"
+    if not os.path.isfile(path):
+        pytest.skip(f"no recording {path}")
+    ids = [int(v) for v in torch.load(path, weights_only=False)["input_ids"]]
+    rows = [ids[100 + 37 * r : 103 + 37 * r] for r in range(8)]
+    for s in range(3):
+        out = model.step([rows[r][s] for r in range(8)], [s] * 8)
+    forced = [None] * 4 + [ids[300 + r] for r in range(4)]
+    block.set_forced(forced)
+    if is_mock():
+        block.launch(model.ids_out)
+        logger.info(f"HY4_G50D {label}: compiled on the mock; L1 tensors {model.st.l1_bytes()} B per core")
+        return
+    hidden = model.read_hidden()
+    block.launch(model.ids_out)
+    ttnn.synchronize_device(mesh_device)
+    status = {**model.st.status(), **{("block", c): v for c, v in block.read_status().items()}}
+    assert not status, f"{label}: not at rest: {str(status)[:600]}"
+    streams, f = model.st.read_streams(), model.st.read_root()["f"]
+    tokens = [forced[r] if forced[r] is not None else out[r] for r in range(8)]
+    want_t = table[torch.tensor(tokens)].float()
+    same_rows = [bool(torch.equal(streams[r, 0], want_t[r])) for r in range(8)]
+    rest = float(streams[:, 1:].abs().max())
+    scale = BI.R_CONST
+    exact = scale * (hidden @ parts.Hf.t())
+    rounded = scale * sum(
+        hidden[:, c * BI.COLUMNS : (c + 1) * BI.COLUMNS] @ L.stored_stream(parts.hidden_weights(c), "bfp8", 1, False)
+        for c in range(BI.CHIPS)
+    )
+    a = check(f"{label} F vs exact arithmetic on the stored weights", rounded, f, prefix="HY4_G50D")
+    b = check(f"{label} F vs the fp32 hidden half", exact, f, 0.999, prefix="HY4_G50D")
+    logger.info(
+        f"HY4_G50D {label}: the HEAD's ids {out}, fill tokens {tokens}; stream 0 = the table row of the fill token, bit for "
+        f"bit, on rows {same_rows}; streams 1 .. 3 largest magnitude {rest}; F (the hidden half gathered from 32 chips) "
+        f"(pcc, relative rms, gain) against the stored weights {a}, against fp32 {b}; every word at rest"
+    )
+    assert all(same_rows) and rest == 0.0

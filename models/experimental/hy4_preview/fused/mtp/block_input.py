@@ -286,6 +286,8 @@ class DeviceBlockInput:
         out = {}
         for c, t in enumerate(ttnn.get_device_tensors(self.status)):
             words = [int(v) & 0xFFFFFFFF for v in ttnn.to_torch(t).flatten().tolist()]
-            if any(words[:16]):
-                out[c] = [hex(v) for v in words[:16]]
+            try:
+                self.op.check_status(words)  # (the piece's own rule: word 0 is its "ran" mark)
+            except AssertionError as e:
+                out[c] = str(e)[:200]
         return out
