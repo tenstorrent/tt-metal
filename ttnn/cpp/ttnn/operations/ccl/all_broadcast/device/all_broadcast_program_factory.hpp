@@ -9,6 +9,12 @@
 #include <tt-metalium/workload/legacy/workload_descriptor.hpp>
 
 namespace ttnn::prim {
+// With a tiled interleaved input and output, the program copies the pages in
+// per-link ranges that are runtime args, so one program serves every row
+// count, and the hash leaves the rows out. A sharded output's accessor takes
+// its shard and tensor shapes as compile-time args, which follow the rows.
+bool all_broadcast_program_is_row_free(const AllBroadcastParams& operation_attributes, const Tensor& input);
+
 struct AllBroadcastProgramFactory {
     // Declarative workload-scoped factory (Contract 2).
     //
@@ -26,13 +32,22 @@ struct AllBroadcastProgramFactory {
     //      sharing one across the mesh.
     //
     // Buffer base addresses are bound via emplace_runtime_args() so the
-    // framework patches them through the fast cache-hit path; no manual
-    // override_runtime_arguments() hook is required.
+    // framework patches them on a cache hit. For a row-free program,
+    // override_runtime_arguments() also rewrites the page ranges.
     static tt::tt_metal::WorkloadDescriptor create_workload_descriptor(
         const AllBroadcastParams& operation_attributes,
         const Tensor& input,
         std::vector<Tensor>& output_tensors,
         const ttnn::MeshCoordinateRangeSet& tensor_coords);
+
+    // On a cache hit of a row-free program, rewrites each link's page range,
+    // which changes with the rows. Does nothing for any other program.
+    static void override_runtime_arguments(
+        tt::tt_metal::Program& program,
+        const AllBroadcastParams& operation_attributes,
+        const Tensor& input,
+        std::vector<Tensor>& output_tensors,
+        const std::optional<ttnn::MeshCoordinate>& mesh_coordinate);
 };
 
 }  // namespace ttnn::prim
