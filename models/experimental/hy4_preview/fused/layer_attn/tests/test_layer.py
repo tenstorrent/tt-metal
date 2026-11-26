@@ -582,6 +582,65 @@ def test_replays(mesh_device, order):
 
 
 @galaxy
+def test_slow_chip(mesh_device):
+    """Which chip is P2's slowest, and is it the same one from replay to replay? P1 + P2 as ONE trace (stamped
+    build), 8 rows, 2,048 picks a row spread over the chips; HY4_ATTN_REPLAYS (default 16) blocking replays with a
+    read of every chip's stamps after each. Per replay: the chips with the latest "partial handed to the reduce",
+    their own-partial, column-stage and row-stage times beside the median chip's; at the end how often each chip was
+    the last and each chip's mean over the replays (the mesh as 8 rows x 4 columns)."""
+    replays = int(os.environ.get("HY4_ATTN_REPLAYS", "16"))
+    case = spread_case(mesh_device, timing=True)
+    a = case.a
+
+    def step():
+        a.run_p1()
+        a.run_p2()
+
+    step()
+    if A.is_mock():
+        return
+    ttnn.synchronize_device(mesh_device)
+    assert not a.status(), f"words not at rest after a step: {a.status()}"
+    from models.experimental.hy4_preview.fused.layer_attn.tests.test_p2 import us
+
+    trace_id, _ = tracing.capture(mesh_device, step)
+    names = ("own partial", "column partials in", "row partials in", "ctx written", "post released", "partial handed")
+    last, sums = {}, {c: [0.0] * len(names) for c in a.topo.chips}
+    try:
+        for i in range(replays):
+            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+            ttnn.synchronize_device(mesh_device)
+            words = a.t.read_words()
+            five = lambda c, core: [int(v) for v in a.t.core_words(words[c], core)[[8, 9, 10, 11, 15]]]
+            per = {}
+            for c in a.topo.chips:
+                hub = five(c, A.POST_HUB)
+                merges = [five(c, m) for m in A.MERGE]
+                per[c] = [max(us(m[k] - m[0]) for m in merges) for k in (1, 2, 3, 4)] + [
+                    us(hub[2] - hub[0]),
+                    us(hub[4] - hub[0]),
+                ]
+                sums[c] = [x + y for x, y in zip(sums[c], per[c])]
+            order = sorted(a.topo.chips, key=lambda c: -per[c][-1])
+            med = [statistics.median(per[c][k] for c in a.topo.chips) for k in range(len(names))]
+            last[order[0]] = last.get(order[0], 0) + 1
+            logger.info(
+                f"HY4_MK8A slow chip replay {i}: median chip {[round(v, 1) for v in med]} ({', '.join(names)}); the "
+                f"three latest: " + "; ".join(f"{c} {[round(v, 1) for v in per[c]]}" for c in order[:3])
+            )
+    finally:
+        ttnn.release_trace(mesh_device, trace_id)
+    logger.info(f"HY4_MK8A slow chip: over {replays} replays the last chip was: {sorted(last.items(), key=lambda kv: -kv[1])}")
+    for k, name in enumerate(names):
+        grid = [[sums[(r, c)][k] / replays for c in range(a.topo.mesh_shape[1])] for r in range(a.topo.mesh_shape[0])]
+        logger.info(
+            f"HY4_MK8A slow chip: mean over the replays of '{name}' (us after the chip's P2 kernels started), mesh rows x "
+            f"columns: {[[round(v, 1) for v in row] for row in grid]}"
+        )
+    assert not a.status(), f"words not at rest after the replays: {a.status()}"
+
+
+@galaxy
 def test_latency(mesh_device):
     """P1 + P2 as one trace on 32 chips, 8 rows: per call with 1 and 8 steps per trace, without and with stamps."""
     out = {}
@@ -647,6 +706,9 @@ def test_latency(mesh_device):
         assert not status, f"words not at rest after the traces: {status}"
         if timing:
             stage_times(case, f"layer latency [{FID}] P2")
+            from models.experimental.hy4_preview.fused.layer_attn.tests.test_p1 import unit_times
+
+            unit_times(a, [a.topo.root, a.topo.chips[-1]], [("post", a.post)], f"layer latency [{FID}] P2")
         ttnn.deallocate(case.kv)
         ttnn.deallocate(case.sel)
         a.release()

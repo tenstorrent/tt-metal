@@ -11,6 +11,14 @@
 //               chip's head group): bit i of A_COLMASK on the 8 merge cores
 //   X4 row      A_ROWARR counted (the chip of mesh column i in this chip's row): bit i of A_ROWMASK on the 8 merge
 //               cores
+// HY4A_EARLY_Q (program.py AttnLayer(early_queries=True)): X3's arrivals are counted per SOURCE, the chip of mesh
+// column j of head group i's row in this core's word j (words 0..3 of a merge core, which has no other use for
+// them; the sender reports an op that was never handed over 12 words behind its counter, words 12..15, which are
+// free here as well). The relay turns each into bit j of A_QGO on the group's attention cores as it comes, so that
+// they read that chip's pieces of their query pages while the other chips' queries are still on the fabric
+// (sm_attn_io.cpp SM_LAYER_EARLY: a page is 288 reads of 32 B, 68 ns each, 20 us after the last landing otherwise).
+// The first argument is then the mask of the sources that take part; the bits of the others (their queries are the
+// host's) go out at the start.
 // The three are polled in one loop. The wait is bounded (HY4L_WAIT_LIMIT polls without progress): a relay that
 // gives up leaves its code and what was still missing in this core's status word and ends; the readers run into
 // their own bounded waits.
@@ -38,11 +46,30 @@ void kernel_main() {
             noc_semaphore_inc(get_noc_addr(core & 0xFFFF, core >> 16, hy4a::word_addr(word)), value);
         }
     };
+#ifdef HY4A_EARLY_Q
+    constexpr uint32_t SOURCES = 4;
+    uint32_t q_left = q_need & 0xFu;  // the sources still to land
+    if ((~q_need & 0xFu) != 0) {
+        to_all(ATT, hy4a::A_QGO, ~q_need & 0xFu);
+    }
+    q = q_left != 0;
+#endif
 
     uint32_t polls = 0;
     while (q || col || row) {
         invalidate_l1_cache();
         bool progress = false;
+#ifdef HY4A_EARLY_Q
+        for (uint32_t j = 0; q && j < SOURCES; ++j) {
+            if (((q_left >> j) & 1u) != 0 && hy4a::word(j)[0] >= 1) {
+                hy4a::take_word(j, 1);
+                to_all(ATT, hy4a::A_QGO, 1u << j);
+                q_left &= ~(1u << j);
+                q = q_left != 0;
+                progress = true;
+            }
+        }
+#else
         if (q && hy4a::word(hy4a::A_QARR)[0] >= q_need) {
             if (q_need != 0) {
                 hy4a::take_word(hy4a::A_QARR, q_need);
@@ -51,6 +78,7 @@ void kernel_main() {
             q = false;
             progress = true;
         }
+#endif
         if (col && hy4a::word(hy4a::A_COLARR)[0] >= 1) {
             hy4a::take_word(hy4a::A_COLARR, 1);
             to_all(MERGE, hy4a::A_COLMASK, 1u << index);

@@ -8,7 +8,8 @@
 //   1. the parameter page's row scales are set to 1 (x arrives normalised: the root applies the norm), and the
 //      last word of the statistic tile to a sentinel.
 //   2. wait (bounded) for x in this core's x buffer: word W_X, counted by the root chip's sender; take it off.
-//   3. the piece's hub: x and the parameter page to the group's cores, release.
+//   3. the piece's hub: x and the parameter page to the group's cores, release. (Its word loops, the status words
+//      and the copy of the parameter page, run in step 1: hy4_proj_hub_prepare needs nothing of x.)
 //   4. wait (bounded) until every output unit has written its tiles into this core's output buffer (word 1 of the
 //      piece's go tensor), and until the statistic tile has landed: a unit counts itself BEFORE it writes its
 //      statistic tile (proj_writer.cpp), so the count alone does not say the tile is there; the tile's last word
@@ -77,12 +78,13 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* stat = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stat_addr);
     constexpr uint32_t stat_last = hy4proj::ROW_TILE_BYTES_F32 / 4 - 1;
     stat[stat_last] = 0xFFFFFFFFu;
+    hy4_proj_hub_prepare();
 
     if (hy4l::wait_word(hy4l::W_X, 1, hy4l::ST_X)) {
         hy4l::take_word(hy4l::W_X, 1);
     }
     hy4l::stamp(1);
-    hy4_proj_hub_main();
+    hy4_proj_hub_send();
     hy4l::stamp(2);
     hy4l::wait_address(done_addr, n_out, hy4a::ST_UNITS);
     {

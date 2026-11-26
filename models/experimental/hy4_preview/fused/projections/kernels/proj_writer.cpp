@@ -15,10 +15,23 @@
 //    written when the word equals their number), or by multicast to every core's activation buffer (then the group's
 //    counter is incremented by multicast). A statistic tile (FIN_STAT) goes to the hub's statistic buffer.
 //
+// HY4_UNIT_SCALE_ONE (a define; fused/layer_attn sets it: its hubs give every unit a row scale of 1, the input
+// arrives normalised): the constant page is built BEFORE the wait for the release, with 1.0 for the scales and zero
+// lanes, so that after the release only the 64 lane sums of a FIN_NORM / FIN_NORM_ROPE unit are copied (the page's
+// 512 word stores are otherwise between the release and the unit's matmul: about 3 us).
+//
+// Unicast hand-over (ProjProgram(act_unicast=True); runtime argument 9 = the number of consumers, then their NoC
+// x | y << 16): a unit that feeds the activation buffer writes its tiles to the cores that read them and counts on
+// those cores only, instead of a multicast over the group's rectangle. Several first-stage units end together, and
+// a multicast issued while other cores multicast over the same rectangle can take 5 to 60 us to be acknowledged
+// (fused/README.md, the multicast lesson): in the layer's query group one of a chip's four nope units was seen
+// 5 us behind the others, and its head's absorption with it.
+//
 // Every wait on another core and on the NOC is bounded (proj_dm.hpp): a unit that times out reports in the hub's
 // status words and carries on with what it has, so the program always ends.
 //
-// runtime args: [out_tile0, out_addr, status_addr, wait_idx, wait_need, ctr_idx, stat_addr, go_addr, done_word]
+// runtime args: [out_tile0, out_addr, status_addr, wait_idx, wait_need, ctr_idx, stat_addr, go_addr, done_word,
+//                consumers (0: the multicast), then per consumer its NoC x | y << 16]
 // compile-time args: [cb_in, cb_meta, cb_ctl (unused), cb_sc, cb_out, cb_stat, cb_act, in_push, n_blocks, fin, ct,
 // dst_act,
 //                     hub_x, hub_y, mc_x0, mc_y0, mc_x1, mc_y1, mc_dests]
@@ -70,6 +83,27 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(go_addr);
     volatile tt_l1_ptr uint32_t* ctr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_l1 + hy4proj::META_CTR);
 
+#ifdef HY4_UNIT_SCALE_ONE
+    constexpr bool has_lanes = fin == hy4proj::FIN_NORM || fin == hy4proj::FIN_NORM_ROPE;
+    if constexpr (has_const) {
+        volatile tt_l1_ptr uint32_t* page = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_sc));
+#if ROWS == 8
+        for (uint32_t i = 0; i < ROWS * 16; ++i) {
+            page[i] = 0x3F800000u;  // 1.0f: face 0 row r = scale[r]
+        }
+        for (uint32_t i = ROWS * 16; i < 2 * ROWS * 16; ++i) {
+            page[i] = 0;  // rows 8 + r: the lane sums (below, for the units that read them)
+        }
+#else
+        for (uint32_t i = 0; i < ROWS * 16; ++i) {
+            page[i] = 0x3F800000u;
+        }
+        for (uint32_t i = 0; i < ROWS * 16; ++i) {
+            page[512 + i] = 0;
+        }
+#endif
+    }
+#endif
     const bool released = hy4proj::wait_ge(go, 1);
     if (released) {
         go[0] = 0;  // consumed: the word is zero again for the next run
@@ -86,6 +120,25 @@ void kernel_main() {
     const uint32_t t0 = hy4proj::now();
 #endif
 
+#ifdef HY4_UNIT_SCALE_ONE
+    if constexpr (has_const) {
+        if constexpr (has_lanes) {
+            volatile tt_l1_ptr uint32_t* page = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_sc));
+            volatile tt_l1_ptr uint32_t* lanes =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_l1 + hy4proj::PARAM_LANES);
+            for (uint32_t r = 0; r < ROWS; ++r) {
+                for (uint32_t l = 0; l < hy4proj::LANES; ++l) {
+#if ROWS == 8
+                    page[(8 + r) * 16 + 2 * l] = lanes[r * hy4proj::LANES + l];
+#else
+                    page[512 + r * 16 + 2 * l] = lanes[r * hy4proj::LANES + l];
+#endif
+                }
+            }
+        }
+        cb_push_back(cb_sc, 1);
+    }
+#else
     if constexpr (has_const) {
         // FP32 [32, 32] page: face 0 row r = scale[r] on all 16 columns; row 8 + r = the lane sums of token row r on
         // the even columns
@@ -115,6 +168,7 @@ void kernel_main() {
         }
         cb_push_back(cb_sc, 1);
     }
+#endif
 
     bool timed_out = false;
     if (wait_idx != hy4proj::NO_WAIT) {
@@ -126,7 +180,22 @@ void kernel_main() {
     bool send_failed = !hy4proj::write_buf_free();
     if constexpr (dst_act) {
         const uint32_t act_l1 = get_write_ptr(cb_act);  // the same address on every core
-        if (!send_failed) {
+        const uint32_t consumers = get_arg_val<uint32_t>(9);
+        if (!send_failed && consumers != 0) {
+            for (uint32_t i = 0; i < consumers; ++i) {
+                const uint32_t core = get_arg_val<uint32_t>(10 + i);
+                noc_async_write(
+                    get_read_ptr(cb_out),
+                    get_noc_addr(core & 0xFFFF, core >> 16, act_l1 + out_tile0 * hy4proj::ROW_TILE_BYTES),
+                    out_bytes);
+            }
+            send_failed = !hy4proj::writes_flushed();
+            for (uint32_t i = 0; !send_failed && i < consumers; ++i) {
+                const uint32_t core = get_arg_val<uint32_t>(10 + i);
+                noc_semaphore_inc(
+                    get_noc_addr(core & 0xFFFF, core >> 16, meta_l1 + hy4proj::META_CTR + 4 * ctr_idx), 1);
+            }
+        } else if (!send_failed) {
             send_failed = !hy4proj::grid_mcast_write(
                               get_read_ptr(cb_out),
                               mc_x0,
