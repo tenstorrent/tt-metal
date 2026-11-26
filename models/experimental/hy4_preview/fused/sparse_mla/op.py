@@ -142,7 +142,11 @@ class LayerIo:
         own_group,
         keep_out=False,
         mask=None,
+        stamps=None,
     ):
+        # stamps (measurement): L1 address, the same on every attention core, of 4 persistent words for the io
+        # kernel's wall-clock stamps (kernels/sm_attn_io.cpp SM_STAMP); None: none, the kernel's text as it is
+        self.stamps = None if stamps is None else int(stamps)
         self.mask = None if mask is None else int(mask)
         self.arena, self.final_offset = arena, int(final_offset)
         self.q_go, self.q_landing, self.local_word, self.group_words = (
@@ -569,6 +573,8 @@ class SparseMla:
         )
         if layer_io is not None:
             io_defines += [("SM_LAYER", "1")] + ([("SM_LAYER_OUT", "1")] if layer_io.keep_out else [])
+            if layer_io.stamps is not None:
+                io_defines += [("SM_STAMP", f"{layer_io.stamps}u")]
             sender = noc(layer_io.sender_core)
             io_rt += [layer_io.own_group, sender.x, sender.y]
             for core in layer_io.merge_cores:

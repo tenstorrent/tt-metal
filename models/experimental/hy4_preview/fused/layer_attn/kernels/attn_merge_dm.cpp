@@ -32,6 +32,7 @@
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
+#include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
 
 #include "attn_common.hpp"
 #ifdef HY4A_FIXED_ORDER
@@ -164,14 +165,19 @@ void kernel_main() {
         // The sink peer, built here from 8 runtime arguments while the attention cores still work: max = the head's
         // sink / scale, sum = 1, O = 0. In an [8, 32] tile's memory the first 128 values are columns 0..15 of the 8
         // rows: row h's columns 0 (max) and 1 (sum) are one 32-bit word, at word 8 h.
+        // (O's 16 tiles are zeroed by one NoC zero write, not by 2,048 word stores of this processor: 13 ns a word)
         cb_reserve_back(cb_sink, PART_TILES);
+        Noc noc;
+        experimental::CB sink(cb_sink);
+        noc.async_write_zeros(sink, O_TILES * TINY, {.offset_bytes = TINY});
         volatile tt_l1_ptr uint32_t* peer = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_sink));
-        for (uint32_t i = 0; i < PART_BYTES / 4; ++i) {
+        for (uint32_t i = 0; i < TINY / 4; ++i) {
             peer[i] = 0;
         }
         for (uint32_t h = 0; h < 8; ++h) {
             peer[8 * h] = (get_arg_val<uint32_t>(SINK_ARGS + h) & 0xFFFFu) | (0x3F80u << 16);
         }
+        noc.write_zeros_l1_barrier();
         cb_push_back(cb_sink, PART_TILES);
     }
 #endif

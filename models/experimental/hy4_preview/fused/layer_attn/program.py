@@ -550,6 +550,7 @@ class AttnLayer:
         proj_ring=None,
         unit_scale_one=None,
         site_kw=None,
+        col_order=None,
     ):
         """parse_only: every chip's sender is built parse-only (layer_common Sender(parse_page=...)): it writes its
         argument table as it read it to arena offset A_PARSE on the sender core and sends nothing; ``parsed`` then
@@ -776,6 +777,16 @@ class AttnLayer:
                 device=mesh_device,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
+        # col_order (8 rows): the order in which a chip serves its 7 column ops of X4 (col_sequence). "index": head
+        # group 0 first on every chip (every chip of a column then sends to the SAME destination at the same time:
+        # the chip of mesh row g gets its 7 payloads g-th, over its two links, and mesh row 7 ends the stage);
+        # "rot": the chip of mesh row r serves r + 1, r + 2, ..: at any time every chip of the column receives ONE
+        # payload; "alt": r + 1, r - 1, r + 2, r - 2, .., alternating the two directions of the column ring.
+        # None: the environment's HY4_ATTN_COL_ORDER, else "index".
+        import os as _os
+
+        self.col_order = col_order or _os.environ.get("HY4_ATTN_COL_ORDER", "index")
+        assert self.col_order in ("index", "rot", "alt"), self.col_order
         self._check_cores()
         self._programs = {}
         self._shadow = None
@@ -1656,6 +1667,21 @@ class AttnLayer:
         cols = [k for k in range(self.topo.mesh_shape[1]) if k != c and (r, k) in self.topo.chips]
         return rows, cols
 
+    def col_sequence(self, r):
+        """The 7 other head groups (mesh rows of the column) in the order the chip of mesh row ``r`` serves its
+        column ops of X4 (AttnLayer(col_order=))."""
+        n = self.topo.mesh_shape[0]
+        if self.col_order == "index" or self.rows != L.ROWS:
+            return [g for g in range(n) if g != r]
+        if self.col_order == "rot":
+            return [(r + k) % n for k in range(1, n)]
+        seq = []
+        for k in range(1, n // 2 + 1):
+            for g in ((r + k) % n, (r - k) % n):
+                if g != r and g not in seq:
+                    seq.append(g)
+        return seq
+
     def _p2_chip(self, coord, stage):
         topo, t, sm = self.topo, self.t, self.sm
         coord = tuple(coord)
@@ -1687,6 +1713,8 @@ class AttnLayer:
             own_group=r,
             keep_out=self.keep_out,
             mask=tp.address(self.mask) if r16 else None,
+            # (timing: the io kernels' stamps in the attention cores' transport stamp words, which nothing else uses)
+            stamps=t.word_address(tp.W_STAMP) if self.timing else None,
         )
         d = sm.attend_program(self.kv, self.sel, self.q, self.out, self.cache_layer, layer_io=lio, chip=chip)
         desc.kernels = list(desc.kernels) + list(d.kernels)
@@ -1721,7 +1749,11 @@ class AttnLayer:
         # (16 rows: an op is handed over once per sub-pass, with its landing slot and its staging slot in the
         # hand-over words: the op's own addresses are those of slot 0)
         hand = dict(handovers=lay.subpasses) if r16 else {}
-        for g in rows:  # this chip's partials of head group g: to the chip of mesh row g in its column
+        sequence = self.col_sequence(r)
+        assert sorted(sequence) == [g for g in range(topo.mesh_shape[0]) if g != r] and len(sequence) == 7
+        # this chip's partials of head group g: to the chip of mesh row g in its column, in the order they are served
+        # (the coordinator fills the two staging slots in turn in that order)
+        for g in [g for g in sequence if g in rows]:
             slot = self.at(lay.col) + (0 if r16 else (len(col_ops) % 2) * GROUP_BYTES)
             if virtual:
                 col_ops[g] = sender.op(
@@ -1774,6 +1806,7 @@ class AttnLayer:
             + ([self.aword(W_HAND)] if r16 else [])
             + [col_ops.get(g, NONE) for g in range(8)]
             + [att(u, 0) for u in range(L.ROWS)]
+            + ([] if r16 else sequence)
         )
         coord_kernel = "attn_coord16.cpp" if r16 else "attn_coord.cpp"
         desc.kernels = list(desc.kernels) + [self._dm(coord_kernel, tp.core_set([SENDER]), rt, b1, ttnn.NOC.NOC_1)]

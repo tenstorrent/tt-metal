@@ -496,6 +496,22 @@ def stage_times(case, label):
         logger.info(
             f"HY4_MK8A {label} stages, us after the chip's kernels started: {name}: min {min(v):.1f} median {statistics.median(v):.1f} max {max(v):.1f}"
         )
+    # the attention cores' io kernels (sparse_mla sm_attn_io.cpp SM_STAMP): 0 start, 1 go for the queries, 2 the
+    # query pages assembled, 3 the final partial counted; per chip the slowest attention core
+    att_rows = {"go for the queries": [], "query pages assembled after the go": [], "final partial after the pages": []}
+    for c in a.topo.chips:
+        per = [five(c, core) for blk in a.sm.blocks for core in blk.attention]
+        per = [s for s in per if s[3] != 0]
+        if per:
+            att_rows["go for the queries"].append(max(us(s[1] - s[0]) for s in per))
+            att_rows["query pages assembled after the go"].append(max(us(s[2] - s[1]) for s in per))
+            att_rows["final partial after the pages"].append(max(us(s[3] - s[2]) for s in per))
+    for name, v in att_rows.items():
+        if v:
+            logger.info(
+                f"HY4_MK8A {label} stages, attention cores (us; per chip its slowest core): {name}: min {min(v):.1f} "
+                f"median {statistics.median(v):.1f} max {max(v):.1f}"
+            )
     red = five(a.topo.root, a.t.reduce_cores(a.topo.root)[0])
     logger.info(
         f"HY4_MK8A {label} stages, root reduce core (us after its start): stage 1 landed {us(red[1] - red[0]):.1f}, "

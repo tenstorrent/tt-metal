@@ -23,6 +23,11 @@
 // SM_LAYER_OUT): it stays where the attention kernel packed it (cb_final_ms | cb_final_o are laid over a fixed
 // address) and is counted: on merge core u when its head group is the chip's own, else in the group's word on the
 // sender core. Status flag 32: no go for the queries.
+// The pieces of a page are one-packet reads from ONE core at one size: the read command's destination coordinate
+// and length are set once (noc_async_read_one_packet_set_state) and a piece then costs its two addresses.
+// SM_STAMP (measurement; the define's value is the L1 address, the same on every core, of 4 persistent words):
+// wall clock, low word: 0 this kernel's start, 1 the go for the queries seen, 2 the pages' pieces all landed, 3 the
+// core's final partial counted.
 
 #include <stdint.h>
 
@@ -49,6 +54,10 @@ inline uint16_t bf16_of(uint32_t n) {
 void kernel_main() {
 #ifdef SM_NOP
     return;
+#endif
+#ifdef SM_STAMP
+    volatile tt_l1_ptr uint32_t* stamps = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SM_STAMP);
+    stamps[0] = get_timestamp_32b();
 #endif
     constexpr uint32_t cb_q = get_named_compile_time_arg_val("cb_q");
     constexpr uint32_t cb_mask = get_named_compile_time_arg_val("cb_mask");
@@ -133,6 +142,9 @@ void kernel_main() {
 #else
     // the final partial of (user `block`, this group) is packed: count it where it is merged or sent from
     auto count_final = [&]() {
+#ifdef SM_STAMP
+        stamps[3] = get_timestamp_32b();
+#endif
         if (group == own_group) {
             noc_semaphore_inc(
                 get_noc_addr(
@@ -189,10 +201,14 @@ void kernel_main() {
                 layer_status |= 32u;  // the pages are assembled from whatever the landing holds
             }
         }
+#ifdef SM_STAMP
+        stamps[1] = get_timestamp_32b();
+#endif
         const uint32_t land_x = get_common_arg_val<uint32_t>(TBL_L + 3 + 2 * group);
         const uint32_t land_y = get_common_arg_val<uint32_t>(TBL_L + 4 + 2 * group);
         constexpr uint32_t PIECE = 32;  // one row of a face of an [8, 32] BF16 tile
         const uint32_t face_bytes = tile_bytes / 2;
+        noc_async_read_one_packet_set_state(get_noc_addr(land_x, land_y, l_qland), PIECE);
 #ifdef SM_LAYER_ROWS
         const uint32_t land_face = USERS * PIECE;  // a face of the landing's [USERS, 32] tiles
         const uint32_t land_head = 2 * DHt * land_face;
@@ -204,18 +220,14 @@ void kernel_main() {
 #ifdef SM_LAYER_ROWS
                     const uint32_t head = l_qland + h * land_head + u * PIECE;
                     for (uint32_t tf = 0; tf < 2 * DHt; ++tf) {
-                        noc_async_read_one_packet(
-                            get_noc_addr(land_x, land_y, head + tf * land_face),
-                            page + tf * face_bytes + h * PIECE,
-                            PIECE);
+                        noc_async_read_one_packet_with_state(
+                            head + tf * land_face, page + tf * face_bytes + h * PIECE);
                     }
 #else
                     const uint32_t head = l_qland + h * q_bytes + u * PIECE;
                     for (uint32_t tf = 0; tf < 2 * DHt; ++tf) {
-                        noc_async_read_one_packet(
-                            get_noc_addr(land_x, land_y, head + tf * face_bytes),
-                            page + tf * face_bytes + h * PIECE,
-                            PIECE);
+                        noc_async_read_one_packet_with_state(
+                            head + tf * face_bytes, page + tf * face_bytes + h * PIECE);
                     }
 #endif
                 }
@@ -231,6 +243,9 @@ void kernel_main() {
         }
 #endif
         noc_async_read_barrier();
+#ifdef SM_STAMP
+        stamps[2] = get_timestamp_32b();
+#endif
         for (uint32_t i = 0; i < items; ++i) {
             cb_reserve_back(cb_q, DHt);
             cb_push_back(cb_q, DHt);
